@@ -617,8 +617,8 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
     res.split = compute_microbatch_split(cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
 
     auto pick_if_fits = [&](PingPongMode cand) -> bool {
-        // Modes 1 and 2 have no W2 kernel for the expert width of three ranks (768).
-        if (cfg.world_size == 3 && cand != PingPongMode::kHybrid16kW1W3) return false;
+        // Mode 2 has no W2 kernel for the expert width of three ranks (768). Modes 1 and 4 have P24A.
+        if (cfg.world_size == 3 && cand == PingPongMode::kFullPingPong) return false;
         MicrobatchSplit cand_split = res.split;
         int32_t mb_ov = 0;
         if (cand == PingPongMode::kHybrid16kW1W3 && cfg.h16_asym_split) {

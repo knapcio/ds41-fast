@@ -72,12 +72,13 @@ The traffic to both other ranks shares that one port. The sums are the same as o
 
 Follow [From Hugging Face to the first request](running.md#from-hugging-face-to-the-first-request) with **`WORLD=3`**. It packs into `ds41-pack-tp3`, next to a four-rank pack if you have one.
 
-After the start, every rank logs `EXPERIMENTAL world_size=3`, `split prefill (ping-pong, paired 32K, decoupled W2): on` and then `READY engine='ds41-fast-sm121a-v0.6-tp3'`.
+After the start, every rank logs `EXPERIMENTAL world_size=3`, `split prefill (ping-pong, paired 32K, decoupled W2): on`, `single-batch prefill MoE above 768 rows: tiled (P24D, P24A)` and then `READY engine='ds41-fast-sm121a-v0.6-tp3'`.
 
 ## How prefill is split
 
 - **Rows:** each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. The encoder layers use CQSP-64, which needs a pack without attention shards (the default).
-- **Halves:** a chunk of more than 8,192 rows is cut in two, so that one half computes while the other is on the wire: 9216 + 7168 rows of 16,384. Two chunks can run as a pair (paired 32K). If the log says `off`, a chunk runs as one batch.
+- **Halves:** a chunk of 7,168 rows or more is cut in two, so that one half computes while the other is on the wire: 4224 + 3968 rows of 8,192, and 9216 + 7168 of 16,384. Two chunks of 16,384 can run as a pair (paired 32K). If the log says `off`, a chunk runs as one batch.
+- **Shorter chunks and the decoder tail:** they run as one batch. Above 768 rows they take the tiled MoE kernels, like four ranks. If the log says `p13c`, they keep the kernel for few rows, which is exact but slower on long chunks. `DS41_PREFILL_MOE_P13C_MAX_M`, equal on every rank, moves the limit.
 - **Engram:** each rank gets only the rows of its own third, about 11 MiB per peer and layer for 16,384 rows instead of 192 MiB. They travel over the host links, so `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows.
 
 ## Check the shards on one Spark
@@ -99,7 +100,7 @@ More tests check single parts with three-rank sizes, each on one Spark:
 | :--- | :--- |
 | `make test-ring3-gpu` | The GPU ring with three ranks in one process: reductions, gathers, merges, graph replay, more than 16 prefill reduce-scatters in a row, a slow and a dead rank. Run it before the first start |
 | `make test-tp3-width-gpu` | Expert and drafter kernels at width 768, and the uneven QKV, Engram and drafter shards. Needs about 13&nbsp;GB |
-| `make test-tp3-prefill-moe-gpu` | The tiled prefill kernels at width 768 on 2,732 to 16,384 rows |
+| `make test-tp3-prefill-moe-gpu` | The tiled prefill kernels at width 768 on 1,017 to 16,384 rows, also into the ring slots of each rank |
 | `make test-p17g-attn-swa-gpu` | Attention with 24 heads |
 | `make test-tp3-lmhead-g16-gpu` | The 4-bit LM head against the BF16 head on all three vocabulary shards |
 

@@ -2693,6 +2693,8 @@ public:
     // four ranks. Three ranks also need CQSP-64 on every encoder layer and MoE tile kernels for their
     // expert width.
     bool split_prefill_ok() const noexcept;
+    // Sets tile_moe_ready_ after the weights and the scratch are in place.
+    void init_tile_moe() noexcept;
     ds41::prefill_slice::ExecCapabilities prefill_slice_exec_caps() const noexcept;
     void set_prefill_slice(const uint32_t* cuts, std::function<bool(int)> yield) {
         prefill_slice_cuts_ = cuts;
@@ -3636,6 +3638,9 @@ private:
     void*          d_p16a_work_items_ = nullptr; // [p16a_work_cap_] Pass 16A expert-local N-major W1W3 work table
     int32_t*       d_p16a_num_work_   = nullptr; // [1]
     int            p16a_work_cap_     = 0;
+    // Expert width 768 only: single-batch prefill may run the tiled MoE kernels (ds41::moe_w2::tiled_pass).
+    // One answer for all layers of the rank, because cluster_agree_prefill_transport() compares it.
+    bool           tile_moe_ready_    = false;
     // Pass 16H: Expert-Adaptive Hybrid W1W3 scratch (m_cnt <= 16 -> p13c<16>, m_cnt > 16 -> a4_opt<128>)
     int32_t*       d_moe_sparse_ei_        = nullptr; // [384]
     int32_t*       d_moe_num_sparse_       = nullptr; // [1]

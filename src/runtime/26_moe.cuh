@@ -352,10 +352,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             p13c_max_m = p18b_min_m - 1;
         }
     }
-    // The width rules are in ds41_moe_w2_geom.hpp. 768 (world_size 3) has the p13c schedule at every M and
-    // the one-wave LPT and C1 kernels. The wormhole and prefill band kernels are built for 576.
+    // The width rules are in ds41_moe_w2_geom.hpp. 768 (world_size 3) has the one-wave LPT and C1 kernels, the
+    // tiled P24D and P24A where tiled_pass() allows them, and p13c at every other M. The wormhole and the
+    // other prefill band kernels are built for 576.
+    const bool tiled_768 = ds41::moe_w2::tiled_pass(
+        I_rank, H, M, p13c_max_m, direct_mr_plan.valid && !sp_cyclic4, tile_moe_ready_);
     const bool use_p13c_decode_moe_pre =
-        ds41::moe_w2::p13c_pass(I_rank, H, (M >= 1 && M <= p13c_max_m) && tc_dec && env_decode_moe_opt());
+        ds41::moe_w2::p13c_pass(I_rank, H, (M >= 1 && M <= p13c_max_m) && tc_dec && env_decode_moe_opt(), tiled_768);
     const bool lpt_width_ok = ds41::moe_w2::lpt_width(I_rank);
     // Pass 16F/17D: Persistent LPT-Sorted Hybrid MoE Decode (`DS41_DECODE_MOE_LPT=1`, M = 4..96) +
     // Pass 17D-B Wave-Major LPT-1K + 2-Wave Wormhole (`2560+2560` M=9..32, optional `4096+1024` M=6..8)!
@@ -615,23 +618,25 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     //     1.10x-1.26x faster (-0.77..-1.56 ms/L on CED L36..L39 & C8/C16 batched prefills M=128..640).
     //   - For M > 640 (A4/C4 prefill), MT=128 beats MT=64 at every M >= 32 (both skip inactive m_sub
     //     warps/tiles, while MT=128 halves cold MXFP4 weight reads for experts with 65..128 tokens!).
-    // Pass 15M #4B: Extend high-BW streaming MoE (`p13c`) from M<=640 up to
-    // `DS41_PREFILL_MOE_P13C_MAX_M` (default 2560) so CED L20..L34 (M_q=763..2414, only 12..37 rows/expert!)
-    // sustain high DRAM BW instead of dropping into 1-CTA/SM M_TILE=128!
+    // Pass 15M #4B: `DS41_PREFILL_MOE_P13C_MAX_M` (default 768) is the last row count of p13c. Longer passes
+    // take the tiled kernels.
     prof_start();
     const bool use_p13c_decode_moe =
-        ds41::moe_w2::p13c_pass(I_rank, H, (M >= 1 && M <= p13c_max_m) && tc_dec && env_decode_moe_opt());
-    const bool shape_a4_ok       = ((I_rank % 96) == 0) && (I_rank == 576) && ((H % 256) == 0);
+        ds41::moe_w2::p13c_pass(I_rank, H, (M >= 1 && M <= p13c_max_m) && tc_dec && env_decode_moe_opt(), tiled_768);
+    const bool shape_a4_ok       = ((I_rank % 96) == 0) && (I_rank == 576 || tiled_768) && ((H % 256) == 0);
     const bool use_a4_w1w3_dec   = (!use_p13c_decode_moe) && (!force_prefill_kernels) && (M >= 17 && M <= 96) && tc_dec && shape_a4_ok;
     const bool use_a4_c4_prefill = (!use_p13c_decode_moe) && (M >= 17 || force_prefill_kernels) && shape_a4_ok && !use_a4_w1w3_dec;
     const int a4_m_tile = env_prefill_opt_enabled() ? 128 : ((M <= 2048) ? 64 : 128);
     // Pass 16H: Expert-Adaptive Hybrid W1W3 (`M in [160, 2560]`, 0-ULP & BINV=1 exact):
     //   GB10 silicon-proven faster than BOTH `p13c<16>` AND `a4_opt<128>`/`p15l<96,192>` across M=160..2560!
     //   sparse experts (`m_cnt <= 16`) -> `p13c<16>` (245 GB/s!), dense experts (`m_cnt > 16`) -> `a4_opt<128>`!
+    //   Width 768 has the hybrid with the sized P24D queues only, a4_opt is not tested there.
+    const bool hybrid_768 = tiled_768 && ds41::prefill_w1w3_p24d::use_sized_queues(
+        M, I_rank, p16a_work_cap_, false, ds41::p37b::ced_sized_w1w3());
     const bool use_p16h_hybrid_a4 =
         use_a4_c4_prefill && env_prefill_moe_hybrid_w1w3() && env_prefill_opt_enabled() && tc_dec && env_decode_moe_opt() &&
         (a4_m_tile == 128) && (M >= 160 && M <= 2560) &&
-        (I_rank == 576) && ((H & 1023) == 0) && (d_moe_sparse_ei_ != nullptr);
+        (I_rank == 576 || hybrid_768) && ((H & 1023) == 0) && (d_moe_sparse_ei_ != nullptr);
     // Pass 15Q: Prefill MoE Turbo toggles (strictly 0-ULP; BINV=1 for M<=1024 stays 100% untouched!)
     const bool p15q_moe_ok =
         use_a4_c4_prefill && env_prefill_opt_enabled() &&
@@ -1170,14 +1175,15 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             namespace p24d = ds41::prefill_w1w3_p24d;
             const bool ced = (sp_cyclic4 || force_prefill_kernels) &&
                 layer_id >= kNumEncoderLayers && layer_id < kNumLayers && M > 128;
-            const int cutoff = ced ? ds41::ced_w2_p24b::env_ced_w1w3_p24b_sparse_m() : 16;
+            const int cutoff = ced || hybrid_768 ? ds41::ced_w2_p24b::env_ced_w1w3_p24b_sparse_m() : 16;
             const int mapped = ds41::p37b::p13_rows(cutoff);
-            const bool sized = ced && p24d::env_w1w3_p24d_mode() != 0 &&
+            // tile_moe_ready_ has checked the terms of `sized` for hybrid_768.
+            const bool sized = hybrid_768 || (ced && p24d::env_w1w3_p24d_mode() != 0 &&
                 ds41::prefill_moe_tma::env_moe_tma_w1w3_mode() != 0 &&
                 p24d::use_sized_queues(M, I_rank, p16a_work_cap_, false, ds41::p37b::ced_sized_w1w3()) &&
                 p24d::can_use_w1w3_p24d(M, H, I_rank, lw.experts.tma_w1w3_valid, false, 1,
                     reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
-                    d_p16a_work_items_ && d_p16a_num_work_, p16a_work_cap_);
+                    d_p16a_work_items_ && d_p16a_num_work_, p16a_work_cap_));
             if (sized) {
                 p24d::rt_p24d_build_work_96_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, num_active, p24d::compute_n_tiles_192(I_rank), p16a_work_cap_, false,
@@ -1227,7 +1233,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 lw.experts.d_w3_ptrs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
                 d_moe_act_fp8_, d_moe_act_sc_, H, I_rank);
         } else if (M >= 129 && env_prefill_opt_enabled()) {
-            const bool use_tma_w1w3_sb = ds41::prefill_moe_tma::can_use_moe_tma_w1w3(
+            // Width 768 takes P24D below its automatic minimum too, the other W1/W3 kernels are not tested there.
+            const bool use_tma_w1w3_sb = tiled_768 || ds41::prefill_moe_tma::can_use_moe_tma_w1w3(
                 M, H, I_rank, lw.experts.tma_w1w3_valid, use_w2_zipf,
                 ds41::prefill_moe_tma::env_moe_tma_w1w3_mode(),
                 reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
@@ -1236,7 +1243,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                      ((H & 127) == 0) && ((I_rank % 96) == 0) &&
                                      (d_p16a_work_items_ != nullptr) && (d_p16a_num_work_ != nullptr);
             if (use_tma_w1w3_sb) {
-                if (ds41::prefill_w1w3_p24d::can_use_w1w3_p24d(
+                if (tiled_768 || ds41::prefill_w1w3_p24d::can_use_w1w3_p24d(
                         M, H, I_rank, lw.experts.tma_w1w3_valid, use_w2_zipf,
                         ds41::prefill_w1w3_p24d::env_w1w3_p24d_mode(),
                         reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
@@ -1646,7 +1653,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 reinterpret_cast<uintptr_t>(d_moe_act_fp8_));
             const bool use_p24a_sb = (!use_ced_w2_p18b && a4_m_tile == 128) &&
                                      ds41::prefill_p24a::env_w2_p24a_enabled() && !use_tma_w2_sb;
-            // Both fused prefixes require the same aligned, in-band K576 FP8 inputs.
+            // Both fused prefixes require the same aligned, in-band FP8 inputs.
             const bool can_fuse_sh = ds41::prefill_p24a::can_use_w2_p24a_fused_shared(
                 use_ced_w2_p24b || use_p24a_sb,
                 use_ced_w2_p24b ? ds41::ced_w2_p24b::env_p42d_fuse_shared()
@@ -1655,8 +1662,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 M, H, I_shared, lw.shared_w2.rows, lw.shared_w2.cols,
                 reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
-                reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
+                reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
             const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh;
+            if (!ds41::prefill_p24a::prefill_w2_width_ok(I_rank, use_p24a_sb)) {
+                if (err_out) *err_out = "run_moe_sublayer: no tiled W2 kernel for expert width " + std::to_string(I_rank);
+                return false;
+            }
             const bool use_p42d_fused_sh = use_ced_w2_p24b && can_fuse_sh;
             if (sp_cyclic4 && ds41::pp_prof::env_pp_profile_level() >= 2) {
                 std::fprintf(stderr, "[ds41_pp_xray] rank=%d L=%d cyclic4 M=%d hybrid_w1w3=%d "
@@ -1846,45 +1857,23 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
                         }
                     } else if (use_p24a_sb) {
-                        if (use_p16b_discard) {
-                            if (use_p24a_fused_sh) {
-                                rt_prefill_moe_w2_p24a_kernel<true, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
-                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
-                            } else {
-                                rt_prefill_moe_w2_p24a_kernel<true, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
-                            }
-                        } else {
-                            if (use_p24a_fused_sh) {
-                                rt_prefill_moe_w2_p24a_kernel<false, true><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, false, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
-                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2.weight, lw.shared_w2.scale, M);
-                            } else {
-                                rt_prefill_moe_w2_p24a_kernel<false, false><<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
-                                    sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off);
-                            }
-                        }
+                        auto launch_p24a = [&](auto discard, auto fused, auto fresh, auto inter_w) {
+                            constexpr bool kFused = decltype(fused)::value;
+                            rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, kFused, false, false, P24aRawTx,
+                                                         decltype(fresh)::value, false, false, decltype(inter_w)::value>
+                                <<<band_sm, 512, 65536, stream_>>>(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                                d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                kFused ? nullptr : sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
+                                H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, !kFused && band_sh_inline, cur_nt,
+                                ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
+                                kFused ? d_shared_act_fp8_ : nullptr, kFused ? d_shared_act_sc_ : nullptr,
+                                kFused ? lw.shared_w2.weight : nullptr, kFused ? lw.shared_w2.scale : nullptr,
+                                kFused ? M : 0, 0, tiled_768 && ds41::p37b::reuse_w2_weights());
+                        };
+                        ds41::prefill_p24a::dispatch_p24a_band(
+                            use_p16b_discard, use_p24a_fused_sh, /*fresh=*/false, I_rank, launch_p24a);
                     } else {
                         if (use_p16b_discard) {
                             if (!use_tma_w2_sb || !ds41::prefill_moe_tma::launch_prefill_moe_w2_tma<false, true, true, 0>(
