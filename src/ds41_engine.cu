@@ -35,6 +35,7 @@
 #include "ds41_engram_uring.hpp"
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_gb10_affinity.hpp"
+#include "ds41_host_worker_pool.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_ring4_paired_rs.hpp"
 #include "ds41_mesh3.hpp"

@@ -729,6 +729,7 @@ public:
         draft_lanes_.reset();
         engram_pool_l1_.stop();
         engram_pool_l14_.stop();
+        engram_rx_pool_.stop();
         apst_keepalive_.stop();
         bool sync_lost = preserve_gpu_bufs;
         for (int i = 0; i < 2; ++i) {
@@ -3336,7 +3337,10 @@ private:
         const uint32_t sp_rows_u32 = static_cast<uint32_t>(sp_rows);
         const size_t expected_own_rows =
             static_cast<size_t>(sp_rows) * ds41::runtime::kEngramRowsPerLayer;
-        HostWorkerPool& deq_pool = pool_for(li);
+        // Disjoint pool on main-thread (bg=0) RoCE RX scatter so eager Chunk-1
+        // L1 ReadRings NVMe on `engram_pool_l1_` can never block or contend with
+        // Chunk-0 L1 RoCE RX scatter!
+        HostWorkerPool& deq_pool = from_bg_thread ? pool_for(li) : engram_rx_pool_;
         std::atomic<uint64_t> rx_deq_ns{0u};
         const bool track_deq = (out_rx_deq_ns != nullptr);
         size_t rx_entries_total = 0u;
@@ -4129,7 +4133,7 @@ private:
                             __nv_bfloat16* layer_base = pf_fused_decode_
                                 ? (pf_fused_buf_.data() + static_cast<size_t>(li) * full_elems)
                                 : cur_bf16_buf.data();
-                            const bool gather_ok = (sp_quarter_active && !pf_pp_ab_split_)
+                            const bool gather_ok = (sp_quarter_active && !cur_pp_ab)
                                 ? cluster_->hypercube_reducescatter_disjoint_bf16(
                                       layer_base,
                                       padded_rows(cur_M) * ds41::runtime::kEngramFlatDim)
@@ -4295,7 +4299,10 @@ private:
             // running/ready in its disjoint `pf_c1_*` slab -> zero wait & zero relaunch!
             if (p32k_c1_armed_ && p32k_c1_phase_[li] == 0 && pf_layer_[li].next_m0 == pf_M_) {
                 if (p32k_c1_eager_mode_) {
-                    p32k_c1_phase_[li] = 1;
+                    {
+                        std::lock_guard<std::mutex> lk(pf_mu_);
+                        p32k_c1_phase_[li] = 1;
+                    }
                     return ds41::runtime::EngramFetchStatus::READY;
                 }
                 {
@@ -4318,8 +4325,6 @@ private:
             if (li == 1 && layer_st.next_m0 == cur_M &&
                 (!p32k_c1_armed_ || p32k_c1_phase_[1] == 1) &&
                 la_armed_ && !la_launched_ && la_M_ > 0) {
-                p32k_c1_armed_ = false;
-                p32k_c1_eager_mode_ = false;
                 launch_armed_lookahead_now();
             }
             return ds41::runtime::EngramFetchStatus::READY;
@@ -4581,6 +4586,7 @@ private:
     ds41::engram::EngramHotCache hot_cache_;
     HostWorkerPool engram_pool_l1_{8};
     HostWorkerPool engram_pool_l14_{8};
+    HostWorkerPool engram_rx_pool_{4};
 
     ds41::engram::ExactHash hash_;
     uint64_t primes_[2][ds41::runtime::kEngramRowsPerLayer]{};

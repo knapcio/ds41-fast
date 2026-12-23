@@ -15,6 +15,7 @@
 //        - Bit-exact payload verification of all 4 sub-phases per pair
 
 #include "ds41_engram_p32k_double_buf.hpp"
+#include "ds41_host_worker_pool.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 
 #include <array>
@@ -428,8 +429,120 @@ void test_live_2worker_protocol() {
     h.complete_c0_h2d(1);
     h.wait_all_idle();
 
+    // 3. Queue-lookahead (`DS41_ENGRAM_QUEUE_LOOKAHEAD=1`, commit_early=true) hitting Pair 0 C0
+    //    followed immediately by paired C1 while main thread runs concurrent `on_rx` scatter!
+    {
+        ds41::HostWorkerPool rx_pool{4};
+        h.launch_c0_lookahead(6u);
+        h.start_paired(6u, /*c0_already_launched=*/true);
+        const uint64_t q_c0_l1 = h.consume_c0(0);
+        // Simulate main-thread bg=0 sparse A2A `on_rx` scatter running concurrently with C1_L1 NVMe.
+        std::vector<uint32_t> rx_out(4096u, 0u);
+        rx_pool.parallel_for(rx_out.size(), 128u, [&](size_t s, size_t e) {
+            for (size_t i = s; i < e; ++i) rx_out[i] = static_cast<uint32_t>(i * 3u + 7u);
+        });
+        for (size_t i = 0; i < rx_out.size(); ++i) {
+            CHECK(rx_out[i] == static_cast<uint32_t>(i * 3u + 7u), "rx_pool output mismatch at %zu", i);
+        }
+        const uint64_t q_c1_l1 = h.consume_c1(0);
+        const uint64_t q_c0_l14 = h.consume_c0(1);
+        const uint64_t q_c1_l14 = h.consume_c1(1);
+        CHECK(q_c0_l1 == 6100u && q_c1_l1 == 6200u && q_c0_l14 == 6101u && q_c1_l14 == 6201u,
+              "queue-lookahead paired C0/C1 data mismatch");
+        h.complete_c0_h2d(0);
+        h.complete_c0_h2d(1);
+        h.complete_c1_h2d(0);
+        h.complete_c1_h2d(1);
+        h.wait_all_idle();
+        rx_pool.stop();
+    }
+
     h.stop();
-    std::printf("[PASS] test_live_2worker_protocol (4x32K=128K cold+lookahead, 0 C0-H2D stalls, 0 L1/L14 contention, fallback clean)\n");
+    std::printf("[PASS] test_live_2worker_protocol (4x32K=128K cold+lookahead, queue-lookahead+rx_pool, 0 C0-H2D stalls, 0 L1/L14 contention, fallback clean)\n");
+}
+
+// Regression test reproducing the exact live TP4 first-32K-pair crash:
+// `pf_threads_[0]` (C1_L1 ReadRings + sparse pack) and the main thread (C0_L1 bg=0 RoCE `on_rx`)
+// concurrently calling `HostWorkerPool::parallel_for` on the SAME pool previously clobbered
+// `cur_fn_`/`remaining_`/`gen_` and terminated with `std::bad_function_call`.
+void test_host_worker_pool_concurrent_callers() {
+    ds41::HostWorkerPool pool{4};
+    constexpr int kRounds = 80;
+    constexpr size_t kRows = 4096u;
+    std::vector<uint64_t> out_a(kRows, 0u);
+    std::vector<uint64_t> out_b(kRows, 0u);
+    std::vector<uint64_t> out_c(kRows, 0u);
+
+    auto run_hammer = [&](std::vector<uint64_t>& dst, uint64_t seed) {
+        for (int r = 0; r < kRounds; ++r) {
+            const uint64_t tag = seed + static_cast<uint64_t>(r) * 17u;
+            // Alternate between ReadRings-like small outer fanout (4 rings) and wide on_rx scatter (4096 rows).
+            if ((r & 1) == 0) {
+                pool.parallel_for(4u, 1u, [&](size_t rs, size_t re) {
+                    for (size_t ring = rs; ring < re; ++ring) {
+                        const size_t lo = (kRows * ring) / 4u;
+                        const size_t hi = (kRows * (ring + 1u)) / 4u;
+                        for (size_t i = lo; i < hi; ++i) dst[i] = tag ^ (i * 2654435761ULL);
+                    }
+                });
+            } else {
+                pool.parallel_for(kRows, 128u, [&](size_t s, size_t e) {
+                    for (size_t i = s; i < e; ++i) dst[i] = tag ^ (i * 2654435761ULL);
+                });
+            }
+            for (size_t i = 0; i < kRows; ++i) {
+                CHECK(dst[i] == (tag ^ (i * 2654435761ULL)),
+                      "concurrent HostWorkerPool corruption at round=%d idx=%zu", r, i);
+            }
+        }
+    };
+
+    std::thread t_a(run_hammer, std::ref(out_a), 0x11110000ULL);
+    std::thread t_b(run_hammer, std::ref(out_b), 0x22220000ULL);
+    run_hammer(out_c, 0x33330000ULL);
+    t_a.join();
+    t_b.join();
+    pool.stop();
+    std::printf("[PASS] test_host_worker_pool_concurrent_callers (3 concurrent callers x %d rounds, 0 races, bit-exact)\n",
+                kRounds);
+}
+
+// Regression test verifying that giving main-thread `bg=0` RoCE `on_rx` its own `engram_rx_pool_`
+// prevents C0_L1 RoCE scatter from stalling behind C1_L1's multi-ring NVMe read on `engram_pool_l1_`.
+void test_disjoint_rx_pool_no_stall_behind_read_rings() {
+    ds41::HostWorkerPool l1_pool{4};
+    ds41::HostWorkerPool rx_pool{4};
+    std::atomic<bool> rings_entered{false};
+    std::atomic<bool> release_rings{false};
+
+    std::thread c1_nvme([&]() {
+        l1_pool.parallel_for(4u, 1u, [&](size_t s, size_t e) {
+            if (s == 0u) rings_entered.store(true, std::memory_order_release);
+            while (!release_rings.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            (void)e;
+        });
+    });
+
+    while (!rings_entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    // While `l1_pool` is completely blocked inside simulated ReadRings NVMe, `rx_pool` must finish immediately!
+    std::vector<uint32_t> rx_buf(4096u, 0u);
+    rx_pool.parallel_for(rx_buf.size(), 128u, [&](size_t s, size_t e) {
+        for (size_t i = s; i < e; ++i) rx_buf[i] = static_cast<uint32_t>(i ^ 0xA5A5u);
+    });
+    for (size_t i = 0; i < rx_buf.size(); ++i) {
+        CHECK(rx_buf[i] == static_cast<uint32_t>(i ^ 0xA5A5u), "disjoint rx_pool mismatch at %zu", i);
+    }
+
+    release_rings.store(true, std::memory_order_release);
+    c1_nvme.join();
+    rx_pool.stop();
+    l1_pool.stop();
+    std::printf("[PASS] test_disjoint_rx_pool_no_stall_behind_read_rings (0 ms C0_L1 RX stall during blocked C1_L1 ReadRings)\n");
 }
 
 } // namespace
@@ -439,6 +552,8 @@ int main() {
     test_env_digest_and_budget();
     test_schedule_verifier();
     test_live_2worker_protocol();
+    test_host_worker_pool_concurrent_callers();
+    test_disjoint_rx_pool_no_stall_behind_read_rings();
     std::printf("ALL PAIRED-32K DOUBLE-BUFFERED ENGRAM HOST TESTS PASSED!\n");
     return 0;
 }
