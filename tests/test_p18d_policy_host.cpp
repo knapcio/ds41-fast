@@ -27,6 +27,13 @@ int main() {
     assert(parse_prefill_cqsp64_qtiled_env("1")     == 1);
     assert(parse_prefill_cqsp64_qtiled_env("2")     == 2);
 
+    // DS41_PREFILL_FA_FAST_START: 1 = layers 0-1, 2 and 3 = layers 2-19 as well, anything else off
+    assert(parse_prefill_fa_fast_start_env(nullptr) == 0);
+    for (const char* off : {"", "0", "4", "-1", "10", "on", "1 ", "/", ":"}) assert(parse_prefill_fa_fast_start_env(off) == 0);
+    assert(parse_prefill_fa_fast_start_env("1") == 1 && parse_prefill_fa_fast_start_env("2") == 2 && parse_prefill_fa_fast_start_env("3") == 3);
+    for (bool csa2 : {false, true}) for (int mode = 0; mode <= 3; ++mode)
+        assert(prefill_fa_fast_start_applies(mode, csa2) == (mode > 0 && (!csa2 || mode > 1)));
+
     // 3. Mode 0 disables HalfRegQ on all shapes
     assert(select_cqsp64_qtiled_plan(0, 4096, false, false, true, 114688, false, true) == Cqsp64QtiledPlan::Baseline);
     assert(select_cqsp64_qtiled_plan(0, 4096, true,  true,  true, 0,      false, true) == Cqsp64QtiledPlan::Baseline);

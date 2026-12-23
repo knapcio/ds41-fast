@@ -888,9 +888,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     x_router, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
                     d_router_raw_, M_router, kNumRoutedExperts, H, 1.0f, nullptr, stream_);
             } else if (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 && ((H & 31) == 0)) {
+                namespace def = ds41::decode_evict_first;
                 if (!check_cuda(launch_linear_dense<false, 2>(
                         x_router, lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype, d_router_raw_,
-                        M_router, kNumRoutedExperts, H, 1.0f, nullptr, stream_, force_prefill_kernels),
+                        M_router, kNumRoutedExperts, H, 1.0f, nullptr, stream_, force_prefill_kernels, -1, -1, -1,
+                        def::applies(def::mask(), def::kMoe, M_router)),
                         "run_moe_sublayer router dense", err_out)) {
                     return false;
                 }

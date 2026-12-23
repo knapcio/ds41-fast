@@ -1559,6 +1559,20 @@ bool Ds41Tp4Runtime::init(
                          !dspark_wait_l2pf_ ? "off" : (ring_pf && fused ? "on" : "INACTIVE, needs the ring wait L2PF and the fused DSpark AllReduce"));
         }
     }
+    // Both silent while they are off, and neither changes an output bit.
+    if (const int mode = ds41::prefill_cqsp64::env_prefill_fa_fast_start()) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_FA_FAST_START=%d: layers 0-%d%s\n", weights_->rank(), mode,
+                     mode == 1 ? 1 : 19, mode == 3 ? ", one query per CTA in layers 2-19" : "");
+    }
+    {
+        const auto& ef = ds41::decode_evict_first::snapshot();
+        if (ef.mask != 0u || !ef.known) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_EVICT_FIRST=%u: wo_b=%d router+W2=%d at %d-%d rows%s\n",
+                         weights_->rank(), ef.mask, (ef.mask & ds41::decode_evict_first::kAttention) ? 1 : 0,
+                         (ef.mask & ds41::decode_evict_first::kMoe) ? 1 : 0, ds41::decode_evict_first::kMinRows,
+                         ds41::decode_evict_first::kMaxRows, ef.known ? "" : " WARNING: value not recognised, off");
+        }
+    }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
     {
         using namespace ds41::m32_fast;

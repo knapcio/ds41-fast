@@ -106,6 +106,9 @@ inline constexpr size_t kCqsp64FlashSmemBytes = 101184u; // <= 101,376 B exact!
 //   [100864 .. 100928) : sm_wmask (2 x 8 uint32)
 inline constexpr size_t kCqsp64HalfRegQSmemBytes = 100928u; // <= 101,376 B exact!
 
+// SMs of a GB10. FAST_START expects block b + 48 to follow block b on the same SM.
+inline constexpr int kCqsp64AttnSms = 48;
+
 enum class Cqsp64QtiledPlan : int {
     Baseline       = 0,
     HalfRegQP48Swa = 1,
@@ -827,6 +830,15 @@ __device__ __forceinline__ void cq_cp_async_commit() {
 __device__ __forceinline__ void cq_cp_async_wait0() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+// Hint only: `bytes` (a multiple of 16) from `p` into L2. Never faults and never changes a value.
+__device__ __forceinline__ void cq_prefetch_l2_bulk(const void* p, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(bytes) : "memory");
+#else
+    (void)p; (void)bytes;
 #endif
 }
 
@@ -2279,7 +2291,13 @@ __device__ __forceinline__ void cq_deq_csa_row_halfregq(
     }
 }
 
-template <int Q_PER_CTA, int INTERLEAVE_MODE, bool WRITE_O_BF16 = false>
+// FAST_START (DS41_PREFILL_FA_FAST_START) moves two waits out of the query start. Only staging
+// changes: key order, masks, MMA operands, the softmax recurrence and the epilogue are the same.
+//   - KV tile 0 is loaded into smKV1 while Q is still in flight to smKV0 and smQ_hi. Every later
+//     tile, and the output staging, then uses the other buffer than without FAST_START.
+//   - The Q this SM needs next (64 KiB) is prefetched into L2: the next query of this CTA, or for
+//     the last one the first query of the block that is expected to follow on the SM.
+template <int Q_PER_CTA, int INTERLEAVE_MODE, bool WRITE_O_BF16 = false, bool FAST_START = false>
 __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel(
     const __nv_bfloat16* __restrict__ Q_sp,
     const uint8_t* __restrict__ kv_win_mxfp8,
@@ -2350,6 +2368,12 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
             cq_cp_async_16b_pol(&smQ_hi[r * 32 + (c ^ swz)], q_src + r * 64 + 32 + c, ef);
         }
         cq_cp_async_commit();
+        if constexpr (FAST_START) {
+            const int next = (Q_PER_CTA == 0 || m + 1 < m_end) ? m + 1 : m0 + kCqsp64AttnSms * Q_PER_CTA;
+            if (tid == 255 && next < (Q_PER_CTA == 0 ? m_end : M_sp)) {
+                cq_prefetch_l2_bulk(q_src + static_cast<size_t>(next - m) * 4096, 65536u);
+            }
+        }
 
         float row_m0 = sink0, row_m1 = sink1;
         float row_la0 = (sw == 0) ? 1.0f : 0.0f, row_lb0 = 0.0f;
@@ -2372,15 +2396,19 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
             if (ki < tk) lane_cidx = cq_ld_i32_pol(idx_row + ki, ef);
         }
 
-        cq_cp_async_wait0();
-        __syncthreads();
-        uint32_t q0[8], q1[8], q2[8], q3[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int dc = k * 4 + sw * 2;
-            cq_ldmatrix_x4(q0[k], q1[k], q2[k], q3[k], &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+        if constexpr (!FAST_START) {
+            cq_cp_async_wait0();
+            __syncthreads();
         }
-        __syncthreads();
+        uint32_t q0[8], q1[8], q2[8], q3[8];
+        if constexpr (!FAST_START) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int dc = k * 4 + sw * 2;
+                cq_ldmatrix_x4(q0[k], q1[k], q2[k], q3[k], &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+            }
+            __syncthreads();
+        }
 
         float o0[32], o1[32], o2[32], o3[32];
         #pragma unroll
@@ -2450,20 +2478,33 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
         };
 
         if (n_swa_tiles > 0) {
-            load_swa_to_buf(smKV0, 0, min(32, win_len));
+            load_swa_to_buf(FAST_START ? smKV1 : smKV0, 0, min(32, win_len));
         } else if (n_csa_tiles > 0) {
             pf_csa_from_lane(32);
-            if (lane == 0) sm_wmask[wid] = wmask_cur;
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 0, lane, raw0, sc0, (wmask_cur & 1u) != 0u);
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 1, lane, raw1, sc1, (wmask_cur & 2u) != 0u);
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 2, lane, raw2, sc2, (wmask_cur & 4u) != 0u);
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 3, lane, raw3, sc3, (wmask_cur & 8u) != 0u);
+            if (lane == 0) sm_wmask[FAST_START ? 8 + wid : wid] = wmask_cur;
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 0, lane, raw0, sc0, (wmask_cur & 1u) != 0u);
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 1, lane, raw1, sc1, (wmask_cur & 2u) != 0u);
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 2, lane, raw2, sc2, (wmask_cur & 4u) != 0u);
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 3, lane, raw3, sc3, (wmask_cur & 8u) != 0u);
         }
-        __syncthreads();
+        if constexpr (!FAST_START) {
+            __syncthreads();
+        } else {
+            cq_cp_async_wait0();
+            __syncthreads(); // publishes Q, tile 0 and its row mask
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int dc = k * 4 + sw * 2;
+                cq_ldmatrix_x4(q0[k], q1[k], q2[k], q3[k], &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+            }
+            // smKV0 now becomes the exchange and next-tile buffer. A head group writes only its own
+            // 8 KiB of it, which hold the Q_lo rows that its own two warps have just read.
+            cq_bar_sync_hg4_64(hg);
+        }
 
         #pragma unroll 1
         for (int ti = 0; ti < n_tot_tiles; ++ti) {
-            const int cur_st = ti & 1;
+            const int cur_st = FAST_START ? (ti + 1) & 1 : ti & 1;
             const int nxt_st = cur_st ^ 1;
             uint4* smKV_cur = cur_st ? smKV1 : smKV0;
             uint4* smKV_nxt = nxt_st ? smKV1 : smKV0;
@@ -2674,7 +2715,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
         const float inv0 = 1.0f / fmaxf(r0p[0] + r0p[1], 1e-20f);
         const float inv1 = 1.0f / fmaxf(r1p[0] + r1p[1], 1e-20f);
 
-        uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(((n_tot_tiles & 1) ? smKV1 : smKV0));
+        uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>((((FAST_START ? n_tot_tiles + 1 : n_tot_tiles) & 1) ? smKV1 : smKV0));
         uint8_t* smOut_sc_hg = reinterpret_cast<uint8_t*>(&smP2[h_base * 8]);
         const int d_warp_base = sw * 256;
         const size_t h_row_base = static_cast<size_t>(m) * 64u;
@@ -3048,6 +3089,41 @@ inline cudaError_t init_cqsp64_kernel_attributes() {
     return set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, true>, kCqsp64HalfRegQSmemBytes);
 }
 
+// DS41_PREFILL_FA_FAST_START: the same two plans on the FAST_START kernels. Nothing here runs, or is
+// loaded, while the flag is 0.
+struct Cqsp64HalfRegQArgs {
+    const __nv_bfloat16* Q_sp;
+    const uint8_t* kv_win_mxfp8;
+    const __nv_bfloat16* win_ring;
+    const uint8_t* comp_kv_fp4_pool;
+    const int32_t *comp_topk_phys_sp, *comp_topk_n_sp, *slot_ids_sp, *positions_sp;
+    const void* attn_sink;
+    uint32_t sink_dtype;
+    bool inv_rope;
+    __nv_bfloat16* O_sp;
+    uint8_t *O_fp8_out, *O_sc_out;
+    float softmax_scale;
+    int M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0;
+    const __nv_bfloat16* swa_bf16;
+};
+
+template <int Q_PER_CTA, bool WRITE_O_BF16>
+inline cudaError_t launch_cqsp64_halfregq_fast_start(const Cqsp64HalfRegQArgs& a, cudaStream_t stream) {
+    static const cudaError_t attr = cudaFuncSetAttribute(
+        rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<Q_PER_CTA, 1, WRITE_O_BF16, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kCqsp64HalfRegQSmemBytes));
+    if (attr != cudaSuccess) return attr;
+    const int blocks = Q_PER_CTA == 0 ? std::min(kCqsp64AttnSms, a.M_sp)
+                                      : (a.M_sp + Q_PER_CTA - 1) / std::max(1, Q_PER_CTA);
+    rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<Q_PER_CTA, 1, WRITE_O_BF16, true>
+        <<<blocks, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
+            a.Q_sp, a.kv_win_mxfp8, a.win_ring, a.comp_kv_fp4_pool, a.comp_topk_phys_sp, a.comp_topk_n_sp,
+            a.slot_ids_sp, a.positions_sp, a.attn_sink, a.sink_dtype, a.inv_rope,
+            a.O_sp, a.O_fp8_out, a.O_sc_out, a.softmax_scale,
+            a.M_sp, a.layer_id, a.num_layers, a.src_idx, a.ratio, a.inline_win_p0, a.swa_bf16);
+    return cudaGetLastError();
+}
+
 inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     const __nv_bfloat16* Q_sp,
     const uint8_t* kv_win_mxfp8,
@@ -3073,7 +3149,8 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     int inline_win_p0 = -1,
     const int32_t* comp_topk_phys_sp = nullptr,
     int qtiled_mode_override = -999,
-    const __nv_bfloat16* swa_bf16 = nullptr
+    const __nv_bfloat16* swa_bf16 = nullptr,
+    int fast_start_override = -1
 ) {
     if (M_sp <= 0) return cudaSuccess;
     static bool s_attr_set = false;
@@ -3098,6 +3175,24 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
         if (O_fp8_out == nullptr || O_sc_out == nullptr) return cudaErrorInvalidValue; // no room for the table
         rt_prefill_cqsp64_inv_rope_table_kernel<<<(M_sp + 7) / 8, 256, 0, stream>>>(
             positions_sp, freqs32, O_fp8_out, M_sp, qt_plan == Cqsp64QtiledPlan::Baseline ? 1 : 4);
+    }
+    const int fast_start = fast_start_override >= 0 ? fast_start_override : env_prefill_fa_fast_start();
+    const bool csa = qt_plan == Cqsp64QtiledPlan::HalfRegQQ4Csa2;
+    if (qt_plan != Cqsp64QtiledPlan::Baseline && prefill_fa_fast_start_applies(fast_start, csa)) {
+        const Cqsp64HalfRegQArgs a{
+            Q_sp, kv_win_mxfp8, win_ring, csa ? comp_kv_fp4_pool : nullptr, csa ? comp_topk_phys_sp : nullptr,
+            comp_topk_n_sp, slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope, O_sp, O_fp8_out, O_sc_out,
+            softmax_scale, M_sp, layer_id, num_layers, csa ? src_idx : -1, csa ? ratio : 0, inline_win_p0, swa_bf16};
+        if (!csa) {
+            return write_o ? launch_cqsp64_halfregq_fast_start<0, true>(a, stream)
+                           : launch_cqsp64_halfregq_fast_start<0, false>(a, stream);
+        }
+        if (fast_start == 3) {
+            return write_o ? launch_cqsp64_halfregq_fast_start<1, true>(a, stream)
+                           : launch_cqsp64_halfregq_fast_start<1, false>(a, stream);
+        }
+        return write_o ? launch_cqsp64_halfregq_fast_start<4, true>(a, stream)
+                       : launch_cqsp64_halfregq_fast_start<4, false>(a, stream);
     }
     if (qt_plan == Cqsp64QtiledPlan::HalfRegQP48Swa) {
         const dim3 grid(std::min(48, M_sp));
