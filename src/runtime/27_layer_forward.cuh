@@ -158,13 +158,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const int R = weights_->rank();
     const int M_sp_stride = sp_active ? sp_stride(M) : M;
     const int M_mhc = sp_active
-        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R, sp_ranks())
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
         : M;
     const int M_mhc_q = sp_active
-        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_q_off, c4_trim_off + M, R) : M_mhc)
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_q_off, c4_trim_off + M, R, sp_ranks()) : M_mhc)
         : M_q;
-    const int delta_sp_r = sp_cyclic4 ? ds41::cyclic4_ced::c4_delta_local(c4_trim_off, c4_q_off, R) : 0;
+    const int delta_sp_r = sp_cyclic4 ? ds41::cyclic4_ced::c4_delta_local(c4_trim_off, c4_q_off, R, sp_ranks()) : 0;
     const int mix_q_off  = sp_cyclic4 ? delta_sp_r : delta_q;
     const size_t sp_ro = (sp_active && !sp_cyclic4)
         ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride))
@@ -947,7 +947,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     // Keep MHC64 / skip_h4b eligibility rank-uniform across all SP ranks so no tail rank
     // with M_mhc_q == M_sp_q_stride - 1 diverges on sp_bf16_dst (and W2 staged overlap).
     const int M_mhc_q_uniform = sp_active
-        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q) : M_sp_q_stride)
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q, sp_ranks()) : M_sp_q_stride)
         : M_mhc_q;
     const bool use_mhc_p13e_s2 =
         sp_active && can_fuse_attn_to_ffn && ffn_hilo_avail &&
@@ -970,7 +970,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const size_t alt_hc_ro_max = (sp_cyclic4 && c4_hc_3bank_ok)
         ? (2u * c4_hc_bank_stride)
         : (sp_cyclic4
-               ? static_cast<size_t>(ds41::cyclic4_ced::c4_stride(M))
+               ? static_cast<size_t>(ds41::cyclic4_ced::c4_stride(M, sp_ranks()))
                : static_cast<size_t>(M_sp_stride));
     const bool next_hilo_ok_for_skip =
         (next_lw_for_fusion == nullptr) || mhc_onthefly_fp32_ ||

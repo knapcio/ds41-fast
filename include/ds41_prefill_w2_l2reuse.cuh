@@ -59,6 +59,10 @@ __device__ __forceinline__ void p24a_fence_acq_rel_gpu() {
 // 128-row chunks of [A | B]). A boundary chunk uses a single set of K
 // loads for both halves. Sibling chunks stay adjacent in the atomic queue.
 struct P24aRawTx {};
+// The same stores for the cyclic rows of three ranks. A type of its own keeps the kernels of the block split as they are.
+struct P24aCyclic3Tx {};
+template <class Tx>
+inline constexpr bool p24a_plain_tx_v = std::is_same_v<Tx, P24aRawTx> || std::is_same_v<Tx, P24aCyclic3Tx>;
 // ONE_FENCE drops the standalone fence.acq_rel.gpu in front of the ticket
 // release. __syncwarp() orders the accumulator stores of all lanes before
 // lanes 0..3, and st.release.gpu publishes everything ordered before it.
@@ -113,7 +117,8 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     // One fresh N tile per launch eliminates both queue divisions,
     // the slot-5 -> slot-0 handoff and all cross-group ticket state.
     static_assert(!SINGLE_N || (DUAL_MB && !FUSE_SHARED));
-    static_assert(!FRESH_BAND || (!DUAL_MB && std::is_same_v<Tx, P24aRawTx>));
+    static_assert(!FRESH_BAND || (!DUAL_MB && p24a_plain_tx_v<Tx>));
+    static_assert(!std::is_same_v<Tx, P24aCyclic3Tx> || (!DUAL_MB && ds41::prefill_moe::tile_world(InterWidth) == 3));
     if constexpr (SINGLE_N) {
         nt256_per_band = forced_nt_group = 1;
         shared_in_band = false;
@@ -788,7 +793,8 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         // output and scratch always use the global token.
                         const bool to_b = DUAL_MB && tok >= split_m_a;
                         const int rows = to_b ? split_mb_sp : q_rows;
-                        const auto dest = ds41::prefill_p16b::w2_direct_mr_map_token_for<ds41::prefill_moe::tile_world(K)>(
+                        const auto dest = ds41::prefill_p16b::w2_direct_mr_map_token_for<
+                            ds41::prefill_moe::tile_world(K), std::is_same_v<Tx, P24aCyclic3Tx>>(
                             to_b ? tok - split_m_a : tok, sm_self_rank, rows, dst_stride, col_in_band,
                             DUAL_MB ? 0 : split_m_a, split_ma_sp, split_mb_sp, DUAL_MB ? -1 : c4_trim_off);
                         if (dest.peer_k < 0) {
@@ -798,7 +804,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                             dev_st_f4_cg_pol(loc_f4 + lane + 32, a1, ef);
                         } else if (sm_tx_ok) {
                             const size_t q_elems = static_cast<size_t>(rows) * static_cast<size_t>(dst_stride);
-                            if constexpr (std::is_same_v<Tx, P24aRawTx>) {
+                            if constexpr (p24a_plain_tx_v<Tx>) {
                                 float4* tx_f4 = reinterpret_cast<float4*>(
                                     (to_b ? sm_tx_b : sm_tx_base) + static_cast<size_t>(dest.peer_k) * q_elems + dest.elem_off);
                                 dev_st_f4_cg_pol(tx_f4 + lane,      a0, ef);

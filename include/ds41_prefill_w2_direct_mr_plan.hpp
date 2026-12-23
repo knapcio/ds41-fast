@@ -154,10 +154,10 @@ struct W2DirectMrBandPlan {
     int    split_m_a           = 0; // > 0 in Mode 1 Split-AB; 0 in contiguous SingleBatch/Mode 2
     int    split_ma_sp         = 0; // tp::sp_stride(Ma) in Mode 1: Ma has no padding (Ma / 4 with four ranks)
     int    split_mb_sp         = 0; // tp::sp_stride(Mb) in Mode 1 (supports any Mb: the last rank is padded)
-    int    c4_trim_off         = -1; // >= 0 for Cyclic-4 SP (`owner(m) = (c4_trim_off + tok) & 3`)
+    int    c4_trim_off         = -1; // >= 0 for cyclic rows (`owner(m) = (c4_trim_off + tok) % world`)
     uint32_t pad_rank_mask     = 0u; // bit r set iff rank r has pad_zero_rows at [pad_zero_start_row..)
     int    pad_zero_start_row  = 0; // row index inside padded rank quarter(s) where padding starts
-    int    pad_zero_rows       = 0; // Block-SP: last rank only, 0..3 (0..5 with three ranks); Cyclic-4: 0..1 per padded rank
+    int    pad_zero_rows       = 0; // Block-SP: last rank only, 0..3 (0..5 with three ranks); cyclic: 0..1 per padded rank (0..2 with three)
     size_t pad_zero_start_elem = 0; // pad_zero_start_row * band_cols
     size_t pad_zero_count      = 0; // pad_zero_rows * band_cols
 };
@@ -179,12 +179,12 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
     int world = 4
 ) noexcept {
     W2DirectMrBandPlan p{};
-    if (!tp::sp_capable(world) || (c4_trim_off >= 0 && world != 4)) return p;
+    if (!tp::sp_capable(world)) return p;
     if (M < 12 || H <= 0 || (H % 256) != 0 || max_q_bytes < 256u * sizeof(float)) {
         return p;
     }
     if (c4_trim_off >= 0 && (split_ma > 0 || split_mb > 0)) {
-        return p; // Cyclic-4 and Split-AB are mutually exclusive
+        return p; // Cyclic rows and Split-AB are mutually exclusive
     }
     const int n_tiles256 = H / 256;
     int q_rows = 0;
@@ -210,6 +210,17 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
         pad_rows = mb_pad - split_mb;
         pad_start_row = q_rows - pad_rows;
         pad_mask = (pad_rows > 0) ? (1u << static_cast<uint32_t>(world - 1)) : 0u;
+    } else if (c4_trim_off >= 0 && world == 3) {
+        // The stride is even, so a rank can be two rows short. One start row serves all ranks: a rank that is
+        // one row short gets its last real row zeroed too. The ring zeroes a slot before the W2 kernel of that
+        // band starts, and the kernel stores every real row.
+        q_rows = static_cast<int>(tp::sp_stride(M, 3));
+        pad_start_row = M / 3; // the fewest rows a rank can own
+        pad_rows = q_rows - pad_start_row;
+        for (int r = 0; r < 3; ++r) {
+            const int g0 = (r + 3 - c4_trim_off % 3) % 3; // first row of rank r in this pass
+            if ((M - g0 + 2) / 3 < q_rows) pad_mask |= (1u << static_cast<uint32_t>(r));
+        }
     } else if (c4_trim_off >= 0) {
         q_rows = (M + 3) / 4;
         for (int r = 0; r < 4; ++r) {
@@ -379,8 +390,9 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
     return d;
 }
 
-// The same map for `world` ranks. Three ranks have no Cyclic-4 rows. The four-rank function above stays as it
-// is: it is inlined into some 60 W2 kernels, and any edit to it changes their code.
+// The same map for `world` ranks. For three ranks it ignores `c4_trim_off`: their cyclic rows have a map of their
+// own below, so the kernels of the block split keep their code. The four-rank function above stays as it is: it
+// is inlined into some 60 W2 kernels, and any edit to it changes their code.
 DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
     int tok,
     int self_rank,
@@ -409,8 +421,27 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
     return d;
 }
 
-// For kernels that know the world size at compile time. World 4 is the plain four-rank call.
-template <int World>
+// Three ranks with cyclic rows (DS41_TP3_CYCLIC3_CED). Row `tok` of the pass is global row c4_trim_off + tok. Of any
+// three rows in sequence each rank owns one, so it is row tok / 3 of its owner.
+DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_cyclic3(
+    int tok,
+    int self_rank,
+    int band_cols,
+    int col_in_band,
+    int c4_trim_off
+) noexcept {
+    W2DirectMrTokenDest d{};
+    d.owner_rank = tp::CyclicRows<3>::owner(c4_trim_off + tok);
+    d.local_row = tp::CyclicRows<3>::slot(tok);
+    d.peer_k = tp::peer_index(self_rank, d.owner_rank, 3);
+    d.elem_off = static_cast<size_t>(d.local_row) * static_cast<size_t>(band_cols) +
+                 static_cast<size_t>(col_in_band);
+    return d;
+}
+
+// For kernels that know the world size at compile time. World 4 is the plain four-rank call. `Cyclic3`: the
+// rows of three ranks are cyclic.
+template <int World, bool Cyclic3 = false>
 DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_for(
     int tok,
     int self_rank,
@@ -422,8 +453,10 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_for(
     int split_mb_sp,
     int c4_trim_off
 ) noexcept {
-    static_assert(World == 3 || World == 4);
-    if constexpr (World == 3) {
+    static_assert(World == 3 || (World == 4 && !Cyclic3));
+    if constexpr (Cyclic3) {
+        return w2_direct_mr_map_token_cyclic3(tok, self_rank, band_cols, col_in_band, c4_trim_off);
+    } else if constexpr (World == 3) {
         return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
                                       split_m_a, split_ma_sp, split_mb_sp, c4_trim_off, 3);
     } else {

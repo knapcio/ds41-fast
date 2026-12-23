@@ -296,16 +296,18 @@ inline EncCqsp64ReplicationBudget compute_dec_cqsp64_budget(
 inline constexpr bool dec_cqsp64_scratch_fits(
     int M, int M_sp_stride, int M_sp_q, int max_M, int world_size
 ) noexcept {
-    if (world_size != ds41::kWorldSize || M <= 0 || M_sp_stride <= 0 || M_sp_q < 0 || max_M <= 0) return false;
+    if (!ds41::tp::sp_capable(world_size) || M <= 0 || M_sp_stride <= 0 || M_sp_q < 0 || max_M <= 0) return false;
+    // Every rank allocates for the widest one, see cqsp64_scratch_fits() below.
+    const auto shard = ds41::tp::max_attn_shard(world_size);
     const size_t q_need_elems   = static_cast<size_t>(M_sp_q) * kCqsp64OFlatAllDim;
-    const size_t q_cap_elems    = static_cast<size_t>(max_M) * ds41::kHeadsPerRank * ds41::kHeadDim;
+    const size_t q_cap_elems    = static_cast<size_t>(max_M) * static_cast<size_t>(shard.heads) * ds41::kHeadDim;
     const size_t act_need_bytes = static_cast<size_t>(M_sp_q) * kCqsp64OFlatAllDim;
-    const size_t act_cap_bytes  = static_cast<size_t>(max_M) * 8192u;
+    const size_t act_cap_bytes  = static_cast<size_t>(max_M) *
+                                  static_cast<size_t>(std::max(8192, shard.heads * ds41::kHeadDim));
     const size_t mid_need_bytes = static_cast<size_t>(M_sp_q) * (kCqsp64OMidAllDim + kCqsp64OMidAllDim / 32u);
-    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * (ds41::kOGroups / ds41::kWorldSize) *
-                                  ds41::kOLoraRank * 2u;
+    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * static_cast<size_t>(shard.o_mid) * 2u; // bf16
     const size_t kv_contig_bytes = ((static_cast<size_t>(M) * kKvWinMxfp8RowBytes) + 15u) & ~size_t(15u);
-    const size_t kv_ag_bytes     = static_cast<size_t>(4) * static_cast<size_t>(M_sp_stride) * kKvWinMxfp8RowBytes;
+    const size_t kv_ag_bytes     = static_cast<size_t>(world_size) * static_cast<size_t>(M_sp_stride) * kKvWinMxfp8RowBytes;
     const size_t o_cap_bytes     = q_cap_elems * 2u; // d_o_local_ bytes
     return (q_need_elems <= q_cap_elems) &&
            (act_need_bytes <= act_cap_bytes) &&
@@ -3172,7 +3174,8 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
 }
 
 // Pass 24B: Vectorized 16B Cyclic-4 Unpack for 528 B/row (33 x uint4) Native MXFP8 kv_win:
-//   src_buckets [4, stride_c4, 528 B] -> dst_contig [M_active, 528 B] (0-ULP exact, ~6 us @ M=2541!)
+//   src_buckets [W, stride_c4, 528 B] -> dst_contig [M_active, 528 B] (0-ULP exact, ~6 us @ M=2541!)
+template <int W = 4>
 static __global__ void rt_cyclic4_unpack_kv_mxfp8_kernel(
     const uint8_t* __restrict__ src_buckets,
     uint8_t* __restrict__ dst_contig,
@@ -3189,9 +3192,9 @@ static __global__ void rt_cyclic4_unpack_kv_mxfp8_kernel(
         const size_t g     = idx / kKvWinMxfp8RowU4;
         const size_t u     = idx - g * kKvWinMxfp8RowU4;
         const int m        = trim_off + static_cast<int>(g);
-        const int r        = m & 3;
-        const int ls_r     = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-        const int slot     = (m >> 2) - ls_r;
+        const int r        = ds41::tp::CyclicRows<W>::owner(m);
+        const int ls_r     = ds41::tp::CyclicRows<W>::first(trim_off, r);
+        const int slot     = ds41::tp::CyclicRows<W>::slot(m) - ls_r;
         const size_t srow  = static_cast<size_t>(r) * static_cast<size_t>(stride_c4) + static_cast<size_t>(slot);
         dst4[idx] = src4[srow * kKvWinMxfp8RowU4 + u];
     }

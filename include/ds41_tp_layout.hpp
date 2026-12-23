@@ -220,6 +220,30 @@ DS41_TP_HD constexpr Range sp_rows(int64_t rows, int rank, int world) noexcept {
 }
 // Sequence-parallel prefill exists for three and four ranks.
 DS41_TP_HD constexpr bool sp_capable(int world) noexcept { return ring_world(world); }
+// Cyclic rows of the CED tail: which rank owns global row `m`, and where. Four ranks ship with W = 4.
+// DS41_TP3_CYCLIC3_CED runs the same kernels with W = 3. The expressions of W = 4 are the shipped ones, so the
+// machine code of four ranks does not change.
+template <int W>
+struct CyclicRows {
+    static_assert(W == 3 || W == 4);
+    static DS41_TP_HD constexpr int owner(int m) noexcept {
+        if constexpr (W == 4) return m & 3;
+        else return m % 3;
+    }
+    static DS41_TP_HD constexpr int slot(int m) noexcept {
+        if constexpr (W == 4) return m >> 2;
+        else return m / 3;
+    }
+    static DS41_TP_HD constexpr int row(int slot, int rank) noexcept {
+        if constexpr (W == 4) return (slot << 2) | rank;
+        else return slot * 3 + rank;
+    }
+    // First slot of `rank` whose row is not below `off`.
+    static DS41_TP_HD constexpr int first(int off, int rank) noexcept {
+        if constexpr (W == 4) return (off <= 0) ? 0 : ((off + 3 - rank) >> 2);
+        else return (off <= 0) ? 0 : (off + 2 - rank) / 3;
+    }
+};
 // World size that fixes the row strides and buffer capacities of SP prefill. World sizes 1 and
 // 2 never run it and keep the four-rank sizes.
 DS41_TP_HD constexpr int sp_layout_world(int world) noexcept { return world == 3 ? 3 : kMaxWorld; }

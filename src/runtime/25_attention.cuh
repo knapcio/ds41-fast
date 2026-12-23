@@ -134,12 +134,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const int M_sp_stride = sp_active ? sp_stride(M) : M;
     const int M_pad       = sp_active ? sp_pad(M) : M;
     const int M_sp        = sp_active
-        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R, sp_ranks())
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
         : M;
-    const int M_sp_q_stride = sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q) : M_sp_stride;
-    const int M_sp_q      = sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_q_off, c4_trim_off + M, R) : M_sp;
-    const int delta_sp_r  = sp_cyclic4 ? ds41::cyclic4_ced::c4_delta_local(c4_trim_off, c4_q_off, R) : 0;
+    const int M_sp_q_stride = sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q, sp_ranks()) : M_sp_stride;
+    const int M_sp_q      = sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_q_off, c4_trim_off + M, R, sp_ranks()) : M_sp;
+    const int delta_sp_r  = sp_cyclic4 ? ds41::cyclic4_ced::c4_delta_local(c4_trim_off, c4_q_off, R, sp_ranks()) : 0;
     const size_t sp_ro    = (sp_active && !sp_cyclic4)
         ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride))
         : 0u;
@@ -161,8 +161,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     int32_t* d_cand_cnt_q = d_cand_count_ + delta_q;
     const __nv_bfloat16* d_x_in_q = d_x_in + static_cast<size_t>(delta_q) * kHiddenSize;
     if (sp_active && sp_cyclic4 && M_sp > 0) {
-        ds41::cyclic4_ced::rt_cyclic4_extract_meta_kernel<<<(M_sp + 255) / 256, 256, 0, stream_>>>(
-            d_slot_ids_, d_positions_, d_c4_slot_sp_, d_c4_pos_sp_, c4_trim_off, R, M_sp);
+        ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+            ds41::cyclic4_ced::rt_cyclic4_extract_meta_kernel<decltype(w)::value><<<(M_sp + 255) / 256, 256, 0, stream_>>>(
+                d_slot_ids_, d_positions_, d_c4_slot_sp_, d_c4_pos_sp_, c4_trim_off, R, M_sp);
+        });
     }
 
     auto prof_start = [&]() {
@@ -318,7 +320,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
     const int cqsp64_max_m_alloc = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
     // Token-owner attention of a block-split chunk. Four ranks: encoder layers only, because Cyclic-4 has its own path
-    // for L20..L36 below. Three ranks crop the decoder tail in blocks, so they take the block path there as well.
+    // for L20..L36 below. Three ranks crop the decoder tail in blocks, so they take the block path there as well
+    // (with DS41_TP3_CYCLIC3_CED only until the first row is trimmed).
     // The 64-head weights are those of the unsharded pack, already in memory. DS41_DEC_CQSP64=0 turns that part off.
     const bool cq_block_ready =
         (env_enc_cqsp64() && enc_cqsp64_layer_ready(layer_id)) ||
@@ -344,7 +347,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         if (c_ok) dec_cq_win_p0 = h_positions[0];
     }
     const bool use_dec_cqsp64 =
-        sp_active && sp_cyclic4 && tp_policy_.cyclic4_tail &&
+        sp_active && sp_cyclic4 && ced_cyclic4_on() &&
         ds41::prefill_cqsp64::env_dec_cqsp64_enabled() &&
         dec_cqsp64_layer_ready(layer_id) &&
         c4_local_idx_ready_for_layer &&
@@ -501,8 +504,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             if (use_dec_cqsp64) {
                 const unsigned int ub_kv = static_cast<unsigned int>(
                     std::min<size_t>(96u, (static_cast<size_t>(M) * ds41::prefill_cqsp64::kKvWinMxfp8RowU4 + 255u) / 256u));
-                ds41::prefill_cqsp64::rt_cyclic4_unpack_kv_mxfp8_kernel<<<ub_kv, 256, 0, stream_>>>(
-                    kv_mxfp8_c4_ag, kv_mxfp8_all, c4_trim_off, M, M_sp_stride);
+                ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                    ds41::prefill_cqsp64::rt_cyclic4_unpack_kv_mxfp8_kernel<decltype(w)::value><<<ub_kv, 256, 0, stream_>>>(
+                        kv_mxfp8_c4_ag, kv_mxfp8_all, c4_trim_off, M, M_sp_stride);
+                });
                 if (M_q == 0) {
                     int win_commit_contig = (M > 1) ? 1 : 0;
                     if (win_commit_contig && M > kSwaWindow) {
@@ -534,7 +539,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             const size_t q_local_cap = static_cast<size_t>(cfg_.max_batch_tokens) * H_local * kHeadDim * sizeof(__nv_bfloat16);
             if (sp_cyclic4) {
                 const size_t qkv_q_bytes_p15k = static_cast<size_t>(M_sp_stride) * ds41::prefill_p15k::kSpQkvAgMxfp8RowBytes;
-                if (kQLoraRank == 1280 && kHeadDim == 512 && (4u * qkv_q_bytes_p15k <= q_local_cap)) {
+                if (kQLoraRank == 1280 && kHeadDim == 512 && (static_cast<size_t>(sp_ranks()) * qkv_q_bytes_p15k <= q_local_cap)) {
                     // Pass 16H: Cyclic-4 1,856 B MXFP8 QKV AllGather (-21.1% wire + deletes standalone pack kernel, 0-ULP!)
                     uint8_t* packed_all = reinterpret_cast<uint8_t*>(d_q_local_);
                     uint8_t* packed_q   = packed_all + static_cast<size_t>(R) * qkv_q_bytes_p15k;
@@ -551,7 +556,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                     if (!check_cuda(ds41::prefill_p15k::launch_p15k_c4_unpack_qkv_ag_mxfp8(
                             packed_all, d_act_fp8_, d_act_scale_, d_kv_win_cur_,
-                            c4_trim_off, M, delta_q, M_sp_stride, stream_),
+                            c4_trim_off, M, delta_q, M_sp_stride, stream_, sp_ranks()),
                             "launch_p15k_c4_unpack_qkv_ag_mxfp8", err_out)) {
                         return false;
                     }
@@ -1229,13 +1234,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                     c4_local_topk_ptr_       = d_topk_q;
                     c4_local_topk_n_ptr_     = d_topk_n_q;
-                    c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
+                    c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks());
                     c4_local_topk_m_sp_      = M_sp_q;
                     c4_local_topk_src_layer_ = layer_id;
                     if (layer_id == kCandidateSourceLayer) {
                         c4_local_cand_blk_ptr_ = d_cand_blk_q;
                         c4_local_cand_cnt_ptr_ = d_cand_cnt_q;
-                        c4_local_cand_l0_      = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
+                        c4_local_cand_l0_      = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks());
                         c4_local_cand_m_sp_    = M_sp_q;
                         c4_local_cand_valid_   = true;
                     }
@@ -1261,7 +1266,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                         c4_local_topk_ptr_       = l36_tk;
                         c4_local_topk_n_ptr_     = l36_tkn;
-                        c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
+                        c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks());
                         c4_local_topk_m_sp_      = M_sp_q;
                         c4_local_topk_src_layer_ = layer_id;
                     }
@@ -1308,10 +1313,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 const bool c4_idx_fused_ag =
                     (!dec_cqsp64_local_idx) &&
                     ds41::cyclic4_ced::env_ced_c4_fused_idx_ag() &&
-                    (5u * c4_idx_q_bytes <= c4_idx_o_cap_bytes);
+                    (static_cast<size_t>(sp_ranks() + 1) * c4_idx_q_bytes <= c4_idx_o_cap_bytes);
                 uint8_t* c4_idx_packed_all = c4_idx_fused_ag ? c4_idx_o_base : nullptr;
                 int32_t* topk_ag_all = c4_idx_fused_ag
-                    ? reinterpret_cast<int32_t*>(c4_idx_packed_all + 4u * c4_idx_q_bytes)
+                    ? reinterpret_cast<int32_t*>(c4_idx_packed_all + static_cast<size_t>(sp_ranks()) * c4_idx_q_bytes)
                     : reinterpret_cast<int32_t*>(c4_idx_o_base);
                 const bool use_ded_c4_tk =
                     use_dec_cqsp64 && (!dec_cqsp64_local_idx) &&
@@ -1330,7 +1335,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                   : (topk_ag_all + static_cast<size_t>(R) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK)));
                 int32_t* topk_n_all  = c4_idx_fused_ag
                     ? (topk_ag_all + static_cast<size_t>(M_sp_q_stride) * kIndexTopK)
-                    : (topk_ag_all + static_cast<size_t>(4) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK);
+                    : (topk_ag_all + static_cast<size_t>(sp_ranks()) * static_cast<size_t>(M_sp_q_stride) * kIndexTopK);
                 int32_t* topk_n_sp_q = dec_cqsp64_local_idx
                     ? d_topk_n_q
                     : (c4_ded_local_topk_direct
@@ -1344,7 +1349,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 int32_t* cblk_sp_q = d_c4_cblk_sp_;
                 int32_t* ccnt_sp_q = d_c4_ccnt_sp_;
                 if (reuse_local_cand && !is_full_scan_layer) {
-                    const int cand_off = ds41::cyclic4_ced::c4_l_start(c4_q_off, R) - c4_local_cand_l0_;
+                    const int cand_off = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks()) - c4_local_cand_l0_;
                     cblk_sp_q = c4_local_cand_blk_ptr_ + static_cast<size_t>(cand_off) * kCandidateTopKBlocks;
                     ccnt_sp_q = c4_local_cand_cnt_ptr_ + cand_off;
                 } else if (dec_cqsp64_local_idx && layer_id == kCandidateSourceLayer) {
@@ -1355,12 +1360,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (!use_dec_cqsp64) {
                         const unsigned int gb = static_cast<unsigned int>(
                             std::min<size_t>(96u, (static_cast<size_t>(M_sp_q) * 85u + 255u) / 256u));
-                        ds41::cyclic4_ced::rt_cyclic4_gather_qr_kernel<<<gb, 256, 0, stream_>>>(
-                            d_act_fp8_, d_act_scale_, qr_fp8_sp_q, qr_sc_sp_q, c4_q_off, R, M_sp_q);
+                        ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                            ds41::cyclic4_ced::rt_cyclic4_gather_qr_kernel<decltype(w)::value><<<gb, 256, 0, stream_>>>(
+                                d_act_fp8_, d_act_scale_, qr_fp8_sp_q, qr_sc_sp_q, c4_q_off, R, M_sp_q);
+                        });
                     }
                     if (!reuse_local_cand && !is_full_scan_layer) {
-                        ds41::cyclic4_ced::rt_cyclic4_gather_cand_kernel<<<dim3((kCandidateTopKBlocks + 255) / 256, M_sp_q), 256, 0, stream_>>>(
-                            d_cand_blk_q, d_cand_cnt_q, cblk_sp_q, ccnt_sp_q, c4_q_off, R, M_sp_q, kCandidateTopKBlocks);
+                        ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                            ds41::cyclic4_ced::rt_cyclic4_gather_cand_kernel<decltype(w)::value>
+                                <<<dim3((kCandidateTopKBlocks + 255) / 256, M_sp_q), 256, 0, stream_>>>(
+                                d_cand_blk_q, d_cand_cnt_q, cblk_sp_q, ccnt_sp_q, c4_q_off, R, M_sp_q, kCandidateTopKBlocks);
+                        });
                     }
                     if (!check_cuda(launch_linear_fp8_prequant(qr_fp8_sp_q, qr_sc_sp_q, lw.idx_wq_b, d_iq_, true,
                                                                M_sp_q, kIndexHeads * kIndexHeadDim, kQLoraRank, 0, 0, stream_,
@@ -1425,13 +1435,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     // Pass 24B: ZERO idx_ag on L20, L24, L28, L32! Keep local topk & L20 cand_blocks in place!
                     c4_local_topk_ptr_       = topk_sp_q;
                     c4_local_topk_n_ptr_     = topk_n_sp_q;
-                    c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
+                    c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks());
                     c4_local_topk_m_sp_      = M_sp_q;
                     c4_local_topk_src_layer_ = layer_id;
                     if (layer_id == kCandidateSourceLayer) {
                         c4_local_cand_blk_ptr_ = cblk_sp_q;
                         c4_local_cand_cnt_ptr_ = ccnt_sp_q;
-                        c4_local_cand_l0_      = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
+                        c4_local_cand_l0_      = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks());
                         c4_local_cand_m_sp_    = M_sp_q;
                         c4_local_cand_valid_   = true;
                     }
@@ -1452,8 +1462,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                         const unsigned int ub_tk = static_cast<unsigned int>(
                             std::min<size_t>(96u, (static_cast<size_t>(M_q) * ds41::cyclic4_ced::kC4IdxTopkRowU4 + 255u) / 256u));
-                        ds41::cyclic4_ced::rt_cyclic4_unpack_idx_topk_kernel<<<ub_tk, 256, 0, stream_>>>(
-                            c4_idx_packed_all, d_topk_q, d_topk_n_q, c4_q_off, M_q, M_sp_q_stride);
+                        ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                            ds41::cyclic4_ced::rt_cyclic4_unpack_idx_topk_kernel<decltype(w)::value><<<ub_tk, 256, 0, stream_>>>(
+                                c4_idx_packed_all, d_topk_q, d_topk_n_q, c4_q_off, M_q, M_sp_q_stride);
+                        });
                     } else {
                         if (!check_cuda(cudaPeekAtLastError(), "run_attention_sublayer c4 indexer pre-ag", err_out)) {
                             return false;
@@ -1464,10 +1476,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                         const unsigned int ub_tk = static_cast<unsigned int>(
                             std::min<size_t>(96u, (static_cast<size_t>(M_q) * kIndexTopK + 255u) / 256u));
-                        ds41::cyclic4_ced::rt_cyclic4_unpack_i32_rows_kernel<<<ub_tk, 256, 0, stream_>>>(
-                            topk_ag_all, d_topk_q, c4_q_off, M_q, M_sp_q_stride, kIndexTopK);
-                        ds41::cyclic4_ced::rt_cyclic4_unpack_i32_rows_kernel<<<(M_q + 255) / 256, 256, 0, stream_>>>(
-                            topk_n_all, d_topk_n_q, c4_q_off, M_q, M_sp_q_stride, 1);
+                        ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                            ds41::cyclic4_ced::rt_cyclic4_unpack_i32_rows_kernel<decltype(w)::value><<<ub_tk, 256, 0, stream_>>>(
+                                topk_ag_all, d_topk_q, c4_q_off, M_q, M_sp_q_stride, kIndexTopK);
+                            ds41::cyclic4_ced::rt_cyclic4_unpack_i32_rows_kernel<decltype(w)::value><<<(M_q + 255) / 256, 256, 0, stream_>>>(
+                                topk_n_all, d_topk_n_q, c4_q_off, M_q, M_sp_q_stride, 1);
+                        });
                     }
                     if (layer_id == kCandidateSourceLayer && max_c_len_q >= ds41::longctx::cand::max_keys) {
                         // IQ is dead. Its padded row holds exactly one candidate row.
@@ -1477,8 +1491,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         auto gather_rows = [&](int32_t* local, int32_t* global, int cols) {
                             const size_t bytes = static_cast<size_t>(M_sp_q_stride) * cols * sizeof(int32_t);
                             if (!run_sp_allgather_bytes(local, gathered, bytes, stream_, err_out)) return false;
-                            ds41::cyclic4_ced::rt_cyclic4_unpack_i32_rows_kernel<<<96, 256, 0, stream_>>>(
-                                gathered, global, c4_q_off, M_q, M_sp_q_stride, cols);
+                            ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                                ds41::cyclic4_ced::rt_cyclic4_unpack_i32_rows_kernel<decltype(w)::value><<<96, 256, 0, stream_>>>(
+                                    gathered, global, c4_q_off, M_q, M_sp_q_stride, cols);
+                            });
                             return true;
                         };
                         if (!gather_rows(cblk_sp_q, d_cand_blk_q, kCandidateTopKBlocks) ||
@@ -1508,7 +1524,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                         c4_local_topk_ptr_       = retained_tk;
                         c4_local_topk_n_ptr_     = retained_tkn;
-                        c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R);
+                        c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks());
                         c4_local_topk_m_sp_      = M_sp_q;
                         c4_local_topk_src_layer_ = layer_id;
                     }
@@ -2126,7 +2142,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             const int32_t* pos_fa_cq  = use_dec_cqsp64 ? (d_c4_pos_sp_ + delta_sp_r) : (d_positions_ + sp_ro);
             const int32_t* topk_fa_cq   = d_comp_topk_ + sp_ro * kIndexTopK;
             const int32_t* topk_n_fa_cq = d_comp_topk_n_ + sp_ro;
-            const int l_now_c4 = use_dec_cqsp64 ? ds41::cyclic4_ced::c4_l_start(c4_q_off, R) : 0;
+            const int l_now_c4 = use_dec_cqsp64 ? ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks()) : 0;
             if (use_dec_cqsp64 && ratio > 0) {
                 const int tk_off = l_now_c4 - c4_local_topk_l0_;
                 topk_fa_cq   = c4_local_topk_ptr_ + static_cast<size_t>(tk_off) * kIndexTopK;
@@ -2763,11 +2779,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     if (sp_active) {
         // Pass 6B/7A/15M fallback (DS41_SP_WO_A2A=0 or sharded test pack): FP32 ReduceScatter -> RNE BF16!
         if (sp_cyclic4) {
-            const size_t c4_pad = static_cast<size_t>(M_sp_q_stride) * 4u;
+            const size_t c4_pad = static_cast<size_t>(M_sp_q_stride) * static_cast<size_t>(sp_ranks());
             const unsigned int pb = static_cast<unsigned int>(
                 std::min<size_t>(96u, (c4_pad * static_cast<size_t>(kHiddenSize >> 2) + 255u) / 256u));
-            ds41::cyclic4_ced::rt_cyclic4_pack_f32_rows_kernel<<<pb, 256, 0, stream_>>>(
-                d_attn_out, d_shared_out_, c4_q_off, M_q, M_sp_q_stride, kHiddenSize);
+            ds41::comm::ring_dispatch_world(sp_ranks(), [&](auto w) {
+                ds41::cyclic4_ced::rt_cyclic4_pack_f32_rows_kernel<decltype(w)::value><<<pb, 256, 0, stream_>>>(
+                    d_attn_out, d_shared_out_, c4_q_off, M_q, M_sp_q_stride, kHiddenSize);
+            });
             if (!check_cuda(cudaPeekAtLastError(), "rt_cyclic4_pack_f32_rows_kernel", err_out)) {
                 return false;
             }
@@ -2802,7 +2820,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             : cert_screen ? static_cast<size_t>(lw.cert_router.rows) * static_cast<size_t>(lw.cert_router.cols)
                           : static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u;
         namespace rr = ds41::tp3_rank2;
-        if (rr::router_pass(tp3_router_rank2_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)) {
+        if (rr::router_pass(tp3_router_rank2_rows_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)) {
             // Only rank 2 reads the gate here, always the bf16 one, and it has room for all three spans.
             const auto pf = l2pf_windows::attn_ar_router_rank2_plan(
                 weights_->rank() == rr::kRouterRank,

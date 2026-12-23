@@ -82,15 +82,23 @@ constexpr uint64_t startup_tag(bool l14, bool mhc) noexcept {
 }
 
 // --- DS41_TP3_ROUTER_RANK2 ---------------------------------------------------
-// Default ON (1) on three ranks, ignored elsewhere; "0" disables.
+// Three ranks only, ignored elsewhere. "1" (default): decode passes of 1..16 rows. "2": 1..32 rows. "0": off.
 inline constexpr const char* kRouterEnv = "DS41_TP3_ROUTER_RANK2";
-constexpr bool parse_router(const char* v) noexcept {
-    return v == nullptr || v[0] == '\0' || (v[0] == '1' && v[1] == '\0');
-}
-inline bool router_requested(int world) noexcept { return applies(world) && parse_router(std::getenv(kRouterEnv)); }
-
 inline constexpr int kRouterRank    = 2;
-inline constexpr int kRouterMaxRows = 16; // up to here the top-6 kernel and the ring packet are the small ones
+inline constexpr int kRouterRows    = 16;
+inline constexpr int kRouterMaxRows = 32; // with "2", where the co-scheduled grid takes its last one-wave layout
+
+constexpr bool router_recognised(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || (v[0] >= '0' && v[0] <= '2' && v[1] == '\0');
+}
+// The most rows a pass may have to be routed on rank 2. 0 is off, also for a value that is not recognised.
+constexpr int parse_router_rows(const char* v) noexcept {
+    if (!router_recognised(v)) return 0;
+    if (v == nullptr || v[0] == '\0' || v[0] == '1') return kRouterRows;
+    return v[0] == '2' ? kRouterMaxRows : 0;
+}
+inline int router_requested_rows(int world) noexcept { return applies(world) ? parse_router_rows(std::getenv(kRouterEnv)) : 0; }
+inline bool router_requested(int world) noexcept { return router_requested_rows(world) > 0; }
 
 // What one rank sends for M rows: M x 6 int32 ids, then M x 6 float weights. Rank 2's top-6 kernel writes
 // both straight into its packet. The packets of ranks 0 and 1 have the same size and nobody reads them.
@@ -102,16 +110,19 @@ constexpr size_t router_packet_bytes(int M) noexcept { return static_cast<size_t
 constexpr size_t router_weights_off(int M) noexcept { return static_cast<size_t>(M) * kRouterIdsRowBytes; }
 // Where rank 2's packet starts in the gathered buffer.
 constexpr size_t router_gathered_off(int M) noexcept { return static_cast<size_t>(kRouterRank) * router_packet_bytes(M); }
-inline constexpr size_t kRouterTxBytes = router_packet_bytes(kRouterMaxRows);
-inline constexpr size_t kRouterRxBytes = 3u * kRouterTxBytes;
+// Buffers for passes of up to `rows` rows: one packet, and the three gathered ones.
+constexpr size_t router_tx_bytes(int rows) noexcept { return router_packet_bytes(rows); }
+constexpr size_t router_rx_bytes(int rows) noexcept { return 3u * router_packet_bytes(rows); }
 
-// The passes that route on rank 2. Only terms that are equal on all ranks: each such pass has one more exchange.
-constexpr bool router_pass(bool on, int M, bool sp_active, bool prefill_kernels, bool vision_bias) noexcept {
-    return on && M >= 1 && M <= kRouterMaxRows && !sp_active && !prefill_kernels && !vision_bias;
+// The passes that route on rank 2, `max_rows` from parse_router_rows(). Only terms that are equal on all ranks:
+// each such pass has one more exchange.
+constexpr bool router_pass(int max_rows, int M, bool sp_active, bool prefill_kernels, bool vision_bias) noexcept {
+    return M >= 1 && M <= max_rows && !sp_active && !prefill_kernels && !vision_bias;
 }
 // A tag of its own, so the digest of DS41_TP3_RANK2_BALANCE alone does not change. 0 leaves the digest alone.
-constexpr uint64_t router_startup_tag(bool on) noexcept {
-    return on ? (0x5450335252000000ULL | (static_cast<uint64_t>(kRouterMaxRows) << 8) | static_cast<uint64_t>(kRouterRowBytes)) : 0ULL;
+// The row limit is part of it: a rank with "1" and one with "2" would count other exchanges at 17..32 rows.
+constexpr uint64_t router_startup_tag(int max_rows) noexcept {
+    return max_rows > 0 ? (0x5450335252000000ULL | (static_cast<uint64_t>(max_rows) << 8) | static_cast<uint64_t>(kRouterRowBytes)) : 0ULL;
 }
 
 // ============================================================================

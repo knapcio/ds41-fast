@@ -118,6 +118,7 @@ int main() {
         "DS41_BUDGET_FINISH_WEIGHT",
         "DS41_C1_K8_UNLOCK_TP3",
         "DS41_TP3_ROUTER_RANK2",
+        "DS41_TP3_CYCLIC3_CED",
         "DS41_TP3_QTAIL_HEADS",
         "DS41_PREFILL_CSA2_PRUNE",
         "DS41_PF_CSA2_PRUNE",

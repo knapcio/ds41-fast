@@ -72,7 +72,6 @@
 1 26_moe.cuh: M <= 8192
 3 26_moe.cuh: M <= 96
 1 26_moe.cuh: M <= ds41::comm::kRingWormholeHighMMaxM
-1 26_moe.cuh: M <= ds41::decode_fused::kSharedW1W3P12MaxM
 1 26_moe.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 1 26_moe.cuh: M <= ds41::p20bd::env_cert_int8_router_cosched_max_m()
 1 26_moe.cuh: M <= ds41::p20bd::env_cert_int8_router_max_m()
@@ -80,6 +79,7 @@
 1 26_moe.cuh: M <= m192::max_m
 2 26_moe.cuh: M <= p13c_max_m
 2 26_moe.cuh: M <= sh_max_m
+1 26_moe.cuh: M <= sh_p12_max_m
 1 26_moe.cuh: M <= sharded_max_m_
 6 26_moe.cuh: M > 1024
 3 26_moe.cuh: M > 128
@@ -257,6 +257,7 @@
 1 ds41_prefill_cqsp64_enc.cuh: M_sp >= 2048
 1 ds41_prefill_cqsp64_enc.cuh: kCqsp64KvPageTokens = 64
 2 ds41_prefill_cqsp64_enc.cuh: kMaxE4m3Bf2 = 0
+1 ds41_prefill_cyclic4_ced.cuh: kCyclic3MinRows = 500
 1 ds41_prefill_ldmatrix_moe.cuh: M <= 4096
 1 ds41_prefill_mhc_direct_ag.cuh: M >= 3072
 1 ds41_prefill_mhc_direct_ag.cuh: Mb <= 8192

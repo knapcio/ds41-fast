@@ -11,7 +11,7 @@
 //         The layers rotate through eight sets of weights (94 MB), so each one misses L2. The arms alternate
 //         in every repetition. `noise` is the old grid against itself.
 //
-//   rank 2  DS41_TP3_ROUTER_RANK2 at width 768, up to 16 rows. Rank 2 launches only the 48 router CTAs of that grid and
+//   rank 2  DS41_TP3_ROUTER_RANK2 at width 768: `1` is up to 16 rows, `2` up to 32. Rank 2 launches only the 48 router CTAs of that grid and
 //         sends the routed experts; ranks 0 and 1 build the CSR from them and never read the gate. On all ranks the
 //         shared expert runs alone on a second stream. Bits: scores, W1/W3 and CSR of both roles against the old
 //         grid. Time: what ranks 0 and 1 save per layer with a gather of --gather-us (default 8), and how long rank 2
@@ -37,6 +37,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -76,6 +77,7 @@ constexpr int kTp3 = moe_w2::kTp3InterPerRank, kTp4 = kMoeInterPerRank; // 768, 
 constexpr int kMaxM = 32, kLayers = 40, kCopies = 8, kWarmup = 5;
 constexpr double kGateUs = 5.0; // per layer, for a grid to be worth its default
 constexpr double kRank2GateUs = 10.0; // per layer on ranks 0 and 1, for DS41_TP3_ROUTER_RANK2 to be worth a three-node run
+static_assert(kMaxM == ds41::tp3_rank2::kRouterMaxRows);
 static_assert(kLayers % kCopies == 0, "the last layer must read the last copy");
 
 // The third arm is only for this bench at up to 16 rows.
@@ -148,7 +150,7 @@ struct Bench {
     Buf<uint8_t> out, sc, slot{kMaxM * kTopK};
     Buf<int32_t> ids{kMaxM * kTopK}, active{kE}, offs{kE + 1}, rows{kMaxM * kTopK}, pairs{kMaxM * kTopK}, count{1};
     Buf<uint32_t> arrive, ctr{64}; // the kernels reset these themselves
-    Buf<uint8_t> tx{rr::kRouterTxBytes}, rx{rr::kRouterRxBytes}; // rank 2's packet, and the three gathered ones
+    Buf<uint8_t> tx{rr::router_tx_bytes(kMaxM)}, rx{rr::router_rx_bytes(kMaxM)}; // rank 2's packet, and the three gathered ones
 
     explicit Bench(int w)
         : width(w), gu(static_cast<size_t>(2 * kMaxM) * w), out(static_cast<size_t>(kMaxM) * w),
@@ -235,6 +237,7 @@ struct Bench {
         if (role != Role::Packet) {
             CHECK_CUDA(cudaEventRecord(fork, s));
             CHECK_CUDA(cudaStreamWaitEvent(side, fork, 0));
+            // P12 at every row count, as the engine does on these passes (otherwise only up to 24 rows).
             CHECK_CUDA(df::launch_shared_w1w3_swiglu_quant_p12(a.p, sa.p, w.w1.p, w.s1.p, w.w3.p, w.s3.p, gu.p, arrive.p, out.p, sc.p,
                                                                m, width, kH, side, pdl));
             CHECK_CUDA(cudaEventRecord(join, side));
@@ -369,7 +372,7 @@ size_t check_rank2(Bench& b, int m) {
     for (int copy : {0, kCopies - 1}) {
         const Bytes ref = b.run(kBase, copy, m, 0);
         const size_t scores = static_cast<size_t>(m) * kE * 4; // the first output
-        for (int pdl = 0; pdl <= 1; ++pdl) {
+        for (int pdl = 0; pdl <= (m <= df::kPdlMaxM ? 1 : 0); ++pdl) {
             b.poison(m);
             CHECK_CUDA(cudaMemsetAsync(b.tx.p, 0xCC, b.tx.n, b.s));
             b.rank2_layer(Role::Rank2, copy, copy, m, pdl, -1);
@@ -489,7 +492,6 @@ size_t time_rank2(Bench& b, const std::vector<int>& rows, int reps, double gathe
     const long long gather_ns = std::llround(gather_us * 1000.0);
     size_t bad = 0;
     for (const int m : rows) {
-        if (m > rr::kRouterMaxRows) continue;
         // What ranks 0 and 1 read as rank 2's packet: the routing of the last layer, checked against the old grid below.
         const Bytes ref = b.run(kBase, kCopies - 1, m, 0);
         b.rank2_layer(Role::Packet, kCopies - 1, kCopies - 1, m, 0, -1);
@@ -563,7 +565,7 @@ int main(int argc, char** argv) {
     int reps = 60;
     double gather_us = 8.0;
     bool check_only = false;
-    std::vector<int> rows = {1, 4, 6, 8, 16, 17, 24, 32};
+    std::vector<int> rows = {1, 4, 6, 8, 16, 17, 20, 24, 32};
     for (int i = 1; i < argc; ++i) {
         if (i + 1 < argc && std::strcmp(argv[i], "--reps") == 0) reps = std::atoi(argv[++i]);
         else if (i + 1 < argc && std::strcmp(argv[i], "--rows") == 0) rows = parse_rows(argv[++i]);
@@ -592,14 +594,13 @@ int main(int argc, char** argv) {
         for (const int m : rows) diffs += check_bits(b, m);
         if (diffs == 0) std::printf("%s[PASS] width %d: 0 bits differ from the old grid at all row counts, with and without PDL\n", width == kTp3 ? "\n" : "", width);
         size_t rank2_diffs = 0;
-        const bool any_rank2 = width == kTp3 && std::any_of(rows.begin(), rows.end(), [](int m) { return m <= rr::kRouterMaxRows; });
-        if (any_rank2) {
-            for (const int m : rows) rank2_diffs += m <= rr::kRouterMaxRows ? check_rank2(b, m) : 0;
+        if (width == kTp3) {
+            for (const int m : rows) rank2_diffs += check_rank2(b, m);
             if (rank2_diffs == 0) std::printf("[PASS] rank 2 routes: router alone, shared expert alone and the CSR from the packet have 0 bits of difference\n");
         }
         bad += diffs + rank2_diffs;
         if (!check_only && diffs == 0) bad += time_width(b, rows, reps, width == kTp3 ? tp3 : tp4);
-        if (!check_only && any_rank2 && rank2_diffs == 0) bad += time_rank2(b, rows, reps, gather_us, rank2);
+        if (!check_only && width == kTp3 && rank2_diffs == 0) bad += time_rank2(b, rows, reps, gather_us, rank2);
     }
     if (bad != 0) { std::printf("[FAIL] %zu bits differ\n", bad); return 1; }
     if (check_only) return 0;
@@ -608,10 +609,11 @@ int main(int argc, char** argv) {
     const auto has_rows = [&](int lo, int hi) { return std::any_of(rows.begin(), rows.end(), [&](int m) { return m >= lo && m <= hi; }); };
     if (has_rows(1, 16)) verdict(tp3, 1, 16, "DS41_TP3_ROUTER_ONE_WAVE bit 1 (five per SM, 1-16 rows, default on)");
     if (has_rows(17, 32)) verdict(tp3, 17, 32, "DS41_TP3_ROUTER_ONE_WAVE bit 2 (16-column tiles, 17-32 rows, default on)");
-    if (!rank2.empty()) {
+    for (const auto& [value, lo, hi] : {std::array<int, 3>{1, 1, rr::kRouterRows}, {2, rr::kRouterRows + 1, rr::kRouterMaxRows}}) {
+        if (!has_rows(lo, hi)) continue;
         std::string stop;
-        for (const Row& r : rank2) if (r.saved < kRank2GateUs) stop += (stop.empty() ? "" : ",") + std::to_string(r.m);
-        std::printf("DS41_TP3_ROUTER_RANK2: %s. The gate is %.0f us per layer saved on ranks 0 and 1; rows below it: %s\n",
+        for (const Row& r : rank2) if (r.m >= lo && r.m <= hi && r.saved < kRank2GateUs) stop += (stop.empty() ? "" : ",") + std::to_string(r.m);
+        std::printf("DS41_TP3_ROUTER_RANK2=%d, rows %d-%d: %s. The gate is %.0f us per layer saved on ranks 0 and 1; rows below it: %s\n", value, lo, hi,
                     stop.empty() ? "GO, try it on three nodes" : "STOP at some rows", kRank2GateUs, stop.empty() ? "none" : stop.c_str());
     }
     return 0;

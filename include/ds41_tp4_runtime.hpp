@@ -1948,7 +1948,7 @@ public:
         return ds41::tp3_rank2::startup_tag(tp3_l14_balance_, tp3_mhc_balance_);
     }
     uint64_t tp3_router_rank2_startup_tag() const noexcept {
-        return ds41::tp3_rank2::router_startup_tag(tp3_router_rank2_);
+        return ds41::tp3_rank2::router_startup_tag(tp3_router_rank2_rows_);
     }
     uint64_t tp3_qtail_startup_tag() const noexcept { return ds41::tp3_rank2::qtail_startup_tag(tp3_qtail_); }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
@@ -3285,9 +3285,9 @@ private:
     unsigned                early_mask_ = 0u;
     bool                    tp3_l14_balance_ = false; // DS41_TP3_RANK2_BALANCE: what of it runs
     bool                    tp3_mhc_balance_ = false;
-    bool                    tp3_router_rank2_ = false;    // DS41_TP3_ROUTER_RANK2, after the checks of init
-    uint8_t*                d_router_r2_tx_ = nullptr;    // [16 x 48 B], this rank's packet
-    uint8_t*                d_router_r2_rx_ = nullptr;    // [3 x 16 x 48 B]
+    int                     tp3_router_rank2_rows_ = 0;   // DS41_TP3_ROUTER_RANK2 after the checks of init: up to how many rows
+    uint8_t*                d_router_r2_tx_ = nullptr;    // [rows x 48 B], this rank's packet
+    uint8_t*                d_router_r2_rx_ = nullptr;    // [3 x rows x 48 B]
     ds41::tp3_rank2::QtailPolicy tp3_qtail_{};        // DS41_TP3_QTAIL_HEADS, all zero unless it runs
     __nv_bfloat16*          d_qtail_stage_ = nullptr; // the heads of ranks 0 and 1 on their way to the send slot
     unsigned                early_init_mask_ = 0u;

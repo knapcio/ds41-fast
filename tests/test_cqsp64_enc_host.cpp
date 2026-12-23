@@ -259,7 +259,10 @@ void test_cqsp64_layout_and_memory_accounting() {
         CHECK(!cqsp64_scratch_fits(s, s, m, 4)); // the four-rank buffers would overflow
         CHECK(cqsp64_scratch_fits(m * 3 / 8, m * 3 / 8, m, 3) && !cqsp64_scratch_fits(m * 3 / 8 + 1, m * 3 / 8 + 1, m, 3));
     }
-    CHECK(!dec_cqsp64_scratch_fits(4096, 1366, 1366, 16384, 3)); // Cyclic-4: four ranks only
+    // The cyclic tail of three ranks (DS41_TP3_CYCLIC3_CED): its longest pass has 2541 rows, 848 per rank.
+    for (int m : {4096, 8192, 16384}) CHECK(dec_cqsp64_scratch_fits(2541, 848, 847, m, 3) && dec_cqsp64_scratch_fits(382, 128, 128, m, 3));
+    CHECK(!dec_cqsp64_scratch_fits(4096, 1537, 1537, 4096, 3)); // 1536 rows of 32768 columns fill 4096 x 24 heads
+    CHECK(!dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 1) && !dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 2));
 
     // Memory accounting:
     // Case A: Unsharded rank*.ds41 (default pack_model_1214.py) -> 0 extra RAM!

@@ -52,7 +52,7 @@ These switches matter only with three Sparks, or work differently there. None of
 | `DS41_SP_PREFILL` | `1` | `0` returns to one all-reduce of all rows per sublayer |
 | `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
-| `DS41_TP3_ROUTER_RANK2` | `1` | Rank 2 computes the MoE router for all three ranks in decode passes up to 16 rows, with one more small exchange per layer (`0` disables). The output stays bit-identical |
+| `DS41_TP3_ROUTER_RANK2` | `1` | Rank 2 computes the MoE router for all three ranks in decode passes up to 16 rows, with one more small exchange per layer (`0` disables). `2` extends it to 32 rows and is not tested on three Sparks yet. The output stays bit-identical |
 | `DS41_TP3_QTAIL_HEADS` | `auto` | Rank 2 computes the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and sends them over the ring (`2`, `4`, `6` fix the count; `0` disables). The output stays bit-identical |
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | `327680` | From this size on the attention all-reduce takes two rounds instead of one hop. 20,480 bytes are one row, so the default is 16 rows. The MoE all-reduce has its own limit, `DS41_DECODE_RSAG_MIN_BYTES`, `524288` (26 rows) |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | `1` holds the weight prefetch of the two-round MoE all-reduce back until the first round is done |
@@ -62,6 +62,7 @@ These switches matter only with three Sparks, or work differently there. None of
 | `DS41_C1_K8_UNLOCK_TP3` | `1` | A single stream with reliable drafts verifies eight at once instead of seven. `0` turns it off |
 | `DS41_TP3_ROUTER_ONE_WAVE` | `3` | Up to 32 rows, the router and shared-expert launch fits on 48 SMs in one wave (`1` = 1–16 rows five-per-SM, `2` = 17–32 rows 16-column tiles, `3` = both, `0` = old grid). The output stays bit-identical |
 | `DS41_DEC_CQSP64` | `1` | Attention of the decoder layers in split prefill of one prompt: each rank computes all 64 heads for its own third of the rows, as in the encoder layers. `0` returns to 24, 24 and 16 heads for all rows, with an FP32 sum per layer |
+| `DS41_TP3_CYCLIC3_CED` | `0` | `1` deals the rows of the decoder tail out to the ranks one by one, so that each layer computes only the rows it needs. Not tested on three Sparks yet. The output is meant to stay bit-identical. [Details](tuning.md#prefill--ced-defaults) |
 | `DS41_PP_LOCAL_B` | `1` | Chunks above 8,192 rows: each rank starts the shared expert for its own third of the second half before the rows of the others arrive. `0` waits for them |
 | `DS41_TP3_AG_CHUNK_KB` | `4096` | A longer prefill all-gather runs in equal rounds of at most this size, so that one round is on the wire while the next one is copied. `0` returns to rounds of 12 MiB and a rest |
 | `DS41_FORCE_PREFILL_FAST` | `15` and bit `16` | Prefill is split over the ranks from 256 rows. `15` returns to 640, as with four ranks. Changes the output of some chunks [with images](#short-chunks-with-images) |
@@ -95,7 +96,7 @@ After the start, every rank logs `EXPERIMENTAL world_size=3`, `split prefill (pi
 
 - **Rows:** each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. All layers that run split use CQSP-64, which needs a pack without attention shards (the default). In a chunk of several prompts the last three layers do not, and above 7,167 rows the decoder layers of such a chunk do not either.
 - **Halves:** a chunk of 7,168 rows or more is cut in two, so that one half computes while the other is on the wire: 4224 + 3968 rows of 8,192, and 9216 + 7168 of 16,384. Two chunks of 16,384 can run as a pair (paired 32K). If the log says `off`, a chunk runs as one batch.
-- **Shorter chunks and the decoder tail:** they run as one batch. Above 384 rows they take the tiled MoE kernels, and four ranks do so above 768. The lower limit is for chunks such as the 593 rows of four short prompts; it is an estimate, not a measurement on three Sparks. If the log says `p13c`, they keep the kernel for few rows, which is exact but slower on long chunks. `DS41_PREFILL_MOE_P13C_MAX_M`, equal on every rank, moves the limit.
+- **Shorter chunks and the decoder tail:** they run as one batch. Above 384 rows they take the tiled MoE kernels, and four ranks do so above 768. The lower limit is for chunks such as the 593 rows of four short prompts; it is an estimate, not a measurement on three Sparks. If the log says `p13c`, they keep the kernel for few rows, which is exact but slower on long chunks. `DS41_PREFILL_MOE_P13C_MAX_M`, equal on every rank, moves the limit. The tail drops rows it no longer needs at layers 20, 24, 28 and 32, or at every layer with `DS41_TP3_CYCLIC3_CED=1`.
 - **Engram:** each rank gets only the rows of its own third, about 11 MiB per peer and layer for 16,384 rows instead of 192 MiB. They travel over the host links, so `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows.
 
 ### Compare the prefill switches
@@ -141,7 +142,7 @@ More tests check single parts with three-rank sizes, each on one Spark:
 
 `make bench-tp3-wob-rowslices-gpu` is a measurement, not a test. It takes a few seconds and tells whether starting part of `wo_b` during the network wait would save more than 10 µs per layer. The engine does not do that yet.
 
-`make bench-tp3-router-shared-gpu` compares every bit of the two grids of `DS41_TP3_ROUTER_ONE_WAVE` with the old one and times 40 layers of each with a cold L2 cache, on one Spark. The last lines say which bits of the switch should be on. It does the same for `DS41_TP3_ROUTER_RANK2`: the router alone on rank 2, and the shared expert plus the CSR from rank 2's packet on ranks 0 and 1, with a pause of `--gather-us` in place of the network.
+`make bench-tp3-router-shared-gpu` compares every bit of the two grids of `DS41_TP3_ROUTER_ONE_WAVE` with the old one and times 40 layers of each with a cold L2 cache, on one Spark. The last lines say which bits of the switch should be on. It does the same for `DS41_TP3_ROUTER_RANK2`: the router alone on rank 2, and the shared expert plus the CSR from rank 2's packet on ranks 0 and 1, with a pause of `--gather-us` in place of the network. The last lines have one verdict for `1` (up to 16 rows) and one for `2` (up to 32).
 
 `make bench-tp3-qtail-gpu` times `wq_b` with 24, 22, 20 and 18 heads on one Spark, and what rank 2 needs for the heads it takes over. It compares every bit first. The last line says whether 18 heads save at least 8 µs per layer at 6 rows, the limit below which `DS41_TP3_QTAIL_HEADS` is not worth a run on three nodes.
 

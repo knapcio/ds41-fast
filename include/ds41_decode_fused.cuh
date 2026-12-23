@@ -7239,7 +7239,7 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     return dispatch(i48, i8, i2, i3, i8);
 }
 
-// The router half of the launch above, for up to 16 rows: the same kernel with a grid of its first 48 CTAs.
+// The router half of the launch above, for up to 32 rows: the same kernel with a grid of its first 48 CTAs.
 // A CTA takes its role from its index, so none of them touches the shared expert and its pointers stay null.
 // `I_shared` picks the same instance as the full grid does, so the scores have the same bits.
 inline cudaError_t launch_binv_router_only_gemv_p17e(
@@ -7247,7 +7247,7 @@ inline cudaError_t launch_binv_router_only_gemv_p17e(
     int M, int I_shared, int K, cudaStream_t stream,
     int pdl_override = -1, int one_wave_override = -1
 ) {
-    if (M > 16) return cudaErrorInvalidValue;
+    if (M > 32) return cudaErrorInvalidValue;
     return launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         I_shared, X_bf16, W_router, router_raw_out, M, K, stream, pdl_override, one_wave_override, /*router_only=*/true);
