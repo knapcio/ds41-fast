@@ -44,6 +44,7 @@ struct PrefillSliceRun {
     std::chrono::steady_clock::time_point last_decode{};
     uint64_t prompt_id = 0u; // prompt whose prefill started last, and when
     std::chrono::steady_clock::time_point prompt_t0{};
+    ds41::prefill_slice::GraceHold grace{}; // DS41_PREFILL_SLICE_MAX_GAP_MS
     double max_slice_ms = 0.0;
     double sum_slice_ms = 0.0;
 

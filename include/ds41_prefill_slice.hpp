@@ -20,6 +20,7 @@
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -369,12 +370,18 @@ enum TestBits : int {
 // 32,768 tokens. Three ranks need 1.4 to 1.6 s for the short one, four ranks 1.0 to 1.3 s.
 inline constexpr int default_grace_ms(int world_size) noexcept { return world_size == 3 ? 1900 : 1500; }
 
+// Smallest DS41_PREFILL_SLICE_MAX_GAP_MS other than 0. Every piece costs all prompts a decode step.
+inline constexpr int kMinMaxGapMs = 300;
+
 struct Config {
     bool enabled = false;     // DS41_PREFILL_SLICE: follows DS41_PREFILL_SLICE_ADAPTIVE when unset (default 1)
     bool adaptive = false;    // DS41_PREFILL_SLICE_ADAPTIVE: inverse chunk-width layer slicing (default 1)
     int gap_ms = 250;         // DS41_PREFILL_SLICE_GAP_MS: largest visible pause of a resident stream
     int grace_ms = default_grace_ms(kWorldSize); // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
                               // of its start is never interrupted, whatever the gap target says
+    int max_gap_ms = 0;       // DS41_PREFILL_SLICE_MAX_GAP_MS: longest pause of a resident stream while a prompt
+                              // inside the grace runs; it is cut into as few equal pieces as that takes.
+                              // 0 (default): such a prompt is not cut
     int min_rows = 2048;      // DS41_PREFILL_SLICE_MIN_ROWS
     uint32_t force_mask = 0u; // DS41_PREFILL_SLICE_FORCE: fixed mask, also without decoders (tests)
     bool log = false;         // DS41_PREFILL_SLICE_LOG: one line per sliced chunk
@@ -394,6 +401,8 @@ struct Config {
         if (!c.enabled) c.adaptive = false;
         c.gap_ms = env_int("DS41_PREFILL_SLICE_GAP_MS", 250, 60, 5000);
         c.grace_ms = env_int("DS41_PREFILL_SLICE_GRACE_MS", default_grace_ms(world_size), 0, 5000);
+        c.max_gap_ms = env_int("DS41_PREFILL_SLICE_MAX_GAP_MS", 0, 0, 5000);
+        if (c.max_gap_ms > 0) c.max_gap_ms = std::max(c.max_gap_ms, kMinMaxGapMs);
         c.min_rows = env_int("DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20);
         c.force_mask = uint32_t(env_int("DS41_PREFILL_SLICE_FORCE", 0, 0, int(kCutMaskAll))) & kCutMaskAll;
         c.log = env_int("DS41_PREFILL_SLICE_LOG", 0, 0, 1) != 0;
@@ -421,6 +430,8 @@ struct CostModel {
     void note_tail(double ms) noexcept {
         if (ms > 0.0) tail_ms = std::clamp(blend(tail_ms, std::min(ms, 3.0 * tail_ms)), 5.0, 2000.0);
     }
+    // Last piece of a prompt, begun before L20: some encoder layers and the tail in one time.
+    void note_rest(int rows, int layers, double ms) noexcept { note_slice(rows, layers, ms - tail_ms); }
     // First slice of a prompt: what it took beyond its layers.
     void note_start(double ms) noexcept {
         start_ms = std::clamp(blend(start_ms, std::min(ms, 3.0 * start_ms + 10.0)), 0.0, 500.0);
@@ -549,6 +560,30 @@ inline bool in_grace(const Config& cfg, const CostModel& cost, int layer, const 
     return cfg.grace_ms > 0 && since_start_ms + remaining_ms(cost, layer, k) <= double(cfg.grace_ms);
 }
 
+// Next cut of a chunk inside the grace (DS41_PREFILL_SLICE_MAX_GAP_MS), or 0. The rest of the chunk is
+// split into the fewest equal pieces that each leave room for one decode step within the gap. Equal
+// pieces give the smallest pause for that number of cuts, also when the estimates are off by a
+// common factor. A resume re-plans with one piece less to go.
+inline uint32_t plan_grace_cut(const Config& cfg, const CostModel& cost, int next_layer, const Chunk& k,
+                               int decoders) noexcept {
+    if (!cfg.enabled || cfg.max_gap_ms <= 0 || decoders <= 0 || k.rows < cfg.min_rows || next_layer >= kMaxCutLayer) return 0u;
+    const double l = cost.layer_ms(k.rows);
+    const int from = std::max(next_layer, 0);
+    const double head = next_layer <= 0 && k.first ? cost.start_ms : 0.0;
+    const double rest = head + double(kMaxCutLayer - from) * l + decoder_tail_ms(cost, k);
+    const double limit = std::max(prefill_budget_ms(cost, double(cfg.max_gap_ms)), 0.25 * double(cfg.max_gap_ms));
+    if (rest <= limit) return 0u;
+    const double target = rest / std::ceil(rest / limit);
+    int best = 0;
+    double best_err = 0.0;
+    for (int cut = std::max(from + 1, kMinCutLayer); cut <= kMaxCutLayer; ++cut) {
+        if (((kEngramNoYieldMask >> cut) & 1u) != 0u || (cut == kMaxCutLayer && !has_decoder_tail(k))) continue;
+        const double err = std::abs(head + double(cut - from) * l - target);
+        if (best == 0 || err < best_err) { best = cut; best_err = err; }
+    }
+    return best > 0 ? (1u << best) : 0u;
+}
+
 // The single next cut, or 0 when the rest of the chunk fits the budget. Every resume re-plans, so
 // one cut is enough. The slice holds at least one piece.
 // `queued`: another long prompt waits behind this one. Every cut then delays all waiting prompts, so
@@ -585,6 +620,35 @@ inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_laye
         chosen = tail ? kMaxCutLayer : 0;
     }
     return chosen > 0 ? (1u << chosen) : 0u;
+}
+
+// Prompt that DS41_PREFILL_SLICE_MAX_GAP_MS cuts. It stays inside the grace until it is done: the
+// decode steps between its pieces count as elapsed time and must not push it into plan_cut's
+// layer-by-layer cadence half way. With the switch on, a prompt of one chunk is always inside, so
+// that a slow moment in the estimates cannot do that either.
+struct GraceHold {
+    uint64_t request_id = 0;
+    bool     active     = false;
+    bool holds(uint64_t id, int layer, const Chunk& k) const noexcept {
+        return active && request_id == id && !(layer <= 0 && k.first);
+    }
+};
+
+inline bool in_grace(const Config& cfg, const CostModel& cost, const GraceHold& hold, uint64_t id, int layer,
+                     const Chunk& k, double since_start_ms) noexcept {
+    const bool one_chunk = cfg.max_gap_ms > 0 && cfg.grace_ms > 0 && layer <= 0 && k.first && k.last;
+    return one_chunk || hold.holds(id, layer, k) || in_grace(cfg, cost, layer, k, since_start_ms);
+}
+
+// The cut rank 0 sends for chunk `k` of request `id`, about to run from `layer` (0 = not started).
+inline uint32_t next_cut(const Config& cfg, const CostModel& cost, GraceHold& hold, uint64_t id, int layer,
+                         const Chunk& k, double since_start_ms, int decoders, double slack_ms, bool queued) noexcept {
+    if (cfg.force_mask == 0u) {
+        const bool grace = in_grace(cfg, cost, hold, id, layer, k, since_start_ms);
+        if (cfg.max_gap_ms > 0) hold = {id, grace};
+        if (grace) return plan_grace_cut(cfg, cost, layer, k, decoders); // 0 without DS41_PREFILL_SLICE_MAX_GAP_MS
+    }
+    return plan_cut(cfg, cost, layer, k, decoders, slack_ms, queued);
 }
 
 // Decode first when not even one piece fits. Two decode-only steps in a row at most: prefill always

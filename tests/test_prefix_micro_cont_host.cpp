@@ -285,6 +285,11 @@ static void test_toggle_and_images() {
     REQUIRE(pr::micro_cont_supported(true, true, true));
     REQUIRE(!pr::micro_cont_supported(false, true, true) && !pr::micro_cont_supported(true, false, true));
     REQUIRE(!pr::micro_cont_supported(true, true, false));
+    // Four ranks follow DS41_CED_CYCLIC4_SP, as before. Three crop the tail in blocks and wait for a request.
+    for (const bool requested : {false, true}) {
+        REQUIRE(pr::micro_cont_tail_ok(true, true, requested) && !pr::micro_cont_tail_ok(true, false, requested));
+        REQUIRE(pr::micro_cont_tail_ok(false, false, requested) == requested);
+    }
 }
 
 static void test_wire_flag_and_startup() {

@@ -21,7 +21,7 @@ bool Ds41Tp4Runtime::init_l20_ckpt(std::string* err_out) {
     l20_store_ = l20::Store{};
     if (!l20::enabled_from_env()) return true;
     if (!tp_policy_.l20_ckpt || !micro_cont_runtime_ready() || !l20::requirements_in_env()) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L20_CKPT=1: not active, it needs four ranks, DS41_PREFIX_PARK=1, "
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L20_CKPT=1: not active, it needs three or four ranks, DS41_PREFIX_PARK=1, "
                      "DS41_PREFIX_MICRO_CONT=1, DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", weights_->rank());
         return true;
     }
@@ -38,7 +38,7 @@ bool Ds41Tp4Runtime::init_l20_ckpt(std::string* err_out) {
         d_l20_ckpt_ = nullptr;
         return false;
     }
-    l20_store_.init(cfg_.max_slots, bytes, l20::step_from_env());
+    l20_store_.init(cfg_.max_slots, bytes, l20::step_from_env(), weights_->world_size());
     return true;
 }
 
@@ -207,6 +207,7 @@ bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
         return false;
     }
     const int R = weights_->rank();
+    const int W = weights_->world_size();
     auto* const x = reinterpret_cast<uint8_t*>(d_h4_b_); // free between forwards
     auto copy = [&](void* dst, const void* src, size_t bytes, const char* what) {
         return check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_), what, err_out);
@@ -225,12 +226,12 @@ bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
 
     // 2. Frontier rows [from, boundary) to rows [0, M) of d_h4_a_ and d_pre_mix_a_ on every rank.
     const int M = rs.boundary - rs.from;
-    const int max_q = std::max(1, cfg_.max_batch_tokens / kWorldSize);
+    const int max_q = std::max(1, cfg_.max_batch_tokens / W);
     for (const auto& part : rs.rows) {
         for (int half = 0; half < 2; ++half) {
-            std::array<l20::RowRange, kWorldSize> q{};
+            std::array<l20::RowRange, kWorldSize> q{}; // W <= kWorldSize
             int widest = 0;
-            for (int r = 0; r < kWorldSize; ++r) {
+            for (int r = 0; r < W; ++r) {
                 q[static_cast<size_t>(r)] = part.piece->held(half, r, part.lo, part.hi);
                 widest = std::max(widest, q[static_cast<size_t>(r)].rows());
             }
@@ -250,7 +251,7 @@ bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
                         }
                     }
                     if (!run_sp_allgather_bytes(x + static_cast<size_t>(R) * qb, x, qb, stream_, err_out)) return false;
-                    for (int r = 0; r < kWorldSize; ++r) {
+                    for (int r = 0; r < W; ++r) {
                         if (rows_of(r) <= 0) continue;
                         const size_t to = static_cast<size_t>(q[static_cast<size_t>(r)].lo + done - rs.from);
                         if (!copy(dst + to * row_bytes, x + static_cast<size_t>(r) * qb, static_cast<size_t>(rows_of(r)) * row_bytes, "l20 resume unpack")) return false;

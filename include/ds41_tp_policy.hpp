@@ -50,6 +50,7 @@ struct TpCapabilities {
     X(lmhead_g16,         ring,                                         "4-bit LM head")                             \
     X(sampled_tree,       ring,                                         "routing-aware draft trees")                 \
     X(rdma_ctrl,          ring,                                         "RDMA control messages")                     \
+    X(l20_ckpt,           ring,                                         "layer 20 checkpoints")                      \
     /* four ranks only: the boot log of three ranks lists these */                                                   \
     X(wormhole,           four,                                         "wormhole waves")                            \
     X(c1_t1,              four,                                         "tree policies of one stream at T=1")             \
@@ -60,7 +61,6 @@ struct TpCapabilities {
     X(prefill_indexer,    four,                                         "sharded CSA2 indexer in prefill")           \
     X(cqsp64_gather,      four,                                         "CQSP-64 from packs with sharded attention") \
     X(joint_w2,           four,                                         "one W2 for both halves and CDFP16")         \
-    X(l20_ckpt,           four,                                         "layer 20 checkpoints")                      \
     X(vision_tp,          four,                                         "TP4 vision")                                \
     X(vision_roce_bcast,  four,                                         "RDMA vision broadcast")
 
