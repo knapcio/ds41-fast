@@ -1010,9 +1010,13 @@ bool Ds41KvPool::ensure_compressed_capacity(int slot_id, int src_idx, int min_co
     const int add = need_pages - old_pages;
     if (free_mapped_pages_() < add && !ensure_vmm_local_free_pages_(add, stream)) return false;
 
-    // Under VMM, geometrically pre-reserve destination capacity BEFORE popping any page so
-    // std::bad_alloc can never leak a live page while avoiding O(N^2) exact-fit reallocs.
-    reserve_page_table_vmm_(tbl, static_cast<size_t>(need_pages));
+    // Pre-reserve destination capacity BEFORE popping any page in both VMM and fixed-pool modes
+    // so std::bad_alloc can never leak a live page while avoiding O(N^2) exact-fit reallocs.
+    if (vmm_enabled_) {
+        reserve_page_table_vmm_(tbl, static_cast<size_t>(need_pages));
+    } else if (tbl.capacity() < static_cast<size_t>(need_pages)) {
+        tbl.reserve(static_cast<size_t>(need_pages));
+    }
     const size_t entry_off = static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + old_pages;
     int32_t* h_dst = (h_page_tables_ != nullptr) ? (h_page_tables_ + entry_off) : nullptr;
     for (int i = 0; i < add; ++i) {
@@ -1081,15 +1085,18 @@ void Ds41KvPool::rollback_compressed_capacity(
         }
         const size_t entry_off =
             static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + old_pages;
+        int32_t* d_dst = d_page_tables_ + entry_off;
+        if (cudaMemsetAsync(d_dst, 0xFF,
+                            static_cast<size_t>(cur_pages - old_pages) * sizeof(int32_t), stream) != cudaSuccess) {
+            set_vmm_gpu_sync_lost();
+            return;
+        }
         int32_t* h_dst = (h_page_tables_ != nullptr) ? (h_page_tables_ + entry_off) : nullptr;
         for (int i = cur_pages - old_pages - 1; i >= 0; --i) {
             push_free_page_(tbl.back());
             tbl.pop_back();
             if (h_dst != nullptr) h_dst[i] = -1;
         }
-        int32_t* d_dst = d_page_tables_ + entry_off;
-        (void)cudaMemsetAsync(d_dst, 0xFF,
-                              static_cast<size_t>(cur_pages - old_pages) * sizeof(int32_t), stream);
     }
     slot_comp_len_[slot_id][src_idx] = old_comp_len;
 }

@@ -211,7 +211,9 @@ bool Ds41Tp4Runtime::init_tp3_router_rank2(std::string* err_out) {
     }
     const int max_rows = r2::parse_router_rows(v);
     if (max_rows == 0) return true;
-    const char* const shown = v != nullptr && v[0] != '\0' ? v : "1";
+    const char* const shown = (v != nullptr && v[0] != '\0')
+        ? v
+        : (max_rows == r2::kRouterMaxRows ? "2" : "1");
     if (!r2::applies(weights_->world_size())) {
         if (v != nullptr && v[0] != '\0') {
             std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: ignored, it is for three ranks\n", rank, r2::kRouterEnv, shown);

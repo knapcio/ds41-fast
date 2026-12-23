@@ -44,7 +44,7 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 
 Do not set `DS41_VISION_TP=1` and do not pack with `--shard-vision`. Both need four ranks and stop with an error.
 
-These switches matter only with three Sparks, or work differently there. None of them has been timed yet:
+These switches matter only with three Sparks, or work differently there:
 
 | Setting | Default | What it does |
 | :--- | :--- | :--- |

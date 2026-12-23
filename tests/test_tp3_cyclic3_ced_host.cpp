@@ -494,7 +494,7 @@ void test_switch() {
         for (int batch : {2544, 4096, 8192, 16384})
             CHECK(ds41::prefill_cqsp64::dec_cqsp64_scratch_fits(win, c4::c4_stride(win, W), c4::c4_stride(q, W), batch, W));
     }
-    std::printf("[PASS] DS41_TP3_CYCLIC3_CED: off by default, three ranks only, 2544 batch tokens or more\n");
+    std::printf("[PASS] DS41_TP3_CYCLIC3_CED: on by default, three ranks only, 2544 batch tokens or more\n");
 }
 
 } // namespace

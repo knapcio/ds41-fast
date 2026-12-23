@@ -3342,6 +3342,14 @@ public:
         }
         return true;
     }
+    static bool valid_ctrl_draft_rows_vec(const std::vector<int32_t>& v) noexcept {
+        constexpr int32_t kMaxDraftRows =
+            ds41::runtime::kMaxDecodeBatch * ds41::runtime::kMaxSpecK;
+        for (int32_t r : v) {
+            if (r < 0 || r >= kMaxDraftRows) return false;
+        }
+        return true;
+    }
     static bool valid_ctrl_trunc_items(const std::vector<WireTruncateItem>& items) noexcept {
         for (const auto& it : items) {
             if (!valid_ctrl_slot_id(it.slot_id)) return false;
@@ -3916,7 +3924,7 @@ public:
             if (!reader.read_exact(out_slots.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
                 !reader.read_exact(out_tokens.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
                 !reader.read_exact(temps_d.data(), static_cast<size_t>(N) * sizeof(double)) ||
-                !valid_ctrl_slots_vec(out_slots)) {
+                !valid_ctrl_draft_rows_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3940,7 +3948,7 @@ public:
             if (!reader.read_exact(out_slots.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
                 !reader.read_exact(out_positions.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
                 !reader.read_exact(out_tokens.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
-                !valid_ctrl_slots_vec(out_slots)) {
+                !valid_ctrl_draft_rows_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4677,18 +4685,17 @@ public:
             return false;
         }
         if (send_shutdown_cmd && !preserve_gpu_bufs && connected_ && world_size_ > 1 && rank_ == 0) {
-            if (pending_trunc_.has_pending()) {
-                (void)flush_pending_truncate();
-            }
-            StepCmdHeader hdr{kCtrlMagic, CMD_SHUTDOWN, 0u, 0u, 0u};
             const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
-            if (!broadcast_ctrl_packet(&hdr, sizeof(hdr), /*force_tcp=*/true, &dl)) {
-                for (int r = 1; r < world_size_; ++r) {
-                    int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                    if (fd >= 0) {
-                        (void)send_all_deadline(fd, &hdr, sizeof(hdr), dl);
-                    }
-                }
+            bool ordered_ok = !poisoned_;
+            if (ordered_ok && pending_trunc_.has_pending()) {
+                ordered_ok = flush_pending_truncate(&dl);
+            }
+            if (ordered_ok) {
+                StepCmdHeader hdr{kCtrlMagic, CMD_SHUTDOWN, 0u, 0u, 0u};
+                ordered_ok = broadcast_ctrl_packet(&hdr, sizeof(hdr), /*force_tcp=*/true, &dl);
+            }
+            if (!ordered_ok) {
+                poison_and_abort_ctrl();
             }
         }
         pending_trunc_.clear();

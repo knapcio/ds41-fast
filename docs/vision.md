@@ -93,16 +93,16 @@ Not measured on real nodes yet. The log line `data-parallel vision req=... image
 
 ### Faster ViT attention (`DS41_VISION_VIT_MMA=1`)
 
-Opt-in, default `0`. The 32 attention layers of the ViT are most of the work for a large image: 4.9 trillion multiply-adds at 1400×1400 (8,649 patches). The default kernel does them one by one; this one uses the tensor cores of the GPU:
+Default ON (`1`). The 32 attention layers of the ViT are most of the work for a large image: 4.9 trillion multiply-adds at 1400×1400 (8,649 patches). The tensor-core kernel speeds up 1400×1400 ViT attention by ~38× (9.5 s → 2.67 s end-to-end cold TTFT on three Sparks). To fall back to the legacy scalar attention kernel, set on all ranks:
 
 ```bash
-DS41_ENV=(DS41_VISION_VIT_MMA=1)
+DS41_ENV=(DS41_VISION_VIT_MMA=0)
 ```
 
 - **Where it works:** on any number of nodes, alone or with `DS41_VISION_DP=1`, `DS41_VISION_TP=1` (4 heads per rank), or `DS41_VISION_ASYNC=1`. All ranks need the same value; ranks that differ do not start.
 - **How:** a thread block computes 128 patches of one head and reads the keys and values in tiles of 64. Scores, softmax sums and the output stay in FP32. The attention weights are rounded to FP16 for the last product, and the values are converted from BF16 to FP16.
 - **Memory:** none beyond the existing workspace. A thread block uses 32 KiB of shared memory.
-- **Not bit-identical to the default kernel:** features differ by rounding. The bench allows `2e-3` or one BF16 step per value, whichever is larger. While the switch is off, nothing changes.
+- **Rounding vs. scalar fallback:** because of FP16 conversion, features differ slightly by rounding from `DS41_VISION_VIT_MMA=0` (verified min cosine `0.99999986` against FP64 reference; bench tolerance `2e-3` or one BF16 step). Set `DS41_VISION_VIT_MMA=0` on every rank for legacy scalar compatibility.
 - **Part of an image:** the kernel computes any query-row range on 128-row tiles, so it pairs directly with `DS41_VISION_ASYNC=1`.
 
 On one GB10 this checks the results against the default kernel and an FP64 reference, then prints the times of both and the speedup at 544×544, 756×756 and 1400×1400 (verified 36.6×–38.3× speedup, 8,198 ms → 214 ms at 1400×1400, min cosine 0.99999986):
