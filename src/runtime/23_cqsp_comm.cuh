@@ -37,9 +37,11 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
     const bool enc_want = env_enc_cqsp64();
     const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
-    if (!weights_ || weights_->world_size() != kWorldSize || (!enc_want && !dec_want)) {
+    if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }
+    // Three ranks run it from unsharded packs only: the gather of pre-sharded weights below, and
+    // cqsp64_shard_eligible(), need four equal shards.
 
     auto scan_range = [&](int l_begin, int l_end, int& out_sharded, int& out_unsharded) {
         out_sharded = 0;

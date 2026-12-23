@@ -788,7 +788,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         // output and scratch always use the global token.
                         const bool to_b = DUAL_MB && tok >= split_m_a;
                         const int rows = to_b ? split_mb_sp : q_rows;
-                        const auto dest = ds41::prefill_p16b::w2_direct_mr_map_token(
+                        const auto dest = ds41::prefill_p16b::w2_direct_mr_map_token_for<ds41::prefill_moe::tile_world(K)>(
                             to_b ? tok - split_m_a : tok, sm_self_rank, rows, dst_stride, col_in_band,
                             DUAL_MB ? 0 : split_m_a, split_ma_sp, split_mb_sp, DUAL_MB ? -1 : c4_trim_off);
                         if (dest.peer_k < 0) {

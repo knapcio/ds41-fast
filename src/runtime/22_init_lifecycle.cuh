@@ -61,7 +61,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (env_prefill_mhc64()) transport_flags |= 1ULL << 13;
     if (env_prefill_mhc_skip_h4b()) transport_flags |= 1ULL << 14;
     if (ds41::ced_w2_p18b::env_ced_w2_stream_p18b()) transport_flags |= 1ULL << 15;
-    if (ds41::cyclic4_ced::env_ced_cyclic4_sp()) transport_flags |= 1ULL << 16;
+    if (ced_cyclic4_on()) transport_flags |= 1ULL << 16;
     if (ds41::cyclic4_ced::env_ced_c4_fused_idx_ag()) transport_flags |= 1ULL << 17;
     if (env_longctx_opt()) transport_flags |= 1ULL << 18;
     if (env_enc_cqsp64()) transport_flags |= 1ULL << 19;
@@ -517,7 +517,7 @@ bool Ds41Tp4Runtime::init(
         (profile_experts_ ? ds41::c1::kCountBytes + ds41::p35a::kStampBytes : 0u);
     const int p13c_ticket_max_m = std::max(2560, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m());
     const int max_m_pad4 = ((max_M + 3) / 4) * 4;
-    const int c4_sp_cap  = (max_M + 3) / 4;
+    const int c4_sp_cap  = sp_stride(max_M); // one rank's rows of the largest chunk
     c4_cand_sp_cap_      = c4_sp_cap;
     if (!alloc_z(&d_slot_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_slot_ids") ||
         !alloc_z(&d_token_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_token_ids") ||
@@ -551,8 +551,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_idx_split_cnt_, static_cast<size_t>(48) * 48 * sizeof(int32_t), "d_idx_split_cnt") ||
         !alloc_z(&d_x_norm_, static_cast<size_t>(max_m_pad4) * H * sizeof(__nv_bfloat16), "d_x_norm") ||
         !alloc_z(&d_sub_out_, static_cast<size_t>(max_m_pad4) * H * sizeof(float), "d_sub_out") ||
-        !alloc_z(&d_sub_out_bf16_, static_cast<size_t>((max_M + 3) / 4) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
-        !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>((max_M + 3) / 4) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
+        !alloc_z(&d_sub_out_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
+        !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
         !alloc_z(&d_act_fp8_, static_cast<size_t>(max_m_pad4) * std::max(8192, H_local * kHeadDim), "d_act_fp8") ||
         !alloc_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
         !alloc_z(&d_fork_meta_, sizeof(ForkMetaDev), "d_fork_meta") ||
@@ -935,7 +935,7 @@ bool Ds41Tp4Runtime::init(
                 destroy();
                 return false;
             }
-            c4_ded_bytes = sa::c4_local_topk_bytes(static_cast<size_t>(max_M));
+            c4_ded_bytes = sa::c4_local_topk_bytes(static_cast<size_t>(max_M), sp_ranks());
             pf_scratch_arena_bytes_ = arena.peak;
             pf_scratch_saved_bytes_ = (arena.saved_bytes() > c4_ded_bytes)
                 ? (arena.saved_bytes() - c4_ded_bytes) : 0u;
@@ -1637,8 +1637,7 @@ bool Ds41Tp4Runtime::init(
     }
     if (weights_->world_size() == 3) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
-                     "sequence-parallel and ping-pong prefill, W1W3 pipe, wormhole waves, compact Engram gather, "
-                     "layer 20 checkpoints, TP4 vision%s\n", weights_->rank(),
+                     "the Cyclic-4 prefill tail, wormhole waves, layer 20 checkpoints, TP4 vision%s\n", weights_->rank(),
                      sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
@@ -1906,10 +1905,11 @@ bool Ds41Tp4Runtime::init(
                 static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16), stream_);
         }
     }
-    // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when W==4 && M>=8192)
+    // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when SP can run && M>=8192)
     // so the very first PF_16K/PF_32K call never pays a ~900 ms cold lazy-cudaMalloc stall!
-    if (weights_->world_size() == kWorldSize && cfg_.max_batch_tokens >= 8192) {
+    if (split_prefill_ok() && cfg_.max_batch_tokens >= 8192) {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+        pp_cfg.world_size = weights_->world_size();
         pp_cfg.total_tokens = cfg_.max_batch_tokens;
         pp_cfg.worst_rank_free_mib = read_host_mem_available_mib_cqsp64();
         pp_cfg.hard_ram_floor_mib = min_free_ram_mib_;
@@ -1918,6 +1918,11 @@ bool Ds41Tp4Runtime::init(
             std::string pp_err;
             (void)ensure_pingpong_scratch(std::max(plan.split.a_tokens, plan.split.b_tokens), &pp_err);
         }
+    }
+    if (W == 3 && comm_.sp_prefill_enabled) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d split prefill (ping-pong, paired 32K, decoupled W2): %s\n", weights_->rank(),
+                     split_prefill_ok() ? "on"
+                                        : "off, it needs the Direct-MR GPU ring and the 768-column prefill MoE kernels");
     }
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
@@ -2056,7 +2061,8 @@ bool Ds41Tp4Runtime::init(
 bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     Ds41Tp4Runtime& rt = *this;
     if (!rt.is_initialized() || !rt.weights_) return false;
-    if (rt.weights_->world_size() != kWorldSize) return true;
+    if (!rt.sp_world_ok()) return true;
+    const int W = rt.weights_->world_size();
     auto fail = [&](const char* reason) {
         if (error) *error = reason;
         return false;
@@ -2082,16 +2088,16 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
         else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
             plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
     }
-    Plan peers[kWorldSize]{};
+    Plan peers[kWorldSize]{}; // the gather fills one entry per rank
     if (!rt.comm_.allgather_host_small ||
         !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
         return fail("CQSP-64 startup agreement failed");
-    for (const auto& peer : peers) {
-        if (peer != plan) return fail("CQSP-64 startup plans differ across ranks");
+    for (int r = 0; r < W; ++r) {
+        if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
     }
     if (!sp) return true;
 
-    // A budget rejection or coordinated OOM is a normal TP4 fallback.
+    // A budget rejection or coordinated OOM is a normal fallback.
     // A failed collective or stream is fatal before any later phase.
     std::string err;
     bool cq_fatal = false;
@@ -2100,11 +2106,10 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     if (dec) (void)rt.ensure_dec_cqsp64_sharded_gathered(&err, &cq_fatal);
     if (cq_fatal || !err.empty()) return fail(!err.empty() ? err.c_str() : "CQSP-64 decoder gather failed");
     if (phys && (rt.enc_cqsp64_enabled_ || rt.dec_cqsp64_enabled_)) {
-        // Independently rounding the two ping-pong halves up to SP4
+        // Independently rounding the two ping-pong halves up to SP
         // strides can require one more row than rounding their sum.
         const int rows = std::max(std::min(rt.cfg_.max_batch_tokens, kMaxVerifyRows),
-            (rt.cfg_.max_batch_tokens + kWorldSize - 1) / kWorldSize +
-            int(prefill_cqsp64::env_cqsp64_all_chunks()));
+            rt.sp_stride(rt.cfg_.max_batch_tokens) + int(prefill_cqsp64::env_cqsp64_all_chunks()));
         const size_t bytes = size_t(rows) * kIndexTopK * sizeof(int32_t);
         const uint64_t need_mib = (bytes + (1ULL << 20) - 1ULL) >> 20;
         bool phys_ram_ok = true;
@@ -2622,7 +2627,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
                 // most kMaxEngramDedupChunk rows and their own output buffer. Both halves of a 16K chunk
                 // and the common shorter prompts are warmed at their exact row counts.
                 const int cap = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
-                for (const int rows : kEngramWkvWarmRows) {
+                for (const int rows : engram_wkv_warm_rows(weights_->world_size())) {
                     if (rows > cap) continue;
                     bool fatal = false;
                     cudaError_t err = cudaSuccess;

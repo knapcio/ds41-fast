@@ -388,7 +388,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_MHC_PIPE` | `1` | Read-ahead and FP64-light prefill mHC kernels (P21B). Same output bits. Set `0` for the previous kernels. |
 | `DS41_PP_P39E_ROUTER` | `1` | Four-row top-6 router blocks in the packed ping-pong encoder path. Same output bits. Set `0` for one row per block. |
 | `DS41_ENGRAM_GATE_PREFILL` | `1` | Faster Engram gate kernel (all but the prestaged decode-graph path). Same output bits. Set `0` for the previous kernel. |
-| `DS41_ENGRAM_SP_GRID` | `1` | In sharded prefill, Engram blocks follow the rank quarters (up to 2,304 rows), so every rank projects its rows of a microbatch in one call. `0` = blocks of 2,048 rows, which split some quarters into calls of up to 1,024 rows on slower kernels. Every rank needs the same value (startup agreement). |
+| `DS41_ENGRAM_SP_GRID` | `1` | In sharded prefill, Engram blocks follow the rank shares (up to 2,304 rows), so with four ranks every rank projects its rows of a microbatch in one call. A share of three ranks can need two or three. `0` = blocks of 2,048 rows, which split some quarters into calls of up to 1,024 rows on slower kernels. Every rank needs the same value (startup agreement). |
 | `DS41_RING_WIDE_COPY` | `2` | Bulk byte AllGather copies: `0` one load in flight per thread, `1` eight, `2` also unpacks each peer as its phase lands. Copies the same bytes, so ranks need not agree. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
 | `DS41_W2_ONE_FENCE` | `1` | One GPU-scope memory barrier per ticket release instead of two in the split (16K ping-pong) W2 kernel. Same output bits. `0` = two. |

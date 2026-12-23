@@ -1,12 +1,14 @@
 #pragma once
 
 #include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -661,6 +663,56 @@ inline SpEngramChunkPlan plan_sp_engram_chunk(
     return p;
 }
 
+// Which rank holds each row of a sharded prefill batch, and where in that rank's Engram buffer.
+//
+// An A/B split of the batch (`ma` > 0) shards each half by itself. A rank's rows of half B follow its rows
+// of half A in the buffer. Half A is a multiple of tp::sp_half_align(world), so every rank has the same
+// number of its rows.
+struct SpEngramRows {
+    int M     = 0;
+    int ma    = 0; // rows of half A, 0 = the batch is not split
+    int world = tp::kMaxWorld;
+
+    // Rows of half B, or of the whole batch.
+    constexpr int tail() const noexcept { return M - ma; }
+    constexpr int a_rows() const noexcept { return static_cast<int>(tp::sp_stride(ma, world)); }
+    constexpr int tail_stride() const noexcept { return static_cast<int>(tp::sp_stride(tail(), world)); }
+    // Rows of every rank's buffer. The last ranks can own fewer.
+    constexpr int stride() const noexcept { return a_rows() + tail_stride(); }
+    constexpr int rows(int rank) const noexcept {
+        return a_rows() + static_cast<int>(tp::sp_rows(tail(), rank, world).size());
+    }
+
+    // Batch row -> rank and buffer row, with the strides read once.
+    struct Locator {
+        uint32_t ma, a_rows, tail_stride;
+        constexpr void operator()(uint32_t m, uint32_t& rank, uint32_t& row) const noexcept {
+            if (m < ma) {
+                rank = m / a_rows;
+                row  = m - rank * a_rows;
+            } else {
+                rank = (m - ma) / tail_stride;
+                row  = a_rows + (m - ma) - rank * tail_stride;
+            }
+        }
+    };
+    constexpr Locator locator() const noexcept {
+        return {static_cast<uint32_t>(ma), static_cast<uint32_t>(a_rows()), static_cast<uint32_t>(tail_stride())};
+    }
+
+    // The rank's rows of the half that holds batch row m0. `first` is a batch row, `buf_first` its buffer row.
+    struct Window {
+        int first     = 0;
+        int rows      = 0;
+        int buf_first = 0;
+    };
+    constexpr Window window(int m0, int rank) const noexcept {
+        if (m0 < ma) return {rank * a_rows(), a_rows(), 0};
+        const tp::Range r = tp::sp_rows(tail(), rank, world);
+        return {ma + static_cast<int>(r.first), static_cast<int>(r.size()), a_rows()};
+    }
+};
+
 // Engram rows per block when no rank-aligned grid applies.
 inline constexpr int kEngramFixedBlockRows = 2048;
 
@@ -677,20 +729,20 @@ inline bool env_engram_sp_grid() noexcept {
 
 // Rows of the Engram block that starts at row m0 of a microbatch of M rows.
 //
-// Blocks of 2,048 rows cut across the rank quarters of a sharded microbatch: with 9,216 rows rank 3 got
-// 1,280 + 1,024 rows, and calls of up to 1,024 rows never reach the fast projection kernels. The
-// rank-aligned grid restarts at every quarter, so a block belongs to one rank. A quarter of more than
+// Blocks of 2,048 rows cut across the rank shares of a sharded microbatch: with 9,216 rows on four ranks
+// rank 3 got 1,280 + 1,024 rows, and calls of up to 1,024 rows never reach the fast projection kernels.
+// The rank-aligned grid restarts at every share, so a block belongs to one rank. A share of more than
 // `cap` rows is split evenly, which keeps every part above cap / 2.
 //
 // The result must not depend on the rank: all ranks call fetch_rows for every block, in lockstep.
-inline constexpr int engram_block_rows(int m0, int M, int cap, bool rank_aligned) noexcept {
+inline constexpr int engram_block_rows(int m0, int M, int cap, bool rank_aligned, int world = tp::kMaxWorld) noexcept {
     const int fixed = cap < kEngramFixedBlockRows ? cap : kEngramFixedBlockRows;
     const int left  = M - m0;
     if (!rank_aligned || M <= fixed) return left < fixed ? left : fixed;
-    const int quarter = (M + 3) / 4; // the rank stride of every sharded prefill path
-    const int parts   = (quarter + cap - 1) / cap;
-    const int step    = (quarter + parts - 1) / parts;
-    const int edge    = quarter - m0 % quarter;
+    const int share = static_cast<int>(tp::sp_stride(M, world)); // the rank stride of every sharded prefill path
+    const int parts = (share + cap - 1) / cap;
+    const int step  = (share + parts - 1) / parts;
+    const int edge  = share - m0 % share;
     const int rows    = step < edge ? step : edge;
     return rows < left ? rows : left;
 }
@@ -699,6 +751,22 @@ inline constexpr int engram_block_rows(int m0, int M, int cap, bool rank_aligned
 // (2,304 and 1,792), the cap of the fixed grid (2,048), and quarters of chunks of 4.6K to 11.5K rows.
 // Other row counts occur too (odd chunk tails, 4-gram dedup) and build their plan on first use.
 inline constexpr int kEngramWkvWarmRows[] = {1152, 1280, 1440, 1536, 1792, 2048, 2304};
+
+// Three ranks: every row count of full 16K and 8K chunks, whole (1,821 and 1,366) and split in two halves
+// (1,536 and 1,195, 1,408 and 1,324). The smaller number next to each is the end of a share, or of the
+// shorter share of rank 2.
+inline constexpr int kEngramWkvWarmRowsTp3[] = {1193, 1195, 1320, 1324, 1362, 1366, 1408, 1536, 1818, 1820, 1821};
+
+struct EngramWarmRows {
+    const int* first = nullptr;
+    const int* last  = nullptr;
+    constexpr const int* begin() const noexcept { return first; }
+    constexpr const int* end() const noexcept { return last; }
+};
+inline constexpr EngramWarmRows engram_wkv_warm_rows(int world) noexcept {
+    if (world == 3) return {std::begin(kEngramWkvWarmRowsTp3), std::end(kEngramWkvWarmRowsTp3)};
+    return {std::begin(kEngramWkvWarmRows), std::end(kEngramWkvWarmRows)};
+}
 
 struct DecodeGraphGate {
     // Pass 6A P0-2: Deterministic cluster-wide prestaging gate — NEVER conditioned on

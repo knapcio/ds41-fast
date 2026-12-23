@@ -100,6 +100,7 @@ static void test_widths() {
     for (int k : {0, 192, 512, 576, 672, 768, 1152, 2304}) {
         CHECK(prefill_moe::has_tile_kernels(k) == (k == 576 || k == 768));
         CHECK(prefill_moe::with_tile_width(k, [](auto w) { return int(w()); }) == (k == 768 ? 768 : 576));
+        if (prefill_moe::has_tile_kernels(k)) CHECK(prefill_moe::tile_world(k) * k == kMoeInterSize);
     }
     std::printf("[PASS] test_widths\n");
 }

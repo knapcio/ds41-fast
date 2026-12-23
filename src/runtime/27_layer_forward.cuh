@@ -156,7 +156,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const int delta_q = M - M_q;
     const int c4_q_off = c4_trim_off + delta_q;
     const int R = weights_->rank();
-    const int M_sp_stride = sp_active ? ((M + 3) / 4) : M;
+    const int M_sp_stride = sp_active ? sp_stride(M) : M;
     const int M_mhc = sp_active
         ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
@@ -939,7 +939,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
     // Pass 16H: Wire Pass 16C direct_moe_ag (zero standalone pack kernel!) & h4_b-skip (zero 40 KiB/row h4_b!)
     // into SP single-layer / Cyclic-4 CED L20..L34 path (100% 0-ULP bit-exact!).
-    const int M_sp_q_stride = sp_active ? ((M_q + 3) / 4) : M_q;
+    const int M_sp_q_stride = sp_active ? sp_stride(M_q) : M_q;
     const size_t moe_ag_q_bytes = static_cast<size_t>(M_sp_q_stride) * kSpMoeAgRowBytes;
     const size_t q_local_cap_m =
         static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
@@ -954,7 +954,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q_uniform >= 1024);
     const bool use_direct_moe_ag =
         use_mhc_p13e_s2 && env_prefill_mhc_direct_moe_ag() &&
-        (H == kHiddenSize) && (kTopK == 6) && (4u * moe_ag_q_bytes <= q_local_cap_m);
+        (H == kHiddenSize) && (kTopK == 6) &&
+        (static_cast<size_t>(sp_ranks()) * moe_ag_q_bytes <= q_local_cap_m);
     // Pass 22A / 24B: Pick rank-disjoint peer quarter (Block-SP) or 3-bank Bank 2 (Cyclic-4)
     // so FFN hc_post/hc_comb NEVER alias Attention's Bank 0 or Bank 1!
     const size_t attn_sk_q_off = attn_sinkhorn_full_m ? static_cast<size_t>(mix_q_off) : 0u;

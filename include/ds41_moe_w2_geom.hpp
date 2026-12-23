@@ -140,6 +140,9 @@ DS41_W2_HD constexpr bool has_tile_kernels(int inter) noexcept {
     return inter == kMoeInterPerRank || inter == moe_w2::kTp3InterPerRank;
 }
 
+// The world size that has this many expert columns per rank.
+DS41_W2_HD constexpr int tile_world(int inter) noexcept { return inter == moe_w2::kTp3InterPerRank ? 3 : 4; }
+
 // Calls fn(std::integral_constant<int, width>) for the instance of a run-time width. Every width without
 // its own instance gets 576, so check has_tile_kernels() first where the width matters.
 template <class Fn>

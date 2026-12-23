@@ -118,6 +118,27 @@ static void test_sp_rows() {
     }
     CHECK(tp::sp_stride(16384, 3) == 5462);
     CHECK(tp::sp_stride(0, 3) == 0 && tp::sp_rows(0, 0, 3).size() == 0);
+    CHECK(!tp::sp_capable(1) && !tp::sp_capable(2) && tp::sp_capable(3) && tp::sp_capable(4));
+    CHECK(tp::sp_layout_world(1) == 4 && tp::sp_layout_world(2) == 4 && tp::sp_layout_world(3) == 3);
+    CHECK(tp::sp_pad_rows(16384, 3) == 16386 && tp::sp_pad_rows(16384, 4) == 16384);
+    // The runtime allocates `alloc` rows for a chunk limit of `max_tokens`. No padded chunk needs more,
+    // and one rank's rows fit in sp_stride(alloc).
+    for (int max_tokens : {64, 1000, 4096, 8191, 8192, 16384, 32768}) {
+        const int alloc = ((max_tokens + 3) & ~3) + 4;
+        for (int w : {3, 4}) {
+            for (int m = std::max(1, max_tokens - 40); m <= max_tokens; ++m) {
+                CHECK(tp::sp_pad_rows(m, w) <= alloc && tp::sp_stride(m, w) <= tp::sp_stride(alloc, w));
+            }
+            CHECK(tp::sp_pad_rows(1, w) <= alloc);
+        }
+    }
+    // Half A starts half B on a rank-aligned row: no gather of B needs more rows than the chunk's own.
+    for (int w : {3, 4}) {
+        const int q = tp::sp_half_align(w);
+        for (int m = 4 * q; m <= 4 * q + 24; ++m) {
+            for (int a = q; a < m; a += q) CHECK(tp::sp_pad_rows(a, w) == a && a + tp::sp_pad_rows(m - a, w) == tp::sp_pad_rows(m, w));
+        }
+    }
     std::printf("[PASS] test_sp_rows\n");
 }
 

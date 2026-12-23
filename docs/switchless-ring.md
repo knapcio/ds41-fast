@@ -156,7 +156,7 @@ With three Sparks and three cables, every node is one hop from both others. This
 - `DS41_PEERS` lists the three management-LAN addresses. They carry the handshakes and control traffic. The cable addresses do not work here, because no single one is reachable from both other nodes.
 - `DS41_VERBS` lists four devices in this order: two for the cable to the next rank, two for the cable to the previous rank. Both devices of a cable use the same GID index. If your ports are cabled the other way round, swap the two pairs.
 - The launcher starts with a smaller KV pool (`DS41_KV_TOKENS=2097152`) and Engram cache (`DS41_ENGRAM_CACHE_MIB=2048`), because each node holds a third of the model instead of a quarter. Raise them only after checking `MemAvailable`.
-- Every rank needs the same `DS41_PREFILL_CHUNK`. The example config sets `8192`; without it each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
+- Every rank needs the same `DS41_PREFILL_CHUNK`. The example config sets `16384`, with the shared scratch buffers of `DS41_PF_SCRATCH=1` (also the default) to save memory. Set `8192` on every rank if a node runs short; without the variable each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
 - Do not set `DS41_VISION_TP=1`: it needs four ranks, and startup stops with an error. The packer rejects `--shard-vision` for the same reason. The log lists the other features that stay off (`world_size=3 (TP3) keeps these off`).
 - The 4-bit LM head (`DS41_LMHEAD_G16`) is on by default, as on four nodes. Its planes take 248.6 MB per node, and the INT8 table is not loaded. `DS41_LMHEAD_G16=0` on every rank goes back to the INT8 or BF16 head.
 - Ranks 0 and 1 hold 24 attention heads. From 8 rows on, decode runs them as two overlapping blocks of 16 heads instead of three of 8. This choice is not timed yet. `DS41_DECODE_ATTN_HEAD_SPLIT=8` goes back to blocks of 8; ranks may differ in it.
@@ -194,12 +194,12 @@ Projections, attention, W1/W3, logits and sampled tokens must match bit for bit.
 
 More tests cover single parts with three-rank sizes, each on one Spark:
 
-- `make test-ring3-gpu`: the GPU ring with three ranks in one process, reductions, gathers, merges, graph replay, and a slow and a dead rank. Run it before the first start on three nodes.
+- `make test-ring3-gpu`: the GPU ring with three ranks in one process, reductions, gathers, merges, graph replay, 40 prefill reduce-scatters in a row, and a slow and a dead rank. Run it before the first start on three nodes.
 - `make test-tp3-width-gpu`: the MoE and drafter kernels for 768-wide experts and the uneven QKV, Engram and drafter shards. Needs about 13 GB.
 - `make test-p17g-attn-swa-gpu`: the attention blocks for 24 heads.
 - `make test-tp3-lmhead-g16-gpu`: the 4-bit LM head against the BF16 head on all three vocabulary shards.
 
-`make test-tp3-prefill-moe-gpu` checks the tiled prefill MoE kernels at width 768 in the same way, on 2,732 to 16,384 rows, with width 576 as the control. Three ranks do not use these kernels yet.
+`make test-tp3-prefill-moe-gpu` checks the tiled prefill MoE kernels at width 768 in the same way, on 2,732 to 16,384 rows, with width 576 as the control. Split prefill (below) uses these kernels.
 
 **Launch:**
 
@@ -213,7 +213,13 @@ bash scripts/cluster_3x_stop.sh --config cluster3.conf
 
 Both scripts call the four-node ones with `--world-size 3`, so all other options are the same. Every rank should log `EXPERIMENTAL world_size=3`, and later `READY engine='ds41-fast-sm121a-v0.6-tp3'`.
 
-**Expect it to be slower than four ranks** (not measured yet). Sequence-parallel prefill, the two- and four-wave sends and the compact Engram gather stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
+**Sequence-parallel prefill** is on (`DS41_SP_PREFILL=1`, the default). Each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. The encoder layers use CQSP-64, which needs a pack without attention shards (the default). `DS41_SP_PREFILL=0` on every rank returns to one all-reduce of all rows per sublayer.
+
+**Split prefill** cuts a chunk of more than 8,192 rows in two, so that one half computes while the other is on the wire: 9216 + 7168 rows of 16,384. Two chunks can run as a pair (paired 32K). With three ranks it needs the Direct-MR GPU ring, and every rank logs `split prefill (...): on` or `off` at startup. When it is off a chunk runs as one batch.
+
+**Engram rows in sharded prefill.** Each rank gets only the rows of its own third, as packed 268-byte entries: about 11 MiB per peer and layer for 16,384 rows, instead of 192 MiB for the full BF16 rows. The rows travel over the host links, so the engine thread sends them, and `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows. The Engram blocks follow the thirds (`DS41_ENGRAM_SP_GRID=1`, the default).
+
+**Expect it to be slower than four ranks** (not measured yet). The two- and four-wave sends stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
 
 ## Verify (four nodes)
 

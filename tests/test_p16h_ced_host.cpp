@@ -112,6 +112,8 @@ static void test_local_r1_comp_kv_gate() {
           "ratio=2 rejected by r1 gate");
     check(!can_use_local_r1_comp_kv(true, 1, 1, 4096, 1024, slots.data(), pos.data(), false, false),
           "W=1 rejected");
+    check(can_use_local_r1_comp_kv(true, 3, 1, 4096, 1366, slots.data(), pos.data(), false, false),
+          "L20 ratio=1 4K eligible on three ranks");
     check(!can_use_local_r1_comp_kv(false, 4, 1, 4096, 1024, slots.data(), pos.data(), false, false),
           "non-sharded rejected");
     check(!can_use_local_r1_comp_kv(true, 4, 1, 4096, 1024, slots.data(), pos.data(), true, false),

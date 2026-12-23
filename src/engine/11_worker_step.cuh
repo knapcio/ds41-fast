@@ -921,10 +921,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                             engine->tp4_runtime.paired_32k_scratch_ready() ? 1 : 0, M);
                         return DS41_ERR_INTERNAL;
                     }
-                    const int pp_ma1 = ExternalEngramStore::prefetch_split(wire_p32k.chunk0_tokens, false);
-                    const int pp_ma2 = ExternalEngramStore::prefetch_split(wire_p32k.chunk1_tokens, false);
+                    const int pp_ma1 = ExternalEngramStore::prefetch_split(
+                        wire_p32k.chunk0_tokens, false, static_cast<int>(engine->cfg.world_size));
+                    const int pp_ma2 = ExternalEngramStore::prefetch_split(
+                        wire_p32k.chunk1_tokens, false, static_cast<int>(engine->cfg.world_size));
                     const ds41::paired_32k::Paired32kEngramSplit p4{
-                        wire_p32k.chunk0_tokens, pp_ma1, wire_p32k.chunk1_tokens, pp_ma2};
+                        wire_p32k.chunk0_tokens, pp_ma1, wire_p32k.chunk1_tokens, pp_ma2,
+                        static_cast<int>(engine->cfg.world_size)};
                     if (!engine->engram_store.resume_parked_lookahead(
                             slot_ids[0], positions[0], wire_p32k.chunk0_tokens)) {
                         return DS41_ERR_INTERNAL;
@@ -942,7 +945,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 } else {
                     // Pass 15M: Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
                     int pp_ma = 0;
-                    if (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                    if (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled() && M >= 64) {
                         bool contig = (M > 1);
                         for (int i = 1; i < M && contig; ++i) {
@@ -953,7 +956,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                                 ? engine->tp4_runtime.pingpong_min_rows_noced()
                                 : engine->tp4_runtime.pingpong_min_rows();
                             pp_ma = ExternalEngramStore::prefetch_split(
-                                M, M < pp_min || vision_class);
+                                M, M < pp_min || vision_class, static_cast<int>(engine->cfg.world_size));
                         }
                     }
                     if (is_prefill && !engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], M)) {

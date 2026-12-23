@@ -685,7 +685,7 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     ds41::prefix_resume::DispatchThresholds th{};
     const char* sp_env = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = !sp_env || sp_env[0] == '\0' || std::atoi(sp_env) != 0;
-    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && weights_ && (weights_->world_size() == 4) &&
+    const bool sp_avail = sp_env_on && comm_.sp_prefill_enabled && sp_world_ok() &&
                           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                           static_cast<bool>(comm_.allgather_bytes);
     th.sp_min_m = sp_avail
@@ -713,7 +713,7 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
     // Without sequence-parallel prefill a cold run uses other mHC kernels, so require it.
     const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
     const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") &&
-                           ds41::cyclic4_ced::env_ced_cyclic4_sp() && cfg_.start_layer == 0 &&
+                           ced_cyclic4_on() && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
     return sp && ds41::prefix_resume::micro_cont_supported(
         /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);

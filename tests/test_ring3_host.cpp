@@ -531,9 +531,17 @@ constexpr PipeOp kPipeOps[] = {
     {GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 2 * 5120, "RSAG, parts 3392/3392/3456"},
     {GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 100, "RSAG, parts 0/0/100"},
     {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 8 * 5120 + 3, "FP32 all-reduce, two rails"}, // fills both halves of rx_buf
+    {GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, 4 * 5120, "prefill reduce-scatter"},      // elements of one part
 };
 
 void pipe_stage(const PipeOp& o, uint64_t seed, int r, uint8_t* tx) {
+    if (o.op == GpuDirectRingOp::PREFILL_RS_F32_TO_BF16) {
+        for (int k = 0; k < 2; ++k) {
+            const size_t base = size_t(ring_peer_rank(r, k, 3)) * o.elems;
+            for (size_t i = 0; i < o.elems; ++i) reinterpret_cast<float*>(tx)[size_t(k) * o.elems + i] = value(seed, r, base + i);
+        }
+        return;
+    }
     for (size_t i = 0; i < o.elems; ++i) {
         if (o.op == GpuDirectRingOp::ALLREDUCE_BF16_1HOP) reinterpret_cast<uint16_t*>(tx)[i] = float_to_bf16_rn(value(seed, r, i));
         else reinterpret_cast<float*>(tx)[i] = value(seed, r, i);
@@ -544,6 +552,14 @@ void pipe_stage(const PipeOp& o, uint64_t seed, int r, uint8_t* tx) {
 size_t pipe_errors(const PipeOp& o, uint64_t seed, int r, const GpuDirectRingSlot& slot) {
     std::vector<uint16_t> out(o.elems);
     size_t bad = 0;
+    if (o.op == GpuDirectRingOp::PREFILL_RS_F32_TO_BF16) {
+        const size_t base = size_t(r) * o.elems;
+        std::vector<float> own(o.elems);
+        for (size_t i = 0; i < o.elems; ++i) own[i] = value(seed, r, base + i);
+        ring_host_reduce_rs_f32_to_bf16(slot, r, own.data(), out.data(), o.elems);
+        for (size_t i = 0; i < o.elems; ++i) bad += out[i] != float_to_bf16_rn(ref_sum(seed, base + i));
+        return bad;
+    }
     if (o.op == GpuDirectRingOp::ALLREDUCE_F32_1HOP) {
         std::vector<float> sum(o.elems);
         ring_host_reduce4_f32(slot, r, sum.data(), nullptr, o.elems);
@@ -687,6 +703,46 @@ void test_release_by_next_wait() {
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
     }
     std::printf("[PASS] test_release_by_next_wait\n");
+}
+
+// Prefill reduce-scatters in a row, as the W2 bands of split prefill send them: two ops in flight, and only
+// the wait for the next op releases a slot (ds41_ring_wait_prefill_rs3_device). With the release no wait may
+// time out. Without it the ring has to stop at the 4th op, or this test would prove nothing.
+void test_prefill_rs_in_a_row() {
+    const PipeOp& o = kPipeOps[5];
+    for (const bool release : {true, false}) {
+        const uint64_t ops = release ? 48 : 4;
+        Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
+        std::atomic<uint64_t> read{0};
+        std::atomic<int> stopped{0};
+        on_ranks([&](int r) {
+            GpuDirectRingControl* ctrl = c.ctrl(r);
+            const auto consume = [&](uint64_t s) {
+                if (release) ring_host_release_slot(ctrl, s - 1);
+                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 200u)) return false;
+                const size_t bad = pipe_errors(o, s, r, ctrl->slots[ring_slot_index(s, 0)]);
+                CHECK(bad == 0, "rank %d op %d: %zu wrong values", r, int(s), bad);
+                ++read;
+                return true;
+            };
+            for (uint64_t s = 1; s <= ops; ++s) {
+                if (!release && !ring_host_wait_send_credit(ctrl, s, 200)) { ++stopped; return; }
+                pipe_submit(c, r, o, s);
+                if (s > 1 && !consume(s - 1)) { ++stopped; return; }
+            }
+            if (!consume(ops)) ++stopped;
+        });
+        if (release) {
+            CHECK(stopped == 0 && read == 3u * ops, "%llu of %llu reads", static_cast<unsigned long long>(read.load()),
+                  static_cast<unsigned long long>(3u * ops));
+            for (int r = 0; r < 3; ++r) CHECK(c.ctrl(r)->fault == 0u, "fault %u on rank %d", c.ctrl(r)->fault, r);
+        } else {
+            CHECK(stopped == 3 && read == 3u * 2u, "%d of 3 ranks stopped without a release, after %llu reads", stopped.load(),
+                  static_cast<unsigned long long>(read.load()));
+        }
+        CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
+    }
+    std::printf("[PASS] test_prefill_rs_in_a_row (48 ops, no timeout)\n");
 }
 
 // No payload may reach a rank before it has entered that sequence number, whatever the size.
@@ -984,6 +1040,199 @@ void test_engram_gather() {
     std::printf("[PASS] test_engram_gather\n");
 }
 
+// Sparse Engram exchange: uneven, empty and long lists. Each rank must get exactly the entries the peers
+// meant for it, and all ranks must use the same number of rounds.
+void test_engram_sparse_exchange() {
+    constexpr size_t kEntry = 268, kCap = 4096; // 15 entries per wire buffer
+    DirectFabric df;
+    InProcessDirect4Fabric fabric;
+    const auto serial = [](size_t n, auto&& body) { body(size_t(0), n); };
+    const auto halves = [](size_t n, auto&& body) {
+        std::thread t([&] { body(size_t(0), n / 2); });
+        body(n / 2, n);
+        t.join();
+    };
+    // n[src][dst] entries
+    using Counts = std::array<std::array<size_t, 3>, 3>;
+    const std::vector<Counts> cases = {
+        {{{0, 7, 3}, {15, 0, 1}, {2, 9, 0}}},    // one round
+        {{{0, 16, 0}, {0, 0, 0}, {31, 1, 0}}},   // rank 1 has nothing to send
+        {{{0, 0, 0}, {0, 0, 100}, {0, 0, 0}}},   // rank 0 only takes part: its lists are empty in both directions
+        {{{0, 45, 30}, {30, 0, 45}, {45, 30, 0}}}, // whole buffers
+        {{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},     // only the count round
+    };
+    std::array<std::atomic<uint32_t>, 3> end_seq{};
+    on_ranks([&](int r) {
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        uint32_t seq = 700;
+        for (size_t c = 0; c < cases.size(); ++c) {
+            for (size_t max_chunk : {size_t(12) << 20, size_t(4 * kEntry + 17)}) {
+                const size_t per_round = std::min(max_chunk, kCap) / kEntry;
+                const Counts& n = cases[c];
+                std::array<std::vector<uint8_t>, 3> tx;
+                for (int d = 0; d < 3; ++d) {
+                    tx[size_t(d)].resize(n[size_t(r)][size_t(d)] * kEntry);
+                    for (size_t i = 0; i < tx[size_t(d)].size(); ++i) tx[size_t(d)][i] = byte_value(40 + c, r, d, i);
+                }
+                const int nx = (r + 1) % 3, pv = (r + 2) % 3;
+                std::array<std::vector<uint8_t>, 3> got;
+                size_t total = 99;
+                const auto on_rx = [&](const uint8_t* e, size_t cnt) {
+                    const int src = e == next.direct_wire_recv_ptr() ? nx : pv;
+                    CHECK(cnt > 0 && cnt <= per_round, "part of %zu entries", cnt);
+                    got[size_t(src)].insert(got[size_t(src)].end(), e, e + cnt * kEntry);
+                    return true;
+                };
+                const size_t want_n = n[size_t(nx)][size_t(r)], want_p = n[size_t(pv)][size_t(r)];
+                const uint32_t seq0 = seq;
+                const Ring3Entries a{tx[size_t(nx)].data(), n[size_t(r)][size_t(nx)]}, b{tx[size_t(pv)].data(), n[size_t(r)][size_t(pv)]};
+                const size_t max_rx = std::max(want_n, want_p); // the exact limit must pass
+                const bool ok = c % 2 ? ring3_host_exchange_entries(next, prev, a, b, kEntry, max_rx, max_chunk, seq, halves, on_rx, &total)
+                                      : ring3_host_exchange_entries(next, prev, a, b, kEntry, max_rx, max_chunk, seq, serial, on_rx, &total);
+                CHECK(ok, "case %zu rank %d", c, r);
+                CHECK(total == want_n + want_p, "case %zu rank %d got %zu entries", c, r, total);
+                for (int s : {nx, pv}) {
+                    CHECK(got[size_t(s)].size() == n[size_t(s)][size_t(r)] * kEntry, "case %zu rank %d from %d", c, r, s);
+                    for (size_t i = 0; i < got[size_t(s)].size(); ++i) {
+                        CHECK(got[size_t(s)][i] == byte_value(40 + c, s, r, i), "case %zu rank %d from %d at %zu", c, r, s, i);
+                    }
+                }
+                size_t longest = 0;
+                for (const auto& row : n) longest = std::max(longest, *std::max_element(row.begin(), row.end()));
+                CHECK(seq - seq0 == 1 + (longest + per_round - 1) / per_round, "case %zu rank %d used %u rounds", c, r, seq - seq0);
+            }
+        }
+        end_seq[size_t(r)] = seq;
+        const auto ignore = [](const uint8_t*, size_t) { return true; };
+        CHECK(!ring3_host_exchange_entries(next, prev, {}, {}, kEntry, 0, kEntry - 1, seq, serial, ignore), "no room for an entry");
+    });
+    CHECK(end_seq[0] == end_seq[1] && end_seq[1] == end_seq[2], "sequence numbers differ");
+
+    // A peer that announces one entry too many, a receiver that refuses its rows and a dead peer all fail the call.
+    for (int mode = 0; mode < 3; ++mode) {
+        InProcessDirect4Fabric f2;
+        std::atomic<int> failed{0}, seen{0};
+        on_ranks([&](int r) {
+            if (mode == 2 && r == 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                f2.abort_all();
+                return;
+            }
+            Link next(df, f2, r, (r + 1) % 3, kCap), prev(df, f2, r, (r + 2) % 3, kCap);
+            const std::vector<uint8_t> tx(5 * kEntry, 7);
+            uint32_t seq = 9700;
+            const auto on_rx = [&](const uint8_t*, size_t) { ++seen; return mode != 1; };
+            const bool ok = ring3_host_exchange_entries(next, prev, {tx.data(), 5}, {tx.data(), 5}, kEntry,
+                                                        mode == 0 ? 4 : 5, kCap, seq, serial, on_rx);
+            failed += !ok;
+        });
+        CHECK(failed == (mode == 2 ? 2 : 3), "mode %d: %d ranks failed", mode, failed.load());
+        CHECK(mode == 1 || seen == 0, "mode %d: rows were delivered", mode);
+    }
+    std::printf("[PASS] test_engram_sparse_exchange\n");
+}
+
+// Sequence-parallel collectives over the host links. `Mem` queues its copies until sync(), as the GPU
+// stream does: a missing sync() shows up as wrong data.
+struct QueuedMem {
+    struct Copy {
+        void* dst;
+        const void* src;
+        size_t n;
+    };
+    std::vector<Copy> pending;
+    int syncs = 0;
+    int fail_after = -1;
+    bool to_wire(void* wire, const void* src, size_t n) {
+        pending.push_back({wire, src, n});
+        return true;
+    }
+    bool from_wire(void* dst, const void* wire, size_t n) { return to_wire(dst, wire, n); }
+    bool sync() {
+        for (const Copy& c : pending) std::memcpy(c.dst, c.src, c.n);
+        pending.clear();
+        return syncs++ != fail_after;
+    }
+};
+
+void test_sp_collectives() {
+    DirectFabric df;
+    InProcessDirect4Fabric fabric;
+    constexpr size_t kCap = 4096;
+    on_ranks([&](int r) {
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        QueuedMem mem;
+        uint32_t seq = 1000;
+        for (size_t bytes : {size_t(4), size_t(4096), size_t(4100), size_t(33000)}) {
+            for (size_t max_chunk : {size_t(1) << 23, size_t(1000)}) { // the wire buffer or max_chunk limits the chunk
+                const size_t chunk = std::min(max_chunk, kCap) & ~size_t(15);
+                for (bool in_place : {true, false}) {
+                    std::vector<uint8_t> all(3 * bytes, 0xEE), mine(bytes);
+                    for (size_t i = 0; i < bytes; ++i) mine[i] = byte_value(1, r, 0, i);
+                    if (in_place) std::memcpy(&all[size_t(r) * bytes], mine.data(), bytes);
+                    CHECK(ring3_chunked_allgather(r, next, prev, in_place ? &all[size_t(r) * bytes] : mine.data(), all.data(),
+                                                  bytes, max_chunk, seq, mem), "allgather");
+                    seq += uint32_t((bytes + chunk - 1) / chunk);
+                    for (int s = 0; s < 3; ++s) {
+                        for (size_t i = 0; i < bytes; ++i) {
+                            CHECK(all[size_t(s) * bytes + i] == byte_value(1, s, 0, i), "allgather rank %d from %d at %zu", r, s, i);
+                        }
+                    }
+                }
+                std::vector<uint8_t> in(3 * bytes), out(3 * bytes, 0xEE);
+                for (int d = 0; d < 3; ++d) {
+                    for (size_t i = 0; i < bytes; ++i) in[size_t(d) * bytes + i] = byte_value(2, r, d, i);
+                }
+                CHECK(ring3_chunked_alltoall(r, next, prev, in.data(), out.data(), bytes, max_chunk, seq, mem), "alltoall");
+                seq += uint32_t((bytes + chunk - 1) / chunk);
+                for (int s = 0; s < 3; ++s) {
+                    for (size_t i = 0; i < bytes; ++i) {
+                        const uint8_t want = s == r ? 0xEE : byte_value(2, s, r, i); // own slice: the caller's job
+                        CHECK(out[size_t(s) * bytes + i] == want, "alltoall rank %d from %d at %zu", r, s, i);
+                    }
+                }
+                // The wire carries FP32, the output has another type.
+                const size_t n = bytes / 4;
+                std::vector<float> f(3 * n), own(n);
+                std::vector<double> res(n, -1.0), h_out(n);
+                for (size_t i = 0; i < 3 * n; ++i) f[i] = value(3, r, i);
+                CHECK(ring3_chunked_reducescatter(
+                          r, next, prev, f.data(), res.data(), n, max_chunk, seq, mem, own.data(), h_out.data(),
+                          [](const float* a, const float* b, const float* c, double* o, size_t m) {
+                              for (size_t i = 0; i < m; ++i) {
+                                  const float s01 = a[i] + b[i];
+                                  o[i] = double(s01 + c[i]);
+                              }
+                          }), "reduce-scatter");
+                seq += uint32_t((bytes + chunk - 1) / chunk);
+                for (size_t i = 0; i < n; ++i) {
+                    CHECK(bits(float(res[i])) == bits(ref_sum(3, size_t(r) * n + i)), "reduce-scatter rank %d at %zu", r, i);
+                }
+            }
+        }
+        uint8_t x[48] = {};
+        CHECK(!ring3_chunked_allgather(r, next, prev, x, x, 16, 15, seq, mem), "no room for a chunk");
+    });
+
+    on_ranks([&](int r) { // a dead peer or a failed copy fails the call
+        if (r == 1) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            fabric.abort_all();
+            return;
+        }
+        Link next(df, fabric, r, (r + 1) % 3, kCap), prev(df, fabric, r, (r + 2) % 3, kCap);
+        std::vector<uint8_t> all(3 * kCap);
+        QueuedMem mem;
+        CHECK(!ring3_chunked_allgather(r, next, prev, &all[size_t(r) * kCap], all.data(), kCap, kCap, 9900, mem),
+              "peer loss reported as success");
+        QueuedMem bad;
+        bad.fail_after = 0;
+        CHECK(!ring3_chunked_allgather(r, next, prev, &all[size_t(r) * kCap], all.data(), kCap, kCap, 9910, bad),
+              "failed copy reported as success");
+    });
+    std::printf("[PASS] test_sp_collectives\n");
+}
+
 void test_fail_closed() {
     for (GpuDirectRingOp op : {GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR, GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16,
                                GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16, GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP,
@@ -1042,12 +1291,15 @@ int main() {
     test_slot_reuse_waits_for_consumer();
     for (bool direct : {false, true}) test_pipelined_with_delayed_consumer(direct);
     test_release_by_next_wait();
+    test_prefill_rs_in_a_row();
     test_lmhead_threshold_exchange();
     test_missing_release_times_out();
     test_cabling();
     test_switched_cabling();
     test_mesh_collectives();
     test_engram_gather();
+    test_engram_sparse_exchange();
+    test_sp_collectives();
     test_fail_closed();
     std::printf("[ALL PASS] test_ring3_host\n");
     return 0;

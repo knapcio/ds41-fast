@@ -25,6 +25,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -37,7 +38,8 @@ inline constexpr int    kBoundaryRows         = ds41::kSwaWindow; // 128
 inline constexpr int    kKvRowBytes           = ds41::kHeadDim + (ds41::kHeadDim / 32); // 528 B MXFP8
 inline constexpr int    kKvRowU4              = kKvRowBytes / 16; // 33 x uint4
 inline constexpr size_t kBoundaryQuarterBytes = static_cast<size_t>(kBoundaryRows) * kKvRowBytes; // 67,584 B
-inline constexpr size_t kBoundaryAllBytes     = static_cast<size_t>(ds41::kWorldSize) * kBoundaryQuarterBytes; // 270,336 B
+inline constexpr size_t boundary_all_bytes(int world) noexcept { return static_cast<size_t>(world) * kBoundaryQuarterBytes; }
+inline constexpr size_t kBoundaryAllBytes     = boundary_all_bytes(ds41::kWorldSize); // 270,336 B
 
 static_assert(kBoundaryRows == 128, "SWA window must be 128");
 static_assert(kKvRowBytes == 528, "CQSP64 MXFP8 KV row must be 528 B");
@@ -105,7 +107,7 @@ struct MicrobatchPlan {
 
 // Plan boundary-only SWA KV AllGather for one encoder CQSP-64 ping-pong microbatch.
 // Fails closed (`valid == false`) on disabled flag, non-opt ring commit, multi-slot,
-// non-contiguous, forked, non-4-rank, small/irregular rank ownership (any rank < 128
+// non-contiguous, forked, neither 3 nor 4 ranks, small/irregular rank ownership (any rank < 128
 // valid rows or m_sp_stride <= 128), or insufficient tail capacity in `qkv_ag_buf`.
 inline constexpr MicrobatchPlan plan_microbatch(
     bool enabled,
@@ -117,33 +119,34 @@ inline constexpr MicrobatchPlan plan_microbatch(
 ) noexcept {
     MicrobatchPlan p{};
     if (!enabled || !prefill_opt_enabled || !contiguous_single_slot ||
-        world_size != ds41::kWorldSize || m <= kBoundaryRows) {
+        !ds41::tp::sp_capable(world_size) || m <= kBoundaryRows) {
         return p;
     }
-    const int s = (m + ds41::kWorldSize - 1) / ds41::kWorldSize;
+    const int s = static_cast<int>(ds41::tp::sp_stride(m, world_size));
+    const int last = world_size - 1;
     if (s <= kBoundaryRows) {
         return p; // Boundary AG would not strictly beat full AG (<= 128 rows/rank).
     }
-    const int m_pad = ds41::kWorldSize * s;
-    for (int r = 0; r < ds41::kWorldSize; ++r) {
+    const int m_pad = world_size * s;
+    for (int r = 0; r < world_size; ++r) {
         const int r0 = r * s;
         const int rem = m - r0;
         const int v = (rem <= 0) ? 0 : ((rem < s) ? rem : s);
         if (v < kBoundaryRows) {
-            return MicrobatchPlan{}; // Rank r (typically rank 3 on small odd m) owns < 128 valid rows.
+            return MicrobatchPlan{}; // Rank r (typically the last one on small odd m) owns < 128 valid rows.
         }
         p.rank_row0[r]  = r0;
         p.rank_valid[r] = v;
         p.rank_tail0[r] = r0 + v - kBoundaryRows;
     }
-    // Invariant check: rank 3's final 128 valid rows MUST equal [m - 128, m),
-    // and MUST NOT overlap ranks 0..2's local intervals.
-    if (p.rank_tail0[3] != m - kBoundaryRows || p.rank_tail0[3] < 3 * s) {
+    // Invariant check: the last rank's final 128 valid rows MUST equal [m - 128, m),
+    // and MUST NOT overlap the local intervals of the other ranks.
+    if (p.rank_tail0[last] != m - kBoundaryRows || p.rank_tail0[last] < last * s) {
         return MicrobatchPlan{};
     }
     const size_t kv_view_bytes = static_cast<size_t>(m_pad) * kKvRowBytes;
-    const size_t scratch_off   = kv_view_bytes; // 64B-aligned since m_pad % 4 == 0 and 4*528 == 2112.
-    if ((scratch_off & 15u) != 0u || qkv_buf_cap_bytes < scratch_off + kBoundaryAllBytes) {
+    const size_t scratch_off   = kv_view_bytes; // 64B-aligned on four ranks (4*528 == 2112), 32B on three.
+    if ((scratch_off & 15u) != 0u || qkv_buf_cap_bytes < scratch_off + boundary_all_bytes(world_size)) {
         return MicrobatchPlan{};
     }
     p.valid         = true;
@@ -364,15 +367,16 @@ inline constexpr ClusterAgreementResult resolve_prefill_transport_agreement(
 // populated on `rank` in {0..3} under boundary-only SWA KV AllGather:
 //   1. Own local interval:      [a_r, b_r)
 //   2. Preceding rank boundary: [a_r - 128, a_r)    (only when rank > 0)
-//   3. Final ring-commit tail:  [m - 128, m)        (all ranks; already in own for rank 3)
+//   3. Final ring-commit tail:  [m - 128, m)        (all ranks; already in own for the last rank)
 // Every other row in [0, m_pad) is omitted and may be poisoned with NaN/0x7F!
 inline constexpr bool is_row_required_for_rank(
     int rank,
     int row,
     int m,
-    int m_sp_stride
+    int m_sp_stride,
+    int world = ds41::kWorldSize
 ) noexcept {
-    if (rank < 0 || rank >= ds41::kWorldSize || m <= kBoundaryRows || m_sp_stride <= 0) {
+    if (rank < 0 || rank >= world || m <= kBoundaryRows || m_sp_stride <= 0) {
         return false;
     }
     const int a = rank * m_sp_stride;

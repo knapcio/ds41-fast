@@ -17,6 +17,7 @@
 // Owen's spark-ds41f (deterministic layer yields). Independent implementation.
 
 #include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -78,7 +79,7 @@ inline constexpr int adaptive_next_cut_layer(
 }
 
 // Rank-uniform single-batch SP and ping-pong mHC-p13e / skip_h4b eligibility. Must use
-// collective strides (`M_sp_stride`), never rank-local valid row counts, so all 4 ranks agree on
+// collective strides (`M_sp_stride`), never rank-local valid row counts, so all ranks agree on
 // every chunk width including odd remainders (e.g. 4093..4095 single-batch, 8061..8063 ping-pong
 // with DS41_PREFILL_MHC64=1).
 inline constexpr int kMhc64MinStride = 1024;
@@ -104,10 +105,10 @@ inline constexpr bool pp_use_skip_h4b(
 }
 inline constexpr bool pp_encoder_cuts_supported(
     bool mhc_p13e_env, bool mhc64_env, bool skip_h4b_env, bool has_band_buf,
-    int ma, int mb
+    int ma, int mb, int world = kWorldSize
 ) noexcept {
-    const int ma_stride = (ma + 3) / 4;
-    const int mb_stride = (mb + 3) / 4;
+    const int ma_stride = static_cast<int>(tp::sp_stride(ma, tp::sp_layout_world(world)));
+    const int mb_stride = static_cast<int>(tp::sp_stride(mb, tp::sp_layout_world(world)));
     return pp_use_skip_h4b(mhc_p13e_env, mhc64_env, skip_h4b_env, has_band_buf,
                            ma, mb, ma_stride, mb_stride);
 }
@@ -315,8 +316,8 @@ inline constexpr size_t kH4RowBytes = size_t(kHcMult) * size_t(kHiddenSize) * 2u
 inline constexpr size_t kCqsp64TopkPhysRowBytes = size_t(kIndexTopK) * sizeof(int32_t);
 
 // Upper bound of the saved state for an M-row chunk, identical on every rank.
-inline constexpr size_t live_bytes_bound(int rows) noexcept {
-    const size_t stride = size_t(rows + 3) / 4u + 2u;
+inline constexpr size_t live_bytes_bound(int rows, int world = kWorldSize) noexcept {
+    const size_t stride = static_cast<size_t>(tp::sp_stride(rows, tp::sp_layout_world(world))) + 2u;
     const size_t h = size_t(kHiddenSize);
     // h4 + x_norm + act_fp8 + act_scale + two BF16 sublayer outputs, per owned row
     const size_t owned = kH4RowBytes + h * 2u + h + h / 32u + h * 4u + size_t(kIndexTopK) * 4u;
@@ -324,9 +325,9 @@ inline constexpr size_t live_bytes_bound(int rows) noexcept {
     const size_t full = 16u + 16u + 96u + 16u + 64u + 4u + size_t(kIndexTopK) * 4u + 8u + 16u + 512u;
     return stride * owned + size_t(rows + 8) * full + 64u * 256u;
 }
-inline constexpr bool parking_fits(int rows, int max_rows) noexcept {
+inline constexpr bool parking_fits(int rows, int max_rows, int world = kWorldSize) noexcept {
     return max_rows > kReservedRows && rows > 0 && rows <= max_rows &&
-           live_bytes_bound(rows) <= size_t(max_rows - kReservedRows) * kH4RowBytes;
+           live_bytes_bound(rows, world) <= size_t(max_rows - kReservedRows) * kH4RowBytes;
 }
 
 inline constexpr bool is_ascii_space(char c) noexcept {

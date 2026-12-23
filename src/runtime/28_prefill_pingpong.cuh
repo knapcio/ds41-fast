@@ -9,7 +9,7 @@
 //   Mode 2 (`kFullPingPong`): Full A/B Attn + MoE + Cross-Layer Ping-Pong
 //          with 48-SM uncontested W2 + L2-hot in-band shared_w2 (optimal @ M=16384).
 //   ALL RoCE collectives execute strictly sequentially on `comm_stream_` in
-//   deterministic 4-rank lockstep order (ZERO concurrent RoCE calls!).
+//   deterministic lockstep order on all ranks (ZERO concurrent RoCE calls!).
 // ============================================================================
 
 static uint64_t read_host_mem_available_mib() noexcept {
@@ -132,7 +132,7 @@ ds41::prefill_swa_boundary::ClusterAgreementResult Ds41Tp4Runtime::cluster_agree
     const int W = weights_ ? weights_->world_size() : 1;
     if (W <= 1) {
         res.pp_ok = local_ok;
-        return res; // CQSP-64 SWA boundary AG requires W == 4.
+        return res; // CQSP-64 SWA boundary AG needs a cluster.
     }
     if (comm_.allgather_host_small) {
         const uint64_t word = ds41::prefill_swa_boundary::pack_cluster_agreement_word(
@@ -195,8 +195,8 @@ bool Ds41Tp4Runtime::ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_ou
     // All-chunk dispatch only consumes prewarmed storage. If startup
     // declined the cache, use the existing logical page-table fallback.
     if (!startup && prefill_cqsp64::env_cqsp64_all_chunks()) return false;
-    // The usual 4096 SP rows require 8 MiB at M=16384.
-    const int cap = std::max(need_m_sp, std::min(4096, (cfg_.max_batch_tokens + 3) / 4));
+    // The usual 4096 SP rows require 8 MiB at M=16384 (three ranks: 5462 rows, 10.7 MiB).
+    const int cap = std::max(need_m_sp, sp_stride(std::min(16384, cfg_.max_batch_tokens)));
     const size_t bytes = static_cast<size_t>(cap) * kIndexTopK * sizeof(int32_t);
     if (d_cqsp64_topk_phys_ != nullptr) {
         cudaFree(d_cqsp64_topk_phys_);
@@ -226,7 +226,7 @@ bool Ds41Tp4Runtime::ensure_pingpong_scratch(int need_mb, std::string* err_out, 
         d_pp_win_prev_b_ != nullptr) {
         return true;
     }
-    const int mb_pad = (need_mb + 3) & ~3;
+    const int mb_pad = sp_pad(need_mb);
     const size_t qkv_b  = static_cast<size_t>(mb_pad) * kSpQkvAgRowBytes;
     const size_t a2a_b  = static_cast<size_t>(mb_pad) * kSpWoA2aRowBytes;
     const size_t moe_b  = static_cast<size_t>(mb_pad) * kPpMoeAgRowBytes;
@@ -309,13 +309,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     const int o_mid_local_dim = tp_shard.o_mid;
     const int Ma = split.a_tokens;
     const int Mb = split.b_tokens;
-    const int Ma_sp_stride = (Ma + 3) / 4; // Ma % 4 == 0 => exact Ma / 4
-    const int Mb_sp_stride = (Mb + 3) / 4; // Supports ANY remainder Mb % 4 in {0, 1, 2, 3}!
+    const int Ma_sp_stride = sp_stride(Ma); // Ma % tp::sp_half_align(W) == 0 => exact Ma / W
+    const int Mb_sp_stride = sp_stride(Mb); // Supports ANY remainder of Mb!
     const int Ma_sp = std::max(0, std::min(Ma_sp_stride, Ma - R * Ma_sp_stride));
     const int Mb_sp = std::max(0, std::min(Mb_sp_stride, Mb - R * Mb_sp_stride));
-    const int Ma_pad = 4 * Ma_sp_stride;
-    const int Mb_pad = 4 * Mb_sp_stride;
-    const int M_pad  = Ma_pad + Mb_pad; // == 4 * ((M + 3) / 4) <= max_m_pad4!
+    const int Ma_pad = sp_pad(Ma);
+    const int Mb_pad = sp_pad(Mb);
+    const int M_pad  = Ma_pad + Mb_pad; // == sp_pad(M) <= max_m_pad4!
     const bool mode1_direct = (mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe) &&
                               ds41::prefill_p21b::env_prefill_mode1_zero_unpack();
     const bool is_mode2 = (mode == ds41::pingpong::PingPongMode::kFullPingPong);
@@ -395,9 +395,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         int            idx;         // 0 = A, 1 = B
         int            off;         // 0 or Ma
         int            m;           // Ma or Mb
-        int            m_sp_stride; // (Ma+3)/4 or (Mb+3)/4 (rank-uniform collective stride)
+        int            m_sp_stride; // sp_stride(Ma) or sp_stride(Mb) (rank-uniform collective stride)
         int            m_sp;        // Valid rows owned by rank R (<= m_sp_stride)
-        int            m_pad;       // 4 * m_sp_stride
+        int            m_pad;       // W * m_sp_stride
         size_t         ro_local;    // R * m_sp_stride
         size_t         ro_global;   // off + R * m_sp_stride
         __nv_bfloat16* h4_a;
@@ -457,9 +457,9 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         v.mix       = d_hc_mixes_ + v.ro_global * 24u;
         v.post      = d_hc_post_ + v.ro_global * kHcMult;
         v.comb      = d_hc_comb_ + v.ro_global * 16u;
-        // Pass 18A: Pick a rank-disjoint quarter inside [v.off, v.off + v.m) that NEVER overflows v.m
+        // Pass 18A: Pick a rank-disjoint shard inside [v.off, v.off + v.m) that NEVER overflows v.m
         // even when Mb % 4 != 0 on Rank 2 (`(2 ^ 1) * Mb_sp_stride + Mb_sp_stride > Mb`):
-        // Rank 0 -> quarter 1 ([m_sp_stride, 2*m_sp_stride)); Ranks 1..3 -> quarter 0 ([0, m_sp)).
+        // Rank 0 -> shard 1 ([m_sp_stride, 2*m_sp_stride)); all other ranks -> shard 0 ([0, m_sp)).
         const size_t alt_q = (R == 0) ? 1u : 0u;
         const size_t alt_ro_global = static_cast<size_t>(v.off) + alt_q * static_cast<size_t>(v.m_sp_stride);
         v.ffn_post  = d_hc_post_ + alt_ro_global * kHcMult;
@@ -467,8 +467,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         v.rsqrt     = d_mhc_rsqrt_ + v.ro_global;
         v.x_norm_full = d_x_norm_ + static_cast<size_t>(v.off) * H;
         v.x_norm_sp   = d_x_norm_ + v.ro_global * H;
-        v.act_fp8     = d_act_fp8_ + ((idx == 0) ? 0u : static_cast<size_t>(Ma) * 8192u);
-        v.act_sc      = d_act_scale_ + ((idx == 0) ? 0u : static_cast<size_t>(Ma) * 256u);
+        // CQSP-64 attention writes 32768 columns for each of the rank's rows: 8192 bytes per row of A
+        // on four ranks, 10923 on three. The buffer has act_row_bytes() per row on every rank.
+        v.act_fp8     = d_act_fp8_ + ((idx == 0) ? 0u : static_cast<size_t>(Ma) * act_row_bytes());
+        v.act_sc      = d_act_scale_ + ((idx == 0) ? 0u : static_cast<size_t>(Ma) * (act_row_bytes() / 32u));
         v.qr_sp       = d_qr_ + v.ro_global * kQLoraRank;
         v.kv_win_cur  = d_kv_win_cur_ + static_cast<size_t>(v.off) * kHeadDim;
         v.win_prev    = pp_inline_win ? nullptr : ((idx == 0) ? d_batch_win_prev_ : d_pp_win_prev_b_);
@@ -494,7 +496,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
 
     const MbView mbA = make_mb(0);
     const MbView mbB = make_mb(1);
-    // Rank-uniform collective stride bounds: all 4 ranks must agree on use_mhc_p13e / use_skip_h4b
+    // Rank-uniform collective stride bounds: all ranks must agree on use_mhc_p13e / use_skip_h4b
     // on every odd chunk width (e.g. 8061..8063 with DS41_PREFILL_MHC64=1) so sliced prefill
     // suspensions never diverge across ranks.
     const bool use_mhc_p13e = ds41::prefill_slice::pp_use_mhc_p13e(
@@ -1260,8 +1262,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             const unsigned int rb = static_cast<unsigned int>(
                 std::min<size_t>(96u, ((y_q_elems >> 2) + 255u) / 256u));
-            rt_sp_wo_a2a_reduce4_to_bf16_kernel<<<rb, 256, 0, stream_>>>(
-                mb.sub_out_f32, mb.sub_out_bf16, y_q_elems);
+            launch_sp_wob_reduce(W, rb, mb.sub_out_f32, mb.sub_out_bf16, y_q_elems, stream_);
         }
 
         if (!glp_oproj_rows(mb, L)) return false;
@@ -1741,17 +1742,17 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 ? ds41::prefill_wob_canon4::TileVariant::T128x128_Persist2CTA
                 : ((p2_mode == 0) ? ds41::prefill_wob_canon4::TileVariant::T128x128_Smem2S
                                   : ds41::prefill_wob_canon4::TileVariant::Auto);
-            ds41::prefill_wob_canon4::launch_prefill_wob_canon4_contig(
-                mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, mb.sub_out_bf16,
-                mb.m_sp, H, 2048, wob_scratch, stream_, wob_var);
+            ds41::prefill_wob_canon4::launch_prefill_wob_contig_for_world(
+                W, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, mb.sub_out_bf16,
+                mb.m_sp, H, wob_scratch, stream_, wob_var);
         } else {
             const size_t y_q_elems = static_cast<size_t>(mb.m_sp) * H;
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < W; ++k) { // the columns each rank owns outside CQSP-64
+                const auto cols = ds41::tp::o_mid_range(k, W);
                 if (!check_cuda(launch_linear_fp8_prequant(
-                                    mid_fp8 + static_cast<size_t>(k) * 2048u,
-                                    mid_sc  + static_cast<size_t>(k) * 64u,
+                                    mid_fp8 + cols.first, mid_sc + cols.first / 32,
                                     lw.wo_b, mb.sub_out_f32 + static_cast<size_t>(k) * y_q_elems, false,
-                                    mb.m_sp, H, 2048, 0, k * 2048, stream_,
+                                    mb.m_sp, H, static_cast<int>(cols.size()), 0, static_cast<int>(cols.first), stream_,
                                     1, /*a_row_stride=*/o_mid_all, 0, 0, 0, 0, nullptr, nullptr, false, (mb.m_sp <= 8)),
                                 "pp cq wo_b", err_out)) {
                     return false;
@@ -1759,8 +1760,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             const unsigned int rb = static_cast<unsigned int>(
                 std::min<size_t>(96u, ((y_q_elems >> 2) + 255u) / 256u));
-            rt_sp_wo_a2a_reduce4_to_bf16_kernel<<<rb, 256, 0, stream_>>>(
-                mb.sub_out_f32, mb.sub_out_bf16, y_q_elems);
+            launch_sp_wob_reduce(W, rb, mb.sub_out_f32, mb.sub_out_bf16, y_q_elems, stream_);
         }
         }
 
@@ -2105,7 +2105,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     d_moe_out_band_ != nullptr)
                        ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
                              mb.m, H, comm_.w2_direct_mr_max_q_bytes, 0, 0,
-                             ds41::prefill_p16b::env_w2_direct_mr_bands())
+                             ds41::prefill_p16b::env_w2_direct_mr_bands(), -1, W)
                        : ds41::prefill_p16b::W2DirectMrBandPlan{});
         if (mb.idx == 1) {
             last_prefill_diag_.m1_dmr_valid = m2_dmr_plan.valid ? 1 : 0;
@@ -2508,8 +2508,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         // Sinkhorn banks) is live here for A and B. use_skip_h4b means d_h4_b_ holds nothing.
         if (L > start_layer && use_skip_h4b && prefill_slice_due(L)) {
             const size_t m = static_cast<size_t>(M);
-            const size_t sub_bytes = std::min(static_cast<size_t>(Ma_sp_stride + Mb_sp_stride),
-                                              static_cast<size_t>(cfg_.max_batch_tokens + 3) / 4u) * H * sizeof(__nv_bfloat16);
+            const size_t sub_bytes = static_cast<size_t>(std::min(Ma_sp_stride + Mb_sp_stride,
+                                                                  sp_stride(cfg_.max_batch_tokens))) * H * sizeof(__nv_bfloat16);
             std::vector<PrefillLiveRegion> live;
             for (const MbView* mb : {&mbA, &mbB}) {
                 live.push_back({mb->h4_a, static_cast<size_t>(mb->m_sp) * kHcMult * H * sizeof(__nv_bfloat16),
@@ -2559,12 +2559,12 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             (void)ensure_enc_cqsp64_sharded_gathered(err_out, &cqsp_fatal);
             if (cqsp_fatal) return false;
         }
-        const bool use_enc_cqsp64_L =
-            (W == 4) && env_enc_cqsp64() && enc_cqsp64_layer_ready(L) &&
-            ds41::prefill_cqsp64::cqsp64_scratch_fits(Ma_sp_stride, Ma_sp_stride, cfg_.max_batch_tokens, W) &&
-            ds41::prefill_cqsp64::cqsp64_scratch_fits(Mb_sp_stride, Mb_sp_stride, cfg_.max_batch_tokens, W) &&
-            (kv_pool_.d_comp_kv_fp4_pool() != nullptr || compress_ratio_for_layer(L) == 0) &&
-            !(env_batch_invariant_exact() > 0 && (Ma <= 1024 || Mb <= 1024));
+        const bool use_enc_cqsp64_L = pp_layer_uses_cqsp64(L, Ma, Mb);
+        if (W != kWorldSize && !use_enc_cqsp64_L) {
+            // The wo_a all-to-all below has equal shares of 2 groups; three ranks own 3, 3 and 2.
+            if (err_out) *err_out = "ping-pong prefill on three ranks needs CQSP-64 in layer " + std::to_string(L);
+            return false;
+        }
 
         // Decide before either router can suppress its contiguous activation write.
         // M96 and Zipf require the legacy CSR/activation layout in Mode 1.
@@ -2639,7 +2639,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (pp_prof.active()) pp_prof.gates().packed_layers += use_zero_unpack_L;
         const auto local_b = ds41::pingpong::local_b_rows(Mb, R,
             run_shared && use_zero_unpack_L && is_hybrid_16k && comm_.allgather_skips_inplace_self &&
-            env_flag_with_alias("DS41_PP_LOCAL_B", nullptr, reuse.native_p24a || p39e_overlap));
+            env_flag_with_alias("DS41_PP_LOCAL_B", nullptr, reuse.native_p24a || p39e_overlap), W);
         auto shared_packed_b = [&](int first, int count) {
             if (count <= 0) return;
             const auto* x = mbB.moe_ag_buf + size_t(first) * kPpMoeAgRowBytes;
@@ -2651,7 +2651,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         };
 
         // Called only after both AG completion events. CSR always sees
-        // all real rows, even when the local B quarter was computed early.
+        // all real rows, even when the local B shard was computed early.
         auto launch_unified_b_and_csr = [&](int a4_mt) {
             int32_t* d_csr_blk_a = reinterpret_cast<int32_t*>(d_moe_out_band_);
             int32_t* d_csr_blk_b = d_csr_blk_a ? d_csr_blk_a + kP16aCsrBlocks * kNumRoutedExperts : nullptr;
@@ -2789,7 +2789,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     uint8_t* rx_bnd = mbA.qkv_ag_buf + swa_bnd_plan_a.scratch_off;
                     if (!run_sp_allgather_bytes(tx_tail, rx_bnd, swa_bnd_plan_a.quarter_bytes, comm_stream_, err_out) ||
                         !check_cuda(ds41::prefill_cqsp64::launch_swa_boundary_scatter_mxfp8(
-                                        rx_bnd, mbA.qkv_ag_buf, R, mbA.m, Ma_sp_stride, comm_stream_),
+                                        rx_bnd, mbA.qkv_ag_buf, R, mbA.m, Ma_sp_stride, comm_stream_, W),
                                     "pp cq A swa bnd scatter", err_out)) {
                         return false;
                     }
@@ -2819,7 +2819,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     uint8_t* rx_bnd = mbB.qkv_ag_buf + swa_bnd_plan_b.scratch_off;
                     if (!run_sp_allgather_bytes(tx_tail, rx_bnd, swa_bnd_plan_b.quarter_bytes, comm_stream_, err_out) ||
                         !check_cuda(ds41::prefill_cqsp64::launch_swa_boundary_scatter_mxfp8(
-                                        rx_bnd, mbB.qkv_ag_buf, R, mbB.m, Mb_sp_stride, comm_stream_),
+                                        rx_bnd, mbB.qkv_ag_buf, R, mbB.m, Mb_sp_stride, comm_stream_, W),
                                     "pp cq B swa bnd scatter", err_out)) {
                         return false;
                     }
@@ -3399,7 +3399,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                      static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
                      d_moe_out_band_ != nullptr)
                         ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
-                              rows, H, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref_bands)
+                              rows, H, comm_.w2_direct_mr_max_q_bytes, 0, 0, half_pref_bands, -1, W)
                         : ds41::prefill_p16b::W2DirectMrBandPlan{};
             };
             const bool h16_use_agreed = pp_agreed_w2_plan_.active &&
@@ -4106,7 +4106,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                               Ma, Mb, comm_.w2_direct_mr_max_q_bytes, ds41::prefill_p16b::env_w2_direct_mr_bands(),
                               /*p16l_valid=*/false, use_w2_p13e, m1_use_l2pin, ds41::prefill_p16b::env_w2_direct_mr_tx(),
                               comm_.w2_direct_mr_enabled, comm_.w2_direct_mr_ring_ds && comm_.w2_direct_mr_reserve_tx &&
-                                  comm_.w2_direct_mr_signal_tx && comm_.w2_direct_mr_wait_reduce, d_moe_out_band_ != nullptr);
+                                  comm_.w2_direct_mr_signal_tx && comm_.w2_direct_mr_wait_reduce, d_moe_out_band_ != nullptr, W);
                 const auto& m1_dmr_plan = mode1_direct_plan.wire;
                 if (pp_prof.active()) {
                     pp_prof.gates().m1_direct = mode1_direct_plan.reason;

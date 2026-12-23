@@ -14,6 +14,8 @@
 //   fused mHC epilogues        against the four-rank kernels with a fourth operand of -0.0f, which adds nothing
 //   CUDA graph                 one captured step, replayed with new inputs
 //   slow ranks                 a late reader and a slow link, 24 ops in flight without a sync
+//   prefill reduce-scatter     20 and more ops in a row on three slots: staged chunks, W2 bands on one stream
+//                              and on two, with the rows placed by the token map of the W2 kernel P24A
 //   dead rank                  the wait must time out, and nothing may be written after it
 //
 // Every check runs on all three ranks: with the pointer order of four ranks, rank 0 alone would still pass.
@@ -25,6 +27,7 @@
 #include "ds41_dspark_int8_head.cuh"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_wormhole_roce.hpp"
 
@@ -967,6 +970,151 @@ void test_slow_ranks(Ring3& g) {
     std::puts("[PASS] late readers and a slow link");
 }
 
+// The W2 producer in small: each row goes where P24A writes it, to the own part or to the TX part of its owner.
+__global__ void rows_to_owners_kernel(const float* in, int rows, int q_rows, int cols, int col0, const GpuRingDevState* ds,
+                                      uint32_t desc, float* own) {
+    const GpuRingDirectTxSlot& tx = ds->direct_tx_slot[desc % kGpuDirectRingSlots];
+    if (!tx.ok) return;
+    const size_t part = size_t(q_rows) * cols, n = size_t(rows) * cols;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+        const int row = int(i / cols), c = int(i % cols);
+        const auto d = ds41::prefill_p16b::w2_direct_mr_map_token_for<W>(row, int(tx.self_rank), q_rows, cols, c, 0, 0, 0, -1);
+        (d.peer_k < 0 ? own : tx.tx_base + size_t(d.peer_k) * part)[d.elem_off] = in[size_t(row) * H + col0 + c];
+    }
+}
+
+// The launch chains of ring_reducescatter_f32_to_bf16 and of the W2 band loops of split prefill. All ops of a
+// path are queued before the first sync. Every wait has to release the slot of the op before: without that
+// the proxies stop at the 4th op and the waits time out.
+enum class RsPath { Staged, Bands, BandsLag1, TwoStreams, TwoStreamsLateRx };
+
+void test_prefill_rs(Ring3& g) {
+    namespace p16b = ds41::prefill_p16b;
+    constexpr int kRows = 379, kRounds = 2; // 379 = 128 + 128 + 123: the last rank has 5 rows of padding
+    const auto plan = p16b::plan_w2_direct_mr_bands(kRows, H, kMaxElems * sizeof(float) / 2, 0, 0, 20, -1, W);
+    CHECK(plan.valid && plan.num_bands == 20 && plan.pad_zero_rows > 0, "test bug: no plan");
+    const size_t part = size_t(plan.q_rows) * H, q = plan.q_elems, chunk = 28672;
+    const size_t chunks = (part + chunk - 1) / chunk;
+    static_assert(kRounds * 20 >= 16);
+    CHECK(chunks >= 16, "test bug: %zu chunks", chunks);
+    const uint32_t flags = kFlags | kRingFlagOutputBf16;
+    std::array<cudaStream_t, W> comm{};
+    std::array<std::array<cudaEvent_t, kGpuDirectRingSlots>, W> w2{}, rx{};
+    for (int r = 0; r < W; ++r) {
+        GPU(cudaStreamCreateWithFlags(&comm[r], cudaStreamNonBlocking));
+        for (auto& e : w2[r]) GPU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        for (auto& e : rx[r]) GPU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    }
+    const auto reserve = [&](int r, cudaStream_t s, uint32_t desc, float* own, uint64_t ahead = 1) {
+        ds41_ring_reserve_tx_slot_kernel<W><<<1, 32, 0, s>>>(g.ctrl(r), g.ds(r), desc, q, plan.pad_zero_start_elem,
+                                                            plan.pad_zero_count, own, 20000000u, plan.pad_rank_mask, ahead);
+    };
+    const auto produce = [&](int r, const float* in, int b, uint32_t desc, float* own) {
+        rows_to_owners_kernel<<<kRankCtas, 256, 0, g.s[r]>>>(in, kRows, plan.q_rows, plan.band_cols, b * plan.band_cols, g.ds(r), desc, own);
+    };
+    const auto wait_reduce = [&](int r, const float* own, uint16_t* out, int b, uint64_t lag) {
+        ds41_ring_wait_ready_1thread_kernel<W><<<1, 32, 0, g.s[r]>>>(g.ctrl(r), q, kSpins, lag, g.ds(r));
+        ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<W><<<kRankCtas, 256, 0, g.s[r]>>>(
+            g.ctrl(r), own, bf(out), nullptr, q, H, plan.band_cols, b * plan.band_cols, 0, lag, g.ds(r));
+    };
+
+    for (const RsPath path : {RsPath::Staged, RsPath::Bands, RsPath::BandsLag1, RsPath::TwoStreams, RsPath::TwoStreamsLateRx}) {
+        for (int slow = -1; slow < W; ++slow) {
+            const uint64_t seed = 60000 + 100 * uint64_t(path) + uint64_t(slow + 1) * 10;
+            std::vector<std::vector<Buf<float>>> in, own;
+            std::vector<std::vector<Buf<uint16_t>>> out;
+            for (int i = 0; i < kRounds; ++i) {
+                in.push_back(per_rank<float>(W * part));
+                own.push_back(per_rank<float>(part));
+                out.push_back(per_rank<uint16_t>(part + kGuard));
+                for (int r = 0; r < W; ++r) {
+                    in[i][r].put(f32_input(seed + i, r, size_t(kRows) * H));
+                    own[i][r].fill(0x7F); // a row that nobody zeroes or writes spoils the sum
+                    out[i][r].fill(0xA5);
+                }
+            }
+            if (slow >= 0) g.fabric.delay_us[(slow + 1) % W] = 200;
+            for (int r = 0; r < W; ++r) {
+                const cudaStream_t s = g.s[r];
+                int band = 0; // of all rounds
+                for (int i = 0; i < kRounds; ++i) {
+                    if (r == slow) GPU(cudaLaunchHostFunc(s, sleep_20ms, nullptr));
+                    const float* x = in[i][r].p;
+                    uint16_t* y = out[i][r].p;
+                    if (path == RsPath::Staged) {
+                        const auto send = [&](size_t c) {
+                            const size_t off = c * chunk, n = std::min(chunk, part - off);
+                            ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, s>>>(g.ctrl(r), g.ds(r));
+                            ds41_ring_stage_prefill_rs_f32_kernel<W><<<kRankCtas, 256, 0, s>>>(g.ctrl(r), x, part, off, n, g.ds(r));
+                            ds41_ring_signal_ready_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, n, 4u, flags, g.ds(r));
+                        };
+                        const auto read = [&](size_t c, uint64_t lag) {
+                            const size_t off = c * chunk, n = std::min(chunk, part - off);
+                            ds41_ring_wait_ready_1thread_kernel<W><<<1, 32, 0, s>>>(g.ctrl(r), n, kSpins, lag, g.ds(r));
+                            ds41_ring_reduce_rs_f32_to_bf16_kernel<W><<<kRankCtas, 256, 0, s>>>(g.ctrl(r), x, bf(y), part, off, n, lag, g.ds(r));
+                        };
+                        send(0);
+                        for (size_t c = 0; c + 1 < chunks; ++c) { send(c + 1); read(c, 1); }
+                        read(chunks - 1, 0);
+                    } else if (path == RsPath::Bands || path == RsPath::BandsLag1) {
+                        const bool lag1 = path == RsPath::BandsLag1;
+                        const int B = plan.num_bands;
+                        const auto part_of = [&](int b) { return own[i][r].p + size_t(b) * q; };
+                        reserve(r, s, 0, part_of(0));
+                        if (lag1) reserve(r, s, 1, part_of(1), 2);
+                        for (int b = 0; b < B; ++b) {
+                            produce(r, x, b, uint32_t(b), part_of(b));
+                            ds41_ring_signal_ready_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u, flags, g.ds(r), b);
+                            if (lag1 && b + 2 < B) reserve(r, s, uint32_t(b + 2), part_of(b + 2), 2);
+                            if (!lag1 && b + 1 < B) reserve(r, s, uint32_t(b + 1), part_of(b + 1));
+                            if (!lag1) wait_reduce(r, part_of(b), y, b, 0);
+                            else if (b > 0) wait_reduce(r, part_of(b - 1), y, b - 1, 1);
+                        }
+                        if (lag1) wait_reduce(r, part_of(B - 1), y, B - 1, 0);
+                    } else {
+                        const bool late = path == RsPath::TwoStreamsLateRx;
+                        for (int b = 0; b < plan.num_bands; ++b, ++band) {
+                            const uint32_t slot = uint32_t(band) % kGpuDirectRingSlots;
+                            float* const o = own[i][r].p + size_t(b) * q;
+                            const bool reuse = band >= int(kGpuDirectRingSlots);
+                            if (reuse && !late) GPU(cudaStreamWaitEvent(s, rx[r][slot], 0));
+                            reserve(r, s, 0, o);
+                            produce(r, x, b, 0, o);
+                            if (reuse && late) GPU(cudaStreamWaitEvent(s, rx[r][slot], 0));
+                            ds41_ring_signal_ready_decoupled_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u, flags, g.ds(r), 0, slot);
+                            GPU(cudaEventRecord(w2[r][slot], s));
+                            GPU(cudaStreamWaitEvent(comm[r], w2[r][slot], 0));
+                            if (r == slow && band % 8 == 5) GPU(cudaLaunchHostFunc(comm[r], sleep_20ms, nullptr));
+                            ds41_ring_wait_ready_band_kernel<W><<<1, 32, 0, comm[r]>>>(g.ctrl(r), q, slot, kSpins, g.ds(r));
+                            ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<W><<<kRankCtas, 256, 0, comm[r]>>>(
+                                o, bf(y), nullptr, q, H, plan.band_cols, b * plan.band_cols, 0, g.ds(r), slot);
+                            GPU(cudaEventRecord(rx[r][slot], comm[r]));
+                        }
+                    }
+                    GPU(cudaGetLastError());
+                }
+            }
+            for (int r = 0; r < W; ++r) GPU(cudaStreamSynchronize(comm[r]));
+            g.sync("prefill reduce-scatter");
+            for (int r = 0; r < W; ++r) g.fabric.delay_us[r] = 0;
+            for (int i = 0; i < kRounds; ++i) {
+                auto sum = f32_sum(seed + i, size_t(kRows) * H);
+                sum.resize(W * part, 0.0f);
+                const auto want = bf16_of(sum);
+                for (int r = 0; r < W; ++r)
+                    expect_bits(out[i][r].get(), std::vector<uint16_t>(want.begin() + long(r * part), want.begin() + long((r + 1) * part)),
+                                label("prefill RS", r, size_t(i), int(path)));
+            }
+        }
+    }
+    for (int r = 0; r < W; ++r) {
+        GPU(cudaStreamDestroy(comm[r]));
+        for (auto e : w2[r]) GPU(cudaEventDestroy(e));
+        for (auto e : rx[r]) GPU(cudaEventDestroy(e));
+    }
+    std::printf("[PASS] prefill reduce-scatter: %zu and %d ops in a row, no timeout\n", kRounds * chunks, kRounds * plan.num_bands);
+}
+
 void test_dead_rank() {
     Ring3 g;
     constexpr size_t n = 2 * H;
@@ -1009,6 +1157,7 @@ int run() {
         test_epilogues(g);
         test_graph(g);
         test_slow_ranks(g);
+        test_prefill_rs(g);
     }
     test_dead_rank();
     std::puts("[ALL PASS] test_ring3_gpu");
