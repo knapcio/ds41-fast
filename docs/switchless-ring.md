@@ -2,7 +2,7 @@
 
 *This page has only what is specific to this ring. The steps that all topologies share are in [Running ds41-fast](running.md). With a switch, see [tp4.md](tp4.md); with three Sparks, [tp3.md](tp3.md).*
 
-**Status: strict opt-in since v0.7.4.** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
+**Status: qualified in v0.17.0 on a physical four-Spark switchless ring (SparkIndex 2.3 = 94.6, #1 Native; opt-in `SPARKNET_DIR` build since v0.7.4).** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
 
 The backend is [christopherowen/dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking) (`sparknet`, Apache-2.0) by Christopher Owen, a plain-C RoCE library. On a four-node cable ring it:
 
@@ -90,7 +90,7 @@ The GPU fast paths are the same as with a switch, and startup fails if Direct-MR
 - RDMA step control
 - mHC side stream, L2 prefetch windows and [early decode work](tuning.md#decode-kernel--pipeline-defaults). The early Engram all-gather uses the separate `roce_ctx_t`
 
-Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`. They were checked for `ring4` by code review, but not yet benchmarked on a physical ring. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay unless `DS41_RING4_SPARSE_SWA=1` is set (next section).
+Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`, and are live-verified on a physical four-Spark ring in v0.17.0. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange uses the sparse relay-free path (`DS41_RING4_SPARSE_SWA=1`, default ON on `ring4`).
 
 `DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`. Instead, `DS41_RING4_VISION_ROCE=1` (default ON on `ring4`; set `0` for TCP) splits each Vision BF16 chunk between both directions of the ring using direct cables only (`6.984 s → 2.946 s` for five 1400×1400 PNGs on a physical 4-Spark ring, `0-ULP` bit-identical to TCP).
 
@@ -120,7 +120,7 @@ After the MoE matrix product W2, prefill adds the FP32 operands of the four rank
 - **Cost:** five more kernel launches per band, and the proxy waits for the GPU between the two stages. Both stages run in two halves, so they overlap.
 - **Scope:** bands above `DS41_ROCE_PAIRWISE_MIN_BYTES` (512 KiB per rank). Smaller ones, and the CDFP16 exchanges (`DS41_CDFP16_RS`, `DS41_W2_DIRECT_MR_CDFP16`), still use the relay.
 - **Startup:** set it on all four ranks. Ranks that disagree refuse to start. The log says `DS41_RING4_PAIRED_RS=1: prefill reduce-scatters above ...` when it is active. With a switch or three nodes it does nothing.
-- **State:** live-verified on a physical 4-Spark cable ring (`+6.4%` at 128K and `+8.5%` at 256K prefill on top of `DS41_ROCE_PREFILL_CTRL=1`, `0-ULP` bit-identical) and checked on one GB10 via `make test-ring4-paired-rs-gpu` (`10/10 PASS`).
+- **State:** live-verified on a physical 4-Spark cable ring (`+6.4%` at 128K and `+8.5%` at 256K prefill on top of `DS41_ROCE_PREFILL_CTRL=1`, `0-ULP` bit-identical) and checked on one GB10 via `make test-ring4-paired-rs-gpu` (`12/12 PASS`, including raw-bit NaN checks for coupled and decoupled paths).
 
 ## Relay-free BF16 all-gather and sparse SWA (default ON on `ring4`)
 
@@ -230,3 +230,31 @@ All four devices should grow by a similar amount. `packet_seq_err` in `ports/1/h
 **5. Exactness:** keep `DS41_BATCH_INVARIANT_EXACT=1` and run `tools/bench_full_suite.py --mode qualify`. For `0-ULP` parity, compare the output with a switched run on identical inputs.
 
 **What we tested:** live-verified on a physical four-Spark switchless ring (200G QSFP DAC ring with `sparknet v0.8.0` and CUDA 13.5.79, `0-ULP` bit-identical across text and 5-image vision, `0` `packet_seq_err` across all 16 HCAs).
+
+## Benchmarks
+
+Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.17.0`, pure built-in defaults with zero `DS41_RING4_*` or `DS41_ROCE_PREFILL_CTRL` overrides, CUDA&nbsp;13.5.79 build with `sparknet v0.8.0`, Vision ON, GLP OFF, `20.97M` elastic KV pool, `8 GiB` Engram cache, `0` `packet_seq_err` across all 16 HCAs):
+
+### SparkModelBench (7/7 lanes, `--effort low`, suite `b1bb59a4f9a0`)
+
+| Test | Capped 2,200&nbsp;MHz (release parity) | Uncapped (official leaderboard) |
+| :--- | :--- | :--- |
+| **SparkIndex 2.3** | — (6/7 lanes) | **94.6** (`#1 Native`, `11/12` quality, `15/15` gates, `20.0/20.0` fidelity) |
+| Decode, code / prose / structured | **136.4** / **85.2** / **184.6**&nbsp;tok/s | **141.1** / **86.3** / **188.2**&nbsp;tok/s |
+| Concurrency (C1 / C2 / C4 / C8) | 99.4 / 133.8 / **207.3** / **296.6**&nbsp;tok/s | 103.2 / 140.1 / **207.6** / **304.2**&nbsp;tok/s (`308.4` peak) |
+| Staggered C4 wall (gap) | **13.83&nbsp;s** (1.24–1.35&nbsp;s) | **13.66&nbsp;s** (1.30–1.34&nbsp;s) |
+| Cold prefill (8K / 32K / 64K / 128K / 256K) | 11,530 / 17,096 / 17,810 / **17,948** / 17,094&nbsp;tok/s | 11,861 / 16,526 / 16,848 / **17,272** / 16,717&nbsp;tok/s |
+| Warm replay TTFT (8K–256K) | **0.01–0.03&nbsp;s** (`629K–10.2M tok/s`) | **0.004–0.020&nbsp;s** (`396.6×` speedup) |
+| 2-hop needles (16K–128K) &amp; NLL | **24/24** (`52.40&nbsp;s`) · short `1.29618` / 32K `0.55353` (`0.00000` diff vs switched) | **24/24** (`63.82&nbsp;s`) · short `1.29618` / 32K `0.55353` (`0` non-finite) |
+
+### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.17.0`, capped 2,200&nbsp;MHz)
+
+| Suite | Result |
+| :--- | :--- |
+| **`sparkDash` concurrent decode** (prose, `T=1.0`, thinking on, 400&nbsp;tok/req) | C8 `215.3` · C16 `296.0` · C32 `403.9` · **C64 `553.2`&nbsp;tok/s** |
+| **`sparkDash` cold prefill** (net, 99.2&nbsp;ms overhead) | 4K `11,727` · 8K `15,508` · 16K `16,591` · 32K `18,018` · **64K `18,553`** · **128K `18,025`** · 256K `17,850`&nbsp;tok/s |
+| **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **107.5&nbsp;tok/s** geomean (`103.8` median, **115.0&nbsp;ms** TTFT): agentic `123.7`, structured `123.1`, code `121.1`, longctx `106.3`, prose `93.9`, multilingual `90.8`&nbsp;tok/s |
+| **`RealMark` quick** (1 lane, 3 tasks, 77K ctx, thinking off) | **1,779.0 · 98.1% (A)** (`3/3` in `37.30&nbsp;s`, `88.8`&nbsp;tok/s decode, `12,430`&nbsp;tok/s prefill, `0%` think leak) |
+| **Multi-image Vision** (`5 × 1400×1400` PNG, default `DS41_RING4_VISION_ROCE=1`) | **PASS** in `2.95–3.23&nbsp;s` (`2.37×` faster than `6.98&nbsp;s` TCP, `0-ULP` bit-identical) |
+
+See [TP=4 Switched](tp4.md#results) and [TP=3](tp3.md#benchmarks) for comparison.

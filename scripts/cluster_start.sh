@@ -67,7 +67,7 @@
 
 set -euo pipefail
 
-VERSION="v0.16.0"
+VERSION="v0.17.0"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -474,7 +474,7 @@ warn_legacy_config() {
   local old_bins=() p base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    if [[ "$base" =~ (v0\.[6-9]|v0\.1[0-5]|v0[6-9]0|v01[0-5]) ]]; then
+    if [[ "$base" =~ (v0\.[6-9]|v0\.1[0-6]|v0[6-9]0|v01[0-6]) ]]; then
       old_bins+=("$base")
     fi
   done
