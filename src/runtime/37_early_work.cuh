@@ -258,6 +258,62 @@ bool Ds41Tp4Runtime::init_tp3_router_rank2(std::string* err_out) {
     return true;
 }
 
+// DS41_TP3_MOE_2WAVE_AR. Decided once, because it picks the ring op of the MoE all-reduce. The ranks compare the
+// result (tp3_moe_2wave_startup_tag), so one that decides differently stops the start.
+bool Ds41Tp4Runtime::init_tp3_moe_2wave(std::string* err_out) {
+    namespace w2 = ds41::tp3_moe_2wave;
+    namespace lpt = ds41::decode_moe_lpt;
+    tp3_moe_2wave_ = false;
+    const char* v = std::getenv(w2::kEnv);
+    const int rank = weights_->rank();
+    if (!w2::recognised(v)) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0 or 1), off\n", rank, w2::kEnv, v);
+        return true;
+    }
+    if (!w2::parse(v)) return true;
+    if (!w2::applies(weights_->world_size())) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: ignored, it is for three ranks\n", rank, w2::kEnv);
+        return true;
+    }
+    const char* missing = nullptr;
+    const auto need = [&](bool ok, const char* what) { if (!ok && missing == nullptr) missing = what; };
+    need(comm_.mesh3_2wave_enabled && comm_.wormhole_2wave_finish_allreduce_f32 && comm_.direct_mr_ring_ctrl_dev != nullptr &&
+             comm_.direct_mr_ring_dev_state != nullptr && lpt::decode_direct_mr_enabled(),
+         "the GPU ring on direct cables with DS41_DECODE_DIRECT_MR=1");
+    need(comm_.graph_max_allreduce_elems >= static_cast<size_t>(w2::kMaxM) * static_cast<size_t>(w2::kHidden),
+         "DS41_RING_DIRECT_MAX_M of at least 64");
+    bool width_ok = d_moe_lpt_state_ != nullptr && d_wormhole_wave_sync_ != nullptr;
+    for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
+        if (weights_->has_layer(L)) width_ok = width_ok && weights_->layer(L).experts.inter_per_rank == ds41::moe_w2::kTp3InterPerRank;
+    }
+    need(width_ok,
+         "routed experts of width 768");
+    need(lpt::decode_moe_lpt_env_default() &&
+             lpt::select_decode_moe_lpt_width_mode(w2::kMinM, ds41::moe_w2::kTp3InterPerRank) == 0 &&
+             lpt::select_decode_moe_lpt_width_mode(w2::kMaxM, ds41::moe_w2::kTp3InterPerRank) == 0,
+         "the lock-free LPT tiles (DS41_DECODE_MOE_LPT, DS41_DECODE_MOE_LPT_MODE)");
+    const auto c1_opts = ds41::c1::options();
+    if (missing == nullptr && c1_moe_pdl_redasync_ && (c1_opts.redasync || c1_opts.redasync64)) {
+        // A graph capture cannot prepare them.
+        const cudaError_t e = lpt::prepare_mesh3_redasync_kernels();
+        if (e == cudaErrorInvalidConfiguration) {
+            (void)cudaGetLastError();
+            need(false, "three CTAs per SM for its W2 kernel");
+        } else if (!check_cuda(e, "prepare_mesh3_redasync_kernels", err_out)) {
+            return false;
+        }
+    }
+    if (missing != nullptr) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: off, needs %s\n", rank, w2::kEnv, missing);
+        return true;
+    }
+    tp3_moe_2wave_ = true;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: on, the MoE all-reduce of %d..%d rows sends columns 0..%d while W2 computes the rest%s\n",
+                 rank, w2::kEnv, w2::kMinM, w2::kMaxM, w2::kW0Cols - 1,
+                 ds41::m32_fast::moe_two_wave64_on(ds41::m32_fast::mask(), w2::kMaxM) ? "" : " (up to 32 rows: DS41_DECODE_M64_FAST bit 8 is off)");
+    return true;
+}
+
 // The staged rows stay valid: they are data on the device, and whether a commit may use them has to
 // be the same on every rank, while this can run on one rank alone (a scratch buffer that grew).
 void Ds41Tp4Runtime::clear_seed_graphs() noexcept {
@@ -291,6 +347,7 @@ void Ds41Tp4Runtime::destroy_early_work() noexcept {
     early_mask_ = 0u;
     tp3_l14_balance_ = tp3_mhc_balance_ = false;
     tp3_router_rank2_rows_ = 0;
+    tp3_moe_2wave_ = false;
 }
 
 // Starts a prefetch on the side stream once everything queued on the main stream so far is done.

@@ -373,6 +373,31 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     return true;
 }
 
+bool Ds41Tp4Runtime::run_sp_swa_boundary_exchange(
+    const void* d_in_quarter,
+    void* d_out_full,
+    size_t quarter_bytes,
+    cudaStream_t stream,
+    std::string* err_out
+) {
+    if (!comm_.swa_boundary_exchange) {
+        return run_sp_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, err_out);
+    }
+    if (!check_cuda(cudaPeekAtLastError(), "pre-SWA-boundary pending CUDA error", err_out)) {
+        return false;
+    }
+    const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    ++comm_seq_; // as for the all-gather it stands in for
+    if (!comm_.swa_boundary_exchange(d_in_quarter, d_out_full, quarter_bytes, stream)) {
+        if (err_out) *err_out = "TP4 SP swa_boundary_exchange callback failed";
+        return false;
+    }
+    if (op_prof_) {
+        op_prof_->sp_ag_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return true;
+}
+
 bool Ds41Tp4Runtime::run_sp_alltoall_bytes(
     const void* d_in_4q,
     void* d_out_4q,

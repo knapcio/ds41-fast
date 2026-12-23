@@ -42,6 +42,7 @@
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
+#include "ds41_gpu_direct_ring.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
@@ -56,7 +57,10 @@
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_pp_profile_stages.hpp"
+#include "ds41_prefill_ctrl.hpp"
+#include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_dense_persist.hpp"
+#include "ds41_ring4_opt.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_slice.hpp"
@@ -69,12 +73,14 @@
 #include "ds41_prefix_resume.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_profiled_budget.hpp"
+#include "ds41_ring4_paired_rs.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_engram_queue_lookahead.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
+#include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_vision_tp.hpp"
@@ -111,6 +117,12 @@ struct Row {
 std::string b(bool v) { return v ? "1" : "0"; }
 std::string n(long long v) { return std::to_string(v); }
 
+// On a switchless four-rank ring; everywhere else all three are ignored.
+ds41::comm::Ring4AgConfig ring4_ag() {
+    return ds41::comm::ring4_ag_config(true, std::getenv("DS41_RING4_AG_MIN_BYTES"), std::getenv("DS41_RING4_AG_WAVE_KB"),
+                                       std::getenv("DS41_RING4_AG_ARRIVAL_UNPACK"));
+}
+
 std::vector<Row> table() {
     using Budget = ds41::GlobalScoredPrefixBudget;
     const char* const flags = "src/runtime/02_env_flags.cuh";
@@ -138,6 +150,8 @@ std::vector<Row> table() {
         {"DS41_END_EARLY", "1", kOn, [] { return b(ds41::parse_end_early_env()); }},
         {"DS41_BATCH_PREFILL", "1", kOn, {}, state, "bool batch_prefill_enabled = true;"},
         {"DS41_CTRL_COALESCE_TRUNC", "1", kOn, [] { return b(ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env()); }},
+        {"DS41_ROCE_PREFILL_CTRL", "1", kOn, [] { return b(ds41::prefill_ctrl::enabled_from_env()); }},
+        {"DS41_PREFILL_MULTI_PAIR_CMD", "0", kOptIn, [] { return b(ds41::prefill_run::enabled_from_env()); }},
         {"DS41_RESPONSES_STORE_MAX", "512", kValue, {}, "front/src/response_store.rs", "env_u32(\"DS41_RESPONSES_STORE_MAX\", 512)"},
         // Decode
         {"DS41_BATCH_INVARIANT_EXACT", "1", kOn, {}, flags, "if (!v || !*v) return 1; // Pass 12H: default ON"},
@@ -149,6 +163,7 @@ std::vector<Row> table() {
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
         {"DS41_TP3_RANK2_BALANCE", "0", kOptIn, [] { return b(ds41::tp3_rank2::enabled(3)); }},
+        {"DS41_TP3_MOE_2WAVE_AR", "0", kOptIn, [] { return b(ds41::tp3_moe_2wave::enabled(3)); }},
         {"DS41_TP3_ROUTER_RANK2", "2", kOn, [] {
             if (ds41::tp3_rank2::router_requested(4)) return std::string("on at four nodes");
             const int rows = ds41::tp3_rank2::router_requested_rows(3);
@@ -162,6 +177,7 @@ std::vector<Row> table() {
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
         {"DS41_TP3_ROUTER_ONE_WAVE", "3", kOn, [] { return n(ds41::decode_fused::router_one_wave_mask()); }},
         {"DS41_DECODE_M32_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() & ds41::m32_fast::kAll); }},
+        {"DS41_ROUTER_SHARED_M32_PDL", "0", kOptIn, [] { return n(static_cast<int>(ds41::m32_fast::router_pdl_mask())); }},
         {"DS41_DECODE_M64_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() >> ds41::m32_fast::kM64Shift); }},
         {"DS41_DECODE_M192_FAST", "94", kOn, [] { return n(static_cast<int>(ds41::m192_fast::mask())); }},
         {"DS41_FORCE_PREFILL_FAST", "15", kOn, [] { return n(static_cast<int>(ds41::force_prefill_fast::mask())); }},
@@ -236,10 +252,18 @@ std::vector<Row> table() {
         {"DS41_TP3_WQB_FULL_L2PF", "1", kOn, [] { return b(ds41::l2pf_windows::wqb_full(3, 9)); }},
         {"DS41_DSPARK_WAIT_L2PF", "0", kOptIn, [] { return b(ds41::dspark_wait_l2pf::enabled(std::getenv("DS41_DSPARK_WAIT_L2PF"), 4)); }},
         {"DS41_RING_WAIT_L2PF_AFTER_R1", "0", kOptIn, [] { return b(ds41::comm::ring_wait_l2pf_after_r1(3, std::getenv("DS41_RING_WAIT_L2PF_AFTER_R1"))); }},
+        {"DS41_RING4_AG_MIN_BYTES", "131072", kOn, [] { return n(static_cast<long long>(ring4_ag().min_bytes)); }},
+        {"DS41_RING4_AG_ARRIVAL_UNPACK", "1", kOn, [] { return b(ring4_ag().arrival_unpack); }},
+        {"DS41_RING4_AG_WAVE_KB", "0", kOptIn, [] { return n(static_cast<long long>(ring4_ag().wave_bytes / 1024u)); }},
+        {"DS41_RING4_BF16_AG_MIN_BYTES", "65536", kOn, [] { return n(ds41::ring4_opt::from_env(true).bf16_ag_min_bytes); }},
+        {"DS41_RING4_SPARSE_SWA", "1", kOn, [] { return b(ds41::ring4_opt::from_env(true).sparse_swa); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},
+        {"DS41_RING4_PAIRED_RS", "1", kOn, [] { return b(ds41::comm::ring4_paired_rs_requested(std::getenv(ds41::comm::kRing4PairedRsEnv))); }},
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
+        {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},
+        {"DS41_TP3_VISION_ROCE", "0", kOptIn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
         {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
         {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
@@ -293,6 +317,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_RESUME_UNSAFE_SHIFT", "0", kTest, {}, api, "#if defined(DS41_PREFIX_RESUME_VALIDATION)"},
         {"DS41_PREFIX_DIGEST", "0", kTest, {}, step, "const char* e = std::getenv(\"DS41_PREFIX_DIGEST\");\n        return e && std::atoi(e) != 0;"},
         {"DS41_PREFILL_DIGEST", "0", kTest, {}, state, "env_int(\"DS41_PREFILL_DIGEST\", 0, 0, 1) != 0"},
+        {"DS41_PREFILL_PAIR_TIMES", "0", kTest, [] { return b(ds41::prefill_run::pair_times_from_env()); }},
         {"DS41_PREFILL_SLICE_TEST", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "env_int(\"DS41_PREFILL_SLICE_TEST\", 0, 0, 3)"},
         {"DS41_PREFILL_SLICE_FORCE", "0", kTest, [] { return n(ds41::prefill_slice::Config::from_env().force_mask); }},
         {"DS41_PREFILL_SLICE_LOG", "0", kTest, [] { return b(ds41::prefill_slice::Config::from_env().log); }},

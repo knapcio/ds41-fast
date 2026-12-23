@@ -385,27 +385,6 @@ __global__ void lctx_pack_idx_k_pages_kernel(
 #endif
 }
 
-// Reconstruct BF16 [num_pages, 64, 128] from SoA PackedIndexPage[num_pages] (for 0-ULP parity test!)
-__global__ void lctx_unpack_idx_k_pages_kernel(
-    const PackedIndexPage* __restrict__ packed_pages_in,
-    __nv_bfloat16* __restrict__ idx_k_bf16_out,
-    int num_pages
-) {
-    const int pg = static_cast<int>(blockIdx.x);
-    if (pg >= num_pages) return;
-    const int tid = static_cast<int>(threadIdx.x); // 0..255
-    const int kr  = tid >> 2;
-    const int blk = tid & 3;
-    const uint4 raw16 = *reinterpret_cast<const uint4*>(&packed_pages_in[pg].values[kr][blk * 16]);
-    const uint8_t sc_u8 = packed_pages_in[pg].scales[kr][blk];
-    uint4* dst = reinterpret_cast<uint4*>(
-        idx_k_bf16_out + (static_cast<size_t>(pg) * 64 + kr) * 128 + blk * 32);
-    dst[0] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.x, sc_u8);
-    dst[1] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.y, sc_u8);
-    dst[2] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.z, sc_u8);
-    dst[3] = lctx_dequant_fp4x8_ue8m0_byte_to_bf16_u4(raw16.w, sc_u8);
-}
-
 // Fast exact FP4*FP8_E4M3 -> BF16 dequant to swizzled SMEM (288B KV entry -> 512 BF16)
 __device__ __forceinline__ void lctx_dequant_fp4_kv_to_bf16_smem(
     uint4* smKV_u4, int row, int lane, uint2 raw, uint8_t sc_byte

@@ -59,7 +59,8 @@ namespace ds41::pdl_epilogue {
 // Critical sm_121a PDL policy: PDL is compiled IN ONLY for M <= 16 graphed decode.
 inline constexpr int kPdlMaxM = 16;
 // Pass 20C: the fused Ring-mHC epilogue is not tied to kPdlMaxM=16. It covers every decode batch
-// (USE_PDL stays strictly M <= 16; larger M uses USE_PDL=false, 0-ULP bit-exact).
+// (USE_PDL stays strictly M <= 16; larger M uses USE_PDL=false, 0-ULP bit-exact). The one exception is
+// `pre_start` of launch_ring_unpack_bf16ag_fused_mhc_epilogue, off by default.
 inline constexpr int kFusedEpilogueMaxM     = ds41::kMaxVerifyRows; // 192
 inline constexpr int kFusedEpilogueMctaMaxM = 28; // GB10 silicon-verified: mcta<5> wins M=13..28 (-0.82..-1.00ms), 1-CTA wins M=29..96 (-0.66..-1.48ms)!
 // Rows of PdlEpilogueScratch. Only the multi-CTA kernels (M <= kFusedEpilogueMctaMaxM) index it. The
@@ -1740,7 +1741,13 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue(
     bool wormhole_wave_major = false,
     int world = 4
 ) {
-    if (world != 4 && (world != 3 || wormhole_wave_major)) return cudaErrorInvalidValue;
+    if (world != 4 && world != 3) return cudaErrorInvalidValue;
+    if (wormhole_wave_major && world == 3) {
+        // DS41_TP3_MOE_2WAVE_AR: all three operands in the same [4][M][1280] order. It starts at 17 rows, above PDL.
+        return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, true, 3>(
+            ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+    }
     if (wormhole_wave_major) {
         if (allow_pdl && pdl_enabled_for_m(M)) {
             return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<true, true>(
@@ -1830,7 +1837,8 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
     bool wormhole_subq = false,
     bool wormhole_2wave = false,
     bool stripe_tail = false,  // with wormhole_2wave: 3840 + 1280 columns, FP32 tail
-    int world = 4
+    int world = 4,
+    bool pre_start = false     // with wormhole_subq: PDL above kPdlMaxM too (DS41_ROUTER_SHARED_M32_PDL bit 4)
 ) {
     if (world != 4 && (world != 3 || wormhole_subq || wormhole_2wave || stripe_tail)) return cudaErrorInvalidValue;
     if (wormhole_2wave && stripe_tail) {
@@ -1855,7 +1863,7 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
             h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
     }
     if (wormhole_subq) {
-        if (allow_pdl && pdl_enabled_for_m(M)) {
+        if (pre_start || (allow_pdl && pdl_enabled_for_m(M))) {
             return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, true, false>(
                 ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
                 h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);

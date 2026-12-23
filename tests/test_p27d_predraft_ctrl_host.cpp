@@ -619,7 +619,7 @@ void test_multirank_ctrl_coalescing_harness() {
 
     auto send_packet = [&](const uint8_t* data, size_t len, bool force_tcp = false) {
         total_pkts_sent++;
-        const CtrlSendPlan plan = plan_ctrl_send(true, len, unacked_rdma, force_tcp);
+        const CtrlSendPlan plan = plan_ctrl_send(RdmaCtrlState::ActiveHealthy, len, unacked_rdma, force_tcp);
         if (plan.use_rdma) {
             if (plan.need_credit_sync_ack) {
                 MockWireHdr shdr{kMockMagic, MOP_TCP_SYNC, rdma_tx_seq, 1u, 0u};

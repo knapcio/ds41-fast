@@ -5,8 +5,12 @@
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_decode_m32_fast.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -104,6 +108,50 @@ static void dense() {
             if (M > 8) CHECK(dense_load_for(mode, M, 5120, 16, 16, 48, 8, dense_max_m(mask, M)) == DenseLoad::P12);
         }
     }
+}
+
+// Which wo_a launch run_attention_sublayer takes, and what the launcher then runs. The launcher had a
+// 64-row kernel that production never reached, because the caller stopped at 48 rows.
+static void wo_a_dispatch() {
+    using namespace decode_fused;
+    alignas(64) static uint8_t buf[256];
+    constexpr int R = kOLoraRank, K = 4096;
+    for (unsigned lo : {0u, 2u, 14u, 15u}) for (unsigned hi : {0u, 2u, 4u, 8u, 12u, 14u})
+    for (auto load : {DenseLoad::P12, DenseLoad::Async, DenseLoad::Wide})
+    for (int w_off : {0, 8, 16, 32}) for (int a_off : {0, 8, 16}) for (int row_off : {0, R, 2 * R, 5 * R, 16})
+    for (bool sp : {false, true}) for (int M = -1; M <= 200; ++M) {
+        const unsigned mask = m32_fast::join(lo, hi);
+        const auto mode = wo_a_load_for(load, mask, M, R, K, row_off, buf + a_off, buf, buf + w_off, buf);
+        const bool aligned = a_off % 16 == 0 && w_off % 32 == 0 && row_off % 32 == 0;
+        const bool wide64 = M >= 33 && M <= 64 && (hi & 2u) && load == DenseLoad::Wide && aligned;
+        if (M > 32) CHECK(mode == (wide64 ? DenseLoad::Wide : DenseLoad::P12));
+        // One pass over the weights, or not this launcher: above 48 rows its other form makes two.
+        const bool want = M >= 1 && (M <= 48 || (wide64 && !sp));
+        CHECK(wo_a_in_p12(M, sp, mode) == want);
+        if (want && M > 48) CHECK(mode == DenseLoad::Wide && dense_max_m(mask, M) == M);
+    }
+    // The defaults reach it at every row count of a decode step on three and four ranks.
+    CHECK(parse_dense_load(nullptr) == DenseLoad::Wide);
+    const unsigned mask = m32_fast::join(m32_fast::parse(nullptr), m32_fast::parse64(nullptr));
+    for (int world : {3, 4}) for (int rank = 0; rank < world; ++rank) for (int M = 1; M <= 64; ++M) {
+        const int row_off = tp::attn_shard(rank, world).group_first * R;
+        CHECK(wo_a_in_p12(M, false, wo_a_load_for(dense_load_mode(), mask, M, R, K, row_off, buf, buf, buf + 32, buf)));
+    }
+
+    // And the runtime asks exactly this.
+    std::ifstream in("src/runtime/25_attention.cuh");
+    std::string src{std::istreambuf_iterator<char>(in), {}};
+    src.erase(std::remove_if(src.begin(), src.end(), [](unsigned char c) { return std::isspace(c) != 0; }), src.end());
+    const std::string gate =
+        "constboolp12_woa_ok=(!force_prefill_kernels)&&ds41::decode_fused::wo_a_in_p12(M_q,sp_active,"
+        "ds41::decode_fused::wo_a_load_for(ds41::decode_fused::dense_load_mode(),ds41::m32_fast::mask(),M_q,kOLoraRank,4096,"
+        "group_base*kOLoraRank,d_act_fp8_,d_act_scale_,lw.wo_a.weight,lw.wo_a.scale))&&";
+    const std::string launch =
+        "ds41::decode_fused::launch_wo_a_fp8_p12(d_act_fp8_,d_act_scale_,lw.wo_a.weight,lw.wo_a.scale,mid_fp8,mid_sc,M_q,"
+        "kOLoraRank,4096,o_groups_local,group_base*kOLoraRank,stream_)";
+    const size_t at = src.find(gate);
+    CHECK(at != std::string::npos && src.find("p12_woa_ok=", at + gate.size()) == std::string::npos);
+    CHECK(src.find("if(p12_woa_ok){", at) < src.find(launch, at) && src.find(launch, at) != std::string::npos);
 }
 
 // Every MMA operand of the wide 9..64-row tile against the P12 form: A row and 16-byte
@@ -242,8 +290,9 @@ int main() {
     policy64();
     pdl();
     dense();
+    wo_a_dispatch();
     dense_mma16_map();
     split_a_map();
     moe();
-    std::puts("PASS DS41_DECODE_M32_FAST and DS41_DECODE_M64_FAST parser, gates, dense load choice, 16-row MMA map, per-expert tiles");
+    std::puts("PASS DS41_DECODE_M32_FAST and DS41_DECODE_M64_FAST parser, gates, dense load choice, wo_a dispatch, 16-row MMA map, per-expert tiles");
 }

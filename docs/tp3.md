@@ -55,6 +55,8 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
 | `DS41_TP3_ROUTER_RANK2` | `2` | Rank 2 computes the MoE router for all three ranks in decode passes up to 32 rows (`1` limits to 16 rows, `0` disables), with one small exchange per layer. The output stays bit-identical |
 | `DS41_TP3_QTAIL_HEADS` | `auto` | Rank 2 computes the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and sends them over the ring (`2`, `4`, `6` fix the count; `0` disables). The output stays bit-identical |
+| `DS41_TP3_MOE_2WAVE_AR` | `0` | `1` sends the MoE output of decode passes with 17 to 64 rows in two waves, the first one while W2 still computes the second. The output stays bit-identical. Not yet timed ([tuning.md](tuning.md)) |
+| `DS41_TP3_VISION_ROCE` | `0` | `1` sends image features from rank 0 to ranks 1 and 2 over RoCE instead of the management network. The output stays bit-identical. Not yet timed |
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | `327680` | From this size on the attention all-reduce takes two rounds instead of one hop. 20,480 bytes are one row, so the default is 16 rows. The MoE all-reduce has its own limit, `DS41_DECODE_RSAG_MIN_BYTES`, `524288` (26 rows) |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | `1` holds the weight prefetch of the two-round MoE all-reduce back until the first round is done |
 | `DS41_TP3_COST_SCALE` | `0` | `1` plans draft trees with estimated step times for three ranks instead of those measured on four |

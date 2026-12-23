@@ -74,12 +74,14 @@
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_l20_ckpt.hpp"
 #include "ds41_prefill_swa_boundary.hpp"
+#include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_policy.hpp"
+#include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
@@ -1074,6 +1076,9 @@ struct Tp4CommHooks {
     std::function<bool(const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream, uint32_t seq)> reducescatter_f32_to_bf16;
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream, uint32_t seq)> allgather_bytes;
     bool allgather_skips_inplace_self = false; // local packed quarter remains read-only during AG
+    // DS41_RING4_SPARSE_SWA: `allgather_bytes` for SWA boundary rows only. Of `d_out_full` just the parts that
+    // ring4_opt::swa_boundary_needed names are valid afterwards. Empty: use `allgather_bytes`.
+    std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream)> swa_boundary_exchange;
 
     // Pass 14D: Sequence-Parallel Prefill 1-Hop Direct-MR All-to-All (`ALLTOALL_FP8_1HOP`, W=4):
     //   `d_in_4q` holds 4 contiguous destination quarters `[dst=0..3]` of `quarter_bytes` each;
@@ -1193,6 +1198,8 @@ struct Tp4CommHooks {
         ds41::comm::RingArSite site,
         cudaStream_t stream
     )> direct_mr_finish_fused_mhc_epilogue;
+    // DS41_TP3_MOE_2WAVE_AR: the two hooks below finish its all-reduce. Four ranks never set it.
+    bool     mesh3_2wave_enabled = false;
     std::function<bool(float* d_out_f32, int M, cudaStream_t stream)> wormhole_2wave_finish_allreduce_f32;
     std::function<bool(
         const __nv_bfloat16* d_h4_in,
@@ -1271,6 +1278,7 @@ struct Tp4CommHooks {
     // Negotiated cluster capability flags exposed to Ds41Tp4Runtime (populated by ClusterMesh).
     bool cluster_active            = false;
     bool vision_roce_bcast_enabled = false;
+    bool vision_roce_is_ring4      = false;
 
     // Pass 6A P0-4: Mandatory host-side comm/ring fault check invoked after EVERY forward
     // synchronization (including CUDA Graph replay and no-head execution) before accepting
@@ -1957,6 +1965,7 @@ public:
     uint64_t tp3_router_rank2_startup_tag() const noexcept {
         return ds41::tp3_rank2::router_startup_tag(tp3_router_rank2_rows_);
     }
+    uint64_t tp3_moe_2wave_startup_tag() const noexcept { return ds41::tp3_moe_2wave::startup_tag(tp3_moe_2wave_); }
     uint64_t tp3_qtail_startup_tag() const noexcept { return ds41::tp3_rank2::qtail_startup_tag(tp3_qtail_); }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
@@ -2791,6 +2800,15 @@ private:
         cudaStream_t stream,
         std::string* err_out
     );
+    // The compact all-gather of a valid prefill_swa_boundary::MicrobatchPlan. Its only reader is
+    // launch_swa_boundary_scatter_mxfp8.
+    bool run_sp_swa_boundary_exchange(
+        const void* d_in_quarter,
+        void* d_out_full,
+        size_t quarter_bytes,
+        cudaStream_t stream,
+        std::string* err_out
+    );
     bool run_sp_alltoall_bytes(
         const void* d_in_4q,
         void* d_out_4q,
@@ -3109,6 +3127,7 @@ private:
     // DS41_EARLY_WORK (src/runtime/37_early_work.cuh)
     bool init_early_work(std::string* err_out);
     bool init_tp3_router_rank2(std::string* err_out);
+    bool init_tp3_moe_2wave(std::string* err_out);
     bool init_tp3_qtail(std::string* err_out);
     void destroy_early_work() noexcept;
     void clear_seed_graphs() noexcept;
@@ -3295,6 +3314,7 @@ private:
     bool                    tp3_l14_balance_ = false; // DS41_TP3_RANK2_BALANCE: what of it runs
     bool                    tp3_mhc_balance_ = false;
     int                     tp3_router_rank2_rows_ = 0;   // DS41_TP3_ROUTER_RANK2 after the checks of init: up to how many rows
+    bool                    tp3_moe_2wave_ = false;       // DS41_TP3_MOE_2WAVE_AR after the checks of init
     uint8_t*                d_router_r2_tx_ = nullptr;    // [rows x 48 B], this rank's packet
     uint8_t*                d_router_r2_rx_ = nullptr;    // [3 x rows x 48 B]
     ds41::tp3_rank2::QtailPolicy tp3_qtail_{};        // DS41_TP3_QTAIL_HEADS, all zero unless it runs
@@ -3486,6 +3506,8 @@ private:
     bool           w1w3_pipe_single_        = false; // the same kernel for single chunks: DS41_PREFILL_W1W3_PIPE_SINGLE (default 1)
     int            p32k_shared_inter_max_   = 0;
     ds41::paired_32k::Paired32kDiag paired_32k_diag_{};
+    bool pair_times_ = ds41::prefill_run::pair_times_from_env(); // DS41_PREFILL_PAIR_TIMES
+    ds41::prefill_run::PairClock pair_clock_{};
     uint8_t*       d_p32k_moe_ag_           = nullptr; // [max_m_pad4, 5376] Chunk 1 A2+B2 packed MoE AG
     uint8_t*       d_p32k_shared_act_fp8_   = nullptr; // [max_M, I_shared_max]
     uint8_t*       d_p32k_shared_act_sc_    = nullptr; // [max_M, I_shared_max / 32]

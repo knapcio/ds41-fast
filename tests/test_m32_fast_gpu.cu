@@ -25,7 +25,8 @@
 // LPT depends on them. What four or two waves cost on the wire is not part of this test.
 //
 // -DDS41_TEST_INTER=768 runs only the bytes of part 2, up to 64 rows, at the expert width of three ranks.
-// That width has no two-wave sink and no W2 tile of 32 rows, so mode 5 runs as mode 0.
+// That width has no W2 tile of 32 rows, so mode 5 runs as mode 0. Its two-wave sink is 3, that of
+// DS41_TP3_MOE_2WAVE_AR (17..64 rows): put in row order, it must hold the bytes of sink 0.
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_lpt.cuh"
@@ -416,7 +417,8 @@ void bench(Fixture& f) {
 namespace moe {
 using namespace ds41::decode_moe_lpt;
 constexpr int I = DS41_TEST_INTER, P = 768, E = kNumRoutedExperts, Pairs = Mmax * kTopK;
-constexpr int Sinks = moe_w2::wormhole_width(I) ? 3 : 2;
+constexpr int Mesh3 = 3;
+constexpr int Sinks[] = {0, 1, moe_w2::wormhole_width(I) ? 2 : Mesh3};
 static_assert((I == 576 || I == 768) && E == 384);
 
 // Per 16 rows: 12 one-bit, 3 two-bit and 1 literal scale row, as in test_p34a_c1_decode_gpu.cu.
@@ -523,6 +525,7 @@ struct Fixture {
         for (auto& layer : ev) for (cudaEvent_t& e : layer) GPU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         GPU(prepare_c1_pdl_redasync_kernels(wormhole::c1_rdma_stripe_env(), I));
         GPU(prepare_m32_redasync_kernels(I));
+        if (Sinks[2] == Mesh3) GPU(prepare_mesh3_redasync_kernels());
         fill_bytes(x, Mmax * H, 41, 1);
         fill_bytes(xs, Mmax * H / 32, 53, 2);
         std::vector<float> s(Mmax * H);
@@ -584,6 +587,12 @@ struct Fixture {
                 sink.op = dmr == 1 ? comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND
                                    : comm::GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16;
                 if (dmr == 2) { sink.wave_sync = wave + l; sink.w0_cols = int(comm::kRingWormhole2WaveSymW0Cols); }
+                if (dmr == Mesh3) {
+                    sink.mode = LptDirectMrMode::MESH3_2WAVE;
+                    sink.op = comm::GpuDirectRingOp::MESH3_2WAVE_F32_1HOP;
+                    sink.wave_sync = wave + l;
+                    sink.w0_cols = tp3_moe_2wave::kW0Cols;
+                }
             }
             const int e = l * E;
             require(launch_decode_moe_lpt_ordered(true, join, x, xs, route->rows, route->rw, route->slots,
@@ -653,7 +662,8 @@ struct Fixture {
         for (const auto& k : c) {
             const auto& s = k.slots[comm::ring_slot_index(seq, 0)];
             bool ok = !k.fault && k.gpu_seq_counter == seq && s.gpu_ready_seq == seq && s.elem_count == uint64_t(m) * H;
-            for (int w = 0; w < (dmr == 4 ? 4 : dmr == 2 ? 2 : 0); ++w) ok = ok && s.gpu_wave_ready_seq[w].seq == seq;
+            if (dmr == Mesh3) ok = ok && tp3_moe_2wave::kWaves == 2 && s.op == comm::GpuDirectRingOp::MESH3_2WAVE_F32_1HOP;
+            for (int w = 0; w < (dmr == 4 ? 4 : dmr >= 2 ? 2 : 0); ++w) ok = ok && s.gpu_wave_ready_seq[w].seq == seq;
             require(ok, "Direct-MR publication", m, dmr);
         }
     }
@@ -664,12 +674,13 @@ const c1::Options Variant[] = {{true, true}, {true, false, true}, {false, true, 
                                {true, true, false, true, true}, {true, true, true, true, true}};
 constexpr int Variants = 6, RedAsync = 4;
 
-// Send buffer in row order. waves: 0 = memory, already so.
+// Send buffer in row order. waves: 0 = memory, already so; Mesh3 = the two waves of three ranks.
 Bytes by_row(const Bytes& b, int m, int layers, int waves) {
     if (!waves) return b;
     Bytes r(b.size());
     for (int l = 0; l < layers; ++l) for (int t = 0; t < m; ++t) for (int c = 0; c < H; ++c) {
-        const size_t at = waves == 2 ? comm::ring_wormhole_2wave_tx_index(m, t, c, int(comm::kRingWormhole2WaveSymW0Cols))
+        const size_t at = waves == Mesh3 ? tp3_moe_2wave::index(m, t, c)
+                        : waves == 2 ? comm::ring_wormhole_2wave_tx_index(m, t, c, int(comm::kRingWormhole2WaveSymW0Cols))
                                      : (size_t(c / 320) * m + t) * 320 + c % 320;
         std::memcpy(&r[((size_t(l) * m + t) * H + c) * 4], &b[(size_t(l) * m * H + at) * 4], 4);
     }
@@ -725,13 +736,21 @@ void parity(Fixture& f) {
             const int n = r.offsets[i + 1] - r.offsets[i];
             ++kind[n <= 8 ? 0 : n <= 16 ? 1 : 2];
         }
-        for (int mode : {0, 5}) for (int dmr = 0; dmr < Sinks; ++dmr) {
+        Fixture::Out memory;
+        for (int mode : {0, 5}) for (int dmr : Sinks) {
+            if (dmr == Mesh3 && !tp3_moe_2wave::rows_ok(m)) continue;
             f.reset(m);
             uint64_t seq = 0;
             f.poison(m, layers, 0x55);
             f.launch(m, layers, mode, dmr, {false, false, false}, 0);
             const auto ref = f.take(m, layers, dmr);
             f.published(m, layers, dmr, ++seq);
+            if (dmr == 0) memory = ref;
+            if (dmr == Mesh3) {
+                auto got = ref;
+                got.out = by_row(got.out, m, layers, dmr);
+                require(got == memory, "two waves of three ranks against memory", m, mode);
+            }
             if (dmr == 0) for (int l = 0; l < layers; ++l)
                 require(!std::memcmp(ref.out.data() + size_t(l) * m * H * 4, all.out.data() + size_t(l) * Mmax * H * 4,
                                      size_t(m) * H * 4), "baseline row depends on M", m, mode);
@@ -759,8 +778,9 @@ void parity(Fixture& f) {
                 GPU(cudaGraphExecDestroy(exec));
             }
         }
-        std::printf("PASS MoE M=%-2d: %d experts (%d with <=8 rows, %d with 9..16, %d with more), modes 0/5, sinks 0..%d\n",
-                    m, r.active, kind[0], kind[1], kind[2], Sinks - 1);
+        std::printf("PASS MoE M=%-2d: %d experts (%d with <=8 rows, %d with 9..16, %d with more), modes 0/5, sinks 0, 1%s\n",
+                    m, r.active, kind[0], kind[1], kind[2],
+                    Sinks[2] == 2 ? ", 2" : tp3_moe_2wave::rows_ok(m) ? ", 3" : "");
     }
 }
 

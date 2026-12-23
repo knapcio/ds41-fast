@@ -1647,25 +1647,6 @@ __global__ void p17c_cert_split_lo4_refine_m16_kernel(
     }
 }
 
-// ============================================================================
-// Split-Nibble Full-INT8 Reconstructor for `M > 16` / DSpark (`w = 8*(2*hi4-15)+(lo4-8)`)
-//   Ensures `M > 16` Certified Head also works seamlessly when `split_nibble=true`!
-// ============================================================================
-__global__ void p17c_cert_split_reconstruct_row_int8_kernel(
-    const uint8_t* __restrict__ hi4_plane, // [V_local, K/2]
-    const uint8_t* __restrict__ lo4_plane, // [V_local, K/2]
-    int8_t* __restrict__ out_w_int8,       // [V_local, K]
-    int V_local, int K
-) {
-    const size_t total_pairs = static_cast<size_t>(V_local) * static_cast<size_t>(K >> 1);
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total_pairs) return;
-    const uint8_t hb = hi4_plane[idx];
-    const uint8_t lb = lo4_plane[idx];
-    out_w_int8[2 * idx]     = split_nibble_decode_i8(hb & 0x0Fu, lb & 0x0Fu);
-    out_w_int8[2 * idx + 1] = split_nibble_decode_i8(hb >> 4,    lb >> 4);
-}
-
 // Reconstruct `Y[M, V_local] = X @ W_int8^T * row_scale` directly from `[hi4 | lo4]` planes
 // for `M > 16` when `split_nibble == true` (zero extra RAM!).
 __global__ __launch_bounds__(256, 2)

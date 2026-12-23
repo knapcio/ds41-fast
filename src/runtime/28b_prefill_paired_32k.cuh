@@ -1213,7 +1213,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                     const uint8_t* tx_tail = mbA.qkv_ag_buf +
                         static_cast<size_t>(swa_plan_a.rank_tail0[R]) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
                     uint8_t* rx_bnd = mbA.qkv_ag_buf + swa_plan_a.scratch_off;
-                    if (!run_sp_allgather_bytes(tx_tail, rx_bnd, swa_plan_a.quarter_bytes, comm_stream_, err_out) ||
+                    if (!run_sp_swa_boundary_exchange(tx_tail, rx_bnd, swa_plan_a.quarter_bytes, comm_stream_, err_out) ||
                         !check_cuda(ds41::prefill_cqsp64::launch_swa_boundary_scatter_mxfp8(
                                         rx_bnd, mbA.qkv_ag_buf, R, mbA.m, mbA.m_sp_stride, comm_stream_, W),
                                     "p32k A swa bnd scatter", err_out)) {
@@ -1239,7 +1239,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                     const uint8_t* tx_tail = mbB.qkv_ag_buf +
                         static_cast<size_t>(swa_plan_b.rank_tail0[R]) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
                     uint8_t* rx_bnd = mbB.qkv_ag_buf + swa_plan_b.scratch_off;
-                    if (!run_sp_allgather_bytes(tx_tail, rx_bnd, swa_plan_b.quarter_bytes, comm_stream_, err_out) ||
+                    if (!run_sp_swa_boundary_exchange(tx_tail, rx_bnd, swa_plan_b.quarter_bytes, comm_stream_, err_out) ||
                         !check_cuda(ds41::prefill_cqsp64::launch_swa_boundary_scatter_mxfp8(
                                         rx_bnd, mbB.qkv_ag_buf, R, mbB.m, mbB.m_sp_stride, comm_stream_, W),
                                     "p32k B swa bnd scatter", err_out)) {

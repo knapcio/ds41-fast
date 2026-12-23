@@ -376,7 +376,7 @@ inline void fallback_token_rademacher_key_cpu(int32_t prev_tok, int32_t R, float
 }
 
 // Project BF16 mk_embed[prev_tok] (dim D_mk <= 512) and optional BF16 head_x (dim H) -> unit key k[0..R-1].
-// Bit-exact with `rt_hfd_compute_keys_kernel` on GPU!
+// Bit-exact with `hfd_project_key_warp` on GPU!
 inline void project_key_from_bf16_cpu(
     int32_t prev_tok,
     const uint16_t* mk_embed_row, // optional [D_mk]

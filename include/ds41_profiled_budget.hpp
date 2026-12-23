@@ -281,7 +281,7 @@ struct Config {
     int       max_batch      = kMaxBatch; // DS41_PROFILED_BUDGET_MAX_C (default 16; 64 under DS41_CONC_UNIFY=1)
     int       max_rows       = kMaxRows;  // DS41_PROFILED_BUDGET_MAX_M (default 64; 192 under DS41_CONC_UNIFY=1; independent of CertINT8)
     bool      table_rejected = false;
-    float     finish_weight  = 0.0f;      // DS41_BUDGET_FINISH_WEIGHT (0..3; default 1 at three ranks, else 0 = off)
+    float     finish_weight  = 0.0f;      // DS41_BUDGET_FINISH_WEIGHT (0..3; default 1.5 at three ranks, else 0 = off)
     CostTable cost{};
 
     // The M192 mask is the one the kernels use, read once per process (ds41_decode_m192_fast.hpp).

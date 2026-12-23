@@ -13,7 +13,15 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -103,6 +111,119 @@ void test_one_wave_grid() {
     }
     // As ptxas reports them.
     assert(smem(2, 8, 8, 16) == 16676 && smem(3, 16, 8, 8) == 18852 && smem(2, 32, 8, 8) == 21012 && smem(2, 32, 16, 8) == 25108);
+}
+
+std::string read_source(const char* path) {
+    std::ifstream f(path);
+    std::stringstream b;
+    b << f.rdbuf();
+    assert(!b.str().empty());
+    return b.str();
+}
+
+size_t count_of(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+    return n;
+}
+
+// DS41_ROUTER_SHARED_M32_PDL: only 17..32 rows, only what its bits say, and nothing while it is off.
+void test_router_m32_pdl() {
+    using namespace ds41::decode_fused;
+    namespace m32 = ds41::m32_fast;
+
+    unsigned mask = 99u;
+    assert(m32::parse_router_pdl_into(nullptr, mask) && mask == 0u);
+    mask = 99u;
+    assert(m32::parse_router_pdl_into("", mask) && mask == 0u);
+    for (unsigned v = 0; v <= 9u; ++v) {
+        const char text[] = {static_cast<char>('0' + v), '\0'};
+        const bool good = v <= 7u && v != 4u && v != 6u; // the early trigger alone has no kernel to start
+        assert(m32::parse_router_pdl_into(text, mask) == good && mask == (good ? v : 0u));
+    }
+    for (const char* bad : {"-1", "01", "10", "17", "on", " 1", "1 ", "+1", "0x1"}) {
+        mask = 99u;
+        assert(!m32::parse_router_pdl_into(bad, mask) && mask == 0u);
+    }
+    assert(m32::router_pdl_snapshot().known && m32::router_pdl_mask() == 0u); // unset in this process
+
+    for (int m = -1; m <= 200; ++m) {
+        for (int over : {-1, 0, 1}) {
+            for (unsigned bit : {1u, 2u}) {
+                for (unsigned on = 0; on <= 7u; ++on) {
+                    const bool got = router_pdl_enabled(m, over, bit, on);
+                    const bool in_range = m >= 17 && m <= 32;
+                    if (!in_range) assert(got == decode_pdl_enabled(m, over)); // no other row count moves
+                    else assert(got == ((on & bit) != 0u && over != 0));       // DS41_DECODE_PDL is unset, so on
+                }
+                assert(router_pdl_enabled(m, over, bit, 0u) == decode_pdl_enabled(m, over));
+            }
+        }
+        for (unsigned on = 0; on <= 7u; ++on) assert(router_pre_start(m, on) == (m >= 17 && m <= 32 && (on & 5u) == 5u));
+        assert(!router_pre_start(m)); // the default
+    }
+
+    // DS41_DECODE_PDL=0 wins. It is read once, so ask a process of its own.
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        setenv("DS41_DECODE_PDL", "0", 1);
+        const char* const self = std::getenv("TEST_P17E_SELF");
+        execl(self, self, "--pdl-off", static_cast<char*>(nullptr));
+        _exit(9);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // The kernel may touch activations only after the wait. Its two roles have two forms of the start each.
+    const std::string fused = read_source("include/ds41_decode_fused.cuh");
+    const size_t from = fused.find("void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(");
+    const size_t to = fused.find("inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(");
+    assert(from != std::string::npos && to != std::string::npos && from < to);
+    const auto waits_first = [](const std::string& k) {
+        size_t starts = 0;
+        for (const char* first : {"issue_a_rtr(0, 0);", "issue_a(0, 0);"}) {
+            for (size_t at = k.find(first); at != std::string::npos; at = k.find(first, at + 1)) {
+                const size_t wait = k.rfind("detail::pdl_wait<USE_PDL>();", at);
+                if (wait == std::string::npos) return false;
+                const size_t gap = wait + std::strlen("detail::pdl_wait<USE_PDL>();");
+                if (k.substr(gap, at - gap).find_first_not_of(" \n") != std::string::npos) return false;
+                ++starts;
+            }
+        }
+        return starts == 6; // three stages with one or two tiles, and two stages, in each role
+    };
+    std::string kernel = fused.substr(from, to - from);
+    assert(waits_first(kernel));
+    assert(kernel.find("static_assert(!USE_PDL || M_SMEM <= 32") != std::string::npos);
+    const size_t wait = kernel.find("detail::pdl_wait<USE_PDL>();\n                issue_a_rtr(0, 0);");
+    assert(wait != std::string::npos);
+    kernel.erase(wait, std::strlen("detail::pdl_wait<USE_PDL>();")); // this check must see a missing wait
+    assert(!waits_first(kernel));
+
+    // The launchers decide with it, the runtime does not override it, and only the attention AllReduce triggers early.
+    assert(count_of(fused, "use_pdl = router_pdl_enabled(M, pdl_override, m32_fast::kRouterGridPdl, m32_pdl);") == 1);
+    assert(count_of(fused, "use_pdl = router_pdl_enabled(M, pdl_override, m32_fast::kRouterCsrPdl, m32_pdl);") == 1);
+    const std::string mesh = read_source("src/engine/06_cluster_mesh.cuh");
+    assert(count_of(mesh, "router_pre_start(") == 1);
+    const size_t finish = mesh.find("    bool ring_wormhole_finish_fused_mhc_epilogue("), use = mesh.find("router_pre_start(M)");
+    const size_t next = mesh.find("\n    bool ", finish + 1);
+    assert(finish != std::string::npos && finish < use && use < next);
+    const std::string epilogue = read_source("include/ds41_pdl_fused_epilogue.cuh");
+    assert(count_of(epilogue, "if (pre_start || (allow_pdl && pdl_enabled_for_m(M))) {") == 1);
+    assert(epilogue.find("bool pre_start = false") != std::string::npos);
+    // Same bits, same exchanges: not in the startup digest.
+    assert(read_source("src/engine/14_c_api.cuh").find("router_pdl") == std::string::npos);
+}
+
+int pdl_off_process() {
+    using namespace ds41::decode_fused;
+    for (int m = 1; m <= 64; ++m) {
+        if (router_pdl_enabled(m, -1, 1u, 7u) || router_pdl_enabled(m, -1, 2u, 7u) || router_pre_start(m, 7u)) return 1;
+        if (router_pdl_enabled(m, 1, 1u, 7u) != (m <= 32)) return 2; // an explicit request still counts, as up to 16 rows
+    }
+    return 0;
 }
 
 void test_early_w2_policy() {
@@ -247,9 +368,13 @@ void simulate_early_w2_state_machine(bool inplace_ticket, int n_act, int n_w1_ti
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--pdl-off") == 0) return pdl_off_process();
+    for (const char* v : {"DS41_DECODE_PDL", "DS41_ROUTER_SHARED_M32_PDL"}) unsetenv(v);
+    setenv("TEST_P17E_SELF", argv[0], 1);
     test_binv_cosched_policy_and_grid();
     test_one_wave_grid();
+    test_router_m32_pdl();
     test_early_w2_policy();
 
     // Stress both Lock-Free (INPLACE_TICKET=false) and In-Place Ticket (=true)

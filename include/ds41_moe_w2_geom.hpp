@@ -27,7 +27,8 @@ constexpr bool p13c_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == 576 || inter_rank == kTp3InterPerRank;
 }
 
-// Widths with LPT kernels. 768 has the split pair at modes 0 and 1 only (lpt_mode_768 below), one wave.
+// Widths with LPT kernels. 768 has the split pair at modes 0 and 1 only (lpt_mode_768 below), in one wave unless
+// DS41_TP3_MOE_2WAVE_AR is on (ds41_tp3_moe_2wave.hpp).
 constexpr bool lpt_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank;
 }

@@ -10,7 +10,11 @@
 // keeping `positions` and monotonic `vision_chunk_seq` on the existing TCP
 // control FIFO so CMD_VISION_CHUNK / CMD_FORWARD ordering is 100% preserved.
 //
-// Opt-in via `DS41_VISION_ROCE_BCAST=1` (default `0` for clean A/B).
+// Opt-in via `DS41_VISION_ROCE_BCAST=1` (default `0` for clean A/B). A switchless 4-ring has its own
+// switch, `DS41_RING4_VISION_ROCE=1` (default `1` on ring4; set `0` for TCP): there the bytes go around
+// the ring in both directions (`kRingFlagRing4Split`). Without it a ring keeps TCP, also when DS41_VISION_ROCE_BCAST=1.
+// Three ranks (TP=3) have DS41_TP3_VISION_ROCE=1 (default `0`): rank 0 writes the bytes straight to ranks 1 and
+// 2, one hop each. The other two switches do nothing there, and this one does nothing with four ranks.
 // Transport state separates availability from health:
 //   - Disabled / Unavailable / Over chunk budget -> Legacy TCP fallback
 //   - Ready                                      -> Direct-MR RoCE broadcast
@@ -41,6 +45,7 @@
 namespace ds41::vision_roce {
 
 inline constexpr bool     kDefaultVisionRoceBcast        = false;
+inline constexpr bool     kDefaultRing4VisionRoce        = true;
 inline constexpr uint32_t kVisionRoceWireMagic           = 0x56524331u; // "VRC1"
 inline constexpr uint32_t kVisionRoceMaxRows             = 16384u;      // Matches CMD_VISION_CHUNK wire cap
 inline constexpr uint32_t kVisionRoceMaxChunks                 = 64u;
@@ -59,6 +64,34 @@ inline bool env_vision_roce_bcast() noexcept {
     return vision_roce_bcast_enabled_from_str(std::getenv("DS41_VISION_ROCE_BCAST"));
 }
 
+// Default ON on ring4 (set 0/false/no/off to disable).
+inline bool env_ring4_vision_roce() noexcept {
+    return ds41::parse_bool_with_default(std::getenv("DS41_RING4_VISION_ROCE"), kDefaultRing4VisionRoce);
+}
+
+// Three ranks. Same strict parser: only literal "1" enables.
+inline bool env_tp3_vision_roce() noexcept {
+    return vision_roce_bcast_enabled_from_str(std::getenv("DS41_TP3_VISION_ROCE"));
+}
+inline constexpr bool tp3_vision_roce_applies(int world_size) noexcept { return world_size == 3; }
+
+// The switch of a cluster that is not a ring4: three ranks have their own one.
+inline bool env_vision_roce_mesh(int world_size) noexcept {
+    return tp3_vision_roce_applies(world_size) ? env_tp3_vision_roce() : env_vision_roce_bcast();
+}
+
+// DS41_VISION_ROCE_BCAST also turns on local async staging (effective_local_vision_staging below).
+// DS41_TP3_VISION_ROCE changes the transport and nothing else.
+inline bool env_vision_local_staging(int world_size) noexcept {
+    return !tp3_vision_roce_applies(world_size) && env_vision_roce_bcast();
+}
+
+// Which of the switches counts depends on the topology, and none acts on another's. `bcast_env` comes from
+// env_vision_roce_mesh.
+inline constexpr bool vision_roce_requested(bool bcast_env, bool ring4_env, bool is_ring4) noexcept {
+    return is_ring4 ? ring4_env : bcast_env;
+}
+
 // Local async vision admission & pinned injection-plan staging gate:
 // - When running in a multi-rank cluster, requires the negotiated/effective
 //   `cluster_vision_roce_active` capability (automatically disabled on ring4
@@ -68,9 +101,10 @@ inline bool env_vision_roce_bcast() noexcept {
 inline constexpr bool effective_local_vision_staging(
     bool env_requested,
     bool cluster_active,
-    bool cluster_vision_roce_active
+    bool cluster_vision_roce_active,
+    bool is_ring4 = false
 ) noexcept {
-    return cluster_active ? (env_requested && cluster_vision_roce_active) : env_requested;
+    return cluster_active ? (env_requested && cluster_vision_roce_active && !is_ring4) : env_requested;
 }
 
 // Separates startup/config availability from runtime transport health (P1-2).
@@ -358,11 +392,12 @@ inline bool vision_inject_mhc_guarded_host(
     return true;
 }
 
-// Host-side multi-chunk Root-0 -> Workers 1..3 RoCE broadcast executor over GpuDirectRingControl.
+// Host-side multi-chunk Root-0 -> all workers (3 or 4 ranks) RoCE broadcast executor over GpuDirectRingControl.
 // Mirrors ClusterMesh::ring_bcast_root0_bytes chunking, credit, and VisionRxCompletion semantics!
 // When `pipeline_root_tx == true`, Rank 0 submits consecutive chunks back-to-back gated ONLY by
 // 3-slot `ring_host_wait_send_credit` (matching production async GPU stream submission!) and waits
 // for the final slot at the end, exercising real 3-slot wraparound concurrency under TSan.
+// With three ranks every rank also releases every slot, the root right after its submit: it receives nothing.
 inline bool ring_host_bcast_root0_bytes(
     ds41::comm::GpuDirectRingControl* ctrl,
     const uint8_t* src_root0,
@@ -385,8 +420,8 @@ inline bool ring_host_bcast_root0_bytes(
     }
     if (total_bytes == 0u) return true;
     if (!ctrl || chunk_cap_bytes == 0u ||
-        ctrl->world_size != ds41::comm::kGpuDirectRingWorldSize ||
-        ctrl->self_rank >= ds41::comm::kGpuDirectRingWorldSize) {
+        !ds41::comm::ring_world_supported(static_cast<int>(ctrl->world_size)) ||
+        ctrl->self_rank >= ctrl->world_size) {
         if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
         return false;
     }
@@ -395,6 +430,8 @@ inline bool ring_host_bcast_root0_bytes(
         return false;
     }
 
+    const int  world     = static_cast<int>(ctrl->world_size);
+    const bool rx_credit = ds41::comm::ring_uses_rx_credit(world);
     const bool is_root = (ctrl->self_rank == 0u);
     if (is_root && !src_root0) return false;
     if (!is_root && !dst_worker) {
@@ -404,7 +441,7 @@ inline bool ring_host_bcast_root0_bytes(
 
     const int pidx_from_root0 = is_root
         ? -1
-        : ds41::comm::ring_peer_index(static_cast<int>(ctrl->self_rank), 0);
+        : ds41::comm::ring_peer_index(static_cast<int>(ctrl->self_rank), 0, world);
 
     uint32_t chunks = 0u;
     uint64_t pending_root_seqs[ds41::comm::kGpuDirectRingSlots]{0ull, 0ull, 0ull};
@@ -419,6 +456,7 @@ inline bool ring_host_bcast_root0_bytes(
                     static_cast<uint64_t>(cnt), flags, &seq)) {
                 return false;
             }
+            if (rx_credit) ds41::comm::ring_host_release_slot(ctrl, seq);
             if (!pipeline_root_tx) {
                 if (!ds41::comm::ring_host_wait_slot(ctrl, seq, timeout_ms)) {
                     return false;
@@ -453,6 +491,7 @@ inline bool ring_host_bcast_root0_bytes(
             const ds41::comm::GpuDirectRingSlot& done_slot =
                 ctrl->slots[ds41::comm::ring_slot_index(seq, ctrl->initial_seq)];
             std::memcpy(dst_worker + off, done_slot.rx_buf[pidx_from_root0], cnt);
+            if (rx_credit) ds41::comm::ring_host_release_slot(ctrl, seq);
         }
         ++chunks;
     }

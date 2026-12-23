@@ -1,7 +1,10 @@
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_ring4_paired_rs.hpp"
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_gb10_affinity.hpp"
+#include "ds41_ring4_opt.hpp"
+#include "ds41_tp3_moe_2wave.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -1131,6 +1134,7 @@ bool GpuDirectRingProxy::start(
                         slab_base_ != nullptr &&
                         slab_bytes_ >= sizeof(GpuDirectRingControl);
     is_ring4_         = transport_->is_ring4();
+    ring4_ag_min_     = is_ring4_ ? cfg_.ring4_bf16_ag_min_bytes : 0u;
 
     ctrl_->direct_mr_enabled = direct_mr_active_ ? 1u : 0u;
     ctrl_->rsbal_enabled     = cfg_.rsbal_enabled ? 1u : 0u;
@@ -1403,11 +1407,12 @@ bool GpuDirectRingProxy::wait_slot_sends_free(uint32_t slot_idx, uint32_t timeou
 bool GpuDirectRingProxy::post_direct_peer_split(
     uint32_t slot_idx, int peer_rank, size_t local_off, size_t remote_off,
     size_t nbytes, size_t flag0_off, size_t flag1_off,
-    uint64_t seq, bool dual, bool inl, bool count_round
+    uint64_t seq, bool dual, bool inl, bool count_round, size_t waves_left
 ) noexcept {
     const int pidx = ring_peer_index(cfg_.rank, peer_rank, cfg_.world_size);
     if (pidx < 0 || pidx >= static_cast<int>(kGpuDirectRingPeers)) return false;
     const uint64_t wr_id = encode_direct_wr_id(slot_idx, seq);
+    const uint64_t flag_val = ring4_ag_wave_flag(seq, waves_left); // `seq` for everything but an unfinished half
 
     size_t r0_bytes = nbytes;
     size_t r1_bytes = 0u;
@@ -1421,13 +1426,13 @@ bool GpuDirectRingProxy::post_direct_peer_split(
     // Ring Rail 0 and Rail 1 chained [data -> inline flag] doorbells back-to-back with
     // zero intervening atomic RMWs to minimize dual-rail launch skew on ConnectX-7!
     if (!transport_->post_direct_write_with_flag(
-            peer_rank, 0u, local_off, remote_off, r0_bytes, flag0_off, seq, wr_id)) {
+            peer_rank, 0u, local_off, remote_off, r0_bytes, flag0_off, flag_val, wr_id)) {
         return false;
     }
     if (dual) {
         if (!transport_->post_direct_write_with_flag(
                 peer_rank, 1u, local_off + r0_bytes, remote_off + r0_bytes,
-                r1_bytes, flag1_off, seq, wr_id)) {
+                r1_bytes, flag1_off, flag_val, wr_id)) {
             peer_rail_pending_[pidx][0]   += 1u;
             slot_pending_sends_[slot_idx] += 1u;
             total_pending_sends_          += 1u;
@@ -1909,6 +1914,12 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
     const size_t half = chunk_bytes / 2u;
     const size_t rem  = chunk_bytes - half;
 
+    const Ring4AgWaves cw_waves  = ring4_ag_waves(half, cfg_.ring4_ag_wave_bytes);
+    const Ring4AgWaves ccw_waves = ring4_ag_waves(rem, cfg_.ring4_ag_wave_bytes);
+    if (cw_waves.count > 1u || ccw_waves.count > 1u) {
+        return run_ring4_allgather_waves(slot, slot_idx, seq, tx_off, cw_waves, ccw_waves);
+    }
+
     auto post_ring_hop = [&](int dst_peer, int origin_rank, size_t local_off,
                              size_t byte_off_in_rx, size_t nbytes, int wave_idx, bool count_round) noexcept -> bool {
         const int r_pidx = ring_peer_index(dst_peer, origin_rank);
@@ -1998,6 +2009,105 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
         }
     }
 
+    return finish_ring4_allgather(slot, slot_idx, seq);
+}
+
+// The three hops of run_direct_ring4_allgather with each half cut into waves. A hop forwards what has landed instead of
+// waiting for the whole half, so a late neighbor or a slow step costs one wave and not half a part.
+//   - Clockwise and counterclockwise advance on their own.
+//   - A direction sends its own waves first, then those of the rank behind it, then those of the opposite rank. The
+//     opposite rank's part is therefore complete before that of a neighbor, as without waves.
+//   - Both rails of a direction are RC connections and carry their waves in order, so a flag that names wave w vouches
+//     for the waves before it, and one flag per half and rail is enough.
+uint32_t GpuDirectRingProxy::run_ring4_allgather_waves(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
+    size_t tx_off, const Ring4AgWaves& cw, const Ring4AgWaves& ccw
+) noexcept {
+    const int rank = cfg_.rank;
+    const int next = (rank + 1) & 3;
+    const int prev = (rank + 3) & 3;
+    const int opp  = rank ^ 2;
+
+    struct Direction {
+        int          to;        // the neighbor this direction sends to
+        uint32_t     lane;      // half of a part, and rail flag of the GPU: 0 clockwise, 1 counterclockwise
+        size_t       base;      // offset of that half
+        Ring4AgWaves waves;
+        int          origin[3]; // whose half arrives in which hop
+        int          in    = 0;  // halves that are here
+        size_t       got   = 0u; // waves of the next one
+        int          hop   = 0;  // what is being sent: own half, origin[0], origin[1]
+        size_t       sent  = 0u; // waves of it
+        bool done() const noexcept { return in == 3 && hop == 3; }
+        size_t sendable() const noexcept { return hop == 0 || in >= hop ? waves.count : (in + 1 == hop ? got : 0u); }
+    };
+    Direction dirs[2] = {{next, 0u, 0u, cw, {prev, opp, next}}, {prev, 1u, cw.bytes, ccw, {next, opp, prev}}};
+
+    const auto fail = [&]() noexcept -> uint32_t {
+        slot_posting_complete_[slot_idx] = true;
+        return kRingStatusTransportFailed;
+    };
+    const auto post_wave = [&](const Direction& d) noexcept -> bool {
+        const int    origin = d.hop == 0 ? rank : d.origin[d.hop - 1];
+        const int    j      = ring_peer_index(d.to, origin); // the origin's index on the receiver
+        const size_t off    = d.base + d.waves.off(d.sent);
+        size_t local_off = tx_off, rx_off = 0u, f0_off = 0u, f1_off = 0u;
+        if ((d.hop > 0 && !direct_slab_offset(slot.rx_buf[ring_peer_index(rank, origin)], local_off)) ||
+            !direct_slab_offset(slot.rx_buf[j], rx_off) ||
+            !direct_slab_offset(&slot.peer_wave_rx_flag[j][d.lane][0].seq, f0_off) ||
+            !direct_slab_offset(&slot.peer_wave_rx_flag[j][d.lane][1].seq, f1_off)) {
+            return false;
+        }
+        return post_direct_peer_split(
+            slot_idx, d.to, local_off + off, rx_off + off, d.waves.len(d.sent), f0_off, f1_off, seq,
+            /*dual=*/true, /*inl=*/false, /*count_round=*/d.lane == 0u && d.sent == 0u, d.waves.count - 1u - d.sent);
+    };
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    uint32_t spins = 0u;
+    while (!dirs[0].done() || !dirs[1].done()) {
+        bool progress = false;
+        for (Direction& d : dirs) {
+            if (d.in < 3) {
+                const int k = ring_peer_index(rank, d.origin[d.in]);
+                const RingPeerRxFlag* flags = slot.peer_wave_rx_flag[k][d.lane];
+                const size_t landed = std::min(
+                    ring4_ag_waves_landed(ring_host_load_acquire(&flags[0].seq), seq, d.waves.count),
+                    ring4_ag_waves_landed(ring_host_load_acquire(&flags[1].seq), seq, d.waves.count));
+                if (landed > d.got) {
+                    d.got = landed;
+                    progress = true;
+                }
+                if (d.got == d.waves.count) {
+                    ring_host_to_gpu_dma_fence();
+                    ring_host_store_release(&slot.peer_rx_flag[k][d.lane].seq, seq);
+                    ++d.in;
+                    d.got = 0u;
+                }
+            }
+            const uint32_t* pending = peer_rail_pending_[ring_peer_index(rank, d.to)];
+            if (d.hop < 3 && d.sent < d.sendable() && std::max(pending[0], pending[1]) < kRing4AgWavesInFlight) {
+                if (!post_wave(d)) return fail();
+                if (++d.sent == d.waves.count) {
+                    ++d.hop;
+                    d.sent = 0u;
+                }
+                progress = true;
+            }
+        }
+        if (progress) continue;
+        if ((spins & 3u) == 0u && total_pending_sends_ > 0u && !reap_direct_send_cqes()) return fail();
+        if (stopped()) return fail();
+        if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+            return fail();
+        }
+        ring_cpu_pause();
+    }
+    return finish_ring4_allgather(slot, slot_idx, seq);
+}
+
+uint32_t GpuDirectRingProxy::finish_ring4_allgather(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq) noexcept {
     has_prev_pairwise_      = true;
     prev_pairwise_slot_idx_ = slot_idx;
     prev_pairwise_seq_      = seq;
@@ -2009,6 +2119,380 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
         ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
         ring_host_store_release(&slot.send_done_seq, seq);
     }
+    return kRingStatusOk;
+}
+
+uint32_t GpuDirectRingProxy::run_direct_ring4_bcast(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t chunk_bytes
+) noexcept {
+    // Rank 0 has two cables of 200 Gb/s. Sending the whole chunk to each worker puts 1.5 copies on each of
+    // them, and the copy for rank 2 passes a relay thread. Here every cable carries half a chunk per
+    // direction: the first half goes 0 -> 1 -> 2 -> 3, the second 0 -> 3 -> 2 -> 1, neighbours only.
+    // The bytes land in rx_buf[ring_peer_index(rank, 0)] of each worker, as for the plain broadcast, and are
+    // passed on from there. The slot keeps that buffer until send_done_seq, so no copy is needed.
+    //
+    // Grants: a worker tells its upstream neighbour that the slot is free. Ranks 1 and 3 tell rank 0 only
+    // after rank 2 has told them, so rank 0 leaves this op knowing that all workers have entered it. The ops
+    // that follow rely on that before they write into a slot (the plain broadcast gives the same guarantee).
+    // Every token is awaited, and so is every segment flag: none can land late, on top of a newer one.
+    if (!begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
+
+    const int rank      = cfg_.rank;
+    const int root_pidx = rank == 0 ? -1 : ring_peer_index(rank, 0);
+    const bool dual     = use_dual_rail(chunk_bytes, slot.flags);
+
+    struct Direction {
+        Ring4BcastHalf half;
+        int      next = 0, prev = 0;             // neighbours down and up the path
+        bool     receives = false, sends = false;
+        bool     granted = false;                // `next` may be written to
+        bool     grant_due = false;              // `prev` still has to hear from us
+        uint32_t got = 0u, sent = 0u;            // segments
+    } dirs[2];
+    for (int d = 0; d < 2; ++d) {
+        const int hop = d == 0 ? rank : (4 - rank) & 3; // position on the path, 0 = rank 0
+        dirs[d].half      = ring4_bcast_half(chunk_bytes, d);
+        dirs[d].next      = d == 0 ? (rank + 1) & 3 : (rank + 3) & 3;
+        dirs[d].prev      = d == 0 ? (rank + 3) & 3 : (rank + 1) & 3;
+        dirs[d].receives  = hop > 0;
+        dirs[d].sends     = hop < 3;
+        dirs[d].grant_due = dirs[d].receives;
+    }
+
+    const auto seg_flags = [&](int d, uint32_t seg) noexcept -> const RingPeerRxFlag* {
+        const uint32_t i = static_cast<uint32_t>(d) * kRing4BcastMaxSegs + seg;
+        return slot.peer_wave_rx_flag[i / kRingWormholeNumWaves][i % kRingWormholeNumWaves];
+    };
+    const auto send_grant = [&](int peer) noexcept {
+        size_t flag_off = 0u;
+        return direct_slab_offset(&slot.phase_ready_flag[ring_peer_index(peer, rank)].seq, flag_off) &&
+               post_direct_phase_ack(slot_idx, peer, flag_off, seq);
+    };
+    bool first = true;
+    const auto send_segment = [&](int d, uint32_t seg) noexcept {
+        const Direction& dir = dirs[d];
+        const uint8_t* src = rank == 0 ? slot.tx_buf : slot.rx_buf[root_pidx];
+        const RingPeerRxFlag* flags = seg_flags(d, seg);
+        const size_t off = dir.half.seg_off(seg), len = dir.half.seg_len(seg);
+        size_t src_off = 0u, dst_off = 0u, f0_off = 0u, f1_off = 0u;
+        // All ranks allocate identical slabs, so local offsets address the peer's slab.
+        if (!direct_slab_offset(src, src_off) ||
+            !direct_slab_offset(slot.rx_buf[ring_peer_index(dir.next, 0)], dst_off) ||
+            !direct_slab_offset(&flags[0].seq, f0_off) || !direct_slab_offset(&flags[1].seq, f1_off) ||
+            !post_direct_peer_split(slot_idx, dir.next, src_off + off, dst_off + off, len, f0_off, f1_off, seq,
+                                    dual, use_inline_hint(len, slot.flags), first)) {
+            return false;
+        }
+        first = false;
+        return true;
+    };
+
+    // One loop drives both directions, so a stalled one never holds up the other.
+    const auto run = [&]() noexcept -> uint32_t {
+        bool published = rank == 0;
+        std::chrono::steady_clock::time_point deadline{};
+        for (uint32_t spins = 0u;;) {
+            if (stopped()) return kRingStatusTransportFailed;
+            bool progress = false, done = true;
+            for (int d = 0; d < 2; ++d) {
+                Direction& dir = dirs[d];
+                if (dir.sends && !dir.granted &&
+                    ring_seq_reached(ring_host_load_acquire(
+                        &slot.phase_ready_flag[ring_peer_index(rank, dir.next)].seq), seq)) {
+                    dir.granted = true;
+                    progress = true;
+                }
+                if (dir.grant_due && (dir.prev != 0 || dir.granted)) {
+                    if (!send_grant(dir.prev)) return kRingStatusTransportFailed;
+                    dir.grant_due = false;
+                    progress = true;
+                }
+                while (dir.receives && dir.got < dir.half.n_segs) {
+                    const RingPeerRxFlag* flags = seg_flags(d, dir.got);
+                    if (!ring_seq_reached(ring_host_load_acquire(&flags[0].seq), seq) ||
+                        (dual && dir.half.seg_len(dir.got) >= 2u &&
+                         !ring_seq_reached(ring_host_load_acquire(&flags[1].seq), seq))) {
+                        break;
+                    }
+                    ++dir.got;
+                    progress = true;
+                }
+                const uint32_t ready = dir.receives ? dir.got : dir.half.n_segs;
+                while (dir.sends && dir.granted && dir.sent < ready) {
+                    if (!send_segment(d, dir.sent)) return kRingStatusTransportFailed;
+                    ++dir.sent;
+                    progress = true;
+                }
+                done = done && !dir.grant_due && (!dir.receives || dir.got == dir.half.n_segs) &&
+                       (!dir.sends || dir.sent == dir.half.n_segs);
+            }
+            if (!published && dirs[0].got == dirs[0].half.n_segs && dirs[1].got == dirs[1].half.n_segs) {
+                // The GPU waits on the flags of a plain broadcast from rank 0.
+                ring_host_to_gpu_dma_fence();
+                ring_host_store_release(&slot.peer_rx_flag[root_pidx][0].seq, seq);
+                if (dual) ring_host_store_release(&slot.peer_rx_flag[root_pidx][1].seq, seq);
+                published = true;
+            }
+            if (done) return kRingStatusOk;
+            if (progress) continue;
+            if ((spins & 3u) == 0u && total_pending_sends_ > 0u && !reap_direct_send_cqes()) {
+                return kRingStatusTransportFailed;
+            }
+            if (spins == 0u) deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                return kRingStatusTimeout;
+            }
+            ring_cpu_pause();
+        }
+    };
+    const uint32_t st = run();
+    if (!finish_posting(slot, slot_idx, seq, st == kRingStatusOk)) {
+        return st != kRingStatusOk ? st : kRingStatusTransportFailed;
+    }
+    slot.last_wire_rounds = 3u;
+    return kRingStatusOk;
+}
+
+// What a running op still has to do on the switchless ring. A step runs once its flags have reached
+// the op's seq: it sends bytes to a neighbour, most of them received from the other one, or it tells the
+// local GPU that data is complete.
+struct GpuDirectRingProxy::Ring4Steps {
+    struct Step { // zeroed by `Step s{}`
+        const RingPeerRxFlag* wait[2];    // null: nothing to wait for
+        RingPeerRxFlag*       publish[4]; // if publish[0] is set, these are raised here and nothing is sent
+        int                   dst;
+        uint32_t              rail;
+        const uint8_t*        src;
+        const uint8_t*        to;         // our address of the place in dst's slab
+        size_t                nbytes;
+        const RingPeerRxFlag* flag;       // raised on dst behind the bytes, same convention
+    };
+    static constexpr uint32_t kMax = 16u; // four waves of two halves and two flags
+    Step     step[kMax];                  // left uninitialised: most ops have none
+    uint32_t count   = 0u;
+    uint32_t pending = 0u; // bit i: step[i] is not done
+
+    void add(const Step& s) noexcept {
+        if (count >= kMax) std::abort();
+        pending |= 1u << count;
+        step[count++] = s;
+    }
+};
+
+bool GpuDirectRingProxy::ring4_native_ag(size_t nbytes) const noexcept {
+    return ring4_ag_min_ != 0u && nbytes >= std::max(ring4_ag_min_, ring4_opt::kBf16AgFloorBytes);
+}
+
+// Plans the second stage of an all-gather of `nbytes` per rank whose first stage sends to the two
+// neighbours only. The first half of the previous rank's data goes on to the next rank, the second half
+// of the next rank's data to the previous one, each as soon as its rail flag is here. The opposite rank's
+// data thus reaches us as two halves from two cables, at the offsets a direct send would have used.
+// Their flags are ones that no consumer of this op looks at. The flags the GPU waits for are raised by
+// this thread, each only when all the bytes it stands for have landed.
+void GpuDirectRingProxy::ring4_add_gather(
+    GpuDirectRingSlot& slot, Ring4Steps& steps, Ring4Gather kind, int wave,
+    size_t rx_byte_off, size_t nbytes, bool dual
+) const noexcept {
+    const int  rank = cfg_.rank;
+    const auto gpu_flags = [&](int origin) -> RingPeerRxFlag* {
+        const int k = ring_peer_index(rank, origin);
+        return kind == Ring4Gather::BF16_OP ? slot.peer_rx_flag[k] : slot.peer_wave_rx_flag[k][wave];
+    };
+    // Four waves use every peer_wave_rx_flag, which leaves them one spare flag per half and so one rail.
+    const bool two_rails = dual && kind != Ring4Gather::FOUR_WAVE;
+    const auto spare = [&](int half, int rail) -> RingPeerRxFlag* {
+        if (kind != Ring4Gather::FOUR_WAVE) return &slot.peer_wave_rx_flag[wave][2 + half][rail];
+        return wave < 3 ? &slot.peer_rx_flag[wave][half] : &slot.peer_rx_flag_r1[0][half];
+    };
+
+    for (int half = 0; half < 2; ++half) {
+        const int    origin = (rank + (half == 0 ? 3 : 1)) & 3;
+        const int    dst    = origin ^ 2;
+        const size_t begin  = half == 0 ? 0u : nbytes / 2u;
+        const size_t len    = half == 0 ? nbytes / 2u : nbytes - nbytes / 2u;
+        const size_t cut    = two_rails ? len / 2u : len;
+        Ring4Steps::Step s{};
+        s.wait[0] = &gpu_flags(origin)[dual ? half : 0]; // rail r carries half r
+        s.dst     = dst;
+        s.rail    = dual && !two_rails ? static_cast<uint32_t>((wave + half) & 1) : 0u;
+        s.src     = slot.rx_buf[ring_peer_index(rank, origin)] + rx_byte_off + begin;
+        s.to      = slot.rx_buf[ring_peer_index(dst, origin)] + rx_byte_off + begin;
+        s.nbytes  = cut;
+        s.flag    = spare(half, 0);
+        steps.add(s);
+        if (two_rails) {
+            s.rail   = 1u;
+            s.src   += cut;
+            s.to    += cut;
+            s.nbytes = len - cut;
+            s.flag   = spare(half, 1);
+            steps.add(s);
+        }
+    }
+
+    RingPeerRxFlag* done = gpu_flags(rank ^ 2);
+    if (dual) {
+        for (int half = 0; half < 2; ++half) {
+            Ring4Steps::Step s{};
+            s.wait[0]    = spare(half, 0);
+            s.wait[1]    = two_rails ? spare(half, 1) : nullptr;
+            s.publish[0] = &done[half];
+            steps.add(s);
+        }
+    } else {
+        // A single-rail consumer looks at one flag for the whole payload.
+        Ring4Steps::Step s{};
+        s.wait[0]    = spare(0, 0);
+        s.wait[1]    = spare(1, 0);
+        s.publish[0] = &done[0];
+        steps.add(s);
+    }
+}
+
+bool GpuDirectRingProxy::post_direct_part(
+    uint32_t slot_idx, int peer_rank, uint32_t rail, const void* src, const void* dst,
+    size_t nbytes, const RingPeerRxFlag* flag, uint64_t seq
+) noexcept {
+    const int pidx = ring_peer_index(cfg_.rank, peer_rank, cfg_.world_size);
+    size_t src_off = 0u, dst_off = 0u, flag_off = 0u;
+    if (pidx < 0 || pidx >= static_cast<int>(kGpuDirectRingPeers) || rail > 1u ||
+        !direct_slab_offset(src, src_off) || !direct_slab_offset(dst, dst_off) ||
+        !direct_slab_offset(&flag->seq, flag_off) ||
+        !transport_->post_direct_write_with_flag(
+            peer_rank, rail, src_off, dst_off, nbytes, flag_off, seq, encode_direct_wr_id(slot_idx, seq))) {
+        return false;
+    }
+    peer_rail_pending_[pidx][rail] += 1u;
+    slot_pending_sends_[slot_idx]  += 1u;
+    total_pending_sends_           += 1u;
+    direct_sends_posted_.fetch_add(1u, std::memory_order_relaxed);
+    pending_sends_atomic_.store(total_pending_sends_, std::memory_order_release);
+    transport_->record_direct_stats(nbytes, rail == 0u ? nbytes : 0u, rail == 1u ? nbytes : 0u, false, false);
+    return true;
+}
+
+// Does every step whose flags are here. False if a send failed or the ring is stopping.
+bool GpuDirectRingProxy::ring4_run_steps(
+    uint32_t slot_idx, uint64_t seq, Ring4Steps& steps, bool& progress
+) noexcept {
+    const auto landed = [&](const RingPeerRxFlag* f) {
+        return f == nullptr || ring_seq_reached(ring_host_load_acquire(&f->seq), seq);
+    };
+    for (uint32_t i = 0u; i < steps.count; ++i) {
+        const Ring4Steps::Step& s = steps.step[i];
+        if ((steps.pending & (1u << i)) == 0u || !landed(s.wait[0]) || !landed(s.wait[1])) continue;
+        if (stopped()) return false;
+        if (s.publish[0] != nullptr) {
+            ring_host_to_gpu_dma_fence();
+            for (RingPeerRxFlag* f : s.publish) {
+                if (f) ring_host_store_release(&f->seq, seq);
+            }
+        } else if (s.nbytes == 0u) {
+            size_t flag_off = 0u;
+            if (!direct_slab_offset(&s.flag->seq, flag_off) ||
+                !post_direct_phase_ack(slot_idx, s.dst, flag_off, seq)) return false;
+        } else if (!post_direct_part(slot_idx, s.dst, s.rail, s.src, s.to, s.nbytes, s.flag, seq)) {
+            return false;
+        }
+        steps.pending &= ~(1u << i);
+        progress = true;
+    }
+    return true;
+}
+
+uint32_t GpuDirectRingProxy::ring4_finish_steps(uint32_t slot_idx, uint64_t seq, Ring4Steps& steps) noexcept {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (uint32_t spins = 0u; steps.pending != 0u;) {
+        bool progress = false;
+        if (stopped() || !ring4_run_steps(slot_idx, seq, steps, progress)) return kRingStatusTransportFailed;
+        if (progress) continue;
+        if ((spins & 3u) == 0u && !reap_direct_send_cqes()) return kRingStatusTransportFailed;
+        if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+            return kRingStatusTimeout;
+        }
+        ring_cpu_pause();
+    }
+    return kRingStatusOk;
+}
+
+// SWA boundary rows on the switchless ring: only the parts that ring4_opt::swa_boundary_needed names,
+// over neighbour cables only. rx_buf of every other rank keeps what an older op left there.
+//
+// A full all-gather also proves to each rank that all others have entered `seq`, and later ops write into
+// a peer's slot on the strength of it. Tokens keep that promise here. Each rank sends one to both
+// neighbours on entry, and data goes to a rank only after its token. Once both have arrived it sends a
+// second one to the next rank, which so learns that its opposite rank is here too. Only then are the
+// flags of the parts that nobody sends raised, and the GPU waits for those like for any other.
+uint32_t GpuDirectRingProxy::run_ring4_swa_boundary(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t nbytes
+) noexcept {
+    const int  rank = cfg_.rank;
+    const int  next = (rank + 1) & 3;
+    const int  prev = (rank + 3) & 3;
+    const bool dual = use_dual_rail(nbytes, slot.flags);
+    // phase_ready_flag[0]: entry token of the previous rank, [2]: of the next one, [1]: second token.
+    const RingPeerRxFlag* const token_of_prev = &slot.phase_ready_flag[0];
+    const RingPeerRxFlag* const token_of_next = &slot.phase_ready_flag[2];
+    const RingPeerRxFlag* const second_token  = &slot.phase_ready_flag[1];
+
+    Ring4Steps steps;
+    {
+        Ring4Steps::Step s{};
+        s.wait[0] = token_of_prev;
+        s.wait[1] = token_of_next;
+        s.dst     = next;
+        s.flag    = second_token;
+        steps.add(s);
+    }
+    for (const int dst : {next, prev}) {
+        for (int origin = 0; origin < 4; ++origin) {
+            if (!ring4_opt::swa_boundary_needed(dst, origin) ||
+                ring4_opt::swa_boundary_sender(origin, dst) != rank) continue;
+            const int at = ring_peer_index(dst, origin);
+            for (int rail = 0; rail < (dual ? 2 : 1); ++rail) {
+                const size_t begin = rail == 0 ? 0u : nbytes / 2u;
+                Ring4Steps::Step s{};
+                s.wait[0] = dst == next ? token_of_next : token_of_prev;
+                s.dst     = dst;
+                s.rail    = static_cast<uint32_t>(rail);
+                s.src     = slot.tx_buf + begin;
+                s.to      = slot.rx_buf[at] + begin;
+                s.nbytes  = !dual ? nbytes : (rail == 0 ? nbytes / 2u : nbytes - nbytes / 2u);
+                s.flag    = &slot.peer_rx_flag[at][rail];
+                if (origin != rank) {
+                    const int from = ring_peer_index(rank, origin);
+                    s.wait[1] = &slot.peer_rx_flag[from][rail];
+                    s.src     = slot.rx_buf[from] + begin;
+                }
+                steps.add(s);
+            }
+        }
+    }
+    {
+        Ring4Steps::Step s{};
+        s.wait[0] = second_token;
+        s.wait[1] = token_of_next;
+        int n = 0;
+        for (int origin = 0; origin < 4; ++origin) {
+            if (origin == rank || ring4_opt::swa_boundary_needed(rank, origin)) continue;
+            RingPeerRxFlag* flags = slot.peer_rx_flag[ring_peer_index(rank, origin)];
+            s.publish[n++] = &flags[0];
+            s.publish[n++] = &flags[1];
+        }
+        steps.add(s);
+    }
+
+    if (!begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
+    size_t to_next = 0u, to_prev = 0u;
+    const bool entered = direct_slab_offset(&token_of_prev->seq, to_next) &&
+                         direct_slab_offset(&token_of_next->seq, to_prev) &&
+                         post_direct_phase_ack(slot_idx, next, to_next, seq) &&
+                         post_direct_phase_ack(slot_idx, prev, to_prev, seq);
+    const uint32_t st = entered ? ring4_finish_steps(slot_idx, seq, steps) : kRingStatusTransportFailed;
+    if (!finish_posting(slot, slot_idx, seq, st == kRingStatusOk)) return st != kRingStatusOk ? st : kRingStatusTransportFailed;
+    slot.last_wire_rounds = 1u;
     return kRingStatusOk;
 }
 
@@ -2248,6 +2732,8 @@ uint32_t GpuDirectRingProxy::dispatch_slot(
             return run_wormhole_high_m_waves(slot, slot_idx, seq, direct_peer_flag_out);
         case GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16:
             return run_wormhole_2wave_rsag(slot, slot_idx, seq, direct_peer_flag_out);
+        case GpuDirectRingOp::MESH3_2WAVE_F32_1HOP:
+            return run_mesh3_2wave(slot, slot_idx, seq, direct_peer_flag_out);
         default:
             return run_peer_exchange(slot, slot_idx, seq, direct_peer_flag_out);
     }
@@ -2310,6 +2796,170 @@ bool GpuDirectRingProxy::finish_posting(
         ring_host_store_release(&slot.send_done_seq, seq);
     }
     return true;
+}
+
+// DS41_RING4_PAIRED_RS (ds41_ring4_paired_rs.hpp): PREFILL_RS over the two cables of this rank. The
+// opposite rank is never addressed.
+//
+// The op returns once stage 2 is posted, and by then all four ranks have entered it. The barrier
+// covers both neighbours. Stage 2 needs the partner's stage 1, which the partner only posts after the
+// opposite rank's token. Ops without a barrier rely on this when they write into the oldest slot next.
+uint32_t GpuDirectRingProxy::run_ring4_paired_rs(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t nbytes
+) noexcept {
+    constexpr int kPartner = 0, kOpposite = 1, kCross = 2; // peer indices: rank ^ 1, rank ^ 2, rank ^ 3
+    const int  partner = cfg_.rank ^ 1;
+    const int  cross   = cfg_.rank ^ 3;
+    const bool dual    = use_dual_rail(nbytes, slot.flags); // every segment; the GPU waits ask the same
+    const auto landed = [&](const RingPeerRxFlag* rails, uint64_t target, bool both) {
+        return ring_seq_reached(ring_host_load_acquire(&rails[0].seq), target) &&
+               (!both || ring_seq_reached(ring_host_load_acquire(&rails[1].seq), target));
+    };
+    // Spins until `done()` while it reaps completions. False on a fault, a stop or a timeout.
+    const auto wait_for = [&](auto&& done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        for (uint32_t spins = 0u;; ++spins) {
+            if ((spins & 3u) == 0u && !reap_direct_send_cqes()) return false;
+            if (stopped()) return false;
+            if (done()) return true;
+            if ((spins & 4095u) == 4095u && std::chrono::steady_clock::now() > deadline) {
+                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                return false;
+            }
+            ring_cpu_pause();
+        }
+    };
+    // Part k goes to rx_buf[k] of `peer`. Segment 1 carries the flag of the whole part.
+    const auto post = [&](int peer, int k, Ring4PairedSegment s, bool last, bool new_round) {
+        const RingPeerRxFlag* rails = last ? slot.peer_rx_flag[k] : slot.peer_wave_rx_flag[k][0];
+        const size_t off = static_cast<size_t>(s.off) * sizeof(float);
+        size_t tx_off = 0u, rx_off = 0u, f0_off = 0u, f1_off = 0u;
+        return direct_slab_offset(slot.tx_buf + static_cast<size_t>(k) * nbytes + off, tx_off) &&
+               direct_slab_offset(slot.rx_buf[k] + off, rx_off) &&
+               direct_slab_offset(&rails[0].seq, f0_off) && direct_slab_offset(&rails[1].seq, f1_off) &&
+               post_direct_peer_split(
+                   slot_idx, peer, tx_off, rx_off, static_cast<size_t>(s.len) * sizeof(float), f0_off, f1_off,
+                   seq, dual, /*inl=*/false, new_round);
+    };
+
+    // The previous paced op must be off the wire and landed here, as in the unpaired schedule.
+    const bool check_prev_rx =
+        has_prev_pairwise_ && prev_pairwise_slot_idx_ != slot_idx &&
+        (seq - prev_pairwise_seq_) < static_cast<uint64_t>(kGpuDirectRingSlots);
+    if (!wait_for([&] {
+            return total_pending_sends_ == 0u &&
+                   (!check_prev_rx || landed(ctrl_->slots[prev_pairwise_slot_idx_].peer_rx_flag[kOpposite],
+                                             prev_pairwise_seq_, prev_pairwise_dual_));
+        }) ||
+        !begin_posting(slot_idx, seq)) {
+        return kRingStatusTransportFailed;
+    }
+
+    const uint64_t q_elems = nbytes / sizeof(float);
+    const Ring4PairedSegment seg[kRing4PairedSegments] = {ring4_paired_segment(q_elems, 0u), ring4_paired_segment(q_elems, 1u)};
+    size_t token_partner = 0u, token_cross = 0u;
+    bool ok =
+        direct_slab_offset(&slot.phase_ready_flag[kPartner].seq, token_partner) &&
+        direct_slab_offset(&slot.phase_ready_flag[kCross].seq, token_cross) &&
+        post_direct_phase_ack(slot_idx, partner, token_partner, seq) &&
+        post_direct_phase_ack(slot_idx, cross, token_cross, seq) &&
+        wait_for([&] {
+            return ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[kPartner].seq), seq) &&
+                   ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[kCross].seq), seq);
+        }) &&
+        // Stage 1. What the partner's pair sums need goes first, its own quarter last.
+        post(partner, kOpposite, seg[0], false, true) &&
+        post(partner, kOpposite, seg[1], true, false) &&
+        post(partner, kPartner, Ring4PairedSegment{0ull, q_elems}, true, false);
+    // Stage 2: the GPU hands over the pair sums of one segment at a time.
+    for (uint32_t i = 0u; ok && i < kRing4PairedSegments; ++i) {
+        ok = wait_for([&] { return ring_seq_reached(ring_host_load_acquire(&slot.gpu_wave_ready_seq[i].seq), seq); }) &&
+             post(cross, kCross, seg[i], i + 1u == kRing4PairedSegments, i == 0u);
+    }
+    if (ok) {
+        has_prev_pairwise_      = true;
+        prev_pairwise_slot_idx_ = slot_idx;
+        prev_pairwise_seq_      = seq;
+        prev_pairwise_dual_     = dual;
+        slot.last_wire_rounds   = 2u;
+    }
+    return finish_posting(slot, slot_idx, seq, ok) ? kRingStatusOk : kRingStatusTransportFailed;
+}
+
+// DS41_TP3_MOE_2WAVE_AR (ds41_tp3_moe_2wave.hpp): an FP32 all-reduce over the triangle in two waves. The GPU
+// submits the op before it has computed the payload, and rings gpu_wave_ready_seq[w] when wave w is complete.
+//
+// A peer gets a wave once the GPU has rung for it and the peer has granted its slot, and always wave 0 before
+// wave 1: the flag of wave 1 is the only one the peer's GPU waits for. A peer that grants late does not hold
+// up the other one.
+uint32_t GpuDirectRingProxy::run_mesh3_2wave(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
+) {
+    namespace w2 = ds41::tp3_moe_2wave;
+    constexpr int kPeers = 2;
+    // The kernels write and read the slab of the Direct-MR path only, so nothing else can stand in for it.
+    if (cfg_.world_size != kPeers + 1 || !direct_mr_active_ || !ring3_uses_direct_peer_flags(ctrl_, &slot)) return kRingStatusInvalidOp;
+    const size_t M = w2::slot_rows(slot);
+    if (M == 0u) return kRingStatusInvalidBounds;
+    // One decision for both waves, from the size that the GPU wait knows. Else the flags would not match.
+    const bool dual = use_dual_rail(w2::total_bytes(M), slot.flags);
+
+    if (!begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
+    const auto grant = [&](int k) {
+        const int peer = ring_peer_rank(cfg_.rank, k, cfg_.world_size);
+        size_t off = 0u;
+        return direct_slab_offset(&slot.phase_ready_flag[ring_peer_index(peer, cfg_.rank, cfg_.world_size)].seq, off) &&
+               post_direct_phase_ack(slot_idx, peer, off, seq);
+    };
+    const auto post = [&](int k, int w, bool new_round) {
+        const int peer = ring_peer_rank(cfg_.rank, k, cfg_.world_size);
+        const int j    = ring_peer_index(peer, cfg_.rank, cfg_.world_size); // our index on the peer
+        const w2::Wave part = w2::wave(M, w);
+        const RingPeerRxFlag* rails = w + 1 == w2::kWaves ? slot.peer_rx_flag[j] : slot.peer_wave_rx_flag[j][w];
+        size_t tx_off = 0u, rx_off = 0u, f0_off = 0u, f1_off = 0u;
+        return direct_slab_offset(slot.tx_buf + part.off, tx_off) && direct_slab_offset(slot.rx_buf[j] + part.off, rx_off) &&
+               direct_slab_offset(&rails[0].seq, f0_off) && direct_slab_offset(&rails[1].seq, f1_off) &&
+               post_direct_peer_split(slot_idx, peer, tx_off, rx_off, part.bytes, f0_off, f1_off, seq, dual,
+                                      /*inl=*/false, new_round);
+    };
+    const auto run = [&]() -> uint32_t {
+        for (int k = 0; k < kPeers; ++k) {
+            if (stopped() || !grant(k)) return kRingStatusTransportFailed;
+        }
+        int  next[kPeers]{}; // the wave each peer gets next
+        bool rung[w2::kWaves]{}, out_of_order = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (uint32_t spins = 0u; next[0] < w2::kWaves || next[1] < w2::kWaves;) {
+            if (stopped()) return kRingStatusTransportFailed;
+            // The later wave first: only what was rung before wave 0 counts as out of order.
+            for (int w = w2::kWaves - 1; w >= 0; --w) {
+                rung[w] = rung[w] || ring_seq_reached(ring_host_load_acquire(&slot.gpu_wave_ready_seq[w].seq), seq);
+            }
+            if (rung[1] && !rung[0] && !out_of_order) {
+                out_of_order = true;
+                wormhole_ooo_waves_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            bool progress = false;
+            for (int k = 0; k < kPeers; ++k) {
+                if (next[k] == w2::kWaves || !rung[next[k]] ||
+                    !ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[k].seq), seq)) continue;
+                const int w = next[k]++;
+                if (!post(k, w, /*new_round=*/w == 0 && next[1 - k] == 0)) return kRingStatusTransportFailed;
+                if (next[1 - k] > w) wormhole_waves_dispatched_.fetch_add(1u, std::memory_order_relaxed);
+                progress = true;
+            }
+            if (progress) continue;
+            if ((spins & 3u) == 0u && !reap_direct_send_cqes()) return kRingStatusTransportFailed;
+            if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) return kRingStatusTimeout;
+            ring_cpu_pause();
+        }
+        return kRingStatusOk;
+    };
+    const uint32_t st = run();
+    if (!finish_posting(slot, slot_idx, seq, st == kRingStatusOk)) return st != kRingStatusOk ? st : kRingStatusTransportFailed;
+    slot.last_wire_rounds = 1u;
+    direct_peer_flag_out  = true;
+    return kRingStatusOk;
 }
 
 // Direct-MR: posts the plan's tokens, then one RDMA_WRITE + flag per peer, in the staggered order
@@ -2458,6 +3108,15 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
         return kRingStatusInvalidBounds;
     }
 
+    if ((slot.flags & kRingFlagRing4Paired) != 0u) {
+        // The GPU side of a paired op is different, so nothing else can stand in for it.
+        if (!is_ring4_ || !direct_mr_active_ || slot.op != GpuDirectRingOp::PREFILL_RS_F32_TO_BF16) return kRingStatusInvalidOp;
+        if (!ring4_paired_rs_eligible(slot.elem_count, cfg_.pairwise_min_bytes)) return kRingStatusInvalidBounds;
+        const uint32_t st = run_ring4_paired_rs(slot, slot_idx, seq, nbytes);
+        direct_peer_flag_out = st == kRingStatusOk;
+        return st;
+    }
+
     const int  root  = ring_op_root(slot.op); // -1: every rank sends
     const bool paced = shape.bulk && nbytes > cfg_.pairwise_min_bytes;
     const bool credit = ring_uses_rx_credit(world);
@@ -2477,13 +3136,27 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
     }
 
     if (direct_mr_active_ && ring_host_uses_direct_peer_flags(ctrl_, &slot)) {
-        if (paced && !credit) {
+        if (is_ring4_ && slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP && (slot.flags & kRingFlagRing4Split) != 0u) {
+            const uint32_t st = run_direct_ring4_bcast(slot, slot_idx, seq, nbytes);
+            direct_peer_flag_out = st == kRingStatusOk;
+            return st;
+        }
+        if (is_ring4_ && slot.op == GpuDirectRingOp::ALLGATHER_BYTES_1HOP && (slot.flags & kRingFlagSwaBoundary) != 0u) {
+            const uint32_t st = run_ring4_swa_boundary(slot, slot_idx, seq, nbytes);
+            direct_peer_flag_out = st == kRingStatusOk;
+            return st;
+        }
+        // Only the all-gather has a threshold of its own. A larger one than the pairwise threshold leaves the payloads
+        // in between on the pairwise schedule: they stay paced.
+        const bool native_ag = slot.op == GpuDirectRingOp::ALLGATHER_BYTES_1HOP &&
+            ring4_ag_native(is_ring4_, nbytes, use_dual_rail(nbytes, slot.flags), cfg_.pairwise_min_bytes, cfg_.ring4_ag_min_bytes);
+        if ((paced || native_ag) && !credit) {
             size_t tx_off[kGpuDirectRingPeers]{};
             for (int k = 0; k < peers; ++k) {
                 if (!direct_slab_offset(p.tx[k], tx_off[k])) return kRingStatusTransportFailed;
             }
             const bool dual = use_dual_rail(nbytes, slot.flags);
-            const uint32_t st = is_ring4_ && slot.op == GpuDirectRingOp::ALLGATHER_BYTES_1HOP && dual && nbytes >= 64u
+            const uint32_t st = native_ag
                 ? run_direct_ring4_allgather(slot, slot_idx, seq, tx_off[0], nbytes)
                 : run_direct_pairwise_3phase(slot, slot_idx, seq, tx_off[0], tx_off[1], tx_off[2], nbytes, dual,
                                              use_inline_hint(nbytes, slot.flags));
@@ -2498,15 +3171,22 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
                 slot.elem_count % 448 == 0) sample = &qkv_profile_[slot.elem_count / 448];
         }
         const auto start = sample ? proxy_ns() : 0;
+        const bool native = slot.op == GpuDirectRingOp::ALLGATHER_BF16_1HOP && ring4_native_ag(nbytes);
+        if (native) p.send[ring_peer_index(cfg_.rank, cfg_.rank ^ 2)] = false;
         if (!begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
-        const uint32_t st = post_peers(slot, slot_idx, seq, p, /*round1=*/false);
+        uint32_t st = post_peers(slot, slot_idx, seq, p, /*round1=*/false);
+        if (native && st == kRingStatusOk) {
+            Ring4Steps steps;
+            ring4_add_gather(slot, steps, Ring4Gather::BF16_OP, 0, 0u, nbytes, use_dual_rail(nbytes, slot.flags));
+            st = ring4_finish_steps(slot_idx, seq, steps);
+        }
         if (sample) {
             sample->post_ns += proxy_ns() - start;
             ++sample->count;
         }
         if (!finish_posting(slot, slot_idx, seq, st == kRingStatusOk)) return st != kRingStatusOk ? st : kRingStatusTransportFailed;
         if (p.wait_ready && stopped()) return kRingStatusTransportFailed;
-        slot.last_wire_rounds = 1u;
+        slot.last_wire_rounds = native ? 2u : 1u;
         direct_peer_flag_out  = true;
         return kRingStatusOk;
     }
@@ -2935,8 +3615,19 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
         const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
         uint32_t spins = 0u;
 
-        while (waves_r2_done < kRingWormholeNumWaves) {
+        const bool r2_native = ring4_native_ag(subq_bf16_bytes);
+        Ring4Steps steps;
+        for (int w = 0; r2_native && w < static_cast<int>(kRingWormholeNumWaves); ++w) {
+            ring4_add_gather(slot, steps, Ring4Gather::FOUR_WAVE, w, static_cast<size_t>(w) * subq_bf16_bytes,
+                             subq_bf16_bytes, r2_dual);
+        }
+
+        while (waves_r2_done < kRingWormholeNumWaves || steps.pending != 0u) {
             bool progress = false;
+            if (steps.pending != 0u && !ring4_run_steps(slot_idx, seq, steps, progress)) {
+                slot_posting_complete_[slot_idx] = true;
+                return kRingStatusTransportFailed;
+            }
             for (int w = 0; w < static_cast<int>(kRingWormholeNumWaves); ++w) {
                 if (wstate[w] == WAITING_GPU) {
                     if (!ring_seq_reached(ring_host_load_acquire(&slot.gpu_wave_ready_seq[w].seq), seq)) {
@@ -2986,6 +3677,11 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
                         }
                     }
                     if (!all_r1_arrived) continue;
+                    // A neighbour waits for what we forward: look once more before the sum below.
+                    if (steps.pending != 0u && !ring4_run_steps(slot_idx, seq, steps, progress)) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTransportFailed;
+                    }
 
                     // Canonical 0-ULP 4-way FP32 sum ((r0+r1)+(r2+r3)) -> RNE BF16 pack into aux_buf
                     const float* r_ptrs[4]{nullptr, nullptr, nullptr, nullptr};
@@ -3003,7 +3699,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
 
                     const bool ring4 = is_ring4_;
                     const size_t aux_w_off = aux_base_off + static_cast<size_t>(w) * subq_bf16_bytes;
-                    for (int si = 0; si < 3; ++si) {
+                    const int first = r2_native ? 1 : 0; // neighbours only, they forward to rank ^ 2
+                    for (int si = first; si < 3; ++si) {
                         const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
                         const int peer        = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
                         const int remote_pidx = ring_peer_index(peer, cfg_.rank);
@@ -3018,7 +3715,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
                         if (!post_direct_peer_split(
                                 slot_idx, peer, aux_w_off, remote_off,
                                 subq_bf16_bytes, f0_off, f1_off, seq, r2_dual, r2_inl,
-                                /*count_round=*/(w == 0 && si == 0))) {
+                                /*count_round=*/(w == 0 && si == first))) {
                             slot_posting_complete_[slot_idx] = true;
                             return kRingStatusTransportFailed;
                         }
@@ -3214,8 +3911,20 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
         const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
         uint32_t spins = 0u;
 
-        while (waves_r2_done < kRingWormhole2WaveNumWaves) {
+        const bool r2_native[2] = {ring4_native_ag(w_subq_bf16_bytes[0]), !tail_1hop && ring4_native_ag(w_subq_bf16_bytes[1])};
+        Ring4Steps steps;
+        for (int w = 0; w < 2; ++w) {
+            if (r2_native[w]) {
+                ring4_add_gather(slot, steps, Ring4Gather::TWO_WAVE, w, r2_wave_off_bytes[w], w_subq_bf16_bytes[w], r2_dual[w]);
+            }
+        }
+
+        while (waves_r2_done < kRingWormhole2WaveNumWaves || steps.pending != 0u) {
             bool progress = false;
+            if (steps.pending != 0u && !ring4_run_steps(slot_idx, seq, steps, progress)) {
+                slot_posting_complete_[slot_idx] = true;
+                return kRingStatusTransportFailed;
+            }
             for (int wi = 0; wi < static_cast<int>(kRingWormhole2WaveNumWaves); ++wi) {
                 // A finished one-hop tail is only a post, and it is last on the critical path:
                 // look at it before wave 0's sum.
@@ -3278,6 +3987,11 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
                         }
                     }
                     if (!all_r1_arrived) continue;
+                    // A neighbour waits for what we forward: look once more before the sum below.
+                    if (steps.pending != 0u && !ring4_run_steps(slot_idx, seq, steps, progress)) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTransportFailed;
+                    }
 
                     const float* r_ptrs[4]{nullptr, nullptr, nullptr, nullptr};
                     r_ptrs[cfg_.rank] = reinterpret_cast<const float*>(
@@ -3293,7 +4007,8 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
 
                     const bool ring4 = is_ring4_;
                     const size_t aux_w_off = aux_base_off + r2_wave_off_bytes[w];
-                    for (int si = 0; si < 3; ++si) {
+                    const int first = r2_native[w] ? 1 : 0; // neighbours only, they forward to rank ^ 2
+                    for (int si = first; si < 3; ++si) {
                         const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
                         const int peer        = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
                         const int remote_pidx = ring_peer_index(peer, cfg_.rank);
@@ -3308,7 +4023,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
                         if (!post_direct_peer_split(
                                 slot_idx, peer, aux_w_off, remote_off,
                                 w_subq_bf16_bytes[w], f0_off, f1_off, seq, r2_dual[w], r2_inl[w],
-                                /*count_round=*/(w == 0 && si == 0))) {
+                                /*count_round=*/(w == 0 && si == first))) {
                             slot_posting_complete_[slot_idx] = true;
                             return kRingStatusTransportFailed;
                         }

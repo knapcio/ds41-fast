@@ -1184,10 +1184,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t rr_tag = eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &rr_tag, sizeof(rr_tag));
                 }
+                // DS41_TP3_MOE_2WAVE_AR: another ring op and another payload order for the MoE all-reduce of 17..64 rows.
+                if (const uint64_t w2_tag = eng->tp4_runtime.tp3_moe_2wave_startup_tag(); w2_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &w2_tag, sizeof(w2_tag));
+                }
                 // DS41_TP3_QTAIL_HEADS: one more ring op per layer, with a size that all ranks must agree on.
                 if (const uint64_t qt_tag = eng->tp4_runtime.tp3_qtail_startup_tag(); qt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &qt_tag, sizeof(qt_tag));
                 }
+                // DS41_RING4_PAIRED_RS: the ranks exchange pair sums instead of raw operands in a prefill reduce-scatter.
+                local_agree.binary_digest_u64 = ds41::comm::ring4_paired_rs_fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_paired_rs_enabled());
                 // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
                 local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::m32_fast::mask());
@@ -1208,6 +1215,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 constexpr uint64_t ctrl_stride = ds41::ctrl::kRdmaCtrlSlotBytes;
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &ctrl_stride, sizeof(ctrl_stride));
+                // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows and RDMA control bursts.
+                local_agree.binary_digest_u64 = ds41::prefill_ctrl::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.roce_prefill_ctrl_enabled());
+                // DS41_PREFILL_MULTI_PAIR_CMD: 32K pairs without the token ids that the workers have.
+                local_agree.binary_digest_u64 = ds41::prefill_run::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.multi_pair_cmd_enabled());
                 if (cfg->world_size == 3u) {
                     constexpr uint64_t ring3_rev = ds41::comm::kRing3WireRev;
                     local_agree.binary_digest_u64 = fnv1a_update(
@@ -1217,6 +1230,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &ag_chunk, sizeof(ag_chunk));
                 }
+                // DS41_RING4_AG_MIN_BYTES, DS41_RING4_AG_WAVE_KB: path and wave count of a byte all-gather. Off adds nothing.
+                local_agree.binary_digest_u64 = ds41::comm::ring4_ag_fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_ag());
                 {
                     // Fold effective concurrent-unification settings (0ULL when off -> frozen v0.9.0 digest).
                     auto eff_cu = eng->conc_unify_cfg;
@@ -1262,6 +1278,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, ds41::mhc_sharded::env_shard_agreement());
                 local_agree.binary_digest_u64 = ds41::prefill_swa_boundary::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.swa_boundary_ag_enabled());
+                local_agree.binary_digest_u64 = ds41::ring4_opt::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_options());
                 local_agree.binary_digest_u64 = ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_pdl_enabled());
                 local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(
@@ -1425,6 +1443,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::fold_vision_roce_bcast_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::fold_ring4_vision_roce_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && eng->cluster.sparknet_ring4() && eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::fold_tp3_vision_roce_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && ds41::vision_roce::tp3_vision_roce_applies(static_cast<int>(cfg->world_size)) &&
+                        eng->cluster.vision_roce_bcast_active());
                 local_agree.binary_digest_u64 = ds41::vision_tp::fold_vision_tp_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->vision_tp_enabled,
@@ -2786,9 +2811,10 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 cudaStream_t vs = engine->tp4_runtime.stream();
                 const bool async_vis_admit = ds41::vision_roce::effective_local_vision_staging(
-                    ds41::vision_roce::env_vision_roce_bcast(),
+                    ds41::vision_roce::env_vision_local_staging(static_cast<int>(engine->cfg.world_size)),
                     engine->cluster.is_active(),
-                    engine->cluster.vision_roce_bcast_active());
+                    engine->cluster.vision_roce_bcast_active(),
+                    engine->cluster.sparknet_ring4());
                 const size_t row_elems = static_cast<size_t>(ds41::kHiddenSize);
                 // Stage ALL host buffers participating in asynchronous GPU DMA (H2D cached features,
                 // H2D FP32 patches, and D2H output/verify features) in engine-owned allocations

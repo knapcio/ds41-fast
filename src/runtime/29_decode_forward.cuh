@@ -584,7 +584,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     } fwd_dma_guard{this, false};
     VisionChunkScopeGuard vis_scope_guard{nullptr, false, {}, {}, {}};
     const bool pin_vis_plan = ds41::vision_roce::effective_local_vision_staging(
-        ds41::vision_roce::env_vision_roce_bcast(), comm_.cluster_active, comm_.vision_roce_bcast_enabled);
+        ds41::vision_roce::env_vision_local_staging(weights_->world_size()),
+        comm_.cluster_active, comm_.vision_roce_bcast_enabled, comm_.vision_roce_is_ring4);
     if (vision_enabled_) {
         active_vis = pending_vision_inject_;
         pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
@@ -4172,6 +4173,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
         if (!finish_pending_async_checkpoint(err_out)) return false;
     }
+    if (pair_times_) pair_clock_.enter(ds41::prefill_run::PairClock::Clock::now());
     struct ForwardPrefillScopeGuard {
         bool& flag;
         bool prev;
@@ -4688,12 +4690,20 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     "p32k clear topk counts", err_out)) {
         return false;
     }
+    if (pair_times_) pair_clock_.launch(ds41::prefill_run::PairClock::Clock::now());
     rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M1), 256, 0, stream_>>>(
         d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M1, kHiddenSize, ew.rows,
         d_comp_topk_n_, d_cand_count_);
     rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M2), 256, 0, stream_>>>(
         d_p32k_token_ids_, ew.data, ew.dtype, d_h4_b_, d_p32k_pre_mix_a_, M2, kHiddenSize, ew.rows,
         nullptr, d_cand_count_);
+
+    auto log_pair_times = [&]() {
+        if (!pair_times_) return;
+        const auto pt = pair_clock_.done(ds41::prefill_run::PairClock::Clock::now(), slot_ids[0], positions[0], M_pair);
+        std::fprintf(stderr, "[ds41_p32k] rank=%d pair pos=%d rows=%d between_ms=%.2f prepare_ms=%.2f run_ms=%.2f\n",
+                     weights_->rank(), positions[0], M_pair, pt.between_ms, pt.prepare_ms, pt.run_ms);
+    };
 
     // P1-4: Once L0..L19 begins mutating KV/index/SWA state, any failure MUST drain streams,
     // quarantine + reset the slot (prohibiting checkpoint parking), and surface clean failure.
@@ -4817,6 +4827,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (!check_cuda(cudaStreamSynchronize(stream_), "sync forward_tokens_paired_32k", err_out)) {
             return fail_after_kv_mutation();
         }
+        log_pair_times();
         if (comm_.check_fault && !comm_.check_fault()) {
             if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens_paired_32k sync";
             return fail_after_kv_mutation();
@@ -4872,6 +4883,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             nullptr, nullptr, err_out, prompt_total_len)) {
         return fail_after_kv_mutation();
     }
+    log_pair_times(); // here run_ms includes the decoder layers and the head
     paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kChunk1Handoff;
     return true;
 }
