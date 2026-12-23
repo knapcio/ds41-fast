@@ -360,11 +360,13 @@ Inputs band_inputs(size_t q, int band) { return cancelling_inputs(q, 1000u + sta
 // Tests
 // ------------------------------------------------------------------------------------------------
 void test_switch_and_shapes() {
-    CHECK(!kRing4PairedRsDefault);
-    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "false", "off", "no", "2", "junk"}) {
+    CHECK(kRing4PairedRsDefault);
+    for (const char* on : {static_cast<const char*>(nullptr), "", "1", "true", "on", "yes"}) {
+        CHECK(ring4_paired_rs_requested(on));
+    }
+    for (const char* off : {"0", "false", "off", "no", "2", "junk"}) {
         CHECK(!ring4_paired_rs_requested(off));
     }
-    for (const char* on : {"1", "true", "on", "yes"}) CHECK(ring4_paired_rs_requested(on));
 
     for (uint64_t h : {0ull, 1ull, 0x5034525250525331ull, ~0ull, 0x123456789abcdef0ull}) {
         CHECK(ring4_paired_rs_fold_startup_agreement(h, false) == h);

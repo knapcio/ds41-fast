@@ -368,14 +368,16 @@ bool clockwise(const Msg& m) { return m.dst == ((m.src + 1) & 3); }
 void test_settings() {
     const auto min = [](const char* s) { return ring4_ag_config(true, s, nullptr, nullptr).min_bytes; };
     const auto wave = [](const char* s) { return ring4_ag_config(true, nullptr, s, nullptr).wave_bytes; };
-    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "00", "256K", "-1", "abc", " 65536", "1e6"}) {
-        CHECK(min(off) == 0u && wave(off) == 0u, "'%s' must be off", off ? off : "(unset)");
+    CHECK(min(nullptr) == kRing4AgDefaultMinBytes && min("") == kRing4AgDefaultMinBytes, "default min_bytes on ring4");
+    CHECK(wave(nullptr) == 0u && wave("") == 0u, "wave defaults off");
+    for (const char* off : {"0", "00", "256K", "-1", "abc", " 65536", "1e6"}) {
+        CHECK(min(off) == 0u && wave(off) == 0u, "'%s' must be off", off);
     }
     CHECK(min("65536") == 65536u && min("131072") == 131072u && min("262144") == 262144u, "documented values");
     CHECK(min("1") == 4096u && min("99999999999999999999999999") == 16u * MiB, "clamped");
     CHECK(wave("2048") == 2u * MiB && wave("1") == 64u * KiB && wave("99999999999999999999999999") == 16u * MiB, "clamped");
-    for (const char* off : {static_cast<const char*>(nullptr), "", "0"}) CHECK(!ring4_ag_config(true, nullptr, nullptr, off).arrival_unpack, "off");
-    CHECK(ring4_ag_config(true, nullptr, nullptr, "1").arrival_unpack, "on");
+    for (const char* on : {static_cast<const char*>(nullptr), "", "1"}) CHECK(ring4_ag_config(true, nullptr, nullptr, on).arrival_unpack, "default on");
+    CHECK(!ring4_ag_config(true, nullptr, nullptr, "0").arrival_unpack, "explicit off");
     const Ring4AgConfig sw = ring4_ag_config(false, "65536", "2048", "1");
     CHECK(sw.min_bytes == 0u && sw.wave_bytes == 0u && !sw.arrival_unpack, "ignored without a ring4 transport");
     const GpuDirectRingProxyConfig p{};
@@ -477,17 +479,18 @@ void test_startup_agreement() {
         CHECK(all || none, "the outcome depends on which rank differs");
         return all;
     };
-    CHECK(ring4_ag_fold_startup_agreement(kDigest, cfg(nullptr, nullptr)) == kDigest, "off: digest unchanged");
+    CHECK(ring4_ag_fold_startup_agreement(kDigest, cfg("0", "0")) == kDigest, "off: digest unchanged");
     CHECK(ring4_ag_fold_startup_agreement(kDigest, cfg("0", "0", "1")) == kDigest, "the unpack order is no part of it");
     CHECK(ring4_ag_fold_startup_agreement(kDigest, ring4_ag_config(false, "65536", "2048", "1")) == kDigest, "no ring4: digest unchanged");
-    CHECK(agreed(cfg(nullptr, nullptr), cfg("0", "0")), "unset and 0 are the same");
+    CHECK(agreed(cfg(nullptr, nullptr), cfg("131072", "0")), "unset matches the default 131072 on ring4");
+    CHECK(!agreed(cfg(nullptr, nullptr), cfg("0", "0")), "default on differs from explicit off");
     CHECK(agreed(cfg("65536", "2048"), cfg("65536", "2048")), "equal settings");
     CHECK(agreed(cfg("65536", "2048", "1"), cfg("65536", "2048", "0")), "ranks may unpack in different orders");
-    CHECK(!agreed(cfg("65536", nullptr), cfg(nullptr, nullptr)), "one rank with a threshold");
+    CHECK(!agreed(cfg("65536", nullptr), cfg("0", nullptr)), "one rank with a threshold");
     CHECK(!agreed(cfg("65536", nullptr), cfg("131072", nullptr)), "different thresholds");
     CHECK(!agreed(cfg(nullptr, "2048"), cfg(nullptr, nullptr)), "one rank with waves");
     CHECK(!agreed(cfg(nullptr, "2048"), cfg(nullptr, "1024")), "different waves");
-    CHECK(!agreed(cfg("65536", nullptr), cfg(nullptr, "64")), "the same number in the other variable");
+    CHECK(!agreed(cfg("65536", nullptr), cfg("0", "64")), "the same number in the other variable");
     std::printf("[PASS] startup agreement: off changes nothing, a mismatch on any rank is rejected\n");
 }
 

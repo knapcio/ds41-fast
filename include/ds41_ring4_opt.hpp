@@ -5,11 +5,11 @@
 // On that ring rank ^ 2 has no cable. A plain send to it goes through the CPU relay of a neighbour,
 // and a full all-gather of S bytes per rank puts 4S on the wire for every rank.
 //
-//   DS41_RING4_BF16_AG_MIN_BYTES=<bytes> (default 0 = off)
+//   DS41_RING4_BF16_AG_MIN_BYTES=<bytes> (default 65536 on ring4; 0 = off)
 //     BF16 all-gathers (ALLGATHER_BF16_1HOP and each Wormhole Round 2 wave) with at least this many
 //     bytes per rank send to the two neighbours only. Each neighbour then forwards one half to the
 //     opposite rank from its own rx_buf: 3S per rank, no relay.
-//   DS41_RING4_SPARSE_SWA=1 (default 0 = off)
+//   DS41_RING4_SPARSE_SWA=1 (default 1 on ring4; 0 = off)
 //     The SWA boundary exchange (DS41_PREFILL_SWA_BOUNDARY_AG) sends only the parts that a rank
 //     reads: six neighbour transfers in place of a full all-gather.
 //
@@ -25,13 +25,15 @@
 
 namespace ds41::ring4_opt {
 
-inline constexpr size_t kMaxBf16AgMinBytes = size_t{16} << 20;
+inline constexpr size_t kMaxBf16AgMinBytes     = size_t{16} << 20;
 // Below this a half would not split over two rails in whole 16-byte pieces.
-inline constexpr size_t kBf16AgFloorBytes  = 64u;
+inline constexpr size_t kBf16AgFloorBytes      = 64u;
+inline constexpr size_t kDefaultBf16AgMinBytes = 65536u;
+inline constexpr bool   kDefaultSparseSwa      = true;
 
-// Plain decimal bytes. Unset, empty, malformed or above 16 MiB: 0 (off).
+// Plain decimal bytes. Unset or empty: default (65536 on ring4). Explicit 0, malformed or above 16 MiB: 0 (off).
 inline constexpr size_t parse_bf16_ag_min_bytes(const char* v) noexcept {
-    if (!v || v[0] == '\0') return 0u;
+    if (!v || v[0] == '\0') return kDefaultBf16AgMinBytes;
     size_t bytes = 0u;
     for (; *v != '\0'; ++v) {
         if (*v < '0' || *v > '9') return 0u;
@@ -51,7 +53,7 @@ struct Options {
 inline Options from_env(bool ring4) noexcept {
     if (!ring4) return {};
     return {parse_bf16_ag_min_bytes(std::getenv("DS41_RING4_BF16_AG_MIN_BYTES")),
-            ds41::parse_bool_with_default(std::getenv("DS41_RING4_SPARSE_SWA"), false)};
+            ds41::parse_bool_with_default(std::getenv("DS41_RING4_SPARSE_SWA"), kDefaultSparseSwa)};
 }
 
 // Both change who sends what, so all ranks must agree. Off leaves the digest as it was.

@@ -767,16 +767,21 @@ DS41_RING_HD inline constexpr bool ring_use_dual_rail(
 
 // ---- Native byte all-gather of the switchless four-rank ring (IRingTransport::is_ring4) ----
 // Every rank sends the first half of its part clockwise and the rest counterclockwise, three hops each, so nothing
-// needs the relay to the opposite rank. All three settings are off by default and act on such a ring only.
+// needs the relay to the opposite rank. On a ring4, min_bytes defaults to 131072 and arrival_unpack defaults to on;
+// waves remain opt-in (0). All three are ignored on switched clusters and three-rank rings.
+inline constexpr size_t kRing4AgDefaultMinBytes      = 131072u;
+inline constexpr bool   kRing4AgDefaultArrivalUnpack = true;
+
 struct Ring4AgConfig {
-    // DS41_RING4_AG_MIN_BYTES: all-gathers above this many bytes per rank take the native ring. 0: the shared
-    // DS41_ROCE_PAIRWISE_MIN_BYTES decides, as for reduce-scatter, all-to-all and W2, which this leaves alone.
+    // DS41_RING4_AG_MIN_BYTES: all-gathers above this many bytes per rank take the native ring (default 131072 on
+    // ring4). 0: the shared DS41_ROCE_PAIRWISE_MIN_BYTES decides, as for reduce-scatter, all-to-all and W2, which
+    // this leaves alone.
     size_t min_bytes      = 0u;
     // DS41_RING4_AG_WAVE_KB * 1024: each half goes out in waves of this size, and a wave is forwarded as soon as
     // it is here. 0: a half is forwarded once it is complete.
     size_t wave_bytes     = 0u;
-    // DS41_RING4_AG_ARRIVAL_UNPACK: unpack the opposite rank first. Its two halves land after the second hop,
-    // those of the neighbors after the third.
+    // DS41_RING4_AG_ARRIVAL_UNPACK: unpack the opposite rank first (default 1 on ring4). Its two halves land after
+    // the second hop, those of the neighbors after the third.
     bool   arrival_unpack = false;
 };
 
@@ -800,9 +805,11 @@ inline Ring4AgConfig ring4_ag_config(bool is_ring4, const char* min_bytes_env, c
                                      const char* arrival_env) noexcept {
     Ring4AgConfig c{};
     if (!is_ring4) return c;
-    c.min_bytes      = ring4_ag_parse(min_bytes_env, 4096u, 16u * 1024u * 1024u);
+    c.min_bytes = (!min_bytes_env || min_bytes_env[0] == '\0')
+        ? kRing4AgDefaultMinBytes
+        : ring4_ag_parse(min_bytes_env, 4096u, 16u * 1024u * 1024u);
     c.wave_bytes     = ring4_ag_parse(wave_kb_env, 64u, 16u * 1024u) * 1024u;
-    c.arrival_unpack = ds41::parse_bool_with_default(arrival_env, false);
+    c.arrival_unpack = ds41::parse_bool_with_default(arrival_env, kRing4AgDefaultArrivalUnpack);
     return c;
 }
 

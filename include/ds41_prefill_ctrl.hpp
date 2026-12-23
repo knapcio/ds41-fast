@@ -2,8 +2,8 @@
 //
 // Rank 0 sends every prefill chunk to the workers as one CMD_FORWARD. With 32,768 rows that is 1.2 MB per
 // worker, more than an RDMA control slot holds, so it went over TCP on the management network: 53 to 161 ms
-// per chunk on a ring whose management network is Wi-Fi. DS41_ROCE_PREFILL_CTRL=1 (default 0, same value on
-// all ranks) changes two things. Workers still see exactly the same rows.
+// per chunk on a ring whose management network is Wi-Fi. DS41_ROCE_PREFILL_CTRL=1 (default 1, same value on
+// all ranks; set 0 to disable) changes two things. Workers still see exactly the same rows.
 //
 // 1. Compact rows. If all rows belong to one slot, have consecutive positions and equal sampling parameters,
 //    slot, first position and parameters are sent once and only the token ids per row. The worker expands them
@@ -21,6 +21,7 @@
 #ifndef DS41_PREFILL_CTRL_HPP
 #define DS41_PREFILL_CTRL_HPP
 
+#include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 
 #include <algorithm>
@@ -34,8 +35,8 @@
 
 namespace ds41::prefill_ctrl {
 
-// Opt-in: only a literal "1" turns it on.
-inline bool parse_env(const char* e) noexcept { return e != nullptr && std::strcmp(e, "1") == 0; }
+// Default ON (set 0/false/no/off to disable).
+inline bool parse_env(const char* e) noexcept { return ds41::parse_bool_with_default(e, true); }
 inline bool enabled_from_env() noexcept { return parse_env(std::getenv("DS41_ROCE_PREFILL_CTRL")); }
 
 // Startup agreement: unchanged while off, so the default digest is the one of a build without this feature.

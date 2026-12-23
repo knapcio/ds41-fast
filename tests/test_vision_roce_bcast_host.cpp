@@ -1366,13 +1366,15 @@ void test_local_vision_staging_ring4_gate() {
 // ============================================================================
 void test_ring4_vision_switch_and_geometry() {
     ::unsetenv("DS41_RING4_VISION_ROCE");
-    CHECK(!env_ring4_vision_roce(), "DS41_RING4_VISION_ROCE must default off");
-    for (const char* v : {"", "0", "2", "on", "true", " 1"}) {
+    CHECK(env_ring4_vision_roce(), "DS41_RING4_VISION_ROCE must default on for ring4");
+    for (const char* v : {"0", "false", "no", "off", "2", " 1"}) {
         ::setenv("DS41_RING4_VISION_ROCE", v, 1);
-        CHECK(!env_ring4_vision_roce(), "only the literal 1 turns DS41_RING4_VISION_ROCE on");
+        CHECK(!env_ring4_vision_roce(), "explicit off/invalid turns DS41_RING4_VISION_ROCE off");
     }
-    ::setenv("DS41_RING4_VISION_ROCE", "1", 1);
-    CHECK(env_ring4_vision_roce() && !env_vision_roce_bcast(), "each switch has its own variable");
+    for (const char* v : {"", "1", "true", "on", "yes"}) {
+        ::setenv("DS41_RING4_VISION_ROCE", v, 1);
+        CHECK(env_ring4_vision_roce() && !env_vision_roce_bcast(), "each switch has its own variable");
+    }
     ::unsetenv("DS41_RING4_VISION_ROCE");
 
     // A switched cluster ignores the ring4 switch, a ring ignores the switched one.

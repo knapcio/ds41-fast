@@ -38,7 +38,7 @@
 namespace ds41::comm {
 
 inline constexpr const char* kRing4PairedRsEnv     = "DS41_RING4_PAIRED_RS";
-inline constexpr bool        kRing4PairedRsDefault = false;
+inline constexpr bool        kRing4PairedRsDefault = true;
 inline constexpr uint32_t    kRing4PairedSegments  = 2u;
 inline constexpr size_t      kRing4PairedMinBytes  = 64u * 1024u; // per quarter
 

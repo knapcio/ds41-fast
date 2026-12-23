@@ -565,9 +565,13 @@ std::vector<uint8_t> engine_bytes(const Fwd& f, bool on, bool* used_burst = null
 // ---- 1. Switch and startup agreement ---------------------------------------------------------------------------
 
 void test_switch_and_agreement() {
-    CHECK(!pc::parse_env(nullptr) && !pc::parse_env("") && !pc::parse_env("0") && !pc::parse_env("on") &&
-          !pc::parse_env("2") && !pc::parse_env("1 ") && pc::parse_env("1"));
+    CHECK(pc::parse_env(nullptr) && pc::parse_env("") && pc::parse_env("1") && pc::parse_env("on") &&
+          pc::parse_env("true") && pc::parse_env("yes"));
+    CHECK(!pc::parse_env("0") && !pc::parse_env("false") && !pc::parse_env("off") && !pc::parse_env("no") &&
+          !pc::parse_env("2") && !pc::parse_env("1 "));
     ::unsetenv("DS41_ROCE_PREFILL_CTRL");
+    CHECK(pc::enabled_from_env());
+    ::setenv("DS41_ROCE_PREFILL_CTRL", "0", 1);
     CHECK(!pc::enabled_from_env());
     ::setenv("DS41_ROCE_PREFILL_CTRL", "1", 1);
     CHECK(pc::enabled_from_env());

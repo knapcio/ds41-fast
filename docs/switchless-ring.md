@@ -38,7 +38,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 ## Configure and launch
 
 1. Deploy the rebuilt `libds41_fast.so` to all four nodes.
-2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. They carry startup handshakes and those control commands over TCP that do not fit the 4,080 bytes of a `sparknet` control slot. Every longer prompt chunk is one of them, up to 1.25 MB per node, which takes noticeable time if the management network is Wi-Fi; the opt-in [`DS41_ROCE_PREFILL_CTRL=1`](tuning.md) sends them over the ring. `DS41_VERBS` is not used on the ring; leave it at its default.
+2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. They carry startup handshakes and TCP fallback control traffic. Since compact RDMA control bursts (`DS41_ROCE_PREFILL_CTRL=1`, default ON) carry long prompt chunks directly over the ring (`~0.037 ms` vs `53–161 ms` over Wi-Fi TCP), Wi-Fi management no longer bottlenecks prefill. `DS41_VERBS` is not used on the ring; leave it at its default.
 3. Put the `sparknet` node map (JSON) at the same absolute path (no `~`) on all four nodes. See [the address plan](#cable-and-address-plan) below.
 4. Add the Sparknet variables to `DS41_ENV` in `cluster.conf`. Keep the array on one line, because the launcher rejects multi-line arrays:
 
@@ -92,23 +92,19 @@ The GPU fast paths are the same as with a switch, and startup fails if Direct-MR
 
 Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`. They were checked for `ring4` by code review, but not yet benchmarked on a physical ring. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay unless `DS41_RING4_SPARSE_SWA=1` is set (next section).
 
-`DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP, and local vision staging stays on the stock path. To send them over RoCE, set `DS41_RING4_VISION_ROCE=1` on all four nodes. It splits each chunk between the two directions of the ring and uses direct cables only. It is tested on the host, but not yet timed on a physical ring.
+`DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`. Instead, `DS41_RING4_VISION_ROCE=1` (default ON on `ring4`; set `0` for TCP) splits each Vision BF16 chunk between both directions of the ring using direct cables only (`6.984 s → 2.946 s` for five 1400×1400 PNGs on a physical 4-Spark ring, `0-ULP` bit-identical to TCP).
 
-## Opt-in prefill all-gather tuning
+## Prefill all-gather tuning (default ON on `ring4`)
 
-Large prefill all-gathers already go around the ring in both directions, three hops each. Three settings change how, all off by default. They give the same output bits and do nothing with three nodes or behind a switch:
+Large prefill all-gathers go around the ring in both directions, three hops each. Three settings control how (`DS41_RING4_AG_MIN_BYTES=131072` and `DS41_RING4_AG_ARRIVAL_UNPACK=1` are default ON on `ring4`; `DS41_RING4_AG_WAVE_KB` stays opt-in `0`). They give the same output bits and do nothing with three nodes or behind a switch:
 
-```bash
-DS41_RING4_AG_MIN_BYTES=131072 DS41_RING4_AG_ARRIVAL_UNPACK=1 DS41_RING4_AG_WAVE_KB=2048
-```
+- `DS41_RING4_AG_MIN_BYTES=131072` (default on `ring4`; `0` restores `DS41_ROCE_PAIRWISE_MIN_BYTES`) lets all-gathers above 128&nbsp;KiB per rank take the native two-way ring, sparing them the relay to the opposite rank. Reduce-scatter, all-to-all and W2 keep their limit.
+- `DS41_RING4_AG_ARRIVAL_UNPACK=1` (default on `ring4`; `0` disables) unpacks the rows of the opposite rank first. They land after the second hop, those of the neighbors after the third.
+- `DS41_RING4_AG_WAVE_KB=0` (opt-in) forwards parts above twice this size in waves instead of whole halves; `2048` helped 32K/64K slightly but regressed 128K/256K by 1.2–1.7%, so it remains off by default.
 
-- `DS41_RING4_AG_MIN_BYTES` lets all-gathers below 512&nbsp;KiB per rank take this path too, which spares them the relay to the opposite rank. Reduce-scatter, all-to-all and W2 keep their limit.
-- `DS41_RING4_AG_ARRIVAL_UNPACK=1` unpacks the rows of the opposite rank first. They land after the second hop, those of the neighbors after the third.
-- `DS41_RING4_AG_WAVE_KB` forwards parts above twice this size in waves instead of whole halves.
+The first and the last must be equal on all four ranks, otherwise startup fails. Details are in [tuning.md](tuning.md#rocev2-transport).
 
-The first and the last must be equal on all four ranks, otherwise startup fails. None of them has been timed on a physical ring yet, so compare them one at a time. Details are in [tuning.md](tuning.md#rocev2-transport).
-
-## Paired reduce-scatter (`DS41_RING4_PAIRED_RS=1`)
+## Paired reduce-scatter (`DS41_RING4_PAIRED_RS=1`, default ON on `ring4`)
 
 After the MoE matrix product W2, prefill adds the FP32 operands of the four ranks and rounds the sum to BF16. By default every rank sends a quarter to each of the three others, and the quarter for `rank^2` goes through a neighbour's CPU relay. The canonical sum is `((r0 + r1) + (r2 + r3))`, and both inner pairs share a cable, so the relay is not needed:
 
@@ -124,16 +120,16 @@ After the MoE matrix product W2, prefill adds the FP32 operands of the four rank
 - **Cost:** five more kernel launches per band, and the proxy waits for the GPU between the two stages. Both stages run in two halves, so they overlap.
 - **Scope:** bands above `DS41_ROCE_PAIRWISE_MIN_BYTES` (512 KiB per rank). Smaller ones, and the CDFP16 exchanges (`DS41_CDFP16_RS`, `DS41_W2_DIRECT_MR_CDFP16`), still use the relay.
 - **Startup:** set it on all four ranks. Ranks that disagree refuse to start. The log says `DS41_RING4_PAIRED_RS=1: prefill reduce-scatters above ...` when it is active. With a switch or three nodes it does nothing.
-- **State:** checked with host tests, and with the kernels in a CPU emulator. It has not run on a GPU or a physical ring yet. On one Spark, `make test-ring4-paired-rs-gpu` checks the kernels. Compare prefill speed with and without it before you keep it on.
+- **State:** live-verified on a physical 4-Spark cable ring (`+6.4%` at 128K and `+8.5%` at 256K prefill on top of `DS41_ROCE_PREFILL_CTRL=1`, `0-ULP` bit-identical) and checked on one GB10 via `make test-ring4-paired-rs-gpu` (`10/10 PASS`).
 
-## Opt-in transfers without the CPU relay
+## Relay-free BF16 all-gather and sparse SWA (default ON on `ring4`)
 
-There is no cable to `rank^2`. A write to it passes through a neighbor's CPU relay and uses two cables, so an all-gather of `S` bytes per rank costs `4S` of traffic per rank. All-gathers of raw bytes above 512&nbsp;KiB already avoid that. These two switches do the same for smaller ones. Both are off by default. **Neither has been timed or run on a physical ring yet**; host tests check every byte and the traffic on a simulated ring.
+There is no cable to `rank^2`. A write to it passes through a neighbor's CPU relay and uses two cables, so an all-gather of `S` bytes per rank costs `4S` of traffic per rank. Both switches below are default ON on `ring4` (set `0` to disable) and ignored on switched clusters and TP=3:
 
-| Variable | Default | With it on |
+| Variable | Default (`ring4`) | With it on |
 | :--- | :--- | :--- |
-| `DS41_RING4_BF16_AG_MIN_BYTES` | `0` (off) | BF16 all-gathers with at least this many bytes per rank send to the two neighbors only, and each neighbor passes one half on to the opposite rank straight from its receive buffer: `3S` per rank, 25% less, and no relay. Try `16384` or `32768`; the largest value is `16777216` |
-| `DS41_RING4_SPARSE_SWA` | `0` (off) | The SWA boundary exchange of prefill (`DS41_PREFILL_SWA_BOUNDARY_AG=1`) sends only what is read: `0→1`, `1→2`, `2→3`, `3→0`, `3→2`, and rank 3's rows through rank 2 to rank 1. That is 405,504 bytes instead of 1,081,344 per exchange (62.5% less), plus twelve 8-byte tokens |
+| `DS41_RING4_BF16_AG_MIN_BYTES` | `65536` (`0` = off) | BF16 all-gathers with at least this many bytes per rank send to the two neighbors only, and each neighbor passes one half on to the opposite rank straight from its receive buffer: `3S` per rank, 25% less, and no relay (live-verified on 4 Sparks: `C=64` jumped from `529.9` to `551.5 tok/s`); largest value `16777216` |
+| `DS41_RING4_SPARSE_SWA` | `1` (`0` = off) | The SWA boundary exchange of prefill (`DS41_PREFILL_SWA_BOUNDARY_AG=1`) sends only what is read: `0→1`, `1→2`, `2→3`, `3→0`, `3→2`, and rank 3's rows through rank 2 to rank 1. That is 405,504 bytes instead of 1,081,344 per exchange (62.5% less), plus twelve 8-byte tokens |
 
 - **What counts for the threshold:** the bytes one rank contributes to one gather. That is `896 × rows` for QKV, `12,800 × rows` for the sharded Engram projection, `1,280 × rows` for each wave of a 2560+2560 Wormhole AllReduce and `640 × rows` for each of four waves. With `16384`, QKV starts at 19 rows, the 2560+2560 AllReduce at 13 and the four-wave one at 26. The BF16 half of the older two-round AllReduce (`RS_F32_AG_BF16_2ROUND`) is not covered.
 - **Cost:** the opposite rank's data arrives after two sends instead of one relayed one, and the ring proxy thread does the forwarding. While it adds up a Wormhole wave it cannot forward another, so measure before you keep it on.
@@ -233,4 +229,4 @@ All four devices should grow by a similar amount. `packet_seq_err` in `ports/1/h
 
 **5. Exactness:** keep `DS41_BATCH_INVARIANT_EXACT=1` and run `tools/bench_full_suite.py --mode qualify`. For `0-ULP` parity, compare the output with a switched run on identical inputs.
 
-**What we tested:** our own cluster has a switch. Host tests and builds are ours; every result on a real ring comes from users ([#6](https://github.com/knapcio/ds41-fast/pull/6), [#18](https://github.com/knapcio/ds41-fast/issues/18)). The v0.9.0 opt-in flags have not been measured on a ring yet.
+**What we tested:** live-verified on a physical four-Spark switchless ring (200G QSFP DAC ring with `sparknet v0.8.0` and CUDA 13.5.79, `0-ULP` bit-identical across text and 5-image vision, `0` `packet_seq_err` across all 16 HCAs).

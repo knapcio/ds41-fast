@@ -932,14 +932,20 @@ void test_swa_waits_for_everybody() {
 }
 
 void test_environment() {
-    CHECK(r4::parse_bf16_ag_min_bytes(nullptr) == 0u && r4::parse_bf16_ag_min_bytes("") == 0u && r4::parse_bf16_ag_min_bytes("0") == 0u, "off");
+    CHECK(r4::parse_bf16_ag_min_bytes(nullptr) == r4::kDefaultBf16AgMinBytes &&
+          r4::parse_bf16_ag_min_bytes("") == r4::kDefaultBf16AgMinBytes, "default on ring4");
+    CHECK(r4::parse_bf16_ag_min_bytes("0") == 0u, "explicit off");
     CHECK(r4::parse_bf16_ag_min_bytes("16384") == 16384u && r4::parse_bf16_ag_min_bytes("16777216") == (size_t{16} << 20), "on");
     for (const char* bad : {"16k", "-1", "+5", " 16384", "16384 ", "0x4000", "16777217", "99999999999999999999999999", "on"}) {
         CHECK(r4::parse_bf16_ag_min_bytes(bad) == 0u, "malformed '%s' must be off", bad);
     }
     unsetenv("DS41_RING4_BF16_AG_MIN_BYTES");
     unsetenv("DS41_RING4_SPARSE_SWA");
-    CHECK(!r4::from_env(true).any() && !r4::from_env(false).any(), "both default off");
+    CHECK(r4::from_env(true).bf16_ag_min_bytes == r4::kDefaultBf16AgMinBytes && r4::from_env(true).sparse_swa, "both default on for ring4");
+    CHECK(!r4::from_env(false).any(), "both off when not ring4");
+    setenv("DS41_RING4_BF16_AG_MIN_BYTES", "0", 1);
+    setenv("DS41_RING4_SPARSE_SWA", "0", 1);
+    CHECK(!r4::from_env(true).any(), "both can be explicitly disabled");
     setenv("DS41_RING4_BF16_AG_MIN_BYTES", "32768", 1);
     setenv("DS41_RING4_SPARSE_SWA", "1", 1);
     CHECK(r4::from_env(true).bf16_ag_min_bytes == 32768u && r4::from_env(true).sparse_swa, "both on");
