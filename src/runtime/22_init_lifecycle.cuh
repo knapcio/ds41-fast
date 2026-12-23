@@ -1240,7 +1240,9 @@ bool Ds41Tp4Runtime::init(
                                  weights_->rank(),
                                  tp3_mhc_balance_ ? 4 * msh::tp3_first_sum(weights_->rank()) : msh::rank_split_begin(weights_->rank()),
                                  tp3_mhc_balance_ ? 4 * (msh::tp3_first_sum(weights_->rank()) + msh::tp3_sums(weights_->rank())) - 1
-                                                  : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1);
+                                                  : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1,
+                                 tp3_mhc_balance_ ? static_cast<size_t>(msh::kCols * msh::tp3_sums(weights_->rank())) * sizeof(float)
+                                                  : msh::kPayloadBytesPerRow);
                 }
             }
         }
