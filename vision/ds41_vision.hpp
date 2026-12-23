@@ -11,6 +11,7 @@
 #include "../include/ds41_vision_dp.hpp"
 #include "../include/ds41_vision_inject.hpp"
 #include "../include/ds41_vision_tp.hpp"
+#include "../include/ds41_vision_vit_mma.hpp"
 #include "../include/ds41_vmm_loader.hpp"
 
 #include <cstddef>
@@ -263,6 +264,10 @@ public:
     uint32_t tp_size() const noexcept { return weights_.tp_size; }
     bool last_alloc_oom() const noexcept { return last_alloc_oom_; }
     const VisionWeights1214& weights() const noexcept { return weights_; }
+    // Tensor-core ViT attention (DS41_VISION_VIT_MMA) in all encode functions, single-rank and TP. Needs no
+    // workspace of its own, so it can be set before or after init. Output differs from the scalar kernel by rounding.
+    void set_vit_mma(bool on) noexcept { vit_mma_ = on; }
+    bool vit_mma() const noexcept { return vit_mma_; }
     static size_t workspace_bytes(VisionGrid1214 grid) noexcept;
     static size_t workspace_bytes_tp(VisionGrid1214 grid, uint32_t tp_size) noexcept;
     static size_t max_workspace_bytes() noexcept;
@@ -382,6 +387,7 @@ private:
     VisionWeights1214 weights_{};
     bool              owns_weights_   = false;
     bool              last_alloc_oom_ = false;
+    bool              vit_mma_        = false;
 };
 
 namespace kernels {
@@ -420,6 +426,14 @@ void launch_flash_attn_noncausal_d64(
 void launch_flash_attn_noncausal_d64_sharded(
     const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
     __nv_bfloat16* out_row_major, uint32_t L, uint32_t local_heads, cudaStream_t stream);
+// Tensor-core attention for 64-dim heads. Q/K/V and `out_row_major` as in launch_flash_attn_noncausal_d64_sharded
+// (local_heads = 16 for the full ViT). Writes the rows `queries` of `out_row_major` [L, local_heads * 64] and no
+// other; the buffers are always those of the whole sequence. Several ranges give the bytes of one launch over
+// [0, L). Q, K and V must be 16-byte aligned. Returns false and launches nothing for an empty or invalid range.
+[[nodiscard]] bool launch_vit_attn_mma_d64(
+    const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
+    __nv_bfloat16* out_row_major, uint32_t L, uint32_t local_heads,
+    ds41::vision_vit_mma::QueryRange queries, cudaStream_t stream);
 void launch_swiglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, uint32_t rows, uint32_t inter_dim, cudaStream_t stream);
 void launch_swiglu_split_bf16(
     const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,

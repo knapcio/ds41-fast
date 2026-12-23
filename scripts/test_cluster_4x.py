@@ -728,14 +728,16 @@ class LauncherTests(unittest.TestCase):
         # docs/vision.md shows a cluster.conf line. The launcher must accept it and pass it to all four ranks.
         doc = (HERE.parent / "docs" / "vision.md").read_text(encoding="utf-8")
         lines = [line for line in doc.splitlines() if line.startswith("DS41_ENV")]
-        self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)", "DS41_ENV=(DS41_VISION_DP=1)"])
+        self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)", "DS41_ENV=(DS41_VISION_DP=1)",
+                                 "DS41_ENV=(DS41_VISION_VIT_MMA=1)"])
         self.assertEqual(self.invoke(config=lines[0] + "\n").count("DS41_VISION_TP=1 "), 4)
         self.assertNotIn("DS41_VISION_TP=", self.invoke())
         for script, ranks in ((START, 4), (START3, 3)):
-            out = self.invoke(script=script, config=lines[1] + "\n")
-            self.assertEqual(out.count("DS41_VISION_DP=1 "), ranks)
-            self.assertEqual(out.count(" --vision "), ranks)
-            self.assertNotIn("DS41_VISION_DP=", self.invoke(script=script))
+            for line, name in ((lines[1], "DS41_VISION_DP"), (lines[2], "DS41_VISION_VIT_MMA")):
+                out = self.invoke(script=script, config=line + "\n")
+                self.assertEqual(out.count(f"{name}=1 "), ranks)
+                self.assertEqual(out.count(" --vision "), ranks)
+                self.assertNotIn(f"{name}=", self.invoke(script=script))
         self.invoke(config="DS41_ENV+=(DS41_VISION_TP=1)\n", reject="expected DS41_NAME=value")
 
     def test_legacy_config_warnings(self):
