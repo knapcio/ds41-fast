@@ -21,7 +21,7 @@
 #   -h, --help            Show this help text.
 #
 # Environment / --config variables (defaults are RFC 5737 documentation placeholders — override them):
-#   DS41_HOSTS            3 or 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
+#   DS41_HOSTS            2, 3, or 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
 #   DS41_PEERS            One IPv4:port per rank, in the same order. RoCE addresses behind a switch,
 #                         management-LAN addresses on direct cables (docs/tp4.md, docs/tp3.md, docs/switchless-ring.md)
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
@@ -32,7 +32,7 @@
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
-#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3)
+#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3, TP=2: ds41-pack-tp2)
 #   DS41_PACK_MANIFEST    Pack manifest, same on all ranks      (default: <DS41_PACK_DIR>/pack_manifest.json)
 #   DS41_TOKENIZER        Tokenizer JSON, same on all ranks     (default: <DS41_PACK_DIR>/tokenizer.json)
 #   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
@@ -561,7 +561,9 @@ if [[ "$DRY_RUN" == 1 ]]; then
   fi
   engram_check=""
   [[ "$DS41_VERIFY_ENGRAM" == 1 ]] && engram_check=" (SHA-256 if engram_manifest.json exists)"
-  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD_SIZE} ranks + rank packs + L1/L14 Engram${engram_check} + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
+  tp2_expb_check=""
+  [[ "$WORLD_SIZE" == 2 ]] && tp2_expb_check=" + rank<r>.experts.bin (DS41EXPB)"
+  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD_SIZE} ranks + rank packs${tp2_expb_check} + L1/L14 Engram${engram_check} + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
   exit 0
 fi
 
@@ -642,6 +644,11 @@ fi
 [ -f "$BIN" ] && [ -x "$BIN" ] || fail "ds41-serve not executable at $BIN"
 [ -f "$LIB" ] && [ -r "$LIB" ] || fail "libds41_fast.so not readable at $LIB"
 [ -f "$PACK_DIR/rank$RANK.ds41" ] && [ -r "$PACK_DIR/rank$RANK.ds41" ] || fail "missing TP$WORLD_SIZE pack $PACK_DIR/rank$RANK.ds41"
+if [ "$WORLD_SIZE" = "2" ]; then
+  expb="$PACK_DIR/rank$RANK.experts.bin"
+  [ -f "$expb" ] && [ -r "$expb" ] && [ -s "$expb" ] || fail "missing or empty TP2 expert offload file $expb"
+  [ "$(head -c 8 "$expb" | LC_ALL=C tr -dc "A-Z0-9")" = DS41EXPB ] || fail "invalid TP2 expert offload magic in $expb (expected DS41EXPB)"
+fi
 meta="$PACK_DIR/engram_hash_meta_1214.bin"
 [ -f "$meta" ] && [ -r "$meta" ] && [ -s "$meta" ] || fail "missing or empty Engram hash metadata $meta"
 for layer in 1 14; do

@@ -129,6 +129,98 @@ inline ds41::bverify::ProposalCalibratorConfig parse_proposal_calibrator_config_
 }
 
 inline void latch_kv_vmm_fatal_locked(ds41_engine_t* engine, const char* why) noexcept;
+inline void nvme_kv_sync_tp2_decode_pause_locked(ds41_engine_t* engine, bool in_decode_step = false) noexcept;
+
+// ============================================================================
+// TP=2 Stage A Engine Helpers (Dynamic-K Governor, Sub-Pass Slicing &
+// Rank-Symmetric Post-Step NVMe Fault Vote — Strictly No-Op on WORLD=3/4!)
+// ============================================================================
+
+inline bool tp2_offload_active_locked(const ds41_engine_t* engine) noexcept {
+    return engine != nullptr &&
+           engine->cfg.world_size == 2u &&
+           engine->use_tp4_runtime &&
+           engine->tp4_runtime.is_initialized() &&
+           engine->tp4_runtime.is_tp2_offload();
+}
+
+// Refresh DynamicKGovernor with deterministic lockstep runtime EWMA cold-miss rate
+// and binding min_layer_cap before selecting lossless speculative depth K (Rank 0).
+inline ds41::tp2::DynamicKDecision plan_tp2_dynamic_k_step(
+    ds41::tp2::DynamicKGovernor& gov,
+    uint32_t active_reqs,
+    uint32_t req_max_k,
+    float rt_ewma_cold_miss_rate,
+    uint32_t rt_min_layer_cap
+) noexcept {
+    if (rt_min_layer_cap >= ds41::tp2::kTopK) {
+        gov.update_min_layer_cap(rt_min_layer_cap);
+    }
+    if (std::isfinite(rt_ewma_cold_miss_rate) && rt_ewma_cold_miss_rate >= 0.0f) {
+        gov.set_observed_p_cold(static_cast<double>(rt_ewma_cold_miss_rate));
+    }
+    return gov.choose_k(active_reqs, req_max_k);
+}
+
+// Fair round-robin sub-pass slicing when active_reqs > max_reqs_per_pass (min_layer_cap / 6),
+// ensuring single-pass cache capacity M * 6 <= min_layer_cap is never breached.
+inline void slice_tp2_subpass_batch(
+    std::vector<uint64_t>& elig_ids,
+    uint32_t max_reqs_per_pass,
+    uint64_t& rr_cursor
+) noexcept {
+    if (max_reqs_per_pass == 0u || elig_ids.size() <= static_cast<size_t>(max_reqs_per_pass)) {
+        return;
+    }
+    const size_t n = elig_ids.size();
+    const size_t cap = static_cast<size_t>(max_reqs_per_pass);
+    const size_t start = static_cast<size_t>(rr_cursor % static_cast<uint64_t>(n));
+    std::rotate(elig_ids.begin(), elig_ids.begin() + static_cast<std::ptrdiff_t>(start), elig_ids.end());
+    elig_ids.resize(cap);
+    rr_cursor += static_cast<uint64_t>(cap);
+}
+
+// Mandatory rank-symmetric post-step NVMe fault vote across both TP=2 ranks.
+// Runs after every TP=2 forward step on BOTH Rank 0 and Rank 1 using the fast host collective
+// (`vote_all_ranks`, which tolerates a poisoned GPU ring via allow_ring_fault=true) so if EITHER
+// rank hits an NVMe io_uring EIO, short read, or doorbell watchdog timeout, BOTH ranks latch
+// terminal fault cleanly without hanging and never emit corrupt tokens (0-ULP fail-closed!).
+inline bool tp2_post_step_fault_vote_locked(
+    ds41_engine_t* engine,
+    bool fwd_ok,
+    bool advance_step_counter = true
+) noexcept {
+    if (!tp2_offload_active_locked(engine)) {
+        return true;
+    }
+    const bool local_tp2_fault = engine->tp4_runtime.tp2_is_faulted();
+    const uint32_t local_fault = (!fwd_ok || local_tp2_fault) ? 1u : 0u;
+    bool all_ok = (local_fault == 0u);
+    bool vote_ok = true;
+    if (engine->cluster.is_active()) {
+        vote_ok = engine->tp4_runtime.vote_all_ranks(local_fault == 0u, &all_ok);
+        if (vote_ok && all_ok && engine->cfg.rank == 0u) {
+            engine->cluster.note_collective_sync();
+        }
+    }
+    if (!vote_ok || !all_ok || local_fault != 0u) {
+        std::fprintf(stderr,
+            "[ds41_engine] rank=%u FATAL: TP=2 post-step NVMe fault vote failed "
+            "(fwd_ok=%d, local_tp2_fault=%d, vote_ok=%d, all_ok=%d); latching terminal fault\n",
+            engine->cfg.rank, fwd_ok ? 1 : 0, local_tp2_fault ? 1 : 0,
+            vote_ok ? 1 : 0, all_ok ? 1 : 0);
+        engine->fatal_faulted = true;
+        engine->terminal_fault = true;
+        if (engine->cluster.is_active()) {
+            engine->cluster.mark_poisoned();
+        }
+        return false;
+    }
+    if (advance_step_counter) {
+        engine->tp4_runtime.tp2_on_step_complete(++engine->tp2_step_seq);
+    }
+    return true;
+}
 
 // Centralized spill cancellation + post-cancellation GPU fence verification: EVERY slot mutation
 // path (rank-0 eviction, worker reset/eviction, consuming adoption, rollback) calls this BEFORE
@@ -609,11 +701,31 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
         st = s.co.resume();
     }
     if (st == State::Suspended) {
+        if (!tp2_post_step_fault_vote_locked(engine, /*fwd_ok=*/true, /*advance_step_counter=*/false)) {
+            engine->tp4_runtime.set_prefill_slice_abandoning(true);
+            s.co.abort();
+            engine->tp4_runtime.set_prefill_slice_abandoning(false);
+            engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);
+            if (s.has_vision_roce_tx || engine->cluster.is_active()) {
+                engine->cluster.abort_after_vision_fault();
+                s.has_vision_roce_tx = false;
+                s.vision_tx_is_roce = false;
+                engine->tp4_runtime.set_next_vision_inject(nullptr);
+                engine->tp4_runtime.set_next_vision_class(false);
+                engine->engram_store.drop_parked_batch();
+                engine->engram_store.request_cancel_nonblocking();
+                slice_vis_owner.completed_normally = true;
+            }
+            return SliceStep::Failed;
+        }
         slice_vis_owner.completed_normally = true;
         return SliceStep::Suspended;
     }
     engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);
-    if (st == State::Done && s.co.result()) {
+    const bool slice_done_ok = (st == State::Done && s.co.result());
+    const bool tp2_slice_ok = tp2_post_step_fault_vote_locked(
+        engine, slice_done_ok, /*advance_step_counter=*/true);
+    if (slice_done_ok && tp2_slice_ok) {
         slice_vis_owner.completed_normally = true;
         return SliceStep::Done;
     }

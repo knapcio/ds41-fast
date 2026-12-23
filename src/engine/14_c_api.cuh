@@ -3,6 +3,25 @@
 #error "src/engine/14_c_api.cuh must only be included from src/ds41_engine.cu"
 #endif
 
+namespace {
+template <typename T, typename = void>
+struct HasTp2ResidencyDigestField : std::false_type {};
+
+template <typename T>
+struct HasTp2ResidencyDigestField<
+    T, std::void_t<decltype(std::declval<T&>().tp2_residency_digest_u64)>> : std::true_type {};
+
+template <typename AgreeT>
+inline void apply_tp2_residency_digest(AgreeT& agree, uint64_t tp2_res_digest) noexcept {
+    if constexpr (HasTp2ResidencyDigestField<AgreeT>::value) {
+        agree.tp2_residency_digest_u64 = tp2_res_digest;
+    } else {
+        agree.binary_digest_u64 = fnv1a_update(
+            agree.binary_digest_u64, &tp2_res_digest, sizeof(tp2_res_digest));
+    }
+}
+} // namespace
+
 // ============================================================================
 // Exported C ABI (`ds41_fast.h`)
 // ============================================================================
@@ -869,6 +888,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->draft_max_k = std::max(
                 min_draft_max, std::min(parsed_draft_max, ds41::runtime::kMaxSpecK));
 
+            // Initialize TP=2 NVMe-aware Dynamic-K governor when world_size == 2 & offload active.
+            if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
+                ds41::tp2::DynamicKConfig dk_cfg{};
+                dk_cfg.base_max_k = static_cast<uint32_t>(
+                    std::max(0, std::min(eng->spec_k, ds41::runtime::kMaxSpecK)));
+                const uint32_t rt_min_cap = eng->tp4_runtime.tp2_min_layer_cap();
+                if (rt_min_cap >= ds41::tp2::kTopK) {
+                    dk_cfg.min_layer_cap = rt_min_cap;
+                }
+                eng->tp2_dynamic_k.reset(dk_cfg);
+                eng->tp2_dynamic_k_active = true;
+            }
+
             // Calibrate MeasuredStepCurve BEFORE StartupAgreement, NVMe startup vote, and the
             // final VMM boot barrier so a rank-local vector allocation failure can NEVER diverge
             // after collective startup agreement succeeds!
@@ -1237,6 +1269,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const uint8_t quad_rail = eng->cluster.quad_rail_active() ? 1u : 0u;
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &quad_rail, sizeof(quad_rail));
+                    const uint64_t tp2_res_digest = eng->tp4_runtime.tp2_residency_digest_u64();
+                    apply_tp2_residency_digest(local_agree, tp2_res_digest);
                 }
                 // DS41_RING4_AG_MIN_BYTES, DS41_RING4_AG_WAVE_KB: path and wave count of a byte all-gather. Off adds nothing.
                 local_agree.binary_digest_u64 = ds41::comm::ring4_ag_fold_startup_agreement(
@@ -1750,6 +1784,15 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_prefill_enabled ? 1 : 0,
                 eng->pin_cpu_core,
                 static_cast<unsigned long long>(eng->startup_digest));
+            if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%u/%u TP2 NVMe offload ACTIVE (min_layer_cap=%u, dynamic_k=%d, base_k=%d, residency_digest=0x%016llx)\n",
+                    cfg->rank, cfg->world_size,
+                    eng->tp4_runtime.tp2_min_layer_cap(),
+                    eng->tp2_dynamic_k_active ? 1 : 0,
+                    eng->spec_k,
+                    static_cast<unsigned long long>(eng->tp4_runtime.tp2_residency_digest_u64()));
+            }
             if (eng->wpr_no_stale_promo || eng->c1_dual_conf_cfg.enabled ||
                 eng->c1_c2t_calib_cfg.enabled || eng->w4_prune_stats) {
                 std::fprintf(stderr,
@@ -4038,6 +4081,12 @@ ds41_status_t ds41_engine_step_early(
             latch_kv_vmm_fatal_locked(engine, "step on faulted engine/mesh");
             return DS41_ERR_INTERNAL;
         }
+        if (tp2_offload_active_locked(engine) && engine->tp4_runtime.tp2_is_faulted()) {
+            engine->fatal_faulted = true;
+            engine->terminal_fault = true;
+            abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
+        }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
 
         // Workers (Ranks 1..3) execute lockstep commands received from Rank 0.
@@ -4117,6 +4166,11 @@ ds41_status_t ds41_engine_step_early(
             invocation_committed = true;
         }
         if (engine->reqs.empty()) {
+            if (tp2_offload_active_locked(engine)) {
+                engine->tp2_decode_active = false;
+                engine->tp4_runtime.tp2_set_decode_active(false);
+                nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+            }
             // Pass 27D: Fail-closed explicit flush before returning idle!
             if (engine->cluster.is_active() && engine->cfg.rank == 0 && engine->cluster.has_pending_truncate()) {
                 if (!engine->cluster.flush_pending_truncate()) {
@@ -4273,7 +4327,18 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
             latch_kv_vmm_fatal_locked(engine, "idle_tick on faulted engine/mesh");
             return DS41_ERR_INTERNAL;
         }
+        if (tp2_offload_active_locked(engine) && engine->tp4_runtime.tp2_is_faulted()) {
+            engine->fatal_faulted = true;
+            engine->terminal_fault = true;
+            abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
+        }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
+        if (tp2_offload_active_locked(engine) && engine->reqs.empty()) {
+            engine->tp2_decode_active = false;
+            engine->tp4_runtime.tp2_set_decode_active(false);
+            nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+        }
         if (engine->cfg.rank != 0) return DS41_OK;
         engine->maint_deferred_since = {};
         bool ok = true;
@@ -4326,6 +4391,7 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
             std::lock_guard<std::mutex> lk(engine->mu);
             if (engine_has_terminal_fault(engine)) return DS41_ERR_INTERNAL;
             if (!engine->tp4_runtime.is_initialized()) return DS41_ERR_INTERNAL;
+            if (tp2_offload_active_locked(engine) && engine->tp4_runtime.tp2_is_faulted()) return DS41_ERR_INTERNAL;
             if (engine->cfg.world_size > 1 && !engine->cluster.is_healthy()) return DS41_ERR_INTERNAL;
             return DS41_OK;
         } catch (...) {

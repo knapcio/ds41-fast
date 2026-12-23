@@ -220,6 +220,63 @@ inline void nvme_kv_note_leftover(const ds41_engine_t* engine) {
     }
 }
 
+// TP=2 NVMe Co-Tenancy Gate: pause background NVMe KV L2 spill writes during active TP=2 decode
+// so they never contend with Samsung Gen4x4 MDTS queues during cold routed-expert reads,
+// resuming cleanly during idle and prefill gaps. Strictly no-op on world_size != 2.
+inline bool nvme_kv_should_pause_for_tp2_decode_locked(
+    const ds41_engine_t* engine,
+    bool in_decode_step = false
+) noexcept {
+    if (!tp2_offload_active_locked(engine)) return false;
+    if (in_decode_step || engine->tp2_decode_active) return true;
+    if (engine->cfg.rank == 0u) {
+        for (const auto& kv : engine->reqs) {
+            if (kv.second.prefill_done > 0 && kv.second.prefill_done >= static_cast<int32_t>(kv.second.prompt.size())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline void nvme_kv_sync_tp2_decode_pause_locked(
+    ds41_engine_t* engine,
+    bool in_decode_step
+) noexcept {
+    if (!engine) return;
+    const bool want_pause = nvme_kv_should_pause_for_tp2_decode_locked(engine, in_decode_step);
+    if (want_pause == engine->nvme_kv_tp2_decode_paused) return;
+    engine->nvme_kv_tp2_decode_paused = want_pause;
+    if (engine->nvme_kv) {
+        engine->nvme_kv->writer.pause(want_pause);
+    }
+}
+
+// RAII scope guard toggling TP=2 decode-active state on BOTH the runtime (NVMe arbiter / proxy)
+// and the background NVMe KV L2 writer across a decode forward step.
+struct Tp2DecodeActiveScopeGuard {
+    ds41_engine_t* eng = nullptr;
+    bool active = false;
+
+    Tp2DecodeActiveScopeGuard(ds41_engine_t* e, bool is_decode) noexcept : eng(e) {
+        if (!is_decode || !tp2_offload_active_locked(eng)) return;
+        active = true;
+        eng->tp2_decode_active = true;
+        eng->tp4_runtime.tp2_set_decode_active(true);
+        nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/true);
+    }
+
+    ~Tp2DecodeActiveScopeGuard() noexcept {
+        if (!active || !eng) return;
+        eng->tp2_decode_active = false;
+        eng->tp4_runtime.tp2_set_decode_active(false);
+        nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/false);
+    }
+
+    Tp2DecodeActiveScopeGuard(const Tp2DecodeActiveScopeGuard&) = delete;
+    Tp2DecodeActiveScopeGuard& operator=(const Tp2DecodeActiveScopeGuard&) = delete;
+};
+
 // ---------------------------------------------------------------------------- spill
 // Every rank: queue the copy of a parked slot. Local problems only mean that this rank will vote
 // "no" when the record is wanted.
@@ -352,6 +409,10 @@ inline void nvme_kv_sync_index(NvmeKvState& t) {
 inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* began = nullptr) {
     if (began) *began = false;
     auto& t = *engine->nvme_kv;
+    if (!flush && nvme_kv_should_pause_for_tp2_decode_locked(engine, /*in_decode_step=*/false)) {
+        nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/true);
+        return true;
+    }
     const auto now = std::chrono::steady_clock::now();
     const auto delay = std::chrono::milliseconds(flush ? 0 : t.cfg.delay_ms);
     nvme_kv_sync_index(t);
@@ -521,11 +582,13 @@ inline bool nvme_kv_tick_due(const ds41_engine_t* engine, std::chrono::steady_cl
 // Rank 0: at most once per 250 ms. Returns false only if a broadcast failed.
 inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     auto& t = *engine->nvme_kv;
+    nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
     if (engine->reqs.empty()) nvme_kv_maintain_locked(engine);
     const auto now = std::chrono::steady_clock::now();
     if (now < t.next_tick) return true;
     t.next_tick = now + std::chrono::milliseconds(250);
     if (!nvme_kv_expire_locked(engine)) return false;
+    if (engine->nvme_kv_tp2_decode_paused) return true;
     return nvme_kv_spill_one_locked(engine, /*flush=*/false);
 }
 
@@ -551,6 +614,9 @@ inline bool defer_step_maintenance_locked(ds41_engine_t* engine, const std::vect
 inline void nvme_kv_close(ds41_engine_t* engine) {
     if (!engine->nvme_kv) return;
     auto& t = *engine->nvme_kv;
+    // Release any TP=2 decode pause before draining shutdown spills.
+    engine->nvme_kv_tp2_decode_paused = false;
+    t.writer.pause(false);
     // Never schedule or drain spills if GPU stream synchronization was lost!
     if (t.has_gpu_sync_lost()) return;
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(t.cfg.flush_ms);
@@ -668,18 +734,19 @@ inline bool nvme_kv_apply_restore_locked(
         cudaStream_t s;
         bool* sync_fail = nullptr;
         std::shared_ptr<std::atomic<bool>> gpu_lost;
+        const bool* keep_paused = nullptr;
         InFlight(nvk::Writer& writer, cudaStream_t stream, bool* sf,
-                 std::shared_ptr<std::atomic<bool>> gl)
-            : w(writer), s(stream), sync_fail(sf), gpu_lost(std::move(gl)) { w.pause(true); }
+                 std::shared_ptr<std::atomic<bool>> gl, const bool* kp)
+            : w(writer), s(stream), sync_fail(sf), gpu_lost(std::move(gl)), keep_paused(kp) { w.pause(true); }
         ~InFlight() noexcept {
             if (cudaStreamSynchronize(s) != cudaSuccess) {
                 if (sync_fail) *sync_fail = true;
                 if (gpu_lost) gpu_lost->store(true, std::memory_order_release);
                 w.mark_gpu_faulted();
             }
-            w.pause(false);
+            w.pause(keep_paused != nullptr && *keep_paused);
         }
-    } in_flight(t.writer, rs, stream_sync_failed, t.gpu_sync_lost);
+    } in_flight(t.writer, rs, stream_sync_failed, t.gpu_sync_lost, &engine->nvme_kv_tp2_decode_paused);
     std::string err;
     bool ok = t.reader.read(
         r, t0 + std::chrono::milliseconds(t.cfg.deadline_ms),

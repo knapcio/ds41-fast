@@ -230,6 +230,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     return DS41_ERR_INTERNAL;
                 }
             }
+            if (tp2_offload_active_locked(engine)) {
+                engine->tp2_decode_active = false;
+                engine->tp4_runtime.tp2_set_decode_active(false);
+                nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+            }
             if (engine->nvme_kv) nvme_kv_maintain_locked(engine);
             return DS41_OK;
         case WorkerPollStatus::CmdShutdown: {
@@ -1132,34 +1137,48 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     return worker_advance_prefill_slice_locked(engine, /*start=*/true);
                 }
                 ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
+                if (is_prefill) {
+                    nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+                }
                 std::string ferr;
-                const bool fwd_ok = is_paired_32k
-                    ? engine->tp4_runtime.forward_tokens_paired_32k(
-                          slot_ids.data(),
-                          token_ids.data(),
-                          positions.data(),
-                          wire_p32k.chunk0_tokens,
-                          wire_p32k.chunk1_tokens,
-                          has_sp ? sample_params.data() : nullptr,
-                          &fout,
-                          &ferr,
-                          prompt_total_len)
-                    : engine->tp4_runtime.forward_tokens(
-                          slot_ids.data(),
-                          token_ids.data(),
-                          positions.data(),
-                          M,
-                          has_sp ? sample_params.data() : nullptr,
-                          &fout,
-                          nullptr,
-                          nullptr,
-                          &ferr,
-                          prompt_total_len);
-                if (!fwd_ok) {
-                    std::fprintf(stderr, "[ds41_engine] worker rank=%u %s failed: %s\n",
-                                 engine->cfg.rank,
-                                 is_paired_32k ? "forward_tokens_paired_32k" : "forward_tokens",
-                                 ferr.c_str());
+                bool fwd_ok = false;
+                {
+                    Tp2DecodeActiveScopeGuard tp2_dec_guard(engine, !is_prefill);
+                    fwd_ok = is_paired_32k
+                        ? engine->tp4_runtime.forward_tokens_paired_32k(
+                              slot_ids.data(),
+                              token_ids.data(),
+                              positions.data(),
+                              wire_p32k.chunk0_tokens,
+                              wire_p32k.chunk1_tokens,
+                              has_sp ? sample_params.data() : nullptr,
+                              &fout,
+                              &ferr,
+                              prompt_total_len)
+                        : engine->tp4_runtime.forward_tokens(
+                              slot_ids.data(),
+                              token_ids.data(),
+                              positions.data(),
+                              M,
+                              has_sp ? sample_params.data() : nullptr,
+                              &fout,
+                              nullptr,
+                              nullptr,
+                              &ferr,
+                              prompt_total_len);
+                }
+                const bool tp2_vote_ok = tp2_post_step_fault_vote_locked(engine, fwd_ok);
+                if (!tp2_vote_ok || !fwd_ok) {
+                    if (!fwd_ok) {
+                        std::fprintf(stderr, "[ds41_engine] worker rank=%u %s failed: %s\n",
+                                     engine->cfg.rank,
+                                     is_paired_32k ? "forward_tokens_paired_32k" : "forward_tokens",
+                                     ferr.c_str());
+                    }
+                    if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started) {
+                        engine->engram_store.request_cancel_nonblocking();
+                        pf_guard.release_outer_owner();
+                    }
                     return DS41_ERR_INTERNAL;
                 }
                 vis_tx_guard.armed = false;

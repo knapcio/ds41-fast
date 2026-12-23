@@ -2,6 +2,7 @@
 #ifndef DS41_ENGINE_TU
 #error "src/engine/09_engine_state.cuh must only be included from src/ds41_engine.cu"
 #endif
+#include "ds41_tp2_dynamic_k.hpp"
 // ============================================================================
 // Engine State
 // ============================================================================
@@ -266,6 +267,13 @@ struct ds41_engine_t {
     ds41_prefix_stats_t prefix_stats{};
     // DS41_NVME_KV (default off): parked slots also kept in a private file on the local NVMe.
     std::unique_ptr<NvmeKvState> nvme_kv;
+    // TP=2 Stage A NVMe expert offload control-loop state (strictly inactive on world_size != 2).
+    ds41::tp2::DynamicKGovernor tp2_dynamic_k{};
+    bool     tp2_dynamic_k_active = false;
+    bool     tp2_decode_active = false;
+    bool     nvme_kv_tp2_decode_paused = false;
+    uint64_t tp2_step_seq = 0ULL;
+    uint64_t tp2_subpass_rr_cursor = 0ULL;
     // DS41_KV_VMM (default off): elastic CUDA VMM KV pool grow/shrink timing & terminal fault latch.
     bool startup_complete = false;
     bool kv_vmm_enabled = false;
