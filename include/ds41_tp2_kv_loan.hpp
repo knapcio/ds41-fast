@@ -155,9 +155,10 @@ struct KvLoanRankProposal {
     KvLoanState  current_state           = KvLoanState::KV_OWNED;
     KvLoanState  target_state            = KvLoanState::KV_OWNED;
     uint32_t     target_slots_per_layer  = 0u;
-    RevokeReason reason                  = RevokeReason::None;
-    bool         emergency_revoke        = false;
-    bool         can_commit_immediately  = false;
+    uint32_t     in_use_loaned_slots     = 0u; // Included in voted state so both ranks take identical branch
+    RevokeReason reason                  = RevokeReason::None; // Diagnostic only (NEVER hashed into proposal_digest!)
+    bool         emergency_revoke        = false;              // Diagnostic only (NEVER hashed into proposal_digest!)
+    bool         can_commit_immediately  = false;              // (in_use_loaned_slots == 0u) when revoking/reclaiming
     uint64_t     proposal_digest         = 0ULL;
 };
 
@@ -165,6 +166,8 @@ struct KvLoanLockstepVote {
     bool         agreed                  = false;
     KvLoanState  agreed_target_state     = KvLoanState::KV_OWNED;
     uint32_t     agreed_slots_per_layer  = 0u;
+    uint32_t     max_in_use_loaned_slots = 0u;
+    bool         all_ranks_drained       = false; // True iff BOTH ranks voted in_use_loaned_slots == 0
     RevokeReason reason                  = RevokeReason::None;
 };
 
@@ -232,17 +235,36 @@ public:
         return (h == 0ULL) ? 1ULL : h;
     }
 
+    // Cluster-wide deterministic input all-reduce helper (recommended before evaluate_step).
+    static KvLoanDemandInput reduce_cluster_demand(
+        const KvLoanDemandInput& rank0,
+        const KvLoanDemandInput& rank1
+    ) noexcept {
+        KvLoanDemandInput out{};
+        out.active_kv_tokens       = std::max(rank0.active_kv_tokens, rank1.active_kv_tokens);
+        out.pending_prefill_tokens = std::max(rank0.pending_prefill_tokens, rank1.pending_prefill_tokens);
+        out.has_mem_avail          = rank0.has_mem_avail && rank1.has_mem_avail;
+        out.observed_mem_avail_mib = out.has_mem_avail
+                                         ? std::min(rank0.observed_mem_avail_mib, rank1.observed_mem_avail_mib)
+                                         : 0ULL;
+        out.long_prefill_incoming  = rank0.long_prefill_incoming || rank1.long_prefill_incoming;
+        out.in_use_loaned_slots    = std::max(rank0.in_use_loaned_slots, rank1.in_use_loaned_slots);
+        return out;
+    }
+
     // Step 1 (Local Deterministic Proposal): evaluates memory floor, KV demand,
     // long-context prefill arrival, and hysteresis without mutating physical state yet.
     KvLoanRankProposal evaluate_step(const KvLoanDemandInput& in) const noexcept {
         KvLoanRankProposal p{};
-        p.current_state = state_;
-        p.target_state  = state_;
+        p.current_state          = state_;
+        p.target_state           = state_;
         p.target_slots_per_layer = loaned_slots_per_layer_;
+        p.in_use_loaned_slots    = in.in_use_loaned_slots;
 
         if (!initialized_ || !cfg_.enabled || state_ == KvLoanState::FAULTED) {
             p.target_state = (state_ == KvLoanState::FAULTED) ? KvLoanState::FAULTED : KvLoanState::KV_OWNED;
             p.target_slots_per_layer = 0u;
+            p.can_commit_immediately = (in.in_use_loaned_slots == 0u);
             p.proposal_digest = compute_proposal_digest_(p);
             return p;
         }
@@ -298,46 +320,61 @@ public:
         return p;
     }
 
-    // Step 2 (2-Rank Lockstep Agreement): both ranks MUST agree on target_state,
-    // target_slots_per_layer, and proposal_digest. Any disagreement fails closed
-    // (refuses loan grant or forces emergency reclaim to KV_OWNED).
+    // Step 2 (2-Rank Lockstep Agreement): both ranks MUST agree on current_state,
+    // target_state, target_slots_per_layer, drain readiness (`can_commit_immediately`),
+    // and proposal_digest (which intentionally excludes rank-local `reason` to prevent
+    // `EmergencyMemPressure` vs `PeerDisagreement` livelock in `RECLAIMING`!).
     static KvLoanLockstepVote evaluate_lockstep_vote(
         const KvLoanRankProposal& rank0,
         const KvLoanRankProposal& rank1,
         bool transport_ok
     ) noexcept {
         KvLoanLockstepVote v{};
+        v.max_in_use_loaned_slots = std::max(rank0.in_use_loaned_slots, rank1.in_use_loaned_slots);
+        v.all_ranks_drained = (rank0.in_use_loaned_slots == 0u && rank1.in_use_loaned_slots == 0u &&
+                               rank0.can_commit_immediately && rank1.can_commit_immediately);
         if (!transport_ok) {
             v.agreed = false;
             v.agreed_target_state = KvLoanState::RECLAIMING;
+            v.all_ranks_drained = false;
             v.reason = RevokeReason::PeerDisagreement;
             return v;
         }
+
+        const RevokeReason merged_reason = merge_revoke_reason_(rank0.reason, rank1.reason);
         if (rank0.current_state != rank1.current_state ||
             rank0.target_state != rank1.target_state ||
             rank0.target_slots_per_layer != rank1.target_slots_per_layer ||
+            rank0.can_commit_immediately != rank1.can_commit_immediately ||
             rank0.proposal_digest != rank1.proposal_digest) {
             v.agreed = false;
             v.agreed_target_state = (rank0.current_state == KvLoanState::IDLE_LOANED ||
-                                     rank1.current_state == KvLoanState::IDLE_LOANED)
+                                     rank1.current_state == KvLoanState::IDLE_LOANED ||
+                                     rank0.current_state == KvLoanState::RECLAIMING ||
+                                     rank1.current_state == KvLoanState::RECLAIMING)
                                         ? KvLoanState::RECLAIMING
                                         : KvLoanState::KV_OWNED;
             v.agreed_slots_per_layer = 0u;
-            v.reason = RevokeReason::PeerDisagreement;
+            v.all_ranks_drained = false;
+            v.reason = (merged_reason == RevokeReason::EmergencyMemPressure)
+                           ? RevokeReason::EmergencyMemPressure
+                           : RevokeReason::PeerDisagreement;
             return v;
         }
         v.agreed = true;
         v.agreed_target_state = rank0.target_state;
         v.agreed_slots_per_layer = rank0.target_slots_per_layer;
-        v.reason = rank0.reason;
+        v.reason = merged_reason;
         return v;
     }
 
     // Step 3 (Atomic Commit): transitions state deterministically after physical
     // VMM map/unmap & stream sync complete (`hw_sync_ok` must be true).
+    // Strictly branches on the VOTED `vote.all_ranks_drained` flag (NEVER on
+    // unvoted local `in_use_loaned_slots`) so Rank 0 and Rank 1 can NEVER diverge!
     bool commit_transition(
         const KvLoanLockstepVote& vote,
-        uint32_t in_use_loaned_slots,
+        uint32_t /*local_in_use_loaned_slots*/,
         bool hw_sync_ok
     ) noexcept {
         if (!initialized_ || state_ == KvLoanState::FAULTED) return false;
@@ -348,10 +385,15 @@ public:
         }
 
         if (!vote.agreed) {
-            // Fail closed on rank disagreement: if currently loaned, initiate reclaim immediately.
+            // Fail closed on rank disagreement: if currently loaned, BOTH ranks enter RECLAIMING.
+            // On subsequent steps, once both ranks drain (`in_use_loaned_slots == 0`), both compute
+            // the identical reason-independent proposal_digest and transition RECLAIMING -> KV_OWNED!
             if (state_ == KvLoanState::IDLE_LOANED) {
                 state_ = KvLoanState::RECLAIMING;
-                last_revoke_reason_ = RevokeReason::PeerDisagreement;
+                last_revoke_reason_ = vote.reason;
+                if (vote.reason == RevokeReason::EmergencyMemPressure) {
+                    ++emergency_revokes_;
+                }
             }
             return false;
         }
@@ -376,7 +418,7 @@ public:
                 if (vote.reason == RevokeReason::EmergencyMemPressure) {
                     ++emergency_revokes_;
                 }
-                if (in_use_loaned_slots == 0u) {
+                if (vote.all_ranks_drained && vote.max_in_use_loaned_slots == 0u) {
                     restore_base_caps_();
                     state_ = KvLoanState::KV_OWNED;
                     cooldown_remaining_ = cfg_.reloan_cooldown_steps;
@@ -389,8 +431,8 @@ public:
         }
 
         if (state_ == KvLoanState::RECLAIMING) {
-            if (in_use_loaned_slots == 0u &&
-                (target == KvLoanState::KV_OWNED || target == KvLoanState::RECLAIMING)) {
+            if (vote.all_ranks_drained && vote.max_in_use_loaned_slots == 0u &&
+                target == KvLoanState::KV_OWNED) {
                 restore_base_caps_();
                 state_ = KvLoanState::KV_OWNED;
                 cooldown_remaining_ = cfg_.reloan_cooldown_steps;
@@ -403,13 +445,30 @@ public:
     }
 
 private:
+    static uint32_t revoke_reason_priority_(RevokeReason r) noexcept {
+        switch (r) {
+            case RevokeReason::ReclaimHwFailure:     return 5u;
+            case RevokeReason::EmergencyMemPressure: return 4u;
+            case RevokeReason::LongContextPrefill:   return 3u;
+            case RevokeReason::KvGrowthThreshold:    return 2u;
+            case RevokeReason::PeerDisagreement:     return 1u;
+            case RevokeReason::None:                 return 0u;
+        }
+        return 0u;
+    }
+
+    static RevokeReason merge_revoke_reason_(RevokeReason a, RevokeReason b) noexcept {
+        return (revoke_reason_priority_(a) >= revoke_reason_priority_(b)) ? a : b;
+    }
+
+    // Hashes ONLY agreed transition target state/slots & drain readiness.
+    // Deliberately excludes local `reason` & `emergency_revoke` to prevent RECLAIMING livelock!
     static uint64_t compute_proposal_digest_(const KvLoanRankProposal& p) noexcept {
         uint64_t h = 14695981039346656037ULL;
         h = fold_fnv1a(h, static_cast<uint64_t>(p.current_state));
         h = fold_fnv1a(h, static_cast<uint64_t>(p.target_state));
         h = fold_fnv1a(h, static_cast<uint64_t>(p.target_slots_per_layer));
-        h = fold_fnv1a(h, static_cast<uint64_t>(p.reason));
-        h = fold_fnv1a(h, p.emergency_revoke ? 1ULL : 0ULL);
+        h = fold_fnv1a(h, p.can_commit_immediately ? 1ULL : 0ULL);
         return (h == 0ULL) ? 1ULL : h;
     }
 

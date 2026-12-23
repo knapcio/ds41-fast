@@ -5,6 +5,8 @@
 //   - include/ds41_tp2_kv_loan.hpp
 //   - include/ds41_vmm_loader.hpp & src/pack_vmm_loader.cpp
 
+#include "ds41_tp2_expert_cache.hpp"
+#include "ds41_tp2_experts_format.hpp"
 #include "ds41_tp2_kv_loan.hpp"
 #include "ds41_tp2_memory_budget.hpp"
 #include "ds41_tp2_prefill_plan.hpp"
@@ -38,7 +40,7 @@ static int g_checks = 0;
         }                                                                                       \
     } while (0)
 
-// Independent reference SHA-256 for building valid synthetic .ds41 & DS41ORD1 files in tests.
+// Independent reference SHA-256 for building valid synthetic .ds41 & DS41EXPB files in tests.
 struct RefSha256 {
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -167,26 +169,29 @@ void test_memory_budget_and_reclamation() {
     REQ_CHECK(resolve_z2b_mxfp8_for_world(2, "1"));
     REQ_CHECK(!resolve_z2b_mxfp8_for_world(4, "0"));
 
-    // V0 Naive: 255/384
+    // V0 Naive (9.000 MiB canonical stride): 243/384
     const auto p_v0 = Tp2ReclamationPolicy::v0_naive();
+    REQ_CHECK(p_v0.expert_slot_bytes == kTp2ExpertStreamSlotBytes);
     const auto b_v0 = compute_tp2_memory_budget(p_v0);
     REQ_CHECK(b_v0.viable);
-    REQ_CHECK(b_v0.max_resident_per_layer == 255u);
+    REQ_CHECK(b_v0.max_resident_per_layer == 243u);
     REQ_CHECK(b_v0.z2b_duplicate_bytes > 0ULL);
 
-    // V1 Pack-Sharded: 275/384
+    // V1 Pack-Sharded (9.000 MiB stride): 262/384
     const auto p_v1 = Tp2ReclamationPolicy::v1_pack_sharded();
     const auto b_v1 = compute_tp2_memory_budget(p_v1);
     REQ_CHECK(b_v1.viable);
-    REQ_CHECK(b_v1.max_resident_per_layer >= 274u && b_v1.max_resident_per_layer <= 276u);
+    REQ_CHECK(b_v1.max_resident_per_layer >= 261u && b_v1.max_resident_per_layer <= 263u);
 
-    // V2 Recommended: Vision ON (TP=2), ctx=320K, slots=16, Engram=768 MiB, Direct-MR=153 MiB, Z2B=0
-    // Reclaims ~8.5 GiB -> 278..282 / 384 resident
+    // V2 Recommended: Vision Replicated (honest until TP=2 ViT exists), 9.000 MiB stride,
+    // ctx=320K, slots=16, Engram=768 MiB, Direct-MR=153 MiB, staging=576 MiB, Z2B=0 -> 265/384 safe cap!
     const auto p_v2 = Tp2ReclamationPolicy::v2_recommended();
     REQ_CHECK(!p_v2.z2b_mxfp8);
     REQ_CHECK(p_v2.shard_wo_b && p_v2.shard_embed && p_v2.shard_decoder_wq_wo);
     REQ_CHECK(p_v2.shard_dspark_attn && p_v2.shard_engram_wkv);
-    REQ_CHECK(p_v2.vision_mode == VisionMode::ShardedTp2);
+    REQ_CHECK(p_v2.vision_mode == VisionMode::Replicated);
+    REQ_CHECK(p_v2.expert_slot_bytes == kTp2ExpertStreamSlotBytes);
+    REQ_CHECK(p_v2.nvme_staging_mib == 576ULL);
     REQ_CHECK(p_v2.max_model_len >= 327680u);
     REQ_CHECK(p_v2.max_slots == 16u);
     REQ_CHECK(p_v2.engram_cache_mib >= 512ULL && p_v2.engram_cache_mib <= 768ULL);
@@ -195,41 +200,49 @@ void test_memory_budget_and_reclamation() {
     const auto b_v2 = compute_tp2_memory_budget(p_v2);
     REQ_CHECK(b_v2.viable);
     REQ_CHECK(b_v2.z2b_duplicate_bytes == 0ULL);
-    REQ_CHECK(b_v2.reclaimed_vs_v0_gib() >= 8.4 && b_v2.reclaimed_vs_v0_gib() <= 8.7);
-    REQ_CHECK(b_v2.max_resident_per_layer >= 278u && b_v2.max_resident_per_layer <= 282u);
+    REQ_CHECK(b_v2.reclaimed_vs_v0_gib() >= 7.8 && b_v2.reclaimed_vs_v0_gib() <= 8.2);
+    REQ_CHECK(b_v2.max_resident_per_layer >= 265u && b_v2.max_resident_per_layer <= 272u);
 
-    // V3 Max-RAM: 288/384
+    // V3 Max-RAM (ExternalOnDemand Vision, 9.000 MiB stride): 274/384
     const auto p_v3 = Tp2ReclamationPolicy::v3_max_ram();
     const auto b_v3 = compute_tp2_memory_budget(p_v3);
     REQ_CHECK(b_v3.viable);
-    REQ_CHECK(b_v3.max_resident_per_layer >= 288u && b_v3.max_resident_per_layer <= 290u);
+    REQ_CHECK(b_v3.max_resident_per_layer >= 273u && b_v3.max_resident_per_layer <= 276u);
 
-    // V3 + Idle-KV Loan: 292..304/384
+    // V3 + Idle-KV Loan (1.5..2.0 GiB, never breaching 3072 MiB hard floor!): 278..288/384
     const auto p_v3_loan = Tp2ReclamationPolicy::v3_with_loan(1536ULL, false);
     const auto b_v3_loan = compute_tp2_memory_budget(p_v3_loan);
     REQ_CHECK(b_v3_loan.viable);
-    REQ_CHECK(b_v3_loan.max_resident_per_layer >= 292u && b_v3_loan.max_resident_per_layer <= 298u);
+    REQ_CHECK(b_v3_loan.effective_floor_bytes == bytes_from_mib(3584ULL));
+    REQ_CHECK(b_v3_loan.max_resident_per_layer >= 278u && b_v3_loan.max_resident_per_layer <= 284u);
 
     const auto p_v3_clean = Tp2ReclamationPolicy::v3_with_loan(2048ULL, true);
     const auto b_v3_clean = compute_tp2_memory_budget(p_v3_clean);
     REQ_CHECK(b_v3_clean.viable);
-    REQ_CHECK(b_v3_clean.max_resident_per_layer >= 296u && b_v3_clean.max_resident_per_layer <= 304u);
+    REQ_CHECK(b_v3_clean.effective_floor_bytes == bytes_from_mib(kTp2AbsMinFreeRamMiB));
+    REQ_CHECK(b_v3_clean.max_resident_per_layer >= 280u && b_v3_clean.max_resident_per_layer <= 288u);
 
-    // Fail-closed pressure floor & validation checks
+    // Oversized loan_mib MUST clamp so effective_floor_bytes never drops below 3072 MiB!
+    const auto p_v3_overloan = Tp2ReclamationPolicy::v3_with_loan(4096ULL, true);
+    const auto b_v3_overloan = compute_tp2_memory_budget(p_v3_overloan);
+    REQ_CHECK(b_v3_overloan.effective_floor_bytes == bytes_from_mib(kTp2AbsMinFreeRamMiB));
+    REQ_CHECK(b_v3_overloan.max_resident_per_layer == b_v3_clean.max_resident_per_layer);
+
+    // Fail-closed pressure floor & validation checks (canonical 9.000 MiB default!)
     const auto rej_unknown = approve_tp2_moe_budget(b_v2, 100000ULL, false);
     REQ_CHECK(!rej_unknown.approved);
     REQ_CHECK(rej_unknown.approved_total_slots == 0u);
 
-    const auto rej_below_3g = approve_tp2_moe_budget(b_v2, 3071ULL, true, kTp2ExpertCompactSlotBytes, 3072ULL);
+    const auto rej_below_3g = approve_tp2_moe_budget(b_v2, 3071ULL, true, kTp2ExpertStreamSlotBytes, 3072ULL);
     REQ_CHECK(!rej_below_3g.approved);
 
     // Even if caller passes min_floor_mib=1024, 3072 MiB absolute floor is enforced fail-closed!
-    const auto rej_abs_floor = approve_tp2_moe_budget(b_v2, 3000ULL, true, kTp2ExpertCompactSlotBytes, 1024ULL);
+    const auto rej_abs_floor = approve_tp2_moe_budget(b_v2, 3000ULL, true, kTp2ExpertStreamSlotBytes, 1024ULL);
     REQ_CHECK(!rej_abs_floor.approved);
     REQ_CHECK(rej_abs_floor.effective_floor_mib == 3072ULL);
 
-    // Below minimum slots for M<=32 (40 * 192 = 7680 slots -> ~65,760 MiB)
-    const auto rej_too_small = approve_tp2_moe_budget(b_v2, 50000ULL, true, kTp2ExpertCompactSlotBytes, 3072ULL);
+    // Below minimum slots for M<=32 (40 * 192 = 7680 slots -> 69,120 MiB at 9.000 MiB/slot)
+    const auto rej_too_small = approve_tp2_moe_budget(b_v2, 50000ULL, true, kTp2ExpertStreamSlotBytes, 3072ULL);
     REQ_CHECK(!rej_too_small.approved);
 
     // Bad ctx (< 320K) or bad slots (< 16) rejected fail-closed
@@ -246,17 +259,39 @@ void test_memory_budget_and_reclamation() {
     REQ_CHECK(!approve_tp2_moe_budget(b_bad_slots, 110000ULL, true).approved);
 
     // Tight MemAvailable (e.g. 90,000 MiB) trims approved slots to stay >= floor_mib
-    const auto ok_tight = approve_tp2_moe_budget(b_v2, 90000ULL, true, kTp2ExpertCompactSlotBytes, 4096ULL);
+    const auto ok_tight = approve_tp2_moe_budget(b_v2, 90000ULL, true, kTp2ExpertStreamSlotBytes, 4096ULL);
     REQ_CHECK(ok_tight.approved);
     REQ_CHECK(ok_tight.post_alloc_free_mib >= 4096ULL);
     REQ_CHECK(ok_tight.approved_total_slots >= 40u * kTp2MinLayerCap);
     REQ_CHECK(ok_tight.approved_total_slots < b_v2.max_total_resident_slots);
 
     // Ample MemAvailable approves full V2 slots
-    const auto ok_full = approve_tp2_moe_budget(b_v2, 110000ULL, true, kTp2ExpertCompactSlotBytes, 4096ULL);
+    const auto ok_full = approve_tp2_moe_budget(b_v2, 110000ULL, true, kTp2ExpertStreamSlotBytes, 4096ULL);
     REQ_CHECK(ok_full.approved);
     REQ_CHECK(ok_full.approved_total_slots == b_v2.max_total_resident_slots);
     REQ_CHECK(ok_full.post_alloc_free_mib >= 4096ULL);
+
+    // Unified cap[0..39] reconciliation check: ds41_tp2_memory_budget == ds41_tp2_expert_cache!
+    for (uint32_t avg : {243u, 265u, 274u, 280u, 288u}) {
+        std::array<uint32_t, kTp2NumLayers> budget_caps{};
+        REQ_CHECK(compute_nonuniform_layer_caps(avg * kTp2NumLayers, default_1214_entropy_weights(), budget_caps));
+
+        std::array<uint32_t, ds41::tp2::kNumLayers> cache_caps{};
+        uint32_t mn = 0u, mx = 0u;
+        ds41::tp2::compute_layer_caps(avg, true, cache_caps, mn, mx);
+        for (int l = 0; l < kTp2NumLayers; ++l) {
+            REQ_CHECK(cache_caps[static_cast<size_t>(l)] == budget_caps[static_cast<size_t>(l)]);
+        }
+
+        ds41::tp2::Tp2ExpertCacheConfig ccfg{};
+        ccfg.avg_cap = avg;
+        ccfg.nonuniform_caps = true;
+        ds41::tp2::Tp2ExpertCacheDir dir;
+        REQ_CHECK(dir.init(ccfg));
+        for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
+            REQ_CHECK(dir.layer_cap(l) == budget_caps[l]);
+        }
+    }
 }
 
 // ============================================================================
@@ -618,13 +653,104 @@ void test_kv_loan_state_machine() {
     REQ_CHECK(!r0.commit_transition(v_bad, 0u, true));
     REQ_CHECK(r0.state() == KvLoanState::RECLAIMING);
 
+    // 8. Asymmetric memory pressure + asymmetric in_use_loaned_slots convergence (no livelock)
+    //    MUST converge to KV_OWNED in lockstep without divergence or RECLAIMING livelock!
+    {
+        Tp2ElasticKvLoanStateMachine a0, a1;
+        REQ_CHECK(a0.init(cfg, base_caps));
+        REQ_CHECK(a1.init(cfg, base_caps));
+
+        // Grant loan on both ranks
+        auto q0 = a0.evaluate_step(short_ok);
+        auto q1 = a1.evaluate_step(short_ok);
+        auto qv = Tp2ElasticKvLoanStateMachine::evaluate_lockstep_vote(q0, q1, true);
+        REQ_CHECK(qv.agreed && qv.agreed_target_state == KvLoanState::IDLE_LOANED);
+        REQ_CHECK(a0.commit_transition(qv, 0u, true));
+        REQ_CHECK(a1.commit_transition(qv, 0u, true));
+        REQ_CHECK(a0.state() == KvLoanState::IDLE_LOANED && a1.state() == KvLoanState::IDLE_LOANED);
+
+        // Scenario A: Rank 0 hits EmergencyMemPressure (in_use=0), Rank 1 sees healthy RAM (in_use=1)
+        KvLoanDemandInput r0_press = short_ok;
+        r0_press.observed_mem_avail_mib = 4500ULL;
+        r0_press.in_use_loaned_slots = 0u;
+        KvLoanDemandInput r1_calm = short_ok;
+        r1_calm.in_use_loaned_slots = 1u;
+
+        q0 = a0.evaluate_step(r0_press);
+        q1 = a1.evaluate_step(r1_calm);
+        qv = Tp2ElasticKvLoanStateMachine::evaluate_lockstep_vote(q0, q1, true);
+        REQ_CHECK(!qv.agreed);
+        REQ_CHECK(qv.agreed_target_state == KvLoanState::RECLAIMING);
+        REQ_CHECK(!a0.commit_transition(qv, 0u, true));
+        REQ_CHECK(!a1.commit_transition(qv, 1u, true));
+        // BOTH ranks enter RECLAIMING (zero divergence!)
+        REQ_CHECK(a0.state() == KvLoanState::RECLAIMING && a1.state() == KvLoanState::RECLAIMING);
+        REQ_CHECK(a0.state_digest_u64() == a1.state_digest_u64());
+
+        // Next step: Rank 0 already drained (in_use=0), Rank 1 STILL has in_use=1 -> BOTH stay RECLAIMING!
+        q0 = a0.evaluate_step(r0_press);
+        q1 = a1.evaluate_step(r1_calm);
+        qv = Tp2ElasticKvLoanStateMachine::evaluate_lockstep_vote(q0, q1, true);
+        REQ_CHECK(!qv.all_ranks_drained);
+        (void)a0.commit_transition(qv, 0u, true);
+        (void)a1.commit_transition(qv, 1u, true);
+        REQ_CHECK(a0.state() == KvLoanState::RECLAIMING && a1.state() == KvLoanState::RECLAIMING);
+
+        // Next step: Rank 1 finishes draining (in_use=0 on both) -> MUST converge to KV_OWNED (NO livelock!)
+        r1_calm.in_use_loaned_slots = 0u;
+        q0 = a0.evaluate_step(r0_press);
+        q1 = a1.evaluate_step(r1_calm);
+        REQ_CHECK(q0.proposal_digest == q1.proposal_digest);
+        qv = Tp2ElasticKvLoanStateMachine::evaluate_lockstep_vote(q0, q1, true);
+        REQ_CHECK(qv.agreed && qv.agreed_target_state == KvLoanState::KV_OWNED && qv.all_ranks_drained);
+        REQ_CHECK(a0.commit_transition(qv, 0u, true));
+        REQ_CHECK(a1.commit_transition(qv, 0u, true));
+        REQ_CHECK(a0.state() == KvLoanState::KV_OWNED && a1.state() == KvLoanState::KV_OWNED);
+        REQ_CHECK(a0.state_digest_u64() == a1.state_digest_u64());
+
+        // Scenario B: Both ranks propose revoke from IDLE_LOANED, but Rank 0 has in_use=0 & Rank 1 has in_use=1!
+        for (int s = 0; s < 3; ++s) {
+            q0 = a0.evaluate_step(short_ok); q1 = a1.evaluate_step(short_ok);
+            qv = Tp2ElasticKvLoanStateMachine::evaluate_lockstep_vote(q0, q1, true);
+            REQ_CHECK(a0.commit_transition(qv, 0u, true) && a1.commit_transition(qv, 0u, true));
+        }
+        q0 = a0.evaluate_step(short_ok); q1 = a1.evaluate_step(short_ok);
+        qv = Tp2ElasticKvLoanStateMachine::evaluate_lockstep_vote(q0, q1, true);
+        REQ_CHECK(a0.commit_transition(qv, 0u, true) && a1.commit_transition(qv, 0u, true));
+        REQ_CHECK(a0.state() == KvLoanState::IDLE_LOANED && a1.state() == KvLoanState::IDLE_LOANED);
+
+        KvLoanDemandInput rev_r0 = short_ok;
+        rev_r0.long_prefill_incoming = true;
+        rev_r0.in_use_loaned_slots = 0u;
+        KvLoanDemandInput rev_r1 = short_ok;
+        rev_r1.observed_mem_avail_mib = 4500ULL;
+        rev_r1.in_use_loaned_slots = 2u;
+
+        q0 = a0.evaluate_step(rev_r0);
+        q1 = a1.evaluate_step(rev_r1);
+        qv = Tp2ElasticKvLoanStateMachine::evaluate_lockstep_vote(q0, q1, true);
+        REQ_CHECK(!qv.all_ranks_drained && qv.max_in_use_loaned_slots == 2u);
+        (void)a0.commit_transition(qv, 0u, true);
+        (void)a1.commit_transition(qv, 2u, true);
+        // CRITICAL: Rank 0 MUST NOT jump to KV_OWNED while Rank 1 is in RECLAIMING!
+        REQ_CHECK(a0.state() == KvLoanState::RECLAIMING && a1.state() == KvLoanState::RECLAIMING);
+        REQ_CHECK(a0.state_digest_u64() == a1.state_digest_u64());
+
+        // Cluster demand reduction helper check
+        const KvLoanDemandInput reduced = Tp2ElasticKvLoanStateMachine::reduce_cluster_demand(rev_r0, rev_r1);
+        REQ_CHECK(reduced.observed_mem_avail_mib == 4500ULL);
+        REQ_CHECK(reduced.long_prefill_incoming);
+        REQ_CHECK(reduced.in_use_loaned_slots == 2u);
+        REQ_CHECK(reduced.has_mem_avail);
+    }
+
     // Hardware sync failure transitions to FAULTED fail-closed
     REQ_CHECK(!r1.commit_transition(v, 0u, false));
     REQ_CHECK(r1.state() == KvLoanState::FAULTED);
 }
 
 // ============================================================================
-// 5. PackVmmLoader Split-Section Skip, Boot SHA-256 & DS41ORD1 Tests
+// 5. PackVmmLoader Split-Section Skip, Boot SHA-256 & DS41EXPB Tests
 // ============================================================================
 struct SyntheticTensorSpec {
     std::string name;
@@ -693,62 +819,31 @@ std::vector<uint8_t> build_synthetic_ds41_pack(
     return buf;
 }
 
-std::vector<uint8_t> build_synthetic_experts_bin(
+bool build_synthetic_expb_file(
+    const std::string& path,
     uint32_t num_layers,
     uint32_t num_experts,
-    uint64_t stride_bytes,
+    uint32_t hidden_size,
+    uint32_t inter_rank,
     const uint8_t checkpoint_sha[32],
-    bool corrupt_table_sha = false,
-    bool duplicate_perm = false
+    bool mod8_align = true
 ) {
-    using namespace ds41::pack;
-    const uint32_t hot_cnt = (num_experts > 1u) ? (num_experts - 1u) : num_experts;
-    std::vector<uint32_t> hot(num_layers, hot_cnt);
-    std::vector<uint16_t> disk_slot(static_cast<size_t>(num_layers) * num_experts);
-    std::vector<uint16_t> eid_of_slot(static_cast<size_t>(num_layers) * num_experts);
-    for (uint32_t l = 0; l < num_layers; ++l) {
-        for (uint32_t slot = 0; slot < num_experts; ++slot) {
-            const uint16_t eid = static_cast<uint16_t>((slot + l + 1u) % num_experts);
-            eid_of_slot[static_cast<size_t>(l) * num_experts + slot] = eid;
-            disk_slot[static_cast<size_t>(l) * num_experts + eid] = static_cast<uint16_t>(slot);
+    std::vector<std::vector<uint16_t>> order(num_layers);
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        order[l].resize(num_experts);
+        for (uint32_t slot = 0u; slot < num_experts; ++slot) {
+            order[l][slot] = static_cast<uint16_t>((slot + l + 1u) % num_experts);
         }
     }
-    if (duplicate_perm && num_experts >= 2u) {
-        eid_of_slot[1] = eid_of_slot[0];
-    }
-
-    const uint64_t hot_b  = hot.size() * sizeof(uint32_t);
-    const uint64_t map_b  = disk_slot.size() * sizeof(uint16_t);
-    const uint64_t tbl_b  = hot_b + 2ULL * map_b;
-    const uint64_t tbl_off  = sizeof(ExpertsOrdHeader);
-    const uint64_t data_off = align_up(tbl_off + tbl_b, kPackAlign);
-    const uint64_t pay_b    = static_cast<uint64_t>(num_layers) * num_experts * stride_bytes;
-    const uint64_t total_b  = align_up(data_off + pay_b, kPackAlign);
-
-    std::vector<uint8_t> table_blob(static_cast<size_t>(tbl_b), 0u);
-    std::memcpy(table_blob.data(), hot.data(), static_cast<size_t>(hot_b));
-    std::memcpy(table_blob.data() + hot_b, disk_slot.data(), static_cast<size_t>(map_b));
-    std::memcpy(table_blob.data() + hot_b + map_b, eid_of_slot.data(), static_cast<size_t>(map_b));
-
-    ExpertsOrdHeader hdr{};
-    std::memcpy(hdr.magic, kExpertsOrdMagic, 8);
-    hdr.version = kExpertsOrdVersion;
-    hdr.world_size = 2u;
-    hdr.rank = 0u;
-    hdr.num_moe_layers = num_layers;
-    hdr.num_experts = num_experts;
-    hdr.expert_stride_bytes = stride_bytes;
-    hdr.table_offset = tbl_off;
-    hdr.data_offset = data_off;
-    hdr.total_file_bytes = total_b;
-    std::memcpy(hdr.checkpoint_sha256, checkpoint_sha, 32);
-    compute_sha256(table_blob.data(), table_blob.size(), hdr.table_sha256);
-    if (corrupt_table_sha) hdr.table_sha256[0] ^= 0xFFu;
-
-    std::vector<uint8_t> file_bytes(static_cast<size_t>(total_b), 0u);
-    std::memcpy(file_bytes.data(), &hdr, sizeof(hdr));
-    std::memcpy(file_bytes.data() + tbl_off, table_blob.data(), table_blob.size());
-    return file_bytes;
+    return ds41::tp2::write_expb_file_atomic(
+        path, /*rank=*/0u, /*world_size=*/2u, num_layers, num_experts, hidden_size, inter_rank,
+        checkpoint_sha, order,
+        [](uint32_t l, uint32_t eid, uint8_t* dst, size_t len) {
+            for (size_t i = 0u; i < len; ++i) {
+                dst[i] = static_cast<uint8_t>((l * 53u + eid * 19u + i * 7u) & 0xFFu);
+            }
+        },
+        mod8_align);
 }
 
 void test_pack_vmm_loader_tp2_and_experts_bin() {
@@ -900,59 +995,283 @@ void test_pack_vmm_loader_tp2_and_experts_bin() {
         REQ_CHECK(!tp2_ldr.load_file(pack_path, tp2_opts));
     }
 
-    // 5. DS41ORD1 experts.bin header/offset table validation (9.000 MiB aligned)
+    // 5. Canonical DS41EXPB v1 validation, security DoS/overflow/symlink guards & Python packer E2E!
     {
-        auto exp_bytes = build_synthetic_experts_bin(2u, 3u, kTp2ExpertSlotBytes, ckpt_sha);
-        REQ_CHECK(write_all_file(exp_path, exp_bytes.data(), exp_bytes.size()));
+        using namespace ds41::tp2;
+        // 5a. Synthetic DS41EXPB v1 (mod-8 aligned 1 MiB stride, H=64, I=32) + full boot SHA-256!
+        REQ_CHECK(build_synthetic_expb_file(exp_path, 2u, 3u, 64u, 32u, ckpt_sha, true));
 
         ExpertsBinMeta meta{};
-        REQ_CHECK(tp2_ldr.validate_experts_bin(exp_path, meta, true));
-        REQ_CHECK(meta.hdr.num_moe_layers == 2u && meta.hdr.num_experts == 3u);
-        REQ_CHECK(meta.hdr.expert_stride_bytes == kTp2ExpertSlotBytes);
-        REQ_CHECK(meta.hot_count[0] == 2u);
-        REQ_CHECK(meta.layer_cold_tail_bytes(0) == kTp2ExpertSlotBytes);
-        for (uint32_t l = 0; l < 2u; ++l) {
-            for (uint32_t e = 0; e < 3u; ++e) {
+        std::string err;
+        REQ_CHECK(tp2_ldr.validate_experts_bin(exp_path, meta, /*require_tp2_9mib_geometry=*/false,
+                                               /*verify_boot_sha256=*/true, &err));
+        REQ_CHECK(meta.valid());
+        REQ_CHECK(meta.hdr().num_layers == 2u && meta.hdr().experts_per_layer == 3u);
+        REQ_CHECK(meta.hdr().blob_stride_bytes == kExpbMod8BlockBytes);
+        REQ_CHECK(meta.layer_cold_tail_bytes(0u, 2u) == kExpbMod8BlockBytes);
+        for (uint32_t l = 0u; l < 2u; ++l) {
+            for (uint32_t e = 0u; e < 3u; ++e) {
                 const uint16_t slot = meta.disk_slot(l, static_cast<uint16_t>(e));
                 REQ_CHECK(meta.expert_id(l, slot) == e);
+                REQ_CHECK(meta.index.disk_slot_of[l][e] == slot);
+                REQ_CHECK(meta.index.eid_of_disk_slot[l][slot] == e);
                 const uint64_t expected_off =
-                    meta.hdr.data_offset + (static_cast<uint64_t>(l) * 3u + slot) * kTp2ExpertSlotBytes;
+                    meta.hdr().data_offset + (static_cast<uint64_t>(l) * 3u + slot) * kExpbMod8BlockBytes;
                 REQ_CHECK(meta.expert_file_offset(l, static_cast<uint16_t>(e)) == expected_off);
+                REQ_CHECK(meta.index.byte_offset_of[l][e] == expected_off);
             }
         }
 
+        // Reject require_tp2_9mib_geometry=true on H=64, I=32 synthetic file
+        ExpertsBinMeta bad_meta{};
+        REQ_CHECK(!tp2_ldr.validate_experts_bin(exp_path, bad_meta, /*require_tp2_9mib_geometry=*/true));
+
         // Reject checkpoint SHA-256 mismatch
         uint8_t wrong_sha[32]{};
-        ExpertsBinMeta bad_meta{};
-        REQ_CHECK(!PackVmmLoader::load_and_validate_experts_bin_meta(exp_path, wrong_sha, bad_meta, true, false));
+        REQ_CHECK(!PackVmmLoader::load_and_validate_experts_bin_meta(exp_path, wrong_sha, bad_meta, false, false));
 
-        // Reject truncated file
-        auto trunc_bytes = exp_bytes;
-        trunc_bytes.resize(trunc_bytes.size() - 4096u);
-        REQ_CHECK(write_all_file(exp_path, trunc_bytes.data(), trunc_bytes.size()));
-        REQ_CHECK(!tp2_ldr.validate_experts_bin(exp_path, bad_meta, true));
+        // Reject symlink (O_NOFOLLOW hardening)
+        {
+            const std::string sym_path = exp_path + ".symlink";
+            TempPathGuard g_sym{sym_path};
+            (void)::unlink(sym_path.c_str());
+            REQ_CHECK(::symlink(exp_path.c_str(), sym_path.c_str()) == 0);
+            REQ_CHECK(!tp2_ldr.validate_experts_bin(sym_path, bad_meta, false));
+            REQ_CHECK(!PackVmmLoader::load_and_validate_experts_bin_meta(sym_path, ckpt_sha, bad_meta, false, false));
+        }
 
-        // Reject non-9.000 MiB stride when require_9mib_align = true
-        auto unaligned_stride = build_synthetic_experts_bin(1u, 2u, kPackAlign, ckpt_sha);
-        REQ_CHECK(write_all_file(exp_path, unaligned_stride.data(), unaligned_stride.size()));
-        REQ_CHECK(!tp2_ldr.validate_experts_bin(exp_path, bad_meta, true));
-        REQ_CHECK(tp2_ldr.validate_experts_bin(exp_path, bad_meta, false));
+        // Reject non-zero tail pad byte (must fail boot SHA-256 + tail-pad zero verification!)
+        {
+            const std::string bad_pad_path = exp_path + ".badpad";
+            TempPathGuard g_bp{bad_pad_path};
+            REQ_CHECK(build_synthetic_expb_file(bad_pad_path, 1u, 2u, 64u, 32u, ckpt_sha, true));
+            Ds41ExpbIndex idx;
+            REQ_CHECK(load_expb_index(bad_pad_path, idx));
+            const uint64_t pad_off = idx.entries[0].byte_offset + idx.entries[0].payload_bytes + 7ULL;
+            const int fd = ::open(bad_pad_path.c_str(), O_RDWR);
+            REQ_CHECK(fd >= 0);
+            const uint8_t nonzero = 0x42u;
+            REQ_CHECK(::pwrite(fd, &nonzero, 1u, static_cast<off_t>(pad_off)) == 1);
+            ::close(fd);
+            REQ_CHECK(!verify_expb_boot_sha256(bad_pad_path, idx, nullptr, &err, false));
+            REQ_CHECK(err.find("tail pad") != std::string::npos);
+        }
 
-        // Reject bad magic
-        auto bad_magic = exp_bytes;
-        bad_magic[0] = 'X';
-        REQ_CHECK(write_all_file(exp_path, bad_magic.data(), bad_magic.size()));
-        REQ_CHECK(!tp2_ldr.validate_experts_bin(exp_path, bad_meta, true));
+        // Reject 100 GiB sparse-file `data_offset` OOM DoS BEFORE allocating!
+        {
+            const std::string dos_path = exp_path + ".dos";
+            TempPathGuard g_dos{dos_path};
+            Ds41ExpbHeader evil{};
+            std::memcpy(evil.magic, kExpbMagic, 8u);
+            evil.version           = kExpbVersion;
+            evil.rank              = 0u;
+            evil.world_size        = 2u;
+            evil.num_layers        = 1u;
+            evil.experts_per_layer = 2u;
+            evil.hidden_size       = 64u;
+            evil.inter_rank        = 32u;
+            evil.off_w1_weight     = 0ULL;
+            evil.off_w3_weight     = 1024ULL;
+            evil.off_w2_weight     = 2048ULL;
+            evil.off_w1_scale      = 3072ULL;
+            evil.off_w3_scale      = 3136ULL;
+            evil.off_w2_scale      = 3200ULL;
+            evil.payload_bytes     = 3264ULL;
+            evil.blob_stride_bytes = kExpbMod8BlockBytes;
+            evil.table_offset      = kExpbHeaderBytes;
+            evil.data_offset       = 100ULL << 30; // 100 GiB DoS data_offset!
+            evil.total_file_bytes  = evil.data_offset + 2ULL * kExpbMod8BlockBytes;
+            std::memcpy(evil.checkpoint_sha256, ckpt_sha, 32u);
 
-        // Reject table SHA-256 mismatch
-        auto bad_tbl_sha = build_synthetic_experts_bin(1u, 2u, kTp2ExpertSlotBytes, ckpt_sha, true, false);
-        REQ_CHECK(write_all_file(exp_path, bad_tbl_sha.data(), bad_tbl_sha.size()));
-        REQ_CHECK(!tp2_ldr.validate_experts_bin(exp_path, bad_meta, true));
+            const int fd = ::open(dos_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+            REQ_CHECK(fd >= 0);
+            REQ_CHECK(::write(fd, &evil, sizeof(evil)) == static_cast<ssize_t>(sizeof(evil)));
+            // Sparse-extend to match total_file_bytes without consuming disk space
+            REQ_CHECK(::ftruncate(fd, static_cast<off_t>(evil.total_file_bytes)) == 0);
+            ::close(fd);
+            REQ_CHECK(!PackVmmLoader::load_and_validate_experts_bin_meta(
+                dos_path, ckpt_sha, bad_meta, false, false, true, false, 0u, 2u, &err));
+        }
 
-        // Reject duplicate expert permutation
-        auto bad_perm = build_synthetic_experts_bin(1u, 2u, kTp2ExpertSlotBytes, ckpt_sha, false, true);
-        REQ_CHECK(write_all_file(exp_path, bad_perm.data(), bad_perm.size()));
-        REQ_CHECK(!tp2_ldr.validate_experts_bin(exp_path, bad_meta, true));
+        // Reject 64-bit integer addition wraparound in header geometry!
+        {
+            Ds41ExpbHeader wrap{};
+            std::memcpy(wrap.magic, kExpbMagic, 8u);
+            wrap.version           = kExpbVersion;
+            wrap.rank              = 0u;
+            wrap.world_size        = 2u;
+            wrap.num_layers        = 1u;
+            wrap.experts_per_layer = 4u;
+            wrap.hidden_size       = 64u;
+            wrap.inter_rank        = 32u;
+            wrap.off_w1_weight     = 0ULL;
+            wrap.off_w3_weight     = 1024ULL;
+            wrap.off_w2_weight     = 2048ULL;
+            wrap.off_w1_scale      = 3072ULL;
+            wrap.off_w3_scale      = 3136ULL;
+            wrap.off_w2_scale      = 3200ULL;
+            wrap.payload_bytes     = 3264ULL;
+            wrap.blob_stride_bytes = 0x3FFFFFFFFFFF0000ULL; // wraps 4 * stride + data_offset!
+            wrap.table_offset      = kExpbHeaderBytes;
+            wrap.data_offset       = kExpbMdtsBytes;
+            wrap.total_file_bytes  = 256ULL;
+            ExpbValidateOptions vopts{};
+            vopts.require_mod8_align = false;
+            REQ_CHECK(!validate_expb_header(wrap, 256ULL, vopts, nullptr, nullptr, &err));
+        }
+
+        // Reject truncated file, bad magic, corrupt order_sha256, and duplicate expert_id
+        {
+            const std::string mut_path = exp_path + ".mut";
+            TempPathGuard g_mut{mut_path};
+            REQ_CHECK(build_synthetic_expb_file(mut_path, 1u, 2u, 64u, 32u, ckpt_sha, true));
+            Ds41ExpbIndex orig;
+            REQ_CHECK(load_expb_index(mut_path, orig));
+
+            // (a) Corrupt order_sha256
+            {
+                const int fd = ::open(mut_path.c_str(), O_RDWR);
+                REQ_CHECK(fd >= 0);
+                uint8_t b = 0u;
+                const off_t off = static_cast<off_t>(offsetof(Ds41ExpbHeader, order_sha256));
+                REQ_CHECK(::pread(fd, &b, 1u, off) == 1);
+                b ^= 0xFFu;
+                REQ_CHECK(::pwrite(fd, &b, 1u, off) == 1);
+                ::close(fd);
+                REQ_CHECK(!tp2_ldr.validate_experts_bin(mut_path, bad_meta, false));
+            }
+            // (b) Duplicate expert_id in entry table
+            REQ_CHECK(build_synthetic_expb_file(mut_path, 1u, 2u, 64u, 32u, ckpt_sha, true));
+            {
+                const int fd = ::open(mut_path.c_str(), O_RDWR);
+                REQ_CHECK(fd >= 0);
+                const uint32_t dup_eid = orig.entries[0].expert_id;
+                const off_t off = static_cast<off_t>(
+                    kExpbHeaderBytes + kExpbEntryBytes + offsetof(Ds41ExpbEntry, expert_id));
+                REQ_CHECK(::pwrite(fd, &dup_eid, sizeof(dup_eid), off) == static_cast<ssize_t>(sizeof(dup_eid)));
+                ::close(fd);
+                REQ_CHECK(!tp2_ldr.validate_experts_bin(mut_path, bad_meta, false));
+            }
+            // (c) Bad magic
+            REQ_CHECK(build_synthetic_expb_file(mut_path, 1u, 2u, 64u, 32u, ckpt_sha, true));
+            {
+                const int fd = ::open(mut_path.c_str(), O_RDWR);
+                REQ_CHECK(fd >= 0);
+                const char bad_m = 'X';
+                REQ_CHECK(::pwrite(fd, &bad_m, 1u, 0) == 1);
+                ::close(fd);
+                REQ_CHECK(!tp2_ldr.validate_experts_bin(mut_path, bad_meta, false));
+            }
+            // (d) Truncated file
+            REQ_CHECK(build_synthetic_expb_file(mut_path, 1u, 2u, 64u, 32u, ckpt_sha, true));
+            REQ_CHECK(::truncate(mut_path.c_str(), static_cast<off_t>(orig.hdr.total_file_bytes - 4096ULL)) == 0);
+            REQ_CHECK(!tp2_ldr.validate_experts_bin(mut_path, bad_meta, false));
+        }
+
+        // 5b. Full Python `pack/pack_model_1214.py --split-experts-bin` -> C++ Ds41ExpbIndex round-trip!
+        //     Proves Python packer, PackVmmLoader, and C++ Ds41ExpbIndex agree to the EXACT byte!
+        {
+            const std::string py_dir = "/tmp/ds41_e1_cpp_expb_" + pid_str;
+            const std::string py_script = "/tmp/ds41_e1_cpp_expb_" + pid_str + "_gen.py";
+            TempPathGuard g_py{py_script};
+            const std::string script_body =
+                "import hashlib, json, os, shutil, struct, sys\n"
+                "sys.path.insert(0, 'pack')\n"
+                "import pack_model_1214 as pm\n"
+                "d = '" + py_dir + "'\n"
+                "shutil.rmtree(d, ignore_errors=True)\n"
+                "ckpt = os.path.join(d, 'ckpt')\n"
+                "out = os.path.join(d, 'out')\n"
+                "os.makedirs(ckpt, exist_ok=True)\n"
+                "H, I_full, L, E = 64, 64, 2, 4\n"
+                "tensors = {'norm.weight': ('BF16', [H], bytes([0x3F, 0x80] * H))}\n"
+                "for l in range(L):\n"
+                "    for e in range(E):\n"
+                "        p = f'layers.{l}.ffn.experts.{e}.'\n"
+                "        tensors[p+'w1.weight'] = ('I8', [I_full, H//2], bytes(((l*7+e*13+i)&0xFF) for i in range(I_full*(H//2))))\n"
+                "        tensors[p+'w3.weight'] = ('I8', [I_full, H//2], bytes(((l*11+e*17+i)&0xFF) for i in range(I_full*(H//2))))\n"
+                "        tensors[p+'w2.weight'] = ('I8', [H, I_full//2], bytes(((l*19+e*23+i)&0xFF) for i in range(H*(I_full//2))))\n"
+                "        tensors[p+'w1.scale']  = ('F8_E8M0', [I_full, H//32], bytes((120+((l+e+i)&3)) for i in range(I_full*(H//32))))\n"
+                "        tensors[p+'w3.scale']  = ('F8_E8M0', [I_full, H//32], bytes((122+((l+e+i)&3)) for i in range(I_full*(H//32))))\n"
+                "        tensors[p+'w2.scale']  = ('F8_E8M0', [H, I_full//32], bytes((124+((l+e+i)&3)) for i in range(H*(I_full//32))))\n"
+                "hdr = {}\n"
+                "off = 0\n"
+                "blobs = []\n"
+                "for k in sorted(tensors):\n"
+                "    dt, sh, b = tensors[k]\n"
+                "    hdr[k] = {'dtype': dt, 'shape': sh, 'data_offsets': [off, off+len(b)]}\n"
+                "    blobs.append(b)\n"
+                "    off += len(b)\n"
+                "hb = json.dumps(hdr, separators=(',', ':')).encode('utf-8')\n"
+                "sp = os.path.join(ckpt, 'model-00001-of-00001.safetensors')\n"
+                "with open(sp, 'wb') as f:\n"
+                "    f.write(struct.pack('<Q', len(hb)) + hb + b''.join(blobs))\n"
+                "idx_b = json.dumps({'metadata': {}, 'weight_map': {k: 'model-00001-of-00001.safetensors' for k in tensors}}).encode('utf-8')\n"
+                "with open(os.path.join(ckpt, 'model.safetensors.index.json'), 'wb') as f:\n"
+                "    f.write(idx_b)\n"
+                "ckpt_sha = hashlib.sha256(idx_b).digest()\n"
+                "ord_raw = pm.encode_expert_order_v1([[3, 1, 0, 2], [2, 0, 3, 1]], ckpt_sha)\n"
+                "ord_p = os.path.join(d, 'order.bin')\n"
+                "with open(ord_p, 'wb') as f:\n"
+                "    f.write(ord_raw)\n"
+                "pm.pack_all_ranks(ckpt, out, world_size=2, split_experts_bin=True, expert_order_path=ord_p, verbose=False)\n"
+                "pm.verify_experts_bin(os.path.join(out, 'rank0.experts.bin'), verify_sha256=True)\n"
+                "pm.verify_experts_bin(os.path.join(out, 'rank1.experts.bin'), verify_sha256=True)\n"
+                "# Reject duplicate & out-of-range orders in encode & decode!\n"
+                "for bad_order in ([[0, 0, 1, 2], [0, 1, 2, 3]], [[0, 1, 2, 99], [0, 1, 2, 3]]):\n"
+                "    try:\n"
+                "        pm.encode_expert_order_v1(bad_order, ckpt_sha)\n"
+                "        raise AssertionError('encode_expert_order_v1 accepted non-bijection')\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    bad_payload = struct.pack('<4I', *bad_order[0]) + struct.pack('<4I', *bad_order[1])\n"
+                "    bad_hdr = struct.pack(pm.EXPERTS_ORDER_HDR_FMT, pm.EXPERTS_ORDER_MAGIC, pm.EXPERTS_ORDER_VERSION,\n"
+                "                          2, 4, 0, ckpt_sha, 0, hashlib.sha256(bad_payload).digest())\n"
+                "    try:\n"
+                "        pm.decode_expert_order_v1(bad_hdr + bad_payload, ckpt_sha)\n"
+                "        raise AssertionError('decode_expert_order_v1 accepted non-bijection')\n"
+                "    except ValueError:\n"
+                "        pass\n";
+            REQ_CHECK(write_all_file(py_script,
+                                     reinterpret_cast<const uint8_t*>(script_body.data()),
+                                     script_body.size()));
+            const std::string cmd = "python3 -B '" + py_script + "'";
+            const int rc = std::system(cmd.c_str());
+            REQ_CHECK(rc == 0);
+
+            // Load rank0.ds41 + rank0.experts.bin and rank1.ds41 + rank1.experts.bin in C++!
+            for (uint32_t rk = 0u; rk < 2u; ++rk) {
+                const std::string p_ds41 = py_dir + "/out/rank" + std::to_string(rk) + ".ds41";
+                const std::string p_expb = py_dir + "/out/rank" + std::to_string(rk) + ".experts.bin";
+                PackVmmLoader ldr;
+                REQ_CHECK(ldr.load_file(p_ds41, false));
+                ExpertsBinMeta py_meta{};
+                REQ_CHECK(ldr.validate_experts_bin(p_expb, py_meta, /*require_tp2_9mib_geometry=*/false,
+                                                   /*verify_boot_sha256=*/true, &err));
+                REQ_CHECK(py_meta.hdr().rank == rk && py_meta.hdr().world_size == 2u);
+                REQ_CHECK((py_meta.hdr().flags & kExpbFlagSorted) != 0u);
+                REQ_CHECK(py_meta.hdr().num_layers == 2u && py_meta.hdr().experts_per_layer == 4u);
+                REQ_CHECK(py_meta.hdr().hidden_size == 64u && py_meta.hdr().inter_rank == 32u);
+                // Exact custom DS41ORD1 permutation preserved in C++ Ds41ExpbIndex!
+                // Layer 0: disk slots [0..3] -> eids [3, 1, 0, 2]
+                REQ_CHECK(py_meta.expert_id(0u, 0u) == 3u && py_meta.expert_id(0u, 1u) == 1u &&
+                          py_meta.expert_id(0u, 2u) == 0u && py_meta.expert_id(0u, 3u) == 2u);
+                REQ_CHECK(py_meta.disk_slot(0u, 3u) == 0u && py_meta.disk_slot(0u, 1u) == 1u &&
+                          py_meta.disk_slot(0u, 0u) == 2u && py_meta.disk_slot(0u, 2u) == 3u);
+                // Layer 1: disk slots [0..3] -> eids [2, 0, 3, 1]
+                REQ_CHECK(py_meta.expert_id(1u, 0u) == 2u && py_meta.expert_id(1u, 1u) == 0u &&
+                          py_meta.expert_id(1u, 2u) == 3u && py_meta.expert_id(1u, 3u) == 1u);
+            }
+            // Cross-rank pairing (rank0.ds41 + rank1.experts.bin) MUST fail closed!
+            {
+                PackVmmLoader r0_ldr;
+                REQ_CHECK(r0_ldr.load_file(py_dir + "/out/rank0.ds41", false));
+                ExpertsBinMeta bad_rk{};
+                REQ_CHECK(!r0_ldr.validate_experts_bin(py_dir + "/out/rank1.experts.bin", bad_rk, false));
+            }
+            const std::string rm_cmd = "rm -rf '" + py_dir + "'";
+            (void)std::system(rm_cmd.c_str());
+        }
     }
 }
 

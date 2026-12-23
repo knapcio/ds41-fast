@@ -351,8 +351,16 @@ void test_group1_lockstep_and_cache_policies() {
         CHECK(compute_residency_agreement_digest(a0) != compute_residency_agreement_digest(b));
     }
 
-    // 1c. M * 6 <= min_layer_cap batch guard & over-cap scratch sub-pass signal
-    CHECK(r0.min_layer_cap() == 242u);
+    // 1c. Canonical cap[0..39] agreement with ds41_tp2_memory_budget + M * 6 <= min_layer_cap batch guard
+    {
+        std::array<uint32_t, kNumLayers> budget_caps{};
+        CHECK(ds41::tp2_budget::compute_nonuniform_layer_caps(
+            280u * kNumLayers, ds41::tp2_budget::default_1214_entropy_weights(), budget_caps));
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            CHECK(r0.layer_cap(l) == budget_caps[l]);
+        }
+    }
+    CHECK(r0.min_layer_cap() == 241u);
     CHECK(r0.max_safe_single_pass_m() == 40u);
     CHECK(r0.batch_fits_single_pass(32u));
     CHECK(!r0.needs_scratch_subpass(32u));
@@ -395,13 +403,24 @@ void test_group1_lockstep_and_cache_policies() {
         std::vector<uint16_t> hot, cold;
         std::vector<int32_t>  hot_slots;
 
+        std::array<uint32_t, kNumLayers> cap_before{};
+        size_t expected_admit = 0u;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            cap_before[l] = r0.layer_cap(l);
+            const uint32_t cold_avail = kNumExperts - cap_before[l];
+            expected_admit += std::min<uint32_t>(8u, cold_avail);
+        }
+
         for (uint32_t iter = 0u; iter < 25u; ++iter) {
             for (uint32_t l = 0u; l < kNumLayers; ++l) {
                 CHECK(r0.classify_prefill_batch(l, all384.data(), all384.size(), hot, hot_slots, cold));
                 CHECK(hot.size() + cold.size() == kNumExperts);
-                // Record strong counts for specific cold experts [370..379]
-                for (uint16_t e = 370u; e < 380u; ++e) {
-                    const uint32_t weight = 100u + (380u - e) * 10u;
+                // Record strong counts for up to 10 actual cold experts per layer
+                const uint16_t start_e = static_cast<uint16_t>(cap_before[l]);
+                const uint16_t end_e = static_cast<uint16_t>(
+                    std::min<uint32_t>(kNumExperts, cap_before[l] + 10u));
+                for (uint16_t e = start_e; e < end_e; ++e) {
+                    const uint32_t weight = 100u + uint32_t(end_e - e) * 10u;
                     hist0.record(l, e, weight);
                     hist1.record(l, e, weight);
                 }
@@ -416,13 +435,16 @@ void test_group1_lockstep_and_cache_policies() {
         const PrefillAdmissionPlan p1 = r1.plan_post_prefill_admission(hist1, 8u);
         CHECK(p0.valid && p1.valid);
         CHECK(p0.entries.size() == p1.entries.size());
-        CHECK(p0.entries.size() == size_t(kNumLayers) * 8u);
+        CHECK(p0.entries.size() == expected_admit);
         CHECK(r0.commit_post_prefill_admission(p0));
         CHECK(r1.commit_post_prefill_admission(p1));
         CHECK(r0.state_digest_u64() == r1.state_digest_u64());
         CHECK(r0.state_digest_u64() != d0);
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
-            for (uint16_t e = 370u; e < 378u; ++e) {
+            const uint16_t start_e = static_cast<uint16_t>(cap_before[l]);
+            const uint16_t admit_n = static_cast<uint16_t>(
+                std::min<uint32_t>(8u, kNumExperts - cap_before[l]));
+            for (uint16_t e = start_e; e < start_e + admit_n; ++e) {
                 CHECK(r0.is_expert_resident(l, e));
                 CHECK(r1.is_expert_resident(l, e));
             }
@@ -449,10 +471,15 @@ void test_group1_lockstep_and_cache_policies() {
         CHECK(!r0.expand_layer_caps(bad_add));
         CHECK(r0.total_loaned_slots() == 0ULL);
 
-        // Valid +6/layer loan expand on both ranks
-        CHECK(r0.expand_layer_caps_uniform(6u));
-        CHECK(r1.expand_layer_caps_uniform(6u));
-        CHECK(r0.total_loaned_slots() == uint64_t(kNumLayers) * 6ULL);
+        // Valid +6/layer loan expand on both ranks (clamped cleanly at 384 on L1 where cap=379 -> +5)
+        uint64_t expected_loan_total = 0ULL;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            expected_loan_total += std::min<uint32_t>(6u, kNumExperts - r0.layer_cap(l));
+        }
+        std::mutex loan_io_mu;
+        CHECK(r0.expand_layer_caps_uniform(6u, &loan_io_mu));
+        CHECK(r1.expand_layer_caps_uniform(6u, &loan_io_mu));
+        CHECK(r0.total_loaned_slots() == expected_loan_total);
         CHECK(r0.state_digest_u64() == r1.state_digest_u64());
 
         // Exercise loaned slots over 4,000 steps
@@ -481,14 +508,14 @@ void test_group1_lockstep_and_cache_policies() {
         }
         CHECK(r0.state_digest_u64() == r1.state_digest_u64());
 
-        // Reclaim all loaned slots deterministically & verify zero dangling slot pointers!
+        // Reclaim all loaned slots deterministically with io_mu_ + dmb osh & verify zero dangling pointers!
         std::vector<EvictedLoanSlot> ev0, ev1;
-        CHECK(r0.reclaim_all_loaned_slots(ev0, st0.get()));
-        CHECK(r1.reclaim_all_loaned_slots(ev1, st1.get()));
+        CHECK(r0.reclaim_all_loaned_slots(ev0, st0.get(), &loan_io_mu));
+        CHECK(r1.reclaim_all_loaned_slots(ev1, st1.get(), &loan_io_mu));
         CHECK(r0.total_loaned_slots() == 0ULL);
         CHECK(r1.total_loaned_slots() == 0ULL);
         CHECK(ev0.size() == ev1.size());
-        CHECK(ev0.size() == size_t(kNumLayers) * 6u);
+        CHECK(ev0.size() == expected_loan_total);
         CHECK(r0.state_digest_u64() == r1.state_digest_u64());
         CHECK(st0->slot_id_digest_u64() == st1->slot_id_digest_u64());
         CHECK(r0.verify_all_invariants());
@@ -503,36 +530,60 @@ void test_group1_lockstep_and_cache_policies() {
         }
     }
 
-    // 1g. Atomic Hotset Order Loader (Hazard #9: corrupt layer 39 leaves caller untouched!)
+    // 1g. Atomic DS41EXPB Order Loader (Hazard #9: corrupt layer 39 leaves caller untouched!)
     {
-        const std::string hot_path = make_temp_file_path("hotset");
+        const std::string expb_path = make_temp_file_path("expb_order");
+        const uint8_t ckpt_seed[12] = {'D','S','4','1','O','R','D','C','K','P','T','1'};
+        const Sha256Digest ckpt_sha = sha256_bytes(ckpt_seed, sizeof(ckpt_seed));
+
         LayerOrderTable custom = make_identity_order();
+        std::vector<std::vector<uint16_t>> custom_vec(kNumLayers);
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             std::reverse(custom[l].begin(), custom[l].end());
+            custom_vec[l].assign(custom[l].begin(), custom[l].end());
         }
-        std::array<uint32_t, kNumLayers> caps{};
-        caps.fill(280u);
-        CHECK(write_hotset_order_atomic(hot_path, caps, 280u, 0u, custom));
+
+        // Compact 4 KiB-aligned DS41EXPB (H=32, I=32 -> 1632 B payload, 4096 B stride) for full 40x384 test!
+        std::string err;
+        CHECK(write_expb_file_atomic(
+            expb_path, /*rank=*/0u, /*world_size=*/2u, kNumLayers, kNumExperts,
+            /*hidden_size=*/32u, /*inter_rank=*/32u, ckpt_sha.bytes.data(), custom_vec,
+            [](uint32_t l, uint32_t e, uint8_t* dst, size_t len) {
+                fill_expert_pattern(l, e, dst, len);
+            },
+            /*mod8_align=*/false, &err));
+
+        ExpbValidateOptions vopts{};
+        vopts.require_mod8_align = false;
+        vopts.expected_checkpoint_sha256 = ckpt_sha.bytes.data();
 
         LayerOrderTable loaded = make_identity_order();
-        CHECK(load_hotset_order_atomic(hot_path, loaded));
+        CHECK(load_expb_order_atomic(expb_path, loaded, vopts, &err));
         CHECK(loaded == custom);
 
-        // Corrupt layer 39 with a duplicate expert ID on disk
+        // init_from_expb directly seeds Tp2ExpertCacheDir from parsed Ds41ExpbIndex!
+        Ds41ExpbIndex expb_idx;
+        CHECK(load_expb_index(expb_path, expb_idx, vopts, &err));
+        Tp2ExpertCacheDir dir_from_expb;
+        CHECK(dir_from_expb.init_from_expb(cfg, expb_idx));
+        CHECK(dir_from_expb.preload_order() == custom);
+
+        // Corrupt layer 39 last entry's expert_id with a duplicate on disk -> MUST leave caller untouched!
         {
-            const int fd = ::open(hot_path.c_str(), O_RDWR);
+            const int fd = ::open(expb_path.c_str(), O_RDWR);
             CHECK(fd >= 0);
-            const off_t last_u16_off = static_cast<off_t>(
-                32u + (size_t(kNumLayers) * (1u + kNumExperts) - 1u) * sizeof(uint16_t));
-            const uint16_t dup_val = custom[kNumLayers - 1u][0]; // duplicate!
-            CHECK(::pwrite(fd, &dup_val, sizeof(dup_val), last_u16_off) == static_cast<ssize_t>(sizeof(dup_val)));
+            const uint64_t last_entry_idx = uint64_t(kNumLayers) * kNumExperts - 1ULL;
+            const off_t eid_off = static_cast<off_t>(
+                kExpbHeaderBytes + last_entry_idx * kExpbEntryBytes + offsetof(Ds41ExpbEntry, expert_id));
+            const uint32_t dup_val = custom[kNumLayers - 1u][0]; // duplicate!
+            CHECK(::pwrite(fd, &dup_val, sizeof(dup_val), eid_off) == static_cast<ssize_t>(sizeof(dup_val)));
             ::close(fd);
         }
 
         LayerOrderTable untouched = make_identity_order();
-        CHECK(!load_hotset_order_atomic(hot_path, untouched));
+        CHECK(!load_expb_order_atomic(expb_path, untouched, vopts, &err));
         CHECK(untouched == make_identity_order()); // Atomic: zero partial mutation!
-        (void)::unlink(hot_path.c_str());
+        (void)::unlink(expb_path.c_str());
     }
 
     std::printf("  PASS Group 1\n");
@@ -740,6 +791,68 @@ void test_group2_uring_mdts_faults_and_sha256() {
             CHECK(!eng.poll_or_wait_async(true, &done));
             CHECK(!eng.submit_experts_async(&op, 1u, IoPriority::PrefillSweep));
         }
+        // (vi) ForeignCqe during async drain_inflight_locked() MUST immediately
+        //      latch ring_faulted_, clear flight_.active (has_inflight_async() == false), and return false!
+        for (bool blocking : {false, true}) {
+            Tp2NvmeUringEngine eng;
+            SimUringBackend* sim = make_fault_engine(slab, pad, eng);
+            CHECK(sim != nullptr);
+            sim->inject_foreign_cqe_gen_next(9999u);
+            CHECK(eng.submit_experts_async(&op, 1u, IoPriority::Lookahead));
+            CHECK(eng.has_inflight_async());
+            bool completed = false;
+            CHECK(!eng.poll_or_wait_async(blocking, &completed));
+            CHECK(!completed);
+            CHECK(eng.is_faulted());
+            CHECK(eng.last_fault_code() == NvmeFaultCode::ForeignCqe);
+            CHECK(!eng.has_inflight_async());
+        }
+        // (vii) Unexpected extra pad CQE during async drain MUST immediately
+        //       latch ForeignCqe and clear flight_.active!
+        for (bool blocking : {false, true}) {
+            Tp2NvmeUringEngine eng;
+            SimUringBackend* sim = make_fault_engine(slab, pad, eng);
+            CHECK(sim != nullptr);
+            sim->inject_extra_pad_cqe_next();
+            CHECK(eng.submit_experts_async(&op, 1u, IoPriority::Lookahead));
+            CHECK(eng.has_inflight_async());
+            bool completed = false;
+            CHECK(!eng.poll_or_wait_async(blocking, &completed));
+            CHECK(!completed);
+            CHECK(eng.is_faulted());
+            CHECK(eng.last_fault_code() == NvmeFaultCode::ForeignCqe);
+            CHECK(!eng.has_inflight_async());
+        }
+        // (viii) Owned dup() keepalive_fd_ survives caller closing original fd!
+        {
+            const std::string ka_path = make_temp_file_path("keepalive");
+            {
+                const int wfd = ::open(ka_path.c_str(), O_RDWR);
+                CHECK(wfd >= 0);
+                std::vector<uint8_t> zeros(kPageBytes * 2u, 0x11u);
+                CHECK(::write(wfd, zeros.data(), zeros.size()) == static_cast<ssize_t>(zeros.size()));
+                ::close(wfd);
+            }
+            const int orig_fd = ::open(ka_path.c_str(), O_RDONLY);
+            CHECK(orig_fd >= 0);
+            auto sim = std::make_unique<SimUringBackend>(
+                [](uint64_t, void* dst, uint32_t len) -> bool { std::memset(dst, 0x5A, len); return true; });
+            std::vector<RegisteredBufDesc> bufs = {
+                {slab.data(), slab.alloc_bytes()},
+                {pad.data(), pad.alloc_bytes()},
+            };
+            Tp2NvmeEngineConfig ecfg{};
+            ecfg.apst_keepalive_ms     = kMinApstKeepaliveMs; // 5 ms
+            ecfg.enable_apst_keepalive = true;
+            Tp2NvmeUringEngine eng;
+            CHECK(eng.init(ecfg, std::move(sim), bufs, 1u, pad.data(), -1, orig_fd, nullptr));
+            // Immediately close caller's FD — engine's dup()ed keepalive_fd_ must keep working cleanly!
+            ::close(orig_fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            CHECK(eng.stats().keepalive_ticks > 0ULL);
+            eng.shutdown();
+            (void)::unlink(ka_path.c_str());
+        }
     }
 
     // 2d. Rank-symmetric post-step fault vote contract
@@ -786,55 +899,161 @@ void test_group2_uring_mdts_faults_and_sha256() {
         arb.release(IoPriority::PrefillSweep,
                     NvmeArbiter::kMaxInflightMdts - NvmeArbiter::kEngramReservedMdts);
         CHECK(arb.kv_l2_writes_allowed());
+
+        // Arbiter weight conservation & bounded timeout regression checks:
+        // (a) DemandMiss rejects > 112 MDTS (no silent clamp mismatch).
+        CHECK(!arb.try_acquire(IoPriority::DemandMiss, 113u));
+
+        // (b) Arbiter blocking timeout fails closed (NEVER falls through unthrottled submitting SQEs!)
+        {
+            Tp2HostNumaSlab buf, pad;
+            CHECK(buf.alloc(static_cast<size_t>(2ULL * kExpertSlotBytes), true));
+            CHECK(pad.alloc(kPageBytes, true));
+            auto sim = std::make_unique<SimUringBackend>(
+                [](uint64_t, void* dst, uint32_t len) -> bool { std::memset(dst, 0x22, len); return true; });
+            SimUringBackend* sim_raw = sim.get();
+            std::vector<RegisteredBufDesc> bufs = {
+                {buf.data(), buf.alloc_bytes()},
+                {pad.data(), pad.alloc_bytes()},
+            };
+            Tp2NvmeEngineConfig ecfg{};
+            ecfg.arbiter_timeout_ms = 20u;
+            Tp2NvmeUringEngine eng;
+            CHECK(eng.init(ecfg, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
+
+            // Hold all 112 weight credits -> read_experts_sync MUST timeout and submit ZERO SQEs!
+            CHECK(arb.try_acquire(IoPriority::DemandMiss, 112u));
+            ExpertReadOp op{4096ULL, buf.data(), 131072u, 0u, 0u};
+            CHECK(!eng.read_experts_sync(&op, 1u, IoPriority::DemandMiss));
+            CHECK(eng.is_faulted());
+            CHECK(eng.last_fault_code() == NvmeFaultCode::Timeout);
+            CHECK(sim_raw->total_sqes_submitted() == 0ULL);
+            arb.release(IoPriority::DemandMiss, 112u);
+            CHECK(arb.inflight_weight_mdts() == 0u);
+        }
+
+        // (c) Multi-wave >112 MDTS read matches acquire & release weights identically (no underflow
+        //     erasing concurrent reader's inflight_weight_!)
+        {
+            Tp2HostNumaSlab buf, pad;
+            CHECK(buf.alloc(static_cast<size_t>(2ULL * kExpertSlotBytes), true));
+            CHECK(pad.alloc(kPageBytes, true));
+            auto sim = std::make_unique<SimUringBackend>(
+                [](uint64_t, void* dst, uint32_t len) -> bool { std::memset(dst, 0x44, len); return true; });
+            std::vector<RegisteredBufDesc> bufs = {
+                {buf.data(), buf.alloc_bytes()},
+                {pad.data(), pad.alloc_bytes()},
+            };
+            Tp2NvmeEngineConfig ecfg{};
+            ecfg.stripe_policy = StripePolicy::Mdts128K;
+            Tp2NvmeUringEngine eng;
+            CHECK(eng.init(ecfg, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
+
+            // Simulate a concurrent reader holding 32 MDTS units in flight
+            CHECK(arb.try_acquire(IoPriority::DemandMiss, 32u));
+            // Read 2 x 9.000 MiB = 144 MDTS (> 112!) across waves — must NOT underflow the 32 units!
+            // Note: max available is 112 - 32 = 80, so test 1 expert = 72 MDTS (< 80) AND release 32
+            // then test 2 experts = 144 MDTS (wave 1 = 112, wave 2 = 32)!
+            ExpertReadOp one_op{kTmaAlignBytes, buf.data(), static_cast<uint32_t>(kExpertSlotBytes), 0u, 0u};
+            CHECK(eng.read_experts_sync(&one_op, 1u, IoPriority::DemandMiss));
+            CHECK(arb.inflight_weight_mdts() == 32u); // Concurrent reader's 32 MDTS strictly preserved!
+            arb.release(IoPriority::DemandMiss, 32u);
+            CHECK(arb.inflight_weight_mdts() == 0u);
+
+            ExpertReadOp two_ops[2] = {
+                {kTmaAlignBytes, buf.bytes_ptr(), static_cast<uint32_t>(kExpertSlotBytes), 0u, 0u},
+                {kTmaAlignBytes + kExpertSlotBytes, buf.bytes_ptr() + kExpertSlotBytes, static_cast<uint32_t>(kExpertSlotBytes), 0u, 1u},
+            };
+            CHECK(eng.read_experts_sync(two_ops, 2u, IoPriority::DemandMiss));
+            CHECK(arb.inflight_weight_mdts() == 0u);
+        }
     }
 
-    // 2f. Boot SHA-256 stream verification of rank{r}.experts.bin (Hazard #4 & #14)
+    // 2f. Canonical DS41EXPB v1 boot SHA-256 + tail-pad zero verification + symlink-clobber safety!
     {
         const std::string fpath = make_temp_file_path("experts_bin");
+        const std::string decoy_tmp = fpath + ".tmp";
+        const std::string decoy_victim = make_temp_file_path("symlink_victim");
+        (void)::unlink(decoy_tmp.c_str());
+        CHECK(::symlink(decoy_victim.c_str(), decoy_tmp.c_str()) == 0);
+
         const uint8_t ckpt_seed[12] = {'D','S','4','1','T','P','2','C','K','P','T','1'};
         const Sha256Digest ckpt_sha = sha256_bytes(ckpt_seed, sizeof(ckpt_seed));
         constexpr uint32_t kTestLayers  = 4u;
-        constexpr uint32_t kTestExperts = 16u;
-        constexpr uint64_t kTestSlotSz  = 8192ULL;
+        constexpr uint32_t kTestExperts = 8u;
+
+        // Custom non-identity disk_slot order per layer
+        std::vector<std::vector<uint16_t>> custom_order(kTestLayers);
+        for (uint32_t l = 0u; l < kTestLayers; ++l) {
+            custom_order[l].resize(kTestExperts);
+            for (uint32_t s = 0u; s < kTestExperts; ++s) {
+                custom_order[l][s] = static_cast<uint16_t>((kTestExperts - 1u - s + l) % kTestExperts);
+            }
+        }
 
         std::string err;
-        CHECK(write_experts_file_atomic(
-            fpath, /*rank=*/0u, kTestLayers, kTestExperts, kTestSlotSz, ckpt_sha, 0xABCDULL,
+        // Unique PID temp file + O_EXCL ignores predictable `.tmp` symlink completely!
+        CHECK(write_expb_file_atomic(
+            fpath, /*rank=*/0u, /*world_size=*/2u, kTestLayers, kTestExperts,
+            /*hidden_size=*/64u, /*inter_rank=*/32u, ckpt_sha.bytes.data(), custom_order,
             [](uint32_t l, uint32_t e, uint8_t* dst, size_t len) {
                 fill_expert_pattern(l, e, dst, len);
-            }, &err));
+            },
+            /*mod8_align=*/false, &err));
+        // Decoy victim file MUST remain 0 bytes (never clobbered via `.tmp` symlink!)
+        struct stat vst{};
+        CHECK(::stat(decoy_victim.c_str(), &vst) == 0 && vst.st_size == 0);
+        (void)::unlink(decoy_tmp.c_str());
+        (void)::unlink(decoy_victim.c_str());
 
-        Tp2ExpertsFileHeader hdr{};
-        std::vector<Sha256Digest> manifest;
-        CHECK(load_experts_file_manifest(fpath, 0u, ckpt_sha, hdr, manifest, &err));
+        ExpbValidateOptions vopts{};
+        vopts.expected_rank = 0u;
+        vopts.expected_world_size = 2u;
+        vopts.expected_checkpoint_sha256 = ckpt_sha.bytes.data();
+        vopts.require_mod8_align = false;
+
+        Ds41ExpbIndex idx;
+        CHECK(load_expb_index(fpath, idx, vopts, &err));
+        CHECK(idx.hdr.num_layers == kTestLayers && idx.hdr.experts_per_layer == kTestExperts);
+        for (uint32_t l = 0u; l < kTestLayers; ++l) {
+            for (uint32_t s = 0u; s < kTestExperts; ++s) {
+                const uint16_t eid = custom_order[l][s];
+                CHECK(idx.eid_of_disk_slot[l][s] == eid);
+                CHECK(idx.disk_slot_of[l][eid] == s);
+                CHECK(idx.byte_offset_of[l][eid] ==
+                      idx.hdr.data_offset + (uint64_t(l) * kTestExperts + s) * idx.hdr.blob_stride_bytes);
+            }
+        }
+
         uint64_t verified = 0ULL;
-        CHECK(verify_experts_file_boot_sha256(fpath, hdr, manifest, &verified, &err));
+        CHECK(verify_expb_boot_sha256(fpath, idx, &verified, &err, false));
         CHECK(verified == uint64_t(kTestLayers) * kTestExperts);
 
-        // Wrong checkpoint_sha256 binding must fail closed (use temp outputs so hdr/manifest stay intact)
+        // Wrong checkpoint_sha256 binding must fail closed
         Sha256Digest bad_ckpt = ckpt_sha;
         bad_ckpt.bytes[0] ^= 0x01u;
-        Tp2ExpertsFileHeader tmp_hdr{};
-        std::vector<Sha256Digest> tmp_manifest;
-        CHECK(!load_experts_file_manifest(fpath, 0u, bad_ckpt, tmp_hdr, tmp_manifest, &err));
+        ExpbValidateOptions bad_opts = vopts;
+        bad_opts.expected_checkpoint_sha256 = bad_ckpt.bytes.data();
+        Ds41ExpbIndex tmp_idx;
+        CHECK(!load_expb_index(fpath, tmp_idx, bad_opts, &err));
 
-        // Flip 1 single bit in layer 2 expert 7 payload -> boot SHA-256 MUST fail closed!
+        // Flip 1 single bit in layer 2 expert 5 payload -> boot SHA-256 MUST fail closed!
         {
             const int fd = ::open(fpath.c_str(), O_RDWR);
             CHECK(fd >= 0);
-            const uint64_t off = experts_file_blob_offset(hdr, 2u, 7u) + 123u;
+            const uint64_t off = idx.byte_offset_of[2u][5u] + 123u;
             uint8_t byte = 0u;
             CHECK(::pread(fd, &byte, 1u, static_cast<off_t>(off)) == 1);
             byte ^= 0x80u;
             CHECK(::pwrite(fd, &byte, 1u, static_cast<off_t>(off)) == 1);
             ::close(fd);
         }
-        CHECK(!verify_experts_file_boot_sha256(fpath, hdr, manifest, &verified, &err));
-        CHECK(err.find("layer 2 expert 7") != std::string::npos);
+        CHECK(!verify_expb_boot_sha256(fpath, idx, &verified, &err, false));
+        CHECK(err.find("layer 2 expert 5") != std::string::npos);
 
-        // Truncate 4 KiB -> manifest canonical size check MUST fail closed!
-        CHECK(::truncate(fpath.c_str(), static_cast<off_t>(hdr.total_file_bytes - 4096ULL)) == 0);
-        CHECK(!load_experts_file_manifest(fpath, 0u, ckpt_sha, hdr, manifest, &err));
+        // Truncate 4 KiB -> canonical size check MUST fail closed!
+        CHECK(::truncate(fpath.c_str(), static_cast<off_t>(idx.hdr.total_file_bytes - 4096ULL)) == 0);
+        CHECK(!load_expb_index(fpath, tmp_idx, vopts, &err));
         (void)::unlink(fpath.c_str());
     }
 
@@ -1289,7 +1508,7 @@ void test_group4_dynamic_k_governor() {
                 reduction, double(c8_naive_k5_bytes) / 1e6, double(c8_gov_k0_bytes) / 1e6);
     CHECK(reduction >= 5.0);
 
-    // 4e. Single-pass cap clamping: min_layer_cap = 192 -> max M = 32 -> C=8 capped to K <= 3 even at p_cold=0%!
+    // 4e. Single-pass cap clamping, explicit needs_scratch_subpass & update_min_layer_cap()
     {
         DynamicKConfig cap_cfg = cfg;
         cap_cfg.min_layer_cap           = 192u;
@@ -1298,8 +1517,37 @@ void test_group4_dynamic_k_governor() {
         gov.set_observed_p_cold(0.0);
         const DynamicKDecision d = gov.choose_k(8u);
         CHECK(d.clamped_by_layer_cap);
+        CHECK(!d.needs_scratch_subpass);
+        CHECK(d.max_reqs_per_pass == 32u);
         CHECK(d.verify_rows_m * kTopK <= cap_cfg.min_layer_cap);
         CHECK(d.chosen_k <= 3u);
+
+        // Exact boundary C=32 -> fits single-pass at K=0
+        const DynamicKDecision d32 = gov.choose_k(32u);
+        CHECK(!d32.needs_scratch_subpass);
+        CHECK(d32.chosen_k == 0u);
+        CHECK(d32.max_reqs_per_pass == 32u);
+
+        // Over-cap C=33 > 192/6 -> MUST explicitly flag needs_scratch_subpass=true!
+        const DynamicKDecision d33 = gov.choose_k(33u);
+        CHECK(d33.needs_scratch_subpass);
+        CHECK(d33.clamped_by_layer_cap);
+        CHECK(d33.chosen_k == 0u);
+        CHECK(d33.max_reqs_per_pass == 32u);
+
+        // Elastic KV Loan expands min_layer_cap to 216 (36*6) -> C=33 now fits single-pass!
+        gov.update_min_layer_cap(216u);
+        CHECK(gov.min_layer_cap() == 216u);
+        const DynamicKDecision d33_loan = gov.choose_k(33u);
+        CHECK(!d33_loan.needs_scratch_subpass);
+        CHECK(d33_loan.max_reqs_per_pass == 36u);
+
+        // Elastic KV Loan revokes back to 192 -> C=33 flags needs_scratch_subpass again!
+        gov.update_min_layer_cap(192u);
+        CHECK(gov.min_layer_cap() == 192u);
+        const DynamicKDecision d33_rev = gov.choose_k(33u);
+        CHECK(d33_rev.needs_scratch_subpass);
+        CHECK(d33_rev.max_reqs_per_pass == 32u);
     }
 
     // 4f. Hysteresis & 2-rank lockstep determinism over 1,000 steps

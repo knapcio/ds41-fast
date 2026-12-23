@@ -18,6 +18,7 @@
 #if defined(DS41_ENABLE_CUDA_VMM)
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <dlfcn.h>
 #endif
 
 namespace ds41::tp2 {
@@ -65,21 +66,6 @@ bool pread_all_exact(int fd, void* dst, size_t len, uint64_t off) noexcept {
     return true;
 }
 
-bool write_all_exact(int fd, const void* src, size_t len) noexcept {
-    const auto* p = static_cast<const uint8_t*>(src);
-    size_t done = 0u;
-    while (done < len) {
-        const ssize_t n = ::write(fd, p + done, len - done);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        done += static_cast<size_t>(n);
-    }
-    return true;
-}
-
 } // namespace
 
 bool SimUringBackend::pread_exact(int fd, void* dst, uint32_t len, uint64_t off) noexcept {
@@ -90,17 +76,73 @@ bool SimUringBackend::pread_exact(int fd, void* dst, uint32_t len, uint64_t off)
 // Tp2HostNumaSlab (CUDA Driver VMM HOST_NUMA on GB10; 64 KiB posix_memalign host)
 // ============================================================================
 
+#if defined(DS41_ENABLE_CUDA_VMM)
+namespace {
+
+struct CudaVmmDriverApi {
+    using FnCtxGetDevice = CUresult (*)(CUdevice*);
+    using FnDevGetAttr   = CUresult (*)(int*, CUdevice_attribute, CUdevice);
+    using FnGetGran      = CUresult (*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+    using FnAddrReserve  = CUresult (*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
+    using FnAddrFree     = CUresult (*)(CUdeviceptr, size_t);
+    using FnCreate       = CUresult (*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
+    using FnMap          = CUresult (*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+    using FnSetAccess    = CUresult (*)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+    using FnUnmap        = CUresult (*)(CUdeviceptr, size_t);
+    using FnRelease      = CUresult (*)(CUmemGenericAllocationHandle);
+
+    void*          lib       = nullptr;
+    FnCtxGetDevice ctx_dev   = nullptr;
+    FnDevGetAttr   dev_attr  = nullptr;
+    FnGetGran      get_gran  = nullptr;
+    FnAddrReserve  addr_res  = nullptr;
+    FnAddrFree     addr_free = nullptr;
+    FnCreate       create    = nullptr;
+    FnMap          map       = nullptr;
+    FnSetAccess    set_acc   = nullptr;
+    FnUnmap        unmap     = nullptr;
+    FnRelease      release   = nullptr;
+    bool           ready     = false;
+
+    static const CudaVmmDriverApi& get() noexcept {
+        static CudaVmmDriverApi api = []() {
+            CudaVmmDriverApi a{};
+            a.lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (!a.lib) return a;
+            a.ctx_dev   = reinterpret_cast<FnCtxGetDevice>(::dlsym(a.lib, "cuCtxGetDevice"));
+            a.dev_attr  = reinterpret_cast<FnDevGetAttr>(::dlsym(a.lib, "cuDeviceGetAttribute"));
+            a.get_gran  = reinterpret_cast<FnGetGran>(::dlsym(a.lib, "cuMemGetAllocationGranularity"));
+            a.addr_res  = reinterpret_cast<FnAddrReserve>(::dlsym(a.lib, "cuMemAddressReserve"));
+            a.addr_free = reinterpret_cast<FnAddrFree>(::dlsym(a.lib, "cuMemAddressFree"));
+            a.create    = reinterpret_cast<FnCreate>(::dlsym(a.lib, "cuMemCreate"));
+            a.map       = reinterpret_cast<FnMap>(::dlsym(a.lib, "cuMemMap"));
+            a.set_acc   = reinterpret_cast<FnSetAccess>(::dlsym(a.lib, "cuMemSetAccess"));
+            a.unmap     = reinterpret_cast<FnUnmap>(::dlsym(a.lib, "cuMemUnmap"));
+            a.release   = reinterpret_cast<FnRelease>(::dlsym(a.lib, "cuMemRelease"));
+            a.ready = a.ctx_dev && a.dev_attr && a.get_gran && a.addr_res && a.addr_free &&
+                      a.create && a.map && a.set_acc && a.unmap && a.release;
+            return a;
+        }();
+        return api;
+    }
+};
+
+} // namespace
+#endif
+
 Tp2HostNumaSlab::Tp2HostNumaSlab(Tp2HostNumaSlab&& other) noexcept
     : ptr_(other.ptr_),
       req_bytes_(other.req_bytes_),
       alloc_bytes_(other.alloc_bytes_),
       vmm_handle_(other.vmm_handle_),
-      is_cuda_vmm_(other.is_cuda_vmm_) {
+      is_cuda_vmm_(other.is_cuda_vmm_),
+      quarantined_(other.quarantined_) {
     other.ptr_         = nullptr;
     other.req_bytes_   = 0u;
     other.alloc_bytes_ = 0u;
     other.vmm_handle_  = 0ULL;
     other.is_cuda_vmm_ = false;
+    other.quarantined_ = false;
 }
 
 Tp2HostNumaSlab& Tp2HostNumaSlab::operator=(Tp2HostNumaSlab&& other) noexcept {
@@ -111,73 +153,103 @@ Tp2HostNumaSlab& Tp2HostNumaSlab::operator=(Tp2HostNumaSlab&& other) noexcept {
         alloc_bytes_       = other.alloc_bytes_;
         vmm_handle_        = other.vmm_handle_;
         is_cuda_vmm_       = other.is_cuda_vmm_;
+        quarantined_       = other.quarantined_;
         other.ptr_         = nullptr;
         other.req_bytes_   = 0u;
         other.alloc_bytes_ = 0u;
         other.vmm_handle_  = 0ULL;
         other.is_cuda_vmm_ = false;
+        other.quarantined_ = false;
     }
     return *this;
 }
 
-bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init) noexcept {
+bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init, bool for_uring_register) noexcept {
     free();
     if (req_bytes == 0u) return false;
 
 #if defined(DS41_ENABLE_CUDA_VMM)
-    int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) {
-        int numa_id = -1;
-        cuDeviceGetAttribute(&numa_id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev);
-        if (numa_id < 0) numa_id = 0;
+    // Fail-closed CUDA VMM HOST_NUMA allocation via explicit dlopen("libcuda.so.1"):
+    // NEVER silently fall back to non-GPU-mapped posix_memalign when CUDA VMM is enabled!
+    const auto& api = CudaVmmDriverApi::get();
+    if (!api.ready) return false;
 
-        CUmemAllocationProp prop{};
-        prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
-        prop.location.id   = numa_id;
+    // Ensure the CUDA runtime primary context is initialized and bound on the calling thread.
+    if (cudaFree(nullptr) != cudaSuccess) return false;
 
-        size_t gran = 0u;
-        if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
-            gran == 0u) {
-            gran = static_cast<size_t>(kVmmHugepageBytes);
-        }
-        if (req_bytes > std::numeric_limits<size_t>::max() - (gran - 1u)) return false;
-        const size_t aligned = (req_bytes + gran - 1u) & ~(gran - 1u);
+    CUdevice dev = 0;
+    if (api.ctx_dev(&dev) != CUDA_SUCCESS) return false;
 
-        CUdeviceptr dptr = 0;
-        CUmemGenericAllocationHandle handle = 0;
-        if (cuMemAddressReserve(&dptr, aligned, gran, 0, 0) == CUDA_SUCCESS) {
-            if (cuMemCreate(&handle, aligned, &prop, 0) == CUDA_SUCCESS) {
-                if (cuMemMap(dptr, aligned, 0, handle, 0) == CUDA_SUCCESS) {
-                    CUmemAccessDesc access[2]{};
-                    access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-                    access[0].location.id   = dev;
-                    access[0].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                    access[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
-                    access[1].location.id   = numa_id;
-                    access[1].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                    if (cuMemSetAccess(dptr, aligned, access, 2) == CUDA_SUCCESS) {
-                        ptr_         = reinterpret_cast<void*>(dptr);
-                        req_bytes_   = req_bytes;
-                        alloc_bytes_ = aligned;
-                        vmm_handle_  = static_cast<uint64_t>(handle);
-                        is_cuda_vmm_ = true;
-                        if (zero_init) std::memset(ptr_, 0, aligned);
-                        return true;
-                    }
-                    cuMemUnmap(dptr, aligned);
-                }
-                cuMemRelease(handle);
-            }
-            cuMemAddressFree(dptr, aligned);
-        }
+    int vmm_supported = 0;
+    if (api.dev_attr(&vmm_supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev) != CUDA_SUCCESS ||
+        vmm_supported == 0) {
         return false;
     }
-#endif
 
+    int numa_id = -1;
+    if (api.dev_attr(&numa_id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev) != CUDA_SUCCESS || numa_id < 0) {
+        numa_id = 0;
+    }
+
+    CUmemAllocationProp prop{};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    prop.location.id   = numa_id;
+
+    size_t gran = 0u;
+    if (api.get_gran(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0u) {
+        return false;
+    }
+    if (req_bytes > std::numeric_limits<size_t>::max() - (gran - 1u)) return false;
+    const size_t aligned = (req_bytes + gran - 1u) & ~(gran - 1u);
+    if (for_uring_register && static_cast<uint64_t>(aligned) > kMaxRegisteredBufBytes) {
+        return false;
+    }
+
+    CUdeviceptr dptr = 0;
+    CUmemGenericAllocationHandle handle = 0;
+    if (api.addr_res(&dptr, aligned, gran, 0, 0ULL) != CUDA_SUCCESS || dptr == 0) {
+        return false;
+    }
+    if (api.create(&handle, aligned, &prop, 0ULL) != CUDA_SUCCESS) {
+        (void)api.addr_free(dptr, aligned);
+        return false;
+    }
+    if (api.map(dptr, aligned, 0u, handle, 0ULL) != CUDA_SUCCESS) {
+        (void)api.release(handle);
+        (void)api.addr_free(dptr, aligned);
+        return false;
+    }
+
+    CUmemAccessDesc access[2]{};
+    access[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access[0].location.id   = static_cast<int>(dev);
+    access[0].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    access[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    access[1].location.id   = numa_id;
+    access[1].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (api.set_acc(dptr, aligned, access, 2u) != CUDA_SUCCESS) {
+        (void)api.unmap(dptr, aligned);
+        (void)api.release(handle);
+        (void)api.addr_free(dptr, aligned);
+        return false;
+    }
+
+    ptr_         = reinterpret_cast<void*>(dptr);
+    req_bytes_   = req_bytes;
+    alloc_bytes_ = aligned;
+    vmm_handle_  = static_cast<uint64_t>(handle);
+    is_cuda_vmm_ = true;
+    quarantined_ = false;
+    if (zero_init) std::memset(ptr_, 0, aligned);
+    return true;
+#else
     constexpr size_t kAlign = kTmaAlignBytes; // 64 KiB O_DIRECT & TMA alignment
     if (req_bytes > std::numeric_limits<size_t>::max() - (kAlign - 1u)) return false;
     const size_t aligned = (req_bytes + kAlign - 1u) & ~(kAlign - 1u);
+    if (for_uring_register && static_cast<uint64_t>(aligned) > kMaxRegisteredBufBytes) {
+        return false;
+    }
     void* p = nullptr;
     if (::posix_memalign(&p, kAlign, aligned) != 0 || !p) return false;
     if (zero_init) std::memset(p, 0, aligned);
@@ -186,24 +258,43 @@ bool Tp2HostNumaSlab::alloc(size_t req_bytes, bool zero_init) noexcept {
     alloc_bytes_ = aligned;
     vmm_handle_  = 0ULL;
     is_cuda_vmm_ = false;
+    quarantined_ = false;
     return true;
+#endif
 }
 
 void Tp2HostNumaSlab::free() noexcept {
-    if (!ptr_) return;
-#if defined(DS41_ENABLE_CUDA_VMM)
-    if (is_cuda_vmm_) {
-        const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr_);
-        cuMemUnmap(dptr, alloc_bytes_);
-        if (vmm_handle_ != 0ULL) {
-            cuMemRelease(static_cast<CUmemGenericAllocationHandle>(vmm_handle_));
-        }
-        cuMemAddressFree(dptr, alloc_bytes_);
+    if (!ptr_) {
+        quarantined_ = false;
+        return;
+    }
+    if (quarantined_) {
+        // Intentionally leak quarantined backing allocation so in-flight kernel DMA cannot UAF.
         ptr_         = nullptr;
         req_bytes_   = 0u;
         alloc_bytes_ = 0u;
         vmm_handle_  = 0ULL;
         is_cuda_vmm_ = false;
+        quarantined_ = false;
+        return;
+    }
+#if defined(DS41_ENABLE_CUDA_VMM)
+    if (is_cuda_vmm_) {
+        const auto& api = CudaVmmDriverApi::get();
+        if (api.ready) {
+            const CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr_);
+            (void)api.unmap(dptr, alloc_bytes_);
+            if (vmm_handle_ != 0ULL) {
+                (void)api.release(static_cast<CUmemGenericAllocationHandle>(vmm_handle_));
+            }
+            (void)api.addr_free(dptr, alloc_bytes_);
+        }
+        ptr_         = nullptr;
+        req_bytes_   = 0u;
+        alloc_bytes_ = 0u;
+        vmm_handle_  = 0ULL;
+        is_cuda_vmm_ = false;
+        quarantined_ = false;
         return;
     }
 #endif
@@ -213,6 +304,7 @@ void Tp2HostNumaSlab::free() noexcept {
     alloc_bytes_ = 0u;
     vmm_handle_  = 0ULL;
     is_cuda_vmm_ = false;
+    quarantined_ = false;
 }
 
 // ============================================================================
@@ -246,21 +338,25 @@ inline int sys_io_uring_enter_timeout(
     int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags, int64_t timeout_ns
 ) noexcept {
 #if defined(IORING_ENTER_EXT_ARG)
-    if (timeout_ns > 0) {
-        KernelTimespec ts{};
-        ts.tv_sec  = timeout_ns / 1000000000LL;
-        ts.tv_nsec = timeout_ns % 1000000000LL;
-        struct io_uring_getevents_arg arg{};
-        arg.sigmask    = 0u;
-        arg.sigmask_sz = _NSIG / 8;
-        arg.ts         = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ts));
-        return static_cast<int>(::syscall(
-            __NR_io_uring_enter, fd, to_submit, min_complete,
-            flags | IORING_ENTER_EXT_ARG, &arg, sizeof(arg)));
+    if (timeout_ns <= 0) {
+        errno = EINVAL;
+        return -1;
     }
+    KernelTimespec ts{};
+    ts.tv_sec  = timeout_ns / 1000000000LL;
+    ts.tv_nsec = timeout_ns % 1000000000LL;
+    struct io_uring_getevents_arg arg{};
+    arg.sigmask    = 0u;
+    arg.sigmask_sz = _NSIG / 8;
+    arg.ts         = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ts));
+    return static_cast<int>(::syscall(
+        __NR_io_uring_enter, fd, to_submit, min_complete,
+        flags | IORING_ENTER_EXT_ARG, &arg, sizeof(arg)));
+#else
+    (void)fd; (void)to_submit; (void)min_complete; (void)flags; (void)timeout_ns;
+    errno = ENOSYS;
+    return -1;
 #endif
-    (void)timeout_ns;
-    return sys_io_uring_enter_basic(fd, to_submit, min_complete, flags);
 }
 
 class LinuxUringBackend final : public INvmeUringBackend {
@@ -284,6 +380,15 @@ public:
             ring_fd_ = -1;
             return false;
         }
+#if defined(IORING_FEAT_EXT_ARG)
+        if ((p.features & IORING_FEAT_EXT_ARG) == 0u) {
+            // Fail closed: kernel lacks bounded EXT_ARG GETEVENTS timeout support.
+            close_ring();
+            return false;
+        }
+#endif
+        inflight_sqes_       = 0u;
+        buffers_quarantined_ = false;
 
         sq_sz_ = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
         cq_sz_ = p.cq_off.cqes  + p.cq_entries * sizeof(struct io_uring_cqe);
@@ -357,13 +462,34 @@ public:
     }
 
     void close_ring() noexcept override {
+        if (is_open() && inflight_sqes_ > 0u) {
+            cancel_all_inflight();
+        }
         if (ring_fd_ >= 0 && registered_files_) {
-            (void)sys_io_uring_register(ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0u);
+            if (sys_io_uring_register(ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0u) != 0 && errno == EBUSY) {
+                reap_bounded_drain(200000000ULL);
+                (void)sys_io_uring_register(ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0u);
+            }
             registered_files_ = false;
             registered_fd_    = -1;
         }
         if (ring_fd_ >= 0 && registered_bufs_) {
-            (void)sys_io_uring_register(ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+            bool unreg_ok = false;
+            const uint64_t deadline = steady_now_ns() + 500000000ULL; // 500 ms bounded retry
+            while (true) {
+                if (sys_io_uring_register(ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0u) == 0) {
+                    unreg_ok = true;
+                    break;
+                }
+                if (errno != EBUSY || steady_now_ns() >= deadline) {
+                    break;
+                }
+                reap_bounded_drain(50000000ULL); // Drain any straggler CQEs for up to 50 ms
+            }
+            if (!unreg_ok) {
+                // Kernel DMA may still pin registered pages -> caller MUST quarantine backing slabs!
+                buffers_quarantined_ = true;
+            }
             registered_bufs_ = false;
         }
         if (sqes_) {
@@ -388,9 +514,12 @@ public:
             ::close(ring_fd_);
             ring_fd_ = -1;
         }
-        data_fd_    = -1;
-        sq_entries_ = 0u;
+        data_fd_       = -1;
+        sq_entries_    = 0u;
+        inflight_sqes_ = 0u;
     }
+
+    bool buffers_quarantined() const noexcept override { return buffers_quarantined_; }
 
     bool is_open() const noexcept override {
         return ring_fd_ >= 0 && sqes_ != nullptr && sq_ptr_ != nullptr && cq_ptr_ != nullptr;
@@ -448,6 +577,7 @@ public:
                 out_fault = NvmeFaultCode::IoError;
                 return false;
             }
+            inflight_sqes_ += s;
             to_submit = (s >= to_submit) ? 0u : (to_submit - s);
         }
         return true;
@@ -480,6 +610,7 @@ public:
             }
             if (reaped > 0u) {
                 __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+                inflight_sqes_ = (inflight_sqes_ > reaped) ? (inflight_sqes_ - reaped) : 0u;
             }
         };
 
@@ -496,33 +627,24 @@ public:
             }
         }
 
-        // 2. Blocking IORING_ENTER_GETEVENTS fallback with 15 s EXT_ARG timeout
-        const uint64_t deadline_ns =
-            steady_now_ns() + static_cast<uint64_t>(cfg_.enter_timeout_ms) * 1000000ULL;
-        bool ext_arg_ok = true;
+        // 2. Blocking IORING_ENTER_GETEVENTS strictly with bounded EXT_ARG timeout.
+        // NEVER fall back to timeout-less GETEVENTS on EINVAL — fail closed instead!
+        const uint64_t eff_timeout_ms = (cfg_.enter_timeout_ms > 0u)
+                                            ? static_cast<uint64_t>(cfg_.enter_timeout_ms)
+                                            : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
+        const uint64_t deadline_ns = steady_now_ns() + eff_timeout_ms * 1000000ULL;
         while (out_cqes.size() < want_count) {
             reap_ready();
             if (out_cqes.size() >= want_count) return true;
 
             const uint64_t now = steady_now_ns();
-            if (cfg_.enter_timeout_ms > 0u && now >= deadline_ns) {
+            if (now >= deadline_ns) {
                 out_fault = NvmeFaultCode::Timeout;
                 return false;
             }
-            const int64_t rem_ns = (cfg_.enter_timeout_ms > 0u)
-                                       ? static_cast<int64_t>(std::max<uint64_t>(1000000ULL, deadline_ns - now))
-                                       : 0LL;
+            const int64_t rem_ns = static_cast<int64_t>(std::max<uint64_t>(1000000ULL, deadline_ns - now));
             const uint32_t rem = want_count - static_cast<uint32_t>(out_cqes.size());
-            int rc = -1;
-            if (ext_arg_ok && rem_ns > 0) {
-                rc = sys_io_uring_enter_timeout(ring_fd_, 0u, rem, IORING_ENTER_GETEVENTS, rem_ns);
-                if (rc < 0 && errno == EINVAL) {
-                    ext_arg_ok = false;
-                    rc = sys_io_uring_enter_basic(ring_fd_, 0u, rem, IORING_ENTER_GETEVENTS);
-                }
-            } else {
-                rc = sys_io_uring_enter_basic(ring_fd_, 0u, rem, IORING_ENTER_GETEVENTS);
-            }
+            const int rc = sys_io_uring_enter_timeout(ring_fd_, 0u, rem, IORING_ENTER_GETEVENTS, rem_ns);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 if (errno == ETIME || errno == ETIMEDOUT) {
@@ -531,6 +653,7 @@ public:
                     out_fault = NvmeFaultCode::Timeout;
                     return false;
                 }
+                // Fail closed on EINVAL / ENOSYS / EIO (no unbounded blocking fallback!)
                 out_fault = NvmeFaultCode::IoError;
                 return false;
             }
@@ -562,36 +685,71 @@ public:
         }
         if (reaped > 0u) {
             __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+            inflight_sqes_ = (inflight_sqes_ > reaped) ? (inflight_sqes_ - reaped) : 0u;
         }
         return true;
     }
 
     void cancel_all_inflight() noexcept override {
-#if defined(IORING_OP_ASYNC_CANCEL) && defined(IORING_ASYNC_CANCEL_ANY)
         if (!is_open()) return;
+#if defined(IORING_ASYNC_CANCEL_ANY) && defined(IORING_ASYNC_CANCEL_ALL)
         uint32_t tail = *sq_tail_;
         const uint32_t head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
-        if ((tail - head) >= sq_entries_) return;
-        const uint32_t idx = tail & sq_mask_;
-        struct io_uring_sqe& sqe = sqes_[idx];
-        std::memset(&sqe, 0, sizeof(sqe));
-        sqe.opcode       = IORING_OP_ASYNC_CANCEL;
-        sqe.cancel_flags = IORING_ASYNC_CANCEL_ANY;
-        sqe.user_data    = kPadTag;
-        sq_array_[idx]   = idx;
-        __atomic_store_n(sq_tail_, tail + 1u, __ATOMIC_RELEASE);
-        (void)sys_io_uring_enter_basic(ring_fd_, 1u, 0u, 0u);
+        if ((tail - head) < sq_entries_) {
+            const uint32_t idx = tail & sq_mask_;
+            struct io_uring_sqe& sqe = sqes_[idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode       = IORING_OP_ASYNC_CANCEL;
+            sqe.cancel_flags = IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL;
+            sqe.user_data    = kPadTag;
+            sq_array_[idx]   = idx;
+            __atomic_store_n(sq_tail_, tail + 1u, __ATOMIC_RELEASE);
+            const int rc = sys_io_uring_enter_basic(ring_fd_, 1u, 0u, 0u);
+            if (rc > 0) {
+                inflight_sqes_ += static_cast<uint32_t>(rc);
+            }
+        }
 #endif
+        // Reap cancelled CQEs with bounded 2 s deadline before returning so kernel DMA settles!
+        reap_bounded_drain(2000000000ULL);
     }
 
 private:
+    void reap_bounded_drain(uint64_t budget_ns) noexcept {
+        if (!is_open()) return;
+        const uint64_t deadline = steady_now_ns() + budget_ns;
+        while (true) {
+            uint32_t head = *cq_head_;
+            const uint32_t ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+            uint32_t reaped = 0u;
+            while (head != ctail) {
+                ++head;
+                ++reaped;
+            }
+            if (reaped > 0u) {
+                __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+                inflight_sqes_ = (inflight_sqes_ > reaped) ? (inflight_sqes_ - reaped) : 0u;
+            }
+            if (inflight_sqes_ == 0u) break;
+            const uint64_t now = steady_now_ns();
+            if (now >= deadline) break;
+            const int64_t rem_ns = static_cast<int64_t>(std::min<uint64_t>(deadline - now, 50000000ULL));
+            const int rc = sys_io_uring_enter_timeout(ring_fd_, 0u, 1u, IORING_ENTER_GETEVENTS, rem_ns);
+            if (rc < 0 && errno != EINTR && errno != ETIME && errno != ETIMEDOUT) {
+                break;
+            }
+        }
+    }
+
     UringBackendConfig   cfg_{};
-    int                  ring_fd_          = -1;
-    int                  data_fd_          = -1;
-    int                  registered_fd_    = -1;
-    bool                 registered_bufs_  = false;
-    bool                 registered_files_ = false;
-    uint32_t             sq_entries_       = 0u;
+    int                  ring_fd_             = -1;
+    int                  data_fd_             = -1;
+    int                  registered_fd_       = -1;
+    bool                 registered_bufs_     = false;
+    bool                 registered_files_    = false;
+    bool                 buffers_quarantined_ = false;
+    uint32_t             sq_entries_          = 0u;
+    uint32_t             inflight_sqes_       = 0u;
     void*                sq_ptr_           = nullptr;
     void*                cq_ptr_           = nullptr;
     size_t               sq_sz_            = 0u;
@@ -805,7 +963,9 @@ Sha256Digest sha256_bytes(const uint8_t* data, size_t len) noexcept {
 }
 
 // ============================================================================
-// rank{r}.experts.bin Atomic Writer, Manifest Loader & Boot SHA-256 Verifier
+// Hardened O_DIRECT Experts File Open (O_NOFOLLOW | O_CLOEXEC + S_ISREG)
+// (Canonical DS41EXPB v1 header/table/SHA-256 routines live in
+//  include/ds41_tp2_experts_format.hpp.)
 // ============================================================================
 
 int open_experts_file_direct(
@@ -813,287 +973,7 @@ int open_experts_file_direct(
     bool allow_buffered_fallback,
     bool* out_o_direct_active
 ) noexcept {
-    if (out_o_direct_active) *out_o_direct_active = false;
-    int flags = O_RDONLY;
-#if defined(O_CLOEXEC)
-    flags |= O_CLOEXEC;
-#endif
-#if defined(__linux__) && defined(O_DIRECT)
-    int fd = ::open(path.c_str(), flags | O_DIRECT);
-    if (fd >= 0) {
-        if (out_o_direct_active) *out_o_direct_active = true;
-        return fd;
-    }
-    if (!allow_buffered_fallback || (errno != EINVAL && errno != EOPNOTSUPP)) {
-        return -1;
-    }
-#else
-    (void)allow_buffered_fallback;
-#endif
-    return ::open(path.c_str(), flags);
-}
-
-bool write_experts_file_atomic(
-    const std::string& path,
-    uint32_t rank,
-    uint32_t num_layers,
-    uint32_t num_experts,
-    uint64_t expert_slot_bytes,
-    const Sha256Digest& checkpoint_sha256,
-    uint64_t order_digest_u64,
-    const std::function<void(uint32_t layer, uint32_t eid, uint8_t* dst, size_t len)>& fill_fn,
-    std::string* err_out
-) {
-    if (err_out) err_out->clear();
-    if (rank >= kWorldSizeTp2 || num_layers == 0u || num_experts == 0u ||
-        expert_slot_bytes == 0ULL || (expert_slot_bytes % kPageBytes) != 0ULL || !fill_fn) {
-        if (err_out) *err_out = "invalid write_experts_file_atomic arguments";
-        return false;
-    }
-
-    const uint64_t total_experts = static_cast<uint64_t>(num_layers) * static_cast<uint64_t>(num_experts);
-    const uint64_t data_off      = kTmaAlignBytes; // 64 KiB aligned payload start
-    const uint64_t payload_bytes = total_experts * expert_slot_bytes;
-    const uint64_t manifest_off  = data_off + payload_bytes;
-    const uint64_t manifest_sz   = total_experts * sizeof(Sha256Digest);
-    const uint64_t total_sz      = manifest_off + manifest_sz;
-
-    Tp2ExpertsFileHeader hdr{};
-    std::memcpy(hdr.magic, kExpertsFileMagic, sizeof(hdr.magic));
-    hdr.version           = 1u;
-    hdr.rank              = rank;
-    hdr.world_size        = kWorldSizeTp2;
-    hdr.num_layers        = num_layers;
-    hdr.num_experts       = num_experts;
-    hdr.flags             = 0u;
-    hdr.expert_slot_bytes = expert_slot_bytes;
-    hdr.data_offset       = data_off;
-    hdr.manifest_offset   = manifest_off;
-    hdr.total_file_bytes  = total_sz;
-    std::memcpy(hdr.checkpoint_sha256, checkpoint_sha256.bytes.data(), 32u);
-    hdr.order_digest_u64  = order_digest_u64;
-
-    const std::string tmp_path = path + ".tmp";
-    int open_flags = O_WRONLY | O_CREAT | O_TRUNC;
-#if defined(O_CLOEXEC)
-    open_flags |= O_CLOEXEC;
-#endif
-    const int fd = ::open(tmp_path.c_str(), open_flags, 0644);
-    if (fd < 0) {
-        if (err_out) *err_out = "failed to open temporary experts file";
-        return false;
-    }
-
-    std::vector<uint8_t> hdr_pad(static_cast<size_t>(data_off), 0u);
-    std::memcpy(hdr_pad.data(), &hdr, sizeof(hdr));
-    if (!write_all_exact(fd, hdr_pad.data(), hdr_pad.size())) {
-        ::close(fd);
-        (void)::unlink(tmp_path.c_str());
-        if (err_out) *err_out = "failed writing header";
-        return false;
-    }
-
-    std::vector<uint8_t> blob(static_cast<size_t>(expert_slot_bytes), 0u);
-    std::vector<Sha256Digest> manifest;
-    manifest.reserve(static_cast<size_t>(total_experts));
-
-    for (uint32_t l = 0u; l < num_layers; ++l) {
-        for (uint32_t e = 0u; e < num_experts; ++e) {
-            std::memset(blob.data(), 0, blob.size());
-            fill_fn(l, e, blob.data(), blob.size());
-            manifest.push_back(sha256_bytes(blob.data(), blob.size()));
-            if (!write_all_exact(fd, blob.data(), blob.size())) {
-                ::close(fd);
-                (void)::unlink(tmp_path.c_str());
-                if (err_out) *err_out = "failed writing expert payload";
-                return false;
-            }
-        }
-    }
-
-    if (!write_all_exact(fd, manifest.data(), manifest.size() * sizeof(Sha256Digest))) {
-        ::close(fd);
-        (void)::unlink(tmp_path.c_str());
-        if (err_out) *err_out = "failed writing SHA-256 manifest";
-        return false;
-    }
-
-    if (::fsync(fd) != 0) {
-        ::close(fd);
-        (void)::unlink(tmp_path.c_str());
-        if (err_out) *err_out = "fsync failed on temporary experts file";
-        return false;
-    }
-    ::close(fd);
-
-    if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-        (void)::unlink(tmp_path.c_str());
-        if (err_out) *err_out = "atomic rename failed for experts file";
-        return false;
-    }
-    return true;
-}
-
-bool load_experts_file_manifest(
-    const std::string& path,
-    uint32_t expected_rank,
-    const Sha256Digest& expected_checkpoint_sha256,
-    Tp2ExpertsFileHeader& out_hdr,
-    std::vector<Sha256Digest>& out_expert_sha256s,
-    std::string* err_out
-) {
-    if (err_out) err_out->clear();
-    out_hdr = Tp2ExpertsFileHeader{};
-    out_expert_sha256s.clear();
-
-    int open_flags = O_RDONLY;
-#if defined(O_CLOEXEC)
-    open_flags |= O_CLOEXEC;
-#endif
-    const int fd = ::open(path.c_str(), open_flags);
-    if (fd < 0) {
-        if (err_out) *err_out = "cannot open experts file";
-        return false;
-    }
-
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(Tp2ExpertsFileHeader))) {
-        ::close(fd);
-        if (err_out) *err_out = "experts file too small or fstat failed";
-        return false;
-    }
-    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
-
-    Tp2ExpertsFileHeader hdr{};
-    if (!pread_all_exact(fd, &hdr, sizeof(hdr), 0ULL)) {
-        ::close(fd);
-        if (err_out) *err_out = "failed reading experts header";
-        return false;
-    }
-
-    if (std::memcmp(hdr.magic, kExpertsFileMagic, sizeof(hdr.magic)) != 0 ||
-        hdr.version != 1u ||
-        hdr.world_size != kWorldSizeTp2 ||
-        hdr.rank != expected_rank ||
-        hdr.num_layers == 0u || hdr.num_layers > kNumLayers ||
-        hdr.num_experts == 0u || hdr.num_experts > kNumExperts ||
-        hdr.expert_slot_bytes == 0ULL || (hdr.expert_slot_bytes % kPageBytes) != 0ULL) {
-        ::close(fd);
-        if (err_out) *err_out = "invalid experts header magic/version/geometry";
-        return false;
-    }
-
-    if (std::memcmp(hdr.checkpoint_sha256, expected_checkpoint_sha256.bytes.data(), 32u) != 0) {
-        ::close(fd);
-        if (err_out) *err_out = "experts file checkpoint_sha256 mismatch";
-        return false;
-    }
-
-    // Strict canonical offset & total file size equality checks (prevents shifted/truncated tables!)
-    const uint64_t total_experts = static_cast<uint64_t>(hdr.num_layers) * static_cast<uint64_t>(hdr.num_experts);
-    const uint64_t exp_data_off  = kTmaAlignBytes;
-    if (hdr.expert_slot_bytes > std::numeric_limits<uint64_t>::max() / total_experts) {
-        ::close(fd);
-        if (err_out) *err_out = "experts file byte size overflow";
-        return false;
-    }
-    const uint64_t payload_sz   = total_experts * hdr.expert_slot_bytes;
-    const uint64_t exp_man_off  = exp_data_off + payload_sz;
-    const uint64_t exp_man_sz   = total_experts * sizeof(Sha256Digest);
-    const uint64_t exp_total_sz = exp_man_off + exp_man_sz;
-
-    if (hdr.data_offset != exp_data_off ||
-        hdr.manifest_offset != exp_man_off ||
-        hdr.total_file_bytes != exp_total_sz ||
-        fsz != exp_total_sz) {
-        ::close(fd);
-        if (err_out) *err_out = "experts file canonical offset or size mismatch";
-        return false;
-    }
-
-    std::vector<Sha256Digest> manifest(static_cast<size_t>(total_experts));
-    if (!pread_all_exact(fd, manifest.data(), static_cast<size_t>(exp_man_sz), hdr.manifest_offset)) {
-        ::close(fd);
-        if (err_out) *err_out = "failed reading experts SHA-256 manifest";
-        return false;
-    }
-    ::close(fd);
-
-    out_hdr            = hdr;
-    out_expert_sha256s = std::move(manifest);
-    return true;
-}
-
-bool verify_experts_file_boot_sha256(
-    const std::string& path,
-    const Tp2ExpertsFileHeader& hdr,
-    const std::vector<Sha256Digest>& expected_expert_sha256s,
-    uint64_t* out_verified_experts,
-    std::string* err_out
-) {
-    if (out_verified_experts) *out_verified_experts = 0ULL;
-    if (err_out) err_out->clear();
-
-    const uint64_t total_experts =
-        static_cast<uint64_t>(hdr.num_layers) * static_cast<uint64_t>(hdr.num_experts);
-    if (total_experts == 0ULL || expected_expert_sha256s.size() != total_experts ||
-        hdr.expert_slot_bytes == 0ULL || (hdr.expert_slot_bytes % kPageBytes) != 0ULL) {
-        if (err_out) *err_out = "invalid manifest size for boot SHA-256 verification";
-        return false;
-    }
-
-    const int fd = open_experts_file_direct(path, /*allow_buffered_fallback=*/true);
-    if (fd < 0) {
-        if (err_out) *err_out = "cannot open experts file for boot SHA-256 verification";
-        return false;
-    }
-
-    // Stream in bounded 1 MiB aligned bounce chunks so boot verification never bloats RAM or page cache.
-    const size_t chunk_cap = static_cast<size_t>(std::min<uint64_t>(hdr.expert_slot_bytes, 1024ULL * 1024ULL));
-    Tp2HostNumaSlab bounce;
-    if (!bounce.alloc(chunk_cap, false)) {
-        ::close(fd);
-        if (err_out) *err_out = "failed allocating aligned bounce buffer for boot SHA-256";
-        return false;
-    }
-
-    uint64_t verified = 0ULL;
-    for (uint32_t l = 0u; l < hdr.num_layers; ++l) {
-        for (uint32_t e = 0u; e < hdr.num_experts; ++e) {
-            const uint64_t base_off = experts_file_blob_offset(hdr, l, e);
-            Sha256Hasher hasher;
-            uint64_t rem = hdr.expert_slot_bytes;
-            uint64_t pos = 0ULL;
-            while (rem > 0ULL) {
-                const size_t take = static_cast<size_t>(std::min<uint64_t>(rem, chunk_cap));
-                if (!pread_all_exact(fd, bounce.data(), take, base_off + pos)) {
-                    ::close(fd);
-                    if (err_out) *err_out = "short read during boot SHA-256 verification";
-                    return false;
-                }
-                hasher.update(bounce.bytes_ptr(), take);
-                pos += take;
-                rem -= take;
-            }
-            const Sha256Digest got = hasher.finish();
-            const size_t idx = static_cast<size_t>(l) * hdr.num_experts + e;
-            if (got != expected_expert_sha256s[idx]) {
-                ::close(fd);
-                if (err_out) {
-                    char msg[128];
-                    std::snprintf(msg, sizeof(msg),
-                                  "boot SHA-256 mismatch at layer %u expert %u", l, e);
-                    *err_out = msg;
-                }
-                return false;
-            }
-            ++verified;
-        }
-    }
-
-    ::close(fd);
-    if (out_verified_experts) *out_verified_experts = verified;
-    return true;
+    return open_expb_fd_readonly(path, /*use_o_direct=*/true, allow_buffered_fallback, out_o_direct_active);
 }
 
 } // namespace ds41::tp2

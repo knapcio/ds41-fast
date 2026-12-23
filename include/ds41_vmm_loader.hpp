@@ -1,5 +1,6 @@
 #pragma once
 #include "ds41_pack.h"
+#include "ds41_tp2_experts_format.hpp"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -20,69 +21,41 @@ namespace ds41::pack {
 //     selected sections (e.g. `1u << SEC_MOE_EXPERTS`) into `slab_` while still
 //     loading static non-MoE sections + pinned `3.2 GiB` DSpark experts, and
 //     stream-verifying SHA-256 of skipped sections at boot (fail-closed).
-//   - `load_and_validate_experts_bin_meta()` strictly validates `DS41ORD1`
-//     `rank{r}.experts.bin` headers, 9.000 MiB alignment, permutation bijections,
-//     SHA-256 table checksums, checkpoint binding, and file bounds.
+//   - `load_and_validate_experts_bin_meta()` parses and strictly validates the
+//     canonical `DS41EXPB` v1 `rank{r}.experts.bin` format (defined in
+//     `ds41_tp2_experts_format.hpp`), checking 9.000 MiB / mod-8 alignment,
+//     per-layer bijection, `order_sha256`, checkpoint binding, 16 MiB table cap,
+//     `O_NOFOLLOW` + `S_ISREG`, and optional streaming boot SHA-256 + zero-pad
+//     verification.
 //   - Zero behavior change when `skip_section_mask == 0` (TP=4 and TP=3 untouched).
 // ============================================================================
 
-inline constexpr char     kExpertsOrdMagic[8]   = {'D','S','4','1','O','R','D','1'};
-inline constexpr uint32_t kExpertsOrdVersion    = 1u;
-inline constexpr uint64_t kTp2ExpertSlotBytes   = 9437184ULL; // 9.000 MiB = 72 x 128 KiB (mod-8 MDTS aligned)
-
-#pragma pack(push, 1)
-struct ExpertsOrdHeader {
-    char     magic[8];
-    uint32_t version;
-    uint32_t world_size;
-    uint32_t rank;
-    uint32_t num_moe_layers;
-    uint32_t num_experts;
-    uint32_t reserved0;
-    uint64_t expert_stride_bytes;
-    uint64_t table_offset;
-    uint64_t data_offset;
-    uint64_t total_file_bytes;
-    uint8_t  checkpoint_sha256[32];
-    uint8_t  table_sha256[32];
-};
-static_assert(sizeof(ExpertsOrdHeader) == 128, "ExpertsOrdHeader layout mismatch");
-#pragma pack(pop)
+inline constexpr uint64_t kTp2ExpertSlotBytes = ds41::tp2::kExpbTp2BlobStrideBytes; // 9,437,184 B (9.000 MiB)
 
 struct ExpertsBinMeta {
-    ExpertsOrdHeader      hdr{};
-    std::vector<uint32_t> hot_count;        // [num_moe_layers]
-    std::vector<uint16_t> disk_slot_of;     // [num_moe_layers * num_experts]
-    std::vector<uint16_t> eid_of_disk_slot; // [num_moe_layers * num_experts]
+    ds41::tp2::Ds41ExpbIndex index{};
+
+    const ds41::tp2::Ds41ExpbHeader& hdr() const noexcept { return index.hdr; }
+    bool valid() const noexcept { return index.valid(); }
 
     uint16_t disk_slot(uint32_t layer, uint16_t eid) const noexcept {
-        if (layer >= hdr.num_moe_layers || eid >= hdr.num_experts) return 0u;
-        return disk_slot_of[static_cast<size_t>(layer) * hdr.num_experts + eid];
+        return index.disk_slot(layer, eid);
     }
 
     uint16_t expert_id(uint32_t layer, uint16_t slot) const noexcept {
-        if (layer >= hdr.num_moe_layers || slot >= hdr.num_experts) return 0u;
-        return eid_of_disk_slot[static_cast<size_t>(layer) * hdr.num_experts + slot];
+        return index.expert_id(layer, slot);
     }
 
     uint64_t expert_file_offset(uint32_t layer, uint16_t eid) const noexcept {
-        if (layer >= hdr.num_moe_layers || eid >= hdr.num_experts) return 0ULL;
-        const uint64_t slot = static_cast<uint64_t>(disk_slot(layer, eid));
-        const uint64_t idx  = static_cast<uint64_t>(layer) * hdr.num_experts + slot;
-        return hdr.data_offset + idx * hdr.expert_stride_bytes;
+        return index.byte_offset(layer, eid);
     }
 
-    uint64_t layer_cold_tail_offset(uint32_t layer) const noexcept {
-        if (layer >= hdr.num_moe_layers) return 0ULL;
-        const uint64_t hot = static_cast<uint64_t>(hot_count[layer]);
-        const uint64_t idx = static_cast<uint64_t>(layer) * hdr.num_experts + hot;
-        return hdr.data_offset + idx * hdr.expert_stride_bytes;
+    uint64_t layer_cold_tail_offset(uint32_t layer, uint32_t hot_count) const noexcept {
+        return index.layer_cold_tail_offset(layer, hot_count);
     }
 
-    uint64_t layer_cold_tail_bytes(uint32_t layer) const noexcept {
-        if (layer >= hdr.num_moe_layers) return 0ULL;
-        const uint64_t cold = static_cast<uint64_t>(hdr.num_experts - hot_count[layer]);
-        return cold * hdr.expert_stride_bytes;
+    uint64_t layer_cold_tail_bytes(uint32_t layer, uint32_t hot_count) const noexcept {
+        return index.layer_cold_tail_bytes(layer, hot_count);
     }
 };
 
@@ -133,20 +106,27 @@ public:
     SectionSummary section_summary(SectionKind sec) const;
     const std::vector<TensorEntry>& entries() const { return entries_; }
 
-    // Validates a companion DS41ORD1 `rank{r}.experts.bin` file against this pack's
-    // `checkpoint_sha256` (if loaded) and strict 9.000 MiB alignment / bounds invariants.
+    // Validates a companion canonical `DS41EXPB` v1 `rank{r}.experts.bin` file against this pack's
+    // `checkpoint_sha256`, `rank`, and `world_size` (if loaded) plus strict alignment & bounds invariants.
     bool validate_experts_bin(
         const std::string& experts_bin_path,
         ExpertsBinMeta& out,
-        bool require_9mib_align = true
+        bool require_tp2_9mib_geometry = false,
+        bool verify_boot_sha256 = false,
+        std::string* err_out = nullptr
     ) const;
 
     static bool load_and_validate_experts_bin_meta(
         const std::string& experts_bin_path,
         const uint8_t* expected_checkpoint_sha256,
         ExpertsBinMeta& out,
-        bool require_9mib_align = true,
-        bool use_o_direct = true
+        bool require_tp2_9mib_geometry = false,
+        bool use_o_direct = true,
+        bool require_mod8_align = true,
+        bool verify_boot_sha256 = false,
+        uint32_t expected_rank = ds41::tp2::kExpbAnyRank,
+        uint32_t expected_world_size = 0u,
+        std::string* err_out = nullptr
     );
 
 private:

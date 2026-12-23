@@ -63,6 +63,8 @@ struct DynamicKDecision {
     double   predicted_tok_per_s      = 0.0;
     bool     clamped_by_layer_cap     = false;
     bool     held_by_hysteresis       = false;
+    bool     needs_scratch_subpass    = false; // True when active_reqs > min_layer_cap / 6 (M*6 > min_layer_cap even at K=0)
+    uint32_t max_reqs_per_pass        = 0u;    // Safe single-pass request cap: min_layer_cap / kTopK
 };
 
 class DynamicKGovernor {
@@ -99,6 +101,14 @@ public:
         cfg_.avg_resident_cap = std::clamp<uint32_t>(avg_resident_cap, 1u, kNumExperts);
         cfg_.min_layer_cap    = std::clamp<uint32_t>(min_layer_cap, kTopK, kNumExperts);
     }
+
+    // Update binding min_layer_cap directly on Elastic Idle-KV Loan transitions.
+    void update_min_layer_cap(uint32_t min_layer_cap) noexcept {
+        cfg_.min_layer_cap = std::clamp<uint32_t>(min_layer_cap, kTopK, kNumExperts);
+    }
+
+    uint32_t min_layer_cap() const noexcept { return cfg_.min_layer_cap; }
+    uint32_t avg_resident_cap() const noexcept { return cfg_.avg_resident_cap; }
 
     // Deterministically observe completed step outcomes (identical inputs on both TP=2 ranks!).
     void observe_step(
@@ -246,6 +256,8 @@ public:
     // Choose optimal lossless speculative depth K for the upcoming step (deterministic across ranks!).
     DynamicKDecision choose_k(uint32_t active_reqs, uint32_t req_max_k = 0xFFFFFFFFu) noexcept {
         DynamicKDecision out{};
+        const uint32_t max_m = cfg_.min_layer_cap / kTopK;
+        out.max_reqs_per_pass = max_m;
         if (active_reqs == 0u) {
             out.chosen_k      = 0u;
             out.verify_rows_m = 0u;
@@ -256,14 +268,24 @@ public:
         const uint32_t ceiling_k = std::min<uint32_t>(cfg_.base_max_k, req_max_k);
         uint32_t max_allowed_k   = ceiling_k;
         bool clamped_cap         = false;
+        bool needs_subpass       = false;
 
         // Single-pass safety clamp: C * (K + 1) * 6 <= min_layer_cap (never trigger over-cap fault!).
+        // When active_reqs > min_layer_cap / 6, even K=0 breaches single-pass cap -> explicitly signal
+        // needs_scratch_subpass so caller splits batch into <= max_reqs_per_pass sub-passes!
         if (cfg_.enforce_single_pass_cap) {
-            const uint32_t max_m = cfg_.min_layer_cap / kTopK;
-            const uint32_t cap_k = (active_reqs <= max_m) ? ((max_m / active_reqs) - 1u) : 0u;
-            if (cap_k < max_allowed_k) {
-                max_allowed_k = cap_k;
-                clamped_cap   = true;
+            if (active_reqs > max_m) {
+                needs_subpass = true;
+                if (0u < max_allowed_k) {
+                    max_allowed_k = 0u;
+                    clamped_cap   = true;
+                }
+            } else {
+                const uint32_t cap_k = (max_m / active_reqs) - 1u;
+                if (cap_k < max_allowed_k) {
+                    max_allowed_k = cap_k;
+                    clamped_cap   = true;
+                }
             }
         }
 
@@ -379,6 +401,8 @@ public:
         out.predicted_tok_per_s      = best_tps;
         out.clamped_by_layer_cap     = clamped_cap;
         out.held_by_hysteresis       = held_hyst;
+        out.needs_scratch_subpass    = needs_subpass;
+        out.max_reqs_per_pass        = max_m;
         return out;
     }
 

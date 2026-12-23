@@ -29,6 +29,8 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp2_experts_format.hpp"
+#include "ds41_tp2_memory_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,55 +39,67 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 namespace ds41::tp2 {
 
+// Outer-shareable DMA coherence fence ensuring host writes (NVMe DMA or slot_table
+// invalidations/publications) into HOST_NUMA unified memory are globally visible to
+// GPU consumers across Grace-Blackwell C2C before atomic publish or VMM unmap.
+inline void host_to_gpu_dma_fence() noexcept {
+#if defined(__aarch64__)
+    asm volatile("dmb osh" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
 // ============================================================================
 // Exact TP=2 DeepSeek-V4.1-Flash-1214 Geometry & 9.000 MiB Aligned Expert Blob
+// (Single source of truth imported from ds41_tp2_experts_format.hpp!)
 // ============================================================================
 
-inline constexpr uint32_t kNumLayers        = static_cast<uint32_t>(ds41::kNumLayers);        // 40
-inline constexpr uint32_t kNumExperts       = static_cast<uint32_t>(ds41::kNumRoutedExperts); // 384
+inline constexpr uint32_t kNumLayers        = kExpbMaxLayers;                                 // 40
+inline constexpr uint32_t kNumExperts       = kExpbMaxExperts;                                // 384
 inline constexpr uint32_t kTopK             = static_cast<uint32_t>(ds41::kTopK);             // 6
 inline constexpr uint32_t kBitmapWords      = (kNumExperts + 63u) / 64u;                      // 6 (6*64=384 exact)
 inline constexpr uint32_t kWorldSizeTp2     = 2u;
-inline constexpr uint32_t kHiddenSize       = static_cast<uint32_t>(ds41::kHiddenSize);       // 5120
-inline constexpr uint32_t kInterRank        = static_cast<uint32_t>(ds41::kMoeInterSize) / kWorldSizeTp2; // 1152
+inline constexpr uint32_t kHiddenSize       = kExpbTp2HiddenSize;                             // 5120
+inline constexpr uint32_t kInterRank        = kExpbTp2InterRank;                              // 1152
 
 static_assert(kNumLayers == 40u, "TP=2 cache expects 40 MoE layers");
 static_assert(kNumExperts == 384u, "TP=2 cache expects 384 routed experts per layer");
 static_assert(kBitmapWords * 64u == kNumExperts, "Bitmap words must cover kNumExperts exactly");
 static_assert(kInterRank == 1152u, "TP=2 I_rank must be 1152");
 
-// Contiguous single-base-pointer TP=2 routed expert blob:
+// Contiguous single-base-pointer TP=2 routed expert blob (from ds41_tp2_experts_format.hpp):
 //   [w1.weight, w3.weight, w2.weight, w1.scale, w3.scale, w2.scale, zero pad]
 // Padded to 9.000 MiB = 9,437,184 B = 72 x 128 KiB = 9 x 8 mod-8 exact!
-inline constexpr uint64_t kExpertW1Bytes    = 2949120ULL; // [1152, 2560] MXFP4 (45 * 64 KiB)
-inline constexpr uint64_t kExpertW3Bytes    = 2949120ULL; // [1152, 2560] MXFP4 (45 * 64 KiB)
-inline constexpr uint64_t kExpertW2Bytes    = 2949120ULL; // [5120,  576] MXFP4 (45 * 64 KiB)
-inline constexpr uint64_t kExpertS1Bytes    = 184320ULL;  // [1152,  160] UE8M0 (45 * 4 KiB)
-inline constexpr uint64_t kExpertS3Bytes    = 184320ULL;  // [1152,  160] UE8M0 (45 * 4 KiB)
-inline constexpr uint64_t kExpertS2Bytes    = 184320ULL;  // [5120,   36] UE8M0 (45 * 4 KiB)
+inline constexpr uint64_t kExpertW1Bytes    = kExpbTp2W1Bytes;         // 2,949,120 B
+inline constexpr uint64_t kExpertW3Bytes    = kExpbTp2W3Bytes;         // 2,949,120 B
+inline constexpr uint64_t kExpertW2Bytes    = kExpbTp2W2Bytes;         // 2,949,120 B
+inline constexpr uint64_t kExpertS1Bytes    = kExpbTp2S1Bytes;         //   184,320 B
+inline constexpr uint64_t kExpertS3Bytes    = kExpbTp2S3Bytes;         //   184,320 B
+inline constexpr uint64_t kExpertS2Bytes    = kExpbTp2S2Bytes;         //   184,320 B
 
-inline constexpr uint64_t kOffW1Weight      = 0ULL;
-inline constexpr uint64_t kOffW3Weight      = kOffW1Weight + kExpertW1Bytes;
-inline constexpr uint64_t kOffW2Weight      = kOffW3Weight + kExpertW3Bytes;
-inline constexpr uint64_t kOffW1Scale       = kOffW2Weight + kExpertW2Bytes;
-inline constexpr uint64_t kOffW3Scale       = kOffW1Scale  + kExpertS1Bytes;
-inline constexpr uint64_t kOffW2Scale       = kOffW3Scale  + kExpertS3Bytes;
-inline constexpr uint64_t kExpertRawBytes   = kOffW2Scale  + kExpertS2Bytes; // 9,400,320 B
-inline constexpr uint64_t kExpertSlotBytes  = 9437184ULL;                    // 9.000 MiB (9,216 KiB)
-inline constexpr uint64_t kExpertPadBytes   = kExpertSlotBytes - kExpertRawBytes; // 36,864 B
+inline constexpr uint64_t kOffW1Weight      = kExpbTp2OffW1Weight;
+inline constexpr uint64_t kOffW3Weight      = kExpbTp2OffW3Weight;
+inline constexpr uint64_t kOffW2Weight      = kExpbTp2OffW2Weight;
+inline constexpr uint64_t kOffW1Scale       = kExpbTp2OffW1Scale;
+inline constexpr uint64_t kOffW3Scale       = kExpbTp2OffW3Scale;
+inline constexpr uint64_t kOffW2Scale       = kExpbTp2OffW2Scale;
+inline constexpr uint64_t kExpertRawBytes   = kExpbTp2PayloadBytes;    // 9,400,320 B
+inline constexpr uint64_t kExpertSlotBytes  = kExpbTp2BlobStrideBytes; // 9,437,184 B (9.000 MiB)
+inline constexpr uint64_t kExpertPadBytes   = kExpbTp2TailPadBytes;    //    36,864 B
 
-inline constexpr uint32_t kPageBytes        = 4096u;
-inline constexpr uint32_t kTmaAlignBytes    = 65536u;
-inline constexpr uint32_t kMdtsBytes        = 131072u; // 128 KiB GB10 hardware max_hw_sectors_kb
-inline constexpr uint32_t kIrqModulus       = 8u;      // Gen4 NVMe mod-8 IRQ coalescing alignment
+inline constexpr uint32_t kPageBytes        = kExpbPageBytes;
+inline constexpr uint32_t kTmaAlignBytes    = kExpbTmaAlignBytes;
+inline constexpr uint32_t kMdtsBytes        = kExpbMdtsBytes;          // 128 KiB GB10 hardware max_hw_sectors_kb
+inline constexpr uint32_t kIrqModulus       = kExpbIrqModulus;         // Gen4 NVMe mod-8 IRQ coalescing alignment
 inline constexpr uint32_t kExpertMdtsChunks = static_cast<uint32_t>(kExpertSlotBytes / kMdtsBytes); // 72
 
 static_assert(kExpertRawBytes == 9400320ULL, "TP=2 raw expert byte size mismatch");
@@ -119,10 +133,6 @@ static_assert(kSlabsPerLayer * kSlabSplitSlots >= kNumExperts,
 inline constexpr uint16_t kInvalidExpert = 0xFFFFu;
 inline constexpr int32_t  kNotResident   = -1;
 
-// File format magics for atomic hotset / rank-ordered sidecar loading
-inline constexpr uint64_t kHotsetMagic   = 0x31544F4831345344ULL; // "DS41HOT1"
-inline constexpr uint64_t kOrderMagic    = 0x3144524F31345344ULL; // "DS41ORD1"
-
 enum class PoolBackingMode : uint8_t {
     // Mode A (Recommended Hybrid): hot resident pool in cudaMalloc (1,453 GB/s L2) +
     // cold demand staging ring, double-buffered prefill scratch banks & doorbell in
@@ -150,24 +160,11 @@ inline constexpr uint32_t direct_vmm_buf_index(uint32_t layer, uint32_t slot) no
     return layer * kSlabsPerLayer + slot_sub_slab(slot);
 }
 
-// Calibrated 40-layer non-uniform capacity curve anchored at avg_cap = 280 (exact sum = 11,200).
-// Allocates higher capacity to broad early layers (L0..L3) and trims sharper middle layers (L14/L16).
-inline constexpr std::array<uint16_t, kNumLayers> kCalibratedLayerCaps280 = {
-    348u, 336u, 312u, 304u, 296u, 296u, 288u, 294u, 280u, 288u,
-    278u, 276u, 288u, 276u, 248u, 286u, 242u, 276u, 266u, 288u,
-    292u, 284u, 280u, 276u, 272u, 270u, 268u, 266u, 264u, 262u,
-    266u, 268u, 270u, 272u, 274u, 272u, 270u, 268u, 270u, 270u,
-};
-
-inline constexpr uint32_t kCalibratedBaseAvgCap = 280u;
-inline constexpr uint32_t kDefaultMinLayerFloor = 192u; // Covers M <= 32 single-pass (32 * 6 = 192)
+// Reconciled V2 Recommended safe cap at exact 9.000 MiB (9,437,184 B) stride & Replicated Vision.
+inline constexpr uint32_t kCalibratedBaseAvgCap = 265u;
+inline constexpr uint32_t kDefaultMinLayerFloor = ds41::tp2_budget::kTp2MinLayerCap; // 192 (M <= 32 single-pass)
 
 namespace detail {
-inline constexpr uint64_t sum_calibrated_caps() noexcept {
-    uint64_t s = 0ULL;
-    for (uint32_t l = 0u; l < kNumLayers; ++l) s += kCalibratedLayerCaps280[l];
-    return s;
-}
 inline constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
 inline constexpr uint64_t kFnvPrime  = 1099511628211ULL;
 
@@ -202,11 +199,9 @@ inline constexpr uint64_t fnv_mix_u8(uint64_t h, uint8_t v) noexcept {
 }
 } // namespace detail
 
-static_assert(detail::sum_calibrated_caps() == uint64_t(kNumLayers) * kCalibratedBaseAvgCap,
-              "Calibrated 40-layer cap curve must sum exactly to 40 * 280");
-
 // ============================================================================
-// Deterministic Per-Layer Capacity & Pin Floor Computation
+// Canonical Per-Layer Capacity & Pin Floor Computation
+// (Consumes the single canonical ds41::tp2_budget::compute_nonuniform_layer_caps!)
 // ============================================================================
 
 inline void compute_layer_caps(
@@ -225,62 +220,11 @@ inline void compute_layer_caps(
         return;
     }
 
-    const uint32_t min_floor = std::min<uint32_t>(min_floor_req, clamped_avg);
-    const int32_t  shift     = static_cast<int32_t>(clamped_avg) - static_cast<int32_t>(kCalibratedBaseAvgCap);
-
-    int64_t sum = 0;
-    for (uint32_t l = 0u; l < kNumLayers; ++l) {
-        int32_t v = static_cast<int32_t>(kCalibratedLayerCaps280[l]) + shift;
-        if (v < static_cast<int32_t>(min_floor))   v = static_cast<int32_t>(min_floor);
-        if (v > static_cast<int32_t>(kNumExperts)) v = static_cast<int32_t>(kNumExperts);
-        out_caps[l] = static_cast<uint32_t>(v);
-        sum += v;
-    }
-
-    const int64_t target = static_cast<int64_t>(kNumLayers) * static_cast<int64_t>(clamped_avg);
-    int64_t rem = target - sum;
-    if (rem != 0) {
-        std::array<uint32_t, kNumLayers> prio{};
-        for (uint32_t l = 0u; l < kNumLayers; ++l) prio[l] = l;
-        if (rem > 0) {
-            std::sort(prio.begin(), prio.end(), [](uint32_t a, uint32_t b) noexcept {
-                if (kCalibratedLayerCaps280[a] != kCalibratedLayerCaps280[b]) {
-                    return kCalibratedLayerCaps280[a] > kCalibratedLayerCaps280[b];
-                }
-                return a < b;
-            });
-            while (rem > 0) {
-                bool progressed = false;
-                for (uint32_t l : prio) {
-                    if (rem == 0) break;
-                    if (out_caps[l] < kNumExperts) {
-                        ++out_caps[l];
-                        --rem;
-                        progressed = true;
-                    }
-                }
-                if (!progressed) break;
-            }
-        } else {
-            std::sort(prio.begin(), prio.end(), [](uint32_t a, uint32_t b) noexcept {
-                if (kCalibratedLayerCaps280[a] != kCalibratedLayerCaps280[b]) {
-                    return kCalibratedLayerCaps280[a] < kCalibratedLayerCaps280[b];
-                }
-                return a < b;
-            });
-            while (rem < 0) {
-                bool progressed = false;
-                for (uint32_t l : prio) {
-                    if (rem == 0) break;
-                    if (out_caps[l] > min_floor) {
-                        --out_caps[l];
-                        ++rem;
-                        progressed = true;
-                    }
-                }
-                if (!progressed) break;
-            }
-        }
+    const uint32_t min_floor   = std::clamp<uint32_t>(std::min<uint32_t>(min_floor_req, clamped_avg), 1u, kNumExperts);
+    const uint32_t total_slots = clamped_avg * kNumLayers;
+    const auto weights = ds41::tp2_budget::default_1214_entropy_weights();
+    if (!ds41::tp2_budget::compute_nonuniform_layer_caps(total_slots, weights, out_caps, min_floor)) {
+        out_caps.fill(clamped_avg);
     }
 
     uint32_t mn = kNumExperts;
@@ -362,40 +306,20 @@ inline bool validate_order_table(const LayerOrderTable& order) noexcept {
     return true;
 }
 
-// Parses a DS41HOT1 binary file into a temporary table and swaps into out_order
-// ONLY after every layer's 384-element permutation validates cleanly.
-inline bool load_hotset_order_atomic(const std::string& path, LayerOrderTable& out_order) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    const std::streamoff raw_sz = f.tellg();
-    constexpr size_t kLayerRecU16 = 1u + kNumExperts; // [uint16_t layer_cap, uint16_t eids[384]]
-    constexpr size_t kExpectedBytes = 32u + size_t(kNumLayers) * kLayerRecU16 * sizeof(uint16_t);
-    if (raw_sz != static_cast<std::streamoff>(kExpectedBytes)) return false;
-
-    f.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(kExpectedBytes);
-    if (!f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(kExpectedBytes))) {
+// Extracts a full 40x384 LayerOrderTable directly from a canonical parsed `DS41EXPB` v1 index.
+// Atomic: validates into a temporary table and swaps into `out_order` ONLY on 100% success.
+inline bool extract_layer_order_from_expb(const Ds41ExpbIndex& expb_idx, LayerOrderTable& out_order) noexcept {
+    if (!expb_idx.valid() ||
+        expb_idx.hdr.num_layers != kNumLayers ||
+        expb_idx.hdr.experts_per_layer != kNumExperts) {
         return false;
     }
-
-    uint64_t magic = 0ULL;
-    uint32_t ver = 0u, nl = 0u, ne = 0u;
-    std::memcpy(&magic, buf.data() + 0u, 8u);
-    std::memcpy(&ver,   buf.data() + 8u, 4u);
-    std::memcpy(&nl,    buf.data() + 12u, 4u);
-    std::memcpy(&ne,    buf.data() + 16u, 4u);
-    if (magic != kHotsetMagic || ver != 1u || nl != kNumLayers || ne != kNumExperts) {
-        return false;
-    }
-
     LayerOrderTable tmp{};
-    const uint8_t* base = buf.data() + 32u;
     for (uint32_t l = 0u; l < kNumLayers; ++l) {
-        const uint8_t* rec = base + size_t(l) * kLayerRecU16 * sizeof(uint16_t);
+        if (!expb_idx.has_layer[l]) return false;
         std::array<uint8_t, kNumExperts> seen{};
         for (uint32_t s = 0u; s < kNumExperts; ++s) {
-            uint16_t e = 0u;
-            std::memcpy(&e, rec + size_t(1u + s) * sizeof(uint16_t), sizeof(uint16_t));
+            const uint16_t e = expb_idx.eid_of_disk_slot[l][s];
             if (e >= kNumExperts || seen[e] != 0u) return false;
             seen[e] = 1u;
             tmp[l][s] = e;
@@ -405,47 +329,17 @@ inline bool load_hotset_order_atomic(const std::string& path, LayerOrderTable& o
     return true;
 }
 
-inline bool write_hotset_order_atomic(
-    const std::string& path,
-    const std::array<uint32_t, kNumLayers>& layer_caps,
-    uint32_t avg_cap,
-    uint32_t min_pin,
-    const LayerOrderTable& order
+// Loads a 40x384 LayerOrderTable atomically directly from a canonical `DS41EXPB` v1 file.
+// Leaves `out_order` untouched on any header, bijection, `order_sha256`, or file error!
+inline bool load_expb_order_atomic(
+    const std::string& expb_path,
+    LayerOrderTable& out_order,
+    const ExpbValidateOptions& opts = ExpbValidateOptions{},
+    std::string* err_out = nullptr
 ) {
-    if (!validate_order_table(order)) return false;
-    constexpr size_t kLayerRecU16 = 1u + kNumExperts;
-    constexpr size_t kTotalBytes  = 32u + size_t(kNumLayers) * kLayerRecU16 * sizeof(uint16_t);
-    std::vector<uint8_t> buf(kTotalBytes, 0u);
-
-    const uint64_t magic = kHotsetMagic;
-    const uint32_t ver   = 1u;
-    const uint32_t nl    = kNumLayers;
-    const uint32_t ne    = kNumExperts;
-    std::memcpy(buf.data() + 0u,  &magic,   8u);
-    std::memcpy(buf.data() + 8u,  &ver,     4u);
-    std::memcpy(buf.data() + 12u, &nl,      4u);
-    std::memcpy(buf.data() + 16u, &ne,      4u);
-    std::memcpy(buf.data() + 20u, &avg_cap, 4u);
-    std::memcpy(buf.data() + 24u, &min_pin, 4u);
-
-    uint8_t* base = buf.data() + 32u;
-    for (uint32_t l = 0u; l < kNumLayers; ++l) {
-        uint8_t* rec = base + size_t(l) * kLayerRecU16 * sizeof(uint16_t);
-        const uint16_t lcap = static_cast<uint16_t>(std::min<uint32_t>(layer_caps[l], kNumExperts));
-        std::memcpy(rec, &lcap, sizeof(uint16_t));
-        std::memcpy(rec + sizeof(uint16_t), order[l].data(), kNumExperts * sizeof(uint16_t));
-    }
-
-    const std::string tmp_path = path + ".tmp";
-    {
-        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!f || !f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) {
-            return false;
-        }
-        f.flush();
-        if (!f.good()) return false;
-    }
-    return std::rename(tmp_path.c_str(), path.c_str()) == 0;
+    Ds41ExpbIndex idx;
+    if (!load_expb_index(expb_path, idx, opts, err_out)) return false;
+    return extract_layer_order_from_expb(idx, out_order);
 }
 
 // ============================================================================
@@ -1331,6 +1225,12 @@ public:
         return true;
     }
 
+    bool init_from_expb(const Tp2ExpertCacheConfig& cfg, const Ds41ExpbIndex& expb_idx) {
+        LayerOrderTable order{};
+        if (!extract_layer_order_from_expb(expb_idx, order)) return false;
+        return init(cfg, &order);
+    }
+
     bool is_initialized() const noexcept { return initialized_; }
 
     const Tp2ExpertCacheConfig&  config() const noexcept { return cfg_; }
@@ -1482,7 +1382,14 @@ public:
     }
 
     // Atomic all-layer Elastic Idle-KV Loan expand / reclaim (fails closed if any layer invalid).
-    bool expand_layer_caps(const std::array<uint32_t, kNumLayers>& add_slots) noexcept {
+    // Optionally acquires `io_mu` (e.g., Tp2NvmeProxy::io_mutex()) and issues ARM64 `dmb osh`
+    // after clearing reclaimed `slot_table` pointers to prevent GPU UAF during VMM unmap.
+    bool expand_layer_caps(
+        const std::array<uint32_t, kNumLayers>& add_slots,
+        std::mutex* io_mu = nullptr
+    ) noexcept {
+        std::unique_lock<std::mutex> lk;
+        if (io_mu) lk = std::unique_lock<std::mutex>(*io_mu);
         if (!initialized_) return false;
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             if (!layers_[l].can_expand_loan(add_slots[l])) return false;
@@ -1493,20 +1400,32 @@ public:
         return true;
     }
 
-    bool expand_layer_caps_uniform(uint32_t add_per_layer) noexcept {
+    bool expand_layer_caps_uniform(uint32_t add_per_layer, std::mutex* io_mu = nullptr) noexcept {
+        std::unique_lock<std::mutex> lk;
+        if (io_mu) lk = std::unique_lock<std::mutex>(*io_mu);
+        if (!initialized_) return false;
         std::array<uint32_t, kNumLayers> add{};
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             const uint32_t avail = kNumExperts - layers_[l].effective_cap();
             add[l] = std::min<uint32_t>(add_per_layer, avail);
         }
-        return expand_layer_caps(add);
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            if (!layers_[l].can_expand_loan(add[l])) return false;
+        }
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            (void)layers_[l].expand_loan(add[l]);
+        }
+        return true;
     }
 
     bool reclaim_loaned_slots(
         const std::array<uint32_t, kNumLayers>& reclaim_slots,
         std::vector<EvictedLoanSlot>& out_evicted,
-        Tp2SlotPtrTable* slot_table = nullptr
+        Tp2SlotPtrTable* slot_table = nullptr,
+        std::mutex* io_mu = nullptr
     ) {
+        std::unique_lock<std::mutex> lk;
+        if (io_mu) lk = std::unique_lock<std::mutex>(*io_mu);
         out_evicted.clear();
         if (!initialized_) return false;
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
@@ -1521,17 +1440,39 @@ public:
                     slot_table->clear_entry(ev.layer, static_cast<uint16_t>(ev.expert_id));
                 }
             }
+            // Flush cleared slot_table pointers across Grace-Blackwell C2C before releasing io_mu
+            // or unmapping reclaimed physical VMM granules.
+            host_to_gpu_dma_fence();
         }
         return true;
     }
 
     bool reclaim_all_loaned_slots(
         std::vector<EvictedLoanSlot>& out_evicted,
-        Tp2SlotPtrTable* slot_table = nullptr
+        Tp2SlotPtrTable* slot_table = nullptr,
+        std::mutex* io_mu = nullptr
     ) {
+        std::unique_lock<std::mutex> lk;
+        if (io_mu) lk = std::unique_lock<std::mutex>(*io_mu);
+        out_evicted.clear();
+        if (!initialized_) return false;
         std::array<uint32_t, kNumLayers> rec{};
         for (uint32_t l = 0u; l < kNumLayers; ++l) rec[l] = layers_[l].loaned_cap();
-        return reclaim_loaned_slots(rec, out_evicted, slot_table);
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            if (!layers_[l].can_reclaim_loan(rec[l])) return false;
+        }
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            (void)layers_[l].reclaim_loan(rec[l], out_evicted);
+        }
+        if (slot_table) {
+            for (const auto& ev : out_evicted) {
+                if (ev.expert_id >= 0) {
+                    slot_table->clear_entry(ev.layer, static_cast<uint16_t>(ev.expert_id));
+                }
+            }
+            host_to_gpu_dma_fence();
+        }
+        return true;
     }
 
     const Tp2LayerDirectory& layer(uint32_t l) const noexcept { return layers_[l]; }

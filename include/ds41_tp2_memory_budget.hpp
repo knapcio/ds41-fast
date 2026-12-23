@@ -90,7 +90,7 @@ struct Tp2ReclamationPolicy {
     bool       shard_wq_a_wkv        = false; // 43L (-0.190 GiB in V3)
     bool       shard_dspark_attn     = true;  // 3L DSpark (-0.169 GiB)
     bool       shard_engram_wkv      = true;  // L1 & L14 (-0.151 GiB)
-    VisionMode vision_mode           = VisionMode::ShardedTp2;
+    VisionMode vision_mode           = VisionMode::Replicated; // Honest until TP=2 ViT sharding exists
     bool       inline_w2_u64         = true;  // Replaces w2 row_offs with 64-bit inline desc
     bool       resident_row_offs_only = true; // Cold w1/w3 row_offs stay on NVMe
     bool       drop_cert_router_copy = true;  // Drop redundant cert_router copy
@@ -100,10 +100,10 @@ struct Tp2ReclamationPolicy {
     uint32_t   max_slots             = kTp2RecommendedSlots; // 16 slots
     uint64_t   engram_cache_mib      = 768ULL;               // 512..768 MiB on TP=2
     uint64_t   direct_mr_mib         = kTp2DirectMrMiB;      // 153 MiB (1 peer)
-    uint64_t   nvme_staging_mib      = 553ULL;               // ~0.54 GiB (64-slot HOST_NUMA)
+    uint64_t   nvme_staging_mib      = 576ULL;               // Exact 64 x 9.000 MiB HOST_NUMA demand staging
     uint64_t   kv_loan_mib           = 0ULL;                 // 0 (V0..V3) or 1536..2048 (Loan)
     uint64_t   floor_mib             = 5632ULL;              // 5.50 GiB (3.5 GiB floor + 2.0 GiB KV growth)
-    uint64_t   expert_slot_bytes     = kTp2ExpertCompactSlotBytes; // 8.5625 MiB compact resident slot
+    uint64_t   expert_slot_bytes     = kTp2ExpertStreamSlotBytes; // Canonical 9.000 MiB (9,437,184 B) stride!
 
     static constexpr Tp2ReclamationPolicy v0_naive() noexcept {
         Tp2ReclamationPolicy p{};
@@ -145,7 +145,7 @@ struct Tp2ReclamationPolicy {
         p.resident_row_offs_only = false;
         p.drop_cert_router_copy  = true;
         p.engram_cache_mib       = 1024ULL;
-        p.nvme_staging_mib       = 553ULL;
+        p.nvme_staging_mib       = 576ULL;
         p.floor_mib              = 6144ULL; // 6.00 GiB
         return p;
     }
@@ -167,9 +167,9 @@ struct Tp2ReclamationPolicy {
     static constexpr Tp2ReclamationPolicy v3_with_loan(uint64_t loan_mib = 1536ULL,
                                                        bool clean_boot = false) noexcept {
         Tp2ReclamationPolicy p = v3_max_ram();
-        p.kv_loan_mib       = loan_mib;
+        p.kv_loan_mib        = loan_mib; // Reclaims idle KV headroom out of floor_mib down to >= 3072 MiB!
         p.clean_boot_runtime = clean_boot;
-        p.floor_mib         = 3584ULL; // 3.50 GiB (loans 1.5 GiB KV headroom)
+        p.floor_mib          = 5120ULL;
         return p;
     }
 
@@ -296,21 +296,30 @@ inline Tp2MemoryBreakdown compute_tp2_memory_budget(
     double rt_base_gib = 4.00;
     if (!p.shard_wo_b) {
         rt_base_gib = 5.35;
-    } else if (p.vision_mode == VisionMode::Replicated) {
+    } else if (!p.resident_row_offs_only) {
         rt_base_gib = 4.45;
-    } else if (p.vision_mode == VisionMode::ShardedTp2) {
-        rt_base_gib = 4.05;
-    } else {
+    } else if (p.vision_mode == VisionMode::ExternalOnDemand) {
         rt_base_gib = p.clean_boot_runtime ? 2.85 : 3.85;
+    } else {
+        rt_base_gib = 4.05;
     }
     b.runtime_ctx_direct_mr_bytes = gib_to_bytes_approx(rt_base_gib) + bytes_from_mib(p.direct_mr_mib);
     b.nvme_staging_bytes          = bytes_from_mib(p.nvme_staging_mib);
 
-    const uint64_t eff_floor_mib = std::max<uint64_t>(kTp2AbsMinFreeRamMiB, p.floor_mib);
-    const uint64_t loan_bytes    = bytes_from_mib(p.kv_loan_mib);
-    b.effective_floor_bytes      = bytes_from_mib(eff_floor_mib);
+    const uint64_t eff_floor_mib   = std::max<uint64_t>(kTp2AbsMinFreeRamMiB, p.floor_mib);
+    const uint64_t base_floor_bytes = bytes_from_mib(eff_floor_mib);
+    const uint64_t hard_floor_bytes = bytes_from_mib(kTp2AbsMinFreeRamMiB);
+    const uint64_t loan_bytes      = bytes_from_mib(p.kv_loan_mib);
 
-    const uint64_t gross_overhead =
+    // Elastic KV loan reclaims idle KV headroom strictly out of the above-hard-floor
+    // reserve so post-loan effective_floor_bytes NEVER drops below 3,072 MiB!
+    const uint64_t max_safe_loan = (base_floor_bytes > hard_floor_bytes)
+        ? (base_floor_bytes - hard_floor_bytes)
+        : 0ULL;
+    const uint64_t applied_loan  = std::min(loan_bytes, max_safe_loan);
+    b.effective_floor_bytes      = base_floor_bytes - applied_loan;
+
+    b.total_non_moe_and_floor_bytes =
         b.os_and_drivers_bytes +
         b.non_routed_pack_bytes +
         b.z2b_duplicate_bytes +
@@ -324,19 +333,13 @@ inline Tp2MemoryBreakdown compute_tp2_memory_budget(
         b.nvme_staging_bytes +
         b.effective_floor_bytes;
 
-    // Loan reclaims idle KV headroom (bounded so effective_floor never drops below 3072 MiB).
-    const uint64_t hard_floor_bytes = bytes_from_mib(kTp2AbsMinFreeRamMiB);
-    const uint64_t max_safe_loan    = (gross_overhead > hard_floor_bytes) ? (gross_overhead - hard_floor_bytes) : 0ULL;
-    const uint64_t applied_loan     = std::min(loan_bytes, max_safe_loan);
-    b.total_non_moe_and_floor_bytes = gross_overhead - applied_loan;
-
     if (usable_ram_bytes > b.total_non_moe_and_floor_bytes) {
         b.available_for_routed_moe_bytes = usable_ram_bytes - b.total_non_moe_and_floor_bytes;
     } else {
         b.available_for_routed_moe_bytes = 0ULL;
     }
 
-    const uint64_t slot_b = (p.expert_slot_bytes > 0ULL) ? p.expert_slot_bytes : kTp2ExpertCompactSlotBytes;
+    const uint64_t slot_b = (p.expert_slot_bytes > 0ULL) ? p.expert_slot_bytes : kTp2ExpertStreamSlotBytes;
     const uint64_t per_layer_all40_cost = static_cast<uint64_t>(kTp2NumLayers) * slot_b;
     const uint64_t raw_cap = (per_layer_all40_cost > 0ULL)
         ? (b.available_for_routed_moe_bytes / per_layer_all40_cost)
@@ -394,7 +397,7 @@ inline Tp2BudgetApproval approve_tp2_moe_budget(
     const Tp2MemoryBreakdown& budget,
     uint64_t observed_mem_avail_mib,
     bool has_mem_avail,
-    uint64_t expert_slot_bytes = kTp2ExpertCompactSlotBytes,
+    uint64_t expert_slot_bytes = kTp2ExpertStreamSlotBytes,
     uint64_t min_floor_mib = kTp2AbsMinFreeRamMiB
 ) noexcept {
     Tp2BudgetApproval out{};
@@ -493,11 +496,15 @@ inline constexpr std::array<double, kTp2NumLayers> default_1214_entropy_weights(
 inline bool compute_nonuniform_layer_caps(
     uint32_t total_slots,
     const double (&entropy_weights)[kTp2NumLayers],
-    uint32_t (&out_caps)[kTp2NumLayers]
+    uint32_t (&out_caps)[kTp2NumLayers],
+    uint32_t min_layer_cap = kTp2MinLayerCap
 ) noexcept {
     for (int l = 0; l < kTp2NumLayers; ++l) out_caps[l] = 0u;
 
-    const uint32_t min_total = static_cast<uint32_t>(kTp2NumLayers) * kTp2MinLayerCap; // 7680
+    if (min_layer_cap == 0u || min_layer_cap > kTp2MaxLayerCap) {
+        return false;
+    }
+    const uint32_t min_total = static_cast<uint32_t>(kTp2NumLayers) * min_layer_cap;
     const uint32_t max_total = static_cast<uint32_t>(kTp2NumLayers) * kTp2MaxLayerCap; // 15360
     if (total_slots < min_total || total_slots > max_total) {
         return false;
@@ -517,7 +524,7 @@ inline bool compute_nonuniform_layer_caps(
     }
 
     for (int l = 0; l < kTp2NumLayers; ++l) {
-        out_caps[l] = kTp2MinLayerCap;
+        out_caps[l] = min_layer_cap;
     }
 
     uint32_t remaining = total_slots - min_total;
@@ -596,12 +603,13 @@ inline bool compute_nonuniform_layer_caps(
 inline bool compute_nonuniform_layer_caps(
     uint32_t total_slots,
     const std::array<double, kTp2NumLayers>& entropy_weights,
-    std::array<uint32_t, kTp2NumLayers>& out_caps
+    std::array<uint32_t, kTp2NumLayers>& out_caps,
+    uint32_t min_layer_cap = kTp2MinLayerCap
 ) noexcept {
     double w_raw[kTp2NumLayers];
     uint32_t c_raw[kTp2NumLayers];
     for (int l = 0; l < kTp2NumLayers; ++l) w_raw[l] = entropy_weights[static_cast<size_t>(l)];
-    const bool ok = compute_nonuniform_layer_caps(total_slots, w_raw, c_raw);
+    const bool ok = compute_nonuniform_layer_caps(total_slots, w_raw, c_raw, min_layer_cap);
     for (int l = 0; l < kTp2NumLayers; ++l) out_caps[static_cast<size_t>(l)] = c_raw[l];
     return ok;
 }

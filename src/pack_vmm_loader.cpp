@@ -171,12 +171,6 @@ inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     return true;
 }
 
-inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
-    out = a + b;
-    return true;
-}
-
 inline uint64_t dtype_elem_bytes(uint32_t dtype) noexcept {
     switch (dtype) {
         case DTYPE_F32:       return 4u;
@@ -256,18 +250,32 @@ inline bool is_section_skipped(uint32_t section, uint32_t skip_mask) noexcept {
 }
 
 inline bool open_pack_fd(const std::string& path, bool use_o_direct, ScopedFd& out_fd) noexcept {
-    int flags = O_RDONLY;
+    int base_flags = O_RDONLY;
+#if defined(O_CLOEXEC)
+    base_flags |= O_CLOEXEC;
+#endif
+#if defined(O_NOFOLLOW)
+    base_flags |= O_NOFOLLOW;
+#endif
+    int flags = base_flags;
 #if defined(__linux__) && defined(O_DIRECT)
     if (use_o_direct) flags |= O_DIRECT;
 #else
     (void)use_o_direct;
 #endif
     out_fd.reset(::open(path.c_str(), flags));
-    if (out_fd.fd < 0) {
-        // Graceful fallback if filesystem does not support O_DIRECT (e.g., tmpfs/macOS)
-        out_fd.reset(::open(path.c_str(), O_RDONLY));
+    if (out_fd.fd < 0 && flags != base_flags) {
+        // Graceful fallback if filesystem does not support O_DIRECT (e.g., tmpfs/macOS),
+        // strictly preserving O_NOFOLLOW | O_CLOEXEC.
+        out_fd.reset(::open(path.c_str(), base_flags));
     }
-    return out_fd.fd >= 0;
+    if (out_fd.fd < 0) return false;
+    struct stat st{};
+    if (::fstat(out_fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        out_fd.reset();
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -332,13 +340,16 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         }
         struct stat st_file{};
         if (::fstat(fd.fd, &st_file) != 0 ||
+            !S_ISREG(st_file.st_mode) ||
             st_file.st_size < 0 ||
             static_cast<uint64_t>(st_file.st_size) < tmp_hdr.total_file_bytes) {
             return false;
         }
 
-        // Read full table region [0 .. data_offset) using 64 KiB aligned buffer (O_DIRECT safe!)
-        if (tmp_hdr.data_offset > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        // Bound pre-verification metadata table allocation to block sparse-file OOM DoS
+        constexpr uint64_t kMaxPackDataOffsetBytes = 256ULL << 20;
+        if (tmp_hdr.data_offset > kMaxPackDataOffsetBytes ||
+            tmp_hdr.data_offset > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
             return false;
         }
         ScopedAlignedMem tbl_buf;
@@ -1064,130 +1075,56 @@ SectionSummary PackVmmLoader::section_summary(SectionKind sec) const {
 bool PackVmmLoader::validate_experts_bin(
     const std::string& experts_bin_path,
     ExpertsBinMeta& out,
-    bool require_9mib_align
+    bool require_tp2_9mib_geometry,
+    bool verify_boot_sha256,
+    std::string* err_out
 ) const {
-    const uint8_t* expected_sha = (hdr_.version != 0u) ? hdr_.checkpoint_sha256 : nullptr;
+    const bool have_pack = (hdr_.version != 0u);
+    const uint8_t* expected_sha = have_pack ? hdr_.checkpoint_sha256 : nullptr;
+    const uint32_t expected_rank = have_pack ? hdr_.rank : ds41::tp2::kExpbAnyRank;
+    const uint32_t expected_world = have_pack ? hdr_.world_size : 0u;
     return load_and_validate_experts_bin_meta(
-        experts_bin_path, expected_sha, out, require_9mib_align, true);
+        experts_bin_path, expected_sha, out, require_tp2_9mib_geometry,
+        /*use_o_direct=*/true, /*require_mod8_align=*/true, verify_boot_sha256,
+        expected_rank, expected_world, err_out);
 }
 
 bool PackVmmLoader::load_and_validate_experts_bin_meta(
     const std::string& experts_bin_path,
     const uint8_t* expected_checkpoint_sha256,
     ExpertsBinMeta& out,
-    bool require_9mib_align,
-    bool use_o_direct
+    bool require_tp2_9mib_geometry,
+    bool use_o_direct,
+    bool require_mod8_align,
+    bool verify_boot_sha256,
+    uint32_t expected_rank,
+    uint32_t expected_world_size,
+    std::string* err_out
 ) {
     try {
-        ScopedFd fd;
-        if (!open_pack_fd(experts_bin_path, use_o_direct, fd)) return false;
+        ds41::tp2::ExpbValidateOptions opts{};
+        opts.expected_rank              = expected_rank;
+        opts.expected_world_size        = expected_world_size;
+        opts.expected_checkpoint_sha256 = expected_checkpoint_sha256;
+        opts.require_mod8_align         = require_mod8_align;
+        opts.require_tp2_9mib_geometry  = require_tp2_9mib_geometry;
+        opts.use_o_direct               = use_o_direct;
+        opts.allow_buffered_fallback    = true;
 
-        ScopedAlignedMem hdr_buf;
-        if (!hdr_buf.alloc(kPackAlign, kPackAlign)) return false;
-        const ssize_t n = ::pread(fd.fd, hdr_buf.ptr, kPackAlign, 0);
-        if (n < static_cast<ssize_t>(sizeof(ExpertsOrdHeader))) return false;
-
-        ExpertsOrdHeader hdr{};
-        std::memcpy(&hdr, hdr_buf.ptr, sizeof(ExpertsOrdHeader));
-        hdr_buf.reset();
-
-        if (std::memcmp(hdr.magic, kExpertsOrdMagic, 8) != 0) return false;
-        if (hdr.version != kExpertsOrdVersion) return false;
-        if (hdr.reserved0 != 0u) return false;
-        if (hdr.world_size == 0u || hdr.rank >= hdr.world_size) return false;
-        if (hdr.num_moe_layers == 0u || hdr.num_experts == 0u || hdr.num_experts > 65536u) return false;
-        if (hdr.expert_stride_bytes == 0ULL || (hdr.expert_stride_bytes % kPackAlign) != 0ULL) return false;
-        if (require_9mib_align && (hdr.expert_stride_bytes % kTp2ExpertSlotBytes) != 0ULL) return false;
-
-        if (expected_checkpoint_sha256 != nullptr) {
-            if (std::memcmp(hdr.checkpoint_sha256, expected_checkpoint_sha256, 32) != 0) return false;
-        }
-
-        uint64_t hot_bytes = 0ULL;
-        uint64_t map_elems = 0ULL;
-        uint64_t map_bytes = 0ULL;
-        uint64_t two_map_bytes = 0ULL;
-        uint64_t table_bytes = 0ULL;
-        uint64_t payload_bytes = 0ULL;
-        if (!checked_mul_u64(hdr.num_moe_layers, sizeof(uint32_t), hot_bytes)) return false;
-        if (!checked_mul_u64(hdr.num_moe_layers, hdr.num_experts, map_elems)) return false;
-        if (!checked_mul_u64(map_elems, sizeof(uint16_t), map_bytes)) return false;
-        if (!checked_mul_u64(map_bytes, 2ULL, two_map_bytes)) return false;
-        if (!checked_add_u64(hot_bytes, two_map_bytes, table_bytes)) return false;
-        if (!checked_mul_u64(map_elems, hdr.expert_stride_bytes, payload_bytes)) return false;
-
-        if (hdr.table_offset < sizeof(ExpertsOrdHeader)) return false;
-        uint64_t table_end = 0ULL;
-        if (!checked_add_u64(hdr.table_offset, table_bytes, table_end)) return false;
-        if (hdr.data_offset == 0ULL || (hdr.data_offset % kPackAlign) != 0ULL) return false;
-        if (hdr.data_offset < table_end) return false;
-
-        uint64_t expected_min_total = 0ULL;
-        if (!checked_add_u64(hdr.data_offset, payload_bytes, expected_min_total)) return false;
-        if ((hdr.total_file_bytes % kPackAlign) != 0ULL) return false;
-        if (hdr.total_file_bytes < expected_min_total) return false;
-
-        struct stat st_file{};
-        if (::fstat(fd.fd, &st_file) != 0 ||
-            st_file.st_size < 0 ||
-            static_cast<uint64_t>(st_file.st_size) < hdr.total_file_bytes) {
+        ds41::tp2::Ds41ExpbIndex tmp_idx;
+        if (!ds41::tp2::load_expb_index(experts_bin_path, tmp_idx, opts, err_out)) {
             return false;
         }
-
-        if (hdr.data_offset > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
-        ScopedAlignedMem tbl_buf;
-        if (!tbl_buf.alloc(kPackAlign, static_cast<size_t>(hdr.data_offset))) return false;
-
-        size_t got = 0u;
-        while (got < static_cast<size_t>(hdr.data_offset)) {
-            const ssize_t r = ::pread(
-                fd.fd,
-                static_cast<uint8_t*>(tbl_buf.ptr) + got,
-                static_cast<size_t>(hdr.data_offset) - got,
-                static_cast<off_t>(got));
-            if (r <= 0) return false;
-            got += static_cast<size_t>(r);
-        }
-
-        const uint8_t* table_ptr = static_cast<const uint8_t*>(tbl_buf.ptr) + hdr.table_offset;
-        uint8_t actual_table_sha[32];
-        sha256_bytes_inline(table_ptr, static_cast<size_t>(table_bytes), actual_table_sha);
-        if (std::memcmp(actual_table_sha, hdr.table_sha256, 32) != 0) {
-            return false;
-        }
-
-        ExpertsBinMeta tmp{};
-        tmp.hdr = hdr;
-        tmp.hot_count.resize(hdr.num_moe_layers);
-        tmp.disk_slot_of.resize(static_cast<size_t>(map_elems));
-        tmp.eid_of_disk_slot.resize(static_cast<size_t>(map_elems));
-
-        if (hot_bytes > 0ULL) {
-            std::memcpy(tmp.hot_count.data(), table_ptr, static_cast<size_t>(hot_bytes));
-        }
-        if (map_bytes > 0ULL) {
-            std::memcpy(tmp.disk_slot_of.data(), table_ptr + hot_bytes, static_cast<size_t>(map_bytes));
-            std::memcpy(tmp.eid_of_disk_slot.data(), table_ptr + hot_bytes + map_bytes, static_cast<size_t>(map_bytes));
-        }
-        tbl_buf.reset();
-
-        std::vector<uint8_t> seen(hdr.num_experts, 0u);
-        for (uint32_t l = 0u; l < hdr.num_moe_layers; ++l) {
-            if (tmp.hot_count[l] > hdr.num_experts) return false;
-            std::fill(seen.begin(), seen.end(), 0u);
-            const size_t base = static_cast<size_t>(l) * hdr.num_experts;
-            for (uint32_t slot = 0u; slot < hdr.num_experts; ++slot) {
-                const uint16_t eid = tmp.eid_of_disk_slot[base + slot];
-                if (eid >= hdr.num_experts) return false;
-                if (seen[eid]) return false;
-                seen[eid] = 1u;
-                if (tmp.disk_slot_of[base + eid] != slot) return false;
+        if (verify_boot_sha256) {
+            if (!ds41::tp2::verify_expb_boot_sha256(
+                    experts_bin_path, tmp_idx, nullptr, err_out, use_o_direct)) {
+                return false;
             }
         }
-
-        out = std::move(tmp);
+        out.index = std::move(tmp_idx);
         return true;
     } catch (...) {
+        if (err_out) *err_out = "unexpected exception validating DS41EXPB";
         return false;
     }
 }

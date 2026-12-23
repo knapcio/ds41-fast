@@ -178,6 +178,23 @@ def _check_even_sharding_flags(
         )
 
 
+def _validate_layer_order_bijection(order: Sequence[int], expected_count: int, context: str) -> List[int]:
+    """Validate that `order` is a strict bijection over `0..expected_count-1` (e.g. `0..383`)."""
+    if expected_count <= 0:
+        raise ValueError(f"{context}: expected_count must be > 0, got {expected_count}")
+    vals = [int(e) for e in order]
+    if len(vals) != expected_count:
+        raise ValueError(f"{context}: order length {len(vals)} != {expected_count}")
+    seen = bytearray(expected_count)
+    for slot, eid in enumerate(vals):
+        if eid < 0 or eid >= expected_count:
+            raise ValueError(f"{context}: expert_id {eid} at slot {slot} out of range [0, {expected_count - 1}]")
+        if seen[eid]:
+            raise ValueError(f"{context}: duplicate expert_id {eid} at slot {slot}")
+        seen[eid] = 1
+    return vals
+
+
 def encode_expert_order_v1(
     layer_orders: Sequence[Sequence[int]],
     checkpoint_sha256: bytes,
@@ -193,9 +210,8 @@ def encode_expert_order_v1(
         raise ValueError("experts_per_layer must be > 0")
     payload = bytearray()
     for li, order in enumerate(layer_orders):
-        if len(order) != experts_per_layer:
-            raise ValueError(f"Layer index {li} order length {len(order)} != {experts_per_layer}")
-        payload.extend(struct.pack(f"<{experts_per_layer}I", *(int(e) for e in order)))
+        vals = _validate_layer_order_bijection(order, experts_per_layer, f"DS41ORD1 encode layer {li}")
+        payload.extend(struct.pack(f"<{experts_per_layer}I", *vals))
     order_sha = hashlib.sha256(payload).digest()
     hdr = struct.pack(
         EXPERTS_ORDER_HDR_FMT,
@@ -211,8 +227,12 @@ def encode_expert_order_v1(
     return hdr + bytes(payload)
 
 
-def decode_expert_order_v1(raw: bytes, expected_checkpoint_sha256: Optional[bytes] = None) -> Dict[str, object]:
-    """Decode and verify a DS41ORD1 frequency-sorted expert ordering binary."""
+def decode_expert_order_v1(
+    raw: bytes,
+    expected_checkpoint_sha256: Optional[bytes] = None,
+    expected_experts_per_layer: Optional[int] = None,
+) -> Dict[str, object]:
+    """Decode and strictly verify a DS41ORD1 frequency-sorted expert ordering binary."""
     if len(raw) < EXPERTS_ORDER_HDR_SIZE:
         raise ValueError("Truncated DS41ORD1 header")
     magic, ver, num_layers, experts_per_layer, flags, ckpt_sha, _res, order_sha = struct.unpack_from(
@@ -220,6 +240,12 @@ def decode_expert_order_v1(raw: bytes, expected_checkpoint_sha256: Optional[byte
     )
     if magic != EXPERTS_ORDER_MAGIC or ver != EXPERTS_ORDER_VERSION:
         raise ValueError(f"Invalid DS41ORD1 magic/version: {magic!r} v{ver}")
+    if num_layers == 0 or experts_per_layer == 0:
+        raise ValueError(f"Invalid DS41ORD1 dims: num_layers={num_layers}, experts_per_layer={experts_per_layer}")
+    if expected_experts_per_layer is not None and experts_per_layer != expected_experts_per_layer:
+        raise ValueError(
+            f"DS41ORD1 experts_per_layer {experts_per_layer} != expected {expected_experts_per_layer}"
+        )
     if expected_checkpoint_sha256 is not None and ckpt_sha != expected_checkpoint_sha256:
         raise ValueError("DS41ORD1 checkpoint_sha256 mismatch (stale expert order file)")
     expected_len = EXPERTS_ORDER_HDR_SIZE + num_layers * experts_per_layer * 4
@@ -230,8 +256,9 @@ def decode_expert_order_v1(raw: bytes, expected_checkpoint_sha256: Optional[byte
         raise ValueError("DS41ORD1 order_sha256 mismatch")
     orders: List[List[int]] = []
     off = 0
-    for _ in range(num_layers):
+    for li in range(num_layers):
         row = list(struct.unpack_from(f"<{experts_per_layer}I", payload, off))
+        _validate_layer_order_bijection(row, experts_per_layer, f"DS41ORD1 decode layer {li}")
         orders.append(row)
         off += experts_per_layer * 4
     return {
@@ -290,13 +317,17 @@ def _load_expert_order_map(
                 raise ValueError("Expert order JSON must contain 'layers' or 'order'")
         is_sorted_custom = True
 
-    # Validate strict permutation for every layer and hash the resolved order deterministically.
+    # Validate strict 0..E-1 bijection for every layer and hash the resolved order deterministically.
     oh = hashlib.sha256()
     for lid in sorted_layers:
-        expected_set = set(experts_by_layer[lid])
-        got = order_map[lid]
-        if len(got) != len(expected_set) or set(got) != expected_set:
-            raise ValueError(f"Expert order for layer {lid} is not a bijection over its {len(expected_set)} experts")
+        expected_eids = sorted(experts_by_layer[lid])
+        expected_count = len(expected_eids)
+        if expected_eids != list(range(expected_count)):
+            raise ValueError(
+                f"Layer {lid} checkpoint experts are not contiguous 0..{expected_count - 1}"
+            )
+        got = _validate_layer_order_bijection(order_map[lid], expected_count, f"Layer {lid}")
+        order_map[lid] = got
         oh.update(struct.pack("<I", lid))
         oh.update(struct.pack(f"<{len(got)}I", *got))
     return order_map, oh.digest(), is_sorted_custom
@@ -542,31 +573,56 @@ def verify_experts_bin(path: str, verify_sha256: bool = True) -> Dict[str, objec
         if data_off % EXPERTS_BIN_MDTS_BYTES != 0 or blob_stride % EXPERTS_BIN_MOD8_BLOCK != 0:
             raise ValueError(f"Unaligned data_off={data_off} or blob_stride={blob_stride}")
         num_entries = num_layers * experts_per_layer
+        table_bytes = num_entries * EXPERTS_BIN_ENTRY_SIZE
+        if table_off != EXPERTS_BIN_HDR_SIZE or table_bytes > (16 * 1024 * 1024) or data_off > (16 * 1024 * 1024):
+            raise ValueError(f"Invalid table_off={table_off}, table_bytes={table_bytes}, or data_off={data_off}")
         f.seek(table_off)
-        table_raw = _read_exact(f, num_entries * EXPERTS_BIN_ENTRY_SIZE, f"{path}:table")
+        table_raw = _read_exact(f, table_bytes, f"{path}:table")
         entries: List[Dict[str, object]] = []
-        for i in range(num_entries):
-            lid, eid, disk_slot, eflags, byte_off, pbytes, sha = struct.unpack_from(
-                EXPERTS_BIN_ENTRY_FMT, table_raw, i * EXPERTS_BIN_ENTRY_SIZE
-            )
-            if byte_off != data_off + i * blob_stride or pbytes != payload_bytes:
-                raise ValueError(f"Entry {i} offset/size mismatch")
-            if verify_sha256:
-                f.seek(byte_off)
-                blob = _read_exact(f, blob_stride, f"{path}:entry{i}")
-                if hashlib.sha256(blob[:pbytes]).digest() != sha:
-                    raise ValueError(f"SHA-256 mismatch at entry {i} (L{lid}.E{eid})")
-                if any(blob[pbytes:]):
-                    raise ValueError(f"Non-zero tail padding at entry {i} (L{lid}.E{eid})")
-            entries.append({
-                "layer_id": lid,
-                "expert_id": eid,
-                "disk_slot": disk_slot,
-                "flags": eflags,
-                "byte_offset": byte_off,
-                "payload_bytes": pbytes,
-                "sha256": sha.hex(),
-            })
+        oh = hashlib.sha256()
+        prev_lid: Optional[int] = None
+        for li in range(num_layers):
+            layer_eids: List[int] = []
+            cur_lid: Optional[int] = None
+            for slot in range(experts_per_layer):
+                i = li * experts_per_layer + slot
+                lid, eid, disk_slot, eflags, byte_off, pbytes, sha = struct.unpack_from(
+                    EXPERTS_BIN_ENTRY_FMT, table_raw, i * EXPERTS_BIN_ENTRY_SIZE
+                )
+                if cur_lid is None:
+                    cur_lid = lid
+                    if prev_lid is not None and cur_lid <= prev_lid:
+                        raise ValueError(f"Non-ascending layer_id {cur_lid} after {prev_lid}")
+                    prev_lid = cur_lid
+                elif lid != cur_lid:
+                    raise ValueError(f"Entry {i} layer_id {lid} != {cur_lid}")
+                if disk_slot != slot or eflags != 0:
+                    raise ValueError(f"Entry {i} disk_slot/flags mismatch: slot={disk_slot}, flags={eflags}")
+                if byte_off != data_off + i * blob_stride or pbytes != payload_bytes:
+                    raise ValueError(f"Entry {i} offset/size mismatch")
+                if verify_sha256:
+                    f.seek(byte_off)
+                    blob = _read_exact(f, blob_stride, f"{path}:entry{i}")
+                    if hashlib.sha256(blob[:pbytes]).digest() != sha:
+                        raise ValueError(f"SHA-256 mismatch at entry {i} (L{lid}.E{eid})")
+                    if any(blob[pbytes:]):
+                        raise ValueError(f"Non-zero tail padding at entry {i} (L{lid}.E{eid})")
+                layer_eids.append(eid)
+                entries.append({
+                    "layer_id": lid,
+                    "expert_id": eid,
+                    "disk_slot": disk_slot,
+                    "flags": eflags,
+                    "byte_offset": byte_off,
+                    "payload_bytes": pbytes,
+                    "sha256": sha.hex(),
+                })
+            _validate_layer_order_bijection(layer_eids, experts_per_layer, f"{path}:L{cur_lid}")
+            assert cur_lid is not None
+            oh.update(struct.pack("<I", cur_lid))
+            oh.update(struct.pack(f"<{experts_per_layer}I", *layer_eids))
+        if oh.digest() != order_sha:
+            raise ValueError(f"DS41EXPB order_sha256 mismatch in {path}")
     return {
         "rank": rank,
         "world_size": world_size,
@@ -1237,11 +1293,24 @@ def pack_all_ranks(
     if not dry_run:
         manifest = res["manifest"]
         manifest_path = os.path.join(out_dir, "pack_manifest.json")
-        tmp_path = manifest_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as mf:
-            json.dump(manifest, mf, indent=2, sort_keys=False)
-            mf.write("\n")
-        os.replace(tmp_path, manifest_path)
+        tmp_path = f"{manifest_path}.tmp.{os.getpid()}"
+        fd_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            fd_flags |= os.O_NOFOLLOW
+        mfd = os.open(tmp_path, fd_flags, 0o644)
+        try:
+            with os.fdopen(mfd, "w", encoding="utf-8") as mf:
+                json.dump(manifest, mf, indent=2, sort_keys=False)
+                mf.write("\n")
+                mf.flush()
+                os.fsync(mf.fileno())
+            os.replace(tmp_path, manifest_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
         res["manifest_path"] = manifest_path
     return res
 
