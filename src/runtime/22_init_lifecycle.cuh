@@ -1619,7 +1619,7 @@ bool Ds41Tp4Runtime::init(
     ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
     w1w3_pipe_ready_ = false;
     if (ds41::prefill_w1w3_p24d::env_w1w3_pipe()) {
-        const cudaError_t st = ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes();
+        const cudaError_t st = ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes(inter_rank);
         w1w3_pipe_ready_ = st == cudaSuccess;
         if (st == cudaErrorInvalidValue || st == cudaErrorInvalidConfiguration || st == cudaErrorNotSupported ||
             st == cudaErrorMemoryAllocation) {
@@ -1724,10 +1724,12 @@ bool Ds41Tp4Runtime::init(
     }
     if (env_flag_with_alias("DS41_PP_P41H_W2_FRESH", nullptr, false)) {
         auto setup = [&](auto discard, auto fused) {
-            return check_cuda(cudaFuncSetAttribute(
-                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                             false, false, P24aRawTx, true>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "P41H W2 shared memory", err_out);
+            return ds41::prefill_moe::with_tile_width(inter_rank, [&](auto w) {
+                return check_cuda(cudaFuncSetAttribute(
+                    rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                                 false, false, P24aRawTx, true, false, false, decltype(w)::value>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "P41H W2 shared memory", err_out);
+            });
         };
         if (!setup(std::false_type{}, std::false_type{}) || !setup(std::false_type{}, std::true_type{}) ||
             !setup(std::true_type{}, std::false_type{}) || !setup(std::true_type{}, std::true_type{})) {
@@ -1737,10 +1739,12 @@ bool Ds41Tp4Runtime::init(
     }
     if (ds41::prefill_p24a::env_w2_one_fence()) {
         auto setup = [&](auto discard, auto fused) {
-            return check_cuda(cudaFuncSetAttribute(
-                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                             false, false, P24aRawTx, false, true>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "W2 one-fence shared memory", err_out);
+            return ds41::prefill_moe::with_tile_width(inter_rank, [&](auto w) {
+                return check_cuda(cudaFuncSetAttribute(
+                    rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                                 false, false, P24aRawTx, false, true, false, decltype(w)::value>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "W2 one-fence shared memory", err_out);
+            });
         };
         if (!setup(std::false_type{}, std::false_type{}) || !setup(std::false_type{}, std::true_type{}) ||
             !setup(std::true_type{}, std::false_type{}) || !setup(std::true_type{}, std::true_type{})) {
@@ -1748,10 +1752,18 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
     }
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    ds41::prefill_moe::with_tile_width(inter_rank, [](auto w) {
+        auto setup = [&](auto discard, auto fused) {
+            (void)cudaFuncSetAttribute(
+                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                             false, false, P24aRawTx, false, false, false, decltype(w)::value>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        };
+        setup(std::false_type{}, std::false_type{});
+        setup(std::true_type{},  std::false_type{});
+        setup(std::false_type{}, std::true_type{});
+        setup(std::true_type{},  std::true_type{});
+    });
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p15l_ldmat_kernel<96, 192, false>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                ds41_w1w3_p15l_smem_bytes<96, 192, false>());

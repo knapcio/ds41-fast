@@ -350,17 +350,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         g.wob_p2_mode         = env_prefill_wob_persist2cta_mode();
     }
 
-    auto dispatch_p24a_band = [](bool discard, bool fuse, bool fresh, auto launch) {
-        auto dispatch = [&](auto d, auto f) {
-            if (fresh) launch(d, f, std::true_type{});
-            else launch(d, f, std::false_type{});
-        };
-        auto select_fusion = [&](auto d) {
-            if (fuse) dispatch(d, std::true_type{});
-            else dispatch(d, std::false_type{});
-        };
-        if (discard) select_fusion(std::true_type{});
-        else select_fusion(std::false_type{});
+    // Every prefill W2 kernel but P24A is built for 576.
+    auto w2_width_ok = [&](int inter, bool p24a) {
+        if (ds41::prefill_p24a::prefill_w2_width_ok(inter, p24a)) return true;
+        if (err_out) *err_out = "p32k: this routed W2 path has no kernel for expert width " + std::to_string(inter);
+        return false;
     };
 
     struct PairedMbView {
@@ -1322,7 +1316,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             ds41::p41h::request_encoder_sized(M_pair, false));
         const bool pipe_32k = p24d::use_w1w3_pipe(
             M_pair, p43a_32k, sized_32k, w1w3_pipe_ready_, lw.experts.d_w1_pipe_tmaps && lw.experts.d_w3_pipe_tmaps,
-            p16a_work_cap_, sm_count_);
+            p16a_work_cap_, sm_count_, I_rank);
         {
             int32_t* d_csr_blk_a1 = reinterpret_cast<int32_t*>(d_moe_out_band_);
             const size_t blk_stride = static_cast<size_t>(kP16aCsrBlocks) * kNumRoutedExperts;
@@ -1341,15 +1335,17 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             if (!check_cuda(cudaGetLastError(), "p32k csr hist ab4", err_out)) return false;
             sg_hist.stop();
 
-            const p24d::CsrWork96 work{
-                static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_),
-                d_p16a_num_work_, p24d::compute_n_tiles_192(I_rank), p16a_work_cap_,
-                p24d::env_p24d_mtile_reuse(), sized_32k, -1, p24d::env_w1w3_p24d_grp(), p43a_32k};
             PpScope sg_scan(pp_prof, L, PpStage::kCsrScan, stream_);
-            rt_moe_pack_csr_scan_ab4_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
-                d_csr_blk_a1, d_csr_blk_b1, d_csr_blk_a2, d_csr_blk_b2,
-                d_active_exp_, d_expert_offs_, d_p32k_expert_b1_, d_p32k_expert_a2_, d_p32k_expert_b2_,
-                d_num_active_, d_moe_work_ctr_, work);
+            ds41::prefill_moe::with_tile_width(I_rank, [&](auto inter_w) {
+                const p24d::CsrWork96T<decltype(inter_w)::value> work{
+                    static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_),
+                    d_p16a_num_work_, p24d::compute_n_tiles_192(I_rank), p16a_work_cap_,
+                    p24d::env_p24d_mtile_reuse(), sized_32k, -1, p24d::env_w1w3_p24d_grp(), p43a_32k};
+                rt_moe_pack_csr_scan_ab4_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_csr_blk_a1, d_csr_blk_b1, d_csr_blk_a2, d_csr_blk_b2,
+                    d_active_exp_, d_expert_offs_, d_p32k_expert_b1_, d_p32k_expert_a2_, d_p32k_expert_b2_,
+                    d_num_active_, d_moe_work_ctr_, work);
+            });
             if (!check_cuda(cudaGetLastError(), "p32k csr scan ab4", err_out)) return false;
             sg_scan.stop();
 
@@ -1385,7 +1381,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 lw.experts.d_w1_ptrs, lw.experts.d_w3_ptrs,
                 lw.experts.d_s1_ptrs, lw.experts.d_s1_offs, lw.experts.d_s3_ptrs, lw.experts.d_s3_offs,
                 lw.experts.d_w1_pipe_tmaps, lw.experts.d_w3_pipe_tmaps,
-                d_moe_act_fp8_, d_moe_act_sc_, sm_count_, stream_)
+                d_moe_act_fp8_, d_moe_act_sc_, I_rank, sm_count_, stream_)
             : p24d::launch_prefill_moe_w1w3_p24d_4way(
                 ag4, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                 d_num_active_, d_p16a_work_items_, d_p16a_num_work_, p16a_work_cap_, M_pair,
@@ -1547,6 +1543,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 const uint8_t* sh_fp8 = sh_act_fp8 + static_cast<size_t>(sh_tok_off) * I_sh;
                 const uint8_t* sh_sc  = sh_act_sc  + static_cast<size_t>(sh_tok_off) * (I_sh / 32);
                 const bool half_sh_inline = band_sh_inline && !sh_precomputed;
+                if (!w2_width_ok(I_rank, dmr_plan.valid && !resw2 && ds41::prefill_p24a::env_w2_p24a_enabled())) return false;
 
                 if (dmr_plan.valid) {
                     const int dmr_bands  = dmr_plan.num_bands;
@@ -1587,7 +1584,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                         mb.m, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                         reinterpret_cast<uintptr_t>(sh_fp8), reinterpret_cast<uintptr_t>(sh_sc),
                         reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
-                        reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
+                        reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                     const bool use_p24a_early_res = ds41::prefill_p24a::can_use_p24a_early_reserve(
                         ds41::prefill_p24a::env_w2_p24a_enabled(),
                         ds41::prefill_p24a::env_w2_p24a_early_reserve(),
@@ -1716,10 +1713,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                                 }
                             } else if (use_p24a) {
                                 if (pp_prof.active()) pp_prof.gates().w2_one_fence_bands += w2_one_fence && !fresh_w2;
-                                auto launch_fence = [&](auto discard, auto fused, auto fresh, auto one_fence) {
+                                auto launch_fence = [&](auto discard, auto fused, auto fresh, auto one_fence, auto inter_w) {
                                     rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
                                                                  false, false, P24aRawTx, decltype(fresh)::value,
-                                                                 decltype(one_fence)::value>
+                                                                 decltype(one_fence)::value, false, decltype(inter_w)::value>
                                         <<<band_sm, 512, 65536, stream_>>>(
                                             d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                             h_starts, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
@@ -1730,13 +1727,13 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                                             sh_fp8, sh_sc, lw.shared_w2.weight, lw.shared_w2.scale, mb.m, 0,
                                             ds41::p37b::reuse_w2_weights());
                                 };
-                                auto launch = [&](auto discard, auto fused, auto fresh) {
+                                auto launch = [&](auto discard, auto fused, auto fresh, auto inter_w) {
                                     if constexpr (!decltype(fresh)::value) {
-                                        if (w2_one_fence) return launch_fence(discard, fused, fresh, std::true_type{});
+                                        if (w2_one_fence) return launch_fence(discard, fused, fresh, std::true_type{}, inter_w);
                                     }
-                                    launch_fence(discard, fused, fresh, std::false_type{});
+                                    launch_fence(discard, fused, fresh, std::false_type{}, inter_w);
                                 };
-                                dispatch_p24a_band(h16_discard, fuse_band, fresh_w2, launch);
+                                ds41::prefill_p24a::dispatch_p24a_band(h16_discard, fuse_band, fresh_w2, I_rank, launch);
                             } else if (h16_discard) {
                                 rt_prefill_moe_w2_p16b_kernel<128, false, true, true><<<band_sm, 512, 65536, stream_>>>(
                                     d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,

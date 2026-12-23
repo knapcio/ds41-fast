@@ -199,6 +199,8 @@ More tests cover single parts with three-rank sizes, each on one Spark:
 - `make test-p17g-attn-swa-gpu`: the attention blocks for 24 heads.
 - `make test-tp3-lmhead-g16-gpu`: the 4-bit LM head against the BF16 head on all three vocabulary shards.
 
+`make test-tp3-prefill-moe-gpu` checks the tiled prefill MoE kernels at width 768 in the same way, on 2,732 to 16,384 rows, with width 576 as the control. Three ranks do not use these kernels yet.
+
 **Launch:**
 
 ```bash

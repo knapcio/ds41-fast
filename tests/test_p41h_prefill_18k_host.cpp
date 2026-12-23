@@ -102,24 +102,29 @@ static void queue_bounds() {
     }
 }
 
+// Width 576 (world_size 4) has three N panels per M tile, 768 (world_size 3) has four. A queue with
+// three panels at 768 would leave columns 576..767 of every activation unwritten.
+template <int I>
 static void p43a_queues() {
-    assert(!w::use_p43a(3583, 5120, 576, false, 1, -1));
-    assert(!w::use_p43a(w::kP43aMaxM + 1, 5120, 576, false, 1, -1));
-    assert(!w::use_p43a(4096, 4096, 576, false, 1, -1));
-    // One 16-tile expert and 16 singletons must share two waves evenly.
+    constexpr int NT = I / 192, PER = 48 / NT;
+    static_assert(NT == w::compute_n_tiles_192(I) && NT * PER == 48);
+    assert(!w::use_p43a(3583, 5120, I, false, 1, -1));
+    assert(!w::use_p43a(w::kP43aMaxM + 1, 5120, I, false, 1, -1));
+    assert(!w::use_p43a(4096, 4096, I, false, 1, -1));
+    // One expert of PER tiles and PER singletons must share two waves evenly.
     w::P24dWorkItem waves[96]{};
-    const int hot = w::p43a_count(16 * 96), one = w::p43a_count(65);
-    w::emit_p43a(0, 16 * 96, 0, hot + 16 * one, 96, waves);
-    for (int j = 0; j < 16; ++j)
-        w::emit_p43a(j + 1, 65, hot + j * one, hot + 16 * one, 96, waves);
+    const int hot = w::p43a_count(PER * 96), one = w::p43a_count(65);
+    w::emit_p43a<I>(0, PER * 96, 0, hot + PER * one, 96, waves);
+    for (int j = 0; j < PER; ++j)
+        w::emit_p43a<I>(j + 1, 65, hot + j * one, hot + PER * one, 96, waves);
     for (int j = 0; j < 96; ++j) assert((waves[j].ei == 0) == (j % 48 < 24));
     for (int m : {3584, 4095, 4096, 4117, 4608, 4609, 8192, 8212, 11999, 12000, 16383, 16384, 24577, 32768}) {
-        assert(w::use_p43a(m, 5120, 576, false, 1, -1));
-        assert(!w::use_p43a(m, 5120, 512, false, 1, -1));
-        assert(!w::use_p43a(m, 5120, 576, false, 1, 32));
-        assert(!w::use_p43a(m, 5120, 576, true, 1, -1));
-        assert(!w::use_p43a(m, 5120, 576, false, 3, -1));
-        const int cap = w::compute_max_work_items(m, 576);
+        assert(w::use_p43a(m, 5120, I, false, 1, -1));
+        for (int other : {512, 672, 1152, 2304}) assert(!w::use_p43a(m, 5120, other, false, 1, -1));
+        assert(!w::use_p43a(m, 5120, I, false, 1, 32));
+        assert(!w::use_p43a(m, 5120, I, true, 1, -1));
+        assert(!w::use_p43a(m, 5120, I, false, 3, -1));
+        const int cap = w::compute_max_work_items(m, I);
         for (int active = kTopK; active <= kNumRoutedExperts; ++active) {
             for (bool sized : {false, true}) {
                 // Vary the mix from entirely multi-tile to entirely single-tile.
@@ -130,25 +135,25 @@ static void p43a_queues() {
                 for (int e = 0; e < kNumRoutedExperts; ++e) {
                     if (e < active) rows[e] = rest / active + (e < rest % active) + (e < kTopK ? skew : 0);
                     if (sized && rows[e] <= 64) rows[e] = 0;
-                    base[e+1] = base[e] + 3 * ((rows[e] + 95) / 96);
+                    base[e+1] = base[e] + NT * ((rows[e] + 95) / 96);
                     total += w::p43a_count(rows[e]);
                 }
-                const int count = w::p43a_blocks(total);
+                const int count = w::p43a_blocks<I>(total);
                 assert(count == base[kNumRoutedExperts]);
-                assert(count <= (sized ? w::p43a_sized_blocks(m, cap) : cap));
+                assert(count <= (sized ? w::p43a_sized_blocks(m, NT, cap) : cap));
                 std::vector<w::P24dWorkItem> items(cap + 1, {-1, 0, 0});
                 int begin = 0;
                 for (int e = 0; e < kNumRoutedExperts; ++e) {
-                    w::emit_p43a(e, rows[e], begin, total, cap, items.data());
+                    w::emit_p43a<I>(e, rows[e], begin, total, cap, items.data());
                     begin += w::p43a_count(rows[e]);
                 }
                 for (int j = count; j <= cap; ++j) assert(items[j].m_off == -1);
                 std::vector<int> seen(count);
                 for (int j = 0; j < count; ++j) {
                     const auto it = items[j];
-                    assert(it.ei < active && it.nt < 3 && it.m_off >= 0);
+                    assert(it.ei < active && it.nt < NT && it.m_off >= 0);
                     assert(it.m_off % 96 == 0 && it.m_off < rows[it.ei]);
-                    const int slot = base[it.ei] + 3 * (it.m_off / 96) + it.nt;
+                    const int slot = base[it.ei] + NT * (it.m_off / 96) + it.nt;
                     assert(!seen[slot]);
                     seen[slot] = 1;
                 }
@@ -191,7 +196,8 @@ static void ced() {
 int main() {
     dispatch();
     queue_bounds();
-    p43a_queues();
+    p43a_queues<576>();
+    p43a_queues<768>();
     split_prefixes();
     ced();
     std::puts("PASS P41H short Mode 1, split Mode 4, compact queues and CED horizon");

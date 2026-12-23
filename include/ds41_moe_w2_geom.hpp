@@ -2,12 +2,14 @@
 // Geometry of the p13c routed-expert W2 kernel (ds41_decode_moe_opt.cuh) by expert width, plus the
 // routing and scratch rules that depend on it. Host-only arithmetic, so tests can check it without a GPU.
 //   512: legacy, 576: world_size 4, 768: world_size 3
+// ds41::prefill_moe holds the widths of the tiled prefill kernels (P43A queue, W1/W3 pipe, P24A W2).
 
 #include "ds41_config.h"
 #include "ds41_kv_layout.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <type_traits>
 
 #if defined(__CUDACC__)
 #define DS41_W2_HD __host__ __device__
@@ -126,5 +128,30 @@ constexpr size_t pair_out_rows(int inter_rank, size_t max_m, size_t max_slots, s
 }
 
 } // namespace ds41::moe_w2
+
+namespace ds41::prefill_moe {
+
+inline constexpr int kNTile = 192; // intermediate columns of one W1/W3 tile
+
+// Widths with the tiled prefill kernels: the P43A queue, the W1/W3 pipe and P24A. They are templates on
+// the width, one instance per width. The other prefill W2 kernels (CDFP16, dual-microbatch, P16B, TMA)
+// exist at 576 only.
+DS41_W2_HD constexpr bool has_tile_kernels(int inter) noexcept {
+    return inter == kMoeInterPerRank || inter == moe_w2::kTp3InterPerRank;
+}
+
+// Calls fn(std::integral_constant<int, width>) for the instance of a run-time width. Every width without
+// its own instance gets 576, so check has_tile_kernels() first where the width matters.
+template <class Fn>
+constexpr decltype(auto) with_tile_width(int inter, Fn&& fn) {
+    if (inter == moe_w2::kTp3InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp3InterPerRank>{});
+    return fn(std::integral_constant<int, kMoeInterPerRank>{});
+}
+
+// 576 = 3 x 192 = 4 x 128 + 64. 768 = 4 x 192 = 6 x 128: no odd W1/W3 panel and no K64 half step in W2.
+static_assert(kMoeInterPerRank % kNTile == 0 && moe_w2::kTp3InterPerRank % kNTile == 0);
+static_assert(moe_w2::kTp3InterPerRank % 128 == 0);
+
+} // namespace ds41::prefill_moe
 
 #undef DS41_W2_HD
