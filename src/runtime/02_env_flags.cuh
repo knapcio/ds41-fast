@@ -283,7 +283,7 @@ inline bool env_ring_wait_l2pf()      { return env_flag_default_on("DS41_RING_WA
 inline bool env_graph_ring_argmax()   { return env_flag_default_on("DS41_GRAPH_RING_ARGMAX"); }
 inline bool env_defer_dspark_seed()   { return env_flag_default_on("DS41_DEFER_DSPARK_SEED"); }
 inline bool env_l39_prefill_tail_trim(){ return env_flag_default_on("DS41_L39_PREFILL_TAIL_TRIM"); }
-inline int env_sp_min_m() noexcept { return ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/false); }
+inline int env_sp_min_m() noexcept { return ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/false, kWorldSize); } // any world size
 inline bool env_cert_int8_in_binv() noexcept {
     const char* v = std::getenv("DS41_CERT_INT8_IN_BINV");
     if (!v || v[0] == '\0') return true; // Pass 15M: default ON for M <= 16 (0-ULP batch-invariant across M=1..16; bypassed whenever keep_full_logits=true!)

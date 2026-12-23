@@ -674,8 +674,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     // One kernel class for BINV=1 prefill, so a short prompt gets the same bits alone and in a batch:
     //   - up to 1,024 rows run the prefill kernels at every row count (`force_prefill_class`), for one
     //     slot or many. Decode-style kernels would switch with the row count of the batch;
-    //   - from 640 rows on (sp_min_rows_from_env, 256 with DS41_FORCE_PREFILL_FAST bit 16) the same
-    //     kernels run sharded over the ranks (SP);
+    //   - from 640 rows on (sp_min_rows_from_env: 256 with three ranks or DS41_FORCE_PREFILL_FAST
+    //     bit 16) the same kernels run sharded over the ranks (SP);
     //   - up to 2,048 rows, the largest batch of short prompts, KV is written in the sharded chunk's
     //     bytes and no projection reaches cuBLASLt.
     // Every input is in the forward command, so all ranks decide alike. Decode never qualifies: it has
@@ -1840,7 +1840,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     }();
     // Under BINV=1, chunks too small for SP run the same prefill kernels on every rank
     // (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
-    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
     const int sp_ced_cont_min_m = ced_cyclic4_env
         ? std::min(env_sp_min_m(), ds41::cyclic4_ced::env_ced_c4_cont_min_m())
         : env_sp_min_m();
@@ -1905,7 +1905,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         const int inter_sb = static_cast<int>(
             ds41::tp::moe_inter_range(weights_->rank(), weights_->world_size()).size());
         if (ds41::moe_w2::p13c_only(inter_sb, kHiddenSize) &&
-            !ds41::moe_w2::tiled_pass(inter_sb, kHiddenSize, M, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(),
+            !ds41::moe_w2::tiled_pass(inter_sb, kHiddenSize, M, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks()),
                                       sb_dmr_plan.valid, tile_moe_ready_)) {
             sb_dmr_plan = {};
         }
@@ -2144,7 +2144,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     }();
                 } else if (pp_sel.selected_mode == ds41::pingpong::PingPongMode::kFullPingPong) {
                     const bool p13c_common = env_tc_decode_gemv() && env_decode_moe_opt();
-                    const int p13c_max_m = ds41::cyclic4_ced::env_prefill_moe_p13c_max_m();
+                    const int p13c_max_m = ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks());
                     agreed.m2_use_p13c_a = p13c_common && (ma <= p13c_max_m);
                     agreed.m2_use_p13c_b = p13c_common && (mb <= p13c_max_m);
                     const bool m2_use_l2pin_a = (!agreed.m2_use_p13c_a) && env_prefill_opt_enabled() &&
@@ -4234,7 +4234,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         (cfg_.start_layer == 0) && (cfg_.end_layer == kNumLayers) &&
         (!do_head || last_only_head) &&
         (positions[M_pair - 1] < static_cast<int32_t>(prompt_total_len));
-    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0);
+    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
     const bool sp_active =
         sp_env_on && comm_.sp_prefill_enabled && split_prefill_ok() &&
         static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&

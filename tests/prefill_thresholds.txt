@@ -116,7 +116,7 @@
 1 28_prefill_pingpong.cuh: M >= 256
 1 28_prefill_pingpong.cuh: M >= 3584
 2 28_prefill_pingpong.cuh: M >= 4096
-2 28_prefill_pingpong.cuh: Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()
+2 28_prefill_pingpong.cuh: Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m
 3 28_prefill_pingpong.cuh: Ma > 1024
 1 28_prefill_pingpong.cuh: Ma > 128
 1 28_prefill_pingpong.cuh: Ma >= 128
@@ -134,7 +134,7 @@
 2 28_prefill_pingpong.cuh: mb.m <= 4096
 1 28_prefill_pingpong.cuh: mb.m <= 8192
 1 28_prefill_pingpong.cuh: mb.m <= 9728
-1 28_prefill_pingpong.cuh: mb.m <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()
+1 28_prefill_pingpong.cuh: mb.m <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m
 7 28_prefill_pingpong.cuh: mb.m > 1024
 1 28_prefill_pingpong.cuh: mb.m > 128
 1 28_prefill_pingpong.cuh: mb.m > 384

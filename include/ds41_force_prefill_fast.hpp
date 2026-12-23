@@ -20,12 +20,14 @@
 //       of the next sublayer with the arithmetic of the prefill kernel, one row per block. The
 //       projection runs as split-40 behind the AllReduce. The decode kernels for this step sum the
 //       pre-mix in another order and are not used.
-//   16  opt-in: sequence-parallel prefill from 256 rows (640 without it), see sp_min_rows_from_env.
-//       Not part of bit 1: a chunk of 256 to 639 rows with an image would leave the small-batch
-//       kernels for the prefill kernels, and its output could change.
+//   16  sequence-parallel prefill from 256 rows (640 without it), see sp_min_rows_from_env. Opt-in on
+//       four ranks. Three ranks have it on while the variable is unset or empty; any value that is
+//       set counts as written, so 15 turns it off there. Not part of bit 1: a chunk of 256 to 639
+//       rows with an image leaves the small-batch kernels for the prefill kernels, and its output
+//       can change.
 //
-// Bits 4 and 16 pick the wire protocol and the rows a rank computes. All four ranks need the same
-// parts, so startup_mask() is folded into the startup agreement.
+// Bits 4 and 16 pick the wire protocol and the rows a rank computes. All ranks need the same parts,
+// so startup_mask() is folded into the startup agreement. The row limit itself is agreed on too.
 // ============================================================================
 
 #include <cstdlib>
@@ -81,6 +83,13 @@ inline constexpr bool recognised(const char* v) noexcept {
 
 // Read at every use, like DS41_SP_MIN_M: tests compare both settings in one process.
 inline unsigned mask() noexcept { return parse(std::getenv("DS41_FORCE_PREFILL_FAST")); }
+
+// Bit 16 as it applies to `world` ranks. mask() keeps the four-rank default.
+inline bool sp256_on(int world) noexcept {
+    const char* v = std::getenv("DS41_FORCE_PREFILL_FAST");
+    if (world == 3 && (v == nullptr || v[0] == '\0')) return true;
+    return (parse(v) & kSp256) != 0u;
+}
 
 // What the ranks must agree on. Bit 1 is only a short form, so 14 and 15 are the same setting.
 inline constexpr unsigned startup_mask(unsigned m) noexcept { return m & (kExactParts | kSp256); }

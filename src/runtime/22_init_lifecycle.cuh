@@ -28,7 +28,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     h = ds41::prefill_p24a::fold_w2_decoupled_tx_startup_digest(
         h, ds41::prefill_p24a::env_w2_decoupled_tx_mode());
     h = startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
-                       cyclic4_ced::env_prefill_moe_p13c_max_m(), env_m1_p24b(), env_pp_fuse_p43b());
+                       cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks()), env_m1_p24b(), env_pp_fuse_p43b());
     // Fold all transport-critical prefill W2 overrides so no two ranks can diverge across
     // PingPong, Mode 1/2/4 staged vs Direct-MR, SingleBatch, or CED layers.
     const auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
@@ -191,7 +191,7 @@ uint64_t Ds41Tp4Runtime::prefill_transport_hw_digest() const noexcept {
     // Unconditionally hash exact per-layer CQSP-64 membership and attention-sink width
     // (1 = ready, 4 = pending F32 sink shard, 2 = pending BF16 sink shard, 0 = none),
     // independent of DS41_PREWARM_CQSP64.
-    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0);
+    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0, sp_ranks());
     const bool sp = comm_.sp_prefill_enabled && static_cast<bool>(comm_.allgather_bytes) &&
                     static_cast<bool>(comm_.reducescatter_f32_to_bf16) && cfg_.max_batch_tokens >= sp_min;
     const bool enc = sp && cfg_.start_layer < kNumEncoderLayers &&
@@ -520,7 +520,7 @@ bool Ds41Tp4Runtime::init(
     static_assert((ds41::moe_tetris::kTetrisBufBytes + ds41::c1::kCountBytes) % alignof(uint64_t) == 0);
     const size_t tap_bytes = ds41::moe_tetris::kTetrisBufBytes +
         (profile_experts_ ? ds41::c1::kCountBytes + ds41::p35a::kStampBytes : 0u);
-    const int p13c_ticket_max_m = std::max(2560, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m());
+    const int p13c_ticket_max_m = std::max(2560, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(W));
     const int max_m_pad4 = ((max_M + 3) / 4) * 4;
     const int c4_sp_cap  = sp_stride(max_M); // one rank's rows of the largest chunk
     c4_cand_sp_cap_      = c4_sp_cap;
@@ -1573,7 +1573,7 @@ bool Ds41Tp4Runtime::init(
                              ? " WARNING: one_w1w3 (bit 32) is slower from 160 rows on, for comparisons only" : "");
         }
     }
-    // DS41_FORCE_PREFILL_FAST (default 15): scheduling of the small prefill class, BINV=1 only.
+    // DS41_FORCE_PREFILL_FAST (default 15, with sp256 on three ranks): scheduling of the small prefill class, BINV=1 only.
     {
         using namespace ds41::force_prefill_fast;
         const unsigned m = mask();
@@ -1581,8 +1581,8 @@ bool Ds41Tp4Runtime::init(
         const bool binv = env_batch_invariant_exact() > 0;
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_FORCE_PREFILL_FAST=%u (indexer=%d moe=%d mhc=%d sp256=%d) "
                      "sp_min_rows=%d%s%s\n",
-                     weights_->rank(), m, bit(kIndexer), bit(kMoe), bit(kMhc), bit(kSp256),
-                     static_cast<int>(ds41::prefix_resume::sp_min_rows_from_env(binv)),
+                     weights_->rank(), m, bit(kIndexer), bit(kMoe), bit(kMhc), sp256_on(W) ? 1 : 0,
+                     static_cast<int>(ds41::prefix_resume::sp_min_rows_from_env(binv, W)),
                      recognised(std::getenv("DS41_FORCE_PREFILL_FAST"))
                          ? "" : " WARNING: DS41_FORCE_PREFILL_FAST value not recognised, off",
                      m != 0u && !binv ? " WARNING: needs DS41_BATCH_INVARIANT_EXACT=1, inactive" : "");
@@ -1953,8 +1953,10 @@ bool Ds41Tp4Runtime::init(
                      split_prefill_ok() ? "on"
                                         : "off, it needs the Direct-MR GPU ring and the 768-column prefill MoE kernels");
         std::fprintf(stderr, "[ds41_tp4] rank=%d single-batch prefill MoE above %d rows: %s\n", weights_->rank(),
-                     ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(),
+                     ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(W),
                      tile_moe_ready_ && comm_.w2_direct_mr_enabled ? "tiled (P24D, P24A)" : "p13c");
+        std::fprintf(stderr, "[ds41_tp4] rank=%d single-batch prefill attention above layer %d: %s\n", weights_->rank(),
+                     kNumEncoderLayers - 1, dec_cqsp64_enabled_ ? "CQSP-64" : "by heads");
     }
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
@@ -2102,7 +2104,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
 
     // Compare exact layer membership and sink widths, not just counts.
     // Every rank participates even for unsharded packs or disabled SP.
-    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(rt.effective_batch_invariant_exact() > 0);
+    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(rt.effective_batch_invariant_exact() > 0, W);
     const bool sp = rt.comm_.sp_prefill_enabled && rt.comm_.allgather_bytes &&
                     rt.comm_.reducescatter_f32_to_bf16 && rt.cfg_.max_batch_tokens >= sp_min;
     const bool enc = sp && rt.cfg_.start_layer < kNumEncoderLayers &&

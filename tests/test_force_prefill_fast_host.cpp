@@ -52,8 +52,10 @@ static void policy() {
     }
 }
 
-// DS41_SP_MIN_M and the flag together, for both settings of BINV.
+// DS41_SP_MIN_M and the flag together, for both settings of BINV. Three ranks differ in one point: with the flag
+// unset or empty they have bit 16. A flag that is set, the rollback values 15 and 0 too, gives them the numbers of four.
 static void sp_threshold() {
+    namespace fast = ds41::force_prefill_fast;
     struct Case { const char* fast; const char* sp_min; int binv0, binv1; };
     for (const Case& c : {Case{nullptr, nullptr, 640, 640}, Case{nullptr, "300", 300, 640}, Case{"0", nullptr, 640, 640},
                           Case{"0", "300", 300, 640}, Case{"1", nullptr, 640, 640}, Case{"15", nullptr, 640, 640},
@@ -63,8 +65,21 @@ static void sp_threshold() {
                           Case{"31", "1025", 1025, 1025}, Case{"99", nullptr, 640, 640}}) {
         if (c.fast) setenv("DS41_FORCE_PREFILL_FAST", c.fast, 1); else unsetenv("DS41_FORCE_PREFILL_FAST");
         if (c.sp_min) setenv("DS41_SP_MIN_M", c.sp_min, 1);       else unsetenv("DS41_SP_MIN_M");
-        CHECK(prefix_resume::sp_min_rows_from_env(false) == c.binv0);
-        CHECK(prefix_resume::sp_min_rows_from_env(true) == c.binv1);
+        CHECK(prefix_resume::sp_min_rows_from_env(false, 4) == c.binv0);
+        CHECK(prefix_resume::sp_min_rows_from_env(true, 4) == c.binv1);
+        CHECK(prefix_resume::sp_min_rows_from_env(false, 3) == c.binv0);
+        if (c.fast) CHECK(prefix_resume::sp_min_rows_from_env(true, 3) == c.binv1);
+        if (c.fast) CHECK(fast::sp256_on(3) == fast::sp256_on(4) && fast::sp256_on(4) == ((fast::mask() & fast::kSp256) != 0u));
+    }
+    unsetenv("DS41_FORCE_PREFILL_FAST");
+    for (const char* empty : {static_cast<const char*>(nullptr), ""}) {
+        if (empty) setenv("DS41_FORCE_PREFILL_FAST", empty, 1);
+        CHECK(fast::sp256_on(3) && !fast::sp256_on(4) && !fast::sp256_on(2) && !fast::sp256_on(1) && fast::mask() == 15u);
+        for (const auto& [text, want] : {std::pair<const char*, int>{nullptr, 256}, {"", 256}, {"0", 256}, {"300", 300}, {"640", 640}, {"1025", 1025}}) {
+            if (text) setenv("DS41_SP_MIN_M", text, 1); else unsetenv("DS41_SP_MIN_M");
+            CHECK(prefix_resume::sp_min_rows_from_env(true, 3) == want);
+            CHECK(prefix_resume::sp_min_rows_from_env(true, 4) == std::max(640, want));
+        }
     }
     unsetenv("DS41_FORCE_PREFILL_FAST");
     unsetenv("DS41_SP_MIN_M");

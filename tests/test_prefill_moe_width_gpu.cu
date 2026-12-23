@@ -30,7 +30,7 @@ using ds41::runtime::P24aRawTx;
 using ds41::runtime::ref_shared_w2_band_kernel;
 using ds41::runtime::rt_prefill_moe_w2_p24a_kernel;
 
-constexpr int kRows[] = {1017, 1525, 2033, 2541, 2732, 4096, 5460, 5462, 7168, 8192, 16384};
+constexpr int kRows[] = {385, 593, 768, 1017, 1525, 2033, 2541, 2732, 4096, 5460, 5462, 7168, 8192, 16384};
 constexpr int kTestM = 16384, kSms = 48;
 constexpr size_t kTestPairs = size_t(kTestM) * 6;
 static_assert(ds41::prefill_moe::has_tile_kernels(kI));
