@@ -1254,6 +1254,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const uint64_t tv2_digest = eng->c1_tree_cost_v2.digest_u64();
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &tv2_digest, sizeof(tv2_digest));
+                } else if (eng->c1_tree_cost_v2.k8_unlocked) {
+                    constexpr uint64_t k8_tag = 0x4B38554E4C4F434BULL; // "K8UNLOCK"
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &k8_tag, sizeof(k8_tag));
                 }
                 if (const uint64_t c1_adapt_tag = eng->c1_adapt_cfg.digest_u64(); c1_adapt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = ds41::fold_c1_adapt_startup_agreement(

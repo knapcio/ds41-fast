@@ -77,8 +77,11 @@ static void test_decoding_streams() {
     // A decode step in between takes the buffers: without the hot cache the reads would be lost.
     CHECK(none(pick(w, turn(kChunk, true, false))) && pick(w, turn(kChunk, true, true)).rows == kChunk);
     CHECK(pick(w, turn(kChunk, false, false)).rows == kChunk);
-    // It also waits for reads that outlast a short final chunk.
+    // It also waits for reads that outlast a short final chunk (strict 4x bound, no integer-division slop).
     CHECK(pick(w, turn(kChunk / 4, true)).rows == kChunk && none(pick(w, turn(kChunk / 4 - 1, true))));
+    CHECK(pick({fresh(3, 5000, 1)}, turn(1250, true)).rows == 5000);
+    CHECK(none(pick({fresh(3, 5001, 1)}, turn(1250, true))));
+    CHECK(none(pick({fresh(3, 5003, 1)}, turn(1250, true))));
     // With nobody decoding only the next prompt waits, and it needs those rows anyway.
     CHECK(pick(w, turn(1, false)).rows == kChunk);
 }

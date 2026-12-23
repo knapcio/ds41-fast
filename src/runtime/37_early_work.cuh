@@ -174,6 +174,8 @@ bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
         off = "needs the GPU ring with DS41_DECODE_DIRECT_MR=1";
     } else if (!tc_decode_gemv_ || !env_decode_fused()) {
         off = "needs DS41_TC_DECODE_GEMV=1 and DS41_DECODE_FUSED=1";
+    } else if (!dspark_shard_qkv_ || dspark_shard_qkv_max_m_ < r2::kQtailMinM || sharded_max_m_ < r2::kQtailMinM) {
+        off = "needs DS41_SHARD_QKV=1 and a QKV row limit >= 2";
     }
     for (int L = cfg_.start_layer; L < cfg_.end_layer && off == nullptr; ++L) {
         if (!weights_->has_layer(L)) continue;

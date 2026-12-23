@@ -809,8 +809,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         size_t      zb = 0u;
                         if (qtail_heads > 0) {
                             size_t unit = 0u;
-                            const auto sp = l2pf_windows::span_head(wq_b_slice_span(layer_id, lw, M, unit), unit,
-                                                                    l2pf_windows::kSpanCapBytes);
+                            const auto slice = wq_b_slice_span(layer_id, lw, M, unit);
+                            const auto sp = l2pf_windows::span_head(slice, unit, l2pf_windows::kSpanCapBytes);
                             ag_pf_ptr   = sp.ptr;
                             ag_pf_bytes = sp.bytes;
                         } else if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(

@@ -64,7 +64,7 @@ inline Next pick(const std::vector<Prompt>& waiting, const Turn& now, PrefillFai
     if (plan.empty() || plan[0].is_short) return {}; // short prompts run batched
     const int32_t rows = plan[0].chunk_tokens;
     if (rows < kMinRows) return {};
-    if (now.others_decode && rows / kMaxRowsPerCurrentRow > now.rows) return {};
+    if (now.others_decode && static_cast<int64_t>(rows) > static_cast<int64_t>(now.rows) * kMaxRowsPerCurrentRow) return {};
     for (const auto& p : waiting) {
         if (p.item.request_id != plan[0].request_id) continue;
         if (!p.from_start || p.slot_id < 0 || p.slot_id == now.slot_id) return {};
