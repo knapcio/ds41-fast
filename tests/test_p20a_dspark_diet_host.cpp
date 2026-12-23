@@ -195,9 +195,12 @@ void test_env_gates_and_policy() {
     CHECK(!can_use_dspark_direct_mr_qkv(true, 3, true, false, true, true, true, 5 * 640, 12u * 1024 * 1024) &&
           !can_use_dspark_direct_mr_qkv(true, 3, false, true, true, true, true, 5 * 640, 12u * 1024 * 1024),
           "Direct-MR QKV off on three ranks without the GPU ring");
-    CHECK(!can_use_dspark_direct_mr_qkv(true, 2, true, true, true, true, true, 5 * 448, 12u * 1024 * 1024) &&
-          !can_use_dspark_direct_mr_1wave(true, 2, true, true, true, true, true, true, 80, ds41::kHiddenSize),
-          "Direct-MR disabled on W=2");
+    CHECK(can_use_dspark_direct_mr_qkv(true, 2, true, true, true, true, true, 5 * 960, 12u * 1024 * 1024) &&
+          can_use_dspark_direct_mr_1wave(true, 2, true, true, true, true, true, true, 80, ds41::kHiddenSize),
+          "Direct-MR eligible on W=2");
+    CHECK(!can_use_dspark_direct_mr_qkv(true, 5, true, true, true, true, true, 5 * 448, 12u * 1024 * 1024) &&
+          !can_use_dspark_direct_mr_1wave(true, 5, true, true, true, true, true, true, 80, ds41::kHiddenSize),
+          "Direct-MR disabled on W=5");
     CHECK(can_use_dspark_direct_mr_1wave(true, 3, true, true, true, true, true, true, 80, ds41::kHiddenSize),
           "Direct-MR 1-Wave eligible on three ranks");
     CHECK(!can_use_dspark_direct_mr_qkv(true, 1, true, true, true, true, true, 5 * 448, 12u * 1024 * 1024),

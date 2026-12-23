@@ -120,7 +120,8 @@ static void p43a_queues() {
     for (int j = 0; j < 96; ++j) assert((waves[j].ei == 0) == (j % 48 < 24));
     for (int m : {3584, 4095, 4096, 4117, 4608, 4609, 8192, 8212, 11999, 12000, 16383, 16384, 24577, 32768}) {
         assert(w::use_p43a(m, 5120, I, false, 1, -1));
-        for (int other : {512, 672, 1152, 2304}) assert(!w::use_p43a(m, 5120, other, false, 1, -1));
+        assert(w::use_p43a(m, 5120, 1152, false, 1, -1));
+        for (int other : {512, 672, 2304}) assert(!w::use_p43a(m, 5120, other, false, 1, -1));
         assert(!w::use_p43a(m, 5120, I, false, 1, 32));
         assert(!w::use_p43a(m, 5120, I, true, 1, -1));
         assert(!w::use_p43a(m, 5120, I, false, 3, -1));

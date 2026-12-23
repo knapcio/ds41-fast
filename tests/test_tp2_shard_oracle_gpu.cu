@@ -1092,11 +1092,25 @@ static void run_wob_w2_tma_tests() {
         CHECK_CUDA(cudaDeviceSynchronize());
         const auto h_ref = d_out_ref.download(64u * N);
         float max_abs = 0.0f;
+        float max_rel = 0.0f;
+        int max_ulp = 0;
+        size_t worst_i = 0;
         for (size_t i = 0; i < 64u * N; ++i) {
-            const float diff = std::fabs(bf16_to_f32_host(h_reg[i]) - bf16_to_f32_host(h_ref[i]));
-            if (diff > max_abs) max_abs = diff;
+            const float v_reg = bf16_to_f32_host(h_reg[i]);
+            const float v_ref = bf16_to_f32_host(h_ref[i]);
+            const float diff = std::fabs(v_reg - v_ref);
+            const float rel = diff / std::max(1.0f, std::fabs(v_ref));
+            uint16_t b_reg = 0, b_ref = 0;
+            std::memcpy(&b_reg, &h_reg[i], 2);
+            std::memcpy(&b_ref, &h_ref[i], 2);
+            const int ulp = std::abs(static_cast<int>(b_reg) - static_cast<int>(b_ref));
+            if (diff > max_abs) { max_abs = diff; worst_i = i; }
+            if (rel > max_rel) max_rel = rel;
+            if (ulp > max_ulp) max_ulp = ulp;
         }
-        CHECK_TRUE(max_abs < 0.5f, "W=2 TMA wo_b output deviates from scalar MXFP8 reference");
+        std::printf("  W=2 TMA wo_b M=%d vs scalar ref: max_abs=%.4f max_rel=%.6f max_bf16_ulp=%d (sample reg=%.4f ref=%.4f)\n",
+                    M, max_abs, max_rel, max_ulp, bf16_to_f32_host(h_reg[worst_i]), bf16_to_f32_host(h_ref[worst_i]));
+        CHECK_TRUE(max_ulp <= 1 && max_rel < 1e-2f, "W=2 TMA wo_b output deviates from scalar MXFP8 reference");
     }
     std::printf("PASS [4/5]: ds41_prefill_tma.cuh W=2 (ws_wob_6mb, zerows, regckpt) zero deadlock + 0-ULP parity\n");
 }

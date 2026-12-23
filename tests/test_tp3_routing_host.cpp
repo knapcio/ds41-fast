@@ -158,16 +158,19 @@ static void test_width_rules() {
     CHECK(w2::lpt_width(768) && w2::has_w2_kernel(w2::W2Path::Lpt, 768) && w2::lpt_pass(768, kHiddenSize, true, true, false));
     CHECK(!w2::has_w2_kernel(w2::W2Path::Wormhole, 768) && w2::has_w2_kernel(w2::W2Path::Wormhole, 576));
     CHECK(!w2::lpt_pass(768, kHiddenSize, true, true, true) && !w2::lpt_pass(768, kHiddenSize, true, false, false));
-    for (const int width : {0, 21, 384, 1152, 2304}) {
+    CHECK(w2::lpt_width(1152) && w2::has_w2_kernel(w2::W2Path::Lpt, 1152) && w2::lpt_pass(1152, kHiddenSize, true, true, false));
+    CHECK(!w2::has_w2_kernel(w2::W2Path::Wormhole, 1152));
+    for (const int width : {0, 21, 384, 2304}) {
         CHECK(!w2::lpt_width(width));
         CHECK(!w2::has_w2_kernel(w2::W2Path::Lpt, width) && !w2::has_w2_kernel(w2::W2Path::Wormhole, width));
         CHECK(!w2::lpt_pass(width, kHiddenSize, true, true, false));
     }
-    CHECK(w2::has_w2_kernel(w2::W2Path::P13c, 768) && !w2::has_w2_kernel(w2::W2Path::P13c, 1152));
-    // 768 keeps p13c above the row limit and with the switch off. 576 does not.
+    CHECK(w2::has_w2_kernel(w2::W2Path::P13c, 768) && w2::has_w2_kernel(w2::W2Path::P13c, 1152) && !w2::has_w2_kernel(w2::W2Path::P13c, 2304));
+    // 768 keeps p13c above the row limit and with the switch off. 576 and 1152 do not.
     CHECK(w2::p13c_pass(768, kHiddenSize, false) && w2::p13c_pass(768, kHiddenSize, true));
     CHECK(!w2::p13c_pass(576, kHiddenSize, false) && w2::p13c_pass(576, kHiddenSize, true));
-    CHECK(!w2::p13c_pass(1152, kHiddenSize, true) && !w2::p13c_pass(768, 5000, true));
+    CHECK(!w2::p13c_pass(1152, kHiddenSize, false) && w2::p13c_pass(1152, kHiddenSize, true));
+    CHECK(!w2::p13c_pass(2304, kHiddenSize, true) && !w2::p13c_pass(768, 5000, true));
     std::printf("[PASS] test_width_rules\n");
 }
 

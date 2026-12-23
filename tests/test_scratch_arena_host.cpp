@@ -255,11 +255,14 @@ static void test_cqsp64_cross_layer_topk_regression() {
     const size_t ded_bytes = sa::c4_local_topk_bytes(d.max_m);
     assert(ded_bytes == c4_sp_cap * (static_cast<size_t>(ds41::kIndexTopK) + 1u) * sizeof(int32_t));
     assert(ded_bytes < 3u * 1024u * 1024u); // ~2.01 MiB at 4K
-    // Three ranks: a third of the rows, rounded up to an even count. One and two ranks keep the four-rank size.
+    // Two and three ranks: sp_stride(max_m, W) rounded up to an even count. One rank keeps the four-rank size.
+    const size_t c4_sp_cap2 = static_cast<size_t>(ds41::tp::sp_stride(static_cast<int64_t>(d.max_m), 2));
+    assert(c4_sp_cap2 * 2u >= d.max_m && c4_sp_cap2 > c4_sp_cap);
+    assert(sa::c4_local_topk_bytes(d.max_m, 2) == c4_sp_cap2 * (static_cast<size_t>(ds41::kIndexTopK) + 1u) * sizeof(int32_t));
     const size_t c4_sp_cap3 = static_cast<size_t>(ds41::tp::sp_stride(static_cast<int64_t>(d.max_m), 3));
     assert(c4_sp_cap3 * 3u >= d.max_m && c4_sp_cap3 > c4_sp_cap);
     assert(sa::c4_local_topk_bytes(d.max_m, 3) == c4_sp_cap3 * (static_cast<size_t>(ds41::kIndexTopK) + 1u) * sizeof(int32_t));
-    assert(sa::c4_local_topk_bytes(d.max_m, 1) == ded_bytes && sa::c4_local_topk_bytes(d.max_m, 2) == ded_bytes);
+    assert(sa::c4_local_topk_bytes(d.max_m, 1) == ded_bytes);
     assert(ar.saved_bytes() > ded_bytes);
 }
 

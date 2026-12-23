@@ -84,22 +84,23 @@ static void test_residency() {
 static void test_widths() {
     CHECK(w2::kTp3InterPerRank == 768 && kMoeInterPerRank == 576);
     for (int r = 0; r < 3; ++r) CHECK(tp::moe_inter_range(r, 3).size() == w2::kTp3InterPerRank);
-    for (int k : {512, 576, 768}) CHECK(w2::p13c_width(k));
-    for (int k : {0, 21, 1152, 2304}) CHECK(!w2::p13c_width(k));
+    for (int k : {512, 576, 768, 1152}) CHECK(w2::p13c_width(k));
+    for (int k : {0, 21, 2304}) CHECK(!w2::p13c_width(k));
     for (int k : {0, 21, 384, 512, 576, 768, 1152, 2304}) {
-        const bool tp3 = k == 768, tp4 = k == 576;
-        CHECK(w2::lpt_width(k) == (tp3 || tp4 || k == 512));
+        const bool tp2 = k == 1152, tp3 = k == 768, tp4 = k == 576;
+        CHECK(w2::lpt_width(k) == (tp2 || tp3 || tp4 || k == 512));
         CHECK(w2::c1_width(k) == (tp3 || tp4));
-        CHECK(w2::dspark_width(k) == (tp3 || tp4 || k == 512));
+        CHECK(w2::dspark_width(k) == (tp2 || tp3 || tp4 || k == 512));
         CHECK(w2::wormhole_width(k) == (tp4 || k == 512)); // two and four waves need four ranks
-        CHECK(w2::one_wave_only(k) == tp3);
+        CHECK(w2::one_wave_only(k) == (tp2 || tp3));
         CHECK(w2::has_w2_kernel(w2::W2Path::Lpt, k) == w2::lpt_width(k));
         CHECK(w2::has_w2_kernel(w2::W2Path::Wormhole, k) == w2::wormhole_width(k));
     }
-    // The tiled prefill kernels: instances for 576 and 768, and 576 for every other width.
+    // The tiled prefill kernels: instances for 576, 768, and 1152, and 576 for every other width.
     for (int k : {0, 192, 512, 576, 672, 768, 1152, 2304}) {
-        CHECK(prefill_moe::has_tile_kernels(k) == (k == 576 || k == 768));
-        CHECK(prefill_moe::with_tile_width(k, [](auto w) { return int(w()); }) == (k == 768 ? 768 : 576));
+        CHECK(prefill_moe::has_tile_kernels(k) == (k == 576 || k == 768 || k == 1152));
+        const int expected_w = (k == 1152) ? 1152 : ((k == 768) ? 768 : 576);
+        CHECK(prefill_moe::with_tile_width(k, [](auto w) { return int(w()); }) == expected_w);
         if (prefill_moe::has_tile_kernels(k)) CHECK(prefill_moe::tile_world(k) * k == kMoeInterSize);
     }
     std::printf("[PASS] test_widths\n");
@@ -135,7 +136,8 @@ static void test_scratch_rules() {
         const size_t capped = std::max<size_t>(std::min<size_t>(max_m, kMaxVerifyRows) * kTopK, slots * kv_layout::kMaxSpecK * 4u);
         CHECK(w2::pair_out_rows(576, max_m, slots, H) == capped);
         CHECK(w2::pair_out_rows(768, max_m, slots, H) == capped);
-        CHECK(w2::pair_out_rows(1152, max_m, slots, H) == full && w2::pair_out_rows(2304, max_m, slots, H) == full);
+        CHECK(w2::pair_out_rows(1152, max_m, slots, H) == capped);
+        CHECK(w2::pair_out_rows(2304, max_m, slots, H) == full);
         CHECK(w2::pair_out_rows(768, max_m, slots, 5000) == full);
         // DSpark still writes pair rows at 768: slots x drafts x top-3.
         CHECK(slots * kv_layout::kMaxSpecK * kDsparkTopK <= capped);
