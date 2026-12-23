@@ -78,7 +78,7 @@ inline constexpr int kEngramCompressedVocab  = 99092;
 inline constexpr int kEngramVocab            = 16000000;
 inline constexpr int64_t kEngramTableSizeL1  = 384006168LL;
 inline constexpr int64_t kEngramTableSizeL14 = 384016682LL;
-inline constexpr int kEngramApstKeepaliveMs  = 25;
+inline constexpr int kEngramApstKeepaliveMs  = 7;
 
 // Built-in DSpark drafter (mtp.0, mtp.1, mtp.2)
 inline constexpr int kDsparkLayers           = 3;

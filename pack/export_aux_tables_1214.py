@@ -63,6 +63,7 @@ SVD256_HDR_SIZE = struct.calcsize(SVD256_HDR_FMT)
 assert SVD256_HDR_SIZE == 128
 
 ENGRAM_PAGE_BYTES = 4096
+DEFAULT_CERT_WORLDS = (4, 3, 2)
 DEFAULT_ENGRAM_SHARDS = {
     1: "model-00047-of-00048.safetensors",
     14: "model-00048-of-00048.safetensors",
@@ -914,10 +915,11 @@ def main() -> None:
     )
     ap.add_argument("--model-dir", required=True, help="Directory containing DeepSeek-V4.1-Flash-1214 safetensors")
     ap.add_argument("--out-dir", required=True, help="Output directory for exported tables and JSON manifests")
-    ap.add_argument("--world-size", type=int, default=4, help="TP world size (default: 4)")
-    ap.add_argument("--cert-int8", action="store_true", help="Export ds41_cert_int8_head_rank{0..3}.bin")
+    ap.add_argument("--world-size", type=int, default=4, help="TP world size: 1, 2, 3, or 4 (default: 4)")
+    ap.add_argument("--cert-worlds", default="", help="Comma-separated TP world sizes for --cert-int8 (e.g. 4,3,2; default: --world-size)")
+    ap.add_argument("--cert-int8", action="store_true", help="Export ds41_cert_int8_head_rank{0..W-1}.bin")
     ap.add_argument("--svd", action="store_true", help="Export ds41_dspark_svd256.bin")
-    ap.add_argument("--split-engram", action="store_true", help="Split L1 & L14 Engram shards into 4 KiB packed TP4 files")
+    ap.add_argument("--split-engram", action="store_true", help="Split L1 & L14 Engram shards into 4 KiB packed TP files")
     ap.add_argument("--all", action="store_true", help="Run --cert-int8, --svd, and --split-engram")
     ap.add_argument("--svd-rank", type=int, default=256, help="SVD rank R (default: 256)")
     ap.add_argument("--svd-oversample", type=int, default=32, help="HMT oversampling p (default: 32)")
@@ -928,7 +930,7 @@ def main() -> None:
     ap.add_argument("--quiet", action="store_true", help="Suppress progress logs on stderr")
     args = ap.parse_args()
 
-    do_cert = args.cert_int8 or args.all
+    do_cert = args.cert_int8 or args.all or bool(args.cert_worlds)
     do_svd = args.svd or args.all
     do_engram = args.split_engram or args.all
     if not (do_cert or do_svd or do_engram):
@@ -938,12 +940,35 @@ def main() -> None:
 
     results: Dict[str, object] = {}
     if do_cert:
-        results["cert_int8"] = export_cert_int8_heads(
-            model_dir=args.model_dir,
-            out_dir=args.out_dir,
-            world_size=args.world_size,
-            verbose=not args.quiet,
-        )
+        if args.cert_worlds:
+            cert_worlds = [int(x) for x in args.cert_worlds.split(",") if x.strip()]
+            for w in cert_worlds:
+                if w not in (1, 2, 3, 4):
+                    ap.error(f"Unsupported world size in --cert-worlds: {w} (expected 1, 2, 3, or 4)")
+            if len(cert_worlds) == 1:
+                results["cert_int8"] = export_cert_int8_heads(
+                    model_dir=args.model_dir,
+                    out_dir=args.out_dir,
+                    world_size=cert_worlds[0],
+                    verbose=not args.quiet,
+                )
+            else:
+                results["cert_int8"] = {
+                    f"tp{w}": export_cert_int8_heads(
+                        model_dir=args.model_dir,
+                        out_dir=os.path.join(args.out_dir, f"tp{w}"),
+                        world_size=w,
+                        verbose=not args.quiet,
+                    )
+                    for w in cert_worlds
+                }
+        else:
+            results["cert_int8"] = export_cert_int8_heads(
+                model_dir=args.model_dir,
+                out_dir=args.out_dir,
+                world_size=args.world_size,
+                verbose=not args.quiet,
+            )
     if do_svd:
         results["svd256"] = export_dspark_svd256(
             model_dir=args.model_dir,

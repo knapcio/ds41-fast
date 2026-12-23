@@ -1,20 +1,25 @@
-"""Full TP4 DeepSeek-V4.1-Flash-1214 Model Packer -> 64 KiB O_DIRECT rank{r}.ds41.
+"""Full TP4/TP3/TP2 DeepSeek-V4.1-Flash-1214 Model Packer -> 64 KiB O_DIRECT rank{r}.ds41.
 
 Features:
   - Constant-RAM (< 256 MiB peak, well under 2 GiB) streaming packer via StreamingPackWriter.
   - Resolves every tensor dynamically via model.safetensors.index.json weight_map
     (natively handles 1214's co-sharded ViT layout in shards #03..#34).
-  - Supports `--all-ranks --out-dir DIR` to write `rank0.ds41 .. rank3.ds41` +
+  - Supports `--all-ranks --out-dir DIR` to write `rank0.ds41 .. rank{W-1}.ds41` +
     `pack_manifest.json` in ONE single sequential read pass over shards #01..#46.
-  - Applies exact TP4 column/row sharding for rank r in [0..world_size-1]:
-      * Routed experts w1/w3 (.weight & .scale): row-sharded [2304 -> 576]
-      * Routed experts w2 (.weight & .scale):    col-sharded [1152 -> 288] / scale [72 -> 18]
+  - Applies exact TP column/row sharding for rank r in [0..world_size-1] (W in {1, 2, 3, 4}):
+      * Routed experts w1/w3 (.weight & .scale): row-sharded [2304 -> 2304/W] (TP2: 1152)
+      * Routed experts w2 (.weight & .scale):    col-sharded [1152 -> 1152/W] / scale [72 -> 72/W] (TP2: 576 / 36)
       * Shared experts (.weight & .scale):       row/col-sharded (or replicated when --replicate-shared)
-      * head.weight:                             row-sharded [129280 -> 32320]
+      * head.weight:                             row-sharded [129280 -> 32320 / 64640]
                                                  (--world-size 3: 43104 / 43104 / 43072)
       * embed.weight:                            replicated by default, or row-sharded with --shard-embed
       * ViT + 3x3 aligner:                       replicated by default, or TP4-sharded with --shard-vision (+693 MiB/rank)
-      * Attention, mHC, norms, router, small Engram projections: replicated
+      * Attention wo_b / decoder attn / engram.wkv: replicated by default, or sharded via
+                                                 --shard-wo-b / --shard-attn-decoder / --shard-engram-wkv
+      * Optional `--split-experts-bin`:          writes target layers.{0..39} routed experts to a contiguous,
+                                                 frequency-sorted (`DS41ORD1`) `rank{r}.experts.bin` (`DS41EXPB`)
+                                                 with 9.000 MiB (9,437,184 B = 72 x 128 KiB mod-8 MDTS, 64 KiB TMA)
+                                                 padded blobs + per-expert SHA-256 table; keeps DSpark mtp.* pinned in .ds41.
   - Excludes the 203 GB Engram tables (kept external on NVMe for QD=12 io_uring prefetch;
     split separately with pack/export_aux_tables_1214.py --split-engram).
   - Supports --dry-run (exact audit from index.json without reading tensor data)
@@ -25,6 +30,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import resource
 import struct
 import sys
@@ -46,6 +52,38 @@ except ImportError:  # pragma: no cover
 DTYPE_ELEM_BYTES = {"F32": 4, "BF16": 2, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1}
 STREAM_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB chunk size for huge raw tensors (embed/head)
 
+# Split routed experts binary (`rank{r}.experts.bin`) & frequency-order (`DS41ORD1`) constants
+EXPERTS_BIN_MAGIC = b"DS41EXPB"
+EXPERTS_BIN_VERSION = 1
+EXPERTS_BIN_FLAG_SORTED = 1 << 0
+EXPERTS_BIN_MDTS_BYTES = 128 * 1024          # 128 KiB hardware MDTS on GB10 NVMe
+EXPERTS_BIN_MOD8_BLOCK = 8 * EXPERTS_BIN_MDTS_BYTES  # 1,048,576 B (8 x 128 KiB mod-8 IRQ coalescing + 64 KiB TMA)
+TP2_EXPERT_BLOB_STRIDE = 9 * EXPERTS_BIN_MOD8_BLOCK  # 9,437,184 B = 9.000 MiB = 72 x 128 KiB
+EXPERTS_BIN_HDR_FMT = "<8sIIIIIIIIQQQQQQQQQQQ32s32s64s"
+EXPERTS_BIN_HDR_SIZE = struct.calcsize(EXPERTS_BIN_HDR_FMT)
+assert EXPERTS_BIN_HDR_SIZE == 256
+EXPERTS_BIN_ENTRY_FMT = "<IIIIQQ32s"
+EXPERTS_BIN_ENTRY_SIZE = struct.calcsize(EXPERTS_BIN_ENTRY_FMT)
+assert EXPERTS_BIN_ENTRY_SIZE == 64
+
+EXPERTS_ORDER_MAGIC = b"DS41ORD1"
+EXPERTS_ORDER_VERSION = 1
+EXPERTS_ORDER_HDR_FMT = "<8sIIII32sQ32s"
+EXPERTS_ORDER_HDR_SIZE = struct.calcsize(EXPERTS_ORDER_HDR_FMT)
+assert EXPERTS_ORDER_HDR_SIZE == 96
+
+_TARGET_EXPERT_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w3|w2)\.(weight|scale)$")
+_EXPERT_PART_BITS = {
+    ("w1", "weight"): 0,
+    ("w3", "weight"): 1,
+    ("w2", "weight"): 2,
+    ("w1", "scale"): 3,
+    ("w3", "scale"): 4,
+    ("w2", "scale"): 5,
+}
+_LAYER_ID_RE = re.compile(r"^layers\.(\d+)\.")
+DECODER_START_LAYER = 20  # L0..19 encoder (CQSP-64), L20..39 decoder (CED tail)
+
 
 def is_external_engram_table(name: str) -> bool:
     # Exact 203 GB external NVMe Engram tables (layers.1 & layers.14 .engram.embed.{weight,scale});
@@ -53,11 +91,23 @@ def is_external_engram_table(name: str) -> bool:
     return ".engram.embed." in name
 
 
+def parse_target_expert_tensor(name: str) -> Optional[Tuple[int, int, str, str]]:
+    """If `name` is a main-layer routed expert tensor, return (layer_id, expert_id, proj, kind)."""
+    m = _TARGET_EXPERT_RE.match(name)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
+
+
 def tp4_shard_policy(
     name: str,
     replicate_shared: bool = False,
     shard_embed: bool = False,
     shard_vision: bool = False,
+    *,
+    shard_wo_b: bool = False,
+    shard_attn_decoder: bool = False,
+    shard_engram_wkv: bool = False,
 ) -> str:
     """Return 'row', 'row2', 'row3', 'col', 'skip_engram', or 'rep' for TP sharding."""
     if is_external_engram_table(name):
@@ -75,6 +125,21 @@ def tp4_shard_policy(
     if name == "head.weight":
         return "row"
     if name == "embed.weight" and shard_embed:
+        return "row"
+    if shard_wo_b and ".attn.wo_b." in name:
+        return "col"
+    if shard_attn_decoder and ".attn." in name:
+        is_decoder_or_mtp = name.startswith("mtp.")
+        if not is_decoder_or_mtp:
+            lm = _LAYER_ID_RE.match(name)
+            if lm and int(lm.group(1)) >= DECODER_START_LAYER:
+                is_decoder_or_mtp = True
+        if is_decoder_or_mtp:
+            if ".attn.wq_b." in name or ".attn.wo_a." in name or name.endswith(".attn.attn_sink"):
+                return "row"
+            if ".attn.wo_b." in name:
+                return "col"
+    if shard_engram_wkv and ".engram.wkv." in name:
         return "row"
     if shard_vision:
         if name.startswith("vision.blocks."):
@@ -99,6 +164,426 @@ def _check_shard_vision(shard_vision: bool, world_size: int) -> None:
             f"--shard-vision needs world_size=4, got {world_size}: the engine loads sharded vision weights on "
             "four ranks only. Pack without it, vision then runs on rank 0"
         )
+
+
+def _check_even_sharding_flags(
+    world_size: int,
+    shard_wo_b: bool,
+    shard_attn_decoder: bool,
+    shard_engram_wkv: bool,
+) -> None:
+    if (shard_wo_b or shard_attn_decoder or shard_engram_wkv) and world_size not in (1, 2, 4):
+        raise ValueError(
+            f"--shard-wo-b/--shard-attn-decoder/--shard-engram-wkv require even world_size in (1, 2, 4), got {world_size}"
+        )
+
+
+def encode_expert_order_v1(
+    layer_orders: Sequence[Sequence[int]],
+    checkpoint_sha256: bytes,
+) -> bytes:
+    """Encode a DS41ORD1 frequency-sorted per-layer expert ordering sidecar."""
+    if len(checkpoint_sha256) != 32:
+        raise ValueError("checkpoint_sha256 must be 32 bytes")
+    num_layers = len(layer_orders)
+    if num_layers == 0:
+        raise ValueError("layer_orders must be non-empty")
+    experts_per_layer = len(layer_orders[0])
+    if experts_per_layer == 0:
+        raise ValueError("experts_per_layer must be > 0")
+    payload = bytearray()
+    for li, order in enumerate(layer_orders):
+        if len(order) != experts_per_layer:
+            raise ValueError(f"Layer index {li} order length {len(order)} != {experts_per_layer}")
+        payload.extend(struct.pack(f"<{experts_per_layer}I", *(int(e) for e in order)))
+    order_sha = hashlib.sha256(payload).digest()
+    hdr = struct.pack(
+        EXPERTS_ORDER_HDR_FMT,
+        EXPERTS_ORDER_MAGIC,
+        EXPERTS_ORDER_VERSION,
+        num_layers,
+        experts_per_layer,
+        0,
+        checkpoint_sha256,
+        0,
+        order_sha,
+    )
+    return hdr + bytes(payload)
+
+
+def decode_expert_order_v1(raw: bytes, expected_checkpoint_sha256: Optional[bytes] = None) -> Dict[str, object]:
+    """Decode and verify a DS41ORD1 frequency-sorted expert ordering binary."""
+    if len(raw) < EXPERTS_ORDER_HDR_SIZE:
+        raise ValueError("Truncated DS41ORD1 header")
+    magic, ver, num_layers, experts_per_layer, flags, ckpt_sha, _res, order_sha = struct.unpack_from(
+        EXPERTS_ORDER_HDR_FMT, raw, 0
+    )
+    if magic != EXPERTS_ORDER_MAGIC or ver != EXPERTS_ORDER_VERSION:
+        raise ValueError(f"Invalid DS41ORD1 magic/version: {magic!r} v{ver}")
+    if expected_checkpoint_sha256 is not None and ckpt_sha != expected_checkpoint_sha256:
+        raise ValueError("DS41ORD1 checkpoint_sha256 mismatch (stale expert order file)")
+    expected_len = EXPERTS_ORDER_HDR_SIZE + num_layers * experts_per_layer * 4
+    if len(raw) != expected_len:
+        raise ValueError(f"DS41ORD1 byte size {len(raw)} != expected {expected_len}")
+    payload = raw[EXPERTS_ORDER_HDR_SIZE:]
+    if hashlib.sha256(payload).digest() != order_sha:
+        raise ValueError("DS41ORD1 order_sha256 mismatch")
+    orders: List[List[int]] = []
+    off = 0
+    for _ in range(num_layers):
+        row = list(struct.unpack_from(f"<{experts_per_layer}I", payload, off))
+        orders.append(row)
+        off += experts_per_layer * 4
+    return {
+        "version": ver,
+        "flags": flags,
+        "num_layers": num_layers,
+        "experts_per_layer": experts_per_layer,
+        "checkpoint_sha256": ckpt_sha,
+        "order_sha256": order_sha,
+        "orders": orders,
+    }
+
+
+def _load_expert_order_map(
+    expert_order_path: Optional[str],
+    layer_ids: Sequence[int],
+    experts_by_layer: Dict[int, List[int]],
+    checkpoint_sha256: bytes,
+) -> Tuple[Dict[int, List[int]], bytes, bool]:
+    """Resolve per-layer disk-slot ordering (slot -> expert_id) and compute deterministic order_sha256."""
+    sorted_layers = list(layer_ids)
+    if expert_order_path is None:
+        order_map = {lid: sorted(experts_by_layer[lid]) for lid in sorted_layers}
+        is_sorted_custom = False
+    else:
+        with open(expert_order_path, "rb") as f:
+            raw = f.read()
+        if raw[:8] == EXPERTS_ORDER_MAGIC:
+            dec = decode_expert_order_v1(raw, expected_checkpoint_sha256=checkpoint_sha256)
+            orders_list: List[List[int]] = dec["orders"]  # type: ignore[assignment]
+            if len(orders_list) != len(sorted_layers):
+                raise ValueError(
+                    f"DS41ORD1 has {len(orders_list)} layers, pack selected {len(sorted_layers)} layers"
+                )
+            order_map = {lid: list(orders_list[i]) for i, lid in enumerate(sorted_layers)}
+        else:
+            obj = json.loads(raw.decode("utf-8"))
+            if "checkpoint_index_sha256" in obj and obj["checkpoint_index_sha256"] != checkpoint_sha256.hex():
+                raise ValueError("JSON expert order checkpoint_index_sha256 mismatch")
+            order_map = {}
+            if "layers" in obj:
+                layers_obj = obj["layers"]
+                for lid in sorted_layers:
+                    if str(lid) not in layers_obj:
+                        raise KeyError(f"Expert order JSON missing layer {lid}")
+                    order_map[lid] = [int(e) for e in layers_obj[str(lid)]]
+            elif "order" in obj:
+                orders_json = obj["order"]
+                if len(orders_json) != len(sorted_layers):
+                    raise ValueError(
+                        f"Expert order JSON has {len(orders_json)} layers, pack selected {len(sorted_layers)}"
+                    )
+                for i, lid in enumerate(sorted_layers):
+                    order_map[lid] = [int(e) for e in orders_json[i]]
+            else:
+                raise ValueError("Expert order JSON must contain 'layers' or 'order'")
+        is_sorted_custom = True
+
+    # Validate strict permutation for every layer and hash the resolved order deterministically.
+    oh = hashlib.sha256()
+    for lid in sorted_layers:
+        expected_set = set(experts_by_layer[lid])
+        got = order_map[lid]
+        if len(got) != len(expected_set) or set(got) != expected_set:
+            raise ValueError(f"Expert order for layer {lid} is not a bijection over its {len(expected_set)} experts")
+        oh.update(struct.pack("<I", lid))
+        oh.update(struct.pack(f"<{len(got)}I", *got))
+    return order_map, oh.digest(), is_sorted_custom
+
+
+class SplitExpertsBinWriter:
+    """Constant-RAM writer for frequency-sorted `rank{r}.experts.bin` (`DS41EXPB` v1).
+
+    Each TP=2 routed expert blob `[w1, w3, w2, s1, s3, s2, pad]` is padded to exact
+    9,437,184 B (9.000 MiB = 72 x 128 KiB = 9 x 8 mod-8 IRQ-coalesced MDTS blocks,
+    64 KiB TMA-aligned for w1/w3/w2, 4 KiB aligned for s1/s3/s2), with a compact header
+    and per-expert SHA-256 digest table for boot-time streaming verification.
+    """
+
+    def __init__(
+        self,
+        out_path: str,
+        rank: int,
+        world_size: int,
+        layer_ids: Sequence[int],
+        order_map: Dict[int, List[int]],
+        hidden_size: int,
+        inter_rank: int,
+        checkpoint_sha256: bytes,
+        order_sha256: bytes,
+        custom_sorted: bool,
+    ) -> None:
+        self.out_path = out_path
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+        self.layer_ids = list(layer_ids)
+        self.num_layers = len(self.layer_ids)
+        self.experts_per_layer = len(order_map[self.layer_ids[0]]) if self.num_layers else 0
+        self.hidden_size = int(hidden_size)
+        self.inter_rank = int(inter_rank)
+        self.checkpoint_sha256 = bytes(checkpoint_sha256)
+        self.order_sha256 = bytes(order_sha256)
+        self.flags = EXPERTS_BIN_FLAG_SORTED if custom_sorted else 0
+
+        if self.hidden_size % 32 != 0 or self.inter_rank % 32 != 0:
+            raise ValueError(f"Expert dims must be multiples of 32: H={self.hidden_size}, I={self.inter_rank}")
+
+        w1_bytes = self.inter_rank * (self.hidden_size // 2)
+        w3_bytes = self.inter_rank * (self.hidden_size // 2)
+        w2_bytes = self.hidden_size * (self.inter_rank // 2)
+        s1_bytes = self.inter_rank * (self.hidden_size // 32)
+        s3_bytes = self.inter_rank * (self.hidden_size // 32)
+        s2_bytes = self.hidden_size * (self.inter_rank // 32)
+
+        self.sub_offsets = {
+            ("w1", "weight"): 0,
+            ("w3", "weight"): w1_bytes,
+            ("w2", "weight"): w1_bytes + w3_bytes,
+            ("w1", "scale"): w1_bytes + w3_bytes + w2_bytes,
+            ("w3", "scale"): w1_bytes + w3_bytes + w2_bytes + s1_bytes,
+            ("w2", "scale"): w1_bytes + w3_bytes + w2_bytes + s1_bytes + s3_bytes,
+        }
+        self.sub_sizes = {
+            ("w1", "weight"): w1_bytes,
+            ("w3", "weight"): w3_bytes,
+            ("w2", "weight"): w2_bytes,
+            ("w1", "scale"): s1_bytes,
+            ("w3", "scale"): s3_bytes,
+            ("w2", "scale"): s2_bytes,
+        }
+        self.payload_bytes = w1_bytes + w3_bytes + w2_bytes + s1_bytes + s3_bytes + s2_bytes
+        # Exact 1 MiB (8 x 128 KiB mod-8 MDTS) stride alignment -> 9,437,184 B (9.000 MiB) for full TP=2!
+        self.blob_stride_bytes = dp.align_up(self.payload_bytes, EXPERTS_BIN_MOD8_BLOCK)
+        if self.hidden_size == 5120 and self.inter_rank == 1152:
+            assert self.payload_bytes == 9_400_320
+            assert self.blob_stride_bytes == TP2_EXPERT_BLOB_STRIDE
+
+        self.num_entries = self.num_layers * self.experts_per_layer
+        self.table_offset = EXPERTS_BIN_HDR_SIZE
+        self.data_offset = dp.align_up(
+            self.table_offset + self.num_entries * EXPERTS_BIN_ENTRY_SIZE, EXPERTS_BIN_MDTS_BYTES
+        )
+        self.total_file_bytes = self.data_offset + self.num_entries * self.blob_stride_bytes
+
+        self._slot_lookup: Dict[Tuple[int, int], Tuple[int, int]] = {}  # (lid, eid) -> (global_idx, disk_slot)
+        self._slot_meta: List[Tuple[int, int, int, int]] = []  # (lid, eid, disk_slot, byte_offset)
+        for li, lid in enumerate(self.layer_ids):
+            order = order_map[lid]
+            if len(order) != self.experts_per_layer:
+                raise ValueError(f"Layer {lid} has {len(order)} experts != {self.experts_per_layer}")
+            for disk_slot, eid in enumerate(order):
+                gidx = li * self.experts_per_layer + disk_slot
+                byte_off = self.data_offset + gidx * self.blob_stride_bytes
+                self._slot_lookup[(lid, eid)] = (gidx, disk_slot)
+                self._slot_meta.append((lid, eid, disk_slot, byte_off))
+
+        self._part_masks = [0] * self.num_entries
+        self._digests: List[Optional[bytes]] = [None] * self.num_entries
+        self._finalized = False
+        self._closed = False
+        self.table_sha256_hex: Optional[str] = None
+
+        parent = os.path.dirname(os.path.abspath(out_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._f = open(out_path, "w+b")
+        # Pre-size file so sparse/zero padding regions are guaranteed zeroed
+        if self.total_file_bytes > 0:
+            self._f.truncate(self.total_file_bytes)
+
+    def write_part(self, layer_id: int, expert_id: int, proj: str, kind: str, data: bytes) -> None:
+        if self._finalized or self._closed:
+            raise RuntimeError("SplitExpertsBinWriter already finalized or closed")
+        key = (proj, kind)
+        expected_sz = self.sub_sizes[key]
+        if len(data) != expected_sz:
+            raise ValueError(
+                f"Expert L{layer_id}.E{expert_id}.{proj}.{kind}: got {len(data)} bytes, expected {expected_sz}"
+            )
+        gidx, _disk_slot = self._slot_lookup[(layer_id, expert_id)]
+        bit = 1 << _EXPERT_PART_BITS[key]
+        if self._part_masks[gidx] & bit:
+            raise ValueError(f"Duplicate expert sub-tensor L{layer_id}.E{expert_id}.{proj}.{kind}")
+        byte_off = self._slot_meta[gidx][3]
+        self._f.seek(byte_off + self.sub_offsets[key])
+        self._f.write(data)
+        self._part_masks[gidx] |= bit
+        if self._part_masks[gidx] == 0x3F:
+            # All 6 parts written: stream-hash exact contiguous payload [w1, w3, w2, s1, s3, s2]
+            h = hashlib.sha256()
+            self._f.seek(byte_off)
+            rem = self.payload_bytes
+            while rem > 0:
+                chunk = self._f.read(min(rem, 1024 * 1024))
+                if not chunk:
+                    raise IOError(f"Short read hashing expert L{layer_id}.E{expert_id}")
+                h.update(chunk)
+                rem -= len(chunk)
+            self._digests[gidx] = h.digest()
+
+    def finalize(self) -> Dict[str, object]:
+        if self._finalized or self._closed:
+            raise RuntimeError("SplitExpertsBinWriter already finalized or closed")
+        missing = [i for i, m in enumerate(self._part_masks) if m != 0x3F]
+        if missing:
+            lid, eid, _, _ = self._slot_meta[missing[0]]
+            raise ValueError(
+                f"Incomplete split experts bin: {len(missing)} experts missing parts (first: L{lid}.E{eid} mask=0x{self._part_masks[missing[0]]:x})"
+            )
+
+        entries_bin = bytearray()
+        for gidx, (lid, eid, disk_slot, byte_off) in enumerate(self._slot_meta):
+            digest = self._digests[gidx]
+            assert digest is not None
+            entries_bin.extend(
+                struct.pack(
+                    EXPERTS_BIN_ENTRY_FMT,
+                    lid,
+                    eid,
+                    disk_slot,
+                    0,
+                    byte_off,
+                    self.payload_bytes,
+                    digest,
+                )
+            )
+
+        hdr_bin = struct.pack(
+            EXPERTS_BIN_HDR_FMT,
+            EXPERTS_BIN_MAGIC,
+            EXPERTS_BIN_VERSION,
+            self.rank,
+            self.world_size,
+            self.flags,
+            self.num_layers,
+            self.experts_per_layer,
+            self.hidden_size,
+            self.inter_rank,
+            self.blob_stride_bytes,
+            self.payload_bytes,
+            self.sub_offsets[("w1", "weight")],
+            self.sub_offsets[("w3", "weight")],
+            self.sub_offsets[("w2", "weight")],
+            self.sub_offsets[("w1", "scale")],
+            self.sub_offsets[("w3", "scale")],
+            self.sub_offsets[("w2", "scale")],
+            self.table_offset,
+            self.data_offset,
+            self.total_file_bytes,
+            self.checkpoint_sha256,
+            self.order_sha256,
+            b"\x00" * 64,
+        )
+        th = hashlib.sha256()
+        th.update(hdr_bin)
+        th.update(entries_bin)
+        self.table_sha256_hex = th.hexdigest()
+
+        self._f.seek(0)
+        self._f.write(hdr_bin)
+        self._f.write(entries_bin)
+        self._f.flush()
+        self._f.close()
+        self._finalized = True
+        self._closed = True
+
+        return {
+            "format": "ds41-experts-bin-v1",
+            "filename": os.path.basename(self.out_path),
+            "rank": self.rank,
+            "world_size": self.world_size,
+            "num_layers": self.num_layers,
+            "experts_per_layer": self.experts_per_layer,
+            "num_experts": self.num_entries,
+            "hidden_size": self.hidden_size,
+            "inter_rank": self.inter_rank,
+            "blob_stride_bytes": self.blob_stride_bytes,
+            "payload_bytes": self.payload_bytes,
+            "data_offset": self.data_offset,
+            "total_file_bytes": self.total_file_bytes,
+            "order_sha256": self.order_sha256.hex(),
+            "table_sha256": self.table_sha256_hex,
+        }
+
+    def close(self) -> None:
+        if not self._closed:
+            self._f.close()
+            self._closed = True
+
+
+def verify_experts_bin(path: str, verify_sha256: bool = True) -> Dict[str, object]:
+    """Read and verify a `rank{r}.experts.bin` (`DS41EXPB` v1) file header, alignment, and per-expert SHA-256."""
+    fsize = os.path.getsize(path)
+    if fsize < EXPERTS_BIN_HDR_SIZE:
+        raise ValueError(f"Truncated experts bin: {path}")
+    with open(path, "rb") as f:
+        hdr_raw = _read_exact(f, EXPERTS_BIN_HDR_SIZE, f"{path}:hdr")
+        (
+            magic, ver, rank, world_size, flags, num_layers, experts_per_layer,
+            hidden_size, inter_rank, blob_stride, payload_bytes,
+            w1_off, w3_off, w2_off, s1_off, s3_off, s2_off,
+            table_off, data_off, total_bytes, ckpt_sha, order_sha, _res,
+        ) = struct.unpack(EXPERTS_BIN_HDR_FMT, hdr_raw)
+        if magic != EXPERTS_BIN_MAGIC or ver != EXPERTS_BIN_VERSION:
+            raise ValueError(f"Bad DS41EXPB magic/version: {magic!r} v{ver}")
+        if fsize != total_bytes:
+            raise ValueError(f"File size {fsize} != header total_file_bytes {total_bytes}")
+        if data_off % EXPERTS_BIN_MDTS_BYTES != 0 or blob_stride % EXPERTS_BIN_MOD8_BLOCK != 0:
+            raise ValueError(f"Unaligned data_off={data_off} or blob_stride={blob_stride}")
+        num_entries = num_layers * experts_per_layer
+        f.seek(table_off)
+        table_raw = _read_exact(f, num_entries * EXPERTS_BIN_ENTRY_SIZE, f"{path}:table")
+        entries: List[Dict[str, object]] = []
+        for i in range(num_entries):
+            lid, eid, disk_slot, eflags, byte_off, pbytes, sha = struct.unpack_from(
+                EXPERTS_BIN_ENTRY_FMT, table_raw, i * EXPERTS_BIN_ENTRY_SIZE
+            )
+            if byte_off != data_off + i * blob_stride or pbytes != payload_bytes:
+                raise ValueError(f"Entry {i} offset/size mismatch")
+            if verify_sha256:
+                f.seek(byte_off)
+                blob = _read_exact(f, blob_stride, f"{path}:entry{i}")
+                if hashlib.sha256(blob[:pbytes]).digest() != sha:
+                    raise ValueError(f"SHA-256 mismatch at entry {i} (L{lid}.E{eid})")
+                if any(blob[pbytes:]):
+                    raise ValueError(f"Non-zero tail padding at entry {i} (L{lid}.E{eid})")
+            entries.append({
+                "layer_id": lid,
+                "expert_id": eid,
+                "disk_slot": disk_slot,
+                "flags": eflags,
+                "byte_offset": byte_off,
+                "payload_bytes": pbytes,
+                "sha256": sha.hex(),
+            })
+    return {
+        "rank": rank,
+        "world_size": world_size,
+        "flags": flags,
+        "num_layers": num_layers,
+        "experts_per_layer": experts_per_layer,
+        "hidden_size": hidden_size,
+        "inter_rank": inter_rank,
+        "blob_stride_bytes": blob_stride,
+        "payload_bytes": payload_bytes,
+        "sub_offsets": {"w1": w1_off, "w3": w3_off, "w2": w2_off, "s1": s1_off, "s3": s3_off, "s2": s2_off},
+        "data_offset": data_off,
+        "total_file_bytes": total_bytes,
+        "checkpoint_sha256": ckpt_sha.hex(),
+        "order_sha256": order_sha.hex(),
+        "entries": entries,
+    }
 
 
 def _uneven_block(name: str) -> int:
@@ -270,11 +755,19 @@ def _prescan_shards(
     replicate_shared: bool,
     shard_embed: bool,
     shard_vision: bool = False,
-) -> Tuple[List[Tuple[str, int, List[Tuple[str, str, List[int], int, int, str]]]], int, int]:
+    *,
+    shard_wo_b: bool = False,
+    shard_attn_decoder: bool = False,
+    shard_engram_wkv: bool = False,
+    split_experts_bin: bool = False,
+) -> Tuple[List[Tuple[str, int, List[Tuple[str, str, List[int], int, int, str]]]], int, int, Dict[str, object]]:
     """Read ONLY JSON headers of selected shards to get exact tensor count and sequential I/O plan."""
     plan: List[Tuple[str, int, List[Tuple[str, str, List[int], int, int, str]]]] = []
-    total_tensors = 0
+    total_pack_tensors = 0
     est_rank_bytes = 0
+    experts_by_layer: Dict[int, Set[int]] = defaultdict(set)
+    expert_hidden: Optional[int] = None
+    expert_inter_rank: Optional[int] = None
 
     for shard in sorted(by_shard.keys()):
         spath = os.path.join(model_dir, shard)
@@ -302,6 +795,9 @@ def _prescan_shards(
                 replicate_shared=replicate_shared,
                 shard_embed=shard_embed,
                 shard_vision=shard_vision,
+                shard_wo_b=shard_wo_b,
+                shard_attn_decoder=shard_attn_decoder,
+                shard_engram_wkv=shard_engram_wkv,
             )
             rank_nbytes = nbytes
             if (pol == "row" and len(sh) in (1, 2)) or (pol == "col" and len(sh) == 2):
@@ -319,15 +815,45 @@ def _prescan_shards(
                         f"Tensor '{name}' shape={sh} policy={pol} not divisible by {parts * world_size}"
                     )
                 rank_nbytes = nbytes // world_size
-            est_rank_bytes += rank_nbytes
+
+            parsed_exp = parse_target_expert_tensor(name) if split_experts_bin else None
+            if parsed_exp is not None:
+                lid, eid, proj, kind = parsed_exp
+                experts_by_layer[lid].add(eid)
+                if proj == "w1" and kind == "weight" and len(sh) == 2:
+                    ir = sh[0] // world_size
+                    h = sh[1] * 2
+                    if expert_inter_rank is None:
+                        expert_inter_rank = ir
+                        expert_hidden = h
+                    elif expert_inter_rank != ir or expert_hidden != h:
+                        raise ValueError(
+                            f"Inconsistent expert shape on '{name}': got H={h}, I_rank={ir}, "
+                            f"expected H={expert_hidden}, I_rank={expert_inter_rank}"
+                        )
+            else:
+                total_pack_tensors += 1
+                est_rank_bytes += rank_nbytes
+
             items.append((name, dt, sh, b0, b1, pol))
 
         # Strictly sequential file-offset ordering within each shard (maximizes NVMe throughput)
         items.sort(key=lambda it: (it[3], it[0]))
-        total_tensors += len(items)
         plan.append((shard, base, items))
 
-    return plan, total_tensors, est_rank_bytes
+    split_meta: Dict[str, object] = {
+        "layer_ids": sorted(experts_by_layer.keys()),
+        "experts_by_layer": {lid: sorted(eids) for lid, eids in sorted(experts_by_layer.items())},
+        "hidden_size": expert_hidden or 0,
+        "inter_rank": expert_inter_rank or 0,
+    }
+    return plan, total_pack_tensors, est_rank_bytes, split_meta
+
+
+def _experts_bin_path_for(ds41_path: str) -> str:
+    if ds41_path.endswith(".ds41"):
+        return ds41_path[:-5] + ".experts.bin"
+    return ds41_path + ".experts.bin"
 
 
 def _stream_pack_ranks(
@@ -343,8 +869,14 @@ def _stream_pack_ranks(
     verbose: bool = True,
     *,
     shard_vision: bool = False,
+    shard_wo_b: bool = False,
+    shard_attn_decoder: bool = False,
+    shard_engram_wkv: bool = False,
+    split_experts_bin: bool = False,
+    expert_order_path: Optional[str] = None,
 ) -> Dict[str, object]:
     _check_shard_vision(shard_vision, world_size)
+    _check_even_sharding_flags(world_size, shard_wo_b, shard_attn_decoder, shard_engram_wkv)
     t0 = time.perf_counter()
     idx_path = os.path.join(model_dir, "model.safetensors.index.json")
     with open(idx_path, "rb") as f:
@@ -364,6 +896,10 @@ def _stream_pack_ranks(
             "cosharded_vit_1214": cosharded_vit,
             "shard_embed": shard_embed,
             "shard_vision": shard_vision,
+            "shard_wo_b": shard_wo_b,
+            "shard_attn_decoder": shard_attn_decoder,
+            "shard_engram_wkv": shard_engram_wkv,
+            "split_experts_bin": split_experts_bin,
             "replicate_shared": replicate_shared,
             "shards_touched": len(by_shard),
             "tensors_selected": sum(len(v) for v in by_shard.values()),
@@ -371,27 +907,63 @@ def _stream_pack_ranks(
         }
         # If all shards exist locally, include exact pre-scan byte estimate too (still zero payload read!)
         if all(os.path.exists(os.path.join(model_dir, s)) for s in by_shard):
-            _, exact_tensors, est_rank_bytes = _prescan_shards(
-                model_dir, by_shard, world_size, replicate_shared, shard_embed, shard_vision
+            _, exact_tensors, est_rank_bytes, split_meta = _prescan_shards(
+                model_dir,
+                by_shard,
+                world_size,
+                replicate_shared,
+                shard_embed,
+                shard_vision,
+                shard_wo_b=shard_wo_b,
+                shard_attn_decoder=shard_attn_decoder,
+                shard_engram_wkv=shard_engram_wkv,
+                split_experts_bin=split_experts_bin,
             )
             res["tensors_packable"] = exact_tensors
             res["est_logical_bytes_per_rank"] = est_rank_bytes
             res["est_logical_gib_per_rank"] = round(est_rank_bytes / (1024.0 ** 3), 3)
+            if split_experts_bin and split_meta["layer_ids"]:
+                h_sz = int(split_meta["hidden_size"])
+                i_rk = int(split_meta["inter_rank"])
+                p_bytes = 3 * i_rk * (h_sz // 2) + 2 * i_rk * (h_sz // 32) + h_sz * (i_rk // 32)
+                stride = dp.align_up(p_bytes, EXPERTS_BIN_MOD8_BLOCK)
+                n_exp = sum(len(v) for v in split_meta["experts_by_layer"].values())  # type: ignore[union-attr]
+                data_off = dp.align_up(EXPERTS_BIN_HDR_SIZE + n_exp * EXPERTS_BIN_ENTRY_SIZE, EXPERTS_BIN_MDTS_BYTES)
+                res["experts_bin_est"] = {
+                    "num_layers": len(split_meta["layer_ids"]),  # type: ignore[arg-type]
+                    "num_experts": n_exp,
+                    "hidden_size": h_sz,
+                    "inter_rank": i_rk,
+                    "payload_bytes": p_bytes,
+                    "blob_stride_bytes": stride,
+                    "total_file_bytes": data_off + n_exp * stride,
+                }
         return res
 
-    plan, total_tensors, est_rank_bytes = _prescan_shards(
-        model_dir, by_shard, world_size, replicate_shared, shard_embed, shard_vision
+    plan, total_tensors, est_rank_bytes, split_meta = _prescan_shards(
+        model_dir,
+        by_shard,
+        world_size,
+        replicate_shared,
+        shard_embed,
+        shard_vision,
+        shard_wo_b=shard_wo_b,
+        shard_attn_decoder=shard_attn_decoder,
+        shard_engram_wkv=shard_engram_wkv,
+        split_experts_bin=split_experts_bin,
     )
     if verbose:
         print(
             f"[PACK] Pre-scan complete: {len(plan)} shards, {total_tensors} tensors/rank, "
             f"~{est_rank_bytes / (1024.0 ** 3):.2f} GiB logical/rank, "
             f"ranks={list(ranks)}/{world_size}, shard_embed={shard_embed}, "
-            f"shard_vision={shard_vision}, cosharded_vit={cosharded_vit}, numpy={_HAS_NUMPY}",
+            f"shard_vision={shard_vision}, split_experts_bin={split_experts_bin}, "
+            f"cosharded_vit={cosharded_vit}, numpy={_HAS_NUMPY}",
             file=sys.stderr,
         )
 
     writers: Dict[int, dp.StreamingPackWriter] = {}
+    exp_writers: Dict[int, SplitExpertsBinWriter] = {}
     try:
         for r in ranks:
             writers[r] = dp.StreamingPackWriter(
@@ -404,6 +976,28 @@ def _stream_pack_ranks(
                 cosharded_vit=cosharded_vit,
             )
 
+        if split_experts_bin:
+            layer_ids: List[int] = split_meta["layer_ids"]  # type: ignore[assignment]
+            experts_by_layer: Dict[int, List[int]] = split_meta["experts_by_layer"]  # type: ignore[assignment]
+            if not layer_ids:
+                raise ValueError("--split-experts-bin requested, but no layers.*.ffn.experts.* tensors were selected")
+            order_map, order_sha, custom_sorted = _load_expert_order_map(
+                expert_order_path, layer_ids, experts_by_layer, ckpt_sha
+            )
+            for r in ranks:
+                exp_writers[r] = SplitExpertsBinWriter(
+                    out_path=_experts_bin_path_for(out_paths[r]),
+                    rank=r,
+                    world_size=world_size,
+                    layer_ids=layer_ids,
+                    order_map=order_map,
+                    hidden_size=int(split_meta["hidden_size"]),
+                    inter_rank=int(split_meta["inter_rank"]),
+                    checkpoint_sha256=ckpt_sha,
+                    order_sha256=order_sha,
+                    custom_sorted=custom_sorted,
+                )
+
         sorted_ranks = sorted(ranks)
         for s_idx, (shard, base, items) in enumerate(plan, start=1):
             spath = os.path.join(model_dir, shard)
@@ -411,6 +1005,20 @@ def _stream_pack_ranks(
                 for name, dt, sh, b0, b1, pol in items:
                     nbytes = b1 - b0
                     elem_b = DTYPE_ELEM_BYTES[dt]
+                    parsed_exp = parse_target_expert_tensor(name) if split_experts_bin else None
+
+                    if parsed_exp is not None:
+                        lid, eid, proj, kind = parsed_exp
+                        f.seek(base + b0)
+                        raw = _read_exact(f, nbytes, f"{shard}:{name}")
+                        for r in sorted_ranks:
+                            _sh_r, blob_r = slice_tensor_2d(
+                                raw, sh, elem_b, pol, r, world_size, tensor_name=name
+                            )
+                            exp_writers[r].write_part(lid, eid, proj, kind, blob_r)
+                        del raw
+                        continue
+
                     can_stream_raw = not (use_scale_hybrid and dt == "F8_E8M0" and len(sh) == 2)
 
                     if can_stream_raw and nbytes > STREAM_CHUNK_BYTES and (
@@ -474,10 +1082,14 @@ def _stream_pack_ranks(
             st["rank"] = r
             st["filename"] = os.path.basename(out_paths[r])
             st["table_sha256"] = writers[r].table_sha256_hex
+            if split_experts_bin:
+                st["experts_bin"] = exp_writers[r].finalize()
             rank_stats[r] = st
     finally:
         for w in writers.values():
             w.close()
+        for ew in exp_writers.values():
+            ew.close()
 
     elapsed = time.perf_counter() - t0
     if len(ranks) == 1:
@@ -487,20 +1099,30 @@ def _stream_pack_ranks(
         out_stats["engram_tables_external"] = skipped_engram
         out_stats["shard_embed"] = shard_embed
         out_stats["shard_vision"] = shard_vision
+        if shard_wo_b:
+            out_stats["shard_wo_b"] = True
+        if shard_attn_decoder:
+            out_stats["shard_attn_decoder"] = True
+        if shard_engram_wkv:
+            out_stats["shard_engram_wkv"] = True
+        if split_experts_bin:
+            out_stats["split_experts_bin"] = True
         out_stats["replicate_shared"] = replicate_shared
         out_stats["elapsed_sec"] = round(elapsed, 2)
         out_stats["peak_rss_mib"] = round(_peak_rss_mib(), 1)
         return out_stats
 
-    # Multi-rank summary + deterministic manifest
+    # Multi-rank summary + deterministic manifest (keep default W=4/W=3 manifest keys bit-identical)
     digest_h = hashlib.sha256()
     ranks_list = []
     for r in sorted(ranks):
         st = rank_stats[r]
         digest_h.update(str(st["table_sha256"]).encode("ascii"))
+        if split_experts_bin:
+            digest_h.update(str(st["experts_bin"]["table_sha256"]).encode("ascii"))  # type: ignore[index]
         ranks_list.append(st)
 
-    manifest = {
+    manifest: Dict[str, object] = {
         "format": "ds41-pack-v1",
         "world_size": world_size,
         "checkpoint_index_sha256": ckpt_sha.hex(),
@@ -514,6 +1136,14 @@ def _stream_pack_ranks(
         "ranks": ranks_list,
         "manifest_digest_u64": f"0x{digest_h.hexdigest()[:16]}",
     }
+    if shard_wo_b:
+        manifest["shard_wo_b"] = True
+    if shard_attn_decoder:
+        manifest["shard_attn_decoder"] = True
+    if shard_engram_wkv:
+        manifest["shard_engram_wkv"] = True
+    if split_experts_bin:
+        manifest["split_experts_bin"] = True
     return {
         "manifest": manifest,
         "elapsed_sec": round(elapsed, 2),
@@ -534,6 +1164,11 @@ def pack_model(
     verbose: bool = True,
     *,
     shard_vision: bool = False,
+    shard_wo_b: bool = False,
+    shard_attn_decoder: bool = False,
+    shard_engram_wkv: bool = False,
+    split_experts_bin: bool = False,
+    expert_order_path: Optional[str] = None,
 ) -> Dict[str, object]:
     """Pack a single rank's .ds41 file in constant RAM via StreamingPackWriter."""
     return _stream_pack_ranks(
@@ -544,6 +1179,11 @@ def pack_model(
         replicate_shared=replicate_shared,
         shard_embed=shard_embed,
         shard_vision=shard_vision,
+        shard_wo_b=shard_wo_b,
+        shard_attn_decoder=shard_attn_decoder,
+        shard_engram_wkv=shard_engram_wkv,
+        split_experts_bin=split_experts_bin,
+        expert_order_path=expert_order_path,
         only_layers=only_layers,
         use_scale_hybrid=use_scale_hybrid,
         dry_run=dry_run,
@@ -563,9 +1203,15 @@ def pack_all_ranks(
     verbose: bool = True,
     *,
     shard_vision: bool = False,
+    shard_wo_b: bool = False,
+    shard_attn_decoder: bool = False,
+    shard_engram_wkv: bool = False,
+    split_experts_bin: bool = False,
+    expert_order_path: Optional[str] = None,
 ) -> Dict[str, object]:
     """Pack rank0.ds41 .. rank{world_size-1}.ds41 + pack_manifest.json in ONE sequential pass."""
     _check_shard_vision(shard_vision, world_size)  # before the output directory exists
+    _check_even_sharding_flags(world_size, shard_wo_b, shard_attn_decoder, shard_engram_wkv)
     ranks = list(range(world_size))
     out_paths = {r: os.path.join(out_dir, f"rank{r}.ds41") for r in ranks}
     if not dry_run:
@@ -578,6 +1224,11 @@ def pack_all_ranks(
         replicate_shared=replicate_shared,
         shard_embed=shard_embed,
         shard_vision=shard_vision,
+        shard_wo_b=shard_wo_b,
+        shard_attn_decoder=shard_attn_decoder,
+        shard_engram_wkv=shard_engram_wkv,
+        split_experts_bin=split_experts_bin,
+        expert_order_path=expert_order_path,
         only_layers=only_layers,
         use_scale_hybrid=use_scale_hybrid,
         dry_run=dry_run,
@@ -597,17 +1248,22 @@ def pack_all_ranks(
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Streaming TP4 DeepSeek-V4.1-Flash-1214 packer -> 64 KiB O_DIRECT rank{r}.ds41"
+        description="Streaming TP4/TP3/TP2 DeepSeek-V4.1-Flash-1214 packer -> 64 KiB O_DIRECT rank{r}.ds41"
     )
     ap.add_argument("--model-dir", required=True, help="Directory containing model.safetensors.index.json & shards")
     ap.add_argument("--out", default="build/rank0.ds41", help="Output .ds41 file (single-rank mode)")
     ap.add_argument("--out-dir", default="", help="Output directory for --all-ranks (writes rank0..N-1.ds41 + pack_manifest.json)")
     ap.add_argument("--all-ranks", action="store_true", help="Write all ranks simultaneously in one sequential read pass")
     ap.add_argument("--rank", type=int, default=0, help="TP rank (single-rank mode)")
-    ap.add_argument("--world-size", type=int, default=4, help="TP world size (default: 4)")
+    ap.add_argument("--world-size", type=int, default=4, help="TP world size: 1, 2, 3, or 4 (default: 4)")
     ap.add_argument("--replicate-shared", action="store_true", help="Replicate shared experts instead of TP sharding")
-    ap.add_argument("--shard-embed", action="store_true", help="Row-shard embed.weight across TP ranks (+0.993 GB/rank for ShardedEmbed)")
+    ap.add_argument("--shard-embed", action="store_true", help="Row-shard embed.weight across TP ranks (+0.62..0.99 GiB/rank)")
     ap.add_argument("--shard-vision", action="store_true", help="TP-shard ViT + 3x3 aligner weights across TP ranks (+693 MiB/rank for DS41_VISION_TP)")
+    ap.add_argument("--shard-wo-b", action="store_true", help="Column-shard attn.wo_b across even TP ranks (-0.806 GiB/rank at TP2)")
+    ap.add_argument("--shard-attn-decoder", action="store_true", help="TP-shard decoder L20..39 and DSpark mtp.* attn.{wq_b,wo_a,wo_b,attn_sink} across even ranks")
+    ap.add_argument("--shard-engram-wkv", action="store_true", help="Row-shard layers.{1,14}.engram.wkv across even TP ranks (-0.151 GiB/rank at TP2)")
+    ap.add_argument("--split-experts-bin", action="store_true", help="Write target layers.*.ffn.experts.* to contiguous 9 MiB-aligned rank{r}.experts.bin (DS41EXPB)")
+    ap.add_argument("--expert-order", default="", help="Optional DS41ORD1 binary or JSON per-layer frequency order for --split-experts-bin")
     ap.add_argument("--no-scale-hybrid", action="store_true", help="Disable hybrid 1b/2b UE8M0 scale coding")
     ap.add_argument("--layers", default="", help="Comma-separated layer IDs for partial pack (e.g. 0,1,2)")
     ap.add_argument("--dry-run", action="store_true", help="Audit tensor counts/sizes without writing pack files")
@@ -616,6 +1272,7 @@ def main():
 
     only = {int(x) for x in args.layers.split(",") if x.strip()} if args.layers else None
     use_scale_hybrid = not args.no_scale_hybrid
+    expert_order_path = args.expert_order or None
 
     if args.all_ranks:
         if not args.out_dir and not args.dry_run:
@@ -630,6 +1287,11 @@ def main():
             dry_run=args.dry_run,
             shard_embed=args.shard_embed,
             shard_vision=args.shard_vision,
+            shard_wo_b=args.shard_wo_b,
+            shard_attn_decoder=args.shard_attn_decoder,
+            shard_engram_wkv=args.shard_engram_wkv,
+            split_experts_bin=args.split_experts_bin,
+            expert_order_path=expert_order_path,
             use_scale_hybrid=use_scale_hybrid,
             verbose=not args.quiet,
         )
@@ -645,6 +1307,11 @@ def main():
             dry_run=args.dry_run,
             shard_embed=args.shard_embed,
             shard_vision=args.shard_vision,
+            shard_wo_b=args.shard_wo_b,
+            shard_attn_decoder=args.shard_attn_decoder,
+            shard_engram_wkv=args.shard_engram_wkv,
+            split_experts_bin=args.split_experts_bin,
+            expert_order_path=expert_order_path,
             use_scale_hybrid=use_scale_hybrid,
             verbose=not args.quiet,
         )

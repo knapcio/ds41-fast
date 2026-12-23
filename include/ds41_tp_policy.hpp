@@ -17,6 +17,7 @@
 
 #include "ds41_config.h"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <string>
 
@@ -27,10 +28,11 @@ struct TpCapabilities {
     int inter_per_rank = 0; // routed-expert width of the loaded pack. 0: an even split of the 2304 columns
 };
 
-// X(field, runs, name in the boot log, no commas). `runs` may use `four` (four ranks), `ring` (three or four) and
-// `width` (expert columns per rank). Three ranks use sharded_mhc only with DS41_TP3_RANK2_BALANCE=1.
+// X(field, runs, name in the boot log, no commas). `runs` may use `four` (four ranks), `two` (two ranks),
+// `even` (two or four ranks), `ring` (two, three or four) and `width` (expert columns per rank).
+// Three ranks use sharded_mhc only with DS41_TP3_RANK2_BALANCE=1.
 #define DS41_TP_FEATURES(X)                                                                                          \
-    /* four ranks and three */                                                                                       \
+    /* four ranks, three and two */                                                                                  \
     X(sp_prefill,         ring,                                         "sequence-parallel prefill")                 \
     X(split_prefill,      ring && prefill_moe::has_tile_kernels(width), "ping-pong and paired 32K prefill")          \
     X(sparse_engram,      ring,                                         "sparse Engram exchange")                    \
@@ -52,13 +54,14 @@ struct TpCapabilities {
     X(rdma_ctrl,          ring,                                         "RDMA control messages")                     \
     X(l20_ckpt,           ring,                                         "layer 20 checkpoints")                      \
     X(vision_roce_bcast,  ring,                                         "RDMA vision broadcast")                     \
-    /* four ranks only: the boot log of three ranks lists these */                                                   \
+    /* even world sizes (four and two): equal head and group shares */                                               \
+    X(even_sp_a2a,        even,                                         "prefill all-to-all with equal shares")      \
+    /* four ranks only: the boot log of three/two ranks lists these */                                               \
     X(wormhole,           four,                                         "wormhole waves")                            \
     X(c1_t1,              four,                                         "tree policies of one stream at T=1")             \
     X(shortlist_1ag,      four,                                         "one-round draft head exchange")             \
     X(compact_engram,     four,                                         "compact Engram gather in decode")           \
     X(cyclic4_tail,       four,                                         "Cyclic-4 prefill tail")                     \
-    X(even_sp_a2a,        four,                                         "prefill all-to-all with equal shares")      \
     X(prefill_indexer,    four,                                         "sharded CSA2 indexer in prefill")           \
     X(cqsp64_gather,      four,                                         "CQSP-64 from packs with sharded attention") \
     X(joint_w2,           four,                                         "one W2 for both halves and CDFP16")         \
@@ -75,7 +78,9 @@ struct TpFeaturePolicy {
 
 constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     [[maybe_unused]] const bool four  = c.world_size == 4;
-    [[maybe_unused]] const bool ring  = four || c.world_size == 3;
+    [[maybe_unused]] const bool two   = c.world_size == 2;
+    [[maybe_unused]] const bool even  = four || two;
+    [[maybe_unused]] const bool ring  = ds41::tp::ring_world(c.world_size);
     [[maybe_unused]] const int  width = c.inter_per_rank > 0 ? c.inter_per_rank
                                                              : kMoeInterSize / (c.world_size > 0 ? c.world_size : 1);
     TpFeaturePolicy p{};

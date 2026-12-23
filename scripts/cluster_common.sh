@@ -72,13 +72,14 @@ resolve_world_size() {
     if declare -p DS41_HOSTS >/dev/null 2>&1; then
       get_array DS41_HOSTS split
       WORLD_SIZE="${#REPLY_ARR[@]}"
-      [[ "$WORLD_SIZE" == [34] ]] || die "DS41_HOSTS must list 3 or 4 hosts (got $WORLD_SIZE)"
+      [[ "$WORLD_SIZE" == [234] ]] || die "DS41_HOSTS must list 2, 3, or 4 hosts (got $WORLD_SIZE)"
     fi
   fi
   case "$WORLD_SIZE" in
     4) RANKS="0 1 2 3" ;;
     3) RANKS="0 1 2"; DEF_HOSTS="${DEF_HOSTS% *}" ;;
-    *) die "--world-size must be 3 or 4 (got '$WORLD_SIZE')" ;;
+    2) RANKS="0 1";   DEF_HOSTS="spark-01 spark-02" ;;
+    *) die "--world-size must be 2, 3, or 4 (got '$WORLD_SIZE')" ;;
   esac
 }
 

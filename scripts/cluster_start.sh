@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# cluster_start.sh — pre-flight, launch and health-check a ds41-fast cluster of 3 or 4 Sparks over SSH.
+# cluster_start.sh — pre-flight, launch and health-check a ds41-fast cluster of 2, 3, or 4 Sparks over SSH.
 #
 # Usage:
 #   scripts/cluster_start.sh [options]
 #
-# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3 (experimental).
+# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3 (experimental), 2 hosts = TP=2.
 #
 # Options:
 #   --config FILE         Read DS41_* settings from FILE (parsed line by line, never executed).
-#   --world-size N        3 or 4. Default: the number of DS41_HOSTS, or 4 if none are set. Must match them.
+#   --world-size N        2, 3, or 4. Default: the number of DS41_HOSTS, or 4 if none are set. Must match them.
 #   --tokenizer FILE      Tokenizer JSON path on each node (default: <DS41_PACK_DIR>/tokenizer.json; same SHA-256 on all ranks).
 #   --glp FILE            Opt-in Weightless GLP GGUF v3 file path on each node (same SHA-256 on all ranks; default: off).
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
@@ -101,7 +101,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$SEEN_CLI_WORLD_SIZE" == 0 ]] || die "duplicate --world-size option"
       SEEN_CLI_WORLD_SIZE=1
       if [[ "$1" == *=* ]]; then WORLD_SIZE="${1#*=}"; shift
-      else [[ $# -ge 2 ]] || die "--world-size requires 3 or 4"; WORLD_SIZE="$2"; shift 2; fi ;;
+      else [[ $# -ge 2 ]] || die "--world-size requires 2, 3, or 4"; WORLD_SIZE="$2"; shift 2; fi ;;
     --config)      [[ $# -ge 2 ]] || die "--config requires a file"; CONFIG_FILE="$2"; shift 2 ;;
     --config=*)    CONFIG_FILE="${1#*=}"; shift ;;
     --tokenizer)   [[ $# -ge 2 ]] || die "--tokenizer requires a file path"; CLI_TOKENIZER="$2"; shift 2 ;;
@@ -165,7 +165,9 @@ LAST_RANK=$((WORLD_SIZE - 1))
 DEF_PEERS="198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610"
 DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611"
 DEF_VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
+DEF_MAX_SLOTS=64
 DEF_KV_TOKENS=20971520
+DEF_MAX_MODEL_LEN=1048576
 DEF_ENGRAM_CACHE_MIB=8192
 DS41_TP3_SWITCHED="${DS41_TP3_SWITCHED:-0}"
 if [[ "$WORLD_SIZE" == 3 ]]; then
@@ -177,6 +179,15 @@ if [[ "$WORLD_SIZE" == 3 ]]; then
   [[ "$DS41_TP3_SWITCHED" == 1 ]] || DEF_VERBS="${DEF_VERBS},rocep1s0f1:3,roceP2p1s0f1:3"
   DEF_KV_TOKENS=8388608
   DEF_ENGRAM_CACHE_MIB=2048
+elif [[ "$WORLD_SIZE" == 2 ]]; then
+  # Direct 200G dual-rail QSFP DAC (port 0 <-> port 0) or optional 400G quad-rail (port 0 + port 1).
+  # Compact TP=2 defaults: 16 slots (full C8 concurrency), 320K ctx (>= 256K + output reserve), 512 MiB Engram cache.
+  DEF_PEERS="198.51.100.11:29610,198.51.100.12:29610"
+  DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611"
+  DEF_MAX_SLOTS=16
+  DEF_KV_TOKENS=2097152
+  DEF_MAX_MODEL_LEN=327680
+  DEF_ENGRAM_CACHE_MIB=512
 fi
 DS41_PEERS="${DS41_PEERS:-$DEF_PEERS}"
 DS41_PEERS_RAIL1="${DS41_PEERS_RAIL1:-$DEF_PEERS_RAIL1}"
@@ -193,11 +204,11 @@ DS41_GLP_FILE="${DS41_GLP_FILE:-}"
 DS41_GLP_ALPHA="${DS41_GLP_ALPHA:-}"
 [[ -n "$CLI_GLP_ALPHA" ]] && DS41_GLP_ALPHA="$CLI_GLP_ALPHA"
 
-DS41_MAX_SLOTS="${DS41_MAX_SLOTS:-64}"
+DS41_MAX_SLOTS="${DS41_MAX_SLOTS:-$DEF_MAX_SLOTS}"
 [[ -n "$CLI_MAX_SLOTS" ]] && DS41_MAX_SLOTS="$CLI_MAX_SLOTS"
 
 DS41_KV_TOKENS="${DS41_KV_TOKENS-$DEF_KV_TOKENS}"
-DS41_MAX_MODEL_LEN="${DS41_MAX_MODEL_LEN-1048576}"
+DS41_MAX_MODEL_LEN="${DS41_MAX_MODEL_LEN-$DEF_MAX_MODEL_LEN}"
 
 DS41_PORT="${DS41_PORT:-8199}"
 [[ -n "$CLI_PORT" ]] && DS41_PORT="$CLI_PORT"
@@ -249,6 +260,11 @@ env_default DS41_GRAPH_NODE_PRIO=0
 env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
 env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-4096}"
 if [[ "$WORLD_SIZE" == 3 ]]; then env_default DS41_ENABLE_TP3=1; fi # the engine refuses 3 ranks without it
+if [[ "$WORLD_SIZE" == 2 ]]; then
+  env_default DS41_Z2B_MXFP8=0
+  env_default MALLOC_ARENA_MAX=2
+  env_default MALLOC_MMAP_THRESHOLD_=131072
+fi
 if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then env_default DS41_TP3_SWITCHED=1; fi
 
 # ---------------------------------------------------------------------------------------------------------
@@ -306,6 +322,9 @@ validate_config() {
   if [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]]; then
     [[ "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
       || die "DS41_VERBS must be exactly four <ib_dev>:<gid_idx> pairs with 3 ranks: two for the cable to the next rank, two for the previous one; behind a switch set DS41_TP3_SWITCHED=1 (got '$DS41_VERBS')"
+  elif [[ "$WORLD_SIZE" == 2 ]]; then
+    [[ "$DS41_VERBS" =~ ^[A-Za-z0-9_]+:[0-9]+,[A-Za-z0-9_]+:[0-9]+$ || "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
+      || die "DS41_VERBS must be two (200G dual-rail) or four (400G quad-rail) <ib_dev>:<gid_idx> pairs with 2 ranks (got '$DS41_VERBS')"
   else
     [[ "$DS41_VERBS" =~ ^[A-Za-z0-9_]+:[0-9]+,[A-Za-z0-9_]+:[0-9]+$ ]] \
       || die "DS41_VERBS must be exactly two <ib_dev>:<gid_idx> pairs (got '$DS41_VERBS')"
@@ -355,12 +374,12 @@ validate_config() {
     case "$p" in
       DS41_ENABLE_TP3=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "DS41_ENABLE_TP3 must be 0 or 1"
-        [[ "$WORLD_SIZE" == 4 || "$p" == DS41_ENABLE_TP3=1 ]] || die "the engine refuses 3 ranks with DS41_ENABLE_TP3=0" ;;
+        [[ "$WORLD_SIZE" != 3 || "$p" == DS41_ENABLE_TP3=1 ]] || die "the engine refuses 3 ranks with DS41_ENABLE_TP3=0" ;;
       DS41_TP3_SWITCHED=*)
         [[ "$p" == "DS41_TP3_SWITCHED=$DS41_TP3_SWITCHED" && "$DS41_TP3_SWITCHED" == 1 ]] \
           || die "DS41_ENV cannot override launcher setting DS41_TP3_SWITCHED; set it on its own line or in the environment" ;;
       DS41_SPARKNET_MAP=?*|DS41_TRANSPORT=sparknet)
-        [[ "$WORLD_SIZE" == 4 ]] || die "${p%%=*} selects the 4-node ring transport; remove it from DS41_ENV for 3 ranks" ;;
+        [[ "$WORLD_SIZE" == 4 ]] || die "${p%%=*} selects the 4-node ring transport; remove it from DS41_ENV for ${WORLD_SIZE} ranks" ;;
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
       DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha" ;;
       DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --no-vision / --vision-pack" ;;
@@ -372,7 +391,7 @@ validate_config() {
       DS41_ENGRAM_CACHE_MIB=*)
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
           || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*)
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*|DS41_Z2B_MXFP8=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_RING4_BF16_AG_MIN_BYTES=*)
         valid_uint "${p#*=}" && (( ${p#*=} <= 16777216 )) \
@@ -459,7 +478,8 @@ mode_summary() {
     vis_str=" | vision=off"
   fi
   if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3 nodes behind a switch"
-  elif [[ "$WORLD_SIZE" == 3 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node ring"; fi
+  elif [[ "$WORLD_SIZE" == 3 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node ring"
+  elif [[ "$WORLD_SIZE" == 2 ]]; then vis_str="${vis_str} | 2-node TP2"; fi
   printf 'ds41-fast %s TP%d | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$VERSION" "$WORLD_SIZE" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
@@ -471,15 +491,20 @@ warn_legacy_config() {
   if [[ "$lib_lc" == *cuda130* || "$lib_lc" == *cu130* || "$cuda_dir_lc" == *cuda-13.0* || "$cuda_dir_lc" == *cuda130* ]]; then
     echo "WARNING: CUDA 13.0 compatibility build/runtime detected (${DS41_LIB}). Prefill and decode are slower than CUDA 13.5 on GB10; upgrade to CUDA 13.5 and libds41_fast-${VERSION}-sm121a-cuda135.so for full speed." >&2
   fi
-  local old_bins=() p base
+  local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    if [[ "$base" =~ (v0\.[6-9]|v0\.1[0-6]|v0[6-9]0|v01[0-6]) ]]; then
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.16 check.
+    check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-6]|v0[6-9]0|v01[0-6]) ]]; then
       old_bins+=("$base")
     fi
   done
   if (( ${#old_bins[@]} > 0 )); then
     echo "WARNING: cluster.conf points to an older ds41-fast binary (${old_bins[*]}); update both ds41-serve and libds41_fast.so to ${VERSION} on all ${WORLD_SIZE} nodes." >&2
+  fi
+  if [[ "$WORLD_SIZE" == 2 ]] && (( DS41_MAX_MODEL_LEN < 327680 )); then
+    echo "WARNING: TP=2 DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} is below 327680 (320K); 256K prompts with output reserve may be rejected unless ctx >= 320K." >&2
   fi
   local disabled=() entry
   for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
