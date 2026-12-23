@@ -20,8 +20,8 @@ pub const VISION_MAX_VIT_DIM: u32 = VISION_MAX_IMAGE_TOKENS * VISION_DOWNSAMPLE_
 pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
-pub const MAX_IMAGES_PER_REQUEST: usize = 16;
-pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 4096;
+pub const MAX_IMAGES_PER_REQUEST: usize = 32;
+pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 16_384;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)

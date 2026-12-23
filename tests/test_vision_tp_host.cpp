@@ -796,10 +796,10 @@ static void test_dp_batch_validation() {
     rejects([](DpBatch& b) { b[1].flags = kVisionEncodeFlagRoce; }, "flags");
     rejects([](DpBatch& b) { b[0].n_vit_h = 0u; }, "grid");
     rejects([](DpBatch& b) { b[2].patch_bytes += 2u; }, "patch_bytes");
-    rejects([](DpBatch& b) { while (b.size() < 17u) b.push_back(dp::make_header(6u, 6u, 100u + uint32_t(b.size()))); }, "image count");
-    rejects([](DpBatch& b) { // 16 images of 992 tokens: each valid, together over the request limit
+    rejects([](DpBatch& b) { while (b.size() <= kVisionMaxImagesPerReq) b.push_back(dp::make_header(6u, 6u, 100u + uint32_t(b.size()))); }, "image count");
+    rejects([](DpBatch& b) { // 18 images of 932 tokens (16776 > 16384): each valid, together over the request limit
         b.clear();
-        for (uint32_t k = 0u; k < 16u; ++k) b.push_back(dp::make_header(90u, 90u, k + 1u));
+        for (uint32_t k = 0u; k < 18u; ++k) b.push_back(dp::make_header(90u, 90u, k + 1u));
     }, "too many image tokens");
     std::printf("[PASS] test_dp_batch_validation (8 bad batches rejected)\n");
 }
