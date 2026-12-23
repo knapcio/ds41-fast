@@ -1422,34 +1422,38 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
 // ============================================================================
 // 2E. Kernel Attribute Registration & Host Launch Wrapper
 // ============================================================================
-inline void init_prefill_w1w3_p24d_kernel_attributes() noexcept {
+inline bool init_prefill_w1w3_p24d_kernel_attributes() noexcept {
     constexpr int kSmemWs   = static_cast<int>(sizeof(SmemW1W3P24dWs));
     constexpr int kSmem384t = static_cast<int>(sizeof(SmemW1W3P24d384t));
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false>,   cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true>,    cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<false, true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  true,  true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemWs);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true,  96, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem384t);
-    auto init_small = [](auto rows) {
+    bool ok = true;
+    auto reg = [&](auto fn, int bytes) noexcept {
+        if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ok = false;
+        }
+    };
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<false>,   kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<true>,    kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<false, true>, kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<true, true>,  kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false>, kSmem384t);
+    reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true>,  kSmem384t);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, true>, kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  false, true>, kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<false, true,  true>, kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  true,  true>, kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true>,  kSmem384t);
+    reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true,  96, true>,  kSmem384t);
+    auto init_small = [&](auto rows) {
         constexpr int R = decltype(rows)::value;
-        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
-        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
-        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R, true>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
-        (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R, true>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem384<R>));
+        reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R>, static_cast<int>(sizeof(Smem384<R>)));
+        reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R>, static_cast<int>(sizeof(Smem384<R>)));
+        reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R, true>, static_cast<int>(sizeof(Smem384<R>)));
+        reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false, R, true>, static_cast<int>(sizeof(Smem384<R>)));
     };
     init_small(std::integral_constant<int, 32>{});
     init_small(std::integral_constant<int, 64>{});
+    return ok;
 }
 
 inline void launch_prefill_moe_w1w3_p24d(

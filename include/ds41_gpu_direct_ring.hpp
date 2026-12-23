@@ -3811,13 +3811,14 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
             }
         } else {
             if constexpr (L2pfAfterR1) {
-                if (!ds41_ring_wait_l2_prefetch_hold(&s_r1_done, &s_wait_done)) {
-                    __syncthreads();
-                    return;
+                if (ds41_ring_wait_l2_prefetch_hold(&s_r1_done, &s_wait_done) &&
+                    !ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done)) {
+                    ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
                 }
+            } else {
+                if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
+                    ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
             }
-            if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
-                ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
         }
         if (multi_warp_pf) {
             __syncthreads();

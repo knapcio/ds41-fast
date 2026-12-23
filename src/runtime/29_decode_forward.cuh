@@ -1926,10 +1926,16 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
             if ((kNTiles256 % sb_staged_bands) != 0) sb_staged_bands = 4;
         }
-        return ds41::prefill_swa_boundary::encode_single_batch_w2_wire(
+        uint64_t wire = ds41::prefill_swa_boundary::encode_single_batch_w2_wire(
             M, sp_w2_overlap_env_ag && comm_.sp_w2_overlap_enabled && (comm_stream_ != nullptr),
             sb_dmr_plan.valid, sb_dmr_plan.num_bands, static_cast<uint64_t>(sb_dmr_plan.q_elems),
             sb_staged_bands);
+        // Width 768 CED layers (L20..L35) can enter tiled_pass() after trimming even when the full-chunk
+        // band plan did not fit; mix tile_moe_ready_ unconditionally so asymmetric readiness fails closed.
+        if (ds41::moe_w2::p13c_only(inter_sb, kHiddenSize) && tile_moe_ready_) {
+            wire ^= 0x54494c4500000000ULL;
+        }
+        return wire;
     };
     if (from_l20) {
         if (p32k_l20_handoff) {

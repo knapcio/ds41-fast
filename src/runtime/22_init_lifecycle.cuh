@@ -1638,7 +1638,7 @@ bool Ds41Tp4Runtime::init(
     (void)ds41::prefill_p15k::init_p15k_kernel_attributes();
     ds41::prefill_tma::init_prefill_tma_kernel_attributes();
     ds41::prefill_moe_tma::init_prefill_moe_tma_kernel_attributes();
-    ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
+    p24d_smem_ok_ = ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
     w1w3_pipe_ready_ = false;
     if (ds41::prefill_w1w3_p24d::env_w1w3_pipe()) {
         const cudaError_t st = ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes(inter_rank);
@@ -1773,17 +1773,23 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
     }
-    ds41::prefill_moe::with_tile_width(inter_rank, [](auto w) {
+    p24a_smem_ok_ = false;
+    ds41::prefill_moe::with_tile_width(inter_rank, [&](auto w) {
+        bool ok = true;
         auto setup = [&](auto discard, auto fused) {
-            (void)cudaFuncSetAttribute(
-                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                             false, false, P24aRawTx, false, false, false, decltype(w)::value>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+            if (cudaFuncSetAttribute(
+                    rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                                 false, false, P24aRawTx, false, false, false, decltype(w)::value>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+            }
         };
         setup(std::false_type{}, std::false_type{});
         setup(std::true_type{},  std::false_type{});
         setup(std::false_type{}, std::true_type{});
         setup(std::true_type{},  std::true_type{});
+        p24a_smem_ok_ = ok;
     });
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p15l_ldmat_kernel<96, 192, false>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,

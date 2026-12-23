@@ -90,7 +90,8 @@ bool Ds41Tp4Runtime::split_prefill_ok() const noexcept {
 void Ds41Tp4Runtime::init_tile_moe() noexcept {
     namespace p24d = ds41::prefill_w1w3_p24d;
     tile_moe_ready_ = false;
-    if (!env_prefill_opt_enabled() || env_prefill_w2_l2pin() || env_prefill_w1w3_m96() || env_w2_zipf_interleave() ||
+    if (!p24d_smem_ok_ || !p24a_smem_ok_ ||
+        !env_prefill_opt_enabled() || env_prefill_w2_l2pin() || env_prefill_w1w3_m96() || env_w2_zipf_interleave() ||
         !ds41::prefill_p24a::env_w2_p24a_enabled() || ds41::prefill_moe_tma::env_moe_tma_w1w3_mode() == 0 ||
         p24d::env_w1w3_p24d_mode() == 0 || cfg_.start_layer >= cfg_.end_layer) {
         return;

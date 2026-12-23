@@ -446,6 +446,6 @@ int main(int argc, char** argv) {
     std::printf("\n[PASS] 0 bits differ, also after the graph replays. At width 576 the switch must show only noise.\n");
     const auto has_rows = [&](int lo, int hi) { return std::any_of(rows.begin(), rows.end(), [&](int m) { return m >= lo && m <= hi; }); };
     if (has_rows(1, 16)) verdict(tp3, 1, 16, "DS41_TP3_ROUTER_ONE_WAVE bit 1 (five per SM, 1-16 rows, default on)");
-    if (has_rows(17, 32)) verdict(tp3, 17, 32, "DS41_TP3_ROUTER_ONE_WAVE bit 2 (16-column tiles, 17-32 rows, default off)");
+    if (has_rows(17, 32)) verdict(tp3, 17, 32, "DS41_TP3_ROUTER_ONE_WAVE bit 2 (16-column tiles, 17-32 rows, default on)");
     return 0;
 }

@@ -3653,6 +3653,8 @@ private:
     int            p16a_work_cap_     = 0;
     // Expert width 768 only: single-batch prefill may run the tiled MoE kernels (ds41::moe_w2::tiled_pass).
     // One answer for all layers of the rank, because cluster_agree_prefill_transport() compares it.
+    bool           p24d_smem_ok_      = false;
+    bool           p24a_smem_ok_      = false;
     bool           tile_moe_ready_    = false;
     // Pass 16H: Expert-Adaptive Hybrid W1W3 scratch (m_cnt <= 16 -> p13c<16>, m_cnt > 16 -> a4_opt<128>)
     int32_t*       d_moe_sparse_ei_        = nullptr; // [384]
