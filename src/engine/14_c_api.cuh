@@ -1217,6 +1217,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &ag_chunk, sizeof(ag_chunk));
                 }
+                // DS41_RING4_AG_MIN_BYTES, DS41_RING4_AG_WAVE_KB: path and wave count of a byte all-gather. Off adds nothing.
+                local_agree.binary_digest_u64 = ds41::comm::ring4_ag_fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_ag());
                 {
                     // Fold effective concurrent-unification settings (0ULL when off -> frozen v0.9.0 digest).
                     auto eff_cu = eng->conc_unify_cfg;

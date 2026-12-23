@@ -42,6 +42,7 @@
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
+#include "ds41_gpu_direct_ring.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
@@ -110,6 +111,12 @@ struct Row {
 
 std::string b(bool v) { return v ? "1" : "0"; }
 std::string n(long long v) { return std::to_string(v); }
+
+// On a switchless four-rank ring; everywhere else all three are ignored.
+ds41::comm::Ring4AgConfig ring4_ag() {
+    return ds41::comm::ring4_ag_config(true, std::getenv("DS41_RING4_AG_MIN_BYTES"), std::getenv("DS41_RING4_AG_WAVE_KB"),
+                                       std::getenv("DS41_RING4_AG_ARRIVAL_UNPACK"));
+}
 
 std::vector<Row> table() {
     using Budget = ds41::GlobalScoredPrefixBudget;
@@ -236,6 +243,9 @@ std::vector<Row> table() {
         {"DS41_TP3_WQB_FULL_L2PF", "1", kOn, [] { return b(ds41::l2pf_windows::wqb_full(3, 9)); }},
         {"DS41_DSPARK_WAIT_L2PF", "0", kOptIn, [] { return b(ds41::dspark_wait_l2pf::enabled(std::getenv("DS41_DSPARK_WAIT_L2PF"), 4)); }},
         {"DS41_RING_WAIT_L2PF_AFTER_R1", "0", kOptIn, [] { return b(ds41::comm::ring_wait_l2pf_after_r1(3, std::getenv("DS41_RING_WAIT_L2PF_AFTER_R1"))); }},
+        {"DS41_RING4_AG_MIN_BYTES", "0", kOptIn, [] { return n(static_cast<long long>(ring4_ag().min_bytes)); }},
+        {"DS41_RING4_AG_ARRIVAL_UNPACK", "0", kOptIn, [] { return b(ring4_ag().arrival_unpack); }},
+        {"DS41_RING4_AG_WAVE_KB", "0", kOptIn, [] { return n(static_cast<long long>(ring4_ag().wave_bytes / 1024u)); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},

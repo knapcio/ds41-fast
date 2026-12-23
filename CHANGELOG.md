@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Prefill all-gather on the switchless four-node ring, three opt-in settings:** `DS41_RING4_AG_MIN_BYTES` gives the two-way ring a limit of its own instead of `DS41_ROCE_PAIRWISE_MIN_BYTES`, `DS41_RING4_AG_ARRIVAL_UNPACK=1` unpacks the opposite rank's rows first because they land one hop earlier, and `DS41_RING4_AG_WAVE_KB` forwards large parts in waves. All default to `0`, give the same output bits and are ignored with three nodes or behind a switch. The limit and the wave size are part of the startup agreement when set. Tested on the host only, not yet run or timed on a ring ([switchless-ring.md](docs/switchless-ring.md#opt-in-prefill-all-gather-tuning)).
+
 ## v0.16.0 — 2026-12-23
 
 Native, fully qualified **TP=3 Switchless Ring** (`--world-size 3`, **SparkIndex 2.3 = 85.2**, 80% of TP=4 throughput on 75% of hardware), **3.55× faster tensor-core ViT attention** on by default across all topologies, raised per-request Vision cap (`32` images / `16,384` image tokens), unified `cluster_start.sh` / `cluster_stop.sh` launcher, plus all 12 formal-audit stability & memory-ordering fixes reported by Christopher Owen and pre-release review fixes.

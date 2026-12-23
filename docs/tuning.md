@@ -149,6 +149,9 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP3_WQB_FULL_L2PF` | `1` | on | Three nodes only: MoE AllReduce wait at 9–42 rows prefetches the whole `wq_b` slice |
 | `DS41_DSPARK_WAIT_L2PF` | `0` | opt-in | L2 prefetch in the six AllReduce waits of the drafter. On (`1`) with three nodes |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | opt-in | Three nodes only: the MoE AllReduce wait prefetches after the first of its two rounds |
+| `DS41_RING4_AG_MIN_BYTES` | `0` | opt-in | Switchless four-node ring only: smaller prefill all-gathers take the two-way ring |
+| `DS41_RING4_AG_ARRIVAL_UNPACK` | `0` | opt-in | Switchless four-node ring only: unpacks the rows of the opposite rank first |
+| `DS41_RING4_AG_WAVE_KB` | `0` | opt-in | Switchless four-node ring only: prefill all-gathers are forwarded in waves of this size |
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_W2_DECOUPLED_TX` | `2` | on | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal; `0` disables) |
@@ -486,6 +489,9 @@ Read by `ds41-serve` on rank 0. Set it in `DS41_ENV`.
 | `DS41_ENABLE_TP3` | `0` | The engine refuses `--world-size 3` unless this is `1` on every rank. The launcher sets it for three hosts. |
 | `DS41_DECODE_RSAG_MIN_BYTES` | `65536` (three nodes: `524288`) | Smallest decode AllReduce in bytes that takes two rounds (reduce-scatter in FP32, all-gather in BF16) instead of one hop with the whole FP32 vector. One row is 20,480 bytes, so the defaults are 4 and 26 rows. Values below 64 are ignored. Both ways give the same bits. The ranks agree on the largest value at the start. |
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | unset: the value above (three nodes: `327680`) | The same limit for the attention AllReduce of the target model alone. `327680` bytes are 16 rows. The attention wait has little to prefetch, so with three nodes the shorter transfer should pay off earlier there than in the MoE wait. The value for three nodes is an estimate, not timed yet. Values to compare: `286720` (14 rows), `327680`, and `524288` (26 rows, as for the MoE). |
+| `DS41_RING4_AG_MIN_BYTES` | `0` | Four nodes in a switchless ring only, ignored elsewhere. Prefill byte all-gathers above this many bytes per rank go around the ring in both directions and need no relay to the opposite rank. `0`: the limit is `DS41_ROCE_PAIRWISE_MIN_BYTES` (512&nbsp;KiB), as for reduce-scatter, all-to-all and W2, which this setting leaves alone. Values to compare: `65536`, `131072`, `262144`; clamped to 4&nbsp;KiB–16&nbsp;MiB. Same output bits. Every rank needs the same value (startup agreement). Not timed on a ring yet. |
+| `DS41_RING4_AG_ARRIVAL_UNPACK` | `0` | Same ring only. `1`: the GPU unpacks the rows of the opposite rank, which land one hop earlier, before those of the two neighbors. It acts on all-gathers that take the two-way ring, from 64&nbsp;KiB per rank and with `DS41_RING_WIDE_COPY=2` (the default). Same output bits; ranks need not agree. Not timed on a ring yet. |
+| `DS41_RING4_AG_WAVE_KB` | `0` | Same ring only. Cuts each half of such an all-gather into waves of this many KiB, and a rank forwards a wave as soon as it has it. `0` forwards a half once it is complete. A half is half of a rank's part, so `2048` changes only parts above 4&nbsp;MiB. Clamped to 64–16384, at most four waves per direction and rail are in flight. Same output bits. Every rank needs the same value (startup agreement). Not timed on a ring yet. |
 | `DS41_RING_RSAG_HELPER_SPIN_MS` | `50` | Active-spin window in milliseconds (`0..5000`, default `50`) for the Direct-MR RSAG helper worker pool before parking on its condition variable. Tunable independently of proxy `DS41_RING_IDLE_SPIN_MS` (also `50` ms default in engine). |
 
 ---

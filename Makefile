@@ -110,6 +110,11 @@ $(BUILD)/test_ring_wire_trace_host: tests/test_ring_wire_trace_host.cpp $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_ring_wire_trace_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
 test-host: $(BUILD)/test_ring_wire_trace_host
 
+# DS41_RING4_AG_*: threshold, waves and unpack order of the native ring4 all-gather on four real proxies.
+$(BUILD)/test_ring4_ag_host: tests/test_ring4_ag_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_ring4_ag_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
+test-host: $(BUILD)/test_ring4_ag_host
+
 $(BUILD)/test_moe_w2_geom_host: tests/test_moe_w2_geom_host.cpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -857,6 +862,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_roce_bf16ag_exact
 	./$(BUILD)/test_pass5c_spec_and_park
 	./$(BUILD)/test_gpu_direct_ring_host
+	./$(BUILD)/test_ring4_ag_host
 	./$(BUILD)/test_pass6a_direct_graph_host
 	./$(BUILD)/test_sp_prefill_exact_host
 	./$(BUILD)/test_block_verify_exact
@@ -1117,6 +1123,9 @@ $(ASAN_BUILD)/test_multislot_sync_a1_a3_host: tests/test_multislot_sync_a1_a3_ho
 $(ASAN_BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_arm64_wfet.hpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_gpu_direct_ring_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
 
+$(ASAN_BUILD)/test_ring4_ag_host: tests/test_ring4_ag_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_ring4_ag_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
+
 $(ASAN_BUILD)/test_p17d_direct_mr_lpt_host: tests/test_p17d_direct_mr_lpt_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_wormhole_roce.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_p17d_direct_mr_lpt_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
 
@@ -1294,6 +1303,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_engram_sp_dedup_host \
 	$(ASAN_BUILD)/test_multislot_sync_a1_a3_host \
 	$(ASAN_BUILD)/test_gpu_direct_ring_host \
+	$(ASAN_BUILD)/test_ring4_ag_host \
 	$(ASAN_BUILD)/test_p17d_direct_mr_lpt_host \
 	$(ASAN_BUILD)/test_prefix_resume_host \
 	$(ASAN_BUILD)/test_prefix_cancel_park_host \

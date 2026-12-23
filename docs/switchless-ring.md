@@ -90,6 +90,20 @@ Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPA
 
 `DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP, and local vision staging stays on the stock path.
 
+## Opt-in prefill all-gather tuning
+
+Large prefill all-gathers already go around the ring in both directions, three hops each. Three settings change how, all off by default. They give the same output bits and do nothing with three nodes or behind a switch:
+
+```bash
+DS41_RING4_AG_MIN_BYTES=131072 DS41_RING4_AG_ARRIVAL_UNPACK=1 DS41_RING4_AG_WAVE_KB=2048
+```
+
+- `DS41_RING4_AG_MIN_BYTES` lets all-gathers below 512&nbsp;KiB per rank take this path too, which spares them the relay to the opposite rank. Reduce-scatter, all-to-all and W2 keep their limit.
+- `DS41_RING4_AG_ARRIVAL_UNPACK=1` unpacks the rows of the opposite rank first. They land after the second hop, those of the neighbors after the third.
+- `DS41_RING4_AG_WAVE_KB` forwards parts above twice this size in waves instead of whole halves.
+
+The first and the last must be equal on all four ranks, otherwise startup fails. None of them has been timed on a physical ring yet, so compare them one at a time. Details are in [tuning.md](tuning.md#rocev2-transport).
+
 ## Opt-in low-CPU and power tuning
 
 By default, host polling loops spin for lowest latency (`DS41_HOST_WFET=0`, `DS41_RING_RSAG_HELPER_SPIN_MS=50`, `DS41_DECODE_BLOCKING_SYNC=0`). On switchless `ring4` or thermally constrained clusters where lower host CPU utilization and power draw matter more than a small wake-up latency trade-off, add these opt-in variables to `DS41_ENV` (timing-only, `0-ULP` bit-identical output):

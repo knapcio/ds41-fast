@@ -7,6 +7,9 @@
 // were taken from the code before the three-rank ring shared its dispatch, so any change to what
 // four ranks put on the wire fails here.
 //
+// Three ranks and four ranks behind a switch are traced once more with the settings of the native ring4 all-gather
+// (DS41_RING4_AG_*) in the proxy config. They must not change a byte of the trace there.
+//
 //   test_ring_wire_trace_host                 compare the four-rank trace with the digests
 //   test_ring_wire_trace_host --dump [3|4]    print the trace; build it against two trees and `cmp`
 //
@@ -24,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ds41::comm;
@@ -50,6 +54,9 @@ struct Trace {
         uint64_t digest;
     };
     bool dump = false;
+    // For comparing two runs op by op: posts sorted (on three ranks arrivals decide the order of small ops too), and
+    // stats of the op alone instead of running totals.
+    bool per_op = false;
     std::vector<Section> sections;
     size_t ops = 0, calls = 0, rejected = 0;
 
@@ -152,7 +159,7 @@ constexpr size_t kTx = 1u << 20, kRx = 1u << 19, kAux = 1u << 18, kGate = 65536;
 constexpr size_t kMaxMsg = 30004;            // forces the two-sided path to chunk
 constexpr uint64_t kInitialSeq = ~0ull - 40; // crosses the 64-bit wrap
 
-void trace_ops(Trace& t, int world, bool direct, bool ring4) {
+void trace_ops(Trace& t, int world, bool direct, bool ring4, bool ring4_ag_set = false) {
     const size_t w = size_t(world);
     const Op ops[] = {
         {GpuDirectRingOp::ALLREDUCE_F32_1HOP, "ar_f32", 4, 1, false, true},
@@ -192,6 +199,10 @@ void trace_ops(Trace& t, int world, bool direct, bool ring4) {
         c.pairwise_min_bytes = kGate;
         c.rsbal_min_bytes = 8192;
         c.idle_spin_ns = 50000000ull;
+        if (ring4_ag_set) {
+            c.ring4_ag_min_bytes = 16384;
+            c.ring4_ag_wave_bytes = 16384;
+        }
         proxy.push_back(std::make_unique<GpuDirectRingProxy>());
         if (!proxy.back()->start(ctrl[size_t(r)], transport.back().get(), c)) die("proxy");
     }
@@ -246,12 +257,13 @@ void trace_ops(Trace& t, int world, bool direct, bool ring4) {
                     for (int k = 0; k < world - 1; ++k) h = fnv(s.rx_buf[k], rx_bytes, h);
                     h = fnv(s.aux_buf, kAux, h);
                     TraceTransport& tr = *transport[size_t(r)];
-                    if (o.bulk) std::sort(tr.log.begin(), tr.log.end());
+                    if (o.bulk || t.per_op) std::sort(tr.log.begin(), tr.log.end());
                     for (const auto& l : tr.log) t.line("  " + l + "\n");
                     t.calls += tr.log.size();
                     tr.log.clear();
                     t.line(text("  hash %016llx stats %llu %llu %llu %llu %llu\n", Ull(h), Ull(tr.stats[0]), Ull(tr.stats[1]),
                                 Ull(tr.stats[2]), Ull(tr.stats[3]), Ull(tr.stats[4])));
+                    if (t.per_op) std::fill(std::begin(tr.stats), std::end(tr.stats), 0ull);
                     ring_host_release_slot(c, seq); // three ranks: the slot is free for the peers again
                 }
                 ++t.ops;
@@ -370,6 +382,26 @@ int main(int argc, char** argv) {
         ok = ok && same;
     }
     if (!ok) die("the four-rank wire trace changed; --dump both trees and compare");
+
+    size_t compared = 0;
+    for (const auto& [w, ring4] : {std::pair{3, false}, {4, false}, {4, true}}) {
+        for (bool direct : {false, true}) {
+            Trace off, on;
+            off.per_op = on.per_op = true;
+            trace_ops(off, w, direct, ring4);
+            trace_ops(on, w, direct, ring4, true);
+            if (off.sections.size() != on.sections.size() || off.ops != on.ops || off.calls == 0) die("settings of the ring4 all-gather: trace length");
+            for (size_t i = 0; i < off.sections.size(); ++i) {
+                const bool same = off.sections[i].digest == on.sections[i].digest;
+                if (same != (off.sections[i].name != "direct ring4 ag_bytes")) {
+                    std::fprintf(stderr, "world %d, \"%s\": %s\n", w, off.sections[i].name.c_str(), same ? "unchanged" : "changed");
+                    die("the settings of the ring4 all-gather must change that op alone");
+                }
+            }
+            if (!ring4) compared += off.ops;
+        }
+    }
+    std::printf("[PASS] DS41_RING4_AG_*: %zu ops on three ranks and behind a switch unchanged, on a ring4 only the byte all-gather differs\n", compared);
     std::printf("[ALL PASS] test_ring_wire_trace_host (%zu sections, %zu ops, %zu transport calls, %zu rejected)\n",
                 t.sections.size(), t.ops, t.calls, t.rejected);
     return 0;

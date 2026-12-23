@@ -194,6 +194,7 @@ public:
                 roce_chunk_bytes_ = std::min(static_cast<size_t>(bytes), kRoceBufBytes);
             }
         }
+        ring4_ag_ = {}; // read once the transport has reported a ring4
         tp3_ag_chunk_bytes_ = ds41::comm::tp3_ag_chunk_bytes(world_size, std::getenv("DS41_TP3_AG_CHUNK_KB"));
         if (tp3_ag_chunk_bytes_ != 0u) {
             std::fprintf(stderr, "[ds41_engine] rank=%d DS41_TP3_AG_CHUNK_KB=%zu: long prefill all-gathers run in equal rounds of at most this size\n",
@@ -362,6 +363,7 @@ public:
                 if (!ersb || ersb[0] == '\0') {
                     ring_rsbal_min_bytes_ = 4096u;
                 }
+                read_ring4_ag_env();
             }
             if (!exchange_and_agree_wire_thresholds()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%d sparknet wire threshold agreement failed\n", rank);
@@ -377,6 +379,8 @@ public:
             pcfg.rsbal_min_bytes = ring_rsbal_min_bytes_;
             pcfg.inline_max_bytes = ds41::comm::kGpuDirectRingInlineMaxBytes;
             pcfg.pairwise_min_bytes = ring_pairwise_min_bytes_;
+            pcfg.ring4_ag_min_bytes = ring4_ag_.min_bytes;
+            pcfg.ring4_ag_wave_bytes = ring4_ag_.wave_bytes;
             pcfg.idle_spin_ns = ds41::comm::kGpuDirectRingEngineIdleSpinNs;
             if (const char* eis = std::getenv("DS41_RING_IDLE_SPIN_MS"); eis && eis[0] != '\0') {
                 long long ms = std::atoll(eis);
@@ -4820,8 +4824,29 @@ public:
 
     ds41::comm::DecodeRsagMinBytes decode_rsag_min_bytes() const noexcept { return decode_rsag_min_; }
     size_t tp3_ag_chunk_bytes() const noexcept { return tp3_ag_chunk_bytes_; }
+    const ds41::comm::Ring4AgConfig& ring4_ag() const noexcept { return ring4_ag_; }
 
 private:
+    // DS41_RING4_AG_*: the native byte all-gather of the switchless four-rank ring. All off by default.
+    void read_ring4_ag_env() {
+        const char* min_bytes = std::getenv("DS41_RING4_AG_MIN_BYTES");
+        const char* wave_kb   = std::getenv("DS41_RING4_AG_WAVE_KB");
+        ring4_ag_ = ds41::comm::ring4_ag_config(true, min_bytes, wave_kb, std::getenv("DS41_RING4_AG_ARRIVAL_UNPACK"));
+        const auto warn_ignored = [&](const char* name, const char* text, size_t value) {
+            if (text && text[0] != '\0' && std::strcmp(text, "0") != 0 && value == 0u) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d WARNING: %s='%s' is not a positive number; ignored\n", rank_, name, text);
+            }
+        };
+        warn_ignored("DS41_RING4_AG_MIN_BYTES", min_bytes, ring4_ag_.min_bytes);
+        warn_ignored("DS41_RING4_AG_WAVE_KB", wave_kb, ring4_ag_.wave_bytes);
+        if (ring4_ag_.min_bytes != 0u || ring4_ag_.wave_bytes != 0u || ring4_ag_.arrival_unpack) {
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d native ring4 all-gather: DS41_RING4_AG_MIN_BYTES=%zu DS41_RING4_AG_WAVE_KB=%zu "
+                "DS41_RING4_AG_ARRIVAL_UNPACK=%d\n",
+                rank_, ring4_ag_.min_bytes, ring4_ag_.wave_bytes / 1024u, ring4_ag_.arrival_unpack ? 1 : 0);
+        }
+    }
+
     bool connect_control_sockets(
         int rank,
         int world_size,
@@ -7792,12 +7817,17 @@ private:
                         static_cast<uint64_t>(off), seq_lag, first, last, d_ds);
                 });
             };
+            // DS41_RING4_AG_ARRIVAL_UNPACK: on the native ring the opposite rank lands first, one hop before the neighbors.
+            const bool opposite_first = ring4_ag_.arrival_unpack && ds41::comm::ring4_ag_native(
+                sparknet_ring4(), cnt, ds41::comm::ring_use_dual_rail(cnt, flags, rsbal_enabled_, ring_rsbal_min_bytes_),
+                ring_pairwise_min_bytes_, ring4_ag_.min_bytes);
             // Pairwise phases land one peer at a time (peer index k is phase k).
             if (wide && skip_self != 0u && ds41::comm::ring_wide_copy_mode() >= 2 &&
-                ring_proxy_.direct_mr_active() && cnt > ring_pairwise_min_bytes_) {
+                ring_proxy_.direct_mr_active() && (cnt > ring_pairwise_min_bytes_ || opposite_first)) {
                 const unsigned int blocks = static_cast<unsigned int>(
                     std::min<size_t>(block_cap, std::max<size_t>(1u, ((cnt >> 4) + 255u) / 256u)));
-                for (int k = 0; k < world_size_ - 1; ++k) {
+                for (int i = 0; i < world_size_ - 1; ++i) {
+                    const int k = ds41::comm::ring4_ag_unpack_peer(i, opposite_first);
                     ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                         ds41::comm::ds41_ring_wait_one_peer_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
                             d_ctrl, static_cast<uint64_t>(cnt), k, 40000000u, seq_lag, d_ds);
@@ -10080,6 +10110,7 @@ private:
     size_t                             ring_pairwise_min_bytes_ = ds41::comm::kGpuDirectRingPairwiseMinBytes;
     size_t                             roce_chunk_bytes_        = 12u * 1024u * 1024u;
     size_t                             tp3_ag_chunk_bytes_      = 0u;
+    ds41::comm::Ring4AgConfig          ring4_ag_{};
     int                                w2_comm_blocks_          = 8;
     bool                               w2_comm_blocks_env_set_  = false;
     const void*                        next_l2_pf_ptr0_         = nullptr;
