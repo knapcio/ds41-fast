@@ -1268,6 +1268,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, ds41::mhc_sharded::env_shard_agreement());
                 local_agree.binary_digest_u64 = ds41::prefill_swa_boundary::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.swa_boundary_ag_enabled());
+                local_agree.binary_digest_u64 = ds41::ring4_opt::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_options());
                 local_agree.binary_digest_u64 = ds41::pdl_epilogue::fold_lmhead_pdl_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_pdl_enabled());
                 local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(

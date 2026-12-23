@@ -90,7 +90,7 @@ The GPU fast paths are the same as with a switch, and startup fails if Direct-MR
 - RDMA step control
 - mHC side stream, L2 prefetch windows and [early decode work](tuning.md#decode-kernel--pipeline-defaults). The early Engram all-gather uses the separate `roce_ctx_t`
 
-Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`. They were checked for `ring4` by code review, but not yet benchmarked on a physical ring. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay.
+Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`. They were checked for `ring4` by code review, but not yet benchmarked on a physical ring. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay unless `DS41_RING4_SPARSE_SWA=1` is set (next section).
 
 `DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP, and local vision staging stays on the stock path. To send them over RoCE, set `DS41_RING4_VISION_ROCE=1` on all four nodes. It splits each chunk between the two directions of the ring and uses direct cables only. It is tested on the host, but not yet timed on a physical ring.
 
@@ -125,6 +125,20 @@ After the MoE matrix product W2, prefill adds the FP32 operands of the four rank
 - **Scope:** bands above `DS41_ROCE_PAIRWISE_MIN_BYTES` (512 KiB per rank). Smaller ones, and the CDFP16 exchanges (`DS41_CDFP16_RS`, `DS41_W2_DIRECT_MR_CDFP16`), still use the relay.
 - **Startup:** set it on all four ranks. Ranks that disagree refuse to start. The log says `DS41_RING4_PAIRED_RS=1: prefill reduce-scatters above ...` when it is active. With a switch or three nodes it does nothing.
 - **State:** checked with host tests, and with the kernels in a CPU emulator. It has not run on a GPU or a physical ring yet. On one Spark, `make test-ring4-paired-rs-gpu` checks the kernels. Compare prefill speed with and without it before you keep it on.
+
+## Opt-in transfers without the CPU relay
+
+There is no cable to `rank^2`. A write to it passes through a neighbor's CPU relay and uses two cables, so an all-gather of `S` bytes per rank costs `4S` of traffic per rank. All-gathers of raw bytes above 512&nbsp;KiB already avoid that. These two switches do the same for smaller ones. Both are off by default. **Neither has been timed or run on a physical ring yet**; host tests check every byte and the traffic on a simulated ring.
+
+| Variable | Default | With it on |
+| :--- | :--- | :--- |
+| `DS41_RING4_BF16_AG_MIN_BYTES` | `0` (off) | BF16 all-gathers with at least this many bytes per rank send to the two neighbors only, and each neighbor passes one half on to the opposite rank straight from its receive buffer: `3S` per rank, 25% less, and no relay. Try `16384` or `32768`; the largest value is `16777216` |
+| `DS41_RING4_SPARSE_SWA` | `0` (off) | The SWA boundary exchange of prefill (`DS41_PREFILL_SWA_BOUNDARY_AG=1`) sends only what is read: `0→1`, `1→2`, `2→3`, `3→0`, `3→2`, and rank 3's rows through rank 2 to rank 1. That is 405,504 bytes instead of 1,081,344 per exchange (62.5% less), plus twelve 8-byte tokens |
+
+- **What counts for the threshold:** the bytes one rank contributes to one gather. That is `896 × rows` for QKV, `12,800 × rows` for the sharded Engram projection, `1,280 × rows` for each wave of a 2560+2560 Wormhole AllReduce and `640 × rows` for each of four waves. With `16384`, QKV starts at 19 rows, the 2560+2560 AllReduce at 13 and the four-wave one at 26. The BF16 half of the older two-round AllReduce (`RS_F32_AG_BF16_2ROUND`) is not covered.
+- **Cost:** the opposite rank's data arrives after two sends instead of one relayed one, and the ring proxy thread does the forwarding. While it adds up a Wormhole wave it cannot forward another, so measure before you keep it on.
+- **Agreement:** set the same values on all four nodes. Startup stops if they differ. When both are off, the startup digest is the same as before. On a switched cluster and with three nodes both are ignored.
+- The start log prints `ring4 options:` when one of them is on. Output is bit-identical, because only the route of the bytes changes.
 
 ## Opt-in low-CPU and power tuning
 

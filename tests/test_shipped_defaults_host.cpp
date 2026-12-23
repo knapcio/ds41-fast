@@ -58,6 +58,7 @@
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_pp_profile_stages.hpp"
 #include "ds41_prefill_dense_persist.hpp"
+#include "ds41_ring4_opt.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_slice.hpp"
@@ -247,6 +248,8 @@ std::vector<Row> table() {
         {"DS41_RING4_AG_MIN_BYTES", "0", kOptIn, [] { return n(static_cast<long long>(ring4_ag().min_bytes)); }},
         {"DS41_RING4_AG_ARRIVAL_UNPACK", "0", kOptIn, [] { return b(ring4_ag().arrival_unpack); }},
         {"DS41_RING4_AG_WAVE_KB", "0", kOptIn, [] { return n(static_cast<long long>(ring4_ag().wave_bytes / 1024u)); }},
+        {"DS41_RING4_BF16_AG_MIN_BYTES", "0", kOptIn, [] { return n(ds41::ring4_opt::from_env(true).bf16_ag_min_bytes); }},
+        {"DS41_RING4_SPARSE_SWA", "0", kOptIn, [] { return b(ds41::ring4_opt::from_env(true).sparse_swa); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},

@@ -9,6 +9,9 @@ Switchless four-node ring (`ring4`):
 - **Startup:** nodes built against different `sparknet` releases (`v0.8.0` and `v0.9.4` have connection records of 272 and 328 bytes) now stop with a message that names both. Before, they waited for each other forever. Each startup exchange has a deadline of 60 s.
 - **RDMA control channel:** if it fails after startup, the session stops. Before, the next command could go over plain TCP and overtake one that rank 1 had not yet passed on to rank 2. This also applies to switched clusters; their normal operation is unchanged.
 - **`DS41_RING4_VISION_ROCE=1`** (opt-in, default `0`): sends image features over RoCE, half clockwise and half counterclockwise, instead of management TCP. Bit-identical in host tests, not yet run or timed on a physical ring.
+- **Switchless four-node ring, two opt-in transfers without the CPU relay** (both off by default, bit-identical, checked on a simulated ring in host tests, not timed or run on a physical ring yet). See [switchless-ring.md](docs/switchless-ring.md#opt-in-transfers-without-the-cpu-relay).
+  - `DS41_RING4_BF16_AG_MIN_BYTES=<bytes>` (new, default `0`): BF16 all-gathers of at least that size (QKV, sharded Engram projection, Wormhole round 2) use neighbor cables only. Traffic drops from `4S` to `3S` per rank.
+  - `DS41_RING4_SPARSE_SWA=1` (new, default `0`): the SWA boundary exchange sends the six parts that are read instead of all twelve, 405,504 bytes of traffic instead of 1,081,344.
 
 ## v0.16.0 — 2026-12-23
 

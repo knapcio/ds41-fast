@@ -1074,6 +1074,9 @@ struct Tp4CommHooks {
     std::function<bool(const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream, uint32_t seq)> reducescatter_f32_to_bf16;
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream, uint32_t seq)> allgather_bytes;
     bool allgather_skips_inplace_self = false; // local packed quarter remains read-only during AG
+    // DS41_RING4_SPARSE_SWA: `allgather_bytes` for SWA boundary rows only. Of `d_out_full` just the parts that
+    // ring4_opt::swa_boundary_needed names are valid afterwards. Empty: use `allgather_bytes`.
+    std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream)> swa_boundary_exchange;
 
     // Pass 14D: Sequence-Parallel Prefill 1-Hop Direct-MR All-to-All (`ALLTOALL_FP8_1HOP`, W=4):
     //   `d_in_4q` holds 4 contiguous destination quarters `[dst=0..3]` of `quarter_bytes` each;
@@ -2785,6 +2788,15 @@ private:
         std::string* err_out
     );
     bool run_sp_allgather_bytes(
+        const void* d_in_quarter,
+        void* d_out_full,
+        size_t quarter_bytes,
+        cudaStream_t stream,
+        std::string* err_out
+    );
+    // The compact all-gather of a valid prefill_swa_boundary::MicrobatchPlan. Its only reader is
+    // launch_swa_boundary_scatter_mxfp8.
+    bool run_sp_swa_boundary_exchange(
         const void* d_in_quarter,
         void* d_out_full,
         size_t quarter_bytes,

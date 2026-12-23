@@ -372,6 +372,13 @@ public:
             pcfg.pairwise_min_bytes = ring_pairwise_min_bytes_;
             pcfg.ring4_ag_min_bytes = ring4_ag_.min_bytes;
             pcfg.ring4_ag_wave_bytes = ring4_ag_.wave_bytes;
+            const ds41::ring4_opt::Options r4opt = ring4_options();
+            pcfg.ring4_bf16_ag_min_bytes = r4opt.bf16_ag_min_bytes;
+            if (r4opt.any()) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d ring4 options: DS41_RING4_BF16_AG_MIN_BYTES=%zu DS41_RING4_SPARSE_SWA=%d\n",
+                    rank_, r4opt.bf16_ag_min_bytes, r4opt.sparse_swa ? 1 : 0);
+            }
             pcfg.idle_spin_ns = ds41::comm::kGpuDirectRingEngineIdleSpinNs;
             if (const char* eis = std::getenv("DS41_RING_IDLE_SPIN_MS"); eis && eis[0] != '\0') {
                 long long ms = std::atoll(eis);
@@ -940,6 +947,10 @@ public:
                 static_cast<uint64_t>(q_elems), step, band_slot, d_ds);
         }
     }
+    // The opt-in transfers of ds41_ring4_opt.hpp. All off unless this is a switchless four-rank ring.
+    ds41::ring4_opt::Options ring4_options() const noexcept {
+        return ds41::ring4_opt::from_env(sparknet_ring4());
+    }
     bool can_compact_engram_roce(int M) const noexcept {
         if (!tp_policy_.compact_engram || !connected_ || poisoned_ ||
             M < 1 || M > ds41::engram_dpf::kCompactRoceMaxM) {
@@ -1366,6 +1377,18 @@ public:
             ) -> bool {
                 return this->allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq);
             };
+#if defined(DS41_RING_HAS_ALLGATHER_BYTES)
+            if (ring4_options().sparse_swa && ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_ag_enabled_) {
+                hooks.swa_boundary_exchange = [this](
+                    const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream
+                ) -> bool {
+                    if (ring_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, /*comm_blocks=*/0,
+                                             ds41::comm::kRingFlagSwaBoundary)) return true;
+                    poison_and_abort_ctrl();
+                    return false;
+                };
+            }
+#endif
             hooks.alltoall_bytes = [this](
                 const void* d_in_4q, void* d_out_4q, size_t quarter_bytes, cudaStream_t stream, uint32_t seq
             ) -> bool {
@@ -7786,7 +7809,8 @@ private:
         void* d_out_full,
         size_t quarter_bytes,
         cudaStream_t stream,
-        int comm_blocks = 0
+        int comm_blocks = 0,
+        uint32_t op_flags = ds41::comm::kRingFlagNone
     ) {
         if (quarter_bytes == 0u) return true;
         if (!ds41::comm::ring_world_supported(world_size_) || !d_in_quarter || !d_out_full) return false;
@@ -7812,7 +7836,7 @@ private:
 
         const uint32_t flags =
             (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
-            ds41::comm::kRingFlagInlineHint;
+            ds41::comm::kRingFlagInlineHint | op_flags;
         const auto* d_in_u8 = static_cast<const uint8_t*>(d_in_quarter);
         auto* d_out_u8      = static_cast<uint8_t*>(d_out_full);
         const uint32_t skip_self =

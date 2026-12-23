@@ -152,6 +152,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_RING4_AG_MIN_BYTES` | `0` | opt-in | Switchless four-node ring only: smaller prefill all-gathers take the two-way ring |
 | `DS41_RING4_AG_ARRIVAL_UNPACK` | `0` | opt-in | Switchless four-node ring only: unpacks the rows of the opposite rank first |
 | `DS41_RING4_AG_WAVE_KB` | `0` | opt-in | Switchless four-node ring only: prefill all-gathers are forwarded in waves of this size |
+| `DS41_RING4_BF16_AG_MIN_BYTES` | `0` | opt-in | Switchless four-node ring only: BF16 all-gathers from this many bytes per rank go over neighbor cables, without the CPU relay |
+| `DS41_RING4_SPARSE_SWA` | `0` | opt-in | Switchless four-node ring only: the SWA boundary exchange sends just the six parts that are read |
 | `DS41_CDFP16_RS` | `0` | opt-in | CDFP16 ReduceScatter |
 | `DS41_W2_DIRECT_MR_CDFP16` | `0` | opt-in | CDFP16 W2 Direct-MR |
 | `DS41_W2_DECOUPLED_TX` | `2` | on | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal; `0` disables) |

@@ -328,6 +328,10 @@ inline constexpr uint32_t kRingFlagInlineHint    = 1u << 2; // Hint inline send 
 inline constexpr uint32_t kRingFlagOutputBf16    = 1u << 3; // Consumer requests BF16 output
 inline constexpr uint32_t kRingFlagRing4Paired   = 1u << 4; // PREFILL_RS on a switchless ring: ds41_ring4_paired_rs.hpp
 inline constexpr uint32_t kRingFlagRing4Split    = 1u << 5; // BCAST_ROOT0_BYTES_1HOP on ring4: half CW, half CCW
+// ALLGATHER_BYTES_1HOP that carries SWA boundary rows. A switchless four-rank ring delivers only the parts
+// that ring4_opt::swa_boundary_needed names and leaves the rest of rx_buf as it was. Any other transport
+// gathers everything.
+inline constexpr uint32_t kRingFlagSwaBoundary   = 1u << 6;
 inline constexpr uint32_t kRingFlagDefault       = kRingFlagRsbalDualRail | kRingFlagInlineHint;
 
 // Local scheduling hint only. The producer strips it from the CPU descriptor.
@@ -1746,6 +1750,9 @@ struct GpuDirectRingProxyConfig {
     size_t   rsbal_min_bytes    = kGpuDirectRingRsbalMinBytes;
     size_t   inline_max_bytes   = kGpuDirectRingInlineMaxBytes;
     size_t   pairwise_min_bytes = kGpuDirectRingPairwiseMinBytes;
+    // Switchless four-rank ring only: BF16 all-gathers from this size on go without the CPU relay (see
+    // ds41_ring4_opt.hpp). 0: off.
+    size_t   ring4_bf16_ag_min_bytes = 0u;
     bool     enable_direct_mr   = true;
     uint64_t initial_seq        = 0ull;
     size_t   ring4_ag_min_bytes  = 0u; // Ring4AgConfig; both are ignored unless the transport is a ring4
@@ -1874,6 +1881,23 @@ private:
     uint32_t run_direct_ring4_bcast(
         GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t chunk_bytes
     ) noexcept;
+    // Switchless ring transfers that forward from rx_buf in place of the CPU relay (ds41_ring4_opt.hpp).
+    struct Ring4Steps; // what the running op still has to forward or publish
+    enum class Ring4Gather : uint8_t { BF16_OP, TWO_WAVE, FOUR_WAVE };
+    bool ring4_native_ag(size_t nbytes) const noexcept;
+    void ring4_add_gather(
+        GpuDirectRingSlot& slot, Ring4Steps& steps, Ring4Gather kind, int wave,
+        size_t rx_byte_off, size_t nbytes, bool dual
+    ) const noexcept;
+    bool     ring4_run_steps(uint32_t slot_idx, uint64_t seq, Ring4Steps& steps, bool& progress) noexcept;
+    uint32_t ring4_finish_steps(uint32_t slot_idx, uint64_t seq, Ring4Steps& steps) noexcept;
+    uint32_t run_ring4_swa_boundary(
+        GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t nbytes
+    ) noexcept;
+    bool post_direct_part(
+        uint32_t slot_idx, int peer_rank, uint32_t rail, const void* src, const void* dst,
+        size_t nbytes, const RingPeerRxFlag* flag, uint64_t seq
+    ) noexcept;
     bool receive_and_reduce_rsag(
         GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& part,
         size_t r1_rx_off, uint64_t posted_ns, uint64_t& recv_ns
@@ -1887,6 +1911,7 @@ private:
     GpuDirectRingProxyConfig cfg_{};
     bool                     direct_mr_active_ = false;
     bool                     is_ring4_         = false;
+    size_t                   ring4_ag_min_     = 0u; // effective ring4_bf16_ag_min_bytes, 0: off
     const uint8_t*           slab_base_ = nullptr;
     size_t                   slab_bytes_ = 0;
 
