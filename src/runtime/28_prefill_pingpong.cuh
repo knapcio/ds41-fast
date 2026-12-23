@@ -283,6 +283,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b,
     bool scoring_forward
 ) {
+    if (tp2_offload_active_) {
+        if (err_out) *err_out = "forward_prefill_pingpong_range is disabled under TP=2 NVMe offload (Stage A uses single-batch cold bank)";
+        return false;
+    }
     struct PpCommDrainGuard {
         Ds41Tp4Runtime* rt = nullptr;
         bool armed = true;

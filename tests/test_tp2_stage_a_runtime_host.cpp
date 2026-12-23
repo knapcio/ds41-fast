@@ -1,0 +1,439 @@
+// ============================================================================
+// tests/test_tp2_stage_a_runtime_host.cpp — Host Verification Suite for
+//   WORLD=2 Stage A Bring-Up MVP Runtime Integration
+//
+// Coverage:
+//   1. `ds41_startup_agree.hpp`: `sizeof(StartupAgreement) == 64` preserved,
+//      `tp2_residency_digest_u64` folds strictly when `world_size == 2`,
+//      `W=1`/`W=3`/`W=4` startup digests remain 100% bit-identical, and any
+//      1-bit cross-rank residency mismatch fails closed on `W=2`.
+//   2. `is_tp2_offload()` / missing routed experts / Stage A eager CUDA graph
+//      gates (`DS41_TP2_CUDA_GRAPH=1` opt-in; `W=3`/`W=4` untouched) and
+//      `resolve_tp2_experts_bin_path` sibling + env-override resolution.
+//   3. Mode B (`DirectHostNumaVmm`) VMM residency initialization contract:
+//      - `validate_expb_for_tp2_runtime` geometry & rank enforcement
+//      - `compute_stage_a_layer_caps` bounded Hamilton water-filling
+//      - `build_mode_b_registered_buffers` 162-slot <= 1 GiB fixed buffers
+//      - `preload_mode_b_residency_from_expb` 2-rank lockstep preload via
+//        `SimUringBackend`, exact payload byte verification, `Tp2SplitSlotTable`
+//        population, identical `tp2_residency_digest_u64` across ranks, and
+//        fail-closed detection of single-layer cap or order divergence.
+//   4. Runtime engine contract helpers: `Tp2EwmaTracker` miss-rate updates,
+//      `check_tp2_faulted()` across all 4 fault sources (proxy, decode uring,
+//      prefill uring, pinned doorbell), and `NvmeArbiter` decode-active gating.
+// ============================================================================
+
+#define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
+#include "ds41_startup_agree.hpp"
+#include "ds41_tp4_runtime.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+static int g_checks = 0;
+
+#define REQ_CHECK(cond)                                                                         \
+    do {                                                                                        \
+        ++g_checks;                                                                             \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                \
+            std::exit(1);                                                                       \
+        }                                                                                       \
+    } while (0)
+
+static ds41::StartupAgreement make_base_agreement(uint8_t world_size) {
+    ds41::StartupAgreement a{};
+    a.abi_version        = 1u;
+    a.world_size         = world_size;
+    a.max_slots          = 16u;
+    a.max_graph_m        = 64u;
+    a.max_model_len      = 32768u;
+    a.kv_pool_tokens     = 32768u;
+    a.reserved           = 0u;
+    a.flags              = ds41::STARTUP_FLAG_REUSE_EXACT | ds41::STARTUP_FLAG_EMBED_REPLICATED;
+    a.engram_meta_digest = 0x1122334455667788ULL;
+    a.pack_digest_u64    = 0x2233445566778899ULL;
+    a.glp_digest_u64     = 0ULL;
+    a.binary_digest_u64  = 0xCAFEBABEDEADBEEFULL;
+    a.engram_digest_u64  = 0x33445566778899AAULL;
+    return a;
+}
+
+static ds41::tp2::Ds41ExpbIndex make_synthetic_expb_index(
+    uint32_t rank,
+    uint32_t world_size,
+    uint64_t slot_bytes,
+    bool reverse_layer0 = false
+) {
+    ds41::tp2::Ds41ExpbIndex idx{};
+    std::memcpy(idx.hdr.magic, ds41::tp2::kExpbMagic, sizeof(idx.hdr.magic));
+    idx.hdr.version           = ds41::tp2::kExpbVersion;
+    idx.hdr.rank              = rank;
+    idx.hdr.world_size        = world_size;
+    idx.hdr.flags             = ds41::tp2::kExpbFlagSorted;
+    idx.hdr.num_layers        = ds41::tp2::kNumLayers;
+    idx.hdr.experts_per_layer = ds41::tp2::kNumExperts;
+    idx.hdr.hidden_size       = 5120u;
+    idx.hdr.inter_rank        = 1152u;
+    idx.hdr.blob_stride_bytes = slot_bytes;
+    idx.hdr.payload_bytes     = slot_bytes;
+    idx.hdr.table_offset      = ds41::tp2::kExpbHeaderBytes;
+    idx.hdr.data_offset       = ds41::tp2::kTmaAlignBytes;
+    idx.hdr.total_file_bytes  = idx.hdr.data_offset +
+        static_cast<uint64_t>(ds41::tp2::kNumLayers) * ds41::tp2::kNumExperts * slot_bytes;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        idx.hdr.checkpoint_sha256[i] = static_cast<uint8_t>(0xA0u + i);
+        idx.hdr.order_sha256[i]      = static_cast<uint8_t>(0x50u + i);
+    }
+
+    idx.layer_ids.reserve(ds41::tp2::kNumLayers);
+    idx.entries.reserve(static_cast<size_t>(ds41::tp2::kNumLayers) * ds41::tp2::kNumExperts);
+
+    for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
+        idx.layer_ids.push_back(l);
+        idx.has_layer[l]        = true;
+        idx.entry_index_base[l] = l * ds41::tp2::kNumExperts;
+        for (uint32_t s = 0u; s < ds41::tp2::kNumExperts; ++s) {
+            // Deterministic non-identity hotset permutation per layer
+            uint16_t eid = static_cast<uint16_t>((s + l * 7u) % ds41::tp2::kNumExperts);
+            if (reverse_layer0 && l == 0u) {
+                eid = static_cast<uint16_t>((ds41::tp2::kNumExperts - 1u - s) % ds41::tp2::kNumExperts);
+            }
+            const uint64_t gidx = static_cast<uint64_t>(l) * ds41::tp2::kNumExperts + s;
+            const uint64_t off  = idx.hdr.data_offset + gidx * slot_bytes;
+
+            ds41::tp2::Ds41ExpbEntry ent{};
+            ent.layer_id      = l;
+            ent.expert_id     = eid;
+            ent.disk_slot     = s;
+            ent.flags         = 0u;
+            ent.byte_offset   = off;
+            ent.payload_bytes = slot_bytes;
+            idx.entries.push_back(ent);
+
+            idx.disk_slot_of[l][eid]   = static_cast<uint16_t>(s);
+            idx.eid_of_disk_slot[l][s] = eid;
+            idx.byte_offset_of[l][eid] = off;
+        }
+    }
+    return idx;
+}
+
+static void test_startup_agreement_w2_and_w3_w4_bit_identity() {
+    static_assert(sizeof(ds41::StartupAgreement) == 64, "StartupAgreement wire size must remain 64 B");
+
+    ds41::Tp2ResidencyStartupAgreement tp2_cfg{};
+    REQ_CHECK(tp2_cfg.tp2_residency_digest_u64 == 0ULL);
+
+    const uint64_t sample_res_digest = 0x123456789ABCDEF0ULL;
+    tp2_cfg.tp2_residency_digest_u64 = sample_res_digest;
+
+    // 1. W=1, W=3, W=4 MUST be 100% bit-identical even if a non-zero tp2_residency_digest_u64 is passed!
+    for (uint8_t w : {uint8_t(1u), uint8_t(3u), uint8_t(4u)}) {
+        const ds41::StartupAgreement base = make_base_agreement(w);
+        ds41::StartupAgreement folded = base;
+        ds41::apply_tp2_residency_startup_agreement(folded, sample_res_digest);
+
+        REQ_CHECK(folded.binary_digest_u64 == base.binary_digest_u64);
+        REQ_CHECK(ds41::startup_agreement_digest_u64(folded) ==
+                  ds41::startup_agreement_digest_u64(base));
+        REQ_CHECK(ds41::fold_tp2_residency_startup_agreement(base.binary_digest_u64, w, tp2_cfg) ==
+                  base.binary_digest_u64);
+    }
+
+    // 2. W=2 with digest == 0 leaves binary_digest_u64 unchanged
+    {
+        const ds41::StartupAgreement base = make_base_agreement(2u);
+        ds41::StartupAgreement folded = base;
+        ds41::apply_tp2_residency_startup_agreement(folded, 0ULL);
+        REQ_CHECK(folded.binary_digest_u64 == base.binary_digest_u64);
+    }
+
+    // 3. W=2 with non-zero digest strictly changes binary_digest_u64 and enforces cross-rank equality
+    {
+        ds41::StartupAgreement r0 = make_base_agreement(2u);
+        ds41::StartupAgreement r1 = make_base_agreement(2u);
+        const uint64_t orig_bin = r0.binary_digest_u64;
+
+        ds41::apply_tp2_residency_startup_agreement(r0, sample_res_digest);
+        ds41::apply_tp2_residency_startup_agreement(r1, sample_res_digest);
+        REQ_CHECK(r0.binary_digest_u64 != orig_bin);
+        REQ_CHECK(r0.binary_digest_u64 == r1.binary_digest_u64);
+
+        ds41::StartupAgreement cluster[2] = {r0, r1};
+        std::string err;
+        REQ_CHECK(ds41::verify_cluster_agreement(cluster, 2, &err));
+
+        // 1-bit flip in Rank 1 residency digest MUST fail closed!
+        ds41::StartupAgreement r1_bad = make_base_agreement(2u);
+        ds41::apply_tp2_residency_startup_agreement(r1_bad, sample_res_digest ^ 1ULL);
+        REQ_CHECK(r1_bad.binary_digest_u64 != r0.binary_digest_u64);
+        cluster[1] = r1_bad;
+        REQ_CHECK(!ds41::verify_cluster_agreement(cluster, 2, &err));
+        REQ_CHECK(!err.empty());
+    }
+}
+
+static void test_stage_a_gates_and_env_resolution() {
+    namespace sa = ds41::runtime::tp2_stage_a;
+
+    // Sibling path resolution & env override
+    REQ_CHECK(sa::resolve_tp2_experts_bin_path("/models/rank0.ds41", nullptr) ==
+              "/models/rank0.experts.bin");
+    REQ_CHECK(sa::resolve_tp2_experts_bin_path("/models/rank0.bin", nullptr) ==
+              "/models/rank0.bin.experts.bin");
+    REQ_CHECK(sa::resolve_tp2_experts_bin_path("/models/rank0.ds41", "/override/custom.experts.bin") ==
+              "/override/custom.experts.bin");
+    REQ_CHECK(sa::resolve_tp2_experts_bin_path("", nullptr).empty());
+
+    // Missing in-pack routed experts gate: ONLY W=2 + tp2_offload_active
+    REQ_CHECK(!sa::allow_missing_pack_routed_experts(1, false));
+    REQ_CHECK(!sa::allow_missing_pack_routed_experts(1, true));
+    REQ_CHECK(!sa::allow_missing_pack_routed_experts(2, false));
+    REQ_CHECK(sa::allow_missing_pack_routed_experts(2, true));
+    REQ_CHECK(!sa::allow_missing_pack_routed_experts(3, false));
+    REQ_CHECK(!sa::allow_missing_pack_routed_experts(3, true));
+    REQ_CHECK(!sa::allow_missing_pack_routed_experts(4, false));
+    REQ_CHECK(!sa::allow_missing_pack_routed_experts(4, true));
+
+    // Stage A CUDA graph gate: W=3/W=4 untouched, W=2 offload eager by default, opt-in via env
+    REQ_CHECK(sa::effective_cuda_graph_enabled(true, false, nullptr));
+    REQ_CHECK(!sa::effective_cuda_graph_enabled(false, false, "1"));
+    REQ_CHECK(!sa::effective_cuda_graph_enabled(true, true, nullptr));
+    REQ_CHECK(!sa::effective_cuda_graph_enabled(true, true, "0"));
+    REQ_CHECK(sa::effective_cuda_graph_enabled(true, true, "1"));
+    REQ_CHECK(!sa::effective_cuda_graph_enabled(false, true, "1"));
+
+    // Defaults and clamping
+    REQ_CHECK(sa::resolve_tp2_avg_cap(nullptr) == 267u);
+    REQ_CHECK(sa::resolve_tp2_avg_cap("0") == 1u);
+    REQ_CHECK(sa::resolve_tp2_avg_cap("999") == 384u);
+    REQ_CHECK(sa::resolve_tp2_avg_cap("240") == 240u);
+    REQ_CHECK(sa::resolve_tp2_avg_cap("notanumber") == 267u);
+
+    REQ_CHECK(sa::resolve_tp2_staging_slots(nullptr) == 64u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots("16") == 16u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots("500") == ds41::tp2::kMaxInlinePromotions);
+
+    REQ_CHECK(sa::resolve_tp2_prefill_bank_slots(nullptr) == 16u);
+    REQ_CHECK(sa::resolve_tp2_prefill_bank_slots("32") == 32u);
+    REQ_CHECK(sa::resolve_tp2_prefill_bank_slots("200") == ds41::tp2::kSlabSplitSlots);
+
+    // Nonuniform layer caps at default 267 (~69.5% residency)
+    std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
+    uint32_t min_c = 0u, max_c = 0u;
+    REQ_CHECK(sa::compute_stage_a_layer_caps(267u, caps, min_c, max_c));
+    uint64_t sum = 0ULL;
+    for (uint32_t c : caps) sum += c;
+    REQ_CHECK(sum == 267ULL * 40ULL);
+    REQ_CHECK(min_c >= ds41::tp2_budget::kTp2MinLayerCap);
+    REQ_CHECK(max_c <= ds41::tp2::kNumExperts);
+    // Early high-entropy layers L0..L3 receive higher residency than sharp middle layer L16
+    REQ_CHECK(caps[0] > caps[16]);
+    REQ_CHECK(caps[1] > caps[16]);
+
+    // Bring-up low cap (e.g. DS41_TP2_AVG_CAP=2) works cleanly too
+    std::array<uint32_t, ds41::tp2::kNumLayers> low_caps{};
+    uint32_t low_min = 0u, low_max = 0u;
+    REQ_CHECK(sa::compute_stage_a_layer_caps(2u, low_caps, low_min, low_max));
+    REQ_CHECK(low_min == 2u && low_max == 2u);
+}
+
+static void test_expb_validation_and_mode_b_residency_bootstrap() {
+    namespace sa = ds41::runtime::tp2_stage_a;
+    namespace tp2 = ds41::tp2;
+
+    // 1. Validate strict 9.000 MiB production geometry & reject mismatches
+    {
+        auto idx0 = make_synthetic_expb_index(0u, 2u, tp2::kExpertSlotBytes);
+        std::string err;
+        REQ_CHECK(sa::validate_expb_for_tp2_runtime(idx0, 0, &err));
+        REQ_CHECK(!sa::validate_expb_for_tp2_runtime(idx0, 1, &err)); // rank mismatch
+
+        auto idx_w4 = make_synthetic_expb_index(0u, 4u, tp2::kExpertSlotBytes);
+        REQ_CHECK(!sa::validate_expb_for_tp2_runtime(idx_w4, 0, &err)); // world_size != 2
+
+        auto idx_bad_i = idx0;
+        idx_bad_i.hdr.inter_rank = 576u;
+        REQ_CHECK(!sa::validate_expb_for_tp2_runtime(idx_bad_i, 0, &err));
+
+        auto idx_bad_stride = make_synthetic_expb_index(0u, 2u, 65536ULL);
+        REQ_CHECK(!sa::validate_expb_for_tp2_runtime(idx_bad_stride, 0, &err));
+    }
+
+    // 2. End-to-end Mode B VMM residency initialization on 2 independent ranks (compact 64 KiB slots for fast ASan)
+    constexpr uint64_t kTestSlotBytes = 65536ULL;
+    auto run_rank_bootstrap = [&](uint32_t rank,
+                                  const std::array<uint32_t, tp2::kNumLayers>& caps,
+                                  bool reverse_l0,
+                                  uint64_t& out_digest) {
+        const auto expb_idx = make_synthetic_expb_index(rank, 2u, kTestSlotBytes, reverse_l0);
+
+        std::array<std::array<uint64_t, tp2::kSlabsPerLayer>, tp2::kNumLayers> slab_bytes{};
+        uint32_t active_slabs = 0u;
+        REQ_CHECK(tp2::plan_mode_b_layer_slab_sizes(caps, kTestSlotBytes, slab_bytes, &active_slabs));
+        REQ_CHECK(active_slabs == tp2::kNumLayers);
+
+        std::array<std::array<tp2::Tp2HostNumaSlab, tp2::kSlabsPerLayer>, tp2::kNumLayers> res_slabs{};
+        for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+            for (uint32_t k = 0u; k < tp2::kSlabsPerLayer; ++k) {
+                if (slab_bytes[l][k] > 0ULL) {
+                    REQ_CHECK(res_slabs[l][k].alloc(static_cast<size_t>(slab_bytes[l][k]), false, true));
+                }
+            }
+        }
+        tp2::Tp2HostNumaSlab staging_slab{};
+        tp2::Tp2HostNumaSlab pad_slab{};
+        REQ_CHECK(staging_slab.alloc(static_cast<size_t>(4u * kTestSlotBytes), false, true));
+        REQ_CHECK(pad_slab.alloc(tp2::kPageBytes, true, true));
+
+        std::vector<tp2::RegisteredBufDesc> bufs;
+        REQ_CHECK(sa::build_mode_b_registered_buffers(res_slabs, staging_slab, pad_slab, bufs));
+        REQ_CHECK(bufs.size() == static_cast<size_t>(sa::kModeBPadBufIdx) + 1u);
+        REQ_CHECK(bufs.size() == 162u);
+
+        // Deterministic synthetic NVMe backing: stamps (layer, disk_slot) signature into each 64 KiB slot
+        auto sim_read = [&](uint64_t file_offset, void* dst, uint32_t len) -> bool {
+            if (file_offset < expb_idx.hdr.data_offset) return false;
+            const uint64_t rel = file_offset - expb_idx.hdr.data_offset;
+            const uint64_t gidx = rel / kTestSlotBytes;
+            const uint32_t l = static_cast<uint32_t>(gidx / tp2::kNumExperts);
+            const uint32_t s = static_cast<uint32_t>(gidx % tp2::kNumExperts);
+            const uint8_t tag = static_cast<uint8_t>(((l * 31u) ^ (s * 17u) ^ 0x5Au) & 0xFFu);
+            std::memset(dst, tag, len);
+            return true;
+        };
+
+        tp2::Tp2NvmeUringEngine uring{};
+        tp2::Tp2NvmeEngineConfig ucfg{};
+        ucfg.enable_apst_keepalive = false;
+        REQ_CHECK(uring.init(ucfg,
+                             std::make_unique<tp2::SimUringBackend>(sim_read),
+                             bufs,
+                             sa::kModeBPadBufIdx,
+                             pad_slab.data()));
+
+        tp2::Tp2PoolBacking backing{};
+        backing.mode                   = tp2::PoolBackingMode::DirectHostNumaVmm;
+        backing.slot_bytes             = kTestSlotBytes;
+        backing.file_data_offset       = expb_idx.hdr.data_offset;
+        backing.demand_staging_base    = staging_slab.bytes_ptr();
+        backing.demand_staging_slots   = 4u;
+        backing.demand_staging_buf_idx = sa::kModeBStagingBufIdx;
+        backing.resident_is_device_mem = false;
+        for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+            for (uint32_t k = 0u; k < tp2::kSlabsPerLayer; ++k) {
+                backing.direct_vmm_slabs[l][k] = res_slabs[l][k] ? res_slabs[l][k].bytes_ptr() : nullptr;
+            }
+        }
+
+        auto split_table = std::make_unique<tp2::Tp2SplitSlotTable>();
+        tp2::Tp2ExpertCacheDir cache_dir{};
+        std::string err;
+        REQ_CHECK(sa::preload_mode_b_residency_from_expb(
+            expb_idx, caps, 4096u, uring, backing, *split_table, cache_dir, out_digest, &err));
+        REQ_CHECK(out_digest != 0ULL);
+        REQ_CHECK(cache_dir.min_layer_cap() == caps[0]);
+
+        // Verify hot_slot_ptrs population and exact NVMe payload bytes for every layer!
+        for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+            uint32_t hot_cnt = 0u;
+            for (uint16_t e = 0u; e < tp2::kNumExperts; ++e) {
+                const uint8_t* hp = split_table->load_hot_ptr_acquire(l, e);
+                const uint8_t* cp = split_table->load_cold_staging_ptr_acquire(l, e);
+                REQ_CHECK(cp == nullptr);
+                const uint16_t ds = expb_idx.disk_slot_of[l][e];
+                if (ds < caps[l]) {
+                    REQ_CHECK(hp != nullptr);
+                    REQ_CHECK(hp == backing.resident_slot_ptr(l, ds));
+                    const uint8_t expected_tag = static_cast<uint8_t>(((l * 31u) ^ (ds * 17u) ^ 0x5Au) & 0xFFu);
+                    REQ_CHECK(hp[0] == expected_tag && hp[kTestSlotBytes - 1u] == expected_tag);
+                    ++hot_cnt;
+                } else {
+                    REQ_CHECK(hp == nullptr);
+                }
+            }
+            REQ_CHECK(hot_cnt == caps[l]);
+        }
+
+        uring.shutdown();
+    };
+
+    std::array<uint32_t, tp2::kNumLayers> caps_a{};
+    caps_a.fill(3u);
+
+    uint64_t digest_r0 = 0ULL;
+    uint64_t digest_r1 = 0ULL;
+    run_rank_bootstrap(0u, caps_a, false, digest_r0);
+    run_rank_bootstrap(1u, caps_a, false, digest_r1);
+    REQ_CHECK(digest_r0 == digest_r1);
+
+    // Verify StartupAgreement passes with identical Mode B residency digests
+    ds41::StartupAgreement sa_pair[2] = {make_base_agreement(2u), make_base_agreement(2u)};
+    ds41::apply_tp2_residency_startup_agreement(sa_pair[0], digest_r0);
+    ds41::apply_tp2_residency_startup_agreement(sa_pair[1], digest_r1);
+    std::string agree_err;
+    REQ_CHECK(ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+
+    // Mutate order on Rank 1 -> residency digest MUST diverge and fail cluster agreement!
+    uint64_t digest_r1_rev = 0ULL;
+    run_rank_bootstrap(1u, caps_a, true, digest_r1_rev);
+    REQ_CHECK(digest_r1_rev != digest_r0);
+    sa_pair[1] = make_base_agreement(2u);
+    ds41::apply_tp2_residency_startup_agreement(sa_pair[1], digest_r1_rev);
+    REQ_CHECK(!ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+}
+
+static void test_ewma_fault_propagation_and_arbiter() {
+    namespace sa = ds41::runtime::tp2_stage_a;
+    namespace tp2 = ds41::tp2;
+
+    // 1. EWMA cold miss rate tracker
+    sa::Tp2EwmaTracker ewma{};
+    REQ_CHECK(ewma.rate() == 0.0f);
+    ewma.update(1ULL, 10ULL, 2ULL); // 0.20 (initializes directly)
+    REQ_CHECK(std::fabs(ewma.rate() - 0.20f) < 1e-6f);
+    ewma.update(2ULL, 20ULL, 2ULL); // delta 0/10 = 0.0 -> 0.8*0.20 + 0.2*0.0 = 0.16
+    REQ_CHECK(std::fabs(ewma.rate() - 0.16f) < 1e-6f);
+    ewma.update(3ULL, 20ULL, 2ULL); // zero lookups -> unchanged
+    REQ_CHECK(std::fabs(ewma.rate() - 0.16f) < 1e-6f);
+    ewma.update(4ULL, 30ULL, 7ULL); // delta 5/10 = 0.5 -> 0.8*0.16 + 0.2*0.5 = 0.228
+    REQ_CHECK(std::fabs(ewma.rate() - 0.228f) < 1e-6f);
+
+    // 2. check_tp2_faulted covers proxy, decode uring, prefill uring, AND pinned doorbell
+    tp2::Tp2DoorbellAbi db{};
+    REQ_CHECK(!sa::check_tp2_faulted(false, false, false, &db));
+    REQ_CHECK(sa::check_tp2_faulted(true, false, false, &db));
+    REQ_CHECK(sa::check_tp2_faulted(false, true, false, &db));
+    REQ_CHECK(sa::check_tp2_faulted(false, false, true, &db));
+    db.store_fault_release(tp2::kTp2FaultTimeout);
+    REQ_CHECK(sa::check_tp2_faulted(false, false, false, &db));
+
+    // 3. NvmeArbiter decode-active write-pause gate for KV NVMe L2 co-tenancy
+    tp2::NvmeArbiter arb{};
+    REQ_CHECK(arb.kv_l2_writes_allowed());
+    arb.enter_active_decode();
+    REQ_CHECK(!arb.kv_l2_writes_allowed());
+    arb.exit_active_decode();
+    REQ_CHECK(arb.kv_l2_writes_allowed());
+}
+
+} // namespace
+
+int main() {
+    test_startup_agreement_w2_and_w3_w4_bit_identity();
+    test_stage_a_gates_and_env_resolution();
+    test_expb_validation_and_mode_b_residency_bootstrap();
+    test_ewma_fault_propagation_and_arbiter();
+    std::printf("[ALL PASS] test_tp2_stage_a_runtime_host (%d checks)\n", g_checks);
+    return 0;
+}

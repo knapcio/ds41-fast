@@ -19,6 +19,10 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
+    if (tp2_offload_active_ && tp2_is_faulted()) {
+        if (err_out) *err_out = "TP=2 NVMe offload runtime faulted (fail-closed)";
+        return false;
+    }
     if (mhc_recovery_fatal_) {
         if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
         return false;
@@ -499,6 +503,10 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
+    if (tp2_offload_active_ && tp2_is_faulted()) {
+        if (err_out) *err_out = "TP=2 NVMe offload runtime faulted (fail-closed)";
+        return false;
+    }
     if (mhc_recovery_fatal_) {
         if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
         return false;
@@ -737,7 +745,11 @@ bool Ds41Tp4Runtime::forward_tokens(
     } forward_prefill_scope_guard{this, gin.is_prefill};
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, gin.is_prefill);
     gin.M                     = M;
-    gin.cuda_graph_enabled    = cuda_graph_enabled_;
+    gin.cuda_graph_enabled    = tp2_stage_a::effective_cuda_graph_enabled(
+        cuda_graph_enabled_, tp2_offload_active_, std::getenv("DS41_TP2_CUDA_GRAPH"));
+    if (tp2_offload_active_ && !gin.is_prefill) {
+        ++tp2_step_id_;
+    }
     gin.world_size            = weights_->world_size();
     gin.ring_direct_active    = comm_.is_graph_capturable;
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;
@@ -1987,6 +1999,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         bool local_pp_ok = false;
         uint64_t pp_wire = 0ULL;
         const bool pp_entry_ok =
+            !tp2_offload_active_ &&
             single_slot_contig && split_prefill_ok() &&
             (comm_stream_ != nullptr) && env_sp_wo_a2a() &&
             static_cast<bool>(comm_.alltoall_bytes) &&
@@ -4163,6 +4176,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
+    if (tp2_offload_active_ && tp2_is_faulted()) {
+        if (err_out) *err_out = "TP=2 NVMe offload runtime faulted (fail-closed)";
+        return false;
+    }
     if (mhc_recovery_fatal_) {
         if (err_out) *err_out = "Fatal mHC side-stream/wave recovery state: runtime must be re-initialized";
         return false;
@@ -4303,6 +4320,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         }
     };
     reject_if(!paired_32k_enabled_, "flag_off");
+    reject_if(tp2_offload_active_, "tp2_offload_active");
     reject_if(!p32k_scratch_ready_, "scratch_not_ready");
     reject_if(!p32k_w2_smem_ready_, "w2_smem_not_ready");
     reject_if(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");

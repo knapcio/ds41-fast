@@ -83,7 +83,7 @@ bool Ds41Tp4Runtime::ensure_paired_32k_scratch(uint64_t agreed_min_free_mib, std
 
 bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* fatal_out) {
     if (fatal_out) *fatal_out = false;
-    if (!initialized_ || !weights_ || !paired_32k_enabled_) return false;
+    if (!initialized_ || !weights_ || !paired_32k_enabled_ || tp2_offload_active_) return false;
     if (!split_prefill_ok()) {
         if (err_out && sp_world_ok()) {
             *err_out = "paired_32k on three ranks needs CQSP-64 on every encoder layer and 768-column MoE tile kernels";
@@ -298,6 +298,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
     const ds41::paired_32k::Paired32kChunkTransportPlan& c0_transport_plan,
     const ds41::paired_32k::Paired32kChunkTransportPlan& c1_transport_plan
 ) {
+    if (tp2_offload_active_) {
+        if (err_out) *err_out = "forward_prefill_pingpong_paired_32k_range is disabled under TP=2 NVMe offload";
+        return false;
+    }
     const int W = weights_->world_size();
     const int R = weights_->rank();
     const int H = kHiddenSize;

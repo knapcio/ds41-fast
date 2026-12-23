@@ -52,6 +52,8 @@ void Ds41ModelWeights::release() {
     dspark_ = Ds41DsparkWeights{};
     num_bound_layers_ = 0;
     head_vocab_offset_ = 0;
+    tp2_offload_active_ = false;
+    tp2_experts_bin_path_.clear();
 }
 
 bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string* err_out,
@@ -1016,8 +1018,10 @@ bool Ds41ModelWeights::bind_from_pack(
     int rank,
     int world_size,
     bool require_all_40,
-    std::string* err_out
+    std::string* err_out,
+    const std::string& experts_bin_path
 ) {
+    const std::string preset_expb = tp2_experts_bin_path_;
     release();
     if (!ds41::tp::valid_rank(rank, world_size)) {
         if (err_out) *err_out = "Invalid TP rank/world_size configuration";
@@ -1025,6 +1029,32 @@ bool Ds41ModelWeights::bind_from_pack(
     }
     rank_ = rank;
     world_size_ = world_size;
+
+    // WORLD=2 external NVMe expert offload (`rank{r}.experts.bin`):
+    // Resolved via explicit argument, prior `set_tp2_experts_bin_path()`, or `DS41_TP2_EXPERTS_BIN`.
+    // Missing in-pack routed experts (`layers.{L}.ffn.experts.*`) are permitted ONLY on W=2 when
+    // external `experts.bin` is active; W=3 and W=4 remain strictly fail-closed.
+    if (world_size_ == 2) {
+        const char* env_expb = std::getenv("DS41_TP2_EXPERTS_BIN");
+        std::string resolved_expb = !experts_bin_path.empty()
+            ? experts_bin_path
+            : (!preset_expb.empty() ? preset_expb : ((env_expb && env_expb[0] != '\0') ? std::string(env_expb) : std::string{}));
+        const bool pack_has_routed = (loader.find("layers.0.ffn.experts.0.w1.weight") != nullptr);
+        if (!resolved_expb.empty()) {
+            if (::access(resolved_expb.c_str(), R_OK) != 0) {
+                if (err_out) *err_out = "WORLD=2 experts.bin is not readable: " + resolved_expb;
+                return false;
+            }
+            tp2_offload_active_   = true;
+            tp2_experts_bin_path_ = resolved_expb;
+        } else if (!pack_has_routed) {
+            if (err_out) {
+                *err_out = "WORLD=2 split pack has no routed experts in .ds41 and no experts.bin path "
+                           "(pass experts_bin_path or set DS41_TP2_EXPERTS_BIN)";
+            }
+            return false;
+        }
+    }
 
     // When PackVmmLoader allocated its slab directly via cudaMalloc (`slab_is_device() == true`),
     // pointers are ALREADY native GPU device pointers (250 GB/s DRAM / 1536 GB/s L2-hot)!
@@ -1180,7 +1210,13 @@ bool Ds41ModelWeights::bind_from_pack(
                 (void)cudaGetLastError(); // Recoverable OOM: fail closed to full BF16 router
             }
         }
-        if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
+        if (tp2_stage_a::allow_missing_pack_routed_experts(world_size_, tp2_offload_active_)) {
+            lw.experts = Mxfp4ExpertTable{};
+            lw.experts.num_experts = kNumRoutedExperts;
+            lw.experts.inter_per_rank = 1152;
+        } else {
+            if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
+        }
         if (num_bound_layers_ == 0) first_shared_w1_rows = lw.shared_w1.rows;
         const char* why = ds41::tp::check_layer_shards(layer_shard_dims(lw), rank_, world_size_);
         if (!why) why = ds41::tp::check_same_shared_layout(first_shared_w1_rows, lw.shared_w1.rows, world_size_);

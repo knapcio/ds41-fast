@@ -198,6 +198,328 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
     return true;
 }
 
+bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
+    int layer_id,
+    int M,
+    int H,
+    int I_rank,
+    const uint8_t* d_act_fp8,
+    const uint8_t* d_act_scale,
+    const int32_t* d_routed_eids,
+    const float* d_routed_rw,
+    const int32_t* d_num_active,
+    bool run_shared,
+    bool sp_active,
+    bool force_prefill_kernels,
+    const std::function<bool()>& finish_shared,
+    float* d_moe_out,
+    std::string* err_out
+) {
+    if (layer_id < 0 || layer_id >= kNumLayers || I_rank != ds41::tp2_split_moe::kTp2InterRank) {
+        if (err_out) *err_out = "TP=2 offload MoE invalid layer_id or expert width";
+        return false;
+    }
+    if (tp2_is_faulted()) {
+        if (err_out) *err_out = "TP=2 NVMe offload is faulted (fail-closed) at layer " + std::to_string(layer_id);
+        return false;
+    }
+    if (!tp2_slot_table_dev_ || !tp2_doorbell_dev_ || !tp2_doorbell_host_ || !d_tp2_partials_) {
+        if (err_out) *err_out = "TP=2 offload device tables not initialized";
+        return false;
+    }
+
+    auto* const slot_tbl_bytes = reinterpret_cast<uint8_t*>(tp2_slot_table_dev_);
+    const size_t layer_ptr_off = static_cast<size_t>(layer_id) * ds41::tp2::kTp2DoorbellNumExperts * sizeof(const uint8_t*);
+    const size_t layer_i32_off = static_cast<size_t>(layer_id) * ds41::tp2::kTp2DoorbellNumExperts * sizeof(int32_t);
+    const uint8_t* const* const d_hot_ptrs = reinterpret_cast<const uint8_t* const*>(
+        slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, hot_slot_ptrs) + layer_ptr_off);
+    const uint8_t** const d_cold_ptrs_mut = reinterpret_cast<const uint8_t**>(
+        slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, cold_staging_ptrs) + layer_ptr_off);
+    int32_t* const d_cold_slots_mut = reinterpret_cast<int32_t*>(
+        slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, cold_staging_slots) + layer_i32_off);
+
+    const bool use_decode_split =
+        !sp_active && !force_prefill_kernels &&
+        (M > 0 && M <= tp2_partials_max_m_) &&
+        tp2_cache_dir_.batch_fits_residency(static_cast<uint32_t>(M));
+
+    if (use_decode_split) {
+        // Mode B Decode / Verify Split-MoE Pipeline (0-ULP guaranteed):
+        //   Step 0: Partition active experts into hot/cold & ring Tp2DoorbellAbi (fire-and-forget on all-hot LRU).
+        //   Phase A: GPU computes hot resident experts while CPU Tp2NvmeProxy fetches cold misses via io_uring.
+        //   Wait:   rt_tp2_wait_cold_kernel spins on done_seq with watchdog fail-closed poisoning.
+        //   Phase B: GPU computes cold experts directly from Mode B HOST_NUMA VMM pointers (zero staging copy).
+        //   Phase C: ONE canonical ascending-slot FP32 combine (+ shared expert), zeroing output on fault.
+        //   Cleanup: Clear transient cold_staging_ptrs & advance promo_done_seq.
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_split_hot_cold_csr(
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_slot_, d_num_active,
+                d_hot_ptrs, d_cold_ptrs_mut,
+                d_tp2_hot_ei_map_, d_tp2_cold_ei_map_, d_tp2_cold_eids_,
+                d_tp2_num_hot_, d_tp2_num_cold_, d_tp2_num_misses_, d_tp2_wait_req_,
+                d_tp2_tok_cold_mask_, d_tp2_work_ctrs_,
+                tp2_doorbell_dev_, d_tp2_req_seq_,
+                M, static_cast<uint32_t>(layer_id),
+                ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u, tp2_step_id_,
+                /*always_notify_lru=*/true, stream_, d_tp2_fault_,
+                ds41::tp2::kTp2DoorbellFlagNone),
+                "tp2 split_hot_cold_csr", err_out)) {
+            return false;
+        }
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
+                d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
+                d_hot_ptrs, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                d_tp2_work_ctrs_, M, H, sm_count_, stream_),
+                "tp2 decode_phase_a_hot_slots", err_out)) {
+            return false;
+        }
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
+                tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
+                d_tp2_num_cold_, d_tp2_fault_, stream_, 200000000u, nullptr),
+                "tp2 wait_cold", err_out)) {
+            return false;
+        }
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_b_cold(
+                d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
+                d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                d_tp2_work_ctrs_, M, H, sm_count_, stream_),
+                "tp2 decode_phase_b_cold", err_out)) {
+            return false;
+        }
+        if (!finish_shared()) return false;
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
+                run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
+                M, H, stream_, /*discard_partials_l2=*/true, d_tp2_fault_),
+                "tp2 canonical_combine_f32", err_out)) {
+            return false;
+        }
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_promote_staging_to_resident(
+                tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_, d_tp2_fault_,
+                /*hot_slot_ptrs=*/nullptr, d_cold_ptrs_mut, d_tp2_promo_barrier_,
+                static_cast<uint32_t>(layer_id), stream_,
+                ds41::tp2_split_moe::kTp2SlotStrideBytes, /*grid_ctas=*/1,
+                /*hot_slot_ids=*/nullptr, d_cold_slots_mut),
+                "tp2 release_cold_staging", err_out)) {
+            return false;
+        }
+        return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed decode", err_out);
+    }
+
+    // Prefill / Wide-Batch Double-Buffered Cold-Bank Path (NEVER mutates decode LRU cache!):
+    // Quiesce any trailing fire-and-forget decode LRU doorbell before inspecting tp2_cache_dir_.
+    {
+        const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
+        const uint64_t t0_ns = ds41::tp2::steady_now_ns();
+        while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
+            if (tp2_is_faulted()) {
+                if (err_out) *err_out = "TP=2 NVMe proxy faulted before prefill cold sweep";
+                return false;
+            }
+            if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+                if (err_out) *err_out = "TP=2 NVMe proxy quiesce timeout before prefill cold sweep";
+                return false;
+            }
+            ds41::tp2::cpu_relax();
+        }
+    }
+
+    // Complete shared expert once for the full [0..M) batch before canonical combine consumes d_shared_out_.
+    if (!finish_shared()) return false;
+
+    const int win_cap = std::max(1, tp2_partials_max_m_);
+    for (int m0 = 0; m0 < M; m0 += win_cap) {
+        const int sub_m = std::min(win_cap, M - m0);
+        const int32_t* cur_num_active = d_num_active;
+
+        if (M > win_cap) {
+            // Rebuild CSR for token window [m0, m0 + sub_m) so every window executes the exact
+            // same 0-ULP disjoint-partials + canonical combine kernels within bounded RAM.
+            const int32_t* win_eids = d_routed_eids + static_cast<size_t>(m0) * kTopK;
+            const float*   win_rw   = d_routed_rw   + static_cast<size_t>(m0) * kTopK;
+            cur_num_active = d_num_active_;
+            if (sub_m >= 128) {
+                int32_t* d_csr_blk = reinterpret_cast<int32_t*>(d_moe_out_band_);
+                const int n_pairs = sub_m * kTopK;
+                rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
+                    win_eids, n_pairs, d_csr_blk);
+                rt_moe_pack_csr_scan_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_csr_blk, d_active_exp_, d_expert_offs_, d_num_active_,
+                    0, nullptr, nullptr, nullptr);
+                rt_moe_pack_csr_scatter_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
+                    win_eids, win_rw, n_pairs, d_csr_blk,
+                    d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_);
+            } else {
+                const int csr_blk_threads = (sub_m * kTopK <= 768) ? kNumRoutedExperts : 256;
+                rt_moe_pack_csr_kernel<<<1, csr_blk_threads, 0, stream_>>>(
+                    win_eids, win_rw, sub_m,
+                    d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+                    d_tok_to_pairs_, d_pair_slot_, d_num_active_,
+                    0, nullptr, nullptr, nullptr, d_moe_work_ctr_);
+            }
+            if (!check_cuda(cudaGetLastError(), "tp2 prefill window csr", err_out)) return false;
+        }
+
+        if (!check_cuda(cudaMemcpyAsync(h_tp2_pf_num_active_, cur_num_active, sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream_), "tp2 pf copy num_active", err_out) ||
+            !check_cuda(cudaMemcpyAsync(h_tp2_pf_active_exp_, d_active_exp_,
+                                        static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream_), "tp2 pf copy active_exp", err_out) ||
+            !check_cuda(cudaStreamSynchronize(stream_), "tp2 pf sync active_exp", err_out)) {
+            return false;
+        }
+
+        const int n_act = std::clamp(*h_tp2_pf_num_active_, 0, kNumRoutedExperts);
+        std::array<int32_t, kNumRoutedExperts> eid_to_ei{};
+        eid_to_ei.fill(-1);
+        std::vector<uint16_t> active_u16;
+        active_u16.reserve(static_cast<size_t>(n_act));
+        for (int ei = 0; ei < n_act; ++ei) {
+            const int e = h_tp2_pf_active_exp_[ei];
+            if (e >= 0 && e < kNumRoutedExperts) {
+                eid_to_ei[static_cast<size_t>(e)] = ei;
+                active_u16.push_back(static_cast<uint16_t>(e));
+            }
+        }
+
+        ds41::tp2::PrefillSweepPlan plan{};
+        if (!tp2_prefill_ctrl_.plan_layer_sweep(
+                static_cast<uint32_t>(layer_id), active_u16.data(), active_u16.size(), plan)) {
+            if (err_out) *err_out = "PrefillColdBankController::plan_layer_sweep failed";
+            return false;
+        }
+
+        std::array<ds41::tp2::PrefillBankHandle, 2> bank_h{};
+        struct BankDrainGuard {
+            ds41::tp2::PrefillColdBankController* ctrl;
+            std::array<ds41::tp2::PrefillBankHandle, 2>* handles;
+            ~BankDrainGuard() {
+                if (!ctrl || !handles) return;
+                for (auto& h : *handles) {
+                    if (h.in_flight) (void)ctrl->finish_chunk_async(h);
+                }
+            }
+        } drain_guard{&tp2_prefill_ctrl_, &bank_h};
+
+        // Kick off chunk 0 async NVMe read into bank 0 BEFORE hot-expert GPU compute (full overlap!).
+        if (plan.num_chunks > 0u) {
+            if (!tp2_prefill_ctrl_.start_chunk_async(plan, 0u, 0u, bank_h[0])) {
+                if (err_out) *err_out = "PrefillColdBankController::start_chunk_async(0) failed";
+                return false;
+            }
+        }
+
+        const uint8_t* const win_act_fp8 = d_act_fp8   + static_cast<size_t>(m0) * H;
+        const uint8_t* const win_act_sc  = d_act_scale + static_cast<size_t>(m0) * (H / 32);
+
+        // Compute ALL hot resident experts on GPU while NVMe streams chunk 0 into bank 0!
+        int32_t n_hot = 0;
+        int32_t* const h_hot_map = h_tp2_pf_ei_map_ + 2 * kNumRoutedExperts;
+        for (uint16_t e : plan.hot_eids) {
+            if (e < kNumRoutedExperts && eid_to_ei[e] >= 0) {
+                h_hot_map[n_hot++] = eid_to_ei[e];
+            }
+        }
+        if (n_hot > 0) {
+            h_tp2_pf_num_sub_[2] = n_hot;
+            if (!check_cuda(cudaMemsetAsync(d_tp2_work_ctrs_, 0, 4u * sizeof(uint32_t), stream_),
+                            "tp2 pf hot work_ctrs", err_out) ||
+                !check_cuda(cudaMemcpyAsync(d_tp2_hot_ei_map_, h_hot_map,
+                                            static_cast<size_t>(n_hot) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream_), "tp2 pf hot ei_map", err_out) ||
+                !check_cuda(cudaMemcpyAsync(d_tp2_num_hot_, &h_tp2_pf_num_sub_[2], sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream_), "tp2 pf hot num", err_out) ||
+                !check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
+                    win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                    d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
+                    d_hot_ptrs, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                    d_tp2_work_ctrs_, sub_m, H, sm_count_, stream_),
+                    "tp2 pf hot compute", err_out)) {
+                return false;
+            }
+        }
+
+        // Double-buffered cold-bank sweep (bank 0 <-> bank 1)
+        for (uint32_t chunk = 0u; chunk < plan.num_chunks; ++chunk) {
+            const uint32_t cur_bank  = chunk & 1u;
+            const uint32_t next_bank = (chunk + 1u) & 1u;
+
+            if (!tp2_prefill_ctrl_.finish_chunk_async(bank_h[cur_bank])) {
+                if (err_out) *err_out = "PrefillColdBankController::finish_chunk_async failed";
+                return false;
+            }
+            if (chunk + 1u < plan.num_chunks) {
+                if (chunk >= 1u) {
+                    if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[next_bank]),
+                                    "tp2 pf wait next_bank ev", err_out)) {
+                        return false;
+                    }
+                }
+                if (!tp2_prefill_ctrl_.start_chunk_async(plan, chunk + 1u, next_bank, bank_h[next_bank])) {
+                    if (err_out) *err_out = "PrefillColdBankController::start_chunk_async(next) failed";
+                    return false;
+                }
+            }
+
+            int32_t* const h_b_map = h_tp2_pf_ei_map_ + static_cast<size_t>(cur_bank) * kNumRoutedExperts;
+            const uint8_t** const h_b_ptrs = h_tp2_pf_slot_ptrs_ + static_cast<size_t>(cur_bank) * kNumRoutedExperts;
+            std::memset(h_b_ptrs, 0, static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*));
+            int32_t n_sub = 0;
+            for (uint16_t e : bank_h[cur_bank].eids) {
+                if (e < kNumRoutedExperts && eid_to_ei[e] >= 0) {
+                    const uint8_t* ptr = tp2_prefill_ctrl_.bank_expert_ptr(cur_bank, e);
+                    if (!ptr) {
+                        if (err_out) *err_out = "PrefillColdBankController returned null bank expert ptr";
+                        return false;
+                    }
+                    h_b_ptrs[e] = ptr;
+                    h_b_map[n_sub++] = eid_to_ei[e];
+                }
+            }
+            if (n_sub > 0) {
+                h_tp2_pf_num_sub_[cur_bank] = n_sub;
+                int32_t* const d_b_map = d_tp2_pf_ei_map_ + static_cast<size_t>(cur_bank) * kNumRoutedExperts;
+                int32_t* const d_b_num = d_tp2_pf_num_sub_ + cur_bank;
+                const uint8_t** const d_b_ptrs = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(cur_bank) * kNumRoutedExperts;
+                uint32_t* const d_b_ctrs = d_tp2_work_ctrs_ + 4u * (1u + cur_bank);
+                if (!check_cuda(cudaMemsetAsync(d_b_ctrs, 0, 4u * sizeof(uint32_t), stream_),
+                                "tp2 pf cold work_ctrs", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_b_map, h_b_map, static_cast<size_t>(n_sub) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream_), "tp2 pf cold ei_map", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_b_num, &h_tp2_pf_num_sub_[cur_bank], sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream_), "tp2 pf cold num", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_b_ptrs, h_b_ptrs,
+                                                static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*),
+                                                cudaMemcpyHostToDevice, stream_), "tp2 pf cold slot_ptrs", err_out) ||
+                    !check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
+                        win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                        d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
+                        d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                        d_b_ctrs, sub_m, H, sm_count_, stream_),
+                        "tp2 pf cold compute", err_out)) {
+                    return false;
+                }
+            }
+            if (!check_cuda(cudaEventRecord(tp2_pf_bank_ev_[cur_bank], stream_),
+                            "tp2 pf record bank_ev", err_out)) {
+                return false;
+            }
+        }
+
+        // Canonical ascending-slot FP32 combine for window [m0, m0 + sub_m)
+        const float* const win_sh_ptr = run_shared ? (d_shared_out_ + static_cast<size_t>(m0) * H) : nullptr;
+        float* const win_out_ptr      = d_moe_out + static_cast<size_t>(m0) * H;
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
+                win_sh_ptr, d_tp2_partials_, win_out_ptr,
+                sub_m, H, stream_, /*discard_partials_l2=*/true, d_tp2_fault_),
+                "tp2 pf canonical_combine_f32", err_out)) {
+            return false;
+        }
+    }
+
+    return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed prefill", err_out);
+}
+
 bool Ds41Tp4Runtime::run_moe_sublayer(
     int layer_id,
     int M,
@@ -1180,6 +1502,25 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
         }
     };
+
+    if (tp2_offload_active_) {
+        if (!run_tp2_offload_moe_routed(
+                layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
+                routed_eids, routed_rw, num_active,
+                run_shared, sp_active, force_prefill_kernels,
+                finish_shared, d_moe_out, err_out)) {
+            return false;
+        }
+        if (sp_active) {
+            return finish_sp_moe_rs();
+        }
+        arm_next_layer_wait_l2pf();
+        if (skip_allreduce) return true;
+        ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
+            &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out,
+                                 /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
+    }
 
     if (use_a4_c4_prefill) {
         // Pass 6D: L2-Hot Per-Band Shared W2!

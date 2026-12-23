@@ -907,7 +907,8 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_ring_host \
 	$(BUILD)/test_tp2_kernels_host \
 	$(BUILD)/test_tp2_nvme_cache_host \
-	$(BUILD)/test_tp2_budget_and_plan_host
+	$(BUILD)/test_tp2_budget_and_plan_host \
+	$(BUILD)/test_tp2_stage_a_runtime_host
 
 $(BUILD)/test_tp2_layout_host: tests/test_tp2_layout_host.cpp include/ds41_inline_w2_scales.hpp include/ds41_prefill_paired_32k.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
@@ -923,6 +924,9 @@ $(BUILD)/test_tp2_nvme_cache_host: tests/test_tp2_nvme_cache_host.cpp $(BUILD)/h
 
 $(BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
+
+$(BUILD)/test_tp2_stage_a_runtime_host: tests/test_tp2_stage_a_runtime_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp4_runtime.hpp include/ds41_startup_agree.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
 .PHONY: test-tp2
 test-tp2: $(TP2_HOST_BINS)
@@ -953,6 +957,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_tp2_kernels_host
 	./$(BUILD)/test_tp2_nvme_cache_host
 	./$(BUILD)/test_tp2_budget_and_plan_host
+	./$(BUILD)/test_tp2_stage_a_runtime_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_tp3_moe_2wave_host
 	./$(BUILD)/test_tp3_vision_roce_host
@@ -1431,12 +1436,16 @@ $(ASAN_BUILD)/test_tp2_nvme_cache_host: tests/test_tp2_nvme_cache_host.cpp $(ASA
 $(ASAN_BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(ASAN_BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/pack_vmm_loader.o -o $@
 
+$(ASAN_BUILD)/test_tp2_stage_a_runtime_host: tests/test_tp2_stage_a_runtime_host.cpp $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_tp4_runtime.hpp include/ds41_startup_agree.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/tp2_expert_offload.o -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp2_layout_host \
 	$(ASAN_BUILD)/test_tp2_ring_host \
 	$(ASAN_BUILD)/test_tp2_kernels_host \
 	$(ASAN_BUILD)/test_tp2_nvme_cache_host \
 	$(ASAN_BUILD)/test_tp2_budget_and_plan_host \
+	$(ASAN_BUILD)/test_tp2_stage_a_runtime_host \
 	$(ASAN_BUILD)/test_ring3_host \
 	$(ASAN_BUILD)/test_tp3_moe_2wave_host \
 	$(ASAN_BUILD)/test_tp3_vision_roce_host \
