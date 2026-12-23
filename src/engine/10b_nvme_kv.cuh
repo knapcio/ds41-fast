@@ -629,6 +629,7 @@ inline bool nvme_kv_apply_restore_locked(
     const nvk::RecordMeta& m = r.m;
     if (m.len != c.len || m.ckpt_len != c.ckpt_len || m.token_digest != c.token_digest ||
         m.relaxed_end != c.relaxed_end || m.strict_end != c.strict_end ||
+        m.strict_chunk != c.strict_chunk || m.strict_frozen != c.strict_frozen ||
         m.namespace_id != nvme_kv_cmd_namespace(engine, c)) {
         return fail("record does not match rank 0");
     }
@@ -826,7 +827,8 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     const auto th = prefix_dispatch_thresholds(engine, req_glp_active);
     const int32_t level = engine->batch_invariant_exact ? engine->prefix_resume_level : 0;
     const auto chain = nvk::token_chain(prompt, prompt_len);
-    const auto best = t.index.best(prompt, P, chain, req_ns_id, level, engine->max_prefill_chunk, th);
+    const auto best = t.index.best(
+        prompt, P, chain, req_ns_id, level, engine->max_prefill_chunk, th, engine->prefix_micro_cont_enabled);
     if (best.uid == 0u || best.rows + t.cfg.min_save > P) return true;
 
     int32_t mem_rows = P, mem_slot = -1;
@@ -838,7 +840,8 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
         for (const auto& e : ps->checkpoints) if (e.seq_len <= cand.lcp && n < ck.size()) ck[n++] = {e.ckpt_id, e.seq_len};
         const int32_t rows = nvk::rows_left(level, P, cand.lcp,
             std::min<int32_t>(cand.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(cand.slot_id)),
-            ck.data(), n, engine->max_prefill_chunk, engine->slot_resume_prov[static_cast<size_t>(cand.slot_id)], th);
+            ck.data(), n, engine->max_prefill_chunk, engine->slot_resume_prov[static_cast<size_t>(cand.slot_id)], th,
+            engine->prefix_micro_cont_enabled);
         if (rows < mem_rows) { mem_rows = rows; mem_slot = cand.slot_id; }
     }
     if (best.rows + t.cfg.min_save > mem_rows) return true;

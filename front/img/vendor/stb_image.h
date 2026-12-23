@@ -2039,6 +2039,8 @@ static int stbi__build_huffman(stbi__huffman *h, int *count)
    for (i=0; i < k; ++i) {
       int s = h->size[i];
       if (s <= FAST_BITS) {
+         // 255 is reserved as the fast-table sentinel; reject a 256-code <=FAST_BITS table cleanly.
+         if (i >= 255) return stbi__err("bad huffman table","Corrupt JPEG");
          int c = h->code[i] << (FAST_BITS-s);
          int m = 1 << (FAST_BITS-s);
          for (j=0; j < m; ++j) {
@@ -2145,7 +2147,8 @@ stbi_inline static int stbi__jpeg_huff_decode(stbi__jpeg *j, stbi__huffman *h)
    c = ((j->code_buffer >> (32 - k)) & stbi__bmask[k]) + h->delta[k];
    if(c < 0 || c >= 256) // symbol id out of bounds!
        return -1;
-   STBI_ASSERT((((j->code_buffer) >> (32 - h->size[c])) & stbi__bmask[h->size[c]]) == h->code[c]);
+   if (h->size[c] != k || (((j->code_buffer) >> (32 - h->size[c])) & stbi__bmask[h->size[c]]) != h->code[c])
+       return -1;
 
    // convert the id to a symbol
    j->code_bits -= k;
@@ -4250,7 +4253,7 @@ stbi_inline static unsigned int stbi__zreceive(stbi__zbuf *z, int n)
    return k;
 }
 
-static int stbi__zhuffman_decode_slowpath(stbi__zbuf *a, stbi__zhuffman *z)
+static int stbi__zhuffman_decode_slowpath(stbi__zbuf *a, const stbi__zhuffman *z)
 {
    int b,s,k;
    // not resolved by fast table, so compute it the slow way
@@ -4269,7 +4272,7 @@ static int stbi__zhuffman_decode_slowpath(stbi__zbuf *a, stbi__zhuffman *z)
    return z->value[b];
 }
 
-stbi_inline static int stbi__zhuffman_decode(stbi__zbuf *a, stbi__zhuffman *z)
+stbi_inline static int stbi__zhuffman_decode(stbi__zbuf *a, const stbi__zhuffman *z)
 {
    int b,s;
    if (a->num_bits < 16) {
@@ -4335,11 +4338,11 @@ static const int stbi__zdist_base[32] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129
 static const int stbi__zdist_extra[32] =
 { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
 
-static int stbi__parse_huffman_block(stbi__zbuf *a)
+static int stbi__parse_huffman_block(stbi__zbuf *a, const stbi__zhuffman *z_length, const stbi__zhuffman *z_distance)
 {
    char *zout = a->zout;
    for(;;) {
-      int z = stbi__zhuffman_decode(a, &a->z_length);
+      int z = stbi__zhuffman_decode(a, z_length);
       if (z < 256) {
          if (z < 0) return stbi__err("bad huffman code","Corrupt PNG"); // error in huffman codes
          if (zout >= a->zout_end) {
@@ -4365,7 +4368,7 @@ static int stbi__parse_huffman_block(stbi__zbuf *a)
          z -= 257;
          len = stbi__zlength_base[z];
          if (stbi__zlength_extra[z]) len += stbi__zreceive(a, stbi__zlength_extra[z]);
-         z = stbi__zhuffman_decode(a, &a->z_distance);
+         z = stbi__zhuffman_decode(a, z_distance);
          if (z < 0 || z >= 30) return stbi__err("bad huffman code","Corrupt PNG"); // per DEFLATE, distance codes 30 and 31 must not appear in compressed data
          dist = stbi__zdist_base[z];
          if (stbi__zdist_extra[z]) dist += stbi__zreceive(a, stbi__zdist_extra[z]);
@@ -4510,6 +4513,8 @@ Init algorithm:
 static int stbi__parse_zlib(stbi__zbuf *a, int parse_header)
 {
    int final, type;
+   int fixed_ready = 0;
+   stbi__zhuffman fixed_length, fixed_distance;
    if (parse_header)
       if (!stbi__parse_zlib_header(a)) return 0;
    a->num_bits = 0;
@@ -4523,14 +4528,23 @@ static int stbi__parse_zlib(stbi__zbuf *a, int parse_header)
       } else if (type == 3) {
          return 0;
       } else {
+         const stbi__zhuffman *zl;
+         const stbi__zhuffman *zd;
          if (type == 1) {
-            // use fixed code lengths
-            if (!stbi__zbuild_huffman(&a->z_length  , stbi__zdefault_length  , STBI__ZNSYMS)) return 0;
-            if (!stbi__zbuild_huffman(&a->z_distance, stbi__zdefault_distance,  32)) return 0;
+            // use fixed code lengths (build once per stream and reuse across fixed blocks)
+            if (!fixed_ready) {
+               if (!stbi__zbuild_huffman(&fixed_length  , stbi__zdefault_length  , STBI__ZNSYMS)) return 0;
+               if (!stbi__zbuild_huffman(&fixed_distance, stbi__zdefault_distance,  32)) return 0;
+               fixed_ready = 1;
+            }
+            zl = &fixed_length;
+            zd = &fixed_distance;
          } else {
             if (!stbi__compute_huffman_codes(a)) return 0;
+            zl = &a->z_length;
+            zd = &a->z_distance;
          }
-         if (!stbi__parse_huffman_block(a)) return 0;
+         if (!stbi__parse_huffman_block(a, zl, zd)) return 0;
       }
    } while (!final);
    return 1;
@@ -5106,9 +5120,9 @@ static void stbi__de_iphone(stbi__png *z)
 
 static int stbi__parse_png_file(stbi__png *z, int scan, int req_comp)
 {
-   stbi_uc palette[1024], pal_img_n=0;
+   stbi_uc palette[1024] = {0}, pal_img_n=0;
    stbi_uc has_trans=0, tc[3]={0};
-   stbi__uint16 tc16[3];
+   stbi__uint16 tc16[3]={0};
    stbi__uint32 ioff=0, idata_limit=0, i, pal_len=0;
    int first=1,k,interlace=0, color=0, is_iphone=0;
    stbi__context *s = z->s;

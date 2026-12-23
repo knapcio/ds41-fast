@@ -1352,4 +1352,137 @@ mod tests {
         );
         assert_eq!(res_disc, Err(SubmitResolveError::Disconnected));
     }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let crc_start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let crc = png_crc32(&out[crc_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn zlib_adler32(data: &[u8]) -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+
+    #[test]
+    fn rattle_stb_jpeg_256_huff_png_palette_and_fixed_blocks() {
+        // #31: Crafted JPEG with 256-symbol Huffman table (255 8-bit codes + 1 9-bit code)
+        // previously triggered fast-table sentinel 255 collision and aborted the server!
+        let mut jpg = Vec::new();
+        jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // DQT (table 0, all 1s)
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        jpg.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8x8 grayscale (1 component)
+        jpg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // DHT DC table 0: 1 code of length 1 -> symbol 0
+        jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        let mut dc_counts = [0u8; 16];
+        dc_counts[0] = 1;
+        jpg.extend_from_slice(&dc_counts);
+        jpg.push(0x00);
+        // DHT AC table 0: 255 codes of length 8 + 1 code of length 9 = 256 codes (all <= 9 bits!)
+        let ac_len: u16 = 2 + 1 + 16 + 256;
+        jpg.extend_from_slice(&[0xFF, 0xC4]);
+        jpg.extend_from_slice(&ac_len.to_be_bytes());
+        jpg.push(0x10); // AC class 1, table 0
+        let mut ac_counts = [0u8; 16];
+        ac_counts[7] = 255; // 8-bit codes: 0x00..0xFE
+        ac_counts[8] = 1;   // 9-bit code: 0b111111110 (index 255 -> collides with fast sentinel 255!)
+        jpg.extend_from_slice(&ac_counts);
+        for v in 0u8..=255u8 {
+            jpg.push(v);
+        }
+        // SOS: 1 component, DC=0, AC=0
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        // Entropy bytes: DC=0 (bit '0') then AC symbol 255 (bits '111111110' with FF00 byte stuffing)
+        jpg.extend_from_slice(&[0x7F, 0x80, 0x00, 0x00]);
+        jpg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        assert!(
+            decode_png_or_jpeg_rgb(&jpg).is_err(),
+            "#31 crafted 256-code <=9-bit JPEG must fail cleanly without aborting"
+        );
+
+        // #32: Indexed-color 2x1 PNG with 1-entry PLTE (red) and pixel 1 = out-of-range index 42.
+        // Must decode deterministically as (0,0,0), never uninitialized stack bytes.
+        let mut png_pal = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        // IHDR: 2x1, 8-bit, color_type=3 (indexed)
+        push_png_chunk(&mut png_pal, b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 8, 3, 0, 0, 0]);
+        // PLTE: 1 color = (255, 0, 0)
+        push_png_chunk(&mut png_pal, b"PLTE", &[255, 0, 0]);
+        // Raw scanline: filter=0, idx0=0, idx1=42 (out of PLTE range!)
+        let raw_pal = [0u8, 0u8, 42u8];
+        let mut z_pal = vec![0x78, 0x01, 0x01, 3, 0, !3u8, 0xFF];
+        z_pal.extend_from_slice(&raw_pal);
+        z_pal.extend_from_slice(&zlib_adler32(&raw_pal).to_be_bytes());
+        push_png_chunk(&mut png_pal, b"IDAT", &z_pal);
+        push_png_chunk(&mut png_pal, b"IEND", &[]);
+        for _ in 0..8 {
+            let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_pal).expect("paletted PNG decode");
+            assert_eq!((w, h), (2, 1));
+            assert_eq!(rgb, vec![255, 0, 0, 0, 0, 0], "#32 out-of-range palette index must be deterministic zero");
+        }
+
+        // #33: Valid 1x1 RGB PNG whose zlib stream starts with 50,000 empty fixed-Huffman blocks.
+        // With cached fixed tables this completes in milliseconds instead of seconds.
+        let raw_1x1 = [0u8, 12u8, 34u8, 56u8];
+        let mut z_many = Vec::with_capacity(70_000);
+        z_many.extend_from_slice(&[0x78, 0x01]);
+        // Bitwriter LSB-first: empty fixed block = bfinal=0 (1b), btype=01 (2b), EOB=256 (7b of 0) => 10 bits = 0b0000000_01_0 = 0x002.
+        let mut bitbuf: u64 = 0;
+        let mut bitcnt: u32 = 0;
+        for _ in 0..50_000 {
+            bitbuf |= 0b010u64 << bitcnt;
+            bitcnt += 10;
+            while bitcnt >= 8 {
+                z_many.push((bitbuf & 0xFF) as u8);
+                bitbuf >>= 8;
+                bitcnt -= 8;
+            }
+        }
+        // Final uncompressed block: bfinal=1, btype=00 (3 bits), then align to byte boundary
+        bitbuf |= 0b001u64 << bitcnt;
+        bitcnt += 3;
+        while bitcnt > 0 {
+            z_many.push((bitbuf & 0xFF) as u8);
+            bitbuf >>= 8;
+            bitcnt = bitcnt.saturating_sub(8);
+        }
+        z_many.extend_from_slice(&[4, 0, !4u8, 0xFF]);
+        z_many.extend_from_slice(&raw_1x1);
+        z_many.extend_from_slice(&zlib_adler32(&raw_1x1).to_be_bytes());
+        let mut png_many = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        push_png_chunk(&mut png_many, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        push_png_chunk(&mut png_many, b"IDAT", &z_many);
+        push_png_chunk(&mut png_many, b"IEND", &[]);
+        let t0 = Instant::now();
+        let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_many).expect("50k fixed-block PNG decode");
+        let elapsed = t0.elapsed();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgb, vec![12, 34, 56]);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "#33 50k empty fixed-Huffman blocks took {elapsed:?} (fixed table not reused)"
+        );
+    }
 }

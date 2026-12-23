@@ -5,9 +5,12 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -801,13 +804,63 @@ struct DualRailRoceLink::RailState {
     }
 };
 
-static int tcp_open(const DualRailConfig& cfg) {
+static int resolve_rdma_setup_timeout_ms() noexcept {
+    int timeout_ms = 180000; // 180s default setup budget across accept + QP exchange + ready barrier
+    if (const char* env = std::getenv("DS41_RDMA_SETUP_TIMEOUT_MS")) {
+        char* end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end && end != env && *end == '\0' && v >= 1000L && v <= 600000L) {
+            timeout_ms = static_cast<int>(v);
+        }
+    }
+    return timeout_ms;
+}
+
+static int remaining_setup_ms(std::chrono::steady_clock::time_point deadline) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    if (ms <= 0) return 1;
+    return (ms > 600000) ? 600000 : static_cast<int>(ms);
+}
+
+static bool poll_fd_until(int fd, short events, std::chrono::steady_clock::time_point deadline) noexcept {
+    for (;;) {
+        const int rem = remaining_setup_ms(deadline);
+        if (rem <= 0) return false;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = events;
+        const int rc = ::poll(&pfd, 1, rem);
+        if (rc > 0) {
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & events)) return false;
+            return true;
+        }
+        if (rc == 0) return false;
+        if (errno == EINTR) continue;
+        return false;
+    }
+}
+
+static void apply_socket_timeouts(int fd, std::chrono::steady_clock::time_point deadline) noexcept {
+    const int rem = remaining_setup_ms(deadline);
+    const int bounded_ms = (rem > 0) ? rem : 1;
+    struct timeval tv{};
+    tv.tv_sec = bounded_ms / 1000;
+    tv.tv_usec = (bounded_ms % 1000) * 1000;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static int tcp_open(const DualRailConfig& cfg, std::chrono::steady_clock::time_point deadline) {
     int fd = -1;
     if (cfg.is_server) {
         int s = socket(AF_INET, SOCK_STREAM, 0);
         if (s < 0) return -1;
         int opt = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        const int flags = fcntl(s, F_GETFL, 0);
+        if (flags >= 0) (void)fcntl(s, F_SETFL, flags | O_NONBLOCK);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         if (!cfg.local_ip.empty() &&
@@ -817,30 +870,81 @@ static int tcp_open(const DualRailConfig& cfg) {
         }
         a.sin_port = htons(static_cast<uint16_t>(cfg.tcp_port));
         if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(s, 1) != 0) { close(s); return -1; }
-        fd = accept(s, nullptr, nullptr);
+        while (fd < 0) {
+            if (!poll_fd_until(s, POLLIN, deadline)) {
+                std::fprintf(stderr, "[ds41_rdma] tcp_open accept timed out on port %d\n", cfg.tcp_port);
+                break;
+            }
+            fd = accept(s, nullptr, nullptr);
+            if (fd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
+                break;
+            }
+        }
         close(s);
+        if (fd >= 0) {
+            const int cflags = fcntl(fd, F_GETFL, 0);
+            if (cflags >= 0 && (cflags & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, cflags & ~O_NONBLOCK);
+            apply_socket_timeouts(fd, deadline);
+        }
     } else {
-        for (int t = 0; t < 50; ++t) {
+        for (int t = 0; t < 50 && std::chrono::steady_clock::now() < deadline; ++t) {
             fd = socket(AF_INET, SOCK_STREAM, 0);
             if (fd < 0) { usleep(100000); continue; }
+            const int flags = fcntl(fd, F_GETFL, 0);
+            if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
             sockaddr_in a{};
             a.sin_family = AF_INET;
             a.sin_port = htons(static_cast<uint16_t>(cfg.tcp_port));
-            inet_pton(AF_INET, cfg.peer_ip.c_str(), &a.sin_addr);
-            if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) break;
+            if (inet_pton(AF_INET, cfg.peer_ip.c_str(), &a.sin_addr) != 1) {
+                close(fd);
+                return -1;
+            }
+            int rc = connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+            if (rc < 0 && errno == EINPROGRESS) {
+                if (poll_fd_until(fd, POLLOUT, deadline)) {
+                    int so_err = 0;
+                    socklen_t slen = sizeof(so_err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                        rc = 0;
+                    }
+                }
+            }
+            if (rc == 0) {
+                if (flags >= 0) (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+                apply_socket_timeouts(fd, deadline);
+                break;
+            }
             close(fd); fd = -1;
+            if (std::chrono::steady_clock::now() >= deadline) break;
             usleep(100000);
         }
     }
     return fd;
 }
 
-static bool tcp_xchg(int fd, const void* tx, void* rx, size_t n) {
-    if (write(fd, tx, n) != static_cast<ssize_t>(n)) return false;
+static bool tcp_xchg(int fd, const void* tx, void* rx, size_t n, std::chrono::steady_clock::time_point deadline) {
+    apply_socket_timeouts(fd, deadline);
+    size_t sent = 0;
+    while (sent < n) {
+        if (!poll_fd_until(fd, POLLOUT, deadline)) return false;
+        ssize_t w = ::send(fd, static_cast<const char*>(tx) + sent, n - sent, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += static_cast<size_t>(w);
+    }
     size_t got = 0;
     while (got < n) {
-        ssize_t r = read(fd, static_cast<char*>(rx) + got, n - got);
-        if (r <= 0) return false;
+        if (!poll_fd_until(fd, POLLIN, deadline)) return false;
+        ssize_t r = ::recv(fd, static_cast<char*>(rx) + got, n - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
         got += static_cast<size_t>(r);
     }
     return true;
@@ -940,13 +1044,15 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         }
     }
 
-    int sock = tcp_open(cfg);
+    const auto setup_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(resolve_rdma_setup_timeout_ms());
+    int sock = tcp_open(cfg, setup_deadline);
     if (sock < 0) {
         disconnect();
         return false;
     }
     DualRailExchange l_ex{r0_->local, r1_->local}, r_ex{};
-    if (!tcp_xchg(sock, &l_ex, &r_ex, sizeof(l_ex))) {
+    if (!tcp_xchg(sock, &l_ex, &r_ex, sizeof(l_ex), setup_deadline)) {
         close(sock);
         disconnect();
         return false;
@@ -965,7 +1071,7 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         return false;
     }
     uint32_t rdy = 0x52445932u, rdy_rx = 0;
-    bool ok = tcp_xchg(sock, &rdy, &rdy_rx, sizeof(rdy));
+    bool ok = tcp_xchg(sock, &rdy, &rdy_rx, sizeof(rdy), setup_deadline);
     close(sock);
     if (!ok || rdy_rx != 0x52445932u) {
         disconnect();

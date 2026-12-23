@@ -703,8 +703,8 @@ void dspark_svd_screen_dp4a_kernel(
         if (r0 + 64 < n4_r) __syncthreads();
     }
 
-    if (v >= V) return;
-    const float usc = (sub_lane == 0) ? __ldg(U_scale + v) : 0.0f;
+    const bool v_ok = (v < V);
+    const float usc = (v_ok && sub_lane == 0) ? __ldg(U_scale + v) : 0.0f;
     #pragma unroll
     for (int m = 0; m < M_FIXED; ++m) {
         if (EXACT_M || m < M) {
@@ -712,7 +712,7 @@ void dspark_svd_screen_dp4a_kernel(
             a += __shfl_down_sync(0xFFFFFFFFu, a, 4, 8);
             a += __shfl_down_sync(0xFFFFFFFFu, a, 2, 8);
             a += __shfl_down_sync(0xFFFFFFFFu, a, 1, 8);
-            if (sub_lane == 0) {
+            if (v_ok && sub_lane == 0) {
                 Y[static_cast<size_t>(m) * V + v] = static_cast<float>(a) * sm_zsc[m] * usc;
             }
         }

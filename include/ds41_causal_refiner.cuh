@@ -1183,7 +1183,7 @@ void k_bf16_in_k5120_gemv(
     const bool row_ok = (row < N);
 
     // 1024 BF16 per row = 2 KB per row -> <= 16 KB for M_TILE = 8
-    __shared__ __nv_bfloat16 sm_x[M_TILE][1024];
+    alignas(16) __shared__ __nv_bfloat16 sm_x[M_TILE][1024];
     __shared__ int32_t sm_idx[M_TILE];
 
     if (tid < M_TILE) {
@@ -1341,8 +1341,8 @@ void k_input_fuse(
     const int lane = tid & 31;
     const int row  = static_cast<int>(blockIdx.x) * 8 + wid;
 
-    __shared__ float sm_emk[BC_TILE][320];
-    __shared__ float sm_tbn[BC_TILE][256];
+    alignas(16) __shared__ float sm_emk[BC_TILE][320];
+    alignas(16) __shared__ float sm_tbn[BC_TILE][256];
     __shared__ float sm_smix[5];
 
     if (tid < 5) sm_smix[tid] = __ldg(slot_mix + j * 5 + tid);
@@ -1518,8 +1518,8 @@ void k_gru_zr(
     const int wid  = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float sm_u[BC_TILE][512];
-    __shared__ float sm_h[BC_TILE][512];
+    alignas(16) __shared__ float sm_u[BC_TILE][512];
+    alignas(16) __shared__ float sm_h[BC_TILE][512];
     __shared__ float sm_red[BC_TILE][8];
     __shared__ float sm_inv_rms[BC_TILE];
 
@@ -1615,8 +1615,8 @@ void k_gru_n_update(
     const int lane = tid & 31;
     const int row  = static_cast<int>(blockIdx.x) * 8 + wid;
 
-    __shared__ float sm_u[BC_TILE][512];
-    __shared__ float sm_rh[BC_TILE][512];
+    alignas(16) __shared__ float sm_u[BC_TILE][512];
+    alignas(16) __shared__ float sm_rh[BC_TILE][512];
 
     #pragma unroll
     for (int bi = 0; bi < BC_TILE; ++bi) {

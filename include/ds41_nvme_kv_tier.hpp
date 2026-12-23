@@ -121,10 +121,12 @@ inline int32_t stored_len(const prefix_resume::Provenance& p, int32_t ckpt0_len,
 // `ckpts`: {ckpt_id, seq_len} of checkpoints whose tokens all match the prompt.
 inline int32_t rows_left(int32_t level, int32_t prompt_len, int32_t lcp, int32_t donor_len,
                          const std::pair<int32_t, int32_t>* ckpts, size_t n_ckpts, int32_t chunk,
-                         const prefix_resume::Provenance& prov, const prefix_resume::DispatchThresholds& th) noexcept {
+                         const prefix_resume::Provenance& prov, const prefix_resume::DispatchThresholds& th,
+                         bool micro_cont_enabled = false) noexcept {
     int32_t best = prompt_len;
     for (size_t i = 0; i < n_ckpts; ++i) {
-        const auto g = prefix_resume::checkpoint_gate(ckpts[i].first, ckpts[i].second, prompt_len, chunk, prov, th);
+        const auto g = prefix_resume::checkpoint_gate(
+            ckpts[i].first, ckpts[i].second, prompt_len, chunk, prov, th, micro_cont_enabled);
         if (g.allowed()) best = std::min(best, prompt_len - ckpts[i].second);
     }
     prefix_resume::Inputs in{};
@@ -529,7 +531,16 @@ private:
         auto due = Clock::now();
         for (;;) {
             if (s.is_gpu_faulted()) return true;
-            const std::vector<uint32_t> todo = s.store->to_erase(64);
+            // Re-flush and sync any entries dropped concurrently BEFORE erasing the next 64-block batch.
+            size_t batch_cleared = 0u;
+            if (!s.store->flush_clears(&batch_cleared)) return true;
+            if (batch_cleared > 0u) {
+                if (s.is_gpu_faulted()) return true;
+                if (!s.store->sync()) return true;
+            }
+            bool clears_pending = false;
+            const std::vector<uint32_t> todo = s.store->to_erase(64, &clears_pending);
+            if (clears_pending) continue;
             if (todo.empty()) return true;
             if (s.is_gpu_faulted()) return true;
             std::memset(s.staging, 0, kBlockBytes); // this thread's buffer; no job is running
@@ -864,7 +875,8 @@ public:
     struct Best { uint64_t uid = 0; int32_t rows = 0; int32_t len = 0; };
     // Record leaving the fewest rows to prefill; ties go to the shorter record.
     Best best(const int32_t* prompt, int32_t prompt_len, const std::vector<uint64_t>& prompt_chain, uint64_t ns,
-              int32_t level, int32_t chunk, const prefix_resume::DispatchThresholds& th) const {
+              int32_t level, int32_t chunk, const prefix_resume::DispatchThresholds& th,
+              bool micro_cont_enabled = false) const {
         Best b;
         b.rows = prompt_len;
         for (const auto& kv : e_) {
@@ -875,7 +887,8 @@ public:
             std::pair<int32_t, int32_t> ck{0, m.ckpt_len};
             const bool ck_ok = m.ckpt_len > 0 && m.ckpt_len <= prompt_len && lcp >= m.ckpt_len / kChainStep * kChainStep &&
                                prefix_hash(prompt_chain, prompt, m.ckpt_len) == m.ckpt_hash;
-            const int32_t rows = rows_left(level, prompt_len, lcp, m.len, &ck, ck_ok ? 1u : 0u, chunk, provenance_of(m), th);
+            const int32_t rows = rows_left(
+                level, prompt_len, lcp, m.len, &ck, ck_ok ? 1u : 0u, chunk, provenance_of(m), th, micro_cont_enabled);
             if (rows < b.rows || (b.uid != 0 && rows == b.rows && m.len < b.len)) b = {m.uid, rows, m.len};
         }
         return b;

@@ -1230,7 +1230,7 @@ __global__ void p17c_cert_split_nibble_build_from_bf16_kernel(
     const float amax = sm_max[0];
     const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const double w_norm = sqrt(sm_sum0[0]);
+    const double w_norm = (tid == 0) ? sqrt(sm_sum0[0]) : 0.0;
 
     const int K2 = K >> 1;
     uint8_t* dst_hi4 = w_planes + static_cast<size_t>(v) * K2;

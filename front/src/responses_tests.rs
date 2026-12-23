@@ -755,3 +755,59 @@ fn responses_api_enforces_text_format_json_schema_and_json_object_e2e() {
     assert!(text(resp_gf.get("error").unwrap(), "message").contains("grammar fault"));
     assert!(st_gf.history(text(resp_gf, "id")).is_none());
 }
+
+#[test]
+fn malformed_tool_call_at_token_limit_is_always_failed() {
+    // #30: A broken tool call followed by max_output_tokens (finish=2) must report `failed`
+    // identically whether delivered 1 token per batch or all tokens in a single batch.
+    let broken_cases = [
+        concat!(
+            "t</think>ok\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"read_file\">\n",
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">a</｜DSML｜ parameter>\n",
+            "</｜DSML｜ calls>tail"
+        ),
+        concat!(
+            "t</think>ok\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke broken_header>\n",
+            "</｜DSML｜ calls>tail"
+        ),
+    ];
+    let record = |token_id, finish_reason: u8| ffi::Ds41StepToken {
+        request_id: 1,
+        token_id,
+        is_finished: u8::from(finish_reason != 0),
+        finish_reason,
+        from_sam: 0,
+        reserved: 0,
+    };
+
+    for broken in broken_cases {
+        let mut full_toks: Vec<_> = encode(broken).into_iter().map(|id| record(id, 0)).collect();
+        full_toks.push(record(crate::EOS_TOKEN_ID, 2)); // hit max_output_tokens
+
+        for chunk_sz in [1usize, 3, full_toks.len()] {
+            let batches: Vec<StepResult> = full_toks
+                .chunks(chunk_sz)
+                .map(|c| Ok(StepBatch::from_slice(c)))
+                .collect();
+            let b = Backend {
+                runs: Mutex::new(vec![batches]),
+                prompts: Mutex::default(),
+                images: Mutex::default(),
+                cached: 0,
+            };
+            let st = new_store();
+            let v = post(&b, &st, &format!(r#"{{"input":"hi",{TOOLS}}}"#));
+            assert_eq!(text(&v, "status"), "failed", "chunk_sz={chunk_sz} v={v:?}");
+            assert_eq!(
+                text(v.get("error").unwrap(), "message"),
+                "The model produced a malformed tool call",
+                "chunk_sz={chunk_sz}"
+            );
+            assert!(st.history(text(&v, "id")).is_none(), "failed response must not be stored");
+        }
+    }
+}

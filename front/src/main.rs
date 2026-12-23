@@ -1280,7 +1280,7 @@ fn parse_chat_messages_with_images(
             )?,
             None => Vec::new(),
         };
-        if matches!(role.as_str(), "system" | "developer" | "assistant") && images.len() > prev_imgs {
+        if matches!(role.as_str(), "system" | "developer" | "assistant" | "latest_reminder") && images.len() > prev_imgs {
             return Err(format!("images are not supported in '{role}' messages"));
         }
         let reasoning = if role == "assistant" {
@@ -12026,6 +12026,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         );
         let resp_bad_sys = handle_chat_completions(&engine, tok, &bad_sys_img, &|| false);
         assert!(resp_bad_sys.starts_with("HTTP/1.1 400 Bad Request"), "{resp_bad_sys}");
+
+        // #27: latest_reminder must refuse images cleanly with role error (not placeholder mismatch)
+        let bad_rem_img = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{{"role":"user","content":"hi"}},{{"role":"latest_reminder","content":[{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}]}}]}}"#,
+        );
+        let resp_bad_rem = handle_chat_completions(&engine, tok, &bad_rem_img, &|| false);
+        assert!(resp_bad_rem.starts_with("HTTP/1.1 400 Bad Request"), "{resp_bad_rem}");
+        assert!(
+            resp_bad_rem.contains("images are not supported in 'latest_reminder' messages"),
+            "{resp_bad_rem}"
+        );
 
         let bad_anth_mime = r#"{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}]}]}"#;
         let resp_bad_anth = handle_anthropic_messages(&engine, tok, bad_anth_mime, &|| false);

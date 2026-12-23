@@ -347,7 +347,7 @@ __global__ void rt_cert_int8_build_kernel(
     const float amax = sm_max[0];
     const float sc = (!row_nonfinite && amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    const double w_norm = sqrt(sm_sum[0]);
+    const double w_norm = (tid == 0) ? sqrt(sm_sum[0]) : 0.0;
 
     int8_t* dst = w_int8 + static_cast<size_t>(v) * K;
     double local_res2 = 0.0;
