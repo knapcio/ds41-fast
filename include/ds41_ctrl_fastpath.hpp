@@ -21,6 +21,7 @@ namespace ds41::ctrl {
 //
 // 1. Dedicated one-sided RDMA Control Channel parameters (Rail 0 RC QP):
 //    - 64 x 320 KiB receive ring (20 MiB per link including optional draft tables).
+//      sparknet has its own ring with 4 KiB slots: pass its limit to plan_ctrl_send().
 //    - Payloads fitting one slot go over RoCE RDMA_WRITE_WITH_IMM (~2 us vs ~120 us TCP),
 //      with payloads <= 256 B sent via IBV_SEND_INLINE (zero NIC DMA read).
 //    - Credit window of 48 (< 64) prevents ring overwrite without per-cmd ACK;
@@ -584,13 +585,16 @@ inline CtrlSendPlan plan_ctrl_send(
     bool rdma_active,
     size_t payload_bytes,
     uint32_t unacked_rdma_ctrl,
-    bool force_tcp
+    bool force_tcp,
+    size_t transport_max_payload = kRdmaCtrlMaxPayloadBytes // slot payload of the active control transport
 ) noexcept {
     CtrlSendPlan plan{};
     if (!rdma_active) {
         return plan;
     }
-    if (!force_tcp && payload_bytes > 0u && payload_bytes <= kRdmaCtrlMaxPayloadBytes) {
+    const size_t rdma_max_payload =
+        transport_max_payload < kRdmaCtrlMaxPayloadBytes ? transport_max_payload : kRdmaCtrlMaxPayloadBytes;
+    if (!force_tcp && payload_bytes > 0u && payload_bytes <= rdma_max_payload) {
         plan.use_rdma = true;
         plan.need_credit_sync_ack = (unacked_rdma_ctrl >= kRdmaCtrlCreditWindow);
         return plan;

@@ -3,6 +3,7 @@
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
 
 #include "ds41_config.h"
+#include "ds41_ctrl_fastpath.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_sparknet_config.hpp"
 #include "ds41_tp4_runtime.hpp"
@@ -127,6 +128,10 @@ public:
     static constexpr int kWorld = 4;
     static constexpr uint64_t kDefaultHostSlotBytes = 32ull * 1024ull * 1024ull;
     static constexpr uint64_t kDefaultTimeoutUs = 10000000ull; // 10 s
+    // roce_mesh_post_ctrl_send() refuses larger packets without setting an error. Send those over TCP.
+    static constexpr size_t kCtrlMaxPayloadBytes = SPARKNET_ROCE_MESH_CTRL_MAX_PAYLOAD;
+    static_assert(SPARKNET_ROCE_MESH_CTRL_SLOTS > ds41::ctrl::kRdmaCtrlCreditWindow,
+                  "the control credit window must stay smaller than sparknet's control ring");
 
     using AllgatherFn = std::function<bool(const void* local_in, void* out_all, size_t nbytes)>;
 
