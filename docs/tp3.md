@@ -52,6 +52,7 @@ These switches matter only with three Sparks, or work differently there. None of
 | `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
 | `DS41_TP3_COST_SCALE` | `0` | `1` plans draft trees with estimated step times for three ranks instead of those measured on four |
+| `DS41_TP3_ROUTER_ONE_WAVE` | `1` | Up to 16 rows, the router and shared-expert launch uses a kernel that fits on the GPU at once. `3` also changes 17–32 rows, `0` turns both off. The output stays the same |
 | `DS41_DECODE_ATTN_HEAD_SPLIT` | `auto` | From 8 rows on, ranks 0 and 1 run their 24 heads as two overlapping blocks of 16. `8` runs three blocks of 8 instead |
 
 The [tuning reference](tuning.md) says more about most of them.
@@ -104,6 +105,8 @@ More tests check single parts with three-rank sizes, each on one Spark:
 | `make test-tp3-lmhead-g16-gpu` | The 4-bit LM head against the BF16 head on all three vocabulary shards |
 
 `make bench-tp3-wob-rowslices-gpu` is a measurement, not a test. It takes a few seconds and tells whether starting part of `wo_b` during the network wait would save more than 10 µs per layer. The engine does not do that yet.
+
+`make bench-tp3-router-shared-gpu` compares every bit of the two grids of `DS41_TP3_ROUTER_ONE_WAVE` with the old one and times 40 layers of each with a cold L2 cache, on one Spark. The last lines say which bits of the switch should be on.
 
 ## Benchmarks
 

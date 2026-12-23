@@ -1828,6 +1828,16 @@ $(BUILD)/bench_tp3_wob_rowslices_gpu: tests/bench_tp3_wob_rowslices_gpu.cu $(LIB
 bench-tp3-wob-rowslices-gpu: $(BUILD)/bench_tp3_wob_rowslices_gpu
 	./$< $(WOB_ROWS_ARGS)
 
+# Three ranks: the router + shared-expert grid of width 768 in one wave (DS41_TP3_ROUTER_ONE_WAVE), on one
+# GB10. Compares every bit with the old grid, then times 40 layers with cold L2. Width 576 is the control.
+# ROUTER_SHARED_ARGS="--reps 60 --rows 1,8,32 [--check]"
+.PHONY: bench-tp3-router-shared-gpu
+$(BUILD)/bench_tp3_router_shared_gpu: tests/bench_tp3_router_shared_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
+
+bench-tp3-router-shared-gpu: $(BUILD)/bench_tp3_router_shared_gpu
+	./$< $(ROUTER_SHARED_ARGS)
+
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@

@@ -216,6 +216,39 @@ inline BinvCoschedGridSpec compute_binv_cosched_grid(
     return spec;
 }
 
+// The grid above at expert width 768 (three ranks) has 48 + 192 = 240 CTAs. Four per SM hold 192 of them,
+// so 48 start only when others end. These two grids fit at once on the 48 SMs of a GB10:
+//   Five    five CTAs per SM, up to 16 rows. 17..32 rows would need 105,060 B of the 102,400 B of shared memory.
+//   Wide16  shared tiles of 16 columns: 48 + 96 = 144 CTAs, three per SM
+// Width 576 has exactly 192 CTAs and always keeps Base. All three give the same bits, so ranks may differ
+// and the switch is not part of the startup agreement.
+enum class CoschedGrid { Base, Five, Wide16 };
+
+// DS41_TP3_ROUTER_ONE_WAVE, a sum: 1 = Five for 1..16 rows (default), 2 = Wide16 for 17..32 rows. 0 = off.
+inline constexpr unsigned kOneWaveFive = 1u, kOneWaveWide16 = 2u;
+
+inline constexpr unsigned parse_router_one_wave(const char* v) noexcept {
+    if (!v || !*v) return kOneWaveFive;
+    return (v[0] >= '0' && v[0] <= '3' && v[1] == '\0') ? static_cast<unsigned>(v[0] - '0') : 0u;
+}
+
+inline unsigned router_one_wave_mask() noexcept {
+    static const unsigned mask = parse_router_one_wave(std::getenv("DS41_TP3_ROUTER_ONE_WAVE"));
+    return mask;
+}
+
+inline constexpr CoschedGrid binv_cosched_grid_for(const BinvCoschedGridSpec& s, unsigned mask) noexcept {
+    constexpr int kSms = 48;
+    if (!s.valid || s.total_ctas <= 4 * kSms || s.total_ctas > 5 * kSms) return CoschedGrid::Base;
+    if (s.m_smem <= 16 && (mask & kOneWaveFive)) return CoschedGrid::Five;
+    if (s.m_smem == 32 && (mask & kOneWaveWide16)) return CoschedGrid::Wide16;
+    return CoschedGrid::Base;
+}
+
+inline constexpr int binv_cosched_ctas(const BinvCoschedGridSpec& s, CoschedGrid g) noexcept {
+    return s.router_ctas + (g == CoschedGrid::Wide16 ? s.shared_ctas / 2 : s.shared_ctas);
+}
+
 #ifdef __CUDACC__
 
 namespace detail {
@@ -6658,9 +6691,13 @@ inline cudaError_t launch_rides_shared_w1w3_plus_router_p15s(
 //     SwiGLU + Block-32 FP8 quant (0-ULP identical to `144cta_p12`).
 //   - Total Grid: 192 CTAs = 4.00 x 48 SMs exact! Preloads Stage-0 immutable
 //     weights (`W_router`, `W1`, `W3`) BEFORE `pdl_wait()`!
+//   - SM_CTAS: CTAs per SM that must fit, which caps the registers (4: 128, 5: 96).
+//   - SH_COLS: columns per shared tile. 16 halves the shared CTAs and doubles the MMA warps.
+//     Every output is one MMA chain over K in the same order, so the bits do not depend on either.
 // ============================================================================
-template <int M_SMEM, int K_STEP = 16, int STAGES = 2, bool USE_PDL = true, bool FUSE_TOPK_CSR = true>
-__global__ __launch_bounds__(128, (M_SMEM <= 32 ? 4 : 3))
+template <int M_SMEM, int K_STEP = 16, int STAGES = 2, bool USE_PDL = true, bool FUSE_TOPK_CSR = true,
+          int SM_CTAS = (M_SMEM <= 32 ? 4 : 3), int SH_COLS = 8>
+__global__ __launch_bounds__(128, SM_CTAS)
 void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     const uint8_t* __restrict__ A_fp8, const uint8_t* __restrict__ A_scale,
     const uint8_t* __restrict__ W1_fp8, const uint8_t* __restrict__ W1_scale,
@@ -6683,7 +6720,10 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     static_assert(!USE_PDL || M_SMEM <= 16, "PDL must be compiled OUT for M >= 17");
     static_assert(K_STEP == 8 || K_STEP == 16);
     static_assert(STAGES == 2 || STAGES == 3);
+    static_assert(SH_COLS == 8 || (SH_COLS == 16 && M_SMEM <= 32), "16 columns x 48 rows need more than four warps");
     constexpr int T_M         = (M_SMEM <= 16) ? 1 : (M_SMEM / 16);
+    constexpr int kShShift    = (SH_COLS == 16) ? 4 : 3;
+    constexpr int kShWarps    = T_M * (SH_COLS / 8); // one warp per 16 rows x 8 columns
     constexpr int K_BLKS_STEP = K_STEP;
     constexpr int K16_STEP    = K_STEP;
     constexpr int K_U4        = K_STEP * 2; // 32 (512B) or 16 (256B)
@@ -6694,7 +6734,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
 
     struct MainSmem {
         __align__(16) uint4   smA[STAGES][M_SMEM][K_U4];
-        __align__(16) uint4   smB[STAGES][8][K_U4];
+        __align__(16) uint4   smB[STAGES][SH_COLS][K_U4]; // the router uses 8 rows
         uint8_t               smSFA[STAGES][M_SMEM][K_BLKS_STEP];
         uint8_t               smSFB[STAGES][K_BLKS_STEP];
     };
@@ -6952,15 +6992,15 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     // Role B: CTAs [48..191] — Shared W1W3 MXFP8 MMA + Last-of-8 SwiGLU+Quant
     // ------------------------------------------------------------------------
     const int sbid     = bid - kRouterCtas;
-    const int n_tiles8 = I_shared >> 3;
-    if (sbid >= n_tiles8 * 2) {
+    const int n_tiles  = I_shared >> kShShift;
+    if (sbid >= n_tiles * 2) {
         detail::pdl_wait<USE_PDL>();
         detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
-    const int is_w3 = (sbid >= n_tiles8) ? 1 : 0;
-    const int t8    = is_w3 ? (sbid - n_tiles8) : sbid;
-    const int n_cta = t8 * 8;
+    const int is_w3 = (sbid >= n_tiles) ? 1 : 0;
+    const int tile  = is_w3 ? (sbid - n_tiles) : sbid;
+    const int n_cta = tile * SH_COLS;
     const int nb    = n_cta >> 5;
     const uint8_t* W_fp8 = is_w3 ? W3_fp8 : W1_fp8;
     const uint8_t* W_sc  = is_w3 ? W3_scale : W1_scale;
@@ -6984,7 +7024,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
 
     auto issue_b = [&](int kb0, int st) {
         #pragma unroll
-        for (int u = tid; u < 8 * K_U4; u += THREADS) {
+        for (int u = tid; u < SH_COLS * K_U4; u += THREADS) {
             const int lr  = u >> K_U4_SH;
             const int c16 = u & (K_U4 - 1);
             detail::cp_async_16b_pol(
@@ -7048,6 +7088,8 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     const int ar      = (M_SMEM == 8) ? (lane & 7) : (lane & 15);
     const int a_lc    = lane >> 4;
     const int sfa_row = (M_SMEM == 8) ? g : ((t & 1) ? (g + 8) : g);
+    int m_tile = warp_id, n_tile = 0;
+    if constexpr (SH_COLS == 16) { m_tile = warp_id % T_M; n_tile = warp_id / T_M; }
     for (int step = 0; step < n_steps; ++step) {
         const int cur      = step % STAGES;
         const int nxt_step = step + (STAGES - 1);
@@ -7061,15 +7103,15 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
             detail::cp_async_wait0();
         }
         __syncthreads();
-        if (warp_id < T_M) {
-            const int m_base = warp_id * 16;
+        if (warp_id < kShWarps) {
+            const int m_base = m_tile * 16;
             #pragma unroll
             for (int kb_in = 0; kb_in < K_BLKS_STEP; ++kb_in) {
                 uint32_t a0, a1, a2, a3;
                 detail::ldmatrix_x4(a0, a1, a2, a3, &sm.main.smA[cur][m_base + ar][(kb_in * 2 + a_lc) ^ (ar & 7)]);
                 if constexpr (M_SMEM == 8) { a1 = 0u; a3 = 0u; }
-                const uint32_t b0 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][g][(kb_in * 2 + 0) ^ (g & 7)])[t];
-                const uint32_t b1 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][g][(kb_in * 2 + 1) ^ (g & 7)])[t];
+                const uint32_t b0 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][n_tile * 8 + g][(kb_in * 2 + 0) ^ (g & 7)])[t];
+                const uint32_t b1 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][n_tile * 8 + g][(kb_in * 2 + 1) ^ (g & 7)])[t];
                 detail::mma_m16n8k32_e4m3_e4m3(
                     d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
                     sm.main.smSFA[cur][m_base + sfa_row][kb_in], sm.main.smSFB[cur][kb_in]);
@@ -7078,10 +7120,10 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
         if (step + 1 < n_steps) __syncthreads();
     }
 
-    if (warp_id < T_M) {
-        const int m_base = warp_id * 16;
+    if (warp_id < kShWarps) {
+        const int m_base = m_tile * 16;
         float* dst_base = scratch_gu + static_cast<size_t>(is_w3) * M * I_shared;
-        const int c0 = n_cta + t * 2;
+        const int c0 = n_cta + n_tile * 8 + t * 2;
         if (m_base + g < M) {
             dst_base[static_cast<size_t>(m_base + g) * I_shared + c0]     = d0;
             dst_base[static_cast<size_t>(m_base + g) * I_shared + c0 + 1] = d1;
@@ -7096,7 +7138,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = detail::last_arrival(blk_arrive_ctr + nb, 8u);
+        sm_is_last = detail::last_arrival(blk_arrive_ctr + nb, 64u / SH_COLS);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -7132,22 +7174,26 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router,
     float* router_raw_out,
     int M, int K, cudaStream_t stream,
-    int pdl_override = -1
+    int pdl_override = -1, int one_wave_override = -1
 ) {
     const BinvCoschedGridSpec spec = compute_binv_cosched_grid(M, I_shared, K);
     if (!spec.valid) return cudaErrorInvalidValue;
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
-    const dim3 grid(static_cast<unsigned int>(spec.total_ctas));
+    const CoschedGrid layout = binv_cosched_grid_for(
+        spec, one_wave_override < 0 ? router_one_wave_mask() : static_cast<unsigned>(one_wave_override));
+    const dim3 grid(static_cast<unsigned int>(binv_cosched_ctas(spec, layout)));
 
-    auto dispatch = [&](auto m_tag, auto ks_tag, auto st_tag) {
+    auto dispatch = [&](auto m_tag, auto ks_tag, auto st_tag, auto sm_tag, auto cols_tag) {
         constexpr int MS = decltype(m_tag)::value;
         constexpr int KS = decltype(ks_tag)::value;
         constexpr int ST = decltype(st_tag)::value;
+        constexpr int SM = decltype(sm_tag)::value;
+        constexpr int CO = decltype(cols_tag)::value;
         if constexpr (MS <= 16) {
             if (use_pdl) {
                 return detail::launch_pdl_kernel<true>(
                     grid, dim3(128), 0, stream,
-                    rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, true, false>,
+                    rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, true, false, SM, CO>,
                     A_fp8, A_sc, W1_fp8, W1_sc, W3_fp8, W3_sc, scratch_gu, blk_arrive_ctr,
                     sh_out_fp8, sh_out_sc, I_shared, X_bf16, W_router,
                     static_cast<const void*>(nullptr), 0u, router_raw_out,
@@ -7158,7 +7204,7 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
                     static_cast<int32_t*>(nullptr), static_cast<uint32_t*>(nullptr), M, K);
             }
         }
-        rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, false, false><<<grid, 128, 0, stream>>>(
+        rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, false, false, SM, CO><<<grid, 128, 0, stream>>>(
             A_fp8, A_sc, W1_fp8, W1_sc, W3_fp8, W3_sc, scratch_gu, blk_arrive_ctr,
             sh_out_fp8, sh_out_sc, I_shared, X_bf16, W_router,
             nullptr, 0u, router_raw_out,
@@ -7171,15 +7217,22 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     // M 9..16 : M_SMEM=16, K_STEP=8,  STAGES=3 (18.9 KiB SMEM -> 5 CTAs/SM = 240 cap, 192 CTAs 1-wave!)
     // M 17..32: M_SMEM=32, K_STEP=8,  STAGES=2 (21.0 KiB SMEM -> 4 CTAs/SM = 192 CTAs 1-wave, 2 MMA warps!)
     // M 33..48: M_SMEM=48, K_STEP=8,  STAGES=2 (29.5 KiB SMEM -> 3 CTAs/SM, 3 MMA warps, 1x weight read!)
-    if (spec.m_smem == 8) {
-        return dispatch(std::integral_constant<int, 8>{},  std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{});
-    } else if (spec.m_smem == 16) {
-        return dispatch(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{});
-    } else if (spec.m_smem == 32) {
-        return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{});
-    } else {
-        return dispatch(std::integral_constant<int, 48>{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{});
-    }
+    // At width 768 the first two run with five CTAs per SM (94.3 KB), the third with 16-column tiles (25.1 KB each).
+    using std::integral_constant;
+    constexpr integral_constant<int, 8> i8{};
+    constexpr integral_constant<int, 16> i16{};
+    constexpr integral_constant<int, 32> i32{};
+    constexpr integral_constant<int, 48> i48{};
+    constexpr integral_constant<int, 2> i2{};
+    constexpr integral_constant<int, 3> i3{};
+    constexpr integral_constant<int, 4> i4{};
+    constexpr integral_constant<int, 5> i5{};
+    if (layout == CoschedGrid::Five) return spec.m_smem == 8 ? dispatch(i8, i16, i2, i5, i8) : dispatch(i16, i8, i3, i5, i8);
+    if (layout == CoschedGrid::Wide16) return dispatch(i32, i8, i2, i3, i16);
+    if (spec.m_smem == 8)  return dispatch(i8, i16, i2, i4, i8);
+    if (spec.m_smem == 16) return dispatch(i16, i8, i3, i4, i8);
+    if (spec.m_smem == 32) return dispatch(i32, i8, i2, i4, i8);
+    return dispatch(i48, i8, i2, i3, i8);
 }
 
 inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_p17e(

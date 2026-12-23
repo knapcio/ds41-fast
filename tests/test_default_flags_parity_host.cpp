@@ -114,6 +114,7 @@ int main() {
         "DS41_C1_W2",
         "DS41_ROUTER_SHARED_LDG256",
         "DS41_ROUTER_SORT4",
+        "DS41_TP3_ROUTER_ONE_WAVE",
         "DS41_DECODE_M32_FAST",
         "DS41_FORCE_PREFILL_FAST",
         "DS41_PREFILL_W1W3_PIPE",

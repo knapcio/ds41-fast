@@ -64,6 +64,47 @@ void test_binv_cosched_policy_and_grid() {
     assert(s512.valid && s512.router_ctas == 48 && s512.shared_ctas == 128 && s512.total_ctas == 176 && s512.m_smem == 8);
 }
 
+// DS41_TP3_ROUTER_ONE_WAVE: width 768 gets a grid that fits on 48 SMs at once, width 576 never changes.
+void test_one_wave_grid() {
+    using namespace ds41::decode_fused;
+
+    assert(parse_router_one_wave(nullptr) == 1u && parse_router_one_wave("") == 1u);
+    for (unsigned v = 0; v <= 3u; ++v) {
+        const char text[] = {static_cast<char>('0' + v), '\0'};
+        assert(parse_router_one_wave(text) == v);
+    }
+    for (const char* bad : {"4", "9", "-1", "01", "10", "on", " 1"}) assert(parse_router_one_wave(bad) == 0u);
+
+    // Shared memory of one CTA as the kernel declares it: two or three stages of A and B rows with their scales.
+    const auto smem = [](int stages, int rows, int cols, int step) {
+        return (stages * ((rows + cols) * step * 32 + (rows + 1) * step) + 15) / 16 * 16 + 4;
+    };
+    constexpr int kSms = 48, kSmemPerSm = 100 * 1024;
+    for (int m = 0; m <= 64; ++m) {
+        for (unsigned mask = 0; mask <= 3u; ++mask) {
+            for (int width : {512, 576, 1152, 2304})
+                assert(binv_cosched_grid_for(compute_binv_cosched_grid(m, width, 5120), mask) == CoschedGrid::Base);
+            const auto s576 = compute_binv_cosched_grid(m, 576, 5120);
+            assert(binv_cosched_ctas(s576, CoschedGrid::Base) == s576.total_ctas);
+
+            const auto s = compute_binv_cosched_grid(m, 768, 5120);
+            const CoschedGrid g = binv_cosched_grid_for(s, mask);
+            const int ctas = binv_cosched_ctas(s, g);
+            if (m >= 1 && m <= 16 && (mask & 1u)) {
+                assert(g == CoschedGrid::Five && ctas == 240 && ctas == 5 * kSms);
+                assert(5 * (m <= 8 ? smem(2, 8, 8, 16) : smem(3, 16, 8, 8)) <= kSmemPerSm);
+            } else if (m >= 17 && m <= 32 && (mask & 2u)) {
+                assert(g == CoschedGrid::Wide16 && ctas == 144 && ctas == 3 * kSms);
+                assert(3 * smem(2, 32, 16, 8) <= kSmemPerSm && 5 * smem(2, 32, 8, 8) > kSmemPerSm);
+            } else {
+                assert(g == CoschedGrid::Base && ctas == s.total_ctas);
+            }
+        }
+    }
+    // As ptxas reports them.
+    assert(smem(2, 8, 8, 16) == 16676 && smem(3, 16, 8, 8) == 18852 && smem(2, 32, 8, 8) == 21012 && smem(2, 32, 16, 8) == 25108);
+}
+
 void test_early_w2_policy() {
     using namespace ds41::decode_moe_lpt;
 
@@ -208,6 +249,7 @@ void simulate_early_w2_state_machine(bool inplace_ticket, int n_act, int n_w1_ti
 
 int main() {
     test_binv_cosched_policy_and_grid();
+    test_one_wave_grid();
     test_early_w2_policy();
 
     // Stress both Lock-Free (INPLACE_TICKET=false) and In-Place Ticket (=true)
