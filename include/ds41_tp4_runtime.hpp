@@ -688,6 +688,10 @@ public:
     bool truncate_slot(int slot_id, int new_len, cudaStream_t stream = nullptr, bool device_committed = false);
     bool queue_c1_rollback(const c1_pipe::Plan& plan, c1_pipe::Device* dev, cudaStream_t stream);
     bool ensure_compressed_capacity(int slot_id, int src_idx, int min_comp_len, cudaStream_t stream);
+    int  slot_page_count(int slot_id, int src_idx) const noexcept;
+    void rollback_compressed_capacity(int slot_id, int src_idx, int old_pages, int old_comp_len, cudaStream_t stream);
+    bool ensure_compressed_capacity_all_sources(
+        int slot_id, const int min_comp_len[kNumKvSources], cudaStream_t stream, bool update_comp_len = false);
     // Pass 15G / Pass 16N: Exact 0-ULP Copy-On-Write Multi-Branch (`F in 1..4`) Fork Slot Lifecycle (`B == 1`, `M <= 8`)
     static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches;
     bool prepare_fork_slot(int src_slot, int fork_slot, int base_pos, int j_star, cudaStream_t stream);

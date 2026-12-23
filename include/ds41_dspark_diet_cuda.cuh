@@ -18,6 +18,7 @@
 // ============================================================================
 
 #include "ds41_dspark_diet.hpp"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_dspark_int8_head.cuh"
@@ -1160,9 +1161,7 @@ void dspark_shared_w1w3_swiglu_quant_mxfp4_p20a_kernel(
     __shared__ int sm_is_last;
     const int arrive_idx = mt * n_blocks + nb;
     if (tid == 0) {
-        const uint32_t prev = atomicAdd(blk_arrive + arrive_idx, 1u);
-        if (prev == 7u) { blk_arrive[arrive_idx] = 0u; sm_is_last = 1; }
-        else sm_is_last = 0;
+        sm_is_last = ds41::prim::last_arrival_gpu(blk_arrive + arrive_idx, 8u) ? 1 : 0;
     }
     __syncthreads();
     if (!sm_is_last) return;

@@ -1111,6 +1111,28 @@ static void test_startup_agreement_and_ring4_parity() {
     }
 }
 
+static void test_deadline_cut_steps_back_from_engram_l14() {
+    // Regression: when a deadline cut lands on forbidden Engram L14 and an earlier legal cut
+    // (L13) is still ahead of `next_layer`, step backward to L13 rather than forward to L15.
+    ps::Config cfg{};
+    cfg.enabled = true;
+    cfg.adaptive = true;
+    cfg.min_rows = 2048;
+    ps::CostModel cost{};
+    const ps::Chunk k{16384, false, true, 0};
+    const double l = cost.layer_ms(k.rows);
+    // From next_layer=10, pieces 10..13 cost 4*l (fits), adding piece 14 makes 5*l (exceeds).
+    const double budget_4_5 = 4.5 * l;
+    const double slack = budget_4_5 + 1.2 * cost.decode_ms + cost.overhead_ms + 16.0;
+    const uint32_t queued_cut = ps::plan_cut(cfg, cost, 10, k, 2, slack, /*queued=*/true);
+    CHECK(queued_cut == (1u << 13));
+    // From next_layer=13, min_cut is 14 (cannot step backward), so it must advance to 15.
+    const double budget_1_5 = 1.5 * l;
+    const double slack13 = budget_1_5 + 1.2 * cost.decode_ms + cost.overhead_ms + 16.0;
+    const uint32_t cut13 = ps::plan_cut(cfg, cost, 13, k, 2, slack13, /*queued=*/true);
+    CHECK(cut13 == (1u << 15));
+}
+
 int main() {
     test_masks();
     test_parking();
@@ -1125,6 +1147,7 @@ int main() {
     test_rank_uniform_pingpong_eligibility();
     test_exact_prefix_hit_decoder_classification();
     test_startup_agreement_and_ring4_parity();
+    test_deadline_cut_steps_back_from_engram_l14();
     std::puts("PASS prefill slice host");
     return 0;
 }

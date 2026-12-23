@@ -480,7 +480,10 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             field_diff = true;
         }
         if (rr.binary_digest_u64 != r0.binary_digest_u64) {
-            detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "binary_digest_u64", r0.binary_digest_u64, rr.binary_digest_u64));
+            detail::append_err(
+                report,
+                detail::fmt_u64_hex_mismatch(r, "binary_digest_u64", r0.binary_digest_u64, rr.binary_digest_u64) +
+                    " (check engine build/env parity and per-rank DS41_PREFILL_CHUNK MemAvailable clamp)");
             field_diff = true;
         }
         if (rr.engram_digest_u64 != r0.engram_digest_u64) {

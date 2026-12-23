@@ -1051,13 +1051,11 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     if (local_tid == 0) {
         __threadfence();
         const uint32_t ep = sm_ep;
-        const uint32_t prev = atomicAdd(&scratch->arrive[m], 1u);
-        if (prev == static_cast<uint32_t>(CTAS_PER_ROW - 1)) {
+        if (ds41::prim::last_arrival_gpu(&scratch->arrive[m], static_cast<uint32_t>(CTAS_PER_ROW))) {
             is_last = true;
             const double tot_x = detail::sum_20_warps_canonical_cg(scratch->sq_x[m]);
             const float inv_rms = static_cast<float>(1.0 / sqrt(tot_x / static_cast<double>(H) + static_cast<double>(eps)));
             scratch->inv_rms[m] = inv_rms;
-            scratch->arrive[m]  = 0u;
             sm_inv_rms = inv_rms;
             // Release all peer CTAs immediately BEFORE computing `out_rsqrt[m]`!
             detail::st_release_gpu_u32(&scratch->epoch[m], ep + 1u);
@@ -1400,13 +1398,11 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
     if (local_tid == 0) {
         __threadfence();
         const uint32_t ep = sm_ep;
-        const uint32_t prev = atomicAdd(&scratch->arrive[m], 1u);
-        if (prev == static_cast<uint32_t>(CTAS_PER_ROW - 1)) {
+        if (ds41::prim::last_arrival_gpu(&scratch->arrive[m], static_cast<uint32_t>(CTAS_PER_ROW))) {
             is_last = true;
             const double tot_x = detail::sum_20_warps_canonical_cg(scratch->sq_x[m]);
             const float inv_rms = static_cast<float>(1.0 / sqrt(tot_x / static_cast<double>(H) + static_cast<double>(eps)));
             scratch->inv_rms[m] = inv_rms;
-            scratch->arrive[m]  = 0u;
             sm_inv_rms = inv_rms;
             detail::st_release_gpu_u32(&scratch->epoch[m], ep + 1u);
         } else {

@@ -240,15 +240,26 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             if (c_need > mx) mx = c_need;
             kv_pool_.csa2_certs().note_write(h_slot_ids[m], src_idx, h_positions[m] / ratio);
         }
+        struct KvCapUndo { int slot; int old_pages; int old_comp_len; int new_comp_len; };
+        std::vector<KvCapUndo> kv_undos;
+        kv_undos.reserve(max_c_per_slot.size());
         for (const auto& [slot, c_need] : max_c_per_slot) {
             if (c_need > 0) {
+                const int old_pages = kv_pool_.slot_page_count(slot, src_idx);
+                const int old_comp  = kv_pool_.slot_comp_len(slot, src_idx);
                 if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, s)) {
+                    for (auto it = kv_undos.rbegin(); it != kv_undos.rend(); ++it) {
+                        kv_pool_.rollback_compressed_capacity(it->slot, src_idx, it->old_pages, it->old_comp_len, s);
+                    }
                     if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
                     return false;
                 }
-                if (c_need > kv_pool_.slot_comp_len(slot, src_idx)) {
-                    kv_pool_.set_slot_comp_len(slot, src_idx, c_need);
-                }
+                kv_undos.push_back(KvCapUndo{slot, old_pages, old_comp, c_need});
+            }
+        }
+        for (const auto& u : kv_undos) {
+            if (u.new_comp_len > kv_pool_.slot_comp_len(u.slot, src_idx)) {
+                kv_pool_.set_slot_comp_len(u.slot, src_idx, u.new_comp_len);
             }
         }
     }

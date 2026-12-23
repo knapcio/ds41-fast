@@ -783,7 +783,8 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
     const int32_t rows = prompt_len - hit;
     const int32_t c = long_lane_chunk(chunk);
     const int32_t n = (rows + c - 1) / c;
-    const int32_t cands[2] = {rows - (n - 1) * c, (rows + n - 1) / n};
+    const int32_t rest = rows - (n - 1) * c;
+    const int32_t cands[3] = {rest, (rows + n - 1) / n, (n >= 2) ? ((c + rest + 1) / 2) : rest};
     for (int32_t f : cands) {
         if (continuation_chunks_in_class(rows, f, chunk, cls, th)) {
             r.verdict = CkptGate::kAllow;

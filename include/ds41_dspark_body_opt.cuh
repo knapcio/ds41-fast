@@ -999,9 +999,7 @@ __global__ __launch_bounds__(128, 4) void dspark_mhc_project_sinkhorn_kernel(
     __shared__ int sm_is_last;
     if (tid == 0) {
         const uint32_t total_ctas = gridDim.x * gridDim.y * gridDim.z;
-        const uint32_t prev = atomicAdd(arrive_ctr, 1u);
-        if (prev + 1u == total_ctas) { *arrive_ctr = 0u; sm_is_last = 1; }
-        else sm_is_last = 0;
+        sm_is_last = ds41::prim::last_arrival_gpu(arrive_ctr, total_ctas) ? 1 : 0;
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -1397,9 +1395,7 @@ void dspark_shared_w1w3_swiglu_quant_m32_kernel(
     __shared__ int sm_is_last;
     const int arrive_idx = mt * n_blocks + nb;
     if (tid == 0) {
-        const uint32_t prev = atomicAdd(blk_arrive + arrive_idx, 1u);
-        if (prev == 7u) { blk_arrive[arrive_idx] = 0u; sm_is_last = 1; }
-        else sm_is_last = 0;
+        sm_is_last = ds41::prim::last_arrival_gpu(blk_arrive + arrive_idx, 8u) ? 1 : 0;
     }
     __syncthreads();
     if (!sm_is_last) return;

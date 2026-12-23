@@ -712,9 +712,7 @@ __device__ __forceinline__ void signal_wormhole_cta_done(
         __threadfence_system();
         __syncthreads();
         if (threadIdx.x == 0u) {
-            const uint32_t prev = atomicAdd(&wh_sink.wave_sync->wob_wave_done[wave], 1u);
-            if (prev + 1u == expected_wave_ctas) {
-                wh_sink.wave_sync->wob_wave_done[wave] = 0u;
+            if (ds41::prim::last_arrival_gpu(&wh_sink.wave_sync->wob_wave_done[wave], expected_wave_ctas)) {
                 __threadfence_system();
                 ds41::comm::ds41_st_rel_sys_u64(
                     &wh_sink.ring_ctrl->slots[wh_sink.ring_ds->active_slot_idx].gpu_wave_ready_seq[wave].seq,
@@ -725,9 +723,7 @@ __device__ __forceinline__ void signal_wormhole_cta_done(
         __threadfence();
         __syncthreads();
         if (threadIdx.x == 0u) {
-            const uint32_t prev = atomicAdd(&wh_sink.wave_sync->shared_wave_ctas[wave], 1u);
-            if (prev + 1u == expected_wave_ctas) {
-                wh_sink.wave_sync->shared_wave_ctas[wave] = 0u;
+            if (ds41::prim::last_arrival_gpu(&wh_sink.wave_sync->shared_wave_ctas[wave], expected_wave_ctas)) {
                 const uint32_t next_ep = wh_sink.wave_sync->shared_wave_ready[wave] + 1u;
                 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                 asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&wh_sink.wave_sync->shared_wave_ready[wave]), "r"(next_ep) : "memory");
@@ -751,8 +747,7 @@ __device__ __forceinline__ void signal_done_flag_cta(
         const uint32_t total_ctas = static_cast<uint32_t>(gridDim.x) *
                                     static_cast<uint32_t>(gridDim.y) *
                                     static_cast<uint32_t>(gridDim.z);
-        if (atomicAdd(done_arrive_ctr, 1u) + 1u == total_ctas) {
-            *done_arrive_ctr = 0u;
+        if (ds41::prim::last_arrival_gpu(done_arrive_ctr, total_ctas)) {
             #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
             asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(done_flag), "r"(1u) : "memory");
             #else

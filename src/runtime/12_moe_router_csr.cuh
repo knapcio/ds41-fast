@@ -457,9 +457,7 @@ __global__ __launch_bounds__(256, 2) void rt_router_gemv_topk6_csr_fused_kernel(
     __syncthreads();
     __shared__ int sm_is_last;
     if (tid == 0) {
-        const uint32_t prev = atomicAdd(out_work_ctr + 26, 1u);
-        if (prev + 1u == gridDim.x) {
-            out_work_ctr[26] = 0u;
+        if (ds41::prim::last_arrival_gpu(out_work_ctr + 26, gridDim.x)) {
             out_work_ctr[0] = 0u;
             out_work_ctr[1] = 0u;
             sm_is_last = 1;

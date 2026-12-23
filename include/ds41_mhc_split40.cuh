@@ -296,13 +296,7 @@ void rt_mhc_project_hilo_tc_split40_kernel(
         __shared__ int sm_is_last;
         if (tid == 0) {
             const uint32_t total_ctas = gridDim.x * gridDim.y * gridDim.z;
-            const uint32_t prev = atomicAdd(arrive_ctr, 1u);
-            if (prev + 1u == total_ctas) {
-                *arrive_ctr = 0u;
-                sm_is_last = 1;
-            } else {
-                sm_is_last = 0;
-            }
+            sm_is_last = ds41::prim::last_arrival_gpu(arrive_ctr, total_ctas) ? 1 : 0;
         }
         __syncthreads();
         if (sm_is_last) {

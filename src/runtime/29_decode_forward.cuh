@@ -1324,24 +1324,39 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
 
             // 2. Pre-ensure compressed KV page table capacity for all KV source layers BEFORE graph launch!
+            //    Commit `slot_comp_len` only after every slot+source succeeds; roll back earlier allocations on OOM.
             static constexpr int kKvSrcLayers[4] = {2, 8, 14, 20};
+            struct KvCapUndo { int slot; int src; int old_pages; int old_comp_len; int new_comp_len; };
+            std::vector<KvCapUndo> kv_undos;
+            kv_undos.reserve(static_cast<size_t>(M) * 4u);
             for (int lid : kKvSrcLayers) {
                 if (lid < cfg_.start_layer || lid >= cfg_.end_layer || !weights_->has_layer(lid)) continue;
                 const int ratio = compress_ratio_for_layer(lid);
                 const int src_idx = kv_source_index_for_layer(lid);
                 if (ratio <= 0 || src_idx < 0) continue;
                 for (int m = 0; m < M; ++m) {
+                    const int slot = slot_ids[m];
                     const int c_need = (positions[m] + 1) / ratio;
-                    kv_pool_.csa2_certs().note_write(slot_ids[m], src_idx, positions[m] / ratio);
+                    kv_pool_.csa2_certs().note_write(slot, src_idx, positions[m] / ratio);
                     if (c_need > 0) {
-                        if (!kv_pool_.ensure_compressed_capacity(slot_ids[m], src_idx, c_need, stream_)) {
+                        const int old_pages = kv_pool_.slot_page_count(slot, src_idx);
+                        const int old_comp  = kv_pool_.slot_comp_len(slot, src_idx);
+                        if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, stream_)) {
+                            for (auto it = kv_undos.rbegin(); it != kv_undos.rend(); ++it) {
+                                kv_pool_.rollback_compressed_capacity(it->slot, it->src, it->old_pages, it->old_comp_len, stream_);
+                            }
                             if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
                             return false;
                         }
-                        if (c_need > kv_pool_.slot_comp_len(slot_ids[m], src_idx)) {
-                            kv_pool_.set_slot_comp_len(slot_ids[m], src_idx, c_need);
+                        if (kv_pool_.slot_page_count(slot, src_idx) != old_pages || c_need > old_comp) {
+                            kv_undos.push_back(KvCapUndo{slot, src_idx, old_pages, old_comp, c_need});
                         }
                     }
+                }
+            }
+            for (const auto& u : kv_undos) {
+                if (u.new_comp_len > kv_pool_.slot_comp_len(u.slot, u.src)) {
+                    kv_pool_.set_slot_comp_len(u.slot, u.src, u.new_comp_len);
                 }
             }
 

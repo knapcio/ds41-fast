@@ -780,6 +780,23 @@ DS41_PRIM void pdl_launch_dependents() {
     }
 }
 
+// GPU-scope acquire-release CTA arrival barrier helper.
+// A CTA barrier (__syncthreads) publishes all producers in this CTA to its leader;
+// the atom.acq_rel.gpu chain joins all CTAs' writes at the final arriving leader,
+// which resets *counter = 0 and returns true. Reuse is stream-ordered.
+DS41_PRIM bool last_arrival_gpu(uint32_t* counter, uint32_t expected) {
+    uint32_t prev = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(prev) : "l"(counter) : "memory");
+#else
+    prev = atomicAdd(counter, 1u);
+#endif
+    if (prev + 1u != expected) return false;
+    *counter = 0u;
+    return true;
+}
+
 } // namespace ds41::prim
 
 #undef DS41_PRIM

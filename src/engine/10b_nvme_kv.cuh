@@ -643,9 +643,11 @@ inline bool nvme_kv_apply_restore_locked(
         if (snap.dspark_win_valid_count > 0) snap.dspark_win_kv_bf16.resize(static_cast<size_t>(snap.dspark_num_layers) * ring);
     }
     const cudaStream_t es = engine->tp4_runtime.stream();
+    int need_comp[ds41::kNumKvSources];
     for (int src = 0; src < ds41::kNumKvSources; ++src) {
-        if (!pool.ensure_compressed_capacity(c.slot, src, m.len / ds41::kKvCompressRatios[src], es)) return fail("no KV pages");
+        need_comp[src] = m.len / ds41::kKvCompressRatios[src];
     }
+    if (!pool.ensure_compressed_capacity_all_sources(c.slot, need_comp, es)) return fail("no KV pages");
     auto mark_sync_failed = [&]() noexcept {
         if (stream_sync_failed) *stream_sync_failed = true;
         if (t.gpu_sync_lost) t.gpu_sync_lost->store(true, std::memory_order_release);

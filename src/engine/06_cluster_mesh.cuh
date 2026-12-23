@@ -2439,9 +2439,12 @@ public:
         const bool has_p19c_suf  = (p19c_suffix_tbls != nullptr);
         const bool has_p25b_oco  = (p25b_oco_inv_tau != nullptr);
         const bool has_p25b_sp   = (p25b_sp_tbls != nullptr);
+        if (p25b_hfd_gate_enabled && p25b_hfd_any_allowed && !p25b_hfd_all_allowed &&
+            p25b_hfd_masked_slots == nullptr) {
+            return false;
+        }
         const bool has_p25b_hmask =
-            p25b_hfd_gate_enabled && p25b_hfd_any_allowed && !p25b_hfd_all_allowed &&
-            (p25b_hfd_masked_slots != nullptr);
+            p25b_hfd_gate_enabled && p25b_hfd_any_allowed && !p25b_hfd_all_allowed;
         const bool has_inline_trunc = pending_trunc_.has_pending();
         const uint32_t flags = (static_cast<uint32_t>(K) & 0xFFFFu) |
                                (has_sp ? 0x10000u : 0u) |
@@ -3327,6 +3330,33 @@ public:
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
 
+    static bool valid_ctrl_slot_id(int32_t s) noexcept {
+        return s >= 0 && s < ds41::kMaxSlots;
+    }
+    static bool valid_ctrl_slot_id_or_none(int32_t s) noexcept {
+        return s == -1 || valid_ctrl_slot_id(s);
+    }
+    static bool valid_ctrl_slots_vec(const std::vector<int32_t>& v) noexcept {
+        for (int32_t s : v) {
+            if (!valid_ctrl_slot_id(s)) return false;
+        }
+        return true;
+    }
+    static bool valid_ctrl_trunc_items(const std::vector<WireTruncateItem>& items) noexcept {
+        for (const auto& it : items) {
+            if (!valid_ctrl_slot_id(it.slot_id)) return false;
+        }
+        return true;
+    }
+    static bool valid_ctrl_fork_cmd(const WireForkCmd& fc) noexcept {
+        if (!valid_ctrl_slot_id(fc.src_slot)) return false;
+        if (fc.num_forks < 0 || fc.num_forks > ds41::ctrl::kMaxWireForkBranches) return false;
+        for (int32_t i = 0; i < fc.num_forks; ++i) {
+            if (!valid_ctrl_slot_id(fc.fork_slot[i])) return false;
+        }
+        return true;
+    }
+
     // Shared command deserializer used identically by BOTH Rail-0 RDMA ctrl and buffered TCP ctrl!
     template <typename ByteReader>
     WorkerPollStatus parse_ctrl_cmd_body(
@@ -3380,7 +3410,7 @@ public:
             return WorkerPollStatus::CmdPrefillResume;
         }
         if (hdr.op == CMD_RESET_SLOT) {
-            if (hdr.flags > 2u) {
+            if (hdr.flags > 2u || hdr.count >= static_cast<uint32_t>(ds41::kMaxSlots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3389,11 +3419,19 @@ public:
             return WorkerPollStatus::CmdResetSlot;
         }
         if (hdr.op == CMD_CHECKPOINT_SLOT) {
+            if (hdr.count >= static_cast<uint32_t>(ds41::kMaxSlots)) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
             out_slot_id = static_cast<int32_t>(hdr.count);
             out_spec_k = static_cast<int32_t>(hdr.flags); // carries ckpt_id
             return WorkerPollStatus::CmdCheckpointSlot;
         }
         if (hdr.op == CMD_ADOPT_PARKED) {
+            if (hdr.count >= static_cast<uint32_t>(ds41::kMaxSlots)) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
             out_slot_id = static_cast<int32_t>(hdr.count);
             out_spec_k = static_cast<int32_t>(hdr.flags); // carries ckpt_id
             int32_t new_len = 0;
@@ -3404,7 +3442,8 @@ public:
             out_positions.assign(1u, new_len);
             if (ds41::prefix_resume::adopt_has_payload(hdr.flags)) {
                 int32_t extra[2] = {0, -1}; // keep_len, donor_slot
-                if (!reader.read_exact(extra, sizeof(extra))) {
+                if (!reader.read_exact(extra, sizeof(extra)) ||
+                    !valid_ctrl_slot_id_or_none(extra[1])) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -3460,6 +3499,10 @@ public:
             return WorkerPollStatus::CmdKvVmmSync;
         }
         if (hdr.op == CMD_EVICT_PARKED) {
+            if (hdr.count >= static_cast<uint32_t>(ds41::kMaxSlots)) {
+                poison_and_abort_ctrl();
+                return WorkerPollStatus::Error;
+            }
             out_slot_id = static_cast<int32_t>(hdr.count);
             const auto evict_mode = ds41::ctrl::validate_evict_parked_wire(
                 hdr.flags, hdr.prompt_total_len, worker_kv_vmm_last_tx_id_, /*check_monotonic=*/true);
@@ -3477,6 +3520,10 @@ public:
             return WorkerPollStatus::CmdEvictParked;
         }
         if (hdr.op == CMD_SAMPLE_FROM_HIDDEN) {
+            if (hdr.count >= static_cast<uint32_t>(ds41::kMaxSlots)) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
             out_slot_id = static_cast<int32_t>(hdr.count);
             int32_t pos = 0;
             WireSampleParams wsp{};
@@ -3503,6 +3550,7 @@ public:
             if (!reader.read_exact(out_slots.data(), static_cast<size_t>(B) * sizeof(int32_t)) ||
                 !reader.read_exact(out_positions.data(), static_cast<size_t>(B) * sizeof(int32_t)) ||
                 !reader.read_exact(wsps.data(), static_cast<size_t>(B) * sizeof(WireSampleParams)) ||
+                !valid_ctrl_slots_vec(out_slots) ||
                 !reader.exhausted()) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
@@ -3531,7 +3579,8 @@ public:
             out_has_sp = (hdr.flags & 0x10000u) != 0;
             if (!reader.read_exact(out_slots.data(), B * sizeof(int32_t)) ||
                 !reader.read_exact(out_tokens.data(), B * sizeof(int32_t)) ||
-                !reader.read_exact(out_positions.data(), B * sizeof(int32_t))) {
+                !reader.read_exact(out_positions.data(), B * sizeof(int32_t)) ||
+                !valid_ctrl_slots_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3614,7 +3663,9 @@ public:
                 bool has_tf = false;
                 WireForkCmd tf_cmd{};
                 if (!ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd>::read_inline_trailer(
-                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxSlots))) {
+                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxSlots)) ||
+                    !valid_ctrl_trunc_items(out_trunc_items) ||
+                    (has_tf && !valid_ctrl_fork_cmd(tf_cmd))) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -3626,7 +3677,8 @@ public:
         }
         if (hdr.op == CMD_PREPARE_FORK || hdr.op == CMD_FINISH_FORK) {
             WireForkCmd fc{};
-            if (!reader.read_exact(&fc, sizeof(WireForkCmd))) {
+            if (!reader.read_exact(&fc, sizeof(WireForkCmd)) ||
+                !valid_ctrl_fork_cmd(fc)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3644,7 +3696,8 @@ public:
             out_slots.resize(B);
             out_tokens.resize(B); // carries per-slot K
             if (!reader.read_exact(out_slots.data(), B * sizeof(int32_t)) ||
-                !reader.read_exact(out_tokens.data(), B * sizeof(int32_t))) {
+                !reader.read_exact(out_tokens.data(), B * sizeof(int32_t)) ||
+                !valid_ctrl_slots_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3660,14 +3713,16 @@ public:
             out_fwd_flags = hdr.flags;
             if (has_inline_fork) {
                 WireForkCmd fc{};
-                if (!reader.read_exact(&fc, sizeof(WireForkCmd))) {
+                if (!reader.read_exact(&fc, sizeof(WireForkCmd)) ||
+                    !valid_ctrl_fork_cmd(fc)) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
                 if (out_fork_cmd) *out_fork_cmd = fc;
             }
             out_trunc_items.resize(C);
-            if (C > 0u && !reader.read_exact(out_trunc_items.data(), C * sizeof(WireTruncateItem))) {
+            if ((C > 0u && !reader.read_exact(out_trunc_items.data(), C * sizeof(WireTruncateItem))) ||
+                !valid_ctrl_trunc_items(out_trunc_items)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3696,7 +3751,8 @@ public:
             out_prompt_total_len = hdr.prompt_total_len;
             if (!reader.read_exact(out_slots.data(), M * sizeof(int32_t)) ||
                 !reader.read_exact(out_tokens.data(), M * sizeof(int32_t)) ||
-                !reader.read_exact(out_positions.data(), M * sizeof(int32_t))) {
+                !reader.read_exact(out_positions.data(), M * sizeof(int32_t)) ||
+                !valid_ctrl_slots_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3727,7 +3783,8 @@ public:
                 std::vector<int32_t> tmp_slots(B_snap);
                 std::vector<int32_t> tmp_ks(B_snap);
                 if (!reader.read_exact(tmp_slots.data(), B_snap * sizeof(int32_t)) ||
-                    !reader.read_exact(tmp_ks.data(), B_snap * sizeof(int32_t))) {
+                    !reader.read_exact(tmp_ks.data(), B_snap * sizeof(int32_t)) ||
+                    !valid_ctrl_slots_vec(tmp_slots)) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -3736,7 +3793,8 @@ public:
             }
             if ((hdr.flags & kFwdFlagInlinePrepareFork) != 0u) {
                 WireForkCmd fc{};
-                if (!reader.read_exact(&fc, sizeof(WireForkCmd))) {
+                if (!reader.read_exact(&fc, sizeof(WireForkCmd)) ||
+                    !valid_ctrl_fork_cmd(fc)) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -3767,7 +3825,9 @@ public:
                 bool has_tf = false;
                 WireForkCmd tf_cmd{};
                 if (!ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd>::read_inline_trailer(
-                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxSlots))) {
+                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxSlots)) ||
+                    !valid_ctrl_trunc_items(out_trunc_items) ||
+                    (has_tf && !valid_ctrl_fork_cmd(tf_cmd))) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -3822,6 +3882,15 @@ public:
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
+            for (const auto& req : *out_bv_reqs) {
+                if (!valid_ctrl_slot_id_or_none(req.slot_id) ||
+                    !valid_ctrl_slot_id_or_none(req.kv_slot_id) ||
+                    !valid_ctrl_slot_id_or_none(req.fork_sib_slot) ||
+                    !valid_ctrl_slot_id_or_none(req.fork_sib_slot2)) {
+                    poisoned_ = true;
+                    return WorkerPollStatus::Error;
+                }
+            }
             if (has_sf) {
                 ds41::ot_fork::SparseForkSupport sf{};
                 if (!reader.read_exact(&sf, sizeof(sf))) {
@@ -3846,7 +3915,8 @@ public:
             std::vector<double> temps_d(N, 1.0);
             if (!reader.read_exact(out_slots.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
                 !reader.read_exact(out_tokens.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
-                !reader.read_exact(temps_d.data(), static_cast<size_t>(N) * sizeof(double))) {
+                !reader.read_exact(temps_d.data(), static_cast<size_t>(N) * sizeof(double)) ||
+                !valid_ctrl_slots_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -3869,7 +3939,8 @@ public:
             out_tokens.resize(N);
             if (!reader.read_exact(out_slots.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
                 !reader.read_exact(out_positions.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
-                !reader.read_exact(out_tokens.data(), static_cast<size_t>(N) * sizeof(int32_t))) {
+                !reader.read_exact(out_tokens.data(), static_cast<size_t>(N) * sizeof(int32_t)) ||
+                !valid_ctrl_slots_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4191,7 +4262,7 @@ public:
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
-            return parse_ctrl_cmd_body(
+            const WorkerPollStatus st = parse_ctrl_cmd_body(
                 hdr, reader, out_slot_id, out_spec_k, out_slots, out_tokens, out_positions,
                 out_sample_params, out_trunc_items, out_has_sp, out_fwd_flags, out_prompt_total_len,
                 out_bv_reqs, out_proposal_scales_u64, out_fork_cmd, out_snap_slots, out_snap_ks,
@@ -4199,6 +4270,11 @@ public:
                 out_p19c_tables, out_p19c_suffix_tbls,
                 out_p25b_oco_inv_tau, out_p25b_sp_tbls, out_p25b_hfd_masked_slots,
                 out_has_inline_trunc, out_has_inline_trunc_fork, out_inline_trunc_fork_cmd, out_draft_k);
+            if (st != WorkerPollStatus::Error && !reader.exhausted()) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            return st;
         };
 
         const bool has_abs_deadline = (recv_deadline_ms > 0);
@@ -4605,10 +4681,13 @@ public:
                 (void)flush_pending_truncate();
             }
             StepCmdHeader hdr{kCtrlMagic, CMD_SHUTDOWN, 0u, 0u, 0u};
-            for (int r = 1; r < world_size_; ++r) {
-                int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (fd >= 0) {
-                    (void)send_all(fd, &hdr, sizeof(hdr));
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            if (!broadcast_ctrl_packet(&hdr, sizeof(hdr), /*force_tcp=*/true, &dl)) {
+                for (int r = 1; r < world_size_; ++r) {
+                    int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
+                    if (fd >= 0) {
+                        (void)send_all_deadline(fd, &hdr, sizeof(hdr), dl);
+                    }
                 }
             }
         }

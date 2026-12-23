@@ -754,6 +754,7 @@ struct CoalescedTruncateState {
 
         InlineTruncateWireHdr thdr{};
         if (!reader.read_exact(&thdr, sizeof(thdr))) return false;
+        if ((thdr.flags & ~kInlineTruncFlagHasFinishFork) != 0u) return false;
         const bool has_f = (thdr.flags & kInlineTruncFlagHasFinishFork) != 0u;
         const uint32_t cnt = static_cast<uint32_t>(thdr.count);
         if ((cnt == 0u && !has_f) || cnt > max_items) return false;

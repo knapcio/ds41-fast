@@ -593,9 +593,10 @@ inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_laye
     if (cfg.force_mask != 0u) return cuts_after(cfg.force_mask, next_layer);
     if (!cfg.enabled || decoders <= 0 || k.rows < cfg.min_rows) return 0u;
     const double budget = prefill_budget_ms(cost, slack_ms);
+    const int min_cut = next_layer <= 0 ? kMinCutLayer : next_layer + 1;
     double acc = piece_ms(cost, next_layer, k);
     int deadline_cut = 0;
-    for (int l = next_layer <= 0 ? kMinCutLayer : next_layer + 1; l <= kMaxCutLayer; ++l) {
+    for (int l = min_cut; l <= kMaxCutLayer; ++l) {
         acc += piece_ms(cost, l, k);
         if (acc > budget) {
             deadline_cut = l;
@@ -606,6 +607,18 @@ inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_laye
         return deadline_cut > 0 ? (1u << deadline_cut) : 0u;
     }
     const bool tail = has_decoder_tail(k);
+    if (deadline_cut > 0) {
+        // Never push a deadline cut forward past a forbidden Engram boundary (e.g. L14 -> L15)
+        // when an earlier legal cut (e.g. L13) is still ahead of `next_layer`.
+        int back = deadline_cut;
+        while (back > min_cut && ((kEngramNoYieldMask >> back) & 1u) != 0u) --back;
+        if (((kEngramNoYieldMask >> back) & 1u) == 0u) {
+            deadline_cut = back;
+        } else {
+            while (deadline_cut < kMaxCutLayer && ((kEngramNoYieldMask >> deadline_cut) & 1u) != 0u) ++deadline_cut;
+            if (deadline_cut >= kMaxCutLayer && !tail) deadline_cut = 0;
+        }
+    }
     const int adapt_cut = queued ? 0 : adaptive_next_cut_layer(next_layer, k.rows, tail);
     // Treat adapt_cut == 0 as unrestricted so an earlier valid deadline_cut is never discarded.
     int chosen = 0;
@@ -615,7 +628,6 @@ inline uint32_t plan_cut(const Config& cfg, const CostModel& cost, int next_laye
         chosen = adapt_cut > 0 ? adapt_cut : deadline_cut;
     }
     if (chosen == 0) return 0u;
-    while (chosen < kMaxCutLayer && ((kEngramNoYieldMask >> chosen) & 1u) != 0u) ++chosen;
     if (chosen >= kMaxCutLayer) {
         chosen = tail ? kMaxCutLayer : 0;
     }

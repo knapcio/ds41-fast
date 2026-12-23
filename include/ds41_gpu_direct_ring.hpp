@@ -2546,7 +2546,9 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
         if (lane == 0u) {
             ok = (ds41_ring_load_fault_device(ctrl) == 0u) ? 1 : 0;
         }
-        return __shfl_sync(0xFFFFFFFFu, ok, 0) != 0;
+        const bool ok_res = __shfl_sync(0xFFFFFFFFu, ok, 0) != 0;
+        __syncwarp(0xFFFFFFFFu);
+        return ok_res;
     }
 
     const uint64_t prev_seq = next_seq - static_cast<uint64_t>(kGpuDirectRingSlots);
@@ -2572,7 +2574,9 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
             if (lane == 0u) {
                 faulted = (ds41_ring_load_fault_device(ctrl) != 0u) ? 1 : 0;
             }
-            return __shfl_sync(0xFFFFFFFFu, faulted, 0) == 0;
+            const bool ok_res = __shfl_sync(0xFFFFFFFFu, faulted, 0) == 0;
+            __syncwarp(0xFFFFFFFFu);
+            return ok_res;
         }
 #ifdef DS41_RING_TEST_POLL_HOOK
         if (lane == 0u && spins == 0u && ds41_ring_test_poll_entered_ptr != nullptr) {
@@ -2633,7 +2637,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
         }
     }
     fast_state = __shfl_sync(0xFFFFFFFFu, fast_state, 0);
-    if (fast_state == 1) return true;
+    if (fast_state == 1) { __syncwarp(0xFFFFFFFFu); return true; }
     if (fast_state < 0)  return false;
 
     if (fast_state == 2) {
@@ -2650,6 +2654,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
                 ds41_st_rel_gpu_u32(&ds->fault_cached, 1u);
             }
         }
+        __syncwarp(0xFFFFFFFFu);
         return ok;
     }
 
@@ -2676,7 +2681,9 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
         }
         ok_i = (!timed_out && ds41_ld_acq_gpu_u32(&ds->fault_cached) == 0u) ? 1 : 0;
     }
-    return __shfl_sync(0xFFFFFFFFu, ok_i, 0) != 0;
+    const bool ok_res = __shfl_sync(0xFFFFFFFFu, ok_i, 0) != 0;
+    __syncwarp(0xFFFFFFFFu);
+    return ok_res;
 }
 
 // Pass 11C: Dedicated 1-warp (or 1-thread) Direct-MR send-credit wait (`<<<1, 32>>>` or `<<<1, 1>>>`).

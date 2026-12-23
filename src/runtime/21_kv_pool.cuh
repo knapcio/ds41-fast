@@ -888,9 +888,11 @@ bool Ds41KvPool::queue_c1_rollback(const c1_pipe::Plan& p, c1_pipe::Device* dev,
     // A continuation may cross a page boundary beyond the last primary row.
     // The engine preflights this growth before preparing the private pages.
     if (p.span > p.primary) {
+        int need_comp[kNumKvSources];
         for (int src = 0; src < kNumKvSources; ++src)
-            if (!ensure_compressed_capacity(p.slot, src, (p.base + p.span) / kKvCompressRatios[src], stream))
-                return false;
+            need_comp[src] = (p.base + p.span) / kKvCompressRatios[src];
+        if (!ensure_compressed_capacity_all_sources(p.slot, need_comp, stream))
+            return false;
     }
     const c1_pipe::KvView<__nv_bfloat16> kv{
         d_win_ring_, d_snap_win_ring_, num_layers_, d_carry_ckv_, d_carry_cscore_,
@@ -1053,6 +1055,69 @@ bool Ds41KvPool::ensure_compressed_capacity(int slot_id, int src_idx, int min_co
             if (h_dst != nullptr) h_dst[i] = -1;
         }
         return false;
+    }
+    return true;
+}
+
+int Ds41KvPool::slot_page_count(int slot_id, int src_idx) const noexcept {
+    if (slot_id < 0 || slot_id >= max_slots_ || src_idx < 0 || src_idx >= kNumKvSources) return 0;
+    return static_cast<int>(host_page_tables_[slot_id][src_idx].size());
+}
+
+void Ds41KvPool::rollback_compressed_capacity(
+    int slot_id, int src_idx, int old_pages, int old_comp_len, cudaStream_t stream
+) {
+    if (slot_id < 0 || slot_id >= max_slots_ || src_idx < 0 || src_idx >= kNumKvSources) return;
+    if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return;
+    auto& tbl = host_page_tables_[slot_id][src_idx];
+    const int cur_pages = static_cast<int>(tbl.size());
+    if (cur_pages > old_pages) {
+        if (h_page_tables_ != nullptr && slot_h2d_pending_[slot_id]) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                set_vmm_gpu_sync_lost();
+                return;
+            }
+            std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+        }
+        const size_t entry_off =
+            static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + old_pages;
+        int32_t* h_dst = (h_page_tables_ != nullptr) ? (h_page_tables_ + entry_off) : nullptr;
+        for (int i = cur_pages - old_pages - 1; i >= 0; --i) {
+            push_free_page_(tbl.back());
+            tbl.pop_back();
+            if (h_dst != nullptr) h_dst[i] = -1;
+        }
+        int32_t* d_dst = d_page_tables_ + entry_off;
+        (void)cudaMemsetAsync(d_dst, 0xFF,
+                              static_cast<size_t>(cur_pages - old_pages) * sizeof(int32_t), stream);
+    }
+    slot_comp_len_[slot_id][src_idx] = old_comp_len;
+}
+
+bool Ds41KvPool::ensure_compressed_capacity_all_sources(
+    int slot_id, const int min_comp_len[kNumKvSources], cudaStream_t stream, bool update_comp_len
+) {
+    if (slot_id < 0 || slot_id >= max_slots_) return false;
+    int old_pages[kNumKvSources];
+    int old_comp_len[kNumKvSources];
+    for (int src = 0; src < kNumKvSources; ++src) {
+        old_pages[src] = static_cast<int>(host_page_tables_[slot_id][src].size());
+        old_comp_len[src] = slot_comp_len_[slot_id][src];
+    }
+    for (int src = 0; src < kNumKvSources; ++src) {
+        if (min_comp_len[src] > 0 && !ensure_compressed_capacity(slot_id, src, min_comp_len[src], stream)) {
+            for (int r = src - 1; r >= 0; --r) {
+                rollback_compressed_capacity(slot_id, r, old_pages[r], old_comp_len[r], stream);
+            }
+            return false;
+        }
+    }
+    if (update_comp_len) {
+        for (int src = 0; src < kNumKvSources; ++src) {
+            if (min_comp_len[src] > slot_comp_len_[slot_id][src]) {
+                slot_comp_len_[slot_id][src] = min_comp_len[src];
+            }
+        }
     }
     return true;
 }
@@ -1319,13 +1384,13 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
             ok = false;
         } else {
             // 2. Ensure src_slot has compressed capacity for `new_len = pos_s + kv_len`
-            for (int src = 0; src < kNumKvSources && ok; ++src) {
-                const int ratio = kKvCompressRatios[src];
-                const int c_new = new_len / ratio;
-                if (c_new > 0 && !ensure_compressed_capacity(src_slot, src, c_new, stream)) {
-                    if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
-                    ok = false;
-                }
+            int need_comp[kNumKvSources];
+            for (int src = 0; src < kNumKvSources; ++src) {
+                need_comp[src] = new_len / kKvCompressRatios[src];
+            }
+            if (!ensure_compressed_capacity_all_sources(src_slot, need_comp, stream)) {
+                if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
+                ok = false;
             }
         }
         if (ok) {
