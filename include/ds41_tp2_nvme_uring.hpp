@@ -1,0 +1,1681 @@
+#pragma once
+
+// ============================================================================
+// ds41_tp2_nvme_uring.hpp — Production GB10 io_uring O_DIRECT Fixed-Buffer
+//                           NVMe Engine, Multi-Ring Arbiter & Boot Verifier
+//
+// Hardware calibration & safety invariants:
+//   - Raw Linux kernel io_uring syscalls (flags=0, io_poll=0, zero liburing):
+//       * O_DIRECT + IORING_REGISTER_BUFFERS (<= 1 GiB per iovec!)
+//       * IORING_REGISTER_FILES + IORING_OP_READ_FIXED
+//       * Bounded userspace CQ spin (8 ms decode / 2 ms async prefill) ->
+//         IORING_ENTER_GETEVENTS with 15 s IORING_ENTER_EXT_ARG timeout
+//       * ARM64 `dmb osh` host-to-GPU DMA fence before atomic publish
+//       * Dedicated 7 ms APST keepalive (eliminates 25 ms & 120 ms SSD cliffs)
+//   - 9.000 MiB (9,437,184 B = 72 x 128 KiB = 9 x 8 SQEs) expert slots satisfy
+//     128 KiB hardware MDTS, 64 KiB TMA alignment, and mod-8 IRQ coalescing.
+//   - 1 GiB registered-buffer split: Mode B uses 4 x 1,008 MiB slabs/layer
+//     (112 slots = 504 x 2 MiB hugepages each); Mode A registers the HOST_NUMA
+//     staging ring + double-buffered prefill banks + optional probation ring.
+//   - Generation-tagged user_data = ((gen & 0x7FFFFFFF) << 32) | slot_or_len;
+//     bit 63 reserved for mod-8 dummy 4 KiB pad sentinel (kPadTag).
+//   - Fail-closed fault contract: re-checks ring_faulted_ & fd_ < 0 on EVERY
+//     method including post-prefetch-drain; sticky is_faulted() + rank-symmetric
+//     post-step fault vote contract.
+//   - Portable SimUringBackend runs the identical chunking, alignment, 1 GiB
+//     registration, generation-tag, and fault-injection logic on macOS & Linux.
+// ============================================================================
+
+#include "ds41_tp2_expert_cache.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ds41::tp2 {
+
+// ============================================================================
+// GB10 NVMe Constants, Generation Tagging & Architecture Barriers
+// ============================================================================
+
+inline constexpr uint32_t kRingEntries           = 256u;
+inline constexpr uint32_t kApstKeepaliveMs       = 7u;   // Strictly < 25 ms Stage-1 APST cliff!
+inline constexpr uint32_t kMinApstKeepaliveMs    = 5u;
+inline constexpr uint32_t kMaxApstKeepaliveMs    = 10u;
+inline constexpr uint64_t kApstKeepaliveNs       = uint64_t(kApstKeepaliveMs) * 1000000ULL;
+inline constexpr uint64_t kApstSkipRecentNs      = 5000000ULL;  // Skip tick if I/O ran < 5 ms ago
+inline constexpr uint64_t kDecodeCqSpinNs        = 8000000ULL;  // 8 ms bounded CQ spin
+inline constexpr uint64_t kAsyncCqSpinNs         = 2000000ULL;  // 2 ms bounded async CQ spin
+inline constexpr uint32_t kDefaultEnterTimeoutMs = 15000u;      // 15 s IORING_ENTER_EXT_ARG timeout
+inline constexpr uint64_t kPadTag                = (1ULL << 63); // Bit 63 sentinel for mod-8 pad reads
+
+static_assert(kApstKeepaliveMs >= kMinApstKeepaliveMs && kApstKeepaliveMs <= kMaxApstKeepaliveMs,
+              "APST keepalive must be in [5, 10] ms (never 25 ms!)");
+static_assert(kApstKeepaliveMs < 25u, "25 ms APST keepalive sits inside Stage-1 SSD sleep cliff");
+static_assert((kRingEntries & (kRingEntries - 1u)) == 0u && kRingEntries >= 128u,
+              "io_uring entries must be a power of two >= 128");
+
+// Generation-tagged user_data:
+//   Bit 63      : 0 for real reads, 1 (kPadTag) for mod-8 dummy pad reads
+//   Bits 32..62 : 31-bit non-zero monotonic batch generation
+//   Bits  0..31 : slot_or_len payload (e.g., expected byte length or packed slot/chunk ID)
+inline constexpr uint32_t kMaxUserDataGen = 0x7FFFFFFFu;
+
+inline constexpr uint64_t encode_user_data(uint32_t gen, uint32_t slot_or_len) noexcept {
+    const uint32_t g = (gen & kMaxUserDataGen);
+    return (static_cast<uint64_t>(g == 0u ? 1u : g) << 32u) | static_cast<uint64_t>(slot_or_len);
+}
+
+inline constexpr bool user_data_is_pad(uint64_t ud) noexcept {
+    return ud == kPadTag;
+}
+
+inline constexpr uint32_t user_data_gen(uint64_t ud) noexcept {
+    return static_cast<uint32_t>((ud >> 32u) & kMaxUserDataGen);
+}
+
+inline constexpr uint32_t user_data_payload(uint64_t ud) noexcept {
+    return static_cast<uint32_t>(ud & 0xFFFFFFFFULL);
+}
+
+inline constexpr uint32_t next_generation(uint32_t cur) noexcept {
+    const uint32_t n = (cur + 1u) & kMaxUserDataGen;
+    return (n == 0u) ? 1u : n;
+}
+
+// Mod-8 IRQ-coalescing padding count in [0..7] without exceeding queue depth.
+inline constexpr uint32_t pad_count_mod8(uint32_t n_sqes, uint32_t qd = kRingEntries) noexcept {
+    if (n_sqes == 0u || n_sqes >= qd) return 0u;
+    const uint32_t rem = n_sqes % kIrqModulus;
+    if (rem == 0u) return 0u;
+    const uint32_t pad = kIrqModulus - rem;
+    return (n_sqes + pad <= qd) ? pad : 0u;
+}
+
+inline bool is_o_direct_aligned(uint64_t file_offset, const void* dst, uint32_t byte_len) noexcept {
+    if (byte_len == 0u) return true;
+    if (!dst) return false;
+    return ((file_offset % kPageBytes) == 0ULL) &&
+           ((byte_len % kPageBytes) == 0u) &&
+           ((reinterpret_cast<uintptr_t>(dst) % kPageBytes) == 0u);
+}
+
+inline uint64_t steady_now_ns() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+inline void cpu_relax() noexcept {
+#if defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+// Outer-shareable DMA coherence fence ensuring NVMe DMA writes into HOST_NUMA
+// unified memory are globally visible to GPU consumers before atomic publish.
+inline void host_to_gpu_dma_fence() noexcept {
+#if defined(__aarch64__)
+    asm volatile("dmb osh" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
+// Best-effort Cortex-X925 core pinning & SCHED_FIFO elevation (Linux only).
+bool pin_io_thread(int cpu_id, int sched_fifo_prio = 45) noexcept;
+
+// ============================================================================
+// HOST_NUMA VMM / 64 KiB Aligned Slab Wrapper (CUDA VMM on GB10, posix on host)
+// ============================================================================
+
+class Tp2HostNumaSlab {
+public:
+    Tp2HostNumaSlab() = default;
+    ~Tp2HostNumaSlab() { free(); }
+
+    Tp2HostNumaSlab(const Tp2HostNumaSlab&)            = delete;
+    Tp2HostNumaSlab& operator=(const Tp2HostNumaSlab&) = delete;
+
+    Tp2HostNumaSlab(Tp2HostNumaSlab&& other) noexcept;
+    Tp2HostNumaSlab& operator=(Tp2HostNumaSlab&& other) noexcept;
+
+    bool alloc(size_t req_bytes, bool zero_init = true) noexcept;
+    void free() noexcept;
+
+    void*       data() noexcept { return ptr_; }
+    const void* data() const noexcept { return ptr_; }
+    uint8_t*    bytes_ptr() noexcept { return static_cast<uint8_t*>(ptr_); }
+    const uint8_t* bytes_ptr() const noexcept { return static_cast<const uint8_t*>(ptr_); }
+    size_t      requested_bytes() const noexcept { return req_bytes_; }
+    size_t      alloc_bytes() const noexcept { return alloc_bytes_; }
+    bool        is_cuda_vmm() const noexcept { return is_cuda_vmm_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr && alloc_bytes_ > 0u; }
+
+private:
+    void*    ptr_         = nullptr;
+    size_t   req_bytes_   = 0u;
+    size_t   alloc_bytes_ = 0u;
+    uint64_t vmm_handle_  = 0ULL;
+    bool     is_cuda_vmm_ = false;
+};
+
+// ============================================================================
+// Registered Fixed-Buffer Table Layout (Enforces Linux <= 1 GiB per iovec)
+// ============================================================================
+
+struct RegisteredBufDesc {
+    void*  base  = nullptr;
+    size_t bytes = 0u;
+};
+
+struct RegisteredBufLayout {
+    PoolBackingMode                mode = PoolBackingMode::HybridCudaMallocHostNuma;
+    std::vector<RegisteredBufDesc> bufs;
+    uint16_t                       demand_staging_buf_idx = 0u; // Mode A only
+    uint16_t                       prefill_buf_idx_base   = 0u; // 2 consecutive banks
+    uint16_t                       probation_buf_idx      = 0u; // Optional (0xFFFF if disabled)
+    uint16_t                       pad_buf_idx            = 0u; // 4 KiB mod-8 dummy pad buf
+
+    static constexpr uint16_t kUnusedBufIdx = 0xFFFFu;
+};
+
+inline bool validate_registered_buffers(
+    const std::vector<RegisteredBufDesc>& bufs,
+    std::string* err_out = nullptr
+) {
+    if (err_out) err_out->clear();
+    if (bufs.empty()) {
+        if (err_out) *err_out = "registered buffer list is empty";
+        return false;
+    }
+    if (bufs.size() > 1024u) {
+        if (err_out) *err_out = "registered buffer count exceeds Linux 1024 iovec limit";
+        return false;
+    }
+    for (size_t i = 0u; i < bufs.size(); ++i) {
+        const auto& b = bufs[i];
+        if (!b.base || b.bytes == 0u) {
+            if (err_out) *err_out = "registered buffer has null base or zero length";
+            return false;
+        }
+        if (static_cast<uint64_t>(b.bytes) > kMaxRegisteredBufBytes) {
+            if (err_out) {
+                char msg[160];
+                std::snprintf(msg, sizeof(msg),
+                              "registered buffer[%zu] size %zu exceeds 1 GiB IORING_REGISTER_BUFFERS limit",
+                              i, b.bytes);
+                *err_out = msg;
+            }
+            return false;
+        }
+        if ((b.bytes % kPageBytes) != 0u ||
+            (reinterpret_cast<uintptr_t>(b.base) % kPageBytes) != 0u) {
+            if (err_out) *err_out = "registered buffer is not 4 KiB O_DIRECT aligned";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Compute expected per-sub-slab byte sizes for Mode B (4 < 1 GiB sub-slabs/layer).
+// Returns false if any sub-slab would exceed 1 GiB.
+inline bool plan_mode_b_layer_slab_sizes(
+    const std::array<uint32_t, kNumLayers>& layer_caps,
+    uint64_t slot_bytes,
+    std::array<std::array<uint64_t, kSlabsPerLayer>, kNumLayers>& out_slab_bytes,
+    uint32_t* out_active_slabs = nullptr
+) noexcept {
+    uint32_t active = 0u;
+    for (uint32_t l = 0u; l < kNumLayers; ++l) {
+        uint32_t rem = std::min<uint32_t>(layer_caps[l], kNumExperts);
+        for (uint32_t k = 0u; k < kSlabsPerLayer; ++k) {
+            const uint32_t slots = std::min<uint32_t>(rem, kSlabSplitSlots);
+            const uint64_t bytes = static_cast<uint64_t>(slots) * slot_bytes;
+            if (bytes > kMaxRegisteredBufBytes) return false;
+            out_slab_bytes[l][k] = bytes;
+            if (slots > 0u) ++active;
+            rem -= slots;
+        }
+        if (rem != 0u) return false;
+    }
+    if (out_active_slabs) *out_active_slabs = active;
+    return true;
+}
+
+// ============================================================================
+// Fault Codes & Rank-Symmetric Post-Step Fault Vote Contract
+// ============================================================================
+
+enum class NvmeFaultCode : uint32_t {
+    None             = 0u,
+    IoError          = 1u,
+    ShortRead        = 2u,
+    Timeout          = 3u,
+    ForeignCqe       = 4u,
+    RingClosed       = 5u,
+    BadAlign         = 6u,
+    BufRange         = 7u,
+    OverCap          = 8u,
+    RingSetupFailed  = 9u,
+    BadFileHeader    = 10u,
+    Sha256Mismatch   = 11u,
+    Aborted          = 12u,
+};
+
+inline const char* fault_code_name(NvmeFaultCode code) noexcept {
+    switch (code) {
+        case NvmeFaultCode::None:            return "none";
+        case NvmeFaultCode::IoError:         return "eio";
+        case NvmeFaultCode::ShortRead:       return "short_read";
+        case NvmeFaultCode::Timeout:         return "timeout";
+        case NvmeFaultCode::ForeignCqe:      return "foreign_cqe";
+        case NvmeFaultCode::RingClosed:      return "ring_closed";
+        case NvmeFaultCode::BadAlign:        return "bad_align";
+        case NvmeFaultCode::BufRange:        return "buf_range";
+        case NvmeFaultCode::OverCap:         return "over_cap";
+        case NvmeFaultCode::RingSetupFailed: return "ring_setup_failed";
+        case NvmeFaultCode::BadFileHeader:   return "bad_file_header";
+        case NvmeFaultCode::Sha256Mismatch:  return "sha256_mismatch";
+        case NvmeFaultCode::Aborted:         return "aborted";
+        default:                             return "unknown";
+    }
+}
+
+struct RankFaultVote {
+    uint32_t      rank    = 0u;
+    bool          faulted = false;
+    NvmeFaultCode code    = NvmeFaultCode::None;
+};
+
+// Mandatory rank-symmetric post-step fault vote across both TP=2 ranks.
+// Returns true iff BOTH ranks report faulted == false && code == None.
+inline bool agree_post_step_ok(
+    const RankFaultVote& r0,
+    const RankFaultVote& r1,
+    RankFaultVote* merged_out = nullptr
+) noexcept {
+    const bool f0 = r0.faulted || (r0.code != NvmeFaultCode::None);
+    const bool f1 = r1.faulted || (r1.code != NvmeFaultCode::None);
+    const bool any_fault = f0 || f1;
+    if (merged_out) {
+        merged_out->rank    = f0 ? r0.rank : (f1 ? r1.rank : 0u);
+        merged_out->faulted = any_fault;
+        if (f0) {
+            merged_out->code = (r0.code != NvmeFaultCode::None) ? r0.code : NvmeFaultCode::IoError;
+        } else if (f1) {
+            merged_out->code = (r1.code != NvmeFaultCode::None) ? r1.code : NvmeFaultCode::IoError;
+        } else {
+            merged_out->code = NvmeFaultCode::None;
+        }
+    }
+    return !any_fault;
+}
+
+// ============================================================================
+// Multi-Ring Isolation & Strict Demand-First NVMe Arbiter + KV Write Gate
+// ============================================================================
+
+enum class IoPriority : uint8_t {
+    DemandMiss   = 0u, // Highest priority: decode cold expert misses
+    Engram       = 1u, // L1 / L14 Engram lookups (guaranteed reserved MDTS floor)
+    PrefillSweep = 2u, // Double-buffered prefill cold sweeps
+    Lookahead    = 3u, // Strictly subordinate: NEVER allowed to invert demand/prefill
+};
+
+class NvmeArbiter {
+public:
+    static constexpr uint32_t kMaxInflightMdts    = 128u; // 128 x 128 KiB = 16 MiB cap
+    static constexpr uint32_t kEngramReservedMdts = 16u;  // 2 MiB strictly reserved for Engram
+    static constexpr uint32_t kPrefillYieldCap    = 32u;  // 4 MiB cap while Engram L1/L14 active
+
+    NvmeArbiter() = default;
+
+    // Active-decode write-pause gate for ds41_kv_nvme_l2 background writes.
+    void enter_active_decode() noexcept {
+        decode_active_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_active_decode() noexcept {
+        uint32_t cur = decode_active_.load(std::memory_order_acquire);
+        while (cur > 0u &&
+               !decode_active_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+
+    // Demand miss queue priority signal (immediately blocks lookahead & new prefill waves).
+    void enter_demand() noexcept {
+        demand_pending_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_demand() noexcept {
+        uint32_t cur = demand_pending_.load(std::memory_order_acquire);
+        while (cur > 0u &&
+               !demand_pending_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+
+    void enter_prefill() noexcept {
+        prefill_active_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_prefill() noexcept {
+        uint32_t cur = prefill_active_.load(std::memory_order_acquire);
+        while (cur > 0u &&
+               !prefill_active_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+
+    void enter_engram_critical() noexcept {
+        engram_critical_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_engram_critical() noexcept {
+        uint32_t cur = engram_critical_.load(std::memory_order_acquire);
+        while (cur > 0u &&
+               !engram_critical_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+
+    // Strictly pauses ds41_kv_nvme_l2 background writes during active decode or live reads.
+    bool kv_l2_writes_allowed() const noexcept {
+        return decode_active_.load(std::memory_order_acquire) == 0u &&
+               demand_pending_.load(std::memory_order_acquire) == 0u &&
+               inflight_engram_.load(std::memory_order_acquire) == 0u &&
+               inflight_weight_.load(std::memory_order_acquire) == 0u;
+    }
+
+    bool lookahead_permitted() const noexcept {
+        return demand_pending_.load(std::memory_order_acquire) == 0u &&
+               prefill_active_.load(std::memory_order_acquire) == 0u &&
+               engram_critical_.load(std::memory_order_acquire) == 0u &&
+               inflight_weight_.load(std::memory_order_acquire) == 0u;
+    }
+
+    // Lock-free MDTS credit acquisition enforcing Demand > Engram > Prefill > Lookahead.
+    bool try_acquire(IoPriority prio, uint32_t mdts_units) noexcept {
+        if (mdts_units == 0u) return true;
+        if (prio == IoPriority::Lookahead) {
+            if (!lookahead_permitted()) {
+                lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                return false;
+            }
+            const uint32_t cap = kMaxInflightMdts - kEngramReservedMdts;
+            if (mdts_units > cap) return false;
+            uint32_t cur_w = inflight_weight_.load(std::memory_order_acquire);
+            while (true) {
+                if (!lookahead_permitted()) {
+                    lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint32_t cur_e = inflight_engram_.load(std::memory_order_acquire);
+                if (cur_w != 0u || cur_w + cur_e + mdts_units > cap) {
+                    lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                    return false;
+                }
+                if (inflight_weight_.compare_exchange_weak(
+                        cur_w, cur_w + mdts_units, std::memory_order_acq_rel)) {
+                    return true;
+                }
+            }
+        }
+
+        if (prio == IoPriority::Engram) {
+            uint32_t cur_e = inflight_engram_.load(std::memory_order_acquire);
+            while (true) {
+                const uint32_t cur_w = inflight_weight_.load(std::memory_order_acquire);
+                if (cur_e + cur_w + mdts_units > kMaxInflightMdts) return false;
+                if (inflight_engram_.compare_exchange_weak(
+                        cur_e, cur_e + mdts_units, std::memory_order_acq_rel)) {
+                    return true;
+                }
+            }
+        }
+
+        if (prio == IoPriority::PrefillSweep) {
+            if (demand_pending_.load(std::memory_order_acquire) > 0u) return false;
+            const uint32_t base_cap = kMaxInflightMdts - kEngramReservedMdts;
+            uint32_t cur_w = inflight_weight_.load(std::memory_order_acquire);
+            while (true) {
+                if (demand_pending_.load(std::memory_order_acquire) > 0u) return false;
+                const uint32_t limit = (engram_critical_.load(std::memory_order_acquire) > 0u)
+                                           ? std::min<uint32_t>(kPrefillYieldCap, base_cap)
+                                           : base_cap;
+                const uint32_t cur_e = inflight_engram_.load(std::memory_order_acquire);
+                if (cur_w + mdts_units > limit || cur_w + cur_e + mdts_units > kMaxInflightMdts) {
+                    return false;
+                }
+                if (inflight_weight_.compare_exchange_weak(
+                        cur_w, cur_w + mdts_units, std::memory_order_acq_rel)) {
+                    return true;
+                }
+            }
+        }
+
+        // IoPriority::DemandMiss: always leaves Engram's reserved floor intact unless demand alone fits.
+        const uint32_t weight_cap = kMaxInflightMdts - kEngramReservedMdts;
+        uint32_t cur_w = inflight_weight_.load(std::memory_order_acquire);
+        while (true) {
+            const uint32_t cur_e = inflight_engram_.load(std::memory_order_acquire);
+            const uint32_t req   = std::min<uint32_t>(mdts_units, weight_cap);
+            if (cur_w + req > weight_cap || cur_w + cur_e + req > kMaxInflightMdts) {
+                return false;
+            }
+            if (inflight_weight_.compare_exchange_weak(
+                    cur_w, cur_w + req, std::memory_order_acq_rel)) {
+                return true;
+            }
+        }
+    }
+
+    void release(IoPriority prio, uint32_t mdts_units) noexcept {
+        if (mdts_units == 0u) return;
+        if (prio == IoPriority::Engram) {
+            uint32_t cur = inflight_engram_.load(std::memory_order_acquire);
+            while (cur > 0u) {
+                const uint32_t next = (cur > mdts_units) ? (cur - mdts_units) : 0u;
+                if (inflight_engram_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
+            }
+            return;
+        }
+        const uint32_t weight_cap = kMaxInflightMdts - kEngramReservedMdts;
+        const uint32_t rel = (prio == IoPriority::DemandMiss)
+                                 ? std::min<uint32_t>(mdts_units, weight_cap)
+                                 : mdts_units;
+        uint32_t cur = inflight_weight_.load(std::memory_order_acquire);
+        while (cur > 0u) {
+            const uint32_t next = (cur > rel) ? (cur - rel) : 0u;
+            if (inflight_weight_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
+        }
+    }
+
+    uint32_t inflight_engram_mdts() const noexcept { return inflight_engram_.load(std::memory_order_acquire); }
+    uint32_t inflight_weight_mdts() const noexcept { return inflight_weight_.load(std::memory_order_acquire); }
+    uint32_t demand_pending() const noexcept       { return demand_pending_.load(std::memory_order_acquire); }
+    uint32_t prefill_active() const noexcept       { return prefill_active_.load(std::memory_order_acquire); }
+    uint32_t decode_active() const noexcept        { return decode_active_.load(std::memory_order_acquire); }
+    uint64_t lookahead_rejected() const noexcept   { return lookahead_rejected_.load(std::memory_order_relaxed); }
+
+    struct ActiveDecodeGuard {
+        NvmeArbiter* arb = nullptr;
+        explicit ActiveDecodeGuard(NvmeArbiter* a) noexcept : arb(a) {
+            if (arb) arb->enter_active_decode();
+        }
+        ~ActiveDecodeGuard() noexcept {
+            if (arb) arb->exit_active_decode();
+        }
+        ActiveDecodeGuard(const ActiveDecodeGuard&)            = delete;
+        ActiveDecodeGuard& operator=(const ActiveDecodeGuard&) = delete;
+    };
+
+    struct DemandGuard {
+        NvmeArbiter* arb = nullptr;
+        explicit DemandGuard(NvmeArbiter* a) noexcept : arb(a) {
+            if (arb) arb->enter_demand();
+        }
+        ~DemandGuard() noexcept {
+            if (arb) arb->exit_demand();
+        }
+        DemandGuard(const DemandGuard&)            = delete;
+        DemandGuard& operator=(const DemandGuard&) = delete;
+    };
+
+private:
+    std::atomic<uint32_t> inflight_engram_{0u};
+    std::atomic<uint32_t> inflight_weight_{0u};
+    std::atomic<uint32_t> demand_pending_{0u};
+    std::atomic<uint32_t> prefill_active_{0u};
+    std::atomic<uint32_t> decode_active_{0u};
+    std::atomic<uint32_t> engram_critical_{0u};
+    std::atomic<uint64_t> lookahead_rejected_{0ULL};
+};
+
+// ============================================================================
+// MDTS + Mod-8 SQE Chunking Planner
+// ============================================================================
+
+enum class StripePolicy : uint8_t {
+    // Splits every read strictly into <= max_sqe_bytes (128 KiB MDTS).
+    // For a 9.000 MiB TP=2 expert, produces exactly 72 x 128 KiB = 9 x 8 SQEs!
+    Mdts128K = 0u,
+    // k=1 -> 72 x 128 KiB, k=2 -> 2 x 24 x 384 KiB (48 SQEs), k>=3 -> 8 x 1,152 KiB/expert
+    // (always exact 128 KiB MDTS multiples AND always exact mod-8!).
+    Adaptive = 1u,
+};
+
+struct ExpertReadOp {
+    uint64_t file_offset = 0ULL;
+    void*    dst         = nullptr;
+    uint32_t byte_len    = static_cast<uint32_t>(kExpertSlotBytes);
+    uint16_t buf_index   = 0u;
+    uint32_t slot_tag    = 0u; // Optional caller-defined tag
+};
+
+struct UringReadSqe {
+    uint64_t file_offset = 0ULL;
+    void*    dst         = nullptr;
+    uint32_t len         = 0u;
+    uint16_t buf_index   = 0u;
+    uint64_t user_data   = 0ULL;
+    bool     is_pad      = false;
+};
+
+struct UringCqe {
+    uint64_t user_data = 0ULL;
+    int32_t  res       = 0;
+};
+
+// Splits ExpertReadOp[0..count-1] into MDTS-aligned SQEs tagged with generation `gen`.
+// Returns false on invalid arguments, misalignment, or offset overflow.
+inline bool plan_expert_read_sqes(
+    const ExpertReadOp* ops,
+    uint32_t count,
+    uint32_t gen,
+    StripePolicy stripe_policy,
+    uint32_t mdts_bytes,
+    bool pad_mod8_enabled,
+    void* pad_buf,
+    uint16_t pad_buf_index,
+    uint32_t ring_entries,
+    std::vector<UringReadSqe>& out_sqes,
+    uint32_t* out_real_sqes = nullptr,
+    uint32_t* out_pad_sqes = nullptr
+) {
+    out_sqes.clear();
+    if (out_real_sqes) *out_real_sqes = 0u;
+    if (out_pad_sqes)  *out_pad_sqes  = 0u;
+    if (mdts_bytes < kPageBytes || (mdts_bytes % kPageBytes) != 0u || ring_entries == 0u) {
+        return false;
+    }
+    if (count == 0u) return true;
+    if (!ops) return false;
+
+    uint32_t stripe_bytes = mdts_bytes;
+    if (stripe_policy == StripePolicy::Adaptive) {
+        if (count == 1u) {
+            stripe_bytes = mdts_bytes;          // 128 KiB -> 72 SQEs for 9 MiB (9 x 8)
+        } else if (count == 2u) {
+            stripe_bytes = mdts_bytes * 3u;     // 384 KiB -> 48 SQEs for 2 x 9 MiB (6 x 8)
+        } else {
+            stripe_bytes = mdts_bytes * 9u;     // 1,152 KiB -> 8 SQEs/expert for 9 MiB (mod-8!)
+        }
+    }
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& op = ops[i];
+        if (op.byte_len == 0u) continue;
+        if (!is_o_direct_aligned(op.file_offset, op.dst, op.byte_len)) return false;
+        if (op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) return false;
+
+        auto* dst_bytes = static_cast<uint8_t*>(op.dst);
+        uint32_t pos = 0u;
+        uint32_t rem = op.byte_len;
+        while (rem > 0u) {
+            const uint32_t clen = std::min<uint32_t>(rem, stripe_bytes);
+            UringReadSqe sqe{};
+            sqe.file_offset = op.file_offset + pos;
+            sqe.dst         = dst_bytes + pos;
+            sqe.len         = clen;
+            sqe.buf_index   = op.buf_index;
+            sqe.user_data   = encode_user_data(gen, clen);
+            sqe.is_pad      = false;
+            out_sqes.push_back(sqe);
+            pos += clen;
+            rem -= clen;
+        }
+    }
+
+    const uint32_t real_cnt = static_cast<uint32_t>(out_sqes.size());
+    uint32_t pad_cnt = 0u;
+    if (pad_mod8_enabled && pad_buf != nullptr && real_cnt > 0u && real_cnt < ring_entries) {
+        pad_cnt = pad_count_mod8(real_cnt, ring_entries);
+        for (uint32_t p = 0u; p < pad_cnt; ++p) {
+            UringReadSqe sqe{};
+            sqe.file_offset = 0ULL;
+            sqe.dst         = pad_buf;
+            sqe.len         = kPageBytes;
+            sqe.buf_index   = pad_buf_index;
+            sqe.user_data   = kPadTag;
+            sqe.is_pad      = true;
+            out_sqes.push_back(sqe);
+        }
+    }
+    if (out_real_sqes) *out_real_sqes = real_cnt;
+    if (out_pad_sqes)  *out_pad_sqes  = pad_cnt;
+    return true;
+}
+
+// ============================================================================
+// Backend Interface (Linux Raw io_uring vs Portable SimUringBackend)
+// ============================================================================
+
+struct UringBackendConfig {
+    uint32_t ring_entries    = kRingEntries;
+    uint32_t enter_timeout_ms = kDefaultEnterTimeoutMs; // 15 s IORING_ENTER_EXT_ARG timeout
+    uint64_t decode_spin_ns  = kDecodeCqSpinNs;
+    uint64_t async_spin_ns   = kAsyncCqSpinNs;
+    bool     spin_cq         = true;
+    bool     use_o_direct    = true;
+};
+
+class INvmeUringBackend {
+public:
+    virtual ~INvmeUringBackend() = default;
+
+    virtual bool init(
+        const UringBackendConfig& cfg,
+        const std::vector<RegisteredBufDesc>& bufs,
+        int data_fd
+    ) = 0;
+
+    virtual void close_ring() noexcept = 0;
+    virtual bool is_open() const noexcept = 0;
+    virtual bool has_registered_files() const noexcept = 0;
+    virtual uint32_t ring_entries() const noexcept = 0;
+
+    virtual bool submit_sqes(const UringReadSqe* sqes, uint32_t count, NvmeFaultCode& out_fault) = 0;
+
+    // Blocking wait until `want_count` CQEs are reaped (bounded spin -> GETEVENTS w/ timeout).
+    virtual bool wait_cqes(
+        uint32_t want_count,
+        bool use_decode_spin,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) = 0;
+
+    // Non-blocking poll (0 syscalls on Linux) reaping any ready CQEs up to `max_count`.
+    virtual bool poll_cqes(
+        uint32_t max_count,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) = 0;
+
+    // Best-effort cancellation on fault/shutdown.
+    virtual void cancel_all_inflight() noexcept {}
+};
+
+// Creates a raw Linux kernel io_uring backend (implemented in src/tp2_expert_offload.cpp).
+// Returns nullptr on non-Linux hosts.
+std::unique_ptr<INvmeUringBackend> create_linux_uring_backend();
+
+// ============================================================================
+// Portable SimUringBackend (Full Ring Semantics + Fault Injection on macOS/CI)
+// ============================================================================
+
+class SimUringBackend final : public INvmeUringBackend {
+public:
+    // Optional custom data source: fills `len` bytes at `file_offset` into `dst`.
+    // If unset, reads from POSIX `data_fd` (if >= 0) or from `backing_mem` if supplied.
+    using ReadSourceFn = std::function<bool(uint64_t file_offset, void* dst, uint32_t len)>;
+
+    SimUringBackend() = default;
+    explicit SimUringBackend(ReadSourceFn src) : read_source_(std::move(src)) {}
+    ~SimUringBackend() override { close_ring(); }
+
+    void set_read_source(ReadSourceFn src) {
+        std::lock_guard<std::mutex> lk(mu_);
+        read_source_ = std::move(src);
+    }
+
+    // Programmable fault injection hooks for exhaustive fail-closed testing
+    void inject_eio_next(uint32_t count = 1u) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        inject_eio_remaining_ = count;
+    }
+    void inject_short_read_next(uint32_t short_by_bytes) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        inject_short_bytes_ = short_by_bytes;
+    }
+    void inject_timeout_next() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        inject_timeout_next_ = true;
+    }
+    void inject_foreign_cqe_gen_next(uint32_t bogus_gen) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        inject_foreign_gen_ = bogus_gen;
+    }
+    void set_simulated_latency_us(uint32_t us) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        sim_latency_us_ = us;
+    }
+
+    uint64_t total_sqes_submitted() const noexcept { return sqes_submitted_.load(std::memory_order_acquire); }
+    uint64_t total_pad_sqes() const noexcept       { return pad_sqes_.load(std::memory_order_acquire); }
+    uint64_t total_bytes_read() const noexcept     { return bytes_read_.load(std::memory_order_acquire); }
+    uint64_t total_submit_calls() const noexcept   { return submit_calls_.load(std::memory_order_acquire); }
+
+    bool init(
+        const UringBackendConfig& cfg,
+        const std::vector<RegisteredBufDesc>& bufs,
+        int data_fd
+    ) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        close_ring_locked();
+        if (cfg.ring_entries == 0u) return false;
+        if (!validate_registered_buffers(bufs)) return false;
+
+        cfg_              = cfg;
+        bufs_             = bufs;
+        data_fd_          = data_fd;
+        registered_files_ = (data_fd >= 0);
+        open_             = true;
+        cq_queue_.clear();
+        return true;
+    }
+
+    void close_ring() noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        close_ring_locked();
+    }
+
+    bool is_open() const noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return open_;
+    }
+
+    bool has_registered_files() const noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return registered_files_;
+    }
+
+    uint32_t ring_entries() const noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cfg_.ring_entries;
+    }
+
+    bool submit_sqes(const UringReadSqe* sqes, uint32_t count, NvmeFaultCode& out_fault) override {
+        out_fault = NvmeFaultCode::None;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!open_) {
+            out_fault = NvmeFaultCode::RingClosed;
+            return false;
+        }
+        if (count == 0u) return true;
+        if (!sqes || count > cfg_.ring_entries) {
+            out_fault = NvmeFaultCode::BufRange;
+            return false;
+        }
+        submit_calls_.fetch_add(1ULL, std::memory_order_relaxed);
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            const auto& s = sqes[i];
+            if (!is_o_direct_aligned(s.file_offset, s.dst, s.len)) {
+                out_fault = NvmeFaultCode::BadAlign;
+                return false;
+            }
+            if (s.buf_index >= bufs_.size()) {
+                out_fault = NvmeFaultCode::BufRange;
+                return false;
+            }
+            const auto& b = bufs_[s.buf_index];
+            const uintptr_t b_lo = reinterpret_cast<uintptr_t>(b.base);
+            const uintptr_t b_hi = b_lo + b.bytes;
+            const uintptr_t d_lo = reinterpret_cast<uintptr_t>(s.dst);
+            const uintptr_t d_hi = d_lo + s.len;
+            if (d_lo < b_lo || d_hi > b_hi || d_hi < d_lo) {
+                out_fault = NvmeFaultCode::BufRange;
+                return false;
+            }
+
+            sqes_submitted_.fetch_add(1ULL, std::memory_order_relaxed);
+            if (s.is_pad || user_data_is_pad(s.user_data)) {
+                pad_sqes_.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+
+            UringCqe cqe{};
+            cqe.user_data = s.user_data;
+
+            if (inject_foreign_gen_ != 0u && !s.is_pad) {
+                cqe.user_data = encode_user_data(inject_foreign_gen_, s.len);
+                inject_foreign_gen_ = 0u;
+                cqe.res = static_cast<int32_t>(s.len);
+                cq_queue_.push_back(cqe);
+                continue;
+            }
+            if (inject_eio_remaining_ > 0u && !s.is_pad) {
+                --inject_eio_remaining_;
+                cqe.res = -EIO;
+                cq_queue_.push_back(cqe);
+                continue;
+            }
+            if (inject_short_bytes_ > 0u && !s.is_pad && s.len > inject_short_bytes_) {
+                const uint32_t got = s.len - inject_short_bytes_;
+                inject_short_bytes_ = 0u;
+                cqe.res = static_cast<int32_t>(got);
+                cq_queue_.push_back(cqe);
+                continue;
+            }
+
+            bool ok = true;
+            if (s.is_pad) {
+                std::memset(s.dst, 0, s.len);
+            } else if (read_source_) {
+                ok = read_source_(s.file_offset, s.dst, s.len);
+            } else if (data_fd_ >= 0) {
+                ok = pread_exact(data_fd_, s.dst, s.len, s.file_offset);
+            } else {
+                std::memset(s.dst, 0xA5, s.len);
+            }
+
+            if (ok) {
+                cqe.res = static_cast<int32_t>(s.len);
+                if (!s.is_pad) bytes_read_.fetch_add(s.len, std::memory_order_relaxed);
+            } else {
+                cqe.res = -EIO;
+            }
+            cq_queue_.push_back(cqe);
+        }
+        return true;
+    }
+
+    bool wait_cqes(
+        uint32_t want_count,
+        bool /*use_decode_spin*/,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) override {
+        out_cqes.clear();
+        out_fault = NvmeFaultCode::None;
+        uint32_t lat_us = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!open_) {
+                out_fault = NvmeFaultCode::RingClosed;
+                return false;
+            }
+            if (inject_timeout_next_) {
+                inject_timeout_next_ = false;
+                out_fault = NvmeFaultCode::Timeout;
+                return false;
+            }
+            lat_us = sim_latency_us_;
+        }
+        if (lat_us > 0u) {
+            std::this_thread::sleep_for(std::chrono::microseconds(lat_us));
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!open_) {
+            out_fault = NvmeFaultCode::RingClosed;
+            return false;
+        }
+        if (cq_queue_.size() < want_count) {
+            out_fault = NvmeFaultCode::Timeout;
+            return false;
+        }
+        out_cqes.assign(cq_queue_.begin(), cq_queue_.begin() + want_count);
+        cq_queue_.erase(cq_queue_.begin(), cq_queue_.begin() + want_count);
+        return true;
+    }
+
+    bool poll_cqes(
+        uint32_t max_count,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) override {
+        out_cqes.clear();
+        out_fault = NvmeFaultCode::None;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!open_) {
+            out_fault = NvmeFaultCode::RingClosed;
+            return false;
+        }
+        if (inject_timeout_next_) {
+            inject_timeout_next_ = false;
+            out_fault = NvmeFaultCode::Timeout;
+            return false;
+        }
+        const uint32_t take = std::min<uint32_t>(max_count, static_cast<uint32_t>(cq_queue_.size()));
+        if (take > 0u) {
+            out_cqes.assign(cq_queue_.begin(), cq_queue_.begin() + take);
+            cq_queue_.erase(cq_queue_.begin(), cq_queue_.begin() + take);
+        }
+        return true;
+    }
+
+    void cancel_all_inflight() noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        cq_queue_.clear();
+    }
+
+private:
+    static bool pread_exact(int fd, void* dst, uint32_t len, uint64_t off) noexcept;
+
+    void close_ring_locked() noexcept {
+        open_             = false;
+        registered_files_ = false;
+        data_fd_          = -1;
+        cq_queue_.clear();
+        bufs_.clear();
+    }
+
+    mutable std::mutex             mu_;
+    bool                           open_                 = false;
+    bool                           registered_files_     = false;
+    int                            data_fd_              = -1;
+    UringBackendConfig             cfg_{};
+    std::vector<RegisteredBufDesc> bufs_;
+    std::vector<UringCqe>          cq_queue_;
+    ReadSourceFn                   read_source_{};
+    uint32_t                       inject_eio_remaining_ = 0u;
+    uint32_t                       inject_short_bytes_   = 0u;
+    bool                           inject_timeout_next_  = false;
+    uint32_t                       inject_foreign_gen_   = 0u;
+    uint32_t                       sim_latency_us_       = 0u;
+
+    std::atomic<uint64_t>          sqes_submitted_{0ULL};
+    std::atomic<uint64_t>          pad_sqes_{0ULL};
+    std::atomic<uint64_t>          bytes_read_{0ULL};
+    std::atomic<uint64_t>          submit_calls_{0ULL};
+};
+
+// ============================================================================
+// Tp2NvmeUringEngine — Hardened Multi-Mode Fixed-Buffer Engine
+// ============================================================================
+
+struct Tp2NvmeEngineConfig {
+    UringBackendConfig backend_cfg{};
+    StripePolicy       stripe_policy    = StripePolicy::Mdts128K;
+    uint32_t           mdts_bytes       = kMdtsBytes;
+    bool               pad_mod8_enabled = true;
+    uint32_t           apst_keepalive_ms = kApstKeepaliveMs; // Clamped to [5, 10] ms
+    bool               enable_apst_keepalive = false;        // Enable on real SSD fd
+};
+
+struct Tp2NvmeEngineStats {
+    uint64_t sync_batches       = 0ULL;
+    uint64_t async_batches      = 0ULL;
+    uint64_t experts_read       = 0ULL;
+    uint64_t sqes_submitted     = 0ULL;
+    uint64_t pad_sqes_submitted = 0ULL;
+    uint64_t bytes_read         = 0ULL;
+    uint64_t keepalive_ticks    = 0ULL;
+};
+
+struct AsyncReadFlight {
+    uint32_t gen              = 0u;
+    uint32_t total_sqes       = 0u;
+    uint32_t real_sqes        = 0u;
+    uint32_t pad_sqes         = 0u;
+    uint32_t reaped_real      = 0u;
+    uint32_t reaped_pad       = 0u;
+    uint32_t num_experts      = 0u;
+    uint32_t mdts_units       = 0u;
+    IoPriority priority       = IoPriority::PrefillSweep;
+    bool     active           = false;
+    bool     fault_detected   = false;
+    NvmeFaultCode fault_code  = NvmeFaultCode::None;
+};
+
+class Tp2NvmeUringEngine {
+public:
+    Tp2NvmeUringEngine() = default;
+    ~Tp2NvmeUringEngine() { shutdown(); }
+
+    Tp2NvmeUringEngine(const Tp2NvmeUringEngine&)            = delete;
+    Tp2NvmeUringEngine& operator=(const Tp2NvmeUringEngine&) = delete;
+
+    // Initialize with an explicit backend (LinuxUringBackend or SimUringBackend),
+    // registered buffer list (every entry <= 1 GiB), and optional data_fd / keepalive_fd.
+    bool init(
+        const Tp2NvmeEngineConfig& cfg,
+        std::unique_ptr<INvmeUringBackend> backend,
+        const std::vector<RegisteredBufDesc>& bufs,
+        uint16_t pad_buf_index,
+        void* pad_buf_ptr,
+        int data_fd = -1,
+        int keepalive_fd = -1,
+        NvmeArbiter* arbiter = nullptr
+    ) {
+        shutdown();
+        if (!backend) {
+            latch_fault_locked(NvmeFaultCode::RingSetupFailed);
+            return false;
+        }
+        if (cfg.mdts_bytes < kPageBytes || (cfg.mdts_bytes % kPageBytes) != 0u) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+        if (!validate_registered_buffers(bufs)) {
+            latch_fault_locked(NvmeFaultCode::BufRange);
+            return false;
+        }
+
+        cfg_ = cfg;
+        cfg_.apst_keepalive_ms = std::clamp<uint32_t>(
+            cfg_.apst_keepalive_ms, kMinApstKeepaliveMs, kMaxApstKeepaliveMs);
+
+        if (!backend->init(cfg_.backend_cfg, bufs, data_fd)) {
+            latch_fault_locked(NvmeFaultCode::RingSetupFailed);
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lk(io_mu_);
+        backend_       = std::move(backend);
+        pad_buf_index_ = pad_buf_index;
+        pad_buf_ptr_   = pad_buf_ptr;
+        data_fd_       = data_fd;
+        keepalive_fd_  = keepalive_fd;
+        arbiter_       = arbiter;
+        next_gen_      = 1u;
+        flight_        = AsyncReadFlight{};
+        stats_         = Tp2NvmeEngineStats{};
+        ring_faulted_.store(false, std::memory_order_release);
+        last_fault_code_.store(static_cast<uint32_t>(NvmeFaultCode::None), std::memory_order_release);
+        last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+
+        if (cfg_.enable_apst_keepalive && keepalive_fd_ >= 0) {
+            start_keepalive_locked();
+        }
+        return true;
+    }
+
+    void shutdown() noexcept {
+        stop_keepalive();
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (flight_.active && arbiter_ && flight_.mdts_units > 0u) {
+            arbiter_->release(flight_.priority, flight_.mdts_units);
+        }
+        flight_ = AsyncReadFlight{};
+        if (backend_) {
+            backend_->close_ring();
+            backend_.reset();
+        }
+        data_fd_      = -1;
+        keepalive_fd_ = -1;
+        pad_buf_ptr_  = nullptr;
+        arbiter_      = nullptr;
+    }
+
+    bool is_faulted() const noexcept {
+        return ring_faulted_.load(std::memory_order_acquire);
+    }
+
+    NvmeFaultCode last_fault_code() const noexcept {
+        return static_cast<NvmeFaultCode>(last_fault_code_.load(std::memory_order_acquire));
+    }
+
+    bool is_ready() const noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        return !ring_faulted_.load(std::memory_order_acquire) && backend_ && backend_->is_open();
+    }
+
+    bool has_inflight_async() const noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        return flight_.active;
+    }
+
+    Tp2NvmeEngineStats stats() const noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        return stats_;
+    }
+
+    // Synchronous demand / blocking read with automatic wave splitting (<= ring_entries),
+    // MDTS alignment, mod-8 padding, generation-tagged CQE verification, and ARM64 dmb osh.
+    bool read_experts_sync(
+        const ExpertReadOp* ops,
+        uint32_t count,
+        IoPriority priority = IoPriority::DemandMiss
+    ) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+            latch_fault_locked(NvmeFaultCode::RingClosed);
+            return false;
+        }
+        if (count == 0u) return true;
+        if (!ops) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+
+        // If an async lookahead flight is active, drain it FIRST and IMMEDIATELY re-check ring_faulted_!
+        if (flight_.active) {
+            if (!drain_inflight_locked(/*blocking=*/true)) return false;
+            if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+                return false;
+            }
+        }
+
+        const uint32_t qd = backend_->ring_entries();
+        const uint32_t gen = alloc_generation_locked();
+        uint32_t real_sqes = 0u;
+        uint32_t pad_sqes  = 0u;
+        // Split all ops into MDTS-aligned SQEs first without pad, then wave-submit <= qd with per-wave mod-8 pad.
+        if (!plan_expert_read_sqes(ops, count, gen, cfg_.stripe_policy, cfg_.mdts_bytes,
+                                   /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   sqe_scratch_, &real_sqes, &pad_sqes)) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+        if (real_sqes == 0u) return true;
+
+        const uint32_t wave_cap = (qd >= kIrqModulus) ? (qd - (qd % kIrqModulus)) : qd;
+        size_t pos = 0u;
+        while (pos < sqe_scratch_.size()) {
+            // Re-check before every wave (prevents dereferencing closed ring after mid-batch fault)
+            if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+                return false;
+            }
+            const uint32_t chunk = static_cast<uint32_t>(
+                std::min<size_t>(sqe_scratch_.size() - pos, wave_cap));
+            const uint32_t wave_gen = (pos == 0u) ? gen : alloc_generation_locked();
+
+            wave_scratch_.clear();
+            wave_scratch_.reserve(chunk + kIrqModulus);
+            uint32_t wave_mdts = 0u;
+            for (uint32_t i = 0u; i < chunk; ++i) {
+                UringReadSqe s = sqe_scratch_[pos + i];
+                s.user_data = encode_user_data(wave_gen, s.len);
+                wave_scratch_.push_back(s);
+                wave_mdts += std::max<uint32_t>(1u, (s.len + cfg_.mdts_bytes - 1u) / cfg_.mdts_bytes);
+            }
+
+            uint32_t wave_pad = 0u;
+            if (cfg_.pad_mod8_enabled && pad_buf_ptr_ != nullptr && chunk < qd) {
+                wave_pad = pad_count_mod8(chunk, qd);
+                for (uint32_t p = 0u; p < wave_pad; ++p) {
+                    UringReadSqe ps{};
+                    ps.file_offset = 0ULL;
+                    ps.dst         = pad_buf_ptr_;
+                    ps.len         = kPageBytes;
+                    ps.buf_index   = pad_buf_index_;
+                    ps.user_data   = kPadTag;
+                    ps.is_pad      = true;
+                    wave_scratch_.push_back(ps);
+                }
+            }
+
+            const uint32_t total_wave = chunk + wave_pad;
+            bool acquired = false;
+            if (arbiter_) {
+                acquired = acquire_arbiter_blocking(priority, wave_mdts);
+            }
+
+            NvmeFaultCode fault = NvmeFaultCode::None;
+            const bool sub_ok = backend_->submit_sqes(wave_scratch_.data(), total_wave, fault);
+            if (!sub_ok) {
+                if (acquired) arbiter_->release(priority, wave_mdts);
+                latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+                return false;
+            }
+
+            const bool wait_ok = backend_->wait_cqes(
+                total_wave, priority == IoPriority::DemandMiss, cqe_scratch_, fault);
+            if (acquired) arbiter_->release(priority, wave_mdts);
+            last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+
+            if (!wait_ok) {
+                latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::Timeout);
+                return false;
+            }
+
+            uint64_t wave_bytes = 0ULL;
+            if (!validate_cqes_locked(cqe_scratch_, wave_gen, chunk, wave_pad, wave_bytes, fault)) {
+                latch_fault_locked(fault);
+                return false;
+            }
+
+            stats_.sqes_submitted     += total_wave;
+            stats_.pad_sqes_submitted += wave_pad;
+            stats_.bytes_read         += wave_bytes;
+            pos += chunk;
+        }
+
+        host_to_gpu_dma_fence();
+        ++stats_.sync_batches;
+        stats_.experts_read += count;
+        return true;
+    }
+
+    // Non-blocking async submission (used for double-buffered prefill banks & lookahead probation).
+    // Returns false if rejected by arbiter (lookahead subordinate) or on fault; distinguish via is_faulted().
+    bool submit_experts_async(
+        const ExpertReadOp* ops,
+        uint32_t count,
+        IoPriority priority
+    ) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+            latch_fault_locked(NvmeFaultCode::RingClosed);
+            return false;
+        }
+        if (flight_.active) return false;
+        if (count == 0u) return true;
+        if (!ops) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+
+        const uint32_t qd = backend_->ring_entries();
+        const uint32_t gen = alloc_generation_locked();
+        uint32_t real_sqes = 0u;
+        uint32_t pad_sqes  = 0u;
+        // For async prefill/lookahead batches that exceed qd under Mdts128K, automatically switch to Adaptive
+        // so the entire async batch fits in one ring submission while remaining exact 128 KiB MDTS aligned!
+        StripePolicy pol = cfg_.stripe_policy;
+        if (!plan_expert_read_sqes(ops, count, gen, pol, cfg_.mdts_bytes,
+                                   cfg_.pad_mod8_enabled, pad_buf_ptr_, pad_buf_index_, qd,
+                                   sqe_scratch_, &real_sqes, &pad_sqes)) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+        if (sqe_scratch_.size() > qd && pol == StripePolicy::Mdts128K) {
+            if (!plan_expert_read_sqes(ops, count, gen, StripePolicy::Adaptive, cfg_.mdts_bytes,
+                                       cfg_.pad_mod8_enabled, pad_buf_ptr_, pad_buf_index_, qd,
+                                       sqe_scratch_, &real_sqes, &pad_sqes)) {
+                latch_fault_locked(NvmeFaultCode::BadAlign);
+                return false;
+            }
+        }
+        // Final fallback for wide prefill banks (e.g. 64 experts): 1 full-slot READ_FIXED per expert.
+        if (sqe_scratch_.size() > qd) {
+            sqe_scratch_.clear();
+            real_sqes = 0u;
+            pad_sqes  = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (ops[i].byte_len == 0u) continue;
+                if (!is_o_direct_aligned(ops[i].file_offset, ops[i].dst, ops[i].byte_len)) {
+                    latch_fault_locked(NvmeFaultCode::BadAlign);
+                    return false;
+                }
+                UringReadSqe s{};
+                s.file_offset = ops[i].file_offset;
+                s.dst         = ops[i].dst;
+                s.len         = ops[i].byte_len;
+                s.buf_index   = ops[i].buf_index;
+                s.user_data   = encode_user_data(gen, ops[i].byte_len);
+                sqe_scratch_.push_back(s);
+                ++real_sqes;
+            }
+            if (cfg_.pad_mod8_enabled && pad_buf_ptr_ != nullptr && real_sqes < qd) {
+                pad_sqes = pad_count_mod8(real_sqes, qd);
+                for (uint32_t p = 0u; p < pad_sqes; ++p) {
+                    UringReadSqe ps{};
+                    ps.file_offset = 0ULL;
+                    ps.dst         = pad_buf_ptr_;
+                    ps.len         = kPageBytes;
+                    ps.buf_index   = pad_buf_index_;
+                    ps.user_data   = kPadTag;
+                    ps.is_pad      = true;
+                    sqe_scratch_.push_back(ps);
+                }
+            }
+        }
+
+        const uint32_t total_sqes = static_cast<uint32_t>(sqe_scratch_.size());
+        if (total_sqes == 0u) return true;
+        if (total_sqes > qd) {
+            latch_fault_locked(NvmeFaultCode::BufRange);
+            return false;
+        }
+
+        uint32_t mdts_units = 0u;
+        for (uint32_t i = 0u; i < real_sqes; ++i) {
+            mdts_units += std::max<uint32_t>(1u, (sqe_scratch_[i].len + cfg_.mdts_bytes - 1u) / cfg_.mdts_bytes);
+        }
+        mdts_units = std::min<uint32_t>(mdts_units, NvmeArbiter::kMaxInflightMdts - NvmeArbiter::kEngramReservedMdts);
+
+        if (arbiter_) {
+            if (!arbiter_->try_acquire(priority, mdts_units)) {
+                // Non-fatal arbiter rejection for subordinate Lookahead / busy prefill!
+                return false;
+            }
+        }
+
+        NvmeFaultCode fault = NvmeFaultCode::None;
+        if (!backend_->submit_sqes(sqe_scratch_.data(), total_sqes, fault)) {
+            if (arbiter_) arbiter_->release(priority, mdts_units);
+            latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+            return false;
+        }
+
+        flight_ = AsyncReadFlight{};
+        flight_.gen            = gen;
+        flight_.total_sqes     = total_sqes;
+        flight_.real_sqes      = real_sqes;
+        flight_.pad_sqes       = pad_sqes;
+        flight_.num_experts    = count;
+        flight_.mdts_units     = mdts_units;
+        flight_.priority       = priority;
+        flight_.active         = true;
+        stats_.sqes_submitted     += total_sqes;
+        stats_.pad_sqes_submitted += pad_sqes;
+        return true;
+    }
+
+    // Drain or non-blocking poll an in-flight async batch.
+    // Returns true if completed cleanly (or idle); returns false on fault OR still in-flight (when !blocking).
+    // Call `is_faulted()` to distinguish fault vs still-pending on non-blocking poll.
+    bool poll_or_wait_async(bool blocking, bool* out_completed = nullptr) {
+        if (out_completed) *out_completed = false;
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+            if (flight_.active) {
+                release_flight_arbiter_locked();
+                flight_.active = false;
+            }
+            return false;
+        }
+        if (!flight_.active) {
+            if (out_completed) *out_completed = true;
+            return true;
+        }
+        const bool ok = drain_inflight_locked(blocking);
+        // Re-check ring_faulted_ IMMEDIATELY after drain (prevents post-drain unmapped ring deref!)
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+            return false;
+        }
+        if (!flight_.active && ok) {
+            if (out_completed) *out_completed = true;
+            return true;
+        }
+        return ok;
+    }
+
+    // Cancel & fail-close the ring cleanly (for fault injection / abort wakeup).
+    void force_fault(NvmeFaultCode code = NvmeFaultCode::Aborted) noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        latch_fault_locked(code);
+    }
+
+private:
+    uint32_t alloc_generation_locked() noexcept {
+        const uint32_t g = next_gen_;
+        next_gen_ = next_generation(next_gen_);
+        return g;
+    }
+
+    bool acquire_arbiter_blocking(IoPriority prio, uint32_t mdts_units) noexcept {
+        if (!arbiter_) return false;
+        const uint32_t capped = std::min<uint32_t>(
+            mdts_units, NvmeArbiter::kMaxInflightMdts - NvmeArbiter::kEngramReservedMdts);
+        for (uint32_t iter = 0u; iter < 4096u; ++iter) {
+            if (arbiter_->try_acquire(prio, capped)) return true;
+            cpu_relax();
+        }
+        return false;
+    }
+
+    void release_flight_arbiter_locked() noexcept {
+        if (arbiter_ && flight_.mdts_units > 0u) {
+            arbiter_->release(flight_.priority, flight_.mdts_units);
+            flight_.mdts_units = 0u;
+        }
+    }
+
+    bool validate_cqes_locked(
+        const std::vector<UringCqe>& cqes,
+        uint32_t expected_gen,
+        uint32_t expected_real,
+        uint32_t expected_pad,
+        uint64_t& out_bytes,
+        NvmeFaultCode& out_fault
+    ) noexcept {
+        out_bytes = 0ULL;
+        out_fault = NvmeFaultCode::None;
+        uint32_t got_real = 0u;
+        uint32_t got_pad  = 0u;
+
+        for (const auto& cqe : cqes) {
+            if (user_data_is_pad(cqe.user_data)) {
+                if (got_pad >= expected_pad) {
+                    out_fault = NvmeFaultCode::ForeignCqe;
+                    return false;
+                }
+                ++got_pad;
+                continue;
+            }
+            if (user_data_gen(cqe.user_data) != expected_gen) {
+                out_fault = NvmeFaultCode::ForeignCqe;
+                return false;
+            }
+            const uint32_t expected_len = user_data_payload(cqe.user_data);
+            if (cqe.res < 0) {
+                out_fault = NvmeFaultCode::IoError;
+                return false;
+            }
+            if (static_cast<uint32_t>(cqe.res) != expected_len) {
+                out_fault = NvmeFaultCode::ShortRead;
+                return false;
+            }
+            out_bytes += static_cast<uint64_t>(cqe.res);
+            ++got_real;
+        }
+
+        if (got_real != expected_real || got_pad != expected_pad) {
+            out_fault = NvmeFaultCode::ShortRead;
+            return false;
+        }
+        return true;
+    }
+
+    bool drain_inflight_locked(bool blocking) {
+        if (!flight_.active) return true;
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+            release_flight_arbiter_locked();
+            flight_.active = false;
+            latch_fault_locked(NvmeFaultCode::RingClosed);
+            return false;
+        }
+
+        const uint32_t remaining = flight_.total_sqes - (flight_.reaped_real + flight_.reaped_pad);
+        NvmeFaultCode fault = NvmeFaultCode::None;
+        bool ok = false;
+        if (blocking) {
+            ok = backend_->wait_cqes(remaining, /*use_decode_spin=*/false, cqe_scratch_, fault);
+        } else {
+            ok = backend_->poll_cqes(remaining, cqe_scratch_, fault);
+        }
+        if (!ok) {
+            release_flight_arbiter_locked();
+            flight_.active = false;
+            latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+            return false;
+        }
+
+        for (const auto& cqe : cqe_scratch_) {
+            if (user_data_is_pad(cqe.user_data)) {
+                if (flight_.reaped_pad >= flight_.pad_sqes) {
+                    flight_.fault_detected = true;
+                    flight_.fault_code     = NvmeFaultCode::ForeignCqe;
+                } else {
+                    ++flight_.reaped_pad;
+                }
+                continue;
+            }
+            if (user_data_gen(cqe.user_data) != flight_.gen) {
+                flight_.fault_detected = true;
+                flight_.fault_code     = NvmeFaultCode::ForeignCqe;
+                continue;
+            }
+            const uint32_t exp_len = user_data_payload(cqe.user_data);
+            if (cqe.res < 0) {
+                flight_.fault_detected = true;
+                flight_.fault_code     = NvmeFaultCode::IoError;
+            } else if (static_cast<uint32_t>(cqe.res) != exp_len) {
+                flight_.fault_detected = true;
+                flight_.fault_code     = NvmeFaultCode::ShortRead;
+            } else {
+                stats_.bytes_read += static_cast<uint64_t>(cqe.res);
+            }
+            ++flight_.reaped_real;
+        }
+
+        const bool done = (flight_.reaped_real + flight_.reaped_pad) >= flight_.total_sqes;
+        if (done) {
+            release_flight_arbiter_locked();
+            last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+            const bool bad = flight_.fault_detected ||
+                             flight_.reaped_real != flight_.real_sqes ||
+                             flight_.reaped_pad != flight_.pad_sqes;
+            const NvmeFaultCode fcode = flight_.fault_detected
+                                            ? flight_.fault_code
+                                            : NvmeFaultCode::ShortRead;
+            const uint32_t nexp = flight_.num_experts;
+            flight_.active = false;
+            if (bad) {
+                latch_fault_locked(fcode);
+                return false;
+            }
+            host_to_gpu_dma_fence();
+            ++stats_.async_batches;
+            stats_.experts_read += nexp;
+        }
+        return true;
+    }
+
+    void latch_fault_locked(NvmeFaultCode code) noexcept {
+        const uint32_t prev = last_fault_code_.load(std::memory_order_acquire);
+        if (prev == static_cast<uint32_t>(NvmeFaultCode::None)) {
+            last_fault_code_.store(static_cast<uint32_t>(code), std::memory_order_release);
+        }
+        ring_faulted_.store(true, std::memory_order_release);
+        release_flight_arbiter_locked();
+        flight_.active = false;
+        if (backend_) {
+            backend_->cancel_all_inflight();
+            backend_->close_ring();
+        }
+    }
+
+    void start_keepalive_locked();
+    void stop_keepalive() noexcept;
+    void keepalive_loop();
+
+    mutable std::mutex                 io_mu_;
+    Tp2NvmeEngineConfig                cfg_{};
+    std::unique_ptr<INvmeUringBackend> backend_;
+    uint16_t                           pad_buf_index_ = 0u;
+    void*                              pad_buf_ptr_   = nullptr;
+    int                                data_fd_       = -1;
+    int                                keepalive_fd_  = -1;
+    NvmeArbiter*                       arbiter_       = nullptr;
+    uint32_t                           next_gen_      = 1u;
+    AsyncReadFlight                    flight_{};
+    Tp2NvmeEngineStats                 stats_{};
+    std::vector<UringReadSqe>          sqe_scratch_;
+    std::vector<UringReadSqe>          wave_scratch_;
+    std::vector<UringCqe>              cqe_scratch_;
+
+    std::atomic<bool>                  ring_faulted_{false};
+    std::atomic<uint32_t>              last_fault_code_{0u};
+    std::atomic<uint64_t>              last_io_ns_{0ULL};
+
+    std::atomic<bool>                  keepalive_stop_{false};
+    std::thread                        keepalive_thread_;
+    Tp2HostNumaSlab                    keepalive_buf_;
+};
+
+// ============================================================================
+// Self-Contained FIPS 180-4 SHA-256 & rank{r}.experts.bin Boot Stream Verifier
+// ============================================================================
+
+struct Sha256Digest {
+    std::array<uint8_t, 32> bytes{};
+    bool operator==(const Sha256Digest& o) const noexcept { return bytes == o.bytes; }
+    bool operator!=(const Sha256Digest& o) const noexcept { return bytes != o.bytes; }
+};
+
+class Sha256Hasher {
+public:
+    Sha256Hasher() noexcept { reset(); }
+    void reset() noexcept;
+    void update(const uint8_t* data, size_t len) noexcept;
+    Sha256Digest finish() noexcept;
+
+private:
+    void transform(const uint8_t block[64]) noexcept;
+
+    uint32_t state_[8]{};
+    uint64_t bitlen_ = 0ULL;
+    uint8_t  buf_[64]{};
+    size_t   buflen_ = 0u;
+};
+
+Sha256Digest sha256_bytes(const uint8_t* data, size_t len) noexcept;
+
+// Canonical on-disk header for rank{r}.experts.bin (DS41EXP1, packed 128 bytes).
+inline constexpr char kExpertsFileMagic[8] = {'D', 'S', '4', '1', 'E', 'X', 'P', '1'};
+
+#pragma pack(push, 1)
+struct Tp2ExpertsFileHeader {
+    char     magic[8];
+    uint32_t version;
+    uint32_t rank;
+    uint32_t world_size;
+    uint32_t num_layers;
+    uint32_t num_experts;
+    uint32_t flags;
+    uint64_t expert_slot_bytes;
+    uint64_t data_offset;       // 64 KiB aligned start of [num_layers * num_experts] blobs
+    uint64_t manifest_offset;   // Start of Sha256Digest[num_layers * num_experts]
+    uint64_t total_file_bytes;  // Exact expected file size
+    uint8_t  checkpoint_sha256[32];
+    uint64_t order_digest_u64;
+    uint8_t  reserved[24];
+};
+#pragma pack(pop)
+static_assert(sizeof(Tp2ExpertsFileHeader) == 128u, "Tp2ExpertsFileHeader must be packed 128 bytes");
+static_assert(std::is_trivially_copyable_v<Tp2ExpertsFileHeader>, "Header must be trivially copyable");
+
+inline constexpr uint64_t experts_file_blob_offset(
+    const Tp2ExpertsFileHeader& hdr,
+    uint32_t layer,
+    uint32_t expert_id
+) noexcept {
+    return hdr.data_offset +
+           (static_cast<uint64_t>(layer) * static_cast<uint64_t>(hdr.num_experts) +
+            static_cast<uint64_t>(expert_id)) * hdr.expert_slot_bytes;
+}
+
+// Writes a canonical rank{r}.experts.bin atomically (.tmp -> fsync -> rename).
+// `fill_fn(layer, eid, dst_buf, slot_bytes)` populates each expert blob.
+bool write_experts_file_atomic(
+    const std::string& path,
+    uint32_t rank,
+    uint32_t num_layers,
+    uint32_t num_experts,
+    uint64_t expert_slot_bytes,
+    const Sha256Digest& checkpoint_sha256,
+    uint64_t order_digest_u64,
+    const std::function<void(uint32_t layer, uint32_t eid, uint8_t* dst, size_t len)>& fill_fn,
+    std::string* err_out = nullptr
+);
+
+// Loads & validates Tp2ExpertsFileHeader with strict canonical offset/size equality
+// and checkpoint_sha256 binding, returning the per-expert SHA-256 manifest.
+bool load_experts_file_manifest(
+    const std::string& path,
+    uint32_t expected_rank,
+    const Sha256Digest& expected_checkpoint_sha256,
+    Tp2ExpertsFileHeader& out_hdr,
+    std::vector<Sha256Digest>& out_expert_sha256s,
+    std::string* err_out = nullptr
+);
+
+// Stream-verifies every expert blob in rank{r}.experts.bin against the manifest SHA-256s
+// using bounded aligned bounce buffers (zero mmap page-cache bloat!).
+bool verify_experts_file_boot_sha256(
+    const std::string& path,
+    const Tp2ExpertsFileHeader& hdr,
+    const std::vector<Sha256Digest>& expected_expert_sha256s,
+    uint64_t* out_verified_experts = nullptr,
+    std::string* err_out = nullptr
+);
+
+// Opens rank{r}.experts.bin with O_RDONLY | O_DIRECT (falling back to O_RDONLY only if allowed).
+int open_experts_file_direct(
+    const std::string& path,
+    bool allow_buffered_fallback,
+    bool* out_o_direct_active = nullptr
+) noexcept;
+
+} // namespace ds41::tp2

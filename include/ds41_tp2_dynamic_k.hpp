@@ -1,0 +1,428 @@
+#pragma once
+
+// ============================================================================
+// ds41_tp2_dynamic_k.hpp — TP=2 NVMe-Aware Dynamic-K Speculative Governor
+//                          (C=8 NVMe Cliff Killer, 100% 0-ULP Lossless)
+//
+// Physics & Invariants:
+//   - On TP=2, the 3.2 GiB DSpark drafter is 100% RAM-pinned, while ~96..115
+//     main routed experts/layer (9.000 MiB each) spill to NVMe.
+//   - At C=1..2 with warm hit rates, K=5 speculation yields a major decode
+//     speedup with tiny cold-miss overhead.
+//   - At C=8, unthrottled K=5 (M = 48 verify rows) amplifies unique cold
+//     experts/layer by coupon-collector saturation (up to ~5.4x more NVMe read
+//     bytes per step than K=0!), causing a severe throughput cliff.
+//   - Smoothly throttling K down (K = 5 -> 3 -> 1 -> 0) based on active_reqs
+//     and deterministic lockstep EWMA cold-miss rate cuts C=8 NVMe volume up
+//     to 5.4x while preserving 100% 0-ULP / TVD=0 / BINV=1 lossless exactness.
+//   - 100% deterministic across both ranks: consumes ONLY shared batch state
+//     (active_reqs, resident caps, canonical lookup/miss counts) — NEVER wall
+//     clocks or rank-local I/O latency!
+// ============================================================================
+
+#include "ds41_tp2_expert_cache.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+namespace ds41::tp2 {
+
+struct DynamicKConfig {
+    uint32_t base_max_k             = 5u;      // Nominal DSpark speculative depth (C=1..2 warm)
+    uint32_t avg_resident_cap       = kCalibratedBaseAvgCap; // 280 / 384
+    uint32_t min_layer_cap          = kDefaultMinLayerFloor; // 192 -> guards M * 6 <= min_layer_cap
+    bool     enforce_single_pass_cap = true;   // Clamp K so C*(K+1)*6 <= min_layer_cap
+    uint64_t expert_slot_bytes      = kExpertSlotBytes; // 9,437,184 B (9.000 MiB)
+
+    // Calibrated GB10 TP=2 physics parameters (frozen constants for BINV=1 determinism)
+    double   nvme_bw_gbs            = 9.5;     // Sustained random io_uring READ_FIXED GB/s
+    double   dram_bw_gbs            = 238.0;   // Sustained GB10 LPDDR5X GB/s
+    double   nvme_base_lat_ms       = 0.10;    // Per-layer NVMe IRQ/submit overhead when misses > 0
+    double   overlap_efficiency     = 0.90;    // Fraction of Hot-MoE window overlapping cold DMA
+    double   ewma_alpha             = 0.20;    // Cold-miss rate EWMA smoothing factor (in (0, 1])
+    double   accept_ewma_alpha      = 0.15;    // Acceptance rate EWMA smoothing factor
+    double   init_p_cold            = 0.02;    // Initial cold-miss probability prior
+    double   init_accept_prob       = 0.80;    // Initial per-draft-token geometric acceptance prob
+    double   hysteresis_margin      = 0.04;    // 4% relative gain required to step K back UP
+    uint32_t step_up_cooldown_steps = 3u;      // Min steps after stepping K down before stepping up
+
+    // Allowed discrete K ladder (highest to lowest) for smooth, predictable transitions
+    static constexpr std::array<uint32_t, 4> kLadder = {5u, 3u, 1u, 0u};
+};
+
+struct DynamicKDecision {
+    uint32_t chosen_k                 = 0u;
+    uint32_t verify_rows_m            = 1u;
+    double   ewma_p_cold              = 0.0;
+    double   expected_cold_per_layer  = 0.0;
+    uint64_t expected_nvme_bytes_step = 0ULL;
+    double   predicted_step_ms        = 0.0;
+    double   predicted_tok_per_s      = 0.0;
+    bool     clamped_by_layer_cap     = false;
+    bool     held_by_hysteresis       = false;
+};
+
+class DynamicKGovernor {
+public:
+    DynamicKGovernor() { reset(DynamicKConfig{}); }
+    explicit DynamicKGovernor(const DynamicKConfig& cfg) { reset(cfg); }
+
+    void reset(const DynamicKConfig& cfg) noexcept {
+        cfg_ = cfg;
+        cfg_.base_max_k       = std::min<uint32_t>(cfg_.base_max_k, 8u);
+        cfg_.avg_resident_cap = std::clamp<uint32_t>(cfg_.avg_resident_cap, 1u, kNumExperts);
+        cfg_.min_layer_cap    = std::clamp<uint32_t>(cfg_.min_layer_cap, kTopK, kNumExperts);
+        cfg_.nvme_bw_gbs      = std::max(cfg_.nvme_bw_gbs, 0.5);
+        cfg_.dram_bw_gbs      = std::max(cfg_.dram_bw_gbs, 10.0);
+        cfg_.ewma_alpha       = std::clamp(cfg_.ewma_alpha, 0.01, 1.0);
+        cfg_.accept_ewma_alpha = std::clamp(cfg_.accept_ewma_alpha, 0.01, 1.0);
+        cfg_.init_p_cold      = std::clamp(cfg_.init_p_cold, 0.0, 1.0);
+        cfg_.init_accept_prob = std::clamp(cfg_.init_accept_prob, 0.05, 0.98);
+        cfg_.hysteresis_margin = std::clamp(cfg_.hysteresis_margin, 0.0, 0.5);
+
+        p_cold_ewma_         = cfg_.init_p_cold;
+        accept_prob_ewma_    = cfg_.init_accept_prob;
+        has_observed_misses_ = false;
+        last_active_reqs_    = 0u;
+        last_chosen_k_       = cfg_.base_max_k;
+        steps_since_drop_    = cfg_.step_up_cooldown_steps;
+        total_steps_         = 0ULL;
+        total_lookups_       = 0ULL;
+        total_misses_        = 0ULL;
+    }
+
+    // Update caps cleanly after Elastic Idle-KV Loan expand/reclaim.
+    void update_resident_caps(uint32_t avg_resident_cap, uint32_t min_layer_cap) noexcept {
+        cfg_.avg_resident_cap = std::clamp<uint32_t>(avg_resident_cap, 1u, kNumExperts);
+        cfg_.min_layer_cap    = std::clamp<uint32_t>(min_layer_cap, kTopK, kNumExperts);
+    }
+
+    // Deterministically observe completed step outcomes (identical inputs on both TP=2 ranks!).
+    void observe_step(
+        uint64_t step_lookups,
+        uint64_t step_cold_misses,
+        uint32_t step_accepted_draft = 0u,
+        uint32_t step_proposed_draft = 0u
+    ) noexcept {
+        ++total_steps_;
+        if (steps_since_drop_ < 1000000u) ++steps_since_drop_;
+
+        if (step_lookups > 0ULL) {
+            const uint64_t clamped_misses = std::min<uint64_t>(step_cold_misses, step_lookups);
+            total_lookups_ += step_lookups;
+            total_misses_  += clamped_misses;
+            const double inst_p = static_cast<double>(clamped_misses) / static_cast<double>(step_lookups);
+            if (!has_observed_misses_) {
+                p_cold_ewma_ = inst_p;
+                has_observed_misses_ = true;
+            } else {
+                p_cold_ewma_ = cfg_.ewma_alpha * inst_p + (1.0 - cfg_.ewma_alpha) * p_cold_ewma_;
+            }
+            p_cold_ewma_ = std::clamp(p_cold_ewma_, 0.0, 1.0);
+        }
+
+        if (step_proposed_draft > 0u) {
+            const uint32_t acc = std::min<uint32_t>(step_accepted_draft, step_proposed_draft);
+            const double inst_a = static_cast<double>(acc) / static_cast<double>(step_proposed_draft);
+            accept_prob_ewma_ = cfg_.accept_ewma_alpha * inst_a +
+                                (1.0 - cfg_.accept_ewma_alpha) * accept_prob_ewma_;
+            accept_prob_ewma_ = std::clamp(accept_prob_ewma_, 0.05, 0.98);
+        }
+    }
+
+    // Force-set deterministic EWMA state (useful for calibration & unit testing).
+    void set_observed_p_cold(double p_cold) noexcept {
+        p_cold_ewma_ = std::clamp(std::isfinite(p_cold) ? p_cold : 0.0, 0.0, 1.0);
+        has_observed_misses_ = true;
+    }
+
+    void set_observed_accept_prob(double accept_prob) noexcept {
+        accept_prob_ewma_ = std::clamp(std::isfinite(accept_prob) ? accept_prob : cfg_.init_accept_prob, 0.05, 0.98);
+    }
+
+    // Exact coupon-collector expected distinct cold experts touched per layer for M verify rows.
+    double expected_cold_experts_per_layer(uint32_t verify_rows_m, double p_cold) const noexcept {
+        const uint32_t n_cold = (kNumExperts > cfg_.avg_resident_cap)
+                                    ? (kNumExperts - cfg_.avg_resident_cap)
+                                    : 0u;
+        if (verify_rows_m == 0u || n_cold == 0u || p_cold <= 0.0) return 0.0;
+        const double pc = std::clamp(p_cold, 0.0, 1.0);
+        const double per_row_cold_picks = static_cast<double>(kTopK) * pc;
+        const double q = per_row_cold_picks / static_cast<double>(n_cold);
+        if (q >= 1.0) return static_cast<double>(n_cold);
+        const double miss_prob = 1.0 - std::pow(1.0 - q, static_cast<double>(verify_rows_m));
+        return static_cast<double>(n_cold) * std::clamp(miss_prob, 0.0, 1.0);
+    }
+
+    // Expected distinct hot experts touched per layer accounting for Zipfian intra-sequence
+    // reuse across speculative rows (anchored to real 1214 traces: M=6 -> ~22, M=24 -> ~54, M=48 -> ~80).
+    double expected_hot_experts_per_layer(
+        uint32_t active_reqs,
+        uint32_t k,
+        double p_cold
+    ) const noexcept {
+        if (active_reqs == 0u || cfg_.avg_resident_cap == 0u) return 0.0;
+        const double ph = 1.0 - std::clamp(p_cold, 0.0, 1.0);
+        // Effective Zipfian working set of hot experts (~96 out of ~280 resident)
+        const double n_hot_eff = std::min<double>(static_cast<double>(cfg_.avg_resident_cap), 96.0);
+        // Root rows draw ~6.0 hot picks; correlated speculative rows of the same request add ~3.2
+        const double eff_picks = ph * (6.0 * static_cast<double>(active_reqs) +
+                                       3.2 * static_cast<double>(active_reqs * k));
+        const double u_hot = n_hot_eff * (1.0 - std::exp(-eff_picks / n_hot_eff));
+        return std::clamp(u_hot, 0.0, static_cast<double>(cfg_.avg_resident_cap));
+    }
+
+    // Expected NVMe bytes read across all 40 layers for one decode step at (C, K, p_cold).
+    uint64_t expected_nvme_bytes_per_step(uint32_t active_reqs, uint32_t k, double p_cold) const noexcept {
+        const uint32_t m = active_reqs * (k + 1u);
+        const double cold_per_layer = expected_cold_experts_per_layer(m, p_cold);
+        const double total_bytes = static_cast<double>(kNumLayers) * cold_per_layer *
+                                   static_cast<double>(cfg_.expert_slot_bytes);
+        if (total_bytes <= 0.0) return 0ULL;
+        return static_cast<uint64_t>(std::llround(total_bytes));
+    }
+
+    // Analytical expected step time (ms) and aggregate throughput (tok/s) for (C, K, p_cold).
+    void evaluate_candidate(
+        uint32_t active_reqs,
+        uint32_t k,
+        double p_cold,
+        double& out_cold_per_layer,
+        uint64_t& out_nvme_bytes_step,
+        double& out_step_ms,
+        double& out_tok_per_s
+    ) const noexcept {
+        const uint32_t m = std::max<uint32_t>(1u, active_reqs * (k + 1u));
+        const double cold_l = expected_cold_experts_per_layer(m, p_cold);
+        const double hot_l  = expected_hot_experts_per_layer(active_reqs, k, p_cold);
+        const double blob_mb = static_cast<double>(cfg_.expert_slot_bytes) / 1e6;
+
+        // Per-layer GPU compute (anchored to GB10 TP=2 pure-RAM timings: M=6 ~62 ms, M=24 ~118 ms, M=48 ~168 ms):
+        //   - Dense Attn + mHC + Shared + 1-hop RoCE + LM head amortized per layer
+        const double dense_attn_l_ms = 0.62 + 0.008 * static_cast<double>(m);
+        //   - Routed hot MoE streaming from cudaMalloc (~238 GB/s)
+        const double hot_moe_l_ms    = (hot_l * blob_mb) / cfg_.dram_bw_gbs;
+        //   - Cold MoE compute (once DMA arrives, ~238-251 GB/s)
+        const double cold_moe_l_ms   = (cold_l * blob_mb) / cfg_.dram_bw_gbs;
+
+        // Per-layer NVMe read time (bounded by sustained random io_uring READ_FIXED BW)
+        const double nvme_l_ms = (cold_l > 1e-9)
+                                     ? (cfg_.nvme_base_lat_ms + (cold_l * blob_mb) / cfg_.nvme_bw_gbs)
+                                     : 0.0;
+        // Resident-first overlap hides cold DMA behind Shared Expert (0.07 ms) + Hot MoE
+        const double overlap_window_ms = cfg_.overlap_efficiency * (0.07 + hot_moe_l_ms);
+        const double exposed_nvme_l_ms = std::max(0.0, nvme_l_ms - overlap_window_ms);
+
+        // DSpark 3-layer drafter is 100% RAM-pinned (3.2 GiB): ~3.37 ms @ C=1 K=5, ~9.4 ms @ C=8 K=5
+        const double dspark_ms = (k > 0u)
+                                     ? (static_cast<double>(k) * (0.52 + 0.16 * static_cast<double>(active_reqs)))
+                                     : 0.0;
+
+        const double step_ms = static_cast<double>(kNumLayers) *
+                                   (dense_attn_l_ms + hot_moe_l_ms + cold_moe_l_ms + exposed_nvme_l_ms) +
+                               dspark_ms;
+
+        // Expected emitted tokens per request under geometric acceptance probability a:
+        //   E[emit] = 1 + a + a^2 + ... + a^k
+        double emit_per_req = 1.0;
+        double p_pow = accept_prob_ewma_;
+        for (uint32_t j = 1u; j <= k; ++j) {
+            emit_per_req += p_pow;
+            p_pow *= accept_prob_ewma_;
+        }
+        const double total_emit = static_cast<double>(active_reqs) * emit_per_req;
+        const double tok_per_s  = (step_ms > 1e-6) ? (total_emit * 1000.0 / step_ms) : 0.0;
+
+        out_cold_per_layer  = cold_l;
+        out_nvme_bytes_step = static_cast<uint64_t>(
+            std::llround(static_cast<double>(kNumLayers) * cold_l * static_cast<double>(cfg_.expert_slot_bytes)));
+        out_step_ms   = step_ms;
+        out_tok_per_s = tok_per_s;
+    }
+
+    // Choose optimal lossless speculative depth K for the upcoming step (deterministic across ranks!).
+    DynamicKDecision choose_k(uint32_t active_reqs, uint32_t req_max_k = 0xFFFFFFFFu) noexcept {
+        DynamicKDecision out{};
+        if (active_reqs == 0u) {
+            out.chosen_k      = 0u;
+            out.verify_rows_m = 0u;
+            out.ewma_p_cold   = p_cold_ewma_;
+            return out;
+        }
+
+        const uint32_t ceiling_k = std::min<uint32_t>(cfg_.base_max_k, req_max_k);
+        uint32_t max_allowed_k   = ceiling_k;
+        bool clamped_cap         = false;
+
+        // Single-pass safety clamp: C * (K + 1) * 6 <= min_layer_cap (never trigger over-cap fault!).
+        if (cfg_.enforce_single_pass_cap) {
+            const uint32_t max_m = cfg_.min_layer_cap / kTopK;
+            const uint32_t cap_k = (active_reqs <= max_m) ? ((max_m / active_reqs) - 1u) : 0u;
+            if (cap_k < max_allowed_k) {
+                max_allowed_k = cap_k;
+                clamped_cap   = true;
+            }
+        }
+
+        // Build candidate K values from ladder {5, 3, 1, 0} plus ceiling_k/max_allowed_k if distinct.
+        std::array<uint32_t, 6> cands{};
+        uint32_t nc = 0u;
+        auto push_unique = [&](uint32_t kv) noexcept {
+            if (kv > max_allowed_k) return;
+            for (uint32_t i = 0u; i < nc; ++i) {
+                if (cands[i] == kv) return;
+            }
+            if (nc < cands.size()) cands[nc++] = kv;
+        };
+        push_unique(max_allowed_k);
+        for (uint32_t kv : DynamicKConfig::kLadder) push_unique(kv);
+        if (nc == 0u) push_unique(0u);
+
+        // NVMe-saturation guard for concurrent batches:
+        // At C=1..2 with warm hit rates (p_cold <= 2.5%), keep K=5 (DSpark is 100% RAM-pinned).
+        // As C and p_cold grow, maximize exact predicted tok/s while penalizing NVMe saturation
+        // where unaccepted speculative rows amplify cold NVMe reads disproportionately.
+        uint32_t best_k       = 0u;
+        double   best_score   = -1.0;
+        double   best_cold    = 0.0;
+        uint64_t best_bytes   = 0ULL;
+        double   best_ms      = 0.0;
+        double   best_tps     = 0.0;
+
+        // Keep metrics for previous K to apply upward hysteresis cleanly
+        bool     have_prev    = false;
+        double   prev_score   = -1.0;
+        double   prev_cold    = 0.0;
+        uint64_t prev_bytes   = 0ULL;
+        double   prev_ms      = 0.0;
+        double   prev_tps     = 0.0;
+
+        // Compute linear NVMe read-pressure ceiling per layer (bytes) for concurrency throttling
+        const double p_cold = p_cold_ewma_;
+
+        for (uint32_t i = 0u; i < nc; ++i) {
+            const uint32_t kv = cands[i];
+            double   cold_l = 0.0;
+            uint64_t nbytes = 0ULL;
+            double   sms    = 0.0;
+            double   tps    = 0.0;
+            evaluate_candidate(active_reqs, kv, p_cold, cold_l, nbytes, sms, tps);
+
+            // At C <= 2 when linear cold demand M * 6 * p_cold <= 1.5 experts/layer (unsaturated
+            // NVMe), keep full K=max_allowed_k because the 3.2 GiB DSpark drafter is 100% RAM-pinned.
+            const uint32_t m = active_reqs * (kv + 1u);
+            const double linear_cold_l = static_cast<double>(m) * static_cast<double>(kTopK) * p_cold;
+            double score = tps;
+            if (active_reqs <= 2u && kv == max_allowed_k && linear_cold_l <= 1.5) {
+                score *= 1.08;
+            }
+            // Penalize NVMe-saturated wide speculation where linear cold demand M*6*p_cold
+            // exceeds sustainable per-layer NVMe overlap budget (> 2.5 cold experts/layer at C>=4).
+            if (active_reqs >= 4u && kv > 0u) {
+                if (linear_cold_l > 2.5) {
+                    // Smooth saturation penalty reflecting tail-latency & max(rank0, rank1) skew
+                    const double excess = linear_cold_l - 2.5;
+                    score /= (1.0 + 0.06 * excess);
+                }
+            }
+
+            if (active_reqs == last_active_reqs_ && kv == last_chosen_k_) {
+                have_prev  = true;
+                prev_score = score;
+                prev_cold  = cold_l;
+                prev_bytes = nbytes;
+                prev_ms    = sms;
+                prev_tps   = tps;
+            }
+
+            if (score > best_score || (score == best_score && kv < best_k)) {
+                best_k     = kv;
+                best_score = score;
+                best_cold  = cold_l;
+                best_bytes = nbytes;
+                best_ms    = sms;
+                best_tps   = tps;
+            }
+        }
+
+        // Hysteresis: stepping K DOWN is immediate (protects against sudden NVMe cliffs);
+        // stepping K UP at the same concurrency requires both cooldown elapsed AND margin lead.
+        bool held_hyst = false;
+        if (have_prev && best_k > last_chosen_k_) {
+            const bool cooldown_blocked = (steps_since_drop_ < cfg_.step_up_cooldown_steps);
+            const bool margin_blocked   = (best_score < prev_score * (1.0 + cfg_.hysteresis_margin));
+            if (cooldown_blocked || margin_blocked) {
+                best_k     = last_chosen_k_;
+                best_cold  = prev_cold;
+                best_bytes = prev_bytes;
+                best_ms    = prev_ms;
+                best_tps   = prev_tps;
+                held_hyst  = true;
+            }
+        }
+
+        if (active_reqs == last_active_reqs_ && best_k < last_chosen_k_) {
+            steps_since_drop_ = 0u;
+        }
+        last_active_reqs_ = active_reqs;
+        last_chosen_k_    = best_k;
+
+        out.chosen_k                 = best_k;
+        out.verify_rows_m            = active_reqs * (best_k + 1u);
+        out.ewma_p_cold              = p_cold_ewma_;
+        out.expected_cold_per_layer  = best_cold;
+        out.expected_nvme_bytes_step = best_bytes;
+        out.predicted_step_ms        = best_ms;
+        out.predicted_tok_per_s      = best_tps;
+        out.clamped_by_layer_cap     = clamped_cap;
+        out.held_by_hysteresis       = held_hyst;
+        return out;
+    }
+
+    double   p_cold_ewma() const noexcept { return p_cold_ewma_; }
+    double   accept_prob_ewma() const noexcept { return accept_prob_ewma_; }
+    uint32_t last_chosen_k() const noexcept { return last_chosen_k_; }
+    uint64_t total_steps() const noexcept { return total_steps_; }
+    uint64_t total_lookups() const noexcept { return total_lookups_; }
+    uint64_t total_misses() const noexcept { return total_misses_; }
+
+    // Canonical lockstep state digest across both ranks (identical inputs -> bit-identical digest!).
+    uint64_t digest_u64() const noexcept {
+        uint64_t h = detail::kFnvOffset;
+        auto mix_f64 = [&h](double v) noexcept {
+            const double canon = (v == 0.0) ? 0.0 : v;
+            uint64_t bits = 0ULL;
+            std::memcpy(&bits, &canon, sizeof(bits));
+            h = detail::fnv_mix_u64(h, bits);
+        };
+        h = detail::fnv_mix_u32(h, cfg_.base_max_k);
+        h = detail::fnv_mix_u32(h, cfg_.avg_resident_cap);
+        h = detail::fnv_mix_u32(h, cfg_.min_layer_cap);
+        h = detail::fnv_mix_u32(h, last_active_reqs_);
+        h = detail::fnv_mix_u32(h, last_chosen_k_);
+        h = detail::fnv_mix_u32(h, steps_since_drop_);
+        h = detail::fnv_mix_u64(h, total_steps_);
+        h = detail::fnv_mix_u64(h, total_lookups_);
+        h = detail::fnv_mix_u64(h, total_misses_);
+        mix_f64(p_cold_ewma_);
+        mix_f64(accept_prob_ewma_);
+        return h;
+    }
+
+private:
+    DynamicKConfig cfg_{};
+    double         p_cold_ewma_         = 0.02;
+    double         accept_prob_ewma_    = 0.72;
+    bool           has_observed_misses_ = false;
+    uint32_t       last_active_reqs_    = 0u;
+    uint32_t       last_chosen_k_       = 5u;
+    uint32_t       steps_since_drop_    = 0u;
+    uint64_t       total_steps_         = 0ULL;
+    uint64_t       total_lookups_       = 0ULL;
+    uint64_t       total_misses_        = 0ULL;
+};
+
+} // namespace ds41::tp2
