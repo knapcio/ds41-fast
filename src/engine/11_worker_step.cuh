@@ -1043,7 +1043,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                         inline_la_tokens.data(),
                         inline_la_hdr.next_m,
                         inline_la_hdr.next_pp_ab != 0u,
-                        inline_la_hdr.next_pp_ma);
+                        inline_la_hdr.next_pp_ma,
+                        /*other_prompt=*/inline_la_hdr.slot_id != slot_ids[0]);
                 }
                 if (!inline_snap_slots.empty() && inline_snap_slots.size() == inline_snap_ks.size()) {
                     auto tsnap = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

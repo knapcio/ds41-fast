@@ -56,6 +56,14 @@
 //
 // Needs bits 1 and 8 above. Hints only, and decided from the env value, the row count and the
 // layer, so like the mask it is not part of the startup agreement.
+//
+// `DS41_TP3_WQB_FULL_L2PF` (three ranks only, default 1; four ranks ignore it) covers the whole wq_b slice at
+// 9..42 decode rows. Ranks 0 and 1 read 24 heads, 15.7 MB, and the span cap is 8 MiB, so the rest was never hinted:
+//
+//    9..16 rows   wq_a, the last 8 MiB of the slice, wkv. W2 still takes the first 8 MiB in the q AllGather wait.
+//   17..42 rows   the first 8 MiB of the slice, the rest of it, wq_a. W2 does not run here.
+//
+// Bit 16 has no effect with three ranks: its kernel sits behind the 2-wave AllReduce, which needs four.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -229,11 +237,39 @@ inline W1Plan w1_tail_plan(Span qa, Span kv, Span wqb_tail, Span engram, int wor
     return {qa, kv, as_rows(wqb_tail)};
 }
 
-// W4 order: gate first (bf16 [384, H]), then shared_w1. Falls back to the
-// current shared_w1 + shared_w3 pair when the gate is missing.
+// ---- DS41_TP3_WQB_FULL_L2PF ----
+inline constexpr int kWqbFullMinM = 9;
+inline constexpr int kWqbFullMaxM = 42; // the row limit of every AllReduce wait prefetch
+
+inline bool wqb_full_enabled() noexcept {
+    static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_TP3_WQB_FULL_L2PF"), true);
+    return on;
+}
+inline constexpr bool wqb_full_on(bool enabled, int world, int M) noexcept {
+    return enabled && world == 3 && M >= kWqbFullMinM && M <= kWqbFullMaxM;
+}
+inline bool wqb_full(int world, int M) noexcept { return wqb_full_on(wqb_full_enabled(), world, M); }
+
+// The slice in whole `unit`s: up to `cap` bytes from its start, then up to `cap` bytes behind those.
 struct SpanPair {
     Span s0, s1;
 };
+inline SpanPair span_split(Span s, size_t unit, size_t cap = kSpanCapBytes) noexcept {
+    const Span head = span_head(s, unit, cap);
+    if (!head.valid()) return {};
+    return {head, span_head({static_cast<const uint8_t*>(s.ptr) + head.bytes, s.bytes - head.bytes}, unit, cap)};
+}
+
+// What the MoE AllReduce wait prefetches at 9..42 rows. `wqb` is the uncapped slice. Up to kAgWqbMaxM rows the
+// caller has checked that W2 will take the start of the slice.
+inline W1Plan wqb_full_plan(int M, Span qa, Span kv, Span wqb, size_t unit) noexcept {
+    if (M <= kAgWqbMaxM) return {qa, span_tail(wqb, unit, kSpanCapBytes), as_rows(kv)};
+    const SpanPair p = span_split(wqb, unit);
+    return {p.s0, p.s1, as_rows(qa)};
+}
+
+// W4 order: gate first (bf16 [384, H]), then shared_w1. Falls back to the
+// current shared_w1 + shared_w3 pair when the gate is missing.
 inline SpanPair attn_ar_spans(bool gate_first,
                               const void* gate, size_t gate_bytes,
                               const void* w1, size_t w1_bytes,

@@ -307,6 +307,18 @@ bool Ds41Tp4Runtime::should_shard_dspark_main_proj(int count) const noexcept {
            dspark_shard_main_proj_;
 }
 
+l2pf_windows::Span Ds41Tp4Runtime::dspark_draft_head_span() const noexcept {
+    if (dspark_head_g16_) {
+        const auto& g16 = weights_->lmhead_g16();
+        return {g16.coarse, static_cast<size_t>(std::max(0, g16.vocab_local) / ds41::lmhead_g16::kTileRows) *
+                                ds41::lmhead_g16::kTileBytes};
+    }
+    if (h_dspark_meta_slab_ == nullptr) return {};
+    const auto& s = *static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+    if (s.packed7.draft5) return {s.packed7.draft5, s.draft5_bytes};
+    return {s.packed7.tiles, s.packed7_bytes};
+}
+
 bool Ds41Tp4Runtime::should_shard_dspark_qkv(int count) const noexcept {
     if (!weights_) return false;
     if (d_sharded_ag_tx_ == nullptr || d_sharded_ag_buf_ == nullptr ||

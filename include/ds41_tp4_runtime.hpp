@@ -1040,6 +1040,7 @@ struct Tp4CommHooks {
         bool                 write_x_pre     = false;
         bool                 direct_mr_already_signaled = false; // Pass 20A: wo_b/MoE W2 already wrote TX MR & signaled NIC
         bool                 direct_mr_use_rsag         = false;
+        l2pf_windows::SpanPair l2pf{}; // DS41_DSPARK_WAIT_L2PF: weights to prefetch during this wait, or empty
         std::function<bool(cudaStream_t)> after_stage_cb;
         std::function<bool(cudaStream_t)> after_wait_cb;
     };
@@ -1086,7 +1087,7 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
-    // DS41_L2PF_W1_WQB_TAIL: after `set_next_l2_prefetch`, a third span behind those two. Only the
+    // DS41_L2PF_W1_WQB_TAIL, DS41_TP3_WQB_FULL_L2PF: after `set_next_l2_prefetch`, a third span behind those two. Only the
     // one-wave Direct-MR AllReduce finishes take it; the next `set_next_l2_prefetch` clears it.
     std::function<void(const ds41::early_work::PfSpan& span)> set_next_l2_prefetch_third;
     // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
@@ -3062,6 +3063,8 @@ private:
     bool seed_dspark_window_prologue_graphed(int C_pad, std::string* err_out);
     bool should_shard_dspark_main_proj(int count) const noexcept;
     bool should_shard_dspark_qkv(int count) const noexcept;
+    // DS41_DSPARK_WAIT_L2PF: the plane that the draft head scans first, or empty.
+    l2pf_windows::Span dspark_draft_head_span() const noexcept;
     void invalidate_dspark_win_slots(const int32_t* slots, int count) noexcept;
     void mark_inflight_dspark_win_slots(const int32_t* slots, int count) noexcept;
     void clear_inflight_dspark_win_slot(int slot_id) noexcept;
@@ -3920,6 +3923,7 @@ private:
     int              dspark_mk_int8_tristate_        = -1;    // immutable startup tristate of DS41_DSPARK_MK_INT8 (-1/0/1)
     bool             dspark_shard_qkv_               = false; // immutable startup snapshot of DS41_SHARD_QKV
     int              dspark_shard_qkv_max_m_         = 128;   // immutable startup snapshot of DS41_SHARD_QKV_MAX_M
+    bool             dspark_wait_l2pf_               = false; // immutable startup snapshot of DS41_DSPARK_WAIT_L2PF
     std::array<uint64_t, 2> inflight_dspark_win_slots_{};     // slots with un-synced async d_dspark_win_kv_ writes
     std::array<int32_t, kSwaWindow> pending_batch_win_slots_{};
     std::array<int32_t, kSwaWindow> pending_batch_win_rows_{};

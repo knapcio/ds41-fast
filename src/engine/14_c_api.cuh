@@ -261,6 +261,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         if (cfg->rank == 0) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF=%d\n", eng->prefill_order.srtf ? 1 : 0);
+            // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three ranks, 0 with four): silent when off by default.
+            const char* qla_env = std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD");
+            eng->engram_queue_lookahead =
+                ds41::engram_queue_lookahead::enabled(qla_env, static_cast<int>(cfg->world_size));
+            if (eng->engram_queue_lookahead || ds41::env_is_explicitly_set(qla_env)) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_ENGRAM_QUEUE_LOOKAHEAD=%d%s%s\n",
+                             eng->engram_queue_lookahead ? 1 : 0,
+                             eng->engram_queue_lookahead && !ds41::engram::engram_lookahead_enabled_from_env()
+                                 ? " (INACTIVE: DS41_ENGRAM_LOOKAHEAD=0)" : "",
+                             ds41::bool_value_recognised(qla_env) ? "" : " WARNING: value must be 0 or 1");
+            }
         }
         eng->end_early_enabled = ds41::parse_end_early_env();
         eng->early_publish_enabled = ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"));

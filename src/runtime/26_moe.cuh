@@ -1020,6 +1020,23 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ds41::sharded::should_shard_qkv(
                 W, M, kQLoraRank, kHeadDim, static_cast<bool>(comm_.allgather_bf16),
                 comm_.ring_decode_ag_enabled, /*sp_active=*/false);
+        // DS41_TP3_WQB_FULL_L2PF: three ranks, 9..42 rows. The whole wq_b slice, split with W2 while W2 runs.
+        if (next_shard_qkv && l2pf_windows::wqb_full(W, M) && comm_.set_next_l2_prefetch_third &&
+            comm_.decode_direct_mr_enabled && next_lw.wq_a.valid() && next_lw.wkv.valid() &&
+            (M > l2pf_windows::kAgWqbMaxM || l2pf_w2_will_fire(next_lid, next_lw, M))) {
+            const auto qa = sharded::qkv_weight_span(R, next_lw.wq_a.rows, next_lw.wq_a.cols, kQLoraRank, W);
+            const auto kv = sharded::qkv_weight_span(R, next_lw.wkv.rows, next_lw.wkv.cols, kHeadDim, W);
+            size_t unit = 0u;
+            const auto wqb = wq_b_slice_span(next_lid, next_lw, M, unit);
+            if (qa.bytes && kv.bytes && wqb.valid()) {
+                const auto plan = l2pf_windows::wqb_full_plan(
+                    M, {next_lw.wq_a.weight + qa.offset, qa.bytes}, {next_lw.wkv.weight + kv.offset, kv.bytes},
+                    wqb, unit);
+                comm_.set_next_l2_prefetch(plan.s0.ptr, plan.s0.bytes, plan.s1.ptr, plan.s1.bytes);
+                comm_.set_next_l2_prefetch_third(plan.s2);
+                return;
+            }
+        }
         // DS41_L2PF_WINDOWS bit 8 (W1): the same wq_a + wkv slices without the P38A Z2B AG hint, only
         // when bit 1 (W2) will prefetch wq_b under the next layer's q AllGather; otherwise keep wq_b here.
         if (next_shard_qkv &&

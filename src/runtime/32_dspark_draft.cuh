@@ -518,7 +518,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (!check_cuda(ds41::dspark_p17f::restore_raw_head(head_state->packed7,
                         owned_dspark_int8_head_.w_int8, stream_), "restore DSpark INT8", err_out)) return false;
         if (lmhead_g16_enabled_) return true;
-        invalidate_dspark_full_graphs();
+        // With DS41_DSPARK_WAIT_L2PF the body graphs refer to it too.
+        if (dspark_wait_l2pf_) invalidate_dspark_body_graphs();
+        else invalidate_dspark_full_graphs();
         head_state->release_packed7();
         return true;
     };

@@ -768,12 +768,15 @@ struct DsparkHostState {
     DsparkCoalescedMetaSlab slab;
     p37d::ProposalHead packed7;
     const float* packed_scale = nullptr;
+    size_t packed7_bytes = 0; // allocations behind packed7.tiles and packed7.draft5
+    size_t draft5_bytes  = 0;
 
     void release_packed7() {
         if (packed7.draft5) cudaFree(const_cast<p37d::Draft5Tile*>(packed7.draft5));
         if (packed7.tiles) cudaFree(const_cast<p37d::Tile*>(packed7.tiles));
         packed7 = {};
         packed_scale = nullptr;
+        packed7_bytes = draft5_bytes = 0;
     }
 };
 static_assert(offsetof(DsparkHostState, slab) == 0);
@@ -838,6 +841,8 @@ inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
     view.draft5 = draft;
     state.packed7 = {view};
     state.packed_scale = scale;
+    state.packed7_bytes = h.bytes();
+    state.draft5_bytes  = draft ? h.tiles.size()*sizeof(*draft) : 0u;
     return cudaSuccess;
 }
 
