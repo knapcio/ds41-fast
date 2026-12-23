@@ -1107,6 +1107,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t r2_tag = eng->tp4_runtime.tp3_rank2_startup_tag(); r2_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &r2_tag, sizeof(r2_tag));
                 }
+                // DS41_TP3_ROUTER_RANK2: one more exchange in every MoE layer of a decode pass.
+                if (const uint64_t rr_tag = eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &rr_tag, sizeof(rr_tag));
+                }
                 // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
                 local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::m32_fast::mask());

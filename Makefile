@@ -113,7 +113,8 @@ TP3_SPLIT_PREFILL_HOST_DEPS := tests/test_tp3_split_prefill_host.cpp include/ds4
 $(BUILD)/test_tp3_split_prefill_host: $(TP3_SPLIT_PREFILL_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 # DS41_TP3_RANK2_BALANCE: who computes which mHC sum and which layer 14 row, and that the bits stay.
-TP3_RANK2_HOST_DEPS := tests/test_tp3_rank2_host.cpp include/ds41_tp3_rank2.hpp include/ds41_mhc_sharded.hpp include/ds41_mhc_behind_ar.hpp include/ds41_tp_policy.hpp include/ds41_tp_layout.hpp include/ds41_moe_w2_geom.hpp include/ds41_config.h
+# DS41_TP3_ROUTER_RANK2: switch, startup digest, the packet of routed experts, prefetch spans.
+TP3_RANK2_HOST_DEPS := tests/test_tp3_rank2_host.cpp include/ds41_tp3_rank2.hpp include/ds41_l2pf_windows.hpp include/ds41_early_work.hpp include/ds41_mhc_sharded.hpp include/ds41_mhc_behind_ar.hpp include/ds41_tp_policy.hpp include/ds41_tp_layout.hpp include/ds41_moe_w2_geom.hpp include/ds41_config.h
 $(BUILD)/test_tp3_rank2_host: $(TP3_RANK2_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_tp3_rank2_host
@@ -1830,7 +1831,8 @@ bench-tp3-wob-rowslices-gpu: $(BUILD)/bench_tp3_wob_rowslices_gpu
 
 # Three ranks: the router + shared-expert grid of width 768 in one wave (DS41_TP3_ROUTER_ONE_WAVE), on one
 # GB10. Compares every bit with the old grid, then times 40 layers with cold L2. Width 576 is the control.
-# ROUTER_SHARED_ARGS="--reps 60 --rows 1,8,32 [--check]"
+# Also DS41_TP3_ROUTER_RANK2: router alone on rank 2, shared expert alone and the CSR from a packet on the others.
+# ROUTER_SHARED_ARGS="--reps 60 --rows 1,8,32 [--gather-us 8] [--check]"
 .PHONY: bench-tp3-router-shared-gpu
 $(BUILD)/bench_tp3_router_shared_gpu: tests/bench_tp3_router_shared_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@

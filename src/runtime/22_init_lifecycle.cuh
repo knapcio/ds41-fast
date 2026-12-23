@@ -1587,7 +1587,7 @@ bool Ds41Tp4Runtime::init(
                          ? "" : " WARNING: DS41_FORCE_PREFILL_FAST value not recognised, off",
                      m != 0u && !binv ? " WARNING: needs DS41_BATCH_INVARIANT_EXACT=1, inactive" : "");
     }
-    if (!init_early_work(err_out)) {
+    if (!init_early_work(err_out) || !init_tp3_router_rank2(err_out)) {
         destroy();
         return false;
     }

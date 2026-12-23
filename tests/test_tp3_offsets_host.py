@@ -259,6 +259,14 @@ WIRING = (
     # The mHC sums follow the QKV columns of their sender, not the slot, which is longer on ranks 1 and 2.
     (ATTN, "mhc_shard_payload_byte_off(M, qr_local + kv_local)", 1),
     (ATTN, "if (tp3_mhc_balance_ && mhc_shard_req_.taken && !mhc_shard_req_.task->join_if_forked(stream_))", 1),
+    # DS41_TP3_ROUTER_RANK2: one more exchange per MoE layer. The test for it holds only what all ranks share, a rank
+    # that cannot follow stops, and the ranks compare the switch at startup.
+    (MOE, "rr::router_pass(tp3_router_rank2_, M, sp_active, force_prefill_kernels, vl_bias_active) &&", 1),
+    (MOE, "if (use_rank2_router && !binv_cosched_sh_router_ok) {", 1),
+    (MOE, "comm_.allgather_decode_bytes(", 1),
+    (MOE, "const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router;", 1),
+    (ATTN, "rr::router_pass(tp3_router_rank2_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)", 1),
+    ("src/engine/14_c_api.cuh", "eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL", 1),
     (DECODE, "const bool exchange = use_ring_argmax && static_cast<bool>(comm_.allgather_decode_bytes);", 1),
     (DECODE, "p.ranks      = weights_->world_size();", 1),
     (MESH, "ds41::comm::ring3_parse_switched(std::getenv(ds41::comm::kTp3SwitchedEnv), tp3_switched, verbs_err)", 1),

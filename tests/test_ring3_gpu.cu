@@ -13,6 +13,8 @@
 //   block verify               both GPU merge rounds against the CPU reference
 //   fused mHC epilogues        against the four-rank kernels with a fourth operand of -0.0f, which adds nothing
 //   CUDA graph                 one captured step, replayed with new inputs
+//   router on rank 2           DS41_TP3_ROUTER_RANK2: two decode layers with the byte gather of the routed experts
+//                              between their two AllReduces, on three streams and in one replayed graph
 //   slow ranks                 a late reader and a slow link, 24 ops in flight without a sync
 //   prefill reduce-scatter     20 and more ops in a row on three slots: staged chunks, W2 bands on one stream
 //                              and on two, with the rows placed by the token map of the W2 kernel P24A
@@ -22,12 +24,16 @@
 // Exit code: 0 pass, 1 a difference, 2 no GPU or a CUDA error.
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_block_verify_cuda.cuh"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_dspark_fast_body.cuh"
 #include "ds41_dspark_int8_head.cuh"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_router_guard.cuh"
+#include "ds41_tp3_rank2.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_policy.hpp"
 #include "ds41_wormhole_roce.hpp"
@@ -49,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -56,6 +63,11 @@
 namespace ds41::runtime {
 namespace {
 #include "../src/runtime/16a_argmax_merge.cuh"
+#define DS41_TP4_RUNTIME_TU 1
+#include "../src/runtime/01_device_primitives.cuh"
+#include "../src/runtime/03_device_mem_mma.cuh"
+#include "../src/runtime/12_moe_router_csr.cuh"
+#undef DS41_TP4_RUNTIME_TU
 } // namespace
 } // namespace ds41::runtime
 
@@ -951,6 +963,170 @@ void test_graph(Ring3& g) {
     std::puts("[PASS] 100 replays of a captured step");
 }
 
+// Positive scores, like those of the router, from the sum of the attention AllReduce.
+__global__ void scores_kernel(const float* sum, float* raw) {
+    raw[size_t(blockIdx.x) * ds41::kNumRoutedExperts + threadIdx.x] = fabsf(sum[size_t(blockIdx.x) * H + threadIdx.x]) + 1e-3f;
+}
+// The operand of the MoE AllReduce: every element takes one weight through this rank's CSR.
+__global__ void weigh_kernel(const float* in, const float* pair_rw, const int32_t* tok_to_pairs, int M, float* out) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(M) * H) return;
+    const int d = tok_to_pairs[(i / H) * ds41::kTopK + (i % H) % ds41::kTopK];
+    out[i] = d >= 0 && d < M * ds41::kTopK ? in[i] * pair_rw[d] : NAN;
+}
+
+struct RouterCsr {
+    Buf<int32_t> active{ds41::kNumRoutedExperts}, offs{ds41::kNumRoutedExperts + 1}, rows, pairs, count{1};
+    Buf<float> rw;
+    Buf<uint8_t> slot;
+    Buf<uint32_t> ctr{2};
+    explicit RouterCsr(int M) : rows(size_t(M) * ds41::kTopK), pairs(rows.n), rw(rows.n), slot(rows.n) {}
+    void poison() {
+        for (auto* b : {&active, &offs, &rows, &pairs, &count}) b->fill(0xCC);
+        rw.fill(0xCC); slot.fill(0xCC); ctr.fill(0xCC);
+    }
+    std::vector<uint8_t> bytes() const {
+        std::vector<uint8_t> all;
+        const auto add = [&](const auto& b) {
+            const auto v = b.get();
+            const auto* q = reinterpret_cast<const uint8_t*>(v.data());
+            all.insert(all.end(), q, q + v.size() * sizeof(v[0]));
+        };
+        add(active); add(offs); add(rows); add(pairs); add(count); add(rw); add(slot); add(ctr);
+        return all;
+    }
+};
+
+// DS41_TP3_ROUTER_RANK2, the launch chain of src/runtime/26_moe.cuh. A layer has four ring ops on three slots: the
+// QKV all-gather, the attention AllReduce, the gather of the routed experts and the MoE AllReduce. Rank 2 routes on
+// the sum of the first AllReduce, and what every rank sends in the second one depends on the CSR it built. Two layers
+// share their buffers, so a gather that is early, late or takes another slot changes the last sum. The reference is
+// the router that every rank would run for itself.
+void test_router_rank2(Ring3& g) {
+    namespace rr = ds41::tp3_rank2;
+    constexpr int kLayers = 2, kReplays = 6;
+    constexpr size_t nq = 448;
+    const auto streams = g.s;
+    Buf<float> bias(ds41::kNumRoutedExperts);
+    {
+        std::vector<float> b(bias.n);
+        for (size_t e = 0; e < b.size(); ++e) b[e] = float(int(mix(50000, 0, e) % 2001) - 1000) * 1e-3f;
+        bias.put(b);
+    }
+    for (const int M : {1, 2, 3, 4, 5, 8, 9, 12, 16}) for (const bool rsag : {false, true}) { // the engine picks either by size
+        const size_t n = size_t(M) * H, packet = rr::router_packet_bytes(M);
+        const Op op = rsag ? Op::RS_F32_AG_BF16_2ROUND : Op::ALLREDUCE_F32_1HOP;
+        const auto finish = [&](int r, float* out) {
+            if (rsag) consume_rsag(g, r, 0, out, nullptr, n);
+            else CHECK(consume_f32(g, r, n <= 10240 ? 0 : 1, out, n), "test bug: %zu elements", n);
+        };
+        const auto ids_at = [](uint8_t* p) { return reinterpret_cast<int32_t*>(p); };
+        const auto weights_at = [&](uint8_t* p) { return reinterpret_cast<float*>(p + rr::router_weights_off(M)); };
+        const auto route = [&](const float* sum, float* raw, uint8_t* to, RouterCsr& c, cudaStream_t s) {
+            scores_kernel<<<M, ds41::kNumRoutedExperts, 0, s>>>(sum, raw);
+            GPU(ds41::decode_fused::launch_router_topk6_csr_p15i(raw, bias.p, ds41::pack::DTYPE_F32, ids_at(to), weights_at(to), c.active.p, c.offs.p,
+                                                                 c.rows.p, c.rw.p, c.pairs.p, c.slot.p, c.count.p, c.ctr.p, M, s));
+        };
+        std::vector<std::vector<Buf<float>>> a, b;
+        std::vector<std::vector<Buf<uint16_t>>> q;
+        for (int l = 0; l < kLayers; ++l) { a.push_back(per_rank<float>(n)); b.push_back(per_rank<float>(n)); q.push_back(per_rank<uint16_t>(nq)); }
+        auto qkv = per_rank<uint16_t>(W * nq);
+        auto sum = per_rank<float>(n), mine = per_rank<float>(n), out = per_rank<float>(n);
+        auto tx = per_rank<uint8_t>(rr::kRouterTxBytes), rx = per_rank<uint8_t>(rr::kRouterRxBytes);
+        Buf<float> raw(size_t(M) * ds41::kNumRoutedExperts), ref_sum(n);
+        Buf<uint8_t> ref_packet(packet);
+        std::vector<RouterCsr> csr;
+        for (int r = 0; r < W; ++r) csr.emplace_back(M);
+        RouterCsr ref(M);
+
+        const auto step = [&] {
+            for (int l = 0; l < kLayers; ++l) {
+                for (int r = 0; r < W; ++r) submit_bf16(g, r, q[l][r].p, Op::ALLGATHER_BF16_1HOP, nq);
+                for (int r = 0; r < W; ++r)
+                    ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel<W><<<1, 512, 0, g.s[r]>>>(g.ctrl(r), bf(qkv[r].p), nq, nq, 1ull, 0ull, kSpins, 0ull, g.ds(r));
+                for (int r = 0; r < W; ++r) submit_f32(g, r, a[l][r].p, op, n);
+                for (int r = 0; r < W; ++r) finish(r, sum[r].p);
+                route(sum[rr::kRouterRank].p, raw.p, tx[rr::kRouterRank].p, csr[rr::kRouterRank], g.s[rr::kRouterRank]);
+                allgather(g, [&](int r) { return tx[r].p; }, [&](int r) { return rx[r].p; }, packet);
+                for (int r = 0; r < W; ++r) {
+                    uint8_t* const got = rx[r].p + rr::router_gathered_off(M);
+                    if (r != rr::kRouterRank)
+                        ds41::runtime::rt_moe_pack_csr_kernel<<<1, ds41::kNumRoutedExperts, 0, g.s[r]>>>(
+                            ids_at(got), weights_at(got), M, csr[r].active.p, csr[r].offs.p, csr[r].rows.p, csr[r].rw.p, csr[r].pairs.p, csr[r].slot.p,
+                            csr[r].count.p, 0, nullptr, nullptr, nullptr, csr[r].ctr.p);
+                    weigh_kernel<<<unsigned((n + 255) / 256), 256, 0, g.s[r]>>>(b[l][r].p, csr[r].rw.p, csr[r].pairs.p, M, mine[r].p);
+                }
+                for (int r = 0; r < W; ++r) submit_f32(g, r, mine[r].p, op, n);
+                for (int r = 0; r < W; ++r) finish(r, out[r].p);
+                GPU(cudaGetLastError());
+            }
+        };
+
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        g.s = {streams[0], streams[0], streams[0]}; // one stream, like test_graph
+        GPU(cudaStreamBeginCapture(g.s[0], cudaStreamCaptureModeRelaxed));
+        step();
+        GPU(cudaStreamEndCapture(g.s[0], &graph));
+        GPU(cudaGraphInstantiate(&exec, graph, 0));
+        for (int i = 0; i <= kReplays; ++i) {
+            const uint64_t seed = 51000 + 100 * uint64_t(M) + 4 * uint64_t(i);
+            for (int l = 0; l < kLayers; ++l)
+                for (int r = 0; r < W; ++r) {
+                    a[l][r].put(f32_input(seed + l, r, n));
+                    b[l][r].put(f32_input(seed + 2 + l, r, n));
+                    q[l][r].put(bf16_input(seed + l, r, nq));
+                }
+            for (int r = 0; r < W; ++r) {
+                tx[r].fill(0x11 * (r + 1));
+                rx[r].fill(0xEE);
+                csr[r].poison();
+            }
+            if (i == 0) { // three streams, no graph
+                g.s = streams;
+                step();
+                g.sync("router on rank 2");
+                g.s = {streams[0], streams[0], streams[0]};
+            } else {
+                GPU(cudaGraphLaunch(exec, g.s[0]));
+                g.sync("router on rank 2, replay");
+            }
+
+            auto want_sum = f32_sum(seed + kLayers - 1, n);
+            if (rsag) want_sum = f32_of(bf16_of(want_sum));
+            ref_sum.put(want_sum);
+            ref.poison();
+            route(ref_sum.p, raw.p, ref_packet.p, ref, g.s[0]);
+            g.sync("router reference");
+            const auto want_packet = ref_packet.get();
+            const auto want_csr = ref.bytes();
+            const auto rw = ref.rw.get();
+            const auto at = ref.pairs.get();
+            // The products get a loop of their own: in one expression the host compiler may fuse them with the additions.
+            std::array<std::vector<float>, W> part;
+            for (int r = 0; r < W; ++r) {
+                part[r] = f32_input(seed + 1 + kLayers, r, n);
+                for (size_t k = 0; k < n; ++k) part[r][k] *= rw.at(size_t(at.at((k / H) * ds41::kTopK + (k % H) % ds41::kTopK)));
+            }
+            std::vector<float> want(n);
+            for (size_t k = 0; k < n; ++k) want[k] = (part[0][k] + part[1][k]) + part[2][k];
+            if (rsag) want = f32_of(bf16_of(want));
+            for (int r = 0; r < W; ++r) {
+                expect_bits(sum[r].get(), want_sum, label("router: attention AR", r, n, i));
+                const auto got = rx[r].get();
+                CHECK(std::memcmp(got.data() + rr::router_gathered_off(M), want_packet.data(), packet) == 0, "router: packet, M %d, rank %d, pass %d", M, r, i);
+                for (size_t k = 3 * packet; k < got.size(); ++k) CHECK(got[k] == 0xEE, "router: byte %zu behind the packets was written", k);
+                CHECK(csr[r].bytes() == want_csr, "router: CSR, M %d, rank %d, pass %d", M, r, i);
+                expect_bits(out[r].get(), want, label("router: MoE AR", r, n, i));
+            }
+        }
+        GPU(cudaGraphExecDestroy(exec));
+        GPU(cudaGraphDestroy(graph));
+        g.s = streams;
+    }
+    std::puts("[PASS] router on rank 2: gather between the AllReduces, 1 to 16 rows, also replayed");
+}
+
 // One submitting thread per rank, like on three nodes. A launch blocks when the queue of its stream is full, and the
 // queued waits of a rank finish only after the other ranks have launched the same op. So one thread may not queue
 // all ops of a rank before the next rank starts. step() also stops a rank that is more than kLead ops ahead, in case
@@ -1227,6 +1403,7 @@ int run() {
         test_verify(g);
         test_epilogues(g);
         test_graph(g);
+        test_router_rank2(g);
         test_slow_ranks(g);
         test_prefill_rs(g);
     }

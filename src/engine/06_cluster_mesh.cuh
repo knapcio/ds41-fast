@@ -1220,7 +1220,7 @@ public:
                         this->next_l2_post_ns_   = 0u;
                         this->next_l2_pf_third_  = {};
                     };
-                    if (ds41::l2pf_windows::w1_tail_enabled()) {
+                    if (ds41::l2pf_windows::w1_tail_enabled() || ds41::tp3_rank2::router_requested(world_size_)) {
                         hooks.set_next_l2_prefetch_third = [this](const ds41::early_work::PfSpan& span) {
                             this->next_l2_pf_third_ = span;
                         };

@@ -246,6 +246,13 @@ inline SpanPair attn_ar_spans(bool gate_first,
     return {a, b};
 }
 
+// DS41_TP3_ROUTER_RANK2, the attention AllReduce wait: only rank 2 reads the gate. The others start with
+// what they read next, shared_w1 and shared_w3. Without a gate span rank 2 does the same.
+inline W1Plan attn_ar_router_rank2_plan(bool routes, Span gate, Span w1, Span w3) noexcept {
+    if (routes && gate.valid()) return {gate, w1, as_rows(w3)};
+    return {w1, w3, {}};
+}
+
 // Iteration space shared by the wait kernel's prefetch warps and the post-arrival kernel.
 // Worker warp w (of 7), iteration k of a span covers the 4 KiB chunk of lines
 // [(7k + w) * 32, +32); spans are concatenated in k. A warp that stopped at cursor k has

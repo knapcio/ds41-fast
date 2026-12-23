@@ -1,8 +1,13 @@
 // DS41_TP3_RANK2_BALANCE: rank 2 of three takes 4 of the 10 attention mHC sums and most of the layer 14
 // Engram projection. Every split and every row has exactly one owner, and the result keeps its bits.
+//
+// DS41_TP3_ROUTER_RANK2: rank 2 routes for all three. The switch, the startup digest, the packet of 48 bytes
+// per row up to the CSR that each rank builds from it, and what the attention AllReduce wait prefetches.
+#include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_tp3_rank2.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -227,8 +232,175 @@ static void test_policy() {
     std::printf("[PASS] policy: four ranks as before, three only with the switch\n");
 }
 
+// ---- DS41_TP3_ROUTER_RANK2 ----
+static uint64_t fnv(uint64_t h, uint64_t tag) { // the fold of src/engine/14_c_api.cuh: a tag of 0 is skipped
+    if (tag == 0u) return h;
+    unsigned char b[sizeof(tag)];
+    std::memcpy(b, &tag, sizeof(tag));
+    for (unsigned char c : b) h = (h ^ c) * 0x100000001b3ULL;
+    return h;
+}
+
+static void test_router_flag() {
+    CHECK(std::strcmp(r2::kRouterEnv, "DS41_TP3_ROUTER_RANK2") == 0 && std::strcmp(r2::kRouterEnv, r2::kEnv) != 0);
+    ::unsetenv(r2::kRouterEnv);
+    ::setenv(r2::kEnv, "1", 1); // the other switch does not turn this one on
+    for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w));
+    ::unsetenv(r2::kEnv);
+    for (const char* v : {"", "0", "2", "1 ", "on", "true"}) {
+        ::setenv(r2::kRouterEnv, v, 1);
+        for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w));
+    }
+    ::setenv(r2::kRouterEnv, "1", 1);
+    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && !r2::enabled(w));
+    ::unsetenv(r2::kRouterEnv);
+
+    // Decode passes of 1..16 rows only. Every other pass keeps its own router, and off is off everywhere.
+    for (int M = -1; M <= 200; ++M) {
+        CHECK(r2::router_pass(true, M, false, false, false) == (M >= 1 && M <= 16));
+        for (int bits = 1; bits < 8; ++bits) CHECK(!r2::router_pass(true, M, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0));
+        for (int bits = 0; bits < 8; ++bits) CHECK(!r2::router_pass(false, M, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0));
+    }
+    std::printf("[PASS] router flag: only \"1\", only three ranks, only decode passes up to 16 rows\n");
+}
+
+static void test_router_agreement() {
+    CHECK(r2::router_startup_tag(false) == 0u && r2::router_startup_tag(true) != 0u);
+    const uint64_t start = 0xcbf29ce484222325ULL;
+    const auto digest = [&](bool l14, bool mhc, bool router) {
+        return fnv(fnv(start, r2::startup_tag(l14, mhc)), r2::router_startup_tag(router));
+    };
+    CHECK(digest(false, false, false) == start);                         // all off: the digest of the last release
+    CHECK(digest(true, true, false) == fnv(start, r2::startup_tag(true, true))); // the other switch alone, as before
+    std::vector<uint64_t> all;
+    for (int i = 0; i < 8; ++i) all.push_back(digest((i & 1) != 0, (i & 2) != 0, (i & 4) != 0));
+    std::sort(all.begin(), all.end());
+    CHECK(std::adjacent_find(all.begin(), all.end()) == all.end()); // ranks that differ in one part refuse each other
+    std::printf("[PASS] router agreement: off leaves the digest alone, all eight combinations differ\n");
+}
+
+// The CSR of one pass, written like rt_moe_pack_csr_kernel and the packer inside the top-6 kernel write it.
+struct Csr {
+    std::vector<int32_t> active, offs, rows, tok_to_pairs;
+    std::vector<uint32_t> pair_rw;
+    std::vector<uint8_t> slot;
+    int32_t num_active = 0;
+    bool operator==(const Csr& o) const {
+        return active == o.active && offs == o.offs && rows == o.rows && tok_to_pairs == o.tok_to_pairs && pair_rw == o.pair_rw &&
+               slot == o.slot && num_active == o.num_active;
+    }
+};
+static Csr pack_csr(const int32_t* eids, const float* rw, int M) {
+    const int n = M * kTopK;
+    Csr c;
+    c.active.assign(kNumRoutedExperts, 0);
+    c.offs.assign(kNumRoutedExperts + 1, n);
+    c.offs[0] = 0;
+    int at = 0;
+    for (int e = 0; e < kNumRoutedExperts; ++e) {
+        const int first = at;
+        for (int i = 0; i < n; ++i) {
+            if (eids[i] != e) continue;
+            c.rows.push_back(i / kTopK);
+            c.pair_rw.push_back(bits(rw[i]));
+            c.slot.push_back(static_cast<uint8_t>(i % kTopK));
+            ++at;
+        }
+        if (at == first) continue;
+        c.active[static_cast<size_t>(c.num_active)] = e;
+        c.offs[static_cast<size_t>(++c.num_active)] = at;
+    }
+    c.tok_to_pairs.assign(static_cast<size_t>(n), -1);
+    int d = 0;
+    for (int e = 0; e < kNumRoutedExperts; ++e)
+        for (int i = 0; i < n; ++i)
+            if (eids[i] == e) c.tok_to_pairs[static_cast<size_t>(i)] = d++;
+    return c;
+}
+
+static void test_router_packet() {
+    static_assert(r2::kRouterRowBytes == 48u && r2::kRouterTxBytes == 768u && r2::kRouterRxBytes == 2304u);
+    std::mt19937 rng(20261223u);
+    std::uniform_int_distribution<int> expert(0, kNumRoutedExperts - 1), few(0, 7);
+    size_t wrong_rank_differs = 0, cases = 0;
+    for (int M = 1; M <= r2::kRouterMaxRows; ++M) {
+        const size_t bytes = r2::router_packet_bytes(M), n = static_cast<size_t>(M) * kTopK;
+        CHECK(bytes == static_cast<size_t>(M) * 48u && r2::router_weights_off(M) == n * sizeof(int32_t));
+        CHECK(r2::router_weights_off(M) + n * sizeof(float) == bytes); // no gap, no overlap
+        CHECK(r2::router_gathered_off(M) == 2u * bytes && r2::router_gathered_off(M) + bytes == 3u * bytes);
+        CHECK(3u * bytes <= r2::kRouterRxBytes && r2::router_weights_off(M) % alignof(float) == 0u);
+        for (int trial = 0; trial < 50; ++trial) {
+            // What rank 2 routes: six different ids per row in ascending order, weights of any bits but NaN.
+            std::vector<int32_t> ids;
+            std::vector<float> w;
+            for (int m = 0; m < M; ++m) {
+                std::vector<int32_t> row;
+                while (row.size() < static_cast<size_t>(kTopK)) {
+                    const int e = trial % 2 ? expert(rng) : few(rng) * 55; // half of the trials pile up on a few experts
+                    if (e < kNumRoutedExperts && std::find(row.begin(), row.end(), e) == row.end()) row.push_back(e);
+                }
+                std::sort(row.begin(), row.end());
+                ids.insert(ids.end(), row.begin(), row.end());
+                for (int k = 0; k < kTopK; ++k) w.push_back(trial == 0 ? -0.0f : std::ldexp(static_cast<float>(rng() % 0xFFFFFFu), -24 - k));
+            }
+            // Each rank sends one packet. Those of ranks 0 and 1 hold what was left in the buffer.
+            std::vector<uint8_t> rx(r2::kRouterRxBytes, 0xA5);
+            for (int r = 0; r < 3; ++r) {
+                std::vector<uint8_t> tx(r2::kRouterTxBytes, static_cast<uint8_t>(0x11 * (r + 1)));
+                if (r == r2::kRouterRank) {
+                    std::memcpy(tx.data(), ids.data(), n * sizeof(int32_t));
+                    std::memcpy(tx.data() + r2::router_weights_off(M), w.data(), n * sizeof(float));
+                }
+                std::memcpy(rx.data() + static_cast<size_t>(r) * bytes, tx.data(), bytes);
+            }
+            std::vector<int32_t> got_ids(n);
+            std::vector<float> got_w(n);
+            const uint8_t* from = rx.data() + r2::router_gathered_off(M);
+            std::memcpy(got_ids.data(), from, n * sizeof(int32_t));
+            std::memcpy(got_w.data(), from + r2::router_weights_off(M), n * sizeof(float));
+            CHECK(got_ids == ids && std::memcmp(got_w.data(), w.data(), n * sizeof(float)) == 0);
+            const Csr mine = pack_csr(got_ids.data(), got_w.data(), M), theirs = pack_csr(ids.data(), w.data(), M);
+            CHECK(mine == theirs && mine.rows.size() == n && mine.offs[static_cast<size_t>(mine.num_active)] == static_cast<int32_t>(n));
+            for (size_t i = 0; i < n; ++i) {
+                const auto d = static_cast<size_t>(mine.tok_to_pairs[i]);
+                CHECK(mine.rows[d] == static_cast<int32_t>(i) / kTopK && mine.slot[d] == i % kTopK && mine.pair_rw[d] == bits(w[i]));
+            }
+            wrong_rank_differs += std::memcmp(rx.data() + bytes, ids.data(), n * sizeof(int32_t)) != 0; // control: rank 1's packet
+            ++cases;
+        }
+    }
+    CHECK(wrong_rank_differs == cases);
+    std::printf("[PASS] router packet: 48 bytes per row, 1..16 rows, same ids, weights and CSR on all three ranks\n");
+}
+
+static void test_router_prefetch() {
+    namespace pf = ds41::l2pf_windows;
+    static uint8_t mem[3];
+    const size_t gate = static_cast<size_t>(kNumRoutedExperts) * kHiddenSize * 2u, w = size_t{768} * kHiddenSize;
+    CHECK(gate == 3932160u && w == 3932160u && gate <= pf::kSpanCapBytes);
+    const pf::Span g{mem, gate}, w1{mem + 1, w}, w3{mem + 2, w};
+    // Ranks 0 and 1 do not route: no byte of the gate, whatever they were given.
+    for (const auto& s : {g, pf::Span{}}) {
+        const auto p = pf::attn_ar_router_rank2_plan(false, s, w1, w3);
+        CHECK(p.s0.ptr == w1.ptr && p.s0.bytes == w && p.s1.ptr == w3.ptr && p.s1.bytes == w && p.s2.ptr == nullptr && p.s2.rows == 0u);
+    }
+    // Rank 2: the gate first, then W1, and W3 as the third span in one piece.
+    const auto p = pf::attn_ar_router_rank2_plan(true, g, w1, w3);
+    CHECK(p.s0.ptr == g.ptr && p.s0.bytes == gate && p.s1.ptr == w1.ptr && p.s1.bytes == w);
+    CHECK(p.s2.ptr == w3.ptr && p.s2.rows == 1u && p.s2.head == w && p.s2.stride == w);
+    // DS41_L2PF_WINDOWS without bit 2: no gate span, so rank 2 does what the others do.
+    const auto q = pf::attn_ar_router_rank2_plan(true, {}, w1, w3);
+    CHECK(q.s0.ptr == w1.ptr && q.s1.ptr == w3.ptr && q.s2.ptr == nullptr);
+    CHECK(pf::attn_ar_router_rank2_plan(true, g, w1, {}).s2.ptr == nullptr); // no W3, no third span
+    std::printf("[PASS] router prefetch: ranks 0 and 1 fetch W1 and W3, rank 2 the gate, W1 and W3\n");
+}
+
 int main() {
     test_flag();
+    test_router_flag();
+    test_router_agreement();
+    test_router_packet();
+    test_router_prefetch();
     test_mhc_cover();
     test_mhc_bits();
     test_l14_cover();

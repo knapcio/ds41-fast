@@ -1,7 +1,8 @@
 #pragma once
 
 // ============================================================================
-// ds41_tp3_rank2.hpp: DS41_TP3_RANK2_BALANCE (default 0), work for the idle time of rank 2.
+// ds41_tp3_rank2.hpp: DS41_TP3_RANK2_BALANCE and DS41_TP3_ROUTER_RANK2 (both default 0), work for the idle
+// time of rank 2.
 //
 // Three ranks split 64 heads into 24, 24 and 16, because an attention output group
 // of 8 heads cannot be cut. In every layer rank 2 therefore reads one group
@@ -14,7 +15,12 @@
 //
 // Both only change who computes a value. A row of the projection does not depend on
 // the other rows, and no mHC sum is cut, so the bits stay the same.
-// Three ranks only. The ranks must agree on it (startup_tag). Host only.
+//
+// DS41_TP3_ROUTER_RANK2: rank 2 alone computes the MoE router of a decode pass and sends the six expert
+// ids and weights of each row to the others. Ranks 0 and 1 no longer read the gate (3.9 MB per layer).
+// Rank 2 runs the router kernel of the default path, so every rank gets the same ids and weights as before.
+//
+// Three ranks only. The ranks must agree on both (startup tags). Host only.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -73,6 +79,35 @@ static_assert(l14_small_share() > kL14SameKernelAbove && kL14SlotRows % kL14Bloc
 constexpr uint64_t startup_tag(bool l14, bool mhc) noexcept {
     const uint64_t parts = (l14 ? 1u : 0u) | (mhc ? 2u : 0u);
     return parts != 0u ? (0x5450335232000000ULL | (static_cast<uint64_t>(kL14SlotRows) << 4) | parts) : 0ULL;
+}
+
+// --- DS41_TP3_ROUTER_RANK2 ---------------------------------------------------
+inline constexpr const char* kRouterEnv = "DS41_TP3_ROUTER_RANK2";
+inline bool router_requested(int world) noexcept { return applies(world) && parse(std::getenv(kRouterEnv)); }
+
+inline constexpr int kRouterRank    = 2;
+inline constexpr int kRouterMaxRows = 16; // up to here the top-6 kernel and the ring packet are the small ones
+
+// What one rank sends for M rows: M x 6 int32 ids, then M x 6 float weights. Rank 2's top-6 kernel writes
+// both straight into its packet. The packets of ranks 0 and 1 have the same size and nobody reads them.
+inline constexpr size_t kRouterIdsRowBytes = static_cast<size_t>(kTopK) * sizeof(int32_t);
+inline constexpr size_t kRouterRowBytes    = kRouterIdsRowBytes + static_cast<size_t>(kTopK) * sizeof(float);
+static_assert(kRouterRowBytes == 48u);
+
+constexpr size_t router_packet_bytes(int M) noexcept { return static_cast<size_t>(M) * kRouterRowBytes; }
+constexpr size_t router_weights_off(int M) noexcept { return static_cast<size_t>(M) * kRouterIdsRowBytes; }
+// Where rank 2's packet starts in the gathered buffer.
+constexpr size_t router_gathered_off(int M) noexcept { return static_cast<size_t>(kRouterRank) * router_packet_bytes(M); }
+inline constexpr size_t kRouterTxBytes = router_packet_bytes(kRouterMaxRows);
+inline constexpr size_t kRouterRxBytes = 3u * kRouterTxBytes;
+
+// The passes that route on rank 2. Only terms that are equal on all ranks: each such pass has one more exchange.
+constexpr bool router_pass(bool on, int M, bool sp_active, bool prefill_kernels, bool vision_bias) noexcept {
+    return on && M >= 1 && M <= kRouterMaxRows && !sp_active && !prefill_kernels && !vision_bias;
+}
+// A tag of its own, so the digest of DS41_TP3_RANK2_BALANCE alone does not change. 0 leaves the digest alone.
+constexpr uint64_t router_startup_tag(bool on) noexcept {
+    return on ? (0x5450335252000000ULL | (static_cast<uint64_t>(kRouterMaxRows) << 8) | static_cast<uint64_t>(kRouterRowBytes)) : 0ULL;
 }
 
 } // namespace ds41::tp3_rank2
