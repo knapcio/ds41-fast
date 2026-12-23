@@ -241,7 +241,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
     const bool use_decode_split =
         !sp_active && !force_prefill_kernels &&
         (M > 0 && M <= tp2_partials_max_m_) &&
-        tp2_cache_dir_.batch_fits_residency(static_cast<uint32_t>(M));
+        (static_cast<uint64_t>(M) * 6ULL <= static_cast<uint64_t>(tp2_cache_dir_.min_layer_cap()));
 
     if (use_decode_split) {
         // Mode B Decode / Verify Split-MoE Pipeline (0-ULP guaranteed):

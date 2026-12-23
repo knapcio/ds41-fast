@@ -2209,7 +2209,7 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
         return false;
     }
 
-    if (!ds41::tp2::load_expb_index(expb_path, tp2_expb_index_, err_out)) {
+    if (!ds41::tp2::load_expb_index(expb_path, tp2_expb_index_, ds41::tp2::ExpbValidateOptions{}, err_out)) {
         return false;
     }
     if (!tp2_stage_a::validate_expb_for_tp2_runtime(tp2_expb_index_, weights_->rank(), err_out)) {
