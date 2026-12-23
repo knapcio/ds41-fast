@@ -35,6 +35,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_engram_rowcache_4way.hpp"
 #include "ds41_engram_uring.hpp"
 
 #include <algorithm>
@@ -1085,8 +1086,12 @@ struct HotCacheConfig {
     size_t   tier2_budget_bytes    = kDefaultTier2BudgetBytes;   // 192 MiB
     size_t   combined_budget_bytes = kDefaultCombinedBudgetBytes;// 448 MiB (< 500 MiB/rank)
     size_t   tier2_max_entries     = 0u;                         // 0 = derive strictly from tier2_budget_bytes
-    bool     verify_integrity      = true;
-    bool     admit_misses_to_tier2 = true;
+    bool     verify_integrity       = true;
+    bool     admit_misses_to_tier2  = true;
+    // Stage B W2: 4-way 64B-aligned RowCache + decaying Count-Min Sketch Tier-2 backend
+    // (Credit: NVIDIA/Flare `helios/src/engram/cache.rs`, Apache-2.0).
+    bool     use_rowcache_4way      = false;
+    bool     rowcache_cms_admission = true;
 };
 
 struct CacheStats {
@@ -1197,8 +1202,22 @@ public:
 
         cfg_ = cfg;
         tier1_.reset();
-        if (!tier2_.init(cfg_.entry_bytes, cfg_.tier2_budget_bytes, cfg_.verify_integrity, cfg_.tier2_max_entries)) {
-            return false;
+        rowcache_4way_.reset();
+        if (cfg_.use_rowcache_4way) {
+            tier2_.clear();
+            if (cfg_.tier2_budget_bytes > 0u) {
+                RowCacheConfig rcfg{};
+                rcfg.budget_bytes         = cfg_.tier2_budget_bytes;
+                rcfg.row_bytes            = cfg_.entry_bytes;
+                rcfg.enable_cms_admission = cfg_.rowcache_cms_admission;
+                if (!rowcache_4way_.init(rcfg)) {
+                    return false;
+                }
+            }
+        } else {
+            if (!tier2_.init(cfg_.entry_bytes, cfg_.tier2_budget_bytes, cfg_.verify_integrity, cfg_.tier2_max_entries)) {
+                return false;
+            }
         }
         reset_stats();
         initialized_ = true;
@@ -1280,7 +1299,23 @@ public:
             }
         }
 
-        if (tier2_.capacity() > 0u) {
+        if (cfg_.use_rowcache_4way) {
+            if (rowcache_4way_.is_initialized()) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (resolved_flag[i] != 0u) continue;
+                    if (i + 4u < count) {
+                        const EngramKey& pk = lookups[i + 4u].key;
+                        rowcache_4way_.prefetch_key(RowCacheKey{pk.layer_id, pk.table_id, pk.checkpoint_gen, pk.ngram_hash});
+                    }
+                    const EngramLookup& req = lookups[i];
+                    const RowCacheKey rk{req.key.layer_id, req.key.table_id, req.key.checkpoint_gen, req.key.ngram_hash};
+                    if (rowcache_4way_.lookup(rk, req.dst_buf, cfg_.entry_bytes, /*consume_advisory_pin=*/true)) {
+                        resolved_flag[i] = 1u;
+                        ++batch_t2;
+                    }
+                }
+            }
+        } else if (tier2_.capacity() > 0u) {
             for (size_t s = 0u; s < nsh; ++s) {
                 const auto& idxs = shard_buckets[s];
                 if (idxs.empty()) continue;
@@ -1362,6 +1397,9 @@ public:
         if (!lookups) {
             out.clear();
             return false;
+        }
+        if (cfg_.use_rowcache_4way) {
+            return resolve_batch(lookups, count, out);
         }
         const size_t nsh = tier2_.num_shards();
         if (count < 1024u || nsh <= 1u || tier2_.capacity() == 0u) {
@@ -1572,7 +1610,22 @@ public:
     // Pass 18B: Sharded per-shard commit (in bounded 256-entry slices) so L1 deferred commit
     // NEVER blocks L14 resolve_batch and keeps intra-layer lock holds <= ~15 us!
     void commit_misses(const std::vector<EngramMiss>& misses) noexcept {
-        if (!initialized_ || !cfg_.admit_misses_to_tier2 || misses.empty() || tier2_.capacity() == 0u) return;
+        if (!initialized_ || !cfg_.admit_misses_to_tier2 || misses.empty()) return;
+        if (cfg_.use_rowcache_4way) {
+            if (!rowcache_4way_.is_initialized()) return;
+            uint64_t ins = 0u;
+            for (const EngramMiss& m : misses) {
+                if (!m.dst_buf || static_cast<size_t>(m.byte_len) != cfg_.entry_bytes) continue;
+                if (!m.tier1_rejected && tier1_.contains(m.key)) continue;
+                const RowCacheKey rk{m.key.layer_id, m.key.table_id, m.key.checkpoint_gen, m.key.ngram_hash};
+                if (rowcache_4way_.insert(rk, m.dst_buf, cfg_.entry_bytes)) {
+                    ++ins;
+                }
+            }
+            if (ins) stats_tier2_inserts_.fetch_add(ins, std::memory_order_relaxed);
+            return;
+        }
+        if (tier2_.capacity() == 0u) return;
 
         const size_t nsh = tier2_.num_shards();
         if (nsh <= 1u) {
@@ -1790,8 +1843,28 @@ public:
     }
 
     void clear_tier2() noexcept {
-        tier2_.clear();
+        if (cfg_.use_rowcache_4way) {
+            rowcache_4way_.clear();
+        } else {
+            tier2_.clear();
+        }
     }
+
+    // Stage B W2: Bit-63 advisory lookahead pin & insert forwarding for 4-way RowCache.
+    bool pin_if_present(const EngramKey& key) noexcept {
+        if (!initialized_ || !cfg_.use_rowcache_4way || !rowcache_4way_.is_initialized()) return false;
+        return rowcache_4way_.pin_if_present(RowCacheKey{key.layer_id, key.table_id, key.checkpoint_gen, key.ngram_hash});
+    }
+
+    bool insert_advisory(const EngramKey& key, const void* src_buf, size_t src_len) noexcept {
+        if (!initialized_ || !cfg_.use_rowcache_4way || !rowcache_4way_.is_initialized()) return false;
+        return rowcache_4way_.insert_advisory(
+            RowCacheKey{key.layer_id, key.table_id, key.checkpoint_gen, key.ngram_hash}, src_buf, src_len);
+    }
+
+    bool using_rowcache_4way() const noexcept { return cfg_.use_rowcache_4way && rowcache_4way_.is_initialized(); }
+    EngramRowCache4Way&       rowcache_4way() noexcept       { return rowcache_4way_; }
+    const EngramRowCache4Way& rowcache_4way() const noexcept { return rowcache_4way_; }
 
     void reset_stats() noexcept {
         stats_total_lookups_.store(0u, std::memory_order_relaxed);
@@ -1826,13 +1899,16 @@ public:
     const SessionEngramReplayCache& tier2() const noexcept { return tier2_; }
 
     size_t tier1_memory_bytes() const noexcept { return tier1_.memory_bytes(); }
-    size_t tier2_memory_bytes() const noexcept { return tier2_.memory_bytes(); }
-    size_t total_memory_bytes() const noexcept { return tier1_.memory_bytes() + tier2_.memory_bytes(); }
+    size_t tier2_memory_bytes() const noexcept {
+        return cfg_.use_rowcache_4way ? rowcache_4way_.total_memory_bytes() : tier2_.memory_bytes();
+    }
+    size_t total_memory_bytes() const noexcept { return tier1_memory_bytes() + tier2_memory_bytes(); }
 
 private:
     HotCacheConfig           cfg_{};
     StaticZipfHotTable       tier1_;
     SessionEngramReplayCache tier2_;
+    EngramRowCache4Way       rowcache_4way_;
     std::atomic<uint64_t>    stats_total_lookups_{0u};
     std::atomic<uint64_t>    stats_tier1_hits_{0u};
     std::atomic<uint64_t>    stats_tier2_hits_{0u};
@@ -1960,6 +2036,12 @@ inline bool engram_par_cache_enabled_from_env() noexcept {
 // Eliminates intermediate `raw_rows` + `pack_chunk` 104 MB/step DRAM copy when GPU dequant is active.
 inline bool engram_direct_dst_enabled_from_env() noexcept {
     return parse_engram_bool_env("DS41_ENGRAM_DIRECT_DST", true);
+}
+
+// Stage B W2: 4-way 64B-aligned RowCache + Count-Min Sketch selector (`DS41_ENGRAM_ROWCACHE_4WAY`).
+// Defaults to true on TP=2 (`world_size == 2`) and opt-in on TP=4/TP=3.
+inline bool engram_rowcache_4way_enabled_from_env(int world_size = 4) noexcept {
+    return parse_engram_bool_env("DS41_ENGRAM_ROWCACHE_4WAY", world_size == 2);
 }
 
 // Pass 18B: L1 -> L14 NVMe pipeline release mode (`DS41_ENGRAM_PRIO_L1`):

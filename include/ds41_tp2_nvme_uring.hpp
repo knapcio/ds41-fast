@@ -32,7 +32,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -63,6 +65,11 @@ inline constexpr uint64_t kApstSkipRecentNs      = 5000000ULL;  // Skip tick if 
 inline constexpr uint64_t kDecodeCqSpinNs        = 8000000ULL;  // 8 ms bounded CQ spin
 inline constexpr uint64_t kAsyncCqSpinNs         = 2000000ULL;  // 2 ms bounded async CQ spin
 inline constexpr uint32_t kDefaultEnterTimeoutMs = 15000u;      // 15 s IORING_ENTER_EXT_ARG timeout
+inline constexpr uint32_t kFlushSqTimeoutMs      = 30000u;      // 30 s bounded flushSq() backoff (MiaAI-Lab 0048/0113)
+inline constexpr uint32_t kReapReadyMaxBatch     = 512u;        // 512-entry reapReady split (TensorFold espa_expert_stream)
+inline constexpr uint32_t kMaxSqeBytes           = 0x7FFFF000u; // Largest 4 KiB-aligned < 2 GiB SQE len (prevents INT_MAX wrap)
+inline constexpr uint64_t kBlkMqMaxInflightBytes = 96ULL * 1024ULL * 1024ULL; // 96 MiB Samsung blk-mq inflight ceiling (< 128 MiB cliff)
+inline constexpr uint32_t kBlkMqMaxInflightMdts  = static_cast<uint32_t>(kBlkMqMaxInflightBytes / kMdtsBytes); // 768 x 128 KiB
 inline constexpr uint64_t kPadTag                = (1ULL << 63); // Bit 63 sentinel for mod-8 pad reads
 
 static_assert(kApstKeepaliveMs >= kMinApstKeepaliveMs && kApstKeepaliveMs <= kMaxApstKeepaliveMs,
@@ -70,6 +77,10 @@ static_assert(kApstKeepaliveMs >= kMinApstKeepaliveMs && kApstKeepaliveMs <= kMa
 static_assert(kApstKeepaliveMs < 25u, "25 ms APST keepalive sits inside Stage-1 SSD sleep cliff");
 static_assert((kRingEntries & (kRingEntries - 1u)) == 0u && kRingEntries >= 128u,
               "io_uring entries must be a power of two >= 128");
+static_assert(kBlkMqMaxInflightBytes == 96ULL * 1024ULL * 1024ULL && kBlkMqMaxInflightMdts == 768u,
+              "Samsung blk-mq inflight cap must be exact 96 MiB (768 x 128 KiB)");
+static_assert((kMaxSqeBytes % kPageBytes) == 0u && kMaxSqeBytes <= 0x7FFFF000u,
+              "max_sqe_bytes must be 4 KiB aligned and <= 0x7FFFF000");
 
 // Generation-tagged user_data:
 //   Bit 63      : 0 for real reads, 1 (kPadTag) for mod-8 dummy pad reads
@@ -279,6 +290,63 @@ enum class NvmeFaultCode : uint32_t {
     Aborted          = 12u,
 };
 
+// Bounded 30 s flushSq() backoff loop for EAGAIN/EBUSY transient submission stalls
+// (Credits: MiaAI-Lab 0048/0113, Ash Hart / TensorFold `espa_expert_stream`).
+// `submit_once(remaining, out_errno)` returns > 0 (SQEs consumed), 0 (stall), or < 0 with `out_errno`.
+template <typename SubmitOnceFn>
+inline bool flush_sq_bounded(
+    uint32_t count,
+    uint32_t timeout_ms,
+    SubmitOnceFn&& submit_once,
+    uint32_t& out_submitted,
+    NvmeFaultCode& out_fault
+) noexcept {
+    out_submitted = 0u;
+    out_fault     = NvmeFaultCode::None;
+    if (count == 0u) return true;
+
+    const uint64_t eff_ms = (timeout_ms > 0u) ? static_cast<uint64_t>(timeout_ms)
+                                              : static_cast<uint64_t>(kFlushSqTimeoutMs);
+    const uint64_t deadline_ns = steady_now_ns() + eff_ms * 1000000ULL;
+
+    uint32_t to_submit = count;
+    uint32_t retry_iter = 0u;
+    while (to_submit > 0u) {
+        int err = 0;
+        const int rc = submit_once(to_submit, err);
+        if (rc > 0) {
+            const uint32_t s = std::min<uint32_t>(static_cast<uint32_t>(rc), to_submit);
+            out_submitted += s;
+            to_submit     -= s;
+            retry_iter     = 0u;
+            continue;
+        }
+        if (rc < 0 && err == EINTR) {
+            continue;
+        }
+        if (rc < 0 && (err == EAGAIN || err == EBUSY)) {
+            if (steady_now_ns() >= deadline_ns) {
+                out_fault = NvmeFaultCode::Timeout;
+                return false;
+            }
+            if (retry_iter < 64u) {
+                cpu_relax();
+            } else if (retry_iter < 256u) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            } else if (retry_iter < 512u) {
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            ++retry_iter;
+            continue;
+        }
+        out_fault = NvmeFaultCode::IoError;
+        return false;
+    }
+    return true;
+}
+
 inline const char* fault_code_name(NvmeFaultCode code) noexcept {
     switch (code) {
         case NvmeFaultCode::None:            return "none";
@@ -329,7 +397,19 @@ inline bool agree_post_step_ok(
 }
 
 // ============================================================================
-// Multi-Ring Isolation & Strict Demand-First NVMe Arbiter + KV Write Gate
+// Multi-Ring Isolation & Unified 4-Priority NVMe Arbiter (`<= 96 MiB` blk-mq)
+//
+// Credits:
+//   - MiaAI-Lab (`0046`, `0048`, `0051`, `0057`, `0113`)
+//   - Ash Hart / TensorFold (`espa_expert_stream`)
+//   - Christopher Owen (`spark-ds41f` `_reader.c`, `_kv_uring.c`)
+//
+// Unified 4 strict priorities under the `96 MiB` (`768 x 128 KiB`) Samsung
+// `blk-mq` inflight ceiling:
+//   - `P0_W13`                  : Active layer MoE Role-0 W13 (`6.000 MiB`)
+//   - `P1_W2_L1Engram`          : Active layer MoE Role-1 W2 (`3.000 MiB`) + L1 Engram
+//   - `P2_L14Engram_Lookahead`  : 12-layer L14 Engram lookahead + cross-layer MoE lookahead (`<= 16 MiB`, preemptible)
+//   - `P3_KvL2`                 : Deferred NVMe KV L2 stores (`write_qd = 2`, paused whenever `expert_demand_active != 0`)
 // ============================================================================
 
 enum class IoPriority : uint8_t {
@@ -339,11 +419,23 @@ enum class IoPriority : uint8_t {
     Lookahead    = 3u, // Strictly subordinate: NEVER allowed to invert demand/prefill
 };
 
+enum class NvmePriority : uint8_t {
+    P0_W13                 = 0u, // Critical Path: MoE Role-0 W13 (6.000 MiB)
+    P1_W2_L1Engram         = 1u, // Immediate Overlap: MoE Role-1 W2 (3.000 MiB) + L1 Engram
+    P2_L14Engram_Lookahead = 2u, // Background Speculative (preemptible): L14 Engram + Cross-Layer MoE Lookahead
+    P3_KvL2                = 3u, // Deferred Writeback: NVMe KV L2 stores (write_qd=2, paused on expert demand)
+};
+
 class NvmeArbiter {
 public:
-    static constexpr uint32_t kMaxInflightMdts    = 128u; // 128 x 128 KiB = 16 MiB cap
-    static constexpr uint32_t kEngramReservedMdts = 16u;  // 2 MiB strictly reserved for Engram
-    static constexpr uint32_t kPrefillYieldCap    = 32u;  // 4 MiB cap while Engram L1/L14 active
+    static constexpr uint32_t kMaxInflightMdts         = 128u; // Legacy single-ring 16 MiB cap (preserved for Stage A)
+    static constexpr uint32_t kEngramReservedMdts      = 16u;  // 2 MiB strictly reserved for Engram
+    static constexpr uint32_t kPrefillYieldCap         = 32u;  // 4 MiB cap while Engram L1/L14 active
+    static constexpr uint64_t kBlkMqMaxInflightBytes   = ds41::tp2::kBlkMqMaxInflightBytes; // 96 MiB
+    static constexpr uint32_t kBlkMqMaxInflightMdts    = ds41::tp2::kBlkMqMaxInflightMdts;  // 768 x 128 KiB
+    static constexpr uint64_t kP2LookaheadMaxBytes     = 16ULL * 1024ULL * 1024ULL;         // 16 MiB cap for P2
+    static constexpr uint32_t kP2LookaheadMaxMdts      = 128u;                              // 128 x 128 KiB
+    static constexpr uint32_t kP3KvL2MaxWriteQd        = 2u;                                // write_qd = 2
 
     NvmeArbiter() = default;
 
@@ -352,57 +444,210 @@ public:
         decode_active_.fetch_add(1u, std::memory_order_acq_rel);
     }
     void exit_active_decode() noexcept {
-        uint32_t cur = decode_active_.load(std::memory_order_acquire);
-        while (cur > 0u &&
-               !decode_active_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+        dec_saturating(decode_active_);
     }
 
-    // Demand miss queue priority signal (immediately blocks lookahead & new prefill waves).
+    // Demand miss queue priority signal (immediately blocks lookahead, prefill, and KV-L2 writes).
     void enter_demand() noexcept {
         demand_pending_.fetch_add(1u, std::memory_order_acq_rel);
+        expert_demand_active_.fetch_add(1u, std::memory_order_acq_rel);
     }
     void exit_demand() noexcept {
-        uint32_t cur = demand_pending_.load(std::memory_order_acquire);
-        while (cur > 0u &&
-               !demand_pending_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+        dec_saturating(demand_pending_);
+        dec_saturating(expert_demand_active_);
+    }
+
+    // Explicit atomic `expert_demand_active` signal for KV-L2 write pacing (`10b_nvme_kv.cuh`).
+    void enter_expert_demand() noexcept {
+        expert_demand_active_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_expert_demand() noexcept {
+        dec_saturating(expert_demand_active_);
+    }
+    bool is_expert_demand_active() const noexcept {
+        return expert_demand_active_.load(std::memory_order_acquire) != 0u;
+    }
+    uint32_t expert_demand_count() const noexcept {
+        return expert_demand_active_.load(std::memory_order_acquire);
+    }
+
+    // P0 W13 pending/active signal (instantly preempts P1 new starts, P2 lookahead, and P3 KV-L2).
+    void enter_p0_w13() noexcept {
+        p0_waiting_.fetch_add(1u, std::memory_order_acq_rel);
+        expert_demand_active_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_p0_w13() noexcept {
+        dec_saturating(p0_waiting_);
+        dec_saturating(expert_demand_active_);
     }
 
     void enter_prefill() noexcept {
         prefill_active_.fetch_add(1u, std::memory_order_acq_rel);
     }
     void exit_prefill() noexcept {
-        uint32_t cur = prefill_active_.load(std::memory_order_acquire);
-        while (cur > 0u &&
-               !prefill_active_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+        dec_saturating(prefill_active_);
     }
 
     void enter_engram_critical() noexcept {
         engram_critical_.fetch_add(1u, std::memory_order_acq_rel);
     }
     void exit_engram_critical() noexcept {
-        uint32_t cur = engram_critical_.load(std::memory_order_acquire);
-        while (cur > 0u &&
-               !engram_critical_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+        dec_saturating(engram_critical_);
     }
 
-    // Strictly pauses ds41_kv_nvme_l2 background writes during active decode or live reads.
+    // Strictly pauses ds41_kv_nvme_l2 background writes during active decode, expert demand, or live reads.
     bool kv_l2_writes_allowed() const noexcept {
-        return decode_active_.load(std::memory_order_acquire) == 0u &&
+        return expert_demand_active_.load(std::memory_order_acquire) == 0u &&
+               decode_active_.load(std::memory_order_acquire) == 0u &&
                demand_pending_.load(std::memory_order_acquire) == 0u &&
+               p0_waiting_.load(std::memory_order_acquire) == 0u &&
+               inflight_p0_bytes_.load(std::memory_order_acquire) == 0ULL &&
+               inflight_p1_bytes_.load(std::memory_order_acquire) == 0ULL &&
+               inflight_p2_bytes_.load(std::memory_order_acquire) == 0ULL &&
                inflight_engram_.load(std::memory_order_acquire) == 0u &&
                inflight_weight_.load(std::memory_order_acquire) == 0u;
     }
 
-    bool lookahead_permitted() const noexcept {
-        return demand_pending_.load(std::memory_order_acquire) == 0u &&
+    // P2 speculative work (12-layer L14 Engram lookahead & cross-layer MoE lookahead) permitted iff
+    // zero P0/P1/demand/prefill/critical-engram pressure exists.
+    bool p2_permitted() const noexcept {
+        return p0_waiting_.load(std::memory_order_acquire) == 0u &&
+               demand_pending_.load(std::memory_order_acquire) == 0u &&
                prefill_active_.load(std::memory_order_acquire) == 0u &&
                engram_critical_.load(std::memory_order_acquire) == 0u &&
+               inflight_p0_bytes_.load(std::memory_order_acquire) == 0ULL &&
+               inflight_p1_bytes_.load(std::memory_order_acquire) == 0ULL &&
                inflight_weight_.load(std::memory_order_acquire) == 0u;
     }
 
-    // Lock-free MDTS credit acquisition enforcing Demand > Engram > Prefill > Lookahead.
+    bool lookahead_permitted() const noexcept {
+        return p2_permitted();
+    }
+
+    // Unified 4-priority byte-granular acquisition strictly enforcing `total_inflight_bytes <= 96 MiB`
+    // AND strict preemption `P0_W13 > P1_W2_L1Engram > P2_L14Engram_Lookahead > P3_KvL2`.
+    bool try_acquire_bytes(NvmePriority prio, uint64_t bytes) noexcept {
+        if (bytes == 0ULL) return true;
+        if (bytes > kBlkMqMaxInflightBytes) return false;
+
+        if (prio == NvmePriority::P3_KvL2) {
+            if (!kv_l2_writes_allowed()) {
+                p3_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
+                return false;
+            }
+            uint32_t qd = kv_write_qd_.load(std::memory_order_acquire);
+            while (true) {
+                if (!kv_l2_writes_allowed() || qd >= kP3KvL2MaxWriteQd) {
+                    p3_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
+                    return false;
+                }
+                if (kv_write_qd_.compare_exchange_weak(qd, qd + 1u, std::memory_order_acq_rel)) {
+                    break;
+                }
+            }
+            if (!try_add_total_bytes(bytes)) {
+                dec_saturating(kv_write_qd_);
+                p3_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
+                return false;
+            }
+            inflight_p3_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
+            return true;
+        }
+
+        if (prio == NvmePriority::P2_L14Engram_Lookahead) {
+            if (!p2_permitted()) {
+                p2_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
+                lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                return false;
+            }
+            uint64_t cur_p2 = inflight_p2_bytes_.load(std::memory_order_acquire);
+            while (true) {
+                if (!p2_permitted() || cur_p2 + bytes > kP2LookaheadMaxBytes) {
+                    p2_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
+                    lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                    return false;
+                }
+                if (inflight_p2_bytes_.compare_exchange_weak(cur_p2, cur_p2 + bytes, std::memory_order_acq_rel)) {
+                    break;
+                }
+            }
+            if (!try_add_total_bytes(bytes)) {
+                sub_saturating_u64(inflight_p2_bytes_, bytes);
+                p2_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
+                lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                return false;
+            }
+            // Re-check P0/P1 arrival after claiming bytes to eliminate preemption window.
+            if (!p2_permitted()) {
+                sub_saturating_u64(total_inflight_bytes_, bytes);
+                sub_saturating_u64(inflight_p2_bytes_, bytes);
+                p2_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
+                lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                return false;
+            }
+            return true;
+        }
+
+        if (prio == NvmePriority::P1_W2_L1Engram) {
+            // Strictly yield to waiting P0_W13 demand!
+            if (p0_waiting_.load(std::memory_order_acquire) > 0u) {
+                p1_yielded_to_p0_.fetch_add(1ULL, std::memory_order_relaxed);
+                return false;
+            }
+            if (!try_add_total_bytes(bytes)) return false;
+            inflight_p1_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
+            return true;
+        }
+
+        // NvmePriority::P0_W13: highest critical-path priority under the 96 MiB blk-mq ceiling.
+        if (!try_add_total_bytes(bytes)) return false;
+        inflight_p0_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
+        return true;
+    }
+
+    void release_bytes(NvmePriority prio, uint64_t bytes) noexcept {
+        if (bytes == 0ULL) return;
+        sub_saturating_u64(total_inflight_bytes_, bytes);
+        switch (prio) {
+            case NvmePriority::P0_W13:
+                sub_saturating_u64(inflight_p0_bytes_, bytes);
+                break;
+            case NvmePriority::P1_W2_L1Engram:
+                sub_saturating_u64(inflight_p1_bytes_, bytes);
+                break;
+            case NvmePriority::P2_L14Engram_Lookahead:
+                sub_saturating_u64(inflight_p2_bytes_, bytes);
+                break;
+            case NvmePriority::P3_KvL2:
+                sub_saturating_u64(inflight_p3_bytes_, bytes);
+                dec_saturating(kv_write_qd_);
+                break;
+        }
+    }
+
+    bool try_acquire_prio(NvmePriority prio, uint32_t mdts_units) noexcept {
+        if (mdts_units == 0u) return true;
+        return try_acquire_bytes(prio, static_cast<uint64_t>(mdts_units) * kMdtsBytes);
+    }
+
+    void release_prio(NvmePriority prio, uint32_t mdts_units) noexcept {
+        if (mdts_units == 0u) return;
+        release_bytes(prio, static_cast<uint64_t>(mdts_units) * kMdtsBytes);
+    }
+
+    // Convenience KV-L2 `write_qd = 2` slot acquisition (4 KiB minimal byte charge or caller block bytes).
+    bool try_acquire_kv_write_slot(uint64_t block_bytes = kPageBytes) noexcept {
+        return try_acquire_bytes(NvmePriority::P3_KvL2, block_bytes);
+    }
+    void release_kv_write_slot(uint64_t block_bytes = kPageBytes) noexcept {
+        release_bytes(NvmePriority::P3_KvL2, block_bytes);
+    }
+
+    // Lock-free MDTS credit acquisition enforcing Demand > Engram > Prefill > Lookahead
+    // AND accounting against the global `96 MiB` (`768 x 128 KiB`) blk-mq ceiling.
     bool try_acquire(IoPriority prio, uint32_t mdts_units) noexcept {
         if (mdts_units == 0u) return true;
+        const uint64_t req_bytes = static_cast<uint64_t>(mdts_units) * kMdtsBytes;
         if (prio == IoPriority::Lookahead) {
             if (!lookahead_permitted()) {
                 lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -423,6 +668,11 @@ public:
                 }
                 if (inflight_weight_.compare_exchange_weak(
                         cur_w, cur_w + mdts_units, std::memory_order_acq_rel)) {
+                    if (!try_add_total_bytes(req_bytes)) {
+                        sub_saturating_u32(inflight_weight_, mdts_units);
+                        lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                        return false;
+                    }
                     return true;
                 }
             }
@@ -435,17 +685,23 @@ public:
                 if (cur_e + cur_w + mdts_units > kMaxInflightMdts) return false;
                 if (inflight_engram_.compare_exchange_weak(
                         cur_e, cur_e + mdts_units, std::memory_order_acq_rel)) {
+                    if (!try_add_total_bytes(req_bytes)) {
+                        sub_saturating_u32(inflight_engram_, mdts_units);
+                        return false;
+                    }
                     return true;
                 }
             }
         }
 
         if (prio == IoPriority::PrefillSweep) {
-            if (demand_pending_.load(std::memory_order_acquire) > 0u) return false;
+            if (demand_pending_.load(std::memory_order_acquire) > 0u ||
+                p0_waiting_.load(std::memory_order_acquire) > 0u) return false;
             const uint32_t base_cap = kMaxInflightMdts - kEngramReservedMdts;
             uint32_t cur_w = inflight_weight_.load(std::memory_order_acquire);
             while (true) {
-                if (demand_pending_.load(std::memory_order_acquire) > 0u) return false;
+                if (demand_pending_.load(std::memory_order_acquire) > 0u ||
+                    p0_waiting_.load(std::memory_order_acquire) > 0u) return false;
                 const uint32_t limit = (engram_critical_.load(std::memory_order_acquire) > 0u)
                                            ? std::min<uint32_t>(kPrefillYieldCap, base_cap)
                                            : base_cap;
@@ -455,6 +711,10 @@ public:
                 }
                 if (inflight_weight_.compare_exchange_weak(
                         cur_w, cur_w + mdts_units, std::memory_order_acq_rel)) {
+                    if (!try_add_total_bytes(req_bytes)) {
+                        sub_saturating_u32(inflight_weight_, mdts_units);
+                        return false;
+                    }
                     return true;
                 }
             }
@@ -471,6 +731,10 @@ public:
             }
             if (inflight_weight_.compare_exchange_weak(
                     cur_w, cur_w + mdts_units, std::memory_order_acq_rel)) {
+                if (!try_add_total_bytes(req_bytes)) {
+                    sub_saturating_u32(inflight_weight_, mdts_units);
+                    return false;
+                }
                 return true;
             }
         }
@@ -478,19 +742,12 @@ public:
 
     void release(IoPriority prio, uint32_t mdts_units) noexcept {
         if (mdts_units == 0u) return;
+        sub_saturating_u64(total_inflight_bytes_, static_cast<uint64_t>(mdts_units) * kMdtsBytes);
         if (prio == IoPriority::Engram) {
-            uint32_t cur = inflight_engram_.load(std::memory_order_acquire);
-            while (cur > 0u) {
-                const uint32_t next = (cur > mdts_units) ? (cur - mdts_units) : 0u;
-                if (inflight_engram_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
-            }
+            sub_saturating_u32(inflight_engram_, mdts_units);
             return;
         }
-        uint32_t cur = inflight_weight_.load(std::memory_order_acquire);
-        while (cur > 0u) {
-            const uint32_t next = (cur > mdts_units) ? (cur - mdts_units) : 0u;
-            if (inflight_weight_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
-        }
+        sub_saturating_u32(inflight_weight_, mdts_units);
     }
 
     uint32_t inflight_engram_mdts() const noexcept { return inflight_engram_.load(std::memory_order_acquire); }
@@ -499,6 +756,17 @@ public:
     uint32_t prefill_active() const noexcept       { return prefill_active_.load(std::memory_order_acquire); }
     uint32_t decode_active() const noexcept        { return decode_active_.load(std::memory_order_acquire); }
     uint64_t lookahead_rejected() const noexcept   { return lookahead_rejected_.load(std::memory_order_relaxed); }
+
+    uint64_t total_inflight_bytes() const noexcept { return total_inflight_bytes_.load(std::memory_order_acquire); }
+    uint64_t peak_inflight_bytes() const noexcept  { return peak_inflight_bytes_.load(std::memory_order_acquire); }
+    uint64_t inflight_p0_bytes() const noexcept    { return inflight_p0_bytes_.load(std::memory_order_acquire); }
+    uint64_t inflight_p1_bytes() const noexcept    { return inflight_p1_bytes_.load(std::memory_order_acquire); }
+    uint64_t inflight_p2_bytes() const noexcept    { return inflight_p2_bytes_.load(std::memory_order_acquire); }
+    uint64_t inflight_p3_bytes() const noexcept    { return inflight_p3_bytes_.load(std::memory_order_acquire); }
+    uint32_t kv_write_qd() const noexcept          { return kv_write_qd_.load(std::memory_order_acquire); }
+    uint64_t p1_yielded_to_p0() const noexcept     { return p1_yielded_to_p0_.load(std::memory_order_relaxed); }
+    uint64_t p2_preempted() const noexcept         { return p2_preempted_.load(std::memory_order_relaxed); }
+    uint64_t p3_preempted() const noexcept         { return p3_preempted_.load(std::memory_order_relaxed); }
 
     struct ActiveDecodeGuard {
         NvmeArbiter* arb = nullptr;
@@ -524,14 +792,75 @@ public:
         DemandGuard& operator=(const DemandGuard&) = delete;
     };
 
+    struct P0W13Guard {
+        NvmeArbiter* arb = nullptr;
+        explicit P0W13Guard(NvmeArbiter* a) noexcept : arb(a) {
+            if (arb) arb->enter_p0_w13();
+        }
+        ~P0W13Guard() noexcept {
+            if (arb) arb->exit_p0_w13();
+        }
+        P0W13Guard(const P0W13Guard&)            = delete;
+        P0W13Guard& operator=(const P0W13Guard&) = delete;
+    };
+
 private:
+    static void dec_saturating(std::atomic<uint32_t>& a) noexcept {
+        uint32_t cur = a.load(std::memory_order_acquire);
+        while (cur > 0u && !a.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+
+    static void sub_saturating_u32(std::atomic<uint32_t>& a, uint32_t n) noexcept {
+        uint32_t cur = a.load(std::memory_order_acquire);
+        while (cur > 0u) {
+            const uint32_t next = (cur > n) ? (cur - n) : 0u;
+            if (a.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
+        }
+    }
+
+    static void sub_saturating_u64(std::atomic<uint64_t>& a, uint64_t n) noexcept {
+        uint64_t cur = a.load(std::memory_order_acquire);
+        while (cur > 0ULL) {
+            const uint64_t next = (cur > n) ? (cur - n) : 0ULL;
+            if (a.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
+        }
+    }
+
+    bool try_add_total_bytes(uint64_t bytes) noexcept {
+        uint64_t cur = total_inflight_bytes_.load(std::memory_order_acquire);
+        while (true) {
+            if (bytes > kBlkMqMaxInflightBytes || cur > kBlkMqMaxInflightBytes - bytes) {
+                return false;
+            }
+            const uint64_t next = cur + bytes;
+            if (total_inflight_bytes_.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) {
+                uint64_t pk = peak_inflight_bytes_.load(std::memory_order_relaxed);
+                while (next > pk && !peak_inflight_bytes_.compare_exchange_weak(
+                                        pk, next, std::memory_order_relaxed)) {}
+                return true;
+            }
+        }
+    }
+
     std::atomic<uint32_t> inflight_engram_{0u};
     std::atomic<uint32_t> inflight_weight_{0u};
     std::atomic<uint32_t> demand_pending_{0u};
+    std::atomic<uint32_t> expert_demand_active_{0u};
+    std::atomic<uint32_t> p0_waiting_{0u};
     std::atomic<uint32_t> prefill_active_{0u};
     std::atomic<uint32_t> decode_active_{0u};
     std::atomic<uint32_t> engram_critical_{0u};
+    std::atomic<uint32_t> kv_write_qd_{0u};
+    std::atomic<uint64_t> total_inflight_bytes_{0ULL};
+    std::atomic<uint64_t> peak_inflight_bytes_{0ULL};
+    std::atomic<uint64_t> inflight_p0_bytes_{0ULL};
+    std::atomic<uint64_t> inflight_p1_bytes_{0ULL};
+    std::atomic<uint64_t> inflight_p2_bytes_{0ULL};
+    std::atomic<uint64_t> inflight_p3_bytes_{0ULL};
     std::atomic<uint64_t> lookahead_rejected_{0ULL};
+    std::atomic<uint64_t> p1_yielded_to_p0_{0ULL};
+    std::atomic<uint64_t> p2_preempted_{0ULL};
+    std::atomic<uint64_t> p3_preempted_{0ULL};
 };
 
 // ============================================================================
@@ -588,7 +917,8 @@ inline bool plan_expert_read_sqes(
     out_sqes.clear();
     if (out_real_sqes) *out_real_sqes = 0u;
     if (out_pad_sqes)  *out_pad_sqes  = 0u;
-    if (mdts_bytes < kPageBytes || (mdts_bytes % kPageBytes) != 0u || ring_entries == 0u) {
+    if (mdts_bytes < kPageBytes || (mdts_bytes % kPageBytes) != 0u ||
+        mdts_bytes > kMaxSqeBytes || ring_entries == 0u) {
         return false;
     }
     if (count == 0u) return true;
@@ -728,6 +1058,12 @@ public:
     // Programmable fault injection hooks for exhaustive fail-closed testing
     void inject_eio_next(uint32_t count = 1u) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
+        inject_eio_skip_      = 0u;
+        inject_eio_remaining_ = count;
+    }
+    void inject_eio_after_n_sqes(uint32_t skip_real_sqes, uint32_t count = 1u) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        inject_eio_skip_      = skip_real_sqes;
         inject_eio_remaining_ = count;
     }
     void inject_short_read_next(uint32_t short_by_bytes) noexcept {
@@ -811,7 +1147,7 @@ public:
 
         for (uint32_t i = 0u; i < count; ++i) {
             const auto& s = sqes[i];
-            if (!is_o_direct_aligned(s.file_offset, s.dst, s.len)) {
+            if (!is_o_direct_aligned(s.file_offset, s.dst, s.len) || s.len > kMaxSqeBytes) {
                 out_fault = NvmeFaultCode::BadAlign;
                 return false;
             }
@@ -852,10 +1188,14 @@ public:
                 continue;
             }
             if (inject_eio_remaining_ > 0u && !s.is_pad) {
-                --inject_eio_remaining_;
-                cqe.res = -EIO;
-                cq_queue_.push_back(cqe);
-                continue;
+                if (inject_eio_skip_ > 0u) {
+                    --inject_eio_skip_;
+                } else {
+                    --inject_eio_remaining_;
+                    cqe.res = -EIO;
+                    cq_queue_.push_back(cqe);
+                    continue;
+                }
             }
             if (inject_short_bytes_ > 0u && !s.is_pad && s.len > inject_short_bytes_) {
                 const uint32_t got = s.len - inject_short_bytes_;
@@ -975,6 +1315,7 @@ private:
     std::vector<RegisteredBufDesc> bufs_;
     std::vector<UringCqe>          cq_queue_;
     ReadSourceFn                   read_source_{};
+    uint32_t                       inject_eio_skip_      = 0u;
     uint32_t                       inject_eio_remaining_ = 0u;
     uint32_t                       inject_short_bytes_   = 0u;
     bool                           inject_timeout_next_  = false;
@@ -994,22 +1335,26 @@ private:
 
 struct Tp2NvmeEngineConfig {
     UringBackendConfig backend_cfg{};
-    StripePolicy       stripe_policy    = StripePolicy::Mdts128K;
-    uint32_t           mdts_bytes       = kMdtsBytes;
-    bool               pad_mod8_enabled = true;
-    uint32_t           apst_keepalive_ms = kApstKeepaliveMs;     // Clamped to [5, 10] ms
-    bool               enable_apst_keepalive = false;            // Enable on real SSD fd
-    uint32_t           arbiter_timeout_ms = kDefaultEnterTimeoutMs; // Bounded arbiter wait deadline
+    StripePolicy       stripe_policy              = StripePolicy::Mdts128K;
+    uint32_t           mdts_bytes                 = kMdtsBytes;
+    bool               pad_mod8_enabled           = true;
+    uint32_t           apst_keepalive_ms          = kApstKeepaliveMs;       // Clamped to [5, 10] ms
+    bool               enable_apst_keepalive      = false;                  // Enable on real SSD fd
+    bool               apst_active_inference_only = false;                  // When true: sleeps cleanly on condvar while idle (MiaAI-Lab 0057)
+    uint32_t           arbiter_timeout_ms         = kDefaultEnterTimeoutMs; // Bounded arbiter wait deadline
 };
 
 struct Tp2NvmeEngineStats {
-    uint64_t sync_batches       = 0ULL;
-    uint64_t async_batches      = 0ULL;
-    uint64_t experts_read       = 0ULL;
-    uint64_t sqes_submitted     = 0ULL;
-    uint64_t pad_sqes_submitted = 0ULL;
-    uint64_t bytes_read         = 0ULL;
-    uint64_t keepalive_ticks    = 0ULL;
+    uint64_t sync_batches        = 0ULL;
+    uint64_t role_major_batches  = 0ULL;
+    uint64_t w13_phases_done     = 0ULL;
+    uint64_t w2_phases_done      = 0ULL;
+    uint64_t async_batches       = 0ULL;
+    uint64_t experts_read        = 0ULL;
+    uint64_t sqes_submitted      = 0ULL;
+    uint64_t pad_sqes_submitted  = 0ULL;
+    uint64_t bytes_read          = 0ULL;
+    uint64_t keepalive_ticks     = 0ULL;
 };
 
 struct AsyncReadFlight {
@@ -1057,7 +1402,8 @@ public:
             latch_fault_locked(NvmeFaultCode::RingSetupFailed);
             return false;
         }
-        if (cfg.mdts_bytes < kPageBytes || (cfg.mdts_bytes % kPageBytes) != 0u) {
+        if (cfg.mdts_bytes < kPageBytes || (cfg.mdts_bytes % kPageBytes) != 0u ||
+            cfg.mdts_bytes > kMaxSqeBytes) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
@@ -1155,6 +1501,142 @@ public:
     Tp2NvmeEngineStats stats() const noexcept {
         std::lock_guard<std::mutex> lk(io_mu_);
         return stats_;
+    }
+
+    // Active-inference gating for `apst_active_inference_only` keepalive (MiaAI-Lab 0057):
+    // When idle (`active == false`), the keepalive thread sleeps cleanly on condvar with 0 SSD reads!
+    void set_inference_active(bool active) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(keepalive_mu_);
+            if (active) {
+                ++inference_active_refs_;
+            } else if (inference_active_refs_ > 0u) {
+                --inference_active_refs_;
+            }
+        }
+        keepalive_cv_.notify_all();
+    }
+
+    bool is_inference_active() const noexcept {
+        std::lock_guard<std::mutex> lk(keepalive_mu_);
+        return inference_active_refs_ > 0u;
+    }
+
+    struct InferenceActivityGuard {
+        Tp2NvmeUringEngine* eng = nullptr;
+        explicit InferenceActivityGuard(Tp2NvmeUringEngine* e) noexcept : eng(e) {
+            if (eng) eng->set_inference_active(true);
+        }
+        ~InferenceActivityGuard() noexcept {
+            if (eng) eng->set_inference_active(false);
+        }
+        InferenceActivityGuard(const InferenceActivityGuard&)            = delete;
+        InferenceActivityGuard& operator=(const InferenceActivityGuard&) = delete;
+    };
+
+    // Role-Major Two-Phase Pipelined Read (`W13` 6.000 MiB -> `on_w13_ready` -> `W2` 3.000 MiB):
+    //   Credit: Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).
+    //   - Phase 0 (`NvmePriority::P0_W13`): reads `[0, w13_bytes)` (`48 x 128 KiB = 6 x 8` mod-8 SQEs
+    //     per expert) for ALL `count` experts FIRST under the `<= 96 MiB` (`768 x 128 KiB`) blk-mq cap.
+    //     Issues ARM64 `dmb osh` and invokes `on_w13_ready()` the microsecond all W13 CQEs complete so
+    //     GPU launches cold `W13 + SwiGLU` immediately!
+    //   - Phase 1 (`NvmePriority::P1_W2_L1Engram`): streams `[w13_bytes, w13_bytes + w2_bytes)`
+    //     (`24 x 128 KiB = 3 x 8` mod-8 SQEs per expert) in parallel with GPU `W13 + SwiGLU`, issues
+    //     ARM64 `dmb osh`, and returns true so caller publishes `done_seq` (`w2_done_seq`).
+    //   - Fail-closed on EIO / ShortRead / Timeout / ForeignCqe in EITHER phase!
+    bool read_experts_role_major_sync(
+        const ExpertReadOp* ops,
+        uint32_t count,
+        const std::function<void()>& on_w13_ready = nullptr,
+        uint32_t w13_block_bytes = static_cast<uint32_t>(kExpbTp2W13BlockBytes),
+        uint32_t w2_block_bytes = static_cast<uint32_t>(kExpbTp2W2BlockBytes)
+    ) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+            latch_fault_locked(NvmeFaultCode::RingClosed);
+            return false;
+        }
+        if (count == 0u) {
+            if (on_w13_ready) on_w13_ready();
+            return true;
+        }
+        if (!ops || w13_block_bytes == 0u || w2_block_bytes == 0u ||
+            (w13_block_bytes % kPageBytes) != 0u || (w2_block_bytes % kPageBytes) != 0u ||
+            w13_block_bytes > kMaxSqeBytes || w2_block_bytes > kMaxSqeBytes) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+
+        // Drain any in-flight async lookahead FIRST and IMMEDIATELY re-check fault state!
+        if (flight_.active) {
+            if (!drain_inflight_locked(/*blocking=*/true)) return false;
+            if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+                return false;
+            }
+        }
+
+        const uint64_t total_role_bytes = static_cast<uint64_t>(w13_block_bytes) + static_cast<uint64_t>(w2_block_bytes);
+        w13_ops_scratch_.clear();
+        w2_ops_scratch_.clear();
+        w13_ops_scratch_.reserve(count);
+        w2_ops_scratch_.reserve(count);
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            const auto& op = ops[i];
+            if (op.byte_len < total_role_bytes || !op.dst ||
+                !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
+                op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
+                latch_fault_locked(NvmeFaultCode::BadAlign);
+                return false;
+            }
+            auto* base_ptr = static_cast<uint8_t*>(op.dst);
+            ExpertReadOp w13{};
+            w13.file_offset = op.file_offset;
+            w13.dst         = base_ptr;
+            w13.byte_len    = w13_block_bytes;
+            w13.buf_index   = op.buf_index;
+            w13.slot_tag    = op.slot_tag;
+            w13_ops_scratch_.push_back(w13);
+
+            ExpertReadOp w2{};
+            w2.file_offset = op.file_offset + static_cast<uint64_t>(w13_block_bytes);
+            w2.dst         = base_ptr + w13_block_bytes;
+            w2.byte_len    = w2_block_bytes;
+            w2.buf_index   = op.buf_index;
+            w2.slot_tag    = op.slot_tag;
+            w2_ops_scratch_.push_back(w2);
+        }
+
+        // Phase 0: Role-0 W13 (`6.000 MiB = 48 x 128 KiB = 6 x 8` mod-8 SQEs/expert) at `P0_W13`!
+        {
+            NvmeArbiter::P0W13Guard p0_guard(arbiter_);
+            if (!execute_sync_role_waves_locked(
+                    w13_ops_scratch_.data(), static_cast<uint32_t>(w13_ops_scratch_.size()),
+                    NvmePriority::P0_W13, /*use_decode_spin=*/true)) {
+                return false;
+            }
+        }
+
+        // ARM64 `dmb osh` guarantees every W13 byte is globally visible across C2C BEFORE publishing `w13_done_seq`!
+        host_to_gpu_dma_fence();
+        ++stats_.w13_phases_done;
+        if (on_w13_ready) {
+            on_w13_ready();
+        }
+
+        // Phase 1: Role-1 W2 (`3.000 MiB = 24 x 128 KiB = 3 x 8` mod-8 SQEs/expert) at `P1_W2_L1Engram`!
+        if (!execute_sync_role_waves_locked(
+                w2_ops_scratch_.data(), static_cast<uint32_t>(w2_ops_scratch_.size()),
+                NvmePriority::P1_W2_L1Engram, /*use_decode_spin=*/true)) {
+            return false;
+        }
+
+        host_to_gpu_dma_fence();
+        ++stats_.w2_phases_done;
+        ++stats_.role_major_batches;
+        ++stats_.sync_batches;
+        stats_.experts_read += count;
+        return true;
     }
 
     // Synchronous demand / blocking read with automatic wave splitting (<= ring_entries),
@@ -1447,6 +1929,134 @@ private:
         return g;
     }
 
+    bool acquire_arbiter_prio_blocking(
+        NvmePriority prio,
+        uint64_t bytes
+    ) noexcept {
+        if (!arbiter_ || bytes == 0ULL) return true;
+        const uint64_t timeout_ms = (cfg_.arbiter_timeout_ms > 0u)
+                                        ? static_cast<uint64_t>(cfg_.arbiter_timeout_ms)
+                                        : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
+        const uint64_t deadline_ns = steady_now_ns() + timeout_ms * 1000000ULL;
+
+        uint32_t iter = 0u;
+        while (true) {
+            if (ring_faulted_.load(std::memory_order_acquire)) return false;
+            if (arbiter_->try_acquire_bytes(prio, bytes)) {
+                return true;
+            }
+            if (steady_now_ns() >= deadline_ns) return false;
+            if (iter < 256u) {
+                cpu_relax();
+            } else {
+                const uint32_t sleep_us = (iter < 512u) ? 50u : 200u;
+                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+            }
+            ++iter;
+        }
+    }
+
+    // Shared wave-submission loop for Role-Major W13 (`P0_W13`) and W2 (`P1_W2_L1Engram`)
+    // strictly enforcing `<= 96 MiB` (`768 x 128 KiB`) `blk-mq` inflight ceiling & mod-8 padding!
+    bool execute_sync_role_waves_locked(
+        const ExpertReadOp* ops,
+        uint32_t count,
+        NvmePriority prio,
+        bool use_decode_spin
+    ) {
+        const uint32_t qd = backend_->ring_entries();
+        const uint32_t gen = alloc_generation_locked();
+        uint32_t real_sqes = 0u;
+        uint32_t pad_sqes  = 0u;
+        // Role-Major always splits at exact MDTS (128 KiB): W13 = 48 (6x8), W2 = 24 (3x8)!
+        if (!plan_expert_read_sqes(ops, count, gen, StripePolicy::Mdts128K, cfg_.mdts_bytes,
+                                   /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   sqe_scratch_, &real_sqes, &pad_sqes)) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+        if (real_sqes == 0u) return true;
+
+        const uint32_t raw_wave_cap = (qd >= kIrqModulus) ? (qd - (qd % kIrqModulus)) : qd;
+        const uint64_t wave_byte_cap = kBlkMqMaxInflightBytes; // Strictly <= 96 MiB!
+        size_t pos = 0u;
+        while (pos < sqe_scratch_.size()) {
+            if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+                return false;
+            }
+            const uint32_t wave_gen = (pos == 0u) ? gen : alloc_generation_locked();
+            wave_scratch_.clear();
+            wave_scratch_.reserve(raw_wave_cap + kIrqModulus);
+            uint32_t chunk      = 0u;
+            uint64_t wave_bytes = 0ULL;
+            while (pos + chunk < sqe_scratch_.size() && chunk < raw_wave_cap) {
+                const uint64_t slen = static_cast<uint64_t>(sqe_scratch_[pos + chunk].len);
+                if (chunk > 0u && wave_bytes + slen > wave_byte_cap) break;
+                UringReadSqe s = sqe_scratch_[pos + chunk];
+                s.user_data = encode_user_data(wave_gen, s.len);
+                wave_scratch_.push_back(s);
+                wave_bytes += slen;
+                ++chunk;
+            }
+            if (chunk == 0u) {
+                latch_fault_locked(NvmeFaultCode::BufRange);
+                return false;
+            }
+
+            uint32_t wave_pad = 0u;
+            if (cfg_.pad_mod8_enabled && pad_buf_ptr_ != nullptr && chunk < qd) {
+                wave_pad = pad_count_mod8(chunk, qd);
+                for (uint32_t p = 0u; p < wave_pad; ++p) {
+                    UringReadSqe ps{};
+                    ps.file_offset = 0ULL;
+                    ps.dst         = pad_buf_ptr_;
+                    ps.len         = kPageBytes;
+                    ps.buf_index   = pad_buf_index_;
+                    ps.user_data   = kPadTag;
+                    ps.is_pad      = true;
+                    wave_scratch_.push_back(ps);
+                }
+            }
+
+            const uint32_t total_wave = chunk + wave_pad;
+            if (arbiter_) {
+                if (!acquire_arbiter_prio_blocking(prio, wave_bytes)) {
+                    latch_fault_locked(NvmeFaultCode::Timeout);
+                    return false;
+                }
+            }
+
+            NvmeFaultCode fault = NvmeFaultCode::None;
+            const bool sub_ok = backend_->submit_sqes(wave_scratch_.data(), total_wave, fault);
+            if (!sub_ok) {
+                if (arbiter_) arbiter_->release_bytes(prio, wave_bytes);
+                latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+                return false;
+            }
+
+            const bool wait_ok = backend_->wait_cqes(total_wave, use_decode_spin, cqe_scratch_, fault);
+            if (arbiter_) arbiter_->release_bytes(prio, wave_bytes);
+            last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+
+            if (!wait_ok) {
+                latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::Timeout);
+                return false;
+            }
+
+            uint64_t verified_bytes = 0ULL;
+            if (!validate_cqes_locked(cqe_scratch_, wave_gen, chunk, wave_pad, verified_bytes, fault)) {
+                latch_fault_locked(fault);
+                return false;
+            }
+
+            stats_.sqes_submitted     += total_wave;
+            stats_.pad_sqes_submitted += wave_pad;
+            stats_.bytes_read         += verified_bytes;
+            pos += chunk;
+        }
+        return true;
+    }
+
     bool acquire_arbiter_blocking(
         IoPriority prio,
         uint32_t mdts_units,
@@ -1662,12 +2272,17 @@ private:
     std::vector<UringReadSqe>          sqe_scratch_;
     std::vector<UringReadSqe>          wave_scratch_;
     std::vector<UringCqe>              cqe_scratch_;
+    std::vector<ExpertReadOp>          w13_ops_scratch_;
+    std::vector<ExpertReadOp>          w2_ops_scratch_;
 
     std::atomic<bool>                  ring_faulted_{false};
     std::atomic<bool>                  buffers_quarantined_{false};
     std::atomic<uint32_t>              last_fault_code_{0u};
     std::atomic<uint64_t>              last_io_ns_{0ULL};
 
+    mutable std::mutex                 keepalive_mu_;
+    std::condition_variable            keepalive_cv_;
+    uint32_t                           inference_active_refs_ = 0u;
     std::atomic<bool>                  keepalive_stop_{false};
     std::thread                        keepalive_thread_;
     Tp2HostNumaSlab                    keepalive_buf_;

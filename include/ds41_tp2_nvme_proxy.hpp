@@ -27,6 +27,7 @@
 //     both demand reads and strictly ascending sequential prefill sweeps.
 // ============================================================================
 
+#include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
@@ -97,10 +98,11 @@ static_assert(kDefaultDemandStaging <= kMaxInlinePromotions,
               "Default demand staging ring must fit inline promotions array");
 
 enum DoorbellFlags : uint32_t {
-    DOORBELL_FLAG_NONE            = kTp2DoorbellFlagNone,
-    DOORBELL_FLAG_NO_ADMIT        = kTp2DoorbellFlagNoAdmit,
-    DOORBELL_FLAG_SCRATCH_SUBPASS = kTp2DoorbellFlagScratchSubpass,
-    DOORBELL_FLAG_LRU_ONLY        = kTp2DoorbellFlagLruOnly,
+    DOORBELL_FLAG_NONE             = kTp2DoorbellFlagNone,
+    DOORBELL_FLAG_NO_ADMIT         = kTp2DoorbellFlagNoAdmit,
+    DOORBELL_FLAG_SCRATCH_SUBPASS  = kTp2DoorbellFlagScratchSubpass,
+    DOORBELL_FLAG_LRU_ONLY         = kTp2DoorbellFlagLruOnly,
+    DOORBELL_FLAG_ROLE_MAJOR_SPLIT = kTp2DoorbellFlagRoleMajorSplit,
 };
 
 using PromotionRecord  = Tp2PromotionRecord;
@@ -207,24 +209,28 @@ struct Tp2PoolBacking {
 // ============================================================================
 
 struct Tp2NvmeProxyConfig {
-    uint32_t rank              = 0u;
-    int      pin_cpu           = -1;      // >= 0 pins proxy thread on Linux (e.g. Cortex-X925)
-    int      sched_fifo_prio   = 45;
-    uint32_t lookahead_max     = 0u;      // DEFAULT OFF (0 = zero probation I/O, zero queue inversion)
-    uint64_t spin_budget_ns    = 2000000ULL; // 2 ms hot spin before short sleep
-    uint32_t idle_sleep_us     = 50u;
-    uint32_t promo_wait_ms     = 10000u;  // Bounded wait for GPU promo_done_seq before staging reuse
+    uint32_t rank                        = 0u;
+    int      pin_cpu                     = -1;      // >= 0 pins proxy thread on Linux (e.g. Cortex-X925)
+    int      sched_fifo_prio             = 45;
+    uint32_t lookahead_max               = 0u;      // DEFAULT OFF (0 = zero probation I/O, zero queue inversion)
+    bool     enable_role_major_pipeline  = true;    // Stage B W2: two-phase W13 (6 MiB) -> W2 (3 MiB) early wakeup
+    bool     enable_cross_layer_lookahead = false;  // Opt-in DS41_TP2_LOOKAHEAD=1 (default OFF)
+    uint64_t spin_budget_ns              = 2000000ULL; // 2 ms hot spin before short sleep
+    uint32_t idle_sleep_us               = 50u;
+    uint32_t promo_wait_ms               = 10000u;  // Bounded wait for GPU promo_done_seq before staging reuse
 };
 
 struct Tp2NvmeProxyStats {
-    uint64_t requests_handled   = 0ULL;
-    uint64_t lru_only_requests  = 0ULL;
-    uint64_t total_lookups      = 0ULL;
-    uint64_t total_cold_misses  = 0ULL;
-    uint64_t lookahead_issued   = 0ULL;
-    uint64_t probation_hits     = 0ULL;
-    uint64_t promotions_emitted = 0ULL;
-    uint64_t fault_events       = 0ULL;
+    uint64_t requests_handled       = 0ULL;
+    uint64_t lru_only_requests      = 0ULL;
+    uint64_t role_major_pipelined   = 0ULL;
+    uint64_t w13_early_wakeups      = 0ULL;
+    uint64_t total_lookups          = 0ULL;
+    uint64_t total_cold_misses      = 0ULL;
+    uint64_t lookahead_issued       = 0ULL;
+    uint64_t probation_hits         = 0ULL;
+    uint64_t promotions_emitted     = 0ULL;
+    uint64_t fault_events           = 0ULL;
 };
 
 class Tp2NvmeProxy {
@@ -244,7 +250,8 @@ public:
         Tp2SlotPtrTable* slot_table,
         const Tp2PoolBacking& backing,
         Tp2SplitSlotTable* split_table = nullptr,
-        uint32_t* ring_fault_ptr = nullptr
+        uint32_t* ring_fault_ptr = nullptr,
+        Tp2CrossLayerPredictor* cross_layer_predictor = nullptr
     ) {
         stop();
         if (!cache || !cache->is_initialized() || !engine || !doorbell ||
@@ -265,14 +272,19 @@ public:
         slot_table_     = slot_table;
         split_table_    = split_table;
         ring_fault_ptr_ = ring_fault_ptr;
+        predictor_      = cross_layer_predictor;
         backing_        = backing;
 
-        lookahead_enabled_ = (cfg_.lookahead_max > 0u &&
+        const bool want_cross_la = cfg_.enable_cross_layer_lookahead && (predictor_ != nullptr);
+        const uint32_t eff_la_max = (cfg_.lookahead_max > 0u)
+                                        ? cfg_.lookahead_max
+                                        : (want_cross_la ? kCrossLayerMaxPredict : 0u);
+        lookahead_enabled_ = (eff_la_max > 0u &&
                               backing_.probation_base != nullptr &&
                               backing_.probation_slots > 0u &&
                               backing_.probation_buf_idx != RegisteredBufLayout::kUnusedBufIdx);
         if (lookahead_enabled_) {
-            cfg_.lookahead_max = std::min<uint32_t>(cfg_.lookahead_max, kLookaheadMaxK);
+            cfg_.lookahead_max = std::min<uint32_t>(eff_la_max, kLookaheadMaxK);
         } else {
             cfg_.lookahead_max = 0u;
         }
@@ -483,6 +495,82 @@ public:
         return true;
     }
 
+    // Host/simulation helper for Stage B W2 two-phase Role-Major pipelining:
+    // Waits on `w13_done_seq` FIRST, invokes `on_w13_observed(seq)` while `W2` streams in parallel,
+    // then waits on `done_seq` (`w2_done_seq`), verifies zero fault, and optionally executes promotions.
+    bool submit_and_wait_layer_pipelined(
+        uint32_t layer_idx,
+        const uint16_t* active_eids,
+        size_t active_count,
+        uint32_t gen_seq,
+        uint32_t flags,
+        const std::function<void(uint64_t seq)>& on_w13_observed,
+        bool execute_mode_a_promotions = true,
+        uint32_t timeout_ms = 10000u
+    ) {
+        const uint64_t t0         = steady_now_ns();
+        const uint64_t timeout_ns = static_cast<uint64_t>(timeout_ms) * 1000000ULL;
+
+        uint64_t seq = 0ULL;
+        uint32_t nc  = 0u;
+        if (!submit_layer_ring_slot(layer_idx, active_eids, active_count, gen_seq,
+                                    flags | DOORBELL_FLAG_ROLE_MAJOR_SPLIT,
+                                    &seq, &nc, timeout_ms)) {
+            return false;
+        }
+
+        // Phase 0 wait: wake the microsecond Role-0 W13 (`6.000 MiB`) completes!
+        while (doorbell_->load_w13_done_seq_acquire() < seq) {
+            if (!running_.load(std::memory_order_acquire)) return false;
+            if (steady_now_ns() - t0 > timeout_ns) {
+                abort_on_fault(NvmeFaultCode::Timeout);
+                return false;
+            }
+            cpu_relax();
+        }
+        if (doorbell_->load_fault_acquire() != kTp2FaultNone) {
+            // Wait for proxy to finish fault cleanup and publish done_seq >= seq.
+            while (doorbell_->load_done_seq_acquire() < seq && running_.load(std::memory_order_acquire)) {
+                if (steady_now_ns() - t0 > timeout_ns) break;
+                cpu_relax();
+            }
+            return false;
+        }
+        if (on_w13_observed) {
+            on_w13_observed(seq);
+        }
+
+        // Phase 1 wait: wait for Role-1 W2 (`3.000 MiB`) completion (`done_seq >= seq`).
+        while (doorbell_->load_done_seq_acquire() < seq) {
+            if (!running_.load(std::memory_order_acquire)) return false;
+            if (steady_now_ns() - t0 > timeout_ns) {
+                abort_on_fault(NvmeFaultCode::Timeout);
+                return false;
+            }
+            cpu_relax();
+        }
+        if (doorbell_->load_fault_acquire() != kTp2FaultNone) {
+            return false;
+        }
+
+        if (!execute_mode_a_promotions) {
+            return true;
+        }
+        if (!execute_host_promotions_if_needed(seq)) {
+            return false;
+        }
+        if (slot_table_ && nc > 0u && active_eids) {
+            for (size_t i = 0u; i < active_count; ++i) {
+                const uint16_t e = active_eids[i];
+                if (e < kNumExperts && slot_table_->load_slot_id_acquire(layer_idx, e) == kNotResident) {
+                    slot_table_->clear_entry(layer_idx, e);
+                }
+            }
+        }
+        release_layer_staging(layer_idx, seq);
+        return true;
+    }
+
     // Host/simulation helper: submits a demand layer doorbell into the 4-slot ring,
     // waits for done_seq, verifies zero fault, executes Mode A promotions ONLY via
     // an explicit copy callback or host-only simulation (NEVER CPU std::memcpy onto
@@ -649,12 +737,61 @@ private:
         return true;
     }
 
+    void publish_w13_done_seq_locked(uint64_t req_seq) noexcept {
+        // Explicit ARM64 `dmb osh` immediately BEFORE releasing `w13_done_seq` so W13 DMA bytes
+        // and cold staging pointers are globally visible across C2C before GPU launches Cold W13+SwiGLU!
+        abi_host_to_gpu_dma_fence();
+        doorbell_->store_w13_done_seq_release(req_seq);
+    }
+
     void publish_done_seq_locked(uint64_t req_seq) noexcept {
-        // Explicit ARM64 `dmb osh` immediately BEFORE releasing `done_seq` so every
+        // Explicit ARM64 `dmb osh` immediately BEFORE releasing `done_seq` (`w2_done_seq`) so every
         // preceding pointer-table, promotion-record, and fault store is globally visible
         // across Grace-Blackwell C2C before GPU observes `done_seq >= req_seq`!
         abi_host_to_gpu_dma_fence();
+        if (doorbell_->load_w13_done_seq_acquire() < req_seq) {
+            doorbell_->store_w13_done_seq_release(req_seq);
+        }
         doorbell_->store_done_seq_release(req_seq);
+    }
+
+    bool execute_host_promotions_if_needed(uint64_t seq) noexcept {
+        if (backing_.mode != PoolBackingMode::HybridCudaMallocHostNuma ||
+            doorbell_->out_promo_seq != seq ||
+            doorbell_->out_num_promotions == 0u) {
+            return true;
+        }
+        const uint32_t np = std::min<uint32_t>(doorbell_->out_num_promotions, kMaxInlinePromotions);
+        for (uint32_t i = 0u; i < np; ++i) {
+            const auto& pr = doorbell_->out_promotions[i];
+            if (!pr.src_staging_ptr || !pr.dst_resident_ptr || pr.expert_id >= kNumExperts) continue;
+            if (backing_.mode_a_promote_fn != nullptr) {
+                if (!backing_.mode_a_promote_fn(pr.dst_resident_ptr, pr.src_staging_ptr,
+                                                static_cast<size_t>(backing_.slot_bytes),
+                                                backing_.mode_a_promote_ctx)) {
+                    abort_on_fault(NvmeFaultCode::Aborted);
+                    return false;
+                }
+            } else if (backing_.resident_is_device_mem) {
+                abort_on_fault(NvmeFaultCode::Aborted);
+                return false;
+            } else {
+#if !defined(__CUDACC__) && !defined(DS41_ENABLE_CUDA_VMM)
+                std::memcpy(pr.dst_resident_ptr, pr.src_staging_ptr,
+                            static_cast<size_t>(backing_.slot_bytes));
+#else
+                abort_on_fault(NvmeFaultCode::Aborted);
+                return false;
+#endif
+            }
+            if (split_table_) {
+                split_table_->publish_hot(pr.layer, pr.expert_id, pr.dst_resident_ptr, pr.resident_slot_id);
+            }
+            if (slot_table_) {
+                slot_table_->publish(pr.layer, pr.expert_id, pr.dst_resident_ptr, pr.resident_slot_id);
+            }
+        }
+        return true;
     }
 
     void drain_lookahead_locked(bool blocking) {
@@ -988,12 +1125,77 @@ private:
         }
 
         bool io_ok = true;
+        const bool use_role_major =
+            cfg_.enable_role_major_pipeline &&
+            (backing_.slot_bytes == kExpbTp2BlobStrideBytes) &&
+            !nvme_ops.empty();
+
+        // Helper publishing staging/direct pointers for all cold misses (called right after W13 lands
+        // in Role-Major pipelined mode so GPU can read W1/W3/S1/S3 while W2 streams!).
+        auto publish_cold_ptrs_for_w13 = [&]() noexcept {
+            for (uint32_t i = 0u; i < nm; ++i) {
+                const auto& adm = res.admissions[i];
+                if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma) {
+                    if (split_table_) {
+                        split_table_->publish_cold_staging(layer, adm.expert_id, dst_ptrs[i], st_slots[i]);
+                    }
+                    if (slot_table_) {
+                        slot_table_->publish(layer, adm.expert_id, dst_ptrs[i], adm.ram_slot);
+                    }
+                } else {
+                    if (adm.ram_slot != kNotResident) {
+                        if (split_table_) {
+                            split_table_->publish_cold_staging(layer, adm.expert_id, dst_ptrs[i], -1);
+                        }
+                        if (slot_table_) {
+                            slot_table_->publish(layer, adm.expert_id, dst_ptrs[i], adm.ram_slot);
+                        }
+                    } else {
+                        if (split_table_) {
+                            split_table_->publish_cold_staging(layer, adm.expert_id, dst_ptrs[i], st_slots[i]);
+                        }
+                        if (slot_table_) {
+                            slot_table_->publish(layer, adm.expert_id, dst_ptrs[i], kNotResident);
+                        }
+                    }
+                }
+            }
+        };
+
+        bool w13_published = false;
         if (!nvme_ops.empty()) {
-            io_ok = engine_->read_experts_sync(
-                nvme_ops.data(), static_cast<uint32_t>(nvme_ops.size()), IoPriority::DemandMiss);
+            if (use_role_major) {
+                io_ok = engine_->read_experts_role_major_sync(
+                    nvme_ops.data(),
+                    static_cast<uint32_t>(nvme_ops.size()),
+                    [&]() noexcept {
+                        // All Role-0 W13 (6.000 MiB) CQEs complete & fenced with `dmb osh`!
+                        // Publish cold pointers & release `w13_done_seq` IMMEDIATELY so GPU
+                        // overlaps Cold W13+SwiGLU with Role-1 W2 (3.000 MiB) NVMe DMA!
+                        publish_cold_ptrs_for_w13();
+                        publish_w13_done_seq_locked(req_seq);
+                        w13_published = true;
+                        ++stats_.w13_early_wakeups;
+                    });
+                if (io_ok) {
+                    ++stats_.role_major_pipelined;
+                }
+            } else {
+                io_ok = engine_->read_experts_sync(
+                    nvme_ops.data(), static_cast<uint32_t>(nvme_ops.size()), IoPriority::DemandMiss);
+            }
         }
 
         if (!io_ok || engine_->is_faulted()) {
+            // Clear any transient staging pointers we published at W13 before rolling back.
+            if (w13_published && split_table_) {
+                split_table_->clear_layer_cold_staging(layer);
+            }
+            if (w13_published && slot_table_) {
+                for (uint32_t i = 0u; i < nm; ++i) {
+                    slot_table_->clear_entry(layer, res.admissions[i].expert_id);
+                }
+            }
             if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma) {
                 cache_->abort_reservation(res);
                 // Re-publish any victims we optimistically cleared since cudaMalloc slots are intact
@@ -1017,6 +1219,11 @@ private:
         abi_host_to_gpu_dma_fence();
 
         (void)cache_->commit_reservation(res);
+
+        // Optional Signal A update for cross-layer lookahead predictor (NEVER mutates cache_!).
+        if (predictor_ != nullptr && cfg_.enable_cross_layer_lookahead) {
+            predictor_->record_observed_cold(req_slot.step_id, layer, req_slot.cold_bm);
+        }
 
         uint32_t n_promos = 0u;
         bool used_staging = false;
@@ -1091,10 +1298,11 @@ private:
     Tp2NvmeUringEngine* engine_            = nullptr;
     NvmeArbiter*        arbiter_           = nullptr;
     Tp2DoorbellAbi*     doorbell_          = nullptr;
-    Tp2SlotPtrTable*    slot_table_        = nullptr;
-    Tp2SplitSlotTable*  split_table_       = nullptr;
-    uint32_t*           ring_fault_ptr_    = nullptr;
-    Tp2PoolBacking      backing_{};
+    Tp2SlotPtrTable*        slot_table_        = nullptr;
+    Tp2SplitSlotTable*      split_table_       = nullptr;
+    uint32_t*               ring_fault_ptr_    = nullptr;
+    Tp2CrossLayerPredictor* predictor_         = nullptr;
+    Tp2PoolBacking          backing_{};
 
     mutable std::mutex  io_mu_;
     std::thread         worker_;

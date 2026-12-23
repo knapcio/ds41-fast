@@ -831,6 +831,88 @@ static __global__ void rt_tp2_wait_cold_kernel(
 }
 
 // ============================================================================
+// 8B. Role-Major W13 (`6.000 MiB`) Early Completion Fence Kernel (1 CTA x 32T)
+//     Credit: Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).
+//     - Spins strictly until `doorbell->w13_done_seq >= target` so the GPU
+//       launches Cold `W13 + SwiGLU` IMMEDIATELY while NVMe streams Role-1 `W2`
+//       (`3.000 MiB`) in parallel (`-33%` cold-miss stall!).
+//     - Fail-closed: latches `*d_fault_out`, zeros `*d_num_cold`, and poisons
+//       optional `d_ring_fault` with `kTp2RingStatusTransportFailed` on fault!
+// ============================================================================
+static __global__ void rt_tp2_wait_cold_w13_kernel(
+    Tp2DoorbellAbi* __restrict__ doorbell,
+    const uint64_t* __restrict__ d_req_seq_state,
+    const uint32_t* __restrict__ d_wait_required,
+    int32_t* __restrict__ d_num_cold,
+    uint32_t* __restrict__ d_fault_out,
+    uint32_t max_spins = 200000000u,
+    uint32_t* __restrict__ d_ring_fault = nullptr
+) {
+    if (threadIdx.x != 0) return;
+
+    auto fail_closed = [&](uint32_t f) {
+        if (d_fault_out != nullptr) {
+            detail::atomic_or_sys_u32(d_fault_out, f);
+        }
+        if (doorbell != nullptr) {
+            detail::atomic_or_sys_u32(&doorbell->fault, f);
+        }
+        if (d_num_cold != nullptr) *d_num_cold = 0;
+        if (d_ring_fault != nullptr) {
+            detail::atomic_or_sys_u32(d_ring_fault, kTp2RingStatusTransportFailed);
+        }
+        detail::fence_acq_rel_sys();
+    };
+
+    if (d_fault_out != nullptr) {
+        const uint32_t prev_f = detail::ld_acquire_sys_u32(d_fault_out);
+        if (prev_f != kTp2FaultNone) {
+            fail_closed(prev_f);
+            return;
+        }
+    }
+
+    if (d_wait_required != nullptr && *d_wait_required == 0u) {
+        if (doorbell != nullptr) {
+            const uint32_t f = detail::ld_acquire_sys_u32(&doorbell->fault);
+            if (f != kTp2FaultNone) {
+                fail_closed(f);
+            }
+        }
+        return;
+    }
+
+    if (doorbell == nullptr) {
+        fail_closed(kTp2FaultInvalid);
+        return;
+    }
+
+    const uint64_t target = (d_req_seq_state != nullptr)
+        ? *d_req_seq_state
+        : detail::ld_acquire_sys_u64(&doorbell->req_seq);
+    uint32_t spins = 0u;
+    uint32_t fault = kTp2FaultNone;
+    while (detail::ld_acquire_sys_u64(&doorbell->w13_done_seq) < target) {
+        if (++spins >= max_spins) {
+            fault = kTp2FaultTimeout;
+            break;
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __nanosleep(64u);
+#endif
+    }
+
+    detail::fence_acq_rel_sys();
+    const uint32_t db_fault = detail::ld_acquire_sys_u32(&doorbell->fault);
+    if (db_fault != kTp2FaultNone) {
+        fault = db_fault;
+    }
+    if (fault != kTp2FaultNone) {
+        fail_closed(fault);
+    }
+}
+
+// ============================================================================
 // 9. Split-Dispatch Decode W1+W3+SwiGLU+MXFP8 Quant Kernel (Hot OR Cold!)
 //    - `INDIRECT_SLOTS = false`: Phase A hot `cudaMalloc` experts (`w1/w3_ptrs[e]`).
 //    - `INDIRECT_SLOTS = true` : Phase B cold `HOST_NUMA` VMM slots (or
@@ -987,7 +1069,9 @@ void rt_tp2_split_w1w3_kernel(
 
         for (int m_off = 0; m_off < m_cnt; m_off += M_TILE) {
             const int m_valid = min(M_TILE, m_cnt - m_off);
-            const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
+            // Tag all cold/streamed HOST_NUMA loads unconditionally with L2::evict_first
+            // so one-shot cold experts never evict hot cudaMalloc experts out of GB10 24 MiB L2.
+            const uint64_t w_pol = INDIRECT_SLOTS ? ef : ((m_off + M_TILE >= m_cnt) ? ef : el);
 
             if (tid < M_TILE) {
                 sm_rids[tid] = (tid < m_valid) ? expert_rows[p0 + m_off + tid] : -1;
@@ -1244,7 +1328,7 @@ void rt_tp2_split_w2_partials_kernel(
             const int m_valid   = min(M_TILE, m_cnt - m_off);
             const int m_sub_act = (m_valid + 15) >> 4;
             const bool half_m   = (m_valid <= 8);
-            const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
+            const uint64_t w_pol = INDIRECT_SLOTS ? ef : ((m_off + M_TILE >= m_cnt) ? ef : el);
 
             if (tid < m_valid) {
                 sm_tok[tid]  = __ldg(expert_rows + p0 + m_off + tid);
@@ -1806,6 +1890,22 @@ inline cudaError_t launch_tp2_wait_cold(
     return cudaPeekAtLastError();
 }
 
+// Stage B W2: Role-Major W13 (`6.000 MiB`) early completion wait launcher.
+inline cudaError_t launch_tp2_wait_cold_w13(
+    Tp2DoorbellAbi* doorbell,
+    const uint64_t* d_req_seq_state,
+    const uint32_t* d_wait_required,
+    int32_t* d_num_cold,
+    uint32_t* d_fault_out,
+    cudaStream_t stream,
+    uint32_t max_spins = 200000000u,
+    uint32_t* d_ring_fault = nullptr
+) noexcept {
+    rt_tp2_wait_cold_w13_kernel<<<1, 32, 0, stream>>>(
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault);
+    return cudaPeekAtLastError();
+}
+
 inline cudaError_t launch_tp2_decode_phase_a_hot(
     const uint8_t* d_x_fp8,
     const uint8_t* d_x_scale,
@@ -1940,6 +2040,73 @@ inline cudaError_t launch_tp2_decode_phase_b_cold(
         d_cold_slot_ptrs,
         d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr);
     cudaError_t err = cudaPeekAtLastError();
+    if (err != cudaSuccess) return err;
+
+    const bool use_m32 = (M >= 24);
+    const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
+        (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
+    if (use_m32) {
+        rt_tp2_split_w2_partials_kernel<2, true><<<grid_w2, 128, 0, stream>>>(
+            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+            nullptr, nullptr, nullptr, d_cold_slot_ptrs,
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
+    } else {
+        rt_tp2_split_w2_partials_kernel<1, true><<<grid_w2, 128, 0, stream>>>(
+            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+            nullptr, nullptr, nullptr, d_cold_slot_ptrs,
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
+    }
+    return cudaPeekAtLastError();
+}
+
+// Stage B W2: Role-Major W13 -> W2 Pipelined Phase B launcher (`-33%` cold-miss stall, 0-ULP bit-identical!):
+//   1. `launch_tp2_wait_cold_w13()` wakes the microsecond Role-0 W13 (`6.000 MiB`) lands.
+//   2. Immediately runs Cold `W13 + SwiGLU` while NVMe streams Role-1 `W2` (`3.000 MiB`) in parallel!
+//   3. `launch_tp2_wait_cold()` waits on `done_seq` (`w2_done_seq`) and checks sticky fault.
+//   4. Runs Cold `W2` writing disjoint `d_partials` for Phase C canonical ascending-slot combine!
+// Credit: Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).
+inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
+    const uint8_t* d_x_fp8,
+    const uint8_t* d_x_scale,
+    const int32_t* d_expert_rows,
+    const float* d_pair_rw,
+    const uint8_t* d_pair_slot,
+    const int32_t* d_expert_offs,
+    const int32_t* d_active_exp,
+    const int32_t* d_cold_ei_map,
+    int32_t* d_num_cold,
+    const uint8_t* const* d_cold_slot_ptrs,
+    uint8_t* d_act_fp8,
+    uint8_t* d_act_scale,
+    float* d_partials,
+    uint32_t* d_work_ctrs, // [4]: [0..1]=Phase A, [2]=Phase B w1w3, [3]=Phase B w2
+    Tp2DoorbellAbi* doorbell,
+    const uint64_t* d_req_seq_state,
+    const uint32_t* d_wait_required,
+    uint32_t* d_fault_out,
+    int M,
+    int H,
+    int sm_count,
+    cudaStream_t stream,
+    uint32_t max_spins = 200000000u,
+    uint32_t* d_ring_fault = nullptr
+) noexcept {
+    cudaError_t err = launch_tp2_wait_cold_w13(
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault);
+    if (err != cudaSuccess) return err;
+
+    const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
+    rt_tp2_split_w1w3_kernel<true><<<grid_w1, 128, 0, stream>>>(
+        d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+        d_cold_ei_map, d_num_cold,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        d_cold_slot_ptrs,
+        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr);
+    err = cudaPeekAtLastError();
+    if (err != cudaSuccess) return err;
+
+    err = launch_tp2_wait_cold(
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault);
     if (err != cudaSuccess) return err;
 
     const bool use_m32 = (M >= 24);

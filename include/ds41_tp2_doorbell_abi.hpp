@@ -13,8 +13,10 @@
 //     placed in coherent `HOST_NUMA` VMM memory.
 //   - Cache lines are strictly partitioned by writer to avoid C2C false sharing:
 //       * CL0 (0..127)    : GPU -> CPU monotonic `req_seq` & `promo_done_seq`
-//       * CL1 (128..255)  : CPU -> GPU `done_seq`, sticky `fault`/`fault_code`,
-//                           `out_cold_served`, `out_num_promotions`, `out_promo_seq`
+//       * CL1 (128..255)  : CPU -> GPU `done_seq` (`w2_done_seq`), sticky `fault`/`fault_code`,
+//                           `out_cold_served`, `out_num_promotions`, `out_promo_seq`,
+//                           and `w13_done_seq` (Role-Major W13 6.000 MiB early wakeup;
+//                           credit: Christopher Owen `spark-ds41f` `_reader.c` ABI v5)
 //       * CL2 (256..383)  : GPU -> CPU non-blocking lookahead seqlock
 //       * CL3..6 (384..895): 4-slot GPU -> CPU request ring (`slots[seq & 3]`),
 //                           128 B (1 cache line) per slot!
@@ -82,6 +84,8 @@ inline constexpr size_t kTp2AbiOffS2          = kTp2AbiOffW2 + kTp2AbiW2Bytes;  
 inline constexpr size_t kTp2AbiRawRecordBytes = kTp2AbiOffS2 + kTp2AbiS2Bytes;    // 9,424,896 B (Role-Major payload)
 inline constexpr size_t kTp2AbiW2BlockBytes   = 3u * 1024u * 1024u;               // 3,145,728 B (3.000 MiB = 24 x 128 KiB)
 inline constexpr size_t kTp2AbiSlotStrideBytes = 9u * 1024u * 1024u;              // 9,437,184 B (9.000 MiB = 72 x 128 KiB)
+inline constexpr uint32_t kTp2AbiW13MdtsChunks = 48u;                             // 48 x 128 KiB = 6 x 8 mod-8 SQEs
+inline constexpr uint32_t kTp2AbiW2MdtsChunks  = 24u;                             // 24 x 128 KiB = 3 x 8 mod-8 SQEs
 
 static_assert(kTp2DoorbellNumLayers == 40u);
 static_assert(kTp2DoorbellNumExperts == 384u);
@@ -93,6 +97,8 @@ static_assert(kTp2AbiW13PadBytes == 24576u);
 static_assert(kTp2AbiRawRecordBytes == 9424896u);
 static_assert(kTp2AbiSlotStrideBytes == 9437184u);
 static_assert(kTp2AbiW13BlockBytes + kTp2AbiW2BlockBytes == kTp2AbiSlotStrideBytes);
+static_assert(kTp2AbiW13MdtsChunks * (128u * 1024u) == kTp2AbiW13BlockBytes && (kTp2AbiW13MdtsChunks % 8u) == 0u);
+static_assert(kTp2AbiW2MdtsChunks * (128u * 1024u) == kTp2AbiW2BlockBytes && (kTp2AbiW2MdtsChunks % 8u) == 0u);
 
 enum Tp2DoorbellFault : uint32_t {
     kTp2FaultNone    = 0u,
@@ -104,10 +110,11 @@ enum Tp2DoorbellFault : uint32_t {
 };
 
 enum Tp2DoorbellFlags : uint32_t {
-    kTp2DoorbellFlagNone          = 0u,
-    kTp2DoorbellFlagNoAdmit       = 1u << 0, // Stage-only without mutating decode directory
+    kTp2DoorbellFlagNone           = 0u,
+    kTp2DoorbellFlagNoAdmit        = 1u << 0, // Stage-only without mutating decode directory
     kTp2DoorbellFlagScratchSubpass = 1u << 1, // Wide batch (M*6 > min_layer_cap) sub-pass
-    kTp2DoorbellFlagLruOnly       = 1u << 2, // All-hot LRU update (nc == 0, fire-and-forget)
+    kTp2DoorbellFlagLruOnly        = 1u << 2, // All-hot LRU update (nc == 0, fire-and-forget)
+    kTp2DoorbellFlagRoleMajorSplit = 1u << 3, // Two-phase W13 (6 MiB) -> W2 (3 MiB) pipelined wakeup
 };
 
 enum Tp2DoorbellPhaseKind : uint16_t {
@@ -335,7 +342,11 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     uint8_t  pad_cl0[128 - 16];
 
     // Cache Line 1 (bytes 128..255): CPU -> GPU completion & sticky fault status
-    uint64_t done_seq;           // offset 128: CPU completed all requests <= done_seq
+    // Note: Raw 64-bit fields accessed atomically via `__atomic_load_n`/`__atomic_store_n`
+    // on host and `ld.acquire.sys.global.u64`/`st.release.sys.global.u64` on GPU so the
+    // struct stays standard-layout, trivially copyable, and CUDA-device-compatible.
+    // Credit: Role-Major W13 -> W2 two-phase wakeup inspired by Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).
+    uint64_t done_seq;           // offset 128: CPU completed all requests (W13+W2) <= done_seq (alias: w2_done_seq)
     uint32_t fault;              // offset 136: 0 = OK, non-zero = Tp2DoorbellFault (sticky)
     uint32_t fault_code;         // offset 140: detailed NvmeFaultCode (sticky)
     uint32_t out_cold_served;    // offset 144: number of cold experts landed in latest cold request
@@ -343,7 +354,8 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     uint32_t out_num_promotions; // offset 152: count of entries in out_promotions[]
     uint32_t reserved_cl1;       // offset 156
     uint64_t out_promo_seq;      // offset 160: req_seq that produced out_promotions[]
-    uint8_t  pad_cl1[128 - 40];
+    uint64_t w13_done_seq;       // offset 168: CPU completed Role-0 W13 (6.000 MiB) <= w13_done_seq
+    uint8_t  pad_cl1[128 - 48];
 
     // Cache Line 2 (bytes 256..383): GPU -> CPU non-blocking lookahead seqlock
     // Odd prefetch_seq = writer active, even = committed snapshot.
@@ -387,6 +399,13 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     uint64_t load_done_seq_acquire() const noexcept { return abi_host_load_acquire_u64(&done_seq); }
     void     store_done_seq_release(uint64_t v) noexcept { abi_host_store_release_u64(&done_seq, v); }
 
+    uint64_t load_w13_done_seq_acquire() const noexcept { return abi_host_load_acquire_u64(&w13_done_seq); }
+    void     store_w13_done_seq_release(uint64_t v) noexcept { abi_host_store_release_u64(&w13_done_seq, v); }
+
+    // Canonical alias for Role-1 W2 completion (`done_seq`).
+    uint64_t load_w2_done_seq_acquire() const noexcept { return load_done_seq_acquire(); }
+    void     store_w2_done_seq_release(uint64_t v) noexcept { store_done_seq_release(v); }
+
     uint32_t load_fault_acquire() const noexcept { return abi_host_load_acquire_u32(&fault); }
     void     store_fault_release(uint32_t v) noexcept { abi_host_store_release_u32(&fault, v); }
 
@@ -413,6 +432,7 @@ static_assert(offsetof(Tp2DoorbellAbi, out_cold_served) == 144);
 static_assert(offsetof(Tp2DoorbellAbi, out_probation_hits) == 148);
 static_assert(offsetof(Tp2DoorbellAbi, out_num_promotions) == 152);
 static_assert(offsetof(Tp2DoorbellAbi, out_promo_seq) == 160);
+static_assert(offsetof(Tp2DoorbellAbi, w13_done_seq) == 168);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_seq) == 256);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_layer) == 264);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_count) == 268);

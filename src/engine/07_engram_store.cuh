@@ -409,9 +409,12 @@ public:
             }
 
             // Start bg-APST = 7 ms keepalive thread to hold GB10 NVMe in PS0!
+            // On TP=2, enable active-inference-only mode (Credit: MiaAI-Lab 0057) so the SSD
+            // sleeps cleanly when idle and wakes on first inference step.
             const bool rotate = ds41::explicit_opt_in("DS41_ENGRAM_KEEPALIVE_ROTATE");
+            const bool active_only_apst = (world_size == 2) || ds41::explicit_opt_in("DS41_ENGRAM_APST_ACTIVE_ONLY");
             (void)apst_keepalive_.start(first_opened_path, ds41::engram::kDefaultApstIntervalMs, true, -1,
-                                        rotate, stall_log_);
+                                        rotate, stall_log_, active_only_apst);
             if (stall_log_) {
                 layers_[0].reader->set_slowest_batch_sink(stall_.read_sink());
                 layers_[0].read_rings.set_slowest_batch_sink(stall_.read_sink());
@@ -470,23 +473,35 @@ public:
 
         cache_enabled_ = false;
         if (cache_mb > 0u) {
+            const bool use_rc4 = ds41::engram::engram_rowcache_4way_enabled_from_env(world_size_);
+            size_t eff_cache_mb = cache_mb;
+            if (world_size_ == 2 && use_rc4 && cache_auto_res.used_auto_mode) {
+                // Stage B W2: TP=2 default 384 MiB (clamped to [256, 512] MiB and eff_cap)
+                eff_cache_mb = std::min<size_t>(
+                    std::clamp<size_t>(eff_cache_mb, 256u, 512u),
+                    std::min<size_t>(384u, eff_cap));
+            }
             ds41::engram::HotCacheConfig hcfg{};
             hcfg.entry_bytes = ds41::engram::kPhysicalRowBytes; // 264 B (256 FP8 + 8 UE8M0)
             hcfg.tier1_budget_bytes = 0u;
-            hcfg.tier2_budget_bytes = cache_mb * 1024ull * 1024ull;
+            hcfg.tier2_budget_bytes = eff_cache_mb * 1024ull * 1024ull;
             hcfg.combined_budget_bytes = hcfg.tier2_budget_bytes;
             hcfg.verify_integrity = false; // Zero CRC overhead on hot DRAM lookups
             hcfg.admit_misses_to_tier2 = true;
+            hcfg.use_rowcache_4way = use_rc4;
+            hcfg.rowcache_cms_admission = true;
             cache_enabled_ = hot_cache_.init(hcfg);
         }
 
         std::fprintf(stderr,
             "[ds41_engine] rank=%d Engram L1 read rings=%d\n", rank_, layers_[0].read_rings.size());
         std::fprintf(stderr,
-            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
-            rank_, cache_enabled_ ? cache_mb : 0u, cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
-            cache_enabled_ ? hot_cache_.tier2().capacity() : 0u,
-            cache_enabled_ ? hot_cache_.tier2().num_shards() : 0u,
+            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB,rc4=%d]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
+            rank_, cache_enabled_ ? (hot_cache_.tier2_memory_bytes() / (1024ull * 1024ull)) : 0u,
+            cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
+            hot_cache_.using_rowcache_4way() ? 1 : 0,
+            cache_enabled_ ? (hot_cache_.using_rowcache_4way() ? hot_cache_.rowcache_4way().capacity_rows() : hot_cache_.tier2().capacity()) : 0u,
+            cache_enabled_ ? (hot_cache_.using_rowcache_4way() ? ds41::engram::EngramRowCache4Way::kNumStripes : hot_cache_.tier2().num_shards()) : 0u,
             prefetch_enabled_ ? 1 : 0,
             draft_pf_enabled_ ? 1 : 0,
             draft_pf_l14_c1_ ? 1 : 0,
@@ -743,6 +758,43 @@ public:
 
     bool any_active() const noexcept { return any_active_; }
     bool hot_cache_enabled() const noexcept { return cache_enabled_; }
+
+    // Stage B W2: Attach unified TP=2 NvmeArbiter & active-inference APST keepalive gating.
+    void attach_tp2_nvme_arbiter(ds41::tp2::NvmeArbiter* arbiter) noexcept {
+        tp2_arbiter_ = arbiter;
+    }
+
+    void set_inference_active(bool active) noexcept {
+        apst_keepalive_.set_inference_active(active);
+    }
+
+    // Stage B W2: 12-Layer (`L2..L13`) L14 Engram Lookahead drip into idle gaps of unified NvmeArbiter (`P2`).
+    // Instantly preempted whenever `P0` MoE W13 or `P1` W2/L1 demand is active!
+    size_t drip_tp2_l14_lookahead_gap(uint32_t current_layer, size_t max_pages_per_gap = 8u) {
+        if (!any_active_ || !hot_cache_.using_rowcache_4way() || !layers_[1].active || !layers_[1].reader) {
+            return 0u;
+        }
+        auto lease = layers_[1].reader->acquire_slab_lease();
+        if (!lease || lease.bytes() < ds41::engram::kPageBytes) return 0u;
+        return l14_lookahead_.drip_on_layer_gap(
+            current_layer,
+            tp2_arbiter_,
+            hot_cache_.rowcache_4way(),
+            [&](uint64_t page_off, uint8_t* dst_4k) -> bool {
+                void* slab_dst = lease.slice(0u, ds41::engram::kPageBytes);
+                if (!slab_dst) return false;
+                ds41::engram::ReadRequest rr{page_off, slab_dst, static_cast<uint32_t>(ds41::engram::kPageBytes)};
+                if (!layers_[1].reader->read_batch(&rr, 1u, ds41::engram::ReadMode::Auto)) {
+                    return false;
+                }
+                apst_keepalive_.note_io_activity();
+                std::memcpy(dst_4k, slab_dst, ds41::engram::kPageBytes);
+                return true;
+            },
+            max_pages_per_gap);
+    }
+
+    ds41::engram::L14EngramLookaheadScheduler& l14_lookahead() noexcept { return l14_lookahead_; }
     // True iff BOTH Engram layers (L1 & L14) are attached AND exact teacher hashing is active
     // (rejects DS41_ALLOW_NO_ENGRAM=1 and non-teacher-exact legacy fallback hashing).
     bool is_exact_ready() const noexcept {
@@ -4241,6 +4293,8 @@ private:
     ds41::engram_stall::Recorder stall_;
     static_assert(ds41::engram_stall::kMaxSlotIds == ds41::kMaxSlots);
     ds41::engram::EngramHotCache hot_cache_;
+    ds41::engram::L14EngramLookaheadScheduler l14_lookahead_;
+    ds41::tp2::NvmeArbiter* tp2_arbiter_ = nullptr;
     HostWorkerPool engram_pool_l1_{8};
     HostWorkerPool engram_pool_l14_{8};
 

@@ -548,6 +548,10 @@ public:
             return false;
         }
         for (uint32_t i = 0u; i < count; ++i) {
+            if (sqes[i].len > kMaxSqeBytes) {
+                out_fault = NvmeFaultCode::BadAlign;
+                return false;
+            }
             const uint32_t idx = tail & sq_mask_;
             struct io_uring_sqe& sqe = sqes_[idx];
             std::memset(&sqe, 0, sizeof(sqe));
@@ -564,23 +568,18 @@ public:
         }
         __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
 
-        uint32_t to_submit = count;
-        while (to_submit > 0u) {
-            const int rc = sys_io_uring_enter_basic(ring_fd_, to_submit, 0u, 0u);
-            if (rc < 0) {
-                if (errno == EINTR || errno == EAGAIN) continue;
-                out_fault = NvmeFaultCode::IoError;
-                return false;
-            }
-            const uint32_t s = static_cast<uint32_t>(rc);
-            if (s == 0u) {
-                out_fault = NvmeFaultCode::IoError;
-                return false;
-            }
-            inflight_sqes_ += s;
-            to_submit = (s >= to_submit) ? 0u : (to_submit - s);
-        }
-        return true;
+        // 30 s bounded flushSq() backoff on EAGAIN/EBUSY (Credits: MiaAI-Lab 0048/0113, TensorFold).
+        uint32_t submitted = 0u;
+        const bool ok = flush_sq_bounded(
+            count, kFlushSqTimeoutMs,
+            [&](uint32_t rem, int& err_out) noexcept -> int {
+                const int rc = sys_io_uring_enter_basic(ring_fd_, rem, 0u, 0u);
+                if (rc < 0) err_out = errno;
+                return rc;
+            },
+            submitted, out_fault);
+        inflight_sqes_ += submitted;
+        return ok;
     }
 
     bool wait_cqes(
@@ -598,19 +597,25 @@ public:
         if (want_count == 0u) return true;
         out_cqes.reserve(want_count);
 
+        // 512-entry reapReady split (Credits: MiaAI-Lab 0048, Ash Hart / TensorFold `espa_expert_stream`):
+        // advances cq_head_ in <= 512-entry slices so kernel CQ head never stalls during deep bursts.
         auto reap_ready = [&]() {
-            uint32_t head = *cq_head_;
-            const uint32_t ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
-            uint32_t reaped = 0u;
-            while (head != ctail && out_cqes.size() < want_count) {
-                const struct io_uring_cqe& cqe = cqes_[head & cq_mask_];
-                out_cqes.push_back({cqe.user_data, cqe.res});
-                ++head;
-                ++reaped;
-            }
-            if (reaped > 0u) {
-                __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
-                inflight_sqes_ = (inflight_sqes_ > reaped) ? (inflight_sqes_ - reaped) : 0u;
+            while (out_cqes.size() < want_count) {
+                uint32_t head = *cq_head_;
+                const uint32_t ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+                if (head == ctail) break;
+                uint32_t reaped = 0u;
+                while (head != ctail && out_cqes.size() < want_count && reaped < kReapReadyMaxBatch) {
+                    const struct io_uring_cqe& cqe = cqes_[head & cq_mask_];
+                    out_cqes.push_back({cqe.user_data, cqe.res});
+                    ++head;
+                    ++reaped;
+                }
+                if (reaped > 0u) {
+                    __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+                    inflight_sqes_ = (inflight_sqes_ > reaped) ? (inflight_sqes_ - reaped) : 0u;
+                }
+                if (reaped < kReapReadyMaxBatch) break;
             }
         };
 
@@ -674,18 +679,24 @@ public:
             return false;
         }
         if (max_count == 0u) return true;
-        uint32_t head = *cq_head_;
-        const uint32_t ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
-        uint32_t reaped = 0u;
-        while (head != ctail && reaped < max_count) {
-            const struct io_uring_cqe& cqe = cqes_[head & cq_mask_];
-            out_cqes.push_back({cqe.user_data, cqe.res});
-            ++head;
-            ++reaped;
-        }
-        if (reaped > 0u) {
-            __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
-            inflight_sqes_ = (inflight_sqes_ > reaped) ? (inflight_sqes_ - reaped) : 0u;
+        uint32_t total_reaped = 0u;
+        while (total_reaped < max_count) {
+            uint32_t head = *cq_head_;
+            const uint32_t ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+            if (head == ctail) break;
+            uint32_t reaped = 0u;
+            while (head != ctail && total_reaped < max_count && reaped < kReapReadyMaxBatch) {
+                const struct io_uring_cqe& cqe = cqes_[head & cq_mask_];
+                out_cqes.push_back({cqe.user_data, cqe.res});
+                ++head;
+                ++reaped;
+                ++total_reaped;
+            }
+            if (reaped > 0u) {
+                __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+                inflight_sqes_ = (inflight_sqes_ > reaped) ? (inflight_sqes_ - reaped) : 0u;
+            }
+            if (reaped < kReapReadyMaxBatch) break;
         }
         return true;
     }
@@ -789,7 +800,11 @@ void Tp2NvmeUringEngine::start_keepalive_locked() {
 }
 
 void Tp2NvmeUringEngine::stop_keepalive() noexcept {
-    keepalive_stop_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(keepalive_mu_);
+        keepalive_stop_.store(true, std::memory_order_release);
+    }
+    keepalive_cv_.notify_all();
     if (keepalive_thread_.joinable()) {
         keepalive_thread_.join();
     }
@@ -798,10 +813,27 @@ void Tp2NvmeUringEngine::stop_keepalive() noexcept {
 
 void Tp2NvmeUringEngine::keepalive_loop() {
     const uint64_t interval_ns = static_cast<uint64_t>(cfg_.apst_keepalive_ms) * 1000000ULL;
+    const bool active_only     = cfg_.apst_active_inference_only;
     uint64_t rotate_page = 0ULL;
+
     while (!keepalive_stop_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        if (keepalive_stop_.load(std::memory_order_acquire)) break;
+        {
+            std::unique_lock<std::mutex> lk(keepalive_mu_);
+            if (active_only && inference_active_refs_ == 0u) {
+                // Active-inference-only APST keepalive (MiaAI-Lab 0057): sleep cleanly on condvar
+                // when engine is idle -> zero unnecessary SSD wear/heat!
+                keepalive_cv_.wait(lk, [this]() {
+                    return keepalive_stop_.load(std::memory_order_acquire) || inference_active_refs_ > 0u;
+                });
+                if (keepalive_stop_.load(std::memory_order_acquire)) break;
+                // Fall through immediately to check elapsed time since last real I/O!
+            } else {
+                keepalive_cv_.wait_for(lk, std::chrono::milliseconds(1), [this]() {
+                    return keepalive_stop_.load(std::memory_order_acquire);
+                });
+                if (keepalive_stop_.load(std::memory_order_acquire)) break;
+            }
+        }
 
         const uint64_t now  = steady_now_ns();
         const uint64_t last = last_io_ns_.load(std::memory_order_acquire);

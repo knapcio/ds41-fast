@@ -220,15 +220,60 @@ inline void nvme_kv_note_leftover(const ds41_engine_t* engine) {
     }
 }
 
-// TP=2 NVMe Co-Tenancy Gate: pause background NVMe KV L2 spill writes during active TP=2 decode
-// so they never contend with Samsung Gen4x4 MDTS queues during cold routed-expert reads,
-// resuming cleanly during idle and prefill gaps. Strictly no-op on world_size != 2.
+// TP=2 NVMe Co-Tenancy Gate & Write Pacer (`write_qd = 2`, atomic `expert_demand_active`):
+// Credit: Christopher Owen (`_kv_uring.c`).
+// Pauses background NVMe KV L2 spill writes during active TP=2 decode or live cold expert demand
+// and bounds concurrent KV-L2 writes strictly to `kTp2NvmeKvWriteQd = 2`, resuming cleanly during
+// idle and prefill gaps. Strictly no-op on world_size != 2.
+inline constexpr uint32_t kTp2NvmeKvWriteQd = 2u;
+
+struct Tp2NvmeKvPacer {
+    std::atomic<uint32_t> expert_demand_active{0u};
+    std::atomic<uint32_t> active_write_qd{0u};
+
+    void enter_expert_demand() noexcept {
+        expert_demand_active.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_expert_demand() noexcept {
+        uint32_t cur = expert_demand_active.load(std::memory_order_acquire);
+        while (cur > 0u && !expert_demand_active.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+    bool is_expert_demand_active() const noexcept {
+        return expert_demand_active.load(std::memory_order_acquire) != 0u;
+    }
+
+    bool try_acquire_write_slot() noexcept {
+        if (is_expert_demand_active()) return false;
+        uint32_t cur = active_write_qd.load(std::memory_order_acquire);
+        while (true) {
+            if (is_expert_demand_active() || cur >= kTp2NvmeKvWriteQd) return false;
+            if (active_write_qd.compare_exchange_weak(cur, cur + 1u, std::memory_order_acq_rel)) {
+                if (is_expert_demand_active()) {
+                    release_write_slot();
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+
+    void release_write_slot() noexcept {
+        uint32_t cur = active_write_qd.load(std::memory_order_acquire);
+        while (cur > 0u && !active_write_qd.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+};
+
+inline Tp2NvmeKvPacer& tp2_nvme_kv_pacer() noexcept {
+    static Tp2NvmeKvPacer pacer;
+    return pacer;
+}
+
 inline bool nvme_kv_should_pause_for_tp2_decode_locked(
     const ds41_engine_t* engine,
     bool in_decode_step = false
 ) noexcept {
     if (!tp2_offload_active_locked(engine)) return false;
-    if (in_decode_step || engine->tp2_decode_active) return true;
+    if (in_decode_step || engine->tp2_decode_active || tp2_nvme_kv_pacer().is_expert_demand_active()) return true;
     if (engine->cfg.rank == 0u) {
         for (const auto& kv : engine->reqs) {
             if (kv.second.prefill_done > 0 && kv.second.prefill_done >= static_cast<int32_t>(kv.second.prompt.size())) {
@@ -252,8 +297,8 @@ inline void nvme_kv_sync_tp2_decode_pause_locked(
     }
 }
 
-// RAII scope guard toggling TP=2 decode-active state on BOTH the runtime (NVMe arbiter / proxy)
-// and the background NVMe KV L2 writer across a decode forward step.
+// RAII scope guard toggling TP=2 decode-active + atomic `expert_demand_active` state on BOTH
+// the runtime (NVMe arbiter / proxy) and the background NVMe KV L2 writer across a decode step.
 struct Tp2DecodeActiveScopeGuard {
     ds41_engine_t* eng = nullptr;
     bool active = false;
@@ -262,6 +307,7 @@ struct Tp2DecodeActiveScopeGuard {
         if (!is_decode || !tp2_offload_active_locked(eng)) return;
         active = true;
         eng->tp2_decode_active = true;
+        tp2_nvme_kv_pacer().enter_expert_demand();
         eng->tp4_runtime.tp2_set_decode_active(true);
         nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/true);
     }
@@ -269,6 +315,7 @@ struct Tp2DecodeActiveScopeGuard {
     ~Tp2DecodeActiveScopeGuard() noexcept {
         if (!active || !eng) return;
         eng->tp2_decode_active = false;
+        tp2_nvme_kv_pacer().exit_expert_demand();
         eng->tp4_runtime.tp2_set_decode_active(false);
         nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/false);
     }
@@ -354,8 +401,23 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     const auto* rt = &engine->tp4_runtime;
     const int32_t spill_slot = c.slot;
     auto gpu_sync_lost = t->gpu_sync_lost;
-    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost](uint64_t off, size_t n, uint8_t* dst) -> bool {
+    const bool is_tp2 = tp2_offload_active_locked(engine);
+    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> bool {
         if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
+        // Stage B W2: Enforce write_qd <= 2 and atomic expert_demand_active yield on TP=2!
+        struct WriteQdGuard {
+            bool active = false;
+            ~WriteQdGuard() noexcept { if (active) tp2_nvme_kv_pacer().release_write_slot(); }
+        } qd_guard{};
+        if (is_tp2) {
+            uint32_t wait_iters = 0u;
+            while (!tp2_nvme_kv_pacer().try_acquire_write_slot()) {
+                if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
+                if (++wait_iters > 200u) return false; // Yield cleanly; will retry during next idle window
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+            }
+            qd_guard.active = true;
+        }
         bool device = false;
         if (off == 0 && cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(ev_owner.get()), 0) != cudaSuccess) return false;
         const bool ok = segs->for_range(off, n, [&](uint8_t* p, size_t at, size_t bytes, bool dev) {
