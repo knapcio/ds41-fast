@@ -188,7 +188,8 @@ struct Buf {
     Buf(Buf&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; }
     Buf(const Buf&) = delete;
     ~Buf() { if (p) (void)cudaFree(p); }
-    void fill(int byte) { GPU(cudaMemset(p, byte, n * sizeof(T))); }
+    // cudaMemset on device memory returns before it is done, and the streams of the ranks do not wait for stream 0.
+    void fill(int byte) { GPU(cudaMemset(p, byte, n * sizeof(T))); GPU(cudaStreamSynchronize(0)); }
     void put(const std::vector<T>& v, size_t at = 0) {
         CHECK(at + v.size() <= n, "test bug: buffer too small");
         GPU(cudaMemcpy(p + at, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
