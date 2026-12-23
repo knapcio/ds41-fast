@@ -362,6 +362,12 @@ struct ds41_engine_t {
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;
+    // DS41_VISION_ASYNC (include/ds41_vision_job.hpp). Every rank knows the switch; only rank 0 has jobs.
+    bool                            vision_async_enabled = false;
+    int                             vision_async_quantum_ms = ds41::vision_job::kQuantumDefaultMs;
+    ds41::vision_job::JobTable      vision_jobs;
+    ds41::vision_job::CostModel     vision_job_cost;
+    ds41::vision_job::Turn          vision_turn;
     DeviceVisionSlab                worker_vis_slab;
     DeviceVisionRxCompletion        worker_vis_rx_comp;
     std::vector<uint32_t>           worker_vis_positions;

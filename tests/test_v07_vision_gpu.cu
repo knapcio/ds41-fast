@@ -466,6 +466,38 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 assert(from_bf16_vec(download_bf16(d_span, span_elems)) == f_tp1);
                 assert(enc.reserved_workspace_bytes() == reserved);
             }
+            // DS41_VISION_ASYNC: the same bytes in resumable units, with a sync after each, in the reserved memory.
+            for (const uint32_t rows : {64u, 1024u}) {
+                namespace vj = ds41::vision_job;
+                const size_t reserved = enc.reserved_workspace_bytes();
+                const vj::UnitPlan plan{grid.n_vit_h, grid.n_vit_w, rows};
+                std::vector<uint16_t> span(span_elems, 0xFFFFu);
+                __nv_bfloat16* d_other = alloc_bf16(span_elems);
+                assert(enc.begin_units(11u, plan, &err) && enc.open_job() == 11u);
+                assert(!enc.begin_units(12u, plan, &err));
+                for (uint32_t i = 0u; i < plan.count(); ++i) {
+                    const vj::Ticket next{11u, i, grid.n_vit_h, grid.n_vit_w, rows};
+                    vj::Ticket gap = next, other = next;
+                    ++gap.seq;
+                    ++other.job;
+                    assert(!enc.run_unit(gap, h_patches_bf16.data(), nullptr, VisionConfig1214{}, &err));
+                    assert(!enc.run_unit(other, h_patches_bf16.data(), nullptr, VisionConfig1214{}, &err));
+                    assert(!enc.finish_units(11u, span.data(), nullptr, &err)); // not complete yet
+                    assert(enc.run_unit(next, h_patches_bf16.data(), nullptr, VisionConfig1214{}, &err));
+                    assert(cudaDeviceSynchronize() == cudaSuccess);
+                    assert(!enc.run_unit(next, h_patches_bf16.data(), nullptr, VisionConfig1214{}, &err)); // repeat
+                    if (i == plan.count() / 2u) { // another encode must not touch the paused one
+                        assert(!enc.encode_span_from_host_patches(
+                            h_patches_f32.data(), grid, d_other, nullptr, VisionConfig1214{}, &err));
+                    }
+                }
+                assert(enc.finish_units(11u, span.data(), nullptr, &err));
+                assert(cudaDeviceSynchronize() == cudaSuccess);
+                enc.drop_units();
+                assert(enc.open_job() == 0u && enc.reserved_workspace_bytes() == reserved);
+                for (size_t i = 0u; i < span_elems; ++i) assert(cpu_ref::bf16_to_f32(span[i]) == f_tp1[i]);
+                cudaFree(d_other);
+            }
             // Noise floor: what TP1 itself does when one input value per patch moves by one BF16 ULP. TP4 sums
             // in another order, so 32 BF16 layers amplify its rounding differences in the same way.
             auto h_patches_ulp = h_patches_f32;
@@ -596,6 +628,18 @@ static void test_tp4_sharded_attention_and_mlp_gpu() {
         kernels::launch_swiglu_bf16(d_gu, d_sw, L, MI, nullptr);
         const auto q1 = download_bf16(d_q, LHN), k1 = download_bf16(d_k, LHN), v1 = download_bf16(d_v, LHN);
         const auto attn1 = download_bf16(d_attn, LHN), sw1 = download_bf16(d_sw, size_t(L) * MI);
+
+        // Query ranges (DS41_VISION_ASYNC): the same bytes in any order, and no other row is written.
+        __nv_bfloat16* d_part = alloc_bf16(LHN);
+        const auto fresh = download_bf16(d_part, LHN);
+        const uint32_t cuts[][2] = {{16u, L}, {4u, 16u}, {0u, 4u}};
+        for (const auto& c : cuts) {
+            kernels::launch_flash_attn_noncausal_d64(d_q, d_k, d_v, d_part, L, c[0], c[1], nullptr);
+            const auto got = download_bf16(d_part, LHN);
+            assert(std::memcmp(got.data() + size_t(c[0]) * H, attn1.data() + size_t(c[0]) * H, (LHN - size_t(c[0]) * H) * 2u) == 0);
+            assert(std::memcmp(got.data(), fresh.data(), size_t(c[0]) * H * 2u) == 0);
+        }
+        cudaFree(d_part);
 
         for (uint32_t r = 0u; r < 4u; ++r) {
             const size_t n = size_t(L) * LQ;

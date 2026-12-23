@@ -39,7 +39,7 @@ $(BUILD)/host/%.o: %.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -fPIC -pthread -c $< -o $@
 
-$(BUILD)/libds41_mock.$(SHLIB_EXT): src/mock_engine.cpp $(BUILD)/host/src/ds41_glp.o include/ds41_fast.h include/ds41_config.h include/ds41_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp | $(BUILD)
+$(BUILD)/libds41_mock.$(SHLIB_EXT): src/mock_engine.cpp $(BUILD)/host/src/ds41_glp.o include/ds41_fast.h include/ds41_config.h include/ds41_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_vision_job.hpp include/ds41_vision_tp.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(SHLIB_FLG) src/mock_engine.cpp $(BUILD)/host/src/ds41_glp.o -o $@
 
 $(BUILD)/test_core: tests/test_core.cpp $(BUILD)/host/src/cpu_ref_layer.o include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(BUILD)
@@ -70,7 +70,7 @@ $(BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41
 $(BUILD)/test_spec_oracle_host: tests/test_spec_oracle_host.cpp include/ds41_config.h include/ds41_spec.hpp include/ds41_spec_oracle.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_spec_oracle_host.cpp -o $@
 
-$(BUILD)/test_json_grammar_spec_host: tests/test_json_grammar_spec_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o include/ds41_fast.h include/ds41_config.h include/ds41_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp | $(BUILD)
+$(BUILD)/test_json_grammar_spec_host: tests/test_json_grammar_spec_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o include/ds41_fast.h include/ds41_config.h include/ds41_glp.hpp include/ds41_grammar_mask.hpp include/ds41_numeric_guard.hpp include/ds41_sampler.hpp include/ds41_spec_oracle.hpp include/ds41_kv_state.hpp include/ds41_kv_layout.hpp include/ds41_c1_decode.hpp include/ds41_moe_tetris.hpp include/ds41_predraft_compact.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_vision_inject.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_vision_job.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_json_grammar_spec_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -o $@
 
 test-host: $(BUILD)/test_json_grammar_spec_host
@@ -121,7 +121,7 @@ test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_m
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_p41h_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host $(BUILD)/test_p24a_w2_prefill_host $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_rank2_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_p16h_ced_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_engram_sp_dedup_host $(BUILD)/test_vision_tp_host $(BUILD)/test_l2pf_windows_host $(BUILD)/test_engram_queue_lookahead_host
+test-tp3: $(BUILD)/test_p41h_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host $(BUILD)/test_p24a_w2_prefill_host $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_rank2_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_p16h_ced_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_engram_sp_dedup_host $(BUILD)/test_vision_tp_host $(BUILD)/test_vision_async_host $(BUILD)/test_l2pf_windows_host $(BUILD)/test_engram_queue_lookahead_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_ring_wire_trace_host
@@ -141,6 +141,7 @@ test-tp3: $(BUILD)/test_p41h_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host
 	./$(BUILD)/test_p16h_ced_host
 	./$(BUILD)/test_engram_sp_dedup_host
 	./$(BUILD)/test_vision_tp_host
+	./$(BUILD)/test_vision_async_host
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_engram_queue_lookahead_host
 
@@ -694,11 +695,14 @@ test-host: $(BUILD)/test_numeric_guard_host
 $(BUILD)/test_p42b_f4_ytree_host: tests/test_p42b_f4_ytree_host.cpp $(P41C_HEADERS) include/ds41_fork_wire.hpp include/ds41_c1_decode.hpp include/ds41_ctrl_fastpath.hpp include/ds41_decode_attn_swa.hpp include/ds41_c1_dinkelbach.hpp include/ds41_top16_bayes_weights.hpp include/ds41_ytree_cont.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h include/ds41_vision_job.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_v07_vision_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
 
-$(BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h include/ds41_vision_job.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_vision_tp_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
+
+$(BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_job.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_vision_async_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -lpthread -o $@
 
 $(BUILD)/test_vision_roce_bcast_host: tests/test_vision_roce_bcast_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_vision_roce_bcast.hpp include/ds41_ctrl_fastpath.hpp include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp include/ds41_vision_inject.hpp include/ds41_gb10_affinity.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_vision_roce_bcast_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
@@ -713,7 +717,7 @@ $(BUILD)/test_wfet_gumbel_host: tests/test_wfet_gumbel_host.cpp include/ds41_arm
 
 test-host: $(BUILD)/test_wfet_gumbel_host
 
-$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp | $(BUILD)
+$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_job.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_shipped_defaults_host.cpp -o $@
 
 test-host: $(BUILD)/test_shipped_defaults_host $(BUILD)/test_flashoverlap_w2_decoupled_host
@@ -765,6 +769,7 @@ test-host: $(BUILD)/test_conc_unify_host
 test-host: $(BUILD)/test_sparknet_config_host $(BUILD)/test_dspark_m3_pdl_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_multislot_sync_a1_a3_host
 test-host: $(BUILD)/test_v07_vision_host
 test-host: $(BUILD)/test_vision_tp_host
+test-host: $(BUILD)/test_vision_async_host
 test-host: $(BUILD)/test_vision_roce_bcast_host
 test-host: $(BUILD)/test_sync_a4_a6_a7_a8_host
 test-host: $(BUILD)/test_p42b_f4_ytree_host
@@ -956,6 +961,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_p42b_f4_ytree_host
 	./$(BUILD)/test_v07_vision_host
 	./$(BUILD)/test_vision_tp_host
+	./$(BUILD)/test_vision_async_host
 	./$(BUILD)/test_vision_roce_bcast_host
 	./$(BUILD)/test_sync_a4_a6_a7_a8_host
 	./$(BUILD)/test_default_flags_parity_host
@@ -1006,11 +1012,14 @@ $(ASAN_BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_
 $(ASAN_BUILD)/test_glp_and_embed_host: tests/test_glp_and_embed_host.cpp $(ASAN_BUILD)/host/src/ds41_glp.o include/ds41_glp.hpp include/ds41_sharded_embed.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_glp_and_embed_host.cpp $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 
-$(ASAN_BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h include/ds41_vision_job.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_v07_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
 
-$(ASAN_BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h include/ds41_vision_job.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_vision_tp_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
+
+$(ASAN_BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_job.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_vision_async_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -lpthread -o $@
 
 $(ASAN_BUILD)/test_vision_roce_bcast_host: tests/test_vision_roce_bcast_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_vision_roce_bcast.hpp include/ds41_ctrl_fastpath.hpp include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp include/ds41_vision_inject.hpp include/ds41_gb10_affinity.hpp include/ds41_rdma.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_vision_roce_bcast_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
@@ -1030,7 +1039,7 @@ $(ASAN_BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include
 $(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_config.h $(PARITY_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_default_flags_parity_host.cpp -o $@
 
-$(ASAN_BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_job.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_shipped_defaults_host.cpp -o $@
 
 $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(ASAN_BUILD)
@@ -1200,6 +1209,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_glp_and_embed_host \
 	$(ASAN_BUILD)/test_v07_vision_host \
 	$(ASAN_BUILD)/test_vision_tp_host \
+	$(ASAN_BUILD)/test_vision_async_host \
 	$(ASAN_BUILD)/test_vision_roce_bcast_host \
 	$(ASAN_BUILD)/test_sync_a4_a6_a7_a8_host \
 	$(ASAN_BUILD)/test_spec_oracle_host \

@@ -1944,6 +1944,9 @@ public:
         return has_pending_dspark_prefill_seed() || pending_batch_win_commit_;
     }
     unsigned early_work_effective_mask() const noexcept { return early_mask_; }
+    // Ends what a decode step may leave running for the next one (L2 prefetch, staged draft seed) and waits for
+    // the main stream. Rank-local: no command, no exchange, and the staged results stay valid.
+    bool join_early_work(std::string* err_out = nullptr);
     uint64_t tp3_rank2_startup_tag() const noexcept {
         return ds41::tp3_rank2::startup_tag(tp3_l14_balance_, tp3_mhc_balance_);
     }

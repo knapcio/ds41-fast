@@ -10,6 +10,7 @@
 
 #include "../include/ds41_vision_dp.hpp"
 #include "../include/ds41_vision_inject.hpp"
+#include "../include/ds41_vision_job.hpp"
 #include "../include/ds41_vision_tp.hpp"
 #include "../include/ds41_vmm_loader.hpp"
 
@@ -365,6 +366,24 @@ public:
         std::string* err_out = nullptr
     );
 
+    // DS41_VISION_ASYNC: the encode of encode_and_assemble_span_bf16 in resumable units, with the same bytes.
+    //   begin_units; run_unit for every unit of the plan, in order; finish_units; drop_units
+    // begin_units allocates only if reserve_max_workspace() did not. The other calls only queue work, and the host
+    // buffers have to live until the caller has synced the stream. Between two units the caller may sync and do
+    // anything else on the GPU: the state stays in the workspace, and every other encode fails until drop_units().
+    // run_unit refuses a ticket that is not exactly the next unit of the open job.
+    bool begin_units(uint64_t job, const ds41::vision_job::UnitPlan& plan, std::string* err_out = nullptr);
+    bool run_unit(
+        const ds41::vision_job::Ticket& ticket,
+        const uint16_t* h_patches_bf16, // read by the first unit
+        cudaStream_t stream = nullptr,
+        const VisionConfig1214& cfg = VisionConfig1214{},
+        std::string* err_out = nullptr
+    );
+    bool finish_units(uint64_t job, uint16_t* h_span_out, cudaStream_t stream = nullptr, std::string* err_out = nullptr);
+    void drop_units() noexcept;
+    uint64_t open_job() const noexcept; // 0 = none
+
 private:
     struct Impl;
     bool ensure_impl(std::string* err_out);
@@ -377,6 +396,12 @@ private:
     bool encode_and_assemble_span_any(
         const float* d_patches_f32, const __nv_bfloat16* d_patches_bf16, VisionGrid1214 grid,
         __nv_bfloat16* d_span_out_bf16, cudaStream_t stream, const VisionConfig1214& cfg, std::string* err_out);
+
+    bool encode_unit(
+        const ds41::vision_job::Unit& unit, const float* d_patches_f32, const __nv_bfloat16* d_patches_bf16,
+        VisionGrid1214 grid, __nv_bfloat16* d_aligner_out_bf16, cudaStream_t stream, const VisionConfig1214& cfg,
+        std::string* err_out);
+    __nv_bfloat16* unit_rows() const noexcept;
 
     Impl*             impl_           = nullptr;
     VisionWeights1214 weights_{};
@@ -414,9 +439,15 @@ void launch_qkv_bias_split_rope_parts_sharded(
     const float* cos_tbl, const float* sin_tbl,
     __nv_bfloat16* q_h, __nv_bfloat16* k_h, __nv_bfloat16* v_h,
     uint32_t L, uint32_t local_heads, cudaStream_t stream);
+// Writes the output rows [q_begin, q_end) only. Every row attends to all L keys, so the cuts do not change bits.
 void launch_flash_attn_noncausal_d64(
     const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
-    __nv_bfloat16* out_row_major, uint32_t L, cudaStream_t stream);
+    __nv_bfloat16* out_row_major, uint32_t L, uint32_t q_begin, uint32_t q_end, cudaStream_t stream);
+inline void launch_flash_attn_noncausal_d64(
+    const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
+    __nv_bfloat16* out_row_major, uint32_t L, cudaStream_t stream) {
+    launch_flash_attn_noncausal_d64(q_h, k_h, v_h, out_row_major, L, 0u, L, stream);
+}
 void launch_flash_attn_noncausal_d64_sharded(
     const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
     __nv_bfloat16* out_row_major, uint32_t L, uint32_t local_heads, cudaStream_t stream);

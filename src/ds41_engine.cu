@@ -68,6 +68,7 @@
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_vision_tp.hpp"
 #include "ds41_vision_dp.hpp"
+#include "ds41_vision_job.hpp"
 #include "ds41_sync_opt.hpp"
 #include "../vision/ds41_vision.hpp"
 #include "../vision/ds41_vision_cpu_ref.hpp"
@@ -158,6 +159,7 @@ namespace {
 namespace {
 #include "engine/10_step_common.cuh"
 #include "engine/10b_nvme_kv.cuh"
+#include "engine/10c_vision_async.cuh"
 #include "engine/11_worker_step.cuh"
 #include "engine/12_step_tp4.cuh"
 #include "engine/13_step_bringup.cuh"
