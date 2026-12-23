@@ -40,6 +40,7 @@
 #include "ds41_early_work.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_p32k_double_buf.hpp"
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_gpu_direct_ring.hpp"
@@ -262,6 +263,8 @@ std::vector<Row> table() {
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},
         {"DS41_W2_DECOUPLED_TX", "2", kOn, [] { return n(ds41::prefill_p24a::env_w2_decoupled_tx_mode()); }},
+        {"DS41_W2_DECOUPLED_TX_UNIFIED", "0", kOptIn, [] { return b(ds41::prefill_p24a::env_w2_decoupled_tx_unified()); }},
+        {"DS41_ENGRAM_P32K_DOUBLE_BUF", "0", kOptIn, [] { return b(ds41::engram_p32k_dbuf::env_enabled()); }},
         {"DS41_RING4_PAIRED_RS", "1", kOn, [] { return b(ds41::comm::ring4_paired_rs_requested(std::getenv(ds41::comm::kRing4PairedRsEnv))); }},
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},

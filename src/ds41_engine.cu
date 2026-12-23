@@ -29,6 +29,7 @@
 #include "ds41_engram_draft_lanes.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_p32k_double_buf.hpp"
 #include "ds41_engram_hash_exact.hpp"
 #include "ds41_engram_prewarm.hpp"
 #include "ds41_engram_uring.hpp"

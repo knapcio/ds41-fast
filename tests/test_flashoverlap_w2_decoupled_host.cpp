@@ -1285,6 +1285,57 @@ void test_live_partial_post_tx_ownership(bool ring4) {
                 ring4 ? "ring4" : "K4", static_cast<unsigned long long>(r1_s0_done));
 }
 
+void test_unified_decoupled_policy_and_schedules() {
+    CHECK(!parse_w2_decoupled_tx_unified(nullptr), "default unified decoupled must be OFF (false)");
+    CHECK(!parse_w2_decoupled_tx_unified(""), "empty unified decoupled must be OFF (false)");
+    CHECK(!parse_w2_decoupled_tx_unified("0"), "0 unified decoupled must be OFF");
+    CHECK(parse_w2_decoupled_tx_unified("1"), "1 unified decoupled must be ON");
+
+    // Startup digest must stay bit-identical when OFF, and differ when ON.
+    const uint64_t seed = 0x123456789ABCDEF0ULL;
+    CHECK(fold_w2_decoupled_tx_unified_startup_digest(seed, false) == seed,
+          "unified decoupled OFF must leave startup digest unchanged");
+    CHECK(fold_w2_decoupled_tx_unified_startup_digest(seed, true) != seed,
+          "unified decoupled ON must fold distinct startup digest");
+
+    // Mode 1 8K (10 bands x 4 MiB) & CED L20..L35 (5 bands x 524 KiB..2.47 MiB) eligibility.
+    constexpr size_t kPwMin = 256u * 1024u;
+    CHECK(can_use_w2_decoupled_tx_unified(true, 2, false, true, 10, 4u << 20, kPwMin, true, 8u),
+          "Mode 1 8K 10-band 4 MiB must be eligible");
+    CHECK(can_use_w2_decoupled_tx_unified(true, 2, false, true, 5, 512u << 10, kPwMin, true, 8u),
+          "CED L35 5-band 512 KiB must be eligible");
+    CHECK(!can_use_w2_decoupled_tx_unified(false, 2, false, true, 10, 4u << 20, kPwMin, true, 8u),
+          "disabled flag must reject");
+    CHECK(!can_use_w2_decoupled_tx_unified(true, 0, false, true, 10, 4u << 20, kPwMin, true, 8u),
+          "decoupled_mode=0 must reject");
+    CHECK(!can_use_w2_decoupled_tx_unified(true, 2, true, true, 10, 4u << 20, kPwMin, true, 8u),
+          "resw2=true must reject");
+    CHECK(!can_use_w2_decoupled_tx_unified(true, 2, false, true, 1, 4u << 20, kPwMin, true, 8u),
+          "num_bands < 2 must reject");
+    CHECK(!can_use_w2_decoupled_tx_unified(true, 2, false, true, 5, kPwMin, kPwMin, true, 8u),
+          "q_bytes <= pairwise_min_bytes must reject");
+    CHECK(!can_use_w2_decoupled_tx_unified(true, 2, false, true, 10, 4u << 20, kPwMin, true, 2u),
+          "ring_slots < 3 must reject");
+    CHECK(!can_use_w2_decoupled_tx_unified(true, 2, false, true, 10, 4u << 20, kPwMin, true, 9u),
+          "ring_slots > kP24aRingSlotLimit (8) must reject");
+
+    // Exhaustive schedule verification for unified Mode 1 (10 bands), CED/4K (5 bands), and edge sizes.
+    const int band_cases[] = {2, 4, 5, 8, 10, 20};
+    const uint32_t slot_cases[] = {3u, 4u, 5u, 8u};
+    const uint64_t seq_cases[] = {0ull, 7ull, std::numeric_limits<uint64_t>::max() - 5ull};
+    for (int nb : band_cases) {
+        for (uint32_t rs : slot_cases) {
+            for (uint64_t s0 : seq_cases) {
+                CHECK(verify_w2_decoupled_tx_unified_schedule(nb, rs, s0, s0, false),
+                      "unified early-RX schedule failed (nb=%d rs=%u)", nb, rs);
+                CHECK(verify_w2_decoupled_tx_unified_schedule(nb, rs, s0, s0, true),
+                      "unified late-RX schedule failed (nb=%d rs=%u)", nb, rs);
+            }
+        }
+    }
+    std::printf("[PASS] test_unified_decoupled_policy_and_schedules (Mode 1 10-band + CED 5-band)\n");
+}
+
 void test_dev_state_layout() {
     static_assert(alignof(GpuRingDevState) == 64u, "GpuRingDevState alignment");
     static_assert(std::is_standard_layout<GpuRingDevState>::value, "GpuRingDevState standard layout");
@@ -1298,6 +1349,7 @@ void test_dev_state_layout() {
 int main() {
     std::printf("=== FlashOverlap Decoupled W2 TX Host Verification ===\n");
     test_env_and_policy_guards();
+    test_unified_decoupled_policy_and_schedules();
     test_dev_state_layout();
 
     // Mode 1 (Early RX fence) + Mode 2 (Late RX fence before signal) on K4 & ring4,
@@ -1313,6 +1365,12 @@ int main() {
     run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/false, 0ull, /*stress_tail=*/true, /*bands_a=*/20, /*bands_b=*/20);
     run_live_4rank_decoupled_w2(/*ring4=*/false, /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true, /*bands_a=*/20, /*bands_b=*/20);
     run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true, /*bands_a=*/20, /*bands_b=*/20);
+
+    // Unified Mode 1 (10 bands = 5+5) & Cyclic-4 CED / SingleBatch 4K (5 bands = 3+2) on K4 & ring4!
+    run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/false, 0ull, /*stress_tail=*/true, /*bands_a=*/5, /*bands_b=*/5);
+    run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true, /*bands_a=*/5, /*bands_b=*/5);
+    run_live_4rank_decoupled_w2(/*ring4=*/false, /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true, /*bands_a=*/3, /*bands_b=*/2);
+    run_live_4rank_decoupled_w2(/*ring4=*/true,  /*late_rx_fence=*/true,  0ull, /*stress_tail=*/true, /*bands_a=*/3, /*bands_b=*/2);
 
     // Real live transport fault injection on K4 & ring4!
     test_live_fault_injection_transport_failure(/*ring4=*/false);
