@@ -1563,15 +1563,13 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
 // ============================================================================
 // 3. Fused SP QKV AllGather MXFP8 KV Pack & Unpack (1856 B/row vs 2352 B/row)
 //    - `-21.1%` QKV AllGather RoCE wire (`-121.9 MB/20L` per rank @ M=16384!)
-//    - Eliminates standalone `rt_sp_pack_qkv_ag_kernel` completely (fused into
-//      `rt_p15k_kv_win_norm_rope_qkv_ag_pack_kernel`)!
+//    - No standalone pack kernel (fused into `rt_p15k_kv_win_norm_rope_qkv_ag_pack_kernel`)!
 //    - Row layout (`1856 B = 116 x uint4`, 16B-aligned per row):
 //        u4[0..79]   (   0..1279): qr_fp8 [1280 B]
 //        u4[80..82]  (1280..1327): qr_sc  [40 B] + 8 B zero pad
 //        u4[83]      (1328..1343): kv_sc  [16 B UE8M0]
 //        u4[84..115] (1344..1855): kv_fp8 [512 B E4M3]
-//    - 100.000% 0-ULP BIT-EXACT to `rt_kv_win_norm_rope_fp8qdq_kernel` +
-//      `rt_sp_pack_qkv_ag_kernel` + `rt_sp_unpack_qkv_ag_kernel`!
+//    - 100.000% 0-ULP BIT-EXACT to `rt_kv_win_norm_rope_fp8qdq_kernel` + the plain 2352 B/row wire!
 // ============================================================================
 static constexpr int kSpQkvAgMxfp8RowBytes = 1856; // 116 x uint4 (-21.1% vs 2352 B!)
 static constexpr int kSpQkvAgMxfp8RowU4    = 116;

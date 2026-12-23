@@ -2,7 +2,7 @@
 
 // ============================================================================
 // include/ds41_decode_moe_opt.cuh — Pass 13C Blackwell GB10 (sm_121a) 0-ULP
-//   Exact Decode MoE (M=1..96) Bandwidth Optimization & Paced L2 Weight Prefetch
+//   Exact Decode MoE (M=1..96) Bandwidth Optimization
 //
 // Target hardware: NVIDIA GB10 (sm_121a), 48 SMs, 24 MiB L2, 96 KiB SMEM/SM,
 //                  ~239-262 GB/s cold DRAM (`ld.global.L2::cache_hint`).
@@ -2040,47 +2040,6 @@ void rt_moe_decode_w2_fast_p13c_kernel(
 }
 
 // ============================================================================
-// 3. Zero-Stall Paced L2 Weight Prefetch Helper (for ~35 us TP4 Ring Waits!)
-//    - Lightweight 4-CTA or 8-CTA (128T/CTA) `prefetch.global.L2` kernel on a
-//      secondary stream warming next dense weights (wq_a+wkv, shared_w1w3,
-//      2-4 MiB) into GB10's 24 MiB L2 while compute stream waits on RoCE ring!
-//    - Issues all 4 MiB of L2 prefetches in 4.7-8.4 us (vs 29.7 us 1-warp
-//      baseline), finishing well before the 35 us ring wait ends so the next
-//      dense GEMV hits 100% L2-hot weights!
-//    - 100% read-only, 0-ULP side-effect-free, CUDA-Graph capture safe.
-// ============================================================================
-static __global__ void rt_prefetch_l2_weights_kernel(
-    const uint8_t* __restrict__ ptr0,
-    size_t nbytes0,
-    const uint8_t* __restrict__ ptr1 = nullptr,
-    size_t nbytes1 = 0u,
-    uint32_t pace_ns = 0u
-) {
-    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    auto prefetch_region = [&](const uint8_t* p, size_t nb) {
-        if (!p || nb == 0u) return;
-        const size_t nlines = (nb + 127u) >> 7;
-        for (size_t line = tid; line < nlines; line += stride) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(p + (line << 7)));
-#else
-            (void)line;
-#endif
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-            if (pace_ns > 0u && line + stride < nlines) {
-                __nanosleep(pace_ns);
-            }
-#else
-            (void)pace_ns;
-#endif
-        }
-    };
-    prefetch_region(ptr0, nbytes0);
-    prefetch_region(ptr1, nbytes1);
-}
-
-// ============================================================================
 // 4. Clean Drop-In Dispatch Helpers for Pass 13 / Pass 15I Integration
 //    - 100% backward compatible with existing callers (pdl_override defaults to
 //      -1 = auto via DS41_DECODE_PDL, default ON for M <= 16, compiled OUT
@@ -2274,17 +2233,6 @@ inline cudaError_t launch_decode_w2_fused_combine_p13c(
     else if (K == 768) return dispatch_k(std::integral_constant<int, 768>{});
     else if (K == 512) return dispatch_k(std::integral_constant<int, 512>{});
     return cudaErrorInvalidValue;
-}
-
-inline void launch_prefetch_l2_weights_p13c(
-    const uint8_t* ptr0, size_t nbytes0,
-    const uint8_t* ptr1, size_t nbytes1,
-    cudaStream_t aux_stream,
-    int num_ctas = 4,
-    uint32_t pace_ns = 0u
-) {
-    if ((!ptr0 || nbytes0 == 0u) && (!ptr1 || nbytes1 == 0u)) return;
-    rt_prefetch_l2_weights_kernel<<<num_ctas, 128, 0, aux_stream>>>(ptr0, nbytes0, ptr1, nbytes1, pace_ns);
 }
 
 } // namespace ds41::decode_moe_opt

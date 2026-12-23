@@ -193,90 +193,8 @@ __device__ __forceinline__ void mhc_split8_sinkhorn_halfwarp16(
 //     - `dedup[B]`      = shared noise token for ALL `B * (blk - 1)` noise slots!
 // ============================================================================
 
-__global__ void dspark_dedup_scatter_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src_dedup, // [B + 1, D]
-    __nv_bfloat16* __restrict__ dst_full,        // [B * blk, D]
-    int B, int blk, int D
-) {
-    const int m = static_cast<int>(blockIdx.y);
-    const int M_d = B * blk;
-    if (m >= M_d) return;
-    const int src_m = detail::dedup_src_row(m, B, blk);
-    const __nv_bfloat16* src = src_dedup + static_cast<size_t>(src_m) * D;
-    __nv_bfloat16* dst       = dst_full  + static_cast<size_t>(m) * D;
-
-    if ((D & 7) == 0 &&
-        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
-        const int d8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-        if (d8 < (D >> 3)) {
-            reinterpret_cast<uint4*>(dst)[d8] = __ldg(reinterpret_cast<const uint4*>(src) + d8);
-        }
-    } else {
-        const int d = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-        if (d < D) dst[d] = __ldg(src + d);
-    }
-}
-
-__global__ void dspark_dedup_scatter_fp8_kernel(
-    const uint8_t* __restrict__ src_fp8,  // [B + 1, D]
-    const uint8_t* __restrict__ src_sc,   // [B + 1, D / 32] (nullable)
-    uint8_t* __restrict__ dst_fp8,        // [B * blk, D]
-    uint8_t* __restrict__ dst_sc,         // [B * blk, D / 32] (nullable)
-    int B, int blk, int D
-) {
-    const int m = static_cast<int>(blockIdx.y);
-    const int M_d = B * blk;
-    if (m >= M_d) return;
-    const int src_m = detail::dedup_src_row(m, B, blk);
-    const int tid = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-
-    const uint8_t* sf = src_fp8 + static_cast<size_t>(src_m) * D;
-    uint8_t* df       = dst_fp8 + static_cast<size_t>(m) * D;
-    if ((D & 15) == 0 &&
-        ((reinterpret_cast<uintptr_t>(sf) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(df) & 15u) == 0u)) {
-        if (tid < (D >> 4)) {
-            reinterpret_cast<uint4*>(df)[tid] = __ldg(reinterpret_cast<const uint4*>(sf) + tid);
-        }
-    } else {
-        if (tid < D) df[tid] = __ldg(sf + tid);
-    }
-
-    if (src_sc != nullptr && dst_sc != nullptr) {
-        const int n_blks = D >> 5;
-        if (tid < n_blks) {
-            dst_sc[static_cast<size_t>(m) * n_blks + tid] =
-                __ldg(src_sc + static_cast<size_t>(src_m) * n_blks + tid);
-        }
-    }
-}
-
-__global__ void dspark_dedup_scatter_f32_kernel(
-    const float* __restrict__ src_dedup, // [B + 1, D]
-    float* __restrict__ dst_full,        // [B * blk, D]
-    int B, int blk, int D
-) {
-    const int m = static_cast<int>(blockIdx.y);
-    const int M_d = B * blk;
-    if (m >= M_d) return;
-    const int src_m = detail::dedup_src_row(m, B, blk);
-    const float* src = src_dedup + static_cast<size_t>(src_m) * D;
-    float* dst       = dst_full  + static_cast<size_t>(m) * D;
-    const int tid = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if ((D & 3) == 0 &&
-        ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
-        if (tid < (D >> 2)) {
-            reinterpret_cast<float4*>(dst)[tid] = __ldg(reinterpret_cast<const float4*>(src) + tid);
-        }
-    } else {
-        if (tid < D) dst[tid] = __ldg(src + tid);
-    }
-}
-
 // Zero-extra-pass fused Dedup Scatter + Tail-64 RoPE for Layer-0 `Q_local [B+1, H_local, D] -> [B*blk, H_local, D]`.
-// 0-ULP bit-exact to `dspark_dedup_scatter_bf16` + `rt_rope_tail64_bf16_kernel`!
+// 0-ULP bit-exact to a plain BF16 row scatter + `rt_rope_tail64_bf16_kernel`!
 __global__ void dspark_dedup_scatter_rope_tail64_bf16_kernel(
     const __nv_bfloat16* __restrict__ q_dedup, // [B + 1, H_local, D] (D = 512)
     const int32_t* __restrict__ positions,     // [B * blk]
@@ -3344,51 +3262,6 @@ __global__ __launch_bounds__(256, 2) void dspark_shortlist_merge4_ptrs_kernel(
 // ============================================================================
 // SECTION 5: Clean Host-Side Launch Wrappers
 // ============================================================================
-
-inline void launch_dspark_dedup_scatter_bf16(
-    const __nv_bfloat16* d_src_dedup, __nv_bfloat16* d_dst_full,
-    int B, int blk, int D, cudaStream_t stream
-) {
-    const int M_d = B * blk;
-    if (M_d <= 0 || D <= 0) return;
-    const bool vec8 = ((D & 7) == 0) &&
-        ((reinterpret_cast<uintptr_t>(d_src_dedup) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(d_dst_full)  & 15u) == 0u);
-    const int n_work = vec8 ? (D >> 3) : D;
-    dspark_dedup_scatter_bf16_kernel<<<dim3((n_work + 255) / 256, M_d), 256, 0, stream>>>(
-        d_src_dedup, d_dst_full, B, blk, D);
-}
-
-inline void launch_dspark_dedup_scatter_fp8(
-    const uint8_t* d_src_fp8, const uint8_t* d_src_sc,
-    uint8_t* d_dst_fp8, uint8_t* d_dst_sc,
-    int B, int blk, int D, cudaStream_t stream
-) {
-    const int M_d = B * blk;
-    if (M_d <= 0 || D <= 0) return;
-    const bool vec16 = ((D & 15) == 0) &&
-        ((reinterpret_cast<uintptr_t>(d_src_fp8) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(d_dst_fp8) & 15u) == 0u);
-    const int n_work = vec16 ? (D >> 4) : D;
-    const int n_sc = (d_src_sc && d_dst_sc) ? (D >> 5) : 0;
-    const int grid_x = ((n_work > n_sc ? n_work : n_sc) + 255) / 256;
-    dspark_dedup_scatter_fp8_kernel<<<dim3(grid_x, M_d), 256, 0, stream>>>(
-        d_src_fp8, d_src_sc, d_dst_fp8, d_dst_sc, B, blk, D);
-}
-
-inline void launch_dspark_dedup_scatter_f32(
-    const float* d_src_dedup, float* d_dst_full,
-    int B, int blk, int D, cudaStream_t stream
-) {
-    const int M_d = B * blk;
-    if (M_d <= 0 || D <= 0) return;
-    const bool vec4 = ((D & 3) == 0) &&
-        ((reinterpret_cast<uintptr_t>(d_src_dedup) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(d_dst_full)  & 15u) == 0u);
-    const int n_work = vec4 ? (D >> 2) : D;
-    dspark_dedup_scatter_f32_kernel<<<dim3((n_work + 255) / 256, M_d), 256, 0, stream>>>(
-        d_src_dedup, d_dst_full, B, blk, D);
-}
 
 inline void launch_dspark_dedup_scatter_rope_tail64_bf16(
     const __nv_bfloat16* d_q_dedup, const int32_t* d_positions, const float* d_freqs32,

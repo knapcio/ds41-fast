@@ -336,34 +336,6 @@ __global__ void rt_rmsnorm_scale_and_quant_fp8_kernel(
 
 #include "ds41_tap_quant.cuh"
 
-[[maybe_unused]] __global__ void rt_act_quant_dequant_fp8_inplace_kernel(
-    __nv_bfloat16* __restrict__ x, // [M, K]
-    int M, int K
-) {
-    const int k_blocks = K >> 5;
-    const int blk_global = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5)
-                         + (static_cast<int>(threadIdx.x) >> 5);
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    if (blk_global >= M * k_blocks) return;
-
-    const int m = blk_global / k_blocks;
-    const int kb = blk_global - m * k_blocks;
-    const size_t idx = static_cast<size_t>(m) * K + kb * 32 + lane;
-    const __nv_bfloat16 xb = x[idx];
-    const float v = __bfloat162float(xb);
-    const float amax = ds41::prim::warp_amax_f32_full(v);
-    const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
-#if DS41_HAS_PTX92_DEQUANT
-    const uint8_t q = ds41::prim::bf16_scale_to_fp8_e4m3_clamped(xb, ds41::prim::ue8m0_to_inv_bf16x2_u32(s));
-    x[idx] = ds41::prim::fp8_e4m3_ue8m0_to_bf16(q, s);
-#else
-    const float sc = dev_ue8m0_to_float(s);
-    const float inv_s = dev_ue8m0_to_inv_float(s);
-    const uint8_t q = dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
-    x[idx] = __float2bfloat16(dev_fp8_e4m3_to_float(q) * sc);
-#endif
-}
-
 // Block-32 UE8M0 FP4 quant-dequant in-place (for index_q and index_k)
 __global__ void rt_fp4_quant_dequant_ue8m0_inplace_kernel(
     __nv_bfloat16* __restrict__ x, // [N_vecs, D] (D multiple of 32)

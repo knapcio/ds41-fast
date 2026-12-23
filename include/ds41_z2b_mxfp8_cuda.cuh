@@ -2075,76 +2075,8 @@ void z2b_rides_idx_wqb_plus_iw_kernel(
 }
 
 // ============================================================================
-// GPU Round-Trip Decoder & Zero-Scratch On-The-Fly Verifier (4 warps/CTA)
+// Zero-Scratch On-The-Fly Round-Trip Verifier (4 warps/CTA)
 // ============================================================================
-
-template <bool WEFT>
-__global__ __launch_bounds__(128)
-void z2b_decode_to_raw_gpu_kernel(
-    Z2bView W, uint8_t* __restrict__ w_fp8_out, uint8_t* __restrict__ w_scale_out
-) {
-    __shared__ uint32_t sm_ring[kGroupsPerRowTile][kRingWords];
-    const uint32_t warp = threadIdx.x >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t g    = lane >> 2u;
-    const uint32_t t    = lane & 3u;
-    const uint32_t r8   = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t P    = W.K >> 6u;
-    const uint32_t KB   = W.K >> 5u;
-    const uint64_t pol  = ptx::evict_first_pol();
-
-    uint32_t p0 = 0u, p1 = 0u;
-    group_panels(P, warp, p0, p1);
-    if (p0 < p1) {
-        const uint32_t grp   = r8 * kGroupsPerRowTile + warp;
-        const uint32_t* rpan = W.panels + static_cast<size_t>(r8) * P * kPanelWords;
-        dev::RingEscReader es;
-        es.begin(sm_ring[warp], W.esc, __ldg(W.boff + grp), __ldg(W.boff + grp + 1u), lane, pol);
-        uint32_t cur = 0u;
-        uint8_t* row = w_fp8_out + static_cast<size_t>(r8 * 8u + g) * W.K;
-        for (uint32_t p = p0; p < p1; p += 2u) {
-            dev::PanelPairRegs pr;
-            pr.template load<WEFT>(rpan, p, p1, P, lane, pol);
-            const bool v1 = (p + 1u < p1);
-            Words4 w0, w1;
-            pr.decode(es, cur, v1, W.t0, lane, pol, w0, w1);
-            *reinterpret_cast<uint32_t*>(row + p * 64u +  0u + 4u * t) = w0.x;
-            *reinterpret_cast<uint32_t*>(row + p * 64u + 16u + 4u * t) = w0.y;
-            *reinterpret_cast<uint32_t*>(row + p * 64u + 32u + 4u * t) = w0.z;
-            *reinterpret_cast<uint32_t*>(row + p * 64u + 48u + 4u * t) = w0.w;
-            if (v1) {
-                const uint32_t q = p + 1u;
-                *reinterpret_cast<uint32_t*>(row + q * 64u +  0u + 4u * t) = w1.x;
-                *reinterpret_cast<uint32_t*>(row + q * 64u + 16u + 4u * t) = w1.y;
-                *reinterpret_cast<uint32_t*>(row + q * 64u + 32u + 4u * t) = w1.z;
-                *reinterpret_cast<uint32_t*>(row + q * 64u + 48u + 4u * t) = w1.w;
-            }
-        }
-    }
-
-    if (W.scale_mode == static_cast<uint32_t>(ScaleMode::Block32x32Raw8)) {
-        if ((r8 & 3u) == 0u) {
-            const uint32_t rb = r8 >> 2u;
-            for (uint32_t kb = threadIdx.x; kb < KB; kb += blockDim.x) {
-                w_scale_out[static_cast<size_t>(rb) * KB + kb] = W.scale[static_cast<size_t>(rb) * KB + kb];
-            }
-        }
-    } else if (W.scale_mode == static_cast<uint32_t>(ScaleMode::PerRowBlock32Raw8)) {
-        for (uint32_t idx = threadIdx.x; idx < 8u * KB; idx += blockDim.x) {
-            const uint32_t row = r8 * 8u + idx / KB;
-            const uint32_t kb  = idx % KB;
-            w_scale_out[static_cast<size_t>(row) * KB + kb] = W.scale[static_cast<size_t>(row) * KB + kb];
-        }
-    } else {
-        for (uint32_t idx = threadIdx.x; idx < 8u * KB; idx += blockDim.x) {
-            const uint32_t row = r8 * 8u + idx / KB;
-            const uint32_t kb  = idx % KB;
-            const uint32_t d   = W.scale[static_cast<size_t>(row) * P + (kb >> 1u)];
-            const uint32_t s   = static_cast<uint32_t>(W.rbase[row]) + ((kb & 1u) ? (d >> 4u) : (d & 15u));
-            w_scale_out[static_cast<size_t>(row) * KB + kb] = static_cast<uint8_t>(s);
-        }
-    }
-}
 
 template <bool WEFT>
 __global__ __launch_bounds__(128)
@@ -2268,22 +2200,6 @@ inline cudaError_t upload_z2b_tensor(const Z2bBlob& blob, Z2bDeviceTensor& out) 
     out.hdr   = blob.hdr;
     out.view  = make_view(out.d_blob, out.hdr);
     return cudaSuccess;
-}
-
-inline cudaError_t launch_z2b_decode_to_raw_gpu(
-    const Z2bView& view, uint8_t* d_w_fp8_out, uint8_t* d_w_scale_out, cudaStream_t stream = nullptr
-) {
-    if (!view.panels || !view.esc || !view.boff || !view.scale || !d_w_fp8_out || !d_w_scale_out) {
-        return cudaErrorInvalidValue;
-    }
-    if (!shape_ok(view.N, view.K, view.scale_mode)) return cudaErrorInvalidValue;
-    const dim3 grid(view.N >> 3u);
-    if (view.panel_layout == static_cast<uint32_t>(PanelLayout::WeftPairInterleaved)) {
-        z2b_decode_to_raw_gpu_kernel<true><<<grid, 128, 0, stream>>>(view, d_w_fp8_out, d_w_scale_out);
-    } else {
-        z2b_decode_to_raw_gpu_kernel<false><<<grid, 128, 0, stream>>>(view, d_w_fp8_out, d_w_scale_out);
-    }
-    return cudaPeekAtLastError();
 }
 
 inline cudaError_t verify_z2b_roundtrip_gpu(
