@@ -1608,7 +1608,7 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     rq.level = engine->prefix_resume_level;
     rq.chunk = engine->max_prefill_chunk;
     rq.disp = prefix_dispatch_thresholds(engine, r.glp_active);
-    const bool vis_class_matters = engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch();
+    const bool vis_class_matters = engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch_for_glp(r.glp_active);
     pr::InflightChoice c = pr::choose_live_donor(rq, donors, [&](const pr::LiveDonor& d, int32_t common) {
         static const ds41::prefix_image::Marks kNoImages;
         const auto& marks = static_cast<size_t>(d.slot_id) < engine->slot_images.size()

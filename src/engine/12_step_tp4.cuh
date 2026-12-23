@@ -1838,13 +1838,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (k.rows >= slice.cfg.min_rows && psl::defer_decode(slice.cfg, slice.cost, layer, k, slack)) elig_ids.clear();
     }
 
+    const int pre_partition_elig_count = static_cast<int>(elig_ids.size());
+    bool glp_decode_mixed = false;
     // Dual-model GLP decode class partitioning: keep every decode step 100% homogeneous in GLP
     // class (`glp=0` stock OR `glp=1` steered) with fair round-robin alternation when both classes
     // have runnable streams. Homogeneous batches incur zero overhead; stock steps execute 0 GLP hooks.
     const bool step_decode_glp = ds41::dual_glp::partition_homogeneous_glp_batch(
         elig_ids,
         [&](uint64_t req_id) noexcept { return engine->reqs.at(req_id).glp_active; },
-        engine->glp_rr_prefer_steered);
+        engine->glp_rr_prefer_steered,
+        &glp_decode_mixed);
     const uint32_t decode_glp_fwd_flag =
         (engine->tp4_runtime.glp_loaded_active() && !step_decode_glp) ? kFwdFlagGlpDisable : 0u;
     ds41::runtime::Ds41Tp4Runtime::StepGlpGuard decode_glp_guard(&engine->tp4_runtime, step_decode_glp);
@@ -1857,7 +1860,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     for (const auto& kv : engine->reqs) {
         if (!kv.second.cancelled && !kv.second.faulted()) ++live_request_count;
     }
-    const int pre_partition_elig_count = active_decode;
     struct DecodeCostNote { // feeds the slice planner; timing never reaches a worker
         PrefillSliceRun* run;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -5017,7 +5019,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int B_snap = static_cast<int>(snap_slot_ids.size());
             uint32_t pipe_cmd = 0;
             auto* pipe = engine->tp4_runtime.c1_pipeline();
-            if (pipe && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_grammar_verify && !dp &&
+            if (pipe && !glp_decode_mixed && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_grammar_verify && !dp &&
                 !ds41::p36a::profile_requested(std::getenv("DS41_DECODE_STAGE_PROF")) &&
                 dec_slots.size() == 1 && B_snap == 1 && neural_slot_ids.size() == 1 &&
                 !dec_slots[0].use_block_verify) {

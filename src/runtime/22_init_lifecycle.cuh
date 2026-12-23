@@ -1423,9 +1423,15 @@ bool Ds41Tp4Runtime::init(
                 }
             }
             if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64) && c1_opts.redasync_fast_m8 != 0u) {
-                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_fast_m8_kernels(
+                const cudaError_t fm8_err = ds41::decode_moe_lpt::prepare_m32_redasync_fast_m8_kernels(
                     redasync_width, c1_opts.redasync_fast_m8);
-                if (fail_err != cudaSuccess) {
+                if (fm8_err == cudaErrorInvalidConfiguration) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr,
+                        "[ds41_tp4] rank=%d DS41_MOE_REDASYNC_FAST_M8: fallback to 0 (< 3 CTAs/SM); keeping RedAsync active\n",
+                        weights_->rank());
+                } else if (fm8_err != cudaSuccess) {
+                    fail_err = fm8_err;
                     fail_what = "prepare_m32_redasync_fast_m8_kernels";
                 }
             }
