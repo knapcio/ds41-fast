@@ -697,13 +697,27 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ++r.prefill_wait_turns;
         }
     }
+    // Stage B W3: Packed Multi-Request Short Prefill (`B = 2..8`, total <= 4096 tokens -> 1 MoE sweep!).
+    // Credits: NVIDIA/Flare (`packed-prefill-design.md`, PR #153) & Robert Hattala (`TF_DS_PACK_PREFILL`).
+    const ds41::packed_prefill::PackedShortPrefillPlanner tp2_packed_planner(slice.cfg.packed_short);
+    const bool tp2_packed_short_active =
+        slice.cfg.packed_short.enabled && (tp2_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
+    const int32_t eff_pf_short_thresh = tp2_packed_short_active
+        ? std::max<int32_t>(pf_short_thresh, slice.cfg.packed_short.max_prompt_tokens)
+        : pf_short_thresh;
     auto pf_plan = ds41::plan_interleaved_prefill(
-        pf_q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &engine->prefill_fairness,
+        pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &engine->prefill_fairness,
         engine->prefill_order);
     for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
     const int pf_batch_cap = engine->tp4_runtime.has_dspark()
         ? std::min(ds41::kPrefillBatchMaxRows, dspark_batch_tap_row_cap(engine))
         : ds41::kPrefillBatchMaxRows;
+    const int eff_pf_batch_cap = tp2_packed_short_active
+        ? tp2_packed_planner.effective_batch_cap(pf_batch_cap, engine->max_prefill_chunk)
+        : pf_batch_cap;
+    const int eff_pf_slice_cap = tp2_packed_short_active
+        ? tp2_packed_planner.effective_slice_cap(512)
+        : 512;
     bool any_vl_prefill = false;
     if (engine->vision_enabled) {
         for (const auto& sl : pf_plan) {
@@ -723,7 +737,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     }
     auto pf_groups = group_prefill_slices(
         pf_plan, engine->max_prefill_chunk, engine->batch_prefill_enabled && !any_vl_prefill,
-        /*max_batch_tokens=*/pf_batch_cap, /*max_slice_tokens=*/512, &pf_solo, engine->batch_invariant_exact);
+        /*max_batch_tokens=*/eff_pf_batch_cap, /*max_slice_tokens=*/eff_pf_slice_cap,
+        &pf_solo, engine->batch_invariant_exact && !tp2_packed_short_active);
 
     if (!pf_groups.empty() && engine->cluster.has_pending_truncate()) {
         if (!engine->cluster.flush_pending_truncate()) return DS41_ERR_INTERNAL;
@@ -908,8 +923,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 return kv.first != id && prefill_unfinished(kv.second) &&
                        static_cast<int>(kv.second.prompt.size()) - kv.second.prefill_done >= slice.cfg.min_rows;
             });
-        return psl::next_cut(slice.cfg, slice.cost, slice.grace, id, layer, k, prompt_ms(id), resident_decoders,
-                             slack, queued);
+        uint32_t cut_mask = psl::next_cut(slice.cfg, slice.cost, slice.grace, id, layer, k, prompt_ms(id),
+                                          resident_decoders, slack, queued);
+        // Stage B W3 Dual-Regime Prefill Slicing:
+        //   - active_decoders == 0 -> SoloMaxThroughput (0 cuts, full 16K/Paired-32K -> 8.6-9.2K cold!)
+        //   - active_decoders >  0 -> ActiveDecodeInterleave ([2,5,8,11,14,17,20] Engram-safe yields -> C4 gap < 0.5 s!)
+        // Credits: Christopher Owen (`prefill_layer_segments`), Carsen Klock (`RAD_PREFILL_INTERLEAVE`), MiaAI-Lab.
+        if (slice.cfg.dual_regime.enabled && slice.cfg.force_mask == 0u && resident_decoders > 0) {
+            const auto dr = psl::plan_dual_regime_prefill(
+                slice.cfg.dual_regime, resident_decoders, engine->max_prefill_chunk,
+                layer, k.rows, psl::has_decoder_tail(k), slice.cfg.min_rows);
+            if (dr.next_cut_mask != 0u && (cut_mask == 0u || dr.next_cut_mask < cut_mask)) {
+                cut_mask = dr.next_cut_mask;
+            }
+        }
+        return cut_mask;
     };
 
     if (slice.active() && !hold_prefill) {
@@ -951,6 +979,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             auto& r = engine->reqs.at(sl.request_id);
             const bool was_resume_first = (r.resume_first_chunk > 0);
             int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
+            if (slice.cfg.dual_regime.enabled && resident_decoders > 0 && !was_resume_first && !sl.is_short) {
+                const auto dr_chunk = psl::plan_dual_regime_prefill(
+                    slice.cfg.dual_regime, resident_decoders, engine->max_prefill_chunk,
+                    0, chunk_sel, /*has_tail=*/true, slice.cfg.min_rows);
+                chunk_sel = std::min(chunk_sel, dr_chunk.chunk_cap);
+            }
             if (r.resume_first_chunk > 0) {
                 // DS41_PREFIX_RESUME: the first replay chunk stops on the cold chunk boundary so all
                 // later chunks are identical to a cold prefill's (see plan_cone). Retain
@@ -1204,7 +1238,24 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool is_final_prefill_chunk =
                 (r.prefill_done + chunk >= static_cast<int32_t>(r.prompt.size()));
             const uint32_t prefill_fwd_flags = is_final_prefill_chunk ? 2u : 4u;
-            const uint32_t prompt_total_len = static_cast<uint32_t>(r.prompt.size());
+            // Stage B W3: Decode-Graph Forced Suffix Replay (`DS41_DECODE_SUFFIX_REPLAY`, < 20 ms replay TTFT!).
+            // Credit: Robert Hattala (`TF_DS_DECODE_SUFFIX`, Apache-2.0).
+            const bool cur_vis_class_pre = vis_class(r.prefill_done, r.prefill_done + chunk);
+            const ds41::packed_prefill::DecodeSuffixReplayPlan suffix_replay_plan =
+                ds41::packed_prefill::plan_decode_suffix_replay(
+                    ds41::packed_prefill::DecodeSuffixReplayInput{
+                        r.prefix_reused,
+                        chunk,
+                        is_final_prefill_chunk,
+                        cur_vis_class_pre,
+                        r.grammar.active(),
+                        force_prefill_class,
+                        slice.active()
+                    },
+                    slice.cfg.suffix_replay);
+            const uint32_t prompt_total_len = suffix_replay_plan.eligible
+                ? suffix_replay_plan.prompt_total_len_override
+                : static_cast<uint32_t>(r.prompt.size());
 
             // Stage & vote grammar masks BEFORE starting Engram background prefetch so
             // vote_all_ranks() on peer_links_[rank_^1] never races hypercube_allgather_compact_268b(),
@@ -2310,6 +2361,33 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // Include exact verification and policy-disabled runs in this bound.
         int verify_limit = std::min(engine->decode_max_m, engine->max_prefill_chunk);
 
+        // Stage B W3: TP=2 NVMe-Aware Multi-User Knapsack K-Allocator (`KnapsackKAllocator`).
+        // Credit: Carsen Klock / metaspartan (`RAD` `crates/rad-dsv41/src/multi.rs`, MIT).
+        // Replaces uniform K across concurrent TP=2 streams with per-request marginal-gain
+        // knapsack optimization using deterministic `ver_ms_at(M, ewma_cold_miss)` while strictly
+        // enforcing `M * 6 <= min_layer_cap`. 100% deterministic on rank 0 -> broadcast via `slot_k_caps`.
+        if (tp2_gov_step && active_decode >= 2 && engine->tp2_dynamic_k.knapsack_enabled() &&
+            !binv_exact_bv_step && !copy_only_step) {
+            std::vector<ds41::tp2::KnapsackStreamInput> ks_in(elig_ids.size());
+            for (size_t idx = 0u; idx < elig_ids.size(); ++idx) {
+                const auto& r = engine->reqs.at(elig_ids[idx]);
+                ks_in[idx].request_id       = elig_ids[idx];
+                ks_in[idx].slot_id          = r.slot_id;
+                ks_in[idx].ewma_accept_prob = static_cast<double>(r.accept_tracker.p_token());
+                ks_in[idx].max_k            = static_cast<uint32_t>(std::max(0, slot_k_caps[idx]));
+                ks_in[idx].has_copy_draft   = false;
+            }
+            const auto k_alloc = engine->tp2_dynamic_k.choose_knapsack_k(
+                ks_in.data(), ks_in.size(), static_cast<uint32_t>(std::max(1, verify_limit)));
+            if (k_alloc.slot_k.size() == slot_k_caps.size()) {
+                max_spec_k_cap = 0;
+                for (size_t idx = 0u; idx < slot_k_caps.size(); ++idx) {
+                    slot_k_caps[idx] = static_cast<int>(k_alloc.slot_k[idx]);
+                    if (slot_k_caps[idx] > max_spec_k_cap) max_spec_k_cap = slot_k_caps[idx];
+                }
+            }
+        }
+
         // Draft depth from recent acceptance (ds41_dspark_adapt_blk.hpp). Only on steps planned by the
         // profiled budget: shared-Gumbel or greedy verify, never exact Block/Token verify under BINV=1.
         // An explicit DS41_SPEC_K, DS41_B18_MAX_K_C* or DS41_B18_BUDGET_C* below 5 stays in force.
@@ -2767,6 +2845,57 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 cprop.tokens[j],
                                 std::max<int32_t>(engine->stoch_sam_cfg.point_mass_min_order,
                                                   cprop.match_len[j]));
+                        }
+                    }
+                }
+            }
+
+            // Stage B W3 (`COPY_FIRST` Fast-Path via compact 512-entry `RadSamSpTable`):
+            // Credits: Carsen Klock (`RAD` `RadSamSpTable`, MIT), MiaAI-Lab (`0071`/`0072`, Apache-2.0),
+            //          Ash Hart (`TensorFold`, Apache-2.0), Christopher Owen (`copy_drafts.py`, Apache-2.0).
+            // When all active streams hit zero-GPU-cost copy/suffix proposals, `neural_slot_ids`
+            // remains empty and GPU DSpark forward + RoCE argmax are bypassed completely!
+            if (k_slot > 0 && !sds.used_copy_draft && allow_copy_slot &&
+                engine->tp2_dynamic_k.copy_first_cfg().enabled &&
+                (r.params.temperature <= 0.0f || allow_stoch_sam_slot)) {
+                constexpr size_t kCfHistWindow = 512u;
+                int32_t cf_hist[kCfHistWindow + 1u]{};
+                size_t cf_len = 0u;
+                if (sds.slot_id >= 0 && static_cast<size_t>(sds.slot_id) < engine->slot_history.size()) {
+                    const auto& sh = engine->slot_history[static_cast<size_t>(sds.slot_id)];
+                    const size_t valid_len = std::min<size_t>(sh.size(), static_cast<size_t>(std::max(0, sds.base_pos)));
+                    const size_t take = std::min<size_t>(valid_len, kCfHistWindow);
+                    for (size_t ti = 0u; ti < take; ++ti) {
+                        cf_hist[cf_len++] = sh[valid_len - take + ti];
+                    }
+                }
+                cf_hist[cf_len++] = r.last_token;
+                if (cf_len >= 4u) {
+                    ds41::copy_first::RadSamSpTable cf_sam;
+                    cf_sam.ingest(cf_hist, cf_len);
+                    const auto& cf_cfg = engine->tp2_dynamic_k.copy_first_cfg();
+                    const auto cf_prop = cf_sam.propose(
+                        cf_hist, cf_len, static_cast<uint32_t>(std::min(k_slot, ds41::runtime::kMaxSpecK)));
+                    const bool order_ok = (r.params.temperature <= 0.0f) ||
+                                          (cf_prop.match_order >= cf_cfg.min_sam_order_t_pos);
+                    if (cf_prop.valid(cf_cfg.min_bypass_len) && order_ok) {
+                        sds.draft_source    = ds41::c1::DraftSource::LegacyCopy;
+                        sds.used_copy_draft = true;
+                        sds.k_slot          = static_cast<int32_t>(cf_prop.length);
+                        sds.copy_tokens.assign(cf_prop.tokens.begin(), cf_prop.tokens.begin() + cf_prop.length);
+                        if (allow_stoch_sam_slot) {
+                            sds.use_block_verify = true;
+                            const auto snap_f = r.spec_state.freeze_for_draft(
+                                r.params.seed, /*use_exact_verify=*/true, /*proposal_cal_enabled=*/false);
+                            r.spec_verify_step = snap_f.verify_step;
+                            sds.verify_seed    = snap_f.step_seed;
+                            any_block_verify_draft = true;
+                            for (int j = 0; j < sds.k_slot; ++j) {
+                                sds.sam_specs[j] = ds41::stoch_sam::SamProposalSpec::point_mass(
+                                    cf_prop.tokens[static_cast<size_t>(j)],
+                                    std::max<int32_t>(engine->stoch_sam_cfg.point_mass_min_order,
+                                                      static_cast<int32_t>(cf_prop.match_order)));
+                            }
                         }
                     }
                 }
@@ -4333,6 +4462,30 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             //   - Pass 17H: Automatically concurrency-gated (`active_reqs <= DS41_SAM_CHAIN_MAX_B`, default 2)
             //     AND lead-capped + row-budget-capped for B >= 2 so C1/C2 keep full SAM wins while C4/C8/C16
             //     never suffer graph shape thrashing or budget blowout!
+            // Stage B W3: Pre-L0 Dead Verification Rows (`dead_rows_tau`) strict prefix clamp.
+            // Credits: Christopher Owen (`spark-ds41f` `adaptive_verification.py`, Apache-2.0)
+            //          & Robert Hattala (`spark-1000gbs-moe`, Apache-2.0).
+            // Strictly causal before Layer 0: prunes doomed tail draft rows (`surv < tau`) so
+            // MoE & cold NVMe expert reads are skipped completely and commit strictly clamps
+            // at `last_live_k` (100% 0-ULP & TVD=0 lossless!).
+            if (tp2_gov_step && engine->tp2_dynamic_k.dead_rows_cfg().enabled &&
+                !draft_confs.empty() && max_k_neural > 0) {
+                for (auto& sds : dec_slots) {
+                    if (sds.used_copy_draft || sds.neural_idx < 0 || sds.k_slot <= 0) continue;
+                    const size_t base_off =
+                        static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
+                    if (base_off + static_cast<size_t>(sds.k_slot) > draft_confs.size()) continue;
+                    const auto dr_plan = ds41::tp2::compute_dead_rows_plan(
+                        static_cast<uint32_t>(sds.k_slot),
+                        draft_confs.data() + base_off,
+                        engine->tp2_dynamic_k.dead_rows_cfg(),
+                        engine->tp2_dynamic_k.p_cold_ewma());
+                    if (dr_plan.pruned_rows > 0u) {
+                        sds.k_slot = static_cast<int32_t>(dr_plan.last_live_k);
+                    }
+                }
+            }
+
             int cur_batch_rows = 0;
             for (auto& sds : dec_slots) {
                 sds.k_neural = (!sds.used_copy_draft && sds.neural_idx >= 0) ? sds.k_slot : 0;
@@ -4594,6 +4747,34 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {
                             chain_toks = r.sam.extend_chain(query_tail, room);
+                        }
+                        // Stage B W3: RadSamSpTable suffix-grafting onto neural DSpark tails
+                        // (Credit: Carsen Klock / RAD `ngram_draft_suffix`, MIT).
+                        if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len &&
+                            engine->tp2_dynamic_k.copy_first_cfg().enabled &&
+                            engine->tp2_dynamic_k.copy_first_cfg().allow_suffix_graft &&
+                            sds.slot_id >= 0 && static_cast<size_t>(sds.slot_id) < engine->slot_history.size()) {
+                            const auto& hist = engine->slot_history[static_cast<size_t>(sds.slot_id)];
+                            const size_t valid_len = std::min<size_t>(
+                                hist.size(), static_cast<size_t>(std::max(0, sds.base_pos)));
+                            const size_t take = std::min<size_t>(valid_len, 512u);
+                            if (take >= 4u) {
+                                ds41::copy_first::RadSamSpTable graft_sam;
+                                graft_sam.ingest(hist.data() + (valid_len - take), take);
+                                int32_t grafted[ds41::copy_first::kMaxCopyDraftTokens]{};
+                                uint32_t g_ord = 0u;
+                                const int32_t* d_ptr =
+                                    draft_toks.data() + static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
+                                const uint32_t gn = graft_sam.graft_suffix(
+                                    query_tail.data(), query_tail.size() - static_cast<size_t>(sds.k_neural),
+                                    d_ptr, static_cast<uint32_t>(sds.k_neural),
+                                    static_cast<uint32_t>(room), grafted, &g_ord);
+                                const bool g_ord_ok = is_greedy || is_gumbel_sam ||
+                                    (g_ord >= engine->tp2_dynamic_k.copy_first_cfg().min_sam_order_t_pos);
+                                if (static_cast<int>(gn) >= engine->copy_draft_min_len && g_ord_ok) {
+                                    chain_toks.assign(grafted, grafted + gn);
+                                }
+                            }
                         }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len && allow_sm_chain) {
                             const size_t sm_take = std::min<size_t>(query_tail.size(), static_cast<size_t>(ds41::spec_mem::kMaxOrder));

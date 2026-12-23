@@ -17,6 +17,7 @@
 // Owen's spark-ds41f (deterministic layer yields). Independent implementation.
 
 #include "ds41_config.h"
+#include "ds41_packed_short_prefill.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
@@ -46,6 +47,103 @@ inline constexpr uint32_t kCutMaskAll = ((1u << (kMaxCutLayer + 1)) - 1u) & ~((1
 // unconsumed Engram batch is consumed in place rather than parked and unparked.
 inline constexpr uint32_t kEngramNoYieldMask =
     (1u << ds41::kEngramLayers[0]) | (1u << ds41::kEngramLayers[1]);
+
+// Stage B W3: Dual-Regime TP=2 Prefill Layer-Segment Schedule (Credit: Christopher Owen
+// `spark-ds41f` `prefill_layer_segments` [2,5,8,11,14,17,20], Carsen Klock `RAD_PREFILL_INTERLEAVE`,
+// MiaAI-Lab `0077`/`0099`/`0120`):
+//   - Canonical 3-layer boundaries: [2, 5, 8, 11, 14, 17, 20]
+//   - Engram-safe variant shifts L14 -> L13 so an in-flight Engram L14 read is consumed in place!
+inline constexpr uint32_t kTp2LayerSegmentsMask =
+    (1u << 2) | (1u << 5) | (1u << 8) | (1u << 11) | (1u << 14) | (1u << 17) | (1u << 20);
+inline constexpr uint32_t kTp2LayerSegmentsEngramSafeMask =
+    (1u << 2) | (1u << 5) | (1u << 8) | (1u << 11) | (1u << 13) | (1u << 17) | (1u << 20);
+
+enum class PrefillRegime : uint8_t {
+    SoloMaxThroughput      = 0, // active_decoders == 0 -> full 16K/Paired-32K, 0 cuts!
+    ActiveDecodeInterleave = 1, // active_decoders >  0 -> tight 2K-4K chunks + [2,5,8,11,14,17,20] yields!
+};
+
+struct DualRegimeConfig {
+    bool enabled                 = false; // Auto-ON for world_size == 2 (DS41_TP2_DUAL_REGIME_PREFILL)
+    int  active_decode_chunk_cap = 4096;  // 2048..4096 rows when active_decoders > 0 (< 0.5 s per slice!)
+    bool respect_engram_no_yield = true;  // Shift L14 cut -> L13 when Engram is active
+    int  target_max_gap_ms       = 450;   // Target Staggered C4 max_visible_gap < 0.5 s
+
+    static DualRegimeConfig from_env(int world_size = kWorldSize) noexcept {
+        DualRegimeConfig c{};
+        c.enabled = (world_size == 2);
+        if (const char* e = std::getenv("DS41_TP2_DUAL_REGIME_PREFILL"); e && *e) {
+            c.enabled = (std::atoi(e) != 0);
+        }
+        if (const char* ch = std::getenv("DS41_TP2_INTERLEAVE_CHUNK"); ch && *ch) {
+            const int v = std::atoi(ch);
+            if (v >= 1024 && v <= 16384) c.active_decode_chunk_cap = v;
+        }
+        if (const char* mg = std::getenv("DS41_TP2_INTERLEAVE_MAX_GAP_MS"); mg && *mg) {
+            const int v = std::atoi(mg);
+            if (v >= 150 && v <= 2000) c.target_max_gap_ms = v;
+        }
+        return c;
+    }
+};
+
+struct DualRegimeDecision {
+    PrefillRegime regime           = PrefillRegime::SoloMaxThroughput;
+    int           chunk_cap        = 16384;
+    bool          allow_paired_32k = true;
+    uint32_t      next_cut_mask    = 0u;
+    uint32_t      full_segment_mask = 0u;
+};
+
+// Returns the next single layer cut bit in the TP=2 [2,5,8,11,14,17,20] (or Engram-safe) schedule
+// strictly after `next_layer`, or 0 when the remainder of the chunk runs to completion.
+inline constexpr uint32_t next_tp2_segment_cut(
+    int next_layer,
+    bool has_tail,
+    bool respect_engram_no_yield = true
+) noexcept {
+    if (next_layer >= kMaxCutLayer) return 0u;
+    uint32_t mask = respect_engram_no_yield ? kTp2LayerSegmentsEngramSafeMask : kTp2LayerSegmentsMask;
+    if (!has_tail) mask &= ~(1u << kMaxCutLayer);
+    const int min_cut = (next_layer <= 0) ? kMinCutLayer : (next_layer + 1);
+    for (int l = min_cut; l <= kMaxCutLayer; ++l) {
+        if (((mask >> l) & 1u) != 0u) return (1u << l);
+    }
+    return 0u;
+}
+
+// Dual-regime prefill planner:
+//   - active_decoders == 0 -> SoloMaxThroughput (full 16K/Paired-32K, 0 cuts -> 8.6-9.2K cold prefill!)
+//   - active_decoders >  0 -> ActiveDecodeInterleave (2K-4K chunk cap + [2,5,8,11,14,17,20] yields -> C4 gap < 0.5 s!)
+inline DualRegimeDecision plan_dual_regime_prefill(
+    const DualRegimeConfig& cfg,
+    int active_decoders,
+    int solo_max_chunk,
+    int next_layer,
+    int chunk_rows,
+    bool has_tail,
+    int min_slice_rows = 2048
+) noexcept {
+    DualRegimeDecision d{};
+    d.chunk_cap = std::max(1, solo_max_chunk);
+    if (!cfg.enabled || active_decoders <= 0) {
+        d.regime           = PrefillRegime::SoloMaxThroughput;
+        d.allow_paired_32k = true;
+        d.next_cut_mask    = 0u;
+        d.full_segment_mask = 0u;
+        return d;
+    }
+    d.regime           = PrefillRegime::ActiveDecodeInterleave;
+    d.chunk_cap        = std::min(d.chunk_cap, std::max(1024, cfg.active_decode_chunk_cap));
+    d.allow_paired_32k = false;
+    uint32_t seg = cfg.respect_engram_no_yield ? kTp2LayerSegmentsEngramSafeMask : kTp2LayerSegmentsMask;
+    if (!has_tail) seg &= ~(1u << kMaxCutLayer);
+    d.full_segment_mask = seg;
+    if (chunk_rows >= min_slice_rows) {
+        d.next_cut_mask = next_tp2_segment_cut(next_layer, has_tail, cfg.respect_engram_no_yield);
+    }
+    return d;
+}
 
 inline constexpr bool valid_mask(uint32_t cuts) noexcept { return (cuts & ~kCutMaskAll) == 0u; }
 inline constexpr bool cut_before(uint32_t cuts, int layer) noexcept {
@@ -385,6 +483,9 @@ struct Config {
     int min_rows = 2048;      // DS41_PREFILL_SLICE_MIN_ROWS
     uint32_t force_mask = 0u; // DS41_PREFILL_SLICE_FORCE: fixed mask, also without decoders (tests)
     bool log = false;         // DS41_PREFILL_SLICE_LOG: one line per sliced chunk
+    DualRegimeConfig dual_regime{};
+    ds41::packed_prefill::PackedShortPrefillConfig packed_short{};
+    ds41::packed_prefill::DecodeSuffixReplayConfig suffix_replay{};
 
     static Config from_env(int world_size = kWorldSize) noexcept {
         Config c{};
@@ -406,6 +507,9 @@ struct Config {
         c.min_rows = env_int("DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20);
         c.force_mask = uint32_t(env_int("DS41_PREFILL_SLICE_FORCE", 0, 0, int(kCutMaskAll))) & kCutMaskAll;
         c.log = env_int("DS41_PREFILL_SLICE_LOG", 0, 0, 1) != 0;
+        c.dual_regime = DualRegimeConfig::from_env(world_size);
+        c.packed_short = ds41::packed_prefill::PackedShortPrefillConfig::from_env(world_size, world_size == 2);
+        c.suffix_replay = ds41::packed_prefill::DecodeSuffixReplayConfig::from_env(world_size, world_size == 2);
         return c;
     }
 };

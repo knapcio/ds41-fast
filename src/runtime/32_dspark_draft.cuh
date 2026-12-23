@@ -93,6 +93,29 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (err_out) *err_out = "Invalid draft_dspark_block arguments";
         return false;
     }
+    // Stage B W3 (`COPY_FIRST` Zero-GPU-Cost Fast-Path):
+    // Credits: Carsen Klock / RAD (`RadSamSpTable`, MIT), MiaAI-Lab (`0071`/`0072`, Apache-2.0),
+    //          Ash Hart / TensorFold (`tool_boilerplate_draft.zig`, Apache-2.0),
+    //          Christopher Owen (`copy_drafts.py`, Apache-2.0).
+    // When every active slot in `exact_slot_k` is already satisfied by a zero-GPU-cost copy/suffix
+    // draft (`exact_slot_k[b] == 0` for all b), skip the entire GPU DSpark forward + RoCE argmax!
+    if (exact_slot_k != nullptr) {
+        bool any_neural_k = false;
+        for (int b = 0; b < B; ++b) {
+            if (exact_slot_k[b] > 0) {
+                any_neural_k = true;
+                break;
+            }
+        }
+        if (!any_neural_k) {
+            last_draft_top8_valid_ = false;
+            last_draft_sparse_valid_ = false;
+            if (out_conf != nullptr) {
+                std::fill(out_conf, out_conf + static_cast<size_t>(B) * static_cast<size_t>(K), -1.0f);
+            }
+            return true;
+        }
+    }
     auto_seed_overlapped_pending_ = false;
     auto* pipe = h_c1_;
     const bool queueing = pipe && pipe->queueing;

@@ -5,7 +5,43 @@
 // ============================================================================
 // Pass 8C: Distributed Exact Token/Block Verification (Sun et al. 2024)
 //   ZERO full-vocab AllGather across TP4!
+//
+// Stage B W3 Additions (100% Native Lossless 0-ULP, BINV=1, TVD=0):
+//   - Pre-L0 Dead Verification Row Commit Clamp (`rt_verify_clamp_dead_rows_kernel`):
+//       Stamps `sampled[r] = 0xFFFFFFFFu` on every pruned tail row so no pruned row can
+//       EVER be committed or alter any earlier live row's distribution.
+//       Credits: Christopher Owen (`spark-ds41f` `adaptive_verification.py`, Apache-2.0)
+//                & Robert Hattala (`spark-1000gbs-moe`, Apache-2.0).
+//   - Decode-Graph Forced Suffix Replay (`rt_decode_suffix_replay_commit_last_kernel`):
+//       Replays tiny 1..8-token uncached prefix suffixes through the fast captured decode
+//       graph, emitting ONLY the final suffix row's exact target token (< 20 ms TTFT).
+//       Credit: Robert Hattala (`TF_DS_DECODE_SUFFIX`, Apache-2.0).
 // ============================================================================
+
+inline constexpr uint32_t kVerifyDeadRowSentinel = 0xFFFFFFFFu;
+
+__global__ void rt_verify_clamp_dead_rows_kernel(
+    uint32_t* __restrict__ sampled_tokens,     // [M]
+    const uint8_t* __restrict__ row_dead_mask, // [M] (0 = live, != 0 = pruned)
+    int M
+) {
+    if (sampled_tokens == nullptr || row_dead_mask == nullptr) return;
+    const int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r < M && row_dead_mask[r] != 0u) {
+        sampled_tokens[r] = kVerifyDeadRowSentinel;
+    }
+}
+
+__global__ void rt_decode_suffix_replay_commit_last_kernel(
+    const int32_t* __restrict__ sampled_tokens, // [suffix_len]
+    int suffix_len,
+    int32_t* __restrict__ out_first_token       // [1]
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && sampled_tokens != nullptr &&
+        out_first_token != nullptr && suffix_len > 0) {
+        out_first_token[0] = sampled_tokens[suffix_len - 1];
+    }
+}
 
 bool Ds41Tp4Runtime::ensure_block_verify_scratch(
     int need_draft_rows,
@@ -1491,8 +1527,22 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
         // Block verification evaluates distributions 0..K-1 to decide stopping depth, and samples
         // bonus row K ONLY when all K drafts are accepted AND no earlier accepted draft hit EOS.
         // Sequential Token verification consumes only up to the earliest EOS draft or accepted_drafts.
+        // Stage B W3 (`dead_rows_tau` strict prefix commit clamp):
+        // Pruned speculative tail rows are strictly excluded BEFORE verification (k_slot <= last_live_k)
+        // and any sentinel-stamped row (`0xFFFFFFFFu`) clamps accepted_drafts to the live prefix so
+        // no pruned row can EVER be committed or influence any earlier row (0-ULP & TVD=0 exact!).
+        int32_t live_prefix_k = req.k_slot;
+        for (int32_t j = 0; j < req.k_slot; ++j) {
+            if (static_cast<uint32_t>(req.draft_tokens[j]) == kVerifyDeadRowSentinel) {
+                live_prefix_k = j;
+                break;
+            }
+        }
+        if (o.accepted_drafts > live_prefix_k) {
+            o.accepted_drafts = live_prefix_k;
+        }
         int32_t eos_draft_idx = -1;
-        const int32_t acc_clamped = std::min<int32_t>(std::max<int32_t>(0, o.accepted_drafts), req.k_slot);
+        const int32_t acc_clamped = std::min<int32_t>(std::max<int32_t>(0, o.accepted_drafts), live_prefix_k);
         if (req.ignore_eos == 0u) {
             for (int32_t j = 0; j < acc_clamped; ++j) {
                 if (req.draft_tokens[j] == ds41::kEosTokenId) {

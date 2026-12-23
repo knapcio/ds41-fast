@@ -21,6 +21,8 @@
 // ============================================================================
 
 #include "ds41_tp2_expert_cache.hpp"
+#include "ds41_tp2_knapsack_k.hpp"
+#include "ds41_copy_first_drafter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -413,6 +415,50 @@ public:
     uint64_t total_lookups() const noexcept { return total_lookups_; }
     uint64_t total_misses() const noexcept { return total_misses_; }
 
+    // Stage B W3: Deterministic TP=2 NVMe-aware verify cost curve `ver_ms_at(M, ewma_cold_miss)`
+    // and Multi-User Knapsack K-Allocator integration (Credit: Carsen Klock / metaspartan RAD).
+    KnapsackPhysics knapsack_physics() const noexcept {
+        KnapsackPhysics phys{};
+        phys.avg_resident_cap   = cfg_.avg_resident_cap;
+        phys.min_layer_cap      = cfg_.min_layer_cap;
+        phys.expert_slot_bytes  = cfg_.expert_slot_bytes;
+        phys.nvme_bw_gbs        = cfg_.nvme_bw_gbs;
+        phys.dram_bw_gbs        = cfg_.dram_bw_gbs;
+        phys.nvme_base_lat_ms   = cfg_.nvme_base_lat_ms;
+        phys.overlap_efficiency = cfg_.overlap_efficiency;
+        return phys;
+    }
+
+    double ver_ms_at(uint32_t verify_rows_m, uint32_t active_reqs, double p_cold_override = -1.0) const noexcept {
+        const double pc = (p_cold_override >= 0.0 && std::isfinite(p_cold_override))
+            ? std::clamp(p_cold_override, 0.0, 1.0)
+            : p_cold_ewma_;
+        return KnapsackKAllocator::ver_ms_at(verify_rows_m, active_reqs, pc, knapsack_physics());
+    }
+
+    KnapsackAllocation choose_knapsack_k(
+        const KnapsackStreamInput* streams,
+        size_t n_streams,
+        uint32_t max_verify_rows = 64u
+    ) const noexcept {
+        KnapsackConfig kcfg{};
+        kcfg.enabled                 = knapsack_enabled_;
+        kcfg.max_verify_rows         = std::max<uint32_t>(1u, max_verify_rows);
+        kcfg.enforce_single_pass_cap = cfg_.enforce_single_pass_cap;
+        kcfg.physics                 = knapsack_physics();
+        KnapsackKAllocator alloc(kcfg);
+        return alloc.allocate(streams, n_streams, p_cold_ewma_);
+    }
+
+    void set_knapsack_enabled(bool on) noexcept { knapsack_enabled_ = on; }
+    bool knapsack_enabled() const noexcept { return knapsack_enabled_; }
+
+    void set_dead_rows_cfg(const DeadRowsTauConfig& c) noexcept { dead_rows_cfg_ = c; }
+    const DeadRowsTauConfig& dead_rows_cfg() const noexcept { return dead_rows_cfg_; }
+
+    void set_copy_first_cfg(const ds41::copy_first::CopyFirstConfig& c) noexcept { copy_first_cfg_ = c; }
+    const ds41::copy_first::CopyFirstConfig& copy_first_cfg() const noexcept { return copy_first_cfg_; }
+
     // Canonical lockstep state digest across both ranks (identical inputs -> bit-identical digest!).
     uint64_t digest_u64() const noexcept {
         uint64_t h = detail::kFnvOffset;
@@ -447,6 +493,9 @@ private:
     uint64_t       total_steps_         = 0ULL;
     uint64_t       total_lookups_       = 0ULL;
     uint64_t       total_misses_        = 0ULL;
+    bool           knapsack_enabled_    = true;
+    DeadRowsTauConfig dead_rows_cfg_{};
+    ds41::copy_first::CopyFirstConfig copy_first_cfg_{};
 };
 
 } // namespace ds41::tp2

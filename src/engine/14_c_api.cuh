@@ -883,7 +883,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->draft_max_k = std::max(
                 min_draft_max, std::min(parsed_draft_max, ds41::runtime::kMaxSpecK));
 
-            // Initialize TP=2 NVMe-aware Dynamic-K governor when world_size == 2 & offload active.
+            // Initialize TP=2 NVMe-aware Dynamic-K governor + Stage B W3 Knapsack K,
+            // Pre-L0 dead_rows_tau, and COPY_FIRST fast-path when world_size == 2 & offload active.
             if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
                 ds41::tp2::DynamicKConfig dk_cfg{};
                 dk_cfg.base_max_k = static_cast<uint32_t>(
@@ -893,7 +894,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     dk_cfg.min_layer_cap = rt_min_cap;
                 }
                 eng->tp2_dynamic_k.reset(dk_cfg);
+                eng->tp2_dynamic_k.set_knapsack_enabled(
+                    ds41::tp2::knapsack_k_enabled_from_env(static_cast<int>(cfg->world_size), true));
+                eng->tp2_dynamic_k.set_dead_rows_cfg(
+                    ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), true));
+                eng->tp2_dynamic_k.set_copy_first_cfg(
+                    ds41::copy_first::CopyFirstConfig::from_env(static_cast<int>(cfg->world_size), true));
                 eng->tp2_dynamic_k_active = true;
+            } else {
+                eng->tp2_dynamic_k.set_dead_rows_cfg(
+                    ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), false));
+                eng->tp2_dynamic_k.set_copy_first_cfg(
+                    ds41::copy_first::CopyFirstConfig::from_env(static_cast<int>(cfg->world_size), false));
             }
 
             // Calibrate MeasuredStepCurve BEFORE StartupAgreement, NVMe startup vote, and the
@@ -1781,10 +1793,16 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 static_cast<unsigned long long>(eng->startup_digest));
             if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%u/%u TP2 NVMe offload ACTIVE (min_layer_cap=%u, dynamic_k=%d, base_k=%d, residency_digest=0x%016llx)\n",
+                    "[ds41_engine] rank=%u/%u TP2 NVMe offload ACTIVE (min_layer_cap=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, base_k=%d, residency_digest=0x%016llx)\n",
                     cfg->rank, cfg->world_size,
                     eng->tp4_runtime.tp2_min_layer_cap(),
                     eng->tp2_dynamic_k_active ? 1 : 0,
+                    eng->tp2_dynamic_k.knapsack_enabled() ? 1 : 0,
+                    eng->tp2_dynamic_k.dead_rows_cfg().tau,
+                    eng->tp2_dynamic_k.copy_first_cfg().enabled ? 1 : 0,
+                    eng->slice.cfg.dual_regime.enabled ? 1 : 0,
+                    eng->slice.cfg.packed_short.enabled ? 1 : 0,
+                    eng->slice.cfg.suffix_replay.enabled ? 1 : 0,
                     eng->spec_k,
                     static_cast<unsigned long long>(eng->tp4_runtime.tp2_residency_digest_u64()));
             }
@@ -4535,6 +4553,17 @@ ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* o
     } catch (...) {
         return DS41_ERR_INTERNAL;
     }
+}
+
+// Stage B W3: Set TCP_NODELAY on HTTP SSE / control sockets to eliminate Nagle latency
+// spikes on streaming token delivery (Credit: MiaAI-Lab patch 0078, Apache-2.0).
+ds41_status_t ds41_socket_set_tcp_nodelay(int fd) {
+    if (fd < 0) return DS41_ERR_INVALID_ARG;
+    const int one = 1;
+    if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
+        return DS41_ERR_INTERNAL;
+    }
+    return DS41_OK;
 }
 
 } // extern "C"
