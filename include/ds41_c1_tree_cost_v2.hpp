@@ -56,6 +56,7 @@ struct TreeCostV2Config {
     bool   closed_loop     = true;
     bool   bias_correct    = true;
     bool   plant_id        = false;
+    bool   k8_unlocked     = false; // DS41_C1_K8_UNLOCK_TP3 (three ranks): K=8 needs no 5% lead for its first try
     double step_ms[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
     };
@@ -250,9 +251,11 @@ struct TreeCostV2Config {
         init_tps   = kDefaultInitTps * kDefaultStepMs[6] / step_ms[6]; // K = 5
     }
 
-    static TreeCostV2Config from_env(const tp3_cost::Scale& scale = {}) noexcept {
+    static TreeCostV2Config from_env(const tp3_cost::Scale& scale = {}, int world = 4) noexcept {
         TreeCostV2Config cfg{};
         cfg.scale_defaults(scale);
+        cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
+        if (cfg.k8_unlocked) cfg.step_ms[9] = cfg.step_ms[8] * tp3_cost::kM9OverM8;
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
@@ -328,6 +331,7 @@ struct TreeCostV2Config {
         mix_q4(c.min_tps);
         mix_q4(c.max_tps);
         mix_q4(c.plant_alpha);
+        if (c.k8_unlocked) mix_u64(0x4B38554E4C4F434BULL); // "K8UNLOCK"
         return h;
     }
 };

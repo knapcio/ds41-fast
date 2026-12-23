@@ -158,7 +158,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             std::fprintf(stderr, "[ds41_engine] DS41_TP3_COST_SCALE=1: draft planners use step times estimated for "
                          "three ranks where no measured value is set\n");
         }
-        eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env(ds41::m192_fast::mask(), eng->tp3_cost);
+        eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env(
+            ds41::m192_fast::mask(), eng->tp3_cost, static_cast<int>(cfg->world_size));
         if (eng->profiled_budget_cfg.table_rejected) {
             std::fprintf(stderr, "[ds41_engine] DS41_PROFILED_BUDGET_TABLE is malformed; using the built-in table\n");
         }
@@ -190,7 +191,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_tree_min_k     = ds41::gumbel_top8::env_c1_tree_min_k();
         eng->c1_tree_ratio_plan = ds41::gumbel_top8::env_c1_tree_ratio_plan(eng->batch_invariant_exact);
         eng->c1_routing_tree = ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE"));
-        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env(eng->tp3_cost);
+        eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env(eng->tp3_cost, static_cast<int>(cfg->world_size));
+        if (cfg->rank == 0 && (eng->profiled_budget_cfg.finish_weight > 0.0f || eng->c1_tree_cost_v2.k8_unlocked)) {
+            std::fprintf(stderr, "[ds41_engine] draft planners: DS41_BUDGET_FINISH_WEIGHT=%g, DS41_C1_K8_UNLOCK_TP3=%d "
+                         "(M=8 %.2f ms, M=9 %.2f ms)\n",
+                         static_cast<double>(eng->profiled_budget_cfg.finish_weight),
+                         eng->c1_tree_cost_v2.k8_unlocked ? 1 : 0,
+                         eng->c1_tree_cost_v2.step_ms[8], eng->c1_tree_cost_v2.step_ms[9]);
+        }
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
         eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env();
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
@@ -1210,6 +1218,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     constexpr uint32_t tp3_cost_tag = 0x54503343u; // "TP3C"
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                         &tp3_cost_tag, sizeof(tp3_cost_tag));
+                }
+                if (const float finish_weight = eng->profiled_budget_cfg.finish_weight; finish_weight > 0.0f) {
+                    constexpr uint32_t finish_tag = 0x46575431u; // "FWT1"
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &finish_tag, sizeof(finish_tag));
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
+                        &finish_weight, sizeof(finish_weight));
                 }
                 if (eng->c1_tree_cost_v2.enabled) {
                     const uint64_t tv2_digest = eng->c1_tree_cost_v2.digest_u64();

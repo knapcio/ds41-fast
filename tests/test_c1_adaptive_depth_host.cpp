@@ -1,4 +1,5 @@
 #include "ds41_c1_adaptive_depth.hpp"
+#include "ds41_c1_opt_tree.hpp"
 #include "ds41_startup_agree.hpp"
 
 #include <cassert>
@@ -6,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
+#include <vector>
 
 namespace {
 
@@ -320,6 +323,145 @@ void test_stage_b_verify_k_and_linear_k8() {
     assert(!ds41::c1::should_choose_linear_k8(high_p1, 8, e8, t8, cost_fast_m9, 0.0, nullptr, true));
 }
 
+TreeCostV2Config prices(int world, const char* unlock = nullptr) {
+    ::unsetenv("DS41_C1_K8_UNLOCK_TP3");
+    if (unlock) ::setenv("DS41_C1_K8_UNLOCK_TP3", unlock, 1);
+    const TreeCostV2Config c = TreeCostV2Config::from_env({}, world);
+    ::unsetenv("DS41_C1_K8_UNLOCK_TP3");
+    return c;
+}
+
+// Verify depth of a greedy draft of n tokens: the calls of 12_step_tp4.cuh for T = 0, in their order.
+int greedy_verify_k(int n, double conf, const TreeCostV2Config& cost, bool m9_tested) {
+    float  c[8];
+    double p1[8], p2[8];
+    bool   sibling_ok[8];
+    for (int j = 0; j < 8; ++j) {
+        c[j] = static_cast<float>(conf);
+        p1[j] = conf;
+        p2[j] = (1.0 - conf) * 0.6;
+        sibling_ok[j] = true;
+    }
+    ds41::c1::TreeRenewalState renewal;
+    renewal.reset(cost);
+    const int shipped = ds41::c1::select_verify_k_linear(n, c, cost, 0.0, nullptr, m9_tested, 8);
+    const auto tree = ds41::c1::plan_opt_tree(n, c, p1, p2, sibling_ok, 1, 64, renewal.current_hurdle_tps(cost), cost,
+                                              0.0, nullptr, ds41::c1::kOptTreeWeights, shipped);
+    if (!tree.valid) return shipped;
+    return ds41::c1::should_choose_linear_k8(tree.q, n, tree.expected_emit, tree.expected_ms, cost, 0.0, nullptr,
+                                             m9_tested) ? 8 : tree.k;
+}
+
+struct LadderRun {
+    int k8 = 0, first_k8 = -1;
+    std::vector<int> verified;
+};
+
+// 400 steps of one stream through the real width ladder and verify depth. `conf` is both the confidence of
+// every draft and the rate at which it is accepted.
+LadderRun run_ladder(double conf, const TreeCostV2Config& cost) {
+    const C1AdaptConfig cfg{};
+    C1AdaptiveDepthState st{};
+    st.reset(5);
+    std::mt19937_64 rng(8);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    LadderRun run;
+    for (int i = 0; i < 400; ++i) {
+        const int width = st.select_neural_width(cfg, cost, 5, 8, 0.0, 0.35);
+        const int k = greedy_verify_k(width, conf, cost, st.m9_tested);
+        run.verified.push_back(k);
+        if (k == 8 && ++run.k8 == 1) run.first_k8 = i;
+        int hits = 0;
+        while (hits < k && u(rng) < conf) ++hits;
+        st.observe_neural_step(k, hits, hits + 1, cost.primary_ms(k), 5, cfg);
+    }
+    return run;
+}
+
+// The trial that K=8 waited for never came: it needed a 5% lead that the built-in M=9 price rules out.
+void test_k8_reachable_at_three_ranks_only() {
+    const TreeCostV2Config four = prices(4), three = prices(3), three_off = prices(3, "0");
+    assert(!four.k8_unlocked && three.k8_unlocked && !three_off.k8_unlocked);
+    assert(!prices(4, "1").k8_unlocked); // the switch cannot reach four ranks
+
+    // Every draft accepted: today the stream stays at K=7 for good.
+    const LadderRun old = run_ladder(1.0, TreeCostV2Config{});
+    assert(old.k8 == 0 && old.verified.back() == 7);
+    assert(run_ladder(1.0, four).verified == old.verified);
+    assert(run_ladder(1.0, prices(4, "1")).verified == old.verified);
+    assert(run_ladder(1.0, three_off).verified == old.verified);
+    const LadderRun now = run_ladder(1.0, three);
+    std::printf("  perfect stream, 400 steps: K=8 on %d of them at four ranks, on %d at three (first at step %d)\n",
+                old.k8, now.k8, now.first_k8);
+    assert(now.k8 > 380 && now.first_k8 < 10);
+
+    // Confident drafts get there too. Ordinary ones stay where they were, step for step.
+    assert(run_ladder(0.98, three).k8 > 100);
+    for (double conf : {0.50, 0.60, 0.70, 0.80}) {
+        assert(run_ladder(conf, three).verified == run_ladder(conf, four).verified);
+    }
+    for (double conf : {0.50, 0.70, 0.80, 0.90, 0.95, 0.98, 0.99}) {
+        assert(run_ladder(conf, four).k8 == 0 && run_ladder(conf, three_off).k8 == 0);
+    }
+}
+
+// Each of the three gates by itself, before any K=8 step has run.
+void test_k8_gates_at_three_ranks() {
+    const TreeCostV2Config four = prices(4), three = prices(3);
+    const float  sure[8] = {.99f, .99f, .99f, .99f, .99f, .99f, .99f, .99f};
+    const double p1[8]   = {.99, .99, .99, .99, .99, .99, .99, .99};
+    const float  tail[8] = {.99f, .99f, .99f, .99f, .99f, .99f, .99f, .10f};
+    assert(ds41::c1::select_verify_k_linear(8, sure, four) == 7);
+    assert(ds41::c1::select_verify_k_linear(8, sure, three) == 8);
+    assert(ds41::c1::select_verify_k_linear(8, tail, three) == 7); // the eighth token has to be good itself
+    assert(!ds41::c1::should_choose_linear_k8(p1, 8, 7.75, 34.87, four));
+    assert(ds41::c1::should_choose_linear_k8(p1, 8, 7.75, 34.87, three));
+    assert(!ds41::c1::should_choose_linear_k8(p1, 7, 7.75, 34.87, three));
+
+    C1AdaptiveDepthState st{};
+    st.reset(5);
+    const C1AdaptConfig cfg{};
+    for (int i = 0; i < 16; ++i) st.observe_neural_step(7, 7, 8, 34.87, 5, cfg);
+    assert(!st.m9_tested && st.current_k == 8);
+    assert(!st.m9_passes_profitability_gate(four) && st.m9_passes_profitability_gate(three));
+    // The limits hold as before: DS41_C1_ADAPT_MAX_K=7, and three tokens left to generate.
+    C1AdaptConfig seven{};
+    seven.adapt_max_k = 7;
+    assert(st.select_neural_width(cfg, three, 5, 8) == 8);
+    assert(st.select_neural_width(seven, three, 5, 8) == 7);
+    assert(st.select_neural_width(cfg, three, 5, 3) == 3);
+    // An expensive measured ninth row keeps K=8 away, also without the 5%.
+    TreeCostV2Config dear = three;
+    assert(dear.apply_step_ms_spec("9:41.00"));
+    assert(!st.m9_passes_profitability_gate(dear) && ds41::c1::select_verify_k_linear(8, sure, dear) == 7);
+}
+
+// The 5% itself. With the same M=9 price a predicted gain of about 4% is refused until K=8 has run once, by
+// all three gates, unless K=8 is unlocked.
+void test_k8_unlock_drops_the_margin() {
+    const TreeCostV2Config open = prices(3);
+    TreeCostV2Config shut = open;
+    shut.k8_unlocked = false;
+
+    C1AdaptiveDepthState st{};
+    st.reset(5);
+    for (int i = 0; i < 16; ++i) st.neural_surv.observe(7, i < 11 ? 7 : 6);
+    assert(!st.m9_passes_profitability_gate(shut) && st.m9_passes_profitability_gate(open));
+    st.m9_tested = true;
+    assert(st.m9_passes_profitability_gate(shut) && st.m9_passes_profitability_gate(open));
+
+    const float  conf[8] = {.9f, .9f, .9f, .9f, .9f, .9f, .9f, .9f};
+    const double p1[8]   = {.9, .9, .9, .9, .9, .9, .9, .9};
+    double e7 = 1.0, reach = 1.0;
+    for (int j = 0; j < 7; ++j) e7 += reach *= p1[j];
+    for (const bool tested : {false, true}) {
+        assert(ds41::c1::select_verify_k_linear(8, conf, shut, 0.0, nullptr, tested) == (tested ? 8 : 7));
+        assert(ds41::c1::select_verify_k_linear(8, conf, open, 0.0, nullptr, tested) == 8);
+        assert(ds41::c1::should_choose_linear_k8(p1, 8, e7, 34.87, shut, 0.0, nullptr, tested) == tested);
+        assert(ds41::c1::should_choose_linear_k8(p1, 8, e7, 34.87, open, 0.0, nullptr, tested));
+    }
+}
+
 void test_pld_selection_economics_and_cooldown() {
     C1AdaptConfig cfg{};
     cfg.pld_enabled    = true;
@@ -433,6 +575,9 @@ int main() {
     test_censored_survival();
     test_stage_a_escalation_fallback_cooldown_and_m9();
     test_stage_b_verify_k_and_linear_k8();
+    test_k8_reachable_at_three_ranks_only();
+    test_k8_gates_at_three_ranks();
+    test_k8_unlock_drops_the_margin();
     test_pld_selection_economics_and_cooldown();
     test_spec_stats_accounting();
     std::puts("test_c1_adaptive_depth_host: ALL PASSED");

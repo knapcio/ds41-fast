@@ -54,6 +54,8 @@ These switches matter only with three Sparks, or work differently there. None of
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | `327680` | From this size on the attention all-reduce takes two rounds instead of one hop. 20,480 bytes are one row, so the default is 16 rows. The MoE all-reduce has its own limit, `DS41_DECODE_RSAG_MIN_BYTES`, `524288` (26 rows) |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | `1` holds the weight prefetch of the two-round MoE all-reduce back until the first round is done |
 | `DS41_TP3_COST_SCALE` | `0` | `1` plans draft trees with estimated step times for three ranks instead of those measured on four |
+| `DS41_BUDGET_FINISH_WEIGHT` | `1` | At 2 or more streams, the request that will finish last gets more of the drafts. `0` counts all requests the same, as four Sparks do; up to `3` is allowed |
+| `DS41_C1_K8_UNLOCK_TP3` | `1` | A single stream with reliable drafts verifies eight at once instead of seven. `0` turns it off |
 | `DS41_TP3_ROUTER_ONE_WAVE` | `3` | Up to 32 rows, the router and shared-expert launch fits on 48 SMs in one wave (`1` = 1–16 rows five-per-SM, `2` = 17–32 rows 16-column tiles, `3` = both, `0` = old grid). The output stays bit-identical |
 | `DS41_DECODE_ATTN_HEAD_SPLIT` | `auto` | From 8 rows on, ranks 0 and 1 run their 24 heads as two overlapping blocks of 16. `8` runs three blocks of 8 instead |
 

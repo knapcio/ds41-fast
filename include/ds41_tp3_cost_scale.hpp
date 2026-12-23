@@ -36,4 +36,17 @@ inline Scale from_env(int world) noexcept {
     return world == 3 && v && std::strcmp(v, "1") == 0 ? kThreeRanks : Scale{};
 }
 
+// DS41_C1_K8_UNLOCK_TP3 (default on, three ranks only): lets a single stream verify eight drafts.
+//
+// K=8 has to beat K=7 by 5% until one K=8 step has run, and only a K=8 step counts as that trial. The
+// built-in M=9 price is a cautious guess that caps the gain near 1-2%, so the trial never comes. At three
+// ranks M=9 costs 3.5% more than M=8, which is what the few M=9 steps in the logs suggest, and K=8 competes
+// with K=7 on equal terms. Four ranks keep the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
+inline constexpr double kM9OverM8 = 36.10 / 34.87;
+
+inline bool k8_unlock_from_env(int world) noexcept {
+    const char* v = std::getenv("DS41_C1_K8_UNLOCK_TP3");
+    return world == 3 && (!v || !*v || std::strcmp(v, "1") == 0);
+}
+
 } // namespace ds41::tp3_cost

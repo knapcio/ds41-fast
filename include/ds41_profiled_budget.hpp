@@ -13,6 +13,9 @@
 // The choice only changes speed: under shared-Gumbel or greedy verify each committed token is the
 // target's own draw at that position, whichever rows are computed.
 //
+// With DS41_BUDGET_FINISH_WEIGHT the tokens of a request count less the sooner it will finish
+// (finish_weights below), so the drafts go to the request that the others would have to wait for.
+//
 // The graph-size objective follows DeepSeek's DeepInfer (MIT), csrc/engine/mtp_varlen.hpp. This is an
 // independent implementation; DeepInfer's online latency correction is deliberately not used.
 
@@ -236,16 +239,54 @@ struct CostTable {
     }
 };
 
+// DS41_BUDGET_FINISH_WEIGHT: exponent of finish_weights(). On at three ranks, off elsewhere.
+inline constexpr float kThreeRankFinishWeight = 1.0f;
+inline constexpr float kMaxFinishWeight       = 3.0f;
+
+inline float finish_weight_from_env(int world) noexcept {
+    const float def = world == 3 ? kThreeRankFinishWeight : 0.0f;
+    const char* v = std::getenv("DS41_BUDGET_FINISH_WEIGHT");
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    const float x = std::strtof(v, &end);
+    if (end == v || *end != '\0' || !std::isfinite(x)) return def;
+    return std::clamp(x, 0.0f, kMaxFinishWeight);
+}
+
+// Committed tokens per decode step of one request.
+struct EmitRate {
+    float value = 2.5f;
+    void observe(int emitted) noexcept {
+        value = std::max(1.0f, value + 0.1f * (static_cast<float>(emitted) - value));
+    }
+};
+
+// What a token of each request is worth: 1 for the one with the most decode steps left, down to
+// exp(-beta) for one that is about to finish. remaining = tokens up to max_tokens.
+inline std::vector<float> finish_weights(const std::vector<int32_t>& remaining, const std::vector<EmitRate>& rate,
+                                         float beta) {
+    std::vector<float> w(remaining.size());
+    float longest = 0.0f;
+    for (size_t b = 0; b < w.size(); ++b) {
+        w[b] = static_cast<float>(std::max<int32_t>(0, remaining[b])) / std::max(1.0f, rate[b].value);
+        longest = std::max(longest, w[b]);
+    }
+    for (float& f : w) f = longest > 0.0f ? std::exp(beta * (f / longest - 1.0f)) : 1.0f;
+    return w;
+}
+
 struct Config {
     bool      enabled        = false;     // DS41_PROFILED_BUDGET (default off; enabled by DS41_CONC_UNIFY=1)
     bool      sweep          = false;     // DS41_PROFILED_BUDGET_SWEEP (calibration only: cycles Q and logs step times)
     int       max_batch      = kMaxBatch; // DS41_PROFILED_BUDGET_MAX_C (default 16; 64 under DS41_CONC_UNIFY=1)
     int       max_rows       = kMaxRows;  // DS41_PROFILED_BUDGET_MAX_M (default 64; 192 under DS41_CONC_UNIFY=1; independent of CertINT8)
     bool      table_rejected = false;
+    float     finish_weight  = 0.0f;      // DS41_BUDGET_FINISH_WEIGHT (0..3; default 1 at three ranks, else 0 = off)
     CostTable cost{};
 
     // The M192 mask is the one the kernels use, read once per process (ds41_decode_m192_fast.hpp).
-    static Config from_env(unsigned m192_mask = ds41::m192_fast::mask(), const tp3_cost::Scale& scale = {}) noexcept {
+    static Config from_env(unsigned m192_mask = ds41::m192_fast::mask(), const tp3_cost::Scale& scale = {},
+                           int world = 4) noexcept {
         Config c;
         const auto cu = ds41::conc_unify::EffectiveConfig::from_env();
         c.enabled   = cu.profiled_budget_enabled;
@@ -254,6 +295,7 @@ struct Config {
         c.max_rows  = cu.profiled_budget_max_m;
         c.cost.wide = (m192_mask & ds41::m192_fast::kCostKnots) != 0u;
         c.cost.scale(scale);
+        c.finish_weight = finish_weight_from_env(world);
         if (const char* v = std::getenv("DS41_PROFILED_BUDGET_TABLE"); v && *v) c.table_rejected = !c.cost.parse(v);
         return c;
     }
@@ -291,15 +333,17 @@ inline float accept_probability(float pi, float conf, float temperature, int dep
 struct Plan {
     std::vector<int> drafts;       // rows to verify per request, beyond its root
     int   rows     = 0;            // Q
-    float expected = 0.0f;         // expected committed tokens
+    float expected = 0.0f;         // expected committed tokens, each times its request's weight if there are any
     float step_ms  = 0.0f;         // table cost of Q
 };
 
 // `survival[b][d]`: probability that drafts 0..d of request b are all accepted. Values are clamped to
 // be non-increasing in d, so the d-th row of a request is never taken before its (d-1)-th.
 // `epoch` rotates ties between requests. `sweep` ignores the objective and cycles through the sizes.
+// `weight`: one positive value per request (finish_weights), or null to count every token the same.
 inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth, int row_cap,
-                 float mean_ctx, uint64_t epoch, const CostTable& cost, bool sweep = false) {
+                 float mean_ctx, uint64_t epoch, const CostTable& cost, bool sweep = false,
+                 const std::vector<float>* weight = nullptr) {
     const int B = static_cast<int>(survival.size());
     Plan best;
     best.drafts.assign(static_cast<size_t>(B), 0);
@@ -315,8 +359,13 @@ inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth,
     const int cap   = std::max(B, std::min({available, row_cap, kExtMaxRows}));
     const int first = static_cast<int>(epoch % static_cast<uint64_t>(B));
 
+    double expected = B;
+    if (weight) {
+        expected = 0.0;
+        for (const float w : *weight) expected += w;
+    }
     best.rows     = B;
-    best.expected = static_cast<float>(B);
+    best.expected = static_cast<float>(expected);
     best.step_ms  = cost.step_ms(B, B, drafting, mean_ctx);
     int target = 0;
     if (sweep) {
@@ -332,25 +381,27 @@ inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth,
 
     std::vector<int>   cur(static_cast<size_t>(B), 0);
     std::vector<float> prev(static_cast<size_t>(B), 1.0f);
-    double expected = B;
     for (int rows = B + 1; rows <= cap; ++rows) {
-        int   win   = -1;
-        float win_p = 0.0f;
+        int   win       = -1;
+        float win_p     = 0.0f;
+        float win_value = 0.0f; // win_p times the request's weight
         for (int i = 0; i < B; ++i) {
             const size_t b = static_cast<size_t>((i + first) % B);
             const int    d = cur[b];
             if (d >= max_depth || d >= static_cast<int>(survival[b].size())) continue;
             const float raw = survival[b][static_cast<size_t>(d)];
             const float p   = std::isfinite(raw) ? std::max(0.0f, std::min(raw, prev[b])) : 0.0f;
-            if (win < 0 || p > win_p || (p == win_p && d < cur[static_cast<size_t>(win)])) {
-                win   = static_cast<int>(b);
-                win_p = p;
+            const float value = weight ? (*weight)[b] * p : p;
+            if (win < 0 || value > win_value || (value == win_value && d < cur[static_cast<size_t>(win)])) {
+                win       = static_cast<int>(b);
+                win_p     = p;
+                win_value = value;
             }
         }
-        if (win < 0 || (win_p <= 0.0f && !sweep)) break;
+        if (win < 0 || (win_value <= 0.0f && !sweep)) break;
         ++cur[static_cast<size_t>(win)];
         prev[static_cast<size_t>(win)] = win_p;
-        expected += win_p;
+        expected += win_value;
         if (sweep) {
             if (rows > target) break;
             if (!feasible_rows_ext(rows, cap)) continue;

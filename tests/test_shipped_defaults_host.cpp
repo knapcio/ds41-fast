@@ -264,6 +264,12 @@ std::vector<Row> table() {
         {"DS41_PREFILL_SLICE_LOG", "0", kTest, [] { return b(ds41::prefill_slice::Config::from_env().log); }},
         {"DS41_PROFILED_BUDGET_SWEEP", "0", kTest, [] { return b(ds41::profiled_budget::Config::from_env().sweep); }},
         {"DS41_TP3_COST_SCALE", "0", kOptIn, [] { return b(ds41::tp3_cost::from_env(3).on()); }},
+        {"DS41_BUDGET_FINISH_WEIGHT", "0", kOptIn, [] {
+            const auto beta = [](int world) { return ds41::profiled_budget::Config::from_env(0u, {}, world).finish_weight; };
+            return beta(3) == 1.0f ? n(static_cast<long long>(beta(4))) : std::string("not 1 on three nodes"); }},
+        {"DS41_C1_K8_UNLOCK_TP3", "1", kOn, [] {
+            const auto on = [](int world) { return ds41::c1::TreeCostV2Config::from_env({}, world).k8_unlocked; };
+            return on(4) ? std::string("on at four nodes") : b(on(3)); }},
         {"DS41_NVME_KV_VERIFY", "0", kTest, [] { return b(ds41::nvme_kv::TierConfig::from_env().verify_device); }},
         {"DS41_VISION_CACHE_VERIFY", "0", kTest, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_VERIFY\", 0) != 0"},
         {"DS41_ENGRAM_STALL_LOG", "0", kTest, {}, "src/engine/07_engram_store.cuh", "stall_log_ = ds41::explicit_opt_in(\"DS41_ENGRAM_STALL_LOG\")"},

@@ -689,6 +689,44 @@ void test_three_rank_prices() {
     test_branch_and_bound_exact_oracle(tp3::kThreeRanks);
 }
 
+// DS41_C1_K8_UNLOCK_TP3: at three ranks only M=9 gets another price, and four ranks see nothing of it.
+void test_three_rank_k8_unlock() {
+    clear_v2_env();
+    unsetenv("DS41_C1_K8_UNLOCK_TP3");
+    const TreeCostV2Config four = TreeCostV2Config::from_env();
+    assert(!four.k8_unlocked && four.step_ms[9] == 38.50);
+    assert(four.digest_u64() == 0xa7e8257f75ec951fULL); // of the release before the switch
+    for (const char* v : {"", "0", "1", "junk"}) {
+        setenv("DS41_C1_K8_UNLOCK_TP3", v, 1);
+        for (int world : {1, 2, 4}) {
+            const auto c = TreeCostV2Config::from_env({}, world);
+            assert(!c.k8_unlocked && c.step_ms[9] == 38.50 && c.digest_u64() == four.digest_u64());
+        }
+        // Anything but unset, empty and "1" switches it off, and then three ranks plan like four.
+        const auto c3 = TreeCostV2Config::from_env({}, 3);
+        assert(c3.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
+        assert((c3.digest_u64() == four.digest_u64()) == !c3.k8_unlocked);
+    }
+    unsetenv("DS41_C1_K8_UNLOCK_TP3");
+
+    const auto three = TreeCostV2Config::from_env({}, 3);
+    assert(three.k8_unlocked && three.step_ms[9] == 36.10);
+    for (int m = 1; m <= 8; ++m) assert(three.step_ms[m] == four.step_ms[m]);
+    assert(three.sibling_ms == four.sibling_ms && three.cont_ms == four.cont_ms && three.init_tps == four.init_tps);
+
+    // With the scaled three-rank prices the ninth row keeps its ratio, and a measured price wins.
+    const auto scaled = TreeCostV2Config::from_env(ds41::tp3_cost::kThreeRanks, 3);
+    assert(std::fabs(scaled.step_ms[9] / scaled.step_ms[8] - ds41::tp3_cost::kM9OverM8) < 1e-4);
+    setenv("DS41_C1_TREE_COST_V2_MS", "9:39.25", 1);
+    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 39.25);
+    // The same prices with and without the switch still plan differently, so ranks must agree on it.
+    const uint64_t on = TreeCostV2Config::from_env({}, 3).digest_u64();
+    setenv("DS41_C1_K8_UNLOCK_TP3", "0", 1);
+    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 39.25 && TreeCostV2Config::from_env({}, 3).digest_u64() != on);
+    unsetenv("DS41_C1_K8_UNLOCK_TP3");
+    clear_v2_env();
+}
+
 } // namespace
 
 int main() {
@@ -701,6 +739,7 @@ int main() {
     test_plant_id_and_binv_determinism();
     test_env_and_startup_digest_sensitivity();
     test_three_rank_prices();
+    test_three_rank_k8_unlock();
     std::puts("test_c1_tree_cost_v2_host: ALL PASSED");
     return 0;
 }
