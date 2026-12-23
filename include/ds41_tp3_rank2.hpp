@@ -82,11 +82,11 @@ constexpr uint64_t startup_tag(bool l14, bool mhc) noexcept {
 }
 
 // --- DS41_TP3_ROUTER_RANK2 ---------------------------------------------------
-// Three ranks only, ignored elsewhere. "1" (default): decode passes of 1..16 rows. "2": 1..32 rows. "0": off.
+// Three ranks only, ignored elsewhere. "2" (default): decode passes of 1..32 rows. "1": 1..16 rows. "0": off.
 inline constexpr const char* kRouterEnv = "DS41_TP3_ROUTER_RANK2";
 inline constexpr int kRouterRank    = 2;
 inline constexpr int kRouterRows    = 16;
-inline constexpr int kRouterMaxRows = 32; // with "2", where the co-scheduled grid takes its last one-wave layout
+inline constexpr int kRouterMaxRows = 32; // default ("2"), where the co-scheduled grid takes its last one-wave layout
 
 constexpr bool router_recognised(const char* v) noexcept {
     return v == nullptr || v[0] == '\0' || (v[0] >= '0' && v[0] <= '2' && v[1] == '\0');
@@ -94,8 +94,8 @@ constexpr bool router_recognised(const char* v) noexcept {
 // The most rows a pass may have to be routed on rank 2. 0 is off, also for a value that is not recognised.
 constexpr int parse_router_rows(const char* v) noexcept {
     if (!router_recognised(v)) return 0;
-    if (v == nullptr || v[0] == '\0' || v[0] == '1') return kRouterRows;
-    return v[0] == '2' ? kRouterMaxRows : 0;
+    if (v == nullptr || v[0] == '\0' || v[0] == '2') return kRouterMaxRows;
+    return v[0] == '1' ? kRouterRows : 0;
 }
 inline int router_requested_rows(int world) noexcept { return applies(world) ? parse_router_rows(std::getenv(kRouterEnv)) : 0; }
 inline bool router_requested(int world) noexcept { return router_requested_rows(world) > 0; }

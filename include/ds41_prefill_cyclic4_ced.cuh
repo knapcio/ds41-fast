@@ -183,11 +183,11 @@ inline bool env_ced_cyclic4_sp() noexcept {
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
-// The cyclic tail for three ranks, opt-in. Unset, empty and 0: the block tail, which moves rows at L20/24/28/32.
+// The cyclic tail for three ranks, default ON (unset/empty/1). "0"/"false"/"no": the block tail, which moves rows at L20/24/28/32.
 inline constexpr const char* kTp3Cyclic3Env = "DS41_TP3_CYCLIC3_CED";
 inline bool env_tp3_cyclic3_ced() noexcept {
     const char* v = std::getenv(kTp3Cyclic3Env);
-    if (!v || !*v) return false;
+    if (!v || !*v) return true;
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 

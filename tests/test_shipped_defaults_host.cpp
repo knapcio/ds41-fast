@@ -149,12 +149,11 @@ std::vector<Row> table() {
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
         {"DS41_TP3_RANK2_BALANCE", "0", kOptIn, [] { return b(ds41::tp3_rank2::enabled(3)); }},
-        {"DS41_TP3_ROUTER_RANK2", "1", kOn, [] {
-            // "1" is 16 rows. "2" (32 rows) stays opt-in until it has run on three nodes.
+        {"DS41_TP3_ROUTER_RANK2", "2", kOn, [] {
             if (ds41::tp3_rank2::router_requested(4)) return std::string("on at four nodes");
             const int rows = ds41::tp3_rank2::router_requested_rows(3);
-            return rows == 16 ? std::string("1") : n(rows) + " rows"; }},
-        {"DS41_TP3_CYCLIC3_CED", "0", kOptIn, [] { return b(ds41::cyclic4_ced::cyclic_tail_on(3, 16384)); }},
+            return rows == 32 ? std::string("2") : n(rows) + " rows"; }},
+        {"DS41_TP3_CYCLIC3_CED", "1", kOn, [] { return b(ds41::cyclic4_ced::cyclic_tail_on(3, 16384)); }},
         {"DS41_TP3_QTAIL_HEADS", "auto", kOn, [] {
             const auto p = ds41::tp3_rank2::qtail_from_env(3);
             return (!ds41::tp3_rank2::qtail_from_env(4).on() && p.narrow == 6 && p.wide == 4) ? std::string("auto") : std::string("other"); }},
@@ -243,7 +242,7 @@ std::vector<Row> table() {
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
         {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
-        {"DS41_VISION_VIT_MMA", "0", kOptIn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
+        {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
         {"DS41_VISION_ASYNC", "0", kOptIn, [] { return b(ds41::vision_job::env_enabled()); }},
         {"DS41_VISION_ASYNC_QUANTUM_MS", "40", kValue, [] { return n(ds41::vision_job::env_quantum_ms()); }},
         {"DS41_SYNC_OVERLAP_AUTOSEED", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_overlap_autoseed()); }},
@@ -284,7 +283,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_PAIRED_32K_W1W3", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},
         {"DS41_PREFILL_W1W3_PIPE", "1", kOn, [] { return b(ds41::prefill_w1w3_p24d::env_w1w3_pipe()); }},
         {"DS41_PREFILL_W1W3_PIPE_SINGLE", "1", kOn, [] { return b(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single()); }},
-        {"DS41_PREFILL_FA_FAST_START", "0", kOptIn, [] { return n(ds41::prefill_cqsp64::env_prefill_fa_fast_start()); }},
+        {"DS41_PREFILL_FA_FAST_START", "3", kOn, [] { return n(ds41::prefill_cqsp64::env_prefill_fa_fast_start()); }},
         {"DS41_PREFILL_28B_UNBLOCKED_C1", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_unblocked_c1()); }},
         {"DS41_PF_SCRATCH", "1", kOn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
         {"DS41_HOST_WFET", "0", kOptIn, [] { return b(ds41::arm64_wfet::parse_enable_str(std::getenv("DS41_HOST_WFET"))); }},

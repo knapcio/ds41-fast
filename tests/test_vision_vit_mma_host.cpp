@@ -19,16 +19,16 @@
 namespace vm = ds41::vision_vit_mma;
 
 static void test_env() {
-    for (const char* off : {"", "0", "true", "on", "2", "11", " 1", "1 ", "-1"}) assert(!vm::enabled_from_str(off));
-    assert(!vm::enabled_from_str(nullptr) && vm::enabled_from_str("1"));
+    for (const char* off : {"0", "true", "on", "2", "11", " 1", "1 ", "-1"}) assert(!vm::enabled_from_str(off));
+    assert(vm::enabled_from_str(nullptr) && vm::enabled_from_str("") && vm::enabled_from_str("1"));
     ::unsetenv("DS41_VISION_VIT_MMA");
-    assert(!vm::env_enabled()); // ships off
+    assert(vm::env_enabled()); // default ON
     ::setenv("DS41_VISION_VIT_MMA", "0", 1);
     assert(!vm::env_enabled());
     ::setenv("DS41_VISION_VIT_MMA", "1", 1);
     assert(vm::env_enabled());
     ::unsetenv("DS41_VISION_VIT_MMA");
-    std::printf("[PASS] test_env (opt-in, only \"1\" enables)\n");
+    std::printf("[PASS] test_env (default ON; \"0\" or malformed disables)\n");
 }
 
 // Marks the rows a launch writes, by the rule of the kernel: block x, warp w, row r -> begin + 128x + 32w + r < end.

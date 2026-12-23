@@ -24,8 +24,8 @@ namespace ds41::vision_vit_mma {
 inline constexpr uint32_t kQueryTile = 128u; // 4 warps x 32 rows
 inline constexpr uint32_t kKeyTile   = 64u;
 
-// Strict opt-in, as DS41_VISION_TP: only the literal "1" enables.
-inline bool enabled_from_str(const char* val) noexcept { return val != nullptr && std::strcmp(val, "1") == 0; }
+// Default ON (unset, empty, or "1" enable; "0" or anything else disables).
+inline bool enabled_from_str(const char* val) noexcept { return val == nullptr || val[0] == '\0' || std::strcmp(val, "1") == 0; }
 inline bool env_enabled() noexcept { return enabled_from_str(std::getenv("DS41_VISION_VIT_MMA")); }
 
 struct QueryRange {

@@ -457,7 +457,8 @@ void test_switch() {
     };
     CHECK(std::strcmp(c4::kTp3Cyclic3Env, "DS41_TP3_CYCLIC3_CED") == 0);
     unsetenv("DS41_CED_CYCLIC4_SP");
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "false", "no"}) CHECK(!with(v, 3, 16384));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) CHECK(with(v, 3, 16384));
+    for (const char* v : {"0", "false", "no"}) CHECK(!with(v, 3, 16384));
     CHECK(with("1", 3, 16384) && with("1", 3, 8192) && with("1", 3, 4096));
     for (const char* v : {static_cast<const char*>(nullptr), "0", "1"}) {
         CHECK(with(v, 4, 16384) && with(v, 4, 1024)); // four ranks do not read it

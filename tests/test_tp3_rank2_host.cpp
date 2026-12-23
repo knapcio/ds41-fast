@@ -316,9 +316,9 @@ static uint64_t fnv(uint64_t h, uint64_t tag) { // the fold of src/engine/14_c_a
 static void test_router_flag() {
     CHECK(std::strcmp(r2::kRouterEnv, "DS41_TP3_ROUTER_RANK2") == 0 && std::strcmp(r2::kRouterEnv, r2::kEnv) != 0);
     ::unsetenv(r2::kRouterEnv);
-    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && r2::router_requested_rows(w) == (w == 3 ? 16 : 0) && !r2::enabled(w));
+    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && r2::router_requested_rows(w) == (w == 3 ? 32 : 0) && !r2::enabled(w));
     ::setenv(r2::kRouterEnv, "", 1);
-    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && r2::router_requested_rows(w) == (w == 3 ? 16 : 0));
+    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && r2::router_requested_rows(w) == (w == 3 ? 32 : 0));
     ::setenv(r2::kEnv, "1", 1); // the other switch does not turn this one back on when explicitly 0
     ::setenv(r2::kRouterEnv, "0", 1);
     for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w));
