@@ -2532,10 +2532,12 @@ public:
         std::function<void()> on_complete = nullptr,
         std::string* err_out = nullptr
     );
+    bool ensure_async_ckpt_stage(const ds41::sync_opt::AsyncCkptLayout& lay, std::string* err_out = nullptr);
     bool finish_pending_async_checkpoint(std::string* err_out = nullptr);
     bool cancel_pending_async_checkpoint(int slot_id) noexcept;
     bool has_pending_async_checkpoint() const noexcept { return async_ckpt_fsm_.active; }
     bool a7_async_ckpt_enabled() const noexcept { return a7_async_ckpt_enabled_; }
+    bool a6_overlap_autoseed_enabled() const noexcept { return a6_overlap_autoseed_enabled_; }
     bool async_ckpt_faulted() const noexcept { return async_ckpt_faulted_; }
     bool restore_slot_state(
         int slot_id,

@@ -624,6 +624,16 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
+    if (a7_async_ckpt_enabled_) {
+        const auto lay = ds41::sync_opt::compute_async_ckpt_layout(
+            kv_pool_.num_layers(), kSwaWindow, kHeadDim, kHiddenSize, dspark_num_taps_,
+            weights_->has_dspark() ? weights_->dspark().num_layers : 0);
+        if (!lay.valid || !ensure_async_ckpt_stage(lay, err_out)) {
+            if (err_out && err_out->empty()) *err_out = "Invalid async checkpoint staging layout";
+            destroy();
+            return false;
+        }
+    }
 
     // Pass 16J Target 2: Persistent pinned host staging buffers for zero-alloc forward_tokens H2D/D2H
     {

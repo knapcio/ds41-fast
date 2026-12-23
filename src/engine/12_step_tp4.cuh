@@ -401,15 +401,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Guard A8 batched exact-prefix sampling when any pending exact-prefix hit has an active
     // json_schema grammar: fall back to the per-slot grammar-masked path cleanly.
     bool any_exact_hit_grammar = false;
+    int exact_hits = 0;
     for (uint64_t id : req_ids) {
         auto it = engine->reqs.find(id);
-        if (it != engine->reqs.end() && !it->second.cancelled &&
-            it->second.exact_prefix_hit_pending_sample && it->second.grammar.active()) {
-            any_exact_hit_grammar = true;
-            break;
-        }
+        if (it == engine->reqs.end() || it->second.cancelled || !it->second.exact_prefix_hit_pending_sample) continue;
+        ++exact_hits;
+        any_exact_hit_grammar = any_exact_hit_grammar || it->second.grammar.active();
     }
-        if (ds41::sync_opt::env_sync_batch_prefix_sample() && !any_exact_hit_grammar) {
+    if (ds41::sync_opt::use_batch_prefix_sample(engine->batch_prefix_sample, exact_hits, any_exact_hit_grammar)) {
         std::vector<uint64_t> hit_ids;
         std::vector<int32_t> hit_slots;
         std::vector<int32_t> hit_positions;

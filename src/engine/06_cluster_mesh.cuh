@@ -2737,10 +2737,16 @@ public:
             std::memcpy(p, &wsp, sizeof(wsp));
             p += sizeof(wsp);
         }
+        // Same channel as the one-slot command: at most 2,068 bytes, so RDMA takes it whole. TCP runs
+        // over the management network, whose load would then show up in every cached first token.
+        const bool force_tcp = force_tcp_next_ctrl_;
         force_tcp_next_ctrl_ = false;
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        if (force_tcp) {
+            const auto tx_dl = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+            return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        }
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false);
     }
 
     static constexpr uint32_t kBvFlagHasSparseFork = 0x100u;

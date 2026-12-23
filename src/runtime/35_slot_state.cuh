@@ -161,6 +161,38 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
     return true;
 }
 
+// Staging of A7: 5.4 MiB pinned and up to 0.4 MiB on the GPU. init() reserves the largest layout, so
+// that no request pays for the allocation and a failure stops the start instead of a running cluster.
+bool Ds41Tp4Runtime::ensure_async_ckpt_stage(const ds41::sync_opt::AsyncCkptLayout& lay, std::string* err_out) {
+    if (h_ckpt_stage_cap_ < lay.total_bytes) {
+        if (h_ckpt_stage_) {
+            (void)cudaFreeHost(h_ckpt_stage_);
+            h_ckpt_stage_ = nullptr;
+            h_ckpt_stage_cap_ = 0u;
+        }
+        if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_ckpt_stage_),
+                                      lay.total_bytes, cudaHostAllocDefault),
+                        "cudaHostAlloc h_ckpt_stage", err_out)) {
+            return false;
+        }
+        h_ckpt_stage_cap_ = lay.total_bytes;
+    }
+    if (d_ckpt_dspark_stage_elems_ < lay.dspark_elems) {
+        if (d_ckpt_dspark_stage_) {
+            (void)cudaFree(d_ckpt_dspark_stage_);
+            d_ckpt_dspark_stage_ = nullptr;
+            d_ckpt_dspark_stage_elems_ = 0u;
+        }
+        if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_ckpt_dspark_stage_),
+                                   lay.dspark_elems * sizeof(__nv_bfloat16)),
+                        "cudaMalloc d_ckpt_dspark_stage", err_out)) {
+            return false;
+        }
+        d_ckpt_dspark_stage_elems_ = lay.dspark_elems;
+    }
+    return true;
+}
+
 bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
     int slot_id,
     SlotStateCheckpoint& out_snap,
@@ -208,36 +240,11 @@ bool Ds41Tp4Runtime::begin_async_checkpoint_slot_state(
         return false;
     }
 
-    if (h_ckpt_stage_cap_ < lay.total_bytes) {
-        if (h_ckpt_stage_) {
-            (void)cudaFreeHost(h_ckpt_stage_);
-            h_ckpt_stage_ = nullptr;
-            h_ckpt_stage_cap_ = 0u;
-        }
-        if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_ckpt_stage_),
-                                      lay.total_bytes, cudaHostAllocDefault),
-                        "cudaHostAlloc h_ckpt_stage", err_out)) {
-            return false;
-        }
-        h_ckpt_stage_cap_ = lay.total_bytes;
-    }
+    if (!ensure_async_ckpt_stage(lay, err_out)) return false;
 
     // Protect d_dspark_win_kv_ from Step #1 draft_dspark_block cache-miss repair write race:
     // serialize its D2D snapshot into private d_ckpt_dspark_stage_ on stream_ BEFORE ev_ckpt_ready_!
     if (dspark_n_mtp > 0) {
-        if (d_ckpt_dspark_stage_elems_ < lay.dspark_elems) {
-            if (d_ckpt_dspark_stage_) {
-                (void)cudaFree(d_ckpt_dspark_stage_);
-                d_ckpt_dspark_stage_ = nullptr;
-                d_ckpt_dspark_stage_elems_ = 0u;
-            }
-            if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_ckpt_dspark_stage_),
-                                       lay.dspark_elems * sizeof(__nv_bfloat16)),
-                            "cudaMalloc d_ckpt_dspark_stage", err_out)) {
-                return false;
-            }
-            d_ckpt_dspark_stage_elems_ = lay.dspark_elems;
-        }
         const size_t per_layer_elems = static_cast<size_t>(kSwaWindow) * kHeadDim;
         for (int m = 0; m < dspark_n_mtp; ++m) {
             if (!check_cuda(cudaMemcpyAsync(
@@ -437,11 +444,7 @@ bool Ds41Tp4Runtime::cancel_pending_async_checkpoint(int slot_id) noexcept {
     async_ckpt_on_complete_ = nullptr;
     async_ckpt_layout_ = ds41::sync_opt::AsyncCkptLayout{};
     async_ckpt_meta_.invalidate();
-    if (slot_id < 0) {
-        (void)async_ckpt_fsm_.finish();
-    } else {
-        (void)async_ckpt_fsm_.cancel_if_matching(slot_id);
-    }
+    (void)async_ckpt_fsm_.cancel_if_matching(async_ckpt_fsm_.slot_id); // the slot was checked above
     if (serr != cudaSuccess) {
         async_ckpt_faulted_ = true;
         return false;
@@ -983,6 +986,8 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             return false;
         }
     }
+    // Same frozen BINV and GEMV settings as the one-slot path, not what the environment says by now.
+    TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     auto_seed_overlapped_pending_ = false;
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
         if (!finish_pending_async_checkpoint(err_out)) return false;
@@ -1146,7 +1151,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
         }
 
         for (int b = 0; b < B; ++b) {
-            if (slot_state_faulted(slot_ids[off + b])) {
+            if (slot_state_faulted_at(slot_ids[off + b], positions[off + b])) {
                 h_lm_arg_out_[b].score = ds41::numeric_guard::fault_score();
             }
         }

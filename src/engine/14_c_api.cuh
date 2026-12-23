@@ -291,6 +291,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (cfg->rank == 0) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_FIRST_TOKEN_FIRST=%d\n", eng->first_token_first ? 1 : 0);
         }
+        eng->batch_prefix_sample = ds41::sync_opt::env_sync_batch_prefix_sample();
         if (const char* bp = std::getenv("DS41_BATCH_PREFILL")) {
             eng->batch_prefill_enabled = (std::atoi(bp) != 0);
         }
@@ -1384,11 +1385,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::vision_dp::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->vision_enabled && eng->vision_dp_enabled, cfg->world_size);
                 local_agree.binary_digest_u64 = ds41::sync_opt::fold_batch_prefix_sample_startup_agreement(
-                    local_agree.binary_digest_u64,
-                    ds41::sync_opt::env_sync_batch_prefix_sample());
+                    local_agree.binary_digest_u64, eng->batch_prefix_sample);
                 local_agree.binary_digest_u64 = ds41::sync_opt::fold_async_ckpt_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->tp4_runtime.a7_async_ckpt_enabled());
+                local_agree.binary_digest_u64 = ds41::sync_opt::fold_overlap_autoseed_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->tp4_runtime.a6_overlap_autoseed_enabled());
                 local_agree.engram_digest_u64 = eng->engram_store.config_digest_u64();
 
                 std::string agree_err;
