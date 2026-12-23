@@ -733,6 +733,21 @@ DS41_PRIM float2 inv_rope_shfl(float2 lane_sc, int pair) {
     return make_float2(__shfl_sync(0xFFFFFFFFu, lane_sc.x, pair), __shfl_sync(0xFFFFFFFFu, lane_sc.y, pair));
 }
 
+// Forward RoPE of four BF16 pairs by the angles of `sc` = (sin, cos), rounded back to BF16: the operations
+// of rt_prefill_rope_tail64_bf16_kernel and of the fused wq_b epilogues.
+DS41_PRIM uint4 rope_u4(uint4 v4, const float2 (&sc)[4]) {
+    uint32_t w[4] = {v4.x, v4.y, v4.z, v4.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[j]));
+        const __nv_bfloat162 o = __floats2bfloat162_rn(
+            __fmaf_rn(sc[j].y, v.x, -__fmul_rn(sc[j].x, v.y)),
+            __fmaf_rn(sc[j].y, v.y,  __fmul_rn(sc[j].x, v.x)));
+        w[j] = *reinterpret_cast<const uint32_t*>(&o);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
+
 // Rotates the BF16-rounded pairs (x0, x1) and (y0, y1) by minus the angle of `sc` = (sin, cos). The FMA order
 // is spelled out, because implicit contraction may differ between kernels. It is that of the forward RoPE.
 DS41_PRIM void inv_rope_pair(float2 sc, float& x0, float& x1, float& y0, float& y1) {

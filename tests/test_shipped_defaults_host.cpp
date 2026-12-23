@@ -52,6 +52,7 @@
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_pp_profile_stages.hpp"
+#include "ds41_prefill_dense_persist.hpp"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_slice.hpp"
@@ -183,6 +184,8 @@ std::vector<Row> table() {
         {"DS41_H16_HOIST_SHARED_W2_A", "0", kOptIn, [] { return b(ds41::prefill_p16b::env_h16_hoist_shared_w2_a()); }},
         {"DS41_W2_ONE_FENCE", "1", kOn, [] { return b(ds41::prefill_p24a::env_w2_one_fence()); }},
         {"DS41_PREFILL_MHC_PIPE", "1", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh", "parse_p21b_flag(std::getenv(\"DS41_PREFILL_MHC_PIPE\"), true)"},
+        {"DS41_PREFILL_DENSE_PERSIST", "0", kOptIn, [] { return n(ds41::prefill_dense_p::env_stages()); }},
+        {"DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS", "2", kOn, [] { return n(ds41::prefill_dense_p::env_reserve_sms()); }},
         {"DS41_PP_P39E_ROUTER", "1", kOn, {}, "src/runtime/28_prefill_pingpong.cuh", "env_flag_with_alias(\"DS41_PP_P39E_ROUTER\", nullptr, true)"},
         {"DS41_ENGRAM_GATE_PREFILL", "1", kOn, {}, "src/runtime/09_engram_csa2_kv.cuh", "std::getenv(\"DS41_ENGRAM_GATE_PREFILL\")"},
         {"DS41_RING_WIDE_COPY", "2", kOn, {}, "include/ds41_gpu_direct_ring.hpp", "std::getenv(\"DS41_RING_WIDE_COPY\")"},

@@ -719,6 +719,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
     int cq_phys_resolved_src[4] = {-1, -1, -1, -1};
     const bool overlap_kv = env_flag_with_alias("DS41_PP_P41H_KV_OVERLAP", nullptr, false);
 
+    // Persistent projections (DS41_PREFILL_DENSE_PERSIST). stream_ runs one of them at a time, so they
+    // share one counter buffer.
+    namespace dense_p = ds41::prefill_dense_p;
+    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_);
+
     auto run_mb_qkv_pack_cqsp64 = [&](const PairedMbView& mb, int L, const int32_t* dev_pos) -> bool {
         if (mb.m_sp <= 0) return true;
         PpScope sg_qkv(pp_prof, L, PpStage::kQkvPack, stream_, mb.mb4);
@@ -735,7 +740,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(sc_sp) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
-        if (p13d_qkv_ok) {
+        if (p13d_qkv_ok &&
+            dense_p::try_wq_a_wkv(
+                dense, fp8_sp, sc_sp, lw.wq_a.weight, lw.wq_a.scale, mb.qr_sp, kQLoraRank,
+                lw.wkv.weight, lw.wkv.scale, kv_sp, kHeadDim, mb.m_sp, H, stream_)) {
+        } else if (p13d_qkv_ok) {
             ds41::prefill_attn_opt::launch_prefill_wq_a_wkv_fused(
                 fp8_sp, sc_sp,
                 lw.wq_a.weight, lw.wq_a.scale, mb.qr_sp, kQLoraRank,
@@ -753,13 +762,23 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         }
         uint8_t* qr_fp8_sp = mb.act_fp8 + mb.ro_local * kQLoraRank;
         uint8_t* qr_sc_sp  = mb.act_sc + mb.ro_local * (kQLoraRank / 32);
-        rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<false><<<mb.m_sp, 256, 0, stream_>>>(
-            mb.qr_sp, lw.q_norm.data, lw.q_norm.dtype, qr_fp8_sp, qr_sc_sp, mb.m_sp, kQLoraRank, kRmsNormEps);
+        const bool dense_norms = dense_p::norms_ok(dense, mb.m_sp, {mb.qr_sp, kv_sp, lw.q_norm.data, lw.kv_norm.data});
+        if (dense_norms) {
+            dense_p::launch_q_norm(mb.qr_sp, lw.q_norm.data, lw.q_norm.dtype, qr_fp8_sp, qr_sc_sp, mb.m_sp, kRmsNormEps, stream_);
+        } else {
+            rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<false><<<mb.m_sp, 256, 0, stream_>>>(
+                mb.qr_sp, lw.q_norm.data, lw.q_norm.dtype, qr_fp8_sp, qr_sc_sp, mb.m_sp, kQLoraRank, kRmsNormEps);
+        }
         const size_t kv_q_bytes = static_cast<size_t>(mb.m_sp_stride) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
         uint8_t* kv_q_ptr = mb.qkv_ag_buf + static_cast<size_t>(R) * kv_q_bytes;
-        ds41::prefill_cqsp64::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<mb.m_sp, 256, 0, stream_>>>(
-            kv_sp, lw.kv_norm.data, lw.kv_norm.dtype, dev_pos + mb.ro_global, freqs32,
-            kv_q_ptr, nullptr, mb.m_sp, kRmsNormEps);
+        if (dense_norms) {
+            dense_p::launch_kv_norm(kv_sp, lw.kv_norm.data, lw.kv_norm.dtype, dev_pos + mb.ro_global, freqs32,
+                                    kv_q_ptr, mb.m_sp, kRmsNormEps, stream_);
+        } else {
+            ds41::prefill_cqsp64::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<mb.m_sp, 256, 0, stream_>>>(
+                kv_sp, lw.kv_norm.data, lw.kv_norm.dtype, dev_pos + mb.ro_global, freqs32,
+                kv_q_ptr, nullptr, mb.m_sp, kRmsNormEps);
+        }
         return check_cuda(cudaPeekAtLastError(), "p32k qkv_pack_cqsp64", err_out);
     };
 
@@ -781,6 +800,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         const uint8_t* qr_fp8_sp = mb.act_fp8 + mb.ro_local * kQLoraRank;
         const uint8_t* qr_sc_sp  = mb.act_sc + mb.ro_local * (kQLoraRank / 32);
         constexpr int wqb_n = ds41::prefill_cqsp64::kCqsp64OFlatAllDim;
+        bool rope_in_flash = false;   // q left wq_b without its RoPE
         if (mb.m_sp > 0) {
             PpScope sg_wqb(pp_prof, L, PpStage::kWqb, stream_, mb.mb4);
             const bool p13d_wqb_ok =
@@ -788,7 +808,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 (kHeadDim == 512) && (enc_lw.wq_b.cols == kQLoraRank) &&
                 ((reinterpret_cast<uintptr_t>(enc_lw.wq_b.weight) & 15u) == 0u) &&
                 (((reinterpret_cast<uintptr_t>(qr_sc_sp) | reinterpret_cast<uintptr_t>(enc_lw.wq_b.scale)) & 1u) == 0u);
-            if (p13d_wqb_ok) {
+            rope_in_flash = p13d_wqb_ok &&
+                dense_p::try_wq_b_no_rope(dense, qr_fp8_sp, qr_sc_sp, enc_lw.wq_b.weight, enc_lw.wq_b.scale, d_q_local_,
+                                          mb.m_sp, wqb_n, kQLoraRank, 0, stream_);
+            if (rope_in_flash) {
+            } else if (p13d_wqb_ok) {
                 ds41::prefill_attn_opt::launch_prefill_wq_b_rope_fused(
                     qr_fp8_sp, qr_sc_sp, enc_lw.wq_b.weight, enc_lw.wq_b.scale, d_q_local_,
                     dev_pos + mb.ro_global, freqs32, mb.m_sp, wqb_n, kQLoraRank, 0, stream_);
@@ -950,7 +974,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 nullptr, mb.act_fp8, mb.act_sc, attn_scale,
                 mb.m_sp, L, kv_pool_.num_layers(), src_idx, ratio,
                 kv_pool_.max_pages_per_slot(), stream_, 0, mb.inline_p0, cq_phys_ptr,
-                -999, contiguous ? mb.kv_win_cur : nullptr), "p32k CQSP64 flash", err_out)) return false;
+                -999, contiguous ? mb.kv_win_cur : nullptr, rope_in_flash), "p32k CQSP64 flash", err_out)) return false;
         }
 
         l20_tap_window(L, slot_ids + mb.global_off, positions + mb.global_off, mb.m, mb.qkv_ag_buf, nullptr);
@@ -978,7 +1002,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
         const bool p13d_woa_ok =
             use_p13d_gemm(mb.m_sp, mb.m) && ((kOLoraRank & 127) == 0) && (enc_lw.wo_a.cols == 4096) &&
             (((reinterpret_cast<uintptr_t>(mb.act_sc) | reinterpret_cast<uintptr_t>(enc_lw.wo_a.scale)) & 1u) == 0u);
-        if (p13d_woa_ok) {
+        if (p13d_woa_ok &&
+            dense_p::try_wo_a(dense, mb.act_fp8, mb.act_sc, enc_lw.wo_a.weight, enc_lw.wo_a.scale, mid_fp8, mid_sc,
+                              mb.m_sp, kOLoraRank, 4096, o_groups_all, 0, o_mid_all, o_mid_all / 32, stream_)) {
+        } else if (p13d_woa_ok) {
             ds41::prefill_attn_opt::launch_prefill_wo_a_quant(
                 mb.act_fp8, mb.act_sc, enc_lw.wo_a.weight, enc_lw.wo_a.scale,
                 mid_fp8, mid_sc, mb.m_sp, kOLoraRank, 4096, o_groups_all,
@@ -1001,8 +1028,11 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             (mb.m_sp >= 16) && (H == 5120) && (lw.wo_b.cols == 8192) &&
             ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u) &&
             (env_batch_invariant_exact() == 0 || mb.m > 1024);
-        if (wob_c4_pp_ok) {
-            if (pp_prof.active()) pp_prof.gates().wob_c4_used = true;
+        if (wob_c4_pp_ok && pp_prof.active()) pp_prof.gates().wob_c4_used = true;
+        if (wob_c4_pp_ok &&
+            dense_p::try_wo_b(dense, W, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, mb.sub_out_bf16,
+                              mb.m_sp, H, stream_)) {
+        } else if (wob_c4_pp_ok) {
             const size_t q_local_bytes =
                 static_cast<size_t>(cfg_.max_batch_tokens) * H_local * kHeadDim * sizeof(__nv_bfloat16);
             const int p2_mode = env_prefill_wob_persist2cta_mode();

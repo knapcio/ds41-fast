@@ -3456,6 +3456,7 @@ private:
     std::array<uint8_t*, 2> d_pp_wo_a2a_rx_{};
     std::array<uint8_t*, 2> d_pp_moe_ag_{};
     int32_t*       d_pp_win_prev_b_     = nullptr;
+    int*           d_pp_dense_ctr_      = nullptr; // tile counters of the persistent prefill projections (stream_ only)
     int            pp_scratch_max_mb_   = 0;
     uint64_t       min_free_ram_mib_    = kHardMinFreeRamMiB;
     cudaEvent_t    pp_ev_a_ready_       = nullptr;

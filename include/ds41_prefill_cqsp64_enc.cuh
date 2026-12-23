@@ -1332,7 +1332,33 @@ static __global__ void rt_prefill_cqsp64_inv_rope_table_kernel(
     }
 }
 
-template <int Q_PER_CTA, bool WRITE_O_BF16 = false, bool USE_PHYS_ROWS = false>
+// Forward RoPE of the last 64 columns of all 64 heads of one Q row, in shared memory (ROPE_Q): wq_b then
+// leaves without its own. The (sin, cos) pairs are those of the inverse RoPE of the same row, so they come from
+// the exact table above instead of a second evaluation. Same rounded BF16 inputs, same operations and same
+// rounding as FUSE_ROPE_TAIL64 in ds41_prefill_attn_opt.cuh.
+struct CqRopeQ { float2 sc[4]; };
+// Call it before the row's first store to O_fp8_out. A plain load: the kernel overwrites the table later.
+__device__ __forceinline__ CqRopeQ cq_rope_q_load(uint8_t* O_fp8_out, size_t head_row, int tid) {
+    const float2* tab = cq_inv_rope_table(O_fp8_out, head_row) + (tid & 7) * 4;
+    CqRopeQ f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) f.sc[j] = tab[j];
+    return f;
+}
+// q: 64 rows of ROW_U4 swizzled uint4, the last 8 of a row holding d = 448..511.
+// 256 threads, 2 uint4 each; the caller puts a barrier on both sides.
+template <int ROW_U4>
+__device__ __forceinline__ void cq_rope_q_apply(uint4* q, const CqRopeQ& f, int tid) {
+    #pragma unroll
+    for (int k = tid; k < 512; k += 256) {
+        const int r = k >> 3;
+        uint4* p = &q[r * ROW_U4 + ((ROW_U4 - 8 + (k & 7)) ^ (r & 7))];
+        *p = ds41::prim::rope_u4(*p, f.sc);
+    }
+}
+
+// ROPE_Q: Q_sp comes without its RoPE and gets it here (needs inv_rope, whose table it shares).
+template <int Q_PER_CTA, bool WRITE_O_BF16 = false, bool USE_PHYS_ROWS = false, bool ROPE_Q = false>
 __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kernel(
     const __nv_bfloat16* __restrict__ Q_sp,         // [M_sp, 64, 512]
     const uint8_t* __restrict__ kv_win_mxfp8,       // [M_full, 528] native MXFP8 (nullable -> use kv_win_cur)
@@ -1423,6 +1449,8 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
 
         const int slot = slot_ids_sp[m];
         const int pos  = positions_sp[m];
+        CqRopeQ rope;                                // while Q is in flight
+        if constexpr (ROPE_Q) rope = cq_rope_q_load(O_fp8_out, static_cast<size_t>(m) * kCqsp64HeadsAll, tid);
         const int win_start = max(0, pos - ds41::kSwaWindow + 1);
         const int win_len   = pos - win_start + 1;
         const int tk = (ratio > 0 && src_idx >= 0 && comp_kv_fp4_pool != nullptr) ? comp_topk_n_sp[m] : 0;
@@ -1566,6 +1594,10 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
         }
         cq_cp_async_wait0();
         __syncthreads();
+        if constexpr (ROPE_Q) {
+            cq_rope_q_apply<64>(smQ_u4, rope, tid);
+            __syncthreads();
+        }
 
         // Unified single-body tile loop over SWA-128 + CSA2 Top-512 (emits TC body ONCE -> 2x smaller SASS!)
         for (int ti = 0; ti < n_tot_tiles; ++ti) {
@@ -2279,7 +2311,7 @@ __device__ __forceinline__ void cq_deq_csa_row_halfregq(
     }
 }
 
-template <int Q_PER_CTA, int INTERLEAVE_MODE, bool WRITE_O_BF16 = false>
+template <int Q_PER_CTA, int INTERLEAVE_MODE, bool WRITE_O_BF16 = false, bool ROPE_Q = false>
 __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel(
     const __nv_bfloat16* __restrict__ Q_sp,
     const uint8_t* __restrict__ kv_win_mxfp8,
@@ -2356,6 +2388,8 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
         float row_la1 = (sw == 0) ? 1.0f : 0.0f, row_lb1 = 0.0f;
 
         const int slot = slot_ids_sp[m], pos = positions_sp[m];
+        CqRopeQ rope;                                // while Q is in flight; this head group's copy of the table
+        if constexpr (ROPE_Q) rope = cq_rope_q_load(O_fp8_out, static_cast<size_t>(m) * kCqsp64HeadsAll + h_base, tid);
         const InlineWindow window(pos);
         const int win_len = window.count;
         const int tk = (ratio > 0 && src_idx >= 0 && comp_kv_fp4_pool != nullptr && comp_topk_phys_sp != nullptr)
@@ -2374,6 +2408,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
 
         cq_cp_async_wait0();
         __syncthreads();
+        if constexpr (ROPE_Q) cq_rope_q_apply<32>(smQ_hi, rope, tid);   // first read after the barrier below
         uint32_t q0[8], q1[8], q2[8], q3[8];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -3047,6 +3082,20 @@ inline cudaError_t init_cqsp64_kernel_attributes() {
     if (err != cudaSuccess) return err;
     return set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, true>, kCqsp64HalfRegQSmemBytes);
 }
+// The ROPE_Q kernels are loaded only when DS41_PREFILL_DENSE_PERSIST uses them. One row per block in the first
+// kernel, as cqsp64_pick_q_per_cta() chooses.
+inline cudaError_t init_cqsp64_rope_q_kernel_attributes() {
+    cudaError_t err = cudaSuccess;
+    const auto set_smem = [&](auto fn, size_t bytes) {
+        if (err == cudaSuccess)
+            err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+    };
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_kernel<1, false, false, true>, kCqsp64FlashSmemBytes);
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_kernel<1, false, true, true>, kCqsp64FlashSmemBytes);
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false, true>, kCqsp64HalfRegQSmemBytes);
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false, true>, kCqsp64HalfRegQSmemBytes);
+    return err;
+}
 
 inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     const __nv_bfloat16* Q_sp,
@@ -3073,14 +3122,20 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     int inline_win_p0 = -1,
     const int32_t* comp_topk_phys_sp = nullptr,
     int qtiled_mode_override = -999,
-    const __nv_bfloat16* swa_bf16 = nullptr
+    const __nv_bfloat16* swa_bf16 = nullptr,
+    bool rope_q = false                              // Q_sp has no forward RoPE yet: apply it here (FP8 output only)
 ) {
     if (M_sp <= 0) return cudaSuccess;
+    if (rope_q && (freqs32 == nullptr || O_sp != nullptr || q_per_cta_override > 1)) return cudaErrorInvalidValue;
     static bool s_attr_set = false;
     if (!s_attr_set) {
         cudaError_t err = init_cqsp64_kernel_attributes();
         if (err != cudaSuccess) return err;
         s_attr_set = true;
+    }
+    if (rope_q) {
+        static const cudaError_t s_rope_attr = init_cqsp64_rope_q_kernel_attributes();
+        if (s_rope_attr != cudaSuccess) return s_rope_attr;
     }
     const bool write_o = (O_sp != nullptr);
     const bool has_csa2 = (ratio > 0) && (src_idx >= 0) && (comp_kv_fp4_pool != nullptr);
@@ -3107,6 +3162,12 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
+        } else if (rope_q) {
+            rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
+                Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
+                nullptr, O_fp8_out, O_sc_out, softmax_scale,
+                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
@@ -3124,6 +3185,12 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
+        } else if (rope_q) {
+            rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
+                Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
+                nullptr, O_fp8_out, O_sc_out, softmax_scale,
+                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
@@ -3136,12 +3203,13 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     const int qpc = (q_per_cta_override == 1 || q_per_cta_override == 2 || q_per_cta_override == 4)
         ? q_per_cta_override
         : cqsp64_pick_q_per_cta(M_sp);
-    auto dispatch = [&](auto q_tag, auto wo_tag) {
+    auto dispatch = [&](auto q_tag, auto wo_tag, auto rope_tag) {
         constexpr int QPC = decltype(q_tag)::value;
         constexpr bool WO = decltype(wo_tag)::value;
+        constexpr bool RQ = decltype(rope_tag)::value;
         const dim3 grid((M_sp + QPC - 1) / QPC);
         if (use_phys) {
-            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, true><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
+            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, true, RQ><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
                 Q_sp, swa_bf16 ? nullptr : kv_win_mxfp8, swa_bf16 ? swa_bf16 : kv_win_cur, win_ring, batch_win_prev_sp,
                 comp_kv_fp4_pool, page_tables, comp_topk_sp, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
@@ -3149,7 +3217,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 M_sp, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
                 inline_win_p0, comp_topk_phys_sp);
         } else {
-            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, false><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
+            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, false, RQ><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
                 Q_sp, swa_bf16 ? nullptr : kv_win_mxfp8, swa_bf16 ? swa_bf16 : kv_win_cur, win_ring, batch_win_prev_sp,
                 comp_kv_fp4_pool, page_tables, comp_topk_sp, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
@@ -3158,15 +3226,18 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 inline_win_p0, nullptr);
         }
     };
+    const std::false_type no{};
+    const std::true_type yes{};
     if (qpc == 4) {
-        if (write_o) dispatch(std::integral_constant<int, 4>{}, std::true_type{});
-        else         dispatch(std::integral_constant<int, 4>{}, std::false_type{});
+        if (write_o) dispatch(std::integral_constant<int, 4>{}, yes, no);
+        else         dispatch(std::integral_constant<int, 4>{}, no, no);
     } else if (qpc == 2) {
-        if (write_o) dispatch(std::integral_constant<int, 2>{}, std::true_type{});
-        else         dispatch(std::integral_constant<int, 2>{}, std::false_type{});
+        if (write_o) dispatch(std::integral_constant<int, 2>{}, yes, no);
+        else         dispatch(std::integral_constant<int, 2>{}, no, no);
     } else {
-        if (write_o) dispatch(std::integral_constant<int, 1>{}, std::true_type{});
-        else         dispatch(std::integral_constant<int, 1>{}, std::false_type{});
+        if (rope_q)       dispatch(std::integral_constant<int, 1>{}, no, yes);
+        else if (write_o) dispatch(std::integral_constant<int, 1>{}, yes, no);
+        else              dispatch(std::integral_constant<int, 1>{}, no, no);
     }
     return cudaGetLastError();
 }

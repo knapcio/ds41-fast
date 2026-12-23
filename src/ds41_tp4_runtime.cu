@@ -40,6 +40,7 @@
 #include "ds41_predraft_compact.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_prefill_attn_opt.cuh"
+#include "ds41_prefill_dense_persist.cuh"
 #include "ds41_prefill_sp_a2a_kernels.cuh"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"

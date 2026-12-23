@@ -1018,7 +1018,8 @@ inline constexpr size_t kP15kFlashOptSmemBytes = 50176u; // 49 KiB -> TRUE 2 CTA
 // HEADS_PER_CTA = 8: the tail tile of 24 local heads (tp::head16_window). It loads and stores eight heads only.
 // mma.m16n8k16 has 16 rows either way, so the instructions stay the same: rows 8..15 of Q hold leftover shared
 // memory, which reaches rows 8..15 of the products only, and those are not stored.
-template <int HEADS_PER_CTA = 16>
+// ROPE_Q: Q_local comes without its RoPE and gets it here (needs freqs32).
+template <int HEADS_PER_CTA = 16, bool ROPE_Q = false>
 __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     const __nv_bfloat16* __restrict__ Q_local,
     const __nv_bfloat16* __restrict__ kv_win_cur,
@@ -1117,8 +1118,22 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
         if (ki < tk) lane_cidx_next = pa_ld_i32_pol(idx_row + ki, ef);
     }
 
+    float2 rope_q[4];
+    if constexpr (ROPE_Q) {                          // while Q is in flight: each lane computes one of the 32 pairs
+        const float2 mine = ds41::prim::inv_rope_sincos(pos, freqs32, lane);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) rope_q[j] = ds41::prim::inv_rope_shfl(mine, (lane & 7) * 4 + j);
+    }
+
     pa_cp_async_wait0();
     __syncthreads();
+    if constexpr (ROPE_Q) {                          // d = 448..511, one uint4 per thread; read after the next barrier
+        if (tid < HEADS_PER_CTA * 8) {
+            const int r = tid >> 3;
+            uint4* p = &smQ_hi[r * 32 + ((24 + (tid & 7)) ^ (r & 7))];
+            *p = ds41::prim::rope_u4(*p, rope_q);
+        }
+    }
 
     // Load lower half of Q (D=0..255) permanently into 64 registers/thread, freeing smQ_lo!
     uint32_t qreg[16][4];
@@ -1461,6 +1476,15 @@ inline cudaError_t init_p15k_kernel_attributes() {
         static_cast<int>(kP15kFlashOptSmemBytes));
 }
 
+// The ROPE_Q kernels are loaded only when DS41_PREFILL_DENSE_PERSIST uses them.
+inline cudaError_t init_p15k_rope_q_kernel_attributes() {
+    const int bytes = static_cast<int>(kP15kFlashOptSmemBytes);
+    const cudaError_t err = cudaFuncSetAttribute(
+        rt_p15k_csa2_flash_attn_opt_kernel<16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    return err != cudaSuccess ? err : cudaFuncSetAttribute(
+        rt_p15k_csa2_flash_attn_opt_kernel<8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+}
+
 inline cudaError_t launch_p15k_csa2_flash_attn_opt(
     const __nv_bfloat16* Q_local,
     const __nv_bfloat16* kv_win_cur,
@@ -1483,13 +1507,19 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
     int layer_id, int num_layers, int src_idx, int ratio, int max_pages_per_slot,
     cudaStream_t stream,
     int inline_win_p0 = -1,
-    const int32_t* comp_topk_phys = nullptr
+    const int32_t* comp_topk_phys = nullptr,
+    bool rope_q = false                              // Q_local has no forward RoPE yet: apply it here
 ) {
+    if (rope_q && freqs32 == nullptr) return cudaErrorInvalidValue;
     static bool s_attr_set = false;
     if (!s_attr_set) {
         cudaError_t err = init_p15k_kernel_attributes();
         if (err != cudaSuccess) return err;
         s_attr_set = true;
+    }
+    if (rope_q) {
+        static const cudaError_t s_rope_attr = init_p15k_rope_q_kernel_attributes();
+        if (s_rope_attr != cudaSuccess) return s_rope_attr;
     }
     const int windows = ds41::tp::num_head16_windows(H_local); // 1, or 2 for 24 local heads: 16 + 8
     if (windows == 0) return cudaErrorInvalidValue;
@@ -1497,6 +1527,7 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
         const ds41::tp::HeadWindow w = ds41::tp::head16_window(H_local, i);
         const size_t d0 = static_cast<size_t>(w.first) * ds41::kHeadDim;
         auto kernel = w.heads == 16 ? rt_p15k_csa2_flash_attn_opt_kernel<16> : rt_p15k_csa2_flash_attn_opt_kernel<8>;
+        if (rope_q) kernel = w.heads == 16 ? rt_p15k_csa2_flash_attn_opt_kernel<16, true> : rt_p15k_csa2_flash_attn_opt_kernel<8, true>;
         kernel<<<dim3(w.tiles, M), 128, kP15kFlashOptSmemBytes, stream>>>(
             Q_local + d0, kv_win_cur, win_ring, batch_win_prev,
             comp_kv_fp4_pool, page_tables, comp_topk, comp_topk_n,
