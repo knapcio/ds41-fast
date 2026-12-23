@@ -82,6 +82,8 @@ public:
         unacked_rdma_ctrl_ = 0u;
         rdma_ctrl_sync_.reset();
         ctrl_rx_buf_.reset();
+        roce_prefill_ctrl_ = ds41::prefill_ctrl::enabled_from_env();
+        roce_prefill_burst_logged_ = false;
         profile_skew_ = false;
         if (const char* ep = std::getenv("DS41_PROFILE_SKEW")) {
             profile_skew_ = (std::atoi(ep) != 0);
@@ -823,6 +825,8 @@ public:
 #endif
         return ds41::ctrl::kRdmaCtrlMaxPayloadBytes;
     }
+    // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows, and RDMA bursts for a CMD_FORWARD longer than one slot.
+    bool roce_prefill_ctrl_enabled() const noexcept { return roce_prefill_ctrl_; }
     void log_ctrl_send_failure(const void* data, size_t len, int peer, const char* path) const noexcept {
         StepCmdHeader hdr{};
         if (data && len >= sizeof(hdr)) std::memcpy(&hdr, data, sizeof(hdr));
@@ -2149,13 +2153,21 @@ public:
         const void* data,
         size_t len,
         bool force_tcp = false,
-        const std::chrono::steady_clock::time_point* deadline = nullptr
+        const std::chrono::steady_clock::time_point* deadline = nullptr,
+        bool allow_burst = false
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (!data || len == 0u || poisoned_) return false;
         ++ctrl_broadcast_epoch_;
         if (prof_active_.load(std::memory_order_relaxed) && prof_) {
             prof_->ctrl_bcast_calls++;
+        }
+
+        if (const uint32_t frames = ds41::prefill_ctrl::plan_burst(
+                roce_prefill_ctrl_ && allow_burst, rdma_ctrl_active(), force_tcp, tcp_barrier_needed_, len,
+                rdma_ctrl_max_payload(), unacked_rdma_ctrl_);
+            frames > 0u) {
+            return broadcast_ctrl_burst(data, len, frames, deadline);
         }
 
         const ds41::ctrl::CtrlSendPlan plan = ds41::ctrl::plan_ctrl_send(
@@ -2195,56 +2207,7 @@ public:
                 unacked_rdma_ctrl_ = 0u;
                 tcp_barrier_needed_ = false;
             }
-            auto rdma_wait_ms = [&]() noexcept -> int {
-                if (!deadline) return 5000;
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= *deadline) return 0;
-                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now).count();
-                return static_cast<int>(std::min<long long>(5000LL, std::max<long long>(1LL, rem)));
-            };
-            const uint32_t seq = rdma_tx_seq_;
-#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
-            if (sparknet_.active()) {
-                for (int r = 1; r < world_size_; ++r) {
-                    if (!sparknet_.post_ctrl_send(r, data, len, seq)) {
-                        log_ctrl_send_failure(data, len, r, "sparknet RDMA (post)");
-                        poison_and_abort_ctrl();
-                        return false;
-                    }
-                }
-                for (int r = 1; r < world_size_; ++r) {
-                    const int wms = rdma_wait_ms();
-                    if (wms <= 0 || !sparknet_.wait_ctrl_send(r, seq, wms)) {
-                        log_ctrl_send_failure(data, len, r, "sparknet RDMA (completion)");
-                        poison_and_abort_ctrl();
-                        return false;
-                    }
-                }
-                ++rdma_tx_seq_;
-                ++unacked_rdma_ctrl_;
-                return true;
-            }
-#endif
-            for (int r = 1; r < world_size_; ++r) {
-                auto* link = peer_links_[static_cast<size_t>(r)].get();
-                if (!link || !link->post_ctrl_send(data, len, seq)) {
-                    log_ctrl_send_failure(data, len, r, "RDMA (post)");
-                    poison_and_abort_ctrl();
-                    return false;
-                }
-            }
-            for (int r = 1; r < world_size_; ++r) {
-                auto* link = peer_links_[static_cast<size_t>(r)].get();
-                const int wms = rdma_wait_ms();
-                if (!link || wms <= 0 || !link->wait_ctrl_send(seq, wms)) {
-                    log_ctrl_send_failure(data, len, r, "RDMA (completion)");
-                    poison_and_abort_ctrl();
-                    return false;
-                }
-            }
-            ++rdma_tx_seq_;
-            ++unacked_rdma_ctrl_;
-            return true;
+            return send_rdma_ctrl_message(data, len, data, len, deadline);
         }
 
         const uint8_t* send_ptr = static_cast<const uint8_t*>(data);
@@ -2283,6 +2246,96 @@ public:
                 // Failed during the send. The marker keeps this command in order, but nothing may follow it.
                 abort_after_rdma_ctrl_fault("during a TCP command");
                 return false;
+        }
+        return true;
+    }
+
+    // One message in one control slot to every worker. Returns once all sends have completed, so `msg` can be
+    // reused. `cmd` is the command it belongs to, for the log: `msg` itself or, in a burst, the whole command.
+    bool send_rdma_ctrl_message(
+        const void* msg,
+        size_t msg_len,
+        const void* cmd,
+        size_t cmd_len,
+        const std::chrono::steady_clock::time_point* deadline
+    ) {
+        auto rdma_wait_ms = [&]() noexcept -> int {
+            if (!deadline) return 5000;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= *deadline) return 0;
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now).count();
+            return static_cast<int>(std::min<long long>(5000LL, std::max<long long>(1LL, rem)));
+        };
+        const uint32_t seq = rdma_tx_seq_;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            for (int r = 1; r < world_size_; ++r) {
+                if (!sparknet_.post_ctrl_send(r, msg, msg_len, seq)) {
+                    log_ctrl_send_failure(cmd, cmd_len, r, "sparknet RDMA (post)");
+                    poison_and_abort_ctrl();
+                    return false;
+                }
+            }
+            for (int r = 1; r < world_size_; ++r) {
+                const int wms = rdma_wait_ms();
+                if (wms <= 0 || !sparknet_.wait_ctrl_send(r, seq, wms)) {
+                    log_ctrl_send_failure(cmd, cmd_len, r, "sparknet RDMA (completion)");
+                    poison_and_abort_ctrl();
+                    return false;
+                }
+            }
+            ++rdma_tx_seq_;
+            ++unacked_rdma_ctrl_;
+            return true;
+        }
+#endif
+        for (int r = 1; r < world_size_; ++r) {
+            auto* link = peer_links_[static_cast<size_t>(r)].get();
+            if (!link || !link->post_ctrl_send(msg, msg_len, seq)) {
+                log_ctrl_send_failure(cmd, cmd_len, r, "RDMA (post)");
+                poison_and_abort_ctrl();
+                return false;
+            }
+        }
+        for (int r = 1; r < world_size_; ++r) {
+            auto* link = peer_links_[static_cast<size_t>(r)].get();
+            const int wms = rdma_wait_ms();
+            if (!link || wms <= 0 || !link->wait_ctrl_send(seq, wms)) {
+                log_ctrl_send_failure(cmd, cmd_len, r, "RDMA (completion)");
+                poison_and_abort_ctrl();
+                return false;
+            }
+        }
+        ++rdma_tx_seq_;
+        ++unacked_rdma_ctrl_;
+        return true;
+    }
+
+    // A command longer than one control slot, as `frames` consecutive messages. plan_burst() has checked that
+    // free slots for all of them are left, so nothing here waits for a worker.
+    bool broadcast_ctrl_burst(
+        const void* cmd,
+        size_t len,
+        uint32_t frames,
+        const std::chrono::steady_clock::time_point* deadline
+    ) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto burst_dl = t0 + std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
+        if (deadline && *deadline < burst_dl) burst_dl = *deadline;
+        if (!ds41::prefill_ctrl::send_burst(
+                cmd, len, rdma_ctrl_max_payload(), rdma_tx_seq_, tx_burst_frame_,
+                [&](const void* frame, size_t frame_len) {
+                    return send_rdma_ctrl_message(frame, frame_len, cmd, len, &burst_dl);
+                })) {
+            if (!poisoned_) poison_and_abort_ctrl(); // workers may hold a part of the command
+            return false;
+        }
+        if (!roce_prefill_burst_logged_) {
+            roce_prefill_burst_logged_ = true;
+            std::fprintf(stderr,
+                "[ds41_engine] rank=0 DS41_ROCE_PREFILL_CTRL: first command longer than a control slot went over RDMA "
+                "(%zu bytes, %u frames, %.3f ms)\n",
+                len, frames, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         return true;
     }
@@ -2387,6 +2440,8 @@ public:
                              inline_lookahead_tokens != nullptr);
         const bool has_inline_trunc = pending_trunc_.has_pending();
         const bool has_vis_seq = (vision_chunk_seq != 0u);
+        const bool compact = roce_prefill_ctrl_ &&
+            ds41::prefill_ctrl::rows_uniform<WireSampleParams>(slot_ids, positions, sample_params, M);
         const uint32_t hdr_flags = (has_sp ? 1u : 0u) |
                                    (extra_flags & ~1u) |
                                    (has_snap ? kFwdFlagInlineSnapshotSpec : 0u) |
@@ -2395,11 +2450,15 @@ public:
                                    (has_inline_trunc ? kFwdFlagInlineTruncate : 0u) |
                                    (has_vis_seq ? kFwdFlagHasVisionChunk : 0u) |
                                    (prefill_slice ? kFwdFlagPrefillSlice : 0u) |
-                                   (paired_32k ? kFwdFlagPaired32k : 0u);
+                                   (paired_32k ? kFwdFlagPaired32k : 0u) |
+                                   (compact ? kFwdFlagCompactPrefill : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_FORWARD, static_cast<uint32_t>(M),
                           hdr_flags, prompt_total_len};
         const size_t meta_bytes = static_cast<size_t>(M) * sizeof(int32_t);
         const size_t sp_bytes = has_sp ? static_cast<size_t>(M) * sizeof(WireSampleParams) : 0u;
+        const size_t row_bytes = compact
+            ? ds41::prefill_ctrl::compact_rows_bytes<WireSampleParams>(M, has_sp)
+            : 3u * meta_bytes + sp_bytes;
         const size_t snap_bytes = has_snap
             ? (sizeof(uint32_t) + 2u * static_cast<size_t>(B_snap) * sizeof(int32_t))
             : 0u;
@@ -2409,7 +2468,7 @@ public:
             : 0u;
         const size_t trunc_bytes = has_inline_trunc ? pending_trunc_.inline_payload_bytes() : 0u;
         const size_t vis_seq_bytes = has_vis_seq ? sizeof(uint32_t) : 0u;
-        const size_t total = sizeof(hdr) + 3u * meta_bytes + sp_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
+        const size_t total = sizeof(hdr) + row_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
                              (prefill_slice ? sizeof(WirePrefillSlice) : 0u) +
                              (paired_32k ? sizeof(WirePaired32k) : 0u);
 
@@ -2417,13 +2476,18 @@ public:
         uint8_t* p = tx_cmd_buf_.data();
         std::memcpy(p, &hdr, sizeof(hdr));
         p += sizeof(hdr);
-        std::memcpy(p, slot_ids, meta_bytes);
-        p += meta_bytes;
-        std::memcpy(p, token_ids, meta_bytes);
-        p += meta_bytes;
-        std::memcpy(p, positions, meta_bytes);
-        p += meta_bytes;
-        if (has_sp) {
+        if (compact) {
+            p = ds41::prefill_ctrl::write_compact_rows<WireSampleParams>(
+                p, slot_ids, token_ids, positions, sample_params, M);
+        } else {
+            std::memcpy(p, slot_ids, meta_bytes);
+            p += meta_bytes;
+            std::memcpy(p, token_ids, meta_bytes);
+            p += meta_bytes;
+            std::memcpy(p, positions, meta_bytes);
+            p += meta_bytes;
+        }
+        if (has_sp && !compact) {
             for (int m = 0; m < M; ++m) {
                 WireSampleParams wsp{
                     sample_params[m].seed,
@@ -2485,7 +2549,8 @@ public:
                 std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
             return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
         }
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false,
+                                     /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
     bool broadcast_draft_dspark(
@@ -3836,21 +3901,29 @@ public:
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
+            const bool compact = (hdr.flags & kFwdFlagCompactPrefill) != 0u;
+            if (compact && !roce_prefill_ctrl_) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
             out_slots.resize(M);
             out_tokens.resize(M);
             out_positions.resize(M);
             out_has_sp = (hdr.flags & 1u) != 0;
-            out_fwd_flags = hdr.flags;
+            out_fwd_flags = hdr.flags & ~kFwdFlagCompactPrefill; // the rows are expanded right here
             out_prompt_total_len = hdr.prompt_total_len;
-            if (!reader.read_exact(out_slots.data(), M * sizeof(int32_t)) ||
-                !reader.read_exact(out_tokens.data(), M * sizeof(int32_t)) ||
-                !reader.read_exact(out_positions.data(), M * sizeof(int32_t)) ||
-                !valid_ctrl_slots_vec(out_slots)) {
+            out_sample_params.clear();
+            const bool rows_ok = compact
+                ? ds41::prefill_ctrl::read_compact_rows<WireSampleParams>(
+                      reader, M, out_has_sp, out_slots, out_tokens, out_positions, out_sample_params)
+                : (reader.read_exact(out_slots.data(), M * sizeof(int32_t)) &&
+                   reader.read_exact(out_tokens.data(), M * sizeof(int32_t)) &&
+                   reader.read_exact(out_positions.data(), M * sizeof(int32_t)));
+            if (!rows_ok || !valid_ctrl_slots_vec(out_slots)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
-            out_sample_params.clear();
-            if (out_has_sp) {
+            if (out_has_sp && !compact) {
                 worker_wire_sp_.resize(M);
                 if (!reader.read_exact(worker_wire_sp_.data(), M * sizeof(WireSampleParams))) {
                     poisoned_ = true;
@@ -4334,8 +4407,8 @@ public:
             return r0_link ? r0_link->try_poll_ctrl_recv(rdma_ctrl_sync_.rdma_rx_seq, pkt_out, len_out) : 0;
         };
 
-        auto consume_rdma_pkt = [&](const uint8_t* pkt, size_t pkt_len) -> WorkerPollStatus {
-            ctrl_spin_active_ = true;
+        // Counts one RDMA message as read and answers a TCP sync that waited for it.
+        auto rdma_msg_consumed = [&]() -> bool {
             bool send_ack = false;
             rdma_ctrl_sync_.on_rdma_consumed(&send_ack);
             if (send_ack) {
@@ -4351,8 +4424,30 @@ public:
                     : send_all(rank0_ctrl_fd_, &ack, sizeof(ack));
                 if (!sent_ack) {
                     poison_and_abort_ctrl();
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        auto consume_rdma_pkt = [&](const uint8_t* pkt, size_t pkt_len) -> WorkerPollStatus {
+            ctrl_spin_active_ = true;
+            if (roce_prefill_ctrl_ && ds41::prefill_ctrl::is_burst_frame(pkt, pkt_len)) {
+                const auto burst_dl = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
+                if (!ds41::prefill_ctrl::recv_burst(
+                        rx_burst_, rdma_ctrl_sync_.rdma_rx_seq, pkt, pkt_len, rdma_ctrl_max_payload(),
+                        poll_rdma_ctrl, rdma_msg_consumed,
+                        [&]() { return std::chrono::steady_clock::now() >= burst_dl; })) {
+                    std::fprintf(stderr, "[ds41_engine] worker rank=%d FATAL: broken RDMA control burst at message %u\n",
+                                 rank_, rdma_ctrl_sync_.rdma_rx_seq);
+                    poison_and_abort_ctrl();
                     return WorkerPollStatus::Error;
                 }
+                pkt = rx_burst_.data();
+                pkt_len = rx_burst_.size();
+            } else if (!rdma_msg_consumed()) {
+                return WorkerPollStatus::Error;
             }
             ds41::ctrl::SliceByteReader reader(pkt, pkt_len);
             StepCmdHeader hdr{};
@@ -10153,6 +10248,10 @@ private:
     uint32_t rdma_tx_seq_ = 0u;
     uint32_t unacked_rdma_ctrl_ = 0u;
     bool tcp_barrier_needed_ = false;
+    bool roce_prefill_ctrl_ = false;         // DS41_ROCE_PREFILL_CTRL, same on all ranks (startup agreement)
+    bool roce_prefill_burst_logged_ = false;
+    std::vector<uint8_t> tx_burst_frame_;    // rank 0: the frame being sent
+    ds41::prefill_ctrl::BurstAssembler rx_burst_{}; // workers: the command being received
     bool kv_vmm_enabled_ = false;
     uint64_t ctrl_broadcast_epoch_ = 0ULL;
     uint64_t ctrl_synced_epoch_ = 0ULL;

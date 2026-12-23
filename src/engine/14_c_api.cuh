@@ -1211,6 +1211,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 constexpr uint64_t ctrl_stride = ds41::ctrl::kRdmaCtrlSlotBytes;
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &ctrl_stride, sizeof(ctrl_stride));
+                // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows and RDMA control bursts.
+                local_agree.binary_digest_u64 = ds41::prefill_ctrl::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.roce_prefill_ctrl_enabled());
                 if (cfg->world_size == 3u) {
                     constexpr uint64_t ring3_rev = ds41::comm::kRing3WireRev;
                     local_agree.binary_digest_u64 = fnv1a_update(

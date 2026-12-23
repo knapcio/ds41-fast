@@ -38,7 +38,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 ## Configure and launch
 
 1. Deploy the rebuilt `libds41_fast.so` to all four nodes.
-2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. They carry only startup handshakes and a little control traffic over TCP. `DS41_VERBS` is not used on the ring; leave it at its default.
+2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. They carry startup handshakes and those control commands over TCP that do not fit the 4,080 bytes of a `sparknet` control slot. Every longer prompt chunk is one of them, up to 1.25 MB per node, which takes noticeable time if the management network is Wi-Fi; the opt-in [`DS41_ROCE_PREFILL_CTRL=1`](tuning.md) sends them over the ring. `DS41_VERBS` is not used on the ring; leave it at its default.
 3. Put the `sparknet` node map (JSON) at the same absolute path (no `~`) on all four nodes. See [the address plan](#cable-and-address-plan) below.
 4. Add the Sparknet variables to `DS41_ENV` in `cluster.conf`. Keep the array on one line, because the launcher rejects multi-line arrays:
 

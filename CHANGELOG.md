@@ -12,6 +12,7 @@ Switchless four-node ring (`ring4`):
 - **Switchless four-node ring, two opt-in transfers without the CPU relay** (both off by default, bit-identical, checked on a simulated ring in host tests, not timed or run on a physical ring yet). See [switchless-ring.md](docs/switchless-ring.md#opt-in-transfers-without-the-cpu-relay).
   - `DS41_RING4_BF16_AG_MIN_BYTES=<bytes>` (new, default `0`): BF16 all-gathers of at least that size (QKV, sharded Engram projection, Wormhole round 2) use neighbor cables only. Traffic drops from `4S` to `3S` per rank.
   - `DS41_RING4_SPARSE_SWA=1` (new, default `0`): the SWA boundary exchange sends the six parts that are read instead of all twelve, 405,504 bytes of traffic instead of 1,081,344.
+- **Prompt chunks can reach the other nodes over RDMA (`DS41_ROCE_PREFILL_CTRL`, new, opt-in, default `0`):** rank 0 sent every 32K pair of prompt chunks as 1.1 to 1.25 MB per node over TCP on the management network, 53 to 161 ms per pair on a ring whose management network is Wi-Fi. With `1` the rows of a chunk travel in a short form (up to 197 KB) and, if they need more than one RDMA control slot, in consecutive slots of the control channel. The other ranks rebuild the same rows. Set it on all nodes. With `0`, wire format and startup digest are those of v0.16.0. Host-tested with simulated links; not yet run or timed on a cluster.
 
 ## v0.16.0 — 2026-12-23
 
