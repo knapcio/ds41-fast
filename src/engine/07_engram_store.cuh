@@ -167,6 +167,7 @@ public:
         close();
         rank_ = rank;
         world_size_ = world_size;
+        tp_policy_ = ds41::tp::tp_feature_policy(world_size);
         cluster_ = cluster;
         slot_history_ = slot_history;
 
@@ -973,7 +974,7 @@ public:
             !fuse_decode &&
             !any_sparse &&
             compact_m_ok &&
-            (world_size_ == 4) &&
+            tp_policy_.compact_engram &&
             (cluster_ != nullptr) &&
             cluster_->can_compact_engram_roce(M) &&
             (!layers_[0].active || layers_[0].is_packed4k) &&
@@ -1503,7 +1504,7 @@ private:
 
     // Rows of the gathered buffer: sharded prefill pads it to equal rank shares.
     size_t padded_rows(int M) const noexcept {
-        return static_cast<size_t>(ds41::tp::sp_capable(world_size_) && M >= sp_min_m_
+        return static_cast<size_t>(tp_policy_.sp_prefill && M >= sp_min_m_
             ? ds41::tp::sp_pad_rows(M, world_size_) : M);
     }
 
@@ -1512,7 +1513,7 @@ private:
                li >= 0 && li < 2 &&
                layers_[li].active &&
                layers_[li].is_packed4k &&
-               ds41::tp::sp_capable(world_size_) &&
+               tp_policy_.sparse_engram &&
                cluster_ != nullptr &&
                cluster_->is_active() &&
                cluster_->sp_prefill_enabled() &&
@@ -3284,7 +3285,7 @@ private:
                                     did_bg_roce = ok;
                                 }
                             }
-                        } else if (cur_decode_compact && layers_[li].is_packed4k && world_size_ == 4 && cluster_) {
+                        } else if (cur_decode_compact && layers_[li].is_packed4k && tp_policy_.compact_engram && cluster_) {
                             // Pass 25A: Compact 268 B Raw MXFP8+UE8M0 Decode Hypercube AllGather + GPU Dequant!
                             used_raw_gpu = true;
                             ok = prepare_local_rows_decode_compact(
@@ -3477,7 +3478,7 @@ private:
             const size_t full_elems = static_cast<size_t>(cur_M) * ds41::runtime::kEngramFlatDim;
             const bool sp_quarter_active =
                 ls.is_packed4k &&
-                ds41::tp::sp_capable(world_size_) &&
+                tp_policy_.sp_prefill &&
                 cluster_ != nullptr &&
                 cluster_->is_active() &&
                 cluster_->sp_prefill_enabled() &&
@@ -3962,7 +3963,7 @@ private:
             gpu_dequant_enabled_ &&
             !la_any_sparse &&
             ds41::engram_dpf::can_use_compact_roce_m(la_M_, sp_min_m_) &&
-            (world_size_ == 4) &&
+            tp_policy_.compact_engram &&
             (cluster_ != nullptr) &&
             cluster_->can_compact_engram_roce(la_M_) &&
             (!layers_[0].active || layers_[0].is_packed4k) &&
@@ -4008,6 +4009,7 @@ private:
 
     int rank_ = 0;
     int world_size_ = 1;
+    ds41::tp::TpFeaturePolicy tp_policy_{};
     bool any_active_ = false;
     bool vision_enabled_ = false;
     bool cache_enabled_ = false;

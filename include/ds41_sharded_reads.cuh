@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -126,7 +127,7 @@ inline bool should_shard_engram_wkv(
     bool sp_active,
     bool rows192 = false
 ) noexcept {
-    return tp::direct_mr_world(world_size) &&
+    return ds41::tp::tp_feature_policy(world_size).sharded_engram &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= (rows192 ? kShardRows192MaxM : kShardEngramWkvMaxM) &&
@@ -146,7 +147,7 @@ inline bool should_shard_qkv(
     bool rows192 = false
 ) noexcept {
     const int limit = env_shard_qkv_max_m();
-    return tp::direct_mr_world(world_size) &&
+    return ds41::tp::tp_feature_policy(world_size).sharded_qkv &&
            has_allgather_bf16 &&
            !sp_active &&
            M >= 1 && M <= (rows192 && limit == kShardQkvHardMaxM ? kShardRows192MaxM : limit) &&
@@ -162,7 +163,7 @@ struct RowSpan {
     size_t bytes = 0;
 };
 inline constexpr RowSpan qkv_weight_span(int rank, int rows, int cols, int dim, int world = 4) noexcept {
-    if (!tp::direct_mr_world(world) || rank < 0 || rank >= world || dim <= 0 || dim % 128 || rows < dim || cols != 5120)
+    if (!tp::ring_world(world) || rank < 0 || rank >= world || dim <= 0 || dim % 128 || rows < dim || cols != 5120)
         return {};
     const RowShard s = row_shard(dim, rank, world);
     return {static_cast<size_t>(s.first) * cols, static_cast<size_t>(s.rows) * cols};
@@ -175,7 +176,7 @@ inline bool should_shard_main_proj(
     bool has_allgather_bf16,
     bool ring_decode_ag_default
 ) noexcept {
-    return tp::direct_mr_world(world_size) &&
+    return ds41::tp::tp_feature_policy(world_size).sharded_main_proj &&
            has_allgather_bf16 &&
            count >= 1 && count <= kShardMainProjMaxM &&
            N > 0 && (N % 128) == 0 &&
@@ -743,7 +744,7 @@ inline cudaError_t launch_unpack_qkv_shards_bf16(
     const __nv_bfloat16* ag_all, __nv_bfloat16* qr_out, __nv_bfloat16* kv_out,
     int M, int qr_dim, int kv_dim, int world, cudaStream_t stream
 ) {
-    if (M <= 0 || !tp::direct_mr_world(world) || (qr_dim & 127) || (kv_dim & 127)) return cudaErrorInvalidValue;
+    if (M <= 0 || !tp::ring_world(world) || (qr_dim & 127) || (kv_dim & 127)) return cudaErrorInvalidValue;
     if (world == 4) {
         launch_unpack_qkv_ag_bf16(ag_all, qr_out, kv_out, M, qr_dim / 4, kv_dim / 4, stream);
     } else {
@@ -757,7 +758,7 @@ inline cudaError_t launch_unpack_qkv_shards_bf16(
 inline cudaError_t launch_unpack_shards_bf16(
     const __nv_bfloat16* ag_all, __nv_bfloat16* out, int M, int dim, int world, cudaStream_t stream
 ) {
-    if (M <= 0 || !tp::direct_mr_world(world) || dim <= 0 || (dim & 127)) return cudaErrorInvalidValue;
+    if (M <= 0 || !tp::ring_world(world) || dim <= 0 || (dim & 127)) return cudaErrorInvalidValue;
     if (world == 4) {
         launch_unpack_rowshard_bf16(ag_all, out, M, dim / 4, stream);
     } else {

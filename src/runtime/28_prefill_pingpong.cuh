@@ -1057,7 +1057,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             /*is_cqsp_local_only=*/false,
                             mb.m, max_c_len, env_strided_enc_indexer_min_clen()) &&
                         (env_batch_invariant_exact() == 0 || mb.m > 1024) &&
-                        (W == 4) && use_longctx && (L < kCandidateSourceLayer) &&
+                        tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
                         ((mb.m & 15) == 0) && ((mb.m_sp_stride & 3) == 0) && (mb.m_sp_stride >= 4) &&
                         (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
                         (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
@@ -1541,7 +1541,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             cq_local_only,
                             mb.m, max_c_len, env_strided_enc_indexer_min_clen()) &&
                         (env_batch_invariant_exact() == 0 || mb.m > 1024) &&
-                        (W == 4) && use_longctx && (L < kCandidateSourceLayer) &&
+                        tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
                         ((mb.m & 15) == 0) && ((mb.m_sp_stride & 3) == 0) && (mb.m_sp_stride >= 4) &&
                         (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
                         (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
@@ -2560,7 +2560,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             if (cqsp_fatal) return false;
         }
         const bool use_enc_cqsp64_L = pp_layer_uses_cqsp64(L, Ma, Mb);
-        if (W != kWorldSize && !use_enc_cqsp64_L) {
+        if (!tp_policy_.even_sp_a2a && !use_enc_cqsp64_L) {
             // The wo_a all-to-all below has equal shares of 2 groups; three ranks own 3, 3 and 2.
             if (err_out) *err_out = "ping-pong prefill on three ranks needs CQSP-64 in layer " + std::to_string(L);
             return false;

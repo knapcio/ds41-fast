@@ -203,6 +203,8 @@ More tests cover single parts with three-rank sizes, each on one Spark:
 
 `make test-tp3-prefill-moe-gpu` checks the tiled prefill MoE kernels at width 768 in the same way, on 2,732 to 16,384 rows, with width 576 as the control. Split prefill (below) uses these kernels.
 
+**Optional measurement on one Spark:** `make bench-tp3-wob-rowslices-gpu` runs for a few seconds and tells whether cutting `wo_b` by rows, with part of it computed during the network wait, would save more than 10 µs per layer. The engine does not do this yet.
+
 **Launch:**
 
 ```bash
@@ -222,6 +224,8 @@ Both scripts call the four-node ones with `--world-size 3`, so all other options
 **Engram rows in sharded prefill.** Each rank gets only the rows of its own third, as packed 268-byte entries: about 11 MiB per peer and layer for 16,384 rows, instead of 192 MiB for the full BF16 rows. The rows travel over the host links, so the engine thread sends them, and `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows. The Engram blocks follow the thirds (`DS41_ENGRAM_SP_GRID=1`, the default).
 
 **Expect it to be slower than four ranks** (not measured yet). The two- and four-wave sends stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
+
+**Rank 2 has less to do** (16 attention heads, the others 24). `DS41_TP3_RANK2_BALANCE=1` on all three ranks gives it more of the attention mHC and of layer 14's Engram projection, with identical output. It is off by default, needs the GPU ring and has not been timed; see [tuning.md](tuning.md).
 
 ## Verify (four nodes)
 

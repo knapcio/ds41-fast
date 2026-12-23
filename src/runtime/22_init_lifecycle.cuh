@@ -253,6 +253,11 @@ bool Ds41Tp4Runtime::init(
 
     weights_ = weights;
     cfg_ = cfg;
+    ds41::tp::TpCapabilities tp_caps{weights_->world_size(), 0};
+    for (int L = cfg_.start_layer; L < cfg_.end_layer && tp_caps.inter_per_rank == 0; ++L) {
+        if (weights_->has_layer(L)) tp_caps.inter_per_rank = weights_->layer(L).experts.inter_per_rank;
+    }
+    tp_policy_ = ds41::tp::tp_feature_policy(tp_caps);
     min_free_ram_mib_ = ds41::resolve_min_free_ram_mib(cfg.min_free_ram_mib);
     comm_ = comm;
     engram_ = engram;
@@ -840,7 +845,7 @@ bool Ds41Tp4Runtime::init(
     // dspark_c16_blk_ was already snapshotted from ds41::conc_unify::EffectiveConfig::from_env() above.
     inflight_dspark_win_slots_.fill(0ULL);
     sharded_max_m_ = 0;
-    if (ds41::tp::direct_mr_world(weights_->world_size()) && comm_.allgather_bf16) {
+    if (tp_policy_.sharded_reads() && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::m192_fast::shard_scratch_rows(
             decode_m192_mask_, ds41::sharded::kShardScratchMaxM));
         // The widest payload: 6400 columns per row on four ranks, 8544 on three (main_proj and QKV need less).
@@ -1019,7 +1024,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
     tp4_idx_max_m_ = 0;
-    if (W > 1 && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
+    if (tp_policy_.sharded_indexer && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
         tp4_idx_max_m_ = std::min(max_M, 256);
         const size_t loc_elems = static_cast<size_t>(tp4_idx_max_m_) * kIndexTopK;
         if (!alloc_z(&d_tp4_idx_local_val_, loc_elems * sizeof(float), "d_tp4_idx_local_val") ||
@@ -1177,7 +1182,11 @@ bool Ds41Tp4Runtime::init(
                          "(expected 0 or 1; unset = 1); sharded mHC off\n", weights_->rank(), shard_env);
         }
         const bool req_shard_attn = msh::parse_mhc_sharded(shard_env);
-        const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn;
+        // Three ranks shard it only as part of DS41_TP3_RANK2_BALANCE.
+        tp3_mhc_balance_ = mhc_behind_ar_ && req_shard_attn && tp_policy_.sharded_mhc &&
+                           ds41::tp3_rank2::enabled(weights_->world_size());
+        const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn &&
+                                    (tp3_mhc_balance_ || !ds41::tp3_rank2::applies(weights_->world_size()));
         const bool need_side_stream =
             mhc_behind_ar_ && (side_mode != mbar::MhcSideStreamMode::kOff || eff_shard_attn);
 
@@ -1227,10 +1236,11 @@ bool Ds41Tp4Runtime::init(
                         return false;
                     }
                     mhc_shard_attn_ = true;
-                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, 288 B/row/rank)\n",
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, %zu B/row/rank)\n",
                                  weights_->rank(),
-                                 msh::rank_split_begin(weights_->rank()),
-                                 msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1);
+                                 tp3_mhc_balance_ ? 4 * msh::tp3_first_sum(weights_->rank()) : msh::rank_split_begin(weights_->rank()),
+                                 tp3_mhc_balance_ ? 4 * (msh::tp3_first_sum(weights_->rank()) + msh::tp3_sums(weights_->rank())) - 1
+                                                  : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1);
                 }
             }
         }
@@ -1238,7 +1248,7 @@ bool Ds41Tp4Runtime::init(
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
         if (!eff_shard_attn) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=0 (%s)\n", weights_->rank(),
-                         req_shard_attn ? "off: DS41_MHC_BEHIND_AR=0" : "off");
+                         !req_shard_attn ? "off" : !mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : "off: three ranks");
         }
     }
     // Snapshot DSpark dispatch-critical controls once at init so StartupAgreement,
@@ -1445,7 +1455,7 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    if (ds41::wormhole::c1_rdma_stripe_env() && weights_->world_size() == kWorldSize) {
+    if (ds41::wormhole::c1_rdma_stripe_env() && tp_policy_.wormhole) {
         const uint32_t all_ctrl = ds41::c1::pack_pdl_redasync_control_flags(true, true, true, true, true);
         if (!c1_moe_pdl_redasync_ || c1_moe_pdl_redasync_ctrl_flags_ != all_ctrl) {
             if (err_out) *err_out = "DS41_C1_RDMA_STRIPE=1 needs DS41_C1_MOE_PDL_REDASYNC=1 with its C1 kernels "
@@ -1636,8 +1646,8 @@ bool Ds41Tp4Runtime::init(
                      w1w3_pipe_single_ ? "on" : "not active, needs DS41_PREFILL_W1W3_PIPE=1 and its kernel");
     }
     if (weights_->world_size() == 3) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: "
-                     "the Cyclic-4 prefill tail, wormhole waves, layer 20 checkpoints, TP4 vision%s\n", weights_->rank(),
+        std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: %s%s\n",
+                     weights_->rank(), ds41::tp::features_off(tp_policy_).c_str(),
                      sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
@@ -1871,7 +1881,7 @@ bool Ds41Tp4Runtime::init(
                 dspark_mk_int8_ready_ = mk_ready;
                 const bool g1ag_want = ds41::gumbel_1ag::enabled();
                 const bool sl1ag_want = ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
-                const bool sl_ready = mk_ready && weights_->world_size() == kWorldSize &&
+                const bool sl_ready = mk_ready && tp_policy_.shortlist_1ag &&
                     (g1ag_want || sl1ag_want) && ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
                 gumbel_1ag_ready_ = sl_ready && g1ag_want;
                 dspark_mk_shortlist_1ag_ready_ = sl_ready && sl1ag_want;
@@ -2061,7 +2071,7 @@ bool Ds41Tp4Runtime::init(
 bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     Ds41Tp4Runtime& rt = *this;
     if (!rt.is_initialized() || !rt.weights_) return false;
-    if (!rt.sp_world_ok()) return true;
+    if (!rt.tp_policy_.sp_prefill) return true;
     const int W = rt.weights_->world_size();
     auto fail = [&](const char* reason) {
         if (error) *error = reason;

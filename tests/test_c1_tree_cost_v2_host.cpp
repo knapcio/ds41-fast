@@ -1,6 +1,7 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_request_spec_state.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -634,8 +635,9 @@ void test_env_and_startup_digest_sensitivity() {
 void test_three_rank_prices() {
     using ds41::StaticSpecCostTable;
     namespace tp3 = ds41::tp3_cost;
-    static_assert(ds41::routing::eligible_ranks(3) && ds41::routing::eligible_ranks(4));
-    static_assert(!ds41::routing::eligible_ranks(1) && !ds41::routing::eligible_ranks(2));
+    static_assert(ds41::tp::tp_feature_policy(3).sampled_tree && ds41::tp::tp_feature_policy(4).sampled_tree);
+    static_assert(!ds41::tp::tp_feature_policy(1).sampled_tree && !ds41::tp::tp_feature_policy(2).sampled_tree);
+    static_assert(!ds41::tp::tp_feature_policy(3).c1_t1 && ds41::tp::tp_feature_policy(4).c1_t1);
     clear_v2_env();
     unsetenv("DS41_TP3_COST_SCALE");
     const uint64_t four = TreeCostV2Config::from_env().digest_u64();

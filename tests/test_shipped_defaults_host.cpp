@@ -68,6 +68,7 @@
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
+#include "ds41_tp3_rank2.hpp"
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_vision_tp.hpp"
 #include "ds41_vision_dp.hpp"
@@ -137,6 +138,7 @@ std::vector<Row> table() {
         {"DS41_MHC_SHARDED", "1", kOn, [] { return b(ds41::mhc_sharded::env_mhc_sharded()); }},
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
+        {"DS41_TP3_RANK2_BALANCE", "0", kOptIn, [] { return b(ds41::tp3_rank2::enabled(3)); }},
         {"DS41_DSPARK_PREP_FAST", "1", kOn, [] { return b((ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},

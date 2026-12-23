@@ -47,9 +47,9 @@ inline constexpr int kEngramHashCols = 24;                         // 3 n-gram o
 
 static_assert(kNumHeads % kOGroups == 0);
 
-// World sizes the Direct-MR paths (W2, wo_b and QKV kernels that write the transmit slot) support. Whether
-// a run has the ring is decided at start-up and shows in the comm hooks.
-constexpr bool direct_mr_world(int world) noexcept { return world == 3 || world == 4; }
+// World sizes the ring kernels and the kernels that write its transmit slot are built for. Launchers check it;
+// which features run is decided in ds41_tp_policy.hpp.
+DS41_TP_HD constexpr bool ring_world(int world) noexcept { return world == 3 || world == 4; }
 
 struct Range {
     int64_t first = 0;
@@ -219,7 +219,7 @@ DS41_TP_HD constexpr Range sp_rows(int64_t rows, int rank, int world) noexcept {
     return {lo, hi};
 }
 // Sequence-parallel prefill exists for three and four ranks.
-DS41_TP_HD constexpr bool sp_capable(int world) noexcept { return world == 3 || world == 4; }
+DS41_TP_HD constexpr bool sp_capable(int world) noexcept { return ring_world(world); }
 // World size that fixes the row strides and buffer capacities of SP prefill. World sizes 1 and
 // 2 never run it and keep the four-rank sizes.
 DS41_TP_HD constexpr int sp_layout_world(int world) noexcept { return world == 3 ? 3 : kMaxWorld; }
@@ -239,13 +239,19 @@ DS41_TP_HD constexpr int sp_half_align(int world) noexcept { return world == 3 ?
 DS41_TP_HD constexpr int num_peers(int world) noexcept {
     return (world >= 1 && world <= kMaxWorld) ? world - 1 : 0;
 }
+// The two orders without range checks, for device code that already knows its peers.
+DS41_TP_HD constexpr int tp4_peer_rank(int self, int k) noexcept { return self ^ (k + 1); }
+DS41_TP_HD constexpr int tp4_peer_index(int self, int peer) noexcept { return (self ^ peer) - 1; }
+DS41_TP_HD constexpr int tp3_peer_rank(int self, int k) noexcept { return (self + 1 + k) % 3; }
+DS41_TP_HD constexpr int tp3_peer_index(int self, int peer) noexcept { return (peer - self + 3) % 3 - 1; }
+
 DS41_TP_HD constexpr int peer_rank(int self, int k, int world) noexcept {
     if (!valid_rank(self, world) || k < 0 || k >= num_peers(world)) return -1;
-    return world == 3 ? (self + 1 + k) % 3 : (self ^ (k + 1));
+    return world == 3 ? tp3_peer_rank(self, k) : tp4_peer_rank(self, k);
 }
 DS41_TP_HD constexpr int peer_index(int self, int peer, int world) noexcept {
     if (!valid_rank(self, world) || !valid_rank(peer, world) || self == peer) return -1;
-    return world == 3 ? (peer - self + 3) % 3 - 1 : (self ^ peer) - 1;
+    return world == 3 ? tp3_peer_index(self, peer) : tp4_peer_index(self, peer);
 }
 
 // --- Canonical FP32 reduction ------------------------------------------------

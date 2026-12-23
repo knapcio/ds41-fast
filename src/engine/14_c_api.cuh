@@ -34,6 +34,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                      cfg->rank, cfg->world_size, ds41::tp::kEnableTp3Env);
         return DS41_ERR_INVALID_ARG;
     }
+    const auto tp_policy = ds41::tp::tp_feature_policy(static_cast<int>(cfg->world_size));
     if (cfg->world_size == 3u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u EXPERIMENTAL world_size=3 enabled by %s=1\n",
                      cfg->rank, ds41::tp::kEnableTp3Env);
@@ -203,7 +204,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             static_cast<float>(eng->static_spec_cost.fork_row_ms));
         eng->ytree_fork_cont_cfg = ds41::ytree_p28a::YTreeForkContConfig::from_env();
         eng->c1_dink_ctrl = ds41::c1_dink::C1DinkelbachController::from_env(
-            cfg->world_size == 4u && eng->tree_policy.prose);
+            tp_policy.c1_t1 && eng->tree_policy.prose);
         eng->stoch_sam_cfg = ds41::stoch_sam::StochasticSamConfig::from_env();
         eng->propcal_p19c_cfg = ds41::propcal_p19c::PropCalP19cConfig::from_env();
         eng->oco_gumbel_cfg = ds41::p25b::OcoGumbelConfig::from_env();
@@ -844,7 +845,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            const bool prewarm_cqsp64 = ds41::tp::sp_capable(static_cast<int>(cfg->world_size)) &&
+            const bool prewarm_cqsp64 = tp_policy.sp_prefill &&
                 ds41::sharded::env_shard_flag("DS41_PREWARM_CQSP64", true);
             // Fail-closed cross-rank StartupAgreement verification (audit Pass 7A+8B P1):
             // ensures DS41_SHARD_ENGRAM_WKV, DS41_SHARD_QKV, DS41_SHARD_MAIN_PROJ,
@@ -1102,6 +1103,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t l20_tag = eng->tp4_runtime.l20_ckpt_startup_tag(); l20_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &l20_tag, sizeof(l20_tag));
                 }
+                // DS41_TP3_RANK2_BALANCE: the ranks split two projections unevenly and must agree on the split.
+                if (const uint64_t r2_tag = eng->tp4_runtime.tp3_rank2_startup_tag(); r2_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &r2_tag, sizeof(r2_tag));
+                }
                 // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
                 local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::m32_fast::mask());
@@ -1349,7 +1354,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->startup_digest = fnv1a_update(eng->startup_digest, &agree_digest, sizeof(agree_digest));
                 if (eng->tp4_runtime.paired_32k_enabled() &&
                     eng->max_prefill_chunk == ds41::paired_32k::kFullChunkTokens &&
-                    ds41::tp::sp_capable(static_cast<int>(cfg->world_size))) {
+                    tp_policy.sp_prefill) {
                     std::string p32k_err;
                     bool p32k_fatal = false;
                     eng->paired_32k_ready = eng->tp4_runtime.init_paired_32k_cluster_agreed(&p32k_err, &p32k_fatal);

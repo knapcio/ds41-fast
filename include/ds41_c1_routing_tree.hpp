@@ -30,7 +30,6 @@ DS41_CUT_HD bool eligible(bool enabled, bool binv, bverify::SpecVerifyMode mode)
 
 // The planner runs on rank 0. Its route history comes from the router taps of rank 0, which hold all 384
 // experts at any world size, and the workers receive the finished tree.
-constexpr bool eligible_ranks(int world) noexcept { return world == 3 || world == 4; }
 
 inline bool routing_sam_chain_enabled() noexcept {
     const char* v = std::getenv("DS41_C1_ROUTING_SAM_CHAIN");

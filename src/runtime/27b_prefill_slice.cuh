@@ -71,7 +71,7 @@ bool Ds41Tp4Runtime::pp_layer_uses_cqsp64(int L, int ma, int mb) const noexcept 
 
 bool Ds41Tp4Runtime::split_prefill_ok() const noexcept {
     if (!sp_world_ok()) return false;
-    if (weights_->world_size() == kWorldSize) return true;
+    if (tp_policy_.even_sp_a2a) return true;
     if (!comm_.sp_prefill_enabled || !env_enc_cqsp64()) return false;
     for (int L = 0; L < kNumEncoderLayers; ++L) {
         if (!weights_->has_layer(L) || !enc_cqsp64_layer_ready(L) ||

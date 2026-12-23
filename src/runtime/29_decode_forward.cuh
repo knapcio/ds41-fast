@@ -1990,7 +1990,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (!weights_->has_layer(L)) { local_alloc_ok = false; break; }
             const LayerWeights& lw = weights_->layer(L);
             if (lw.wo_b.cols != 8192 || !ds41::prefill_moe::has_tile_kernels(lw.experts.inter_per_rank) ||
-                (weights_->world_size() != kWorldSize &&
+                (!tp_policy_.even_sp_a2a &&
                  !pp_layer_uses_cqsp64(L, pp_sel.split.a_tokens, pp_sel.split.b_tokens)) ||
                 lw.hc_attn_fn.dtype != ds41::pack::DTYPE_F32 ||
                 lw.hc_ffn_fn.dtype != ds41::pack::DTYPE_F32 ||
@@ -2016,7 +2016,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     reinterpret_cast<uintptr_t>(d_moe_act_fp8_), reinterpret_cast<uintptr_t>(d_moe_act_sc_));
             const bool native = ds41::prefill_dual_mb::p24a_enabled() || joint_resw2;
             // One W2 producer for both microbatches, and CDFP16 on the wire, are four-rank options.
-            const bool four_ranks = weights_->world_size() == kWorldSize;
+            const bool four_ranks = tp_policy_.joint_w2;
             if (local_alloc_ok && four_ranks && (native || dual || unified) &&
                 pp_sel.selected_mode == ds41::pingpong::PingPongMode::kHybrid16kW1W3 &&
                 ma >= 128 && mb >= 128 && d_expert_mid_ && d_moe_out_band_ && d_shared_out_ &&
@@ -4195,13 +4195,13 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
          (out->h_local_logits_out != nullptr && (!last_only_head || out->h_local_logits_rows != 1)));
 
     // Pre-gather CQSP-64 encoder weights once across all ranks before checking readiness / arming RoCE.
-    if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
+    if (sp_env_on && comm_.sp_prefill_enabled && tp_policy_.cqsp64_gather &&
         enc_cqsp64_needs_lazy_gather_ && cfg_.start_layer < kNumEncoderLayers && env_enc_cqsp64()) {
         bool cq_fatal = false;
         (void)ensure_enc_cqsp64_sharded_gathered(err_out, &cq_fatal);
         if (cq_fatal) return false;
     }
-    if (sp_env_on && comm_.sp_prefill_enabled && weights_->world_size() == 4 &&
+    if (sp_env_on && comm_.sp_prefill_enabled && tp_policy_.cqsp64_gather &&
         dec_cqsp64_needs_lazy_gather_ && cfg_.end_layer > kNumEncoderLayers &&
         ds41::prefill_cqsp64::env_dec_cqsp64_enabled()) {
         bool cq_fatal = false;

@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_policy.hpp"
 #include "ds41_vision_inject.hpp"
 
 #include <algorithm>
@@ -70,20 +71,20 @@ inline bool env_vision_tp() noexcept {
 }
 
 // Effective TP4 vision activation:
-//   - world_size == 4 && (env_requested || pack_is_sharded) -> active (true)
-//   - pack_is_sharded && world_size != 4                    -> invalid (caller must fail closed)
-//   - otherwise                                             -> legacy rank-0 vision (false)
+//   - four ranks && (env_requested || pack_is_sharded) -> active (true)
+//   - pack_is_sharded at another world size            -> invalid (caller must fail closed)
+//   - otherwise                                        -> legacy rank-0 vision (false)
 inline constexpr bool effective_vision_tp(
     bool env_requested,
     bool pack_is_sharded,
     uint32_t world_size
 ) noexcept {
-    return (world_size == kVisionTpWorldSize) && (env_requested || pack_is_sharded);
+    return ds41::tp::tp_feature_policy(static_cast<int>(world_size)).vision_tp && (env_requested || pack_is_sharded);
 }
 
 // An explicit DS41_VISION_TP=1 at world_size 3 stops the start. One and two ranks keep rank-0 vision.
 inline constexpr bool vision_tp_request_rejected(bool env_requested, uint32_t world_size) noexcept {
-    return env_requested && world_size == 3u;
+    return ds41::tp::request_rejected(env_requested, &ds41::tp::TpFeaturePolicy::vision_tp, static_cast<int>(world_size));
 }
 
 enum class VisionWeightLayout : uint32_t {

@@ -7,7 +7,9 @@ src/engine and the sharded-read header unless ALLOWED names them with a reason, 
 match anything. It also checks that src/runtime/26_moe.cuh takes its width rules from
 ds41_moe_w2_geom.hpp, that the LPT and wormhole launchers refuse other widths, and that the pack is
 checked with ds41_tp_weight_check.hpp when it is bound. ClusterMesh must use the cabling helpers of
-ds41_mesh3.hpp and tell the other ranks which links it uses.
+ds41_mesh3.hpp and tell the other ranks which links it uses. ds41_tp_policy.hpp decides which features
+run at which world size, so a comparison of the world size with 3 or 4 is rejected unless WORLD_ALLOWED
+names it, and the peer order of ds41_tp_layout.hpp must not be written out again.
 
 It reads one expression at a time: an offset built from a renamed rank variable gets past it.
 """
@@ -59,6 +61,42 @@ ALLOWED = (
 )
 
 
+# A comparison of the world size with a number other than 1 or 2, and the three-rank peer order by hand.
+WORLD_LITERAL = re.compile(r"(?<![\w.])(?:[A-Za-z_]\w*(?:\.|->))*(?:world_size\(\)|world_size_?|world_?|W)\s*(?:==|!=|<|>=)\s*"
+                           r"(?:static_cast<\w+>\(\s*)?(?:[34]u?\b|(?:\w+::)*k\w*WorldSize\b)")
+PEER_ORDER = re.compile(r"\brank_?\s*\+\s*[12]\w*\s*\)\s*%\s*3\b")
+ONE_ROW = "one row of equal shards is already contiguous, uneven shards have padding"
+UNEVEN_SLOT = "a slot is longer than the shard of ranks 1 and 2, so the sender passes its size"
+# (file, code on the same line, how often, reason)
+WORLD_ALLOWED = (
+    ("22_init_lifecycle.cuh", "if (weights_->world_size() == 3) {", 1, "prints the policy"),
+    ("22_init_lifecycle.cuh", "if (W != kWorldSize || V_local * W != ds41::b2::V) {", 1, "adapter file of four vocabulary shards"),
+    ("06_cluster_mesh.cuh", "world_size_ != 4", 16, "precondition of a four-rank algorithm"),
+    ("06_cluster_mesh.cuh", "if (world_size_ != static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)) ", 1,
+     "precondition of the vision broadcast"),
+    ("06_cluster_mesh.cuh", "const int hops = (world_size_ == 4) ? 2 : 1;", 3, "rounds of the host hypercube"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 4 && num_elems >= 16u) {", 1, "split of the host all-reduce"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 4) {", 1, "second round of the host all-gather"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 3)", 8, "host collectives of the triangle"),
+    ("06_cluster_mesh.cuh", "decode_rsag_min_bytes_ = (world_size == 3)", 1, "default of DS41_DECODE_RSAG_MIN_BYTES"),
+    ("06_cluster_mesh.cuh", "world_size_ == 3 ? nullptr : link(2)", 1, "the third link of four ranks"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 4 || (tp_policy_.gpu_ring &&", 1, "four ranks also have the host BF16 all-gather"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 4 && ring_direct_active())", 1, "all-to-all of the four-rank ring"),
+    ("03_device_mem_mma.cuh", "if constexpr (W == 4)", 2, "sum order inside a kernel"),
+    ("03_device_mem_mma.cuh", "if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3>", 1, "picks the kernel instance"),
+    ("22_init_lifecycle.cuh", "if (W == 3 && comm_.sp_prefill_enabled) {", 1, "prints which prefill runs"),
+    ("23_cqsp_comm.cuh", "if (M == 1 && W == kWorldSize) {", 1, ONE_ROW),
+    ("30_dspark_window.cuh", "if (count == 1 && W == kWorldSize) {", 1, ONE_ROW),
+    ("37_early_work.cuh", "} else if (M == 1 && W == kWorldSize) {", 1, ONE_ROW),
+    ("25_attention.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
+    ("31_dspark_body.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
+    ("06_cluster_mesh.cuh", "if (world_size == 3", 5, "cabling and handshake of the triangle"),
+    ("07_engram_store.cuh", "world_size == 3", 2, "Engram owner map of three ranks"),
+    ("14_c_api.cuh", "cfg->world_size == 3u", 3, "experimental notice, engine name and ring revision in the digest"),
+    ("14_c_api.cuh", "if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {", 1, "vision pack cut for four ranks"),
+)
+
+
 def strip_comments(text):
     """Blank out comments and string literals but keep the line numbers."""
     pat = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.S)
@@ -90,6 +128,27 @@ def check_offsets():
                 errors.append(f"{path.relative_to(ROOT)}:{line}: `{what}` is wrong for uneven shards. Use "
                               "ds41_tp_layout.hpp, or add it to ALLOWED with the reason it is safe")
     errors += [f"ALLOWED entry matches nothing, remove it: {ALLOWED[i][:2]}" for i in range(len(ALLOWED)) if i not in used]
+    return errors
+
+
+def check_world_literals():
+    """Every other comparison belongs in ds41_tp_policy.hpp, where the boot log sees it."""
+    errors, used = [], [0] * len(WORLD_ALLOWED)
+    for path in sorted(p for d in SCANNED for p in (ROOT / d).iterdir() if p.is_file()):
+        where = path.relative_to(ROOT)
+        for n, line in enumerate(strip_comments(path.read_text(encoding="utf-8")).split("\n"), 1):
+            if PEER_ORDER.search(line):
+                errors.append(f"{where}:{n}: use ds41::tp::peer_rank() for the peer order")
+            if not WORLD_LITERAL.search(line):
+                continue
+            hit = next((i for i, (f, code, _, _) in enumerate(WORLD_ALLOWED) if f == path.name and code in line), None)
+            if hit is None:
+                errors.append(f"{where}:{n}: `{line.strip()[:90]}` compares the world size with a number. "
+                              "Add the feature to ds41_tp_policy.hpp and use its field")
+            else:
+                used[hit] += 1
+    errors += [f"WORLD_ALLOWED {f}: `{code}` matches {got} lines, expected {want}"
+               for (f, code, want, _), got in zip(WORLD_ALLOWED, used) if got != want]
     return errors
 
 
@@ -160,6 +219,9 @@ Z2B = "include/ds41_z2b_runtime_bridge.cuh"
 MESH = "src/engine/06_cluster_mesh.cuh"
 ATTN = "src/runtime/25_attention.cuh"
 DECODE = "src/runtime/29_decode_forward.cuh"
+MOE = "src/runtime/26_moe.cuh"
+INIT = "src/runtime/22_init_lifecycle.cuh"
+PAIRED = "src/runtime/28b_prefill_paired_32k.cuh"
 # (file, code, how often). DSpark must take its shared-expert layout from its own weights. Sharded reads, the
 # Direct-MR senders and the threshold exchange of the 4-bit head run at three ranks: a gate that goes back to
 # four ranks would only make them slower, and no other test would notice.
@@ -173,10 +235,26 @@ WIRING = (
     (Z2B, "shard.has_wo_b(lw.wo_b.cols)", 2),
     (Z2B, "const auto shard  = ds41::tp::attn_shard(R, W);", 2),
     (Z2B, "max_attn_shard", 0),
-    (ATTN, "ds41::tp::direct_mr_world(W) &&", 3),  # QKV, its prefetch and wo_b
-    ("src/runtime/26_moe.cuh", "ds41::tp::direct_mr_world(weights_->world_size()) &&", 1),
-    ("src/runtime/22_init_lifecycle.cuh", "ds41::tp::direct_mr_world(weights_->world_size()) && comm_.allgather_bf16", 1),
-    (MESH, "world_size_ == 4 || (world_size_ == 3 && ring_direct_active() && ring_decode_ag_enabled_)", 1),
+    (ATTN, "tp_policy_.direct_mr &&", 3),  # QKV, its prefetch and wo_b
+    (MOE, "tp_policy_.direct_mr &&", 1),
+    (INIT, "tp_policy_.sharded_reads() && comm_.allgather_bf16", 1),
+    (MESH, "world_size_ == 4 || (tp_policy_.gpu_ring && ring_direct_active() && ring_decode_ag_enabled_)", 1),
+    # Code for four ranks only. A gate with the field of a feature that three ranks have would start it there.
+    (ATTN, "tp_policy_.wormhole &&", 1),
+    (MOE, "tp_policy_.wormhole &&", 2),
+    (INIT, "c1_rdma_stripe_env() && tp_policy_.wormhole", 1),
+    (MESH, "tp_policy_.wormhole &&", 2),
+    (MESH, "tp_policy_.vision_roce_bcast", 2),
+    (MESH, "tp_policy_.joint_w2 &&", 2),
+    (ATTN, "tp_policy_.even_sp_a2a &&", 2),
+    (PINGPONG, "tp_policy_.even_sp_a2a &&", 3),
+    (PAIRED, "tp_policy_.even_sp_a2a &&", 1),
+    (ATTN, "tp_policy_.prefill_indexer &&", 1),
+    (ATTN, "sp_cyclic4 && tp_policy_.cyclic4_tail &&", 1),
+    ("src/engine/12_step_tp4.cuh", "c1_bayes_tree_active && policy_ranks.c1_t1 &&", 1),
+    # The mHC sums follow the QKV columns of their sender, not the slot, which is longer on ranks 1 and 2.
+    (ATTN, "mhc_shard_payload_byte_off(M, qr_local + kv_local)", 1),
+    (ATTN, "if (tp3_mhc_balance_ && mhc_shard_req_.taken && !mhc_shard_req_.task->join_if_forked(stream_))", 1),
     (DECODE, "const bool exchange = use_ring_argmax && static_cast<bool>(comm_.allgather_decode_bytes);", 1),
     (DECODE, "p.ranks      = weights_->world_size();", 1),
     (MESH, "ds41::comm::ring3_parse_switched(std::getenv(ds41::comm::kTp3SwitchedEnv), tp3_switched, verbs_err)", 1),
@@ -209,6 +287,13 @@ def self_test():
     ):
         got = [x for _, x in scan(code)]
         assert got == want, (code, got, want)
+    for code, want in (
+        ("if (weights_->world_size() == 4) {", True), ("(W == kWorldSize) &&", True), ("cfg->world_size == 4u", True),
+        ("world_size_ != static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)", True), ("rt.weights_->world_size() != 4", True),
+        ("engine->cfg.world_size == 4 &&", True), ("if (W > 1)", False), ("world_size_ <= 1", False), ("W == 1", False),
+        ("TOTAL_W == 4", False),
+    ):
+        assert bool(WORLD_LITERAL.search(code)) == want, code
 
 
 def main():
@@ -219,6 +304,7 @@ def main():
     errors += check_p13c_results({
         "src/runtime/26_moe.cuh": moe,
         PINGPONG: strip_comments((ROOT / PINGPONG).read_text(encoding="utf-8"))})
+    errors += check_world_literals()
     errors += check_wiring(lambda path: strip_comments((ROOT / path).read_text(encoding="utf-8")))
     for e in errors:
         print(f"[FAIL] {e}", file=sys.stderr)

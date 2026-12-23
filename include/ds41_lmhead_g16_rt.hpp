@@ -19,6 +19,7 @@
 #include "ds41_config.h"
 #include "ds41_lmhead_g16.hpp"
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <cstddef>
 #include <cstdint>

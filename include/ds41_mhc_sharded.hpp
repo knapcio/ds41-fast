@@ -28,6 +28,8 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -90,15 +92,73 @@ DS41_MHC_SHARD_HD inline constexpr int rank_group_split_count(int rank, int grp)
 }
 
 // Local staging layout inside d_mhc_split_scratch_: [row, col, local_sk]
+template <int SPLITS = kSplitsPerRank>
 DS41_MHC_SHARD_HD inline constexpr size_t local_stage_index(int row, int col, int local_sk) noexcept {
-    return (static_cast<size_t>(row) * kCols + static_cast<size_t>(col)) * kSplitsPerRank +
+    return (static_cast<size_t>(row) * kCols + static_cast<size_t>(col)) * SPLITS +
            static_cast<size_t>(local_sk);
 }
 
 // Per-rank wire payload layout: [row, grp, col] (24 contiguous floats per group -> coalesced writes/reads)
+template <int GROUPS = kGroupsPerRank>
 DS41_MHC_SHARD_HD inline constexpr size_t payload_index(int row, int grp, int col) noexcept {
-    return (static_cast<size_t>(row) * kGroupsPerRank + static_cast<size_t>(grp)) * kCols +
+    return (static_cast<size_t>(row) * GROUPS + static_cast<size_t>(grp)) * kCols +
            static_cast<size_t>(col);
+}
+
+// Which K-splits a rank computes and how they fall into its partial sums. One sender kernel body
+// serves both shapes below.
+struct FourRankShape {
+    static constexpr int kSplitsLocal = kSplitsPerRank;
+    static constexpr int kGroups      = kGroupsPerRank;
+    DS41_MHC_SHARD_HD static constexpr int split_begin(int rank) noexcept { return rank_split_begin(rank); }
+    DS41_MHC_SHARD_HD static constexpr int group_of(int rank, int local_sk) noexcept { return rank_group_for_local_split(rank, local_sk); }
+    DS41_MHC_SHARD_HD static constexpr int group_begin(int rank, int grp) noexcept { return rank_group_local_begin(rank, grp); }
+    DS41_MHC_SHARD_HD static constexpr int group_splits(int rank, int grp) noexcept { return rank_group_split_count(rank, grp); }
+};
+
+// --- Three ranks (DS41_TP3_RANK2_BALANCE=1) ----------------------------------------------------------
+// Forty splits do not divide by three, so each rank takes whole sums of four splits: 3, 3 and 4 of the
+// ten. Rank 2 takes the fourth because it has 8 attention heads less to compute. No sum is cut, so the
+// receiver only adds the ten values in ascending order, as the unsharded kernel does.
+inline constexpr int kSums        = kSplits / 4; // 10
+inline constexpr int kTp3MaxSums  = 4;
+DS41_MHC_SHARD_HD inline constexpr int tp3_sums(int rank) noexcept { return rank == 2 ? kTp3MaxSums : 3; }
+DS41_MHC_SHARD_HD inline constexpr int tp3_first_sum(int rank) noexcept { return 3 * rank; }
+
+template <int SUMS>
+struct WholeSumShape {
+    static_assert(SUMS == 3 || SUMS == kTp3MaxSums);
+    static constexpr int kSplitsLocal = 4 * SUMS;
+    static constexpr int kGroups      = SUMS;
+    DS41_MHC_SHARD_HD static constexpr int split_begin(int rank) noexcept { return 4 * tp3_first_sum(rank); }
+    DS41_MHC_SHARD_HD static constexpr int group_of(int, int local_sk) noexcept { return local_sk >> 2; }
+    DS41_MHC_SHARD_HD static constexpr int group_begin(int, int grp) noexcept { return 4 * grp; }
+    DS41_MHC_SHARD_HD static constexpr int group_splits(int, int) noexcept { return 4; }
+};
+
+// The sums travel behind the sender's own QKV columns (640, 576 and 576 BF16 per row). All ranks send slots
+// of one size, set by rank 0, so the fourth sum of rank 2 costs nothing on the wire.
+DS41_MHC_SHARD_HD inline constexpr int tp3_qkv_cols(int rank) noexcept {
+    return static_cast<int>(ds41::tp::q_lora_range(rank, 3).size() + ds41::tp::kv_latent_range(rank, 3).size());
+}
+DS41_MHC_SHARD_HD inline constexpr size_t tp3_payload_byte_off(int rank, int rows) noexcept {
+    return static_cast<size_t>(rows) * static_cast<size_t>(tp3_qkv_cols(rank)) * sizeof(uint16_t);
+}
+inline constexpr size_t tp3_used_u16_per_row(int rank) noexcept {
+    return static_cast<size_t>(tp3_qkv_cols(rank)) + static_cast<size_t>(tp3_sums(rank)) * kCols * 2u;
+}
+inline constexpr size_t kTp3SlotU16PerRow = tp3_used_u16_per_row(0); // 784
+static_assert(tp3_first_sum(2) + tp3_sums(2) == kSums, "three ranks cover the ten sums");
+static_assert(kTp3SlotU16PerRow >= tp3_used_u16_per_row(1) && kTp3SlotU16PerRow >= tp3_used_u16_per_row(2));
+static_assert(kOutBlocks * kTp3MaxSums * sizeof(uint32_t) <= kGroupCtrAllocBytes, "12 group counters fit in 128 B");
+
+// What the wiring needs, for either world size. `qkv_elems` is the size of the all-gather without mHC.
+inline constexpr int shard_ctas(int world, int rank) noexcept {
+    return world == 3 ? kOutBlocks * 4 * tp3_sums(rank) : kShardCtas;
+}
+inline constexpr size_t shard_slot_elems(int world, int rows, size_t qkv_elems) noexcept {
+    return world == 3 ? static_cast<size_t>(rows) * kTp3SlotU16PerRow
+                      : qkv_elems + static_cast<size_t>(rows) * kPayloadU16PerRow;
 }
 
 DS41_MHC_SHARD_HD inline float add_rn_f32(float a, float b) noexcept {
@@ -127,6 +187,17 @@ DS41_MHC_SHARD_HD inline float reduce_rank_groups_to_f32(
     return acc;
 }
 
+// The same ten sums from three ranks.
+DS41_MHC_SHARD_HD inline float reduce_three_ranks_to_f32(
+    const float r0[3], const float r1[3], const float r2[4]
+) noexcept {
+    float acc = 0.0f;
+    for (int g = 0; g < 3; ++g) acc = add_rn_f32(acc, r0[g]); // k=0..2
+    for (int g = 0; g < 3; ++g) acc = add_rn_f32(acc, r1[g]); // k=3..5
+    for (int g = 0; g < 4; ++g) acc = add_rn_f32(acc, r2[g]); // k=6..9
+    return acc;
+}
+
 // DS41_MHC_SHARDED (default 1, attention-only):
 //   unset / "" / "1"  attention mHC sharded on the Direct-MR q AllGather (288 B/row/rank)
 //   "0"               off (rollback to unsharded 120-CTA attention mHC)
@@ -145,7 +216,7 @@ inline bool mhc_sharded_value_recognised(const char* v) noexcept {
 }
 
 // Eligibility for sharding attention mHC: BINV=1 paired split40 path (M=1..8,
-// H=5120, W=4, raw FP32 hc_attn_fn, fused Sinkhorn, Direct-MR transport ready).
+// H=5120, four ranks or three with DS41_TP3_RANK2_BALANCE=1, raw FP32 hc_attn_fn, fused Sinkhorn, Direct-MR transport ready).
 struct ShardPolicyInput {
     bool enabled      = false; // DS41_MHC_SHARDED=1 active
     bool binv         = false;
@@ -157,12 +228,13 @@ struct ShardPolicyInput {
     int  hidden       = 0;
     int  world        = 0;
     bool transport_ok = false; // Direct-MR QKV carrying collective & side stream ready
+    bool rank2_balance = false; // DS41_TP3_RANK2_BALANCE=1, three ranks only
 };
 
 inline constexpr bool can_shard(const ShardPolicyInput& in) noexcept {
     return in.enabled && in.binv && in.deferred && in.onthefly_f32 && !in.p41a_terms && in.paired &&
            in.rows >= 1 && in.rows <= kMaxRows && in.hidden == ds41::kHiddenSize &&
-           in.world == ds41::kWorldSize && in.transport_ok;
+           ds41::tp::tp_feature_policy(in.world).sharded_mhc && (in.world != 3 || in.rank2_balance) && in.transport_ok;
 }
 
 // Effective switches that change the Direct-MR QKV AllGather wire payload;

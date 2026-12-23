@@ -5714,7 +5714,7 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     unsigned m32 = m32_fast::mask(),
     int world = 4 // ranks behind `ag_buf` or the ring slot; without either it does not matter
 ) {
-    if (!tp::direct_mr_world(world)) return cudaErrorInvalidValue;
+    if (!tp::ring_world(world)) return cudaErrorInvalidValue;
     const bool reg = load != DenseLoad::P12 && M >= 1 && M <= dense_max_m(m32, M) &&
         q_w_dtype == ds41::pack::DTYPE_BF16 && !(reinterpret_cast<uintptr_t>(qr) & 15u) &&
         !(reinterpret_cast<uintptr_t>(qr_fp8_out) & 7u);

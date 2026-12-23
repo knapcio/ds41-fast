@@ -2,6 +2,7 @@
 
 #include "ds41_config.h"
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -568,7 +569,7 @@ inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
 // digest, the LM head argmax and the DSpark draft all ask this one function. If they disagreed, some
 // step would skip its all-gather and merge a rank's own result alone.
 inline constexpr bool gpu_merge_comm_ready(int world, bool has_allgather, bool graph_capturable) noexcept {
-    return world == 1 || ((world == 3 || world == 4) && has_allgather && graph_capturable);
+    return world == 1 || (tp::tp_feature_policy(world).gpu_merge && has_allgather && graph_capturable);
 }
 
 struct DecodeGraphGateInput {
