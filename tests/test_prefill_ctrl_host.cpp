@@ -100,7 +100,19 @@ constexpr size_t kSparknetSlotPayload = 4080u;
 // rings: the parser reads the packet in place.
 class SimRing {
 public:
-    explicit SimRing(size_t max_payload) : max_payload_(max_payload), slots_(ds41::ctrl::kRdmaCtrlRingSlots) {}
+    explicit SimRing(size_t max_payload) : max_payload_(max_payload), slots_(ds41::ctrl::kRdmaCtrlRingSlots) {
+        CHECK(::pipe(notify_fds_) == 0);
+        for (int fd : notify_fds_) {
+            CHECK(::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0);
+        }
+    }
+    ~SimRing() {
+        for (int fd : notify_fds_) {
+            if (fd >= 0) ::close(fd);
+        }
+    }
+    SimRing(const SimRing&) = delete;
+    SimRing& operator=(const SimRing&) = delete;
 
     // Test hook, called in the sender: may change the packet, or return false to lose it.
     std::function<bool(uint32_t, std::vector<uint8_t>&)> fault;
@@ -118,9 +130,22 @@ public:
         Slot& s = slots_[seq % ds41::ctrl::kRdmaCtrlRingSlots];
         s.pkt = std::move(pkt);
         s.visible = Clock::now() + delay;
-        if (delivered) s.tag.store(uint64_t(seq) + 1u, std::memory_order_release);
+        if (delivered) {
+            s.tag.store(uint64_t(seq) + 1u, std::memory_order_release);
+            const uint8_t wake = 1u;
+            const ssize_t wr = ::write(notify_fds_[1], &wake, sizeof(wake));
+            (void)wr;
+        }
         ++posted_;
         return true;
+    }
+    int comp_fd() const noexcept { return notify_fds_[0]; }
+    void ack_notify() noexcept {
+        uint8_t buf[64];
+        for (;;) {
+            const ssize_t rd = ::read(notify_fds_[0], buf, sizeof(buf));
+            if (rd <= 0) break;
+        }
     }
     int poll(uint32_t seq, const uint8_t** pkt, size_t* len) {
         released_.store(seq, std::memory_order_release); // everything before `seq` has been read
@@ -144,6 +169,7 @@ private:
     std::atomic<uint32_t> released_{0};
     std::atomic<bool> overrun_{false};
     uint32_t posted_ = 0;
+    int notify_fds_[2]{-1, -1};
 };
 
 // One end of a control channel. It can fail at once, or by itself after some more looks at its state.
@@ -169,8 +195,8 @@ struct SimRoceLink {
     bool wait_ctrl_send(uint32_t, int) { return health.ok(); }
     int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? ring->poll(seq, p, n) : -1; }
     bool arm_ctrl_recv_notify() { return true; }
-    void ack_ctrl_recv_events() {}
-    int ctrl_comp_fd() const { return -1; }
+    void ack_ctrl_recv_events() { if (ring) ring->ack_notify(); }
+    int ctrl_comp_fd() const { return ring ? ring->comp_fd() : -1; }
 };
 } // namespace ds41::comm
 struct SimSparknet {
