@@ -51,12 +51,12 @@ static_assert(kCapSmall % 8 == 0 && kCapMid % 8 == 0 && kCapWide % 8 == 0, "one 
 inline constexpr bool parse_enabled(const char* v) noexcept { return conc_unify::parse_strict_opt_in(v); }
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16")); }
 
+// Supports TP4 (32,320), TP3 (43,104/43,072), and TP2 (64,640) vocab shards.
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {
-    return rows >= 1 && rows <= kMaxRows && vocab_local == g16::kVocabLocal && hidden == g16::kHidden;
-}
-// Parameterized shard check supporting TP4 (32,320), TP3 (43,104/43,072), and TP2 (64,640).
-inline constexpr bool can_launch_vocab(int rows, int vocab_local, int hidden) noexcept {
     return rows >= 1 && rows <= kMaxRows && g16::shard_supported_tp2(vocab_local) && hidden == g16::kHidden;
+}
+inline constexpr bool can_launch_vocab(int rows, int vocab_local, int hidden) noexcept {
+    return can_launch(rows, vocab_local, hidden);
 }
 
 inline constexpr bool use_for_draft(int rows, int vocab_local, int hidden, bool save_draft_logits) noexcept {

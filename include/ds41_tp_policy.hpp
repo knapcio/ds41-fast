@@ -104,6 +104,11 @@ constexpr int num_features_off(const TpFeaturePolicy& p) noexcept {
 }
 // Four ranks are the reference: nothing may be off there.
 static_assert(num_features_off(tp_feature_policy(4)) == 0);
+// Two ranks (width 1152) enable split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe, and even_sp_a2a;
+// only the 9 four-rank-only features remain off.
+static_assert(tp_feature_policy(2).split_prefill && tp_feature_policy(2).w1w3_pipe &&
+              tp_feature_policy(2).lpt_moe && tp_feature_policy(2).dspark_fast_moe &&
+              num_features_off(tp_feature_policy(2)) == 9);
 
 // Comma-separated names of everything that is off, for the boot log.
 inline std::string features_off(const TpFeaturePolicy& p) {

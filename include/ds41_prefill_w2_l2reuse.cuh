@@ -265,7 +265,8 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                     if (mr < m_valid) {
                         const uint4* src = reinterpret_cast<const uint4*>(
                             sh_act_fp8 + static_cast<size_t>(row0 + mr) * K + ks64 * 64);
-                        dev_cp_async_16b_pol(&dstA[mr * 4 + (c16 ^ (mr & 3))], src + c16, en);
+                        if constexpr (FULL > 6) dev_cp_async_16b(&dstA[mr * 4 + (c16 ^ (mr & 3))], src + c16);
+                        else dev_cp_async_16b_pol(&dstA[mr * 4 + (c16 ^ (mr & 3))], src + c16, en);
                     }
                     #pragma unroll
                     for (int it = 0; it < 2; ++it) {
@@ -273,7 +274,8 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         const int ln = u >> 2, bc = u & 3;
                         const uint4* src = reinterpret_cast<const uint4*>(
                             sh_w2_fp8 + static_cast<size_t>(col_global + ln) * K + ks64 * 64);
-                        dev_cp_async_16b_pol(&dstB[ln * 4 + (bc ^ (ln & 3))], src + bc, en);
+                        if constexpr (FULL > 6) dev_cp_async_16b(&dstB[ln * 4 + (bc ^ (ln & 3))], src + bc);
+                        else dev_cp_async_16b_pol(&dstB[ln * 4 + (bc ^ (ln & 3))], src + bc, en);
                     }
                     dev_cp_async_commit();
                 };
@@ -456,11 +458,17 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
         const uint8_t* w2_col_base = w2_e + static_cast<size_t>(col_global) * (K >> 1);
 
         // sm_121a: keep cache-hint descriptors out of dual cp.async
-        // instructions. Normal caching also allows neighboring CTAs to
-        // reuse the same packed weights instead of evicting them first.
+        // instructions and rolled K-loops (FULL > 6, i.e. I_rank == 1152)
+        // so CUDA 13.0 ptxas never allocates an odd uniform register
+        // descriptor (desc[UR_odd]) on LDGSTS. Normal caching also allows
+        // neighboring CTAs to reuse the same packed weights.
         auto copy16 = [](void* dst, const void* src, uint64_t policy) {
-            if constexpr (DUAL_MB) dev_cp_async_16b(dst, src);
-            else dev_cp_async_16b_pol(dst, src, policy);
+            if constexpr (DUAL_MB || FULL > 6) {
+                (void)policy;
+                dev_cp_async_16b(dst, src);
+            } else {
+                dev_cp_async_16b_pol(dst, src, policy);
+            }
         };
         auto issue_cp = [&](auto full_tag, int stage, int ks_step) {
             constexpr bool IS_FULL = decltype(full_tag)::value;

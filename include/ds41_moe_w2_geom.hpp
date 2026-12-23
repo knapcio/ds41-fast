@@ -1,7 +1,7 @@
 #pragma once
 // Geometry of the p13c routed-expert W2 kernel (ds41_decode_moe_opt.cuh) by expert width, plus the
 // routing and scratch rules that depend on it. Host-only arithmetic, so tests can check it without a GPU.
-//   512: legacy, 576: world_size 4, 768: world_size 3
+//   512: legacy, 576: world_size 4, 768: world_size 3, 1152: world_size 2
 // ds41::prefill_moe holds the widths of the tiled prefill kernels (P43A queue, W1/W3 pipe, P24A W2).
 
 #include "ds41_config.h"
@@ -25,20 +25,21 @@ inline constexpr int kSmemPerSm       = 96 * 1024;         // GB10
 inline constexpr int kOutColsPerCta   = 64;                // two 32-column loops
 
 constexpr bool p13c_width(int inter_rank) noexcept {
-    return inter_rank == 512 || inter_rank == 576 || inter_rank == kTp3InterPerRank;
+    return inter_rank == 512 || inter_rank == 576 ||
+           inter_rank == kTp3InterPerRank || inter_rank == kTp2InterPerRank;
 }
-// Includes width 1152 (TP2, 2x576 chunked SMEM) for kernel instantiation and direct launchers.
 constexpr bool p13c_kernel_width(int inter_rank) noexcept {
-    return p13c_width(inter_rank) || inter_rank == kTp2InterPerRank;
+    return p13c_width(inter_rank);
 }
 
 // Widths with LPT kernels. 768 has the split pair at modes 0 and 1 only (lpt_mode_768 below), in one wave unless
-// DS41_TP3_MOE_2WAVE_AR is on (ds41_tp3_moe_2wave.hpp).
+// DS41_TP3_MOE_2WAVE_AR is on (ds41_tp3_moe_2wave.hpp). 1152 stages K in 2x576 chunks (lpt_mode_1152 below).
 constexpr bool lpt_width(int inter_rank) noexcept {
-    return inter_rank == 512 || inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank;
+    return inter_rank == 512 || inter_rank == kMoeInterPerRank ||
+           inter_rank == kTp3InterPerRank || inter_rank == kTp2InterPerRank;
 }
 constexpr bool lpt_kernel_width(int inter_rank) noexcept {
-    return lpt_width(inter_rank) || inter_rank == kTp2InterPerRank;
+    return lpt_width(inter_rank);
 }
 
 // Widths with the M <= 8 row tiles (DS41_C1_W1W3, DS41_C1_W2) and the RedAsync overlap of W1/W3 and W2.
@@ -155,10 +156,11 @@ constexpr size_t ticket_words(int inter_rank, size_t max_m, size_t p13c_max_m, s
     return std::max(max_m * 20u, rows * ((hidden + 63u) / 64u));
 }
 
-// Rows of the per-(token, expert) output buffer. Widths 576 and 768 never write one row per pair
+// Rows of the per-(token, expert) output buffer. Widths 576, 768, and 1152 never write one row per pair
 // for large batches, so they need rows only for the small-batch and DSpark kernels.
 constexpr size_t pair_out_rows(int inter_rank, size_t max_m, size_t max_slots, size_t hidden) noexcept {
-    const bool capped = (inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank) && (hidden % 256u) == 0u;
+    const bool capped = (inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank ||
+                         inter_rank == kTp2InterPerRank) && (hidden % 256u) == 0u;
     return capped ? std::max(std::min(max_m, static_cast<size_t>(kMaxVerifyRows)) * kTopK, max_slots * kv_layout::kMaxSpecK * 4u)
                   : max_m * kTopK;
 }
@@ -170,34 +172,34 @@ namespace ds41::prefill_moe {
 inline constexpr int kNTile = 192; // intermediate columns of one W1/W3 tile
 
 // Widths with the tiled prefill kernels: the P43A queue, the W1/W3 pipe and P24A. They are templates on
-// the width, one instance per width. The other prefill W2 kernels (CDFP16, dual-microbatch, P16B, TMA)
-// exist at 576 only.
+// the width, one instance per width (576, 768, 1152). The other prefill W2 kernels (CDFP16, dual-microbatch,
+// P16B, TMA) exist at 576 only.
 DS41_W2_HD constexpr bool has_tile_kernels(int inter) noexcept {
-    return inter == kMoeInterPerRank || inter == moe_w2::kTp3InterPerRank;
+    return inter == kMoeInterPerRank || inter == moe_w2::kTp3InterPerRank || inter == moe_w2::kTp2InterPerRank;
 }
-// Includes TP2 width 1152 (6 x 192, 9 x 128, 8 x 6 = 48 SMs exact in P43A) for kernel templates/launchers.
 DS41_W2_HD constexpr bool has_tile_kernel_inst(int inter) noexcept {
-    return has_tile_kernels(inter) || inter == moe_w2::kTp2InterPerRank;
+    return has_tile_kernels(inter);
 }
 
 // The world size that has this many expert columns per rank.
-DS41_W2_HD constexpr int tile_world(int inter) noexcept { return inter == moe_w2::kTp3InterPerRank ? 3 : 4; }
+DS41_W2_HD constexpr int tile_world(int inter) noexcept {
+    return inter == moe_w2::kTp2InterPerRank ? 2 : (inter == moe_w2::kTp3InterPerRank ? 3 : 4);
+}
 DS41_W2_HD constexpr int tile_kernel_world(int inter) noexcept {
-    return inter == moe_w2::kTp2InterPerRank ? 2 : tile_world(inter);
+    return tile_world(inter);
 }
 
 // Calls fn(std::integral_constant<int, width>) for the instance of a run-time width. Every width without
 // its own instance gets 576, so check has_tile_kernels() first where the width matters.
 template <class Fn>
 constexpr decltype(auto) with_tile_width(int inter, Fn&& fn) {
+    if (inter == moe_w2::kTp2InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp2InterPerRank>{});
     if (inter == moe_w2::kTp3InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp3InterPerRank>{});
     return fn(std::integral_constant<int, kMoeInterPerRank>{});
 }
 template <class Fn>
 constexpr decltype(auto) with_tile_width_all(int inter, Fn&& fn) {
-    if (inter == moe_w2::kTp2InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp2InterPerRank>{});
-    if (inter == moe_w2::kTp3InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp3InterPerRank>{});
-    return fn(std::integral_constant<int, kMoeInterPerRank>{});
+    return with_tile_width(inter, static_cast<Fn&&>(fn));
 }
 
 // 576 = 3 x 192 = 4 x 128 + 64. 768 = 4 x 192 = 6 x 128. 1152 = 6 x 192 = 9 x 128 (8 x 6 = 48 SMs exact).

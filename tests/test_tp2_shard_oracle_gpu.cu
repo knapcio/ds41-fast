@@ -14,12 +14,15 @@
 //          36-block hybrid scale modes) vs exact reference -> exact 0 bit diffs!
 //   3. `0-ULP` Split-Dispatch Hybrid RAM + Cold Zero-Copy MoE:
 //        - Decode Method 1 across {0%, 25%, 50%, 75%, 100%} cold residency,
-//          exercising `rt_tp2_split_hot_cold_csr_kernel`, doorbell +
-//          `rt_tp2_wait_cold_kernel`, Phase A (`cudaMalloc`), Phase B
-//          (`cudaHostAlloc` coherent slots read via `ld.relaxed.sys.global.u64`),
-//          and Phase C canonical ascending-slot combine vs all-resident baseline
-//          -> exact 0 bit diffs!
-//        - Fail-closed fault latch check on `rt_tp2_wait_cold_kernel`.
+//          exercising `rt_tp2_split_hot_cold_csr_kernel`, canonical 4-slot
+//          `Tp2DoorbellAbi` + `rt_tp2_wait_cold_kernel`, Phase A (`cudaMalloc`),
+//          Phase B (`cudaHostAlloc` coherent slots read via
+//          `ld.acquire.sys.global.u64`), Phase C canonical ascending-slot
+//          combine, and Mode A GPU D2D promotion kernel
+//          (`rt_tp2_promote_staging_to_resident_kernel`) vs all-resident
+//          baseline -> exact 0 bit diffs!
+//        - Fail-closed fault/timeout latch, `d_ring_fault` poisoning, and
+//          Phase C fail-closed zeroing checks.
 //        - Prefill Method 2 (`Tp2PhysicalSlotTmaBank` + table patcher ->
 //          `P43A<1152>` + `P24A<1152>`) vs all-resident baseline -> exact 0 bit diffs!
 //   4. `W=2` `ds41_prefill_tma.cuh` Non-Deadlock & 0-ULP Parity:
@@ -34,17 +37,23 @@
 // Exit code: 0 = all checks passed (0 differing bits), 1 = mismatch, 2 = CUDA error.
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_dspark_body_opt.cuh"
+#include "ds41_gpu_direct_ring.hpp"
+#include "ds41_moe_w2_geom.hpp"
 #include "ds41_pack.h"
+#include "ds41_prefill_discard_stride.cuh"
 #include "ds41_prefill_moe_tma.cuh"
 #include "ds41_prefill_tma.cuh"
 #include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_w1w3_tiled.cuh"
-#include "ds41_prefill_w2_l2reuse.cuh"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_tp2_split_moe.cuh"
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -57,7 +66,119 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <type_traits>
 #include <vector>
+
+// Instantiate production `rt_prefill_moe_w2_p24a_kernel` inside `namespace ds41::runtime`
+// with exact runtime device primitives (matching `tests/w2_gpu_fixture.cuh` and `src/ds41_tp4_runtime.cu`).
+namespace ds41::runtime {
+
+__device__ __forceinline__ uint64_t dev_evict_first_pol() {
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+__device__ __forceinline__ uint64_t dev_evict_last_pol() {
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+__device__ __forceinline__ void dev_cp_async_16b(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+}
+__device__ __forceinline__ void dev_cp_async_16b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
+    ds41::prim::cp_async_16b_hint(smem_ptr, gmem_ptr, pol);
+}
+__device__ __forceinline__ float4 dev_ld_f4_cg_pol(const float4* ptr, uint64_t pol) {
+    float4 v;
+    asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(ptr), "l"(pol) : "memory");
+    return v;
+}
+__device__ __forceinline__ void dev_st_f4_cg_pol(float4* ptr, float4 v, uint64_t pol) {
+    asm volatile("st.global.cg.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory");
+}
+__device__ __forceinline__ uint32_t dev_ld_acquire_gpu_u32(const uint32_t* ptr) {
+    uint32_t v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+__device__ __forceinline__ void dev_st_release_gpu_u32(uint32_t* ptr, uint32_t v) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+}
+__device__ __forceinline__ void dev_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
+) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+__device__ __forceinline__ void dev_cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void dev_cp_async_wait0()  { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+__device__ __forceinline__ void dev_expand_8fp4_to_mxf8f6f4_b(uint32_t packed8, uint32_t& b0, uint32_t& b1) {
+    uint32_t lo = (packed8 & 0x0F0F0F0Fu) << 2;
+    uint32_t hi = (packed8 & 0xF0F0F0F0u) >> 2;
+    b0 = __byte_perm(lo, hi, 0x5140u);
+    b1 = __byte_perm(lo, hi, 0x7362u);
+}
+__device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e4m3(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, "
+        "%14, {%15, %16}, %17, {%18, %19};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3),
+          "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
+          "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0)
+    );
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+template <int BID>
+__device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e2m1_bid(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa_pk, uint32_t sfb_pk
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    static_assert(BID >= 0 && BID < 4, "BID in 0..3");
+    constexpr uint16_t kBid = static_cast<uint16_t>(BID);
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, "
+        "%14, {%15, %16}, %17, {%18, %19};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3),
+          "r"(sfa_pk), "h"(kBid), "h"((uint16_t)0),
+          "r"(sfb_pk), "h"(kBid), "h"((uint16_t)0)
+    );
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa_pk; (void)sfb_pk;
+#endif
+}
+
+#include "ds41_prefill_w2_l2reuse.cuh"
+
+} // namespace ds41::runtime
 
 namespace {
 
@@ -448,15 +569,17 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
 
         // 3A. `0-ULP` Split-Dispatch Hybrid RAM (`cudaMalloc`) + Cold Zero-Copy across 0%..100% cold!
         DevBuf<int32_t>  d_hot_ei(kE), d_cold_ei(kE), d_cold_eids(kE), d_nhot(1), d_ncold(1), d_nmiss(1);
-        DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_wctrs(4);
+        DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_ring_fault(1), d_wctrs(4), d_promo_ctr(1);
         DevBuf<uint64_t> d_seq(1);
         DevBuf<uint8_t>  d_tok_mask(kMaxM);
-        sp::Tp2ColdDoorbell* h_db = nullptr;
-        CHECK_CUDA(cudaHostAlloc(&h_db, sizeof(sp::Tp2ColdDoorbell), cudaHostAllocMapped));
-        std::memset(h_db, 0, sizeof(sp::Tp2ColdDoorbell));
+        sp::Tp2DoorbellAbi* h_db = nullptr;
+        CHECK_CUDA(cudaHostAlloc(&h_db, sizeof(sp::Tp2DoorbellAbi), cudaHostAllocMapped));
+        h_db->reset();
 
         const uint8_t** h_cold_slot_ptrs = nullptr;
+        const uint8_t** h_hot_slot_ptrs = nullptr;
         CHECK_CUDA(cudaHostAlloc(&h_cold_slot_ptrs, kE * sizeof(const uint8_t*), cudaHostAllocMapped));
+        CHECK_CUDA(cudaHostAlloc(&h_hot_slot_ptrs, kE * sizeof(const uint8_t*), cudaHostAllocMapped));
         DevBuf<const uint8_t*> d_hot_w2_sub(kE);
 
         for (int cold_pct : {0, 25, 50, 75, 100}) {
@@ -472,8 +595,9 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
                 }
             }
             d_hot_w2_sub.upload(sub_hw2);
-            d_seq.zero(); d_fault.zero(); d_out_tst.fill_byte(0xFF); d_pair.fill_byte(0xFF);
-            h_db->req_seq = 0ull; h_db->done_seq = 1ull; h_db->fault = sp::kTp2FaultNone;
+            d_seq.zero(); d_fault.zero(); d_ring_fault.zero(); d_out_tst.fill_byte(0xFF); d_pair.fill_byte(0xFF);
+            h_db->reset();
+            h_db->done_seq = 1ull;
 
             CHECK_CUDA(sp::launch_tp2_split_hot_cold_csr(
                 d_act_e.p, d_offs.p, d_rows.p, d_slot.p, d_nact.p,
@@ -481,42 +605,130 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
                 d_hot_ei.p, d_cold_ei.p, d_cold_eids.p,
                 d_nhot.p, d_ncold.p, d_nmiss.p, d_wait_req.p, d_tok_mask.p, d_wctrs.p,
                 h_db, d_seq.p, M, /*layer=*/0u, /*phase_kind=*/0u, /*bank_half=*/0u,
-                /*step_id=*/static_cast<uint64_t>(cold_pct), /*always_notify_lru=*/true, nullptr));
+                /*step_id=*/static_cast<uint64_t>(cold_pct), /*always_notify_lru=*/true, nullptr,
+                d_fault.p));
             CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot(
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p,
                 d_hot_ei.p, d_nhot.p,
                 dw1.p, ds1.p, do1.p, dw3.p, ds3.p, do3.p, d_hot_w2_sub.p, ds2.p, do2.p,
                 d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p, M, kH, sm_count, nullptr));
             CHECK_CUDA(sp::launch_tp2_wait_cold(
-                h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr));
+                h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr, 200000000u, d_ring_fault.p));
+            // Pass `d_wctrs.p` directly — Phase B consumes `d_work_ctrs[2..3]` internally!
             CHECK_CUDA(sp::launch_tp2_decode_phase_b_cold(
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p,
                 d_cold_ei.p, d_ncold.p, h_cold_slot_ptrs,
-                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p + 2, M, kH, sm_count, nullptr));
+                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p, M, kH, sm_count, nullptr));
             CHECK_CUDA(sp::launch_tp2_canonical_combine_f32(
-                d_shared.p, d_pair.p, d_out_tst.p, M, kH, nullptr, true));
+                d_shared.p, d_pair.p, d_out_tst.p, M, kH, nullptr, true, d_fault.p));
             CHECK_CUDA(cudaDeviceSynchronize());
 
             CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "split-dispatch fault unexpected");
+            CHECK_TRUE(d_ring_fault.download(1)[0] == 0u, "ring fault should remain zero on healthy step");
+            if (cold_pct == 0) {
+                // Verify all-hot layer rings doorbell slot 1 with LRU-only flag and zero wait stall!
+                CHECK_TRUE(h_db->req_seq == 1ull, "all-hot layer must ring doorbell for LRU lockstep");
+                CHECK_TRUE((h_db->slots[1].flags & ds41::tp2::kTp2DoorbellFlagLruOnly) != 0u,
+                           "all-hot doorbell slot must set kTp2DoorbellFlagLruOnly");
+                CHECK_TRUE(d_wait_req.download(1)[0] == 0u, "all-hot layer must not stall GPU wait_cold");
+            }
             CHECK_TRUE(count_bit_diffs_f32(ref_f32, d_out_tst.download(static_cast<size_t>(M) * kH),
                                            static_cast<size_t>(M) * kH) == 0,
                        "Split-dispatch hybrid RAM+cold combine must equal all-resident baseline at 0-ULP");
         }
 
-        // Fail-closed fault test on `rt_tp2_wait_cold_kernel`
+        // Fail-closed fault, timeout, ring-poisoning, Phase-C zeroing & Mode A GPU D2D promotion tests
         if (M == 8) {
+            // 1. IO fault -> latches d_fault, zeros d_ncold, poisons d_ring_fault, zeros d_out_tst in Phase C!
             d_wait_req.upload({1u});
             d_ncold.upload({5});
             d_fault.zero();
+            d_ring_fault.zero();
             d_seq.upload({10ull});
+            h_db->reset();
             h_db->done_seq = 10ull;
             h_db->fault = sp::kTp2FaultIoError;
-            CHECK_CUDA(sp::launch_tp2_wait_cold(h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr, 1024u));
+            std::vector<float> poisoned_partials(static_cast<size_t>(M) * kTopK * kH, 42.0f);
+            d_pair.upload(poisoned_partials);
+            d_out_tst.fill_byte(0x3F);
+
+            CHECK_CUDA(sp::launch_tp2_wait_cold(
+                h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr, 1024u, d_ring_fault.p));
+            CHECK_CUDA(sp::launch_tp2_canonical_combine_f32(
+                d_shared.p, d_pair.p, d_out_tst.p, M, kH, nullptr, false, d_fault.p));
             CHECK_CUDA(cudaDeviceSynchronize());
+
             CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultIoError, "wait_cold must latch IO fault");
             CHECK_TRUE(d_ncold.download(1)[0] == 0, "wait_cold must zero d_num_cold fail-closed");
+            CHECK_TRUE(d_ring_fault.download(1)[0] == sp::kTp2RingStatusTransportFailed,
+                       "wait_cold must poison d_ring_fault on fault");
+            const auto zeroed = d_out_tst.download(static_cast<size_t>(M) * kH);
+            const std::vector<float> all_zero(static_cast<size_t>(M) * kH, 0.0f);
+            CHECK_TRUE(count_bit_diffs_f32(zeroed, all_zero, zeroed.size()) == 0,
+                       "Phase C combine must zero d_moe_out fail-closed on fault (no stale partial leak)");
+
+            // 2. Watchdog timeout -> latches kTp2FaultTimeout & poisons d_ring_fault
+            d_wait_req.upload({1u});
+            d_ncold.upload({3});
+            d_fault.zero();
+            d_ring_fault.zero();
+            d_seq.upload({11ull});
+            h_db->reset();
+            h_db->done_seq = 10ull;
+            CHECK_CUDA(sp::launch_tp2_wait_cold(
+                h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr, 32u, d_ring_fault.p));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultTimeout, "wait_cold must latch timeout");
+            CHECK_TRUE(d_ncold.download(1)[0] == 0, "wait_cold timeout must zero d_num_cold");
+            CHECK_TRUE(d_ring_fault.download(1)[0] == sp::kTp2RingStatusTransportFailed,
+                       "wait_cold timeout must poison d_ring_fault");
+
+            // 3. Mode A GPU D2D Promotion Kernel: staging -> cudaMalloc + hot publish + cold clear + promo_done_seq
+            DevBuf<uint8_t> d_res_dst(sp::kTp2SlotStrideBytes);
+            d_res_dst.fill_byte(0xAA);
+            d_promo_ctr.zero();
+            d_wait_req.upload({1u});
+            d_fault.zero();
+            d_seq.upload({12ull});
+            for (int e = 0; e < kE; ++e) {
+                h_hot_slot_ptrs[e] = nullptr;
+                h_cold_slot_ptrs[e] = nullptr;
+            }
+            const uint16_t promo_eid = 7u;
+            const uint8_t* src_slot = h_cold_pool + static_cast<size_t>(promo_eid) * sp::kTp2SlotStrideBytes;
+            h_cold_slot_ptrs[promo_eid] = src_slot;
+            h_cold_slot_ptrs[19]        = h_cold_pool + static_cast<size_t>(19) * sp::kTp2SlotStrideBytes;
+
+            h_db->reset();
+            h_db->req_seq            = 12ull;
+            h_db->done_seq           = 12ull;
+            h_db->out_promo_seq      = 12ull;
+            h_db->out_num_promotions = 1u;
+            h_db->out_promotions[0]  = sp::Tp2PromotionRecord{
+                /*layer=*/0u, promo_eid, /*staging_slot=*/0, /*resident_slot_id=*/3,
+                /*victim_eid=*/-1, src_slot, d_res_dst.p};
+
+            CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(
+                h_db, d_seq.p, d_wait_req.p, d_fault.p,
+                h_hot_slot_ptrs, h_cold_slot_ptrs, d_promo_ctr.p,
+                /*layer=*/0u, nullptr, sp::kTp2SlotStrideBytes, /*grid_ctas=*/16));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            const auto dst_bytes = d_res_dst.download();
+            std::vector<uint8_t> src_bytes(src_slot, src_slot + sp::kTp2SlotStrideBytes);
+            CHECK_TRUE(count_byte_diffs(src_bytes, dst_bytes, sp::kTp2SlotStrideBytes) == 0,
+                       "Mode A GPU D2D promotion must copy 9.000 MiB slot bit-for-bit");
+            CHECK_TRUE(h_hot_slot_ptrs[promo_eid] == d_res_dst.p,
+                       "Mode A GPU D2D promotion must publish dst_resident_ptr into hot_slot_ptrs");
+            CHECK_TRUE(h_cold_slot_ptrs[promo_eid] == nullptr && h_cold_slot_ptrs[19] == nullptr,
+                       "Mode A GPU D2D promotion must clear all transient cold_staging_ptrs");
+            CHECK_TRUE(h_db->promo_done_seq == 12ull,
+                       "Mode A GPU D2D promotion must release promo_done_seq == target");
+            CHECK_TRUE(d_promo_ctr.download(1)[0] == 0u,
+                       "Mode A promotion barrier counter must self-reset to 0 for CUDA Graphs");
         }
 
+        CHECK_CUDA(cudaFreeHost(h_hot_slot_ptrs));
         CHECK_CUDA(cudaFreeHost(h_cold_slot_ptrs));
         CHECK_CUDA(cudaFreeHost(h_db));
     }

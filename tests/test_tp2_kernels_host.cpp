@@ -19,17 +19,23 @@
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_sharded_reads.cuh"
+#include "ds41_tp2_doorbell_abi.hpp"
+#include "ds41_tp2_nvme_proxy.hpp"
 #include "ds41_tp2_split_moe.cuh"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -47,16 +53,54 @@ static void test_geom_and_smem_budgets() {
     namespace p24d = ds41::prefill_w1w3_p24d;
     namespace pm = ds41::prefill_moe;
 
-    // 1. Width-1152 kernel eligibility (without disturbing TP3/TP4 policy predicates)
+    // 1. Width-1152 kernel & policy gates unlocked directly for W=2!
     static_assert(w2::kTp2InterPerRank == 1152);
+    assert(w2::p13c_width(1152));
+    assert(w2::lpt_width(1152));
+    assert(w2::dspark_width(1152));
     assert(w2::p13c_kernel_width(1152));
     assert(w2::lpt_kernel_width(1152));
     assert(w2::dspark_kernel_width(1152));
+    assert(pm::has_tile_kernels(1152));
     assert(pm::has_tile_kernel_inst(1152));
+    assert(pm::tile_world(1152) == 2);
     assert(pm::tile_kernel_world(1152) == 2);
-    assert(!w2::p13c_width(1152));      // TP3/TP4 policy gate preserved
-    assert(!w2::lpt_width(1152));       // TP3/TP4 policy gate preserved
-    assert(!pm::has_tile_kernels(1152)); // TP3/TP4 policy gate preserved
+    {
+        int dispatched = 0;
+        pm::with_tile_width(1152, [&](auto w) { dispatched = decltype(w)::value; });
+        assert(dispatched == 1152);
+        pm::with_tile_width(768, [&](auto w) { dispatched = decltype(w)::value; });
+        assert(dispatched == 768);
+        pm::with_tile_width(576, [&](auto w) { dispatched = decltype(w)::value; });
+        assert(dispatched == 576);
+    }
+    // pair_out_rows(1152) must cap prefill rows identically to 576 / 768 (no OOM bloat!)
+    assert(w2::pair_out_rows(1152, 4096, 6, 5120) == w2::pair_out_rows(576, 4096, 6, 5120));
+    assert(w2::pair_out_rows(1152, 4096, 6, 5120) < 4096 * 6);
+
+    // TP=2 policy enables split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe (only 9 four-rank features off)
+    {
+        const auto p2 = ds41::tp::tp_feature_policy(2);
+        assert(p2.split_prefill);
+        assert(p2.w1w3_pipe);
+        assert(p2.lpt_moe);
+        assert(p2.dspark_fast_moe);
+        assert(ds41::tp::num_features_off(p2) == 9);
+        assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(3)) == 10);
+        assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(4)) == 0);
+    }
+    // Prefill P24A<1152> & W1W3_PIPE<1152> policy gates unlocked
+    assert(ds41::prefill_p24a::prefill_w2_width_ok(1152, true));
+    assert(!ds41::prefill_p24a::prefill_w2_width_ok(1152, false));
+    assert(ds41::prefill_p24a::can_use_w2_p24a_fused_shared(
+        true, true, true, true, false, 0, 1024, 5120, 1152, 5120, 1152,
+        0x1000u, 0x2000u, 0x3000u, 0x4000u, 1152));
+    {
+        int p24a_w = 0;
+        ds41::prefill_p24a::dispatch_p24a_band(true, false, false, 1152,
+            [&](auto, auto, auto, auto w) { p24a_w = decltype(w)::value; });
+        assert(p24a_w == 1152);
+    }
 
     // 2. Geom<1152>: K_CHUNK=576 staging (2 chunks x 18 blocks = 36 blocks total)
     using G1152 = w2::Geom<1152>;
@@ -130,8 +174,11 @@ static void test_geom_and_smem_budgets() {
     static_assert(kP24a1152SmemEst == 80048u && kP24a1152SmemEst <= 99u * 1024u,
                   "P24A<1152> SMEM must stay <= 99 KiB");
 
-    // P43A<1152> gate: exact 6 N panels x 8 M tiles = 48 SMs
+    // P43A<1152> gate: exact 6 N panels x 8 M tiles = 48 SMs (both use_p43a and alias!)
     assert(p24d::compute_n_tiles_192(1152) == 6);
+    assert(p24d::use_p43a(4096, 5120, 1152, false, 1, -1));
+    assert(p24d::use_p43a(32768, 5120, 1152, false, 1, -1));
+    assert(!p24d::use_p43a(2048, 5120, 1152, false, 1, -1));
     assert(p24d::use_p43a_for_width(4096, 5120, 1152, false, 1, -1));
     assert(p24d::use_p43a_for_width(32768, 5120, 1152, false, 1, -1));
     assert(!p24d::use_p43a_for_width(2048, 5120, 1152, false, 1, -1));
@@ -237,6 +284,37 @@ static void test_36blk_scales_and_inline64() {
         uint64_t desc = 0ull;
         assert(!iw2::pack36(255u, 1ull, desc));
         assert(!iw2::pack36(120u, 1ull << 36, desc));
+    }
+
+    // Canonical `ds41::inline_w2_u64::InlineW2Scale64<36>::encode_from_hybrid` validation:
+    // MUST reject corrupt mode > 2, truncated payloads, mode==1 base==255 overflow, and mode==2 base+delta>255!
+    {
+        namespace u64 = ds41::inline_w2_u64;
+        uint64_t word = 0ull;
+        // Corrupt mode > 2
+        const uint8_t bad_mode3[8] = {3u, 120u, 0u, 0u, 0u, 0u, 0u, 0u};
+        assert(!u64::encode_from_hybrid(bad_mode3, 0u, sizeof(bad_mode3), word));
+        const uint8_t bad_mode255[8] = {255u, 120u, 0u, 0u, 0u, 0u, 0u, 0u};
+        assert(!u64::encode_from_hybrid(bad_mode255, 0u, sizeof(bad_mode255), word));
+        // Mode 1 with base == 255 and non-zero delta (uint8 overflow!) -> MUST reject!
+        const uint8_t bad_m1_ovf[7] = {1u, 255u, 0x01u, 0u, 0u, 0u, 0u};
+        assert(!u64::encode_from_hybrid(bad_m1_ovf, 0u, sizeof(bad_m1_ovf), word));
+        // Mode 1 with base == 255 and ALL-ZERO deltas (no overflow) -> valid inline!
+        const uint8_t ok_m1_255[7] = {1u, 255u, 0u, 0u, 0u, 0u, 0u};
+        assert(u64::encode_from_hybrid(ok_m1_255, 0u, sizeof(ok_m1_255), word));
+        assert(u64::is_inline(word));
+        // Mode 1 truncated payload (< 7 bytes) -> MUST reject!
+        assert(!u64::encode_from_hybrid(ok_m1_255, 0u, 6u, word));
+        // Mode 2 with base == 254 and delta == 2 (254+2=256 overflow!) -> MUST reject!
+        const uint8_t bad_m2_ovf[11] = {2u, 254u, 0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        assert(!u64::encode_from_hybrid(bad_m2_ovf, 0u, sizeof(bad_m2_ovf), word));
+        // Mode 2 valid (no overflow) -> returns true with fallback word!
+        const uint8_t ok_m2[11] = {2u, 120u, 0xE4u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        assert(u64::encode_from_hybrid(ok_m2, 0u, sizeof(ok_m2), word));
+        assert(!u64::is_inline(word));
+        // Mode 0 truncated (< 37 bytes) -> MUST reject!
+        const uint8_t bad_m0_short[16] = {0u};
+        assert(!u64::encode_from_hybrid(bad_m0_short, 0u, sizeof(bad_m0_short), word));
     }
 
     // 2. Full 36-block hybrid decoder (raw, mode 0, mode 1 [5 B], mode 2 [9 B])
@@ -386,6 +464,9 @@ static void test_mhc_sharded_directmr_lmhead_attn_tp2() {
         assert(lmg::merge_threshold<2>(1.0, gathered, 2, 0) == 2.75);
         assert(lmg::merge_threshold<2>(1.0, gathered, 2, 1) == 3.25);
     }
+    assert(dsg::can_launch(1, 64640, 5120) && dsg::can_launch(56, 64640, 5120));
+    assert(dsg::use_for_draft(8, 64640, 5120, false));
+    assert(!dsg::use_for_draft(8, 64640, 5120, true));
     assert(dsg::can_launch_vocab(1, 64640, 5120) && dsg::can_launch_vocab(56, 64640, 5120));
     assert(!dsg::can_launch_vocab(0, 64640, 5120) && !dsg::can_launch_vocab(57, 64640, 5120));
     assert(dsg::plane_bytes(64640) == static_cast<size_t>(64640) * 5120u / 16u * 9u);
@@ -411,9 +492,19 @@ static void test_mhc_sharded_directmr_lmhead_attn_tp2() {
 static void test_split_dispatch_0ulp_and_prefill_bank() {
     namespace sp = ds41::tp2_split_moe;
 
-    // 1. Streaming record geometry & doorbell cache-line layout
-    static_assert(sizeof(sp::Tp2ColdDoorbell) == 512);
-    static_assert(alignof(sp::Tp2ColdDoorbell) == 128);
+    // 1. Streaming record geometry & canonical 4-slot ring doorbell ABI (`ds41_tp2_doorbell_abi.hpp`)
+    static_assert(std::is_same_v<sp::Tp2ColdDoorbell, ds41::tp2::Tp2DoorbellAbi>);
+    static_assert(std::is_same_v<ds41::tp2::Tp2ProxyDoorbell, ds41::tp2::Tp2DoorbellAbi>);
+    static_assert(sizeof(sp::Tp2DoorbellAbi) == 4096);
+    static_assert(alignof(sp::Tp2DoorbellAbi) == 128);
+    static_assert(sizeof(sp::Tp2DoorbellSlot) == 128);
+    static_assert(sizeof(sp::Tp2PromotionRecord) == 32);
+    static_assert(offsetof(sp::Tp2DoorbellAbi, req_seq) == 0);
+    static_assert(offsetof(sp::Tp2DoorbellAbi, promo_done_seq) == 8);
+    static_assert(offsetof(sp::Tp2DoorbellAbi, done_seq) == 128);
+    static_assert(offsetof(sp::Tp2DoorbellAbi, fault) == 136);
+    static_assert(offsetof(sp::Tp2DoorbellAbi, slots) == 384);
+    static_assert(offsetof(sp::Tp2DoorbellAbi, out_promotions) == 896);
     static_assert(sp::kTp2SlotStrideBytes == 9437184u);
     static_assert(sp::kTp2MdtsChunksPerSlot == 72 && (sp::kTp2MdtsChunksPerSlot % 8) == 0);
     static_assert(sp::kTp2MaxSlabBytes == 1056964608ull && sp::kTp2MaxSlabBytes < (1ull << 30));
@@ -503,6 +594,20 @@ static void test_split_dispatch_0ulp_and_prefill_bank() {
         for (size_t i = 0; i < ref_out.size(); ++i) {
             assert(f32_bits(split_out[i]) == f32_bits(ref_out[i]));
         }
+    }
+
+    // Proof 2C: Fail-closed fault zeroing in Phase C canonical combine (no stale partial leak!)
+    {
+        std::vector<float> stale_partials(static_cast<size_t>(M) * 6u * H, 123.5f);
+        std::vector<float> fault_out(static_cast<size_t>(M) * H, -42.25f);
+        sp::canonical_combine_f32_host(
+            shared_out.data(), stale_partials.data(), fault_out.data(), M, H, sp::kTp2FaultIoError);
+        for (float v : fault_out) assert(f32_bits(v) == 0u);
+
+        std::fill(fault_out.begin(), fault_out.end(), 99.0f);
+        sp::canonical_combine_f32_host(
+            shared_out.data(), stale_partials.data(), fault_out.data(), M, H, sp::kTp2FaultTimeout);
+        for (float v : fault_out) assert(f32_bits(v) == 0u);
     }
 
     // 3. Schedule partitioning invariance across 0%, 25%, 50%, 75%, 100% cold residency
@@ -617,6 +722,136 @@ static void test_split_dispatch_0ulp_and_prefill_bank() {
             covered += p200.sweeps[i].cold_count;
         }
         assert(covered == 200);
+    }
+
+    // 5. Canonical 4-Slot Ring Backpressure, All-Hot LRU Ring, Split Slot Table & Disk Permutation Lookup
+    {
+        // 5A. Multi-threaded 4-slot ring producer-backpressure stress test (`done_seq >= seq - 4`)
+        //     Exercises long fire-and-forget all-hot (`nc == 0`) bursts interleaved with cold misses
+        //     and `promo_done_seq` staging release — verifies zero overwritten slots & zero skipped seqs!
+        ds41::tp2::Tp2DoorbellAbi db{};
+        db.reset();
+        auto split_tbl = std::make_unique<ds41::tp2::Tp2SplitSlotTable>();
+        split_tbl->clear();
+
+        constexpr uint64_t kTotalReqs = 400ull;
+        std::atomic<uint64_t> consumer_handled{0ull};
+        std::atomic<uint64_t> consumer_lru_only{0ull};
+        std::atomic<bool>     consumer_ok{true};
+
+        uint8_t fake_hot_blob[64]{};
+        uint8_t fake_stage_blob[64]{};
+
+        std::thread consumer([&]() {
+            uint64_t last = 0ull;
+            while (last < kTotalReqs) {
+                const uint64_t req = db.load_req_seq_acquire();
+                if (req > last) {
+                    const uint64_t next = last + 1ull;
+                    const ds41::tp2::Tp2DoorbellSlot s = db.slot_for_seq(next);
+                    const uint32_t exp_layer = static_cast<uint32_t>(next % 40ull);
+                    const bool exp_lru_only  = (next % 7ull) != 0ull; // 6 of 7 steps are all-hot bursts!
+                    if (s.step_id != next || s.layer != exp_layer) {
+                        consumer_ok.store(false, std::memory_order_release);
+                        db.store_fault_release(ds41::tp2::kTp2FaultInvalid);
+                        ds41::tp2::abi_host_to_gpu_dma_fence();
+                        db.store_done_seq_release(next);
+                        return;
+                    }
+                    if (exp_lru_only) {
+                        if ((s.flags & ds41::tp2::kTp2DoorbellFlagLruOnly) == 0u || s.num_cold != 0u) {
+                            consumer_ok.store(false, std::memory_order_release);
+                        }
+                        consumer_lru_only.fetch_add(1ull, std::memory_order_relaxed);
+                    } else {
+                        // Cold miss: publish transient staging pointer ONLY in cold_staging_ptrs (never hot!)
+                        const uint16_t cold_eid = static_cast<uint16_t>(next % 384ull);
+                        split_tbl->publish_cold_staging(exp_layer, cold_eid, fake_stage_blob, 0);
+                        db.out_promotions[0] = ds41::tp2::Tp2PromotionRecord{
+                            exp_layer, cold_eid, 0, 1, -1, fake_stage_blob, fake_hot_blob};
+                        db.out_num_promotions = 1u;
+                        db.out_promo_seq      = next;
+                    }
+                    ds41::tp2::abi_host_to_gpu_dma_fence();
+                    db.store_done_seq_release(next);
+                    last = next;
+                    consumer_handled.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        for (uint64_t seq = 1ull; seq <= kTotalReqs; ++seq) {
+            // Producer backpressure: NEVER overwrite `slots[seq & 3]` until `done_seq >= seq - 4`!
+            while (!db.can_write_slot_acquire(seq)) {
+                assert(db.load_fault_acquire() == ds41::tp2::kTp2FaultNone);
+                std::this_thread::yield();
+            }
+            const uint32_t layer = static_cast<uint32_t>(seq % 40ull);
+            const bool lru_only  = (seq % 7ull) != 0ull;
+            auto& slot           = db.slot_for_seq(seq);
+            slot.step_id         = seq;
+            slot.layer           = layer;
+            slot.flags           = lru_only ? ds41::tp2::kTp2DoorbellFlagLruOnly : ds41::tp2::kTp2DoorbellFlagNone;
+            slot.phase_kind      = ds41::tp2::kTp2PhaseDecodeSplit;
+            slot.bank_half       = 0u;
+            slot.num_hot         = lru_only ? 6u : 5u;
+            slot.num_cold        = lru_only ? 0u : 1u;
+            slot.num_nvme_misses = lru_only ? 0u : 1u;
+            slot.gen_seq         = static_cast<uint32_t>(seq);
+            std::memset(slot.hot_bm, 0, sizeof(slot.hot_bm));
+            std::memset(slot.cold_bm, 0, sizeof(slot.cold_bm));
+            slot.hot_bm[0] = 0x3Full;
+            if (!lru_only) slot.cold_bm[(seq % 384ull) >> 6u] = 1ull << ((seq % 384ull) & 63ull);
+
+            ds41::tp2::abi_host_to_gpu_dma_fence();
+            db.store_req_seq_release(seq);
+
+            if (!lru_only) {
+                // Only cold-miss steps stall on `done_seq >= seq`!
+                while (db.load_done_seq_acquire() < seq) std::this_thread::yield();
+                const uint16_t cold_eid = static_cast<uint16_t>(seq % 384ull);
+                assert(split_tbl->load_cold_staging_ptr_acquire(layer, cold_eid) == fake_stage_blob);
+                assert(db.out_promo_seq == seq && db.out_num_promotions == 1u);
+                // Simulate GPU promotion epilogue: promote to hot_slot_ptrs, clear transient staging, release promo_done_seq!
+                split_tbl->publish_hot(layer, cold_eid, fake_hot_blob, 1);
+                split_tbl->clear_layer_cold_staging(layer);
+                assert(split_tbl->load_cold_staging_ptr_acquire(layer, cold_eid) == nullptr);
+                assert(split_tbl->load_hot_ptr_acquire(layer, cold_eid) == fake_hot_blob);
+                db.store_promo_done_seq_release(seq);
+            }
+        }
+        consumer.join();
+        assert(consumer_ok.load(std::memory_order_acquire));
+        assert(consumer_handled.load(std::memory_order_acquire) == kTotalReqs);
+        assert(consumer_lru_only.load(std::memory_order_acquire) > 300ull);
+        assert(db.load_done_seq_acquire() == kTotalReqs);
+
+        // 5B. Explicit non-identity `disk_slot_of` & `expert_byte_offset_of` lookup in Tp2PoolBacking
+        ds41::tp2::Tp2PoolBacking backing{};
+        backing.file_data_offset = 1048576ull; // 1 MiB DS41EXPB data offset
+        backing.slot_bytes       = sp::kTp2SlotStrideBytes;
+        std::vector<uint32_t> disk_slot_of(40u * 384u, 0u);
+        std::vector<uint64_t> byte_offset_of(40u * 384u, 0ull);
+        for (uint32_t l = 0u; l < 40u; ++l) {
+            for (uint32_t e = 0u; e < 384u; ++e) {
+                const uint32_t phys = 383u - e; // Reversed frequency permutation (disk_slot != eid!)
+                disk_slot_of[l * 384u + e]   = phys;
+                byte_offset_of[l * 384u + e] = backing.file_data_offset +
+                    (static_cast<uint64_t>(l) * 384ull + phys) * backing.slot_bytes + 4096ull;
+            }
+        }
+        // Identity fallback when tables are null
+        assert(backing.expert_file_offset(3u, 17u) ==
+               backing.file_data_offset + (3ull * 384ull + 17ull) * backing.slot_bytes);
+        // Explicit disk_slot_of permutation (MUST NOT assume disk_slot == eid!)
+        backing.disk_slot_of = disk_slot_of.data();
+        assert(backing.expert_file_offset(3u, 17u) ==
+               backing.file_data_offset + (3ull * 384ull + (383u - 17u)) * backing.slot_bytes);
+        // Explicit byte_offset_of override takes precedence over disk_slot_of
+        assert(backing.expert_file_offset(3u, 17u, nullptr, byte_offset_of.data()) ==
+               byte_offset_of[3u * 384u + 17u]);
     }
 }
 

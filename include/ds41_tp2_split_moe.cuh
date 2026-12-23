@@ -14,9 +14,13 @@
 //      - Cold NVMe experts land via zero-copy `O_DIRECT` `io_uring` directly
 //        into fixed 9.000 MiB `CU_MEM_LOCATION_TYPE_HOST_NUMA` VMM slots.
 //      - Phase B decode kernels read cold weights/scales directly from those
-//        `HOST_NUMA` slots via system-scope indirect pointer loads
-//        (`ld.relaxed.sys.global.u64` on `cold_slot_ptrs[e]` after
+//        `HOST_NUMA` slots via system-scope acquire pointer loads
+//        (`ld.acquire.sys.global.u64` on `cold_slot_ptrs[e]` after
 //        `ld.acquire.sys.global.u64` + `fence.acq_rel.sys`).
+//      - Mode A promotions (`HOST_NUMA` staging -> `cudaMalloc` resident slot)
+//        execute on GPU via `rt_tp2_promote_staging_to_resident_kernel` (NEVER
+//        CPU `std::memcpy` onto `cudaMalloc`!), clearing transient
+//        `cold_staging_ptrs` and releasing `promo_done_seq` back to the proxy.
 //      - Prefill cold sweeps reuse pre-encoded per-physical-slot `CUtensorMap`
 //        descriptors (`Tp2PhysicalSlotTmaBank`, encoded once at boot — zero
 //        runtime TMA encoding, zero weight copy!).
@@ -48,6 +52,7 @@
 
 #include "ds41_config.h"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_tp2_doorbell_abi.hpp"
 
 #include <algorithm>
 #include <array>
@@ -125,53 +130,32 @@ static_assert(kTp2MaxSlabBytes < (1024ull * 1024ull * 1024ull));
 static_assert(kTp2SlabsPerLayer == 4);
 
 // ============================================================================
-// 2. Cache-Line-Separated GPU <-> CPU Doorbell (`HOST_NUMA` Coherent Memory)
-//    4 x 128 B cache lines eliminate false sharing across Grace-Blackwell C2C.
+// 2. Canonical 4-Slot Ring GPU <-> CPU Doorbell ABI (`ds41_tp2_doorbell_abi.hpp`)
+//    Single source of truth shared between CUDA split-MoE kernels and the host NVMe proxy.
 // ============================================================================
-struct alignas(128) Tp2ColdDoorbell {
-    // Cache Line 0 (bytes 0..127): GPU -> CPU cold fetch request header
-    uint64_t req_seq;          // Monotonic request sequence (published with st.release.sys)
-    uint32_t layer;            // Layer index [0..39]
-    uint32_t phase_kind;       // 0 = decode split-dispatch, 1 = prefill cold bank sweep
-    uint32_t num_hot;          // Number of hot `cudaMalloc` active experts
-    uint32_t num_cold;         // Number of non-hot active experts
-    uint32_t num_nvme_misses;  // Number of non-hot experts whose `cold_slot_ptrs[e] == nullptr`
-    uint32_t bank_half;        // Prefill double-buffer half {0, 1}
-    uint64_t step_id;          // Decode/prefill step tag for telemetry
-    uint8_t  pad0[128 - 40];
+using Tp2DoorbellAbi     = ds41::tp2::Tp2DoorbellAbi;
+using Tp2ColdDoorbell    = ds41::tp2::Tp2DoorbellAbi;
+using Tp2DoorbellSlot    = ds41::tp2::Tp2DoorbellSlot;
+using Tp2PromotionRecord = ds41::tp2::Tp2PromotionRecord;
+using Tp2SplitSlotTable  = ds41::tp2::Tp2SplitSlotTable;
+using Tp2DoorbellFault   = ds41::tp2::Tp2DoorbellFault;
 
-    // Cache Line 1 (bytes 128..255): GPU -> CPU 384-bit active expert bitmaps
-    uint64_t hot_bm[kTp2BitmapWords];   // 48 B: hot experts in `cudaMalloc`
-    uint64_t cold_bm[kTp2BitmapWords];  // 48 B: cold experts required for Phase B
-    uint8_t  pad1[128 - 96];
+inline constexpr uint32_t kTp2FaultNone                 = ds41::tp2::kTp2FaultNone;
+inline constexpr uint32_t kTp2FaultTimeout              = ds41::tp2::kTp2FaultTimeout;
+inline constexpr uint32_t kTp2FaultIoError              = ds41::tp2::kTp2FaultIoError;
+inline constexpr uint32_t kTp2FaultInvalid              = ds41::tp2::kTp2FaultInvalid;
+inline constexpr uint32_t kTp2FaultOverCap              = ds41::tp2::kTp2FaultOverCap;
+inline constexpr uint32_t kTp2FaultAborted              = ds41::tp2::kTp2FaultAborted;
+inline constexpr uint32_t kTp2RingStatusTransportFailed = ds41::tp2::kTp2RingStatusTransportFailed;
 
-    // Cache Line 2 (bytes 256..383): CPU -> GPU completion header
-    uint64_t done_seq;         // Monotonic completion sequence (published with release store)
-    uint32_t fault;            // 0 = OK, non-zero = I/O error or timeout (fail-closed!)
-    uint32_t cold_landed;      // Number of cold experts verified landed in `HOST_NUMA` slots
-    uint8_t  pad2[128 - 16];
-
-    // Cache Line 3 (bytes 384..511): Optional next-layer lookahead / prefetch channel
-    uint64_t prefetch_seq;
-    uint32_t prefetch_layer;
-    uint32_t prefetch_count;
-    uint64_t prefetch_bm[kTp2BitmapWords];
-    uint8_t  pad3[128 - 64];
-};
-
-static_assert(std::is_standard_layout<Tp2ColdDoorbell>::value);
-static_assert(alignof(Tp2ColdDoorbell) == 128);
-static_assert(sizeof(Tp2ColdDoorbell) == 512);
-static_assert(offsetof(Tp2ColdDoorbell, hot_bm) == 128);
-static_assert(offsetof(Tp2ColdDoorbell, done_seq) == 256);
-static_assert(offsetof(Tp2ColdDoorbell, prefetch_seq) == 384);
-
-enum Tp2DoorbellFault : uint32_t {
-    kTp2FaultNone    = 0u,
-    kTp2FaultTimeout = 1u,
-    kTp2FaultIoError = 2u,
-    kTp2FaultInvalid = 3u,
-};
+static_assert(kTp2OffW1 == ds41::tp2::kTp2AbiOffW1);
+static_assert(kTp2OffW3 == ds41::tp2::kTp2AbiOffW3);
+static_assert(kTp2OffW2 == ds41::tp2::kTp2AbiOffW2);
+static_assert(kTp2OffS1 == ds41::tp2::kTp2AbiOffS1);
+static_assert(kTp2OffS3 == ds41::tp2::kTp2AbiOffS3);
+static_assert(kTp2OffS2 == ds41::tp2::kTp2AbiOffS2);
+static_assert(kTp2RawRecordBytes == ds41::tp2::kTp2AbiRawRecordBytes);
+static_assert(kTp2SlotStrideBytes == ds41::tp2::kTp2AbiSlotStrideBytes);
 
 // ============================================================================
 // 3. SMEM Budget & Occupancy Verification Constants (Host-Testable!)
@@ -264,13 +248,20 @@ inline Tp2SplitScheduleHost split_hot_cold_schedule_host(
 
 // Exact IEEE-754 left-associated FP32 canonical combine matching `rt_tp2_canonical_combine_f32_kernel`,
 // `p13c`, `LPT`, and `P24A`: `((((((shared + p[0]) + p[1]) + p[2]) + p[3]) + p[4]) + p[5])`.
+// Fail-closed: when `fault != kTp2FaultNone`, zeros `moe_out` instead of summing stale partials.
 inline void canonical_combine_f32_host(
     const float* shared_out, // [M, H] (nullable)
     const float* partials,   // [M * kTp2TopK, H] indexed by (tok * kTp2TopK + slot)
     float* moe_out,          // [M, H]
     int M,
-    int H
+    int H,
+    uint32_t fault = kTp2FaultNone
 ) noexcept {
+    if (M <= 0 || H <= 0) return;
+    if (fault != kTp2FaultNone) {
+        std::memset(moe_out, 0, static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float));
+        return;
+    }
     for (int tok = 0; tok < M; ++tok) {
         const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(H);
         const size_t pbase = static_cast<size_t>(tok) * static_cast<size_t>(kTp2TopK);
@@ -434,61 +425,36 @@ inline void decode_row_scales_36_chunk_host(
 // ============================================================================
 namespace detail {
 
-__device__ __forceinline__ const uint8_t* ld_relaxed_sys_ptr(const uint8_t* const* addr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    unsigned long long val;
-    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(addr) : "memory");
-    return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(val));
-#else
-    return *reinterpret_cast<const uint8_t* const volatile*>(addr);
-#endif
+__device__ __forceinline__ const uint8_t* ld_acquire_sys_ptr(const uint8_t* const* addr) {
+    return ds41::tp2::abi_dev_ld_acquire_sys_ptr(addr);
 }
 
-__device__ __forceinline__ int32_t ld_relaxed_sys_i32(const int32_t* addr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    int32_t val;
-    asm volatile("ld.relaxed.sys.global.s32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
-    return val;
-#else
-    return *reinterpret_cast<const volatile int32_t*>(addr);
-#endif
+__device__ __forceinline__ void st_release_sys_ptr(const uint8_t** addr, const uint8_t* val) {
+    ds41::tp2::abi_dev_st_release_sys_ptr(addr, val);
 }
 
-__device__ __forceinline__ uint32_t ld_relaxed_sys_u32(const uint32_t* addr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    uint32_t val;
-    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
-    return val;
-#else
-    return *reinterpret_cast<const volatile uint32_t*>(addr);
-#endif
+__device__ __forceinline__ int32_t ld_acquire_sys_i32(const int32_t* addr) {
+    return ds41::tp2::abi_dev_ld_acquire_sys_i32(addr);
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* addr) {
+    return ds41::tp2::abi_dev_ld_acquire_sys_u32(addr);
 }
 
 __device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* addr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    unsigned long long val;
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(addr) : "memory");
-    return static_cast<uint64_t>(val);
-#else
-    return *reinterpret_cast<const volatile uint64_t*>(addr);
-#endif
+    return ds41::tp2::abi_dev_ld_acquire_sys_u64(addr);
 }
 
 __device__ __forceinline__ void st_release_sys_u64(uint64_t* addr, uint64_t val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    asm volatile("st.release.sys.global.u64 [%0], %1;"
-                 :: "l"(addr), "l"(static_cast<unsigned long long>(val)) : "memory");
-#else
-    *reinterpret_cast<volatile uint64_t*>(addr) = val;
-#endif
+    ds41::tp2::abi_dev_st_release_sys_u64(addr, val);
 }
 
 __device__ __forceinline__ void fence_acq_rel_sys() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    asm volatile("fence.acq_rel.sys;" ::: "memory");
-#else
-    __threadfence_system();
-#endif
+    ds41::tp2::abi_dev_fence_acq_rel_sys();
+}
+
+__device__ __forceinline__ uint32_t atomic_or_sys_u32(uint32_t* addr, uint32_t mask) {
+    return ds41::tp2::abi_dev_atomic_or_sys_u32(addr, mask);
 }
 
 __device__ __forceinline__ void discard_l2_128b(void* ptr) {
@@ -580,7 +546,11 @@ struct Tp2PhysicalSlotTmaBank {
 
 // ============================================================================
 // 7. Step 0: Partition Active Experts into Hot (`cudaMalloc`) & Cold (`HOST_NUMA`)
-//    and Ring `Tp2ColdDoorbell` (1 CTA x 256T, < 2 us!)
+//    and Ring Canonical 4-Slot `Tp2DoorbellAbi` (1 CTA x 256T, < 2 us!)
+//    - Enforces producer backpressure (`done_seq >= seq - 4`) before writing
+//      `slots[seq & 3]`, eliminating overwrite races on all-hot LRU updates.
+//    - Rings doorbell on `nc == 0 && nh > 0` when `always_notify_lru == true`
+//      (fire-and-forget LRU update with `*d_wait_required = 0u`).
 // ============================================================================
 static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const int32_t* __restrict__ active_exp,          // [n_act]
@@ -588,25 +558,28 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const int32_t* __restrict__ expert_rows,         // [M * 6]
     const uint8_t* __restrict__ pair_slot,           // [M * 6]
     const int32_t* __restrict__ d_num_active,        // [1]
-    const uint8_t* const* __restrict__ hot_w2_ptrs,  // [384], non-null iff hot in `cudaMalloc`
-    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384], nullable; non-null iff cached in `HOST_NUMA`
+    const uint8_t* const* __restrict__ hot_w2_ptrs,  // [384], non-null iff hot resident (ld.acquire.sys)
+    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384], nullable; non-null iff staged in `HOST_NUMA`
     int32_t* __restrict__ d_hot_ei_map,              // [384]
     int32_t* __restrict__ d_cold_ei_map,             // [384]
     int32_t* __restrict__ d_cold_eids,               // [384]
     int32_t* __restrict__ d_num_hot,                 // [1]
     int32_t* __restrict__ d_num_cold,                // [1]
     int32_t* __restrict__ d_num_nvme_misses,         // [1]
-    uint32_t* __restrict__ d_wait_required,          // [1] (1 iff doorbell was rung)
+    uint32_t* __restrict__ d_wait_required,          // [1] (1 iff wait_cold must spin on done_seq or fault)
     uint8_t* __restrict__ d_tok_cold_mask,           // [M] (nullable)
     uint32_t* __restrict__ d_work_ctrs,              // [4] (nullable, zeroed for Phase A/B work queues)
-    Tp2ColdDoorbell* __restrict__ doorbell,          // HOST_NUMA coherent doorbell (nullable)
+    Tp2DoorbellAbi* __restrict__ doorbell,           // HOST_NUMA coherent 4-slot doorbell (nullable)
     uint64_t* __restrict__ d_req_seq_state,          // [1] monotonic GPU sequence counter (nullable)
     int M,
     uint32_t layer,
     uint32_t phase_kind,
     uint32_t bank_half,
     uint64_t step_id,
-    bool always_notify_lru
+    bool always_notify_lru,
+    uint32_t* __restrict__ d_fault_out = nullptr,    // [1] (nullable, latched fail-closed)
+    uint32_t doorbell_flags = ds41::tp2::kTp2DoorbellFlagNone,
+    uint32_t max_backpressure_spins = 200000000u
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     if (d_work_ctrs != nullptr && tid < 4) {
@@ -643,7 +616,10 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
             if (e < 0 || e >= kTp2NumExperts) continue;
             const int w = e >> 6;
             const uint64_t bit = 1ull << (e & 63);
-            if (hot_w2_ptrs[e] != nullptr) {
+            const uint8_t* hptr = (hot_w2_ptrs != nullptr)
+                ? detail::ld_acquire_sys_ptr(hot_w2_ptrs + e)
+                : nullptr;
+            if (hptr != nullptr) {
                 d_hot_ei_map[nh++] = ei;
                 sm_hot_bm[w] |= bit;
             } else {
@@ -652,7 +628,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
                 ++nc;
                 sm_cold_bm[w] |= bit;
                 const uint8_t* staged = (cold_slot_ptrs != nullptr)
-                    ? detail::ld_relaxed_sys_ptr(cold_slot_ptrs + e)
+                    ? detail::ld_acquire_sys_ptr(cold_slot_ptrs + e)
                     : nullptr;
                 if (staged == nullptr) ++nm;
             }
@@ -664,30 +640,78 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
         *d_num_cold = nc;
         if (d_num_nvme_misses != nullptr) *d_num_nvme_misses = nm;
 
-        const bool ring = (doorbell != nullptr) && (nm > 0 || (always_notify_lru && nc > 0));
-        if (d_wait_required != nullptr) *d_wait_required = ring ? 1u : 0u;
+        // Always ring doorbell on all-hot layers (`nc == 0 && nh > 0`) when `always_notify_lru` is true,
+        // keeping Rank 0 & Rank 1 LRU clocks in strict lockstep without stalling GPU compute!
+        const bool ring = (doorbell != nullptr) && (nm > 0 || (always_notify_lru && (nh > 0 || nc > 0)));
+        const bool wait_req = ring && (nm > 0);
+        if (d_wait_required != nullptr) *d_wait_required = wait_req ? 1u : 0u;
         if (ring) {
             uint64_t next_seq = 1ull;
             if (d_req_seq_state != nullptr) {
                 next_seq = (*d_req_seq_state) + 1ull;
-                *d_req_seq_state = next_seq;
             } else {
-                next_seq = doorbell->req_seq + 1ull;
+                next_seq = detail::ld_acquire_sys_u64(&doorbell->req_seq) + 1ull;
             }
-            doorbell->layer           = layer;
-            doorbell->phase_kind      = phase_kind;
-            doorbell->num_hot         = static_cast<uint32_t>(nh);
-            doorbell->num_cold        = static_cast<uint32_t>(nc);
-            doorbell->num_nvme_misses = static_cast<uint32_t>(nm);
-            doorbell->bank_half       = bank_half;
-            doorbell->step_id         = step_id;
-            #pragma unroll
-            for (int w = 0; w < kTp2BitmapWords; ++w) {
-                doorbell->hot_bm[w]  = sm_hot_bm[w];
-                doorbell->cold_bm[w] = sm_cold_bm[w];
+
+            uint32_t bp_fault = (d_fault_out != nullptr)
+                ? detail::ld_acquire_sys_u32(d_fault_out)
+                : kTp2FaultNone;
+            if (bp_fault == kTp2FaultNone) {
+                bp_fault = detail::ld_acquire_sys_u32(&doorbell->fault);
             }
-            detail::fence_acq_rel_sys();
-            detail::st_release_sys_u64(&doorbell->req_seq, next_seq);
+
+            // 4-slot ring producer backpressure: wait until `done_seq >= next_seq - 4` before
+            // overwriting `slots[next_seq & 3]`!
+            if (bp_fault == kTp2FaultNone &&
+                next_seq > static_cast<uint64_t>(ds41::tp2::kTp2DoorbellRingSlots)) {
+                const uint64_t min_done = next_seq - static_cast<uint64_t>(ds41::tp2::kTp2DoorbellRingSlots);
+                uint32_t bp_spins = 0u;
+                while (detail::ld_acquire_sys_u64(&doorbell->done_seq) < min_done) {
+                    if ((bp_spins & 63u) == 0u) {
+                        const uint32_t f = detail::ld_acquire_sys_u32(&doorbell->fault);
+                        if (f != kTp2FaultNone) {
+                            bp_fault = f;
+                            break;
+                        }
+                    }
+                    if (++bp_spins >= max_backpressure_spins) {
+                        bp_fault = kTp2FaultTimeout;
+                        break;
+                    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                    __nanosleep(64u);
+#endif
+                }
+            }
+
+            if (bp_fault != kTp2FaultNone) {
+                if (d_fault_out != nullptr) *d_fault_out = bp_fault;
+                *d_num_cold = 0;
+                sm_n_cold = 0;
+                if (d_wait_required != nullptr) *d_wait_required = 1u;
+            } else {
+                if (d_req_seq_state != nullptr) *d_req_seq_state = next_seq;
+                Tp2DoorbellSlot& slot = doorbell->slots[next_seq & ds41::tp2::kTp2DoorbellRingMask];
+                slot.step_id         = step_id;
+                slot.layer           = layer;
+                slot.flags           = (nc == 0)
+                    ? (doorbell_flags | ds41::tp2::kTp2DoorbellFlagLruOnly)
+                    : doorbell_flags;
+                slot.phase_kind      = static_cast<uint16_t>(phase_kind);
+                slot.bank_half       = static_cast<uint16_t>(bank_half);
+                slot.num_hot         = static_cast<uint16_t>(nh);
+                slot.num_cold        = static_cast<uint16_t>(nc);
+                slot.num_nvme_misses = static_cast<uint16_t>(nm);
+                slot.reserved0       = 0u;
+                slot.gen_seq         = static_cast<uint32_t>(step_id);
+                #pragma unroll
+                for (int w = 0; w < kTp2BitmapWords; ++w) {
+                    slot.hot_bm[w]  = sm_hot_bm[w];
+                    slot.cold_bm[w] = sm_cold_bm[w];
+                }
+                detail::fence_acq_rel_sys();
+                detail::st_release_sys_u64(&doorbell->req_seq, next_seq);
+            }
         }
     }
     __syncthreads();
@@ -715,37 +739,64 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
 
 // ============================================================================
 // 8. Cold NVMe Completion Fence Kernel (1 CTA x 32T)
-//    Zero-cost immediate exit when `*d_wait_required == 0`; otherwise spins
-//    `ld.acquire.sys.global.u64` on `doorbell->done_seq` + `fence.acq_rel.sys`,
-//    with fail-closed fault/timeout latching.
+//    - Spins strictly until `done_seq >= target` (only breaking early on
+//      watchdog `max_spins` timeout, never racing ahead of proxy fault cleanup!).
+//    - Fail-closed: latches `*d_fault_out`, zeros `*d_num_cold`, and poisons
+//      optional `d_ring_fault` with `kTp2RingStatusTransportFailed` so peer
+//      collectives abort cleanly instead of hanging or reducing stale data!
 // ============================================================================
 static __global__ void rt_tp2_wait_cold_kernel(
-    const Tp2ColdDoorbell* __restrict__ doorbell,
+    const Tp2DoorbellAbi* __restrict__ doorbell,
     const uint64_t* __restrict__ d_req_seq_state,
     const uint32_t* __restrict__ d_wait_required,
     int32_t* __restrict__ d_num_cold,
     uint32_t* __restrict__ d_fault_out,
-    uint32_t max_spins = 200000000u
+    uint32_t max_spins = 200000000u,
+    uint32_t* __restrict__ d_ring_fault = nullptr
 ) {
     if (threadIdx.x != 0) return;
-    if (d_wait_required != nullptr && *d_wait_required == 0u) return;
-    if (doorbell == nullptr) {
-        if (d_fault_out != nullptr) *d_fault_out = kTp2FaultInvalid;
+
+    auto fail_closed = [&](uint32_t f) {
+        if (d_fault_out != nullptr) *d_fault_out = f;
+        // Fail-closed: suppress Phase B compute on corrupted/timed-out cold reads.
         if (d_num_cold != nullptr) *d_num_cold = 0;
+        if (d_ring_fault != nullptr) {
+            detail::atomic_or_sys_u32(d_ring_fault, kTp2RingStatusTransportFailed);
+        }
+        detail::fence_acq_rel_sys();
+    };
+
+    // Propagate any pre-existing fault latched by Step 0 immediately.
+    if (d_fault_out != nullptr) {
+        const uint32_t prev_f = detail::ld_acquire_sys_u32(d_fault_out);
+        if (prev_f != kTp2FaultNone) {
+            fail_closed(prev_f);
+            return;
+        }
+    }
+
+    // All-hot / no-wait path: still check sticky doorbell fault before Phase C.
+    if (d_wait_required != nullptr && *d_wait_required == 0u) {
+        if (doorbell != nullptr) {
+            const uint32_t f = detail::ld_acquire_sys_u32(&doorbell->fault);
+            if (f != kTp2FaultNone) {
+                fail_closed(f);
+            }
+        }
         return;
     }
 
-    const uint64_t target = (d_req_seq_state != nullptr) ? *d_req_seq_state : doorbell->req_seq;
+    if (doorbell == nullptr) {
+        fail_closed(kTp2FaultInvalid);
+        return;
+    }
+
+    const uint64_t target = (d_req_seq_state != nullptr)
+        ? *d_req_seq_state
+        : detail::ld_acquire_sys_u64(&doorbell->req_seq);
     uint32_t spins = 0u;
     uint32_t fault = kTp2FaultNone;
     while (detail::ld_acquire_sys_u64(&doorbell->done_seq) < target) {
-        if ((spins & 1023u) == 0u) {
-            const uint32_t f = detail::ld_relaxed_sys_u32(&doorbell->fault);
-            if (f != kTp2FaultNone) {
-                fault = f;
-                break;
-            }
-        }
         if (++spins >= max_spins) {
             fault = kTp2FaultTimeout;
             break;
@@ -756,21 +807,21 @@ static __global__ void rt_tp2_wait_cold_kernel(
     }
 
     detail::fence_acq_rel_sys();
-    if (fault == kTp2FaultNone) {
-        fault = detail::ld_relaxed_sys_u32(&doorbell->fault);
+    const uint32_t db_fault = detail::ld_acquire_sys_u32(&doorbell->fault);
+    if (db_fault != kTp2FaultNone) {
+        fault = db_fault;
     }
     if (fault != kTp2FaultNone) {
-        if (d_fault_out != nullptr) *d_fault_out = fault;
-        // Fail-closed: suppress Phase B compute on corrupted/timed-out cold reads.
-        if (d_num_cold != nullptr) *d_num_cold = 0;
+        fail_closed(fault);
     }
 }
 
 // ============================================================================
 // 9. Split-Dispatch Decode W1+W3+SwiGLU+MXFP8 Quant Kernel (Hot OR Cold!)
 //    - `INDIRECT_SLOTS = false`: Phase A hot `cudaMalloc` experts (`w1/w3_ptrs[e]`).
-//    - `INDIRECT_SLOTS = true` : Phase B cold `HOST_NUMA` VMM slots via
-//      `ld.relaxed.sys.global.u64` on `cold_slot_ptrs[e]` + `kTp2OffW1/W3/S1/S3`.
+//    - `INDIRECT_SLOTS = true` : Phase B cold `HOST_NUMA` VMM slots (or
+//      uniform 9.000 MiB hot slots) via `ld.acquire.sys.global.u64` on
+//      `cold_slot_ptrs[e]` + `kTp2OffW1/W3/S1/S3`.
 //    - Writes canonical CSR `act_fp8`/`act_scale` rows at original `p0..p1-1`.
 //    - 20.7 KiB SMEM -> 4 CTAs/SM, 0 spills, 0-ULP bit-exact to `ds41_decode_moe_opt`!
 // ============================================================================
@@ -792,8 +843,8 @@ void rt_tp2_split_w1w3_kernel(
     const uint8_t* const* __restrict__ w3_ptrs,
     const uint8_t* const* __restrict__ s3_ptrs,
     const uint32_t* const* __restrict__ s3_offs,
-    // Cold (`INDIRECT_SLOTS == true`) HOST_NUMA slot base pointer table:
-    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384], read via ld.relaxed.sys.global.u64
+    // Cold / uniform-slot (`INDIRECT_SLOTS == true`) slot base pointer table:
+    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384], read via ld.acquire.sys.global.u64
     uint8_t* __restrict__ act_fp8_out,                // [M*6, N]
     uint8_t* __restrict__ act_sc_out,                 // [M*6, N/32]
     int K,
@@ -874,7 +925,7 @@ void rt_tp2_split_w1w3_kernel(
         const uint32_t* o3_e = nullptr;
 
         if constexpr (INDIRECT_SLOTS) {
-            const uint8_t* slot_base = detail::ld_relaxed_sys_ptr(cold_slot_ptrs + e);
+            const uint8_t* slot_base = detail::ld_acquire_sys_ptr(cold_slot_ptrs + e);
             if (slot_base == nullptr) continue; // fail-closed guard
             w1_e = slot_base + kTp2OffW1;
             w3_e = slot_base + kTp2OffW3;
@@ -1064,8 +1115,9 @@ void rt_tp2_split_w1w3_kernel(
 //     - Uses `K_CHUNK = 576` (2 chunks x 18 blocks) in strict ascending `k=0..35`
 //       order, keeping SMEM `<= 32 KiB` (`4 CTAs/SM` @ M16, `3 CTAs/SM` @ M32).
 //     - `INDIRECT_SLOTS = false`: reads hot `cudaMalloc` `w2_ptrs[e]`/`s2_ptrs[e]`/`s2_offs[e]`.
-//     - `INDIRECT_SLOTS = true` : reads cold `HOST_NUMA` VMM `ld.relaxed.sys.global.u64`
-//       `cold_slot_ptrs[e] + kTp2OffW2/S2` directly (ZERO staging copy!).
+//     - `INDIRECT_SLOTS = true` : reads cold `HOST_NUMA` VMM (or uniform 9.000 MiB
+//       hot slots) via `ld.acquire.sys.global.u64` on `cold_slot_ptrs[e] + kTp2OffW2/S2`
+//       directly (ZERO staging copy!).
 // ============================================================================
 template <int M_SUB, bool INDIRECT_SLOTS>
 __global__ __launch_bounds__(128, M_SUB == 1 ? 4 : 3)
@@ -1160,7 +1212,7 @@ void rt_tp2_split_w2_partials_kernel(
         const uint8_t*  s2_e = nullptr;
         const uint32_t* o2_e = nullptr;
         if constexpr (INDIRECT_SLOTS) {
-            const uint8_t* slot_base = detail::ld_relaxed_sys_ptr(cold_slot_ptrs + e);
+            const uint8_t* slot_base = detail::ld_acquire_sys_ptr(cold_slot_ptrs + e);
             if (slot_base == nullptr) continue; // fail-closed guard
             w2_e = slot_base + kTp2OffW2;
             s2_e = slot_base + kTp2OffS2;
@@ -1384,6 +1436,8 @@ void rt_tp2_split_w2_partials_kernel(
 //     Folds `d_shared_out` + `d_partials[(tok*6 + 0..5)]` in strict ascending
 //     order via `__fadd_rn` into `d_moe_out`, optionally discarding dead L2
 //     lines of `d_partials` to avoid DRAM writeback.
+//     Fail-closed: when `d_fault_out != nullptr && *d_fault_out != 0`, zeros
+//     `d_moe_out` instead of summing stale cross-request cold partials!
 // ============================================================================
 static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const float* __restrict__ d_shared_out, // [M, H] (nullable)
@@ -1391,7 +1445,8 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     float* __restrict__ d_moe_out,          // [M, H]
     int M,
     int H,
-    bool discard_partials_l2
+    bool discard_partials_l2,
+    const uint32_t* __restrict__ d_fault_out = nullptr
 ) {
     using namespace ds41::decode_moe_opt::detail;
     const int tok = static_cast<int>(blockIdx.y);
@@ -1399,9 +1454,20 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const int col = static_cast<int>(blockIdx.x) * 128 + lane * 4;
     if (tok >= M || col >= H) return;
 
+    const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(H) + static_cast<size_t>(col);
+    if (d_fault_out != nullptr && detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) {
+        if (col + 3 < H) {
+            *reinterpret_cast<float4*>(d_moe_out + row_off) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            for (int c = col; c < H && c < col + 4; ++c) {
+                d_moe_out[static_cast<size_t>(tok) * static_cast<size_t>(H) + static_cast<size_t>(c)] = 0.0f;
+            }
+        }
+        return;
+    }
+
     const uint64_t ef = evict_first_pol();
     const uint64_t el = evict_last_pol();
-    const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(H) + static_cast<size_t>(col);
     const size_t pbase   = static_cast<size_t>(tok) * static_cast<size_t>(kTp2TopK);
 
     if (col + 3 < H) {
@@ -1441,9 +1507,132 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
 }
 
 // ============================================================================
+// 11B. Mode A In-Graph GPU D2D Promotion & Transient Staging-Slot Release
+//      - Copies `doorbell->out_promotions[0..out_num_promotions-1]` from
+//        `HOST_NUMA` staging into `cudaMalloc` resident victim slots via
+//        vectorized `uint4` GPU D2D transfers (NEVER CPU `memcpy` on device mem!).
+//      - Final arriving CTA (self-resetting `d_barrier_ctr` for CUDA Graphs):
+//          1. Publishes `hot_slot_ptrs[e] = dst_resident_ptr` (`st.release.sys`).
+//          2. Clears transient `cold_staging_ptrs[0..383] = nullptr` (`st.release.sys`).
+//          3. Executes `fence.acq_rel.sys` + publishes `doorbell->promo_done_seq = target`
+//             so the CPU proxy never wraps staging slots over live GPU reads!
+// ============================================================================
+static __global__ void rt_tp2_promote_staging_to_resident_kernel(
+    Tp2DoorbellAbi* __restrict__ doorbell,
+    const uint64_t* __restrict__ d_req_seq_state,
+    const uint32_t* __restrict__ d_wait_required,
+    const uint32_t* __restrict__ d_fault_out,
+    const uint8_t** __restrict__ hot_slot_ptrs,       // [384] for `layer` (nullable in Mode B)
+    const uint8_t** __restrict__ cold_staging_ptrs,   // [384] for `layer` (nullable)
+    uint32_t* __restrict__ d_barrier_ctr,             // [1] zero-init once, self-resetting (nullable -> 1 CTA)
+    uint32_t layer,
+    size_t copy_bytes = kTp2SlotStrideBytes,
+    int32_t* __restrict__ hot_slot_ids = nullptr,     // [384] optional diagnostic mirror
+    int32_t* __restrict__ cold_staging_slots = nullptr // [384] optional diagnostic mirror
+) {
+    if (doorbell == nullptr) return;
+    if (d_wait_required != nullptr && *d_wait_required == 0u) return;
+
+    const uint64_t target = (d_req_seq_state != nullptr)
+        ? *d_req_seq_state
+        : detail::ld_acquire_sys_u64(&doorbell->req_seq);
+    const bool faulted =
+        (d_fault_out != nullptr && detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) ||
+        (detail::ld_acquire_sys_u32(&doorbell->fault) != kTp2FaultNone);
+
+    uint32_t n_promos = 0u;
+    if (!faulted && detail::ld_acquire_sys_u64(&doorbell->out_promo_seq) == target) {
+        const uint32_t raw_np = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
+        n_promos = (raw_np > ds41::tp2::kTp2DoorbellMaxPromotions)
+            ? ds41::tp2::kTp2DoorbellMaxPromotions
+            : raw_np;
+    }
+
+    const size_t global_tid    = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                                 static_cast<size_t>(threadIdx.x);
+    const size_t global_stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    const size_t n_u4          = copy_bytes >> 4;
+    const size_t tail_off      = n_u4 << 4;
+
+    for (uint32_t i = 0u; i < n_promos; ++i) {
+        const Tp2PromotionRecord& pr = doorbell->out_promotions[i];
+        if (pr.layer != layer || pr.expert_id >= kTp2NumExperts ||
+            pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
+            continue;
+        }
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(pr.src_staging_ptr) |
+                                 reinterpret_cast<uintptr_t>(pr.dst_resident_ptr)) & 15u) == 0u;
+        if (aligned16) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(pr.src_staging_ptr);
+            uint4*       dst4 = reinterpret_cast<uint4*>(pr.dst_resident_ptr);
+            for (size_t idx = global_tid; idx < n_u4; idx += global_stride) {
+                dst4[idx] = src4[idx];
+            }
+            for (size_t idx = tail_off + global_tid; idx < copy_bytes; idx += global_stride) {
+                pr.dst_resident_ptr[idx] = pr.src_staging_ptr[idx];
+            }
+        } else {
+            for (size_t idx = global_tid; idx < copy_bytes; idx += global_stride) {
+                pr.dst_resident_ptr[idx] = pr.src_staging_ptr[idx];
+            }
+        }
+    }
+
+    __syncthreads();
+    __shared__ uint32_t sm_is_last;
+    if (threadIdx.x == 0u) {
+        detail::fence_acq_rel_sys();
+        if (gridDim.x <= 1u || d_barrier_ctr == nullptr) {
+            sm_is_last = (blockIdx.x == 0u) ? 1u : 0u;
+        } else {
+            const uint32_t arrived = atomicAdd(d_barrier_ctr, 1u) + 1u;
+            if (arrived == gridDim.x) {
+                detail::fence_acq_rel_sys();
+                *d_barrier_ctr = 0u; // Self-reset for CUDA Graph replay
+                sm_is_last = 1u;
+            } else {
+                sm_is_last = 0u;
+            }
+        }
+    }
+    __syncthreads();
+    if (sm_is_last == 0u) return;
+
+    // Publish promoted resident pointers (`hot_slot_ptrs`) ONLY when fault-free.
+    if (!faulted && hot_slot_ptrs != nullptr) {
+        for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < n_promos; i += static_cast<uint32_t>(blockDim.x)) {
+            const Tp2PromotionRecord& pr = doorbell->out_promotions[i];
+            if (pr.layer == layer && pr.expert_id < kTp2NumExperts && pr.dst_resident_ptr != nullptr) {
+                if (hot_slot_ids != nullptr) hot_slot_ids[pr.expert_id] = pr.resident_slot_id;
+                detail::st_release_sys_ptr(hot_slot_ptrs + pr.expert_id, pr.dst_resident_ptr);
+            }
+        }
+    }
+
+    // Clear ALL transient `cold_staging_ptrs` for this layer so recycled staging slots
+    // can never appear as cached hits on a subsequent step.
+    if (cold_staging_ptrs != nullptr) {
+        for (int e = static_cast<int>(threadIdx.x); e < kTp2NumExperts; e += static_cast<int>(blockDim.x)) {
+            if (detail::ld_acquire_sys_ptr(cold_staging_ptrs + e) != nullptr) {
+                if (cold_staging_slots != nullptr) cold_staging_slots[e] = -1;
+                detail::st_release_sys_ptr(cold_staging_ptrs + e, nullptr);
+            }
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        detail::fence_acq_rel_sys();
+        if (!faulted && target > detail::ld_acquire_sys_u64(&doorbell->promo_done_seq)) {
+            detail::st_release_sys_u64(&doorbell->promo_done_seq, target);
+        }
+    }
+}
+
+// ============================================================================
 // 12. Method 2 Prefill Table Patcher (ZERO Weight Copy, ZERO Runtime TMA Encode!)
 //     Builds layer-local effective pointer & `CUtensorMap` tables combining hot
-//     `cudaMalloc` experts + cold `HOST_NUMA` VMM bank slots (via `ld.relaxed.sys`
+//     `cudaMalloc` experts + cold `HOST_NUMA` VMM bank slots (via `ld.acquire.sys`
 //     on `cold_slot_ptrs[e]` & `cold_slot_idx[e]`), ready for unmodified
 //     `P43A<1152>` / `W1W3_PIPE<1152>` and ticket-ordered `P24A<1152>`!
 // ============================================================================
@@ -1463,8 +1652,8 @@ static __global__ void rt_tp2_prefill_patch_expert_tables_kernel(
     const CUtensorMap* __restrict__ hot_w1_pipe_tmaps, // [384] (nullable)
     const CUtensorMap* __restrict__ hot_w3_pipe_tmaps, // [384] (nullable)
     // Cold (`HOST_NUMA` VMM bank) indirect state [384] + pre-encoded bank maps:
-    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384] (ld.relaxed.sys)
-    const int32_t* __restrict__ cold_slot_idx,         // [384] (ld.relaxed.sys), <0 if unmapped
+    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384] (ld.acquire.sys)
+    const int32_t* __restrict__ cold_slot_idx,         // [384] (ld.acquire.sys), <0 if unmapped
     const CUtensorMap* __restrict__ bank_w1_p24d_tmaps, // [num_bank_slots] (nullable)
     const CUtensorMap* __restrict__ bank_w3_p24d_tmaps, // [num_bank_slots] (nullable)
     const CUtensorMap* __restrict__ bank_w1_pipe_tmaps, // [num_bank_slots] (nullable)
@@ -1494,7 +1683,7 @@ static __global__ void rt_tp2_prefill_patch_expert_tables_kernel(
     };
 
     for (int e = tid; e < kTp2NumExperts; e += static_cast<int>(blockDim.x)) {
-        const uint8_t* hw2 = (hot_w2_ptrs != nullptr) ? hot_w2_ptrs[e] : nullptr;
+        const uint8_t* hw2 = (hot_w2_ptrs != nullptr) ? detail::ld_acquire_sys_ptr(hot_w2_ptrs + e) : nullptr;
         if (hw2 != nullptr) {
             if (eff_w1_ptrs) eff_w1_ptrs[e] = hot_w1_ptrs ? hot_w1_ptrs[e] : nullptr;
             if (eff_s1_ptrs) eff_s1_ptrs[e] = hot_s1_ptrs ? hot_s1_ptrs[e] : nullptr;
@@ -1511,8 +1700,8 @@ static __global__ void rt_tp2_prefill_patch_expert_tables_kernel(
             if (eff_w1_pipe_tmaps && hot_w1_pipe_tmaps) copy_tmap_128b(eff_w1_pipe_tmaps + e, hot_w1_pipe_tmaps + e);
             if (eff_w3_pipe_tmaps && hot_w3_pipe_tmaps) copy_tmap_128b(eff_w3_pipe_tmaps + e, hot_w3_pipe_tmaps + e);
         } else {
-            const uint8_t* base = (cold_slot_ptrs != nullptr) ? detail::ld_relaxed_sys_ptr(cold_slot_ptrs + e) : nullptr;
-            const int32_t sidx  = (cold_slot_idx != nullptr)  ? detail::ld_relaxed_sys_i32(cold_slot_idx + e)  : -1;
+            const uint8_t* base = (cold_slot_ptrs != nullptr) ? detail::ld_acquire_sys_ptr(cold_slot_ptrs + e) : nullptr;
+            const int32_t sidx  = (cold_slot_idx != nullptr)  ? detail::ld_acquire_sys_i32(cold_slot_idx + e)  : -1;
             if (base != nullptr) {
                 if (eff_w1_ptrs) eff_w1_ptrs[e] = base + kTp2OffW1;
                 if (eff_s1_ptrs) eff_s1_ptrs[e] = base + kTp2OffS1;
@@ -1564,7 +1753,7 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     uint32_t* d_wait_required,
     uint8_t* d_tok_cold_mask,
     uint32_t* d_work_ctrs,
-    Tp2ColdDoorbell* doorbell,
+    Tp2DoorbellAbi* doorbell,
     uint64_t* d_req_seq_state,
     int M,
     uint32_t layer,
@@ -1572,7 +1761,10 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     uint32_t bank_half,
     uint64_t step_id,
     bool always_notify_lru,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint32_t* d_fault_out = nullptr,
+    uint32_t doorbell_flags = ds41::tp2::kTp2DoorbellFlagNone,
+    uint32_t max_backpressure_spins = 200000000u
 ) noexcept {
     rt_tp2_split_hot_cold_csr_kernel<<<1, 256, 0, stream>>>(
         d_active_exp, d_expert_offs, d_expert_rows, d_pair_slot, d_num_active,
@@ -1580,21 +1772,23 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
         d_hot_ei_map, d_cold_ei_map, d_cold_eids,
         d_num_hot, d_num_cold, d_num_nvme_misses, d_wait_required,
         d_tok_cold_mask, d_work_ctrs, doorbell, d_req_seq_state,
-        M, layer, phase_kind, bank_half, step_id, always_notify_lru);
+        M, layer, phase_kind, bank_half, step_id, always_notify_lru,
+        d_fault_out, doorbell_flags, max_backpressure_spins);
     return cudaPeekAtLastError();
 }
 
 inline cudaError_t launch_tp2_wait_cold(
-    const Tp2ColdDoorbell* doorbell,
+    const Tp2DoorbellAbi* doorbell,
     const uint64_t* d_req_seq_state,
     const uint32_t* d_wait_required,
     int32_t* d_num_cold,
     uint32_t* d_fault_out,
     cudaStream_t stream,
-    uint32_t max_spins = 200000000u
+    uint32_t max_spins = 200000000u,
+    uint32_t* d_ring_fault = nullptr
 ) noexcept {
     rt_tp2_wait_cold_kernel<<<1, 32, 0, stream>>>(
-        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins);
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault);
     return cudaPeekAtLastError();
 }
 
@@ -1654,6 +1848,56 @@ inline cudaError_t launch_tp2_decode_phase_a_hot(
     return cudaPeekAtLastError();
 }
 
+// Phase A launcher for uniform 9.000 MiB raw-UE8M0 resident slots (`Tp2SplitSlotTable::hot_slot_ptrs[L]`).
+inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
+    const uint8_t* d_x_fp8,
+    const uint8_t* d_x_scale,
+    const int32_t* d_expert_rows,
+    const float* d_pair_rw,
+    const uint8_t* d_pair_slot,
+    const int32_t* d_expert_offs,
+    const int32_t* d_active_exp,
+    const int32_t* d_hot_ei_map,
+    const int32_t* d_num_hot,
+    const uint8_t* const* d_hot_slot_ptrs,
+    uint8_t* d_act_fp8,
+    uint8_t* d_act_scale,
+    float* d_partials,
+    uint32_t* d_work_ctrs, // [4]: [0]=Phase A w1w3, [1]=Phase A w2 (pre-zeroed by Step 0)
+    int M,
+    int H,
+    int sm_count,
+    cudaStream_t stream
+) noexcept {
+    const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
+    rt_tp2_split_w1w3_kernel<true><<<grid_w1, 128, 0, stream>>>(
+        d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+        d_hot_ei_map, d_num_hot,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        d_hot_slot_ptrs,
+        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr);
+    cudaError_t err = cudaPeekAtLastError();
+    if (err != cudaSuccess) return err;
+
+    const bool use_m32 = (M >= 24);
+    const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
+        (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
+    if (use_m32) {
+        rt_tp2_split_w2_partials_kernel<2, true><<<grid_w2, 128, 0, stream>>>(
+            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
+            nullptr, nullptr, nullptr, d_hot_slot_ptrs,
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
+    } else {
+        rt_tp2_split_w2_partials_kernel<1, true><<<grid_w2, 128, 0, stream>>>(
+            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
+            nullptr, nullptr, nullptr, d_hot_slot_ptrs,
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
+    }
+    return cudaPeekAtLastError();
+}
+
+// Phase B launcher: consumes `d_work_ctrs[2]` (W1W3) and `d_work_ctrs[3]` (W2) directly from
+// the 4-element `d_work_ctrs` array pre-zeroed by Step 0 (no manual `+ 2` offset needed!).
 inline cudaError_t launch_tp2_decode_phase_b_cold(
     const uint8_t* d_x_fp8,
     const uint8_t* d_x_scale,
@@ -1668,7 +1912,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold(
     uint8_t* d_act_fp8,
     uint8_t* d_act_scale,
     float* d_partials,
-    uint32_t* d_work_ctrs, // [2]: [0]=w1w3, [1]=w2 (pre-zeroed by Step 0)
+    uint32_t* d_work_ctrs, // [4]: [0..1]=Phase A, [2]=Phase B w1w3, [3]=Phase B w2
     int M,
     int H,
     int sm_count,
@@ -1680,7 +1924,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold(
         d_cold_ei_map, d_num_cold,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         d_cold_slot_ptrs,
-        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr);
+        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr);
     cudaError_t err = cudaPeekAtLastError();
     if (err != cudaSuccess) return err;
 
@@ -1691,12 +1935,12 @@ inline cudaError_t launch_tp2_decode_phase_b_cold(
         rt_tp2_split_w2_partials_kernel<2, true><<<grid_w2, 128, 0, stream>>>(
             d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
             nullptr, nullptr, nullptr, d_cold_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
     } else {
         rt_tp2_split_w2_partials_kernel<1, true><<<grid_w2, 128, 0, stream>>>(
             d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
             nullptr, nullptr, nullptr, d_cold_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
     }
     return cudaPeekAtLastError();
 }
@@ -1708,14 +1952,38 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     int M,
     int H,
     cudaStream_t stream,
-    bool discard_partials_l2 = true
+    bool discard_partials_l2 = true,
+    const uint32_t* d_fault_out = nullptr
 ) noexcept {
     if (M <= 0 || H <= 0) return cudaSuccess;
     const bool can_discard = discard_partials_l2 &&
         ((reinterpret_cast<uintptr_t>(d_partials) & 127u) == 0u) && ((H & 31) == 0);
     const dim3 grid(static_cast<unsigned int>((H + 127) / 128), static_cast<unsigned int>(M));
     rt_tp2_canonical_combine_f32_kernel<<<grid, 32, 0, stream>>>(
-        d_shared_out, d_partials, d_moe_out, M, H, can_discard);
+        d_shared_out, d_partials, d_moe_out, M, H, can_discard, d_fault_out);
+    return cudaPeekAtLastError();
+}
+
+inline cudaError_t launch_tp2_promote_staging_to_resident(
+    Tp2DoorbellAbi* doorbell,
+    const uint64_t* d_req_seq_state,
+    const uint32_t* d_wait_required,
+    const uint32_t* d_fault_out,
+    const uint8_t** hot_slot_ptrs,
+    const uint8_t** cold_staging_ptrs,
+    uint32_t* d_barrier_ctr,
+    uint32_t layer,
+    cudaStream_t stream,
+    size_t copy_bytes = kTp2SlotStrideBytes,
+    int grid_ctas = 16,
+    int32_t* hot_slot_ids = nullptr,
+    int32_t* cold_staging_slots = nullptr
+) noexcept {
+    const int eff_grid = (d_barrier_ctr == nullptr || grid_ctas <= 1) ? 1 : grid_ctas;
+    rt_tp2_promote_staging_to_resident_kernel<<<eff_grid, 256, 0, stream>>>(
+        doorbell, d_req_seq_state, d_wait_required, d_fault_out,
+        hot_slot_ptrs, cold_staging_ptrs, d_barrier_ctr,
+        layer, copy_bytes, hot_slot_ids, cold_staging_slots);
     return cudaPeekAtLastError();
 }
 
