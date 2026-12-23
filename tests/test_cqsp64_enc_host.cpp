@@ -2,6 +2,7 @@
 //   L0..L19 CQSP-64 Attention, 528 B MXFP8 kv_win Wire, and 356 B Local-Pair comp_kv.
 
 #include "ds41_prefill_cqsp64_enc.cuh"
+#include "ds41_tp_policy.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -284,12 +285,33 @@ void test_cqsp64_layout_and_memory_accounting() {
     CHECK(!b_oom.fits_ram_floor);
 }
 
+// Every rank has to find the same layers to gather, or the startup agreement stops the start.
+void test_sharded_pack_scan_is_rank_uniform() {
+    using namespace ds41::prefill_cqsp64;
+    namespace tp = ds41::tp;
+    const auto shape = [](int rank, int world) { // a pack with sharded wq_b, wo_a and sink, and the whole wo_b
+        const tp::AttnShard s = tp::attn_shard(rank, world);
+        return AttnShardShape{s.heads * ds41::kHeadDim, ds41::kQLoraRank, s.o_mid, 4096, kCqsp64OMidAllDim, s.heads};
+    };
+    CHECK(shape(0, 3).sink_rows == 24 && shape(1, 3).sink_rows == 24 && shape(2, 3).sink_rows == 16);
+    // The shapes alone mislead rank 2 of three.
+    CHECK(!is_quarter_attn_shard(shape(0, 3)) && !is_quarter_attn_shard(shape(1, 3)) && is_quarter_attn_shard(shape(2, 3)));
+    for (int world : {3, 4}) { // the condition of init_enc_cqsp64_weights()
+        for (int r = 0; r < world; ++r)
+            CHECK((tp::tp_feature_policy(world).cqsp64_gather && is_quarter_attn_shard(shape(r, world))) == (world == 4));
+    }
+    AttnShardShape cut = shape(1, 4);
+    cut.wo_b_cols /= 4; // no rank can gather a wo_b that was cut
+    CHECK(!is_quarter_attn_shard(cut));
+}
+
 } // namespace
 
 int main() {
     test_kv_win_528b_mxfp8_exact_roundtrip();
     test_comp_kv_356b_local_pair_exact();
     test_cqsp64_layout_and_memory_accounting();
+    test_sharded_pack_scan_is_rank_uniform();
     std::printf("[PASS] test_cqsp64_enc_host: %d assertions passed (0-ULP 528B kv_win, 356B comp_kv, CQSP-64 layout/budget)\n", g_pass);
     return 0;
 }

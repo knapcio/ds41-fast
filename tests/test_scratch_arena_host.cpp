@@ -197,6 +197,10 @@ static void test_env_and_digest() {
         const sa::RuntimeScratchDims d3 = sa::make_runtime_scratch_dims(batch, 16u, ds41::kMaxCtx, 3u);
         const sa::RuntimeScratchDims d4 = sa::make_runtime_scratch_dims(batch, 16u, ds41::kMaxCtx, 4u);
         assert(d3.heads_local == 24u && d3.o_mid_local_dim == 3072u && d3.inter_rank == 768u);
+        for (const auto* d : {&d3, &d4}) {
+            const auto rows = static_cast<size_t>(ds41::tp::sp_alloc_rows(static_cast<int64_t>(batch), d == &d3 ? 3 : 4));
+            assert(d->max_m == rows && d->max_m_pad4 == rows && d->max_pairs == rows * ds41::kTopK);
+        }
         for (int r = 0; r < 3; ++r) {
             const ds41::tp::AttnShard s = ds41::tp::attn_shard(r, 3);
             assert(static_cast<size_t>(s.heads) <= d3.heads_local && static_cast<size_t>(s.o_mid) <= d3.o_mid_local_dim);

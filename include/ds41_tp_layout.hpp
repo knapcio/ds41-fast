@@ -228,6 +228,12 @@ DS41_TP_HD constexpr int sp_layout_world(int world) noexcept { return world == 3
 DS41_TP_HD constexpr int64_t sp_pad_rows(int64_t rows, int world) noexcept {
     return sp_stride(rows, world) * world;
 }
+// Rows of the per-row runtime buffers for chunks of up to `max_rows` rows, a multiple of 4. The CED tail drops the
+// first `off` rows and gathers the rest in place, so a gather ends at off + sp_pad_rows(rows - off): up to 3 rows
+// behind the chunk with four ranks, 5 with three. `max_rows` rounded up plus 4 is one row short of that.
+DS41_TP_HD constexpr int64_t sp_alloc_rows(int64_t max_rows, int world) noexcept {
+    return ((max_rows + 3) & ~int64_t{3}) + (world == 3 ? 8 : 4);
+}
 // Half A of a two-half chunk must be a multiple of this. Then sp_pad_rows(A) == A, the padded
 // halves never need more rows than the padded chunk, and A splits evenly across the ranks.
 DS41_TP_HD constexpr int sp_half_align(int world) noexcept { return world == 3 ? 6 : 4; }

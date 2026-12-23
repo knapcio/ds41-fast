@@ -427,7 +427,7 @@ bool Ds41Tp4Runtime::init(
     const auto tp_shard = ds41::tp::max_attn_shard(W);
     const int H_local = tp_shard.heads;
     const int o_mid_local_dim = tp_shard.o_mid;
-    const int max_M = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
+    const int max_M = static_cast<int>(ds41::tp::sp_alloc_rows(cfg_.max_batch_tokens, W));
     const int max_pairs = max_M * kTopK;
     int inter_rank = kMoeInterSize / W;
     int shared_inter_max = kMoeInterSize;

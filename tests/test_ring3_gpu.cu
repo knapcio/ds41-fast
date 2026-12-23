@@ -191,11 +191,13 @@ struct Buf {
     Buf(Buf&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; }
     Buf(const Buf&) = delete;
     ~Buf() { if (p) (void)cudaFree(p); }
-    // cudaMemset on device memory returns before it is done, and the streams of the ranks do not wait for stream 0.
+    // cudaMemset, and cudaMemcpy to the device, may return before they are done, and the streams of the ranks do not
+    // wait for stream 0.
     void fill(int byte) { GPU(cudaMemset(p, byte, n * sizeof(T))); GPU(cudaStreamSynchronize(0)); }
     void put(const std::vector<T>& v, size_t at = 0) {
         CHECK(at + v.size() <= n, "test bug: buffer too small");
         GPU(cudaMemcpy(p + at, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        GPU(cudaStreamSynchronize(0));
     }
     std::vector<T> get() const {
         std::vector<T> v(n);
@@ -934,6 +936,33 @@ void test_graph(Ring3& g) {
     std::puts("[PASS] 100 replays of a captured step");
 }
 
+// One submitting thread per rank, like on three nodes. A launch blocks when the queue of its stream is full, and the
+// queued waits of a rank finish only after the other ranks have launched the same op. So one thread may not queue
+// all ops of a rank before the next rank starts. step() also stops a rank that is more than kLead ops ahead, in case
+// a blocked launch keeps the driver lock that the other threads need.
+class Submitters {
+public:
+    template <class F> void run(F&& submit_rank) {
+        for (auto& d : done_) d.store(0);
+        std::array<std::thread, W> t;
+        for (int r = 0; r < W; ++r)
+            t[r] = std::thread([&, r] {
+                submit_rank(r);
+                done_[r].store(std::numeric_limits<int>::max());
+            });
+        for (auto& x : t) x.join();
+    }
+    void step(int r) {
+        const int mine = ++done_[r];
+        for (const auto& d : done_)
+            while (d.load() < mine - kLead) std::this_thread::yield();
+    }
+
+private:
+    static constexpr int kLead = 4;
+    std::array<std::atomic<int>, W> done_{};
+};
+
 void sleep_20ms(void*) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
 
 // Everything is queued before anything is read back. A payload that lands before the slot has been read
@@ -984,8 +1013,8 @@ __global__ void rows_to_owners_kernel(const float* in, int rows, int q_rows, int
 }
 
 // The launch chains of ring_reducescatter_f32_to_bf16 and of the W2 band loops of split prefill. All ops of a
-// path are queued before the first sync. Every wait has to release the slot of the op before: without that
-// the proxies stop at the 4th op and the waits time out.
+// path are queued before the first sync, by one thread per rank. Every wait has to release the slot of the op
+// before: without that the proxies stop at the 4th op and the waits time out.
 enum class RsPath { Staged, Bands, BandsLag1, TwoStreams, TwoStreamsLateRx };
 
 void test_prefill_rs(Ring3& g) {
@@ -998,6 +1027,7 @@ void test_prefill_rs(Ring3& g) {
     static_assert(kRounds * 20 >= 16);
     CHECK(chunks >= 16, "test bug: %zu chunks", chunks);
     const uint32_t flags = kFlags | kRingFlagOutputBf16;
+    Submitters sub;
     std::array<cudaStream_t, W> comm{};
     std::array<std::array<cudaEvent_t, kGpuDirectRingSlots>, W> w2{}, rx{};
     for (int r = 0; r < W; ++r) {
@@ -1034,7 +1064,7 @@ void test_prefill_rs(Ring3& g) {
                 }
             }
             if (slow >= 0) g.fabric.delay_us[(slow + 1) % W] = 200;
-            for (int r = 0; r < W; ++r) {
+            sub.run([&](int r) {
                 const cudaStream_t s = g.s[r];
                 int band = 0; // of all rounds
                 for (int i = 0; i < kRounds; ++i) {
@@ -1054,7 +1084,7 @@ void test_prefill_rs(Ring3& g) {
                             ds41_ring_reduce_rs_f32_to_bf16_kernel<W><<<kRankCtas, 256, 0, s>>>(g.ctrl(r), x, bf(y), part, off, n, lag, g.ds(r));
                         };
                         send(0);
-                        for (size_t c = 0; c + 1 < chunks; ++c) { send(c + 1); read(c, 1); }
+                        for (size_t c = 0; c + 1 < chunks; ++c) { send(c + 1); read(c, 1); sub.step(r); }
                         read(chunks - 1, 0);
                     } else if (path == RsPath::Bands || path == RsPath::BandsLag1) {
                         const bool lag1 = path == RsPath::BandsLag1;
@@ -1069,6 +1099,7 @@ void test_prefill_rs(Ring3& g) {
                             if (!lag1 && b + 1 < B) reserve(r, s, uint32_t(b + 1), part_of(b + 1));
                             if (!lag1) wait_reduce(r, part_of(b), y, b, 0);
                             else if (b > 0) wait_reduce(r, part_of(b - 1), y, b - 1, 1);
+                            sub.step(r);
                         }
                         if (lag1) wait_reduce(r, part_of(B - 1), y, B - 1, 0);
                     } else {
@@ -1089,11 +1120,12 @@ void test_prefill_rs(Ring3& g) {
                             ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<W><<<kRankCtas, 256, 0, comm[r]>>>(
                                 o, bf(y), nullptr, q, H, plan.band_cols, b * plan.band_cols, 0, g.ds(r), slot);
                             GPU(cudaEventRecord(rx[r][slot], comm[r]));
+                            sub.step(r);
                         }
                     }
                     GPU(cudaGetLastError());
                 }
-            }
+            });
             for (int r = 0; r < W; ++r) GPU(cudaStreamSynchronize(comm[r]));
             g.sync("prefill reduce-scatter");
             for (int r = 0; r < W; ++r) g.fabric.delay_us[r] = 0;

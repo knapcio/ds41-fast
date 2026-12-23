@@ -51,6 +51,7 @@
 
 namespace ds41::prefill_wob_canon4 {
 
+using ds41::prefill_tma::wob_clear_p2;
 using ds41::prefill_tma::wob_final_sum;
 
 static constexpr int    kPersistMaxCtas       = 96;  // 48 GB10 SMs x 2 CTAs/SM
@@ -655,6 +656,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_ker
 
     float p2_0[4][4], p2_1[4][4], p2_2[4][4], p2_3[4][4];
     if constexpr (W == 4) run_slice(2, p2_0, p2_1, p2_2, p2_3);
+    else wob_clear_p2(p2_0, p2_1, p2_2, p2_3);
     run_slice(W - 1, d0, d1, d2, d3);
 
     __nv_bfloat162 bf01[4][4], bf23[4][4];

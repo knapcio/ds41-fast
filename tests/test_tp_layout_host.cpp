@@ -128,8 +128,8 @@ static void test_sp_rows() {
     // The runtime allocates `alloc` rows for a chunk limit of `max_tokens`. No padded chunk needs more,
     // and one rank's rows fit in sp_stride(alloc).
     for (int max_tokens : {64, 1000, 4096, 8191, 8192, 16384, 32768}) {
-        const int alloc = ((max_tokens + 3) & ~3) + 4;
         for (int w : {3, 4}) {
+            const int alloc = static_cast<int>(tp::sp_alloc_rows(max_tokens, w));
             for (int m = std::max(1, max_tokens - 40); m <= max_tokens; ++m) {
                 CHECK(tp::sp_pad_rows(m, w) <= alloc && tp::sp_stride(m, w) <= tp::sp_stride(alloc, w));
             }
@@ -144,6 +144,35 @@ static void test_sp_rows() {
         }
     }
     std::printf("[PASS] test_sp_rows\n");
+}
+
+// The CED tail drops the first `off` rows of a chunk, and the gathers of the rest write whole strides from row `off` on.
+static void test_ced_gathers_fit() {
+    const auto end = [](int64_t off, int64_t m, int w) { return off + w * tp::sp_stride(m - off, w); };
+    const auto fits = [&](int m, int w) {
+        const int64_t alloc = tp::sp_alloc_rows(m, w);
+        CHECK(alloc % 4 == 0); // the runtime also uses it as its four-row padded size
+        for (int layer = 0; layer < kNumLayers; ++layer) { // exact and coarse window of every layer
+            const int exact = layer < 20 ? m : kSwaWindow + (kSwaWindow - 1) * (kNumLayers - 1 - layer);
+            const int coarse = layer < 20 ? m : 512 * (5 - (layer - 20) / 4);
+            for (const int win : {exact, coarse}) CHECK(end(m - std::min(win, m), m, w) <= alloc);
+        }
+        // The prompt may end in the next chunk, so any number of rows can be left.
+        for (int off = 0; off < m; ++off) CHECK(end(off, m, w) <= alloc);
+    };
+    for (int w : {3, 4}) {
+        for (int m = 1; m <= 2048; ++m) fits(m, w);
+        for (int m : {8192, 16384}) fits(m, w);
+        // Any chunk limit: the padding depends on the remaining rows modulo 12 only.
+        for (int m = 1; m <= 32768; ++m) {
+            CHECK(tp::sp_alloc_rows(m, w) >= m + (w == 3 ? 5 : 3));
+            for (int left = 1; left <= std::min(m, 12); ++left) CHECK(end(m - left, m, w) <= tp::sp_alloc_rows(m, w));
+        }
+    }
+    // Layer 28 at the end of a full chunk keeps 1,525 rows. The size of four ranks is one row short for three.
+    for (int m : {8192, 16384}) CHECK(end(m - 1525, m, 3) == m + 5 && tp::sp_alloc_rows(m, 4) == m + 4);
+    for (int m = 1; m <= 32768; ++m) CHECK(tp::sp_alloc_rows(m, 4) == ((m + 3) & ~3) + 4 && tp::sp_alloc_rows(m, 1) == tp::sp_alloc_rows(m, 4));
+    std::printf("[PASS] test_ced_gathers_fit\n");
 }
 
 static void test_peers() {
@@ -561,6 +590,7 @@ int main() {
     test_split_edge_cases();
     test_owners();
     test_sp_rows();
+    test_ced_gathers_fit();
     test_peers();
     test_canonical_sum();
     test_weight_bytes();

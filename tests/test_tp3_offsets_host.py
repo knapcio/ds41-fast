@@ -222,6 +222,7 @@ DECODE = "src/runtime/29_decode_forward.cuh"
 MOE = "src/runtime/26_moe.cuh"
 INIT = "src/runtime/22_init_lifecycle.cuh"
 PAIRED = "src/runtime/28b_prefill_paired_32k.cuh"
+CQSP = "src/runtime/23_cqsp_comm.cuh"
 # (file, code, how often). DSpark must take its shared-expert layout from its own weights. Sharded reads, the
 # Direct-MR senders and the threshold exchange of the 4-bit head run at three ranks: a gate that goes back to
 # four ranks would only make them slower, and no other test would notice.
@@ -250,6 +251,10 @@ WIRING = (
     (PINGPONG, "tp_policy_.even_sp_a2a &&", 3),
     (PAIRED, "tp_policy_.even_sp_a2a &&", 1),
     (ATTN, "tp_policy_.prefill_indexer &&", 1),
+    # Rank 2 has 16 heads like a rank of four. Without the policy it alone would plan the gather.
+    (CQSP, "} else if (tp_policy_.cqsp64_gather && cqsp64_shard_eligible(lw)) {", 1),
+    # Gathers behind a CED offset need more padding with three ranks.
+    (INIT, "const int max_M = static_cast<int>(ds41::tp::sp_alloc_rows(cfg_.max_batch_tokens, W));", 1),
     (ATTN, "sp_cyclic4 && tp_policy_.cyclic4_tail &&", 1),
     ("src/engine/12_step_tp4.cuh", "c1_bayes_tree_active && policy_ranks.c1_t1 &&", 1),
     # The mHC sums follow the QKV columns of their sender, not the slot, which is longer on ranks 1 and 2.

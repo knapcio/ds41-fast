@@ -494,7 +494,7 @@ Settings are in [tuning.md](tuning.md).
 
 ## What to check before measuring
 
-The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables, and the launcher checks these tables against `engram_manifest.json`. The other rank-specific files are only verified by the per-rank checksums above. Keep those checksum lists and the revision files with the run.
+The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The launcher compares the two tables with the SHA-256 in `engram_manifest.json`, but it skips this check with `DS41_VERIFY_ENGRAM=0`, without a manifest in the pack directory, and for tables from `scripts/rebalance_engram_shards.py`. For those tables the engine checks only the header (layer, rank, world size) and the file size, not the data. A table that has not changed since its last check is not read again. All other rank-specific files, and tables whose check was skipped, are only verified by the per-rank checksums above. Keep those checksum lists and the revision files with the run.
 
 Inspect the logs of all ranks before collecting results.
 

@@ -26,11 +26,8 @@ static uint64_t read_host_mem_available_mib_cqsp64() noexcept {
 static bool cqsp64_shard_eligible(const LayerWeights& lw) noexcept {
     return lw.bound && lw.attn_sharded_in_pack && lw.wq_b.valid() && lw.wo_a.valid() &&
            lw.wo_b.valid() && lw.attn_sink.valid() &&
-           lw.wo_b.cols == prefill_cqsp64::kCqsp64OMidAllDim &&
-           lw.wq_b.rows == prefill_cqsp64::kCqsp64OFlatAllDim / kWorldSize &&
-           lw.wq_b.cols == kQLoraRank &&
-           lw.wo_a.rows == prefill_cqsp64::kCqsp64OMidAllDim / kWorldSize &&
-           lw.wo_a.cols == 4096 && lw.attn_sink.rows == kNumHeads / kWorldSize;
+           prefill_cqsp64::is_quarter_attn_shard({lw.wq_b.rows, lw.wq_b.cols, lw.wo_a.rows, lw.wo_a.cols,
+                                                  lw.wo_b.cols, lw.attn_sink.rows});
 }
 
 bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
@@ -40,8 +37,8 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }
-    // Three ranks run it from unsharded packs only: the gather of pre-sharded weights below, and
-    // cqsp64_shard_eligible(), need four equal shards.
+    // Three ranks run it from unsharded packs only: the gather of pre-sharded weights below needs four equal
+    // shards. Rank 2 of three would pass cqsp64_shard_eligible() alone, and the startup agreement would fail.
 
     auto scan_range = [&](int l_begin, int l_end, int& out_sharded, int& out_unsharded) {
         out_sharded = 0;
@@ -64,7 +61,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
                     dst.ready     = true;
                     ++out_unsharded;
                 }
-            } else if (cqsp64_shard_eligible(lw)) {
+            } else if (tp_policy_.cqsp64_gather && cqsp64_shard_eligible(lw)) {
                 ++out_sharded;
             }
         }

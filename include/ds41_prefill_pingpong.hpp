@@ -840,20 +840,20 @@ namespace detail {
 
 inline uint64_t wire_wo_a2a_bytes(int32_t tokens, int32_t world_size) noexcept {
     if (tokens <= 0 || world_size <= 1) return 0ULL;
-    const uint64_t m_sp = static_cast<uint64_t>((tokens + world_size - 1) / world_size);
+    const uint64_t m_sp = static_cast<uint64_t>(tp::sp_stride(tokens, world_size));
     return static_cast<uint64_t>(world_size - 1) * m_sp * static_cast<uint64_t>(kSpWoA2aRowBytes);
 }
 
 inline uint64_t wire_sp_moe_ag_bytes(int32_t tokens, int32_t world_size,
                                      int32_t row_bytes = kSpMoeAgRowBytes) noexcept {
     if (tokens <= 0 || world_size <= 1) return 0ULL;
-    const uint64_t m_sp = static_cast<uint64_t>((tokens + world_size - 1) / world_size);
+    const uint64_t m_sp = static_cast<uint64_t>(tp::sp_stride(tokens, world_size));
     return static_cast<uint64_t>(world_size - 1) * m_sp * static_cast<uint64_t>(row_bytes);
 }
 
 inline uint64_t wire_w2_rs_bytes(int32_t tokens, int32_t cols, int32_t world_size) noexcept {
     if (tokens <= 0 || cols <= 0 || world_size <= 1) return 0ULL;
-    const uint64_t m_sp = static_cast<uint64_t>((tokens + world_size - 1) / world_size);
+    const uint64_t m_sp = static_cast<uint64_t>(tp::sp_stride(tokens, world_size));
     return static_cast<uint64_t>(world_size - 1) * m_sp * static_cast<uint64_t>(cols) * 4ULL;
 }
 

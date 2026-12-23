@@ -920,6 +920,13 @@ __device__ __forceinline__ float wob_final_sum(float s01, float p2, float last) 
     if constexpr (W == 4) return __fadd_rn(s01, __fadd_rn(p2, last));
     else return __fadd_rn(s01, last);
 }
+// Three ranks pass the unused p2 by value, so it must hold a value. Call it only for W != 4: four ranks fill p2.
+__device__ __forceinline__ void wob_clear_p2(float (&a)[4][4], float (&b)[4][4], float (&c)[4][4], float (&d)[4][4]) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) a[i][j] = b[i][j] = c[i][j] = d[i][j] = 0.0f;
+}
 
 template <int KB_IN>
 __device__ __forceinline__ void tma_ws_wob_kb(
@@ -1285,6 +1292,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
     int cur_st = 0;
     float d0[4][4], d1[4][4], d2[4][4], d3[4][4];
     float p2_0[4][4], p2_1[4][4], p2_2[4][4], p2_3[4][4];
+    if constexpr (W != 4) wob_clear_p2(p2_0, p2_1, p2_2, p2_3);
 
     #pragma unroll 1
     for (int slice_r = 0; slice_r < W; ++slice_r) {
@@ -1594,6 +1602,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
             s01_3[mi][ni] = __fadd_rn(s01_3[mi][ni], d3[mi][ni]);
         }
     if constexpr (W == 4) run_slice(2, p2_0, p2_1, p2_2, p2_3);
+    else wob_clear_p2(p2_0, p2_1, p2_2, p2_3);
     run_slice(W - 1, d0, d1, d2, d3);
 
     #pragma unroll

@@ -367,7 +367,7 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     const size_t eff_shared = std::max<size_t>(shared_inter_max, static_cast<size_t>(kMoeInterSize));
 
     RuntimeScratchDims d{};
-    const size_t max_m = ((max_batch_tokens + 3u) & ~size_t(3u)) + 4u;
+    const size_t max_m = static_cast<size_t>(tp::sp_alloc_rows(static_cast<int64_t>(max_batch_tokens), static_cast<int>(W)));
     const size_t max_m_pad4 = ((max_m + 3u) / 4u) * 4u;
     const size_t lctx_c = (max_model_len + 63u) & ~size_t(63u);
     size_t lctx_m = (lctx_c > 131072u) ? 16u : 32u;

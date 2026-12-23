@@ -60,6 +60,17 @@ inline constexpr int kCqsp64OGroupsAll       = ds41::kOGroups;          // 8
 inline constexpr int kCqsp64OMidAllDim       = kCqsp64OGroupsAll * ds41::kOLoraRank; // 8192
 inline constexpr int kCqsp64OFlatAllDim      = kCqsp64HeadsAll * ds41::kHeadDim;     // 32768
 
+// Shapes of one layer in a pack with sharded attention (`wo_b` is always whole).
+struct AttnShardShape { int wq_b_rows, wq_b_cols, wo_a_rows, wo_a_cols, wo_b_cols, sink_rows; };
+// One of four equal shards, which the CQSP-64 weight gather joins. The shapes do not tell the world size: rank 2 of
+// three also has 16 heads, and ranks 0 and 1 have 24. Ask TpFeaturePolicy::cqsp64_gather before this.
+constexpr bool is_quarter_attn_shard(const AttnShardShape& s) noexcept {
+    return s.wo_b_cols == kCqsp64OMidAllDim &&
+           s.wq_b_rows == kCqsp64OFlatAllDim / ds41::kWorldSize && s.wq_b_cols == ds41::kQLoraRank &&
+           s.wo_a_rows == kCqsp64OMidAllDim / ds41::kWorldSize && s.wo_a_cols == 4096 &&
+           s.sink_rows == ds41::kNumHeads / ds41::kWorldSize;
+}
+
 // Native 528 B MXFP8 kv_win wire format (16B-aligned: 33 x uint4):
 //   [0   .. 512) : 512 B FP8 E4M3 quantized sliding-window KV (16 blocks of 32)
 //   [512 .. 528) :  16 B UE8M0 block-32 scales (1 byte per 32 dims)
