@@ -1087,7 +1087,7 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
-    // DS41_L2PF_W1_WQB_TAIL, DS41_TP3_WQB_FULL_L2PF: after `set_next_l2_prefetch`, a third span behind those two. Only the
+    // DS41_L2PF_W1_WQB_TAIL, DS41_TP3_WQB_FULL_L2PF, DS41_TP3_ROUTER_RANK2: after `set_next_l2_prefetch`, a third span behind those two. Only the
     // one-wave Direct-MR AllReduce finishes take it; the next `set_next_l2_prefetch` clears it.
     std::function<void(const ds41::early_work::PfSpan& span)> set_next_l2_prefetch_third;
     // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
@@ -1946,6 +1946,9 @@ public:
     unsigned early_work_effective_mask() const noexcept { return early_mask_; }
     uint64_t tp3_rank2_startup_tag() const noexcept {
         return ds41::tp3_rank2::startup_tag(tp3_l14_balance_, tp3_mhc_balance_);
+    }
+    uint64_t tp3_router_rank2_startup_tag() const noexcept {
+        return ds41::tp3_rank2::router_startup_tag(tp3_router_rank2_);
     }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
@@ -3093,6 +3096,7 @@ private:
     void launch_dspark_seed_wkv(int m, int count, __nv_bfloat16* d_kv_out);
     // DS41_EARLY_WORK (src/runtime/37_early_work.cuh)
     bool init_early_work(std::string* err_out);
+    bool init_tp3_router_rank2(std::string* err_out);
     void destroy_early_work() noexcept;
     void clear_seed_graphs() noexcept;
     bool start_early_prefetch(const ds41::early_work::PfSpan (&s)[3], std::string* err_out);
@@ -3277,6 +3281,9 @@ private:
     unsigned                early_mask_ = 0u;
     bool                    tp3_l14_balance_ = false; // DS41_TP3_RANK2_BALANCE: what of it runs
     bool                    tp3_mhc_balance_ = false;
+    bool                    tp3_router_rank2_ = false;    // DS41_TP3_ROUTER_RANK2, after the checks of init
+    uint8_t*                d_router_r2_tx_ = nullptr;    // [16 x 48 B], this rank's packet
+    uint8_t*                d_router_r2_rx_ = nullptr;    // [3 x 16 x 48 B]
     unsigned                early_init_mask_ = 0u;
     cudaStream_t            s_early_ = nullptr;
     cudaEvent_t             ev_early_fork_ = nullptr;

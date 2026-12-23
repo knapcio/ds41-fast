@@ -149,6 +149,59 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     return true;
 }
 
+// DS41_TP3_ROUTER_RANK2. Decided once, because every pass that uses it has one more exchange per layer. The
+// ranks compare the result (tp3_router_rank2_startup_tag), so one that decides differently stops the start.
+bool Ds41Tp4Runtime::init_tp3_router_rank2(std::string* err_out) {
+    tp3_router_rank2_ = false;
+    const char* v = std::getenv(r2::kRouterEnv);
+    const int rank = weights_->rank();
+    if (!r2::recognised(v)) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0 or 1), off\n", rank, r2::kRouterEnv, v);
+        return true;
+    }
+    if (!r2::parse(v)) return true;
+    if (!r2::applies(weights_->world_size())) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: ignored, it is for three ranks\n", rank, r2::kRouterEnv);
+        return true;
+    }
+    const char* missing = nullptr;
+    const auto need = [&](bool ok, const char* what) { if (!ok && missing == nullptr) missing = what; };
+    const auto aligned = [](const void* p) { return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    need(comm_.allgather_decode_bytes && comm_.allgather_decode_bytes_graph_capturable, "the GPU ring");
+    need(batch_invariant_exact_ > 0 && tc_decode_gemv_, "DS41_BATCH_INVARIANT_EXACT=1 and DS41_TC_DECODE_GEMV=1");
+    need(env_decode_fused() && ds41::decode_fused::binv_cosched_router_shared_enabled(),
+         "DS41_DECODE_FUSED=1 and DS41_BINV_COSCHED_ROUTER_SHARED=1");
+    need(wide_sh_enabled_ && s_aux_ != nullptr, "DS41_WIDE_SH=1");
+    need(aligned(d_x_norm_) && d_sh_p12_scratch_ != nullptr && d_sh_p12_ctr_ != nullptr && d_moe_work_ctr_ != nullptr,
+         "the decode scratch buffers");
+    for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
+        if (!weights_->has_layer(L)) continue;
+        const LayerWeights& lw = weights_->layer(L);
+        need(lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 && lw.ffn_gate_weight.rows == kNumRoutedExperts &&
+                 lw.ffn_gate_weight.cols == kHiddenSize && aligned(lw.ffn_gate_weight.data),
+             "a bf16 router gate in every layer");
+        need(!lw.shared_replicated && aligned(lw.shared_w1.weight) && aligned(lw.shared_w3.weight) &&
+                 ds41::decode_fused::compute_binv_cosched_grid(r2::kRouterMaxRows, lw.shared_w1.rows, kHiddenSize).valid,
+             "a sharded shared expert in every layer");
+    }
+    if (missing != nullptr) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: off, needs %s\n", rank, r2::kRouterEnv, missing);
+        return true;
+    }
+    const auto alloc = [&](uint8_t** p, size_t n, const char* what) {
+        return check_cuda(cudaMalloc(reinterpret_cast<void**>(p), n), what, err_out) && check_cuda(cudaMemset(*p, 0, n), what, err_out);
+    };
+    if (!alloc(&d_router_r2_tx_, r2::kRouterTxBytes, "d_router_r2_tx") ||
+        !alloc(&d_router_r2_rx_, r2::kRouterRxBytes, "d_router_r2_rx")) {
+        return false;
+    }
+    tp3_router_rank2_ = true;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: on, rank %d routes for all ranks in decode passes up to %d rows (%s)\n",
+                 rank, r2::kRouterEnv, r2::kRouterRank, r2::kRouterMaxRows,
+                 rank == r2::kRouterRank ? "this rank" : "this rank does not read the router gate there");
+    return true;
+}
+
 // The staged rows stay valid: they are data on the device, and whether a commit may use them has to
 // be the same on every rank, while this can run on one rank alone (a scratch buffer that grew).
 void Ds41Tp4Runtime::clear_seed_graphs() noexcept {
@@ -176,9 +229,10 @@ void Ds41Tp4Runtime::destroy_early_work() noexcept {
     auto d = [](auto*& p) { if (p) (void)cudaFree(p); p = nullptr; };
     auto h = [](auto*& p) { if (p) (void)cudaFreeHost(p); p = nullptr; };
     d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_seed_stage_);
+    d(d_router_r2_tx_); d(d_router_r2_rx_);
     h(h_early_tx_); h(h_early_rx_); h(h_early_stop_);
     early_mask_ = 0u;
-    tp3_l14_balance_ = tp3_mhc_balance_ = false;
+    tp3_l14_balance_ = tp3_mhc_balance_ = tp3_router_rank2_ = false;
 }
 
 // Starts a prefetch on the side stream once everything queued on the main stream so far is done.

@@ -2769,10 +2769,23 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         const size_t gate_bytes = !gate_first ? 0u
             : cert_screen ? static_cast<size_t>(lw.cert_router.rows) * static_cast<size_t>(lw.cert_router.cols)
                           : static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u;
-        const auto pf = l2pf_windows::attn_ar_spans(
-            gate_first, gate_ptr, gate_bytes,
-            lw.shared_w1.weight, sh1_bytes, sh3_ptr, sh3_bytes);
-        comm_.set_next_l2_prefetch(pf.s0.ptr, pf.s0.bytes, pf.s1.ptr, pf.s1.bytes);
+        namespace rr = ds41::tp3_rank2;
+        if (rr::router_pass(tp3_router_rank2_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)) {
+            // Only rank 2 reads the gate here, always the bf16 one, and it has room for all three spans.
+            const auto pf = l2pf_windows::attn_ar_router_rank2_plan(
+                weights_->rank() == rr::kRouterRank,
+                gate_first ? l2pf_windows::Span{lw.ffn_gate_weight.data,
+                                 static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u}
+                           : l2pf_windows::Span{},
+                {lw.shared_w1.weight, sh1_bytes}, {sh3_ptr, sh3_bytes});
+            comm_.set_next_l2_prefetch(pf.s0.ptr, pf.s0.bytes, pf.s1.ptr, pf.s1.bytes);
+            if (pf.s2.ptr != nullptr && comm_.set_next_l2_prefetch_third) comm_.set_next_l2_prefetch_third(pf.s2);
+        } else {
+            const auto pf = l2pf_windows::attn_ar_spans(
+                gate_first, gate_ptr, gate_bytes,
+                lw.shared_w1.weight, sh1_bytes, sh3_ptr, sh3_bytes);
+            comm_.set_next_l2_prefetch(pf.s0.ptr, pf.s0.bytes, pf.s1.ptr, pf.s1.bytes);
+        }
     } else if (!ring_wait_l2pf_active && !force_prefill_kernels && M_q <= 16 && env_l2pf() && s_aux_ != nullptr && W > 1 && lw.shared_w1.valid()) {
         const size_t sh1_bytes = std::min<size_t>(
             static_cast<size_t>(lw.shared_w1.rows) * lw.shared_w1.cols, 2ULL * 1024 * 1024);

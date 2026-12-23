@@ -7174,14 +7174,14 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router,
     float* router_raw_out,
     int M, int K, cudaStream_t stream,
-    int pdl_override = -1, int one_wave_override = -1
+    int pdl_override = -1, int one_wave_override = -1, bool router_only = false
 ) {
     const BinvCoschedGridSpec spec = compute_binv_cosched_grid(M, I_shared, K);
     if (!spec.valid) return cudaErrorInvalidValue;
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
     const CoschedGrid layout = binv_cosched_grid_for(
         spec, one_wave_override < 0 ? router_one_wave_mask() : static_cast<unsigned>(one_wave_override));
-    const dim3 grid(static_cast<unsigned int>(binv_cosched_ctas(spec, layout)));
+    const dim3 grid(static_cast<unsigned int>(router_only ? spec.router_ctas : binv_cosched_ctas(spec, layout)));
 
     auto dispatch = [&](auto m_tag, auto ks_tag, auto st_tag, auto sm_tag, auto cols_tag) {
         constexpr int MS = decltype(m_tag)::value;
@@ -7233,6 +7233,20 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     if (spec.m_smem == 16) return dispatch(i16, i8, i3, i4, i8);
     if (spec.m_smem == 32) return dispatch(i32, i8, i2, i4, i8);
     return dispatch(i48, i8, i2, i3, i8);
+}
+
+// The router half of the launch above, for up to 16 rows: the same kernel with a grid of its first 48 CTAs.
+// A CTA takes its role from its index, so none of them touches the shared expert and its pointers stay null.
+// `I_shared` picks the same instance as the full grid does, so the scores have the same bits.
+inline cudaError_t launch_binv_router_only_gemv_p17e(
+    const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router, float* router_raw_out,
+    int M, int I_shared, int K, cudaStream_t stream,
+    int pdl_override = -1, int one_wave_override = -1
+) {
+    if (M > 16) return cudaErrorInvalidValue;
+    return launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        I_shared, X_bf16, W_router, router_raw_out, M, K, stream, pdl_override, one_wave_override, /*router_only=*/true);
 }
 
 inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_p17e(

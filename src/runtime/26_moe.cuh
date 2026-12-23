@@ -586,7 +586,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // last-CTA TopK-6/CSR) + Shared W1W3 (144C MXFP8 SwiGLU+Quant) = 4.00x48 SMs
     // in ONE PDL grid on stream_ for M = 1..16 (0-ULP bit-identical to M=1 BINV=1!),
     // then overlap shared_w2 on s_aux_ with router CSR and any standalone W1W3.
-    const bool use_binv_cosched_sh_router =
+    const bool binv_cosched_sh_router_ok =
         !vl_bias_active &&
         ds41::decode_fused::binv_cosched_router_shared_enabled() && env_decode_fused() &&
         env_tc_decode_gemv() && (env_batch_invariant_exact() > 0) &&
@@ -598,6 +598,20 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
         (((reinterpret_cast<uintptr_t>(d_x_in) |
            reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data)) & 15u) == 0u);
+
+    // DS41_TP3_ROUTER_RANK2: rank 2 routes for all three ranks. It takes the place of the co-scheduled grid
+    // above and of nothing else, so the router bits are the same. The pass has one more exchange than without
+    // it, therefore the test uses only what is equal on all ranks. Init checked the rest for every layer. A
+    // rank that cannot follow now must stop: on its own path it would leave the others waiting.
+    namespace rr = ds41::tp3_rank2;
+    const bool use_rank2_router =
+        rr::router_pass(tp3_router_rank2_, M, sp_active, force_prefill_kernels, vl_bias_active) &&
+        env_tc_decode_gemv() && (env_batch_invariant_exact() > 0);
+    if (use_rank2_router && !binv_cosched_sh_router_ok) {
+        if (err_out) *err_out = "DS41_TP3_ROUTER_RANK2: layer " + std::to_string(layer_id) + " cannot take the router of rank 2";
+        return false;
+    }
+    const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router;
 
     // 0. Pass 6C WIDE_SH=1 (M <= 96): Launch Shared Expert on side-stream s_aux_ CONCURRENTLY
     //    with Router Gate + Top-K6 + CSR Bucketing (+ standalone routed W1W3) on main stream_!
@@ -704,15 +718,48 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         const int slot = ds41::moe_tetris::tap_slot_for_layer(layer_id);
         if (slot >= 0) tap = d_tetris_eids_ + slot * ds41::moe_tetris::kTetrisTapStrideElems;
     }
+    // Where the ids and weights of this pass are. Only DS41_TP3_ROUTER_RANK2 moves them.
+    int32_t* routed_eids = d_router_eids_;
+    float*   routed_rw   = d_router_rw_;
     auto launch_topk_csr = [&]() {
         ds41::decode_fused::launch_router_topk6_csr_p15i(
             d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
-            d_router_eids_, d_router_rw_, d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+            routed_eids, routed_rw, d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
             d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, stream_, -1, tap);
         tap = nullptr; // Captured by value in the kernel arguments.
     };
     bool sp_moe_ag_done = false;
-    if (use_p20d_cosched_sh_router && csr_tile_m == 0) {
+    if (use_rank2_router) {
+        // The whole shared expert already runs on s_aux_. Rank 2's top-6 kernel writes into its packet and
+        // builds the CSR; the others build the same CSR from the packet. The gather is the only ring op
+        // between the attention AllReduce and the MoE AllReduce, and it is done on stream_ before W1/W3 starts.
+        const bool routes = R == rr::kRouterRank;
+        const auto place = [&](uint8_t* packet) {
+            routed_eids = reinterpret_cast<int32_t*>(packet);
+            routed_rw   = reinterpret_cast<float*>(packet + rr::router_weights_off(M));
+        };
+        if (routes) {
+            place(d_router_r2_tx_);
+            if (!check_cuda(ds41::decode_fused::launch_binv_router_only_gemv_p17e(
+                    d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data), d_router_raw_,
+                    M, I_shared, H, stream_), "rank 2 router", err_out)) {
+                return false;
+            }
+            launch_topk_csr();
+        }
+        if (!comm_.allgather_decode_bytes(d_router_r2_tx_, d_router_r2_rx_, rr::router_packet_bytes(M), stream_)) {
+            if (err_out) *err_out = "DS41_TP3_ROUTER_RANK2: the gather of the routed experts failed";
+            return false;
+        }
+        place(d_router_r2_rx_ + rr::router_gathered_off(M));
+        if (!routes) {
+            rt_moe_pack_csr_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                routed_eids, routed_rw, M,
+                d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
+                0, nullptr, nullptr, nullptr, d_moe_work_ctr_);
+        }
+        if (!check_cuda(cudaGetLastError(), "rank 2 router CSR", err_out)) return false;
+    } else if (use_p20d_cosched_sh_router && csr_tile_m == 0) {
         // Pass 20D-1: 0-ULP Certified INT8 Router Screen+Filter co-scheduled inside Pass 17E 192-CTA grid
         // (reads 1.97 MB INT8 instead of 3.93 MB BF16!), followed by PDL Exact BF16 Rescore + TopK6 + CSR!
         if (!x_act_fp8_ready) {
@@ -957,10 +1004,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
         }
     }
-    // Certified and legacy routers still need the separate pack.
+    // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
     if (tap) {
         const int n_pairs = M * kTopK;
-        rt_tetris_pack_eids_kernel<<<(n_pairs + 127) / 128, 128, 0, stream_>>>(d_router_eids_, tap, n_pairs);
+        rt_tetris_pack_eids_kernel<<<(n_pairs + 127) / 128, 128, 0, stream_>>>(routed_eids, tap, n_pairs);
     }
     if (op_prof_) {
         prof_end(op_prof_->moe_router_csr_ms);
