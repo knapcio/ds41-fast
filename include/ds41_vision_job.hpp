@@ -414,6 +414,16 @@ public:
         j.error = why;
         j.drop_buffers();
     }
+    size_t fail_open(ds41_status_t why) noexcept {
+        size_t n = 0u;
+        for (Job& j : jobs_) {
+            if (j.open()) {
+                fail(j, why);
+                ++n;
+            }
+        }
+        return n;
+    }
 
     Job* find(uint64_t id) noexcept {
         for (Job& j : jobs_) {

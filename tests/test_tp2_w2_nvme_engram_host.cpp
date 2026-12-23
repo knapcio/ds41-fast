@@ -686,6 +686,44 @@ void test_suite_3_engram_rowcache_and_l14_lookahead() {
             const uint8_t* expected = disk_img.data() + l14_reqs[i].page_file_offset + l14_reqs[i].in_page_offset;
             W2_CHECK(std::memcmp(out_rows[i].data(), expected, 264u) == 0);
         }
+
+        // P1-7 regression: L14EngramLookaheadScheduler::cancel_step(cache) MUST release all
+        // bit-63 advisory pins (both arm_step prepins AND drip_on_layer_gap inserts) so repeated
+        // step cancellations NEVER leak pinned ways or trigger pin_full_rejects!
+        {
+            RowCacheConfig ccfg{};
+            ccfg.budget_bytes = 64u * 1024u; // small cache to stress 4-way set saturation
+            ccfg.row_bytes    = 264u;
+            EngramRowCache4Way cancel_rc;
+            W2_CHECK(cancel_rc.init(ccfg));
+            L14EngramLookaheadScheduler csched;
+            alignas(64) uint8_t row_payload[264];
+            std::memset(row_payload, 0x5Au, sizeof(row_payload));
+
+            // Repeatedly arm, drip, and cancel 32 steps with overlapping + fresh keys
+            for (uint64_t step = 1u; step <= 32u; ++step) {
+                std::vector<L14LookaheadRowReq> creqs;
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint64_t rid = (step * 4u + j) % (kNumPages * kRowsPerPackedPage);
+                    creqs.push_back(L14LookaheadRowReq{
+                        RowCacheKey{14u, 0u, 1u, rid},
+                        packed_page_file_offset(rid),
+                        static_cast<uint16_t>(packed_row_offset_in_page(rid))
+                    });
+                }
+                csched.arm_step(step, creqs.data(), creqs.size(), cancel_rc);
+                (void)csched.drip_on_layer_gap(4u, &arb, cancel_rc, read_page, 4u);
+                csched.cancel_step(cancel_rc);
+                W2_CHECK(csched.remaining_pages() == 0u);
+            }
+            // After all cancellations, zero ways should remain pinned -> fresh inserts never fail with pin_full_rejects!
+            const uint64_t rejects_before = cancel_rc.stats().pin_full_rejects;
+            for (uint64_t k = 100000u; k < 100256u; ++k) {
+                (void)cancel_rc.insert_advisory(RowCacheKey{14u, 0u, 1u, k}, row_payload, sizeof(row_payload));
+                (void)cancel_rc.unpin(RowCacheKey{14u, 0u, 1u, k});
+            }
+            W2_CHECK(cancel_rc.stats().pin_full_rejects == rejects_before);
+        }
     }
     std::printf("  PASS Suite 3 (64B 4-way RowCache, CMS admission, bit-63 pin, 12-layer L14 lookahead)\n");
 }
@@ -933,6 +971,87 @@ void test_suite_4_cross_layer_lookahead_and_tsan_stress() {
                     static_cast<double>(arb.peak_inflight_bytes()) / (1024.0 * 1024.0),
                     static_cast<unsigned long long>(ring.stats().probation_hits),
                     static_cast<unsigned long long>(p3_writes_done.load()));
+    }
+
+    // 4c. P1-6 regression: Tp2ProbationRing when ALL slots are concurrently Loading MUST NOT
+    //     overwrite slot 0 (`alloc_lru_slot_locked()` returns -1 and second caller breaks cleanly)!
+    {
+        constexpr uint64_t kSlotB = 4096ULL;
+        std::vector<uint8_t> mem(kSlotB, 0u); // 1-slot probation ring
+        Tp2ProbationRing sat_ring;
+        W2_CHECK(sat_ring.init(mem.data(), 1u, kSlotB));
+
+        LookaheadPlan p1{};
+        p1.step_seq = 1u;
+        p1.count = 1u;
+        p1.items[0] = {1u, 100u, 100u, 1u};
+
+        LookaheadPlan p2{};
+        p2.step_seq = 1u;
+        p2.count = 1u;
+        p2.items[0] = {2u, 200u, 100u, 1u};
+
+        std::atomic<bool> t1_entered{false};
+        std::atomic<bool> t1_release{false};
+        std::atomic<bool> t2_wrote{false};
+
+        std::thread th1([&]() {
+            const uint32_t l = sat_ring.execute_plan_p2(p1, nullptr, [&](uint32_t, uint16_t, uint8_t* dst, uint64_t n) {
+                std::memset(dst, 0xA1, static_cast<size_t>(n));
+                t1_entered.store(true, std::memory_order_release);
+                while (!t1_release.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                return true;
+            });
+            W2_CHECK(l == 1u);
+        });
+
+        while (!t1_entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        // Slot 0 is currently Loading in th1; th2 MUST NOT overwrite slot 0!
+        const uint32_t l2 = sat_ring.execute_plan_p2(p2, nullptr, [&](uint32_t, uint16_t, uint8_t* dst, uint64_t n) {
+            t2_wrote.store(true, std::memory_order_release);
+            std::memset(dst, 0xB2, static_cast<size_t>(n));
+            return true;
+        });
+        W2_CHECK(l2 == 0u);
+        W2_CHECK(!t2_wrote.load(std::memory_order_acquire));
+
+        t1_release.store(true, std::memory_order_release);
+        th1.join();
+
+        std::vector<uint8_t> out(kSlotB, 0u);
+        const uint8_t* rp = sat_ring.lookup_ready(1u, 100u, out.data(), /*consume=*/true);
+        W2_CHECK(rp == out.data());
+        W2_CHECK(out[0] == 0xA1 && out[kSlotB - 1u] == 0xA1);
+    }
+
+    // 4d. P1-1 & P1-9 source wiring checks: APST InferenceActiveGuard + Role-Major W13->W2 pipeline
+    {
+        auto read_src = [](const char* path) -> std::string {
+            FILE* f = std::fopen(path, "rb");
+            if (!f) return {};
+            std::fseek(f, 0, SEEK_END);
+            const long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            std::string s(sz > 0 ? static_cast<size_t>(sz) : 0u, '\0');
+            if (sz > 0) (void)std::fread(s.data(), 1u, static_cast<size_t>(sz), f);
+            std::fclose(f);
+            return s;
+        };
+        const std::string s07 = read_src("src/engine/07_engram_store.cuh");
+        const std::string s10b = read_src("src/engine/10b_nvme_kv.cuh");
+        const std::string s12 = read_src("src/engine/12_step_tp4.cuh");
+        const std::string s26 = read_src("src/runtime/26_moe.cuh");
+        W2_CHECK(s07.find("struct InferenceActiveGuard") != std::string::npos);
+        W2_CHECK(s10b.find("set_inference_active(true)") != std::string::npos);
+        W2_CHECK(s10b.find("set_inference_active(false)") != std::string::npos);
+        W2_CHECK(s12.find("InferenceActiveGuard") != std::string::npos);
+        W2_CHECK(s26.find("kTp2DoorbellFlagRoleMajorSplit") != std::string::npos);
+        W2_CHECK(s26.find("launch_tp2_decode_phase_b_cold_pipelined") != std::string::npos);
+        W2_CHECK(s26.find("launch_tp2_decode_phase_b_cold(") != std::string::npos);
     }
     std::printf("  PASS Suite 4 (3-signal predictor, 122 KiB Markov, probation isolation, 10,000-step TSan clean)\n");
 }

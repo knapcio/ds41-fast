@@ -1714,6 +1714,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 : 0ULL) ^ (res16_active ? res16_adapter_.digest_u64 : 0ULL)
                         ^ (b2_active ? b2_adapter_.digest : 0ULL);
 
+            dspark_full_graphs_.advance_capture_step();
             cudaGraphExec_t cached_exec = nullptr;
             if (dspark_full_graphs_.find(fkey, cached_exec) && cached_exec != nullptr) {
                 if (!check_cuda(cudaGraphLaunch(cached_exec, stream_), "cudaGraphLaunch dspark full", err_out)) {
@@ -1903,6 +1904,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     bool launched_body_graph = false;
     const uint32_t saved_body_comm_seq = comm_seq_;
     if (dspark_graph_allowed) {
+        dspark_body_graphs_.advance_capture_step();
         const uint64_t gkey =
             (static_cast<uint64_t>(B) & 0xFFFFu) |
             ((static_cast<uint64_t>(blk) & 0xFFFFu) << 16) |

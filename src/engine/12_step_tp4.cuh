@@ -712,9 +712,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const int pf_batch_cap = engine->tp4_runtime.has_dspark()
         ? std::min(ds41::kPrefillBatchMaxRows, dspark_batch_tap_row_cap(engine))
         : ds41::kPrefillBatchMaxRows;
-    const int eff_pf_batch_cap = tp2_packed_short_active
-        ? tp2_packed_planner.effective_batch_cap(pf_batch_cap, engine->max_prefill_chunk)
+    const bool clamp_packed_batch_cap =
+        engine->batch_invariant_exact || engine->tp4_runtime.has_dspark();
+    int eff_pf_batch_cap = tp2_packed_short_active
+        ? tp2_packed_planner.effective_batch_cap(
+              pf_batch_cap, engine->max_prefill_chunk, clamp_packed_batch_cap)
         : pf_batch_cap;
+    if (clamp_packed_batch_cap) {
+        eff_pf_batch_cap = std::min(eff_pf_batch_cap, pf_batch_cap);
+    }
     const int eff_pf_slice_cap = tp2_packed_short_active
         ? tp2_packed_planner.effective_slice_cap(512)
         : 512;
@@ -738,7 +744,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     auto pf_groups = group_prefill_slices(
         pf_plan, engine->max_prefill_chunk, engine->batch_prefill_enabled && !any_vl_prefill,
         /*max_batch_tokens=*/eff_pf_batch_cap, /*max_slice_tokens=*/eff_pf_slice_cap,
-        &pf_solo, engine->batch_invariant_exact && !tp2_packed_short_active);
+        &pf_solo, engine->batch_invariant_exact);
 
     if (!pf_groups.empty() && engine->cluster.has_pending_truncate()) {
         if (!engine->cluster.flush_pending_truncate()) return DS41_ERR_INTERNAL;
@@ -1113,6 +1119,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 engine->engram_store.start_prefetch_paired(
                     slot_ids.data(), token_ids.data(), positions.data(), M1, M2, pf_pp_ma1, pf_pp_ma2);
+                ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
                 ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
                 if (engine->cluster.is_active()) pf_guard.enable_nonblocking_abort();
 
@@ -1237,9 +1244,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             const bool is_final_prefill_chunk =
                 (r.prefill_done + chunk >= static_cast<int32_t>(r.prompt.size()));
-            const uint32_t prefill_fwd_flags = is_final_prefill_chunk ? 2u : 4u;
             // Stage B W3: Decode-Graph Forced Suffix Replay (`DS41_DECODE_SUFFIX_REPLAY`, < 20 ms replay TTFT!).
             // Credit: Robert Hattala (`TF_DS_DECODE_SUFFIX`, Apache-2.0).
+            // Gated off whenever `batch_invariant_exact` requires the prefill kernel class;
+            // when active (including chunk = 2..8), clears `last_only_head` (`prefill_fwd_flags = 0u`)
+            // so `is_prefill_for_win == false` hits the captured CUDA decode graph, and `complete_chunk`
+            // commits only `fout.sampled[chunk - 1]`.
             const bool cur_vis_class_pre = vis_class(r.prefill_done, r.prefill_done + chunk);
             const ds41::packed_prefill::DecodeSuffixReplayPlan suffix_replay_plan =
                 ds41::packed_prefill::plan_decode_suffix_replay(
@@ -1250,9 +1260,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         cur_vis_class_pre,
                         r.grammar.active(),
                         force_prefill_class,
-                        slice.active()
+                        slice.active(),
+                        engine->batch_invariant_exact
                     },
                     slice.cfg.suffix_replay);
+            const uint32_t prefill_fwd_flags = is_final_prefill_chunk
+                ? (suffix_replay_plan.eligible ? 0u : 2u)
+                : 4u;
             const uint32_t prompt_total_len = suffix_replay_plan.eligible
                 ? suffix_replay_plan.prompt_total_len_override
                 : static_cast<uint32_t>(r.prompt.size());
@@ -1503,7 +1517,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             ds41::runtime::ForwardOutput fout{};
-            fout.lm_head_last_row_only = is_final_prefill_chunk;
+            fout.lm_head_last_row_only = is_final_prefill_chunk && !suffix_replay_plan.eligible;
             fout.skip_lm_head = !is_final_prefill_chunk;
             if (wire_slice.cuts != 0u) {
                 slice.cuts = wire_slice.cuts;
@@ -1543,6 +1557,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             r.resume_force_class = resume_rows_left > 0;
             engine->tp4_runtime.set_next_force_prefill_class(force_prefill_class);
             nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+            ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
             const bool pf_fwd_ok = engine->tp4_runtime.forward_tokens(
                     slot_ids.data(), token_ids.data(), positions.data(), chunk,
                     sps.data(), &fout, nullptr, nullptr, &ferr, prompt_total_len);
@@ -1559,7 +1574,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             pf_guard.mark_success_preserve_lookahead();
             engine->cluster.note_collective_sync();
             prime_hfd_after_prefill_forward_locked(
-                engine, slot_ids.data(), positions.data(), chunk, prompt_total_len, fout);
+                engine, slot_ids.data(), positions.data(), chunk,
+                static_cast<uint32_t>(r.prompt.size()), fout);
             if (engine->profile_ops_enabled) {
                 engine->tp4_runtime.set_op_profiler(nullptr);
                 const auto& op = engine->runtime_op_prof;
@@ -1734,6 +1750,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto tf = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         engine->step_committed_mutation = true;
         nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+        ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
         const bool bpf_fwd_ok = engine->tp4_runtime.forward_tokens(
                 slot_ids.data(), token_ids.data(), positions.data(), total_M,
                 sps.data(), &fout, nullptr, nullptr, &ferr, prompt_total_len);

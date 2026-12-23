@@ -2,6 +2,7 @@
 #include "ds41_ctrl_fastpath.hpp"
 
 #include <infiniband/verbs.h>
+#define DS41_ROCE_WITH_IBVERBS 1
 #include "ds41_roce_td_verbs.hpp"
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -172,12 +173,48 @@ struct DualRailRoceLink::RailState {
     bool         pending_r_has_imm = false;
     uint32_t     pending_r_imm = 0;
     uint32_t     pending_r_len = 0;
+    static constexpr uint32_t kRingDrainedCap = 256u;
+    uint64_t     ring_drained_ids[kRingDrainedCap]{};
+    uint32_t     ring_drained_head = 0u;
+    uint32_t     ring_drained_count = 0u;
+    bool         ring_cq_err = false;
+
+    int drain_ring_cq_for_retry() noexcept {
+        if (!ring_cq) return 0;
+        if (ring_cq_err) return -1;
+        const uint32_t avail = kRingDrainedCap - ring_drained_count;
+        if (avail == 0u) return 0;
+        ibv_wc wcs[16]{};
+        const int want = static_cast<int>(avail < 16u ? avail : 16u);
+        const int n = ibv_poll_cq(ring_cq, want, wcs);
+        if (n < 0) {
+            ring_cq_err = true;
+            return -1;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (wcs[i].status != IBV_WC_SUCCESS) {
+                ring_cq_err = true;
+                return -1;
+            }
+            const uint32_t idx = (ring_drained_head + ring_drained_count) & (kRingDrainedCap - 1u);
+            ring_drained_ids[idx] = wcs[i].wr_id;
+            ++ring_drained_count;
+        }
+        return n;
+    }
+
+    static int drain_ring_cq_trampoline(void* ctx) noexcept {
+        return ctx ? static_cast<RailState*>(ctx)->drain_ring_cq_for_retry() : 0;
+    }
 
     bool init(const std::string& dev_name, int gid_idx, uint32_t rail,
               uint8_t* tx, size_t tx_bytes, uint8_t* rx, size_t rx_total_bytes,
               size_t rx_slot_stride, uint32_t psn) {
         rail_id = rail;
         has_pending_r = false;
+        ring_drained_head = 0u;
+        ring_drained_count = 0u;
+        ring_cq_err = false;
         pending_r_has_imm = false;
         pending_r_imm = 0;
         pending_r_len = 0;
@@ -647,20 +684,36 @@ struct DualRailRoceLink::RailState {
         req.flag_val         = flag_val;
         req.remote_rkey      = slab_remote_rkey;
         req.wr_id            = wr_id;
-        return ring_td_.post_rdma_write_with_flag(req);
+        return ring_td_.post_rdma_write_with_flag(
+            req, nullptr, &RailState::drain_ring_cq_trampoline, this);
     }
 
     int poll_direct_send_cq(uint64_t* wr_ids_out, int max_cqes) {
         if (!ring_cq || max_cqes <= 0 || !wr_ids_out) return 0;
-        ibv_wc wcs[16]{};
-        const int want = (max_cqes < 16) ? max_cqes : 16;
-        const int n = ibv_poll_cq(ring_cq, want, wcs);
-        if (n < 0) return -1;
-        for (int i = 0; i < n; ++i) {
-            if (wcs[i].status != IBV_WC_SUCCESS) return -1;
-            wr_ids_out[i] = wcs[i].wr_id;
+        if (ring_cq_err) return -1;
+        int out_n = 0;
+        while (out_n < max_cqes && ring_drained_count > 0u) {
+            wr_ids_out[out_n++] = ring_drained_ids[ring_drained_head];
+            ring_drained_head = (ring_drained_head + 1u) & (kRingDrainedCap - 1u);
+            --ring_drained_count;
         }
-        return n;
+        if (out_n >= max_cqes) return out_n;
+        ibv_wc wcs[16]{};
+        const int rem = max_cqes - out_n;
+        const int want = (rem < 16) ? rem : 16;
+        const int n = ibv_poll_cq(ring_cq, want, wcs);
+        if (n < 0) {
+            ring_cq_err = true;
+            return -1;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (wcs[i].status != IBV_WC_SUCCESS) {
+                ring_cq_err = true;
+                return -1;
+            }
+            wr_ids_out[out_n++] = wcs[i].wr_id;
+        }
+        return out_n;
     }
 
     bool post_ctrl_send(const void* data, size_t nbytes, uint32_t seq) noexcept {
@@ -777,6 +830,9 @@ struct DualRailRoceLink::RailState {
         if (pd) { ibv_dealloc_pd(pd); pd = nullptr; }
         if (ctx) { ibv_close_device(ctx); ctx = nullptr; }
         has_pending_r = false;
+        ring_drained_head = 0u;
+        ring_drained_count = 0u;
+        ring_cq_err = false;
     }
 };
 

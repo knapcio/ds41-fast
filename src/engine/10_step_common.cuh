@@ -692,12 +692,14 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
         });
         st = s.co.start([engine]() -> bool {
             auto& run = engine->slice;
+            ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
             return engine->tp4_runtime.forward_tokens(
                 run.slot_ids.data(), run.token_ids.data(), run.positions.data(), run.rows(),
                 run.sample_params.empty() ? nullptr : run.sample_params.data(),
                 &run.fout, nullptr, nullptr, &run.err, run.prompt_total_len);
         });
     } else {
+        ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
         st = s.co.resume();
     }
     if (st == State::Suspended) {

@@ -4151,6 +4151,7 @@ private:
     // Expert width 768 only: single-batch prefill may run the tiled MoE kernels (ds41::moe_w2::tiled_pass).
     // One answer for all layers of the rank, because cluster_agree_prefill_transport() compares it.
     bool           p24d_smem_ok_      = false;
+    bool           idx_q8_smem_ok_    = false;
     bool           p24a_smem_ok_      = false;
     bool           tile_moe_ready_    = false;
     // Pass 16H: Expert-Adaptive Hybrid W1W3 scratch (m_cnt <= 16 -> p13c<16>, m_cnt > 16 -> a4_opt<128>)
@@ -4880,6 +4881,7 @@ private:
     ds41::tp2::Tp2NvmeUringEngine        tp2_uring_{};
     ds41::tp2::Tp2NvmeUringEngine        tp2_prefill_uring_{};
     ds41::tp2::Tp2NvmeProxy              tp2_proxy_{};
+    uint32_t                             tp2_decode_doorbell_flags_ = ds41::tp2::kTp2DoorbellFlagNone;
     ds41::tp2::PrefillColdBankController tp2_prefill_ctrl_{};
     ds41::tp2::Tp2PoolBacking            tp2_pool_backing_{};
 

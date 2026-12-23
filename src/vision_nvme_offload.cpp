@@ -10,12 +10,14 @@
 #include "ds41_vision_nvme_offload.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -201,7 +203,27 @@ bool pread_all(int fd, uint8_t* dst, size_t nbytes, uint64_t file_off) noexcept 
     size_t got = 0u;
     while (got < nbytes) {
         const ssize_t r = ::pread(fd, dst + got, nbytes - got, static_cast<off_t>(file_off + got));
-        if (r <= 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool pread_at_least(int fd, uint8_t* dst, size_t req_bytes, size_t min_bytes, uint64_t file_off) noexcept {
+    size_t got = 0u;
+    while (got < req_bytes) {
+        const ssize_t r = ::pread(fd, dst + got, req_bytes - got, static_cast<off_t>(file_off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) {
+            return got >= min_bytes;
+        }
         got += static_cast<size_t>(r);
     }
     return true;
@@ -211,7 +233,11 @@ bool write_all_fd(int fd, const uint8_t* src, size_t nbytes) noexcept {
     size_t sent = 0u;
     while (sent < nbytes) {
         const ssize_t w = ::write(fd, src + sent, nbytes - sent);
-        if (w <= 0) return false;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
         sent += static_cast<size_t>(w);
     }
     return true;
@@ -225,6 +251,11 @@ std::mutex& owner_registry_mutex() noexcept {
 
 std::unordered_map<const void*, VisionNvmeOffloadManager*>& owner_registry() {
     static std::unordered_map<const void*, VisionNvmeOffloadManager*> reg;
+    return reg;
+}
+
+std::unordered_map<const void*, std::unique_ptr<VisionNvmeOffloadManager>>& owned_manager_registry() {
+    static std::unordered_map<const void*, std::unique_ptr<VisionNvmeOffloadManager>> reg;
     return reg;
 }
 
@@ -263,10 +294,48 @@ void hook_detach_owner(const void* owner) noexcept {
     detach_manager_from_owner(owner);
 }
 
+bool hook_attach_pack_slices_for_owner(
+    const void* owner,
+    const char* pack_path,
+    const uint8_t* expected_checkpoint_sha256,
+    uint32_t idle_unload_sec,
+    std::string* err_out
+) noexcept {
+    if (!owner || !pack_path || pack_path[0] == '\0') {
+        if (err_out) *err_out = "invalid owner or pack_path for vision offload";
+        return false;
+    }
+    try {
+        auto mgr = std::make_unique<VisionNvmeOffloadManager>();
+        if (!mgr->init_from_pack_slices(
+                std::string(pack_path), expected_checkpoint_sha256,
+                idle_unload_sec, /*use_o_direct=*/true, err_out)) {
+            return false;
+        }
+        std::unique_ptr<VisionNvmeOffloadManager> old_owned;
+        {
+            std::lock_guard<std::mutex> lk(owner_registry_mutex());
+            auto it = owned_manager_registry().find(owner);
+            if (it != owned_manager_registry().end()) {
+                old_owned = std::move(it->second);
+            }
+            VisionNvmeOffloadManager* raw = mgr.get();
+            owned_manager_registry()[owner] = std::move(mgr);
+            owner_registry()[owner]         = raw;
+        }
+        old_owned.reset();
+        return true;
+    } catch (...) {
+        if (err_out) *err_out = "exception attaching VisionNvmeOffloadManager";
+        return false;
+    }
+}
+
 const VisionOffloadEngineHooks kDefaultEngineHooks = {
     &hook_ensure_loaded_for_owner,
     &hook_service_idle_for_owner,
     &hook_detach_owner,
+    &hook_attach_pack_slices_for_owner,
 };
 
 struct VisionHooksRegistrar {
@@ -297,11 +366,18 @@ void attach_manager_to_owner(const void* owner, VisionNvmeOffloadManager* mgr) n
 
 void detach_manager_from_owner(const void* owner) noexcept {
     if (!owner) return;
+    std::unique_ptr<VisionNvmeOffloadManager> owned;
     try {
         std::lock_guard<std::mutex> lk(owner_registry_mutex());
         owner_registry().erase(owner);
+        auto it = owned_manager_registry().find(owner);
+        if (it != owned_manager_registry().end()) {
+            owned = std::move(it->second);
+            owned_manager_registry().erase(it);
+        }
     } catch (...) {
     }
+    owned.reset();
 }
 
 bool write_vis1_spill_file(
@@ -755,7 +831,9 @@ bool VisionNvmeOffloadManager::reload_pack_slices_locked(std::string* err_out) {
                 }
                 bounce_cap = static_cast<size_t>(read_len);
             }
-            if (!pread_all(fd.fd, bounce.ptr, static_cast<size_t>(read_len), aligned_off)) {
+            if (!pread_at_least(
+                    fd.fd, bounce.ptr, static_cast<size_t>(read_len),
+                    static_cast<size_t>(lead + d.nbytes), aligned_off)) {
                 if (err_out) *err_out = "short O_DIRECT read reloading vision pack slice";
                 return false;
             }

@@ -1465,6 +1465,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             // when disabled or capture fails, still execute the exact same prestaged segment
             // `run_decode_graph_segment(...)` eagerly so all 4 ranks stay in lockstep!
             const bool allow_graph_cache = DecodeGraphGate::should_attempt(gin);
+            decode_graphs_.advance_capture_step();
             if (do_head) prepare_lm_head(M, keep_full_logits_graph_ok); // may allocate: not inside a capture
             auto exec_decode_segment = [&](uint8_t segment, uint8_t cur_engram_bits) -> bool {
                 const DecodeGraphKey skey = make_decode_graph_segment_key(gkey_base, segment, cur_engram_bits);
@@ -1504,7 +1505,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                                     launched_graph = true;
                                 } else {
                                     (void)cudaGetLastError();
-                                    decode_graphs_.record_capture_failure();
+                                    decode_graphs_.record_capture_failure(skey);
                                     std::fprintf(stderr,
                                         "[ds41_tp4] rank=%d CUDA Graph instantiate failed for M=%d seg=%u (%s); falling back to prestaged eager\n",
                                         weights_->rank(), M, static_cast<unsigned>(segment), cudaGetErrorString(inst_err));
@@ -1512,7 +1513,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                             } else {
                                 if (graph != nullptr) (void)cudaGraphDestroy(graph);
                                 (void)cudaGetLastError();
-                                decode_graphs_.record_capture_failure();
+                                decode_graphs_.record_capture_failure(skey);
                                 cudaStreamCaptureStatus main_cap = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
@@ -1567,7 +1568,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                             }
                         } else {
                             (void)cudaGetLastError();
-                            decode_graphs_.record_capture_failure();
+                            decode_graphs_.record_capture_failure(skey);
                         }
                     }
                 }

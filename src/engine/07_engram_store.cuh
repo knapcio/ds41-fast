@@ -768,6 +768,29 @@ public:
         apst_keepalive_.set_inference_active(active);
     }
 
+    // RAII scope guard waking active-inference-only Engram APST keepalive during forward/decode
+    // steps and letting the NVMe sleep cleanly while idle (refcounted, leak-proof).
+    struct InferenceActiveGuard {
+        ExternalEngramStore* store = nullptr;
+        bool active = false;
+
+        explicit InferenceActiveGuard(ExternalEngramStore* s) noexcept : store(s) {
+            if (store && store->any_active()) {
+                store->set_inference_active(true);
+                active = true;
+            }
+        }
+
+        ~InferenceActiveGuard() noexcept {
+            if (active && store) {
+                store->set_inference_active(false);
+            }
+        }
+
+        InferenceActiveGuard(const InferenceActiveGuard&) = delete;
+        InferenceActiveGuard& operator=(const InferenceActiveGuard&) = delete;
+    };
+
     // Stage B W2: 12-Layer (`L2..L13`) L14 Engram Lookahead drip into idle gaps of unified NvmeArbiter (`P2`).
     // Instantly preempted whenever `P0` MoE W13 or `P1` W2/L1 demand is active!
     size_t drip_tp2_l14_lookahead_gap(uint32_t current_layer, size_t max_pages_per_gap = 8u) {

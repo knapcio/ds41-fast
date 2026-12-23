@@ -173,9 +173,16 @@ public:
     int32_t effective_slice_cap(int32_t default_slice_cap) const noexcept {
         return cfg_.enabled ? std::max<int32_t>(default_slice_cap, cfg_.max_prompt_tokens) : default_slice_cap;
     }
-    int32_t effective_batch_cap(int32_t default_batch_cap, int32_t max_prefill_chunk) const noexcept {
+    int32_t effective_batch_cap(
+        int32_t default_batch_cap,
+        int32_t max_prefill_chunk,
+        bool clamp_to_default_cap = false
+    ) const noexcept {
         if (!cfg_.enabled) return default_batch_cap;
-        return std::min<int32_t>(max_prefill_chunk, std::max<int32_t>(default_batch_cap, cfg_.max_total_tokens));
+        const int32_t desired = clamp_to_default_cap
+            ? default_batch_cap
+            : std::max<int32_t>(default_batch_cap, cfg_.max_total_tokens);
+        return std::min<int32_t>(max_prefill_chunk, desired);
     }
 
 private:
@@ -207,13 +214,14 @@ struct DecodeSuffixReplayConfig {
 };
 
 struct DecodeSuffixReplayInput {
-    int32_t prefix_reused_tokens = 0;     // Cached prefix tokens already resident in KV slot
-    int32_t uncached_suffix_len  = 0;     // Remaining prompt tokens to prefill
-    bool    is_final_chunk       = false; // Must complete prompt and sample 1st token
-    bool    has_vision           = false;
-    bool    has_grammar          = false;
-    bool    force_prefill_class  = false; // True when BINV prefix-resume requires prefill kernel class
-    bool    slice_active         = false;
+    int32_t prefix_reused_tokens  = 0;     // Cached prefix tokens already resident in KV slot
+    int32_t uncached_suffix_len   = 0;     // Remaining prompt tokens to prefill
+    bool    is_final_chunk        = false; // Must complete prompt and sample 1st token
+    bool    has_vision            = false;
+    bool    has_grammar           = false;
+    bool    force_prefill_class   = false; // True when BINV prefix-resume requires prefill kernel class
+    bool    slice_active          = false;
+    bool    batch_invariant_exact = false; // True when BINV=1 requires prefill kernel class
 };
 
 struct DecodeSuffixReplayPlan {
@@ -221,7 +229,7 @@ struct DecodeSuffixReplayPlan {
     int32_t  suffix_tokens             = 0;
     bool     use_decode_graph          = false;
     uint32_t prompt_total_len_override = 0u; // 0u routes directly to captured decode graph (< 20 ms!)
-    bool     lm_head_last_row_only     = true;
+    bool     lm_head_last_row_only     = false;
 };
 
 inline DecodeSuffixReplayPlan plan_decode_suffix_replay(
@@ -230,7 +238,7 @@ inline DecodeSuffixReplayPlan plan_decode_suffix_replay(
 ) noexcept {
     DecodeSuffixReplayPlan plan{};
     if (!cfg.enabled || !in.is_final_chunk || in.has_vision || in.has_grammar ||
-        in.force_prefill_class || in.slice_active) {
+        in.force_prefill_class || in.slice_active || in.batch_invariant_exact) {
         return plan;
     }
     if (in.prefix_reused_tokens < cfg.min_cached_prefix_tokens) {
@@ -243,7 +251,9 @@ inline DecodeSuffixReplayPlan plan_decode_suffix_replay(
     plan.suffix_tokens             = in.uncached_suffix_len;
     plan.use_decode_graph          = true;
     plan.prompt_total_len_override = 0u;
-    plan.lm_head_last_row_only     = true;
+    // Clear `lm_head_last_row_only` so `M = 2..8` does not set `is_prefill_for_win = true`
+    // and actually hits the captured CUDA decode graph; caller commits only `sampled[chunk - 1]`.
+    plan.lm_head_last_row_only     = false;
     return plan;
 }
 

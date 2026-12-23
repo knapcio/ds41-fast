@@ -1689,9 +1689,10 @@ bool Ds41Tp4Runtime::init(
         }
     }
 
-    // Opt-in extended dynamic SMEM for CQSP-v2 (49 KiB -> 2 CTAs/SM!), Indexer Q4/Q1 (2 CTAs/SM!), A4 W1+W3, C4 W2
+    // Opt-in extended dynamic SMEM for CQSP-v2 (49 KiB -> 2 CTAs/SM!), Indexer Q8/Q4/Q1, A4 W1+W3, C4 W2
     (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(ds41::prefill_attn_opt::rt_prefill_csa2_flash_attn_opt_kernel,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(ds41::prefill_attn_opt::kPrefillFlashOptSmemBytes));
@@ -1744,6 +1745,14 @@ bool Ds41Tp4Runtime::init(
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
+    {
+        const cudaError_t q8_st = cudaFuncSetAttribute(
+            rt_csa2_indexer_q8_tc_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kIndexerQ8DynSmemBytes));
+        idx_q8_smem_ok_ = (q8_st == cudaSuccess);
+        if (!idx_q8_smem_ok_) (void)cudaGetLastError();
+    }
     (void)cudaFuncSetAttribute(rt_moe_prefill_w1w3_a4_kernel<64>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_moe_prefill_w1w3_a4_kernel<128>,    cudaFuncAttributeMaxDynamicSharedMemorySize, 57344);
     (void)cudaFuncSetAttribute(rt_moe_prefill_w2_c4_ticket_kernel<64>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);
@@ -2493,6 +2502,12 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
     ds41::tp2::Tp2NvmeProxyConfig pcfg{};
     pcfg.rank          = static_cast<uint32_t>(weights_->rank());
     pcfg.lookahead_max = 0u; // Stage A MVP: demand-first only
+    pcfg.enable_role_major_pipeline =
+        (slot_bytes == ds41::tp2::kExpbTp2BlobStrideBytes) &&
+        env_flag_default_on("DS41_TP2_ROLE_MAJOR_PIPELINE");
+    tp2_decode_doorbell_flags_ = pcfg.enable_role_major_pipeline
+        ? ds41::tp2::kTp2DoorbellFlagRoleMajorSplit
+        : ds41::tp2::kTp2DoorbellFlagNone;
     if (!tp2_proxy_.init(pcfg,
                          &tp2_cache_dir_,
                          &tp2_uring_,

@@ -1211,27 +1211,63 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         return false;
     }
     if (ratio > 0 && src_idx >= 0) {
-        if (is_kv_source_layer(layer_id) && layer_id != 20 && !kv_source_already_written) {
-            if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
-                return false;
-            }
-        }
-
-        if (is_index_source_layer(layer_id)) {
-            prof_start();
-            int max_pos_idx = 0;
+        const bool is_idx_layer_cur = is_index_source_layer(layer_id);
+        int max_pos_idx = 0;
+        int max_pos_q   = 0;
+        int max_c_len   = 0;
+        int max_c_len_q = 0;
+        bool short_ctx_skip_q = false;
+        bool short_ctx_skip_m = false;
+        bool omit_idx_wqb_l2pf = true;
+        if (is_idx_layer_cur) {
             for (int m = 0; m < M; ++m) {
                 max_pos_idx = std::max(max_pos_idx, h_positions[m]);
             }
-            const int max_c_len = (max_pos_idx + 1) / ratio;
-            int max_pos_q = max_pos_idx;
+            max_c_len = (max_pos_idx + 1) / ratio;
+            max_pos_q = max_pos_idx;
             if ((!sp_active || sp_cyclic4) && M_q != M) {
                 max_pos_q = 0;
                 for (int m = 0; m < M_q; ++m) {
                     max_pos_q = std::max(max_pos_q, h_pos_q[m]);
                 }
             }
-            const int max_c_len_q = (max_pos_q + 1) / ratio;
+            max_c_len_q = (max_pos_q + 1) / ratio;
+            // Stage B W4 (MiaAI-Lab 0050/0112, Apache-2.0): exact `n_vis <= kIndexTopK` DSA bypass
+            // (`rt_dsv41_iota_vis_kernel`, writing `sel[j] = (j < n_vis) ? j : -1`) and `idx_wq_b` L2PF omission.
+            short_ctx_skip_q = dsa_w4::dsa_short_ctx_skip_eligible(max_c_len_q, kIndexTopK);
+            short_ctx_skip_m = dsa_w4::dsa_short_ctx_skip_eligible(max_c_len, kIndexTopK);
+            omit_idx_wqb_l2pf = dsa_w4::dsa_should_omit_idx_wqb_l2pf(
+                /*is_idx_layer=*/true, env_decode_short_idx_skip(), max_c_len_q, kIndexTopK);
+        }
+
+        // Stage B W4 (MiaAI-Lab 0112): prefetch `idx_wq_b` during KV source write ONLY when
+        // short-context DSA skip is NOT active (`!omit_idx_wqb_l2pf`); omitted completely when skipped!
+        SideStreamEventJoinGuard idx_wqb_l2pf_join_guard(
+            stream_, s_aux_, ev_l2pf_trigger_, ev_aux_idle_, &aux_stream_used_);
+        const bool run_kv_src_write_here =
+            is_kv_source_layer(layer_id) && layer_id != 20 && !kv_source_already_written;
+        if (run_kv_src_write_here && is_idx_layer_cur && !omit_idx_wqb_l2pf &&
+            !force_prefill_kernels && !sp_active && M_q > 0 && M_q <= 16 &&
+            env_l2pf() && s_aux_ != nullptr && ev_l2pf_trigger_ != nullptr &&
+            ev_aux_idle_ != nullptr && lw.idx_wq_b.valid()) {
+            const size_t idx_wqb_bytes = std::min<size_t>(
+                static_cast<size_t>(lw.idx_wq_b.rows) * lw.idx_wq_b.cols, 2ULL * 1024 * 1024);
+            if (idx_wqb_bytes > 0u && idx_wqb_l2pf_join_guard.fork()) {
+                rt_l2_prefetch_paced_kernel<<<1, 32, 0, s_aux_>>>(lw.idx_wq_b.weight, idx_wqb_bytes, 16u);
+            }
+        }
+
+        if (run_kv_src_write_here) {
+            if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
+                return false;
+            }
+        }
+        if (!idx_wqb_l2pf_join_guard.join(err_out, "idx_wq_b l2pf side join")) {
+            return false;
+        }
+
+        if (is_idx_layer_cur) {
+            prof_start();
             const bool use_longctx = env_longctx_opt() && (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr);
             auto make_lctx_ws = [&]() noexcept -> ds41::longctx::LctxDecodeIndexerWorkspace {
                 ds41::longctx::LctxDecodeIndexerWorkspace ws{};
@@ -1251,31 +1287,14 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 use_dec_cqsp64 &&
                 ((c4_dec_cqsp64_local_idx_mask_ & (1ULL << layer_id)) != 0u) &&
                 (layer_id != kCandidateSourceLayer || max_c_len_q <= ds41::longctx::cand::max_keys || c4_dec_cqsp64_local_cand_ok_);
-            // Stage B W4 (MiaAI-Lab 0050/0112, Apache-2.0): exact `n_vis <= kIndexTopK` DSA bypass
-            // (`rt_dsv41_iota_vis_kernel`, writing `sel[j] = (j < n_vis) ? j : -1`) and `idx_wq_b` L2PF omission.
-            const bool short_ctx_skip_q = dsa_w4::dsa_short_ctx_skip_eligible(max_c_len_q, kIndexTopK);
-            const bool short_ctx_skip_m = dsa_w4::dsa_short_ctx_skip_eligible(max_c_len, kIndexTopK);
-            const bool omit_idx_wqb_l2pf = dsa_w4::dsa_should_omit_idx_wqb_l2pf(
-                /*is_idx_layer=*/true, env_decode_short_idx_skip(), max_c_len_q, kIndexTopK);
-            (void)omit_idx_wqb_l2pf;
             auto try_launch_idx_q8 = [&](const int32_t* q_slots, const int32_t* q_pos,
                                          int32_t* q_topk, int32_t* q_topk_n,
                                          int32_t* q_cblk, int32_t* q_ccnt, int rows) -> bool {
-                if (!dsa_w4::should_use_indexer_q8(rows, /*all_same_slot=*/true, /*is_full_scan=*/true,
+                if (!idx_q8_smem_ok_ ||
+                    !dsa_w4::should_use_indexer_q8(rows, /*all_same_slot=*/true, /*is_full_scan=*/true,
                                                    dsa_w4::env_indexer_q8_enabled())) {
                     return false;
                 }
-                static bool q8_smem_configured = false;
-                static bool q8_smem_ok = false;
-                if (!q8_smem_configured) {
-                    q8_smem_ok = (cudaFuncSetAttribute(
-                                      rt_csa2_indexer_q8_tc_kernel,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      static_cast<int>(kIndexerQ8DynSmemBytes)) == cudaSuccess);
-                    if (!q8_smem_ok) (void)cudaGetLastError();
-                    q8_smem_configured = true;
-                }
-                if (!q8_smem_ok) return false;
                 rt_csa2_indexer_q8_tc_kernel<<<(rows + 7) / 8, 256, kIndexerQ8DynSmemBytes, stream_>>>(
                     d_iq_, d_iw_, q_slots, q_pos,
                     kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),

@@ -266,6 +266,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         //   Phase B: GPU computes cold experts directly from Mode B HOST_NUMA VMM pointers (zero staging copy).
         //   Phase C: ONE canonical ascending-slot FP32 combine (+ shared expert), zeroing output on fault.
         //   Cleanup: Clear transient cold_staging_ptrs & advance promo_done_seq.
+        const uint32_t doorbell_flags = tp2_decode_doorbell_flags_;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_split_hot_cold_csr(
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_slot_, d_num_active,
                 d_hot_ptrs, d_cold_ptrs_mut,
@@ -276,7 +277,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 M, static_cast<uint32_t>(layer_id),
                 ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u, tp2_step_id_,
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
-                ds41::tp2::kTp2DoorbellFlagNone),
+                doorbell_flags),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
@@ -288,19 +289,31 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }
-        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
-                tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                d_tp2_num_cold_, tp2_gpu_fault_dev_, stream_, 200000000u, comm_.ring_fault_dev),
-                "tp2 wait_cold", err_out)) {
-            return false;
-        }
-        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_b_cold(
-                d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
-                d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
-                d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                d_tp2_work_ctrs_, M, H, sm_count_, stream_),
-                "tp2 decode_phase_b_cold", err_out)) {
-            return false;
+        if ((doorbell_flags & ds41::tp2::kTp2DoorbellFlagRoleMajorSplit) != 0u) {
+            if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_b_cold_pipelined(
+                    d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                    d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
+                    d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                    d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
+                    tp2_gpu_fault_dev_, M, H, sm_count_, stream_, 200000000u, comm_.ring_fault_dev),
+                    "tp2 decode_phase_b_cold_pipelined", err_out)) {
+                return false;
+            }
+        } else {
+            if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
+                    tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
+                    d_tp2_num_cold_, tp2_gpu_fault_dev_, stream_, 200000000u, comm_.ring_fault_dev),
+                    "tp2 wait_cold", err_out)) {
+                return false;
+            }
+            if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_b_cold(
+                    d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                    d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
+                    d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                    d_tp2_work_ctrs_, M, H, sm_count_, stream_),
+                    "tp2 decode_phase_b_cold", err_out)) {
+                return false;
+            }
         }
         if (!finish_shared()) return false;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(

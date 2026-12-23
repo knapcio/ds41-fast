@@ -944,6 +944,13 @@ public:
         EngramRowCache4Way& cache
     ) {
         std::lock_guard<std::mutex> lk(mu_);
+        // Release any lingering advisory pins from a prior uncancelled step before re-arming.
+        if (cache.is_initialized()) {
+            for (const auto& pk : pinned_keys_) {
+                (void)cache.unpin(pk);
+            }
+        }
+        pinned_keys_.clear();
         step_id_ = step_id;
         pending_pages_.clear();
         cursor_ = 0u;
@@ -973,6 +980,7 @@ public:
             }
             dedup_map_.insert_or_assign(r.key, 1u);
             if (cache.pin_if_present(r.key)) {
+                pinned_keys_.push_back(r.key);
                 ++stats_.rows_prepinned;
                 continue;
             }
@@ -1048,6 +1056,7 @@ public:
 
             for (const auto& r : pp.rows) {
                 if (cache.insert_advisory(r.key, page_buf + r.in_page, cache.row_bytes())) {
+                    pinned_keys_.push_back(r.key);
                     ++stats_.rows_dripped;
                 }
             }
@@ -1058,8 +1067,22 @@ public:
         return dripped;
     }
 
+    void cancel_step(EngramRowCache4Way& cache) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cache.is_initialized()) {
+            for (const auto& pk : pinned_keys_) {
+                (void)cache.unpin(pk);
+            }
+        }
+        pinned_keys_.clear();
+        pending_pages_.clear();
+        cursor_ = 0u;
+        dedup_map_.clear();
+    }
+
     void cancel_step() noexcept {
         std::lock_guard<std::mutex> lk(mu_);
+        pinned_keys_.clear();
         pending_pages_.clear();
         cursor_ = 0u;
         dedup_map_.clear();
@@ -1101,6 +1124,7 @@ private:
     mutable std::mutex                      mu_;
     uint64_t                                step_id_ = 0ULL;
     std::vector<PendingPage>                pending_pages_;
+    std::vector<RowCacheKey>                pinned_keys_;
     size_t                                  cursor_  = 0u;
     BackwardShiftMap<RowCacheKey, uint8_t, KeyHash> dedup_map_;
     L14LookaheadStats                       stats_{};

@@ -29,7 +29,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DS41EXPB_MAGIC = b"DS41EXPB"
-DS41EXPB_EXPECTED_DATA_OFFSET = 2 * 1024 * 1024  # 2 MiB aligned Role-Major slab start
+DS41EXPB_HEADER_MIN_BYTES = 128
+DS41EXPB_MIN_DATA_OFFSET = 131072  # align_up(256 + N*64, 131072); 1 MiB for 40x384
 
 ROCE_ERROR_COUNTERS: Tuple[str, ...] = (
     "port_rcv_errors",
@@ -230,20 +231,26 @@ def check_roce_counters(sys_ib_dir: Path) -> Dict[str, Any]:
 def validate_ds41expb_header(path: Path) -> Tuple[bool, str]:
     try:
         with path.open("rb") as fh:
-            hdr = fh.read(32)
+            hdr = fh.read(DS41EXPB_HEADER_MIN_BYTES)
     except OSError as exc:
         return False, f"read error: {exc}"
-    if len(hdr) < 24:
-        return False, f"truncated header ({len(hdr)} B < 24 B)"
+    if len(hdr) < DS41EXPB_HEADER_MIN_BYTES:
+        return False, f"truncated header ({len(hdr)} B < {DS41EXPB_HEADER_MIN_BYTES} B)"
     magic = hdr[:8]
     if magic != DS41EXPB_MAGIC:
         return False, f"bad magic {magic!r} (expected {DS41EXPB_MAGIC!r})"
-    version, flags, data_offset = struct.unpack("<IIQ", hdr[8:24])
+    version, rank, world_size, flags = struct.unpack("<IIII", hdr[8:24])
     if version < 1:
         return False, f"invalid version {version}"
-    if data_offset < DS41EXPB_EXPECTED_DATA_OFFSET or (data_offset % 4096) != 0:
-        return False, f"unexpected data_offset={data_offset} (expected >= 2 MiB, 4 KiB aligned)"
-    return True, f"DS41EXPB v{version} flags=0x{flags:x} data_offset={data_offset}"
+    if world_size == 0 or rank >= world_size:
+        return False, f"invalid rank/world_size ({rank}/{world_size})"
+    (data_offset,) = struct.unpack("<Q", hdr[112:120])
+    if data_offset < DS41EXPB_MIN_DATA_OFFSET or (data_offset % 4096) != 0:
+        return False, f"unexpected data_offset={data_offset} (expected >= {DS41EXPB_MIN_DATA_OFFSET}, 4 KiB aligned)"
+    return True, (
+        f"DS41EXPB v{version} rank={rank}/{world_size} "
+        f"flags=0x{flags:x} data_offset={data_offset}"
+    )
 
 
 def check_pack_presence(

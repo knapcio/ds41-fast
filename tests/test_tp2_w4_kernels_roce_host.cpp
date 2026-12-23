@@ -439,6 +439,31 @@ static void test_roce_td_verbs_and_nap() {
         REQUIRE(!td.post_rdma_write_with_flag(req, &abort_flag));
         REQUIRE(ms.post_attempts == 2);
         REQUIRE(td.stats().post_failures == 2u);
+
+        // P1-9 regression: ENOMEM retry drains send CQ via callback before sleeping,
+        // and aborts fail-closed when CQ poll returns < 0!
+        struct CqDrainCtx {
+            MockVerbsState* st = nullptr;
+            int polls = 0;
+            int return_val = 1;
+        } drain_ctx{&ms, 0, 1};
+        auto poll_fn = [](void* p) noexcept -> int {
+            auto* c = static_cast<CqDrainCtx*>(p);
+            ++c->polls;
+            if (c->return_val > 0 && c->st->enomem_burst_remaining > 0) {
+                --c->st->enomem_burst_remaining;
+            }
+            return c->return_val;
+        };
+        ms.trigger_abort_on_attempt = nullptr;
+        ms.enomem_burst_remaining = 3;
+        REQUIRE(td.post_rdma_write_with_flag(req, nullptr, poll_fn, &drain_ctx));
+        REQUIRE(drain_ctx.polls >= 1);
+        REQUIRE(td.stats().cq_drains_on_enomem >= 1u);
+
+        drain_ctx.return_val = -1;
+        ms.enomem_burst_remaining = 3;
+        REQUIRE(!td.post_rdma_write_with_flag(req, nullptr, poll_fn, &drain_ctx));
         td.destroy_all();
     }
 
@@ -669,6 +694,65 @@ static void test_graph_resilience_and_side_stream_join() {
         REQUIRE(log[1] == "wait(s=2,ev=10)");
         REQUIRE(log[2] == "rec(ev=20,s=2)");
         REQUIRE(log[3] == "wait(s=1,ev=20)");
+    }
+
+    // 4e. Stage-B P0-1..P0-4, P1-5, P1-8, P1-9 source contract checks
+    {
+        auto read_src = [](const char* path) -> std::string {
+            FILE* f = std::fopen(path, "rb");
+            if (!f) return {};
+            std::fseek(f, 0, SEEK_END);
+            const long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            std::string s(sz > 0 ? static_cast<size_t>(sz) : 0u, '\0');
+            if (sz > 0) (void)std::fread(s.data(), 1u, static_cast<size_t>(sz), f);
+            std::fclose(f);
+            return s;
+        };
+        // P0-1: no enum `#if defined(IBV_...)` guards in ds41_roce_td_verbs.hpp
+        const std::string roce_h = read_src("include/ds41_roce_td_verbs.hpp");
+        const std::string rdma_c = read_src("src/rdma_direct4.cpp");
+        REQUIRE(roce_h.find("defined(IBV_ACCESS_LOCAL_WRITE)") == std::string::npos);
+        REQUIRE(roce_h.find("defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS)") == std::string::npos);
+        REQUIRE(roce_h.find("defined(IBV_QP_EX_WITH_RDMA_WRITE") == std::string::npos);
+        REQUIRE(roce_h.find("defined(INFINIBAND_VERBS_H) || defined(DS41_ROCE_WITH_IBVERBS)") != std::string::npos);
+        REQUIRE(rdma_c.find("#define DS41_ROCE_WITH_IBVERBS 1") != std::string::npos);
+
+        // P0-2: static linkage on header __global__ discard kernel
+        const std::string ptx_h = read_src("include/ds41_ptx_l2_hints.cuh");
+        REQUIRE(ptx_h.find("static __global__ void rt_ptx_discard_l2_range_kernel(") != std::string::npos);
+
+        // P0-3: init-time cudaFuncSetAttribute for HB=4 and Q8 indexer (no lazy static bool!)
+        const std::string s22 = read_src("src/runtime/22_init_lifecycle.cuh");
+        const std::string s25 = read_src("src/runtime/25_attention.cuh");
+        REQUIRE(s22.find("rt_csa2_swa_flash_attn_cqsp_v2_kernel<4>") != std::string::npos);
+        REQUIRE(s22.find("rt_csa2_indexer_q8_tc_kernel") != std::string::npos);
+        REQUIRE(s25.find("static bool q8_smem_configured") == std::string::npos);
+        REQUIRE(s25.find("idx_q8_smem_ok_") != std::string::npos);
+
+        // P0-4: CTA warp-sync barrier fix in rt_csa2_indexer_q8_tc_kernel
+        const std::string s10 = read_src("src/runtime/10_csa2_indexer.cuh");
+        const size_t q8_pos = s10.find("rt_csa2_indexer_q8_tc_kernel");
+        REQUIRE(q8_pos != std::string::npos);
+        REQUIRE(s10.find("__syncthreads_or(want_flush)", q8_pos) != std::string::npos);
+
+        // P1-5: canonical Ds41ExpbHeader offsets in scripts/fleet-doctor.py
+        const std::string fdoc = read_src("scripts/fleet-doctor.py");
+        REQUIRE(fdoc.find("struct.unpack(\"<IIII\", hdr[8:24])") != std::string::npos);
+        REQUIRE(fdoc.find("struct.unpack(\"<Q\", hdr[112:120])") != std::string::npos);
+
+        // P1-8: advance_capture_step + keyed record_capture_failure(skey)
+        const std::string s29 = read_src("src/runtime/29_decode_forward.cuh");
+        const std::string s32 = read_src("src/runtime/32_dspark_draft.cuh");
+        REQUIRE(s29.find("decode_graphs_.advance_capture_step();") != std::string::npos);
+        REQUIRE(s29.find("decode_graphs_.record_capture_failure();") == std::string::npos);
+        REQUIRE(s29.find("decode_graphs_.record_capture_failure(skey);") != std::string::npos);
+        REQUIRE(s32.find("dspark_full_graphs_.advance_capture_step();") != std::string::npos);
+        REQUIRE(s32.find("dspark_body_graphs_.advance_capture_step();") != std::string::npos);
+
+        // P1-9: omit_idx_wqb_l2pf actually gates idx_wq_b L2 prefetch
+        REQUIRE(s25.find("(void)omit_idx_wqb_l2pf;") == std::string::npos);
+        REQUIRE(s25.find("!omit_idx_wqb_l2pf") != std::string::npos);
     }
 
     std::printf("[PASS] Suite 4: DecodeGraphCache/Dspark backoff (64, 128, 256, recovery, 8-fail cap) & SideStreamEventJoinGuard\n");

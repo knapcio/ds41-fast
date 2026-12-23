@@ -620,8 +620,22 @@ void test_dual_regime_packed_prefill_and_wiring() {
         scfg.min_cached_prefix_tokens = 64;
         scfg.max_suffix_tokens = 8;
 
-        const auto ok = pp::plan_decode_suffix_replay({8192, 4, true, false, false, false, false}, scfg);
-        CHECK(ok.eligible && ok.use_decode_graph && ok.suffix_tokens == 4 && ok.prompt_total_len_override == 0u);
+        const auto ok = pp::plan_decode_suffix_replay({8192, 4, true, false, false, false, false, false}, scfg);
+        CHECK(ok.eligible && ok.use_decode_graph && ok.suffix_tokens == 4 &&
+              ok.prompt_total_len_override == 0u && !ok.lm_head_last_row_only);
+
+        // P1-2 regression: BINV=1 (`batch_invariant_exact = true`) MUST disable DecodeSuffixReplay!
+        const auto binv_blocked = pp::plan_decode_suffix_replay({8192, 4, true, false, false, false, false, true}, scfg);
+        CHECK(!binv_blocked.eligible);
+
+        // P0-5 regression: effective_batch_cap MUST clamp to default_batch_cap when BINV=1 or DSpark active!
+        pp::PackedShortPrefillConfig pcfg{};
+        pcfg.enabled = true;
+        pcfg.max_total_tokens = 4096;
+        pp::PackedShortPrefillPlanner pplanner(pcfg);
+        CHECK(pplanner.effective_batch_cap(2048, 8192, /*clamp_to_default_cap=*/false) == 4096);
+        CHECK(pplanner.effective_batch_cap(2048, 8192, /*clamp_to_default_cap=*/true) == 2048);
+        CHECK(pplanner.effective_batch_cap(1024, 8192, /*clamp_to_default_cap=*/true) == 1024);
 
         const auto cold = pp::plan_decode_suffix_replay({0, 4, true, false, false, false, false}, scfg);
         CHECK(!cold.eligible);
@@ -668,6 +682,11 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(e12.find("plan_dual_regime_prefill(") != std::string::npos);
         CHECK(e12.find("PackedShortPrefillPlanner") != std::string::npos);
         CHECK(e12.find("plan_decode_suffix_replay(") != std::string::npos);
+        // P0-5 & P1-2 source contract checks
+        CHECK(e12.find("engine->batch_invariant_exact && !tp2_packed_short_active") == std::string::npos);
+        CHECK(e12.find("&pf_solo, engine->batch_invariant_exact)") != std::string::npos);
+        CHECK(e12.find("suffix_replay_plan.eligible ? 0u : 2u") != std::string::npos);
+        CHECK(e12.find("is_final_prefill_chunk && !suffix_replay_plan.eligible") != std::string::npos);
         CHECK(e14.find("ds41_socket_set_tcp_nodelay") != std::string::npos);
         CHECK(e14.find("TCP_NODELAY") != std::string::npos);
         CHECK(e14.find("set_knapsack_enabled(") != std::string::npos);

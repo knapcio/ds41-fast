@@ -52,7 +52,7 @@ inline bool ensure_vision_offload_ready_locked(ds41_engine_t* engine, std::strin
 
 inline bool maybe_service_vision_offload_idle_locked(ds41_engine_t* engine) noexcept {
     if (!engine) return false;
-    if (engine->vision_jobs.has_work()) return false;
+    if (engine->vision_jobs.waits()) return false;
     if (const auto* hooks = ::ds41::vision_offload::get_engine_hooks();
         hooks && hooks->service_idle_for_owner) {
         return hooks->service_idle_for_owner(engine);
@@ -66,9 +66,17 @@ inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
     namespace vj = ds41::vision_job;
     vj::Outcome out = vj::Outcome::Lost;
     std::string err;
-    if (engine->vision_jobs.has_work()) {
+    if (engine->vision_jobs.waits()) {
         if (!ensure_vision_offload_ready_locked(engine, &err)) {
             std::fprintf(stderr, "[ds41_engine] vision offload reload failed: %s\n", err.c_str());
+            engine->vision_encoder.drop_units();
+            (void)engine->vision_jobs.fail_open(DS41_ERR_INTERNAL);
+            engine->vision_jobs.take_results([&](const vj::Job& j) {
+                const double wall_ms = std::chrono::duration<double, std::milli>(vj::Clock::now() - j.created).count();
+                std::fprintf(stderr,
+                             "[ds41_engine] vision job=%llu grid=%ux%u FAILED (offload reload): wall %.1f ms: %s\n",
+                             static_cast<unsigned long long>(j.id), j.n_vit_h, j.n_vit_w, wall_ms, err.c_str());
+            });
             return true;
         }
     }

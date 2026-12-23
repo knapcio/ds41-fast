@@ -1612,6 +1612,26 @@ public:
         if (!initialized_ || has_pending_ || reclaim_slots > loaned_slots_) return false;
         const uint32_t old_total = total_slots();
         const uint32_t new_total = old_total - reclaim_slots;
+        // Pre-validate atomically that evicting tail loaned slots `[new_total, old_total)`
+        // never evicts a pinned slot and never pushes any donor layer below `min_layer_guarantee`.
+        std::array<uint32_t, kNumLayers> tail_evicts{};
+        for (uint32_t s = new_total; s < old_total; ++s) {
+            const SlotMeta& m = slots_[s];
+            if (m.pinned != 0u) return false;
+            if (m.owner_layer >= 0 && m.owner_eid != kInvalidExpert) {
+                const uint32_t ol = static_cast<uint32_t>(m.owner_layer);
+                if (ol < kNumLayers && slot_of_[ol][m.owner_eid] == static_cast<int32_t>(s)) {
+                    ++tail_evicts[ol];
+                }
+            }
+        }
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            if (tail_evicts[l] > 0u &&
+                (layer_resident_count_[l] < cfg_.min_layer_guarantee ||
+                 layer_resident_count_[l] - tail_evicts[l] < cfg_.min_layer_guarantee)) {
+                return false;
+            }
+        }
         for (uint32_t s = old_total; s > new_total; --s) {
             const uint32_t gs = s - 1u;
             SlotMeta& m       = slots_[gs];

@@ -23,6 +23,7 @@
 #include "ds41_packed_bf16.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_memory_budget.hpp"
+#include "ds41_vision_job.hpp"
 #include "ds41_vision_nvme_offload.hpp"
 #include "ds41_vmm_loader.hpp"
 
@@ -663,6 +664,88 @@ void test_vision_nvme_offload() {
         W1_CHECK(std::memcmp(vp.data, t_align.data(), t_align.size()) == 0);
         W1_CHECK(pmgr.unload_now());
         W1_CHECK(pmgr.resident_bytes() == 0ULL);
+        W1_CHECK(loader.loaded_path() == pack_file.path);
+
+        // P1-3 regression: Engine hooks attach/load/detach pack-slices manager cleanly
+        const auto* vhooks = ds41::vision_offload::get_engine_hooks();
+        W1_CHECK(vhooks != nullptr && vhooks->attach_pack_slices_for_owner != nullptr);
+        int dummy_owner = 0;
+        std::string hook_err;
+        W1_CHECK(vhooks->attach_pack_slices_for_owner(
+            &dummy_owner, pack_file.path.c_str(), ckpt_sha, 60u, &hook_err));
+        W1_CHECK(vhooks->ensure_loaded_for_owner(&dummy_owner, &hook_err));
+        vhooks->detach_owner(&dummy_owner);
+
+        // P1-3 regression: JobTable::fail_open prevents reload-failure livelock
+        {
+            ds41::vision_job::JobTable jt;
+            ds41::vision_job::Request req{};
+            req.n_vit_h = 4u;
+            req.n_vit_w = 4u;
+            ds41::vision_job::MemoryView mem{true, 65536u, 3072u};
+            uint64_t jid = 0u;
+            W1_CHECK(jt.begin(req, mem, ds41::vision_job::Clock::now(),
+                              [](uint16_t* dst, size_t n) { std::memset(dst, 0, n * sizeof(uint16_t)); },
+                              jid) == DS41_OK);
+            W1_CHECK(jt.waits());
+            W1_CHECK(jt.fail_open(DS41_ERR_INTERNAL) == 1u);
+            W1_CHECK(!jt.waits());
+            const auto* j = jt.find(jid);
+            W1_CHECK(j != nullptr && j->state == ds41::vision_job::State::Failed && j->error == DS41_ERR_INTERNAL);
+        }
+    }
+
+    // 3D. P1-4 regression: unaligned EOF pack slice (total_file_bytes not 4 KiB-aligned)
+    //     where align_up(lead + nbytes, 4096) extends past EOF must succeed bit-exact!
+    {
+        TempFileGuard eof_pack{make_temp_path("pack_vis_eof")};
+        using namespace ds41::pack;
+
+        std::vector<uint8_t> odd_vis(5000u); // 5000 B (not a multiple of 4096)
+        for (size_t i = 0u; i < odd_vis.size(); ++i) odd_vis[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+
+        const uint64_t data_off = kPackAlign; // 64 KiB
+        const uint64_t t_off    = data_off + 128u; // non-4K aligned offset -> lead = 128
+        const uint64_t total_sz = t_off + odd_vis.size(); // ends mid-4K page!
+
+        PackHeader ph{};
+        std::memcpy(ph.magic, kPackMagic, 8u);
+        ph.version          = kPackVersion;
+        ph.rank             = 0u;
+        ph.world_size       = 2u;
+        ph.num_tensors      = 1u;
+        ph.table_offset     = sizeof(PackHeader);
+        ph.data_offset      = data_off;
+        ph.total_file_bytes = total_sz;
+        std::memcpy(ph.checkpoint_sha256, ckpt_sha, 32u);
+
+        TensorEntry te{};
+        std::strncpy(te.name, "vision.eof_tail.weight", sizeof(te.name) - 1u);
+        te.dtype          = DTYPE_BF16;
+        te.section        = SEC_VISION_VIT;
+        te.ndim           = 1u;
+        te.shape[0]       = odd_vis.size() / 2u;
+        te.data_offset    = t_off;
+        te.data_nbytes    = odd_vis.size();
+        te.logical_nbytes = odd_vis.size();
+        compute_sha256(odd_vis.data(), odd_vis.size(), te.sha256);
+
+        std::vector<uint8_t> img(static_cast<size_t>(total_sz), 0u);
+        std::memcpy(img.data(), &ph, sizeof(ph));
+        std::memcpy(img.data() + ph.table_offset, &te, sizeof(te));
+        std::memcpy(img.data() + t_off, odd_vis.data(), odd_vis.size());
+
+        int fd = ::open(eof_pack.path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        W1_CHECK(fd >= 0);
+        W1_CHECK(::write(fd, img.data(), img.size()) == static_cast<ssize_t>(img.size()));
+        ::close(fd);
+
+        VisionNvmeOffloadManager eof_mgr;
+        W1_CHECK(eof_mgr.init_from_pack_slices(eof_pack.path, ckpt_sha, 60u, false, &err));
+        W1_CHECK(eof_mgr.ensure_loaded(VisionNvmeOffloadManager::Clock::now(), &err));
+        const auto v = eof_mgr.find_tensor("vision.eof_tail.weight");
+        W1_CHECK(v.valid() && v.nbytes == odd_vis.size());
+        W1_CHECK(std::memcmp(v.data, odd_vis.data(), odd_vis.size()) == 0);
     }
 
     std::printf("[PASS] Suite 3: Vision NVMe Offload (DS41VIS1 + pack slices, 0B text, 60s idle unload, SHA-256 fail-closed)\n");
@@ -885,6 +968,53 @@ void test_global_pool_and_stage_b_budget() {
         W1_CHECK(p0.total_slots() == 11855u);
         W1_CHECK(p0.loaned_slots() == 0u);
         W1_CHECK(p0.verify_invariants());
+
+        // P1-9 regression: reclaim_global_loan MUST refuse to push any donor layer below min_layer_guarantee!
+        {
+            GlobalExpertSlotPool floor_pool;
+            GlobalExpertSlotPoolConfig fcfg{};
+            fcfg.total_slots             = kNumLayers * 192u; // exact floor: every layer starts at 192
+            fcfg.min_layer_guarantee     = 192u;
+            fcfg.static_pinned_per_layer = 0u;
+            fcfg.lru_window_frac         = 0.5;
+            W1_CHECK(floor_pool.init(fcfg));
+            W1_CHECK(floor_pool.expand_global_loan(4u));
+
+            // Admit 1 cold expert into layer 0 -> occupies loaned slot (layer 0 now at 193 > 192).
+            const uint16_t c0 = 300u;
+            GlobalLayerReservation r0{};
+            W1_CHECK(floor_pool.allocate_dynamic_slots_lba_batch(0u, &c0, 1u, r0, true));
+            W1_CHECK(floor_pool.commit_reservation(r0));
+            W1_CHECK(floor_pool.layer_resident_count(0u) == 193u);
+
+            // Reclaiming all 4 loaned slots leaves layer 0 at 192 (>= floor) -> ALLOWED!
+            std::vector<GlobalEvictedLoanSlot> fev;
+            W1_CHECK(floor_pool.reclaim_global_loan(4u, fev));
+            W1_CHECK(floor_pool.layer_resident_count(0u) == 192u);
+            W1_CHECK(floor_pool.verify_invariants());
+
+            // Now expand by 1, let layer 0 take that 1 loaned slot (layer 0 -> 193), then let layer 1
+            // steal 1 base slot from layer 0 (layer 0 -> 192, still owning the tail loaned slot!):
+            W1_CHECK(floor_pool.expand_global_loan(1u));
+            const uint16_t c1 = 301u;
+            GlobalLayerReservation r1{};
+            W1_CHECK(floor_pool.allocate_dynamic_slots_lba_batch(0u, &c1, 1u, r1, true));
+            W1_CHECK(floor_pool.commit_reservation(r1));
+            W1_CHECK(floor_pool.layer_resident_count(0u) == 193u);
+
+            const uint16_t c2 = 302u;
+            GlobalLayerReservation r2{};
+            W1_CHECK(floor_pool.allocate_dynamic_slots_lba_batch(1u, &c2, 1u, r2, true));
+            W1_CHECK(floor_pool.commit_reservation(r2));
+            W1_CHECK(floor_pool.layer_resident_count(0u) == 192u);
+            const uint64_t dig = floor_pool.state_digest_u64();
+            // Layer 0 is at exact floor 192 while owning tail loaned slot -> reclaim MUST fail closed!
+            W1_CHECK(!floor_pool.reclaim_global_loan(1u, fev));
+            W1_CHECK(floor_pool.layer_resident_count(0u) == 192u);
+            W1_CHECK(floor_pool.loaned_slots() == 1u);
+            W1_CHECK(floor_pool.state_digest_u64() == dig);
+            W1_CHECK(floor_pool.verify_invariants());
+        }
 
         // Verify Tp2ExpertCacheDir integration with use_global_slot_pool = true
         Tp2ExpertCacheConfig dcfg{};

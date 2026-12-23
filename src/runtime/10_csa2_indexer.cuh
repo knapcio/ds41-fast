@@ -616,6 +616,7 @@ __global__ __launch_bounds__(256, 1) void rt_csa2_indexer_q8_tc_kernel(
         const int nxt = cur ^ 1;
         if (base + 32 < max_c_len) issue_k32(base + 32, nxt);
 
+        bool want_flush = false;
         if (my_active && base < my_c_len) {
             const uint4* smK_c = smK + cur * (32 * 16);
             const int q_off = my_q * kIndexTopK;
@@ -694,7 +695,9 @@ __global__ __launch_bounds__(256, 1) void rt_csa2_indexer_q8_tc_kernel(
                 int base_w = 0;
                 if (lane == 0 && cnt_w > 0) {
                     base_w = sm_n_cand[my_q];
-                    sm_n_cand[my_q] = base_w + cnt_w;
+                    const int next_n = base_w + cnt_w;
+                    sm_n_cand[my_q] = next_n;
+                    want_flush = want_flush || (next_n >= kIndexTopK - 32);
                 }
                 base_w = __shfl_sync(0xFFFFFFFFu, base_w, 0);
                 if (pe0) { int pc = base_w + __popc(me0 & lmask);                      if (pc < kIndexTopK) { sm_cnd_v[q_off + pc] = se0; sm_cnd_i[q_off + pc] = ke0; } }
@@ -705,23 +708,24 @@ __global__ __launch_bounds__(256, 1) void rt_csa2_indexer_q8_tc_kernel(
         }
 
         if (base + 32 < max_c_len) dev_cp_async_wait0();
-        __syncthreads();
-
-        #pragma unroll
-        for (int q = 0; q < 8; ++q) {
-            if (sm_n_cand[q] >= kIndexTopK - 32) {
-                const int q_off = q * kIndexTopK;
-                const int nc = sm_n_cand[q];
-                for (int i = nc + tid; i < kIndexTopK; i += 256) {
-                    sm_cnd_v[q_off + i] = -CUDART_INF_F;
-                    sm_cnd_i[q_off + i] = -1;
+        if (__syncthreads_or(want_flush) != 0) {
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                if (sm_n_cand[q] >= kIndexTopK - 32) {
+                    const int q_off = q * kIndexTopK;
+                    const int nc = sm_n_cand[q];
+                    for (int i = nc + tid; i < kIndexTopK; i += 256) {
+                        sm_cnd_v[q_off + i] = -CUDART_INF_F;
+                        sm_cnd_i[q_off + i] = -1;
+                    }
+                    __syncthreads();
+                    dev_bitonic_merge_top512(sm_top_v + q_off, sm_top_i + q_off,
+                                             sm_cnd_v + q_off, sm_cnd_i + q_off, tid);
+                    if (tid == 0) sm_n_cand[q] = 0;
+                    __syncthreads();
                 }
-                __syncthreads();
-                dev_bitonic_merge_top512(sm_top_v + q_off, sm_top_i + q_off,
-                                         sm_cnd_v + q_off, sm_cnd_i + q_off, tid);
-                if (tid == 0) sm_n_cand[q] = 0;
-                __syncthreads();
             }
+            __syncthreads(); // every warp finishes reading sm_n_cand[0..7] before next iter appends
         }
         cur = nxt;
     }

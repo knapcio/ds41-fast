@@ -302,6 +302,9 @@ struct VisionOffloadEngineHooks {
     bool (*ensure_loaded_for_owner)(const void* owner, std::string* err_out) noexcept = nullptr;
     bool (*service_idle_for_owner)(const void* owner) noexcept                        = nullptr;
     void (*detach_owner)(const void* owner) noexcept                                  = nullptr;
+    bool (*attach_pack_slices_for_owner)(
+        const void* owner, const char* pack_path, const uint8_t* expected_checkpoint_sha256,
+        uint32_t idle_unload_sec, std::string* err_out) noexcept                      = nullptr;
 };
 
 inline std::atomic<const VisionOffloadEngineHooks*>& engine_hooks_slot() noexcept {

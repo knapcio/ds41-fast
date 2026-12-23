@@ -449,7 +449,12 @@ public:
                     slots_[static_cast<size_t>(existing)].tick = ++lru_tick_;
                     continue;
                 }
-                chosen_slot = alloc_lru_slot_locked();
+                const int32_t alloc_slot = alloc_lru_slot_locked();
+                if (alloc_slot < 0) {
+                    // All probation slots are currently Loading; stop without overwriting any active DMA slot.
+                    break;
+                }
+                chosen_slot = static_cast<uint32_t>(alloc_slot);
                 slots_[chosen_slot].state = SlotState::Loading;
                 slots_[chosen_slot].layer = cand.target_layer;
                 slots_[chosen_slot].eid   = cand.expert_id;
@@ -490,9 +495,14 @@ public:
         return landed;
     }
 
-    // Lookup a landed probation slot (returns pointer into isolated probation ring without
-    // touching `Tp2ExpertCacheDir`!). If `consume == true`, copies into `dst_out` (if non-null)
-    // and marks slot Empty to prevent reuse races.
+    // Lookup a landed probation slot (isolated from `Tp2ExpertCacheDir`!).
+    // Thread-safety / pointer lifetime contract:
+    //   - When `execute_plan_p2` may run concurrently on another thread, callers MUST pass a
+    //     non-null `dst_copy_out` (which copies the full slot under `mu_`, preferring
+    //     `consume = true`) and read from `dst_copy_out` rather than dereferencing the returned
+    //     probation-ring pointer after `mu_` is unlocked.
+    //   - Dereferencing the returned pointer directly is ONLY valid when no concurrent
+    //     `execute_plan_p2` / `clear()` call can evict or overwrite probation slots.
     const uint8_t* lookup_ready(
         uint32_t layer,
         uint16_t eid,
@@ -516,7 +526,9 @@ public:
             slots_[static_cast<size_t>(s)].tick = ++lru_tick_;
         }
         ++stats_.probation_hits;
-        return ptr;
+        return (consume && dst_copy_out != nullptr)
+            ? static_cast<const uint8_t*>(dst_copy_out)
+            : ptr;
     }
 
     ProbationRingStats stats() const noexcept {
@@ -544,15 +556,15 @@ private:
         return -1;
     }
 
-    uint32_t alloc_lru_slot_locked() const noexcept {
-        uint32_t best = 0u;
+    int32_t alloc_lru_slot_locked() const noexcept {
+        int32_t best = -1;
         uint64_t best_key = std::numeric_limits<uint64_t>::max();
         for (uint32_t s = 0u; s < slots_.size(); ++s) {
             if (slots_[s].state == SlotState::Loading) continue;
             const uint64_t key = (slots_[s].state == SlotState::Ready) ? slots_[s].tick : 0ULL;
-            if (key < best_key) {
+            if (best < 0 || key < best_key) {
                 best_key = key;
-                best     = s;
+                best     = static_cast<int32_t>(s);
             }
         }
         return best;

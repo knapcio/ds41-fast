@@ -100,6 +100,7 @@ public:
     size_t num_tensors() const { return entries_.size(); }
 
     uint32_t skip_section_mask() const { return skip_section_mask_; }
+    const std::string& loaded_path() const noexcept { return loaded_path_; }
     bool is_tensor_skipped(const TensorEntry* e) const;
     uint64_t skipped_payload_bytes() const { return skipped_payload_bytes_; }
     uint64_t skipped_verified_tensors() const { return skipped_verified_tensors_; }
@@ -141,6 +142,7 @@ private:
     uint32_t skip_section_mask_ = 0u;
     uint64_t skipped_payload_bytes_ = 0u;
     uint64_t skipped_verified_tensors_ = 0u;
+    std::string loaded_path_;
 };
 
 } // namespace ds41::pack

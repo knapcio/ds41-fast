@@ -298,12 +298,18 @@ inline void nvme_kv_sync_tp2_decode_pause_locked(
 }
 
 // RAII scope guard toggling TP=2 decode-active + atomic `expert_demand_active` state on BOTH
-// the runtime (NVMe arbiter / proxy) and the background NVMe KV L2 writer across a decode step.
+// the runtime (NVMe arbiter / proxy) and the background NVMe KV L2 writer across a decode step,
+// and waking the active-inference-only Engram APST keepalive during active inference steps.
 struct Tp2DecodeActiveScopeGuard {
     ds41_engine_t* eng = nullptr;
     bool active = false;
+    bool engram_apst_active = false;
 
     Tp2DecodeActiveScopeGuard(ds41_engine_t* e, bool is_decode) noexcept : eng(e) {
+        if (eng && eng->engram_store.any_active()) {
+            eng->engram_store.set_inference_active(true);
+            engram_apst_active = true;
+        }
         if (!is_decode || !tp2_offload_active_locked(eng)) return;
         active = true;
         eng->tp2_decode_active = true;
@@ -313,11 +319,16 @@ struct Tp2DecodeActiveScopeGuard {
     }
 
     ~Tp2DecodeActiveScopeGuard() noexcept {
-        if (!active || !eng) return;
-        eng->tp2_decode_active = false;
-        tp2_nvme_kv_pacer().exit_expert_demand();
-        eng->tp4_runtime.tp2_set_decode_active(false);
-        nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/false);
+        if (active && eng) {
+            eng->tp2_decode_active = false;
+            tp2_nvme_kv_pacer().exit_expert_demand();
+            eng->tp4_runtime.tp2_set_decode_active(false);
+            nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/false);
+        }
+        if (engram_apst_active && eng) {
+            eng->engram_store.set_inference_active(false);
+            engram_apst_active = false;
+        }
     }
 
     Tp2DecodeActiveScopeGuard(const Tp2DecodeActiveScopeGuard&) = delete;

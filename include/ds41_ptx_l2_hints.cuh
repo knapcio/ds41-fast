@@ -166,7 +166,7 @@ __device__ __forceinline__ void discard_global_l2_128b(void* ptr) noexcept {
 
 // Lightweight grid-stride kernel discarding all interior 128B L2 lines of a
 // dead scratch buffer (e.g. post-W2 MoE intermediate FP8/scale scratch).
-__global__ void rt_ptx_discard_l2_range_kernel(uintptr_t aligned_beg, size_t num_lines) {
+static __global__ void rt_ptx_discard_l2_range_kernel(uintptr_t aligned_beg, size_t num_lines) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                        static_cast<size_t>(threadIdx.x);
     const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);

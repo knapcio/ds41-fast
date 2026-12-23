@@ -344,6 +344,28 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     cfg->rank, hdr.rank, hdr.world_size, cfg->rank, cfg->world_size);
                 return DS41_ERR_INVALID_ARG;
             }
+            // Stage B W1: When DS41_TP2_VISION_OFFLOAD=1 skipped SEC_VISION_VIT at boot,
+            // attach an on-demand VisionNvmeOffloadManager to `eng` (0 MiB resident while idle).
+            if (cfg->world_size == 2u &&
+                (eng->vmm_loader.skip_section_mask() &
+                 (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u) {
+                if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+                    vhooks && vhooks->attach_pack_slices_for_owner) {
+                    std::string voff_err;
+                    const bool voff_ok = vhooks->attach_pack_slices_for_owner(
+                        eng, cfg->pack_path, hdr.checkpoint_sha256,
+                        ::ds41::vision_offload::env_vision_idle_unload_sec(), &voff_err);
+                    if (voff_ok) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u attached VisionNvmeOffloadManager for skipped SEC_VISION_VIT "
+                            "(0 MiB resident while idle)\n", cfg->rank);
+                    } else if (!voff_err.empty()) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u vision offload manager not attached: %s\n",
+                            cfg->rank, voff_err.c_str());
+                    }
+                }
+            }
 
             uint64_t h = 14695981039346656037ULL;
             const uint64_t num_tensors = static_cast<uint64_t>(eng->vmm_loader.num_tensors());
@@ -1974,6 +1996,10 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         return;
     }
     try {
+        if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+            vhooks && vhooks->detach_owner) {
+            vhooks->detach_owner(engine);
+        }
         engine->reqs.clear();
         engine->vision_jobs.clear();
         engine->vision_encoder.release();

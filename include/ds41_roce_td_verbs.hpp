@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <type_traits>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <time.h>
@@ -259,6 +260,7 @@ struct RoceTdStats {
     uint64_t             posts_legacy         = 0ull;
     uint64_t             inline_data_posts    = 0ull;
     uint64_t             enomem_retries       = 0ull;
+    uint64_t             cq_drains_on_enomem  = 0ull;
     uint64_t             post_failures        = 0ull;
 };
 
@@ -283,6 +285,19 @@ struct RoceTdWriteImmReq {
     uint64_t wr_id       = 0ull;
     bool     signaled    = true;
 };
+
+namespace detail {
+
+template <typename Ops, typename CqPtr, typename = void>
+struct has_ops_poll_cq : std::false_type {};
+
+template <typename Ops, typename CqPtr>
+struct has_ops_poll_cq<
+    Ops, CqPtr,
+    std::void_t<decltype(std::declval<const Ops&>().poll_cq(std::declval<CqPtr>()))>
+> : std::true_type {};
+
+} // namespace detail
 
 template <typename Ops>
 class RoceTdContextT {
@@ -317,7 +332,8 @@ public:
     ) noexcept {
         destroy_all();
         if (!ctx || !base_pd || !send_cq || !recv_cq) return false;
-        params_ = params;
+        params_  = params;
+        send_cq_ = send_cq;
 
         bool td_ready = false;
         if (!try_td) {
@@ -412,13 +428,18 @@ public:
     void destroy_all() noexcept {
         destroy_qp();
         destroy_domains();
+        send_cq_ = nullptr;
     }
 
+    using PollCqFn = int (*)(void* ctx) noexcept;
+
     // Lockless (or legacy fallback) one-sided RDMA_WRITE + trailing inline 8B completion flag
-    // with bounded ENOMEM retry respecting `abort_flag`.
+    // with bounded ENOMEM retry (draining send CQ when available) respecting `abort_flag`.
     bool post_rdma_write_with_flag(
         const RoceTdWriteWithFlagReq& req,
-        const std::atomic<bool>* abort_flag = nullptr
+        const std::atomic<bool>* abort_flag = nullptr,
+        PollCqFn poll_cq_fn = nullptr,
+        void* poll_cq_ctx = nullptr
     ) noexcept {
         if (!qp_) return false;
         const bool data_inline = roce_td_should_inline(req.data_bytes, stats_.max_inline_data);
@@ -443,6 +464,15 @@ public:
             }
             if (rc == ENOMEM && attempt + 1u < max_tries) {
                 ++stats_.enomem_retries;
+                const int drained = drain_cq_on_enomem(poll_cq_fn, poll_cq_ctx);
+                if (drained < 0) {
+                    ++stats_.post_failures;
+                    return false;
+                }
+                if (drained > 0) {
+                    stats_.cq_drains_on_enomem += static_cast<uint64_t>(drained);
+                    continue;
+                }
                 ops_.retry_backoff(attempt);
                 continue;
             }
@@ -456,7 +486,9 @@ public:
     // Lockless (or legacy fallback) RDMA_WRITE_WITH_IMM with inline fast-path & bounded ENOMEM retry.
     bool post_rdma_write_imm(
         const RoceTdWriteImmReq& req,
-        const std::atomic<bool>* abort_flag = nullptr
+        const std::atomic<bool>* abort_flag = nullptr,
+        PollCqFn poll_cq_fn = nullptr,
+        void* poll_cq_ctx = nullptr
     ) noexcept {
         if (!qp_) return false;
         const bool use_inline = roce_td_should_inline(req.length, stats_.max_inline_data);
@@ -481,6 +513,15 @@ public:
             }
             if (rc == ENOMEM && attempt + 1u < max_tries) {
                 ++stats_.enomem_retries;
+                const int drained = drain_cq_on_enomem(poll_cq_fn, poll_cq_ctx);
+                if (drained < 0) {
+                    ++stats_.post_failures;
+                    return false;
+                }
+                if (drained > 0) {
+                    stats_.cq_drains_on_enomem += static_cast<uint64_t>(drained);
+                    continue;
+                }
                 ops_.retry_backoff(attempt);
                 continue;
             }
@@ -502,8 +543,21 @@ public:
     const Ops& ops() const noexcept { return ops_; }
 
 private:
+    int drain_cq_on_enomem(PollCqFn poll_cq_fn, void* poll_cq_ctx) const noexcept {
+        if (poll_cq_fn) {
+            return poll_cq_fn(poll_cq_ctx);
+        }
+        if constexpr (detail::has_ops_poll_cq<Ops, CqPtr>::value) {
+            if (send_cq_) {
+                return static_cast<int>(ops_.poll_cq(send_cq_));
+            }
+        }
+        return 0;
+    }
+
     Ops            ops_{};
     RoceTdQpParams params_{};
+    CqPtr          send_cq_   = nullptr;
     TdPtr          td_        = nullptr;
     PdPtr          parent_pd_ = nullptr;
     QpPtr          qp_        = nullptr;
@@ -514,15 +568,16 @@ private:
 // ----------------------------------------------------------------------------
 // 4. Live `libibverbs` Backend (`LibibverbsTdOps` + `RoceTdContext`)
 //    Activated automatically when `<infiniband/verbs.h>` has been included
-//    prior to this header (e.g. `src/rdma_direct4.cpp` on Linux).
+//    prior to this header (`INFINIBAND_VERBS_H`) or when `DS41_ROCE_WITH_IBVERBS`
+//    is defined (e.g. `src/rdma_direct4.cpp` on Linux).
 // ----------------------------------------------------------------------------
 
-#if defined(IBV_ACCESS_LOCAL_WRITE)
+#if defined(INFINIBAND_VERBS_H) || defined(DS41_ROCE_WITH_IBVERBS)
 
 struct LibibverbsTdOps {
     using ContextPtr = ibv_context*;
     using PdPtr      = ibv_pd*;
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
     using TdPtr      = ibv_td*;
     using QpExPtr    = ibv_qp_ex*;
 #else
@@ -533,7 +588,7 @@ struct LibibverbsTdOps {
     using QpPtr      = ibv_qp*;
 
     TdPtr alloc_td(ContextPtr ctx, int& err_out) const noexcept {
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
         ibv_td_init_attr attr{};
         attr.comp_mask = 0;
         errno = 0;
@@ -548,7 +603,7 @@ struct LibibverbsTdOps {
     }
 
     void dealloc_td(TdPtr td) const noexcept {
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
         if (td) (void)ibv_dealloc_td(td);
 #else
         (void)td;
@@ -556,7 +611,7 @@ struct LibibverbsTdOps {
     }
 
     PdPtr alloc_parent_domain(ContextPtr ctx, PdPtr base_pd, TdPtr td, int& err_out) const noexcept {
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
         ibv_parent_domain_init_attr attr{};
         attr.pd        = base_pd;
         attr.td        = td;
@@ -580,7 +635,7 @@ struct LibibverbsTdOps {
         ContextPtr ctx, PdPtr parent_pd, CqPtr send_cq, CqPtr recv_cq,
         const RoceTdQpParams& p, uint32_t& actual_inline, int& err_out
     ) const noexcept {
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
         ibv_qp_init_attr_ex attr{};
         attr.send_cq             = send_cq;
         attr.recv_cq             = recv_cq;
@@ -595,9 +650,7 @@ struct LibibverbsTdOps {
         attr.comp_mask           = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
         attr.send_ops_flags      = 0u;
         if (p.enable_rdma_write) attr.send_ops_flags |= IBV_QP_EX_WITH_RDMA_WRITE;
-#if defined(IBV_QP_EX_WITH_RDMA_WRITE_WITH_IMM)
         if (p.enable_write_imm)  attr.send_ops_flags |= IBV_QP_EX_WITH_RDMA_WRITE_WITH_IMM;
-#endif
         errno = 0;
         ibv_qp* qp = ibv_create_qp_ex(ctx, &attr);
         err_out = qp ? 0 : (errno != 0 ? errno : EOPNOTSUPP);
@@ -611,7 +664,7 @@ struct LibibverbsTdOps {
     }
 
     QpExPtr qp_to_qp_ex(QpPtr qp) const noexcept {
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
         return qp ? ibv_qp_to_qp_ex(qp) : nullptr;
 #else
         (void)qp;
@@ -645,7 +698,7 @@ struct LibibverbsTdOps {
     int post_write_with_flag_ex(
         QpExPtr qp_ex, const RoceTdWriteWithFlagReq& r, bool data_inline
     ) const noexcept {
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
         ibv_wr_start(qp_ex);
         if (r.data_bytes > 0u) {
             qp_ex->wr_id    = r.wr_id;
@@ -718,7 +771,7 @@ struct LibibverbsTdOps {
     int post_write_imm_ex(
         QpExPtr qp_ex, const RoceTdWriteImmReq& r, bool use_inline
     ) const noexcept {
-#if defined(IBV_QP_INIT_ATTR_SEND_OPS_FLAGS) && defined(IBV_QP_EX_WITH_RDMA_WRITE_WITH_IMM)
+#if !defined(DS41_ROCE_DISABLE_TD_VERBS)
         ibv_wr_start(qp_ex);
         qp_ex->wr_id    = r.wr_id;
         qp_ex->wr_flags = (r.signaled ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u) |
@@ -773,6 +826,6 @@ struct LibibverbsTdOps {
 
 using RoceTdContext = RoceTdContextT<LibibverbsTdOps>;
 
-#endif // defined(IBV_ACCESS_LOCAL_WRITE)
+#endif // defined(INFINIBAND_VERBS_H) || defined(DS41_ROCE_WITH_IBVERBS)
 
 } // namespace ds41::comm

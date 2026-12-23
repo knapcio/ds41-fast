@@ -1047,6 +1047,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         skip_section_mask_ = effective_skip_mask;
         skipped_payload_bytes_ = tmp_skipped_bytes;
         skipped_verified_tensors_ = tmp_skipped_verified;
+        loaded_path_ = path;
 
         auto t1 = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(t1 - t0).count();
