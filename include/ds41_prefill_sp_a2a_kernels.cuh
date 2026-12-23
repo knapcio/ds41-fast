@@ -1019,6 +1019,17 @@ inline constexpr size_t kP15kFlashOptSmemBytes = 50176u; // 49 KiB -> TRUE 2 CTA
 // mma.m16n8k16 has 16 rows either way, so the instructions stay the same: rows 8..15 of Q hold leftover shared
 // memory, which reaches rows 8..15 of the products only, and those are not stored.
 // ROPE_Q: Q_local comes without its RoPE and gets it here (needs freqs32).
+// Unhinted 16B cp.async (avoids ptxas sm_121a desc[UR<odd>] bug on HEADS_PER_CTA==8 Q/SWA loads).
+__device__ __forceinline__ void p15k_cp_async_16b_nohint(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
 template <int HEADS_PER_CTA = 16, bool ROPE_Q = false>
 __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     const __nv_bfloat16* __restrict__ Q_local,
@@ -1077,7 +1088,11 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
         const int c = u & 63;
         const int half = c >> 5;
         const int ch = c & 31;
-        pa_cp_async_16b_pol(&smQ_u4[half * 512 + r * 32 + (ch ^ (r & 7))], q_src + u, ef);
+        if constexpr (HEADS_PER_CTA == 8) {
+            p15k_cp_async_16b_nohint(&smQ_u4[half * 512 + r * 32 + (ch ^ (r & 7))], q_src + u);
+        } else {
+            pa_cp_async_16b_pol(&smQ_u4[half * 512 + r * 32 + (ch ^ (r & 7))], q_src + u, ef);
+        }
     }
     pa_cp_async_commit();
 
@@ -1338,8 +1353,12 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
             const int kr = u >> 6, c = u & 63;
             const __nv_bfloat16* kp = sm_win_ptrs[kr];
             uint4* dst = &smKV_u4[kr * 64 + (c ^ (kr & 7))];
-            if (kp != nullptr) pa_cp_async_16b_pol(dst, reinterpret_cast<const uint4*>(kp) + c, el);
-            else               *dst = make_uint4(0u, 0u, 0u, 0u);
+            if (kp != nullptr) {
+                if constexpr (HEADS_PER_CTA == 8) p15k_cp_async_16b_nohint(dst, reinterpret_cast<const uint4*>(kp) + c);
+                else                              pa_cp_async_16b_pol(dst, reinterpret_cast<const uint4*>(kp) + c, el);
+            } else {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         pa_cp_async_commit();
         pa_cp_async_wait0();
