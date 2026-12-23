@@ -6,7 +6,7 @@ Fully qualified **TP=4 Switchless Ring** (`sparknet v0.8.0`, **SparkIndex 2.3 = 
 
 **Upgrading from v0.16.0:** no repacking for three- or four-Spark packs. Update `ds41-serve` and `libds41_fast.so` together on all nodes; on `ring4`, build all four nodes against the same `sparknet` release (`v0.8.0` recommended).
 
-### Verified TP=4 Switchless Ring Results (`Spark_05/06/03/04`, pure built-in defaults, zero `DS41_RING4_*` overrides, CUDA 13.5.79 + `sparknet v0.8.0`, Vision ON, `20.97M` elastic KV, `8 GiB` Engram cache, `0` `packet_seq_err` across 16 HCAs)
+### Verified TP=4 Switchless Ring Results (four NVIDIA DGX Sparks, pure built-in defaults, zero `DS41_RING4_*` overrides, CUDA 13.5.79 + `sparknet v0.8.0`, Vision ON, `20.97M` elastic KV, `8 GiB` Engram cache, `0` `packet_seq_err` across 16 HCAs)
 
 - **SparkModelBench (official 7/7 lanes, UNCAPPED, `--effort low`, suite `b1bb59a4f9a0`):** **SparkIndex 2.3 = `94.6` (`#1 Native`)**
   - **Quality:** `11/12` tasks passed (`15/15` decode gates).
