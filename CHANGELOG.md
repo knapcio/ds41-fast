@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased
+## v0.16.0 — 2026-12-23
+
+Native, fully qualified **TP=3 Switchless Ring** (`--world-size 3`, **SparkIndex 2.3 = 85.2**, 80% of TP=4 throughput on 75% of hardware), **3.55× faster tensor-core ViT attention** on by default across all topologies, raised per-request Vision cap (`32` images / `16,384` image tokens), unified `cluster_start.sh` / `cluster_stop.sh` launcher, plus all 12 formal-audit stability & memory-ordering fixes reported by Christopher Owen and pre-release review fixes.
+
+**Upgrading from v0.15.0:** no repacking for four-Spark packs; three-Spark clusters require a TP=3 pack (`WORLD=3`). Startup protocol revision is now **21**, so update `ds41-serve` and `libds41_fast.so` together on all nodes.
+
+All results below were verified on three NVIDIA DGX Sparks in a switchless 200G RoCE ring with pure built-in defaults (CUDA 13.5.79, `libcublasLt` 13.11.0.59, zero `DS41_ENV` overrides, GLP off, Vision on, 8.4M elastic KV pool, GPU clock capped at 2,200 MHz):
+- **SparkModelBench (all 7 lanes, `--effort low`, suite `f69e4fda7cc9`):** **SparkIndex 2.3 = `85.2`**
+  - **Quality:** `11/12` tasks passed (`15/15` decode gates).
+  - **Prompt NLL:** `1.29592` (short, `+0.0004` vs reference) / `0.55450` (32K), `0` non-finite (`20.0/20.0` fidelity).
+  - **2-hop needles (16K–128K):** `24/24` (100%) in `64.29 s`.
+  - **Decode (median):** `105.7 tok/s` Code / `65.3 tok/s` Prose / `142.3 tok/s` Structured.
+  - **Concurrency:** `80.1` (C=1) / `111.5` (C=2) / `165.7` (C=4) / `226.4 tok/s` (C=8).
+  - **Staggered C4:** `17.66 s` median wall (`1.60–1.69 s` max gap, `4/4` full streams).
+  - **Cold prefill:** `10,217` (8K) / `12,671` (32K) / `13,512` (64K) / `13,514` (128K) / `13,398 tok/s` (256K); warm replay `0.004–0.010 s` (`646.5×` speedup).
+- **`sparkDash` (pure defaults):** concurrent decode `163.3` (C=8) / `228.6` (C=16) / `315.5` (C=32) / **`437.2 tok/s`** (C=64); cold prefill `10,754` (4K) / `12,978` (8K) / `13,134` (16K) / `13,726` (32K) / `13,944` (64K) / **`14,094`** (128K) / `13,612 tok/s` (256K).
+- **`speedbench` quick (`30/30` valid, `2/2` sentinels identical):** **`80.7 tok/s`** geomean (`80.3` median, **`147.5 ms`** median TTFT — agentic `96.0`, code `91.9`, structured `88.0`, longctx `82.2`, multilingual `69.1`, prose `68.7`).
+- **`RealMark` quick (1 lane, 3 tasks, 21K ctx, thinking off):** **`1,641.3 · 98.5% (A)`** (`3/3` in `42.64 s`, `78.9 tok/s` decode, `8,743 tok/s` prefill, `0%` think leak).
+- **Vision:** tensor-core ViT attention (`DS41_VISION_VIT_MMA=1` default) cuts cold 1400×1400 encode `9.48 s → 2.67 s` (`3.55×`); 5-image `1400×1400` (`5,021` prompt tokens) passes in `7.15 s`.
+
+### Highlights & Audit Fixes
+
+- **Twelve stability & memory-ordering fixes (audit by Christopher Owen):**
+  - Replaced plain `atomicAdd` last-arrival checks with GPU-scope release/acquire `ds41::prim::last_arrival_gpu` (`atom.acq_rel.gpu.global.add.u32`) across all 18 cross-CTA handoff sites and added `__syncwarp(0xFFFFFFFFu)` before credit returns on all 5 send-credit paths in `ds41_gpu_direct_ring.hpp`.
+  - Fixed multi-source KV rollback in `rollback_compressed_capacity` (and check `cudaMemsetAsync` before recycling pages), prefix continuation half-split `(c + rest + 1) / 2`, prefill deadline slicing L14→L13 step-back, startup `DS41_PREFILL_CHUNK` clamp hint, and control-wire bounds validation (including flattened draft-logit row bounds and poisoned teardown without TCP fallback).
+- **Promoted Wave 7 winners to built-in defaults (all live-verified 0-ULP / lossless):** `DS41_PREFILL_FA_FAST_START=3`, `DS41_TP3_CYCLIC3_CED=1`, `DS41_TP3_ROUTER_RANK2=2`, `DS41_VISION_VIT_MMA=1`, `DS41_FIRST_TOKEN_FIRST=1`.
+- **Vision per-request cap raised:** `kVisionMaxImagesPerReq` `16 → 32` and `kVisionMaxTokensPerReq` `4096 → 16384` (matching `kVisionRoceMaxRows`, `160 MiB` BF16 within the `256 MiB` VL slab cap).
+
+### Detailed Engineering Notes (v0.16.0)
 
 - **Cached prompts answer sooner (`DS41_FIRST_TOKEN_FIRST`, new, default `1`, any node count):** a fully cached prompt runs no layer, yet its first token waited for work that grew with the prompt. On a Mac, 262,144 tokens took 13 to 19&nbsp;ms in the draft state on rank 0 and 13&nbsp;ms in the HTTP server. The draft state now learns the prompt after the first token has left, and the server reads token-ID prompts without one allocation per token. Drafts and output are the same, and the startup agreement is unchanged. Not timed on the nodes yet; `0` restores the old order on rank 0.
 - **Fixes for three opt-in switches:** `DS41_SYNC_BATCH_PREFIX_SAMPLE=1` sent every cached prompt's command over TCP on the management network instead of RDMA, could fail a valid cached prompt because of a numerical fault behind its end, and read two settings from the environment instead of the values fixed at startup. `DS41_SYNC_ASYNC_CKPT=1` allocated its staging memory during the first request, where a failure stopped the cluster; it is now reserved at startup. `DS41_SYNC_OVERLAP_AUTOSEED=1` is now part of the startup agreement. All three stay off by default.

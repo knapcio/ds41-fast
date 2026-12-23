@@ -10,7 +10,7 @@ We strictly separate **live hardware measurements** (executed on real Blackwell 
 | :--- | :--- |
 | TP=4 Switched, v0.15.0 | [SparkModelBench and `sparkDash`](tp4.md#results). Everything below that names no other topology was measured on this one too |
 | TP=4 Switchless Ring | Not measured by us, see [what we tested](switchless-ring.md#verify-four-nodes) |
-| TP=3 | [In progress](tp3.md#benchmarks) |
+| TP=3 Switchless Ring, v0.16.0 | [SparkModelBench, `sparkDash`, `speedbench` and `RealMark`](tp3.md#benchmarks) |
 
 The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.
 

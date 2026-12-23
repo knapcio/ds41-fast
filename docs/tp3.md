@@ -1,11 +1,11 @@
-# Three Sparks (TP=3, experimental)
+# Three Sparks (TP=3 Switchless Ring)
 
-**Status: qualified on a live switchless ring (SparkIndex 2.3 = 85.1).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
+**Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
-| [Switchless ring](#cables): three cables, no switch | Qualified | **SparkIndex 2.3 = 85.1** ([below](#benchmarks)) |
-| [Behind a switch](#behind-a-switch): one port per Spark | Implemented | Benchmark in progress |
+| [Switchless ring](#cables): three cables, no switch | Qualified (`v0.16.0`) | **SparkIndex 2.3 = 85.2** ([below](#benchmarks)) |
+| [Behind a switch](#behind-a-switch): one port per Spark | Experimental (`DS41_TP3_SWITCHED=1`) | Not benchmarked |
 
 This page has only what is specific to three Sparks. The steps that all topologies share are in [Running ds41-fast](running.md).
 
@@ -149,16 +149,28 @@ More tests check single parts with three-rank sizes, each on one Spark:
 
 ## Benchmarks
 
-Measured with [SparkModelBench](https://github.com/enntity/sparkmodelbench) on three DGX Sparks in a switchless 200G RoCE ring (built-in defaults, CUDA&nbsp;13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, `DS41_KV_TOKENS=8388608`, `DS41_ENGRAM_CACHE_MIB=2048`):
+Measured on three NVIDIA DGX Sparks in a switchless 200G RoCE ring (`v0.16.0`, built-in defaults, CUDA&nbsp;13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, `DS41_KV_TOKENS=8388608`, `DS41_ENGRAM_CACHE_MIB=2048`):
 
-| Test | Switchless ring | Behind a switch |
-| :--- | :--- | :--- |
-| **SparkIndex 2.3** | **85.1** (`15/15` gates, `20.0/20.0` fidelity) | In progress |
-| Decode, code / prose / structured | **106.4** / **66.8** / **142.8**&nbsp;tok/s | In progress |
-| Concurrency (C1 / C2 / C4 / C8) | 78.2 / 107.7 / **158.9** / **220.2**&nbsp;tok/s | In progress |
-| Staggered C4 wall (gap) | **17.92&nbsp;s** (1.60–1.66&nbsp;s) | In progress |
-| Cold prefill (8K / 32K / 64K / 128K / 256K) | 9,161 / 12,385 / 13,284 / **13,363** / 13,113&nbsp;tok/s | In progress |
-| Warm replay TTFT (8K–256K) | **0.005–0.037&nbsp;s** (`264.6×` speedup) | In progress |
-| 2-hop needles (16K–128K) &amp; NLL | **24/24** (`66.12&nbsp;s`) · short `1.2959` / 32K `0.5545` | In progress |
+### SparkModelBench (7/7 lanes, `--effort low`, suite `f69e4fda7cc9`)
+
+| Test | TP=3 Switchless Ring (`v0.16.0`) |
+| :--- | :--- |
+| **SparkIndex 2.3** | **85.2** (`11/12` quality, `15/15` gates, `20.0/20.0` fidelity) |
+| Decode, code / prose / structured | **105.7** / **65.3** / **142.3**&nbsp;tok/s |
+| Concurrency (C1 / C2 / C4 / C8) | 80.1 / 111.5 / **165.7** / **226.4**&nbsp;tok/s |
+| Staggered C4 wall (gap) | **17.66&nbsp;s** (1.60–1.69&nbsp;s) |
+| Cold prefill (8K / 32K / 64K / 128K / 256K) | 10,217 / 12,671 / 13,512 / **13,514** / 13,398&nbsp;tok/s |
+| Warm replay TTFT (8K–256K) | **0.004–0.010&nbsp;s** (`646.5×` speedup) |
+| 2-hop needles (16K–128K) &amp; NLL | **24/24** (`64.29&nbsp;s`) · short `1.29592` / 32K `0.55450` (`0` non-finite) |
+
+### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.16.0`)
+
+| Suite | Result |
+| :--- | :--- |
+| **`sparkDash` concurrent decode** (prose, `T=1.0`, thinking on, 400&nbsp;tok/req) | C8 `163.3` · C16 `228.6` · C32 `315.5` · **C64 `437.2`&nbsp;tok/s** |
+| **`sparkDash` cold prefill** (net, 123.9&nbsp;ms overhead) | 4K `10,754` · 8K `12,978` · 16K `13,134` · 32K `13,726` · 64K `13,944` · **128K `14,094`** · 256K `13,612`&nbsp;tok/s |
+| **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **80.7&nbsp;tok/s** geomean (`80.3` median, **147.5&nbsp;ms** TTFT): agentic `96.0`, code `91.9`, structured `88.0`, longctx `82.2`, multilingual `69.1`, prose `68.7`&nbsp;tok/s |
+| **`RealMark` quick** (1 lane, 3 tasks, 21K ctx, thinking off) | **1,641.3 · 98.5% (A)** (`3/3` in `42.64&nbsp;s`, `78.9`&nbsp;tok/s decode, `8,743`&nbsp;tok/s prefill, `0%` think leak) |
+| **Multi-image Vision** (`5 × 1400×1400` PNG, `5,021` prompt tokens) | **PASS** in `7.15&nbsp;s` (default tensor-core ViT attention, `3.55×` faster cold 1400×1400: `9.48 s → 2.67 s`) |
 
 See [TP=4](tp4.md#results) for the four-Spark comparison.

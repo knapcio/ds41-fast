@@ -205,7 +205,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.15.0 TP4", out)
+            self.assertIn("v0.16.0 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -729,16 +729,16 @@ class LauncherTests(unittest.TestCase):
         doc = (HERE.parent / "docs" / "vision.md").read_text(encoding="utf-8")
         lines = [line for line in doc.splitlines() if line.startswith("DS41_ENV")]
         self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)", "DS41_ENV=(DS41_VISION_DP=1)",
-                                 "DS41_ENV=(DS41_VISION_VIT_MMA=1)",
+                                 "DS41_ENV=(DS41_VISION_VIT_MMA=0)",
                                  "DS41_ENV=(DS41_VISION_ASYNC=1)"])
         self.assertEqual(self.invoke(config=lines[0] + "\n").count("DS41_VISION_TP=1 "), 4)
         self.assertNotIn("DS41_VISION_TP=", self.invoke())
         for script, ranks in ((START, 4), (START3, 3)):
-            for line, name in ((lines[1], "DS41_VISION_DP"),
-                               (lines[2], "DS41_VISION_VIT_MMA"),
-                               (lines[3], "DS41_VISION_ASYNC")):
+            for line, name, val in ((lines[1], "DS41_VISION_DP", "1"),
+                                    (lines[2], "DS41_VISION_VIT_MMA", "0"),
+                                    (lines[3], "DS41_VISION_ASYNC", "1")):
                 out = self.invoke(script=script, config=line + "\n")
-                self.assertEqual(out.count(f"{name}=1 "), ranks)
+                self.assertEqual(out.count(f"{name}={val} "), ranks)
                 self.assertEqual(out.count(" --vision "), ranks)
                 self.assertNotIn(f"{name}=", self.invoke(script=script))
         self.invoke(config="DS41_ENV+=(DS41_VISION_TP=1)\n", reject="expected DS41_NAME=value")
@@ -752,7 +752,8 @@ class LauncherTests(unittest.TestCase):
                              ("v0110", True), ("v0.12.0", True), ("v0120", True), ("v0.13.0", True), ("v0130", True),
                              ("v0.13.1", True), ("v0131", True),
                              ("v0.14.0", True), ("v0140", True),
-                             ("v0.15.0", False), ("v0150", False)):
+                             ("v0.15.0", True), ("v0150", True),
+                             ("v0.16.0", False), ("v0160", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -785,7 +786,7 @@ class LauncherTests(unittest.TestCase):
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.15.0 TP4", out)
+        self.assertIn("v0.16.0 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

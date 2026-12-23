@@ -4,7 +4,7 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs.
 
-Version **v0.15.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.16.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## 🧭 Pick your topology
 
@@ -12,36 +12,42 @@ Version **v0.15.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | :--- | :--- | :--- | ---: | ---: | ---: |
 | **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3** | 136.8&nbsp;tok/s | 17,986&nbsp;tok/s |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ☑️ Opt-in build | not measured by us | not measured by us | not measured by us |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | 🧪 Preview | **85.1** | 106.4&nbsp;tok/s | 13,363&nbsp;tok/s |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Supported | **85.2** | 105.7&nbsp;tok/s | 13,514&nbsp;tok/s |
 
-TP is the number of Sparks that share the model. Three-node setups use a switchless cable ring; four-node setups support a 200G RoCE switch or a switchless ring. Build, APIs and tuning are the same across topologies. The weights are packed for three or for four Sparks, and one pack does not work for the other.
+TP is the number of Sparks that share the model. Build, APIs and tuning are the same everywhere. The weights are packed for three or for four Sparks, and one pack does not work for the other.
 
 ## ✨ What you get
 
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Fast:** 137&nbsp;tok/s on code for one stream and 547&nbsp;tok/s across 64 streams on four Sparks
-- **Prefix caching:** a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
+- **Fast:** 137&nbsp;tok/s on code for one stream and 547&nbsp;tok/s across 64 streams on four Sparks; 106 and 437&nbsp;tok/s on three
+- **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms
 - **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots
-- **Vision:** PNG and JPEG input, on by default with four Sparks, nothing extra to download
+- **Vision:** PNG and JPEG input on both three and four Sparks, up to 32 images (16,384 image tokens) per request, with 3.55× faster tensor-core image attention and nothing extra to download
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
 Everything above is on by default. Optional: [turn vision off](docs/vision.md#enable-or-disable-vision), [steer the model with a GLP vector](docs/glp.md), or [change any setting](docs/tuning.md).
 
 ## 📊 Performance
 
-**TP=4 Switched, v0.15.0:** default settings, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz.
+Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s.
 
-| Test | Result |
-| :--- | :--- |
-| **SparkIndex 2.3** ([SparkModelBench](https://github.com/enntity/sparkmodelbench)) | **95.3** |
-| One stream, code / prose / structured | **136.8** / 84.3 / 187.1&nbsp;tok/s |
-| 8 / 32 / 64 streams (`sparkDash`) | 213.7 / 409.2 / **547.5**&nbsp;tok/s |
-| Cold prefill, 32K / 128K / 256K | 17,143 / **17,986** / 17,486&nbsp;tok/s |
-| 2-hop needles, 16K to 128K | 24 of 24 |
+| Test | TP=4 Switched (v0.15.0) | TP=3 Switchless Ring (v0.16.0) |
+| :--- | ---: | ---: |
+| **SparkIndex 2.3** ([SparkModelBench](https://github.com/enntity/sparkmodelbench)) | **95.3** | **85.2** |
+| One stream, code | **136.8** | **105.7** |
+| One stream, prose | 84.3 | 65.3 |
+| One stream, structured | 187.1 | 142.3 |
+| 8 streams (`sparkDash`) | 213.7 | 163.3 |
+| 32 streams (`sparkDash`) | 409.2 | 315.5 |
+| 64 streams (`sparkDash`) | **547.5** | **437.2** |
+| Cold prefill, 32K | 17,143 | 12,671 |
+| Cold prefill, 128K | **17,986** | **13,514** |
+| Cold prefill, 256K | 17,486 | 13,398 |
+| 2-hop needles found | 24 of 24 | 24 of 24 |
 
-[All v0.15.0 results](docs/tp4.md#results) · [More benchmarks and methods](docs/benchmarks.md) · [What "lossless" covers](docs/quality.md)
+**More for TP=3:** SparkModelBench quality 11/12 and fidelity 20.0/20.0, warm replay in 4–10&nbsp;ms, `sparkDash` 128K prefill 14,094&nbsp;tok/s, RealMark quick 1,641.3 · 98.5% (A), speedbench quick 80.7&nbsp;tok/s geomean with 147.5&nbsp;ms to first token.
 
-**TP=3 Switchless Ring:** SparkIndex&nbsp;2.3 **85.1** (106.4 / 66.8 / 142.8&nbsp;tok/s decode, 13,363&nbsp;tok/s cold prefill at 128K, 24/24 2-hop needles, 0.005–0.037&nbsp;s warm replay). [All TP=3 results](docs/tp3.md#benchmarks)
+[All TP=4 results](docs/tp4.md#results) · [All TP=3 results](docs/tp3.md#benchmarks) · [More benchmarks and methods](docs/benchmarks.md) · [What "lossless" covers](docs/quality.md)
 
 ## 🚀 Quick start
 
@@ -76,7 +82,7 @@ The server listens on `127.0.0.1:8199` on rank 0 only and has no authentication.
 | :--- | :--- | :--- |
 | [TP=4 Switched](docs/tp4.md) | [Operations](docs/running.md) | [Architecture](docs/architecture.md) |
 | [TP=4 Switchless Ring](docs/switchless-ring.md) | [Tuning](docs/tuning.md) | [Design notes](docs/design-notes.md) |
-| [TP=3, both kinds](docs/tp3.md) | [Vision](docs/vision.md) · [GLP steering](docs/glp.md) | [Benchmarks](docs/benchmarks.md) · [Quality](docs/quality.md) · [Tools](tools/README.md) |
+| [TP=3 Switchless Ring](docs/tp3.md) | [Vision](docs/vision.md) · [GLP steering](docs/glp.md) | [Benchmarks](docs/benchmarks.md) · [Quality](docs/quality.md) · [Tools](tools/README.md) |
 
 ## 🙏 Credits and license
 
