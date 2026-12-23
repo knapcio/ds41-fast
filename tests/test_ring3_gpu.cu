@@ -1016,13 +1016,13 @@ void test_slow_ranks(Ring3& g) {
 
 // The W2 producer in small: each row goes where P24A writes it, to the own part or to the TX part of its owner.
 __global__ void rows_to_owners_kernel(const float* in, int rows, int q_rows, int cols, int col0, const GpuRingDevState* ds,
-                                      uint32_t desc, float* own) {
+                                      uint32_t desc, float* own, int split_a, int a_sp, int b_sp) {
     const GpuRingDirectTxSlot& tx = ds->direct_tx_slot[desc % kGpuDirectRingSlots];
     if (!tx.ok) return;
     const size_t part = size_t(q_rows) * cols, n = size_t(rows) * cols;
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
         const int row = int(i / cols), c = int(i % cols);
-        const auto d = ds41::prefill_p16b::w2_direct_mr_map_token_for<W>(row, int(tx.self_rank), q_rows, cols, c, 0, 0, 0, -1);
+        const auto d = ds41::prefill_p16b::w2_direct_mr_map_token_for<W>(row, int(tx.self_rank), q_rows, cols, c, split_a, a_sp, b_sp, -1);
         (d.peer_k < 0 ? own : tx.tx_base + size_t(d.peer_k) * part)[d.elem_off] = in[size_t(row) * H + col0 + c];
     }
 }
@@ -1030,13 +1030,18 @@ __global__ void rows_to_owners_kernel(const float* in, int rows, int q_rows, int
 // The launch chains of ring_reducescatter_f32_to_bf16 and of the W2 band loops of split prefill. All ops of a
 // path are queued before the first sync, by one thread per rank. Every wait has to release the slot of the op
 // before: without that the proxies stop at the 4th op and the waits time out.
-enum class RsPath { Staged, Bands, BandsLag1, TwoStreams, TwoStreamsLateRx };
+// BandsSplit is BandsLag1 for the A | B rows of Mode 1, with one output buffer per half.
+enum class RsPath { Staged, Bands, BandsLag1, BandsSplit, TwoStreams, TwoStreamsLateRx };
 
 void test_prefill_rs(Ring3& g) {
     namespace p16b = ds41::prefill_p16b;
     constexpr int kRows = 379, kRounds = 2; // 379 = 128 + 128 + 123: the last rank has 5 rows of padding
     const auto plan = p16b::plan_w2_direct_mr_bands(kRows, H, kMaxElems * sizeof(float) / 2, 0, 0, 20, -1, W);
     CHECK(plan.valid && plan.num_bands == 20 && plan.pad_zero_rows > 0, "test bug: no plan");
+    constexpr int kRowsA = 198; // a multiple of 6. B has 181 rows, its last rank has 5 rows of padding
+    const auto split = p16b::plan_w2_direct_mr_bands(kRows, H, kMaxElems * sizeof(float) / 2, kRowsA, kRows - kRowsA, 20, -1, W);
+    CHECK(split.valid && split.num_bands == 20 && split.q_elems == plan.q_elems && split.pad_zero_rows == plan.pad_zero_rows &&
+          split.pad_zero_start_elem == plan.pad_zero_start_elem && split.pad_rank_mask == plan.pad_rank_mask, "test bug: no split plan");
     const size_t part = size_t(plan.q_rows) * H, q = plan.q_elems, chunk = 28672;
     const size_t chunks = (part + chunk - 1) / chunk;
     static_assert(kRounds * 20 >= 16);
@@ -1054,16 +1059,18 @@ void test_prefill_rs(Ring3& g) {
         ds41_ring_reserve_tx_slot_kernel<W><<<1, 32, 0, s>>>(g.ctrl(r), g.ds(r), desc, q, plan.pad_zero_start_elem,
                                                             plan.pad_zero_count, own, 20000000u, plan.pad_rank_mask, ahead);
     };
-    const auto produce = [&](int r, const float* in, int b, uint32_t desc, float* own) {
-        rows_to_owners_kernel<<<kRankCtas, 256, 0, g.s[r]>>>(in, kRows, plan.q_rows, plan.band_cols, b * plan.band_cols, g.ds(r), desc, own);
+    const auto produce = [&](int r, const float* in, int b, uint32_t desc, float* own, const p16b::W2DirectMrBandPlan& p) {
+        rows_to_owners_kernel<<<kRankCtas, 256, 0, g.s[r]>>>(in, kRows, plan.q_rows, plan.band_cols, b * plan.band_cols, g.ds(r), desc, own,
+                                                            p.split_m_a, p.split_ma_sp, p.split_mb_sp);
     };
-    const auto wait_reduce = [&](int r, const float* own, uint16_t* out, int b, uint64_t lag) {
+    // Half B gets its own buffer, here the rows behind half A.
+    const auto wait_reduce = [&](int r, const float* own, uint16_t* out, int b, uint64_t lag, int a_sp = 0) {
         ds41_ring_wait_ready_1thread_kernel<W><<<1, 32, 0, g.s[r]>>>(g.ctrl(r), q, kSpins, lag, g.ds(r));
         ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<W><<<kRankCtas, 256, 0, g.s[r]>>>(
-            g.ctrl(r), own, bf(out), nullptr, q, H, plan.band_cols, b * plan.band_cols, 0, lag, g.ds(r));
+            g.ctrl(r), own, bf(out), a_sp ? bf(out + size_t(a_sp) * H) : nullptr, q, H, plan.band_cols, b * plan.band_cols, a_sp, lag, g.ds(r));
     };
 
-    for (const RsPath path : {RsPath::Staged, RsPath::Bands, RsPath::BandsLag1, RsPath::TwoStreams, RsPath::TwoStreamsLateRx}) {
+    for (const RsPath path : {RsPath::Staged, RsPath::Bands, RsPath::BandsLag1, RsPath::BandsSplit, RsPath::TwoStreams, RsPath::TwoStreamsLateRx}) {
         for (int slow = -1; slow < W; ++slow) {
             const uint64_t seed = 60000 + 100 * uint64_t(path) + uint64_t(slow + 1) * 10;
             std::vector<std::vector<Buf<float>>> in, own;
@@ -1101,22 +1108,23 @@ void test_prefill_rs(Ring3& g) {
                         send(0);
                         for (size_t c = 0; c + 1 < chunks; ++c) { send(c + 1); read(c, 1); sub.step(r); }
                         read(chunks - 1, 0);
-                    } else if (path == RsPath::Bands || path == RsPath::BandsLag1) {
-                        const bool lag1 = path == RsPath::BandsLag1;
+                    } else if (path == RsPath::Bands || path == RsPath::BandsLag1 || path == RsPath::BandsSplit) {
+                        const bool lag1 = path != RsPath::Bands;
+                        const auto& p = path == RsPath::BandsSplit ? split : plan;
                         const int B = plan.num_bands;
                         const auto part_of = [&](int b) { return own[i][r].p + size_t(b) * q; };
                         reserve(r, s, 0, part_of(0));
                         if (lag1) reserve(r, s, 1, part_of(1), 2);
                         for (int b = 0; b < B; ++b) {
-                            produce(r, x, b, uint32_t(b), part_of(b));
+                            produce(r, x, b, uint32_t(b), part_of(b), p);
                             ds41_ring_signal_ready_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u, flags, g.ds(r), b);
                             if (lag1 && b + 2 < B) reserve(r, s, uint32_t(b + 2), part_of(b + 2), 2);
                             if (!lag1 && b + 1 < B) reserve(r, s, uint32_t(b + 1), part_of(b + 1));
                             if (!lag1) wait_reduce(r, part_of(b), y, b, 0);
-                            else if (b > 0) wait_reduce(r, part_of(b - 1), y, b - 1, 1);
+                            else if (b > 0) wait_reduce(r, part_of(b - 1), y, b - 1, 1, p.split_ma_sp);
                             sub.step(r);
                         }
-                        if (lag1) wait_reduce(r, part_of(B - 1), y, B - 1, 0);
+                        if (lag1) wait_reduce(r, part_of(B - 1), y, B - 1, 0, p.split_ma_sp);
                     } else {
                         const bool late = path == RsPath::TwoStreamsLateRx;
                         for (int b = 0; b < plan.num_bands; ++b, ++band) {
@@ -1125,7 +1133,7 @@ void test_prefill_rs(Ring3& g) {
                             const bool reuse = band >= int(kGpuDirectRingSlots);
                             if (reuse && !late) GPU(cudaStreamWaitEvent(s, rx[r][slot], 0));
                             reserve(r, s, 0, o);
-                            produce(r, x, b, 0, o);
+                            produce(r, x, b, 0, o, plan);
                             if (reuse && late) GPU(cudaStreamWaitEvent(s, rx[r][slot], 0));
                             ds41_ring_signal_ready_decoupled_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u, flags, g.ds(r), 0, slot);
                             GPU(cudaEventRecord(w2[r][slot], s));
@@ -1147,7 +1155,14 @@ void test_prefill_rs(Ring3& g) {
             for (int i = 0; i < kRounds; ++i) {
                 auto sum = f32_sum(seed + i, size_t(kRows) * H);
                 sum.resize(W * part, 0.0f);
-                const auto want = bf16_of(sum);
+                auto want = bf16_of(sum);
+                if (path == RsPath::BandsSplit) { // rank r holds its rows of A, then its rows of B
+                    const auto rows = want;
+                    for (int r = 0; r < W; ++r) for (int l = 0; l < split.q_rows; ++l) {
+                        const int a = split.split_ma_sp, from = l < a ? r * a + l : kRowsA + r * split.split_mb_sp + l - a;
+                        std::copy_n(rows.begin() + long(from) * H, H, want.begin() + (long(r) * split.q_rows + l) * H);
+                    }
+                }
                 for (int r = 0; r < W; ++r)
                     expect_bits(out[i][r].get(), std::vector<uint16_t>(want.begin() + long(r * part), want.begin() + long((r + 1) * part)),
                                 label("prefill RS", r, size_t(i), int(path)));

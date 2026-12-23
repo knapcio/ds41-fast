@@ -87,6 +87,28 @@ bool Ds41Tp4Runtime::split_prefill_ok() const noexcept {
            ds41::prefill_p16b::env_w2_direct_mr_tx() && ds41::prefill_p24a::env_w2_p24a_enabled();
 }
 
+void Ds41Tp4Runtime::init_tile_moe() noexcept {
+    namespace p24d = ds41::prefill_w1w3_p24d;
+    tile_moe_ready_ = false;
+    if (!env_prefill_opt_enabled() || env_prefill_w2_l2pin() || env_prefill_w1w3_m96() || env_w2_zipf_interleave() ||
+        !ds41::prefill_p24a::env_w2_p24a_enabled() || ds41::prefill_moe_tma::env_moe_tma_w1w3_mode() == 0 ||
+        p24d::env_w1w3_p24d_mode() == 0 || cfg_.start_layer >= cfg_.end_layer) {
+        return;
+    }
+    for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
+        if (!weights_->has_layer(L)) return;
+        const auto& experts = weights_->layer(L).experts;
+        if (!ds41::moe_w2::p13c_only(experts.inter_per_rank, kHiddenSize) ||
+            !p24d::can_use_w1w3_p24d(cfg_.max_batch_tokens, kHiddenSize, experts.inter_per_rank, experts.tma_w1w3_valid,
+                                     /*zipf_interleave=*/false, /*env_mode=*/1,
+                                     reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
+                                     d_p16a_work_items_ != nullptr && d_p16a_num_work_ != nullptr, p16a_work_cap_)) {
+            return;
+        }
+    }
+    tile_moe_ready_ = true;
+}
+
 bool Ds41Tp4Runtime::pp_transport_eligible() const noexcept {
     return split_prefill_ok() &&
            comm_stream_ != nullptr && env_sp_wo_a2a() &&

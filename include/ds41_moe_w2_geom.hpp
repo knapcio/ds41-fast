@@ -46,16 +46,28 @@ constexpr bool dspark_width(int inter_rank) noexcept { return p13c_width(inter_r
 // LPT without a two-wave sink.
 constexpr bool one_wave_only(int inter_rank) noexcept { return lpt_width(inter_rank) && !wormhole_width(inter_rank); }
 
-// Width 768 always has the p13c schedule: the legacy kernels need one pair row per (token, expert), and
-// the pair buffer is capped (pair_out_rows below). So no routing switch may turn it off. LPT may still
-// take over the pass.
+// Width 768 has two schedules: p13c, and the tiled prefill kernels where tiled_pass() below allows them. The
+// legacy kernels need one pair row per (token, expert), and the pair buffer is capped (pair_out_rows below).
+// So no routing switch may turn p13c off. LPT may still take over the pass.
 constexpr bool p13c_only(int inter_rank, int hidden) noexcept {
     return inter_rank == kTp3InterPerRank && (hidden & 63) == 0;
 }
 
+inline constexpr int kTiledMinRows = 129; // shorter passes are decode-sized
+
+// Width 768: does a single-batch prefill pass run the tiled kernels (W1/W3 P24D, W2 P24A) like width 576, and not
+// p13c? P24A is the only tiled W2 kernel of this width and writes into ring slots, so the pass needs a Direct-MR
+// band plan (`ring_plan`). `ready`: every layer has what the kernels need (Ds41Tp4Runtime::tile_moe_ready_).
+// The two schedules use different transports, so the ranks agree on this before the chunk starts.
+constexpr bool tiled_pass(int inter_rank, int hidden, int rows, int p13c_max_m, bool ring_plan, bool ready) noexcept {
+    return inter_rank == kTp3InterPerRank && (hidden & 1023) == 0 && rows >= kTiledMinRows && rows > p13c_max_m &&
+           ring_plan && ready;
+}
+
 // Does this pass run the p13c schedule? `wanted`: the decode-MoE switches are on and the row count is in range.
-constexpr bool p13c_pass(int inter_rank, int hidden, bool wanted) noexcept {
-    return p13c_only(inter_rank, hidden) || (wanted && lpt_width(inter_rank) && (hidden & 63) == 0);
+// `tiled`: tiled_pass() of the same pass.
+constexpr bool p13c_pass(int inter_rank, int hidden, bool wanted, bool tiled = false) noexcept {
+    return (p13c_only(inter_rank, hidden) && !tiled) || (wanted && lpt_width(inter_rank) && (hidden & 63) == 0);
 }
 
 // May LPT take over a p13c pass?
@@ -112,8 +124,8 @@ struct Geom {
     }
 };
 
-// p13c W2 combines in place under one ticket per (token row, 64 output columns). Width 768 uses
-// p13c for every batch size; 512 and 576 stop at `p13c_max_m` rows.
+// p13c W2 combines in place under one ticket per (token row, 64 output columns). Width 768 may fall back
+// to p13c at every batch size; 512 and 576 stop at `p13c_max_m` rows.
 constexpr size_t ticket_words(int inter_rank, size_t max_m, size_t p13c_max_m, size_t hidden) noexcept {
     const size_t rows = inter_rank == kTp3InterPerRank ? max_m : std::min(max_m, p13c_max_m);
     return std::max(max_m * 20u, rows * ((hidden + 63u) / 64u));

@@ -4,13 +4,16 @@
 // build is the control: its kernels are the production ones, so a failure there is a fault of this test.
 //
 // Reference: the p13c kernels of ds41_decode_moe_opt.cuh. They share no code with the kernels under test, use the
-// same K32 MMA chain, and world_size 3 runs them today. Rows 2732 (M/3 of 8K), 5460, 5462, 8192 and 16384.
+// same K32 MMA chain, and world_size 3 falls back to them. Rows: the exact decoder tail of three ranks (1017, 1525,
+// 2033, 2541), 2732, 4096, 5460, 5462, 7168, 8192 and 16384.
 //
 //   1. W1/W3: P24D with the plain queue and with the P43A queue, the pipe on four row parts and on one chunk
 //      (PIPE_SINGLE). Every FP8 and UE8M0 byte of the output buffers, also past the last pair.
-//      A queue built for the wrong width must fail the comparison (columns 576..767).
+//      A queue built for the wrong width must fail the comparison (columns 576..767). Up to 2560 rows also the
+//      hybrid of single-batch passes: p13c for experts with few rows, sized P24D queues for the others.
 //   2. W2: P24A with every launch form of the runtime: Mode 1 (whole chunk), Mode 4 (halves, one fence), a fresh
-//      band, and routed only with an external shared_w2. All M x 5120 floats.
+//      band, and routed only with an external shared_w2. All M x 5120 floats. Then into the ring slots, as every
+//      rank: the contiguous rows of a single-batch pass and the A | B rows of Mode 1.
 //
 // Weights are random MXFP4 with raw, one-bit and two-bit scale rows. The W2 input is the W1/W3 output.
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
@@ -27,7 +30,7 @@ using ds41::runtime::P24aRawTx;
 using ds41::runtime::ref_shared_w2_band_kernel;
 using ds41::runtime::rt_prefill_moe_w2_p24a_kernel;
 
-constexpr int kRows[] = {2732, 5460, 5462, 8192, 16384};
+constexpr int kRows[] = {1017, 1525, 2033, 2541, 2732, 4096, 5460, 5462, 7168, 8192, 16384};
 constexpr int kTestM = 16384, kSms = 48;
 constexpr size_t kTestPairs = size_t(kTestM) * 6;
 static_assert(ds41::prefill_moe::has_tile_kernels(kI));
@@ -41,6 +44,7 @@ template<class T> void put(T* dst, const std::vector<T>& v) {
 struct W1W3Ref {
     Buf<uint8_t> x{size_t(kTestM) * kH}, xs{size_t(kTestM) * kKb};
     Buf<uint32_t> ctr{4};
+    Buf<int32_t> sparse{size_t(kE)}, num_sparse{1};
 
     // p13c reads one contiguous activation table: join the packed row parts.
     World::Bytes run(World& W, const Csr& c) {
@@ -75,6 +79,20 @@ void p24d(World& W, const Csr& c, int ma, bool p43a, bool queue_ready) {
     CHECK_CUDA(cudaGetLastError());
 }
 
+// The launches of run_moe_sublayer for 160..2560 rows. `in` holds the rows of the last reference run.
+void hybrid(World& W, W1W3Ref& in, const Csr& c, int cutoff) {
+    const uint8_t none[128]{};
+    CHECK_TRUE(w::use_sized_queues(c.m, kI, kCap, false, true), "no room for the sized queues");
+    w::rt_p24d_build_work_96_kernel<<<1, kE>>>(c.offs, c.n, kI / 192, kCap, false, W.items, W.jobs, true, cutoff,
+        in.sparse.p, in.num_sparse.p, in.ctr.p, 1);
+    CHECK_CUDA(opt::launch_decode_w1w3_p13c(in.x.p, in.xs.p, c.rows, W.rw, c.offs, c.act, W.w1.wp, W.w1.sp, W.w1.op,
+        W.w3.wp, W.w3.sp, W.w3.op, W.out, W.sc, c.m, kH, kI, kSms, in.num_sparse.p, in.ctr.p, nullptr, -1, in.sparse.p));
+    w::launch_prefill_moe_w1w3_p24d(in.x.p, in.xs.p, c.rows, W.rw, c.offs, c.act, c.n, W.items, W.jobs, kCap, c.m,
+        W.w1.tm, W.w1.sp, W.w1.op, W.w3.tm, W.w3.sp, W.w3.op, none, none, false, W.out, W.sc, kH, kI, nullptr,
+        nullptr, 0, 0, 0, true, true, cutoff);
+    CHECK_CUDA(cudaGetLastError());
+}
+
 int w1w3_case(World& W, W1W3Ref& ref_run, const Csr& c, const char* route) {
     const int m = c.m, ma = (m / 2) & ~7;
     int checks = 0;
@@ -91,6 +109,8 @@ int w1w3_case(World& W, W1W3Ref& ref_run, const Csr& c, const char* route) {
     expect(ref, "P43A", [&] { build_queue<kI>(W, c, true); p24d(W, c, ma, true, true); });
     if (w::use_p43a(m, kH, kI, false, 1, -1))   // the launcher picks and builds the queue itself
         expect(ref, "P43A from the launcher", [&] { p24d(W, c, ma, true, false); });
+    if (m <= 2560)
+        for (const int cutoff : {32, 16}) expect(ref, "p13c + sized P24D", [&] { hybrid(W, ref_run, c, cutoff); });
     // The runtime takes the pipe for one chunk from 14,336 rows. The kernel has no such limit.
     CHECK_TRUE(W.pipe_gate(c) == (m >= w::kPipeSingleMinRows), "PIPE_SINGLE gate");
     expect(ref, "PIPE_SINGLE", [&] { build_queue<kI>(W, c, true); W.launch_pipe(c); });
@@ -132,6 +152,8 @@ struct W2 {
     Buf<float> sh_out{size_t(kTestM) * kH}, ref{size_t(kTestM) * kH}, out{size_t(kTestM) * kH};
     Buf<float> band{size_t(kTestM) * 1024};
     Buf<uint32_t> ticket{size_t(kTestM) * 80}, ctr{32};
+    Buf<float> own{size_t(kTestM) * 512}, tx{size_t(kTestM) * 1024}; // one band: M/W rows of at most 1024 columns, W - 1 of them
+    Buf<ds41::comm::GpuRingDevState> ring{1};
     Tiles whole, half[2];
 
     W2() {
@@ -184,6 +206,54 @@ struct W2 {
         CHECK_CUDA(cudaGetLastError());
     }
 
+    // The bands of one rank into its own part and its TX slot. Every row must be where the plan puts it, and the
+    // padding rows must keep the fill value: the reservation kernel zeroes them in production.
+    void ring_bands(const World& W, const Csr& c, const std::vector<float>& want, int self, int half_a) {
+        namespace p16b = ds41::prefill_p16b;
+        constexpr int kWorld = ds41::prefill_moe::tile_world(kI);
+        const int m = c.m;
+        const auto p = p16b::plan_w2_direct_mr_bands(m, kH, 12u << 20, half_a, half_a ? m - half_a : 0, 0, -1, kWorld);
+        CHECK_TRUE(p.valid, "no ring plan");
+        ds41::comm::GpuRingDevState h{};
+        for (auto& s : h.direct_tx_slot) { s.tx_base = tx.p; s.self_rank = uint32_t(self); s.ok = 1u; }
+        CHECK_CUDA(cudaMemcpy(ring.p, &h, sizeof(h), cudaMemcpyHostToDevice));
+        ctr.fill(0);
+        for (int b = 0, i = 0; b < p.num_bands; ++b) {
+            own.fill(0x55); tx.fill(0x55);
+            for (int nt = b * p.tiles_per_band; nt < (b + 1) * p.tiles_per_band; nt += p.sub_nt, ++i) {
+                const int cur = std::min(p.sub_nt, (b + 1) * p.tiles_per_band - nt);
+                rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, false, false, kI>
+                    <<<kSms, 512, 65536>>>(
+                        W.out, W.sc, c.rows, c.slot, c.offs, c.act, whole.ei.p, whole.moff.p, whole.n.p, wp, sp, op,
+                        nullptr, band.p, ticket.p, own.p, ctr.p + i, kH, nt, cur, p.band_cols, b * p.band_cols, false, cur,
+                        ring.p, uint32_t(b), p.q_rows, p.split_m_a, p.split_ma_sp, p.split_mb_sp, nullptr, 0, m, -1, 0,
+                        sh_x.p, sh_xs.p, sh_w.p, sh_ws.p, m, 0, true);
+            }
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_CUDA(cudaDeviceSynchronize());
+            const auto mine = own.get(), sent = tx.get();
+            std::vector<uint8_t> hit(size_t(kWorld) * p.q_rows, 0);
+            const size_t bytes = size_t(p.band_cols) * sizeof(float);
+            for (int t = 0; t < m; ++t) {
+                const auto d = p16b::w2_direct_mr_map_token_for<kWorld>(t, self, p.q_rows, p.band_cols, 0, p.split_m_a,
+                                                                       p.split_ma_sp, p.split_mb_sp, -1);
+                const float* got = (d.peer_k < 0 ? mine.data() : sent.data() + size_t(d.peer_k) * p.q_elems) + d.elem_off;
+                if (std::memcmp(got, want.data() + size_t(t) * kH + b * p.band_cols, bytes) != 0) {
+                    std::printf("MISMATCH P24A ring rank %d half_a=%d M=%d band %d token %d\n", self, half_a, m, b, t);
+                    std::exit(1);
+                }
+                hit[size_t(d.peer_k + 1) * p.q_rows + d.local_row] = 1;
+            }
+            for (size_t r = 0; r < hit.size(); ++r) {
+                if (hit[r]) continue;
+                const float* row = (r < size_t(p.q_rows) ? mine.data() + r * p.band_cols
+                                                       : sent.data() + (r - p.q_rows) * p.band_cols);
+                const auto* raw = reinterpret_cast<const uint8_t*>(row);
+                CHECK_TRUE(std::all_of(raw, raw + bytes, [](uint8_t v) { return v == 0x55; }), "write into a padding row");
+            }
+        }
+    }
+
     int run(const World& W, const Csr& c, const char* route) {
         const int m = c.m, ma = (m * 9 / 16) & ~7;   // Mode 4 splits 16K as 9216 + 7168
         ticket.fill(0); ctr.fill(0); ref.fill(0x55); sh_out.fill(0x55);
@@ -210,6 +280,16 @@ struct W2 {
         });
         expect("P24A fresh band", [&] { p24a<true, true, false>(W, c, whole, 0, m); });
         expect("P24A routed only", [&] { p24a<false, false, true>(W, c, whole, 0, m); });
+        constexpr int kWorld = ds41::prefill_moe::tile_world(kI);
+        const int align = ds41::tp::sp_half_align(kWorld), half_a = (m / 2 + align) / align * align;
+        ticket.fill(0);
+        for (int self = 0; self < kWorld; ++self) {
+            ring_bands(W, c, want, self, 0);
+            ring_bands(W, c, want, self, half_a);
+            checks += 2;
+        }
+        const auto left = ticket.get();
+        CHECK_TRUE(std::all_of(left.begin(), left.end(), [](uint32_t v) { return v == 0u; }), "tickets left behind");
         return checks;
     }
 };

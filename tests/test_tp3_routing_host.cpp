@@ -171,6 +171,35 @@ static void test_width_rules() {
     std::printf("[PASS] test_width_rules\n");
 }
 
+// Single-batch prefill at width 768: tiled above the row limit of p13c, with a ring plan and ready kernels only.
+// No switch opens a third way, and the rule does not touch width 576.
+static void test_tiled_pass() {
+    constexpr int kMax = 768; // default of DS41_PREFILL_MOE_P13C_MAX_M
+    const auto tiled = [](int width, int M, int max, bool plan, bool ready) {
+        return w2::tiled_pass(width, kHiddenSize, M, max, plan, ready);
+    };
+    // Decoder tail, short and long chunks, and a vision chunk of any size.
+    for (const int M : {769, 1017, 1525, 2033, 2541, 2561, 4096, 7167, 7168, 8192, 16384}) {
+        CHECK(tiled(768, M, kMax, true, true) && !w2::p13c_pass(768, kHiddenSize, false, true));
+        CHECK(!tiled(768, M, kMax, false, true) && !tiled(768, M, kMax, true, false) && !tiled(768, M, 16384, true, true));
+    }
+    for (const int M : {1, 128, 509, 768}) CHECK(!tiled(768, M, kMax, true, true));
+    CHECK(!tiled(768, 128, 0, true, true) && tiled(768, 129, 0, true, true));
+    for (int M = 1; M <= 16384; ++M) {
+        for (const int max : {0, kMax, 2560}) {
+            for (const bool plan : {false, true}) for (const bool ready : {false, true}) {
+                for (const int width : {512, 576}) {
+                    CHECK(!tiled(width, M, max, plan, ready));
+                    CHECK(w2::p13c_pass(width, kHiddenSize, M <= max, tiled(width, M, max, plan, ready)) == (M <= max));
+                }
+                const bool t = tiled(768, M, max, plan, ready);
+                CHECK(w2::p13c_pass(768, kHiddenSize, M <= max, t) != t); // exactly one of the two
+            }
+        }
+    }
+    std::printf("[PASS] test_tiled_pass\n");
+}
+
 // The 4-bit LM head on three ranks: on by default and with "1", for the shard of this rank only, and with
 // DS41_DECODE_M192_FAST bit 64 in parts above 64 rows. No rank depends on what a fourth one would send.
 static void test_g16_head() {
@@ -262,6 +291,7 @@ static void test_sharded_reads() {
 
 int main() {
     test_width_rules();
+    test_tiled_pass();
     test_one_path_per_pass();
     test_tp3_defaults();
     test_g16_head();

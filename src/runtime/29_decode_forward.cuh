@@ -1896,11 +1896,19 @@ bool Ds41Tp4Runtime::forward_tokens(
             static_cast<bool>(comm_.w2_direct_mr_signal_tx) &&
             static_cast<bool>(comm_.w2_direct_mr_wait_reduce) &&
             d_moe_out_band_ != nullptr;
-        const auto sb_dmr_plan = can_sb_dmr
+        auto sb_dmr_plan = can_sb_dmr
             ? ds41::prefill_p16b::plan_w2_direct_mr_bands(
                   M, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, 0, 0,
                   ds41::prefill_p16b::env_w2_direct_mr_bands(), -1, sp_ranks())
             : ds41::prefill_p16b::W2DirectMrBandPlan{};
+        // Width 768 uses the band plan only in a tiled pass. p13c has its own reduce-scatter.
+        const int inter_sb = static_cast<int>(
+            ds41::tp::moe_inter_range(weights_->rank(), weights_->world_size()).size());
+        if (ds41::moe_w2::p13c_only(inter_sb, kHiddenSize) &&
+            !ds41::moe_w2::tiled_pass(inter_sb, kHiddenSize, M, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(),
+                                      sb_dmr_plan.valid, tile_moe_ready_)) {
+            sb_dmr_plan = {};
+        }
         int sb_staged_bands = 4;
         if (const int w2_l2_budget_mib = env_w2_l2_budget_mib(); w2_l2_budget_mib > 0) {
             constexpr int kNTiles256 = kHiddenSize / 256;
@@ -2150,9 +2158,15 @@ bool Ds41Tp4Runtime::forward_tokens(
                             ds41::prefill_p16b::env_w2_direct_mr_bands(), -1, sp_ranks());
                     }
                 }
-                // At width 768 only P24A can run W2, and it needs a ring slot to write to. Without both wire plans
-                // this rank votes for SingleBatch.
-                if (!four_ranks && !(agreed.wire_a.valid && agreed.wire_b.valid)) local_pp_ok = false;
+                // At width 768 only P24A can run W2, and it needs a ring slot to write to. Without its wire plans
+                // this rank votes for SingleBatch. Mode 1 has one plan for the whole chunk, in wire_a, and its
+                // W1/W3 must be P24D: no other W1/W3 kernel is tested at this width.
+                if (!four_ranks) {
+                    const bool mode1 = pp_sel.selected_mode == ds41::pingpong::PingPongMode::kAttnPingPongUnifiedMoe;
+                    const bool wires_ok = agreed.wire_a.valid &&
+                        (mode1 ? tile_moe_ready_ && M >= ds41::prefill_w1w3_p24d::kW1W3P24dMinMAuto : agreed.wire_b.valid);
+                    if (!wires_ok) local_pp_ok = false;
+                }
                 pp_agreed_w2_plan_ = agreed;
                 pp_wire = ds41::prefill_swa_boundary::encode_ordinary_split_w2_wire(
                     ma, mb, static_cast<int>(pp_sel.selected_mode),

@@ -1941,10 +1941,14 @@ bool Ds41Tp4Runtime::init(
             (void)ensure_pingpong_scratch(std::max(plan.split.a_tokens, plan.split.b_tokens), &pp_err);
         }
     }
+    init_tile_moe();
     if (W == 3 && comm_.sp_prefill_enabled) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d split prefill (ping-pong, paired 32K, decoupled W2): %s\n", weights_->rank(),
                      split_prefill_ok() ? "on"
                                         : "off, it needs the Direct-MR GPU ring and the 768-column prefill MoE kernels");
+        std::fprintf(stderr, "[ds41_tp4] rank=%d single-batch prefill MoE above %d rows: %s\n", weights_->rank(),
+                     ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(),
+                     tile_moe_ready_ && comm_.w2_direct_mr_enabled ? "tiled (P24D, P24A)" : "p13c");
     }
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
@@ -3020,6 +3024,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_moe_tile_ei_); freep(d_moe_tile_moff_); freep(d_moe_num_tiles_);
     freep(d_p16a_work_items_); freep(d_p16a_num_work_);
     p16a_work_cap_ = 0;
+    tile_moe_ready_ = false;
     freep(d_moe_sparse_ei_); freep(d_moe_num_sparse_);
     freep(d_moe_dense_tile_ei_); freep(d_moe_dense_tile_moff_); freep(d_moe_num_dense_tiles_);
     free_arena_member(d_shared_gate_); free_arena_member(d_shared_up_); free_arena_member(d_shared_act_);
