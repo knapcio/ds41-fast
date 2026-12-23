@@ -974,7 +974,7 @@ public:
     }
 
 private:
-    static constexpr int kLead = 4;
+    static constexpr int kLead = 0;
     std::array<std::atomic<int>, W> done_{};
 };
 
@@ -1106,7 +1106,8 @@ void test_prefill_rs(Ring3& g) {
                             ds41_ring_reduce_rs_f32_to_bf16_kernel<W><<<kRankCtas, 256, 0, s>>>(g.ctrl(r), x, bf(y), part, off, n, lag, g.ds(r));
                         };
                         send(0);
-                        for (size_t c = 0; c + 1 < chunks; ++c) { send(c + 1); read(c, 1); sub.step(r); }
+                        sub.step(r);
+                        for (size_t c = 0; c + 1 < chunks; ++c) { send(c + 1); sub.step(r); read(c, 1); sub.step(r); }
                         read(chunks - 1, 0);
                     } else if (path == RsPath::Bands || path == RsPath::BandsLag1 || path == RsPath::BandsSplit) {
                         const bool lag1 = path != RsPath::Bands;
@@ -1118,6 +1119,7 @@ void test_prefill_rs(Ring3& g) {
                         for (int b = 0; b < B; ++b) {
                             produce(r, x, b, uint32_t(b), part_of(b), p);
                             ds41_ring_signal_ready_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u, flags, g.ds(r), b);
+                            sub.step(r);
                             if (lag1 && b + 2 < B) reserve(r, s, uint32_t(b + 2), part_of(b + 2), 2);
                             if (!lag1 && b + 1 < B) reserve(r, s, uint32_t(b + 1), part_of(b + 1));
                             if (!lag1) wait_reduce(r, part_of(b), y, b, 0);
@@ -1136,6 +1138,7 @@ void test_prefill_rs(Ring3& g) {
                             produce(r, x, b, 0, o, plan);
                             if (reuse && late) GPU(cudaStreamWaitEvent(s, rx[r][slot], 0));
                             ds41_ring_signal_ready_decoupled_kernel<<<1, 1, 0, s>>>(g.ctrl(r), Op::PREFILL_RS_F32_TO_BF16, q, 4u, flags, g.ds(r), 0, slot);
+                            sub.step(r);
                             GPU(cudaEventRecord(w2[r][slot], s));
                             GPU(cudaStreamWaitEvent(comm[r], w2[r][slot], 0));
                             if (r == slow && band % 8 == 5) GPU(cudaLaunchHostFunc(comm[r], sleep_20ms, nullptr));
