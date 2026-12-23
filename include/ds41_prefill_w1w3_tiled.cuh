@@ -322,7 +322,9 @@ DS41_W1W3_P24D_HD void preload_mode1_words(
 ) noexcept {
     const int nbytes = mode1_payload_bytes(k_blks);
     if (nbytes == 20) {
+#if defined(__CUDA_ARCH__)
         #pragma unroll
+#endif
         for (int j = 0; j < 5; ++j) {
             const int off = j * 4;
             hw[j] = static_cast<uint32_t>(ld_u8(payload + off))
@@ -332,7 +334,9 @@ DS41_W1W3_P24D_HD void preload_mode1_words(
         }
         return;
     }
+#if defined(__CUDA_ARCH__)
     #pragma unroll
+#endif
     for (int j = 0; j < 5; ++j) {
         const int off = j * 4;
         uint32_t w = 0u;
@@ -342,7 +346,9 @@ DS41_W1W3_P24D_HD void preload_mode1_words(
               | (static_cast<uint32_t>(ld_u8(payload + off + 2)) << 16)
               | (static_cast<uint32_t>(ld_u8(payload + off + 3)) << 24);
         } else {
+#if defined(__CUDA_ARCH__)
             #pragma unroll
+#endif
             for (int b = 0; b < 4; ++b) {
                 if (off + b < nbytes) {
                     w |= static_cast<uint32_t>(ld_u8(payload + off + b)) << (b * 8);
