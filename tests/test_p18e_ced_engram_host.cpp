@@ -533,11 +533,14 @@ static void test_pass25a_decode_engram_helpers() {
     // Default: from 640 rows on SP Sparse A2A instead of compact AllGather, with and without BINV=1.
     unsetenv("DS41_SP_MIN_M");
     for (const bool binv : {false, true}) {
-        const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(binv);
+        const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(binv, 4);
         assert(can_use_compact_roce_m(639, sp_min) == true);
         assert(can_use_compact_roce_m(640, sp_min) == false);
         assert(can_use_compact_roce_m(800, sp_min) == false);
     }
+    // Three ranks run SP from 256 rows, so the compact AllGather ends there.
+    assert(can_use_compact_roce_m(255, ds41::prefix_resume::sp_min_rows_from_env(true, 3)));
+    assert(!can_use_compact_roce_m(256, ds41::prefix_resume::sp_min_rows_from_env(true, 3)));
 
     // 5. Pass 26D: Compact 268B wire round-trip at M=403 (9,672 total rows, 2.59 MiB << 16 MiB MR)
     {

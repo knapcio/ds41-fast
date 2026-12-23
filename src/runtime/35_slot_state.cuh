@@ -689,7 +689,7 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
                           static_cast<bool>(comm_.reducescatter_f32_to_bf16) &&
                           static_cast<bool>(comm_.allgather_bytes);
     th.sp_min_m = sp_avail
-        ? ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0)
+        ? ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0, sp_ranks())
         : std::numeric_limits<int32_t>::max();
     // Ping-pong and single-batch prefill give the same bits from kKernelClassMinRows rows on
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:

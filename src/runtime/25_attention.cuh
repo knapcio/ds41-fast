@@ -303,9 +303,14 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         if (cqsp_fatal) return false;
     }
     const int cqsp64_max_m_alloc = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
+    // Token-owner attention of a block-split chunk. Four ranks: encoder layers only, because Cyclic-4 has its own path
+    // for L20..L36 below. Three ranks crop the decoder tail in blocks, so they take the block path there as well.
+    // The 64-head weights are those of the unsharded pack, already in memory. DS41_DEC_CQSP64=0 turns that part off.
+    const bool cq_block_ready =
+        (env_enc_cqsp64() && enc_cqsp64_layer_ready(layer_id)) ||
+        (!tp_policy_.cyclic4_tail && ds41::prefill_cqsp64::env_dec_cqsp64_enabled() && dec_cqsp64_layer_ready(layer_id));
     const bool use_enc_cqsp64 =
-        sp_active && (!sp_cyclic4) && (M_q == M) && sp_world_ok() && env_enc_cqsp64() &&
-        enc_cqsp64_layer_ready(layer_id) &&
+        sp_active && (!sp_cyclic4) && (M_q == M) && sp_world_ok() && cq_block_ready &&
         ds41::prefill_cqsp64::cqsp64_scratch_fits(M_sp_stride, M_sp_stride, cqsp64_max_m_alloc, W) &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0) &&
         !(env_batch_invariant_exact() > 0 && !force_prefill_kernels && M <= 1024);

@@ -194,6 +194,11 @@ public:
                 roce_chunk_bytes_ = std::min(static_cast<size_t>(bytes), kRoceBufBytes);
             }
         }
+        tp3_ag_chunk_bytes_ = ds41::comm::tp3_ag_chunk_bytes(world_size, std::getenv("DS41_TP3_AG_CHUNK_KB"));
+        if (tp3_ag_chunk_bytes_ != 0u) {
+            std::fprintf(stderr, "[ds41_engine] rank=%d DS41_TP3_AG_CHUNK_KB=%zu: long prefill all-gathers run in equal rounds of at most this size\n",
+                         rank, tp3_ag_chunk_bytes_ / 1024u);
+        }
         w2_comm_blocks_ = 8; // Pass 14D (Pass 13E GB10 receipt): 8 comm_stream_ CTAs matching 8 reserved SMs -> 100% overlap!
         w2_comm_blocks_env_set_ = false;
         if (const char* ew2 = std::getenv("DS41_W2_COMM_BLOCKS"); ew2 && ew2[0] != '\0') {
@@ -4697,6 +4702,7 @@ public:
     }
 
     ds41::comm::DecodeRsagMinBytes decode_rsag_min_bytes() const noexcept { return decode_rsag_min_; }
+    size_t tp3_ag_chunk_bytes() const noexcept { return tp3_ag_chunk_bytes_; }
 
 private:
     bool connect_control_sockets(
@@ -7532,7 +7538,8 @@ private:
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
     // Pass 9B/9D/11A: 100% Async GPU-Polled 1-Hop Direct-MR Ring Byte AllGather (`ALLGATHER_BYTES_1HOP`):
     //   - ZERO `cudaStreamSynchronize(stream)` calls!
-    //   - Chunks over `min(roce_chunk_bytes_, min(kRingSlotTxBytes, kRingSlotRxBytes))` (default 8 MiB).
+    //   - Chunks over `min(roce_chunk_bytes_, min(kRingSlotTxBytes, kRingSlotRxBytes))` (default 12 MiB), with
+    //     three ranks over at most `tp3_ag_chunk_bytes_` (default 4 MiB).
     //   - Uses 2-stage 3-slot software pipelining (`seq_lag=1`) when `num_chunks >= 2`.
     //   - Skips unpacking `self_rank`'s quarter when `d_in_quarter == d_out_full + self_rank * quarter_bytes`
     //     (-25% AG unpack DRAM traffic!).
@@ -7556,8 +7563,10 @@ private:
 
         ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
         ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
-        const size_t slot_cap_bytes = std::min(
-            roce_chunk_bytes_, std::min(kRingSlotTxBytes, kRingSlotRxBytes));
+        // Three ranks cut a long part into equal shorter rounds (DS41_TP3_AG_CHUNK_KB), so that a round is on the
+        // wire while the next one is staged and the last one unpacked. Four ranks have tp3_ag_chunk_bytes_ == 0.
+        const size_t slot_cap_bytes = ds41::comm::ring_ag_round_bytes(quarter_bytes,
+            std::min(roce_chunk_bytes_, std::min(kRingSlotTxBytes, kRingSlotRxBytes)), tp3_ag_chunk_bytes_);
         if (!d_ctrl || slot_cap_bytes == 0u) {
             poisoned_ = true;
             return false;
@@ -9947,6 +9956,7 @@ private:
     size_t                             ring_rsbal_min_bytes_    = ds41::comm::kGpuDirectRingRsbalMinBytes;
     size_t                             ring_pairwise_min_bytes_ = ds41::comm::kGpuDirectRingPairwiseMinBytes;
     size_t                             roce_chunk_bytes_        = 12u * 1024u * 1024u;
+    size_t                             tp3_ag_chunk_bytes_      = 0u;
     int                                w2_comm_blocks_          = 8;
     bool                               w2_comm_blocks_env_set_  = false;
     const void*                        next_l2_pf_ptr0_         = nullptr;

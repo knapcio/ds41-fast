@@ -1931,7 +1931,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             (pp_agreed_w2_plan_.active &&
              pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
                 ? ((mb.idx == 0) ? pp_agreed_w2_plan_.m2_use_p13c_a : pp_agreed_w2_plan_.m2_use_p13c_b)
-                : ((mb.m <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
+                : ((mb.m <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(W)) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
         const int a4_mt = 128;
         const bool p15q_ok = (!use_p13c) && env_prefill_opt_enabled() && (env_batch_invariant_exact() == 0 || mb.m > 1024);
         const bool use_m96 = p15q_ok && env_prefill_w1w3_m96() && (mb.m >= 1024) && ((I_rank % 192) == 0) && ((H % 128) == 0);
@@ -2639,7 +2639,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (pp_prof.active()) pp_prof.gates().packed_layers += use_zero_unpack_L;
         const auto local_b = ds41::pingpong::local_b_rows(Mb, R,
             run_shared && use_zero_unpack_L && is_hybrid_16k && comm_.allgather_skips_inplace_self &&
-            env_flag_with_alias("DS41_PP_LOCAL_B", nullptr, reuse.native_p24a || p39e_overlap), W);
+            env_flag_with_alias("DS41_PP_LOCAL_B", nullptr,
+                ds41::pingpong::local_b_default(W, reuse.native_p24a, p39e_overlap)), W);
         auto shared_packed_b = [&](int first, int count) {
             if (count <= 0) return;
             const auto* x = mbB.moe_ag_buf + size_t(first) * kPpMoeAgRowBytes;
@@ -2892,7 +2893,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             (pp_agreed_w2_plan_.active &&
                              pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
                                 ? pp_agreed_w2_plan_.m2_use_p13c_a
-                                : ((Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
+                                : ((Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(W)) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
                         pp_csr_pack_for(mbA.eids, mbA.rw, Ma, I_rank, use_p13c_a);
                     }
                     if (run_shared) {
@@ -3007,7 +3008,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         (pp_agreed_w2_plan_.active &&
                          pp_agreed_w2_plan_.mode == ds41::pingpong::PingPongMode::kFullPingPong)
                             ? pp_agreed_w2_plan_.m2_use_p13c_a
-                            : ((Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m()) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
+                            : ((Ma <= ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(W)) && tc_dec && env_decode_moe_opt() && (I_rank == 576 || I_rank == 512));
                     pp_csr_pack_for(mbA.eids, mbA.rw, Ma, I_rank, use_p13c_a);
                 }
                 if (run_shared) {

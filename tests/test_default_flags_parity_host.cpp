@@ -335,11 +335,12 @@ int main() {
                                              {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {
         if (text) setenv("DS41_SP_MIN_M", text, 1);
         else      unsetenv("DS41_SP_MIN_M");
-        assert(ds41::prefix_resume::sp_min_rows_from_env(false) == binv0);
-        assert(ds41::prefix_resume::sp_min_rows_from_env(true) == binv1);
+        assert(ds41::prefix_resume::sp_min_rows_from_env(false, 4) == binv0);
+        assert(ds41::prefix_resume::sp_min_rows_from_env(true, 4) == binv1);
     }
     unsetenv("DS41_SP_MIN_M");
-    assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true));
+    assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true, 4));
+    assert(ds41::prefix_resume::sp_min_rows_from_env(true, 3) == 256 && ds41::prefix_resume::sp_min_rows_from_env(false, 3) == 640);
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},

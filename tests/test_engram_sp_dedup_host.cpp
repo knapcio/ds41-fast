@@ -291,6 +291,15 @@ int main() {
     REQUIRE(foreign_rows(4077, false, false, tok) > 0); // the chunk seen on four nodes fails without the guard
     REQUIRE(foreign_rows(4077, true, false, tok) == 0); // its rank-aligned blocks hold one rank's rows only
     int exposed = 0, exposed_from_4096 = 0;
+    // Three ranks run SP from 256 rows by default, four from 640.
+    unsetenv("DS41_FORCE_PREFILL_FAST");
+    unsetenv("DS41_SP_MIN_M");
+    const int first3 = ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true, 3);
+    REQUIRE(first3 == 256);
+    for (int M = first3; M < ds41::prefix_resume::kSpMinRows; ++M) {
+        REQUIRE_M(foreign_rows(M, false, true, tok, 3) == 0, M);
+        REQUIRE_M(foreign_rows(M, true, true, tok, 3) == 0, M);
+    }
     const int first = ds41::prefix_resume::kSpMinRows;
     for (int M = first; M <= kMaxM; ++M) {
         const bool old_bad = M % 4 == 1 || (M >= 4060 && M <= 4120) ? foreign_rows(M, false, false, tok) > 0 : false;

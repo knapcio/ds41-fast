@@ -10,6 +10,7 @@
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_moe_w2_geom.hpp"
 #include "ds41_prefill_cqsp64_enc.cuh"
+#include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_pingpong.hpp"
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -248,6 +250,110 @@ void test_w2_band_exchange() {
     std::printf("[PASS] W2 band exchange: rows in place, summed as (r0 + r1) + r2\n");
 }
 
+// Three ranks compute their own third of B early. An expert row has 24 scale bytes at width 768 and 18 at 576.
+void test_local_b() {
+    static_assert(ds41::moe_w2::kTp3InterPerRank / 32 == 24 && 576 / 32 == 18);
+    const auto split = [](int m) { return pp::select_pingpong_mode(config(m)).split; };
+    CHECK(split(9600).b_tokens == 4608 && tp::sp_stride(4608, W) == 1536);
+    CHECK(split(16384).b_tokens == 7168 && tp::sp_stride(7168, W) == 2390 && (2390 & 7) != 0);
+    int with = 0;
+    for (int m = 8193; m <= 16384; ++m) {
+        const auto s = split(m);
+        const int mb = s.b_tokens, q = int(tp::sp_stride(mb, W));
+        int next = 0;
+        for (int r = 0; r < W; ++r) {
+            CHECK(pp::local_b_rows(mb, r, false, W).count == 0);
+            const auto b = pp::local_b_rows(mb, r, true, W);
+            CHECK(b.count > 1024 && b.first == next && b.count == int(tp::sp_rows(mb, r, W).size())); // the rows this rank sends
+            next += b.count;
+            // The prefix, the local part and the rest start on 16-byte boundaries of the FP8 and the scale output.
+            for (const int row : {s.a_tokens, s.a_tokens + b.first, s.a_tokens + b.first + (r < W - 1 ? b.count : 0)})
+                CHECK((size_t(row) * 24u) % 16u == 0u && (size_t(row) * 768u) % 16u == 0u);
+        }
+        CHECK(next == mb && q % 2 == 0);
+        ++with;
+    }
+    CHECK(with == 8192);
+    CHECK(pp::local_b_rows(3072, 0, true, W).count == 0 && pp::local_b_rows(3078, 0, true, W).count == 1026); // over 1,024 each
+    // Four ranks keep the old rule for every size: a stride that divides by 8.
+    for (int mb = 1; mb <= 16384; ++mb) {
+        const int q = (mb + 3) / 4;
+        const bool want = (q & 7) == 0 && mb - 3 * q > 1024;
+        for (int r = 0; r < 4; ++r) {
+            const auto b = pp::local_b_rows(mb, r, true, 4);
+            CHECK(want ? b.first == r * q && b.count == (r == 3 ? mb - 3 * q : q) : b.count == 0);
+            const auto d = pp::local_b_rows(mb, r, true);
+            CHECK(d.first == b.first && d.count == b.count);
+        }
+    }
+    for (const bool p24a : {false, true}) for (const bool p39e : {false, true}) {
+        CHECK(pp::local_b_default(4, p24a, p39e) == (p24a || p39e));
+        CHECK(pp::local_b_default(W, p24a, p39e));
+    }
+    std::printf("[PASS] local part of B: strides 1536 (9600 rows) and 2390 (16384 rows), four ranks as before\n");
+}
+
+// DS41_TP3_AG_CHUNK_KB: the rounds of a prefill all-gather cover every byte once, fit a ring slot and are nearly equal.
+void test_ag_rounds() {
+    constexpr size_t kMiB = 1u << 20, kSlot = 12u * kMiB;
+    CHECK(ring::tp3_ag_chunk_bytes(W, nullptr) == 4u * kMiB && ring::tp3_ag_chunk_bytes(W, "") == 4u * kMiB);
+    CHECK(ring::tp3_ag_chunk_bytes(W, "0") == 0u && ring::tp3_ag_chunk_bytes(W, "3072") == 3u * kMiB);
+    CHECK(ring::tp3_ag_chunk_bytes(W, "1") == 256u * 1024u && ring::tp3_ag_chunk_bytes(W, "99999999999999999999999") == kSlot);
+    CHECK(ring::tp3_ag_chunk_bytes(W, "abc") == 4u * kMiB && ring::tp3_ag_chunk_bytes(W, "-1") == 4u * kMiB);
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "4096", "512"}) CHECK(ring::tp3_ag_chunk_bytes(4, v) == 0u);
+
+    const auto rounds = [](size_t part, size_t slot, size_t chunk) {
+        const size_t c = ring::ring_ag_round_bytes(part, slot, chunk);
+        CHECK(c > 0u && c <= slot);
+        return std::pair<size_t, size_t>{(part + c - 1u) / c, part - (part - 1u) / c * c}; // number, bytes of the last
+    };
+    // B of 16,384 rows: 12 MiB and a rest of 266 KB, which a cut at exactly 4 MiB would keep.
+    const size_t b16 = size_t(tp::sp_stride(7168, W)) * pp::kSpMoeAgRowBytes;
+    CHECK(b16 == 12848640u && b16 - kSlot == 265728u && b16 % (4u * kMiB) == 265728u);
+    CHECK((rounds(b16, kSlot, 0u) == std::pair<size_t, size_t>{2u, 265728u}));
+    CHECK(rounds(b16, kSlot, 4u * kMiB).first == 4u && rounds(b16, kSlot, 4u * kMiB).second > 3u * kMiB);
+    CHECK(rounds(size_t(3072) * pp::kSpMoeAgRowBytes, kSlot, 4u * kMiB).first == 4u); // A, 15.75 MiB
+    for (size_t part = 16u; part <= 32u * kMiB; part += 16u * 977u) {
+        CHECK(ring::ring_ag_round_bytes(part, kSlot, 0u) == kSlot); // off, and four ranks: one slot per round
+        for (const size_t chunk : {256u * size_t(1024), 3u * kMiB, 4u * kMiB, 12u * kMiB}) {
+            for (const size_t slot : {size_t(65536), 8u * kMiB, kSlot}) {
+                const size_t c = ring::ring_ag_round_bytes(part, slot, chunk), cap = std::min(slot, chunk);
+                const auto [n, last] = rounds(part, slot, chunk);
+                if (part <= cap) { CHECK(c == slot && n == 1u && last == part); continue; }
+                CHECK(c <= cap && c % 4096u == 0u && n == (part + cap - 1u) / cap && last > 0u && last <= c);
+                CHECK(c - last < n * 4096u); // no short last round
+            }
+        }
+    }
+    std::printf("[PASS] all-gather rounds: 16K sends B in 4 rounds of about 3.1 MiB, 0 and four ranks as before\n");
+}
+
+// Chunks of 385 to 1024 rows, such as four prompts of a C=4 round: a ring plan for the tiled MoE kernels, and room for
+// the 64-head attention of encoder and decoder layers.
+void test_short_chunks() {
+    namespace p24d = ds41::prefill_w1w3_p24d;
+    constexpr int kInter = ds41::moe_w2::kTp3InterPerRank, kWorkCap = 4096 * (kInter / 96);
+    const auto p13c_max = [](int world, const char* v) {
+        if (v) setenv("DS41_PREFILL_MOE_P13C_MAX_M", v, 1); else unsetenv("DS41_PREFILL_MOE_P13C_MAX_M");
+        return ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(world);
+    };
+    for (const char* v : {static_cast<const char*>(nullptr), ""}) CHECK(p13c_max(W, v) == 384 && p13c_max(4, v) == 768);
+    for (const int world : {3, 4}) CHECK(p13c_max(world, "768") == 768 && p13c_max(world, "0") == 0 && p13c_max(world, "-5") == 0);
+    const int max3 = p13c_max(W, nullptr);
+    for (int m = 256; m <= 1024; ++m) {
+        const auto p = p16b::plan_w2_direct_mr_bands(m, ds41::kHiddenSize, kSlotCap, 0, 0, 0, -1, W);
+        check_plan(p, m);
+        CHECK(ds41::moe_w2::tiled_pass(kInter, ds41::kHiddenSize, m, max3, p.valid, true) == (m > 384));
+        CHECK(p24d::use_sized_queues(m, kInter, kWorkCap, false, true) && p24d::compute_max_work_items(m, kInter) <= kWorkCap);
+        CHECK(tp::sp_rows(m, W - 1, W).size() > 0);
+    }
+    for (int m = 256; m <= 16384; ++m) {
+        const int q = int(tp::sp_stride(m, W));
+        CHECK(ds41::prefill_cqsp64::cqsp64_scratch_fits(q, q, 16384 + 4, W));
+    }
+    std::printf("[PASS] short chunks: ring plan and tiled MoE from 385 rows, CQSP-64 scratch from 256\n");
+}
+
 void test_swa_boundary() {
     constexpr int kWin = swa::kBoundaryRows;
     int plans = 0;
@@ -343,6 +449,9 @@ int main() {
     test_activation_halves_do_not_overlap();
     test_w2_plan();
     test_w2_band_exchange();
+    test_local_b();
+    test_ag_rounds();
+    test_short_chunks();
     test_swa_boundary();
     test_paired_32k();
     std::printf("test_tp3_split_prefill_host: all checks passed\n");

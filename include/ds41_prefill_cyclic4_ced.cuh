@@ -179,12 +179,15 @@ inline bool env_inline_win_prev() noexcept {
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
-inline int env_prefill_moe_p13c_max_m() noexcept {
+// Last row count at which a prefill pass keeps the p13c MoE schedule. The ranks agree on it at startup.
+inline int env_prefill_moe_p13c_max_m(int world) noexcept {
     const char* v = std::getenv("DS41_PREFILL_MOE_P13C_MAX_M");
     // Empirically optimal GB10 384-expert cold-DRAM crossover (measured on spark-02 sm_121a):
     //   M <= 768: p13c (M_TILE=16, 3 CTAs/SM) wins (-0.83 ms/L @ M=640, -0.13 ms/L @ M=763 [L34])
     //   M >  768: A4_opt<128> + p13e W2 wins at 193 GB/s cold-DRAM (env-overridable via DS41_PREFILL_MOE_P13C_MAX_M)
-    if (!v || !*v) return 768;
+    // Three ranks (expert width 768) take the tiled kernels from 385 rows. That limit is an estimate from kernel
+    // times of width 576, not a measurement on three ranks.
+    if (!v || !*v) return world == 3 ? 384 : 768;
     const int parsed = std::atoi(v);
     return (parsed < 0) ? 0 : parsed;
 }

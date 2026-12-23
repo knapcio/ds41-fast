@@ -174,7 +174,8 @@ static void test_width_rules() {
 // Single-batch prefill at width 768: tiled above the row limit of p13c, with a ring plan and ready kernels only.
 // No switch opens a third way, and the rule does not touch width 576.
 static void test_tiled_pass() {
-    constexpr int kMax = 768; // default of DS41_PREFILL_MOE_P13C_MAX_M
+    constexpr int kMax = 768; // DS41_PREFILL_MOE_P13C_MAX_M: default of four ranks, and the rollback value of three
+    constexpr int kMax3 = 384; // default of three ranks
     const auto tiled = [](int width, int M, int max, bool plan, bool ready) {
         return w2::tiled_pass(width, kHiddenSize, M, max, plan, ready);
     };
@@ -184,9 +185,15 @@ static void test_tiled_pass() {
         CHECK(!tiled(768, M, kMax, false, true) && !tiled(768, M, kMax, true, false) && !tiled(768, M, 16384, true, true));
     }
     for (const int M : {1, 128, 509, 768}) CHECK(!tiled(768, M, kMax, true, true));
+    // Four prompts of a C=4 round make one chunk of 593 rows. Without a split (no ring plan) it stays on p13c.
+    for (const int M : {385, 386, 593, 640, 768}) {
+        CHECK(tiled(768, M, kMax3, true, true) && !w2::p13c_pass(768, kHiddenSize, false, true));
+        CHECK(!tiled(768, M, kMax3, false, true) && !tiled(768, M, kMax3, true, false) && !tiled(576, M, kMax3, true, true));
+    }
+    for (const int M : {1, 128, 256, 384}) CHECK(!tiled(768, M, kMax3, true, true));
     CHECK(!tiled(768, 128, 0, true, true) && tiled(768, 129, 0, true, true));
     for (int M = 1; M <= 16384; ++M) {
-        for (const int max : {0, kMax, 2560}) {
+        for (const int max : {0, kMax3, kMax, 2560}) {
             for (const bool plan : {false, true}) for (const bool ready : {false, true}) {
                 for (const int width : {512, 576}) {
                     CHECK(!tiled(width, M, max, plan, ready));

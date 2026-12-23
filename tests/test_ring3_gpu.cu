@@ -536,6 +536,52 @@ void test_direct_wo_b(Ring3& g) {
     std::puts("[PASS] wo_b into the send slot");
 }
 
+// The rounds of DS41_TP3_AG_CHUNK_KB with the launches of ring_allgather_bytes: in place, the next round staged before
+// the last one is read, one peer at a time (path 1) or both together (path 0). A tenth of the MoE gather of the
+// second half of 16,384 rows, with a tenth of the round size: three full rounds and a slightly shorter one.
+void test_ag_rounds(Ring3& g, uint64_t seed) {
+    constexpr size_t part = 239 * 5376;
+    const size_t piece = ring_ag_round_bytes(part, size_t(12) << 20, size_t(400) << 10);
+    const size_t rounds = (part + piece - 1) / piece;
+    CHECK(rounds == 4 && part % 16 == 0 && piece % 16 == 0 && part - 3 * piece > piece / 2, "test bug: %zu rounds of %zu bytes", rounds, piece);
+    std::vector<uint16_t> want;
+    for (int r = 0; r < W; ++r) {
+        const auto v = bf16_input(seed, r, part / 2);
+        want.insert(want.end(), v.begin(), v.end());
+    }
+    for (int path = 0; path < 2; ++path) {
+        auto all = per_rank<uint16_t>(W * part / 2 + kGuard);
+        for (int r = 0; r < W; ++r) {
+            all[r].fill(0xA5);
+            const auto v = bf16_input(seed, r, part / 2);
+            GPU(cudaMemcpy(all[r].p + size_t(r) * part / 2, v.data(), part, cudaMemcpyHostToDevice));
+        }
+        for (size_t c = 0; c <= rounds; ++c) {
+            for (int r = 0; r < W; ++r) {
+                auto* const o = reinterpret_cast<uint8_t*>(all[r].p);
+                if (c < rounds) {
+                    const size_t off = c * piece, n = std::min(piece, part - off);
+                    ds41_ring_wait_send_credit_1thread_kernel<<<1, 32, 0, g.s[r]>>>(g.ctrl(r), g.ds(r));
+                    ds41_ring_stage_tx_bytes_wide_kernel<<<blocks(n / 16), 256, 0, g.s[r]>>>(o + size_t(r) * part + off, n, g.ds(r));
+                    ds41_ring_signal_ready_kernel<<<1, 1, 0, g.s[r]>>>(g.ctrl(r), Op::ALLGATHER_BYTES_1HOP, n, 1u, kFlags, g.ds(r));
+                }
+                if (c > 0) {
+                    const size_t off = (c - 1) * piece, n = std::min(piece, part - off);
+                    const uint64_t lag = c < rounds ? 1 : 0;
+                    if (path == 0) wait_flags(g, r, n, lag);
+                    for (int k = 0; k < W - 1; ++k) {
+                        if (path == 1) ds41_ring_wait_one_peer_kernel<W><<<1, 32, 0, g.s[r]>>>(g.ctrl(r), n, k, kSpins, lag, g.ds(r));
+                        ds41_ring_unpack_allgather_bytes_wide_kernel<W><<<blocks(n / 16), 256, 0, g.s[r]>>>(o, n, part, off, lag, k, k + 1, g.ds(r));
+                    }
+                }
+                GPU(cudaGetLastError());
+            }
+        }
+        g.sync("all-gather in equal rounds");
+        for (int r = 0; r < W; ++r) expect_bits(all[r].get(), want, label("AG rounds", r, part, path));
+    }
+}
+
 void test_allgathers(Ring3& g) {
     const auto gathered = [](uint64_t seed, size_t n) {
         std::vector<uint16_t> want;
@@ -624,6 +670,7 @@ void test_allgathers(Ring3& g) {
     }
     g.sync("chunked all-gather");
     for (int r = 0; r < W; ++r) expect_bits(out[r].get(), gathered(seed, half), label("chunked AG", r, half * 2));
+    test_ag_rounds(g, ++seed);
     std::puts("[PASS] BF16 and byte all-gathers");
 }
 

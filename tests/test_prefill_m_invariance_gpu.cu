@@ -227,7 +227,7 @@ struct Rig {
                 // Like the sparse store: a rank only holds its own SP quarter, the rest is zero.
                 // P1-3: Use production `ds41::pingpong::select_pingpong_mode` (asymmetric 9344+7040 on 16K!)
                 // for single-batch, 2-way ping-pong (A/B), and paired-32K (A1/B1/A2/B2).
-                const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true);
+                const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true, ds41::kWorldSize);
                 if ((sparse || engram_quarters) && batch_engram_mode) {
                     // Positions restart in every slot: the quarter goes by batch row, and only with SP.
                     CHECK_TRUE(M == chunk_rows, "a batch is fetched in one call");
@@ -1179,7 +1179,7 @@ int compare_sp(Rig& rig, const std::vector<int>& lens) {
         else if (env) setenv("DS41_SP_MIN_M", saved.c_str(), 1);
         else          unsetenv("DS41_SP_MIN_M");
     };
-    const int sp_min = pr::sp_min_rows_from_env(/*binv=*/true);
+    const int sp_min = pr::sp_min_rows_from_env(/*binv=*/true, ds41::kWorldSize);
     rig.engram_quarters = true;
     // Layers of the last forward that ran SP and Cyclic-4 SP, the same on every rank.
     auto layers = [&](bool want_sp, bool want_c4) {

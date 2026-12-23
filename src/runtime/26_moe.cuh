@@ -340,7 +340,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ds41::ced_w2_p24b::env_ced_w2_p24b(),
             ds41::ced_w2_p24b::env_ced_w2_p24b_min_m(),
             ds41::ced_w2_p24b::env_ced_w2_p24b_max_m());
-    int p13c_max_m = ds41::cyclic4_ced::env_prefill_moe_p13c_max_m();
+    int p13c_max_m = ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks());
     if (use_ced_w2_p24b) {
         p13c_max_m = 0;
     } else if (sp_cyclic4 && !ds41::ced_w2_p24b::env_ced_w2_p24b() &&

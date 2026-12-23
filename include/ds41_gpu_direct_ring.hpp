@@ -621,6 +621,33 @@ inline bool ring_wait_l2pf_after_r1(int world, const char* env) noexcept {
     return world == 3 && ds41::parse_bool_with_default(env, false);
 }
 
+// DS41_TP3_AG_CHUNK_KB: largest piece of a prefill all-gather with three ranks, in bytes. Unset, empty or not a
+// number: 4096 KiB. 0: off, one ring slot per piece as before. Otherwise 256 to 12288 KiB. Four ranks: always 0.
+// It sets the number of ring rounds, so the ranks agree on it at startup.
+inline constexpr size_t kTp3AgChunkDefaultBytes = 4096u * 1024u;
+inline size_t tp3_ag_chunk_bytes(int world, const char* env) noexcept {
+    if (world != 3) return 0u;
+    if (!env || env[0] == '\0') return kTp3AgChunkDefaultBytes;
+    size_t kb = 0u;
+    for (const char* p = env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kTp3AgChunkDefaultBytes;
+        kb = std::min<size_t>(kb * 10u + static_cast<size_t>(*p - '0'), 12288u);
+    }
+    return kb == 0u ? 0u : std::max<size_t>(kb, 256u) * 1024u;
+}
+
+// Bytes per round of an all-gather of `part_bytes` per rank. `slot_bytes`: what a ring slot takes. `ag_chunk`:
+// tp3_ag_chunk_bytes(). With 0, and for a part that fits one piece, the slot decides. Otherwise the pieces are
+// as equal as 4 KiB steps allow: a cut at 4 MiB would leave 16K prefill the same short last round of 266 KB as a
+// cut at 12 MiB.
+inline constexpr size_t ring_ag_round_bytes(size_t part_bytes, size_t slot_bytes, size_t ag_chunk) noexcept {
+    constexpr size_t kStep = 4096u;
+    const size_t cap = std::min(slot_bytes, ag_chunk) & ~(kStep - 1u);
+    if (cap == 0u || part_bytes <= cap) return slot_bytes;
+    const size_t rounds = (part_bytes + cap - 1u) / cap;
+    return ((part_bytes + rounds - 1u) / rounds + kStep - 1u) & ~(kStep - 1u);
+}
+
 // Calls f(std::integral_constant<int, W>{}) for the running world size, so launch sites pick the
 // `template <int W>` kernels in one place. The caller has already checked ring_world_supported.
 template <class F>

@@ -938,7 +938,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     static_cast<int32_t>(eng->tp4_runtime.effective_batch_invariant_exact());
                 eng->batch_invariant_exact = (batch_invariant_exact != 0);
                 const bool sp_wo_a2a = env_def_on("DS41_SP_WO_A2A");
-                const int32_t sp_min_m = static_cast<int32_t>(ExternalEngramStore::parse_sp_min_m());
+                const int32_t sp_min_m = static_cast<int32_t>(ExternalEngramStore::parse_sp_min_m(static_cast<int>(cfg->world_size)));
                 const ds41::comm::DecodeRsagMinBytes decode_rsag_min = eng->cluster.decode_rsag_min_bytes();
                 const bool pdl_fused_epilogue = env_def_on("DS41_PDL_FUSED_EPILOGUE");
                 const bool dspark_body_opt    = eng->tp4_runtime.dspark_body_opt_enabled();
@@ -1131,6 +1131,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     constexpr uint64_t ring3_rev = ds41::comm::kRing3WireRev;
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &ring3_rev, sizeof(ring3_rev));
+                    // The number of rounds of a prefill all-gather.
+                    const uint64_t ag_chunk = eng->cluster.tp3_ag_chunk_bytes();
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &ag_chunk, sizeof(ag_chunk));
                 }
                 {
                     // Fold effective concurrent-unification settings (0ULL when off -> frozen v0.9.0 digest).

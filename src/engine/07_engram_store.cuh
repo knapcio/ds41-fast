@@ -141,10 +141,10 @@ public:
 
     // The SP threshold of Ds41Tp4Runtime::forward_tokens, so the store never sends quarters (SP Sparse
     // A2A) of a chunk that the runtime runs replicated.
-    static int parse_sp_min_m() noexcept {
+    static int parse_sp_min_m(int world) noexcept {
         const char* bi = std::getenv("DS41_BATCH_INVARIANT_EXACT");
         const int binv = (!bi || !*bi) ? 1 : std::atoi(bi);
-        return ds41::prefix_resume::sp_min_rows_from_env(binv > 0);
+        return ds41::prefix_resume::sp_min_rows_from_env(binv > 0, world);
     }
 
     uint64_t hash_digest() const noexcept {
@@ -201,7 +201,7 @@ public:
         sparse_a2a_enabled_ = parse_sparse_a2a_enabled();
         gpu_dequant_enabled_ = ds41::engram::engram_gpu_dequant_enabled_from_env();
         lookahead_enabled_ = ds41::engram::engram_lookahead_enabled_from_env();
-        sp_min_m_ = parse_sp_min_m();
+        sp_min_m_ = parse_sp_min_m(world_size);
 
         const int lids[2] = {ds41::kEngramLayers[0], ds41::kEngramLayers[1]};
         const uint64_t default_rows[2] = {
@@ -564,7 +564,7 @@ public:
     // `world` has no default: three ranks cut the chunk at other rows than four.
     static int prefetch_split(int tokens, bool block_pp, int world) {
         const char* a2a = std::getenv("DS41_SP_WO_A2A");
-        if (block_pp || tokens < parse_sp_min_m() || (a2a && *a2a && std::atoi(a2a) == 0)) return 0;
+        if (block_pp || tokens < parse_sp_min_m(world) || (a2a && *a2a && std::atoi(a2a) == 0)) return 0;
         auto cfg = ds41::pingpong::PingPongConfig::from_env();
         cfg.total_tokens = tokens;
         cfg.world_size = world;
@@ -4033,7 +4033,7 @@ private:
     bool lookahead_enabled_ = ds41::engram::engram_lookahead_enabled_from_env();
     bool par_cache_enabled_ = ds41::engram::engram_par_cache_enabled_from_env();
     bool direct_dst_enabled_ = ds41::engram::engram_direct_dst_enabled_from_env();
-    int  sp_min_m_ = parse_sp_min_m();
+    int  sp_min_m_ = ds41::prefix_resume::kSpMinRows; // init() reads the limit of its world size
     bool coalesce_enabled_ = ds41::engram::engram_coalesce_enabled_from_env();
     uint32_t coalesce_gap_pages_ = ds41::engram::engram_coalesce_gap_pages_from_env();
     ClusterMesh* cluster_ = nullptr;

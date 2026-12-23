@@ -358,7 +358,9 @@ inline constexpr size_t kSlotBytesPerRound = 12u * 1024u * 1024u;
 
 // The local B quarter is ready on the router stream. Only split the
 // strided shared GEMM if all nonempty slices keep the BINV >1024 path
-// and their output scale offsets remain 16-byte aligned (18 bytes/row).
+// and their output scale offsets remain 16-byte aligned. A row has 18 scale
+// bytes at expert width 576 (four ranks), so the stride must divide by 8. At
+// width 768 (three ranks) it has 24, and any even stride will do.
 struct LocalBRows {
     int first = 0;
     int count = 0;
@@ -367,8 +369,15 @@ struct LocalBRows {
 inline constexpr LocalBRows local_b_rows(int mb, int rank, bool skips_self, int world = kWorldSize) noexcept {
     if (!skips_self || mb <= 0 || mb > 16384 || !tp::sp_capable(world) || rank < 0 || rank >= world) return {};
     const int q = static_cast<int>(tp::sp_stride(mb, world));
-    if ((q & 7) || mb - (world - 1) * q <= 1024) return {};
+    const int mask = world == 3 ? 1 : 7;
+    if ((q & mask) || mb - (world - 1) * q <= 1024) return {};
     return {rank * q, rank == world - 1 ? mb - (world - 1) * q : q};
+}
+
+// Default of DS41_PP_LOCAL_B. Four ranks: together with one of the two schedules it was measured with. Three
+// ranks: always, because a third of B is a larger share than a quarter. It moves work of this rank only.
+inline constexpr bool local_b_default(int world, bool native_p24a, bool p39e_overlap) noexcept {
+    return world == 3 || native_p24a || p39e_overlap;
 }
 
 // Pass 21A: Asymmetric (Ma > Mb) split for Mode 4 (H16=1) to hide WAIT_moe_ag_B.
