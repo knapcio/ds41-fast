@@ -25,12 +25,12 @@ Since **v0.10.1**, Vision is **on by default** (zero-copy weights, `211.3 MiB` w
 
 ## Enable or Disable Vision
 
-Vision is enabled by default in both `scripts/cluster_4x_start.sh` and `ds41-serve`. Passing `--vision` remains accepted for backwards compatibility.
+Vision is enabled by default in both `scripts/cluster_start.sh` and `ds41-serve`. Passing `--vision` remains accepted for backwards compatibility.
 
 To disable Vision for text-only serving, pass `--no-vision` (or set `DS41_VISION=0` in `cluster.conf`):
 
 ```bash
-scripts/cluster_4x_start.sh --config cluster.conf --no-vision
+scripts/cluster_start.sh --config cluster.conf --no-vision
 ```
 
 If you run `ds41-serve` directly, pass `--no-vision` on **all four ranks** to disable it (or omit it to keep Vision on):
@@ -49,7 +49,7 @@ When Vision is enabled, at startup:
 You only need this if your pack had its vision tensors stripped. Rank 0 can load them from a separate file:
 
 ```bash
-scripts/cluster_4x_start.sh --config cluster.conf --vision-pack ~/models/ds41-pack-tp4/vision_1214.ds41
+scripts/cluster_start.sh --config cluster.conf --vision-pack ~/models/ds41-pack-tp4/vision_1214.ds41
 ```
 
 - `--vision-pack` requires Vision to be enabled and conflicts with `--no-vision` or `DS41_VISION=0`. Without it, the engine falls back to `<pack_dir>/vision_1214.ds41` when the main pack has no vision tensors.

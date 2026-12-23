@@ -265,9 +265,8 @@ DS41_TP_HD constexpr float canonical_sum(float r0, float r1, float r2, float r3,
 }
 
 // --- Engine readiness --------------------------------------------------------
-// world_size 3 runs on the generic (non sequence-parallel) route with uneven shards. It has
-// not been verified on three nodes yet, so the engine refuses it unless the operator opts in
-// with DS41_ENABLE_TP3=1 on every rank.
+// world_size 3 is experimental: the engine refuses it unless the operator opts in with
+// DS41_ENABLE_TP3=1 on every rank. What runs with three ranks is in ds41_tp_policy.hpp.
 inline constexpr const char* kEnableTp3Env = "DS41_ENABLE_TP3";
 
 // Only the exact value "1" opts in. Anything else, including unset, keeps the refusal.

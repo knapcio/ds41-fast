@@ -29,8 +29,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
     const bool tp3_opt_in = ds41::tp::parse_enable_tp3(std::getenv(ds41::tp::kEnableTp3Env));
     if (!ds41::tp::runtime_supports_world(static_cast<int>(cfg->world_size), tp3_opt_in)) {
         std::fprintf(stderr,
-                     "[ds41_engine] rank=%u world_size=%u is experimental and off by default: it has not passed a "
-                     "3-node smoke test yet. Set %s=1 on every rank to try it\n",
+                     "[ds41_engine] rank=%u world_size=%u is experimental and off by default. Set %s=1 on every rank to use it "
+                     "(scripts/cluster_start.sh does that for three hosts)\n",
                      cfg->rank, cfg->world_size, ds41::tp::kEnableTp3Env);
         return DS41_ERR_INVALID_ARG;
     }

@@ -1,4 +1,6 @@
-# Switchless Four-Spark Ring (`dgx-spark-networking`)
+# Four Sparks in a Cable Ring (TP=4, `dgx-spark-networking`)
+
+*This page has only what is specific to this ring. The steps that all topologies share are in [Running ds41-fast](running.md). With a switch, see [tp4.md](tp4.md); with three Sparks, [tp3.md](tp3.md).*
 
 **Status: strict opt-in since v0.7.4.** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
 
@@ -19,7 +21,7 @@ git clone --branch v0.8.0 https://github.com/christopherowen/dgx-spark-networkin
 make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
 ```
 
-**With the optional CUDA 13.5.79 build** (needed for the README numbers): append `SPARKNET_DIR=/path/to/dgx-spark-networking` to the 13.5 `make` line in [running.md](running.md#optional-side-by-side-cuda-13579-build-ptx-9192) and deploy `build-135/libds41_fast.so`. The command above makes a CUDA 13.0 library in `build/`.
+**With the optional CUDA 13.5.79 build** (the build behind our published numbers): append `SPARKNET_DIR=/path/to/dgx-spark-networking` to the 13.5 `make` line in [running.md](running.md#optional-side-by-side-cuda-13579-build-ptx-9192) and deploy `build-135/libds41_fast.so`. The command above makes a CUDA 13.0 library in `build/`.
 
 | `sparknet` | Use it? |
 | :--- | :--- |
@@ -40,7 +42,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
    DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_SPARKNET_MAP=/path/to/nodes-ring4.local.json SPARKNET_ROCE_PROXY_CPU=fast SPARKNET_ROCE_QP_TIMEOUT=10)
    ```
 
-5. Launch with `scripts/cluster_4x_start.sh --config cluster.conf`.
+5. Launch with `scripts/cluster_start.sh --config cluster.conf`.
 
 ### Environment variables
 
@@ -139,93 +141,7 @@ All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for ran
 
 ## Three nodes (experimental)
 
-**Status: never run on hardware.** The host tests pass and the library builds with CUDA 13.0, but nothing has run on a GPU or on three nodes yet. The engine therefore refuses `--world-size 3` unless `DS41_ENABLE_TP3=1` is set on every rank. The launcher below sets it.
-
-With three Sparks and three cables, every node is one hop from both others. This path is part of `ds41-fast` and does not use `sparknet`: leave out `SPARKNET_DIR`, `DS41_SPARKNET_MAP` and the JSON map.
-
-**Cables.** Port 0 goes to the next rank, port 1 to the previous one. Each cable needs two `/24` subnets, one per device pair:
-
-| Cable | First device pair (`rocep1s0f0` → `rocep1s0f1`) | Second device pair (`roceP2p1s0f0` → `roceP2p1s0f1`) |
-| :--- | :--- | :--- |
-| Rank 0 → 1 | `10.12.1.1` → `10.12.1.2` | `10.12.2.1` → `10.12.2.2` |
-| Rank 1 → 2 | `10.23.1.2` → `10.23.1.3` | `10.23.2.2` → `10.23.2.3` |
-| Rank 2 → 0 | `10.13.1.3` → `10.13.1.1` | `10.13.2.3` → `10.13.2.1` |
-
-**Settings that differ from four nodes:**
-
-- `DS41_PEERS` lists the three management-LAN addresses. They carry the handshakes and control traffic. The cable addresses do not work here, because no single one is reachable from both other nodes.
-- `DS41_VERBS` lists four devices in this order: two for the cable to the next rank, two for the cable to the previous rank. Both devices of a cable use the same GID index. If your ports are cabled the other way round, swap the two pairs.
-- The launcher starts with a smaller KV pool (`DS41_KV_TOKENS=2097152`) and Engram cache (`DS41_ENGRAM_CACHE_MIB=2048`), because each node holds a third of the model instead of a quarter. Raise them only after checking `MemAvailable`.
-- Every rank needs the same `DS41_PREFILL_CHUNK`. The example config sets `16384`, with the shared scratch buffers of `DS41_PF_SCRATCH=1` (also the default) to save memory. Set `8192` on every rank if a node runs short; without the variable each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start.
-- Do not set `DS41_VISION_TP=1`: it needs four ranks, and startup stops with an error. The packer rejects `--shard-vision` for the same reason. The log lists the other features that stay off (`world_size=3 (TP3) keeps these off`).
-- The 4-bit LM head (`DS41_LMHEAD_G16`) is on by default, as on four nodes. Its planes take 248.6 MB per node, and the INT8 table is not loaded. `DS41_LMHEAD_G16=0` on every rank goes back to the INT8 or BF16 head.
-- Ranks 0 and 1 hold 24 attention heads. From 8 rows on, decode runs them as two overlapping blocks of 16 heads instead of three of 8. This choice is not timed yet. `DS41_DECODE_ATTN_HEAD_SPLIT=8` goes back to blocks of 8; ranks may differ in it.
-
-**Behind a switch (`DS41_TP3_SWITCHED=1`).** For a first start on three nodes of a switched four-node cluster, without recabling. Each node uses one port, as with four nodes:
-
-```bash
-DS41_TP3_SWITCHED=1
-DS41_PEERS=RANK0_ROCE_IP:29610,RANK1_ROCE_IP:29610,RANK2_ROCE_IP:29610
-DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3
-```
-
-`DS41_PEERS` takes the RoCE addresses and `DS41_VERBS` the two devices of the connected port. Both links of a node share that port, so the all-gathers and AllReduces have half the bandwidth of the ring. Everything else, including the sums, is the same as on direct cables. All ranks must use the same value: ranks that differ refuse each other in the first handshake, before any RDMA setup. The default (unset or `0`) is the ring.
-
-**Vision.** Rank 0 encodes the images and sends the features to ranks 1 and 2 over the control connection. This needs no setting and no extra pack. With `DS41_VISION_DP=1` the three nodes share the images of a request ([vision.md](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1)). Neither has run on three nodes yet, so make the first start with `--no-vision` as shown below.
-
-**Pack.** A four-rank pack cannot be reused. The shards are uneven (24, 24 and 16 attention heads), and the engine checks them when it loads:
-
-```bash
-PACK="$HOME/models/ds41-pack-tp3"
-python3 pack/pack_model_1214.py --model-dir "$MODEL" --all-ranks --world-size 3 --out-dir "$PACK"
-python3 pack/export_aux_tables_1214.py --model-dir "$MODEL" --world-size 3 --out-dir "$PACK" --split-engram --cert-int8
-cp "$MODEL/tokenizer.json" "$PACK/tokenizer.json"
-python3 -B pack/export_engram_hash_1214.py --tokenizer "$PACK/tokenizer.json" --out-dir "$PACK"
-```
-
-Copy the files to the nodes as in [running.md](running.md#3-distribute-and-verify-each-rank), with three hosts, ranks `0 1 2` and `ds41-pack-tp3`.
-
-**Check the shards on one Spark first.** This runs all three ranks one after the other on a single GPU, without network or engine, and compares them with one rank:
-
-```bash
-make test-tp3-shard-oracle-gpu                             # synthetic weights
-make test-tp3-shard-oracle-gpu TP3_ORACLE_ARGS="$PACK"     # layers 0 and 20 of the pack; needs all three rank files
-```
-
-Projections, attention, W1/W3, logits and sampled tokens must match bit for bit. The three-way sums after `wo_b` and W2 are compared with an exact FP64 sum, and their error may be at most 1.35 times that of four ranks (1.15 is expected, because three ranks round longer partial sums). `--tp4-pack DIR` also checks that a TP4 pack of the same checkpoint holds the same weights. The test ends with the times of the expert kernels at width 768 and 576. Stop the engine on that Spark first: the test needs about 5 GB.
-
-More tests cover single parts with three-rank sizes, each on one Spark:
-
-- `make test-ring3-gpu`: the GPU ring with three ranks in one process, reductions, gathers, merges, graph replay, 40 prefill reduce-scatters in a row, and a slow and a dead rank. Run it before the first start on three nodes.
-- `make test-tp3-width-gpu`: the MoE and drafter kernels for 768-wide experts and the uneven QKV, Engram and drafter shards. Needs about 13 GB.
-- `make test-p17g-attn-swa-gpu`: the attention blocks for 24 heads.
-- `make test-tp3-lmhead-g16-gpu`: the 4-bit LM head against the BF16 head on all three vocabulary shards.
-
-`make test-tp3-prefill-moe-gpu` checks the tiled prefill MoE kernels at width 768 in the same way, on 2,732 to 16,384 rows, with width 576 as the control. Split prefill (below) uses these kernels.
-
-**Optional measurement on one Spark:** `make bench-tp3-wob-rowslices-gpu` runs for a few seconds and tells whether cutting `wo_b` by rows, with part of it computed during the network wait, would save more than 10 µs per layer. The engine does not do this yet.
-
-**Launch:**
-
-```bash
-cp scripts/cluster3.conf.example cluster3.conf   # then set hosts, peers and devices
-bash scripts/cluster_3x_start.sh --config cluster3.conf --no-vision --dry-run
-bash scripts/cluster_3x_start.sh --config cluster3.conf --no-vision
-curl -fsS http://127.0.0.1:8199/health_generate
-bash scripts/cluster_3x_stop.sh --config cluster3.conf
-```
-
-Both scripts call the four-node ones with `--world-size 3`, so all other options are the same. Every rank should log `EXPERIMENTAL world_size=3`, and later `READY engine='ds41-fast-sm121a-v0.6-tp3'`.
-
-**Sequence-parallel prefill** is on (`DS41_SP_PREFILL=1`, the default). Each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. The encoder layers use CQSP-64, which needs a pack without attention shards (the default). `DS41_SP_PREFILL=0` on every rank returns to one all-reduce of all rows per sublayer.
-
-**Split prefill** cuts a chunk of more than 8,192 rows in two, so that one half computes while the other is on the wire: 9216 + 7168 rows of 16,384. Two chunks can run as a pair (paired 32K). With three ranks it needs the Direct-MR GPU ring, and every rank logs `split prefill (...): on` or `off` at startup. When it is off a chunk runs as one batch.
-
-**Engram rows in sharded prefill.** Each rank gets only the rows of its own third, as packed 268-byte entries: about 11 MiB per peer and layer for 16,384 rows, instead of 192 MiB for the full BF16 rows. The rows travel over the host links, so the engine thread sends them, and `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows. The Engram blocks follow the thirds (`DS41_ENGRAM_SP_GRID=1`, the default).
-
-**Expect it to be slower than four ranks** (not measured yet). The two- and four-wave sends stay off. Output is not expected to match a four-node run bit for bit, because the partial sums are split differently.
-
-**Rank 2 has less to do** (16 attention heads, the others 24). `DS41_TP3_RANK2_BALANCE=1` on all three ranks gives it more of the attention mHC and of layer 14's Engram projection, with identical output. It is off by default, needs the GPU ring and has not been timed; see [tuning.md](tuning.md).
+Three Sparks form a ring with three cables. That path is built into `ds41-fast` and does not use `sparknet`. Cables, settings and status are in [Three Sparks (TP=3)](tp3.md).
 
 ## Verify (four nodes)
 
