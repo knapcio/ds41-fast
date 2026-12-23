@@ -68,7 +68,7 @@ void test_binv_cosched_policy_and_grid() {
 void test_one_wave_grid() {
     using namespace ds41::decode_fused;
 
-    assert(parse_router_one_wave(nullptr) == 1u && parse_router_one_wave("") == 1u);
+    assert(parse_router_one_wave(nullptr) == 3u && parse_router_one_wave("") == 3u);
     for (unsigned v = 0; v <= 3u; ++v) {
         const char text[] = {static_cast<char>('0' + v), '\0'};
         assert(parse_router_one_wave(text) == v);

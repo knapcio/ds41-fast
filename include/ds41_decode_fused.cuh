@@ -224,11 +224,11 @@ inline BinvCoschedGridSpec compute_binv_cosched_grid(
 // and the switch is not part of the startup agreement.
 enum class CoschedGrid { Base, Five, Wide16 };
 
-// DS41_TP3_ROUTER_ONE_WAVE, a sum: 1 = Five for 1..16 rows (default), 2 = Wide16 for 17..32 rows. 0 = off.
+// DS41_TP3_ROUTER_ONE_WAVE, a sum: 1 = Five for 1..16 rows, 2 = Wide16 for 17..32 rows. Default 3 (both), 0 = off.
 inline constexpr unsigned kOneWaveFive = 1u, kOneWaveWide16 = 2u;
 
 inline constexpr unsigned parse_router_one_wave(const char* v) noexcept {
-    if (!v || !*v) return kOneWaveFive;
+    if (!v || !*v) return kOneWaveFive | kOneWaveWide16;
     return (v[0] >= '0' && v[0] <= '3' && v[1] == '\0') ? static_cast<unsigned>(v[0] - '0') : 0u;
 }
 
