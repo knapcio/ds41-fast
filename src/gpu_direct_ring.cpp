@@ -1,5 +1,5 @@
 #include "ds41_gpu_direct_ring.hpp"
-#include "ds41_gpu_direct_ring.hpp"
+#include "ds41_roce_td_verbs.hpp"
 #include "ds41_ring4_paired_rs.hpp"
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_gb10_affinity.hpp"
@@ -1070,19 +1070,11 @@ GpuDirectRingProxy::~GpuDirectRingProxy() {
 
 // GB10 CPU topology: Cortex-A725 efficiency cores are 0..4, 10..14;
 // Cortex-X925 performance cores are 5..9, 15..19.
-// Checks DS41_RING_PIN_CPU first, then DS41_PIN_CPU.
+// Stage B W4 (Hector Isaza / @making 0068, Robert Hattala TF_RDMA_PROXY_CPU):
+// Checks DS41_RDMA_PROXY_CPU first (supports core ID or "a725"/"auto"), then
+// DS41_RING_PIN_CPU, then SPARKNET_ROCE_PROXY_CPU, then DS41_PIN_CPU.
 int GpuDirectRingProxy::parse_pin_cpu_env() noexcept {
-    auto parse_one = [](const char* name) noexcept -> int {
-        const char* env = std::getenv(name);
-        if (!env || env[0] == '\0') return -1;
-        char* end = nullptr;
-        long val = std::strtol(env, &end, 10);
-        if (end == env || *end != '\0' || val < 0 || val > 4096) return -1;
-        return static_cast<int>(val);
-    };
-    const int ring_pin = parse_one("DS41_RING_PIN_CPU");
-    if (ring_pin >= 0) return ring_pin;
-    return parse_one("DS41_PIN_CPU");
+    return resolve_rdma_proxy_cpu_env();
 }
 
 size_t GpuDirectRingProxy::parse_rsbal_min_bytes_env(int world) noexcept {
@@ -2659,7 +2651,13 @@ void GpuDirectRingProxy::thread_main() {
 
     uint64_t expected_seq = cfg_.initial_seq + 1ull; // Unsigned wraparound safe
     uint32_t slot_idx     = 0u;                      // Strict 0 -> 1 -> 2 -> 0 cadence
-    auto last_active_tp   = std::chrono::steady_clock::now();
+    auto now_ns = []() noexcept -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const RoceNapConfig nap_cfg = parse_roce_nap_config_env(cfg_.idle_spin_ns, cfg_.idle_sleep_us);
+    RoceIdleNapController nap_ctrl(nap_cfg, now_ns());
     uint32_t empty_spins  = 0u;
     uint32_t reap_div     = 0u;
     const bool wfet_on    = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitProxy);
@@ -2706,7 +2704,7 @@ void GpuDirectRingProxy::thread_main() {
             slot_idx = (slot_idx + 1u) % kGpuDirectRingSlots;
             empty_spins = 0u;
             reap_div = 0u;
-            last_active_tp = std::chrono::steady_clock::now();
+            nap_ctrl.on_activity(now_ns());
             if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
             continue;
         }
@@ -2725,15 +2723,9 @@ void GpuDirectRingProxy::thread_main() {
         // on slot.gpu_ready_seq so GPU NVLink-C2C stores wake the core in hardware.
         if (wfet_on && total_pending_sends_ == 0u &&
             (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
-            const auto now = std::chrono::steady_clock::now();
-            const uint64_t idle_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_active_tp).count()
-            );
-            if (idle_ns >= cfg_.idle_spin_ns) {
+            const uint32_t sleep_us = nap_ctrl.evaluate_idle_us(now_ns(), total_pending_sends_);
+            if (sleep_us > 0u) {
                 idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
-                const uint32_t sleep_us = (cfg_.idle_sleep_us > 0u && idle_ns >= 2000000000ull)
-                    ? std::max<uint32_t>(cfg_.idle_sleep_us, 1000u)
-                    : cfg_.idle_sleep_us;
                 std::unique_lock<std::mutex> lk(wake_mtx_);
                 wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
                     return stop_requested_.load(std::memory_order_acquire);
@@ -2744,18 +2736,13 @@ void GpuDirectRingProxy::thread_main() {
             continue;
         }
 
-        // Active low-latency spin while busy (or while Direct-MR Send CQEs are still draining!);
-        // back off to 0% CPU sleep after idle_spin_ns (default 50 ms in engine, 2 ms in unit tests) once all sends have retired.
+        // Adaptive idle RDMA proxy nap (Ash Hart / TensorFold `roce_nap.zig`):
+        // hot-spin during `spin_grace_ns` (or while send CQEs are draining), then transition
+        // cleanly to light nap (20..100 us) and deep nap (>= 2 s) for cool GB10 thermals.
         if (total_pending_sends_ == 0u && (++empty_spins & 255u) == 0u) {
-            const auto now = std::chrono::steady_clock::now();
-            const uint64_t idle_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_active_tp).count()
-            );
-            if (idle_ns >= cfg_.idle_spin_ns) {
+            const uint32_t sleep_us = nap_ctrl.evaluate_idle_us(now_ns(), total_pending_sends_);
+            if (sleep_us > 0u) {
                 idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
-                const uint32_t sleep_us = (cfg_.idle_sleep_us > 0u && idle_ns >= 2000000000ull)
-                    ? std::max<uint32_t>(cfg_.idle_sleep_us, 1000u)
-                    : cfg_.idle_sleep_us;
                 std::unique_lock<std::mutex> lk(wake_mtx_);
                 wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
                     return stop_requested_.load(std::memory_order_acquire);

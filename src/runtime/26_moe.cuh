@@ -309,6 +309,16 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 "tp2 canonical_combine_f32", err_out)) {
             return false;
         }
+        // Stage B W4 (MiaAI-Lab 0030/0038/0110, Apache-2.0): discard dead intermediate MoE
+        // SwiGLU FP8/scale scratch from GB10 L2 after final W2 read (sm_120+ guarded, 0-ULP).
+        const size_t dead_act_bytes = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank);
+        const size_t dead_sc_bytes  = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank / 32);
+        if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_fp8_, dead_act_bytes, stream_),
+                        "tp2 discard dead moe_act_fp8 L2", err_out) ||
+            !check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_sc_, dead_sc_bytes, stream_),
+                        "tp2 discard dead moe_act_sc L2", err_out)) {
+            return false;
+        }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_promote_staging_to_resident(
                 tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_, tp2_gpu_fault_dev_,
                 /*hot_slot_ptrs=*/nullptr, d_cold_ptrs_mut, d_tp2_promo_barrier_,
@@ -538,6 +548,15 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 win_sh_ptr, d_tp2_partials_, win_out_ptr,
                 sub_m, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
                 "tp2 pf canonical_combine_f32", err_out)) {
+            return false;
+        }
+        // Stage B W4 (MiaAI-Lab 0030/0038/0110): discard dead window SwiGLU scratch in L2 (sm_120+).
+        const size_t pf_dead_act_bytes = static_cast<size_t>(sub_m) * kTopK * static_cast<size_t>(I_rank);
+        const size_t pf_dead_sc_bytes  = static_cast<size_t>(sub_m) * kTopK * static_cast<size_t>(I_rank / 32);
+        if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_fp8_, pf_dead_act_bytes, stream_),
+                        "tp2 pf discard dead moe_act_fp8 L2", err_out) ||
+            !check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_sc_, pf_dead_sc_bytes, stream_),
+                        "tp2 pf discard dead moe_act_sc L2", err_out)) {
             return false;
         }
     }
