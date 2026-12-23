@@ -1262,7 +1262,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 return false;
             }
         }
-        if (!idx_wqb_l2pf_join_guard.join(err_out, "idx_wq_b l2pf side join")) {
+        if (!idx_wqb_l2pf_join_guard.join()) {
+            if (err_out) *err_out = "idx_wq_b l2pf side join failed";
             return false;
         }
 

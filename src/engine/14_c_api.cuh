@@ -353,7 +353,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     vhooks && vhooks->attach_pack_slices_for_owner) {
                     std::string voff_err;
                     const bool voff_ok = vhooks->attach_pack_slices_for_owner(
-                        eng, cfg->pack_path, hdr.checkpoint_sha256,
+                        eng.get(), cfg->pack_path, hdr.checkpoint_sha256,
                         ::ds41::vision_offload::env_vision_idle_unload_sec(), &voff_err);
                     if (voff_ok) {
                         std::fprintf(stderr,
