@@ -5772,6 +5772,8 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     return world == 3 ? pick(std::integral_constant<int, 3>{}) : pick(std::integral_constant<int, 4>{});
 }
 
+// `c_row_stride`: elements from one output row to the next, 0 for N. A caller that computes only some of the
+// heads writes them straight into the rows of the full query buffer.
 inline cudaError_t launch_wq_b_rope_p12(
     const uint8_t* qr_fp8, const uint8_t* qr_sc,
     const uint8_t* W_fp8, const uint8_t* W_sc,
@@ -5779,8 +5781,10 @@ inline cudaError_t launch_wq_b_rope_p12(
     const int32_t* positions, const float* freqs32, cudaStream_t stream,
     int pdl_override = -1,
     DenseLoad load = dense_load_mode(),
-    unsigned m32 = m32_fast::mask()
+    unsigned m32 = m32_fast::mask(),
+    int c_row_stride = 0
 ) {
+    const int c_stride = c_row_stride > 0 ? c_row_stride : N;
     const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((N | w_row_off) & 31) ? DenseLoad::P12 :
         dense_load_for_buffers(load, M, K, 8, qr_fp8, qr_sc, W_fp8, W_sc,
@@ -5795,7 +5799,7 @@ inline cudaError_t launch_wq_b_rope_p12(
                 dim3(N / 32), dim3(128), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, stages, 1, kHeadDim, dep, 8, path>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-                w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+                w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
                 static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                 ds41::wormhole::WormholeEpilogueSink{});
@@ -5811,7 +5815,7 @@ inline cudaError_t launch_wq_b_rope_p12(
                 dim3(N / (nw * 8)), dim3(mw * nw * 32), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, nw, 8, 2, 1, kHeadDim, dep, mw * 16, DenseLoad::Wide>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-                w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+                w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
                 static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                 ds41::wormhole::WormholeEpilogueSink{});
@@ -5822,30 +5826,30 @@ inline cudaError_t launch_wq_b_rope_p12(
                 dim3(N / 32, 1, 1), dim3(128), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 3, 1, kHeadDim, true, 16>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-                w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+                w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
                 static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                 ds41::wormhole::WormholeEpilogueSink{});
         } else {
             rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 3, 1, kHeadDim, false, 16><<<dim3(N / 32, 1, 1), 128, 0, stream>>>(
-                qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
+                qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
         }
     } else if (M <= 32 && use_pdl) {
         return detail::launch_pdl_kernel<true>(
             dim3(N / 32, 1, 1), dim3(256), 0, stream,
             rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, true>,
             qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-            w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+            w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
             static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
             static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
             ds41::wormhole::WormholeEpilogueSink{});
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, false><<<dim3(N / 32, 1, 1), 256, 0, stream>>>(
-            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
+            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
     } else {
         const int my = (M + 63) / 64;
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 4, 2, 8, 2, 1, kHeadDim, false><<<dim3(N / 16, my, 1), 256, 0, stream>>>(
-            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
+            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
     }
     return cudaPeekAtLastError();
 }

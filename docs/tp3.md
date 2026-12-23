@@ -53,6 +53,7 @@ These switches matter only with three Sparks, or work differently there. None of
 | `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
 | `DS41_TP3_ROUTER_RANK2` | `0` | `1` lets rank 2 compute the MoE router for all three ranks in decode passes up to 16 rows, with one more small exchange per layer. The output stays the same |
+| `DS41_TP3_QTAIL_HEADS` | `0` | `auto` lets rank 2 compute the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and send them over the ring. `2`, `4` and `6` fix the number. The output stays bit-identical. Not measured |
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | `327680` | From this size on the attention all-reduce takes two rounds instead of one hop. 20,480 bytes are one row, so the default is 16 rows. The MoE all-reduce has its own limit, `DS41_DECODE_RSAG_MIN_BYTES`, `524288` (26 rows) |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | `1` holds the weight prefetch of the two-round MoE all-reduce back until the first round is done |
 | `DS41_TP3_COST_SCALE` | `0` | `1` plans draft trees with estimated step times for three ranks instead of those measured on four |
@@ -131,7 +132,7 @@ More tests check single parts with three-rank sizes, each on one Spark:
 
 | Command | What it checks |
 | :--- | :--- |
-| `make test-ring3-gpu` | The GPU ring with three ranks in one process: reductions, gathers, merges, graph replay, more than 16 prefill reduce-scatters in a row, a slow and a dead rank. Run it before the first start |
+| `make test-ring3-gpu` | The GPU ring with three ranks in one process: reductions, gathers, merges, graph replay, more than 16 prefill reduce-scatters in a row, the Q heads that rank 2 sends (`DS41_TP3_QTAIL_HEADS`), a slow and a dead rank. Run it before the first start |
 | `make test-tp3-width-gpu` | Expert and drafter kernels at width 768, and the uneven QKV, Engram and drafter shards. Needs about 13&nbsp;GB |
 | `make test-tp3-prefill-moe-gpu` | The tiled prefill kernels at width 768 on 385 to 16,384 rows, also into the ring slots of each rank |
 | `make test-p17g-attn-swa-gpu` | Attention with 24 heads |
@@ -140,6 +141,8 @@ More tests check single parts with three-rank sizes, each on one Spark:
 `make bench-tp3-wob-rowslices-gpu` is a measurement, not a test. It takes a few seconds and tells whether starting part of `wo_b` during the network wait would save more than 10 µs per layer. The engine does not do that yet.
 
 `make bench-tp3-router-shared-gpu` compares every bit of the two grids of `DS41_TP3_ROUTER_ONE_WAVE` with the old one and times 40 layers of each with a cold L2 cache, on one Spark. The last lines say which bits of the switch should be on. It does the same for `DS41_TP3_ROUTER_RANK2`: the router alone on rank 2, and the shared expert plus the CSR from rank 2's packet on ranks 0 and 1, with a pause of `--gather-us` in place of the network.
+
+`make bench-tp3-qtail-gpu` times `wq_b` with 24, 22, 20 and 18 heads on one Spark, and what rank 2 needs for the heads it takes over. It compares every bit first. The last line says whether 18 heads save at least 8 µs per layer at 6 rows, the limit below which `DS41_TP3_QTAIL_HEADS` is not worth a run on three nodes.
 
 ## Benchmarks
 

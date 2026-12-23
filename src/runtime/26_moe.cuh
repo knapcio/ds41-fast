@@ -1101,8 +1101,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                                                            : l2pf_windows::Span{};
                     size_t unit = 0u;
                     const auto wqb = wq_b_slice_span(next_lid, next_lw, M, unit);
+                    // The next QKV wait takes the head of `wqb`. Rank 2 with DS41_TP3_QTAIL_HEADS goes on behind it.
+                    const auto rest = qtail_rest_span(next_lw, M);
                     plan = l2pf_windows::w1_tail_plan(
-                        plan.s0, plan.s1, l2pf_windows::span_tail(wqb, unit, l2pf_windows::kW1TailBytes), engram, W);
+                        plan.s0, plan.s1, rest.valid() ? l2pf_windows::span_head(rest, unit, l2pf_windows::kW1TailBytes)
+                                                       : l2pf_windows::span_tail(wqb, unit, l2pf_windows::kW1TailBytes), engram, W);
                 }
                 comm_.set_next_l2_prefetch(plan.s0.ptr, plan.s0.bytes, plan.s1.ptr, plan.s1.bytes);
                 if (plan.s2.ptr != nullptr) comm_.set_next_l2_prefetch_third(plan.s2);
@@ -1119,7 +1122,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 b0 = std::min<size_t>(static_cast<size_t>(next_lw.wq_a.rows) * next_lw.wq_a.cols, 8ULL * 1024 * 1024);
             }
         }
-        if (next_lw.wq_b.valid()) {
+        l2pf_windows::Span qtail_rest; // rank 2: the reads of `wq_b` behind p1
+        if (next_shard_qkv && tp3_qtail_.heads(M) > 0) {
+            size_t unit = 0u;
+            const auto first = wq_b_slice_span(next_lid, next_lw, M, unit), rest = qtail_rest_span(next_lw, M);
+            // Up to 16 rows the next QKV wait takes `first`, so start with what it leaves.
+            const bool ag_first = rest.valid() && l2pf_w2_will_fire(next_lid, next_lw, M);
+            const auto sp = l2pf_windows::span_head(ag_first ? rest : first, unit, l2pf_windows::kSpanCapBytes);
+            p1 = sp.ptr;
+            b1 = sp.bytes;
+            if (rest.valid() && !ag_first) qtail_rest = l2pf_windows::span_head(rest, unit, l2pf_windows::kSpanCapBytes - sp.bytes);
+        } else if (next_lw.wq_b.valid()) {
             const int wqb_rows = next_lw.attn_sharded_in_pack ? next_lw.wq_b.rows : tp_shard.q_rows;
             const int wqb_off  = tp_shard.wq_b_off(next_lw.attn_sharded_in_pack);
             if (wqb_off + wqb_rows <= next_lw.wq_b.rows) {
@@ -1137,6 +1150,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         if ((p0 && b0 > 0u) || (p1 && b1 > 0u)) {
             comm_.set_next_l2_prefetch(p0, b0, p1, b1);
+            if (qtail_rest.valid() && comm_.set_next_l2_prefetch_third) {
+                comm_.set_next_l2_prefetch_third(l2pf_windows::as_rows(qtail_rest));
+            }
             // Bit 16: go on after the arrival. Decode segments only (they join the stream at their end),
             // and not into a layer that starts the next segment: that join would then be on the path.
             if (comm_.set_next_l2_post && mhc_side_decode_scope_ && l2pf_windows::w1_post(M) &&

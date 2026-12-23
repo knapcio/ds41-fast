@@ -1,8 +1,8 @@
 // DS41_TP3_RANK2_BALANCE: rank 2 of three takes 4 of the 10 attention mHC sums and most of the layer 14
 // Engram projection. Every split and every row has exactly one owner, and the result keeps its bits.
-//
 // DS41_TP3_ROUTER_RANK2: rank 2 routes for all three. The switch, the startup digest, the packet of 48 bytes
 // per row up to the CSR that each rank builds from it, and what the attention AllReduce wait prefetches.
+// DS41_TP3_QTAIL_HEADS: rank 2 computes the last query heads of ranks 0 and 1.
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_tp3_rank2.hpp"
@@ -49,6 +49,74 @@ static void test_flag() {
     const uint64_t a = r2::startup_tag(true, false), b = r2::startup_tag(false, true), c = r2::startup_tag(true, true);
     CHECK(a != 0u && b != 0u && c != 0u && a != b && a != c && b != c);
     std::printf("[PASS] flag: only \"1\", only three ranks, off leaves the startup digest alone\n");
+}
+
+// DS41_TP3_QTAIL_HEADS: values, rows, and the startup digest.
+static void test_qtail_flag() {
+    using P = r2::QtailPolicy;
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0"}) CHECK(!r2::parse_qtail(v).on() && r2::qtail_recognised(v));
+    for (const char* v : {"1", "3", "5", "8", "-2", "2 ", " 2", "04", "24", "on", "AUTO", "aut", "auto ", "autos"})
+        CHECK(!r2::parse_qtail(v).on() && !r2::qtail_recognised(v));
+    CHECK((r2::parse_qtail("auto") == P{6, 4}) && (r2::parse_qtail("2") == P{2, 2}) && (r2::parse_qtail("4") == P{4, 4}) &&
+          (r2::parse_qtail("6") == P{6, 6}));
+    for (int M = -1; M <= 200; ++M) {
+        CHECK(P{}.heads(M) == 0);
+        CHECK(r2::parse_qtail("auto").heads(M) == (M < 2 || M > 32 ? 0 : M <= 12 ? 6 : 4));
+        CHECK(r2::parse_qtail("2").heads(M) == (M < 2 || M > 32 ? 0 : 2));
+    }
+
+    ::unsetenv(r2::kQtailEnv);
+    for (int w = 0; w <= 5; ++w) CHECK(!r2::qtail_from_env(w).on());
+    ::setenv(r2::kQtailEnv, "auto", 1);
+    for (int w = 0; w <= 5; ++w) CHECK(r2::qtail_from_env(w).on() == (w == 3)); // four ranks ignore it
+    ::unsetenv(r2::kQtailEnv);
+
+    // Off leaves the digest alone, and any two settings that differ do not start together.
+    CHECK(r2::qtail_startup_tag(P{}) == 0u);
+    std::vector<uint64_t> tags{r2::startup_tag(true, false), r2::startup_tag(false, true), r2::startup_tag(true, true)};
+    for (const char* v : {"auto", "2", "4", "6"}) tags.push_back(r2::qtail_startup_tag(r2::parse_qtail(v)));
+    for (size_t i = 0; i < tags.size(); ++i) {
+        CHECK(tags[i] != 0u);
+        for (size_t j = 0; j < i; ++j) CHECK(tags[i] != tags[j]);
+    }
+    std::printf("[PASS] query heads: 0, auto, 2, 4 and 6, 2..32 rows, three ranks only, off leaves the startup digest alone\n");
+}
+
+// Every row of wq_b is computed once, lands in the query buffer of its owner, and is read ahead.
+static void test_qtail_rows() {
+    constexpr int kD = kHeadDim, kRows = kNumHeads * kHeadDim;
+    CHECK(r2::qtail_own_rows(0, 0) == tp::wq_b_rows(0, 3) && r2::qtail_own_rows(1, 0) == tp::wq_b_rows(1, 3));
+    for (int x : {2, 4, 6}) {
+        std::vector<int> computed(kRows, 0), owner_col(kRows, -1);
+        const auto put = [&](const tp::Range& rows, int owner, int first_col) {
+            CHECK(rows.size() > 0 && rows.first % 32 == 0 && rows.size() % 32 == 0 && rows.first % kD == 0); // whole heads, whole CTAs
+            for (int64_t i = rows.first; i < rows.last; ++i) {
+                ++computed[static_cast<size_t>(i)];
+                owner_col[static_cast<size_t>(i)] = owner * kRows + first_col + static_cast<int>(i - rows.first);
+            }
+        };
+        for (int r = 0; r < 3; ++r) put(r2::qtail_own_rows(r, x), r, 0);
+        for (int o = 0; o < 2; ++o) put(r2::qtail_foreign_rows(o, x), o, tp::attn_shard(o, 3).q_rows - x * kD);
+        for (int r = 0; r < 3; ++r) {
+            const auto s = tp::attn_shard(r, 3);
+            for (int c = 0; c < s.q_rows; ++c) CHECK(owner_col[static_cast<size_t>(s.q_first + c)] == r * kRows + c);
+        }
+        for (int n : computed) CHECK(n == 1);
+        CHECK(r2::qtail_own_rows(0, x).size() == (24 - x) * kD && r2::qtail_own_rows(2, x).size() == 16 * kD);
+
+        // Prefetch: exactly what the rank computes, in the order it does.
+        for (int r = 0; r < 3; ++r) {
+            const auto reads = r2::qtail_reads(r, x);
+            if (r < 2) {
+                CHECK(reads.first == r2::qtail_own_rows(r, x) && reads.rest.size() == 0);
+            } else {
+                CHECK(reads.first == r2::qtail_foreign_rows(0, x) && reads.rest.size() == (x + 16) * kD);
+                CHECK(reads.rest.first == r2::qtail_foreign_rows(1, x).first && reads.rest.last == kRows);
+            }
+        }
+        CHECK(static_cast<size_t>(2 * x * kD * r2::kQtailMaxM) <= r2::kQtailStageElems);
+    }
+    std::printf("[PASS] query heads: every row of wq_b computed once and in the buffer of its owner\n");
 }
 
 // Every split of a rank belongs to one sum, and the sums are whole and in order.
@@ -401,6 +469,8 @@ int main() {
     test_router_agreement();
     test_router_packet();
     test_router_prefetch();
+    test_qtail_flag();
+    test_qtail_rows();
     test_mhc_cover();
     test_mhc_bits();
     test_l14_cover();

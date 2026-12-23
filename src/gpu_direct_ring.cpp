@@ -2231,7 +2231,7 @@ uint32_t GpuDirectRingProxy::dispatch_slot(
 ) {
     slot.last_wire_rounds = 0u;
     direct_peer_flag_out = false;
-    if (cfg_.world_size == 3 && ring_op_needs_four_ranks(slot.op)) return kRingStatusInvalidOp;
+    if (cfg_.world_size == 3 ? ring_op_needs_four_ranks(slot.op) : ring_op_needs_three_ranks(slot.op)) return kRingStatusInvalidOp;
     if (ring_uses_rx_credit(cfg_.world_size)) {
         // Everything below overwrites the slot: peers once they have our grant, or our own two-sided receive.
         const uint32_t st = wait_slot_consumed(slot, seq);
@@ -2427,6 +2427,7 @@ bool ring_op_shape(GpuDirectRingOp op, RingOpShape& s) noexcept {
         case GpuDirectRingOp::ALLREDUCE_BF16_1HOP:
         case GpuDirectRingOp::ALLGATHER_BF16_1HOP:    s = {RingOpShape::kSame, sizeof(uint16_t), false, true}; return true;
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP: s = {RingOpShape::kSame, 1u, false, true}; return true;
+        case GpuDirectRingOp::QTAIL_ROOT2_BF16:       s = {RingOpShape::kByPeerIndex, sizeof(uint16_t), false, false}; return true;
         case GpuDirectRingOp::ALLGATHER_BYTES_1HOP:   s = {RingOpShape::kSame, 1u, true, false}; return true;
         case GpuDirectRingOp::ALLGATHER_FP8_1HOP:     s = {RingOpShape::kSame, 0u, false, false}; return true;
         case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16: s = {RingOpShape::kByPeerIndex, sizeof(float), true, false}; return true;
@@ -2457,21 +2458,21 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
         return kRingStatusInvalidBounds;
     }
 
-    const bool bcast = slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP;
+    const int  root  = ring_op_root(slot.op); // -1: every rank sends
     const bool paced = shape.bulk && nbytes > cfg_.pairwise_min_bytes;
     const bool credit = ring_uses_rx_credit(world);
     PeerPlan p{};
-    p.wait_ready = credit || bcast;
+    p.wait_ready = credit || root >= 0;
     p.one_sender = credit && paced && transport_->shared_port();
     p.far_first  = shape.far_first && is_ring4_;
     for (int k = 0; k < peers; ++k) {
         const int peer = ring_peer_rank(cfg_.rank, k, world);
         const int part = shape.tx == RingOpShape::kSame ? 0 : (shape.tx == RingOpShape::kByPeerRank ? peer : k);
-        p.send[k]       = !bcast || cfg_.rank == 0;
+        p.send[k]       = root < 0 || cfg_.rank == root;
         p.tx[k]         = slot.tx_buf + static_cast<size_t>(part) * nbytes;
         p.tx_bytes[k]   = p.send[k] ? nbytes : 0u;
         p.rx[k]         = slot.rx_buf[k];
-        p.rx_bytes[k]   = (!bcast || peer == 0) ? nbytes : 0u;
+        p.rx_bytes[k]   = (root < 0 || peer == root) ? nbytes : 0u;
         p.send_ready[k] = p.wait_ready && p.rx_bytes[k] > 0u;
     }
 

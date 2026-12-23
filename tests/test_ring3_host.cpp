@@ -341,6 +341,24 @@ void check_bcast(Cluster3& c, size_t bytes, uint64_t seed) {
     });
 }
 
+// Rank 2 stages one part per peer, in peer order. Ranks 0 and 1 stage nothing and get their own part only.
+void check_qtail(Cluster3& c, size_t n, uint64_t seed) {
+    const auto in = [&](int owner, size_t i) { return uint16_t(mix(seed, owner, i) >> 40); };
+    on_ranks([&](int r) {
+        const Held held = run_op(c, r, GpuDirectRingOp::QTAIL_ROOT2_BF16, n, 2, [&](uint8_t* tx) {
+            for (int k = 0; r == 2 && k < 2; ++k) {
+                for (size_t i = 0; i < n; ++i) reinterpret_cast<uint16_t*>(tx)[size_t(k) * n + i] = in(ring_peer_rank(2, k, 3), i);
+            }
+        });
+        if (r == 2) return;
+        const auto* rx = reinterpret_cast<const uint16_t*>(held.slot.rx_buf[ring_peer_index(r, 2, 3)]);
+        for (size_t i = 0; i < n; ++i) CHECK(rx[i] == in(r, i), "qtail rank %d n %zu i %zu", r, n, i);
+        // Nothing comes from the other receiver, not even a flag.
+        const int k = ring_peer_index(r, 1 - r, 3);
+        CHECK(!c.direct || held.slot.peer_rx_flag[k][0].seq != held.seq, "qtail rank %d heard from rank %d", r, 1 - r);
+    });
+}
+
 void test_routing() {
     for (int world : {3, 4}) {
         for (int r = 0; r < world; ++r) {
@@ -356,6 +374,23 @@ void test_routing() {
     }
     CHECK(ring_world_supported(3) && ring_world_supported(4) && !ring_world_supported(2) && !ring_world_supported(5),
           "worlds");
+    // One-to-all ops: who sends, and which world has them. The first part in rank 2's send slot is for rank 0.
+    for (uint32_t op = 0; op <= 14; ++op) {
+        const auto o = static_cast<GpuDirectRingOp>(op);
+        const bool bcast = o == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, qtail = o == GpuDirectRingOp::QTAIL_ROOT2_BF16;
+        CHECK(ring_op_root(o) == (bcast ? 0 : qtail ? 2 : -1), "root of op %u", op);
+        CHECK(ring_op_needs_three_ranks(o) == qtail && !(ring_op_needs_three_ranks(o) && ring_op_needs_four_ranks(o)), "world of op %u", op);
+    }
+    CHECK(ring_peer_rank(2, 0, 3) == 0 && ring_peer_rank(2, 1, 3) == 1, "part order of the query heads");
+    CHECK(ring3_op_uses_direct_peer_flags(GpuDirectRingOp::QTAIL_ROOT2_BF16, 6 * 512 * 6, 1u << 20), "completes by peer flag");
+    GpuDirectRingSlot four{};
+    four.op = GpuDirectRingOp::QTAIL_ROOT2_BF16;
+    four.elem_count = 6 * 512 * 6;
+    GpuDirectRingControl ctrl4{};
+    ctrl4.direct_mr_enabled = 1u;
+    ctrl4.world_size = 4u;
+    CHECK(!ring_slot_uses_direct_peer_flags(&ctrl4, &four), "four ranks have no such op");
+    CHECK(ring_host_payload_bytes(four, 2, 3) == 6u * 512u * 6u * 2u, "bytes per receiver");
     std::printf("[PASS] test_routing\n");
 }
 
@@ -566,6 +601,10 @@ void test_all_ops(bool direct) {
             check_allgather(c, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, third * 4, 1, seed++);
             check_bcast(c, third * 4, seed++);
         }
+        // Query heads: 2 to 32 rows, one rail (up to 24 KiB) and two.
+        for (size_t heads : {2, 4, 6}) {
+            for (size_t rows : {2, 4, 5, 6, 12, 13, 32}) check_qtail(c, heads * 512 * rows, seed++);
+        }
         check_allgather(c, GpuDirectRingOp::ALLGATHER_BF16_1HOP, 448 * 7, 2, seed++);
         check_allgather(c, GpuDirectRingOp::ALLGATHER_FP8_1HOP, 19, 5280, seed++);
         check_alltoall(c, 1, 2112, seed++);
@@ -601,6 +640,7 @@ void test_wire_volume() {
     // Round 1 sends two FP32 thirds, round 2 sends the own BF16 third twice.
     CHECK(sent([&] { check_rsag(c, n, 2); }) == 2u * (n / 3u) * 4u + 2u * (n / 3u) * 2u, "rsag volume");
     CHECK(sent([&] { check_bcast(c, 90000, 3); }) == 2u * 90000u / 3u, "bcast volume");
+    CHECK(sent([&] { check_qtail(c, 6 * 512 * 6, 4); }) == 2u * (6u * 512u * 6u) * 2u / 3u, "qtail volume");
     std::printf("[PASS] test_wire_volume\n");
 }
 
@@ -617,9 +657,18 @@ constexpr PipeOp kPipeOps[] = {
     {GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 100, "RSAG, parts 0/0/100"},
     {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 8 * 5120 + 3, "FP32 all-reduce, two rails"}, // fills both halves of rx_buf
     {GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, 4 * 5120, "prefill reduce-scatter"},      // elements of one part
+    {GpuDirectRingOp::QTAIL_ROOT2_BF16, 6 * 512 * 6, "query heads of rank 2, two rails"}, // elements of one part
 };
 
+uint16_t qtail_value(uint64_t seed, int owner, size_t i) { return uint16_t(mix(seed, owner, i) >> 40); }
+
 void pipe_stage(const PipeOp& o, uint64_t seed, int r, uint8_t* tx) {
+    if (o.op == GpuDirectRingOp::QTAIL_ROOT2_BF16) {
+        for (size_t i = 0; r == 2 && i < 2 * o.elems; ++i) {
+            reinterpret_cast<uint16_t*>(tx)[i] = qtail_value(seed, int(i / o.elems), i % o.elems);
+        }
+        return;
+    }
     if (o.op == GpuDirectRingOp::PREFILL_RS_F32_TO_BF16) {
         for (int k = 0; k < 2; ++k) {
             const size_t base = size_t(ring_peer_rank(r, k, 3)) * o.elems;
@@ -637,6 +686,12 @@ void pipe_stage(const PipeOp& o, uint64_t seed, int r, uint8_t* tx) {
 size_t pipe_errors(const PipeOp& o, uint64_t seed, int r, const GpuDirectRingSlot& slot) {
     std::vector<uint16_t> out(o.elems);
     size_t bad = 0;
+    if (o.op == GpuDirectRingOp::QTAIL_ROOT2_BF16) {
+        if (r == 2) return 0; // gets nothing
+        const auto* rx = reinterpret_cast<const uint16_t*>(slot.rx_buf[ring_peer_index(r, 2, 3)]);
+        for (size_t i = 0; i < o.elems; ++i) bad += rx[i] != qtail_value(seed, r, i);
+        return bad;
+    }
     if (o.op == GpuDirectRingOp::PREFILL_RS_F32_TO_BF16) {
         const size_t base = size_t(r) * o.elems;
         std::vector<float> own(o.elems);
@@ -661,7 +716,9 @@ size_t pipe_errors(const PipeOp& o, uint64_t seed, int r, const GpuDirectRingSlo
     return bad;
 }
 
-uint32_t pipe_dtype(const PipeOp& o) { return o.op == GpuDirectRingOp::ALLREDUCE_BF16_1HOP ? 2u : 4u; }
+uint32_t pipe_dtype(const PipeOp& o) {
+    return o.op == GpuDirectRingOp::ALLREDUCE_BF16_1HOP || o.op == GpuDirectRingOp::QTAIL_ROOT2_BF16 ? 2u : 4u;
+}
 
 void pipe_submit(Cluster3& c, int r, const PipeOp& o, uint64_t s) {
     GpuDirectRingControl* ctrl = c.ctrl(r);
@@ -788,6 +845,44 @@ void test_release_by_next_wait() {
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
     }
     std::printf("[PASS] test_release_by_next_wait\n");
+}
+
+// The four ops of a decode layer with DS41_TP3_QTAIL_HEADS on three slots, in the order of the GPU: each op is
+// read before the next is submitted, and only the wait for op s + 1 releases op s. Rank 2 reads nothing of the
+// query heads, so its producer releases the QKV slot. Without that release the ring has to stop at the MoE
+// all-reduce, the op that needs the QKV slot again.
+void test_qtail_layers() {
+    const PipeOp layer[] = {{GpuDirectRingOp::ALLREDUCE_BF16_1HOP, 640 * 6, "QKV"}, // in place of the all-gather, same slot use
+                            {GpuDirectRingOp::QTAIL_ROOT2_BF16, 6 * 512 * 6, "query heads"},
+                            {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 5120 * 6, "attention"},
+                            {GpuDirectRingOp::ALLREDUCE_F32_1HOP, 5120 * 6, "MoE"}};
+    for (const bool release : {true, false}) {
+        const uint64_t ops = release ? 4 * 40 : 4;
+        Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
+        std::array<uint64_t, 3> done{};
+        on_ranks([&](int r) {
+            GpuDirectRingControl* ctrl = c.ctrl(r);
+            for (uint64_t s = 1; s <= ops; ++s) {
+                const PipeOp& o = layer[(s - 1) % 4];
+                const bool root = o.op == GpuDirectRingOp::QTAIL_ROOT2_BF16 && r == 2;
+                if (!release && !ring_host_wait_send_credit(ctrl, s, 200u)) return;
+                pipe_submit(c, r, o, s);
+                if (!root || release) ring_host_release_slot(ctrl, s - 1);
+                if (root) { ++done[size_t(r)]; continue; } // the GPU does not wait for its own sends here
+                if (!ring_host_wait_slot(ctrl, s, release ? 60000u : 200u)) return;
+                const size_t bad = pipe_errors(o, s, r, ctrl->slots[ring_slot_index(s, 0)]);
+                CHECK(bad == 0, "%s: rank %d op %d: %zu wrong values", o.name, r, int(s), bad);
+                ++done[size_t(r)];
+            }
+        });
+        for (int r = 0; r < 3; ++r) {
+            if (release) CHECK(done[size_t(r)] == ops && c.ctrl(r)->fault == 0u, "rank %d stopped after %d ops", r, int(done[size_t(r)]));
+        }
+        // Rank 2 never frees slot 1, so nobody gets its sums of op 4.
+        if (!release) CHECK(done[0] == 3 && done[1] == 3 && done[2] == 3, "ops %d %d %d without the release", int(done[0]), int(done[1]), int(done[2]));
+        CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
+    }
+    std::printf("[PASS] test_qtail_layers (40 layers of four ops on three slots)\n");
 }
 
 // Prefill reduce-scatters in a row, as the W2 bands of split prefill send them: two ops in flight, and only
@@ -1335,6 +1430,8 @@ void test_fail_closed() {
         {GpuDirectRingOp::ALLTOALL_FP8_1HOP, 21846, 1},       {GpuDirectRingOp::ALLTOALL_FP8_1HOP, 64, 0},
         {GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 16385, 4},   {GpuDirectRingOp::ALLGATHER_BYTES_1HOP, ~0ull, 1},
         {GpuDirectRingOp::ALLTOALL_FP8_1HOP, ~0ull / 2, 8},
+        {GpuDirectRingOp::QTAIL_ROOT2_BF16, 0, 2},            {GpuDirectRingOp::QTAIL_ROOT2_BF16, 64, 4},
+        {GpuDirectRingOp::QTAIL_ROOT2_BF16, 16385, 2}, // two parts do not fit the send slot
     };
     for (const auto& b : bad) {
         Cluster3 c(true, 65536, 65536, 65536);
@@ -1378,6 +1475,7 @@ int main() {
     for (bool direct : {false, true}) test_pipelined_with_delayed_consumer(direct);
     test_release_by_next_wait();
     test_prefill_rs_in_a_row();
+    test_qtail_layers();
     test_lmhead_threshold_exchange();
     test_missing_release_times_out();
     test_cabling();

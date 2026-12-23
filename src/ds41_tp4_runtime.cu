@@ -16,6 +16,7 @@
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_decode_fused.cuh"
+#include "ds41_tp3_qtail.cuh"
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_c1_decode.hpp"
