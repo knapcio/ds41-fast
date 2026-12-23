@@ -1385,6 +1385,7 @@ public:
         hooks.dspark_ring_graph_enabled = ring_direct_active() && dspark_ring_graph_enabled_;
         hooks.cluster_active            = is_active();
         hooks.vision_roce_bcast_enabled = vision_roce_bcast_active();
+        hooks.vision_roce_is_ring4 = sparknet_ring4();
         hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         hooks.abort_transport           = [this]() noexcept { this->abort_after_vision_fault(); };
         // Three ranks have no host-sync BF16 AllGather to fall back to, so they need the ring one.

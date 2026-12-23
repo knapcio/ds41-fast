@@ -2813,7 +2813,8 @@ static ds41_status_t ds41_engine_submit_internal(
                 const bool async_vis_admit = ds41::vision_roce::effective_local_vision_staging(
                     ds41::vision_roce::env_vision_local_staging(static_cast<int>(engine->cfg.world_size)),
                     engine->cluster.is_active(),
-                    engine->cluster.vision_roce_bcast_active());
+                    engine->cluster.vision_roce_bcast_active(),
+                    engine->cluster.sparknet_ring4());
                 const size_t row_elems = static_cast<size_t>(ds41::kHiddenSize);
                 // Stage ALL host buffers participating in asynchronous GPU DMA (H2D cached features,
                 // H2D FP32 patches, and D2H output/verify features) in engine-owned allocations

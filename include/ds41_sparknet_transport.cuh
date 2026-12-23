@@ -149,6 +149,8 @@ public:
     static constexpr size_t kCtrlMaxPayloadBytes = SPARKNET_ROCE_MESH_CTRL_MAX_PAYLOAD;
     static_assert(SPARKNET_ROCE_MESH_CTRL_SLOTS > ds41::ctrl::kRdmaCtrlCreditWindow,
                   "the control credit window must stay smaller than sparknet's control ring");
+    static_assert(SPARKNET_ROCE_MESH_CTRL_SLOTS >= ds41::ctrl::kRdmaCtrlRingSlots,
+                  "sparknet's control ring must hold at least the full DS41 RDMA control burst ring");
 
     using AllgatherFn = std::function<bool(const void* local_in, void* out_all, size_t nbytes)>;
 

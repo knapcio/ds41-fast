@@ -101,9 +101,10 @@ inline constexpr bool vision_roce_requested(bool bcast_env, bool ring4_env, bool
 inline constexpr bool effective_local_vision_staging(
     bool env_requested,
     bool cluster_active,
-    bool cluster_vision_roce_active
+    bool cluster_vision_roce_active,
+    bool is_ring4 = false
 ) noexcept {
-    return cluster_active ? (env_requested && cluster_vision_roce_active) : env_requested;
+    return cluster_active ? (env_requested && cluster_vision_roce_active && !is_ring4) : env_requested;
 }
 
 // Separates startup/config availability from runtime transport health (P1-2).

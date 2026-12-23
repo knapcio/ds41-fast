@@ -1278,6 +1278,7 @@ struct Tp4CommHooks {
     // Negotiated cluster capability flags exposed to Ds41Tp4Runtime (populated by ClusterMesh).
     bool cluster_active            = false;
     bool vision_roce_bcast_enabled = false;
+    bool vision_roce_is_ring4      = false;
 
     // Pass 6A P0-4: Mandatory host-side comm/ring fault check invoked after EVERY forward
     // synchronization (including CUDA Graph replay and no-head execution) before accepting

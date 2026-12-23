@@ -1853,9 +1853,9 @@ impl BurstWindow {
         window
     }
 
-    /// Call with the queue length after every wakeup. Only new arrivals move the deadline, and only forward.
+    /// Call with the queue length after every wakeup. Only new arrivals before the deadline move it, and only forward.
     fn observe(&mut self, now: Instant, queued: usize) {
-        if queued <= self.seen {
+        if (self.seen > 0 && now >= self.deadline) || queued <= self.seen {
             return;
         }
         self.seen = queued;
@@ -2768,7 +2768,11 @@ fn driver_loop(
                         .wait_timeout(guard, window.deadline - now)
                         .unwrap_or_else(|e| e.into_inner());
                     guard = g;
-                    window.observe(Instant::now(), guard.submits.len());
+                    let after = Instant::now();
+                    if after >= window.deadline || guard.shutdown {
+                        break;
+                    }
+                    window.observe(after, guard.submits.len());
                 }
             }
             queue.pending.store(false, Ordering::Release);
@@ -10162,6 +10166,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 // Wakeups without a new request (a cancel, a spurious one) do not extend it either.
                 w.observe(start + Duration::from_micros(coalesce_us / 2), 1);
                 assert_eq!(w.deadline, alone);
+        // A late wakeup at or after the deadline must never reopen an expired window.
+        w.observe(alone, 2);
+        assert_eq!(w.deadline, alone);
+        w.observe(alone + Duration::from_micros(200), 4);
+        assert_eq!(w.deadline, alone);
             }
         }
     }

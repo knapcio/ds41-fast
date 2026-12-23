@@ -1344,14 +1344,20 @@ void test_faults_prepost_check_and_abort() {
 }
 
 void test_local_vision_staging_ring4_gate() {
-    // Multi-rank cluster mode: requires negotiated cluster capability (disabled on ring4 / no Direct-MR).
-    CHECK(!effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/false),
-          "ring4 / disabled negotiated vision_roce_bcast MUST gate off local async staging");
-    CHECK( effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/true),
+    // Multi-rank cluster mode: requires negotiated cluster capability and non-ring4 topology.
+    CHECK(!effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/false, /*ring4=*/false),
+          "disabled negotiated vision_roce_bcast MUST gate off local async staging");
+    CHECK( effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/true,  /*ring4=*/false),
           "switched negotiated vision_roce_bcast enables local async staging");
-    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/true,  /*agreed=*/true),
+    CHECK(!effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/true,  /*ring4=*/true),
+          "ring4 MUST gate off local async staging even when ring4 vision RoCE is negotiated");
+    CHECK(!effective_local_vision_staging(/*env=*/true,  /*cluster=*/true,  /*agreed=*/false, /*ring4=*/true),
+          "ring4 without negotiated vision RoCE gates off local async staging");
+    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/true,  /*agreed=*/true,  /*ring4=*/false),
           "env=0 keeps local staging off even if capability flag were true");
-    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/true,  /*agreed=*/false),
+    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/true,  /*agreed=*/true,  /*ring4=*/true),
+          "env=0 on ring4 keeps local staging off");
+    CHECK(!effective_local_vision_staging(/*env=*/false, /*cluster=*/true,  /*agreed=*/false, /*ring4=*/false),
           "both off keeps local staging off");
     // Standalone single-rank mode (no active cluster): follows env request.
     CHECK( effective_local_vision_staging(/*env=*/true,  /*cluster=*/false, /*agreed=*/false),
