@@ -631,6 +631,10 @@ $(BUILD)/test_early_publish_host: tests/test_early_publish_host.cpp include/ds41
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_early_publish_host
+$(BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp include/ds41_spec.hpp src/engine/01_request_state.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_first_token_host
 
 PREFILL_SLICE_HOST_DEPS := \
 	tests/test_prefill_slice_host.cpp \
@@ -713,7 +717,7 @@ $(BUILD)/test_wfet_gumbel_host: tests/test_wfet_gumbel_host.cpp include/ds41_arm
 
 test-host: $(BUILD)/test_wfet_gumbel_host
 
-$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp | $(BUILD)
+$(BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_first_token.hpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_shipped_defaults_host.cpp -o $@
 
 test-host: $(BUILD)/test_shipped_defaults_host $(BUILD)/test_flashoverlap_w2_decoupled_host
@@ -948,6 +952,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_m192_fast_host
 	./$(BUILD)/test_force_prefill_fast_host
 	./$(BUILD)/test_early_publish_host
+	./$(BUILD)/test_first_token_host
 	./$(BUILD)/test_early_work_host
 	./$(BUILD)/test_p41d_tree_120_host
 	./$(BUILD)/test_p41i_moe_cut_host
@@ -1030,7 +1035,7 @@ $(ASAN_BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include
 $(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_config.h $(PARITY_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_default_flags_parity_host.cpp -o $@
 
-$(ASAN_BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp include/ds41_first_token.hpp include/ds41_tp3_rank2.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_engram_queue_lookahead.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_csa2_cert_tracker.hpp include/ds41_sched.hpp include/ds41_config.h $(PARITY_HEADERS) include/ds41_arm64_wfet.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_early_publish.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_l20_ckpt.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_prefill_swa_boundary.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_cancel_park.hpp include/ds41_predraft_compact.hpp include/ds41_profiled_budget.hpp include/ds41_scratch_arena.hpp include/ds41_glp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_sync_opt.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_shipped_defaults_host.cpp -o $@
 
 $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(ASAN_BUILD)
@@ -1110,6 +1115,9 @@ $(ASAN_BUILD)/test_force_prefill_fast_host: tests/test_force_prefill_fast_host.c
 
 $(ASAN_BUILD)/test_early_publish_host: tests/test_early_publish_host.cpp include/ds41_early_publish.hpp include/ds41_fast.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_early_publish_host.cpp -o $@
+
+$(ASAN_BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp include/ds41_spec.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_first_token_host.cpp -o $@
 
 $(ASAN_BUILD)/test_mhc_side_stream_host: tests/test_mhc_side_stream_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_mhc_side_stream_host.cpp -o $@
@@ -1232,6 +1240,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_engram_stall_host \
 	$(ASAN_BUILD)/test_force_prefill_fast_host \
 	$(ASAN_BUILD)/test_early_publish_host \
+	$(ASAN_BUILD)/test_first_token_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
 	$(ASAN_BUILD)/test_prefill_slice_host \
 	$(ASAN_BUILD)/test_engram_queue_lookahead_host \

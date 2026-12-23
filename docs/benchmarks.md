@@ -32,6 +32,8 @@ Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode:
 
 Median decode 103.4&nbsp;tok/s, median time to first token **113.7&nbsp;ms**. 90 of 90 runs valid, 2 of 2 sentinels identical.
 
+`python3 scripts/ttft_probe.py --base-url http://127.0.0.1:8199` measures the time to first token of short cold prompts (15 runs per length) and of fully cached ones (30 replays per length) and prints median, p90 and maximum, which shows jitter that three runs miss.
+
 Long prompts (`speedbench longctx`, v0.8.0), geometric mean of 3 documents per size:
 
 | Context | Decode | TTFT | Tokens |

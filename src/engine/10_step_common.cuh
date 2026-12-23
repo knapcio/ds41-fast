@@ -2375,6 +2375,13 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     return true;
 }
 
+// False: the next kv_vmm_shrink_tick_locked would only read the clock.
+inline bool kv_vmm_shrink_tick_due(const ds41_engine_t* engine, std::chrono::steady_clock::time_point now) noexcept {
+    return engine->kv_vmm_enabled &&
+        (engine->kv_vmm_last_shrink_tick.time_since_epoch().count() == 0 ||
+         now - engine->kv_vmm_last_shrink_tick >= std::chrono::milliseconds(500));
+}
+
 // Rank 0: periodically (or immediately under local OR worker MemAvailable pressure) unmap cold
 // empty slabs back to Linux across all TP4 ranks while preserving live, parked, and active pages.
 inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = false) {
@@ -2394,10 +2401,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     if (!pool.vmm_enabled() || pool.has_active_fork() || engine->slice.active()) return true;
 
     const auto now = std::chrono::steady_clock::now();
-    if (!force_now && engine->kv_vmm_last_shrink_tick.time_since_epoch().count() != 0 &&
-        now - engine->kv_vmm_last_shrink_tick < std::chrono::milliseconds(500)) {
-        return true;
-    }
+    if (!force_now && !kv_vmm_shrink_tick_due(engine, now)) return true;
     engine->kv_vmm_last_shrink_tick = now;
 
     const auto& vcfg = pool.vmm_config();

@@ -73,6 +73,8 @@ struct ds41_engine_t {
     std::vector<ds41_step_token_t> early_buf;
     size_t early_step_tokens = 0u;                         // published early by the current step
     std::chrono::steady_clock::time_point early_step_t0{}; // when the first of them was published
+    bool first_token_first = true;                         // DS41_FIRST_TOKEN_FIRST (rank 0, host order only)
+    std::chrono::steady_clock::time_point maint_deferred_since{}; // first step that skipped a due tick (zero: none)
     ds41::TargetLogitRecycler recycler{4096};
 
     // Real 40-layer TP4 runtime path

@@ -34,6 +34,7 @@
 #include "ds41_dspark_head_g16.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
+#include "ds41_first_token.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_read_rings.hpp"
@@ -127,6 +128,7 @@ std::vector<Row> table() {
         {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
         // Serving
         {"DS41_EARLY_PUBLISH", "1", kOn, [] { return b(ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"))); }},
+        {"DS41_FIRST_TOKEN_FIRST", "1", kOn, [] { return b(ds41::first_token::parse_env(std::getenv("DS41_FIRST_TOKEN_FIRST"))); }},
         {"DS41_END_EARLY", "1", kOn, [] { return b(ds41::parse_end_early_env()); }},
         {"DS41_BATCH_PREFILL", "1", kOn, {}, state, "bool batch_prefill_enabled = true;"},
         {"DS41_CTRL_COALESCE_TRUNC", "1", kOn, [] { return b(ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env()); }},

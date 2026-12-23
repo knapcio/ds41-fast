@@ -261,6 +261,61 @@ inline bool advance_req_grammar_locked(
     return false;
 }
 
+// Commits the token that ends a prompt (cold, batched or exact prefix hit) and reports it.
+// `shared_predictor_primed`: the shared predictor (BINV=0) learned the prompt when the slot was shared or adopted.
+// DS41_FIRST_TOKEN_FIRST: the token leaves at once, and the request's own draft state learns the
+// prompt in learn_first_tokens_locked (include/ds41_first_token.hpp). May erase `r`.
+inline ds41_status_t emit_first_token_locked(
+    ds41_engine_t* engine, uint64_t id, ActiveReq& r, int32_t tok, bool grammar_done, bool shared_predictor_primed,
+    std::vector<ds41_step_token_t>& produced, std::vector<uint64_t>& finished_ids
+) {
+    r.last_token = tok;
+    r.generated++;
+    if (!engine->use_tp4_runtime) {
+        r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
+    }
+    engine->metrics.emitted_tokens_total += 1;
+
+    const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+    const bool done = (r.generated >= r.params.max_tokens) || hit_eos || grammar_done;
+    const uint8_t reason = done ? ((hit_eos || grammar_done) ? 1u : 2u) : 0u;
+    produced.push_back({id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
+    if (!engine->first_token_first) {
+        r.learn_first_token(tok);
+    } else if (!done) { // otherwise its draft state dies with it, unread
+        publish_early_locked(engine, produced);
+        r.unlearned_first_token = tok;
+    }
+    // Other requests read the shared predictor too, so it learns here, in the order of the commits.
+    if (!r.spec_state.local_tage_ras && engine->tage_ras) {
+        if (!shared_predictor_primed) {
+            engine->tage_ras->reset_slot(r.slot_id);
+            engine->tage_ras->on_tokens_committed(r.slot_id, r.prompt.data(), r.prompt.size());
+        }
+        engine->tage_ras->on_tokens_committed(r.slot_id, &tok, 1u);
+    }
+
+    if (done) {
+        if (engine->end_early_enabled) {
+            if (finish_request_tp4_locked(engine, id) != DS41_OK) return DS41_ERR_INTERNAL;
+            refresh_slot_metrics_locked(engine);
+        } else {
+            finished_ids.push_back(id);
+        }
+    }
+    return DS41_OK;
+}
+
+// Runs in every step after its prefills and before its decode pass. A request never decodes in the
+// step that samples its first token, so its draft state is complete before anything reads it.
+inline void learn_first_tokens_locked(ds41_engine_t* engine, const std::vector<uint64_t>& req_ids) {
+    for (uint64_t id : req_ids) {
+        const auto it = engine->reqs.find(id);
+        if (it == engine->reqs.end() || it->second.unlearned_first_token < 0) continue;
+        it->second.learn_first_token(std::exchange(it->second.unlearned_first_token, -1));
+    }
+}
+
 ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token_t>& produced) {
     produced.clear();
     struct StepFailGuard {
@@ -339,34 +394,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const int32_t tok = tok_out.token_id;
         bool grammar_done = false;
         if (!advance_req_grammar_locked(r, id, tok, grammar_done)) return DS41_OK;
-        r.last_token = tok;
-        r.generated++;
-        if (!engine->use_tp4_runtime) {
-            r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
-        }
-        r.on_committed_token(tok);
-        if (r.spec_state.local_tage_ras) {
-            r.spec_state.local_tage_ras->reset_slot(0);
-            r.spec_state.local_tage_ras->on_tokens_committed(0, r.prompt.data(), r.prompt.size());
-            r.spec_state.local_tage_ras->on_tokens_committed(0, &tok, 1u);
-        } else if (engine->tage_ras) {
-            engine->tage_ras->on_tokens_committed(r.slot_id, &tok, 1u);
-        }
-        engine->metrics.emitted_tokens_total += 1;
-
-        const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
-        const bool done = (r.generated >= r.params.max_tokens) || hit_eos || grammar_done;
-        const uint8_t reason = done ? ((hit_eos || grammar_done) ? 1u : 2u) : 0u;
-        produced.push_back({id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
-        if (done) {
-            if (engine->end_early_enabled) {
-                if (finish_request_tp4_locked(engine, id) != DS41_OK) return DS41_ERR_INTERNAL;
-                refresh_slot_metrics_locked(engine);
-            } else {
-                finished_ids.push_back(id);
-            }
-        }
-        return DS41_OK;
+        return emit_first_token_locked(
+            engine, id, r, tok, grammar_done, /*shared_predictor_primed=*/true, produced, finished_ids);
     };
 
     // Guard A8 batched exact-prefix sampling when any pending exact-prefix hit has an active
@@ -752,36 +781,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int32_t tok = last_row.token_id;
             bool grammar_done = false;
             if (!advance_req_grammar_locked(r, request_id, tok, grammar_done)) return DS41_OK;
-            r.last_token = tok;
-            r.generated++;
-            if (!engine->use_tp4_runtime) {
-                r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
-            }
-            r.on_committed_token(tok);
-            if (r.spec_state.local_tage_ras) {
-                r.spec_state.local_tage_ras->reset_slot(0);
-                r.spec_state.local_tage_ras->on_tokens_committed(0, r.prompt.data(), r.prompt.size());
-                r.spec_state.local_tage_ras->on_tokens_committed(0, &tok, 1u);
-            } else if (engine->tage_ras) {
-                engine->tage_ras->reset_slot(r.slot_id);
-                engine->tage_ras->on_tokens_committed(r.slot_id, r.prompt.data(), r.prompt.size());
-                engine->tage_ras->on_tokens_committed(r.slot_id, &tok, 1u);
-            }
-
-            engine->metrics.emitted_tokens_total += 1;
-
-            const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
-            const bool done = (r.generated >= r.params.max_tokens) || hit_eos || grammar_done;
-            const uint8_t reason = done ? ((hit_eos || grammar_done) ? 1u : 2u) : 0u;
-            produced.push_back({request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
-            if (done) {
-                if (engine->end_early_enabled) {
-                    if (finish_request_tp4_locked(engine, request_id) != DS41_OK) return DS41_ERR_INTERNAL;
-                    refresh_slot_metrics_locked(engine);
-                } else {
-                    finished_ids.push_back(request_id);
-                }
-            }
+            return emit_first_token_locked(
+                engine, request_id, r, tok, grammar_done, /*shared_predictor_primed=*/false, produced, finished_ids);
         }
         return DS41_OK;
     };
@@ -1712,35 +1713,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t tok = last_row.token_id;
                 bool grammar_done = false;
                 if (!advance_req_grammar_locked(r, pm.request_id, tok, grammar_done)) continue;
-                r.last_token = tok;
-                r.generated++;
-                if (!engine->use_tp4_runtime) {
-                    r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
-                }
-                r.on_committed_token(tok);
-                if (r.spec_state.local_tage_ras) {
-                    r.spec_state.local_tage_ras->reset_slot(0);
-                    r.spec_state.local_tage_ras->on_tokens_committed(0, r.prompt.data(), r.prompt.size());
-                    r.spec_state.local_tage_ras->on_tokens_committed(0, &tok, 1u);
-                } else if (engine->tage_ras) {
-                    engine->tage_ras->reset_slot(r.slot_id);
-                    engine->tage_ras->on_tokens_committed(r.slot_id, r.prompt.data(), r.prompt.size());
-                    engine->tage_ras->on_tokens_committed(r.slot_id, &tok, 1u);
-                }
-
-                engine->metrics.emitted_tokens_total += 1;
-
-                const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
-                const bool done = (r.generated >= r.params.max_tokens) || hit_eos || grammar_done;
-                const uint8_t reason = done ? ((hit_eos || grammar_done) ? 1u : 2u) : 0u;
-                produced.push_back({pm.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
-                if (done) {
-                    if (engine->end_early_enabled) {
-                        if (finish_request_tp4_locked(engine, pm.request_id) != DS41_OK) return DS41_ERR_INTERNAL;
-                        refresh_slot_metrics_locked(engine);
-                    } else {
-                        finished_ids.push_back(pm.request_id);
-                    }
+                if (emit_first_token_locked(
+                        engine, pm.request_id, r, tok, grammar_done, /*shared_predictor_primed=*/false,
+                        produced, finished_ids) != DS41_OK) {
+                    return DS41_ERR_INTERNAL;
                 }
             }
         }
@@ -1756,6 +1732,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         publish_early_locked(engine, produced);
         break;
     }
+    learn_first_tokens_locked(engine, req_ids);
 
     // 3. Batched Decode across all active decode slots that finished prefill on a prior step
     // Pass 16J: Materialize any deferred prompt-end prefix checkpoints NOW (after token #1 was

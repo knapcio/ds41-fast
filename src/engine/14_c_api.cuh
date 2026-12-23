@@ -287,6 +287,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (cfg->rank == 0) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_EARLY_PUBLISH=%d\n", eng->early_publish_enabled ? 1 : 0);
         }
+        eng->first_token_first = ds41::first_token::parse_env(std::getenv("DS41_FIRST_TOKEN_FIRST"));
+        if (cfg->rank == 0) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 DS41_FIRST_TOKEN_FIRST=%d\n", eng->first_token_first ? 1 : 0);
+        }
         if (const char* bp = std::getenv("DS41_BATCH_PREFILL")) {
             eng->batch_prefill_enabled = (std::atoi(bp) != 0);
         }
@@ -3081,7 +3085,9 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
             const size_t tail_len = std::min<size_t>(prompt_len, 65536u);
             const int32_t* tail_ptr = prompt_tokens + (prompt_len - tail_len);
-            r.sam.append_tokens(tail_ptr, tail_len);
+            // Up to three hash-map inserts per token: with the first token, not before it.
+            r.sam_prompt.armed = engine->first_token_first && engine->use_tp4_runtime;
+            if (!r.sam_prompt.armed) r.sam.append_tokens(tail_ptr, tail_len);
             if (engine->c1_adapt_cfg.pld_enabled) {
                 r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
                 r.pld_index->append_batch(tail_ptr, tail_len);
@@ -4004,7 +4010,8 @@ ds41_status_t ds41_engine_step_early(
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return (engine->terminal_fault) ? DS41_ERR_INTERNAL : st;
         }
-        if (engine->nvme_kv && !nvme_kv_tick_locked(engine)) {
+        const bool defer_maint = defer_step_maintenance_locked(engine, produced);
+        if (!defer_maint && engine->nvme_kv && !nvme_kv_tick_locked(engine)) {
             if (engine->step_committed_mutation || !produced.empty()) {
                 engine->fatal_faulted = true;
                 engine->terminal_fault = true;
@@ -4015,7 +4022,7 @@ ds41_status_t ds41_engine_step_early(
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
-        if (engine->kv_vmm_enabled && !kv_vmm_shrink_tick_locked(engine, /*force_now=*/false)) {
+        if (!defer_maint && engine->kv_vmm_enabled && !kv_vmm_shrink_tick_locked(engine, /*force_now=*/false)) {
             if (engine->step_committed_mutation || !produced.empty()) {
                 engine->fatal_faulted = true;
                 engine->terminal_fault = true;
@@ -4076,6 +4083,7 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
         }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
         if (engine->cfg.rank != 0) return DS41_OK;
+        engine->maint_deferred_since = {};
         bool ok = true;
         if (engine->nvme_kv) {
             *next_ms = 500u;
