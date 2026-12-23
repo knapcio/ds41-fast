@@ -111,7 +111,8 @@ impl History {
 fn heap_bytes(v: &JsonVal) -> usize {
     match v {
         JsonVal::Null | JsonVal::Bool(_) => 0,
-        JsonVal::Num(s) | JsonVal::Str(s) => s.capacity(),
+        JsonVal::Num(n) => n.heap_bytes(),
+        JsonVal::Str(s) => s.capacity(),
         JsonVal::Arr(a) => a.capacity() * size_of::<JsonVal>() + a.iter().map(heap_bytes).sum::<usize>(),
         JsonVal::Obj(o) => {
             o.capacity() * size_of::<(String, JsonVal)>()

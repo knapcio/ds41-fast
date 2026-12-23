@@ -330,10 +330,59 @@ enum JsonVal {
     Null,
     Bool(bool),
     // Keep the original decimal representation for exact 64-bit seeds and tool arguments.
-    Num(String),
+    Num(NumText),
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(Vec<(String, JsonVal)>),
+}
+
+/// Source text of a JSON number, inline up to 22 bytes. A prompt of token IDs holds one number per
+/// token, and a heap string for each delayed the first token of a cached 256K prompt by milliseconds.
+#[derive(Clone)]
+enum NumText {
+    Inline(u8, [u8; NumText::INLINE]),
+    Heap(Box<str>),
+}
+
+impl NumText {
+    const INLINE: usize = 22;
+
+    fn new(text: &str) -> Self {
+        if text.len() > Self::INLINE {
+            return Self::Heap(text.into());
+        }
+        let mut buf = [0u8; Self::INLINE];
+        buf[..text.len()].copy_from_slice(text.as_bytes());
+        Self::Inline(text.len() as u8, buf)
+    }
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline(..) => 0,
+            Self::Heap(s) => s.len(),
+        }
+    }
+}
+
+impl std::ops::Deref for NumText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Inline(len, buf) => std::str::from_utf8(&buf[..usize::from(*len)]).expect("copied from a str"),
+            Self::Heap(s) => s,
+        }
+    }
+}
+
+impl std::fmt::Display for NumText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::fmt::Debug for NumText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
 }
 
 impl JsonVal {
@@ -562,7 +611,7 @@ impl<'a> JsonParser<'a> {
         }
         Ok(())
     }
-    fn parse_num(&mut self) -> Result<String, String> {
+    fn parse_num(&mut self) -> Result<NumText, String> {
         let start = self.pos;
         if self.b.get(self.pos) == Some(&b'-') {
             self.pos += 1;
@@ -583,7 +632,7 @@ impl<'a> JsonParser<'a> {
             }
             self.parse_digits()?;
         }
-        Ok(self.s[start..self.pos].to_string())
+        Ok(NumText::new(&self.s[start..self.pos]))
     }
     fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.pos += 1; // '['
@@ -1686,7 +1735,8 @@ impl C1Trace {
         }
     }
 
-    fn observe(&mut self, start: Instant, end: Instant, emitted: usize) {
+    /// `first_early`: when the engine handed over the first token of this step before it returned.
+    fn observe(&mut self, start: Instant, end: Instant, emitted: usize, first_early: Option<Instant>) {
         if let Some(last) = self.last_end {
             let gap = start - last;
             self.gaps += 1;
@@ -1694,9 +1744,9 @@ impl C1Trace {
             self.gap_max = self.gap_max.max(gap);
         } else {
             // Include zero-output prefill calls through the first token.
-            self.prefill += end - start;
+            self.prefill += first_early.unwrap_or(end) - start;
         }
-        if emitted > 0 || self.last_end.is_some() {
+        if emitted > 0 || first_early.is_some() || self.last_end.is_some() {
             self.last_end = Some(end);
         }
     }
@@ -2903,7 +2953,11 @@ fn driver_loop(
         }
         let step_start = trace.as_ref().map(|_| Instant::now());
         let mut early_failed: Vec<u64> = Vec::new();
+        let mut first_early: Option<Instant> = None;
         let stepped = engine.step_early(&mut out_buf, &mut |tokens: &[ffi::Ds41StepToken]| {
+            if step_start.is_some() {
+                first_early.get_or_insert_with(Instant::now);
+            }
             send_early(&active_senders, &mut ledger, tokens, &mut early_failed)
         });
         match stepped {
@@ -2923,7 +2977,7 @@ fn driver_loop(
                     continue;
                 }
                 if let (Some(t), Some(start)) = (&mut trace, step_start) {
-                    t.observe(start, Instant::now(), n);
+                    t.observe(start, Instant::now(), n, first_early);
                 }
                 let any_finished = n > 0 && out_buf[..n].iter().any(|t| t.is_finished != 0);
                 // Refresh cached_metrics only on slot-count transitions, active cancel drains,
@@ -9548,18 +9602,63 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn json_numbers_keep_their_text_inline_and_on_the_heap() {
+        let at_limit = "-1234567890.1234567e10";
+        assert_eq!(at_limit.len(), NumText::INLINE);
+        let over = format!("{at_limit}1");
+        for text in ["0", "-0", "163839", "18446744073709551615", "1.50", "2E+3", at_limit, over.as_str()] {
+            let JsonVal::Num(n) = parse_json(text).unwrap() else { panic!("{text}") };
+            assert_eq!(&*n, text);
+            assert_eq!(&*n.clone(), text);
+            assert_eq!(format!("{n}|{n:?}"), format!("{text}|{text:?}"));
+            assert_eq!(n.heap_bytes(), if text.len() > NumText::INLINE { text.len() } else { 0 });
+            assert_eq!(JsonVal::Num(n).to_json_string(), text);
+        }
+        let seed = parse_json(r#"{"seed": 18446744073709551615}"#).unwrap();
+        assert!(matches!(seed.get("seed"), Some(JsonVal::Num(n)) if parse_seed(n) == Some(u64::MAX)));
+        assert!(parse_json("[1, 2, 03]").is_err());
+        assert!(parse_json("[1, -]").is_err());
+    }
+
+    #[test]
+    fn token_id_prompts_keep_order_and_reject_unknown_ids() {
+        let tok = default_fallback_tokenizer();
+        let known: Vec<i32> = (0..VOCAB_SIZE).filter(|&id| tok.contains_token_id(id)).collect();
+        assert!(known.len() > 256);
+        let ids: Vec<i32> = (0..70_000).map(|i| known[(i * 7919) % known.len()]).collect();
+        let text: Vec<String> = ids.iter().map(i32::to_string).collect();
+        let root = parse_json(&format!(r#"{{"prompt": [{}]}}"#, text.join(", "))).unwrap();
+        assert_eq!(parse_completion_prompt(&root, tok).unwrap().0, ids);
+
+        let unknown = (0..VOCAB_SIZE).find(|&id| !tok.contains_token_id(id)).expect("fallback vocabulary has holes");
+        for bad in [unknown.to_string(), VOCAB_SIZE.to_string(), "-1".into(), "1.0".into(), "\"5\"".into()] {
+            let root = parse_json(&format!(r#"{{"prompt": [{}, {bad}]}}"#, known[0])).unwrap();
+            assert!(parse_completion_prompt(&root, tok).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn c1_trace_separates_prefill_calls_and_host_gaps() {
         let start = Instant::now();
         let at = |us| start + Duration::from_micros(us);
         let mut t = C1Trace::new(10, start, start);
-        t.observe(at(0), at(50), 0);
-        t.observe(at(55), at(80), 1);
-        t.observe(at(83), at(130), 4);
-        t.observe(at(138), at(175), 2);
+        t.observe(at(0), at(50), 0, None);
+        t.observe(at(55), at(80), 1, None);
+        t.observe(at(83), at(130), 4, None);
+        t.observe(at(138), at(175), 2, None);
         assert_eq!(t.prefill, Duration::from_micros(75));
         assert_eq!(t.gaps, 2);
         assert_eq!(t.gap_total, Duration::from_micros(11));
         assert_eq!(t.gap_max, Duration::from_micros(8));
+
+        // The first token left 10 us into a step that returned nothing: prefill ends there, and the
+        // gap to the next step still starts when that step returned.
+        let mut early = C1Trace::new(1, start, start);
+        early.observe(at(0), at(50), 0, None);
+        early.observe(at(55), at(80), 0, Some(at(65)));
+        early.observe(at(83), at(130), 4, None);
+        assert_eq!(early.prefill, Duration::from_micros(60));
+        assert_eq!((early.gaps, early.gap_total), (1, Duration::from_micros(3)));
     }
 
     #[test]
