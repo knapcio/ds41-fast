@@ -98,6 +98,7 @@ struct ActiveReq {
     int32_t next_pos = 0;
     int32_t last_token = 0;
     int32_t generated = 0;
+    ds41::profiled_budget::EmitRate emit_rate{}; // DS41_BUDGET_FINISH_WEIGHT
     int32_t prompt_ckpt_len = 0;
     // DS41_PREFIX_RESUME: rows of the first replay chunk (ends on a cold chunk boundary), 0 = none.
     int32_t resume_first_chunk = 0;

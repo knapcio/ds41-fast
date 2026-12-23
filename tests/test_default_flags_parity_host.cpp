@@ -115,6 +115,8 @@ int main() {
         "DS41_ROUTER_SHARED_LDG256",
         "DS41_ROUTER_SORT4",
         "DS41_TP3_ROUTER_ONE_WAVE",
+        "DS41_BUDGET_FINISH_WEIGHT",
+        "DS41_C1_K8_UNLOCK_TP3",
         "DS41_DECODE_M32_FAST",
         "DS41_FORCE_PREFILL_FAST",
         "DS41_PREFILL_W1W3_PIPE",
@@ -317,6 +319,12 @@ int main() {
         assert(cost.forward_ms(1, 8) == 28.6f && cost.forward_ms(64, 8) == 132.3f);
         assert(cost.tail_ms_per_row == 0.8f);
     }
+    // Two planner changes that act on three nodes. Four nodes keep their plans and their startup digest.
+    assert(ds41::profiled_budget::Config::from_env(0u, {}, 4).finish_weight == 0.0f);
+    assert(ds41::profiled_budget::Config::from_env(0u, {}, 3).finish_weight == 1.0f);
+    assert(!ds41::c1::TreeCostV2Config::from_env({}, 4).k8_unlocked);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 3).k8_unlocked);
     // v0.13.0: joint C=1 depth and sibling plan, and draft depth from recent acceptance at C=2..16 with
     // protected slots in blocks above five, and the 4-bit LM head. The striped C=1 AllReduce stays opt-in.
     assert(ds41::c1::OptTreeConfig::from_env().enabled == true);

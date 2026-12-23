@@ -2015,6 +2015,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 r.last_token = tok;
                 r.last_accepted_drafts = 0;
                 r.generated++;
+                r.emit_rate.observe(1);
                 if (!engine->use_tp4_runtime) {
                     r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
                 }
@@ -4121,9 +4122,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             static_cast<float>(std::min(neural_b, drafting)) / static_cast<float>(drafting);
                         eff_cost.overhead_per_draft_ms *= (neural_frac * neural_scale);
                     }
+                    std::vector<float> finish_w;
+                    if (pcfg.finish_weight > 0.0f) {
+                        std::vector<ds41::profiled_budget::EmitRate> rates;
+                        rates.reserve(dec_slots.size());
+                        for (const auto& sds : dec_slots) rates.push_back(engine->reqs.at(sds.req_id).emit_rate);
+                        finish_w = ds41::profiled_budget::finish_weights(cg_remaining_tokens, rates, pcfg.finish_weight);
+                    }
                     auto budget = ds41::profiled_budget::plan(
                         cg_surv_probs, max_spec_k_cap, std::min(max_rows_cap, pcfg.max_rows), mean_ctx,
-                        ++engine->b18_epoch, eff_cost, pcfg.sweep);
+                        ++engine->b18_epoch, eff_cost, pcfg.sweep, finish_w.empty() ? nullptr : &finish_w);
                     if (pcfg.sweep) {
                         engine->budget_sweep.next(static_cast<int>(dec_slots.size()), budget.rows, drafting, mean_ctx);
                     }
@@ -5655,6 +5663,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         r.smdp_var_emit   = 0.8 * r.smdp_var_emit + 0.2 * (diff * diff);
                     }
                     ++r.smdp_emit_steps;
+                    r.emit_rate.observe(emitted);
                 }
 
                 r.next_pos = sds.base_pos + emitted;

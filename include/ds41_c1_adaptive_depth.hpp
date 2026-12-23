@@ -6,7 +6,8 @@
 //
 // Promoted defaults (v0.11.0) with explicit =0 rollback overrides:
 //   DS41_C1_ADAPT_DEPTH=1     (enable two-stage C=1 adaptive K=5..8 controller; default 1)
-//   DS41_C1_ADAPT_MAX_K=7     (max width in [5..8]; default 7; K=8 is opt-in linear-only & bypasses 8-row GPU pipeline)
+//   DS41_C1_ADAPT_MAX_K=8     (max width in [5..8]; default 8; K=8 is linear-only & bypasses 8-row GPU pipeline)
+//   DS41_C1_K8_UNLOCK_TP3=1   (three ranks only: K=8 without the 5% lead below, see ds41_tp3_cost_scale.hpp)
 //   DS41_C1_PLD=1             (enable allocation-free indexed PLD with neural bypass; default 1)
 //   DS41_C1_PLD_STOCHASTIC=1  (enable Shared-Gumbel T>0 PLD for top_p==1.0 && top_k==0; default 1)
 //   DS41_C1_PLD_MIN_MATCH=6   (minimum suffix match length for full PLD hit, [4..64])
@@ -333,8 +334,8 @@ struct C1AdaptiveDepthState {
 
     // Independent profitability gate for promoting K=7 (M=8) -> K=8 (M=9).
     // Uses frozen TreeCostV2Config (with calibrated/default M=9 price) + request-local
-    // censored survival; requires 5% predicted tok/s gain when M=9 is untested, and
-    // retains K=7 on ties.
+    // censored survival; requires 5% predicted tok/s gain when M=9 is untested (not with
+    // cost_v2.k8_unlocked), and retains K=7 on ties.
     bool m9_passes_profitability_gate(
         const TreeCostV2Config& cost_v2,
         double kv_delta_ms = 0.0,
@@ -347,7 +348,7 @@ struct C1AdaptiveDepthState {
         const double t8 = modeled_primary_ms(cost_v2, 8, kv_delta_ms) + d_extra;
         const double r7 = e7 / t7;
         const double r8 = e8 / t8;
-        const double mult = m9_tested ? 1.0 : kPromotionMargin;
+        const double mult = (m9_tested || cost_v2.k8_unlocked) ? 1.0 : kPromotionMargin;
         return r8 > r7 * mult;
     }
 
@@ -579,7 +580,7 @@ struct C1AdaptiveDepthState {
 
 // Stage B: Choose optimal linear verification length K* in [0 .. min(k_drafted, max_k_allowed)]
 // using frozen TreeCostV2Config (with real M=9 price for K=8).
-// Applies 5% promotion gate when M=9 is untested, and retains incumbent on ties.
+// Applies 5% promotion gate when M=9 is untested and not unlocked, and retains incumbent on ties.
 // Invalid (non-finite or negative) confidences are treated conservatively as 0.0.
 inline int select_verify_k_linear(
     int k_drafted,
@@ -607,7 +608,7 @@ inline int select_verify_k_linear(
         emit += reach;
         const double tk = std::max(1.0, cost_v2.primary_ms(k, plant_t_ms) + kv_ms);
         const double rate = emit / tk;
-        const double req = (k == 8 && !m9_tested)
+        const double req = (k == 8 && !m9_tested && !cost_v2.k8_unlocked)
             ? (best_rate * C1AdaptiveDepthState::kPromotionMargin)
             : best_rate;
         // Strict '>' retains incumbent on ties.
@@ -621,7 +622,7 @@ inline int select_verify_k_linear(
 
 // Stage B (T>0): Compare independent linear K=8 (M=9, F=0) candidate against the
 // best M<=8 forked/linear routing tree plan. Returns true iff linear K=8 strictly wins
-// (by >= 5% when M=9 is untested, or strictly > when tested).
+// (by >= 5% when M=9 is untested, or strictly > when tested or unlocked).
 inline bool should_choose_linear_k8(
     const double* p1,
     int k_avail,
@@ -651,7 +652,7 @@ inline bool should_choose_linear_k8(
     if (out_k8_ms) *out_k8_ms = t8;
     const double r_inc = incumbent_emit / incumbent_ms;
     const double r_k8  = emit / t8;
-    const double mult  = m9_tested ? 1.0 : C1AdaptiveDepthState::kPromotionMargin;
+    const double mult  = (m9_tested || cost_v2.k8_unlocked) ? 1.0 : C1AdaptiveDepthState::kPromotionMargin;
     return r_k8 > r_inc * mult;
 }
 
