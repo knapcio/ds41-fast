@@ -474,7 +474,9 @@ warn_legacy_config() {
   local old_bins=() p base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    if [[ "$base" =~ (v0\.[6-9]|v0\.1[0-6]|v0[6-9]0|v01[0-6]) ]]; then
+    # Strip trailing transport-library tag (e.g. -sparknet-v080) before checking ds41-fast version.
+    local base_nov="${base%-sparknet-v[0-9]*}"
+    if [[ "$base_nov" =~ (v0\.[6-9]|v0\.1[0-6]|v0[6-9]0|v01[0-6]) ]]; then
       old_bins+=("$base")
     fi
   done

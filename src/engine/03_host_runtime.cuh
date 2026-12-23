@@ -180,6 +180,38 @@ public:
                 has_worker_affinity_ = true;
             }
         }
+        // Wave-9D: On >=16-core hosts (e.g. 20-core GB10), keep HostWorkerPool off the latency-critical
+        // P-cores reserved for step_thread, ring proxy, Engram prefetchers, and RSAG NEON helpers so
+        // bulk host work cannot preempt RoCE collectives under SCHED_OTHER.
+        const char* iso_env = std::getenv("DS41_HOST_POOL_ISOLATE");
+        const bool isolate_rt = (!iso_env || !*iso_env || std::atoi(iso_env) != 0);
+        if (isolate_rt && has_worker_affinity_ && CPU_COUNT(&worker_affinity_) >= 12) {
+            cpu_set_t filtered = worker_affinity_;
+            int step_cpu = 5;
+            if (const char* pe = std::getenv("DS41_PIN_CPU"); pe && *pe) {
+                const int v = std::atoi(pe);
+                if (v >= 0 && v < CPU_SETSIZE) step_cpu = v;
+            }
+            const int proxy_cpu = ds41::gb10::default_proxy_cpu(step_cpu);
+            const auto rsag_cpus = ds41::gb10::rsag_helper_cpus(
+                static_cast<std::size_t>(step_cpu), proxy_cpu,
+                [&](int c) { return c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &worker_affinity_); });
+            const int reserved[7] = {
+                step_cpu,
+                proxy_cpu,
+                ds41::gb10::engram_prefetch_cpu(0),
+                ds41::gb10::engram_prefetch_cpu(1),
+                rsag_cpus[0],
+                rsag_cpus[1],
+                rsag_cpus[2],
+            };
+            for (int c : reserved) {
+                if (c >= 0 && c < CPU_SETSIZE) CPU_CLR(c, &filtered);
+            }
+            if (CPU_COUNT(&filtered) >= 4) {
+                worker_affinity_ = filtered;
+            }
+        }
 #endif
     }
     ~HostWorkerPool() { stop(); }
