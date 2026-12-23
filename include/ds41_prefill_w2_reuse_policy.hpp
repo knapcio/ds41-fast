@@ -99,6 +99,20 @@ inline int env_prefill_cqsp64_qtiled_mode() noexcept {
     return s_mode;
 }
 
+// DS41_PREFILL_FA_FAST_START (default 0): HalfRegQ kernels that load KV tile 0 while Q is still in
+// flight and prefetch the next Q into L2. 1 = layers 0 and 1, which have only the window. 2 = layers
+// 2-19 (window and CSA2) as well. 3 = as 2, with one query per CTA instead of four in layers 2-19.
+// Output bytes are the same in every mode, so ranks need not agree. Anything else is off.
+inline int parse_prefill_fa_fast_start_env(const char* v) noexcept {
+    return v && v[0] >= '1' && v[0] <= '3' && v[1] == '\0' ? v[0] - '0' : 0;
+}
+inline constexpr bool prefill_fa_fast_start_applies(int mode, bool csa2) noexcept { return mode >= (csa2 ? 2 : 1); }
+
+inline int env_prefill_fa_fast_start() noexcept {
+    static const int mode = parse_prefill_fa_fast_start_env(std::getenv("DS41_PREFILL_FA_FAST_START"));
+    return mode;
+}
+
 inline bool parse_cqsp64_all_chunks_env(const char* v) noexcept {
     // Default ON: unset, empty, or "1" enable all-chunks HalfRegQQ4; "0" or malformed disable.
     return !v || !*v || std::strcmp(v, "1") == 0;

@@ -34,6 +34,7 @@
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_sharded_reads.cuh"
+#include "ds41_decode_evict_first.hpp"
 #include "ds41_decode_m32_fast.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_pack.h"
@@ -100,7 +101,9 @@ inline bool router_sort4_enabled() {
 
 // Default to Wide (LDG.256, DS41_P41B_DENSE=2). Set DS41_P41B_DENSE=0 for P12
 // control or =1 for hinted cp.async.
-enum class DenseLoad { P12, Async, Wide };
+// P12Once is P12 with L2::evict_first on the weights, for launches with one row tile
+// (DS41_DECODE_EVICT_FIRST). Only the launchers select it.
+enum class DenseLoad { P12, Async, Wide, P12Once };
 
 inline constexpr DenseLoad parse_dense_load(const char* v) noexcept {
     if (!v || !*v) return DenseLoad::Wide;
@@ -331,6 +334,15 @@ __device__ __forceinline__ void cp_async_16b_pol(void* smem_ptr, const void* gme
     (void)pol;
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
 #endif
+}
+
+// Copy of 16 weight bytes. ONCE: the policy reaches PTX. CUDA 13.0 can compile hinted copies to
+// LDGSTS with an odd uniform-register descriptor, an illegal instruction, so a new instance needs
+// `make check-decode-evict-first-sass` on both compilers.
+template <bool ONCE>
+__device__ __forceinline__ void cp_async_weight16(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
+    if constexpr (ONCE) ds41::prim::cp_async_16b_hint(smem_ptr, gmem_ptr, pol);
+    else                cp_async_16b_pol(smem_ptr, gmem_ptr, pol);
 }
 
 __device__ __forceinline__ void cp_async_8b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
@@ -882,6 +894,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     const int ws_row = (w_row_off + n_cta) >> 5;
     const int tot_b_u4 = N_TILE * K_U4;
 
+    static_assert(LOAD != DenseLoad::P12Once);
     constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
     static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 64)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
@@ -4521,7 +4534,8 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
     const int ws_row = (g_w_row_off + n_cta) >> 5;
     const int tot_b_full = N_TILE * K_U4;
 
-    constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
+    constexpr bool once = LOAD == DenseLoad::P12Once, wide = LOAD == DenseLoad::Wide;
+    constexpr bool fast = LOAD == DenseLoad::Async || wide;
     static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 64)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
     detail::DenseWeightPipe<THREADS, N_TILE, K_BLKS_STEP> pipe;
@@ -4538,12 +4552,12 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             for (int u = tid; u < tot_b_full; u += THREADS) {
                 const int lr  = (K_U4 == 32) ? (u >> 5) : ((K_U4 == 16) ? (u >> 4) : ((K_U4 == 8) ? (u >> 3) : (u / K_U4)));
                 const int c16 = (K_U4 == 32) ? (u & 31) : ((K_U4 == 16) ? (u & 15) : ((K_U4 == 8) ? (u & 7)  : (u - lr * K_U4)));
-                detail::cp_async_16b_pol(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
+                detail::cp_async_weight16<once>(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
             }
         } else {
             for (int u = tid; u < N_TILE * rem_u4; u += THREADS) {
                 const int lr = u / rem_u4, c16 = u - lr * rem_u4;
-                detail::cp_async_16b_pol(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
+                detail::cp_async_weight16<once>(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
             }
         }
         if (tid < rem) smSFB[st][tid] = __ldg(W_scale + static_cast<size_t>(ws_row) * w_k_blocks + w_kb_off + kb0 + tid);
@@ -5994,7 +6008,8 @@ inline cudaError_t launch_wo_b_p12(
     const uint8_t* W_fp8, const uint8_t* W_sc,
     float* out_f32, int M, int H, int K, int w_col_off, int w_cols_stride, cudaStream_t stream,
     int pdl_override = -1,
-    ds41::wormhole::WormholeEpilogueSink wh_sink = {}
+    ds41::wormhole::WormholeEpilogueSink wh_sink = {},
+    unsigned evict_first = decode_evict_first::mask()
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
     if (M <= 8 && decode_tide_enabled()) {
@@ -6038,6 +6053,10 @@ inline cudaError_t launch_wo_b_p12(
         // over the 10 MiB weight. Rows first releases the waves in order. Same bits.
         rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12, true><<<
             dim3((M + 63) / 64, H / 16, 1), 256, 0, stream>>>(
+            mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
+    } else if (decode_evict_first::applies(evict_first, decode_evict_first::kAttention, M)) {
+        rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12Once><<<dim3(H / 16, 1, 1), 256, 0, stream>>>(
             mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
     } else {
@@ -6095,7 +6114,8 @@ inline cudaError_t launch_shared_w2_p12(
     int pdl_override = -1,
     uint32_t* done_arrive_ctr = nullptr,
     uint32_t* done_flag = nullptr,
-    ds41::wormhole::WormholeEpilogueSink wh_sink = {}
+    ds41::wormhole::WormholeEpilogueSink wh_sink = {},
+    unsigned evict_first = decode_evict_first::mask()
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
     if (M <= 8) {
@@ -6130,6 +6150,10 @@ inline cudaError_t launch_shared_w2_p12(
         }
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<false, 2, 2, 6, 2, 0, 512, false><<<dim3(H / 16, 1, 1), 128, 0, stream>>>(
+            sh_fp8, sh_sc, W2_fp8, W2_sc, out_f32, M, H, I_sh, 0, w_col_off, w_cols_stride, I_sh, 0, H, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, done_arrive_ctr, done_flag, wh_sink);
+    } else if (decode_evict_first::applies(evict_first, decode_evict_first::kMoe, M)) {
+        rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 6, 2, 0, 512, false, 64, DenseLoad::P12Once><<<dim3(H / 16, 1, 1), 256, 0, stream>>>(
             sh_fp8, sh_sc, W2_fp8, W2_sc, out_f32, M, H, I_sh, 0, w_col_off, w_cols_stride, I_sh, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, done_arrive_ctr, done_flag, wh_sink);
     } else {

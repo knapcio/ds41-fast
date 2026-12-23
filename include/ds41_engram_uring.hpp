@@ -21,6 +21,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -920,43 +921,16 @@ public:
                     SubmitNotifyFn on_first_submit = nullptr,
                     void* on_first_submit_ctx = nullptr) {
         std::lock_guard<std::mutex> lk(io_mu_);
-        if (fd_ < 0 || ring_poisoned_) return false;
+        if (fd_ < 0 || ring_poisoned_ || async_open_ != 0u) return false;
         if (count == 0u) {
             if (on_first_submit) on_first_submit(on_first_submit_ctx);
             return true;
         }
         if (!reqs) return false;
 
-        // Reject ANY request partially overlapping the registered slab (starts inside & ends outside,
-        // or starts before & ends inside / encloses slab) across ALL modes before splitting!
-        for (uint32_t i = 0u; i < count; ++i) {
-            if (reqs[i].byte_len == 0u) continue;
-            if (!reqs[i].dst_buf) return false;
-            if (overlaps_slab_partially_locked(reqs[i].dst_buf, reqs[i].byte_len)) {
-                return false;
-            }
-        }
-
-        // P1-01: Validate 4 KiB O_DIRECT alignment before splitting or submitting.
-        if (o_direct_active_ || enforce_o_direct_alignment_) {
-            if (!validate_o_direct_requests(reqs, count)) {
-                return false;
-            }
-        }
-
-        if (!split_requests_for_mdts(reqs, count, max_sqe_bytes_, segments_scratch_)) {
-            return false;
-        }
+        if (!split_checked_locked(reqs, count)) return false;
         const size_t total_segs = segments_scratch_.size();
         if (total_segs == 0u) return true;
-
-        if (o_direct_active_ || enforce_o_direct_alignment_) {
-            for (const auto& seg : segments_scratch_) {
-                if (!is_o_direct_aligned(seg.file_offset, seg.dst_buf, seg.byte_len)) {
-                    return false;
-                }
-            }
-        }
 
         uint32_t non_empty_reqs = 0u;
         for (uint32_t i = 0u; i < count; ++i) {
@@ -1014,7 +988,131 @@ public:
         return read_batch(&req, 1u, mode);
     }
 
+    // ---- Overlapped batches (DS41_ENGRAM_DRAFT_PF_INFLIGHT) ----
+    // Up to kMaxAsyncBatches read batches in flight on one ring, one per slot. submit_async() and
+    // poll_async() never wait for the drive. A batch is Done only when every one of its reads came back
+    // with its full length. Until poll_async() or wait_async() has returned Done or Failed, its
+    // destination belongs to the drive. read_batch() is refused while a slot is taken: give this a
+    // reader of its own. Calls may come from different threads, but one at a time per slot.
+    static constexpr uint32_t kMaxAsyncBatches = 4u;
+    enum class AsyncState { Idle, Pending, Done, Failed };
+
+    // True when reads really overlap. Otherwise submit_async() reads everything before it returns.
+    bool supports_async() const noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+#if defined(__linux__)
+        // DEFER_TASKRUN and the like post completions only inside io_uring_enter(), which polling never calls.
+        return uring_ready_ && !ring_poisoned_ && params_.flags == 0u;
+#else
+        return false;
+#endif
+    }
+
+    // False: nothing was submitted and the destinations are untouched.
+    bool submit_async(uint32_t slot, const ReadRequest* reqs, uint32_t count) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (slot >= kMaxAsyncBatches || fd_ < 0 || ring_poisoned_ || !reqs || count == 0u) return false;
+        AsyncBatch& b = async_[slot];
+        if (b.state != AsyncState::Idle) return false;
+        if (!split_checked_locked(reqs, count) || segments_scratch_.empty()) return false;
+        b.requests = count;
+#if defined(__linux__)
+        if (uring_ready_) return submit_async_uring_locked(b);
+#endif
+        const bool ok = read_segments_pread_locked(segments_scratch_);
+        if (ok) finish_async_stats_locked(b);
+        b.state = ok ? AsyncState::Done : AsyncState::Failed;
+        ++async_open_;
+        return true;
+    }
+
+    // Done and Failed are returned once and free the slot. Idle: no such batch (or the reader was closed).
+    AsyncState poll_async(uint32_t slot) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (slot >= kMaxAsyncBatches) return AsyncState::Idle;
+        AsyncBatch& b = async_[slot];
+#if defined(__linux__)
+        if (b.state == AsyncState::Pending) {
+            if (!reap_async_locked() ||
+                (b.state == AsyncState::Pending && std::chrono::steady_clock::now() >= b.deadline)) {
+                poison_async_locked();
+            }
+        }
+#endif
+        return take_async_locked(b);
+    }
+
+    // As poll_async(), but waits for the batch, at most until its completion deadline.
+    AsyncState wait_async(uint32_t slot) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (slot >= kMaxAsyncBatches) return AsyncState::Idle;
+        AsyncBatch& b = async_[slot];
+#if defined(__linux__)
+        wait_async_locked(b);
+#endif
+        return take_async_locked(b);
+    }
+
 private:
+    struct AsyncBatch {
+        AsyncState state    = AsyncState::Idle;
+        bool       io_error = false; // a read failed or was short, or not every read could be submitted
+        uint32_t   requests = 0u;
+        uint32_t   sqes     = 0u;    // submitted, including padding
+        uint64_t   base_id  = 0u;
+        uint64_t   bytes    = 0u;
+        std::chrono::steady_clock::time_point deadline{};
+        detail::CqeBatchTracker tracker;
+    };
+
+    AsyncState take_async_locked(AsyncBatch& b) noexcept {
+        const AsyncState st = b.state;
+        if (st == AsyncState::Done || st == AsyncState::Failed) {
+            b.state = AsyncState::Idle;
+            --async_open_;
+        }
+        return st;
+    }
+
+    void finish_async_stats_locked(const AsyncBatch& b) noexcept {
+        host_to_gpu_dma_fence();
+        ++stats_.batches_completed;
+        stats_.requests_completed += b.requests;
+    }
+
+    // Checks a batch and splits it into segments_scratch_. Shared by read_batch() and submit_async().
+    bool split_checked_locked(const ReadRequest* reqs, uint32_t count) {
+        // Reject ANY request partially overlapping the registered slab (starts inside & ends outside,
+        // or starts before & ends inside / encloses slab) across ALL modes before splitting!
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (reqs[i].byte_len == 0u) continue;
+            if (!reqs[i].dst_buf) return false;
+            if (overlaps_slab_partially_locked(reqs[i].dst_buf, reqs[i].byte_len)) {
+                return false;
+            }
+        }
+
+        // P1-01: Validate 4 KiB O_DIRECT alignment before splitting or submitting.
+        if (o_direct_active_ || enforce_o_direct_alignment_) {
+            if (!validate_o_direct_requests(reqs, count)) {
+                return false;
+            }
+        }
+
+        if (!split_requests_for_mdts(reqs, count, max_sqe_bytes_, segments_scratch_)) {
+            return false;
+        }
+
+        if (o_direct_active_ || enforce_o_direct_alignment_) {
+            for (const auto& seg : segments_scratch_) {
+                if (!is_o_direct_aligned(seg.file_offset, seg.dst_buf, seg.byte_len)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     bool is_in_slab_locked(const void* ptr, size_t len) const noexcept {
         if (!slab_ || !ptr || len > slab_bytes_) return false;
         const auto base = reinterpret_cast<uintptr_t>(slab_);
@@ -1689,12 +1787,177 @@ private:
         }
         return ok;
     }
+
+    // Queues segments_scratch_ and returns without waiting. All reads in flight, padding included, stay
+    // within the submission ring, so the completion ring (twice that size) cannot overflow.
+    bool submit_async_uring_locked(AsyncBatch& b) {
+        const size_t segs = segments_scratch_.size();
+        if (params_.flags != 0u || ring_fd_ < 0 || segs > sq_entries_) return false;
+        const uint32_t n   = static_cast<uint32_t>(segs);
+        const uint32_t pad = (pad_mod8_active_ && pad_scratch_ && file_size_ >= kPageBytes)
+                                 ? pad_count_mod8(n, sq_entries_) : 0u;
+        const uint32_t total = n + pad;
+        const uint32_t head0 = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+        if (total > sq_entries_ - async_inflight_ || head0 != sq_local_tail_) return false;
+        if (next_user_data_ >= kPadTag - total - 2u) {
+            if (async_inflight_ != 0u) return false;
+            next_user_data_ = 0u;
+        }
+
+        b.base_id = next_user_data_ + 1u;
+        b.tracker.reset(b.base_id, total); // may allocate: before anything is queued
+        uint32_t fixed = 0u;
+        for (uint32_t i = 0u; i < total; ++i) {
+            const bool     is_pad = i >= n;
+            void* const    dst    = is_pad ? pad_scratch_ : segments_scratch_[i].dst_buf;
+            const uint32_t len    = is_pad ? static_cast<uint32_t>(kPageBytes) : segments_scratch_[i].byte_len;
+            const bool use_fixed  = is_pad ? pad_buf_registered_ : (bufs_registered_ && is_in_slab_locked(dst, len));
+            const uint32_t idx    = sq_local_tail_++ & sq_mask_;
+            sq_array_[idx]        = idx;
+            struct io_uring_sqe* sqe = &sqes_[idx];
+            std::memset(sqe, 0, sizeof(*sqe));
+            sqe->opcode    = use_fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
+            sqe->fd        = fd_;
+            sqe->off       = is_pad ? 0u : segments_scratch_[i].file_offset;
+            sqe->addr      = reinterpret_cast<uint64_t>(dst);
+            sqe->len       = len;
+            sqe->buf_index = (is_pad && use_fixed) ? pad_buf_index_ : 0u;
+            sqe->user_data = b.base_id + i;
+            b.tracker.set_expected_len(i, len);
+            if (use_fixed && !is_pad) ++fixed;
+        }
+        __atomic_store_n(sq_tail_, sq_local_tail_, __ATOMIC_RELEASE);
+
+        // The kernel takes entries only inside this call (no SQPOLL), so its head says how many it has.
+        uint32_t taken = 0u;
+        for (int attempt = 0; taken < total && attempt < 64; ++attempt) {
+            const int rc  = detail::sys_io_uring_enter(ring_fd_, total - taken, 0u, 0u, nullptr);
+            const int err = rc < 0 ? errno : 0;
+            taken = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE) - head0;
+            if (rc == 0 || (rc < 0 && err != EINTR && err != EAGAIN && err != EBUSY)) break;
+        }
+        if (taken < total) { // take the rest back
+            sq_local_tail_ = head0 + taken;
+            __atomic_store_n(sq_tail_, sq_local_tail_, __ATOMIC_RELEASE);
+            if (taken == 0u) return false;
+        }
+
+        const uint32_t timeout_ms = engram_uring_timeout_ms_from_env(cqe_wait_timeout_ms_);
+        b.deadline = timeout_ms > 0u ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                                     : std::chrono::steady_clock::time_point::max();
+        b.sqes     = taken;
+        b.bytes    = 0u;
+        b.io_error = taken < total;
+        b.state    = AsyncState::Pending;
+        ++async_open_;
+        async_inflight_ += taken;
+        next_user_data_ += total;
+        stats_.sqes_submitted     += taken;
+        stats_.fixed_sqes         += fixed;
+        stats_.non_fixed_sqes     += n - fixed;
+        stats_.pad_sqes_submitted += taken > n ? taken - n : 0u;
+        if (pad > 0u) ++stats_.pad_batches;
+        stats_.last_batch_segments = n;
+        stats_.last_user_data      = next_user_data_;
+        return true;
+    }
+
+    // Books every completion that is already there. False: one belongs to no open batch.
+    bool reap_async_locked() noexcept {
+        bool ok = true;
+        uint32_t       head = *cq_head_;
+        const uint32_t tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+        for (; head != tail; ++head) {
+            const struct io_uring_cqe& cqe = cqes_[head & cq_mask_];
+            AsyncBatch* owner = nullptr;
+            for (auto& b : async_) {
+                if (b.state == AsyncState::Pending && cqe.user_data >= b.base_id && cqe.user_data - b.base_id < b.sqes) {
+                    owner = &b;
+                }
+            }
+            if (!owner) { ok = false; continue; }
+            const auto outcome = owner->tracker.record_cqe(cqe.user_data, cqe.res, owner->bytes);
+            if (outcome == detail::CqeBatchTracker::CqeOutcome::Duplicate) { ok = false; continue; }
+            if (outcome != detail::CqeBatchTracker::CqeOutcome::MatchedOk) owner->io_error = true;
+            --async_inflight_;
+            ++stats_.cqes_reaped;
+        }
+        __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+        for (auto& b : async_) {
+            if (b.state != AsyncState::Pending || b.tracker.matched_count() != b.sqes) continue;
+            b.state = b.io_error ? AsyncState::Failed : AsyncState::Done;
+            if (b.io_error) continue;
+            stats_.bytes_read += b.bytes;
+            finish_async_stats_locked(b);
+        }
+        return ok;
+    }
+
+    void wait_async_locked(AsyncBatch& b) noexcept {
+        while (b.state == AsyncState::Pending) {
+            if (!reap_async_locked()) { poison_async_locked(); return; }
+            if (b.state != AsyncState::Pending) return;
+            // Completions of other batches can end this early, never late: ours need at least this many.
+            const uint32_t want = b.sqes - b.tracker.matched_count();
+            int rc = -1;
+#if defined(IORING_ENTER_EXT_ARG)
+            if (b.deadline != std::chrono::steady_clock::time_point::max()) {
+                const int64_t left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    b.deadline - std::chrono::steady_clock::now()).count();
+                if (left <= 0) { ++stats_.wait_timeouts; poison_async_locked(); return; }
+                rc = detail::sys_io_uring_enter_timeout(ring_fd_, 0u, want, IORING_ENTER_GETEVENTS,
+                                                        std::max<int64_t>(left, 1000000));
+                if (rc >= 0 || errno != EINVAL) {
+                    if (rc < 0 && errno != ETIME && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                        poison_async_locked();
+                        return;
+                    }
+                    continue;
+                }
+                // EINVAL: a kernel without the timed call.
+            }
+#endif
+            rc = detail::sys_io_uring_enter(ring_fd_, 0u, want, IORING_ENTER_GETEVENTS, nullptr);
+            if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) { poison_async_locked(); return; }
+        }
+    }
+
+    // The ring cannot be trusted any more. Every open batch fails. Memory that a late read could still
+    // write to is kept for the life of the process.
+    void poison_async_locked() noexcept {
+        ring_poisoned_ = true;
+        for (int attempt = 0; attempt < 64 && async_inflight_ > 0u; ++attempt) {
+            (void)detail::sys_io_uring_enter(ring_fd_, 0u, 0u, IORING_ENTER_GETEVENTS, nullptr);
+            (void)reap_async_locked();
+            if (attempt < 16) std::this_thread::yield();
+            else std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        drop_async_ring_locked();
+    }
+
+    void drop_async_ring_locked() noexcept {
+        const bool unresolved = async_inflight_ > 0u;
+        for (auto& b : async_) {
+            if (b.state == AsyncState::Pending) b.state = AsyncState::Failed;
+        }
+        async_inflight_ = 0u;
+        close_ring_locked(unresolved);
+        if (!unresolved) return;
+        detail::retain_unresolved_dma_slab(std::move(slab_owner_));
+        detail::retain_unresolved_dma_slab(std::move(pad_scratch_owner_));
+        slab_        = nullptr;
+        slab_bytes_  = 0u;
+        pad_scratch_ = nullptr;
+    }
 #endif
 
     void close_locked() {
 #if defined(__linux__)
+        for (auto& b : async_) wait_async_locked(b);
         close_ring_locked();
 #endif
+        for (auto& b : async_) b.state = AsyncState::Idle;
+        async_open_ = 0u;
         dma_latency_guard_.release();
         slab_owner_.reset();
         slab_       = nullptr;
@@ -1744,8 +2007,11 @@ private:
     ReaderStats              stats_{};
     std::atomic<uint64_t>*   slowest_batch_ns_           = nullptr;
     std::vector<ReadSegment> segments_scratch_;
+    std::array<AsyncBatch, kMaxAsyncBatches> async_{};
+    uint32_t                 async_open_                 = 0u; // slots whose result was not collected yet
 
 #if defined(__linux__)
+    uint32_t                async_inflight_ = 0u; // reads of all slots the drive has not answered yet
     int                     ring_fd_       = -1;
     struct io_uring_params  params_{};
     void*                   sq_ptr_        = nullptr;

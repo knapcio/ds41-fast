@@ -25,6 +25,7 @@
 #include "ds41_dspark_adapt_blk.hpp"
 #include "ds41_early_publish.hpp"
 #include "ds41_profiled_budget.hpp"
+#include "ds41_engram_draft_lanes.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_hash_exact.hpp"

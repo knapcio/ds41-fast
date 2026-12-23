@@ -897,7 +897,8 @@ __device__ __forceinline__ void pa_ffn_norm_p43b(
     }
 }
 
-template <bool OUT_BF16, int EPILOGUE, bool FUSE_FFN = false>
+// W_ONCE: evict_first on W, for a single row tile that reads it once.
+template <bool OUT_BF16, int EPILOGUE, bool FUSE_FFN = false, bool W_ONCE = false>
 __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ W,
@@ -920,7 +921,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
     const int wm = mw * 32, wn = nw * 32;
 
     const uint64_t ef = pa_evict_first_pol();
-    const uint64_t el = pa_evict_last_pol();
+    const uint64_t w_pol = W_ONCE ? ef : pa_evict_last_pol();
 
     __shared__ __align__(16) uint4 smA[2][BM][ROW_U4]; // 16,384 B
     __shared__ __align__(16) uint4 smB[2][BN][ROW_U4]; // 32,768 B (total 49,152 B -> 2 CTAs/SM!)
@@ -944,7 +945,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
         for (int it = 0; it < 4; ++it) {
             const int u = it * 256 + tid;
             const int r = u >> 3, c = u & 7, sw = c ^ (r & 7), gn = n0 + r;
-            if (gn < N) pa_cp_async_16b_pol(&smB[st][r][sw], reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn) * K + k0) + c, el);
+            if (gn < N) pa_cp_async_16b_pol(&smB[st][r][sw], reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn) * K + k0) + c, w_pol);
             else        smB[st][r][sw] = make_uint4(0u, 0u, 0u, 0u);
         }
         if constexpr (FUSE_FFN)
@@ -1987,6 +1988,18 @@ inline cudaError_t launch_prefill_bf16_opt(
 ) {
     const dim3 grid((N + 127) / 128, (M + 63) / 64);
     rt_prefill_bf16_64x128_k64_opt_kernel<OUT_BF16, EPILOGUE><<<grid, 256, 0, stream>>>(
+        X, W, Y, M, N, K, scale_out, row_scale);
+    return cudaPeekAtLastError();
+}
+
+// The decode router for one row tile, at most 64 rows (DS41_DECODE_EVICT_FIRST bit 2). Same bits as
+// launch_prefill_bf16_opt<false, 2>, which pins W for the next row tile.
+inline cudaError_t launch_router_bf16_once(
+    const __nv_bfloat16* X, const __nv_bfloat16* W, void* Y,
+    int M, int N, int K, float scale_out, const float* row_scale, cudaStream_t stream
+) {
+    const dim3 grid((N + 127) / 128, (M + 63) / 64);
+    rt_prefill_bf16_64x128_k64_opt_kernel<false, 2, false, true><<<grid, 256, 0, stream>>>(
         X, W, Y, M, N, K, scale_out, row_scale);
     return cudaPeekAtLastError();
 }

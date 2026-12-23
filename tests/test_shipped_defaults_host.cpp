@@ -31,10 +31,12 @@
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_graph.hpp"
 #include "ds41_decode_fused.cuh"
+#include "ds41_decode_evict_first.hpp"
 #include "ds41_dspark_head_g16.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
 #include "ds41_early_work.hpp"
+#include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_glp.hpp"
@@ -154,10 +156,13 @@ std::vector<Row> table() {
         {"DS41_DECODE_M64_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() >> ds41::m32_fast::kM64Shift); }},
         {"DS41_DECODE_M192_FAST", "94", kOn, [] { return n(static_cast<int>(ds41::m192_fast::mask())); }},
         {"DS41_FORCE_PREFILL_FAST", "15", kOn, [] { return n(static_cast<int>(ds41::force_prefill_fast::mask())); }},
+        {"DS41_DECODE_EVICT_FIRST", "0", kOptIn, [] { return n(int(ds41::decode_evict_first::mask())); }},
         {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
         {"DS41_ENGRAM_KEEPALIVE_ROTATE", "0", kOptIn, {}, "src/engine/07_engram_store.cuh", "explicit_opt_in(\"DS41_ENGRAM_KEEPALIVE_ROTATE\")"},
         {"DS41_ENGRAM_LOOKAHEAD", "1", kOn, [] { return b(ds41::engram::engram_lookahead_enabled_from_env()); }},
         {"DS41_ENGRAM_QUEUE_LOOKAHEAD", "0", kOptIn, [] { return b(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 4)); }},
+        {"DS41_ENGRAM_DRAFT_PF_INFLIGHT", "0", kOptIn, [] { return n(ds41::engram_dpf::parse_draft_pf_inflight(std::getenv("DS41_ENGRAM_DRAFT_PF_INFLIGHT"))); }},
+        {"DS41_ENGRAM_DRAFT_PF_DEPTH", "0", kOptIn, [] { return n(ds41::engram_dpf::parse_draft_pf_depth(std::getenv("DS41_ENGRAM_DRAFT_PF_DEPTH"))); }},
         {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},
         {"DS41_ENGRAM_SP_GRID", "1", kOn, [] { return b(ds41::runtime::env_engram_sp_grid()); }},
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
@@ -262,6 +267,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_PAIRED_32K_W1W3", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},
         {"DS41_PREFILL_W1W3_PIPE", "1", kOn, [] { return b(ds41::prefill_w1w3_p24d::env_w1w3_pipe()); }},
         {"DS41_PREFILL_W1W3_PIPE_SINGLE", "1", kOn, [] { return b(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single()); }},
+        {"DS41_PREFILL_FA_FAST_START", "0", kOptIn, [] { return n(ds41::prefill_cqsp64::env_prefill_fa_fast_start()); }},
         {"DS41_PREFILL_28B_UNBLOCKED_C1", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_unblocked_c1()); }},
         {"DS41_PF_SCRATCH", "1", kOn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
         {"DS41_HOST_WFET", "0", kOptIn, [] { return b(ds41::arm64_wfet::parse_enable_str(std::getenv("DS41_HOST_WFET"))); }},

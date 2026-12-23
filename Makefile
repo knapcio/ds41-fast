@@ -54,6 +54,18 @@ $(BUILD)/test_engram_uring_host: tests/test_engram_uring_host.cpp include/ds41_e
 $(BUILD)/test_engram_read_rings_host: tests/test_engram_read_rings_host.cpp include/ds41_engram_read_rings.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_read_rings_host.cpp -o $@
 
+DRAFT_LANES_DEPS := tests/test_engram_draft_lanes_host.cpp include/ds41_engram_draft_lanes.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h
+$(BUILD)/test_engram_draft_lanes_host: $(DRAFT_LANES_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+test-host: $(BUILD)/test_engram_draft_lanes_host
+
+# The same threads under ThreadSanitizer. On Linux with io_uring the reads really overlap.
+.PHONY: test-engram-draft-lanes-tsan
+test-engram-draft-lanes-tsan: $(DRAFT_LANES_DEPS) | $(BUILD)
+	$(CXX) -std=c++17 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -Iinclude -pthread $< -o $(BUILD)/test_engram_draft_lanes_tsan
+	./$(BUILD)/test_engram_draft_lanes_tsan
+
 $(BUILD)/test_engram_stall_host: tests/test_engram_stall_host.cpp include/ds41_engram_stall_log.hpp include/ds41_engram_read_rings.hpp include/ds41_engram_uring.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_stall_host.cpp -o $@
 
@@ -121,7 +133,7 @@ test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_m
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_p41h_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host $(BUILD)/test_p24a_w2_prefill_host $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_rank2_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_p16h_ced_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_engram_sp_dedup_host $(BUILD)/test_vision_tp_host $(BUILD)/test_l2pf_windows_host $(BUILD)/test_engram_queue_lookahead_host
+test-tp3: $(BUILD)/test_p41h_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host $(BUILD)/test_p24a_w2_prefill_host $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_rank2_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_p18b_ced_engram_hybrid_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_p16h_ced_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_engram_sp_dedup_host $(BUILD)/test_vision_tp_host $(BUILD)/test_l2pf_windows_host $(BUILD)/test_engram_queue_lookahead_host $(BUILD)/test_engram_draft_lanes_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_ring_wire_trace_host
@@ -143,6 +155,7 @@ test-tp3: $(BUILD)/test_p41h_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host
 	./$(BUILD)/test_vision_tp_host
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_engram_queue_lookahead_host
+	./$(BUILD)/test_engram_draft_lanes_host
 
 $(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_gpu_direct_ring_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
@@ -334,7 +347,7 @@ $(BUILD)/test_p17h_multiuser_host: tests/test_p17h_multiuser_host.cpp include/ds
 $(BUILD)/test_p17g_attn_swa_host: tests/test_p17g_attn_swa_host.cpp include/ds41_decode_attn_swa.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p17g_attn_swa_host.cpp -o $@
 
-$(BUILD)/test_p17e_binv_roush_host: tests/test_p17e_binv_roush_host.cpp include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_wormhole_roce.hpp include/ds41_config.h include/ds41_pack.h | $(BUILD)
+$(BUILD)/test_p17e_binv_roush_host: tests/test_p17e_binv_roush_host.cpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_wormhole_roce.hpp include/ds41_config.h include/ds41_pack.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p17e_binv_roush_host.cpp -o $@
 
 $(BUILD)/test_p17b_mhc_host: tests/test_p17b_mhc_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(BUILD)
@@ -385,7 +398,7 @@ $(BUILD)/test_p19e_res16_adapter_host: tests/test_p19e_res16_adapter_host.cpp in
 $(BUILD)/test_p18e_ced_engram_host: tests/test_p18e_ced_engram_host.cpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_tp_layout.hpp include/ds41_prefill_cyclic4_ced.cuh include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_p18e_ced_engram_host.cpp -o $@
 
-$(BUILD)/test_p20c_c16_cliff_host: tests/test_p20c_c16_cliff_host.cpp include/ds41_pdl_fused_epilogue.cuh include/ds41_decode_fused.cuh include/ds41_z2b_runtime_bridge.cuh include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_c1_dinkelbach.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_p20c_c16_cliff_host: tests/test_p20c_c16_cliff_host.cpp include/ds41_pdl_fused_epilogue.cuh include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_z2b_runtime_bridge.cuh include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_c1_dinkelbach.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p20c_c16_cliff_host.cpp -o $@
 
 $(BUILD)/test_p20a_dspark_diet_host: tests/test_p20a_dspark_diet_host.cpp include/ds41_dspark_diet.hpp include/ds41_fp4_e2m1.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
@@ -584,7 +597,7 @@ $(BUILD)/test_p42f_shortlist_cdfp16_host: tests/test_p42f_shortlist_cdfp16_host.
 
 test-host: $(BUILD)/test_p42f_shortlist_cdfp16_host
 test-host: $(BUILD)/test_p41h_prefill_18k_host
-$(BUILD)/test_p41b_dense_gemv_host: tests/test_p41b_dense_gemv_host.cpp include/ds41_decode_fused.cuh include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_decode_stage_telemetry.hpp include/ds41_pack.h include/ds41_wormhole_roce.hpp | $(BUILD)
+$(BUILD)/test_p41b_dense_gemv_host: tests/test_p41b_dense_gemv_host.cpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_decode_stage_telemetry.hpp include/ds41_pack.h include/ds41_wormhole_roce.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_p41b_dense_gemv_host
@@ -615,7 +628,7 @@ $(BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_l2pf_windows_host
-$(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(BUILD)
+$(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_m32_fast_host
@@ -623,6 +636,10 @@ $(BUILD)/test_m192_fast_host: tests/test_m192_fast_host.cpp include/ds41_decode_
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_m192_fast_host
+$(BUILD)/test_decode_evict_first_host: tests/test_decode_evict_first_host.cpp include/ds41_decode_evict_first.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_decode_evict_first_host
 $(BUILD)/test_force_prefill_fast_host: tests/test_force_prefill_fast_host.cpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_resume.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_csa2_cert_tracker.hpp include/ds41_config.h src/runtime/23_cqsp_comm.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -706,7 +723,7 @@ $(BUILD)/test_vision_roce_bcast_host: tests/test_vision_roce_bcast_host.cpp $(BU
 $(BUILD)/test_sync_a4_a6_a7_a8_host: tests/test_sync_a4_a6_a7_a8_host.cpp include/ds41_sync_opt.hpp include/ds41_vision_roce_bcast.hpp include/ds41_ctrl_fastpath.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_sync_a4_a6_a7_a8_host.cpp -o $@
 
-PARITY_HEADERS := include/ds41_prefill_w1w3_pipe.cuh include/ds41_decode_m32_fast.hpp include/ds41_decode_m192_fast.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_profiled_budget.hpp include/ds41_conc_unify.hpp include/ds41_csa2_cert_tracker.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_decode_graph.hpp include/ds41_sched.hpp include/ds41_block_verify.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_opt_tree.hpp include/ds41_c1_routing_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_hybrid_toprace.hpp include/ds41_kv_layout.hpp include/ds41_l2pf_windows.hpp include/ds41_mhc_behind_ar.hpp include/ds41_mhc_sharded.hpp include/ds41_moe_tetris.hpp include/ds41_multislot_sync.hpp include/ds41_pdl_fused_epilogue.cuh include/ds41_predraft_compact.hpp include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prompt_lookup.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_dspark_head_g16.hpp include/ds41_early_work.hpp include/ds41_wormhole_roce.hpp
+PARITY_HEADERS := include/ds41_decode_evict_first.hpp include/ds41_prefill_w1w3_pipe.cuh include/ds41_decode_m32_fast.hpp include/ds41_decode_m192_fast.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_profiled_budget.hpp include/ds41_conc_unify.hpp include/ds41_csa2_cert_tracker.hpp include/ds41_csa2_prefill_prune.cuh include/ds41_decode_graph.hpp include/ds41_sched.hpp include/ds41_block_verify.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_opt_tree.hpp include/ds41_c1_routing_tree.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_hybrid_toprace.hpp include/ds41_kv_layout.hpp include/ds41_l2pf_windows.hpp include/ds41_mhc_behind_ar.hpp include/ds41_mhc_sharded.hpp include/ds41_moe_tetris.hpp include/ds41_multislot_sync.hpp include/ds41_pdl_fused_epilogue.cuh include/ds41_predraft_compact.hpp include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_prompt_lookup.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_dspark_head_g16.hpp include/ds41_early_work.hpp include/ds41_wormhole_roce.hpp
 
 $(BUILD)/test_wfet_gumbel_host: tests/test_wfet_gumbel_host.cpp include/ds41_arm64_wfet.hpp include/ds41_sampler.hpp include/ds41_block_verify.hpp include/ds41_cert_head_tc.hpp include/ds41_gumbel_top8_switch.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_wfet_gumbel_host.cpp -o $@
@@ -794,6 +811,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_engram_read_rings_host
 	./$(BUILD)/test_engram_stall_host
+	./$(BUILD)/test_engram_draft_lanes_host
 	./$(BUILD)/test_engram_hot_cache
 	./$(BUILD)/test_glp_and_embed_host
 	./$(BUILD)/test_startup_agree_host
@@ -946,6 +964,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_m32_fast_host
 	./$(BUILD)/test_m192_fast_host
+	./$(BUILD)/test_decode_evict_first_host
 	./$(BUILD)/test_force_prefill_fast_host
 	./$(BUILD)/test_early_publish_host
 	./$(BUILD)/test_early_work_host
@@ -1098,8 +1117,12 @@ $(ASAN_BUILD)/test_engram_queue_lookahead_host: $(ENGRAM_QUEUE_LOOKAHEAD_HOST_DE
 
 $(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_sharded_reads.cuh include/ds41_tp_policy.hpp include/ds41_early_work.hpp include/ds41_tp_layout.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l2pf_windows_host.cpp -o $@
-$(ASAN_BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_m32_fast_host.cpp -o $@
+$(ASAN_BUILD)/test_engram_draft_lanes_host: $(DRAFT_LANES_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread $< -o $@
+$(ASAN_BUILD)/test_decode_evict_first_host: tests/test_decode_evict_first_host.cpp include/ds41_decode_evict_first.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
 $(ASAN_BUILD)/test_engram_stall_host: tests/test_engram_stall_host.cpp include/ds41_engram_stall_log.hpp include/ds41_engram_read_rings.hpp include/ds41_engram_uring.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_engram_stall_host.cpp -o $@
 
@@ -1230,6 +1253,8 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_m32_fast_host \
 	$(ASAN_BUILD)/test_m192_fast_host \
 	$(ASAN_BUILD)/test_engram_stall_host \
+	$(ASAN_BUILD)/test_engram_draft_lanes_host \
+	$(ASAN_BUILD)/test_decode_evict_first_host \
 	$(ASAN_BUILD)/test_force_prefill_fast_host \
 	$(ASAN_BUILD)/test_early_publish_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
@@ -1751,6 +1776,15 @@ $(BUILD)/test_sincosf_nostack_gpu: tests/test_sincosf_nostack_gpu.cu include/ds4
 $(BUILD)/test_prefill_inv_rope_gpu: tests/test_prefill_inv_rope_gpu.cu $(LIB_CUDA_HDRS) $(wildcard src/runtime/*.cuh) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -o $@
 
+# DS41_PREFILL_FA_FAST_START against the default kernels on one GB10.
+# Exit code 0 = exact and layers 0-1 faster, 1 = a byte differs, 3 = exact but too slow.
+$(BUILD)/test_prefill_fa_faststart_gpu: tests/test_prefill_fa_faststart_gpu.cu tests/w2_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
+
+.PHONY: test-prefill-fa-faststart-gpu
+test-prefill-fa-faststart-gpu: $(BUILD)/test_prefill_fa_faststart_gpu
+	./$< $(ARGS)
+
 .PHONY: test-prefill-inv-rope-gpu
 test-prefill-inv-rope-gpu: $(BUILD)/test_prefill_inv_rope_gpu
 	./$<
@@ -1770,7 +1804,7 @@ test-p41e-gpu: $(BUILD)/test_p41e_dspark_lmhead_gpu
 	./$(BUILD)/test_p41e_dspark_lmhead_gpu
 
 .PHONY: test-p37d-gpu
-$(BUILD)/test_p37d_dense_dspark_gpu: tests/test_p37d_dense_dspark_gpu.cu include/ds41_dspark_packed_head.hpp include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8_cuda.cuh include/ds41_z2b_mxfp8.hpp include/ds41_dspark_int8_head.cuh include/ds41_dspark_fast_body.cuh include/ds41_decode_fused.cuh include/ds41_cuda_primitives.cuh | $(BUILD)
+$(BUILD)/test_p37d_dense_dspark_gpu: tests/test_p37d_dense_dspark_gpu.cu include/ds41_dspark_packed_head.hpp include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8_cuda.cuh include/ds41_z2b_mxfp8.hpp include/ds41_dspark_int8_head.cuh include/ds41_dspark_fast_body.cuh include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xcompiler=-pthread $< -o $@
 
 test-p37d-gpu: $(BUILD)/test_p37d_dense_dspark_gpu
@@ -1862,6 +1896,20 @@ $(BUILD)/bench_tp3_qtail_gpu: tests/bench_tp3_qtail_gpu.cu $(LIB_CUDA_HDRS) | $(
 
 bench-tp3-qtail-gpu: $(BUILD)/bench_tp3_qtail_gpu
 	./$< $(QTAIL_ARGS)
+
+# DS41_DECODE_EVICT_FIRST: bytes of every hinted launcher against 0, then 40 layers beside a hot set, on
+# one GB10. About 1 GB of synthetic weights. EVICT_FIRST_ARGS=--no-timing for the bytes only.
+# The SASS check runs first. CUDA 13.0 can compile a hinted cp.async to LDGSTS with an odd uniform
+# register as descriptor, an illegal instruction. Such a kernel would only fail when it is launched.
+.PHONY: test-decode-evict-first-gpu check-decode-evict-first-sass
+$(BUILD)/test_decode_evict_first_gpu: tests/test_decode_evict_first_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
+
+check-decode-evict-first-sass: $(BUILD)/test_decode_evict_first_gpu
+	$(dir $(firstword $(NVCC)))cuobjdump -sass $< | awk -f tests/check_ldgsts.awk
+
+test-decode-evict-first-gpu: check-decode-evict-first-sass
+	./$(BUILD)/test_decode_evict_first_gpu $(EVICT_FIRST_ARGS)
 
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)

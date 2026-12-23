@@ -214,6 +214,7 @@ public:
         };
 
         std::string first_opened_path;
+        std::string l1_shard_path; // packed shard only
         for (int i = 0; i < 2; ++i) {
             const int lid = lids[i];
             LayerStore& ls = layers_[i];
@@ -240,7 +241,10 @@ public:
 
                 auto rdr = std::make_unique<ds41::engram::RawUringEngramReader>();
                 if (rdr->open(cand_path, ropts)) {
-                    if (i == 0) ls.read_rings.open(cand_path, ropts, ds41::engram::read_rings_from_env());
+                    if (i == 0) {
+                        ls.read_rings.open(cand_path, ropts, ds41::engram::read_rings_from_env());
+                        l1_shard_path = cand_path;
+                    }
                     // Pass 18B: Auto-detect Balanced Head-to-Rank V2 header (`DS41ENG2`) on page 0;
                     // falls back 100% transparently to existing headerless V1 contiguous sharding!
                     bool detected_v2 = false;
@@ -400,6 +404,7 @@ public:
 
             // Start persistent background prefetch thread (overlaps L1 with L0, L14 with L2..L13)
             if (prefetch_enabled_) {
+                open_draft_lanes(l1_shard_path);
                 start_prefetch_thread();
             }
 
@@ -673,6 +678,7 @@ public:
 
     bool close(bool preserve_gpu_bufs = false) {
         stop_prefetch_thread();
+        draft_lanes_.reset();
         engram_pool_l1_.stop();
         engram_pool_l14_.stop();
         apst_keepalive_.stop();
@@ -1468,6 +1474,8 @@ private:
         ds41::engram::ReadRings read_rings; // extra readers of the same shard (L1 only)
     };
 
+    using DraftLanes = ds41::engram_dpf::DraftLanes<ds41::engram::RawUringEngramReader>;
+
     struct PrefetchLayerState {
         bool ready = false;
         bool ok = false;
@@ -1892,6 +1900,10 @@ private:
         //    admission promotes them off the critical path.
         sc.miss_indices.clear();
         sc.cache_res.clear();
+        // A draft that just ended may still be reading some of these rows.
+        if (li == 0 && draft_lanes_ && draft_lanes_->busy() && K <= ds41::engram_dpf::kSettleMaxRows) {
+            draft_lanes_->settle(sc.owned_gids.data(), K, [this](const auto& rows) { take_lane_rows(rows); });
+        }
         ds41::engram_dpf::StepPrefetchCache& cur_step_pf_cache =
             (li == 0) ? step_pf_cache_ : step_pf_cache_l14_;
         const bool have_step_cache = cur_step_pf_cache.has_entries();
@@ -2689,12 +2701,15 @@ private:
         pf_cv_.wait(lk, [&]() { return !pf_layer_active_[0] && !pf_layer_active_[1]; });
     }
 
-    // `drafted_ns`: a time at which the newest of these tokens was not drafted yet, or 0 (stall log only).
-    void prefetch_toks4_layer_into_step_cache(int li, const int64_t* toks4_buf, int n_toks, uint64_t drafted_ns = 0u) {
-        if (li < 0 || li >= 2 || n_toks <= 0 || !toks4_buf || !layers_[li].active || !layers_[li].reader) return;
+    // Collects the rows of these tokens that this rank owns and must read from NVMe: sc.miss_indices points
+    // into sc.owned_gids and sc.owned_local_rows. Rows of the step cache and of the hot cache are left out,
+    // and so is every row for which `fresh(gid)` is false. False: nothing to read.
+    template <class Fresh>
+    bool collect_draft_misses(int li, const int64_t* toks4_buf, int n_toks, Fresh&& fresh) {
+        if (li < 0 || li >= 2 || n_toks <= 0 || !toks4_buf || !layers_[li].active || !layers_[li].reader) return false;
         LayerStore& ls = layers_[li];
         LayerScratch& sc = (li == 0) ? draft_pf_scratch_ : draft_pf_scratch_l14_;
-        ds41::engram_dpf::StepPrefetchCache& scache = (li == 0) ? step_pf_cache_ : step_pf_cache_l14_;
+        const ds41::engram_dpf::StepPrefetchCache& scache = (li == 0) ? step_pf_cache_ : step_pf_cache_l14_;
         const uint16_t key_layer = static_cast<uint16_t>(ls.layer_id);
         const uint32_t key_gen = ls.is_packed4k ? 1u : 2u;
 
@@ -2707,24 +2722,20 @@ private:
         for (int m = 0; m < n_toks; ++m) {
             const int64_t* t4 = toks4_buf + static_cast<size_t>(m) * 4u;
             uint64_t rows[ds41::runtime::kEngramRowsPerLayer];
-            if (!compute_row_ids(li, t4, rows)) return;
+            if (!compute_row_ids(li, t4, rows)) return false;
             for (int r = 0; r < ds41::runtime::kEngramRowsPerLayer; ++r) {
                 const uint64_t gid = rows[r];
                 uint64_t local_row = 0u;
                 if (!map_owned_packed4k_row(ls, static_cast<uint32_t>(r), gid, local_row)) continue;
                 if (scache.contains(key_layer, gid)) continue;
-                bool dup = false;
-                for (uint64_t prev_g : sc.owned_gids) {
-                    if (prev_g == gid) { dup = true; break; }
-                }
-                if (dup) continue;
+                if (!fresh(gid)) continue;
                 sc.owned_gids.push_back(gid);
                 sc.owned_out_idx.push_back(static_cast<uint32_t>(m * ds41::runtime::kEngramRowsPerLayer + r));
                 sc.owned_local_rows.push_back(local_row);
             }
         }
         const size_t K = sc.owned_gids.size();
-        if (K == 0u) return;
+        if (K == 0u) return false;
 
         sc.raw_rows.resize(K * ds41::engram::kPhysicalRowBytes);
         sc.miss_indices.clear();
@@ -2740,7 +2751,7 @@ private:
             }
             sc.cache_res.clear();
             if (!hot_cache_.resolve_batch(sc.cache_lookups.data(), static_cast<uint32_t>(K), sc.cache_res)) {
-                return;
+                return false;
             }
             for (const auto& m : sc.cache_res.misses) {
                 sc.miss_indices.push_back(m.lookup_index);
@@ -2749,7 +2760,21 @@ private:
             sc.miss_indices.resize(K);
             for (size_t i = 0; i < K; ++i) sc.miss_indices[i] = static_cast<uint32_t>(i);
         }
-        if (sc.miss_indices.empty()) return;
+        return !sc.miss_indices.empty();
+    }
+
+    // `drafted_ns`: a time at which the newest of these tokens was not drafted yet, or 0 (stall log only).
+    void prefetch_toks4_layer_into_step_cache(int li, const int64_t* toks4_buf, int n_toks, uint64_t drafted_ns = 0u) {
+        const auto fresh = [&](uint64_t gid) {
+            const auto& have = (li == 0 ? draft_pf_scratch_ : draft_pf_scratch_l14_).owned_gids;
+            return std::find(have.begin(), have.end(), gid) == have.end();
+        };
+        if (!collect_draft_misses(li, toks4_buf, n_toks, fresh)) return;
+        LayerStore& ls = layers_[li];
+        LayerScratch& sc = (li == 0) ? draft_pf_scratch_ : draft_pf_scratch_l14_;
+        ds41::engram_dpf::StepPrefetchCache& scache = (li == 0) ? step_pf_cache_ : step_pf_cache_l14_;
+        const uint16_t key_layer = static_cast<uint16_t>(ls.layer_id);
+        const size_t K = sc.owned_gids.size();
 
         auto lease = ls.reader->acquire_slab_lease();
         if (!lease) return;
@@ -2847,6 +2872,151 @@ private:
         }
     }
 
+    // DS41_ENGRAM_DRAFT_PF_INFLIGHT and DS41_ENGRAM_DRAFT_PF_DEPTH. Both concern this rank's disk only.
+    void open_draft_lanes(const std::string& l1_shard) {
+        namespace dpf = ds41::engram_dpf;
+        draft_lanes_.reset();
+        draft_pf_depth_ = dpf::parse_draft_pf_depth(std::getenv("DS41_ENGRAM_DRAFT_PF_DEPTH"));
+        const int want = dpf::parse_draft_pf_inflight(std::getenv("DS41_ENGRAM_DRAFT_PF_INFLIGHT"));
+        if (draft_pf_depth_ > 0) {
+            // A deeper read-ahead fills the caches further than the default probe length was chosen for.
+            step_pf_cache_.set_max_probe(dpf::kStepCacheDeepProbe);
+            step_pf_cache_l14_.set_max_probe(dpf::kStepCacheDeepProbe);
+        }
+        if (want == 0 && draft_pf_depth_ == 0) return;
+        if (want > 0 && draft_pf_enabled_ && layers_[0].active && layers_[0].is_packed4k && !l1_shard.empty()) {
+            ds41::engram::ReaderOptions o{};
+            o.ring_depth = static_cast<uint32_t>(want * dpf::kLanePages);
+            o.slab_bytes = static_cast<size_t>(want) * dpf::kLanePages * ds41::engram::kPageBytes;
+            // The main reader has already measured whether this drive wants padded batches.
+            o.pad_mod8_mode = layers_[0].reader->pad_mod8_active() ? ds41::engram::UringPadMode::On
+                                                                   : ds41::engram::UringPadMode::Off;
+            auto reader = std::make_unique<ds41::engram::RawUringEngramReader>();
+            auto lanes = std::make_unique<DraftLanes>();
+            if (reader->open(l1_shard, o) && reader->supports_async() && lanes->open(std::move(reader), want)) {
+                draft_lanes_ = std::move(lanes);
+            }
+        }
+        std::fprintf(stderr, "[ds41_engram] rank=%d L1 draft reads in flight=%d (asked for %d), depth=%d\n",
+                     rank_, draft_lanes_ ? draft_lanes_->size() : 0, want, draft_pf_depth_);
+    }
+
+    // Takes over the rows of a finished lane. Runs on the layer 1 worker, or on the engine thread while it is idle.
+    void take_lane_rows(const DraftLanes::Rows& rows) noexcept {
+        const uint16_t key_layer = static_cast<uint16_t>(layers_[0].layer_id);
+        for (size_t i = 0; i < rows.size(); ++i) (void)step_pf_cache_.insert(key_layer, rows.gids[i], rows.row(i));
+        if (!stall_log_) return;
+        stall_.draft_read(rows.drafted_ns, rows.submitted_ns, rows.size());
+        ds41::engram_stall::store_max(*stall_.read_sink(), ds41::engram_stall::now_ns() - rows.submitted_ns);
+    }
+
+    // Hooks of ds41::engram_dpf::run_draft_lanes(): what the layer 1 worker does for one draft.
+    struct DraftLaneRun {
+        ExternalEngramStore& st;
+        const int B;
+        const int K; // depths to read ahead, already capped
+        const ds41::engram_dpf::DsparkStreamMailbox* const mb;
+        const bool forks, coalesce_forks, wfet;
+        uint64_t active_ticks;     // last time a read started
+        uint64_t queued_seen = 0u; // the two words idle() can park on, as last read by published()
+        uint32_t mailbox_seen = 0u;
+        int known = 0; // depths published so far
+        // Stall log: the last look at the mailbox, and for each depth a time at which it was not drafted yet.
+        uint64_t poll_ns;
+        std::array<uint64_t, ds41::engram_dpf::kMaxDraftDepth> missing_ns{};
+        std::vector<int64_t> toks, fork_toks;
+
+        DraftLaneRun(ExternalEngramStore& store, int batch, int depths, const ds41::engram_dpf::DsparkStreamMailbox* box)
+            : st(store), B(batch), K(depths), mb(box),
+              forks(batch == 1 && store.draft_pf_forks_),
+              coalesce_forks(forks && store.c1_p43d_ && store.draft_pf_stream_.slot != nullptr),
+              wfet(ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitEngram)),
+              active_ticks(ds41::arm64_wfet::read_cntvct()),
+              poll_ns(store.stall_log_ ? store.stall_.draft_start_ns() : 0u) {}
+
+        bool stopped() const noexcept {
+            return st.draft_pf_stop_.load(std::memory_order_acquire) || st.pf_cancel_.load(std::memory_order_acquire);
+        }
+        int published() noexcept {
+            if (!mb) return 0;
+            const auto& stream = st.draft_pf_stream_;
+            // This worker is the only bridge from the queued draft to the mailbox.
+            if (stream.slot) {
+                queued_seen = __atomic_load_n(&stream.slot->drafted_steps, __ATOMIC_ACQUIRE);
+                stream.pump();
+            }
+            mailbox_seen = mb->load_published_acquire();
+            const int now_known = static_cast<int>(std::min<uint32_t>(mailbox_seen, static_cast<uint32_t>(K)));
+            if (st.stall_log_) {
+                for (int d = known; d < now_known; ++d) missing_ns[static_cast<size_t>(d)] = poll_ns;
+                poll_ns = ds41::engram_stall::now_ns();
+            }
+            known = std::max(known, now_known);
+            return known;
+        }
+        void poll() { st.draft_lanes_->poll([this](const auto& rows) { st.take_lane_rows(rows); }); }
+        bool has_free() const noexcept { return st.draft_lanes_->has_free(); }
+        bool waiting() const noexcept { return st.draft_lanes_->waiting(); }
+        int  finished(int submitted) const noexcept { return st.draft_lanes_->finished_depths(submitted); }
+        bool deferred() const noexcept { return !fork_toks.empty(); }
+        void done(int depths) noexcept { st.draft_pf_l1_done_phase_.store(depths, std::memory_order_release); }
+
+        void read(int from, int to) {
+            uint64_t drafted_ns = 0u;
+            if (from == K && to == K) {
+                toks.swap(fork_toks);
+            } else {
+                toks.clear();
+                for (int d = from; d < std::max(to, from + 1); ++d) {
+                    for (int b = 0; b < B; ++b) {
+                        int64_t t4[4];
+                        ds41::engram_dpf::build_incremental_toks4(
+                            st.draft_pf_hist3_[static_cast<size_t>(b)].data(), st.draft_pf_in_toks_[static_cast<size_t>(b)],
+                            mb ? mb->tokens : nullptr, B, b, d, t4, st.vision_enabled_);
+                        toks.insert(toks.end(), t4, t4 + 4);
+                    }
+                }
+                if (from >= 0) {
+                    if (forks) ds41::engram_dpf::stage_c1_forks(*mb, from, to, toks, fork_toks, coalesce_forks);
+                    drafted_ns = missing_ns[static_cast<size_t>(from)];
+                } else {
+                    drafted_ns = st.stall_log_ ? st.stall_.draft_start_ns() : 0u;
+                }
+            }
+            st.read_draft_rows_on_lane(toks, from, drafted_ns);
+            active_ticks = ds41::arm64_wfet::read_cntvct();
+        }
+        void idle() noexcept {
+            namespace wf = ds41::arm64_wfet;
+            // Never park with a read in flight: its completion does not touch the parked word.
+            if (!wfet || !mb || st.draft_lanes_->busy() || wf::read_cntvct() - active_ticks < wf::spin_ticks()) {
+                cpu_pause_hint();
+            } else if (st.draft_pf_stream_.slot) {
+                wf::park_eq_u64_ticks(&st.draft_pf_stream_.slot->drafted_steps, queued_seen, wf::wfet_ticks());
+            } else {
+                wf::park_eq_u32_ticks(&mb->published_steps, mailbox_seen, wf::wfet_ticks());
+            }
+        }
+    };
+
+    void read_draft_rows_on_lane(const std::vector<int64_t>& toks4, int first_depth, uint64_t drafted_ns) {
+        const int n_toks = static_cast<int>(toks4.size() / 4u);
+        draft_lanes_->begin_claims();
+        const auto fresh = [&](uint64_t gid) { return draft_lanes_->claim(gid); };
+        if (!collect_draft_misses(0, toks4.data(), n_toks, fresh)) return;
+        const LayerScratch& sc = draft_pf_scratch_;
+        draft_lane_rows_.clear();
+        for (uint32_t i : sc.miss_indices) {
+            const uint64_t local_row = sc.owned_local_rows[i];
+            draft_lane_rows_.push_back({sc.owned_gids[i],
+                                        layers_[0].data_byte_offset + ds41::engram::packed_page_file_offset(local_row),
+                                        static_cast<uint16_t>(ds41::engram::packed_row_offset_in_page(local_row))});
+        }
+        if (draft_lanes_->submit(draft_lane_rows_, first_depth, coalesce_gap_pages_, drafted_ns)) return;
+        // Too many pages for a lane, or its ring gave up: read on the main reader and wait, as without lanes.
+        prefetch_toks4_layer_into_step_cache(0, toks4.data(), n_toks, drafted_ns);
+    }
+
     // Pass 16J + 18E + 25A: Incremental Draft-Depth Engram NVMe Prefetch for BOTH L1 (li==0) and L14 (li==1).
     // Pass 25A upgrades:
     //   1. Checks `draft_pf_stop_` immediately for BOTH L1 & L14 before starting any new depth batch
@@ -2860,9 +3030,16 @@ private:
     void run_incremental_draft_prefetch_layer(
         int li, int cur_B, int cur_K, const ds41::engram_dpf::DsparkStreamMailbox* mb
     ) {
-        const int eff_K = ds41::engram_dpf::select_draft_pf_k_cap(cur_B, cur_K);
+        const int eff_K = ds41::engram_dpf::select_draft_pf_k_cap(cur_B, cur_K, draft_pf_depth_, world_size_);
         if (cur_B <= 0 || eff_K <= 0) {
             if (li == 0) draft_pf_l1_done_phase_.store(cur_K + 1, std::memory_order_release);
+            return;
+        }
+        if (li == 0 && draft_lanes_ && draft_lanes_->usable()) {
+            draft_lanes_->begin_step();
+            DraftLaneRun run(*this, cur_B, eff_K, mb);
+            ds41::engram_dpf::run_draft_lanes(mb ? eff_K : 0, ds41::engram_dpf::lane_depths(cur_B, world_size_), run);
+            draft_pf_l1_done_phase_.store(cur_K + 1, std::memory_order_release);
             return;
         }
         const bool wfet_on = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitEngram);
@@ -4080,6 +4257,11 @@ private:
     LayerScratch sync_scratch_{};
     ds41::engram_dpf::StepPrefetchCache step_pf_cache_;
     ds41::engram_dpf::StepPrefetchCache step_pf_cache_l14_;
+    // DS41_ENGRAM_DRAFT_PF_INFLIGHT. Null: each draft read is waited for. Used by the layer 1 worker, or by
+    // the engine thread while that worker is idle.
+    std::unique_ptr<DraftLanes> draft_lanes_;
+    std::vector<ds41::engram_dpf::LaneRow> draft_lane_rows_;
+    int draft_pf_depth_ = 0; // DS41_ENGRAM_DRAFT_PF_DEPTH, 0 = the shipped caps
 
     // Pinned host buffers & H2D completion events
     PinnedHostBuf<__nv_bfloat16> h_bf16_rows_;
