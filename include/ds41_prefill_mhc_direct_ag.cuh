@@ -114,8 +114,8 @@ inline constexpr bool should_use_zero_unpack(
     bool mode1_enabled = false,
     bool packed_csr_ok = true
 ) noexcept {
-    // The aligned A half has no padding. Only the last quarter of B may have
-    // unused wire rows, which the packed CSR excludes via Mb * kTopK.
+    // The aligned A half has no padding. Only the last rank's part of B may have unused wire rows, which the
+    // packed CSR excludes via Mb * kTopK. With three ranks A is a multiple of 384 and B has at least 1024 rows.
     const bool mode1 = mode1_enabled && Ma + Mb >= 3584 && Ma + Mb <= 8192 &&
                        (Ma % 4 == 0) && 3 * ((Mb + 3) / 4) <= Mb;
     return enabled && direct_moe_ag && (is_hybrid_16k || mode1) &&

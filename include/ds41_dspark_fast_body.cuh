@@ -43,6 +43,7 @@
 #include "ds41_pack.h"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -115,7 +116,7 @@ inline bool can_use_p17f_mhc_behind_ar(
     int H
 ) noexcept {
     return p17f_on &&
-           (world_size == ds41::kWorldSize) &&
+           ds41::tp::tp_feature_policy(world_size).mhc_behind_ar &&
            has_aux_stream &&
            has_mhc_events &&
            has_fused_ring_hook &&
@@ -447,7 +448,7 @@ __global__ void dspark_kv_norm_rope_qdq_scatter_pred_kernel(
 //    100% 0-ULP bit-exact with `ring_allreduce_f32 + dspark_mhc_post_update_norm_quant_256t`!
 // ============================================================================
 
-template <bool IS_BF16_AG, bool DEDUP_IN, bool WRITE_FP8, bool WRITE_X_PRE>
+template <bool IS_BF16_AG, bool DEDUP_IN, bool WRITE_FP8, bool WRITE_X_PRE, int W = 4>
 __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_kernel(
     const ds41::comm::GpuDirectRingControl* __restrict__ ctrl,
     const ds41::comm::GpuRingDevState* __restrict__ ds,
@@ -476,13 +477,13 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
     const uint16_t* q2 = nullptr; const uint16_t* q3 = nullptr;
     size_t q_off1 = 0u, q_off2 = 0u, q_off3 = 0u;
     if constexpr (IS_BF16_AG) {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
-        const size_t q_base = (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
+        if (!ds41::pdl_epilogue::detail::resolve_ring_bf16ag_ptrs<W>(ctrl, ds, seq_lag, q0, q1, q2, q3)) return;
+        const size_t q_base = ds41::pdl_epilogue::detail::bf16ag_part_elems<W>(M, H);
         q_off1 = q_base;
         q_off2 = 2u * q_base;
         q_off3 = 3u * q_base;
     } else {
-        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
+        if (!ds41::pdl_epilogue::detail::resolve_ring_f32_ptrs<W>(ctrl, ds, seq_lag, self_f32, r0, r1, r2, r3)) return;
     }
 
     const int src_m = DEDUP_IN ? detail_p17f_num::dedup_src_row(m, B, blk) : m;
@@ -594,10 +595,10 @@ __global__ __launch_bounds__(256, 2) void dspark_ring_fused_mhc_epilogue_256t_ke
             float2 sub0, sub1, sub2, sub3;
             const size_t elem_off = row_off + static_cast<size_t>(i) * 8u;
             if constexpr (IS_BF16_AG) {
-                ds41::pdl_epilogue::detail::load_bf16ag_quarter_pairs(
+                ds41::pdl_epilogue::detail::load_bf16ag_quarter_pairs<W>(
                     q0, q1, q2, q3, q_off1, q_off2, q_off3, elem_off, sub0, sub1, sub2, sub3);
             } else {
-                ds41::pdl_epilogue::detail::load_reduce4_f32_as_bf16_pairs(
+                ds41::pdl_epilogue::detail::load_reduce4_f32_as_bf16_pairs<W>(
                     r0, r1, r2, r3, elem_off, sub0, sub1, sub2, sub3);
             }
             uint4 o0, o1, o2, o3, ox;
@@ -725,36 +726,39 @@ inline cudaError_t launch_dspark_ring_fused_mhc_epilogue(
     bool dedup_in,
     bool write_fp8,
     bool write_x_pre,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int world = 4
 ) {
-    if (M <= 0 || H != ds41::kHiddenSize) return cudaErrorInvalidValue;
-    auto dispatch_mode = [&](auto bf16_tag) -> cudaError_t {
+    if (M <= 0 || H != ds41::kHiddenSize || !ds41::comm::ring_world_supported(world)) return cudaErrorInvalidValue;
+    auto dispatch_mode = [&](auto bf16_tag, auto world_tag) -> cudaError_t {
         constexpr bool B16 = decltype(bf16_tag)::value;
+        constexpr int W = decltype(world_tag)::value;
         if (dedup_in) {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, true, true, false><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, true, true, false, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out,
                 nullptr, M, B, blk, H, eps);
         } else if (write_fp8) {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, true, false><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, true, false, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out,
                 nullptr, M, B, blk, H, eps);
         } else if (write_x_pre) {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, true><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, true, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, nullptr, nullptr,
                 x_pre_out, M, B, blk, H, eps);
         } else {
-            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, false><<<M, 256, 0, stream>>>(
+            dspark_ring_fused_mhc_epilogue_256t_kernel<B16, false, false, false, W><<<M, 256, 0, stream>>>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix,
                 next_norm_w, next_norm_dtype, h4_out, out_rsqrt, x_out, nullptr, nullptr,
                 nullptr, M, B, blk, H, eps);
         }
         return cudaPeekAtLastError();
     };
-    if (is_bf16_ag) return dispatch_mode(std::true_type{});
-    return dispatch_mode(std::false_type{});
+    return ds41::comm::ring_dispatch_world(world, [&](auto w) -> cudaError_t {
+        return is_bf16_ag ? dispatch_mode(std::true_type{}, w) : dispatch_mode(std::false_type{}, w);
+    });
 }
 
 #ifndef DS41_DSPARK_P17F_ENGINE_ONLY
@@ -764,12 +768,15 @@ struct DsparkHostState {
     DsparkCoalescedMetaSlab slab;
     p37d::ProposalHead packed7;
     const float* packed_scale = nullptr;
+    size_t packed7_bytes = 0; // allocations behind packed7.tiles and packed7.draft5
+    size_t draft5_bytes  = 0;
 
     void release_packed7() {
         if (packed7.draft5) cudaFree(const_cast<p37d::Draft5Tile*>(packed7.draft5));
         if (packed7.tiles) cudaFree(const_cast<p37d::Tile*>(packed7.tiles));
         packed7 = {};
         packed_scale = nullptr;
+        packed7_bytes = draft5_bytes = 0;
     }
 };
 static_assert(offsetof(DsparkHostState, slab) == 0);
@@ -834,6 +841,8 @@ inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
     view.draft5 = draft;
     state.packed7 = {view};
     state.packed_scale = scale;
+    state.packed7_bytes = h.bytes();
+    state.draft5_bytes  = draft ? h.tiles.size()*sizeof(*draft) : 0u;
     return cudaSuccess;
 }
 

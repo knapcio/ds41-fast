@@ -189,6 +189,31 @@ void test_fused_shared_guard() {
     EXPECT_TRUE(!can_use_w2_p24a_fused_shared(
         true, true, true, true, false, 0, 7040, 5120, 576, 5120, 576, 0u, s2, a16, s2),
         "null ptr rejects");
+
+    // Width 768 (world_size 3): the shared expert must have the width of the instance that runs it.
+    auto fused = [&](int i_sh, int cols, int i_rank) {
+        return can_use_w2_p24a_fused_shared(true, true, true, true, false, 0, 7040, 5120, i_sh, 5120, cols, a16, s2, a16, s2, i_rank);
+    };
+    EXPECT_TRUE(fused(768, 768, 768), "768 fused shared");
+    EXPECT_TRUE(!fused(576, 576, 768) && !fused(768, 768, 576) && !fused(768, 576, 768), "mixed widths reject");
+    EXPECT_TRUE(!fused(2304, 2304, 2304) && !fused(512, 512, 512), "widths without a P24A instance reject");
+}
+
+// Every prefill W2 kernel but P24A is built for 576, so 768 must not reach one of them.
+void test_width_dispatch() {
+    using namespace ds41::prefill_p24a;
+    EXPECT_TRUE(prefill_w2_width_ok(768, true) && !prefill_w2_width_ok(768, false), "768 runs P24A only");
+    EXPECT_TRUE(prefill_w2_width_ok(576, true) && prefill_w2_width_ok(576, false), "576 is unchanged");
+    for (int width : {576, 768})
+        for (int bits = 0; bits < 8; ++bits) {
+            int calls = 0, seen = -1, seen_width = 0;
+            dispatch_p24a_band(bits & 1, bits & 2, bits & 4, width, [&](auto d, auto f, auto fresh, auto w) {
+                ++calls;
+                seen = int(d()) | int(f()) << 1 | int(fresh()) << 2;
+                seen_width = w();
+            });
+            EXPECT_TRUE(calls == 1 && seen == bits && seen_width == width, "one launch with the chosen arguments");
+        }
 }
 
 void test_early_reserve_schedule() {
@@ -253,6 +278,7 @@ int main() {
     test_one_fence_switch();
     test_l2_pin_planner();
     test_fused_shared_guard();
+    test_width_dispatch();
     test_early_reserve_schedule();
     if (g_fails == 0) {
         std::printf("PASS: test_p24a_w2_prefill_host (all checks passed, 0 failures)\n");

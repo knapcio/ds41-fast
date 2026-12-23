@@ -59,8 +59,17 @@ struct StaticSpecCostTable {
     static constexpr int32_t kPositions[5] = {8192, 16384, 32768, 65536, 131072};
     int64_t long_floor_us[4] = {44000, 58000, 80000, 122000};
 
-    static StaticSpecCostTable from_env() noexcept {
+    static StaticSpecCostTable from_env(const tp3_cost::Scale& scale = {}) noexcept {
         StaticSpecCostTable tbl{};
+        if (scale.on()) {
+            const double four_rank_floor = tbl.base_step_ms;
+            tbl.per_row_ms   *= scale.more_rows;
+            tbl.base_step_ms  = (kDefaultFloorMs + kDefaultRowMs) * scale.first_row - tbl.per_row_ms;
+            tbl.fork_row_ms  *= scale.expert;
+            for (int64_t& us : tbl.long_floor_us) {
+                us = std::llround((tbl.base_step_ms + (us / 1000.0 - four_rank_floor) * scale.context) * 1000.0);
+            }
+        }
         auto parse_env = [](const char* name, double lo, double hi, double& dst) noexcept {
             if (const char* v = std::getenv(name); v && v[0] != '\0') {
                 char* end = nullptr;

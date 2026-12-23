@@ -96,6 +96,12 @@ static void sharded_reads() {
         CHECK(qkv(M, true) == (M >= 1 && M <= 192) && wkv(M, true) == (M >= 1 && M <= 192));
         CHECK(!qkv(M, true, 1) && !qkv(M, true, 4, false) && !qkv(M, true, 4, true, true));
         CHECK(!wkv(M, true, 1) && !wkv(M, true, 4, false) && !wkv(M, true, 4, true, true));
+        // Three ranks shard at the same row counts, two never.
+        for (bool wide : {false, true}) {
+            CHECK(qkv(M, wide, 3) == qkv(M, wide) && wkv(M, wide, 3) == wkv(M, wide));
+            CHECK(sh::should_shard_main_proj(3, M, 5120, true, true) == sh::should_shard_main_proj(4, M, 5120, true, true));
+            CHECK(!qkv(M, wide, 3, false) && !wkv(M, wide, 3, false) && !qkv(M, wide, 2) && !wkv(M, wide, 2));
+        }
     }
     setenv("DS41_SHARD_QKV_MAX_M", "64", 1); // an explicit lower limit wins
     for (int M : {64, 65, 128, 160}) CHECK(qkv(M, true) == (M <= 64) && qkv(M, false) == (M <= 64));

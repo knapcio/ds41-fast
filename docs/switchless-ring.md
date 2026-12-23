@@ -1,4 +1,6 @@
-# Switchless Four-Spark Ring (`dgx-spark-networking`)
+# Four Sparks in a Cable Ring (TP=4, `dgx-spark-networking`)
+
+*This page has only what is specific to this ring. The steps that all topologies share are in [Running ds41-fast](running.md). With a switch, see [tp4.md](tp4.md); with three Sparks, [tp3.md](tp3.md).*
 
 **Status: strict opt-in since v0.7.4.** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
 
@@ -19,7 +21,7 @@ git clone --branch v0.8.0 https://github.com/christopherowen/dgx-spark-networkin
 make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
 ```
 
-**With the optional CUDA 13.5.79 build** (needed for the README numbers): append `SPARKNET_DIR=/path/to/dgx-spark-networking` to the 13.5 `make` line in [running.md](running.md#optional-side-by-side-cuda-13579-build-ptx-9192) and deploy `build-135/libds41_fast.so`. The command above makes a CUDA 13.0 library in `build/`.
+**With the optional CUDA 13.5.79 build** (the build behind our published numbers): append `SPARKNET_DIR=/path/to/dgx-spark-networking` to the 13.5 `make` line in [running.md](running.md#optional-side-by-side-cuda-13579-build-ptx-9192) and deploy `build-135/libds41_fast.so`. The command above makes a CUDA 13.0 library in `build/`.
 
 | `sparknet` | Use it? |
 | :--- | :--- |
@@ -40,7 +42,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
    DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_SPARKNET_MAP=/path/to/nodes-ring4.local.json SPARKNET_ROCE_PROXY_CPU=fast SPARKNET_ROCE_QP_TIMEOUT=10)
    ```
 
-5. Launch with `scripts/cluster_4x_start.sh --config cluster.conf`.
+5. Launch with `scripts/cluster_start.sh --config cluster.conf`.
 
 ### Environment variables
 
@@ -137,7 +139,11 @@ All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for ran
 
 **Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). The limit must apply to non-interactive SSH sessions (check with `ssh HOST 'ulimit -l'`), because the launcher starts the ranks that way and neither sets nor checks it. On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
 
-## Verify
+## Three nodes (experimental)
+
+Three Sparks form a ring with three cables. That path is built into `ds41-fast` and does not use `sparknet`. Cables, settings and status are in [Three Sparks (TP=3)](tp3.md).
+
+## Verify (four nodes)
 
 **1. Check the map and each node** (changes nothing). Run in the `sparknet` checkout, the second command on every node with its own name:
 

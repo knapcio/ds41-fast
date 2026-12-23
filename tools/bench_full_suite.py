@@ -166,6 +166,7 @@ class RequestResult:
     chunks_received: int
     error: Optional[str] = None
     logprobs_present: bool = False
+    cached_tokens: int = 0
 
     def canonical_digest(self) -> str:
         payload = json.dumps(
@@ -315,6 +316,7 @@ class OpenAIClient:
         prompt_tokens = 0
         completion_tokens = 0
         total_tokens = 0
+        cached_tokens = 0
         usage_present = False
         done_received = False
         finish_reason: Optional[str] = None
@@ -374,6 +376,7 @@ class OpenAIClient:
                     prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens) or 0)
                     completion_tokens = int(usage.get("completion_tokens", completion_tokens) or 0)
                     total_tokens = int(usage.get("total_tokens", total_tokens) or 0)
+                    cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
 
                 choices = ev.get("choices") or []
                 if choices and isinstance(choices[0], dict):
@@ -422,6 +425,7 @@ class OpenAIClient:
                 content="".join(content_parts),
                 chunks_received=chunks_received,
                 logprobs_present=logprobs_present,
+                cached_tokens=cached_tokens,
                 error=stream_err,
             )
         except Exception as exc:

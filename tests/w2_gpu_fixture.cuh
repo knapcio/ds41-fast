@@ -159,8 +159,12 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e2m1_bid(
 namespace {
 
 constexpr int kH = 5120;
-constexpr int kI = 576;
-constexpr int kKBlks = 18;
+// Expert width of one rank: 576 at world_size 4, 768 (-DDS41_FIXTURE_INTER=768) at world_size 3.
+#ifndef DS41_FIXTURE_INTER
+#define DS41_FIXTURE_INTER 576
+#endif
+constexpr int kI = DS41_FIXTURE_INTER;
+constexpr int kKBlks = kI / 32;
 constexpr int kE = 384;
 
 template<class T>
@@ -363,12 +367,12 @@ void build_mixed_s2_modes(
                 out_comp_s2.push_back(static_cast<uint8_t>((bits >> 16) & 0xFFu));
             } else if (mode == 2u) {
                 uint32_t bits_lo = 0u;
-                uint8_t bits_hi = 0u;
+                uint32_t bits_hi = 0u;
                 for (int k = 0; k < kKBlks; ++k) {
                     uint32_t d = rng() & 3u;
                     raw_row[k] = static_cast<uint8_t>(base_sc + d);
                     if (k < 16) bits_lo |= (d << (k * 2));
-                    else        bits_hi |= static_cast<uint8_t>(d << ((k - 16) * 2));
+                    else        bits_hi |= d << ((k - 16) * 2);
                 }
                 out_comp_s2.push_back(2u);
                 out_comp_s2.push_back(base_sc);
@@ -376,7 +380,7 @@ void build_mixed_s2_modes(
                 out_comp_s2.push_back(static_cast<uint8_t>((bits_lo >> 8) & 0xFFu));
                 out_comp_s2.push_back(static_cast<uint8_t>((bits_lo >> 16) & 0xFFu));
                 out_comp_s2.push_back(static_cast<uint8_t>((bits_lo >> 24) & 0xFFu));
-                out_comp_s2.push_back(bits_hi);
+                for (int k = 16; k < kKBlks; k += 4) out_comp_s2.push_back(static_cast<uint8_t>(bits_hi >> ((k - 16) * 2)));
             } else {
                 out_comp_s2.push_back(0u);
                 for (int k = 0; k < kKBlks; ++k) {

@@ -198,6 +198,7 @@ struct PrefillQueueItem {
     // DS41_PREFIX_INFLIGHT_SHARE: rows this prompt still has to prefill until the nearest request
     // held for its prefix can resume, 0 = nobody waits for it. Held requests are never in the queue.
     int32_t  unblock_tokens   = 0;
+    uint64_t arrival          = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
 };
 
 struct PrefillFairness {
@@ -214,23 +215,50 @@ struct PrefillFairness {
 //                 each one gets a chunk within max_wait_turns + 4 * Q turns (4: short prompts may
 //                 take three turns out of four).
 // Ties: longer wait, then smaller request id.
+//   tie_rows > 0 (srtf only): prompts within tie_rows rows of the shortest one count as equally long
+//                 and run in arrival order. An exact comparison lets a prompt that is one token
+//                 shorter pass one that came a second earlier: in the staggered C4 benchmark the
+//                 third prompt (15,460 tokens) then waits for the whole prefill of the fourth
+//                 (15,459). The cost: when two prompts swap places, the sum of their waits grows by
+//                 their difference in length, at most tie_rows.
 struct PrefillOrder {
     // Below about 16 turns, eight 100K prompts fall back towards round-robin; without any bound
     // their mean time to first token is only about 5% better (test_prefill_srtf_host's model).
     static constexpr uint32_t kMaxWaitTurns = 24;
+    // Far below the 16K chunks that can run in pairs, see prefill_must_yield_after_chunk.
+    static constexpr int32_t kMaxTieRows = 4096;
     bool     srtf           = false;
     uint32_t max_wait_turns = kMaxWaitTurns;
+    int32_t  tie_rows       = 0;
 
     bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
 
     // DS41_PREFILL_SRTF: unset, empty or "1" -> on, anything else -> round-robin.
+    // DS41_PREFILL_SRTF_TIE_ROWS: rows, default 0 (exact comparison), at most kMaxTieRows.
     static PrefillOrder from_env() noexcept {
         const char* e = std::getenv("DS41_PREFILL_SRTF");
         PrefillOrder o;
         o.srtf = !e || !*e || std::strcmp(e, "1") == 0;
+        if (const char* t = std::getenv("DS41_PREFILL_SRTF_TIE_ROWS"); t && *t) {
+            char* end = nullptr;
+            const long v = std::strtol(t, &end, 10);
+            if (end != t && *end == '\0') o.tie_rows = static_cast<int32_t>(std::clamp<long>(v, 0, kMaxTieRows));
+        }
         return o;
     }
 };
+
+// Index of the prompt that runs next in `longs`, which is sorted by PrefillOrder's exact rules.
+// Aged prompts and prompts that others wait for keep their place in front.
+inline size_t first_long_prompt(const std::vector<PrefillQueueItem>& longs, const PrefillOrder& order) noexcept {
+    size_t best = 0;
+    if (!order.srtf || order.tie_rows <= 0 || longs.empty() || order.aged(longs[0]) || longs[0].unblock_tokens > 0) return best;
+    for (size_t i = 1; i < longs.size(); ++i) {
+        if (longs[i].remaining_tokens - longs[0].remaining_tokens > order.tie_rows) break; // sorted by it
+        if (longs[i].arrival < longs[best].arrival) best = i;
+    }
+    return best;
+}
 
 struct PrefillSlicePlan {
     uint64_t request_id   = 0;
@@ -374,8 +402,9 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
         if (fairness) fairness->consecutive_short = 0;
         // Strict fixed even chunk size (only final tail can be < fixed_long_chunk)
         int32_t aligned_chunk = effective_prefill_chunk_cap(fixed_long_chunk, /*is_short=*/false);
-        int32_t take = std::min(aligned_chunk, longs[0].remaining_tokens);
-        plan.push_back({longs[0].request_id, take, false});
+        const PrefillQueueItem& next = longs[first_long_prompt(longs, order)];
+        int32_t take = std::min(aligned_chunk, next.remaining_tokens);
+        plan.push_back({next.request_id, take, false});
     }
     return plan;
 }
@@ -385,6 +414,9 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 // same prompt again, except when a short prompt waits, `id` runs on its age alone, or another
 // prompt's wait bound expires at that boundary. In both orders a request held for `id` that can
 // resume after this chunk of `chunk_tokens` rows gets the boundary.
+// PrefillOrder::tie_rows changes nothing here: an earlier prompt that ties with `id` after the chunk
+// is shorter than `id` was before it (tie_rows < a paired chunk), so it tied then too and would have
+// run.
 inline bool prefill_must_yield_after_chunk(const std::vector<PrefillQueueItem>& queue, uint64_t id,
                                            int32_t short_thresh, const PrefillOrder& order,
                                            int32_t chunk_tokens) noexcept {

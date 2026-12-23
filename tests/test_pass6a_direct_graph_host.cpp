@@ -136,6 +136,26 @@ void test_cluster_mesh_ring_dispatch() {
     w2.world_size = 2;
     REQUIRE(select_ring_direct_mode(w2, 5120u, true) == RingDispatchMode::FALLBACK_HOST_SYNC);
 
+    // Three ranks: the same choice, with the later crossover the engine sets (524288 bytes, so M >= 26).
+    RingDispatchConfig w3 = cfg;
+    w3.world_size = 3;
+    w3.ring_rsag_min_elems = 524288u / sizeof(float);
+    for (size_t m = 1u; m <= 96u; ++m) {
+        REQUIRE(select_ring_direct_mode(w3, m * 5120u, true) ==
+                (m >= 26u ? RingDispatchMode::RING_RS_F32_AG_BF16 : RingDispatchMode::RING_ALLREDUCE_F32));
+        REQUIRE(select_ring_direct_mode(w3, m * 5120u, false) == RingDispatchMode::RING_ALLREDUCE_F32);
+    }
+    // Below 192 elements a third would be empty, whatever the threshold says. Quarters start at 16.
+    RingDispatchConfig any = w3;
+    any.ring_rsag_min_elems = 1u;
+    REQUIRE(select_ring_direct_mode(any, 191u, true) == RingDispatchMode::RING_ALLREDUCE_F32);
+    REQUIRE(select_ring_direct_mode(any, 192u, true) == RingDispatchMode::RING_RS_F32_AG_BF16);
+    any.world_size = 4;
+    REQUIRE(select_ring_direct_mode(any, 15u, true) == RingDispatchMode::RING_ALLREDUCE_F32);
+    REQUIRE(select_ring_direct_mode(any, 16u, true) == RingDispatchMode::RING_RS_F32_AG_BF16);
+    REQUIRE(ring_dispatch_world(3, [](auto w) { return int(decltype(w)::value); }) == 3);
+    REQUIRE(ring_dispatch_world(4, [](auto w) { return int(decltype(w)::value); }) == 4);
+
     // Overriding ring_max_elems for chunked prefill works cleanly
     RingDispatchConfig pf = cfg;
     pf.ring_max_elems = 512u * 5120u;
@@ -530,6 +550,7 @@ void test_p0_1_cluster_capability_agreement() {
                   kClusterCapSpW2Overlap;
         c.ring_max_elems         = 96u * 5120u;
         c.decode_rsag_min_bytes  = 8u * 5120u * sizeof(float) + 1u;
+        c.decode_rsag_min_bytes_attn = c.decode_rsag_min_bytes;
         c.rabenseifner_min_elems = 128u * 5120u;
         return c;
     };
@@ -626,6 +647,7 @@ void test_p0_1_cluster_capability_agreement() {
         REQUIRE((agreed.flags & kClusterCapSpW2Overlap) == 0u); // cleared automatically!
         REQUIRE((agreed.flags & kClusterCapDecodeRsag) != 0u);
         REQUIRE(agreed.decode_rsag_min_bytes == 16u * 5120u * sizeof(float));
+        REQUIRE(agreed.decode_rsag_min_bytes_attn == make_full().decode_rsag_min_bytes_attn);
         REQUIRE(agreed.rabenseifner_min_elems == 256u * 5120u);
     }
 
@@ -959,6 +981,41 @@ void test_p12a_three_segment_engram_decode_graph() {
     std::printf("[PASS] test_p12a_three_segment_engram_decode_graph (segment keys, normalization, 45-entry 0-eviction cache, split gate & env)\n");
 }
 
+// Three ranks fill three rows of the gather buffer. The fourth stays zero from the allocation, and with
+// negative scores only, that zero used to win with token 0.
+void test_three_rank_argmax_and_merge_gate() {
+    constexpr int kBc = 5;
+    const DsparkArgmaxPackHost rows[3][kBc] = {
+        {{-3.0, 7, 0.1f}, {-1.0, 900, 0.1f}, {-2.0, 40, 0.1f}, {-1e300, 11, 0.1f}, {4.0, 3, 0.1f}},
+        {{-2.0, 50000, 0.2f}, {-1.5, 44000, 0.2f}, {-2.0, 39, 0.2f}, {-1e300, 10, 0.2f}, {4.0, 2, 0.2f}},
+        {{-9.0, 90000, 0.3f}, {-0.5, 88000, 0.3f}, {-2.0, 41, 0.3f}, {-1e300, 12, 0.3f}, {5.0, 99999, 0.3f}},
+    };
+    const int32_t want[kBc] = {50000, 88000, 39, 10, 99999};
+    for (const DsparkArgmaxPackHost poison : {DsparkArgmaxPackHost{0.0, 0, 0.0f}, DsparkArgmaxPackHost{1e300, -1, 9.0f}}) {
+        std::vector<DsparkArgmaxPackHost> gathered;
+        for (const auto& r : rows) gathered.insert(gathered.end(), r, r + kBc);
+        gathered.insert(gathered.end(), kBc, poison);
+        for (int sr = 0; sr < 3; ++sr) {
+            for (int bi = 0; bi < kBc; ++bi) {
+                const auto got = dspark_reduce4_argmax_host<3>(gathered.data(), kBc, bi, sr);
+                REQUIRE(got.token_id == want[bi]);
+                REQUIRE(got.conf == rows[sr][bi].conf);
+            }
+        }
+        REQUIRE(dspark_reduce4_argmax_host<4>(gathered.data(), kBc, 0, 0).token_id == poison.token_id);
+    }
+
+    using ds41::runtime::gpu_merge_comm_ready;
+    REQUIRE(gpu_merge_comm_ready(1, false, false));
+    for (const int world : {3, 4}) {
+        REQUIRE(gpu_merge_comm_ready(world, true, true));
+        REQUIRE(!gpu_merge_comm_ready(world, true, false));
+        REQUIRE(!gpu_merge_comm_ready(world, false, true));
+    }
+    REQUIRE(!gpu_merge_comm_ready(2, true, true));
+    std::printf("[PASS] test_three_rank_argmax_and_merge_gate\n");
+}
+
 // ----------------------------------------------------------------------------
 // 11. Pass 12B: DSpark Reduce4 Tie-Break Parity, Small Byte AllGather,
 //     Cluster Cap Agreement, DecodeGraphKey::short_idx_skip, DsparkFullGraphKey
@@ -1234,6 +1291,7 @@ int main() {
     test_p0_4_sticky_ring_fault_suppression_and_fail_closed();
     test_p1_2_engram_absent_ready_error_fail_closed();
     test_p12a_three_segment_engram_decode_graph();
+    test_three_rank_argmax_and_merge_gate();
     test_p12b_dspark_ring_graph_and_short_idx_skip();
     std::printf("=== ALL PASS 6A HOST TESTS PASSED (0-ULP EXACT) ===\n");
     return 0;

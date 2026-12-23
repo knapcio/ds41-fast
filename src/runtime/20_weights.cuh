@@ -7,6 +7,25 @@
 // Ds41ModelWeights Implementation
 // ============================================================================
 
+static ds41::tp::Fp8Dims fp8_dims(const Fp8WeightView& t) noexcept {
+    return {t.rows, t.cols, t.scale_rows, t.scale_cols, t.fp8_block32_valid};
+}
+
+// Works for LayerWeights and DsparkLayerWeights, which name these tensors alike.
+template <class LayerT>
+static ds41::tp::LayerShardDims layer_shard_dims(const LayerT& lw) noexcept {
+    ds41::tp::LayerShardDims d{};
+    d.wq_b_rows    = lw.wq_b.rows;
+    d.wo_a_rows    = lw.wo_a.rows;
+    d.wo_b_cols    = lw.wo_b.cols;
+    d.sink_elems   = static_cast<int64_t>(lw.attn_sink.rows) * lw.attn_sink.cols;
+    d.expert_inter = lw.experts.inter_per_rank;
+    d.shared_w1    = fp8_dims(lw.shared_w1);
+    d.shared_w3    = fp8_dims(lw.shared_w3);
+    d.shared_w2    = fp8_dims(lw.shared_w2);
+    return d;
+}
+
 Ds41ModelWeights::~Ds41ModelWeights() {
     release();
 }
@@ -75,6 +94,11 @@ bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string*
     if (head_w_.valid() && (static_cast<int>(hdr.vocab_local) != head_w_.rows ||
                             static_cast<int>(hdr.vocab_offset) != head_vocab_offset_)) {
         if (err_out) *err_out = "DS41CI8H shard dims do not match bound head.weight";
+        return false;
+    }
+    if (const char* why = ds41::tp::check_cert_header(hdr.vocab_total, hdr.vocab_local, hdr.vocab_offset,
+                                                      hdr.rank, hdr.world_size, rank_, world_size_)) {
+        if (err_out) *err_out = std::string("DS41CI8H ") + why + ": " + path;
         return false;
     }
 
@@ -311,10 +335,10 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
 bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     namespace g16 = ds41::lmhead_g16;
     if (!fits_lmhead_g16()) {
-        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a 4-rank cluster (32320 x 5120)";
+        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of three or four ranks";
         return false;
     }
-    constexpr size_t V = g16::kVocabLocal, plane = V * g16::kRowBytes, bounds = V * sizeof(float);
+    const size_t V = static_cast<size_t>(head_w_.rows), plane = V * g16::kRowBytes, bounds = V * sizeof(float);
     void* p[4] = {};
     const size_t bytes[4] = {plane, plane, bounds, bounds};
     for (int i = 0; i < 4; ++i) {
@@ -330,9 +354,9 @@ bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     h.residual     = static_cast<const uint8_t*>(p[1]);
     h.bound1       = static_cast<const float*>(p[2]);
     h.bound2       = static_cast<const float*>(p[3]);
-    h.vocab_local  = g16::kVocabLocal;
+    h.vocab_local  = head_w_.rows;
     h.vocab_offset = head_vocab_offset_;
-    g16rt::g16_build_kernel<<<g16::kVocabLocal, g16::kBlocks>>>(
+    g16rt::g16_build_kernel<<<h.vocab_local, g16::kBlocks>>>(
         static_cast<const __nv_bfloat16*>(head_w_.data), static_cast<uint8_t*>(p[0]), static_cast<uint8_t*>(p[1]),
         static_cast<float*>(p[2]), static_cast<float*>(p[3]));
     if (!check_cuda(cudaPeekAtLastError(), "build g16 LM head", err_out) ||
@@ -365,8 +389,10 @@ bool Ds41ModelWeights::load_dspark_svd_head(const std::string& path, std::string
     }
     const int V_local = head_w_.valid()
         ? head_w_.rows
-        : static_cast<int>(hdr.vocab_size / std::max<uint32_t>(1u, hdr.world_size));
-    const int vocab_off = head_w_.valid() ? head_vocab_offset_ : (rank_ * V_local);
+        : static_cast<int>(ds41::tp::vocab_range(rank_, world_size_).size());
+    const int vocab_off = head_w_.valid()
+        ? head_vocab_offset_
+        : static_cast<int>(ds41::tp::vocab_range(rank_, world_size_).first);
     if (!dspark_svd::validate_svd256_header(hdr, kHiddenSize, vocab_off, V_local, fsize)) {
         if (err_out) *err_out = "Invalid DS41SVD2 header or shard dims in " + path;
         return false;
@@ -643,7 +669,7 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
 
         // Universal bind-time structural check (rejects malformed hidden_dim, dtypes,
         // shapes, or truncated bytes before reaching EITHER stock OR M3 kernels), plus
-        // stricter M3 raw-layout eligibility (inter_rank==576, raw UE8M0, 16B aligned).
+        // stricter M3 raw-layout eligibility (inter_rank 576 or 768, raw UE8M0, 16B aligned).
         auto mk_desc = [](const ds41::pack::TensorEntry* te, const uint8_t* ptr) noexcept {
             ds41::dspark_moe_m3::RawTensorDesc d{};
             if (te) {
@@ -760,7 +786,8 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
         out.tma_w1w3_valid, out.tma_w2_valid, out.w1w3_stack_valid, out.w2_stack_valid);
     // The pipelined W1/W3 kernel takes row-coded scales only (all experts).
     auto all = [](const std::vector<uint8_t>& v) { return std::all_of(v.begin(), v.end(), [](uint8_t b) { return b != 0u; }); };
-    if (ds41::prefill_w1w3_p24d::env_w1w3_pipe() && out.tma_w1w3_valid && hidden_dim == 5120 && inter_rank == 576 &&
+    if (ds41::prefill_w1w3_p24d::env_w1w3_pipe() && out.tma_w1w3_valid && hidden_dim == 5120 &&
+        ds41::prefill_moe::has_tile_kernels(inter_rank) &&
         all(is_hyb_1) && all(is_hyb_3)) {
         if (!check_cuda(ds41::prefill_moe_tma::build_w1w3_pipe_maps(
                             h_w1, h_w3, hidden_dim, inter_rank, owned_gpu_allocs_, out.d_w1_pipe_tmaps, out.d_w3_pipe_tmaps),
@@ -865,14 +892,6 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
         return false;
     }
 
-    bool main_shared_replicated = false;
-    for (int L = 0; L < kNumLayers; ++L) {
-        if (layers_[L].bound) {
-            main_shared_replicated = layers_[L].shared_replicated;
-            break;
-        }
-    }
-
     int bound_m = 0;
     for (int m = 0; m < kDsparkLayers; ++m) {
         const std::string p = "mtp." + std::to_string(m) + ".";
@@ -927,7 +946,7 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
-        dw.shared_replicated = (world_size_ > 1) && main_shared_replicated;
+        dw.shared_replicated = ds41::tp::shared_is_replicated(dw.shared_w1.rows, world_size_);
         const int e_mtp = dw.ffn_gate_weight.rows;
         if (e_mtp <= 0 || e_mtp > kNumRoutedExperts) {
             if (err_out) *err_out = "Invalid DSpark gate.weight rows";
@@ -951,6 +970,13 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             return false;
         }
         if (!bind_experts_with_prefix(loader, fp + "experts.", e_mtp, dw.experts, err_out)) {
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
+        const char* why = ds41::tp::check_layer_shards(layer_shard_dims(dw), rank_, world_size_);
+        if (!why) why = ds41::tp::check_same_shared_layout(dspark_.layers[0].shared_w1.rows, dw.shared_w1.rows, world_size_);
+        if (why) {
+            if (err_out) *err_out = p + why;
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
@@ -993,7 +1019,7 @@ bool Ds41ModelWeights::bind_from_pack(
     std::string* err_out
 ) {
     release();
-    if (world_size <= 0 || rank < 0 || rank >= world_size || (kNumHeads % world_size) != 0 || (kOGroups % world_size) != 0) {
+    if (!ds41::tp::valid_rank(rank, world_size)) {
         if (err_out) *err_out = "Invalid TP rank/world_size configuration";
         return false;
     }
@@ -1033,10 +1059,18 @@ bool Ds41ModelWeights::bind_from_pack(
     if (!bind_dense(loader, "head.weight", head_w_, require_all_40, err_out)) return false;
 
     if (head_w_.valid()) {
-        head_vocab_offset_ = (head_w_.rows < kVocabSize) ? (rank_ * head_w_.rows) : 0;
+        head_vocab_offset_ = ds41::tp::head_vocab_offset(head_w_.rows, rank_, world_size_);
+        if (head_vocab_offset_ < 0) {
+            if (err_out) {
+                *err_out = "head.weight has " + std::to_string(head_w_.rows) + " rows, which is not the vocabulary slice of rank " +
+                           std::to_string(rank_) + " at world_size " + std::to_string(world_size_);
+            }
+            return false;
+        }
     }
 
     num_bound_layers_ = 0;
+    int first_shared_w1_rows = 0;
     for (int L = 0; L < kNumLayers; ++L) {
         const std::string p = "layers." + std::to_string(L) + ".";
         if (!loader.find(p + "attn_norm.weight")) {
@@ -1112,7 +1146,7 @@ bool Ds41ModelWeights::bind_from_pack(
                                 lw.shared_w2, true, err_out)) {
             return false;
         }
-        lw.shared_replicated = (world_size_ > 1) && (lw.shared_w1.rows == kMoeInterSize);
+        lw.shared_replicated = ds41::tp::shared_is_replicated(lw.shared_w1.rows, world_size_);
         // Pass 20D-1: Build per-row symmetric INT8 router + exact FP64 Cauchy-Schwarz bound
         // (~1.88 MiB/layer, 0-ULP fail-closed on OOM or non-BF16 shape)
         if (ds41::p20bd::env_cert_int8_router() &&
@@ -1147,6 +1181,13 @@ bool Ds41ModelWeights::bind_from_pack(
             }
         }
         if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
+        if (num_bound_layers_ == 0) first_shared_w1_rows = lw.shared_w1.rows;
+        const char* why = ds41::tp::check_layer_shards(layer_shard_dims(lw), rank_, world_size_);
+        if (!why) why = ds41::tp::check_same_shared_layout(first_shared_w1_rows, lw.shared_w1.rows, world_size_);
+        if (why) {
+            if (err_out) *err_out = p + why;
+            return false;
+        }
 
         // 4. Optional Engram projections (L in {1, 14})
         if (is_engram_layer(L)) {

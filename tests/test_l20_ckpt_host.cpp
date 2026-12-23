@@ -2,8 +2,10 @@
 //
 // The coverage check walks the dependencies of a resumed prompt: every row a layer computes needs the
 // 127 rows before it in that layer's window, and layer 20 needs the frontier. A plan that lacks a row
-// fails here. Bit-exactness of the kernels needs a GPU: make test-l20-ckpt-gpu.
+// fails here. Bit-exactness of the kernels needs a GPU: make test-l20-ckpt-gpu (four ranks).
+// Everything runs for four ranks and for three.
 #include "ds41_l20_ckpt.hpp"
+#include "ds41_prefill_pingpong.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +29,9 @@ namespace l20 = ds41::l20_ckpt;
 namespace pr = ds41::prefix_resume;
 
 static constexpr int32_t C = 16384;
-static const pr::DispatchThresholds kTh = pr::with_class_min({}, 1025);
+static int W = 4; // ranks
+static pr::DispatchThresholds kTh = pr::with_class_min({}, 1025);
+static int32_t sp_min() { return pr::sp_min_rows_from_env(/*binv=*/true, W); }
 
 static pr::Provenance cold_prov(int32_t P, int32_t chunk = C) {
     pr::Provenance pv;
@@ -37,11 +41,12 @@ static pr::Provenance cold_prov(int32_t P, int32_t chunk = C) {
 
 static uint64_t epoch0(int32_t) { return 1; }
 
-// Chunk shape of a cold prefill: SP from 640 rows, two halves from 4,096 rows.
+// Chunk shape of a cold prefill: SP from 640 rows (256 with three ranks), two halves from 4,096 rows.
 static l20::ChunkShape shape_of(int32_t start, int32_t rows) {
-    if (rows < 640) return {start, rows, 0, false};
+    if (rows < sp_min()) return {start, rows, 0, false};
     if (rows < 4096) return {start, rows, 0, true};
-    const int32_t a = rows * 57 / 100 / 128 * 128;
+    const int32_t align = ds41::pingpong::split_align_rows(rows, true, W);
+    const int32_t a = rows * 57 / 100 / align * align;
     return {start, a, rows - a, true};
 }
 static void capture(l20::Store& st, int32_t slot, int32_t from, int32_t P, uint64_t epoch = 1) {
@@ -52,7 +57,7 @@ static void capture(l20::Store& st, int32_t slot, int32_t from, int32_t P, uint6
 // What a cold prefill of P tokens leaves.
 static l20::Meta captured(int32_t P, int32_t step = l20::kDefaultStep) {
     l20::Store st;
-    st.init(1, 1ull << 30, step);
+    st.init(1, 1ull << 30, step, W);
     capture(st, 0, 0, P);
     return st.meta(0, 1);
 }
@@ -136,17 +141,60 @@ static void test_boundaries() {
 static void test_rank_rows() {
     for (int32_t n : {1, 3, 4, 5, 2541, 2542, 4589}) {
         int32_t at = 1000;
-        for (int r = 0; r < 4; ++r) {
-            const auto q = l20::rank_rows(1000, 1000 + n, r, 4);
+        for (int r = 0; r < W; ++r) {
+            const auto q = l20::rank_rows(1000, 1000 + n, r, W);
             REQUIRE(q.lo == at || q.rows() == 0);
             at += q.rows();
         }
         REQUIRE(at == 1000 + n);
     }
-    REQUIRE(l20::rank_rows(5, 5, 0, 4).rows() == 0 && l20::rank_rows(0, 8, 4, 4).rows() == 0);
+    REQUIRE(l20::rank_rows(5, 5, 0, W).rows() == 0 && l20::rank_rows(0, 8, W, W).rows() == 0);
 }
 
 static void check_coverage(const l20::Meta& m, const l20::Plan& p);
+
+// A rank finds its rows at the place where the prefill put them: `first row of its shard` = rank * sp_stride.
+// Three ranks round the stride up to an even number, which a plain third does not.
+static void test_shards_are_those_of_the_prefill() {
+    int differs = 0;
+    for (int32_t rows = sp_min(); rows <= C; ++rows) {
+        const l20::ChunkShape s{1280, rows, 0, true};
+        for (int r = 0; r < W; ++r) {
+            const auto want = ds41::tp::sp_rows(rows, r, W);
+            const auto got = l20::shard_rows(s, 0, r, s.start, s.end(), W);
+            REQUIRE(got.rows() == int32_t(want.size()) && (got.rows() == 0 || got.lo == s.start + int32_t(want.first)));
+            const auto plain = l20::rank_rows(s.start, s.end(), r, W);
+            differs += plain.lo != got.lo || plain.hi != got.hi;
+            if (W == 4) REQUIRE(plain.lo == got.lo && plain.hi == got.hi); // the layout of format version 2
+        }
+    }
+    REQUIRE((differs > 0) == (W == 3));
+}
+
+// The halves the runtime selects. No boundary of a prompt may lie across them, or it would get no window.
+static void test_selected_splits() {
+    int split = 0;
+    for (int32_t rows = sp_min(); rows <= C; rows += rows < 4096 ? 7 : 61) {
+        auto cfg = ds41::pingpong::PingPongConfig::from_env();
+        cfg.total_tokens = rows;
+        cfg.world_size = W;
+        cfg.sp_active = true;
+        cfg.worst_rank_free_mib = 32768;
+        const auto sel = ds41::pingpong::select_pingpong_mode(cfg);
+        const bool halves = sel.split.valid && sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch;
+        split += halves;
+        for (const int32_t start : {0, C, 3 * C}) {
+            const l20::ChunkShape s = halves ? l20::ChunkShape{start, sel.split.a_tokens, sel.split.b_tokens, true}
+                                             : l20::ChunkShape{start, rows, 0, true};
+            REQUIRE(s.end() == start + rows);
+            for (const int32_t c : l20::capture_boundaries(start, rows, start + rows, 128)) {
+                const int32_t o = l20::window_owner(s, c, W);
+                REQUIRE(o >= 0 && o < W);
+            }
+        }
+    }
+    REQUIRE(split > 100);
+}
 
 static void test_shapes() {
     std::mt19937 rng(3);
@@ -154,28 +202,29 @@ static void test_shapes() {
         l20::ChunkShape s;
         s.start = 128 * int32_t(rng() % 500);
         s.sharded = rng() % 4 != 0;
-        s.a_rows = s.sharded ? 640 + int32_t(rng() % 9000) : 1 + int32_t(rng() % 639);
-        s.b_rows = s.sharded && rng() % 2 ? 640 + int32_t(rng() % 7000) : 0;
+        const int32_t sp = sp_min();
+        s.a_rows = s.sharded ? sp + int32_t(rng() % 9000) : 1 + int32_t(rng() % uint32_t(sp - 1));
+        s.b_rows = s.sharded && rng() % 2 ? sp + int32_t(rng() % 7000) : 0;
         const int32_t lo = s.start + int32_t(rng() % (s.end() - s.start)), hi = lo + 1 + int32_t(rng() % (s.end() - lo));
         // Each row of [lo, hi) is kept by exactly one rank.
         std::vector<int> kept(size_t(hi - lo), 0);
-        for (int r = 0; r < 4; ++r)
+        for (int r = 0; r < W; ++r)
             for (int half = 0; half < 2; ++half) {
-                const auto q = l20::shard_rows(s, half, r, lo, hi);
+                const auto q = l20::shard_rows(s, half, r, lo, hi, W);
                 for (int32_t x = q.lo; x < q.hi; ++x) { REQUIRE(x >= lo && x < hi); ++kept[size_t(x - lo)]; }
             }
         REQUIRE(std::all_of(kept.begin(), kept.end(), [](int k) { return k == 1; }));
         // The owner has every row of the window: its own shard and the 128 rows before it.
         const int32_t b0 = s.start + s.a_rows;
         for (int32_t c = (s.start / 128 + 1) * 128; c <= s.end(); c += 128) {
-            const int o = l20::window_owner(s, c);
+            const int o = l20::window_owner(s, c, W);
             if (s.sharded && s.b_rows > 0 && c > b0 && c - 128 < b0) { REQUIRE(o == -1); continue; } // in both halves
-            REQUIRE(o >= 0 && o < 4);
+            REQUIRE(o >= 0 && o < W);
             if (!s.sharded) continue;
-            const auto own = l20::shard_rows(s, c > b0 ? 1 : 0, o, s.start, s.end());
+            const auto own = l20::shard_rows(s, c > b0 ? 1 : 0, o, s.start, s.end(), W);
             REQUIRE(c - 128 >= own.lo - 128 && c <= own.hi);
         }
-        REQUIRE(l20::window_owner(s, s.start) == -1 && l20::window_owner(s, s.end() + 128) == -1);
+        REQUIRE(l20::window_owner(s, s.start, W) == -1 && l20::window_owner(s, s.end() + 128, W) == -1);
     }
 }
 
@@ -184,7 +233,7 @@ static void test_chain() {
     for (int32_t P0 : {20000, 33000, 65600}) { // the last chunk has 3,616, 232 and 64 rows
         int32_t P = P0;
         l20::Store st;
-        st.init(8, 1ull << 30, l20::kDefaultStep);
+        st.init(8, 1ull << 30, l20::kDefaultStep, W);
         capture(st, 0, 0, P);
         auto pv = cold_prov(P);
         for (int turn = 0; turn < 6; ++turn) {
@@ -291,14 +340,14 @@ static void test_arena() {
     REQUIRE(a.used() == 0 && a.alloc(4096 * 10) == 0);
 }
 
-// Four ranks with their own store and memory. Each stored row carries the hash of the prompt up to that
+// All ranks with their own store and memory. Each stored row carries the hash of the prompt up to that
 // row, so a resume that reads a stale, foreign or misplaced row fails here.
 static void test_store_contents() {
     constexpr int kSlots = 6;
     constexpr uint64_t kBudget = 160ull << 20;
     struct Rank { l20::Store st; std::map<uint64_t, uint64_t> mem; };
-    std::array<Rank, 4> ranks;
-    for (auto& r : ranks) r.st.init(kSlots, kBudget, 1024);
+    std::vector<Rank> ranks(static_cast<size_t>(W));
+    for (auto& r : ranks) r.st.init(kSlots, kBudget, 1024, W);
     struct Slot { std::vector<uint64_t> h; int32_t prompt = 0; uint64_t epoch = 1; };
     std::array<Slot, kSlots> slots;
     auto epoch_of = [&](int32_t s) { return slots[size_t(s)].epoch; };
@@ -315,7 +364,7 @@ static void test_store_contents() {
             const auto sh = shape_of(at, n);
             const bool lost = rng() % 20 == 0; // a forward that failed publishes nothing
             int have = 0;
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < W; ++r) {
                 auto& R = ranks[size_t(r)];
                 auto p = R.st.begin(id, sh, P, 0, epoch_of);
                 have += p != nullptr;
@@ -334,7 +383,7 @@ static void test_store_contents() {
                 }
                 R.st.publish(id, s.epoch, p);
             }
-            REQUIRE(have == 0 || have == 4); // all ranks decide alike
+            REQUIRE(have == 0 || have == W); // all ranks decide alike
             no_room += have == 0;
             at += n;
         }
@@ -372,7 +421,7 @@ static void test_store_contents() {
             if (from < b && from < lo_of(m, b)) continue;
             std::vector<int> seen(size_t(b - from), 0);
             int windows = 0;
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < W; ++r) {
                 auto& R = ranks[size_t(r)];
                 l20::PieceRef w;
                 std::vector<l20::Store::Part> rows;
@@ -418,7 +467,7 @@ static void test_store_contents() {
 static void test_valid_from() {
     const int32_t P = 26000, start = 20480, valid = start + pr::kEncoderCone;
     l20::Store st;
-    st.init(1, 1ull << 30, 1024);
+    st.init(1, 1ull << 30, 1024, W);
     const auto full = st.begin(0, shape_of(start, P - start), P, 0, epoch0);
     const auto cut = st.begin(0, shape_of(start, P - start), P, valid, epoch0);
     REQUIRE(full && cut && cut->range.lo == std::max(valid, full->range.lo) && cut->range.hi == P);
@@ -516,14 +565,14 @@ static void test_refused_plan_falls_back_to_replay() {
     REQUIRE((refused_live.tried == V{R}) && !refused_live.used.plan.found);
 }
 
-// Four ranks, and one resume that a worker refuses although the others can run it. `roll_back` false is a
+// All ranks, and one resume that a worker refuses although the others can run it. `roll_back` false is a
 // rollback that resets only the child slot. True if the ranks still offer the same checkpoints and, after a
 // full rollback, also evict in the same order.
 static bool ranks_stay_equal(uint32_t seed, bool roll_back) {
     constexpr int kSlots = 6, kSteps = 120;
     struct Rank { l20::Store st; l20::Resume resume; };
-    std::array<Rank, 4> ranks;
-    for (auto& r : ranks) r.st.init(kSlots, 160ull << 20, 1024);
+    std::vector<Rank> ranks(static_cast<size_t>(W));
+    for (auto& r : ranks) r.st.init(kSlots, 160ull << 20, 1024, W);
     std::array<uint64_t, kSlots> epoch;
     std::array<int32_t, kSlots> len{};
     epoch.fill(1);
@@ -562,9 +611,9 @@ static bool ranks_stay_equal(uint32_t seed, bool roll_back) {
             if (from < b && from < lo_of(m, b)) continue;
             ++epoch[size_t(c)];
             len[size_t(c)] = 0;
-            const int no = !refused && step >= 10 ? 1 + int(rng() % 3) : -1; // this worker says no
+            const int no = !refused && step >= 10 ? 1 + int(rng() % uint32_t(W - 1)) : -1; // this worker says no
             bool all = true;
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < W; ++r) {
                 auto& R = ranks[size_t(r)];
                 R.resume = l20::Resume{};
                 const bool yes = r != no && R.st.lookup(d, epoch_of(d), b, from, &R.resume.window, &R.resume.rows);
@@ -605,12 +654,12 @@ static void test_refusal_keeps_ranks_equal() {
 // A piece that can never fit must not cost the other conversations their checkpoints.
 static void test_piece_without_room_evicts_nothing() {
     l20::Store st;
-    st.init(4, 128ull << 20, l20::kDefaultStep);
+    st.init(4, (W == 3 ? 171ull : 128ull) << 20, l20::kDefaultStep, W); // a rank share is 4/3 as large with three
     capture(st, 1, 0, 1000);
     capture(st, 2, 0, 600);
     const uint64_t used = st.used();
     REQUIRE(used > 0 && (st.eviction_order() == std::vector<int32_t>{1, 2}));
-    // 16K rows in one block: one rank has 4,096 of the frontier rows, 160 MiB.
+    // 16K rows in one block: one rank has 4,096 (5,462) of the frontier rows, 160 (213) MiB.
     const l20::ChunkShape unsplit{0, C, 0, true};
     REQUIRE(st.begin(0, unsplit, C, 0, epoch0) == nullptr);
     REQUIRE(st.evictions() == 0 && st.used() == used && (st.eviction_order() == std::vector<int32_t>{1, 2}));
@@ -677,11 +726,11 @@ static void test_cost_and_memory() {
     REQUIRE(l20::cost_rows(40000, 40100) < pr::prefill_cost_rows(pr::kExactMinReplay) / 2);
     for (int32_t P : {17000, 20000, 32768, 64000, 128000}) {
         l20::Store st;
-        st.init(1, 1ull << 30, l20::kDefaultStep);
+        st.init(1, 1ull << 30, l20::kDefaultStep, W);
         capture(st, 0, 0, P);
         const auto m = st.meta(0, 1);
-        REQUIRE(m.size() >= 2 && st.used() <= (96ull << 20));
-        std::printf("%d tokens: %d boundaries %d..%d, frontier from %d, %.1f MiB on every rank\n", P, int(m.size()),
+        REQUIRE(m.size() >= 2 && st.used() <= (W == 3 ? 128ull : 96ull) << 20);
+        std::printf("%d ranks, %d tokens: %d boundaries %d..%d, frontier from %d, %.1f MiB on every rank\n", W, P, int(m.size()),
                     m.back().c, m.front().c, m.front().frontier_lo, double(st.used()) / (1 << 20));
     }
 }
@@ -690,20 +739,27 @@ int main() {
     test_env();
     test_requirements();
     test_boundaries();
-    test_rank_rows();
-    test_shapes();
-    test_plan();
-    test_chain();
-    test_fuzz();
     test_arena();
-    test_store_contents();
-    test_valid_from();
-    test_resume_plan();
-    test_refused_plan_falls_back_to_replay();
-    test_refusal_keeps_ranks_equal();
-    test_piece_without_room_evicts_nothing();
-    test_plan_fits_the_chunk();
-    test_cost_and_memory();
+    for (const int world : {4, 3}) {
+        W = world;
+        kTh.sp_min_m = sp_min();
+        REQUIRE(kTh.sp_min_m == (W == 3 ? 256 : 640));
+        test_rank_rows();
+        test_shards_are_those_of_the_prefill();
+        test_selected_splits();
+        test_shapes();
+        test_plan();
+        test_chain();
+        test_fuzz();
+        test_store_contents();
+        test_valid_from();
+        test_resume_plan();
+        test_refused_plan_falls_back_to_replay();
+        test_refusal_keeps_ranks_equal();
+        test_piece_without_room_evicts_nothing();
+        test_plan_fits_the_chunk();
+        test_cost_and_memory();
+    }
     std::printf("PASS l20 ckpt host\n");
     return 0;
 }

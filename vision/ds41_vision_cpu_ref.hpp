@@ -140,18 +140,19 @@ inline void linear_bf16(
     }
 }
 
+// Query rows [q_begin, q_end) only; the other rows of `out` stay as they are.
 inline void sdpa_noncausal(
     const std::vector<float>& q, // [L, H, D]
     const std::vector<float>& k, // [L, H, D]
     const std::vector<float>& v, // [L, H, D]
     std::vector<float>& out,     // [L, H * D]
-    uint32_t L, uint32_t H, uint32_t D
+    uint32_t L, uint32_t H, uint32_t D,
+    uint32_t q_begin, uint32_t q_end
 ) {
-    out.assign(static_cast<size_t>(L) * H * D, 0.0f);
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     std::vector<float> scores(L);
     for (uint32_t h = 0u; h < H; ++h) {
-        for (uint32_t qi = 0u; qi < L; ++qi) {
+        for (uint32_t qi = q_begin; qi < q_end; ++qi) {
             const float* qv = q.data() + (static_cast<size_t>(qi) * H + h) * D;
             float max_s = -1e30f;
             for (uint32_t ki = 0u; ki < L; ++ki) {
@@ -178,6 +179,14 @@ inline void sdpa_noncausal(
             }
         }
     }
+}
+
+inline void sdpa_noncausal(
+    const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
+    std::vector<float>& out, uint32_t L, uint32_t H, uint32_t D
+) {
+    out.assign(static_cast<size_t>(L) * H * D, 0.0f);
+    sdpa_noncausal(q, k, v, out, L, H, D, 0u, L);
 }
 
 inline void swiglu(

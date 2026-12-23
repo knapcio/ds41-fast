@@ -437,6 +437,101 @@ def test_pack_model_and_aux_tables_e2e(build_dir: str) -> None:
                 assert rs == orig_s[g * eng_sc : (g + 1) * eng_sc], f"L{lid} scale mismatch at row {g}"
 
 
+def test_tp_shard_range() -> None:
+    # Same numbers as include/ds41_tp_layout.hpp (tests/test_tp_layout_host.cpp).
+    vocab = lambda w: [dp.tp_shard_range(129280, r, w, dp.VOCAB_SHARD_BLOCK) for r in range(w)]
+    assert vocab(3) == [(0, 43104), (43104, 86208), (86208, 129280)]
+    assert vocab(4) == [(r * 32320, (r + 1) * 32320) for r in range(4)]
+    assert [dp.tp_shard_range(2304, r, 3) for r in range(3)] == [(0, 768), (768, 1536), (1536, 2304)]
+    assert [dp.tp_shard_range(100, r, 3, 32) for r in range(3)] == [(0, 32), (32, 64), (64, 100)]  # short tail
+    for args in ((100, 0, 3), (64, 0, 3, 32), (99, 3, 3), (99, -1, 3), (99, 0, 0)):
+        try:
+            dp.tp_shard_range(*args)
+        except ValueError:
+            continue
+        raise AssertionError(f"tp_shard_range accepted {args}")
+
+
+def test_tp3_pack_and_cert() -> None:
+    """world_size 3: experts split exactly, head.weight in uneven 32-row blocks (64 / 64 / 32)."""
+    V, H, I = 160, 32, 48
+    rows = [64, 64, 32]
+    head_b = _f32_to_bf16_bytes([math.cos((r * 23 + c * 19) * 0.05) * 0.4 for r in range(V) for c in range(H)])
+    embed_b = _f32_to_bf16_bytes([math.sin((r * 37 + c * 13) * 0.07) * 0.3 for r in range(V) for c in range(H)])
+    pattern = lambda n_r, n_c, a: bytes((r * a + c * 3) & 0xFF for r in range(n_r) for c in range(n_c))
+    scale = lambda n_r, n_c: bytes(124 + ((r + c) & 1) for r in range(n_r) for c in range(n_c))
+    e = "layers.0.ffn.experts.0."
+    s = "layers.0.ffn.shared_experts."
+    tensors = {
+        "embed.weight": ("BF16", [V, H], embed_b),
+        "head.weight": ("BF16", [V, H], head_b),
+        "norm.weight": ("BF16", [H], head_b[: H * 2]),
+        e + "w1.weight": ("I8", [I, H // 2], pattern(I, H // 2, 17)),
+        e + "w1.scale": ("F8_E8M0", [I, 8], scale(I, 8)),
+        e + "w2.weight": ("I8", [H, I // 2], pattern(H, I // 2, 11)),
+        e + "w2.scale": ("F8_E8M0", [H, 6], scale(H, 6)),
+        s + "w1.weight": ("F8_E4M3", [I, H], pattern(I, H, 13)),
+        s + "w1.scale": ("F8_E8M0", [6, 8], scale(6, 8)),
+        "layers.0.attn.wq_b.weight": ("F8_E4M3", [64, H], pattern(64, H, 7)),
+    }
+    join_cols = lambda parts, n_rows: b"".join(
+        p[r * (len(p) // n_rows) : (r + 1) * (len(p) // n_rows)] for r in range(n_rows) for p in parts)
+
+    with tempfile.TemporaryDirectory() as td:
+        shard = "model-00001-of-00001.safetensors"
+        _write_safetensors(os.path.join(td, shard), tensors)
+        with open(os.path.join(td, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+            json.dump({"metadata": {}, "weight_map": {k: shard for k in tensors}}, f)
+
+        out = os.path.join(td, "tp3")
+        res = pm.pack_all_ranks(td, out, world_size=3, verbose=False)
+        assert res["manifest"]["world_size"] == 3 and len(res["manifest"]["ranks"]) == 3
+        packs = [_read_ds41_tensors(os.path.join(out, f"rank{r}.ds41")) for r in range(3)]
+        for r, p in enumerate(packs):
+            assert p["head.weight"][1] == [rows[r], H]
+            assert p[e + "w1.weight"][1] == [I // 3, H // 2] and p[e + "w2.weight"][1] == [H, I // 6]
+            assert p[e + "w2.scale"][1] == [H, 2] and p[s + "w1.scale"][1] == [2, 8]
+            for name in ("embed.weight", "norm.weight", "layers.0.attn.wq_b.weight"):
+                assert p[name][2] == tensors[name][2], f"{name} must be replicated"
+        for name in ("head.weight", e + "w1.weight", e + "w1.scale", s + "w1.weight", s + "w1.scale"):
+            assert b"".join(p[name][2] for p in packs) == tensors[name][2], name
+        for name in (e + "w2.weight", e + "w2.scale"):
+            assert join_cols([p[name][2] for p in packs], H) == tensors[name][2], name
+
+        # The chunked path used for the real 1.32 GB head must write the same files.
+        saved = pm.STREAM_CHUNK_BYTES
+        try:
+            pm.STREAM_CHUNK_BYTES = 1000
+            pm.pack_all_ranks(td, os.path.join(td, "chunked"), world_size=3, verbose=False)
+        finally:
+            pm.STREAM_CHUNK_BYTES = saved
+        for r in range(3):
+            with open(os.path.join(out, f"rank{r}.ds41"), "rb") as fa, \
+                    open(os.path.join(td, "chunked", f"rank{r}.ds41"), "rb") as fb:
+                assert fa.read() == fb.read(), f"chunked rank{r} differs"
+
+        # Certified head tables cover exactly the rows of the same rank's head.weight.
+        cert = aux.export_cert_int8_heads(td, os.path.join(td, "aux"), world_size=3, verbose=False)
+        assert [i["vocab_local"] for i in cert["ranks"]] == rows
+        for r, begin in enumerate((0, 64, 128)):
+            with open(os.path.join(td, "aux", f"ds41_cert_int8_head_rank{r}.bin"), "rb") as f:
+                hdr = struct.unpack(aux.CERT_INT8_HDR_FMT, f.read(aux.CERT_INT8_HDR_SIZE))
+                assert hdr[2:7] == (r, 3, V, rows[r], begin)
+                f.seek(hdr[9])
+                got = f.read(rows[r] * H)
+            want = aux._cert_int8_quantize_chunk_py(head_b[begin * H * 2 : (begin + rows[r]) * H * 2], rows[r], H)[0]
+            assert got == want, f"cert rows of rank {r}"
+
+        # Only head.weight may be uneven.
+        for kwargs in ({"shard_embed": True}, {"world_size": 5}):
+            try:
+                pm.pack_all_ranks(td, os.path.join(td, "bad"), **{"world_size": 3, "verbose": False, **kwargs})
+            except ValueError as exc:
+                assert "not divisible" in str(exc), exc
+            else:
+                raise AssertionError(f"packer accepted {kwargs}")
+
+
 def test_unknown_dtype():
     with tempfile.TemporaryDirectory() as directory:
         shard = "model.safetensors"
@@ -469,11 +564,13 @@ def main():
     os.makedirs(build_dir, exist_ok=True)
     test_streaming_writer_byte_exact(raw_scale, build_dir)
     test_pack_model_and_aux_tables_e2e(build_dir)
+    test_tp_shard_range()
+    test_tp3_pack_and_cert()
 
     print(
         f"[PASS] test_pack_roundtrip.py (numpy={dp._HAS_NUMPY}): "
         "hybrid scales + StreamingPackWriter byte-exact + pack_model_1214 --all-ranks/--shard-embed + "
-        "export_aux_tables_1214 (cert-int8, svd, split-engram 4KiB) ALL PASSED!"
+        "export_aux_tables_1214 (cert-int8, svd, split-engram 4KiB) + world_size 3 ALL PASSED!"
     )
 
 

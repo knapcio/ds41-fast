@@ -2,6 +2,7 @@
 //   L0..L19 CQSP-64 Attention, 528 B MXFP8 kv_win Wire, and 356 B Local-Pair comp_kv.
 
 #include "ds41_prefill_cqsp64_enc.cuh"
+#include "ds41_tp_policy.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -125,6 +126,11 @@ void test_comp_kv_356b_local_pair_exact() {
     // Reject odd M_sp_stride (pair straddles rank boundary!)
     for (int i = 0; i < 12; ++i) pos[i] = 100 + i;
     CHECK(!can_use_local_pair_comp_kv(true, 4, 2, 12, 3, slots.data(), pos.data(), false, false));
+    // Three ranks: the stride is always even, so every even chunk is eligible (12 rows: 4 + 4 + 4).
+    CHECK(can_use_local_pair_comp_kv(true, 3, 2, 12, int(ds41::tp::sp_stride(12, 3)), slots.data(), pos.data(), false, false));
+    CHECK(!can_use_local_pair_comp_kv(true, 3, 2, 11, int(ds41::tp::sp_stride(11, 3)), slots.data(), pos.data(), false, false));
+    CHECK(!can_use_local_pair_comp_kv_any_m(true, 3, 2, 12, 4, slots.data(), pos.data(), false, false)); // four ranks only
+    CHECK(!can_use_local_pair_comp_kv(true, 2, 2, 12, 6, slots.data(), pos.data(), false, false));
     // Reject ratio == 1 (L20)
     for (int i = 0; i < 16; ++i) pos[i] = 100 + i;
     CHECK(!can_use_local_pair_comp_kv(true, 4, 1, 16, 4, slots.data(), pos.data(), false, false));
@@ -244,7 +250,19 @@ void test_cqsp64_layout_and_memory_accounting() {
     CHECK(cqsp64_scratch_fits(2048, 2048, 16384, 4));
     CHECK(cqsp64_scratch_fits(1024, 1024, 4096, 4));
     CHECK(!cqsp64_scratch_fits(4097, 4097, 16384, 4)); // exceeds max_M * 16 heads
-    CHECK(!cqsp64_scratch_fits(1024, 1024, 4096, 1));  // requires W == 4
+    CHECK(!cqsp64_scratch_fits(1024, 1024, 4096, 1));  // needs three or four ranks
+    CHECK(!cqsp64_scratch_fits(1024, 1024, 4096, 2));
+    // Three ranks hold a third of the rows, and buffers for 24 heads: 5462 rows need 32768 columns, 6144 fit.
+    for (int m : {4096, 8192, 16384}) {
+        const int s = static_cast<int>(ds41::tp::sp_stride(m, 3));
+        CHECK(cqsp64_scratch_fits(s, s, m, 3));
+        CHECK(!cqsp64_scratch_fits(s, s, m, 4)); // the four-rank buffers would overflow
+        CHECK(cqsp64_scratch_fits(m * 3 / 8, m * 3 / 8, m, 3) && !cqsp64_scratch_fits(m * 3 / 8 + 1, m * 3 / 8 + 1, m, 3));
+    }
+    // The cyclic tail of three ranks (DS41_TP3_CYCLIC3_CED): its longest pass has 2541 rows, 848 per rank.
+    for (int m : {4096, 8192, 16384}) CHECK(dec_cqsp64_scratch_fits(2541, 848, 847, m, 3) && dec_cqsp64_scratch_fits(382, 128, 128, m, 3));
+    CHECK(!dec_cqsp64_scratch_fits(4096, 1537, 1537, 4096, 3)); // 1536 rows of 32768 columns fill 4096 x 24 heads
+    CHECK(!dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 1) && !dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 2));
 
     // Memory accounting:
     // Case A: Unsharded rank*.ds41 (default pack_model_1214.py) -> 0 extra RAM!
@@ -270,12 +288,33 @@ void test_cqsp64_layout_and_memory_accounting() {
     CHECK(!b_oom.fits_ram_floor);
 }
 
+// Every rank has to find the same layers to gather, or the startup agreement stops the start.
+void test_sharded_pack_scan_is_rank_uniform() {
+    using namespace ds41::prefill_cqsp64;
+    namespace tp = ds41::tp;
+    const auto shape = [](int rank, int world) { // a pack with sharded wq_b, wo_a and sink, and the whole wo_b
+        const tp::AttnShard s = tp::attn_shard(rank, world);
+        return AttnShardShape{s.heads * ds41::kHeadDim, ds41::kQLoraRank, s.o_mid, 4096, kCqsp64OMidAllDim, s.heads};
+    };
+    CHECK(shape(0, 3).sink_rows == 24 && shape(1, 3).sink_rows == 24 && shape(2, 3).sink_rows == 16);
+    // The shapes alone mislead rank 2 of three.
+    CHECK(!is_quarter_attn_shard(shape(0, 3)) && !is_quarter_attn_shard(shape(1, 3)) && is_quarter_attn_shard(shape(2, 3)));
+    for (int world : {3, 4}) { // the condition of init_enc_cqsp64_weights()
+        for (int r = 0; r < world; ++r)
+            CHECK((tp::tp_feature_policy(world).cqsp64_gather && is_quarter_attn_shard(shape(r, world))) == (world == 4));
+    }
+    AttnShardShape cut = shape(1, 4);
+    cut.wo_b_cols /= 4; // no rank can gather a wo_b that was cut
+    CHECK(!is_quarter_attn_shard(cut));
+}
+
 } // namespace
 
 int main() {
     test_kv_win_528b_mxfp8_exact_roundtrip();
     test_comp_kv_356b_local_pair_exact();
     test_cqsp64_layout_and_memory_accounting();
+    test_sharded_pack_scan_is_rank_uniform();
     std::printf("[PASS] test_cqsp64_enc_host: %d assertions passed (0-ULP 528B kv_win, 356B comp_kv, CQSP-64 layout/budget)\n", g_pass);
     return 0;
 }

@@ -4,6 +4,8 @@
 #endif
 
 namespace ew = ds41::early_work;
+namespace r2 = ds41::tp3_rank2;
+static_assert(r2::kL14Rows == kEngramKvOutDim && r2::kL14Cols == kEngramFlatDim);
 
 // Copies the accepted rows' window KV (three layers) from the staging buffer into the window ring.
 // One CTA per (row, layer), 128 threads x 8 bytes = one 512 x BF16 entry.
@@ -72,10 +74,20 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     if (!weights_->has_dspark())
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide | ew::kSeamL2);
     early_init_mask_ = early_mask_;
+    // DS41_TP3_RANK2_BALANCE. Every term is the same on all ranks: it decides an exchange. Without the
+    // tensor-core GEMV the projection could take a kernel that depends on the number of rows. The early
+    // projection runs only in split decode graphs, and those need a ring the GPU can drive.
+    const int world = weights_->world_size(), l14 = ds41::kEngramLayers[1];
+    tp3_l14_balance_ = r2::enabled(world) && (early_mask_ & ew::kEngramL14) && tc_decode_gemv_ && comm_.is_graph_capturable &&
+                       weights_->has_layer(l14) && weights_->layer(l14).engram.wkv.valid() &&
+                       weights_->layer(l14).engram.wkv.rows == r2::kL14Rows && static_cast<bool>(comm_.allgather_host_small);
     if (early_mask_ != 0u) {
         // These buffers are small (2.5 MB). Bits 1 and 2 move collectives, so a rank must not
         // continue without them: fail init instead of falling back on one rank only.
         const size_t rows = static_cast<size_t>(ew::kMaxRows);
+        // Columns per rank in the host all-gather of layer 14: equal slots, as large as the largest share.
+        const size_t l14_slot = static_cast<size_t>(tp3_l14_balance_
+            ? r2::kL14SlotRows : ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), world).slot);
         auto dev = [&](void** p, size_t n, const char* what) {
             return check_cuda(cudaMalloc(p, n), what, err_out) && check_cuda(cudaMemset(*p, 0, n), what, err_out);
         };
@@ -99,8 +111,8 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
             dev(reinterpret_cast<void**>(&d_early_act_sc_), rows * (kEngramFlatDim / 32), "d_early_act_sc") &&
             dev(reinterpret_cast<void**>(&d_engram_kv_l14_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "d_engram_kv_l14") &&
             dev(reinterpret_cast<void**>(&d_seed_stage_), kDsparkLayers * static_cast<size_t>(ew::kSeedMaxRows) * kHeadDim * sizeof(__nv_bfloat16), "d_seed_stage") &&
-            host(reinterpret_cast<void**>(&h_early_tx_), rows * (kEngramKvOutDim / 4) * sizeof(__nv_bfloat16), "h_early_tx") &&
-            host(reinterpret_cast<void**>(&h_early_rx_), rows * kEngramKvOutDim * sizeof(__nv_bfloat16), "h_early_rx") &&
+            host(reinterpret_cast<void**>(&h_early_tx_), rows * l14_slot * sizeof(__nv_bfloat16), "h_early_tx") &&
+            host(reinterpret_cast<void**>(&h_early_rx_), rows * l14_slot * static_cast<size_t>(world) * sizeof(__nv_bfloat16), "h_early_rx") &&
             host(reinterpret_cast<void**>(&h_early_stop_), sizeof(uint32_t), "h_early_stop");
         if (!ok) return false;
     }
@@ -110,12 +122,139 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
                  (early_mask_ & ew::kDsparkSeed) ? 1 : 0, (early_mask_ & ew::kL1GapL2) ? 1 : 0,
                  (early_mask_ & ew::kSeamL2) ? 1 : 0, ew::kMaxRows, ew::seed_row_limit(early_mask_),
                  ew::recognised(env) ? "" : " WARNING: DS41_EARLY_WORK value not recognised, off");
+    if (const char* b = std::getenv(r2::kEnv); b != nullptr && b[0] != '\0') {
+        const int rank = weights_->rank();
+        if (!r2::recognised(b)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0 or 1), off\n", rank, r2::kEnv, b);
+        } else if (r2::parse(b) && !r2::applies(world)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: ignored, it is for three ranks\n", rank, r2::kEnv);
+        } else if (r2::parse(b)) {
+            const auto rows = r2::l14_rows(rank);
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: layer 14 Engram rows %d..%d of %d (%s), attention mHC sums %d..%d of %d (%s)\n",
+                         rank, r2::kEnv, static_cast<int>(rows.begin()), static_cast<int>(rows.end()) - 1, r2::kL14Rows,
+                         tp3_l14_balance_ ? "on" : (comm_.is_graph_capturable ? "off: needs DS41_EARLY_WORK bit 1 and DS41_TC_DECODE_GEMV=1"
+                                                                              : "off: decode graphs need the GPU ring"),
+                         ds41::mhc_sharded::tp3_first_sum(rank),
+                         ds41::mhc_sharded::tp3_first_sum(rank) + ds41::mhc_sharded::tp3_sums(rank) - 1, ds41::mhc_sharded::kSums,
+                         !comm_.decode_direct_mr_enabled ? "off: needs the GPU ring with DS41_DECODE_DIRECT_MR=1"
+                         : tp3_mhc_balance_ ? "on" : "off: needs DS41_MHC_SHARDED=1 and DS41_MHC_BEHIND_AR=1");
+        }
+    }
     const char* wide = std::getenv("DS41_DSPARK_PREP_FAST");
     if (wide != nullptr && wide[0] != '\0' && std::strcmp(wide, "0") != 0) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_PREP_FAST=%s: DSpark staged seed up to %d rows%s\n",
                      weights_->rank(), wide, ew::seed_row_limit(early_mask_),
                      (early_mask_ & ew::kSeedWide) ? "" : " (not active: needs 1 and the staged seed of DS41_EARLY_WORK)");
     }
+    return init_tp3_qtail(err_out);
+}
+
+// DS41_TP3_QTAIL_HEADS. It adds a ring op to every layer, so each condition has to be the same on all ranks.
+// The startup agreement compares what is left on.
+bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
+    const char* env = std::getenv(r2::kQtailEnv);
+    const int rank = weights_->rank(), world = weights_->world_size();
+    const r2::QtailPolicy want = r2::qtail_from_env(world);
+    tp3_qtail_ = {};
+    if (!r2::qtail_recognised(env)) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0, auto, 2, 4 or 6), off\n",
+                     rank, r2::kQtailEnv, env);
+        return true;
+    }
+    if (!want.on()) {
+        if (env != nullptr && env[0] != '\0' && r2::parse_qtail(env).on()) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: ignored, it is for three ranks\n", rank, r2::kQtailEnv, env);
+        }
+        return true;
+    }
+    const char* off = nullptr;
+    if (!tp_policy_.direct_mr || !tp_policy_.sharded_qkv || !comm_.decode_direct_mr_enabled ||
+        !ds41::decode_moe_lpt::decode_direct_mr_enabled() || comm_.direct_mr_ring_ctrl_dev == nullptr ||
+        comm_.direct_mr_ring_dev_state == nullptr || !comm_.direct_mr_wait_allgather_bf16) {
+        off = "needs the GPU ring with DS41_DECODE_DIRECT_MR=1";
+    } else if (!tc_decode_gemv_ || !env_decode_fused()) {
+        off = "needs DS41_TC_DECODE_GEMV=1 and DS41_DECODE_FUSED=1";
+    } else if (!dspark_shard_qkv_ || dspark_shard_qkv_max_m_ < r2::kQtailMinM || sharded_max_m_ < r2::kQtailMinM) {
+        off = "needs DS41_SHARD_QKV=1 and a QKV row limit >= 2";
+    }
+    for (int L = cfg_.start_layer; L < cfg_.end_layer && off == nullptr; ++L) {
+        if (!weights_->has_layer(L)) continue;
+        const auto& lw = weights_->layer(L);
+        // Rank 2 reads rows of the others, so it needs all 64 heads.
+        if (!lw.wq_b.valid() || lw.attn_sharded_in_pack || lw.wq_b.rows != kNumHeads * kHeadDim || lw.wq_b.cols != kQLoraRank ||
+            (reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
+            off = "needs a pack with the whole wq_b on every rank";
+        }
+    }
+    if (off == nullptr) {
+        // On every rank, so that all report the same free memory. 393 KB.
+        if (!check_cuda(cudaMalloc(&d_qtail_stage_, r2::kQtailStageElems * sizeof(__nv_bfloat16)), "d_qtail_stage", err_out) ||
+            !check_cuda(cudaMemset(d_qtail_stage_, 0, r2::kQtailStageElems * sizeof(__nv_bfloat16)), "d_qtail_stage", err_out)) return false;
+        tp3_qtail_ = want;
+    }
+    const char* env_disp = (env != nullptr && env[0] != '\0') ? env : "auto";
+    std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: rank 2 computes the last %d query heads of ranks 0 and 1 at %d..%d rows, "
+                 "%d at %d..%d rows (%s)\n", rank, r2::kQtailEnv, env_disp, want.narrow, r2::kQtailMinM, r2::kQtailNarrowM, want.wide,
+                 r2::kQtailNarrowM + 1, r2::kQtailMaxM, off == nullptr ? "on" : off);
+    return true;
+}
+
+// DS41_TP3_ROUTER_RANK2. Decided once, because every pass that uses it has one more exchange per layer. The
+// ranks compare the result (tp3_router_rank2_startup_tag), so one that decides differently stops the start.
+bool Ds41Tp4Runtime::init_tp3_router_rank2(std::string* err_out) {
+    tp3_router_rank2_rows_ = 0;
+    const char* v = std::getenv(r2::kRouterEnv);
+    const int rank = weights_->rank();
+    if (!r2::router_recognised(v)) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0, 1 or 2), off\n", rank, r2::kRouterEnv, v);
+        return true;
+    }
+    const int max_rows = r2::parse_router_rows(v);
+    if (max_rows == 0) return true;
+    const char* const shown = (v != nullptr && v[0] != '\0')
+        ? v
+        : (max_rows == r2::kRouterMaxRows ? "2" : "1");
+    if (!r2::applies(weights_->world_size())) {
+        if (v != nullptr && v[0] != '\0') {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: ignored, it is for three ranks\n", rank, r2::kRouterEnv, shown);
+        }
+        return true;
+    }
+    const char* missing = nullptr;
+    const auto need = [&](bool ok, const char* what) { if (!ok && missing == nullptr) missing = what; };
+    const auto aligned = [](const void* p) { return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    need(comm_.allgather_decode_bytes && comm_.allgather_decode_bytes_graph_capturable, "the GPU ring");
+    need(batch_invariant_exact_ > 0 && tc_decode_gemv_, "DS41_BATCH_INVARIANT_EXACT=1 and DS41_TC_DECODE_GEMV=1");
+    need(env_decode_fused() && ds41::decode_fused::binv_cosched_router_shared_enabled(),
+         "DS41_DECODE_FUSED=1 and DS41_BINV_COSCHED_ROUTER_SHARED=1");
+    need(wide_sh_enabled_ && s_aux_ != nullptr, "DS41_WIDE_SH=1");
+    need(aligned(d_x_norm_) && d_sh_p12_scratch_ != nullptr && d_sh_p12_ctr_ != nullptr && d_moe_work_ctr_ != nullptr,
+         "the decode scratch buffers");
+    for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
+        if (!weights_->has_layer(L)) continue;
+        const LayerWeights& lw = weights_->layer(L);
+        need(lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 && lw.ffn_gate_weight.rows == kNumRoutedExperts &&
+                 lw.ffn_gate_weight.cols == kHiddenSize && aligned(lw.ffn_gate_weight.data),
+             "a bf16 router gate in every layer");
+        need(!lw.shared_replicated && aligned(lw.shared_w1.weight) && aligned(lw.shared_w3.weight) &&
+                 ds41::decode_fused::compute_binv_cosched_grid(max_rows, lw.shared_w1.rows, kHiddenSize).valid,
+             "a sharded shared expert in every layer");
+    }
+    if (missing != nullptr) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: off, needs %s\n", rank, r2::kRouterEnv, shown, missing);
+        return true;
+    }
+    const auto alloc = [&](uint8_t** p, size_t n, const char* what) {
+        return check_cuda(cudaMalloc(reinterpret_cast<void**>(p), n), what, err_out) && check_cuda(cudaMemset(*p, 0, n), what, err_out);
+    };
+    if (!alloc(&d_router_r2_tx_, r2::router_tx_bytes(max_rows), "d_router_r2_tx") ||
+        !alloc(&d_router_r2_rx_, r2::router_rx_bytes(max_rows), "d_router_r2_rx")) {
+        return false;
+    }
+    tp3_router_rank2_rows_ = max_rows;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: on, rank %d routes for all ranks in decode passes up to %d rows (%s)\n",
+                 rank, r2::kRouterEnv, shown, r2::kRouterRank, max_rows,
+                 rank == r2::kRouterRank ? "this rank" : "this rank does not read the router gate there");
     return true;
 }
 
@@ -146,8 +285,12 @@ void Ds41Tp4Runtime::destroy_early_work() noexcept {
     auto d = [](auto*& p) { if (p) (void)cudaFree(p); p = nullptr; };
     auto h = [](auto*& p) { if (p) (void)cudaFreeHost(p); p = nullptr; };
     d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_seed_stage_);
+    d(d_router_r2_tx_); d(d_router_r2_rx_); d(d_qtail_stage_);
+    tp3_qtail_ = {};
     h(h_early_tx_); h(h_early_rx_); h(h_early_stop_);
     early_mask_ = 0u;
+    tp3_l14_balance_ = tp3_mhc_balance_ = false;
+    tp3_router_rank2_rows_ = 0;
 }
 
 // Starts a prefetch on the side stream once everything queued on the main stream so far is done.
@@ -164,26 +307,37 @@ void Ds41Tp4Runtime::stop_early_prefetch() noexcept {
     if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
 }
 
+bool Ds41Tp4Runtime::join_early_work(std::string* err_out) {
+    stop_early_prefetch();
+    return (s_early_ == nullptr || check_cuda(cudaStreamSynchronize(s_early_), "join early work", err_out)) &&
+           check_cuda(cudaStreamSynchronize(stream_), "join main stream", err_out);
+}
+
 bool Ds41Tp4Runtime::start_l1_gap_prefetch(std::string* err_out) {
     if (!(early_mask_ & ew::kL1GapL2)) return true;
     const auto& w = weights_->layer(ds41::kEngramLayers[0]).engram.wkv;
-    const int W = weights_->world_size(), n = kEngramKvOutDim / (W == 4 ? 4 : 1);
     if (!w.valid() || w.rows != kEngramKvOutDim) return true;
-    const ew::PfSpan s[3] = {ew::pf_span(w.weight, (W == 4) ? weights_->rank() * n : 0, n, w.cols, ew::kL1GapBytes), {}, {}};
+    // Without the BF16 all-gather a rank reads all of this projection.
+    const auto rows = (tp_policy_.sharded_engram && d_sharded_ag_tx_ != nullptr)
+        ? ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size()) : ds41::tp::Range{0, kEngramKvOutDim};
+    const ew::PfSpan s[3] = {ew::pf_span(w.weight, static_cast<int>(rows.begin()), static_cast<int>(rows.size()), w.cols,
+                                         ew::kL1GapBytes), {}, {}};
     return start_early_prefetch(s, err_out);
 }
 
 bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
-    if (!(early_mask_ & ew::kSeamL2) || weights_->world_size() != 4 || cfg_.start_layer != 0 || !weights_->has_layer(0))
+    if (!(early_mask_ & ew::kSeamL2) || !tp_policy_.sharded_qkv || cfg_.start_layer != 0 || !weights_->has_layer(0))
         return true;
     const LayerWeights& lw = weights_->layer(0);
-    const int R = weights_->rank(), rows_b = (kNumHeads / 4) * kHeadDim;
-    const int off_b = lw.attn_sharded_in_pack ? 0 : R * rows_b;
+    const int R = weights_->rank(), W = weights_->world_size();
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int rows_b = tp_shard.q_rows, off_b = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
+    auto shard_span = [](const Fp8WeightView& w, const ds41::tp::Range& r) {
+        return ew::pf_span(w.weight, static_cast<int>(r.begin()), static_cast<int>(r.size()), w.cols, SIZE_MAX);
+    };
     ew::PfSpan s[3];
-    if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank)
-        s[0] = ew::pf_span(lw.wq_a.weight, R * (kQLoraRank / 4), kQLoraRank / 4, lw.wq_a.cols, SIZE_MAX);
-    if (lw.wkv.valid() && lw.wkv.rows == kHeadDim)
-        s[1] = ew::pf_span(lw.wkv.weight, R * (kHeadDim / 4), kHeadDim / 4, lw.wkv.cols, SIZE_MAX);
+    if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank) s[0] = shard_span(lw.wq_a, ds41::tp::q_lora_range(R, W));
+    if (lw.wkv.valid() && lw.wkv.rows == kHeadDim) s[1] = shard_span(lw.wkv, ds41::tp::kv_latent_range(R, W));
     if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
         s[2] = ew::pf_span(lw.wq_b.weight, off_b, rows_b, lw.wq_b.cols, SIZE_MAX);
     return start_early_prefetch(s, err_out);
@@ -195,9 +349,9 @@ bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
             static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
             m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
     // Without the Direct-MR ring the host links first wait for the main stream (drain_legacy_qp_gpu_reads),
-    // which would hold layer 14 back instead of helping it.
-    return ew::engram_l14_on(early_mask_, M, split_graph, sharded,
-                             comm_.decode_direct_mr_enabled && static_cast<bool>(comm_.allgather_host_small));
+    // which would hold layer 14 back instead of helping it. Three ranks never had those older GPU links.
+    return ew::engram_l14_on(early_mask_, M, split_graph, sharded || tp3_l14_balance_,
+                             (comm_.decode_direct_mr_enabled || tp3_l14_balance_) && static_cast<bool>(comm_.allgather_host_small));
 }
 
 // Layer 14 Engram projection beside L1..L13. `d_engram_rows_l14_` was filled on `s_early_`. The result
@@ -208,28 +362,42 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
             static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
             m192_on(ds41::m192_fast::kEngramWkv, M, force_prefill_class_active_));
-    if (!sharded) {
+    if (!sharded && !tp3_l14_balance_) {
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, d_engram_kv_l14_, true,
                           M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_);
     } else {
-        constexpr int n_local = kEngramKvOutDim / 4;
+        const int W = weights_->world_size();
+        auto rows = ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), W);
+        if (tp3_l14_balance_) {
+            const auto own = r2::l14_rows(weights_->rank());
+            rows = {static_cast<int>(own.begin()), static_cast<int>(own.size()), r2::kL14SlotRows};
+        }
         launch_linear_fp8(d_engram_rows_l14_, d_early_act_fp8_, d_early_act_sc_, wkv, h_early_tx_, true,
-                          M, n_local, kEngramFlatDim, weights_->rank() * n_local, 0, s_early_);
+                          M, rows.rows, kEngramFlatDim, rows.first, 0, s_early_);
         if (!check_cuda(cudaEventRecord(ev_early_out_, s_early_), "early L14 out", err_out) ||
             !check_cuda(cudaEventSynchronize(ev_early_out_), "early L14 sync", err_out)) return false;
         // Main thread, host links: same place in every rank's host-collective order (right after the
         // layer 14 row gather). The GPU ring sequence loses exactly one all-gather on every rank.
         const uint32_t seq = comm_seq_++;
         if (!comm_.allgather_host_small(h_early_tx_, h_early_rx_,
-                static_cast<size_t>(M) * n_local * sizeof(__nv_bfloat16), seq)) {
+                static_cast<size_t>(M) * rows.slot * sizeof(__nv_bfloat16), seq)) {
             if (err_out) *err_out = "TP4 host all-gather of the layer 14 Engram projection failed";
             return false;
         }
-        if (M == 1) {
+        if (tp3_l14_balance_) {
+            for (int r = 0; r < W; ++r) {
+                const auto from = r2::l14_rows(r);
+                const size_t width = static_cast<size_t>(from.size()) * sizeof(__nv_bfloat16);
+                if (!check_cuda(cudaMemcpy2DAsync(d_engram_kv_l14_ + from.begin(), kEngramKvOutDim * sizeof(__nv_bfloat16),
+                                                  h_early_rx_ + static_cast<size_t>(r) * M * rows.slot, width, width, M,
+                                                  cudaMemcpyHostToDevice, s_early_), "early L14 H2D", err_out)) return false;
+            }
+        } else if (M == 1 && W == kWorldSize) {
             if (!check_cuda(cudaMemcpyAsync(d_engram_kv_l14_, h_early_rx_, kEngramKvOutDim * sizeof(__nv_bfloat16),
                                             cudaMemcpyHostToDevice, s_early_), "early L14 H2D", err_out)) return false;
-        } else {
-            ds41::sharded::launch_unpack_rowshard_bf16(h_early_rx_, d_engram_kv_l14_, M, n_local, s_early_);
+        } else if (!check_cuda(ds41::sharded::launch_unpack_shards_bf16(
+                       h_early_rx_, d_engram_kv_l14_, M, kEngramKvOutDim, W, s_early_), "early L14 unpack", err_out)) {
+            return false;
         }
     }
     ++early_stats_.l14;

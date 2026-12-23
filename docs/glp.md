@@ -100,10 +100,10 @@ With alpha > 0, some optimizations are switched off around steered layers:
 
 ## Server & Cluster Usage
 
-GLP is fixed at startup on all four ranks. The vector file must exist at the same path on every node. Preview with `--dry-run`, then start with alpha `0` as an identity control:
+GLP is fixed at startup on all ranks. The vector file must exist at the same path on every node. Preview with `--dry-run`, then start with alpha `0` as an identity control:
 
 ```bash
-scripts/cluster_4x_start.sh --config cluster.conf \
+scripts/cluster_start.sh --config cluster.conf \
   --glp /path/to/vector.gguf --glp-alpha 0 --dry-run
 ```
 

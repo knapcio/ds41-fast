@@ -25,9 +25,9 @@
 
 #include "ds41_config.h"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -125,7 +125,7 @@ inline constexpr int32_t frontier_start(int32_t oldest, int32_t available_from) 
     return std::max({0, available_from, oldest + 1 - kTrapRows});
 }
 
-// Rows of [lo, hi) that `rank` stores: contiguous quarters, the last ones may be shorter.
+// Rows of [lo, hi) that `rank` stores: `world` contiguous parts, the last ones may be shorter.
 struct RowRange {
     int32_t lo = 0;
     int32_t hi = 0;
@@ -140,8 +140,9 @@ inline constexpr RowRange rank_rows(int32_t lo, int32_t hi, int32_t rank, int32_
 
 // Which rank holds which rows of a prefill chunk when it enters layer 20. Every rank derives this from the
 // chunk alone, so a capture needs no exchange: each rank keeps the rows it has, and a resume gathers them.
-//   sharded: two halves (ping-pong, b_rows > 0) or one block, each split into contiguous quarters;
-//   not sharded (chunks below the SP limit): all ranks have all rows, and each keeps a quarter.
+//   sharded: two halves (ping-pong, b_rows > 0) or one block, each split as in the prefill (tp::sp_rows,
+//            whose stride is even with three ranks);
+//   not sharded (chunks below the SP limit): all ranks have all rows, and each keeps an equal part.
 struct ChunkShape {
     int32_t start = 0;
     int32_t a_rows = 0;
@@ -155,18 +156,18 @@ struct ChunkShape {
 };
 // Rows of half 0 or 1 that `rank` keeps, cut to [lo, hi).
 inline constexpr RowRange shard_rows(const ChunkShape& s, int32_t half, int32_t rank, int32_t lo, int32_t hi,
-                                     int32_t world = ds41::kWorldSize) noexcept {
+                                     int32_t world) noexcept {
     const int32_t h0 = half == 0 ? s.start : s.start + s.a_rows;
     const int32_t h1 = half == 0 ? s.start + s.a_rows : s.end();
     if (!s.sharded) return half == 0 ? rank_rows(std::max(lo, s.start), std::min(hi, s.end()), rank, world) : RowRange{};
-    const RowRange q = rank_rows(h0, h1, rank, world);
-    const RowRange c{std::max(q.lo, lo), std::min(q.hi, hi)};
+    const ds41::tp::Range q = ds41::tp::sp_rows(h1 - h0, rank, world);
+    const RowRange c{std::max(h0 + static_cast<int32_t>(q.first), lo), std::min(h0 + static_cast<int32_t>(q.last), hi)};
     return c.rows() > 0 ? c : RowRange{};
 }
 // The rank that has all of window(c) while its half runs: the one whose shard holds row c - 1. It got the
 // rows before its shard with the KV exchange. -1 if no rank has: the window crosses the chunk start or the
 // start of half B (both are usually multiples of 128, so this is rare).
-inline constexpr int32_t window_owner(const ChunkShape& s, int32_t c, int32_t world = ds41::kWorldSize) noexcept {
+inline constexpr int32_t window_owner(const ChunkShape& s, int32_t c, int32_t world) noexcept {
     if (c - ds41::kSwaWindow < s.start || c > s.end()) return -1;
     if (!s.sharded) return 0;
     const int32_t b0 = s.start + s.a_rows;
@@ -337,6 +338,7 @@ private:
 struct Piece {
     uint64_t off = 0;
     PieceRange range{};
+    int32_t world = 0;         // ranks that share it
     int32_t max_rows = 0;      // largest rank share of the frontier rows
     int32_t window_slots = 0;  // largest number of windows on one rank
     std::vector<int32_t> boundaries;
@@ -345,7 +347,7 @@ struct Piece {
     // Rows of [lo, hi) and half `half` that `rank` stored. The split between the ranks is that of the
     // whole piece, also when a slot uses only a part of it.
     RowRange held(int32_t half, int32_t rank, int32_t lo, int32_t hi) const noexcept {
-        const RowRange q = shard_rows(range.shape, half, rank, range.lo, range.hi);
+        const RowRange q = shard_rows(range.shape, half, rank, range.lo, range.hi, world);
         const RowRange c{std::max(q.lo, lo), std::min(q.hi, hi)};
         return c.rows() > 0 ? c : RowRange{};
     }
@@ -387,11 +389,12 @@ public:
         int32_t hi = 0;
     };
 
-    void init(int32_t slots, uint64_t bytes, int32_t step) {
+    void init(int32_t slots, uint64_t bytes, int32_t step, int32_t world) {
         slots_.assign(static_cast<size_t>(std::max(0, slots)), Entry{});
         arena_ = std::make_shared<Arena>();
         arena_->init(bytes);
         step_ = step;
+        world_ = world;
     }
     bool ready() const noexcept { return arena_ && arena_->capacity() > 0; }
     uint64_t used() const noexcept { return arena_ ? arena_->used() : 0; }
@@ -412,17 +415,18 @@ public:
         const auto all = prompt_boundaries(prompt_len, step_);
         if (all.empty()) return nullptr;
         Piece p;
+        p.world = world_;
         p.range = {shape, frontier_start(all.back(), std::max(shape.start, valid_from)), std::min(shape.end(), prompt_len)};
         if (p.range.lo >= p.range.hi) return nullptr;
-        std::array<int32_t, ds41::kWorldSize> n{};
+        std::vector<int32_t> n(static_cast<size_t>(world_), 0);
         for (const int32_t c : capture_boundaries(shape.start, shape.a_rows + shape.b_rows, prompt_len, step_)) {
-            const int32_t o = window_owner(shape, c);
+            const int32_t o = window_owner(shape, c, world_);
             if (o < 0 || c - kGranule < valid_from) continue;
             p.boundaries.push_back(c);
             p.owners.push_back(o);
             p.window_slots = std::max(p.window_slots, ++n[static_cast<size_t>(o)]);
         }
-        for (int32_t r = 0; r < ds41::kWorldSize; ++r) p.max_rows = std::max(p.max_rows, p.rows_on(r));
+        for (int32_t r = 0; r < world_; ++r) p.max_rows = std::max(p.max_rows, p.rows_on(r));
         // Evict only if that makes room: the slot's own pieces stay, and a chunk that ran unsplit can need
         // more than the whole buffer.
         std::vector<uint64_t> own;
@@ -561,6 +565,7 @@ private:
     std::vector<Entry> slots_;
     std::shared_ptr<Arena> arena_;  // a piece may outlive the store in a running resume
     int32_t step_ = kDefaultStep;
+    int32_t world_ = 0;
     uint64_t tick_ = 0;
     uint64_t evictions_ = 0;
 };

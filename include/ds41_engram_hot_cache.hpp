@@ -2195,6 +2195,15 @@ inline bool validate_balanced_shard_header_v2(
     return true;
 }
 
+// True if every head is owned by rank `h % world_size`. A rank sees only its own header, so this is
+// what tells it that all ranks use the same map and the gather gets each row exactly once.
+inline bool balanced_owner_map_is_mod(const BalancedShardHeaderV2& hdr) noexcept {
+    for (uint32_t h = 0u; h < static_cast<uint32_t>(kRowsPerTokenPerLayer); ++h) {
+        if (hdr.head_owner[h] != balanced_head_owner_mod(h, hdr.world_size)) return false;
+    }
+    return true;
+}
+
 inline bool balanced_shard_v2_map_row(
     const BalancedShardHeaderV2& hdr,
     uint32_t head_flat,

@@ -27,6 +27,7 @@
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 #include "ds41_prefill_attn_opt.cuh"
+#include "ds41_tp_layout.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1014,6 +1015,22 @@ __device__ __forceinline__ uint16_t p15k_f2_to_e4m3x2(float a, float b) {
 
 inline constexpr size_t kP15kFlashOptSmemBytes = 50176u; // 49 KiB -> TRUE 2 CTAs/SM (0 static SMEM!)
 
+// HEADS_PER_CTA = 8: the tail tile of 24 local heads (tp::head16_window). It loads and stores eight heads only.
+// mma.m16n8k16 has 16 rows either way, so the instructions stay the same: rows 8..15 of Q hold leftover shared
+// memory, which reaches rows 8..15 of the products only, and those are not stored.
+// ROPE_Q: Q_local comes without its RoPE and gets it here (needs freqs32).
+// Unhinted 16B cp.async (avoids ptxas sm_121a desc[UR<odd>] bug on HEADS_PER_CTA==8 Q/SWA loads).
+__device__ __forceinline__ void p15k_cp_async_16b_nohint(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
+template <int HEADS_PER_CTA = 16, bool ROPE_Q = false>
 __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     const __nv_bfloat16* __restrict__ Q_local,
     const __nv_bfloat16* __restrict__ kv_win_cur,
@@ -1037,8 +1054,9 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     int inline_win_p0 = -1,
     const int32_t* comp_topk_phys = nullptr
 ) {
+    static_assert(HEADS_PER_CTA == 16 || HEADS_PER_CTA == 8, "a full tile or the tail tile");
     const int m = static_cast<int>(blockIdx.y);
-    const int h_tile = static_cast<int>(blockIdx.x) * 16;
+    const int h_tile = static_cast<int>(blockIdx.x) * HEADS_PER_CTA;
     if (m >= M || h_tile >= H_local) return;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -1065,19 +1083,27 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     const uint4* q_src = reinterpret_cast<const uint4*>(
         Q_local + (static_cast<size_t>(m) * H_local + h_tile) * ds41::kHeadDim);
     #pragma unroll
-    for (int u = tid; u < 1024; u += 128) {
+    for (int u = tid; u < HEADS_PER_CTA * 64; u += 128) {
         const int r = u >> 6;
         const int c = u & 63;
         const int half = c >> 5;
         const int ch = c & 31;
-        pa_cp_async_16b_pol(&smQ_u4[half * 512 + r * 32 + (ch ^ (r & 7))], q_src + u, ef);
+        if constexpr (HEADS_PER_CTA == 8) {
+            p15k_cp_async_16b_nohint(&smQ_u4[half * 512 + r * 32 + (ch ^ (r & 7))], q_src + u);
+        } else {
+            pa_cp_async_16b_pol(&smQ_u4[half * 512 + r * 32 + (ch ^ (r & 7))], q_src + u, ef);
+        }
     }
     pa_cp_async_commit();
 
     constexpr float kLog2E = 1.44269504088896340736f;
     const float scale_log2e = softmax_scale * kLog2E;
     float row_m0 = pa_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g) * kLog2E;
-    float row_m1 = pa_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    // With 8 heads per block, rows 8..15 hold no head: the sinks behind the tile may lie outside the table.
+    float row_m1 = -CUDART_INF_F;
+    if constexpr (HEADS_PER_CTA == 16) {
+        row_m1 = pa_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    }
     float row_l0 = (wid == 0) ? 1.0f : 0.0f;
     float row_l1 = (wid == 0) ? 1.0f : 0.0f;
     float o0[16] = {}, o1[16] = {}, o2[16] = {}, o3[16] = {};
@@ -1107,8 +1133,22 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
         if (ki < tk) lane_cidx_next = pa_ld_i32_pol(idx_row + ki, ef);
     }
 
+    float2 rope_q[4];
+    if constexpr (ROPE_Q) {                          // while Q is in flight: each lane computes one of the 32 pairs
+        const float2 mine = ds41::prim::inv_rope_sincos(pos, freqs32, lane);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) rope_q[j] = ds41::prim::inv_rope_shfl(mine, (lane & 7) * 4 + j);
+    }
+
     pa_cp_async_wait0();
     __syncthreads();
+    if constexpr (ROPE_Q) {                          // d = 448..511, one uint4 per thread; read after the next barrier
+        if (tid < HEADS_PER_CTA * 8) {
+            const int r = tid >> 3;
+            uint4* p = &smQ_hi[r * 32 + ((24 + (tid & 7)) ^ (r & 7))];
+            *p = ds41::prim::rope_u4(*p, rope_q);
+        }
+    }
 
     // Load lower half of Q (D=0..255) permanently into 64 registers/thread, freeing smQ_lo!
     uint32_t qreg[16][4];
@@ -1313,8 +1353,12 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
             const int kr = u >> 6, c = u & 63;
             const __nv_bfloat16* kp = sm_win_ptrs[kr];
             uint4* dst = &smKV_u4[kr * 64 + (c ^ (kr & 7))];
-            if (kp != nullptr) pa_cp_async_16b_pol(dst, reinterpret_cast<const uint4*>(kp) + c, el);
-            else               *dst = make_uint4(0u, 0u, 0u, 0u);
+            if (kp != nullptr) {
+                if constexpr (HEADS_PER_CTA == 8) p15k_cp_async_16b_nohint(dst, reinterpret_cast<const uint4*>(kp) + c);
+                else                              pa_cp_async_16b_pol(dst, reinterpret_cast<const uint4*>(kp) + c, el);
+            } else {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         pa_cp_async_commit();
         pa_cp_async_wait0();
@@ -1398,7 +1442,7 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
             for (int k = 0; k < 4; ++k) {
                 const int c0 = (bh * 4 + k) * 8 + t * 2;
                 *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
-                *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
+                if constexpr (HEADS_PER_CTA == 16) *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
             }
         }
         if (O_fp8_out != nullptr && O_sc_out != nullptr) {
@@ -1429,10 +1473,10 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
         uint4* dst_fp8_u4 = reinterpret_cast<uint4*>(O_fp8_out + h_base * ds41::kHeadDim);
         const uint4* src_fp8_u4 = reinterpret_cast<const uint4*>(smOut_fp8);
         #pragma unroll
-        for (int u = tid; u < 512; u += 128) {
+        for (int u = tid; u < HEADS_PER_CTA * (ds41::kHeadDim / 16); u += 128) {
             pa_st_u4_pol(dst_fp8_u4 + u, src_fp8_u4[u], ef);
         }
-        if (tid < 16) {
+        if (tid < HEADS_PER_CTA) {
             pa_st_u4_pol(reinterpret_cast<uint4*>(O_sc_out + h_base * 16) + tid,
                          reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }
@@ -1440,10 +1484,24 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
 }
 
 inline cudaError_t init_p15k_kernel_attributes() {
-    return cudaFuncSetAttribute(
-        rt_p15k_csa2_flash_attn_opt_kernel,
+    const cudaError_t err = cudaFuncSetAttribute(
+        rt_p15k_csa2_flash_attn_opt_kernel<16>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kP15kFlashOptSmemBytes));
+    if (err != cudaSuccess) return err;
+    return cudaFuncSetAttribute(
+        rt_p15k_csa2_flash_attn_opt_kernel<8>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kP15kFlashOptSmemBytes));
+}
+
+// The ROPE_Q kernels are loaded only when DS41_PREFILL_DENSE_PERSIST uses them.
+inline cudaError_t init_p15k_rope_q_kernel_attributes() {
+    const int bytes = static_cast<int>(kP15kFlashOptSmemBytes);
+    const cudaError_t err = cudaFuncSetAttribute(
+        rt_p15k_csa2_flash_attn_opt_kernel<16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    return err != cudaSuccess ? err : cudaFuncSetAttribute(
+        rt_p15k_csa2_flash_attn_opt_kernel<8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
 }
 
 inline cudaError_t launch_p15k_csa2_flash_attn_opt(
@@ -1468,22 +1526,37 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
     int layer_id, int num_layers, int src_idx, int ratio, int max_pages_per_slot,
     cudaStream_t stream,
     int inline_win_p0 = -1,
-    const int32_t* comp_topk_phys = nullptr
+    const int32_t* comp_topk_phys = nullptr,
+    bool rope_q = false                              // Q_local has no forward RoPE yet: apply it here
 ) {
+    if (rope_q && freqs32 == nullptr) return cudaErrorInvalidValue;
     static bool s_attr_set = false;
     if (!s_attr_set) {
         cudaError_t err = init_p15k_kernel_attributes();
         if (err != cudaSuccess) return err;
         s_attr_set = true;
     }
-    const dim3 grid((H_local + 15) / 16, M);
-    rt_p15k_csa2_flash_attn_opt_kernel<<<grid, 128, kP15kFlashOptSmemBytes, stream>>>(
-        Q_local, kv_win_cur, win_ring, batch_win_prev,
-        comp_kv_fp4_pool, page_tables, comp_topk, comp_topk_n,
-        slot_ids, positions, attn_sink, sink_dtype, freqs32,
-        O_local, O_fp8_out, O_sc_out, softmax_scale,
-        M, H_local, head_base_global, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
-        inline_win_p0, comp_topk_phys);
+    if (rope_q) {
+        static const cudaError_t s_rope_attr = init_p15k_rope_q_kernel_attributes();
+        if (s_rope_attr != cudaSuccess) return s_rope_attr;
+    }
+    const int windows = ds41::tp::num_head16_windows(H_local); // 1, or 2 for 24 local heads: 16 + 8
+    if (windows == 0) return cudaErrorInvalidValue;
+    for (int i = 0; i < windows; ++i) {
+        const ds41::tp::HeadWindow w = ds41::tp::head16_window(H_local, i);
+        const size_t d0 = static_cast<size_t>(w.first) * ds41::kHeadDim;
+        auto kernel = w.heads == 16 ? rt_p15k_csa2_flash_attn_opt_kernel<16> : rt_p15k_csa2_flash_attn_opt_kernel<8>;
+        if (rope_q) kernel = w.heads == 16 ? rt_p15k_csa2_flash_attn_opt_kernel<16, true> : rt_p15k_csa2_flash_attn_opt_kernel<8, true>;
+        kernel<<<dim3(w.tiles, M), 128, kP15kFlashOptSmemBytes, stream>>>(
+            Q_local + d0, kv_win_cur, win_ring, batch_win_prev,
+            comp_kv_fp4_pool, page_tables, comp_topk, comp_topk_n,
+            slot_ids, positions, attn_sink, sink_dtype, freqs32,
+            O_local ? O_local + d0 : nullptr,
+            O_fp8_out ? O_fp8_out + d0 : nullptr,
+            O_sc_out ? O_sc_out + d0 / 32 : nullptr, softmax_scale,
+            M, H_local, head_base_global + w.first, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
+            inline_win_p0, comp_topk_phys);
+    }
     return cudaPeekAtLastError();
 }
 
@@ -1716,10 +1789,11 @@ inline cudaError_t launch_p15k_sp_unpack_qkv_ag_mxfp8(
 }
 
 // Pass 16H: Cyclic-4 MXFP8 QKV AllGather Unpack (1,856 B/row vs 2,352 B/row -> -21.1% wire + 0-ULP exact!)
-// Unpacks ALL 4 ranks from `[4, M_sp_stride, 1856]` into contiguous `kv_full[0..M_win)` and
+// Unpacks all W ranks from `[W, M_sp_stride, 1856]` into contiguous `kv_full[0..M_win)` and
 // trimmed `qr_fp8_q[0..M_q)` / `qr_sc_q[0..M_q)` where `delta_q = M_win - M_q`.
+template <int W = 4>
 __global__ void rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel(
-    const uint8_t* __restrict__ packed_all, // [4, M_sp_stride, 1856]
+    const uint8_t* __restrict__ packed_all, // [W, M_sp_stride, 1856]
     uint8_t* __restrict__ qr_fp8_q,         // [M_q, 1280]
     uint8_t* __restrict__ qr_sc_q,          // [M_q, 40]
     __nv_bfloat16* __restrict__ kv_full,    // [M_win, 512]
@@ -1727,8 +1801,9 @@ __global__ void rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel(
 ) {
     const int gi = static_cast<int>(blockIdx.x);
     if (gi >= M_win) return;
-    const int r    = (trim_off + gi) & 3;
-    const int slot = gi >> 2;
+    // Of any W rows in sequence each rank owns one, so row gi is row gi / W of its owner.
+    const int r    = ds41::tp::CyclicRows<W>::owner(trim_off + gi);
+    const int slot = ds41::tp::CyclicRows<W>::slot(gi);
     const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(M_sp_stride) + static_cast<size_t>(slot);
     const uint8_t* row_b = packed_all + src_row * kSpQkvAgMxfp8RowBytes;
     const uint4* row_u4  = reinterpret_cast<const uint4*>(row_b);
@@ -1775,11 +1850,16 @@ __global__ void rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel(
 inline cudaError_t launch_p15k_c4_unpack_qkv_ag_mxfp8(
     const uint8_t* packed_all,
     uint8_t* qr_fp8_q, uint8_t* qr_sc_q, __nv_bfloat16* kv_full,
-    int trim_off, int M_win, int delta_q, int M_sp_stride, cudaStream_t stream
+    int trim_off, int M_win, int delta_q, int M_sp_stride, cudaStream_t stream, int world = 4
 ) {
     if (M_win <= 0) return cudaSuccess;
-    rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<<<M_win, 128, 0, stream>>>(
-        packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
+    if (world == 3) {
+        rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<3><<<M_win, 128, 0, stream>>>(
+            packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
+    } else {
+        rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<4><<<M_win, 128, 0, stream>>>(
+            packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
+    }
     return cudaPeekAtLastError();
 }
 

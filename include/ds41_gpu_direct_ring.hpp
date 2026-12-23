@@ -2,6 +2,7 @@
 
 #include "ds41_early_work.hpp"
 #include "ds41_rdma.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <algorithm>
 #include <vector>
 
@@ -291,7 +293,18 @@ enum class GpuDirectRingOp : uint32_t {
     //     `peer_rx_flag[rank - 1][rail] = seq` (with dual-rail RSBAL when >= rsbal_min_bytes).
     //   - Workers wait ONLY on `peer_rx_flag[rank - 1][rail]` and unpack/consume bit-exact bytes!
     BCAST_ROOT0_BYTES_1HOP         = 13u,
+    // Three ranks only (DS41_TP3_QTAIL_HEADS): rank 2 computes the last query heads of ranks 0 and 1 and
+    // sends each its own. `elem_count` = BF16 values per peer. `tx_buf` of rank 2 holds one part per peer
+    // in ring_peer_index order: first the heads of rank 0, then those of rank 1. Ranks 0 and 1 submit the
+    // op too, without a payload, and wait for rank 2 only. Rank 2 has nothing to wait for, so its producer
+    // releases the slot of the op before (ds41_ring_release_prev_slot).
+    QTAIL_ROOT2_BF16               = 14u,
 };
+
+// The only sender of a one-to-all op, -1 if every rank sends.
+DS41_RING_HD inline constexpr int ring_op_root(GpuDirectRingOp op) noexcept {
+    return op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP ? 0 : (op == GpuDirectRingOp::QTAIL_ROOT2_BF16 ? 2 : -1);
+}
 
 inline constexpr uint32_t kRingVarSliceMagic = 0x56415231u; // "VAR1"
 
@@ -361,6 +374,13 @@ inline constexpr uint32_t kRingLocalPdlConsumer = 1u << 31;
 //
 // Capture-time policy only. Operation, flags and sequence still come from
 // the normal TP4 selector. No changes to the mapped descriptor.
+
+// Which AllReduce of a step asks for an op. Attention and MoE are the two of a decode layer of the target model.
+// Everything else, the draft model included, is Other. The producer that writes the send slot, the kernel that
+// waits for the result and the fallback AllReduce must pass the same site: the site can change the op, and two
+// ranks with different ops wait for different transfers.
+enum class RingArSite : uint32_t { Other = 0u, Attention = 1u, Moe = 2u };
+
 inline bool ring_p41a_enabled(const char* value) noexcept {
     return value && std::strcmp(value, "1") == 0;
 }
@@ -378,13 +398,13 @@ DS41_RING_HD inline constexpr bool ring_p41a_ar(GpuDirectRingOp op) noexcept {
 // publication on a miss, so the caller can still use the standard hook.
 template<class Hooks>
 inline GpuDirectRingOp ring_p41a_stage_op(const Hooks& hooks, bool binv, int rows, int hidden,
-                                          uint32_t& flags) {
+                                          RingArSite site, uint32_t& flags) {
     uint32_t op = 0;
     const size_t n = static_cast<size_t>(rows) * kRingWormholeHiddenSize;
     if (!binv || hidden != int(kRingWormholeHiddenSize) || !ring_p41a_shape(n) ||
         !hooks.decode_direct_mr_enabled || !hooks.direct_mr_ring_ctrl_dev ||
         !hooks.direct_mr_ring_dev_state || !hooks.direct_mr_finish_fused_mhc_epilogue ||
-        !hooks.direct_mr_select_op || !hooks.direct_mr_select_op(n, true, op, flags) ||
+        !hooks.direct_mr_select_op || !hooks.direct_mr_select_op(n, true, site, op, flags) ||
         !ring_p41a_ar(static_cast<GpuDirectRingOp>(op))) return GpuDirectRingOp::NONE;
     return static_cast<GpuDirectRingOp>(op);
 }
@@ -408,7 +428,7 @@ inline constexpr uint32_t kRingStatusTimeout         = 5u;
 //   marking ClusterMesh connected so all ranks execute the EXACT same
 //   collective schedule even if one rank fails proxy init or differs in env!
 // ============================================================================
-inline constexpr uint32_t kClusterCapsMagic = 0x43415036u; // "CAP6"
+inline constexpr uint32_t kClusterCapsMagic = 0x43415037u; // "CAP7"
 
 enum ClusterCapFlags : uint32_t {
     kClusterCapNone          = 0u,
@@ -454,7 +474,8 @@ struct ClusterCollectiveCaps {
     uint32_t magic                  = kClusterCapsMagic;
     uint32_t flags                  = kClusterCapNone;
     uint64_t ring_max_elems         = 0u;
-    uint64_t decode_rsag_min_bytes  = 0u;
+    uint32_t decode_rsag_min_bytes  = 0u;
+    uint32_t decode_rsag_min_bytes_attn = 0u;
     uint64_t rabenseifner_min_elems = 0u;
 
     bool operator==(const ClusterCollectiveCaps& o) const noexcept {
@@ -462,11 +483,14 @@ struct ClusterCollectiveCaps {
                flags == o.flags &&
                ring_max_elems == o.ring_max_elems &&
                decode_rsag_min_bytes == o.decode_rsag_min_bytes &&
+               decode_rsag_min_bytes_attn == o.decode_rsag_min_bytes_attn &&
                rabenseifner_min_elems == o.rabenseifner_min_elems;
     }
     bool operator!=(const ClusterCollectiveCaps& o) const noexcept { return !(*this == o); }
 };
 
+// The size never changes: the exchange has no deadline, so a rank of an older build must be able to read the
+// whole record and refuse its magic.
 static_assert(sizeof(ClusterCollectiveCaps) == 32, "ClusterCollectiveCaps must be 32 bytes");
 static_assert(std::is_trivially_copyable<ClusterCollectiveCaps>::value,
               "ClusterCollectiveCaps must be trivially copyable");
@@ -478,7 +502,7 @@ static_assert(std::is_trivially_copyable<ClusterCollectiveCaps>::value,
 //   - `sp_w2_overlap` is cleared whenever `sp_prefill` is clear.
 //   - `ring_max_elems` agrees by min across ranks (0 + clears `ring_direct` if any rank disabled it
 //     or reported 0).
-//   - `decode_rsag_min_bytes` and `rabenseifner_min_elems` agree by max across ranks.
+//   - `decode_rsag_min_bytes`, `decode_rsag_min_bytes_attn` and `rabenseifner_min_elems` agree by max across ranks.
 inline bool agree_cluster_collective_caps(
     const ClusterCollectiveCaps* per_rank,
     int world_size,
@@ -498,6 +522,7 @@ inline bool agree_cluster_collective_caps(
     out.flags                  = per_rank[0].flags;
     out.ring_max_elems         = per_rank[0].ring_max_elems;
     out.decode_rsag_min_bytes  = per_rank[0].decode_rsag_min_bytes;
+    out.decode_rsag_min_bytes_attn = per_rank[0].decode_rsag_min_bytes_attn;
     out.rabenseifner_min_elems = per_rank[0].rabenseifner_min_elems;
 
     bool mismatch = false;
@@ -508,6 +533,9 @@ inline bool agree_cluster_collective_caps(
         if (cur.ring_max_elems < out.ring_max_elems) out.ring_max_elems = cur.ring_max_elems;
         if (cur.decode_rsag_min_bytes > out.decode_rsag_min_bytes) {
             out.decode_rsag_min_bytes = cur.decode_rsag_min_bytes;
+        }
+        if (cur.decode_rsag_min_bytes_attn > out.decode_rsag_min_bytes_attn) {
+            out.decode_rsag_min_bytes_attn = cur.decode_rsag_min_bytes_attn;
         }
         if (cur.rabenseifner_min_elems > out.rabenseifner_min_elems) {
             out.rabenseifner_min_elems = cur.rabenseifner_min_elems;
@@ -552,6 +580,93 @@ enum class RingDispatchMode : uint32_t {
     RING_RS_F32_AG_BF16 = 2u, // GPU-polled 2-round 1.125*S FP32-RS + BF16-AG (M = 9..96, exact 0-ULP)
 };
 
+// The ring runs four ranks behind a switch or three ranks on direct cables.
+DS41_RING_HD inline constexpr bool ring_world_supported(int world) noexcept {
+    return ds41::tp::ring_world(world);
+}
+
+// Revision of the three-rank wire rules (peer order, 64-element thirds, receive credit). It enters the
+// startup digest at world_size 3 only, so the four-rank digest does not change.
+inline constexpr uint64_t kRing3WireRev = 1ULL;
+
+// Smallest RS_F32_AG_BF16_2ROUND payload in elements. Below it one rank's part would be empty:
+// quarters round down to 4 elements, thirds to 64.
+DS41_RING_HD inline constexpr size_t ring_rsag_floor(int world) noexcept {
+    return world == 3 ? 192u : 16u;
+}
+
+// Smallest AllReduce in bytes that takes the two rounds of RS_F32_AG_BF16_2ROUND, per site.
+struct DecodeRsagMinBytes {
+    uint32_t shared = 65536u;
+    uint32_t attn   = 65536u;
+
+    constexpr uint32_t at(RingArSite site) const noexcept { return site == RingArSite::Attention ? attn : shared; }
+    constexpr size_t min_elems(RingArSite site) const noexcept {
+        return (static_cast<size_t>(at(site)) + sizeof(float) - 1u) / sizeof(float);
+    }
+};
+
+// shared: DS41_DECODE_RSAG_MIN_BYTES, or its old name DS41_AR_DECODE_RSAG_MIN_BYTES if that is unset or empty.
+// Four ranks start at 64 KiB, which puts 6 rows (122880 B) on two rounds. Three ranks have direct cables and a third
+// is larger than a quarter, so the second round pays off later: 524288 B keeps 25 rows on one hop.
+// attn: DS41_DECODE_RSAG_MIN_BYTES_ATTN. Three ranks start at 327680 B (16 rows): the prefetch in the attention wait is
+// small, so the shorter wire time is a gain there, while the MoE wait needs the time for its prefetch. Without
+// the variable four ranks use the shared value, also when it is overridden.
+// Values below 64 are ignored, values above 4 GiB - 1 count as 4 GiB - 1.
+inline DecodeRsagMinBytes decode_rsag_min_bytes(int world, const char* shared_env, const char* shared_env_old,
+                                                const char* attn_env) noexcept {
+    const auto parse = [](const char* text, uint32_t fallback) noexcept {
+        const long long v = (text && text[0] != '\0') ? std::atoll(text) : 0LL;
+        if (v < 64LL) return fallback;
+        return v > static_cast<long long>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(v);
+    };
+    DecodeRsagMinBytes t;
+    t.shared = parse((shared_env && shared_env[0] != '\0') ? shared_env : shared_env_old, world == 3 ? 524288u : 65536u);
+    t.attn   = parse(attn_env, world == 3 ? 327680u : t.shared);
+    return t;
+}
+
+// DS41_RING_WAIT_L2PF_AFTER_R1=1: with three ranks, the wait of a two-round MoE AllReduce starts its L2 prefetch after
+// the first round. Off by default. Only a hint for the cache, so the ranks do not have to agree.
+inline bool ring_wait_l2pf_after_r1(int world, const char* env) noexcept {
+    return world == 3 && ds41::parse_bool_with_default(env, false);
+}
+
+// DS41_TP3_AG_CHUNK_KB: largest piece of a prefill all-gather with three ranks, in bytes. Unset, empty or not a
+// number: 4096 KiB. 0: off, one ring slot per piece as before. Otherwise 256 to 12288 KiB. Four ranks: always 0.
+// It sets the number of ring rounds, so the ranks agree on it at startup.
+inline constexpr size_t kTp3AgChunkDefaultBytes = 4096u * 1024u;
+inline size_t tp3_ag_chunk_bytes(int world, const char* env) noexcept {
+    if (world != 3) return 0u;
+    if (!env || env[0] == '\0') return kTp3AgChunkDefaultBytes;
+    size_t kb = 0u;
+    for (const char* p = env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kTp3AgChunkDefaultBytes;
+        kb = std::min<size_t>(kb * 10u + static_cast<size_t>(*p - '0'), 12288u);
+    }
+    return kb == 0u ? 0u : std::max<size_t>(kb, 256u) * 1024u;
+}
+
+// Bytes per round of an all-gather of `part_bytes` per rank. `slot_bytes`: what a ring slot takes. `ag_chunk`:
+// tp3_ag_chunk_bytes(). With 0, and for a part that fits one piece, the slot decides. Otherwise the pieces are
+// as equal as 4 KiB steps allow: a cut at 4 MiB would leave 16K prefill the same short last round of 266 KB as a
+// cut at 12 MiB.
+inline constexpr size_t ring_ag_round_bytes(size_t part_bytes, size_t slot_bytes, size_t ag_chunk) noexcept {
+    constexpr size_t kStep = 4096u;
+    const size_t cap = std::min(slot_bytes, ag_chunk) & ~(kStep - 1u);
+    if (cap == 0u || part_bytes <= cap) return slot_bytes;
+    const size_t rounds = (part_bytes + cap - 1u) / cap;
+    return ((part_bytes + rounds - 1u) / rounds + kStep - 1u) & ~(kStep - 1u);
+}
+
+// Calls f(std::integral_constant<int, W>{}) for the running world size, so launch sites pick the
+// `template <int W>` kernels in one place. The caller has already checked ring_world_supported.
+template <class F>
+inline decltype(auto) ring_dispatch_world(int world, F&& f) {
+    if (world == 3) return f(std::integral_constant<int, 3>{});
+    return f(std::integral_constant<int, 4>{});
+}
+
 struct RingDispatchConfig {
     bool   ring_direct_enabled = true;
     bool   ring_proxy_running  = false;
@@ -568,25 +683,48 @@ inline RingDispatchMode select_ring_direct_mode(
     bool bf16_ag_exact
 ) noexcept {
     if (!cfg.ring_direct_enabled || !cfg.ring_proxy_running ||
-        cfg.world_size != static_cast<int>(kGpuDirectRingWorldSize) ||
+        !ring_world_supported(cfg.world_size) ||
         num_elems == 0u || num_elems > cfg.ring_max_elems) {
         return RingDispatchMode::FALLBACK_HOST_SYNC;
     }
     if (bf16_ag_exact && cfg.ar_bf16_ag_enabled && cfg.decode_rsag_enabled &&
-        num_elems >= 16u && num_elems >= cfg.ring_rsag_min_elems) {
+        num_elems >= ring_rsag_floor(cfg.world_size) && num_elems >= cfg.ring_rsag_min_elems) {
         return RingDispatchMode::RING_RS_F32_AG_BF16;
     }
     return RingDispatchMode::RING_ALLREDUCE_F32;
 }
 
-// Conflict-free 1-factorization of K4: peer_idx in {0, 1, 2} <-> peer_rank = self_rank ^ (peer_idx + 1).
+// Peer order. ds41_tp_layout.hpp owns it, these are the names the ring code uses. Without a world
+// argument: four ranks, the conflict-free 1-factorization of K4, no range checks.
 DS41_RING_HD inline constexpr int ring_peer_rank(int self_rank, int peer_idx) noexcept {
-    return self_rank ^ (peer_idx + 1);
+    return ds41::tp::tp4_peer_rank(self_rank, peer_idx);
 }
 
 DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank) noexcept {
-    return (self_rank ^ peer_rank) - 1;
+    return ds41::tp::tp4_peer_index(self_rank, peer_rank);
 }
+
+// With a world argument (3 or 4), no range checks either: kernels use it. TP3 is a switchless triangle where every
+// peer is one hop away: k = 0 is the next rank (port 0), k = 1 the previous rank (port 1).
+// Unlike TP4 the order is not symmetric: rank r sits at index 1 - k of its k-th peer, so a TP3
+// sender must address the remote `rx_buf` / flags with ring_peer_index(peer, self, 3).
+DS41_RING_HD inline constexpr int ring_peer_rank(int self_rank, int peer_idx, int world) noexcept {
+    return world == 3 ? ds41::tp::tp3_peer_rank(self_rank, peer_idx) : ds41::tp::tp4_peer_rank(self_rank, peer_idx);
+}
+
+DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank, int world) noexcept {
+    return world == 3 ? ds41::tp::tp3_peer_index(self_rank, peer_rank) : ds41::tp::tp4_peer_index(self_rank, peer_rank);
+}
+
+// Receive credit. A slot is reused every kGpuDirectRingSlots ops, and a peer's RDMA write for seq + 3
+// lands in the rx_buf that holds seq. Local send completion says nothing about that peer's reader, so
+// with three ranks the reader publishes `rx_consumed_seq` when it is done, its proxy then grants the
+// slot to both peers (phase_ready_flag), and no payload is posted without the grant.
+//
+// Four ranks keep their wire protocol: only bulk ops and BCAST wait for the receiver. The small ops
+// rely on every rank consuming seq before it submits seq + 1, which keeps all peers within one op of
+// each other. A four-rank producer that submits further ahead needs this credit too.
+DS41_RING_HD inline constexpr bool ring_uses_rx_credit(int world) noexcept { return world == 3; }
 
 // Wraparound-safe 64-bit sequence ordering: true iff `observed >= target` in modular 2^64 order.
 DS41_RING_HD inline constexpr bool ring_seq_reached(uint64_t observed, uint64_t target) noexcept {
@@ -633,6 +771,69 @@ DS41_RING_HD inline RingQuarterPartition ring_make_quarter_partition(size_t num_
     p.q_len[2] = p.q_off[3] - p.q_off[2];
     p.q_len[3] = p.q_off[4] - p.q_off[3];
     return p;
+}
+
+// Parts of a three-rank vector start on multiples of 64 elements: a whole number of cache lines in
+// BF16 and FP32, and half a part (one rail) is one too. A third of M * 5120 rounded down to 4 is only
+// 4 mod 8 for M = 2, 5, 8, ..., where a kernel that loads 8 BF16 values at once would trap. Quarters
+// of M * 5120 are multiples of 1280, so four ranks keep the original rule and wire layout.
+inline constexpr size_t kRingThirdAlignElems = 64u;
+
+// The partition for any supported world. Every part but the last is rounded down, the last takes the
+// rest, so `q_len[world - 1]` is the longest. Three ranks: fewer than 192 elements all go to rank 2.
+inline RingQuarterPartition ring_make_partition(size_t num_elems, int world) noexcept {
+    const size_t align = world == 3 ? kRingThirdAlignElems : 4u;
+    const size_t base = (num_elems / static_cast<size_t>(world)) & ~(align - 1u);
+    RingQuarterPartition p{};
+    for (int q = 0; q < world; ++q) {
+        p.q_off[q] = static_cast<size_t>(q) * base;
+        p.q_len[q] = q + 1 < world ? base : num_elems - p.q_off[q];
+    }
+    p.q_off[world] = num_elems;
+    return p;
+}
+
+// The same thirds for device code (ring_make_partition is host only).
+struct RingThirdPartition {
+    size_t off[3];
+    size_t len[3];
+};
+
+DS41_RING_HD inline RingThirdPartition ring_make_third_partition(size_t num_elems) noexcept {
+    const size_t base = (num_elems / 3u) & ~(kRingThirdAlignElems - 1u);
+    RingThirdPartition p{};
+    p.off[0] = 0u;
+    p.off[1] = base;
+    p.off[2] = 2u * base;
+    p.len[0] = base;
+    p.len[1] = base;
+    p.len[2] = num_elems - 2u * base;
+    return p;
+}
+
+// Per-rank parts of an RS_F32_AG_BF16_2ROUND payload: quarters at W == 4, thirds at W == 3.
+template <int W>
+struct RingRankPartition {
+    static_assert(W == 4 || W == 3);
+    std::conditional_t<W == 4, RingQuarterPartition, RingThirdPartition> p;
+    DS41_RING_HD explicit RingRankPartition(size_t num_elems) noexcept {
+        if constexpr (W == 4) p = ring_make_quarter_partition(num_elems);
+        else p = ring_make_third_partition(num_elems);
+    }
+    DS41_RING_HD size_t len(int r) const noexcept {
+        if constexpr (W == 4) return p.q_len[r];
+        else return p.len[r];
+    }
+    DS41_RING_HD size_t off(int r) const noexcept {
+        if constexpr (W == 4) return p.q_off[r];
+        else return p.off[r];
+    }
+};
+
+// Direct-MR RSAG: round-1 FP32 lands in the upper half of rx_buf, round-2 BF16 in the lower half.
+// Round 2 needs half the bytes of round 1, so it fits whenever round 1 does.
+DS41_RING_HD inline bool ring3_rsag_fits(size_t num_elems, size_t rx_capacity_bytes) noexcept {
+    return ring_make_third_partition(num_elems).len[2] * sizeof(float) <= rx_capacity_bytes / 2u;
 }
 
 // Outer-shareable DMA barrier for ARM64 Grace/GB10 host->GPU visibility.
@@ -687,6 +888,11 @@ static_assert(sizeof(RingPeerRxFlag) == kGpuDirectRingCacheLine,
 struct alignas(kGpuDirectRingCacheLine) GpuDirectRingSlot {
     // Cache line 0: GPU -> CPU proxy doorbell (isolated to prevent false sharing)
     alignas(kGpuDirectRingCacheLine) uint64_t gpu_ready_seq;
+    // GPU -> CPU proxy as well: the last seq whose payload (rx_buf, aux_buf, own operand in tx_buf)
+    // will not be read again. Required if ring_uses_rx_credit(world_size), unused otherwise.
+    // Publish with release semantics after the last read: ring_host_release_slot on the host. On the GPU
+    // the wait for op `seq + 1` publishes `seq` (ds41_ring_release_prev_slot).
+    uint64_t rx_consumed_seq;
 
     // Cache line 1: CPU proxy -> GPU completion doorbell & status (legacy / fallback)
     alignas(kGpuDirectRingCacheLine) uint64_t cpu_done_seq;
@@ -729,7 +935,8 @@ struct alignas(kGpuDirectRingCacheLine) GpuDirectRingSlot {
     // inline IBV_WR_RDMA_WRITE of 8-byte `seq`:
     //   - peer_rx_flag[k][r]:    1-hop AR/AG, Round-2 BF16-AG, PREFILL_RS_F32_TO_BF16, ALLGATHER_BYTES_1HOP
     //   - peer_rx_flag_r1[k][r]: Round-1 FP32-RS inside RS_F32_AG_BF16_2ROUND
-    //   - phase_ready_flag[k]:   Pass 15 P1-1 Global 4-Rank Phase Isolation 8-byte inline phase_ack
+    //   - phase_ready_flag[k]:   receive credit from peer k (see ring_uses_rx_credit), and with four ranks
+    //                            Pass 15 P1-1 Global 4-Rank Phase Isolation 8-byte inline phase_ack
     //                            written by phase-k peer `rank ^ (k + 1)` once its prior-phase RX
     //                            (and pre-Phase-0 drain) completes -> 0% CRS812 2-to-1 switch incast!
     alignas(kGpuDirectRingCacheLine) RingPeerRxFlag peer_rx_flag[kGpuDirectRingPeers][2];
@@ -751,6 +958,8 @@ static_assert(alignof(GpuDirectRingSlot) == kGpuDirectRingCacheLine,
               "GpuDirectRingSlot must be 128-byte cache-line aligned");
 static_assert(offsetof(GpuDirectRingSlot, cpu_done_seq) >= kGpuDirectRingCacheLine,
               "cpu_done_seq must not share cache line with gpu_ready_seq");
+static_assert(offsetof(GpuDirectRingSlot, rx_consumed_seq) < kGpuDirectRingCacheLine,
+              "rx_consumed_seq must not move the fields that peers address");
 static_assert(offsetof(GpuDirectRingSlot, op) >= 2u * kGpuDirectRingCacheLine,
               "op descriptor must not share cache line with cpu_done_seq");
 static_assert(std::is_standard_layout<GpuDirectRingSlot>::value,
@@ -811,6 +1020,47 @@ DS41_RING_HD inline bool ring_slot_uses_direct_peer_flags(
         default:
             return false;
     }
+}
+
+// World-3 counterpart of ring_slot_uses_direct_peer_flags: true if the op completes through
+// peer_rx_flag, false if through cpu_done_seq. The wormhole ops and ALLTOALL_VAR_BYTES encode
+// H / 4 column geometry and do not exist at world 3.
+DS41_RING_HD inline bool ring3_op_uses_direct_peer_flags(
+    GpuDirectRingOp op, size_t elem_count, size_t rx_capacity_bytes
+) noexcept {
+    switch (op) {
+        case GpuDirectRingOp::ALLREDUCE_F32_1HOP:
+        case GpuDirectRingOp::ALLREDUCE_BF16_1HOP:
+        case GpuDirectRingOp::ALLGATHER_BF16_1HOP:
+        case GpuDirectRingOp::ALLGATHER_BYTES_1HOP:
+        case GpuDirectRingOp::ALLTOALL_FP8_1HOP:
+        case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16:
+        case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+        case GpuDirectRingOp::QTAIL_ROOT2_BF16:
+            return true;
+        case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND:
+            return ring3_rsag_fits(elem_count, rx_capacity_bytes);
+        default:
+            return false;
+    }
+}
+
+DS41_RING_HD inline bool ring3_uses_direct_peer_flags(
+    const GpuDirectRingControl* ctrl, const GpuDirectRingSlot* slot
+) noexcept {
+    return ctrl && slot && ctrl->direct_mr_enabled != 0u &&
+           ring3_op_uses_direct_peer_flags(
+               slot->op, static_cast<size_t>(slot->elem_count), static_cast<size_t>(slot->rx_capacity_bytes));
+}
+
+// Compile-time world for the CUDA kernels.
+template <int W>
+DS41_RING_HD inline bool ring_slot_uses_direct_peer_flags_w(
+    const GpuDirectRingControl* ctrl, const GpuDirectRingSlot* slot
+) noexcept {
+    static_assert(W == 4 || W == 3);
+    if constexpr (W == 4) return ring_slot_uses_direct_peer_flags(ctrl, slot);
+    else return ring3_uses_direct_peer_flags(ctrl, slot);
 }
 
 static_assert(alignof(GpuDirectRingControl) == kGpuDirectRingCacheLine,
@@ -1041,6 +1291,9 @@ public:
     // True for 4-node switchless rings (0-1-2-3-0) where rank^1 and rank^3 are
     // disjoint 1-hop physical neighbors and rank^2 is the 2-hop opposite rank.
     virtual bool is_ring4() const noexcept { return false; }
+    // True for three ranks behind a switch: both peers arrive through one port, so bulk writes to a
+    // receiver must come from one sender at a time. False for direct cables (one port per peer).
+    virtual bool shared_port() const noexcept { return false; }
     virtual bool post_direct_write_with_flag(
         int peer_rank,
         uint32_t rail,
@@ -1098,36 +1351,40 @@ class RdmaDirect4MeshT final : public IRingTransport {
 public:
     RdmaDirect4MeshT() = default;
 
-    bool init(int rank, LinkT* peer_xor1, LinkT* peer_xor2, LinkT* peer_xor3) noexcept {
-        if (rank < 0 || rank >= static_cast<int>(kGpuDirectRingWorldSize)) return false;
-        if (!peer_xor1 || !peer_xor2 || !peer_xor3) return false;
+    // `links[k]` leads to ring_peer_rank(rank, k, world), k = 0 .. world - 2.
+    bool init(int rank, int world, LinkT* const* links, bool shared_port = false) noexcept {
+        if (!ring_world_supported(world) || rank < 0 || rank >= world) return false;
+        size_t cap = std::numeric_limits<size_t>::max();
+        for (int k = 0; k < world - 1; ++k) {
+            if (!links[k] || (k > 0 && links[k] == links[k - 1])) return false;
+            cap = std::min<size_t>(cap, links[k]->direct_wire_capacity_bytes());
+        }
         rank_ = rank;
-        links_[0] = peer_xor1;
-        links_[1] = peer_xor2;
-        links_[2] = peer_xor3;
-        size_t cap = peer_xor1->direct_wire_capacity_bytes();
-        const size_t c1 = peer_xor2->direct_wire_capacity_bytes();
-        const size_t c2 = peer_xor3->direct_wire_capacity_bytes();
-        if (c1 < cap) cap = c1;
-        if (c2 < cap) cap = c2;
+        world_ = world;
+        shared_port_ = shared_port;
+        for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) links_[k] = k < world - 1 ? links[k] : nullptr;
         max_msg_bytes_ = cap;
         stats_ = RingTransportStats{};
         return cap > 0u;
     }
+    bool init(int rank, LinkT* peer_xor1, LinkT* peer_xor2, LinkT* peer_xor3) noexcept {
+        LinkT* const links[]{peer_xor1, peer_xor2, peer_xor3};
+        return init(rank, static_cast<int>(kGpuDirectRingWorldSize), links);
+    }
 
     int    rank() const noexcept override { return rank_; }
-    int    world_size() const noexcept override { return static_cast<int>(kGpuDirectRingWorldSize); }
+    int    world_size() const noexcept override { return world_; }
     size_t max_msg_bytes() const noexcept override { return max_msg_bytes_; }
+    bool   shared_port() const noexcept override { return shared_port_; }
 
     void set_direct_mr_enabled(bool enabled) noexcept { direct_mr_enabled_ = enabled; }
 
     bool supports_direct_mr() const noexcept override {
         if constexpr (detail::HasDirectSlabApi<LinkT>::value) {
-            return direct_mr_enabled_ &&
-                   links_[0] && links_[1] && links_[2] &&
-                   links_[0]->direct_slab_ready() &&
-                   links_[1]->direct_slab_ready() &&
-                   links_[2]->direct_slab_ready();
+            for (int k = 0; k < world_ - 1; ++k) {
+                if (!links_[k] || !links_[k]->direct_slab_ready()) return false;
+            }
+            return direct_mr_enabled_;
         } else {
             return false;
         }
@@ -1144,11 +1401,10 @@ public:
         uint64_t wr_id
     ) override {
         if constexpr (detail::HasDirectSlabApi<LinkT>::value) {
-            if (peer_rank < 0 || peer_rank >= static_cast<int>(kGpuDirectRingWorldSize) ||
-                peer_rank == rank_) {
+            if (peer_rank < 0 || peer_rank >= world_ || peer_rank == rank_) {
                 return false;
             }
-            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank))];
+            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank, world_))];
             if (!link) return false;
             return link->post_direct_write_with_flag(
                 rail, local_data_off, remote_data_off, data_bytes, remote_flag_off, flag_val, wr_id);
@@ -1163,11 +1419,10 @@ public:
         int peer_rank, uint32_t rail, uint64_t* wr_ids_out, int max_cqes
     ) override {
         if constexpr (detail::HasDirectSlabApi<LinkT>::value) {
-            if (peer_rank < 0 || peer_rank >= static_cast<int>(kGpuDirectRingWorldSize) ||
-                peer_rank == rank_) {
+            if (peer_rank < 0 || peer_rank >= world_ || peer_rank == rank_) {
                 return -1;
             }
-            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank))];
+            LinkT* link = links_[static_cast<size_t>(ring_peer_index(rank_, peer_rank, world_))];
             if (!link) return -1;
             return link->poll_direct_send_cq(rail, wr_ids_out, max_cqes);
         } else {
@@ -1199,11 +1454,10 @@ public:
         for (size_t i = 0u; i < count; ++i) {
             const RingPeerTransfer& x = xfers[i];
             if (x.wire_bytes == 0u) continue;
-            if (x.peer_rank < 0 || x.peer_rank >= static_cast<int>(kGpuDirectRingWorldSize) ||
-                x.peer_rank == rank_) {
+            if (x.peer_rank < 0 || x.peer_rank >= world_ || x.peer_rank == rank_) {
                 return false;
             }
-            const int pidx = ring_peer_index(rank_, x.peer_rank);
+            const int pidx = ring_peer_index(rank_, x.peer_rank, world_);
             LinkT* link = links_[static_cast<size_t>(pidx)];
             if (!link || x.wire_bytes > link->direct_wire_capacity_bytes() ||
                 x.tx_bytes > x.wire_bytes || x.rx_bytes > x.wire_bytes) {
@@ -1260,9 +1514,11 @@ public:
 
 private:
     int rank_ = 0;
+    int world_ = static_cast<int>(kGpuDirectRingWorldSize);
     LinkT* links_[kGpuDirectRingPeers]{nullptr, nullptr, nullptr};
     size_t max_msg_bytes_ = 0;
     bool direct_mr_enabled_ = true;
+    bool shared_port_ = false;
     RingTransportStats stats_{};
 };
 
@@ -1321,10 +1577,11 @@ private:
 
 class InProcessDirect4Transport final : public IRingTransport {
 public:
-    InProcessDirect4Transport(InProcessDirect4Fabric& fabric, int rank) noexcept;
+    InProcessDirect4Transport(InProcessDirect4Fabric& fabric, int rank,
+                              int world = static_cast<int>(kGpuDirectRingWorldSize)) noexcept;
 
     int    rank() const noexcept override { return rank_; }
-    int    world_size() const noexcept override { return static_cast<int>(kGpuDirectRingWorldSize); }
+    int    world_size() const noexcept override { return world_; }
     size_t max_msg_bytes() const noexcept override { return fabric_.max_msg_bytes(); }
 
     bool exchange_round(const RingPeerTransfer* xfers, size_t count) override;
@@ -1333,6 +1590,7 @@ public:
 private:
     InProcessDirect4Fabric& fabric_;
     int                     rank_ = 0;
+    int                     world_ = static_cast<int>(kGpuDirectRingWorldSize);
     mutable std::mutex      stats_mtx_;
     RingTransportStats      stats_{};
 };
@@ -1431,17 +1689,21 @@ private:
 
     void thread_main();
     uint32_t dispatch_slot(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
-    uint32_t run_allreduce_1hop(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t elem_bytes, bool& direct_peer_flag_out);
+    uint32_t run_peer_exchange(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_rs_f32_ag_bf16_2round(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
-    uint32_t run_prefill_rs_f32_to_bf16(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
-    uint32_t run_allgather_bytes_1hop(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
-    uint32_t run_bcast_root0_bytes_1hop(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
-    uint32_t run_alltoall_fp8_1hop(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_alltoall_var_bytes_1hop(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
-    uint32_t run_allgather_fp8_1hop(GpuDirectRingSlot& slot, uint64_t seq);
     uint32_t run_wormhole_low_m_waves(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_wormhole_high_m_waves(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_wormhole_2wave_rsag(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
+
+    // Building blocks shared by every op and both world sizes.
+    struct PeerPlan; // what goes to and comes from each peer
+    bool     stopped() const noexcept;
+    uint32_t wait_slot_consumed(const GpuDirectRingSlot& slot, uint64_t seq) noexcept;
+    bool     begin_posting(uint32_t slot_idx, uint64_t seq) noexcept;
+    bool     finish_posting(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool posted) noexcept;
+    uint32_t post_peers(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, const PeerPlan& p, bool round1) noexcept;
+    bool     exchange_peers(const GpuDirectRingSlot& slot, const PeerPlan& p, size_t max_bytes, uint32_t& wire_seq);
 
     bool     direct_slab_offset(const void* ptr, size_t& off_out) const noexcept;
     bool     reap_single_rail_cq(int pidx, uint32_t rail, uint64_t& reaped_out) noexcept;
@@ -1472,7 +1734,7 @@ private:
         size_t tx_off, size_t chunk_bytes
     ) noexcept;
     bool receive_and_reduce_rsag(
-        GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& qp,
+        GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& part,
         size_t r1_rx_off, uint64_t posted_ns, uint64_t& recv_ns
     ) noexcept;
 
@@ -1507,7 +1769,6 @@ private:
 
     // Scratch buffers owned exclusively by the proxy thread for RS_F32_AG_BF16_2ROUND
     std::vector<float>       rs_rx_scratch_[kGpuDirectRingPeers];
-    std::vector<float>       rs_own_f32_scratch_;
 
     // Telemetry atomics (updated by proxy thread, read from any thread)
     std::atomic<uint64_t>    ops_completed_{0};
@@ -1535,6 +1796,10 @@ private:
 // Host-Side Exact Reference / Producer-Consumer Helpers
 //   Mirror the CUDA kernels bit-for-bit so host tests exercise the full ring!
 // ============================================================================
+// Canonical FP32 sum over `world` ranks (r[3] unused for three), rounded once to BF16: dst[off, off + n).
+void ds41_ring_add_ranks_f32_to_bf16_rn(
+    const float* const r[4], int world, size_t off, uint16_t* dst, size_t n) noexcept;
+
 inline bool ring_host_try_submit_slot(
     GpuDirectRingControl* ctrl,
     GpuDirectRingOp op,
@@ -1558,6 +1823,25 @@ inline bool ring_host_try_submit_slot(
     return true;
 }
 
+// Spins until `done()`. False on a fault, or after `timeout_ms`, which raises kRingStatusTimeout.
+template <typename Pred>
+inline bool ring_host_spin_until(GpuDirectRingControl* ctrl, uint32_t timeout_ms, Pred&& done) noexcept {
+    std::chrono::steady_clock::time_point deadline{};
+    for (uint32_t spins = 0u;; ++spins) {
+        if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
+        if (done()) return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
+        if (spins == 0u) {
+            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        } else if ((spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+            ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
+            return false;
+        }
+        ring_cpu_pause();
+    }
+}
+
+// Waits until the slot of `next_seq` may be staged again: its previous payload has left the NIC and,
+// with receive credits, has been released by the local consumer.
 inline bool ring_host_wait_send_credit(
     GpuDirectRingControl* ctrl,
     uint64_t next_seq,
@@ -1565,27 +1849,22 @@ inline bool ring_host_wait_send_credit(
 ) noexcept {
     if (!ctrl) return false;
     if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-    if (ctrl->direct_mr_enabled == 0u) return true;
+    const bool rx_credit = ring_uses_rx_credit(static_cast<int>(ctrl->world_size));
+    if (ctrl->direct_mr_enabled == 0u && !rx_credit) return true;
     const uint64_t elapsed = next_seq - ctrl->initial_seq;
     if (elapsed <= static_cast<uint64_t>(kGpuDirectRingSlots)) return true;
     const uint64_t prev_seq = next_seq - static_cast<uint64_t>(kGpuDirectRingSlots);
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
-    if (ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), prev_seq)) {
-        return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
-    }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    uint32_t spins = 0u;
-    while (!ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), prev_seq)) {
-        if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-        if ((++spins & 4095u) == 0u) {
-            if (std::chrono::steady_clock::now() > deadline) {
-                ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
-                return false;
-            }
-        }
-        ring_cpu_pause();
-    }
-    return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
+    return ring_host_spin_until(ctrl, timeout_ms, [&] {
+        return ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), prev_seq) &&
+               (!rx_credit || ring_seq_reached(ring_host_load_acquire(&slot.rx_consumed_seq), prev_seq));
+    });
+}
+
+// The consumer of `seq` calls this after its last read of the slot. Until then neither the local
+// producer nor a peer reuses the slot. Every rank releases every op, also the root of a broadcast.
+inline void ring_host_release_slot(GpuDirectRingControl* ctrl, uint64_t seq) noexcept {
+    ring_host_store_release(&ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)].rx_consumed_seq, seq);
 }
 
 inline bool ring_host_try_stage_and_submit_f32(
@@ -1679,6 +1958,7 @@ inline bool ring_host_try_stage_and_submit_alltoall_bytes(
         ring_host_load_acquire_u32(&ctrl->fault) != 0u) {
         return false;
     }
+    const size_t world = ctrl->world_size;
     const size_t ec = static_cast<size_t>(elem_count);
     const size_t db = static_cast<size_t>(dtype_bytes);
     if (ec > (std::numeric_limits<size_t>::max() / db)) {
@@ -1686,11 +1966,11 @@ inline bool ring_host_try_stage_and_submit_alltoall_bytes(
         return false;
     }
     const size_t slice_bytes = ec * db;
-    if (slice_bytes > (std::numeric_limits<size_t>::max() / kGpuDirectRingWorldSize)) {
+    if (slice_bytes > (std::numeric_limits<size_t>::max() / world)) {
         ring_host_or_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return false;
     }
-    const size_t total_tx_bytes = slice_bytes * kGpuDirectRingWorldSize;
+    const size_t total_tx_bytes = slice_bytes * world;
     const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
     if (!ring_host_wait_send_credit(ctrl, next_seq)) {
         return false;
@@ -1701,7 +1981,7 @@ inline bool ring_host_try_stage_and_submit_alltoall_bytes(
         return false;
     }
     const size_t r_stride = (in_rank_stride > 0u) ? in_rank_stride : slice_bytes;
-    for (size_t dst = 0u; dst < kGpuDirectRingWorldSize; ++dst) {
+    for (size_t dst = 0u; dst < world; ++dst) {
         std::memcpy(slot.tx_buf + dst * slice_bytes,
                     src_4q_bytes + dst * r_stride + chunk_off,
                     slice_bytes);
@@ -1721,298 +2001,186 @@ inline uint64_t ring_host_submit_slot(
     return seq;
 }
 
-inline bool ring_host_wait_slot(
-    GpuDirectRingControl* ctrl,
-    uint64_t seq,
-    uint32_t timeout_ms = 5000u
-) noexcept {
-    if (!ctrl) return false;
-    if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) {
-        return false;
+// The wormhole ops and ALLTOALL_VAR encode H / 4 columns in their GPU producers, so only a
+// four-rank slab has them.
+inline bool ring_op_needs_four_ranks(GpuDirectRingOp op) noexcept {
+    return op == GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP || op == GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR ||
+           op == GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16 || op == GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16;
+}
+
+// QTAIL_ROOT2_BF16 follows the 24, 24 and 16 heads of three ranks.
+inline bool ring_op_needs_three_ranks(GpuDirectRingOp op) noexcept { return op == GpuDirectRingOp::QTAIL_ROOT2_BF16; }
+
+// The host asks the same predicates as the GPU waits, so both sides pick the same completion flag.
+inline bool ring_host_uses_direct_peer_flags(const GpuDirectRingControl* ctrl, const GpuDirectRingSlot* slot) noexcept {
+    return ctrl && ctrl->world_size == 3u ? ring3_uses_direct_peer_flags(ctrl, slot)
+                                          : ring_slot_uses_direct_peer_flags(ctrl, slot);
+}
+
+// Bytes `from_rank` delivers to each peer in the op's final round. The receiver needs them to know
+// whether the sender used one rail or two.
+inline size_t ring_host_payload_bytes(const GpuDirectRingSlot& slot, int from_rank, int world) noexcept {
+    const size_t n = static_cast<size_t>(slot.elem_count);
+    switch (slot.op) {
+        case GpuDirectRingOp::ALLREDUCE_BF16_1HOP:
+        case GpuDirectRingOp::ALLGATHER_BF16_1HOP:
+        case GpuDirectRingOp::QTAIL_ROOT2_BF16:
+            return n * sizeof(uint16_t);
+        case GpuDirectRingOp::ALLGATHER_BYTES_1HOP:
+        case GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP:
+        case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+            return n;
+        case GpuDirectRingOp::ALLTOALL_FP8_1HOP: {
+            const size_t db = slot.dtype_bytes;
+            return db > 0u && n <= std::numeric_limits<size_t>::max() / db ? n * db : 0u;
+        }
+        case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND:
+            return ring_make_partition(n, world).q_len[from_rank] * sizeof(uint16_t);
+        default:
+            return n * sizeof(float);
     }
+}
+
+inline bool ring_host_wait_slot(GpuDirectRingControl* ctrl, uint64_t seq, uint32_t timeout_ms = 5000u) noexcept {
+    if (!ctrl || !ring_world_supported(static_cast<int>(ctrl->world_size))) return false;
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    uint32_t spins = 0u;
-
-    if (ring_slot_uses_direct_peer_flags(ctrl, &slot)) {
-        if (slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP) {
-            const bool rsbal_on = (ctrl->rsbal_enabled != 0u);
-            const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
-            const bool dual = ring_use_dual_rail(
-                static_cast<size_t>(slot.elem_count), slot.flags, rsbal_on, rsbal_min);
-            if (ctrl->self_rank == 0u) {
-                for (;;) {
-                    if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-                    if (ring_seq_reached(ring_host_load_acquire(&slot.send_done_seq), seq)) {
-                        return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
-                    }
-                    if ((++spins & 4095u) == 0u) {
-                        if (std::chrono::steady_clock::now() > deadline) {
-                            ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
-                            return false;
-                        }
-                    }
-                    ring_cpu_pause();
-                }
-            }
-            const int pidx = ring_peer_index(static_cast<int>(ctrl->self_rank), 0);
-            if (pidx < 0 || pidx >= static_cast<int>(kGpuDirectRingPeers)) return false;
-            for (;;) {
-                if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-                const bool r0_ok = ring_seq_reached(
-                    ring_host_load_acquire(&slot.peer_rx_flag[pidx][0].seq), seq);
-                const bool r1_ok = !dual || ring_seq_reached(
-                    ring_host_load_acquire(&slot.peer_rx_flag[pidx][1].seq), seq);
-                if (r0_ok && r1_ok) {
-                    return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
-                }
-                if ((++spins & 4095u) == 0u) {
-                    if (std::chrono::steady_clock::now() > deadline) {
-                        ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
-                        return false;
-                    }
-                }
-                ring_cpu_pause();
-            }
-        }
-        bool dual_k[kGpuDirectRingPeers]{false, false, false};
-        const bool rsbal_on = (ctrl->rsbal_enabled != 0u);
-        const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
-        if (slot.op == GpuDirectRingOp::RS_F32_AG_BF16_2ROUND) {
-            const RingQuarterPartition qp = ring_make_quarter_partition(static_cast<size_t>(slot.elem_count));
-            const int self_r = static_cast<int>(ctrl->self_rank);
-            for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-                const int p = ring_peer_rank(self_r, k);
-                dual_k[k] = ring_use_dual_rail(qp.q_len[p] * sizeof(uint16_t), slot.flags, rsbal_on, rsbal_min);
-            }
-        } else if (slot.op == GpuDirectRingOp::ALLTOALL_FP8_1HOP) {
-            const size_t ec = static_cast<size_t>(slot.elem_count);
-            const size_t db = static_cast<size_t>(slot.dtype_bytes);
-            const size_t slice_bytes = (db > 0u && ec <= (std::numeric_limits<size_t>::max() / db))
-                ? (ec * db) : 0u;
-            const bool dual = ring_use_dual_rail(slice_bytes, slot.flags, rsbal_on, rsbal_min);
-            dual_k[0] = dual_k[1] = dual_k[2] = dual;
-        } else {
-            const size_t bpe = (slot.op == GpuDirectRingOp::ALLGATHER_BYTES_1HOP ||
-                                slot.op == GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP)
-                ? sizeof(uint8_t)
-                : ((slot.op == GpuDirectRingOp::ALLREDUCE_BF16_1HOP ||
-                    slot.op == GpuDirectRingOp::ALLGATHER_BF16_1HOP)
-                   ? sizeof(uint16_t)
-                   : sizeof(float));
-            const bool dual = ring_use_dual_rail(static_cast<size_t>(slot.elem_count) * bpe, slot.flags, rsbal_on, rsbal_min);
-            dual_k[0] = dual_k[1] = dual_k[2] = dual;
-        }
-        for (;;) {
-            if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
-            bool all_ready = true;
-            for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-                if (!ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[k][0].seq), seq)) {
-                    all_ready = false;
-                    break;
-                }
-                if (dual_k[k] && !ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[k][1].seq), seq)) {
-                    all_ready = false;
-                    break;
-                }
-            }
-            if (all_ready &&
-                (slot.op != GpuDirectRingOp::RS_F32_AG_BF16_2ROUND ||
-                 ring_seq_reached(ring_host_load_acquire(&slot.local_aux_ready_seq), seq))) {
-                return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
-            }
-            if ((++spins & 4095u) == 0u) {
-                if (std::chrono::steady_clock::now() > deadline) {
-                    ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
-                    return false;
-                }
-            }
-            ring_cpu_pause();
-        }
-    }
-
-    while (!ring_seq_reached(ring_host_load_acquire(&slot.cpu_done_seq), seq)) {
-        if (ring_host_load_acquire_u32(&ctrl->fault) != 0u) {
-            return false;
-        }
-        if ((++spins & 4095u) == 0u) {
-            if (std::chrono::steady_clock::now() > deadline) {
-                ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
-                return false;
-            }
-        }
-        ring_cpu_pause();
-    }
-    if (slot.status != kRingStatusOk) {
+    const auto seen = [seq](const uint64_t& flag) { return ring_seq_reached(ring_host_load_acquire(&flag), seq); };
+    if (!ring_host_uses_direct_peer_flags(ctrl, &slot)) {
+        if (!ring_host_spin_until(ctrl, timeout_ms, [&] { return seen(slot.cpu_done_seq); })) return false;
+        if (slot.status == kRingStatusOk) return true;
         ring_host_or_release_u32(&ctrl->fault, slot.status);
         return false;
     }
-    return ring_host_load_acquire_u32(&ctrl->fault) == 0u;
+    const int  self  = static_cast<int>(ctrl->self_rank);
+    const int  world = static_cast<int>(ctrl->world_size);
+    const int  root  = ring_op_root(slot.op);
+    if (root == self) return ring_host_spin_until(ctrl, timeout_ms, [&] { return seen(slot.send_done_seq); });
+
+    int rails[kGpuDirectRingPeers]{}; // flags to wait for from each peer
+    for (int k = 0; k < world - 1; ++k) {
+        const int peer = ring_peer_rank(self, k, world);
+        if (root >= 0 && peer != root) continue;
+        rails[k] = ring_use_dual_rail(ring_host_payload_bytes(slot, peer, world), slot.flags, ctrl->rsbal_enabled != 0u,
+                                      static_cast<size_t>(ctrl->rsbal_min_bytes)) ? 2 : 1;
+    }
+    return ring_host_spin_until(ctrl, timeout_ms, [&] {
+        for (int k = 0; k < world - 1; ++k) {
+            for (int r = 0; r < rails[k]; ++r) {
+                if (!seen(slot.peer_rx_flag[k][r].seq)) return false;
+            }
+        }
+        return slot.op != GpuDirectRingOp::RS_F32_AG_BF16_2ROUND || seen(slot.local_aux_ready_seq);
+    });
 }
 
-inline void ring_host_reduce4_f32(
-    const GpuDirectRingSlot& slot,
-    int self_rank,
-    float* out_f32,
-    uint16_t* out_bf16,
-    size_t elem_count
-) noexcept {
-    const float* r[4]{};
-    r[self_rank] = reinterpret_cast<const float*>(slot.tx_buf);
-    for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-        r[ring_peer_rank(self_rank, k)] = reinterpret_cast<const float*>(slot.rx_buf[k]);
+// ----------------------------------------------------------------------------
+// Host consumers: the reference the CUDA kernels have to match bit for bit.
+// ----------------------------------------------------------------------------
+
+// The allocator gives a three-rank slab no third rx buffer.
+inline int ring_slot_world(const GpuDirectRingSlot& slot) noexcept { return slot.rx_buf[2] ? 4 : 3; }
+
+// Payload pointers in rank order (r[3] stays null for three ranks). `own` is this rank's part.
+template <typename T>
+struct RingRankPtrs {
+    const T* r[4]{};
+    int      world;
+    RingRankPtrs(const GpuDirectRingSlot& slot, int self, const void* own) noexcept : world(ring_slot_world(slot)) {
+        r[self] = static_cast<const T*>(own);
+        for (int k = 0; k < world - 1; ++k) r[ring_peer_rank(self, k, world)] = reinterpret_cast<const T*>(slot.rx_buf[k]);
     }
-    if (out_f32) {
-        add4_f32_exact_impl(r[0], r[1], r[2], r[3], out_f32, elem_count);
-        if (out_bf16) {
-            f32_to_bf16_rn_vec_impl(out_f32, out_bf16, elem_count);
-        }
-    } else if (out_bf16) {
-        for (size_t i = 0; i < elem_count; ++i) {
-            const float sum = (r[0][i] + r[1][i]) + (r[2][i] + r[3][i]);
-            out_bf16[i] = float_to_bf16_rn(sum);
-        }
+    // (r0 + r1) + (r2 + r3), or (r0 + r1) + r2. A missing operand is never replaced by +0.0f: (-0) + (+0) is +0.
+    template <typename Load>
+    float sum(size_t i, Load&& load) const noexcept {
+        const float s01 = load(r[0][i]) + load(r[1][i]);
+        return world == 3 ? s01 + load(r[2][i]) : s01 + (load(r[2][i]) + load(r[3][i]));
+    }
+};
+
+inline void ring_host_reduce4_f32(
+    const GpuDirectRingSlot& slot, int self_rank, float* out_f32, uint16_t* out_bf16, size_t elem_count
+) noexcept {
+    const RingRankPtrs<float> p(slot, self_rank, slot.tx_buf);
+    for (size_t i = 0; i < elem_count; ++i) {
+        const float sum = p.sum(i, [](float x) { return x; });
+        if (out_f32) out_f32[i] = sum;
+        if (out_bf16) out_bf16[i] = float_to_bf16_rn(sum);
     }
 }
 
 inline void ring_host_reduce4_bf16(
-    const GpuDirectRingSlot& slot,
-    int self_rank,
-    uint16_t* out_bf16,
-    float* out_f32,
-    size_t elem_count
+    const GpuDirectRingSlot& slot, int self_rank, uint16_t* out_bf16, float* out_f32, size_t elem_count
 ) noexcept {
-    const uint16_t* r[4]{};
-    r[self_rank] = reinterpret_cast<const uint16_t*>(slot.tx_buf);
-    for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-        r[ring_peer_rank(self_rank, k)] = reinterpret_cast<const uint16_t*>(slot.rx_buf[k]);
-    }
+    const RingRankPtrs<uint16_t> p(slot, self_rank, slot.tx_buf);
     for (size_t i = 0; i < elem_count; ++i) {
-        const float s01 = bf16_to_float(r[0][i]) + bf16_to_float(r[1][i]);
-        const float s23 = bf16_to_float(r[2][i]) + bf16_to_float(r[3][i]);
-        const float sum = s01 + s23;
+        const float sum = p.sum(i, bf16_to_float);
         if (out_f32) out_f32[i] = sum;
         if (out_bf16) out_bf16[i] = float_to_bf16_rn(sum);
     }
 }
 
 inline void ring_host_reduce_rs_f32_to_bf16(
-    const GpuDirectRingSlot& slot,
-    int self_rank,
-    const float* local_own_q_f32,
-    uint16_t* out_bf16,
-    size_t elem_count
+    const GpuDirectRingSlot& slot, int self_rank, const float* local_own_q_f32, uint16_t* out_bf16, size_t elem_count
 ) noexcept {
-    const float* r[4]{};
-    r[self_rank] = local_own_q_f32;
-    for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-        r[ring_peer_rank(self_rank, k)] = reinterpret_cast<const float*>(slot.rx_buf[k]);
-    }
-    for (size_t i = 0; i < elem_count; ++i) {
-        const float sum = (r[0][i] + r[1][i]) + (r[2][i] + r[3][i]);
-        out_bf16[i] = float_to_bf16_rn(sum);
-    }
+    const RingRankPtrs<float> p(slot, self_rank, local_own_q_f32);
+    for (size_t i = 0; i < elem_count; ++i) out_bf16[i] = float_to_bf16_rn(p.sum(i, [](float x) { return x; }));
 }
 
 inline void ring_host_unpack_bf16ag(
-    const GpuDirectRingSlot& slot,
-    int self_rank,
-    float* out_f32,
-    uint16_t* out_bf16,
-    size_t elem_count
+    const GpuDirectRingSlot& slot, int self_rank, float* out_f32, uint16_t* out_bf16, size_t elem_count
 ) noexcept {
-    const RingQuarterPartition qp = ring_make_quarter_partition(elem_count);
-    const uint16_t* q_src[4]{};
-    q_src[self_rank] = reinterpret_cast<const uint16_t*>(slot.aux_buf);
-    for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-        q_src[ring_peer_rank(self_rank, k)] = reinterpret_cast<const uint16_t*>(slot.rx_buf[k]);
-    }
-    for (int q = 0; q < 4; ++q) {
-        if (qp.q_len[q] == 0u) continue;
-        if (out_bf16) {
-            std::memcpy(out_bf16 + qp.q_off[q], q_src[q], qp.q_len[q] * sizeof(uint16_t));
-        }
-        if (out_f32) {
-            bf16_to_f32_vec_impl(q_src[q], out_f32 + qp.q_off[q], qp.q_len[q]);
-        }
+    const RingRankPtrs<uint16_t> p(slot, self_rank, slot.aux_buf);
+    const RingQuarterPartition part = ring_make_partition(elem_count, p.world);
+    for (int q = 0; q < p.world; ++q) {
+        if (part.q_len[q] == 0u) continue;
+        if (out_bf16) std::memcpy(out_bf16 + part.q_off[q], p.r[q], part.q_len[q] * sizeof(uint16_t));
+        if (out_f32) bf16_to_f32_vec_impl(p.r[q], out_f32 + part.q_off[q], part.q_len[q]);
     }
 }
 
 inline void ring_host_unpack_allgather_bf16(
-    const GpuDirectRingSlot& slot,
-    int self_rank,
-    uint16_t* out_bf16,
-    size_t elem_count,
-    size_t rows = 1u,
+    const GpuDirectRingSlot& slot, int self_rank, uint16_t* out_bf16, size_t elem_count, size_t rows = 1u,
     size_t cols_per_rank = 0u
 ) noexcept {
     if (!out_bf16 || elem_count == 0u) return;
-    const uint16_t* r_src[4]{};
-    r_src[self_rank] = reinterpret_cast<const uint16_t*>(slot.tx_buf);
-    for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-        r_src[ring_peer_rank(self_rank, k)] = reinterpret_cast<const uint16_t*>(slot.rx_buf[k]);
+    const RingRankPtrs<uint16_t> p(slot, self_rank, slot.tx_buf);
+    const size_t world = static_cast<size_t>(p.world);
+    if (rows == 0u) rows = 1u;
+    const size_t cpr = rows == 1u ? elem_count : (cols_per_rank > 0u ? cols_per_rank : elem_count / rows);
+    for (size_t m = 0u; m < rows; ++m) {
+        for (size_t r = 0u; r < world; ++r) {
+            std::memcpy(out_bf16 + (m * world + r) * cpr, p.r[r] + m * cpr, cpr * sizeof(uint16_t));
+        }
     }
-    if (rows <= 1u) {
-        for (int r = 0; r < 4; ++r) {
-            std::memcpy(out_bf16 + static_cast<size_t>(r) * elem_count,
-                        r_src[r], elem_count * sizeof(uint16_t));
-        }
-    } else {
-        const size_t cpr = (cols_per_rank > 0u) ? cols_per_rank : (elem_count / rows);
-        const size_t row_full = 4u * cpr;
-        for (size_t m = 0u; m < rows; ++m) {
-            for (int r = 0; r < 4; ++r) {
-                std::memcpy(out_bf16 + m * row_full + static_cast<size_t>(r) * cpr,
-                            r_src[r] + m * cpr, cpr * sizeof(uint16_t));
-            }
-        }
+}
+
+// `own` + rx payloads to `out[rank * stride + chunk_off]`.
+inline void ring_host_scatter_ranks(
+    const GpuDirectRingSlot& slot, int self_rank, const uint8_t* own, uint8_t* out, size_t bytes, size_t rank_stride,
+    size_t chunk_off, bool skip_self
+) noexcept {
+    if (!out || bytes == 0u) return;
+    const RingRankPtrs<uint8_t> p(slot, self_rank, own);
+    const size_t stride = rank_stride > 0u ? rank_stride : bytes;
+    for (int r = 0; r < p.world; ++r) {
+        if (skip_self && r == self_rank) continue;
+        std::memcpy(out + static_cast<size_t>(r) * stride + chunk_off, p.r[r], bytes);
     }
 }
 
 inline void ring_host_unpack_allgather_bytes(
-    const GpuDirectRingSlot& slot,
-    int self_rank,
-    uint8_t* out_full,
-    size_t chunk_bytes,
-    size_t rank_stride,
-    size_t chunk_off = 0u,
-    bool skip_self = false
+    const GpuDirectRingSlot& slot, int self_rank, uint8_t* out_full, size_t chunk_bytes, size_t rank_stride,
+    size_t chunk_off = 0u, bool skip_self = false
 ) noexcept {
-    if (!out_full || chunk_bytes == 0u) return;
-    const size_t r_stride = (rank_stride > 0u) ? rank_stride : chunk_bytes;
-    const uint8_t* r_src[4]{};
-    r_src[self_rank] = slot.tx_buf;
-    for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-        r_src[ring_peer_rank(self_rank, k)] = slot.rx_buf[k];
-    }
-    for (int r = 0; r < 4; ++r) {
-        if (skip_self && r == self_rank) continue;
-        std::memcpy(out_full + static_cast<size_t>(r) * r_stride + chunk_off,
-                    r_src[r], chunk_bytes);
-    }
+    ring_host_scatter_ranks(slot, self_rank, slot.tx_buf, out_full, chunk_bytes, rank_stride, chunk_off, skip_self);
 }
 
 inline void ring_host_unpack_alltoall_bytes(
-    const GpuDirectRingSlot& slot,
-    int self_rank,
-    uint8_t* out_4q,
-    size_t slice_bytes,
-    size_t rank_stride = 0u,
-    size_t chunk_off = 0u,
-    bool skip_self = false
+    const GpuDirectRingSlot& slot, int self_rank, uint8_t* out_4q, size_t slice_bytes, size_t rank_stride = 0u,
+    size_t chunk_off = 0u, bool skip_self = false
 ) noexcept {
-    if (!out_4q || slice_bytes == 0u) return;
-    const size_t r_stride = (rank_stride > 0u) ? rank_stride : slice_bytes;
-    const uint8_t* r_src[4]{};
-    r_src[self_rank] = slot.tx_buf + static_cast<size_t>(self_rank) * slice_bytes;
-    for (int k = 0; k < static_cast<int>(kGpuDirectRingPeers); ++k) {
-        r_src[ring_peer_rank(self_rank, k)] = slot.rx_buf[k];
-    }
-    for (int r = 0; r < 4; ++r) {
-        if (skip_self && r == self_rank) continue;
-        std::memcpy(out_4q + static_cast<size_t>(r) * r_stride + chunk_off,
-                    r_src[r], slice_bytes);
-    }
+    ring_host_scatter_ranks(slot, self_rank, slot.tx_buf + static_cast<size_t>(self_rank) * slice_bytes, out_4q,
+                            slice_bytes, rank_stride, chunk_off, skip_self);
 }
 
 // ============================================================================
@@ -2301,13 +2469,19 @@ __device__ __forceinline__ void ds41_st_rel_gpu_u32(uint32_t* p, uint32_t v) {
 #endif
 }
 
+template <int W = 4>
 __device__ __forceinline__ bool ds41_ring_slot_uses_direct_peer_flags_hbm(
     const GpuRingDevState* __restrict__ ds,
     uint32_t sidx,
     uint64_t elem_count
 ) noexcept {
+    static_assert(W == 4 || W == 3);
     if (!ds || ds->direct_mr_enabled == 0u) return false;
     const GpuDirectRingOp op = static_cast<GpuDirectRingOp>(ds->slot_op[sidx]);
+    if constexpr (W == 3) {
+        return ring3_op_uses_direct_peer_flags(
+            op, static_cast<size_t>(elem_count), static_cast<size_t>(ds->rx_capacity_bytes));
+    }
     switch (op) {
         case GpuDirectRingOp::ALLREDUCE_F32_1HOP:
         case GpuDirectRingOp::ALLREDUCE_BF16_1HOP:
@@ -2372,7 +2546,9 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
         if (lane == 0u) {
             ok = (ds41_ring_load_fault_device(ctrl) == 0u) ? 1 : 0;
         }
-        return __shfl_sync(0xFFFFFFFFu, ok, 0) != 0;
+        const bool ok_res = __shfl_sync(0xFFFFFFFFu, ok, 0) != 0;
+        __syncwarp(0xFFFFFFFFu);
+        return ok_res;
     }
 
     const uint64_t prev_seq = next_seq - static_cast<uint64_t>(kGpuDirectRingSlots);
@@ -2398,7 +2574,9 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
             if (lane == 0u) {
                 faulted = (ds41_ring_load_fault_device(ctrl) != 0u) ? 1 : 0;
             }
-            return __shfl_sync(0xFFFFFFFFu, faulted, 0) == 0;
+            const bool ok_res = __shfl_sync(0xFFFFFFFFu, faulted, 0) == 0;
+            __syncwarp(0xFFFFFFFFu);
+            return ok_res;
         }
 #ifdef DS41_RING_TEST_POLL_HOOK
         if (lane == 0u && spins == 0u && ds41_ring_test_poll_entered_ptr != nullptr) {
@@ -2459,7 +2637,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
         }
     }
     fast_state = __shfl_sync(0xFFFFFFFFu, fast_state, 0);
-    if (fast_state == 1) return true;
+    if (fast_state == 1) { __syncwarp(0xFFFFFFFFu); return true; }
     if (fast_state < 0)  return false;
 
     if (fast_state == 2) {
@@ -2476,6 +2654,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
                 ds41_st_rel_gpu_u32(&ds->fault_cached, 1u);
             }
         }
+        __syncwarp(0xFFFFFFFFu);
         return ok;
     }
 
@@ -2502,7 +2681,9 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
         }
         ok_i = (!timed_out && ds41_ld_acq_gpu_u32(&ds->fault_cached) == 0u) ? 1 : 0;
     }
-    return __shfl_sync(0xFFFFFFFFu, ok_i, 0) != 0;
+    const bool ok_res = __shfl_sync(0xFFFFFFFFu, ok_i, 0) != 0;
+    __syncwarp(0xFFFFFFFFu);
+    return ok_res;
 }
 
 // Pass 11C: Dedicated 1-warp (or 1-thread) Direct-MR send-credit wait (`<<<1, 32>>>` or `<<<1, 1>>>`).
@@ -2547,8 +2728,9 @@ static __global__ void ds41_ring_wait_send_credit_1thread_kernel(
 // Waits for send-credit on `next_seq = ds->gpu_seq_counter + 1` (WITHOUT advancing
 // `gpu_seq_counter`!), publishes `tx_base / self_rank / slot_idx / ok` into GPU-HBM
 // `ds->direct_tx_slot[desc_idx % 3]`, and when `pad_zero_count > 0` (`M % 4 != 0`)
-// zeroes Rank-3's 1..3 tail padding rows directly in-place so ALL 4 rank quarters
-// match `P13E + ring_stage_prefill_rs` 0-ULP bit-for-bit!
+// zeroes the last rank's tail padding rows (1..3 with four ranks, 1..5 with three) directly in-place so
+// ALL rank parts match `P13E + ring_stage_prefill_rs` 0-ULP bit-for-bit!
+template <int W = 4>
 static __global__ void ds41_ring_reserve_tx_slot_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuRingDevState* __restrict__ ds,
@@ -2558,7 +2740,7 @@ static __global__ void ds41_ring_reserve_tx_slot_kernel(
     uint64_t pad_zero_count = 0ull,
     float* __restrict__ d_local_q_f32 = nullptr,
     uint32_t max_spin_iters = 20000000u,
-    uint32_t pad_rank_mask = (1u << 3u),
+    uint32_t pad_rank_mask = (1u << (W - 1)),
     uint64_t seq_offset = 1ull
 ) {
     if (blockIdx.x != 0 || threadIdx.x >= 32) return;
@@ -2600,7 +2782,7 @@ static __global__ void ds41_ring_reserve_tx_slot_kernel(
     }
 
     if (ok && pad_zero_count > 0ull && pad_rank_mask != 0u) {
-        for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t r = 0u; r < static_cast<uint32_t>(W); ++r) {
             if (((pad_rank_mask >> r) & 1u) == 0u) continue;
             float* pad_dst = nullptr;
             if (sr == r) {
@@ -2608,7 +2790,7 @@ static __global__ void ds41_ring_reserve_tx_slot_kernel(
                     pad_dst = d_local_q_f32 + pad_zero_start_elem;
                 }
             } else if (tx_base != nullptr) {
-                const int peer_kr = ring_peer_index(static_cast<int>(sr), static_cast<int>(r));
+                const int peer_kr = ring_peer_index(static_cast<int>(sr), static_cast<int>(r), W);
                 pad_dst = tx_base + static_cast<uint64_t>(peer_kr) * q_elems + pad_zero_start_elem;
             }
             if (pad_dst != nullptr) {
@@ -2880,15 +3062,15 @@ inline bool ring_p41a_staged_epilogue(
     const Hooks& hooks, bool binv, const float* src, const __nv_bfloat16* h4,
     const float* post, const float* comb, const float* mix, const __nv_bfloat16* norm,
     __nv_bfloat16* out, float* rsqrt, __nv_bfloat16* x, uint8_t* fp8, uint8_t* sc,
-    void* scratch, int rows, int hidden, float eps, cudaStream_t stream, uint32_t seq, bool* ran
+    void* scratch, int rows, int hidden, float eps, RingArSite site, cudaStream_t stream, uint32_t seq, bool* ran
 ) {
     static const bool enabled = ring_p41a_enabled(std::getenv("DS41_P41A_FUSED_TX"));
     uint32_t flags = 0;
-    const auto kind = enabled && src && ran ? ring_p41a_stage_op(hooks, binv, rows, hidden, flags)
+    const auto kind = enabled && src && ran ? ring_p41a_stage_op(hooks, binv, rows, hidden, site, flags)
                                            : GpuDirectRingOp::NONE;
     if (kind == GpuDirectRingOp::NONE) {
         return hooks.allreduce_f32_fused_mhc_epilogue(src, h4, post, comb, mix, norm,
-            out, rsqrt, x, fp8, sc, scratch, rows, hidden, eps, stream, seq, ran);
+            out, rsqrt, x, fp8, sc, scratch, rows, hidden, eps, site, stream, seq, ran);
     }
     // A launch or finish failure after this point must never resubmit TX.
     *ran = true;
@@ -2901,13 +3083,15 @@ inline bool ring_p41a_staged_epilogue(
     if (cudaPeekAtLastError() != cudaSuccess) return false;
     return hooks.direct_mr_finish_fused_mhc_epilogue(h4, post, comb, mix, norm,
         out, rsqrt, x, fp8, sc, scratch, rows, hidden, eps,
-        kind == GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, stream);
+        kind == GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, site, stream);
 }
 
 // Pass 6E/11C Prefill ReduceScatter TX staging kernel:
 //   Copies ONLY the 3 remote peers' quarters `Q_{self_rank ^ (k+1)}[chunk_off .. chunk_off + chunk_cnt)`
 //   into `slot->dev_tx_buf + k * chunk_cnt * sizeof(float)` (skipping own quarter `Q_self`!).
 //   Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+//   With three ranks (`W == 3`) there are two peers, in the order of ring_peer_rank(self, k, 3).
+template <int W = 4>
 static __global__ void ds41_ring_stage_prefill_rs_f32_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const float* __restrict__ d_in,
@@ -2939,44 +3123,73 @@ static __global__ void ds41_ring_stage_prefill_rs_f32_kernel(
 
     const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    const uint64_t total_copy = 3ull * chunk_cnt;
+    constexpr uint64_t kPeers = static_cast<uint64_t>(W - 1);
+    const uint64_t total_copy = kPeers * chunk_cnt;
 
     const bool aligned16 =
         (((reinterpret_cast<uintptr_t>(d_in) | reinterpret_cast<uintptr_t>(tx_base)) & 15u) == 0u) &&
         ((q_elems & 3ull) == 0ull) && ((chunk_off & 3ull) == 0ull) && ((chunk_cnt & 3ull) == 0ull);
     if (aligned16) {
         const uint64_t chunk_v4 = chunk_cnt >> 2;
-        const uint64_t total_v4 = 3ull * chunk_v4;
+        const uint64_t total_v4 = kPeers * chunk_v4;
         float4* __restrict__ d4 = reinterpret_cast<float4*>(tx_base);
-        const float4* __restrict__ s0 = reinterpret_cast<const float4*>(d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 0)) * q_elems + chunk_off);
-        const float4* __restrict__ s1 = reinterpret_cast<const float4*>(d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 1)) * q_elems + chunk_off);
-        const float4* __restrict__ s2 = reinterpret_cast<const float4*>(d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 2)) * q_elems + chunk_off);
+        const float4* __restrict__ s0 = reinterpret_cast<const float4*>(d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 0, W)) * q_elems + chunk_off);
+        const float4* __restrict__ s1 = reinterpret_cast<const float4*>(d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 1, W)) * q_elems + chunk_off);
+        const float4* __restrict__ s2 = nullptr;
+        if constexpr (W == 4) s2 = reinterpret_cast<const float4*>(d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 2)) * q_elems + chunk_off);
         for (uint64_t idx = tid; idx < total_v4; idx += stride) {
             const uint64_t k = idx / chunk_v4;
             const uint64_t j = idx - k * chunk_v4;
-            const float4* src = (k == 0ull) ? s0 : ((k == 1ull) ? s1 : s2);
+            const float4* src = (k == 0ull) ? s0 : ((W == 3 || k == 1ull) ? s1 : s2);
             __stcg(d4 + idx, src[j]);
         }
     } else {
-        const float* __restrict__ s0 = d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 0)) * q_elems + chunk_off;
-        const float* __restrict__ s1 = d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 1)) * q_elems + chunk_off;
-        const float* __restrict__ s2 = d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 2)) * q_elems + chunk_off;
+        const float* __restrict__ s0 = d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 0, W)) * q_elems + chunk_off;
+        const float* __restrict__ s1 = d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 1, W)) * q_elems + chunk_off;
+        const float* __restrict__ s2 = nullptr;
+        if constexpr (W == 4) s2 = d_in + static_cast<uint64_t>(ring_peer_rank(self_rank, 2)) * q_elems + chunk_off;
         for (uint64_t idx = tid; idx < total_copy; idx += stride) {
             const uint64_t k = idx / chunk_cnt;
             const uint64_t j = idx - k * chunk_cnt;
-            const float* src = (k == 0ull) ? s0 : ((k == 1ull) ? s1 : s2);
+            const float* src = (k == 0ull) ? s0 : ((W == 3 || k == 1ull) ? s1 : s2);
             __stcg(tx_base + idx, src[j]);
         }
     }
 }
 
+// Three ranks: tells the proxy that nobody will read the slot of `target_seq - 1` again, so peers may
+// write its next payload. Every consumer starts with a wait on its op, and ops are read in stream
+// order, so the readers of the previous op have finished by now. An op that is read on a second stream
+// has to be joined before the wait for the op after it. Relaxed is enough: those readers were earlier
+// kernels. Call from one thread. No code at W == 4, where the proxy does not use the field.
+//
+// Only the slot right before is released, so every op has to be read on the GPU. A rank that reads op s
+// on the GPU and op s + 1 on the host must first sync the stream and release s itself. Otherwise nobody
+// does, and op s + 3 times out. No engine path mixes the two: host collectives use the peer links.
+template <int W>
+__device__ __forceinline__ void ds41_ring_release_prev_slot(
+    GpuDirectRingControl* __restrict__ ctrl, const GpuDirectRingSlot* __restrict__ slot, uint64_t target_seq
+) {
+    if constexpr (W == 3) {
+        const uint32_t sidx = static_cast<uint32_t>(slot - ctrl->slots);
+        uint64_t* const p = &ctrl->slots[sidx == 0u ? kGpuDirectRingSlots - 1u : sidx - 1u].rx_consumed_seq;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p), "l"(target_seq - 1ull) : "memory");
+#else
+        *reinterpret_cast<volatile uint64_t*>(p) = target_seq - 1ull;
+#endif
+    }
+}
+
 // Device helper: polls `slot->cpu_done_seq >= target_seq` (legacy / fallback path).
+template <int W = 4>
 __device__ __forceinline__ bool ds41_ring_wait_done_device(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuDirectRingSlot* __restrict__ slot,
     uint64_t target_seq,
     uint32_t max_spin_iters
 ) {
+    ds41_ring_release_prev_slot<W>(ctrl, slot, target_seq);
     if (ds41_ring_load_fault_device(ctrl) != 0u) {
         return false;
     }
@@ -3009,6 +3222,8 @@ __device__ __forceinline__ bool ds41_ring_wait_done_device(
 // Zero CPU RX wait, zero RMW atomic bouncing!
 // Tuned spin cadence for 1-thread wait: 16 ns (spins < 4096 -> sub-0.5us wakeup from 1 thread),
 // then 256 ns (spins < 16384), then 1024 ns.
+// `W == 3` has two peers: `dual_p2` is ignored and peer 2's flag, which nobody writes, is not read.
+template <int W = 4>
 __device__ __forceinline__ bool ds41_ring_wait_peer_flags_device(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuDirectRingSlot* __restrict__ slot,
@@ -3020,6 +3235,7 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_device(
     uint32_t min_sleep_ns = 16u,
     bool require_local_aux = false
 ) {
+    ds41_ring_release_prev_slot<W>(ctrl, slot, target_seq);
     if (ds41_ring_load_fault_device(ctrl) != 0u) {
         return false;
     }
@@ -3029,8 +3245,9 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_device(
                          (!dual_p0 || ring_seq_reached(ds41_ld_acq_sys_u64(&slot->peer_rx_flag[0][1].seq), target_seq));
         const bool ok1 = ring_seq_reached(ds41_ld_acq_sys_u64(&slot->peer_rx_flag[1][0].seq), target_seq) &&
                          (!dual_p1 || ring_seq_reached(ds41_ld_acq_sys_u64(&slot->peer_rx_flag[1][1].seq), target_seq));
-        const bool ok2 = ring_seq_reached(ds41_ld_acq_sys_u64(&slot->peer_rx_flag[2][0].seq), target_seq) &&
-                         (!dual_p2 || ring_seq_reached(ds41_ld_acq_sys_u64(&slot->peer_rx_flag[2][1].seq), target_seq));
+        const bool ok2 = W == 3 ||
+                         (ring_seq_reached(ds41_ld_acq_sys_u64(&slot->peer_rx_flag[2][0].seq), target_seq) &&
+                          (!dual_p2 || ring_seq_reached(ds41_ld_acq_sys_u64(&slot->peer_rx_flag[2][1].seq), target_seq)));
         const bool ok_aux = (!require_local_aux) ||
                             ring_seq_reached(ds41_ld_acq_sys_u64(&slot->local_aux_ready_seq), target_seq);
         if (ok0 && ok1 && ok2 && ok_aux) {
@@ -3178,13 +3395,28 @@ __device__ __forceinline__ void ds41_ring_wait_l2_prefetch_rows_warps(
     }
 }
 
+// Holds a worker warp until round 1 is done (returns true) or the whole wait is over (false). Warp 0 sets both flags,
+// and it always sets `s_wait_done` in the end, so this cannot wait longer than warp 0 does.
+__device__ __forceinline__ bool ds41_ring_wait_l2_prefetch_hold(const uint32_t* s_r1_done, const uint32_t* s_wait_done) {
+    const uint32_t lane = threadIdx.x & 31u;
+    for (;;) {
+        uint32_t state = 0u;
+        if (lane == 0u) state = ds41_ring_cta_flag_load(s_wait_done) != 0u ? 2u : ds41_ring_cta_flag_load(s_r1_done);
+        state = __shfl_sync(0xFFFFFFFFu, state, 0);
+        if (state != 0u) return state == 1u;
+        __nanosleep(64u);
+    }
+}
+
 // Pass 11C/14A: Warp-0 parallel Direct-MR peer-flag wait!
 // Lanes 0..6 each poll their OWN dedicated 128B cache-line flag via `ld.acquire.sys`
 // simultaneously in ONE NVLink-C2C RTT while lane 7 polls `ctrl->fault` (zero serialized
 // C2C stalls, zero cross-SM snoop contention!). When `pf_ptr0`/`pf_ptr1` are provided
 // (1-warp launch), idle lanes 8..31 cooperatively issue paced 48-line L2 prefetch bursts
 // between poll checks, exiting immediately on completion! Must be called by all 32 lanes of warp 0.
-template<bool LatchReady = false>
+// `W == 3` has two peers: lanes 4 and 5 stay idle and `dual_p2` is ignored.
+// `MarkAux` sets the CTA flag `s_aux_ready` as soon as `local_aux_ready_seq` arrives (needs `require_local_aux`).
+template<bool LatchReady = false, int W = 4, bool MarkAux = false>
 __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
     GpuDirectRingControl* __restrict__ ctrl,
     GpuDirectRingSlot* __restrict__ slot,
@@ -3198,16 +3430,18 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
     const void* pf_ptr0 = nullptr,
     size_t pf_bytes0 = 0u,
     const void* pf_ptr1 = nullptr,
-    size_t pf_bytes1 = 0u
+    size_t pf_bytes1 = 0u,
+    uint32_t* s_aux_ready = nullptr
 ) {
     const unsigned lane = threadIdx.x & 31u;
+    if (W == 3 && lane == 0u) ds41_ring_release_prev_slot<W>(ctrl, slot, target_seq);
     const uint64_t* flag_ptr = nullptr;
     if (lane == 0u)      flag_ptr = &slot->peer_rx_flag[0][0].seq;
     else if (lane == 1u) flag_ptr = dual_p0 ? &slot->peer_rx_flag[0][1].seq : nullptr;
     else if (lane == 2u) flag_ptr = &slot->peer_rx_flag[1][0].seq;
     else if (lane == 3u) flag_ptr = dual_p1 ? &slot->peer_rx_flag[1][1].seq : nullptr;
-    else if (lane == 4u) flag_ptr = &slot->peer_rx_flag[2][0].seq;
-    else if (lane == 5u) flag_ptr = dual_p2 ? &slot->peer_rx_flag[2][1].seq : nullptr;
+    else if (W == 4 && lane == 4u) flag_ptr = &slot->peer_rx_flag[2][0].seq;
+    else if (W == 4 && lane == 5u) flag_ptr = dual_p2 ? &slot->peer_rx_flag[2][1].seq : nullptr;
     else if (lane == 6u) flag_ptr = require_local_aux ? &slot->local_aux_ready_seq : nullptr;
 
     const size_t pf_c0 = (pf_ptr0 && pf_bytes0 > 0u)
@@ -3231,6 +3465,9 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
         int my_fault = 0;
         if (!my_ready) {
             my_ready = ring_seq_reached(ds41_ld_acq_sys_u64(flag_ptr), target_seq);
+            if constexpr (MarkAux) {
+                if (lane == 6u && my_ready) ds41_ring_cta_flag_store(s_aux_ready, 1u);
+            }
         } else if (lane == 7u && (spins & 15u) == 0u) {
             my_fault = ds41_ring_load_fault_device(ctrl) != 0u;
         }
@@ -3274,10 +3511,28 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
     }
 }
 
+// Three ranks, one thread: waits until the parts of both peers of a `PREFILL_RS_F32_TO_BF16` op are in rx_buf.
+// With Direct-MR the NIC writes one flag per peer and rail, and the proxy never writes `cpu_done_seq`. Both
+// waits below also release the RX slot of the op before (ds41_ring_release_prev_slot).
+__device__ __forceinline__ bool ds41_ring_wait_prefill_rs3_device(
+    GpuDirectRingControl* __restrict__ ctrl, const GpuRingDevState* __restrict__ ds,
+    GpuDirectRingSlot* __restrict__ slot, uint32_t sidx, uint64_t elem_count, uint64_t seq, uint32_t max_spin_iters
+) {
+    if ((ds ? ds->direct_mr_enabled : ctrl->direct_mr_enabled) == 0u) {
+        return ds41_ring_wait_done_device<3>(ctrl, slot, seq, max_spin_iters);
+    }
+    const bool dual = ring_use_dual_rail(
+        static_cast<size_t>(elem_count) * sizeof(float), ds ? ds->slot_flags[sidx] : slot->flags,
+        (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u,
+        static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes));
+    return ds41_ring_wait_peer_flags_device<3>(ctrl, slot, seq, dual, dual, false, max_spin_iters);
+}
+
 // 1-warp (or 1-thread) wait kernel for overlapped prefill `PREFILL_RS_F32_TO_BF16`:
 //   Uses ONLY 1 warp on 1 SM so 47/48 SMs stay 100% free for concurrent W2 Tensor Core GEMMs!
 //   `seq_lag` supports 2-stage 3-slot software pipelining (`seq = gpu_seq_counter - seq_lag`).
 //   Pass 11C: caches fault status into GPU-HBM `ds->fault_cached` + parallel warp-0 polling!
+template <int W = 4>
 static __global__ void ds41_ring_wait_ready_1thread_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint64_t elem_count,
@@ -3286,6 +3541,15 @@ static __global__ void ds41_ring_wait_ready_1thread_kernel(
     GpuRingDevState* __restrict__ ds = nullptr
 ) {
     if (blockIdx.x != 0) return;
+    if constexpr (W == 3) {
+        if (threadIdx.x != 0 || (ds && ds->fault_cached != 0u)) return;
+        ds41_ring_ensure_ds_cfg(ctrl, ds);
+        const uint64_t seq = (ds ? ds->gpu_seq_counter : (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter))) - seq_lag;
+        const uint32_t sidx = ring_slot_index(seq, ds ? ds->initial_seq : ctrl->initial_seq);
+        const bool ok = ds41_ring_wait_prefill_rs3_device(ctrl, ds, &ctrl->slots[sidx], sidx, elem_count, seq, max_spin_iters);
+        if (ds) ds->fault_cached = ok ? 0u : 1u;
+        return;
+    }
     if (blockDim.x >= 32) {
         if (threadIdx.x >= 32) return;
         if (ds && ds->fault_cached != 0u) return;
@@ -3340,6 +3604,7 @@ static __global__ void ds41_ring_wait_ready_1thread_kernel(
 // Reads immutable `(w2_decoupled_tx_ok[band_slot], w2_decoupled_seq[band_slot])`
 // published before `sp_w2_ev_[band_slot]` and writes stream-private
 // `w2_decoupled_rx_ok[band_slot]`, NEVER racing on `gpu_seq_counter` or `fault_cached`.
+template <int W = 4>
 static __global__ void ds41_ring_wait_ready_band_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint64_t elem_count,
@@ -3364,6 +3629,12 @@ static __global__ void ds41_ring_wait_ready_band_kernel(
     const uint64_t seq = ds->w2_decoupled_seq[band_slot];
     const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
     GpuDirectRingSlot* slot = &ctrl->slots[sidx];
+    if constexpr (W == 3) {
+        if (threadIdx.x != 0) return;
+        ds->w2_decoupled_rx_ok[band_slot] =
+            ds41_ring_wait_prefill_rs3_device(ctrl, ds, slot, sidx, elem_count, seq, max_spin_iters) ? 1u : 0u;
+        return;
+    }
     const bool direct_ok = ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, elem_count);
     bool ok = false;
     if (direct_ok) {
@@ -3411,6 +3682,7 @@ __device__ __forceinline__ void ring_start_pdl_consumer(uint32_t flags) {
 // Kimi-Fast wait-warp L2 prefetch `(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1)` (0-ULP!).
 // `pf2` is prefetched after both spans, by warps 1..7 only: it needs span 0 or 1 and more than one
 // warp, and the compact wait (`DS41_P41A_COMPACT_WAIT=1`) ignores it.
+template <int W = 4>
 static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint64_t wire_bytes_per_peer,
@@ -3447,8 +3719,8 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
                 const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
                 const uint32_t sidx = ring_slot_index(seq, init_seq);
                 GpuDirectRingSlot* slot = &ctrl->slots[sidx];
-                const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, wire_bytes_per_peer)
-                                          : ring_slot_uses_direct_peer_flags(ctrl, slot);
+                const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, wire_bytes_per_peer)
+                                          : ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot);
                 bool ok = false;
                 const bool trace = threadIdx.x == 0 && ds && ds->profile_decode_wait && !seq_lag;
                 if (trace) ds->wait_begin_ns = ring_timer_ns();
@@ -3459,13 +3731,13 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
                     const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
                     const bool dual = ring_use_dual_rail(
                         static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_on, rsbal_min);
-                    ok = ds41_ring_wait_peer_flags_warp_device<true>(
+                    ok = ds41_ring_wait_peer_flags_warp_device<true, W>(
                         ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                         multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                         multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
                 } else {
                     int done_ok = 0;
-                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                     ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
                 }
                 if (trace && ok) {
@@ -3494,17 +3766,17 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
     const uint32_t sidx = ring_slot_index(seq, init_seq);
     GpuDirectRingSlot* slot = &ctrl->slots[sidx];
     bool ok = false;
-    if (ds ? ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, wire_bytes_per_peer)
-           : ring_slot_uses_direct_peer_flags(ctrl, slot)) {
+    if (ds ? ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, wire_bytes_per_peer)
+           : ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
         const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
         const bool rsbal_on = (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u;
         const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
         const bool dual = ring_use_dual_rail(
             static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_on, rsbal_min);
-        ok = ds41_ring_wait_peer_flags_device(
+        ok = ds41_ring_wait_peer_flags_device<W>(
             ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
     } else {
-        ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters);
+        ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters);
     }
     if (ds) ds->fault_cached = ok ? 0u : 1u;
 }
@@ -3512,6 +3784,9 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
 // Pass 9B/11A/11C/14A: Dedicated 1-warp (or multi-warp w/ wait-warp L2 prefetch) wait kernel
 // for 2-round `RS_F32_AG_BF16_2ROUND`! Handles per-peer dual-rail quarter thresholds +
 // `require_local_aux=true` + legacy fallback + optional Kimi-Fast wait-warp L2 prefetch.
+// `L2pfAfterR1` keeps the prefetch warps idle until the first round is received and reduced. Before that the proxy
+// reads three operands per element from the same DRAM, afterwards only the wire is busy.
+template <int W = 4, bool L2pfAfterR1 = false>
 static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint64_t elem_count,
@@ -3530,8 +3805,12 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
         const bool multi_warp_pf = has_pf && (blockDim.x >= 64) &&
             !ring_p41a_compact(ds, seq_lag, elem_count, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND);
         __shared__ uint32_t s_wait_done;
+        __shared__ uint32_t s_r1_done;
         if (multi_warp_pf) {
             if (threadIdx.x == 0) s_wait_done = 0u;
+            if constexpr (L2pfAfterR1) {
+                if (threadIdx.x == 0) s_r1_done = 0u;
+            }
             __syncthreads();
         } else if (threadIdx.x >= 32) {
             return;
@@ -3544,28 +3823,31 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                 const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
                 const uint32_t sidx = ring_slot_index(seq, init_seq);
                 GpuDirectRingSlot* slot = &ctrl->slots[sidx];
-                const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, elem_count)
-                                          : ring_slot_uses_direct_peer_flags(ctrl, slot);
+                const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, elem_count)
+                                          : ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot);
                 bool ok = false;
                 const bool trace = threadIdx.x == 0 && ds && ds->profile_decode_wait && !seq_lag;
                 if (trace) ds->wait_begin_ns = ring_timer_ns();
                 if (direct_ok) {
-                    const RingQuarterPartition qp = ring_make_quarter_partition(static_cast<size_t>(elem_count));
+                    const RingRankPartition<W> qp(static_cast<size_t>(elem_count));
                     const int self_rank = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
                     const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
                     if (ds && !seq_lag) ring_start_pdl_consumer(sflags);
                     const bool rsbal_on = (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u;
                     const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
-                    const bool d0 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 0)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-                    const bool d1 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 1)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-                    const bool d2 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 2)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-                    ok = ds41_ring_wait_peer_flags_warp_device<true>(
+                    const bool d0 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 0, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+                    const bool d1 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 1, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+                    const bool d2 = W == 4 && ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 2)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+                    ok = ds41_ring_wait_peer_flags_warp_device<true, W, L2pfAfterR1>(
                         ctrl, slot, seq, d0, d1, d2, max_spin_iters, 16u, /*require_local_aux=*/true,
                         multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
-                        multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
+                        multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1, &s_r1_done);
                 } else {
+                    if constexpr (L2pfAfterR1) { // this path does not report the rounds
+                        if (threadIdx.x == 0) ds41_ring_cta_flag_store(&s_r1_done, 1u);
+                    }
                     int done_ok = 0;
-                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                    if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                     ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
                 }
                 if (trace && ok) {
@@ -3578,8 +3860,15 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                 ds41_ring_cta_flag_store(&s_wait_done, 1u);
             }
         } else {
-            if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
-                ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
+            if constexpr (L2pfAfterR1) {
+                if (ds41_ring_wait_l2_prefetch_hold(&s_r1_done, &s_wait_done) &&
+                    !ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done)) {
+                    ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
+                }
+            } else {
+                if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
+                    ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
+            }
         }
         if (multi_warp_pf) {
             __syncthreads();
@@ -3594,22 +3883,45 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
     const uint32_t sidx = ring_slot_index(seq, init_seq);
     GpuDirectRingSlot* slot = &ctrl->slots[sidx];
     bool ok = false;
-    if (ds ? ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, elem_count)
-           : ring_slot_uses_direct_peer_flags(ctrl, slot)) {
-        const RingQuarterPartition qp = ring_make_quarter_partition(static_cast<size_t>(elem_count));
+    if (ds ? ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, elem_count)
+           : ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
+        const RingRankPartition<W> qp(static_cast<size_t>(elem_count));
         const int self_rank = static_cast<int>(ds ? ds->self_rank : ctrl->self_rank);
         const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
         const bool rsbal_on = (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u;
         const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
-        const bool d0 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 0)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-        const bool d1 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 1)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-        const bool d2 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 2)] * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-        ok = ds41_ring_wait_peer_flags_device(
+        const bool d0 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 0, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+        const bool d1 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 1, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+        const bool d2 = W == 4 && ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 2)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+        ok = ds41_ring_wait_peer_flags_device<W>(
             ctrl, slot, seq, d0, d1, d2, max_spin_iters, 16u, /*require_local_aux=*/true);
     } else {
-        ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters);
+        ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters);
     }
     if (ds) ds->fault_cached = ok ? 0u : 1u;
+}
+
+// Rank 3's operand, element `i` behind `base`. At W == 3 there is no such rank and `base` is null: no
+// address is formed, nothing is loaded and the value is unused.
+template <int W, typename T>
+__device__ __forceinline__ T ds41_ring_ldcv_rank3(const T* base, uint64_t i) {
+    if constexpr (W == 4) return __ldcv(base + i);
+    else return T{};
+}
+
+// The same for four FP32 values that start at element `i`.
+template <int W>
+__device__ __forceinline__ float4 ds41_ring_ldcv_rank3_f32x4(const float* base, uint64_t i) {
+    if constexpr (W == 4) return __ldcv(reinterpret_cast<const float4*>(base + i));
+    else return float4{};
+}
+
+// The one FP32 summation order: (r0 + r1) + (r2 + r3), or (r0 + r1) + r2 for three ranks. A
+// missing operand is left out instead of being added as +0.0f, which would turn -0 into +0.
+template <int W>
+__device__ __forceinline__ float ds41_ring_canonical_sum(float r0, float r1, float r2, float r3) {
+    if constexpr (W == 4) return __fadd_rn(__fadd_rn(r0, r1), __fadd_rn(r2, r3));
+    else return __fadd_rn(__fadd_rn(r0, r1), r2);
 }
 
 // Pass 6E/11A/11C Overlapped Prefill RS Reduce + RNE BF16 Pack kernel (launched right after 1-thread wait!):
@@ -3617,6 +3929,7 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
 //   3 peer quarters via `__ldcv` from coherent `HOST_NUMA` `rx_buf[0..2]`,
 //   computes exact canonical `((r0+r1)+(r2+r3))` via `__fadd_rn`, and writes `__float2bfloat16_rn`!
 //   Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+template <int W = 4>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const float* __restrict__ d_in,
@@ -3629,15 +3942,16 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
 ) {
     int self_rank = 0;
     const float* r[4];
+    if constexpr (W == 3) r[3] = nullptr;
     if (ds) {
         if (ds->fault_cached != 0u) return;
         const uint64_t seq = ds->gpu_seq_counter - seq_lag;
         const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
         self_rank = static_cast<int>(ds->self_rank);
         r[self_rank] = d_in + static_cast<uint64_t>(self_rank) * q_elems + chunk_off;
-        r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][0]);
-        r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][1]);
-        r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
+        r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][0]);
+        r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][1]);
+        if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
     } else {
         __shared__ int s_ok;
         if (threadIdx.x == 0) {
@@ -3651,9 +3965,9 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
         self_rank = static_cast<int>(ctrl->self_rank);
 
         r[self_rank] = d_in + static_cast<uint64_t>(self_rank) * q_elems + chunk_off;
-        r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(slot->dev_rx_buf[0]);
-        r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(slot->dev_rx_buf[1]);
-        r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(slot->dev_rx_buf[2]);
+        r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(slot->dev_rx_buf[0]);
+        r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(slot->dev_rx_buf[1]);
+        if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(slot->dev_rx_buf[2]);
     }
 
     __nv_bfloat16* __restrict__ dst = d_out_bf16 + chunk_off;
@@ -3676,11 +3990,11 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
             const float4 v0 = __ldcv(r0v + i);
             const float4 v1 = __ldcv(r1v + i);
             const float4 v2 = __ldcv(r2v + i);
-            const float4 v3 = __ldcv(r3v + i);
-            const float s0 = __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(v2.x, v3.x));
-            const float s1 = __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(v2.y, v3.y));
-            const float s2 = __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(v2.z, v3.z));
-            const float s3 = __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(v2.w, v3.w));
+            const float4 v3 = ds41_ring_ldcv_rank3<W>(r3v, i);
+            const float s0 = ds41_ring_canonical_sum<W>(v0.x, v1.x, v2.x, v3.x);
+            const float s1 = ds41_ring_canonical_sum<W>(v0.y, v1.y, v2.y, v3.y);
+            const float s2 = ds41_ring_canonical_sum<W>(v0.z, v1.z, v2.z, v3.z);
+            const float s3 = ds41_ring_canonical_sum<W>(v0.w, v1.w, v2.w, v3.w);
             const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
             const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
             uint2 pack{};
@@ -3693,8 +4007,8 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
             const float v0 = __ldcv(r[0] + i);
             const float v1 = __ldcv(r[1] + i);
             const float v2 = __ldcv(r[2] + i);
-            const float v3 = __ldcv(r[3] + i);
-            const float sum = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3));
+            const float v3 = ds41_ring_ldcv_rank3<W>(r[3], i);
+            const float sum = ds41_ring_canonical_sum<W>(v0, v1, v2, v3);
             dst[i] = __float2bfloat16_rn(sum);
         }
     }
@@ -3707,6 +4021,7 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
 //   - Supports BOTH contiguous output (`dst_row_stride == 0`) AND direct stitch-free
 //     strided output (`dst_row_stride > 0`, with optional Split-AB `d_out_bf16_b` at
 //     `row >= split_ma_sp`), completely eliminating `rt_sp_stitch_nbands_bf16_kernel`!
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
     const float* __restrict__ r0,
     const float* __restrict__ r1,
@@ -3744,11 +4059,11 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                 const float4 v0 = __ldcv(r0v + i);
                 const float4 v1 = __ldcv(r1v + i);
                 const float4 v2 = __ldcv(r2v + i);
-                const float4 v3 = __ldcv(r3v + i);
-                const float s0 = __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(v2.x, v3.x));
-                const float s1 = __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(v2.y, v3.y));
-                const float s2 = __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(v2.z, v3.z));
-                const float s3 = __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(v2.w, v3.w));
+                const float4 v3 = ds41_ring_ldcv_rank3<W>(r3v, i);
+                const float s0 = ds41_ring_canonical_sum<W>(v0.x, v1.x, v2.x, v3.x);
+                const float s1 = ds41_ring_canonical_sum<W>(v0.y, v1.y, v2.y, v3.y);
+                const float s2 = ds41_ring_canonical_sum<W>(v0.z, v1.z, v2.z, v3.z);
+                const float s3 = ds41_ring_canonical_sum<W>(v0.w, v1.w, v2.w, v3.w);
                 const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
                 const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
                 uint2 pack{};
@@ -3766,11 +4081,11 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                 const float4 v0 = __ldcv(r0v + i);
                 const float4 v1 = __ldcv(r1v + i);
                 const float4 v2 = __ldcv(r2v + i);
-                const float4 v3 = __ldcv(r3v + i);
-                const float s0 = __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(v2.x, v3.x));
-                const float s1 = __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(v2.y, v3.y));
-                const float s2 = __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(v2.z, v3.z));
-                const float s3 = __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(v2.w, v3.w));
+                const float4 v3 = ds41_ring_ldcv_rank3<W>(r3v, i);
+                const float s0 = ds41_ring_canonical_sum<W>(v0.x, v1.x, v2.x, v3.x);
+                const float s1 = ds41_ring_canonical_sum<W>(v0.y, v1.y, v2.y, v3.y);
+                const float s2 = ds41_ring_canonical_sum<W>(v0.z, v1.z, v2.z, v3.z);
+                const float s3 = ds41_ring_canonical_sum<W>(v0.w, v1.w, v2.w, v3.w);
                 const __nv_bfloat162 b01 = __floats2bfloat162_rn(s0, s1);
                 const __nv_bfloat162 b23 = __floats2bfloat162_rn(s2, s3);
                 uint2 pack{};
@@ -3791,8 +4106,8 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
             const float v0 = __ldcv(r0 + i);
             const float v1 = __ldcv(r1 + i);
             const float v2 = __ldcv(r2 + i);
-            const float v3 = __ldcv(r3 + i);
-            const float sum = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3));
+            const float v3 = ds41_ring_ldcv_rank3<W>(r3, i);
+            const float sum = ds41_ring_canonical_sum<W>(v0, v1, v2, v3);
             const __nv_bfloat16 bv = __float2bfloat16_rn(sum);
             if (!strided) {
                 d_out_bf16[i] = bv;
@@ -3810,6 +4125,7 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
     }
 }
 
+template <int W = 4>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const float* __restrict__ d_local_q_f32,
@@ -3825,15 +4141,16 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
 ) {
     int self_rank = 0;
     const float* r[4];
+    if constexpr (W == 3) r[3] = nullptr;
     if (ds) {
         if (ds->fault_cached != 0u) return;
         const uint64_t seq = ds->gpu_seq_counter - seq_lag;
         const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
         self_rank = static_cast<int>(ds->self_rank);
         r[self_rank] = d_local_q_f32;
-        r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][0]);
-        r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][1]);
-        r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
+        r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][0]);
+        r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][1]);
+        if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
     } else {
         __shared__ int s_ok;
         if (threadIdx.x == 0) {
@@ -3846,12 +4163,12 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
         GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
         self_rank = static_cast<int>(ctrl->self_rank);
         r[self_rank] = d_local_q_f32;
-        r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(slot->dev_rx_buf[0]);
-        r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(slot->dev_rx_buf[1]);
-        r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(slot->dev_rx_buf[2]);
+        r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(slot->dev_rx_buf[0]);
+        r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(slot->dev_rx_buf[1]);
+        if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(slot->dev_rx_buf[2]);
     }
 
-    ds41_ring_reduce_rs_f32_to_bf16_direct_body(
+    ds41_ring_reduce_rs_f32_to_bf16_direct_body<W>(
         r[0], r[1], r[2], r[3],
         d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp);
 }
@@ -3859,6 +4176,7 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
 // FlashOverlap Decoupled W2 TX per-band reduce kernel: isolated from the legacy
 // coupled kernel above (zero OFF-path branch/parameter impact) while sharing the
 // exact same 0-ULP canonical reduction body!
+template <int W = 4>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     const float* __restrict__ d_local_q_f32,
     __nv_bfloat16* __restrict__ d_out_bf16,
@@ -3877,17 +4195,19 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
     const int self_rank = static_cast<int>(ds->self_rank);
     const float* r[4];
+    if constexpr (W == 3) r[3] = nullptr;
     r[self_rank] = d_local_q_f32;
-    r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][0]);
-    r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][1]);
-    r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
-    ds41_ring_reduce_rs_f32_to_bf16_direct_body(
+    r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][0]);
+    r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][1]);
+    if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
+    ds41_ring_reduce_rs_f32_to_bf16_direct_body<W>(
         r[0], r[1], r[2], r[3],
         d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp);
 }
 
 // Vectorized 128-bit `float4` `__ldcv` 4-way canonical FP32 AllReduce body (rank-ordered inputs):
 //   Strictly 0-ULP canonical `((r0 + r1) + (r2 + r3))` via `__fadd_rn` + scalar tail.
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_reduce4_f32_ordered_body(
     const float* __restrict__ r0,
     const float* __restrict__ r1,
@@ -3920,12 +4240,12 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_ordered_body(
             const float4 v0 = __ldcv(r0v + i);
             const float4 v1 = __ldcv(r1v + i);
             const float4 v2 = __ldcv(r2v + i);
-            const float4 v3 = __ldcv(r3v + i);
+            const float4 v3 = ds41_ring_ldcv_rank3<W>(r3v, i);
             float4 s;
-            s.x = __fadd_rn(__fadd_rn(v0.x, v1.x), __fadd_rn(v2.x, v3.x));
-            s.y = __fadd_rn(__fadd_rn(v0.y, v1.y), __fadd_rn(v2.y, v3.y));
-            s.z = __fadd_rn(__fadd_rn(v0.z, v1.z), __fadd_rn(v2.z, v3.z));
-            s.w = __fadd_rn(__fadd_rn(v0.w, v1.w), __fadd_rn(v2.w, v3.w));
+            s.x = ds41_ring_canonical_sum<W>(v0.x, v1.x, v2.x, v3.x);
+            s.y = ds41_ring_canonical_sum<W>(v0.y, v1.y, v2.y, v3.y);
+            s.z = ds41_ring_canonical_sum<W>(v0.z, v1.z, v2.z, v3.z);
+            s.w = ds41_ring_canonical_sum<W>(v0.w, v1.w, v2.w, v3.w);
             if (df4) df4[i] = s;
             if (db2) {
                 const __nv_bfloat162 b01 = __floats2bfloat162_rn(s.x, s.y);
@@ -3940,8 +4260,8 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_ordered_body(
             const float v0 = __ldcv(r0 + i);
             const float v1 = __ldcv(r1 + i);
             const float v2 = __ldcv(r2 + i);
-            const float v3 = __ldcv(r3 + i);
-            const float sum = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3));
+            const float v3 = ds41_ring_ldcv_rank3<W>(r3, i);
+            const float sum = ds41_ring_canonical_sum<W>(v0, v1, v2, v3);
             if (out_f32)  out_f32[i]  = sum;
             if (out_bf16) out_bf16[i] = __float2bfloat16_rn(sum);
         }
@@ -3950,14 +4270,15 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_ordered_body(
             const float v0 = __ldcv(r0 + i);
             const float v1 = __ldcv(r1 + i);
             const float v2 = __ldcv(r2 + i);
-            const float v3 = __ldcv(r3 + i);
-            const float sum = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3));
+            const float v3 = ds41_ring_ldcv_rank3<W>(r3, i);
+            const float sum = ds41_ring_canonical_sum<W>(v0, v1, v2, v3);
             if (out_f32)  out_f32[i]  = sum;
             if (out_bf16) out_bf16[i] = __float2bfloat16_rn(sum);
         }
     }
 }
 
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_reduce4_f32_ptrs_body(
     const uint8_t* tx_buf,
     const uint8_t* rx0_buf,
@@ -3970,12 +4291,13 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_ptrs_body(
 ) {
     const float* r[4];
     r[self_rank] = reinterpret_cast<const float*>(tx_buf);
-    r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(rx0_buf);
-    r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(rx1_buf);
-    r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_buf);
-    ds41_ring_reduce4_f32_ordered_body(r[0], r[1], r[2], r[3], out_f32, out_bf16, elem_count);
+    r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(rx0_buf);
+    r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(rx1_buf);
+    if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_buf);
+    ds41_ring_reduce4_f32_ordered_body<W>(r[0], r[1], r[2], W == 4 ? r[3] : nullptr, out_f32, out_bf16, elem_count);
 }
 
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_reduce4_f32_body(
     const GpuDirectRingSlot* __restrict__ slot,
     int self_rank,
@@ -3983,7 +4305,7 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_body(
     __nv_bfloat16* __restrict__ out_bf16,
     uint64_t elem_count
 ) {
-    ds41_ring_reduce4_f32_ptrs_body(
+    ds41_ring_reduce4_f32_ptrs_body<W>(
         slot->dev_tx_buf, slot->dev_rx_buf[0], slot->dev_rx_buf[1], slot->dev_rx_buf[2],
         self_rank, out_f32, out_bf16, elem_count);
 }
@@ -4064,6 +4386,7 @@ __device__ __forceinline__ uint4 ds41_ring_sum4_f32x8_to_bf16(
 // Pass 9B/11A/11C: Post-wait vectorized 128-bit `float4` 4-way FP32 AllReduce kernel (ZERO polling!).
 // Launch right after `ds41_ring_wait_peer_flags_1thread_kernel<<<1, 1>>>` on the same stream.
 // Pass 11C: When `ds != nullptr`, reads ONLY GPU-L2-cached `ds` (ZERO `HOST_NUMA` `ctrl` reads!).
+template <int W = 4>
 static __global__ void ds41_ring_reduce4_f32_vec_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     float* __restrict__ out_f32,
@@ -4078,7 +4401,7 @@ static __global__ void ds41_ring_reduce4_f32_vec_kernel(
         const uint64_t seq = ds->gpu_seq_counter - seq_lag;
         const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
         const uint8_t* tx_p = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : ds->tx_buf[sidx];
-        ds41_ring_reduce4_f32_ptrs_body(
+        ds41_ring_reduce4_f32_ptrs_body<W>(
             tx_p, ds->rx_buf[sidx][0], ds->rx_buf[sidx][1], ds->rx_buf[sidx][2],
             static_cast<int>(ds->self_rank), out_f32, out_bf16, elem_count);
         return;
@@ -4093,7 +4416,7 @@ static __global__ void ds41_ring_reduce4_f32_vec_kernel(
     const uint64_t seq = (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
     const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
     const uint8_t* tx_p = self_f32 ? reinterpret_cast<const uint8_t*>(self_f32) : slot->dev_tx_buf;
-    ds41_ring_reduce4_f32_ptrs_body(
+    ds41_ring_reduce4_f32_ptrs_body<W>(
         tx_p, slot->dev_rx_buf[0], slot->dev_rx_buf[1], slot->dev_rx_buf[2],
         static_cast<int>(ctrl->self_rank), out_f32, out_bf16, elem_count);
 }
@@ -4104,6 +4427,7 @@ static __global__ void ds41_ring_reduce4_f32_vec_kernel(
 // while warps 1..15 optionally stream `prefetch.global.L2` across `(pf_ptr0, pf_ptr1)` (0-ULP!),
 // broadcasts canonical rank-ordered pointers `s_r[0..3]` + `s_ok` via `__shared__`, then
 // all 512 threads execute coalesced 128-bit `float4` `__ldcv` canonical `((r0+r1)+(r2+r3))`!
+template <int W = 4>
 static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     float* __restrict__ out_f32,
@@ -4137,21 +4461,21 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
             const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
             const uint32_t sidx = ring_slot_index(seq, init_seq);
             GpuDirectRingSlot* slot = &ctrl->slots[sidx];
-            const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, elem_count)
-                                      : ring_slot_uses_direct_peer_flags(ctrl, slot);
+            const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, elem_count)
+                                      : ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot);
             if (direct_ok) {
                 const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
                 const bool rsbal_on = (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u;
                 const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
                 const bool dual = ring_use_dual_rail(
                     static_cast<size_t>(elem_count) * sizeof(float), sflags, rsbal_on, rsbal_min);
-                ok = ds41_ring_wait_peer_flags_warp_device(
+                ok = ds41_ring_wait_peer_flags_warp_device<false, W>(
                     ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                     multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
                 int done_ok = 0;
-                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (threadIdx.x == 0 && ok) {
@@ -4162,9 +4486,9 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
                 const uint8_t* rx1_p = ds ? ds->rx_buf[sidx][1] : slot->dev_rx_buf[1];
                 const uint8_t* rx2_p = ds ? ds->rx_buf[sidx][2] : slot->dev_rx_buf[2];
                 s_r[self_rank]                    = reinterpret_cast<const float*>(tx_p);
-                s_r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const float*>(rx0_p);
-                s_r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const float*>(rx1_p);
-                s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_p);
+                s_r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(rx0_p);
+                s_r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(rx1_p);
+                if constexpr (W == 4) s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_p);
             }
         }
         if (threadIdx.x == 0) {
@@ -4178,7 +4502,7 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
     __syncthreads();
     if (!s_ok) return;
 
-    ds41_ring_reduce4_f32_ordered_body(s_r[0], s_r[1], s_r[2], s_r[3], out_f32, out_bf16, elem_count);
+    ds41_ring_reduce4_f32_ordered_body<W>(s_r[0], s_r[1], s_r[2], W == 4 ? s_r[3] : nullptr, out_f32, out_bf16, elem_count);
 }
 
 // Graph-capturable fused wait + exact canonical 4-way FP32 AllReduce kernel:
@@ -4187,6 +4511,7 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
 //   - Uses L1-bypassing `__ldcv` 128-bit `float4` loads so 3-slot wraparound never reads stale L1!
 //   - Computes exact canonical `((r0 + r1) + (r2 + r3))` via `__fadd_rn`
 //   - Optional Kimi-Fast wait-warp L2 prefetch `(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1)` (0-ULP!)
+template <int W = 4>
 static __global__ void ds41_ring_wait_and_reduce4_f32_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     float* __restrict__ out_f32,
@@ -4211,14 +4536,14 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_kernel(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        if (ring_slot_uses_direct_peer_flags(ctrl, slot)) {
+        if (ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
             const bool dual = ring_use_dual_rail(
                 static_cast<size_t>(elem_count) * sizeof(float),
                 slot->flags, ctrl->rsbal_enabled != 0u, static_cast<size_t>(ctrl->rsbal_min_bytes));
-            s_ok = ds41_ring_wait_peer_flags_device(
+            s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, dual, dual, dual, max_spin_iters, 64u) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -4227,12 +4552,13 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_kernel(
     __syncthreads();
     if (!s_ok) return;
 
-    ds41_ring_reduce4_f32_body(slot, static_cast<int>(ctrl->self_rank), out_f32, out_bf16, elem_count);
+    ds41_ring_reduce4_f32_body<W>(slot, static_cast<int>(ctrl->self_rank), out_f32, out_bf16, elem_count);
 }
 
 // Graph-capturable fused wait + exact canonical 4-way BF16 AllReduce kernel:
 //   Upcasts all 4 BF16 inputs to FP32, computes canonical ((r0+r1)+(r2+r3)),
 //   and emits exact `__float2bfloat16_rn` (and optional FP32).
+template <int W = 4>
 static __global__ void ds41_ring_wait_and_reduce4_bf16_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out_bf16,
@@ -4257,14 +4583,14 @@ static __global__ void ds41_ring_wait_and_reduce4_bf16_kernel(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        if (ring_slot_uses_direct_peer_flags(ctrl, slot)) {
+        if (ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
             const bool dual = ring_use_dual_rail(
                 static_cast<size_t>(elem_count) * sizeof(uint16_t),
                 slot->flags, ctrl->rsbal_enabled != 0u, static_cast<size_t>(ctrl->rsbal_min_bytes));
-            s_ok = ds41_ring_wait_peer_flags_device(
+            s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, dual, dual, dual, max_spin_iters, 32u) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -4275,10 +4601,11 @@ static __global__ void ds41_ring_wait_and_reduce4_bf16_kernel(
 
     const int self_rank = static_cast<int>(ctrl->self_rank);
     const unsigned short* r[4];
+    if constexpr (W == 3) r[3] = nullptr;
     r[self_rank] = reinterpret_cast<const unsigned short*>(slot->dev_tx_buf);
-    r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const unsigned short*>(slot->dev_rx_buf[0]);
-    r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const unsigned short*>(slot->dev_rx_buf[1]);
-    r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(slot->dev_rx_buf[2]);
+    r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const unsigned short*>(slot->dev_rx_buf[0]);
+    r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned short*>(slot->dev_rx_buf[1]);
+    if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(slot->dev_rx_buf[2]);
 
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -4287,14 +4614,12 @@ static __global__ void ds41_ring_wait_and_reduce4_bf16_kernel(
         const unsigned short b0 = __ldcv(r[0] + i);
         const unsigned short b1 = __ldcv(r[1] + i);
         const unsigned short b2 = __ldcv(r[2] + i);
-        const unsigned short b3 = __ldcv(r[3] + i);
+        const unsigned short b3 = ds41_ring_ldcv_rank3<W>(r[3], i);
         const float v0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b0));
         const float v1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b1));
         const float v2 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b2));
         const float v3 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b3));
-        const float s01 = __fadd_rn(v0, v1);
-        const float s23 = __fadd_rn(v2, v3);
-        const float sum = __fadd_rn(s01, s23);
+        const float sum = ds41_ring_canonical_sum<W>(v0, v1, v2, v3);
         if (out_f32)  out_f32[i]  = sum;
         if (out_bf16) out_bf16[i] = __float2bfloat16_rn(sum);
     }
@@ -4310,6 +4635,7 @@ __device__ __forceinline__ void ring_expand_bf16x8(uint4 v, float4* dst) {
 // Vectorized 128-bit `uint4` `__ldcv` 4-quarter BF16-AG unpack body:
 //   Processes each quarter `q = 0..3` with coalesced 128-bit `uint4` (8 BF16 -> 2 x `float4`)
 //   loads when 16B aligned, plus exact scalar tail!
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_unpack_bf16ag_ptrs_body(
     const uint8_t* aux_buf,
     const uint8_t* rx0_buf,
@@ -4321,20 +4647,20 @@ __device__ __forceinline__ void ds41_ring_unpack_bf16ag_ptrs_body(
     uint64_t elem_count
 ) {
     if (elem_count == 0ull || (!out_f32 && !out_bf16)) return;
-    const RingQuarterPartition qp = ring_make_quarter_partition(static_cast<size_t>(elem_count));
+    const RingRankPartition<W> qp(static_cast<size_t>(elem_count));
     const unsigned short* q_src[4];
     q_src[self_rank] = reinterpret_cast<const unsigned short*>(aux_buf);
-    q_src[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const unsigned short*>(rx0_buf);
-    q_src[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const unsigned short*>(rx1_buf);
-    q_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_buf);
+    q_src[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const unsigned short*>(rx0_buf);
+    q_src[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned short*>(rx1_buf);
+    if constexpr (W == 4) q_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_buf);
 
     const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
 
-    for (int q = 0; q < 4; ++q) {
-        const uint64_t qlen = static_cast<uint64_t>(qp.q_len[q]);
+    for (int q = 0; q < W; ++q) {
+        const uint64_t qlen = static_cast<uint64_t>(qp.len(q));
         if (qlen == 0ull) continue;
-        const uint64_t qoff = static_cast<uint64_t>(qp.q_off[q]);
+        const uint64_t qoff = static_cast<uint64_t>(qp.off(q));
         const unsigned short* __restrict__ src_q = q_src[q];
         unsigned short* __restrict__ dst_b16_q = out_bf16
             ? (reinterpret_cast<unsigned short*>(out_bf16) + qoff) : nullptr;
@@ -4371,6 +4697,7 @@ __device__ __forceinline__ void ds41_ring_unpack_bf16ag_ptrs_body(
     }
 }
 
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_unpack_bf16ag_body(
     const GpuDirectRingSlot* __restrict__ slot,
     int self_rank,
@@ -4378,7 +4705,7 @@ __device__ __forceinline__ void ds41_ring_unpack_bf16ag_body(
     __nv_bfloat16* __restrict__ out_bf16,
     uint64_t elem_count
 ) {
-    ds41_ring_unpack_bf16ag_ptrs_body(
+    ds41_ring_unpack_bf16ag_ptrs_body<W>(
         slot->dev_aux_buf, slot->dev_rx_buf[0], slot->dev_rx_buf[1], slot->dev_rx_buf[2],
         self_rank, out_f32, out_bf16, elem_count);
 }
@@ -4386,6 +4713,7 @@ __device__ __forceinline__ void ds41_ring_unpack_bf16ag_body(
 // Pass 9B/11A/11C: Post-wait vectorized 128-bit `uint4` 4-quarter BF16-AG unpack kernel (ZERO polling!).
 // Launch right after `ds41_ring_wait_bf16ag_1thread_kernel<<<1, 1>>>` on the same stream.
 // Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+template <int W = 4>
 static __global__ void ds41_ring_unpack_bf16ag_vec_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     float* __restrict__ out_f32,
@@ -4401,7 +4729,8 @@ static __global__ void ds41_ring_unpack_bf16ag_vec_kernel(
         // Boundary layers use a standalone unpack. At M=6 the launch has
         // 3840 threads for 3840 vectors. Distribute them over all four
         // quarters instead of making the first 960 threads do four trips.
-        if (out_f32 && !out_bf16 && ring_p41a_shape(elem_count) &&
+        // The owner of a vector is found by XOR, so this needs four ranks.
+        if (W == 4 && out_f32 && !out_bf16 && ring_p41a_shape(elem_count) &&
             (reinterpret_cast<uintptr_t>(out_f32) & 15u) == 0 &&
             uint64_t(gridDim.x) * blockDim.x >= elem_count / 8) {
             const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4422,7 +4751,7 @@ static __global__ void ds41_ring_unpack_bf16ag_vec_kernel(
                 out_f32[8 * i + j] = __uint_as_float(static_cast<unsigned>(__ldcv(u + j)) << 16);
             return;
         }
-        ds41_ring_unpack_bf16ag_ptrs_body(
+        ds41_ring_unpack_bf16ag_ptrs_body<W>(
             ds->aux_buf[sidx], ds->rx_buf[sidx][0], ds->rx_buf[sidx][1], ds->rx_buf[sidx][2],
             static_cast<int>(ds->self_rank), out_f32, out_bf16, elem_count);
         return;
@@ -4436,12 +4765,13 @@ static __global__ void ds41_ring_unpack_bf16ag_vec_kernel(
 
     const uint64_t seq = (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
     const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
-    ds41_ring_unpack_bf16ag_body(slot, static_cast<int>(ctrl->self_rank), out_f32, out_bf16, elem_count);
+    ds41_ring_unpack_bf16ag_body<W>(slot, static_cast<int>(ctrl->self_rank), out_f32, out_bf16, elem_count);
 }
 
 // Graph-capturable fused wait + 4-quarter BF16-AG unpack kernel for
 // `RS_F32_AG_BF16_2ROUND` (exact 0-ULP 1.125*S medium/wide decode AllReduce),
 // with optional Kimi-Fast wait-warp L2 prefetch `(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1)`.
+template <int W = 4>
 static __global__ void ds41_ring_wait_and_unpack_bf16ag_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     float* __restrict__ out_f32,
@@ -4455,7 +4785,7 @@ static __global__ void ds41_ring_wait_and_unpack_bf16ag_kernel(
 ) {
     const uint64_t seq = *reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter);
     GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
-    const RingQuarterPartition qp = ring_make_quarter_partition(static_cast<size_t>(elem_count));
+    const RingRankPartition<W> qp(static_cast<size_t>(elem_count));
     const int self_rank = static_cast<int>(ctrl->self_rank);
 
     __shared__ int s_ok;
@@ -4468,16 +4798,16 @@ static __global__ void ds41_ring_wait_and_unpack_bf16ag_kernel(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        if (ring_slot_uses_direct_peer_flags(ctrl, slot)) {
+        if (ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
             const bool rsbal_on = (ctrl->rsbal_enabled != 0u);
             const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
-            const bool d0 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 0)] * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
-            const bool d1 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 1)] * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
-            const bool d2 = ring_use_dual_rail(qp.q_len[ring_peer_rank(self_rank, 2)] * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
-            s_ok = ds41_ring_wait_peer_flags_device(
+            const bool d0 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 0, W)) * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
+            const bool d1 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 1, W)) * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
+            const bool d2 = W == 4 && ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 2)) * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
+            s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, d0, d1, d2, max_spin_iters, 64u, /*require_local_aux=*/true) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -4486,7 +4816,7 @@ static __global__ void ds41_ring_wait_and_unpack_bf16ag_kernel(
     __syncthreads();
     if (!s_ok) return;
 
-    ds41_ring_unpack_bf16ag_body(slot, self_rank, out_f32, out_bf16, elem_count);
+    ds41_ring_unpack_bf16ag_body<W>(slot, self_rank, out_f32, out_bf16, elem_count);
 }
 
 // Pass 8B/11C: Graph-capturable multi-CTA BF16 TX staging kernel (`ALLGATHER_BF16_1HOP`):
@@ -4608,6 +4938,7 @@ static __global__ void ds41_ring_stage_and_signal_bf16_kernel(
 }
 
 // Vectorized 128-bit `uint4` `__ldcv` 1-hop BF16 AllGather unpack body (rank-ordered inputs).
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ordered_body(
     const unsigned short* r0,
     const unsigned short* r1,
@@ -4637,7 +4968,7 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ordered_body(
             const uint64_t vec_per_rank = elem_count >> 3;
             if (vec_per_rank > 0ull) {
                 const uint64_t dst_r_stride = r_stride >> 3;
-                const uint64_t total_vec = 4ull * vec_per_rank;
+                const uint64_t total_vec = W * vec_per_rank;
                 uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
                 for (uint64_t idx = tid; idx < total_vec; idx += stride) {
                     const uint64_t r = idx / vec_per_rank;
@@ -4647,7 +4978,7 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ordered_body(
                 }
             }
         } else {
-            const uint64_t total_elems = 4ull * elem_count;
+            const uint64_t total_elems = W * elem_count;
             for (uint64_t idx = tid; idx < total_elems; idx += stride) {
                 const uint64_t r = idx / elem_count;
                 const uint64_t i = idx - r * elem_count;
@@ -4664,7 +4995,7 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ordered_body(
             ((cpr & 7ull) == 0ull);
         if (aligned16) {
             const uint64_t cpr_v = cpr >> 3;
-            const uint64_t row_v = 4ull * cpr_v;
+            const uint64_t row_v = W * cpr_v;
             const uint64_t total_vec = rows * row_v;
             uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
             for (uint64_t idx = tid; idx < total_vec; idx += stride) {
@@ -4676,7 +5007,7 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ordered_body(
                 d4[idx] = __ldcv(s4 + m * cpr_v + v);
             }
         } else {
-            const uint64_t row_full = 4ull * cpr;
+            const uint64_t row_full = W * cpr;
             const uint64_t total_elems = rows * row_full;
             for (uint64_t idx = tid; idx < total_elems; idx += stride) {
                 const uint64_t m = idx / row_full;
@@ -4689,6 +5020,7 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ordered_body(
     }
 }
 
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ptrs_body(
     const uint8_t* tx_buf,
     const uint8_t* rx0_buf,
@@ -4703,14 +5035,15 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_ptrs_body(
 ) {
     const unsigned short* r_src[4];
     r_src[self_rank] = reinterpret_cast<const unsigned short*>(tx_buf);
-    r_src[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const unsigned short*>(rx0_buf);
-    r_src[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const unsigned short*>(rx1_buf);
-    r_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_buf);
-    ds41_ring_unpack_allgather_bf16_ordered_body(
-        r_src[0], r_src[1], r_src[2], r_src[3],
+    r_src[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const unsigned short*>(rx0_buf);
+    r_src[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned short*>(rx1_buf);
+    if constexpr (W == 4) r_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_buf);
+    ds41_ring_unpack_allgather_bf16_ordered_body<W>(
+        r_src[0], r_src[1], r_src[2], W == 4 ? r_src[3] : nullptr,
         out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
 
+template <int W = 4>
 __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_body(
     const GpuDirectRingSlot* __restrict__ slot,
     int self_rank,
@@ -4720,7 +5053,7 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_body(
     uint64_t rows,
     uint64_t cols_per_rank
 ) {
-    ds41_ring_unpack_allgather_bf16_ptrs_body(
+    ds41_ring_unpack_allgather_bf16_ptrs_body<W>(
         slot->dev_tx_buf, slot->dev_rx_buf[0], slot->dev_rx_buf[1], slot->dev_rx_buf[2],
         self_rank, out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
@@ -4728,6 +5061,7 @@ __device__ __forceinline__ void ds41_ring_unpack_allgather_bf16_body(
 // Pass 9B/11A/11C: Post-wait vectorized 128-bit `uint4` 1-hop BF16 AllGather unpack kernel (ZERO polling!).
 // Launch right after `ds41_ring_wait_peer_flags_1thread_kernel<<<1, 1>>>` on the same stream.
 // Pass 11C: Zero `HOST_NUMA` `ctrl` reads when `ds != nullptr`!
+template <int W = 4>
 static __global__ void ds41_ring_unpack_allgather_bf16_vec_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out_bf16,
@@ -4742,7 +5076,7 @@ static __global__ void ds41_ring_unpack_allgather_bf16_vec_kernel(
         if (ds->fault_cached != 0u) return;
         const uint64_t seq = ds->gpu_seq_counter - seq_lag;
         const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
-        ds41_ring_unpack_allgather_bf16_ptrs_body(
+        ds41_ring_unpack_allgather_bf16_ptrs_body<W>(
             ds->tx_buf[sidx], ds->rx_buf[sidx][0], ds->rx_buf[sidx][1], ds->rx_buf[sidx][2],
             static_cast<int>(ds->self_rank), out_bf16, elem_count, rank_stride, rows, cols_per_rank);
         return;
@@ -4756,7 +5090,7 @@ static __global__ void ds41_ring_unpack_allgather_bf16_vec_kernel(
 
     const uint64_t seq = (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
     const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
-    ds41_ring_unpack_allgather_bf16_body(
+    ds41_ring_unpack_allgather_bf16_body<W>(
         slot, static_cast<int>(ctrl->self_rank), out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
 
@@ -4765,6 +5099,7 @@ static __global__ void ds41_ring_unpack_allgather_bf16_vec_kernel(
 // Warp 0 polls `peer_rx_flag` in parallel while warps 1..15 optionally stream `prefetch.global.L2`
 // across `(pf_ptr0, pf_ptr1)` (0-ULP!), broadcasts canonical rank-ordered pointers `s_r[0..3]` + `s_ok`
 // via `__shared__`, then all 512 threads execute coalesced 128-bit `uint4` `__ldcv` unpack!
+template <int W = 4>
 static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out_bf16,
@@ -4799,21 +5134,21 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
             const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
             const uint32_t sidx = ring_slot_index(seq, init_seq);
             GpuDirectRingSlot* slot = &ctrl->slots[sidx];
-            const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, elem_count)
-                                      : ring_slot_uses_direct_peer_flags(ctrl, slot);
+            const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, elem_count)
+                                      : ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot);
             if (direct_ok) {
                 const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
                 const bool rsbal_on = (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u;
                 const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
                 const bool dual = ring_use_dual_rail(
                     static_cast<size_t>(elem_count) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
-                ok = ds41_ring_wait_peer_flags_warp_device(
+                ok = ds41_ring_wait_peer_flags_warp_device<false, W>(
                     ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                     multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
                 int done_ok = 0;
-                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (threadIdx.x == 0 && ok) {
@@ -4823,9 +5158,9 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
                 const uint8_t* rx1_p = ds ? ds->rx_buf[sidx][1] : slot->dev_rx_buf[1];
                 const uint8_t* rx2_p = ds ? ds->rx_buf[sidx][2] : slot->dev_rx_buf[2];
                 s_r[self_rank]                    = reinterpret_cast<const unsigned short*>(tx_p);
-                s_r[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const unsigned short*>(rx0_p);
-                s_r[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const unsigned short*>(rx1_p);
-                s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_p);
+                s_r[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const unsigned short*>(rx0_p);
+                s_r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned short*>(rx1_p);
+                if constexpr (W == 4) s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_p);
             }
         }
         if (threadIdx.x == 0) {
@@ -4839,8 +5174,8 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
     __syncthreads();
     if (!s_ok) return;
 
-    ds41_ring_unpack_allgather_bf16_ordered_body(
-        s_r[0], s_r[1], s_r[2], s_r[3],
+    ds41_ring_unpack_allgather_bf16_ordered_body<W>(
+        s_r[0], s_r[1], s_r[2], W == 4 ? s_r[3] : nullptr,
         out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
 
@@ -4852,6 +5187,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
 //     (defaults to `elem_count` when `rank_stride == 0`), supporting seamless multi-chunking.
 //   - When `rows > 1`: writes row-sharded `[rows, 4 * cols_per_rank]` directly (`cols_per_rank = elem_count / rows`)!
 //   - Optional Kimi-Fast wait-warp L2 prefetch `(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1)` (0-ULP!)
+template <int W = 4>
 static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     __nv_bfloat16* __restrict__ out_bf16,
@@ -4878,14 +5214,14 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_kernel(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        if (ring_slot_uses_direct_peer_flags(ctrl, slot)) {
+        if (ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
             const bool dual = ring_use_dual_rail(
                 static_cast<size_t>(elem_count) * sizeof(uint16_t),
                 slot->flags, ctrl->rsbal_enabled != 0u, static_cast<size_t>(ctrl->rsbal_min_bytes));
-            s_ok = ds41_ring_wait_peer_flags_device(
+            s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, dual, dual, dual, max_spin_iters, 64u) ? 1 : 0;
         } else {
-            s_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+            s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
         if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
     } else if (multi_warp_pf && threadIdx.x >= 32) {
@@ -4894,7 +5230,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_kernel(
     __syncthreads();
     if (!s_ok) return;
 
-    ds41_ring_unpack_allgather_bf16_body(
+    ds41_ring_unpack_allgather_bf16_body<W>(
         slot, static_cast<int>(ctrl->self_rank), out_bf16, elem_count, rank_stride, rows, cols_per_rank);
 }
 
@@ -4949,7 +5285,8 @@ static __global__ void ds41_ring_stage_tx_bytes_wide_kernel(
         reinterpret_cast<const uint4*>(src_bytes), byte_count >> 4);
 }
 
-// Peers [first, last) in ring_peer_index order; index 3 is this rank's own TX slot.
+// Peers [first, last) in ring_peer_index order; index W - 1 is this rank's own TX slot.
+template <int W = 4>
 static __global__ void ds41_ring_unpack_allgather_bytes_wide_kernel(
     uint8_t* __restrict__ out_full,
     uint64_t chunk_bytes,
@@ -4965,8 +5302,8 @@ static __global__ void ds41_ring_unpack_allgather_bytes_wide_kernel(
     const int self = static_cast<int>(ds->self_rank);
     #pragma unroll 1
     for (int k = first; k < last; ++k) {
-        const int r = (k < 3) ? ring_peer_rank(self, k) : self;
-        const uint8_t* src = (k < 3) ? ds->rx_buf[sidx][k] : ds->tx_buf[sidx];
+        const int r = (k < W - 1) ? ring_peer_rank(self, k, W) : self;
+        const uint8_t* src = (k < W - 1) ? ds->rx_buf[sidx][k] : ds->tx_buf[sidx];
         ds41_ring_copy_vec16_wide<true>(
             reinterpret_cast<uint4*>(out_full + static_cast<uint64_t>(r) * rank_stride + chunk_off),
             reinterpret_cast<const uint4*>(src), chunk_bytes >> 4);
@@ -4975,6 +5312,7 @@ static __global__ void ds41_ring_unpack_allgather_bytes_wide_kernel(
 
 // Waits for one peer's RX flags (both rails when the payload is split). One warp. A fault or a
 // timeout latches exactly as in ds41_ring_wait_peer_flags_1thread_kernel, so later stages skip.
+template <int W = 4>
 static __global__ void ds41_ring_wait_one_peer_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint64_t wire_bytes_per_peer,
@@ -4991,7 +5329,8 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
     const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
     GpuDirectRingSlot* slot = &ctrl->slots[sidx];
     bool ok = true;
-    if (ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, wire_bytes_per_peer)) {
+    if (W == 3 && lane == 0u) ds41_ring_release_prev_slot<W>(ctrl, slot, seq);
+    if (ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, wire_bytes_per_peer)) {
         const bool dual = ring_use_dual_rail(
             static_cast<size_t>(wire_bytes_per_peer), ds->slot_flags[sidx],
             ds->rsbal_enabled != 0u, static_cast<size_t>(ds->rsbal_min_bytes));
@@ -5016,7 +5355,7 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
         }
     } else {
         int done = 0;
-        if (lane == 0u) done = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+        if (lane == 0u) done = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         ok = __shfl_sync(0xFFFFFFFFu, done, 0) != 0;
     }
     if (!ok && lane == 0u) ds->fault_cached = 1u;
@@ -5080,6 +5419,7 @@ static __global__ void ds41_ring_stage_tx_bytes_kernel(
 //   (where `r_stride = rank_stride > 0 ? rank_stride : chunk_bytes`).
 //   Launch right after `ds41_ring_wait_peer_flags_1thread_kernel<<<1, 1>>>` on the same stream.
 //   Supports `seq_lag` for 2-stage 3-slot pipelining and zero-`HOST_NUMA` `GpuRingDevState`.
+template <int W = 4>
 static __global__ void ds41_ring_unpack_allgather_bytes_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint8_t* __restrict__ out_full,
@@ -5121,24 +5461,25 @@ static __global__ void ds41_ring_unpack_allgather_bytes_kernel(
         rx2_ptr = slot->dev_rx_buf[2];
     }
 
-    const uint64_t num_copy = (skip_self != 0u) ? 3ull : 4ull;
+    const uint64_t num_copy = (skip_self != 0u) ? W - 1 : W;
     const unsigned char* r_src[4];
     int dst_r[4];
+    if constexpr (W == 3) r_src[3] = nullptr; // no such rank, but the alignment test below reads it
     if (skip_self != 0u) {
-        dst_r[0] = ring_peer_rank(self_rank, 0);
-        dst_r[1] = ring_peer_rank(self_rank, 1);
-        dst_r[2] = ring_peer_rank(self_rank, 2);
-        dst_r[3] = self_rank;
+        dst_r[0] = ring_peer_rank(self_rank, 0, W);
+        dst_r[1] = ring_peer_rank(self_rank, 1, W);
+        if constexpr (W == 4) dst_r[2] = ring_peer_rank(self_rank, 2);
+        dst_r[W - 1] = self_rank;
         r_src[0] = reinterpret_cast<const unsigned char*>(rx0_ptr);
         r_src[1] = reinterpret_cast<const unsigned char*>(rx1_ptr);
-        r_src[2] = reinterpret_cast<const unsigned char*>(rx2_ptr);
-        r_src[3] = reinterpret_cast<const unsigned char*>(tx_ptr);
+        if constexpr (W == 4) r_src[2] = reinterpret_cast<const unsigned char*>(rx2_ptr);
+        r_src[W - 1] = reinterpret_cast<const unsigned char*>(tx_ptr);
     } else {
         dst_r[0] = 0; dst_r[1] = 1; dst_r[2] = 2; dst_r[3] = 3;
         r_src[self_rank] = reinterpret_cast<const unsigned char*>(tx_ptr);
-        r_src[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const unsigned char*>(rx0_ptr);
-        r_src[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const unsigned char*>(rx1_ptr);
-        r_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned char*>(rx2_ptr);
+        r_src[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const unsigned char*>(rx0_ptr);
+        r_src[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned char*>(rx1_ptr);
+        if constexpr (W == 4) r_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned char*>(rx2_ptr);
     }
 
     unsigned char* __restrict__ dst = reinterpret_cast<unsigned char*>(out_full);
@@ -5318,6 +5659,7 @@ static __global__ void ds41_ring_stage_and_signal_bytes_1cta_kernel(
 // Warp 0 polls all peer flags in parallel while warps 1..W-1 optionally stream `prefetch.global.L2`
 // across `(pf_ptr0, pf_ptr1)` (0-ULP!), broadcasts slot pointers via `__shared__`, then unpacks
 // all 4 (or 3 when `skip_self != 0`) ranks with L1-bypassing `__ldcv`!
+template <int W = 4>
 static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint8_t* __restrict__ out_full,
@@ -5353,21 +5695,21 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
             const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
             const uint32_t sidx = ring_slot_index(seq, init_seq);
             GpuDirectRingSlot* slot = &ctrl->slots[sidx];
-            const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm(ds, sidx, chunk_bytes)
-                                      : ring_slot_uses_direct_peer_flags(ctrl, slot);
+            const bool direct_ok = ds ? ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, chunk_bytes)
+                                      : ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot);
             if (direct_ok) {
                 const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
                 const bool rsbal_on = (ds ? ds->rsbal_enabled : ctrl->rsbal_enabled) != 0u;
                 const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
                 const bool dual = ring_use_dual_rail(
                     static_cast<size_t>(chunk_bytes), sflags, rsbal_on, rsbal_min);
-                ok = ds41_ring_wait_peer_flags_warp_device(
+                ok = ds41_ring_wait_peer_flags_warp_device<false, W>(
                     ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                     multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
                 int done_ok = 0;
-                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
+                if (threadIdx.x == 0) done_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
                 ok = __shfl_sync(0xFFFFFFFFu, done_ok, 0) != 0;
             }
             if (threadIdx.x == 0 && ok) {
@@ -5376,21 +5718,22 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
                 const uint8_t* rx0_p = ds ? ds->rx_buf[sidx][0] : slot->dev_rx_buf[0];
                 const uint8_t* rx1_p = ds ? ds->rx_buf[sidx][1] : slot->dev_rx_buf[1];
                 const uint8_t* rx2_p = ds ? ds->rx_buf[sidx][2] : slot->dev_rx_buf[2];
+                if constexpr (W == 3) s_src[3] = nullptr; // no such rank, but the alignment test below reads it
                 if (skip_self != 0u) {
-                    s_dst_r[0] = ring_peer_rank(self_rank, 0);
-                    s_dst_r[1] = ring_peer_rank(self_rank, 1);
-                    s_dst_r[2] = ring_peer_rank(self_rank, 2);
-                    s_dst_r[3] = self_rank;
+                    s_dst_r[0] = ring_peer_rank(self_rank, 0, W);
+                    s_dst_r[1] = ring_peer_rank(self_rank, 1, W);
+                    if constexpr (W == 4) s_dst_r[2] = ring_peer_rank(self_rank, 2);
+                    s_dst_r[W - 1] = self_rank;
                     s_src[0] = reinterpret_cast<const unsigned char*>(rx0_p);
                     s_src[1] = reinterpret_cast<const unsigned char*>(rx1_p);
-                    s_src[2] = reinterpret_cast<const unsigned char*>(rx2_p);
-                    s_src[3] = reinterpret_cast<const unsigned char*>(tx_p);
+                    if constexpr (W == 4) s_src[2] = reinterpret_cast<const unsigned char*>(rx2_p);
+                    s_src[W - 1] = reinterpret_cast<const unsigned char*>(tx_p);
                 } else {
                     s_dst_r[0] = 0; s_dst_r[1] = 1; s_dst_r[2] = 2; s_dst_r[3] = 3;
                     s_src[self_rank]                    = reinterpret_cast<const unsigned char*>(tx_p);
-                    s_src[ring_peer_rank(self_rank, 0)] = reinterpret_cast<const unsigned char*>(rx0_p);
-                    s_src[ring_peer_rank(self_rank, 1)] = reinterpret_cast<const unsigned char*>(rx1_p);
-                    s_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned char*>(rx2_p);
+                    s_src[ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const unsigned char*>(rx0_p);
+                    s_src[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned char*>(rx1_p);
+                    if constexpr (W == 4) s_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned char*>(rx2_p);
                 }
             }
         }
@@ -5405,7 +5748,7 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
     __syncthreads();
     if (!s_ok || !out_full || chunk_bytes == 0ull) return;
 
-    const uint64_t num_copy = (skip_self != 0u) ? 3ull : 4ull;
+    const uint64_t num_copy = (skip_self != 0u) ? W - 1 : W;
     unsigned char* __restrict__ dst = reinterpret_cast<unsigned char*>(out_full);
     const uint64_t r_stride = (rank_stride > 0ull) ? rank_stride : chunk_bytes;
     const uint64_t tid      = static_cast<uint64_t>(threadIdx.x);
@@ -6289,6 +6632,32 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_idx_topk(
     }
     return cudaSuccess;
 }
+
+// Puts the four-rank kernels into every object that includes this header, launched there or not, as when
+// they were plain functions. nvcc's code for a kernel can depend on which others the object holds: without
+// this table ds41_ring_wormhole_wait_waves_1warp_kernel changes in ds41_tp4_runtime.o.
+[[maybe_unused]] static const void* const kRingKernelsW4[] = {
+    reinterpret_cast<const void*>(ds41_ring_wait_bf16ag_1thread_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_reduce4_f32_vec_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_reduce4_f32_1cta_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_reduce4_f32_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_reduce4_bf16_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_bf16ag_vec_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_unpack_bf16ag_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_allgather_bf16_vec_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_and_unpack_allgather_bf16_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_allgather_bytes_wide_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_one_peer_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_unpack_allgather_bytes_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_reserve_tx_slot_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_stage_prefill_rs_f32_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_ready_1thread_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_wait_ready_band_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_reduce_rs_f32_to_bf16_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<4>),
+    reinterpret_cast<const void*>(ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<4>),
+};
 
 #endif // __CUDACC__
 

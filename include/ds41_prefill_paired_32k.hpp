@@ -23,6 +23,7 @@
 #include "ds41_config.h"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -107,14 +108,14 @@ inline constexpr uint64_t mix_28b_unblocked_c1_startup_digest(
 // ============================================================================
 
 struct Paired32kScratchBytes {
-    size_t moe_ag_bytes          = 0; // Chunk 1 A2+B2 packed MoE AG [max_m_pad4, 5376]
+    size_t moe_ag_bytes          = 0; // Chunk 1 A2+B2 packed MoE AG [sp_pad_rows(max_m), 5376]
     size_t moe_act_fp8_extra     = 0; // Grow d_moe_act_fp8_ from 1x -> 2x max_pairs
     size_t moe_act_sc_extra      = 0; // Grow d_moe_act_sc_ from 1x -> 2x max_pairs
     size_t csr_extra             = 0; // Grow d_expert_rows_/d_pair_rw_/d_pair_slot_ + 3x385 split boundaries
     size_t shared_act_extra      = 0; // Chunk 1 encoder shared W1W3 output + scales (uses encoder-only shared_inter!)
     size_t mhc_state_extra       = 0; // Chunk 1 pre_mix_a/b, hc_post, hc_comb
-    size_t idx_topk_extra        = 0; // Chunk 1 rank-local quarter topk + topk_n
-    size_t idx_phys_extra        = 0; // Chunk 1 rank-local quarter CQSP-64 physical page cache
+    size_t idx_topk_extra        = 0; // Chunk 1 rank-local shard of topk + topk_n
+    size_t idx_phys_extra        = 0; // Chunk 1 rank-local shard of the CQSP-64 physical page cache
     size_t meta_extra            = 0; // Chunk 1 device slot_ids, token_ids, positions
     size_t engram_host_extra     = 0; // Streamed Chunk 1 host token/pos/toks4 vectors (0 extra pinned 24-head slabs!)
     size_t transient_swap_bytes  = 0; // Old 1x buffers held live during transactional boot allocation until vote commits
@@ -150,14 +151,15 @@ struct Paired32kScratchBytes {
 inline Paired32kScratchBytes compute_scratch_bytes(
     int32_t max_batch_tokens     = kFullChunkTokens,
     int32_t inter_rank           = kMoeInterPerRank,
-    int32_t enc_shared_inter_max = kMoeInterPerRank
+    int32_t enc_shared_inter_max = kMoeInterPerRank,
+    int32_t world                = kWorldSize
 ) noexcept {
     Paired32kScratchBytes s{};
     if (max_batch_tokens <= 0 || inter_rank <= 0 || enc_shared_inter_max <= 0) return s;
 
     const size_t max_m      = static_cast<size_t>(max_batch_tokens);
-    const size_t max_m_pad4 = ((max_m + 3u) / 4u) * 4u;
-    const size_t max_m_sp   = (max_m + 3u) / 4u;
+    const size_t max_m_pad  = static_cast<size_t>(tp::sp_pad_rows(max_batch_tokens, tp::sp_layout_world(world)));
+    const size_t max_m_sp   = static_cast<size_t>(tp::sp_stride(max_batch_tokens, tp::sp_layout_world(world)));
     const size_t max_pairs  = max_m * static_cast<size_t>(kTopK);
     const size_t i_rank     = static_cast<size_t>(inter_rank);
     const size_t i_sh       = static_cast<size_t>(enc_shared_inter_max);
@@ -166,12 +168,12 @@ inline Paired32kScratchBytes compute_scratch_bytes(
     const size_t old_act_sc  = max_pairs * (i_rank / 32u);
     const size_t old_csr_arr = max_pairs * (sizeof(int32_t) + sizeof(float) + sizeof(uint8_t));
 
-    s.moe_ag_bytes      = max_m_pad4 * static_cast<size_t>(ds41::pingpong::kSpMoeAgRowBytes);
+    s.moe_ag_bytes      = max_m_pad * static_cast<size_t>(ds41::pingpong::kSpMoeAgRowBytes);
     s.moe_act_fp8_extra = old_act_fp8;
     s.moe_act_sc_extra  = old_act_sc;
     s.csr_extra         = old_csr_arr + 3u * static_cast<size_t>(kNumRoutedExperts + 1) * sizeof(int32_t);
     s.shared_act_extra  = max_m * (i_sh + (i_sh / 32u));
-    s.mhc_state_extra   = max_m_pad4 * static_cast<size_t>(kHcMult) * sizeof(float)
+    s.mhc_state_extra   = max_m_pad * static_cast<size_t>(kHcMult) * sizeof(float)
                         + max_m * static_cast<size_t>(kHcMult + kHcMult + 16) * sizeof(float);
     s.idx_topk_extra    = max_m_sp * static_cast<size_t>(kIndexTopK) * sizeof(int32_t)
                         + max_m_sp * sizeof(int32_t);
@@ -181,7 +183,7 @@ inline Paired32kScratchBytes compute_scratch_bytes(
     // (0 extra pinned slab bytes for both raw 264B and BF16 modes!), only storing Chunk 1's host
     // metadata vectors (slots + tokens + positions + 4-gram toks4 = 44 B/tok = 0.69 MiB @ 16K).
     s.engram_host_extra = max_m * (3u * sizeof(int32_t) + 4u * sizeof(int64_t));
-    // Transactional 1x -> 2x swap keeps the old 1x activation + CSR buffers live until all 4 ranks agree.
+    // Transactional 1x -> 2x swap keeps the old 1x activation + CSR buffers live until all ranks agree.
     s.transient_swap_bytes = old_act_fp8 + old_act_sc + old_csr_arr;
 
     s.total_device_bytes = s.moe_ag_bytes + s.moe_act_fp8_extra + s.moe_act_sc_extra +
@@ -314,7 +316,7 @@ inline Paired32kPlan plan_paired_32k(const Paired32kPlanInput& in) noexcept {
     Paired32kPlan out{};
     if (!in.feature_enabled)       { out.reject_reason = "flag_off"; return out; }
     if (!in.cluster_agreed_ready)  { out.reject_reason = "scratch_not_ready"; return out; }
-    if (in.world_size != kWorldSize) { out.reject_reason = "not_tp4"; return out; }
+    if (!ds41::tp::tp_feature_policy(in.world_size).split_prefill) { out.reject_reason = "world_size"; return out; }
     if (!in.sp_prefill_enabled)    { out.reject_reason = "sp_prefill_off"; return out; }
     if (in.max_prefill_chunk != kFullChunkTokens) { out.reject_reason = "chunk_not_16k"; return out; }
     if (in.resident_decoders != 0) { out.reject_reason = "decoders_active"; return out; }
@@ -386,30 +388,32 @@ struct Paired32kEngramSplit {
     int32_t ma1 = 0;
     int32_t m2  = 0;
     int32_t ma2 = 0;
+    int32_t world = kWorldSize;
 
     constexpr bool valid() const noexcept {
-        return m1 == kFullChunkTokens &&
-               ma1 > 0 && ma1 < m1 && (ma1 & 3) == 0 &&
+        const int32_t align = tp::sp_half_align(world);
+        return tp::sp_capable(world) && m1 == kFullChunkTokens &&
+               ma1 > 0 && ma1 < m1 && (ma1 % align) == 0 &&
                m2 >= kMinSecondChunkTokens && m2 <= kFullChunkTokens &&
-               ma2 > 0 && ma2 < m2 && (ma2 & 3) == 0;
+               ma2 > 0 && ma2 < m2 && (ma2 % align) == 0;
     }
 
     constexpr int32_t total_tokens() const noexcept { return m1 + m2; }
     constexpr int32_t mb1() const noexcept { return m1 - ma1; }
     constexpr int32_t mb2() const noexcept { return m2 - ma2; }
-    constexpr int32_t ma1_sp() const noexcept { return ma1 / 4; }
-    constexpr int32_t mb1_sp() const noexcept { return mb1() / 4; }
-    constexpr int32_t ma2_sp() const noexcept { return ma2 / 4; }
-    constexpr int32_t mb2_sp_stride() const noexcept { return (mb2() + 3) / 4; }
+    // Rows per rank. The A halves divide evenly. The last rank of a B half can have fewer rows than its
+    // stride: 7168 rows are 2390, 2390 and 2388 on three ranks.
+    constexpr int32_t ma1_sp() const noexcept { return stride(ma1); }
+    constexpr int32_t mb1_sp_stride() const noexcept { return stride(mb1()); }
+    constexpr int32_t ma2_sp() const noexcept { return stride(ma2); }
+    constexpr int32_t mb2_sp_stride() const noexcept { return stride(mb2()); }
 
-    constexpr int32_t mb2_sp_for_rank(int32_t rank) const noexcept {
-        const int32_t s = mb2_sp_stride();
-        const int32_t rem = mb2() - rank * s;
-        return rem <= 0 ? 0 : (rem < s ? rem : s);
-    }
+    constexpr int32_t mb1_sp_for_rank(int32_t rank) const noexcept { return rows_of(mb1(), rank); }
+    constexpr int32_t mb2_sp_for_rank(int32_t rank) const noexcept { return rows_of(mb2(), rank); }
 
+    // End of the rank's rows in a buffer where every half starts at the sum of the strides before it.
     constexpr int32_t sp_rows_for_rank(int32_t rank) const noexcept {
-        return ma1_sp() + mb1_sp() + ma2_sp() + mb2_sp_for_rank(rank);
+        return ma1_sp() + mb1_sp_stride() + ma2_sp() + mb2_sp_for_rank(rank);
     }
 
     constexpr void map_tok(uint32_t tok_m, uint32_t& q_out, uint32_t& local_m_out) const noexcept {
@@ -417,7 +421,7 @@ struct Paired32kEngramSplit {
         const uint32_t u_m1  = static_cast<uint32_t>(m1);
         const uint32_t u_a2e = static_cast<uint32_t>(m1 + ma2);
         const uint32_t s_a1  = static_cast<uint32_t>(ma1_sp());
-        const uint32_t s_b1  = static_cast<uint32_t>(mb1_sp());
+        const uint32_t s_b1  = static_cast<uint32_t>(mb1_sp_stride());
         const uint32_t s_a2  = static_cast<uint32_t>(ma2_sp());
         const uint32_t s_b2  = static_cast<uint32_t>(mb2_sp_stride());
         if (tok_m < u_ma1) {
@@ -449,13 +453,22 @@ struct Paired32kEngramSplit {
             return {rank * ma1_sp(), ma1_sp(), 0u};
         }
         if (m0 >= ma1 && m0 + mc <= m1) {
-            return {ma1 + rank * mb1_sp(), mb1_sp(), static_cast<size_t>(ma1_sp())};
+            return {ma1 + rank * mb1_sp_stride(), mb1_sp_for_rank(rank), static_cast<size_t>(ma1_sp())};
         }
         if (m0 >= m1 && m0 + mc <= m1 + ma2) {
-            return {m1 + rank * ma2_sp(), ma2_sp(), static_cast<size_t>(ma1_sp() + mb1_sp())};
+            return {m1 + rank * ma2_sp(), ma2_sp(), static_cast<size_t>(ma1_sp() + mb1_sp_stride())};
         }
         return {m1 + ma2 + rank * mb2_sp_stride(), mb2_sp_for_rank(rank),
-                static_cast<size_t>(ma1_sp() + mb1_sp() + ma2_sp())};
+                static_cast<size_t>(ma1_sp() + mb1_sp_stride() + ma2_sp())};
+    }
+
+private:
+    constexpr int32_t stride(int32_t rows) const noexcept {
+        return static_cast<int32_t>(tp::sp_stride(rows, tp::sp_layout_world(world)));
+    }
+    constexpr int32_t rows_of(int32_t rows, int32_t rank) const noexcept {
+        const int32_t s = stride(rows), rem = rows - rank * s;
+        return rem <= 0 ? 0 : (rem < s ? rem : s);
     }
 };
 
@@ -508,7 +521,8 @@ inline constexpr bool validate_lookahead_hdr(
     int32_t cur_slot0,
     int32_t cur_pos0,
     int32_t cur_m,
-    uint32_t prompt_total_len
+    uint32_t prompt_total_len,
+    int32_t world = kWorldSize
 ) noexcept {
     if (reserved != 0u) return false;
     if (slot_id < 0 || slot_id >= max_slots) return false;
@@ -518,7 +532,7 @@ inline constexpr bool validate_lookahead_hdr(
     }
     if (next_pp_ab > 1u) return false;
     if (next_pp_ab != 0u) {
-        if (next_pp_ma <= 0 || next_pp_ma >= next_m || (next_pp_ma & 3) != 0) return false;
+        if (next_pp_ma <= 0 || next_pp_ma >= next_m || (next_pp_ma % tp::sp_half_align(world)) != 0) return false;
     } else {
         if (next_pp_ma != 0) return false;
     }
@@ -539,13 +553,14 @@ inline constexpr bool validate_lookahead_hdr(
 }
 
 // ============================================================================
-// 7. Cluster Step Agreement Digest (All 4 Ranks Must Agree on Exact Geometry)
+// 7. Cluster Step Agreement Digest (All Ranks Must Agree on Exact Geometry)
 // ============================================================================
 
 // Disjoint quarter-packed local-Q row-slice layout inside d_sub_out_ for
 // Direct-MR W2 across A1, B1, A2, B2 (0 extra VRAM!).
 // Each half writes at most q_rows * H floats, so all 4 halves combined use
 // (ma1_sp + mb1_sp + ma2_sp + mb2_sp) * H <= 8192 * H floats (<= 160 MiB < 320 MiB).
+// Three ranks: 10924 rows of the same 16384-row buffer.
 struct Paired32kLocalQLayout {
     bool   valid      = false;
     size_t a1_row_off = 0u;
@@ -556,14 +571,15 @@ struct Paired32kLocalQLayout {
 };
 
 inline constexpr Paired32kLocalQLayout plan_disjoint_local_q_layout(
-    int32_t ma1, int32_t mb1, int32_t ma2, int32_t mb2, int32_t max_sub_out_rows
+    int32_t ma1, int32_t mb1, int32_t ma2, int32_t mb2, int32_t max_sub_out_rows, int32_t world = kWorldSize
 ) noexcept {
     Paired32kLocalQLayout out{};
     if (ma1 <= 0 || mb1 <= 0 || ma2 <= 0 || mb2 <= 0 || max_sub_out_rows <= 0) return out;
-    const size_t s_a1 = static_cast<size_t>((ma1 + 3) / 4);
-    const size_t s_b1 = static_cast<size_t>((mb1 + 3) / 4);
-    const size_t s_a2 = static_cast<size_t>((ma2 + 3) / 4);
-    const size_t s_b2 = static_cast<size_t>((mb2 + 3) / 4);
+    const int ranks = tp::sp_layout_world(world);
+    const size_t s_a1 = static_cast<size_t>(tp::sp_stride(ma1, ranks));
+    const size_t s_b1 = static_cast<size_t>(tp::sp_stride(mb1, ranks));
+    const size_t s_a2 = static_cast<size_t>(tp::sp_stride(ma2, ranks));
+    const size_t s_b2 = static_cast<size_t>(tp::sp_stride(mb2, ranks));
     const size_t tot  = s_a1 + s_b1 + s_a2 + s_b2;
     if (tot > static_cast<size_t>(max_sub_out_rows)) return out;
     out.valid      = true;

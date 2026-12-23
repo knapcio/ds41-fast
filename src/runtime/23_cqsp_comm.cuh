@@ -26,20 +26,19 @@ static uint64_t read_host_mem_available_mib_cqsp64() noexcept {
 static bool cqsp64_shard_eligible(const LayerWeights& lw) noexcept {
     return lw.bound && lw.attn_sharded_in_pack && lw.wq_b.valid() && lw.wo_a.valid() &&
            lw.wo_b.valid() && lw.attn_sink.valid() &&
-           lw.wo_b.cols == prefill_cqsp64::kCqsp64OMidAllDim &&
-           lw.wq_b.rows == prefill_cqsp64::kCqsp64OFlatAllDim / kWorldSize &&
-           lw.wq_b.cols == kQLoraRank &&
-           lw.wo_a.rows == prefill_cqsp64::kCqsp64OMidAllDim / kWorldSize &&
-           lw.wo_a.cols == 4096 && lw.attn_sink.rows == kNumHeads / kWorldSize;
+           prefill_cqsp64::is_quarter_attn_shard({lw.wq_b.rows, lw.wq_b.cols, lw.wo_a.rows, lw.wo_a.cols,
+                                                  lw.wo_b.cols, lw.attn_sink.rows});
 }
 
 bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
     const bool enc_want = env_enc_cqsp64();
     const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
-    if (!weights_ || weights_->world_size() != kWorldSize || (!enc_want && !dec_want)) {
+    if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }
+    // Three ranks run it from unsharded packs only: the gather of pre-sharded weights below needs four equal
+    // shards. Rank 2 of three would pass cqsp64_shard_eligible() alone, and the startup agreement would fail.
 
     auto scan_range = [&](int l_begin, int l_end, int& out_sharded, int& out_unsharded) {
         out_sharded = 0;
@@ -62,7 +61,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
                     dst.ready     = true;
                     ++out_unsharded;
                 }
-            } else if (cqsp64_shard_eligible(lw)) {
+            } else if (tp_policy_.cqsp64_gather && cqsp64_shard_eligible(lw)) {
                 ++out_sharded;
             }
         }
@@ -218,7 +217,7 @@ bool Ds41Tp4Runtime::ensure_enc_cqsp64_sharded_gathered(std::string* err_out, bo
     if (fatal_out) *fatal_out = false;
     if (!enc_cqsp64_needs_lazy_gather_) return enc_cqsp64_enabled_;
     enc_cqsp64_needs_lazy_gather_ = false;
-    if (!weights_ || weights_->world_size() != kWorldSize || !env_enc_cqsp64() ||
+    if (!weights_ || !tp_policy_.cqsp64_gather || !env_enc_cqsp64() ||
         !static_cast<bool>(comm_.allgather_bytes) || enc_cqsp64_num_sharded_ <= 0) {
         return enc_cqsp64_enabled_;
     }
@@ -255,7 +254,7 @@ bool Ds41Tp4Runtime::ensure_dec_cqsp64_sharded_gathered(std::string* err_out, bo
     if (fatal_out) *fatal_out = false;
     if (!dec_cqsp64_needs_lazy_gather_) return dec_cqsp64_enabled_;
     dec_cqsp64_needs_lazy_gather_ = false;
-    if (!weights_ || weights_->world_size() != kWorldSize || !ds41::prefill_cqsp64::env_dec_cqsp64_enabled() ||
+    if (!weights_ || !tp_policy_.cqsp64_gather || !ds41::prefill_cqsp64::env_dec_cqsp64_enabled() ||
         !static_cast<bool>(comm_.allgather_bytes) || dec_cqsp64_num_sharded_ <= 0) {
         return dec_cqsp64_enabled_;
     }
@@ -292,13 +291,17 @@ DecodeGraphCacheStats Ds41Tp4Runtime::decode_graph_stats() const noexcept {
     return decode_graphs_.stats();
 }
 
-bool Ds41Tp4Runtime::run_allreduce_f32(float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact) {
+bool Ds41Tp4Runtime::run_allreduce_f32(
+    float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact, comm::RingArSite site
+) {
     const int W = weights_->world_size();
     if (W <= 1 || num_elems == 0) return true; // Exact no-op when world_size == 1!
 
     const uint32_t seq = comm_seq_++;
-    if (bf16_ag_exact && comm_.allreduce_f32_bf16ag) {
-        if (!comm_.allreduce_f32_bf16ag(d_buf, num_elems, stream_, seq)) {
+    const auto& bf16ag = (site == comm::RingArSite::Attention && comm_.allreduce_f32_bf16ag_attn)
+        ? comm_.allreduce_f32_bf16ag_attn : comm_.allreduce_f32_bf16ag;
+    if (bf16_ag_exact && bf16ag) {
+        if (!bf16ag(d_buf, num_elems, stream_, seq)) {
             if (err_out) *err_out = "TP4 AllReduce (FP32-RS/BF16-AG) callback failed";
             return false;
         }
@@ -638,7 +641,7 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
         (slot_id >= 0) &&
         (d_csa2_super_c_ != nullptr) && (d_csa2_r_lo_ != nullptr) && (d_csa2_r_hi_ != nullptr) &&
         ds41::csa2_prune::should_use_prefill_csa2_prune(
-            ds41::csa2_prune::env_prefill_csa2_prune_mode(),
+            ds41::csa2_prune::env_prefill_csa2_prune_mode(weights_->world_size()),
             max_ctx_tokens, max_c_len, num_super_pages_aligned, csa2_cert_max_pages_,
             ds41::csa2_prune::env_prefill_csa2_prune_min_ctx());
     const bool q8 = ds41::csa2_prune::prefill_indexer_takes_q8(
@@ -717,8 +720,9 @@ l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, 
             static_cast<bool>(comm_.allgather_bf16), comm_.ring_decode_ag_enabled, /*sp_active=*/false,
             m192_on(ds41::m192_fast::kEngramWkv, M));
     if (!sharded || !w.valid() || w.rows != kEngramKvOutDim || w.cols != kEngramFlatDim) return {};
-    const size_t shard = static_cast<size_t>(kEngramKvOutDim / 4) * kEngramFlatDim;
-    return l2pf_windows::span_head({w.weight + static_cast<size_t>(weights_->rank()) * shard, shard},
+    const auto rows = ds41::tp::engram_wkv_range(weights_->rank(), weights_->world_size());
+    return l2pf_windows::span_head({w.weight + static_cast<size_t>(rows.begin()) * kEngramFlatDim,
+                                    static_cast<size_t>(rows.size()) * kEngramFlatDim},
                                    kEngramFlatDim, l2pf_windows::kSpanCapBytes);
 }
 
@@ -742,8 +746,9 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             d_rows_src, d_unique_src, d_act_fp8_, d_act_scale_, M, kEngramFlatDim, stream_);
     }
     if (use_shard) {
-        const int n_local = kEngramKvOutDim / 4; // 6400 (6400 % 32 == 0!)
-        const int row_off = weights_->rank() * n_local;
+        const auto rows = ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), W); // 6400 on four ranks
+        const int n_local = rows.rows;
+        const int row_off = rows.first;
         if (d_unique_src != nullptr) {
             if (!check_cuda(launch_linear_fp8_prequant(
                                 d_act_fp8_, d_act_scale_, wkv, d_sharded_ag_tx_, true,
@@ -761,8 +766,8 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
                 return false;
             }
         }
-        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(n_local);
-        if (M == 1) {
+        const size_t elems_per_rank = static_cast<size_t>(M) * static_cast<size_t>(rows.slot);
+        if (M == 1 && W == kWorldSize) {
             // [4, 6400] IS [1, 25600] directly — zero extra unpack launch!
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_engram_kv_, elems_per_rank, stream_, err_out)) {
                 return false;
@@ -771,8 +776,9 @@ bool Ds41Tp4Runtime::run_engram_wkv_proj(
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
                 return false;
             }
-            ds41::sharded::launch_unpack_rowshard_bf16(
-                d_sharded_ag_buf_, d_engram_kv_, M, n_local, stream_);
+            if (!check_cuda(ds41::sharded::launch_unpack_shards_bf16(
+                    d_sharded_ag_buf_, d_engram_kv_, M, kEngramKvOutDim, W, stream_),
+                    "engram_wkv unpack", err_out)) return false;
         }
         return true;
     }

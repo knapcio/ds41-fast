@@ -2,7 +2,8 @@
 // ============================================================================
 // include/ds41_prefill_cyclic4_ced.cuh — Pass 15M (#4 & #5B):
 //   1. Cyclic-4 SP (`owner(m) = m & 3`, local index `m >> 2`) Exact 0-Byte
-//      Per-Layer CED Trim for L20..L39 (`DS41_CED_CYCLIC4_SP=1` default)
+//      Per-Layer CED Trim for L20..L39 (`DS41_CED_CYCLIC4_SP=1` default). The same with `m % 3` for three ranks
+//      (`DS41_TP3_CYCLIC3_CED=1`, opt-in)
 //   2. Block-SP -> Cyclic-4 SP 1-Shot A2A Entry & Cyclic-4 Exit Helpers
 //   3. Zero-Host Inline `win_prev` Exact Formula (`DS41_INLINE_WIN_PREV=1`)
 //
@@ -12,6 +13,7 @@
 
 #include "ds41_config.h"
 #include "ds41_prefill_superbatch.cuh"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +27,8 @@
 #endif
 
 namespace ds41::cyclic4_ced {
+
+using ds41::tp::CyclicRows;
 
 // Row-packed SP wire constants matching `src/ds41_tp4_runtime.cu`
 inline constexpr int kC4WoA2aRowBytes  = 2112;  // 2048 FP8 + 64 UE8M0 = 132 x uint4
@@ -54,25 +58,29 @@ inline constexpr int c4_global_row(int rank, int local_slot) noexcept {
     return ds41::prefill_sb::ced_cyclic4_global_row(rank, local_slot);
 }
 
-inline constexpr int c4_l_start(int trim_off, int rank) noexcept {
-    return ds41::prefill_sb::ced_cyclic4_l_start(trim_off, rank);
+// `world` is 3 for the tail of three ranks. Every other world size keeps the four-rank rows.
+inline constexpr int c4_l_start(int trim_off, int rank, int world = 4) noexcept {
+    return world == 3 ? CyclicRows<3>::first(trim_off, rank) : ds41::prefill_sb::ced_cyclic4_l_start(trim_off, rank);
 }
 
-inline constexpr int c4_l_end(int M_total, int rank) noexcept {
-    return ds41::prefill_sb::ced_cyclic4_l_end(M_total, rank);
+inline constexpr int c4_l_end(int M_total, int rank, int world = 4) noexcept {
+    return world == 3 ? CyclicRows<3>::first(M_total, rank) : ds41::prefill_sb::ced_cyclic4_l_end(M_total, rank);
 }
 
-inline constexpr int c4_count(int trim_off, int M_total, int rank) noexcept {
-    return ds41::prefill_sb::ced_cyclic4_count(trim_off, M_total, rank);
+inline constexpr int c4_count(int trim_off, int M_total, int rank, int world = 4) noexcept {
+    const int n = c4_l_end(M_total, rank, world) - c4_l_start(trim_off, rank, world);
+    return n > 0 ? n : 0;
 }
 
-inline constexpr int c4_stride(int active_M) noexcept {
-    return ds41::prefill_sb::ced_cyclic4_stride(active_M);
+// Rows per rank on the wire. Three ranks take the even stride of tp::sp_stride(), like every other prefill gather
+// there, so a rank can have two padding rows and not just one.
+inline constexpr int c4_stride(int active_M, int world = 4) noexcept {
+    return world == 3 ? static_cast<int>(ds41::tp::sp_stride(active_M, 3)) : ds41::prefill_sb::ced_cyclic4_stride(active_M);
 }
 
 // Local row offset within `[trim_off, M_total)` for a sub-suffix `[sub_off, M_total)` on `rank`.
-inline constexpr int c4_delta_local(int trim_off, int sub_off, int rank) noexcept {
-    return (sub_off <= trim_off) ? 0 : (c4_l_start(sub_off, rank) - c4_l_start(trim_off, rank));
+inline constexpr int c4_delta_local(int trim_off, int sub_off, int rank, int world = 4) noexcept {
+    return (sub_off <= trim_off) ? 0 : (c4_l_start(sub_off, rank, world) - c4_l_start(trim_off, rank, world));
 }
 
 // Exact SWA-128 backward causal lightcone for L in [20, 39]:
@@ -98,7 +106,7 @@ struct BlockToCyclic4Ranges {
 struct BlockToCyclic4Plan {
     BlockToCyclic4Ranges send_r{}; // Indexed by dst rank (for rank == my_rank)
     BlockToCyclic4Ranges recv_r{}; // Indexed by src rank (for rank == my_rank)
-    int pair_cap      = 0;         // Max rows across all 16 (src, dst) pairs (uniform across ranks!)
+    int pair_cap      = 0;         // Max rows across all (src, dst) pairs (uniform across ranks!)
     int new_l_start   = 0;         // c4_l_start(new_off, my_rank)
     int new_local_cnt = 0;         // c4_count(new_off, M_total, my_rank)
     int cur_off       = 0;
@@ -109,27 +117,29 @@ struct BlockToCyclic4Plan {
         int cur_off_in,
         int new_off_in,
         int M_total_in,
-        int my_rank
+        int my_rank,
+        int world = 4
     ) noexcept {
         BlockToCyclic4Plan p{};
         p.cur_off = cur_off_in;
         p.new_off = std::max(cur_off_in, std::min(new_off_in, M_total_in));
         p.M_total = M_total_in;
-        p.new_l_start   = c4_l_start(p.new_off, my_rank);
-        p.new_local_cnt = c4_count(p.new_off, p.M_total, my_rank);
+        p.new_l_start   = c4_l_start(p.new_off, my_rank, world);
+        p.new_local_cnt = c4_count(p.new_off, p.M_total, my_rank, world);
 
         const int cur_M = p.M_total - p.cur_off;
         if (cur_M <= 0 || p.new_off >= p.M_total) return p;
 
-        const int old_stride = (cur_M + 3) / 4;
-        for (int src = 0; src < 4; ++src) {
+        const int old_stride = c4_stride(cur_M, world); // of the block split, which is the same number
+        const int ranks = (world == 3) ? 3 : 4;
+        for (int src = 0; src < ranks; ++src) {
             const int s_lo = p.cur_off + src * old_stride;
             const int s_hi = std::min(p.M_total, p.cur_off + (src + 1) * old_stride);
             const int lo_abs = std::max(p.new_off, s_lo);
             const int hi_abs = s_hi;
-            for (int dst = 0; dst < 4; ++dst) {
-                const int lb = (lo_abs < hi_abs) ? c4_l_start(lo_abs, dst) : 0;
-                const int le = (lo_abs < hi_abs) ? c4_l_end(hi_abs, dst) : 0;
+            for (int dst = 0; dst < ranks; ++dst) {
+                const int lb = (lo_abs < hi_abs) ? c4_l_start(lo_abs, dst, world) : 0;
+                const int le = (lo_abs < hi_abs) ? c4_l_end(hi_abs, dst, world) : 0;
                 const int c  = (le > lb) ? (le - lb) : 0;
                 if (c > p.pair_cap) p.pair_cap = c;
                 if (src == my_rank) {
@@ -173,18 +183,52 @@ inline bool env_ced_cyclic4_sp() noexcept {
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
+// The cyclic tail for three ranks, default ON (unset/empty/1). "0"/"false"/"no": the block tail, which moves rows at L20/24/28/32.
+inline constexpr const char* kTp3Cyclic3Env = "DS41_TP3_CYCLIC3_CED";
+inline bool env_tp3_cyclic3_ced() noexcept {
+    const char* v = std::getenv(kTp3Cyclic3Env);
+    if (!v || !*v) return true;
+    return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+}
+
+// The attention mHC of the cyclic tail keeps three banks of max_batch / 3 rows. Three ranks need them to hold the
+// longest tail (ced_win_tail(20) rows), or some row counts would take another mHC kernel than the block tail does.
+inline constexpr bool cyclic3_banks_fit(int max_batch_tokens) noexcept {
+    return c4_stride(ced_win_tail(20), 3) <= max_batch_tokens / 3;
+}
+
+// Fewest rows of a cyclic pass with three ranks: the shipped DS41_CED_C4_CONT_MIN_M of four.
+inline constexpr int kCyclic3MinRows = 500;
+
+// Three ranks: may a chunk of M rows take the cyclic tail, with `behind` tokens of the prompt after it? The block tail
+// crops at L24, L28 and L32 and leaves the split where fewer than `sp_min_m` rows are left. Then its attention sums
+// over the ranks and has other last bits. So the tail is cyclic only if neither layout leaves the split before L36.
+inline constexpr bool cyclic3_chunk_ok(int M, int behind, int sp_min_m) noexcept {
+    const auto rows = [=](int layer) { return std::min(M, ced_win_tail(layer) - behind); };
+    return behind >= 0 && rows(32) >= sp_min_m && rows(35) >= kCyclic3MinRows;
+}
+
+// Does the tail of an exact CED prefill run on cyclic rows? `world` is the rank count of the prefill layout.
+inline bool cyclic_tail_on(int world, int max_batch_tokens) noexcept {
+    if (world == 3) return env_tp3_cyclic3_ced() && cyclic3_banks_fit(max_batch_tokens);
+    return world == ds41::kWorldSize && env_ced_cyclic4_sp();
+}
+
 inline bool env_inline_win_prev() noexcept {
     const char* v = std::getenv("DS41_INLINE_WIN_PREV");
     if (!v || !*v) return true; // default ON for contiguous single-slot batches
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
-inline int env_prefill_moe_p13c_max_m() noexcept {
+// Last row count at which a prefill pass keeps the p13c MoE schedule. The ranks agree on it at startup.
+inline int env_prefill_moe_p13c_max_m(int world) noexcept {
     const char* v = std::getenv("DS41_PREFILL_MOE_P13C_MAX_M");
     // Empirically optimal GB10 384-expert cold-DRAM crossover (measured on spark-02 sm_121a):
     //   M <= 768: p13c (M_TILE=16, 3 CTAs/SM) wins (-0.83 ms/L @ M=640, -0.13 ms/L @ M=763 [L34])
     //   M >  768: A4_opt<128> + p13e W2 wins at 193 GB/s cold-DRAM (env-overridable via DS41_PREFILL_MOE_P13C_MAX_M)
-    if (!v || !*v) return 768;
+    // Three ranks (expert width 768) take the tiled kernels from 385 rows. That limit is an estimate from kernel
+    // times of width 576, not a measurement on three ranks.
+    if (!v || !*v) return world == 3 ? 384 : 768;
     const int parsed = std::atoi(v);
     return (parsed < 0) ? 0 : parsed;
 }
@@ -215,13 +259,17 @@ inline int env_ced_c4_exit_layer() noexcept {
     return parsed;
 }
 
+// First layer behind the cyclic tail. Three ranks run L36 on every rank, as behind their block tail.
+inline int ced_c4_exit_layer(int world) noexcept { return world == 3 ? 36 : env_ced_c4_exit_layer(); }
+
 // ============================================================================
-// 3. CUDA Kernels for Cyclic-4 SP CED Execution (GPU only)
+// 3. CUDA Kernels for Cyclic-4 SP CED Execution (GPU only). W is the rank count, see tp::CyclicRows.
 // ============================================================================
 #if defined(__CUDACC__)
 
 // Extract rank's Cyclic-4 local `slot_ids` & `positions` (and optional candidate blocks)
 // from global active arrays `[0..M_active)` representing `[trim_off..trim_off+M_active)`.
+template <int W = 4>
 __global__ void rt_cyclic4_extract_meta_kernel(
     const int32_t* __restrict__ g_slot_ids,
     const int32_t* __restrict__ g_positions,
@@ -233,8 +281,8 @@ __global__ void rt_cyclic4_extract_meta_kernel(
 ) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= M_sp) return;
-    const int l_start = (trim_off <= 0) ? 0 : ((trim_off + 3 - rank) >> 2);
-    const int m = ((l_start + i) << 2) | rank;
+    const int l_start = CyclicRows<W>::first(trim_off, rank);
+    const int m = CyclicRows<W>::row(l_start + i, rank);
     const int g = m - trim_off;
     sp_slot_ids[i]  = g_slot_ids[g];
     sp_positions[i] = g_positions[g];
@@ -242,6 +290,7 @@ __global__ void rt_cyclic4_extract_meta_kernel(
 
 // Gather Cyclic-4 subset of global `cand_blocks` `[M_active, kCandidateTopKBlocks]` and `cand_count` `[M_active]`
 // for rank `R`'s `M_sp` rows (only needed on candidate indexer layers L24/28/32/36 at >16K ctx).
+template <int W = 4>
 __global__ void rt_cyclic4_gather_cand_kernel(
     const int32_t* __restrict__ g_cblk,
     const int32_t* __restrict__ g_ccnt,
@@ -254,8 +303,8 @@ __global__ void rt_cyclic4_gather_cand_kernel(
 ) {
     const int i = static_cast<int>(blockIdx.y);
     if (i >= M_sp) return;
-    const int l_start = (trim_off <= 0) ? 0 : ((trim_off + 3 - rank) >> 2);
-    const int m = ((l_start + i) << 2) | rank;
+    const int l_start = CyclicRows<W>::first(trim_off, rank);
+    const int m = CyclicRows<W>::row(l_start + i, rank);
     const int g = m - trim_off;
     const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (col == 0) {
@@ -269,10 +318,11 @@ __global__ void rt_cyclic4_gather_cand_kernel(
 
 // 1-Shot Block-SP -> Cyclic-4 SP A2A Pack:
 // Reads `h4_in` / `pm_in` (indexed from `cur_off`), packs rank's surviving rows by dst = m & 3.
+template <int W = 4>
 __global__ void rt_cyclic4_pack_block_to_c4_h4_kernel(
     const __nv_bfloat16* __restrict__ h4_in,
     const float* __restrict__ pm_in,
-    uint8_t* __restrict__ packed_out, // [4, pair_cap, 40976]
+    uint8_t* __restrict__ packed_out, // [W, pair_cap, 40976]
     BlockToCyclic4Ranges send_r,
     int cur_off,
     int pair_cap
@@ -291,7 +341,7 @@ __global__ void rt_cyclic4_pack_block_to_c4_h4_kernel(
     for (size_t idx = tid; idx < tot_u4; idx += stride) {
         const size_t r   = idx / kC4H4PackRowU4;
         const size_t col = idx - r * kC4H4PackRowU4;
-        const int m      = ((l_beg + static_cast<int>(r)) << 2) | dst;
+        const int m      = CyclicRows<W>::row(l_beg + static_cast<int>(r), dst);
         const size_t g   = static_cast<size_t>(m - cur_off);
         out_4[idx] = (col < 2560u) ? h4_4[g * 2560u + col] : pm_4[g];
     }
@@ -332,6 +382,7 @@ __global__ void rt_cyclic4_unpack_block_to_c4_h4_kernel(
 }
 
 // 0-RoCE local gather from replicated `(h4, pre_mix)` at `[trim_off..M)` -> rank's Cyclic-4 `[0..M_sp)`.
+template <int W = 4>
 __global__ void rt_cyclic4_gather_local_h4_pm_kernel(
     const __nv_bfloat16* __restrict__ h4_in,
     const float* __restrict__ pm_in,
@@ -344,7 +395,7 @@ __global__ void rt_cyclic4_gather_local_h4_pm_kernel(
     const size_t tot_u4 = static_cast<size_t>(M_sp) * kC4H4PackRowU4;
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const int l_start = (trim_off <= 0) ? 0 : ((trim_off + 3 - rank) >> 2);
+    const int l_start = CyclicRows<W>::first(trim_off, rank);
     const uint4* h4_src = reinterpret_cast<const uint4*>(h4_in);
     const uint4* pm_src = reinterpret_cast<const uint4*>(pm_in);
     uint4* h4_dst = reinterpret_cast<uint4*>(h4_out);
@@ -352,7 +403,7 @@ __global__ void rt_cyclic4_gather_local_h4_pm_kernel(
     for (size_t idx = tid; idx < tot_u4; idx += stride) {
         const size_t slot = idx / kC4H4PackRowU4;
         const size_t col  = idx - slot * kC4H4PackRowU4;
-        const int m       = ((l_start + static_cast<int>(slot)) << 2) | rank;
+        const int m       = CyclicRows<W>::row(l_start + static_cast<int>(slot), rank);
         const size_t g    = static_cast<size_t>(m - trim_off);
         if (col < 2560u) {
             h4_dst[slot * 2560u + col] = h4_src[g * 2560u + col];
@@ -383,6 +434,7 @@ __global__ void rt_cyclic4_pack_h4_pm_kernel(
 }
 
 // Exit Cyclic-4 SP Unpack: unpack AllGathered `[4, stride_c4, 40976]` into contiguous `[0..M_active)`.
+template <int W = 4>
 __global__ void rt_cyclic4_unpack_h4_pm_kernel(
     const uint8_t* __restrict__ packed_all,
     __nv_bfloat16* __restrict__ h4_global,
@@ -401,9 +453,9 @@ __global__ void rt_cyclic4_unpack_h4_pm_kernel(
         const size_t g   = idx / kC4H4PackRowU4;
         const size_t col = idx - g * kC4H4PackRowU4;
         const int m      = trim_off + static_cast<int>(g);
-        const int r      = m & 3;
-        const int ls_r   = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-        const int slot   = (m >> 2) - ls_r;
+        const int r      = CyclicRows<W>::owner(m);
+        const int ls_r   = CyclicRows<W>::first(trim_off, r);
+        const int slot   = CyclicRows<W>::slot(m) - ls_r;
         const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(stride_c4) + static_cast<size_t>(slot);
         const uint4 v    = in_4[src_row * kC4H4PackRowU4 + col];
         if (col < 2560u) {
@@ -415,7 +467,7 @@ __global__ void rt_cyclic4_unpack_h4_pm_kernel(
 }
 
 // Cyclic-4 QKV AllGather Unpack:
-// Unpacks `[4, stride_w, 2352B]` -> `kv_full[0..M_win)` AND trimmed `qr_fp8_q[0..M_q)` + `qr_sc_q[0..M_q)`
+// Unpacks `[W, stride_w, 2352B]` -> `kv_full[0..M_win)` AND trimmed `qr_fp8_q[0..M_q)` + `qr_sc_q[0..M_q)`
 // where `delta_q = M_win - M_q`!
 __global__ void rt_cyclic4_unpack_qkv_ag_kernel(
     const uint8_t* __restrict__ packed_all, // [4, stride_w, 2352]
@@ -505,8 +557,9 @@ __global__ void rt_cyclic4_wo_a2a_pack_kernel(
 
 // Cyclic-4 MoE AllGather Unpack:
 // Unpacks `[4, stride_q, 5328B]` -> contiguous global `[0..M_q)` `(fp8, sc, eids, rw)`.
+template <int W = 4>
 __global__ void rt_cyclic4_unpack_moe_ag_kernel(
-    const uint8_t* __restrict__ packed_all, // [4, stride_q, 5328]
+    const uint8_t* __restrict__ packed_all, // [W, stride_q, 5328]
     uint8_t* __restrict__ fp8_full,         // [M_q, 5120]
     uint8_t* __restrict__ sc_full,          // [M_q, 160]
     int32_t* __restrict__ eids_full,        // [M_q, 6]
@@ -525,9 +578,9 @@ __global__ void rt_cyclic4_unpack_moe_ag_kernel(
         const size_t g   = idx / kC4MoeAgRowU4;
         const size_t col = idx - g * kC4MoeAgRowU4;
         const int m      = q_off + static_cast<int>(g);
-        const int r      = m & 3;
-        const int ls_r   = (q_off <= 0) ? 0 : ((q_off + 3 - r) >> 2);
-        const int slot   = (m >> 2) - ls_r;
+        const int r      = CyclicRows<W>::owner(m);
+        const int ls_r   = CyclicRows<W>::first(q_off, r);
+        const int slot   = CyclicRows<W>::slot(m) - ls_r;
         const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(stride_q) + static_cast<size_t>(slot);
         const uint4 v    = src_4[src_row * kC4MoeAgRowU4 + col];
         if (col < 320u) {
@@ -548,18 +601,19 @@ __global__ void rt_cyclic4_unpack_moe_ag_kernel(
     }
 }
 
-// Vectorized float4 Cyclic-4 Pack for FP32 ReduceScatter (`[M_active, cols]` -> `[4, stride_c4, cols]`).
+// Vectorized float4 Cyclic-4 Pack for FP32 ReduceScatter (`[M_active, cols]` -> `[W, stride_c4, cols]`).
 // Requires `cols % 4 == 0`. Trailing unused slots `[M_sp_r .. stride_c4)` are zero-filled.
+template <int W = 4>
 __global__ void rt_cyclic4_pack_f32_rows_kernel(
     const float* __restrict__ src_global, // [M_active, cols]
-    float* __restrict__ dst_buckets,      // [4, stride_c4, cols]
+    float* __restrict__ dst_buckets,      // [W, stride_c4, cols]
     int trim_off,
     int M_active,
     int stride_c4,
     int cols
 ) {
     const int cols4 = cols >> 2;
-    const size_t tot4 = static_cast<size_t>(4 * stride_c4) * static_cast<size_t>(cols4);
+    const size_t tot4 = static_cast<size_t>(W * stride_c4) * static_cast<size_t>(cols4);
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     const float4* src4 = reinterpret_cast<const float4*>(src_global);
@@ -569,8 +623,8 @@ __global__ void rt_cyclic4_pack_f32_rows_kernel(
         const size_t c4      = idx - dst_row * static_cast<size_t>(cols4);
         const int r          = static_cast<int>(dst_row) / stride_c4;
         const int slot       = static_cast<int>(dst_row) - r * stride_c4;
-        const int ls_r       = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-        const int m          = ((ls_r + slot) << 2) | r;
+        const int ls_r       = CyclicRows<W>::first(trim_off, r);
+        const int m          = CyclicRows<W>::row(ls_r + slot, r);
         const int g          = m - trim_off;
         dst4[idx] = (g >= 0 && g < M_active)
             ? src4[static_cast<size_t>(g) * static_cast<size_t>(cols4) + c4]
@@ -578,7 +632,8 @@ __global__ void rt_cyclic4_pack_f32_rows_kernel(
     }
 }
 
-// Unpack `[4, stride_c4, cols]` int32_t -> contiguous `[M_active, cols]` (for `comp_topk` & `comp_topk_n`).
+// Unpack `[W, stride_c4, cols]` int32_t -> contiguous `[M_active, cols]` (for `comp_topk` & `comp_topk_n`).
+template <int W = 4>
 __global__ void rt_cyclic4_unpack_i32_rows_kernel(
     const int32_t* __restrict__ src_buckets,
     int32_t* __restrict__ dst_global,
@@ -594,15 +649,16 @@ __global__ void rt_cyclic4_unpack_i32_rows_kernel(
         const size_t g   = idx / static_cast<size_t>(cols);
         const size_t col = idx - g * static_cast<size_t>(cols);
         const int m      = trim_off + static_cast<int>(g);
-        const int r      = m & 3;
-        const int ls_r   = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-        const int slot   = (m >> 2) - ls_r;
+        const int r      = CyclicRows<W>::owner(m);
+        const int ls_r   = CyclicRows<W>::first(trim_off, r);
+        const int slot   = CyclicRows<W>::slot(m) - ls_r;
         const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(stride_c4) + static_cast<size_t>(slot);
         dst_global[idx] = src_buckets[src_row * static_cast<size_t>(cols) + col];
     }
 }
 
-// Unpack `[4, stride_c4, cols]` BF16 -> contiguous `[M_active, cols]` (vectorized uint4; `cols % 8 == 0`).
+// Unpack `[W, stride_c4, cols]` BF16 -> contiguous `[M_active, cols]` (vectorized uint4; `cols % 8 == 0`).
+template <int W = 4>
 __global__ void rt_cyclic4_unpack_bf16_rows_kernel(
     const __nv_bfloat16* __restrict__ src_buckets,
     __nv_bfloat16* __restrict__ dst_global,
@@ -621,9 +677,9 @@ __global__ void rt_cyclic4_unpack_bf16_rows_kernel(
         const size_t g  = idx / static_cast<size_t>(cols8);
         const size_t c8 = idx - g * static_cast<size_t>(cols8);
         const int m     = trim_off + static_cast<int>(g);
-        const int r     = m & 3;
-        const int ls_r  = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-        const int slot  = (m >> 2) - ls_r;
+        const int r     = CyclicRows<W>::owner(m);
+        const int ls_r  = CyclicRows<W>::first(trim_off, r);
+        const int slot  = CyclicRows<W>::slot(m) - ls_r;
         const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(stride_c4) + static_cast<size_t>(slot);
         dst4[idx] = src4[src_row * static_cast<size_t>(cols8) + c8];
     }
@@ -631,6 +687,7 @@ __global__ void rt_cyclic4_unpack_bf16_rows_kernel(
 
 // Gather Cyclic-4 subset of global `qr_fp8` `[M_q, 1280]` and `qr_sc` `[M_q, 40]`
 // into rank `R`'s contiguous `[M_sp_q, 1280]` and `[M_sp_q, 40]` for sharded indexer on L20/24/28/32/36.
+template <int W = 4>
 __global__ void rt_cyclic4_gather_qr_kernel(
     const uint8_t* __restrict__ g_qr_fp8,
     const uint8_t* __restrict__ g_qr_sc,
@@ -645,7 +702,7 @@ __global__ void rt_cyclic4_gather_qr_kernel(
     const size_t tot = static_cast<size_t>(M_sp_q) * kUnitsPerRow;
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    const int l_start = (q_off <= 0) ? 0 : ((q_off + 3 - rank) >> 2);
+    const int l_start = CyclicRows<W>::first(q_off, rank);
     const uint4* src_fp8 = reinterpret_cast<const uint4*>(g_qr_fp8);
     uint4*       dst_fp8 = reinterpret_cast<uint4*>(sp_qr_fp8);
     const uint64_t* src_sc = reinterpret_cast<const uint64_t*>(g_qr_sc);
@@ -653,7 +710,7 @@ __global__ void rt_cyclic4_gather_qr_kernel(
     for (size_t idx = tid; idx < tot; idx += stride) {
         const size_t i = idx / kUnitsPerRow;
         const size_t u = idx - i * kUnitsPerRow;
-        const int m    = ((l_start + static_cast<int>(i)) << 2) | rank;
+        const int m    = CyclicRows<W>::row(l_start + static_cast<int>(i), rank);
         const size_t g = static_cast<size_t>(m - q_off);
         if (u < 80u) {
             dst_fp8[i * 80u + u] = src_fp8[g * 80u + u];
@@ -691,8 +748,9 @@ __global__ void rt_cyclic4_pack_idx_topk_kernel(
 
 // Pass 18E: Unpack `[4, stride_q, 2064B]` -> contiguous `d_topk_q[M_q, 512]` + `d_topk_n_q[M_q]`
 // in a single vectorized uint4 pass (0-ULP identical to 2 separate AGs + 2 unpack kernels).
+template <int W = 4>
 __global__ void rt_cyclic4_unpack_idx_topk_kernel(
-    const uint8_t* __restrict__ packed_all, // [4, stride_q, 2064]
+    const uint8_t* __restrict__ packed_all, // [W, stride_q, 2064]
     int32_t* __restrict__ topk_full,        // [M_q, 512]
     int32_t* __restrict__ topk_n_full,      // [M_q]
     int q_off,
@@ -708,9 +766,9 @@ __global__ void rt_cyclic4_unpack_idx_topk_kernel(
         const size_t g   = idx / kC4IdxTopkRowU4;
         const size_t col = idx - g * kC4IdxTopkRowU4;
         const int m      = q_off + static_cast<int>(g);
-        const int r      = m & 3;
-        const int ls_r   = (q_off <= 0) ? 0 : ((q_off + 3 - r) >> 2);
-        const int slot   = (m >> 2) - ls_r;
+        const int r      = CyclicRows<W>::owner(m);
+        const int ls_r   = CyclicRows<W>::first(q_off, r);
+        const int slot   = CyclicRows<W>::slot(m) - ls_r;
         const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(stride_q) + static_cast<size_t>(slot);
         const uint4 v = src4[src_row * kC4IdxTopkRowU4 + col];
         if (col < 128u) {

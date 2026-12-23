@@ -736,6 +736,20 @@ static void test_rollback_ack() {
     REQUIRE(run_ranks({0, 0, 0, 0}, {0, 0, 0, 0}, /*transport_ok=*/false)[0] == A::kFatal);
 }
 
+static void test_long_continuation_half_split() {
+    // Regression: with many chunks and a small remainder (e.g. 17*16384 + 100), both `rest`
+    // and `ceil(rows/n)` leave a final chunk <= 1024; `(c + rest + 1) / 2` splits evenly.
+    const int32_t chunk = 16384;
+    const int32_t hit = 8192;
+    const int32_t rows = 17 * chunk + 100;
+    const int32_t prompt_len = hit + rows;
+    pr::Provenance prov{};
+    prov.relaxed_end = hit;
+    const auto r = pr::checkpoint_gate(1, hit, prompt_len, chunk, prov);
+    REQUIRE(r.verdict == pr::CkptGate::kAllow);
+    REQUIRE(r.first_chunk == (chunk + 100 + 1) / 2);
+}
+
 int main() {
     test_constants();
     test_cone_boundary();
@@ -750,6 +764,7 @@ int main() {
     test_regime_doc17k_repro();
     test_regime_fuzz();
     test_dispatch_class_gate();
+    test_long_continuation_half_split();
     test_vote_and_protocol();
     test_sentinel_redirect_model();
     test_rollback_ack();

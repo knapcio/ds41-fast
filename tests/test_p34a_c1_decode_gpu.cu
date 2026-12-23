@@ -1,5 +1,6 @@
 // nvcc -O3 -std=c++17 -arch=sm_121a -Iinclude tests/test_p34a_c1_decode_gpu.cu -o build/p34a
 // Standalone, no model or NIC. Only the producer side of Direct-MR is timed.
+// -DDS41_TEST_INTER=768: the same at the expert width of three ranks (make test-tp3-width-gpu).
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_moe_tetris.hpp"
@@ -12,13 +13,19 @@
 #include <cstring>
 #include <vector>
 
+#ifndef DS41_TEST_INTER
+#define DS41_TEST_INTER 576
+#endif
+
 namespace {
 using namespace ds41;
 using namespace ds41::decode_moe_lpt;
-constexpr int H = kHiddenSize, I = kMoeInterPerRank, L = kNumLayers;
+// The expert width per rank: 576 on four ranks, 768 on three. Width 768 has no fused kernel.
+constexpr int H = kHiddenSize, I = DS41_TEST_INTER, L = kNumLayers;
+constexpr bool kFused = I != moe_w2::kTp3InterPerRank;
 constexpr int E = 8 * kTopK, SM = 48;
 constexpr int experts = L * E;
-static_assert(H == 5120 && I == 576 && L == 40);
+static_assert(H == 5120 && (I == 576 || I == 768) && L == 40);
 
 #define CUDA(call) do { cudaError_t rc = (call); if (rc != cudaSuccess) { \
     std::fprintf(stderr, "line %d %s %s\n", __LINE__, #call, cudaGetErrorString(rc)); \
@@ -267,7 +274,7 @@ struct Fixture {
         CUDA(cudaMemcpy(ds, states.data(), layers * sizeof(states[0]), cudaMemcpyHostToDevice));
         CUDA(cudaStreamSynchronize(nullptr)); // uploads precede nonblocking stream replay
         if (layers == L) std::printf("M=%d mean_active=%.2f payload_ms_245=%.3f\n",
-            m, double(sum) / L, sum * double(c1::kExpertWeightBytes) / 245e6);
+            m, double(sum) / L, sum * double(c1::kExpertWeightBytes) * I / kMoeInterPerRank / 245e6);
     }
 
     template<int DMR, bool W13, bool W2, bool Fused = false, bool PDL = false>
@@ -381,13 +388,15 @@ void check_short(Fixture& f) {
             f.launch<0,true,true>(m, 1);
             Result got(f, m, 1);
             got.check(ref);
-            poison(f, m, 1, 0x33);
-            f.launch<0,false,false,true>(m, 1);
-            Result fused_ref(f, m, 1);
-            fused_ref.check(ref);
-            poison(f, m, 1, 0xcc);
-            f.launch<0,true,true,true>(m, 1);
-            Result(f, m, 1).check(fused_ref);
+            if constexpr (kFused) {
+                poison(f, m, 1, 0x33);
+                f.launch<0,false,false,true>(m, 1);
+                Result fused_ref(f, m, 1);
+                fused_ref.check(ref);
+                poison(f, m, 1, 0xcc);
+                f.launch<0,true,true,true>(m, 1);
+                Result(f, m, 1).check(fused_ref);
+            }
             if (token.empty()) token.assign(got.out.begin(), got.out.begin() + H);
             require(!std::memcmp(token.data(), got.out.data(), H * sizeof(float)), "BINV token 0");
         }
@@ -410,8 +419,9 @@ template<int DMR, bool Candidate>
 void configure_pair() {
     configure(rt_moe_decode_w1w3_lpt_kernel<false,false,DMR,Candidate>, "W1W3", DMR, Candidate);
     configure(rt_moe_decode_w2_lpt_kernel<I,false,false,false,DMR,Candidate>, "W2", DMR, Candidate);
-    configure(rt_moe_decode_lpt_fused_kernel<I,false,false,true,false,DMR,Candidate,Candidate>,
-              "Fused", DMR, Candidate);
+    if constexpr (kFused)
+        configure(rt_moe_decode_lpt_fused_kernel<I,false,false,true,false,DMR,Candidate,Candidate>,
+                  "Fused", DMR, Candidate);
 }
 
 struct Graph {
@@ -571,7 +581,7 @@ void launch_pdl_redasync_layers(Fixture& f, int m, int layers) {
 }
 
 void check_pdl_redasync(Fixture& f) {
-    CUDA(prepare_c1_pdl_redasync_kernels());
+    CUDA(prepare_c1_pdl_redasync_kernels(wormhole::c1_rdma_stripe_env(), I));
     auto assert_res = [](auto kernel, const char* name, int sink) {
         cudaFuncAttributes attr{};
         int ctas = 0;
@@ -584,8 +594,8 @@ void check_pdl_redasync(Fixture& f) {
     };
     assert_res(rt_moe_decode_w1w3_lpt_redasync_kernel<0>, "W1W3", 0);
     assert_res(rt_moe_decode_w1w3_lpt_redasync_kernel<1>, "W1W3", 1);
-    assert_res(rt_moe_decode_w2_lpt_redasync_kernel<0>, "W2", 0);
-    assert_res(rt_moe_decode_w2_lpt_redasync_kernel<1>, "W2", 1);
+    assert_res(rt_moe_decode_w2_lpt_redasync_kernel<0, false, false, I>, "W2", 0);
+    assert_res(rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, I>, "W2", 1);
 
     std::vector<float> binv_tok0;
     for (int m = 1; m <= 8; ++m) {
@@ -694,7 +704,7 @@ void check_pdl_redasync(Fixture& f) {
 
         // Case (a): withheld lpt_state[5]
         reset_ring(0u);
-        rt_moe_decode_w2_lpt_redasync_kernel<1><<<grid, 128, 0, f.s_w2>>>(
+        rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, I><<<grid, 128, 0, f.s_w2>>>(
             f.act, f.sc, r->offsets, r->ids, &r->active,
             c.weights, c.scales, c.offsets, r->rows, r->slots,
             f.shared, f.pairs, nullptr, f.tickets, f.state, H, sink, kShortSpin);
@@ -707,20 +717,20 @@ void check_pdl_redasync(Fixture& f) {
         for (int ei = 0; ei < 8 * kTopK; ++ei) st_init[kLptStateOffDone + ei] = I / 32;
         CUDA(cudaMemcpy(f.state, st_init.data(), sizeof(st_init), cudaMemcpyHostToDevice));
         CUDA(cudaDeviceSynchronize());
-        rt_moe_decode_w2_lpt_redasync_kernel<1><<<grid, 128, 0, f.s_w2>>>(
+        rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, I><<<grid, 128, 0, f.s_w2>>>(
             f.act, f.sc, r->offsets, r->ids, &r->active,
             c.weights, c.scales, c.offsets, r->rows, r->slots,
             f.shared, f.pairs, nullptr, f.tickets, f.state, H, sink, kShortSpin);
         check_faulted(comm::kRingStatusTransportFailed, "pre-faulted ring suppression");
 
-        // Case (c): withheld per-expert ready_cnt[0] = 17 (< 18) with lpt_state[5] == 1
+        // Case (c): ready_cnt[0] one short of the I / 32 tiles of an expert, with lpt_state[5] == 1
         reset_ring(0u);
         st_init[5] = 1u;
         for (int ei = 0; ei < 8 * kTopK; ++ei) st_init[kLptStateOffDone + ei] = I / 32;
         st_init[kLptStateOffDone + 0] = (I / 32) - 1u;
         CUDA(cudaMemcpy(f.state, st_init.data(), sizeof(st_init), cudaMemcpyHostToDevice));
         CUDA(cudaDeviceSynchronize());
-        rt_moe_decode_w2_lpt_redasync_kernel<1><<<grid, 128, 0, f.s_w2>>>(
+        rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, I><<<grid, 128, 0, f.s_w2>>>(
             f.act, f.sc, r->offsets, r->ids, &r->active,
             c.weights, c.scales, c.offsets, r->rows, r->slots,
             f.shared, f.pairs, nullptr, f.tickets, f.state, H, sink, kShortSpin);
@@ -736,7 +746,7 @@ void check_pdl_redasync(Fixture& f) {
         CUDA(cudaDeviceSynchronize());
         LptDirectMrSink sink0{};
         sink0.M = m;
-        rt_moe_decode_w2_lpt_redasync_kernel<0><<<grid, 128, 0, f.s_w2>>>(
+        rt_moe_decode_w2_lpt_redasync_kernel<0, false, false, I><<<grid, 128, 0, f.s_w2>>>(
             f.act, f.sc, r->offsets, r->ids, &r->active,
             c.weights, c.scales, c.offsets, r->rows, r->slots,
             f.shared, f.pairs, f.out, f.tickets, f.state, H, sink0, kShortSpin);
@@ -761,7 +771,7 @@ void check_pdl_redasync(Fixture& f) {
             cudaGraph_t fault_graph{};
             cudaGraphExec_t fault_exec{};
             CUDA(cudaStreamBeginCapture(f.s_w2, cudaStreamCaptureModeThreadLocal));
-            rt_moe_decode_w2_lpt_redasync_kernel<0><<<grid, 128, 0, f.s_w2>>>(
+            rt_moe_decode_w2_lpt_redasync_kernel<0, false, false, I><<<grid, 128, 0, f.s_w2>>>(
                 f.act, f.sc, r->offsets, r->ids, &r->active,
                 c.weights, c.scales, c.offsets, r->rows, r->slots,
                 f.shared, f.pairs, f.out, f.tickets, f.state, H, sink0, kShortSpin);
@@ -816,13 +826,13 @@ void check_pdl_redasync(Fixture& f) {
                     sk.op = comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND;
                     sk.ring_ds = f.ds;
                     sk.ring_ctrl = f.ctrl;
-                    rt_moe_decode_w2_lpt_redasync_kernel<1><<<grid, 128, 0, f.s_w2>>>(
+                    rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, I><<<grid, 128, 0, f.s_w2>>>(
                         f.act, f.sc, r8->offsets, r8->ids, &r8->active,
                         c8.weights, c8.scales, c8.offsets, r8->rows, r8->slots,
                         f.shared, f.pairs, nullptr, f.tickets, f.state, H, sk, kShortSpin);
                     check_faulted(comm::kRingStatusTimeout, "late-expert DMR=1 fault");
                 } else {
-                    rt_moe_decode_w2_lpt_redasync_kernel<0><<<grid, 128, 0, f.s_w2>>>(
+                    rt_moe_decode_w2_lpt_redasync_kernel<0, false, false, I><<<grid, 128, 0, f.s_w2>>>(
                         f.act, f.sc, r8->offsets, r8->ids, &r8->active,
                         c8.weights, c8.scales, c8.offsets, r8->rows, r8->slots,
                         f.shared, f.pairs, f.out, f.tickets, f.state, H, sk, kShortSpin);
@@ -859,7 +869,7 @@ void check_pdl_redasync(Fixture& f) {
             std::vector<float> h_out(size_t(m) * H, 1.25f);
             CUDA(cudaMemcpy(f.out, h_out.data(), h_out.size() * sizeof(float), cudaMemcpyHostToDevice));
             CUDA(cudaDeviceSynchronize());
-            rt_moe_decode_w2_lpt_redasync_kernel<0><<<grid, 128, 0, f.s_w2>>>(
+            rt_moe_decode_w2_lpt_redasync_kernel<0, false, false, I><<<grid, 128, 0, f.s_w2>>>(
                 f.act, f.sc, r->offsets, r->ids, d_zero_act,
                 c.weights, c.scales, c.offsets, r->rows, r->slots,
                 f.shared, f.pairs, f.out, f.tickets, f.state, H, sink0, kShortSpin);
@@ -876,7 +886,7 @@ void check_pdl_redasync(Fixture& f) {
             st_init[5] = 1u;
             CUDA(cudaMemcpy(f.state, st_init.data(), sizeof(st_init), cudaMemcpyHostToDevice));
             CUDA(cudaDeviceSynchronize());
-            rt_moe_decode_w2_lpt_redasync_kernel<1><<<grid, 128, 0, f.s_w2>>>(
+            rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, I><<<grid, 128, 0, f.s_w2>>>(
                 f.act, f.sc, r->offsets, r->ids, d_zero_act,
                 c.weights, c.scales, c.offsets, r->rows, r->slots,
                 f.shared, f.pairs, nullptr, f.tickets, f.state, H, sink, kShortSpin);
@@ -911,8 +921,10 @@ int main(int argc, char** argv) {
         check_counts(f, m);
         bench<0>(f, m, n);
         bench<1>(f, m, n);
-        bench<0,true>(f, m, n);
-        bench<1,true>(f, m, n);
+        if constexpr (kFused) {
+            bench<0,true>(f, m, n);
+            bench<1,true>(f, m, n);
+        }
     }
     // Raw E8M0 fallback, independent of hybrid offsets.
     auto* raw = f.arena.alloc<uint8_t>(E * I * H / 32);

@@ -32,10 +32,15 @@
 // Supports BOTH input layouts via `(a_row_stride, a_rank_stride)`:
 //   1. Split4     `[4, M_sp, K_slice]`: a_row_stride = K_slice, a_rank_stride = M_sp * K_slice
 //   2. Contiguous `[M_sp, 4*K_slice]` : a_row_stride = 4*K_slice, a_rank_stride = K_slice
+//
+// Three ranks (`W = 3`): contiguous input only, K_slice = 3072, and the slices are 3072, 3072 and
+// 2048 columns. The result is `RNE_BF16(__fadd_rn(__fadd_rn(p0, p1), p2))`, the reduction order of
+// tp::canonical_sum(world = 3). Only `s01` is parked.
 // ============================================================================
 
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_prefill_tma.cuh"
+#include "ds41_tp_layout.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -45,6 +50,9 @@
 #include <type_traits>
 
 namespace ds41::prefill_wob_canon4 {
+
+using ds41::prefill_tma::wob_clear_p2;
+using ds41::prefill_tma::wob_final_sum;
 
 static constexpr int    kPersistMaxCtas       = 96;  // 48 GB10 SMs x 2 CTAs/SM
 static constexpr size_t kPersistSlotFloats    = 128u * 128u;  // 16,384 floats = 64 KiB
@@ -141,6 +149,7 @@ __device__ __forceinline__ void wc4_mma_m16n8k32_e4m3_e4m3_bid(
 //     100% L2 hits, ZERO DRAM spill, ZERO extra __syncthreads() at checkpoints!)
 // ============================================================================
 
+template <int W = 4>
 __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_2cta_kernel(
     const uint8_t* __restrict__ A_fp8,
     const uint8_t* __restrict__ A_scale,
@@ -177,7 +186,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
     const int wm = mw * 64;
     const int wn = nw * 32;
 
-    const int k_steps_slice = K_slice >> 6;
+    const int k_steps_full = K_slice >> 6;
     const int k_blocks_slice = K_slice >> 5;
     const int w_k_blocks = w_cols_stride >> 5;
 
@@ -218,7 +227,8 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
         float d0[4][4], d1[4][4], d2[4][4], d3[4][4];
 
         #pragma unroll 1
-        for (int slice_r = 0; slice_r < 4; ++slice_r) {
+        for (int slice_r = 0; slice_r < W; ++slice_r) {
+            const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
             const uint8_t* A_sl = A_fp8 + static_cast<size_t>(slice_r) * a_rank_stride;
             const uint8_t* AS_sl = A_scale + static_cast<size_t>(slice_r) * a_sc_rank_stride;
             const uint8_t* W_sl = W_fp8 + slice_r * K_slice;
@@ -373,7 +383,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                         wc4_st_f2_el(&slot_base[(idx + 1) * 32], make_float2(__fadd_rn(p0b.x, d2[mi][ni]), __fadd_rn(p0b.y, d3[mi][ni])), el);
                     }
                 __syncthreads();
-            } else if (slice_r == 2) {
+            } else if (W == 4 && slice_r == 2) {
                 float2* slot1 = slot_base + kSlot1F2Off;
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi)
@@ -385,7 +395,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                     }
                 __syncthreads();
             } else {
-                // slice_r == 3: Final exact Canonical-4 tree sum -> smC_bf -> coalesced uint4!
+                // Last slice: Final exact canonical tree sum -> smC_bf -> coalesced uint4!
                 __syncthreads();
                 const uint64_t ef = wc4_evict_first_pol();
                 float2* slot1 = slot_base + kSlot1F2Off;
@@ -397,12 +407,15 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                         const int idx = (mi * 4 + ni) * 2;
                         const float2 s01a = wc4_ld_f2_el(&slot_base[(idx + 0) * 32], ef);
                         const float2 s01b = wc4_ld_f2_el(&slot_base[(idx + 1) * 32], ef);
-                        const float2 p2a  = wc4_ld_f2_el(&slot1[(idx + 0) * 32], ef);
-                        const float2 p2b  = wc4_ld_f2_el(&slot1[(idx + 1) * 32], ef);
-                        const float f0 = __fadd_rn(s01a.x, __fadd_rn(p2a.x, d0[mi][ni]));
-                        const float f1 = __fadd_rn(s01a.y, __fadd_rn(p2a.y, d1[mi][ni]));
-                        const float f2 = __fadd_rn(s01b.x, __fadd_rn(p2b.x, d2[mi][ni]));
-                        const float f3 = __fadd_rn(s01b.y, __fadd_rn(p2b.y, d3[mi][ni]));
+                        float2 p2a{}, p2b{};
+                        if constexpr (W == 4) {
+                            p2a = wc4_ld_f2_el(&slot1[(idx + 0) * 32], ef);
+                            p2b = wc4_ld_f2_el(&slot1[(idx + 1) * 32], ef);
+                        }
+                        const float f0 = wob_final_sum<W>(s01a.x, p2a.x, d0[mi][ni]);
+                        const float f1 = wob_final_sum<W>(s01a.y, p2a.y, d1[mi][ni]);
+                        const float f2 = wob_final_sum<W>(s01b.x, p2b.x, d2[mi][ni]);
+                        const float f3 = wob_final_sum<W>(s01b.y, p2b.y, d3[mi][ni]);
                         const int lc0 = wn + ni * 8 + t * 2;
                         *reinterpret_cast<__nv_bfloat162*>(&sm.smC_bf[lr0][lc0]) = __floats2bfloat162_rn(f0, f1);
                         *reinterpret_cast<__nv_bfloat162*>(&sm.smC_bf[lr1][lc0]) = __floats2bfloat162_rn(f2, f3);
@@ -443,6 +456,7 @@ struct Smem128x128_2S {
     alignas(16) float smS01[128][128];
 };
 
+template <int W = 4>
 __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_kernel(
     const uint8_t* __restrict__ A_fp8,
     const uint8_t* __restrict__ A_scale,
@@ -486,7 +500,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_ker
     const int wm = mw * 64;
     const int wn = nw * 32;
 
-    const int k_steps_slice = K_slice >> 6;
+    const int k_steps_full = K_slice >> 6;
     const int k_blocks_slice = K_slice >> 5;
     const int w_k_blocks = w_cols_stride >> 5;
 
@@ -515,6 +529,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_ker
         const size_t as_r_off = static_cast<size_t>(slice_r) * a_sc_rank_stride;
         const int w_r_off = slice_r * K_slice;
         const int ws_r_off = slice_r * k_blocks_slice;
+        const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
 
         auto issue_step = [&](int st, int ks) {
             const int k_in = ks * K_STEP;
@@ -640,8 +655,9 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_ker
     }
 
     float p2_0[4][4], p2_1[4][4], p2_2[4][4], p2_3[4][4];
-    run_slice(2, p2_0, p2_1, p2_2, p2_3);
-    run_slice(3, d0, d1, d2, d3);
+    if constexpr (W == 4) run_slice(2, p2_0, p2_1, p2_2, p2_3);
+    else wob_clear_p2(p2_0, p2_1, p2_2, p2_3);
+    run_slice(W - 1, d0, d1, d2, d3);
 
     __nv_bfloat162 bf01[4][4], bf23[4][4];
     #pragma unroll
@@ -652,10 +668,10 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_ker
             const int lc = wn + ni * 8 + t * 2;
             const float2 s01_0 = *reinterpret_cast<const float2*>(&sm.smS01[lr0][lc]);
             const float2 s01_1 = *reinterpret_cast<const float2*>(&sm.smS01[lr1][lc]);
-            bf01[mi][ni] = __floats2bfloat162_rn(__fadd_rn(s01_0.x, __fadd_rn(p2_0[mi][ni], d0[mi][ni])),
-                                                 __fadd_rn(s01_0.y, __fadd_rn(p2_1[mi][ni], d1[mi][ni])));
-            bf23[mi][ni] = __floats2bfloat162_rn(__fadd_rn(s01_1.x, __fadd_rn(p2_2[mi][ni], d2[mi][ni])),
-                                                 __fadd_rn(s01_1.y, __fadd_rn(p2_3[mi][ni], d3[mi][ni])));
+            bf01[mi][ni] = __floats2bfloat162_rn(wob_final_sum<W>(s01_0.x, p2_0[mi][ni], d0[mi][ni]),
+                                                 wob_final_sum<W>(s01_0.y, p2_1[mi][ni], d1[mi][ni]));
+            bf23[mi][ni] = __floats2bfloat162_rn(wob_final_sum<W>(s01_1.x, p2_2[mi][ni], d2[mi][ni]),
+                                                 wob_final_sum<W>(s01_1.y, p2_3[mi][ni], d3[mi][ni]));
         }
     }
     __syncthreads();
@@ -694,6 +710,7 @@ enum class TileVariant : int {
     T128x128_Smem2S      = 2,  // Zero-workspace 128x128x64 2-stage + 64 KiB smS01 (98.8 KiB dyn SMEM)
 };
 
+template <int W = 4>
 inline void launch_prefill_wob_canon4(
     const uint8_t* A_fp8,
     const uint8_t* A_scale,
@@ -715,7 +732,7 @@ inline void launch_prefill_wob_canon4(
         // Pass 16I GB10 silicon receipt: Warp-Specialized TMA 128x128x128 3S (6 MiB L2 scratch)
         // hits 109-120.5 TF (-3.0..-17.7 ms/20L, 1.14-1.31x, 0 bit diffs); zero-workspace TMA
         // fallback hits 105-109 TF (-3.3..-8.7 ms/20L, 0 bit diffs) when d_l2_scratch == nullptr!
-        if (ds41::prefill_tma::try_launch_wob_canon4_tma(
+        if (ds41::prefill_tma::try_launch_wob_canon4_tma<W>(
                 A_fp8, A_scale, W_fp8, W_scale, C_bf16,
                 M, N, K_slice, a_row_stride, a_rank_stride,
                 a_sc_row_stride, a_sc_rank_stride, w_cols_stride, c_row_stride,
@@ -733,7 +750,7 @@ inline void launch_prefill_wob_canon4(
     if (variant == TileVariant::T128x128_Persist2CTA && d_l2_scratch != nullptr) {
         const int total_tiles = ((N + 127) / 128) * ((M + 127) / 128);
         const int n_ctas = std::min(kPersistMaxCtas, total_tiles);
-        rt_prefill_wob_canon4_128x128_persist_2cta_kernel<<<n_ctas, 256, 0, stream>>>(
+        rt_prefill_wob_canon4_128x128_persist_2cta_kernel<W><<<n_ctas, 256, 0, stream>>>(
             A_fp8, A_scale, W_fp8, W_scale, C_bf16, d_l2_scratch,
             M, N, K_slice, static_cast<int>(a_row_stride), a_rank_stride,
             static_cast<int>(a_sc_row_stride), a_sc_rank_stride, w_cols_stride, c_row_stride);
@@ -743,13 +760,13 @@ inline void launch_prefill_wob_canon4(
     constexpr size_t kSmemBytes = sizeof(Smem128x128_2S);
     static bool s_attr_set = false;
     if (!s_attr_set) {
-        cudaFuncSetAttribute(rt_prefill_wob_canon4_smem_128x128_kernel,
+        cudaFuncSetAttribute(rt_prefill_wob_canon4_smem_128x128_kernel<W>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                              static_cast<int>(kSmemBytes));
         s_attr_set = true;
     }
     dim3 grid((N + 127) / 128, (M + 127) / 128);
-    rt_prefill_wob_canon4_smem_128x128_kernel<<<grid, 256, kSmemBytes, stream>>>(
+    rt_prefill_wob_canon4_smem_128x128_kernel<W><<<grid, 256, kSmemBytes, stream>>>(
         A_fp8, A_scale, W_fp8, W_scale, C_bf16,
         M, N, K_slice, a_row_stride, a_rank_stride,
         a_sc_row_stride, a_sc_rank_stride, w_cols_stride, c_row_stride);
@@ -796,6 +813,32 @@ inline void launch_prefill_wob_canon4_contig(
         4u * k_s, k_s,
         4u * kb_s, kb_s,
         4 * K_slice, N, d_l2_scratch, stream, variant, allow_tma);
+}
+
+// `wo_b` over the contiguous 8192-column `wo_a` output of every group, reduced as `world` ranks would.
+// Three ranks: slices of 3072, 3072 and 2048 columns.
+inline void launch_prefill_wob_contig_for_world(
+    int world,
+    const uint8_t* A_contig_fp8,
+    const uint8_t* A_contig_scale,
+    const uint8_t* W_fp8,
+    const uint8_t* W_scale,
+    __nv_bfloat16* C_bf16,
+    int M_sp, int N,
+    float* d_l2_scratch = nullptr,
+    cudaStream_t stream = nullptr,
+    TileVariant variant = TileVariant::Auto,
+    bool allow_tma = true
+) {
+    if (world != 3) {
+        launch_prefill_wob_canon4_contig(A_contig_fp8, A_contig_scale, W_fp8, W_scale, C_bf16,
+                                         M_sp, N, tp::kOMidDim / 4, d_l2_scratch, stream, variant, allow_tma);
+        return;
+    }
+    constexpr int k = static_cast<int>(tp::o_mid_range(0, 3).size()), k_all = tp::kOMidDim;
+    launch_prefill_wob_canon4<3>(
+        A_contig_fp8, A_contig_scale, W_fp8, W_scale, C_bf16, M_sp, N, k,
+        k_all, k, k_all / 32, k / 32, k_all, N, d_l2_scratch, stream, variant, allow_tma);
 }
 
 }  // namespace ds41::prefill_wob_canon4

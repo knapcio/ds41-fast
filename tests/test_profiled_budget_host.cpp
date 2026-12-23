@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace pb = ds41::profiled_budget;
@@ -282,6 +284,292 @@ void test_env() {
     unsetenv("DS41_PROFILED_BUDGET_TABLE");
 }
 
+// DS41_TP3_COST_SCALE: every anchor keeps its shape, and a listed measured row replaces the scaled one.
+void test_three_rank_prices() {
+    const auto s = ds41::tp3_cost::kThreeRanks;
+    const pb::CostTable four{};
+    REQUIRE(pb::Config::from_env(0u, ds41::tp3_cost::Scale{}).cost.equals(four));
+    auto c = pb::Config::from_env(0u, s);
+    REQUIRE(c.table_digest() != 0u);
+    for (int conc : {2, 4, 8, 16}) {
+        const float one = four.forward_ms(1, conc);
+        for (int rows : {1, 8, 17, 48, 64, 96}) {
+            const double want = one * s.first_row + (four.forward_ms(rows, conc) - one) * s.more_rows;
+            REQUIRE(std::abs(c.cost.forward_ms(rows, conc) - want) < 1e-3);
+        }
+    }
+    REQUIRE(c.cost.overhead_ms == four.overhead_ms && c.cost.ctx_ms_per_1k > four.ctx_ms_per_1k);
+    setenv("DS41_PROFILED_BUDGET_TABLE", "8:30,50,60,70,80,90,100,120,140", 1);
+    c = pb::Config::from_env(0u, s);
+    REQUIRE(!c.table_rejected && c.cost.forward_ms(1, 8) == 30.0f && c.cost.forward_ms(64, 8) == 140.0f);
+    REQUIRE(c.cost.forward_ms(64, 4) > four.forward_ms(64, 4));
+    unsetenv("DS41_PROFILED_BUDGET_TABLE");
+}
+
+// pb::plan() as it was before the finish weight, kept word for word: beta = 0 must not change a bit.
+pb::Plan plan_without_weights(const Surv& survival, int max_depth, int row_cap, float mean_ctx, uint64_t epoch,
+                              const pb::CostTable& cost, bool sweep) {
+    const int B = static_cast<int>(survival.size());
+    pb::Plan best;
+    best.drafts.assign(static_cast<size_t>(B), 0);
+    if (B <= 0) return best;
+
+    int available = B;
+    int drafting  = 0;
+    for (const auto& s : survival) {
+        const int n = std::min(static_cast<int>(s.size()), std::max(0, max_depth));
+        available += n;
+        drafting  += n > 0;
+    }
+    const int cap   = std::max(B, std::min({available, row_cap, pb::kExtMaxRows}));
+    const int first = static_cast<int>(epoch % static_cast<uint64_t>(B));
+
+    best.rows     = B;
+    best.expected = static_cast<float>(B);
+    best.step_ms  = cost.step_ms(B, B, drafting, mean_ctx);
+    int target = 0;
+    if (sweep) {
+        int sweep_buckets[pb::kExtMaxRows + 1];
+        int n_sweep = 0;
+        for (int r = B; r <= cap; ++r) {
+            if (r == B || pb::feasible_rows_ext(r, cap)) {
+                sweep_buckets[n_sweep++] = r;
+            }
+        }
+        target = (n_sweep > 0) ? sweep_buckets[epoch % static_cast<uint64_t>(n_sweep)] : B;
+    }
+
+    std::vector<int>   cur(static_cast<size_t>(B), 0);
+    std::vector<float> prev(static_cast<size_t>(B), 1.0f);
+    double expected = B;
+    for (int rows = B + 1; rows <= cap; ++rows) {
+        int   win   = -1;
+        float win_p = 0.0f;
+        for (int i = 0; i < B; ++i) {
+            const size_t b = static_cast<size_t>((i + first) % B);
+            const int    d = cur[b];
+            if (d >= max_depth || d >= static_cast<int>(survival[b].size())) continue;
+            const float raw = survival[b][static_cast<size_t>(d)];
+            const float p   = std::isfinite(raw) ? std::max(0.0f, std::min(raw, prev[b])) : 0.0f;
+            if (win < 0 || p > win_p || (p == win_p && d < cur[static_cast<size_t>(win)])) {
+                win   = static_cast<int>(b);
+                win_p = p;
+            }
+        }
+        if (win < 0 || (win_p <= 0.0f && !sweep)) break;
+        ++cur[static_cast<size_t>(win)];
+        prev[static_cast<size_t>(win)] = win_p;
+        expected += win_p;
+        if (sweep) {
+            if (rows > target) break;
+            if (!pb::feasible_rows_ext(rows, cap)) continue;
+        } else if (!pb::feasible_rows_ext(rows, cap)) {
+            continue;
+        }
+        const float ms = cost.step_ms(rows, B, drafting, mean_ctx);
+        if (sweep || expected * best.step_ms > static_cast<double>(best.expected) * ms) {
+            best.drafts   = cur;
+            best.rows     = rows;
+            best.expected = static_cast<float>(expected);
+            best.step_ms  = ms;
+        }
+    }
+    return best;
+}
+
+bool same_bits(const pb::Plan& a, const pb::Plan& b) {
+    return a.drafts == b.drafts && a.rows == b.rows && std::memcmp(&a.expected, &b.expected, sizeof(float)) == 0 &&
+           std::memcmp(&a.step_ms, &b.step_ms, sizeof(float)) == 0;
+}
+
+void test_no_finish_weight_is_the_old_plan() {
+    std::mt19937_64 rng(2026);
+    pb::CostTable steep;
+    REQUIRE(steep.parse("tail:1.23125"));
+    const pb::CostTable cost;
+    int drafted = 0;
+    for (int it = 0; it < 20000; ++it) {
+        const int B = 1 + static_cast<int>(rng() % 64);
+        Surv s = random_batch(rng, B, 8);
+        if (it % 5 == 0) // ties
+            for (auto& r : s) for (float& p : r) p = std::round(p * 4.0f) / 4.0f;
+        if (it % 7 == 0 && !s[0].empty()) s[0][0] = std::numeric_limits<float>::quiet_NaN();
+        if (it % 11 == 0) std::reverse(s[0].begin(), s[0].end()); // rising survival: the clamp acts
+        const int   depth = static_cast<int>(rng() % 9);
+        const int   cap   = static_cast<int>(rng() % 200);
+        const float ctx   = static_cast<float>(rng() % 20000);
+        const auto  epoch = rng();
+        const bool  sweep = it % 9 == 0;
+        const auto& table = it % 2 ? cost : steep;
+        const auto  old   = plan_without_weights(s, depth, cap, ctx, epoch, table, sweep);
+        REQUIRE(same_bits(pb::plan(s, depth, cap, ctx, epoch, table, sweep), old));
+        // Equal requests all weigh 1, which is the same plan again.
+        const std::vector<float> ones(static_cast<size_t>(B), 1.0f);
+        REQUIRE(same_bits(pb::plan(s, depth, cap, ctx, epoch, table, sweep, &ones), old));
+        drafted += old.rows > B;
+    }
+    REQUIRE(drafted > 10000);
+}
+
+void test_finish_weights() {
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+    // 100, 50 and 0 steps left.
+    const std::vector<int32_t> left = {200, 200, 0};
+    const std::vector<pb::EmitRate> rate = {{2.0f}, {4.0f}, {3.0f}};
+    for (float beta : {0.0f, 1.0f, 1.5f, 3.0f}) {
+        const auto w = pb::finish_weights(left, rate, beta);
+        REQUIRE(w.size() == 3 && w[0] == 1.0f && near(w[1], std::exp(-0.5f * beta)) && near(w[2], std::exp(-beta)));
+    }
+    // Equal requests, nothing left, a negative count and an unusable rate.
+    for (float w : pb::finish_weights({64, 64}, {{2.5f}, {2.5f}}, 2.0f)) REQUIRE(w == 1.0f);
+    for (float w : pb::finish_weights({0, -5}, {{2.5f}, {2.5f}}, 2.0f)) REQUIRE(w == 1.0f);
+    REQUIRE(pb::finish_weights({10, 10}, {{0.0f}, {1.0f}}, 2.0f) == std::vector<float>({1.0f, 1.0f}));
+    REQUIRE(pb::finish_weights({}, {}, 1.0f).empty());
+
+    pb::EmitRate v;
+    REQUIRE(v.value == 2.5f);
+    v.observe(6);
+    REQUIRE(near(v.value, 2.85f));
+    for (int i = 0; i < 200; ++i) v.observe(1);
+    REQUIRE(near(v.value, 1.0f) && v.value >= 1.0f);
+    v.observe(0);
+    REQUIRE(v.value == 1.0f);
+}
+
+void test_straggler_gets_the_rows() {
+    const pb::CostTable cost;
+    const std::vector<float> w = pb::finish_weights({30, 200}, {{2.5f}, {2.5f}}, 1.0f);
+    // Equal drafts, room for one row: without weights the two take turns, with them the straggler always wins.
+    const Surv even(2, std::vector<float>{0.9f, 0.8f});
+    REQUIRE(pb::plan(even, 5, 3, 0.0f, 0, cost).drafts != pb::plan(even, 5, 3, 0.0f, 1, cost).drafts);
+    for (uint64_t epoch : {0u, 1u}) {
+        REQUIRE((pb::plan(even, 5, 3, 0.0f, epoch, cost, false, &w).drafts == std::vector<int>{0, 1}));
+    }
+    // Also when the leader's drafts are more likely to be accepted.
+    const Surv leader_better = {{0.95f, 0.90f, 0.85f}, {0.70f, 0.60f, 0.50f}};
+    REQUIRE((pb::plan(leader_better, 5, 4, 0.0f, 0, cost).drafts == std::vector<int>{2, 0}));
+    REQUIRE((pb::plan(leader_better, 5, 4, 0.0f, 0, cost, false, &w).drafts == std::vector<int>{0, 2}));
+    // A leader keeps its root, and its drafts where they still pay.
+    const auto p = pb::plan({{0.99f, 0.98f}, {0.99f, 0.98f}}, 5, 64, 0.0f, 0, cost, false, &w);
+    REQUIRE(p.rows == 6 && p.drafts[0] == 2);
+
+    // The weight ranks rows but does not enter the clamp: the rising survival of request 0 is cut to 0.5, not to
+    // 0.5 times the weight.
+    pb::CostTable flat;
+    REQUIRE(flat.parse("2:20,20,20,20,20,20,20,20,20"));
+    const std::vector<float> half = {0.5f, 1.0f};
+    const auto c = pb::plan({{0.5f, 0.9f}, {}}, 5, 64, 0.0f, 0, flat, false, &half);
+    REQUIRE((c.drafts == std::vector<int>{2, 0}) && c.expected == 1.5f + 0.25f + 0.25f);
+}
+
+// Reference: every prefix allocation, with weighted tokens.
+void test_weighted_plan_matches_exhaustive_search() {
+    std::mt19937_64 rng(17);
+    std::uniform_real_distribution<float> u(0.05f, 1.0f);
+    const pb::CostTable cost;
+    int other_plan = 0;
+    for (int it = 0; it < 300; ++it) {
+        const int B = 2 + static_cast<int>(rng() % 3);
+        const Surv s = random_batch(rng, B, 5);
+        std::vector<float> w;
+        for (int b = 0; b < B; ++b) w.push_back(u(rng));
+        int drafting = 0;
+        for (const auto& r : s) drafting += !r.empty();
+        const auto value = [&](const std::vector<int>& k) {
+            double e = 0.0;
+            for (size_t b = 0; b < s.size(); ++b) {
+                e += w[b];
+                for (int d = 0; d < k[b]; ++d) e += double(w[b]) * s[b][static_cast<size_t>(d)];
+            }
+            return e;
+        };
+        double best = 0.0;
+        std::vector<int> k(s.size(), 0);
+        for (bool more = true; more;) {
+            const int rows = B + std::accumulate(k.begin(), k.end(), 0);
+            if (rows == B || pb::feasible_rows(rows)) best = std::max(best, value(k) / cost.step_ms(rows, B, drafting, 0.0f));
+            size_t b = 0;
+            while (b < k.size() && k[b] == static_cast<int>(s[b].size())) k[b++] = 0;
+            more = b < k.size();
+            if (more) ++k[b];
+        }
+        const auto p = pb::plan(s, 5, 64, 0.0f, rng(), cost, false, &w);
+        REQUIRE(std::fabs(p.expected - value(p.drafts)) < 1e-3);
+        REQUIRE(value(p.drafts) / p.step_ms >= best * (1.0 - 1e-5));
+        other_plan += p.drafts != pb::plan(s, 5, 64, 0.0f, 0, cost).drafts;
+    }
+    REQUIRE(other_plan > 50);
+}
+
+// Streams of unequal acceptance that start together: the round is over when the last one is. Every step
+// commits what the drafts are worth on average, so the result does not depend on a random draw.
+double round_ms(const std::vector<float>& accept, float beta) {
+    const pb::CostTable cost;
+    const size_t C = accept.size();
+    std::vector<double> done(C, 1.0);
+    std::vector<pb::EmitRate> rate(C);
+    double ms = 0.0;
+    for (uint64_t step = 0; step < 4000; ++step) {
+        std::vector<size_t> live;
+        for (size_t c = 0; c < C; ++c) if (done[c] < 256.0) live.push_back(c);
+        if (live.empty()) return ms;
+        Surv s;
+        std::vector<int32_t> left;
+        std::vector<pb::EmitRate> live_rate;
+        for (size_t c : live) {
+            float cum = 1.0f;
+            s.emplace_back();
+            for (int d = 0; d < 5; ++d) s.back().push_back(cum *= accept[c]);
+            left.push_back(static_cast<int32_t>(256.0 - done[c]));
+            live_rate.push_back(rate[c]);
+        }
+        const auto w = pb::finish_weights(left, live_rate, beta);
+        const auto p = pb::plan(s, 5, 64, 500.0f, step, cost, false, beta > 0.0f ? &w : nullptr);
+        ms += p.step_ms;
+        for (size_t i = 0; i < live.size(); ++i) {
+            double out = 1.0;
+            for (int d = 0; d < p.drafts[i]; ++d) out += s[i][static_cast<size_t>(d)];
+            done[live[i]] += out;
+            rate[live[i]].value += 0.1f * (static_cast<float>(out) - rate[live[i]].value);
+        }
+    }
+    REQUIRE(false);
+    return 0.0;
+}
+
+void test_uneven_round_ends_sooner() {
+    const std::vector<float> four = {0.92f, 0.85f, 0.80f, 0.60f};
+    const std::vector<float> eight = {0.92f, 0.90f, 0.85f, 0.85f, 0.80f, 0.75f, 0.70f, 0.60f};
+    for (const auto& accept : {four, eight}) {
+        const double off = round_ms(accept, 0.0f);
+        for (float beta : {1.0f, 1.5f, 2.0f}) {
+            const double on = round_ms(accept, beta);
+            std::printf("  uneven round, C=%zu, beta=%.1f: %.0f -> %.0f ms (%+.1f%%)\n", accept.size(),
+                        static_cast<double>(beta), off, on, 100.0 * (on / off - 1.0));
+            REQUIRE(on < off);
+        }
+    }
+}
+
+void test_finish_weight_env() {
+    const auto read = [](int world) { return pb::Config::from_env(0u, {}, world).finish_weight; };
+    unsetenv("DS41_BUDGET_FINISH_WEIGHT");
+    REQUIRE(read(3) == 1.5f && read(4) == 0.0f && read(2) == 0.0f && read(1) == 0.0f);
+    REQUIRE(pb::Config::from_env().finish_weight == 0.0f && pb::Config{}.finish_weight == 0.0f);
+    const std::array<std::pair<const char*, float>, 7> good = {{
+        {"0", 0.0f}, {"0.0", 0.0f}, {"1.0", 1.0f}, {"1.5", 1.5f}, {"2", 2.0f}, {"9", 3.0f}, {"-1", 0.0f}}};
+    for (const auto& [text, want] : good) {
+        setenv("DS41_BUDGET_FINISH_WEIGHT", text, 1);
+        REQUIRE(read(3) == want && read(4) == want);
+        REQUIRE(pb::Config::from_env(0u, {}, 3).table_digest() == 0u); // the cost table is not touched
+    }
+    for (const char* bad : {"", "x", "1,5", "1.5x", "nan", "inf"}) {
+        setenv("DS41_BUDGET_FINISH_WEIGHT", bad, 1);
+        REQUIRE(read(3) == 1.5f && read(4) == 0.0f);
+    }
+    unsetenv("DS41_BUDGET_FINISH_WEIGHT");
+}
+
 } // namespace
 
 int main() {
@@ -295,6 +583,13 @@ int main() {
     test_accept_probability();
     test_sweep_covers_sizes();
     test_env();
+    test_three_rank_prices();
+    test_no_finish_weight_is_the_old_plan();
+    test_finish_weights();
+    test_straggler_gets_the_rows();
+    test_weighted_plan_matches_exhaustive_search();
+    test_uneven_round_ends_sooner();
+    test_finish_weight_env();
     std::puts("test_profiled_budget_host: OK");
     return 0;
 }

@@ -198,6 +198,7 @@ __device__ __forceinline__ bool dev_mhc_group_last_arrival(uint32_t* ctr, uint32
 
 // Reduce a rank's 2-split or 4-split group from L2-cached `stage_splits` and
 // write `M x 8` floats to the Direct-MR TX slot via `__stcg`.
+template <class Shape>
 __device__ __forceinline__ void dev_mhc_reduce_and_store_group_warp0(
     const float* __restrict__ stage_splits,
     float* __restrict__ dst_payload,
@@ -208,7 +209,7 @@ __device__ __forceinline__ void dev_mhc_reduce_and_store_group_warp0(
     const int c0  = n8_id * 8 + (lane & 3) * 2;
     if (row >= M) return;
     auto reduce_col = [&](int col) -> float {
-        const float* p = stage_splits + sh::local_stage_index(row, col, local_beg);
+        const float* p = stage_splits + sh::local_stage_index<Shape::kSplitsLocal>(row, col, local_beg);
         const float s0 = __ldcg(p + 0);
         const float s1 = __ldcg(p + 1);
         const float lo = __fadd_rn(s0, s1);
@@ -220,7 +221,7 @@ __device__ __forceinline__ void dev_mhc_reduce_and_store_group_warp0(
     };
     const float v0 = reduce_col(c0 + 0);
     const float v1 = reduce_col(c0 + 1);
-    float* out = dst_payload + sh::payload_index(row, grp, c0);
+    float* out = dst_payload + sh::payload_index<Shape::kGroups>(row, grp, c0);
     __stcg(out + 0, v0);
     __stcg(out + 1, v1);
 }
@@ -246,67 +247,29 @@ __global__ __launch_bounds__(128, 4) void rt_mhc_shard_split30_dmr_kernel(
     uint32_t ring_flags,
     uint64_t* __restrict__ seq_out
 ) {
-    namespace sh = ds41::mhc_sharded;
-    const int n8_id    = static_cast<int>(blockIdx.x); // 0..2
-    const int local_sk = static_cast<int>(blockIdx.z); // 0..9
-    if (n8_id >= sh::kOutBlocks || local_sk >= sh::kSplitsPerRank) return;
+    using Shape = ds41::mhc_sharded::FourRankShape;
+#include "ds41_mhc_shard_tx_body.cuh"
+}
 
-    __shared__ __align__(16) uint4 smA[2][16][8];
-    __shared__ __align__(16) uint4 smB[2][3][8][8];
-
-    const int sk = sh::rank_split_begin(rank) + local_sk;
-    float s0 = 0.0f, s1 = 0.0f;
-    dev_mhc_split40_single_f32_m8(h4, hc_fn_f32, M, H, n8_id, sk, smA, smB, s0, s1);
-
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int mw   = tid >> 5;
-    const int lane = tid & 31;
-    const int grp  = sh::rank_group_for_local_split(rank, local_sk);
-    const int grp_cnt = sh::rank_group_split_count(rank, grp);
-
-    if (mw == 0) {
-        const int row = lane >> 2;
-        const int c0  = n8_id * 8 + (lane & 3) * 2;
-        if (row < M) {
-            __stcg(stage_splits + sh::local_stage_index(row, c0 + 0, local_sk), s0);
-            __stcg(stage_splits + sh::local_stage_index(row, c0 + 1, local_sk), s1);
-        }
-        __threadfence();
-        __syncwarp();
-        bool is_grp_last = false;
-        if (lane == 0) {
-            is_grp_last = dev_mhc_group_last_arrival(grp_ctr + n8_id * sh::kGroupsPerRank + grp,
-                                                     static_cast<uint32_t>(grp_cnt));
-        }
-        is_grp_last = (__shfl_sync(0xFFFFFFFFu, is_grp_last ? 1 : 0, 0) != 0);
-        if (is_grp_last) {
-            // Lane 0 performed atom.acq_rel.gpu; __shfl_sync carries no memory
-            // ordering for lanes 1..31, so synchronize warp and fence GPU scope
-            // before cooperative __ldcg reads of sibling CTAs' staged splits.
-            __syncwarp();
-            __threadfence();
-            const uint64_t next_seq = dmr_ds->gpu_seq_counter + 1ull;
-            const bool ok = ds41::comm::ds41_ring_wait_send_credit_multi_cta_warp_device(dmr_ctrl, dmr_ds, next_seq);
-            if (ok) {
-                const uint32_t sidx = ds41::comm::ring_slot_index(next_seq, dmr_ds->initial_seq);
-                float* dst = reinterpret_cast<float*>(dmr_ds->tx_buf[sidx] + byte_off);
-                const int local_beg = sh::rank_group_local_begin(rank, grp);
-                dev_mhc_reduce_and_store_group_warp0(
-                    stage_splits, dst, M, n8_id, grp, local_beg, grp_cnt, lane);
-                __threadfence_system();
-            }
-        }
-        __syncwarp();
-        if (lane == 0) {
-            if (ds41::decode_fused::detail::last_arrival(&wave_sync->qkv_direct_mr_cta_done, total_wave_ctas)) {
-                const uint64_t seq = ds41::comm::ds41_ring_signal_ready_device(
-                    dmr_ctrl, ds41::comm::GpuDirectRingOp::ALLGATHER_BF16_1HOP,
-                    total_elems_u16, static_cast<uint32_t>(sizeof(uint16_t)), ring_flags,
-                    dmr_ds, /*skip_ctrl_fault_check=*/true);
-                if (seq_out != nullptr) *seq_out = seq;
-            }
-        }
-    }
+// Three ranks: `dim3(3, 1, 4 * SUMS)`, 36 CTAs on ranks 0 and 1, 48 on rank 2. Everything else is as above.
+template <int SUMS>
+__global__ __launch_bounds__(128, 4) void rt_mhc_shard3_tx_dmr_kernel(
+    const __nv_bfloat16* __restrict__ h4,
+    const float* __restrict__ hc_fn_f32,
+    float* __restrict__ stage_splits,       // [M, 24, 4 * SUMS] in d_mhc_split_scratch_
+    uint32_t* __restrict__ grp_ctr,         // [3 * SUMS] self-resetting
+    int M, int H, int rank,
+    ds41::comm::GpuDirectRingControl* __restrict__ dmr_ctrl,
+    ds41::comm::GpuRingDevState* __restrict__ dmr_ds,
+    ds41::wormhole::WormholeSharedWaveSync* __restrict__ wave_sync,
+    size_t byte_off,
+    uint32_t total_wave_ctas,               // QKV CTAs + 12 * SUMS
+    uint64_t total_elems_u16,               // M * kTp3SlotU16PerRow
+    uint32_t ring_flags,
+    uint64_t* __restrict__ seq_out
+) {
+    using Shape = ds41::mhc_sharded::WholeSumShape<SUMS>;
+#include "ds41_mhc_shard_tx_body.cuh"
 }
 
 // ============================================================================
@@ -361,5 +324,88 @@ __global__ __launch_bounds__(128) void rt_mhc_shard_dmr_rx_sinkhorn_kernel(
             m, lane & 15, load_mx, rsqrt_vals,
             hc_scale, scale_dtype, hc_base, base_dtype,
             out_pre, out_post, out_comb);
+    }
+}
+
+// Three ranks: 3 + 3 + 4 sums, each behind the QKV columns of its sender.
+__global__ __launch_bounds__(128) void rt_mhc_shard3_dmr_rx_sinkhorn_kernel(
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    const uint64_t* __restrict__ seq_in,
+    int rows,
+    const float* __restrict__ rsqrt_vals,
+    const void* __restrict__ hc_scale, uint32_t scale_dtype,
+    const void* __restrict__ hc_base,  uint32_t base_dtype,
+    float* __restrict__ out_pre,
+    float* __restrict__ out_post,
+    float* __restrict__ out_comb
+) {
+    if (ds->fault_cached != 0u) return;
+    namespace sh = ds41::mhc_sharded;
+    const uint32_t sidx = ds41::comm::ring_slot_index(*seq_in, ds->initial_seq);
+    const int self      = static_cast<int>(ds->self_rank);
+    const float* rp[3];
+    #pragma unroll
+    for (int rk = 0; rk < 3; ++rk) {
+        const uint8_t* src = (rk == self) ? ds->tx_buf[sidx]
+                                          : ds->rx_buf[sidx][ds41::tp::peer_index(self, rk, 3)];
+        rp[rk] = reinterpret_cast<const float*>(src + sh::tp3_payload_byte_off(rk, rows));
+    }
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31;
+    for (int m = (tid >> 5) * 2 + (lane >> 4); m < rows; m += 8) { // 4 warps x 2 rows, as above
+        auto load_mx = [&](int col) -> float {
+            float r0[3], r1[3], r2[4];
+            #pragma unroll
+            for (int g = 0; g < 3; ++g) {
+                r0[g] = __ldcg(rp[0] + sh::payload_index<3>(m, g, col));
+                r1[g] = __ldcg(rp[1] + sh::payload_index<3>(m, g, col));
+            }
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) r2[g] = __ldcg(rp[2] + sh::payload_index<4>(m, g, col));
+            return sh::reduce_three_ranks_to_f32(r0, r1, r2);
+        };
+        dev_mhc_sinkhorn_from_loader<true>(
+            m, lane & 15, load_mx, rsqrt_vals,
+            hc_scale, scale_dtype, hc_base, base_dtype,
+            out_pre, out_post, out_comb);
+    }
+}
+
+// ============================================================================
+// Launchers for either world size.
+// ============================================================================
+inline void launch_mhc_shard_tx(
+    int world, int rank, const __nv_bfloat16* h4, const float* hc_fn_f32, float* stage_splits, uint32_t* grp_ctr,
+    int M, int H, ds41::comm::GpuDirectRingControl* ctrl, ds41::comm::GpuRingDevState* ds,
+    ds41::wormhole::WormholeSharedWaveSync* wave_sync, size_t byte_off, uint32_t total_wave_ctas,
+    uint64_t total_elems_u16, uint32_t ring_flags, uint64_t* seq_out, cudaStream_t stream
+) {
+    namespace sh = ds41::mhc_sharded;
+    if (world == 3 && sh::tp3_sums(rank) == 4) {
+        rt_mhc_shard3_tx_dmr_kernel<4><<<dim3(sh::kShardGridX, 1, 16), 128, 0, stream>>>(
+            h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
+            total_wave_ctas, total_elems_u16, ring_flags, seq_out);
+    } else if (world == 3) {
+        rt_mhc_shard3_tx_dmr_kernel<3><<<dim3(sh::kShardGridX, 1, 12), 128, 0, stream>>>(
+            h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
+            total_wave_ctas, total_elems_u16, ring_flags, seq_out);
+    } else {
+        rt_mhc_shard_split30_dmr_kernel<<<dim3(sh::kShardGridX, 1, sh::kShardGridZ), 128, 0, stream>>>(
+            h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
+            total_wave_ctas, total_elems_u16, ring_flags, seq_out);
+    }
+}
+
+inline void launch_mhc_shard_rx(
+    int world, const ds41::comm::GpuRingDevState* ds, const uint64_t* seq_in, int rows, const float* rsqrt_vals,
+    const void* hc_scale, uint32_t scale_dtype, const void* hc_base, uint32_t base_dtype,
+    float* out_pre, float* out_post, float* out_comb, cudaStream_t stream
+) {
+    if (world == 3) {
+        rt_mhc_shard3_dmr_rx_sinkhorn_kernel<<<1, 128, 0, stream>>>(
+            ds, seq_in, rows, rsqrt_vals, hc_scale, scale_dtype, hc_base, base_dtype, out_pre, out_post, out_comb);
+    } else {
+        rt_mhc_shard_dmr_rx_sinkhorn_kernel<<<1, 128, 0, stream>>>(
+            ds, seq_in, mhc_shard_payload_byte_off(rows, ds41::kQLoraRank / 4 + ds41::kHeadDim / 4), rows, rsqrt_vals,
+            hc_scale, scale_dtype, hc_base, base_dtype, out_pre, out_post, out_comb);
     }
 }

@@ -28,7 +28,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     h = ds41::prefill_p24a::fold_w2_decoupled_tx_startup_digest(
         h, ds41::prefill_p24a::env_w2_decoupled_tx_mode());
     h = startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
-                       cyclic4_ced::env_prefill_moe_p13c_max_m(), env_m1_p24b(), env_pp_fuse_p43b());
+                       cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks()), env_m1_p24b(), env_pp_fuse_p43b());
     // Fold all transport-critical prefill W2 overrides so no two ranks can diverge across
     // PingPong, Mode 1/2/4 staged vs Direct-MR, SingleBatch, or CED layers.
     const auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
@@ -61,7 +61,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (env_prefill_mhc64()) transport_flags |= 1ULL << 13;
     if (env_prefill_mhc_skip_h4b()) transport_flags |= 1ULL << 14;
     if (ds41::ced_w2_p18b::env_ced_w2_stream_p18b()) transport_flags |= 1ULL << 15;
-    if (ds41::cyclic4_ced::env_ced_cyclic4_sp()) transport_flags |= 1ULL << 16;
+    if (ced_cyclic4_on()) transport_flags |= 1ULL << 16;
     if (ds41::cyclic4_ced::env_ced_c4_fused_idx_ag()) transport_flags |= 1ULL << 17;
     if (env_longctx_opt()) transport_flags |= 1ULL << 18;
     if (env_enc_cqsp64()) transport_flags |= 1ULL << 19;
@@ -191,7 +191,7 @@ uint64_t Ds41Tp4Runtime::prefill_transport_hw_digest() const noexcept {
     // Unconditionally hash exact per-layer CQSP-64 membership and attention-sink width
     // (1 = ready, 4 = pending F32 sink shard, 2 = pending BF16 sink shard, 0 = none),
     // independent of DS41_PREWARM_CQSP64.
-    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0);
+    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(effective_batch_invariant_exact() > 0, sp_ranks());
     const bool sp = comm_.sp_prefill_enabled && static_cast<bool>(comm_.allgather_bytes) &&
                     static_cast<bool>(comm_.reducescatter_f32_to_bf16) && cfg_.max_batch_tokens >= sp_min;
     const bool enc = sp && cfg_.start_layer < kNumEncoderLayers &&
@@ -253,6 +253,11 @@ bool Ds41Tp4Runtime::init(
 
     weights_ = weights;
     cfg_ = cfg;
+    ds41::tp::TpCapabilities tp_caps{weights_->world_size(), 0};
+    for (int L = cfg_.start_layer; L < cfg_.end_layer && tp_caps.inter_per_rank == 0; ++L) {
+        if (weights_->has_layer(L)) tp_caps.inter_per_rank = weights_->layer(L).experts.inter_per_rank;
+    }
+    tp_policy_ = ds41::tp::tp_feature_policy(tp_caps);
     min_free_ram_mib_ = ds41::resolve_min_free_ram_mib(cfg.min_free_ram_mib);
     comm_ = comm;
     engram_ = engram;
@@ -418,10 +423,11 @@ bool Ds41Tp4Runtime::init(
 
     const int W = weights_->world_size();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
-    const int max_M = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
+    // The widest rank sizes the buffers on every rank (24 heads at world_size 3, not 64 / 3 = 21).
+    const auto tp_shard = ds41::tp::max_attn_shard(W);
+    const int H_local = tp_shard.heads;
+    const int o_mid_local_dim = tp_shard.o_mid;
+    const int max_M = static_cast<int>(ds41::tp::sp_alloc_rows(cfg_.max_batch_tokens, W));
     const int max_pairs = max_M * kTopK;
     int inter_rank = kMoeInterSize / W;
     int shared_inter_max = kMoeInterSize;
@@ -497,7 +503,7 @@ bool Ds41Tp4Runtime::init(
         return false;
     }
 
-    const int head_rows = weights_->head_weight().valid() ? weights_->head_weight().rows : (kVocabSize / W);
+    const int head_rows = weights_->head_weight().valid() ? weights_->head_weight().rows : static_cast<int>(ds41::tp::vocab_range(0, W).size());
     logits_buf_rows_ = std::min(max_M, (head_rows > 65536) ? kMaxVerifyRows : 512);
     cert_head_rows_ = head_rows;
     {
@@ -514,9 +520,9 @@ bool Ds41Tp4Runtime::init(
     static_assert((ds41::moe_tetris::kTetrisBufBytes + ds41::c1::kCountBytes) % alignof(uint64_t) == 0);
     const size_t tap_bytes = ds41::moe_tetris::kTetrisBufBytes +
         (profile_experts_ ? ds41::c1::kCountBytes + ds41::p35a::kStampBytes : 0u);
-    const int p13c_ticket_max_m = std::max(2560, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m());
+    const int p13c_ticket_max_m = std::max(2560, ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(W));
     const int max_m_pad4 = ((max_M + 3) / 4) * 4;
-    const int c4_sp_cap  = (max_M + 3) / 4;
+    const int c4_sp_cap  = sp_stride(max_M); // one rank's rows of the largest chunk
     c4_cand_sp_cap_      = c4_sp_cap;
     if (!alloc_z(&d_slot_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_slot_ids") ||
         !alloc_z(&d_token_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_token_ids") ||
@@ -550,8 +556,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_idx_split_cnt_, static_cast<size_t>(48) * 48 * sizeof(int32_t), "d_idx_split_cnt") ||
         !alloc_z(&d_x_norm_, static_cast<size_t>(max_m_pad4) * H * sizeof(__nv_bfloat16), "d_x_norm") ||
         !alloc_z(&d_sub_out_, static_cast<size_t>(max_m_pad4) * H * sizeof(float), "d_sub_out") ||
-        !alloc_z(&d_sub_out_bf16_, static_cast<size_t>((max_M + 3) / 4) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
-        !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>((max_M + 3) / 4) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
+        !alloc_z(&d_sub_out_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
+        !alloc_z(&d_sub_out_band_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16") ||
         !alloc_z(&d_act_fp8_, static_cast<size_t>(max_m_pad4) * std::max(8192, H_local * kHeadDim), "d_act_fp8") ||
         !alloc_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
         !alloc_z(&d_fork_meta_, sizeof(ForkMetaDev), "d_fork_meta") ||
@@ -575,7 +581,7 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_tok_to_pairs_, static_cast<size_t>(max_pairs) * sizeof(int32_t), "d_tok_to_pairs") ||
         !alloc_z(&d_pair_slot_, static_cast<size_t>(max_pairs) * sizeof(uint8_t), "d_pair_slot") ||
         !alloc_z(&d_num_active_, sizeof(int32_t), "d_num_active") ||
-        !alloc_z(&d_moe_ticket_, std::max(static_cast<size_t>(max_M) * 20u, static_cast<size_t>(std::min(max_M, p13c_ticket_max_m)) * static_cast<size_t>((H + 63) / 64)) * sizeof(uint32_t), "d_moe_ticket") ||
+        !alloc_z(&d_moe_ticket_, ds41::moe_w2::ticket_words(inter_rank, static_cast<size_t>(max_M), static_cast<size_t>(p13c_ticket_max_m), static_cast<size_t>(H)) * sizeof(uint32_t), "d_moe_ticket") ||
         !alloc_z(&d_moe_work_ctr_, 64 * sizeof(uint32_t), "d_moe_work_ctr") ||
         !alloc_z(&d_moe_lpt_state_, ds41::decode_moe_lpt::kLptStateU32Count * sizeof(uint32_t), "d_moe_lpt_state") ||
         !alloc_z(&d_moe_tile_ei_, static_cast<size_t>(4096) * sizeof(int32_t), "d_moe_tile_ei") ||
@@ -617,6 +623,16 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_tap_slot_dst_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_tap_slot_dst")) {
         destroy();
         return false;
+    }
+    if (a7_async_ckpt_enabled_) {
+        const auto lay = ds41::sync_opt::compute_async_ckpt_layout(
+            kv_pool_.num_layers(), kSwaWindow, kHeadDim, kHiddenSize, dspark_num_taps_,
+            weights_->has_dspark() ? weights_->dspark().num_layers : 0);
+        if (!lay.valid || !ensure_async_ckpt_stage(lay, err_out)) {
+            if (err_out && err_out->empty()) *err_out = "Invalid async checkpoint staging layout";
+            destroy();
+            return false;
+        }
     }
 
     // Pass 16J Target 2: Persistent pinned host staging buffers for zero-alloc forward_tokens H2D/D2H
@@ -836,15 +852,19 @@ bool Ds41Tp4Runtime::init(
     dspark_mk_int8_tristate_ = ds41::dspark_diet_p20a::env_tristate("DS41_DSPARK_MK_INT8");
     dspark_shard_qkv_ = ds41::sharded::env_shard_flag("DS41_SHARD_QKV", comm_.ring_decode_ag_enabled);
     dspark_shard_qkv_max_m_ = ds41::sharded::env_shard_qkv_max_m();
+    dspark_wait_l2pf_ = weights_->has_dspark() && ds41::dspark_wait_l2pf::enabled(
+        std::getenv("DS41_DSPARK_WAIT_L2PF"), weights_->world_size());
     // dspark_c16_blk_ was already snapshotted from ds41::conc_unify::EffectiveConfig::from_env() above.
     inflight_dspark_win_slots_.fill(0ULL);
     sharded_max_m_ = 0;
-    if (weights_->world_size() == 4 && comm_.allgather_bf16) {
+    if (tp_policy_.sharded_reads() && comm_.allgather_bf16) {
         sharded_max_m_ = std::min(std::max(max_M, 1), ds41::m192_fast::shard_scratch_rows(
             decode_m192_mask_, ds41::sharded::kShardScratchMaxM));
-        const size_t shard_cols_max = static_cast<size_t>(kEngramKvOutDim / 4); // 6400 (>= 1280, >= 448)
+        // The widest payload: 6400 columns per row on four ranks, 8544 on three (main_proj and QKV need less).
+        const size_t shard_cols_max = static_cast<size_t>(
+            ds41::sharded::row_shard(kEngramKvOutDim, weights_->rank(), weights_->world_size()).slot);
         const size_t tx_bytes = static_cast<size_t>(sharded_max_m_) * shard_cols_max * sizeof(__nv_bfloat16);
-        const size_t ag_bytes = 4u * tx_bytes;
+        const size_t ag_bytes = static_cast<size_t>(weights_->world_size()) * tx_bytes;
         if (!alloc_z(&d_sharded_ag_tx_, tx_bytes, "d_sharded_ag_tx") ||
             !alloc_z(&d_sharded_ag_buf_, ag_bytes, "d_sharded_ag_buf")) {
             destroy();
@@ -911,10 +931,9 @@ bool Ds41Tp4Runtime::init(
         sdims.eng_kv_out_dim   = static_cast<size_t>(kEngramKvOutDim);
         sdims.inter_rank       = static_cast<size_t>(inter_rank);
         sdims.shared_inter_max = static_cast<size_t>(shared_inter_max);
-        sdims.moe_pair_out_rows = (inter_rank == 576 && (H % 256) == 0)
-            ? std::max<size_t>(static_cast<size_t>(std::min(max_M, kMaxVerifyRows)) * kTopK,
-                               static_cast<size_t>(cfg_.max_slots) * kMaxSpecK * 4u)
-            : static_cast<size_t>(max_pairs);
+        moe_pair_out_rows_ = ds41::moe_w2::pair_out_rows(
+            inter_rank, static_cast<size_t>(max_M), static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H));
+        sdims.moe_pair_out_rows = moe_pair_out_rows_;
 
         sa::RuntimeScratchPtrs<__nv_bfloat16, ds41::longctx::PackedIndexQuery> sptrs{};
         sa::ScratchArena arena{};
@@ -933,7 +952,7 @@ bool Ds41Tp4Runtime::init(
                 destroy();
                 return false;
             }
-            c4_ded_bytes = sa::c4_local_topk_bytes(static_cast<size_t>(max_M));
+            c4_ded_bytes = sa::c4_local_topk_bytes(static_cast<size_t>(max_M), sp_ranks());
             pf_scratch_arena_bytes_ = arena.peak;
             pf_scratch_saved_bytes_ = (arena.saved_bytes() > c4_ded_bytes)
                 ? (arena.saved_bytes() - c4_ded_bytes) : 0u;
@@ -1017,7 +1036,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
     tp4_idx_max_m_ = 0;
-    if (W == 4 && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
+    if (tp_policy_.sharded_indexer && (comm_.allgather_decode_bytes || comm_.allgather_bytes)) {
         tp4_idx_max_m_ = std::min(max_M, 256);
         const size_t loc_elems = static_cast<size_t>(tp4_idx_max_m_) * kIndexTopK;
         if (!alloc_z(&d_tp4_idx_local_val_, loc_elems * sizeof(float), "d_tp4_idx_local_val") ||
@@ -1077,24 +1096,24 @@ bool Ds41Tp4Runtime::init(
     lmhead_int8_refused_ = false;
     if (weights_->has_lmhead_g16()) {
         namespace g16 = ds41::lmhead_g16;
-        const int max_rows = g16::env_max_rows();
+        const int max_rows = g16::env_max_rows(), vocab_rows = weights_->lmhead_g16().vocab_local;
         const size_t scratch   = static_cast<size_t>(cert_int8_max_m_) * cert_head_rows_ * sizeof(double);
         const size_t survivors = static_cast<size_t>(16) * cert_head_rows_ * sizeof(int32_t);
-        if (max_rows > cert_int8_max_m_ || !g16::buffers_fit(sm_count_, max_rows, scratch, survivors)) {
+        if (max_rows > cert_int8_max_m_ || !g16::buffers_fit(vocab_rows, sm_count_, max_rows, scratch, survivors)) {
             if (err_out) *err_out = "DS41_LMHEAD_G16=1: LM head scratch too small for this GPU";
             destroy();
             return false;
         }
-        if (!check_cuda(g16rt::configure(max_rows), "g16 LM head shared memory", err_out) ||
-            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + g16::kRanks) * max_rows * sizeof(float), "d_g16_thresholds")) {
+        if (!check_cuda(g16rt::configure(max_rows, vocab_rows), "g16 LM head shared memory", err_out) ||
+            !alloc_z(&d_g16_thresholds_, static_cast<size_t>(1 + W) * max_rows * sizeof(float), "d_g16_thresholds")) {
             destroy();
             return false;
         }
         lmhead_g16_warps_    = g16::env_scan_warps();
         lmhead_g16_max_rows_ = max_rows;
         lmhead_g16_enabled_  = true;
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head up to %d rows, %d warps per scan CTA)\n",
-                     weights_->rank(), max_rows, lmhead_g16_warps_);
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head, %d tokens, up to %d rows, %d warps per scan CTA)\n",
+                     weights_->rank(), vocab_rows, max_rows, lmhead_g16_warps_);
     }
     // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
     // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
@@ -1103,7 +1122,9 @@ bool Ds41Tp4Runtime::init(
         const bool have_plane = lmhead_g16_enabled_ && weights_->lmhead_g16().vocab_local == weights_->head_weight().rows;
         const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&
                             !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) && !env_cert_hi4_low_m();
-        std::string why = !have_plane ? "it needs DS41_LMHEAD_G16=1" : (!packed ? "it needs the Packed7 draft head" : "");
+        const bool four_ranks = weights_->lmhead_g16().vocab_local == ds41::lmhead_g16::kVocabLocal; // its kernels know no other shard
+        std::string why = !have_plane ? "it needs DS41_LMHEAD_G16=1" : !four_ranks ? "it needs four ranks"
+                        : !packed ? "it needs the Packed7 draft head" : "";
         if (why.empty()) {
             const cudaError_t st = g16d::configure();
             if (st != cudaSuccess) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
@@ -1173,7 +1194,11 @@ bool Ds41Tp4Runtime::init(
                          "(expected 0 or 1; unset = 1); sharded mHC off\n", weights_->rank(), shard_env);
         }
         const bool req_shard_attn = msh::parse_mhc_sharded(shard_env);
-        const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn;
+        // Three ranks shard it only as part of DS41_TP3_RANK2_BALANCE.
+        tp3_mhc_balance_ = mhc_behind_ar_ && req_shard_attn && tp_policy_.sharded_mhc &&
+                           ds41::tp3_rank2::enabled(weights_->world_size());
+        const bool eff_shard_attn = mhc_behind_ar_ && req_shard_attn &&
+                                    (tp3_mhc_balance_ || !ds41::tp3_rank2::applies(weights_->world_size()));
         const bool need_side_stream =
             mhc_behind_ar_ && (side_mode != mbar::MhcSideStreamMode::kOff || eff_shard_attn);
 
@@ -1223,10 +1248,13 @@ bool Ds41Tp4Runtime::init(
                         return false;
                     }
                     mhc_shard_attn_ = true;
-                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, 288 B/row/rank)\n",
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, %zu B/row/rank)\n",
                                  weights_->rank(),
-                                 msh::rank_split_begin(weights_->rank()),
-                                 msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1);
+                                 tp3_mhc_balance_ ? 4 * msh::tp3_first_sum(weights_->rank()) : msh::rank_split_begin(weights_->rank()),
+                                 tp3_mhc_balance_ ? 4 * (msh::tp3_first_sum(weights_->rank()) + msh::tp3_sums(weights_->rank())) - 1
+                                                  : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1,
+                                 tp3_mhc_balance_ ? static_cast<size_t>(msh::kCols * msh::tp3_sums(weights_->rank())) * sizeof(float)
+                                                  : msh::kPayloadBytesPerRow);
                 }
             }
         }
@@ -1234,7 +1262,7 @@ bool Ds41Tp4Runtime::init(
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
         if (!eff_shard_attn) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=0 (%s)\n", weights_->rank(),
-                         req_shard_attn ? "off: DS41_MHC_BEHIND_AR=0" : "off");
+                         !req_shard_attn ? "off" : !mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0" : "off: three ranks");
         }
     }
     // Snapshot DSpark dispatch-critical controls once at init so StartupAgreement,
@@ -1364,6 +1392,8 @@ bool Ds41Tp4Runtime::init(
 #if CUDART_VERSION >= 12030
             const char* fail_what = nullptr;
             cudaError_t fail_err = cudaSuccess;
+            // A width without these kernels never reaches them, so prepare the ones of width 576 as before.
+            const int redasync_width = ds41::moe_w2::c1_width(inter_rank) ? inter_rank : kMoeInterPerRank;
             fail_err = cudaStreamCreateWithFlags(&s_w2_, cudaStreamNonBlocking);
             if (fail_err != cudaSuccess) {
                 fail_what = "cudaStreamCreateWithFlags s_w2";
@@ -1377,14 +1407,15 @@ bool Ds41Tp4Runtime::init(
                 if (fail_err != cudaSuccess) { fail_what = "cudaEventCreateWithFlags ev_w2_done"; break; }
             }
             if (fail_err == cudaSuccess) {
-                fail_err = ds41::decode_moe_lpt::prepare_c1_pdl_redasync_kernels();
+                fail_err = ds41::decode_moe_lpt::prepare_c1_pdl_redasync_kernels(
+                    ds41::wormhole::c1_rdma_stripe_env(), redasync_width);
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_c1_pdl_redasync_kernels";
                 }
             }
             // The same kernels serve 9..32 rows (redasync) and 33..64 rows (redasync64). A capture cannot prepare them.
             if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64)) {
-                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels();
+                fail_err = ds41::decode_moe_lpt::prepare_m32_redasync_kernels(redasync_width);
                 if (fail_err != cudaSuccess) {
                     fail_what = "prepare_m32_redasync_kernels";
                 }
@@ -1438,7 +1469,7 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    if (ds41::wormhole::c1_rdma_stripe_env() && weights_->world_size() == kWorldSize) {
+    if (ds41::wormhole::c1_rdma_stripe_env() && tp_policy_.wormhole) {
         const uint32_t all_ctrl = ds41::c1::pack_pdl_redasync_control_flags(true, true, true, true, true);
         if (!c1_moe_pdl_redasync_ || c1_moe_pdl_redasync_ctrl_flags_ != all_ctrl) {
             if (err_out) *err_out = "DS41_C1_RDMA_STRIPE=1 needs DS41_C1_MOE_PDL_REDASYNC=1 with its C1 kernels "
@@ -1487,13 +1518,59 @@ bool Ds41Tp4Runtime::init(
             std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_L2PF_W1_WQB_TAIL must be 0 or 1, off\n", weights_->rank());
         } else if (ds41::l2pf_windows::w1_tail_enabled()) {
             const bool on = ring_pf && comm_.set_next_l2_prefetch_third &&
-                            ds41::l2pf_windows::w1_tail(ds41::l2pf_windows::kW1TailMinM);
-            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: %s\n", weights_->rank(), !on
-                         ? "INACTIVE, needs the ring wait L2PF and DS41_L2PF_WINDOWS bits 1 and 8"
-                         : "MoE AllReduce wait at 4..8 rows also prefetches the last 6 MiB of wq_b, the L1 Engram shard and the LM head");
+                            ds41::l2pf_windows::w1_tail(ds41::l2pf_windows::kW1TailMaxM);
+            const int min_m = ds41::l2pf_windows::w1_tail_min_m();
+            if (!on) {
+                std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: INACTIVE, needs the ring wait L2PF and "
+                             "DS41_L2PF_WINDOWS bits 1 and 8\n", weights_->rank());
+            } else {
+                std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_W1_WQB_TAIL=1: MoE AllReduce wait at %d..%d rows also "
+                             "prefetches the last 6 MiB of wq_b%s, the L1 Engram shard and the LM head\n", weights_->rank(),
+                             min_m, ds41::l2pf_windows::kW1TailMaxM,
+                             ds41::l2pf_windows::w1_tail_first(weights_->world_size()) ? " (first)" : "");
+            }
+            if (!ds41::l2pf_windows::w1_tail_min_m_recognised(std::getenv("DS41_L2PF_W1_TAIL_MIN_M")))
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_L2PF_W1_TAIL_MIN_M must be 1..8, using %d\n",
+                             weights_->rank(), min_m);
             if (on && ds41::wormhole::c1_rdma_stripe_env())
                 std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
                              "ignores the third span (no wq_b tail)\n", weights_->rank());
+        }
+        // DS41_TP3_WQB_FULL_L2PF (default 1): three ranks only, silent with four.
+        if (ds41::l2pf_windows::wqb_full_on(true, weights_->world_size(), ds41::l2pf_windows::kWqbFullMinM)) {
+            using namespace ds41::l2pf_windows;
+            const char* full_env = std::getenv("DS41_TP3_WQB_FULL_L2PF");
+            const bool want = wqb_full_enabled();
+            const bool on = want && ring_pf && comm_.set_next_l2_prefetch_third && comm_.decode_direct_mr_enabled;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_TP3_WQB_FULL_L2PF=%d: whole wq_b slice in L2 at %d..%d rows %s%s\n",
+                         weights_->rank(), want ? 1 : 0, kWqbFullMinM, kWqbFullMaxM,
+                         on ? "on" : (want ? "INACTIVE, needs the ring wait L2PF and Direct-MR decode" : "off"),
+                         ds41::bool_value_recognised(full_env) ? "" : " WARNING: value must be 0 or 1");
+        }
+        // DS41_DSPARK_WAIT_L2PF (default 1 with three ranks, 0 with four): silent when off by default.
+        const char* dspark_env = std::getenv("DS41_DSPARK_WAIT_L2PF");
+        if (!ds41::bool_value_recognised(dspark_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_DSPARK_WAIT_L2PF must be 0 or 1, off\n", weights_->rank());
+        } else if (dspark_wait_l2pf_ || ds41::env_is_explicitly_set(dspark_env)) {
+            const bool fused = comm_.allreduce_f32_dspark_fused_mhc && dspark_cfg_.body_opt && dspark_cfg_.fast_p17f;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_WAIT_L2PF=%d: DSpark AllReduce waits up to %d rows prefetch %zu MiB %s\n",
+                         weights_->rank(), dspark_wait_l2pf_ ? 1 : 0, ds41::dspark_wait_l2pf::kMaxM,
+                         ds41::dspark_wait_l2pf::kCapBytes >> 20,
+                         !dspark_wait_l2pf_ ? "off" : (ring_pf && fused ? "on" : "INACTIVE, needs the ring wait L2PF and the fused DSpark AllReduce"));
+        }
+    }
+    // Both silent while they are off, and neither changes an output bit.
+    if (const int mode = ds41::prefill_cqsp64::env_prefill_fa_fast_start()) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_FA_FAST_START=%d: layers 0-%d%s\n", weights_->rank(), mode,
+                     mode == 1 ? 1 : 19, mode == 3 ? ", one query per CTA in layers 2-19" : "");
+    }
+    {
+        const auto& ef = ds41::decode_evict_first::snapshot();
+        if (ef.mask != 0u || !ef.known) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_EVICT_FIRST=%u: wo_b=%d router+W2=%d at %d-%d rows%s\n",
+                         weights_->rank(), ef.mask, (ef.mask & ds41::decode_evict_first::kAttention) ? 1 : 0,
+                         (ef.mask & ds41::decode_evict_first::kMoe) ? 1 : 0, ds41::decode_evict_first::kMinRows,
+                         ds41::decode_evict_first::kMaxRows, ef.known ? "" : " WARNING: value not recognised, off");
         }
     }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
@@ -1544,7 +1621,7 @@ bool Ds41Tp4Runtime::init(
                              ? " WARNING: one_w1w3 (bit 32) is slower from 160 rows on, for comparisons only" : "");
         }
     }
-    // DS41_FORCE_PREFILL_FAST (default 15): scheduling of the small prefill class, BINV=1 only.
+    // DS41_FORCE_PREFILL_FAST (default 15, with sp256 on three ranks): scheduling of the small prefill class, BINV=1 only.
     {
         using namespace ds41::force_prefill_fast;
         const unsigned m = mask();
@@ -1552,13 +1629,13 @@ bool Ds41Tp4Runtime::init(
         const bool binv = env_batch_invariant_exact() > 0;
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_FORCE_PREFILL_FAST=%u (indexer=%d moe=%d mhc=%d sp256=%d) "
                      "sp_min_rows=%d%s%s\n",
-                     weights_->rank(), m, bit(kIndexer), bit(kMoe), bit(kMhc), bit(kSp256),
-                     static_cast<int>(ds41::prefix_resume::sp_min_rows_from_env(binv)),
+                     weights_->rank(), m, bit(kIndexer), bit(kMoe), bit(kMhc), sp256_on(W) ? 1 : 0,
+                     static_cast<int>(ds41::prefix_resume::sp_min_rows_from_env(binv, W)),
                      recognised(std::getenv("DS41_FORCE_PREFILL_FAST"))
                          ? "" : " WARNING: DS41_FORCE_PREFILL_FAST value not recognised, off",
                      m != 0u && !binv ? " WARNING: needs DS41_BATCH_INVARIANT_EXACT=1, inactive" : "");
     }
-    if (!init_early_work(err_out)) {
+    if (!init_early_work(err_out) || !init_tp3_router_rank2(err_out)) {
         destroy();
         return false;
     }
@@ -1601,17 +1678,31 @@ bool Ds41Tp4Runtime::init(
     }
 
     // Opt-in extended dynamic SMEM for CQSP-v2 (49 KiB -> 2 CTAs/SM!), Indexer Q4/Q1 (2 CTAs/SM!), A4 W1+W3, C4 W2
-    (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
+    (void)cudaFuncSetAttribute(rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 50176);
     (void)cudaFuncSetAttribute(ds41::prefill_attn_opt::rt_prefill_csa2_flash_attn_opt_kernel,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(ds41::prefill_attn_opt::kPrefillFlashOptSmemBytes));
     (void)ds41::prefill_p15k::init_p15k_kernel_attributes();
     ds41::prefill_tma::init_prefill_tma_kernel_attributes();
+    {
+        namespace dense_p = ds41::prefill_dense_p;
+        const std::string line = dense_p::startup_line(std::getenv("DS41_PREFILL_DENSE_PERSIST"),
+                                                       std::getenv("DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS"), sm_count_);
+        if (!line.empty()) std::fprintf(stderr, "[ds41_tp4] %s\n", line.c_str());
+        if (dense_p::env_stages() != 0 && !d_pp_dense_ctr_) {
+            dense_p::init_kernel_attributes();
+            if (!check_cuda(cudaMalloc(&d_pp_dense_ctr_, dense_p::kCounterBytes), "d_pp_dense_ctr", err_out) ||
+                !check_cuda(cudaMemset(d_pp_dense_ctr_, 0, dense_p::kCounterBytes), "d_pp_dense_ctr zero", err_out)) {
+                return false;
+            }
+        }
+    }
     ds41::prefill_moe_tma::init_prefill_moe_tma_kernel_attributes();
-    ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
+    p24d_smem_ok_ = ds41::prefill_w1w3_p24d::init_prefill_w1w3_p24d_kernel_attributes();
     w1w3_pipe_ready_ = false;
     if (ds41::prefill_w1w3_p24d::env_w1w3_pipe()) {
-        const cudaError_t st = ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes();
+        const cudaError_t st = ds41::prefill_w1w3_p24d::init_prefill_w1w3_pipe_kernel_attributes(inter_rank);
         w1w3_pipe_ready_ = st == cudaSuccess;
         if (st == cudaErrorInvalidValue || st == cudaErrorInvalidConfiguration || st == cudaErrorNotSupported ||
             st == cudaErrorMemoryAllocation) {
@@ -1626,6 +1717,18 @@ bool Ds41Tp4Runtime::init(
     if (ds41::prefill_w1w3_p24d::env_w1w3_pipe_single()) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W1W3_PIPE_SINGLE=1: %s\n", weights_->rank(),
                      w1w3_pipe_single_ ? "on" : "not active, needs DS41_PREFILL_W1W3_PIPE=1 and its kernel");
+    }
+    if (weights_->world_size() == 3) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d world_size=3 (TP3) keeps these off, whatever the lines above say: %s%s\n",
+                     weights_->rank(), ds41::tp::features_off(tp_policy_).c_str(),
+                     sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
+    }
+    if (ds41::cyclic4_ced::env_tp3_cyclic3_ced()) {
+        // The ranks compare ced_cyclic4_on() at startup, so one that decides differently stops the start.
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: %s\n", weights_->rank(), ds41::cyclic4_ced::kTp3Cyclic3Env,
+                     !ds41::tp3_rank2::applies(weights_->world_size()) ? "ignored, it is for three ranks"
+                     : ced_cyclic4_on() ? "on, L20-L35 of a trimmed prompt run on cyclic rows"
+                                        : "off, needs DS41_PREFILL_CHUNK of 2544 or more");
     }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
@@ -1710,10 +1813,12 @@ bool Ds41Tp4Runtime::init(
     }
     if (env_flag_with_alias("DS41_PP_P41H_W2_FRESH", nullptr, false)) {
         auto setup = [&](auto discard, auto fused) {
-            return check_cuda(cudaFuncSetAttribute(
-                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                             false, false, P24aRawTx, true>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "P41H W2 shared memory", err_out);
+            return ds41::prefill_moe::with_tile_width(inter_rank, [&](auto w) {
+                return check_cuda(cudaFuncSetAttribute(
+                    rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                                 false, false, P24aRawTx, true, false, false, decltype(w)::value>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "P41H W2 shared memory", err_out);
+            });
         };
         if (!setup(std::false_type{}, std::false_type{}) || !setup(std::false_type{}, std::true_type{}) ||
             !setup(std::true_type{}, std::false_type{}) || !setup(std::true_type{}, std::true_type{})) {
@@ -1723,10 +1828,12 @@ bool Ds41Tp4Runtime::init(
     }
     if (ds41::prefill_p24a::env_w2_one_fence()) {
         auto setup = [&](auto discard, auto fused) {
-            return check_cuda(cudaFuncSetAttribute(
-                rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                             false, false, P24aRawTx, false, true>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "W2 one-fence shared memory", err_out);
+            return ds41::prefill_moe::with_tile_width(inter_rank, [&](auto w) {
+                return check_cuda(cudaFuncSetAttribute(
+                    rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                                 false, false, P24aRawTx, false, true, false, decltype(w)::value>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536), "W2 one-fence shared memory", err_out);
+            });
         };
         if (!setup(std::false_type{}, std::false_type{}) || !setup(std::false_type{}, std::true_type{}) ||
             !setup(std::true_type{}, std::false_type{}) || !setup(std::true_type{}, std::true_type{})) {
@@ -1734,10 +1841,30 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
     }
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  false>,               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<false, true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-    (void)cudaFuncSetAttribute(rt_prefill_moe_w2_p24a_kernel<true,  true>,                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    p24a_smem_ok_ = false;
+    ds41::prefill_moe::with_tile_width(inter_rank, [&](auto w) {
+        bool ok = true;
+        auto setup = [&](auto discard, auto fused, auto tx) {
+            if (cudaFuncSetAttribute(
+                    rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
+                                                 false, false, decltype(tx), false, false, false, decltype(w)::value>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+            }
+        };
+        auto setup_all = [&](auto tx) {
+            setup(std::false_type{}, std::false_type{}, tx);
+            setup(std::true_type{},  std::false_type{}, tx);
+            setup(std::false_type{}, std::true_type{}, tx);
+            setup(std::true_type{},  std::true_type{}, tx);
+        };
+        setup_all(P24aRawTx{});
+        if constexpr (ds41::prefill_moe::tile_world(decltype(w)::value) == 3) {
+            if (ced_cyclic4_on()) setup_all(P24aCyclic3Tx{}); // DS41_TP3_CYCLIC3_CED
+        }
+        p24a_smem_ok_ = ok;
+    });
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p15l_ldmat_kernel<96, 192, false>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                ds41_w1w3_p15l_smem_bytes<96, 192, false>());
@@ -1846,7 +1973,7 @@ bool Ds41Tp4Runtime::init(
                 dspark_mk_int8_ready_ = mk_ready;
                 const bool g1ag_want = ds41::gumbel_1ag::enabled();
                 const bool sl1ag_want = ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
-                const bool sl_ready = mk_ready && weights_->world_size() == kWorldSize &&
+                const bool sl_ready = mk_ready && tp_policy_.shortlist_1ag &&
                     (g1ag_want || sl1ag_want) && ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
                 gumbel_1ag_ready_ = sl_ready && g1ag_want;
                 dspark_mk_shortlist_1ag_ready_ = sl_ready && sl1ag_want;
@@ -1880,10 +2007,11 @@ bool Ds41Tp4Runtime::init(
                 static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16), stream_);
         }
     }
-    // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when W==4 && M>=8192)
+    // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when SP can run && M>=8192)
     // so the very first PF_16K/PF_32K call never pays a ~900 ms cold lazy-cudaMalloc stall!
-    if (weights_->world_size() == kWorldSize && cfg_.max_batch_tokens >= 8192) {
+    if (split_prefill_ok() && cfg_.max_batch_tokens >= 8192) {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+        pp_cfg.world_size = weights_->world_size();
         pp_cfg.total_tokens = cfg_.max_batch_tokens;
         pp_cfg.worst_rank_free_mib = read_host_mem_available_mib_cqsp64();
         pp_cfg.hard_ram_floor_mib = min_free_ram_mib_;
@@ -1892,6 +2020,17 @@ bool Ds41Tp4Runtime::init(
             std::string pp_err;
             (void)ensure_pingpong_scratch(std::max(plan.split.a_tokens, plan.split.b_tokens), &pp_err);
         }
+    }
+    init_tile_moe();
+    if (W == 3 && comm_.sp_prefill_enabled) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d split prefill (ping-pong, paired 32K, decoupled W2): %s\n", weights_->rank(),
+                     split_prefill_ok() ? "on"
+                                        : "off, it needs the Direct-MR GPU ring and the 768-column prefill MoE kernels");
+        std::fprintf(stderr, "[ds41_tp4] rank=%d single-batch prefill MoE above %d rows: %s\n", weights_->rank(),
+                     ds41::cyclic4_ced::env_prefill_moe_p13c_max_m(W),
+                     tile_moe_ready_ && comm_.w2_direct_mr_enabled ? "tiled (P24D, P24A)" : "p13c");
+        std::fprintf(stderr, "[ds41_tp4] rank=%d single-batch prefill attention above layer %d: %s\n", weights_->rank(),
+                     kNumEncoderLayers - 1, dec_cqsp64_enabled_ ? "CQSP-64" : "by heads");
     }
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
@@ -1916,7 +2055,7 @@ bool Ds41Tp4Runtime::init(
         const auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
         auto* zb = new ds41::z2b::RuntimeBridge();
         if (zb->init_from_runtime_weights(
-                *weights_, cfg_, H, o_mid_local_dim,
+                *weights_, cfg_, H,
                 kIndexHeads * kIndexHeadDim, kQLoraRank,
                 [](int L) noexcept { return is_index_source_layer(L); },
                 stream_, zcfg)) {
@@ -2030,7 +2169,8 @@ bool Ds41Tp4Runtime::init(
 bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     Ds41Tp4Runtime& rt = *this;
     if (!rt.is_initialized() || !rt.weights_) return false;
-    if (rt.weights_->world_size() != kWorldSize) return true;
+    if (!rt.tp_policy_.sp_prefill) return true;
+    const int W = rt.weights_->world_size();
     auto fail = [&](const char* reason) {
         if (error) *error = reason;
         return false;
@@ -2038,7 +2178,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
 
     // Compare exact layer membership and sink widths, not just counts.
     // Every rank participates even for unsharded packs or disabled SP.
-    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(rt.effective_batch_invariant_exact() > 0);
+    const int sp_min = ds41::prefix_resume::sp_min_rows_from_env(rt.effective_batch_invariant_exact() > 0, W);
     const bool sp = rt.comm_.sp_prefill_enabled && rt.comm_.allgather_bytes &&
                     rt.comm_.reducescatter_f32_to_bf16 && rt.cfg_.max_batch_tokens >= sp_min;
     const bool enc = sp && rt.cfg_.start_layer < kNumEncoderLayers &&
@@ -2056,16 +2196,16 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
         else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
             plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
     }
-    Plan peers[kWorldSize]{};
+    Plan peers[kWorldSize]{}; // the gather fills one entry per rank
     if (!rt.comm_.allgather_host_small ||
         !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
         return fail("CQSP-64 startup agreement failed");
-    for (const auto& peer : peers) {
-        if (peer != plan) return fail("CQSP-64 startup plans differ across ranks");
+    for (int r = 0; r < W; ++r) {
+        if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
     }
     if (!sp) return true;
 
-    // A budget rejection or coordinated OOM is a normal TP4 fallback.
+    // A budget rejection or coordinated OOM is a normal fallback.
     // A failed collective or stream is fatal before any later phase.
     std::string err;
     bool cq_fatal = false;
@@ -2074,11 +2214,10 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     if (dec) (void)rt.ensure_dec_cqsp64_sharded_gathered(&err, &cq_fatal);
     if (cq_fatal || !err.empty()) return fail(!err.empty() ? err.c_str() : "CQSP-64 decoder gather failed");
     if (phys && (rt.enc_cqsp64_enabled_ || rt.dec_cqsp64_enabled_)) {
-        // Independently rounding the two ping-pong halves up to SP4
+        // Independently rounding the two ping-pong halves up to SP
         // strides can require one more row than rounding their sum.
         const int rows = std::max(std::min(rt.cfg_.max_batch_tokens, kMaxVerifyRows),
-            (rt.cfg_.max_batch_tokens + kWorldSize - 1) / kWorldSize +
-            int(prefill_cqsp64::env_cqsp64_all_chunks()));
+            rt.sp_stride(rt.cfg_.max_batch_tokens) + int(prefill_cqsp64::env_cqsp64_all_chunks()));
         const size_t bytes = size_t(rows) * kIndexTopK * sizeof(int32_t);
         const uint64_t need_mib = (bytes + (1ULL << 20) - 1ULL) >> 20;
         bool phys_ram_ok = true;
@@ -2163,7 +2302,7 @@ bool Ds41Tp4Runtime::load_dspark_overrides_from_env(std::string* err_out) {
         return (dt == ds41::pack::DTYPE_F32) ? 4u : 2u;
     };
 
-    const int V_local   = weights_->head_weight().valid() ? weights_->head_weight().rows : (kVocabSize / weights_->world_size());
+    const int V_local   = weights_->head_weight().valid() ? weights_->head_weight().rows : static_cast<int>(ds41::tp::vocab_range(weights_->rank(), weights_->world_size()).size());
     const int vocab_off = weights_->head_vocab_offset();
     const int W         = weights_->world_size();
     const int mtp_last  = std::max(0, weights_->dspark().num_layers - 1);
@@ -2512,9 +2651,9 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
     const int W = weights_->world_size();
     const int R = weights_->rank();
     const int H = kHiddenSize;
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int H_local = tp_shard.heads;
+    const int o_mid_local_dim = tp_shard.o_mid;
 
     std::vector<PrefillCublasLtWarmEntry> entries;
     std::vector<ds41::prefill_sb::WarmShapeEntry> sb_entries;
@@ -2535,7 +2674,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
             sb_entries.push_back({lw.wkv.weight, lw.wkv.scale, kHeadDim, H, 0, /*out_bf16=*/true});
         }
         if (lw.wq_b.valid()) {
-            const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+            const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
             entries.push_back({lw.wq_b.weight, lw.wq_b.scale, H_local * kHeadDim, kQLoraRank, wqb_row_off});
             sb_entries.push_back({lw.wq_b.weight, lw.wq_b.scale, H_local * kHeadDim, kQLoraRank, wqb_row_off, /*out_bf16=*/true});
         }
@@ -2596,7 +2735,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
                 // most kMaxEngramDedupChunk rows and their own output buffer. Both halves of a 16K chunk
                 // and the common shorter prompts are warmed at their exact row counts.
                 const int cap = std::min(cfg_.max_batch_tokens, ds41::engram_dedup_p24d::kMaxEngramDedupChunk);
-                for (const int rows : kEngramWkvWarmRows) {
+                for (const int rows : engram_wkv_warm_rows(weights_->world_size())) {
                     if (rows > cap) continue;
                     bool fatal = false;
                     cudaError_t err = cudaSuccess;
@@ -2967,6 +3106,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_moe_tile_ei_); freep(d_moe_tile_moff_); freep(d_moe_num_tiles_);
     freep(d_p16a_work_items_); freep(d_p16a_num_work_);
     p16a_work_cap_ = 0;
+    tile_moe_ready_ = false;
     freep(d_moe_sparse_ei_); freep(d_moe_num_sparse_);
     freep(d_moe_dense_tile_ei_); freep(d_moe_dense_tile_moff_); freep(d_moe_num_dense_tiles_);
     free_arena_member(d_shared_gate_); free_arena_member(d_shared_up_); free_arena_member(d_shared_act_);
@@ -3185,6 +3325,7 @@ void Ds41Tp4Runtime::destroy() {
         dspark_mk_int8_tristate_ = -1;
         dspark_shard_qkv_ = false;
         dspark_shard_qkv_max_m_ = 128;
+        dspark_wait_l2pf_ = false;
         dspark_c16_blk_ = 0;
         inflight_dspark_win_slots_.fill(0ULL);
         multislot_sync_stats_ = {};
@@ -3267,6 +3408,7 @@ void Ds41Tp4Runtime::destroy() {
         freep(d_pp_moe_ag_[i]);
     }
     freep(d_pp_win_prev_b_);
+    freep(d_pp_dense_ctr_);
     pp_scratch_max_mb_ = 0;
     auto destroy_ev = [&preserve_gpu_bufs](cudaEvent_t& e) {
         if (e) {

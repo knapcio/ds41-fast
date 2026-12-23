@@ -28,6 +28,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -227,6 +228,58 @@ void test_engram_balanced_shard_v2_header() {
     std::printf("[PASS] test_engram_balanced_shard_v2_header (DS41ENG2 2+2+2 balanced + CRC)\n");
 }
 
+// world_size 3: each of the 24 heads has one owner and one local copy, 8 heads per rank.
+void test_engram_balanced_shard_v2_three_ranks() {
+    using namespace ds41::engram;
+    int copies[24] = {};
+    uint64_t rows_of_all_ranks = 0u, total_rows = 0u;
+    for (uint32_t h = 0u; h < 24u; ++h) total_rows += 500u + 13u * h;
+    for (uint32_t r = 0u; r < 3u; ++r) {
+        BalancedShardHeaderV2 hdr{};
+        hdr.layer_id = 1u;
+        hdr.rank = r;
+        hdr.world_size = 3u;
+        hdr.total_rows = total_rows;
+        uint64_t global = 0u, local = 0u;
+        int heads = 0;
+        for (uint32_t h = 0u; h < 24u; ++h) {
+            hdr.head_owner[h] = balanced_head_owner_mod(h, 3u);
+            hdr.head_global_start[h] = global;
+            hdr.head_num_rows[h] = 500u + 13u * h;
+            const bool own = hdr.head_owner[h] == r;
+            hdr.head_local_start[h] = own ? local : kBalancedHeadNotOwned;
+            if (own) local += hdr.head_num_rows[h];
+            heads += own ? 1 : 0;
+            global += hdr.head_num_rows[h];
+        }
+        hdr.local_rows = local;
+        rows_of_all_ranks += local;
+        assert(heads == 8);
+
+        uint8_t page[kBalancedShardHeaderBytes];
+        encode_balanced_shard_header_v2(hdr, page);
+        BalancedShardHeaderV2 dec{};
+        const uint64_t fsize = kBalancedShardHeaderBytes + (local + kRowsPerPackedPage - 1u) / kRowsPerPackedPage * kPageBytes;
+        assert(decode_balanced_shard_header_v2(page, dec));
+        assert(validate_balanced_shard_header_v2(dec, 1u, r, 3u, fsize) && balanced_owner_map_is_mod(dec));
+        assert(!validate_balanced_shard_header_v2(dec, 1u, r, 4u, fsize)); // not a TP4 shard
+        for (uint32_t h = 0u; h < 24u; ++h) {
+            uint64_t lr = 0u;
+            const bool own = balanced_shard_v2_map_row(dec, h, dec.head_global_start[h] + dec.head_num_rows[h] - 1u, lr);
+            assert(own == (h % 3u == r) && (!own || lr < dec.local_rows));
+            copies[h] += own ? 1 : 0;
+        }
+        // Swapping the owners of two equally valid heads is caught even though this rank's rows still add up.
+        BalancedShardHeaderV2 other = dec;
+        const uint32_t a = (r + 1u) % 3u, b = (r + 2u) % 3u;
+        std::swap(other.head_owner[a], other.head_owner[b]);
+        assert(validate_balanced_shard_header_v2(other, 1u, r, 3u, fsize) && !balanced_owner_map_is_mod(other));
+    }
+    for (int c : copies) assert(c == 1);
+    assert(rows_of_all_ranks == total_rows);
+    std::printf("[PASS] test_engram_balanced_shard_v2_three_ranks (8 heads per rank)\n");
+}
+
 void test_engram_uring_submit_callback() {
     using namespace ds41::engram;
 
@@ -370,6 +423,7 @@ int main() {
     test_ced_w2_p18b_plan();
     test_engram_tier2_sharded_concurrency();
     test_engram_balanced_shard_v2_header();
+    test_engram_balanced_shard_v2_three_ranks();
     test_engram_uring_submit_callback();
     test_hybrid_16k_mode4_qualification();
     std::printf("=== ALL PASS 18B HOST TESTS PASSED ===\n");

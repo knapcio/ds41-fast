@@ -15,6 +15,8 @@ pub fn abi_mismatch(library: Option<u32>) -> String {
 pub const DS41_CAP_VISION_PACK_1214: u64 = 1u64 << 7;
 pub const DS41_CAP_WEIGHTLESS_GLP: u64 = 1u64 << 8;
 pub const DS41_CAP_GRAMMAR_MASK: u64 = 1u64 << 9;
+/// Rank 0 encodes images in slices between decode steps (DS41_VISION_ASYNC=1).
+pub const DS41_CAP_VISION_ASYNC: u64 = 1u64 << 10;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_NONE: u8 = 0;
@@ -204,6 +206,40 @@ pub struct Ds41ImageRef {
 }
 const _: () = assert!(std::mem::size_of::<Ds41ImageRef>() == 88);
 
+pub const DS41_VISION_JOB_DONE: u32 = 3;
+pub const DS41_VISION_JOB_FAILED: u32 = 4;
+
+/// `ds41_vision_job_req_t` (optional symbol `ds41_engine_vision_begin`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct Ds41VisionJobReq {
+    pub patches_f32: *const f32,
+    pub source_id: [u8; 32],
+    pub n_vit_h: u32,
+    pub n_vit_w: u32,
+    pub deadline_ms: u32,
+    pub reserved: u32,
+}
+
+/// `ds41_vision_job_status_t` (optional symbol `ds41_engine_vision_poll`).
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Ds41VisionJobStatus {
+    pub state: u32,
+    pub error: i32,
+    pub units_done: u32,
+    pub units_total: u32,
+    pub gpu_ms: f64,
+    pub quanta: u32,
+    pub reserved: u32,
+}
+const _: () = {
+    assert!(std::mem::size_of::<Ds41VisionJobReq>() == 56);
+    assert!(std::mem::offset_of!(Ds41VisionJobReq, n_vit_h) == 40);
+    assert!(std::mem::size_of::<Ds41VisionJobStatus>() == 32);
+    assert!(std::mem::offset_of!(Ds41VisionJobStatus, gpu_ms) == 16);
+};
+
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct Ds41StepToken {
@@ -291,6 +327,8 @@ type FnSubmitImages = unsafe extern "C" fn(
     *mut Ds41ImageRef,
     usize,
 ) -> i32;
+type FnVisionBegin = unsafe extern "C" fn(*mut c_void, *const Ds41VisionJobReq, *mut u64) -> i32;
+type FnVisionPoll = unsafe extern "C" fn(*mut c_void, u64, *mut u16, usize, *mut Ds41VisionJobStatus) -> i32;
 type FnCancel = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32;
@@ -448,6 +486,27 @@ impl Default for EngineLoadConfig {
     }
 }
 
+/// `ds41_mock_vision_t` of src/mock_engine.cpp.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct MockVision {
+    pub enable: u32,
+    pub unit_us: u32,
+    pub sleep_us: u32,
+    pub fail_unit: u32,
+    pub lost_unit: u32,
+    pub reserved: u32,
+    pub avail_mib: u64,
+}
+
+#[cfg(test)]
+impl Default for MockVision {
+    fn default() -> Self {
+        Self { enable: 1, unit_us: 8000, sleep_us: 0, fail_unit: u32::MAX, lost_unit: u32::MAX, reserved: 0, avail_mib: 1 << 20 }
+    }
+}
+
 pub struct LoadedEngine {
     lib: *mut c_void,
     eng: *mut c_void,
@@ -471,6 +530,9 @@ pub struct LoadedEngine {
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
     fn_submit_images: Option<FnSubmitImages>,
+    fn_vision_begin: Option<FnVisionBegin>,
+    fn_vision_poll: Option<FnVisionPoll>,
+    fn_vision_cancel: Option<FnCancel>,
     fn_idle_tick: Option<FnIdleTick>,
     fn_set_stream_slack: Option<FnSetStreamSlack>,
     fn_set_request_grammar: Option<FnSetRequestGrammar>,
@@ -587,6 +649,12 @@ impl LoadedEngine {
                 sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
             let fn_submit_images: Option<FnSubmitImages> =
                 sym("ds41_engine_submit_images").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImages>(p));
+            let fn_vision_begin: Option<FnVisionBegin> =
+                sym("ds41_engine_vision_begin").ok().map(|p| std::mem::transmute::<*mut c_void, FnVisionBegin>(p));
+            let fn_vision_poll: Option<FnVisionPoll> =
+                sym("ds41_engine_vision_poll").ok().map(|p| std::mem::transmute::<*mut c_void, FnVisionPoll>(p));
+            let fn_vision_cancel: Option<FnCancel> =
+                sym("ds41_engine_vision_cancel").ok().map(|p| std::mem::transmute::<*mut c_void, FnCancel>(p));
             let fn_idle_tick: Option<FnIdleTick> =
                 sym("ds41_engine_idle_tick").ok().map(|p| std::mem::transmute::<*mut c_void, FnIdleTick>(p));
 
@@ -676,6 +744,9 @@ impl LoadedEngine {
                 fn_prefix_info,
                 fn_prefix_stats,
                 fn_submit_images,
+                fn_vision_begin,
+                fn_vision_poll,
+                fn_vision_cancel,
                 fn_idle_tick,
                 fn_set_stream_slack,
                 fn_set_request_grammar,
@@ -836,6 +907,69 @@ impl LoadedEngine {
     pub fn submit_images(&self, params: &Ds41ReqParams, prompt: &[i32], images: &mut [Ds41ImageRef]) -> i32 {
         let Some(f) = self.fn_submit_images else { return DS41_ERR_INVALID_ARG };
         unsafe { f(self.eng, params, prompt.as_ptr(), prompt.len(), images.as_mut_ptr(), images.len()) }
+    }
+
+    /// The engine encodes images in slices between steps instead of inside a submit.
+    pub fn supports_vision_async(&self) -> bool {
+        self.supports_image_refs()
+            && self.fn_vision_begin.is_some()
+            && self.fn_vision_poll.is_some()
+            && self.fn_vision_cancel.is_some()
+            && (self.info().capabilities & DS41_CAP_VISION_ASYNC) != 0
+    }
+
+    /// Starts an encoder job after checking `patches` matches the grid (`n_vit_h * n_vit_w * 588`).
+    /// Every job needs one `vision_cancel`, also after it is done.
+    pub fn vision_begin(
+        &self,
+        patches: &[f32],
+        source_id: [u8; 32],
+        n_vit_h: u32,
+        n_vit_w: u32,
+        deadline_ms: u32,
+    ) -> Result<u64, i32> {
+        let Some(f) = self.fn_vision_begin else { return Err(DS41_ERR_INVALID_ARG) };
+        let expected = (n_vit_h as usize)
+            .checked_mul(n_vit_w as usize)
+            .and_then(|n| n.checked_mul(588));
+        if expected != Some(patches.len()) || patches.is_empty() {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
+        let req = Ds41VisionJobReq {
+            patches_f32: patches.as_ptr(),
+            source_id,
+            n_vit_h,
+            n_vit_w,
+            deadline_ms,
+            reserved: 0,
+        };
+        let mut job = 0u64;
+        let rc = unsafe { f(self.eng, &req, &mut job) };
+        if rc == DS41_OK { Ok(job) } else { Err(rc) }
+    }
+
+    /// State of a job; fills `rows` only if it is DS41_VISION_JOB_DONE. An empty slice polls status only.
+    pub fn vision_poll(&self, job: u64, rows: &mut [u16]) -> Result<Ds41VisionJobStatus, i32> {
+        let Some(f) = self.fn_vision_poll else { return Err(DS41_ERR_INVALID_ARG) };
+        let mut st = Ds41VisionJobStatus::default();
+        let ptr = if rows.is_empty() { std::ptr::null_mut() } else { rows.as_mut_ptr() };
+        let rc = unsafe { f(self.eng, job, ptr, rows.len(), &mut st) };
+        if rc == DS41_OK { Ok(st) } else { Err(rc) }
+    }
+
+    pub fn vision_cancel(&self, job: u64) -> i32 {
+        self.fn_vision_cancel.map_or(DS41_ERR_INVALID_ARG, |f| unsafe { f(self.eng, job) })
+    }
+
+    /// Hook of the mock library: turns the vision jobs on without the environment, and injects faults.
+    #[cfg(test)]
+    pub fn mock_vision_async(&self, set: &MockVision) -> i32 {
+        type FnMock = unsafe extern "C" fn(*mut c_void, *const MockVision) -> i32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_vision_async".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, set)
+        }
     }
 
     pub fn cancel(&self, req_id: u64) -> i32 {

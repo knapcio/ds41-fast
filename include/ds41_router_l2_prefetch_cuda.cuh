@@ -27,6 +27,7 @@
 // ============================================================================
 
 #include "ds41_router_l2_prefetch.hpp"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_l2pf_windows.hpp"
 
 #if defined(__CUDACC__)
@@ -1013,13 +1014,7 @@ void p20d_binv_cosched_shared_w1w3_plus_cert_int8_router_kernel(
         __threadfence();
         __syncthreads();
         if (tid == 0) {
-            const uint32_t prev = atomicAdd(d_arrive_ctr, 1u);
-            if (prev + 1u == static_cast<uint32_t>(kRouterCtas)) {
-                d_arrive_ctr[0] = 0u;
-                sm_is_last = 1;
-            } else {
-                sm_is_last = 0;
-            }
+            sm_is_last = ds41::prim::last_arrival_gpu(d_arrive_ctr, static_cast<uint32_t>(kRouterCtas)) ? 1 : 0;
         }
         __syncthreads();
         if (!sm_is_last) return;
@@ -1169,9 +1164,7 @@ void p20d_binv_cosched_shared_w1w3_plus_cert_int8_router_kernel(
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        const uint32_t prev = atomicAdd(blk_arrive_ctr + nb, 1u);
-        if (prev == 7u) { blk_arrive_ctr[nb] = 0u; sm_is_last = 1; }
-        else            { sm_is_last = 0; }
+        sm_is_last = ds41::prim::last_arrival_gpu(blk_arrive_ctr + nb, 8u) ? 1 : 0;
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -1284,13 +1277,7 @@ void p20d_cert_router_screen_gemv_96cta_kernel(
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        const uint32_t prev = atomicAdd(d_arrive_ctr, 1u);
-        if (prev + 1u == static_cast<uint32_t>(kScreenCtas)) {
-            d_arrive_ctr[0] = 0u;
-            sm_is_last = 1;
-        } else {
-            sm_is_last = 0;
-        }
+        sm_is_last = ds41::prim::last_arrival_gpu(d_arrive_ctr, static_cast<uint32_t>(kScreenCtas)) ? 1 : 0;
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -1496,13 +1483,7 @@ void p20d_cert_router_screen_standalone_kernel(
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        const uint32_t prev = atomicAdd(d_arrive_ctr, 1u);
-        if (prev + 1u == static_cast<uint32_t>(kRouterCtas)) {
-            d_arrive_ctr[0] = 0u;
-            sm_is_last = 1;
-        } else {
-            sm_is_last = 0;
-        }
+        sm_is_last = ds41::prim::last_arrival_gpu(d_arrive_ctr, static_cast<uint32_t>(kRouterCtas)) ? 1 : 0;
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -1724,9 +1705,7 @@ void p20d_cert_router_rescore_topk6_csr_kernel(
         }
     } else {
         if (tid == 0) {
-            const uint32_t prev = atomicAdd(d_arrive_ctr + 1, 1u);
-            if (prev + 1u == static_cast<uint32_t>(n_active)) {
-                d_arrive_ctr[1] = 0u;
+            if (ds41::prim::last_arrival_gpu(d_arrive_ctr + 1, static_cast<uint32_t>(n_active))) {
                 if (out_work_ctr) {
                     out_work_ctr[0] = 0u;
                     out_work_ctr[1] = 0u;

@@ -60,6 +60,17 @@ void wire(int n) {
             assert(std::memcmp(&cmd, &got, sizeof(cmd)) == 0);
         }
     }
+    // Regression: reject unknown trailer flag bits fail-closed.
+    {
+        uint8_t bad_bytes[120];
+        std::memcpy(bad_bytes, bytes, sizeof(bad_bytes));
+        bad_bytes[2] |= 0x02u; // InlineTruncateWireHdr::flags high bit
+        ctrl::SliceByteReader bad_reader(bad_bytes, sizeof(bad_bytes));
+        WireForkCmd got{};
+        bool has = false;
+        std::vector<int32_t> items;
+        assert(!Trailer::read_inline_trailer(bad_reader, items, has, got, 1));
+    }
 }
 
 void invalid_plans() {

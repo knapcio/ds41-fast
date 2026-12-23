@@ -34,6 +34,7 @@
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_sharded_reads.cuh"
+#include "ds41_decode_evict_first.hpp"
 #include "ds41_decode_m32_fast.hpp"
 #include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_pack.h"
@@ -100,7 +101,9 @@ inline bool router_sort4_enabled() {
 
 // Default to Wide (LDG.256, DS41_P41B_DENSE=2). Set DS41_P41B_DENSE=0 for P12
 // control or =1 for hinted cp.async.
-enum class DenseLoad { P12, Async, Wide };
+// P12Once is P12 with L2::evict_first on the weights, for launches with one row tile
+// (DS41_DECODE_EVICT_FIRST). Only the launchers select it.
+enum class DenseLoad { P12, Async, Wide, P12Once };
 
 inline constexpr DenseLoad parse_dense_load(const char* v) noexcept {
     if (!v || !*v) return DenseLoad::Wide;
@@ -216,6 +219,39 @@ inline BinvCoschedGridSpec compute_binv_cosched_grid(
     return spec;
 }
 
+// The grid above at expert width 768 (three ranks) has 48 + 192 = 240 CTAs. Four per SM hold 192 of them,
+// so 48 start only when others end. These two grids fit at once on the 48 SMs of a GB10:
+//   Five    five CTAs per SM, up to 16 rows. 17..32 rows would need 105,060 B of the 102,400 B of shared memory.
+//   Wide16  shared tiles of 16 columns: 48 + 96 = 144 CTAs, three per SM
+// Width 576 has exactly 192 CTAs and always keeps Base. All three give the same bits, so ranks may differ
+// and the switch is not part of the startup agreement.
+enum class CoschedGrid { Base, Five, Wide16 };
+
+// DS41_TP3_ROUTER_ONE_WAVE, a sum: 1 = Five for 1..16 rows, 2 = Wide16 for 17..32 rows. Default 3 (both), 0 = off.
+inline constexpr unsigned kOneWaveFive = 1u, kOneWaveWide16 = 2u;
+
+inline constexpr unsigned parse_router_one_wave(const char* v) noexcept {
+    if (!v || !*v) return kOneWaveFive | kOneWaveWide16;
+    return (v[0] >= '0' && v[0] <= '3' && v[1] == '\0') ? static_cast<unsigned>(v[0] - '0') : 0u;
+}
+
+inline unsigned router_one_wave_mask() noexcept {
+    static const unsigned mask = parse_router_one_wave(std::getenv("DS41_TP3_ROUTER_ONE_WAVE"));
+    return mask;
+}
+
+inline constexpr CoschedGrid binv_cosched_grid_for(const BinvCoschedGridSpec& s, unsigned mask) noexcept {
+    constexpr int kSms = 48;
+    if (!s.valid || s.total_ctas <= 4 * kSms || s.total_ctas > 5 * kSms) return CoschedGrid::Base;
+    if (s.m_smem <= 16 && (mask & kOneWaveFive)) return CoschedGrid::Five;
+    if (s.m_smem == 32 && (mask & kOneWaveWide16)) return CoschedGrid::Wide16;
+    return CoschedGrid::Base;
+}
+
+inline constexpr int binv_cosched_ctas(const BinvCoschedGridSpec& s, CoschedGrid g) noexcept {
+    return s.router_ctas + (g == CoschedGrid::Wide16 ? s.shared_ctas / 2 : s.shared_ctas);
+}
+
 #ifdef __CUDACC__
 
 namespace detail {
@@ -298,6 +334,15 @@ __device__ __forceinline__ void cp_async_16b_pol(void* smem_ptr, const void* gme
     (void)pol;
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
 #endif
+}
+
+// Copy of 16 weight bytes. ONCE: the policy reaches PTX. CUDA 13.0 can compile hinted copies to
+// LDGSTS with an odd uniform-register descriptor, an illegal instruction, so a new instance needs
+// `make check-decode-evict-first-sass` on both compilers.
+template <bool ONCE>
+__device__ __forceinline__ void cp_async_weight16(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
+    if constexpr (ONCE) ds41::prim::cp_async_16b_hint(smem_ptr, gmem_ptr, pol);
+    else                cp_async_16b_pol(smem_ptr, gmem_ptr, pol);
 }
 
 __device__ __forceinline__ void cp_async_8b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
@@ -724,6 +769,7 @@ struct QkvDirectMrSink {
     // CTAs on `s_mhc_` share `wave_sync->qkv_direct_mr_cta_done` and append
     // their 288 B/row partials behind the QKV rows; whichever CTA finishes last
     // publishes `elem_count_override` u16 once and records the published seq.
+    // Three ranks always set `elem_count_override`: their shards differ, the published size may not.
     uint32_t                                extra_ctas          = 0u;
     uint64_t                                elem_count_override = 0ull;
     uint64_t*                               seq_out             = nullptr;
@@ -848,6 +894,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     const int ws_row = (w_row_off + n_cta) >> 5;
     const int tot_b_u4 = N_TILE * K_U4;
 
+    static_assert(LOAD != DenseLoad::P12Once);
     constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
     static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 64)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
@@ -4037,7 +4084,9 @@ static __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_p12_ker
     }
 }
 
-template <bool USE_PDL = false, bool REG_NORM = false>
+// W is the number of ranks behind `ag_buf` or the ring slot. Their shards are equal only at four ranks
+// (sharded::shard_pos); columns are read in global order, so sums and rounding do not depend on W.
+template <bool USE_PDL = false, bool REG_NORM = false, int W = 4>
 __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kernel(
     const __nv_bfloat16* __restrict__ ag_buf,
     __nv_bfloat16* __restrict__ qr, __nv_bfloat16* __restrict__ kv_cur,
@@ -4079,6 +4128,12 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
             rx1_p = sl->dev_rx_buf[1];
             rx2_p = sl->dev_rx_buf[2];
         }
+        if constexpr (W != 4) {
+            r_ptr[sr]                                   = reinterpret_cast<const __nv_bfloat16*>(tx_p);
+            r_ptr[ds41::comm::ring_peer_rank(sr, 0, W)] = reinterpret_cast<const __nv_bfloat16*>(rx0_p);
+            r_ptr[ds41::comm::ring_peer_rank(sr, 1, W)] = reinterpret_cast<const __nv_bfloat16*>(rx1_p);
+            return true;
+        }
         r_ptr[sr]                                = reinterpret_cast<const __nv_bfloat16*>(tx_p);
         r_ptr[ds41::comm::ring_peer_rank(sr, 0)] = reinterpret_cast<const __nv_bfloat16*>(rx0_p);
         r_ptr[ds41::comm::ring_peer_rank(sr, 1)] = reinterpret_cast<const __nv_bfloat16*>(rx1_p);
@@ -4110,7 +4165,12 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         double sq = 0.0;
         if (tid < 64) {
             uint4 v;
-            if (ag_buf != nullptr) {
+            if (W != 4 && (ag_buf != nullptr || r_ptr[0] != nullptr)) {
+                const auto at = sharded::shard_pos_behind<W>(kQLoraRank, kHeadDim, tid * 8, m, M);
+                v = ag_buf != nullptr
+                    ? __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(at.rank) * M * sharded::qkv_shard(0, W).slot() + at.in_rank))
+                    : __ldcv(reinterpret_cast<const uint4*>(r_ptr[at.rank] + at.in_rank));
+            } else if (ag_buf != nullptr) {
                 const int r = tid >> 4, c8 = tid & 15;
                 v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(M) * 320 + static_cast<size_t>(m) * 128) + c8);
             } else if (r_ptr[0] != nullptr) {
@@ -4212,7 +4272,12 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         double sq = 0.0;
         uint4 v{};
         if (tid < 160) {
-            if (ag_buf != nullptr) {
+            if (W != 4 && (ag_buf != nullptr || r_ptr[0] != nullptr)) {
+                const auto at = sharded::shard_pos<W>(kQLoraRank, tid * 8, m);
+                v = ag_buf != nullptr
+                    ? __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(at.rank) * M * sharded::qkv_shard(0, W).slot() + at.in_rank))
+                    : __ldcv(reinterpret_cast<const uint4*>(r_ptr[at.rank] + at.in_rank));
+            } else if (ag_buf != nullptr) {
                 const int r = tid / 40, c8 = tid - r * 40;
                 v = __ldg(reinterpret_cast<const uint4*>(ag_buf + static_cast<size_t>(r) * M * 448 + static_cast<size_t>(m) * 320) + c8);
             } else if (r_ptr[0] != nullptr) {
@@ -4469,7 +4534,8 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
     const int ws_row = (g_w_row_off + n_cta) >> 5;
     const int tot_b_full = N_TILE * K_U4;
 
-    constexpr bool fast = LOAD != DenseLoad::P12, wide = LOAD == DenseLoad::Wide;
+    constexpr bool once = LOAD == DenseLoad::P12Once, wide = LOAD == DenseLoad::Wide;
+    constexpr bool fast = LOAD == DenseLoad::Async || wide;
     static_assert(!fast || ((M_TILE == 8 || (wide && M_TILE <= 64)) && (K_BLKS_STEP == 8 || K_BLKS_STEP == 16)));
     static_assert(!wide || STAGES == 2);
     detail::DenseWeightPipe<THREADS, N_TILE, K_BLKS_STEP> pipe;
@@ -4486,12 +4552,12 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
             for (int u = tid; u < tot_b_full; u += THREADS) {
                 const int lr  = (K_U4 == 32) ? (u >> 5) : ((K_U4 == 16) ? (u >> 4) : ((K_U4 == 8) ? (u >> 3) : (u / K_U4)));
                 const int c16 = (K_U4 == 32) ? (u & 31) : ((K_U4 == 16) ? (u & 15) : ((K_U4 == 8) ? (u & 7)  : (u - lr * K_U4)));
-                detail::cp_async_16b_pol(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
+                detail::cp_async_weight16<once>(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
             }
         } else {
             for (int u = tid; u < N_TILE * rem_u4; u += THREADS) {
                 const int lr = u / rem_u4, c16 = u - lr * rem_u4;
-                detail::cp_async_16b_pol(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
+                detail::cp_async_weight16<once>(&sm.p.smB[st][lr][c16 ^ (lr & SWZ_MASK)], W_fp8 + static_cast<size_t>(g_w_row_off + n_cta + lr) * w_cols_stride + w_col_off + kb0 * 32 + c16 * 16, ef);
             }
         }
         if (tid < rem) smSFB[st][tid] = __ldg(W_scale + static_cast<size_t>(ws_row) * w_k_blocks + w_kb_off + kb0 + tid);
@@ -5692,28 +5758,36 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     const ds41::comm::GpuDirectRingControl* ring_ctrl = nullptr,
     const ds41::comm::GpuRingDevState* ring_ds = nullptr,
     DenseLoad load = dense_load_mode(),
-    unsigned m32 = m32_fast::mask()
+    unsigned m32 = m32_fast::mask(),
+    int world = 4 // ranks behind `ag_buf` or the ring slot; without either it does not matter
 ) {
+    if (!tp::ring_world(world)) return cudaErrorInvalidValue;
     const bool reg = load != DenseLoad::P12 && M >= 1 && M <= dense_max_m(m32, M) &&
         q_w_dtype == ds41::pack::DTYPE_BF16 && !(reinterpret_cast<uintptr_t>(qr) & 15u) &&
         !(reinterpret_cast<uintptr_t>(qr_fp8_out) & 7u);
-    auto run = [&](auto tag) {
+    auto run = [&](auto tag, auto ranks) {
         constexpr bool use_reg = decltype(tag)::value;
+        constexpr int W = decltype(ranks)::value;
         if (attn_pdl_enabled(M, pdl_override, m32)) {
             return detail::launch_pdl_kernel<true>(
                 dim3(2, M), dim3(256), 0, stream,
-                rt_fused_qkv_post_norms_pdl_p15i_kernel<true, use_reg>,
+                rt_fused_qkv_post_norms_pdl_p15i_kernel<true, use_reg, W>,
                 ag_buf, qr, kv_cur, q_norm_w, q_w_dtype, kv_norm_w, kv_w_dtype,
                 positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds);
         }
-        rt_fused_qkv_post_norms_pdl_p15i_kernel<false, use_reg><<<dim3(2, M), 256, 0, stream>>>(
+        rt_fused_qkv_post_norms_pdl_p15i_kernel<false, use_reg, W><<<dim3(2, M), 256, 0, stream>>>(
             ag_buf, qr, kv_cur, q_norm_w, q_w_dtype, kv_norm_w, kv_w_dtype,
             positions, freqs32, qr_fp8_out, qr_sc_out, M, eps, ring_ctrl, ring_ds);
         return cudaPeekAtLastError();
     };
-    return reg ? run(std::true_type{}) : run(std::false_type{});
+    const auto pick = [&](auto ranks) {
+        return reg ? run(std::true_type{}, ranks) : run(std::false_type{}, ranks);
+    };
+    return world == 3 ? pick(std::integral_constant<int, 3>{}) : pick(std::integral_constant<int, 4>{});
 }
 
+// `c_row_stride`: elements from one output row to the next, 0 for N. A caller that computes only some of the
+// heads writes them straight into the rows of the full query buffer.
 inline cudaError_t launch_wq_b_rope_p12(
     const uint8_t* qr_fp8, const uint8_t* qr_sc,
     const uint8_t* W_fp8, const uint8_t* W_sc,
@@ -5721,8 +5795,10 @@ inline cudaError_t launch_wq_b_rope_p12(
     const int32_t* positions, const float* freqs32, cudaStream_t stream,
     int pdl_override = -1,
     DenseLoad load = dense_load_mode(),
-    unsigned m32 = m32_fast::mask()
+    unsigned m32 = m32_fast::mask(),
+    int c_row_stride = 0
 ) {
+    const int c_stride = c_row_stride > 0 ? c_row_stride : N;
     const bool use_pdl = attn_pdl_enabled(M, pdl_override, m32);
     const auto mode = ((N | w_row_off) & 31) ? DenseLoad::P12 :
         dense_load_for_buffers(load, M, K, 8, qr_fp8, qr_sc, W_fp8, W_sc,
@@ -5737,7 +5813,7 @@ inline cudaError_t launch_wq_b_rope_p12(
                 dim3(N / 32), dim3(128), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, stages, 1, kHeadDim, dep, 8, path>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-                w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+                w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
                 static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                 ds41::wormhole::WormholeEpilogueSink{});
@@ -5753,7 +5829,7 @@ inline cudaError_t launch_wq_b_rope_p12(
                 dim3(N / (nw * 8)), dim3(mw * nw * 32), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, mw, nw, 8, 2, 1, kHeadDim, dep, mw * 16, DenseLoad::Wide>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-                w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+                w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
                 static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                 ds41::wormhole::WormholeEpilogueSink{});
@@ -5764,30 +5840,30 @@ inline cudaError_t launch_wq_b_rope_p12(
                 dim3(N / 32, 1, 1), dim3(128), 0, stream,
                 rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 3, 1, kHeadDim, true, 16>,
                 qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-                w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+                w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
                 static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
                 static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                 ds41::wormhole::WormholeEpilogueSink{});
         } else {
             rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 3, 1, kHeadDim, false, 16><<<dim3(N / 32, 1, 1), 128, 0, stream>>>(
-                qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
+                qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
         }
     } else if (M <= 32 && use_pdl) {
         return detail::launch_pdl_kernel<true>(
             dim3(N / 32, 1, 1), dim3(256), 0, stream,
             rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, true>,
             qr_fp8, qr_sc, W_fp8, W_sc, static_cast<void*>(Q_out), M, N, K,
-            w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32,
+            w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32,
             static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
             static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
             ds41::wormhole::WormholeEpilogueSink{});
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 2, 4, 8, 2, 1, kHeadDim, false><<<dim3(N / 32, 1, 1), 256, 0, stream>>>(
-            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
+            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
     } else {
         const int my = (M + 63) / 64;
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 4, 2, 8, 2, 1, kHeadDim, false><<<dim3(N / 16, my, 1), 256, 0, stream>>>(
-            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, N, 0, 0, positions, freqs32);
+            qr_fp8, qr_sc, W_fp8, W_sc, Q_out, M, N, K, w_row_off, 0, K, K, 0, c_stride, 0, 0, positions, freqs32);
     }
     return cudaPeekAtLastError();
 }
@@ -5932,7 +6008,8 @@ inline cudaError_t launch_wo_b_p12(
     const uint8_t* W_fp8, const uint8_t* W_sc,
     float* out_f32, int M, int H, int K, int w_col_off, int w_cols_stride, cudaStream_t stream,
     int pdl_override = -1,
-    ds41::wormhole::WormholeEpilogueSink wh_sink = {}
+    ds41::wormhole::WormholeEpilogueSink wh_sink = {},
+    unsigned evict_first = decode_evict_first::mask()
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
     if (M <= 8 && decode_tide_enabled()) {
@@ -5976,6 +6053,10 @@ inline cudaError_t launch_wo_b_p12(
         // over the 10 MiB weight. Rows first releases the waves in order. Same bits.
         rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12, true><<<
             dim3((M + 63) / 64, H / 16, 1), 256, 0, stream>>>(
+            mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
+    } else if (decode_evict_first::applies(evict_first, decode_evict_first::kAttention, M)) {
+        rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12Once><<<dim3(H / 16, 1, 1), 256, 0, stream>>>(
             mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
     } else {
@@ -6033,7 +6114,8 @@ inline cudaError_t launch_shared_w2_p12(
     int pdl_override = -1,
     uint32_t* done_arrive_ctr = nullptr,
     uint32_t* done_flag = nullptr,
-    ds41::wormhole::WormholeEpilogueSink wh_sink = {}
+    ds41::wormhole::WormholeEpilogueSink wh_sink = {},
+    unsigned evict_first = decode_evict_first::mask()
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
     if (M <= 8) {
@@ -6068,6 +6150,10 @@ inline cudaError_t launch_shared_w2_p12(
         }
     } else if (M <= 32) {
         rt_linear_mxfp8_tc_decode_p12_kernel<false, 2, 2, 6, 2, 0, 512, false><<<dim3(H / 16, 1, 1), 128, 0, stream>>>(
+            sh_fp8, sh_sc, W2_fp8, W2_sc, out_f32, M, H, I_sh, 0, w_col_off, w_cols_stride, I_sh, 0, H, 0, 0,
+            nullptr, nullptr, nullptr, nullptr, done_arrive_ctr, done_flag, wh_sink);
+    } else if (decode_evict_first::applies(evict_first, decode_evict_first::kMoe, M)) {
+        rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 6, 2, 0, 512, false, 64, DenseLoad::P12Once><<<dim3(H / 16, 1, 1), 256, 0, stream>>>(
             sh_fp8, sh_sc, W2_fp8, W2_sc, out_f32, M, H, I_sh, 0, w_col_off, w_cols_stride, I_sh, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, done_arrive_ctr, done_flag, wh_sink);
     } else {
@@ -6633,9 +6719,13 @@ inline cudaError_t launch_rides_shared_w1w3_plus_router_p15s(
 //     SwiGLU + Block-32 FP8 quant (0-ULP identical to `144cta_p12`).
 //   - Total Grid: 192 CTAs = 4.00 x 48 SMs exact! Preloads Stage-0 immutable
 //     weights (`W_router`, `W1`, `W3`) BEFORE `pdl_wait()`!
+//   - SM_CTAS: CTAs per SM that must fit, which caps the registers (4: 128, 5: 96).
+//   - SH_COLS: columns per shared tile. 16 halves the shared CTAs and doubles the MMA warps.
+//     Every output is one MMA chain over K in the same order, so the bits do not depend on either.
 // ============================================================================
-template <int M_SMEM, int K_STEP = 16, int STAGES = 2, bool USE_PDL = true, bool FUSE_TOPK_CSR = true>
-__global__ __launch_bounds__(128, (M_SMEM <= 32 ? 4 : 3))
+template <int M_SMEM, int K_STEP = 16, int STAGES = 2, bool USE_PDL = true, bool FUSE_TOPK_CSR = true,
+          int SM_CTAS = (M_SMEM <= 32 ? 4 : 3), int SH_COLS = 8>
+__global__ __launch_bounds__(128, SM_CTAS)
 void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     const uint8_t* __restrict__ A_fp8, const uint8_t* __restrict__ A_scale,
     const uint8_t* __restrict__ W1_fp8, const uint8_t* __restrict__ W1_scale,
@@ -6658,7 +6748,10 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     static_assert(!USE_PDL || M_SMEM <= 16, "PDL must be compiled OUT for M >= 17");
     static_assert(K_STEP == 8 || K_STEP == 16);
     static_assert(STAGES == 2 || STAGES == 3);
+    static_assert(SH_COLS == 8 || (SH_COLS == 16 && M_SMEM <= 32), "16 columns x 48 rows need more than four warps");
     constexpr int T_M         = (M_SMEM <= 16) ? 1 : (M_SMEM / 16);
+    constexpr int kShShift    = (SH_COLS == 16) ? 4 : 3;
+    constexpr int kShWarps    = T_M * (SH_COLS / 8); // one warp per 16 rows x 8 columns
     constexpr int K_BLKS_STEP = K_STEP;
     constexpr int K16_STEP    = K_STEP;
     constexpr int K_U4        = K_STEP * 2; // 32 (512B) or 16 (256B)
@@ -6669,7 +6762,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
 
     struct MainSmem {
         __align__(16) uint4   smA[STAGES][M_SMEM][K_U4];
-        __align__(16) uint4   smB[STAGES][8][K_U4];
+        __align__(16) uint4   smB[STAGES][SH_COLS][K_U4]; // the router uses 8 rows
         uint8_t               smSFA[STAGES][M_SMEM][K_BLKS_STEP];
         uint8_t               smSFB[STAGES][K_BLKS_STEP];
     };
@@ -6927,15 +7020,15 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     // Role B: CTAs [48..191] — Shared W1W3 MXFP8 MMA + Last-of-8 SwiGLU+Quant
     // ------------------------------------------------------------------------
     const int sbid     = bid - kRouterCtas;
-    const int n_tiles8 = I_shared >> 3;
-    if (sbid >= n_tiles8 * 2) {
+    const int n_tiles  = I_shared >> kShShift;
+    if (sbid >= n_tiles * 2) {
         detail::pdl_wait<USE_PDL>();
         detail::pdl_launch_dependents<USE_PDL>();
         return;
     }
-    const int is_w3 = (sbid >= n_tiles8) ? 1 : 0;
-    const int t8    = is_w3 ? (sbid - n_tiles8) : sbid;
-    const int n_cta = t8 * 8;
+    const int is_w3 = (sbid >= n_tiles) ? 1 : 0;
+    const int tile  = is_w3 ? (sbid - n_tiles) : sbid;
+    const int n_cta = tile * SH_COLS;
     const int nb    = n_cta >> 5;
     const uint8_t* W_fp8 = is_w3 ? W3_fp8 : W1_fp8;
     const uint8_t* W_sc  = is_w3 ? W3_scale : W1_scale;
@@ -6959,7 +7052,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
 
     auto issue_b = [&](int kb0, int st) {
         #pragma unroll
-        for (int u = tid; u < 8 * K_U4; u += THREADS) {
+        for (int u = tid; u < SH_COLS * K_U4; u += THREADS) {
             const int lr  = u >> K_U4_SH;
             const int c16 = u & (K_U4 - 1);
             detail::cp_async_16b_pol(
@@ -7023,6 +7116,8 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     const int ar      = (M_SMEM == 8) ? (lane & 7) : (lane & 15);
     const int a_lc    = lane >> 4;
     const int sfa_row = (M_SMEM == 8) ? g : ((t & 1) ? (g + 8) : g);
+    int m_tile = warp_id, n_tile = 0;
+    if constexpr (SH_COLS == 16) { m_tile = warp_id % T_M; n_tile = warp_id / T_M; }
     for (int step = 0; step < n_steps; ++step) {
         const int cur      = step % STAGES;
         const int nxt_step = step + (STAGES - 1);
@@ -7036,15 +7131,15 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
             detail::cp_async_wait0();
         }
         __syncthreads();
-        if (warp_id < T_M) {
-            const int m_base = warp_id * 16;
+        if (warp_id < kShWarps) {
+            const int m_base = m_tile * 16;
             #pragma unroll
             for (int kb_in = 0; kb_in < K_BLKS_STEP; ++kb_in) {
                 uint32_t a0, a1, a2, a3;
                 detail::ldmatrix_x4(a0, a1, a2, a3, &sm.main.smA[cur][m_base + ar][(kb_in * 2 + a_lc) ^ (ar & 7)]);
                 if constexpr (M_SMEM == 8) { a1 = 0u; a3 = 0u; }
-                const uint32_t b0 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][g][(kb_in * 2 + 0) ^ (g & 7)])[t];
-                const uint32_t b1 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][g][(kb_in * 2 + 1) ^ (g & 7)])[t];
+                const uint32_t b0 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][n_tile * 8 + g][(kb_in * 2 + 0) ^ (g & 7)])[t];
+                const uint32_t b1 = reinterpret_cast<const uint32_t*>(&sm.main.smB[cur][n_tile * 8 + g][(kb_in * 2 + 1) ^ (g & 7)])[t];
                 detail::mma_m16n8k32_e4m3_e4m3(
                     d0, d1, d2, d3, a0, a1, a2, a3, b0, b1,
                     sm.main.smSFA[cur][m_base + sfa_row][kb_in], sm.main.smSFB[cur][kb_in]);
@@ -7053,10 +7148,10 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
         if (step + 1 < n_steps) __syncthreads();
     }
 
-    if (warp_id < T_M) {
-        const int m_base = warp_id * 16;
+    if (warp_id < kShWarps) {
+        const int m_base = m_tile * 16;
         float* dst_base = scratch_gu + static_cast<size_t>(is_w3) * M * I_shared;
-        const int c0 = n_cta + t * 2;
+        const int c0 = n_cta + n_tile * 8 + t * 2;
         if (m_base + g < M) {
             dst_base[static_cast<size_t>(m_base + g) * I_shared + c0]     = d0;
             dst_base[static_cast<size_t>(m_base + g) * I_shared + c0 + 1] = d1;
@@ -7071,7 +7166,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = detail::last_arrival(blk_arrive_ctr + nb, 8u);
+        sm_is_last = detail::last_arrival(blk_arrive_ctr + nb, 64u / SH_COLS);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -7107,22 +7202,26 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router,
     float* router_raw_out,
     int M, int K, cudaStream_t stream,
-    int pdl_override = -1
+    int pdl_override = -1, int one_wave_override = -1, bool router_only = false
 ) {
     const BinvCoschedGridSpec spec = compute_binv_cosched_grid(M, I_shared, K);
     if (!spec.valid) return cudaErrorInvalidValue;
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
-    const dim3 grid(static_cast<unsigned int>(spec.total_ctas));
+    const CoschedGrid layout = binv_cosched_grid_for(
+        spec, one_wave_override < 0 ? router_one_wave_mask() : static_cast<unsigned>(one_wave_override));
+    const dim3 grid(static_cast<unsigned int>(router_only ? spec.router_ctas : binv_cosched_ctas(spec, layout)));
 
-    auto dispatch = [&](auto m_tag, auto ks_tag, auto st_tag) {
+    auto dispatch = [&](auto m_tag, auto ks_tag, auto st_tag, auto sm_tag, auto cols_tag) {
         constexpr int MS = decltype(m_tag)::value;
         constexpr int KS = decltype(ks_tag)::value;
         constexpr int ST = decltype(st_tag)::value;
+        constexpr int SM = decltype(sm_tag)::value;
+        constexpr int CO = decltype(cols_tag)::value;
         if constexpr (MS <= 16) {
             if (use_pdl) {
                 return detail::launch_pdl_kernel<true>(
                     grid, dim3(128), 0, stream,
-                    rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, true, false>,
+                    rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, true, false, SM, CO>,
                     A_fp8, A_sc, W1_fp8, W1_sc, W3_fp8, W3_sc, scratch_gu, blk_arrive_ctr,
                     sh_out_fp8, sh_out_sc, I_shared, X_bf16, W_router,
                     static_cast<const void*>(nullptr), 0u, router_raw_out,
@@ -7133,7 +7232,7 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
                     static_cast<int32_t*>(nullptr), static_cast<uint32_t*>(nullptr), M, K);
             }
         }
-        rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, false, false><<<grid, 128, 0, stream>>>(
+        rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, false, false, SM, CO><<<grid, 128, 0, stream>>>(
             A_fp8, A_sc, W1_fp8, W1_sc, W3_fp8, W3_sc, scratch_gu, blk_arrive_ctr,
             sh_out_fp8, sh_out_sc, I_shared, X_bf16, W_router,
             nullptr, 0u, router_raw_out,
@@ -7146,15 +7245,36 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     // M 9..16 : M_SMEM=16, K_STEP=8,  STAGES=3 (18.9 KiB SMEM -> 5 CTAs/SM = 240 cap, 192 CTAs 1-wave!)
     // M 17..32: M_SMEM=32, K_STEP=8,  STAGES=2 (21.0 KiB SMEM -> 4 CTAs/SM = 192 CTAs 1-wave, 2 MMA warps!)
     // M 33..48: M_SMEM=48, K_STEP=8,  STAGES=2 (29.5 KiB SMEM -> 3 CTAs/SM, 3 MMA warps, 1x weight read!)
-    if (spec.m_smem == 8) {
-        return dispatch(std::integral_constant<int, 8>{},  std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{});
-    } else if (spec.m_smem == 16) {
-        return dispatch(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 3>{});
-    } else if (spec.m_smem == 32) {
-        return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{});
-    } else {
-        return dispatch(std::integral_constant<int, 48>{}, std::integral_constant<int, 8>{},  std::integral_constant<int, 2>{});
-    }
+    // At width 768 the first two run with five CTAs per SM (94.3 KB), the third with 16-column tiles (25.1 KB each).
+    using std::integral_constant;
+    constexpr integral_constant<int, 8> i8{};
+    constexpr integral_constant<int, 16> i16{};
+    constexpr integral_constant<int, 32> i32{};
+    constexpr integral_constant<int, 48> i48{};
+    constexpr integral_constant<int, 2> i2{};
+    constexpr integral_constant<int, 3> i3{};
+    constexpr integral_constant<int, 4> i4{};
+    constexpr integral_constant<int, 5> i5{};
+    if (layout == CoschedGrid::Five) return spec.m_smem == 8 ? dispatch(i8, i16, i2, i5, i8) : dispatch(i16, i8, i3, i5, i8);
+    if (layout == CoschedGrid::Wide16) return dispatch(i32, i8, i2, i3, i16);
+    if (spec.m_smem == 8)  return dispatch(i8, i16, i2, i4, i8);
+    if (spec.m_smem == 16) return dispatch(i16, i8, i3, i4, i8);
+    if (spec.m_smem == 32) return dispatch(i32, i8, i2, i4, i8);
+    return dispatch(i48, i8, i2, i3, i8);
+}
+
+// The router half of the launch above, for up to 32 rows: the same kernel with a grid of its first 48 CTAs.
+// A CTA takes its role from its index, so none of them touches the shared expert and its pointers stay null.
+// `I_shared` picks the same instance as the full grid does, so the scores have the same bits.
+inline cudaError_t launch_binv_router_only_gemv_p17e(
+    const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router, float* router_raw_out,
+    int M, int I_shared, int K, cudaStream_t stream,
+    int pdl_override = -1, int one_wave_override = -1
+) {
+    if (M > 32) return cudaErrorInvalidValue;
+    return launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        I_shared, X_bf16, W_router, router_raw_out, M, K, stream, pdl_override, one_wave_override, /*router_only=*/true);
 }
 
 inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_p17e(

@@ -9,7 +9,7 @@
 // every rank; scheduling fields are rank 0 only. The vectors are the forward's inputs and stay put
 // until the chunk completes.
 struct PrefillSliceRun {
-    ds41::prefill_slice::Config cfg = ds41::prefill_slice::Config::from_env();
+    ds41::prefill_slice::Config cfg{}; // ds41_engine_create() reads it from the environment for its world size
     ds41::prefill_slice::CostModel cost{};
     bool digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 1) != 0;
 
@@ -44,6 +44,7 @@ struct PrefillSliceRun {
     std::chrono::steady_clock::time_point last_decode{};
     uint64_t prompt_id = 0u; // prompt whose prefill started last, and when
     std::chrono::steady_clock::time_point prompt_t0{};
+    ds41::prefill_slice::GraceHold grace{}; // DS41_PREFILL_SLICE_MAX_GAP_MS
     double max_slice_ms = 0.0;
     double sum_slice_ms = 0.0;
 
@@ -73,6 +74,9 @@ struct ds41_engine_t {
     std::vector<ds41_step_token_t> early_buf;
     size_t early_step_tokens = 0u;                         // published early by the current step
     std::chrono::steady_clock::time_point early_step_t0{}; // when the first of them was published
+    bool first_token_first = true;                         // DS41_FIRST_TOKEN_FIRST (rank 0, host order only)
+    std::chrono::steady_clock::time_point maint_deferred_since{}; // first step that skipped a due tick (zero: none)
+    bool batch_prefix_sample = false;                      // DS41_SYNC_BATCH_PREFIX_SAMPLE, read once at startup
     ds41::TargetLogitRecycler recycler{4096};
 
     // Real 40-layer TP4 runtime path
@@ -82,6 +86,7 @@ struct ds41_engine_t {
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
+    bool engram_queue_lookahead = false; // DS41_ENGRAM_QUEUE_LOOKAHEAD: rank 0 decides, the header tells the workers
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
     bool c64_copy_only = ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); // default 1, agreed at startup
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)
@@ -151,6 +156,7 @@ struct ds41_engine_t {
     int32_t c1_tree_min_k = 1;                 // DS41_C1_TREE_MIN_K (default 1, supports 0..7)
     bool c1_tree_ratio_plan = true;
     bool c1_routing_tree = true;
+    ds41::tp3_cost::Scale tp3_cost{};           // DS41_TP3_COST_SCALE (default 0): planner prices at three ranks
     ds41::c1::TreeCostV2Config c1_tree_cost_v2{};
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats
@@ -356,9 +362,17 @@ struct ds41_engine_t {
     // encoder scratch (~211.3 MiB) BEFORE Engram cache sizing.
     bool                            vision_enabled = false;
     bool                            vision_tp_enabled = false;
+    bool                            vision_dp_enabled = false;
+    bool                            vision_vit_mma = false; // DS41_VISION_VIT_MMA
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;
+    // DS41_VISION_ASYNC (include/ds41_vision_job.hpp). Every rank knows the switch; only rank 0 has jobs.
+    bool                            vision_async_enabled = false;
+    int                             vision_async_quantum_ms = ds41::vision_job::kQuantumDefaultMs;
+    ds41::vision_job::JobTable      vision_jobs;
+    ds41::vision_job::CostModel     vision_job_cost;
+    ds41::vision_job::Turn          vision_turn;
     DeviceVisionSlab                worker_vis_slab;
     DeviceVisionRxCompletion        worker_vis_rx_comp;
     std::vector<uint32_t>           worker_vis_positions;

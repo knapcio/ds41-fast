@@ -1,6 +1,7 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_request_spec_state.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -59,7 +60,7 @@ ds41::ytree_p28a::YTreePlan brute_force_plan_v2(
     const int n = (y.depth >= 0 && y.depth < limit)
         ? std::clamp(y.count, 0, std::min(2, pl.available - 1 - y.depth)) : 0;
     const int64_t setup = (y.count > 0 && !used_graph_y) ? std::max<int64_t>(0, y.setup_us) : 0;
-    const double sib_exp = pl.cost_v2.sibling_ms * 1000.0 / ds41::routing::expert_us;
+    const double sib_exp = pl.cost_v2.sibling_ms * 1000.0 / pl.us_per_expert;
 
     ds41::ytree_p28a::YTreePlan best{};
     Rate best_rate{};
@@ -85,7 +86,7 @@ ds41::ytree_p28a::YTreePlan brute_force_plan_v2(
         auto eval_all = [&](auto&& self, int first, int f, int c, float extra, const Union& u) -> void {
             const int64_t total_us = pl.cost_v2.step_us(
                 k, f, c, pl.kv_delta_us,
-                std::llround(ds41::routing::expert_us * u.correction(sib_exp)),
+                std::llround(pl.us_per_expert * u.correction(sib_exp)),
                 pl.plant_t_ms) + setup;
             const auto rate = Rate::from(emit + extra, total_us);
             if (ds41::c1_dink::better_tree(rate, best_rate, pl.hurdle)) {
@@ -257,15 +258,16 @@ void test_zero_moe_double_counting() {
     assert(cfg.step_us(3, 1, 2) == 27780 + 1780 + 2 * 1890);
 }
 
-void test_branch_and_bound_exact_oracle() {
+void test_branch_and_bound_exact_oracle(const ds41::tp3_cost::Scale& scale = {}) {
     Lcg rng{0x123456789ABCDEF0ULL};
     ds41::joint_survival::Model jm{};
     TreeCostV2Config cfg{};
     cfg.enabled = true;
+    cfg.scale_defaults(scale);
 
     for (int tc = 0; tc < 400; ++tc) {
-        cfg.sibling_ms = 1.40 + 0.70 * rng.u01();
-        cfg.cont_ms    = 1.50 + 0.60 * rng.u01();
+        cfg.sibling_ms = (1.40 + 0.70 * rng.u01()) * scale.expert;
+        cfg.cont_ms    = (1.50 + 0.60 * rng.u01()) * scale.expert;
         const int avail = 2 + static_cast<int>(rng.next() % 6u); // 2..7
         double p1[7]{}, p2[7]{}, p3[7]{};
         for (int j = 0; j < avail; ++j) {
@@ -278,6 +280,7 @@ void test_branch_and_bound_exact_oracle() {
         pl.prepare(avail, p1, p2, p3, jm);
         pl.budget = {8, 1 + static_cast<int>(rng.next() % 4u), 1};
         pl.cost_v2 = cfg;
+        pl.us_per_expert *= scale.expert;
         pl.kv_delta_us = (tc % 5 == 0) ? 25000 : 0;
         const float h_tps = (tc % 7 == 0) ? 0.f : static_cast<float>(65.0 + 95.0 * rng.u01());
         pl.hurdle = h_tps > 0.f ? Rate::from(h_tps, 1000000) : Rate{};
@@ -628,6 +631,102 @@ void test_env_and_startup_digest_sensitivity() {
     clear_v2_env();
 }
 
+// DS41_TP3_COST_SCALE: three ranks only, opt-in, and an explicit price always wins.
+void test_three_rank_prices() {
+    using ds41::StaticSpecCostTable;
+    namespace tp3 = ds41::tp3_cost;
+    static_assert(ds41::tp::tp_feature_policy(3).sampled_tree && ds41::tp::tp_feature_policy(4).sampled_tree);
+    static_assert(!ds41::tp::tp_feature_policy(1).sampled_tree && !ds41::tp::tp_feature_policy(2).sampled_tree);
+    static_assert(!ds41::tp::tp_feature_policy(3).c1_t1 && ds41::tp::tp_feature_policy(4).c1_t1);
+    clear_v2_env();
+    unsetenv("DS41_TP3_COST_SCALE");
+    const uint64_t four = TreeCostV2Config::from_env().digest_u64();
+    const uint64_t four_static = StaticSpecCostTable::from_env().tree_cost_digest(true, 1.2);
+    assert(!tp3::from_env(3).on());
+    setenv("DS41_TP3_COST_SCALE", "yes", 1);
+    assert(!tp3::from_env(3).on());
+    setenv("DS41_TP3_COST_SCALE", "1", 1);
+    for (int world : {1, 2, 4}) {
+        const auto s = tp3::from_env(world);
+        assert(!s.on() && s.expert == 1.0);
+        assert(TreeCostV2Config::from_env(s).digest_u64() == four);
+        assert(StaticSpecCostTable::from_env(s).tree_cost_digest(true, 1.2) == four_static);
+    }
+
+    const auto s = tp3::from_env(3);
+    assert(s.on());
+    const auto c = TreeCostV2Config::from_env(s);
+    assert(c.digest_u64() != four);
+    // Four-rank stage medians scaled by shard width (4/3 experts and vocabulary, 3/2 heads), M = 1..9.
+    const double by_stage[] = {25.2, 28.5, 31.9, 34.6, 37.5, 40.3, 42.6, 44.7, 49.4};
+    for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) assert(std::fabs(c.step_ms[m] - by_stage[m - 1]) < 0.35);
+    assert(std::fabs(c.sibling_ms - 2.37) < 0.01 && std::fabs(c.cont_ms - 2.52) < 0.01);
+    assert(std::fabs(c.init_tps * c.step_ms[6] - 90.0 * 31.77) < 1.0);
+    // A sibling is worth the same number of experts, so the correction for shared routes stays unbiased.
+    assert(std::fabs(c.sibling_ms / s.expert - TreeCostV2Config::kDefaultSiblingMs) < 1e-3);
+
+    setenv("DS41_C1_TREE_COST_V2_MS", "24,27,30,33,36,39,42,45,48", 1);
+    setenv("DS41_C1_TREE_V2_SIBLING_MS", "2.1", 1);
+    const auto measured = TreeCostV2Config::from_env(s);
+    assert(measured.step_ms[1] == 24.0 && measured.step_ms[9] == 48.0 && measured.sibling_ms == 2.1);
+    assert(measured.cont_ms == c.cont_ms);
+    clear_v2_env();
+
+    const StaticSpecCostTable old = StaticSpecCostTable::from_env();
+    StaticSpecCostTable t = StaticSpecCostTable::from_env(s);
+    assert(std::fabs(t.step_ms(1) - old.step_ms(1) * s.first_row) < 1e-9);
+    assert(std::fabs((t.step_ms(6) - t.step_ms(1)) - (old.step_ms(6) - old.step_ms(1)) * s.more_rows) < 1e-9);
+    for (int32_t pos : StaticSpecCostTable::kPositions) {
+        const double was = static_cast<double>(old.floor_us(pos) - old.floor_us(0));
+        assert(std::fabs(static_cast<double>(t.floor_us(pos) - t.floor_us(0)) - was * s.context) < 2.0);
+    }
+    setenv("DS41_C1_TREE_FLOOR_MS", "31", 1);
+    t = StaticSpecCostTable::from_env(s);
+    assert(t.base_step_ms == 31.0 && t.per_row_ms == old.per_row_ms * s.more_rows);
+    unsetenv("DS41_C1_TREE_FLOOR_MS");
+    unsetenv("DS41_TP3_COST_SCALE");
+
+    test_branch_and_bound_exact_oracle(tp3::kThreeRanks);
+}
+
+// DS41_C1_K8_UNLOCK_TP3: at three ranks only M=9 gets another price, and four ranks see nothing of it.
+void test_three_rank_k8_unlock() {
+    clear_v2_env();
+    unsetenv("DS41_C1_K8_UNLOCK_TP3");
+    const TreeCostV2Config four = TreeCostV2Config::from_env();
+    assert(!four.k8_unlocked && four.step_ms[9] == 38.50);
+    assert(four.digest_u64() == 0xa7e8257f75ec951fULL); // of the release before the switch
+    for (const char* v : {"", "0", "1", "junk"}) {
+        setenv("DS41_C1_K8_UNLOCK_TP3", v, 1);
+        for (int world : {1, 2, 4}) {
+            const auto c = TreeCostV2Config::from_env({}, world);
+            assert(!c.k8_unlocked && c.step_ms[9] == 38.50 && c.digest_u64() == four.digest_u64());
+        }
+        // Anything but unset, empty and "1" switches it off, and then three ranks plan like four.
+        const auto c3 = TreeCostV2Config::from_env({}, 3);
+        assert(c3.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
+        assert((c3.digest_u64() == four.digest_u64()) == !c3.k8_unlocked);
+    }
+    unsetenv("DS41_C1_K8_UNLOCK_TP3");
+
+    const auto three = TreeCostV2Config::from_env({}, 3);
+    assert(three.k8_unlocked && three.step_ms[9] == 36.10);
+    for (int m = 1; m <= 8; ++m) assert(three.step_ms[m] == four.step_ms[m]);
+    assert(three.sibling_ms == four.sibling_ms && three.cont_ms == four.cont_ms && three.init_tps == four.init_tps);
+
+    // With the scaled three-rank prices the ninth row keeps its ratio, and a measured price wins.
+    const auto scaled = TreeCostV2Config::from_env(ds41::tp3_cost::kThreeRanks, 3);
+    assert(std::fabs(scaled.step_ms[9] / scaled.step_ms[8] - ds41::tp3_cost::kM9OverM8) < 1e-4);
+    setenv("DS41_C1_TREE_COST_V2_MS", "9:39.25", 1);
+    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 39.25);
+    // The same prices with and without the switch still plan differently, so ranks must agree on it.
+    const uint64_t on = TreeCostV2Config::from_env({}, 3).digest_u64();
+    setenv("DS41_C1_K8_UNLOCK_TP3", "0", 1);
+    assert(TreeCostV2Config::from_env({}, 3).step_ms[9] == 39.25 && TreeCostV2Config::from_env({}, 3).digest_u64() != on);
+    unsetenv("DS41_C1_K8_UNLOCK_TP3");
+    clear_v2_env();
+}
+
 } // namespace
 
 int main() {
@@ -639,6 +738,8 @@ int main() {
     test_greedy_t0_v2();
     test_plant_id_and_binv_determinism();
     test_env_and_startup_digest_sensitivity();
+    test_three_rank_prices();
+    test_three_rank_k8_unlock();
     std::puts("test_c1_tree_cost_v2_host: ALL PASSED");
     return 0;
 }

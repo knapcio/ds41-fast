@@ -50,12 +50,25 @@
 //   L0 -> L1    the Engram wkv shard, which L1 reads first, then wq_a and wkv.
 //   last layer  the first 5 MB of the plane the target LM head streams first.
 //
+// With three ranks the tail of wq_b comes first and wkv last. The wait is shorter there (about 14 us) and the wq_b
+// slice is larger, so the old order rarely reached the tail. The Engram order of L1 is the same for both.
+// `DS41_L2PF_W1_TAIL_MIN_M` (1..8, default 4) moves the lower end of the row range, for the LM head hint too.
+//
 // Needs bits 1 and 8 above. Hints only, and decided from the env value, the row count and the
 // layer, so like the mask it is not part of the startup agreement.
+//
+// `DS41_TP3_WQB_FULL_L2PF` (three ranks only, default 1; four ranks ignore it) covers the whole wq_b slice at
+// 9..42 decode rows. Ranks 0 and 1 read 24 heads, 15.7 MB, and the span cap is 8 MiB, so the rest was never hinted:
+//
+//    9..16 rows   wq_a, the last 8 MiB of the slice, wkv. W2 still takes the first 8 MiB in the q AllGather wait.
+//   17..42 rows   the first 8 MiB of the slice, the rest of it, wq_a. W2 does not run here.
+//
+// Bit 16 has no effect with three ranks: its kernel sits behind the 2-wave AllReduce, which needs four.
 // ============================================================================
 
 #include "ds41_config.h"
 #include "ds41_early_work.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -154,8 +167,16 @@ inline Span wq_b_raw_span(const uint8_t* weight, int rows_total, int cols,
     return {weight + static_cast<size_t>(row_off) * static_cast<size_t>(cols), std::min(bytes, cap)};
 }
 
+// The wq_b rows that `rank` reads. A full matrix is entered at the rank's first head, which is not
+// rank * heads at world_size 3. A pack with only the rank's rows starts at 0.
+inline Span wq_b_shard_span(const uint8_t* weight, int rows_total, int cols, int rank, int world,
+                            bool sharded_in_pack, size_t cap = kSpanCapBytes) noexcept {
+    const auto s = tp::attn_shard(rank, world);
+    return wq_b_raw_span(weight, rows_total, cols, s.wq_b_off(sharded_in_pack), s.q_rows, cap);
+}
+
 // ---- DS41_L2PF_W1_WQB_TAIL ----
-inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait
+inline constexpr int    kW1TailMinM   = 4; // below, wq_a + wkv alone outlast the wait of four ranks
 inline constexpr int    kW1TailMaxM   = kW1QkvMaxM;
 inline constexpr size_t kW1TailBytes  = 6u * 1024u * 1024u; // beat 4 MiB at 5 and 6 rows on one GB10
 inline constexpr size_t kHeadHintBytes = 5u * 1000u * 1000u;
@@ -164,10 +185,21 @@ inline bool w1_tail_enabled() noexcept {
     static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true);
     return on;
 }
-inline constexpr bool w1_tail_on(bool enabled, unsigned m, int M) noexcept {
-    return enabled && ag_wqb_on(m, M) && w1_qkv_on(m, M) && M >= kW1TailMinM && M <= kW1TailMaxM;
+// DS41_L2PF_W1_TAIL_MIN_M: one digit, 1..8. Unset, empty or anything else is the default.
+inline constexpr bool w1_tail_min_m_recognised(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || (v[0] >= '1' && v[0] <= '0' + kW1TailMaxM && v[1] == '\0');
 }
-inline bool w1_tail(int M) noexcept { return w1_tail_on(w1_tail_enabled(), mask(), M); }
+inline constexpr int parse_w1_tail_min_m(const char* v) noexcept {
+    return v != nullptr && v[0] != '\0' && w1_tail_min_m_recognised(v) ? v[0] - '0' : kW1TailMinM;
+}
+inline int w1_tail_min_m() noexcept {
+    static const int m = parse_w1_tail_min_m(std::getenv("DS41_L2PF_W1_TAIL_MIN_M"));
+    return m;
+}
+inline constexpr bool w1_tail_on(bool enabled, unsigned m, int M, int min_m = kW1TailMinM) noexcept {
+    return enabled && ag_wqb_on(m, M) && w1_qkv_on(m, M) && M >= min_m && M <= kW1TailMaxM;
+}
+inline bool w1_tail(int M) noexcept { return w1_tail_on(w1_tail_enabled(), mask(), M, w1_tail_min_m()); }
 
 // The first / last whole units (weight rows, head tiles) of `s` that fit in `cap` bytes.
 inline Span span_head(Span s, size_t unit, size_t cap) noexcept {
@@ -191,22 +223,53 @@ inline early_work::PfSpan as_rows(Span s) noexcept {
     return r;
 }
 
+inline constexpr bool w1_tail_first(int world) noexcept { return world == 3; }
+
 // What the wait prefetches, in this order.
 struct W1Plan {
     Span s0, s1;
     early_work::PfSpan s2;
 };
 // `engram` is valid only in front of the layer whose Engram projection runs first.
-inline W1Plan w1_tail_plan(Span qa, Span kv, Span wqb_tail, Span engram) noexcept {
+inline W1Plan w1_tail_plan(Span qa, Span kv, Span wqb_tail, Span engram, int world) noexcept {
     if (engram.valid()) return {engram, qa, as_rows(kv)};
+    if (w1_tail_first(world) && wqb_tail.valid()) return {wqb_tail, qa, as_rows(kv)};
     return {qa, kv, as_rows(wqb_tail)};
+}
+
+// ---- DS41_TP3_WQB_FULL_L2PF ----
+inline constexpr int kWqbFullMinM = 9;
+inline constexpr int kWqbFullMaxM = 42; // the row limit of every AllReduce wait prefetch
+
+inline bool wqb_full_enabled() noexcept {
+    static const bool on = ds41::parse_bool_with_default(std::getenv("DS41_TP3_WQB_FULL_L2PF"), true);
+    return on;
+}
+inline constexpr bool wqb_full_on(bool enabled, int world, int M) noexcept {
+    return enabled && world == 3 && M >= kWqbFullMinM && M <= kWqbFullMaxM;
+}
+inline bool wqb_full(int world, int M) noexcept { return wqb_full_on(wqb_full_enabled(), world, M); }
+
+// The slice in whole `unit`s: up to `cap` bytes from its start, then up to `cap` bytes behind those.
+struct SpanPair {
+    Span s0, s1;
+};
+inline SpanPair span_split(Span s, size_t unit, size_t cap = kSpanCapBytes) noexcept {
+    const Span head = span_head(s, unit, cap);
+    if (!head.valid()) return {};
+    return {head, span_head({static_cast<const uint8_t*>(s.ptr) + head.bytes, s.bytes - head.bytes}, unit, cap)};
+}
+
+// What the MoE AllReduce wait prefetches at 9..42 rows. `wqb` is the uncapped slice. Up to kAgWqbMaxM rows the
+// caller has checked that W2 will take the start of the slice.
+inline W1Plan wqb_full_plan(int M, Span qa, Span kv, Span wqb, size_t unit) noexcept {
+    if (M <= kAgWqbMaxM) return {qa, span_tail(wqb, unit, kSpanCapBytes), as_rows(kv)};
+    const SpanPair p = span_split(wqb, unit);
+    return {p.s0, p.s1, as_rows(qa)};
 }
 
 // W4 order: gate first (bf16 [384, H]), then shared_w1. Falls back to the
 // current shared_w1 + shared_w3 pair when the gate is missing.
-struct SpanPair {
-    Span s0, s1;
-};
 inline SpanPair attn_ar_spans(bool gate_first,
                               const void* gate, size_t gate_bytes,
                               const void* w1, size_t w1_bytes,
@@ -217,6 +280,13 @@ inline SpanPair attn_ar_spans(bool gate_first,
     const Span b{w3, std::min(w3_bytes, cap)};
     if (gate_first && g.valid()) return {g, a.valid() ? a : b};
     return {a, b};
+}
+
+// DS41_TP3_ROUTER_RANK2, the attention AllReduce wait: only rank 2 reads the gate. The others start with
+// what they read next, shared_w1 and shared_w3. Without a gate span rank 2 does the same.
+inline W1Plan attn_ar_router_rank2_plan(bool routes, Span gate, Span w1, Span w3) noexcept {
+    if (routes && gate.valid()) return {gate, w1, as_rows(w3)};
+    return {w1, w3, {}};
 }
 
 // Iteration space shared by the wait kernel's prefetch warps and the post-arrival kernel.

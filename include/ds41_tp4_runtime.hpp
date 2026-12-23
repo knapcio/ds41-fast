@@ -62,6 +62,7 @@
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
+#include "ds41_moe_w2_geom.hpp"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_pack.h"
@@ -77,6 +78,10 @@
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
+#include "ds41_tp_layout.hpp"
+#include "ds41_tp_policy.hpp"
+#include "ds41_tp3_rank2.hpp"
+#include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
 
 #include <cuda_bf16.h>
@@ -89,6 +94,10 @@ class HfdDeviceBank;
 
 namespace ds41::z2b {
 struct RuntimeBridge;
+}
+
+namespace ds41::comm {
+enum class RingArSite : uint32_t; // ds41_gpu_direct_ring.hpp
 }
 
 #include "ds41_decode_attn_swa.hpp"
@@ -424,12 +433,12 @@ struct LmHeadG16View {
     const uint8_t* residual = nullptr; // [vocab_local] rows of 2,880 B
     const float*   bound1   = nullptr; // [vocab_local] certified error of the coarse plane / |x|
     const float*   bound2   = nullptr; // [vocab_local] the same for both planes
-    int            vocab_local  = 0;
+    int            vocab_local  = 0;       // 32,320 on four ranks; 43,104, 43,104, 43,072 on three
     int            vocab_offset = 0;
 
     bool valid() const noexcept {
         return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
-               vocab_local == ds41::lmhead_g16::kVocabLocal;
+               ds41::lmhead_g16::shard_supported(vocab_local);
     }
 };
 
@@ -578,10 +587,10 @@ public:
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
     const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
     bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
-    // The planes need the BF16 head shard of a 4-rank cluster.
+    // The planes need the BF16 head shard of a cluster of three or four ranks.
     bool fits_lmhead_g16() const noexcept {
         return head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
-               head_w_.cols == ds41::lmhead_g16::kHidden && head_w_.rows == ds41::lmhead_g16::kVocabLocal;
+               head_w_.cols == ds41::lmhead_g16::kHidden && ds41::lmhead_g16::shard_fits(rank_, world_size_, head_w_.rows);
     }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }
@@ -679,6 +688,10 @@ public:
     bool truncate_slot(int slot_id, int new_len, cudaStream_t stream = nullptr, bool device_committed = false);
     bool queue_c1_rollback(const c1_pipe::Plan& plan, c1_pipe::Device* dev, cudaStream_t stream);
     bool ensure_compressed_capacity(int slot_id, int src_idx, int min_comp_len, cudaStream_t stream);
+    int  slot_page_count(int slot_id, int src_idx) const noexcept;
+    void rollback_compressed_capacity(int slot_id, int src_idx, int old_pages, int old_comp_len, cudaStream_t stream);
+    bool ensure_compressed_capacity_all_sources(
+        int slot_id, const int min_comp_len[kNumKvSources], cudaStream_t stream, bool update_comp_len = false);
     // Pass 15G / Pass 16N: Exact 0-ULP Copy-On-Write Multi-Branch (`F in 1..4`) Fork Slot Lifecycle (`B == 1`, `M <= 8`)
     static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches;
     bool prepare_fork_slot(int src_slot, int fork_slot, int base_pos, int j_star, cudaStream_t stream);
@@ -974,6 +987,9 @@ struct Tp4CommHooks {
     // whose consumer immediately rounds the finished FP32 sum to BF16 (`__float2bfloat16_rn`).
     // When nullptr, `run_allreduce_f32(..., true)` falls back seamlessly to `allreduce_f32`.
     std::function<bool(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq)> allreduce_f32_bf16ag;
+    // The same for the attention output of a decode layer, which can have its own RSAG threshold
+    // (DS41_DECODE_RSAG_MIN_BYTES_ATTN). When nullptr, `allreduce_f32_bf16ag` runs.
+    std::function<bool(float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq)> allreduce_f32_bf16ag_attn;
 
     // Pass 15C: Fused GPU-Direct Ring AllReduce + Blackwell PDL mHC Post-Update + Next Pre-Mix
     // + RMSNorm + Block-32 MXFP8 Quant for decode (`M <= 16`). Eliminates 80 `[M, 5120]`
@@ -994,6 +1010,7 @@ struct Tp4CommHooks {
         uint8_t* d_act_sc_out,
         void* d_pdl_scratch,
         int M, int H, float eps,
+        ds41::comm::RingArSite site,
         cudaStream_t stream,
         uint32_t seq,
         bool* out_executed
@@ -1027,6 +1044,7 @@ struct Tp4CommHooks {
         bool                 write_x_pre     = false;
         bool                 direct_mr_already_signaled = false; // Pass 20A: wo_b/MoE W2 already wrote TX MR & signaled NIC
         bool                 direct_mr_use_rsag         = false;
+        l2pf_windows::SpanPair l2pf{}; // DS41_DSPARK_WAIT_L2PF: weights to prefetch during this wait, or empty
         std::function<bool(cudaStream_t)> after_stage_cb;
         std::function<bool(cudaStream_t)> after_wait_cb;
     };
@@ -1073,7 +1091,7 @@ struct Tp4CommHooks {
     // Consumed and cleared by the very next `allreduce_f32` / `allreduce_f32_bf16ag` call on this rank
     // (pure read-only hardware `prefetch.global.L2` hints, 0-ULP, CUDA-Graph-capturable).
     std::function<void(const void* ptr0, size_t bytes0, const void* ptr1, size_t bytes1)> set_next_l2_prefetch;
-    // DS41_L2PF_W1_WQB_TAIL: after `set_next_l2_prefetch`, a third span behind those two. Only the
+    // DS41_L2PF_W1_WQB_TAIL, DS41_TP3_WQB_FULL_L2PF, DS41_TP3_ROUTER_RANK2: after `set_next_l2_prefetch`, a third span behind those two. Only the
     // one-wave Direct-MR AllReduce finishes take it; the next `set_next_l2_prefetch` clears it.
     std::function<void(const ds41::early_work::PfSpan& span)> set_next_l2_prefetch_third;
     // DS41_L2PF_WINDOWS bit 16: after `set_next_l2_prefetch`, asks a 2-wave MoE AllReduce finish to go
@@ -1153,8 +1171,11 @@ struct Tp4CommHooks {
     uint32_t direct_mr_ring_flags       = 0u;
     void*    direct_mr_ring_ctrl_dev    = nullptr;
     void*    direct_mr_ring_dev_state   = nullptr;
-    std::function<bool(size_t num_elems, bool bf16_ag_exact, uint32_t& out_op, uint32_t& out_flags)> direct_mr_select_op;
-    std::function<bool(float* d_out_f32, size_t num_elems, bool use_rsag, cudaStream_t stream)> direct_mr_finish_allreduce_f32;
+    // `site`: see RingArSite. The finish hooks take the site and the `use_rsag` that select_op returned for it.
+    std::function<bool(size_t num_elems, bool bf16_ag_exact, ds41::comm::RingArSite site, uint32_t& out_op, uint32_t& out_flags)>
+        direct_mr_select_op;
+    std::function<bool(float* d_out_f32, size_t num_elems, bool use_rsag, ds41::comm::RingArSite site, cudaStream_t stream)>
+        direct_mr_finish_allreduce_f32;
     std::function<bool(
         const __nv_bfloat16* d_h4_in,
         const float* d_hc_post,
@@ -1169,6 +1190,7 @@ struct Tp4CommHooks {
         void* d_pdl_scratch,
         int M, int H, float eps,
         bool use_rsag,
+        ds41::comm::RingArSite site,
         cudaStream_t stream
     )> direct_mr_finish_fused_mhc_epilogue;
     std::function<bool(float* d_out_f32, int M, cudaStream_t stream)> wormhole_2wave_finish_allreduce_f32;
@@ -1926,6 +1948,16 @@ public:
         return has_pending_dspark_prefill_seed() || pending_batch_win_commit_;
     }
     unsigned early_work_effective_mask() const noexcept { return early_mask_; }
+    // Ends what a decode step may leave running for the next one (L2 prefetch, staged draft seed) and waits for
+    // the main stream. Rank-local: no command, no exchange, and the staged results stay valid.
+    bool join_early_work(std::string* err_out = nullptr);
+    uint64_t tp3_rank2_startup_tag() const noexcept {
+        return ds41::tp3_rank2::startup_tag(tp3_l14_balance_, tp3_mhc_balance_);
+    }
+    uint64_t tp3_router_rank2_startup_tag() const noexcept {
+        return ds41::tp3_rank2::router_startup_tag(tp3_router_rank2_rows_);
+    }
+    uint64_t tp3_qtail_startup_tag() const noexcept { return ds41::tp3_rank2::qtail_startup_tag(tp3_qtail_); }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
     bool kv_batch_snapshot_enabled() const noexcept { return a3_kv_batch_snapshot_; }
@@ -2273,8 +2305,7 @@ public:
         if (W <= 0 ||
             !dense_ok(ew, kVocabSize, kHiddenSize) ||
             !dense_ok(fnw, kHiddenSize, 1) ||
-            hw.rows <= 0 || hw.rows * W != kVocabSize ||
-            weights_->head_vocab_offset() != weights_->rank() * hw.rows ||
+            !ds41::tp::head_shard_is_complete(hw.rows, weights_->head_vocab_offset(), weights_->rank(), W) ||
             !dense_ok(hw, hw.rows, kHiddenSize)) {
             return false;
         }
@@ -2508,10 +2539,12 @@ public:
         std::function<void()> on_complete = nullptr,
         std::string* err_out = nullptr
     );
+    bool ensure_async_ckpt_stage(const ds41::sync_opt::AsyncCkptLayout& lay, std::string* err_out = nullptr);
     bool finish_pending_async_checkpoint(std::string* err_out = nullptr);
     bool cancel_pending_async_checkpoint(int slot_id) noexcept;
     bool has_pending_async_checkpoint() const noexcept { return async_ckpt_fsm_.active; }
     bool a7_async_ckpt_enabled() const noexcept { return a7_async_ckpt_enabled_; }
+    bool a6_overlap_autoseed_enabled() const noexcept { return a6_overlap_autoseed_enabled_; }
     bool async_ckpt_faulted() const noexcept { return async_ckpt_faulted_; }
     bool restore_slot_state(
         int slot_id,
@@ -2628,10 +2661,12 @@ public:
         return ds41::pingpong::effective_min_rows(glp_steers_range(start_layer, end_layer));
     }
     int noced_pingpong_end_layer() const noexcept {
-        return std::min(cfg_.end_layer,
-                        (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer)
-                            ? dspark_tap_layers_[0]
-                            : cfg_.end_layer);
+        const int end = std::min(cfg_.end_layer,
+                                 (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer)
+                                     ? dspark_tap_layers_[0]
+                                     : cfg_.end_layer);
+        // Three ranks run ping-pong under CQSP-64 only, which the decoder layers do not have there.
+        return sp_ranks() == kWorldSize ? end : std::min(end, kNumEncoderLayers);
     }
     // Ping-pong threshold for non-CED forwards (e.g. prompt_logprobs with prompt_total_len == 0),
     // covering the full extended ping-pong range `[start_layer, noced_pingpong_end_layer())`.
@@ -2680,6 +2715,12 @@ public:
     bool prefill_slice_supported(int rows) const noexcept;
     bool sp_prefill_eligible_for_rows(int rows) const noexcept;
     bool pp_transport_eligible() const noexcept;
+    // True when ping-pong, paired 32K chunks and the 16K split W2 have code for this cluster. Always with
+    // four ranks. Three ranks also need CQSP-64 on every encoder layer and MoE tile kernels for their
+    // expert width.
+    bool split_prefill_ok() const noexcept;
+    // Sets tile_moe_ready_ after the weights and the scratch are in place.
+    void init_tile_moe() noexcept;
     ds41::prefill_slice::ExecCapabilities prefill_slice_exec_caps() const noexcept;
     void set_prefill_slice(const uint32_t* cuts, std::function<bool(int)> yield) {
         prefill_slice_cuts_ = cuts;
@@ -2734,7 +2775,8 @@ private:
         bool skip_target_sample = false,
         bool use_pb_cert_stage1 = false
     );
-    bool run_allreduce_f32(float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact = false);
+    bool run_allreduce_f32(float* d_buf, size_t num_elems, std::string* err_out, bool bf16_ag_exact,
+                           ds41::comm::RingArSite site);
     bool run_sp_reducescatter_f32_to_bf16(
         const float* d_in,
         __nv_bfloat16* d_out_bf16,
@@ -2972,6 +3014,8 @@ private:
     // the form the next layer reads it (whole `unit`s), the Engram wkv shard of `lw`, and the head of
     // the plane that `run_decode_graph_segment` streams first for these rows.
     l2pf_windows::Span wq_b_slice_span(int layer_id, const LayerWeights& lw, int M, size_t& unit) const;
+    // DS41_TP3_QTAIL_HEADS: what rank 2 reads of `wq_b` after the slice in wq_b_slice_span. Empty elsewhere.
+    l2pf_windows::Span qtail_rest_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
@@ -3034,6 +3078,8 @@ private:
     bool seed_dspark_window_prologue_graphed(int C_pad, std::string* err_out);
     bool should_shard_dspark_main_proj(int count) const noexcept;
     bool should_shard_dspark_qkv(int count) const noexcept;
+    // DS41_DSPARK_WAIT_L2PF: the plane that the draft head scans first, or empty.
+    l2pf_windows::Span dspark_draft_head_span() const noexcept;
     void invalidate_dspark_win_slots(const int32_t* slots, int count) noexcept;
     void mark_inflight_dspark_win_slots(const int32_t* slots, int count) noexcept;
     void clear_inflight_dspark_win_slot(int slot_id) noexcept;
@@ -3062,6 +3108,8 @@ private:
     void launch_dspark_seed_wkv(int m, int count, __nv_bfloat16* d_kv_out);
     // DS41_EARLY_WORK (src/runtime/37_early_work.cuh)
     bool init_early_work(std::string* err_out);
+    bool init_tp3_router_rank2(std::string* err_out);
+    bool init_tp3_qtail(std::string* err_out);
     void destroy_early_work() noexcept;
     void clear_seed_graphs() noexcept;
     bool start_early_prefetch(const ds41::early_work::PfSpan (&s)[3], std::string* err_out);
@@ -3151,7 +3199,28 @@ private:
     int                       prefill_slice_test_ = 0; // ds41::prefill_slice::TestBits
     unsigned long long*       d_slice_sum_ = nullptr;  // [1] test checksums only
 
+    // Sequence-parallel row split of this cluster. World sizes 1 and 2 never run it and use the
+    // four-rank numbers for buffer sizes only.
+    int  sp_ranks() const noexcept {
+        return ds41::tp::sp_layout_world(weights_ ? weights_->world_size() : kWorldSize);
+    }
+    int  sp_stride(int rows) const noexcept { return static_cast<int>(ds41::tp::sp_stride(rows, sp_ranks())); }
+    int  sp_pad(int rows) const noexcept { return static_cast<int>(ds41::tp::sp_pad_rows(rows, sp_ranks())); }
+    bool sp_world_ok() const noexcept { return weights_ && tp_policy_.sp_prefill; }
+    // Rows of this rank in a block-split chunk, and the first of them.
+    int  sp_first(int rows) const noexcept { return (weights_ ? weights_->rank() : 0) * sp_stride(rows); }
+    int  sp_count(int rows) const noexcept { return std::max(0, std::min(sp_stride(rows), rows - sp_first(rows))); }
+    // The Cyclic-4 decoder tail owns rows by `m & 3`: four ranks only. Three ranks crop in blocks.
+    bool ced_cyclic4_on() const noexcept;
+    // Whether encoder layer L of a ping-pong chunk (A of ma rows, B of mb rows) runs CQSP-64.
+    bool pp_layer_uses_cqsp64(int L, int ma, int mb) const noexcept;
+    // Bytes per row of d_act_fp8_; d_act_scale_ holds 1/32 of it.
+    size_t act_row_bytes() const noexcept {
+        return static_cast<size_t>(std::max(8192, ds41::tp::max_heads(weights_ ? weights_->world_size() : kWorldSize) * kHeadDim));
+    }
+
     const Ds41ModelWeights* weights_ = nullptr;
+    ds41::tp::TpFeaturePolicy tp_policy_{}; // what exists at this world size, set by init()
     ForwardConfig           cfg_{};
     Tp4CommHooks            comm_{};
     EngramRuntimeProvider   engram_{};
@@ -3223,6 +3292,13 @@ private:
     std::array<cudaEvent_t, kNumLayers> ev_w2_done_{};
     // DS41_EARLY_WORK: its own stream, so nothing queues behind the aux or mHC work.
     unsigned                early_mask_ = 0u;
+    bool                    tp3_l14_balance_ = false; // DS41_TP3_RANK2_BALANCE: what of it runs
+    bool                    tp3_mhc_balance_ = false;
+    int                     tp3_router_rank2_rows_ = 0;   // DS41_TP3_ROUTER_RANK2 after the checks of init: up to how many rows
+    uint8_t*                d_router_r2_tx_ = nullptr;    // [rows x 48 B], this rank's packet
+    uint8_t*                d_router_r2_rx_ = nullptr;    // [3 x rows x 48 B]
+    ds41::tp3_rank2::QtailPolicy tp3_qtail_{};        // DS41_TP3_QTAIL_HEADS, all zero unless it runs
+    __nv_bfloat16*          d_qtail_stage_ = nullptr; // the heads of ranks 0 and 1 on their way to the send slot
     unsigned                early_init_mask_ = 0u;
     cudaStream_t            s_early_ = nullptr;
     cudaEvent_t             ev_early_fork_ = nullptr;
@@ -3389,6 +3465,7 @@ private:
     std::array<uint8_t*, 2> d_pp_wo_a2a_rx_{};
     std::array<uint8_t*, 2> d_pp_moe_ag_{};
     int32_t*       d_pp_win_prev_b_     = nullptr;
+    int*           d_pp_dense_ctr_      = nullptr; // tile counters of the persistent prefill projections (stream_ only)
     int            pp_scratch_max_mb_   = 0;
     uint64_t       min_free_ram_mib_    = kHardMinFreeRamMiB;
     cudaEvent_t    pp_ev_a_ready_       = nullptr;
@@ -3588,9 +3665,10 @@ private:
     bool           profile_experts_ = false; // optional int32_t[40] after both Tetris buffers
     uint8_t*       d_moe_act_fp8_   = nullptr; // [max_M * 6, I_rank]
     uint8_t*       d_moe_act_sc_    = nullptr; // [max_M * 6, I_rank / 32]
-    float*         d_moe_pair_out_  = nullptr; // [max_M * 6, 5120] exact FP32 (decode path)
+    float*         d_moe_pair_out_  = nullptr; // [moe_pair_out_rows_, 5120] exact FP32 (decode path)
+    size_t         moe_pair_out_rows_ = 0;     // ds41::moe_w2::pair_out_rows()
     float*         d_moe_out_band_  = nullptr; // [max_M, 1024] L2-resident FP32 band for C4 prefill W2 (<=16.8 MB)
-    uint32_t*      d_moe_ticket_    = nullptr; // [max_M, 4] self-resetting canonical ticket array
+    uint32_t*      d_moe_ticket_    = nullptr; // [ds41::moe_w2::ticket_words()] self-resetting canonical ticket array
     uint32_t*      d_moe_work_ctr_  = nullptr; // [64] two sets of 32 persistent work counters
     uint32_t*      d_moe_lpt_state_ = nullptr; // Pass 16F: self-resetting persistent LPT MoE state (3.1 KiB)
     int32_t*       d_moe_tile_ei_   = nullptr; // [4096] flat (ei, m_off) work queue for parallel hot-expert A4/C4
@@ -3599,6 +3677,11 @@ private:
     void*          d_p16a_work_items_ = nullptr; // [p16a_work_cap_] Pass 16A expert-local N-major W1W3 work table
     int32_t*       d_p16a_num_work_   = nullptr; // [1]
     int            p16a_work_cap_     = 0;
+    // Expert width 768 only: single-batch prefill may run the tiled MoE kernels (ds41::moe_w2::tiled_pass).
+    // One answer for all layers of the rank, because cluster_agree_prefill_transport() compares it.
+    bool           p24d_smem_ok_      = false;
+    bool           p24a_smem_ok_      = false;
+    bool           tile_moe_ready_    = false;
     // Pass 16H: Expert-Adaptive Hybrid W1W3 scratch (m_cnt <= 16 -> p13c<16>, m_cnt > 16 -> a4_opt<128>)
     int32_t*       d_moe_sparse_ei_        = nullptr; // [384]
     int32_t*       d_moe_num_sparse_       = nullptr; // [1]
@@ -3863,6 +3946,7 @@ private:
     int              dspark_mk_int8_tristate_        = -1;    // immutable startup tristate of DS41_DSPARK_MK_INT8 (-1/0/1)
     bool             dspark_shard_qkv_               = false; // immutable startup snapshot of DS41_SHARD_QKV
     int              dspark_shard_qkv_max_m_         = 128;   // immutable startup snapshot of DS41_SHARD_QKV_MAX_M
+    bool             dspark_wait_l2pf_               = false; // immutable startup snapshot of DS41_DSPARK_WAIT_L2PF
     std::array<uint64_t, 2> inflight_dspark_win_slots_{};     // slots with un-synced async d_dspark_win_kv_ writes
     std::array<int32_t, kSwaWindow> pending_batch_win_slots_{};
     std::array<int32_t, kSwaWindow> pending_batch_win_rows_{};

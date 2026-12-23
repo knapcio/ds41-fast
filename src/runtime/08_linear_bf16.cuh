@@ -591,7 +591,8 @@ cudaError_t launch_linear_dense(
     bool force_prefill_kernels = false,
     int batch_inv_override = -1,
     int tc_decode_gemv_override = -1,
-    int prefill_attn_opt_override = -1
+    int prefill_attn_opt_override = -1,
+    bool w_once = false // decode router of 49 to 64 rows: DS41_DECODE_EVICT_FIRST bit 2
 ) {
     const bool use_tc = (w_dtype == ds41::pack::DTYPE_BF16) && ((K & 31) == 0) && (N >= 8) &&
                         ((reinterpret_cast<uintptr_t>(d_w) & 15u) == 0u);
@@ -615,6 +616,12 @@ cudaError_t launch_linear_dense(
             if (M >= 33 && N >= 128 && use_pf_attn_opt &&
                 ((K & 63) == 0) && ((N & 1) == 0) &&
                 (((reinterpret_cast<uintptr_t>(d_x) | reinterpret_cast<uintptr_t>(w_bf16)) & 15u) == 0u)) {
+                if constexpr (!OUT_BF16 && EPILOGUE == 2) {
+                    if (w_once) {
+                        return ds41::prefill_attn_opt::launch_router_bf16_once(
+                            d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale, stream);
+                    }
+                }
                 ds41::prefill_attn_opt::launch_prefill_bf16_opt<OUT_BF16, EPILOGUE>(
                     d_x, w_bf16, d_y, M, N, K, scale_out, d_row_scale, stream);
             } else if (M <= 16) {

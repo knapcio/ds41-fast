@@ -49,6 +49,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 
 #include <cstdint>
@@ -665,7 +666,6 @@ struct RuntimeBridge {
         const WeightsT& weights,
         const CfgT& cfg,
         int H,
-        int o_mid_local_dim,
         int idx_out_dim,
         int q_lora_rank,
         IsIdxFn&& is_idx_layer,
@@ -682,10 +682,9 @@ struct RuntimeBridge {
         const int W       = std::max(1, weights.world_size());
         const int start_l = std::max(0, cfg.start_layer);
         const int end_l   = std::max(start_l, cfg.end_layer);
-        const int H_local = ds41::kNumHeads / W;
-        const int wqb_n   = H_local * ds41::kHeadDim;
-        const int o_grp_l = ds41::kOGroups / W;
-        const int woa_n   = o_grp_l * ds41::kOLoraRank;
+        const auto shard  = ds41::tp::attn_shard(R, W);
+        const int wqb_n   = shard.q_rows;
+        const int woa_n   = shard.o_mid;
 
         std::vector<InitSource> sources;
         sources.reserve(static_cast<size_t>(end_l - start_l) * 5u);
@@ -694,28 +693,25 @@ struct RuntimeBridge {
             if (!weights.has_layer(L)) continue;
             const auto& lw = weights.layer(L);
 
-            // 1. wo_b: [H, o_mid_local_dim] slice (M = 1..48)
-            if (lw.wo_b.valid() && lw.wo_b.rows == H && o_mid_local_dim > 0) {
-                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
-                if (wob_col_off >= 0 && wob_col_off + o_mid_local_dim <= lw.wo_b.cols) {
-                    InitSource s{};
-                    s.layer_id = L;
-                    s.kind     = Z2bMatrixKind::WoB;
-                    s.d_weight = lw.wo_b.weight;
-                    s.d_scale  = lw.wo_b.scale;
-                    s.N        = static_cast<uint32_t>(H);
-                    s.K        = static_cast<uint32_t>(o_mid_local_dim);
-                    s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
-                    s.row_off  = 0u;
-                    s.col_off  = static_cast<uint32_t>(wob_col_off);
-                    sources.push_back(s);
-                }
+            // 1. wo_b: [H, o_groups_local * 1024] slice (M = 1..48)
+            if (lw.wo_b.valid() && lw.wo_b.rows == H && shard.has_wo_b(lw.wo_b.cols)) {
+                InitSource s{};
+                s.layer_id = L;
+                s.kind     = Z2bMatrixKind::WoB;
+                s.d_weight = lw.wo_b.weight;
+                s.d_scale  = lw.wo_b.scale;
+                s.N        = static_cast<uint32_t>(H);
+                s.K        = static_cast<uint32_t>(shard.o_mid);
+                s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
+                s.row_off  = 0u;
+                s.col_off  = static_cast<uint32_t>(shard.wo_b_col_off(lw.wo_b.cols));
+                sources.push_back(s);
             }
 
             // 2. wq_b: [H_local * 512, 1280] slice (Pass 15S ALL_DENSE, M = 1..48)
             if (projection_enabled(Z2bMatrixKind::WqB, zcfg.all_dense, zcfg.selective) &&
                 lw.wq_b.valid() && lw.wq_b.cols == q_lora_rank && wqb_n > 0) {
-                const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * wqb_n);
+                const int wqb_row_off = shard.wq_b_off(lw.attn_sharded_in_pack);
                 if (wqb_row_off >= 0 && wqb_row_off + wqb_n <= lw.wq_b.rows) {
                     InitSource s{};
                     s.layer_id = L;
@@ -735,7 +731,7 @@ struct RuntimeBridge {
             if (projection_enabled(Z2bMatrixKind::WoA, zcfg.all_dense, zcfg.selective) &&
                 lw.wo_a.valid() && lw.wo_a.cols == 4096 && woa_n > 0 &&
                 static_cast<uint32_t>(woa_n) <= kWoaScratchMaxN) {
-                const int woa_row_off = lw.attn_sharded_in_pack ? 0 : (R * woa_n);
+                const int woa_row_off = shard.wo_a_off(lw.attn_sharded_in_pack);
                 if (woa_row_off >= 0 && woa_row_off + woa_n <= lw.wo_a.rows) {
                     InitSource s{};
                     s.layer_id = L;
@@ -786,7 +782,7 @@ struct RuntimeBridge {
         }
         const bool main_ok = init_from_sources(sources, end_l, R, stream, zcfg);
         if (zcfg.dspark_enabled && weights.has_dspark()) {
-            (void)init_dspark_from_runtime_weights(weights, H, o_mid_local_dim, q_lora_rank, stream, zcfg);
+            (void)init_dspark_from_runtime_weights(weights, H, q_lora_rank, stream, zcfg);
         }
         return main_ok || dspark_active_;
     }
@@ -971,7 +967,6 @@ struct RuntimeBridge {
     bool init_dspark_from_runtime_weights(
         const WeightsT& weights,
         int H,
-        int o_mid_local_dim,
         int q_lora_rank,
         cudaStream_t stream,
         const Z2bRuntimeConfig& zcfg = Z2bRuntimeConfig::from_env()
@@ -980,17 +975,16 @@ struct RuntimeBridge {
         const auto& dsp   = weights.dspark();
         const int R       = weights.rank();
         const int W       = std::max(1, weights.world_size());
-        const int H_local = ds41::kNumHeads / W;
-        const int wqb_n   = H_local * ds41::kHeadDim;
-        const int o_grp_l = ds41::kOGroups / W;
-        const int woa_n   = o_grp_l * ds41::kOLoraRank;
+        const auto shard  = ds41::tp::attn_shard(R, W);
+        const int wqb_n   = shard.q_rows;
+        const int woa_n   = shard.o_mid;
 
         std::vector<InitSource> sources;
         sources.reserve(static_cast<size_t>(dsp.num_layers) * 4u);
         for (int m = 0; m < dsp.num_layers; ++m) {
             const auto& lw = dsp.layers[static_cast<size_t>(m)];
             if (lw.wq_b.valid() && lw.wq_b.cols == q_lora_rank && wqb_n > 0) {
-                const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * wqb_n);
+                const int wqb_row_off = shard.wq_b_off(lw.attn_sharded_in_pack);
                 if (wqb_row_off >= 0 && wqb_row_off + wqb_n <= lw.wq_b.rows) {
                     InitSource s{};
                     s.layer_id = m; s.kind = Z2bMatrixKind::WqB;
@@ -1003,7 +997,7 @@ struct RuntimeBridge {
             }
             if (lw.wo_a.valid() && lw.wo_a.cols == 4096 && woa_n > 0 &&
                 static_cast<uint32_t>(woa_n) <= kWoaScratchMaxN) {
-                const int woa_row_off = lw.attn_sharded_in_pack ? 0 : (R * woa_n);
+                const int woa_row_off = shard.wo_a_off(lw.attn_sharded_in_pack);
                 if (woa_row_off >= 0 && woa_row_off + woa_n <= lw.wo_a.rows) {
                     InitSource s{};
                     s.layer_id = m; s.kind = Z2bMatrixKind::WoA;
@@ -1013,17 +1007,14 @@ struct RuntimeBridge {
                     sources.push_back(s);
                 }
             }
-            if (lw.wo_b.valid() && lw.wo_b.rows == H && o_mid_local_dim > 0) {
-                const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
-                if (wob_col_off >= 0 && wob_col_off + o_mid_local_dim <= lw.wo_b.cols) {
-                    InitSource s{};
-                    s.layer_id = m; s.kind = Z2bMatrixKind::WoB;
-                    s.d_weight = lw.wo_b.weight; s.d_scale = lw.wo_b.scale;
-                    s.N = static_cast<uint32_t>(H); s.K = static_cast<uint32_t>(o_mid_local_dim);
-                    s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
-                    s.row_off = 0u; s.col_off = static_cast<uint32_t>(wob_col_off);
-                    sources.push_back(s);
-                }
+            if (lw.wo_b.valid() && lw.wo_b.rows == H && shard.has_wo_b(lw.wo_b.cols)) {
+                InitSource s{};
+                s.layer_id = m; s.kind = Z2bMatrixKind::WoB;
+                s.d_weight = lw.wo_b.weight; s.d_scale = lw.wo_b.scale;
+                s.N = static_cast<uint32_t>(H); s.K = static_cast<uint32_t>(shard.o_mid);
+                s.src_cols = static_cast<uint32_t>(lw.wo_b.cols);
+                s.row_off = 0u; s.col_off = static_cast<uint32_t>(shard.wo_b_col_off(lw.wo_b.cols));
+                sources.push_back(s);
             }
             const bool run_shared = (!lw.shared_replicated) || (R == 0);
             if (run_shared && lw.shared_w2.valid() && lw.shared_w2.rows == H &&

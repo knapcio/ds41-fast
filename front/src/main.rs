@@ -10,6 +10,7 @@ mod tokenizer1214;
 mod vision;
 mod vision_cache;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -330,10 +331,59 @@ enum JsonVal {
     Null,
     Bool(bool),
     // Keep the original decimal representation for exact 64-bit seeds and tool arguments.
-    Num(String),
+    Num(NumText),
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(Vec<(String, JsonVal)>),
+}
+
+/// Source text of a JSON number, inline up to 22 bytes. A prompt of token IDs holds one number per
+/// token, and a heap string for each delayed the first token of a cached 256K prompt by milliseconds.
+#[derive(Clone)]
+enum NumText {
+    Inline(u8, [u8; NumText::INLINE]),
+    Heap(Box<str>),
+}
+
+impl NumText {
+    const INLINE: usize = 22;
+
+    fn new(text: &str) -> Self {
+        if text.len() > Self::INLINE {
+            return Self::Heap(text.into());
+        }
+        let mut buf = [0u8; Self::INLINE];
+        buf[..text.len()].copy_from_slice(text.as_bytes());
+        Self::Inline(text.len() as u8, buf)
+    }
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline(..) => 0,
+            Self::Heap(s) => s.len(),
+        }
+    }
+}
+
+impl std::ops::Deref for NumText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Inline(len, buf) => std::str::from_utf8(&buf[..usize::from(*len)]).expect("copied from a str"),
+            Self::Heap(s) => s,
+        }
+    }
+}
+
+impl std::fmt::Display for NumText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::fmt::Debug for NumText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
 }
 
 impl JsonVal {
@@ -562,7 +612,7 @@ impl<'a> JsonParser<'a> {
         }
         Ok(())
     }
-    fn parse_num(&mut self) -> Result<String, String> {
+    fn parse_num(&mut self) -> Result<NumText, String> {
         let start = self.pos;
         if self.b.get(self.pos) == Some(&b'-') {
             self.pos += 1;
@@ -583,7 +633,7 @@ impl<'a> JsonParser<'a> {
             }
             self.parse_digits()?;
         }
-        Ok(self.s[start..self.pos].to_string())
+        Ok(NumText::new(&self.s[start..self.pos]))
     }
     fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.pos += 1; // '['
@@ -1686,7 +1736,8 @@ impl C1Trace {
         }
     }
 
-    fn observe(&mut self, start: Instant, end: Instant, emitted: usize) {
+    /// `first_early`: when the engine handed over the first token of this step before it returned.
+    fn observe(&mut self, start: Instant, end: Instant, emitted: usize, first_early: Option<Instant>) {
         if let Some(last) = self.last_end {
             let gap = start - last;
             self.gaps += 1;
@@ -1694,9 +1745,9 @@ impl C1Trace {
             self.gap_max = self.gap_max.max(gap);
         } else {
             // Include zero-output prefill calls through the first token.
-            self.prefill += end - start;
+            self.prefill += first_early.unwrap_or(end) - start;
         }
-        if emitted > 0 || self.last_end.is_some() {
+        if emitted > 0 || first_early.is_some() || self.last_end.is_some() {
             self.last_end = Some(end);
         }
     }
@@ -1725,6 +1776,7 @@ struct DriverInbox {
     submits: VecDeque<SubmitJob>,
     cancels: VecDeque<u64>,
     prompt_logprobs: VecDeque<PromptLogprobsJob>,
+    encodes: VecDeque<vision::EncodeRequest>,
     shutdown: bool,
     faulted_rc: Option<i32>,
 }
@@ -1986,6 +2038,8 @@ impl FrontendMetrics {
 struct EngineDriver {
     max_model_len: usize,
     vision_enabled: bool,
+    // DS41_VISION_ASYNC=1: images are encoded by jobs between steps, never inside a submit.
+    vision_async: bool,
     grammar_enabled: bool,
     max_slots: u32,
     kv_pool_tokens: u32,
@@ -2011,6 +2065,7 @@ impl EngineDriver {
         let info = engine.info();
         let max_model_len = info.max_model_len as usize;
         let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
+        let vision_async = engine.supports_vision_async();
         let grammar_enabled = engine.supports_grammar_mask();
         let initial_metrics = engine.metrics();
         let inbox = Arc::new(DriverQueue::default());
@@ -2045,6 +2100,7 @@ impl EngineDriver {
         Self {
             max_model_len,
             vision_enabled,
+            vision_async,
             grammar_enabled,
             max_slots: info.max_slots,
             kv_pool_tokens: info.kv_pool_tokens,
@@ -2098,11 +2154,64 @@ impl EngineDriver {
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
     ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
-        vision::submit_resolving(vision_cache::global(), prompt_ids, images, |prompt_ids, images| {
+        let mut encode = |input| self.encode_image(input, None);
+        let encode: Option<&mut vision::EncodeFn> = if self.vision_async { Some(&mut encode) } else { None };
+        let cache = vision_cache::global();
+        vision::submit_resolving_with(cache, prompt_ids, images, None, &|| false, encode, |prompt_ids, images| {
             let (rx, reserve, reply) = self.submit_once(params, prompt_ids, images, opts, grammar.clone());
             let pacer = pace::Pacer::new(Arc::clone(&self.pace), reserve);
             (reply.rc, (rx, reply.prefix, pacer), reply.prompt_ids, reply.images)
         })
+        .map_err(vision::SubmitResolveError::rc)
+    }
+
+    /// Runs one image through the encoder of the engine, a slice per step, and waits for its rows.
+    /// Running requests go on. Giving up (deadline, client gone) ends the job.
+    fn encode_image(
+        &self,
+        input: vision::EncodeInput,
+        wait_opt: Option<(Instant, &dyn Fn() -> bool)>,
+    ) -> Result<vision_cache::FeatureBuf, vision::SubmitResolveError> {
+        use vision::SubmitResolveError::{Disconnected, Engine, TimedOut};
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, done) = mpsc::sync_channel(1);
+        {
+            let mut guard = self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(Engine(ffi::DS41_ERR_INTERNAL));
+            }
+            if let Some(rc) = guard.faulted_rc {
+                return Err(Engine(rc));
+            }
+            guard.encodes.push_back(vision::EncodeRequest {
+                input,
+                deadline: wait_opt.map(|(deadline, _)| deadline),
+                cancelled: Arc::clone(&cancelled),
+                reply,
+            });
+            self.inbox.pending.store(true, Ordering::Release);
+            self.inbox.wake.notify_one();
+        }
+        let Some((deadline, disconnected)) = wait_opt else {
+            return done.recv().unwrap_or(Err(Engine(ffi::DS41_ERR_INTERNAL)));
+        };
+        let mut wait = GenerationWait::with_deadline(deadline, disconnected);
+        loop {
+            let slice = wait.next_slice().map_err(|e| {
+                cancelled.store(true, Ordering::Release);
+                if matches!(e, GenerationError::TimedOut) { TimedOut } else { Disconnected }
+            })?;
+            match done.recv_timeout(slice) {
+                Ok(r) => {
+                    if matches!(r, Err(Engine(ffi::DS41_ERR_CANCELLED))) && disconnected() {
+                        return Err(Disconnected);
+                    }
+                    return r;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Engine(ffi::DS41_ERR_INTERNAL)),
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2119,12 +2228,15 @@ impl EngineDriver {
         let deadline = Instant::now() + timeout;
         let mut attempt = 0usize;
         let mut wait_err: Option<GenerationError> = None;
-        let res = vision::submit_resolving_until(
+        let mut encode = |input| self.encode_image(input, Some((deadline, disconnected)));
+        let encode: Option<&mut vision::EncodeFn> = if self.vision_async { Some(&mut encode) } else { None };
+        let res = vision::submit_resolving_with(
             vision_cache::global(),
             prompt_ids,
             images,
             Some(deadline),
             disconnected,
+            encode,
             |prompt_ids, images| {
                 let cur_attempt = attempt;
                 attempt += 1;
@@ -2468,6 +2580,7 @@ fn driver_loop(
     let burst_cap_us = default_driver_burst_cap_us();
     let mut trace: Option<C1Trace> = None;
     let mut last_metrics_refresh = Instant::now();
+    let encodes = RefCell::new(vision::EncodeQueue::default());
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
     // immediately returns HTTP 503 AND every current, queued, active, and future request
     // receives its error reply BEFORE `engine.cancel()` / `engine.abort_all()` / `metrics()`!
@@ -2486,6 +2599,9 @@ fn driver_loop(
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             guard.faulted_rc = Some(rc);
             queued_submits.store(0, Ordering::Relaxed);
+            let mut encodes = encodes.borrow_mut();
+            guard.encodes.drain(..).for_each(|req| encodes.push(req));
+            encodes.fail_all(rc);
             (
                 std::mem::take(&mut guard.submits),
                 std::mem::take(&mut guard.prompt_logprobs),
@@ -2542,7 +2658,7 @@ fn driver_loop(
     };
 
     loop {
-        let was_idle = active_senders.is_empty() && draining_cancels.is_empty();
+        let was_idle = active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty();
         let pending = if !was_idle && !queue.pending.load(Ordering::Acquire) {
             DriverInbox::default()
         } else {
@@ -2552,6 +2668,7 @@ fn driver_loop(
                 && guard.submits.is_empty()
                 && guard.cancels.is_empty()
                 && guard.prompt_logprobs.is_empty()
+                && guard.encodes.is_empty()
                 && !guard.shutdown
             {
                 let Some(delay) = idle_tick.filter(|_| faulted_rc.is_none()) else {
@@ -2564,6 +2681,7 @@ fn driver_loop(
                     && guard.submits.is_empty()
                     && guard.cancels.is_empty()
                     && guard.prompt_logprobs.is_empty()
+                    && guard.encodes.is_empty()
                     && !guard.shutdown
                 {
                     drop(guard);
@@ -2627,12 +2745,17 @@ fn driver_loop(
                 submits: std::mem::take(&mut guard.submits),
                 cancels: std::mem::take(&mut guard.cancels),
                 prompt_logprobs: std::mem::take(&mut guard.prompt_logprobs),
+                encodes: std::mem::take(&mut guard.encodes),
                 shutdown: guard.shutdown,
                 faulted_rc: guard.faulted_rc,
             }
         };
 
+        // Owned by the queue before anything below can fail: every fault path answers the whole queue.
+        pending.encodes.into_iter().for_each(|req| encodes.borrow_mut().push(req));
+
         if pending.shutdown {
+            encodes.borrow_mut().shut_down(&engine, -6);
             for mut job in pending.submits {
                 let reply = SubmitReply::failed(-6, &mut job);
                 let _ = job.reply_rc.send(reply);
@@ -2651,6 +2774,7 @@ fn driver_loop(
             || !pending.cancels.is_empty()
             || !pending.submits.is_empty()
             || !pending.prompt_logprobs.is_empty()
+            || !encodes.borrow().is_empty()
         {
             trace = None;
         }
@@ -2888,8 +3012,11 @@ fn driver_loop(
             continue;
         }
 
-        // 3. Execute ONE lockstep engine.step() if any request or cancel-reap is active
-        if active_senders.is_empty() && draining_cancels.is_empty() {
+        // 2b. Collect finished image encodes and start new ones; the step below runs the next slice.
+        encodes.borrow_mut().service(&engine);
+
+        // 3. Execute ONE lockstep engine.step() if any request, cancel-reap or image encode is active
+        if active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty() {
             if slot_membership_changed || metrics_requested.swap(false, Ordering::AcqRel) {
                 cached_metrics.refresh(&engine);
                 last_metrics_refresh = Instant::now();
@@ -2903,7 +3030,11 @@ fn driver_loop(
         }
         let step_start = trace.as_ref().map(|_| Instant::now());
         let mut early_failed: Vec<u64> = Vec::new();
+        let mut first_early: Option<Instant> = None;
         let stepped = engine.step_early(&mut out_buf, &mut |tokens: &[ffi::Ds41StepToken]| {
+            if step_start.is_some() {
+                first_early.get_or_insert_with(Instant::now);
+            }
             send_early(&active_senders, &mut ledger, tokens, &mut early_failed)
         });
         match stepped {
@@ -2923,7 +3054,7 @@ fn driver_loop(
                     continue;
                 }
                 if let (Some(t), Some(start)) = (&mut trace, step_start) {
-                    t.observe(start, Instant::now(), n);
+                    t.observe(start, Instant::now(), n, first_early);
                 }
                 let any_finished = n > 0 && out_buf[..n].iter().any(|t| t.is_finished != 0);
                 // Refresh cached_metrics only on slot-count transitions, active cancel drains,
@@ -8919,6 +9050,32 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn three_node_flags_reach_the_engine_unchanged() {
+        // world_size 3 lists four RDMA devices: two rails to the next rank, two to the previous one.
+        const VERBS: &str = "rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3";
+        const PEERS: &str = "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610";
+        let parse = |rank: &str| {
+            let args = ["ds41-serve", "--rank", rank, "--world-size", "3", "--peers", PEERS, "--verbs", VERBS];
+            parse_cli_args(&args.map(String::from))
+        };
+        for rank in 0..3u32 {
+            let cfg = parse(&rank.to_string()).expect("parse three-node flags");
+            assert_eq!((cfg.rank, cfg.world_size), (rank, 3));
+            assert_eq!(cfg.is_worker_mode(), rank != 0);
+            assert_eq!(cfg.verbs.as_deref(), Some(VERBS));
+            let load = ffi::EngineLoadConfig {
+                rank: cfg.rank,
+                world_size: cfg.world_size,
+                peers: cfg.peers,
+                verbs: cfg.verbs,
+                ..ffi::EngineLoadConfig::default()
+            };
+            ffi::LoadedEngine::load_with_cfg(default_lib_path(), &load).expect("mock engine at world_size 3");
+        }
+        assert!(parse("3").is_err(), "rank 3 does not exist at world_size 3");
+    }
+
+    #[test]
     fn test_load_with_cfg_passes_cluster_fields() {
         let lib = default_lib_path();
         let cfg = ffi::EngineLoadConfig {
@@ -9522,18 +9679,63 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn json_numbers_keep_their_text_inline_and_on_the_heap() {
+        let at_limit = "-1234567890.1234567e10";
+        assert_eq!(at_limit.len(), NumText::INLINE);
+        let over = format!("{at_limit}1");
+        for text in ["0", "-0", "163839", "18446744073709551615", "1.50", "2E+3", at_limit, over.as_str()] {
+            let JsonVal::Num(n) = parse_json(text).unwrap() else { panic!("{text}") };
+            assert_eq!(&*n, text);
+            assert_eq!(&*n.clone(), text);
+            assert_eq!(format!("{n}|{n:?}"), format!("{text}|{text:?}"));
+            assert_eq!(n.heap_bytes(), if text.len() > NumText::INLINE { text.len() } else { 0 });
+            assert_eq!(JsonVal::Num(n).to_json_string(), text);
+        }
+        let seed = parse_json(r#"{"seed": 18446744073709551615}"#).unwrap();
+        assert!(matches!(seed.get("seed"), Some(JsonVal::Num(n)) if parse_seed(n) == Some(u64::MAX)));
+        assert!(parse_json("[1, 2, 03]").is_err());
+        assert!(parse_json("[1, -]").is_err());
+    }
+
+    #[test]
+    fn token_id_prompts_keep_order_and_reject_unknown_ids() {
+        let tok = default_fallback_tokenizer();
+        let known: Vec<i32> = (0..VOCAB_SIZE).filter(|&id| tok.contains_token_id(id)).collect();
+        assert!(known.len() > 256);
+        let ids: Vec<i32> = (0..70_000).map(|i| known[(i * 7919) % known.len()]).collect();
+        let text: Vec<String> = ids.iter().map(i32::to_string).collect();
+        let root = parse_json(&format!(r#"{{"prompt": [{}]}}"#, text.join(", "))).unwrap();
+        assert_eq!(parse_completion_prompt(&root, tok).unwrap().0, ids);
+
+        let unknown = (0..VOCAB_SIZE).find(|&id| !tok.contains_token_id(id)).expect("fallback vocabulary has holes");
+        for bad in [unknown.to_string(), VOCAB_SIZE.to_string(), "-1".into(), "1.0".into(), "\"5\"".into()] {
+            let root = parse_json(&format!(r#"{{"prompt": [{}, {bad}]}}"#, known[0])).unwrap();
+            assert!(parse_completion_prompt(&root, tok).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn c1_trace_separates_prefill_calls_and_host_gaps() {
         let start = Instant::now();
         let at = |us| start + Duration::from_micros(us);
         let mut t = C1Trace::new(10, start, start);
-        t.observe(at(0), at(50), 0);
-        t.observe(at(55), at(80), 1);
-        t.observe(at(83), at(130), 4);
-        t.observe(at(138), at(175), 2);
+        t.observe(at(0), at(50), 0, None);
+        t.observe(at(55), at(80), 1, None);
+        t.observe(at(83), at(130), 4, None);
+        t.observe(at(138), at(175), 2, None);
         assert_eq!(t.prefill, Duration::from_micros(75));
         assert_eq!(t.gaps, 2);
         assert_eq!(t.gap_total, Duration::from_micros(11));
         assert_eq!(t.gap_max, Duration::from_micros(8));
+
+        // The first token left 10 us into a step that returned nothing: prefill ends there, and the
+        // gap to the next step still starts when that step returned.
+        let mut early = C1Trace::new(1, start, start);
+        early.observe(at(0), at(50), 0, None);
+        early.observe(at(55), at(80), 0, Some(at(65)));
+        early.observe(at(83), at(130), 4, None);
+        assert_eq!(early.prefill, Duration::from_micros(60));
+        assert_eq!((early.gaps, early.gap_total), (1, Duration::from_micros(3)));
     }
 
     #[test]
@@ -10742,9 +10944,23 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     /// driver and the mock library (which checks cached rows against its own encoder output).
     #[test]
     fn test_cross_modal_prefix_and_feature_cache_e2e() {
+        cross_modal_prefix_and_feature_cache(false);
+    }
+
+    /// The same requests with the image encoded in slices between steps.
+    #[test]
+    fn test_cross_modal_prefix_and_feature_cache_e2e_vision_async() {
+        cross_modal_prefix_and_feature_cache(true);
+    }
+
+    fn cross_modal_prefix_and_feature_cache(vision_async: bool) {
         let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
         let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
-        assert!(engine.supports_image_refs());
+        assert!(engine.supports_image_refs() && !engine.supports_vision_async());
+        if vision_async {
+            assert_eq!(engine.mock_vision_async(&ffi::MockVision::default()), ffi::DS41_OK);
+            assert!(engine.supports_vision_async());
+        }
         let cache = vision_cache::global();
         cache.activate(b"test-weights");
         let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
@@ -10752,7 +10968,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let run = |parts: &[(&str, Option<&str>)]| {
             cached_tokens_of(&handle_chat_completions(&driver, tok, &vl_body(parts), &|| false))
         };
-        let (a, b) = (tagged_png_url("xmodal-a"), tagged_png_url("xmodal-b"));
+        let url = |name: &str| tagged_png_url(&format!("xmodal-{vision_async}-{name}"));
+        let (a, b) = (url("a"), url("b"));
         let id = |u: &str| cache.source_id(&vision::parse_data_image_url(u).unwrap());
         let hist = "a long text history that every request below shares";
 
@@ -10783,6 +11000,196 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             _ => panic!("still cached"),
         }
         driver.shutdown();
+    }
+
+    /// A driver on a mock engine that encodes images in slices, one request per `image_request` call.
+    fn vision_async_driver(set: ffi::MockVision) -> (Arc<ffi::LoadedEngine>, EngineDriver) {
+        let cfg = ffi::EngineLoadConfig { max_slots: 8, enable_vision: true, ..Default::default() };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
+        assert_eq!(engine.mock_vision_async(&set), ffi::DS41_OK);
+        vision_cache::global().activate(b"test-weights");
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        assert!(driver.vision_async);
+        (engine, driver)
+    }
+
+    fn short_req(request_id: u64, max_tokens: i32) -> ffi::Ds41ReqParams {
+        ffi::Ds41ReqParams {
+            request_id, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens,
+            reasoning_effort: 0, thinking_mode: 0,
+        }
+    }
+
+    /// Submits a prompt with one image and reads the whole answer: its token count, or why it failed.
+    fn image_request(
+        driver: &EngineDriver,
+        id: u64,
+        tag: &str,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<usize, GenerationError> {
+        let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+        let mut img = vision::resolve_image(raw, vision_cache::global()).unwrap();
+        img.span_start = 2;
+        let mut prompt = vec![0, 10];
+        prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+        prompt.extend([20, 30]);
+        let opts = ffi::Ds41SubmitOpts::default();
+        let (rx, _, _) = driver.submit_vl_with_prefix_opts_wait(
+            &short_req(id, 3), prompt, vec![img], opts, None, timeout, disconnected,
+        )?;
+        read_all(&rx)
+    }
+
+    fn read_all(rx: &Receiver<StepResult>) -> Result<usize, GenerationError> {
+        let mut n = 0;
+        loop {
+            let batch = rx.recv_timeout(Duration::from_secs(60)).expect("stream ended early");
+            let batch = batch.map_err(GenerationError::EngineError)?;
+            n += batch.len();
+            if batch.iter().any(|t| t.is_finished != 0) {
+                return Ok(n);
+            }
+        }
+    }
+
+    fn cached_rows(tag: &str) -> Option<Vec<u16>> {
+        let cache = vision_cache::global();
+        let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+        match cache.lookup(&cache.source_id(&raw)) {
+            vision_cache::Lookup::Hit(_, f) => Some(f.as_slice().to_vec()),
+            _ => None,
+        }
+    }
+
+    fn wait_for(what: &str, ok: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(120);
+
+    #[test]
+    fn vision_async_decode_goes_on_during_an_encode_and_rows_are_exact() {
+        // One unit per step, 5 ms of real time each: the encode takes over 100 steps.
+        let (engine, driver) =
+            vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 5_000, ..Default::default() });
+        std::thread::scope(|s| {
+            let image = s.spawn(|| image_request(&driver, 1, "async-exact", LONG, &|| false));
+            let units = || engine.vision_poll(1, &mut []).map(|st| (st.units_done, st.units_total));
+            wait_for("the job runs", || matches!(units(), Ok((1.., _))));
+            let before = units().unwrap().0;
+            let rx = driver.submit(&short_req(2, 8), vec![0, 10, 11]).unwrap();
+            assert_eq!(read_all(&rx).unwrap(), 8);
+            let (after, total) = units().expect("the encode is still running");
+            assert!(before < after && after < total, "{before} {after} {total}");
+            assert!(cached_rows("async-exact").is_none(), "partial rows must not be visible");
+            assert_eq!(image.join().unwrap().unwrap(), 3);
+        });
+        assert_eq!(engine.vision_poll(1, &mut []).err(), Some(ffi::DS41_ERR_NOT_FOUND), "job given back");
+
+        // The same image inside a submit, as without DS41_VISION_ASYNC.
+        let cfg = ffi::EngineLoadConfig { max_slots: 1, enable_vision: true, ..Default::default() };
+        let sync = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap();
+        let cache = vision_cache::FeatureCache::new(1 << 30, 0, false, Box::new(|| None));
+        cache.activate(b"test-weights");
+        let raw = vision::parse_data_image_url(&tagged_png_url("async-exact")).unwrap();
+        let mut img = vision::resolve_image(raw.clone(), &cache).unwrap();
+        let mut prompt = vec![0];
+        img.span_start = 1;
+        prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+        prompt.push(20);
+        let rc = vision::submit_resolving(&cache, prompt, vec![img], |p, mut imgs| {
+            let (rc, _) = engine_submit(&sync, &short_req(1, 1), &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
+            (rc, (), p, imgs)
+        });
+        assert_eq!(rc, Ok(()));
+        let vision_cache::Lookup::Hit(_, rows) = cache.lookup(&cache.source_id(&raw)) else { panic!("encoded") };
+        assert_eq!(cached_rows("async-exact").as_deref(), Some(rows.as_slice()));
+        driver.shutdown();
+    }
+
+    #[test]
+    fn vision_async_disconnect_and_timeout_end_the_job() {
+        let (engine, driver) =
+            vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 20_000, ..Default::default() });
+        let running = |job: u64| engine.vision_poll(job, &mut []).is_ok();
+        let gone = image_request(&driver, 1, "async-gone", LONG, &|| running(1));
+        assert!(matches!(gone, Err(GenerationError::Disconnected)), "{gone:?}");
+        wait_for("job 1 ends", || !running(1));
+        let late = image_request(&driver, 2, "async-gone", Duration::from_millis(600), &|| false);
+        assert!(matches!(late, Err(GenerationError::TimedOut)), "{late:?}");
+        wait_for("job 2 ends", || !running(2));
+        assert!(cached_rows("async-gone").is_none());
+        let rx = driver.submit(&short_req(3, 2), vec![0, 10, 11]).unwrap();
+        assert_eq!(read_all(&rx).unwrap(), 2);
+        driver.shutdown();
+    }
+
+    #[test]
+    fn vision_async_failed_jobs_fail_one_request_and_are_not_cached() {
+        let (engine, driver) = vision_async_driver(ffi::MockVision { avail_mib: 0, ..Default::default() });
+        let go = |id: u64| image_request(&driver, id, "async-faults", LONG, &|| false);
+        let rc = |r: Result<usize, GenerationError>| match r {
+            Err(GenerationError::EngineError(rc)) => rc,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(rc(go(1)), ffi::DS41_ERR_OOM_FLOOR);
+        engine.mock_vision_async(&ffi::MockVision { fail_unit: 7, ..Default::default() });
+        assert_eq!(rc(go(2)), ffi::DS41_ERR_INTERNAL);
+        assert!(cached_rows("async-faults").is_none());
+        assert!(driver.is_healthy(), "a failed job is not an engine fault");
+        engine.mock_vision_async(&ffi::MockVision::default());
+        assert_eq!(go(3).unwrap(), 3);
+        assert!(cached_rows("async-faults").is_some());
+
+        // A failed GPU wait is one: everybody gets an answer, and nothing new is taken.
+        engine.mock_vision_async(&ffi::MockVision { lost_unit: 7, ..Default::default() });
+        let lost = |tag: &str| rc(image_request(&driver, 4, tag, LONG, &|| false));
+        assert_eq!(lost("async-lost-a"), ffi::DS41_ERR_INTERNAL);
+        wait_for("fault latched", || !driver.is_healthy());
+        assert_eq!(lost("async-lost-b"), ffi::DS41_ERR_INTERNAL);
+        assert!(cached_rows("async-lost-a").is_none());
+        driver.shutdown();
+    }
+
+    #[test]
+    fn vision_async_more_images_than_engine_jobs_wait_in_line() {
+        let (engine, driver) = vision_async_driver(ffi::MockVision { sleep_us: 100, ..Default::default() });
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..7u64)
+                .map(|i| {
+                    let driver = &driver;
+                    // Images 5 and 6 are the same one.
+                    s.spawn(move || image_request(driver, i + 1, &format!("async-line-{}", i.min(5)), LONG, &|| false))
+                })
+                .collect();
+            for t in all {
+                assert_eq!(t.join().unwrap().unwrap(), 3);
+            }
+        });
+        for job in 1..=8 {
+            assert_eq!(engine.vision_poll(job, &mut []).err(), Some(ffi::DS41_ERR_NOT_FOUND));
+        }
+        driver.shutdown();
+    }
+
+    #[test]
+    fn vision_async_shutdown_answers_waiting_images() {
+        let (engine, driver) =
+            vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 20_000, ..Default::default() });
+        std::thread::scope(|s| {
+            let image = s.spawn(|| image_request(&driver, 1, "async-shutdown", LONG, &|| false));
+            wait_for("the job runs", || engine.vision_poll(1, &mut []).is_ok());
+            driver.shutdown();
+            let r = image.join().unwrap();
+            assert!(matches!(r, Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL))), "{r:?}");
+        });
+        assert_eq!(engine.vision_poll(1, &mut []).err(), Some(ffi::DS41_ERR_NOT_FOUND));
+        assert!(cached_rows("async-shutdown").is_none());
     }
 
     /// A known image without cached features is decoded only when the engine asks for it.

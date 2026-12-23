@@ -733,6 +733,21 @@ DS41_PRIM float2 inv_rope_shfl(float2 lane_sc, int pair) {
     return make_float2(__shfl_sync(0xFFFFFFFFu, lane_sc.x, pair), __shfl_sync(0xFFFFFFFFu, lane_sc.y, pair));
 }
 
+// Forward RoPE of four BF16 pairs by the angles of `sc` = (sin, cos), rounded back to BF16: the operations
+// of rt_prefill_rope_tail64_bf16_kernel and of the fused wq_b epilogues.
+DS41_PRIM uint4 rope_u4(uint4 v4, const float2 (&sc)[4]) {
+    uint32_t w[4] = {v4.x, v4.y, v4.z, v4.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[j]));
+        const __nv_bfloat162 o = __floats2bfloat162_rn(
+            __fmaf_rn(sc[j].y, v.x, -__fmul_rn(sc[j].x, v.y)),
+            __fmaf_rn(sc[j].y, v.y,  __fmul_rn(sc[j].x, v.x)));
+        w[j] = *reinterpret_cast<const uint32_t*>(&o);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
+
 // Rotates the BF16-rounded pairs (x0, x1) and (y0, y1) by minus the angle of `sc` = (sin, cos). The FMA order
 // is spelled out, because implicit contraction may differ between kernels. It is that of the forward RoPE.
 DS41_PRIM void inv_rope_pair(float2 sc, float& x0, float& x1, float& y0, float& y1) {
@@ -763,6 +778,23 @@ DS41_PRIM void pdl_launch_dependents() {
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     }
+}
+
+// GPU-scope acquire-release CTA arrival barrier helper.
+// A CTA barrier (__syncthreads) publishes all producers in this CTA to its leader;
+// the atom.acq_rel.gpu chain joins all CTAs' writes at the final arriving leader,
+// which resets *counter = 0 and returns true. Reuse is stream-ordered.
+DS41_PRIM bool last_arrival_gpu(uint32_t* counter, uint32_t expected) {
+    uint32_t prev = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(prev) : "l"(counter) : "memory");
+#else
+    prev = atomicAdd(counter, 1u);
+#endif
+    if (prev + 1u != expected) return false;
+    *counter = 0u;
+    return true;
 }
 
 } // namespace ds41::prim

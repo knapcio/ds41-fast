@@ -1,4 +1,5 @@
 #pragma once
+#include "ds41_cuda_primitives.cuh"
 
 // ============================================================================
 // include/ds41_wormhole_roce.cuh — Pass 15O Blackwell sm_121a CUDA Kernels
@@ -226,9 +227,7 @@ __device__ __forceinline__ void wormhole_shared_w2_signal_wave_cta_done(
     uint32_t expected_ctas_per_wave
 ) {
     __threadfence();
-    const uint32_t prev = atomicAdd(&sync->shared_wave_ctas[wave], 1u);
-    if (prev + 1u == expected_ctas_per_wave) {
-        sync->shared_wave_ctas[wave] = 0u;
+    if (ds41::prim::last_arrival_gpu(&sync->shared_wave_ctas[wave], expected_ctas_per_wave)) {
         const uint32_t next_ep = sync->shared_wave_ready[wave] + 1u;
         ds41::decode_moe_opt::detail::st_release_gpu_u32(&sync->shared_wave_ready[wave], next_ep);
     }
@@ -247,9 +246,7 @@ __device__ __forceinline__ void wormhole_wob_signal_wave_cta_done(
 ) {
     if (!ctrl || !ds || !sync || ds->fault_cached != 0u) return;
     __threadfence_system();
-    const uint32_t prev = atomicAdd(&sync->wob_wave_done[wave], 1u);
-    if (prev + 1u == expected_ctas_per_wave) {
-        sync->wob_wave_done[wave] = 0u;
+    if (ds41::prim::last_arrival_gpu(&sync->wob_wave_done[wave], expected_ctas_per_wave)) {
         __threadfence_system();
         ds41::comm::ds41_st_rel_sys_u64(
             &ctrl->slots[ds->active_slot_idx].gpu_wave_ready_seq[wave].seq,
@@ -890,9 +887,10 @@ __global__ __launch_bounds__(128, (M_SUB == 1 ? 4 : 3)) void rt_moe_decode_w2_wo
     }
 }
 
-// Clean drop-in launch helper mirroring `launch_decode_w2_fused_combine_p13c`.
+// Clean drop-in launch helper mirroring `launch_decode_w2_fused_combine_p13c`. Widths 512 and 576 only:
+// at any other width it launches nothing and returns cudaErrorInvalidValue.
 template <WormholeTxLayout TX_LAYOUT, typename CtrlT = WormholeControl, typename DevStateT = WormholeDevState>
-inline void launch_decode_w2_wormhole_p15o(
+inline cudaError_t launch_decode_w2_wormhole_p15o(
     const uint8_t* d_act_fp8, const uint8_t* d_act_scale,
     const int32_t* d_expert_offs, const int32_t* d_active_exp, const int32_t* d_num_active,
     const uint8_t* const* d_w2_ptrs, const uint8_t* const* d_s2_ptrs, const uint32_t* const* d_s2_offs,
@@ -907,6 +905,7 @@ inline void launch_decode_w2_wormhole_p15o(
     int64_t* wave_clock_out = nullptr,
     int pdl_override = -1
 ) {
+    if (!ds41::moe_w2::wormhole_width(K)) return cudaErrorInvalidValue;
     const int max_active = (M * ds41::kTopK < ds41::kNumRoutedExperts) ? (M * ds41::kTopK) : ds41::kNumRoutedExperts;
     const int ntiles     = (N + 63) / 64;
     const int wave_tasks = max_active * kWormholeW2NTilesPerWave;
@@ -986,6 +985,7 @@ inline void launch_decode_w2_wormhole_p15o(
     };
     if (K == 576) dispatch_k(std::integral_constant<int, 576>{});
     else if (K == 512) dispatch_k(std::integral_constant<int, 512>{});
+    return cudaPeekAtLastError();
 }
 
 // ============================================================================

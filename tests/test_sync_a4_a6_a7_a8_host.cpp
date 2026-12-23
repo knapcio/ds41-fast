@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -181,6 +183,102 @@ void test_a7_async_ckpt_layout_and_fsm() {
     CHECK(fsm.active && fsm.slot_id == 7);
     CHECK(fsm.cancel_if_matching(7));  // matching slot cancels cleanly
     CHECK(!fsm.active && fsm.cancelled_count == 1u);
+
+    // 6. "Cancel whatever is pending" (failed step, slot -1 in the runtime) names the slot of the FSM: it is
+    //    a cancellation, not a completed checkpoint.
+    CHECK(fsm.begin(2, 4096, true));
+    CHECK(!fsm.cancel_if_matching(-1));
+    CHECK(fsm.cancel_if_matching(fsm.slot_id));
+    CHECK(!fsm.active && fsm.cancelled_count == 2u && fsm.completed_count == 1u);
+    CHECK(fsm.begun_count == fsm.completed_count + fsm.cancelled_count);
+
+    // Staging reserved at startup (all taps, all DSpark layers) covers every later checkpoint: a slot
+    // without a DSpark window stages less, never more.
+    CHECK(lay_nodsp.total_bytes <= lay.total_bytes);
+    CHECK(compute_async_ckpt_layout(40, 128, 512, 5120, 3, 0).total_bytes <= lay.total_bytes);
+}
+
+std::string slurp(const char* path) {
+    std::ifstream in(path);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+// Body of the function that starts with `head`, up to the next line that is exactly `end`.
+std::string body_of(const std::string& src, const char* head, const char* end) {
+    const size_t a = src.find(head);
+    CHECK(a != std::string::npos);
+    const size_t b = src.find(end, a);
+    CHECK(b != std::string::npos);
+    return src.substr(a, b - a);
+}
+
+void test_a6_startup_agreement() {
+    using namespace ds41::sync_opt;
+    const uint64_t base = 0x123456789ABCDEF0ULL;
+    CHECK(fold_overlap_autoseed_startup_agreement(base, false) == base);
+    const uint64_t on = fold_overlap_autoseed_startup_agreement(base, true);
+    // The three flags change the digest in three different ways, and all of them off not at all.
+    const uint64_t a7 = fold_async_ckpt_startup_agreement(base, true);
+    const uint64_t a8 = fold_batch_prefix_sample_startup_agreement(base, true);
+    CHECK(on != base && on != a7 && on != a8 && a7 != a8);
+    CHECK(fold_overlap_autoseed_startup_agreement(
+              fold_async_ckpt_startup_agreement(fold_batch_prefix_sample_startup_agreement(base, false), false), false) == base);
+    for (uint32_t world : {3u, 4u}) {
+        ds41::StartupAgreement ranks[4]{};
+        for (uint32_t r = 0u; r < world; ++r) {
+            ranks[r].abi_version = 1u;
+            ranks[r].world_size = world;
+            ranks[r].max_slots = 64u;
+            ranks[r].max_graph_m = 96u;
+            ranks[r].kv_pool_tokens = 131072u;
+            ranks[r].binary_digest_u64 = on;
+        }
+        std::string err;
+        CHECK(ds41::verify_cluster_agreement(ranks, static_cast<int>(world), &err));
+        ranks[world - 1u].binary_digest_u64 = base;
+        CHECK(!ds41::verify_cluster_agreement(ranks, static_cast<int>(world), &err));
+    }
+}
+
+void test_a8_path_choice_and_channel() {
+    using namespace ds41::sync_opt;
+    CHECK(!use_batch_prefix_sample(false, 8, false));
+    CHECK(!use_batch_prefix_sample(true, 0, false));
+    CHECK(!use_batch_prefix_sample(true, 1, false)); // one cached prompt: the path without A8
+    CHECK(use_batch_prefix_sample(true, 2, false));
+    CHECK(!use_batch_prefix_sample(true, 2, true));
+
+    // The largest command fits a control slot of every RDMA transport (sparknet has the smallest, 4,080 bytes).
+    constexpr size_t kHeader = 20u, kSparknetSlot = 4080u;
+    const size_t largest = kHeader + batch_prefix_sample_payload_bytes(static_cast<uint32_t>(kMaxBatchPrefixSampleRows));
+    CHECK(largest == 2068u);
+    CHECK(ds41::ctrl::plan_ctrl_send(true, largest, 0u, false, kSparknetSlot).use_rdma);
+    CHECK(!ds41::ctrl::plan_ctrl_send(true, largest, 0u, true, kSparknetSlot).use_rdma);
+    CHECK(!ds41::ctrl::plan_ctrl_send(false, largest, 0u, false, kSparknetSlot).use_rdma);
+
+    // The command goes to TCP only when the caller pinned the next command there, as for one slot.
+    const std::string mesh = slurp("src/engine/06_cluster_mesh.cuh");
+    for (const char* head : {"    bool broadcast_sample_from_hidden(", "    bool broadcast_sample_from_hidden_batch("}) {
+        const std::string f = body_of(mesh, head, "\n    }\n\n");
+        const size_t pin = f.find("const bool force_tcp = force_tcp_next_ctrl_;");
+        const size_t cond = f.find("if (force_tcp) {");
+        const size_t tcp = f.find("/*force_tcp=*/true");
+        const size_t rdma = f.find("/*force_tcp=*/false");
+        CHECK(pin < cond && cond < tcp && tcp < rdma && rdma != std::string::npos);
+    }
+
+    // Same frozen settings and the same fault rule as one slot: a fault behind the prompt end (written by a
+    // later decode step of the donor) must not fail a valid cached prompt.
+    const std::string rt = slurp("src/runtime/35_slot_state.cuh");
+    for (const char* head : {"bool Ds41Tp4Runtime::sample_from_slot_last_hidden(", "bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch("}) {
+        const std::string f = body_of(rt, head, "\n}\n");
+        CHECK(f.find("TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);") !=
+              std::string::npos);
+        CHECK(f.find("slot_state_faulted_at(") != std::string::npos);
+        CHECK(f.find("slot_state_faulted(") == std::string::npos);
+    }
 }
 
 void test_a8_batch_prefix_sample_bounds_agreement_and_wire() {
@@ -438,7 +536,9 @@ int main() {
     test_env_opt_in_defaults();
     test_decode_blocking_sync_opt_in();
     test_a6_overlap_autoseed_predicate();
+    test_a6_startup_agreement();
     test_a7_async_ckpt_layout_and_fsm();
+    test_a8_path_choice_and_channel();
     test_a8_batch_prefix_sample_bounds_agreement_and_wire();
     test_a4_tcp_read_deadline_on_partial_frame();
     std::printf("[PASS] test_sync_a4_a6_a7_a8_host (%d checks)\n", g_checks);

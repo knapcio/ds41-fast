@@ -45,6 +45,10 @@ __device__ __forceinline__ void dev_dequant_fp4_to_bf16_smem(
 //   - Split register prefetch hides 288B FP4 L2 reads under QK^T + P@V!
 //   - L2::evict_first on Q & O, L2::evict_last on 2.36 MB FP4 KV pool!
 // ============================================================================
+// HEADS_PER_CTA = 8: the tail tile of 24 local heads (tp::head16_window). It loads and stores eight heads only.
+// mma.m16n8k16 has 16 rows either way, so the instructions stay the same: rows 8..15 of Q hold leftover shared
+// memory, which reaches rows 8..15 of the products only, and those are not stored.
+template <int HEADS_PER_CTA = 16>
 __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     const __nv_bfloat16* __restrict__ Q_local,      // [M, H_local, 512]
     const __nv_bfloat16* __restrict__ kv_win_cur,   // [M, 512]
@@ -68,8 +72,9 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     int inline_win_p0 = -1,
     const int32_t* __restrict__ slot_swa_src = nullptr
 ) {
+    static_assert(HEADS_PER_CTA == 16 || HEADS_PER_CTA == 8, "a full tile or the tail tile");
     // Grid: (H_local / 16, M), Block: 128 (4 warps), 2 CTAs/SM!
-    const int h_tile = static_cast<int>(blockIdx.x) * 16;
+    const int h_tile = static_cast<int>(blockIdx.x) * HEADS_PER_CTA;
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M || h_tile >= H_local) return;
 
@@ -96,7 +101,7 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
     const uint4* q_src = reinterpret_cast<const uint4*>(
         Q_local + (static_cast<size_t>(m) * H_local + h_tile) * kHeadDim);
     #pragma unroll
-    for (int u = tid; u < 1024; u += 128) {
+    for (int u = tid; u < HEADS_PER_CTA * 64; u += 128) {
         const int r = u >> 6;
         const int c = u & 63;
         dev_cp_async_16b_pol(&smQ_u4[r * 64 + (c ^ (r & 7))], q_src + u, ef);
@@ -108,7 +113,11 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
 
     // Register-only online softmax state (replicated across all 4 warps for rows g & g+8 -> deferred row_l!)
     float row_m0 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g) * kLog2E;
-    float row_m1 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    // With 8 heads per block, rows 8..15 hold no head: the sinks behind the tile may lie outside the table.
+    float row_m1 = -CUDART_INF_F;
+    if constexpr (HEADS_PER_CTA == 16) {
+        row_m1 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    }
     float row_l0 = (wid == 0) ? 1.0f : 0.0f;
     float row_l1 = (wid == 0) ? 1.0f : 0.0f;
 
@@ -427,7 +436,7 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
             for (int k = 0; k < 4; ++k) {
                 const int c0 = (bh * 4 + k) * 8 + t * 2;
                 *reinterpret_cast<__nv_bfloat162*>(o_r0 + c0) = bf0[k];
-                *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
+                if constexpr (HEADS_PER_CTA == 16) *reinterpret_cast<__nv_bfloat162*>(o_r1 + c0) = bf1[k];
             }
         }
         if (O_fp8_out != nullptr && O_sc_out != nullptr) {
@@ -463,10 +472,10 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
         uint4* dst_fp8_u4 = reinterpret_cast<uint4*>(O_fp8_out + h_base * kHeadDim);
         const uint4* src_fp8_u4 = reinterpret_cast<const uint4*>(smOut_fp8);
         #pragma unroll
-        for (int u = tid; u < 512; u += 128) {
+        for (int u = tid; u < HEADS_PER_CTA * (kHeadDim / 16); u += 128) {
             dev_st_u4_pol(dst_fp8_u4 + u, src_fp8_u4[u], ef);
         }
-        if (tid < 16) {
+        if (tid < HEADS_PER_CTA) {
             dev_st_u4_pol(reinterpret_cast<uint4*>(O_sc_out + h_base * (kHeadDim >> 5)) + tid,
                           reinterpret_cast<const uint4*>(smOut_sc)[tid], ef);
         }

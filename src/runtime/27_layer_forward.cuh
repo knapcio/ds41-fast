@@ -156,15 +156,15 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const int delta_q = M - M_q;
     const int c4_q_off = c4_trim_off + delta_q;
     const int R = weights_->rank();
-    const int M_sp_stride = sp_active ? ((M + 3) / 4) : M;
+    const int M_sp_stride = sp_active ? sp_stride(M) : M;
     const int M_mhc = sp_active
-        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R, sp_ranks())
                       : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
         : M;
     const int M_mhc_q = sp_active
-        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_q_off, c4_trim_off + M, R) : M_mhc)
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_q_off, c4_trim_off + M, R, sp_ranks()) : M_mhc)
         : M_q;
-    const int delta_sp_r = sp_cyclic4 ? ds41::cyclic4_ced::c4_delta_local(c4_trim_off, c4_q_off, R) : 0;
+    const int delta_sp_r = sp_cyclic4 ? ds41::cyclic4_ced::c4_delta_local(c4_trim_off, c4_q_off, R, sp_ranks()) : 0;
     const int mix_q_off  = sp_cyclic4 ? delta_sp_r : delta_q;
     const size_t sp_ro = (sp_active && !sp_cyclic4)
         ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride))
@@ -559,16 +559,16 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         H,
         weights_->world_size(),
         shard_comm_ready,
+        tp3_mhc_balance_,
     });
     auto shard_attn_rx = [&](cudaStream_t s) {
         const auto* dmr_ds = static_cast<const ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
-        const size_t byte_off = mhc_shard_payload_byte_off(M, kQLoraRank / 4 + kHeadDim / 4);
-        rt_mhc_shard_dmr_rx_sinkhorn_kernel<<<1, 128, 0, s>>>(
-            dmr_ds, d_mhc_shard_seq_, byte_off, M, d_mhc_rsqrt_,
+        launch_mhc_shard_rx(
+            weights_->world_size(), dmr_ds, d_mhc_shard_seq_, M, d_mhc_rsqrt_,
             lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
             lw.hc_attn_base.data, lw.hc_attn_base.dtype,
-            d_pre_mix_b_, d_hc_post_, d_hc_comb_);
-        record_mhc_side_err(cudaGetLastError(), "rt_mhc_shard_dmr_rx_sinkhorn_kernel");
+            d_pre_mix_b_, d_hc_post_, d_hc_comb_, s);
+        record_mhc_side_err(cudaGetLastError(), "launch_mhc_shard_rx");
     };
     auto arm_attn_mhc = [&](std::function<void(cudaStream_t)> full_fn,
                             std::function<void(cudaStream_t)> rsqrt_fn) -> bool {
@@ -673,7 +673,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool p21b_mhc_on =
         env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
     const size_t p21b_o_local_bytes =
-        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     auto get_p21b_hilo = [&](const DenseTensorView& hc_fn, const __nv_bfloat16* pre_hilo) -> const uint4* {
         if (!p21b_mhc_on) return nullptr;
         if (!mhc_onthefly_fp32_ && pre_hilo != nullptr) {
@@ -880,7 +880,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const bool want_pdl_attn_to_ffn =
         can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) &&
         (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
-        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        (H == kHiddenSize) && tp_policy_.fused_mhc_epilogue &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
 
@@ -939,22 +939,23 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
     // Pass 16H: Wire Pass 16C direct_moe_ag (zero standalone pack kernel!) & h4_b-skip (zero 40 KiB/row h4_b!)
     // into SP single-layer / Cyclic-4 CED L20..L34 path (100% 0-ULP bit-exact!).
-    const int M_sp_q_stride = sp_active ? ((M_q + 3) / 4) : M_q;
+    const int M_sp_q_stride = sp_active ? sp_stride(M_q) : M_q;
     const size_t moe_ag_q_bytes = static_cast<size_t>(M_sp_q_stride) * kSpMoeAgRowBytes;
     const size_t q_local_cap_m =
-        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     const bool ffn_hilo_avail = mhc_onthefly_fp32_ || (d_hc_ffn_hilo_[layer_id] != nullptr);
     // Keep MHC64 / skip_h4b eligibility rank-uniform across all SP ranks so no tail rank
     // with M_mhc_q == M_sp_q_stride - 1 diverges on sp_bf16_dst (and W2 staged overlap).
     const int M_mhc_q_uniform = sp_active
-        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q) : M_sp_q_stride)
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_stride(M_q, sp_ranks()) : M_sp_q_stride)
         : M_mhc_q;
     const bool use_mhc_p13e_s2 =
         sp_active && can_fuse_attn_to_ffn && ffn_hilo_avail &&
         env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q_uniform >= 1024);
     const bool use_direct_moe_ag =
         use_mhc_p13e_s2 && env_prefill_mhc_direct_moe_ag() &&
-        (H == kHiddenSize) && (kTopK == 6) && (4u * moe_ag_q_bytes <= q_local_cap_m);
+        (H == kHiddenSize) && (kTopK == 6) &&
+        (static_cast<size_t>(sp_ranks()) * moe_ag_q_bytes <= q_local_cap_m);
     // Pass 22A / 24B: Pick rank-disjoint peer quarter (Block-SP) or 3-bank Bank 2 (Cyclic-4)
     // so FFN hc_post/hc_comb NEVER alias Attention's Bank 0 or Bank 1!
     const size_t attn_sk_q_off = attn_sinkhorn_full_m ? static_cast<size_t>(mix_q_off) : 0u;
@@ -969,7 +970,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const size_t alt_hc_ro_max = (sp_cyclic4 && c4_hc_3bank_ok)
         ? (2u * c4_hc_bank_stride)
         : (sp_cyclic4
-               ? static_cast<size_t>(ds41::cyclic4_ced::c4_stride(M))
+               ? static_cast<size_t>(ds41::cyclic4_ced::c4_stride(M, sp_ranks()))
                : static_cast<size_t>(M_sp_stride));
     const bool next_hilo_ok_for_skip =
         (next_lw_for_fusion == nullptr) || mhc_onthefly_fp32_ ||
@@ -1192,7 +1193,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_h4, d_hc_post_, d_hc_comb_,
                         d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
                         d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, attn_dmr_use_rsag, stream_)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, attn_dmr_use_rsag,
+                        comm::RingArSite::Attention, stream_)) {
                     if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave fused mHC epilogue (attn->ffn) failed";
                     return false;
                 }
@@ -1203,12 +1205,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_sub_out_, d_h4, d_hc_post_, d_hc_comb_,
                         d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
                         d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, stream_, seq, &pdl_fused_done)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps,
+                        comm::RingArSite::Attention, stream_, seq, &pdl_fused_done)) {
                     if (err_out) *err_out = "TP4 Pass 15C fused Ring-mHC epilogue (attn->ffn) failed";
                     return false;
                 }
                 if (!pdl_fused_done) {
-                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true)) {
+                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out,
+                                           /*bf16_ag_exact=*/true, comm::RingArSite::Attention)) {
                         return false;
                     }
                 }
@@ -1294,7 +1298,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
     const bool want_pdl_ffn_to_next =
         can_fuse_smallm_ffn_to_next && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
-        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        (H == kHiddenSize) && tp_policy_.fused_mhc_epilogue &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
 
@@ -1567,7 +1571,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_h4_b_, d_hc_post_, d_hc_comb_,
                         d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
                         d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, moe_dmr_use_rsag, stream_)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, moe_dmr_use_rsag,
+                        comm::RingArSite::Moe, stream_)) {
                     if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave fused mHC epilogue (ffn->next) failed";
                     return false;
                 }
@@ -1588,12 +1593,13 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                         d_sub_out_, d_h4_b_, d_hc_post_, d_hc_comb_,
                         d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
                         d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
-                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, stream_, seq, &pdl_fused_done)) {
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps,
+                        comm::RingArSite::Moe, stream_, seq, &pdl_fused_done)) {
                     if (err_out) *err_out = "TP4 Pass 15C fused Ring-mHC epilogue (ffn->next) failed";
                     return false;
                 }
                 if (!pdl_fused_done) {
-                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true)) {
+                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Moe)) {
                         return false;
                     }
                 }

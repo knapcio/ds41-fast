@@ -61,7 +61,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
     const bool rank_aligned = sp_active && env_engram_sp_grid();
 
     for (int m0 = 0, mc = 0; m0 < M; m0 += mc) {
-        mc = engram_block_rows(m0, M, block_cap, rank_aligned);
+        mc = engram_block_rows(m0, M, block_cap, rank_aligned, sp_ranks());
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
         // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
         const EngramFetchStatus est = engram_.fetch_rows(
@@ -240,21 +240,32 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             if (c_need > mx) mx = c_need;
             kv_pool_.csa2_certs().note_write(h_slot_ids[m], src_idx, h_positions[m] / ratio);
         }
+        struct KvCapUndo { int slot; int old_pages; int old_comp_len; int new_comp_len; };
+        std::vector<KvCapUndo> kv_undos;
+        kv_undos.reserve(max_c_per_slot.size());
         for (const auto& [slot, c_need] : max_c_per_slot) {
             if (c_need > 0) {
+                const int old_pages = kv_pool_.slot_page_count(slot, src_idx);
+                const int old_comp  = kv_pool_.slot_comp_len(slot, src_idx);
                 if (!kv_pool_.ensure_compressed_capacity(slot, src_idx, c_need, s)) {
+                    for (auto it = kv_undos.rbegin(); it != kv_undos.rend(); ++it) {
+                        kv_pool_.rollback_compressed_capacity(it->slot, src_idx, it->old_pages, it->old_comp_len, s);
+                    }
                     if (err_out) *err_out = "Ds41KvPool compressed page pool exhausted";
                     return false;
                 }
-                if (c_need > kv_pool_.slot_comp_len(slot, src_idx)) {
-                    kv_pool_.set_slot_comp_len(slot, src_idx, c_need);
-                }
+                kv_undos.push_back(KvCapUndo{slot, old_pages, old_comp, c_need});
+            }
+        }
+        for (const auto& u : kv_undos) {
+            if (u.new_comp_len > kv_pool_.slot_comp_len(u.slot, src_idx)) {
+                kv_pool_.set_slot_comp_len(u.slot, src_idx, u.new_comp_len);
             }
         }
     }
 
-    const bool shard_kv = sp_active && static_cast<bool>(comm_.allgather_bytes) && (weights_->world_size() == 4);
-    const int M_sp_stride = shard_kv ? ((M + 3) / 4) : M;
+    const bool shard_kv = sp_active && static_cast<bool>(comm_.allgather_bytes) && sp_world_ok();
+    const int M_sp_stride = shard_kv ? sp_stride(M) : M;
     const int R = weights_->rank();
     const int M_sp = shard_kv ? std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)) : M;
     const size_t sp_ro = shard_kv ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride)) : 0u;

@@ -85,9 +85,13 @@ fn effective_workers(byte_len: usize, max_threads: usize) -> usize {
         .min(max_threads)
 }
 
+const MAX_DENSE_ID: usize = 1 << 20;
+
 pub struct BpeTokenizer1214 {
     vocab: HashMap<String, i32>,
     id_to_tok: HashMap<i32, String>,
+    /// `id_to_tok` has this ID, for IDs below `MAX_DENSE_ID`: one byte read per prompt token.
+    id_known: Vec<bool>,
     special_vocab: HashMap<String, i32>,
     // Dense integer symbol table for zero-allocation O(L log L) BPE encoding:
     // byte_sym[b] = symbol id of byte_to_char[b], merges_sym[(a, b)] = (rank, merged_sym)
@@ -468,6 +472,11 @@ impl BpeTokenizer1214 {
         let mut id_to_tok = HashMap::with_capacity(vocab.len() + special_vocab.len());
         for (k, &v) in &vocab { id_to_tok.insert(v, k.clone()); }
         for (k, &v) in &special_vocab { id_to_tok.insert(v, k.clone()); }
+        let mut id_known = Vec::new();
+        for i in id_to_tok.keys().filter_map(|&v| usize::try_from(v).ok()).filter(|&i| i < MAX_DENSE_ID) {
+            if i >= id_known.len() { id_known.resize(i + 1, false); }
+            id_known[i] = true;
+        }
 
         // Build dense integer symbol IDs for zero-allocation O(L log L) BPE merges
         let mut str_to_sym: HashMap<String, u32> = HashMap::with_capacity(vocab.len() + 256);
@@ -514,6 +523,7 @@ impl BpeTokenizer1214 {
         Self {
             vocab,
             id_to_tok,
+            id_known,
             special_vocab,
             byte_sym,
             merges_sym,
@@ -1250,7 +1260,10 @@ impl BpeTokenizer1214 {
     }
 
     pub fn contains_token_id(&self, id: i32) -> bool {
-        self.id_to_tok.contains_key(&id)
+        match usize::try_from(id).ok().and_then(|i| self.id_known.get(i)) {
+            Some(&known) => known,
+            None => self.id_to_tok.contains_key(&id),
+        }
     }
 
     #[allow(dead_code)]
@@ -1547,6 +1560,20 @@ mod tests {
         special.insert("<｜/ref｜>".to_string(), 129276);
 
         BpeTokenizer1214::from_parts(vocab, special, merges)
+    }
+
+    #[test]
+    fn dense_id_table_agrees_with_the_id_map() {
+        let vocab: HashMap<String, i32> = [("a", 0), ("b", 5), ("c", -3), ("d", MAX_DENSE_ID as i32), ("e", i32::MAX)]
+            .into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let special: HashMap<String, i32> = [("<s>".to_string(), MAX_DENSE_ID as i32 - 1)].into();
+        let tok = BpeTokenizer1214::from_parts(vocab, special, Vec::new());
+        let max = MAX_DENSE_ID as i32;
+        for id in [i32::MIN, -4, -3, -1, 0, 1, 4, 5, 6, max - 2, max - 1, max, max + 1, i32::MAX - 1, i32::MAX] {
+            assert_eq!(tok.contains_token_id(id), tok.id_to_tok.contains_key(&id), "{id}");
+        }
+        let empty = BpeTokenizer1214::from_parts(HashMap::new(), HashMap::new(), Vec::new());
+        assert!(!empty.contains_token_id(0));
     }
 
     #[test]

@@ -301,10 +301,22 @@ bool Ds41Tp4Runtime::should_shard_dspark_main_proj(int count) const noexcept {
     return d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr &&
            count >= 1 && count <= sharded_max_m_ &&
            count <= ds41::sharded::kShardMainProjMaxM &&
-           weights_->world_size() == kWorldSize &&
+           tp_policy_.sharded_main_proj &&
            static_cast<bool>(comm_.allgather_bf16) &&
            (kHiddenSize % 128) == 0 &&
            dspark_shard_main_proj_;
+}
+
+l2pf_windows::Span Ds41Tp4Runtime::dspark_draft_head_span() const noexcept {
+    if (dspark_head_g16_) {
+        const auto& g16 = weights_->lmhead_g16();
+        return {g16.coarse, static_cast<size_t>(std::max(0, g16.vocab_local) / ds41::lmhead_g16::kTileRows) *
+                                ds41::lmhead_g16::kTileBytes};
+    }
+    if (h_dspark_meta_slab_ == nullptr) return {};
+    const auto& s = *static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+    if (s.packed7.draft5) return {s.packed7.draft5, s.draft5_bytes};
+    return {s.packed7.tiles, s.packed7_bytes};
 }
 
 bool Ds41Tp4Runtime::should_shard_dspark_qkv(int count) const noexcept {
@@ -316,7 +328,7 @@ bool Ds41Tp4Runtime::should_shard_dspark_qkv(int count) const noexcept {
     const int W = weights_->world_size();
     const bool freeze = a1_prologue_commit_fix_ || (W > 1);
     if (freeze) {
-        return W == kWorldSize &&
+        return tp_policy_.sharded_qkv &&
                static_cast<bool>(comm_.allgather_bf16) &&
                dspark_shard_qkv_ &&
                count <= dspark_shard_qkv_max_m_ &&
@@ -616,8 +628,10 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
     const bool use_fp4_main = dspark_seed_fp4_main();
     const bool use_shard_main = !force_local_main_proj && should_shard_dspark_main_proj(count);
     if (use_shard_main) {
-        const int n_local = H / 4; // 1280 (1280 % 32 == 0!)
-        const int row_off = weights_->rank() * n_local;
+        const int W = weights_->world_size();
+        const auto rows = ds41::sharded::row_shard(H, weights_->rank(), W); // 1280 on each of four ranks
+        const int n_local = rows.rows;
+        const int row_off = rows.first;
         if (use_fp4_main) {
             launch_act_quant_mxfp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, count, tap_dim, stream_);
             ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
@@ -628,8 +642,8 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
                               dsp.main_proj, d_sharded_ag_tx_, true,
                               count, n_local, tap_dim, row_off, 0, stream_);
         }
-        const size_t elems_per_rank = static_cast<size_t>(count) * static_cast<size_t>(n_local);
-        if (count == 1) {
+        const size_t elems_per_rank = static_cast<size_t>(count) * static_cast<size_t>(rows.slot);
+        if (count == 1 && W == kWorldSize) {
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_dspark_seed_x_, elems_per_rank, stream_, err_out)) {
                 return false;
             }
@@ -637,8 +651,9 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
             if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
                 return false;
             }
-            ds41::sharded::launch_unpack_rowshard_bf16(
-                d_sharded_ag_buf_, d_dspark_seed_x_, count, n_local, stream_);
+            if (!check_cuda(ds41::sharded::launch_unpack_shards_bf16(
+                    d_sharded_ag_buf_, d_dspark_seed_x_, count, H, W, stream_),
+                    "DSpark main_proj unpack", err_out)) return false;
         }
     } else {
         if (use_fp4_main) {
@@ -809,8 +824,10 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
     const bool use_fp4_main = dspark_seed_fp4_main();
     const bool use_shard_main = should_shard_dspark_main_proj(C_pad);
     if (use_shard_main) {
-        const int n_local = H / 4; // 1280
-        const int row_off = weights_->rank() * n_local;
+        const int W = weights_->world_size();
+        const auto rows = ds41::sharded::row_shard(H, weights_->rank(), W); // 1280 on each of four ranks
+        const int n_local = rows.rows;
+        const int row_off = rows.first;
         if (use_fp4_main) {
             ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
                 d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_, dspark_main_proj_fp4_,
@@ -820,14 +837,15 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
                               dsp.main_proj, d_sharded_ag_tx_, true,
                               C_pad, n_local, tap_dim, row_off, 0, stream_);
         }
-        const size_t elems_per_rank = static_cast<size_t>(C_pad) * static_cast<size_t>(n_local);
+        const size_t elems_per_rank = static_cast<size_t>(C_pad) * static_cast<size_t>(rows.slot);
         prep_mark(p38a::AgStart);
         if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
             return false;
         }
         prep_mark(p38a::AgEnd);
-        ds41::sharded::launch_unpack_rowshard_bf16(
-            d_sharded_ag_buf_, d_dspark_seed_x_, C_pad, n_local, stream_);
+        if (!check_cuda(ds41::sharded::launch_unpack_shards_bf16(
+                d_sharded_ag_buf_, d_dspark_seed_x_, C_pad, H, W, stream_),
+                "DSpark main_proj unpack (graph)", err_out)) return false;
     } else {
         if (use_fp4_main) {
             ds41::dspark_diet_p20a::cuda::launch_linear_mxfp4_bf16_p20a(
@@ -1062,9 +1080,10 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     const DsparkLayerWeights& lw = weights_->dspark().layers[mtp_idx];
     const int W = weights_->world_size();
     const int R = weights_->rank();
-    const int H_local = kNumHeads / W;
-    const int o_groups_local = kOGroups / W;
-    const int o_mid_local_dim = o_groups_local * kOLoraRank;
+    const auto tp_shard = ds41::tp::attn_shard(R, W);
+    const int H_local = tp_shard.heads;
+    const int o_groups_local = tp_shard.groups;
+    const int o_mid_local_dim = tp_shard.o_mid;
     const int M_d = B * blk;
     // Official DSparkAttention uses standard RoPE (theta=10000, NO YaRN) = d_rope_freqs_[0..31]!
     const float* freqs32 = d_rope_freqs_;
@@ -1074,28 +1093,30 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M_d, kHiddenSize, stream_);
     const bool use_shard_dspark_qkv = should_shard_dspark_qkv(M_d);
     if (use_shard_dspark_qkv) {
-        const int qr_local = kQLoraRank / 4; // 320
-        const int kv_local = kHeadDim / 4;   // 128
+        const auto qkv = ds41::sharded::qkv_shard(R, W); // 320 + 128 rows on each of four ranks
+        const int qr_local = qkv.q.rows;
+        const int kv_local = qkv.kv.rows;
         const bool fused_ok = dspark_cfg_.tc_decode_gemv &&
             ds41::sharded::launch_fused_qkv_shard_mxfp8(
                 d_act_fp8_, d_act_scale_,
                 lw.wq_a.weight, lw.wq_a.scale, lw.wkv.weight, lw.wkv.scale,
                 d_sharded_ag_tx_, M_d, qr_local, kv_local, kHiddenSize,
-                R * qr_local, R * kv_local, stream_);
+                qkv.q.first, qkv.kv.first, stream_);
         if (!fused_ok) {
             __nv_bfloat16* d_qr_tx = d_sharded_ag_tx_;
             __nv_bfloat16* d_kv_tx = d_sharded_ag_tx_ + static_cast<size_t>(M_d) * static_cast<size_t>(qr_local);
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_a, d_qr_tx, true,
-                                       M_d, qr_local, kHiddenSize, R * qr_local, 0, stream_);
+                                       M_d, qr_local, kHiddenSize, qkv.q.first, 0, stream_);
             launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wkv, d_kv_tx, true,
-                                       M_d, kv_local, kHiddenSize, R * kv_local, 0, stream_);
+                                       M_d, kv_local, kHiddenSize, qkv.kv.first, 0, stream_);
         }
-        const size_t elems_per_rank = static_cast<size_t>(M_d) * static_cast<size_t>(qr_local + kv_local);
+        const size_t elems_per_rank = static_cast<size_t>(M_d) * static_cast<size_t>(qkv.slot());
         if (!run_allgather_bf16(d_sharded_ag_tx_, d_sharded_ag_buf_, elems_per_rank, stream_, err_out)) {
             return false;
         }
-        ds41::sharded::launch_unpack_qkv_ag_bf16(
-            d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M_d, qr_local, kv_local, stream_);
+        if (!check_cuda(ds41::sharded::launch_unpack_qkv_shards_bf16(
+                d_sharded_ag_buf_, d_qr_, d_kv_win_cur_, M_d, kQLoraRank, kHeadDim, W, stream_),
+                "DSpark QKV unpack", err_out)) return false;
     } else {
         launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_a, d_qr_, true,
                                    M_d, kQLoraRank, kHiddenSize, 0, 0, stream_);
@@ -1106,7 +1127,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     // 2. Fused q_norm + MXFP8 quant -> wq_b -> RoPE(draft_pos)
     rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M_d, 256, 0, stream_>>>(
         d_qr_, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_d, kQLoraRank, kRmsNormEps);
-    const int wqb_row_off = lw.attn_sharded_in_pack ? 0 : (R * H_local * kHeadDim);
+    const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
     launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wq_b, d_q_local_, true,
                                M_d, H_local * kHeadDim, kQLoraRank, wqb_row_off, 0, stream_);
     rt_rope_tail64_bf16_kernel<<<dim3(H_local, M_d), 32, 0, stream_>>>(
@@ -1118,7 +1139,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
         d_positions_, freqs32, nullptr, nullptr, M_d, kRmsNormEps);
 
     // 4. Bidirectional Attention over `[window_kv_cache(<=128), draft_kv(blk)]` + `attn_sink`
-    const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
+    const int head_base = tp_shard.head_off(lw.attn_sharded_in_pack);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
     const int h_warps = (M_d <= 8) ? 1 : ((M_d <= 16) ? 2 : 4);
     rt_dspark_bidir_attn_kernel<<<dim3((H_local + h_warps - 1) / h_warps, M_d), dim3(32, h_warps), 0, stream_>>>(
@@ -1137,7 +1158,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
         const int o_flat_k = o_groups_local * 4096;
         launch_act_quant_mxfp8(d_o_local_, d_act_fp8_, d_act_scale_, M_d, o_flat_k, stream_);
 
-        const int group_base = lw.attn_sharded_in_pack ? 0 : (R * o_groups_local);
+        const int group_base = tp_shard.group_off(lw.attn_sharded_in_pack);
         launch_linear_fp8_prequant(
             d_act_fp8_, d_act_scale_, lw.wo_a, d_o_mid_local_, true,
             M_d, kOLoraRank, 4096,
@@ -1147,7 +1168,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
             /*c_row_stride=*/o_mid_local_dim, /*c_group_off=*/kOLoraRank,
             /*w_group_row_stride=*/kOLoraRank);
 
-        const int wob_col_off = (lw.wo_b.cols == o_mid_local_dim) ? 0 : (R * o_mid_local_dim);
+        const int wob_col_off = tp_shard.wo_b_col_off(lw.wo_b.cols);
         launch_linear_fp8(d_o_mid_local_, d_act_fp8_, d_act_scale_, lw.wo_b, d_attn_out, false,
                           M_d, kHiddenSize, o_mid_local_dim, 0, wob_col_off, stream_);
     }
@@ -1155,7 +1176,7 @@ bool Ds41Tp4Runtime::run_dspark_attention_sublayer(
     if (!check_cuda(cudaGetLastError(), "run_dspark_attention_sublayer", err_out)) return false;
     stamp_dspark_body(mtp_idx, DsparkStepProfile::AttnAr);
     // Consumer (`rt_mhc_post_update_kernel`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
-    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_d) * kHiddenSize, err_out, /*bf16_ag_exact=*/true);
+    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_d) * kHiddenSize, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other);
 }
 
 bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
@@ -1305,7 +1326,7 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
     if (!check_cuda(cudaGetLastError(), "run_dspark_moe_sublayer", err_out)) return false;
     stamp_dspark_body(mtp_idx, DsparkStepProfile::MoeAr);
     // Consumer (`rt_mhc_post_update_kernel`) immediately rounds `d_moe_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
-    return run_allreduce_f32(d_moe_out, static_cast<size_t>(M_d) * H, err_out, /*bf16_ag_exact=*/true);
+    return run_allreduce_f32(d_moe_out, static_cast<size_t>(M_d) * H, err_out, /*bf16_ag_exact=*/true, comm::RingArSite::Other);
 }
 
 bool Ds41Tp4Runtime::ensure_cert_int8_head(std::string* err_out) {
@@ -1414,7 +1435,7 @@ ds41::lmhead_g16::HeadPath Ds41Tp4Runtime::lm_head_path(int rows, bool needs_all
 
 void Ds41Tp4Runtime::prepare_lm_head(int rows, bool needs_all_logits) {
     if (lmhead_int8_refused_ || !ds41::lmhead_g16::wants_int8_fallback(rows, needs_all_logits, lm_head_caps())) return;
-    constexpr uint64_t need_mib = (ds41::lmhead_g16::kInt8TableBytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t need_mib = (ds41::lmhead_g16::int8_table_bytes(weights_->head_weight().rows) + (1ULL << 20) - 1ULL) >> 20;
     const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
     std::string err;
     bool ok = ds41::z2b::ram_budget_allows(avail_mib, need_mib, min_free_ram_mib_, 256ULL);

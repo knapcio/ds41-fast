@@ -41,8 +41,8 @@ inline constexpr uint32_t kVisionAlignerInDim    = kVisionHidden * kVisionDownsa
 inline constexpr uint32_t kVisionMaxTokens       = 1024u;
 inline constexpr uint32_t kVisionMaxVitDim       = kVisionMaxTokens * kVisionDownsampleRatio; // 3072 (covers 1x16384..16384x1)
 inline constexpr uint32_t kVisionMaxPatches      = 16384u; // actual max over all span<=1024 grids is 9189 (3x3063)
-inline constexpr uint32_t kVisionMaxImagesPerReq = 16u;
-inline constexpr uint32_t kVisionMaxTokensPerReq = 4096u;  // watchdog-safe cap across all images in one request
+inline constexpr uint32_t kVisionMaxImagesPerReq = 32u;
+inline constexpr uint32_t kVisionMaxTokensPerReq = 16384u; // matches kVisionRoceMaxRows (160 MiB BF16 <= 256 MiB slab cap)
 inline constexpr uint64_t kVisionMaxOutstandingSlabBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB aggregate VL slab cap
 inline constexpr uint32_t kVisionMinPixels       = 295936u; // 544 * 544
 inline constexpr uint32_t kVisionTextHidden      = static_cast<uint32_t>(ds41::kHiddenSize); // 5120
@@ -207,7 +207,7 @@ inline bool validate_vl_image_spans(
         }
         total_span_tokens += static_cast<uint64_t>(exp_len);
         if (total_span_tokens > kVisionMaxTokensPerReq) {
-            if (err_out) *err_out = "total image span tokens exceeds per-request limit (4096)";
+            if (err_out) *err_out = "total image span tokens exceeds per-request limit (16384)";
             return false;
         }
         const uint64_t st = static_cast<uint64_t>(s.span_start);
@@ -386,7 +386,7 @@ inline void build_engram_toks4_with_image_boundary(
 // Maps router row `m in [0, M_router)` back to its exact index in the full-chunk
 // `row_image_mask[0..M_orig)` across ALL prefill modes:
 //   - Cyclic-4 SP (`sp_active && sp_cyclic4`):
-//       orig_row = 4 * (c4_l_start(c4_trim_off, rank) + m) + rank
+//       orig_row = 4 * (c4_l_start(c4_trim_off, rank) + m) + rank   (3 * ... with three ranks)
 //   - Contiguous / Block-SP / CED-trimmed / Terminal-MoE:
 //       orig_row = c4_trim_off + activation_row + sp_ro + m
 struct VisionRouterMaskMap {
@@ -396,7 +396,8 @@ struct VisionRouterMaskMap {
     constexpr int orig_row(int m) const noexcept { return base + m * stride; }
 };
 
-inline constexpr int vision_c4_l_start(int trim_off, int rank) noexcept {
+inline constexpr int vision_c4_l_start(int trim_off, int rank, int world = 4) noexcept {
+    if (world == 3) return (trim_off <= rank) ? 0 : (trim_off - rank + 2) / 3;
     return (trim_off <= rank) ? 0 : ((trim_off - rank + 3) >> 2);
 }
 
@@ -406,10 +407,12 @@ inline constexpr VisionRouterMaskMap compute_vision_router_mask_map(
     int c4_trim_off,
     int activation_row,
     int sp_ro,
-    int rank
+    int rank,
+    int world = 4 // 3 or 4: ranks of the cyclic rows
 ) noexcept {
     if (sp_active && sp_cyclic4) {
-        return {4 * vision_c4_l_start(c4_trim_off, rank) + rank, 4};
+        const int ranks = (world == 3) ? 3 : 4;
+        return {ranks * vision_c4_l_start(c4_trim_off, rank, world) + rank, ranks};
     }
     return {c4_trim_off + activation_row + sp_ro, 1};
 }

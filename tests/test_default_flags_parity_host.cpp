@@ -103,6 +103,9 @@ int main() {
         "DS41_B18_LEAD_CUTOFF",
         "DS41_B18_STRAGGLER_FLOOR",
         "DS41_MOE_TETRIS_BASE_MS",
+        "DS41_ENGRAM_DRAFT_PF_INFLIGHT",
+        "DS41_ENGRAM_DRAFT_PF_DEPTH",
+        "DS41_DECODE_EVICT_FIRST",
         "DS41_ENGRAM_PRIO_L1",
         "DS41_SPEC_VERIFY_MODE",
         "DS41_PB_CERT_BV",
@@ -114,10 +117,19 @@ int main() {
         "DS41_C1_W2",
         "DS41_ROUTER_SHARED_LDG256",
         "DS41_ROUTER_SORT4",
+        "DS41_TP3_ROUTER_ONE_WAVE",
+        "DS41_BUDGET_FINISH_WEIGHT",
+        "DS41_C1_K8_UNLOCK_TP3",
+        "DS41_TP3_ROUTER_RANK2",
+        "DS41_TP3_CYCLIC3_CED",
+        "DS41_TP3_QTAIL_HEADS",
+        "DS41_PREFILL_CSA2_PRUNE",
+        "DS41_PF_CSA2_PRUNE",
         "DS41_DECODE_M32_FAST",
         "DS41_FORCE_PREFILL_FAST",
         "DS41_PREFILL_W1W3_PIPE",
         "DS41_PREFILL_W1W3_PIPE_SINGLE",
+        "DS41_PREFILL_FA_FAST_START",
         "DS41_PREFILL_INDEXER_Q8",
         "DS41_H16_HOIST_SHARED_W2_A",
         "DS41_MHC_BEHIND_AR",
@@ -127,6 +139,10 @@ int main() {
         "DS41_MHC_SHARDED",
         "DS41_L2PF_WINDOWS",
         "DS41_L2PF_W1_WQB_TAIL",
+        "DS41_L2PF_W1_TAIL_MIN_M",
+        "DS41_TP3_WQB_FULL_L2PF",
+        "DS41_DSPARK_WAIT_L2PF",
+        "DS41_ENGRAM_QUEUE_LOOKAHEAD",
         "DS41_ATTN_WINDOW_L2PF",
         "DS41_ATTN_L2PF_MB",
         "DS41_ATTN_L2PF_CTAS",
@@ -304,6 +320,7 @@ int main() {
     unsetenv("DS41_DECODE_M192_FAST");
     assert(ds41::force_prefill_fast::mask() == 15u); // without the opt-in bit 16: BINV=1 would then shard from 256 rows
     assert(ds41::l2pf_windows::w1_tail_enabled() == true);
+    assert(ds41::l2pf_windows::w1_tail_min_m() == 4);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single() == true); // since v0.15.0
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
@@ -314,6 +331,14 @@ int main() {
         assert(cost.forward_ms(1, 8) == 28.6f && cost.forward_ms(64, 8) == 132.3f);
         assert(cost.tail_ms_per_row == 0.8f);
     }
+    // Two planner changes and prefill CSA2 prune default on three nodes. Four nodes keep their plans and startup digest.
+    assert(ds41::profiled_budget::Config::from_env(0u, {}, 4).finish_weight == 0.0f);
+    assert(ds41::profiled_budget::Config::from_env(0u, {}, 3).finish_weight == 1.5f);
+    assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(4) == -1);
+    assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(3) == 0);
+    assert(!ds41::c1::TreeCostV2Config::from_env({}, 4).k8_unlocked);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    assert(ds41::c1::TreeCostV2Config::from_env({}, 3).k8_unlocked);
     // v0.13.0: joint C=1 depth and sibling plan, and draft depth from recent acceptance at C=2..16 with
     // protected slots in blocks above five, and the 4-bit LM head. The striped C=1 AllReduce stays opt-in.
     assert(ds41::c1::OptTreeConfig::from_env().enabled == true);
@@ -332,11 +357,12 @@ int main() {
                                              {"1025", 1025, 1025}, {"300", 300, 640}, {"0", 256, 640}, {"8192", 8192, 8192}}) {
         if (text) setenv("DS41_SP_MIN_M", text, 1);
         else      unsetenv("DS41_SP_MIN_M");
-        assert(ds41::prefix_resume::sp_min_rows_from_env(false) == binv0);
-        assert(ds41::prefix_resume::sp_min_rows_from_env(true) == binv1);
+        assert(ds41::prefix_resume::sp_min_rows_from_env(false, 4) == binv0);
+        assert(ds41::prefix_resume::sp_min_rows_from_env(true, 4) == binv1);
     }
     unsetenv("DS41_SP_MIN_M");
-    assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true));
+    assert(ds41::prefix_resume::DispatchThresholds{}.sp_min_m == ds41::prefix_resume::sp_min_rows_from_env(true, 4));
+    assert(ds41::prefix_resume::sp_min_rows_from_env(true, 3) == 256 && ds41::prefix_resume::sp_min_rows_from_env(false, 3) == 640);
 
     // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
     for (const auto& [text, want] : {std::pair<const char*, int>{"", 1025}, {"1025", 1025}, {"1", 1025}, {"1024", 1025},

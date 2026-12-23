@@ -45,6 +45,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef DS41_TEST_INTER
+#define DS41_TEST_INTER 576
+#endif
+
 #define CUDA_CHECK(call) do { \
     cudaError_t _e = (call); \
     if (_e != cudaSuccess) { \
@@ -56,12 +60,12 @@
 namespace {
 
 constexpr int kH      = 5120;
-constexpr int kI      = 576;
+constexpr int kI      = DS41_TEST_INTER; // expert width per rank: 576 on four ranks, 768 on three
 constexpr int kMaxE   = 128;
 constexpr int kMaxM   = 16;
 constexpr int kTopK   = 3;
 constexpr int kKBlkH  = kH / 32;  // 160
-constexpr int kKBlkI  = kI / 32;  // 18
+constexpr int kKBlkI  = kI / 32;
 
 uint32_t xorshift32(uint32_t& s) {
     s ^= s << 13;
@@ -1281,6 +1285,6 @@ int main() {
     if (!run_direct_mr_suite(fx, 0ull, "hyb_zero_init")) return 1;
     if (!run_direct_mr_suite(fx, UINT64_MAX - 2ull, "hyb_u64_rollover")) return 1;
 
-    std::printf("test_dspark_m3_pdl_gpu: ALL PASSED\n");
+    std::printf("test_dspark_m3_pdl_gpu: ALL PASSED (expert width %d)\n", kI);
     return 0;
 }

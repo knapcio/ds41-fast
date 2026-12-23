@@ -8,6 +8,17 @@
 constexpr uint32_t kCtrlMagic                  = 0x4453434Du; // "DSCM"
 constexpr uint32_t kCtrlHandshakeMagic         = 0x44535357u; // "DSSW" (switched RoCE)
 constexpr uint32_t kCtrlHandshakeSparknetMagic = 0x4453534Eu; // "DSSN" (sparknet Direct-MR)
+constexpr uint32_t kCtrlHandshakeTp3SwitchedMagic = 0x44535333u; // "DSS3" (three ranks behind a switch)
+
+// The first message between ranks. Ranks that use different links refuse each other here, before any RDMA setup.
+enum class CtrlTransport { Roce, Sparknet, Tp3Switched };
+constexpr uint32_t ctrl_handshake_magic(CtrlTransport t) noexcept {
+    return t == CtrlTransport::Sparknet ? kCtrlHandshakeSparknetMagic
+         : t == CtrlTransport::Tp3Switched ? kCtrlHandshakeTp3SwitchedMagic : kCtrlHandshakeMagic;
+}
+static_assert(ctrl_handshake_magic(CtrlTransport::Roce) == kCtrlHandshakeMagic &&
+              ctrl_handshake_magic(CtrlTransport::Sparknet) == kCtrlHandshakeSparknetMagic &&
+              ctrl_handshake_magic(CtrlTransport::Tp3Switched) == kCtrlHandshakeTp3SwitchedMagic);
 constexpr uint32_t kCtrlMeshReadyMagic         = 0x524F4345u; // "ROCE"
 
 enum StepCmdOp : uint32_t {
@@ -37,6 +48,7 @@ enum StepCmdOp : uint32_t {
     CMD_PROMPT_LOGPROBS          = 23, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
     CMD_GRAMMAR_MASK             = 24, // Constrained JSON-schema per-row vocab bitmasks staged for next forward/sample
     CMD_VISION_ENCODE            = 25, // DS41_VISION_TP: lockstep 4-rank TP4 ViT + 3x3 aligner image encoding
+    CMD_VISION_ENCODE_DP         = 26, // DS41_VISION_DP: each rank encodes whole images of one request (2 to 4 ranks)
 };
 
 constexpr uint32_t kKvVmmOpGrow          = 1u;
@@ -230,6 +242,7 @@ enum class WorkerPollStatus {
     CmdEvalDsparkProbs,
     CmdVisionChunk,
     CmdVisionEncode,
+    CmdVisionEncodeDp,
     CmdPrefillResume,
     CmdTraceGatherTop32,
     CmdDsparkForkCont,

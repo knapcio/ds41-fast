@@ -19,6 +19,9 @@ static void policy() {
                 const bool expected = m >= 1 && m <= 8 && mode == 0 && sink < 2;
                 assert(c1::supports(m, 5120, 576, true, mode, sink) == expected);
                 assert(!c1::supports(m, 5120, 576, false, mode, sink));
+                assert(c1::supports(m, 5120, 768, true, mode, sink) == expected);
+                assert(!c1::supports(m, 5120, 768, false, mode, sink));
+                assert(!c1::supports(m, 5120, 1152, true, mode, sink));
                 assert(!c1::supports(m, 5120, 512, true, mode, sink));
                 assert(!c1::supports(m, 4096, 576, true, mode, sink));
             }

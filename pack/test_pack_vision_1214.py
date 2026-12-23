@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for pack/pack_vision_1214.py (synthetic & mock co-sharded checkpoint tests)."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -26,6 +27,28 @@ def _write_safetensors(path: str, tensors: dict) -> None:
         f.write(struct.pack("<Q", len(hb)))
         f.write(hb)
         f.write(body)
+
+
+@contextlib.contextmanager
+def _mini_vision_checkpoint():
+    """All 266 vision tensors with small dimensions, in one safetensors shard. Yields (directory, specs)."""
+    small = {"VISION_HIDDEN": 16, "VISION_INTER": 32, "VISION_PATCH_DIM": 12, "ALIGNER_IN_DIM": 16 * 9, "TEXT_HIDDEN": 32}
+    orig = {k: getattr(pv, k) for k in small}
+    try:
+        for k, v in small.items():
+            setattr(pv, k, v)
+        specs = pv.expected_vision_tensor_specs()
+        with tempfile.TemporaryDirectory() as td:
+            shname = "model-00001-of-00001.safetensors"
+            _write_safetensors(os.path.join(td, shname), {
+                name: ("BF16", sh, pv._deterministic_bf16_tensor(name, sh, seed=55)) for name, sh in specs
+            })
+            with open(os.path.join(td, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+                json.dump({"weight_map": {name: shname for name, _ in specs}}, f)
+            yield td, specs
+    finally:
+        for k, v in orig.items():
+            setattr(pv, k, v)
 
 
 def test_expected_specs_inventory():
@@ -200,51 +223,64 @@ def test_shard_vision_tp4_roundtrip():
         assert rebuilt == raw, f"TP4 shard roundtrip mismatch for {name} ({expected_pol})"
 
     # Mini 4-rank streaming pack with --shard-vision=True
-    orig_h, orig_inter, orig_patch, orig_ain, orig_th = (
-        pv.VISION_HIDDEN,
-        pv.VISION_INTER,
-        pv.VISION_PATCH_DIM,
-        pv.ALIGNER_IN_DIM,
-        pv.TEXT_HIDDEN,
-    )
-    try:
-        pv.VISION_HIDDEN = 16
-        pv.VISION_INTER = 32
-        pv.VISION_PATCH_DIM = 12
-        pv.ALIGNER_IN_DIM = 16 * 9
-        pv.TEXT_HIDDEN = 32
-        mini_specs = pv.expected_vision_tensor_specs()
-        with tempfile.TemporaryDirectory() as td:
-            wm = {}
-            shard_tensors = {}
-            for name, sh in mini_specs:
-                shname = "model-00001-of-00001.safetensors"
-                wm[name] = shname
-                shard_tensors[name] = ("BF16", sh, pv._deterministic_bf16_tensor(name, sh, seed=55))
-            _write_safetensors(os.path.join(td, "model-00001-of-00001.safetensors"), shard_tensors)
-            with open(os.path.join(td, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
-                json.dump({"weight_map": wm}, f)
-            out_dir = os.path.join(td, "pack_tp4")
-            res = pm.pack_all_ranks(td, out_dir, world_size=4, shard_vision=True, verbose=False)
-            assert res["manifest"]["shard_vision"] is True
-            for r in range(4):
-                _, entries = pv.read_pack_index(os.path.join(out_dir, f"rank{r}.ds41"))
+    with _mini_vision_checkpoint() as (td, _):
+        out_dir = os.path.join(td, "pack_tp4")
+        res = pm.pack_all_ranks(td, out_dir, world_size=4, shard_vision=True, verbose=False)
+        assert res["manifest"]["shard_vision"] is True
+        for r in range(4):
+            _, entries = pv.read_pack_index(os.path.join(out_dir, f"rank{r}.ds41"))
+            by_name = {e["name"]: e for e in entries}
+            assert by_name["vision.blocks.0.attn.wqkv.weight"]["shape"][:2] == [12, 16]
+            assert by_name["vision.blocks.0.attn.wqkv.bias"]["shape"][:1] == [12]
+            assert by_name["vision.blocks.0.attn.wo.weight"]["shape"][:2] == [16, 4]
+            assert by_name["vision.blocks.0.mlp.w1.weight"]["shape"][:2] == [16, 16]
+            assert by_name["vision.blocks.0.mlp.w2.weight"]["shape"][:2] == [16, 8]
+            assert by_name["aligner.w1.weight"]["shape"][:2] == [8, 144]
+            assert by_name["aligner.w1.bias"]["shape"][:1] == [8]
+            assert by_name["aligner.w2.weight"]["shape"][:2] == [32, 8]
+            assert by_name["image_start"]["shape"][:1] == [32]
+
+
+def test_every_rank_has_full_vision_weights():
+    # Default packs: any rank can encode a whole image (DS41_VISION_DP), with three ranks as with four.
+    import pack_model_1214 as pm
+
+    with _mini_vision_checkpoint() as (td, specs):
+        for world in (3, 4):
+            out_dir = os.path.join(td, f"pack_tp{world}")
+            res = pm.pack_all_ranks(td, out_dir, world_size=world, verbose=False)
+            assert res["manifest"]["shard_vision"] is False
+            for r in range(world):
+                path = os.path.join(out_dir, f"rank{r}.ds41")
+                _, entries = pv.read_pack_index(path)
                 by_name = {e["name"]: e for e in entries}
-                assert by_name["vision.blocks.0.attn.wqkv.weight"]["shape"][:2] == [12, 16]
-                assert by_name["vision.blocks.0.attn.wqkv.bias"]["shape"][:1] == [12]
-                assert by_name["vision.blocks.0.attn.wo.weight"]["shape"][:2] == [16, 4]
-                assert by_name["vision.blocks.0.mlp.w1.weight"]["shape"][:2] == [16, 16]
-                assert by_name["vision.blocks.0.mlp.w2.weight"]["shape"][:2] == [16, 8]
-                assert by_name["aligner.w1.weight"]["shape"][:2] == [8, 144]
-                assert by_name["aligner.w1.bias"]["shape"][:1] == [8]
-                assert by_name["aligner.w2.weight"]["shape"][:2] == [32, 8]
-                assert by_name["image_start"]["shape"][:1] == [32]
-    finally:
-        pv.VISION_HIDDEN = orig_h
-        pv.VISION_INTER = orig_inter
-        pv.VISION_PATCH_DIM = orig_patch
-        pv.ALIGNER_IN_DIM = orig_ain
-        pv.TEXT_HIDDEN = orig_th
+                with open(path, "rb") as f:
+                    for name, sh in specs:
+                        e = by_name[name]
+                        assert list(e["shape"][: len(sh)]) == list(sh), (world, r, name)
+                        f.seek(e["data_offset"])
+                        assert f.read(e["stored_len"]) == pv._deterministic_bf16_tensor(name, sh, seed=55), (world, r, name)
+
+
+def test_vit_does_not_split_by_three():
+    import pack_model_1214 as pm
+
+    heads = pv.VISION_HIDDEN // 64
+    dims = (heads, pv.VISION_HIDDEN, pv.VISION_INTER, pv.TEXT_HIDDEN)
+    assert dims == (16, 1024, 2816, 5120)
+    assert [d % 3 for d in dims] == [1, 1, 2, 2] and all(d % 4 == 0 for d in dims)
+    for name, sh in pv.expected_vision_tensor_specs():
+        policy = pm.tp4_shard_policy(name, shard_vision=True)
+        if policy == "rep" or len(sh) != 1:
+            continue
+        raw = bytes(2 * sh[0])
+        assert pm.slice_tensor_2d(raw, list(sh), 2, policy, 0, 4, name)[0] == [sh[0] // 4]
+        try:
+            pm.slice_tensor_2d(raw, list(sh), 2, policy, 0, 3, name)
+        except ValueError as exc:
+            assert "not divisible" in str(exc)
+        else:
+            raise AssertionError(f"{name} {sh} was split by three")
 
 
 def test_packer_positional_calls_unchanged():
@@ -279,9 +315,36 @@ def test_packer_positional_calls_unchanged():
         assert pm.pack_all_ranks(td, td, dry_run=True, shard_vision=True, verbose=False)["shard_vision"] is True
 
 
+def test_shard_vision_needs_four_ranks():
+    import pack_model_1214 as pm
+
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+            json.dump({"weight_map": {"image_start": "model-00001-of-00001.safetensors"}}, f)
+        out = os.path.join(td, "out")
+        for world in (1, 2, 3):
+            for call in (
+                lambda: pm.pack_all_ranks(td, out, world_size=world, shard_vision=True, verbose=False),
+                lambda: pm.pack_all_ranks(td, out, world_size=world, shard_vision=True, dry_run=True, verbose=False),
+                lambda: pm.pack_model(td, os.path.join(out, "r0.ds41"), 0, world, shard_vision=True, verbose=False),
+            ):
+                try:
+                    call()
+                except ValueError as exc:
+                    assert f"--shard-vision needs world_size=4, got {world}" in str(exc), exc
+                else:
+                    raise AssertionError(f"--shard-vision accepted at world_size={world}")
+            assert not os.path.exists(out), "a rejected pack must not create files"
+            res = pm.pack_all_ranks(td, out, world_size=world, dry_run=True, verbose=False)
+            assert res["shard_vision"] is False and res["world_size"] == world
+
+
 if __name__ == "__main__":
     test_expected_specs_inventory()
     test_synthetic_pack_and_corrupt_detection()
     test_shard_vision_tp4_roundtrip()
     test_packer_positional_calls_unchanged()
-    print("[PASS] test_pack_vision_1214: 266-tensor inventory, co-sharded pack/verify, TP4 --shard-vision roundtrip")
+    test_shard_vision_needs_four_ranks()
+    test_every_rank_has_full_vision_weights()
+    test_vit_does_not_split_by_three()
+    print("[PASS] test_pack_vision_1214: 266-tensor inventory, co-sharded pack/verify, TP4 --shard-vision roundtrip, full vision weights on 3 and 4 ranks")

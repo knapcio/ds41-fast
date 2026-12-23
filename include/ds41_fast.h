@@ -25,6 +25,7 @@ extern "C" {
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
 #define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)
+#define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -49,7 +50,7 @@ typedef struct ds41_engine_t ds41_engine_t;
 typedef struct ds41_init_cfg_t {
     uint32_t    abi_version;         // offset  0 (4 B)
     uint32_t    rank;                // offset  4 (4 B)
-    uint32_t    world_size;          // offset  8 (4 B) - must be 4 for TP4 (1 allowed in mock/unit mode)
+    uint32_t    world_size;          // offset  8 (4 B) - 4 for TP4 (1 allowed in mock/unit mode; 3 is refused until the TP3 kernels land)
     uint32_t    max_model_len;       // offset 12 (4 B) - up to 1,048,576
     uint32_t    kv_pool_tokens;      // offset 16 (4 B)
     uint32_t    max_slots;           // offset 20 (4 B) - 1..64
@@ -60,7 +61,7 @@ typedef struct ds41_init_cfg_t {
     uint8_t     enable_prefill_repl; // offset 31 (1 B) - auto-gated by worst-rank MemAvailable
     const char* pack_path;           // offset 32 (8 B) - rank{r}.ds41 (nullable in mock)
     const char* peers;               // offset 40 (8 B) - comma-separated IPv4:port (nullable in mock)
-    const char* verbs;               // offset 48 (8 B) - ConnectX-7 device list (nullable in mock)
+    const char* verbs;               // offset 48 (8 B) - ConnectX-7 <dev>:<gid> list, two entries (four at world_size 3: next r0, r1, prev r0, r1)
     const char* glp_path;            // offset 56 (8 B) - optional Weightless GLP GGUF v3 path (NULL/empty = OFF)
     const char* vision_pack_path;    // offset 64 (8 B) - optional external vision_1214.ds41 override (NULL = zero-copy from rank0.ds41)
     float       glp_alpha;           // offset 72 (4 B) - alpha override when glp_has_alpha != 0 (ignored when 0)
@@ -291,6 +292,52 @@ ds41_status_t ds41_engine_submit_images(
     ds41_image_ref_t* images,
     size_t num_images
 );
+
+// Sliced image encoding (DS41_VISION_ASYNC=1, rank 0; optional symbols, resolve with dlsym). Instead of
+// running the ViT inside a submit, a job runs it in short slices between decode steps:
+//   1. ds41_engine_submit_images without pixel data. If the image lies in the reused prefix, that is all.
+//   2. Otherwise (DS41_IMAGE_NEEDED) ds41_engine_vision_begin, then ds41_engine_step as usual, also while
+//      no request is active: every step runs one slice.
+//   3. Once ds41_engine_vision_poll reports DS41_VISION_JOB_DONE, submit again with features_bf16.
+// A failed or late job never touches running requests. While a job is partly encoded, a submit that would
+// run the ViT itself (patches_f32) returns DS41_ERR_ADMISSION.
+#define DS41_VISION_JOB_QUEUED  1u
+#define DS41_VISION_JOB_RUNNING 2u
+#define DS41_VISION_JOB_DONE    3u  // every unit ran and the rows were copied out after a stream sync
+#define DS41_VISION_JOB_FAILED  4u  // see ds41_vision_job_status_t::error
+typedef struct ds41_vision_job_req_t {
+    const float* patches_f32;    // preprocessed patches, copied by the call
+    uint8_t      source_id[32];  // as in ds41_image_ref_t; equal non-zero ids share one job
+    uint32_t     n_vit_h;
+    uint32_t     n_vit_w;
+    uint32_t     deadline_ms;    // the job fails after this time; 0 = 120000
+    uint32_t     reserved;       // must be 0
+} ds41_vision_job_req_t;
+typedef struct ds41_vision_job_status_t {
+    uint32_t state;              // DS41_VISION_JOB_*
+    int32_t  error;              // ds41_status_t of a failed job: DS41_ERR_OOM_FLOOR, DS41_ERR_ADMISSION (deadline)
+                                 // or DS41_ERR_INTERNAL
+    uint32_t units_done;
+    uint32_t units_total;        // 0 until the job runs
+    double   gpu_ms;
+    uint32_t quanta;             // engine steps that ran a slice of it
+    uint32_t reserved;
+} ds41_vision_job_status_t;
+// DS41_ERR_ADMISSION: four jobs exist, try again after one is given up. DS41_ERR_OOM_FLOOR: too little free
+// memory, nothing was allocated. Every successful call needs one ds41_engine_vision_cancel, also after the
+// job is done.
+ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_job_req_t* req, uint64_t* out_job);
+// features_out (nullable): receives the [span_len, 5120] BF16 rows if, and only if, the state is DONE.
+ds41_status_t ds41_engine_vision_poll(
+    ds41_engine_t* engine,
+    uint64_t job,
+    uint16_t* features_out,
+    size_t features_elems,
+    ds41_vision_job_status_t* out_status
+);
+// Gives the job up. The last owner ends it in any state.
+ds41_status_t ds41_engine_vision_cancel(ds41_engine_t* engine, uint64_t job);
+
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id);
 // Terminal abort cleanup: quiesces CUDA work, clears pending vision injection descriptors,
 // and immediately frees all active request slabs without requiring another distributed forward.
@@ -436,6 +483,8 @@ ds41_status_t ds41_engine_set_request_grammar(
 #ifdef __cplusplus
 static_assert(sizeof(ds41_prefix_info_t) == 16, "ds41_prefix_info_t size");
 static_assert(sizeof(ds41_image_ref_t) == 88, "ds41_image_ref_t size");
+static_assert(sizeof(ds41_vision_job_req_t) == 56, "ds41_vision_job_req_t size");
+static_assert(sizeof(ds41_vision_job_status_t) == 32, "ds41_vision_job_status_t size");
 static_assert(sizeof(ds41_prefix_stats_t) == 112, "ds41_prefix_stats_t size");
 static_assert(sizeof(ds41_submit_opts_t) == 16, "ds41_submit_opts_t size");
 static_assert(alignof(ds41_submit_opts_t) == 8, "ds41_submit_opts_t alignment");

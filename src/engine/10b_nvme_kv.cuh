@@ -512,6 +512,12 @@ inline void nvme_kv_maintain_locked(ds41_engine_t* engine) {
     }
 }
 
+// False: the next nvme_kv_tick_locked would only read the clock.
+inline bool nvme_kv_tick_due(const ds41_engine_t* engine, std::chrono::steady_clock::time_point now) noexcept {
+    return engine->nvme_kv &&
+        (now >= engine->nvme_kv->next_tick || (engine->reqs.empty() && now >= engine->nvme_kv->next_maint));
+}
+
 // Rank 0: at most once per 250 ms. Returns false only if a broadcast failed.
 inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     auto& t = *engine->nvme_kv;
@@ -521,6 +527,24 @@ inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     t.next_tick = now + std::chrono::milliseconds(250);
     if (!nvme_kv_expire_locked(engine)) return false;
     return nvme_kv_spill_one_locked(engine, /*flush=*/false);
+}
+
+// DS41_FIRST_TOKEN_FIRST: true if the step should return its tokens first and leave the due NVMe and KV
+// pool ticks to the next step or idle tick. Those can take a TCP round over all ranks or unmap slabs.
+inline bool defer_step_maintenance_locked(ds41_engine_t* engine, const std::vector<ds41_step_token_t>& produced) {
+    const auto now = std::chrono::steady_clock::now();
+    auto& since = engine->maint_deferred_since;
+    const bool waiting = since.time_since_epoch().count() != 0;
+    ds41::first_token::MaintInput in{};
+    in.enabled = engine->first_token_first;
+    in.due = nvme_kv_tick_due(engine, now) || kv_vmm_shrink_tick_due(engine, now);
+    in.carries_last_token = std::any_of(
+        produced.begin(), produced.end(), [](const ds41_step_token_t& t) { return t.is_finished != 0u; });
+    in.deferred_ms = waiting ? std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count() : 0;
+    const bool defer = ds41::first_token::defer_maintenance(in) && !engine_has_terminal_fault(engine);
+    if (!defer) since = {};
+    else if (!waiting) since = now;
+    return defer;
 }
 
 // Clean shutdown. Rank 0 sends the remaining donors before CMD_SHUTDOWN; workers finish theirs.
@@ -619,9 +643,11 @@ inline bool nvme_kv_apply_restore_locked(
         if (snap.dspark_win_valid_count > 0) snap.dspark_win_kv_bf16.resize(static_cast<size_t>(snap.dspark_num_layers) * ring);
     }
     const cudaStream_t es = engine->tp4_runtime.stream();
+    int need_comp[ds41::kNumKvSources];
     for (int src = 0; src < ds41::kNumKvSources; ++src) {
-        if (!pool.ensure_compressed_capacity(c.slot, src, m.len / ds41::kKvCompressRatios[src], es)) return fail("no KV pages");
+        need_comp[src] = m.len / ds41::kKvCompressRatios[src];
     }
+    if (!pool.ensure_compressed_capacity_all_sources(c.slot, need_comp, es)) return fail("no KV pages");
     auto mark_sync_failed = [&]() noexcept {
         if (stream_sync_failed) *stream_sync_failed = true;
         if (t.gpu_sync_lost) t.gpu_sync_lost->store(true, std::memory_order_release);

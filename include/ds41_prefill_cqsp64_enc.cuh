@@ -23,6 +23,7 @@
 #include "ds41_config.h"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_pack.h"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +60,17 @@ inline constexpr int kCqsp64OGroupsAll       = ds41::kOGroups;          // 8
 inline constexpr int kCqsp64OMidAllDim       = kCqsp64OGroupsAll * ds41::kOLoraRank; // 8192
 inline constexpr int kCqsp64OFlatAllDim      = kCqsp64HeadsAll * ds41::kHeadDim;     // 32768
 
+// Shapes of one layer in a pack with sharded attention (`wo_b` is always whole).
+struct AttnShardShape { int wq_b_rows, wq_b_cols, wo_a_rows, wo_a_cols, wo_b_cols, sink_rows; };
+// One of four equal shards, which the CQSP-64 weight gather joins. The shapes do not tell the world size: rank 2 of
+// three also has 16 heads, and ranks 0 and 1 have 24. Ask TpFeaturePolicy::cqsp64_gather before this.
+constexpr bool is_quarter_attn_shard(const AttnShardShape& s) noexcept {
+    return s.wo_b_cols == kCqsp64OMidAllDim &&
+           s.wq_b_rows == kCqsp64OFlatAllDim / ds41::kWorldSize && s.wq_b_cols == ds41::kQLoraRank &&
+           s.wo_a_rows == kCqsp64OMidAllDim / ds41::kWorldSize && s.wo_a_cols == 4096 &&
+           s.sink_rows == ds41::kNumHeads / ds41::kWorldSize;
+}
+
 // Native 528 B MXFP8 kv_win wire format (16B-aligned: 33 x uint4):
 //   [0   .. 512) : 512 B FP8 E4M3 quantized sliding-window KV (16 blocks of 32)
 //   [512 .. 528) :  16 B UE8M0 block-32 scales (1 byte per 32 dims)
@@ -93,6 +105,9 @@ inline constexpr size_t kCqsp64FlashSmemBytes = 101184u; // <= 101,376 B exact!
 //   [98816  .. 100864) : smP2     (64 x 8 uint32; per-HG 512 B slice reused as 256 B smOut_sc!)
 //   [100864 .. 100928) : sm_wmask (2 x 8 uint32)
 inline constexpr size_t kCqsp64HalfRegQSmemBytes = 100928u; // <= 101,376 B exact!
+
+// SMs of a GB10. FAST_START expects block b + 48 to follow block b on the same SM.
+inline constexpr int kCqsp64AttnSms = 48;
 
 enum class Cqsp64QtiledPlan : int {
     Baseline       = 0,
@@ -284,16 +299,18 @@ inline EncCqsp64ReplicationBudget compute_dec_cqsp64_budget(
 inline constexpr bool dec_cqsp64_scratch_fits(
     int M, int M_sp_stride, int M_sp_q, int max_M, int world_size
 ) noexcept {
-    if (world_size != ds41::kWorldSize || M <= 0 || M_sp_stride <= 0 || M_sp_q < 0 || max_M <= 0) return false;
+    if (!ds41::tp::sp_capable(world_size) || M <= 0 || M_sp_stride <= 0 || M_sp_q < 0 || max_M <= 0) return false;
+    // Every rank allocates for the widest one, see cqsp64_scratch_fits() below.
+    const auto shard = ds41::tp::max_attn_shard(world_size);
     const size_t q_need_elems   = static_cast<size_t>(M_sp_q) * kCqsp64OFlatAllDim;
-    const size_t q_cap_elems    = static_cast<size_t>(max_M) * ds41::kHeadsPerRank * ds41::kHeadDim;
+    const size_t q_cap_elems    = static_cast<size_t>(max_M) * static_cast<size_t>(shard.heads) * ds41::kHeadDim;
     const size_t act_need_bytes = static_cast<size_t>(M_sp_q) * kCqsp64OFlatAllDim;
-    const size_t act_cap_bytes  = static_cast<size_t>(max_M) * 8192u;
+    const size_t act_cap_bytes  = static_cast<size_t>(max_M) *
+                                  static_cast<size_t>(std::max(8192, shard.heads * ds41::kHeadDim));
     const size_t mid_need_bytes = static_cast<size_t>(M_sp_q) * (kCqsp64OMidAllDim + kCqsp64OMidAllDim / 32u);
-    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * (ds41::kOGroups / ds41::kWorldSize) *
-                                  ds41::kOLoraRank * 2u;
+    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * static_cast<size_t>(shard.o_mid) * 2u; // bf16
     const size_t kv_contig_bytes = ((static_cast<size_t>(M) * kKvWinMxfp8RowBytes) + 15u) & ~size_t(15u);
-    const size_t kv_ag_bytes     = static_cast<size_t>(4) * static_cast<size_t>(M_sp_stride) * kKvWinMxfp8RowBytes;
+    const size_t kv_ag_bytes     = static_cast<size_t>(world_size) * static_cast<size_t>(M_sp_stride) * kKvWinMxfp8RowBytes;
     const size_t o_cap_bytes     = q_cap_elems * 2u; // d_o_local_ bytes
     return (q_need_elems <= q_cap_elems) &&
            (act_need_bytes <= act_cap_bytes) &&
@@ -305,15 +322,18 @@ inline constexpr bool dec_cqsp64_scratch_fits(
 inline constexpr bool cqsp64_scratch_fits(
     int M_sp, int M_sp_stride, int max_M, int world_size
 ) noexcept {
-    if (world_size != ds41::kWorldSize || M_sp < 0 || M_sp_stride <= 0 || max_M <= 0) return false;
+    if (!ds41::tp::sp_capable(world_size) || M_sp < 0 || M_sp_stride <= 0 || max_M <= 0) return false;
+    // Every rank allocates for the widest one: 16 heads and 2 o_groups of 4 ranks, 24 and 3 of 3.
+    const auto shard = ds41::tp::max_attn_shard(world_size);
     const size_t q_need_elems   = static_cast<size_t>(M_sp) * kCqsp64OFlatAllDim;
-    const size_t q_cap_elems    = static_cast<size_t>(max_M) * ds41::kHeadsPerRank * ds41::kHeadDim;
+    const size_t q_cap_elems    = static_cast<size_t>(max_M) * static_cast<size_t>(shard.heads) * ds41::kHeadDim;
     const size_t act_need_bytes = static_cast<size_t>(M_sp) * kCqsp64OFlatAllDim;
-    const size_t act_cap_bytes  = static_cast<size_t>(max_M) * 8192u;
+    const size_t act_cap_bytes  = static_cast<size_t>(max_M) *
+                                  static_cast<size_t>(std::max(8192, shard.heads * ds41::kHeadDim));
     const size_t mid_need_bytes = static_cast<size_t>(M_sp) * (kCqsp64OMidAllDim + kCqsp64OMidAllDim / 32u);
-    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * (ds41::kOGroups / ds41::kWorldSize) *
-                                  ds41::kOLoraRank * 2u; // max_M * 4096 B
-    const size_t kv_ag_bytes    = static_cast<size_t>(4) * static_cast<size_t>(M_sp_stride) * kKvWinMxfp8RowBytes;
+    const size_t mid_cap_bytes  = static_cast<size_t>(max_M) * static_cast<size_t>(shard.o_mid) * 2u; // bf16
+    const size_t kv_ag_bytes    = static_cast<size_t>(world_size) * static_cast<size_t>(M_sp_stride) *
+                                  kKvWinMxfp8RowBytes;
     const size_t o_cap_bytes    = q_cap_elems * 2u; // d_o_local_ bytes
     return (q_need_elems <= q_cap_elems) &&
            (act_need_bytes <= act_cap_bytes) &&
@@ -454,6 +474,8 @@ inline bool can_use_local_pair_comp_kv_any_m(
     bool has_spec_snapshot,
     bool has_active_fork
 ) noexcept {
+    // Four ranks only. The stride of three ranks is even, so they need this for an odd M alone,
+    // which only the last chunk of a prompt can have: it gathers the FP32 rows instead.
     if (!shard_kv || world_size != ds41::kWorldSize || ratio != 2) return false;
     if (M < 16 || M_sp_stride < 4 || (3 * M_sp_stride) >= M) return false;
     if (!h_slot_ids || !h_positions || has_spec_snapshot || has_active_fork) return false;
@@ -478,7 +500,7 @@ inline bool can_use_local_pair_comp_kv(
     bool has_spec_snapshot,
     bool has_active_fork
 ) noexcept {
-    if (!shard_kv || world_size != ds41::kWorldSize || ratio != 2) return false;
+    if (!shard_kv || !ds41::tp::sp_capable(world_size) || ratio != 2) return false;
     if (M < 8 || (M & 1) != 0 || (M_sp_stride & 1) != 0) return false;
     if (!h_slot_ids || !h_positions || has_spec_snapshot || has_active_fork) return false;
     const int s0 = h_slot_ids[0];
@@ -502,7 +524,7 @@ inline bool can_use_local_r1_comp_kv(
     bool has_spec_snapshot,
     bool has_active_fork
 ) noexcept {
-    if (!shard_kv || world_size != ds41::kWorldSize || ratio != 1) return false;
+    if (!shard_kv || !ds41::tp::sp_capable(world_size) || ratio != 1) return false;
     if (M < 4 || M_sp_stride <= 0 || !h_slot_ids || !h_positions || has_spec_snapshot || has_active_fork) return false;
     const int s0 = h_slot_ids[0];
     const int p0 = h_positions[0];
@@ -810,6 +832,15 @@ __device__ __forceinline__ void cq_cp_async_commit() {
 __device__ __forceinline__ void cq_cp_async_wait0() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+// Hint only: `bytes` (a multiple of 16) from `p` into L2. Never faults and never changes a value.
+__device__ __forceinline__ void cq_prefetch_l2_bulk(const void* p, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(bytes) : "memory");
+#else
+    (void)p; (void)bytes;
 #endif
 }
 
@@ -1213,13 +1244,14 @@ static __global__ void rt_prefill_kv_win_ring_commit_mxfp8_contig_kernel(
 }
 
 // Wave-4 Opt-In SWA Boundary-Only AllGather Scatter (0-ULP Exact, 16B uint4 copies):
-// Scatters the compact 4 x 128 x 528 B (270,336 B) boundary AllGather output into
+// Scatters the compact W x 128 x 528 B (four ranks: 270,336 B) boundary AllGather output into
 // the exact expected row locations of `kv_win_mxfp8` [M_pad, 528]:
 //   - rank > 0: preceding rank (rank - 1)'s last 128 valid rows -> [rank * m_sp_stride - 128, rank * m_sp_stride)
-//   - rank < 3: rank 3's final 128 valid rows                   -> [M - 128, M) (for SWA ring commit)
+//   - all but the last rank: its final 128 valid rows          -> [M - 128, M) (for SWA ring commit)
 // Rank R's own local rows [rank * m_sp_stride, rank * m_sp_stride + m_sp) are untouched.
+template <int W = 4>
 static __global__ void rt_swa_boundary_scatter_mxfp8_kernel(
-    const uint8_t* __restrict__ boundary_all, // [4, 128, 528]
+    const uint8_t* __restrict__ boundary_all, // [W, 128, 528]
     uint8_t* __restrict__ kv_win_mxfp8,       // [M_pad, 528]
     int rank,
     int M,
@@ -1227,7 +1259,7 @@ static __global__ void rt_swa_boundary_scatter_mxfp8_kernel(
 ) {
     constexpr size_t kBndU4 = static_cast<size_t>(ds41::kSwaWindow) * kKvWinMxfp8RowU4; // 4,224 x 16B = 67,584 B
     const bool copy_prev = (rank > 0);
-    const bool copy_tail = (rank < ds41::kWorldSize - 1);
+    const bool copy_tail = (rank < W - 1);
     const size_t total_u4 = (static_cast<size_t>(copy_prev) + static_cast<size_t>(copy_tail)) * kBndU4;
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (tid >= total_u4) return;
@@ -1242,7 +1274,7 @@ static __global__ void rt_swa_boundary_scatter_mxfp8_kernel(
         dst_base[dst_row0 * kKvWinMxfp8RowU4 + tid] = __ldg(src_base + src_off);
     } else if (copy_tail) {
         const size_t local_u4 = copy_prev ? (tid - kBndU4) : tid;
-        const size_t src_off = static_cast<size_t>(ds41::kWorldSize - 1) * kBndU4 + local_u4;
+        const size_t src_off = static_cast<size_t>(W - 1) * kBndU4 + local_u4;
         const size_t dst_row0 = static_cast<size_t>(M - ds41::kSwaWindow);
         dst_base[dst_row0 * kKvWinMxfp8RowU4 + local_u4] = __ldg(src_base + src_off);
     }
@@ -1254,19 +1286,25 @@ inline cudaError_t launch_swa_boundary_scatter_mxfp8(
     int rank,
     int M,
     int m_sp_stride,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int world = ds41::kWorldSize
 ) {
-    if (!boundary_all || !kv_win_mxfp8 || rank < 0 || rank >= ds41::kWorldSize ||
+    if (!boundary_all || !kv_win_mxfp8 || !ds41::tp::sp_capable(world) || rank < 0 || rank >= world ||
         M <= ds41::kSwaWindow || m_sp_stride <= ds41::kSwaWindow ||
-        (M - 3 * m_sp_stride) < ds41::kSwaWindow) {
+        (M - (world - 1) * m_sp_stride) < ds41::kSwaWindow) {
         return cudaErrorInvalidValue;
     }
     constexpr size_t kBndU4 = static_cast<size_t>(ds41::kSwaWindow) * kKvWinMxfp8RowU4;
-    const size_t segs = static_cast<size_t>(rank > 0) + static_cast<size_t>(rank < ds41::kWorldSize - 1);
+    const size_t segs = static_cast<size_t>(rank > 0) + static_cast<size_t>(rank < world - 1);
     const size_t total_u4 = segs * kBndU4;
     const unsigned int blocks = static_cast<unsigned int>((total_u4 + 255u) / 256u);
-    rt_swa_boundary_scatter_mxfp8_kernel<<<blocks, 256, 0, stream>>>(
-        boundary_all, kv_win_mxfp8, rank, M, m_sp_stride);
+    if (world == 3) {
+        rt_swa_boundary_scatter_mxfp8_kernel<3><<<blocks, 256, 0, stream>>>(
+            boundary_all, kv_win_mxfp8, rank, M, m_sp_stride);
+    } else {
+        rt_swa_boundary_scatter_mxfp8_kernel<><<<blocks, 256, 0, stream>>>(
+            boundary_all, kv_win_mxfp8, rank, M, m_sp_stride);
+    }
     return cudaGetLastError();
 }
 
@@ -1308,7 +1346,33 @@ static __global__ void rt_prefill_cqsp64_inv_rope_table_kernel(
     }
 }
 
-template <int Q_PER_CTA, bool WRITE_O_BF16 = false, bool USE_PHYS_ROWS = false>
+// Forward RoPE of the last 64 columns of all 64 heads of one Q row, in shared memory (ROPE_Q): wq_b then
+// leaves without its own. The (sin, cos) pairs are those of the inverse RoPE of the same row, so they come from
+// the exact table above instead of a second evaluation. Same rounded BF16 inputs, same operations and same
+// rounding as FUSE_ROPE_TAIL64 in ds41_prefill_attn_opt.cuh.
+struct CqRopeQ { float2 sc[4]; };
+// Call it before the row's first store to O_fp8_out. A plain load: the kernel overwrites the table later.
+__device__ __forceinline__ CqRopeQ cq_rope_q_load(uint8_t* O_fp8_out, size_t head_row, int tid) {
+    const float2* tab = cq_inv_rope_table(O_fp8_out, head_row) + (tid & 7) * 4;
+    CqRopeQ f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) f.sc[j] = tab[j];
+    return f;
+}
+// q: 64 rows of ROW_U4 swizzled uint4, the last 8 of a row holding d = 448..511.
+// 256 threads, 2 uint4 each; the caller puts a barrier on both sides.
+template <int ROW_U4>
+__device__ __forceinline__ void cq_rope_q_apply(uint4* q, const CqRopeQ& f, int tid) {
+    #pragma unroll
+    for (int k = tid; k < 512; k += 256) {
+        const int r = k >> 3;
+        uint4* p = &q[r * ROW_U4 + ((ROW_U4 - 8 + (k & 7)) ^ (r & 7))];
+        *p = ds41::prim::rope_u4(*p, f.sc);
+    }
+}
+
+// ROPE_Q: Q_sp comes without its RoPE and gets it here (needs inv_rope, whose table it shares).
+template <int Q_PER_CTA, bool WRITE_O_BF16 = false, bool USE_PHYS_ROWS = false, bool ROPE_Q = false>
 __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kernel(
     const __nv_bfloat16* __restrict__ Q_sp,         // [M_sp, 64, 512]
     const uint8_t* __restrict__ kv_win_mxfp8,       // [M_full, 528] native MXFP8 (nullable -> use kv_win_cur)
@@ -1399,6 +1463,8 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
 
         const int slot = slot_ids_sp[m];
         const int pos  = positions_sp[m];
+        CqRopeQ rope;                                // while Q is in flight
+        if constexpr (ROPE_Q) rope = cq_rope_q_load(O_fp8_out, static_cast<size_t>(m) * kCqsp64HeadsAll, tid);
         const int win_start = max(0, pos - ds41::kSwaWindow + 1);
         const int win_len   = pos - win_start + 1;
         const int tk = (ratio > 0 && src_idx >= 0 && comp_kv_fp4_pool != nullptr) ? comp_topk_n_sp[m] : 0;
@@ -1542,6 +1608,10 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
         }
         cq_cp_async_wait0();
         __syncthreads();
+        if constexpr (ROPE_Q) {
+            cq_rope_q_apply<64>(smQ_u4, rope, tid);
+            __syncthreads();
+        }
 
         // Unified single-body tile loop over SWA-128 + CSA2 Top-512 (emits TC body ONCE -> 2x smaller SASS!)
         for (int ti = 0; ti < n_tot_tiles; ++ti) {
@@ -2255,7 +2325,14 @@ __device__ __forceinline__ void cq_deq_csa_row_halfregq(
     }
 }
 
-template <int Q_PER_CTA, int INTERLEAVE_MODE, bool WRITE_O_BF16 = false>
+// FAST_START (DS41_PREFILL_FA_FAST_START) moves two waits out of the query start. Only staging
+// changes: key order, masks, MMA operands, the softmax recurrence and the epilogue are the same.
+//   - KV tile 0 is loaded into smKV1 while Q is still in flight to smKV0 and smQ_hi. Every later
+//     tile, and the output staging, then uses the other buffer than without FAST_START.
+//   - The Q this SM needs next (64 KiB) is prefetched into L2: the next query of this CTA, or for
+//     the last one the first query of the block that is expected to follow on the SM.
+// ROPE_Q (DS41_PREFILL_DENSE_PERSIST) applies forward RoPE to smQ_hi in place using the exact table.
+template <int Q_PER_CTA, int INTERLEAVE_MODE, bool WRITE_O_BF16 = false, bool FAST_START = false, bool ROPE_Q = false>
 __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel(
     const __nv_bfloat16* __restrict__ Q_sp,
     const uint8_t* __restrict__ kv_win_mxfp8,
@@ -2326,12 +2403,20 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
             cq_cp_async_16b_pol(&smQ_hi[r * 32 + (c ^ swz)], q_src + r * 64 + 32 + c, ef);
         }
         cq_cp_async_commit();
+        if constexpr (FAST_START) {
+            const int next = (Q_PER_CTA == 0 || m + 1 < m_end) ? m + 1 : m0 + kCqsp64AttnSms * Q_PER_CTA;
+            if (tid == 255 && next < (Q_PER_CTA == 0 ? m_end : M_sp)) {
+                cq_prefetch_l2_bulk(q_src + static_cast<size_t>(next - m) * 4096, 65536u);
+            }
+        }
 
         float row_m0 = sink0, row_m1 = sink1;
         float row_la0 = (sw == 0) ? 1.0f : 0.0f, row_lb0 = 0.0f;
         float row_la1 = (sw == 0) ? 1.0f : 0.0f, row_lb1 = 0.0f;
 
         const int slot = slot_ids_sp[m], pos = positions_sp[m];
+        CqRopeQ rope;                                // while Q is in flight; this head group's copy of the table
+        if constexpr (ROPE_Q) rope = cq_rope_q_load(O_fp8_out, static_cast<size_t>(m) * kCqsp64HeadsAll + h_base, tid);
         const InlineWindow window(pos);
         const int win_len = window.count;
         const int tk = (ratio > 0 && src_idx >= 0 && comp_kv_fp4_pool != nullptr && comp_topk_phys_sp != nullptr)
@@ -2348,15 +2433,20 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
             if (ki < tk) lane_cidx = cq_ld_i32_pol(idx_row + ki, ef);
         }
 
-        cq_cp_async_wait0();
-        __syncthreads();
-        uint32_t q0[8], q1[8], q2[8], q3[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int dc = k * 4 + sw * 2;
-            cq_ldmatrix_x4(q0[k], q1[k], q2[k], q3[k], &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+        if constexpr (!FAST_START) {
+            cq_cp_async_wait0();
+            __syncthreads();
+            if constexpr (ROPE_Q) cq_rope_q_apply<32>(smQ_hi, rope, tid);   // first read after the barrier below
         }
-        __syncthreads();
+        uint32_t q0[8], q1[8], q2[8], q3[8];
+        if constexpr (!FAST_START) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int dc = k * 4 + sw * 2;
+                cq_ldmatrix_x4(q0[k], q1[k], q2[k], q3[k], &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+            }
+            __syncthreads();
+        }
 
         float o0[32], o1[32], o2[32], o3[32];
         #pragma unroll
@@ -2426,20 +2516,38 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
         };
 
         if (n_swa_tiles > 0) {
-            load_swa_to_buf(smKV0, 0, min(32, win_len));
+            load_swa_to_buf(FAST_START ? smKV1 : smKV0, 0, min(32, win_len));
         } else if (n_csa_tiles > 0) {
             pf_csa_from_lane(32);
-            if (lane == 0) sm_wmask[wid] = wmask_cur;
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 0, lane, raw0, sc0, (wmask_cur & 1u) != 0u);
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 1, lane, raw1, sc1, (wmask_cur & 2u) != 0u);
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 2, lane, raw2, sc2, (wmask_cur & 4u) != 0u);
-            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(smKV0, wid * 4 + 3, lane, raw3, sc3, (wmask_cur & 8u) != 0u);
+            if (lane == 0) sm_wmask[FAST_START ? 8 + wid : wid] = wmask_cur;
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 0, lane, raw0, sc0, (wmask_cur & 1u) != 0u);
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 1, lane, raw1, sc1, (wmask_cur & 2u) != 0u);
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 2, lane, raw2, sc2, (wmask_cur & 4u) != 0u);
+            cq_deq_csa_row_halfregq<(Q_PER_CTA != 0)>(FAST_START ? smKV1 : smKV0, wid * 4 + 3, lane, raw3, sc3, (wmask_cur & 8u) != 0u);
         }
-        __syncthreads();
+        if constexpr (!FAST_START) {
+            __syncthreads();
+        } else {
+            cq_cp_async_wait0();
+            __syncthreads(); // publishes Q, tile 0 and its row mask
+            if constexpr (ROPE_Q) cq_rope_q_apply<32>(smQ_hi, rope, tid);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int dc = k * 4 + sw * 2;
+                cq_ldmatrix_x4(q0[k], q1[k], q2[k], q3[k], &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+            }
+            if constexpr (ROPE_Q) {
+                __syncthreads(); // publishes rotated smQ_hi across all head groups and releases smKV0
+            } else {
+                // smKV0 now becomes the exchange and next-tile buffer. A head group writes only its own
+                // 8 KiB of it, which hold the Q_lo rows that its own two warps have just read.
+                cq_bar_sync_hg4_64(hg);
+            }
+        }
 
         #pragma unroll 1
         for (int ti = 0; ti < n_tot_tiles; ++ti) {
-            const int cur_st = ti & 1;
+            const int cur_st = FAST_START ? (ti + 1) & 1 : ti & 1;
             const int nxt_st = cur_st ^ 1;
             uint4* smKV_cur = cur_st ? smKV1 : smKV0;
             uint4* smKV_nxt = nxt_st ? smKV1 : smKV0;
@@ -2650,7 +2758,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
         const float inv0 = 1.0f / fmaxf(r0p[0] + r0p[1], 1e-20f);
         const float inv1 = 1.0f / fmaxf(r1p[0] + r1p[1], 1e-20f);
 
-        uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(((n_tot_tiles & 1) ? smKV1 : smKV0));
+        uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>((((FAST_START ? n_tot_tiles + 1 : n_tot_tiles) & 1) ? smKV1 : smKV0));
         uint8_t* smOut_sc_hg = reinterpret_cast<uint8_t*>(&smP2[h_base * 8]);
         const int d_warp_base = sw * 256;
         const size_t h_row_base = static_cast<size_t>(m) * 64u;
@@ -3023,6 +3131,55 @@ inline cudaError_t init_cqsp64_kernel_attributes() {
     if (err != cudaSuccess) return err;
     return set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, true>, kCqsp64HalfRegQSmemBytes);
 }
+// The ROPE_Q kernels are loaded only when DS41_PREFILL_DENSE_PERSIST uses them. One row per block in the first
+// kernel, as cqsp64_pick_q_per_cta() chooses.
+inline cudaError_t init_cqsp64_rope_q_kernel_attributes() {
+    cudaError_t err = cudaSuccess;
+    const auto set_smem = [&](auto fn, size_t bytes) {
+        if (err == cudaSuccess)
+            err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+    };
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_kernel<1, false, false, true>, kCqsp64FlashSmemBytes);
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_kernel<1, false, true, true>, kCqsp64FlashSmemBytes);
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false, false, true>, kCqsp64HalfRegQSmemBytes);
+    set_smem(rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false, false, true>, kCqsp64HalfRegQSmemBytes);
+    return err;
+}
+
+// DS41_PREFILL_FA_FAST_START: the same two plans on the FAST_START kernels. Nothing here runs, or is
+// loaded, while the flag is 0.
+struct Cqsp64HalfRegQArgs {
+    const __nv_bfloat16* Q_sp;
+    const uint8_t* kv_win_mxfp8;
+    const __nv_bfloat16* win_ring;
+    const uint8_t* comp_kv_fp4_pool;
+    const int32_t *comp_topk_phys_sp, *comp_topk_n_sp, *slot_ids_sp, *positions_sp;
+    const void* attn_sink;
+    uint32_t sink_dtype;
+    bool inv_rope;
+    __nv_bfloat16* O_sp;
+    uint8_t *O_fp8_out, *O_sc_out;
+    float softmax_scale;
+    int M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0;
+    const __nv_bfloat16* swa_bf16;
+};
+
+template <int Q_PER_CTA, bool WRITE_O_BF16, bool ROPE_Q = false>
+inline cudaError_t launch_cqsp64_halfregq_fast_start(const Cqsp64HalfRegQArgs& a, cudaStream_t stream) {
+    static const cudaError_t attr = cudaFuncSetAttribute(
+        rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<Q_PER_CTA, 1, WRITE_O_BF16, true, ROPE_Q>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kCqsp64HalfRegQSmemBytes));
+    if (attr != cudaSuccess) return attr;
+    const int blocks = Q_PER_CTA == 0 ? std::min(kCqsp64AttnSms, a.M_sp)
+                                      : (a.M_sp + Q_PER_CTA - 1) / std::max(1, Q_PER_CTA);
+    rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<Q_PER_CTA, 1, WRITE_O_BF16, true, ROPE_Q>
+        <<<blocks, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
+            a.Q_sp, a.kv_win_mxfp8, a.win_ring, a.comp_kv_fp4_pool, a.comp_topk_phys_sp, a.comp_topk_n_sp,
+            a.slot_ids_sp, a.positions_sp, a.attn_sink, a.sink_dtype, a.inv_rope,
+            a.O_sp, a.O_fp8_out, a.O_sc_out, a.softmax_scale,
+            a.M_sp, a.layer_id, a.num_layers, a.src_idx, a.ratio, a.inline_win_p0, a.swa_bf16);
+    return cudaGetLastError();
+}
 
 inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     const __nv_bfloat16* Q_sp,
@@ -3049,14 +3206,21 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     int inline_win_p0 = -1,
     const int32_t* comp_topk_phys_sp = nullptr,
     int qtiled_mode_override = -999,
-    const __nv_bfloat16* swa_bf16 = nullptr
+    const __nv_bfloat16* swa_bf16 = nullptr,
+    bool rope_q = false,                             // Q_sp has no forward RoPE yet: apply it here (FP8 output only)
+    int fast_start_override = -1
 ) {
     if (M_sp <= 0) return cudaSuccess;
+    if (rope_q && (freqs32 == nullptr || O_sp != nullptr || q_per_cta_override > 1)) return cudaErrorInvalidValue;
     static bool s_attr_set = false;
     if (!s_attr_set) {
         cudaError_t err = init_cqsp64_kernel_attributes();
         if (err != cudaSuccess) return err;
         s_attr_set = true;
+    }
+    if (rope_q) {
+        static const cudaError_t s_rope_attr = init_cqsp64_rope_q_kernel_attributes();
+        if (s_rope_attr != cudaSuccess) return s_rope_attr;
     }
     const bool write_o = (O_sp != nullptr);
     const bool has_csa2 = (ratio > 0) && (src_idx >= 0) && (comp_kv_fp4_pool != nullptr);
@@ -3075,6 +3239,27 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
         rt_prefill_cqsp64_inv_rope_table_kernel<<<(M_sp + 7) / 8, 256, 0, stream>>>(
             positions_sp, freqs32, O_fp8_out, M_sp, qt_plan == Cqsp64QtiledPlan::Baseline ? 1 : 4);
     }
+    const int fast_start = fast_start_override >= 0 ? fast_start_override : env_prefill_fa_fast_start();
+    const bool csa = qt_plan == Cqsp64QtiledPlan::HalfRegQQ4Csa2;
+    if (layer_id < kEncCqsp64MaxLayer && qt_plan != Cqsp64QtiledPlan::Baseline && prefill_fa_fast_start_applies(fast_start, csa)) {
+        const Cqsp64HalfRegQArgs a{
+            Q_sp, kv_win_mxfp8, win_ring, csa ? comp_kv_fp4_pool : nullptr, csa ? comp_topk_phys_sp : nullptr,
+            comp_topk_n_sp, slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope, O_sp, O_fp8_out, O_sc_out,
+            softmax_scale, M_sp, layer_id, num_layers, csa ? src_idx : -1, csa ? ratio : 0, inline_win_p0, swa_bf16};
+        if (!csa) {
+            if (rope_q) return launch_cqsp64_halfregq_fast_start<0, false, true>(a, stream);
+            return write_o ? launch_cqsp64_halfregq_fast_start<0, true>(a, stream)
+                           : launch_cqsp64_halfregq_fast_start<0, false>(a, stream);
+        }
+        if (fast_start == 3) {
+            if (rope_q) return launch_cqsp64_halfregq_fast_start<1, false, true>(a, stream);
+            return write_o ? launch_cqsp64_halfregq_fast_start<1, true>(a, stream)
+                           : launch_cqsp64_halfregq_fast_start<1, false>(a, stream);
+        }
+        if (rope_q) return launch_cqsp64_halfregq_fast_start<4, false, true>(a, stream);
+        return write_o ? launch_cqsp64_halfregq_fast_start<4, true>(a, stream)
+                       : launch_cqsp64_halfregq_fast_start<4, false>(a, stream);
+    }
     if (qt_plan == Cqsp64QtiledPlan::HalfRegQP48Swa) {
         const dim3 grid(std::min(48, M_sp));
         if (write_o) {
@@ -3082,6 +3267,12 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
+                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
+        } else if (rope_q) {
+            rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false, false, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
+                Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
+                nullptr, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
@@ -3100,6 +3291,12 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
+        } else if (rope_q) {
+            rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false, false, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
+                Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
+                slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
+                nullptr, O_fp8_out, O_sc_out, softmax_scale,
+                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
@@ -3112,12 +3309,13 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     const int qpc = (q_per_cta_override == 1 || q_per_cta_override == 2 || q_per_cta_override == 4)
         ? q_per_cta_override
         : cqsp64_pick_q_per_cta(M_sp);
-    auto dispatch = [&](auto q_tag, auto wo_tag) {
+    auto dispatch = [&](auto q_tag, auto wo_tag, auto rope_tag) {
         constexpr int QPC = decltype(q_tag)::value;
         constexpr bool WO = decltype(wo_tag)::value;
+        constexpr bool RQ = decltype(rope_tag)::value;
         const dim3 grid((M_sp + QPC - 1) / QPC);
         if (use_phys) {
-            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, true><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
+            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, true, RQ><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
                 Q_sp, swa_bf16 ? nullptr : kv_win_mxfp8, swa_bf16 ? swa_bf16 : kv_win_cur, win_ring, batch_win_prev_sp,
                 comp_kv_fp4_pool, page_tables, comp_topk_sp, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
@@ -3125,7 +3323,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 M_sp, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
                 inline_win_p0, comp_topk_phys_sp);
         } else {
-            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, false><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
+            rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, false, RQ><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
                 Q_sp, swa_bf16 ? nullptr : kv_win_mxfp8, swa_bf16 ? swa_bf16 : kv_win_cur, win_ring, batch_win_prev_sp,
                 comp_kv_fp4_pool, page_tables, comp_topk_sp, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
@@ -3134,21 +3332,25 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 inline_win_p0, nullptr);
         }
     };
+    const std::false_type no{};
+    const std::true_type yes{};
     if (qpc == 4) {
-        if (write_o) dispatch(std::integral_constant<int, 4>{}, std::true_type{});
-        else         dispatch(std::integral_constant<int, 4>{}, std::false_type{});
+        if (write_o) dispatch(std::integral_constant<int, 4>{}, yes, no);
+        else         dispatch(std::integral_constant<int, 4>{}, no, no);
     } else if (qpc == 2) {
-        if (write_o) dispatch(std::integral_constant<int, 2>{}, std::true_type{});
-        else         dispatch(std::integral_constant<int, 2>{}, std::false_type{});
+        if (write_o) dispatch(std::integral_constant<int, 2>{}, yes, no);
+        else         dispatch(std::integral_constant<int, 2>{}, no, no);
     } else {
-        if (write_o) dispatch(std::integral_constant<int, 1>{}, std::true_type{});
-        else         dispatch(std::integral_constant<int, 1>{}, std::false_type{});
+        if (rope_q)       dispatch(std::integral_constant<int, 1>{}, no, yes);
+        else if (write_o) dispatch(std::integral_constant<int, 1>{}, yes, no);
+        else              dispatch(std::integral_constant<int, 1>{}, no, no);
     }
     return cudaGetLastError();
 }
 
 // Pass 24B: Vectorized 16B Cyclic-4 Unpack for 528 B/row (33 x uint4) Native MXFP8 kv_win:
-//   src_buckets [4, stride_c4, 528 B] -> dst_contig [M_active, 528 B] (0-ULP exact, ~6 us @ M=2541!)
+//   src_buckets [W, stride_c4, 528 B] -> dst_contig [M_active, 528 B] (0-ULP exact, ~6 us @ M=2541!)
+template <int W = 4>
 static __global__ void rt_cyclic4_unpack_kv_mxfp8_kernel(
     const uint8_t* __restrict__ src_buckets,
     uint8_t* __restrict__ dst_contig,
@@ -3165,9 +3367,9 @@ static __global__ void rt_cyclic4_unpack_kv_mxfp8_kernel(
         const size_t g     = idx / kKvWinMxfp8RowU4;
         const size_t u     = idx - g * kKvWinMxfp8RowU4;
         const int m        = trim_off + static_cast<int>(g);
-        const int r        = m & 3;
-        const int ls_r     = (trim_off <= 0) ? 0 : ((trim_off + 3 - r) >> 2);
-        const int slot     = (m >> 2) - ls_r;
+        const int r        = ds41::tp::CyclicRows<W>::owner(m);
+        const int ls_r     = ds41::tp::CyclicRows<W>::first(trim_off, r);
+        const int slot     = ds41::tp::CyclicRows<W>::slot(m) - ls_r;
         const size_t srow  = static_cast<size_t>(r) * static_cast<size_t>(stride_c4) + static_cast<size_t>(slot);
         dst4[idx] = src4[srow * kKvWinMxfp8RowU4 + u];
     }

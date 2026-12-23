@@ -254,7 +254,7 @@ struct Bench {
         host_freqs(hf);
         CU(cudaMemcpy(sink, hs, sizeof(hs), cudaMemcpyHostToDevice));
         CU(cudaMemcpy(freqs, hf, sizeof(hf), cudaMemcpyHostToDevice));
-        CU(cudaFuncSetAttribute(ds41::runtime::rt_csa2_swa_flash_attn_cqsp_v2_kernel,
+        CU(cudaFuncSetAttribute(ds41::runtime::rt_csa2_swa_flash_attn_cqsp_v2_kernel<16>,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 50176));
         ds41::longctx::init_longctx_kernel_attributes();
         CU(cudaStreamSynchronize(s));
@@ -298,7 +298,7 @@ struct Bench {
                 kScale, rows, kHeads, 0, 0, kLayers, src, ratio, kPages, s, first_pos));
             break;
         case kCqspV2:
-            ds41::runtime::rt_csa2_swa_flash_attn_cqsp_v2_kernel<<<dim3(kHeads / 16, rows), 128, 50176, s>>>(
+            ds41::runtime::rt_csa2_swa_flash_attn_cqsp_v2_kernel<16><<<dim3(kHeads / 16, rows), 128, 50176, s>>>(
                 q, kv_bf16, ring, nullptr, kv4, pages, topk, topk_n, slots, pos, sink, f32, f, bf16, fp8, sc,
                 kScale, rows, kHeads, 0, 0, kLayers, src, ratio, kPages, first_pos);
             CU(cudaGetLastError());

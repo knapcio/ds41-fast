@@ -81,20 +81,23 @@ inline constexpr int32_t kMinReplay = kEncoderCone + kTrapRows;                 
 // treat all of them as a class of their own.
 inline constexpr int32_t kBinvSmallMaxM = 1024;
 
-// Smallest chunk that runs sequence-parallel prefill (SP), which splits its rows over the four ranks.
+// Smallest chunk that runs sequence-parallel prefill (SP), which splits its rows over the ranks.
 // The runtime and the Engram store must agree on it: the store gives a rank only its own quarter of an
 // SP chunk, and a runtime that read all rows would find zeros. Both use this function, and the value
 // is part of the startup agreement.
 // DS41_SP_MIN_M: unset or empty -> 640, otherwise at least 256. BINV=1 never goes below 640: every
 // rank then has at least 158 rows, and small-batch kernels end at 128. DS41_SP_MIN_M=1025 brings back
 // the threshold used before v0.13.0.
-// DS41_FORCE_PREFILL_FAST bit 16 (opt-in) lowers both the default and the bound of BINV=1 to 256 rows.
-// A rank then has 62 rows or more. All of them run the prefill class, so no small-batch kernel is involved.
+// DS41_FORCE_PREFILL_FAST bit 16 lowers both the default and the bound of BINV=1 to 256 rows. It is opt-in on
+// four ranks and on by default on three (force_prefill_fast::sp256_on): four prompts of about 150 tokens
+// make one chunk of about 600 rows, and three ranks would otherwise each compute all of it. A rank then has
+// 62 rows or more. All of them run the prefill class, so no small-batch kernel is involved.
 // A DS41_SP_MIN_M that is set still counts.
+// `world` has no default, so that no caller falls back to the four-rank limit. Without BINV it has no effect.
 inline constexpr int32_t kSpMinRows = 640;
-inline int32_t sp_min_rows_from_env(bool binv) noexcept {
+inline int32_t sp_min_rows_from_env(bool binv, int world) noexcept {
     const char* e = std::getenv("DS41_SP_MIN_M");
-    const bool sp256 = binv && (force_prefill_fast::mask() & force_prefill_fast::kSp256) != 0u;
+    const bool sp256 = binv && force_prefill_fast::sp256_on(world);
     const int32_t lowest = sp256 ? force_prefill_fast::kSp256MinRows : kSpMinRows;
     const int32_t m = (!e || e[0] == '\0') ? lowest : std::max(256, std::atoi(e));
     return binv ? std::max(lowest, m) : m;
@@ -516,6 +519,11 @@ inline bool micro_cont_requested_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && *e && std::strcmp(e, "0") != 0;
 }
+// Strict opt-in ("1") used for three-rank continuation so malformed values like "false" never activate it.
+inline bool micro_cont_strict_opt_in_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && std::strcmp(e, "1") == 0;
+}
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
 // chunk size (BINV exact math, CED with the exact trim).
 //
@@ -526,6 +534,13 @@ inline bool micro_cont_requested_in_env() noexcept {
 // continuations. make test-prefix-micro-cont-cublaslt-gpu compares the bytes.
 inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
     return park && binv_exact && ced_exact;
+}
+// The decoder tail of the exact trim. Four ranks need Cyclic-4 (DS41_CED_CYCLIC4_SP=1, the default). Three
+// ranks have no Cyclic-4 and crop the tail in blocks. Short continuations use the same kernels there, but
+// no test on three nodes has compared their bits yet, so they run only when `requested`
+// (DS41_PREFIX_MICRO_CONT=1 or DS41_L20_CKPT=1 is set). Otherwise such a turn replays about 5K rows.
+inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on, bool requested) noexcept {
+    return has_cyclic4 ? cyclic4_on : requested;
 }
 
 // CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).
@@ -768,7 +783,8 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
     const int32_t rows = prompt_len - hit;
     const int32_t c = long_lane_chunk(chunk);
     const int32_t n = (rows + c - 1) / c;
-    const int32_t cands[2] = {rows - (n - 1) * c, (rows + n - 1) / n};
+    const int32_t rest = rows - (n - 1) * c;
+    const int32_t cands[3] = {rest, (rows + n - 1) / n, (n >= 2) ? ((c + rest + 1) / 2) : rest};
     for (int32_t f : cands) {
         if (continuation_chunks_in_class(rows, f, chunk, cls, th)) {
             r.verdict = CkptGate::kAllow;

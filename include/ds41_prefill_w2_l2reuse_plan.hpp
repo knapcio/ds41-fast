@@ -11,11 +11,13 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_moe_w2_geom.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace ds41 {
 namespace prefill_p24a {
@@ -187,17 +189,43 @@ inline bool can_use_w2_p24a_fused_shared(
     uintptr_t sh_act_fp8_addr,
     uintptr_t sh_act_sc_addr,
     uintptr_t sh_w2_fp8_addr,
-    uintptr_t sh_w2_sc_addr
+    uintptr_t sh_w2_sc_addr,
+    int I_rank = kP24aFusedSharedK // expert width of the P24A instance that would run the prefix
 ) noexcept {
     if (!p24a_enabled || !fused_shared_enabled) return false;
     if (!run_shared || !sh_inline) return false;
     if (has_ext_shared_out || sh_ext_limit_tok > 0) return false;
     if (m_cur <= 0 || H <= 0 || (H & 255) != 0) return false;
-    if (I_sh != kP24aFusedSharedK || sh_w2_cols != kP24aFusedSharedK || sh_w2_rows != H) return false;
+    if (!prefill_moe::has_tile_kernels(I_rank)) return false;
+    if (I_sh != I_rank || sh_w2_cols != I_rank || sh_w2_rows != H) return false;
     if (sh_act_fp8_addr == 0u || sh_act_sc_addr == 0u || sh_w2_fp8_addr == 0u || sh_w2_sc_addr == 0u) return false;
     if ((sh_act_fp8_addr & 15u) != 0u || (sh_w2_fp8_addr & 15u) != 0u) return false;
     if ((sh_act_sc_addr & 1u) != 0u || (sh_w2_sc_addr & 1u) != 0u) return false;
     return true;
+}
+
+// Turns the run-time choices of one P24A band into template arguments: calls
+// launch(discard, fused, fresh, width) with integral constants.
+template <class Launch>
+inline void dispatch_p24a_band(bool discard, bool fuse, bool fresh, int I_rank, const Launch& launch) {
+    prefill_moe::with_tile_width(I_rank, [&](auto w) {
+        auto dispatch = [&](auto d, auto f) {
+            if (fresh) launch(d, f, std::true_type{}, w);
+            else launch(d, f, std::false_type{}, w);
+        };
+        auto select_fusion = [&](auto d) {
+            if (fuse) dispatch(d, std::true_type{});
+            else dispatch(d, std::false_type{});
+        };
+        if (discard) select_fusion(std::true_type{});
+        else select_fusion(std::false_type{});
+    });
+}
+
+// P24A is the only prefill W2 kernel with a 768 instance. A routed W2 pass of
+// that width on any other kernel would read 576-byte rows, so it must stop.
+constexpr bool prefill_w2_width_ok(int I_rank, bool p24a) noexcept {
+    return I_rank != moe_w2::kTp3InterPerRank || p24a;
 }
 
 // ============================================================================

@@ -35,6 +35,9 @@ import sys
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ds41_pack as dp
+
 try:
     import numpy as np  # type: ignore
 
@@ -274,23 +277,21 @@ def export_cert_int8_heads(
     if len(shape) != 2:
         raise ValueError(f"Expected 2D tensor for '{tensor_name}', got shape {shape}")
     V, D = shape
-    if V % world_size != 0:
-        raise ValueError(f"Vocab size {V} not divisible by world_size={world_size}")
-    V_local = V // world_size
+    # Same rows as head.weight in rank{r}.ds41 (uneven at world_size 3).
+    vocab_ranges = [dp.tp_shard_range(V, r, world_size, dp.VOCAB_SHARD_BLOCK) for r in range(world_size)]
     b0, b1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
     if (b1 - b0) != V * D * 2:
         raise ValueError(f"Unexpected byte size for '{tensor_name}': {b1 - b0} != {V * D * 2}")
 
-    w_int8_off = align_up(CERT_INT8_HDR_SIZE, TENSOR_ALIGN)
-    scale_off = align_up(w_int8_off + V_local * D, TENSOR_ALIGN)
-    wnorm_off = align_up(scale_off + V_local * 4, TENSOR_ALIGN)
-    bound_off = align_up(wnorm_off + V_local * 4, TENSOR_ALIGN)
-    total_bytes = align_up(bound_off + V_local * 4, PACK_ALIGN)
-
     ranks_info: List[Dict[str, object]] = []
     with open(spath, "rb") as fin:
-        for rank in range(world_size):
-            vocab_offset = rank * V_local
+        for rank, (vocab_offset, vocab_end) in enumerate(vocab_ranges):
+            V_local = vocab_end - vocab_offset
+            w_int8_off = align_up(CERT_INT8_HDR_SIZE, TENSOR_ALIGN)
+            scale_off = align_up(w_int8_off + V_local * D, TENSOR_ALIGN)
+            wnorm_off = align_up(scale_off + V_local * 4, TENSOR_ALIGN)
+            bound_off = align_up(wnorm_off + V_local * 4, TENSOR_ALIGN)
+            total_bytes = align_up(bound_off + V_local * 4, PACK_ALIGN)
             fname = f"ds41_cert_int8_head_rank{rank}.bin"
             out_path = os.path.join(out_dir, fname)
 
@@ -390,7 +391,7 @@ def export_cert_int8_heads(
         "source_shard": os.path.basename(spath),
         "world_size": world_size,
         "vocab_total": V,
-        "vocab_local": V_local,
+        "vocab_local": vocab_ranges[0][1],  # largest shard; see ranks[] for each rank's rows
         "hidden_size": D,
         "ranks": ranks_info,
         "elapsed_sec": round(time.perf_counter() - t0, 2),

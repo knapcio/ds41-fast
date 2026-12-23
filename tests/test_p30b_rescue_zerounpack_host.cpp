@@ -169,6 +169,12 @@ void test_split_rows(int m) {
         assert(std::memcmp(base + off + kMoeAgRwOffset, weights.data() + t * k, 24) == 0);
     }
     assert(ds41::pingpong::detail::wire_sp_moe_ag_bytes(mb, 4) == 3 * b.size() / 4);
+    // Three ranks send whole even strides: 8192 rows are 3 x 2732, not 3 x 2731.
+    namespace pp = ds41::pingpong;
+    assert(pp::detail::wire_sp_moe_ag_bytes(8192, 3) == 2ull * 2732 * pp::kSpMoeAgRowBytes);
+    assert(pp::detail::wire_wo_a2a_bytes(8192, 3) == 2ull * 2732 * pp::kSpWoA2aRowBytes);
+    assert(pp::detail::wire_w2_rs_bytes(8192, 5120, 3) == 2ull * 2732 * 5120 * 4);
+    assert(pp::detail::wire_w2_rs_bytes(8191, 5120, 4) == 3ull * 2048 * 5120 * 4);
 }
 
 void test_wire_and_scratch() {

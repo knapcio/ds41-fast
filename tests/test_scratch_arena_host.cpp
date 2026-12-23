@@ -181,10 +181,47 @@ static void test_env_and_digest() {
         assert(sa::mix_startup_digest(h0, true) != h0);
     }
 
-    // Verify arena layout invariants across TP1, TP2, and TP4 geometries.
-    for (size_t W : {size_t(1), size_t(2), size_t(4)}) {
+    // Verify arena layout invariants across TP1..TP4 geometries.
+    for (size_t W : {size_t(1), size_t(2), size_t(3), size_t(4)}) {
         verify_layout(sa::make_runtime_scratch_dims(4096u, 16u, ds41::kMaxCtx, W), "world_size_4k");
         verify_layout(sa::make_runtime_scratch_dims(16384u, 16u, ds41::kMaxCtx, W), "world_size_16k");
+        if (W != 3u) {
+            const sa::RuntimeScratchDims d = sa::make_runtime_scratch_dims(16384u, 16u, ds41::kMaxCtx, W);
+            assert(d.heads_local == ds41::kNumHeads / W && d.inter_rank == ds41::kMoeInterSize / W);
+            assert(d.o_mid_local_dim == (ds41::kOGroups / W) * ds41::kOLoraRank);
+        }
+    }
+    // world_size 3: buffers fit 24 heads (64 / 3 = 21 would overflow on ranks 0 and 1), and the pair
+    // rows are capped at width 768 like they are at 576.
+    for (size_t batch : {size_t(1024), size_t(4096), size_t(16384)}) {
+        const sa::RuntimeScratchDims d3 = sa::make_runtime_scratch_dims(batch, 16u, ds41::kMaxCtx, 3u);
+        const sa::RuntimeScratchDims d4 = sa::make_runtime_scratch_dims(batch, 16u, ds41::kMaxCtx, 4u);
+        assert(d3.heads_local == 24u && d3.o_mid_local_dim == 3072u && d3.inter_rank == 768u);
+        for (const auto* d : {&d3, &d4}) {
+            const auto rows = static_cast<size_t>(ds41::tp::sp_alloc_rows(static_cast<int64_t>(batch), d == &d3 ? 3 : 4));
+            assert(d->max_m == rows && d->max_m_pad4 == rows && d->max_pairs == rows * ds41::kTopK);
+        }
+        for (int r = 0; r < 3; ++r) {
+            const ds41::tp::AttnShard s = ds41::tp::attn_shard(r, 3);
+            assert(static_cast<size_t>(s.heads) <= d3.heads_local && static_cast<size_t>(s.o_mid) <= d3.o_mid_local_dim);
+        }
+        assert(d3.moe_pair_out_rows == d4.moe_pair_out_rows && d3.moe_pair_out_rows < d3.max_pairs);
+    }
+}
+
+// A 192-row verify pass writes one pair row per token and expert, with any slot count.
+static void test_verify_pair_rows() {
+    const size_t need = static_cast<size_t>(ds41::kMaxVerifyRows) * ds41::kTopK;
+    assert(need == 1152u);
+    for (const size_t W : {size_t(3), size_t(4)}) {
+        for (const size_t slots : {size_t(8), size_t(16), size_t(35), size_t(36), size_t(64)}) {
+            for (const size_t batch : {size_t(192), size_t(4096), size_t(16384)}) {
+                const sa::RuntimeScratchDims d = sa::make_runtime_scratch_dims(batch, slots, ds41::kMaxCtx, W);
+                assert(d.moe_pair_out_rows >= need);
+                assert(d.moe_pair_out_rows >= slots * ds41::kv_layout::kMaxSpecK * 4u);
+                verify_layout(d, W == 3u ? "verify_rows_tp3" : "verify_rows_tp4");
+            }
+        }
     }
 }
 
@@ -218,6 +255,11 @@ static void test_cqsp64_cross_layer_topk_regression() {
     const size_t ded_bytes = sa::c4_local_topk_bytes(d.max_m);
     assert(ded_bytes == c4_sp_cap * (static_cast<size_t>(ds41::kIndexTopK) + 1u) * sizeof(int32_t));
     assert(ded_bytes < 3u * 1024u * 1024u); // ~2.01 MiB at 4K
+    // Three ranks: a third of the rows, rounded up to an even count. One and two ranks keep the four-rank size.
+    const size_t c4_sp_cap3 = static_cast<size_t>(ds41::tp::sp_stride(static_cast<int64_t>(d.max_m), 3));
+    assert(c4_sp_cap3 * 3u >= d.max_m && c4_sp_cap3 > c4_sp_cap);
+    assert(sa::c4_local_topk_bytes(d.max_m, 3) == c4_sp_cap3 * (static_cast<size_t>(ds41::kIndexTopK) + 1u) * sizeof(int32_t));
+    assert(sa::c4_local_topk_bytes(d.max_m, 1) == ded_bytes && sa::c4_local_topk_bytes(d.max_m, 2) == ded_bytes);
     assert(ar.saved_bytes() > ded_bytes);
 }
 
@@ -304,6 +346,7 @@ static void test_engram_block_capacity() {
 int main() {
     assert(make_dims(192u, 1u).moe_pair_out_rows >= 192u * ds41::kTopK);
     test_env_and_digest();
+    test_verify_pair_rows();
     test_engram_block_capacity();
     test_cqsp64_cross_layer_topk_regression();
     test_fail_closed_guards();

@@ -3,12 +3,16 @@
 // vision/ds41_vision.hpp — Clean-Room DeepSeek-V4.1-Flash-1214 Native Vision
 //                          Encoder (32-Layer ViT + 3x3 Aligner + Span Builder)
 //
-// Resident on rank 0 (~925.6 MiB BF16 weights in a single 256B-aligned GPU slab).
+// Runs on rank 0, or on every rank with DS41_VISION_TP=1 (sliced weights) or
+// DS41_VISION_DP=1 (whole images). Full weights: ~925.6 MiB BF16.
 // Host-safe verification API (`verify_vision_pack_host`) compiles without CUDA.
 // ============================================================================
 
+#include "../include/ds41_vision_dp.hpp"
 #include "../include/ds41_vision_inject.hpp"
+#include "../include/ds41_vision_job.hpp"
 #include "../include/ds41_vision_tp.hpp"
+#include "../include/ds41_vision_vit_mma.hpp"
 #include "../include/ds41_vmm_loader.hpp"
 
 #include <cstddef>
@@ -261,6 +265,10 @@ public:
     uint32_t tp_size() const noexcept { return weights_.tp_size; }
     bool last_alloc_oom() const noexcept { return last_alloc_oom_; }
     const VisionWeights1214& weights() const noexcept { return weights_; }
+    // Tensor-core ViT attention (DS41_VISION_VIT_MMA) in all encode functions, single-rank and TP. Needs no
+    // workspace of its own, so it can be set before or after init. Output differs from the scalar kernel by rounding.
+    void set_vit_mma(bool on) noexcept { vit_mma_ = on; }
+    bool vit_mma() const noexcept { return vit_mma_; }
     static size_t workspace_bytes(VisionGrid1214 grid) noexcept;
     static size_t workspace_bytes_tp(VisionGrid1214 grid, uint32_t tp_size) noexcept;
     static size_t max_workspace_bytes() noexcept;
@@ -271,6 +279,15 @@ public:
     // Access pre-reserved BF16 patch stage buffer on GPU (sized for max_patch_stage_bf16_bytes()
     // after reserve_max_workspace(), or dynamically grown for grid).
     __nv_bfloat16* ensure_bf16_patch_stage(VisionGrid1214 grid, std::string* err_out = nullptr);
+
+    // BF16 patches of one image and the span they encode to, side by side in the patch stage (DS41_VISION_DP
+    // workers). After reserve_max_workspace() on full weights this allocates nothing for any valid grid.
+    bool ensure_bf16_patch_and_span_stage(
+        VisionGrid1214 grid,
+        __nv_bfloat16*& d_patches,
+        __nv_bfloat16*& d_span,
+        std::string* err_out = nullptr
+    );
 
     // Encode normalized FP32 patches [n_vit_h * n_vit_w, 588] -> aligner features [n_llm_h * n_llm_w, 5120] BF16.
     bool encode_image(
@@ -301,6 +318,17 @@ public:
     //   [image_start] + ([aligner_row] * n_llm_w + [image_newline]) * n_llm_h + [image_end]
     bool encode_and_assemble_span(
         const float* d_patches_f32,
+        VisionGrid1214 grid,
+        __nv_bfloat16* d_span_out_bf16,
+        cudaStream_t stream = nullptr,
+        const VisionConfig1214& cfg = VisionConfig1214{},
+        std::string* err_out = nullptr
+    );
+
+    // Same from BF16 patches. encode_and_assemble_span rounds its FP32 patches to BF16 first and then runs
+    // this code, so both give the same bytes.
+    bool encode_and_assemble_span_bf16(
+        const __nv_bfloat16* d_patches_bf16,
         VisionGrid1214 grid,
         __nv_bfloat16* d_span_out_bf16,
         cudaStream_t stream = nullptr,
@@ -343,15 +371,48 @@ public:
         std::string* err_out = nullptr
     );
 
+    // DS41_VISION_ASYNC: the encode of encode_and_assemble_span_bf16 in resumable units, with the same bytes.
+    //   begin_units; run_unit for every unit of the plan, in order; finish_units; drop_units
+    // begin_units allocates only if reserve_max_workspace() did not. The other calls only queue work, and the host
+    // buffers have to live until the caller has synced the stream. Between two units the caller may sync and do
+    // anything else on the GPU: the state stays in the workspace, and every other encode fails until drop_units().
+    // run_unit refuses a ticket that is not exactly the next unit of the open job.
+    bool begin_units(uint64_t job, const ds41::vision_job::UnitPlan& plan, std::string* err_out = nullptr);
+    bool run_unit(
+        const ds41::vision_job::Ticket& ticket,
+        const uint16_t* h_patches_bf16, // read by the first unit
+        cudaStream_t stream = nullptr,
+        const VisionConfig1214& cfg = VisionConfig1214{},
+        std::string* err_out = nullptr
+    );
+    bool finish_units(uint64_t job, uint16_t* h_span_out, cudaStream_t stream = nullptr, std::string* err_out = nullptr);
+    void drop_units() noexcept;
+    uint64_t open_job() const noexcept; // 0 = none
+
 private:
     struct Impl;
     bool ensure_impl(std::string* err_out);
     bool ensure_workspace(VisionGrid1214 grid, std::string* err_out);
+    bool grow_patch_stage(size_t nbytes, std::string* err_out);
+    // Single-rank encoder bodies. The patches are FP32 or, if d_patches_bf16 is set, BF16.
+    bool encode_image_any(
+        const float* d_patches_f32, const __nv_bfloat16* d_patches_bf16, VisionGrid1214 grid,
+        __nv_bfloat16* d_aligner_out_bf16, cudaStream_t stream, const VisionConfig1214& cfg, std::string* err_out);
+    bool encode_and_assemble_span_any(
+        const float* d_patches_f32, const __nv_bfloat16* d_patches_bf16, VisionGrid1214 grid,
+        __nv_bfloat16* d_span_out_bf16, cudaStream_t stream, const VisionConfig1214& cfg, std::string* err_out);
+
+    bool encode_unit(
+        const ds41::vision_job::Unit& unit, const float* d_patches_f32, const __nv_bfloat16* d_patches_bf16,
+        VisionGrid1214 grid, __nv_bfloat16* d_aligner_out_bf16, cudaStream_t stream, const VisionConfig1214& cfg,
+        std::string* err_out);
+    __nv_bfloat16* unit_rows() const noexcept;
 
     Impl*             impl_           = nullptr;
     VisionWeights1214 weights_{};
     bool              owns_weights_   = false;
     bool              last_alloc_oom_ = false;
+    bool              vit_mma_        = false;
 };
 
 namespace kernels {
@@ -384,12 +445,26 @@ void launch_qkv_bias_split_rope_parts_sharded(
     const float* cos_tbl, const float* sin_tbl,
     __nv_bfloat16* q_h, __nv_bfloat16* k_h, __nv_bfloat16* v_h,
     uint32_t L, uint32_t local_heads, cudaStream_t stream);
+// Writes the output rows [q_begin, q_end) only. Every row attends to all L keys, so the cuts do not change bits.
 void launch_flash_attn_noncausal_d64(
     const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
-    __nv_bfloat16* out_row_major, uint32_t L, cudaStream_t stream);
+    __nv_bfloat16* out_row_major, uint32_t L, uint32_t q_begin, uint32_t q_end, cudaStream_t stream);
+inline void launch_flash_attn_noncausal_d64(
+    const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
+    __nv_bfloat16* out_row_major, uint32_t L, cudaStream_t stream) {
+    launch_flash_attn_noncausal_d64(q_h, k_h, v_h, out_row_major, L, 0u, L, stream);
+}
 void launch_flash_attn_noncausal_d64_sharded(
     const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
     __nv_bfloat16* out_row_major, uint32_t L, uint32_t local_heads, cudaStream_t stream);
+// Tensor-core attention for 64-dim heads. Q/K/V and `out_row_major` as in launch_flash_attn_noncausal_d64_sharded
+// (local_heads = 16 for the full ViT). Writes the rows `queries` of `out_row_major` [L, local_heads * 64] and no
+// other; the buffers are always those of the whole sequence. Several ranges give the bytes of one launch over
+// [0, L). Q, K and V must be 16-byte aligned. Returns false and launches nothing for an empty or invalid range.
+[[nodiscard]] bool launch_vit_attn_mma_d64(
+    const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
+    __nv_bfloat16* out_row_major, uint32_t L, uint32_t local_heads,
+    ds41::vision_vit_mma::QueryRange queries, cudaStream_t stream);
 void launch_swiglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, uint32_t rows, uint32_t inter_dim, cudaStream_t stream);
 void launch_swiglu_split_bf16(
     const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,

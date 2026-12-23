@@ -41,6 +41,7 @@ inline constexpr size_t kDecodeCompactEntryBytes = kDecodeCompactHdrBytes + kRaw
 inline constexpr int    kCompactRoceMaxM         = 1024; // Pass 26D: covers decode + all non-SP BINV=1 prefills (<= 6.28 MiB < 16 MiB MR)
 inline constexpr size_t kStepCacheCapacity = 2048u; // power of 2 (~570 KiB total)
 inline constexpr size_t kStepCacheMaxProbe = 16u;
+inline constexpr size_t kStepCacheDeepProbe = 128u; // with DS41_ENGRAM_DRAFT_PF_DEPTH
 
 inline constexpr bool can_use_compact_roce_m(int M, int sp_min_m) noexcept {
     return (M >= 1) && (M <= kCompactRoceMaxM) && (M < sp_min_m);
@@ -146,6 +147,43 @@ inline constexpr int select_draft_pf_k_cap(int B, int K) noexcept {
     if (B >= 12) return (K < 2) ? K : 2;
     if (B >= 6)  return (K < 3) ? K : 3;
     return K;
+}
+
+// The two switches below take one digit in range. Anything else, "0" included, leaves the shipped path on.
+inline int parse_small_opt_in(const char* v, int max) noexcept {
+    return v && v[0] >= '1' && v[0] <= '0' + max && v[1] == '\0' ? v[0] - '0' : 0;
+}
+
+// DS41_ENGRAM_DRAFT_PF_INFLIGHT=1..4: layer 1 draft reads that may be in flight at the same time.
+// 0, the default: the worker waits for each read before it looks for the next drafted token.
+inline constexpr int kMaxDraftPfInflight = 4;
+inline int parse_draft_pf_inflight(const char* v) noexcept { return parse_small_opt_in(v, kMaxDraftPfInflight); }
+
+// DS41_ENGRAM_DRAFT_PF_DEPTH=1..8: read ahead up to this many drafted tokens per stream, also with 6 or
+// more streams. 0, the default: the caps above, which date from drafts of 2-3 tokens at C=8-16. Blocks
+// of up to 7 tokens (8 at C=1) ship today. A value never lowers a cap.
+inline constexpr int kMaxDraftPfDepth = 8;
+inline int parse_draft_pf_depth(const char* v) noexcept { return parse_small_opt_in(v, kMaxDraftPfDepth); }
+
+// Most rows one draft may put into the step cache, root tokens included: 9/16 of its slots. That is
+// 16 streams x (1 + 8) tokens on three ranks. With kStepCacheDeepProbe every one of them finds a slot;
+// a search of kStepCacheMaxProbe slots would turn about one row in 1,000 away at that load.
+inline constexpr int kDraftPfMaxRows = static_cast<int>(kStepCacheCapacity) * 9 / 16;
+
+// Engram rows of one token that a rank owns: 8 with three ranks, 6 with four. Shards split by row range
+// instead of by head reach this only on average, which the free 7/16 of the cache covers.
+inline constexpr int draft_pf_rows_per_token(int world) noexcept {
+    constexpr int kRows = (ds41::kEngramMaxNgram - 1) * ds41::kEngramHeads;
+    return world > 1 ? (kRows + world - 1) / world : kRows;
+}
+
+inline constexpr int select_draft_pf_k_cap(int B, int K, int want, int world) noexcept {
+    const int base = select_draft_pf_k_cap(B, K);
+    if (want <= 0 || base <= 0 || B > kMaxDraftBatch) return base;
+    int cap = K < want ? K : want;
+    const int fit = kDraftPfMaxRows / (B * draft_pf_rows_per_token(world)) - 1; // the root takes one
+    if (cap > fit) cap = fit;
+    return cap > base ? cap : base;
 }
 
 inline bool write_decode_compact_entry(
@@ -265,6 +303,9 @@ public:
         }
     }
 
+    // Longest search for a row, or for a free slot for it. A search ends at the first free slot anyway.
+    void set_max_probe(size_t n) noexcept { max_probe_ = n < kStepCacheCapacity ? n : kStepCacheCapacity; }
+
     bool has_entries() const noexcept { return entry_count_ > 0u; }
     size_t size() const noexcept { return entry_count_; }
 
@@ -272,7 +313,7 @@ public:
         if (entry_count_ == 0u) return false;
         const size_t mask = kStepCacheCapacity - 1u;
         const size_t base = static_cast<size_t>(mix_gid_key(layer_id, gid)) & mask;
-        for (size_t p = 0u; p < kStepCacheMaxProbe; ++p) {
+        for (size_t p = 0u; p < max_probe_; ++p) {
             const Slot& s = slots_[(base + p) & mask];
             if (s.gen != gen_) return false;
             if (s.layer_id == layer_id && s.gid == gid) return true;
@@ -284,7 +325,7 @@ public:
         if (entry_count_ == 0u || !dst264) return false;
         const size_t mask = kStepCacheCapacity - 1u;
         const size_t base = static_cast<size_t>(mix_gid_key(layer_id, gid)) & mask;
-        for (size_t p = 0u; p < kStepCacheMaxProbe; ++p) {
+        for (size_t p = 0u; p < max_probe_; ++p) {
             const Slot& s = slots_[(base + p) & mask];
             if (s.gen != gen_) return false;
             if (s.layer_id == layer_id && s.gid == gid) {
@@ -299,7 +340,7 @@ public:
         if (!raw264) return false;
         const size_t mask = kStepCacheCapacity - 1u;
         const size_t base = static_cast<size_t>(mix_gid_key(layer_id, gid)) & mask;
-        for (size_t p = 0u; p < kStepCacheMaxProbe; ++p) {
+        for (size_t p = 0u; p < max_probe_; ++p) {
             Slot& s = slots_[(base + p) & mask];
             if (s.gen != gen_) {
                 s.gen = gen_;
@@ -328,6 +369,7 @@ private:
     std::vector<Slot> slots_;
     uint32_t gen_ = 0u;
     size_t entry_count_ = 0u;
+    size_t max_probe_ = kStepCacheMaxProbe;
 };
 
 // Build exact 4-token n-gram window `[t_p, t_{p-1}, t_{p-2}, t_{p-3}]` matching

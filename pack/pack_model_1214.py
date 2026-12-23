@@ -11,6 +11,7 @@ Features:
       * Routed experts w2 (.weight & .scale):    col-sharded [1152 -> 288] / scale [72 -> 18]
       * Shared experts (.weight & .scale):       row/col-sharded (or replicated when --replicate-shared)
       * head.weight:                             row-sharded [129280 -> 32320]
+                                                 (--world-size 3: 43104 / 43104 / 43072)
       * embed.weight:                            replicated by default, or row-sharded with --shard-embed
       * ViT + 3x3 aligner:                       replicated by default, or TP4-sharded with --shard-vision (+693 MiB/rank)
       * Attention, mHC, norms, router, small Engram projections: replicated
@@ -92,6 +93,19 @@ def tp4_shard_policy(
     return "rep"
 
 
+def _check_shard_vision(shard_vision: bool, world_size: int) -> None:
+    if shard_vision and world_size != 4:
+        raise ValueError(
+            f"--shard-vision needs world_size=4, got {world_size}: the engine loads sharded vision weights on "
+            "four ranks only. Pack without it, vision then runs on rank 0"
+        )
+
+
+def _uneven_block(name: str) -> int:
+    # Only the LM head may be split unevenly; any other indivisible tensor is an error.
+    return dp.VOCAB_SHARD_BLOCK if name == "head.weight" else 0
+
+
 def _prod(shape: Sequence[int]) -> int:
     p = 1
     for d in shape:
@@ -161,15 +175,12 @@ def slice_tensor_2d(
         return list(shape), blob
     rows, cols = int(shape[0]), int(shape[1])
     if policy == "row":
-        if rows % world != 0:
-            raise ValueError(
-                f"Cannot row-shard '{tensor_name}' shape={shape}: rows={rows} not divisible by world={world}"
-            )
-        r_per = rows // world
+        try:
+            r0, r1 = dp.tp_shard_range(rows, rank, world, _uneven_block(tensor_name))
+        except ValueError as exc:
+            raise ValueError(f"Cannot row-shard '{tensor_name}' shape={shape}: rows={exc}") from exc
         row_b = cols * elem_bytes
-        s0 = rank * r_per * row_b
-        s1 = (rank + 1) * r_per * row_b
-        return [r_per, cols], blob[s0:s1]
+        return [r1 - r0, cols], blob[r0 * row_b : r1 * row_b]
     if policy in ("row2", "row3"):
         parts = 3 if policy == "row3" else 2
         if rows % (parts * world) != 0:
@@ -292,24 +303,22 @@ def _prescan_shards(
                 shard_embed=shard_embed,
                 shard_vision=shard_vision,
             )
-            if pol == "row" and len(sh) in (1, 2) and sh[0] % world_size != 0:
-                raise ValueError(
-                    f"Tensor '{name}' shape={sh} policy=row not divisible by world_size={world_size}"
-                )
-            if pol in ("row2", "row3") and len(sh) in (1, 2):
+            rank_nbytes = nbytes
+            if (pol == "row" and len(sh) in (1, 2)) or (pol == "col" and len(sh) == 2):
+                dim = sh[0] if pol == "row" else sh[1]
+                try:
+                    # Estimate from rank 0, the largest shard (the vocabulary is a whole number of blocks).
+                    r0, r1 = dp.tp_shard_range(dim, 0, world_size, _uneven_block(name) if pol == "row" else 0)
+                except ValueError as exc:
+                    raise ValueError(f"Tensor '{name}' shape={sh} policy={pol}: {exc}") from exc
+                rank_nbytes = nbytes // dim * (r1 - r0)
+            elif pol in ("row2", "row3") and len(sh) in (1, 2):
                 parts = 3 if pol == "row3" else 2
                 if sh[0] % (parts * world_size) != 0:
                     raise ValueError(
                         f"Tensor '{name}' shape={sh} policy={pol} not divisible by {parts * world_size}"
                     )
-            if pol == "col" and len(sh) == 2 and sh[1] % world_size != 0:
-                raise ValueError(
-                    f"Tensor '{name}' shape={sh} policy=col not divisible by world_size={world_size}"
-                )
-            is_sharded_pol = (pol in ("row", "row2", "row3") and len(sh) in (1, 2)) or (
-                pol == "col" and len(sh) == 2
-            )
-            rank_nbytes = nbytes // world_size if is_sharded_pol else nbytes
+                rank_nbytes = nbytes // world_size
             est_rank_bytes += rank_nbytes
             items.append((name, dt, sh, b0, b1, pol))
 
@@ -335,6 +344,7 @@ def _stream_pack_ranks(
     *,
     shard_vision: bool = False,
 ) -> Dict[str, object]:
+    _check_shard_vision(shard_vision, world_size)
     t0 = time.perf_counter()
     idx_path = os.path.join(model_dir, "model.safetensors.index.json")
     with open(idx_path, "rb") as f:
@@ -423,12 +433,12 @@ def _stream_pack_ranks(
                             writers[r].end_raw_tensor(precomputed_sha256=digest)
                     elif can_stream_raw and nbytes > STREAM_CHUNK_BYTES and pol == "row" and len(sh) == 2:
                         # Stream huge row-sharded tensor (e.g. 1.32 GB head.weight / sharded embed.weight)
-                        r_per = sh[0] // world_size
-                        sh_r = [r_per, sh[1]]
-                        slice_nbytes = r_per * sh[1] * elem_b
+                        row_b = sh[1] * elem_b
                         for r in sorted_ranks:
-                            writers[r].begin_raw_tensor(name, dt, sh_r, slice_nbytes)
-                            f.seek(base + b0 + r * slice_nbytes)
+                            r0, r1 = dp.tp_shard_range(sh[0], r, world_size, _uneven_block(name))
+                            slice_nbytes = (r1 - r0) * row_b
+                            writers[r].begin_raw_tensor(name, dt, [r1 - r0, sh[1]], slice_nbytes)
+                            f.seek(base + b0 + r0 * row_b)
                             rem = slice_nbytes
                             while rem > 0:
                                 chunk = _read_exact(f, min(rem, STREAM_CHUNK_BYTES), f"{shard}:{name}[r={r}]")
@@ -555,6 +565,7 @@ def pack_all_ranks(
     shard_vision: bool = False,
 ) -> Dict[str, object]:
     """Pack rank0.ds41 .. rank{world_size-1}.ds41 + pack_manifest.json in ONE sequential pass."""
+    _check_shard_vision(shard_vision, world_size)  # before the output directory exists
     ranks = list(range(world_size))
     out_paths = {r: os.path.join(out_dir, f"rank{r}.ds41") for r in ranks}
     if not dry_run:
@@ -609,7 +620,7 @@ def main():
     if args.all_ranks:
         if not args.out_dir and not args.dry_run:
             ap.error("--all-ranks requires --out-dir DIR")
-        out_dir = args.out_dir or "build/ds41-pack-tp4"
+        out_dir = args.out_dir or f"build/ds41-pack-tp{args.world_size}"
         res = pack_all_ranks(
             model_dir=args.model_dir,
             out_dir=out_dir,

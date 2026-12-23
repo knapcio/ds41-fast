@@ -181,6 +181,7 @@ static void moe() {
             CHECK(tiles<576>(M, 5120, false, o) == base);
             CHECK(tiles<576>(M, 4096, true, o) == base);
             CHECK(tiles<512>(M, 5120, true, o) == base);
+            CHECK(tiles<768>(M, 5120, true, o) == want && tiles<768>(M, 5120, false, o) == base);
         }
     }
     // Bit 8: only split launches of the two lock-free modes, for the shapes with a kernel. The
@@ -192,6 +193,8 @@ static void moe() {
               (split && on && pdl && M >= 9 && M <= 32 && (mode == 0 || mode == 5)));
         CHECK(!m32_moe_redasync_supported(M, 4096, 576, split, mode, on, pdl));
         CHECK(!m32_moe_redasync_supported(M, 5120, 512, split, mode, on, pdl));
+        CHECK(m32_moe_redasync_supported(M, 5120, 768, split, mode, on, pdl) ==
+              m32_moe_redasync_supported(M, 5120, 576, split, mode, on, pdl));
         if (M <= 8) CHECK(!m32_moe_redasync_supported(M, 5120, 576, true, mode, true, true));
         // 33..64 rows listen to their own switch only.
         CHECK(m32_moe_redasync_supported(M, 5120, 576, split, mode, false, pdl, on) ==

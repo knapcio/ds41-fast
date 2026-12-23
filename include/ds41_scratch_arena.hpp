@@ -42,6 +42,8 @@
 
 #include "ds41_config.h"
 #include "ds41_kv_layout.hpp"
+#include "ds41_moe_w2_geom.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -348,7 +350,7 @@ bool bind_runtime_scratch_arena(
 }
 
 // Canonical runtime scratch geometry matching Ds41Tp4Runtime::init() for any valid world size
-// (TP1/TP2/TP4) and bound weight dimensions.
+// (TP1..TP4) and bound weight dimensions. Attention buffers fit the widest rank.
 inline RuntimeScratchDims make_runtime_scratch_dims(
     size_t max_batch_tokens,
     size_t max_slots = 64u,
@@ -359,12 +361,13 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     size_t hidden_size = static_cast<size_t>(kHiddenSize)
 ) noexcept {
     // Fail-safe conservatively to W=1 if an unexpected world size is passed.
-    const size_t W = (world_size == 1u || world_size == 2u || world_size == 4u) ? world_size : 1u;
+    const size_t W = (world_size >= 1u && world_size <= 4u) ? world_size : 1u;
+    const tp::AttnShard attn = tp::max_attn_shard(static_cast<int>(W));
     const size_t eff_inter = (inter_rank > 0u) ? inter_rank : (static_cast<size_t>(kMoeInterSize) / W);
     const size_t eff_shared = std::max<size_t>(shared_inter_max, static_cast<size_t>(kMoeInterSize));
 
     RuntimeScratchDims d{};
-    const size_t max_m = ((max_batch_tokens + 3u) & ~size_t(3u)) + 4u;
+    const size_t max_m = static_cast<size_t>(tp::sp_alloc_rows(static_cast<int64_t>(max_batch_tokens), static_cast<int>(W)));
     const size_t max_m_pad4 = ((max_m + 3u) / 4u) * 4u;
     const size_t lctx_c = (max_model_len + 63u) & ~size_t(63u);
     size_t lctx_m = (lctx_c > 131072u) ? 16u : 32u;
@@ -374,10 +377,10 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     d.max_m_pad4        = max_m_pad4;
     d.max_pairs         = max_m * static_cast<size_t>(kTopK);
     d.hidden_size       = hidden_size;
-    d.heads_local       = static_cast<size_t>(kNumHeads) / W;
+    d.heads_local       = static_cast<size_t>(attn.heads);
     d.head_dim          = static_cast<size_t>(kHeadDim);
     d.q_lora_rank       = static_cast<size_t>(kQLoraRank);
-    d.o_mid_local_dim   = (static_cast<size_t>(kOGroups) / W) * static_cast<size_t>(kOLoraRank);
+    d.o_mid_local_dim   = static_cast<size_t>(attn.o_mid);
     d.idx_heads         = static_cast<size_t>(kIndexHeads);
     d.idx_head_dim      = static_cast<size_t>(kIndexHeadDim);
     d.lctx_max_m        = lctx_m;
@@ -388,10 +391,7 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     d.eng_kv_out_dim    = kEngramKvOutDim;
     d.inter_rank        = eff_inter;
     d.shared_inter_max  = eff_shared;
-    d.moe_pair_out_rows = (eff_inter == static_cast<size_t>(kMoeInterPerRank) && (hidden_size % 256u) == 0u)
-        ? std::max<size_t>(std::min<size_t>(max_m, kMaxVerifyRows) * static_cast<size_t>(kTopK),
-                           max_slots * static_cast<size_t>(kv_layout::kMaxSpecK) * 4u)
-        : d.max_pairs;
+    d.moe_pair_out_rows = moe_w2::pair_out_rows(static_cast<int>(eff_inter), max_m, max_slots, hidden_size);
     return d;
 }
 
@@ -409,9 +409,11 @@ inline RuntimeScratchDims make_tp4_scratch_dims(
 }
 
 // Dedicated persistent storage for cross-layer Cyclic-4 CQSP-64 local top-k
-// allocated outside the arena when DS41_PF_SCRATCH=1 (~8.02 MiB at 16K).
-inline constexpr size_t c4_local_topk_bytes(size_t max_m) noexcept {
-    const size_t c4_sp_cap = (max_m + 3u) / 4u;
+// allocated outside the arena when DS41_PF_SCRATCH=1 (~8.02 MiB at 16K on four ranks).
+// Holds one rank's rows, so three ranks need a third of the chunk.
+inline constexpr size_t c4_local_topk_bytes(size_t max_m, int world_size = kWorldSize) noexcept {
+    const size_t c4_sp_cap = static_cast<size_t>(
+        tp::sp_stride(static_cast<int64_t>(max_m), tp::sp_layout_world(world_size)));
     return c4_sp_cap * (static_cast<size_t>(kIndexTopK) + 1u) * sizeof(int32_t);
 }
 
