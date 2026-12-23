@@ -385,7 +385,7 @@ __device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs(
     const float4 a0 = __ldcv(reinterpret_cast<const float4*>(r0 + elem_off));
     const float4 a1 = __ldcv(reinterpret_cast<const float4*>(r1 + elem_off));
     const float4 a2 = __ldcv(reinterpret_cast<const float4*>(r2 + elem_off));
-    const float4 a3 = ds41::comm::ds41_ring_ldcv_rank3<W>(reinterpret_cast<const float4*>(r3 + elem_off));
+    const float4 a3 = ds41::comm::ds41_ring_ldcv_rank3_f32x4<W>(r3, elem_off);
 
     const float s0 = ds41::comm::ds41_ring_canonical_sum<W>(a0.x, a1.x, a2.x, a3.x);
     const float s1 = ds41::comm::ds41_ring_canonical_sum<W>(a0.y, a1.y, a2.y, a3.y);
@@ -395,7 +395,7 @@ __device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs(
     const float4 b0 = __ldcv(reinterpret_cast<const float4*>(r0 + elem_off + 4u));
     const float4 b1 = __ldcv(reinterpret_cast<const float4*>(r1 + elem_off + 4u));
     const float4 b2 = __ldcv(reinterpret_cast<const float4*>(r2 + elem_off + 4u));
-    const float4 b3 = ds41::comm::ds41_ring_ldcv_rank3<W>(reinterpret_cast<const float4*>(r3 + elem_off + 4u));
+    const float4 b3 = ds41::comm::ds41_ring_ldcv_rank3_f32x4<W>(r3, elem_off + 4u);
 
     const float s4 = ds41::comm::ds41_ring_canonical_sum<W>(b0.x, b1.x, b2.x, b3.x);
     const float s5 = ds41::comm::ds41_ring_canonical_sum<W>(b0.y, b1.y, b2.y, b3.y);

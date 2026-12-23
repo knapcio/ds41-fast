@@ -113,7 +113,11 @@ __global__ __launch_bounds__(128, 2) void rt_csa2_swa_flash_attn_cqsp_v2_kernel(
 
     // Register-only online softmax state (replicated across all 4 warps for rows g & g+8 -> deferred row_l!)
     float row_m0 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g) * kLog2E;
-    float row_m1 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    // With 8 heads per block, rows 8..15 hold no head: the sinks behind the tile may lie outside the table.
+    float row_m1 = -CUDART_INF_F;
+    if constexpr (HEADS_PER_CTA == 16) {
+        row_m1 = dev_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    }
     float row_l0 = (wid == 0) ? 1.0f : 0.0f;
     float row_l1 = (wid == 0) ? 1.0f : 0.0f;
 

@@ -1083,7 +1083,11 @@ __global__ __launch_bounds__(128, 2) void rt_p15k_csa2_flash_attn_opt_kernel(
     constexpr float kLog2E = 1.44269504088896340736f;
     const float scale_log2e = softmax_scale * kLog2E;
     float row_m0 = pa_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g) * kLog2E;
-    float row_m1 = pa_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    // With 8 heads per block, rows 8..15 hold no head: the sinks behind the tile may lie outside the table.
+    float row_m1 = -CUDART_INF_F;
+    if constexpr (HEADS_PER_CTA == 16) {
+        row_m1 = pa_load_dense_elem(attn_sink, sink_dtype, head_base_global + h_tile + g + 8) * kLog2E;
+    }
     float row_l0 = (wid == 0) ? 1.0f : 0.0f;
     float row_l1 = (wid == 0) ? 1.0f : 0.0f;
     float o0[16] = {}, o1[16] = {}, o2[16] = {}, o3[16] = {};

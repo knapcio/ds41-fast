@@ -3997,11 +3997,19 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
         d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp);
 }
 
-// Rank 3's operand. At W == 3 there is no such rank: nothing is loaded and the value is unused.
+// Rank 3's operand, element `i` behind `base`. At W == 3 there is no such rank and `base` is null: no
+// address is formed, nothing is loaded and the value is unused.
 template <int W, typename T>
-__device__ __forceinline__ T ds41_ring_ldcv_rank3(const T* p) {
-    if constexpr (W == 4) return __ldcv(p);
+__device__ __forceinline__ T ds41_ring_ldcv_rank3(const T* base, uint64_t i) {
+    if constexpr (W == 4) return __ldcv(base + i);
     else return T{};
+}
+
+// The same for four FP32 values that start at element `i`.
+template <int W>
+__device__ __forceinline__ float4 ds41_ring_ldcv_rank3_f32x4(const float* base, uint64_t i) {
+    if constexpr (W == 4) return __ldcv(reinterpret_cast<const float4*>(base + i));
+    else return float4{};
 }
 
 // The one FP32 summation order: (r0 + r1) + (r2 + r3), or (r0 + r1) + r2 for three ranks. A
@@ -4047,7 +4055,7 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_ordered_body(
             const float4 v0 = __ldcv(r0v + i);
             const float4 v1 = __ldcv(r1v + i);
             const float4 v2 = __ldcv(r2v + i);
-            const float4 v3 = ds41_ring_ldcv_rank3<W>(r3v + i);
+            const float4 v3 = ds41_ring_ldcv_rank3<W>(r3v, i);
             float4 s;
             s.x = ds41_ring_canonical_sum<W>(v0.x, v1.x, v2.x, v3.x);
             s.y = ds41_ring_canonical_sum<W>(v0.y, v1.y, v2.y, v3.y);
@@ -4067,7 +4075,7 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_ordered_body(
             const float v0 = __ldcv(r0 + i);
             const float v1 = __ldcv(r1 + i);
             const float v2 = __ldcv(r2 + i);
-            const float v3 = ds41_ring_ldcv_rank3<W>(r3 + i);
+            const float v3 = ds41_ring_ldcv_rank3<W>(r3, i);
             const float sum = ds41_ring_canonical_sum<W>(v0, v1, v2, v3);
             if (out_f32)  out_f32[i]  = sum;
             if (out_bf16) out_bf16[i] = __float2bfloat16_rn(sum);
@@ -4077,7 +4085,7 @@ __device__ __forceinline__ void ds41_ring_reduce4_f32_ordered_body(
             const float v0 = __ldcv(r0 + i);
             const float v1 = __ldcv(r1 + i);
             const float v2 = __ldcv(r2 + i);
-            const float v3 = ds41_ring_ldcv_rank3<W>(r3 + i);
+            const float v3 = ds41_ring_ldcv_rank3<W>(r3, i);
             const float sum = ds41_ring_canonical_sum<W>(v0, v1, v2, v3);
             if (out_f32)  out_f32[i]  = sum;
             if (out_bf16) out_bf16[i] = __float2bfloat16_rn(sum);
@@ -4421,7 +4429,7 @@ static __global__ void ds41_ring_wait_and_reduce4_bf16_kernel(
         const unsigned short b0 = __ldcv(r[0] + i);
         const unsigned short b1 = __ldcv(r[1] + i);
         const unsigned short b2 = __ldcv(r[2] + i);
-        const unsigned short b3 = ds41_ring_ldcv_rank3<W>(r[3] + i);
+        const unsigned short b3 = ds41_ring_ldcv_rank3<W>(r[3], i);
         const float v0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b0));
         const float v1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b1));
         const float v2 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b2));
