@@ -1063,7 +1063,7 @@ void test_router_rank2(Ring3& g) {
         for (size_t e = 0; e < b.size(); ++e) b[e] = float(int(mix(50000, 0, e) % 2001) - 1000) * 1e-3f;
         bias.put(b);
     }
-    for (const int M : {1, 2, 3, 4, 5, 8, 9, 12, 16}) for (const bool rsag : {false, true}) { // the engine picks either by size
+    for (const int M : {1, 2, 3, 4, 5, 8, 9, 12, 16, 17, 20, 24, 25, 32}) for (const bool rsag : {false, true}) { // the engine picks either by size
         const size_t n = size_t(M) * H, packet = rr::router_packet_bytes(M);
         const Op op = rsag ? Op::RS_F32_AG_BF16_2ROUND : Op::ALLREDUCE_F32_1HOP;
         const auto finish = [&](int r, float* out) {
@@ -1082,7 +1082,7 @@ void test_router_rank2(Ring3& g) {
         for (int l = 0; l < kLayers; ++l) { a.push_back(per_rank<float>(n)); b.push_back(per_rank<float>(n)); q.push_back(per_rank<uint16_t>(nq)); }
         auto qkv = per_rank<uint16_t>(W * nq);
         auto sum = per_rank<float>(n), mine = per_rank<float>(n), out = per_rank<float>(n);
-        auto tx = per_rank<uint8_t>(rr::kRouterTxBytes), rx = per_rank<uint8_t>(rr::kRouterRxBytes);
+        auto tx = per_rank<uint8_t>(rr::router_tx_bytes(rr::kRouterMaxRows)), rx = per_rank<uint8_t>(rr::router_rx_bytes(rr::kRouterMaxRows));
         Buf<float> raw(size_t(M) * ds41::kNumRoutedExperts), ref_sum(n);
         Buf<uint8_t> ref_packet(packet);
         std::vector<RouterCsr> csr;
@@ -1174,7 +1174,7 @@ void test_router_rank2(Ring3& g) {
         GPU(cudaGraphDestroy(graph));
         g.s = streams;
     }
-    std::puts("[PASS] router on rank 2: gather between the AllReduces, 1 to 16 rows, also replayed");
+    std::puts("[PASS] router on rank 2: gather between the AllReduces, 1 to 32 rows, also replayed");
 }
 
 // DS41_TP3_QTAIL_HEADS. Every rank holds the whole `wq_b` and the same quantised input, as in the engine.

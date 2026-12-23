@@ -254,18 +254,25 @@ WIRING = (
     (CQSP, "} else if (tp_policy_.cqsp64_gather && cqsp64_shard_eligible(lw)) {", 1),
     # Gathers behind a CED offset need more padding with three ranks.
     (INIT, "const int max_M = static_cast<int>(ds41::tp::sp_alloc_rows(cfg_.max_batch_tokens, W));", 1),
-    (ATTN, "sp_cyclic4 && tp_policy_.cyclic4_tail &&", 1),
+    (ATTN, "sp_cyclic4 && ced_cyclic4_on() &&", 1),
+    # DS41_TP3_CYCLIC3_CED: only chunks whose block tail runs the same attention kernels, entered at an index source.
+    ("src/runtime/29_decode_forward.cuh", "(ced_force_prefill && !kv_pool_.has_active_fork() &&", 1),
+    ("src/runtime/29_decode_forward.cuh", "cyclic3_chunk_ok(M, static_cast<int>(prompt_total_len) - positions[M - 1] - 1, sp_min_m)", 1),
+    ("src/runtime/29_decode_forward.cuh", "(cyclic_entry_layer(L) &&", 1),
+    # Its W2 kernel needs 64 KB of dynamic shared memory, or every launch fails.
+    (INIT, "if (ced_cyclic4_on()) setup_all(P24aCyclic3Tx{});", 1),
+    ("src/runtime/26_moe.cuh", "if (sp_cyclic4) return run(P24aCyclic3Tx{});", 1),
     ("src/engine/12_step_tp4.cuh", "c1_bayes_tree_active && policy_ranks.c1_t1 &&", 1),
     # The mHC sums follow the QKV columns of their sender, not the slot, which is longer on ranks 1 and 2.
     (ATTN, "mhc_shard_payload_byte_off(M, qr_local + kv_local)", 1),
     (ATTN, "if (tp3_mhc_balance_ && mhc_shard_req_.taken && !mhc_shard_req_.task->join_if_forked(stream_))", 1),
     # DS41_TP3_ROUTER_RANK2: one more exchange per MoE layer. The test for it holds only what all ranks share, a rank
     # that cannot follow stops, and the ranks compare the switch at startup.
-    (MOE, "rr::router_pass(tp3_router_rank2_, M, sp_active, force_prefill_kernels, vl_bias_active) &&", 1),
+    (MOE, "rr::router_pass(tp3_router_rank2_rows_, M, sp_active, force_prefill_kernels, vl_bias_active) &&", 1),
     (MOE, "if (use_rank2_router && !binv_cosched_sh_router_ok) {", 1),
     (MOE, "comm_.allgather_decode_bytes(", 1),
     (MOE, "const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router;", 1),
-    (ATTN, "rr::router_pass(tp3_router_rank2_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)", 1),
+    (ATTN, "rr::router_pass(tp3_router_rank2_rows_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)", 1),
     ("src/engine/14_c_api.cuh", "eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL", 1),
     (DECODE, "const bool exchange = use_ring_argmax && static_cast<bool>(comm_.allgather_decode_bytes);", 1),
     (DECODE, "p.ranks      = weights_->world_size();", 1),

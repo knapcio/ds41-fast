@@ -27,6 +27,7 @@
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_csa2_prefill_prune.cuh"
+#include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_graph.hpp"
@@ -149,7 +150,11 @@ std::vector<Row> table() {
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
         {"DS41_TP3_RANK2_BALANCE", "0", kOptIn, [] { return b(ds41::tp3_rank2::enabled(3)); }},
         {"DS41_TP3_ROUTER_RANK2", "1", kOn, [] {
-            return ds41::tp3_rank2::router_requested(4) ? std::string("on at four nodes") : b(ds41::tp3_rank2::router_requested(3)); }},
+            // "1" is 16 rows. "2" (32 rows) stays opt-in until it has run on three nodes.
+            if (ds41::tp3_rank2::router_requested(4)) return std::string("on at four nodes");
+            const int rows = ds41::tp3_rank2::router_requested_rows(3);
+            return rows == 16 ? std::string("1") : n(rows) + " rows"; }},
+        {"DS41_TP3_CYCLIC3_CED", "0", kOptIn, [] { return b(ds41::cyclic4_ced::cyclic_tail_on(3, 16384)); }},
         {"DS41_TP3_QTAIL_HEADS", "auto", kOn, [] {
             const auto p = ds41::tp3_rank2::qtail_from_env(3);
             return (!ds41::tp3_rank2::qtail_from_env(4).on() && p.narrow == 6 && p.wide == 4) ? std::string("auto") : std::string("other"); }},

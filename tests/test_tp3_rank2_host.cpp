@@ -316,43 +316,51 @@ static uint64_t fnv(uint64_t h, uint64_t tag) { // the fold of src/engine/14_c_a
 static void test_router_flag() {
     CHECK(std::strcmp(r2::kRouterEnv, "DS41_TP3_ROUTER_RANK2") == 0 && std::strcmp(r2::kRouterEnv, r2::kEnv) != 0);
     ::unsetenv(r2::kRouterEnv);
-    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && !r2::enabled(w));
+    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && r2::router_requested_rows(w) == (w == 3 ? 16 : 0) && !r2::enabled(w));
     ::setenv(r2::kRouterEnv, "", 1);
-    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3));
+    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && r2::router_requested_rows(w) == (w == 3 ? 16 : 0));
     ::setenv(r2::kEnv, "1", 1); // the other switch does not turn this one back on when explicitly 0
     ::setenv(r2::kRouterEnv, "0", 1);
     for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w));
     ::unsetenv(r2::kEnv);
-    for (const char* v : {"0", "2", "1 ", "on", "true"}) {
+    CHECK(r2::router_recognised(nullptr) && r2::router_recognised("") && r2::router_recognised("0"));
+    for (const char* v : {"0", "3", "-1", "1 ", " 2", "2 ", "02", "16", "20", "32", "on", "true"}) {
         ::setenv(r2::kRouterEnv, v, 1);
-        for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w));
+        CHECK(r2::router_recognised(v) == (std::strcmp(v, "0") == 0));
+        for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w) && r2::router_requested_rows(w) == 0);
     }
-    ::setenv(r2::kRouterEnv, "1", 1);
-    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && !r2::enabled(w));
+    for (const auto& [v, rows] : {std::pair<const char*, int>{"1", 16}, {"2", 32}}) {
+        ::setenv(r2::kRouterEnv, v, 1);
+        CHECK(r2::router_recognised(v) && r2::parse_router_rows(v) == rows);
+        for (int w = 0; w <= 5; ++w)
+            CHECK(r2::router_requested(w) == (w == 3) && r2::router_requested_rows(w) == (w == 3 ? rows : 0) && !r2::enabled(w));
+    }
     ::unsetenv(r2::kRouterEnv);
 
-    // Decode passes of 1..16 rows only. Every other pass keeps its own router, and off is off everywhere.
-    for (int M = -1; M <= 200; ++M) {
-        CHECK(r2::router_pass(true, M, false, false, false) == (M >= 1 && M <= 16));
-        for (int bits = 1; bits < 8; ++bits) CHECK(!r2::router_pass(true, M, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0));
-        for (int bits = 0; bits < 8; ++bits) CHECK(!r2::router_pass(false, M, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0));
-    }
-    std::printf("[PASS] router flag: only \"1\", only three ranks, only decode passes up to 16 rows\n");
+    // Decode passes up to the limit only. Every other pass keeps its own router, and off is off everywhere.
+    for (const int rows : {0, r2::kRouterRows, r2::kRouterMaxRows})
+        for (int M = -1; M <= 200; ++M)
+            for (int bits = 0; bits < 8; ++bits)
+                CHECK(r2::router_pass(rows, M, (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0) == (bits == 0 && M >= 1 && M <= rows));
+    std::printf("[PASS] router flag: \"1\" up to 16 rows, \"2\" up to 32, only three ranks, only decode passes\n");
 }
 
 static void test_router_agreement() {
-    CHECK(r2::router_startup_tag(false) == 0u && r2::router_startup_tag(true) != 0u);
+    CHECK(r2::router_startup_tag(0) == 0u);
+    CHECK(r2::router_startup_tag(r2::kRouterRows) == 0x5450335252001030ULL); // "1" agrees with a build that knows only 0 and 1
+    CHECK(r2::router_startup_tag(r2::kRouterMaxRows) == 0x5450335252002030ULL);
     const uint64_t start = 0xcbf29ce484222325ULL;
-    const auto digest = [&](bool l14, bool mhc, bool router) {
-        return fnv(fnv(start, r2::startup_tag(l14, mhc)), r2::router_startup_tag(router));
+    const auto digest = [&](bool l14, bool mhc, int rows) {
+        return fnv(fnv(start, r2::startup_tag(l14, mhc)), r2::router_startup_tag(rows));
     };
-    CHECK(digest(false, false, false) == start);                         // all off: the digest of the last release
-    CHECK(digest(true, true, false) == fnv(start, r2::startup_tag(true, true))); // the other switch alone, as before
+    CHECK(digest(false, false, 0) == start);                         // all off: the digest of the last release
+    CHECK(digest(true, true, 0) == fnv(start, r2::startup_tag(true, true))); // the other switch alone, as before
     std::vector<uint64_t> all;
-    for (int i = 0; i < 8; ++i) all.push_back(digest((i & 1) != 0, (i & 2) != 0, (i & 4) != 0));
+    for (int i = 0; i < 4; ++i)
+        for (const char* v : {"0", "1", "2"}) all.push_back(digest((i & 1) != 0, (i & 2) != 0, r2::parse_router_rows(v)));
     std::sort(all.begin(), all.end());
     CHECK(std::adjacent_find(all.begin(), all.end()) == all.end()); // ranks that differ in one part refuse each other
-    std::printf("[PASS] router agreement: off leaves the digest alone, all eight combinations differ\n");
+    std::printf("[PASS] router agreement: off leaves the digest alone, all twelve combinations differ\n");
 }
 
 // The CSR of one pass, written like rt_moe_pack_csr_kernel and the packer inside the top-6 kernel write it.
@@ -395,7 +403,9 @@ static Csr pack_csr(const int32_t* eids, const float* rw, int M) {
 }
 
 static void test_router_packet() {
-    static_assert(r2::kRouterRowBytes == 48u && r2::kRouterTxBytes == 768u && r2::kRouterRxBytes == 2304u);
+    static_assert(r2::kRouterRowBytes == 48u);
+    static_assert(r2::router_tx_bytes(16) == 768u && r2::router_rx_bytes(16) == 2304u);
+    static_assert(r2::router_tx_bytes(32) == 1536u && r2::router_rx_bytes(32) == 4608u);
     std::mt19937 rng(20261223u);
     std::uniform_int_distribution<int> expert(0, kNumRoutedExperts - 1), few(0, 7);
     size_t wrong_rank_differs = 0, cases = 0;
@@ -404,7 +414,11 @@ static void test_router_packet() {
         CHECK(bytes == static_cast<size_t>(M) * 48u && r2::router_weights_off(M) == n * sizeof(int32_t));
         CHECK(r2::router_weights_off(M) + n * sizeof(float) == bytes); // no gap, no overlap
         CHECK(r2::router_gathered_off(M) == 2u * bytes && r2::router_gathered_off(M) + bytes == 3u * bytes);
-        CHECK(3u * bytes <= r2::kRouterRxBytes && r2::router_weights_off(M) % alignof(float) == 0u);
+        // The buffers of the smallest limit that allows this pass hold it.
+        const int limit = M <= r2::kRouterRows ? r2::kRouterRows : r2::kRouterMaxRows;
+        const size_t tx_bytes = r2::router_tx_bytes(limit), rx_bytes = r2::router_rx_bytes(limit);
+        CHECK(r2::router_pass(limit, M, false, false, false) && bytes <= tx_bytes && 3u * bytes <= rx_bytes);
+        CHECK(r2::router_weights_off(M) % alignof(float) == 0u);
         for (int trial = 0; trial < 50; ++trial) {
             // What rank 2 routes: six different ids per row in ascending order, weights of any bits but NaN.
             std::vector<int32_t> ids;
@@ -420,9 +434,9 @@ static void test_router_packet() {
                 for (int k = 0; k < kTopK; ++k) w.push_back(trial == 0 ? -0.0f : std::ldexp(static_cast<float>(rng() % 0xFFFFFFu), -24 - k));
             }
             // Each rank sends one packet. Those of ranks 0 and 1 hold what was left in the buffer.
-            std::vector<uint8_t> rx(r2::kRouterRxBytes, 0xA5);
+            std::vector<uint8_t> rx(rx_bytes, 0xA5);
             for (int r = 0; r < 3; ++r) {
-                std::vector<uint8_t> tx(r2::kRouterTxBytes, static_cast<uint8_t>(0x11 * (r + 1)));
+                std::vector<uint8_t> tx(tx_bytes, static_cast<uint8_t>(0x11 * (r + 1)));
                 if (r == r2::kRouterRank) {
                     std::memcpy(tx.data(), ids.data(), n * sizeof(int32_t));
                     std::memcpy(tx.data() + r2::router_weights_off(M), w.data(), n * sizeof(float));
@@ -446,7 +460,7 @@ static void test_router_packet() {
         }
     }
     CHECK(wrong_rank_differs == cases);
-    std::printf("[PASS] router packet: 48 bytes per row, 1..16 rows, same ids, weights and CSR on all three ranks\n");
+    std::printf("[PASS] router packet: 48 bytes per row, 1..32 rows, same ids, weights and CSR on all three ranks\n");
 }
 
 static void test_router_prefetch() {

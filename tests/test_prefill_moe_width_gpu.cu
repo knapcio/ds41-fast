@@ -26,6 +26,7 @@
 
 namespace {
 namespace opt = ds41::decode_moe_opt;
+using ds41::runtime::P24aCyclic3Tx;
 using ds41::runtime::P24aRawTx;
 using ds41::runtime::ref_shared_w2_band_kernel;
 using ds41::runtime::rt_prefill_moe_w2_p24a_kernel;
@@ -208,11 +209,13 @@ struct W2 {
 
     // The bands of one rank into its own part and its TX slot. Every row must be where the plan puts it, and the
     // padding rows must keep the fill value: the reservation kernel zeroes them in production.
-    void ring_bands(const World& W, const Csr& c, const std::vector<float>& want, int self, int half_a) {
+    // Tx = P24aCyclic3Tx: row t of the pass is row trim + t of the prompt and belongs to rank (trim + t) % 3.
+    template <class Tx = P24aRawTx>
+    void ring_bands(const World& W, const Csr& c, const std::vector<float>& want, int self, int half_a, int trim = -1) {
         namespace p16b = ds41::prefill_p16b;
         constexpr int kWorld = ds41::prefill_moe::tile_world(kI);
         const int m = c.m;
-        const auto p = p16b::plan_w2_direct_mr_bands(m, kH, 12u << 20, half_a, half_a ? m - half_a : 0, 0, -1, kWorld);
+        const auto p = p16b::plan_w2_direct_mr_bands(m, kH, 12u << 20, half_a, half_a ? m - half_a : 0, 0, trim, kWorld);
         CHECK_TRUE(p.valid, "no ring plan");
         ds41::comm::GpuRingDevState h{};
         for (auto& s : h.direct_tx_slot) { s.tx_base = tx.p; s.self_rank = uint32_t(self); s.ok = 1u; }
@@ -222,11 +225,11 @@ struct W2 {
             own.fill(0x55); tx.fill(0x55);
             for (int nt = b * p.tiles_per_band; nt < (b + 1) * p.tiles_per_band; nt += p.sub_nt, ++i) {
                 const int cur = std::min(p.sub_nt, (b + 1) * p.tiles_per_band - nt);
-                rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, false, false, kI>
+                rt_prefill_moe_w2_p24a_kernel<true, true, false, false, Tx, false, false, false, kI>
                     <<<kSms, 512, 65536>>>(
                         W.out, W.sc, c.rows, c.slot, c.offs, c.act, whole.ei.p, whole.moff.p, whole.n.p, wp, sp, op,
                         nullptr, band.p, ticket.p, own.p, ctr.p + i, kH, nt, cur, p.band_cols, b * p.band_cols, false, cur,
-                        ring.p, uint32_t(b), p.q_rows, p.split_m_a, p.split_ma_sp, p.split_mb_sp, nullptr, 0, m, -1, 0,
+                        ring.p, uint32_t(b), p.q_rows, p.split_m_a, p.split_ma_sp, p.split_mb_sp, nullptr, 0, m, trim, 0,
                         sh_x.p, sh_xs.p, sh_w.p, sh_ws.p, m, 0, true);
             }
             CHECK_CUDA(cudaGetLastError());
@@ -235,11 +238,11 @@ struct W2 {
             std::vector<uint8_t> hit(size_t(kWorld) * p.q_rows, 0);
             const size_t bytes = size_t(p.band_cols) * sizeof(float);
             for (int t = 0; t < m; ++t) {
-                const auto d = p16b::w2_direct_mr_map_token_for<kWorld>(t, self, p.q_rows, p.band_cols, 0, p.split_m_a,
-                                                                       p.split_ma_sp, p.split_mb_sp, -1);
+                const auto d = p16b::w2_direct_mr_map_token_for<kWorld, std::is_same_v<Tx, P24aCyclic3Tx>>(
+                    t, self, p.q_rows, p.band_cols, 0, p.split_m_a, p.split_ma_sp, p.split_mb_sp, trim);
                 const float* got = (d.peer_k < 0 ? mine.data() : sent.data() + size_t(d.peer_k) * p.q_elems) + d.elem_off;
                 if (std::memcmp(got, want.data() + size_t(t) * kH + b * p.band_cols, bytes) != 0) {
-                    std::printf("MISMATCH P24A ring rank %d half_a=%d M=%d band %d token %d\n", self, half_a, m, b, t);
+                    std::printf("MISMATCH P24A ring rank %d half_a=%d trim=%d M=%d band %d token %d\n", self, half_a, trim, m, b, t);
                     std::exit(1);
                 }
                 hit[size_t(d.peer_k + 1) * p.q_rows + d.local_row] = 1;
@@ -287,6 +290,10 @@ struct W2 {
             ring_bands(W, c, want, self, 0);
             ring_bands(W, c, want, self, half_a);
             checks += 2;
+            if constexpr (kWorld == 3) { // DS41_TP3_CYCLIC3_CED, at a trim offset of each kind and with 0 to 2 rows of padding
+                ring_bands<P24aCyclic3Tx>(W, c, want, self, 0, 13843 + self);
+                ++checks;
+            }
         }
         const auto left = ticket.get();
         CHECK_TRUE(std::all_of(left.begin(), left.end(), [](uint32_t v) { return v == 0u; }), "tickets left behind");
@@ -294,8 +301,8 @@ struct W2 {
     }
 };
 
-template <bool FUSED, bool FRESH, bool ONE_FENCE> void p24a_smem() {
-    CHECK_CUDA(cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<true, FUSED, false, false, P24aRawTx, FRESH, ONE_FENCE, false, kI>),
+template <bool FUSED, bool FRESH, bool ONE_FENCE, class Tx = P24aRawTx> void p24a_smem() {
+    CHECK_CUDA(cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<true, FUSED, false, false, Tx, FRESH, ONE_FENCE, false, kI>),
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
 }
 
@@ -313,6 +320,7 @@ int main() {
     p24a_smem<true, false, true>();
     p24a_smem<true, true, false>();
     p24a_smem<false, false, true>();
+    if constexpr (ds41::prefill_moe::tile_world(kI) == 3) p24a_smem<true, false, false, P24aCyclic3Tx>();
 
     World W;
     W1W3Ref ref;

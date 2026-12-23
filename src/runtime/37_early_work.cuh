@@ -202,17 +202,19 @@ bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
 // DS41_TP3_ROUTER_RANK2. Decided once, because every pass that uses it has one more exchange per layer. The
 // ranks compare the result (tp3_router_rank2_startup_tag), so one that decides differently stops the start.
 bool Ds41Tp4Runtime::init_tp3_router_rank2(std::string* err_out) {
-    tp3_router_rank2_ = false;
+    tp3_router_rank2_rows_ = 0;
     const char* v = std::getenv(r2::kRouterEnv);
     const int rank = weights_->rank();
-    if (!r2::recognised(v)) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0 or 1), off\n", rank, r2::kRouterEnv, v);
+    if (!r2::router_recognised(v)) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0, 1 or 2), off\n", rank, r2::kRouterEnv, v);
         return true;
     }
-    if (!r2::parse_router(v)) return true;
+    const int max_rows = r2::parse_router_rows(v);
+    if (max_rows == 0) return true;
+    const char* const shown = v != nullptr && v[0] != '\0' ? v : "1";
     if (!r2::applies(weights_->world_size())) {
         if (v != nullptr && v[0] != '\0') {
-            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: ignored, it is for three ranks\n", rank, r2::kRouterEnv);
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: ignored, it is for three ranks\n", rank, r2::kRouterEnv, shown);
         }
         return true;
     }
@@ -233,23 +235,23 @@ bool Ds41Tp4Runtime::init_tp3_router_rank2(std::string* err_out) {
                  lw.ffn_gate_weight.cols == kHiddenSize && aligned(lw.ffn_gate_weight.data),
              "a bf16 router gate in every layer");
         need(!lw.shared_replicated && aligned(lw.shared_w1.weight) && aligned(lw.shared_w3.weight) &&
-                 ds41::decode_fused::compute_binv_cosched_grid(r2::kRouterMaxRows, lw.shared_w1.rows, kHiddenSize).valid,
+                 ds41::decode_fused::compute_binv_cosched_grid(max_rows, lw.shared_w1.rows, kHiddenSize).valid,
              "a sharded shared expert in every layer");
     }
     if (missing != nullptr) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: off, needs %s\n", rank, r2::kRouterEnv, missing);
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: off, needs %s\n", rank, r2::kRouterEnv, shown, missing);
         return true;
     }
     const auto alloc = [&](uint8_t** p, size_t n, const char* what) {
         return check_cuda(cudaMalloc(reinterpret_cast<void**>(p), n), what, err_out) && check_cuda(cudaMemset(*p, 0, n), what, err_out);
     };
-    if (!alloc(&d_router_r2_tx_, r2::kRouterTxBytes, "d_router_r2_tx") ||
-        !alloc(&d_router_r2_rx_, r2::kRouterRxBytes, "d_router_r2_rx")) {
+    if (!alloc(&d_router_r2_tx_, r2::router_tx_bytes(max_rows), "d_router_r2_tx") ||
+        !alloc(&d_router_r2_rx_, r2::router_rx_bytes(max_rows), "d_router_r2_rx")) {
         return false;
     }
-    tp3_router_rank2_ = true;
-    std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: on, rank %d routes for all ranks in decode passes up to %d rows (%s)\n",
-                 rank, r2::kRouterEnv, r2::kRouterRank, r2::kRouterMaxRows,
+    tp3_router_rank2_rows_ = max_rows;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: on, rank %d routes for all ranks in decode passes up to %d rows (%s)\n",
+                 rank, r2::kRouterEnv, shown, r2::kRouterRank, max_rows,
                  rank == r2::kRouterRank ? "this rank" : "this rank does not read the router gate there");
     return true;
 }
@@ -285,7 +287,8 @@ void Ds41Tp4Runtime::destroy_early_work() noexcept {
     tp3_qtail_ = {};
     h(h_early_tx_); h(h_early_rx_); h(h_early_stop_);
     early_mask_ = 0u;
-    tp3_l14_balance_ = tp3_mhc_balance_ = tp3_router_rank2_ = false;
+    tp3_l14_balance_ = tp3_mhc_balance_ = false;
+    tp3_router_rank2_rows_ = 0;
 }
 
 // Starts a prefetch on the side stream once everything queued on the main stream so far is done.

@@ -1770,10 +1770,11 @@ inline cudaError_t launch_p15k_sp_unpack_qkv_ag_mxfp8(
 }
 
 // Pass 16H: Cyclic-4 MXFP8 QKV AllGather Unpack (1,856 B/row vs 2,352 B/row -> -21.1% wire + 0-ULP exact!)
-// Unpacks ALL 4 ranks from `[4, M_sp_stride, 1856]` into contiguous `kv_full[0..M_win)` and
+// Unpacks all W ranks from `[W, M_sp_stride, 1856]` into contiguous `kv_full[0..M_win)` and
 // trimmed `qr_fp8_q[0..M_q)` / `qr_sc_q[0..M_q)` where `delta_q = M_win - M_q`.
+template <int W = 4>
 __global__ void rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel(
-    const uint8_t* __restrict__ packed_all, // [4, M_sp_stride, 1856]
+    const uint8_t* __restrict__ packed_all, // [W, M_sp_stride, 1856]
     uint8_t* __restrict__ qr_fp8_q,         // [M_q, 1280]
     uint8_t* __restrict__ qr_sc_q,          // [M_q, 40]
     __nv_bfloat16* __restrict__ kv_full,    // [M_win, 512]
@@ -1781,8 +1782,9 @@ __global__ void rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel(
 ) {
     const int gi = static_cast<int>(blockIdx.x);
     if (gi >= M_win) return;
-    const int r    = (trim_off + gi) & 3;
-    const int slot = gi >> 2;
+    // Of any W rows in sequence each rank owns one, so row gi is row gi / W of its owner.
+    const int r    = ds41::tp::CyclicRows<W>::owner(trim_off + gi);
+    const int slot = ds41::tp::CyclicRows<W>::slot(gi);
     const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(M_sp_stride) + static_cast<size_t>(slot);
     const uint8_t* row_b = packed_all + src_row * kSpQkvAgMxfp8RowBytes;
     const uint4* row_u4  = reinterpret_cast<const uint4*>(row_b);
@@ -1829,11 +1831,16 @@ __global__ void rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel(
 inline cudaError_t launch_p15k_c4_unpack_qkv_ag_mxfp8(
     const uint8_t* packed_all,
     uint8_t* qr_fp8_q, uint8_t* qr_sc_q, __nv_bfloat16* kv_full,
-    int trim_off, int M_win, int delta_q, int M_sp_stride, cudaStream_t stream
+    int trim_off, int M_win, int delta_q, int M_sp_stride, cudaStream_t stream, int world = 4
 ) {
     if (M_win <= 0) return cudaSuccess;
-    rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<<<M_win, 128, 0, stream>>>(
-        packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
+    if (world == 3) {
+        rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<3><<<M_win, 128, 0, stream>>>(
+            packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
+    } else {
+        rt_p15k_c4_unpack_qkv_ag_mxfp8_kernel<4><<<M_win, 128, 0, stream>>>(
+            packed_all, qr_fp8_q, qr_sc_q, kv_full, trim_off, M_win, delta_q, M_sp_stride);
+    }
     return cudaPeekAtLastError();
 }
 

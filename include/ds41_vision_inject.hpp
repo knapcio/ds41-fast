@@ -386,7 +386,7 @@ inline void build_engram_toks4_with_image_boundary(
 // Maps router row `m in [0, M_router)` back to its exact index in the full-chunk
 // `row_image_mask[0..M_orig)` across ALL prefill modes:
 //   - Cyclic-4 SP (`sp_active && sp_cyclic4`):
-//       orig_row = 4 * (c4_l_start(c4_trim_off, rank) + m) + rank
+//       orig_row = 4 * (c4_l_start(c4_trim_off, rank) + m) + rank   (3 * ... with three ranks)
 //   - Contiguous / Block-SP / CED-trimmed / Terminal-MoE:
 //       orig_row = c4_trim_off + activation_row + sp_ro + m
 struct VisionRouterMaskMap {
@@ -396,7 +396,8 @@ struct VisionRouterMaskMap {
     constexpr int orig_row(int m) const noexcept { return base + m * stride; }
 };
 
-inline constexpr int vision_c4_l_start(int trim_off, int rank) noexcept {
+inline constexpr int vision_c4_l_start(int trim_off, int rank, int world = 4) noexcept {
+    if (world == 3) return (trim_off <= rank) ? 0 : (trim_off - rank + 2) / 3;
     return (trim_off <= rank) ? 0 : ((trim_off - rank + 3) >> 2);
 }
 
@@ -406,10 +407,12 @@ inline constexpr VisionRouterMaskMap compute_vision_router_mask_map(
     int c4_trim_off,
     int activation_row,
     int sp_ro,
-    int rank
+    int rank,
+    int world = 4 // 3 or 4: ranks of the cyclic rows
 ) noexcept {
     if (sp_active && sp_cyclic4) {
-        return {4 * vision_c4_l_start(c4_trim_off, rank) + rank, 4};
+        const int ranks = (world == 3) ? 3 : 4;
+        return {ranks * vision_c4_l_start(c4_trim_off, rank, world) + rank, ranks};
     }
     return {c4_trim_off + activation_row + sp_ro, 1};
 }

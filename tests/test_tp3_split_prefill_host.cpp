@@ -195,8 +195,8 @@ void test_w2_plan() {
         check_plan(p16b::plan_w2_direct_mr_bands(s.b_tokens, ds41::kHiddenSize, kSlotCap, 0, 0, 0, -1, W), s.b_tokens);
         check_plan(p16b::plan_w2_direct_mr_bands(m, ds41::kHiddenSize, kSlotCap, s.a_tokens, s.b_tokens, 20, -1, W), m);
     }
-    // Cyclic-4 owners and odd A halves are four-rank only.
-    CHECK(!p16b::plan_w2_direct_mr_bands(4096, ds41::kHiddenSize, kSlotCap, 0, 0, 0, 0, W).valid);
+    // Cyclic rows (tests/test_tp3_cyclic3_ced_host.cpp) do not mix with a split, and an odd A half is four-rank only.
+    CHECK(!p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 4224, 3968, 0, 0, W).valid);
     CHECK(!p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 4096, 4096, 0, -1, W).valid);
     CHECK(p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 4224, 3968, 0, -1, W).valid);
     CHECK(!p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 0, 0, 0, -1, 2).valid);

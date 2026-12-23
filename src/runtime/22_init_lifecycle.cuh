@@ -1723,6 +1723,13 @@ bool Ds41Tp4Runtime::init(
                      weights_->rank(), ds41::tp::features_off(tp_policy_).c_str(),
                      sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
     }
+    if (ds41::cyclic4_ced::env_tp3_cyclic3_ced()) {
+        // The ranks compare ced_cyclic4_on() at startup, so one that decides differently stops the start.
+        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: %s\n", weights_->rank(), ds41::cyclic4_ced::kTp3Cyclic3Env,
+                     !ds41::tp3_rank2::applies(weights_->world_size()) ? "ignored, it is for three ranks"
+                     : ced_cyclic4_on() ? "on, L20-L35 of a trimmed prompt run on cyclic rows"
+                                        : "off, needs DS41_PREFILL_CHUNK of 2544 or more");
+    }
     (void)cudaFuncSetAttribute(rt_csa2_indexer_tc_kernel,             cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
     (void)cudaFuncSetAttribute(rt_csa2_indexer_q4_tc_kernel,          cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
     (void)cudaFuncSetAttribute(rt_moe_prefill_w1w3_a4_kernel<64>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 40960);
@@ -1837,19 +1844,25 @@ bool Ds41Tp4Runtime::init(
     p24a_smem_ok_ = false;
     ds41::prefill_moe::with_tile_width(inter_rank, [&](auto w) {
         bool ok = true;
-        auto setup = [&](auto discard, auto fused) {
+        auto setup = [&](auto discard, auto fused, auto tx) {
             if (cudaFuncSetAttribute(
                     rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, decltype(fused)::value,
-                                                 false, false, P24aRawTx, false, false, false, decltype(w)::value>,
+                                                 false, false, decltype(tx), false, false, false, decltype(w)::value>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess) {
                 (void)cudaGetLastError();
                 ok = false;
             }
         };
-        setup(std::false_type{}, std::false_type{});
-        setup(std::true_type{},  std::false_type{});
-        setup(std::false_type{}, std::true_type{});
-        setup(std::true_type{},  std::true_type{});
+        auto setup_all = [&](auto tx) {
+            setup(std::false_type{}, std::false_type{}, tx);
+            setup(std::true_type{},  std::false_type{}, tx);
+            setup(std::false_type{}, std::true_type{}, tx);
+            setup(std::true_type{},  std::true_type{}, tx);
+        };
+        setup_all(P24aRawTx{});
+        if constexpr (ds41::prefill_moe::tile_world(decltype(w)::value) == 3) {
+            if (ced_cyclic4_on()) setup_all(P24aCyclic3Tx{}); // DS41_TP3_CYCLIC3_CED
+        }
         p24a_smem_ok_ = ok;
     });
     (void)cudaFuncSetAttribute(rt_prefill_moe_w1w3_p15l_ldmat_kernel<96, 192, false>,
