@@ -784,6 +784,20 @@ public:
     bool rdma_ctrl_active() const noexcept {
         return rdma_ctrl_enabled_ && rdma_ctrl_links_ready();
     }
+    // Largest command that fits one RDMA control slot of the active transport. Larger ones use TCP.
+    size_t rdma_ctrl_max_payload() const noexcept {
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) return ds41::sparknet_bridge::SparknetTransport::kCtrlMaxPayloadBytes;
+#endif
+        return ds41::ctrl::kRdmaCtrlMaxPayloadBytes;
+    }
+    void log_ctrl_send_failure(const void* data, size_t len, int peer, const char* path) const noexcept {
+        StepCmdHeader hdr{};
+        if (data && len >= sizeof(hdr)) std::memcpy(&hdr, data, sizeof(hdr));
+        std::fprintf(stderr,
+            "[ds41_engine] rank=%d FATAL: control command op=%u count=%u (%zu bytes) to rank %d failed over %s\n",
+            rank_, hdr.op, hdr.count, len, peer, path);
+    }
     void note_collective_sync() noexcept {
         // Every synchronous 4-rank collective proves all workers have already consumed
         // every prior RDMA and TCP control command in strict FIFO order.
@@ -2069,7 +2083,7 @@ public:
         }
 
         const ds41::ctrl::CtrlSendPlan plan = ds41::ctrl::plan_ctrl_send(
-            rdma_ctrl_active(), len, unacked_rdma_ctrl_, force_tcp);
+            rdma_ctrl_active(), len, unacked_rdma_ctrl_, force_tcp, rdma_ctrl_max_payload());
 
         if (plan.use_rdma) {
             // Drain either a full RDMA credit window OR any prior unacknowledged TCP control
@@ -2113,6 +2127,7 @@ public:
             if (sparknet_.active()) {
                 for (int r = 1; r < world_size_; ++r) {
                     if (!sparknet_.post_ctrl_send(r, data, len, seq)) {
+                        log_ctrl_send_failure(data, len, r, "sparknet RDMA (post)");
                         poison_and_abort_ctrl();
                         return false;
                     }
@@ -2120,6 +2135,7 @@ public:
                 for (int r = 1; r < world_size_; ++r) {
                     const int wms = rdma_wait_ms();
                     if (wms <= 0 || !sparknet_.wait_ctrl_send(r, seq, wms)) {
+                        log_ctrl_send_failure(data, len, r, "sparknet RDMA (completion)");
                         poison_and_abort_ctrl();
                         return false;
                     }
@@ -2132,6 +2148,7 @@ public:
             for (int r = 1; r < world_size_; ++r) {
                 auto* link = peer_links_[static_cast<size_t>(r)].get();
                 if (!link || !link->post_ctrl_send(data, len, seq)) {
+                    log_ctrl_send_failure(data, len, r, "RDMA (post)");
                     poison_and_abort_ctrl();
                     return false;
                 }
@@ -2140,6 +2157,7 @@ public:
                 auto* link = peer_links_[static_cast<size_t>(r)].get();
                 const int wms = rdma_wait_ms();
                 if (!link || wms <= 0 || !link->wait_ctrl_send(seq, wms)) {
+                    log_ctrl_send_failure(data, len, r, "RDMA (completion)");
                     poison_and_abort_ctrl();
                     return false;
                 }
@@ -2170,6 +2188,7 @@ public:
             int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
             const bool sent = (fd >= 0) && send_all_deadline(fd, send_ptr, send_len, eff_tx_dl);
             if (!sent) {
+                log_ctrl_send_failure(data, len, r, "TCP");
                 poison_and_abort_ctrl();
                 return false;
             }
@@ -4596,7 +4615,9 @@ public:
         unacked_rdma_ctrl_ = 0u;
         rdma_ctrl_sync_.reset();
         ctrl_rx_buf_.reset();
-        bool sync_lost = preserve_gpu_bufs || !drain_gpu_for_teardown();
+        const bool transport_poisoned = poisoned_;
+        const bool gpu_sync_lost = preserve_gpu_bufs || !drain_gpu_for_teardown();
+        bool sync_lost = gpu_sync_lost;
         if (!sync_lost && !drain_ring_pending(/*force_sync_main_stream=*/true)) {
             sync_lost = true;
         }
@@ -4657,8 +4678,10 @@ public:
             // Unprovable GPU completion (faulted CUDA context, active stream capture, or VMM quarantine):
             // retain mapped transport/GPU allocations until process/CUDA-context teardown.
             std::fprintf(stderr,
-                "[ds41_engine] rank=%d FATAL teardown: GPU drain failed or quarantined; retaining mapped transport buffers until exit\n",
-                rank_);
+                "[ds41_engine] rank=%d FATAL teardown: %s; retaining mapped transport buffers until exit\n",
+                rank_, (!gpu_sync_lost && transport_poisoned)
+                    ? "cluster transport failed earlier (the GPU itself drained)"
+                    : "GPU drain failed or quarantined");
             s_l2_post_ = nullptr;
             ev_l2_post_fork_ = nullptr;
             ev_l2_post_join_ = nullptr;
