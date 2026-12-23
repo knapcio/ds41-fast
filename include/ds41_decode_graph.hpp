@@ -546,11 +546,11 @@ inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
     int bi,
     int self_rank
 ) noexcept {
-    static_assert(W == 4 || W == 3);
+    static_assert(W == 4 || W == 3 || W == 2);
     const DsparkArgmaxPackHost& p0 = gathered[0 * bc + bi];
     const DsparkArgmaxPackHost& p1 = gathered[1 * bc + bi];
-    const DsparkArgmaxPackHost& p2 = gathered[2 * bc + bi];
-    // Three ranks: repeating the third packet never wins, and row 3 is not read.
+    // Two/three ranks: repeating the last valid packet never wins, and unwritten rows are never read.
+    const DsparkArgmaxPackHost& p2 = gathered[(W >= 3 ? 2 : W - 1) * bc + bi];
     const DsparkArgmaxPackHost& p3 = gathered[(W - 1) * bc + bi];
     DsparkArgmaxPackHost out{};
     dspark_reduce4_argmax_pick(
