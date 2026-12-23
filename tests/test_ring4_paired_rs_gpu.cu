@@ -556,6 +556,12 @@ void test_fault(bool two_streams) {
 int run() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { std::puts("no CUDA device"); return 2; }
+    // Eagerly load the paired kernels before the 4-rank-on-1-GPU test launches a spinning wait
+    // alongside lazy module loading under CUDA_MODULE_LOADING=LAZY.
+    cudaFuncAttributes attr{};
+    GPU(cudaFuncGetAttributes(&attr, ds41_ring4_paired_step_kernel));
+    GPU(cudaFuncGetAttributes(&attr, ds41_ring4_paired_partial_kernel));
+    GPU(cudaFuncGetAttributes(&attr, ds41_ring4_paired_reduce_kernel));
     {
         Ring4 g;
         Outputs unpaired;
