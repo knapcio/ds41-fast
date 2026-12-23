@@ -282,7 +282,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out.count("--worker"), 2)
             verbs = "rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3"
             for text in ("--world-size 3 ", f"--verbs {verbs} ", "DS41_WORLD_SIZE=3 ", "DS41_ENABLE_TP3=1 ",
-                         "DS41_KV_TOKENS=2097152 ", "DS41_ENGRAM_CACHE_MIB=2048 ", "DS41_KV_PACKED_ONLY=1 ",
+                         "DS41_KV_TOKENS=8388608 ", "DS41_ENGRAM_CACHE_MIB=2048 ", "DS41_KV_PACKED_ONLY=1 ",
                          "DS41_BATCH_INVARIANT_EXACT=1 ", "DS41_PACK_DIR=~/models/ds41-pack-tp3 "):
                 self.assertEqual(out.count(text), 3, text)
         # The 4-bit LM head has kernels for three ranks. An explicit setting reaches all of them, unset is the default.
@@ -313,7 +313,7 @@ class LauncherTests(unittest.TestCase):
             self.assertIn("EXPERIMENTAL 3 nodes behind a switch", out)
             self.assertNotIn("3-node ring", out)
             for text in ("--world-size 3 ", "--verbs rocep1s0f0:3,roceP2p1s0f0:3 ", "DS41_TP3_SWITCHED=1 ",
-                         "DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3 ", "DS41_ENABLE_TP3=1 ", "DS41_KV_TOKENS=2097152 "):
+                         "DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3 ", "DS41_ENABLE_TP3=1 ", "DS41_KV_TOKENS=8388608 "):
                 self.assertEqual(out.count(text), 3, text)
         self.assertEqual(self.invoke(script=STOP3, config=example).count("acquire "), 3)
 

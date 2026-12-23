@@ -11,7 +11,7 @@ This page has only what is specific to three Sparks. The steps that all topologi
 
 ## What is different from four Sparks
 
-- **Memory:** each Spark holds a third of the model instead of a quarter, about 22&nbsp;GiB more. The KV pool and the Engram cache are therefore smaller.
+- **Memory:** each Spark holds a third of the model instead of a quarter, about 22&nbsp;GiB more. The KV pool and the Engram cache are therefore smaller, and less of the pool can be in memory at once.
 - **Pack:** the shards are uneven (24, 24 and 16 attention heads), so a four-rank pack does not work. The engine checks this when it loads.
 - **Output:** not expected to match a four-Spark run bit for bit, because the partial sums are split differently.
 - **Off:** a few fast paths that need four ranks, among them the two- and four-wave sends, layer 20 checkpoints and tensor-parallel vision. Each rank logs the full list at startup (`world_size=3 (TP3) keeps these off`).
@@ -37,7 +37,8 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_HOSTS` | Three SSH aliases. Three hosts select TP=3 |
 | `DS41_PEERS` | The three **management-LAN** addresses, for handshakes and control traffic. A cable address does not work, because only one of the other two Sparks can reach it |
 | `DS41_VERBS` | Four devices: two of the cable to the next rank, then two of the cable to the previous rank. Cabled the other way round? Swap the two pairs |
-| `DS41_KV_TOKENS`, `DS41_ENGRAM_CACHE_MIB` | `2097152` and `2048`. Raise them only after checking `MemAvailable` |
+| `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 178&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
+| `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
 | `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. Without a chunk size, each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start |
 | `DS41_VISION` | `0`. The runs so far had vision off |
 

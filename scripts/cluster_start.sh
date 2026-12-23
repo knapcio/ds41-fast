@@ -38,7 +38,7 @@
 #   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64)
-#   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 2097152)
+#   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     Preflight MemAvailable floor in MiB (>= 3072, default 3072)
@@ -175,7 +175,7 @@ if [[ "$WORLD_SIZE" == 3 ]]; then
   DEF_PEERS="${DEF_PEERS%,*}"
   DEF_PEERS_RAIL1="${DEF_PEERS_RAIL1%,*}"
   [[ "$DS41_TP3_SWITCHED" == 1 ]] || DEF_VERBS="${DEF_VERBS},rocep1s0f1:3,roceP2p1s0f1:3"
-  DEF_KV_TOKENS=2097152
+  DEF_KV_TOKENS=8388608
   DEF_ENGRAM_CACHE_MIB=2048
 fi
 DS41_PEERS="${DS41_PEERS:-$DEF_PEERS}"
