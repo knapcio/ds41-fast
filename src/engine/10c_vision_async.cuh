@@ -37,12 +37,41 @@ inline void quarantine_vision_jobs_locked(ds41_engine_t* engine, const char* why
     latch_kv_vmm_fatal_locked(engine, why);
 }
 
+// Stage B W1: On-Demand NVMe Vision Offload hooks (Credit: Christopher Owen
+// `spark-ds41f` `vision_offload.py` & MiaAI-Lab `@JesstLe` / `@NguyenPhan2810`).
+// Zero overhead when vision offload is inactive; reloads DS41VIS1 via O_DIRECT
+// before image execution and auto-unloads + malloc_trim(0) after idle timeout.
+inline bool ensure_vision_offload_ready_locked(ds41_engine_t* engine, std::string* err_out) noexcept {
+    if (!engine) return true;
+    if (const auto* hooks = ::ds41::vision_offload::get_engine_hooks();
+        hooks && hooks->ensure_loaded_for_owner) {
+        return hooks->ensure_loaded_for_owner(engine, err_out);
+    }
+    return true;
+}
+
+inline bool maybe_service_vision_offload_idle_locked(ds41_engine_t* engine) noexcept {
+    if (!engine) return false;
+    if (engine->vision_jobs.has_work()) return false;
+    if (const auto* hooks = ::ds41::vision_offload::get_engine_hooks();
+        hooks && hooks->service_idle_for_owner) {
+        return hooks->service_idle_for_owner(engine);
+    }
+    return false;
+}
+
 // One slice of the oldest job. false = the engine is lost (see above). A job that fails alone is only reported
 // to its owner, and decode goes on.
 inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
     namespace vj = ds41::vision_job;
     vj::Outcome out = vj::Outcome::Lost;
     std::string err;
+    if (engine->vision_jobs.has_work()) {
+        if (!ensure_vision_offload_ready_locked(engine, &err)) {
+            std::fprintf(stderr, "[ds41_engine] vision offload reload failed: %s\n", err.c_str());
+            return true;
+        }
+    }
     try {
         VisionJobGpu gpu{engine, engine->tp4_runtime.stream()};
         out = vj::run_quantum(engine->vision_jobs, engine->vision_job_cost, vision_memory_view(engine),
@@ -65,5 +94,6 @@ inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
                      j.state == vj::State::Done ? "" : (j.error == DS41_ERR_OOM_FLOOR ? "not enough free memory"
                                                         : j.error == DS41_ERR_ADMISSION ? "deadline passed" : err.c_str()));
     });
+    (void)maybe_service_vision_offload_idle_locked(engine);
     return true;
 }

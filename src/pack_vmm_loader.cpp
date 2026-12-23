@@ -1,4 +1,6 @@
 #include "ds41_vmm_loader.hpp"
+#include "ds41_gb10_display_carveout.hpp"
+#include "ds41_vision_nvme_offload.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -7,10 +9,12 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #if defined(DS41_CUDA_MALLOC_SLAB)
 #include <cuda_runtime_api.h>
 #endif
@@ -278,19 +282,51 @@ inline bool open_pack_fd(const std::string& path, bool use_o_direct, ScopedFd& o
     return true;
 }
 
+// Track optional GB10 Display Carve-Out regions owned by a PackVmmLoader instance
+// without altering PackVmmLoader's public ABI in include/ds41_vmm_loader.hpp.
+std::mutex& carveout_slab_mutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const PackVmmLoader*, ds41::gb10_carveout::DisplayCarveoutRegion>& carveout_slab_map() {
+    static std::unordered_map<const PackVmmLoader*, ds41::gb10_carveout::DisplayCarveoutRegion> reg;
+    return reg;
+}
+
+bool release_carveout_for_loader(const PackVmmLoader* loader) noexcept {
+    ds41::gb10_carveout::DisplayCarveoutRegion reg{};
+    {
+        std::lock_guard<std::mutex> lk(carveout_slab_mutex());
+        auto it = carveout_slab_map().find(loader);
+        if (it == carveout_slab_map().end()) return false;
+        reg = it->second;
+        carveout_slab_map().erase(it);
+    }
+    if (reg.valid()) {
+        if (const auto* ops = ds41::gb10_carveout::get_runtime_ops(); ops && ops->free_slab) {
+            ops->free_slab(reg);
+        }
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 PackVmmLoader::~PackVmmLoader() {
     if (slab_) {
+        if (!release_carveout_for_loader(this)) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
-        if (slab_is_device_) {
-            (void)cudaFree(slab_);
-        } else {
-            std::free(slab_);
-        }
+            if (slab_is_device_) {
+                (void)cudaFree(slab_);
+            } else {
+                std::free(slab_);
+            }
 #else
-        std::free(slab_);
+            std::free(slab_);
 #endif
+        }
         slab_ = nullptr;
         slab_is_device_ = false;
     }
@@ -427,10 +463,19 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         uint64_t tmp_skipped_bytes = 0u;
         uint64_t tmp_skipped_verified = 0u;
 
+        // Stage B W1: When DS41_TP2_VISION_OFFLOAD=1 is explicitly active on WORLD=2 split packs,
+        // skip loading SEC_VISION_VIT into resident RAM (0 MiB resident during text serving) while
+        // still stream-verifying its SHA-256 at boot via Path B!
+        uint32_t effective_skip_mask = opts.skip_section_mask;
+        if (tmp_hdr.world_size == 2u &&
+            ds41::vision_offload::env_tp2_vision_offload_enabled(2, false)) {
+            effective_skip_mask |= (1u << static_cast<uint32_t>(SEC_VISION_VIT));
+        }
+
         // ====================================================================
-        // Path A (opts.skip_section_mask == 0): 100% untouched TP=4 / TP=3 path
+        // Path A (effective_skip_mask == 0): 100% untouched TP=4 / TP=3 path
         // ====================================================================
-        if (opts.skip_section_mask == 0u) {
+        if (effective_skip_mask == 0u) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
             // On Blackwell GB10, cudaMalloc achieves 250 GB/s cold DRAM & 1536 GB/s L2-hot vs
             // posix_memalign HMM's 158 GB/s cold & 295 GB/s L2-hot (5.2x L2 penalty!).
@@ -699,7 +744,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             size_t cur_slab_off = 0u;
             for (size_t idx : order) {
                 const auto& e = tmp_entries[idx];
-                if (is_section_skipped(e.section, opts.skip_section_mask)) {
+                if (is_section_skipped(e.section, effective_skip_mask)) {
                     tmp_skipped_bytes += e.data_nbytes;
                     continue;
                 }
@@ -803,7 +848,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                         const auto& e = tmp_entries[order[probe]];
                         const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
                         if (rel_off >= win_hi) break;
-                        const bool sk = is_section_skipped(e.section, opts.skip_section_mask);
+                        const bool sk = is_section_skipped(e.section, effective_skip_mask);
                         const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
                         if (!sk || vf) {
                             need_read_window = true;
@@ -867,7 +912,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
                     if (rel_off >= win_hi) break;
                     const uint64_t rel_end = rel_off + e.data_nbytes;
-                    const bool sk = is_section_skipped(e.section, opts.skip_section_mask);
+                    const bool sk = is_section_skipped(e.section, effective_skip_mask);
                     const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
 
                     if (rel_end <= win_hi) {
@@ -956,7 +1001,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             while (ord_cursor < order.size()) {
                 const auto& e = tmp_entries[order[ord_cursor++]];
                 if (e.data_nbytes != 0u) return false;
-                const bool sk = is_section_skipped(e.section, opts.skip_section_mask);
+                const bool sk = is_section_skipped(e.section, effective_skip_mask);
                 const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
                 if (vf) {
                     uint8_t digest[32];
@@ -984,11 +1029,13 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
 
         // Commit validated state atomically!
         if (slab_) {
+            if (!release_carveout_for_loader(this)) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
-            if (slab_is_device_) (void)cudaFree(slab_); else std::free(slab_);
+                if (slab_is_device_) (void)cudaFree(slab_); else std::free(slab_);
 #else
-            std::free(slab_);
+                std::free(slab_);
 #endif
+            }
         }
         hdr_ = tmp_hdr;
         entries_ = std::move(tmp_entries);
@@ -997,7 +1044,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         slab_ = committed_slab;
         slab_is_device_ = committed_is_device;
         payload_bytes_ = committed_payload_bytes;
-        skip_section_mask_ = opts.skip_section_mask;
+        skip_section_mask_ = effective_skip_mask;
         skipped_payload_bytes_ = tmp_skipped_bytes;
         skipped_verified_tensors_ = tmp_skipped_verified;
 

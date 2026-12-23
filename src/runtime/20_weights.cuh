@@ -4,6 +4,70 @@
 #endif
 
 // ============================================================================
+// Stage B W1 Side-State Registry for Ds41ModelWeights
+//   - Manages optional Display Carve-Out regions, 12-bit Packed BF16 device
+//     views (`head.weight` / `embed.weight`), and Vision NVMe offload cleanup
+//     without modifying `Ds41ModelWeights` layout in `ds41_tp4_runtime.hpp`.
+// ============================================================================
+struct W1WeightsSideState {
+    ::ds41::packed_bf16::PackedBf16DeviceView                 head_packed12{};
+    ::ds41::packed_bf16::PackedBf16DeviceView                 embed_packed12{};
+    std::vector<void*>                                        owned_packed12_dev_ptrs;
+    std::vector<::ds41::gb10_carveout::DisplayCarveoutRegion> carveout_regions;
+    bool                                                      vision_offload_active = false;
+};
+
+static std::mutex& w1_side_state_mutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
+static std::unordered_map<const Ds41ModelWeights*, W1WeightsSideState>& w1_side_state_map() {
+    static std::unordered_map<const Ds41ModelWeights*, W1WeightsSideState> map;
+    return map;
+}
+
+static void release_w1_side_state(const Ds41ModelWeights* owner) noexcept {
+    W1WeightsSideState st{};
+    {
+        std::lock_guard<std::mutex> lk(w1_side_state_mutex());
+        auto it = w1_side_state_map().find(owner);
+        if (it == w1_side_state_map().end()) return;
+        st = std::move(it->second);
+        w1_side_state_map().erase(it);
+    }
+    for (void* p : st.owned_packed12_dev_ptrs) {
+        if (p) cudaFree(p);
+    }
+    if (const auto* ops = ::ds41::gb10_carveout::get_runtime_ops(); ops && ops->free_slab) {
+        for (auto& reg : st.carveout_regions) {
+            if (reg.valid()) ops->free_slab(reg);
+        }
+    }
+    if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks(); vhooks && vhooks->detach_owner) {
+        vhooks->detach_owner(owner);
+    }
+}
+
+[[maybe_unused]] static ::ds41::packed_bf16::PackedBf16DeviceView query_w1_head_packed12(
+    const Ds41ModelWeights* owner
+) noexcept {
+    std::lock_guard<std::mutex> lk(w1_side_state_mutex());
+    auto it = w1_side_state_map().find(owner);
+    return (it != w1_side_state_map().end()) ? it->second.head_packed12
+                                             : ::ds41::packed_bf16::PackedBf16DeviceView{};
+}
+
+[[maybe_unused]] static ::ds41::packed_bf16::PackedBf16DeviceView query_w1_embed_packed12(
+    const Ds41ModelWeights* owner
+) noexcept {
+    std::lock_guard<std::mutex> lk(w1_side_state_mutex());
+    auto it = w1_side_state_map().find(owner);
+    return (it != w1_side_state_map().end()) ? it->second.embed_packed12
+                                             : ::ds41::packed_bf16::PackedBf16DeviceView{};
+}
+
+// ============================================================================
 // Ds41ModelWeights Implementation
 // ============================================================================
 
@@ -31,6 +95,7 @@ Ds41ModelWeights::~Ds41ModelWeights() {
 }
 
 void Ds41ModelWeights::release() {
+    release_w1_side_state(this);
     if (cert_int8_head_.w_int8) {
         ds41::cert_p17c::cuda::unregister_decoupled_hi4_plane(cert_int8_head_.w_int8);
     }
@@ -1256,6 +1321,14 @@ bool Ds41ModelWeights::bind_from_pack(
     // Bind optional Stock 3-Layer DSpark (`mtp.0/1/2`) weights if present in pack
     if (!bind_dspark_from_pack(loader, err_out)) {
         return false;
+    }
+
+    // Stage B W1: Record optional TP=2 Vision NVMe offload active state when SEC_VISION_VIT
+    // was skipped at boot (0 MiB resident during text serving; reloaded on-demand on image req).
+    if (world_size_ == 2 &&
+        (loader.skip_section_mask() & (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u) {
+        std::lock_guard<std::mutex> lk(w1_side_state_mutex());
+        w1_side_state_map()[this].vision_offload_active = true;
     }
 
     return num_bound_layers_ > 0;

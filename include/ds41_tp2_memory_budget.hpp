@@ -19,6 +19,9 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_gb10_display_carveout.hpp"
+#include "ds41_packed_bf16.hpp"
+#include "ds41_vision_nvme_offload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -74,11 +77,14 @@ enum class VisionMode : uint8_t {
 };
 
 enum class BudgetPreset : uint8_t {
-    V0Naive       = 0,
-    V1PackSharded = 1,
-    V2Recommended = 2,
-    V3MaxRam      = 3,
-    V3WithLoan    = 4,
+    V0Naive              = 0,
+    V1PackSharded        = 1,
+    V2Recommended        = 2,
+    V3MaxRam             = 3,
+    V3WithLoan           = 4,
+    StageB1UniformVmm    = 5, // +1968 MiB Carve-Out + 12b BF16 + NVMe Vision (9.00 MiB VMM -> ~11,207 slots = 73.0%)
+    StageB2HybridCompact = 6, // +8.5625 MiB cudaMalloc hot + enc wq_b/wo_a (-> ~11,855 slots = 77.2%)
+    StageB2HybridWithLoan = 7, // Stage B-2 + 1536 MiB Elastic KV Loan (floor >= 3072 MiB -> ~12,034 slots = 78.4%)
 };
 
 struct Tp2ReclamationPolicy {
@@ -86,22 +92,30 @@ struct Tp2ReclamationPolicy {
     bool       shard_wo_b            = true;  // All 40L (-0.806 GiB)
     bool       shard_embed           = true;  // -0.616 GiB
     bool       shard_decoder_wq_wo   = true;  // L20..L39 (-0.725 GiB)
-    bool       shard_encoder_wq_wo   = false; // L0..L19 (-0.725 GiB in V3)
-    bool       shard_wq_a_wkv        = false; // 43L (-0.190 GiB in V3)
+    bool       shard_encoder_wq_wo   = false; // L0..L19 (-0.725 GiB in V3 / Stage B-2)
+    bool       shard_wq_a_wkv        = false; // 43L (-0.190 GiB in V3 / Stage C)
     bool       shard_dspark_attn     = true;  // 3L DSpark (-0.169 GiB)
     bool       shard_engram_wkv      = true;  // L1 & L14 (-0.151 GiB)
-    VisionMode vision_mode           = VisionMode::Replicated; // Honest until TP=2 ViT sharding exists
+    VisionMode vision_mode           = VisionMode::Replicated; // Honest until TP=2 ViT sharding / NVMe offload
     bool       inline_w2_u64         = true;  // Replaces w2 row_offs with 64-bit inline desc
     bool       resident_row_offs_only = true; // Cold w1/w3 row_offs stay on NVMe
     bool       drop_cert_router_copy = true;  // Drop redundant cert_router copy
     bool       drop_caches_preboot   = true;  // 3.50 GiB OS footprint vs 4.60 GiB un-flushed
     bool       clean_boot_runtime    = false; // Tighter runtime ctx/alloc footprint
+    // Stage B W1 physical memory max-out extensions (default OFF for 100% Stage-A backwards compatibility):
+    uint64_t   display_carveout_mib  = 0ULL;  // Tier-0 GB10 RM Display Carve-Out (+1,968 MiB outside Linux RAM)
+    bool       packed_bf16_lm_embed  = false; // Exact 12-bit packed BF16 (0-ULP, -25% head/embed/comp = ~316..356 MiB)
+    uint64_t   packed_bf16_reclaim_mib = ds41::packed_bf16::kTp2TotalReclaimMiB; // 356 MiB (configurable 316..356 MiB)
+    bool       raw_ue8m0_no_row_offs = false; // True in Stage B-1 uniform 9.000 MiB raw UE8M0 mode (0 MiB row_offs)
+    bool       compact_hot_cuda_malloc = false; // True in Stage B-2 Hybrid 8.5625 MiB cudaMalloc hot tier
+    bool       global_slot_pool      = false; // Unified cross-layer GlobalExpertSlotPool
+    uint64_t   extra_kernel_uvm_mib  = 0ULL;  // Optional Stage C 64 KiB kernel + UVM leaf packing (+1,824 MiB)
     uint32_t   max_model_len         = kTp2MinCtxTokens;     // >= 327,680 (320K)
     uint32_t   max_slots             = kTp2RecommendedSlots; // 16 slots
-    uint64_t   engram_cache_mib      = 768ULL;               // 512..768 MiB on TP=2
+    uint64_t   engram_cache_mib      = 768ULL;               // 384..768 MiB on TP=2
     uint64_t   direct_mr_mib         = kTp2DirectMrMiB;      // 153 MiB (1 peer)
     uint64_t   nvme_staging_mib      = 576ULL;               // Exact 64 x 9.000 MiB HOST_NUMA demand staging
-    uint64_t   kv_loan_mib           = 0ULL;                 // 0 (V0..V3) or 1536..2048 (Loan)
+    uint64_t   kv_loan_mib           = 0ULL;                 // 0 (V0..V3 / B-2) or 1536..2048 (Loan)
     uint64_t   floor_mib             = 5632ULL;              // 5.50 GiB (3.5 GiB floor + 2.0 GiB KV growth)
     uint64_t   expert_slot_bytes     = kTp2ExpertStreamSlotBytes; // Canonical 9.000 MiB (9,437,184 B) stride!
 
@@ -173,13 +187,52 @@ struct Tp2ReclamationPolicy {
         return p;
     }
 
+    static constexpr Tp2ReclamationPolicy stage_b1_uniform_vmm() noexcept {
+        Tp2ReclamationPolicy p = v2_recommended();
+        p.vision_mode             = VisionMode::ExternalOnDemand;
+        p.display_carveout_mib    = ds41::gb10_carveout::kDefaultCarveoutMiB; // +1,968 MiB Tier-0
+        p.packed_bf16_lm_embed    = true;
+        p.packed_bf16_reclaim_mib = ds41::packed_bf16::kTp2TotalReclaimMiB;   // 356 MiB
+        p.raw_ue8m0_no_row_offs   = true;
+        p.global_slot_pool        = true;
+        p.engram_cache_mib        = 384ULL;
+        p.nvme_staging_mib        = 576ULL;
+        p.floor_mib               = 4608ULL; // 3.0 GiB hard floor + 1.5 GiB KV growth
+        p.expert_slot_bytes       = kTp2ExpertStreamSlotBytes; // 9.000 MiB uniform VMM
+        return p;
+    }
+
+    static constexpr Tp2ReclamationPolicy stage_b2_hybrid_compact(
+        uint64_t packed_bf16_mib = ds41::packed_bf16::kTp2TotalReclaimMiB
+    ) noexcept {
+        Tp2ReclamationPolicy p = stage_b1_uniform_vmm();
+        p.shard_encoder_wq_wo     = true;
+        p.raw_ue8m0_no_row_offs   = false;
+        p.compact_hot_cuda_malloc = true;
+        p.packed_bf16_reclaim_mib = packed_bf16_mib;
+        p.expert_slot_bytes       = kTp2ExpertCompactSlotBytes; // 8.5625 MiB (8,978,432 B) compact hot tier!
+        return p;
+    }
+
+    static constexpr Tp2ReclamationPolicy stage_b2_hybrid_with_loan(
+        uint64_t loan_mib = 1536ULL,
+        uint64_t packed_bf16_mib = ds41::packed_bf16::kTp2TotalReclaimMiB
+    ) noexcept {
+        Tp2ReclamationPolicy p = stage_b2_hybrid_compact(packed_bf16_mib);
+        p.kv_loan_mib = loan_mib; // Reclaims idle KV headroom while preserving hard floor >= 3,072 MiB!
+        return p;
+    }
+
     static constexpr Tp2ReclamationPolicy from_preset(BudgetPreset preset) noexcept {
         switch (preset) {
-            case BudgetPreset::V0Naive:       return v0_naive();
-            case BudgetPreset::V1PackSharded: return v1_pack_sharded();
-            case BudgetPreset::V2Recommended: return v2_recommended();
-            case BudgetPreset::V3MaxRam:      return v3_max_ram();
-            case BudgetPreset::V3WithLoan:    return v3_with_loan();
+            case BudgetPreset::V0Naive:               return v0_naive();
+            case BudgetPreset::V1PackSharded:         return v1_pack_sharded();
+            case BudgetPreset::V2Recommended:         return v2_recommended();
+            case BudgetPreset::V3MaxRam:              return v3_max_ram();
+            case BudgetPreset::V3WithLoan:            return v3_with_loan();
+            case BudgetPreset::StageB1UniformVmm:     return stage_b1_uniform_vmm();
+            case BudgetPreset::StageB2HybridCompact:  return stage_b2_hybrid_compact();
+            case BudgetPreset::StageB2HybridWithLoan: return stage_b2_hybrid_with_loan();
         }
         return v2_recommended();
     }
@@ -206,6 +259,10 @@ inline uint64_t resolve_tp2_min_free_mib_from_env() noexcept {
 
 struct Tp2MemoryBreakdown {
     uint64_t usable_ram_bytes          = 0;
+    uint64_t display_carveout_bytes    = 0;
+    uint64_t extra_kernel_uvm_bytes    = 0;
+    uint64_t total_physical_ram_bytes  = 0;
+    uint64_t packed_bf16_reclaim_bytes = 0;
     uint64_t os_and_drivers_bytes      = 0;
     uint64_t non_routed_pack_bytes     = 0;
     uint64_t z2b_duplicate_bytes       = 0;
@@ -233,6 +290,13 @@ struct Tp2MemoryBreakdown {
     double available_moe_gib() const noexcept { return bytes_to_gib(available_for_routed_moe_bytes); }
     double total_non_moe_gib() const noexcept { return bytes_to_gib(total_non_moe_and_floor_bytes); }
     double reclaimed_vs_v0_gib() const noexcept { return bytes_to_gib(reclaimed_vs_v0_bytes); }
+    double residency_pct() const noexcept {
+        constexpr double kTotalSlots = static_cast<double>(kTp2NumLayers * kTp2NumExperts);
+        return (static_cast<double>(max_total_resident_slots) * 100.0) / kTotalSlots;
+    }
+    double mean_slots_per_layer() const noexcept {
+        return static_cast<double>(max_total_resident_slots) / static_cast<double>(kTp2NumLayers);
+    }
 };
 
 inline uint64_t compute_non_routed_pack_bytes(const Tp2ReclamationPolicy& p) noexcept {
@@ -253,7 +317,12 @@ inline uint64_t compute_non_routed_pack_bytes(const Tp2ReclamationPolicy& p) noe
     } else if (p.vision_mode == VisionMode::ExternalOnDemand) {
         gib -= 0.904;
     }
-    return (gib > 0.0) ? gib_to_bytes_approx(gib) : 0ULL;
+    uint64_t raw = (gib > 0.0) ? gib_to_bytes_approx(gib) : 0ULL;
+    if (p.packed_bf16_lm_embed) {
+        const uint64_t pbf16_reclaim = bytes_from_mib(p.packed_bf16_reclaim_mib);
+        raw = (raw > pbf16_reclaim) ? (raw - pbf16_reclaim) : 0ULL;
+    }
+    return raw;
 }
 
 inline Tp2MemoryBreakdown compute_tp2_memory_budget(
@@ -261,12 +330,16 @@ inline Tp2MemoryBreakdown compute_tp2_memory_budget(
     uint64_t usable_ram_bytes = kTp2DefaultUsableRamBytes
 ) noexcept {
     Tp2MemoryBreakdown b{};
-    b.usable_ram_bytes       = usable_ram_bytes;
-    b.os_and_drivers_bytes   = gib_to_bytes_approx(p.drop_caches_preboot ? 3.50 : 4.60);
-    b.non_routed_pack_bytes  = compute_non_routed_pack_bytes(p);
-    b.z2b_duplicate_bytes    = p.z2b_mxfp8 ? gib_to_bytes_approx(1.15) : 0ULL;
-    b.engram_cache_bytes     = bytes_from_mib(p.engram_cache_mib);
-    b.kv_vmm_init_bytes      = gib_to_bytes_approx(0.53);
+    b.usable_ram_bytes          = usable_ram_bytes;
+    b.display_carveout_bytes    = bytes_from_mib(p.display_carveout_mib);
+    b.extra_kernel_uvm_bytes    = bytes_from_mib(p.extra_kernel_uvm_mib);
+    b.total_physical_ram_bytes  = usable_ram_bytes + b.display_carveout_bytes + b.extra_kernel_uvm_bytes;
+    b.packed_bf16_reclaim_bytes = p.packed_bf16_lm_embed ? bytes_from_mib(p.packed_bf16_reclaim_mib) : 0ULL;
+    b.os_and_drivers_bytes      = gib_to_bytes_approx(p.drop_caches_preboot ? 3.50 : 4.60);
+    b.non_routed_pack_bytes     = compute_non_routed_pack_bytes(p);
+    b.z2b_duplicate_bytes       = p.z2b_mxfp8 ? gib_to_bytes_approx(1.15) : 0ULL;
+    b.engram_cache_bytes        = bytes_from_mib(p.engram_cache_mib);
+    b.kv_vmm_init_bytes         = gib_to_bytes_approx(0.53);
 
     if (p.vision_mode == VisionMode::Replicated) {
         b.vision_workspace_bytes = gib_to_bytes_approx(0.21);
@@ -288,8 +361,9 @@ inline Tp2MemoryBreakdown compute_tp2_memory_budget(
     b.lmhead_derived_bytes   = gib_to_bytes_approx(p.drop_cert_router_copy ? 0.47 : 0.59);
 
     double row_offs_gib = 0.43;
-    if (p.inline_w2_u64 && p.resident_row_offs_only) row_offs_gib = 0.10;
-    else if (p.inline_w2_u64)                        row_offs_gib = 0.15;
+    if (p.raw_ue8m0_no_row_offs)                         row_offs_gib = 0.00;
+    else if (p.inline_w2_u64 && p.resident_row_offs_only) row_offs_gib = 0.10;
+    else if (p.inline_w2_u64)                             row_offs_gib = 0.15;
     b.row_offs_bytes = gib_to_bytes_approx(row_offs_gib);
 
     // CUDA ctx + cuBLASLt + 1-peer Direct-MR (153 MiB) + graphs
@@ -333,8 +407,8 @@ inline Tp2MemoryBreakdown compute_tp2_memory_budget(
         b.nvme_staging_bytes +
         b.effective_floor_bytes;
 
-    if (usable_ram_bytes > b.total_non_moe_and_floor_bytes) {
-        b.available_for_routed_moe_bytes = usable_ram_bytes - b.total_non_moe_and_floor_bytes;
+    if (b.total_physical_ram_bytes > b.total_non_moe_and_floor_bytes) {
+        b.available_for_routed_moe_bytes = b.total_physical_ram_bytes - b.total_non_moe_and_floor_bytes;
     } else {
         b.available_for_routed_moe_bytes = 0ULL;
     }
@@ -367,13 +441,14 @@ inline Tp2MemoryBreakdown compute_tp2_memory_budget(
         gib_to_bytes_approx(5.35) + bytes_from_mib(v0.direct_mr_mib) +
         bytes_from_mib(v0.nvme_staging_mib) +
         bytes_from_mib(v0.floor_mib);
-    b.reclaimed_vs_v0_bytes = (v0_non_moe > b.total_non_moe_and_floor_bytes)
-        ? (v0_non_moe - b.total_non_moe_and_floor_bytes)
+    const uint64_t v0_non_moe_plus_extra = v0_non_moe + b.display_carveout_bytes + b.extra_kernel_uvm_bytes;
+    b.reclaimed_vs_v0_bytes = (v0_non_moe_plus_extra > b.total_non_moe_and_floor_bytes)
+        ? (v0_non_moe_plus_extra - b.total_non_moe_and_floor_bytes)
         : 0ULL;
 
     b.ctx_ok   = (p.max_model_len >= kTp2MinCtxTokens);
     b.slots_ok = (p.max_slots >= kTp2RecommendedSlots);
-    b.floor_ok = (eff_floor_mib >= kTp2AbsMinFreeRamMiB);
+    b.floor_ok = (eff_floor_mib >= kTp2AbsMinFreeRamMiB) && (b.effective_floor_bytes >= hard_floor_bytes);
     b.viable   = b.ctx_ok && b.slots_ok && b.floor_ok &&
                  (b.max_resident_per_layer >= kTp2MinLayerCap);
     return b;

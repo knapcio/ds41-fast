@@ -449,6 +449,205 @@ __device__ __forceinline__ void exact_rows(const uint4* X, int M, const uint4* h
     }
 }
 
+#if defined(DS41_PACKED_BF16_HPP_INCLUDED)
+// Stage B W1: Exact 0-ULP 12-Bit Packed BF16 Exact-Row Path (-25% LM-head RAM & BW!).
+// Attribution / Credit: Christopher Owen (`spark-ds41f` `packed_bf16.py`, Apache-2.0).
+// Unpacks 8 consecutive BF16 values per 12 bytes inline into `uint4` shared-memory
+// fragments so every MMA step runs in identical ascending k16 order (0-ULP bit-exact!).
+template <int TILES>
+__device__ __forceinline__ void exact_rows_packed12(
+    const uint4* X, int M, ::ds41::packed_bf16::PackedBf16DeviceView head12, ExactSmem<TILES>& sm, float (&d)[4]
+) {
+    constexpr int STEPS = ExactSmem<TILES>::STEPS, PER_ROW = 2 * STEPS, PARTS = kXRow / PER_ROW;
+    constexpr int WN = 8 * PER_ROW, WQ = (WN + 255) / 256, XQ = (16 * TILES * PER_ROW + 255) / 256, XB = TILES == 1 ? XQ : 5;
+    static_assert(XQ % XB == 0);
+    const int tid = threadIdx.x;
+    uint4 w[WQ], x[XB];
+    auto fetch_x = [&](int part, int base) {
+        #pragma unroll
+        for (int q = 0; q < XB; ++q) {
+            const int i = (base + q) * 256 + tid, m = i / PER_ROW;
+            if (m < M) x[q] = __ldg(X + m * kXRow + part * PER_ROW + i % PER_ROW);
+        }
+    };
+    auto store_x = [&](int base) {
+        #pragma unroll
+        for (int q = 0; q < XB; ++q) {
+            const int i = (base + q) * 256 + tid, r = i % PER_ROW, m = i / PER_ROW;
+            if (m >= M) continue;
+            uint32_t* dst = &sm.x[0][0][0] + (TILES == 1 ? g16::xfrag_index(4, m, r >> 1, r & 1, 0)
+                                                         : g16::xfrag_index(4, m & 15, (r >> 1) * TILES + (m >> 4), r & 1, 0));
+            dst[0] = x[q].x; dst[4] = x[q].y; dst[8] = x[q].z; dst[12] = x[q].w;
+        }
+    };
+    auto fetch = [&](int part) {
+        #pragma unroll
+        for (int q = 0; q < WQ; ++q) {
+            const int i = q * 256 + tid;
+            if (WN % 256 != 0 && i >= WN) continue;
+            const int id = sm.id[i / PER_ROW];
+            if (id < 0) {
+                w[q] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                uint32_t u[4];
+                ::ds41::packed_bf16::load_packed12_bf16x8_words(head12, id, part * PER_ROW + i % PER_ROW, u);
+                w[q] = make_uint4(u[0], u[1], u[2], u[3]);
+            }
+        }
+        if constexpr (TILES == 1) fetch_x(part, 0);
+    };
+    fetch(0);
+    d[0] = d[1] = d[2] = d[3] = 0.0f;
+    for (int part = 0; part < PARTS; ++part) {
+        #pragma unroll
+        for (int q = 0; q < WQ; ++q) {
+            const int i = q * 256 + tid, r = i % PER_ROW;
+            if (WN % 256 != 0 && i >= WN) continue;
+            sm.w[r >> 1][r & 1][i / PER_ROW] = w[q];
+        }
+        if constexpr (TILES == 1) store_x(0);
+        if (part < PARTS - 1) fetch(part + 1);
+        if constexpr (TILES > 1) for (int base = 0; base < XQ; base += XB) { fetch_x(part, base); store_x(base); }
+        __syncthreads();
+        if (tid < 32 * TILES) {
+            const int lane = TILES == 1 ? tid : tid & 31;
+            for (int s = 0; s < STEPS; ++s) {
+                const uint4 a = *reinterpret_cast<const uint4*>(sm.x[TILES == 1 ? s : s * TILES + (tid >> 5)][lane]);
+                const uint32_t b0 = reinterpret_cast<const uint32_t*>(sm.w[s][0])[lane];
+                const uint32_t b1 = reinterpret_cast<const uint32_t*>(sm.w[s][1])[lane];
+                dspark_int8::mma_m16n8k16_bf16(d[0], d[1], d[2], d[3], a.x, a.y, a.z, a.w, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256) void g16_seed_packed12_kernel(
+    const uint4* __restrict__ X, ::ds41::packed_bf16::PackedBf16DeviceView head12, Rows rows,
+    const uint64_t* __restrict__ cand, int n_cand, unsigned long long* __restrict__ best_lb,
+    float* __restrict__ wire, double* __restrict__ seed_scores, int topk
+) {
+    extern __shared__ ExactSmem<1> smem[];
+    ExactSmem<1>& sm = smem[0];
+    prim::pdl_wait<true>();
+    const int m = blockIdx.x, tid = threadIdx.x;
+    Cand last{CUDART_INF, -1};
+    for (int i = 0; i < kSeeds; ++i) {
+        last = next_best([&](int j) {
+            const uint64_t key = cand[static_cast<size_t>(m) * n_cand + j];
+            return key == 0u ? Cand{kNone, INT_MAX}
+                             : Cand{static_cast<double>(static_cast<uint32_t>(key >> 32)), static_cast<int32_t>(key)};
+        }, n_cand, last, sm.best);
+        if (tid == 0) sm.id[i] = last.s > kNone ? last.id : -1;
+    }
+    __syncthreads();
+    float d[4];
+    exact_rows_packed12(X + m * kXRow, 1, head12, sm, d);
+    if (tid < 4) {
+        const Row row(rows, m);
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int id = sm.id[2 * tid + e];
+            sm.score[2 * tid + e] = (id < 0 || !isfinite(d[e])) ? kNone : row.score(d[e], rows.vocab_off + id);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 1; i < kSeeds; ++i) {
+            for (int j = i; j > 0 && sm.score[j] > sm.score[j - 1]; --j) {
+                const double s = sm.score[j];
+                sm.score[j] = sm.score[j - 1];
+                sm.score[j - 1] = s;
+            }
+        }
+        const double own = topk > 0 ? sm.score[topk - 1] : kNone;
+        best_lb[m] = cert::cuda::p17c_f64_to_ordered_u64(own);
+        wire[m]    = g16::wire_threshold(own);
+        if (seed_scores) for (int i = 0; i < kSeeds; ++i) seed_scores[m * kSeeds + i] = sm.score[i];
+    }
+    prim::pdl_launch_dependents<true>();
+}
+
+template <int MT>
+__global__ __launch_bounds__(256) void g16_exact_packed12_kernel(
+    const uint4* __restrict__ X, ::ds41::packed_bf16::PackedBf16DeviceView head12, Rows rows,
+    const int32_t* __restrict__ ids, const RowMask<MT>* __restrict__ masks, const int32_t* __restrict__ n_surv,
+    double* __restrict__ scores, int M
+) {
+    constexpr int TILES = kTiles<MT>;
+    extern __shared__ __align__(16) uint8_t exact_smem[];
+    auto& sm = *reinterpret_cast<ExactSmem<TILES>*>(exact_smem);
+    prim::pdl_wait<true>();
+    const int tid = threadIdx.x, n = *n_surv, g = (TILES == 1 ? tid : tid & 31) >> 2, t = tid & 3;
+    const int tile_row = TILES == 1 ? 0 : (tid >> 5) * 16;
+    for (int first = blockIdx.x * 8; first < n; first += gridDim.x * 8) {
+        if (tid < 8) {
+            sm.id[tid]   = first + tid < n ? ids[first + tid] : -1;
+            sm.mask[tid] = first + tid < n ? masks[first + tid] : 0;
+        }
+        __syncthreads();
+        float d[4];
+        exact_rows_packed12(X, M, head12, sm, d);
+        if (tid < 32 * TILES) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int m = tile_row + g + 8 * h;
+                if (m >= M) continue;
+                const Row row(rows, m);
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int c = 2 * t + e;
+                    if (sm.id[c] < 0) continue;
+                    scores[static_cast<size_t>(first + c) * kScoreRow<MT> + m] =
+                        ((sm.mask[c] >> m) & 1u) != 0u ? row.score(d[2 * h + e], rows.vocab_off + sm.id[c]) : kNone;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    prim::pdl_launch_dependents<true>();
+}
+
+__global__ void g16_build_packed12_kernel(
+    ::ds41::packed_bf16::PackedBf16DeviceView head12, uint8_t* __restrict__ coarse,
+    uint8_t* __restrict__ residual, float* __restrict__ bound1, float* __restrict__ bound2
+) {
+    __shared__ double sm[g16::kBlocks][3];
+    const int v = blockIdx.x, b = threadIdx.x, s = b >> 3, j = (b >> 2) & 1, word = b & 3, c = v & 7;
+    float w[32], r1[32], r2[32];
+    for (int i = 0; i < 32; ++i) {
+        const uint16_t raw = ::ds41::packed_bf16::load_packed12_bf16_u16(head12, v, b * 32 + i);
+        w[i] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
+    }
+    const g16::BlockCode c1 = g16::encode_block(w, r1), c2 = g16::encode_block(r1, r2);
+    uint8_t* tile = coarse + static_cast<size_t>(v >> 3) * g16::kTileBytes;
+    uint8_t* row  = residual + static_cast<size_t>(v) * g16::kRowBytes;
+    for (int t = 0; t < 4; ++t) {
+        reinterpret_cast<uint32_t*>(tile + g16::tile_nibble_offset(c, s, j, t))[word] = c1.words[t];
+        reinterpret_cast<uint32_t*>(row + g16::row_nibble_offset(s, j, t))[word] = c2.words[t];
+    }
+    for (int g = 0; g < 2; ++g) {
+        tile[g16::tile_scale_offset(c, s) + (b & 7) * 2 + g] = c1.scale[g];
+        row[g16::row_scale_offset(s) + (b & 7) * 2 + g] = c2.scale[g];
+    }
+    double sum[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 32; ++i) {
+        sum[0] += static_cast<double>(w[i]) * w[i];
+        sum[1] += static_cast<double>(r1[i]) * r1[i];
+        sum[2] += static_cast<double>(r2[i]) * r2[i];
+    }
+    for (int i = 0; i < 3; ++i) sm[b][i] = sum[i];
+    __syncthreads();
+    if (b == 0) {
+        for (int k = 1; k < g16::kBlocks; ++k) for (int i = 0; i < 3; ++i) sum[i] += sm[k][i];
+        const double wn = sqrt(sum[0]), n1 = sqrt(sum[1]), n2 = sqrt(sum[2]);
+        const bool ok = isfinite(wn) && isfinite(n1) && isfinite(n2);
+        bound1[v] = ok ? g16::row_bound1(wn, n1) : CUDART_INF_F;
+        bound2[v] = ok ? g16::row_bound2(wn, n1, n2) : CUDART_INF_F;
+    }
+}
+#endif
+
 // One CTA per row of X. The k-th best of these exact scores is a lower bound of the k-th best score.
 // topk = 0 leaves the threshold open, so that every row passes both stages (audit in the benchmark).
 __global__ __launch_bounds__(256) void g16_seed_kernel(
@@ -615,6 +814,9 @@ struct Pass { // everything one pass reads and writes, all on the device
     const uint64_t *seeds = nullptr, *pos = nullptr;
     const float* temps = nullptr;
     const __nv_bfloat16* head = nullptr;  // [V, K]
+#if defined(DS41_PACKED_BF16_HPP_INCLUDED)
+    ::ds41::packed_bf16::PackedBf16DeviceView head_packed12{}; // Optional 12-bit packed BF16 (0 impact when null!)
+#endif
     LmHeadG16View planes{};               // planes.vocab_local is V
     int ranks = g16::kRanks;              // cluster size, for the threshold exchange: 4, 3 or 2
 
@@ -692,11 +894,18 @@ inline cudaError_t configure_shard(int max_rows) {
     set(g16_stage2_kernel<16, N...>, kXSmem<16>);
     set(g16_seed_kernel, sizeof(ExactSmem<1>));
     set(g16_exact_kernel<16>, sizeof(ExactSmem<1>));
+#if defined(DS41_PACKED_BF16_HPP_INCLUDED)
+    set(g16_seed_packed12_kernel, sizeof(ExactSmem<1>));
+    set(g16_exact_packed12_kernel<16>, sizeof(ExactSmem<1>));
+#endif
     const auto wide = [&](auto rows) {
         constexpr int MT = decltype(rows)::value;
         set(scan_kernel<MT, N...>(16), kXSmem<MT>);
         set(g16_stage2_kernel<MT, N...>, kXSmem<MT>);
         set(g16_exact_kernel<MT>, sizeof(ExactSmem<kTiles<MT>>));
+#if defined(DS41_PACKED_BF16_HPP_INCLUDED)
+        set(g16_exact_packed12_kernel<MT>, sizeof(ExactSmem<kTiles<MT>>));
+#endif
     };
     if (max_rows > 16) wide(std::integral_constant<int, 32>{});
     if (max_rows > 32) wide(std::integral_constant<int, 48>{});
@@ -728,8 +937,16 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
     DS41_G16_TRY(pdl(p.stream, p.sms, warps * 32, kXSmem<MT>, scan_kernel<MT, N...>(warps), p.x4(), p.planes.coarse, p.planes.bound1,
                      p.rows(), p.y1, p.ub1, p.cand, M, vocab_rows...));
     if (upto == Upto::kScan) return cudaSuccess;
-    DS41_G16_TRY(pdl(p.stream, M, 256, sizeof(ExactSmem<1>), g16_seed_kernel, p.x4(), p.head4(), p.rows(), p.cand, p.sms * warps,
-                     p.best_lb, p.wire, p.seed_scores, topk));
+#if defined(DS41_PACKED_BF16_HPP_INCLUDED)
+    if (p.head_packed12.valid()) {
+        DS41_G16_TRY(pdl(p.stream, M, 256, sizeof(ExactSmem<1>), g16_seed_packed12_kernel, p.x4(), p.head_packed12,
+                         p.rows(), p.cand, p.sms * warps, p.best_lb, p.wire, p.seed_scores, topk));
+    } else
+#endif
+    {
+        DS41_G16_TRY(pdl(p.stream, M, 256, sizeof(ExactSmem<1>), g16_seed_kernel, p.x4(), p.head4(), p.rows(), p.cand,
+                         p.sms * warps, p.best_lb, p.wire, p.seed_scores, topk));
+    }
     if (upto == Upto::kSeeds) return cudaSuccess;
     if constexpr (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t>) {
         if (!exchange(static_cast<const float*>(p.wire), p.gathered, g16::threshold_bytes(M))) return cudaErrorUnknown;
@@ -749,8 +966,16 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
     if (upto == Upto::kStage2) return cudaSuccess;
     // Exact scores of the survivors, then the best topk of them.
     constexpr int ET = WIDE ? MT : 16;
-    DS41_G16_TRY(pdl(p.stream, p.sms, 256, sizeof(ExactSmem<kTiles<ET>>), g16_exact_kernel<ET>, p.x4(), p.head4(), p.rows(), p.ids2, masks2,
-                     p.n_surv + 1, p.scores, M));
+#if defined(DS41_PACKED_BF16_HPP_INCLUDED)
+    if (p.head_packed12.valid()) {
+        DS41_G16_TRY(pdl(p.stream, p.sms, 256, sizeof(ExactSmem<kTiles<ET>>), g16_exact_packed12_kernel<ET>, p.x4(),
+                         p.head_packed12, p.rows(), p.ids2, masks2, p.n_surv + 1, p.scores, M));
+    } else
+#endif
+    {
+        DS41_G16_TRY(pdl(p.stream, p.sms, 256, sizeof(ExactSmem<kTiles<ET>>), g16_exact_kernel<ET>, p.x4(), p.head4(),
+                         p.rows(), p.ids2, masks2, p.n_surv + 1, p.scores, M));
+    }
     if (topk == 0) return cudaSuccess;
     return pdl(p.stream, M, 256, 0, g16_final_kernel<kScoreRow<MT>>, p.scores, p.ids2, p.n_surv + 1, p.rows(), p.out_s, p.out_id, topk,
                p.out_stride);

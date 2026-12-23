@@ -1093,6 +1093,624 @@ struct Tp2ExpertCacheConfig {
     // Optional explicit per-layer overrides (if has_explicit_layer_caps is true).
     bool            has_explicit_layer_caps = false;
     std::array<uint32_t, kNumLayers> explicit_layer_caps{};
+    // Stage B W1 optional unified cross-layer GlobalExpertSlotPool (default OFF for Stage-A compat).
+    bool            use_global_slot_pool    = false;
+    uint32_t        global_total_slots      = 0u;    // 0 => sum of base_caps_
+    double          lru_window_frac         = 0.5;   // Protects MRU 50% of dynamic slots from LFU thrashing
+    uint32_t        lfu_half_life           = 128u;  // Decaying-LFU half-life for GlobalExpertSlotPool
+};
+
+// ============================================================================
+// Stage B W1: Unified Cross-Layer GlobalExpertSlotPool + LBA-Sorted Slot Binding
+//
+// Attribution / Credit:
+//   Technique originated by Christopher Owen (`spark-ds41f`
+//   `expert_slots/cache.py`, Apache-2.0): `GlobalExpertSlotPool`,
+//   `allocate_dynamic_slots_lba()`, and `lru_window_frac = 0.5`.
+//
+// Invariants:
+//   - Unified pool of `total_slots` physical slots (up to 15,360 = 40 x 384)
+//     shared dynamically across all 40 MoE layers!
+//   - Every layer maintains `layer_resident_count[L] >= min_layer_guarantee`
+//     (default 192 -> M <= 32 always fits single-pass!) while hot/high-entropy
+//     layers dynamically expand all the way to 384/384 (100%)!
+//   - `allocate_dynamic_slots_lba()` sorts missed expert IDs by ascending disk
+//     LBA (`disk_slot_of[L][eid]`) and chosen victim slots by ascending physical
+//     `global_slot_id` before pairing -> coalesced NVMe reads + DRAM locality!
+//   - `lru_window_frac = 0.5` protects the most recently used 50% of dynamic
+//     slots from decayed-LFU thrashing while remaining 100% deterministic &
+//     bit-identical across both TP=2 ranks (`BINV=1`).
+// ============================================================================
+
+struct GlobalPendingAdmission {
+    uint16_t expert_id    = 0u;
+    uint16_t disk_slot    = 0u;           // LBA order key in DS41EXPB
+    int16_t  victim_layer = -1;           // -1 if filling an empty slot
+    int32_t  victim_eid   = -1;           // -1 if filling an empty slot
+    int32_t  global_slot  = kNotResident; // Bound physical global slot ID
+};
+
+struct GlobalLayerReservation {
+    uint32_t                            layer                 = 0u;
+    uint64_t                            generation            = 0ULL;
+    bool                                active                = false;
+    bool                                needs_scratch_subpass = false;
+    std::vector<uint16_t>               hot_eids;
+    std::vector<int32_t>                hot_global_slots;
+    std::vector<uint16_t>               cold_eids;   // Sorted ascending by disk LBA!
+    std::vector<GlobalPendingAdmission> admissions;  // Paired ascending LBA <-> ascending global_slot!
+};
+
+struct GlobalEvictedLoanSlot {
+    int16_t  owner_layer = -1;
+    int32_t  expert_id   = -1;
+    int32_t  global_slot = kNotResident;
+};
+
+struct GlobalExpertSlotPoolConfig {
+    uint32_t       total_slots         = 11855u; // Stage B-2 Hybrid default (77.2%)
+    uint32_t       min_layer_guarantee = kDefaultMinLayerFloor; // 192 (32 x top-6)
+    uint32_t       static_pinned_per_layer = 0u; // Default 0 (all-dynamic)
+    double         lru_window_frac     = 0.5;    // Protect MRU 50% of dynamic slots
+    uint32_t       lfu_half_life       = 128u;   // Supported: 32 or 128 (pure integer Q24.8!)
+    EvictionPolicy policy              = EvictionPolicy::DecayingLfu;
+    uint32_t       lfu_admit_score     = Tp2LayerDirectory::kLfuScoreUnit;
+};
+
+class GlobalExpertSlotPool {
+public:
+    static constexpr uint32_t kMaxGlobalSlots   = kNumLayers * kNumExperts; // 15,360
+    static constexpr uint32_t kLfuScoreUnit     = Tp2LayerDirectory::kLfuScoreUnit; // 256
+    static constexpr uint32_t kLfuMaxScore      = Tp2LayerDirectory::kLfuMaxScore;
+
+    GlobalExpertSlotPool() = default;
+
+    bool init(
+        const GlobalExpertSlotPoolConfig& cfg,
+        const LayerOrderTable* preload_order = nullptr,
+        const std::array<uint32_t, kNumLayers>* initial_layer_caps = nullptr
+    ) {
+        if (cfg.total_slots == 0u || cfg.total_slots > kMaxGlobalSlots) return false;
+        if (cfg.min_layer_guarantee == 0u || cfg.min_layer_guarantee > kNumExperts) return false;
+        if (cfg.static_pinned_per_layer > cfg.min_layer_guarantee) return false;
+        if (cfg.total_slots < kNumLayers * cfg.min_layer_guarantee) return false;
+        if (cfg.lru_window_frac < 0.0 || cfg.lru_window_frac > 1.0) return false;
+
+        LayerOrderTable order = preload_order ? *preload_order : make_identity_order();
+        if (!validate_order_table(order)) return false;
+
+        std::array<uint32_t, kNumLayers> init_caps{};
+        if (initial_layer_caps) {
+            uint64_t sum = 0ULL;
+            for (uint32_t l = 0u; l < kNumLayers; ++l) {
+                if ((*initial_layer_caps)[l] < cfg.min_layer_guarantee ||
+                    (*initial_layer_caps)[l] > kNumExperts) {
+                    return false;
+                }
+                init_caps[l] = (*initial_layer_caps)[l];
+                sum += init_caps[l];
+            }
+            if (sum != cfg.total_slots) return false;
+        } else {
+            const auto weights = ds41::tp2_budget::default_1214_entropy_weights();
+            if (!ds41::tp2_budget::compute_nonuniform_layer_caps(
+                    cfg.total_slots, weights, init_caps, cfg.min_layer_guarantee)) {
+                return false;
+            }
+        }
+
+        cfg_              = cfg;
+        base_total_slots_ = cfg.total_slots;
+        loaned_slots_     = 0u;
+        tick_             = 0ULL;
+        step_count_       = 0ULL;
+        generation_       = 0ULL;
+        has_pending_      = false;
+
+        // Quantize lru_window_frac to exact deterministic rational ppm [0..1,000,000].
+        lru_window_ppm_ = static_cast<uint32_t>(cfg.lru_window_frac * 1000000.0 + 0.5);
+        if (lru_window_ppm_ > 1000000u) lru_window_ppm_ = 1000000u;
+
+        // Exact integer Q10 decay matching hl=128 ((1002/1024)^32 = 0.4994) or hl=32 ((939/1024)^8 = 0.4999).
+        if (cfg.lfu_half_life <= 48u) {
+            decay_interval_ = 4u;
+            decay_num_      = 939u;
+        } else {
+            decay_interval_ = 4u;
+            decay_num_      = 1002u;
+        }
+
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            slot_of_[l].fill(kNotResident);
+            layer_resident_count_[l] = 0u;
+            for (uint32_t s = 0u; s < kNumExperts; ++s) {
+                const uint16_t eid = order[l][s];
+                disk_slot_of_[l][eid] = static_cast<uint16_t>(s);
+            }
+        }
+
+        slots_.assign(base_total_slots_, SlotMeta{});
+        uint32_t cursor = 0u;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            const uint32_t cap = init_caps[l];
+            for (uint32_t s = 0u; s < cap; ++s) {
+                const uint16_t eid = order[l][s];
+                const uint32_t gs  = cursor++;
+                SlotMeta& m        = slots_[gs];
+                m.owner_layer      = static_cast<int16_t>(l);
+                m.owner_eid        = eid;
+                m.last_used        = ++tick_;
+                m.lfu_score        = (cfg.policy == EvictionPolicy::DecayingLfu)
+                                         ? (kLfuScoreUnit + (cap - s))
+                                         : kLfuScoreUnit;
+                m.pinned           = (s < cfg.static_pinned_per_layer) ? 1u : 0u;
+                m.loaned           = 0u;
+                slot_of_[l][eid]   = static_cast<int32_t>(gs);
+                ++layer_resident_count_[l];
+            }
+        }
+
+        initialized_ = true;
+        return verify_invariants();
+    }
+
+    bool init_from_expb(const GlobalExpertSlotPoolConfig& cfg, const Ds41ExpbIndex& expb_idx) {
+        LayerOrderTable order{};
+        if (!extract_layer_order_from_expb(expb_idx, order)) return false;
+        return init(cfg, &order, nullptr);
+    }
+
+    bool     is_initialized() const noexcept { return initialized_; }
+    uint32_t base_total_slots() const noexcept { return base_total_slots_; }
+    uint32_t loaned_slots() const noexcept { return loaned_slots_; }
+    uint32_t total_slots() const noexcept { return base_total_slots_ + loaned_slots_; }
+    uint32_t min_layer_guarantee() const noexcept { return cfg_.min_layer_guarantee; }
+    double   lru_window_frac() const noexcept { return cfg_.lru_window_frac; }
+    uint32_t layer_resident_count(uint32_t l) const noexcept {
+        return (l < kNumLayers) ? layer_resident_count_[l] : 0u;
+    }
+    int32_t  global_slot_of(uint32_t l, uint16_t eid) const noexcept {
+        return (l < kNumLayers && eid < kNumExperts) ? slot_of_[l][eid] : kNotResident;
+    }
+    bool     is_resident(uint32_t l, uint16_t eid) const noexcept {
+        return global_slot_of(l, eid) != kNotResident;
+    }
+    uint16_t disk_slot_of(uint32_t l, uint16_t eid) const noexcept {
+        return (l < kNumLayers && eid < kNumExperts) ? disk_slot_of_[l][eid] : kInvalidExpert;
+    }
+    uint64_t step_count() const noexcept { return step_count_; }
+    uint64_t tick() const noexcept { return tick_; }
+    bool     has_pending() const noexcept { return has_pending_; }
+
+    // Physical sub-slab mapping for Mode B / IORING_REGISTER_BUFFERS (< 1 GiB per slab):
+    static constexpr uint32_t global_slot_sub_slab(uint32_t global_slot) noexcept {
+        return global_slot / kSlabSplitSlots;
+    }
+    static constexpr uint64_t global_slot_offset_in_slab(
+        uint32_t global_slot, uint64_t slot_bytes = kExpertSlotBytes
+    ) noexcept {
+        return static_cast<uint64_t>(global_slot % kSlabSplitSlots) * slot_bytes;
+    }
+
+    // Const prefill classification (NEVER mutates ticks, LFU scores, or residency!).
+    void classify_bitmap_const(
+        uint32_t layer,
+        const uint64_t bm[kBitmapWords],
+        std::vector<uint16_t>& out_hot,
+        std::vector<int32_t>& out_hot_slots,
+        std::vector<uint16_t>& out_cold
+    ) const {
+        out_hot.clear();
+        out_hot_slots.clear();
+        out_cold.clear();
+        if (!initialized_ || layer >= kNumLayers) return;
+        for (uint32_t w = 0u; w < kBitmapWords; ++w) {
+            uint64_t v = bm[w];
+            while (v != 0ULL) {
+                const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(v));
+                const uint16_t e = static_cast<uint16_t>((w << 6u) | b);
+                const int32_t sl = slot_of_[layer][e];
+                if (sl != kNotResident) {
+                    out_hot.push_back(e);
+                    out_hot_slots.push_back(sl);
+                } else {
+                    out_cold.push_back(e);
+                }
+                v &= (v - 1ULL);
+            }
+        }
+    }
+
+    // LBA-sorted dynamic slot allocation (`allocate_dynamic_slots_lba`):
+    //   1. Sorts missed expert IDs by ascending disk LBA (`disk_slot_of_[layer][eid]`).
+    //   2. Selects `k = cold_eids.size()` free or evictable global slots while strictly
+    //      honoring `min_layer_guarantee` across all 40 layers AND protecting the MRU
+    //      `lru_window_frac` (default 0.5) of dynamic slots from decayed-LFU thrashing!
+    //   3. Sorts the chosen target physical slot IDs by ascending `global_slot_id`
+    //      and binds `sorted_misses[i] <-> sorted_slots[i]`!
+    bool allocate_dynamic_slots_lba(
+        uint32_t layer,
+        const uint64_t active_bm[kBitmapWords],
+        GlobalLayerReservation& res,
+        bool admit_cold = true
+    ) {
+        res = GlobalLayerReservation{};
+        res.layer = layer;
+        if (!initialized_ || has_pending_ || layer >= kNumLayers) return false;
+
+        classify_bitmap_const(layer, active_bm, res.hot_eids, res.hot_global_slots, res.cold_eids);
+        const uint32_t total_unique = static_cast<uint32_t>(res.hot_eids.size() + res.cold_eids.size());
+        if (total_unique > kNumExperts) {
+            res.needs_scratch_subpass = true;
+            return false;
+        }
+
+        // 1. Sort missed expert IDs by ascending NVMe disk LBA (`disk_slot_of_[layer][eid]`).
+        std::sort(res.cold_eids.begin(), res.cold_eids.end(), [&](uint16_t a, uint16_t b) noexcept {
+            const uint16_t la = disk_slot_of_[layer][a];
+            const uint16_t lb = disk_slot_of_[layer][b];
+            if (la != lb) return la < lb;
+            return a < b;
+        });
+
+        const size_t k_need = res.cold_eids.size();
+        res.admissions.reserve(k_need);
+
+        if (!admit_cold || k_need == 0u) {
+            for (uint16_t ce : res.cold_eids) {
+                res.admissions.push_back({ce, disk_slot_of_[layer][ce], -1, -1, kNotResident});
+            }
+            res.generation = ++generation_;
+            res.active     = true;
+            has_pending_   = true;
+            return true;
+        }
+
+        const uint32_t S = total_slots();
+        std::vector<uint8_t> protected_slot(S, 0u);
+        for (int32_t hs : res.hot_global_slots) {
+            if (hs >= 0 && static_cast<uint32_t>(hs) < S) {
+                protected_slot[static_cast<uint32_t>(hs)] = 1u;
+            }
+        }
+
+        // 2. Collect free slots first (base slots before loan slots).
+        std::vector<uint32_t> chosen_slots;
+        chosen_slots.reserve(k_need);
+        for (uint32_t s = 0u; s < S && chosen_slots.size() < k_need; ++s) {
+            if (slots_[s].owner_layer < 0 && !slots_[s].pinned) {
+                chosen_slots.push_back(s);
+            }
+        }
+
+        // 3. If more slots are needed, pick victims from dynamic slots respecting:
+        //    (a) !pinned && !protected_slot[s]
+        //    (b) cross-layer min_layer_guarantee: a layer L2 != layer can only donate down
+        //        to `min_layer_guarantee` (layer itself can always self-evict!).
+        //    (c) `lru_window_frac = 0.5`: protect MRU 50% of dynamic slots from LFU thrashing!
+        if (chosen_slots.size() < k_need) {
+            const size_t rem_need = k_need - chosen_slots.size();
+
+            struct Cand {
+                uint32_t slot;
+                uint64_t last_used;
+                uint32_t lfu_score;
+                int16_t  owner_layer;
+                uint16_t owner_eid;
+            };
+            std::vector<Cand> cands;
+            cands.reserve(S);
+            for (uint32_t s = 0u; s < S; ++s) {
+                const SlotMeta& m = slots_[s];
+                if (m.owner_layer < 0 || m.pinned || protected_slot[s]) continue;
+                const uint32_t ol = static_cast<uint32_t>(m.owner_layer);
+                if (ol != layer && layer_resident_count_[ol] <= cfg_.min_layer_guarantee) {
+                    continue;
+                }
+                cands.push_back(Cand{s, m.last_used, m.lfu_score, m.owner_layer, m.owner_eid});
+            }
+
+            // Compute exact deterministic recency cutoff for the protected MRU window!
+            // Sort candidates by last_used ASC (oldest first); the oldest `(1 - lru_window_frac)`
+            // fraction forms the unprotected eviction pool, and the newest `lru_window_frac`
+            // fraction is protected unless the unprotected pool cannot satisfy `rem_need`.
+            const size_t n_cands = cands.size();
+            const size_t protected_mru = static_cast<size_t>(
+                (static_cast<uint64_t>(n_cands) * static_cast<uint64_t>(lru_window_ppm_)) / 1000000ULL);
+            const size_t unprotected_cnt = (n_cands > protected_mru) ? (n_cands - protected_mru) : 0u;
+
+            auto cmp_oldest = [](const Cand& a, const Cand& b) noexcept {
+                if (a.last_used != b.last_used) return a.last_used < b.last_used;
+                if (a.owner_layer != b.owner_layer) return a.owner_layer < b.owner_layer;
+                if (a.owner_eid != b.owner_eid) return a.owner_eid < b.owner_eid;
+                return a.slot < b.slot;
+            };
+
+            auto cmp_victim = [&](const Cand& a, const Cand& b) noexcept {
+                if (cfg_.policy == EvictionPolicy::DecayingLfu && a.lfu_score != b.lfu_score) {
+                    return a.lfu_score < b.lfu_score;
+                }
+                if (a.last_used != b.last_used) return a.last_used < b.last_used;
+                if (a.owner_layer != b.owner_layer) return a.owner_layer < b.owner_layer;
+                if (a.owner_eid != b.owner_eid) return a.owner_eid < b.owner_eid;
+                return a.slot < b.slot;
+            };
+
+            if (unprotected_cnt > 0u && unprotected_cnt < n_cands) {
+                std::nth_element(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(unprotected_cnt),
+                                 cands.end(), cmp_oldest);
+                std::sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(unprotected_cnt), cmp_victim);
+                std::sort(cands.begin() + static_cast<ptrdiff_t>(unprotected_cnt), cands.end(), cmp_oldest);
+            } else {
+                std::sort(cands.begin(), cands.end(), cmp_victim);
+            }
+
+            std::array<uint32_t, kNumLayers> pending_layer_counts = layer_resident_count_;
+            for (size_t i = 0u; i < n_cands && chosen_slots.size() < k_need; ++i) {
+                const uint32_t ol = static_cast<uint32_t>(cands[i].owner_layer);
+                if (ol != layer && pending_layer_counts[ol] <= cfg_.min_layer_guarantee) {
+                    continue;
+                }
+                chosen_slots.push_back(cands[i].slot);
+                if (ol != layer) {
+                    --pending_layer_counts[ol];
+                }
+            }
+            (void)rem_need;
+        }
+
+        // 4. Sort chosen target physical slots by ascending `global_slot_id` (ascending DRAM addr!)
+        //    and pair `cold_eids[i]` (ascending disk LBA) <-> `chosen_slots[i]` (ascending addr)!
+        std::sort(chosen_slots.begin(), chosen_slots.end());
+
+        for (size_t i = 0u; i < k_need; ++i) {
+            const uint16_t ce = res.cold_eids[i];
+            const uint16_t ds = disk_slot_of_[layer][ce];
+            if (i < chosen_slots.size()) {
+                const uint32_t gs = chosen_slots[i];
+                const SlotMeta& m = slots_[gs];
+                res.admissions.push_back(GlobalPendingAdmission{
+                    ce,
+                    ds,
+                    m.owner_layer,
+                    (m.owner_eid != kInvalidExpert) ? static_cast<int32_t>(m.owner_eid) : -1,
+                    static_cast<int32_t>(gs)
+                });
+            } else {
+                res.admissions.push_back(GlobalPendingAdmission{ce, ds, -1, -1, kNotResident});
+            }
+        }
+
+        res.generation = ++generation_;
+        res.active     = true;
+        has_pending_   = true;
+        return true;
+    }
+
+    bool allocate_dynamic_slots_lba_batch(
+        uint32_t layer,
+        const uint16_t* eids,
+        size_t count,
+        GlobalLayerReservation& res,
+        bool admit_cold = true
+    ) {
+        uint64_t bm[kBitmapWords]{};
+        if (eids) {
+            for (size_t i = 0u; i < count; ++i) {
+                const uint16_t e = eids[i];
+                if (e < kNumExperts) bm[e >> 6u] |= (1ULL << (e & 63u));
+            }
+        }
+        return allocate_dynamic_slots_lba(layer, bm, res, admit_cold);
+    }
+
+    bool commit_reservation(GlobalLayerReservation& res) noexcept {
+        if (!initialized_ || !has_pending_ || !res.active || res.generation != generation_ ||
+            res.layer >= kNumLayers) {
+            return false;
+        }
+
+        ++step_count_;
+        const uint32_t S = total_slots();
+        if (cfg_.policy == EvictionPolicy::DecayingLfu && (step_count_ % decay_interval_) == 0ULL) {
+            for (uint32_t s = 0u; s < S; ++s) {
+                if (slots_[s].owner_layer >= 0 && !slots_[s].pinned) {
+                    slots_[s].lfu_score = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(slots_[s].lfu_score) * decay_num_) >> 10u);
+                }
+            }
+        }
+
+        // Reinforce hot experts in ascending expert-ID order
+        for (size_t i = 0u; i < res.hot_eids.size(); ++i) {
+            const uint16_t e = res.hot_eids[i];
+            const int32_t gs = slot_of_[res.layer][e];
+            if (gs >= 0 && static_cast<uint32_t>(gs) < S) {
+                SlotMeta& m = slots_[static_cast<uint32_t>(gs)];
+                m.last_used = ++tick_;
+                if (!m.pinned) {
+                    m.lfu_score = (m.lfu_score <= kLfuMaxScore - kLfuScoreUnit)
+                                      ? (m.lfu_score + kLfuScoreUnit)
+                                      : kLfuMaxScore;
+                }
+            }
+        }
+
+        // Evict victims & admit cold experts in LBA-sorted order
+        for (const auto& adm : res.admissions) {
+            if (adm.global_slot == kNotResident) continue;
+            const uint32_t gs = static_cast<uint32_t>(adm.global_slot);
+            if (gs >= S) continue;
+            SlotMeta& m = slots_[gs];
+            if (m.owner_layer >= 0 && m.owner_eid != kInvalidExpert) {
+                const uint32_t ol = static_cast<uint32_t>(m.owner_layer);
+                if (ol < kNumLayers && slot_of_[ol][m.owner_eid] == adm.global_slot) {
+                    slot_of_[ol][m.owner_eid] = kNotResident;
+                    if (layer_resident_count_[ol] > 0u) --layer_resident_count_[ol];
+                }
+            }
+            m.owner_layer = static_cast<int16_t>(res.layer);
+            m.owner_eid   = adm.expert_id;
+            m.last_used   = ++tick_;
+            m.lfu_score   = cfg_.lfu_admit_score;
+            slot_of_[res.layer][adm.expert_id] = adm.global_slot;
+            ++layer_resident_count_[res.layer];
+        }
+
+        res.active   = false;
+        has_pending_ = false;
+        return true;
+    }
+
+    void abort_reservation(GlobalLayerReservation& res) noexcept {
+        if (has_pending_ && res.active && res.generation == generation_) {
+            res.active   = false;
+            has_pending_ = false;
+        }
+    }
+
+    void abort_reservation_invalidate_victims(GlobalLayerReservation& res) noexcept {
+        if (!has_pending_ || !res.active || res.generation != generation_) return;
+        const uint32_t S = total_slots();
+        for (const auto& adm : res.admissions) {
+            if (adm.global_slot == kNotResident) continue;
+            const uint32_t gs = static_cast<uint32_t>(adm.global_slot);
+            if (gs >= S) continue;
+            SlotMeta& m = slots_[gs];
+            if (m.owner_layer >= 0 && m.owner_eid != kInvalidExpert) {
+                const uint32_t ol = static_cast<uint32_t>(m.owner_layer);
+                if (ol < kNumLayers && slot_of_[ol][m.owner_eid] == adm.global_slot) {
+                    slot_of_[ol][m.owner_eid] = kNotResident;
+                    if (layer_resident_count_[ol] > 0u) --layer_resident_count_[ol];
+                }
+                m.owner_layer = -1;
+                m.owner_eid   = kInvalidExpert;
+                m.last_used   = 0ULL;
+                m.lfu_score   = 0u;
+            }
+        }
+        res.active   = false;
+        has_pending_ = false;
+    }
+
+    // Elastic KV Loan expand / reclaim on the unified global pool.
+    bool expand_global_loan(uint32_t add_slots) {
+        if (!initialized_ || has_pending_ || add_slots == 0u) return false;
+        if (total_slots() + add_slots > kMaxGlobalSlots) return false;
+        const uint32_t old_total = total_slots();
+        slots_.resize(old_total + add_slots);
+        for (uint32_t s = old_total; s < old_total + add_slots; ++s) {
+            slots_[s]        = SlotMeta{};
+            slots_[s].loaned = 1u;
+        }
+        loaned_slots_ += add_slots;
+        return true;
+    }
+
+    bool reclaim_global_loan(uint32_t reclaim_slots, std::vector<GlobalEvictedLoanSlot>& out_evicted) {
+        out_evicted.clear();
+        if (!initialized_ || has_pending_ || reclaim_slots > loaned_slots_) return false;
+        const uint32_t old_total = total_slots();
+        const uint32_t new_total = old_total - reclaim_slots;
+        for (uint32_t s = old_total; s > new_total; --s) {
+            const uint32_t gs = s - 1u;
+            SlotMeta& m       = slots_[gs];
+            GlobalEvictedLoanSlot ev{};
+            ev.global_slot = static_cast<int32_t>(gs);
+            if (m.owner_layer >= 0 && m.owner_eid != kInvalidExpert) {
+                const uint32_t ol = static_cast<uint32_t>(m.owner_layer);
+                ev.owner_layer    = m.owner_layer;
+                ev.expert_id      = static_cast<int32_t>(m.owner_eid);
+                if (ol < kNumLayers && slot_of_[ol][m.owner_eid] == static_cast<int32_t>(gs)) {
+                    slot_of_[ol][m.owner_eid] = kNotResident;
+                    if (layer_resident_count_[ol] > 0u) --layer_resident_count_[ol];
+                }
+            }
+            out_evicted.push_back(ev);
+        }
+        slots_.resize(new_total);
+        loaned_slots_ -= reclaim_slots;
+        return true;
+    }
+
+    uint64_t state_digest_u64() const noexcept {
+        uint64_t h = detail::kFnvOffset;
+        h = detail::fnv_mix_u64(h, 0x314C504732505444ULL); // "DTP2GPL1"
+        h = detail::fnv_mix_u32(h, base_total_slots_);
+        h = detail::fnv_mix_u32(h, loaned_slots_);
+        h = detail::fnv_mix_u32(h, cfg_.min_layer_guarantee);
+        h = detail::fnv_mix_u32(h, lru_window_ppm_);
+        h = detail::fnv_mix_u64(h, tick_);
+        h = detail::fnv_mix_u64(h, step_count_);
+        for (uint32_t s = 0u; s < slots_.size(); ++s) {
+            h = detail::fnv_mix_u16(h, static_cast<uint16_t>(slots_[s].owner_layer));
+            h = detail::fnv_mix_u16(h, slots_[s].owner_eid);
+            h = detail::fnv_mix_u64(h, slots_[s].last_used);
+            h = detail::fnv_mix_u32(h, slots_[s].lfu_score);
+        }
+        return h;
+    }
+
+    bool verify_invariants() const noexcept {
+        const uint32_t S = total_slots();
+        if (slots_.size() != S || S > kMaxGlobalSlots) return false;
+        std::array<uint32_t, kNumLayers> counted{};
+        uint32_t slot_occ = 0u;
+        for (uint32_t s = 0u; s < S; ++s) {
+            const SlotMeta& m = slots_[s];
+            if (m.owner_layer < 0) {
+                if (m.owner_eid != kInvalidExpert) return false;
+                continue;
+            }
+            const uint32_t ol = static_cast<uint32_t>(m.owner_layer);
+            if (ol >= kNumLayers || m.owner_eid >= kNumExperts) return false;
+            if (slot_of_[ol][m.owner_eid] != static_cast<int32_t>(s)) return false;
+            ++counted[ol];
+            ++slot_occ;
+        }
+        uint32_t map_occ = 0u;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            if (counted[l] != layer_resident_count_[l]) return false;
+            for (uint32_t e = 0u; e < kNumExperts; ++e) {
+                const int32_t gs = slot_of_[l][e];
+                if (gs == kNotResident) continue;
+                if (gs < 0 || static_cast<uint32_t>(gs) >= S) return false;
+                if (slots_[static_cast<uint32_t>(gs)].owner_layer != static_cast<int16_t>(l) ||
+                    slots_[static_cast<uint32_t>(gs)].owner_eid != static_cast<uint16_t>(e)) {
+                    return false;
+                }
+                ++map_occ;
+            }
+        }
+        return slot_occ == map_occ;
+    }
+
+private:
+    struct SlotMeta {
+        int16_t  owner_layer = -1;
+        uint16_t owner_eid   = kInvalidExpert;
+        uint64_t last_used   = 0ULL;
+        uint32_t lfu_score   = 0u;
+        uint8_t  pinned      = 0u;
+        uint8_t  loaned      = 0u;
+    };
+
+    bool                       initialized_      = false;
+    GlobalExpertSlotPoolConfig cfg_{};
+    uint32_t                   base_total_slots_ = 0u;
+    uint32_t                   loaned_slots_     = 0u;
+    uint32_t                   lru_window_ppm_   = 500000u;
+    uint32_t                   decay_interval_   = 4u;
+    uint32_t                   decay_num_        = 1002u;
+    uint64_t                   tick_             = 0ULL;
+    uint64_t                   step_count_       = 0ULL;
+    uint64_t                   generation_       = 0ULL;
+    bool                       has_pending_      = false;
+
+    std::vector<SlotMeta>                                     slots_;
+    std::array<std::array<int32_t,  kNumExperts>, kNumLayers> slot_of_{};
+    std::array<std::array<uint16_t, kNumExperts>, kNumLayers> disk_slot_of_{};
+    std::array<uint32_t, kNumLayers>                          layer_resident_count_{};
 };
 
 // Atomic single-base-pointer + physical-slot-ID table shared with GPU kernels.
@@ -1223,6 +1841,24 @@ public:
         }
         startup_digest_ = compute_residency_agreement_digest(agreement_);
         preload_order_  = order;
+        has_global_pool_ = false;
+        if (cfg.use_global_slot_pool) {
+            GlobalExpertSlotPoolConfig gcfg{};
+            uint32_t sum_caps = 0u;
+            for (uint32_t l = 0u; l < kNumLayers; ++l) sum_caps += base_caps_[l];
+            gcfg.total_slots             = (cfg.global_total_slots > 0u) ? cfg.global_total_slots : sum_caps;
+            gcfg.min_layer_guarantee     = std::min<uint32_t>(cfg.min_layer_floor, min_base_cap_);
+            gcfg.static_pinned_per_layer = min_pin_;
+            gcfg.lru_window_frac         = cfg.lru_window_frac;
+            gcfg.lfu_half_life           = cfg.lfu_half_life;
+            gcfg.policy                  = cfg.policy;
+            gcfg.lfu_admit_score         = cfg.lfu_admit_score;
+            const bool use_caps = (gcfg.total_slots == sum_caps);
+            if (!global_pool_.init(gcfg, &order, use_caps ? &base_caps_ : nullptr)) {
+                return false;
+            }
+            has_global_pool_ = true;
+        }
         initialized_    = true;
         return true;
     }
@@ -1502,11 +2138,28 @@ public:
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             if (!layers_[l].verify_invariants()) return false;
         }
+        if (has_global_pool_ && !global_pool_.verify_invariants()) return false;
         return true;
+    }
+
+    // Stage B W1 optional GlobalExpertSlotPool accessors (zero impact when inactive).
+    bool has_global_pool() const noexcept { return has_global_pool_; }
+    const GlobalExpertSlotPool& global_pool() const noexcept { return global_pool_; }
+    GlobalExpertSlotPool&       global_pool_mut() noexcept { return global_pool_; }
+
+    bool allocate_dynamic_slots_lba(
+        uint32_t layer,
+        const uint64_t active_bm[kBitmapWords],
+        GlobalLayerReservation& res,
+        bool admit_cold = true
+    ) {
+        if (!initialized_ || !has_global_pool_) return false;
+        return global_pool_.allocate_dynamic_slots_lba(layer, active_bm, res, admit_cold);
     }
 
 private:
     bool                                        initialized_    = false;
+    bool                                        has_global_pool_ = false;
     Tp2ExpertCacheConfig                        cfg_{};
     std::array<uint32_t, kNumLayers>            base_caps_{};
     std::array<uint32_t, kNumLayers>            layer_pins_{};
@@ -1518,6 +2171,7 @@ private:
     uint64_t                                    startup_digest_ = 0ULL;
     LayerOrderTable                             preload_order_{};
     std::array<Tp2LayerDirectory, kNumLayers>   layers_{};
+    GlobalExpertSlotPool                        global_pool_{};
 };
 
 } // namespace ds41::tp2
