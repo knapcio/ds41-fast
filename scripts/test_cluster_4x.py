@@ -729,11 +729,14 @@ class LauncherTests(unittest.TestCase):
         doc = (HERE.parent / "docs" / "vision.md").read_text(encoding="utf-8")
         lines = [line for line in doc.splitlines() if line.startswith("DS41_ENV")]
         self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)", "DS41_ENV=(DS41_VISION_DP=1)",
-                                 "DS41_ENV=(DS41_VISION_VIT_MMA=1)"])
+                                 "DS41_ENV=(DS41_VISION_VIT_MMA=1)",
+                                 "DS41_ENV=(DS41_VISION_ASYNC=1)"])
         self.assertEqual(self.invoke(config=lines[0] + "\n").count("DS41_VISION_TP=1 "), 4)
         self.assertNotIn("DS41_VISION_TP=", self.invoke())
         for script, ranks in ((START, 4), (START3, 3)):
-            for line, name in ((lines[1], "DS41_VISION_DP"), (lines[2], "DS41_VISION_VIT_MMA")):
+            for line, name in ((lines[1], "DS41_VISION_DP"),
+                               (lines[2], "DS41_VISION_VIT_MMA"),
+                               (lines[3], "DS41_VISION_ASYNC")):
                 out = self.invoke(script=script, config=line + "\n")
                 self.assertEqual(out.count(f"{name}=1 "), ranks)
                 self.assertEqual(out.count(" --vision "), ranks)

@@ -391,7 +391,9 @@ void flash_attn_noncausal_d64_kernel(
     const __nv_bfloat16* __restrict__ k_h, // [16, L, 64]
     const __nv_bfloat16* __restrict__ v_h, // [16, L, 64]
     __nv_bfloat16* __restrict__ out,       // [L, 1024]
-    uint32_t L
+    uint32_t L,
+    uint32_t q_begin,                      // query rows [q_begin, q_end); keys and values are always all L rows
+    uint32_t q_end
 ) {
     constexpr uint32_t NH = VisionConfig1214::kNumHeads; // 16
     constexpr uint32_t HD = VisionConfig1214::kHeadDim;  // 64
@@ -401,14 +403,14 @@ void flash_attn_noncausal_d64_kernel(
     const uint32_t head = blockIdx.y;
     const uint32_t warp = threadIdx.x >> 5u; // 0..3
     const uint32_t lane = threadIdx.x & 31u; // 0..31
-    const uint32_t qi   = blockIdx.x * 4u + warp;
+    const uint32_t qi   = q_begin + blockIdx.x * 4u + warp;
 
     const __nv_bfloat16* q_head = q_h + size_t(head) * L * HD;
     const __nv_bfloat16* k_head = k_h + size_t(head) * L * HD;
     const __nv_bfloat16* v_head = v_h + size_t(head) * L * HD;
 
     float q0 = 0.0f, q1 = 0.0f;
-    if (qi < L) {
+    if (qi < q_end) {
         q0 = __bfloat162float(q_head[size_t(qi) * HD + lane]);
         q1 = __bfloat162float(q_head[size_t(qi) * HD + lane + 32u]);
     }
@@ -431,7 +433,7 @@ void flash_attn_noncausal_d64_kernel(
         }
         __syncthreads();
 
-        if (qi < L) {
+        if (qi < q_end) {
             for (uint32_t j = 0u; j < tile_n; ++j) {
                 const float k0 = __bfloat162float(sm_k[j][lane]);
                 const float k1 = __bfloat162float(sm_k[j][lane + 32u]);
@@ -450,7 +452,7 @@ void flash_attn_noncausal_d64_kernel(
         __syncthreads();
     }
 
-    if (qi < L && l_i > 0.0f) {
+    if (qi < q_end && l_i > 0.0f) {
         const float inv_l = 1.0f / l_i;
         __nv_bfloat16* dst = out + size_t(qi) * (NH * HD) + size_t(head) * HD;
         dst[lane]       = __float2bfloat16_rn(o0 * inv_l);
@@ -1144,11 +1146,12 @@ void launch_qkv_bias_split_rope_parts_sharded(
 
 void launch_flash_attn_noncausal_d64(
     const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
-    __nv_bfloat16* out_row_major, uint32_t L, cudaStream_t stream
+    __nv_bfloat16* out_row_major, uint32_t L, uint32_t q_begin, uint32_t q_end, cudaStream_t stream
 ) {
-    if (L == 0u) return;
-    dim3 grd((L + 3u) / 4u, VisionConfig1214::kNumHeads);
-    flash_attn_noncausal_d64_kernel<<<grd, 128, 0, stream>>>(q_h, k_h, v_h, out_row_major, L);
+    q_end = std::min(q_end, L);
+    if (q_begin >= q_end) return;
+    dim3 grd((q_end - q_begin + 3u) / 4u, VisionConfig1214::kNumHeads);
+    flash_attn_noncausal_d64_kernel<<<grd, 128, 0, stream>>>(q_h, k_h, v_h, out_row_major, L, q_begin, q_end);
 }
 
 void launch_flash_attn_noncausal_d64_sharded(
@@ -1224,6 +1227,7 @@ struct VisionEncoder1214::Impl {
     size_t ws_cap         = 0u;
     float* d_patch_stage  = nullptr;
     size_t patch_cap      = 0u;
+    ds41::vision_job::Cursor units{}; // DS41_VISION_ASYNC: the paused encode that owns the two buffers above
 
     ~Impl() {
         if (d_patch_stage) cudaFree(d_patch_stage);
@@ -1231,6 +1235,46 @@ struct VisionEncoder1214::Impl {
         if (cublas && cublas_api.destroy) cublas_api.destroy(cublas);
     }
 };
+
+namespace {
+
+constexpr const char* kUnitsOpen = "a sliced vision job is paused in the encoder workspace";
+
+// The buffers of one image in the workspace, in the order and with the sizes of workspace_bytes().
+struct EncodeBufs {
+    __nv_bfloat16 *x_buf, *h_buf, *big_buf;
+    __nv_bfloat16 *q_h, *k_h, *v_h;            // these four groups share one region: only one is live at a time
+    __nv_bfloat16 *swiglu_buf;
+    __nv_bfloat16 *align1_buf, *aligner_tmp;   // side by side
+    float *cos_tbl, *sin_tbl;
+
+    EncodeBufs(void* d_ws, VisionGrid1214 grid) {
+        using C = VisionConfig1214;
+        const size_t L = grid.num_patches(), N = grid.num_aligner_tokens();
+        const size_t x_bytes    = a256(L * C::kHidden * 2u);
+        const size_t h_bytes    = a256(std::max<size_t>(L * C::kHidden, L * C::kPatchDim) * 2u);
+        const size_t big_elems  = std::max<size_t>({L * (2u * C::kMlpInter), L * (3u * C::kHidden), N * C::kAlignerInDim});
+        const size_t big_bytes  = a256(big_elems * 2u);
+        const size_t qkv_one    = a256(L * C::kHidden * 2u);
+        const size_t align_slot = a256(N * C::kTextHidden * 2u);
+        const size_t aux_bytes  = a256(std::max<size_t>({3u * qkv_one, L * C::kMlpInter * 2u, N * C::kTextHidden * 2u * 2u}));
+        const size_t rope_bytes = a256(L * C::kRopeDim * sizeof(float));
+        auto* base = static_cast<uint8_t*>(d_ws);
+        const auto bf16 = [](uint8_t* p) { return reinterpret_cast<__nv_bfloat16*>(p); };
+        x_buf   = bf16(base); base += x_bytes;
+        h_buf   = bf16(base); base += h_bytes;
+        big_buf = bf16(base); base += big_bytes;
+        q_h = swiglu_buf = align1_buf = bf16(base);
+        k_h = bf16(base + qkv_one);
+        v_h = bf16(base + 2u * qkv_one);
+        aligner_tmp = bf16(base + align_slot);
+        base += aux_bytes;
+        cos_tbl = reinterpret_cast<float*>(base); base += rope_bytes;
+        sin_tbl = reinterpret_cast<float*>(base);
+    }
+};
+
+} // namespace
 
 VisionEncoder1214::VisionEncoder1214() = default;
 VisionEncoder1214::~VisionEncoder1214() { release(); }
@@ -1328,6 +1372,7 @@ bool VisionEncoder1214::reserve_max_workspace(std::string* err_out) {
 
 bool VisionEncoder1214::ensure_workspace(VisionGrid1214 grid, std::string* err_out) {
     if (!ensure_impl(err_out)) return false;
+    if (open_job() != 0u) return fail_msg(err_out, kUnitsOpen);
     const size_t need = is_tp_sharded() ? workspace_bytes_tp(grid, weights_.tp_size) : workspace_bytes(grid);
     if (impl_->ws_cap >= need) return true;
     if (impl_->d_ws) {
@@ -1379,6 +1424,7 @@ bool VisionEncoder1214::ensure_bf16_patch_and_span_stage(
 }
 
 bool VisionEncoder1214::grow_patch_stage(size_t nbytes, std::string* err_out) {
+    if (open_job() != 0u) return fail_msg(err_out, kUnitsOpen);
     if (impl_->patch_cap >= nbytes) return true;
     if (impl_->d_patch_stage) {
         cudaFree(impl_->d_patch_stage);
@@ -1480,89 +1526,159 @@ bool VisionEncoder1214::encode_image_any(
         return fail_msg(err_out, "cublasSetStream failed: " + std::to_string(int(ss)));
     }
 
-    const uint32_t L = grid.num_patches();
-    const uint32_t N = grid.num_aligner_tokens();
-
-    const size_t x_bytes    = a256(size_t(L) * C::kHidden * 2u);
-    const size_t h_bytes    = a256(std::max<size_t>(size_t(L) * C::kHidden, size_t(L) * C::kPatchDim) * 2u);
-    const size_t big_elems  = std::max<size_t>({size_t(L) * (2u * C::kMlpInter), size_t(L) * (3u * C::kHidden), size_t(N) * C::kAlignerInDim});
-    const size_t big_bytes  = a256(big_elems * 2u);
-    const size_t qkv_one    = a256(size_t(L) * C::kHidden * 2u);
-    const size_t aux_bytes  = a256(std::max<size_t>({3u * qkv_one, size_t(L) * C::kMlpInter * 2u, size_t(N) * C::kTextHidden * 2u * 2u}));
-    const size_t rope_bytes = a256(size_t(L) * C::kRopeDim * sizeof(float));
-
-    uint8_t* base = static_cast<uint8_t*>(impl_->d_ws);
-    auto* x_buf    = reinterpret_cast<__nv_bfloat16*>(base); base += x_bytes;
-    auto* h_buf    = reinterpret_cast<__nv_bfloat16*>(base); base += h_bytes;
-    auto* big_buf  = reinterpret_cast<__nv_bfloat16*>(base); base += big_bytes;
-    auto* aux_base = base;                                   base += aux_bytes;
-    auto* cos_tbl  = reinterpret_cast<float*>(base);         base += rope_bytes;
-    auto* sin_tbl  = reinterpret_cast<float*>(base);
-
-    auto* q_h = reinterpret_cast<__nv_bfloat16*>(aux_base);
-    auto* k_h = reinterpret_cast<__nv_bfloat16*>(aux_base + qkv_one);
-    auto* v_h = reinterpret_cast<__nv_bfloat16*>(aux_base + 2u * qkv_one);
-    auto* swiglu_buf = reinterpret_cast<__nv_bfloat16*>(aux_base);
-
-    // 1. Patch embedding: [L, 588] -> BF16 -> Linear(588->1024) + bias
-    if (!d_patches_bf16) {
-        kernels::launch_cast_f32_to_bf16(d_patches_f32, h_buf, uint64_t(L) * C::kPatchDim, stream);
-        d_patches_bf16 = h_buf;
+    // The units of a sliced encode (DS41_VISION_ASYNC) back to back, with one attention call per layer.
+    const auto plan = ds41::vision_job::whole_plan(grid.n_vit_h, grid.n_vit_w);
+    for (uint32_t i = 0u; i < plan.count(); ++i) {
+        if (!encode_unit(plan.at(i), d_patches_f32, d_patches_bf16, grid, d_aligner_out_bf16, stream, cfg, err_out)) return false;
     }
-    if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, d_patches_bf16, weights_.patch_proj_w, x_buf, L, C::kHidden, C::kPatchDim, 0.0f, err_out)) {
-        return false;
-    }
-    kernels::launch_add_bias_bf16(x_buf, weights_.patch_proj_b, L, C::kHidden, stream);
-    kernels::launch_rope_cos_sin_2d_1214(cos_tbl, sin_tbl, grid.n_vit_h, grid.n_vit_w, C::kRopeTheta, stream);
-
-    // 2. 32 Pre-Norm ViT Encoder Blocks
-    for (uint32_t l = 0u; l < C::kNumLayers; ++l) {
-        const auto& B = weights_.blocks[l];
-        kernels::launch_rmsnorm_bf16(x_buf, B.norm1_w, h_buf, L, C::kHidden, cfg.rms_norm_eps, stream);
-        if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, h_buf, B.wqkv_w, big_buf, L, 3u * C::kHidden, C::kHidden, 0.0f, err_out)) {
-            return false;
-        }
-        kernels::launch_qkv_bias_split_rope_1214(big_buf, B.wqkv_b, cos_tbl, sin_tbl, q_h, k_h, v_h, L, stream);
-        if (!vit_mma_) {
-            kernels::launch_flash_attn_noncausal_d64(q_h, k_h, v_h, big_buf, L, stream);
-        } else if (!kernels::launch_vit_attn_mma_d64(q_h, k_h, v_h, big_buf, L, C::kNumHeads, {0u, L}, stream)) {
-            return fail_msg(err_out, "ViT attention launch refused its query range");
-        }
-        if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, big_buf, B.wo_w, h_buf, L, C::kHidden, C::kHidden, 0.0f, err_out)) {
-            return false;
-        }
-        kernels::launch_add_bias_residual_bf16(x_buf, h_buf, B.wo_b, L, C::kHidden, stream);
-
-        kernels::launch_rmsnorm_bf16(x_buf, B.norm2_w, h_buf, L, C::kHidden, cfg.rms_norm_eps, stream);
-        if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, h_buf, B.mlp_w1, big_buf, L, 2u * C::kMlpInter, C::kHidden, 0.0f, err_out)) {
-            return false;
-        }
-        kernels::launch_swiglu_bf16(big_buf, swiglu_buf, L, C::kMlpInter, stream);
-        if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, swiglu_buf, B.mlp_w2, h_buf, L, C::kHidden, C::kMlpInter, 0.0f, err_out)) {
-            return false;
-        }
-        kernels::launch_add_bias_residual_bf16(x_buf, h_buf, nullptr, L, C::kHidden, stream);
-    }
-
-    // 3. Final RMSNorm -> 3x3 Unfold [N, 9216] -> Aligner W1+bias -> GELU(erf) -> W2+bias
-    kernels::launch_rmsnorm_bf16(x_buf, weights_.final_norm_w, h_buf, L, C::kHidden, cfg.rms_norm_eps, stream);
-    kernels::launch_aligner_unfold_3x3(h_buf, big_buf, grid.n_vit_h, grid.n_vit_w, stream);
-
-    auto* align1_buf = reinterpret_cast<__nv_bfloat16*>(aux_base);
-    if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, big_buf, weights_.aligner_w1_w, align1_buf, N, C::kTextHidden, C::kAlignerInDim, 0.0f, err_out)) {
-        return false;
-    }
-    kernels::launch_gelu_erf_bias_inplace(align1_buf, weights_.aligner_w1_b, N, C::kTextHidden, stream);
-    if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, align1_buf, weights_.aligner_w2_w, d_aligner_out_bf16, N, C::kTextHidden, C::kTextHidden, 0.0f, err_out)) {
-        return false;
-    }
-    kernels::launch_add_bias_bf16(d_aligner_out_bf16, weights_.aligner_w2_b, N, C::kTextHidden, stream);
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return fail_msg(err_out, std::string("CUDA vision forward error: ") + cudaGetErrorString(err));
     }
     return true;
+}
+
+// Queues one unit. Everything a later unit needs is in the workspace: x_buf always, Q/K/V from AttnPre to the last
+// AttnRows, and the attention output, which AttnRows writes row by row, until AttnPost.
+bool VisionEncoder1214::encode_unit(
+    const ds41::vision_job::Unit& unit,
+    const float* d_patches_f32,
+    const __nv_bfloat16* d_patches_bf16,
+    VisionGrid1214 grid,
+    __nv_bfloat16* d_aligner_out_bf16,
+    cudaStream_t stream,
+    const VisionConfig1214& cfg,
+    std::string* err_out
+) {
+    using C = VisionConfig1214;
+    using Kind = ds41::vision_job::UnitKind;
+    const uint32_t L = grid.num_patches();
+    const uint32_t N = grid.num_aligner_tokens();
+    const EncodeBufs w(impl_->d_ws, grid);
+    const auto gemm = [&](const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, uint32_t m, uint32_t n, uint32_t k) {
+        return gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, x, weight, out, m, n, k, 0.0f, err_out);
+    };
+    switch (unit.kind) {
+    case Kind::Embed: // [L, 588] -> BF16 -> Linear(588->1024) + bias
+        if (!d_patches_bf16) {
+            kernels::launch_cast_f32_to_bf16(d_patches_f32, w.h_buf, uint64_t(L) * C::kPatchDim, stream);
+            d_patches_bf16 = w.h_buf;
+        }
+        if (!gemm(d_patches_bf16, weights_.patch_proj_w, w.x_buf, L, C::kHidden, C::kPatchDim)) return false;
+        kernels::launch_add_bias_bf16(w.x_buf, weights_.patch_proj_b, L, C::kHidden, stream);
+        kernels::launch_rope_cos_sin_2d_1214(w.cos_tbl, w.sin_tbl, grid.n_vit_h, grid.n_vit_w, C::kRopeTheta, stream);
+        return true;
+    case Kind::AttnPre: {
+        const auto& B = weights_.blocks[unit.layer];
+        kernels::launch_rmsnorm_bf16(w.x_buf, B.norm1_w, w.h_buf, L, C::kHidden, cfg.rms_norm_eps, stream);
+        if (!gemm(w.h_buf, B.wqkv_w, w.big_buf, L, 3u * C::kHidden, C::kHidden)) return false;
+        kernels::launch_qkv_bias_split_rope_1214(w.big_buf, B.wqkv_b, w.cos_tbl, w.sin_tbl, w.q_h, w.k_h, w.v_h, L, stream);
+        return true;
+    }
+    case Kind::AttnRows:
+        if (!vit_mma_) {
+            kernels::launch_flash_attn_noncausal_d64(w.q_h, w.k_h, w.v_h, w.big_buf, L, unit.q_begin, unit.q_end, stream);
+        } else if (!kernels::launch_vit_attn_mma_d64(w.q_h, w.k_h, w.v_h, w.big_buf, L, C::kNumHeads, {unit.q_begin, unit.q_end}, stream)) {
+            return fail_msg(err_out, "ViT attention launch refused its query range");
+        }
+        return true;
+    case Kind::AttnPost: {
+        const auto& B = weights_.blocks[unit.layer];
+        if (!gemm(w.big_buf, B.wo_w, w.h_buf, L, C::kHidden, C::kHidden)) return false;
+        kernels::launch_add_bias_residual_bf16(w.x_buf, w.h_buf, B.wo_b, L, C::kHidden, stream);
+        return true;
+    }
+    case Kind::Mlp: {
+        const auto& B = weights_.blocks[unit.layer];
+        kernels::launch_rmsnorm_bf16(w.x_buf, B.norm2_w, w.h_buf, L, C::kHidden, cfg.rms_norm_eps, stream);
+        if (!gemm(w.h_buf, B.mlp_w1, w.big_buf, L, 2u * C::kMlpInter, C::kHidden)) return false;
+        kernels::launch_swiglu_bf16(w.big_buf, w.swiglu_buf, L, C::kMlpInter, stream);
+        if (!gemm(w.swiglu_buf, B.mlp_w2, w.h_buf, L, C::kHidden, C::kMlpInter)) return false;
+        kernels::launch_add_bias_residual_bf16(w.x_buf, w.h_buf, nullptr, L, C::kHidden, stream);
+        return true;
+    }
+    case Kind::Final: // RMSNorm -> 3x3 unfold [N, 9216] -> aligner W1+bias -> GELU(erf) -> W2+bias
+        kernels::launch_rmsnorm_bf16(w.x_buf, weights_.final_norm_w, w.h_buf, L, C::kHidden, cfg.rms_norm_eps, stream);
+        kernels::launch_aligner_unfold_3x3(w.h_buf, w.big_buf, grid.n_vit_h, grid.n_vit_w, stream);
+        if (!gemm(w.big_buf, weights_.aligner_w1_w, w.align1_buf, N, C::kTextHidden, C::kAlignerInDim)) return false;
+        kernels::launch_gelu_erf_bias_inplace(w.align1_buf, weights_.aligner_w1_b, N, C::kTextHidden, stream);
+        if (!gemm(w.align1_buf, weights_.aligner_w2_w, d_aligner_out_bf16, N, C::kTextHidden, C::kTextHidden)) return false;
+        kernels::launch_add_bias_bf16(d_aligner_out_bf16, weights_.aligner_w2_b, N, C::kTextHidden, stream);
+        return true;
+    }
+    return fail_msg(err_out, "unknown vision unit");
+}
+
+uint64_t VisionEncoder1214::open_job() const noexcept { return impl_ ? impl_->units.job : 0u; }
+
+void VisionEncoder1214::drop_units() noexcept {
+    if (impl_) impl_->units.reset();
+}
+
+bool VisionEncoder1214::begin_units(uint64_t job, const ds41::vision_job::UnitPlan& plan, std::string* err_out) {
+    last_alloc_oom_ = false;
+    const VisionGrid1214 grid{plan.n_vit_h, plan.n_vit_w};
+    if (!weights_.valid()) return fail_msg(err_out, "vision weights not initialized");
+    if (is_tp_sharded()) return fail_msg(err_out, "sliced encode called with TP4-sliced vision weights");
+    if (!grid.valid() || !plan.valid()) return fail_msg(err_out, "invalid grid or unit plan");
+    // Both are no-ops after reserve_max_workspace(), and both refuse while another job is open.
+    __nv_bfloat16 *d_patches = nullptr, *d_span = nullptr;
+    if (!ensure_workspace(grid, err_out) || !ensure_bf16_patch_and_span_stage(grid, d_patches, d_span, err_out)) return false;
+    return impl_->units.begin(job, plan) || fail_msg(err_out, "invalid vision job");
+}
+
+bool VisionEncoder1214::run_unit(
+    const ds41::vision_job::Ticket& ticket,
+    const uint16_t* h_patches_bf16,
+    cudaStream_t stream,
+    const VisionConfig1214& cfg,
+    std::string* err_out
+) {
+    using Kind = ds41::vision_job::UnitKind;
+    const char* why = impl_ ? impl_->units.reject_reason(ticket) : "vision encoder not initialized";
+    if (why) return fail_msg(err_out, why);
+    auto& cur = impl_->units;
+    const VisionGrid1214 grid{cur.plan.n_vit_h, cur.plan.n_vit_w};
+    const ds41::vision_job::Unit unit = cur.plan.at(cur.next);
+    const cublasStatus_t ss = impl_->cublas_api.set_stream(impl_->cublas, stream);
+    if (ss != CUBLAS_STATUS_SUCCESS) return fail_msg(err_out, "cublasSetStream failed: " + std::to_string(int(ss)));
+    auto* d_patches = reinterpret_cast<__nv_bfloat16*>(impl_->d_patch_stage);
+    if (unit.kind == Kind::Embed) {
+        if (!h_patches_bf16) return fail_msg(err_out, "null host patches");
+        const cudaError_t mc = cudaMemcpyAsync(
+            d_patches, h_patches_bf16, ds41::vision_job::patch_elems(grid.n_vit_h, grid.n_vit_w) * sizeof(uint16_t),
+            cudaMemcpyHostToDevice, stream);
+        if (mc != cudaSuccess) return fail_msg(err_out, std::string("H2D patch copy failed: ") + cudaGetErrorString(mc));
+    }
+    __nv_bfloat16* d_aligner_tmp = EncodeBufs(impl_->d_ws, grid).aligner_tmp;
+    if (!encode_unit(unit, nullptr, d_patches, grid, d_aligner_tmp, stream, cfg, err_out)) return false;
+    if (unit.kind == Kind::Final) {
+        kernels::launch_assemble_image_span(
+            d_aligner_tmp, weights_.image_start, weights_.image_newline, weights_.image_end,
+            unit_rows(), grid.n_llm_h(), grid.n_llm_w(), stream);
+    }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return fail_msg(err_out, std::string("CUDA vision unit error: ") + cudaGetErrorString(err));
+    ++cur.next;
+    return true;
+}
+
+// Behind the patches in the patch stage.
+__nv_bfloat16* VisionEncoder1214::unit_rows() const noexcept {
+    const auto& plan = impl_->units.plan;
+    return reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(impl_->d_patch_stage) +
+                                            ds41::vision_dp::span_offset_in_stage(plan.n_vit_h, plan.n_vit_w));
+}
+
+bool VisionEncoder1214::finish_units(uint64_t job, uint16_t* h_span_out, cudaStream_t stream, std::string* err_out) {
+    if (!impl_ || !impl_->units.complete() || impl_->units.job != job || !h_span_out) {
+        return fail_msg(err_out, "vision job is not complete");
+    }
+    const auto& plan = impl_->units.plan;
+    const cudaError_t mc = cudaMemcpyAsync(
+        h_span_out, unit_rows(), ds41::vision_dp::span_bytes(plan.n_vit_h, plan.n_vit_w), cudaMemcpyDeviceToHost, stream);
+    return mc == cudaSuccess || fail_msg(err_out, std::string("D2H span copy failed: ") + cudaGetErrorString(mc));
 }
 
 bool VisionEncoder1214::encode_and_assemble_span(
@@ -1600,17 +1716,8 @@ bool VisionEncoder1214::encode_and_assemble_span_any(
     if (is_tp_sharded()) return fail_msg(err_out, "single-rank encode called with TP4-sliced vision weights");
     if (!ensure_workspace(grid, err_out)) return false;
 
-    using C = VisionConfig1214;
-    const uint32_t L = grid.num_patches();
-    const uint32_t N = grid.num_aligner_tokens();
-    const size_t x_bytes   = a256(size_t(L) * C::kHidden * 2u);
-    const size_t h_bytes   = a256(std::max<size_t>(size_t(L) * C::kHidden, size_t(L) * C::kPatchDim) * 2u);
-    const size_t big_elems = std::max<size_t>({size_t(L) * (2u * C::kMlpInter), size_t(L) * (3u * C::kHidden), size_t(N) * C::kAlignerInDim});
-    const size_t big_bytes = a256(big_elems * 2u);
-    const size_t align_slot_bytes = a256(size_t(N) * C::kTextHidden * 2u);
-    uint8_t* aux_base = static_cast<uint8_t*>(impl_->d_ws) + x_bytes + h_bytes + big_bytes;
-    // Place aligner output in second half of aux_base (non-overlapping with align1_buf at aux_base!)
-    auto* d_aligner_tmp = reinterpret_cast<__nv_bfloat16*>(aux_base + align_slot_bytes);
+    // Aligner output in the second half of the aux region (not overlapping align1_buf).
+    __nv_bfloat16* d_aligner_tmp = EncodeBufs(impl_->d_ws, grid).aligner_tmp;
 
     if (!encode_image_any(d_patches_f32, d_patches_bf16, grid, d_aligner_tmp, stream, cfg, err_out)) return false;
     kernels::launch_assemble_image_span(

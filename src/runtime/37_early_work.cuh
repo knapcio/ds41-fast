@@ -302,6 +302,12 @@ void Ds41Tp4Runtime::stop_early_prefetch() noexcept {
     if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
 }
 
+bool Ds41Tp4Runtime::join_early_work(std::string* err_out) {
+    stop_early_prefetch();
+    return (s_early_ == nullptr || check_cuda(cudaStreamSynchronize(s_early_), "join early work", err_out)) &&
+           check_cuda(cudaStreamSynchronize(stream_), "join main stream", err_out);
+}
+
 bool Ds41Tp4Runtime::start_l1_gap_prefetch(std::string* err_out) {
     if (!(early_mask_ & ew::kL1GapL2)) return true;
     const auto& w = weights_->layer(ds41::kEngramLayers[0]).engram.wkv;

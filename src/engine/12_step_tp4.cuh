@@ -667,7 +667,25 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         hold_prefill = k.rows >= slice.cfg.min_rows && !grace &&
             psl::hold_for_decode(slice.cfg, slice.cost, layer, k, slack_ms(), slice.held, has_slack);
     }
-    slice.held = hold_prefill ? slice.held + 1 : 0;
+    // DS41_VISION_ASYNC: a step runs an image slice or prefill, never both; while both wait they take turns. A
+    // cancelled prompt first finishes its suspended chunk, which frees its slot.
+    bool vision_step = false;
+    if (engine->vision_async_enabled) {
+        const bool prefill_waits = slice.active() ||
+            std::any_of(engine->reqs.begin(), engine->reqs.end(), [&](const auto& kv) { return prefill_waiting(kv.second); });
+        vision_step = !slice_owner_cancelled && engine->vision_turn.vision_next(engine->vision_jobs.waits(), prefill_waits);
+        if (vision_step) engine->vision_turn.note_vision();
+        else if (prefill_waits && !hold_prefill) engine->vision_turn.note_prefill();
+    }
+    if (vision_step) {
+        hold_prefill = true; // and slice.held stays: this is not one of the decode-only steps it counts
+        // First tokens of exact prefix hits must not wait for the slice.
+        publish_early_locked(engine, produced);
+        // Rank 0 only: the workers wait for the next command, as between any two steps.
+        if (!run_vision_quantum_locked(engine)) return DS41_ERR_INTERNAL;
+    } else {
+        slice.held = hold_prefill ? slice.held + 1 : 0;
+    }
     std::vector<ds41::PrefillQueueItem> pf_q;
     for (uint64_t id : req_ids) {
         if (hold_prefill || slice.active()) break;

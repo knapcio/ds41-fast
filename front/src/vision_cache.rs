@@ -64,6 +64,9 @@ impl FeatureBuf {
     pub fn as_mut_ptr(&mut self) -> *mut u16 {
         self.ptr
     }
+    pub fn as_mut_slice(&mut self) -> &mut [u16] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.elems) }
+    }
     pub fn bytes(&self) -> u64 {
         self.elems as u64 * 2
     }
@@ -268,6 +271,11 @@ impl FeatureCache {
 
     /// Record an image of an admitted request; `features` are the rows the engine returned.
     pub fn admit(&self, id: SourceId, grid: Grid, features: Option<FeatureBuf>) {
+        self.admit_shared(id, grid, features.map(Arc::new));
+    }
+
+    /// `admit` for rows that a request still uses.
+    pub fn admit_shared(&self, id: SourceId, grid: Grid, features: Option<Arc<FeatureBuf>>) {
         if !self.is_active() {
             return;
         }
@@ -292,7 +300,7 @@ impl FeatureCache {
         let n = g.evict_to(target - need);
         g.bytes += need;
         if let Some(e) = g.entries.get_mut(&id) {
-            e.features = Some(Arc::new(f));
+            e.features = Some(f);
         }
         drop(g);
         self.counters.evicted.fetch_add(n, Ordering::Relaxed);

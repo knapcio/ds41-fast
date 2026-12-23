@@ -78,6 +78,7 @@
 #include "ds41_vision_tp.hpp"
 #include "ds41_vision_dp.hpp"
 #include "ds41_vision_vit_mma.hpp"
+#include "ds41_vision_job.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -235,6 +236,8 @@ std::vector<Row> table() {
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
         {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
         {"DS41_VISION_VIT_MMA", "0", kOptIn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
+        {"DS41_VISION_ASYNC", "0", kOptIn, [] { return b(ds41::vision_job::env_enabled()); }},
+        {"DS41_VISION_ASYNC_QUANTUM_MS", "40", kValue, [] { return n(ds41::vision_job::env_quantum_ms()); }},
         {"DS41_SYNC_OVERLAP_AUTOSEED", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_overlap_autoseed()); }},
         {"DS41_SYNC_ASYNC_CKPT", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_async_ckpt()); }},
         {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},

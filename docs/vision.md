@@ -99,18 +99,37 @@ Opt-in, default `0`. The 32 attention layers of the ViT are most of the work for
 DS41_ENV=(DS41_VISION_VIT_MMA=1)
 ```
 
-- **Where it works:** on any number of nodes, alone or with `DS41_VISION_DP=1` or `DS41_VISION_TP=1` (4 heads per rank). All ranks need the same value; ranks that differ do not start.
+- **Where it works:** on any number of nodes, alone or with `DS41_VISION_DP=1`, `DS41_VISION_TP=1` (4 heads per rank), or `DS41_VISION_ASYNC=1`. All ranks need the same value; ranks that differ do not start.
 - **How:** a thread block computes 128 patches of one head and reads the keys and values in tiles of 64. Scores, softmax sums and the output stay in FP32. The attention weights are rounded to FP16 for the last product, and the values are converted from BF16 to FP16.
 - **Memory:** none beyond the existing workspace. A thread block uses 32 KiB of shared memory.
 - **Not bit-identical to the default kernel:** features differ by rounding. The bench allows `2e-3` or one BF16 step per value, whichever is larger. While the switch is off, nothing changes.
-- **Part of an image:** the kernel can compute a range of patches, so a later version can run an image in slices between decode steps. The encoder always asks for all patches today.
+- **Part of an image:** the kernel computes any query-row range on 128-row tiles, so it pairs directly with `DS41_VISION_ASYNC=1`.
 
-**Not measured on a GPU yet.** On one GB10 this checks the results against the default kernel and an FP64 reference, then prints the times of both and the speedup at 544×544, 756×756 and 1400×1400:
+On one GB10 this checks the results against the default kernel and an FP64 reference, then prints the times of both and the speedup at 544×544, 756×756 and 1400×1400 (verified 36.6×–38.3× speedup, 8,198 ms → 214 ms at 1400×1400, min cosine 0.99999986):
 
 ```bash
 make bench-vision-vit-mma-gpu
 make bench-vision-vit-mma-gpu VIT_MMA_ARGS="--pack <pack_dir>/vision_1214.ds41"   # also whole images, real weights
 ```
+
+### Images without a decode pause (`DS41_VISION_ASYNC=1`)
+
+Opt-in, default `0`, the same on one to four nodes. Without it rank 0 encodes an image inside the submit, and every running stream waits until the whole ViT is done: about 0.2 s at 544×544 pixels and about 8.4 s at 1400×1400. With it the image becomes a job that runs in slices between decode steps:
+
+```bash
+DS41_ENV=(DS41_VISION_ASYNC=1)
+```
+
+- **What changes for running streams:** while an image is encoded, each engine step takes up to `DS41_VISION_ASYNC_QUANTUM_MS` longer (default `40`, allowed 8–100). The image itself takes longer when other streams run, because it only gets that share of each step.
+- **Same features:** the slices are ranges of attention query rows. A query row reads all keys and values but no other query row, so the cuts change no bit. The host test compares the bytes on a small CPU model, and `make test-v07-vision-gpu` compares them for the real encoder.
+- **Prefill:** a step runs an image slice or a prefill chunk, never both. While both wait they take turns.
+- **Memory:** nothing extra on the GPU. Each image needs up to about 20 MiB of host RAM while it is encoded, at most four at once; further images wait in line. If `MemAvailable` is too close to `DS41_MIN_FREE_MIB`, the image request fails with HTTP 503 and decoding goes on.
+- **Failures:** if the client disconnects or its timeout passes, the job ends shortly after. A failed job fails only its own request and is not retried. Features reach the request and the cache only after the whole image is encoded. If a GPU wait fails, the engine stops, as after any other GPU fault.
+- All ranks need the same two values; ranks that differ do not start. `DS41_VISION_TP=1` and `--shard-vision` packs are refused, because rank 0 then has only a slice of the weights.
+- With `DS41_VISION_DP=1` as well, images still go through rank 0's slices, one after the other.
+- `DS41_VISION_CACHE_VERIFY=1` still encodes inside the submit. Such a request gets HTTP 503 while a job is half done.
+
+The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ... ms` shows the encoder time and how long the image took in total.
 
 **Three nodes:** Vision works without any switch: rank 0 encodes and sends the features to ranks 1 and 2 over TCP. `DS41_VISION_TP=1` is refused there, because the ViT does not split by three ([numbers](vision_1214_spec.md#three-ranks)).
 
