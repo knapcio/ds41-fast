@@ -100,7 +100,7 @@ static void test_same_as_scheduler() {
             const int total = 1 + rng() % (rng() % 4 ? 60000 : 600);
             const bool fresh_prompt = rng() % 4 != 0;
             const int left = fresh_prompt ? total : 1 + rng() % total;
-            w.push_back({{uint64_t(i + 1), left, total, rng() % 30u, rng() % 5 ? 0 : 1 + int(rng() % 5000)}, i + 1, fresh_prompt});
+            w.push_back({{uint64_t(i + 1), left, total, static_cast<uint32_t>(rng() % 30u), rng() % 5 ? 0 : 1 + int(rng() % 5000)}, i + 1, fresh_prompt});
             q.push_back(w.back().item);
         }
         PrefillFairness kept = fairness;
