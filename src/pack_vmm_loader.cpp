@@ -171,6 +171,12 @@ inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     return true;
 }
 
+inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+
 inline uint64_t dtype_elem_bytes(uint32_t dtype) noexcept {
     switch (dtype) {
         case DTYPE_F32:       return 4u;
@@ -245,6 +251,25 @@ inline bool verify_scale_hybrid_sha256(
     return std::memcmp(digest, expected_sha256, 32) == 0;
 }
 
+inline bool is_section_skipped(uint32_t section, uint32_t skip_mask) noexcept {
+    return (section < 32u) && ((skip_mask & (1u << section)) != 0u);
+}
+
+inline bool open_pack_fd(const std::string& path, bool use_o_direct, ScopedFd& out_fd) noexcept {
+    int flags = O_RDONLY;
+#if defined(__linux__) && defined(O_DIRECT)
+    if (use_o_direct) flags |= O_DIRECT;
+#else
+    (void)use_o_direct;
+#endif
+    out_fd.reset(::open(path.c_str(), flags));
+    if (out_fd.fd < 0) {
+        // Graceful fallback if filesystem does not support O_DIRECT (e.g., tmpfs/macOS)
+        out_fd.reset(::open(path.c_str(), O_RDONLY));
+    }
+    return out_fd.fd >= 0;
+}
+
 } // namespace
 
 PackVmmLoader::~PackVmmLoader() {
@@ -264,20 +289,18 @@ PackVmmLoader::~PackVmmLoader() {
 }
 
 bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
+    PackLoadOptions opts{};
+    opts.use_o_direct = use_o_direct;
+    opts.skip_section_mask = 0u;
+    opts.verify_skipped_sha256 = true;
+    return load_file(path, opts);
+}
+
+bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& opts) {
     try {
         // Validate & stream into temporary locals first; only replace existing state on 100% success!
-        int flags = O_RDONLY;
-#if defined(__linux__) && defined(O_DIRECT)
-        if (use_o_direct) flags |= O_DIRECT;
-#else
-        (void)use_o_direct;
-#endif
-        ScopedFd fd(::open(path.c_str(), flags));
-        if (fd.fd < 0) {
-            // Graceful fallback if filesystem does not support O_DIRECT (e.g., tmpfs/macOS)
-            fd.reset(::open(path.c_str(), O_RDONLY));
-            if (fd.fd < 0) return false;
-        }
+        ScopedFd fd;
+        if (!open_pack_fd(path, opts.use_o_direct, fd)) return false;
 
         auto t0 = std::chrono::steady_clock::now();
 
@@ -388,81 +411,425 @@ bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
 
         uint8_t* committed_slab = nullptr;
         bool committed_is_device = false;
+        size_t committed_payload_bytes = tmp_payload;
+        std::vector<size_t> tmp_slab_offsets;
+        uint64_t tmp_skipped_bytes = 0u;
+        uint64_t tmp_skipped_verified = 0u;
 
+        // ====================================================================
+        // Path A (opts.skip_section_mask == 0): 100% untouched TP=4 / TP=3 path
+        // ====================================================================
+        if (opts.skip_section_mask == 0u) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
-        // On Blackwell GB10, cudaMalloc achieves 250 GB/s cold DRAM & 1536 GB/s L2-hot vs
-        // posix_memalign HMM's 158 GB/s cold & 295 GB/s L2-hot (5.2x L2 penalty!).
-        // Stream via a 64 MiB O_DIRECT-aligned bounce buffer into cudaMalloc while verifying
-        // per-tensor SHA-256 in parallel across 16 CPU cores!
-        const char* force_host_env = std::getenv("DS41_FORCE_HOST_SLAB");
-        const bool use_cuda_slab = !(force_host_env && std::strcmp(force_host_env, "1") == 0) && (tmp_payload > 0);
-        if (use_cuda_slab) {
-            void* dev_ptr = nullptr;
-            if (cudaMalloc(&dev_ptr, tmp_payload) != cudaSuccess || !dev_ptr) {
-                return false;
+            // On Blackwell GB10, cudaMalloc achieves 250 GB/s cold DRAM & 1536 GB/s L2-hot vs
+            // posix_memalign HMM's 158 GB/s cold & 295 GB/s L2-hot (5.2x L2 penalty!).
+            // Stream via a 64 MiB O_DIRECT-aligned bounce buffer into cudaMalloc while verifying
+            // per-tensor SHA-256 in parallel across 16 CPU cores!
+            const char* force_host_env = std::getenv("DS41_FORCE_HOST_SLAB");
+            const bool use_cuda_slab = !(force_host_env && std::strcmp(force_host_env, "1") == 0) && (tmp_payload > 0);
+            if (use_cuda_slab) {
+                void* dev_ptr = nullptr;
+                if (cudaMalloc(&dev_ptr, tmp_payload) != cudaSuccess || !dev_ptr) {
+                    return false;
+                }
+                struct ScopedCudaMem {
+                    void* p = nullptr;
+                    ~ScopedCudaMem() { if (p) (void)cudaFree(p); }
+                    void* release() noexcept { void* q = p; p = nullptr; return q; }
+                } dev_guard{dev_ptr};
+
+                const size_t kBounce = 64ULL * 1024 * 1024; // 64 MiB multiple of 64 KiB
+                ScopedAlignedMem bounce;
+                if (!bounce.alloc(kPackAlign, std::min(kBounce, tmp_payload))) return false;
+                auto* bptr = static_cast<uint8_t*>(bounce.ptr);
+
+                // Build offset-sorted index for streaming SHA-256 across 64 MiB bounce windows
+                std::vector<size_t> order;
+                if (!skip_sha && !tmp_entries.empty()) {
+                    order.resize(tmp_entries.size());
+                    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+                    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        return tmp_entries[a].data_offset < tmp_entries[b].data_offset;
+                    });
+                }
+                struct PartialTensor {
+                    size_t idx = 0;
+                    uint64_t end_rel = 0;
+                    bool is_hyb = false;
+                    InlineSha256 sha;
+                    std::vector<uint8_t> hyb_buf;
+                };
+                std::vector<PartialTensor> partials;
+                size_t ord_cursor = 0;
+                unsigned hw = std::thread::hardware_concurrency();
+                unsigned n_threads = (hw > 1u) ? std::min<unsigned>(hw, 16u) : 1u;
+
+                size_t off = 0;
+                while (off < tmp_payload) {
+                    size_t to_read = std::min(kBounce, tmp_payload - off);
+                    size_t chunk_got = 0;
+                    while (chunk_got < to_read) {
+                        ssize_t r = ::pread(fd.fd, bptr + chunk_got, to_read - chunk_got,
+                                            static_cast<off_t>(tmp_hdr.data_offset + off + chunk_got));
+                        if (r <= 0) return false;
+                        chunk_got += static_cast<size_t>(r);
+                    }
+                    if (cudaMemcpy(static_cast<uint8_t*>(dev_ptr) + off, bptr, to_read, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        return false;
+                    }
+                    if (!skip_sha) {
+                        const uint64_t win_lo = static_cast<uint64_t>(off);
+                        const uint64_t win_hi = win_lo + static_cast<uint64_t>(to_read);
+
+                        // 1) Continue any spanning tensors from previous window
+                        std::vector<PartialTensor> next_partials;
+                        for (auto& pt : partials) {
+                            const auto& e = tmp_entries[pt.idx];
+                            const uint64_t t_end = pt.end_rel;
+                            const uint64_t take_hi = std::min(t_end, win_hi);
+                            const size_t nbytes = static_cast<size_t>(take_hi - win_lo);
+                            if (pt.is_hyb) {
+                                pt.hyb_buf.insert(pt.hyb_buf.end(), bptr, bptr + nbytes);
+                            } else {
+                                pt.sha.update(bptr, nbytes);
+                            }
+                            if (t_end <= win_hi) {
+                                if (pt.is_hyb) {
+                                    if (!verify_scale_hybrid_sha256(pt.hyb_buf.data(), pt.hyb_buf.size(),
+                                                                    e.shape[0], e.shape[1], e.sha256)) {
+                                        return false;
+                                    }
+                                } else {
+                                    uint8_t digest[32];
+                                    pt.sha.finish(digest);
+                                    if (std::memcmp(digest, e.sha256, 32) != 0) return false;
+                                }
+                            } else {
+                                next_partials.push_back(std::move(pt));
+                            }
+                        }
+                        partials = std::move(next_partials);
+
+                        // 2) Collect tensors starting inside [win_lo, win_hi)
+                        std::vector<size_t> complete_in_win;
+                        while (ord_cursor < order.size()) {
+                            const size_t idx = order[ord_cursor];
+                            const auto& e = tmp_entries[idx];
+                            const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
+                            if (rel_off >= win_hi) break;
+                            const uint64_t rel_end = rel_off + e.data_nbytes;
+                            if (rel_end <= win_hi) {
+                                complete_in_win.push_back(idx);
+                            } else {
+                                PartialTensor pt;
+                                pt.idx = idx;
+                                pt.end_rel = rel_end;
+                                pt.is_hyb = (e.dtype == DTYPE_SCALE_HYB);
+                                const size_t first_n = static_cast<size_t>(win_hi - rel_off);
+                                const uint8_t* src = bptr + static_cast<size_t>(rel_off - win_lo);
+                                if (pt.is_hyb) {
+                                    pt.hyb_buf.reserve(static_cast<size_t>(e.data_nbytes));
+                                    pt.hyb_buf.insert(pt.hyb_buf.end(), src, src + first_n);
+                                } else {
+                                    pt.sha.update(src, first_n);
+                                }
+                                partials.push_back(std::move(pt));
+                            }
+                            ++ord_cursor;
+                        }
+
+                        // 3) Verify all complete tensors in this 64 MiB window in parallel across 16 cores!
+                        if (!complete_in_win.empty()) {
+                            std::atomic<size_t> next_k{0};
+                            std::atomic<bool> failed{false};
+                            auto worker = [&]() {
+                                while (!failed.load(std::memory_order_relaxed)) {
+                                    size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+                                    if (k >= complete_in_win.size()) break;
+                                    const auto& e = tmp_entries[complete_in_win[k]];
+                                    const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
+                                    const uint8_t* data_ptr = (e.data_nbytes > 0)
+                                        ? (bptr + static_cast<size_t>(rel_off - win_lo))
+                                        : nullptr;
+                                    if (e.dtype == DTYPE_SCALE_HYB) {
+                                        if (!verify_scale_hybrid_sha256(data_ptr, static_cast<size_t>(e.data_nbytes),
+                                                                        e.shape[0], e.shape[1], e.sha256)) {
+                                            failed.store(true, std::memory_order_relaxed);
+                                            break;
+                                        }
+                                    } else {
+                                        uint8_t digest[32];
+                                        sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
+                                        if (std::memcmp(digest, e.sha256, 32) != 0) {
+                                            failed.store(true, std::memory_order_relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                            };
+                            unsigned nt = (complete_in_win.size() < 16u) ? 1u : n_threads;
+                            if (nt <= 1u) {
+                                worker();
+                            } else {
+                                std::vector<std::thread> threads;
+                                threads.reserve(nt);
+                                for (unsigned t = 0; t < nt; ++t) threads.emplace_back(worker);
+                                for (auto& th : threads) th.join();
+                            }
+                            if (failed.load(std::memory_order_relaxed)) return false;
+                        }
+                    }
+                    off += to_read;
+                }
+                // Handle any zero-byte trailing tensors at EOF
+                if (!skip_sha) {
+                    if (!partials.empty()) return false;
+                    while (ord_cursor < order.size()) {
+                        const auto& e = tmp_entries[order[ord_cursor++]];
+                        if (e.data_nbytes != 0u) return false;
+                        uint8_t digest[32];
+                        sha256_bytes_inline(nullptr, 0u, digest);
+                        if (std::memcmp(digest, e.sha256, 32) != 0) return false;
+                    }
+                }
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+                (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+                fd.reset();
+                committed_slab = static_cast<uint8_t*>(dev_guard.release());
+                committed_is_device = true;
+            } else
+#endif
+            {
+                ScopedAlignedMem tmp_slab;
+                if (tmp_payload > 0) {
+                    if (!tmp_slab.alloc(kPackAlign, tmp_payload)) return false;
+                    auto* slab_bytes = static_cast<uint8_t*>(tmp_slab.ptr);
+
+                    const size_t kChunk = 16ULL * 1024 * 1024; // 16 MiB multiple of 64 KiB
+                    size_t off = 0;
+                    while (off < tmp_payload) {
+                        size_t to_read = std::min(kChunk, tmp_payload - off);
+                        ssize_t r = ::pread(fd.fd, slab_bytes + off, to_read, static_cast<off_t>(tmp_hdr.data_offset + off));
+                        if (r <= 0) return false;
+                        off += static_cast<size_t>(r);
+                    }
+                }
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+                (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+                fd.reset();
+
+                // Verify stored per-tensor SHA-256 for EVERY tensor (both raw AND DTYPE_SCALE_HYB) before committing!
+                const auto* slab_base = static_cast<const uint8_t*>(tmp_slab.ptr);
+                if (!skip_sha && !tmp_entries.empty()) {
+                    unsigned hw = std::thread::hardware_concurrency();
+                    unsigned n_threads = (hw > 1u) ? std::min<unsigned>(hw, 16u) : 1u;
+                    if (tmp_entries.size() < 64u) n_threads = 1u;
+                    std::atomic<size_t> next_idx{0};
+                    std::atomic<bool> failed{false};
+                    auto worker = [&]() {
+                        while (!failed.load(std::memory_order_relaxed)) {
+                            size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= tmp_entries.size()) break;
+                            const auto& e = tmp_entries[i];
+                            const uint8_t* data_ptr = (e.data_nbytes > 0)
+                                ? (slab_base + static_cast<size_t>(e.data_offset - tmp_hdr.data_offset))
+                                : nullptr;
+                            if (e.dtype == DTYPE_SCALE_HYB) {
+                                if (!verify_scale_hybrid_sha256(
+                                        data_ptr, static_cast<size_t>(e.data_nbytes),
+                                        e.shape[0], e.shape[1], e.sha256)) {
+                                    failed.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                            } else {
+                                uint8_t digest[32];
+                                sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
+                                if (std::memcmp(digest, e.sha256, 32) != 0) {
+                                    failed.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    if (n_threads <= 1u) {
+                        worker();
+                    } else {
+                        std::vector<std::thread> threads;
+                        threads.reserve(n_threads);
+                        for (unsigned t = 0; t < n_threads; ++t) threads.emplace_back(worker);
+                        for (auto& th : threads) th.join();
+                    }
+                    if (failed.load(std::memory_order_relaxed)) {
+                        return false;
+                    }
+                }
+                committed_slab = static_cast<uint8_t*>(tmp_slab.release());
+                committed_is_device = false;
             }
+        } else {
+            // ================================================================
+            // Path B (opts.skip_section_mask != 0): TP=2 Split-Section Streaming
+            //   - Loads ONLY non-skipped sections into compact 64 KiB-aligned slab_
+            //   - Streams skipped sections (e.g. SEC_MOE_EXPERTS) through bounded
+            //     O_DIRECT bounce buffer to verify SHA-256 at boot (fail-closed!)
+            // ================================================================
+            tmp_slab_offsets.assign(tmp_entries.size(), std::numeric_limits<size_t>::max());
+            std::vector<size_t> order(tmp_entries.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                if (tmp_entries[a].data_offset != tmp_entries[b].data_offset) {
+                    return tmp_entries[a].data_offset < tmp_entries[b].data_offset;
+                }
+                return a < b;
+            });
+
+            size_t cur_slab_off = 0u;
+            for (size_t idx : order) {
+                const auto& e = tmp_entries[idx];
+                if (is_section_skipped(e.section, opts.skip_section_mask)) {
+                    tmp_skipped_bytes += e.data_nbytes;
+                    continue;
+                }
+                if (e.data_nbytes == 0u) {
+                    tmp_slab_offsets[idx] = cur_slab_off;
+                    continue;
+                }
+                const uint64_t rem = e.data_nbytes % kPackAlign;
+                const uint64_t padded = e.data_nbytes + (rem ? (kPackAlign - rem) : 0ULL);
+                if (padded > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - cur_slab_off)) {
+                    return false;
+                }
+                tmp_slab_offsets[idx] = cur_slab_off;
+                cur_slab_off += static_cast<size_t>(padded);
+            }
+            committed_payload_bytes = cur_slab_off;
+
+            bool use_cuda_slab = false;
+            ScopedAlignedMem host_slab;
+#if defined(DS41_CUDA_MALLOC_SLAB)
+            void* dev_ptr = nullptr;
             struct ScopedCudaMem {
                 void* p = nullptr;
                 ~ScopedCudaMem() { if (p) (void)cudaFree(p); }
                 void* release() noexcept { void* q = p; p = nullptr; return q; }
-            } dev_guard{dev_ptr};
+            } dev_guard;
+#endif
 
-            const size_t kBounce = 64ULL * 1024 * 1024; // 64 MiB multiple of 64 KiB
+            if (cur_slab_off > 0u) {
+#if defined(DS41_CUDA_MALLOC_SLAB)
+                const char* force_host_env = std::getenv("DS41_FORCE_HOST_SLAB");
+                use_cuda_slab = !(force_host_env && std::strcmp(force_host_env, "1") == 0);
+                if (use_cuda_slab) {
+                    if (cudaMalloc(&dev_ptr, cur_slab_off) != cudaSuccess || !dev_ptr) {
+                        return false;
+                    }
+                    dev_guard.p = dev_ptr;
+                } else
+#endif
+                {
+                    if (!host_slab.alloc(kPackAlign, cur_slab_off)) return false;
+                }
+            }
+
+            uint8_t* slab_dst_base =
+#if defined(DS41_CUDA_MALLOC_SLAB)
+                use_cuda_slab ? static_cast<uint8_t*>(dev_ptr) :
+#endif
+                static_cast<uint8_t*>(host_slab.ptr);
+
+            auto copy_to_slab = [&](size_t dst_off, const uint8_t* src, size_t nbytes) -> bool {
+                if (nbytes == 0u) return true;
+#if defined(DS41_CUDA_MALLOC_SLAB)
+                if (use_cuda_slab) {
+                    return cudaMemcpy(slab_dst_base + dst_off, src, nbytes, cudaMemcpyHostToDevice) == cudaSuccess;
+                }
+#endif
+                std::memcpy(slab_dst_base + dst_off, src, nbytes);
+                return true;
+            };
+
+            const size_t kBounce = 16ULL * 1024 * 1024; // 16 MiB multiple of 64 KiB
             ScopedAlignedMem bounce;
-            if (!bounce.alloc(kPackAlign, std::min(kBounce, tmp_payload))) return false;
+            if (tmp_payload > 0u) {
+                if (!bounce.alloc(kPackAlign, std::min(kBounce, tmp_payload))) return false;
+            }
             auto* bptr = static_cast<uint8_t*>(bounce.ptr);
 
-            // Build offset-sorted index for streaming SHA-256 across 64 MiB bounce windows
-            std::vector<size_t> order;
-            if (!skip_sha && !tmp_entries.empty()) {
-                order.resize(tmp_entries.size());
-                for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                    return tmp_entries[a].data_offset < tmp_entries[b].data_offset;
-                });
-            }
             struct PartialTensor {
                 size_t idx = 0;
+                uint64_t rel_off = 0;
                 uint64_t end_rel = 0;
+                size_t slab_off = 0;
+                bool skipped = false;
+                bool verify = false;
                 bool is_hyb = false;
                 InlineSha256 sha;
                 std::vector<uint8_t> hyb_buf;
             };
             std::vector<PartialTensor> partials;
-            size_t ord_cursor = 0;
+            size_t ord_cursor = 0u;
             unsigned hw = std::thread::hardware_concurrency();
             unsigned n_threads = (hw > 1u) ? std::min<unsigned>(hw, 16u) : 1u;
 
-            size_t off = 0;
+            size_t off = 0u;
             while (off < tmp_payload) {
-                size_t to_read = std::min(kBounce, tmp_payload - off);
-                size_t chunk_got = 0;
-                while (chunk_got < to_read) {
-                    ssize_t r = ::pread(fd.fd, bptr + chunk_got, to_read - chunk_got,
-                                        static_cast<off_t>(tmp_hdr.data_offset + off + chunk_got));
-                    if (r <= 0) return false;
-                    chunk_got += static_cast<size_t>(r);
-                }
-                if (cudaMemcpy(static_cast<uint8_t*>(dev_ptr) + off, bptr, to_read, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    return false;
-                }
-                if (!skip_sha) {
-                    const uint64_t win_lo = static_cast<uint64_t>(off);
-                    const uint64_t win_hi = win_lo + static_cast<uint64_t>(to_read);
+                const size_t to_read = std::min(kBounce, tmp_payload - off);
+                const uint64_t win_lo = static_cast<uint64_t>(off);
+                const uint64_t win_hi = win_lo + static_cast<uint64_t>(to_read);
 
-                    // 1) Continue any spanning tensors from previous window
-                    std::vector<PartialTensor> next_partials;
-                    for (auto& pt : partials) {
-                        const auto& e = tmp_entries[pt.idx];
-                        const uint64_t t_end = pt.end_rel;
-                        const uint64_t take_hi = std::min(t_end, win_hi);
-                        const size_t nbytes = static_cast<size_t>(take_hi - win_lo);
+                // Check whether any tensor touching [win_lo, win_hi) needs to be copied or verified.
+                bool need_read_window = false;
+                for (const auto& pt : partials) {
+                    if (!pt.skipped || pt.verify) {
+                        need_read_window = true;
+                        break;
+                    }
+                }
+                if (!need_read_window) {
+                    for (size_t probe = ord_cursor; probe < order.size(); ++probe) {
+                        const auto& e = tmp_entries[order[probe]];
+                        const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
+                        if (rel_off >= win_hi) break;
+                        const bool sk = is_section_skipped(e.section, opts.skip_section_mask);
+                        const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
+                        if (!sk || vf) {
+                            need_read_window = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (need_read_window) {
+                    size_t chunk_got = 0u;
+                    while (chunk_got < to_read) {
+                        ssize_t r = ::pread(fd.fd, bptr + chunk_got, to_read - chunk_got,
+                                            static_cast<off_t>(tmp_hdr.data_offset + off + chunk_got));
+                        if (r <= 0) return false;
+                        chunk_got += static_cast<size_t>(r);
+                    }
+                }
+
+                // 1) Continue spanning tensors from previous windows
+                std::vector<PartialTensor> next_partials;
+                for (auto& pt : partials) {
+                    const auto& e = tmp_entries[pt.idx];
+                    const uint64_t take_hi = std::min(pt.end_rel, win_hi);
+                    const size_t nbytes = static_cast<size_t>(take_hi - win_lo);
+                    if (!pt.skipped) {
+                        const size_t dst_off = pt.slab_off + static_cast<size_t>(win_lo - pt.rel_off);
+                        if (!copy_to_slab(dst_off, bptr, nbytes)) return false;
+                    }
+                    if (pt.verify) {
                         if (pt.is_hyb) {
                             pt.hyb_buf.insert(pt.hyb_buf.end(), bptr, bptr + nbytes);
                         } else {
                             pt.sha.update(bptr, nbytes);
                         }
-                        if (t_end <= win_hi) {
+                    }
+                    if (pt.end_rel <= win_hi) {
+                        if (pt.verify) {
                             if (pt.is_hyb) {
                                 if (!verify_scale_hybrid_sha256(pt.hyb_buf.data(), pt.hyb_buf.size(),
                                                                 e.shape[0], e.shape[1], e.sha256)) {
@@ -473,169 +840,135 @@ bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
                                 pt.sha.finish(digest);
                                 if (std::memcmp(digest, e.sha256, 32) != 0) return false;
                             }
-                        } else {
-                            next_partials.push_back(std::move(pt));
+                            if (pt.skipped) ++tmp_skipped_verified;
                         }
+                    } else {
+                        next_partials.push_back(std::move(pt));
                     }
-                    partials = std::move(next_partials);
+                }
+                partials = std::move(next_partials);
 
-                    // 2) Collect tensors starting inside [win_lo, win_hi)
-                    std::vector<size_t> complete_in_win;
-                    while (ord_cursor < order.size()) {
-                        const size_t idx = order[ord_cursor];
-                        const auto& e = tmp_entries[idx];
-                        const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
-                        if (rel_off >= win_hi) break;
-                        const uint64_t rel_end = rel_off + e.data_nbytes;
-                        if (rel_end <= win_hi) {
-                            complete_in_win.push_back(idx);
-                        } else {
-                            PartialTensor pt;
-                            pt.idx = idx;
-                            pt.end_rel = rel_end;
-                            pt.is_hyb = (e.dtype == DTYPE_SCALE_HYB);
-                            const size_t first_n = static_cast<size_t>(win_hi - rel_off);
+                // 2) Process tensors starting inside [win_lo, win_hi)
+                std::vector<size_t> complete_to_verify;
+                while (ord_cursor < order.size()) {
+                    const size_t idx = order[ord_cursor];
+                    const auto& e = tmp_entries[idx];
+                    const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
+                    if (rel_off >= win_hi) break;
+                    const uint64_t rel_end = rel_off + e.data_nbytes;
+                    const bool sk = is_section_skipped(e.section, opts.skip_section_mask);
+                    const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
+
+                    if (rel_end <= win_hi) {
+                        if (!sk && e.data_nbytes > 0u) {
                             const uint8_t* src = bptr + static_cast<size_t>(rel_off - win_lo);
+                            if (!copy_to_slab(tmp_slab_offsets[idx], src, static_cast<size_t>(e.data_nbytes))) {
+                                return false;
+                            }
+                        }
+                        if (vf) {
+                            complete_to_verify.push_back(idx);
+                            if (sk) ++tmp_skipped_verified;
+                        }
+                    } else {
+                        const size_t first_n = static_cast<size_t>(win_hi - rel_off);
+                        const uint8_t* src = bptr + static_cast<size_t>(rel_off - win_lo);
+                        if (!sk) {
+                            if (!copy_to_slab(tmp_slab_offsets[idx], src, first_n)) return false;
+                        }
+                        PartialTensor pt;
+                        pt.idx = idx;
+                        pt.rel_off = rel_off;
+                        pt.end_rel = rel_end;
+                        pt.slab_off = tmp_slab_offsets[idx];
+                        pt.skipped = sk;
+                        pt.verify = vf;
+                        pt.is_hyb = (e.dtype == DTYPE_SCALE_HYB);
+                        if (vf) {
                             if (pt.is_hyb) {
                                 pt.hyb_buf.reserve(static_cast<size_t>(e.data_nbytes));
                                 pt.hyb_buf.insert(pt.hyb_buf.end(), src, src + first_n);
                             } else {
                                 pt.sha.update(src, first_n);
                             }
-                            partials.push_back(std::move(pt));
                         }
-                        ++ord_cursor;
+                        partials.push_back(std::move(pt));
                     }
+                    ++ord_cursor;
+                }
 
-                    // 3) Verify all complete tensors in this 64 MiB window in parallel across 16 cores!
-                    if (!complete_in_win.empty()) {
-                        std::atomic<size_t> next_k{0};
-                        std::atomic<bool> failed{false};
-                        auto worker = [&]() {
-                            while (!failed.load(std::memory_order_relaxed)) {
-                                size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
-                                if (k >= complete_in_win.size()) break;
-                                const auto& e = tmp_entries[complete_in_win[k]];
-                                const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
-                                const uint8_t* data_ptr = (e.data_nbytes > 0)
-                                    ? (bptr + static_cast<size_t>(rel_off - win_lo))
-                                    : nullptr;
-                                if (e.dtype == DTYPE_SCALE_HYB) {
-                                    if (!verify_scale_hybrid_sha256(data_ptr, static_cast<size_t>(e.data_nbytes),
-                                                                    e.shape[0], e.shape[1], e.sha256)) {
-                                        failed.store(true, std::memory_order_relaxed);
-                                        break;
-                                    }
-                                } else {
-                                    uint8_t digest[32];
-                                    sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
-                                    if (std::memcmp(digest, e.sha256, 32) != 0) {
-                                        failed.store(true, std::memory_order_relaxed);
-                                        break;
-                                    }
+                // 3) Verify complete tensors (both loaded and skipped) in parallel across CPU cores!
+                if (!complete_to_verify.empty()) {
+                    std::atomic<size_t> next_k{0};
+                    std::atomic<bool> failed{false};
+                    auto worker = [&]() {
+                        while (!failed.load(std::memory_order_relaxed)) {
+                            size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+                            if (k >= complete_to_verify.size()) break;
+                            const auto& e = tmp_entries[complete_to_verify[k]];
+                            const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
+                            const uint8_t* data_ptr = (e.data_nbytes > 0u)
+                                ? (bptr + static_cast<size_t>(rel_off - win_lo))
+                                : nullptr;
+                            if (e.dtype == DTYPE_SCALE_HYB) {
+                                if (!verify_scale_hybrid_sha256(data_ptr, static_cast<size_t>(e.data_nbytes),
+                                                                e.shape[0], e.shape[1], e.sha256)) {
+                                    failed.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                            } else {
+                                uint8_t digest[32];
+                                sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
+                                if (std::memcmp(digest, e.sha256, 32) != 0) {
+                                    failed.store(true, std::memory_order_relaxed);
+                                    break;
                                 }
                             }
-                        };
-                        unsigned nt = (complete_in_win.size() < 16u) ? 1u : n_threads;
-                        if (nt <= 1u) {
-                            worker();
-                        } else {
-                            std::vector<std::thread> threads;
-                            threads.reserve(nt);
-                            for (unsigned t = 0; t < nt; ++t) threads.emplace_back(worker);
-                            for (auto& th : threads) th.join();
                         }
-                        if (failed.load(std::memory_order_relaxed)) return false;
+                    };
+                    unsigned nt = (complete_to_verify.size() < 16u) ? 1u : n_threads;
+                    if (nt <= 1u) {
+                        worker();
+                    } else {
+                        std::vector<std::thread> threads;
+                        threads.reserve(nt);
+                        for (unsigned t = 0; t < nt; ++t) threads.emplace_back(worker);
+                        for (auto& th : threads) th.join();
                     }
+                    if (failed.load(std::memory_order_relaxed)) return false;
                 }
+
                 off += to_read;
             }
-            // Handle any zero-byte trailing tensors at EOF
-            if (!skip_sha) {
-                if (!partials.empty()) return false;
-                while (ord_cursor < order.size()) {
-                    const auto& e = tmp_entries[order[ord_cursor++]];
-                    if (e.data_nbytes != 0u) return false;
+
+            if (!partials.empty()) return false;
+            while (ord_cursor < order.size()) {
+                const auto& e = tmp_entries[order[ord_cursor++]];
+                if (e.data_nbytes != 0u) return false;
+                const bool sk = is_section_skipped(e.section, opts.skip_section_mask);
+                const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
+                if (vf) {
                     uint8_t digest[32];
                     sha256_bytes_inline(nullptr, 0u, digest);
                     if (std::memcmp(digest, e.sha256, 32) != 0) return false;
+                    if (sk) ++tmp_skipped_verified;
                 }
             }
+
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
             (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
             fd.reset();
-            committed_slab = static_cast<uint8_t*>(dev_guard.release());
-            committed_is_device = true;
-        } else
-#endif
-        {
-            ScopedAlignedMem tmp_slab;
-            if (tmp_payload > 0) {
-                if (!tmp_slab.alloc(kPackAlign, tmp_payload)) return false;
-                auto* slab_bytes = static_cast<uint8_t*>(tmp_slab.ptr);
-
-                const size_t kChunk = 16ULL * 1024 * 1024; // 16 MiB multiple of 64 KiB
-                size_t off = 0;
-                while (off < tmp_payload) {
-                    size_t to_read = std::min(kChunk, tmp_payload - off);
-                    ssize_t r = ::pread(fd.fd, slab_bytes + off, to_read, static_cast<off_t>(tmp_hdr.data_offset + off));
-                    if (r <= 0) return false;
-                    off += static_cast<size_t>(r);
-                }
-            }
-#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
-            (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
-#endif
-            fd.reset();
-
-            // Verify stored per-tensor SHA-256 for EVERY tensor (both raw AND DTYPE_SCALE_HYB) before committing!
-            const auto* slab_base = static_cast<const uint8_t*>(tmp_slab.ptr);
-            if (!skip_sha && !tmp_entries.empty()) {
-                unsigned hw = std::thread::hardware_concurrency();
-                unsigned n_threads = (hw > 1u) ? std::min<unsigned>(hw, 16u) : 1u;
-                if (tmp_entries.size() < 64u) n_threads = 1u;
-                std::atomic<size_t> next_idx{0};
-                std::atomic<bool> failed{false};
-                auto worker = [&]() {
-                    while (!failed.load(std::memory_order_relaxed)) {
-                        size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= tmp_entries.size()) break;
-                        const auto& e = tmp_entries[i];
-                        const uint8_t* data_ptr = (e.data_nbytes > 0)
-                            ? (slab_base + static_cast<size_t>(e.data_offset - tmp_hdr.data_offset))
-                            : nullptr;
-                        if (e.dtype == DTYPE_SCALE_HYB) {
-                            if (!verify_scale_hybrid_sha256(
-                                    data_ptr, static_cast<size_t>(e.data_nbytes),
-                                    e.shape[0], e.shape[1], e.sha256)) {
-                                failed.store(true, std::memory_order_relaxed);
-                                break;
-                            }
-                        } else {
-                            uint8_t digest[32];
-                            sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
-                            if (std::memcmp(digest, e.sha256, 32) != 0) {
-                                failed.store(true, std::memory_order_relaxed);
-                                break;
-                            }
-                        }
-                    }
-                };
-                if (n_threads <= 1u) {
-                    worker();
-                } else {
-                    std::vector<std::thread> threads;
-                    threads.reserve(n_threads);
-                    for (unsigned t = 0; t < n_threads; ++t) threads.emplace_back(worker);
-                    for (auto& th : threads) th.join();
-                }
-                if (failed.load(std::memory_order_relaxed)) {
-                    return false;
-                }
-            }
-            committed_slab = static_cast<uint8_t*>(tmp_slab.release());
+#if defined(DS41_CUDA_MALLOC_SLAB)
+            committed_slab = use_cuda_slab
+                ? static_cast<uint8_t*>(dev_guard.release())
+                : static_cast<uint8_t*>(host_slab.release());
+            committed_is_device = use_cuda_slab;
+#else
+            (void)use_cuda_slab;
+            committed_slab = static_cast<uint8_t*>(host_slab.release());
             committed_is_device = false;
+#endif
         }
 
         // Commit validated state atomically!
@@ -648,10 +981,14 @@ bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
         }
         hdr_ = tmp_hdr;
         entries_ = std::move(tmp_entries);
+        slab_offsets_ = std::move(tmp_slab_offsets);
         name_map_ = std::move(tmp_map);
         slab_ = committed_slab;
         slab_is_device_ = committed_is_device;
-        payload_bytes_ = tmp_payload;
+        payload_bytes_ = committed_payload_bytes;
+        skip_section_mask_ = opts.skip_section_mask;
+        skipped_payload_bytes_ = tmp_skipped_bytes;
+        skipped_verified_tensors_ = tmp_skipped_verified;
 
         auto t1 = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(t1 - t0).count();
@@ -668,18 +1005,34 @@ const TensorEntry* PackVmmLoader::find(const std::string& name) const {
     return &entries_[it->second];
 }
 
+bool PackVmmLoader::is_tensor_skipped(const TensorEntry* e) const {
+    if (!e || skip_section_mask_ == 0u) return false;
+    return is_section_skipped(e->section, skip_section_mask_);
+}
+
 const uint8_t* PackVmmLoader::tensor_data(const TensorEntry* e) const {
     if (!e || !slab_ || e->data_offset < hdr_.data_offset) return nullptr;
-    return slab_ + (e->data_offset - hdr_.data_offset);
+    if (skip_section_mask_ == 0u) {
+        return slab_ + (e->data_offset - hdr_.data_offset);
+    }
+    if (entries_.empty() || e < entries_.data() || e >= entries_.data() + entries_.size()) {
+        return nullptr;
+    }
+    const size_t idx = static_cast<size_t>(e - entries_.data());
+    if (idx >= slab_offsets_.size()) return nullptr;
+    const size_t off = slab_offsets_[idx];
+    if (off == std::numeric_limits<size_t>::max()) return nullptr;
+    return slab_ + off;
 }
 
 bool PackVmmLoader::copy_tensor_to_host(const TensorEntry* e, std::vector<uint8_t>& out) const {
-    const uint8_t* ptr = tensor_data(e);
     if (!e) return false;
+    if (is_tensor_skipped(e)) return false;
     if (e->data_nbytes == 0u) {
         out.clear();
         return true;
     }
+    const uint8_t* ptr = tensor_data(e);
     if (!ptr) return false;
     out.resize(static_cast<size_t>(e->data_nbytes));
 #if defined(DS41_CUDA_MALLOC_SLAB)
@@ -689,6 +1042,154 @@ bool PackVmmLoader::copy_tensor_to_host(const TensorEntry* e, std::vector<uint8_
 #endif
     std::memcpy(out.data(), ptr, out.size());
     return true;
+}
+
+SectionSummary PackVmmLoader::section_summary(SectionKind sec) const {
+    SectionSummary s{};
+    for (const auto& e : entries_) {
+        if (e.section != static_cast<uint32_t>(sec)) continue;
+        ++s.total_tensors;
+        s.total_bytes += e.data_nbytes;
+        if (is_section_skipped(e.section, skip_section_mask_)) {
+            ++s.skipped_tensors;
+            s.skipped_bytes += e.data_nbytes;
+        } else {
+            ++s.loaded_tensors;
+            s.loaded_bytes += e.data_nbytes;
+        }
+    }
+    return s;
+}
+
+bool PackVmmLoader::validate_experts_bin(
+    const std::string& experts_bin_path,
+    ExpertsBinMeta& out,
+    bool require_9mib_align
+) const {
+    const uint8_t* expected_sha = (hdr_.version != 0u) ? hdr_.checkpoint_sha256 : nullptr;
+    return load_and_validate_experts_bin_meta(
+        experts_bin_path, expected_sha, out, require_9mib_align, true);
+}
+
+bool PackVmmLoader::load_and_validate_experts_bin_meta(
+    const std::string& experts_bin_path,
+    const uint8_t* expected_checkpoint_sha256,
+    ExpertsBinMeta& out,
+    bool require_9mib_align,
+    bool use_o_direct
+) {
+    try {
+        ScopedFd fd;
+        if (!open_pack_fd(experts_bin_path, use_o_direct, fd)) return false;
+
+        ScopedAlignedMem hdr_buf;
+        if (!hdr_buf.alloc(kPackAlign, kPackAlign)) return false;
+        const ssize_t n = ::pread(fd.fd, hdr_buf.ptr, kPackAlign, 0);
+        if (n < static_cast<ssize_t>(sizeof(ExpertsOrdHeader))) return false;
+
+        ExpertsOrdHeader hdr{};
+        std::memcpy(&hdr, hdr_buf.ptr, sizeof(ExpertsOrdHeader));
+        hdr_buf.reset();
+
+        if (std::memcmp(hdr.magic, kExpertsOrdMagic, 8) != 0) return false;
+        if (hdr.version != kExpertsOrdVersion) return false;
+        if (hdr.reserved0 != 0u) return false;
+        if (hdr.world_size == 0u || hdr.rank >= hdr.world_size) return false;
+        if (hdr.num_moe_layers == 0u || hdr.num_experts == 0u || hdr.num_experts > 65536u) return false;
+        if (hdr.expert_stride_bytes == 0ULL || (hdr.expert_stride_bytes % kPackAlign) != 0ULL) return false;
+        if (require_9mib_align && (hdr.expert_stride_bytes % kTp2ExpertSlotBytes) != 0ULL) return false;
+
+        if (expected_checkpoint_sha256 != nullptr) {
+            if (std::memcmp(hdr.checkpoint_sha256, expected_checkpoint_sha256, 32) != 0) return false;
+        }
+
+        uint64_t hot_bytes = 0ULL;
+        uint64_t map_elems = 0ULL;
+        uint64_t map_bytes = 0ULL;
+        uint64_t two_map_bytes = 0ULL;
+        uint64_t table_bytes = 0ULL;
+        uint64_t payload_bytes = 0ULL;
+        if (!checked_mul_u64(hdr.num_moe_layers, sizeof(uint32_t), hot_bytes)) return false;
+        if (!checked_mul_u64(hdr.num_moe_layers, hdr.num_experts, map_elems)) return false;
+        if (!checked_mul_u64(map_elems, sizeof(uint16_t), map_bytes)) return false;
+        if (!checked_mul_u64(map_bytes, 2ULL, two_map_bytes)) return false;
+        if (!checked_add_u64(hot_bytes, two_map_bytes, table_bytes)) return false;
+        if (!checked_mul_u64(map_elems, hdr.expert_stride_bytes, payload_bytes)) return false;
+
+        if (hdr.table_offset < sizeof(ExpertsOrdHeader)) return false;
+        uint64_t table_end = 0ULL;
+        if (!checked_add_u64(hdr.table_offset, table_bytes, table_end)) return false;
+        if (hdr.data_offset == 0ULL || (hdr.data_offset % kPackAlign) != 0ULL) return false;
+        if (hdr.data_offset < table_end) return false;
+
+        uint64_t expected_min_total = 0ULL;
+        if (!checked_add_u64(hdr.data_offset, payload_bytes, expected_min_total)) return false;
+        if ((hdr.total_file_bytes % kPackAlign) != 0ULL) return false;
+        if (hdr.total_file_bytes < expected_min_total) return false;
+
+        struct stat st_file{};
+        if (::fstat(fd.fd, &st_file) != 0 ||
+            st_file.st_size < 0 ||
+            static_cast<uint64_t>(st_file.st_size) < hdr.total_file_bytes) {
+            return false;
+        }
+
+        if (hdr.data_offset > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) return false;
+        ScopedAlignedMem tbl_buf;
+        if (!tbl_buf.alloc(kPackAlign, static_cast<size_t>(hdr.data_offset))) return false;
+
+        size_t got = 0u;
+        while (got < static_cast<size_t>(hdr.data_offset)) {
+            const ssize_t r = ::pread(
+                fd.fd,
+                static_cast<uint8_t*>(tbl_buf.ptr) + got,
+                static_cast<size_t>(hdr.data_offset) - got,
+                static_cast<off_t>(got));
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+
+        const uint8_t* table_ptr = static_cast<const uint8_t*>(tbl_buf.ptr) + hdr.table_offset;
+        uint8_t actual_table_sha[32];
+        sha256_bytes_inline(table_ptr, static_cast<size_t>(table_bytes), actual_table_sha);
+        if (std::memcmp(actual_table_sha, hdr.table_sha256, 32) != 0) {
+            return false;
+        }
+
+        ExpertsBinMeta tmp{};
+        tmp.hdr = hdr;
+        tmp.hot_count.resize(hdr.num_moe_layers);
+        tmp.disk_slot_of.resize(static_cast<size_t>(map_elems));
+        tmp.eid_of_disk_slot.resize(static_cast<size_t>(map_elems));
+
+        if (hot_bytes > 0ULL) {
+            std::memcpy(tmp.hot_count.data(), table_ptr, static_cast<size_t>(hot_bytes));
+        }
+        if (map_bytes > 0ULL) {
+            std::memcpy(tmp.disk_slot_of.data(), table_ptr + hot_bytes, static_cast<size_t>(map_bytes));
+            std::memcpy(tmp.eid_of_disk_slot.data(), table_ptr + hot_bytes + map_bytes, static_cast<size_t>(map_bytes));
+        }
+        tbl_buf.reset();
+
+        std::vector<uint8_t> seen(hdr.num_experts, 0u);
+        for (uint32_t l = 0u; l < hdr.num_moe_layers; ++l) {
+            if (tmp.hot_count[l] > hdr.num_experts) return false;
+            std::fill(seen.begin(), seen.end(), 0u);
+            const size_t base = static_cast<size_t>(l) * hdr.num_experts;
+            for (uint32_t slot = 0u; slot < hdr.num_experts; ++slot) {
+                const uint16_t eid = tmp.eid_of_disk_slot[base + slot];
+                if (eid >= hdr.num_experts) return false;
+                if (seen[eid]) return false;
+                seen[eid] = 1u;
+                if (tmp.disk_slot_of[base + eid] != slot) return false;
+            }
+        }
+
+        out = std::move(tmp);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace ds41::pack

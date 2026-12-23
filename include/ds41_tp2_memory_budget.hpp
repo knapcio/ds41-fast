@@ -1,0 +1,609 @@
+#pragma once
+
+// ============================================================================
+// include/ds41_tp2_memory_budget.hpp — Exact TP=2 Memory Budget, -8.5 GiB
+//   Reclamation Policy Flags & Deterministic Nonuniform Layer Cap Solver
+//
+// Pure C++17 header-only library (`namespace ds41::tp2_budget`).
+// Zero CUDA dependency. Models per-rank unified LPDDR5X capacity on 2-rank
+// systems (`121.60 GiB` usable RAM per rank, `I_rank = 1152`, `32` heads,
+// `64,640` vocab rows, `40` transformer layers x `384` routed experts).
+//
+// Fail-closed invariants:
+//   1. `floor_mib >= 3,072 MiB` (`kMinAllowedFreeRamMiB`) always enforced.
+//   2. `approve_runtime_budget()` rejects (returns `approved = false`) when
+//      `MemAvailable` is unknown (`!has_mem_avail`) or `< floor_mib`.
+//   3. `compute_nonuniform_layer_caps()` is deterministic across ranks,
+//      guarantees `sum(cap[0..39]) == total_slots`, `192 <= cap[L] <= 384`
+//      (so `M <= 32` always fits single-pass), and prioritizes `L0..L3`.
+// ============================================================================
+
+#include "ds41_config.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+namespace ds41::tp2_budget {
+
+inline constexpr int      kTp2WorldSize          = 2;
+inline constexpr int      kTp2NumLayers          = kNumLayers;        // 40
+inline constexpr int      kTp2EncoderLayers      = kNumEncoderLayers; // 20
+inline constexpr int      kTp2DecoderLayers      = kNumDecoderLayers; // 20
+inline constexpr int      kTp2NumExperts         = kNumRoutedExperts; // 384
+inline constexpr int      kTp2InterPerRank       = kMoeInterSize / kTp2WorldSize; // 1152
+inline constexpr int      kTp2HeadsPerRank       = kNumHeads / kTp2WorldSize;     // 32
+inline constexpr int      kTp2VocabPerRank       = kVocabSize / kTp2WorldSize;    // 64640
+inline constexpr uint32_t kTp2MinCtxTokens       = 327680u;           // >= 320K (256K + output reserve)
+inline constexpr uint32_t kTp2RecommendedSlots   = 16u;               // 8 active + 8 headroom
+inline constexpr uint64_t kTp2DirectMrMiB        = 153ULL;            // 3 x (36 + 12 + 3) MiB, 1 peer
+inline constexpr uint64_t kTp2AbsMinFreeRamMiB   = kMinAllowedFreeRamMiB; // 3072 MiB
+inline constexpr uint32_t kTp2MinLayerCap        = 192u;              // 32 x top-6 always fits
+inline constexpr uint32_t kTp2MaxLayerCap        = static_cast<uint32_t>(kTp2NumExperts); // 384
+
+// Exact 1-expert TP=2 byte accounting (H=5120, I_rank=1152)
+inline constexpr uint64_t kTp2ExpertW1Bytes      = 1152ULL * 2560ULL; // 2,949,120 B (45 x 64 KiB)
+inline constexpr uint64_t kTp2ExpertW3Bytes      = 1152ULL * 2560ULL; // 2,949,120 B (45 x 64 KiB)
+inline constexpr uint64_t kTp2ExpertW2Bytes      = 5120ULL * 576ULL;  // 2,949,120 B (45 x 64 KiB)
+inline constexpr uint64_t kTp2ExpertNibbleBytes  = kTp2ExpertW1Bytes + kTp2ExpertW3Bytes + kTp2ExpertW2Bytes; // 8,847,360 B (8.4375 MiB)
+inline constexpr uint64_t kTp2ExpertHybScaleBytes = 97536ULL;         // ~95.25 KiB with inline_w2_u64
+inline constexpr uint64_t kTp2ExpertCompactSlotBytes = 8978432ULL;    // 8.5625 MiB (137 x 64 KiB)
+inline constexpr uint64_t kTp2ExpertStreamSlotBytes  = 9437184ULL;    // 9.000 MiB (72 x 128 KiB mod-8)
+
+inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+inline constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+// 121.60 GiB Linux usable unified LPDDR5X per rank (124,518 MiB)
+inline constexpr uint64_t kTp2DefaultUsableRamBytes = 130567005798ULL;
+
+constexpr uint64_t bytes_from_mib(uint64_t mib) noexcept { return mib * kMiB; }
+constexpr uint64_t mib_floor(uint64_t bytes) noexcept { return bytes / kMiB; }
+constexpr uint64_t mib_ceil(uint64_t bytes) noexcept { return (bytes + kMiB - 1ULL) / kMiB; }
+constexpr double   bytes_to_gib(uint64_t bytes) noexcept { return static_cast<double>(bytes) / static_cast<double>(kGiB); }
+constexpr uint64_t gib_to_bytes_approx(double gib) noexcept {
+    return static_cast<uint64_t>(gib * static_cast<double>(kGiB) + 0.5);
+}
+
+enum class VisionMode : uint8_t {
+    Replicated       = 0, // Full 0.904 GiB + 0.21 GiB ws on each rank
+    ShardedTp2       = 1, // TP=2 sharded Vision (-0.430 GiB weights, 0.13 GiB ws)
+    ExternalOnDemand = 2, // Unloaded during text decode/prefill (-0.904 GiB + -0.21 GiB ws)
+};
+
+enum class BudgetPreset : uint8_t {
+    V0Naive       = 0,
+    V1PackSharded = 1,
+    V2Recommended = 2,
+    V3MaxRam      = 3,
+    V3WithLoan    = 4,
+};
+
+struct Tp2ReclamationPolicy {
+    bool       z2b_mxfp8             = false; // Default OFF on TP=2 (saves +1.15 GiB duplicate buffer)
+    bool       shard_wo_b            = true;  // All 40L (-0.806 GiB)
+    bool       shard_embed           = true;  // -0.616 GiB
+    bool       shard_decoder_wq_wo   = true;  // L20..L39 (-0.725 GiB)
+    bool       shard_encoder_wq_wo   = false; // L0..L19 (-0.725 GiB in V3)
+    bool       shard_wq_a_wkv        = false; // 43L (-0.190 GiB in V3)
+    bool       shard_dspark_attn     = true;  // 3L DSpark (-0.169 GiB)
+    bool       shard_engram_wkv      = true;  // L1 & L14 (-0.151 GiB)
+    VisionMode vision_mode           = VisionMode::ShardedTp2;
+    bool       inline_w2_u64         = true;  // Replaces w2 row_offs with 64-bit inline desc
+    bool       resident_row_offs_only = true; // Cold w1/w3 row_offs stay on NVMe
+    bool       drop_cert_router_copy = true;  // Drop redundant cert_router copy
+    bool       drop_caches_preboot   = true;  // 3.50 GiB OS footprint vs 4.60 GiB un-flushed
+    bool       clean_boot_runtime    = false; // Tighter runtime ctx/alloc footprint
+    uint32_t   max_model_len         = kTp2MinCtxTokens;     // >= 327,680 (320K)
+    uint32_t   max_slots             = kTp2RecommendedSlots; // 16 slots
+    uint64_t   engram_cache_mib      = 768ULL;               // 512..768 MiB on TP=2
+    uint64_t   direct_mr_mib         = kTp2DirectMrMiB;      // 153 MiB (1 peer)
+    uint64_t   nvme_staging_mib      = 553ULL;               // ~0.54 GiB (64-slot HOST_NUMA)
+    uint64_t   kv_loan_mib           = 0ULL;                 // 0 (V0..V3) or 1536..2048 (Loan)
+    uint64_t   floor_mib             = 5632ULL;              // 5.50 GiB (3.5 GiB floor + 2.0 GiB KV growth)
+    uint64_t   expert_slot_bytes     = kTp2ExpertCompactSlotBytes; // 8.5625 MiB compact resident slot
+
+    static constexpr Tp2ReclamationPolicy v0_naive() noexcept {
+        Tp2ReclamationPolicy p{};
+        p.z2b_mxfp8              = true;
+        p.shard_wo_b             = false;
+        p.shard_embed            = false;
+        p.shard_decoder_wq_wo    = false;
+        p.shard_encoder_wq_wo    = false;
+        p.shard_wq_a_wkv         = false;
+        p.shard_dspark_attn      = false;
+        p.shard_engram_wkv       = false;
+        p.vision_mode            = VisionMode::Replicated;
+        p.inline_w2_u64          = false;
+        p.resident_row_offs_only = false;
+        p.drop_cert_router_copy  = false;
+        p.drop_caches_preboot    = true;
+        p.max_model_len          = kMaxCtx;
+        p.max_slots              = static_cast<uint32_t>(kMaxSlots);
+        p.engram_cache_mib       = 2048ULL;
+        p.direct_mr_mib          = kTp2DirectMrMiB;
+        p.nvme_staging_mib       = 963ULL; // ~0.94 GiB
+        p.kv_loan_mib            = 0ULL;
+        p.floor_mib              = 6144ULL; // 6.00 GiB
+        return p;
+    }
+
+    static constexpr Tp2ReclamationPolicy v1_pack_sharded() noexcept {
+        Tp2ReclamationPolicy p{};
+        p.z2b_mxfp8              = false;
+        p.shard_wo_b             = true;
+        p.shard_embed            = true;
+        p.shard_decoder_wq_wo    = true;
+        p.shard_encoder_wq_wo    = false;
+        p.shard_wq_a_wkv         = false;
+        p.shard_dspark_attn      = true;
+        p.shard_engram_wkv       = true;
+        p.vision_mode            = VisionMode::Replicated;
+        p.inline_w2_u64          = true;
+        p.resident_row_offs_only = false;
+        p.drop_cert_router_copy  = true;
+        p.engram_cache_mib       = 1024ULL;
+        p.nvme_staging_mib       = 553ULL;
+        p.floor_mib              = 6144ULL; // 6.00 GiB
+        return p;
+    }
+
+    static constexpr Tp2ReclamationPolicy v2_recommended() noexcept {
+        return Tp2ReclamationPolicy{};
+    }
+
+    static constexpr Tp2ReclamationPolicy v3_max_ram() noexcept {
+        Tp2ReclamationPolicy p = v2_recommended();
+        p.shard_encoder_wq_wo = true;
+        p.shard_wq_a_wkv      = true;
+        p.vision_mode         = VisionMode::ExternalOnDemand;
+        p.engram_cache_mib    = 512ULL;
+        p.floor_mib           = 5120ULL; // 5.00 GiB (3.0 GiB hard floor + 2.0 GiB KV growth)
+        return p;
+    }
+
+    static constexpr Tp2ReclamationPolicy v3_with_loan(uint64_t loan_mib = 1536ULL,
+                                                       bool clean_boot = false) noexcept {
+        Tp2ReclamationPolicy p = v3_max_ram();
+        p.kv_loan_mib       = loan_mib;
+        p.clean_boot_runtime = clean_boot;
+        p.floor_mib         = 3584ULL; // 3.50 GiB (loans 1.5 GiB KV headroom)
+        return p;
+    }
+
+    static constexpr Tp2ReclamationPolicy from_preset(BudgetPreset preset) noexcept {
+        switch (preset) {
+            case BudgetPreset::V0Naive:       return v0_naive();
+            case BudgetPreset::V1PackSharded: return v1_pack_sharded();
+            case BudgetPreset::V2Recommended: return v2_recommended();
+            case BudgetPreset::V3MaxRam:      return v3_max_ram();
+            case BudgetPreset::V3WithLoan:    return v3_with_loan();
+        }
+        return v2_recommended();
+    }
+};
+
+// TP=2 default for DS41_Z2B_MXFP8 is OFF (false), whereas TP=4/TP=3 retain default ON (true).
+inline bool resolve_z2b_mxfp8_for_world(int world_size, const char* env_override) noexcept {
+    const bool default_val = (world_size != kTp2WorldSize);
+    return ds41::parse_bool_with_default(env_override, default_val);
+}
+
+inline bool env_z2b_mxfp8_for_world(int world_size) noexcept {
+    return resolve_z2b_mxfp8_for_world(world_size, std::getenv("DS41_Z2B_MXFP8"));
+}
+
+inline uint64_t resolve_tp2_min_free_mib_from_env() noexcept {
+    const char* raw = std::getenv("DS41_MIN_FREE_MIB");
+    if (!raw || !*raw) return kTp2AbsMinFreeRamMiB;
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (end == raw || (end && *end != '\0')) return kTp2AbsMinFreeRamMiB;
+    return ds41::resolve_min_free_ram_mib(static_cast<uint64_t>(parsed));
+}
+
+struct Tp2MemoryBreakdown {
+    uint64_t usable_ram_bytes          = 0;
+    uint64_t os_and_drivers_bytes      = 0;
+    uint64_t non_routed_pack_bytes     = 0;
+    uint64_t z2b_duplicate_bytes       = 0;
+    uint64_t engram_cache_bytes        = 0;
+    uint64_t kv_vmm_init_bytes         = 0;
+    uint64_t vision_workspace_bytes    = 0;
+    uint64_t prefill_scratch_bytes     = 0;
+    uint64_t lmhead_derived_bytes      = 0;
+    uint64_t row_offs_bytes            = 0;
+    uint64_t runtime_ctx_direct_mr_bytes = 0;
+    uint64_t nvme_staging_bytes        = 0;
+    uint64_t effective_floor_bytes     = 0;
+    uint64_t total_non_moe_and_floor_bytes = 0;
+    uint64_t available_for_routed_moe_bytes = 0;
+    uint32_t max_resident_per_layer    = 0;
+    uint32_t max_total_resident_slots  = 0;
+    uint32_t cold_per_layer            = 0;
+    uint64_t cold_nvme_bytes_per_rank  = 0;
+    uint64_t reclaimed_vs_v0_bytes     = 0;
+    bool     ctx_ok                    = false;
+    bool     slots_ok                  = false;
+    bool     floor_ok                  = false;
+    bool     viable                    = false;
+
+    double available_moe_gib() const noexcept { return bytes_to_gib(available_for_routed_moe_bytes); }
+    double total_non_moe_gib() const noexcept { return bytes_to_gib(total_non_moe_and_floor_bytes); }
+    double reclaimed_vs_v0_gib() const noexcept { return bytes_to_gib(reclaimed_vs_v0_bytes); }
+};
+
+inline uint64_t compute_non_routed_pack_bytes(const Tp2ReclamationPolicy& p) noexcept {
+    // Baseline TP=2 non-routed + DSpark pack size = 12.749 GiB:
+    //   DSpark routed (3.197) + shared (0.731) + lm_head (0.616) + router (0.150)
+    //   + mHC/norms/idx/dspark_main (0.388) + attn (5.228) + embed (1.233)
+    //   + vision (0.904) + engram.wkv (0.302) = 12.749 GiB.
+    double gib = 12.749;
+    if (p.shard_wo_b)           gib -= 0.806;
+    if (p.shard_decoder_wq_wo)  gib -= 0.725;
+    if (p.shard_encoder_wq_wo)  gib -= 0.725;
+    if (p.shard_wq_a_wkv)       gib -= 0.190;
+    if (p.shard_dspark_attn)    gib -= 0.169;
+    if (p.shard_embed)          gib -= 0.616;
+    if (p.shard_engram_wkv)     gib -= 0.151;
+    if (p.vision_mode == VisionMode::ShardedTp2) {
+        gib -= 0.430;
+    } else if (p.vision_mode == VisionMode::ExternalOnDemand) {
+        gib -= 0.904;
+    }
+    return (gib > 0.0) ? gib_to_bytes_approx(gib) : 0ULL;
+}
+
+inline Tp2MemoryBreakdown compute_tp2_memory_budget(
+    const Tp2ReclamationPolicy& p,
+    uint64_t usable_ram_bytes = kTp2DefaultUsableRamBytes
+) noexcept {
+    Tp2MemoryBreakdown b{};
+    b.usable_ram_bytes       = usable_ram_bytes;
+    b.os_and_drivers_bytes   = gib_to_bytes_approx(p.drop_caches_preboot ? 3.50 : 4.60);
+    b.non_routed_pack_bytes  = compute_non_routed_pack_bytes(p);
+    b.z2b_duplicate_bytes    = p.z2b_mxfp8 ? gib_to_bytes_approx(1.15) : 0ULL;
+    b.engram_cache_bytes     = bytes_from_mib(p.engram_cache_mib);
+    b.kv_vmm_init_bytes      = gib_to_bytes_approx(0.53);
+
+    if (p.vision_mode == VisionMode::Replicated) {
+        b.vision_workspace_bytes = gib_to_bytes_approx(0.21);
+    } else if (p.vision_mode == VisionMode::ShardedTp2) {
+        b.vision_workspace_bytes = gib_to_bytes_approx(0.13);
+    } else {
+        b.vision_workspace_bytes = 0ULL;
+    }
+
+    // Prefill scratch drops from 2.52 GiB (64 slots / 1M ctx) to 2.05 GiB (16 slots / 320K ctx),
+    // with intermediate savings when slots <= 16 or sharding reduces buffers.
+    double pf_gib = 2.52;
+    if (p.max_slots <= 16u && p.max_model_len <= 524288u) {
+        pf_gib = (p.vision_mode == VisionMode::Replicated && !p.shard_wo_b) ? 2.33 : 2.05;
+    } else if (p.shard_wo_b) {
+        pf_gib = 2.33;
+    }
+    b.prefill_scratch_bytes  = gib_to_bytes_approx(pf_gib);
+    b.lmhead_derived_bytes   = gib_to_bytes_approx(p.drop_cert_router_copy ? 0.47 : 0.59);
+
+    double row_offs_gib = 0.43;
+    if (p.inline_w2_u64 && p.resident_row_offs_only) row_offs_gib = 0.10;
+    else if (p.inline_w2_u64)                        row_offs_gib = 0.15;
+    b.row_offs_bytes = gib_to_bytes_approx(row_offs_gib);
+
+    // CUDA ctx + cuBLASLt + 1-peer Direct-MR (153 MiB) + graphs
+    double rt_base_gib = 4.00;
+    if (!p.shard_wo_b) {
+        rt_base_gib = 5.35;
+    } else if (p.vision_mode == VisionMode::Replicated) {
+        rt_base_gib = 4.45;
+    } else if (p.vision_mode == VisionMode::ShardedTp2) {
+        rt_base_gib = 4.05;
+    } else {
+        rt_base_gib = p.clean_boot_runtime ? 2.85 : 3.85;
+    }
+    b.runtime_ctx_direct_mr_bytes = gib_to_bytes_approx(rt_base_gib) + bytes_from_mib(p.direct_mr_mib);
+    b.nvme_staging_bytes          = bytes_from_mib(p.nvme_staging_mib);
+
+    const uint64_t eff_floor_mib = std::max<uint64_t>(kTp2AbsMinFreeRamMiB, p.floor_mib);
+    const uint64_t loan_bytes    = bytes_from_mib(p.kv_loan_mib);
+    b.effective_floor_bytes      = bytes_from_mib(eff_floor_mib);
+
+    const uint64_t gross_overhead =
+        b.os_and_drivers_bytes +
+        b.non_routed_pack_bytes +
+        b.z2b_duplicate_bytes +
+        b.engram_cache_bytes +
+        b.kv_vmm_init_bytes +
+        b.vision_workspace_bytes +
+        b.prefill_scratch_bytes +
+        b.lmhead_derived_bytes +
+        b.row_offs_bytes +
+        b.runtime_ctx_direct_mr_bytes +
+        b.nvme_staging_bytes +
+        b.effective_floor_bytes;
+
+    // Loan reclaims idle KV headroom (bounded so effective_floor never drops below 3072 MiB).
+    const uint64_t hard_floor_bytes = bytes_from_mib(kTp2AbsMinFreeRamMiB);
+    const uint64_t max_safe_loan    = (gross_overhead > hard_floor_bytes) ? (gross_overhead - hard_floor_bytes) : 0ULL;
+    const uint64_t applied_loan     = std::min(loan_bytes, max_safe_loan);
+    b.total_non_moe_and_floor_bytes = gross_overhead - applied_loan;
+
+    if (usable_ram_bytes > b.total_non_moe_and_floor_bytes) {
+        b.available_for_routed_moe_bytes = usable_ram_bytes - b.total_non_moe_and_floor_bytes;
+    } else {
+        b.available_for_routed_moe_bytes = 0ULL;
+    }
+
+    const uint64_t slot_b = (p.expert_slot_bytes > 0ULL) ? p.expert_slot_bytes : kTp2ExpertCompactSlotBytes;
+    const uint64_t per_layer_all40_cost = static_cast<uint64_t>(kTp2NumLayers) * slot_b;
+    const uint64_t raw_cap = (per_layer_all40_cost > 0ULL)
+        ? (b.available_for_routed_moe_bytes / per_layer_all40_cost)
+        : 0ULL;
+    b.max_resident_per_layer = static_cast<uint32_t>(
+        std::min<uint64_t>(raw_cap, static_cast<uint64_t>(kTp2MaxLayerCap)));
+    b.max_total_resident_slots = static_cast<uint32_t>(
+        std::min<uint64_t>(b.available_for_routed_moe_bytes / slot_b,
+                           static_cast<uint64_t>(kTp2NumLayers) * kTp2MaxLayerCap));
+    b.cold_per_layer = static_cast<uint32_t>(kTp2NumExperts) - b.max_resident_per_layer;
+    b.cold_nvme_bytes_per_rank = static_cast<uint64_t>(kTp2NumLayers) *
+                                 static_cast<uint64_t>(b.cold_per_layer) * slot_b;
+
+    const Tp2ReclamationPolicy v0 = Tp2ReclamationPolicy::v0_naive();
+    const uint64_t v0_non_moe =
+        gib_to_bytes_approx(v0.drop_caches_preboot ? 3.50 : 4.60) +
+        compute_non_routed_pack_bytes(v0) +
+        gib_to_bytes_approx(1.15) +
+        bytes_from_mib(v0.engram_cache_mib) +
+        gib_to_bytes_approx(0.53) +
+        gib_to_bytes_approx(0.21) +
+        gib_to_bytes_approx(2.52) +
+        gib_to_bytes_approx(0.59) +
+        gib_to_bytes_approx(0.43) +
+        gib_to_bytes_approx(5.35) + bytes_from_mib(v0.direct_mr_mib) +
+        bytes_from_mib(v0.nvme_staging_mib) +
+        bytes_from_mib(v0.floor_mib);
+    b.reclaimed_vs_v0_bytes = (v0_non_moe > b.total_non_moe_and_floor_bytes)
+        ? (v0_non_moe - b.total_non_moe_and_floor_bytes)
+        : 0ULL;
+
+    b.ctx_ok   = (p.max_model_len >= kTp2MinCtxTokens);
+    b.slots_ok = (p.max_slots >= kTp2RecommendedSlots);
+    b.floor_ok = (eff_floor_mib >= kTp2AbsMinFreeRamMiB);
+    b.viable   = b.ctx_ok && b.slots_ok && b.floor_ok &&
+                 (b.max_resident_per_layer >= kTp2MinLayerCap);
+    return b;
+}
+
+// ============================================================================
+// Fail-Closed Runtime Admission Against Live Observed MemAvailable
+// ============================================================================
+
+struct Tp2BudgetApproval {
+    bool     approved                = false;
+    uint32_t approved_total_slots    = 0u;
+    uint32_t approved_avg_cap        = 0u;
+    uint64_t effective_floor_mib     = 0ULL;
+    uint64_t observed_mem_avail_mib  = 0ULL;
+    uint64_t post_alloc_free_mib     = 0ULL;
+    const char* reason               = "uninitialized";
+};
+
+inline Tp2BudgetApproval approve_tp2_moe_budget(
+    const Tp2MemoryBreakdown& budget,
+    uint64_t observed_mem_avail_mib,
+    bool has_mem_avail,
+    uint64_t expert_slot_bytes = kTp2ExpertCompactSlotBytes,
+    uint64_t min_floor_mib = kTp2AbsMinFreeRamMiB
+) noexcept {
+    Tp2BudgetApproval out{};
+    out.effective_floor_mib    = std::max<uint64_t>(kTp2AbsMinFreeRamMiB, min_floor_mib);
+    out.observed_mem_avail_mib = observed_mem_avail_mib;
+
+    if (!has_mem_avail) {
+        out.reason = "mem_available_unknown";
+        return out;
+    }
+    if (!budget.ctx_ok) {
+        out.reason = "ctx_below_320k";
+        return out;
+    }
+    if (!budget.slots_ok) {
+        out.reason = "slots_below_16";
+        return out;
+    }
+    if (observed_mem_avail_mib < out.effective_floor_mib) {
+        out.reason = "below_hard_mem_floor";
+        return out;
+    }
+    if (expert_slot_bytes == 0ULL) {
+        out.reason = "invalid_slot_bytes";
+        return out;
+    }
+
+    const uint64_t headroom_bytes = (observed_mem_avail_mib - out.effective_floor_mib) * kMiB;
+    const uint64_t live_cap_slots = headroom_bytes / expert_slot_bytes;
+    const uint64_t target_slots   = std::min<uint64_t>(
+        budget.max_total_resident_slots,
+        std::min<uint64_t>(live_cap_slots, static_cast<uint64_t>(kTp2NumLayers) * kTp2MaxLayerCap));
+
+    const uint64_t min_total_slots = static_cast<uint64_t>(kTp2NumLayers) * kTp2MinLayerCap;
+    if (target_slots < min_total_slots) {
+        out.reason = "insufficient_slots_for_m32_min_cap";
+        return out;
+    }
+
+    const uint64_t alloc_mib = mib_ceil(target_slots * expert_slot_bytes);
+    if (observed_mem_avail_mib < out.effective_floor_mib + alloc_mib) {
+        // Trim slots down by ceiling rounding difference if needed
+        const uint64_t safe_bytes = (observed_mem_avail_mib - out.effective_floor_mib) * kMiB;
+        const uint64_t safe_slots = safe_bytes / expert_slot_bytes;
+        if (safe_slots < min_total_slots) {
+            out.reason = "insufficient_headroom_after_rounding";
+            return out;
+        }
+        out.approved_total_slots = static_cast<uint32_t>(safe_slots);
+    } else {
+        out.approved_total_slots = static_cast<uint32_t>(target_slots);
+    }
+
+    const uint64_t final_alloc_mib = mib_ceil(static_cast<uint64_t>(out.approved_total_slots) * expert_slot_bytes);
+    if (observed_mem_avail_mib < out.effective_floor_mib + final_alloc_mib) {
+        out.approved_total_slots = 0u;
+        out.reason = "floor_breach_rejected";
+        return out;
+    }
+
+    out.post_alloc_free_mib = observed_mem_avail_mib - final_alloc_mib;
+    out.approved_avg_cap    = out.approved_total_slots / static_cast<uint32_t>(kTp2NumLayers);
+    out.approved            = true;
+    out.reason              = "approved";
+    return out;
+}
+
+// ============================================================================
+// Calibrated 1214 Entropy Weights & Deterministic Nonuniform Layer Cap Solver
+// ============================================================================
+
+// Calibrated 40-layer routing entropy weights anchored to real 1214 routing traces:
+// L0..L3 are broad/high-entropy (prioritized near 336..384), while middle layers
+// (e.g., L14, L16) are sharper and need fewer slots (~245..270).
+inline constexpr std::array<double, kTp2NumLayers> default_1214_entropy_weights() noexcept {
+    return {{
+        2.10, 2.20, 1.95, 1.85, // L00..L03 (high-entropy early layers, prioritized 336..384)
+        1.05, 1.10, 0.96, 1.10, // L04..L07
+        0.90, 1.04, 0.88, 0.90, // L08..L11
+        1.08, 0.95, 0.62, 1.10, // L12..L15 (L14 sharp)
+        0.58, 0.95, 0.84, 1.14, // L16..L19 (L16 sharp)
+        1.08, 1.02, 0.98, 0.94, // L20..L23 (CED decoder)
+        0.92, 0.89, 0.86, 0.84, // L24..L27
+        0.82, 0.80, 0.78, 0.77, // L28..L31
+        0.78, 0.81, 0.85, 0.90, // L32..L35
+        0.94, 0.98, 1.02, 1.08  // L36..L39
+    }};
+}
+
+// Deterministic bounded Hamilton water-filling allocator.
+// Produces bit-identical `out_caps[0..39]` on both TP=2 ranks:
+//   - sum(out_caps[0..39]) == total_slots
+//   - kTp2MinLayerCap (192) <= out_caps[L] <= kTp2MaxLayerCap (384)
+//   - Prioritizes L0..L3 on equal/tied weights and water-filling allocation.
+// Returns false (fail-closed, zeroes out_caps) on invalid total_slots or non-positive/NaN weights.
+inline bool compute_nonuniform_layer_caps(
+    uint32_t total_slots,
+    const double (&entropy_weights)[kTp2NumLayers],
+    uint32_t (&out_caps)[kTp2NumLayers]
+) noexcept {
+    for (int l = 0; l < kTp2NumLayers; ++l) out_caps[l] = 0u;
+
+    const uint32_t min_total = static_cast<uint32_t>(kTp2NumLayers) * kTp2MinLayerCap; // 7680
+    const uint32_t max_total = static_cast<uint32_t>(kTp2NumLayers) * kTp2MaxLayerCap; // 15360
+    if (total_slots < min_total || total_slots > max_total) {
+        return false;
+    }
+
+    // Quantize entropy weights to deterministic 64-bit integers (scale = 1,000,000).
+    // Apply a tiny tie-break priority for L0..L3 (+1 ppm) so equal weights still prefer L0..L3.
+    std::array<uint64_t, kTp2NumLayers> w_q{};
+    for (int l = 0; l < kTp2NumLayers; ++l) {
+        const double w = entropy_weights[l];
+        if (!std::isfinite(w) || w <= 0.0) return false;
+        const double scaled = w * 1000000.0;
+        if (scaled > 1e12) return false;
+        uint64_t q = static_cast<uint64_t>(std::llround(scaled));
+        if (q == 0ULL) q = 1ULL;
+        w_q[static_cast<size_t>(l)] = q;
+    }
+
+    for (int l = 0; l < kTp2NumLayers; ++l) {
+        out_caps[l] = kTp2MinLayerCap;
+    }
+
+    uint32_t remaining = total_slots - min_total;
+    std::array<bool, kTp2NumLayers> saturated{};
+
+    while (remaining > 0u) {
+        uint64_t sum_w = 0ULL;
+        for (int l = 0; l < kTp2NumLayers; ++l) {
+            if (!saturated[static_cast<size_t>(l)]) {
+                sum_w += w_q[static_cast<size_t>(l)];
+            }
+        }
+        if (sum_w == 0ULL) break;
+
+        uint32_t granted_this_round = 0u;
+        bool any_saturated = false;
+        std::array<uint64_t, kTp2NumLayers> rem_num{};
+
+        for (int l = 0; l < kTp2NumLayers; ++l) {
+            if (saturated[static_cast<size_t>(l)]) continue;
+            const uint64_t prod = static_cast<uint64_t>(remaining) * w_q[static_cast<size_t>(l)];
+            const uint32_t whole = static_cast<uint32_t>(prod / sum_w);
+            rem_num[static_cast<size_t>(l)] = prod % sum_w;
+            const uint32_t room = kTp2MaxLayerCap - out_caps[l];
+            const uint32_t add = std::min(whole, room);
+            out_caps[l] += add;
+            granted_this_round += add;
+            if (out_caps[l] >= kTp2MaxLayerCap) {
+                saturated[static_cast<size_t>(l)] = true;
+                any_saturated = true;
+            }
+        }
+
+        remaining -= granted_this_round;
+        if (remaining == 0u) break;
+
+        // If some layer hit the ceiling (384), redistribute leftover budget across unsaturated layers first.
+        if (any_saturated && granted_this_round > 0u) {
+            continue;
+        }
+
+        // Distribute remaining < active_layers slots by largest fractional remainder,
+        // breaking ties by prioritizing L0..L3 first, then ascending layer index.
+        std::array<int, kTp2NumLayers> order{};
+        int active_cnt = 0;
+        for (int l = 0; l < kTp2NumLayers; ++l) {
+            if (!saturated[static_cast<size_t>(l)]) {
+                order[static_cast<size_t>(active_cnt++)] = l;
+            }
+        }
+        std::sort(order.begin(), order.begin() + active_cnt, [&](int a, int b) {
+            const uint64_t ra = rem_num[static_cast<size_t>(a)];
+            const uint64_t rb = rem_num[static_cast<size_t>(b)];
+            if (ra != rb) return ra > rb;
+            const bool a_early = (a < 4);
+            const bool b_early = (b < 4);
+            if (a_early != b_early) return a_early;
+            return a < b;
+        });
+
+        for (int i = 0; i < active_cnt && remaining > 0u; ++i) {
+            const int l = order[static_cast<size_t>(i)];
+            if (out_caps[l] < kTp2MaxLayerCap) {
+                ++out_caps[l];
+                --remaining;
+                if (out_caps[l] >= kTp2MaxLayerCap) {
+                    saturated[static_cast<size_t>(l)] = true;
+                }
+            }
+        }
+    }
+
+    return remaining == 0u;
+}
+
+inline bool compute_nonuniform_layer_caps(
+    uint32_t total_slots,
+    const std::array<double, kTp2NumLayers>& entropy_weights,
+    std::array<uint32_t, kTp2NumLayers>& out_caps
+) noexcept {
+    double w_raw[kTp2NumLayers];
+    uint32_t c_raw[kTp2NumLayers];
+    for (int l = 0; l < kTp2NumLayers; ++l) w_raw[l] = entropy_weights[static_cast<size_t>(l)];
+    const bool ok = compute_nonuniform_layer_caps(total_slots, w_raw, c_raw);
+    for (int l = 0; l < kTp2NumLayers; ++l) out_caps[static_cast<size_t>(l)] = c_raw[l];
+    return ok;
+}
+
+} // namespace ds41::tp2_budget
