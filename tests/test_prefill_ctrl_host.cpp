@@ -179,6 +179,11 @@ public:
 
     bool is_active() const noexcept { return connected_ && world_size_ > 1; }
     bool rdma_ctrl_active() const noexcept { return sparknet_.active() || peer_links_[rank_ == 0 ? 1u : 0u] != nullptr; }
+    ds41::ctrl::RdmaCtrlState rdma_ctrl_state() const noexcept {
+        return rdma_ctrl_active() ? ds41::ctrl::RdmaCtrlState::ActiveHealthy
+                                  : ds41::ctrl::RdmaCtrlState::DisabledByConfig;
+    }
+    void abort_after_rdma_ctrl_fault(const char*) noexcept { poison_and_abort_ctrl(); }
     size_t rdma_ctrl_max_payload() const noexcept {
         return sparknet_.active() ? kSparknetSlotPayload : ds41::ctrl::kRdmaCtrlMaxPayloadBytes;
     }

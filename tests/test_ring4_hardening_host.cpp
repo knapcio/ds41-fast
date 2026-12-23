@@ -12,6 +12,7 @@
 // ============================================================================
 
 #include "ds41_ctrl_fastpath.hpp"
+#include "ds41_prefill_ctrl.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_kv_vmm.hpp"
 #include "ds41_rdma.hpp"
@@ -361,6 +362,11 @@ struct Rank0Ctrl {
 
     bool is_active() const noexcept { return true; }
     size_t rdma_ctrl_max_payload() const noexcept { return RelayCtrlMesh::kCtrlMaxPayloadBytes; }
+    bool broadcast_ctrl_burst(
+        const void*, size_t, uint32_t, const std::chrono::steady_clock::time_point*
+    ) {
+        return false;
+    }
 
 #include "ring4_ctrl_methods.inc"
 
@@ -368,6 +374,7 @@ struct Rank0Ctrl {
     int world_size_ = 4;
     std::atomic<bool> poisoned_{false};
     bool rdma_ctrl_enabled_ = true; // agreed at startup
+    bool roce_prefill_ctrl_ = false;
     bool tcp_barrier_needed_ = false;
     uint32_t rdma_tx_seq_ = 0u;
     uint32_t unacked_rdma_ctrl_ = 0u;

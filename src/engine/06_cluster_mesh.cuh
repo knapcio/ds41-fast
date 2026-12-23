@@ -2163,15 +2163,21 @@ public:
             prof_->ctrl_bcast_calls++;
         }
 
+        const ds41::ctrl::RdmaCtrlState rdma_state = rdma_ctrl_state();
+        if (rdma_state == ds41::ctrl::RdmaCtrlState::NegotiatedButFailed) {
+            abort_after_rdma_ctrl_fault("before a command");
+            return false;
+        }
         if (const uint32_t frames = ds41::prefill_ctrl::plan_burst(
-                roce_prefill_ctrl_ && allow_burst, rdma_ctrl_active(), force_tcp, tcp_barrier_needed_, len,
+                roce_prefill_ctrl_ && allow_burst, rdma_state == ds41::ctrl::RdmaCtrlState::ActiveHealthy,
+                force_tcp, tcp_barrier_needed_, len,
                 rdma_ctrl_max_payload(), unacked_rdma_ctrl_);
             frames > 0u) {
             return broadcast_ctrl_burst(data, len, frames, deadline);
         }
 
         const ds41::ctrl::CtrlSendPlan plan = ds41::ctrl::plan_ctrl_send(
-            rdma_ctrl_state(), len, unacked_rdma_ctrl_, force_tcp, rdma_ctrl_max_payload());
+            rdma_state, len, unacked_rdma_ctrl_, force_tcp, rdma_ctrl_max_payload());
         if (plan.fail_closed) {
             abort_after_rdma_ctrl_fault("before a command");
             return false;

@@ -832,6 +832,7 @@ $(RING4_HARDENING_GEN)/ring4_ctrl_methods.inc: src/engine/06_cluster_mesh.cuh te
 		'void log_ctrl_send_failure(' \
 		'void note_collective_sync()' \
 		'void poison_and_abort_ctrl()' \
+		'bool send_rdma_ctrl_message(' \
 		'bool broadcast_ctrl_packet('
 
 $(BUILD)/test_ring4_hardening_host: $(RING4_HARDENING_DEPS) $(BUILD)/host/src/gpu_direct_ring.o | $(BUILD)
