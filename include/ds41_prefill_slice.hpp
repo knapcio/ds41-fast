@@ -365,17 +365,21 @@ enum TestBits : int {
     kTestPoison   = 2, // park everything, overwrite all scratch, restore: finds state missing from the live set
 };
 
+// Default of DS41_PREFILL_SLICE_GRACE_MS: longer than a cold 16,384-token prompt takes, shorter than one of
+// 32,768 tokens. Three ranks need 1.4 to 1.6 s for the short one, four ranks 1.0 to 1.3 s.
+inline constexpr int default_grace_ms(int world_size) noexcept { return world_size == 3 ? 1900 : 1500; }
+
 struct Config {
     bool enabled = false;     // DS41_PREFILL_SLICE: follows DS41_PREFILL_SLICE_ADAPTIVE when unset (default 1)
     bool adaptive = false;    // DS41_PREFILL_SLICE_ADAPTIVE: inverse chunk-width layer slicing (default 1)
     int gap_ms = 250;         // DS41_PREFILL_SLICE_GAP_MS: largest visible pause of a resident stream
-    int grace_ms = 1500;      // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
+    int grace_ms = default_grace_ms(kWorldSize); // DS41_PREFILL_SLICE_GRACE_MS: a prompt that finishes within this many ms
                               // of its start is never interrupted, whatever the gap target says
     int min_rows = 2048;      // DS41_PREFILL_SLICE_MIN_ROWS
     uint32_t force_mask = 0u; // DS41_PREFILL_SLICE_FORCE: fixed mask, also without decoders (tests)
     bool log = false;         // DS41_PREFILL_SLICE_LOG: one line per sliced chunk
 
-    static Config from_env() noexcept {
+    static Config from_env(int world_size = kWorldSize) noexcept {
         Config c{};
         if (env_has_nonblank("DS41_PREFILL_SLICE_ADAPTIVE")) {
             c.adaptive = env_int("DS41_PREFILL_SLICE_ADAPTIVE", 0, 0, 1) != 0;
@@ -389,7 +393,7 @@ struct Config {
         }
         if (!c.enabled) c.adaptive = false;
         c.gap_ms = env_int("DS41_PREFILL_SLICE_GAP_MS", 250, 60, 5000);
-        c.grace_ms = env_int("DS41_PREFILL_SLICE_GRACE_MS", 1500, 0, 5000);
+        c.grace_ms = env_int("DS41_PREFILL_SLICE_GRACE_MS", default_grace_ms(world_size), 0, 5000);
         c.min_rows = env_int("DS41_PREFILL_SLICE_MIN_ROWS", 2048, 1025, 1 << 20);
         c.force_mask = uint32_t(env_int("DS41_PREFILL_SLICE_FORCE", 0, 0, int(kCutMaskAll))) & kCutMaskAll;
         c.log = env_int("DS41_PREFILL_SLICE_LOG", 0, 0, 1) != 0;

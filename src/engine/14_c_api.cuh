@@ -79,6 +79,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
         } eng{new ds41_engine_t()};
         eng->cfg = *cfg;
+        eng->slice.cfg = ds41::prefill_slice::Config::from_env(static_cast<int>(cfg->world_size));
 
         if (has_glp) {
             std::string glp_err;

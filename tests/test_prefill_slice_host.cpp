@@ -116,6 +116,23 @@ static void test_policy() {
     cfg.grace_ms = 1500;
     CHECK(ps::in_grace(cfg, cost, 0, {16384, true, true, 0}, 0.0));
     CHECK(!ps::in_grace(cfg, cost, 0, big, 0.0));
+    // Three ranks: a cold 16K prompt takes 1.4 to 1.6 s, so 1500 ms could stop it half way. 1900 ms covers it,
+    // also when measured again between two layers, and 32K is still sliced.
+    CHECK(ps::default_grace_ms(4) == 1500 && ps::default_grace_ms(3) == 1900);
+    for (double total : {1400.0, 1600.0}) {
+        ps::CostModel tp3{};
+        tp3.layer_ms_16k = (total - tp3.start_ms - tp3.tail_ms) / 20.0;
+        const ps::Chunk prompt{16384, true, true, 0};
+        ps::Config c3{};
+        c3.grace_ms = ps::default_grace_ms(3);
+        CHECK(std::abs(ps::remaining_ms(tp3, 0, prompt) - total) < 1e-6);
+        CHECK(ps::in_grace(cfg, tp3, 0, prompt, 0.0) == (total <= 1500.0));
+        for (int layer = 0; layer <= ps::kMaxCutLayer; ++layer) {
+            const double spent = total - ps::remaining_ms(tp3, layer, prompt);
+            CHECK(ps::in_grace(c3, tp3, layer, prompt, spent + 250.0));
+        }
+        CHECK(!ps::in_grace(c3, tp3, 0, {16384, true, false, 16384}, 0.0));
+    }
 
     cfg.force_mask = ps::kCutMaskAll;
     CHECK(ps::plan_cut(cfg, cost, 0, small, 0, 1e9) == ps::kCutMaskAll);
@@ -420,6 +437,17 @@ static void test_adaptive_policy_and_c1_zero_tax() {
     ::unsetenv("DS41_PREFILL_SLICE_GAP_MS");
     ::unsetenv("DS41_PREFILL_SLICE_MIN_ROWS");
     clear_env();
+    // The grace default depends on the world size, a value from the environment does not.
+    ::unsetenv("DS41_PREFILL_SLICE_GRACE_MS");
+    CHECK(ps::Config::from_env().grace_ms == 1500 && ps::Config::from_env(4).grace_ms == 1500);
+    CHECK(ps::Config::from_env(3).grace_ms == 1900);
+    for (int world : {3, 4}) {
+        for (const auto& [value, want] : {std::pair{"1500", 1500}, {"0", 0}, {"9999", 5000}, {" ", ps::default_grace_ms(world)}}) {
+            ::setenv("DS41_PREFILL_SLICE_GRACE_MS", value, 1);
+            CHECK(ps::Config::from_env(world).grace_ms == want);
+        }
+    }
+    ::unsetenv("DS41_PREFILL_SLICE_GRACE_MS");
 
     ps::Config cfg{};
     cfg.enabled = true;

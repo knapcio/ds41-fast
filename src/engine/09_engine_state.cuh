@@ -9,7 +9,7 @@
 // every rank; scheduling fields are rank 0 only. The vectors are the forward's inputs and stay put
 // until the chunk completes.
 struct PrefillSliceRun {
-    ds41::prefill_slice::Config cfg = ds41::prefill_slice::Config::from_env();
+    ds41::prefill_slice::Config cfg{}; // ds41_engine_create() reads it from the environment for its world size
     ds41::prefill_slice::CostModel cost{};
     bool digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 1) != 0;
 
