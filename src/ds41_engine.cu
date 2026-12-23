@@ -49,6 +49,7 @@
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_fork_wire.hpp"
 #include "ds41_hybrid_toprace.hpp"
+#include "ds41_tp3_moe_2wave.cuh"
 #include "ds41_wormhole_roce.cuh"
 #include "ds41_rdma.hpp"
 #include "ds41_ring4_opt.hpp"

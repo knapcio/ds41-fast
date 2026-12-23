@@ -1184,6 +1184,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t rr_tag = eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &rr_tag, sizeof(rr_tag));
                 }
+                // DS41_TP3_MOE_2WAVE_AR: another ring op and another payload order for the MoE all-reduce of 17..64 rows.
+                if (const uint64_t w2_tag = eng->tp4_runtime.tp3_moe_2wave_startup_tag(); w2_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &w2_tag, sizeof(w2_tag));
+                }
                 // DS41_TP3_QTAIL_HEADS: one more ring op per layer, with a size that all ranks must agree on.
                 if (const uint64_t qt_tag = eng->tp4_runtime.tp3_qtail_startup_tag(); qt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &qt_tag, sizeof(qt_tag));
@@ -1442,6 +1446,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::fold_ring4_vision_roce_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->cluster.sparknet_ring4() && eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::fold_tp3_vision_roce_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && ds41::vision_roce::tp3_vision_roce_applies(static_cast<int>(cfg->world_size)) &&
+                        eng->cluster.vision_roce_bcast_active());
                 local_agree.binary_digest_u64 = ds41::vision_tp::fold_vision_tp_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->vision_tp_enabled,
@@ -2803,7 +2811,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 cudaStream_t vs = engine->tp4_runtime.stream();
                 const bool async_vis_admit = ds41::vision_roce::effective_local_vision_staging(
-                    ds41::vision_roce::env_vision_roce_bcast(),
+                    ds41::vision_roce::env_vision_local_staging(static_cast<int>(engine->cfg.world_size)),
                     engine->cluster.is_active(),
                     engine->cluster.vision_roce_bcast_active());
                 const size_t row_elems = static_cast<size_t>(ds41::kHiddenSize);

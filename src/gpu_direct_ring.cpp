@@ -4,6 +4,7 @@
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_gb10_affinity.hpp"
 #include "ds41_ring4_opt.hpp"
+#include "ds41_tp3_moe_2wave.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -2731,6 +2732,8 @@ uint32_t GpuDirectRingProxy::dispatch_slot(
             return run_wormhole_high_m_waves(slot, slot_idx, seq, direct_peer_flag_out);
         case GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16:
             return run_wormhole_2wave_rsag(slot, slot_idx, seq, direct_peer_flag_out);
+        case GpuDirectRingOp::MESH3_2WAVE_F32_1HOP:
+            return run_mesh3_2wave(slot, slot_idx, seq, direct_peer_flag_out);
         default:
             return run_peer_exchange(slot, slot_idx, seq, direct_peer_flag_out);
     }
@@ -2881,6 +2884,82 @@ uint32_t GpuDirectRingProxy::run_ring4_paired_rs(
         slot.last_wire_rounds   = 2u;
     }
     return finish_posting(slot, slot_idx, seq, ok) ? kRingStatusOk : kRingStatusTransportFailed;
+}
+
+// DS41_TP3_MOE_2WAVE_AR (ds41_tp3_moe_2wave.hpp): an FP32 all-reduce over the triangle in two waves. The GPU
+// submits the op before it has computed the payload, and rings gpu_wave_ready_seq[w] when wave w is complete.
+//
+// A peer gets a wave once the GPU has rung for it and the peer has granted its slot, and always wave 0 before
+// wave 1: the flag of wave 1 is the only one the peer's GPU waits for. A peer that grants late does not hold
+// up the other one.
+uint32_t GpuDirectRingProxy::run_mesh3_2wave(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out
+) {
+    namespace w2 = ds41::tp3_moe_2wave;
+    constexpr int kPeers = 2;
+    // The kernels write and read the slab of the Direct-MR path only, so nothing else can stand in for it.
+    if (cfg_.world_size != kPeers + 1 || !direct_mr_active_ || !ring3_uses_direct_peer_flags(ctrl_, &slot)) return kRingStatusInvalidOp;
+    const size_t M = w2::slot_rows(slot);
+    if (M == 0u) return kRingStatusInvalidBounds;
+    // One decision for both waves, from the size that the GPU wait knows. Else the flags would not match.
+    const bool dual = use_dual_rail(w2::total_bytes(M), slot.flags);
+
+    if (!begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
+    const auto grant = [&](int k) {
+        const int peer = ring_peer_rank(cfg_.rank, k, cfg_.world_size);
+        size_t off = 0u;
+        return direct_slab_offset(&slot.phase_ready_flag[ring_peer_index(peer, cfg_.rank, cfg_.world_size)].seq, off) &&
+               post_direct_phase_ack(slot_idx, peer, off, seq);
+    };
+    const auto post = [&](int k, int w, bool new_round) {
+        const int peer = ring_peer_rank(cfg_.rank, k, cfg_.world_size);
+        const int j    = ring_peer_index(peer, cfg_.rank, cfg_.world_size); // our index on the peer
+        const w2::Wave part = w2::wave(M, w);
+        const RingPeerRxFlag* rails = w + 1 == w2::kWaves ? slot.peer_rx_flag[j] : slot.peer_wave_rx_flag[j][w];
+        size_t tx_off = 0u, rx_off = 0u, f0_off = 0u, f1_off = 0u;
+        return direct_slab_offset(slot.tx_buf + part.off, tx_off) && direct_slab_offset(slot.rx_buf[j] + part.off, rx_off) &&
+               direct_slab_offset(&rails[0].seq, f0_off) && direct_slab_offset(&rails[1].seq, f1_off) &&
+               post_direct_peer_split(slot_idx, peer, tx_off, rx_off, part.bytes, f0_off, f1_off, seq, dual,
+                                      /*inl=*/false, new_round);
+    };
+    const auto run = [&]() -> uint32_t {
+        for (int k = 0; k < kPeers; ++k) {
+            if (stopped() || !grant(k)) return kRingStatusTransportFailed;
+        }
+        int  next[kPeers]{}; // the wave each peer gets next
+        bool rung[w2::kWaves]{}, out_of_order = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (uint32_t spins = 0u; next[0] < w2::kWaves || next[1] < w2::kWaves;) {
+            if (stopped()) return kRingStatusTransportFailed;
+            // The later wave first: only what was rung before wave 0 counts as out of order.
+            for (int w = w2::kWaves - 1; w >= 0; --w) {
+                rung[w] = rung[w] || ring_seq_reached(ring_host_load_acquire(&slot.gpu_wave_ready_seq[w].seq), seq);
+            }
+            if (rung[1] && !rung[0] && !out_of_order) {
+                out_of_order = true;
+                wormhole_ooo_waves_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            bool progress = false;
+            for (int k = 0; k < kPeers; ++k) {
+                if (next[k] == w2::kWaves || !rung[next[k]] ||
+                    !ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[k].seq), seq)) continue;
+                const int w = next[k]++;
+                if (!post(k, w, /*new_round=*/w == 0 && next[1 - k] == 0)) return kRingStatusTransportFailed;
+                if (next[1 - k] > w) wormhole_waves_dispatched_.fetch_add(1u, std::memory_order_relaxed);
+                progress = true;
+            }
+            if (progress) continue;
+            if ((spins & 3u) == 0u && !reap_direct_send_cqes()) return kRingStatusTransportFailed;
+            if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) return kRingStatusTimeout;
+            ring_cpu_pause();
+        }
+        return kRingStatusOk;
+    };
+    const uint32_t st = run();
+    if (!finish_posting(slot, slot_idx, seq, st == kRingStatusOk)) return st != kRingStatusOk ? st : kRingStatusTransportFailed;
+    slot.last_wire_rounds = 1u;
+    direct_peer_flag_out  = true;
+    return kRingStatusOk;
 }
 
 // Direct-MR: posts the plan's tokens, then one RDMA_WRITE + flag per peer, in the staggered order

@@ -301,6 +301,11 @@ enum class GpuDirectRingOp : uint32_t {
     // op too, without a payload, and wait for rank 2 only. Rank 2 has nothing to wait for, so its producer
     // releases the slot of the op before (ds41_ring_release_prev_slot).
     QTAIL_ROOT2_BF16               = 14u,
+    // Three ranks only (DS41_TP3_MOE_2WAVE_AR, ds41_tp3_moe_2wave.hpp): an FP32 AllReduce in one hop, sent
+    // in two waves while the MoE W2 kernel still runs. `tx_buf` and each `rx_buf` hold [4][M][1280] FP32.
+    // Wave 0 is columns 0..3839, wave 1 the rest. `slot.reserved0 = ring_wormhole_2wave_pack_meta(M, 3840)`.
+    // Both waves of a peer use the same rails, in order, so peer_rx_flag of wave 1 covers both.
+    MESH3_2WAVE_F32_1HOP           = 15u,
 };
 
 // The only sender of a one-to-all op, -1 if every rank sends.
@@ -1170,6 +1175,7 @@ DS41_RING_HD inline bool ring3_op_uses_direct_peer_flags(
         case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16:
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
         case GpuDirectRingOp::QTAIL_ROOT2_BF16:
+        case GpuDirectRingOp::MESH3_2WAVE_F32_1HOP:
             return true;
         case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND:
             return ring3_rsag_fits(elem_count, rx_capacity_bytes);
@@ -1833,6 +1839,7 @@ private:
     uint32_t run_wormhole_low_m_waves(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_wormhole_high_m_waves(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
     uint32_t run_wormhole_2wave_rsag(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
+    uint32_t run_mesh3_2wave(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, bool& direct_peer_flag_out);
 
     // Building blocks shared by every op and both world sizes.
     struct PeerPlan; // what goes to and comes from each peer
@@ -2174,8 +2181,10 @@ inline bool ring_op_needs_four_ranks(GpuDirectRingOp op) noexcept {
            op == GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16 || op == GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16;
 }
 
-// QTAIL_ROOT2_BF16 follows the 24, 24 and 16 heads of three ranks.
-inline bool ring_op_needs_three_ranks(GpuDirectRingOp op) noexcept { return op == GpuDirectRingOp::QTAIL_ROOT2_BF16; }
+// QTAIL_ROOT2_BF16 follows the 24, 24 and 16 heads of three ranks. MESH3_2WAVE needs every peer one hop away.
+inline bool ring_op_needs_three_ranks(GpuDirectRingOp op) noexcept {
+    return op == GpuDirectRingOp::QTAIL_ROOT2_BF16 || op == GpuDirectRingOp::MESH3_2WAVE_F32_1HOP;
+}
 
 // The host asks the same predicates as the GPU waits, so both sides pick the same completion flag.
 inline bool ring_host_uses_direct_peer_flags(const GpuDirectRingControl* ctrl, const GpuDirectRingSlot* slot) noexcept {
@@ -5527,6 +5536,19 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
     if (!ok && lane == 0u) ds->fault_cached = 1u;
 }
 
+// Three ranks, root of a broadcast: it receives nothing and waits for nothing, so no wait releases the slot of
+// the op before (ds41_ring_release_prev_slot) and op `seq + 2` would time out. Launch it after the signal of
+// each broadcast, one thread.
+template <int W>
+static __global__ void ds41_ring_root_release_kernel(
+    GpuDirectRingControl* __restrict__ ctrl, const GpuRingDevState* __restrict__ ds
+) {
+    static_assert(ring_uses_rx_credit(W), "only a ring with receive credits has slots to release");
+    if (blockIdx.x != 0 || threadIdx.x != 0 || ds->fault_cached != 0u) return;
+    const uint64_t seq = ds->gpu_seq_counter;
+    ds41_ring_release_prev_slot<W>(ctrl, &ctrl->slots[ring_slot_index(seq, ds->initial_seq)], seq);
+}
+
 // Pass 9B/11C: Graph-capturable multi-CTA raw byte TX staging kernel (`ALLGATHER_BYTES_1HOP`):
 //   Copies `src_bytes[0..byte_count)` into the NEXT rotating ring slot's `dev_tx_buf`
 //   using 128-bit `uint4` `__stcg` stores + byte tail.
@@ -5698,6 +5720,7 @@ static __global__ void ds41_ring_unpack_allgather_bytes_kernel(
 // (`BCAST_ROOT0_BYTES_1HOP`, ZERO polling!):
 //   Copies worker rank's received `rx_buf[self_rank - 1][0..chunk_bytes)` into `out_dst + chunk_off`.
 //   Handles arbitrary odd byte lengths and unaligned offsets bit-exact.
+template <int W = 4>
 static __global__ void ds41_ring_unpack_bcast_root0_bytes_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     uint8_t* __restrict__ out_dst,
@@ -5711,10 +5734,10 @@ static __global__ void ds41_ring_unpack_bcast_root0_bytes_kernel(
     if (ds) {
         if (ds->fault_cached != 0u || !out_dst || chunk_bytes == 0ull) return;
         self_rank = static_cast<int>(ds->self_rank);
-        if (self_rank <= 0 || self_rank >= static_cast<int>(kGpuDirectRingWorldSize)) return;
+        if (self_rank <= 0 || self_rank >= W) return;
         const uint64_t seq = ds->gpu_seq_counter - seq_lag;
         const uint32_t sidx = ring_slot_index(seq, ds->initial_seq);
-        src = reinterpret_cast<const unsigned char*>(ds->rx_buf[sidx][ring_peer_index(self_rank, 0)]);
+        src = reinterpret_cast<const unsigned char*>(ds->rx_buf[sidx][ring_peer_index(self_rank, 0, W)]);
     } else {
         __shared__ int s_ok;
         if (threadIdx.x == 0) {
@@ -5723,10 +5746,10 @@ static __global__ void ds41_ring_unpack_bcast_root0_bytes_kernel(
         __syncthreads();
         if (!s_ok || !out_dst || chunk_bytes == 0ull) return;
         self_rank = static_cast<int>(ctrl->self_rank);
-        if (self_rank <= 0 || self_rank >= static_cast<int>(kGpuDirectRingWorldSize)) return;
+        if (self_rank <= 0 || self_rank >= W) return;
         const uint64_t seq = (*reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter)) - seq_lag;
         const GpuDirectRingSlot* slot = &ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)];
-        src = reinterpret_cast<const unsigned char*>(slot->dev_rx_buf[ring_peer_index(self_rank, 0)]);
+        src = reinterpret_cast<const unsigned char*>(slot->dev_rx_buf[ring_peer_index(self_rank, 0, W)]);
     }
 
     unsigned char* __restrict__ dst = reinterpret_cast<unsigned char*>(out_dst + chunk_off);

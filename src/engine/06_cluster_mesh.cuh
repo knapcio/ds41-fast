@@ -136,7 +136,7 @@ public:
         // WH-10: Opt-in registered-buffer Direct-MR RoCE broadcast for Vision BF16 features
         // (default OFF for clean A/B; separates startup availability from runtime health).
         // The topology is not known yet: exchange_and_agree_capabilities() picks the switch that counts.
-        vision_roce_bcast_requested_ = ds41::vision_roce::env_vision_roce_bcast();
+        vision_roce_bcast_requested_ = ds41::vision_roce::env_vision_roce_mesh(world_size_);
         ring4_vision_roce_requested_ = ds41::vision_roce::env_ring4_vision_roce();
         vision_roce_bcast_enabled_ =
             (vision_roce_bcast_requested_ || ring4_vision_roce_requested_) &&
@@ -1281,6 +1281,41 @@ public:
                                     d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                                     static_cast<ds41::pdl_epilogue::PdlEpilogueScratch*>(d_pdl_scratch),
                                     M, H, eps, stream);
+                            };
+                        }
+                    }
+                    // DS41_TP3_MOE_2WAVE_AR: both waves end in the one-hop wait, only the reduce reads another order.
+                    // Behind a switch both peers share one port, so there is no free cable to send early on.
+                    if (ds41::tp3_moe_2wave::enabled(world_size_) && !ring_mesh_.shared_port()) {
+                        hooks.mesh3_2wave_enabled = true;
+                        hooks.wormhole_2wave_finish_allreduce_f32 = [this](
+                            float* d_out_f32, int M, cudaStream_t stream
+                        ) -> bool {
+                            return this->ring_direct_mr_finish_allreduce_f32(
+                                d_out_f32, static_cast<size_t>(M) * ds41::kHiddenSize, /*use_rsag=*/false,
+                                ds41::comm::RingArSite::Moe, stream, /*mesh3_2wave=*/true);
+                        };
+                        if (pdl_epilogue_enabled_) {
+                            hooks.wormhole_2wave_finish_fused_mhc_epilogue = [this](
+                                const __nv_bfloat16* d_h4_in,
+                                const float* d_hc_post,
+                                const float* d_hc_comb,
+                                const float* d_next_pre_mix,
+                                const __nv_bfloat16* d_next_norm_w,
+                                __nv_bfloat16* d_h4_out,
+                                float* d_out_rsqrt,
+                                __nv_bfloat16* d_x_out,
+                                uint8_t* d_act_fp8_out,
+                                uint8_t* d_act_sc_out,
+                                void* d_pdl_scratch,
+                                int M, int H, float eps,
+                                cudaStream_t stream
+                            ) -> bool {
+                                return this->ring_direct_mr_finish_fused_mhc_epilogue(
+                                    d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
+                                    d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
+                                    static_cast<ds41::pdl_epilogue::PdlEpilogueScratch*>(d_pdl_scratch),
+                                    M, H, eps, /*use_rsag=*/false, ds41::comm::RingArSite::Moe, stream, /*mesh3_2wave=*/true);
                             };
                         }
                     }
@@ -3403,16 +3438,18 @@ public:
     }
 
 #if defined(DS41_RING_HAS_BCAST_ROOT0_BYTES)
-    // WH-10: 100% Async GPU-Polled Registered-Buffer Direct-MR RoCE Root-0 -> Workers 1..3
+    // WH-10: 100% Async GPU-Polled Registered-Buffer Direct-MR RoCE Root-0 -> all workers
     // Byte Broadcast (`BCAST_ROOT0_BYTES_1HOP`), chunked over `chunk_cap_bytes` (default 12 MiB).
     //   - ZERO `cudaStreamSynchronize`, ZERO CPU/TCP payload bounce!
     //   - Rank 0 stages `d_src_root0[0..total_bytes)` into the registered Direct-MR TX slab
-    //     and RDMA-writes it to workers 1..3 over dual-rail RoCE (subject to RSBAL config).
-    //   - Workers 1..3 invalidate `d_rx_completion` before chunk 0, wait on NIC-written
-    //     `peer_rx_flag[rank - 1][rail]`, unpack bit-exact bytes into `d_dst_worker`, and
+    //     and RDMA-writes it to every worker over dual-rail RoCE (subject to RSBAL config).
+    //   - The workers invalidate `d_rx_completion` before chunk 0, wait on the NIC-written
+    //     `peer_rx_flag[index of rank 0][rail]`, unpack bit-exact bytes into `d_dst_worker`, and
     //     commit `d_rx_completion` after the final chunk ONLY if the ring remains healthy (P0-3).
     //   - On ring4 (DS41_RING4_VISION_ROCE=1) the proxies send the bytes around the ring in both directions,
     //     see GpuDirectRingProxy::run_direct_ring4_bcast. The kernels are the same.
+    //   - With three ranks (DS41_TP3_VISION_ROCE=1) both workers are one hop away. There a slot is used again only
+    //     after its last reader has released it, and rank 0 has to do that itself: it receives nothing.
     bool ring_bcast_root0_bytes(
         const void* d_src_root0,
         void* d_dst_worker,
@@ -3423,7 +3460,7 @@ public:
         ds41::vision::VisionRxCompletion* d_rx_completion = nullptr
     ) {
         if (total_bytes == 0u) return true;
-        if (world_size_ != static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)) return false;
+        if (!ds41::comm::ring_world_supported(world_size_)) return false;
         if (rank_ == 0 && !d_src_root0) return false;
         if (rank_ != 0 && !d_dst_worker) return false;
         if (poisoned_.load(std::memory_order_acquire) || !ring_direct_active()) return false;
@@ -3451,7 +3488,7 @@ public:
             ds41::comm::kRingFlagInlineHint;
         const auto* d_src_u8 = static_cast<const uint8_t*>(d_src_root0);
         auto* d_dst_u8       = static_cast<uint8_t*>(d_dst_worker);
-        const int pidx_from_root0 = (rank_ > 0) ? ds41::comm::ring_peer_index(rank_, 0) : -1;
+        const int pidx_from_root0 = (rank_ > 0) ? ds41::comm::ring_peer_index(rank_, 0, world_size_) : -1;
 
         for (size_t off = 0u; off < total_bytes; off += chunk_cap_bytes) {
             const size_t cnt = std::min(chunk_cap_bytes, total_bytes - off);
@@ -3466,17 +3503,24 @@ public:
                 ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                     d_ctrl, ds41::comm::GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP,
                     static_cast<uint64_t>(cnt), 1u, flags, d_ds);
+                ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                    if constexpr (ds41::comm::ring_uses_rx_credit(decltype(w)::value)) {
+                        ds41::comm::ds41_ring_root_release_kernel<decltype(w)::value><<<1, 1, 0, stream>>>(d_ctrl, d_ds);
+                    }
+                });
             } else {
                 ds41::comm::ds41_ring_signal_ready_kernel<<<1, 1, 0, stream>>>(
                     d_ctrl, ds41::comm::GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP,
                     static_cast<uint64_t>(cnt), 1u, flags, d_ds);
-                ds41::comm::ds41_ring_wait_one_peer_kernel<<<1, 32, 0, stream>>>(
-                    d_ctrl, static_cast<uint64_t>(cnt), pidx_from_root0, 40000000u, 0ull, d_ds);
                 const size_t unpack_work = ((cnt & 15u) == 0u) ? (cnt >> 4) : cnt;
                 const unsigned int unpack_blocks = static_cast<unsigned int>(
                     std::min<size_t>(48u, std::max<size_t>(1u, (unpack_work + 255u) / 256u)));
-                ds41::comm::ds41_ring_unpack_bcast_root0_bytes_kernel<<<unpack_blocks, 256, 0, stream>>>(
-                    d_ctrl, d_dst_u8, static_cast<uint64_t>(cnt), static_cast<uint64_t>(off), 0ull, d_ds);
+                ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                    ds41::comm::ds41_ring_wait_one_peer_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
+                        d_ctrl, static_cast<uint64_t>(cnt), pidx_from_root0, 40000000u, 0ull, d_ds);
+                    ds41::comm::ds41_ring_unpack_bcast_root0_bytes_kernel<decltype(w)::value><<<unpack_blocks, 256, 0, stream>>>(
+                        d_ctrl, d_dst_u8, static_cast<uint64_t>(cnt), static_cast<uint64_t>(off), 0ull, d_ds);
+                });
             }
         }
 
@@ -6828,7 +6872,8 @@ private:
         size_t num_elems,
         bool use_rsag,
         ds41::comm::RingArSite site,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool mesh3_2wave = false // the op was MESH3_2WAVE_F32_1HOP
     ) {
         if (!ds41::comm::ring_world_supported(world_size_) || num_elems == 0u || num_elems > ring_slot_max_elems_ || !d_out_f32) return false;
         if (poisoned_ || !ring_direct_active()) return false;
@@ -6889,7 +6934,7 @@ private:
                 ds41::comm::ds41_ring_unpack_bf16ag_vec_kernel<decltype(w)::value><<<wait_blocks, 256, 0, stream>>>(
                     d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 0ull, d_ds);
             });
-        } else if (num_elems <= 10240u) {
+        } else if (num_elems <= 10240u && !mesh3_2wave) {
             ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                 ds41::comm::ds41_ring_wait_and_reduce4_f32_1cta_kernel<decltype(w)::value><<<1, 512, 0, stream>>>(
                     d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 40000000u, 0ull, d_ds, nullptr,
@@ -6908,7 +6953,13 @@ private:
                 mark_poisoned();
                 return false;
             }
-            ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+            if (mesh3_2wave) {
+                if (ds41::tp3_moe_2wave::launch_reduce_f32(
+                        d_ds, d_out_f32, static_cast<int>(num_elems / ds41::kHiddenSize), stream) != cudaSuccess) {
+                    mark_poisoned();
+                    return false;
+                }
+            } else ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                 ds41::comm::ds41_ring_reduce4_f32_vec_kernel<decltype(w)::value><<<wait_blocks, 256, 0, stream>>>(
                     d_ctrl, d_out_f32, nullptr, static_cast<uint64_t>(num_elems), 0ull, d_ds, nullptr);
             });
@@ -6936,7 +6987,8 @@ private:
         int M, int H, float eps,
         bool use_rsag,
         ds41::comm::RingArSite site,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool mesh3_2wave = false // the op was MESH3_2WAVE_F32_1HOP
     ) {
         if (!pdl_epilogue_enabled_ || !ds41::comm::ring_world_supported(world_size_) ||
             !ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) ||
@@ -7027,7 +7079,7 @@ private:
                 allow_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                d_pdl_scratch, M, H, eps, stream, false, world_size_);
+                d_pdl_scratch, M, H, eps, stream, /*wormhole_wave_major=*/mesh3_2wave, world_size_);
         }
         if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
             mark_poisoned();

@@ -584,7 +584,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     } fwd_dma_guard{this, false};
     VisionChunkScopeGuard vis_scope_guard{nullptr, false, {}, {}, {}};
     const bool pin_vis_plan = ds41::vision_roce::effective_local_vision_staging(
-        ds41::vision_roce::env_vision_roce_bcast(), comm_.cluster_active, comm_.vision_roce_bcast_enabled);
+        ds41::vision_roce::env_vision_local_staging(weights_->world_size()),
+        comm_.cluster_active, comm_.vision_roce_bcast_enabled);
     if (vision_enabled_) {
         active_vis = pending_vision_inject_;
         pending_vision_inject_ = ds41::vision::VisionInjectDesc{};

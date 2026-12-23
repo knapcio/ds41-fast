@@ -432,6 +432,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         ds41::c1::supports(M, H, I_rank, wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled(),
                            ds41::decode_moe_lpt::select_decode_moe_lpt_width_mode(M, I_rank), 0);
     const bool use_lpt_pair = lpt_dispatch.use_pair(c1_short, use_wormhole_w2);
+    // DS41_TP3_MOE_2WAVE_AR: the lock-free LPT pair of width 768 sends its output in two waves over the triangle.
+    // It picks the wire protocol, so every term is the same on all ranks.
+    const bool use_mesh3_2wave = tp3_moe_2wave_ && ds41::tp3_moe_2wave::rows_ok(M) && use_lpt_pair && !use_lpt_wormhole_2w &&
+        I_rank == ds41::moe_w2::kTp3InterPerRank && H == ds41::tp3_moe_2wave::kHidden &&
+        lpt_dispatch.allow_two_wave(ds41::tp3_moe_2wave::kW0Cols) &&
+        (!skip_allreduce || static_cast<bool>(comm_.wormhole_2wave_finish_fused_mhc_epilogue));
 
     // Helper: Launch Shared W2 only (reused by both launch_shared_expert_on and Pass 15S RIDES co-schedule)
     auto launch_shared_w2_only_on = [&](cudaStream_t sh_stream) {
@@ -2269,6 +2275,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 lpt_dmr_sink.flags     = comm_.direct_mr_ring_flags;
                 lpt_dmr_sink.M         = M;
                 lpt_dmr_sink.w0_cols   = lpt_wh_w0_cols;
+            } else if (use_mesh3_2wave) {
+                lpt_dmr_sink.mode      = ds41::decode_moe_lpt::LptDirectMrMode::MESH3_2WAVE;
+                lpt_dmr_sink.ring_ctrl = static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev);
+                lpt_dmr_sink.ring_ds   = static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state);
+                lpt_dmr_sink.wave_sync = static_cast<ds41::wormhole::WormholeSharedWaveSync*>(d_wormhole_wave_sync_);
+                lpt_dmr_sink.flags     = comm_.direct_mr_ring_flags;
+                lpt_dmr_sink.M         = M;
+                lpt_dmr_sink.w0_cols   = ds41::tp3_moe_2wave::kW0Cols;
             } else if (comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() &&
                        (H == ds41::comm::kRingWormholeHiddenSize) && tp_policy_.direct_mr &&
                        (comm_.direct_mr_ring_ctrl_dev != nullptr) &&
@@ -2419,8 +2433,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             return finish_sp_moe_rs();
         }
         arm_next_layer_wait_l2pf(lpt_dmr_1w_armed ? p38a::Direct :
-            ((use_lpt_wormhole_2w || use_wormhole_w2) ? p38a::Waves : 0u));
-        if (use_lpt_wormhole_2w) {
+            ((use_lpt_wormhole_2w || use_mesh3_2wave || use_wormhole_w2) ? p38a::Waves : 0u));
+        if (use_lpt_wormhole_2w || use_mesh3_2wave) {
             if (skip_allreduce) {
                 if (wormhole_2wave_armed_out) *wormhole_2wave_armed_out = true;
                 return true;
@@ -2428,7 +2442,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> wh2_ar_guard(
                 &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
             if (!comm_.wormhole_2wave_finish_allreduce_f32(d_moe_out, M, stream_)) {
-                if (err_out) *err_out = "TP4 Pass 17D 2-Wave Wormhole MoE LPT AllReduce failed";
+                if (err_out) *err_out = use_mesh3_2wave ? "TP3 two-wave MoE AllReduce failed" : "TP4 Pass 17D 2-Wave Wormhole MoE LPT AllReduce failed";
                 return false;
             }
             return true;

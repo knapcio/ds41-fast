@@ -1741,7 +1741,13 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue(
     bool wormhole_wave_major = false,
     int world = 4
 ) {
-    if (world != 4 && (world != 3 || wormhole_wave_major)) return cudaErrorInvalidValue;
+    if (world != 4 && world != 3) return cudaErrorInvalidValue;
+    if (wormhole_wave_major && world == 3) {
+        // DS41_TP3_MOE_2WAVE_AR: all three operands in the same [4][M][1280] order. It starts at 17 rows, above PDL.
+        return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, true, 3>(
+            ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+    }
     if (wormhole_wave_major) {
         if (allow_pdl && pdl_enabled_for_m(M)) {
             return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<true, true>(

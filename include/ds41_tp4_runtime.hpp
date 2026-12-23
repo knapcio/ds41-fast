@@ -81,6 +81,7 @@
 #include "ds41_sampler.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_policy.hpp"
+#include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
@@ -1197,6 +1198,8 @@ struct Tp4CommHooks {
         ds41::comm::RingArSite site,
         cudaStream_t stream
     )> direct_mr_finish_fused_mhc_epilogue;
+    // DS41_TP3_MOE_2WAVE_AR: the two hooks below finish its all-reduce. Four ranks never set it.
+    bool     mesh3_2wave_enabled = false;
     std::function<bool(float* d_out_f32, int M, cudaStream_t stream)> wormhole_2wave_finish_allreduce_f32;
     std::function<bool(
         const __nv_bfloat16* d_h4_in,
@@ -1961,6 +1964,7 @@ public:
     uint64_t tp3_router_rank2_startup_tag() const noexcept {
         return ds41::tp3_rank2::router_startup_tag(tp3_router_rank2_rows_);
     }
+    uint64_t tp3_moe_2wave_startup_tag() const noexcept { return ds41::tp3_moe_2wave::startup_tag(tp3_moe_2wave_); }
     uint64_t tp3_qtail_startup_tag() const noexcept { return ds41::tp3_rank2::qtail_startup_tag(tp3_qtail_); }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
@@ -3122,6 +3126,7 @@ private:
     // DS41_EARLY_WORK (src/runtime/37_early_work.cuh)
     bool init_early_work(std::string* err_out);
     bool init_tp3_router_rank2(std::string* err_out);
+    bool init_tp3_moe_2wave(std::string* err_out);
     bool init_tp3_qtail(std::string* err_out);
     void destroy_early_work() noexcept;
     void clear_seed_graphs() noexcept;
@@ -3308,6 +3313,7 @@ private:
     bool                    tp3_l14_balance_ = false; // DS41_TP3_RANK2_BALANCE: what of it runs
     bool                    tp3_mhc_balance_ = false;
     int                     tp3_router_rank2_rows_ = 0;   // DS41_TP3_ROUTER_RANK2 after the checks of init: up to how many rows
+    bool                    tp3_moe_2wave_ = false;       // DS41_TP3_MOE_2WAVE_AR after the checks of init
     uint8_t*                d_router_r2_tx_ = nullptr;    // [rows x 48 B], this rank's packet
     uint8_t*                d_router_r2_rx_ = nullptr;    // [3 x rows x 48 B]
     ds41::tp3_rank2::QtailPolicy tp3_qtail_{};        // DS41_TP3_QTAIL_HEADS, all zero unless it runs
