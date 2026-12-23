@@ -491,7 +491,20 @@ impl BpeTokenizer1214 {
                 return id;
             }
             let id = sym_to_vocab_id.len() as u32;
-            let raw_b = if vid.is_none() { s.as_bytes().to_vec() } else { Vec::new() };
+            let raw_b = if vid.is_none() {
+                let mut decoded = Vec::with_capacity(s.len());
+                for ch in s.chars() {
+                    if let Some(&b) = char_to_byte.get(&ch) {
+                        decoded.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        decoded.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                decoded
+            } else {
+                Vec::new()
+            };
             sym_to_vocab_id.push(vid);
             sym_fallback_bytes.push(raw_b);
             str_to_sym.insert(s, id);
@@ -1954,5 +1967,21 @@ mod tests {
         let valid = r#""\ud83d\ude00日\u672c\/""#;
         let mut cur = 0;
         assert_eq!(read_quoted_str(valid, &mut cur).as_deref(), Some("😀日本/"));
+    }
+
+    #[test]
+    fn test_unvocab_merge_fallback_decodes_byte_alphabet() {
+        // #26: A merge whose result ("Ġa") is absent from `vocab` must fall back to the
+        // decoded raw bytes [0x20, 0x61], NOT the UTF-8 encoding of 'Ġ' [0xC4, 0xA0, 0x61].
+        let (b2c, _) = build_byte_unicode_tables();
+        let mut vocab = HashMap::new();
+        for b in 0u8..=255u8 {
+            vocab.insert(b2c[b as usize].to_string(), b as i32);
+        }
+        let merges = vec![(b2c[b' ' as usize].to_string(), "a".to_string())];
+        let tok = BpeTokenizer1214::from_parts(vocab, HashMap::new(), merges);
+        let ids = tok.encode_literal_bpe_serial(" a");
+        assert_eq!(ids, vec![b' ' as i32, b'a' as i32]);
+        assert_eq!(tok.decode(&ids), " a");
     }
 }

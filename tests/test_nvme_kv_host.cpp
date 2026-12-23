@@ -810,6 +810,119 @@ static int emit(const std::string& dir) {
     return ok ? 0 : 1;
 }
 
+// Regression tests for #15 (sweep concurrent drop), #17 (failed sync retains pending clears),
+// #18 (failed wipe preserves in-memory state), #19 (short continuation recall in Index::best / rows_left).
+static void test_rattle_crash_safety_and_micro_cont() {
+    // #17: flush_clears() must keep entries tracked until sync() succeeds, and to_erase(..., &clears_pending)
+    // must refuse to return erase blocks while any dropped entry is unsynced.
+    {
+        const auto sc = cfg_for(fresh_dir(), 30);
+        Tier t;
+        CHECK(t.up(sc, id_of(11)));
+        Conv a(701, 9000, 100);
+        CHECK(t.spill(a));
+        CHECK(t.w.halt_sweep(1000));
+        CHECK(t.store->drop(701));
+        CHECK(t.store->has_pending_clears());
+        size_t cleared1 = 0;
+        CHECK(t.store->flush_clears(&cleared1) && cleared1 == 1);
+        // Simulate failed/missing sync(): pending clears must NOT be forgotten yet!
+        CHECK(t.store->has_pending_clears());
+        bool pending_flag = false;
+        const auto blocked = t.store->to_erase(64, &pending_flag);
+        CHECK(pending_flag && blocked.empty());
+        size_t cleared2 = 0;
+        CHECK(t.store->flush_clears(&cleared2) && cleared2 == 1);
+        CHECK(t.store->sync());
+        CHECK(!t.store->has_pending_clears());
+        const auto ready = t.store->to_erase(64, &pending_flag);
+        CHECK(!pending_flag && !ready.empty());
+        t.down();
+    }
+
+    // #18: A failed wipe (e.g., unreadable/bad superblock) must NOT clear in-memory records or dirty blocks.
+    {
+        const auto sc = cfg_for(fresh_dir(), 30);
+        Tier t;
+        CHECK(t.up(sc, id_of(12)));
+        Conv a(702, 9000, 100), b(703, 9000, 100);
+        CHECK(t.spill(a) && t.spill(b));
+        CHECK(t.w.halt_sweep(1000));
+        CHECK(t.store->drop(703));
+        const size_t count_before = t.store->count();
+        const uint32_t free_before = t.store->free_blocks();
+        const size_t erase_before = t.store->erase_pending();
+        CHECK(count_before == 1 && erase_before > 0);
+        // Corrupt the superblock magic on disk so read_super() inside wipe() fails.
+        const uint8_t bad_magic[8] = {'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C'};
+        patch(t.store->path(), 0, bad_magic, sizeof(bad_magic));
+        CHECK(!t.store->wipe());
+        CHECK(t.store->count() == count_before);
+        CHECK(t.store->find(702, nullptr));
+        CHECK(t.store->free_blocks() == free_before);
+        CHECK(t.store->erase_pending() == erase_before);
+        t.down();
+    }
+
+    // #15: Dropping a second record while sweep() is erasing >64 blocks must clear & sync the second
+    // record's directory entry BEFORE erasing its blocks, so a crash after any erase batch never leaves
+    // a valid on-disk entry pointing to zeroed blocks.
+    {
+        const auto sc = cfg_for(fresh_dir(), 90);
+        Conv big(704, 16000, 3800); // ~70 blocks (> 64-block sweep batch!)
+        Conv victim(705, 9000, 300); // ~6 blocks
+        {
+            Tier t;
+            CHECK(t.up(sc, id_of(13)));
+            CHECK(t.spill(big) && t.spill(victim));
+            t.down();
+        }
+        std::atomic<int> erase_batches{0};
+        Tier t;
+        CHECK(t.up(sc, id_of(13), fast_cfg(), [&](const char* stage, uint32_t) {
+            if (std::strcmp(stage, "erased") == 0) {
+                const int n = ++erase_batches;
+                if (n == 1) {
+                    // Drop victim mid-sweep right between batch 1 (64 blocks) and batch 2!
+                    (void)t.store->drop(705);
+                    return true;
+                }
+                return false; // Simulate crash right after batch 2 erases victim's blocks!
+            }
+            return true;
+        }));
+        CHECK(t.store->drop(704));
+        sweep_now(t);
+        CHECK(erase_batches.load() >= 2);
+        t.down();
+
+        // Reopen after crash: victim's entry MUST already be cleared (never a valid entry with zeroed data!).
+        Tier u;
+        CHECK(u.up(sc, id_of(13)) && u.fresh.empty());
+        CHECK(!u.store->find(704, nullptr));
+        CHECK(!u.store->find(705, nullptr));
+        u.down();
+    }
+
+    // #19: rows_left / Index::best must honor micro_cont_enabled for short continuations (<= 1024 rows).
+    {
+        const pr::DispatchThresholds th{};
+        Conv a(706, 16384, 100, 16384);
+        std::vector<int32_t> short_cont = a.tokens;
+        for (int i = 0; i < 128; ++i) short_cont.push_back(100 + i);
+        const auto sc_chain = token_chain(short_cont.data(), short_cont.size());
+
+        Index ix;
+        ix.put(a.m, a.chain);
+        const auto off = ix.best(short_cont.data(), static_cast<int32_t>(short_cont.size()),
+                                 sc_chain, 0, 2, 16384, th, /*micro_cont_enabled=*/false);
+        const auto on  = ix.best(short_cont.data(), static_cast<int32_t>(short_cont.size()),
+                                 sc_chain, 0, 2, 16384, th, /*micro_cont_enabled=*/true);
+        CHECK(off.rows > 128);
+        CHECK(on.uid == 706 && on.rows == 128);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--emit") == 0) return emit(argv[2]);
     const char* tmp = std::getenv("TMPDIR");
@@ -838,6 +951,7 @@ int main(int argc, char** argv) {
     test_retain_lockstep();
     test_index();
     test_restricted_donor_is_equivalent();
+    test_rattle_crash_safety_and_micro_cont();
     (void)std::system(("rm -rf '" + g_dir + "'").c_str());
     std::printf("PASS: test_nvme_kv_host\n");
     return 0;

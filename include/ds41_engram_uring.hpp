@@ -1570,12 +1570,23 @@ private:
             };
 
             auto cancel_and_quiesce = [&]() {
+                // Reconcile any SQEs consumed by the kernel before an error/timeout return,
+                // and retract unsubmitted SQEs from sq_tail_ so submitting cancel SQEs never
+                // starts reads that the kernel had not yet consumed.
+                const uint32_t cur_sq_head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+                const uint32_t consumed    = cur_sq_head - sq_head_snap;
+                if (consumed > submitted_total && consumed <= total_prepared) {
+                    submitted_total = consumed;
+                }
+                if (sq_local_tail_ != cur_sq_head) {
+                    sq_local_tail_ = cur_sq_head;
+                    __atomic_store_n(sq_tail_, sq_local_tail_, __ATOMIC_RELEASE);
+                }
                 const uint32_t real_sub = real_submitted_count();
                 const uint32_t pad_sub  = pad_submitted_count();
                 if (ring_fd_ < 0 || cqe_tracker_.all_seen(real_sub, pad_sub)) return;
-#if defined(IORING_OP_ASYNC_CANCEL)
+#if defined(IORING_ASYNC_CANCEL_ALL)
                 uint32_t cancel_prepared = 0u;
-                const uint32_t cur_sq_head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
                 for (uint32_t i = 0u; i < real_sub; ++i) {
                     if (cqe_tracker_.is_seen(i)) continue;
                     if ((sq_local_tail_ - cur_sq_head) >= sq_entries_) break;
@@ -1590,9 +1601,6 @@ private:
                     ++cancel_prepared;
                 }
                 if (pad_sub > cqe_tracker_.pad_reaped() && (sq_local_tail_ - cur_sq_head) < sq_entries_) {
-                    const uint32_t rem_pad = pad_sub - cqe_tracker_.pad_reaped();
-#if defined(IORING_ASYNC_CANCEL_ALL)
-                    (void)rem_pad;
                     const uint32_t idx = sq_local_tail_ & sq_mask_;
                     sq_array_[idx]     = idx;
                     struct io_uring_sqe* sqe = &sqes_[idx];
@@ -1603,19 +1611,6 @@ private:
                     sqe->user_data    = kCancelUserData;
                     ++sq_local_tail_;
                     ++cancel_prepared;
-#else
-                    for (uint32_t p = 0u; p < rem_pad && (sq_local_tail_ - cur_sq_head) < sq_entries_; ++p) {
-                        const uint32_t idx = sq_local_tail_ & sq_mask_;
-                        sq_array_[idx]     = idx;
-                        struct io_uring_sqe* sqe = &sqes_[idx];
-                        std::memset(sqe, 0, sizeof(*sqe));
-                        sqe->opcode    = IORING_OP_ASYNC_CANCEL;
-                        sqe->addr      = kPadTag;
-                        sqe->user_data = kCancelUserData;
-                        ++sq_local_tail_;
-                        ++cancel_prepared;
-                    }
-#endif
                 }
                 if (cancel_prepared > 0u) {
                     __atomic_store_n(sq_tail_, sq_local_tail_, __ATOMIC_RELEASE);

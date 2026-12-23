@@ -1176,7 +1176,9 @@ fn generate(
         }
         steps += 1;
         let mut finish = None;
-        // One token at a time, to count the tokens up to and including `</think>`.
+        let mut status = None;
+        // One token at a time, to count the tokens up to and including `</think>` and keep
+        // malformed-tool-call / stop detection independent of speculative batching boundaries.
         for token in tokens.iter() {
             let (was_thinking, before) = (parser.in_thinking(), usage.output);
             let (done, _) = crate::decode_step_with_stop_filter(
@@ -1190,26 +1192,42 @@ fn generate(
                 &mut raw,
                 &mut text,
             );
-            parser.push(&text, done.is_some(), &crate::format_non_string_param_json, &mut events);
+            parser.push(&text, false, &crate::format_non_string_param_json, &mut events);
             if was_thinking {
                 usage.reasoning += usage.output - before;
             }
-            if done.is_some() {
+            for event in events.drain(..) {
+                out.apply(event);
+            }
+            if out.stopped {
                 finish = done;
+                status = Some(Status::Completed);
+                break;
+            }
+            if out.malformed || parser.had_truncated_tool_call() {
+                finish = done;
+                status = Some(Status::Failed("server_error", "The model produced a malformed tool call".to_string()));
+                break;
+            }
+            if let Some(code) = done {
+                finish = Some(code);
+                parser.push(&MarkedText::default(), true, &crate::format_non_string_param_json, &mut events);
+                for event in events.drain(..) {
+                    out.apply(event);
+                }
+                let malformed = out.malformed || parser.had_truncated_tool_call();
+                status = Some(if out.stopped {
+                    Status::Completed
+                } else if code != 1 {
+                    Status::Incomplete
+                } else if malformed {
+                    Status::Failed("server_error", "The model produced a malformed tool call".to_string())
+                } else {
+                    Status::Completed
+                });
                 break;
             }
         }
-        for event in events.drain(..) {
-            out.apply(event);
-        }
-        let malformed = out.malformed || parser.had_truncated_tool_call();
-        let status = match finish {
-            _ if out.stopped => Some(Status::Completed),
-            Some(code) if code != 1 => Some(Status::Incomplete),
-            _ if malformed => Some(Status::Failed("server_error", "The model produced a malformed tool call".to_string())),
-            Some(_) => Some(Status::Completed),
-            None => None,
-        };
         if let Some(status) = status {
             if finish.is_none() {
                 if matches!(status, Status::Failed(_, _)) {

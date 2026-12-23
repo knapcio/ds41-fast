@@ -452,11 +452,13 @@ void flash_attn_noncausal_d64_kernel(
         __syncthreads();
     }
 
-    if (qi < q_end && l_i > 0.0f) {
-        const float inv_l = 1.0f / l_i;
+    if (qi < q_end) {
+        // `out` is reused scratch. A NaN or Inf score leaves l_i NaN: write zeros instead of skipping the row.
+        const bool  has_sum = l_i > 0.0f;
+        const float inv_l   = has_sum ? 1.0f / l_i : 0.0f;
         __nv_bfloat16* dst = out + size_t(qi) * (NH * HD) + size_t(head) * HD;
-        dst[lane]       = __float2bfloat16_rn(o0 * inv_l);
-        dst[lane + 32u] = __float2bfloat16_rn(o1 * inv_l);
+        dst[lane]       = __float2bfloat16_rn(has_sum ? o0 * inv_l : 0.0f);
+        dst[lane + 32u] = __float2bfloat16_rn(has_sum ? o1 * inv_l : 0.0f);
     }
 }
 

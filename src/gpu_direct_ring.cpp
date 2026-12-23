@@ -1334,19 +1334,19 @@ bool GpuDirectRingProxy::reap_single_rail_cq(int pidx, uint32_t rail, uint64_t& 
     uint64_t wr_ids[16]; // The transport fills exactly the returned prefix.
     const int n = transport_->poll_direct_send_cq(peer, tr_rail, wr_ids, 16);
     if (n < 0 || n > 16) {
-        ring_host_or_release_u32(&ctrl_->fault, kRingStatusTransportFailed);
+        ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTransportFailed);
         return false;
     }
     for (int i = 0; i < n; ++i) {
         const uint32_t s = decode_direct_wr_slot(wr_ids[i]);
         if (s >= kGpuDirectRingSlots || slot_pending_sends_[s] == 0u ||
             peer_rail_pending_[pidx][rail] == 0u || total_pending_sends_ == 0u) {
-            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTransportFailed);
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTransportFailed);
             return false;
         }
         if ((wr_ids[i] & 0x0FFFFFFFFFFFFFFFull) !=
             (slot_pending_seq_[s] & 0x0FFFFFFFFFFFFFFFull)) {
-            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTransportFailed);
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTransportFailed);
             return false;
         }
         peer_rail_pending_[pidx][rail] -= 1u;
@@ -1412,7 +1412,7 @@ bool GpuDirectRingProxy::wait_slot_sends_free(uint32_t slot_idx, uint32_t timeou
         }
         if ((++spins & 4095u) == 0u) {
             if (std::chrono::steady_clock::now() > deadline) {
-                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                 return false;
             }
         }
@@ -1583,7 +1583,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
             }
             if ((++drain_spins & 4095u) == 0u) {
                 if (std::chrono::steady_clock::now() > drain_dl) {
-                    ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                    ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                     return kRingStatusTransportFailed;
                 }
             }
@@ -1639,7 +1639,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
                     return kRingStatusTransportFailed;
                 }
                 if ((++p0_spins & 4095u) == 0u && std::chrono::steady_clock::now() > p0_dl) {
-                    ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                    ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                     slot_posting_complete_[slot_idx] = true;
                     return kRingStatusTransportFailed;
                 }
@@ -1702,7 +1702,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
                     return kRingStatusTransportFailed;
                 }
                 if ((++phase_spins & 4095u) == 0u && std::chrono::steady_clock::now() > phase_dl) {
-                    ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                    ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                     slot_posting_complete_[slot_idx] = true;
                     return kRingStatusTransportFailed;
                 }
@@ -1766,7 +1766,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
                 }
                 if ((++p0_spins & 4095u) == 0u) {
                     if (std::chrono::steady_clock::now() > p0_dl) {
-                        ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                        ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                         slot_posting_complete_[slot_idx] = true;
                         return kRingStatusTransportFailed;
                     }
@@ -1834,7 +1834,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
                 }
                 if ((++phase_spins & 4095u) == 0u) {
                     if (std::chrono::steady_clock::now() > phase_dl) {
-                        ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                        ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                         slot_posting_complete_[slot_idx] = true;
                         return kRingStatusTransportFailed;
                     }
@@ -1905,7 +1905,7 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
                 return kRingStatusTransportFailed;
             }
             if ((++drain_spins & 4095u) == 0u && std::chrono::steady_clock::now() > drain_dl) {
-                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                 return kRingStatusTransportFailed;
             }
             ring_cpu_pause();
@@ -1959,7 +1959,7 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
                 return kRingStatusTransportFailed;
             }
             if ((++p0_spins & 4095u) == 0u && std::chrono::steady_clock::now() > p0_dl) {
-                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                 slot_posting_complete_[slot_idx] = true;
                 return kRingStatusTransportFailed;
             }
@@ -2057,7 +2057,7 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_allgather(
                 return kRingStatusTransportFailed;
             }
             if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > ring_dl) {
-                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                 slot_posting_complete_[slot_idx] = true;
                 return kRingStatusTransportFailed;
             }
@@ -2155,7 +2155,7 @@ uint32_t GpuDirectRingProxy::run_ring4_allgather_waves(
         if ((spins & 3u) == 0u && total_pending_sends_ > 0u && !reap_direct_send_cqes()) return fail();
         if (stopped()) return fail();
         if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
-            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
             return fail();
         }
         ring_cpu_pause();
@@ -2296,7 +2296,7 @@ uint32_t GpuDirectRingProxy::run_direct_ring4_bcast(
             }
             if (spins == 0u) deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
-                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                 return kRingStatusTimeout;
             }
             ring_cpu_pause();
@@ -2465,7 +2465,7 @@ uint32_t GpuDirectRingProxy::ring4_finish_steps(uint32_t slot_idx, uint64_t seq,
         if (progress) continue;
         if ((spins & 3u) == 0u && !reap_direct_send_cqes()) return kRingStatusTransportFailed;
         if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
-            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
             return kRingStatusTimeout;
         }
         ring_cpu_pause();
@@ -2623,7 +2623,7 @@ bool GpuDirectRingProxy::receive_and_reduce_rsag(
         if (total_pending_sends_ && (spins & 3u) == 3u &&
             !reap_peer_send_cqes((spins / 4u) % peers, true)) return false;
         if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
-            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
             return false;
         }
         ring_cpu_pause();
@@ -2683,7 +2683,7 @@ void GpuDirectRingProxy::thread_main() {
             slot.status = st;
             if (st != kRingStatusOk) {
                 fault_count_.fetch_add(1u, std::memory_order_relaxed);
-                ring_host_or_release_u32(&ctrl_->fault, st);
+                ring_host_latch_fault_release_u32(&ctrl_->fault, st);
                 ring_host_to_gpu_dma_fence();
                 ring_host_store_release(&slot.cpu_done_seq, expected_seq);
                 // Do NOT publish send_done_seq on a failed operation: partial-post DMA
@@ -2879,7 +2879,7 @@ uint32_t GpuDirectRingProxy::run_ring4_paired_rs(
             if (stopped()) return false;
             if (done()) return true;
             if ((spins & 4095u) == 4095u && std::chrono::steady_clock::now() > deadline) {
-                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
                 return false;
             }
             ring_cpu_pause();
@@ -3089,7 +3089,7 @@ uint32_t GpuDirectRingProxy::post_peers(
         if ((spins & 3u) == 0u && !reap_direct_send_cqes()) return kRingStatusTransportFailed;
         if (spins == 0u) deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
-            ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTimeout);
             return kRingStatusTimeout;
         }
         ring_cpu_pause();

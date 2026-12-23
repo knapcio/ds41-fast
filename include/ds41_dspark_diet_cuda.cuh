@@ -1425,6 +1425,8 @@ void dspark_shortlist_1ag_rollout_kernel(
                 sm_prev             = wi;
                 if (stream_mb != nullptr) {
                     stream_mb->tokens[j] = wi;
+                    stream_mb->alt_tokens[j] = -1;
+                    stream_mb->alt2_tokens[j] = -1;
                     __threadfence_system();
                     const uint32_t pub = static_cast<uint32_t>(j + 1);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)

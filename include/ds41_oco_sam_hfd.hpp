@@ -5,7 +5,7 @@
 //   Online Speculation Boosters:
 //
 //   1. Online Per-Request Gumbel-Calibration OCO (`DS41_OCO_GUMBEL_CAL=1`,
-//      `DS41_OCO_LOGIT_TEMP=1`, default ON):
+//      `DS41_OCO_LOGIT_TEMP=1`, default OFF — opt-in =1):
 //      - Per-depth `(tau_j, bias_j)` inside `RequestSpecState`, bounded to
 //        `tau_j in [0.65, 1.50]`, `bias_j in [-0.50, +0.50]`, updated ONLY
 //        from that request's own committed `(draft_p_top1, accepted)` outcomes
@@ -162,8 +162,8 @@ inline uint32_t parse_env_u32(const char* name, uint32_t default_val, uint32_t l
 
 // ============================================================================
 // Feature 1: Online Per-Request Gumbel-Calibration OCO
-//   Env: `DS41_OCO_GUMBEL_CAL=1` (default ON)
-//        `DS41_OCO_LOGIT_TEMP=1` (default ON)
+//   Env: `DS41_OCO_GUMBEL_CAL=1` (default OFF)
+//        `DS41_OCO_LOGIT_TEMP=1` (default OFF)
 //
 // Strictly per-request inside `RequestSpecState` (zero global mutable state ->
 // `BINV = 1` solo == C8 bit-exact!). Frozen at draft start, updated once post-
@@ -171,8 +171,8 @@ inline uint32_t parse_env_u32(const char* name, uint32_t default_val, uint32_t l
 // ============================================================================
 
 struct OcoGumbelConfig {
-    bool  enabled             = true;  // DS41_OCO_GUMBEL_CAL (default 1)
-    bool  logit_temp_enabled  = true;  // DS41_OCO_LOGIT_TEMP (default 1)
+    bool  enabled             = true;  // DS41_OCO_GUMBEL_CAL (from_env default 0)
+    bool  logit_temp_enabled  = true;  // DS41_OCO_LOGIT_TEMP (from_env default 0)
     float tau_min             = 0.65f; // strict lower bound on tau_j
     float tau_max             = 1.50f; // strict upper bound on tau_j
     float bias_min            = -0.50f;// strict lower bound on bias_j

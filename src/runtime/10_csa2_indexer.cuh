@@ -329,6 +329,7 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_indexer_q4_tc_kernel(
         const int nxt = cur ^ 1;
         if (base + 32 < max_c_len) issue_k32(base + 32, nxt);
 
+        bool want_flush = false;
         if (my_active && base < my_c_len) {
             const uint4* smK_c = smK + cur * (32 * 16);
             // m16n16 (2 x M16 x 2 x N8 = 4 independent MMA chains, ZERO smQ loads!)
@@ -400,7 +401,10 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_indexer_q4_tc_kernel(
             const int c_e0 = __popc(me0), c_o0 = __popc(mo0), c_e1 = __popc(me1), c_o1 = __popc(mo1);
             const int cnt_w = c_e0 + c_o0 + c_e1 + c_o1;
             int base_w = 0;
-            if (lane == 0 && cnt_w > 0) base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+            if (lane == 0 && cnt_w > 0) {
+                base_w = atomicAdd(&sm_n_cand[my_q], cnt_w);
+                want_flush = (base_w + cnt_w >= kIndexTopK - 32);
+            }
             base_w = __shfl_sync(0xFFFFFFFFu, base_w, 0);
             const uint32_t lmask = (1u << lane) - 1u;
             if (pe0) { int pc = base_w + __popc(me0 & lmask);                      if (pc < kIndexTopK) { sm_cnd_v[q_off + pc] = se0; sm_cnd_i[q_off + pc] = ke0; } }
@@ -410,23 +414,24 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_indexer_q4_tc_kernel(
         }
 
         if (base + 32 < max_c_len) dev_cp_async_wait0();
-        __syncthreads();
-
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            if (sm_n_cand[q] >= kIndexTopK - 32) {
-                const int q_off = q * kIndexTopK;
-                const int nc = sm_n_cand[q];
-                for (int i = nc + tid; i < kIndexTopK; i += 256) {
-                    sm_cnd_v[q_off + i] = -CUDART_INF_F;
-                    sm_cnd_i[q_off + i] = -1;
+        if (__syncthreads_or(want_flush) != 0) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (sm_n_cand[q] >= kIndexTopK - 32) {
+                    const int q_off = q * kIndexTopK;
+                    const int nc = sm_n_cand[q];
+                    for (int i = nc + tid; i < kIndexTopK; i += 256) {
+                        sm_cnd_v[q_off + i] = -CUDART_INF_F;
+                        sm_cnd_i[q_off + i] = -1;
+                    }
+                    __syncthreads();
+                    dev_bitonic_merge_top512(sm_top_v + q_off, sm_top_i + q_off,
+                                             sm_cnd_v + q_off, sm_cnd_i + q_off, tid);
+                    if (tid == 0) sm_n_cand[q] = 0;
+                    __syncthreads();
                 }
-                __syncthreads();
-                dev_bitonic_merge_top512(sm_top_v + q_off, sm_top_i + q_off,
-                                         sm_cnd_v + q_off, sm_cnd_i + q_off, tid);
-                if (tid == 0) sm_n_cand[q] = 0;
-                __syncthreads();
             }
+            __syncthreads(); // every warp finishes reading sm_n_cand[0..3] before next iter appends
         }
         cur = nxt;
     }
@@ -966,7 +971,11 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_indexer_tc_kernel(
         const uint32_t mo = __ballot_sync(0xFFFFFFFFu, po);
         const int cnt_w = __popc(me) + __popc(mo);
         int base_w = 0;
-        if (lane == 0 && cnt_w > 0) base_w = atomicAdd(&sm_n_cand, cnt_w);
+        bool want_flush = false;
+        if (lane == 0 && cnt_w > 0) {
+            base_w = atomicAdd(&sm_n_cand, cnt_w);
+            want_flush = (base_w + cnt_w >= kIndexTopK - 64);
+        }
         base_w = __shfl_sync(0xFFFFFFFFu, base_w, 0);
         if (pe) {
             const int pc = base_w + __popc(me & ((1u << lane) - 1u));
@@ -977,11 +986,9 @@ __global__ __launch_bounds__(256, 2) void rt_csa2_indexer_tc_kernel(
             if (pc < kIndexTopK) { sm_cnd_v[pc] = so; sm_cnd_i[pc] = ko; }
         }
 
-        // Wait for next K tile (if any) AND sync sm_n_cand in ONE single __syncthreads()!
+        // Wait for next K tile (if any) AND decide flush uniformly via __syncthreads_or!
         if (base + tile_stride < total_eval) dev_cp_async_wait0();
-        __syncthreads();
-
-        if (sm_n_cand >= kIndexTopK - 64) {
+        if (__syncthreads_or(want_flush) != 0) {
             const int nc = sm_n_cand;
             for (int i = nc + tid; i < kIndexTopK; i += 256) {
                 sm_cnd_v[i] = -CUDART_INF_F;
@@ -1062,12 +1069,10 @@ __global__ void rt_csa2_indexer_split_merge_kernel(
         const int cnt = split_cnt[static_cast<size_t>(m) * num_splits + s];
         if (cnt <= 0) continue;
         const size_t base_in = (static_cast<size_t>(m) * num_splits + s) * kIndexTopK;
-        const float thresh_v = sm_top_v[kIndexTopK - 1];
-        const int32_t thresh_i = sm_top_i[kIndexTopK - 1];
 
-        // If adding this split could exceed 512 in sm_cnd, flush first!
-        if (sm_n_cand + cnt > kIndexTopK) {
-            const int nc = sm_n_cand;
+        // Read sm_n_cand behind the prior barrier; synchronize before any thread increments sm_n_cand.
+        const int nc = sm_n_cand;
+        if (nc + cnt > kIndexTopK) {
             for (int i = nc + tid; i < kIndexTopK; i += 256) {
                 sm_cnd_v[i] = -CUDART_INF_F;
                 sm_cnd_i[i] = -1;
@@ -1075,6 +1080,8 @@ __global__ void rt_csa2_indexer_split_merge_kernel(
             __syncthreads();
             dev_bitonic_merge_top512(sm_top_v, sm_top_i, sm_cnd_v, sm_cnd_i, tid);
             if (tid == 0) sm_n_cand = 0;
+            __syncthreads();
+        } else {
             __syncthreads();
         }
 
@@ -1091,7 +1098,6 @@ __global__ void rt_csa2_indexer_split_merge_kernel(
                 }
             }
         }
-        (void)thresh_v; (void)thresh_i;
         __syncthreads();
     }
 

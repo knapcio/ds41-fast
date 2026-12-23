@@ -45,7 +45,6 @@ template <class T> T __ldcv(const T* p) { return *p; }
 template <class T> void __stcg(T* p, T v) { *p = v; }
 void __syncthreads() { CHECK(false, "a barrier needs all threads at once"); }
 void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst); }
-void atomicOr_system(unsigned* p, unsigned v) { ring_host_or_release_u32(p, v); }
 
 int wait_timeout_ms = 1500; // ring_host_spin_until counts spins in 32 bits, which a fast host uses up in 4 s
 std::atomic<int> root_releases{0};
@@ -60,6 +59,7 @@ std::atomic<int> root_releases{0};
 
 namespace ds41::comm {
 inline uint32_t ds41_ring_load_fault_device(GpuDirectRingControl* c) { return ring_host_load_acquire_u32(&c->fault); }
+inline uint32_t ds41_ring_latch_fault_sys_u32(uint32_t* p, uint32_t code) { return ring_host_latch_fault_release_u32(p, code); }
 inline void ds41_st_rel_sys_u64(uint64_t* p, uint64_t v) { ring_host_store_release(p, v); }
 inline bool ds41_ring_wait_send_credit_device(GpuDirectRingControl*, GpuDirectRingSlot*, uint64_t) {
     CHECK(false, "the staging kernel must not wait: the engine has a kernel for that");

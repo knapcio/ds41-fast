@@ -398,7 +398,15 @@ bool Ds41Tp4Runtime::draft_eagle3_block(
     const int I = w.ffn_intermediate;
     const int V = w.vocab_size;
     const int R = w.vocab_rank;
-    const int tap_dim = std::min(w.tap_in_dim, dspark_num_taps_ * kHiddenSize);
+    const int engine_tap_dim = dspark_num_taps_ * kHiddenSize;
+    if (w.tap_in_dim != engine_tap_dim) {
+        if (err_out) {
+            *err_out = "EAGLE-3 tap_in_dim (" + std::to_string(w.tap_in_dim) +
+                       ") does not match engine tap dim (" + std::to_string(engine_tap_dim) + ")";
+        }
+        return false;
+    }
+    const int tap_dim = w.tap_in_dim;
 
     // Prepare host metadata (single tiny H2D upload before all K steps!)
     std::vector<uint64_t> h_seeds(static_cast<size_t>(B), 0ULL);
@@ -587,7 +595,8 @@ bool Ds41Tp4Runtime::draft_eagle3_block(
     }
 
     // 3. Single D2H copy of `B * K` drafted token IDs (+ optional confidence probs) at the end of the block!
-    const bool has_eag3_conf = (out_conf != nullptr) && w.aux_head.valid() && (d_eag3_conf_out_ != nullptr);
+    const bool has_eag3_conf = (out_conf != nullptr) && w.aux_head.valid() &&
+                               (w.aux_features >= 2) && (d_eag3_conf_out_ != nullptr);
     if (out_conf != nullptr && !has_eag3_conf) {
         std::fill(out_conf, out_conf + static_cast<size_t>(B) * K, -1.0f);
     }
