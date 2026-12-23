@@ -779,12 +779,13 @@ DS41_RING_HD inline constexpr bool ring_use_dual_rail(
 }
 
 // Deterministic Host+Device quad-rail decision for world == 2 when 4 rails are active (rsbal_mode >= 2).
+// Requires wire_bytes >= rsbal_min_bytes && wire_bytes >= 16384u so quad-rail structurally implies dual-rail.
 DS41_RING_HD inline constexpr bool ring_use_quad_rail(
-    size_t wire_bytes, uint32_t flags, uint32_t rsbal_mode
+    size_t wire_bytes, uint32_t flags, uint32_t rsbal_mode, size_t rsbal_min_bytes
 ) noexcept {
     if (rsbal_mode < 2u) return false;
     if ((flags & kRingFlagRsbalDualRail) == 0u) return false;
-    return wire_bytes >= kGpuDirectRingQuadRailMinBytes;
+    return wire_bytes >= rsbal_min_bytes && wire_bytes >= kGpuDirectRingQuadRailMinBytes;
 }
 
 // ---- Native byte all-gather of the switchless four-rank ring (IRingTransport::is_ring4) ----
@@ -2375,9 +2376,9 @@ inline bool ring_host_wait_slot(GpuDirectRingControl* ctrl, uint64_t seq, uint32
         const int peer = ring_peer_rank(self, k, world);
         if (root >= 0 && peer != root) continue;
         const size_t payload_bytes = ring_host_payload_bytes(slot, peer, world);
-        rails[k] = ring_use_dual_rail(payload_bytes, slot.flags, ctrl->rsbal_enabled != 0u,
-                                      static_cast<size_t>(ctrl->rsbal_min_bytes)) ? 2 : 1;
-        if (world == 2 && k == 0 && ring_use_quad_rail(payload_bytes, slot.flags, ctrl->rsbal_enabled)) {
+        const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
+        rails[k] = ring_use_dual_rail(payload_bytes, slot.flags, ctrl->rsbal_enabled != 0u, rsbal_min) ? 2 : 1;
+        if (world == 2 && k == 0 && ring_use_quad_rail(payload_bytes, slot.flags, ctrl->rsbal_enabled, rsbal_min)) {
             rails[0] = 2;
             wait_quad_aux = true;
         }
@@ -3858,11 +3859,10 @@ __device__ __forceinline__ bool ds41_ring_wait_prefill_rs3_device(
     const size_t wire_bytes = static_cast<size_t>(elem_count) * sizeof(float);
     const uint32_t sflags = ds ? ds->slot_flags[sidx] : slot->flags;
     const uint32_t rsbal_mode = ds ? ds->rsbal_enabled : ctrl->rsbal_enabled;
-    const bool dual = ring_use_dual_rail(
-        wire_bytes, sflags, rsbal_mode != 0u,
-        static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes));
-    const bool quad = (W == 2) && ring_use_quad_rail(wire_bytes, sflags, rsbal_mode);
-    return ds41_ring_wait_peer_flags_device<W>(ctrl, slot, seq, dual, W == 2 ? quad : dual, false, max_spin_iters);
+    const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
+    const bool dual = ring_use_dual_rail(wire_bytes, sflags, rsbal_mode != 0u, rsbal_min);
+    const bool quad = (W == 2) && ring_use_quad_rail(wire_bytes, sflags, rsbal_mode, rsbal_min);
+    return ds41_ring_wait_peer_flags_device<W>(ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, false, max_spin_iters);
 }
 
 // 1-warp (or 1-thread) wait kernel for overlapped prefill `PREFILL_RS_F32_TO_BF16`:
@@ -4070,9 +4070,9 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
                     const bool dual = ring_use_dual_rail(
                         static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_on, rsbal_min);
                     const bool quad = (W == 2) && ring_use_quad_rail(
-                        static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_mode);
+                        static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_mode, rsbal_min);
                     ok = ds41_ring_wait_peer_flags_warp_device<true, W>(
-                        ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
+                        ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                         multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                         multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
                 } else {
@@ -4115,9 +4115,9 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
         const bool dual = ring_use_dual_rail(
             static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_on, rsbal_min);
         const bool quad = (W == 2) && ring_use_quad_rail(
-            static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_mode);
+            static_cast<size_t>(wire_bytes_per_peer), sflags, rsbal_mode, rsbal_min);
         ok = ds41_ring_wait_peer_flags_device<W>(
-            ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
+            ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
     } else {
         ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters);
     }
@@ -4180,10 +4180,10 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
                     const bool rsbal_on = (rsbal_mode != 0u);
                     const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
                     const size_t p0_bytes = qp.len(ring_peer_rank(self_rank, 0, W)) * sizeof(uint16_t);
-                    const bool d0 = ring_use_dual_rail(p0_bytes, sflags, rsbal_on, rsbal_min);
                     bool d1 = false;
-                    if constexpr (W == 2) d1 = ring_use_quad_rail(p0_bytes, sflags, rsbal_mode);
+                    if constexpr (W == 2) d1 = ring_use_quad_rail(p0_bytes, sflags, rsbal_mode, rsbal_min);
                     else d1 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 1, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+                    const bool d0 = ring_use_dual_rail(p0_bytes, sflags, rsbal_on, rsbal_min) || (W == 2 && d1);
                     const bool d2 = (W == 4) && ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 2)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
                     ok = ds41_ring_wait_peer_flags_warp_device<true, W, L2pfAfterR1>(
                         ctrl, slot, seq, d0, d1, d2, max_spin_iters, 16u, /*require_local_aux=*/true,
@@ -4239,10 +4239,10 @@ static __global__ void ds41_ring_wait_bf16ag_1thread_kernel(
         const bool rsbal_on = (rsbal_mode != 0u);
         const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
         const size_t p0_bytes = qp.len(ring_peer_rank(self_rank, 0, W)) * sizeof(uint16_t);
-        const bool d0 = ring_use_dual_rail(p0_bytes, sflags, rsbal_on, rsbal_min);
         bool d1 = false;
-        if constexpr (W == 2) d1 = ring_use_quad_rail(p0_bytes, sflags, rsbal_mode);
+        if constexpr (W == 2) d1 = ring_use_quad_rail(p0_bytes, sflags, rsbal_mode, rsbal_min);
         else d1 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 1, W)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
+        const bool d0 = ring_use_dual_rail(p0_bytes, sflags, rsbal_on, rsbal_min) || (W == 2 && d1);
         const bool d2 = (W == 4) && ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 2)) * sizeof(uint16_t), sflags, rsbal_on, rsbal_min);
         ok = ds41_ring_wait_peer_flags_device<W>(
             ctrl, slot, seq, d0, d1, d2, max_spin_iters, 16u, /*require_local_aux=*/true);
@@ -4842,9 +4842,9 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
                 const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
                 const size_t wire_b = static_cast<size_t>(elem_count) * sizeof(float);
                 const bool dual = ring_use_dual_rail(wire_b, sflags, rsbal_on, rsbal_min);
-                const bool quad = (W == 2) && ring_use_quad_rail(wire_b, sflags, rsbal_mode);
+                const bool quad = (W == 2) && ring_use_quad_rail(wire_b, sflags, rsbal_mode, rsbal_min);
                 ok = ds41_ring_wait_peer_flags_warp_device<false, W>(
-                    ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
+                    ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                     multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
@@ -4913,11 +4913,11 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_kernel(
     if (threadIdx.x == 0) {
         if (ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
             const size_t wire_b = static_cast<size_t>(elem_count) * sizeof(float);
-            const bool dual = ring_use_dual_rail(
-                wire_b, slot->flags, ctrl->rsbal_enabled != 0u, static_cast<size_t>(ctrl->rsbal_min_bytes));
-            const bool quad = (W == 2) && ring_use_quad_rail(wire_b, slot->flags, ctrl->rsbal_enabled);
+            const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
+            const bool dual = ring_use_dual_rail(wire_b, slot->flags, ctrl->rsbal_enabled != 0u, rsbal_min);
+            const bool quad = (W == 2) && ring_use_quad_rail(wire_b, slot->flags, ctrl->rsbal_enabled, rsbal_min);
             s_ok = ds41_ring_wait_peer_flags_device<W>(
-                ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 64u) ? 1 : 0;
+                ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 64u) ? 1 : 0;
         } else {
             s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
@@ -4961,11 +4961,11 @@ static __global__ void ds41_ring_wait_and_reduce4_bf16_kernel(
     if (threadIdx.x == 0) {
         if (ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
             const size_t wire_b = static_cast<size_t>(elem_count) * sizeof(uint16_t);
-            const bool dual = ring_use_dual_rail(
-                wire_b, slot->flags, ctrl->rsbal_enabled != 0u, static_cast<size_t>(ctrl->rsbal_min_bytes));
-            const bool quad = (W == 2) && ring_use_quad_rail(wire_b, slot->flags, ctrl->rsbal_enabled);
+            const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
+            const bool dual = ring_use_dual_rail(wire_b, slot->flags, ctrl->rsbal_enabled != 0u, rsbal_min);
+            const bool quad = (W == 2) && ring_use_quad_rail(wire_b, slot->flags, ctrl->rsbal_enabled, rsbal_min);
             s_ok = ds41_ring_wait_peer_flags_device<W>(
-                ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 32u) ? 1 : 0;
+                ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 32u) ? 1 : 0;
         } else {
             s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
@@ -5181,10 +5181,10 @@ static __global__ void ds41_ring_wait_and_unpack_bf16ag_kernel(
             const bool rsbal_on = (rsbal_mode != 0u);
             const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
             const size_t p0_bytes = qp.len(ring_peer_rank(self_rank, 0, W)) * sizeof(uint16_t);
-            const bool d0 = ring_use_dual_rail(p0_bytes, slot->flags, rsbal_on, rsbal_min);
             bool d1 = false;
-            if constexpr (W == 2) d1 = ring_use_quad_rail(p0_bytes, slot->flags, rsbal_mode);
+            if constexpr (W == 2) d1 = ring_use_quad_rail(p0_bytes, slot->flags, rsbal_mode, rsbal_min);
             else d1 = ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 1, W)) * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
+            const bool d0 = ring_use_dual_rail(p0_bytes, slot->flags, rsbal_on, rsbal_min) || (W == 2 && d1);
             const bool d2 = (W == 4) && ring_use_dual_rail(qp.len(ring_peer_rank(self_rank, 2)) * sizeof(uint16_t), slot->flags, rsbal_on, rsbal_min);
             s_ok = ds41_ring_wait_peer_flags_device<W>(
                 ctrl, slot, seq, d0, d1, d2, max_spin_iters, 64u, /*require_local_aux=*/true) ? 1 : 0;
@@ -5525,9 +5525,9 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
                 const size_t rsbal_min = static_cast<size_t>(ds ? ds->rsbal_min_bytes : ctrl->rsbal_min_bytes);
                 const size_t wire_b = static_cast<size_t>(elem_count) * sizeof(uint16_t);
                 const bool dual = ring_use_dual_rail(wire_b, sflags, rsbal_on, rsbal_min);
-                const bool quad = (W == 2) && ring_use_quad_rail(wire_b, sflags, rsbal_mode);
+                const bool quad = (W == 2) && ring_use_quad_rail(wire_b, sflags, rsbal_mode, rsbal_min);
                 ok = ds41_ring_wait_peer_flags_warp_device<false, W>(
-                    ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
+                    ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                     multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {
@@ -5600,11 +5600,11 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_kernel(
     if (threadIdx.x == 0) {
         if (ring_slot_uses_direct_peer_flags_w<W>(ctrl, slot)) {
             const size_t wire_b = static_cast<size_t>(elem_count) * sizeof(uint16_t);
-            const bool dual = ring_use_dual_rail(
-                wire_b, slot->flags, ctrl->rsbal_enabled != 0u, static_cast<size_t>(ctrl->rsbal_min_bytes));
-            const bool quad = (W == 2) && ring_use_quad_rail(wire_b, slot->flags, ctrl->rsbal_enabled);
+            const size_t rsbal_min = static_cast<size_t>(ctrl->rsbal_min_bytes);
+            const bool dual = ring_use_dual_rail(wire_b, slot->flags, ctrl->rsbal_enabled != 0u, rsbal_min);
+            const bool quad = (W == 2) && ring_use_quad_rail(wire_b, slot->flags, ctrl->rsbal_enabled, rsbal_min);
             s_ok = ds41_ring_wait_peer_flags_device<W>(
-                ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 64u) ? 1 : 0;
+                ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 64u) ? 1 : 0;
         } else {
             s_ok = ds41_ring_wait_done_device<W>(ctrl, slot, seq, max_spin_iters) ? 1 : 0;
         }
@@ -5716,13 +5716,14 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
     bool ok = true;
     if (ring_uses_rx_credit(W) && lane == 0u) ds41_ring_release_prev_slot<W>(ctrl, slot, seq);
     if (ds41_ring_slot_uses_direct_peer_flags_hbm<W>(ds, sidx, wire_bytes_per_peer)) {
+        const size_t rsbal_min = static_cast<size_t>(ds->rsbal_min_bytes);
         const bool dual = ring_use_dual_rail(
             static_cast<size_t>(wire_bytes_per_peer), ds->slot_flags[sidx],
-            ds->rsbal_enabled != 0u, static_cast<size_t>(ds->rsbal_min_bytes));
+            ds->rsbal_enabled != 0u, rsbal_min);
         const bool quad = (W == 2 && peer_idx == 0) && ring_use_quad_rail(
-            static_cast<size_t>(wire_bytes_per_peer), ds->slot_flags[sidx], ds->rsbal_enabled);
+            static_cast<size_t>(wire_bytes_per_peer), ds->slot_flags[sidx], ds->rsbal_enabled, rsbal_min);
         const uint64_t* flag = nullptr;
-        if (lane == 0u || (lane == 1u && dual)) flag = &slot->peer_rx_flag[peer_idx][lane].seq;
+        if (lane == 0u || (lane == 1u && (dual || quad))) flag = &slot->peer_rx_flag[peer_idx][lane].seq;
         else if (quad && (lane == 2u || lane == 3u)) flag = &slot->peer_rx_flag[1][lane - 2u].seq;
         int ready = flag == nullptr;
         for (uint32_t spins = 0u;; ++spins) {
@@ -6109,9 +6110,9 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
                 const bool dual = ring_use_dual_rail(
                     static_cast<size_t>(chunk_bytes), sflags, rsbal_on, rsbal_min);
                 const bool quad = (W == 2) && ring_use_quad_rail(
-                    static_cast<size_t>(chunk_bytes), sflags, rsbal_mode);
+                    static_cast<size_t>(chunk_bytes), sflags, rsbal_mode, rsbal_min);
                 ok = ds41_ring_wait_peer_flags_warp_device<false, W>(
-                    ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
+                    ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false,
                     multi_warp_pf ? nullptr : pf_ptr0, multi_warp_pf ? 0u : pf_bytes0,
                     multi_warp_pf ? nullptr : pf_ptr1, multi_warp_pf ? 0u : pf_bytes1);
             } else {

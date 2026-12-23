@@ -211,8 +211,10 @@ void test_allocator_and_layout() {
     bad.rank = 4; // invalid
     CHECK(!alloc.allocate_ring_slab(bad), "expected reject rank=4");
     bad.rank = 0;
-    bad.world_size = 2;
-    CHECK(!alloc.allocate_ring_slab(bad), "expected reject world_size=2");
+    bad.world_size = 1;
+    CHECK(!alloc.allocate_ring_slab(bad), "expected reject world_size=1");
+    bad.world_size = 5;
+    CHECK(!alloc.allocate_ring_slab(bad), "expected reject world_size=5");
     bad.world_size = 4;
     bad.slot_tx_bytes = 0;
     CHECK(!alloc.allocate_ring_slab(bad), "expected reject slot_tx_bytes=0");

@@ -262,7 +262,7 @@ public:
                                         v2_hdr, static_cast<uint32_t>(lid), static_cast<uint32_t>(rank),
                                         static_cast<uint32_t>(world_size), rdr->file_size());
                                 if (!detected_v2 || v2_hdr.total_rows != default_rows[i]) return false;
-                                if (world_size == 3 && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) return false;
+                                if ((world_size == 3 || world_size == 2) && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) return false;
                             }
                         } else {
                             return false;
@@ -286,7 +286,7 @@ public:
                             rank, lid, cand_path.c_str(),
                             static_cast<unsigned long long>(v2_hdr.local_rows),
                             static_cast<unsigned long long>(v2_hdr.total_rows),
-                            world_size == 3 ? "8 of 24" : "2+2+2",
+                            world_size == 3 ? "8 of 24" : (world_size == 2 ? "4+4+4" : "2+2+2"),
                             ls.reader->using_io_uring() ? 1 : 0,
                             ls.reader->is_o_direct() ? 1 : 0);
                         continue;

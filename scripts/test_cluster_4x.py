@@ -345,9 +345,9 @@ class LauncherTests(unittest.TestCase):
 
     def test_three_node_ring_rejects_bad_settings(self):
         for script in (START, STOP):
-            for args in (["--world-size", "2"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):
-                self.invoke(*args, script=script, reject="--world-size must be 3 or 4")
-            self.invoke("--world-size", script=script, reject="--world-size requires 3 or 4")
+            for args in (["--world-size", "1"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):
+                self.invoke(*args, script=script, reject="--world-size must be 2, 3, or 4")
+            self.invoke("--world-size", script=script, reject="--world-size requires 2, 3, or 4")
             self.invoke("--world-size=4", "--world-size=3", script=script, reject="duplicate --world-size")
         four_hosts = "DS41_HOSTS=(a b c d)\n"
         for script in (START3, STOP3):
@@ -392,9 +392,12 @@ class LauncherTests(unittest.TestCase):
             for script in (START, STOP):
                 self.invoke(f"--world-size={7 - world}", script=script, config=hosts,
                             reject=f"exactly {7 - world} hosts (got {world})")
+        out2 = self.invoke(DS41_HOSTS="a b")
+        self.assertIn(f"{VERSION} TP2", out2)
+        self.assertEqual(out2.count("DS41_WORLD_SIZE=2 "), 2)
         for script in (START, STOP):
-            for hosts in ("", "a", "a b", "a b c d e"):
-                self.invoke(script=script, DS41_HOSTS=hosts, reject="must list 3 or 4 hosts")
+            for hosts in ("", "a", "a b c d e"):
+                self.invoke(script=script, DS41_HOSTS=hosts, reject="must list 2, 3, or 4 hosts")
 
     def test_compat_wrappers(self):
         scripts = sorted(HERE.glob("cluster*.sh"))

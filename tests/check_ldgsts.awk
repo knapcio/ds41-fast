@@ -1,4 +1,5 @@
 # cuobjdump -sass <binary> | awk -f tests/check_ldgsts.awk
+# cuobjdump -sass <standalone_test> | awk -v allow_zero=1 -f tests/check_ldgsts.awk
 #
 # Fails if any global access uses an odd uniform register as descriptor (desc[UR1], desc[UR3], ...): a
 # descriptor is a register pair, and CUDA 13.0 can emit such an illegal instruction for a hinted
@@ -27,6 +28,10 @@ function finish() {
 END {
     finish()
     printf "%d functions, %d global accesses, %d hinted kernels, %d problems\n", functions, accesses, kernels, bad
-    if (bad || !accesses || !kernels) exit 1
-    print "PASS SASS: no odd descriptor, no stack use and the evict_first policy in every hinted kernel"
+    if (bad || !accesses || (!kernels && !allow_zero)) exit 1
+    if (!kernels && allow_zero) {
+        print "PASS SASS: no odd descriptor across all functions (0 hinted decode_evict_first kernels; allow_zero=1)"
+    } else {
+        print "PASS SASS: no odd descriptor, no stack use and the evict_first policy in every hinted kernel"
+    }
 }

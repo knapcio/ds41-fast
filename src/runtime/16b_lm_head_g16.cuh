@@ -12,8 +12,8 @@
 //   exact     BF16 rows of survivors       10,240 B/row           same bits as the dense head
 //   final     best row by (score, smaller id)
 //
-// The shard of four ranks has 32,320 rows, known to the kernels at compile time. The shards of three ranks have
-// 43,104, 43,104 and 43,072 rows: the same kernels then take their row count as one more argument (ShardRows).
+// The shard of four ranks has 32,320 rows, known to the kernels at compile time. The shards of three ranks
+// (43,104, 43,104, 43,072 rows) and two ranks (64,640 rows) pass their row count as one more argument (ShardRows).
 //
 // Every launch may be captured in a CUDA graph: fixed addresses and grids, no host round trip. The
 // chain is a PDL chain. Its members wait for their predecessor before they touch anything mutable.
@@ -616,7 +616,7 @@ struct Pass { // everything one pass reads and writes, all on the device
     const float* temps = nullptr;
     const __nv_bfloat16* head = nullptr;  // [V, K]
     LmHeadG16View planes{};               // planes.vocab_local is V
-    int ranks = g16::kRanks;              // cluster size, for the threshold exchange: 4 or 3
+    int ranks = g16::kRanks;              // cluster size, for the threshold exchange: 4, 3 or 2
 
     float* x_norms = nullptr;             // [M]
     unsigned long long *best_lb = nullptr, *seed_v = nullptr; // [M]
@@ -733,7 +733,8 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
     if (upto == Upto::kSeeds) return cudaSuccess;
     if constexpr (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t>) {
         if (!exchange(static_cast<const float*>(p.wire), p.gathered, g16::threshold_bytes(M))) return cudaErrorUnknown;
-        DS41_G16_TRY(pdl(p.stream, 1, WIDE ? g16::kMaxWideRows : g16::kMaxRows, 0, p.ranks == 3 ? g16_merge_kernel<3> : g16_merge_kernel<4>,
+        auto* merge_fn = p.ranks == 2 ? g16_merge_kernel<2> : (p.ranks == 3 ? g16_merge_kernel<3> : g16_merge_kernel<4>);
+        DS41_G16_TRY(pdl(p.stream, 1, WIDE ? g16::kMaxWideRows : g16::kMaxRows, 0, merge_fn,
                          p.gathered, p.best_lb, M));
     }
     if constexpr (WIDE) {
@@ -769,7 +770,7 @@ inline cudaError_t launch_shard(const Pass& p, int M, int topk, Exchange&& excha
 template <class Exchange>
 inline cudaError_t launch(const Pass& p, int M, int topk, Exchange&& exchange, Upto upto = Upto::kAll) {
     if (M < 1 || M > g16::kMaxWideRows || topk < 0 || topk > g16::kMaxTopK || !p.planes.valid()) return cudaErrorInvalidValue;
-    if (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t> && p.ranks != 4 && p.ranks != 3) return cudaErrorInvalidValue;
+    if (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t> && p.ranks != 4 && p.ranks != 3 && p.ranks != 2) return cudaErrorInvalidValue;
     const int V = p.planes.vocab_local;
     return V == g16::kVocabLocal ? launch_shard(p, M, topk, exchange, upto) : launch_shard(p, M, topk, exchange, upto, V);
 }

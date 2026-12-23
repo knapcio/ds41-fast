@@ -132,9 +132,14 @@ void test_cluster_mesh_ring_dispatch() {
     stopped.ring_proxy_running = false;
     REQUIRE(select_ring_direct_mode(stopped, 5120u, true) == RingDispatchMode::FALLBACK_HOST_SYNC);
 
+    RingDispatchConfig w1 = cfg;
+    w1.world_size = 1;
+    REQUIRE(select_ring_direct_mode(w1, 5120u, true) == RingDispatchMode::FALLBACK_HOST_SYNC);
+
     RingDispatchConfig w2 = cfg;
     w2.world_size = 2;
-    REQUIRE(select_ring_direct_mode(w2, 5120u, true) == RingDispatchMode::FALLBACK_HOST_SYNC);
+    w2.ring_rsag_min_elems = 1048576u / sizeof(float);
+    REQUIRE(select_ring_direct_mode(w2, 5120u, true) == RingDispatchMode::RING_ALLREDUCE_F32);
 
     // Three ranks: the same choice, with the later crossover the engine sets (524288 bytes, so M >= 26).
     RingDispatchConfig w3 = cfg;
@@ -1007,12 +1012,12 @@ void test_three_rank_argmax_and_merge_gate() {
 
     using ds41::runtime::gpu_merge_comm_ready;
     REQUIRE(gpu_merge_comm_ready(1, false, false));
-    for (const int world : {3, 4}) {
+    for (const int world : {2, 3, 4}) {
         REQUIRE(gpu_merge_comm_ready(world, true, true));
         REQUIRE(!gpu_merge_comm_ready(world, true, false));
         REQUIRE(!gpu_merge_comm_ready(world, false, true));
     }
-    REQUIRE(!gpu_merge_comm_ready(2, true, true));
+    REQUIRE(!gpu_merge_comm_ready(5, true, true));
     std::printf("[PASS] test_three_rank_argmax_and_merge_gate\n");
 }
 

@@ -1564,9 +1564,9 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                     const size_t wire_b = static_cast<size_t>(H) * sizeof(float);
                     const bool dual = ds41::comm::ring_use_dual_rail(
                         wire_b, sflags, rsbal_mode != 0u, rsbal_min);
-                    const bool quad = (W == 2) && ds41::comm::ring_use_quad_rail(wire_b, sflags, rsbal_mode);
+                    const bool quad = (W == 2) && ds41::comm::ring_use_quad_rail(wire_b, sflags, rsbal_mode, rsbal_min);
                     ok = ds41::comm::ds41_ring_wait_peer_flags_warp_device<false, W>(
-                        ctrl, slot, seq, dual, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
+                        ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
                 }
             } else {
                 int done_ok = 0;

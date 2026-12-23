@@ -41,10 +41,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
     }
     if (ds41::vision_tp::vision_tp_request_rejected(ds41::vision_tp::env_vision_tp(), cfg->world_size)) {
         std::fprintf(stderr,
-                     "[ds41_engine] rank=%u FATAL: DS41_VISION_TP=1 needs four ranks and does not work at world_size=3 "
-                     "(TP3): 16 heads and the 2816 and 5120 MLP channels do not split by 3. Unset it on every rank: "
-                     "vision then runs on rank 0. DS41_VISION_DP=1 spreads the images of a request over all three ranks\n",
-                     cfg->rank);
+                     "[ds41_engine] rank=%u FATAL: DS41_VISION_TP=1 needs four ranks and does not work at world_size=%u "
+                     "(TP%u). Unset it on every rank: vision then runs on rank 0. DS41_VISION_DP=1 spreads the images "
+                     "of a request over all %u ranks\n",
+                     cfg->rank, cfg->world_size, cfg->world_size, cfg->world_size);
         return DS41_ERR_INVALID_ARG;
     }
     if (cfg->enable_vision != 0u &&
@@ -794,7 +794,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
 
             if (eng->num_bound_layers == ds41::kNumLayers) {
-                eng->engine_name = cfg->world_size == 3u ? "ds41-fast-sm121a-v0.6-tp3" : "ds41-fast-sm121a-v0.6-tp4";
+                eng->engine_name = cfg->world_size == 2u ? "ds41-fast-sm121a-v0.6-tp2" : (cfg->world_size == 3u ? "ds41-fast-sm121a-v0.6-tp3" : "ds41-fast-sm121a-v0.6-tp4");
             } else {
                 eng->engine_name = "ds41-fast-sm121a-v0.6-bringup";
             }
@@ -1229,6 +1229,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const uint64_t ag_chunk = eng->cluster.tp3_ag_chunk_bytes();
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &ag_chunk, sizeof(ag_chunk));
+                }
+                if (cfg->world_size == 2u) {
+                    constexpr uint64_t ring2_rev = ds41::comm::kRing2WireRev;
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &ring2_rev, sizeof(ring2_rev));
+                    const uint8_t quad_rail = eng->cluster.quad_rail_active() ? 1u : 0u;
+                    local_agree.binary_digest_u64 = fnv1a_update(
+                        local_agree.binary_digest_u64, &quad_rail, sizeof(quad_rail));
                 }
                 // DS41_RING4_AG_MIN_BYTES, DS41_RING4_AG_WAVE_KB: path and wave count of a byte all-gather. Off adds nothing.
                 local_agree.binary_digest_u64 = ds41::comm::ring4_ag_fold_startup_agreement(

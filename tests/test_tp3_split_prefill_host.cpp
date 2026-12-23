@@ -199,7 +199,9 @@ void test_w2_plan() {
     CHECK(!p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 4224, 3968, 0, 0, W).valid);
     CHECK(!p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 4096, 4096, 0, -1, W).valid);
     CHECK(p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 4224, 3968, 0, -1, W).valid);
-    CHECK(!p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 0, 0, 0, -1, 2).valid);
+    CHECK(p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 0, 0, 0, -1, 2).valid ==
+          tp::sp_capable(2));
+    CHECK(!p16b::plan_w2_direct_mr_bands(8192, ds41::kHiddenSize, kSlotCap, 0, 0, 0, -1, 1).valid);
     CHECK(p16b::w2_direct_mr_world_ok(4) && p16b::w2_direct_mr_world_ok(3) == p16b::kP24aMapsThreeRanks);
     std::printf("[PASS] W2 ring plan: one owner per token, padding only on the last rank\n");
 }
@@ -398,6 +400,8 @@ void test_paired_32k() {
     in.first_chunk_planned = 16384;
     CHECK(p32k::plan_paired_32k(in).eligible);
     in.world_size = 2;
+    CHECK(p32k::plan_paired_32k(in).eligible == tp::tp_feature_policy(2).split_prefill);
+    in.world_size = 1;
     CHECK(!p32k::plan_paired_32k(in).eligible);
 
     const auto rows = [](int m) { return pp::compute_h16_asymmetric_split(m, true, 1024, 0, pp::kSlotBytesPerRound, W).a_tokens; };

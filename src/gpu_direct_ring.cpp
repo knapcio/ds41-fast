@@ -1317,7 +1317,8 @@ bool GpuDirectRingProxy::use_dual_rail(size_t wire_bytes, uint32_t flags) const 
 }
 
 bool GpuDirectRingProxy::use_quad_rail(size_t wire_bytes, uint32_t flags) const noexcept {
-    return quad_rail_active_ && cfg_.rsbal_enabled && ring_use_quad_rail(wire_bytes, flags, 2u);
+    return quad_rail_active_ && cfg_.rsbal_enabled &&
+           ring_use_quad_rail(wire_bytes, flags, 2u, cfg_.rsbal_min_bytes);
 }
 
 bool GpuDirectRingProxy::use_inline_hint(size_t wire_bytes, uint32_t flags) const noexcept {

@@ -1119,6 +1119,130 @@ bool test_dual_and_quad_rail_striping() {
         proxy[0].stop();
         proxy[1].stop();
     }
+
+    // 4c) Regression for rsbal_min_bytes = 32768 with wire_bytes = 20480 in Quad-Rail mode:
+    //     ring_use_quad_rail MUST gate on wire_bytes >= rsbal_min_bytes && wire_bytes >= 16384u
+    //     so sender and receiver agree on single-rail TX/wait (preventing 4-rail TX vs 3-rail wait).
+    {
+        CHECK(!ring_use_dual_rail(20480u, kRingFlagDefault, true, 32768u),
+              "20480 B < rsbal_min=32768 B must disable dual-rail");
+        CHECK(!ring_use_quad_rail(20480u, kRingFlagDefault, 2u, 32768u),
+              "20480 B < rsbal_min=32768 B must disable quad-rail");
+        CHECK(!ring_use_quad_rail(8192u, kRingFlagDefault, 2u, 4096u),
+              "8192 B < 16384 B floor must disable quad-rail");
+        CHECK(ring_use_quad_rail(32768u, kRingFlagDefault, 2u, 32768u),
+              "32768 B >= rsbal_min=32768 B must enable quad-rail");
+
+        Ring2Fabric fab(64u * 1024u, 4u);
+        GpuDirectRingAllocator alloc[2];
+        for (int r = 0; r < 2; ++r) {
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = r; scfg.world_size = 2;
+            scfg.slot_tx_bytes = 128u * 1024u;
+            scfg.slot_rx_bytes = 64u * 1024u;
+            scfg.slot_aux_bytes = 32u * 1024u;
+            scfg.prefer_cu_mem_host_numa = false;
+            scfg.allow_cuda_mapped_fallback = false;
+            scfg.allow_posix_fallback = true;
+            CHECK(alloc[r].allocate_ring_slab(scfg), "quad rsbal=32K slab alloc");
+            fab.attach_slab(r, static_cast<uint8_t*>(alloc[r].slab_host_ptr()), alloc[r].slab_bytes());
+        }
+        MockDualLink pri0(&fab, 0, 1, 0u), aux0(&fab, 0, 1, 2u);
+        MockDualLink pri1(&fab, 1, 0, 0u), aux1(&fab, 1, 0, 2u);
+        RdmaDirect4MeshT<MockDualLink> mesh[2];
+        MockDualLink* l0[1]{&pri0};
+        MockDualLink* l1[1]{&pri1};
+        CHECK(mesh[0].init(0, 2, l0) && mesh[1].init(1, 2, l1), "quad rsbal=32K mesh init");
+        mesh[0].set_direct_mr_enabled(true); mesh[0].set_aux_peer_link(&aux0);
+        mesh[1].set_direct_mr_enabled(true); mesh[1].set_aux_peer_link(&aux1);
+
+        GpuDirectRingProxy proxy[2];
+        for (int r = 0; r < 2; ++r) {
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = r; pcfg.world_size = 2;
+            pcfg.enable_direct_mr = true; pcfg.rsbal_enabled = true;
+            pcfg.rsbal_min_bytes = 32768u;
+            pcfg.idle_spin_ns = 100000ull; pcfg.idle_sleep_us = 20u;
+            CHECK(proxy[r].start(alloc[r].control_host(), &mesh[r], pcfg), "quad rsbal=32K proxy start");
+            CHECK(proxy[r].quad_rail_active() && alloc[r].control_host()->rsbal_enabled == 2u &&
+                  alloc[r].control_host()->rsbal_min_bytes == 32768u,
+                  "quad mode active with rsbal_min_bytes=32768");
+        }
+
+        auto run_ar_check = [&](size_t elems) -> bool {
+            std::vector<float> v0(elems), v1(elems), o0(elems), o1(elems);
+            for (size_t i = 0; i < elems; ++i) {
+                v0[i] = make_f32(0, i, 777u + elems);
+                v1[i] = make_f32(1, i, 777u + elems);
+            }
+            bool ok0 = false, ok1 = false;
+            std::thread t0([&] {
+                auto* c = alloc[0].control_host();
+                const uint64_t next = c->gpu_seq_counter + 1ull;
+                if (!ring_host_wait_send_credit(c, next)) return;
+                auto& sl = c->slots[ring_slot_index(next, c->initial_seq)];
+                std::memcpy(sl.tx_buf, v0.data(), elems * sizeof(float));
+                uint64_t seq = 0;
+                if (!ring_host_try_submit_slot(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, elems, sizeof(float), kRingFlagDefault, &seq)) return;
+                if (!ring_host_wait_slot(c, seq)) return;
+                ring_host_reduce4_f32(sl, 0, o0.data(), nullptr, elems);
+                ring_host_release_slot(c, seq);
+                ok0 = true;
+            });
+            std::thread t1([&] {
+                auto* c = alloc[1].control_host();
+                const uint64_t next = c->gpu_seq_counter + 1ull;
+                if (!ring_host_wait_send_credit(c, next)) return;
+                auto& sl = c->slots[ring_slot_index(next, c->initial_seq)];
+                std::memcpy(sl.tx_buf, v1.data(), elems * sizeof(float));
+                uint64_t seq = 0;
+                if (!ring_host_try_submit_slot(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, elems, sizeof(float), kRingFlagDefault, &seq)) return;
+                if (!ring_host_wait_slot(c, seq)) return;
+                ring_host_reduce4_f32(sl, 1, o1.data(), nullptr, elems);
+                ring_host_release_slot(c, seq);
+                ok1 = true;
+            });
+            t0.join(); t1.join();
+            if (!ok0 || !ok1) return false;
+            for (size_t i = 0; i < elems; ++i) {
+                const float exp = v0[i] + v1[i];
+                if (f32_bits(o0[i]) != f32_bits(exp) || f32_bits(o1[i]) != f32_bits(exp)) return false;
+            }
+            return true;
+        };
+
+        // wire_bytes = 20480 B (in [16384, 32768)) -> single-rail TX on rail 0 only
+        fab.reset_rail_counters();
+        CHECK(run_ar_check(5120u), "20480 B AR with rsbal_min=32768 in quad-rail mode ok");
+        for (int r = 0; r < 2; ++r) {
+            CHECK(fab.rail_bytes(r, 0) == 20480u && fab.rail_posts(r, 0) == 1u &&
+                  fab.rail_bytes(r, 1) == 0u && fab.rail_bytes(r, 2) == 0u && fab.rail_bytes(r, 3) == 0u,
+                  "20480 B < rsbal_min=32768 uses single rail 0 in quad-rail mode");
+        }
+        const uint64_t seq_20k = alloc[0].control_host()->gpu_seq_counter;
+        const auto& sl_20k = alloc[0].control_host()->slots[ring_slot_index(seq_20k, 0ull)];
+        CHECK(sl_20k.peer_rx_flag[0][0].seq == seq_20k && sl_20k.peer_rx_flag[0][1].seq == 0ull &&
+              sl_20k.peer_rx_flag[1][0].seq == 0ull && sl_20k.peer_rx_flag[1][1].seq == 0ull,
+              "20480 B < rsbal_min=32768 signals only peer_rx_flag[0][0]");
+
+        // wire_bytes = 32768 B (>= rsbal_min=32768) -> 4-rail 25/25/25/25 split (8192 B each)
+        fab.reset_rail_counters();
+        CHECK(run_ar_check(8192u), "32768 B AR with rsbal_min=32768 in quad-rail mode ok");
+        for (int r = 0; r < 2; ++r) {
+            for (uint32_t q = 0; q < 4u; ++q) {
+                CHECK(fab.rail_bytes(r, q) == 8192u && fab.rail_posts(r, q) == 1u,
+                      "32768 B >= rsbal_min=32768 splits 25/25/25/25 across 4 rails");
+            }
+        }
+        const uint64_t seq_32k = alloc[0].control_host()->gpu_seq_counter;
+        const auto& sl_32k = alloc[0].control_host()->slots[ring_slot_index(seq_32k, 0ull)];
+        CHECK(sl_32k.peer_rx_flag[0][0].seq == seq_32k && sl_32k.peer_rx_flag[0][1].seq == seq_32k &&
+              sl_32k.peer_rx_flag[1][0].seq == seq_32k && sl_32k.peer_rx_flag[1][1].seq == seq_32k,
+              "32768 B >= rsbal_min=32768 signals all 4 peer_rx_flag cachelines");
+
+        proxy[0].stop();
+        proxy[1].stop();
+    }
     return true;
 }
 

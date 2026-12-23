@@ -122,8 +122,8 @@ static void test_sp_rows() {
     }
     CHECK(tp::sp_stride(16384, 3) == 5462);
     CHECK(tp::sp_stride(0, 3) == 0 && tp::sp_rows(0, 0, 3).size() == 0);
-    CHECK(!tp::sp_capable(1) && !tp::sp_capable(2) && tp::sp_capable(3) && tp::sp_capable(4));
-    CHECK(tp::sp_layout_world(1) == 4 && tp::sp_layout_world(2) == 4 && tp::sp_layout_world(3) == 3);
+    CHECK(!tp::sp_capable(1) && tp::sp_capable(2) && tp::sp_capable(3) && tp::sp_capable(4));
+    CHECK(tp::sp_layout_world(1) == 4 && tp::sp_layout_world(2) == 2 && tp::sp_layout_world(3) == 3);
     CHECK(tp::sp_pad_rows(16384, 3) == 16386 && tp::sp_pad_rows(16384, 4) == 16384);
     // The runtime allocates `alloc` rows for a chunk limit of `max_tokens`. No padded chunk needs more,
     // and one rank's rows fit in sp_stride(alloc).
@@ -374,8 +374,16 @@ static void test_layer_shards() {
     CHECK(tp::check_layer_shards(packed_layer(0, 3, true, false), 2, 3) != nullptr);
     CHECK(tp::check_layer_shards(packed_layer(2, 3, true, false), 0, 3) != nullptr);
     CHECK(tp::check_layer_shards(packed_layer(0, 3, true, false), 3, 3) != nullptr);
-    // Other world sizes keep their previous (looser) rules.
-    for (int w : {1, 2, 4}) CHECK(tp::check_layer_shards(D{}, 0, w) == nullptr);
+    // world_size 2 validates its 1152-wide expert and 32-head shards; 1 and 4 keep their previous rules.
+    for (int r = 0; r < 2; ++r) {
+        for (bool presharded : {false, true}) {
+            for (bool shared_full : {false, true}) {
+                CHECK(tp::check_layer_shards(packed_layer(r, 2, presharded, shared_full), r, 2) == nullptr);
+            }
+        }
+    }
+    CHECK(tp::check_layer_shards(D{}, 0, 2) != nullptr);
+    for (int w : {1, 4}) CHECK(tp::check_layer_shards(D{}, 0, w) == nullptr);
     std::printf("[PASS] test_layer_shards\n");
 }
 
@@ -419,7 +427,9 @@ static void test_shared_experts() {
     // Layers of one model must agree with each other.
     CHECK(tp::check_same_shared_layout(768, 768, 3) == nullptr && tp::check_same_shared_layout(2304, 2304, 3) == nullptr);
     CHECK(tp::check_same_shared_layout(768, 2304, 3) != nullptr && tp::check_same_shared_layout(2304, 768, 3) != nullptr);
-    for (int w : {1, 2, 4}) CHECK(tp::check_same_shared_layout(576, 2304, w) == nullptr);
+    CHECK(tp::check_same_shared_layout(1152, 1152, 2) == nullptr && tp::check_same_shared_layout(2304, 2304, 2) == nullptr);
+    CHECK(tp::check_same_shared_layout(1152, 2304, 2) != nullptr && tp::check_same_shared_layout(576, 2304, 2) != nullptr);
+    for (int w : {1, 4}) CHECK(tp::check_same_shared_layout(576, 2304, w) == nullptr);
     std::printf("[PASS] test_shared_experts\n");
 }
 
@@ -577,12 +587,22 @@ static void test_feature_policy() {
     // wo_b writes into the send slot up to two row tiles with three ranks, and as before with any other count.
     for (int w = 0; w <= 5; ++w) CHECK(tp::wo_b_direct_mr_max_rows(w) == (w == 3 ? 64 : 32));
 
-    // One and two ranks never had the four-rank features, and still start when one is requested.
-    for (const int w : {1, 2}) {
-        const P p = tp::tp_feature_policy(w);
-        CHECK(!p.sp_prefill && !p.gpu_ring && !p.direct_mr && !p.gpu_merge && !p.sharded_reads() && !p.vision_tp);
-        CHECK(!p.lpt_moe && !p.dspark_fast_moe && !p.w1w3_pipe);
-        CHECK(!tp::request_rejected(true, &P::vision_tp, w) && !tp::request_rejected(true, &P::lmhead_g16, w));
+    // One rank never had the multi-rank features, and still starts when one is requested.
+    {
+        const P one = tp::tp_feature_policy(1);
+        CHECK(!one.sp_prefill && !one.gpu_ring && !one.direct_mr && !one.gpu_merge && !one.sharded_reads() && !one.vision_tp);
+        CHECK(!one.lpt_moe && !one.dspark_fast_moe && !one.w1w3_pipe);
+        CHECK(!tp::request_rejected(true, &P::vision_tp, 1) && !tp::request_rejected(true, &P::lmhead_g16, 1));
+    }
+    {
+        const P two = tp::tp_feature_policy(2);
+        CHECK(two.sp_prefill && two.gpu_ring && two.direct_mr && two.gpu_merge && two.sharded_reads() && !two.vision_tp);
+        CHECK(two.even_sp_a2a && two.vision_roce_bcast && !two.cqsp64_gather && !two.wormhole && !two.c1_t1);
+        CHECK(two.split_prefill == prefill_moe::has_tile_kernels(1152) &&
+              two.w1w3_pipe == prefill_moe::has_tile_kernels(1152) &&
+              two.lpt_moe == moe_w2::lpt_width(1152) &&
+              two.dspark_fast_moe == moe_w2::dspark_width(1152));
+        CHECK(!tp::request_rejected(false, &P::vision_tp, 2) && !tp::request_rejected(true, &P::lmhead_g16, 2));
     }
     CHECK(tp::request_rejected(true, &P::vision_tp, 3) == !three.vision_tp && !tp::request_rejected(false, &P::vision_tp, 3));
     CHECK(!tp::request_rejected(true, &P::vision_tp, 4));

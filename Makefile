@@ -902,7 +902,33 @@ test-host: $(BUILD)/test_dspark_k7_protect_host
 $(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test-host: $(BUILD)/test_conc_unify_host
+TP2_HOST_BINS := \
+	$(BUILD)/test_tp2_layout_host \
+	$(BUILD)/test_tp2_ring_host \
+	$(BUILD)/test_tp2_kernels_host \
+	$(BUILD)/test_tp2_nvme_cache_host \
+	$(BUILD)/test_tp2_budget_and_plan_host
+
+$(BUILD)/test_tp2_layout_host: tests/test_tp2_layout_host.cpp include/ds41_inline_w2_scales.hpp include/ds41_prefill_paired_32k.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/test_tp2_ring_host: tests/test_tp2_ring_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/gpu_direct_ring.o -o $@
+
+$(BUILD)/test_tp2_kernels_host: tests/test_tp2_kernels_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_inline_w2_scales.hpp include/ds41_moe_w2_geom.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_dspark_head_g16.hpp include/ds41_mhc_sharded.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/test_tp2_nvme_cache_host: tests/test_tp2_nvme_cache_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
+
+.PHONY: test-tp2
+test-tp2: $(TP2_HOST_BINS)
+	@for bin in $(TP2_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
+
+test-host: $(BUILD)/test_conc_unify_host $(TP2_HOST_BINS)
 test-host: $(BUILD)/test_sparknet_config_host $(BUILD)/test_dspark_m3_pdl_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_multislot_sync_a1_a3_host
 test-host: $(BUILD)/test_v07_vision_host
 test-host: $(BUILD)/test_vision_tp_host
@@ -922,6 +948,11 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
 	./$(BUILD)/test_tp_layout_host
+	./$(BUILD)/test_tp2_layout_host
+	./$(BUILD)/test_tp2_ring_host
+	./$(BUILD)/test_tp2_kernels_host
+	./$(BUILD)/test_tp2_nvme_cache_host
+	./$(BUILD)/test_tp2_budget_and_plan_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_tp3_moe_2wave_host
 	./$(BUILD)/test_tp3_vision_roce_host
@@ -1385,7 +1416,27 @@ $(ASAN_BUILD)/test_tp3_moe_2wave_host: $(TP3_MOE_2WAVE_HOST_DEPS) $(ASAN_BUILD)/
 $(ASAN_BUILD)/test_tp3_vision_roce_host: $(TP3_VISION_ROCE_HOST_DEPS) $(ASAN_BUILD)/host/src/gpu_direct_ring.o | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(TP3_VISION_ROCE_GEN) -pthread $< $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
 
+$(ASAN_BUILD)/test_tp2_layout_host: tests/test_tp2_layout_host.cpp include/ds41_inline_w2_scales.hpp include/ds41_prefill_paired_32k.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
+$(ASAN_BUILD)/test_tp2_ring_host: tests/test_tp2_ring_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
+
+$(ASAN_BUILD)/test_tp2_kernels_host: tests/test_tp2_kernels_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_inline_w2_scales.hpp include/ds41_moe_w2_geom.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_dspark_head_g16.hpp include/ds41_mhc_sharded.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
+$(ASAN_BUILD)/test_tp2_nvme_cache_host: tests/test_tp2_nvme_cache_host.cpp $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(ASAN_BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(ASAN_BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/pack_vmm_loader.o -o $@
+
 ASAN_BINS := \
+	$(ASAN_BUILD)/test_tp2_layout_host \
+	$(ASAN_BUILD)/test_tp2_ring_host \
+	$(ASAN_BUILD)/test_tp2_kernels_host \
+	$(ASAN_BUILD)/test_tp2_nvme_cache_host \
+	$(ASAN_BUILD)/test_tp2_budget_and_plan_host \
 	$(ASAN_BUILD)/test_ring3_host \
 	$(ASAN_BUILD)/test_tp3_moe_2wave_host \
 	$(ASAN_BUILD)/test_tp3_vision_roce_host \
@@ -1599,11 +1650,11 @@ $(BUILD)/test_dspark_m3_pdl_gpu: tests/test_dspark_m3_pdl_gpu.cu $(LIB_CUDA_HDRS
 test-dspark-m3-pdl-gpu: $(BUILD)/test_dspark_m3_pdl_gpu
 	./$<
 
-LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1
+LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 -DDS41_ENABLE_CUDA_VMM=1
 ifeq ($(strip $(PREFIX_RESUME_VALIDATION)),1)
   LIB_CUDA_DEFS += -DDS41_PREFIX_RESUME_VALIDATION=1
 endif
-LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
+LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
 
 # Optional dgx-spark-networking (sparknet) native C/CUDA transport (strict opt-in; pass SPARKNET_DIR=/path/to/dgx-spark-networking).
 SPARKNET_DIR ?=
@@ -1632,7 +1683,7 @@ $(BUILD)/ds41_vision_kernels.o: vision/ds41_vision_kernels.cu $(LIB_CUDA_HDRS) |
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@
 
 lib-cuda: $(LIB_CUDA_OBJS)
-	$(NVCC) $(NVCC_FLAGS) --cudart=static --shared -Xlinker -z -Xlinker nodelete $(LIB_CUDA_OBJS) -libverbs -lpthread -ldl -o $(BUILD)/libds41_fast.so
+	$(NVCC) $(NVCC_FLAGS) --cudart=static --shared -Xlinker -z -Xlinker nodelete $(LIB_CUDA_OBJS) -libverbs -lcuda -lpthread -ldl -o $(BUILD)/libds41_fast.so
 
 $(BUILD)/test_early_publish_gpu: tests/test_early_publish_gpu.cpp include/ds41_fast.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -ldl -o $@
@@ -1696,8 +1747,8 @@ test-mhc-sharded-gpu: $(BUILD)/test_mhc_sharded_gpu
 	./$<
 
 .PHONY: test-early-work-gpu
-$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lpthread -ldl -o $@
+$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/tp2_expert_offload.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@
 
 # EARLY_WORK_PACK: a rank 0 pack with DSpark weights.
 test-early-work-gpu: $(BUILD)/test_early_work_gpu
@@ -1712,9 +1763,9 @@ test-l2pf-windows-gpu: $(BUILD)/test_l2pf_windows_gpu
 
 # Compiles the runtime TU into the test; the other library objects satisfy its host references.
 .PHONY: test-numeric-quarantine-gpu
-QUARANTINE_GPU_OBJS := $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o
+QUARANTINE_GPU_OBJS := $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o
 $(BUILD)/test_numeric_quarantine_gpu: tests/test_numeric_quarantine_gpu.cu $(QUARANTINE_GPU_OBJS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $(QUARANTINE_GPU_DEFS) $< $(QUARANTINE_GPU_OBJS) -libverbs -lpthread -ldl -o $@
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $(QUARANTINE_GPU_DEFS) $< $(QUARANTINE_GPU_OBJS) -libverbs -lcuda -lpthread -ldl -o $@
 
 test-numeric-quarantine-gpu: $(BUILD)/test_numeric_quarantine_gpu
 	./$<
@@ -1723,9 +1774,9 @@ test-numeric-quarantine-gpu: $(BUILD)/test_numeric_quarantine_gpu
 # MINV_ARGS, MINV_PACK, MINV_TOKENS and MINV_GLP are described in the test.
 .PHONY: test-prefill-m-invariance-gpu
 MINV_ARGS ?= 26166,30243 24097,-20992,26166,30243
-MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o
+MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/ds41_glp.o
 $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_HOOKS=1 -Itests $< $(MINV_OBJS) -lpthread -ldl -o $@
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_HOOKS=1 -Itests $< $(MINV_OBJS) -lcuda -lpthread -ldl -o $@
 
 test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PF_SCRATCH=0 ./$< $(MINV_ARGS)
@@ -1763,7 +1814,7 @@ test-prefix-micro-cont-band-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 # against a cold prefill, byte for byte. Same rig and memory need as above. Arguments: see the test.
 .PHONY: test-l20-ckpt-gpu bench-l20-ckpt-gpu
 $(BUILD)/test_l20_ckpt_gpu: tests/test_l20_ckpt_gpu.cu tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Itests $< $(MINV_OBJS) -lpthread -ldl -o $@
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Itests $< $(MINV_OBJS) -lcuda -lpthread -ldl -o $@
 L20_ARGS ?= 20000:1,64,100,280,512,1024,1025,1645,2600,5000 20000@700:280,1100 20001:280 17000:280 2000:280 700:100 \
 	33000:100,1024 24097:280 28000:512 chain:20000:300,300,300,300 chain:32600:100,280,512 replay:26000:280 sliced:20000:280 broken:20000:280,2600
 L20_P32K_ARGS ?= p32k:28000:280 p32k:32768:100 p32k:36000:280
@@ -1877,7 +1928,7 @@ test-gpu-gate: $(BUILD)/test_p34a_c1_decode_gpu $(BUILD)/test_dspark_m3_pdl_gpu 
 $(BUILD)/ds41_tp4_runtime_poison.o: src/ds41_tp4_runtime.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_POISON -c $< -o $@
 $(BUILD)/test_quarantine_poison_gpu: tests/test_quarantine_poison_gpu.cu tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(BUILD)/ds41_tp4_runtime_poison.o $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_POISON -Itests $< $(BUILD)/ds41_tp4_runtime_poison.o $(filter-out %/ds41_tp4_runtime.o,$(MINV_OBJS)) -lpthread -ldl -o $@
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_POISON -Itests $< $(BUILD)/ds41_tp4_runtime_poison.o $(filter-out %/ds41_tp4_runtime.o,$(MINV_OBJS)) -lcuda -lpthread -ldl -o $@
 
 test-quarantine-poison-gpu: $(BUILD)/test_quarantine_poison_gpu
 	./$<
@@ -2054,10 +2105,22 @@ test-woa-dispatch-gpu: $(BUILD)/test_woa_dispatch_gpu
 # About 7 GB of synthetic weights. M192_FAST_ARGS: any of attn engram shared router w1w3 head step.
 .PHONY: test-m192-fast-gpu
 $(BUILD)/test_m192_fast_gpu: tests/test_m192_fast_gpu.cu $(QUARANTINE_GPU_OBJS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=--warn-on-spills $< $(QUARANTINE_GPU_OBJS) -libverbs -lpthread -ldl -o $@
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=--warn-on-spills $< $(QUARANTINE_GPU_OBJS) -libverbs -lcuda -lpthread -ldl -o $@
 
 test-m192-fast-gpu: $(BUILD)/test_m192_fast_gpu
 	./$< $(M192_FAST_ARGS)
+
+# Single-GPU GB10 (sm_121a) 0-ULP verification for TP=2 (I_rank=1152, W=2) decode/prefill MoE,
+# Split-Dispatch Hybrid RAM + Cold Zero-Copy MoE, W=2 wo_b TMA kernels, and DSpark MoE.
+.PHONY: test-tp2-shard-oracle-gpu check-tp2-sass
+$(BUILD)/test_tp2_shard_oracle_gpu: tests/test_tp2_shard_oracle_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=-v,--warn-on-spills $< -lcuda -lpthread -ldl -o $@
+
+check-tp2-sass: $(BUILD)/test_tp2_shard_oracle_gpu
+	$(dir $(firstword $(NVCC)))cuobjdump -sass $< | awk -v allow_zero=1 -f tests/check_ldgsts.awk
+
+test-tp2-shard-oracle-gpu: check-tp2-sass
+	./$(BUILD)/test_tp2_shard_oracle_gpu $(TP2_ORACLE_ARGS)
 
 # The three ranks of world_size 3 one after the other on one GB10, against world_size 1. No network, no
 # engine, about 5 GB. TP3_ORACLE_ARGS="PACK_DIR [--layers 0,20] [--tp4-pack DIR]": real weights.

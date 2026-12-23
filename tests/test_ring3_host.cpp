@@ -185,7 +185,8 @@ void test_routing() {
             }
         }
     }
-    CHECK(ring_world_supported(3) && ring_world_supported(4) && !ring_world_supported(2) && !ring_world_supported(5),
+    CHECK(ring_world_supported(2) && ring_world_supported(3) && ring_world_supported(4) &&
+          !ring_world_supported(1) && !ring_world_supported(5),
           "worlds");
     // One-to-all ops: who sends, and which world has them. The first part in rank 2's send slot is for rank 0.
     for (uint32_t op = 0; op <= 15; ++op) {

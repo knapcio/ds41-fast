@@ -175,7 +175,8 @@ void test_memory_and_policy_invariants() {
     { auto p = ok; p.sp_active = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "SP prefill ineligible"); }
     { auto p = ok; p.force_prefill_kernels = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "force_prefill ineligible"); }
     { auto p = ok; p.world_size = 1; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP1 ineligible"); }
-    { auto p = ok; p.world_size = 2; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP2 ineligible"); }
+    { auto p = ok; p.world_size = 2; CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP2 with a ring is eligible"); }
+    { auto p = ok; p.world_size = 2; p.ar_overlap_supported = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP2 without a ring is not"); }
     { auto p = ok; p.world_size = 3; CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP3 with a ring is eligible"); }
     { auto p = ok; p.world_size = 3; p.ar_overlap_supported = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP3 without a ring is not"); }
     { auto p = ok; p.ar_overlap_supported = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "Non-ring ineligible"); }
