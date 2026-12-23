@@ -362,6 +362,7 @@ struct ds41_engine_t {
     bool                            vision_enabled = false;
     bool                            vision_tp_enabled = false;
     bool                            vision_dp_enabled = false;
+    bool                            vision_vit_mma = false; // DS41_VISION_VIT_MMA
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     ds41::vision::VisionEncoder1214 vision_encoder;

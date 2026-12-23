@@ -649,6 +649,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         "[ds41_engine] rank=0 data-parallel vision ON: %u ranks share the images of a request with "
                         "2 or more images to encode\n", cfg->world_size);
                 }
+                // Same kernel on any number of ranks: rank-0 vision, DS41_VISION_DP and DS41_VISION_TP.
+                eng->vision_vit_mma = ds41::vision_vit_mma::env_enabled();
+                eng->vision_encoder.set_vit_mma(eng->vision_vit_mma);
+                if (eng->vision_vit_mma && cfg->rank == 0) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 tensor-core ViT attention ON (DS41_VISION_VIT_MMA=1)\n");
+                }
                 const uint32_t vis_tp_size = eng->vision_tp_enabled ? cfg->world_size : 1u;
                 const uint32_t vis_tp_rank = eng->vision_tp_enabled ? cfg->rank : 0u;
 
@@ -1384,6 +1390,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->vision_enabled && eng->vision_pack_sharded);
                 local_agree.binary_digest_u64 = ds41::vision_dp::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->vision_enabled && eng->vision_dp_enabled, cfg->world_size);
+                local_agree.binary_digest_u64 = ds41::vision_vit_mma::fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->vision_enabled && eng->vision_vit_mma);
                 local_agree.binary_digest_u64 = ds41::sync_opt::fold_batch_prefix_sample_startup_agreement(
                     local_agree.binary_digest_u64, eng->batch_prefix_sample);
                 local_agree.binary_digest_u64 = ds41::sync_opt::fold_async_ckpt_startup_agreement(

@@ -7,7 +7,8 @@
 // for equation:
 //   - Linear patch_embed [588 -> 1024] + bias (no learned pos_emb)
 //   - Split-half 2D RoPE (rope_dim=32, theta=10000, [h_freqs(16) | w_freqs(16)])
-//   - 32 pre-norm blocks: RMSNorm(1e-6), QKV+bias, 16x64 bidirectional FA2,
+//   - 32 pre-norm blocks: RMSNorm(1e-6), QKV+bias, 16x64 bidirectional FA2
+//     (scalar, or on the tensor cores with DS41_VISION_VIT_MMA=1),
 //     Wo+bias, RMSNorm(1e-6), SwiGLU MLP (w1 [5632,1024], w2 [1024,2816])
 //   - Final RMSNorm(1e-6) + 3x3 zero-padded unfold (c, dr, dc) -> [N, 9216]
 //   - 2-layer GELU(erf) Aligner [9216 -> 5120 -> 5120] + bias
@@ -532,6 +533,282 @@ void flash_attn_noncausal_d64_sharded_kernel(
     }
 }
 
+// 7c. Tensor-core ViT attention for head_dim = 64 (DS41_VISION_VIT_MMA=1): the softmax of 7 and 7b, 16x8 dot
+//     products per instruction instead of one per warp. 16 or 4 heads, any L, query rows [q_begin, q_end).
+//
+//     One block = 128 query rows of one head: 4 warps x 32 rows. Q, the scores and the output stay in registers;
+//     K and V pass through shared memory in tiles of 64 keys, two buffers of 16 KiB, so that the next tile loads
+//     while this one is computed. No other workspace.
+//
+//     Q x K^T is BF16 x BF16 -> FP32. P x V is FP16 x FP16 -> FP32 at the same rate, because rounding P to the
+//     8 bits of BF16 moves the output by up to 7e-3 when a few keys dominate. FP16 has 11 bits, and every BF16 value
+//     of V from 2^-14 to 65504 is exact in it. P is scaled by 2^15 (at most 32768) and the scale cancels in the final
+//     division: PTX leaves subnormal MMA inputs unspecified, and without the scale a long tail of p < 2^-14 would be
+//     at risk. A |V| above 65504 becomes Inf and shows up in the output; it is not clamped.
+constexpr uint32_t kVitRowBytes   = VisionConfig1214::kHeadDim * 2u;                    // 128
+constexpr uint32_t kVitRowLines   = kVitRowBytes / 16u;                                 // 8 lines of 16 bytes
+constexpr uint32_t kVitTileLines  = ds41::vision_vit_mma::kKeyTile * kVitRowLines;      // 512: K or V of one tile
+constexpr uint32_t kVitStageLines = 2u * kVitTileLines;                                 // K, then V
+constexpr uint32_t kVitThreads    = 128u;
+static_assert(kVitStageLines == ds41::vision_vit_mma::kQueryTile * kVitRowLines, "Q starts out in a K/V buffer");
+
+__device__ __forceinline__ void vit_cp_async_16(uint32_t dst_shared, const uint4* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_shared), "l"(src) : "memory");
+}
+__device__ __forceinline__ void vit_cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void vit_cp_async_wait() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+
+// Four 8x8 blocks of 16-bit elements. Lanes 8b..8b+7 give the row addresses of block b.
+__device__ __forceinline__ void vit_ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+__device__ __forceinline__ void vit_ldmatrix_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+__device__ __forceinline__ void vit_mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void vit_mma_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float vit_exp2(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ uint32_t vit_pack_f16x2(float lo, float hi) {
+    uint32_t r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+__device__ __forceinline__ uint32_t vit_bf16x2_to_f16x2(uint32_t v) {
+    return vit_pack_f16x2(__uint_as_float(v << 16), __uint_as_float(v & 0xFFFF0000u));
+}
+
+__global__ __launch_bounds__(kVitThreads)
+void vit_attn_mma_d64_kernel(
+    const __nv_bfloat16* __restrict__ q_h, // [local_heads, L, 64]
+    const __nv_bfloat16* __restrict__ k_h, // [local_heads, L, 64]
+    const __nv_bfloat16* __restrict__ v_h, // [local_heads, L, 64]
+    __nv_bfloat16* __restrict__ out,       // [L, local_heads * 64]
+    uint32_t L, uint32_t local_heads, uint32_t q_begin, uint32_t q_end
+) {
+    constexpr uint32_t HD = VisionConfig1214::kHeadDim; // 64
+    constexpr uint32_t NK = ds41::vision_vit_mma::kKeyTile;
+    constexpr float kExp2Scale = 0.125f * 1.44269504088896340736f; // log2(e) / sqrt(64)
+    constexpr float kLog2PScale = 15.0f;                           // P is stored as p * 2^15
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g    = lane >> 2u; // row of the MMA fragments
+    const uint32_t t    = lane & 3u;  // column pair of the MMA fragments
+    const uint32_t head = blockIdx.y;
+    const uint32_t q0   = q_begin + blockIdx.x * ds41::vision_vit_mma::kQueryTile;
+
+    const size_t head_off = size_t(head) * L * HD;
+    const uint4* q_lines = reinterpret_cast<const uint4*>(q_h + head_off) + size_t(q0) * kVitRowLines;
+    const uint4* k_lines = reinterpret_cast<const uint4*>(k_h + head_off);
+    const uint4* v_lines = reinterpret_cast<const uint4*>(v_h + head_off);
+
+    __shared__ __align__(16) uint4 sm[2][kVitStageLines];
+    const uint32_t sm_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm[0][0]));
+
+    // Starts the copy of keys [kb, kb + 64) and their values. Rows past the end are zero.
+    auto load_kv = [&](uint32_t stage, uint32_t kb) {
+        const uint32_t lines = (L - kb < NK ? L - kb : NK) * kVitRowLines;
+        const uint32_t dst = sm_addr + stage * (kVitStageLines * 16u);
+        #pragma unroll
+        for (uint32_t i = tid; i < kVitTileLines; i += kVitThreads) {
+            if (i < lines) {
+                vit_cp_async_16(dst + i * 16u, k_lines + size_t(kb) * kVitRowLines + i);
+                vit_cp_async_16(dst + (kVitTileLines + i) * 16u, v_lines + size_t(kb) * kVitRowLines + i);
+            } else {
+                sm[stage][i] = make_uint4(0u, 0u, 0u, 0u);
+                sm[stage][kVitTileLines + i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        vit_cp_async_commit();
+    };
+    // Waits for this thread's own copies and turns its V lines into FP16. The next __syncthreads() publishes them.
+    auto finish_kv = [&](uint32_t stage) {
+        vit_cp_async_wait();
+        #pragma unroll
+        for (uint32_t i = kVitTileLines + tid; i < kVitStageLines; i += kVitThreads) {
+            const uint4 x = sm[stage][i];
+            sm[stage][i] = make_uint4(vit_bf16x2_to_f16x2(x.x), vit_bf16x2_to_f16x2(x.y),
+                                      vit_bf16x2_to_f16x2(x.z), vit_bf16x2_to_f16x2(x.w));
+        }
+    };
+
+    // Q goes through the second buffer while the first tile loads into the first.
+    load_kv(0u, 0u);
+    const uint32_t q_line_count = (q_end - q0 < ds41::vision_vit_mma::kQueryTile
+                                       ? q_end - q0 : ds41::vision_vit_mma::kQueryTile) * kVitRowLines;
+    #pragma unroll
+    for (uint32_t i = tid; i < kVitStageLines; i += kVitThreads) {
+        if (i < q_line_count) vit_cp_async_16(sm_addr + (kVitStageLines + i) * 16u, q_lines + i);
+        else sm[1][i] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    vit_cp_async_commit();
+    finish_kv(0u);
+    __syncthreads();
+
+    // Row addresses of the four 8x8 blocks. A fragments (Q) and transposed B fragments (V): rows 0-7 and 8-15 of
+    // columns 0-7, then of columns 8-15. B fragments of K: columns 0-7 and 8-15 of keys 0-7, then of keys 8-15.
+    const uint32_t qv_off = (lane & 15u) * kVitRowBytes + (lane >> 4u) * 16u;
+    const uint32_t k_off  = ((lane & 7u) + (lane >> 4u) * 8u) * kVitRowBytes + ((lane >> 3u) & 1u) * 16u;
+
+    uint32_t q[2][4][4]; // [16-row block][16 dims]
+    #pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        #pragma unroll
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            vit_ldmatrix_x4(q[i][d], sm_addr + kVitStageLines * 16u + qv_off +
+                                         (warp * 32u + i * 16u) * kVitRowBytes + d * 32u);
+        }
+    }
+    __syncthreads(); // the second buffer is free now
+
+    float m[2][2], l[2][2];  // running maximum score and sum of p * 2^15 of rows g and g + 8
+    float o[2][8][4];        // sum of p * 2^15 * V: [16-row block][8 dims]
+    #pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        m[i][0] = m[i][1] = -FLT_MAX;
+        l[i][0] = l[i][1] = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) o[i][j][0] = o[i][j][1] = o[i][j][2] = o[i][j][3] = 0.0f;
+    }
+
+    uint32_t stage = 0u;
+    for (uint32_t kb = 0u; kb < L; kb += NK) {
+        const bool more = L - kb > NK;
+        if (more) load_kv(stage ^ 1u, kb + NK);
+        const uint32_t cur = sm_addr + stage * (kVitStageLines * 16u);
+
+        // Scores of 32 rows x 64 keys. Each accumulator is touched once per 16 dims.
+        float s[2][8][4]; // [16-row block][8 keys]
+        #pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            #pragma unroll
+            for (uint32_t n = 0u; n < 8u; ++n) s[i][n][0] = s[i][n][1] = s[i][n][2] = s[i][n][3] = 0.0f;
+        }
+        #pragma unroll
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            #pragma unroll
+            for (uint32_t n = 0u; n < 8u; n += 2u) {
+                uint32_t b[4];
+                vit_ldmatrix_x4(b, cur + k_off + n * 8u * kVitRowBytes + d * 32u);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    vit_mma_bf16(s[i][n], q[i][d], b[0], b[1]);
+                    vit_mma_bf16(s[i][n + 1u], q[i][d], b[2], b[3]);
+                }
+            }
+        }
+        if (L - kb < NK) { // keys past the end get p = 0
+            const uint32_t keys = L - kb;
+            #pragma unroll
+            for (uint32_t n = 0u; n < 8u; ++n) {
+                const uint32_t c = n * 8u + t * 2u;
+                if (c >= keys)      s[0][n][0] = s[0][n][2] = s[1][n][0] = s[1][n][2] = -FLT_MAX;
+                if (c + 1u >= keys) s[0][n][1] = s[0][n][3] = s[1][n][1] = s[1][n][3] = -FLT_MAX;
+            }
+        }
+
+        // Online softmax per row. The four lanes of a group hold the row's keys, so they agree on the maximum;
+        // the sum stays split over them until the end.
+        #pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            #pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                float mx = m[i][h];
+                #pragma unroll
+                for (uint32_t n = 0u; n < 8u; ++n) mx = fmaxf(mx, fmaxf(s[i][n][2u * h], s[i][n][2u * h + 1u]));
+                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+                const float alpha = vit_exp2((m[i][h] - mx) * kExp2Scale);
+                const float shift = fmaf(-mx, kExp2Scale, kLog2PScale);
+                float sum = l[i][h] * alpha;
+                #pragma unroll
+                for (uint32_t n = 0u; n < 8u; ++n) {
+                    float& p0 = s[i][n][2u * h];
+                    float& p1 = s[i][n][2u * h + 1u];
+                    p0 = vit_exp2(fmaf(p0, kExp2Scale, shift));
+                    p1 = vit_exp2(fmaf(p1, kExp2Scale, shift));
+                    sum += p0;
+                    sum += p1;
+                }
+                m[i][h] = mx;
+                l[i][h] = sum;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    o[i][j][2u * h] *= alpha;
+                    o[i][j][2u * h + 1u] *= alpha;
+                }
+            }
+        }
+
+        // The score fragments of keys 16k..16k+7 and 16k+8..16k+15 are the A fragment of P for the same 16 keys.
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t p[2][4];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                p[i][0] = vit_pack_f16x2(s[i][2u * k][0], s[i][2u * k][1]);
+                p[i][1] = vit_pack_f16x2(s[i][2u * k][2], s[i][2u * k][3]);
+                p[i][2] = vit_pack_f16x2(s[i][2u * k + 1u][0], s[i][2u * k + 1u][1]);
+                p[i][3] = vit_pack_f16x2(s[i][2u * k + 1u][2], s[i][2u * k + 1u][3]);
+            }
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; j += 2u) {
+                uint32_t b[4];
+                vit_ldmatrix_x4_trans(b, cur + kVitTileLines * 16u + qv_off + k * 16u * kVitRowBytes + j * 16u);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    vit_mma_f16(o[i][j], p[i], b[0], b[1]);
+                    vit_mma_f16(o[i][j + 1u], p[i], b[2], b[3]);
+                }
+            }
+        }
+
+        if (more) {
+            stage ^= 1u;
+            finish_kv(stage);
+            __syncthreads(); // publishes the next tile and frees the buffer of this one
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        #pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            float sum = l[i][h];
+            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
+            const uint32_t row = q0 + warp * 32u + i * 16u + h * 8u + g;
+            if (row >= q_end) continue;
+            // As in 7b: a NaN or Inf score leaves a NaN sum, and `out` is reused scratch, so write zeros.
+            const bool  has_sum = sum > 0.0f;
+            const float inv = has_sum ? 1.0f / sum : 0.0f;
+            __nv_bfloat16* dst = out + size_t(row) * (size_t(local_heads) * HD) + size_t(head) * HD + t * 2u;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                *reinterpret_cast<__nv_bfloat162*>(dst + j * 8u) = __floats2bfloat162_rn(
+                    has_sum ? o[i][j][2u * h] * inv : 0.0f, has_sum ? o[i][j][2u * h + 1u] * inv : 0.0f);
+            }
+        }
+    }
+}
+
 // 8. SwiGLU: gate, up = chunk(2, dim=-1); out = silu(gate) * up
 __global__ void swiglu_bf16_kernel(
     const __nv_bfloat16* __restrict__ gate_up, // [rows, 2 * inter]
@@ -881,6 +1158,18 @@ void launch_flash_attn_noncausal_d64_sharded(
     if (L == 0u || local_heads == 0u) return;
     dim3 grd((L + 3u) / 4u, local_heads);
     flash_attn_noncausal_d64_sharded_kernel<<<grd, 128, 0, stream>>>(q_h, k_h, v_h, out_row_major, L, local_heads);
+}
+
+bool launch_vit_attn_mma_d64(
+    const __nv_bfloat16* q_h, const __nv_bfloat16* k_h, const __nv_bfloat16* v_h,
+    __nv_bfloat16* out_row_major, uint32_t L, uint32_t local_heads,
+    ds41::vision_vit_mma::QueryRange queries, cudaStream_t stream
+) {
+    ds41::vision_vit_mma::Tiling tl{};
+    if (!ds41::vision_vit_mma::make_tiling(L, local_heads, queries, tl)) return false;
+    vit_attn_mma_d64_kernel<<<dim3(tl.query_blocks, tl.heads), kVitThreads, 0, stream>>>(
+        q_h, k_h, v_h, out_row_major, L, local_heads, queries.begin, queries.end);
+    return true;
 }
 
 void launch_swiglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, uint32_t rows, uint32_t inter_dim, cudaStream_t stream) {
@@ -1234,7 +1523,11 @@ bool VisionEncoder1214::encode_image_any(
             return false;
         }
         kernels::launch_qkv_bias_split_rope_1214(big_buf, B.wqkv_b, cos_tbl, sin_tbl, q_h, k_h, v_h, L, stream);
-        kernels::launch_flash_attn_noncausal_d64(q_h, k_h, v_h, big_buf, L, stream);
+        if (!vit_mma_) {
+            kernels::launch_flash_attn_noncausal_d64(q_h, k_h, v_h, big_buf, L, stream);
+        } else if (!kernels::launch_vit_attn_mma_d64(q_h, k_h, v_h, big_buf, L, C::kNumHeads, {0u, L}, stream)) {
+            return fail_msg(err_out, "ViT attention launch refused its query range");
+        }
         if (!gemm_bf16_rowmajor(impl_->cublas_api, impl_->cublas, big_buf, B.wo_w, h_buf, L, C::kHidden, C::kHidden, 0.0f, err_out)) {
             return false;
         }
@@ -1439,7 +1732,11 @@ bool VisionEncoder1214::encode_image_tp(
         }
 
         // Local 4-head non-causal FlashAttention-2 -> h_buf [L, local_qkv_dim]
-        kernels::launch_flash_attn_noncausal_d64_sharded(q_h, k_h, v_h, h_buf, L, geom.local_heads, stream);
+        if (!vit_mma_) {
+            kernels::launch_flash_attn_noncausal_d64_sharded(q_h, k_h, v_h, h_buf, L, geom.local_heads, stream);
+        } else if (!kernels::launch_vit_attn_mma_d64(q_h, k_h, v_h, h_buf, L, geom.local_heads, {0u, L}, stream)) {
+            return fail_msg(err_out, "ViT attention launch refused its query range");
+        }
 
         // Row-parallel Wo -> FP32 partial [L, 1024] -> canonical 4-rank FP32 AllReduce
         if (!gemm_bf16_to_f32_rowmajor_ld(impl_->cublas_api, impl_->cublas, h_buf, B.wo_w,

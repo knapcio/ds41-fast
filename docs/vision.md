@@ -91,6 +91,27 @@ DS41_ENV=(DS41_VISION_DP=1)
 
 Not measured on real nodes yet. The log line `data-parallel vision req=... images on ... ranks in ... ms` shows the time from sending the patches to having all features.
 
+### Faster ViT attention (`DS41_VISION_VIT_MMA=1`)
+
+Opt-in, default `0`. The 32 attention layers of the ViT are most of the work for a large image: 4.9 trillion multiply-adds at 1400×1400 (8,649 patches). The default kernel does them one by one; this one uses the tensor cores of the GPU:
+
+```bash
+DS41_ENV=(DS41_VISION_VIT_MMA=1)
+```
+
+- **Where it works:** on any number of nodes, alone or with `DS41_VISION_DP=1` or `DS41_VISION_TP=1` (4 heads per rank). All ranks need the same value; ranks that differ do not start.
+- **How:** a thread block computes 128 patches of one head and reads the keys and values in tiles of 64. Scores, softmax sums and the output stay in FP32. The attention weights are rounded to FP16 for the last product, and the values are converted from BF16 to FP16.
+- **Memory:** none beyond the existing workspace. A thread block uses 32 KiB of shared memory.
+- **Not bit-identical to the default kernel:** features differ by rounding. The bench allows `2e-3` or one BF16 step per value, whichever is larger. While the switch is off, nothing changes.
+- **Part of an image:** the kernel can compute a range of patches, so a later version can run an image in slices between decode steps. The encoder always asks for all patches today.
+
+**Not measured on a GPU yet.** On one GB10 this checks the results against the default kernel and an FP64 reference, then prints the times of both and the speedup at 544×544, 756×756 and 1400×1400:
+
+```bash
+make bench-vision-vit-mma-gpu
+make bench-vision-vit-mma-gpu VIT_MMA_ARGS="--pack <pack_dir>/vision_1214.ds41"   # also whole images, real weights
+```
+
 **Three nodes:** Vision works without any switch: rank 0 encodes and sends the features to ranks 1 and 2 over TCP. `DS41_VISION_TP=1` is refused there, because the ViT does not split by three ([numbers](vision_1214_spec.md#three-ranks)).
 
 ## Send an Image
