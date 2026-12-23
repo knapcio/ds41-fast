@@ -12,9 +12,14 @@
 //   DS41_RING4_SPARSE_SWA=1 (default 1 on ring4; 0 = off)
 //     The SWA boundary exchange (DS41_PREFILL_SWA_BOUNDARY_AG) sends only the parts that a rank
 //     reads: six neighbour transfers in place of a full all-gather.
+//   DS41_RING4_DECODE_AR_MIN_BYTES=<bytes> (default 0 = off; opt-in on ring4)
+//     Decode AllReduce gathers (ALLREDUCE_F32_1HOP, ALLREDUCE_BF16_1HOP, RS_F32_AG_BF16_2ROUND
+//     Round 2 with uniform quarters, WORMHOLE_LOW_M_1HOP_AR waves, and the WORMHOLE_2WAVE striped
+//     1-hop tail) with at least this many bytes per rank send to the two neighbours only and forward
+//     opposite halves from rx_buf: 3S per rank, zero opposite-rank CPU relay, 0-ULP bit-identical.
 //
-// Both only move bytes. Every byte that is read is the same and lands at the same address. On a
-// switched or three-node cluster both are ignored, and they do not change its startup agreement.
+// All only move bytes. Every byte that is read is the same and lands at the same address. On a
+// switched or three-node cluster all are ignored, and they do not change its startup agreement.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -43,20 +48,36 @@ inline constexpr size_t parse_bf16_ag_min_bytes(const char* v) noexcept {
     return bytes;
 }
 
+// Opt-in plain decimal bytes for decode AllReduce gathers. Unset, empty, explicit 0, malformed or above 16 MiB: 0 (off).
+inline constexpr size_t parse_decode_ar_min_bytes(const char* v) noexcept {
+    if (!v || v[0] == '\0') return 0u;
+    size_t bytes = 0u;
+    for (; *v != '\0'; ++v) {
+        if (*v < '0' || *v > '9') return 0u;
+        bytes = bytes * 10u + static_cast<size_t>(*v - '0');
+        if (bytes > kMaxBf16AgMinBytes) return 0u;
+    }
+    return bytes;
+}
+
 struct Options {
-    size_t bf16_ag_min_bytes = 0u; // 0: off
-    bool   sparse_swa        = false;
-    constexpr bool any() const noexcept { return bf16_ag_min_bytes != 0u || sparse_swa; }
+    size_t bf16_ag_min_bytes   = 0u; // 0: off
+    bool   sparse_swa          = false;
+    size_t decode_ar_min_bytes = 0u; // 0: off (opt-in)
+    constexpr bool any() const noexcept {
+        return bf16_ag_min_bytes != 0u || sparse_swa || decode_ar_min_bytes != 0u;
+    }
 };
 
 // What the environment asks for, limited to a switchless four-rank ring.
 inline Options from_env(bool ring4) noexcept {
     if (!ring4) return {};
     return {parse_bf16_ag_min_bytes(std::getenv("DS41_RING4_BF16_AG_MIN_BYTES")),
-            ds41::parse_bool_with_default(std::getenv("DS41_RING4_SPARSE_SWA"), kDefaultSparseSwa)};
+            ds41::parse_bool_with_default(std::getenv("DS41_RING4_SPARSE_SWA"), kDefaultSparseSwa),
+            parse_decode_ar_min_bytes(std::getenv("DS41_RING4_DECODE_AR_MIN_BYTES"))};
 }
 
-// Both change who sends what, so all ranks must agree. Off leaves the digest as it was.
+// Each changes who sends what, so all ranks must agree. Off leaves the digest as it was.
 inline constexpr uint64_t fold_startup_agreement(uint64_t digest, const Options& o) noexcept {
     const auto fold = [&](uint64_t v) {
         digest ^= v;
@@ -67,6 +88,10 @@ inline constexpr uint64_t fold_startup_agreement(uint64_t digest, const Options&
         fold(static_cast<uint64_t>(o.bf16_ag_min_bytes));
     }
     if (o.sparse_swa) fold(0x5234535753574131ull); // "R4SWSWA1"
+    if (o.decode_ar_min_bytes != 0u) {
+        fold(0x5234444543415231ull); // "R4DECAR1"
+        fold(static_cast<uint64_t>(o.decode_ar_min_bytes));
+    }
     return digest;
 }
 

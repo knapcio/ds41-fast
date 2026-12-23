@@ -215,12 +215,13 @@ private:
 
 struct Setup {
     const char* name;
-    size_t   ag_min      = 0u;
-    size_t   rsbal_min   = 4096u; // the engine's default on this ring
-    bool     rsbal       = true;
-    bool     ring4       = true;
-    bool     shuffled    = true;
-    uint64_t initial_seq = 0u;
+    size_t   ag_min        = 0u;
+    size_t   rsbal_min     = 4096u; // the engine's default on this ring
+    bool     rsbal         = true;
+    bool     ring4         = true;
+    bool     shuffled      = true;
+    uint64_t initial_seq   = 0u;
+    size_t   decode_ar_min = 0u;
 };
 
 struct Cluster {
@@ -253,6 +254,7 @@ struct Cluster {
             c.rsbal_min_bytes = s.rsbal_min;
             c.initial_seq = s.initial_seq;
             c.ring4_bf16_ag_min_bytes = s.ag_min;
+            c.ring4_decode_ar_min_bytes = s.decode_ar_min;
             CHECK(proxy[r].start(ctrl(r), port[r].get(), c), "proxy of rank %d", r);
         }
     }
@@ -264,6 +266,7 @@ struct Cluster {
     GpuDirectRingSlot& slot(int r, uint64_t seq) { return ctrl(r)->slots[ring_slot_index(seq, ctrl(r)->initial_seq)]; }
     uint64_t next_seq() { return ctrl(0)->gpu_seq_counter + 1u; }
     bool native(size_t bytes) const { return setup.ring4 && setup.ag_min != 0u && bytes >= std::max<size_t>(setup.ag_min, 64u); }
+    bool native_decode_ar(size_t bytes) const { return setup.ring4 && setup.decode_ar_min != 0u && bytes >= std::max<size_t>(setup.decode_ar_min, 64u); }
     bool dual(size_t bytes) const { return setup.rsbal && bytes >= setup.rsbal_min; }
 
     // Everyone's slot for the next op, once its last sends are done.
@@ -362,8 +365,7 @@ Traffic traffic(const std::vector<Post>& log, const std::function<bool(const Pos
     return t;
 }
 // `n` bytes per rank gathered by everybody.
-void check_gather_traffic(const Cluster& c, const Traffic& t, size_t n, const char* what) {
-    const bool native = c.native(n);
+void check_gather_traffic_for(const Cluster& c, const Traffic& t, size_t n, bool native, const char* what) {
     CHECK(t.tokens == 0u, "%s: %s sends no tokens", c.setup.name, what);
     CHECK(t.physical == 4u * (native ? 3u : 4u) * n, "%s: %s: %zu bytes on the cables for S=%zu", c.setup.name, what, t.physical, n);
     for (int s = 0; s < 4; ++s) {
@@ -376,6 +378,9 @@ void check_gather_traffic(const Cluster& c, const Traffic& t, size_t n, const ch
     }
     if (native) CHECK(t.opposite == 0u, "%s: %s wrote to the opposite rank", c.setup.name, what);
     if (!native) CHECK(t.posts == (c.dual(n) ? 24u : 12u), "%s: %s: %zu posts", c.setup.name, what, t.posts);
+}
+void check_gather_traffic(const Cluster& c, const Traffic& t, size_t n, const char* what) {
+    check_gather_traffic_for(c, t, n, c.native(n), what);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -509,13 +514,23 @@ std::vector<Post> run_wormhole(Cluster& c, int M, uint32_t w0_cols, const char* 
         for (const uint8_t* rx : c.slot(r, seq).rx_buf) CHECK(all_poison(rx + gathered, kGuard), "%s: %s wrote behind the payload", c.setup.name, what);
     }
 
-    // Round 1 (and the one-hop tail) is untouched. Round 2 is told from it by where it lands.
+    // Round 1 is untouched. Round 2 and a striped one-hop tail are told from it by where they land.
     auto log = c.wire.take_log();
-    const auto rx_place = [&](const Post& p, int w) {
+    const auto in_rx_off = [&](const Post& p) {
         const size_t slot0 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[0] - c.wire.slab[p.dst]);
         const size_t slot1 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[1] - c.wire.slab[p.dst]);
-        const size_t in_rx = (p.to - slot0) % (slot1 - slot0);
+        return (p.to - slot0) % (slot1 - slot0);
+    };
+    const auto rx_place = [&](const Post& p, int w) {
+        const size_t in_rx = in_rx_off(p);
         return in_rx >= aux_off[w] * 2u && in_rx < (aux_off[w] + part_elems[w]) * 2u;
+    };
+    const auto is_tail_rx = [&](const Post& p) {
+        if (!tail) return false;
+        const size_t in_rx = in_rx_off(p);
+        const size_t tail_begin = r1_base + r1_off[1] * 4u;
+        const size_t tail_bytes = 4u * part_elems[1] * sizeof(float);
+        return in_rx >= tail_begin && in_rx < tail_begin + tail_bytes;
     };
     size_t round2 = 0u;
     for (int w = 0; w < (tail ? 1 : waves); ++w) {
@@ -523,32 +538,152 @@ std::vector<Post> run_wormhole(Cluster& c, int M, uint32_t w0_cols, const char* 
         check_gather_traffic(c, t, part_elems[w] * 2u, what);
         round2 += t.posts;
     }
+    size_t tail_posts = 0u;
+    if (tail) {
+        const size_t tail_bytes = 4u * part_elems[1] * sizeof(float);
+        const Traffic tt = traffic(log, is_tail_rx);
+        check_gather_traffic_for(c, tt, tail_bytes, c.native_decode_ar(tail_bytes), what);
+        tail_posts = tt.posts;
+    }
     const Traffic r1 = traffic(log, [&](const Post& p) {
         for (int w = 0; w < (tail ? 1 : waves); ++w) if (rx_place(p, w)) return false;
+        if (is_tail_rx(p)) return false;
         return true;
     });
     size_t want_r1 = 0u;
-    for (int w = 0; w < waves; ++w) {
-        const size_t n = part_elems[w] * 4u * (tail && w == 1 ? 4u : 1u);
+    for (int w = 0; w < (tail ? 1 : waves); ++w) {
+        const size_t n = part_elems[w] * 4u;
         want_r1 += 4u * 3u * (c.dual(n) ? 2u : 1u);
     }
-    CHECK(r1.posts == want_r1 && r1.posts + round2 == log.size(), "%s: %s: %zu round 1 posts", c.setup.name, what, r1.posts);
+    CHECK(r1.posts == want_r1 && r1.posts + round2 + tail_posts == log.size(), "%s: %s: %zu round 1 posts", c.setup.name, what, r1.posts);
+    return log;
+}
+
+// ALLREDUCE_F32_1HOP / ALLREDUCE_BF16_1HOP. Returns the posts of the op.
+std::vector<Post> run_1hop_ar(Cluster& c, GpuDirectRingOp op, size_t elems, const char* what) {
+    const size_t dtype = op == GpuDirectRingOp::ALLREDUCE_F32_1HOP ? sizeof(float) : sizeof(uint16_t);
+    const size_t n = elems * dtype;
+    static Payloads src;
+    random_slow_queue(c);
+    const uint64_t seq = c.next_seq();
+    c.wire.take_log();
+    c.open([&](int r, GpuDirectRingSlot& s) {
+        src[r].resize(n);
+        fill_random(src[r].data(), n, seq * 4u + static_cast<uint64_t>(r));
+        poison(s, 0u, n + kGuard);
+    });
+    const int first = static_cast<int>(g_rng() % 4u);
+    for (int i = 0; i < 4; ++i) {
+        const int r = (first + i) & 3;
+        if (op == GpuDirectRingOp::ALLREDUCE_F32_1HOP) {
+            CHECK(ring_host_try_stage_and_submit_f32(c.ctrl(r), reinterpret_cast<const float*>(src[r].data()),
+                  op, elems, kRingFlagDefault, nullptr), "submit f32");
+        } else {
+            CHECK(ring_host_try_stage_and_submit_bf16(c.ctrl(r), reinterpret_cast<const uint16_t*>(src[r].data()),
+                  op, elems, kRingFlagDefault, nullptr), "submit bf16");
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        GpuDirectRingSlot& s = c.slot(r, seq);
+        std::vector<Part> parts;
+        for (int k = 0; k < 3; ++k) {
+            add_parts(parts, s.peer_rx_flag[k], s.rx_buf[k], src[ring_peer_rank(r, k)].data(), n, c.dual(n));
+        }
+        consume(c, r, seq, parts, what);
+        CHECK(ring_host_wait_slot(c.ctrl(r), seq), "%s: wait", what);
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (const uint8_t* rx : c.slot(r, seq).rx_buf) {
+            CHECK(all_poison(rx + n, kGuard), "%s: %s wrote behind the payload", c.setup.name, what);
+        }
+    }
+    auto log = c.wire.take_log();
+    check_gather_traffic_for(c, traffic(log), n, c.native_decode_ar(n), what);
+    return log;
+}
+
+// WORMHOLE_LOW_M_1HOP_AR (4 waves x 1280 FP32 cols). Returns the posts of the op.
+std::vector<Post> run_wormhole_low_m(Cluster& c, int M, const char* what) {
+    const size_t wave_elems = static_cast<size_t>(M) * kRingWormholeWaveCols;
+    const size_t wave_bytes = wave_elems * sizeof(float);
+    const size_t total_bytes = wave_bytes * kRingWormholeNumWaves;
+    static Payloads src;
+    random_slow_queue(c);
+    const uint64_t seq = c.next_seq();
+    c.wire.take_log();
+    c.open([&](int r, GpuDirectRingSlot& s) {
+        src[r].resize(total_bytes);
+        fill_random(src[r].data(), total_bytes, seq * 4u + static_cast<uint64_t>(r));
+        poison(s, 0u, total_bytes + kGuard);
+    });
+    for (int r = 0; r < 4; ++r) {
+        CHECK(ring_host_wormhole_begin_op(c.ctrl(r), GpuDirectRingOp::WORMHOLE_LOW_M_1HOP_AR,
+              static_cast<uint32_t>(M), kRingFlagDefault, nullptr), "begin low-m");
+    }
+    std::array<int, 16> order{};
+    for (int i = 0; i < 16; ++i) order[static_cast<size_t>(i)] = i;
+    std::shuffle(order.begin(), order.end(), g_rng);
+    for (const int o : order) {
+        const int r = o / 4, w = o % 4;
+        GpuDirectRingSlot& s = c.slot(r, seq);
+        std::memcpy(s.tx_buf + static_cast<size_t>(w) * wave_bytes,
+                    src[r].data() + static_cast<size_t>(w) * wave_bytes, wave_bytes);
+        ring_host_wormhole_signal_wave(c.ctrl(r), seq, w);
+    }
+    for (int r = 0; r < 4; ++r) {
+        GpuDirectRingSlot& s = c.slot(r, seq);
+        std::vector<Part> parts;
+        for (int w = 0; w < static_cast<int>(kRingWormholeNumWaves); ++w) {
+            const size_t off = static_cast<size_t>(w) * wave_bytes;
+            for (int k = 0; k < 3; ++k) {
+                add_parts(parts, s.peer_wave_rx_flag[k][w], s.rx_buf[k] + off,
+                          src[ring_peer_rank(r, k)].data() + off, wave_bytes, c.dual(wave_bytes));
+            }
+        }
+        consume(c, r, seq, parts, what);
+        CHECK(ring_host_wormhole_wait_waves(c.ctrl(r), seq), "%s: wait waves", what);
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (const uint8_t* rx : c.slot(r, seq).rx_buf) {
+            CHECK(all_poison(rx + total_bytes, kGuard), "%s: %s wrote behind the payload", c.setup.name, what);
+        }
+    }
+    auto log = c.wire.take_log();
+    const auto in_rx_off = [&](const Post& p) {
+        const size_t slot0 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[0] - c.wire.slab[p.dst]);
+        const size_t slot1 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[1] - c.wire.slab[p.dst]);
+        return (p.to - slot0) % (slot1 - slot0);
+    };
+    size_t accounted = 0u;
+    for (int w = 0; w < static_cast<int>(kRingWormholeNumWaves); ++w) {
+        const size_t lo = static_cast<size_t>(w) * wave_bytes;
+        const size_t hi = lo + wave_bytes;
+        const Traffic t = traffic(log, [&](const Post& p) {
+            const size_t off = in_rx_off(p);
+            return off >= lo && off < hi;
+        });
+        check_gather_traffic_for(c, t, wave_bytes, c.native_decode_ar(wave_bytes), what);
+        accounted += t.posts;
+    }
+    CHECK(accounted == log.size(), "%s: %s: %zu of %zu posts accounted", c.setup.name, what, accounted, log.size());
     return log;
 }
 
 // The other ops of the ring, so that every slot field gets reused by everything.
-void run_rsag(Cluster& c, size_t elems) {
+std::vector<Post> run_rsag(Cluster& c, size_t elems, bool check_traffic = false) {
     static std::array<std::vector<float>, 4> in;
     const uint64_t seq = c.next_seq();
+    const RingQuarterPartition q = ring_make_quarter_partition(elems);
+    const size_t max_r2 = q.q_len[3] * sizeof(uint16_t);
     random_slow_queue(c);
+    c.wire.take_log();
     c.open([&](int r, GpuDirectRingSlot& s) {
         fill_floats(in[r], elems, seq * 4u + static_cast<uint64_t>(r));
-        poison(s, 0u, elems);
+        poison(s, 0u, max_r2 + kGuard);
     });
     for (int r = 0; r < 4; ++r) {
         CHECK(ring_host_try_stage_and_submit_f32(c.ctrl(r), in[r].data(), GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, elems, kRingFlagDefault, nullptr), "submit");
     }
-    const RingQuarterPartition q = ring_make_quarter_partition(elems);
     for (int r = 0; r < 4; ++r) {
         CHECK(ring_host_wait_slot(c.ctrl(r), seq), "%s: RSAG wait", c.setup.name);
         const GpuDirectRingSlot& s = c.slot(r, seq);
@@ -558,8 +693,47 @@ void run_rsag(Cluster& c, size_t elems) {
                 const size_t j = q.q_off[o] + i;
                 CHECK(got[i] == float_to_bf16_rn((in[0][j] + in[1][j]) + (in[2][j] + in[3][j])), "%s: RSAG differs", c.setup.name);
             }
+            if (o != r) {
+                CHECK(all_poison(s.rx_buf[ring_peer_index(r, o)] + q.q_len[o] * sizeof(uint16_t), kGuard),
+                      "%s: RSAG wrote behind the payload", c.setup.name);
+            }
         }
     }
+    auto log = c.wire.take_log();
+    if (check_traffic) {
+        const size_t r1_off = (kRxCap / 2u) & ~static_cast<size_t>(15u);
+        const auto is_r2 = [&](const Post& p) {
+            const size_t slot0 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[0] - c.wire.slab[p.dst]);
+            const size_t slot1 = static_cast<size_t>(c.slot(p.dst, seq).rx_buf[1] - c.wire.slab[p.dst]);
+            return ((p.to - slot0) % (slot1 - slot0)) < r1_off;
+        };
+        const bool uniform = q.q_len[0] == q.q_len[1] && q.q_len[1] == q.q_len[2] && q.q_len[2] == q.q_len[3];
+        const size_t r2_bytes = q.q_len[0] * sizeof(uint16_t);
+        const bool r2_native = uniform && r2_bytes <= r1_off && c.native_decode_ar(r2_bytes);
+        const Traffic r2 = traffic(log, is_r2);
+        const Traffic r1 = traffic(log, [&](const Post& p) { return !is_r2(p); });
+        if (uniform) {
+            check_gather_traffic_for(c, r2, r2_bytes, r2_native, "RSAG R2");
+        } else {
+            CHECK(!r2_native && r2.tokens == 0u, "%s: non-uniform RSAG must stay legacy", c.setup.name);
+            size_t want_r2 = 0u;
+            for (int r = 0; r < 4; ++r) {
+                const size_t b = q.q_len[r] * sizeof(uint16_t);
+                if (b > 0u) want_r2 += 3u * (c.dual(b) ? 2u : 1u);
+            }
+            CHECK(r2.posts == want_r2, "%s: non-uniform RSAG R2 posts %zu != %zu", c.setup.name, r2.posts, want_r2);
+        }
+        size_t want_r1 = 0u;
+        for (int r = 0; r < 4; ++r) {
+            for (int peer = 0; peer < 4; ++peer) {
+                if (peer == r) continue;
+                const size_t b = q.q_len[peer] * sizeof(float);
+                if (b > 0u) want_r1 += c.dual(b) ? 2u : 1u;
+            }
+        }
+        CHECK(r1.posts == want_r1 && r1.posts + r2.posts == log.size(), "%s: RSAG R1 posts %zu != %zu", c.setup.name, r1.posts, want_r1);
+    }
+    return log;
 }
 
 std::vector<Post> run_byte_ag(Cluster& c, size_t n, uint32_t extra_flags, Payloads* out = nullptr) {
@@ -674,6 +848,67 @@ void test_off_is_unchanged() {
     CHECK(trace({"switched, on", 1u, 4096u, true, false}) == off, "a switched cluster ignores the option");
     CHECK(!(trace({"ring4, on", 1u}) == off), "the option does something");
     std::printf("[PASS] off, below the threshold and behind a switch: %zu identical posts\n", off.size());
+}
+
+void test_decode_ar(const Setup& s) {
+    Cluster c(s);
+    size_t native = 0u, ops = 0u;
+    const auto count = [&](size_t bytes) { native += c.native_decode_ar(bytes) ? 1u : 0u; ++ops; };
+    for (const int M : {1, 2, 4, 5, 6, 7, 8, 9, 12, 16}) {
+        const size_t elems = static_cast<size_t>(M) * 5120u;
+        run_1hop_ar(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, elems, "F32 1-hop AR");
+        count(elems * sizeof(float));
+    }
+    for (const size_t elems : {16u, 17u, 31u, 32u, 33u, 1024u, 2049u, 4096u, 4097u}) {
+        run_1hop_ar(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, elems, "F32 1-hop odd");
+    }
+    for (const size_t elems : {31u, 32u, 33u, 2049u, 5120u, 20480u, 40960u}) {
+        run_1hop_ar(c, GpuDirectRingOp::ALLREDUCE_BF16_1HOP, elems, "BF16 1-hop AR");
+    }
+    for (const int M : {4, 6, 8, 9, 12, 16, 24, 32}) {
+        const size_t elems = static_cast<size_t>(M) * 5120u;
+        run_rsag(c, elems, /*check_traffic=*/true);
+        count(static_cast<size_t>(M) * 1280u * sizeof(uint16_t));
+    }
+    // Non-uniform quarters must fall back cleanly to legacy Round 2.
+    for (const size_t elems : {17u, 100u, 1025u, 4100u}) {
+        run_rsag(c, elems, /*check_traffic=*/true);
+    }
+    for (const int M : {1, 2, 4, 6, 8}) {
+        run_wormhole_low_m(c, M, "Wormhole low-M 1-hop");
+        count(static_cast<size_t>(M) * kRingWormholeWaveCols * sizeof(float));
+    }
+    for (const int M : {4, 6, 8}) {
+        run_wormhole(c, M, 3840u, "Wormhole 3840+1280 tail");
+        count(static_cast<size_t>(M) * 1280u * sizeof(float));
+    }
+    for (int r = 0; r < 4; ++r) CHECK(c.proxy[r].stats().fault_count == 0u, "fault");
+    std::printf("[PASS] %-34s decode AR (F32/BF16 1-hop, RSAG R2, WH low-M & tail): %zu of %zu native, 0 bytes differ\n",
+                s.name, native, ops);
+}
+
+void test_decode_ar_off_is_unchanged() {
+    const auto trace = [](const Setup& s) {
+        Cluster c(s);
+        g_rng.seed(9u);
+        std::vector<Post> all;
+        for (auto log : {run_1hop_ar(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, 8u * 5120u, "F32 1-hop"),
+                         run_rsag(c, 8u * 5120u, true),
+                         run_wormhole_low_m(c, 8, "WH low-M"),
+                         run_wormhole(c, 8, 3840u, "WH 3840+1280")}) {
+            std::sort(log.begin(), log.end(), [](const Post& a, const Post& b) {
+                return std::tie(a.src, a.to, a.dst, a.rail) < std::tie(b.src, b.to, b.dst, b.rail);
+            });
+            all.insert(all.end(), log.begin(), log.end());
+        }
+        return all;
+    };
+    const auto off = trace({"ring4, decode_ar off", 0u, 4096u, true, true, true, 0u, 0u});
+    CHECK(trace({"ring4, decode_ar high threshold", 0u, 4096u, true, true, true, 0u, size_t{1} << 20}) == off, "below threshold");
+    CHECK(trace({"switched, decode_ar off", 0u, 4096u, true, false, true, 0u, 0u}) == off, "switched off");
+    CHECK(trace({"switched, decode_ar on", 0u, 4096u, true, false, true, 0u, 1u}) == off, "switched ignores decode_ar");
+    CHECK(!(trace({"ring4, decode_ar on", 0u, 4096u, true, true, true, 0u, 1u}) == off), "decode_ar changes wire");
+    std::printf("[PASS] decode AR off, below threshold and behind a switch: %zu identical posts\n", off.size());
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -839,7 +1074,7 @@ void test_mix(const Setup& s, int ops, uint32_t seed) {
     g_rng.seed(seed);
     for (int i = 0; i < ops; ++i) {
         const int M = kRows[g_rng() % 8u];
-        switch (g_rng() % 11u) {
+        switch (g_rng() % 13u) {
             case 0: run_bf16_ag(c, 448u * static_cast<size_t>(M), "QKV"); break;
             case 1: run_bf16_ag(c, 6400u * static_cast<size_t>(M), "Engram WKV"); break;
             case 2: run_wormhole(c, M, 0u, "Wormhole 4x1280"); break;
@@ -850,6 +1085,8 @@ void test_mix(const Setup& s, int ops, uint32_t seed) {
             case 7: run_byte_ag(c, swa::kBoundaryQuarterBytes, kRingFlagSwaBoundary); break;
             case 8: run_byte_ag(c, 1u + g_rng() % 40000u, 0u); break;
             case 9: run_byte_ag(c, 524289u + g_rng() % 300000u, 0u); break; // paced, native three-step ring
+            case 10: run_1hop_ar(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, 5120u * static_cast<size_t>(std::min(M, 16)), "F32 1-hop"); break;
+            case 11: run_wormhole_low_m(c, std::min(M, 8), "WH low-M"); break;
             default: run_reduce_scatter(c, 131073u + g_rng() % 4096u); break;
         }
     }
@@ -906,6 +1143,37 @@ void test_lost_forward(bool refuse, bool wormhole, bool dual) {
     CHECK(ring_host_load_acquire(&flags[0].seq) != seq && ring_host_load_acquire_u32(&c.ctrl(2)->fault) != 0u, "stopping must not raise it either");
 }
 
+void test_lost_forward_decode_ar(bool refuse, bool rsag, bool dual) {
+    Cluster c({"lost forward decode_ar", 0u, dual ? 4096u : (size_t{8} << 20), true, true, true, 0u, 1u});
+    const size_t elems = 8u * 5120u;
+    const size_t n = rsag ? (elems / 4u) * sizeof(uint16_t) : elems * sizeof(float);
+    const uint64_t seq = c.next_seq();
+    GpuDirectRingSlot& victim = c.slot(2, seq);
+    const size_t place = static_cast<size_t>(victim.rx_buf[ring_peer_index(2, 0)] - c.wire.slab[2]);
+    const auto is_last_piece = [&](const Post& p) {
+        return p.src == 1 && p.dst == 2 && p.to >= place && p.to < place + n / 2u && p.to + p.bytes == place + n / 2u;
+    };
+    (refuse ? c.wire.fail : c.wire.lose) = is_last_piece;
+    c.open([&](int r, GpuDirectRingSlot& s) { std::memset(s.tx_buf, 0x11 * (r + 1), kTxCap); poison(s, 0u, n); });
+    for (int r = 0; r < 4; ++r) {
+        const auto op = rsag ? GpuDirectRingOp::RS_F32_AG_BF16_2ROUND : GpuDirectRingOp::ALLREDUCE_F32_1HOP;
+        CHECK(ring_host_try_submit_slot(c.ctrl(r), op, elems, sizeof(float), kRingFlagDefault, nullptr), "submit");
+    }
+    const RingPeerRxFlag* flags = victim.peer_rx_flag[ring_peer_index(2, 0)];
+    if (refuse) {
+        for (int i = 0; i < 5000 && ring_host_load_acquire_u32(&c.ctrl(1)->fault) == 0u; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(ring_host_load_acquire_u32(&c.ctrl(1)->fault) != 0u, "a failed decode_ar forward must raise a fault");
+        CHECK(c.slot(1, seq).send_done_seq != seq, "and keep the slot");
+    } else if (dual) {
+        for (int i = 0; i < 5000 && ring_host_load_acquire(&flags[1].seq) != seq; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(flags[1].seq == seq, "the second half does not depend on the first");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(ring_host_load_acquire(&flags[0].seq) != seq, "flag raised for data that never came");
+    for (auto& p : c.proxy) p.stop();
+    CHECK(ring_host_load_acquire(&flags[0].seq) != seq && ring_host_load_acquire_u32(&c.ctrl(2)->fault) != 0u, "stopping must not raise it either");
+}
+
 // A rank that has not entered the op holds back all writes to it, and nobody leaves before it has come.
 void test_swa_waits_for_everybody() {
     for (int late = 0; late < 4; ++late) {
@@ -936,31 +1204,45 @@ void test_environment() {
           r4::parse_bf16_ag_min_bytes("") == r4::kDefaultBf16AgMinBytes, "default on ring4");
     CHECK(r4::parse_bf16_ag_min_bytes("0") == 0u, "explicit off");
     CHECK(r4::parse_bf16_ag_min_bytes("16384") == 16384u && r4::parse_bf16_ag_min_bytes("16777216") == (size_t{16} << 20), "on");
+    CHECK(r4::parse_decode_ar_min_bytes(nullptr) == 0u && r4::parse_decode_ar_min_bytes("") == 0u &&
+          r4::parse_decode_ar_min_bytes("0") == 0u, "decode_ar default off");
+    CHECK(r4::parse_decode_ar_min_bytes("16384") == 16384u &&
+          r4::parse_decode_ar_min_bytes("16777216") == (size_t{16} << 20), "decode_ar on");
     for (const char* bad : {"16k", "-1", "+5", " 16384", "16384 ", "0x4000", "16777217", "99999999999999999999999999", "on"}) {
         CHECK(r4::parse_bf16_ag_min_bytes(bad) == 0u, "malformed '%s' must be off", bad);
+        CHECK(r4::parse_decode_ar_min_bytes(bad) == 0u, "malformed decode_ar '%s' must be off", bad);
     }
     unsetenv("DS41_RING4_BF16_AG_MIN_BYTES");
     unsetenv("DS41_RING4_SPARSE_SWA");
-    CHECK(r4::from_env(true).bf16_ag_min_bytes == r4::kDefaultBf16AgMinBytes && r4::from_env(true).sparse_swa, "both default on for ring4");
-    CHECK(!r4::from_env(false).any(), "both off when not ring4");
+    unsetenv("DS41_RING4_DECODE_AR_MIN_BYTES");
+    CHECK(r4::from_env(true).bf16_ag_min_bytes == r4::kDefaultBf16AgMinBytes && r4::from_env(true).sparse_swa &&
+          r4::from_env(true).decode_ar_min_bytes == 0u, "bf16_ag/swa default on, decode_ar default off on ring4");
+    CHECK(!r4::from_env(false).any(), "all off when not ring4");
     setenv("DS41_RING4_BF16_AG_MIN_BYTES", "0", 1);
     setenv("DS41_RING4_SPARSE_SWA", "0", 1);
-    CHECK(!r4::from_env(true).any(), "both can be explicitly disabled");
+    setenv("DS41_RING4_DECODE_AR_MIN_BYTES", "0", 1);
+    CHECK(!r4::from_env(true).any(), "all can be explicitly disabled");
     setenv("DS41_RING4_BF16_AG_MIN_BYTES", "32768", 1);
     setenv("DS41_RING4_SPARSE_SWA", "1", 1);
-    CHECK(r4::from_env(true).bf16_ag_min_bytes == 32768u && r4::from_env(true).sparse_swa, "both on");
+    setenv("DS41_RING4_DECODE_AR_MIN_BYTES", "16384", 1);
+    CHECK(r4::from_env(true).bf16_ag_min_bytes == 32768u && r4::from_env(true).sparse_swa &&
+          r4::from_env(true).decode_ar_min_bytes == 16384u, "all on");
     CHECK(!r4::from_env(false).any(), "only on a switchless four-rank ring");
 
     constexpr uint64_t d = 0x123456789ABCDEFull;
     CHECK(r4::fold_startup_agreement(d, {}) == d && r4::fold_startup_agreement(d, r4::from_env(false)) == d, "off keeps the digest");
-    const uint64_t all[] = {d, r4::fold_startup_agreement(d, {16384u, false}), r4::fold_startup_agreement(d, {32768u, false}),
-                            r4::fold_startup_agreement(d, {0u, true}), r4::fold_startup_agreement(d, {16384u, true}),
+    CHECK(r4::fold_startup_agreement(d, {16384u, true, 0u}) == r4::fold_startup_agreement(d, {16384u, true}), "decode_ar=0 keeps digest");
+    const uint64_t all[] = {d, r4::fold_startup_agreement(d, {16384u, false, 0u}), r4::fold_startup_agreement(d, {32768u, false, 0u}),
+                            r4::fold_startup_agreement(d, {0u, true, 0u}), r4::fold_startup_agreement(d, {16384u, true, 0u}),
+                            r4::fold_startup_agreement(d, {0u, false, 16384u}), r4::fold_startup_agreement(d, {0u, false, 32768u}),
+                            r4::fold_startup_agreement(d, {16384u, true, 16384u}),
                             swa::fold_startup_agreement(d, true)};
     for (size_t i = 0; i < std::size(all); ++i) {
         for (size_t j = 0; j < i; ++j) CHECK(all[i] != all[j], "ranks with different settings must not agree");
     }
     unsetenv("DS41_RING4_BF16_AG_MIN_BYTES");
     unsetenv("DS41_RING4_SPARSE_SWA");
+    unsetenv("DS41_RING4_DECODE_AR_MIN_BYTES");
 
     // The plan is what the prefill says it needs.
     for (int r = 0; r < 4; ++r) {
@@ -990,10 +1272,11 @@ void test_one_snapshot() {
     CHECK(count_of(mesh, "ring4_opt_=") == 2u, "one reset and one snapshot");
     const size_t reset = at("ring4_opt_={};"), detected = at("if(sparknet_.ring4()){"),
                  snapshot = at("ring4_opt_=ds41::ring4_opt::from_env(true);"),
-                 agreed = at("if(!exchange_and_agree_wire_thresholds()){"), proxy = at("=r4opt.bf16_ag_min_bytes;");
+                 agreed = at("if(!exchange_and_agree_wire_thresholds()){"), proxy = at("=r4opt.bf16_ag_min_bytes;"),
+                 proxy_dar = at("=r4opt.decode_ar_min_bytes;");
     CHECK(reset < at("if(world_size<=1)"), "a new init() must start from 'off', also when it ends early");
     CHECK(detected < snapshot && mesh.find('}', at("read_ring4_ag_env();", detected)) > snapshot, "only on a switchless four-rank ring");
-    CHECK(snapshot < agreed && agreed < proxy, "taken before the proxy is configured");
+    CHECK(snapshot < agreed && agreed < proxy && proxy < proxy_dar, "taken before the proxy is configured");
     CHECK(at("constds41::ring4_opt::Options&r4opt=ring4_options();") < proxy, "proxy");
     CHECK(count_of(mesh, "ring4_options()constnoexcept{returnring4_opt_;}") == 1u, "the accessor returns the stored copy");
     CHECK(count_of(mesh, "if(ring4_options().sparse_swa&&") == 1u, "SWA hook");
@@ -1020,6 +1303,12 @@ int main(int argc, char** argv) {
         test_gathers({"native from 64 B, in order", 1u, 4096u, true, true, false});
         test_gathers({"switched, option set", 1u, 4096u, true, false});
         test_off_is_unchanged();
+        test_decode_ar({"decode_ar off", 0u, 4096u, true, true, true, 0u, 0u});
+        test_decode_ar({"decode_ar from 64 B", 0u, 4096u, true, true, true, 0u, 1u});
+        test_decode_ar({"decode_ar from 16 KiB, wrap", 0u, 4096u, true, true, true, wrap, 16384u});
+        test_decode_ar({"decode_ar from 64 B, one rail", 0u, 4096u, false, true, true, 0u, 1u});
+        test_decode_ar({"decode_ar switched, set", 0u, 4096u, true, false, true, 0u, 1u});
+        test_decode_ar_off_is_unchanged();
     }
     if (on("swa")) {
         test_environment();
@@ -1031,13 +1320,16 @@ int main(int argc, char** argv) {
         test_swa_waits_for_everybody();
     }
     if (on("mix")) {
-        test_mix({"mix, native from 64 B, wrap", 1u, 4096u, true, true, true, UINT64_MAX - 150u}, 400, 11u);
-        test_mix({"mix, native from 16 KiB", 16384u}, 400, 12u);
-        test_mix({"mix, one rail", 1u, 4096u, false}, 200, 13u);
+        test_mix({"mix, native from 64 B, wrap", 1u, 4096u, true, true, true, UINT64_MAX - 150u, 1u}, 400, 11u);
+        test_mix({"mix, native from 16 KiB", 16384u, 4096u, true, true, true, 0u, 16384u}, 400, 12u);
+        test_mix({"mix, one rail", 1u, 4096u, false, true, true, 0u, 1u}, 200, 13u);
         test_mix({"mix, option off", 0u}, 200, 14u);
         for (const bool refuse : {false, true}) {
             for (const bool wormhole : {false, true}) {
                 for (const bool dual : {false, true}) test_lost_forward(refuse, wormhole, dual);
+            }
+            for (const bool rsag : {false, true}) {
+                for (const bool dual : {false, true}) test_lost_forward_decode_ar(refuse, rsag, dual);
             }
         }
         std::printf("[PASS] a lost or refused forward never raises the flag it stands for\n");

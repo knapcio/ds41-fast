@@ -1766,6 +1766,9 @@ struct GpuDirectRingProxyConfig {
     // Switchless four-rank ring only: BF16 all-gathers from this size on go without the CPU relay (see
     // ds41_ring4_opt.hpp). 0: off.
     size_t   ring4_bf16_ag_min_bytes = 0u;
+    // Switchless four-rank ring only (opt-in, default 0): decode AllReduce gathers from this size on go
+    // without the opposite-rank CPU relay (3S per rank, 0-ULP bit-identical).
+    size_t   ring4_decode_ar_min_bytes = 0u;
     bool     enable_direct_mr   = true;
     uint64_t initial_seq        = 0ull;
     size_t   ring4_ag_min_bytes  = 0u; // Ring4AgConfig; both are ignored unless the transport is a ring4
@@ -1899,6 +1902,7 @@ private:
     struct Ring4Steps; // what the running op still has to forward or publish
     enum class Ring4Gather : uint8_t { BF16_OP, TWO_WAVE, FOUR_WAVE };
     bool ring4_native_ag(size_t nbytes) const noexcept;
+    bool ring4_native_decode_ar(size_t nbytes) const noexcept;
     void ring4_add_gather(
         GpuDirectRingSlot& slot, Ring4Steps& steps, Ring4Gather kind, int wave,
         size_t rx_byte_off, size_t nbytes, bool dual
@@ -1926,6 +1930,7 @@ private:
     bool                     direct_mr_active_ = false;
     bool                     is_ring4_         = false;
     size_t                   ring4_ag_min_     = 0u; // effective ring4_bf16_ag_min_bytes, 0: off
+    size_t                   ring4_decode_ar_min_ = 0u; // effective ring4_decode_ar_min_bytes, 0: off
     const uint8_t*           slab_base_ = nullptr;
     size_t                   slab_bytes_ = 0;
 

@@ -86,6 +86,180 @@ fn effective_workers(byte_len: usize, max_threads: usize) -> usize {
 }
 
 const MAX_DENSE_ID: usize = 1 << 20;
+const EMPTY_MERGE_KEY: u64 = u64::MAX;
+const CHUNK_CACHE_SLOTS: usize = 2048;
+const CHUNK_CACHE_MASK: usize = CHUNK_CACHE_SLOTS - 1;
+const CHUNK_CACHE_MAX_LEN: usize = 32;
+const CHUNK_CACHE_MIN_CHUNKS: usize = 128;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct MergeEntry {
+    key: u64,
+    rank: u32,
+    merged: u32,
+}
+
+/// Zero-dependency flat open-addressed merge table: single-cache-line probes with
+/// Fibonacci-multiply hashing instead of SipHash-1-3 on every BPE pair check.
+struct FlatMergeMap {
+    entries: Vec<MergeEntry>,
+    mask: usize,
+    len: usize,
+}
+
+impl FlatMergeMap {
+    fn with_capacity(cap: usize) -> Self {
+        if cap == 0 {
+            return Self {
+                entries: Vec::new(),
+                mask: 0,
+                len: 0,
+            };
+        }
+        let slots = cap.saturating_mul(2).next_power_of_two().max(16);
+        Self {
+            entries: vec![
+                MergeEntry {
+                    key: EMPTY_MERGE_KEY,
+                    rank: 0,
+                    merged: 0,
+                };
+                slots
+            ],
+            mask: slots - 1,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn pack(a: u32, b: u32) -> u64 {
+        ((a as u64) << 32) | (b as u64)
+    }
+
+    #[inline(always)]
+    fn hash_key(key: u64) -> usize {
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h ^ (h >> 32)) as usize
+    }
+
+    fn insert_if_absent(&mut self, a: u32, b: u32, rank: u32, merged: u32) {
+        let key = Self::pack(a, b);
+        debug_assert_ne!(key, EMPTY_MERGE_KEY);
+        if self.entries.is_empty() {
+            *self = Self::with_capacity(16);
+        } else if (self.len + 1) * 2 > self.entries.len() {
+            let new_slots = (self.entries.len() * 2).max(16);
+            let mut grown = Self {
+                entries: vec![
+                    MergeEntry {
+                        key: EMPTY_MERGE_KEY,
+                        rank: 0,
+                        merged: 0,
+                    };
+                    new_slots
+                ],
+                mask: new_slots - 1,
+                len: 0,
+            };
+            for e in &self.entries {
+                if e.key != EMPTY_MERGE_KEY {
+                    grown.insert_packed(e.key, e.rank, e.merged);
+                }
+            }
+            *self = grown;
+        }
+        self.insert_packed(key, rank, merged);
+    }
+
+    fn insert_packed(&mut self, key: u64, rank: u32, merged: u32) {
+        let mut idx = Self::hash_key(key) & self.mask;
+        loop {
+            let e = &mut self.entries[idx];
+            if e.key == EMPTY_MERGE_KEY {
+                *e = MergeEntry { key, rank, merged };
+                self.len += 1;
+                return;
+            }
+            if e.key == key {
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let key = Self::pack(a, b);
+        let mut idx = Self::hash_key(key) & self.mask;
+        loop {
+            let e = self.entries[idx];
+            if e.key == key {
+                return Some((e.rank, e.merged));
+            }
+            if e.key == EMPTY_MERGE_KEY {
+                return None;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+/// Per-call / per-worker direct-mapped memoization table for pre-tokenized chunks.
+/// Populated strictly from `encode_chunk_bpe` outputs appended into `out`, guaranteeing
+/// 100% bit-identical token sequences for every vocabulary and input.
+struct ChunkCache<'a> {
+    slots: Vec<(&'a str, u32, u16)>,
+}
+
+impl<'a> ChunkCache<'a> {
+    fn new() -> Self {
+        Self {
+            slots: vec![("", 0u32, 0u16); CHUNK_CACHE_SLOTS],
+        }
+    }
+
+    #[inline(always)]
+    fn hash_bytes(bytes: &[u8]) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    #[inline]
+    fn encode_cached(&mut self, tok: &BpeTokenizer1214, chunk: &'a str, out: &mut Vec<i32>) {
+        let len = chunk.len();
+        if len <= 1 || len > CHUNK_CACHE_MAX_LEN || tok.merges_sym.is_empty() {
+            tok.encode_chunk_bpe(chunk, out);
+            return;
+        }
+        let idx = Self::hash_bytes(chunk.as_bytes()) & CHUNK_CACHE_MASK;
+        let (cached_key, cached_start, cached_len) = self.slots[idx];
+        if cached_len != 0 && cached_key == chunk {
+            let start = cached_start as usize;
+            let end = start + cached_len as usize;
+            out.extend_from_within(start..end);
+            return;
+        }
+        let before = out.len();
+        tok.encode_chunk_bpe(chunk, out);
+        let emitted = out.len() - before;
+        if emitted > 0 && emitted <= u16::MAX as usize && before <= u32::MAX as usize {
+            self.slots[idx] = (chunk, before as u32, emitted as u16);
+        }
+    }
+}
 
 pub struct BpeTokenizer1214 {
     vocab: HashMap<String, i32>,
@@ -96,7 +270,7 @@ pub struct BpeTokenizer1214 {
     // Dense integer symbol table for zero-allocation O(L log L) BPE encoding:
     // byte_sym[b] = symbol id of byte_to_char[b], merges_sym[(a, b)] = (rank, merged_sym)
     byte_sym: [u32; 256],
-    merges_sym: HashMap<(u32, u32), (usize, u32)>,
+    merges_sym: FlatMergeMap,
     sym_to_vocab_id: Vec<Option<i32>>,
     sym_fallback_bytes: Vec<Vec<u8>>,
     #[allow(dead_code)]
@@ -139,189 +313,322 @@ fn is_letter_or_mark(c: char) -> bool {
         || (0xFE20..=0xFE2F).contains(&u)
 }
 
-/// Exact 3-stage DeepSeek-V4.1-Flash-1214 pre-tokenizer:
+#[inline(always)]
+fn is_ascii_ws(b: u8) -> bool {
+    // Exact match to `char::is_whitespace()` for all ASCII bytes 0x00..=0x7F.
+    matches!(b, 0x09..=0x0D | 0x20)
+}
+
+#[inline(always)]
+fn next_char_at(s: &str, bytes: &[u8], i: usize) -> (char, usize) {
+    let b = bytes[i];
+    if b < 0x80 {
+        (b as char, 1)
+    } else {
+        let ch = s[i..].chars().next().unwrap();
+        (ch, ch.len_utf8())
+    }
+}
+
+/// Pure-ASCII Stage 3 fast path (zero UTF-8 decoding, 100% identical to `pretokenize_stage3`).
+fn pretokenize_stage3_ascii<'a>(seg: &'a str, out: &mut Vec<&'a str>) {
+    let bs = seg.as_bytes();
+    let n = bs.len();
+    let mut i = 0usize;
+    while i < n {
+        let b0 = bs[i];
+
+        // Alt 1: [ascii_punct][A-Za-z]+
+        if b0.is_ascii_punctuation() && i + 1 < n && bs[i + 1].is_ascii_alphabetic() {
+            let mut end = i + 2;
+            while end < n && bs[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        if b0.is_ascii_alphabetic() {
+            let mut end = i + 1;
+            while end < n && bs[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+        if b0 != b'\r' && b0 != b'\n' && !b0.is_ascii_punctuation() && i + 1 < n && bs[i + 1].is_ascii_alphabetic() {
+            let mut end = i + 2;
+            while end < n && bs[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Alt 3:  ?[\p{P}\p{S}]+[\r\n]*
+        let punct_start = if b0 == b' ' {
+            if i + 1 < n && bs[i + 1].is_ascii_punctuation() {
+                Some(i + 1)
+            } else {
+                None
+            }
+        } else if b0.is_ascii_punctuation() {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(mut end) = punct_start {
+            while end < n && bs[end].is_ascii_punctuation() {
+                end += 1;
+            }
+            while end < n && (bs[end] == b'\r' || bs[end] == b'\n') {
+                end += 1;
+            }
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Alt 4/5/6: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if is_ascii_ws(b0) {
+            let mut ws_end = i + 1;
+            let mut last_nl_end = if b0 == b'\r' || b0 == b'\n' {
+                Some(i + 1)
+            } else {
+                None
+            };
+            let mut prev_ws_end = i;
+            while ws_end < n && is_ascii_ws(bs[ws_end]) {
+                prev_ws_end = ws_end;
+                let bn = bs[ws_end];
+                ws_end += 1;
+                if bn == b'\r' || bn == b'\n' {
+                    last_nl_end = Some(ws_end);
+                }
+            }
+            let end = if let Some(nle) = last_nl_end {
+                nle
+            } else if ws_end < n && prev_ws_end > i {
+                prev_ws_end
+            } else {
+                ws_end
+            };
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Fallback: single byte (cannot stall)
+        out.push(&seg[i..i + 1]);
+        i += 1;
+    }
+}
+
+/// Full Unicode Stage 3 DeepSeek regex split on a non-numeric, non-CJK/Kana segment.
+fn pretokenize_stage3<'a>(seg: &'a str, out: &mut Vec<&'a str>) {
+    let bs = seg.as_bytes();
+    let n = bs.len();
+    let mut i = 0usize;
+    while i < n {
+        let (c0, c0_len) = next_char_at(seg, bs, i);
+        let c0_end = i + c0_len;
+
+        // Alt 1: [ascii_punct][A-Za-z]+
+        if is_ascii_punct(c0) && c0_end < n && bs[c0_end].is_ascii_alphabetic() {
+            let mut end = c0_end + 1;
+            while end < n && bs[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        if is_letter_or_mark(c0) {
+            let mut end = c0_end;
+            while end < n {
+                let (cn, clen) = next_char_at(seg, bs, end);
+                if !is_letter_or_mark(cn) { break; }
+                end += clen;
+            }
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+        if c0 != '\r' && c0 != '\n' && !is_unicode_punct_or_sym(c0) && c0_end < n {
+            let (c1, c1_len) = next_char_at(seg, bs, c0_end);
+            if is_letter_or_mark(c1) {
+                let mut end = c0_end + c1_len;
+                while end < n {
+                    let (cn, clen) = next_char_at(seg, bs, end);
+                    if !is_letter_or_mark(cn) { break; }
+                    end += clen;
+                }
+                out.push(&seg[i..end]);
+                i = end;
+                continue;
+            }
+        }
+
+        // Alt 3:  ?[\p{P}\p{S}]+[\r\n]*
+        let punct_start = if c0 == ' ' {
+            if c0_end < n {
+                let (c1, _) = next_char_at(seg, bs, c0_end);
+                if is_unicode_punct_or_sym(c1) { Some(c0_end) } else { None }
+            } else {
+                None
+            }
+        } else if is_unicode_punct_or_sym(c0) {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(mut end) = punct_start {
+            while end < n {
+                let (cn, clen) = next_char_at(seg, bs, end);
+                if !is_unicode_punct_or_sym(cn) { break; }
+                end += clen;
+            }
+            while end < n && (bs[end] == b'\r' || bs[end] == b'\n') {
+                end += 1;
+            }
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Alt 4/5/6: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if c0.is_whitespace() {
+            let mut ws_end = c0_end;
+            let mut last_nl_end = if c0 == '\r' || c0 == '\n' { Some(c0_end) } else { None };
+            let mut prev_ws_end = i;
+            while ws_end < n {
+                let (cn, clen) = next_char_at(seg, bs, ws_end);
+                if !cn.is_whitespace() { break; }
+                prev_ws_end = ws_end;
+                ws_end += clen;
+                if cn == '\r' || cn == '\n' {
+                    last_nl_end = Some(ws_end);
+                }
+            }
+            let end = if let Some(nle) = last_nl_end {
+                nle
+            } else if ws_end < n && prev_ws_end > i {
+                // \s+(?!\S): leave the final whitespace char attached to the following word
+                prev_ws_end
+            } else {
+                ws_end
+            };
+            out.push(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Fallback: single char (cannot stall)
+        out.push(&seg[i..c0_end]);
+        i = c0_end;
+    }
+}
+
+/// Stage 2: isolate CJK/Kana runs on a non-numeric piece, streaming plain spans into Stage 3.
+fn pretokenize_stage2<'a>(seg: &'a str, has_non_ascii: bool, out: &mut Vec<&'a str>) {
+    if seg.is_empty() {
+        return;
+    }
+    if !has_non_ascii {
+        pretokenize_stage3_ascii(seg, out);
+        return;
+    }
+    let bs = seg.as_bytes();
+    let n = bs.len();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    let mut plain_non_ascii = false;
+    while i < n {
+        let b = bs[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        let ch = seg[i..].chars().next().unwrap();
+        if is_cjk_or_kana(ch) {
+            if i > plain_start {
+                if plain_non_ascii {
+                    pretokenize_stage3(&seg[plain_start..i], out);
+                } else {
+                    pretokenize_stage3_ascii(&seg[plain_start..i], out);
+                }
+            }
+            let cjk_start = i;
+            i += ch.len_utf8();
+            while i < n && bs[i] >= 0x80 {
+                let c2 = seg[i..].chars().next().unwrap();
+                if !is_cjk_or_kana(c2) { break; }
+                i += c2.len_utf8();
+            }
+            out.push(&seg[cjk_start..i]);
+            plain_start = i;
+            plain_non_ascii = false;
+        } else {
+            plain_non_ascii = true;
+            i += ch.len_utf8();
+        }
+    }
+    if plain_start < n {
+        if plain_non_ascii {
+            pretokenize_stage3(&seg[plain_start..], out);
+        } else {
+            pretokenize_stage3_ascii(&seg[plain_start..], out);
+        }
+    }
+}
+
+/// Exact 3-stage DeepSeek-V4.1-Flash-1214 pre-tokenizer (streaming, zero intermediate Vecs):
 ///   1. Split `\p{N}{1,3}` (digits in chunks of 1..3)
 ///   2. Split `[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`
 ///   3. Split `[ascii_punct][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ |  ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+`
 fn pretokenize_1214<'a>(text: &'a str, out: &mut Vec<&'a str>) {
-    // Stage 1: isolate runs of 1..3 numeric chars (\p{N}{1,3})
-    let mut s1: Vec<(&'a str, bool)> = Vec::new();
+    let bs = text.as_bytes();
+    let n = bs.len();
     let mut cur = 0usize;
     let mut non_num_start = 0usize;
-    while cur < text.len() {
-        let ch = text[cur..].chars().next().unwrap();
-        if ch.is_numeric() {
+    let mut non_num_non_ascii = false;
+    while cur < n {
+        let b = bs[cur];
+        let is_num = if b < 0x80 {
+            b.is_ascii_digit()
+        } else {
+            text[cur..].chars().next().unwrap().is_numeric()
+        };
+        if is_num {
             if cur > non_num_start {
-                s1.push((&text[non_num_start..cur], false));
+                pretokenize_stage2(&text[non_num_start..cur], non_num_non_ascii, out);
             }
             let num_start = cur;
             let mut cnt = 0usize;
-            while cur < text.len() && cnt < 3 {
-                let c2 = text[cur..].chars().next().unwrap();
+            while cur < n && cnt < 3 {
+                let (c2, clen) = next_char_at(text, bs, cur);
                 if !c2.is_numeric() { break; }
-                cur += c2.len_utf8();
+                cur += clen;
                 cnt += 1;
             }
-            s1.push((&text[num_start..cur], true));
+            out.push(&text[num_start..cur]);
             non_num_start = cur;
+            non_num_non_ascii = false;
+        } else if b < 0x80 {
+            cur += 1;
         } else {
-            cur += ch.len_utf8();
+            non_num_non_ascii = true;
+            cur += text[cur..].chars().next().unwrap().len_utf8();
         }
     }
-    if non_num_start < text.len() {
-        s1.push((&text[non_num_start..], false));
-    }
-
-    // Stage 2: isolate CJK/Kana runs on non-numeric pieces
-    let mut s2: Vec<(&'a str, bool)> = Vec::with_capacity(s1.len());
-    for (seg, isolated) in s1 {
-        if isolated {
-            s2.push((seg, true));
-            continue;
-        }
-        let mut i = 0usize;
-        let mut plain_start = 0usize;
-        while i < seg.len() {
-            let ch = seg[i..].chars().next().unwrap();
-            if is_cjk_or_kana(ch) {
-                if i > plain_start {
-                    s2.push((&seg[plain_start..i], false));
-                }
-                let cjk_start = i;
-                while i < seg.len() {
-                    let c2 = seg[i..].chars().next().unwrap();
-                    if !is_cjk_or_kana(c2) { break; }
-                    i += c2.len_utf8();
-                }
-                s2.push((&seg[cjk_start..i], true));
-                plain_start = i;
-            } else {
-                i += ch.len_utf8();
-            }
-        }
-        if plain_start < seg.len() {
-            s2.push((&seg[plain_start..], false));
-        }
-    }
-
-    // Stage 3: DeepSeek regex split on remaining pieces
-    for (seg, isolated) in s2 {
-        if isolated {
-            if !seg.is_empty() { out.push(seg); }
-            continue;
-        }
-        let mut i = 0usize;
-        while i < seg.len() {
-            let rest = &seg[i..];
-            let mut it = rest.char_indices();
-            let (_, c0) = it.next().unwrap();
-            let c0_end = c0.len_utf8();
-
-            // Alt 1: [ascii_punct][A-Za-z]+
-            if is_ascii_punct(c0) {
-                if let Some((_, c1)) = rest[c0_end..].char_indices().next() {
-                    if c1.is_ascii_alphabetic() {
-                        let mut end = c0_end + c1.len_utf8();
-                        while end < rest.len() {
-                            let cn = rest[end..].chars().next().unwrap();
-                            if !cn.is_ascii_alphabetic() { break; }
-                            end += cn.len_utf8();
-                        }
-                        out.push(&rest[..end]);
-                        i += end;
-                        continue;
-                    }
-                }
-            }
-
-            // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
-            if is_letter_or_mark(c0) {
-                let mut end = c0_end;
-                while end < rest.len() {
-                    let cn = rest[end..].chars().next().unwrap();
-                    if !is_letter_or_mark(cn) { break; }
-                    end += cn.len_utf8();
-                }
-                out.push(&rest[..end]);
-                i += end;
-                continue;
-            }
-            if c0 != '\r' && c0 != '\n' && !is_unicode_punct_or_sym(c0) {
-                if let Some((_, c1)) = rest[c0_end..].char_indices().next() {
-                    if is_letter_or_mark(c1) {
-                        let mut end = c0_end + c1.len_utf8();
-                        while end < rest.len() {
-                            let cn = rest[end..].chars().next().unwrap();
-                            if !is_letter_or_mark(cn) { break; }
-                            end += cn.len_utf8();
-                        }
-                        out.push(&rest[..end]);
-                        i += end;
-                        continue;
-                    }
-                }
-            }
-
-            // Alt 3:  ?[\p{P}\p{S}]+[\r\n]*
-            let punct_start = if c0 == ' ' {
-                if let Some((_, c1)) = rest[c0_end..].char_indices().next() {
-                    if is_unicode_punct_or_sym(c1) { Some(c0_end) } else { None }
-                } else {
-                    None
-                }
-            } else if is_unicode_punct_or_sym(c0) {
-                Some(0)
-            } else {
-                None
-            };
-            if let Some(ps) = punct_start {
-                let mut end = ps;
-                while end < rest.len() {
-                    let cn = rest[end..].chars().next().unwrap();
-                    if !is_unicode_punct_or_sym(cn) { break; }
-                    end += cn.len_utf8();
-                }
-                while end < rest.len() {
-                    let cn = rest[end..].chars().next().unwrap();
-                    if cn != '\r' && cn != '\n' { break; }
-                    end += cn.len_utf8();
-                }
-                out.push(&rest[..end]);
-                i += end;
-                continue;
-            }
-
-            // Alt 4/5/6: \s*[\r\n]+ | \s+(?!\S) | \s+
-            if c0.is_whitespace() {
-                let mut ws_end = c0_end;
-                let mut last_nl_end = if c0 == '\r' || c0 == '\n' { Some(c0_end) } else { None };
-                let mut prev_ws_end = 0usize;
-                while ws_end < rest.len() {
-                    let cn = rest[ws_end..].chars().next().unwrap();
-                    if !cn.is_whitespace() { break; }
-                    prev_ws_end = ws_end;
-                    ws_end += cn.len_utf8();
-                    if cn == '\r' || cn == '\n' {
-                        last_nl_end = Some(ws_end);
-                    }
-                }
-                let end = if let Some(nle) = last_nl_end {
-                    nle
-                } else if ws_end < rest.len() && prev_ws_end > 0 {
-                    // \s+(?!\S): leave the final whitespace char attached to the following word
-                    prev_ws_end
-                } else {
-                    ws_end
-                };
-                out.push(&rest[..end]);
-                i += end;
-                continue;
-            }
-
-            // Fallback: single char (cannot stall)
-            out.push(&rest[..c0_end]);
-            i += c0_end;
-        }
+    if non_num_start < n {
+        pretokenize_stage2(&text[non_num_start..], non_num_non_ascii, out);
     }
 }
 
@@ -508,7 +815,11 @@ impl BpeTokenizer1214 {
             intern(k.clone(), Some(v));
         }
 
-        let mut merges_sym = HashMap::with_capacity(merge_pairs.len());
+        assert!(
+            merge_pairs.len() < u32::MAX as usize,
+            "merge table exceeds u32 rank capacity"
+        );
+        let mut merges_sym = FlatMergeMap::with_capacity(merge_pairs.len());
         for (rank, (a, b)) in merge_pairs.into_iter().enumerate() {
             let va = vocab.get(&a).copied();
             let vb = vocab.get(&b).copied();
@@ -517,7 +828,7 @@ impl BpeTokenizer1214 {
             let sa = intern(a, va);
             let sb = intern(b, vb);
             let sm = intern(merged_str, vm);
-            merges_sym.entry((sa, sb)).or_insert((rank, sm));
+            merges_sym.insert_if_absent(sa, sb, rank as u32, sm);
         }
 
         Self {
@@ -683,11 +994,11 @@ impl BpeTokenizer1214 {
             }
             let mut len = n;
             while len >= 2 {
-                let mut best_rank = usize::MAX;
+                let mut best_rank = u32::MAX;
                 let mut best_idx = 0usize;
                 let mut best_merged = 0u32;
                 for i in 0..(len - 1) {
-                    if let Some(&(r, m)) = self.merges_sym.get(&(syms[i], syms[i + 1])) {
+                    if let Some((r, m)) = self.merges_sym.get(syms[i], syms[i + 1]) {
                         if r < best_rank {
                             best_rank = r;
                             best_idx = i;
@@ -695,7 +1006,7 @@ impl BpeTokenizer1214 {
                         }
                     }
                 }
-                if best_rank == usize::MAX {
+                if best_rank == u32::MAX {
                     break;
                 }
                 syms[best_idx] = best_merged;
@@ -725,9 +1036,9 @@ impl BpeTokenizer1214 {
             next.push(if i + 1 == n { NONE } else { i + 1 });
         }
 
-        let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(n);
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
         for i in 0..(n - 1) {
-            if let Some(&(r, _)) = self.merges_sym.get(&(sym[i], sym[i + 1])) {
+            if let Some((r, _)) = self.merges_sym.get(sym[i], sym[i + 1]) {
                 heap.push(Reverse((r, i)));
             }
         }
@@ -740,7 +1051,7 @@ impl BpeTokenizer1214 {
             if j == NONE || !alive[j] {
                 continue;
             }
-            let Some(&(cur_rank, merged)) = self.merges_sym.get(&(sym[i], sym[j])) else {
+            let Some((cur_rank, merged)) = self.merges_sym.get(sym[i], sym[j]) else {
                 continue;
             };
             if cur_rank != rank {
@@ -755,12 +1066,12 @@ impl BpeTokenizer1214 {
             }
             let pi = prev[i];
             if pi != NONE {
-                if let Some(&(r, _)) = self.merges_sym.get(&(sym[pi], sym[i])) {
+                if let Some((r, _)) = self.merges_sym.get(sym[pi], sym[i]) {
                     heap.push(Reverse((r, pi)));
                 }
             }
             if nj != NONE {
-                if let Some(&(r, _)) = self.merges_sym.get(&(sym[i], sym[nj])) {
+                if let Some((r, _)) = self.merges_sym.get(sym[i], sym[nj]) {
                     heap.push(Reverse((r, i)));
                 }
             }
@@ -790,6 +1101,19 @@ impl BpeTokenizer1214 {
         }
     }
 
+    fn encode_chunks_slice<'a>(&self, chunks: &[&'a str], out: &mut Vec<i32>) {
+        if chunks.len() >= CHUNK_CACHE_MIN_CHUNKS && !self.merges_sym.is_empty() {
+            let mut cache = ChunkCache::new();
+            for &chunk in chunks {
+                cache.encode_cached(self, chunk, out);
+            }
+        } else {
+            for &chunk in chunks {
+                self.encode_chunk_bpe(chunk, out);
+            }
+        }
+    }
+
     /// Single-threaded reference BPE encoder for plain literal text (NEVER emits special tokens!).
     pub fn encode_literal_bpe_serial(&self, text: &str) -> Vec<i32> {
         if text.is_empty() {
@@ -798,9 +1122,7 @@ impl BpeTokenizer1214 {
         let mut chunks: Vec<&str> = Vec::with_capacity(text.len() / 4 + 8);
         pretokenize_1214(text, &mut chunks);
         let mut ids = Vec::with_capacity(chunks.len() * 2);
-        for chunk in chunks {
-            self.encode_chunk_bpe(chunk, &mut ids);
-        }
+        self.encode_chunks_slice(&chunks, &mut ids);
         ids
     }
 
@@ -846,9 +1168,7 @@ impl BpeTokenizer1214 {
         };
         let encode_group = |grp: &[&str]| -> Vec<i32> {
             let mut ids = Vec::with_capacity(grp.len() * 2);
-            for &ch in grp {
-                self.encode_chunk_bpe(ch, &mut ids);
-            }
+            self.encode_chunks_slice(grp, &mut ids);
             ids
         };
         if rest.is_empty() {
@@ -892,9 +1212,7 @@ impl BpeTokenizer1214 {
         pretokenize_1214(text, &mut chunks);
         if chunks.len() < 512 || workers <= 1 {
             let mut ids = Vec::with_capacity(chunks.len() * 2);
-            for chunk in chunks {
-                self.encode_chunk_bpe(chunk, &mut ids);
-            }
+            self.encode_chunks_slice(&chunks, &mut ids);
             return ids;
         }
         let stride = (chunks.len() + workers - 1) / workers;
@@ -926,6 +1244,11 @@ impl BpeTokenizer1214 {
     pub fn encode_prompt_serial(&self, prompt: &EncodedPrompt) -> Vec<i32> {
         let mut out = Vec::with_capacity(prompt.text.len() / 3 + 16);
         let mut chunks = Vec::new();
+        let mut cache = if prompt.text.len() >= 512 && !self.merges_sym.is_empty() {
+            Some(ChunkCache::new())
+        } else {
+            None
+        };
         for (is_special, seg) in prompt.segments() {
             if is_special {
                 if let Some(&id) = self.special_vocab.get(seg) {
@@ -936,8 +1259,14 @@ impl BpeTokenizer1214 {
             // Reuse storage, but never merge across a special span.
             chunks.clear();
             pretokenize_1214(seg, &mut chunks);
-            for &chunk in &chunks {
-                self.encode_chunk_bpe(chunk, &mut out);
+            if let Some(ref mut c) = cache {
+                for &chunk in &chunks {
+                    c.encode_cached(self, chunk, &mut out);
+                }
+            } else {
+                for &chunk in &chunks {
+                    self.encode_chunk_bpe(chunk, &mut out);
+                }
             }
         }
         out
@@ -1954,5 +2283,241 @@ mod tests {
         let valid = r#""\ud83d\ude00日\u672c\/""#;
         let mut cur = 0;
         assert_eq!(read_quoted_str(valid, &mut cur).as_deref(), Some("😀日本/"));
+    }
+
+    fn pretokenize_1214_reference<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+        let mut s1: Vec<(&'a str, bool)> = Vec::new();
+        let mut cur = 0usize;
+        let mut non_num_start = 0usize;
+        while cur < text.len() {
+            let ch = text[cur..].chars().next().unwrap();
+            if ch.is_numeric() {
+                if cur > non_num_start {
+                    s1.push((&text[non_num_start..cur], false));
+                }
+                let num_start = cur;
+                let mut cnt = 0usize;
+                while cur < text.len() && cnt < 3 {
+                    let c2 = text[cur..].chars().next().unwrap();
+                    if !c2.is_numeric() { break; }
+                    cur += c2.len_utf8();
+                    cnt += 1;
+                }
+                s1.push((&text[num_start..cur], true));
+                non_num_start = cur;
+            } else {
+                cur += ch.len_utf8();
+            }
+        }
+        if non_num_start < text.len() {
+            s1.push((&text[non_num_start..], false));
+        }
+
+        let mut s2: Vec<(&'a str, bool)> = Vec::with_capacity(s1.len());
+        for (seg, isolated) in s1 {
+            if isolated {
+                s2.push((seg, true));
+                continue;
+            }
+            let mut i = 0usize;
+            let mut plain_start = 0usize;
+            while i < seg.len() {
+                let ch = seg[i..].chars().next().unwrap();
+                if is_cjk_or_kana(ch) {
+                    if i > plain_start {
+                        s2.push((&seg[plain_start..i], false));
+                    }
+                    let cjk_start = i;
+                    while i < seg.len() {
+                        let c2 = seg[i..].chars().next().unwrap();
+                        if !is_cjk_or_kana(c2) { break; }
+                        i += c2.len_utf8();
+                    }
+                    s2.push((&seg[cjk_start..i], true));
+                    plain_start = i;
+                } else {
+                    i += ch.len_utf8();
+                }
+            }
+            if plain_start < seg.len() {
+                s2.push((&seg[plain_start..], false));
+            }
+        }
+
+        for (seg, isolated) in s2 {
+            if isolated {
+                if !seg.is_empty() { out.push(seg); }
+                continue;
+            }
+            let mut i = 0usize;
+            while i < seg.len() {
+                let rest = &seg[i..];
+                let mut it = rest.char_indices();
+                let (_, c0) = it.next().unwrap();
+                let c0_end = c0.len_utf8();
+
+                if is_ascii_punct(c0) {
+                    if let Some((_, c1)) = rest[c0_end..].char_indices().next() {
+                        if c1.is_ascii_alphabetic() {
+                            let mut end = c0_end + c1.len_utf8();
+                            while end < rest.len() {
+                                let cn = rest[end..].chars().next().unwrap();
+                                if !cn.is_ascii_alphabetic() { break; }
+                                end += cn.len_utf8();
+                            }
+                            out.push(&rest[..end]);
+                            i += end;
+                            continue;
+                        }
+                    }
+                }
+                if is_letter_or_mark(c0) {
+                    let mut end = c0_end;
+                    while end < rest.len() {
+                        let cn = rest[end..].chars().next().unwrap();
+                        if !is_letter_or_mark(cn) { break; }
+                        end += cn.len_utf8();
+                    }
+                    out.push(&rest[..end]);
+                    i += end;
+                    continue;
+                }
+                if c0 != '\r' && c0 != '\n' && !is_unicode_punct_or_sym(c0) {
+                    if let Some((_, c1)) = rest[c0_end..].char_indices().next() {
+                        if is_letter_or_mark(c1) {
+                            let mut end = c0_end + c1.len_utf8();
+                            while end < rest.len() {
+                                let cn = rest[end..].chars().next().unwrap();
+                                if !is_letter_or_mark(cn) { break; }
+                                end += cn.len_utf8();
+                            }
+                            out.push(&rest[..end]);
+                            i += end;
+                            continue;
+                        }
+                    }
+                }
+                let punct_start = if c0 == ' ' {
+                    if let Some((_, c1)) = rest[c0_end..].char_indices().next() {
+                        if is_unicode_punct_or_sym(c1) { Some(c0_end) } else { None }
+                    } else {
+                        None
+                    }
+                } else if is_unicode_punct_or_sym(c0) {
+                    Some(0)
+                } else {
+                    None
+                };
+                if let Some(ps) = punct_start {
+                    let mut end = ps;
+                    while end < rest.len() {
+                        let cn = rest[end..].chars().next().unwrap();
+                        if !is_unicode_punct_or_sym(cn) { break; }
+                        end += cn.len_utf8();
+                    }
+                    while end < rest.len() {
+                        let cn = rest[end..].chars().next().unwrap();
+                        if cn != '\r' && cn != '\n' { break; }
+                        end += cn.len_utf8();
+                    }
+                    out.push(&rest[..end]);
+                    i += end;
+                    continue;
+                }
+                if c0.is_whitespace() {
+                    let mut ws_end = c0_end;
+                    let mut last_nl_end = if c0 == '\r' || c0 == '\n' { Some(c0_end) } else { None };
+                    let mut prev_ws_end = 0usize;
+                    while ws_end < rest.len() {
+                        let cn = rest[ws_end..].chars().next().unwrap();
+                        if !cn.is_whitespace() { break; }
+                        prev_ws_end = ws_end;
+                        ws_end += cn.len_utf8();
+                        if cn == '\r' || cn == '\n' {
+                            last_nl_end = Some(ws_end);
+                        }
+                    }
+                    let end = if let Some(nle) = last_nl_end {
+                        nle
+                    } else if ws_end < rest.len() && prev_ws_end > 0 {
+                        prev_ws_end
+                    } else {
+                        ws_end
+                    };
+                    out.push(&rest[..end]);
+                    i += end;
+                    continue;
+                }
+                out.push(&rest[..c0_end]);
+                i += c0_end;
+            }
+        }
+    }
+
+    #[test]
+    fn test_pretokenize_streaming_exact_parity_with_reference() {
+        for b in 0u8..=127u8 {
+            let ch = b as char;
+            assert_eq!(is_ascii_ws(b), ch.is_whitespace(), "ws mismatch for byte 0x{b:02X}");
+            assert_eq!(b.is_ascii_digit(), ch.is_numeric(), "num mismatch for byte 0x{b:02X}");
+            assert_eq!(b.is_ascii_alphabetic(), is_letter_or_mark(ch), "alpha mismatch for byte 0x{b:02X}");
+            assert_eq!(b.is_ascii_punctuation(), is_unicode_punct_or_sym(ch), "punct mismatch for byte 0x{b:02X}");
+            assert!(!is_cjk_or_kana(ch));
+        }
+
+        let all_ascii: String = (0u8..=127u8).map(|b| b as char).collect();
+        let samples = [
+            "",
+            " ",
+            "   \t\x0b\x0c  foo  \r\n  bar   ",
+            "   \u{00A0}  hello\u{2003}world",
+            &all_ascii,
+            "fn main() { let x = 1234567890 + 42; println!(\"hello, world!\"); }\r\n",
+            "123١٢٣²³456789漢字カタカナひらがな123",
+            "cafe\u{0301} naive\u{0308} Zażółć gęślą jaźń — 🚀✨ !!!\r\n\n  .foo _bar 'tis",
+            "\"key\": [1, 2, 3000, \"漢字\\n\\t\" ],\r\n   \t  \"next\": true",
+        ];
+        for sample in samples {
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            pretokenize_1214(sample, &mut got);
+            pretokenize_1214_reference(sample, &mut want);
+            assert_eq!(got, want, "pretokenize_1214 diverged on {sample:?}");
+        }
+    }
+
+    #[test]
+    fn test_flat_merge_map_and_chunk_cache_exact_parity() {
+        // Verify FlatMergeMap against HashMap including duplicate keys (first-rank-wins) and growth.
+        let mut flat = FlatMergeMap::with_capacity(4);
+        let mut ref_map: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        for i in 0u32..2500u32 {
+            let a = (i * 37) % 199;
+            let b = (i * 53 + 7) % 199;
+            let merged = 1000 + i;
+            flat.insert_if_absent(a, b, i, merged);
+            ref_map.entry((a, b)).or_insert((i, merged));
+        }
+        for a in 0u32..205u32 {
+            for b in 0u32..205u32 {
+                assert_eq!(flat.get(a, b), ref_map.get(&(a, b)).copied(), "pair=({a},{b})");
+            }
+        }
+
+        // Verify ChunkCache hits match uncached encode_chunk_bpe across repeated, 1-byte, and >32-byte chunks.
+        let tok = rich_test_tokenizer();
+        let long_word = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let corpus = format!(
+            "The quick brown fox jumps over the lazy dog 123456 {long_word} 漢字 Zażółć!\n"
+        ).repeat(200);
+        let mut chunks = Vec::new();
+        pretokenize_1214(&corpus, &mut chunks);
+        assert!(chunks.len() > CHUNK_CACHE_MIN_CHUNKS);
+        let mut uncached = Vec::new();
+        for &c in &chunks {
+            tok.encode_chunk_bpe(c, &mut uncached);
+        }
+        let cached = tok.encode_literal_bpe_serial(&corpus);
+        assert_eq!(cached, uncached, "ChunkCache output diverged from uncached BPE");
     }
 }

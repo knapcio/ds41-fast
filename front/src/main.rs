@@ -558,12 +558,34 @@ impl<'a> JsonParser<'a> {
         self.pos += 1;
         let mut out = String::new();
         while self.pos < self.b.len() {
-            let ch = self.s[self.pos..].chars().next().ok_or_else(|| "unterminated string".to_string())?;
-            self.pos += ch.len_utf8();
-            if ch == '"' {
+            // Fast-scan contiguous runs of valid unescaped bytes (`>= 0x20`, not `"` or `\`).
+            // UTF-8 multibyte bytes are all `>= 0x80`, so stopping bytes are always ASCII boundaries.
+            let run_start = self.pos;
+            while self.pos < self.b.len() {
+                let byte = self.b[self.pos];
+                if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos >= self.b.len() {
+                break;
+            }
+            let byte = self.b[self.pos];
+            if byte == b'"' {
+                let run = &self.s[run_start..self.pos];
+                self.pos += 1;
+                if out.is_empty() {
+                    return Ok(run.to_string());
+                }
+                out.push_str(run);
                 return Ok(out);
             }
-            if ch == '\\' {
+            if self.pos > run_start {
+                out.push_str(&self.s[run_start..self.pos]);
+            }
+            self.pos += 1;
+            if byte == b'\\' {
                 let esc = self.s[self.pos..].chars().next().ok_or_else(|| "unterminated escape".to_string())?;
                 self.pos += esc.len_utf8();
                 match esc {
@@ -594,10 +616,8 @@ impl<'a> JsonParser<'a> {
                     }
                     other => return Err(format!("invalid JSON escape '\\{other}'")),
                 }
-            } else if (ch as u32) < 0x20 {
-                return Err(format!("unescaped control character U+{:04X} in JSON string", ch as u32));
             } else {
-                out.push(ch);
+                return Err(format!("unescaped control character U+{:04X} in JSON string", byte as u32));
             }
         }
         Err("unterminated JSON string".to_string())
@@ -15349,5 +15369,42 @@ sys.stdout.buffer.write(out.tobytes())
         assert_eq!(snap.completed_cancelled, 1, "snap={snap:?}");
         assert_eq!(snap.completed_error, 1, "snap={snap:?}");
         assert_eq!(snap.duration.count, 3, "snap={snap:?}");
+    }
+
+    #[test]
+    fn test_parse_str_bulk_scan_exact_edge_cases() {
+        assert_eq!(parse_json(r#""""#).unwrap().as_str(), Some(""));
+        assert_eq!(
+            parse_json(r#""plain ascii + 漢字😀Zażółć""#).unwrap().as_str(),
+            Some("plain ascii + 漢字😀Zażółć")
+        );
+        assert_eq!(
+            parse_json(r#""a\"b\\c\/d\be\ff\ng\rh\ti\u0041\uD83D\uDE00z""#)
+                .unwrap()
+                .as_str(),
+            Some("a\"b\\c/d\u{0008}e\u{000C}f\ng\rh\tiA😀z")
+        );
+        // Large 140 KB prompt with interspersed escapes & multibyte UTF-8.
+        let chunk = "fn step(x: usize) -> usize { x + 1 } /* 漢字 Zażółć */\\n\\t\\\"ok\\\"";
+        let big = format!("\"{}\"", chunk.repeat(2200));
+        let parsed = parse_json(&big).unwrap();
+        let s = parsed.as_str().unwrap();
+        let expected_chunk = "fn step(x: usize) -> usize { x + 1 } /* 漢字 Zażółć */\n\t\"ok\"";
+        assert_eq!(s.len(), expected_chunk.len() * 2200);
+        assert!(s.starts_with(expected_chunk) && s.ends_with(expected_chunk));
+
+        // Reject all unescaped control characters U+0000..=U+001F.
+        for ctrl in 0u8..0x20u8 {
+            let bad = format!("\"abc{}def\"", ctrl as char);
+            let err = parse_json(&bad).unwrap_err();
+            assert!(
+                err.contains("unescaped control character"),
+                "ctrl 0x{ctrl:02X}: {err}"
+            );
+        }
+        assert!(parse_json(r#""unterminated"#).is_err());
+        assert!(parse_json(r#""bad\xescape""#).is_err());
+        assert!(parse_json(r#""\uD83D""#).is_err());
+        assert!(parse_json(r#""\uD83D\u0041""#).is_err());
     }
 }

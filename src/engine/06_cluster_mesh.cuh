@@ -382,10 +382,12 @@ public:
             pcfg.ring4_ag_wave_bytes = ring4_ag_.wave_bytes;
             const ds41::ring4_opt::Options& r4opt = ring4_options();
             pcfg.ring4_bf16_ag_min_bytes = r4opt.bf16_ag_min_bytes;
+            pcfg.ring4_decode_ar_min_bytes = r4opt.decode_ar_min_bytes;
             if (r4opt.any()) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%d ring4 options: DS41_RING4_BF16_AG_MIN_BYTES=%zu DS41_RING4_SPARSE_SWA=%d\n",
-                    rank_, r4opt.bf16_ag_min_bytes, r4opt.sparse_swa ? 1 : 0);
+                    "[ds41_engine] rank=%d ring4 options: DS41_RING4_BF16_AG_MIN_BYTES=%zu "
+                    "DS41_RING4_SPARSE_SWA=%d DS41_RING4_DECODE_AR_MIN_BYTES=%zu\n",
+                    rank_, r4opt.bf16_ag_min_bytes, r4opt.sparse_swa ? 1 : 0, r4opt.decode_ar_min_bytes);
             }
             pcfg.idle_spin_ns = ds41::comm::kGpuDirectRingEngineIdleSpinNs;
             if (const char* eis = std::getenv("DS41_RING_IDLE_SPIN_MS"); eis && eis[0] != '\0') {
