@@ -2192,9 +2192,8 @@ impl EngineDriver {
             self.inbox.pending.store(true, Ordering::Release);
             self.inbox.wake.notify_one();
         }
-        let finish = |r: Result<vision_cache::FeatureBuf, i32>| r.map_err(Engine);
         let Some((deadline, disconnected)) = wait_opt else {
-            return done.recv().map_or(Err(Engine(ffi::DS41_ERR_INTERNAL)), finish);
+            return done.recv().unwrap_or(Err(Engine(ffi::DS41_ERR_INTERNAL)));
         };
         let mut wait = GenerationWait::with_deadline(deadline, disconnected);
         loop {
@@ -2203,7 +2202,12 @@ impl EngineDriver {
                 if matches!(e, GenerationError::TimedOut) { TimedOut } else { Disconnected }
             })?;
             match done.recv_timeout(slice) {
-                Ok(r) => return finish(r),
+                Ok(r) => {
+                    if matches!(r, Err(Engine(ffi::DS41_ERR_CANCELLED))) && disconnected() {
+                        return Err(Disconnected);
+                    }
+                    return r;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Engine(ffi::DS41_ERR_INTERNAL)),
             }

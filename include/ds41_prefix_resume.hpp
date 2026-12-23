@@ -519,6 +519,11 @@ inline bool micro_cont_requested_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && *e && std::strcmp(e, "0") != 0;
 }
+// Strict opt-in ("1") used for three-rank continuation so malformed values like "false" never activate it.
+inline bool micro_cont_strict_opt_in_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && std::strcmp(e, "1") == 0;
+}
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
 // chunk size (BINV exact math, CED with the exact trim).
 //

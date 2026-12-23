@@ -194,7 +194,9 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.ced_cyclic4_sp            = ced_cyclic4_on();
     caps.ced_c4_fused_idx_ag       = ds41::cyclic4_ced::env_ced_c4_fused_idx_ag();
     caps.ced_c4_cont_min_m         = ds41::cyclic4_ced::env_ced_c4_cont_min_m();
-    caps.ced_c4_exit_layer         = ds41::cyclic4_ced::ced_c4_exit_layer(sp_ranks());
+    caps.ced_c4_exit_layer         = caps.ced_cyclic4_sp
+        ? ds41::cyclic4_ced::ced_c4_exit_layer(sp_ranks())
+        : ds41::cyclic4_ced::env_ced_c4_exit_layer();
     caps.raw_sp_min_m              = env_sp_min_m();
     caps.ced_w2_stream_p18b        = ds41::ced_w2_p18b::env_ced_w2_stream_p18b();
     caps.ced_w2_stream_min_m       = ds41::ced_w2_p18b::env_ced_w2_stream_min_m();

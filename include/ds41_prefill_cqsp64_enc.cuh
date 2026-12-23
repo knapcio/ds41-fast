@@ -3241,7 +3241,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     }
     const int fast_start = fast_start_override >= 0 ? fast_start_override : env_prefill_fa_fast_start();
     const bool csa = qt_plan == Cqsp64QtiledPlan::HalfRegQQ4Csa2;
-    if (qt_plan != Cqsp64QtiledPlan::Baseline && prefill_fa_fast_start_applies(fast_start, csa)) {
+    if (layer_id < kEncCqsp64MaxLayer && qt_plan != Cqsp64QtiledPlan::Baseline && prefill_fa_fast_start_applies(fast_start, csa)) {
         const Cqsp64HalfRegQArgs a{
             Q_sp, kv_win_mxfp8, win_ring, csa ? comp_kv_fp4_pool : nullptr, csa ? comp_topk_phys_sp : nullptr,
             comp_topk_n_sp, slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope, O_sp, O_fp8_out, O_sc_out,

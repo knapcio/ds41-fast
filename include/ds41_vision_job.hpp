@@ -509,6 +509,12 @@ Outcome run_quantum(JobTable& table, CostModel& cost, const MemoryView& mem, int
         return Outcome::Lost;
     };
     if (!gpu.join()) return lost();
+    const auto expire_job = [&] {
+        gpu.close();
+        JobTable::fail(*job, DS41_ERR_ADMISSION);
+        return Outcome::Ran;
+    };
+    if (gpu.now() >= job->deadline) return expire_job();
     const auto fail_job = [&] {
         if (!gpu.sync()) return lost();
         job->gpu_busy = false;
@@ -523,6 +529,7 @@ Outcome run_quantum(JobTable& table, CostModel& cost, const MemoryView& mem, int
     ++job->quanta;
     Quantum quantum(quantum_ms);
     while (job->next_unit < job->plan.count()) {
+        if (gpu.now() >= job->deadline) return expire_job();
         const Unit unit = job->plan.at(job->next_unit);
         if (!quantum.fits(cost.predict_ms(job->plan, unit))) return Outcome::Ran;
         const auto t0 = gpu.now();
@@ -533,10 +540,12 @@ Outcome run_quantum(JobTable& table, CostModel& cost, const MemoryView& mem, int
         if (!gpu.sync()) return lost();
         job->gpu_busy = false;
         ++job->next_unit;
-        const double ms = std::chrono::duration<double, std::milli>(gpu.now() - t0).count();
+        const auto t1 = gpu.now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         cost.note(job->plan, unit, ms);
         quantum.note(ms);
         job->gpu_ms += ms;
+        if (t1 >= job->deadline) return expire_job();
     }
     gpu.close();
     if (!JobTable::finish(*job)) JobTable::fail(*job, DS41_ERR_INTERNAL);

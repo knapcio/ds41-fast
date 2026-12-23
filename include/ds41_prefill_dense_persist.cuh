@@ -249,6 +249,14 @@ __device__ __forceinline__ void emit_rows(const float (&x)[MS][NS], const float 
     }
 }
 
+// CTA-scope release-acquire atomicAdd on shared memory for producer-warp handoff of sm.e / sm.iks / sm.q.
+__device__ __forceinline__ int atomic_add_shared_acq_rel_cta(int* smem_ptr, int val) {
+    int old = 0;
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("atom.acq_rel.cta.shared::cta.add.s32 %0, [%1], %2;" : "=r"(old) : "r"(addr), "r"(val) : "memory");
+    return old;
+}
+
 // C4: how K is summed (Sum), partials in registers. TS: rows past M skip their MMAs.
 // No CTA-wide barriers (one drains the MMA pipe: 5 % at K128 steps of 64x64 per
 // warp, 12 % at 64x32). A warp waits only for the stage it reads; the last
@@ -356,8 +364,14 @@ __global__ __launch_bounds__(W * 32, 1) void persist_kernel(const __grid_constan
                 } else if (rows > 0) mma_kb<MS, NS, KS, B, true>(sm.a[cur], sm.b[cur], wm, wn, lane, rows, sf, s0, s1, x0, x1, x2, x3);
             };
             int n = 0;
-            auto loaded = [&](uint32_t x) { if (lane == 0) n = atomicAdd(&sm.done[cur], 1 + static_cast<int>(x & static_cast<uint32_t>(p.zero))); };
-            auto later = [&] { if (__shfl_sync(0xFFFFFFFFu, n, 0) == W - 1) { if (lane == 0) sm.done[cur] = 0; issue(cur); } };
+            auto loaded = [&](uint32_t x) { if (lane == 0) n = atomic_add_shared_acq_rel_cta(&sm.done[cur], 1 + static_cast<int>(x & static_cast<uint32_t>(p.zero))); };
+            auto later = [&] {
+                if (__shfl_sync(0xFFFFFFFFu, n, 0) == W - 1) {
+                    asm volatile("fence.acq_rel.cta;" ::: "memory");
+                    if (lane == 0) sm.done[cur] = 0;
+                    issue(cur);
+                }
+            };
             constexpr int LK = KS / 32 - 1;
             half(std::integral_constant<int, 0>{});
             if constexpr (KS == 128) { half(std::integral_constant<int, 1>{}); half(std::integral_constant<int, 2>{}); }

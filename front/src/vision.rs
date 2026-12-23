@@ -435,7 +435,7 @@ pub struct EncodeRequest {
     pub deadline: Option<std::time::Instant>,
     /// Set by the waiting thread when it gives up.
     pub cancelled: Arc<AtomicBool>,
-    pub reply: SyncSender<Result<FeatureBuf, i32>>,
+    pub reply: SyncSender<Result<FeatureBuf, SubmitResolveError>>,
 }
 
 /// Encoder jobs of the engine driver thread, the only caller of the engine. While it is not empty the
@@ -457,20 +457,28 @@ impl EncodeQueue {
 
     /// Give up cancelled jobs, answer finished ones and start waiting ones. Call it before every step.
     pub fn service(&mut self, engine: &ffi::LoadedEngine) {
+        let now = std::time::Instant::now();
         for (job, mut req) in std::mem::take(&mut self.running) {
             let done = if req.cancelled.load(Ordering::Acquire) {
-                Err(ffi::DS41_ERR_CANCELLED)
+                Err(SubmitResolveError::Engine(ffi::DS41_ERR_CANCELLED))
+            } else if req.deadline.is_some_and(|d| now >= d) {
+                Err(SubmitResolveError::TimedOut)
             } else {
                 match engine.vision_poll(job, req.input.rows.as_mut_slice()) {
                     Ok(st) if st.state == ffi::DS41_VISION_JOB_DONE => Ok(()),
                     Ok(st) if st.state == ffi::DS41_VISION_JOB_FAILED => {
-                        Err(if st.error == ffi::DS41_OK { ffi::DS41_ERR_INTERNAL } else { st.error })
+                        if st.error == ffi::DS41_ERR_ADMISSION {
+                            Err(SubmitResolveError::TimedOut)
+                        } else {
+                            let rc = if st.error == ffi::DS41_OK { ffi::DS41_ERR_INTERNAL } else { st.error };
+                            Err(SubmitResolveError::Engine(rc))
+                        }
                     }
                     Ok(_) => {
                         self.running.push((job, req));
                         continue;
                     }
-                    Err(rc) => Err(rc),
+                    Err(rc) => Err(SubmitResolveError::Engine(rc)),
                 }
             };
             let _ = engine.vision_cancel(job); // the engine frees a job only when its owner lets go
@@ -480,19 +488,24 @@ impl EncodeQueue {
             if req.cancelled.load(Ordering::Acquire) {
                 continue;
             }
+            let now = std::time::Instant::now();
+            if req.deadline.is_some_and(|d| now >= d) {
+                let _ = req.reply.send(Err(SubmitResolveError::TimedOut));
+                continue;
+            }
             let input = &req.input;
             // The waiting thread gives up at the same deadline; this one also stops a job nobody waits for.
             let deadline_ms = req.deadline.map_or(0, |d| {
-                d.saturating_duration_since(std::time::Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32
+                let rem = d.saturating_duration_since(now);
+                (rem.as_nanos().saturating_add(999_999) / 1_000_000).clamp(1, u32::MAX as u128) as u32
             });
-            let started = engine.vision_begin(&ffi::Ds41VisionJobReq {
-                patches_f32: input.patches_f32.as_ptr(),
-                source_id: input.source_id,
-                n_vit_h: input.n_vit_h,
-                n_vit_w: input.n_vit_w,
+            let started = engine.vision_begin(
+                &input.patches_f32,
+                input.source_id,
+                input.n_vit_h,
+                input.n_vit_w,
                 deadline_ms,
-                reserved: 0,
-            });
+            );
             match started {
                 Ok(job) => {
                     let mut req = req;
@@ -505,7 +518,7 @@ impl EncodeQueue {
                     break;
                 }
                 Err(rc) => {
-                    let _ = req.reply.send(Err(rc));
+                    let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
                 }
             }
         }
@@ -514,7 +527,7 @@ impl EncodeQueue {
     /// Answer everyone with `rc` without calling the engine (it has failed, or abort_all follows).
     pub fn fail_all(&mut self, rc: i32) {
         for req in self.waiting.drain(..).chain(self.running.drain(..).map(|(_, r)| r)) {
-            let _ = req.reply.send(Err(rc));
+            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
         }
     }
 

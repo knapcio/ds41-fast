@@ -918,20 +918,42 @@ impl LoadedEngine {
             && (self.info().capabilities & DS41_CAP_VISION_ASYNC) != 0
     }
 
-    /// Starts an encoder job; `req.patches_f32` must hold the patches of the grid. Every job needs one
-    /// `vision_cancel`, also after it is done.
-    pub fn vision_begin(&self, req: &Ds41VisionJobReq) -> Result<u64, i32> {
+    /// Starts an encoder job after checking `patches` matches the grid (`n_vit_h * n_vit_w * 588`).
+    /// Every job needs one `vision_cancel`, also after it is done.
+    pub fn vision_begin(
+        &self,
+        patches: &[f32],
+        source_id: [u8; 32],
+        n_vit_h: u32,
+        n_vit_w: u32,
+        deadline_ms: u32,
+    ) -> Result<u64, i32> {
         let Some(f) = self.fn_vision_begin else { return Err(DS41_ERR_INVALID_ARG) };
+        let expected = (n_vit_h as usize)
+            .checked_mul(n_vit_w as usize)
+            .and_then(|n| n.checked_mul(588));
+        if expected != Some(patches.len()) || patches.is_empty() {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
+        let req = Ds41VisionJobReq {
+            patches_f32: patches.as_ptr(),
+            source_id,
+            n_vit_h,
+            n_vit_w,
+            deadline_ms,
+            reserved: 0,
+        };
         let mut job = 0u64;
-        let rc = unsafe { f(self.eng, req, &mut job) };
+        let rc = unsafe { f(self.eng, &req, &mut job) };
         if rc == DS41_OK { Ok(job) } else { Err(rc) }
     }
 
-    /// State of a job; fills `rows` only if it is DS41_VISION_JOB_DONE.
+    /// State of a job; fills `rows` only if it is DS41_VISION_JOB_DONE. An empty slice polls status only.
     pub fn vision_poll(&self, job: u64, rows: &mut [u16]) -> Result<Ds41VisionJobStatus, i32> {
         let Some(f) = self.fn_vision_poll else { return Err(DS41_ERR_INVALID_ARG) };
         let mut st = Ds41VisionJobStatus::default();
-        let rc = unsafe { f(self.eng, job, rows.as_mut_ptr(), rows.len(), &mut st) };
+        let ptr = if rows.is_empty() { std::ptr::null_mut() } else { rows.as_mut_ptr() };
+        let rc = unsafe { f(self.eng, job, ptr, rows.len(), &mut st) };
         if rc == DS41_OK { Ok(st) } else { Err(rc) }
     }
 
