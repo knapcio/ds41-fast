@@ -11,8 +11,8 @@
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --max-slots N         Maximum concurrent request slots 1..64 (default: 64).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
-#   --vision              Enable native 1214 Vision across all 4 ranks (zero-copy from rank0.ds41; default ON).
-#   --no-vision           Disable native 1214 Vision across all 4 ranks (text-only; saves 211.3 MiB workspace).
+#   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
+#   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB workspace).
 #   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (requires vision enabled).
 #   --world-size N        4 (default), or 3 for the EXPERIMENTAL switchless 3-node ring (scripts/cluster_3x_start.sh).
 #                         With 3: three DS41_HOSTS and DS41_PEERS, four DS41_VERBS devices, and the defaults
@@ -46,7 +46,7 @@
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     Preflight MemAvailable floor in MiB (>= 3072, default 3072)
 #   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096)
-#   DS41_VISION           Enable native 1214 Vision across all 4 ranks (0|1; default: 1)
+#   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
 #   DS41_PREBOOT_COMPACT  Pre-boot `sync`, drop caches, and `compact_memory` (0|1; default: 1, non-fatal, skips if no passwordless sudo)

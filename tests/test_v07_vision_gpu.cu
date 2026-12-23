@@ -428,6 +428,7 @@ static void test_full_encoder_with_pack(const char* pack_path) {
             assert(!enc_tp[1].encode_span_from_host_patches(patches.data(), grid, d_out, nullptr, VisionConfig1214{}, &err));
             assert(!enc_tp[1].encode_and_assemble_span(d_patches, grid, d_out, nullptr, VisionConfig1214{}, &err));
             assert(!enc_tp[1].encode_image(d_patches, grid, d_out, nullptr, VisionConfig1214{}, &err));
+            assert(!enc_tp[1].encode_and_assemble_span_bf16(d_out, grid, d_out, nullptr, VisionConfig1214{}, &err));
             cudaFree(d_patches);
             cudaFree(d_out);
             std::printf("[PASS] TP4-sliced weights rejected by the single-rank encoder\n");
@@ -454,6 +455,17 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 return out;
             };
             const auto f_tp1 = encode_tp1(h_patches_f32);
+            // DS41_VISION_DP worker: BF16 patches in, the same bytes out, and no growth of the reserved memory.
+            {
+                const size_t reserved = enc.reserved_workspace_bytes();
+                __nv_bfloat16 *d_patches = nullptr, *d_span = nullptr;
+                assert(enc.ensure_bf16_patch_and_span_stage(grid, d_patches, d_span, &err));
+                assert(cudaMemcpy(d_patches, h_patches_bf16.data(), patch_elems * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+                assert(enc.encode_and_assemble_span_bf16(d_patches, grid, d_span, nullptr, VisionConfig1214{}, &err));
+                assert(cudaDeviceSynchronize() == cudaSuccess);
+                assert(from_bf16_vec(download_bf16(d_span, span_elems)) == f_tp1);
+                assert(enc.reserved_workspace_bytes() == reserved);
+            }
             // Noise floor: what TP1 itself does when one input value per patch moves by one BF16 ULP. TP4 sums
             // in another order, so 32 BF16 layers amplify its rounding differences in the same way.
             auto h_patches_ulp = h_patches_f32;

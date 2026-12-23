@@ -171,6 +171,8 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3
 
 `DS41_PEERS` takes the RoCE addresses and `DS41_VERBS` the two devices of the connected port. Both links of a node share that port, so the all-gathers and AllReduces have half the bandwidth of the ring. Everything else, including the sums, is the same as on direct cables. All ranks must use the same value: ranks that differ refuse each other in the first handshake, before any RDMA setup. The default (unset or `0`) is the ring.
 
+**Vision.** Rank 0 encodes the images and sends the features to ranks 1 and 2 over the control connection. This needs no setting and no extra pack. With `DS41_VISION_DP=1` the three nodes share the images of a request ([vision.md](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1)). Neither has run on three nodes yet, so make the first start with `--no-vision` as shown below.
+
 **Pack.** A four-rank pack cannot be reused. The shards are uneven (24, 24 and 16 attention heads), and the engine checks them when it loads:
 
 ```bash

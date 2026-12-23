@@ -53,7 +53,7 @@ scripts/cluster_4x_start.sh --config cluster.conf --vision-pack ~/models/ds41-pa
 ```
 
 - `--vision-pack` requires Vision to be enabled and conflicts with `--no-vision` or `DS41_VISION=0`. Without it, the engine falls back to `<pack_dir>/vision_1214.ds41` when the main pack has no vision tensors.
-- The launcher passes `--vision-pack` to rank 0 only. With `DS41_VISION_TP=1` every rank needs the tensors, so for stripped packs copy the file to `<pack_dir>/vision_1214.ds41` on all four nodes instead. A rank that finds no vision tensors stops the launch.
+- The launcher passes `--vision-pack` to rank 0 only. With `DS41_VISION_TP=1` or `DS41_VISION_DP=1` every rank needs the tensors, so for stripped packs copy the file to `<pack_dir>/vision_1214.ds41` on all four nodes instead. A rank that finds no vision tensors stops the launch.
 - The file's `checkpoint_sha256` must match the loaded model pack.
 - Synthetic packs are rejected unless `DS41_ALLOW_SYNTHETIC_VISION_PACK=1` is set for unit tests.
 
@@ -73,6 +73,25 @@ Keep the entries that are already in the list. The launcher rejects `DS41_ENV+=(
 - **Not bit-identical to the rank-0 encoder:** TP4 adds the same terms in another order, so image features differ by BF16 rounding, about as much as moving one input value per patch by one BF16 ULP. Against an FP64 reference both encoders have the same error. Text-only requests do not change.
 - **Exact collectives:** Row-parallel projections (`wo`, `mlp.w2`, `aligner.w2`) reduce FP32 partials through `ClusterMesh::hypercube_allreduce_f32` in canonical `((r0 + r1) + (r2 + r3))` order over Direct-MR RoCE (switched or switchless `sparknet` ring4), followed by fused residual + RMSNorm epilogues. Startup agreement folds `(vision_tp_enabled, tp_size, pack_sharded)` so mixed ranks fail closed.
 - **Worker acknowledgment:** After each image every worker reports to rank 0 that its GPU stream and ring finished without a fault. Rank 0 uses the features only when all three reports match the image; otherwise the request fails and the cluster connection is closed.
+
+### Several images at once on three or four nodes (`DS41_VISION_DP=1`)
+
+Opt-in, default `0`. Each node encodes whole images with its own copy of the ViT, so a request with several images no longer waits for rank 0 to encode them one after the other:
+
+```bash
+DS41_ENV=(DS41_VISION_DP=1)
+```
+
+- **Which images:** a request with two or more images to encode. Image `i` goes to rank `i % world_size`, counting only images that are not cached and not inside a reused prefix. A single image stays on rank 0, as without the switch. Large and small images are not balanced against each other.
+- **Same features:** the nodes run the rank-0 encoder on the same weights and on the BF16 patches that it makes from its input as its first step. The GPU test compares the bytes (`make test-v07-vision-gpu`).
+- **Memory:** no extra weights, because every default `rank{r}.ds41` already holds all vision tensors. Ranks 1 and up reserve the encoder workspace that rank 0 has anyway (`211.30 MiB` each), and need up to about 55 MiB of host RAM while they encode.
+- **Transport:** patches (up to 10.3 MiB per image) and features (up to 10 MiB) use the control connection. On the three-node ring that is the management LAN, so the gain depends on it.
+- **Failures:** if a node fails or stays silent, the request fails and the cluster connection is closed, as with `DS41_VISION_TP`.
+- All ranks need the same value; ranks that differ do not start. It cannot be combined with `DS41_VISION_TP=1` or a `--shard-vision` pack, where each rank holds only a slice of the weights.
+
+Not measured on real nodes yet. The log line `data-parallel vision req=... images on ... ranks in ... ms` shows the time from sending the patches to having all features.
+
+**Three nodes:** Vision works without any switch: rank 0 encodes and sends the features to ranks 1 and 2 over TCP. `DS41_VISION_TP=1` is refused there, because the ViT does not split by three ([numbers](vision_1214_spec.md#three-ranks)).
 
 ## Send an Image
 

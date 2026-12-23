@@ -133,6 +133,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_W2_DECOUPLED_TX` | `2` | on | Decoupled stream-side W2 Direct-MR TX (`1` early RX fence, `2` late RX fence before signal; `0` disables) |
 | `DS41_VISION_ROCE_BCAST` | `0` | opt-in | Broadcasts Vision BF16 features over registered Direct-MR RoCE instead of TCP (and enables local async vision staging only when cluster capability is active) |
 | `DS41_VISION_TP` | `0` | opt-in | Tensor-parallel (TP4) Vision encoder across all four ranks (column-parallel QKV/MLP-W1/Aligner-W1, row-parallel Wo/MLP-W2/Aligner-W2); zero-copy on existing packs, auto-enabled on `--shard-vision` packs |
+| `DS41_VISION_DP` | `0` | opt-in | Data-parallel Vision on 2 to 4 ranks: a request with two or more images to encode sends image `i` to rank `i % world_size` ([vision.md](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1)). `211.3 MiB` workspace on every rank |
 | `DS41_SYNC_OVERLAP_AUTOSEED` | `0` | opt-in | Overlaps K=0 auto DSpark window seeding behind sample return with pinned metadata |
 | `DS41_SYNC_ASYNC_CKPT` | `0` | opt-in | Overlaps deferred prompt-end checkpoint D2H on a dedicated copy stream behind Step #1 draft |
 | `DS41_SYNC_BATCH_PREFIX_SAMPLE` | `0` | opt-in | Batches exact full-prompt prefix-cache hit sampling into one control command and sync |
