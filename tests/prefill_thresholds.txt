@@ -85,6 +85,7 @@
 3 26_moe.cuh: M > 128
 1 26_moe.cuh: M > 42
 1 26_moe.cuh: M > ds41::comm::kRingWormholeLowMMaxM
+1 26_moe.cuh: M > l2pf_windows::kAgWqbMaxM
 2 26_moe.cuh: M >= 1024
 3 26_moe.cuh: M >= 128
 4 26_moe.cuh: M >= 129
@@ -221,12 +222,14 @@
 1 ds41_engram_dedup.hpp: proj_m <= 16
 1 ds41_engram_dedup.hpp: proj_m > 1024
 1 ds41_engram_dedup.hpp: proj_m > kMaxEngramDedupChunk
-1 ds41_l2pf_windows.hpp: M <= kAgWqbMaxM
+2 ds41_l2pf_windows.hpp: M <= kAgWqbMaxM
 1 ds41_l2pf_windows.hpp: M <= kAttnArMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1PostMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1QkvMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1TailMaxM
+1 ds41_l2pf_windows.hpp: M <= kWqbFullMaxM
 1 ds41_l2pf_windows.hpp: M >= kW1PostMinM
+1 ds41_l2pf_windows.hpp: M >= kWqbFullMinM
 1 ds41_l2pf_windows.hpp: M >= min_m
 1 ds41_l2pf_windows.hpp: kAgWqbMaxM = 16
 1 ds41_l2pf_windows.hpp: kAttnArMaxM = 42
@@ -234,6 +237,8 @@
 1 ds41_l2pf_windows.hpp: kW1PostMinM = 17
 1 ds41_l2pf_windows.hpp: kW1QkvMaxM = 8
 1 ds41_l2pf_windows.hpp: kW1TailMinM = 4
+1 ds41_l2pf_windows.hpp: kWqbFullMaxM = 42
+1 ds41_l2pf_windows.hpp: kWqbFullMinM = 9
 1 ds41_lmhead_g16_rt.hpp: kMaxScanWarps = 24
 1 ds41_lmhead_g16_rt.hpp: kMaxWideRows = 64
 1 ds41_lmhead_g16_rt.hpp: rows <= c.int8_max_m

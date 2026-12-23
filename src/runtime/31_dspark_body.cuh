@@ -771,6 +771,17 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 fp.write_x_pre     = false;
                 fp.direct_mr_already_signaled = attn_dmr_armed;
                 fp.direct_mr_use_rsag         = attn_dmr_rsag;
+                if (dspark_wait_l2pf_) {
+                    const auto& gate = lw.ffn_gate_weight;
+                    const size_t gate_item = gate.dtype == ds41::pack::DTYPE_F32 ? 4u : 2u;
+                    const size_t gate_bytes = gate.nbytes ? static_cast<size_t>(gate.nbytes)
+                        : gate_item * static_cast<size_t>(std::max(0, gate.rows)) * static_cast<size_t>(std::max(0, gate.cols));
+                    fp.l2pf = ds41::dspark_wait_l2pf::attention_wait(
+                        M_cur, {gate.data, gate_bytes},
+                        ds41::dspark_wait_l2pf::projection_rows(lw.shared_w1.weight, lw.shared_w1.rows, lw.shared_w1.cols,
+                                                                0, R, W, /*sharded_reads=*/false),
+                        (!lw.shared_replicated || R == 0) && !use_p20a_dense_fp4);
+                }
                 fp.after_stage_cb  = [&](cudaStream_t st) -> bool {
                     if (cudaEventRecord(ev_dspark_mhc_start_, st) != cudaSuccess) return false;
                     if (cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0) != cudaSuccess) return false;
@@ -901,6 +912,21 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     fp.write_x_pre     = write_x_pre_moe;
                     fp.direct_mr_already_signaled = moe_dmr_armed;
                     fp.direct_mr_use_rsag         = moe_dmr_rsag;
+                    if (dspark_wait_l2pf_ && has_next_layer) {
+                        // Later blocks compute q, k and v for all M_d rows.
+                        const DsparkLayerWeights& next = dsp.layers[m + 1];
+                        const bool shard = should_shard_dspark_qkv(M_d);
+                        if (!use_p20a_dense_fp4) {
+                            fp.l2pf = ds41::dspark_wait_l2pf::next_qkv_wait(
+                                M_cur,
+                                ds41::dspark_wait_l2pf::projection_rows(next.wq_a.weight, next.wq_a.rows, next.wq_a.cols,
+                                                                        kQLoraRank, R, W, shard),
+                                ds41::dspark_wait_l2pf::projection_rows(next.wkv.weight, next.wkv.rows, next.wkv.cols,
+                                                                        kHeadDim, R, W, shard));
+                        }
+                    } else if (dspark_wait_l2pf_) {
+                        fp.l2pf = ds41::dspark_wait_l2pf::draft_head_wait(M_cur, dspark_draft_head_span());
+                    }
                     fp.after_stage_cb  = [&](cudaStream_t st) -> bool {
                         if (cudaEventRecord(ev_dspark_mhc_start_, st) != cudaSuccess) return false;
                         if (cudaStreamWaitEvent(s_aux_, ev_dspark_mhc_start_, 0) != cudaSuccess) return false;

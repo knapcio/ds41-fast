@@ -1239,7 +1239,8 @@ public:
                         this->next_l2_post_ns_   = 0u;
                         this->next_l2_pf_third_  = {};
                     };
-                    if (ds41::l2pf_windows::w1_tail_enabled()) {
+                    if (ds41::l2pf_windows::w1_tail_enabled() ||
+                        ds41::l2pf_windows::wqb_full(world_size_, ds41::l2pf_windows::kWqbFullMinM)) {
                         hooks.set_next_l2_prefetch_third = [this](const ds41::early_work::PfSpan& span) {
                             this->next_l2_pf_third_ = span;
                         };
@@ -6091,13 +6092,19 @@ private:
         }
 
         const void*  pf_ptr0   = next_l2_pf_ptr0_;
-        const size_t pf_bytes0 = next_l2_pf_bytes0_;
+        size_t       pf_bytes0 = next_l2_pf_bytes0_;
         const void*  pf_ptr1   = next_l2_pf_ptr1_;
-        const size_t pf_bytes1 = next_l2_pf_bytes1_;
+        size_t       pf_bytes1 = next_l2_pf_bytes1_;
         next_l2_pf_ptr0_   = nullptr;
         next_l2_pf_bytes0_ = 0u;
         next_l2_pf_ptr1_   = nullptr;
         next_l2_pf_bytes1_ = 0u;
+        if (p.l2pf.s0.valid() || p.l2pf.s1.valid()) { // DS41_DSPARK_WAIT_L2PF
+            pf_ptr0   = p.l2pf.s0.ptr;
+            pf_bytes0 = p.l2pf.s0.bytes;
+            pf_ptr1   = p.l2pf.s1.ptr;
+            pf_bytes1 = p.l2pf.s1.bytes;
+        }
 
         const bool attach_pf =
             ring_wait_l2pf_enabled_ &&

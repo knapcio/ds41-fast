@@ -736,6 +736,7 @@ public:
     }
 
     bool any_active() const noexcept { return any_active_; }
+    bool hot_cache_enabled() const noexcept { return cache_enabled_; }
     // True iff BOTH Engram layers (L1 & L14) are attached AND exact teacher hashing is active
     // (rejects DS41_ALLOW_NO_ENGRAM=1 and non-teacher-exact legacy fallback hashing).
     bool is_exact_ready() const noexcept {
@@ -1001,6 +1002,7 @@ public:
                 pf_decode_compact_ = decode_compact;
                 pf_async_prefill_capable_ = async_prefill_capable;
                 pf_lookahead_job_ = false;
+                pf_commit_early_ = false;
                 pf_prefill_roce_mode_ = async_prefill_capable ? 0 : -1;
                 pf_prefill_roce_layer_ = {{false, false}};
                 pf_l1_nvme_submitted_ = false;
@@ -1114,13 +1116,16 @@ public:
     // Armed on ALL 4 ranks right before `forward_tokens()` for Chunk `c`.
     // Triggered automatically once Chunk `c` finishes L14 H2D (while GPU runs L15..L39 = 250-500 ms!),
     // so Chunk `c+1`'s `start_prefetch_for_batch()` hits the idempotent fast-path with 0 ms NVMe wait!
+    // `other_prompt` (DS41_ENGRAM_QUEUE_LOOKAHEAD): the rows are for the prompt behind this one. Decode steps can take
+    // the buffers first, so the workers put the rows into the hot cache as soon as they are read.
     void arm_next_chunk_lookahead(
         int32_t slot_id,
         int32_t pos0,
         const int32_t* next_tokens,
         int next_M,
         bool next_pp_ab,
-        int next_pp_ma
+        int next_pp_ma,
+        bool other_prompt = false
     ) {
         clear_lookahead_state();
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || !lookahead_enabled_ ||
@@ -1163,6 +1168,7 @@ public:
         la_M_ = next_M;
         la_pp_ab_ = valid_pp;
         la_pp_ma_ = valid_pp ? next_pp_ma : 0;
+        la_other_prompt_ = other_prompt;
         la_armed_ = true;
         la_launched_ = false;
     }
@@ -1173,6 +1179,7 @@ public:
         la_M_ = 0;
         la_pp_ab_ = false;
         la_pp_ma_ = 0;
+        la_other_prompt_ = false;
         la_slots_.clear();
         la_tokens_.clear();
         la_positions_.clear();
@@ -3108,6 +3115,7 @@ private:
             bool cur_rows_ready = false; // unpark_batch(): pf_buf_/pf_scratch_ already hold this layer
             PrefetchLayerState cur_ready_state{};
             bool cur_lookahead = false;
+            bool cur_commit_early = false;
             bool cur_is_c1 = false;
             bool cur_draft_active = false;
             int cur_draft_B = 0;
@@ -3132,6 +3140,7 @@ private:
                 if (cur_rows_ready) cur_ready_state = pf_layer_[li];
                 pf_rows_ready_[li] = false;
                 cur_lookahead = cur_is_c1 ? false : pf_lookahead_job_;
+                cur_commit_early = cur_lookahead && pf_commit_early_;
                 cur_draft_active = pf_layer_active_[li];
                 cur_draft_B = draft_pf_B_;
                 cur_draft_K = draft_pf_K_;
@@ -3197,6 +3206,7 @@ private:
             bool used_sparse = false;
             bool used_raw_gpu = false;
             bool need_deferred_commit = false;
+            bool committed = false;
             size_t local_own_cnt = 0u;
             uint64_t hits = 0u, misses = 0u;
             const auto l1_submit_cb = (li == 0 && prio_l1_mode_ == 1 && !cur_fused && !cur_async_roce &&
@@ -3248,6 +3258,12 @@ private:
                                     pf_l1_nvme_done_ = true;
                                 }
                                 pf_cv_.notify_all();
+                            }
+                            // Not after the wait below: a decode step ends that wait and would then wait for the commit.
+                            if (ok && cur_commit_early && defer_commit && !cur_rows_ready &&
+                                !pf_cancel_.load(std::memory_order_acquire)) {
+                                commit_scratch_misses_to_cache(pf_scratch_[li]);
+                                committed = true;
                             }
                             // Pass 22A + Streamed Paired-32K deterministic RoCE order:
                             // C0_L1 -> (C1_L1 if paired) -> C0_L14 -> (C1_L14 if paired).
@@ -3364,7 +3380,7 @@ private:
                             }
                         }
                         need_deferred_commit =
-                            ok && defer_commit && !cur_rows_ready && !pf_scratch_[li].cache_res.misses.empty();
+                            ok && defer_commit && !cur_rows_ready && !committed && !pf_scratch_[li].cache_res.misses.empty();
                     }
                 }
             }
@@ -3987,6 +4003,7 @@ private:
             pf_decode_compact_ = la_decode_compact;
             pf_async_prefill_capable_ = la_async_prefill_capable;
             pf_lookahead_job_ = true;
+            pf_commit_early_ = la_other_prompt_;
             pf_prefill_roce_mode_ = la_async_prefill_capable ? 0 : -1;
             pf_prefill_roce_layer_ = {{false, false}};
             pf_l1_nvme_submitted_ = false;
@@ -4092,6 +4109,7 @@ private:
     int  la_M_ = 0;
     bool la_pp_ab_ = false;
     int  la_pp_ma_ = 0;
+    bool la_other_prompt_ = false; // armed for the prompt behind the current one
     std::vector<int32_t> la_slots_;
     std::vector<int32_t> la_tokens_;
     std::vector<int32_t> la_positions_;
@@ -4111,6 +4129,7 @@ private:
     bool pf_decode_compact_ = false;
     bool pf_async_prefill_capable_ = false;
     bool pf_lookahead_job_ = false;
+    bool pf_commit_early_ = false; // the lookahead job is for another prompt
     int  pf_prefill_roce_mode_ = -1; // 0 = pending arm, +1 = armed bg sparse A2A, -1 = main-thread sync
     std::array<bool, 2> pf_prefill_roce_layer_{{false, false}};
     bool pf_fused_decode_ = false;
@@ -4151,7 +4170,7 @@ private:
         std::vector<int32_t> slots, tokens, positions;
         std::vector<int64_t> toks4;
         bool has_tokens = false;
-        bool la_armed = false, la_launched = false, la_pp_ab = false;
+        bool la_armed = false, la_launched = false, la_pp_ab = false, la_other_prompt = false;
         int  la_M = 0, la_pp_ma = 0;
         std::vector<int32_t> la_slots, la_tokens, la_positions;
         std::vector<int64_t> la_toks4;
@@ -4177,6 +4196,7 @@ private:
         std::swap(la_armed_, p.la_armed);
         std::swap(la_launched_, p.la_launched);
         std::swap(la_pp_ab_, p.la_pp_ab);
+        std::swap(la_other_prompt_, p.la_other_prompt);
         std::swap(la_M_, p.la_M);
         std::swap(la_pp_ma_, p.la_pp_ma);
         std::swap(la_slots_, p.la_slots);

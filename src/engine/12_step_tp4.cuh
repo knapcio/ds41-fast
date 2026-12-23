@@ -943,20 +943,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool force_prefill_class = was_resume_first && r.resume_force_class;
             const int32_t resume_rows_left = force_prefill_class ? r.resume_first_chunk - chunk : 0;
 
-            auto vis_overlaps = [&](int32_t lo, int32_t hi) noexcept -> bool {
-                if (!engine->vision_enabled || !r.has_vision || r.vis_positions.empty()) return false;
+            auto vis_overlaps = [&](const ActiveReq& q, int32_t lo, int32_t hi) noexcept -> bool {
+                if (!engine->vision_enabled || !q.has_vision || q.vis_positions.empty()) return false;
                 const auto it = std::lower_bound(
-                    r.vis_positions.begin(), r.vis_positions.end(), static_cast<uint32_t>(lo));
-                return it != r.vis_positions.end() && *it < static_cast<uint32_t>(hi);
+                    q.vis_positions.begin(), q.vis_positions.end(), static_cast<uint32_t>(lo));
+                return it != q.vis_positions.end() && *it < static_cast<uint32_t>(hi);
             };
             // DS41_PREFIX_XMODAL: after a reused prefix, a chunk also runs as a vision chunk if the
             // cold chunk of its rows holds an image that is already in the prefix.
-            auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool {
-                return vis_overlaps(lo, hi) ||
+            auto vis_class_of = [&](const ActiveReq& q, int32_t lo, int32_t hi) noexcept -> bool {
+                return vis_overlaps(q, lo, hi) ||
                     (engine->vision_enabled && engine->prefix_xmodal_enabled &&
                      ds41::prefix_image::chunk_vision_class(
-                         r.images, lo, hi, engine->max_prefill_chunk, r.prefix_reused > 0));
+                         q.images, lo, hi, engine->max_prefill_chunk, q.prefix_reused > 0));
             };
+            auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool { return vis_class_of(r, lo, hi); };
 
             // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1, default OFF):
             // Zero overhead on single-chunk <=16K prompts; pairs two 16K-class chunks of an idle
@@ -1236,6 +1237,41 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     engine->engram_store.arm_next_chunk_lookahead(
                         la_hdr.slot_id, la_hdr.pos0, la_tok_ptr, la_hdr.next_m,
                         next_pp_ab, next_pp_ma);
+                }
+            } else if (is_final_prefill_chunk && engine->engram_queue_lookahead && engine->engram_store.any_active() &&
+                       ds41::engram::engram_lookahead_enabled_from_env()) {
+                // DS41_ENGRAM_QUEUE_LOOKAHEAD: no next chunk here, so read for the prompt that runs next. A request has
+                // its slot from admission on, and one that is held for a prefix is not in the queue.
+                namespace qla = ds41::engram_queue_lookahead;
+                qla::Turn now{r.slot_id, chunk, engine->max_prefill_chunk, pf_short_thresh, pf_max_short,
+                              /*others_decode=*/false, engine->engram_store.hot_cache_enabled()};
+                std::vector<qla::Prompt> waiting;
+                for (const auto& [id, q] : engine->reqs) {
+                    if (id == sl.request_id) continue;
+                    if (prefill_waiting(q)) {
+                        waiting.push_back({prefill_queue_item(id, q), q.slot_id,
+                                           q.prefill_done == 0 && q.resume_first_chunk == 0 && !q.micro_cont});
+                    } else if (!q.cancelled && !q.faulted() && !prefill_unfinished(q) && !req_is_terminal(id, q)) {
+                        now.others_decode = true;
+                    }
+                }
+                const qla::Next next = qla::pick(waiting, now, engine->prefill_fairness, engine->prefill_order);
+                if (next.rows > 0) {
+                    const auto& q = engine->reqs.at(next.request_id);
+                    const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
+                        engine->cluster.sp_prefill_enabled())
+                        ? ExternalEngramStore::prefetch_split(
+                            next.rows, next.rows < engine->tp4_runtime.pingpong_min_rows() || vis_class_of(q, 0, next.rows),
+                            static_cast<int>(engine->cfg.world_size)) : 0;
+                    la_hdr.slot_id = q.slot_id;
+                    la_hdr.pos0 = 0;
+                    la_hdr.next_m = next.rows;
+                    la_hdr.next_pp_ab = next_pp_ma > 0 ? 1u : 0u;
+                    la_hdr.next_pp_ma = next_pp_ma;
+                    la_tok_ptr = q.prompt.data();
+                    engine->engram_store.arm_next_chunk_lookahead(
+                        la_hdr.slot_id, la_hdr.pos0, la_tok_ptr, la_hdr.next_m,
+                        next_pp_ma > 0, next_pp_ma, /*other_prompt=*/true);
                 }
             }
 

@@ -44,6 +44,7 @@
 #include "ds41_kv_vmm.hpp"
 #include "ds41_l20_ckpt.hpp"
 #include "ds41_l2pf_windows.hpp"
+#include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_mhc_sharded.hpp"
@@ -66,6 +67,7 @@
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_sched.hpp"
+#include "ds41_engram_queue_lookahead.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
 #include "ds41_tp3_rank2.hpp"
@@ -150,6 +152,7 @@ std::vector<Row> table() {
         {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
         {"DS41_ENGRAM_KEEPALIVE_ROTATE", "0", kOptIn, {}, "src/engine/07_engram_store.cuh", "explicit_opt_in(\"DS41_ENGRAM_KEEPALIVE_ROTATE\")"},
         {"DS41_ENGRAM_LOOKAHEAD", "1", kOn, [] { return b(ds41::engram::engram_lookahead_enabled_from_env()); }},
+        {"DS41_ENGRAM_QUEUE_LOOKAHEAD", "0", kOptIn, [] { return b(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 4)); }},
         {"DS41_ENGRAM_READ_RINGS", "4", kOn, [] { return n(ds41::engram::read_rings_from_env()); }},
         {"DS41_ENGRAM_SP_GRID", "1", kOn, [] { return b(ds41::runtime::env_engram_sp_grid()); }},
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
@@ -207,6 +210,8 @@ std::vector<Row> table() {
         {"DS41_C1_RDMA_STRIPE", "0", kOptIn, [] { return b(ds41::wormhole::c1_rdma_stripe_env()); }},
         {"DS41_L2PF_W1_WQB_TAIL", "1", kOn, [] { return b(ds41::l2pf_windows::w1_tail_enabled()); }},
         {"DS41_L2PF_W1_TAIL_MIN_M", "4", kValue, [] { return n(ds41::l2pf_windows::w1_tail_min_m()); }},
+        {"DS41_TP3_WQB_FULL_L2PF", "1", kOn, [] { return b(ds41::l2pf_windows::wqb_full(3, 9)); }},
+        {"DS41_DSPARK_WAIT_L2PF", "0", kOptIn, [] { return b(ds41::dspark_wait_l2pf::enabled(std::getenv("DS41_DSPARK_WAIT_L2PF"), 4)); }},
         {"DS41_RING_WAIT_L2PF_AFTER_R1", "0", kOptIn, [] { return b(ds41::comm::ring_wait_l2pf_after_r1(3, std::getenv("DS41_RING_WAIT_L2PF_AFTER_R1"))); }},
         {"DS41_CDFP16_RS", "0", kOptIn, {}, mesh, "cdfp16_rs_enabled_ = false; // Opt-in"},
         {"DS41_W2_DIRECT_MR_CDFP16", "0", kOptIn, [] { return b(ds41::prefill_p16l::env_w2_direct_mr_cdfp16()); }},

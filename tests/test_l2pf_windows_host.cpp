@@ -5,6 +5,7 @@
 // The decisions depend only on (mask, M), so they are rank-symmetric.
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_config.h"
+#include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 
 #include <cstdio>
@@ -293,6 +294,123 @@ void test_w1_tail() {
     }
 }
 
+// DS41_TP3_WQB_FULL_L2PF against the real slices of three ranks: 24, 24 and 16 heads of 512 x 1280 bytes.
+void test_wqb_full() {
+    for (int M = -1; M <= 200; ++M) {
+        CHECK(wqb_full_on(true, 3, M) == (M >= 9 && M <= 42));
+        CHECK(!wqb_full_on(false, 3, M));
+        for (int world : {1, 2, 4}) CHECK(!wqb_full_on(true, world, M) && !wqb_full(world, M));
+        // Never in the rows of the older wq_b tail, so the two cannot both apply.
+        CHECK(!(wqb_full_on(true, 3, M) && w1_tail_on(true, kAll, M, 1)));
+    }
+    CHECK(wqb_full_enabled() == ds41::parse_bool_with_default(std::getenv("DS41_TP3_WQB_FULL_L2PF"), true));
+
+    const uint8_t* const base = reinterpret_cast<const uint8_t*>(uintptr_t(1) << 30);
+    const uint8_t* const qa_w = base + (size_t(1) << 28);
+    const uint8_t* const kv_w = qa_w + (size_t(1) << 24);
+    constexpr size_t cols = 1280, cap = kSpanCapBytes, head_bytes = cap / cols * cols;
+    const auto at = [](const void* p) { return static_cast<const uint8_t*>(p); };
+    for (int rank = 0; rank < 3; ++rank) {
+        const size_t bytes = size_t(rank == 2 ? 16 : 24) * 512 * cols;
+        CHECK(bytes == (rank == 2 ? 10485760u : 15728640u));
+        for (bool in_pack : {false, true}) {
+            const Span wqb = wq_b_shard_span(base, in_pack ? int(bytes / cols) : 32768, 1280, rank, 3, in_pack, SIZE_MAX);
+            const uint8_t* const begin = base + (in_pack ? 0u : size_t(rank) * 24 * 512 * cols);
+            CHECK(wqb.ptr == begin && wqb.bytes == bytes);
+            const auto q = ds41::sharded::qkv_weight_span(rank, 1280, 5120, 1280, 3);
+            const auto k = ds41::sharded::qkv_weight_span(rank, 512, 5120, 512, 3);
+            const Span qa{qa_w + q.offset, q.bytes}, kv{kv_w + k.offset, k.bytes};
+            for (int M = kWqbFullMinM; M <= kWqbFullMaxM; ++M) {
+                const W1Plan p = wqb_full_plan(M, qa, kv, wqb, cols);
+                // The wait kernels take at most 8 MiB per span.
+                CHECK(p.s0.valid() && p.s1.valid() && p.s2.ptr != nullptr);
+                CHECK(p.s0.bytes <= cap && p.s1.bytes <= cap && p.s2.head <= cap && p.s2.rows == 1u);
+                if (M <= kAgWqbMaxM) {
+                    CHECK(p.s0.ptr == qa.ptr && p.s0.bytes == qa.bytes);
+                    CHECK(at(p.s1.ptr) + p.s1.bytes == begin + bytes && p.s1.bytes == head_bytes);
+                    CHECK(p.s2.ptr == kv.ptr && p.s2.head == kv.bytes);
+                    // W2 takes the first 8 MiB: no gap between the two.
+                    const Span w2 = wq_b_shard_span(base, in_pack ? int(bytes / cols) : 32768, 1280, rank, 3, in_pack);
+                    CHECK(w2.ptr == begin && at(p.s1.ptr) <= at(w2.ptr) + w2.bytes);
+                } else {
+                    // Every byte of the slice once, in order, then wq_a.
+                    CHECK(p.s0.ptr == begin && p.s0.bytes == head_bytes);
+                    CHECK(at(p.s1.ptr) == begin + p.s0.bytes && at(p.s1.ptr) + p.s1.bytes == begin + bytes);
+                    CHECK(p.s1.bytes == (rank == 2 ? 2097920u : 7340800u));
+                    CHECK(p.s2.ptr == qa.ptr && p.s2.head == qa.bytes);
+                }
+            }
+        }
+    }
+    // A slice of at most one cap (a Z2B blob can be that short) leaves the second span empty.
+    const SpanPair one = span_split({base, 4096u}, 128u);
+    CHECK(one.s0.ptr == base && one.s0.bytes == 4096u && !one.s1.valid());
+    CHECK(!span_split({base, 100u}, 128u).s0.valid() && !span_split({}, 128u).s0.valid());
+    // Longer than two caps: capped, not wrapped.
+    const SpanPair two = span_split({base, 3 * cap}, 128u);
+    CHECK(two.s0.bytes == cap && two.s1.ptr == base + cap && two.s1.bytes == cap);
+}
+
+// DS41_DSPARK_WAIT_L2PF.
+void test_dspark_wait() {
+    namespace dw = ds41::dspark_wait_l2pf;
+    // Unset: three ranks only. An explicit value wins on every cluster, a malformed one is off.
+    for (const char* v : {(const char*)nullptr, ""}) CHECK(dw::enabled(v, 3) && !dw::enabled(v, 4) && !dw::enabled(v, 1));
+    for (int world : {3, 4}) {
+        CHECK(dw::enabled("1", world) && dw::enabled("on", world));
+        CHECK(!dw::enabled("0", world) && !dw::enabled("off", world) && !dw::enabled("2", world));
+    }
+    CHECK(!dw::enabled("1", 1)); // no AllReduce, no wait
+
+    const uint8_t* const base = reinterpret_cast<const uint8_t*>(uintptr_t(1) << 30);
+    const Span a{base, 1500000u}, b{base + (1 << 24), 1500000u}, big{base, size_t(1) << 26};
+    const auto same = [](const Span& x, const void* p, size_t n) { return x.ptr == p && x.bytes == n; };
+    const auto none = [](const SpanPair& p) { return !p.s0.valid() && !p.s1.valid(); };
+    constexpr size_t cap = 2u << 20;
+    CHECK(dw::kCapBytes == cap);
+    for (int M : {-1, 0, 9, 16, 128}) {
+        CHECK(none(dw::attention_wait(M, a, b, true)) && none(dw::next_qkv_wait(M, a, b)) && none(dw::draft_head_wait(M, a)));
+    }
+    for (int M = 1; M <= 8; ++M) {
+        // Gate first, the rest of the cap for shared_w1, which only some ranks read.
+        const SpanPair at = dw::attention_wait(M, a, b, true);
+        CHECK(same(at.s0, a.ptr, a.bytes) && same(at.s1, b.ptr, cap - a.bytes));
+        const SpanPair no_shared = dw::attention_wait(M, a, b, false);
+        CHECK(same(no_shared.s0, a.ptr, a.bytes) && !no_shared.s1.valid());
+        const SpanPair no_gate = dw::attention_wait(M, {}, big, true);
+        CHECK(!no_gate.s0.valid() && same(no_gate.s1, base, cap));
+        CHECK(same(dw::draft_head_wait(M, big).s0, base, cap) && !dw::draft_head_wait(M, big).s1.valid());
+        CHECK(same(dw::draft_head_wait(M, a).s0, a.ptr, a.bytes) && none(dw::draft_head_wait(M, {})));
+
+        // The next block's rows, for the ranks of both clusters. wq_a has 1280 rows of 5120 bytes, wkv 512.
+        const uint8_t* const qw = base;
+        const uint8_t* const kw = base + (size_t(1) << 25);
+        for (int world : {3, 4}) {
+            size_t q_sum = 0u, k_sum = 0u;
+            for (int rank = 0; rank < world; ++rank) {
+                const Span q = dw::projection_rows(qw, 1280, 5120, 1280, rank, world, true);
+                const Span k = dw::projection_rows(kw, 512, 5120, 512, rank, world, true);
+                CHECK(q.ptr == qw + q_sum && k.ptr == kw + k_sum); // ranks follow each other without a gap
+                q_sum += q.bytes;
+                k_sum += k.bytes;
+                const SpanPair p = dw::next_qkv_wait(M, q, k);
+                CHECK(p.s0.ptr == q.ptr && p.s0.bytes + p.s1.bytes <= cap);
+                if (world == 4) {
+                    CHECK(q.bytes == 1638400u && same(p.s0, q.ptr, 1638400u) && same(p.s1, k.ptr, cap - 1638400u));
+                } else {
+                    // 448, 416, 416 rows: wq_a alone fills the cap.
+                    CHECK(q.bytes == (rank == 0 ? 448u : 416u) * 5120u && same(p.s0, q.ptr, cap) && !p.s1.valid());
+                }
+            }
+            CHECK(q_sum == 1280u * 5120u && k_sum == 512u * 5120u);
+        }
+    }
+    // Unsharded reads take the whole matrix. A matrix of another shape has no shard.
+    CHECK(same(dw::projection_rows(base, 1280, 5120, 1280, 2, 3, false), base, 1280u * 5120u));
+    CHECK(!dw::projection_rows(base, 1280, 4096, 1280, 0, 3, true).valid());
+    CHECK(!dw::projection_rows(nullptr, 1280, 5120, 1280, 0, 3, false).valid() && !dw::projection_rows(base, 0, 5120, 1280, 0, 3, false).valid());
+}
+
 void test_env_cached() {
     CHECK(w1_tail_enabled() == ds41::parse_bool_with_default(std::getenv("DS41_L2PF_W1_WQB_TAIL"), true));
     CHECK(w1_tail_min_m() == parse_w1_tail_min_m(std::getenv("DS41_L2PF_W1_TAIL_MIN_M")));
@@ -311,11 +429,13 @@ int main() {
     test_attn_l2pf_clamp();
     test_post_cursor();
     test_w1_tail();
+    test_wqb_full();
+    test_dspark_wait();
     test_env_cached();
     if (g_fail) {
         std::fprintf(stderr, "test_l2pf_windows_host: %d failure(s)\n", g_fail);
         return 1;
     }
-    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp, post cursor, W1 tail");
+    std::puts("PASS DS41_L2PF_WINDOWS parser, gates, wq_b slice, W4 order, stale-skip fix, bulk chunks, W3 clamp, post cursor, W1 tail, whole wq_b at three ranks, DSpark waits");
     return 0;
 }

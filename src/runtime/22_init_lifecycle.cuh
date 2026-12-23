@@ -842,6 +842,8 @@ bool Ds41Tp4Runtime::init(
     dspark_mk_int8_tristate_ = ds41::dspark_diet_p20a::env_tristate("DS41_DSPARK_MK_INT8");
     dspark_shard_qkv_ = ds41::sharded::env_shard_flag("DS41_SHARD_QKV", comm_.ring_decode_ag_enabled);
     dspark_shard_qkv_max_m_ = ds41::sharded::env_shard_qkv_max_m();
+    dspark_wait_l2pf_ = weights_->has_dspark() && ds41::dspark_wait_l2pf::enabled(
+        std::getenv("DS41_DSPARK_WAIT_L2PF"), weights_->world_size());
     // dspark_c16_blk_ was already snapshotted from ds41::conc_unify::EffectiveConfig::from_env() above.
     inflight_dspark_win_slots_.fill(0ULL);
     sharded_max_m_ = 0;
@@ -1523,6 +1525,28 @@ bool Ds41Tp4Runtime::init(
             if (on && ds41::wormhole::c1_rdma_stripe_env())
                 std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
                              "ignores the third span (no wq_b tail)\n", weights_->rank());
+        }
+        // DS41_TP3_WQB_FULL_L2PF (default 1): three ranks only, silent with four.
+        if (ds41::l2pf_windows::wqb_full_on(true, weights_->world_size(), ds41::l2pf_windows::kWqbFullMinM)) {
+            using namespace ds41::l2pf_windows;
+            const char* full_env = std::getenv("DS41_TP3_WQB_FULL_L2PF");
+            const bool want = wqb_full_enabled();
+            const bool on = want && ring_pf && comm_.set_next_l2_prefetch_third && comm_.decode_direct_mr_enabled;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_TP3_WQB_FULL_L2PF=%d: whole wq_b slice in L2 at %d..%d rows %s%s\n",
+                         weights_->rank(), want ? 1 : 0, kWqbFullMinM, kWqbFullMaxM,
+                         on ? "on" : (want ? "INACTIVE, needs the ring wait L2PF and Direct-MR decode" : "off"),
+                         ds41::bool_value_recognised(full_env) ? "" : " WARNING: value must be 0 or 1");
+        }
+        // DS41_DSPARK_WAIT_L2PF (default 1 with three ranks, 0 with four): silent when off by default.
+        const char* dspark_env = std::getenv("DS41_DSPARK_WAIT_L2PF");
+        if (!ds41::bool_value_recognised(dspark_env)) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_DSPARK_WAIT_L2PF must be 0 or 1, off\n", weights_->rank());
+        } else if (dspark_wait_l2pf_ || ds41::env_is_explicitly_set(dspark_env)) {
+            const bool fused = comm_.allreduce_f32_dspark_fused_mhc && dspark_cfg_.body_opt && dspark_cfg_.fast_p17f;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_WAIT_L2PF=%d: DSpark AllReduce waits up to %d rows prefetch %zu MiB %s\n",
+                         weights_->rank(), dspark_wait_l2pf_ ? 1 : 0, ds41::dspark_wait_l2pf::kMaxM,
+                         ds41::dspark_wait_l2pf::kCapBytes >> 20,
+                         !dspark_wait_l2pf_ ? "off" : (ring_pf && fused ? "on" : "INACTIVE, needs the ring wait L2PF and the fused DSpark AllReduce"));
         }
     }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
@@ -3251,6 +3275,7 @@ void Ds41Tp4Runtime::destroy() {
         dspark_mk_int8_tristate_ = -1;
         dspark_shard_qkv_ = false;
         dspark_shard_qkv_max_m_ = 128;
+        dspark_wait_l2pf_ = false;
         dspark_c16_blk_ = 0;
         inflight_dspark_win_slots_.fill(0ULL);
         multislot_sync_stats_ = {};
