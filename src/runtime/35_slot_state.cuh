@@ -715,8 +715,10 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
     };
     // Without sequence-parallel prefill a cold run uses other mHC kernels, so require it.
     const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
-    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") &&
-                           ced_cyclic4_on() && cfg_.start_layer == 0 &&
+    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(
+        tp_policy_.cyclic4_tail, ced_cyclic4_on(),
+        ds41::prefix_resume::micro_cont_requested_in_env() || ds41::l20_ckpt::enabled_from_env());
+    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && tail && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
     return sp && ds41::prefix_resume::micro_cont_supported(
         /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);

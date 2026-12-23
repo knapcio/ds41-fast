@@ -305,7 +305,7 @@ Prefix resume is the part of caching that handles a prompt which diverges from a
 A cached prefix is reused only where every recomputed row runs in the same kernel class as in a cold prefill:
 
 - **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
-- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
+- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes only if set to `1`), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
 - **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
 - **A text prompt that leaves the cached one in its last 2,176 tokens** can continue from a layer-20 checkpoint below that point (`DS41_L20_CKPT=1`, off by default). The rows below it run layers 20 to 39 again in the prefill kernel class, and the rows after it follow the two rules above.
 - **Anything else**, for example a short follow-up turn in a prompt with images, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
@@ -319,7 +319,7 @@ make test-prefix-micro-cont-cublaslt-gpu   # DS41_PREFILL_CUBLASLT=1, the defaul
 make test-prefix-micro-cont-gpu            # DS41_PREFILL_CUBLASLT=0
 ```
 
-`DS41_L20_CKPT=1` against the replay it replaces, on one GB10 (best of 3 or 4 runs). Four ranks share one GPU there and the network is emulated, so only the ratios mean something; four nodes are not measured yet. "Append only" is a turn that adds the same number of tokens to the cached prompt end, which never uses these checkpoints.
+`DS41_L20_CKPT=1` against the replay it replaces, on one GB10 (best of 3 or 4 runs). Four ranks share one GPU there and the network is emulated, so only the ratios mean something. On four nodes there is one measurement: an edited 54K prompt took 0.503 instead of 0.878 s. "Append only" is a turn that adds the same number of tokens to the cached prompt end, which never uses these checkpoints.
 
 | Context | New tokens | Replay | Layer-20 checkpoint | Speedup | Append only |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -335,6 +335,13 @@ make test-prefix-micro-cont-gpu            # DS41_PREFILL_CUBLASLT=0
 | 128,000 | 280 | 4,787&nbsp;ms | 2,773&nbsp;ms | 1.7× | 1,438&nbsp;ms |
 | 128,000 | 512 | 4,569&nbsp;ms | 2,398&nbsp;ms | 1.9× | 1,729&nbsp;ms |
 | 128,000 | 1,024 | 4,583&nbsp;ms | 2,760&nbsp;ms | 1.7× | 1,949&nbsp;ms |
+
+To check reuse on your own nodes, start all ranks with `DS41_PREFIX_DIGEST=1` and the settings you want to test, and run the tool before any other traffic:
+
+```bash
+python3 tools/check_prefix_parity.py --url http://127.0.0.1:8199          # answers after reuse against cold prefills
+python3 tools/check_prefix_parity.py --compare-logs rank0.log rank1.log rank2.log   # slot state on every rank, bit for bit
+```
 
 The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. With `DS41_PREFIX_MICRO_CONT=0`, a conversation that grows in short turns pays about 0.3–0.6 s more time to first token per turn at 30–100K context.
 

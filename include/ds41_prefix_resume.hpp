@@ -530,6 +530,13 @@ inline bool micro_cont_requested_in_env() noexcept {
 inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
     return park && binv_exact && ced_exact;
 }
+// The decoder tail of the exact trim. Four ranks need Cyclic-4 (DS41_CED_CYCLIC4_SP=1, the default). Three
+// ranks have no Cyclic-4 and crop the tail in blocks. Short continuations use the same kernels there, but
+// no test on three nodes has compared their bits yet, so they run only when `requested`
+// (DS41_PREFIX_MICRO_CONT=1 or DS41_L20_CKPT=1 is set). Otherwise such a turn replays about 5K rows.
+inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on, bool requested) noexcept {
+    return has_cyclic4 ? cyclic4_on : requested;
+}
 
 // CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).
 inline constexpr uint32_t kForwardFlagForcePrefillClass = 1u << 24;

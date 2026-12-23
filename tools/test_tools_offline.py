@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Offline mock-server unit test for bench_full_suite.py and calibrate_dspark_proposal.py.
+"""Offline mock-server unit test for bench_full_suite.py, calibrate_dspark_proposal.py and
+check_prefix_parity.py.
 
 Spins up an in-process ThreadingHTTPServer on 127.0.0.1:0 implementing the
 ds41-serve OpenAI streaming/JSON API, /health, /v1/models, and Prometheus /metrics,
-then invokes both CLI tools as subprocesses and validates exit codes, JSON receipts,
+then invokes the CLI tools as subprocesses and validates exit codes, JSON receipts,
 SSE parsing, /metrics deltas, and qualification gates. If loopback binding is
 denied, run the same CLIs in process over socket pairs with the same handler.
 """
@@ -32,6 +33,7 @@ TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 BENCH_SCRIPT = os.path.join(TOOLS_DIR, "bench_full_suite.py")
 CAL_SCRIPT = os.path.join(TOOLS_DIR, "calibrate_dspark_proposal.py")
 SCAN_SCRIPT = os.path.join(TOOLS_DIR, "scan_sm121_binary.py")
+PARITY_SCRIPT = os.path.join(TOOLS_DIR, "check_prefix_parity.py")
 CSUF_SCRIPT = os.path.join(TOOLS_DIR, "build_corpus_suffix_p28b.py")
 MODEL_ID = "deepseek-v4.1-flash-1214"
 
@@ -164,6 +166,8 @@ def make_handler(state: MockEngineState):
 
             prompt_tokens = _estimate_prompt_tokens(user_prompt)
             prefix_key = user_prompt[:64]
+            salted_key = f"{req.get('cache_salt', '')}|{prefix_key}"
+            cached_tokens = 0
 
             with state.lock:
                 state.req_counter += 1
@@ -175,6 +179,9 @@ def make_handler(state: MockEngineState):
                 else:
                     state.seen_prefixes.add(prefix_key)
                     state.prefix_cache_misses += 1
+                if "cache_salt" in req:
+                    cached_tokens = prompt_tokens // 2 if salted_key in state.seen_prefixes else 0
+                    state.seen_prefixes.add(salted_key)
 
             try:
                 # Simulate realistic prefill work briefly.
@@ -292,6 +299,7 @@ def make_handler(state: MockEngineState):
                     "choices": [],
                     "usage": {
                         "prompt_tokens": prompt_tokens,
+                        "prompt_tokens_details": {"cached_tokens": cached_tokens},
                         "completion_tokens": max_tokens,
                         "total_tokens": prompt_tokens + max_tokens,
                     },
@@ -567,6 +575,37 @@ def test_calibrate_dry_run_and_live_eval(srv: MockServerContext, tmpdir: str) ->
     assert ledger["best"] is not None
     assert "Recommended lossless calibration point:" in proc_live2.stdout
     print("[PASS] test_calibrate_dry_run_and_live_eval (dry-run + 2-point live-eval ledger ranked)")
+
+
+def test_prefix_parity(srv: MockServerContext, tmpdir: str) -> None:
+    proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--url", srv.url])
+    assert "7 of 7 cases equal" in proc.stdout and proc.stdout.count(" turn ") == 2, proc.stdout
+    with MockServerContext(force_nondet=True) as other:
+        proc = other.run_cmd([sys.executable, PARITY_SCRIPT, "--url", other.url], expect_rc=1)
+    assert proc.stdout.count("FAIL: the answers differ") == 7, proc.stdout
+
+    def digest(rank: int, seq: int, tail: str = "aa,bb,cc", rings: str = "01,02,03", ok: int = 1) -> str:
+        return (f"[ds41_engine] prefix_digest rank={rank} seq={seq} ok={ok} last,taps,dspark={tail} dwin=9/128 "
+                f"carry_pos=1,2,3 rings={rings} comp=11,12;13; idx=;;\n")
+
+    resume = ("[ds41_engine] prefix_resume req=7 slot=1 donor=0 level=3 P=900 lcp=850 keep=768 replay_from=768 "
+              "rows=132 first_chunk=132 live=0\n")
+    pair = digest(2, 900) + digest(2, 900)
+    for name, text, rc, expect in (
+        ("equal", digest(0, 800) + resume + digest(0, 900) + digest(0, 900) + pair, 0, "2 of 2 prompts equal, ranks [0, 2]"),
+        ("rings", resume + digest(0, 900) + digest(0, 900, rings="01,ff,03") + pair, 1, "DIFFERENT: rings at layer 1"),
+        ("last", digest(0, 900) + digest(0, 900, tail="ab,bb,cc"), 1, "DIFFERENT: last"),
+        ("drafts", digest(0, 900) + digest(0, 900, tail="aa,bb,cd"), 0, "equal, drafter state differs"),
+        ("unread", digest(0, 900, ok=0) + digest(0, 900, ok=0), 1, "DIFFERENT: read"),
+        ("alone", digest(0, 900), 1, "Nothing to compare"),
+    ):
+        log = os.path.join(tmpdir, f"parity_{name}.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--compare-logs", log], expect_rc=rc)
+        assert expect in proc.stdout, (name, proc.stdout)
+        assert ("No layer-20 resume" in proc.stdout) == ("level=3" not in text and name != "alone"), (name, proc.stdout)
+    print("[PASS] test_prefix_parity (reused against cold answers, and the prefix_digest log comparison)")
 
 
 def test_bench_abort_storm_and_rdma_all4(srv: MockServerContext, tmpdir: str) -> None:
@@ -1065,11 +1104,12 @@ def main() -> int:
             test_bench_qualify_pass(srv, tmpdir)
             test_bench_abort_storm_and_rdma_all4(srv, tmpdir)
             test_calibrate_dry_run_and_live_eval(srv, tmpdir)
+            test_prefix_parity(srv, tmpdir)
             assert srv.state.active_slots == 0, f"Leaked active_slots={srv.state.active_slots}"
         test_bench_qualify_catches_nondeterminism(tmpdir)
         test_scan_sm121_and_csuf_pack_sha(tmpdir)
 
-    print("\nALL OFFLINE TOOL TESTS PASSED (7/7 suites, 0 leaked slots)!")
+    print("\nALL OFFLINE TOOL TESTS PASSED (8/8 suites, 0 leaked slots)!")
     return 0
 
 

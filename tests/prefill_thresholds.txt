@@ -294,6 +294,7 @@
 1 ds41_prefill_slice.hpp: kMaxCutLayer = 20
 1 ds41_prefill_slice.hpp: kMhc64MinStride = 1024
 1 ds41_prefill_slice.hpp: kMinCutLayer = 2
+1 ds41_prefill_slice.hpp: kMinMaxGapMs = 300
 1 ds41_prefill_slice.hpp: kReservedRows = 2048
 2 ds41_prefill_sp_a2a_kernels.cuh: M_sp >= 2048
 3 ds41_prefill_superbatch.cuh: M < 129

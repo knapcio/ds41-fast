@@ -604,7 +604,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Queue entry of a waiting prompt, with the rows until the nearest request held for it can resume.
     auto prefill_queue_item = [&](uint64_t id, const ActiveReq& r) -> ds41::PrefillQueueItem {
         const int32_t total = static_cast<int32_t>(r.prompt.size());
-        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns};
+        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial};
         if (!engine->prefix_inflight_share_enabled) return item;
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
@@ -661,8 +661,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     if (slice_policy && slice.cfg.force_mask == 0u && dec_counts.step_eligible > 0 && !slice_owner_cancelled) {
         const psl::Chunk k = next_chunk();
         const int layer = slice.active() ? slice.layer : 0;
-        hold_prefill = k.rows >= slice.cfg.min_rows &&
-            !psl::in_grace(slice.cfg, slice.cost, layer, k, slice.active() ? prompt_ms(slice.request_id) : 0.0) &&
+        const bool grace = psl::in_grace(
+            slice.cfg, slice.cost, slice.active() ? slice.grace : psl::GraceHold{}, slice.request_id, layer, k,
+            slice.active() ? prompt_ms(slice.request_id) : 0.0);
+        hold_prefill = k.rows >= slice.cfg.min_rows && !grace &&
             psl::hold_for_decode(slice.cfg, slice.cost, layer, k, slack_ms(), slice.held, has_slack);
     }
     slice.held = hold_prefill ? slice.held + 1 : 0;
@@ -839,6 +841,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // Only final chunks run the full CED trapezoid + LM head; partial non-final CED
                 // tails must not bias `tail_ms` downward.
                 slice.cost.note_tail(compute_ms);
+            } else if (slice.final_chunk && slice.cfg.max_gap_ms > 0 && !start) {
+                slice.cost.note_rest(rows, psl::kMaxCutLayer - from, compute_ms);
             }
         } else if (start && slice.positions[0] == 0) {
             slice.cost.note_start(compute_ms - to * slice.cost.layer_ms(rows));
@@ -875,7 +879,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                               slice.cold_chunk, slice.fout);
     };
     auto next_cuts = [&](uint64_t id, int layer, const psl::Chunk& k) -> uint32_t {
-        if (slice.cfg.force_mask == 0u && psl::in_grace(slice.cfg, slice.cost, layer, k, prompt_ms(id))) return 0u;
         // A newly sampled exact-prefix hit is not reflected in the frontend's reported slack yet.
         const double slack = dec_counts.newly_active > 0
             ? std::min(slack_ms(), double(slice.cfg.gap_ms))
@@ -887,7 +890,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 return kv.first != id && prefill_unfinished(kv.second) &&
                        static_cast<int>(kv.second.prompt.size()) - kv.second.prefill_done >= slice.cfg.min_rows;
             });
-        return psl::plan_cut(slice.cfg, slice.cost, layer, k, resident_decoders, slack, queued);
+        return psl::next_cut(slice.cfg, slice.cost, slice.grace, id, layer, k, prompt_ms(id), resident_decoders,
+                             slack, queued);
     };
 
     if (slice.active() && !hold_prefill) {

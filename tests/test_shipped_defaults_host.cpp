@@ -199,11 +199,13 @@ std::vector<Row> table() {
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_KV_VMM", "1", kOn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
         {"DS41_PREFILL_SRTF", "1", kOn, [] { return b(ds41::PrefillOrder::from_env().srtf); }},
+        {"DS41_PREFILL_SRTF_TIE_ROWS", "0", kOptIn, [] { return n(ds41::PrefillOrder::from_env().tie_rows); }},
         {"DS41_SP_MIN_M", "640", kValue, [] { return n(ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true, 4)); }},
         {"DS41_TP3_AG_CHUNK_KB", "4096", kValue, [] {
             return n(static_cast<long long>(ds41::comm::tp3_ag_chunk_bytes(3, std::getenv("DS41_TP3_AG_CHUNK_KB")) / 1024u)); }},
         {"DS41_PREFILL_SLICE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().enabled); }},
         {"DS41_PREFILL_SLICE_ADAPTIVE", "1", kOn, [] { return b(ds41::prefill_slice::Config::from_env().adaptive); }},
+        {"DS41_PREFILL_SLICE_MAX_GAP_MS", "0", kOptIn, [] { return n(ds41::prefill_slice::Config::from_env().max_gap_ms); }},
         {"DS41_STREAM_PACE", "1", kOn, {}, "front/src/pace.rs", "true // default enabled (DS41_PREFILL_SLICE_ADAPTIVE defaults to 1)"},
         {"DS41_PROFILED_BUDGET", "1", kOn, [] { return b(ds41::profiled_budget::Config::from_env().enabled); }},
         {"DS41_C64_K0_MIN_SLOTS", "0", kValue, [] { return n(ds41::conc_unify::env_c64_k0_min_slots()); }},

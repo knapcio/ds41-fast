@@ -270,6 +270,15 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         if (cfg->rank == 0) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF=%d\n", eng->prefill_order.srtf ? 1 : 0);
+            if (eng->prefill_order.tie_rows > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF_TIE_ROWS=%d%s\n", eng->prefill_order.tie_rows,
+                             eng->prefill_order.srtf ? "" : " (INACTIVE: DS41_PREFILL_SRTF=0)");
+            }
+            if (const auto& sc = eng->slice.cfg; sc.max_gap_ms > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SLICE_MAX_GAP_MS=%d%s\n", sc.max_gap_ms,
+                             !sc.enabled ? " (INACTIVE: DS41_PREFILL_SLICE=0)"
+                             : sc.grace_ms == 0 ? " (INACTIVE: DS41_PREFILL_SLICE_GRACE_MS=0)" : "");
+            }
             // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three ranks, 0 with four): silent when off by default.
             const char* qla_env = std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD");
             eng->engram_queue_lookahead =
@@ -899,6 +908,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         std::fprintf(stderr,
                             "[ds41_engine] rank=%u WARNING: DS41_PREFIX_MICRO_CONT=1 is ignored: it needs DS41_PREFIX_PARK=1, "
                             "DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", cfg->rank);
+                    } else if (cfg->rank == 0 && !tp_policy.cyclic4_tail && tp_policy.sp_prefill) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT: off with three ranks unless set to 1; "
+                                             "short turns replay about 5K rows\n");
                     }
                 }
                 if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {

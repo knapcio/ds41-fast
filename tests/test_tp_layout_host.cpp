@@ -560,8 +560,9 @@ static void test_feature_policy() {
     // What has code for four ranks only. Switching one of these on needs that code first.
     CHECK(!three.wormhole && !three.c1_t1 && !three.shortlist_1ag && !three.compact_engram && !three.cyclic4_tail);
     CHECK(!three.even_sp_a2a && !three.prefill_indexer && !three.cqsp64_gather && !three.joint_w2);
-    CHECK(!three.l20_ckpt && !three.vision_tp && !three.vision_roce_bcast);
-    CHECK(off3 == 12);
+    CHECK(!three.vision_tp && !three.vision_roce_bcast);
+    CHECK(three.l20_ckpt); // opt-in on both: its shards and gathers follow tp::sp_rows
+    CHECK(off3 == 11);
 
     // Width rules follow the loaded pack, not only the world size.
     CHECK(tp::tp_feature_policy({4, 512}).lpt_moe && !tp::tp_feature_policy({4, 512}).w1w3_pipe);
