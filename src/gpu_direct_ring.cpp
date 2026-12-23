@@ -1,5 +1,6 @@
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_ring4_paired_rs.hpp"
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_gb10_affinity.hpp"
 
@@ -2418,6 +2419,94 @@ bool GpuDirectRingProxy::finish_posting(
     return true;
 }
 
+// DS41_RING4_PAIRED_RS (ds41_ring4_paired_rs.hpp): PREFILL_RS over the two cables of this rank. The
+// opposite rank is never addressed.
+//
+// The op returns once stage 2 is posted, and by then all four ranks have entered it. The barrier
+// covers both neighbours. Stage 2 needs the partner's stage 1, which the partner only posts after the
+// opposite rank's token. Ops without a barrier rely on this when they write into the oldest slot next.
+uint32_t GpuDirectRingProxy::run_ring4_paired_rs(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t nbytes
+) noexcept {
+    constexpr int kPartner = 0, kOpposite = 1, kCross = 2; // peer indices: rank ^ 1, rank ^ 2, rank ^ 3
+    const int  partner = cfg_.rank ^ 1;
+    const int  cross   = cfg_.rank ^ 3;
+    const bool dual    = use_dual_rail(nbytes, slot.flags); // every segment; the GPU waits ask the same
+    const auto landed = [&](const RingPeerRxFlag* rails, uint64_t target, bool both) {
+        return ring_seq_reached(ring_host_load_acquire(&rails[0].seq), target) &&
+               (!both || ring_seq_reached(ring_host_load_acquire(&rails[1].seq), target));
+    };
+    // Spins until `done()` while it reaps completions. False on a fault, a stop or a timeout.
+    const auto wait_for = [&](auto&& done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        for (uint32_t spins = 0u;; ++spins) {
+            if ((spins & 3u) == 0u && !reap_direct_send_cqes()) return false;
+            if (stopped()) return false;
+            if (done()) return true;
+            if ((spins & 4095u) == 4095u && std::chrono::steady_clock::now() > deadline) {
+                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                return false;
+            }
+            ring_cpu_pause();
+        }
+    };
+    // Part k goes to rx_buf[k] of `peer`. Segment 1 carries the flag of the whole part.
+    const auto post = [&](int peer, int k, Ring4PairedSegment s, bool last, bool new_round) {
+        const RingPeerRxFlag* rails = last ? slot.peer_rx_flag[k] : slot.peer_wave_rx_flag[k][0];
+        const size_t off = static_cast<size_t>(s.off) * sizeof(float);
+        size_t tx_off = 0u, rx_off = 0u, f0_off = 0u, f1_off = 0u;
+        return direct_slab_offset(slot.tx_buf + static_cast<size_t>(k) * nbytes + off, tx_off) &&
+               direct_slab_offset(slot.rx_buf[k] + off, rx_off) &&
+               direct_slab_offset(&rails[0].seq, f0_off) && direct_slab_offset(&rails[1].seq, f1_off) &&
+               post_direct_peer_split(
+                   slot_idx, peer, tx_off, rx_off, static_cast<size_t>(s.len) * sizeof(float), f0_off, f1_off,
+                   seq, dual, /*inl=*/false, new_round);
+    };
+
+    // The previous paced op must be off the wire and landed here, as in the unpaired schedule.
+    const bool check_prev_rx =
+        has_prev_pairwise_ && prev_pairwise_slot_idx_ != slot_idx &&
+        (seq - prev_pairwise_seq_) < static_cast<uint64_t>(kGpuDirectRingSlots);
+    if (!wait_for([&] {
+            return total_pending_sends_ == 0u &&
+                   (!check_prev_rx || landed(ctrl_->slots[prev_pairwise_slot_idx_].peer_rx_flag[kOpposite],
+                                             prev_pairwise_seq_, prev_pairwise_dual_));
+        }) ||
+        !begin_posting(slot_idx, seq)) {
+        return kRingStatusTransportFailed;
+    }
+
+    const uint64_t q_elems = nbytes / sizeof(float);
+    const Ring4PairedSegment seg[kRing4PairedSegments] = {ring4_paired_segment(q_elems, 0u), ring4_paired_segment(q_elems, 1u)};
+    size_t token_partner = 0u, token_cross = 0u;
+    bool ok =
+        direct_slab_offset(&slot.phase_ready_flag[kPartner].seq, token_partner) &&
+        direct_slab_offset(&slot.phase_ready_flag[kCross].seq, token_cross) &&
+        post_direct_phase_ack(slot_idx, partner, token_partner, seq) &&
+        post_direct_phase_ack(slot_idx, cross, token_cross, seq) &&
+        wait_for([&] {
+            return ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[kPartner].seq), seq) &&
+                   ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[kCross].seq), seq);
+        }) &&
+        // Stage 1. What the partner's pair sums need goes first, its own quarter last.
+        post(partner, kOpposite, seg[0], false, true) &&
+        post(partner, kOpposite, seg[1], true, false) &&
+        post(partner, kPartner, Ring4PairedSegment{0ull, q_elems}, true, false);
+    // Stage 2: the GPU hands over the pair sums of one segment at a time.
+    for (uint32_t i = 0u; ok && i < kRing4PairedSegments; ++i) {
+        ok = wait_for([&] { return ring_seq_reached(ring_host_load_acquire(&slot.gpu_wave_ready_seq[i].seq), seq); }) &&
+             post(cross, kCross, seg[i], i + 1u == kRing4PairedSegments, i == 0u);
+    }
+    if (ok) {
+        has_prev_pairwise_      = true;
+        prev_pairwise_slot_idx_ = slot_idx;
+        prev_pairwise_seq_      = seq;
+        prev_pairwise_dual_     = dual;
+        slot.last_wire_rounds   = 2u;
+    }
+    return finish_posting(slot, slot_idx, seq, ok) ? kRingStatusOk : kRingStatusTransportFailed;
+}
+
 // Direct-MR: posts the plan's tokens, then one RDMA_WRITE + flag per peer, in the staggered order
 // (rank + 1), (rank + 2), ... With `wait_ready` each write waits for that peer's token.
 uint32_t GpuDirectRingProxy::post_peers(
@@ -2562,6 +2651,15 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
         !safe_mul_size(nbytes, tx_parts, total_tx) ||
         total_tx > slot.tx_capacity_bytes || nbytes > slot.rx_capacity_bytes) {
         return kRingStatusInvalidBounds;
+    }
+
+    if ((slot.flags & kRingFlagRing4Paired) != 0u) {
+        // The GPU side of a paired op is different, so nothing else can stand in for it.
+        if (!is_ring4_ || !direct_mr_active_ || slot.op != GpuDirectRingOp::PREFILL_RS_F32_TO_BF16) return kRingStatusInvalidOp;
+        if (!ring4_paired_rs_eligible(slot.elem_count, cfg_.pairwise_min_bytes)) return kRingStatusInvalidBounds;
+        const uint32_t st = run_ring4_paired_rs(slot, slot_idx, seq, nbytes);
+        direct_peer_flag_out = st == kRingStatusOk;
+        return st;
     }
 
     const int  root  = ring_op_root(slot.op); // -1: every rank sends

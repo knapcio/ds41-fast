@@ -324,6 +324,7 @@ inline constexpr uint32_t kRingFlagRsbalDualRail = 1u << 0; // Enable 50/50 dual
 inline constexpr uint32_t kRingFlagForceDualRail = 1u << 1; // Force 50/50 dual-rail split (>= 2 B)
 inline constexpr uint32_t kRingFlagInlineHint    = 1u << 2; // Hint inline send fast-path when <= 256 B
 inline constexpr uint32_t kRingFlagOutputBf16    = 1u << 3; // Consumer requests BF16 output
+inline constexpr uint32_t kRingFlagRing4Paired   = 1u << 4; // PREFILL_RS on a switchless ring: ds41_ring4_paired_rs.hpp
 inline constexpr uint32_t kRingFlagDefault       = kRingFlagRsbalDualRail | kRingFlagInlineHint;
 
 // Local scheduling hint only. The producer strips it from the CPU descriptor.
@@ -1836,6 +1837,7 @@ private:
         size_t tx_off, const Ring4AgWaves& cw, const Ring4AgWaves& ccw
     ) noexcept;
     uint32_t finish_ring4_allgather(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq) noexcept;
+    uint32_t run_ring4_paired_rs(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t nbytes) noexcept;
     bool receive_and_reduce_rsag(
         GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& part,
         size_t r1_rx_off, uint64_t posted_ns, uint64_t& recv_ns

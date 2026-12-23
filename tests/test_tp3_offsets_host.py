@@ -50,7 +50,7 @@ ALLOWED = (
     (r"06_cluster_mesh\.cuh", r"bytes_per_rank", "host all-gather: every rank sends the same number of bytes"),
     (r"ds41_sharded_reads\.cuh", r"payload", "all-gather payload: every rank publishes the same number of elements"),
     (r"ds41_sharded_reads\.cuh", r"base|blocks/", "row_shard adds the spare blocks; compared with tp::split_blocks on the host"),
-    (r"06_cluster_mesh\.cuh", r"total_elems/", "reduce-scatter of padded rows: equal parts"),
+    (r"06_cluster_mesh\.cuh", r"total_elems/|q_elems", "reduce-scatter of padded rows: equal parts"),
     (r"07_engram_store\.cuh", r"part", "equal parts, the last one is cut at the total"),
     (r"23_cqsp_comm\.cuh", r"prefill_cqsp64::kCqsp64O(Flat|Mid)AllDim/|kNumHeads/|bytes", "CQSP-64 gather, four ranks only"),
     (r"05_embed_mhc\.cuh", r"kHiddenSize/", "four CTAs of one kernel, not ranks"),

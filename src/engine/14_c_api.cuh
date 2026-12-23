@@ -1188,6 +1188,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t qt_tag = eng->tp4_runtime.tp3_qtail_startup_tag(); qt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &qt_tag, sizeof(qt_tag));
                 }
+                // DS41_RING4_PAIRED_RS: the ranks exchange pair sums instead of raw operands in a prefill reduce-scatter.
+                local_agree.binary_digest_u64 = ds41::comm::ring4_paired_rs_fold_startup_agreement(
+                    local_agree.binary_digest_u64, eng->cluster.ring4_paired_rs_enabled());
                 // DS41_DECODE_M64_FAST bit 8: two waves instead of four for the MoE AllReduce of 33..64 rows.
                 local_agree.binary_digest_u64 = ds41::m32_fast::fold_startup_agreement(
                     local_agree.binary_digest_u64, ds41::m32_fast::mask());

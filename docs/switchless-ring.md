@@ -104,6 +104,24 @@ DS41_RING4_AG_MIN_BYTES=131072 DS41_RING4_AG_ARRIVAL_UNPACK=1 DS41_RING4_AG_WAVE
 
 The first and the last must be equal on all four ranks, otherwise startup fails. None of them has been timed on a physical ring yet, so compare them one at a time. Details are in [tuning.md](tuning.md#rocev2-transport).
 
+## Paired reduce-scatter (`DS41_RING4_PAIRED_RS=1`)
+
+After the MoE matrix product W2, prefill adds the FP32 operands of the four ranks and rounds the sum to BF16. By default every rank sends a quarter to each of the three others, and the quarter for `rank^2` goes through a neighbour's CPU relay. The canonical sum is `((r0 + r1) + (r2 + r3))`, and both inner pairs share a cable, so the relay is not needed:
+
+| Stage | Cable | What travels |
+| :--- | :--- | :--- |
+| 1 | `0 ⇄ 1`, `2 ⇄ 3` | Raw FP32 operands for the partner's quarter and for the quarter that the partner forms pair sums for |
+| on the GPU | | `p01 = r0 + r1` or `p23 = r2 + r3` in FP32 |
+| 2 | `0 ⇄ 3`, `1 ⇄ 2` | The FP32 pair sums |
+| on the GPU | | `p01 + p23` in FP32, then one rounding to BF16 |
+
+- **Output:** the same bytes as without the switch. Nothing is rounded to BF16 before the last sum, and the operand order is kept.
+- **Traffic:** each rank sends 3 quarters. By default it sends 3 and relays 1. The cable between partners still carries 2 quarters each way, as before, so the gain depends on what limits your nodes: up to 25% of the wire time if it is the total per node, little or nothing if it is a single cable. This is arithmetic, not a measurement.
+- **Cost:** five more kernel launches per band, and the proxy waits for the GPU between the two stages. Both stages run in two halves, so they overlap.
+- **Scope:** bands above `DS41_ROCE_PAIRWISE_MIN_BYTES` (512 KiB per rank). Smaller ones, and the CDFP16 exchanges (`DS41_CDFP16_RS`, `DS41_W2_DIRECT_MR_CDFP16`), still use the relay.
+- **Startup:** set it on all four ranks. Ranks that disagree refuse to start. The log says `DS41_RING4_PAIRED_RS=1: prefill reduce-scatters above ...` when it is active. With a switch or three nodes it does nothing.
+- **State:** checked with host tests, and with the kernels in a CPU emulator. It has not run on a GPU or a physical ring yet. On one Spark, `make test-ring4-paired-rs-gpu` checks the kernels. Compare prefill speed with and without it before you keep it on.
+
 ## Opt-in low-CPU and power tuning
 
 By default, host polling loops spin for lowest latency (`DS41_HOST_WFET=0`, `DS41_RING_RSAG_HELPER_SPIN_MS=50`, `DS41_DECODE_BLOCKING_SYNC=0`). On switchless `ring4` or thermally constrained clusters where lower host CPU utilization and power draw matter more than a small wake-up latency trade-off, add these opt-in variables to `DS41_ENV` (timing-only, `0-ULP` bit-identical output):

@@ -35,6 +35,7 @@
 #include "ds41_engram_read_rings.hpp"
 #include "ds41_gb10_affinity.hpp"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_ring4_paired_rs.hpp"
 #include "ds41_mesh3.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_policy.hpp"
