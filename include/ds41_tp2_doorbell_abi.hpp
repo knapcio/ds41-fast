@@ -62,7 +62,9 @@ inline constexpr uint32_t kTp2DoorbellMaxPromotions = 100u;  // 100 x 32 B = 3,2
 // Mirrors ds41::comm::kRingStatusTransportFailed (= 3u) without pulling in ring headers.
 inline constexpr uint32_t kTp2RingStatusTransportFailed = 3u;
 
-// Uniform 9.000 MiB raw-UE8M0 expert blob geometry (shared by packer, kernels, and NVMe proxy).
+// Uniform 9.000 MiB Role-Major W13/W2 raw-UE8M0 expert blob geometry (packer, kernels, NVMe proxy).
+//   W13 block (6.000 MiB = 48 x 128 KiB): [W1, W3, S1, S3, 24 KiB zero pad]
+//   W2  block (3.000 MiB = 24 x 128 KiB): [W2, S2, 12 KiB zero tail pad]
 inline constexpr size_t kTp2AbiW1Bytes        = 2949120u; // [1152, 2560] MXFP4
 inline constexpr size_t kTp2AbiW3Bytes        = 2949120u; // [1152, 2560] MXFP4
 inline constexpr size_t kTp2AbiW2Bytes        = 2949120u; // [5120,  576] MXFP4
@@ -70,19 +72,27 @@ inline constexpr size_t kTp2AbiS1Bytes        =  184320u; // [1152,  160] UE8M0
 inline constexpr size_t kTp2AbiS3Bytes        =  184320u; // [1152,  160] UE8M0
 inline constexpr size_t kTp2AbiS2Bytes        =  184320u; // [5120,   36] UE8M0
 inline constexpr size_t kTp2AbiOffW1          = 0u;
-inline constexpr size_t kTp2AbiOffW3          = kTp2AbiOffW1 + kTp2AbiW1Bytes;    // 2,949,120 B
-inline constexpr size_t kTp2AbiOffW2          = kTp2AbiOffW3 + kTp2AbiW3Bytes;    // 5,898,240 B
-inline constexpr size_t kTp2AbiOffS1          = kTp2AbiOffW2 + kTp2AbiW2Bytes;    // 8,847,360 B
-inline constexpr size_t kTp2AbiOffS3          = kTp2AbiOffS1 + kTp2AbiS1Bytes;    // 9,031,680 B
-inline constexpr size_t kTp2AbiOffS2          = kTp2AbiOffS3 + kTp2AbiS3Bytes;    // 9,216,000 B
-inline constexpr size_t kTp2AbiRawRecordBytes = kTp2AbiOffS2 + kTp2AbiS2Bytes;    // 9,400,320 B
-inline constexpr size_t kTp2AbiSlotStrideBytes = 9u * 1024u * 1024u;              // 9,437,184 B
+inline constexpr size_t kTp2AbiOffW3          = kTp2AbiOffW1 + kTp2AbiW1Bytes;    // 2,949,120 B (64 KiB TMA)
+inline constexpr size_t kTp2AbiOffS1          = kTp2AbiOffW3 + kTp2AbiW3Bytes;    // 5,898,240 B (64 KiB / 4 KiB)
+inline constexpr size_t kTp2AbiOffS3          = kTp2AbiOffS1 + kTp2AbiS1Bytes;    // 6,082,560 B (4 KiB)
+inline constexpr size_t kTp2AbiW13BlockBytes  = 6u * 1024u * 1024u;               // 6,291,456 B (6.000 MiB = 48 x 128 KiB)
+inline constexpr size_t kTp2AbiW13PadBytes    = kTp2AbiW13BlockBytes - (kTp2AbiOffS3 + kTp2AbiS3Bytes); // 24,576 B
+inline constexpr size_t kTp2AbiOffW2          = kTp2AbiW13BlockBytes;             // 6,291,456 B (1 MiB / 64 KiB TMA)
+inline constexpr size_t kTp2AbiOffS2          = kTp2AbiOffW2 + kTp2AbiW2Bytes;    // 9,240,576 B (64 KiB / 4 KiB)
+inline constexpr size_t kTp2AbiRawRecordBytes = kTp2AbiOffS2 + kTp2AbiS2Bytes;    // 9,424,896 B (Role-Major payload)
+inline constexpr size_t kTp2AbiW2BlockBytes   = 3u * 1024u * 1024u;               // 3,145,728 B (3.000 MiB = 24 x 128 KiB)
+inline constexpr size_t kTp2AbiSlotStrideBytes = 9u * 1024u * 1024u;              // 9,437,184 B (9.000 MiB = 72 x 128 KiB)
 
 static_assert(kTp2DoorbellNumLayers == 40u);
 static_assert(kTp2DoorbellNumExperts == 384u);
 static_assert(kTp2DoorbellBitmapWords == 6u);
-static_assert(kTp2AbiRawRecordBytes == 9400320u);
+static_assert(kTp2AbiOffW1 == 0u && kTp2AbiOffW3 == 2949120u &&
+              kTp2AbiOffS1 == 5898240u && kTp2AbiOffS3 == 6082560u &&
+              kTp2AbiOffW2 == 6291456u && kTp2AbiOffS2 == 9240576u);
+static_assert(kTp2AbiW13PadBytes == 24576u);
+static_assert(kTp2AbiRawRecordBytes == 9424896u);
 static_assert(kTp2AbiSlotStrideBytes == 9437184u);
+static_assert(kTp2AbiW13BlockBytes + kTp2AbiW2BlockBytes == kTp2AbiSlotStrideBytes);
 
 enum Tp2DoorbellFault : uint32_t {
     kTp2FaultNone    = 0u,

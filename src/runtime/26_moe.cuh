@@ -215,15 +215,30 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
     float* d_moe_out,
     std::string* err_out
 ) {
+    auto poison_on_tp2_fault = [&]() noexcept {
+        if (tp2_gpu_fault_host_ != nullptr &&
+            __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE) == ds41::tp2::kTp2FaultNone) {
+            __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultIoError, __ATOMIC_RELEASE);
+        }
+        if (comm_.ring_fault_host != nullptr) {
+            __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+        }
+        if (comm_.abort_transport) {
+            comm_.abort_transport();
+        } else if (comm_.poison_ring) {
+            comm_.poison_ring();
+        }
+    };
     if (layer_id < 0 || layer_id >= kNumLayers || I_rank != ds41::tp2_split_moe::kTp2InterRank) {
         if (err_out) *err_out = "TP=2 offload MoE invalid layer_id or expert width";
         return false;
     }
     if (tp2_is_faulted()) {
+        poison_on_tp2_fault();
         if (err_out) *err_out = "TP=2 NVMe offload is faulted (fail-closed) at layer " + std::to_string(layer_id);
         return false;
     }
-    if (!tp2_slot_table_dev_ || !tp2_doorbell_dev_ || !tp2_doorbell_host_ || !d_tp2_partials_) {
+    if (!tp2_slot_table_dev_ || !tp2_doorbell_dev_ || !tp2_doorbell_host_ || !tp2_gpu_fault_dev_ || !d_tp2_partials_) {
         if (err_out) *err_out = "TP=2 offload device tables not initialized";
         return false;
     }
@@ -260,7 +275,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 tp2_doorbell_dev_, d_tp2_req_seq_,
                 M, static_cast<uint32_t>(layer_id),
                 ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u, tp2_step_id_,
-                /*always_notify_lru=*/true, stream_, d_tp2_fault_,
+                /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
                 ds41::tp2::kTp2DoorbellFlagNone),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
@@ -275,7 +290,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
                 tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                d_tp2_num_cold_, d_tp2_fault_, stream_, 200000000u, nullptr),
+                d_tp2_num_cold_, tp2_gpu_fault_dev_, stream_, 200000000u, comm_.ring_fault_dev),
                 "tp2 wait_cold", err_out)) {
             return false;
         }
@@ -290,12 +305,12 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         if (!finish_shared()) return false;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                 run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
-                M, H, stream_, /*discard_partials_l2=*/true, d_tp2_fault_),
+                M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
                 "tp2 canonical_combine_f32", err_out)) {
             return false;
         }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_promote_staging_to_resident(
-                tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_, d_tp2_fault_,
+                tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_, tp2_gpu_fault_dev_,
                 /*hot_slot_ptrs=*/nullptr, d_cold_ptrs_mut, d_tp2_promo_barrier_,
                 static_cast<uint32_t>(layer_id), stream_,
                 ds41::tp2_split_moe::kTp2SlotStrideBytes, /*grid_ctas=*/1,
@@ -313,10 +328,15 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         const uint64_t t0_ns = ds41::tp2::steady_now_ns();
         while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
             if (tp2_is_faulted()) {
+                poison_on_tp2_fault();
                 if (err_out) *err_out = "TP=2 NVMe proxy faulted before prefill cold sweep";
                 return false;
             }
             if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+                if (tp2_gpu_fault_host_ != nullptr) {
+                    __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+                }
+                poison_on_tp2_fault();
                 if (err_out) *err_out = "TP=2 NVMe proxy quiesce timeout before prefill cold sweep";
                 return false;
             }
@@ -385,6 +405,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         ds41::tp2::PrefillSweepPlan plan{};
         if (!tp2_prefill_ctrl_.plan_layer_sweep(
                 static_cast<uint32_t>(layer_id), active_u16.data(), active_u16.size(), plan)) {
+            poison_on_tp2_fault();
             if (err_out) *err_out = "PrefillColdBankController::plan_layer_sweep failed";
             return false;
         }
@@ -404,6 +425,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         // Kick off chunk 0 async NVMe read into bank 0 BEFORE hot-expert GPU compute (full overlap!).
         if (plan.num_chunks > 0u) {
             if (!tp2_prefill_ctrl_.start_chunk_async(plan, 0u, 0u, bank_h[0])) {
+                poison_on_tp2_fault();
                 if (err_out) *err_out = "PrefillColdBankController::start_chunk_async(0) failed";
                 return false;
             }
@@ -445,6 +467,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             const uint32_t next_bank = (chunk + 1u) & 1u;
 
             if (!tp2_prefill_ctrl_.finish_chunk_async(bank_h[cur_bank])) {
+                poison_on_tp2_fault();
                 if (err_out) *err_out = "PrefillColdBankController::finish_chunk_async failed";
                 return false;
             }
@@ -456,6 +479,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     }
                 }
                 if (!tp2_prefill_ctrl_.start_chunk_async(plan, chunk + 1u, next_bank, bank_h[next_bank])) {
+                    poison_on_tp2_fault();
                     if (err_out) *err_out = "PrefillColdBankController::start_chunk_async(next) failed";
                     return false;
                 }
@@ -469,6 +493,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 if (e < kNumRoutedExperts && eid_to_ei[e] >= 0) {
                     const uint8_t* ptr = tp2_prefill_ctrl_.bank_expert_ptr(cur_bank, e);
                     if (!ptr) {
+                        poison_on_tp2_fault();
                         if (err_out) *err_out = "PrefillColdBankController returned null bank expert ptr";
                         return false;
                     }
@@ -511,7 +536,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         float* const win_out_ptr      = d_moe_out + static_cast<size_t>(m0) * H;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                 win_sh_ptr, d_tp2_partials_, win_out_ptr,
-                sub_m, H, stream_, /*discard_partials_l2=*/true, d_tp2_fault_),
+                sub_m, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
                 "tp2 pf canonical_combine_f32", err_out)) {
             return false;
         }

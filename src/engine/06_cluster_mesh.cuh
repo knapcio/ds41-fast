@@ -1483,6 +1483,14 @@ public:
         hooks.vision_roce_is_ring4 = sparknet_ring4();
         hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         hooks.abort_transport           = [this]() noexcept { this->abort_after_vision_fault(); };
+        if (ring_alloc_.is_allocated()) {
+            if (auto* hc = ring_alloc_.control_host()) {
+                hooks.ring_fault_host = &hc->fault;
+            }
+            if (auto* dc = ring_alloc_.control_dev()) {
+                hooks.ring_fault_dev = &dc->fault;
+            }
+        }
         // Three ranks have no host-sync BF16 AllGather to fall back to, so they need the ring one.
         if (world_size_ == 4 || (tp_policy_.gpu_ring && ring_direct_active() && ring_decode_ag_enabled_)) {
             hooks.allgather_bf16 = [this](

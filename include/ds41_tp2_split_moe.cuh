@@ -94,19 +94,23 @@ inline constexpr size_t kTp2S1Bytes        = static_cast<size_t>(kTp2InterRank) 
 inline constexpr size_t kTp2S3Bytes        = kTp2S1Bytes;                                            //   184,320 B
 inline constexpr size_t kTp2S2Bytes        = static_cast<size_t>(kTp2Hidden) * kTp2KBlksI;          //   184,320 B
 
-// Contiguous 4 KiB-aligned offsets inside a physical 9.000 MiB streaming slot.
+// Role-Major W13/W2 offsets inside a physical 9.000 MiB streaming slot:
+//   W13 (6.000 MiB = 48 x 128 KiB = 6 x 8 SQEs): [W1, W3, S1, S3, 24 KiB zero pad]
+//   W2  (3.000 MiB = 24 x 128 KiB = 3 x 8 SQEs): [W2, S2, 12 KiB zero tail pad]
 inline constexpr size_t kTp2OffW1          = 0u;
-inline constexpr size_t kTp2OffW3          = kTp2OffW1 + kTp2W1Bytes;    // 2,949,120 B
-inline constexpr size_t kTp2OffW2          = kTp2OffW3 + kTp2W3Bytes;    // 5,898,240 B
-inline constexpr size_t kTp2OffS1          = kTp2OffW2 + kTp2W2Bytes;    // 8,847,360 B
-inline constexpr size_t kTp2OffS3          = kTp2OffS1 + kTp2S1Bytes;    // 9,031,680 B
-inline constexpr size_t kTp2OffS2          = kTp2OffS3 + kTp2S3Bytes;    // 9,216,000 B
-inline constexpr size_t kTp2RawRecordBytes = kTp2OffS2 + kTp2S2Bytes;    // 9,400,320 B
+inline constexpr size_t kTp2OffW3          = kTp2OffW1 + kTp2W1Bytes;    // 2,949,120 B (64 KiB TMA)
+inline constexpr size_t kTp2OffS1          = kTp2OffW3 + kTp2W3Bytes;    // 5,898,240 B (64 KiB / 4 KiB)
+inline constexpr size_t kTp2OffS3          = kTp2OffS1 + kTp2S1Bytes;    // 6,082,560 B (4 KiB)
+inline constexpr size_t kTp2W13BlockBytes  = 6u * 1024u * 1024u;         // 6,291,456 B (6.000 MiB)
+inline constexpr size_t kTp2W13PadBytes    = kTp2W13BlockBytes - (kTp2OffS3 + kTp2S3Bytes); // 24,576 B
+inline constexpr size_t kTp2OffW2          = kTp2W13BlockBytes;          // 6,291,456 B (1 MiB / 64 KiB TMA)
+inline constexpr size_t kTp2OffS2          = kTp2OffW2 + kTp2W2Bytes;    // 9,240,576 B (64 KiB / 4 KiB)
+inline constexpr size_t kTp2RawRecordBytes = kTp2OffS2 + kTp2S2Bytes;    // 9,424,896 B (Role-Major payload)
 
 // Padded physical slot stride: 9.000 MiB = 72 x 128 KiB = 9 x (8 x 128 KiB) mod-8 IRQ-coalesced.
 inline constexpr size_t kTp2NvmeMdtsBytes   = 128u * 1024u;
 inline constexpr size_t kTp2SlotStrideBytes = 9u * 1024u * 1024u;        // 9,437,184 B
-inline constexpr size_t kTp2SlotPadBytes    = kTp2SlotStrideBytes - kTp2RawRecordBytes; // 36,864 B
+inline constexpr size_t kTp2SlotPadBytes    = kTp2SlotStrideBytes - kTp2RawRecordBytes; // 12,288 B
 inline constexpr int    kTp2MdtsChunksPerSlot = static_cast<int>(kTp2SlotStrideBytes / kTp2NvmeMdtsBytes); // 72
 
 // Slab split cap: 112 slots x 9 MiB = 1,008 MiB < 1 GiB (4 slabs cover all 384 experts/layer).
@@ -119,9 +123,12 @@ inline constexpr int    kTp2PrefillBankHalfSlots  = 64;
 inline constexpr int    kTp2PrefillBankTotalSlots = 2 * kTp2PrefillBankHalfSlots; // 128 slots = 1,152 MiB
 inline constexpr float  kTp2PrefillSparseRatio    = 0.25f;
 
-static_assert(kTp2OffW1 % 4096u == 0u && kTp2OffW3 % 4096u == 0u && kTp2OffW2 % 4096u == 0u);
+static_assert(kTp2OffW1 % 65536u == 0u && kTp2OffW3 % 65536u == 0u && kTp2OffW2 % 65536u == 0u);
+static_assert(kTp2OffW2 == 6291456u && (kTp2OffW2 % kTp2NvmeMdtsBytes) == 0u);
 static_assert(kTp2OffS1 % 4096u == 0u && kTp2OffS3 % 4096u == 0u && kTp2OffS2 % 4096u == 0u);
-static_assert(kTp2RawRecordBytes == 9400320u);
+static_assert(kTp2W13PadBytes == 24576u);
+static_assert(kTp2RawRecordBytes == 9424896u);
+static_assert(kTp2SlotPadBytes == 12288u);
 static_assert(kTp2SlotStrideBytes == 9437184u);
 static_assert(kTp2SlotStrideBytes >= kTp2RawRecordBytes);
 static_assert(kTp2SlotStrideBytes % kTp2NvmeMdtsBytes == 0u);
@@ -593,9 +600,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
 
     __shared__ uint64_t sm_hot_bm[kTp2BitmapWords];
     __shared__ uint64_t sm_cold_bm[kTp2BitmapWords];
-    __shared__ int32_t  sm_n_hot;
     __shared__ int32_t  sm_n_cold;
-    __shared__ int32_t  sm_n_misses;
 
     if (tid < kTp2BitmapWords) {
         sm_hot_bm[tid] = 0ull;
@@ -633,9 +638,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
                 if (staged == nullptr) ++nm;
             }
         }
-        sm_n_hot = nh;
         sm_n_cold = nc;
-        sm_n_misses = nm;
         *d_num_hot = nh;
         *d_num_cold = nc;
         if (d_num_nvme_misses != nullptr) *d_num_nvme_misses = nm;
@@ -685,7 +688,13 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
             }
 
             if (bp_fault != kTp2FaultNone) {
-                if (d_fault_out != nullptr) *d_fault_out = bp_fault;
+                if (d_fault_out != nullptr) {
+                    detail::atomic_or_sys_u32(d_fault_out, bp_fault);
+                }
+                if (doorbell != nullptr) {
+                    detail::atomic_or_sys_u32(&doorbell->fault, bp_fault);
+                }
+                detail::fence_acq_rel_sys();
                 *d_num_cold = 0;
                 sm_n_cold = 0;
                 if (d_wait_required != nullptr) *d_wait_required = 1u;
@@ -746,7 +755,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
 //      collectives abort cleanly instead of hanging or reducing stale data!
 // ============================================================================
 static __global__ void rt_tp2_wait_cold_kernel(
-    const Tp2DoorbellAbi* __restrict__ doorbell,
+    Tp2DoorbellAbi* __restrict__ doorbell,
     const uint64_t* __restrict__ d_req_seq_state,
     const uint32_t* __restrict__ d_wait_required,
     int32_t* __restrict__ d_num_cold,
@@ -757,7 +766,12 @@ static __global__ void rt_tp2_wait_cold_kernel(
     if (threadIdx.x != 0) return;
 
     auto fail_closed = [&](uint32_t f) {
-        if (d_fault_out != nullptr) *d_fault_out = f;
+        if (d_fault_out != nullptr) {
+            detail::atomic_or_sys_u32(d_fault_out, f);
+        }
+        if (doorbell != nullptr) {
+            detail::atomic_or_sys_u32(&doorbell->fault, f);
+        }
         // Fail-closed: suppress Phase B compute on corrupted/timed-out cold reads.
         if (d_num_cold != nullptr) *d_num_cold = 0;
         if (d_ring_fault != nullptr) {
@@ -1778,7 +1792,7 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
 }
 
 inline cudaError_t launch_tp2_wait_cold(
-    const Tp2DoorbellAbi* doorbell,
+    Tp2DoorbellAbi* doorbell,
     const uint64_t* d_req_seq_state,
     const uint32_t* d_wait_required,
     int32_t* d_num_cold,

@@ -961,6 +961,14 @@ bool Ds41Tp4Runtime::forward_tokens(
                 !seed_dspark_window_from_taps_dev(d_batch_taps_, slot_ids, positions, M, err_out) ||
                 !check_cuda(cudaEventSynchronize(ev_auto_seed_out_), tag, err_out)) return false;
         } else if (!sync_decode_output_stream(tag, err_out)) return false;
+        if (tp2_offload_active_ && tp2_is_faulted()) {
+            if (comm_.ring_fault_host != nullptr) {
+                __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            }
+            if (comm_.poison_ring) comm_.poison_ring();
+            if (err_out) *err_out = "TP=2 NVMe offload fault latched during forward_tokens (fail-closed)";
+            return false;
+        }
         if (stages) {
             const auto t = p36a::summarize(h_stage_stamps_, cfg_.start_layer, cfg_.end_layer);
             if (t.valid && cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers) {
@@ -4843,6 +4851,14 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             return fail_after_kv_mutation();
         }
         if (!check_cuda(cudaStreamSynchronize(stream_), "sync forward_tokens_paired_32k", err_out)) {
+            return fail_after_kv_mutation();
+        }
+        if (tp2_offload_active_ && tp2_is_faulted()) {
+            if (comm_.ring_fault_host != nullptr) {
+                __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            }
+            if (comm_.poison_ring) comm_.poison_ring();
+            if (err_out) *err_out = "TP=2 NVMe offload fault latched during forward_tokens_paired_32k (fail-closed)";
             return fail_after_kv_mutation();
         }
         log_pair_times();

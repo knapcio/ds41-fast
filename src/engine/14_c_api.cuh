@@ -3,25 +3,6 @@
 #error "src/engine/14_c_api.cuh must only be included from src/ds41_engine.cu"
 #endif
 
-namespace {
-template <typename T, typename = void>
-struct HasTp2ResidencyDigestField : std::false_type {};
-
-template <typename T>
-struct HasTp2ResidencyDigestField<
-    T, std::void_t<decltype(std::declval<T&>().tp2_residency_digest_u64)>> : std::true_type {};
-
-template <typename AgreeT>
-inline void apply_tp2_residency_digest(AgreeT& agree, uint64_t tp2_res_digest) noexcept {
-    if constexpr (HasTp2ResidencyDigestField<AgreeT>::value) {
-        agree.tp2_residency_digest_u64 = tp2_res_digest;
-    } else {
-        agree.binary_digest_u64 = fnv1a_update(
-            agree.binary_digest_u64, &tp2_res_digest, sizeof(tp2_res_digest));
-    }
-}
-} // namespace
-
 // ============================================================================
 // Exported C ABI (`ds41_fast.h`)
 // ============================================================================
@@ -373,13 +354,26 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->startup_digest = h;
 
             // Bind zero-copy weights (accept full 40-layer packs AND partial packs for testing!)
+            std::string tp2_expb_arg;
+            if (cfg->world_size == 2u) {
+                const char* env_expb = std::getenv("DS41_TP2_EXPERTS_BIN");
+                const std::string cand = ds41::runtime::tp2_stage_a::resolve_tp2_experts_bin_path(
+                    cfg->pack_path ? std::string(cfg->pack_path) : std::string{}, env_expb);
+                const bool pack_has_routed = (eng->vmm_loader.find("layers.0.ffn.experts.0.w1.weight") != nullptr);
+                if ((env_expb != nullptr && env_expb[0] != '\0') ||
+                    (!cand.empty() && ::access(cand.c_str(), R_OK) == 0) ||
+                    !pack_has_routed) {
+                    tp2_expb_arg = cand;
+                }
+            }
             std::string bind_err;
             if (!eng->tp4_weights.bind_from_pack(
                     eng->vmm_loader,
                     static_cast<int>(cfg->rank),
                     static_cast<int>(cfg->world_size),
                     /*require_all_40=*/false,
-                    &bind_err)) {
+                    &bind_err,
+                    tp2_expb_arg)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u bind_from_pack failed: %s\n",
                              cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
@@ -596,6 +590,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             fcfg.end_layer = end_layer;
             fcfg.run_embed = eng->tp4_weights.embed_weight().valid();
             fcfg.run_lm_head = eng->tp4_weights.final_norm().valid() && eng->tp4_weights.head_weight().valid();
+            fcfg.tp2_experts_bin_path = eng->tp4_weights.tp2_experts_bin_path();
 
             ds41::runtime::Tp4CommHooks comm_hooks = eng->cluster.make_comm_hooks();
             ds41::runtime::EngramRuntimeProvider engram_prov = eng->engram_store.make_provider();
@@ -1270,7 +1265,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64 = fnv1a_update(
                         local_agree.binary_digest_u64, &quad_rail, sizeof(quad_rail));
                     const uint64_t tp2_res_digest = eng->tp4_runtime.tp2_residency_digest_u64();
-                    apply_tp2_residency_digest(local_agree, tp2_res_digest);
+                    ds41::apply_tp2_residency_startup_agreement(local_agree, tp2_res_digest);
                 }
                 // DS41_RING4_AG_MIN_BYTES, DS41_RING4_AG_WAVE_KB: path and wave count of a byte all-gather. Off adds nothing.
                 local_agree.binary_digest_u64 = ds41::comm::ring4_ag_fold_startup_agreement(
@@ -3651,6 +3646,7 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                 // fail_fatal() immediately poisons transport and returns DS41_ERR_INTERNAL to Rust
                 // BEFORE any background Engram thread drain (deferred to ordered destroy()).
                 bool forward_ok = true;
+                bool workers_entered_forward = false;
                 {
                     engine->engram_store.start_prefetch_for_batch(
                         slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
@@ -3664,9 +3660,12 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                                 slot_ids.data(), token_ids.data(), positions.data(), nullptr, chunk,
                                 /*flags=*/4u, /*prompt_total_len=*/0u)) {
                             forward_ok = false;
+                        } else {
+                            workers_entered_forward = true;
                         }
                     }
                     if (forward_ok) {
+                        nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
                         ds41::runtime::ForwardOutput fout{};
                         fout.skip_lm_head = true;
                         std::string ferr;
@@ -3676,6 +3675,10 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                             std::fprintf(stderr, "[ds41_engine] prompt_logprobs forward_tokens failed: %s\n", ferr.c_str());
                             forward_ok = false;
                         }
+                    }
+                    if (!engine->cluster.is_active() || workers_entered_forward) {
+                        const bool tp2_vote_ok = tp2_post_step_fault_vote_locked(engine, forward_ok);
+                        forward_ok = forward_ok && tp2_vote_ok;
                     }
                     if (forward_ok) {
                         pf_guard.mark_success_preserve_lookahead();

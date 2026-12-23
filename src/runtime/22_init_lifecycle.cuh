@@ -2021,7 +2021,7 @@ bool Ds41Tp4Runtime::init(
     }
     // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when SP can run && M>=8192)
     // so the very first PF_16K/PF_32K call never pays a ~900 ms cold lazy-cudaMalloc stall!
-    if (split_prefill_ok() && cfg_.max_batch_tokens >= 8192) {
+    if (split_prefill_ok() && cfg_.max_batch_tokens >= 8192 && !weights_->tp2_offload_active()) {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
         pp_cfg.world_size = weights_->world_size();
         pp_cfg.total_tokens = cfg_.max_batch_tokens;
@@ -2209,7 +2209,15 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
         return false;
     }
 
-    if (!ds41::tp2::load_expb_index(expb_path, tp2_expb_index_, ds41::tp2::ExpbValidateOptions{}, err_out)) {
+    ds41::tp2::ExpbValidateOptions vopts{};
+    vopts.expected_world_size        = 2u;
+    vopts.expected_rank              = static_cast<uint32_t>(weights_->rank());
+    vopts.expected_checkpoint_sha256 = weights_->checkpoint_sha256();
+    vopts.require_mod8_align         = true;
+    vopts.require_tp2_9mib_geometry  = true;
+    vopts.use_o_direct               = true;
+    vopts.allow_buffered_fallback    = true;
+    if (!ds41::tp2::load_expb_index(expb_path, tp2_expb_index_, vopts, err_out)) {
         return false;
     }
     if (!tp2_stage_a::validate_expb_for_tp2_runtime(tp2_expb_index_, weights_->rank(), err_out)) {
@@ -2233,8 +2241,16 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
     }
 
     const uint32_t avg_cap = tp2_stage_a::resolve_tp2_avg_cap(std::getenv("DS41_TP2_AVG_CAP"));
-    tp2_staging_slots_      = tp2_stage_a::resolve_tp2_staging_slots(std::getenv("DS41_TP2_STAGING_SLOTS"));
+    tp2_staging_slots_      = tp2_stage_a::resolve_tp2_staging_slots(
+        std::getenv("DS41_TP2_STAGING_SLOTS"), tp2_stage_a::kDefaultModeBStagingSlots);
     tp2_prefill_bank_slots_ = tp2_stage_a::resolve_tp2_prefill_bank_slots(std::getenv("DS41_TP2_PREFILL_BANK_SLOTS"));
+
+    const int partials_cap_cfg = static_cast<int>(tp2_stage_a::resolve_clamped_u32_env(
+        std::getenv("DS41_TP2_PARTIALS_MAX_M"),
+        static_cast<uint32_t>(tp2_stage_a::kDefaultPartialsMaxM),
+        static_cast<uint32_t>(kDecodeGraphMaxM),
+        static_cast<uint32_t>(std::max(kDecodeGraphMaxM, cfg_.max_batch_tokens))));
+    tp2_partials_max_m_ = std::max(kDecodeGraphMaxM, std::min(cfg_.max_batch_tokens, partials_cap_cfg));
 
     std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
     uint32_t min_cap = 0u;
@@ -2249,6 +2265,29 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
     uint32_t active_slabs = 0u;
     if (!ds41::tp2::plan_mode_b_layer_slab_sizes(caps, slot_bytes, slab_bytes, &active_slabs)) {
         if (err_out) *err_out = "plan_mode_b_layer_slab_sizes failed (slab > 1 GiB)";
+        return false;
+    }
+
+    // Fail-closed RAM pre-check against live MemAvailable + hard OS floor (>= 3072 MiB)
+    // BEFORE cuMemCreate so tight-RAM boots never OOM and emit exact DS41_TP2_AVG_CAP guidance.
+    const size_t partials_bytes =
+        static_cast<size_t>(tp2_partials_max_m_) * static_cast<size_t>(kTopK) *
+        static_cast<size_t>(kHiddenSize) * sizeof(float);
+    uint64_t total_resident_bytes = 0ULL;
+    for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
+        for (uint32_t k = 0u; k < ds41::tp2::kSlabsPerLayer; ++k) {
+            total_resident_bytes += slab_bytes[l][k];
+        }
+    }
+    const uint64_t aux_tp2_bytes =
+        static_cast<uint64_t>(tp2_staging_slots_) * slot_bytes +
+        static_cast<uint64_t>(ds41::tp2::kPrefillScratchBanks) * static_cast<uint64_t>(tp2_prefill_bank_slots_) * slot_bytes +
+        static_cast<uint64_t>(partials_bytes) + ds41::tp2::kPageBytes;
+    const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
+    uint32_t rec_avg_cap = avg_cap;
+    if (!tp2_stage_a::check_tp2_mem_budget(
+            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes,
+            slot_bytes, avg_cap, &rec_avg_cap, err_out)) {
         return false;
     }
 
@@ -2285,7 +2324,7 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
         return false;
     }
 
-    // Coherent GPU<->CPU doorbell & split slot pointer tables via cudaHostAllocMapped
+    // Coherent GPU<->CPU doorbell, split slot pointer tables, and GPU watchdog fault latch via cudaHostAllocMapped
     if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&tp2_doorbell_host_),
                                   sizeof(ds41::tp2::Tp2DoorbellAbi), cudaHostAllocMapped),
                     "tp2_doorbell_host", err_out) ||
@@ -2297,20 +2336,20 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
                     "tp2_slot_table_host", err_out) ||
         !check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void**>(&tp2_slot_table_dev_),
                                              tp2_slot_table_host_, 0),
-                    "tp2_slot_table_dev", err_out)) {
+                    "tp2_slot_table_dev", err_out) ||
+        !check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&tp2_gpu_fault_host_),
+                                  sizeof(uint32_t), cudaHostAllocMapped),
+                    "tp2_gpu_fault_host", err_out) ||
+        !check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void**>(&tp2_gpu_fault_dev_),
+                                             tp2_gpu_fault_host_, 0),
+                    "tp2_gpu_fault_dev", err_out)) {
         return false;
     }
     new (tp2_doorbell_host_) ds41::tp2::Tp2DoorbellAbi{};
     new (tp2_slot_table_host_) ds41::tp2::Tp2SplitSlotTable{};
+    __atomic_store_n(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultNone, __ATOMIC_RELEASE);
 
     // Device & pinned scratch for TP=2 Split-MoE decode and prefill cold bank sweeps
-    const int partials_cap_cfg = static_cast<int>(tp2_stage_a::resolve_clamped_u32_env(
-        std::getenv("DS41_TP2_PARTIALS_MAX_M"),
-        static_cast<uint32_t>(tp2_stage_a::kDefaultPartialsMaxM),
-        static_cast<uint32_t>(kDecodeGraphMaxM),
-        static_cast<uint32_t>(std::max(kDecodeGraphMaxM, cfg_.max_batch_tokens))));
-    tp2_partials_max_m_ = std::max(kDecodeGraphMaxM, std::min(cfg_.max_batch_tokens, partials_cap_cfg));
-
     auto alloc_dev_z = [&](auto** ptr, size_t bytes, const char* tag) -> bool {
         if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(ptr), bytes), tag, err_out)) return false;
         return check_cuda(cudaMemset(*ptr, 0, bytes), tag, err_out);
@@ -2320,12 +2359,8 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
     };
 
     const size_t mask_bytes = (static_cast<size_t>(std::max(cfg_.max_batch_tokens, 1)) + 3u) & ~static_cast<size_t>(3u);
-    const size_t partials_bytes =
-        static_cast<size_t>(tp2_partials_max_m_) * static_cast<size_t>(kTopK) *
-        static_cast<size_t>(kHiddenSize) * sizeof(float);
 
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
-        !alloc_dev_z(&d_tp2_fault_,         sizeof(uint32_t), "d_tp2_fault") ||
         !alloc_dev_z(&d_tp2_req_seq_,       sizeof(uint64_t), "d_tp2_req_seq") ||
         !alloc_dev_z(&d_tp2_wait_req_,      sizeof(uint32_t), "d_tp2_wait_req") ||
         !alloc_dev_z(&d_tp2_promo_barrier_, sizeof(uint32_t), "d_tp2_promo_barrier") ||
@@ -2466,7 +2501,7 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
                          /*slot_table=*/nullptr,
                          tp2_pool_backing_,
                          tp2_slot_table_host_,
-                         /*ring_fault_ptr=*/nullptr)) {
+                         comm_.ring_fault_host)) {
         if (err_out) *err_out = "Failed initializing Tp2NvmeProxy";
         return false;
     }
@@ -2550,7 +2585,6 @@ void Ds41Tp4Runtime::destroy_tp2_nvme_offload(bool preserve_gpu_bufs) noexcept {
     }
 
     freep(d_tp2_work_ctrs_);
-    freep(d_tp2_fault_);
     freep(d_tp2_req_seq_);
     freep(d_tp2_wait_req_);
     freep(d_tp2_promo_barrier_);
@@ -2576,6 +2610,8 @@ void Ds41Tp4Runtime::destroy_tp2_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freeh(tp2_doorbell_host_);
     tp2_slot_table_dev_ = nullptr;
     freeh(tp2_slot_table_host_);
+    tp2_gpu_fault_dev_ = nullptr;
+    freeh(tp2_gpu_fault_host_);
 
     if (tp2_experts_fd_ >= 0) {
         ::close(tp2_experts_fd_);

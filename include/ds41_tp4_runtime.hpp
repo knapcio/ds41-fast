@@ -50,8 +50,10 @@ namespace ds41::runtime::tp2_stage_a {
 
 inline constexpr uint32_t kDefaultAvgCap           = 267u; // ~69.5% residency across 40 layers (~93.9 GiB)
 inline constexpr uint32_t kDefaultPrefillBankSlots = 16u;  // 2 x 16 x 9 MiB = 288 MiB double-buffered bank
-inline constexpr uint32_t kDefaultStagingSlots     = ds41::tp2::kDefaultDemandStaging; // 64 x 9 MiB = 576 MiB
+inline constexpr uint32_t kDefaultStagingSlots     = ds41::tp2::kDefaultDemandStaging; // 64 x 9 MiB = 576 MiB (Mode A)
+inline constexpr uint32_t kDefaultModeBStagingSlots = 1u;  // 1 x 9 MiB in Mode B (direct-to-resident; reclaims 567 MiB!)
 inline constexpr int      kDefaultPartialsMaxM     = 2048; // 2048 x 6 x 5120 x 4 B = 240 MiB cap
+inline constexpr uint64_t kDefaultMinFreeRamFloorMiB = 3072ULL; // 3 GiB hard OS/driver floor
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
 // sibling `.ds41` -> `.experts.bin` substitution.
@@ -158,6 +160,42 @@ inline bool compute_stage_a_layer_caps(
     return true;
 }
 
+inline bool check_tp2_mem_budget(
+    uint64_t avail_mib,
+    uint64_t min_free_ram_mib,
+    uint64_t resident_bytes,
+    uint64_t aux_bytes,
+    uint64_t slot_bytes,
+    uint32_t requested_avg_cap,
+    uint32_t* out_recommended_avg_cap = nullptr,
+    std::string* err_out = nullptr
+) {
+    if (out_recommended_avg_cap) *out_recommended_avg_cap = requested_avg_cap;
+    if (avail_mib == 0ULL) return true; // /proc/meminfo unavailable (e.g. non-Linux host tests)
+    const uint64_t floor_mib = std::max<uint64_t>(min_free_ram_mib, kDefaultMinFreeRamFloorMiB);
+    const uint64_t need_bytes = resident_bytes + aux_bytes;
+    const uint64_t need_mib = (need_bytes + (1ULL << 20) - 1ULL) >> 20;
+    if (avail_mib >= floor_mib + need_mib) {
+        return true;
+    }
+    const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t budget_res_mib = (avail_mib > floor_mib + aux_mib)
+        ? (avail_mib - floor_mib - aux_mib)
+        : 0ULL;
+    const uint64_t per_avg_cap_bytes =
+        static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
+    uint32_t rec = static_cast<uint32_t>((budget_res_mib << 20) / per_avg_cap_bytes);
+    if (rec > ds41::tp2::kNumExperts) rec = ds41::tp2::kNumExperts;
+    if (out_recommended_avg_cap) *out_recommended_avg_cap = rec;
+    if (err_out) {
+        *err_out = "TP=2 NVMe offload RAM budget exceeded: MemAvailable=" + std::to_string(avail_mib) +
+                   " MiB < planned=" + std::to_string(need_mib) + " MiB + floor=" + std::to_string(floor_mib) +
+                   " MiB (requested avg_cap=" + std::to_string(requested_avg_cap) +
+                   "; set DS41_TP2_AVG_CAP=" + std::to_string(rec) + " on ALL ranks)";
+    }
+    return false;
+}
+
 inline uint64_t compute_expb_boot_meta_digest(const ds41::tp2::Ds41ExpbIndex& idx) noexcept {
     uint64_t h = 14695981039346656037ULL;
     auto mix_bytes = [&](const uint8_t* p, size_t n) noexcept {
@@ -249,18 +287,25 @@ struct Tp2EwmaTracker {
         last_step_id = step_id;
     }
 
+    bool  is_initialized() const noexcept { return initialized; }
     float rate() const noexcept { return ewma; }
+    float observed_rate_or_neg1() const noexcept { return initialized ? ewma : -1.0f; }
 };
 
 inline bool check_tp2_faulted(
     bool proxy_faulted,
     bool uring_faulted,
     bool prefill_uring_faulted,
-    const ds41::tp2::Tp2DoorbellAbi* doorbell_host
+    const ds41::tp2::Tp2DoorbellAbi* doorbell_host,
+    const uint32_t* gpu_fault_host = nullptr
 ) noexcept {
     if (proxy_faulted || uring_faulted || prefill_uring_faulted) return true;
     if (doorbell_host != nullptr &&
         doorbell_host->load_fault_acquire() != ds41::tp2::kTp2FaultNone) {
+        return true;
+    }
+    if (gpu_fault_host != nullptr &&
+        __atomic_load_n(gpu_fault_host, __ATOMIC_ACQUIRE) != ds41::tp2::kTp2FaultNone) {
         return true;
     }
     return false;
@@ -457,9 +502,6 @@ enum class RingArSite : uint32_t; // ds41_gpu_direct_ring.hpp
 
 #include "ds41_decode_attn_swa.hpp"
 #include "ds41_decode_graph.hpp"
-#ifdef __CUDACC__
-#include "ds41_tp2_split_moe.cuh"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -900,6 +942,10 @@ public:
     void set_tp2_experts_bin_path(const std::string& path) { tp2_experts_bin_path_ = path; }
     bool tp2_offload_active() const noexcept { return tp2_offload_active_; }
     const std::string& tp2_experts_bin_path() const noexcept { return tp2_experts_bin_path_; }
+    bool has_checkpoint_sha256() const noexcept { return has_checkpoint_sha256_; }
+    const uint8_t* checkpoint_sha256() const noexcept {
+        return has_checkpoint_sha256_ ? checkpoint_sha256_.data() : nullptr;
+    }
 
     // Direct manual binding helper for standalone unit / single-layer parity tests
     // (does not take ownership of caller's device pointers).
@@ -1015,6 +1061,8 @@ private:
     void* registered_host_slab_ = nullptr;
     bool tp2_offload_active_ = false;
     std::string tp2_experts_bin_path_;
+    bool has_checkpoint_sha256_ = false;
+    std::array<uint8_t, 32> checkpoint_sha256_{};
 };
 
 // ============================================================================
@@ -1596,6 +1644,11 @@ struct Tp4CommHooks {
     // Non-blocking distributed transport abort (poisons ring AND shuts down/closes TCP control
     // sockets) invoked BEFORE failure-path CUDA stream drains so GPU ring waits unblock immediately.
     std::function<void()> abort_transport;
+    // Coherent host/device pointers to GpuDirectRingControl::fault (nullptr when ring inactive).
+    // Wired into TP=2 NVMe proxy & wait_cold watchdog so mid-layer asymmetric NVMe faults immediately
+    // poison the ring control block and unblock peer collectives instead of hanging until timeout.
+    uint32_t* ring_fault_host = nullptr;
+    uint32_t* ring_fault_dev  = nullptr;
     std::function<bool(
         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
         float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask
@@ -2065,9 +2118,11 @@ public:
             tp2_proxy_.is_faulted(),
             tp2_uring_.is_faulted(),
             tp2_prefill_uring_.is_faulted(),
-            tp2_doorbell_host_);
+            tp2_doorbell_host_,
+            tp2_gpu_fault_host_);
     }
-    float tp2_ewma_cold_miss_rate() const noexcept { return tp2_ewma_.rate(); }
+    bool  tp2_ewma_initialized() const noexcept { return tp2_ewma_.is_initialized(); }
+    float tp2_ewma_cold_miss_rate() const noexcept { return tp2_ewma_.observed_rate_or_neg1(); }
     uint32_t tp2_min_layer_cap() const noexcept {
         return tp2_offload_active_ ? tp2_cache_dir_.min_layer_cap() : 0u;
     }
@@ -4810,7 +4865,7 @@ private:
     uint64_t tp2_step_id_             = 1ULL;
     int      tp2_partials_max_m_      = 0;
     uint32_t tp2_prefill_bank_slots_  = tp2_stage_a::kDefaultPrefillBankSlots;
-    uint32_t tp2_staging_slots_       = tp2_stage_a::kDefaultStagingSlots;
+    uint32_t tp2_staging_slots_       = tp2_stage_a::kDefaultModeBStagingSlots;
     tp2_stage_a::Tp2EwmaTracker tp2_ewma_{};
 
     ds41::tp2::Ds41ExpbIndex tp2_expb_index_{};
@@ -4828,15 +4883,16 @@ private:
     ds41::tp2::PrefillColdBankController tp2_prefill_ctrl_{};
     ds41::tp2::Tp2PoolBacking            tp2_pool_backing_{};
 
-    // Mapped coherent GPU<->CPU doorbell & split slot pointer tables (`cudaHostAllocMapped`)
+    // Mapped coherent GPU<->CPU doorbell, split slot pointer tables, and GPU watchdog fault latch (`cudaHostAllocMapped`)
     ds41::tp2::Tp2DoorbellAbi*     tp2_doorbell_host_   = nullptr;
     ds41::tp2::Tp2DoorbellAbi*     tp2_doorbell_dev_    = nullptr;
     ds41::tp2::Tp2SplitSlotTable*  tp2_slot_table_host_ = nullptr;
     ds41::tp2::Tp2SplitSlotTable*  tp2_slot_table_dev_  = nullptr;
+    uint32_t*                      tp2_gpu_fault_host_  = nullptr; // [1]
+    uint32_t*                      tp2_gpu_fault_dev_   = nullptr; // [1]
 
     // Device scratch buffers for TP=2 Split-MoE (decode + prefill cold bank)
     uint32_t*      d_tp2_work_ctrs_     = nullptr; // [12]: [0..3] hot/dec, [4..7] pf bank 0, [8..11] pf bank 1
-    uint32_t*      d_tp2_fault_         = nullptr; // [1]
     uint64_t*      d_tp2_req_seq_       = nullptr; // [1]
     uint32_t*      d_tp2_wait_req_      = nullptr; // [1]
     uint32_t*      d_tp2_promo_barrier_ = nullptr; // [1]

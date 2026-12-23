@@ -56,6 +56,8 @@ STREAM_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB chunk size for huge raw tensors 
 EXPERTS_BIN_MAGIC = b"DS41EXPB"
 EXPERTS_BIN_VERSION = 1
 EXPERTS_BIN_FLAG_SORTED = 1 << 0
+EXPERTS_BIN_FLAG_ROLE_MAJOR = 1 << 1
+EXPERTS_BIN_TMA_ALIGN = 64 * 1024            # 64 KiB TMA alignment (6.000 MiB exact for TP=2 W13!)
 EXPERTS_BIN_MDTS_BYTES = 128 * 1024          # 128 KiB hardware MDTS on GB10 NVMe
 EXPERTS_BIN_MOD8_BLOCK = 8 * EXPERTS_BIN_MDTS_BYTES  # 1,048,576 B (8 x 128 KiB mod-8 IRQ coalescing + 64 KiB TMA)
 TP2_EXPERT_BLOB_STRIDE = 9 * EXPERTS_BIN_MOD8_BLOCK  # 9,437,184 B = 9.000 MiB = 72 x 128 KiB
@@ -336,10 +338,12 @@ def _load_expert_order_map(
 class SplitExpertsBinWriter:
     """Constant-RAM writer for frequency-sorted `rank{r}.experts.bin` (`DS41EXPB` v1).
 
-    Each TP=2 routed expert blob `[w1, w3, w2, s1, s3, s2, pad]` is padded to exact
-    9,437,184 B (9.000 MiB = 72 x 128 KiB = 9 x 8 mod-8 IRQ-coalesced MDTS blocks,
-    64 KiB TMA-aligned for w1/w3/w2, 4 KiB aligned for s1/s3/s2), with a compact header
-    and per-expert SHA-256 digest table for boot-time streaming verification.
+    Each TP=2 routed expert blob uses Role-Major W13/W2 layout:
+      - W13 block (6.000 MiB = 48 x 128 KiB = 6 x 8 SQEs): [w1, w3, s1, s3, 24 KiB zero pad]
+      - W2  block (3.000 MiB = 24 x 128 KiB = 3 x 8 SQEs): [w2, s2, 12 KiB zero tail pad]
+    Total stride is exact 9,437,184 B (9.000 MiB = 72 x 128 KiB = 9 x 8 mod-8 IRQ-coalesced
+    MDTS blocks, 64 KiB TMA-aligned for w1/w3/w2, 4 KiB aligned for s1/s3/s2), with a compact
+    header and per-expert SHA-256 digest table over `[0, payload_bytes)` (9,424,896 B for TP=2).
     """
 
     def __init__(
@@ -365,7 +369,7 @@ class SplitExpertsBinWriter:
         self.inter_rank = int(inter_rank)
         self.checkpoint_sha256 = bytes(checkpoint_sha256)
         self.order_sha256 = bytes(order_sha256)
-        self.flags = EXPERTS_BIN_FLAG_SORTED if custom_sorted else 0
+        self.flags = EXPERTS_BIN_FLAG_ROLE_MAJOR | (EXPERTS_BIN_FLAG_SORTED if custom_sorted else 0)
 
         if self.hidden_size % 32 != 0 or self.inter_rank % 32 != 0:
             raise ValueError(f"Expert dims must be multiples of 32: H={self.hidden_size}, I={self.inter_rank}")
@@ -377,13 +381,21 @@ class SplitExpertsBinWriter:
         s3_bytes = self.inter_rank * (self.hidden_size // 32)
         s2_bytes = self.hidden_size * (self.inter_rank // 32)
 
+        off_w1 = 0
+        off_w3 = off_w1 + w1_bytes
+        off_s1 = off_w3 + w3_bytes
+        off_s3 = off_s1 + s1_bytes
+        w13_raw_end = off_s3 + s3_bytes
+        off_w2 = dp.align_up(w13_raw_end, EXPERTS_BIN_TMA_ALIGN)
+        off_s2 = off_w2 + w2_bytes
+
         self.sub_offsets = {
-            ("w1", "weight"): 0,
-            ("w3", "weight"): w1_bytes,
-            ("w2", "weight"): w1_bytes + w3_bytes,
-            ("w1", "scale"): w1_bytes + w3_bytes + w2_bytes,
-            ("w3", "scale"): w1_bytes + w3_bytes + w2_bytes + s1_bytes,
-            ("w2", "scale"): w1_bytes + w3_bytes + w2_bytes + s1_bytes + s3_bytes,
+            ("w1", "weight"): off_w1,
+            ("w3", "weight"): off_w3,
+            ("w2", "weight"): off_w2,
+            ("w1", "scale"): off_s1,
+            ("w3", "scale"): off_s3,
+            ("w2", "scale"): off_s2,
         }
         self.sub_sizes = {
             ("w1", "weight"): w1_bytes,
@@ -393,11 +405,13 @@ class SplitExpertsBinWriter:
             ("w3", "scale"): s3_bytes,
             ("w2", "scale"): s2_bytes,
         }
-        self.payload_bytes = w1_bytes + w3_bytes + w2_bytes + s1_bytes + s3_bytes + s2_bytes
+        self.w13_raw_end = w13_raw_end
+        self.payload_bytes = off_s2 + s2_bytes
         # Exact 1 MiB (8 x 128 KiB mod-8 MDTS) stride alignment -> 9,437,184 B (9.000 MiB) for full TP=2!
         self.blob_stride_bytes = dp.align_up(self.payload_bytes, EXPERTS_BIN_MOD8_BLOCK)
         if self.hidden_size == 5120 and self.inter_rank == 1152:
-            assert self.payload_bytes == 9_400_320
+            assert off_w2 == 6_291_456
+            assert self.payload_bytes == 9_424_896
             assert self.blob_stride_bytes == TP2_EXPERT_BLOB_STRIDE
 
         self.num_entries = self.num_layers * self.experts_per_layer
@@ -568,6 +582,25 @@ def verify_experts_bin(path: str, verify_sha256: bool = True) -> Dict[str, objec
         ) = struct.unpack(EXPERTS_BIN_HDR_FMT, hdr_raw)
         if magic != EXPERTS_BIN_MAGIC or ver != EXPERTS_BIN_VERSION:
             raise ValueError(f"Bad DS41EXPB magic/version: {magic!r} v{ver}")
+        if (flags & EXPERTS_BIN_FLAG_ROLE_MAJOR) == 0:
+            raise ValueError(f"DS41EXPB missing required EXPERTS_BIN_FLAG_ROLE_MAJOR: flags=0x{flags:x}")
+        w1_b = inter_rank * (hidden_size // 2)
+        w3_b = inter_rank * (hidden_size // 2)
+        w2_b = hidden_size * (inter_rank // 2)
+        s1_b = inter_rank * (hidden_size // 32)
+        s3_b = inter_rank * (hidden_size // 32)
+        s2_b = hidden_size * (inter_rank // 32)
+        w13_raw_end = w1_b + w3_b + s1_b + s3_b
+        exp_w2_off = dp.align_up(w13_raw_end, EXPERTS_BIN_TMA_ALIGN)
+        exp_s2_off = exp_w2_off + w2_b
+        exp_payload = exp_s2_off + s2_b
+        if (w1_off, w3_off, s1_off, s3_off, w2_off, s2_off, payload_bytes) != (
+            0, w1_b, w1_b + w3_b, w1_b + w3_b + s1_b, exp_w2_off, exp_s2_off, exp_payload
+        ):
+            raise ValueError(
+                f"DS41EXPB Role-Major sub-offsets/payload mismatch in {path}: "
+                f"got ({w1_off},{w3_off},{s1_off},{s3_off},{w2_off},{s2_off},{payload_bytes})"
+            )
         if fsize != total_bytes:
             raise ValueError(f"File size {fsize} != header total_file_bytes {total_bytes}")
         if data_off % EXPERTS_BIN_MDTS_BYTES != 0 or blob_stride % EXPERTS_BIN_MOD8_BLOCK != 0:
@@ -605,6 +638,8 @@ def verify_experts_bin(path: str, verify_sha256: bool = True) -> Dict[str, objec
                     blob = _read_exact(f, blob_stride, f"{path}:entry{i}")
                     if hashlib.sha256(blob[:pbytes]).digest() != sha:
                         raise ValueError(f"SHA-256 mismatch at entry {i} (L{lid}.E{eid})")
+                    if w2_off > w13_raw_end and any(blob[w13_raw_end:w2_off]):
+                        raise ValueError(f"Non-zero W13 inter-pad at entry {i} (L{lid}.E{eid})")
                     if any(blob[pbytes:]):
                         raise ValueError(f"Non-zero tail padding at entry {i} (L{lid}.E{eid})")
                 layer_eids.append(eid)

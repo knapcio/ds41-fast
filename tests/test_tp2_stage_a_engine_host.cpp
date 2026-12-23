@@ -517,34 +517,6 @@ static void test_nvme_kv_l2_decode_pause_gate() {
 // ============================================================================
 // Test 5: StartupAgreement TP=2 Residency Digest Fail-Closed Parity
 // ============================================================================
-template <typename T, typename = void>
-struct HasTp2ResidencyField : std::false_type {};
-template <typename T>
-struct HasTp2ResidencyField<T, std::void_t<decltype(std::declval<T&>().tp2_residency_digest_u64)>>
-    : std::true_type {};
-
-static uint64_t fnv1a_u64(uint64_t h, uint64_t v) noexcept {
-    for (int i = 0; i < 8; ++i) {
-        h ^= (v >> (8 * i)) & 0xFFULL;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-template <typename AgreeT>
-static void apply_tp2_residency_digest(AgreeT& a, uint64_t tp2_res_digest) noexcept {
-    if constexpr (HasTp2ResidencyField<AgreeT>::value) {
-        a.tp2_residency_digest_u64 = tp2_res_digest;
-    } else {
-        a.binary_digest_u64 = fnv1a_u64(a.binary_digest_u64, tp2_res_digest);
-    }
-}
-
-struct StartupAgreementWithTp2Field {
-    uint64_t binary_digest_u64 = 0ULL;
-    uint64_t tp2_residency_digest_u64 = 0ULL;
-};
-
 static ds41::StartupAgreement make_base_agree(uint8_t world_size, uint64_t tp2_res_digest) noexcept {
     ds41::StartupAgreement a{};
     a.abi_version        = 7u;
@@ -560,20 +532,17 @@ static ds41::StartupAgreement make_base_agree(uint8_t world_size, uint64_t tp2_r
     a.glp_digest_u64     = 0ULL;
     a.binary_digest_u64  = 0x9988776655443322ULL;
     a.engram_digest_u64  = 0xCAFEBABECAFEBABEULL;
-    if (world_size == 2u) {
-        apply_tp2_residency_digest(a, tp2_res_digest);
-    }
+    ds41::apply_tp2_residency_startup_agreement(a, tp2_res_digest);
     return a;
 }
 
 static void test_startup_agreement_tp2_residency_digest() {
-    // 0) Verify template populates dedicated tp2_residency_digest_u64 field when present on struct
+    // 0) Verify canonical apply_tp2_residency_startup_agreement leaves W=2 digest untouched when 0ULL
     {
-        StartupAgreementWithTp2Field ext{};
-        ext.binary_digest_u64 = 0x123456789ABCDEF0ULL;
-        apply_tp2_residency_digest(ext, 0xFEEDFACECAFEBEEFULL);
-        CHECK(ext.tp2_residency_digest_u64 == 0xFEEDFACECAFEBEEFULL);
-        CHECK(ext.binary_digest_u64 == 0x123456789ABCDEF0ULL);
+        const auto zero_folded = make_base_agree(2u, 0ULL);
+        CHECK(zero_folded.binary_digest_u64 == 0x9988776655443322ULL);
+        const auto nonzero_folded = make_base_agree(2u, 0xFEEDFACECAFEBEEFULL);
+        CHECK(nonzero_folded.binary_digest_u64 != 0x9988776655443322ULL);
     }
     // 1) Matching TP=2 residency digest passes cleanly
     {
@@ -628,7 +597,7 @@ static void test_expb_preflight_and_engine_wiring() {
     hdr.version           = ds41::tp2::kExpbVersion;
     hdr.rank              = 0u;
     hdr.world_size        = 2u;
-    hdr.flags             = ds41::tp2::kExpbFlagSorted;
+    hdr.flags             = ds41::tp2::kExpbFlagSorted | ds41::tp2::kExpbFlagRoleMajor;
     hdr.num_layers        = 1u;
     hdr.experts_per_layer = 2u;
     hdr.hidden_size       = ds41::tp2::kExpbTp2HiddenSize;
@@ -658,6 +627,22 @@ static void test_expb_preflight_and_engine_wiring() {
     CHECK(!ds41::tp2::validate_expb_header(bad_hdr, bad_hdr.total_file_bytes, opts, nullptr, nullptr, &verr));
     CHECK(!verr.empty());
 
+    // Missing kExpbFlagRoleMajor must fail closed
+    auto legacy_hdr = hdr;
+    legacy_hdr.flags = ds41::tp2::kExpbFlagSorted;
+    CHECK(!ds41::tp2::validate_expb_header(legacy_hdr, legacy_hdr.total_file_bytes, opts, nullptr, nullptr, &verr));
+    CHECK(!verr.empty());
+
+    // Uninitialized EWMA (-1.0f) preserves DynamicKConfig::init_p_cold prior on step 1
+    {
+        ds41::tp2::DynamicKConfig dcfg{};
+        dcfg.min_layer_cap = 192u;
+        dcfg.init_p_cold   = 0.02;
+        ds41::tp2::DynamicKGovernor gov(dcfg);
+        (void)plan_tp2_dynamic_k_step(gov, 1u, 6u, -1.0f, 192u);
+        CHECK(std::fabs(gov.p_cold_ewma() - 0.02) < 1e-9);
+    }
+
     // 2) Verify every runtime contract symbol is wired into src/engine/*.cuh
     const std::string s09  = read_text_file("src/engine/09_engine_state.cuh");
     const std::string s10  = read_text_file("src/engine/10_step_common.cuh");
@@ -685,7 +670,10 @@ static void test_expb_preflight_and_engine_wiring() {
     CHECK(s12.find("Tp2DecodeActiveScopeGuard") != std::string::npos);
     CHECK(s12.find("tp2_post_step_fault_vote_locked") != std::string::npos);
     CHECK(s14.find("tp2_residency_digest_u64()") != std::string::npos);
-    CHECK(s14.find("tp2_residency_digest_u64") != std::string::npos);
+    CHECK(s14.find("apply_tp2_residency_startup_agreement") != std::string::npos);
+    CHECK(s14.find("resolve_tp2_experts_bin_path") != std::string::npos);
+    CHECK(s14.find("fcfg.tp2_experts_bin_path") != std::string::npos);
+    CHECK(s14.find("tp2_post_step_fault_vote_locked") != std::string::npos);
     CHECK(s14.find("ds41-fast-sm121a-v0.6-tp2") != std::string::npos);
     CHECK(sh.find("rank$RANK.experts.bin") != std::string::npos);
     CHECK(sh.find("DS41EXPB") != std::string::npos);

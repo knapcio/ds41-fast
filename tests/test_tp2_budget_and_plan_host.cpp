@@ -1057,6 +1057,23 @@ void test_pack_vmm_loader_tp2_and_experts_bin() {
             REQ_CHECK(err.find("tail pad") != std::string::npos);
         }
 
+        // Reject non-zero W13 inter-pad byte (must fail boot SHA-256 + W13 inter-pad zero verification!)
+        {
+            const std::string bad_w13_path = exp_path + ".badw13pad";
+            TempPathGuard g_w13{bad_w13_path};
+            REQ_CHECK(build_synthetic_expb_file(bad_w13_path, 1u, 2u, 64u, 32u, ckpt_sha, true));
+            Ds41ExpbIndex idx;
+            REQ_CHECK(load_expb_index(bad_w13_path, idx));
+            const uint64_t w13_pad_off = idx.entries[0].byte_offset + idx.hdr.off_w3_scale + 64ULL + 16ULL;
+            const int fd = ::open(bad_w13_path.c_str(), O_RDWR);
+            REQ_CHECK(fd >= 0);
+            const uint8_t nonzero = 0x5Au;
+            REQ_CHECK(::pwrite(fd, &nonzero, 1u, static_cast<off_t>(w13_pad_off)) == 1);
+            ::close(fd);
+            REQ_CHECK(!verify_expb_boot_sha256(bad_w13_path, idx, nullptr, &err, false));
+            REQ_CHECK(err.find("W13 inter-pad") != std::string::npos);
+        }
+
         // Reject 100 GiB sparse-file `data_offset` OOM DoS BEFORE allocating!
         {
             const std::string dos_path = exp_path + ".dos";
@@ -1066,17 +1083,18 @@ void test_pack_vmm_loader_tp2_and_experts_bin() {
             evil.version           = kExpbVersion;
             evil.rank              = 0u;
             evil.world_size        = 2u;
+            evil.flags             = kExpbFlagRoleMajor;
             evil.num_layers        = 1u;
             evil.experts_per_layer = 2u;
             evil.hidden_size       = 64u;
             evil.inter_rank        = 32u;
             evil.off_w1_weight     = 0ULL;
             evil.off_w3_weight     = 1024ULL;
-            evil.off_w2_weight     = 2048ULL;
-            evil.off_w1_scale      = 3072ULL;
-            evil.off_w3_scale      = 3136ULL;
-            evil.off_w2_scale      = 3200ULL;
-            evil.payload_bytes     = 3264ULL;
+            evil.off_w1_scale      = 2048ULL;
+            evil.off_w3_scale      = 2112ULL;
+            evil.off_w2_weight     = 65536ULL;
+            evil.off_w2_scale      = 66560ULL;
+            evil.payload_bytes     = 66624ULL;
             evil.blob_stride_bytes = kExpbMod8BlockBytes;
             evil.table_offset      = kExpbHeaderBytes;
             evil.data_offset       = 100ULL << 30; // 100 GiB DoS data_offset!
@@ -1100,17 +1118,18 @@ void test_pack_vmm_loader_tp2_and_experts_bin() {
             wrap.version           = kExpbVersion;
             wrap.rank              = 0u;
             wrap.world_size        = 2u;
+            wrap.flags             = kExpbFlagRoleMajor;
             wrap.num_layers        = 1u;
             wrap.experts_per_layer = 4u;
             wrap.hidden_size       = 64u;
             wrap.inter_rank        = 32u;
             wrap.off_w1_weight     = 0ULL;
             wrap.off_w3_weight     = 1024ULL;
-            wrap.off_w2_weight     = 2048ULL;
-            wrap.off_w1_scale      = 3072ULL;
-            wrap.off_w3_scale      = 3136ULL;
-            wrap.off_w2_scale      = 3200ULL;
-            wrap.payload_bytes     = 3264ULL;
+            wrap.off_w1_scale      = 2048ULL;
+            wrap.off_w3_scale      = 2112ULL;
+            wrap.off_w2_weight     = 65536ULL;
+            wrap.off_w2_scale      = 66560ULL;
+            wrap.payload_bytes     = 66624ULL;
             wrap.blob_stride_bytes = 0x3FFFFFFFFFFF0000ULL; // wraps 4 * stride + data_offset!
             wrap.table_offset      = kExpbHeaderBytes;
             wrap.data_offset       = kExpbMdtsBytes;
@@ -1250,6 +1269,14 @@ void test_pack_vmm_loader_tp2_and_experts_bin() {
                                                    /*verify_boot_sha256=*/true, &err));
                 REQ_CHECK(py_meta.hdr().rank == rk && py_meta.hdr().world_size == 2u);
                 REQ_CHECK((py_meta.hdr().flags & kExpbFlagSorted) != 0u);
+                REQ_CHECK((py_meta.hdr().flags & kExpbFlagRoleMajor) != 0u);
+                REQ_CHECK(py_meta.hdr().off_w1_weight == 0ULL &&
+                          py_meta.hdr().off_w3_weight == 1024ULL &&
+                          py_meta.hdr().off_w1_scale  == 2048ULL &&
+                          py_meta.hdr().off_w3_scale  == 2112ULL &&
+                          py_meta.hdr().off_w2_weight == 65536ULL &&
+                          py_meta.hdr().off_w2_scale  == 66560ULL &&
+                          py_meta.hdr().payload_bytes == 66624ULL);
                 REQ_CHECK(py_meta.hdr().num_layers == 2u && py_meta.hdr().experts_per_layer == 4u);
                 REQ_CHECK(py_meta.hdr().hidden_size == 64u && py_meta.hdr().inter_rank == 32u);
                 // Exact custom DS41ORD1 permutation preserved in C++ Ds41ExpbIndex!

@@ -54,6 +54,8 @@ void Ds41ModelWeights::release() {
     head_vocab_offset_ = 0;
     tp2_offload_active_ = false;
     tp2_experts_bin_path_.clear();
+    has_checkpoint_sha256_ = false;
+    checkpoint_sha256_.fill(0u);
 }
 
 bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string* err_out,
@@ -1029,6 +1031,10 @@ bool Ds41ModelWeights::bind_from_pack(
     }
     rank_ = rank;
     world_size_ = world_size;
+    if (loader.header().version != 0u) {
+        std::memcpy(checkpoint_sha256_.data(), loader.header().checkpoint_sha256, 32u);
+        has_checkpoint_sha256_ = true;
+    }
 
     // WORLD=2 external NVMe expert offload (`rank{r}.experts.bin`):
     // Resolved via explicit argument, prior `set_tp2_experts_bin_path()`, or `DS41_TP2_EXPERTS_BIN`.

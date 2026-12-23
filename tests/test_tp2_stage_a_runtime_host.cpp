@@ -79,13 +79,21 @@ static ds41::tp2::Ds41ExpbIndex make_synthetic_expb_index(
     idx.hdr.version           = ds41::tp2::kExpbVersion;
     idx.hdr.rank              = rank;
     idx.hdr.world_size        = world_size;
-    idx.hdr.flags             = ds41::tp2::kExpbFlagSorted;
+    idx.hdr.flags             = ds41::tp2::kExpbFlagSorted | ds41::tp2::kExpbFlagRoleMajor;
     idx.hdr.num_layers        = ds41::tp2::kNumLayers;
     idx.hdr.experts_per_layer = ds41::tp2::kNumExperts;
     idx.hdr.hidden_size       = 5120u;
     idx.hdr.inter_rank        = 1152u;
     idx.hdr.blob_stride_bytes = slot_bytes;
-    idx.hdr.payload_bytes     = slot_bytes;
+    idx.hdr.payload_bytes     = (slot_bytes == ds41::tp2::kExpbTp2BlobStrideBytes)
+                                    ? ds41::tp2::kExpbTp2PayloadBytes
+                                    : slot_bytes;
+    idx.hdr.off_w1_weight     = ds41::tp2::kExpbTp2OffW1Weight;
+    idx.hdr.off_w3_weight     = ds41::tp2::kExpbTp2OffW3Weight;
+    idx.hdr.off_w2_weight     = ds41::tp2::kExpbTp2OffW2Weight;
+    idx.hdr.off_w1_scale      = ds41::tp2::kExpbTp2OffW1Scale;
+    idx.hdr.off_w3_scale      = ds41::tp2::kExpbTp2OffW3Scale;
+    idx.hdr.off_w2_scale      = ds41::tp2::kExpbTp2OffW2Scale;
     idx.hdr.table_offset      = ds41::tp2::kExpbHeaderBytes;
     idx.hdr.data_offset       = ds41::tp2::kTmaAlignBytes;
     idx.hdr.total_file_bytes  = idx.hdr.data_offset +
@@ -221,8 +229,30 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(sa::resolve_tp2_avg_cap("notanumber") == 267u);
 
     REQ_CHECK(sa::resolve_tp2_staging_slots(nullptr) == 64u);
-    REQ_CHECK(sa::resolve_tp2_staging_slots("16") == 16u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots(nullptr, sa::kDefaultModeBStagingSlots) == 1u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots("16", sa::kDefaultModeBStagingSlots) == 16u);
     REQ_CHECK(sa::resolve_tp2_staging_slots("500") == ds41::tp2::kMaxInlinePromotions);
+
+    // RAM pre-check against MemAvailable + >=3072 MiB hard floor (fail-closed with exact recommended avg_cap)
+    {
+        const uint64_t slot_b = ds41::tp2::kExpbTp2BlobStrideBytes;
+        const uint64_t res_267_b = 267ULL * 40ULL * slot_b; // 96,120 MiB
+        const uint64_t aux_b = (1ULL + 32ULL) * slot_b + (240ULL << 20);
+        uint32_t rec = 0u;
+        std::string berr;
+        // Plenty of RAM -> passes
+        REQ_CHECK(sa::check_tp2_mem_budget(110000ULL, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr));
+        REQ_CHECK(rec == 267u);
+        // Tight host (e.g. 90,000 MiB available) -> fails closed & recommends exact fitting avg_cap!
+        REQ_CHECK(!sa::check_tp2_mem_budget(90000ULL, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr));
+        REQ_CHECK(rec > 200u && rec < 267u);
+        REQ_CHECK(berr.find("DS41_TP2_AVG_CAP=" + std::to_string(rec)) != std::string::npos);
+        // Confirm recommended avg_cap actually fits within the same MemAvailable!
+        const uint64_t res_rec_b = static_cast<uint64_t>(rec) * 40ULL * slot_b;
+        REQ_CHECK(sa::check_tp2_mem_budget(90000ULL, 3072ULL, res_rec_b, aux_b, slot_b, rec, nullptr, &berr));
+        // /proc/meminfo unavailable (0) -> does not spuriously fail
+        REQ_CHECK(sa::check_tp2_mem_budget(0ULL, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr));
+    }
 
     REQ_CHECK(sa::resolve_tp2_prefill_bank_slots(nullptr) == 16u);
     REQ_CHECK(sa::resolve_tp2_prefill_bank_slots("32") == 32u);
@@ -397,11 +427,15 @@ static void test_ewma_fault_propagation_and_arbiter() {
     namespace sa = ds41::runtime::tp2_stage_a;
     namespace tp2 = ds41::tp2;
 
-    // 1. EWMA cold miss rate tracker
+    // 1. EWMA cold miss rate tracker (step-1 prior guard via observed_rate_or_neg1)
     sa::Tp2EwmaTracker ewma{};
+    REQ_CHECK(!ewma.is_initialized());
     REQ_CHECK(ewma.rate() == 0.0f);
+    REQ_CHECK(ewma.observed_rate_or_neg1() < 0.0f);
     ewma.update(1ULL, 10ULL, 2ULL); // 0.20 (initializes directly)
+    REQ_CHECK(ewma.is_initialized());
     REQ_CHECK(std::fabs(ewma.rate() - 0.20f) < 1e-6f);
+    REQ_CHECK(std::fabs(ewma.observed_rate_or_neg1() - 0.20f) < 1e-6f);
     ewma.update(2ULL, 20ULL, 2ULL); // delta 0/10 = 0.0 -> 0.8*0.20 + 0.2*0.0 = 0.16
     REQ_CHECK(std::fabs(ewma.rate() - 0.16f) < 1e-6f);
     ewma.update(3ULL, 20ULL, 2ULL); // zero lookups -> unchanged
@@ -409,14 +443,18 @@ static void test_ewma_fault_propagation_and_arbiter() {
     ewma.update(4ULL, 30ULL, 7ULL); // delta 5/10 = 0.5 -> 0.8*0.16 + 0.2*0.5 = 0.228
     REQ_CHECK(std::fabs(ewma.rate() - 0.228f) < 1e-6f);
 
-    // 2. check_tp2_faulted covers proxy, decode uring, prefill uring, AND pinned doorbell
+    // 2. check_tp2_faulted covers proxy, decode uring, prefill uring, pinned doorbell, AND mapped GPU fault latch
     tp2::Tp2DoorbellAbi db{};
-    REQ_CHECK(!sa::check_tp2_faulted(false, false, false, &db));
-    REQ_CHECK(sa::check_tp2_faulted(true, false, false, &db));
-    REQ_CHECK(sa::check_tp2_faulted(false, true, false, &db));
-    REQ_CHECK(sa::check_tp2_faulted(false, false, true, &db));
+    uint32_t gpu_fault_latch = tp2::kTp2FaultNone;
+    REQ_CHECK(!sa::check_tp2_faulted(false, false, false, &db, &gpu_fault_latch));
+    REQ_CHECK(sa::check_tp2_faulted(true, false, false, &db, &gpu_fault_latch));
+    REQ_CHECK(sa::check_tp2_faulted(false, true, false, &db, &gpu_fault_latch));
+    REQ_CHECK(sa::check_tp2_faulted(false, false, true, &db, &gpu_fault_latch));
+    gpu_fault_latch = tp2::kTp2FaultTimeout;
+    REQ_CHECK(sa::check_tp2_faulted(false, false, false, &db, &gpu_fault_latch));
+    gpu_fault_latch = tp2::kTp2FaultNone;
     db.store_fault_release(tp2::kTp2FaultTimeout);
-    REQ_CHECK(sa::check_tp2_faulted(false, false, false, &db));
+    REQ_CHECK(sa::check_tp2_faulted(false, false, false, &db, &gpu_fault_latch));
 
     // 3. NvmeArbiter decode-active write-pause gate for KV NVMe L2 co-tenancy
     tp2::NvmeArbiter arb{};

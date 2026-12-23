@@ -76,8 +76,9 @@ static_assert(kNumExperts == 384u, "TP=2 cache expects 384 routed experts per la
 static_assert(kBitmapWords * 64u == kNumExperts, "Bitmap words must cover kNumExperts exactly");
 static_assert(kInterRank == 1152u, "TP=2 I_rank must be 1152");
 
-// Contiguous single-base-pointer TP=2 routed expert blob (from ds41_tp2_experts_format.hpp):
-//   [w1.weight, w3.weight, w2.weight, w1.scale, w3.scale, w2.scale, zero pad]
+// Contiguous single-base-pointer TP=2 Role-Major W13/W2 routed expert blob (from ds41_tp2_experts_format.hpp):
+//   W13 (6.000 MiB = 48 x 128 KiB): [w1.weight, w3.weight, w1.scale, w3.scale, 24 KiB zero pad]
+//   W2  (3.000 MiB = 24 x 128 KiB): [w2.weight, w2.scale, 12 KiB zero tail pad]
 // Padded to 9.000 MiB = 9,437,184 B = 72 x 128 KiB = 9 x 8 mod-8 exact!
 inline constexpr uint64_t kExpertW1Bytes    = kExpbTp2W1Bytes;         // 2,949,120 B
 inline constexpr uint64_t kExpertW3Bytes    = kExpbTp2W3Bytes;         // 2,949,120 B
@@ -92,9 +93,9 @@ inline constexpr uint64_t kOffW2Weight      = kExpbTp2OffW2Weight;
 inline constexpr uint64_t kOffW1Scale       = kExpbTp2OffW1Scale;
 inline constexpr uint64_t kOffW3Scale       = kExpbTp2OffW3Scale;
 inline constexpr uint64_t kOffW2Scale       = kExpbTp2OffW2Scale;
-inline constexpr uint64_t kExpertRawBytes   = kExpbTp2PayloadBytes;    // 9,400,320 B
+inline constexpr uint64_t kExpertRawBytes   = kExpbTp2PayloadBytes;    // 9,424,896 B (Role-Major payload)
 inline constexpr uint64_t kExpertSlotBytes  = kExpbTp2BlobStrideBytes; // 9,437,184 B (9.000 MiB)
-inline constexpr uint64_t kExpertPadBytes   = kExpbTp2TailPadBytes;    //    36,864 B
+inline constexpr uint64_t kExpertPadBytes   = kExpbTp2TailPadBytes;    //    12,288 B
 
 inline constexpr uint32_t kPageBytes        = kExpbPageBytes;
 inline constexpr uint32_t kTmaAlignBytes    = kExpbTmaAlignBytes;
@@ -102,7 +103,8 @@ inline constexpr uint32_t kMdtsBytes        = kExpbMdtsBytes;          // 128 Ki
 inline constexpr uint32_t kIrqModulus       = kExpbIrqModulus;         // Gen4 NVMe mod-8 IRQ coalescing alignment
 inline constexpr uint32_t kExpertMdtsChunks = static_cast<uint32_t>(kExpertSlotBytes / kMdtsBytes); // 72
 
-static_assert(kExpertRawBytes == 9400320ULL, "TP=2 raw expert byte size mismatch");
+static_assert(kExpertRawBytes == 9424896ULL, "TP=2 Role-Major expert payload byte size mismatch");
+static_assert(kExpertPadBytes == 12288ULL, "TP=2 Role-Major expert tail pad byte size mismatch");
 static_assert(kOffW1Weight % kTmaAlignBytes == 0ULL &&
               kOffW3Weight % kTmaAlignBytes == 0ULL &&
               kOffW2Weight % kTmaAlignBytes == 0ULL,
