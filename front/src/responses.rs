@@ -115,6 +115,8 @@ struct Request {
     tool_choice: JsonVal,
     text_format: JsonVal,
     compiled_schema: Option<CompiledSchema>,
+    requested_model: Option<String>,
+    resolved_model: String,
     ignored: Vec<String>,
     advisory: Vec<String>,
 }
@@ -163,6 +165,8 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
         tool_choice: s("auto"),
         text_format: obj([("type", s("text"))]),
         compiled_schema: None,
+        requested_model: None,
+        resolved_model: MODEL.to_string(),
         ignored: Vec::new(),
         advisory: Vec::new(),
     };
@@ -173,9 +177,8 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
         }
         let no = |message: &str| Err(unsupported(&key, message));
         match key.as_str() {
-            // One model is served; the response names it.
             "model" => {
-                want_str(&key, value)?;
+                r.requested_model = Some(want_str(&key, value)?);
             }
             "input" => {
                 r.input = match value {
@@ -691,13 +694,14 @@ impl Envelope {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), js);
         let fixed = format!(
             "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
-             \"model\":\"{MODEL}\",\"parallel_tool_calls\":{},\"previous_response_id\":{},\
+             \"model\":{},\"parallel_tool_calls\":{},\"previous_response_id\":{},\
              \"reasoning\":{{\"effort\":{},\"summary\":null}},\"service_tier\":\"default\",\"temperature\":{},\
              \"text\":{{\"format\":{}}},\"tool_choice\":{},\"tools\":{},\"top_logprobs\":0,\
              \"top_p\":{},\"truncation\":\"disabled\",\"user\":null",
             opt(&r.instructions),
             params.max_tokens,
             r.metadata.to_json_string(),
+            js(&r.resolved_model),
             r.parallel_tool_calls,
             opt(&r.previous),
             opt(&r.effort),
@@ -1238,6 +1242,13 @@ fn create<B: EngineBackend>(
 ) -> Result<(), String> {
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len())?;
     let Prepared { mut request, params, history, prompt, images } = p;
+    let resolved_model = backend
+        .model_catalog()
+        .resolve(request.requested_model.as_deref())
+        .map_err(|msg| error("404 Not Found", "invalid_request_error", Some("model"), Some("model_not_found"), &msg))?;
+    request.resolved_model = resolved_model.model_id;
+    let mut submit_opts = ffi::Ds41SubmitOpts::default();
+    submit_opts.flags = resolved_model.glp_flag;
     let grammar = match request.compiled_schema.take() {
         Some(schema) => {
             if !backend.grammar_enabled() {
@@ -1265,7 +1276,7 @@ fn create<B: EngineBackend>(
         &params,
         prompt,
         images,
-        ffi::Ds41SubmitOpts::default(),
+        submit_opts,
         grammar,
         crate::generation_timeout(request.stream),
         disconnected,

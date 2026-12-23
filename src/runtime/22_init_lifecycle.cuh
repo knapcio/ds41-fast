@@ -3573,6 +3573,7 @@ void Ds41Tp4Runtime::clear_glp() noexcept {
         d_glp_rsqrt_part_ = nullptr;
     }
     glp_enabled_ = false;
+    glp_step_active_ = true;
     glp_alpha_ = 0.0f;
     glp_hook_point_ = ds41::GlpHookPoint::PostLayerResidual;
     glp_cache_namespace_id_ = ds41::glp::kStockCacheNamespaceId;

@@ -577,6 +577,7 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
             }
         }
     } slice_vis_owner(engine, s.has_vision_roce_tx || engine->cluster.is_active());
+    ds41::runtime::Ds41Tp4Runtime::StepGlpGuard glp_guard(&engine->tp4_runtime, s.glp_active);
     State st;
     if (start) {
         s.err.clear();
@@ -827,9 +828,16 @@ inline bool reset_slot_verified_lockstep_locked(ds41_engine_t* engine, int32_t s
 
 // Chunk-class thresholds for the gate, the planner and the provenance, with DS41_PREFIX_CLASS_MIN_M
 // (default 1025) applied. Read on rank 0; workers execute its decisions.
+inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(
+    const ds41_engine_t* engine,
+    bool step_glp
+) noexcept {
+    return ds41::prefix_resume::with_class_min(
+        engine->tp4_runtime.prefix_resume_dispatch_thresholds_for_glp(step_glp),
+        ds41::prefix_resume::class_min_override_from_env());
+}
 inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const ds41_engine_t* engine) noexcept {
-    return ds41::prefix_resume::with_class_min(engine->tp4_runtime.prefix_resume_dispatch_thresholds(),
-                                               ds41::prefix_resume::class_min_override_from_env());
+    return prefix_dispatch_thresholds(engine, engine->tp4_runtime.glp_active());
 }
 
 // DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on
@@ -1470,16 +1478,17 @@ inline bool resume_child_from_parked_lockstep_locked(
 // DS41_L20_CKPT (rank 0): the parked donor whose Layer-20 checkpoint leaves the least work, if that is less
 // than prefilling `other_rows` rows on what the parked slots offer otherwise. Text only.
 inline ds41::prefix_resume::Plan plan_l20_resume_locked(
-    const ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len, uint64_t salt_id, int32_t other_rows, int32_t* donor_slot
+    const ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len,
+    uint64_t req_ns_id, bool req_glp_active, uint64_t salt_id, int32_t other_rows, int32_t* donor_slot
 ) {
     namespace l20 = ds41::l20_ckpt;
     ds41::prefix_resume::Plan best{};
     // No other wide forward may run while a prefill chunk is suspended (DS41_PREFILL_SLICE).
     if (!engine->l20_ckpt_enabled || engine->slice.active()) return best;
-    const auto th = prefix_dispatch_thresholds(engine);
+    const auto th = prefix_dispatch_thresholds(engine, req_glp_active);
     uint64_t best_lru = 0u;
     for (const auto& c : engine->parked_mgr.lcp_candidates_in_namespace(prompt, prompt_len, l20::kGranule,
-                                                                        engine->cache_namespace_id, salt_id)) {
+                                                                        req_ns_id, salt_id)) {
         const size_t s = static_cast<size_t>(c.slot_id);
         if (c.slot_id < 0 || s >= engine->slot_resume_prov.size()) continue;
         if (s < engine->slot_images.size() && !engine->slot_images[s].empty()) continue;
@@ -1598,7 +1607,7 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     rq.salt_id = r.cache_salt_id;
     rq.level = engine->prefix_resume_level;
     rq.chunk = engine->max_prefill_chunk;
-    rq.disp = prefix_dispatch_thresholds(engine);
+    rq.disp = prefix_dispatch_thresholds(engine, r.glp_active);
     const bool vis_class_matters = engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch();
     pr::InflightChoice c = pr::choose_live_donor(rq, donors, [&](const pr::LiveDonor& d, int32_t common) {
         static const ds41::prefix_image::Marks kNoImages;

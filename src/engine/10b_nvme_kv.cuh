@@ -5,6 +5,12 @@
 #endif
 namespace nvk = ds41::nvme_kv;
 
+inline uint64_t nvme_kv_cmd_namespace(const ds41_engine_t* engine, const WireNvmeKvCmd& c) noexcept {
+    return (c.reserved & kNvmeKvFlagStockNs) != 0u
+        ? ds41::glp::kStockCacheNamespaceId
+        : engine->cache_namespace_id;
+}
+
 // The stored byte stream of slot positions [0, len): hash chain, tokens, snapshot arrays, KV and
 // index pages. Used in both directions; the snapshot vectors already have their final size.
 inline bool nvme_kv_segments(ds41_engine_t* engine, int32_t slot, int32_t len, std::vector<uint64_t>& chain,
@@ -247,7 +253,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     nvk::RecordMeta m{};
     m.uid = c.uid;
     m.token_digest = c.token_digest;
-    m.namespace_id = engine->cache_namespace_id;
+    m.namespace_id = nvme_kv_cmd_namespace(engine, c);
     m.created_unix = c.now_unix;
     m.len = c.len;
     m.ckpt_len = c.ckpt_len;
@@ -378,7 +384,10 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     const int32_t slot_len = std::min<int32_t>(ps->kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(pick));
     const int32_t len = nvk::stored_len(prov, ckpt, slot_len);
     t.seen[static_cast<size_t>(pick)].done = true; // one attempt per parked state
-    if (ps->namespace_id != engine->cache_namespace_id || ps->salt_id != 0ULL) return true;
+    const uint64_t slot_ns = ps->namespace_id;
+    const bool valid_ns = (slot_ns == engine->cache_namespace_id) ||
+                          (slot_ns == ds41::glp::kStockCacheNamespaceId);
+    if (!valid_ns || ps->salt_id != 0ULL) return true;
     if (nvme_kv_slot_has_images(engine, pick)) return true;
     if (len < t.cfg.min_tokens) return true;
     // A longer parked turn of the same conversation will be stored instead.
@@ -392,7 +401,7 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
             std::equal(ps->tokens.begin(), ps->tokens.begin() + len, o->tokens.begin())) return true;
     }
     const std::vector<uint64_t> chain = nvk::token_chain(ps->tokens.data(), static_cast<size_t>(len));
-    if (t.index.covers(chain, len, prov.relaxed_end, ckpt, engine->cache_namespace_id)) return true;
+    if (t.index.covers(chain, len, prov.relaxed_end, ckpt, slot_ns)) return true;
 
     WireNvmeKvCmd c{};
     c.kind = kNvmeKvSpill;
@@ -408,7 +417,11 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     c.strict_chunk = prov.strict_chunk;
     c.strict_frozen = prov.strict_frozen ? 1 : 0;
     c.relaxed_end = prov.relaxed_end;
-    for (uint64_t uid : t.index.covered_by(chain, len, prov.relaxed_end, engine->cache_namespace_id, kNvmeKvMaxSupersede)) {
+    if (slot_ns == ds41::glp::kStockCacheNamespaceId &&
+        engine->cache_namespace_id != ds41::glp::kStockCacheNamespaceId) {
+        c.reserved |= kNvmeKvFlagStockNs;
+    }
+    for (uint64_t uid : t.index.covered_by(chain, len, prov.relaxed_end, slot_ns, kNvmeKvMaxSupersede)) {
         c.supersede[c.n_supersede++] = uid;
     }
     if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) {
@@ -477,7 +490,7 @@ inline bool nvme_kv_expire_locked(ds41_engine_t* engine) {
 }
 
 // Rank 0: a request reused in-memory donor `slot`. Its stored record counts as used too.
-inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot) {
+inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot, uint64_t req_ns_id) {
     auto& t = *engine->nvme_kv;
     const size_t s = static_cast<size_t>(slot);
     if (slot < 0 || s >= engine->slot_history.size() || t.index.size() == 0u) return;
@@ -488,7 +501,7 @@ inline void nvme_kv_note_hit_locked(ds41_engine_t* engine, int32_t slot) {
     if (len < t.cfg.min_tokens) return;
     const auto chain = nvk::token_chain(hist.data(), static_cast<size_t>(len));
     const int64_t wall = static_cast<int64_t>(std::time(nullptr));
-    for (uint64_t uid : t.index.same_line(chain, len, engine->cache_namespace_id)) t.store->touch(uid, wall);
+    for (uint64_t uid : t.index.same_line(chain, len, req_ns_id)) t.store->touch(uid, wall);
     t.writer.kick();
 }
 
@@ -615,7 +628,8 @@ inline bool nvme_kv_apply_restore_locked(
     if (!t.store->find(c.uid, &r)) return fail("not stored on this rank");
     const nvk::RecordMeta& m = r.m;
     if (m.len != c.len || m.ckpt_len != c.ckpt_len || m.token_digest != c.token_digest ||
-        m.relaxed_end != c.relaxed_end || m.strict_end != c.strict_end || m.namespace_id != engine->cache_namespace_id) {
+        m.relaxed_end != c.relaxed_end || m.strict_end != c.strict_end ||
+        m.namespace_id != nvme_kv_cmd_namespace(engine, c)) {
         return fail("record does not match rank 0");
     }
     if (pool.slot_seq_len(c.slot) != 0 || pool.has_active_fork()) return fail("slot is not empty");
@@ -800,6 +814,7 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
 // rows to prefill than anything in memory, bring it back as an ordinary parked slot. The lookup
 // that follows treats it like any other donor. Returns false only on a fatal error.
 inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len,
+                                         uint64_t req_ns_id, bool req_glp_active,
                                          uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
@@ -808,14 +823,15 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     nvme_kv_sync_index(t);
     if (t.index.size() == 0u) return true;
     const int32_t P = static_cast<int32_t>(prompt_len);
-    const auto th = prefix_dispatch_thresholds(engine);
+    const auto th = prefix_dispatch_thresholds(engine, req_glp_active);
     const int32_t level = engine->batch_invariant_exact ? engine->prefix_resume_level : 0;
     const auto chain = nvk::token_chain(prompt, prompt_len);
-    const auto best = t.index.best(prompt, P, chain, engine->cache_namespace_id, level, engine->max_prefill_chunk, th);
+    const auto best = t.index.best(prompt, P, chain, req_ns_id, level, engine->max_prefill_chunk, th);
     if (best.uid == 0u || best.rows + t.cfg.min_save > P) return true;
 
     int32_t mem_rows = P, mem_slot = -1;
-    for (const auto& cand : engine->parked_mgr.lcp_candidates(prompt, prompt_len, nvk::kChainStep)) {
+    for (const auto& cand : engine->parked_mgr.lcp_candidates_in_namespace(
+             prompt, prompt_len, nvk::kChainStep, req_ns_id, 0ULL)) {
         const auto* ps = engine->parked_mgr.parked(cand.slot_id);
         std::array<std::pair<int32_t, int32_t>, ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot> ck{};
         size_t n = 0;
@@ -900,6 +916,10 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     c.strict_frozen = r.m.strict_frozen;
     c.relaxed_end = r.m.relaxed_end;
     c.now_unix = static_cast<int64_t>(std::time(nullptr));
+    if (req_ns_id == ds41::glp::kStockCacheNamespaceId &&
+        engine->cache_namespace_id != ds41::glp::kStockCacheNamespaceId) {
+        c.reserved |= kNvmeKvFlagStockNs;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (engine->cluster.is_active() && !engine->cluster.broadcast_nvme_kv(c)) {
         if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "nvme_kv restore broadcast failed");
@@ -918,8 +938,9 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
     engine->slot_resume_prov[static_cast<size_t>(slot)] = nvk::provenance_of(r.m);
     std::vector<ds41::ParkedSlotPrefixManager::CheckpointEntry> ckpts;
     if (r.m.ckpt_len > 0) ckpts.push_back({0, r.m.ckpt_len});
-    if (!engine->parked_mgr.park_slot(slot, engine->slot_history[static_cast<size_t>(slot)], std::move(ckpts),
-                                      /*allow_without_checkpoint=*/true)) {
+    if (!engine->parked_mgr.park_slot_in_namespace(
+            slot, engine->slot_history[static_cast<size_t>(slot)], std::move(ckpts),
+            req_ns_id, 0ULL, /*allow_without_checkpoint=*/true)) {
         restore_slot_guard.disarm();
         const bool ok = reset_slot_vmm_ack_or_lockstep_locked(engine, slot);
         if (!ok) latch_kv_vmm_fatal_locked(engine, "nvme_kv park_slot fallback reset failed");

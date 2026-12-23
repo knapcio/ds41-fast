@@ -1426,6 +1426,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 decode_slot_layout(M, all_same_slot, lctx_on, csa2_grouped, gkey_base.short_idx_skip);
             gkey_base.all_same_slot      = slot_layout.one_slot;
             gkey_base.mixed_slots        = slot_layout.mixed_slots;
+            gkey_base.glp_active         = glp_active() ? 1u : 0u;
             gkey_base.generation         = decode_graphs_.generation();
 
             struct PreloadScopeGuard {

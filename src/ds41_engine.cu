@@ -19,6 +19,7 @@
 #include "ds41_c1_decode.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_config.h"
+#include "ds41_dual_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_predraft_compact.hpp"
