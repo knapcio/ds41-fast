@@ -192,6 +192,45 @@ bool recv_all_deadline(
     return true;
 }
 
+// Per exchange. Long enough for a slow memory registration on one rank, short enough to report a dead one.
+inline constexpr int kSparknetStartupExchangeSec = 60;
+
+// Startup all-gather of one fixed-size record per rank over the control sockets (star through rank 0).
+// The deadline covers the whole exchange, so a rank that sends another length, or nothing, ends it.
+// `failed_peer_out` gets the rank this one was waiting for.
+inline bool star_allgather_deadline(
+    int rank,
+    int world_size,
+    int rank0_fd,
+    const int* worker_fds, // rank 0 only, indexed by rank
+    const void* local_in,
+    void* out_all,
+    size_t nbytes,
+    std::chrono::steady_clock::time_point deadline,
+    int* failed_peer_out = nullptr
+) noexcept {
+    auto fail = [&](int peer) noexcept {
+        if (failed_peer_out) *failed_peer_out = peer;
+        return false;
+    };
+    if (!local_in || !out_all || nbytes == 0u) return fail(rank);
+    auto* dst = static_cast<uint8_t*>(out_all);
+    const size_t all_bytes = static_cast<size_t>(world_size) * nbytes;
+    if (rank != 0) {
+        return (send_all_deadline(rank0_fd, local_in, nbytes, deadline) &&
+                recv_all_deadline(rank0_fd, dst, all_bytes, deadline)) || fail(0);
+    }
+    if (!worker_fds) return fail(rank);
+    std::memcpy(dst, local_in, nbytes);
+    for (int r = 1; r < world_size; ++r) {
+        if (!recv_all_deadline(worker_fds[r], dst + static_cast<size_t>(r) * nbytes, nbytes, deadline)) return fail(r);
+    }
+    for (int r = 1; r < world_size; ++r) {
+        if (!send_all_deadline(worker_fds[r], dst, all_bytes, deadline)) return fail(r);
+    }
+    return true;
+}
+
 inline uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) noexcept {
     const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < len; ++i) {

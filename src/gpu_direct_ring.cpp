@@ -2119,6 +2119,138 @@ uint32_t GpuDirectRingProxy::finish_ring4_allgather(GpuDirectRingSlot& slot, uin
     return kRingStatusOk;
 }
 
+uint32_t GpuDirectRingProxy::run_direct_ring4_bcast(
+    GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t chunk_bytes
+) noexcept {
+    // Rank 0 has two cables of 200 Gb/s. Sending the whole chunk to each worker puts 1.5 copies on each of
+    // them, and the copy for rank 2 passes a relay thread. Here every cable carries half a chunk per
+    // direction: the first half goes 0 -> 1 -> 2 -> 3, the second 0 -> 3 -> 2 -> 1, neighbours only.
+    // The bytes land in rx_buf[ring_peer_index(rank, 0)] of each worker, as for the plain broadcast, and are
+    // passed on from there. The slot keeps that buffer until send_done_seq, so no copy is needed.
+    //
+    // Grants: a worker tells its upstream neighbour that the slot is free. Ranks 1 and 3 tell rank 0 only
+    // after rank 2 has told them, so rank 0 leaves this op knowing that all workers have entered it. The ops
+    // that follow rely on that before they write into a slot (the plain broadcast gives the same guarantee).
+    // Every token is awaited, and so is every segment flag: none can land late, on top of a newer one.
+    if (!begin_posting(slot_idx, seq)) return kRingStatusTransportFailed;
+
+    const int rank      = cfg_.rank;
+    const int root_pidx = rank == 0 ? -1 : ring_peer_index(rank, 0);
+    const bool dual     = use_dual_rail(chunk_bytes, slot.flags);
+
+    struct Direction {
+        Ring4BcastHalf half;
+        int      next = 0, prev = 0;             // neighbours down and up the path
+        bool     receives = false, sends = false;
+        bool     granted = false;                // `next` may be written to
+        bool     grant_due = false;              // `prev` still has to hear from us
+        uint32_t got = 0u, sent = 0u;            // segments
+    } dirs[2];
+    for (int d = 0; d < 2; ++d) {
+        const int hop = d == 0 ? rank : (4 - rank) & 3; // position on the path, 0 = rank 0
+        dirs[d].half      = ring4_bcast_half(chunk_bytes, d);
+        dirs[d].next      = d == 0 ? (rank + 1) & 3 : (rank + 3) & 3;
+        dirs[d].prev      = d == 0 ? (rank + 3) & 3 : (rank + 1) & 3;
+        dirs[d].receives  = hop > 0;
+        dirs[d].sends     = hop < 3;
+        dirs[d].grant_due = dirs[d].receives;
+    }
+
+    const auto seg_flags = [&](int d, uint32_t seg) noexcept -> const RingPeerRxFlag* {
+        const uint32_t i = static_cast<uint32_t>(d) * kRing4BcastMaxSegs + seg;
+        return slot.peer_wave_rx_flag[i / kRingWormholeNumWaves][i % kRingWormholeNumWaves];
+    };
+    const auto send_grant = [&](int peer) noexcept {
+        size_t flag_off = 0u;
+        return direct_slab_offset(&slot.phase_ready_flag[ring_peer_index(peer, rank)].seq, flag_off) &&
+               post_direct_phase_ack(slot_idx, peer, flag_off, seq);
+    };
+    bool first = true;
+    const auto send_segment = [&](int d, uint32_t seg) noexcept {
+        const Direction& dir = dirs[d];
+        const uint8_t* src = rank == 0 ? slot.tx_buf : slot.rx_buf[root_pidx];
+        const RingPeerRxFlag* flags = seg_flags(d, seg);
+        const size_t off = dir.half.seg_off(seg), len = dir.half.seg_len(seg);
+        size_t src_off = 0u, dst_off = 0u, f0_off = 0u, f1_off = 0u;
+        // All ranks allocate identical slabs, so local offsets address the peer's slab.
+        if (!direct_slab_offset(src, src_off) ||
+            !direct_slab_offset(slot.rx_buf[ring_peer_index(dir.next, 0)], dst_off) ||
+            !direct_slab_offset(&flags[0].seq, f0_off) || !direct_slab_offset(&flags[1].seq, f1_off) ||
+            !post_direct_peer_split(slot_idx, dir.next, src_off + off, dst_off + off, len, f0_off, f1_off, seq,
+                                    dual, use_inline_hint(len, slot.flags), first)) {
+            return false;
+        }
+        first = false;
+        return true;
+    };
+
+    // One loop drives both directions, so a stalled one never holds up the other.
+    const auto run = [&]() noexcept -> uint32_t {
+        bool published = rank == 0;
+        std::chrono::steady_clock::time_point deadline{};
+        for (uint32_t spins = 0u;;) {
+            if (stopped()) return kRingStatusTransportFailed;
+            bool progress = false, done = true;
+            for (int d = 0; d < 2; ++d) {
+                Direction& dir = dirs[d];
+                if (dir.sends && !dir.granted &&
+                    ring_seq_reached(ring_host_load_acquire(
+                        &slot.phase_ready_flag[ring_peer_index(rank, dir.next)].seq), seq)) {
+                    dir.granted = true;
+                    progress = true;
+                }
+                if (dir.grant_due && (dir.prev != 0 || dir.granted)) {
+                    if (!send_grant(dir.prev)) return kRingStatusTransportFailed;
+                    dir.grant_due = false;
+                    progress = true;
+                }
+                while (dir.receives && dir.got < dir.half.n_segs) {
+                    const RingPeerRxFlag* flags = seg_flags(d, dir.got);
+                    if (!ring_seq_reached(ring_host_load_acquire(&flags[0].seq), seq) ||
+                        (dual && dir.half.seg_len(dir.got) >= 2u &&
+                         !ring_seq_reached(ring_host_load_acquire(&flags[1].seq), seq))) {
+                        break;
+                    }
+                    ++dir.got;
+                    progress = true;
+                }
+                const uint32_t ready = dir.receives ? dir.got : dir.half.n_segs;
+                while (dir.sends && dir.granted && dir.sent < ready) {
+                    if (!send_segment(d, dir.sent)) return kRingStatusTransportFailed;
+                    ++dir.sent;
+                    progress = true;
+                }
+                done = done && !dir.grant_due && (!dir.receives || dir.got == dir.half.n_segs) &&
+                       (!dir.sends || dir.sent == dir.half.n_segs);
+            }
+            if (!published && dirs[0].got == dirs[0].half.n_segs && dirs[1].got == dirs[1].half.n_segs) {
+                // The GPU waits on the flags of a plain broadcast from rank 0.
+                ring_host_to_gpu_dma_fence();
+                ring_host_store_release(&slot.peer_rx_flag[root_pidx][0].seq, seq);
+                if (dual) ring_host_store_release(&slot.peer_rx_flag[root_pidx][1].seq, seq);
+                published = true;
+            }
+            if (done) return kRingStatusOk;
+            if (progress) continue;
+            if ((spins & 3u) == 0u && total_pending_sends_ > 0u && !reap_direct_send_cqes()) {
+                return kRingStatusTransportFailed;
+            }
+            if (spins == 0u) deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
+                ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                return kRingStatusTimeout;
+            }
+            ring_cpu_pause();
+        }
+    };
+    const uint32_t st = run();
+    if (!finish_posting(slot, slot_idx, seq, st == kRingStatusOk)) {
+        return st != kRingStatusOk ? st : kRingStatusTransportFailed;
+    }
+    slot.last_wire_rounds = 3u;
+    return kRingStatusOk;
+}
+
 bool GpuDirectRingProxy::receive_and_reduce_rsag(
     GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& part,
     size_t r1_rx_off, uint64_t posted_ns, uint64_t& recv_ns
@@ -2681,6 +2813,11 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
     }
 
     if (direct_mr_active_ && ring_host_uses_direct_peer_flags(ctrl_, &slot)) {
+        if (is_ring4_ && slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP && (slot.flags & kRingFlagRing4Split) != 0u) {
+            const uint32_t st = run_direct_ring4_bcast(slot, slot_idx, seq, nbytes);
+            direct_peer_flag_out = st == kRingStatusOk;
+            return st;
+        }
         // Only the all-gather has a threshold of its own. A larger one than the pairwise threshold leaves the payloads
         // in between on the pairwise schedule: they stay paced.
         const bool native_ag = slot.op == GpuDirectRingOp::ALLGATHER_BYTES_1HOP &&

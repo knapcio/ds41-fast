@@ -254,9 +254,10 @@ void test_a8_path_choice_and_channel() {
     constexpr size_t kHeader = 20u, kSparknetSlot = 4080u;
     const size_t largest = kHeader + batch_prefix_sample_payload_bytes(static_cast<uint32_t>(kMaxBatchPrefixSampleRows));
     CHECK(largest == 2068u);
-    CHECK(ds41::ctrl::plan_ctrl_send(true, largest, 0u, false, kSparknetSlot).use_rdma);
-    CHECK(!ds41::ctrl::plan_ctrl_send(true, largest, 0u, true, kSparknetSlot).use_rdma);
-    CHECK(!ds41::ctrl::plan_ctrl_send(false, largest, 0u, false, kSparknetSlot).use_rdma);
+    using ds41::ctrl::RdmaCtrlState;
+    CHECK(ds41::ctrl::plan_ctrl_send(RdmaCtrlState::ActiveHealthy, largest, 0u, false, kSparknetSlot).use_rdma);
+    CHECK(!ds41::ctrl::plan_ctrl_send(RdmaCtrlState::ActiveHealthy, largest, 0u, true, kSparknetSlot).use_rdma);
+    CHECK(!ds41::ctrl::plan_ctrl_send(RdmaCtrlState::DisabledByConfig, largest, 0u, false, kSparknetSlot).use_rdma);
 
     // The command goes to TCP only when the caller pinned the next command there, as for one slot.
     const std::string mesh = slurp("src/engine/06_cluster_mesh.cuh");

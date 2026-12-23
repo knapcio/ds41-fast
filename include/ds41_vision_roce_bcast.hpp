@@ -10,7 +10,9 @@
 // keeping `positions` and monotonic `vision_chunk_seq` on the existing TCP
 // control FIFO so CMD_VISION_CHUNK / CMD_FORWARD ordering is 100% preserved.
 //
-// Opt-in via `DS41_VISION_ROCE_BCAST=1` (default `0` for clean A/B).
+// Opt-in via `DS41_VISION_ROCE_BCAST=1` (default `0` for clean A/B). A switchless 4-ring has its own
+// switch, `DS41_RING4_VISION_ROCE=1` (default `0`): there the bytes go around the ring in both directions
+// (`kRingFlagRing4Split`). Without it a ring keeps TCP, also when DS41_VISION_ROCE_BCAST=1.
 // Transport state separates availability from health:
 //   - Disabled / Unavailable / Over chunk budget -> Legacy TCP fallback
 //   - Ready                                      -> Direct-MR RoCE broadcast
@@ -57,6 +59,16 @@ inline bool vision_roce_bcast_enabled_from_str(const char* val) noexcept {
 
 inline bool env_vision_roce_bcast() noexcept {
     return vision_roce_bcast_enabled_from_str(std::getenv("DS41_VISION_ROCE_BCAST"));
+}
+
+// Same strict parser: only literal "1" enables.
+inline bool env_ring4_vision_roce() noexcept {
+    return vision_roce_bcast_enabled_from_str(std::getenv("DS41_RING4_VISION_ROCE"));
+}
+
+// Which of the two switches counts depends on the topology, and neither one acts on the other's.
+inline constexpr bool vision_roce_requested(bool bcast_env, bool ring4_env, bool is_ring4) noexcept {
+    return is_ring4 ? ring4_env : bcast_env;
 }
 
 // Local async vision admission & pinned injection-plan staging gate:

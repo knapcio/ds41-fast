@@ -805,6 +805,33 @@ test-host: $(BUILD)/test_c1_opt_tree_host
 $(BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
+# Runs shipped code: a copy of the sparknet transport, so that the stand-in headers of tests/stub_sparknet are
+# found before include/, and the control methods of ClusterMesh, cut out because the class needs CUDA.
+RING4_HARDENING_GEN := $(BUILD)/host/ring4_hardening
+RING4_HARDENING_DEPS := tests/test_ring4_hardening_host.cpp $(RING4_HARDENING_GEN)/ds41_sparknet_transport.cuh $(RING4_HARDENING_GEN)/ring4_ctrl_methods.inc $(wildcard tests/stub_sparknet/*) src/engine/04_net_helpers.cuh src/engine/06_cluster_mesh.cuh include/ds41_sparknet_config.hpp include/ds41_ctrl_fastpath.hpp include/ds41_gpu_direct_ring.hpp include/ds41_kv_vmm.hpp include/ds41_rdma.hpp include/ds41_config.h
+RING4_HARDENING_INC := -iquote $(RING4_HARDENING_GEN) -iquote tests/stub_sparknet -Itests/stub_sparknet -DDS41_HAS_SPARKNET=1
+
+$(RING4_HARDENING_GEN)/ds41_sparknet_transport.cuh: include/ds41_sparknet_transport.cuh | $(BUILD)
+	mkdir -p $(@D)
+	cp $< $@
+
+$(RING4_HARDENING_GEN)/ring4_ctrl_methods.inc: src/engine/06_cluster_mesh.cuh tests/extract_methods.py | $(BUILD)
+	mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ \
+		'bool rdma_ctrl_links_ready() const' \
+		'ds41::ctrl::RdmaCtrlState rdma_ctrl_state() const' \
+		'bool rdma_ctrl_active() const' \
+		'void abort_after_rdma_ctrl_fault(' \
+		'void log_ctrl_send_failure(' \
+		'void note_collective_sync()' \
+		'void poison_and_abort_ctrl()' \
+		'bool broadcast_ctrl_packet('
+
+$(BUILD)/test_ring4_hardening_host: $(RING4_HARDENING_DEPS) $(BUILD)/host/src/gpu_direct_ring.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(RING4_HARDENING_INC) -pthread $< $(BUILD)/host/src/gpu_direct_ring.o -o $@
+
+test-host: $(BUILD)/test_ring4_hardening_host
+
 $(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_longctx_decode.hpp include/ds41_config.h include/ds41_engram_dedup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1038,6 +1065,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_w4_swa_boundary_host
 	./$(BUILD)/test_wfet_gumbel_host
 	./$(BUILD)/test_sparknet_config_host
+	./$(BUILD)/test_ring4_hardening_host
 	./$(BUILD)/test_scratch_arena_host
 	./$(BUILD)/test_multislot_sync_a1_a3_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
@@ -1113,6 +1141,9 @@ $(ASAN_BUILD)/test_shipped_defaults_host: tests/test_shipped_defaults_host.cpp i
 
 $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_sparknet_config_host.cpp -o $@
+
+$(ASAN_BUILD)/test_ring4_hardening_host: $(RING4_HARDENING_DEPS) $(ASAN_BUILD)/host/src/gpu_direct_ring.o | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $(RING4_HARDENING_INC) -pthread $< $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
 
 $(ASAN_BUILD)/test_tp3_split_prefill_host: $(TP3_SPLIT_PREFILL_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
@@ -1306,6 +1337,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_default_flags_parity_host \
 	$(ASAN_BUILD)/test_shipped_defaults_host \
 	$(ASAN_BUILD)/test_sparknet_config_host \
+	$(ASAN_BUILD)/test_ring4_hardening_host \
 	$(ASAN_BUILD)/test_scratch_arena_host \
 	$(ASAN_BUILD)/test_tp3_split_prefill_host \
 	$(ASAN_BUILD)/test_engram_sp_dedup_host \

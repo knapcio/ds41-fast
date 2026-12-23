@@ -574,22 +574,39 @@ struct RdmaCtrlSyncState {
     }
 };
 
+// The RDMA control channel after the startup agreement. "Not ready" alone does not say which of the first
+// and the last state holds, and only the first one may use plain TCP: a channel that worked before can have
+// commands in flight that a worker has not read yet (on ring4 rank 1 still relays them to rank 2), and a
+// plain TCP command would overtake them.
+enum class RdmaCtrlState : uint8_t {
+    DisabledByConfig = 0,    // never agreed at startup: TCP carries every command
+    ActiveHealthy = 1,
+    NegotiatedButFailed = 2, // agreed, then the transport failed: stop the session
+};
+
+inline constexpr RdmaCtrlState rdma_ctrl_state(bool negotiated, bool transport_ready) noexcept {
+    if (!negotiated) return RdmaCtrlState::DisabledByConfig;
+    return transport_ready ? RdmaCtrlState::ActiveHealthy : RdmaCtrlState::NegotiatedButFailed;
+}
+
 // Helper determining whether Rank 0 should route a control packet over RDMA or TCP.
 struct CtrlSendPlan {
     bool use_rdma              = false;
     bool need_credit_sync_ack  = false; // must drain RDMA credit window over TCP before RDMA send
     bool prepend_tcp_sync      = false; // must prepend CMD_CTRL_TCP_SYNC(rdma_tx_seq, flags=0) to TCP send
+    bool fail_closed           = false; // send nothing, on neither path: poison and abort the session
 };
 
 inline CtrlSendPlan plan_ctrl_send(
-    bool rdma_active,
+    RdmaCtrlState state,
     size_t payload_bytes,
     uint32_t unacked_rdma_ctrl,
     bool force_tcp,
     size_t transport_max_payload = kRdmaCtrlMaxPayloadBytes // slot payload of the active control transport
 ) noexcept {
     CtrlSendPlan plan{};
-    if (!rdma_active) {
+    if (state != RdmaCtrlState::ActiveHealthy) {
+        plan.fail_closed = (state != RdmaCtrlState::DisabledByConfig);
         return plan;
     }
     const size_t rdma_max_payload =

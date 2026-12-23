@@ -226,19 +226,20 @@ void test_ctrl_fastpath_and_fifo_sync() {
     REQUIRE(std::memcmp(out_b, raw.data() + 20u, 44u) == 0);
 
     // 4. Send plan & strict FIFO ordering state machine
-    auto p1 = plan_ctrl_send(true, 248u, 0u, false);
+    constexpr RdmaCtrlState kHealthy = RdmaCtrlState::ActiveHealthy;
+    auto p1 = plan_ctrl_send(kHealthy, 248u, 0u, false);
     REQUIRE(p1.use_rdma && !p1.need_credit_sync_ack && !p1.prepend_tcp_sync);
 
-    auto p2 = plan_ctrl_send(true, 64u, kRdmaCtrlCreditWindow, false);
+    auto p2 = plan_ctrl_send(kHealthy, 64u, kRdmaCtrlCreditWindow, false);
     REQUIRE(p2.use_rdma && p2.need_credit_sync_ack && !p2.prepend_tcp_sync);
 
     for (size_t m : {96u, 128u, 160u, 192u})
-        REQUIRE(plan_ctrl_send(true, 20 + 36 * m + 516 + 1284, 3u, false).use_rdma);
-    REQUIRE(plan_ctrl_send(true, kRdmaCtrlMaxPayloadBytes, 3u, false).use_rdma);
-    auto p3 = plan_ctrl_send(true, kRdmaCtrlMaxPayloadBytes + 1, 3u, false);
+        REQUIRE(plan_ctrl_send(kHealthy, 20 + 36 * m + 516 + 1284, 3u, false).use_rdma);
+    REQUIRE(plan_ctrl_send(kHealthy, kRdmaCtrlMaxPayloadBytes, 3u, false).use_rdma);
+    auto p3 = plan_ctrl_send(kHealthy, kRdmaCtrlMaxPayloadBytes + 1, 3u, false);
     REQUIRE(!p3.use_rdma && !p3.need_credit_sync_ack && p3.prepend_tcp_sync);
 
-    auto p4 = plan_ctrl_send(true, kRdmaCtrlMaxPayloadBytes + 1, 0u, false);
+    auto p4 = plan_ctrl_send(kHealthy, kRdmaCtrlMaxPayloadBytes + 1, 0u, false);
     REQUIRE(!p4.use_rdma && !p4.prepend_tcp_sync);
 
     // Issue #54: sparknet's control slot holds 4,080 bytes. Larger commands must use TCP behind a sync marker.
@@ -246,17 +247,17 @@ void test_ctrl_fastpath_and_fifo_sync() {
     auto prefill_cmd = [](size_t rows, size_t lookahead) {
         return 20u + 36u * rows + (lookahead ? 24u + 4u * lookahead : 0u);
     };
-    REQUIRE(plan_ctrl_send(true, prefill_cmd(112u, 0u), 0u, false, kSparknetCtrlMax).use_rdma);
+    REQUIRE(plan_ctrl_send(kHealthy, prefill_cmd(112u, 0u), 0u, false, kSparknetCtrlMax).use_rdma);
     for (size_t rows : {113u, 2000u, 3616u, 8192u, 9101u, 9102u, 16384u}) {
-        const auto idle = plan_ctrl_send(true, prefill_cmd(rows, 0u), 0u, false, kSparknetCtrlMax);
+        const auto idle = plan_ctrl_send(kHealthy, prefill_cmd(rows, 0u), 0u, false, kSparknetCtrlMax);
         REQUIRE(!idle.use_rdma && !idle.prepend_tcp_sync);
-        const auto behind_rdma = plan_ctrl_send(true, prefill_cmd(rows, 0u), 3u, false, kSparknetCtrlMax);
+        const auto behind_rdma = plan_ctrl_send(kHealthy, prefill_cmd(rows, 0u), 3u, false, kSparknetCtrlMax);
         REQUIRE(!behind_rdma.use_rdma && behind_rdma.prepend_tcp_sync);
     }
-    REQUIRE(!plan_ctrl_send(true, prefill_cmd(8192u, 7308u), 0u, false, kSparknetCtrlMax).use_rdma);
-    REQUIRE(plan_ctrl_send(true, kSparknetCtrlMax, 0u, false, kSparknetCtrlMax).use_rdma);
-    REQUIRE(!plan_ctrl_send(true, kSparknetCtrlMax + 1u, 0u, false, kSparknetCtrlMax).use_rdma);
-    REQUIRE(!plan_ctrl_send(true, kRdmaCtrlMaxPayloadBytes + 1u, 0u, false, SIZE_MAX).use_rdma);
+    REQUIRE(!plan_ctrl_send(kHealthy, prefill_cmd(8192u, 7308u), 0u, false, kSparknetCtrlMax).use_rdma);
+    REQUIRE(plan_ctrl_send(kHealthy, kSparknetCtrlMax, 0u, false, kSparknetCtrlMax).use_rdma);
+    REQUIRE(!plan_ctrl_send(kHealthy, kSparknetCtrlMax + 1u, 0u, false, kSparknetCtrlMax).use_rdma);
+    REQUIRE(!plan_ctrl_send(kHealthy, kRdmaCtrlMaxPayloadBytes + 1u, 0u, false, SIZE_MAX).use_rdma);
 
     // Worker FIFO state machine: TCP sync arrives BEFORE 2 in-flight RDMA commands!
     RdmaCtrlSyncState st{};

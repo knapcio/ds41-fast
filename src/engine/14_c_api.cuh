@@ -1431,6 +1431,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::fold_vision_roce_bcast_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->cluster.vision_roce_bcast_active());
+                local_agree.binary_digest_u64 = ds41::fold_ring4_vision_roce_startup_agreement(
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled && eng->cluster.sparknet_ring4() && eng->cluster.vision_roce_bcast_active());
                 local_agree.binary_digest_u64 = ds41::vision_tp::fold_vision_tp_startup_agreement(
                     local_agree.binary_digest_u64,
                     eng->vision_enabled && eng->vision_tp_enabled,

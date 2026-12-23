@@ -24,7 +24,24 @@
 #define DS41_SPARKNET_VERSION_STRING "0.7.x"
 #endif
 
+// ABI numbers of the linked library and of the headers. Both are 0 for a release without them.
+#if defined(SPARKNET_ROCE_MESH_ABI_VERSION)
+#define DS41_SPARKNET_MESH_ABI() roce_mesh_abi_version()
+#define DS41_SPARKNET_MESH_ABI_HEADER SPARKNET_ROCE_MESH_ABI_VERSION
+#else
+#define DS41_SPARKNET_MESH_ABI() 0
+#define DS41_SPARKNET_MESH_ABI_HEADER 0
+#endif
+#if defined(SPARKNET_ROCE_ABI_VERSION)
+#define DS41_SPARKNET_HOST_ABI() roce_abi_version()
+#define DS41_SPARKNET_HOST_ABI_HEADER SPARKNET_ROCE_ABI_VERSION
+#else
+#define DS41_SPARKNET_HOST_ABI() 0
+#define DS41_SPARKNET_HOST_ABI_HEADER 0
+#endif
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -204,50 +221,33 @@ public:
         }
 
         // 0. Fail-closed cross-rank agreement on Sparknet wire parameters and slab layout.
+        // This must stay the first exchange: the blob sizes below come from the linked sparknet library, and
+        // ranks with different releases would wait for bytes that never come.
         {
-            struct SparknetWireAgreement {
-                uint32_t magic;
-                int32_t  ring4;
-                int32_t  n_stripes;
-                uint32_t single_lane_max_bytes;
-                uint64_t slab_bytes;
-                uint64_t slab_layout_checksum;
-            };
-            static_assert(sizeof(SparknetWireAgreement) == 32u, "SparknetWireAgreement must be 32 bytes");
-            uint64_t layout_ck = 0ull;
+            SparknetWireAgreement local_wire{};
+            local_wire.ring4 = static_cast<int32_t>(cfg_.ring4);
+            local_wire.n_stripes = static_cast<int32_t>(cfg_.n_stripes);
+            local_wire.single_lane_max_bytes = single_lane_max_bytes_;
+            local_wire.slab_bytes = static_cast<uint64_t>(slab_bytes);
             if (slab_bytes >= sizeof(ds41::comm::GpuDirectRingControl)) {
-                layout_ck = reinterpret_cast<const ds41::comm::GpuDirectRingControl*>(slab_ptr)->layout_checksum;
+                local_wire.slab_layout_checksum =
+                    reinterpret_cast<const ds41::comm::GpuDirectRingControl*>(slab_ptr)->layout_checksum;
             }
-            const SparknetWireAgreement local_wire{
-                0x534E5731u, // "SNW1"
-                static_cast<int32_t>(cfg_.ring4),
-                static_cast<int32_t>(cfg_.n_stripes),
-                single_lane_max_bytes_,
-                static_cast<uint64_t>(slab_bytes),
-                layout_ck,
-            };
+            local_wire.sparknet_version = DS41_SPARKNET_VERSION_NUMBER;
+            local_wire.mesh_abi = static_cast<int32_t>(DS41_SPARKNET_MESH_ABI());
+            local_wire.mesh_abi_header = DS41_SPARKNET_MESH_ABI_HEADER;
+            local_wire.mesh_blob_bytes = static_cast<int32_t>(roce_mesh_blob_size());
+            local_wire.host_abi = static_cast<int32_t>(DS41_SPARKNET_HOST_ABI());
+            local_wire.host_abi_header = DS41_SPARKNET_HOST_ABI_HEADER;
+            local_wire.host_blob_bytes = roce_blob_bytes();
+
             std::array<SparknetWireAgreement, kWorld> all_wire{};
             if (!tcp_allgather(&local_wire, all_wire.data(), sizeof(SparknetWireAgreement))) {
                 err_out = "TCP allgather of sparknet wire agreement failed";
                 return false;
             }
-            for (int r = 0; r < kWorld; ++r) {
-                const auto& w = all_wire[static_cast<size_t>(r)];
-                if (w.magic != local_wire.magic ||
-                    w.ring4 != local_wire.ring4 ||
-                    w.n_stripes != local_wire.n_stripes ||
-                    w.single_lane_max_bytes != local_wire.single_lane_max_bytes ||
-                    w.slab_bytes != local_wire.slab_bytes ||
-                    w.slab_layout_checksum != local_wire.slab_layout_checksum) {
-                    err_out = "sparknet cross-rank wire config mismatch vs rank " + std::to_string(r) +
-                              " (ring4=" + std::to_string(local_wire.ring4) + "/" + std::to_string(w.ring4) +
-                              ", stripes=" + std::to_string(local_wire.n_stripes) + "/" + std::to_string(w.n_stripes) +
-                              ", single_lane=" + std::to_string(local_wire.single_lane_max_bytes) + "/" +
-                              std::to_string(w.single_lane_max_bytes) +
-                              ", slab=" + std::to_string(local_wire.slab_bytes) + "/" + std::to_string(w.slab_bytes) + ")";
-                    return false;
-                }
-            }
+            // Fails with "sparknet cross-rank wire config mismatch vs rank N" on every rank.
+            if (!check_sparknet_wire_agreement(local_wire, all_wire.data(), kWorld, err_out)) return false;
         }
 
         // Configure sparknet host-wake policy BEFORE creating/starting either the Direct-MR

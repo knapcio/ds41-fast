@@ -29,6 +29,10 @@ make -B -j4 lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking
 | `v0.7.0` to `v0.8.0` | Yes. The relay code is the same in all of them, and it is the code the ring reports in [#18](https://github.com/knapcio/ds41-fast/issues/18) were measured with |
 | `v0.9.0` and later | Still recommend `v0.8.0`. In `v0.9.0+`, the relay thread sleeps when idle and data from a neighbor does not wake it when `host_wake` is on. `ds41-fast` forces `host_wake=0` on `ring4` for every `sparknet` version `>= v0.9.0` (before `roce_mesh_create()`, and re-asserted after `roce_mesh_start()` and `roce_start()`) to prevent stalls. The cost is small: the relay polls every ≤3&nbsp;ms when idle, so the first relayed write after an idle period can wait up to 3&nbsp;ms |
 
+Build all four nodes against the same `sparknet` release. The nodes compare release, ABI and connection record sizes first, and startup stops with `sparknet cross-rank wire config mismatch` if they differ. A node that does not answer during this exchange stops startup after 60&nbsp;s.
+
+If the RoCE mesh fails while the cluster runs, the session stops with `the RDMA control channel failed`. It does not continue over TCP, because a node could then run commands in the wrong order. Restart the cluster on all nodes.
+
 Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code or dependency. If you launch that library with `DS41_SPARKNET_MAP` or `DS41_TRANSPORT=sparknet` set, startup fails with a rebuild message.
 
 ## Configure and launch
@@ -88,7 +92,7 @@ The GPU fast paths are the same as with a switch, and startup fails if Direct-MR
 
 Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPARK_MOE_M3_PDL`, `DS41_PF_SCRATCH`, `DS41_PREFILL_SWA_BOUNDARY_AG`, `DS41_W2_DECOUPLED_TX=2`, `DS41_PREFILL_PAIRED_32K_W1W3`) are on by default, also on `ring4`. They were checked for `ring4` by code review, but not yet benchmarked on a physical ring. If you troubleshoot a ring, turn them off one at a time with `=0` in `DS41_ENV`. With `DS41_PREFILL_SWA_BOUNDARY_AG=1` the SWA exchange moves to the small path, whose `rank^2` leg uses the CPU relay.
 
-`DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP, and local vision staging stays on the stock path.
+`DS41_VISION_ROCE_BCAST=1` is withheld automatically on `ring4`: image features go to the workers over TCP, and local vision staging stays on the stock path. To send them over RoCE, set `DS41_RING4_VISION_ROCE=1` on all four nodes. It splits each chunk between the two directions of the ring and uses direct cables only. It is tested on the host, but not yet timed on a physical ring.
 
 ## Opt-in prefill all-gather tuning
 

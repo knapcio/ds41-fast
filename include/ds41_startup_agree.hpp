@@ -639,6 +639,21 @@ inline uint64_t fold_vision_roce_bcast_startup_agreement(
     return h;
 }
 
+// DS41_RING4_VISION_ROCE: the same broadcast on a switchless 4-ring, half of it in each direction. Ranks
+// must run the same version of it, so it gets its own tag. Off leaves the digest unchanged.
+inline uint64_t fold_ring4_vision_roce_startup_agreement(
+    uint64_t binary_digest_u64,
+    bool effective
+) noexcept {
+    if (!effective) return binary_digest_u64;
+    uint64_t h = binary_digest_u64;
+    for (const char c : {'V', 'R', '4', 'S', '1'}) {
+        h ^= static_cast<uint64_t>(static_cast<uint8_t>(c));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 // DS41_C1_ADAPT_DEPTH / DS41_C1_PLD: request-local C=1 adaptive depth + indexed PLD
 // startup agreement fold (default ON since v0.11.0). Explicit OFF (c1_adapt_tag == 0ULL)
 // leaves binary_digest_u64 unchanged.

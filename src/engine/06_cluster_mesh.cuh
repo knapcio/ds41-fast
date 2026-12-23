@@ -129,9 +129,11 @@ public:
              ds41::wormhole::lpt_wormhole_asym_env() || ds41::wormhole::c1_rdma_stripe_env());
         // WH-10: Opt-in registered-buffer Direct-MR RoCE broadcast for Vision BF16 features
         // (default OFF for clean A/B; separates startup availability from runtime health).
+        // The topology is not known yet: exchange_and_agree_capabilities() picks the switch that counts.
         vision_roce_bcast_requested_ = ds41::vision_roce::env_vision_roce_bcast();
+        ring4_vision_roce_requested_ = ds41::vision_roce::env_ring4_vision_roce();
         vision_roce_bcast_enabled_ =
-            vision_roce_bcast_requested_ &&
+            (vision_roce_bcast_requested_ || ring4_vision_roce_requested_) &&
             ring_direct_enabled_ && ring_zero_copy_enabled_ &&
             tp_policy_.vision_roce_bcast;
         ring_prefill_rs_enabled_ = ring_direct_enabled_ && sp_prefill_enabled_;
@@ -283,30 +285,18 @@ public:
                 shutdown_and_close(false);
                 return false;
             }
+            // A finite deadline per exchange: a rank with another sparknet build must not block the others.
             auto tcp_allgather = [&](const void* local_in, void* out_all, size_t nbytes) -> bool {
-                auto* dst = static_cast<uint8_t*>(out_all);
-                if (rank_ == 0) {
-                    std::memcpy(dst, local_in, nbytes);
-                    for (int r = 1; r < world_size_; ++r) {
-                        const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                        if (fd < 0 || !recv_all(fd, dst + static_cast<size_t>(r) * nbytes, nbytes)) {
-                            return false;
-                        }
-                    }
-                    for (int r = 1; r < world_size_; ++r) {
-                        const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                        if (fd < 0 || !send_all(fd, dst, static_cast<size_t>(world_size_) * nbytes)) {
-                            return false;
-                        }
-                    }
+                int peer = -1;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kSparknetStartupExchangeSec);
+                if (star_allgather_deadline(rank_, world_size_, rank0_ctrl_fd_, worker_ctrl_fds_.data(),
+                                            local_in, out_all, nbytes, deadline, &peer)) {
                     return true;
                 }
-                if (rank0_ctrl_fd_ < 0 ||
-                    !send_all(rank0_ctrl_fd_, local_in, nbytes) ||
-                    !recv_all(rank0_ctrl_fd_, dst, static_cast<size_t>(world_size_) * nbytes)) {
-                    return false;
-                }
-                return true;
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d sparknet startup exchange (%zu bytes) with rank %d failed or exceeded %d s\n",
+                    rank_, nbytes, peer, kSparknetStartupExchangeSec);
+                return false;
             };
 
             ds41::comm::GpuDirectRingSlabConfig scfg{};
@@ -802,8 +792,22 @@ public:
         }
         return peer_links_[0] != nullptr && peer_links_[0]->ctrl_ready();
     }
+    ds41::ctrl::RdmaCtrlState rdma_ctrl_state() const noexcept {
+        return ds41::ctrl::rdma_ctrl_state(rdma_ctrl_enabled_ && world_size_ > 1, rdma_ctrl_links_ready());
+    }
     bool rdma_ctrl_active() const noexcept {
-        return rdma_ctrl_enabled_ && rdma_ctrl_links_ready();
+        return rdma_ctrl_state() == ds41::ctrl::RdmaCtrlState::ActiveHealthy;
+    }
+    // The control channel was agreed at startup and has failed. TCP must not take over: see RdmaCtrlState.
+    void abort_after_rdma_ctrl_fault(const char* where) noexcept {
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) (void)sparknet_.healthy(); // logs the reason
+#endif
+        std::fprintf(stderr,
+            "[ds41_engine] rank=%d FATAL: the RDMA control channel failed %s, after %u commands; "
+            "stopping the session instead of switching to TCP\n",
+            rank_, where, rank_ == 0 ? rdma_tx_seq_ : rdma_ctrl_sync_.rdma_rx_seq);
+        poison_and_abort_ctrl();
     }
     // Largest command that fits one RDMA control slot of the active transport. Larger ones use TCP.
     size_t rdma_ctrl_max_payload() const noexcept {
@@ -2132,7 +2136,11 @@ public:
         }
 
         const ds41::ctrl::CtrlSendPlan plan = ds41::ctrl::plan_ctrl_send(
-            rdma_ctrl_active(), len, unacked_rdma_ctrl_, force_tcp, rdma_ctrl_max_payload());
+            rdma_ctrl_state(), len, unacked_rdma_ctrl_, force_tcp, rdma_ctrl_max_payload());
+        if (plan.fail_closed) {
+            abort_after_rdma_ctrl_fault("before a command");
+            return false;
+        }
 
         if (plan.use_rdma) {
             // Drain either a full RDMA credit window OR any prior unacknowledged TCP control
@@ -2242,8 +2250,16 @@ public:
                 return false;
             }
         }
-        if (rdma_ctrl_active()) {
-            tcp_barrier_needed_ = true;
+        switch (rdma_ctrl_state()) {
+            case ds41::ctrl::RdmaCtrlState::DisabledByConfig:
+                break;
+            case ds41::ctrl::RdmaCtrlState::ActiveHealthy:
+                tcp_barrier_needed_ = true;
+                break;
+            case ds41::ctrl::RdmaCtrlState::NegotiatedButFailed:
+                // Failed during the send. The marker keeps this command in order, but nothing may follow it.
+                abort_after_rdma_ctrl_fault("during a TCP command");
+                return false;
         }
         return true;
     }
@@ -3116,7 +3132,7 @@ public:
             return ds41::vision_roce::VisionTransportState::Faulted;
         }
 #endif
-        if (!vision_roce_bcast_requested_) {
+        if (!vision_roce_bcast_requested_ && !(ring4_vision_roce_requested_ && sparknet_ring4())) {
             return ds41::vision_roce::VisionTransportState::Disabled;
         }
         if (!vision_roce_bcast_enabled_ ||
@@ -3201,7 +3217,8 @@ public:
             ::close(rank0_ctrl_fd_);
             rank0_ctrl_fd_ = -1;
         }
-        rdma_ctrl_enabled_ = false;
+        // rdma_ctrl_enabled_ stays: clearing it would turn a failed control channel into "never agreed",
+        // which may use TCP. shutdown_and_close() resets it.
     }
 
     // WH-10: Control-plane metadata + positions packet for RoCE-backed CMD_VISION_CHUNK.
@@ -3247,6 +3264,8 @@ public:
     //   - Workers 1..3 invalidate `d_rx_completion` before chunk 0, wait on NIC-written
     //     `peer_rx_flag[rank - 1][rail]`, unpack bit-exact bytes into `d_dst_worker`, and
     //     commit `d_rx_completion` after the final chunk ONLY if the ring remains healthy (P0-3).
+    //   - On ring4 (DS41_RING4_VISION_ROCE=1) the proxies send the bytes around the ring in both directions,
+    //     see GpuDirectRingProxy::run_direct_ring4_bcast. The kernels are the same.
     bool ring_bcast_root0_bytes(
         const void* d_src_root0,
         void* d_dst_worker,
@@ -3281,6 +3300,7 @@ public:
 
         const uint32_t flags =
             (rsbal_enabled_ ? ds41::comm::kRingFlagRsbalDualRail : ds41::comm::kRingFlagNone) |
+            (sparknet_ring4() ? ds41::comm::kRingFlagRing4Split : ds41::comm::kRingFlagNone) |
             ds41::comm::kRingFlagInlineHint;
         const auto* d_src_u8 = static_cast<const uint8_t*>(d_src_root0);
         auto* d_dst_u8       = static_cast<uint8_t*>(d_dst_worker);
@@ -4271,7 +4291,12 @@ public:
         if (worker_shutdown_) return WorkerPollStatus::CmdShutdown;
         if (rank0_ctrl_fd_ < 0) return WorkerPollStatus::Error;
 
-        const bool use_rdma = rdma_ctrl_active();
+        const ds41::ctrl::RdmaCtrlState rdma_state = rdma_ctrl_state();
+        if (rdma_state == ds41::ctrl::RdmaCtrlState::NegotiatedButFailed) {
+            abort_after_rdma_ctrl_fault("while waiting for a command");
+            return WorkerPollStatus::Error;
+        }
+        const bool use_rdma = rdma_state == ds41::ctrl::RdmaCtrlState::ActiveHealthy;
         bool sparknet_rdma_ctrl = false;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         sparknet_rdma_ctrl = use_rdma && sparknet_.active();
@@ -4347,7 +4372,7 @@ public:
                     return consume_rdma_pkt(pkt, pkt_len);
                 }
                 if (rrc < 0) {
-                    poisoned_ = true;
+                    abort_after_rdma_ctrl_fault("while reading a command");
                     return WorkerPollStatus::Error;
                 }
             }
@@ -4456,7 +4481,7 @@ public:
                             return consume_rdma_pkt(pkt, pkt_len);
                         }
                         if (rrc < 0) {
-                            poisoned_ = true;
+                            abort_after_rdma_ctrl_fault("while reading a command");
                             return WorkerPollStatus::Error;
                         }
                     }
@@ -4540,7 +4565,7 @@ public:
                     return consume_rdma_pkt(pkt, pkt_len);
                 }
                 if (rrc < 0) {
-                    poisoned_ = true;
+                    abort_after_rdma_ctrl_fault("while reading a command");
                     return WorkerPollStatus::Error;
                 }
                 const int cfd = r0_link->ctrl_comp_fd();
@@ -4566,7 +4591,7 @@ public:
                     const int rrc = poll_rdma_ctrl(&pkt, &pkt_len);
                     if (rrc > 0) return consume_rdma_pkt(pkt, pkt_len);
                     if (rrc < 0) {
-                        poisoned_ = true;
+                        abort_after_rdma_ctrl_fault("while reading a command");
                         return WorkerPollStatus::Error;
                     }
                     const bool has_idle_dl = (timeout_ms >= 0) || has_abs_deadline;
@@ -5327,7 +5352,9 @@ private:
                         local_caps.flags |= ds41::comm::kClusterCapLptWormhole2W;
                     }
                 }
-                if (vision_roce_bcast_enabled_ && !sparknet_ring4() &&
+                if (vision_roce_bcast_enabled_ &&
+                    ds41::vision_roce::vision_roce_requested(
+                        vision_roce_bcast_requested_, ring4_vision_roce_requested_, sparknet_ring4()) &&
                     ring_alloc_.control_dev() != nullptr && ring_alloc_.dev_state() != nullptr) {
                     local_caps.flags |= ds41::comm::kClusterCapVisionRoceBcast;
                 }
@@ -10152,6 +10179,7 @@ private:
     bool                               decode_direct_mr_enabled_   = true;
     bool                               lpt_wormhole_2wave_enabled_ = true;
     bool                               vision_roce_bcast_requested_ = false;
+    bool                               ring4_vision_roce_requested_ = false;
     bool                               vision_roce_bcast_enabled_   = false;
     bool                               ring_prefill_rs_enabled_ = true;
     bool                               ring4_paired_rs_enabled_ = false; // switchless four-rank ring only

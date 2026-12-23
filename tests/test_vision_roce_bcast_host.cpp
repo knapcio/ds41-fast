@@ -19,6 +19,9 @@
 //      rejects and guarded injection consumes ZERO bytes of stale/partial slab!
 //   7. Legacy (`exchange_round`) non-Direct-MR ring round-trip
 //   8. Faults, bounds errors, P1-3 pre-post fault suppression, and cancellation
+//   9. `DS41_RING4_VISION_ROCE`: switch, startup digest, and the split ring4 broadcast (half clockwise,
+//      half counterclockwise, neighbours only): exact bytes at many sizes, every link and rail dropped once,
+//      a failed post at every position, a missing rank
 // ============================================================================
 
 #include "ds41_vision_roce_bcast.hpp"
@@ -115,6 +118,8 @@ public:
         std::vector<uint8_t> wire_copy; // Snapshotted from src slab at post_write (like NIC DMA read)
         std::chrono::steady_clock::time_point deliver_at;
         bool     drop_flag_only = false; // Simulate rail drop after post (no remote flag written!)
+        size_t   local_off = 0u;
+        size_t   late_bytes = 0u;        // > 0: read the source at delivery, see set_late_dma_read()
     };
 
     AsyncDelayedDirectMrFabric() = default;
@@ -162,14 +167,27 @@ public:
     // a mid-chunk Rail-1 hardware drop during chunk `seq` while Rail 0 succeeds!).
     void inject_drop_write(int dst_rank, uint32_t rail, uint64_t seq) noexcept {
         std::lock_guard<std::mutex> lk(fault_mtx_);
+        drop_src_  = -1;
         drop_dst_  = dst_rank;
         drop_rail_ = rail;
         drop_seq_  = seq;
     }
 
+    // The same for one sender only.
+    void inject_drop_link(int src_rank, int dst_rank, uint32_t rail, uint64_t seq) noexcept {
+        inject_drop_write(dst_rank, rail, seq);
+        std::lock_guard<std::mutex> lk(fault_mtx_);
+        drop_src_ = src_rank;
+    }
+
+    // A NIC may read the source at any time before the completion. Reading it at delivery finds a buffer
+    // that is released too early; the snapshot at post would hide that.
+    void set_late_dma_read(bool on) noexcept { late_dma_read_.store(on, std::memory_order_release); }
+
     void clear_faults() noexcept {
         fail_after_data_writes_.store(-1, std::memory_order_release);
         std::lock_guard<std::mutex> lk(fault_mtx_);
+        drop_src_  = -1;
         drop_dst_  = -1;
         drop_rail_ = 0u;
         drop_seq_  = 0ull;
@@ -211,12 +229,18 @@ public:
             // Check targeted rail drop (simulates Rail-1 mid-chunk drop!)
             {
                 std::lock_guard<std::mutex> lk(fault_mtx_);
-                if (drop_dst_ == dst_rank && drop_rail_ == rail && drop_seq_ == flag_val) {
+                if (drop_dst_ == dst_rank && drop_rail_ == rail && drop_seq_ == flag_val &&
+                    (drop_src_ < 0 || drop_src_ == src_rank)) {
                     op.drop_flag_only = true;
                 }
             }
-            op.wire_copy.resize(data_bytes);
-            std::memcpy(op.wire_copy.data(), src_slab + local_off, data_bytes);
+            if (late_dma_read_.load(std::memory_order_acquire)) {
+                op.local_off  = local_off;
+                op.late_bytes = data_bytes;
+            } else {
+                op.wire_copy.resize(data_bytes);
+                std::memcpy(op.wire_copy.data(), src_slab + local_off, data_bytes);
+            }
             total_data_bytes_.fetch_add(data_bytes, std::memory_order_relaxed);
             if (rail == 0u) rail0_data_bytes_.fetch_add(data_bytes, std::memory_order_relaxed);
             else            rail1_data_bytes_.fetch_add(data_bytes, std::memory_order_relaxed);
@@ -322,6 +346,8 @@ private:
                 uint8_t* dst_slab = slabs_[op.dst_rank];
                 if (!op.wire_copy.empty()) {
                     std::memcpy(dst_slab + op.remote_off, op.wire_copy.data(), op.wire_copy.size());
+                } else if (op.late_bytes > 0u) {
+                    std::memcpy(dst_slab + op.remote_off, slabs_[op.src_rank] + op.local_off, op.late_bytes);
                 }
                 auto* flag_ptr = reinterpret_cast<uint64_t*>(dst_slab + op.remote_flag_off);
                 ring_host_store_release(flag_ptr, op.flag_val);
@@ -355,7 +381,9 @@ private:
     std::atomic<uint64_t>   ring4_relay_ops_{0u};
     std::atomic<int>        fail_after_data_writes_{-1};
 
+    std::atomic<bool>       late_dma_read_{false};
     std::mutex              fault_mtx_;
+    int                     drop_src_  = -1;
     int                     drop_dst_  = -1;
     uint32_t                drop_rail_ = 0u;
     uint64_t                drop_seq_  = 0ull;
@@ -828,7 +856,8 @@ void run_and_verify_bcast_bytes(
     size_t chunk_cap_bytes,
     uint32_t expected_chunks,
     bool pipeline_root = false,
-    uint32_t vision_seq = 1u
+    uint32_t vision_seq = 1u,
+    uint32_t flags = kRingFlagDefault
 ) {
     std::array<std::vector<uint8_t>, 4> recv_bufs;
     std::array<VisionRxCompletion, 4> comps{};
@@ -846,7 +875,7 @@ void run_and_verify_bcast_bytes(
             VisionRxCompletion* comp = (r != 0) ? &comps[r] : nullptr;
             ok[r] = ring_host_bcast_root0_bytes(
                 h.allocs[r].control_host(), src, dst, payload.size(), chunk_cap_bytes,
-                kRingFlagDefault, 5000u, &chunks_run[r], pipeline_root, comp, vision_seq);
+                flags, 5000u, &chunks_run[r], pipeline_root, comp, vision_seq);
         });
     }
     for (int r = 0; r < 4; ++r) threads[r].join();
@@ -1022,19 +1051,21 @@ void test_p0_3_image_a_b_rail1_mid_chunk_fault() {
 //   - Odd sizes across inline / single-rail / dual-rail boundaries + zero-size
 //   - REAL interleaved ALLGATHER_BYTES_1HOP + ALLREDUCE_F32_1HOP + BCAST
 // ============================================================================
-void test_async_direct_mr_roundtrips(bool ring4_mode) {
+void test_async_direct_mr_roundtrips(bool ring4_mode, bool ring4_split = false) {
     FourRankHarness h;
+    const uint32_t bflags = kRingFlagDefault | (ring4_split ? kRingFlagRing4Split : kRingFlagNone);
     constexpr size_t kSlotBytes = 256u * 1024u;
     // Use 4 KiB RSBAL on ring4 (matching Sparknet ring4 default!) and 24 KiB on switched K4!
     const size_t rsbal_min = ring4_mode ? 4096u : kGpuDirectRingRsbalMinBytes;
     CHECK(h.init(kSlotBytes, kSlotBytes, /*direct_mr=*/true, ring4_mode, /*async_delays=*/true, rsbal_min),
           "Async Direct-MR harness init failed");
+    h.mr_fabric.set_late_dma_read(ring4_split); // ranks 1 to 3 pass bytes on from their receive buffers
 
     // 1. Zero-size no-op
     {
         const uint64_t seq_before = h.allocs[0].control_host()->gpu_seq_counter;
         h.mr_fabric.reset_counters();
-        run_and_verify_bcast_bytes(h, {}, kSlotBytes, 0u, /*pipeline_root=*/true, 1u);
+        run_and_verify_bcast_bytes(h, {}, kSlotBytes, 0u, /*pipeline_root=*/true, 1u, bflags);
         CHECK(h.allocs[0].control_host()->gpu_seq_counter == seq_before, "zero-size must not advance seq");
         CHECK(h.mr_fabric.total_data_bytes() == 0u && h.mr_fabric.total_flag_only_writes() == 0u,
               "zero-size must issue 0 RDMA writes");
@@ -1052,10 +1083,16 @@ void test_async_direct_mr_roundtrips(bool ring4_mode) {
         const size_t sz = odd_sizes[i];
         const auto payload = make_adversarial_bytes(sz, 0x1000ull + i);
         h.mr_fabric.reset_counters();
-        run_and_verify_bcast_bytes(h, payload, kSlotBytes, 1u, /*pipeline_root=*/true, ++vseq);
+        run_and_verify_bcast_bytes(h, payload, kSlotBytes, 1u, /*pipeline_root=*/true, ++vseq, bflags);
         CHECK(h.mr_fabric.total_data_bytes() == 3u * sz, "unexpected RDMA data byte count");
-        CHECK(h.mr_fabric.total_flag_only_writes() == 3u, "expected 3 worker phase ACKs");
-        if (ring4_mode) {
+        if (ring4_split) {
+            // Two grants from each worker. One byte leaves the clockwise half empty: three flags without data.
+            CHECK(h.mr_fabric.total_flag_only_writes() == (sz == 1u ? 9u : 6u), "ring4 split: unexpected flag-only writes");
+            CHECK(h.mr_fabric.ring4_relay_ops() == 0u, "ring4 split must only use direct neighbours");
+        } else {
+            CHECK(h.mr_fabric.total_flag_only_writes() == 3u, "expected 3 worker phase ACKs");
+        }
+        if (ring4_mode && !ring4_split) {
             CHECK(h.mr_fabric.ring4_relay_ops() >= 2u, "ring4 must exercise 2-hop relay on Rank 2 ACK + payload");
         }
         if (sz >= rsbal_min) {
@@ -1072,7 +1109,7 @@ void test_async_direct_mr_roundtrips(bool ring4_mode) {
         constexpr size_t kOddCap = 31u * 1024u + 13u; // > 24 KiB -> dual-rail with odd split!
         constexpr size_t kTotal  = 10u * kOddCap + 777u;
         const auto payload = make_adversarial_bytes(kTotal, 0xFACE0011ull);
-        run_and_verify_bcast_bytes(h, payload, kOddCap, 11u, /*pipeline_root=*/true, ++vseq);
+        run_and_verify_bcast_bytes(h, payload, kOddCap, 11u, /*pipeline_root=*/true, ++vseq, bflags);
     }
 
     // 4. Realistic BF16 Vision Rows: 184 rows (544x544 image, 8 chunks of 256 KiB) pipelined!
@@ -1084,7 +1121,7 @@ void test_async_direct_mr_roundtrips(bool ring4_mode) {
         const auto plan = plan_vision_roce_bcast_rows_state(
             rows, kVisionRowBytesBf16, kSlotBytes, VisionTransportState::Ready);
         CHECK(plan.use_roce() && plan.num_chunks == 8u, "184 rows -> 8x 256 KiB chunks");
-        run_and_verify_bcast_bytes(h, raw, plan.chunk_cap_bytes, plan.num_chunks, /*pipeline_root=*/true, ++vseq);
+        run_and_verify_bcast_bytes(h, raw, plan.chunk_cap_bytes, plan.num_chunks, /*pipeline_root=*/true, ++vseq, bflags);
     }
 
     // 5. Real Interleaved Collectives: ALLREDUCE_F32 -> BCAST -> ALLGATHER_BYTES_1HOP -> BCAST -> ALLREDUCE_F32
@@ -1150,9 +1187,9 @@ void test_async_direct_mr_roundtrips(bool ring4_mode) {
         };
 
         run_ar_f32(1u);
-        run_and_verify_bcast_bytes(h, make_adversarial_bytes(600000u, 0xABCD1u), kSlotBytes, 3u, true, ++vseq);
+        run_and_verify_bcast_bytes(h, make_adversarial_bytes(600000u, 0xABCD1u), kSlotBytes, 3u, true, ++vseq, bflags);
         run_ag_bytes(32768u, 0xA601u); // Real ALLGATHER_BYTES_1HOP!
-        run_and_verify_bcast_bytes(h, make_adversarial_bytes(10240u * 7u, 0xABCD2u), kSlotBytes, 1u, true, ++vseq);
+        run_and_verify_bcast_bytes(h, make_adversarial_bytes(10240u * 7u, 0xABCD2u), kSlotBytes, 1u, true, ++vseq, bflags);
         run_ag_bytes(49153u, 0xA602u); // Odd dual-rail ALLGATHER_BYTES_1HOP!
         run_ar_f32(2u);
 
@@ -1162,7 +1199,7 @@ void test_async_direct_mr_roundtrips(bool ring4_mode) {
         }
     }
 
-    std::printf("[PASS] test_async_direct_mr_roundtrips (ring4=%d)\n", ring4_mode ? 1 : 0);
+    std::printf("[PASS] test_async_direct_mr_roundtrips (ring4=%d split=%d)\n", ring4_mode ? 1 : 0, ring4_split ? 1 : 0);
 }
 
 // ============================================================================
@@ -1324,9 +1361,216 @@ void test_local_vision_staging_ring4_gate() {
     std::printf("[PASS] test_local_vision_staging_ring4_gate\n");
 }
 
+// ============================================================================
+// Test 9: DS41_RING4_VISION_ROCE, the split ring4 broadcast
+// ============================================================================
+void test_ring4_vision_switch_and_geometry() {
+    ::unsetenv("DS41_RING4_VISION_ROCE");
+    CHECK(!env_ring4_vision_roce(), "DS41_RING4_VISION_ROCE must default off");
+    for (const char* v : {"", "0", "2", "on", "true", " 1"}) {
+        ::setenv("DS41_RING4_VISION_ROCE", v, 1);
+        CHECK(!env_ring4_vision_roce(), "only the literal 1 turns DS41_RING4_VISION_ROCE on");
+    }
+    ::setenv("DS41_RING4_VISION_ROCE", "1", 1);
+    CHECK(env_ring4_vision_roce() && !env_vision_roce_bcast(), "each switch has its own variable");
+    ::unsetenv("DS41_RING4_VISION_ROCE");
+
+    // A switched cluster ignores the ring4 switch, a ring ignores the switched one.
+    CHECK(!vision_roce_requested(false, false, false) && !vision_roce_requested(false, false, true), "both off");
+    CHECK(vision_roce_requested(true, false, false) && !vision_roce_requested(true, false, true),
+          "DS41_VISION_ROCE_BCAST alone keeps TCP on ring4");
+    CHECK(!vision_roce_requested(false, true, false) && vision_roce_requested(false, true, true),
+          "DS41_RING4_VISION_ROCE alone changes nothing on a switched cluster");
+
+    const uint64_t base = 0x123456789ABCDEF0ull;
+    CHECK(ds41::fold_ring4_vision_roce_startup_agreement(base, false) == base, "off leaves the digest unchanged");
+    const uint64_t on = ds41::fold_ring4_vision_roce_startup_agreement(base, true);
+    CHECK(on != base && on != ds41::fold_vision_roce_bcast_startup_agreement(base, true), "on has its own tag");
+
+    // The flag must not collide with one that a kernel or the proxy already reads.
+    CHECK((kRingFlagRing4Split & (kRingFlagDefault | kRingFlagForceDualRail | kRingFlagOutputBf16 | kRingLocalPdlConsumer)) == 0u,
+          "kRingFlagRing4Split needs its own bit");
+
+    constexpr size_t kMiB = 1024u * 1024u;
+    static_assert(2u * kRing4BcastMaxSegs <= kGpuDirectRingPeers * kRingWormholeNumWaves, "one flag pair per segment");
+    for (size_t sz : {size_t{1}, size_t{2}, size_t{3}, size_t{127}, size_t{4095}, size_t{4096}, size_t{4097}, size_t{65537},
+                      2u * kMiB - 1u, 2u * kMiB, 2u * kMiB + 1u, 2u * kMiB + 129u, 3u * kMiB + 5u, 7u * kMiB + 1u,
+                      12u * kMiB - 3u, 12u * kMiB, 36u * kMiB}) {
+        size_t pos = 0u;
+        for (int dir = 0; dir < 2; ++dir) {
+            const Ring4BcastHalf half = ring4_bcast_half(sz, dir);
+            CHECK(half.off == pos && half.n_segs >= 1u && half.n_segs <= kRing4BcastMaxSegs, "bad half");
+            CHECK(half.bytes <= sz / 2u + 64u, "the halves must have the same size, up to the alignment");
+            for (uint32_t i = 0u; i < half.n_segs; ++i) {
+                CHECK(half.seg_off(i) == pos, "segments must follow each other");
+                CHECK(half.seg_len(i) > 0u || half.bytes == 0u, "no empty segment in a half with data");
+                pos += half.seg_len(i);
+            }
+        }
+        CHECK(pos == sz, "the segments must cover the chunk exactly");
+    }
+    CHECK(ring4_bcast_half(12u * kMiB, 0).n_segs == 6u && ring4_bcast_half(12u * kMiB, 1).n_segs == 6u,
+          "an engine chunk of 12 MiB has six segments per direction");
+
+    const auto plan = plan_vision_roce_bcast_rows_state(
+        kVisionRoceMaxRows, kVisionRowBytesBf16, 12u * kMiB, VisionTransportState::Ready);
+    CHECK(plan.use_roce() && plan.total_bytes == 160u * kMiB && plan.num_chunks == 14u, "largest request: 14 chunks");
+    std::printf("[PASS] test_ring4_vision_switch_and_geometry\n");
+}
+
+// Chunks of several segments per direction, with the slot size and chunk size of the engine.
+void test_ring4_split_large_chunks() {
+    constexpr size_t kMiB = 1024u * 1024u;
+    FourRankHarness h;
+    CHECK(h.init(12u * kMiB, 12u * kMiB, /*direct_mr=*/true, /*ring4=*/true, /*async_delays=*/true, 4096u),
+          "large split harness init failed");
+    h.mr_fabric.set_late_dma_read(true);
+    const auto payload = make_adversarial_bytes(27u * kMiB + 13u, 0x27A11ull);
+    run_and_verify_bcast_bytes(h, payload, 12u * kMiB, 3u, /*pipeline_root=*/true, 7u,
+                               kRingFlagDefault | kRingFlagRing4Split);
+    CHECK(h.mr_fabric.total_data_bytes() == 3u * payload.size(), "every worker gets every byte once");
+    CHECK(h.mr_fabric.ring4_relay_ops() == 0u, "ring4 split must only use direct neighbours");
+    std::printf("[PASS] test_ring4_split_large_chunks\n");
+}
+
+struct SplitRun {
+    std::array<std::vector<uint8_t>, 4> rx;
+    std::array<VisionRxCompletion, 4>   comps{};
+    std::array<bool, 4>                 ok{};
+};
+
+// One broadcast over old content. `skip` = a rank that never joins, -1 for none.
+SplitRun run_split(FourRankHarness& h, const std::vector<uint8_t>& payload, const std::vector<uint8_t>& old,
+                   size_t cap, uint32_t timeout_ms, uint32_t vseq, int skip = -1) {
+    SplitRun run;
+    std::array<std::thread, 4> th;
+    for (int r = 0; r < 4; ++r) {
+        if (r != 0) run.rx[r] = old;
+        if (r == skip) continue;
+        th[r] = std::thread([&, r]() {
+            run.ok[r] = ring_host_bcast_root0_bytes(
+                h.allocs[r].control_host(), r == 0 ? payload.data() : nullptr, r != 0 ? run.rx[r].data() : nullptr,
+                payload.size(), cap, kRingFlagDefault | kRingFlagRing4Split, timeout_ms, nullptr,
+                /*pipeline_root_tx=*/true, r != 0 ? &run.comps[r] : nullptr, vseq);
+        });
+    }
+    for (auto& t : th) if (t.joinable()) t.join();
+    return run;
+}
+
+// Injection of the received rows: a valid record gives the exact image, anything else touches nothing.
+void check_guarded_injection(const SplitRun& run, int r, const std::vector<uint8_t>& payload, uint32_t vseq, bool want_ok) {
+    constexpr int kH = static_cast<int>(ds41::kHiddenSize);
+    const int rows = static_cast<int>(payload.size() / kVisionRowBytesBf16);
+    std::vector<uint32_t> idx(static_cast<size_t>(rows));
+    for (int i = 0; i < rows; ++i) idx[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+    std::vector<uint16_t> h4(static_cast<size_t>(rows) * 4u * kH, 0x3C00u);
+    const bool injected = vision_inject_mhc_guarded_host(
+        reinterpret_cast<const uint16_t*>(run.rx[r].data()), idx.data(), idx.data(), h4.data(), rows, kH,
+        &run.comps[r], vseq);
+    CHECK(injected == want_ok, "injection must follow the completion record");
+    if (want_ok) {
+        for (int row = 0; row < rows; ++row) {
+            CHECK(std::memcmp(h4.data() + static_cast<size_t>(row) * 4u * kH,
+                              payload.data() + static_cast<size_t>(row) * kVisionRowBytesBf16, kVisionRowBytesBf16) == 0,
+                  "injected row differs from the image");
+        }
+    } else {
+        CHECK(std::all_of(h4.begin(), h4.end(), [](uint16_t v) { return v == 0x3C00u; }), "a failed transfer was injected");
+    }
+}
+
+// One rail of one cable loses one chunk: exactly the ranks behind that cable must fail, whatever the hop.
+void test_ring4_split_dropped_rails() {
+    constexpr size_t kCap = 4u * kVisionRowBytesBf16; // 40,960 bytes, two rails
+    const auto old = make_adversarial_bytes(4u * kCap, 0xAAAA1ull);
+    const auto img = make_adversarial_bytes(4u * kCap, 0xBBBB2ull);
+    struct Link { int src, dst; std::array<bool, 4> fails; };
+    const Link links[] = {
+        {0, 1, {false, true, true, true}},  {1, 2, {false, false, true, true}}, {2, 3, {false, false, false, true}},
+        {0, 3, {false, true, true, true}},  {3, 2, {false, true, true, false}}, {2, 1, {false, true, false, false}},
+    };
+    uint32_t vseq = 100u;
+    for (const Link& l : links) {
+        for (uint32_t rail = 0u; rail < 2u; ++rail) {
+            FourRankHarness h;
+            CHECK(h.init(65536u, 65536u, true, /*ring4=*/true, /*async_delays=*/true, 4096u), "drop harness init failed");
+            h.mr_fabric.set_late_dma_read(true);
+            h.mr_fabric.inject_drop_link(l.src, l.dst, rail, /*seq=*/4ull); // the last of four chunks
+            ++vseq;
+            const SplitRun run = run_split(h, img, old, kCap, /*timeout_ms=*/400u, vseq);
+            for (int r = 1; r < 4; ++r) {
+                CHECK(run.ok[r] == !l.fails[r], "a rank behind the lost cable must fail, no other one");
+                CHECK(run.comps[r].status == (l.fails[r] ? kVisionRxFault : kVisionRxOk), "wrong completion status");
+                // Before the lost chunk the bytes are there: the record alone keeps the mix of images out.
+                CHECK(std::memcmp(run.rx[r].data(), img.data(), 3u * kCap) == 0, "the first three chunks must arrive");
+                if (l.fails[r]) CHECK(std::memcmp(run.rx[r].data() + 3u * kCap, old.data() + 3u * kCap, kCap) == 0,
+                                      "a lost chunk must not be unpacked");
+                check_guarded_injection(run, r, img, vseq, !l.fails[r]);
+            }
+        }
+    }
+    // Lost in the middle: no rank may finish, because the next chunk needs all of them.
+    {
+        FourRankHarness h;
+        CHECK(h.init(65536u, 65536u, true, true, true, 4096u), "mid-drop harness init failed");
+        h.mr_fabric.inject_drop_link(2, 3, 1u, 2ull);
+        const SplitRun run = run_split(h, img, old, kCap, 250u, 200u);
+        for (int r = 1; r < 4; ++r) check_guarded_injection(run, r, img, 200u, false);
+    }
+    std::printf("[PASS] test_ring4_split_dropped_rails\n");
+}
+
+void test_ring4_split_post_failures_and_missing_rank() {
+    constexpr size_t kCap = 4u * kVisionRowBytesBf16;
+    const auto old = make_adversarial_bytes(kCap, 0xCCCC3ull);
+    const auto img = make_adversarial_bytes(kCap, 0xDDDD4ull);
+    // One chunk is 12 data writes: 6 hops, 2 rails. Every one of them fails once.
+    for (int n = 0; n < 12; ++n) {
+        FourRankHarness h;
+        CHECK(h.init(65536u, 65536u, true, true, true, 4096u), "post-failure harness init failed");
+        h.mr_fabric.inject_fail_on_data_write(n);
+        const SplitRun run = run_split(h, img, old, kCap, 250u, 300u);
+        int failed = 0, faults = 0;
+        for (int r = 0; r < 4; ++r) faults += ring_host_load_acquire_u32(&h.allocs[r].control_host()->fault) != 0u;
+        for (int r = 1; r < 4; ++r) {
+            failed += !run.ok[r];
+            check_guarded_injection(run, r, img, 300u, run.ok[r]);
+        }
+        CHECK(failed >= 1 && faults >= 1, "a failed post must reach a worker and a fault register");
+    }
+    // A worker that never enters the op. Rank 0 may not leave it before all of them have entered, because the
+    // ops that follow write into their slots. Ranks 1 and 3 hold back their own grant until rank 2 is there.
+    for (int missing = 1; missing < 4; ++missing) {
+        FourRankHarness h;
+        CHECK(h.init(65536u, 65536u, true, true, true, 4096u), "missing-rank harness init failed");
+        std::thread abort([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            for (int r = 0; r < 4; ++r) {
+                ring_host_or_release_u32(&h.allocs[r].control_host()->fault, kRingStatusTransportFailed);
+            }
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        const SplitRun run = run_split(h, img, old, kCap, /*timeout_ms=*/4000u, 400u, missing);
+        abort.join();
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2000), "an abort must unblock all ranks");
+        for (int r = 1; r < 4; ++r) if (r != missing) check_guarded_injection(run, r, img, 400u, false);
+        if (missing == 2) CHECK(h.mr_fabric.total_data_bytes() == 0u, "rank 0 must wait for rank 2, two hops away");
+    }
+    // Without the ring4 topology the flag has no effect: three plain copies from rank 0.
+    {
+        FourRankHarness h;
+        CHECK(h.init(65536u, 65536u, true, /*ring4=*/false, true), "switched harness init failed");
+        run_and_verify_bcast_bytes(h, img, kCap, 1u, true, 500u, kRingFlagDefault | kRingFlagRing4Split);
+        CHECK(h.mr_fabric.total_flag_only_writes() == 3u, "a switched cluster keeps the plain broadcast");
+    }
+    std::printf("[PASS] test_ring4_split_post_failures_and_missing_rank\n");
+}
+
 } // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     test_env_state_matrix_and_wire_header();
     test_local_vision_staging_ring4_gate();
     test_wire_metadata_parser_and_staged_fsm();
@@ -1336,6 +1580,11 @@ int main() {
     test_async_direct_mr_roundtrips(/*ring4_mode=*/true);
     test_legacy_exchange_roundtrips();
     test_faults_prepost_check_and_abort();
+    test_ring4_vision_switch_and_geometry();
+    test_async_direct_mr_roundtrips(/*ring4_mode=*/true, /*ring4_split=*/true);
+    test_ring4_split_large_chunks();
+    test_ring4_split_dropped_rails();
+    test_ring4_split_post_failures_and_missing_rank();
     std::printf("PASS: test_vision_roce_bcast_host (%d checks)\n", g_checks);
     return 0;
 }

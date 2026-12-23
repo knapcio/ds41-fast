@@ -797,5 +797,98 @@ inline HostWakePolicy apply_host_wake_policy(
     return p;
 }
 
+// ---------------------------------------------------------------------------
+// Startup agreement: one fixed-size record per rank, exchanged over TCP before any buffer whose size
+// comes from the linked sparknet library. The mesh blob is 272 bytes in sparknet v0.8.0 and 328 in
+// v0.9.4: without this check ranks 1 to 3 send and expect other lengths than rank 0 and block in recv().
+// The record keeps its size and field order; a change needs a new magic.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kSparknetWireAgreementMagic = 0x534E5732u;  // "SNW2"
+// A blob is a few hundred bytes. The limit only rejects a broken library before it sizes a buffer.
+inline constexpr int64_t kSparknetMaxBlobBytes = 65536;
+
+struct SparknetWireAgreement {
+    uint32_t magic                 = kSparknetWireAgreementMagic;
+    int32_t  ring4                 = 0;
+    int32_t  n_stripes             = 0;
+    uint32_t single_lane_max_bytes = 0u;
+    uint64_t slab_bytes            = 0u;
+    uint64_t slab_layout_checksum  = 0u;
+    int32_t  sparknet_version      = 0;  // headers of this build, 0 = older than v0.8.0
+    int32_t  mesh_abi              = 0;  // linked library: roce_mesh_abi_version()
+    int32_t  mesh_abi_header       = 0;  // headers of this build: SPARKNET_ROCE_MESH_ABI_VERSION
+    int32_t  mesh_blob_bytes       = 0;  // linked library: roce_mesh_blob_size()
+    int32_t  host_abi              = 0;  // linked library: roce_abi_version()
+    int32_t  host_abi_header       = 0;  // headers of this build: SPARKNET_ROCE_ABI_VERSION
+    uint64_t host_blob_bytes       = 0u; // linked library: roce_blob_bytes()
+};
+static_assert(sizeof(SparknetWireAgreement) == 64u, "SparknetWireAgreement must be 64 bytes");
+
+inline std::string describe_sparknet_build(const SparknetWireAgreement& w) {
+    const int v = w.sparknet_version;
+    return "sparknet " +
+           (v > 0 ? "v" + std::to_string(v / 10000) + "." + std::to_string(v / 100 % 100) + "." + std::to_string(v % 100)
+                  : std::string("v0.7.x")) +
+           " (mesh ABI " + std::to_string(w.mesh_abi) + ", mesh blob " + std::to_string(w.mesh_blob_bytes) +
+           " B, host ABI " + std::to_string(w.host_abi) + ", host blob " + std::to_string(w.host_blob_bytes) + " B)";
+}
+
+// One rank's own record: the linked library must match the headers of the build, and its blob sizes must
+// be usable. Every rank checks every record, so a rank with a broken build stops all four.
+inline bool validate_sparknet_build(const SparknetWireAgreement& w, int rank, std::string& err_out) {
+    if (w.mesh_abi != w.mesh_abi_header || w.host_abi != w.host_abi_header) {
+        err_out = "rank " + std::to_string(rank) + " links a sparknet library that does not match its headers: " +
+                  describe_sparknet_build(w) + ", headers want mesh ABI " + std::to_string(w.mesh_abi_header) +
+                  " and host ABI " + std::to_string(w.host_abi_header) +
+                  "; rebuild with make -B lib-cuda SPARKNET_DIR=...";
+        return false;
+    }
+    if (w.mesh_blob_bytes <= 0 || w.mesh_blob_bytes > kSparknetMaxBlobBytes ||
+        w.host_blob_bytes == 0u || w.host_blob_bytes > static_cast<uint64_t>(kSparknetMaxBlobBytes)) {
+        err_out = "rank " + std::to_string(rank) + " reports unusable sparknet blob sizes: " + describe_sparknet_build(w);
+        return false;
+    }
+    return true;
+}
+
+// Compares all records with this rank's own one. False with a message that names the first bad rank; all
+// ranks see the same records, so either all of them continue or none does.
+inline bool check_sparknet_wire_agreement(
+    const SparknetWireAgreement& local, const SparknetWireAgreement* all, int world, std::string& err_out
+) {
+    const std::string mismatch = "sparknet cross-rank wire config mismatch vs rank ";
+    for (int r = 0; r < world; ++r) {
+        const SparknetWireAgreement& w = all[r];
+        if (w.magic != kSparknetWireAgreementMagic) {
+            err_out = mismatch + std::to_string(r) + " (unknown startup record; deploy the same libds41_fast.so on all ranks)";
+            return false;
+        }
+        if (w.sparknet_version != local.sparknet_version || w.mesh_abi != local.mesh_abi ||
+            w.mesh_abi_header != local.mesh_abi_header || w.mesh_blob_bytes != local.mesh_blob_bytes ||
+            w.host_abi != local.host_abi || w.host_abi_header != local.host_abi_header ||
+            w.host_blob_bytes != local.host_blob_bytes) {
+            err_out = mismatch + std::to_string(r) + ": this rank has " + describe_sparknet_build(local) + ", rank " +
+                      std::to_string(r) + " has " + describe_sparknet_build(w) +
+                      "; build all ranks against one sparknet release and deploy the same libds41_fast.so";
+            return false;
+        }
+        if (w.ring4 != local.ring4 || w.n_stripes != local.n_stripes ||
+            w.single_lane_max_bytes != local.single_lane_max_bytes || w.slab_bytes != local.slab_bytes ||
+            w.slab_layout_checksum != local.slab_layout_checksum) {
+            err_out = mismatch + std::to_string(r) +
+                      " (ring4=" + std::to_string(local.ring4) + "/" + std::to_string(w.ring4) +
+                      ", stripes=" + std::to_string(local.n_stripes) + "/" + std::to_string(w.n_stripes) +
+                      ", single_lane=" + std::to_string(local.single_lane_max_bytes) + "/" +
+                      std::to_string(w.single_lane_max_bytes) +
+                      ", slab=" + std::to_string(local.slab_bytes) + "/" + std::to_string(w.slab_bytes) +
+                      ", layout=" + std::to_string(local.slab_layout_checksum) + "/" +
+                      std::to_string(w.slab_layout_checksum) + ")";
+            return false;
+        }
+        if (!validate_sparknet_build(w, r, err_out)) return false;
+    }
+    return true;
+}
+
 }  // namespace sparknet_bridge
 }  // namespace ds41

@@ -292,6 +292,8 @@ enum class GpuDirectRingOp : uint32_t {
     //   - Rank 0 RDMA-writes `tx_buf` directly into each worker's `rx_buf[rank - 1]` + inline
     //     `peer_rx_flag[rank - 1][rail] = seq` (with dual-rail RSBAL when >= rsbal_min_bytes).
     //   - Workers wait ONLY on `peer_rx_flag[rank - 1][rail]` and unpack/consume bit-exact bytes!
+    //   - With kRingFlagRing4Split on a switchless 4-ring the bytes go around the ring in both directions
+    //     instead, see run_direct_ring4_bcast. Buffers and flags look the same to the GPU.
     BCAST_ROOT0_BYTES_1HOP         = 13u,
     // Three ranks only (DS41_TP3_QTAIL_HEADS): rank 2 computes the last query heads of ranks 0 and 1 and
     // sends each its own. `elem_count` = BF16 values per peer. `tx_buf` of rank 2 holds one part per peer
@@ -325,6 +327,7 @@ inline constexpr uint32_t kRingFlagForceDualRail = 1u << 1; // Force 50/50 dual-
 inline constexpr uint32_t kRingFlagInlineHint    = 1u << 2; // Hint inline send fast-path when <= 256 B
 inline constexpr uint32_t kRingFlagOutputBf16    = 1u << 3; // Consumer requests BF16 output
 inline constexpr uint32_t kRingFlagRing4Paired   = 1u << 4; // PREFILL_RS on a switchless ring: ds41_ring4_paired_rs.hpp
+inline constexpr uint32_t kRingFlagRing4Split    = 1u << 5; // BCAST_ROOT0_BYTES_1HOP on ring4: half CW, half CCW
 inline constexpr uint32_t kRingFlagDefault       = kRingFlagRsbalDualRail | kRingFlagInlineHint;
 
 // Local scheduling hint only. The producer strips it from the CPU descriptor.
@@ -846,6 +849,36 @@ inline constexpr size_t ring4_ag_waves_landed(uint64_t flag, uint64_t seq, size_
     const uint64_t behind = seq - flag;
     const uint64_t left   = behind >> 48;
     return (behind & ((1ull << 48) - 1ull)) == 0ull && left < count ? count - static_cast<size_t>(left) : 0u;
+}
+
+// One direction of the split ring4 broadcast (kRingFlagRing4Split): the first half of a chunk travels
+// 0 -> 1 -> 2 -> 3, the second half 0 -> 3 -> 2 -> 1. Each half is cut into segments, and a rank passes a
+// segment on as soon as it has it. A segment has one flag per rail in peer_wave_rx_flag, 12 in total.
+inline constexpr uint32_t kRing4BcastMaxSegs  = 6u;
+inline constexpr size_t   kRing4BcastSegBytes = size_t{1} << 20;
+
+struct Ring4BcastHalf {
+    size_t   off       = 0u; // inside the chunk
+    size_t   bytes     = 0u;
+    size_t   seg_bytes = 0u; // of all segments but the last
+    uint32_t n_segs    = 1u; // at least one, so that even an empty half sends its flag
+
+    constexpr size_t seg_off(uint32_t i) const noexcept { return off + static_cast<size_t>(i) * seg_bytes; }
+    constexpr size_t seg_len(uint32_t i) const noexcept {
+        return i + 1u < n_segs ? seg_bytes : bytes - static_cast<size_t>(i) * seg_bytes;
+    }
+};
+
+// `dir` 0 = clockwise, 1 = counterclockwise. Depends on the chunk size only, so all ranks agree.
+inline constexpr Ring4BcastHalf ring4_bcast_half(size_t chunk_bytes, int dir) noexcept {
+    const size_t half = chunk_bytes >= 4096u ? (chunk_bytes / 2u) & ~size_t{63} : chunk_bytes / 2u;
+    Ring4BcastHalf h{};
+    h.off   = dir == 0 ? 0u : half;
+    h.bytes = dir == 0 ? half : chunk_bytes - half;
+    const size_t want = (h.bytes + kRing4BcastSegBytes - 1u) / kRing4BcastSegBytes;
+    h.n_segs = want <= 1u ? 1u : static_cast<uint32_t>(want < kRing4BcastMaxSegs ? want : kRing4BcastMaxSegs);
+    h.seg_bytes = h.n_segs == 1u ? h.bytes : (h.bytes / h.n_segs + 4095u) & ~size_t{4095};
+    return h;
 }
 
 // Host+Device quarter partition matching `ds41::comm::make_quarter_partition` identically.
@@ -1838,6 +1871,9 @@ private:
     ) noexcept;
     uint32_t finish_ring4_allgather(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq) noexcept;
     uint32_t run_ring4_paired_rs(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t nbytes) noexcept;
+    uint32_t run_direct_ring4_bcast(
+        GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t chunk_bytes
+    ) noexcept;
     bool receive_and_reduce_rsag(
         GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& part,
         size_t r1_rx_off, uint64_t posted_ns, uint64_t& recv_ns
