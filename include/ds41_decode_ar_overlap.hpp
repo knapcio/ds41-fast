@@ -78,11 +78,11 @@ struct ArTimes {
             ++deferred;
         }
     }
-    void print(const char* label) const {
-        std::fprintf(stderr, "[ds41_prof] rank=0 P38A %s unit=us before_wait=%.2f wait=%.2f "
+    void print(int rank, const char* label) const {
+        std::fprintf(stderr, "[ds41_prof] rank=%d P38A %s unit=us before_wait=%.2f wait=%.2f "
             "after_wait=%.2f unsplit=%.2f one=%d rsag=%d producer_dmr=%d waves=%d missing=%d "
             "mhc_inclusive=%.2f deferred=%d\n",
-            label, before*.001, poll*.001, tail*.001, other*.001, one, rsag, direct, waves, missing,
+            rank, label, before*.001, poll*.001, tail*.001, other*.001, one, rsag, direct, waves, missing,
             mhc*.001, deferred);
     }
 };
@@ -130,14 +130,14 @@ struct Trace {
         attn.add_mhc(w, f, row + AttnMhcStart);
         moe.add_mhc(m, end, row + MoeMhcStart);
     }
-    void print(int rows) const {
-        std::fprintf(stderr, "[ds41_prof] rank=0 P38A M=%d unit=us q_a_kv=%.2f ag=%.2f norms=%.2f "
+    void print(int rank, int rows) const {
+        std::fprintf(stderr, "[ds41_prof] rank=%d P38A M=%d unit=us q_a_kv=%.2f ag=%.2f norms=%.2f "
             "q_b=%.2f q_unsplit=%.2f wo_a=%.2f wo_b=%.2f wo_unsplit=%.2f "
             "sharded=%d ag_dmr=%d z2b_qb=%d z2b_woa=%d z2b_wob=%d ag_poll=%.2f ag_samples=%d\n",
-            rows, qa*.001, ag*.001, norms*.001, qb*.001, q_other*.001, wa*.001, wb*.001,
+            rank, rows, qa*.001, ag*.001, norms*.001, qb*.001, q_other*.001, wa*.001, wb*.001,
             wo_other*.001, shard, direct, zq, za, zb, ag_poll*.001, ag_samples);
-        attn.print("attn");
-        moe.print("moe");
+        attn.print(rank, "attn");
+        moe.print(rank, "moe");
     }
 };
 

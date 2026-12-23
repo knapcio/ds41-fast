@@ -1753,10 +1753,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (prep_detail) {
                 const auto* marks = h_dspark_stamps_ + DsparkStepProfile::kStamps;
                 const auto prep = p38a::prep_times(h_dspark_stamps_[0], h_dspark_stamps_[1], marks);
-                std::fprintf(stderr, "[ds41_prof] rank=0 P38A prep B=%d K=%d bucket=%d seed=%d hfd=%d "
+                std::fprintf(stderr, "[ds41_prof] rank=%d P38A prep B=%d K=%d bucket=%d seed=%d hfd=%d "
                     "miss=%zu hit=%u capture=%u eager=%u failed=%u valid=%d unit=us seed_flush=%.2f "
                     "hfd_wait=%.2f window_check=%.2f submit=%.2f meta=%.2f main=%.2f ag=%.2f tail=%.2f\n",
-                    B, K, C_pad, int(had_seed), int(had_hfd), h_dspark_miss_slots_.size(),
+                    weights_->rank(), B, K, C_pad, int(had_seed), int(had_hfd), h_dspark_miss_slots_.size(),
                     dspark_profile_.hits, dspark_profile_.captures, dspark_profile_.eager,
                     dspark_profile_.failures, int(prep.valid), prep.us[0], prep.us[1], prep.us[2],
                     prep.us[3], prep.us[4], prep.us[5], prep.us[6], prep.us[7]);

@@ -956,19 +956,19 @@ bool Ds41Tp4Runtime::forward_tokens(
                             h_stage_stamps_[p36a::offset(l - 1, p36a::LayerEnd)]) * 0.001;
                 };
                 const double g1 = gap_us(1), g14 = gap_us(14);
-                std::fprintf(stderr, "[ds41_prof] DECODE_GAPS M=%d segments=%d "
+                std::fprintf(stderr, "[ds41_prof] rank=%d DECODE_GAPS M=%d segments=%d "
                              "L1_us=%.3f L14_us=%.3f total_us=%.3f\n",
-                             M, graph_segments, g1, g14, g1 + g14);
+                             weights_->rank(), M, graph_segments, g1, g14, g1 + g14);
             }
             const auto& d = dspark_profile_;
             const bool draft = with_draft && d.chunks;
             std::fprintf(stderr,
-                "[ds41_prof] rank=0 DECODE_STAGE M=%d graph_segments=%d valid=%d unit=us "
+                "[ds41_prof] rank=%d DECODE_STAGE M=%d graph_segments=%d valid=%d unit=us "
                 "attn_mhc=%.2f attn_qkv=%.2f attn_kv_idx_flash=%.2f attn_wo_ar=%.2f "
                 "ffn_mhc=%.2f router_shared=%.2f routed_moe=%.2f moe_ar=%.2f lm_head=%.2f "
                 "dspark_body=%.2f dspark_head=%.2f dspark_prep=%.2f dspark_rollout=%.2f "
                 "dspark_attn=%.2f dspark_moe=%.2f dspark_ar=%.2f dspark_host_steps=%u\n",
-                M, graph_segments, int(t.valid), t.us(p36a::AttnMhc), t.us(p36a::AttnQkv),
+                weights_->rank(), M, graph_segments, int(t.valid), t.us(p36a::AttnMhc), t.us(p36a::AttnQkv),
                 t.us(p36a::AttnKvIdxFlash), t.us(p36a::AttnWoAr), t.us(p36a::FfnMhc),
                 t.us(p36a::RouterShared), t.us(p36a::RoutedMoe), t.us(p36a::MoeAr),
                 t.head_ns * 0.001, draft ? d.body_ms * 1000 : 0, draft ? d.head_ms * 1000 : 0,
@@ -978,7 +978,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (p38a::detail() && t.valid) {
                 p38a::Trace trace;
                 for (int l = cfg_.start_layer; l < cfg_.end_layer; ++l) trace.add(h_stage_stamps_, l);
-                trace.print(M);
+                trace.print(weights_->rank(), M);
             }
         }
         if (counts) {

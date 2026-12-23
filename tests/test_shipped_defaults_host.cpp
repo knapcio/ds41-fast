@@ -270,6 +270,7 @@ std::vector<Row> table() {
         {"DS41_ALLOW_NO_ENGRAM", "0", kTest, [] { return b(ds41::explicit_opt_in("DS41_ALLOW_NO_ENGRAM")); }},
         {"DS41_ALLOW_SYNTHETIC_VISION_PACK", "0", kTest, {}, api, "std::getenv(\"DS41_ALLOW_SYNTHETIC_VISION_PACK\")"},
         {"DS41_PROFILE_STEP", "0", kTest, {}, "front/src/main.rs", "env_u32(\"DS41_PROFILE_STEP\", 0) != 0"},
+        {"DS41_PROFILE_RANK", "0", kTest, [] { return n(ds41::p36a::profile_rank(std::getenv("DS41_PROFILE_RANK"))); }},
         {"DS41_PROFILE_OPS", "0", kTest, {}, api, "const char* ops_env = std::getenv(\"DS41_PROFILE_OPS\")"},
         {"DS41_PROFILE_SKEW", "0", kTest, {}, mesh, "if (const char* ep = std::getenv(\"DS41_PROFILE_SKEW\"))"},
         {"DS41_PROFILE_EXPERTS", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_PROFILE_EXPERTS\")"},

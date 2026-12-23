@@ -2,6 +2,8 @@
 
 #include "ds41_c1_decode.hpp"
 #include <array>
+#include <cstdlib>
+#include <cstring>
 
 namespace ds41::p36a {
 
@@ -16,9 +18,21 @@ static __global__ void stamp_kernel(uint64_t* stamp) {
 
 #endif
 
-inline bool profile_enabled(const char* value, int rank) noexcept {
-    return rank == 0 && c1::opt_in(value);
+// DS41_PROFILE_RANK: the rank that takes and prints stage profiles, -1 for every rank. Rank 0 when unset
+// or not one of -1..3.
+inline int profile_rank(const char* value) noexcept {
+    if (!value) return 0;
+    if (std::strcmp(value, "-1") == 0) return -1;
+    return value[0] >= '0' && value[0] < '0' + kWorldSize && value[1] == '\0' ? value[0] - '0' : 0;
 }
+
+inline bool profile_enabled(const char* value, int rank) noexcept {
+    const int want = profile_rank(std::getenv("DS41_PROFILE_RANK"));
+    return (want < 0 || want == rank) && c1::opt_in(value);
+}
+
+// Some rank profiles. Rank 0 plans the commands of all ranks, so it asks this and not profile_enabled(value, 0).
+inline bool profile_requested(const char* value) noexcept { return c1::opt_in(value); }
 
 // Independent endpoints at segment boundaries exclude the host Engram gap.
 // Each interval is main-stream elapsed time, including exposed dependencies.

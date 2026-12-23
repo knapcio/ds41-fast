@@ -192,6 +192,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_ALLOW_NO_ENGRAM` | `0` | test only | Starts without Engram data |
 | `DS41_ALLOW_SYNTHETIC_VISION_PACK` | `0` | test only | Starts without vision weights |
 | `DS41_PROFILE_STEP` | `0` | test only | Step profile |
+| `DS41_PROFILE_RANK` | `0` | test only | Rank of the decode stage profile, `-1` = all |
 | `DS41_PROFILE_OPS` | `0` | test only | Kernel profile |
 | `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
@@ -456,7 +457,9 @@ Keep these unset (`0`) in production; enable selectively during profiling or res
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `DS41_PROFILE_STEP` | `0` | Per-step latency breakdown logging (allocates GPU timestamp buffers when `1`). |
+| `DS41_PROFILE_STEP` | `0` | Per-step latency breakdown logging on every rank (allocates GPU timestamp buffers when `1`). |
+| `DS41_DECODE_STAGE_PROF` | `0` | `1` prints one `[ds41_prof] rank=.. DECODE_STAGE` line per decode step with the GPU time of attention, routing, MoE, both all-reduces and the LM head. `DS41_P38A_PROF=1` adds the parts of QKV, `wo` and the all-reduce waits. Turns the C1 GPU pipeline off while it is on. |
+| `DS41_PROFILE_RANK` | `0` | Which rank takes and prints the stage profile of `DS41_DECODE_STAGE_PROF`: `0`..`3`, or `-1` for every rank. Set both variables on all ranks. With `-1` the lines of one step can be compared across ranks, which shows the rank that others wait for. |
 | `DS41_PROFILE_OPS` | `0` | Detailed per-operator timing on rank 0. For paired LPT kernels, `comb` includes W1W3, the shared expert join, W2 and any send-credit wait and signaling. It excludes collective completion. Profiling synchronizes the head and can delay peers. |
 | `DS41_PROFILE_SKEW` | `0` | Per-hop RoCE rank-skew sampling. |
 | `DS41_ENGRAM_STALL_LOG` | `0` | `1` = one `[ds41_engram] rank=.. stall step=..` line per rank for each of the first 50 decode steps of a response, to find out why some of them wait for the Engram rows of layer 1. `wait_ms`: how long the engine waited for the rows, part of it while layer 0 still ran. `local_ms`: until this rank had its own rows, before the exchange; if it is much shorter than `wait_ms`, the wait was for another rank. `misses` / `draft_misses`: rows read from NVMe after and during drafting. `slowest_read_us`: slowest read batch of layer 1. `keepalive_late_us` / `keepalive_read_us`: latest tick and slowest read of the NVMe keepalive during the step. `draft_to_submit_us`: longest time from a drafted token until the drive got its read (upper bound); failed reads are left out. With `DS41_ENGRAM_PREFETCH=0` there are no draft reads, and `local_ms` starts with the fetch. With several requests in a step, `step` and `slot` are those of the newest response. Steps are counted from the last prefill of the slot. Adds a few timestamps per step, one more `io_uring` call per draft read and one line on stderr; output is identical. |

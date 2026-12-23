@@ -4944,7 +4944,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             uint32_t pipe_cmd = 0;
             auto* pipe = engine->tp4_runtime.c1_pipeline();
             if (pipe && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_grammar_verify && !dp &&
-                !ds41::p36a::profile_enabled(std::getenv("DS41_DECODE_STAGE_PROF"), 0) &&
+                !ds41::p36a::profile_requested(std::getenv("DS41_DECODE_STAGE_PROF")) &&
                 dec_slots.size() == 1 && B_snap == 1 && neural_slot_ids.size() == 1 &&
                 !dec_slots[0].use_block_verify) {
                 // 8-row GPU pipeline cannot commit 9 primary rows (K=8): bypass cleanly.

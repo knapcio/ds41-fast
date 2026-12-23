@@ -4,9 +4,11 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
+#include <utility>
 
 using namespace ds41;
 namespace lpt = ds41::decode_moe_lpt;
@@ -17,6 +19,18 @@ static void profile() {
     for (auto v : {static_cast<const char*>(nullptr), "", "0", "10", "off"})
         assert(!profile_enabled(v, 0));
     for (int r = 1; r < kWorldSize; ++r) assert(!profile_enabled("1", r));
+    // DS41_PROFILE_RANK moves the profile to one rank or all of them. It never turns it on.
+    for (const auto& [value, want] : {std::pair{"-1", -1}, {"0", 0}, {"1", 1}, {"2", 2}, {"3", 3},
+                                      {"", 0}, {"4", 0}, {"-2", 0}, {"12", 0}, {"all", 0}}) {
+        assert(profile_rank(value) == want);
+        setenv("DS41_PROFILE_RANK", value, 1);
+        for (int r = 0; r < kWorldSize; ++r) {
+            assert(profile_enabled("1", r) == (want < 0 || r == want));
+            assert(!profile_enabled("0", r) && !profile_enabled(nullptr, r));
+        }
+    }
+    unsetenv("DS41_PROFILE_RANK");
+    assert(profile_rank(nullptr) == 0 && profile_requested("1") && !profile_requested("0") && !profile_requested(nullptr));
     uint64_t stamps[StampCount]{};
     assert(!summarize(stamps, 0, kNumLayers).valid);
     for (int replay = 1; replay <= 3; ++replay) {
