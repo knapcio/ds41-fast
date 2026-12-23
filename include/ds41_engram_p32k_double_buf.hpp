@@ -1,8 +1,8 @@
 #pragma once
 // ============================================================================
-// include/ds41_engram_p32k_double_buf.hpp — Opt-in Double-Buffered Eager
+// include/ds41_engram_p32k_double_buf.hpp — Double-Buffered Eager
 //   Chunk-1 Engram Prefetch for Paired 32K (`DS41_ENGRAM_P32K_DOUBLE_BUF`,
-//   default OFF = 0, 0-ULP Bit-Exact)
+//   default ON = 1 since v0.18.0, 0 disables, 0-ULP Bit-Exact)
 //
 // Motivation:
 //   Stock Paired-32K Engram streams Chunk 1 through Chunk 0's single pinned slab
@@ -42,7 +42,7 @@
 
 namespace ds41::engram_p32k_dbuf {
 
-inline constexpr bool kDefaultEnabled = false;
+inline constexpr bool kDefaultEnabled = true;
 
 inline constexpr bool parse_env(const char* raw, bool default_val = kDefaultEnabled) noexcept {
     return ds41::parse_bool_with_default(raw, default_val);
@@ -52,8 +52,8 @@ inline bool env_enabled() noexcept {
     return parse_env(std::getenv("DS41_ENGRAM_P32K_DOUBLE_BUF"));
 }
 
-// Startup agreement digest fold. Unchanged when disabled (default 0) or when
-// Engram prefetch is inactive, so default v0.17.0 startup digests never shift.
+// Startup agreement digest fold. Folds tag when enabled (default ON in v0.18.0)
+// and Engram prefetch is active; unchanged when disabled (`=0`) or inactive.
 inline constexpr uint64_t fold_startup_digest(
     uint64_t h,
     bool enabled,

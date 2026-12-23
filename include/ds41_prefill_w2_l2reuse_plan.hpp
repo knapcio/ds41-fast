@@ -119,14 +119,15 @@ inline constexpr uint64_t fold_w2_decoupled_tx_startup_digest(
     return h;
 }
 
-// Opt-in FlashOverlap Decoupled W2 TX extension for unified W2 paths:
+// FlashOverlap Decoupled W2 TX extension for unified W2 paths:
 //   - Mode 1 (`kAttnPingPongUnifiedMoe`, 7K..8K, 10 bands x 20 layers)
 //   - SingleBatch & Cyclic-4 CED (`4K` and `L20..L35` tail, 5 bands x 16..20 layers)
-// Default OFF (=0). When enabled (=1) alongside DS41_W2_DECOUPLED_TX={1,2}, moves
-// Direct-MR `reserve_tx` + `signal_tx_decoupled` onto `stream_` and keeps `comm_stream_`
-// dedicated to `ring4_paired_forward` + `wait_reduce_band`, eliminating the per-band
-// serialized stage-1 RDMA stall on `ring4` and cross-stream ping-pong on K4. 0-ULP exact.
-inline constexpr bool kDefaultW2DecoupledTxUnified = false;
+// Default ON (=1) since v0.18.0 (`=0` disables). When enabled alongside
+// DS41_W2_DECOUPLED_TX={1,2}, moves Direct-MR `reserve_tx` + `signal_tx_decoupled`
+// onto `stream_` and keeps `comm_stream_` dedicated to `ring4_paired_forward` +
+// `wait_reduce_band`, eliminating the per-band serialized stage-1 RDMA stall on
+// `ring4` and cross-stream ping-pong on K4. 0-ULP exact.
+inline constexpr bool kDefaultW2DecoupledTxUnified = true;
 
 inline constexpr bool parse_w2_decoupled_tx_unified(
     const char* v, bool default_val = kDefaultW2DecoupledTxUnified
@@ -139,7 +140,7 @@ inline bool env_w2_decoupled_tx_unified() noexcept {
 }
 
 // Fail-closed startup digest fold for DS41_W2_DECOUPLED_TX_UNIFIED.
-// Leaves digest unchanged when false (default) so v0.17.0 default digest is preserved.
+// Folds tag when true (default ON in v0.18.0); leaves digest unchanged when false (`=0`).
 inline constexpr uint64_t fold_w2_decoupled_tx_unified_startup_digest(
     uint64_t h,
     bool unified

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.18.0 — 2026-12-23
+
+Promotes five Wave-9 performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), adds dual-model stock + Weightless GLP serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves formal-verification audit issues `#14–#34`.
+
+**Upgrading from v0.17.0:** no repacking for three- or four-Spark packs. Update `ds41-serve` and `libds41_fast.so` together on all nodes; startup digests reflect the newly default-on prefill features (set `=0` on all ranks to roll back any promoted switch).
+
+### Highlights & Changes (v0.18.0)
+
+- **Promoted Wave-9 built-in defaults (all `0-ULP` bit-identical and overridable with `=0`):**
+  - `DS41_W2_DECOUPLED_TX_UNIFIED=1`: extends stream-side decoupled W2 Direct-MR TX to Mode 1 (`7K–8K`) and SingleBatch / Cyclic-4 CED (`4K`, `L20–L35`).
+  - `DS41_ENGRAM_P32K_DOUBLE_BUF=1`: double-buffered eager Chunk-1 Engram prefetch in Paired 32K (~49.5 MiB/rank raw pinned host RAM; hides `C1_L1` and `C1_L14` NVMe stalls behind L0..L13).
+  - `DS41_ENGRAM_QUEUE_LOOKAHEAD=1` (TP=3 and TP=4; `0` for `world < 3`): prefetches Engram rows for the first chunk of the next queued prompt during the current prompt's final chunk.
+  - `DS41_PREFILL_MULTI_PAIR_CMD=1`: sends long-prompt token IDs once across Paired-32K runs so subsequent pairs fit in one ~100-byte RDMA control slot.
+  - `DS41_MOE_REDASYNC_FAST_M8=3` (`1` = W1/W3, `2` = W2, `3` = both): enables the C1 fast `m_cnt <= 8` tile path inside 9–64-row RedAsync routed MoE kernels.
+  - `DS41_RING4_WORMHOLE_PAIRED_RS` remains opt-in (`0`).
+- **Simultaneous stock + Weightless GLP serving (#59):** opt-in `--glp-dual-model` / `--glp-model-name` (`DS41_GLP_DUAL_MODEL` / `DS41_GLP_MODEL_NAME`) serves both unsteered stock and GLP-steered models from one engine with per-request KV/prefix-cache isolation and dual-keyed CUDA Graphs.
+- **Active-decode latency & stability:** defers KV VMM slab unmap while decode is active, isolates `HostWorkerPool` concurrency, lowers Engram NVMe APST keepalive to 7 ms, and fixes formal-verification audit issues `#14–#34` across HTTP/tokenizer security, CUDA event races, NVMe KV, and RDMA/ring handling.
+
 ## v0.17.0 — 2026-12-23
 
 Fully qualified **TP=4 Switchless Ring** (`sparknet v0.8.0`, **SparkIndex 2.3 = 94.6, `#1 Native`** uncapped; capped 128K prefill within `0.21%` of TP=4 Switched and `C=64` beating switched at `553.2 tok/s`), universal compact RDMA prefill control bursts (`DS41_ROCE_PREFILL_CTRL=1`), `wo_a` single-pass decode dispatch for 49–64 rows, `3 ms` adaptive idle-engine burst slide, **43 genuinely dead `__global__` CUDA kernels removed** (`-4,639` lines, 100% identical SASS on every remaining kernel), plus pre-release audit fixes and opt-in Wave-8 TP=3 features ready for live TP=3 qualification.

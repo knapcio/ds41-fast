@@ -218,27 +218,29 @@ inline constexpr bool router_pdl_on(unsigned m, unsigned bit, int M) noexcept {
     return (m & bit) != 0u && M >= kPdlMinM && M <= kMaxM;
 }
 
-// DS41_MOE_REDASYNC_FAST_M8 (default 0): inside the M = 9..64 RedAsync routed MoE
-// kernels (GENERAL = true), run experts with m_cnt <= 8 on the C1 fast M8 path
-// (interleaved W1+W3 sharing smA8, ldmatrix.x2, no SMEM zero-padding, direct 32-byte
-// pair_out stores in W2). Bit-identical to the general tile; not in startup agreement.
+// DS41_MOE_REDASYNC_FAST_M8 (default 3 since v0.18.0, 0 disables): inside the
+// M = 9..64 RedAsync routed MoE kernels (GENERAL = true), run experts with
+// m_cnt <= 8 on the C1 fast M8 path (interleaved W1+W3 sharing smA8, ldmatrix.x2,
+// no SMEM zero-padding, direct 32-byte pair_out stores in W2). Bit-identical to
+// the general tile; not in startup agreement.
 enum MoeRedAsyncFastM8Bits : unsigned {
     kFastM8W1W3 = 1u,
     kFastM8W2   = 2u,
     kFastM8All  = 3u,
 };
 
-// Unset, empty or "0": off. "1".."3": that mask. Anything else is off, and init prints a warning.
+// Unset or empty: default (3 = both). "0".."3": that mask. Anything else is off (0), and init prints a warning.
 inline constexpr bool parse_moe_redasync_fast_m8_into(const char* v, unsigned& out) noexcept {
-    out = 0u;
+    out = kFastM8All;
     if (v == nullptr || v[0] == '\0') return true;
+    out = 0u;
     if (v[1] != '\0' || v[0] < '0' || v[0] > '0' + static_cast<int>(kFastM8All)) return false;
     out = static_cast<unsigned>(v[0] - '0');
     return true;
 }
 
 struct MoeRedAsyncFastM8 {
-    unsigned mask  = 0u;
+    unsigned mask  = kFastM8All;
     bool     known = true;
 };
 inline const MoeRedAsyncFastM8& moe_redasync_fast_m8_snapshot() noexcept {

@@ -252,9 +252,10 @@ static void moe() {
     CHECK(c1::Options{}.redasync_fast_m8 == 0u);
     {
         using namespace m32_fast;
+        CHECK(MoeRedAsyncFastM8{}.mask == kFastM8All && MoeRedAsyncFastM8{}.known);
         unsigned out = 99u;
-        CHECK(parse_moe_redasync_fast_m8_into(nullptr, out) && out == 0u);
-        CHECK(parse_moe_redasync_fast_m8_into("", out) && out == 0u);
+        CHECK(parse_moe_redasync_fast_m8_into(nullptr, out) && out == kFastM8All);
+        CHECK(parse_moe_redasync_fast_m8_into("", out) && out == kFastM8All);
         for (unsigned m = 0u; m <= kFastM8All; ++m) {
             const std::string s = std::to_string(m);
             CHECK(parse_moe_redasync_fast_m8_into(s.c_str(), out) && out == m);
@@ -264,8 +265,8 @@ static void moe() {
             CHECK(!parse_moe_redasync_fast_m8_into(bad, out) && out == 0u);
         }
         unsetenv("DS41_MOE_REDASYNC_FAST_M8");
-        CHECK(moe_redasync_fast_m8_mask() == 0u && moe_redasync_fast_m8_snapshot().known);
-        CHECK(c1::options().redasync_fast_m8 == 0u);
+        CHECK(moe_redasync_fast_m8_mask() == kFastM8All && moe_redasync_fast_m8_snapshot().known);
+        CHECK(c1::options().redasync_fast_m8 == kFastM8All);
         // Output-neutral: does not affect startup agreement tags.
         CHECK(startup_tag(join(kDefaultMask, 0u)) == 0ULL);
     }

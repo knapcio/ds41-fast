@@ -1,6 +1,6 @@
 // tests/test_engram_p32k_double_buf_host.cpp
 // Host + ASan/UBSan + TSan verification for DS41_ENGRAM_P32K_DOUBLE_BUF:
-//   1. Default OFF (0), env parser, startup digest invariance when OFF & distinct digest when ON.
+//   1. Default ON (1), env parser (0 disables), startup digest invariance when OFF & distinct digest when ON.
 //   2. Pinned memory calculator (~49.5 MiB raw MXFP8 at 16K TP4) and eligibility guards.
 //   3. Deterministic 2-worker schedule verifier (cold Pair 0 & lookahead-hit Pairs 1..N,
 //      sync & async RoCE): zero wait on C0 H2D, zero L14-vs-L1 SSD contention, exact
@@ -45,8 +45,8 @@ using namespace ds41::engram_p32k_dbuf;
     } while (0)
 
 void test_env_digest_and_budget() {
-    CHECK(!parse_env(nullptr), "default DS41_ENGRAM_P32K_DOUBLE_BUF must be OFF");
-    CHECK(!parse_env(""), "empty must be OFF");
+    CHECK(parse_env(nullptr), "default DS41_ENGRAM_P32K_DOUBLE_BUF must be ON");
+    CHECK(parse_env(""), "empty must be ON");
     CHECK(!parse_env("0"), "0 must be OFF");
     CHECK(parse_env("1"), "1 must be ON");
 

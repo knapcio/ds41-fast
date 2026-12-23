@@ -1286,8 +1286,8 @@ void test_live_partial_post_tx_ownership(bool ring4) {
 }
 
 void test_unified_decoupled_policy_and_schedules() {
-    CHECK(!parse_w2_decoupled_tx_unified(nullptr), "default unified decoupled must be OFF (false)");
-    CHECK(!parse_w2_decoupled_tx_unified(""), "empty unified decoupled must be OFF (false)");
+    CHECK(parse_w2_decoupled_tx_unified(nullptr), "default unified decoupled must be ON (true)");
+    CHECK(parse_w2_decoupled_tx_unified(""), "empty unified decoupled must be ON (true)");
     CHECK(!parse_w2_decoupled_tx_unified("0"), "0 unified decoupled must be OFF");
     CHECK(parse_w2_decoupled_tx_unified("1"), "1 unified decoupled must be ON");
 

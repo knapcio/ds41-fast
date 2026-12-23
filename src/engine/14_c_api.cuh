@@ -287,7 +287,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                              !sc.enabled ? " (INACTIVE: DS41_PREFILL_SLICE=0)"
                              : sc.grace_ms == 0 ? " (INACTIVE: DS41_PREFILL_SLICE_GRACE_MS=0)" : "");
             }
-            // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three ranks, 0 with four): silent when off by default.
+            // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three or four ranks, 0 with fewer): silent when off by default.
             const char* qla_env = std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD");
             eng->engram_queue_lookahead =
                 ds41::engram_queue_lookahead::enabled(qla_env, static_cast<int>(cfg->world_size));
