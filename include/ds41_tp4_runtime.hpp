@@ -1946,6 +1946,7 @@ public:
     uint64_t tp3_rank2_startup_tag() const noexcept {
         return ds41::tp3_rank2::startup_tag(tp3_l14_balance_, tp3_mhc_balance_);
     }
+    uint64_t tp3_qtail_startup_tag() const noexcept { return ds41::tp3_rank2::qtail_startup_tag(tp3_qtail_); }
     bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
     bool kv_batch_snapshot_enabled() const noexcept { return a3_kv_batch_snapshot_; }
@@ -3000,6 +3001,8 @@ private:
     // the form the next layer reads it (whole `unit`s), the Engram wkv shard of `lw`, and the head of
     // the plane that `run_decode_graph_segment` streams first for these rows.
     l2pf_windows::Span wq_b_slice_span(int layer_id, const LayerWeights& lw, int M, size_t& unit) const;
+    // DS41_TP3_QTAIL_HEADS: what rank 2 reads of `wq_b` after the slice in wq_b_slice_span. Empty elsewhere.
+    l2pf_windows::Span qtail_rest_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
@@ -3090,6 +3093,7 @@ private:
     void launch_dspark_seed_wkv(int m, int count, __nv_bfloat16* d_kv_out);
     // DS41_EARLY_WORK (src/runtime/37_early_work.cuh)
     bool init_early_work(std::string* err_out);
+    bool init_tp3_qtail(std::string* err_out);
     void destroy_early_work() noexcept;
     void clear_seed_graphs() noexcept;
     bool start_early_prefetch(const ds41::early_work::PfSpan (&s)[3], std::string* err_out);
@@ -3274,6 +3278,8 @@ private:
     unsigned                early_mask_ = 0u;
     bool                    tp3_l14_balance_ = false; // DS41_TP3_RANK2_BALANCE: what of it runs
     bool                    tp3_mhc_balance_ = false;
+    ds41::tp3_rank2::QtailPolicy tp3_qtail_{};        // DS41_TP3_QTAIL_HEADS, all zero unless it runs
+    __nv_bfloat16*          d_qtail_stage_ = nullptr; // the heads of ranks 0 and 1 on their way to the send slot
     unsigned                early_init_mask_ = 0u;
     cudaStream_t            s_early_ = nullptr;
     cudaEvent_t             ev_early_fork_ = nullptr;

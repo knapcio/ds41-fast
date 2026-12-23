@@ -2,6 +2,7 @@
 
 // ============================================================================
 // ds41_tp3_rank2.hpp: DS41_TP3_RANK2_BALANCE (default 0), work for the idle time of rank 2.
+// DS41_TP3_QTAIL_HEADS (default 0) is at the end of this file.
 //
 // Three ranks split 64 heads into 24, 24 and 16, because an attention output group
 // of 8 heads cannot be cut. In every layer rank 2 therefore reads one group
@@ -73,6 +74,82 @@ static_assert(l14_small_share() > kL14SameKernelAbove && kL14SlotRows % kL14Bloc
 constexpr uint64_t startup_tag(bool l14, bool mhc) noexcept {
     const uint64_t parts = (l14 ? 1u : 0u) | (mhc ? 2u : 0u);
     return parts != 0u ? (0x5450335232000000ULL | (static_cast<uint64_t>(kL14SlotRows) << 4) | parts) : 0ULL;
+}
+
+// ============================================================================
+// DS41_TP3_QTAIL_HEADS (default 0): rank 2 also computes the last query heads of ranks 0 and 1.
+//
+// With x heads per rank, ranks 0 and 1 compute their first 24 - x heads of `wq_b`. Rank 2 computes the x
+// heads they left out, sends them (GpuDirectRingOp::QTAIL_ROOT2_BF16) and then computes its own 16. Every
+// rank holds the whole `wq_b` and the same input after the QKV all-gather, so the pack stays as it is. A
+// head does not depend on the other heads of the launch, so the bits stay too. Independent of
+// DS41_TP3_RANK2_BALANCE.
+// ============================================================================
+inline constexpr const char* kQtailEnv = "DS41_TP3_QTAIL_HEADS";
+inline constexpr int kQtailRoot     = 2;
+inline constexpr int kQtailMinM     = 2;
+inline constexpr int kQtailNarrowM  = 12; // `auto` takes 6 heads up to here and 4 above
+inline constexpr int kQtailMaxM     = 32;
+inline constexpr int kQtailMaxHeads = 6;
+
+struct QtailPolicy {
+    int narrow = 0; // heads per rank at 2..12 rows
+    int wide   = 0; // at 13..32 rows
+    constexpr int heads(int M) const noexcept {
+        return M < kQtailMinM || M > kQtailMaxM ? 0 : (M <= kQtailNarrowM ? narrow : wide);
+    }
+    constexpr bool on() const noexcept { return narrow > 0 || wide > 0; }
+    constexpr bool operator==(const QtailPolicy& o) const noexcept { return narrow == o.narrow && wide == o.wide; }
+};
+
+constexpr bool qtail_is_auto(const char* v) noexcept {
+    return v != nullptr && v[0] == 'a' && v[1] == 'u' && v[2] == 't' && v[3] == 'o' && v[4] == '\0';
+}
+// "auto", "2", "4" or "6". Everything else is off.
+constexpr QtailPolicy parse_qtail(const char* v) noexcept {
+    if (qtail_is_auto(v)) return {6, 4};
+    if (v != nullptr && (v[0] == '2' || v[0] == '4' || v[0] == '6') && v[1] == '\0') return {v[0] - '0', v[0] - '0'};
+    return {};
+}
+constexpr bool qtail_recognised(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0') || parse_qtail(v).on();
+}
+inline QtailPolicy qtail_from_env(int world) noexcept {
+    return applies(world) ? parse_qtail(std::getenv(kQtailEnv)) : QtailPolicy{};
+}
+
+// Rows of the whole `wq_b`: the heads that rank 2 computes for `owner` (0 or 1), and those that `rank`
+// computes for itself.
+constexpr tp::Range qtail_foreign_rows(int owner, int heads) noexcept {
+    const int64_t end = tp::wq_b_rows(owner, 3).last;
+    return {end - int64_t{heads} * kHeadDim, end};
+}
+constexpr tp::Range qtail_own_rows(int rank, int heads) noexcept {
+    const tp::Range r = tp::wq_b_rows(rank, 3);
+    return rank == kQtailRoot ? r : tp::Range{r.first, r.last - int64_t{heads} * kHeadDim};
+}
+
+// What the L2 prefetch may read ahead, in the order of the launches. The slice for rank 1 ends where the own
+// rows of rank 2 begin, so rank 2 reads two ranges: the slice for rank 0, and all the rest.
+struct QtailReads {
+    tp::Range first;
+    tp::Range rest; // empty on ranks 0 and 1
+};
+constexpr QtailReads qtail_reads(int rank, int heads) noexcept {
+    if (rank != kQtailRoot) return {qtail_own_rows(rank, heads), {}};
+    return {qtail_foreign_rows(0, heads), {qtail_foreign_rows(1, heads).first, qtail_own_rows(rank, heads).last}};
+}
+
+// BF16 values in the staging buffer of rank 2: both slices, for the most rows and heads.
+inline constexpr size_t kQtailStageElems = size_t{2} * kQtailMaxHeads * kHeadDim * kQtailMaxM;
+
+static_assert(tp::attn_shard(0, 3).heads == 24 && tp::attn_shard(1, 3).heads == 24 && tp::attn_shard(2, 3).heads == 16);
+static_assert(qtail_foreign_rows(0, 6) == tp::Range{9216, 12288} && qtail_foreign_rows(1, 6) == tp::Range{21504, 24576});
+static_assert(qtail_foreign_rows(1, 6).last == qtail_own_rows(2, 6).first);
+
+// 0 when off, so the digest is that of a build without the switch.
+constexpr uint64_t qtail_startup_tag(QtailPolicy p) noexcept {
+    return p.on() ? (0x5450335154000000ULL | (static_cast<uint64_t>(p.narrow) << 8) | static_cast<uint64_t>(p.wide)) : 0ULL;
 }
 
 } // namespace ds41::tp3_rank2

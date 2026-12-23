@@ -293,7 +293,18 @@ enum class GpuDirectRingOp : uint32_t {
     //     `peer_rx_flag[rank - 1][rail] = seq` (with dual-rail RSBAL when >= rsbal_min_bytes).
     //   - Workers wait ONLY on `peer_rx_flag[rank - 1][rail]` and unpack/consume bit-exact bytes!
     BCAST_ROOT0_BYTES_1HOP         = 13u,
+    // Three ranks only (DS41_TP3_QTAIL_HEADS): rank 2 computes the last query heads of ranks 0 and 1 and
+    // sends each its own. `elem_count` = BF16 values per peer. `tx_buf` of rank 2 holds one part per peer
+    // in ring_peer_index order: first the heads of rank 0, then those of rank 1. Ranks 0 and 1 submit the
+    // op too, without a payload, and wait for rank 2 only. Rank 2 has nothing to wait for, so its producer
+    // releases the slot of the op before (ds41_ring_release_prev_slot).
+    QTAIL_ROOT2_BF16               = 14u,
 };
+
+// The only sender of a one-to-all op, -1 if every rank sends.
+DS41_RING_HD inline constexpr int ring_op_root(GpuDirectRingOp op) noexcept {
+    return op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP ? 0 : (op == GpuDirectRingOp::QTAIL_ROOT2_BF16 ? 2 : -1);
+}
 
 inline constexpr uint32_t kRingVarSliceMagic = 0x56415231u; // "VAR1"
 
@@ -998,6 +1009,7 @@ DS41_RING_HD inline bool ring3_op_uses_direct_peer_flags(
         case GpuDirectRingOp::ALLTOALL_FP8_1HOP:
         case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16:
         case GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP:
+        case GpuDirectRingOp::QTAIL_ROOT2_BF16:
             return true;
         case GpuDirectRingOp::RS_F32_AG_BF16_2ROUND:
             return ring3_rsag_fits(elem_count, rx_capacity_bytes);
@@ -1969,6 +1981,9 @@ inline bool ring_op_needs_four_ranks(GpuDirectRingOp op) noexcept {
            op == GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16 || op == GpuDirectRingOp::WORMHOLE_2WAVE_RS_F32_AG_BF16;
 }
 
+// QTAIL_ROOT2_BF16 follows the 24, 24 and 16 heads of three ranks.
+inline bool ring_op_needs_three_ranks(GpuDirectRingOp op) noexcept { return op == GpuDirectRingOp::QTAIL_ROOT2_BF16; }
+
 // The host asks the same predicates as the GPU waits, so both sides pick the same completion flag.
 inline bool ring_host_uses_direct_peer_flags(const GpuDirectRingControl* ctrl, const GpuDirectRingSlot* slot) noexcept {
     return ctrl && ctrl->world_size == 3u ? ring3_uses_direct_peer_flags(ctrl, slot)
@@ -1982,6 +1997,7 @@ inline size_t ring_host_payload_bytes(const GpuDirectRingSlot& slot, int from_ra
     switch (slot.op) {
         case GpuDirectRingOp::ALLREDUCE_BF16_1HOP:
         case GpuDirectRingOp::ALLGATHER_BF16_1HOP:
+        case GpuDirectRingOp::QTAIL_ROOT2_BF16:
             return n * sizeof(uint16_t);
         case GpuDirectRingOp::ALLGATHER_BYTES_1HOP:
         case GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP:
@@ -2010,13 +2026,13 @@ inline bool ring_host_wait_slot(GpuDirectRingControl* ctrl, uint64_t seq, uint32
     }
     const int  self  = static_cast<int>(ctrl->self_rank);
     const int  world = static_cast<int>(ctrl->world_size);
-    const bool bcast = slot.op == GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP;
-    if (bcast && self == 0) return ring_host_spin_until(ctrl, timeout_ms, [&] { return seen(slot.send_done_seq); });
+    const int  root  = ring_op_root(slot.op);
+    if (root == self) return ring_host_spin_until(ctrl, timeout_ms, [&] { return seen(slot.send_done_seq); });
 
     int rails[kGpuDirectRingPeers]{}; // flags to wait for from each peer
     for (int k = 0; k < world - 1; ++k) {
         const int peer = ring_peer_rank(self, k, world);
-        if (bcast && peer != 0) continue;
+        if (root >= 0 && peer != root) continue;
         rails[k] = ring_use_dual_rail(ring_host_payload_bytes(slot, peer, world), slot.flags, ctrl->rsbal_enabled != 0u,
                                       static_cast<size_t>(ctrl->rsbal_min_bytes)) ? 2 : 1;
     }

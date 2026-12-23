@@ -139,6 +139,7 @@ std::vector<Row> table() {
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
         {"DS41_TP3_RANK2_BALANCE", "0", kOptIn, [] { return b(ds41::tp3_rank2::enabled(3)); }},
+        {"DS41_TP3_QTAIL_HEADS", "0", kOptIn, [] { return n(ds41::tp3_rank2::qtail_from_env(3).heads(6)); }},
         {"DS41_DSPARK_PREP_FAST", "1", kOn, [] { return b((ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},

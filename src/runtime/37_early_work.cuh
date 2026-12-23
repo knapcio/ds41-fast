@@ -146,6 +146,53 @@ bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
                      weights_->rank(), wide, ew::seed_row_limit(early_mask_),
                      (early_mask_ & ew::kSeedWide) ? "" : " (not active: needs 1 and the staged seed of DS41_EARLY_WORK)");
     }
+    return init_tp3_qtail(err_out);
+}
+
+// DS41_TP3_QTAIL_HEADS. It adds a ring op to every layer, so each condition has to be the same on all ranks.
+// The startup agreement compares what is left on.
+bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
+    const char* env = std::getenv(r2::kQtailEnv);
+    const int rank = weights_->rank(), world = weights_->world_size();
+    const r2::QtailPolicy want = r2::qtail_from_env(world);
+    tp3_qtail_ = {};
+    if (!r2::qtail_recognised(env)) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0, auto, 2, 4 or 6), off\n",
+                     rank, r2::kQtailEnv, env);
+        return true;
+    }
+    if (!want.on()) {
+        if (r2::parse_qtail(env).on()) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: ignored, it is for three ranks\n", rank, r2::kQtailEnv, env);
+        }
+        return true;
+    }
+    const char* off = nullptr;
+    if (!tp_policy_.direct_mr || !tp_policy_.sharded_qkv || !comm_.decode_direct_mr_enabled ||
+        !ds41::decode_moe_lpt::decode_direct_mr_enabled() || comm_.direct_mr_ring_ctrl_dev == nullptr ||
+        comm_.direct_mr_ring_dev_state == nullptr || !comm_.direct_mr_wait_allgather_bf16) {
+        off = "needs the GPU ring with DS41_DECODE_DIRECT_MR=1";
+    } else if (!tc_decode_gemv_ || !env_decode_fused()) {
+        off = "needs DS41_TC_DECODE_GEMV=1 and DS41_DECODE_FUSED=1";
+    }
+    for (int L = cfg_.start_layer; L < cfg_.end_layer && off == nullptr; ++L) {
+        if (!weights_->has_layer(L)) continue;
+        const auto& lw = weights_->layer(L);
+        // Rank 2 reads rows of the others, so it needs all 64 heads.
+        if (!lw.wq_b.valid() || lw.attn_sharded_in_pack || lw.wq_b.rows != kNumHeads * kHeadDim || lw.wq_b.cols != kQLoraRank ||
+            (reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
+            off = "needs a pack with the whole wq_b on every rank";
+        }
+    }
+    if (off == nullptr) {
+        // On every rank, so that all report the same free memory. 393 KB.
+        if (!check_cuda(cudaMalloc(&d_qtail_stage_, r2::kQtailStageElems * sizeof(__nv_bfloat16)), "d_qtail_stage", err_out) ||
+            !check_cuda(cudaMemset(d_qtail_stage_, 0, r2::kQtailStageElems * sizeof(__nv_bfloat16)), "d_qtail_stage", err_out)) return false;
+        tp3_qtail_ = want;
+    }
+    std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: rank 2 computes the last %d query heads of ranks 0 and 1 at %d..%d rows, "
+                 "%d at %d..%d rows (%s)\n", rank, r2::kQtailEnv, env, want.narrow, r2::kQtailMinM, r2::kQtailNarrowM, want.wide,
+                 r2::kQtailNarrowM + 1, r2::kQtailMaxM, off == nullptr ? "on" : off);
     return true;
 }
 
@@ -175,7 +222,8 @@ void Ds41Tp4Runtime::destroy_early_work() noexcept {
     }
     auto d = [](auto*& p) { if (p) (void)cudaFree(p); p = nullptr; };
     auto h = [](auto*& p) { if (p) (void)cudaFreeHost(p); p = nullptr; };
-    d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_seed_stage_);
+    d(d_early_act_fp8_); d(d_early_act_sc_); d(d_engram_kv_l14_); d(d_seed_stage_); d(d_qtail_stage_);
+    tp3_qtail_ = {};
     h(h_early_tx_); h(h_early_rx_); h(h_early_stop_);
     early_mask_ = 0u;
     tp3_l14_balance_ = tp3_mhc_balance_ = false;

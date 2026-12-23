@@ -1838,6 +1838,16 @@ $(BUILD)/bench_tp3_router_shared_gpu: tests/bench_tp3_router_shared_gpu.cu $(LIB
 bench-tp3-router-shared-gpu: $(BUILD)/bench_tp3_router_shared_gpu
 	./$< $(ROUTER_SHARED_ARGS)
 
+# Three ranks: `wq_b` with fewer heads on ranks 0 and 1 (DS41_TP3_QTAIL_HEADS), on one GB10. Compares every bit,
+# then times 24 heads against 22, 20 and 18, and what rank 2 does instead. Prints PASS or STOP against 8 us per
+# layer at 6 rows. QTAIL_ARGS="--reps 200 --rows 2,6,12,16,32 [--check]"
+.PHONY: bench-tp3-qtail-gpu
+$(BUILD)/bench_tp3_qtail_gpu: tests/bench_tp3_qtail_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
+
+bench-tp3-qtail-gpu: $(BUILD)/bench_tp3_qtail_gpu
+	./$< $(QTAIL_ARGS)
+
 .PHONY: test-p41f-gpu
 $(BUILD)/test_p41f_attn_router_gpu: tests/test_p41f_attn_router_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@

@@ -13,6 +13,8 @@
 //   block verify               both GPU merge rounds against the CPU reference
 //   fused mHC epilogues        against the four-rank kernels with a fourth operand of -0.0f, which adds nothing
 //   CUDA graph                 one captured step, replayed with new inputs
+//   query heads of rank 2      DS41_TP3_QTAIL_HEADS: 2, 4 and 6 heads at 2 to 32 rows against one launch per rank, between
+//                              the other ring ops of a layer, with a late rank, in a replayed graph, and with a dead rank 2
 //   slow ranks                 a late reader and a slow link, 24 ops in flight without a sync
 //   prefill reduce-scatter     20 and more ops in a row on three slots: staged chunks, W2 bands on one stream
 //                              and on two, with the rows placed by the token map of the W2 kernel P24A
@@ -28,6 +30,7 @@
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_tp3_qtail.cuh"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_policy.hpp"
 #include "ds41_wormhole_roce.hpp"
@@ -951,6 +954,148 @@ void test_graph(Ring3& g) {
     std::puts("[PASS] 100 replays of a captured step");
 }
 
+// DS41_TP3_QTAIL_HEADS. Every rank holds the whole `wq_b` and the same quantised input, as in the engine.
+struct QtailRig {
+    static constexpr int kD = ds41::kHeadDim, kK = ds41::kQLoraRank, kRowsAll = ds41::kNumHeads * kD;
+    static constexpr int kMaxM = ds41::tp3_rank2::kQtailMaxM;
+    Buf<uint8_t> a{size_t(kMaxM) * kK}, sa{size_t(kMaxM) * kK / 32}, w{size_t(kRowsAll) * kK}, sw{size_t(kRowsAll) * kK / 1024};
+    Buf<int32_t> pos{kMaxM};
+    Buf<float> freq{32};
+    Buf<BF> stage{ds41::tp3_rank2::kQtailStageElems};
+
+    static int cols(int r) { return ds41::tp::attn_shard(r, W).q_rows; }
+    QtailRig() {
+        w.put(fp8(801, w.n));
+        sw.put(scale(802, sw.n));
+        std::vector<float> f(32);
+        for (int j = 0; j < 32; ++j) f[size_t(j)] = std::pow(10000.0f, -2.0f * float(j) / 64.0f);
+        freq.put(f);
+        input(0);
+    }
+    static std::vector<uint8_t> fp8(uint64_t seed, size_t n) { // no NaN codes
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) { v[i] = uint8_t(mix(seed, 0, i)); if ((v[i] & 0x7F) == 0x7F) v[i] ^= 1; }
+        return v;
+    }
+    static std::vector<uint8_t> scale(uint64_t seed, size_t n) {
+        std::vector<uint8_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = uint8_t(119 + mix(seed, 0, i) % 9);
+        return v;
+    }
+    void input(uint64_t step) {
+        a.put(fp8(810 + 2 * step, a.n));
+        sa.put(scale(811 + 2 * step, sa.n));
+        std::vector<int32_t> p(kMaxM);
+        for (int m = 0; m < kMaxM; ++m) p[size_t(m)] = int32_t(1000 * step) + 17 * m;
+        pos.put(p);
+    }
+    // One launch for all heads of the rank: what runs with the switch off.
+    std::vector<uint16_t> reference(Ring3& g, int r, int m) {
+        Buf<uint16_t> q(size_t(m) * cols(r));
+        GPU(ds41::decode_fused::launch_wq_b_rope_p12(a.p, sa.p, w.p, sw.p, bf(q.p), m, cols(r), kK,
+                                                     ds41::tp::attn_shard(r, W).q_first, pos.p, freq.p, g.s[r]));
+        GPU(cudaStreamSynchronize(g.s[r]));
+        return q.get();
+    }
+    void launch(Ring3& g, int r, int heads, int m, uint16_t* q, uint32_t spins = kSpins) {
+        GPU(ds41::tp3_qtail::launch_wq_b_rope(r, heads, g.ctrl(r), g.ds(r), kFlags, a.p, sa.p, w.p, sw.p, bf(q), stage.p, m,
+                                              pos.p, freq.p, g.s[r], spins));
+    }
+};
+
+void late_qtail(void*) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+
+// A layer has four ring ops on three slots. The two all-reduces behind the query heads fail if a slot was not
+// released, or if a rank counts another number of ops.
+void test_qtail(Ring3& g) {
+    QtailRig q;
+    constexpr size_t nq = 640, nar = H;
+    size_t two_rails = 0, runs = 0, moved = 0;
+    for (int heads : {2, 4, 6}) {
+        for (int m : {2, 3, 5, 6, 8, 9, 12, 13, 16, 17, 25, 32}) {
+            q.input(uint64_t(100 * heads + m));
+            std::array<std::vector<uint16_t>, W> want;
+            for (int r = 0; r < W; ++r) want[r] = q.reference(g, r, m);
+            const size_t tail = size_t(heads) * QtailRig::kD;
+            two_rails += size_t(m) * tail * 2 >= kGpuDirectRingRsbalMinBytes;
+            // The heads of ranks 0 and 1 differ, so a swapped part shows.
+            for (size_t i = 0; i < tail; ++i) moved += want[0][size_t(q.cols(0)) - tail + i] != want[1][size_t(q.cols(1)) - tail + i];
+            auto kv = per_rank<uint16_t>(nq * m), all = per_rank<uint16_t>(W * nq * m);
+            auto x = per_rank<float>(nar), y1 = per_rank<float>(nar), y2 = per_rank<float>(nar);
+            std::vector<uint16_t> gathered;
+            const uint64_t seed = 90000 + 100 * uint64_t(heads) + uint64_t(m);
+            for (int r = 0; r < W; ++r) {
+                const auto v = bf16_input(seed, r, nq * m);
+                kv[r].put(v);
+                gathered.insert(gathered.end(), v.begin(), v.end());
+                x[r].put(f32_input(seed + 1, r, nar));
+            }
+            for (int layer = 0; layer < 2; ++layer) {
+                std::vector<Buf<uint16_t>> out;
+                for (int r = 0; r < W; ++r) { out.emplace_back(size_t(m) * q.cols(r) + kGuard); out[r].fill(0xA5); }
+                for (int r = 0; r < W; ++r) submit_bf16(g, r, kv[r].p, Op::ALLGATHER_BF16_1HOP, nq * m);
+                for (int r = 0; r < W; ++r)
+                    ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel<W><<<1, 512, 0, g.s[r]>>>(g.ctrl(r), bf(all[r].p), nq * m, nq * m,
+                                                                                                1ull, 0ull, kSpins, 0ull, g.ds(r));
+                // A late rank 0 holds back the receive slot. A late rank 2 finds the others waiting for its heads.
+                GPU(cudaLaunchHostFunc(g.s[layer == 0 ? 0 : 2], late_qtail, nullptr));
+                for (int r : {layer, 2, 1 - layer}) q.launch(g, r, heads, m, out[r].p);
+                for (auto* y : {&y1, &y2}) {
+                    for (int r = 0; r < W; ++r) submit_f32(g, r, x[r].p, Op::ALLREDUCE_F32_1HOP, nar);
+                    for (int r = 0; r < W; ++r) consume_f32(g, r, 0, (*y)[r].p, nar);
+                }
+                g.sync("query heads");
+                const auto sum = f32_sum(seed + 1, nar);
+                for (int r = 0; r < W; ++r) {
+                    expect_bits(out[r].get(), want[r], label("query heads", r, size_t(m), heads));
+                    expect_bits(all[r].get(), gathered, label("QKV before the query heads", r, size_t(m)));
+                    expect_bits(y1[r].get(), sum, label("attention after the query heads", r, size_t(m)));
+                    expect_bits(y2[r].get(), sum, label("MoE after the query heads", r, size_t(m)));
+                }
+                ++runs;
+            }
+        }
+    }
+    CHECK(two_rails > 0 && two_rails < 36 && moved > 1000, "test bug: %zu cases on two rails, %zu values", two_rails, moved);
+
+    // Captured once, replayed with new inputs. Five ops on three slots: every replay uses other slots. All ranks
+    // share one stream here, so rank 2 comes first: it never waits for the others on the GPU.
+    const auto streams = g.s;
+    g.s = {streams[0], streams[0], streams[0]};
+    for (const auto& [m, heads] : {std::pair<int, int>{6, 6}, std::pair<int, int>{16, 4}}) {
+        std::vector<Buf<uint16_t>> out;
+        for (int r = 0; r < W; ++r) out.emplace_back(size_t(m) * q.cols(r) + kGuard);
+        auto x = per_rank<float>(nar), y = per_rank<float>(nar);
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        GPU(cudaStreamBeginCapture(g.s[0], cudaStreamCaptureModeRelaxed));
+        for (int part = 0; part < 2; ++part) {
+            for (int r : {2, part, 1 - part}) q.launch(g, r, heads, m, out[r].p);
+            for (int r = 0; r < W; ++r) submit_f32(g, r, x[r].p, Op::ALLREDUCE_F32_1HOP, nar);
+            for (int r = 0; r < W; ++r) consume_f32(g, r, 0, y[r].p, nar);
+        }
+        for (int r : {2, 1, 0}) q.launch(g, r, heads, m, out[r].p);
+        GPU(cudaStreamEndCapture(g.s[0], &graph));
+        GPU(cudaGraphInstantiate(&exec, graph, 0));
+        for (uint64_t i = 0; i < 12; ++i) {
+            q.input(5000 + i);
+            for (int r = 0; r < W; ++r) { x[r].put(f32_input(95000 + i, r, nar)); out[r].fill(0xA5); }
+            std::array<std::vector<uint16_t>, W> want;
+            for (int r = 0; r < W; ++r) want[r] = q.reference(g, r, m);
+            GPU(cudaGraphLaunch(exec, g.s[0]));
+            g.sync("replay of the query heads");
+            for (int r = 0; r < W; ++r) {
+                expect_bits(out[r].get(), want[r], label("replayed query heads", r, size_t(m), int(i)));
+                expect_bits(y[r].get(), f32_sum(95000 + i, nar), label("all-reduce in the replay", r, size_t(m), int(i)));
+            }
+        }
+        GPU(cudaGraphExecDestroy(exec));
+        GPU(cudaGraphDestroy(graph));
+    }
+    g.s = streams;
+    std::printf("[PASS] query heads of rank 2: %zu layers, and 12 replays of two graphs\n", runs);
+}
+
 // One submitting thread per rank, like on three nodes. A launch blocks when the queue of its stream is full, and the
 // queued waits of a rank finish only after the other ranks have launched the same op. So one thread may not queue
 // all ops of a rank before the next rank starts. step() also stops a rank that is more than kLead ops ahead, in case
@@ -1209,6 +1354,30 @@ void test_dead_rank(bool rsag) {
     std::printf("[PASS] dead rank, %s: timeout after %.2f s, no output\n", rsag ? "RSAG" : "FP32", s);
 }
 
+// Rank 2 never sends the query heads: ranks 0 and 1 time out, keep their own heads, and write no tail.
+void test_dead_qtail() {
+    Ring3 g;
+    QtailRig q;
+    constexpr int m = 6, heads = 6;
+    std::vector<std::vector<uint16_t>> want;
+    std::vector<Buf<uint16_t>> out;
+    for (int r = 0; r < 2; ++r) {
+        want.push_back(q.reference(g, r, m));
+        out.emplace_back(size_t(m) * q.cols(r) + kGuard);
+        out[r].fill(0xA5);
+    }
+    for (int r = 0; r < 2; ++r) q.launch(g, r, heads, m, out[r].p, 200000u);
+    for (int r = 0; r < W; ++r) GPU(cudaStreamSynchronize(g.s[r]));
+    for (int r = 0; r < 2; ++r) {
+        CHECK((g.fault(r) & kRingStatusTimeout) != 0u, "rank %d has fault %u instead of a timeout", r, g.fault(r));
+        const int cols = q.cols(r), own = cols - heads * QtailRig::kD;
+        for (size_t i = 0; i < want[r].size(); ++i)
+            if (int(i % size_t(cols)) >= own) want[r][i] = 0xA5A5;
+        expect_bits(out[r].get(), want[r], label("query heads without rank 2", r, size_t(m)));
+    }
+    std::puts("[PASS] dead rank, query heads: timeout, no tail written");
+}
+
 int run() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -1227,10 +1396,12 @@ int run() {
         test_verify(g);
         test_epilogues(g);
         test_graph(g);
+        test_qtail(g);
         test_slow_ranks(g);
         test_prefill_rs(g);
     }
     for (bool rsag : {false, true}) test_dead_rank(rsag);
+    test_dead_qtail();
     std::puts("[ALL PASS] test_ring3_gpu");
     return 0;
 }
