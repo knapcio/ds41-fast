@@ -36,14 +36,26 @@ static_assert(kHidden == kHiddenSize && kVocabLocal % kTileRows == 0);
 // Rows of the head shard of one of three ranks: 43,104, 43,104 and 43,072.
 constexpr int vocab_rows3(int rank) noexcept { return static_cast<int>(tp::vocab_range(rank, 3).size()); }
 static_assert(vocab_rows3(0) % kTileRows == 0 && vocab_rows3(1) == vocab_rows3(0) && vocab_rows3(2) % kTileRows == 0);
+// Rows of the head shard of one of two ranks: 64,640 on both ranks (exact multiple of kTileRows = 8 and 32).
+inline constexpr int kVocabRows2 = static_cast<int>(tp::vocab_range(0, 2).size());
+static_assert(kVocabRows2 == 64640 && kVocabRows2 % kTileRows == 0 &&
+              static_cast<int>(tp::vocab_range(1, 2).size()) == kVocabRows2);
 
 // Shards the head has kernels for: those of a cluster of four or of three ranks.
 constexpr bool shard_supported(int vocab_rows) noexcept {
     return vocab_rows == kVocabLocal || vocab_rows == vocab_rows3(0) || vocab_rows == vocab_rows3(2);
 }
+// Extended check including TP2 (64,640 rows/rank) for integration and direct W=2 launchers.
+constexpr bool shard_supported_tp2(int vocab_rows) noexcept {
+    return shard_supported(vocab_rows) || vocab_rows == kVocabRows2;
+}
 // Is this the shard of this rank? One or two ranks have larger shards and keep the INT8 path.
 constexpr bool shard_fits(int rank, int world_size, int vocab_rows) noexcept {
     return vocab_rows == kVocabLocal || (world_size == 3 && rank >= 0 && rank < 3 && vocab_rows == vocab_rows3(rank));
+}
+constexpr bool shard_fits_tp2(int rank, int world_size, int vocab_rows) noexcept {
+    return shard_fits(rank, world_size, vocab_rows) ||
+           (world_size == 2 && (rank == 0 || rank == 1) && vocab_rows == kVocabRows2);
 }
 
 // DS41_LMHEAD_G16: on by default since v0.13.0. Unset, empty or "1" is on, anything else is off. Same

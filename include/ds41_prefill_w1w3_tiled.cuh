@@ -93,6 +93,11 @@ inline constexpr bool use_p43a(int m, int h, int i, bool reuse, int group, int c
     return m >= kP43aMinM && m <= kP43aMaxM && h == 5120 && ds41::prefill_moe::has_tile_kernels(i) &&
            !reuse && group == 1 && cutoff < 0;
 }
+// Extended gate including width 1152 (TP2: 6 panels x 8 M-tiles = 48 SMs exact).
+inline constexpr bool use_p43a_for_width(int m, int h, int i, bool reuse, int group, int cutoff) noexcept {
+    return ds41::prefill_moe::has_tile_kernel_inst(i) &&
+           use_p43a(m, h, ds41::kMoeInterPerRank, reuse, group, cutoff);
+}
 
 inline int env_w1w3_p24d_grp() noexcept {
     const char* v = std::getenv("DS41_W1W3_P24D_GRP");
@@ -183,9 +188,9 @@ DS41_P24D_HD int p43a_blocks(int total) noexcept {
 template <int InterWidth = 576>
 DS41_P24D_HD void emit_p43a(int ei, int rows, int begin, int total, int limit,
                             P24dWorkItem* out) noexcept {
-    constexpr int NT = InterWidth / kW1W3P24dNTile;  // N panels per M tile
-    constexpr int PER = 48 / NT;                     // M tiles per wave
-    static_assert(ds41::prefill_moe::has_tile_kernels(InterWidth) && InterWidth % kW1W3P24dNTile == 0 && PER * NT == 48);
+    constexpr int NT = InterWidth / kW1W3P24dNTile;  // N panels per M tile (3@576, 4@768, 6@1152)
+    constexpr int PER = 48 / NT;                     // M tiles per wave (16@576, 12@768, 8@1152)
+    static_assert(ds41::prefill_moe::has_tile_kernel_inst(InterWidth) && InterWidth % kW1W3P24dNTile == 0 && PER * NT == 48);
     if (rows <= 0) return;
     const int hot = total & 65535, cold = total >> 16;
     const int share = (PER * hot + (hot + cold) / 2) / (hot + cold);
@@ -1502,7 +1507,7 @@ inline void launch_prefill_moe_w1w3_p24d(
     const int group = env_w1w3_p24d_grp();
     const bool reuse = sparse_cutoff < 0 && env_p24d_mtile_reuse();
     const bool sized = use_sized_queues(M, I_rank, work_cap, reuse, request_sized);
-    const bool p43a = request_p43a && use_p43a(M, H, I_rank, reuse, group, sparse_cutoff);
+    const bool p43a = request_p43a && use_p43a_for_width(M, H, I_rank, reuse, group, sparse_cutoff);
     const int limit = reuse ? ds41::kNumRoutedExperts * n_tiles
                             : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
     const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
@@ -1510,7 +1515,7 @@ inline void launch_prefill_moe_w1w3_p24d(
                                 : p41h::sized_main_blocks(M, n_tiles, limit);
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
     if (!work_ready) {
-        ds41::prefill_moe::with_tile_width(I_rank, [&](auto w) {
+        ds41::prefill_moe::with_tile_width_all(I_rank, [&](auto w) {
             rt_p24d_build_work_96_kernel<decltype(w)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
                 expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
                 sized, sparse_cutoff, nullptr, nullptr, nullptr, group, p43a);
@@ -1618,7 +1623,7 @@ inline cudaError_t launch_prefill_moe_w1w3_p24d_4way(
     const int group = env_w1w3_p24d_grp();
     const bool reuse = env_p24d_mtile_reuse();
     const bool sized = use_sized_queues(M, I_rank, work_cap, reuse, request_sized);
-    const bool p43a = request_p43a && use_p43a(M, H, I_rank, reuse, group, -1);
+    const bool p43a = request_p43a && use_p43a_for_width(M, H, I_rank, reuse, group, -1);
     const int limit = reuse ? ds41::kNumRoutedExperts * n_tiles
                             : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
     const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
@@ -1627,7 +1632,7 @@ inline cudaError_t launch_prefill_moe_w1w3_p24d_4way(
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
     cudaError_t lerr = cudaSuccess;
     if (!work_ready) {
-        ds41::prefill_moe::with_tile_width(I_rank, [&](auto w) {
+        ds41::prefill_moe::with_tile_width_all(I_rank, [&](auto w) {
             rt_p24d_build_work_96_kernel<decltype(w)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
                 expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
                 sized, -1, nullptr, nullptr, nullptr, group, p43a);

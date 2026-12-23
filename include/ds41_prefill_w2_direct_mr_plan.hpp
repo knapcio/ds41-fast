@@ -405,6 +405,18 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
     int c4_trim_off,
     int world
 ) noexcept {
+    if (world == 2) {
+        W2DirectMrTokenDest d{};
+        const bool b = split_m_a > 0 && tok >= split_m_a;
+        const int t = b ? tok - split_m_a : tok;
+        const int rows = split_m_a > 0 ? (b ? split_mb_sp : split_ma_sp) : q_rows;
+        d.owner_rank = (t >= rows) ? 1 : 0;
+        d.local_row = (b ? split_ma_sp : 0) + t - d.owner_rank * rows;
+        d.peer_k = (d.owner_rank == self_rank) ? -1 : 0;
+        d.elem_off = static_cast<size_t>(d.local_row) * static_cast<size_t>(band_cols) +
+                     static_cast<size_t>(col_in_band);
+        return d;
+    }
     if (world != 3) {
         return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
                                       split_m_a, split_ma_sp, split_mb_sp, c4_trim_off);
@@ -453,9 +465,13 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_for(
     int split_mb_sp,
     int c4_trim_off
 ) noexcept {
-    static_assert(World == 3 || (World == 4 && !Cyclic3));
+    static_assert(World == 2 || World == 3 || (World == 4 && !Cyclic3));
+    static_assert(!Cyclic3 || World == 3);
     if constexpr (Cyclic3) {
         return w2_direct_mr_map_token_cyclic3(tok, self_rank, band_cols, col_in_band, c4_trim_off);
+    } else if constexpr (World == 2) {
+        return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
+                                      split_m_a, split_ma_sp, split_mb_sp, c4_trim_off, 2);
     } else if constexpr (World == 3) {
         return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
                                       split_m_a, split_ma_sp, split_mb_sp, c4_trim_off, 3);

@@ -54,6 +54,10 @@ inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPA
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {
     return rows >= 1 && rows <= kMaxRows && vocab_local == g16::kVocabLocal && hidden == g16::kHidden;
 }
+// Parameterized shard check supporting TP4 (32,320), TP3 (43,104/43,072), and TP2 (64,640).
+inline constexpr bool can_launch_vocab(int rows, int vocab_local, int hidden) noexcept {
+    return rows >= 1 && rows <= kMaxRows && g16::shard_supported_tp2(vocab_local) && hidden == g16::kHidden;
+}
 
 inline constexpr bool use_for_draft(int rows, int vocab_local, int hidden, bool save_draft_logits) noexcept {
     return !save_draft_logits && can_launch(rows, vocab_local, hidden);
@@ -96,10 +100,14 @@ inline int leading_bins(const int* hist, int cap) noexcept {
 }
 
 // ---------------------------------------------------------------------- memory
+inline constexpr size_t plane_bytes(int vocab_local) noexcept {
+    return static_cast<size_t>(vocab_local) * g16::kRowBytes;
+}
 inline constexpr size_t kCandBytes      = static_cast<size_t>(kMaxRows) * kMaxCap * sizeof(int32_t);
-inline constexpr size_t kPlaneBytes     = static_cast<size_t>(g16::kVocabLocal) * g16::kRowBytes;
+inline constexpr size_t kPlaneBytes     = plane_bytes(g16::kVocabLocal);
 inline constexpr size_t kPacked5Bytes   = static_cast<size_t>(g16::kVocabLocal) * 10 * 320;
 inline constexpr size_t kPacked7RowMin  = 10 * (96 * 4 + 32 * 2 + 8); // without its patches
 static_assert(kPlaneBytes == 93'081'600 && kPacked5Bytes == 103'424'000);
+static_assert(plane_bytes(g16::kVocabRows2) == 186'163'200);
 
 } // namespace ds41::dspark_g16

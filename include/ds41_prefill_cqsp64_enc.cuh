@@ -1289,7 +1289,7 @@ inline cudaError_t launch_swa_boundary_scatter_mxfp8(
     cudaStream_t stream,
     int world = ds41::kWorldSize
 ) {
-    if (!boundary_all || !kv_win_mxfp8 || !ds41::tp::sp_capable(world) || rank < 0 || rank >= world ||
+    if (!boundary_all || !kv_win_mxfp8 || (!ds41::tp::sp_capable(world) && world != 2) || rank < 0 || rank >= world ||
         M <= ds41::kSwaWindow || m_sp_stride <= ds41::kSwaWindow ||
         (M - (world - 1) * m_sp_stride) < ds41::kSwaWindow) {
         return cudaErrorInvalidValue;
@@ -1298,7 +1298,10 @@ inline cudaError_t launch_swa_boundary_scatter_mxfp8(
     const size_t segs = static_cast<size_t>(rank > 0) + static_cast<size_t>(rank < world - 1);
     const size_t total_u4 = segs * kBndU4;
     const unsigned int blocks = static_cast<unsigned int>((total_u4 + 255u) / 256u);
-    if (world == 3) {
+    if (world == 2) {
+        rt_swa_boundary_scatter_mxfp8_kernel<2><<<blocks, 256, 0, stream>>>(
+            boundary_all, kv_win_mxfp8, rank, M, m_sp_stride);
+    } else if (world == 3) {
         rt_swa_boundary_scatter_mxfp8_kernel<3><<<blocks, 256, 0, stream>>>(
             boundary_all, kv_win_mxfp8, rank, M, m_sp_stride);
     } else {

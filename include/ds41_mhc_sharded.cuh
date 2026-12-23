@@ -370,6 +370,47 @@ __global__ __launch_bounds__(128) void rt_mhc_shard3_dmr_rx_sinkhorn_kernel(
     }
 }
 
+// Two ranks: 5 + 5 whole sums of 4 behind each rank's 896 QKV columns (0-ULP bit-identical to unsharded split40).
+__global__ __launch_bounds__(128) void rt_mhc_shard2_dmr_rx_sinkhorn_kernel(
+    const ds41::comm::GpuRingDevState* __restrict__ ds,
+    const uint64_t* __restrict__ seq_in,
+    int rows,
+    const float* __restrict__ rsqrt_vals,
+    const void* __restrict__ hc_scale, uint32_t scale_dtype,
+    const void* __restrict__ hc_base,  uint32_t base_dtype,
+    float* __restrict__ out_pre,
+    float* __restrict__ out_post,
+    float* __restrict__ out_comb
+) {
+    if (ds->fault_cached != 0u) return;
+    namespace sh = ds41::mhc_sharded;
+    const uint32_t sidx = ds41::comm::ring_slot_index(*seq_in, ds->initial_seq);
+    const int self      = static_cast<int>(ds->self_rank);
+    const size_t boff   = sh::tp2_payload_byte_off(rows);
+    const float* rp[2];
+    #pragma unroll
+    for (int rk = 0; rk < 2; ++rk) {
+        const uint8_t* src = (rk == self) ? ds->tx_buf[sidx] : ds->rx_buf[sidx][0];
+        rp[rk] = reinterpret_cast<const float*>(src + boff);
+    }
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31;
+    for (int m = (tid >> 5) * 2 + (lane >> 4); m < rows; m += 8) {
+        auto load_mx = [&](int col) -> float {
+            float r0[5], r1[5];
+            #pragma unroll
+            for (int g = 0; g < 5; ++g) {
+                r0[g] = __ldcg(rp[0] + sh::payload_index<5>(m, g, col));
+                r1[g] = __ldcg(rp[1] + sh::payload_index<5>(m, g, col));
+            }
+            return sh::reduce_two_ranks_to_f32(r0, r1);
+        };
+        dev_mhc_sinkhorn_from_loader<true>(
+            m, lane & 15, load_mx, rsqrt_vals,
+            hc_scale, scale_dtype, hc_base, base_dtype,
+            out_pre, out_post, out_comb);
+    }
+}
+
 // ============================================================================
 // Launchers for either world size.
 // ============================================================================
@@ -380,7 +421,11 @@ inline void launch_mhc_shard_tx(
     uint64_t total_elems_u16, uint32_t ring_flags, uint64_t* seq_out, cudaStream_t stream
 ) {
     namespace sh = ds41::mhc_sharded;
-    if (world == 3 && sh::tp3_sums(rank) == 4) {
+    if (world == 2) {
+        rt_mhc_shard3_tx_dmr_kernel<sh::kTp2Sums><<<dim3(sh::kShardGridX, 1, 4 * sh::kTp2Sums), 128, 0, stream>>>(
+            h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
+            total_wave_ctas, total_elems_u16, ring_flags, seq_out);
+    } else if (world == 3 && sh::tp3_sums(rank) == 4) {
         rt_mhc_shard3_tx_dmr_kernel<4><<<dim3(sh::kShardGridX, 1, 16), 128, 0, stream>>>(
             h4, hc_fn_f32, stage_splits, grp_ctr, M, H, rank, ctrl, ds, wave_sync, byte_off,
             total_wave_ctas, total_elems_u16, ring_flags, seq_out);
@@ -400,7 +445,10 @@ inline void launch_mhc_shard_rx(
     const void* hc_scale, uint32_t scale_dtype, const void* hc_base, uint32_t base_dtype,
     float* out_pre, float* out_post, float* out_comb, cudaStream_t stream
 ) {
-    if (world == 3) {
+    if (world == 2) {
+        rt_mhc_shard2_dmr_rx_sinkhorn_kernel<<<1, 128, 0, stream>>>(
+            ds, seq_in, rows, rsqrt_vals, hc_scale, scale_dtype, hc_base, base_dtype, out_pre, out_post, out_comb);
+    } else if (world == 3) {
         rt_mhc_shard3_dmr_rx_sinkhorn_kernel<<<1, 128, 0, stream>>>(
             ds, seq_in, rows, rsqrt_vals, hc_scale, scale_dtype, hc_base, base_dtype, out_pre, out_post, out_comb);
     } else {

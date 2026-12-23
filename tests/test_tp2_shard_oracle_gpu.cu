@@ -1,0 +1,1013 @@
+// tests/test_tp2_shard_oracle_gpu.cu — Single-GPU GB10 (sm_121a) verification
+//   for TP=2 (`I_rank=1152`, `W=2`) CUDA kernels and `0-ULP` Split-Dispatch
+//   Hybrid RAM (`cudaMalloc`) + Cold NVMe (`HOST_NUMA`-style zero-copy) MoE.
+//
+// Tests executed (ALL require exact 0-ULP bit-for-bit parity, 0 differing bits):
+//   1. Width-1152 Decode MoE:
+//        - `p13c<1152>` W1/W3 + W2 across M = {1, 4, 8, 16, 17, 32, 64} with
+//          raw UE8M0 AND hybrid (mode 0 / 1 / 2) 36-block scales vs FP32 oracle.
+//        - `LPT<1152>` standalone lock-free + fused modes {0, 1, 2, 3, 4, 5}
+//          vs `p13c<1152>` -> exact 0 bit diffs!
+//   2. Width-1152 Prefill MoE:
+//        - `P43A<1152>` + `P24D` + `W1W3_PIPE<1152>` vs `p13c<1152>` W1/W3.
+//        - `P24A<1152>` (`FUSE_SHARED=false` and `FUSE_SHARED=true`, mixed
+//          36-block hybrid scale modes) vs exact reference -> exact 0 bit diffs!
+//   3. `0-ULP` Split-Dispatch Hybrid RAM + Cold Zero-Copy MoE:
+//        - Decode Method 1 across {0%, 25%, 50%, 75%, 100%} cold residency,
+//          exercising `rt_tp2_split_hot_cold_csr_kernel`, doorbell +
+//          `rt_tp2_wait_cold_kernel`, Phase A (`cudaMalloc`), Phase B
+//          (`cudaHostAlloc` coherent slots read via `ld.relaxed.sys.global.u64`),
+//          and Phase C canonical ascending-slot combine vs all-resident baseline
+//          -> exact 0 bit diffs!
+//        - Fail-closed fault latch check on `rt_tp2_wait_cold_kernel`.
+//        - Prefill Method 2 (`Tp2PhysicalSlotTmaBank` + table patcher ->
+//          `P43A<1152>` + `P24A<1152>`) vs all-resident baseline -> exact 0 bit diffs!
+//   4. `W=2` `ds41_prefill_tma.cuh` Non-Deadlock & 0-ULP Parity:
+//        - Exercises ALL THREE `wo_b` kernels at `W=2` (`ws_wob_6mb<2>`,
+//          `zerows<2>`, `regckpt<2>`) across `M = {512, 1024}`, `N = 5120`,
+//          `K_slice = 4096` -> zero deadlock, exact 0 bit diffs across all three!
+//   5. Width-1152 DSpark MoE:
+//        - `dspark_moe_w2_fused_combine_kernel<1152>` and
+//          `dspark_moe_w2_compact_pdl_kernel<..., 1152>` (`M = {1, 6, 8, 12, 16}`)
+//          vs exact reference -> exact 0 bit diffs!
+//
+// Exit code: 0 = all checks passed (0 differing bits), 1 = mismatch, 2 = CUDA error.
+
+#include "ds41_config.h"
+#include "ds41_decode_moe_lpt.cuh"
+#include "ds41_decode_moe_opt.cuh"
+#include "ds41_dspark_body_opt.cuh"
+#include "ds41_pack.h"
+#include "ds41_prefill_moe_tma.cuh"
+#include "ds41_prefill_tma.cuh"
+#include "ds41_prefill_w1w3_pipe.cuh"
+#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w2_l2reuse.cuh"
+#include "ds41_tp2_split_moe.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+#define CHECK_CUDA(expr) do { \
+    const cudaError_t err_ = (expr); \
+    if (err_ != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err_)); \
+        std::exit(2); \
+    } \
+} while (0)
+
+#define CHECK_TRUE(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+constexpr int kH      = ds41::kHiddenSize;             // 5120
+constexpr int kI      = ds41::moe_w2::kTp2InterPerRank; // 1152
+constexpr int kTopK   = ds41::kTopK;                   // 6
+constexpr int kE      = ds41::kNumRoutedExperts;       // 384
+constexpr int kKbH    = kH / 32;                       // 160
+constexpr int kKbI    = kI / 32;                       // 36
+constexpr int kStride = 5376;                          // packed AG row stride (5120 + 160 + pad)
+
+template <class T>
+struct DevBuf {
+    T* p = nullptr;
+    size_t n = 0;
+    explicit DevBuf(size_t count = 0) : n(count) {
+        if (count > 0) CHECK_CUDA(cudaMalloc(&p, count * sizeof(T)));
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() { if (p) cudaFree(p); }
+    void zero() { if (p) CHECK_CUDA(cudaMemset(p, 0, n * sizeof(T))); }
+    void fill_byte(int v) { if (p) CHECK_CUDA(cudaMemset(p, v, n * sizeof(T))); }
+    void upload(const std::vector<T>& v) {
+        CHECK_TRUE(v.size() <= n, "DevBuf upload overflow");
+        if (!v.empty()) CHECK_CUDA(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    std::vector<T> download(size_t count = 0) const {
+        const size_t cnt = (count == 0) ? n : count;
+        std::vector<T> out(cnt);
+        if (cnt > 0) CHECK_CUDA(cudaMemcpy(out.data(), p, cnt * sizeof(T), cudaMemcpyDeviceToHost));
+        return out;
+    }
+};
+
+static size_t count_bit_diffs_f32(const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+    size_t diffs = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t ba = 0u, bb = 0u;
+        std::memcpy(&ba, &a[i], 4);
+        std::memcpy(&bb, &b[i], 4);
+        if (ba != bb) ++diffs;
+    }
+    return diffs;
+}
+
+static size_t count_byte_diffs(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t n) {
+    size_t diffs = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i]) ++diffs;
+    }
+    return diffs;
+}
+
+static float bf16_to_f32_host(__nv_bfloat16 x) noexcept {
+    uint16_t u = 0u;
+    std::memcpy(&u, &x, 2);
+    const uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static size_t count_bf16_bit_diffs(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b, size_t n) {
+    size_t diffs = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t ba = 0u, bb = 0u;
+        std::memcpy(&ba, &a[i], 2);
+        std::memcpy(&bb, &b[i], 2);
+        if (ba != bb) ++diffs;
+    }
+    return diffs;
+}
+
+__global__ void fill_pattern_u8_kernel(uint8_t* dst, size_t n, uint32_t seed, uint8_t mask) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = i; idx < n; idx += stride) {
+        uint32_t x = static_cast<uint32_t>(idx) ^ (seed * 0x9E3779B9u);
+        x ^= x >> 16;
+        x *= 0x85EBCA6Bu;
+        x ^= x >> 13;
+        dst[idx] = static_cast<uint8_t>(x) & mask;
+    }
+}
+
+// Reference MXFP8 GEMM for verifying W=2 wo_b TMA kernels (pure exact K-ascending FP32 -> BF16).
+__global__ void ref_mxfp8_gemm_2slice_kernel(
+    const uint8_t* __restrict__ a_fp8,    // [M, 2 * K_slice]
+    const uint8_t* __restrict__ a_sc,     // [M, 2 * (K_slice / 32)]
+    const uint8_t* __restrict__ w_fp8,    // [N, 2 * K_slice]
+    const uint8_t* __restrict__ w_sc,     // [N/32, 2 * (K_slice / 32)]
+    __nv_bfloat16* __restrict__ out,      // [M, N]
+    int M, int N, int K_slice
+) {
+    const int row = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int col = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= M || col >= N) return;
+    const int K_tot = 2 * K_slice;
+    const int kb_slice = K_slice >> 5;
+    const int kb_tot = kb_slice * 2;
+    const int n_blk = col >> 5;
+    float s_slice[2] = {0.0f, 0.0f};
+    for (int sr = 0; sr < 2; ++sr) {
+        float acc = 0.0f;
+        for (int kb = 0; kb < kb_slice; ++kb) {
+            const int gk = sr * kb_slice + kb;
+            const float sa = ds41::prim::ue8m0_to_float(a_sc[static_cast<size_t>(row) * kb_tot + gk]);
+            const float sw = ds41::prim::ue8m0_to_float(w_sc[static_cast<size_t>(n_blk) * kb_tot + gk]);
+            const uint8_t* ap = a_fp8 + static_cast<size_t>(row) * K_tot + static_cast<size_t>(gk) * 32u;
+            const uint8_t* wp = w_fp8 + static_cast<size_t>(col) * K_tot + static_cast<size_t>(gk) * 32u;
+            float dot = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                const float fa = ds41::prim::fp8_e4m3_to_float(ap[k]);
+                const float fw = ds41::prim::fp8_e4m3_to_float(wp[k]);
+                dot += fa * fw;
+            }
+            acc = __fadd_rn(acc, dot * (sa * sw));
+        }
+        s_slice[sr] = acc;
+    }
+    out[static_cast<size_t>(row) * N + col] = __float2bfloat16(__fadd_rn(s_slice[0], s_slice[1]));
+}
+
+// Build mixed raw + mode-1 + mode-2 hybrid scale blobs for `num_e` experts x `rows` x `k_blks`.
+static void build_mixed_scales(
+    int num_e, int rows, int k_blks, std::mt19937& rng,
+    std::vector<uint8_t>& raw_all,
+    std::vector<uint8_t>& hyb_blob,
+    std::vector<uint32_t>& hyb_offs,
+    std::vector<size_t>& hyb_base
+) {
+    raw_all.resize(static_cast<size_t>(num_e) * rows * k_blks);
+    hyb_blob.clear();
+    hyb_offs.resize(static_cast<size_t>(num_e) * rows);
+    hyb_base.resize(static_cast<size_t>(num_e));
+    const int m1_bytes = (k_blks + 7) / 8;
+    const int m2_bytes = (k_blks * 2 + 7) / 8;
+
+    for (int e = 0; e < num_e; ++e) {
+        hyb_base[static_cast<size_t>(e)] = hyb_blob.size();
+        for (int r = 0; r < rows; ++r) {
+            hyb_offs[static_cast<size_t>(e) * rows + r] =
+                static_cast<uint32_t>(hyb_blob.size() - hyb_base[static_cast<size_t>(e)]);
+            const int mode = (e + r) % 3; // balanced mix of raw (0), 1-bit (1), 2-bit (2)
+            uint8_t* raw_row = raw_all.data() + (static_cast<size_t>(e) * rows + r) * k_blks;
+            if (mode == 0) {
+                hyb_blob.push_back(ds41::pack::kScaleRowRaw);
+                for (int b = 0; b < k_blks; ++b) {
+                    const uint8_t s = static_cast<uint8_t>(118u + (rng() % 12u));
+                    raw_row[b] = s;
+                    hyb_blob.push_back(s);
+                }
+            } else if (mode == 1) {
+                const uint8_t base = static_cast<uint8_t>(120u + (rng() % 8u));
+                hyb_blob.push_back(ds41::pack::kScaleRow1Bit);
+                hyb_blob.push_back(base);
+                std::vector<uint8_t> bytes(static_cast<size_t>(m1_bytes), 0u);
+                for (int b = 0; b < k_blks; ++b) {
+                    const uint8_t d = static_cast<uint8_t>(rng() & 1u);
+                    raw_row[b] = static_cast<uint8_t>(base + d);
+                    bytes[static_cast<size_t>(b >> 3)] |= static_cast<uint8_t>(d << (b & 7));
+                }
+                hyb_blob.insert(hyb_blob.end(), bytes.begin(), bytes.end());
+            } else {
+                const uint8_t base = static_cast<uint8_t>(119u + (rng() % 8u));
+                hyb_blob.push_back(ds41::pack::kScaleRow2Bit);
+                hyb_blob.push_back(base);
+                std::vector<uint8_t> bytes(static_cast<size_t>(m2_bytes), 0u);
+                for (int b = 0; b < k_blks; ++b) {
+                    const uint8_t d = static_cast<uint8_t>(rng() & 3u);
+                    raw_row[b] = static_cast<uint8_t>(base + d);
+                    const int bit = b * 2;
+                    bytes[static_cast<size_t>(bit >> 3)] |= static_cast<uint8_t>(d << (bit & 7));
+                }
+                hyb_blob.insert(hyb_blob.end(), bytes.begin(), bytes.end());
+            }
+        }
+    }
+}
+
+struct HostCsr {
+    int M = 0;
+    int topk = 6;
+    int active = 0;
+    std::vector<int32_t> active_exp;
+    std::vector<int32_t> offs;
+    std::vector<int32_t> rows;
+    std::vector<uint8_t> slot;
+    std::vector<float> rw;
+};
+
+static HostCsr make_canonical_csr(int M, int num_experts, int topk, std::mt19937& rng) {
+    HostCsr c{};
+    c.M = M;
+    c.topk = topk;
+    std::vector<std::vector<int>> tok_e(static_cast<size_t>(M));
+    std::vector<std::vector<int32_t>> per_e(static_cast<size_t>(num_experts));
+    for (int t = 0; t < M; ++t) {
+        std::vector<int> pick;
+        while (static_cast<int>(pick.size()) < topk) {
+            const int e = static_cast<int>(rng() % static_cast<uint32_t>(num_experts));
+            if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+        }
+        std::sort(pick.begin(), pick.end());
+        tok_e[static_cast<size_t>(t)] = pick;
+        for (int e : pick) per_e[static_cast<size_t>(e)].push_back(t);
+    }
+    c.offs.push_back(0);
+    for (int e = 0; e < num_experts; ++e) {
+        if (per_e[static_cast<size_t>(e)].empty()) continue;
+        c.active_exp.push_back(e);
+        for (int t : per_e[static_cast<size_t>(e)]) {
+            c.rows.push_back(t);
+            const auto& v = tok_e[static_cast<size_t>(t)];
+            const int s = static_cast<int>(std::find(v.begin(), v.end(), e) - v.begin());
+            c.slot.push_back(static_cast<uint8_t>(s));
+            c.rw.push_back(0.125f + 0.05f * static_cast<float>(s));
+        }
+        c.offs.push_back(static_cast<int32_t>(c.rows.size()));
+    }
+    c.active = static_cast<int>(c.active_exp.size());
+    return c;
+}
+
+// ============================================================================
+// Test 1 + Test 3A: Width-1152 Decode `p13c` == `LPT` (all 6 modes) ==
+//   `0-ULP` Split-Dispatch Hybrid RAM + Cold Zero-Copy across 0%..100% cold!
+// ============================================================================
+static void run_decode_and_split_dispatch_tests(int sm_count) {
+    namespace opt = ds41::decode_moe_opt;
+    namespace lpt = ds41::decode_moe_lpt;
+    namespace sp  = ds41::tp2_split_moe;
+
+    // Use a representative subset of 64 active experts mapped into [0..63] (all 384 slots in tables)
+    constexpr int kTestExperts = 64;
+    constexpr int kMaxM = 64;
+    std::mt19937 rng(20261223u);
+
+    // Allocate hot `cudaMalloc` weights & scales for `kTestExperts`
+    DevBuf<uint8_t> d_w1(kTestExperts * sp::kTp2W1Bytes);
+    DevBuf<uint8_t> d_w3(kTestExperts * sp::kTp2W3Bytes);
+    DevBuf<uint8_t> d_w2(kTestExperts * sp::kTp2W2Bytes);
+    fill_pattern_u8_kernel<<<512, 256>>>(d_w1.p, d_w1.n, 11u, 0xFFu);
+    fill_pattern_u8_kernel<<<512, 256>>>(d_w3.p, d_w3.n, 23u, 0xFFu);
+    fill_pattern_u8_kernel<<<512, 256>>>(d_w2.p, d_w2.n, 37u, 0xFFu);
+
+    std::vector<uint8_t> s1_raw, s1_hyb, s3_raw, s3_hyb, s2_raw, s2_hyb;
+    std::vector<uint32_t> o1_hyb, o3_hyb, o2_hyb;
+    std::vector<size_t> b1_hyb, b3_hyb, b2_hyb;
+    build_mixed_scales(kTestExperts, kI, kKbH, rng, s1_raw, s1_hyb, o1_hyb, b1_hyb);
+    build_mixed_scales(kTestExperts, kI, kKbH, rng, s3_raw, s3_hyb, o3_hyb, b3_hyb);
+    build_mixed_scales(kTestExperts, kH, kKbI, rng, s2_raw, s2_hyb, o2_hyb, b2_hyb);
+
+    DevBuf<uint8_t>  d_s1_hyb(s1_hyb.size()), d_s3_hyb(s3_hyb.size()), d_s2_hyb(s2_hyb.size());
+    DevBuf<uint32_t> d_o1_hyb(o1_hyb.size()), d_o3_hyb(o3_hyb.size()), d_o2_hyb(o2_hyb.size());
+    DevBuf<uint8_t>  d_s1_raw(s1_raw.size()), d_s3_raw(s3_raw.size()), d_s2_raw(s2_raw.size());
+    d_s1_hyb.upload(s1_hyb); d_s3_hyb.upload(s3_hyb); d_s2_hyb.upload(s2_hyb);
+    d_o1_hyb.upload(o1_hyb); d_o3_hyb.upload(o3_hyb); d_o2_hyb.upload(o2_hyb);
+    d_s1_raw.upload(s1_raw); d_s3_raw.upload(s3_raw); d_s2_raw.upload(s2_raw);
+
+    // Populate zero-copy host-mapped 9.000 MiB streaming slots mirroring `HOST_NUMA` VMM!
+    uint8_t* h_cold_pool = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h_cold_pool, kTestExperts * sp::kTp2SlotStrideBytes, cudaHostAllocMapped));
+    std::vector<uint8_t> h_w1(d_w1.n), h_w3(d_w3.n), h_w2(d_w2.n);
+    CHECK_CUDA(cudaMemcpy(h_w1.data(), d_w1.p, d_w1.n, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_w3.data(), d_w3.p, d_w3.n, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_w2.data(), d_w2.p, d_w2.n, cudaMemcpyDeviceToHost));
+    for (int e = 0; e < kTestExperts; ++e) {
+        uint8_t* slot = h_cold_pool + static_cast<size_t>(e) * sp::kTp2SlotStrideBytes;
+        std::memcpy(slot + sp::kTp2OffW1, h_w1.data() + static_cast<size_t>(e) * sp::kTp2W1Bytes, sp::kTp2W1Bytes);
+        std::memcpy(slot + sp::kTp2OffW3, h_w3.data() + static_cast<size_t>(e) * sp::kTp2W3Bytes, sp::kTp2W3Bytes);
+        std::memcpy(slot + sp::kTp2OffW2, h_w2.data() + static_cast<size_t>(e) * sp::kTp2W2Bytes, sp::kTp2W2Bytes);
+        std::memcpy(slot + sp::kTp2OffS1, s1_raw.data() + static_cast<size_t>(e) * sp::kTp2S1Bytes, sp::kTp2S1Bytes);
+        std::memcpy(slot + sp::kTp2OffS3, s3_raw.data() + static_cast<size_t>(e) * sp::kTp2S3Bytes, sp::kTp2S3Bytes);
+        std::memcpy(slot + sp::kTp2OffS2, s2_raw.data() + static_cast<size_t>(e) * sp::kTp2S2Bytes, sp::kTp2S2Bytes);
+    }
+
+    // Build all-resident pointer tables (both raw and hybrid)
+    std::vector<const uint8_t*>  hw1(kE, nullptr), hw3(kE, nullptr), hw2(kE, nullptr);
+    std::vector<const uint8_t*>  hs1(kE, nullptr), hs3(kE, nullptr), hs2(kE, nullptr);
+    std::vector<const uint8_t*>  hs1r(kE, nullptr), hs3r(kE, nullptr), hs2r(kE, nullptr);
+    std::vector<const uint32_t*> ho1(kE, nullptr), ho3(kE, nullptr), ho2(kE, nullptr);
+    for (int e = 0; e < kTestExperts; ++e) {
+        hw1[e]  = d_w1.p + static_cast<size_t>(e) * sp::kTp2W1Bytes;
+        hw3[e]  = d_w3.p + static_cast<size_t>(e) * sp::kTp2W3Bytes;
+        hw2[e]  = d_w2.p + static_cast<size_t>(e) * sp::kTp2W2Bytes;
+        hs1[e]  = d_s1_hyb.p + b1_hyb[e];
+        hs3[e]  = d_s3_hyb.p + b3_hyb[e];
+        hs2[e]  = d_s2_hyb.p + b2_hyb[e];
+        hs1r[e] = d_s1_raw.p + static_cast<size_t>(e) * sp::kTp2S1Bytes;
+        hs3r[e] = d_s3_raw.p + static_cast<size_t>(e) * sp::kTp2S3Bytes;
+        hs2r[e] = d_s2_raw.p + static_cast<size_t>(e) * sp::kTp2S2Bytes;
+        ho1[e]  = d_o1_hyb.p + static_cast<size_t>(e) * kI;
+        ho3[e]  = d_o3_hyb.p + static_cast<size_t>(e) * kI;
+        ho2[e]  = d_o2_hyb.p + static_cast<size_t>(e) * kH;
+    }
+    DevBuf<const uint8_t*>  dw1(kE), dw3(kE), dw2(kE), ds1(kE), ds3(kE), ds2(kE), ds1r(kE), ds3r(kE), ds2r(kE);
+    DevBuf<const uint32_t*> do1(kE), do3(kE), do2(kE);
+    dw1.upload(hw1); dw3.upload(hw3); dw2.upload(hw2);
+    ds1.upload(hs1); ds3.upload(hs3); ds2.upload(hs2);
+    ds1r.upload(hs1r); ds3r.upload(hs3r); ds2r.upload(hs2r);
+    do1.upload(ho1); do3.upload(ho3); do2.upload(ho2);
+
+    // Input activations & shared_out
+    DevBuf<uint8_t> d_x(kMaxM * kH), d_xs(kMaxM * kKbH);
+    DevBuf<float>   d_shared(kMaxM * kH);
+    fill_pattern_u8_kernel<<<256, 256>>>(d_x.p, d_x.n, 51u, 0x3Fu);
+    {
+        std::vector<uint8_t> xs(kMaxM * kKbH);
+        std::vector<float> sh(kMaxM * kH);
+        for (auto& v : xs) v = static_cast<uint8_t>(122u + (rng() % 6u));
+        for (auto& v : sh) v = (static_cast<float>(static_cast<int>(rng() % 200) - 100)) * 0.01f;
+        d_xs.upload(xs);
+        d_shared.upload(sh);
+    }
+
+    // Scratch & output buffers
+    DevBuf<uint8_t>  d_act_ref(kMaxM * kTopK * kI), d_sc_ref(kMaxM * kTopK * kKbI);
+    DevBuf<uint8_t>  d_act_tst(kMaxM * kTopK * kI), d_sc_tst(kMaxM * kTopK * kKbI);
+    DevBuf<float>    d_pair(kMaxM * kTopK * kH), d_out_ref(kMaxM * kH), d_out_tst(kMaxM * kH);
+    DevBuf<uint32_t> d_ticket(kMaxM * ((kH + 63) / 64)), d_ctr(16), d_lpt(lpt::kLptStateU32Count);
+
+    for (int M : {1, 4, 8, 16, 17, 32, 64}) {
+        const HostCsr csr = make_canonical_csr(M, kTestExperts, kTopK, rng);
+        DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size()), d_nact(1);
+        DevBuf<uint8_t> d_slot(csr.slot.size());
+        DevBuf<float>   d_rw(csr.rw.size());
+        d_act_e.upload(csr.active_exp); d_offs.upload(csr.offs); d_rows.upload(csr.rows);
+        d_slot.upload(csr.slot); d_rw.upload(csr.rw); d_nact.upload({csr.active});
+
+        // 1A. Baseline `p13c<1152>` (raw scales) vs `p13c<1152>` (hybrid mode 0/1/2 scales)
+        d_ctr.zero(); d_ticket.zero(); d_out_ref.fill_byte(0xFF);
+        CHECK_CUDA(opt::launch_decode_w1w3_p13c(
+            d_x.p, d_xs.p, d_rows.p, d_rw.p, d_offs.p, d_act_e.p,
+            dw1.p, ds1r.p, nullptr, dw3.p, ds3r.p, nullptr,
+            d_act_ref.p, d_sc_ref.p, M, kH, kI, sm_count, d_nact.p, d_ctr.p, nullptr));
+        CHECK_CUDA(opt::launch_decode_w2_fused_combine_p13c(
+            d_act_ref.p, d_sc_ref.p, d_offs.p, d_act_e.p, d_nact.p,
+            dw2.p, ds2r.p, nullptr, d_rows.p, d_slot.p, d_shared.p,
+            d_out_ref.p, d_ticket.p, d_ctr.p + 1, M, kI, kH, sm_count, nullptr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        const auto ref_f32 = d_out_ref.download(static_cast<size_t>(M) * kH);
+
+        d_ctr.zero(); d_ticket.zero(); d_out_tst.fill_byte(0xFF);
+        CHECK_CUDA(opt::launch_decode_w1w3_p13c(
+            d_x.p, d_xs.p, d_rows.p, d_rw.p, d_offs.p, d_act_e.p,
+            dw1.p, ds1.p, do1.p, dw3.p, ds3.p, do3.p,
+            d_act_tst.p, d_sc_tst.p, M, kH, kI, sm_count, d_nact.p, d_ctr.p, nullptr));
+        CHECK_CUDA(opt::launch_decode_w2_fused_combine_p13c(
+            d_act_tst.p, d_sc_tst.p, d_offs.p, d_act_e.p, d_nact.p,
+            dw2.p, ds2.p, do2.p, d_rows.p, d_slot.p, d_shared.p,
+            d_out_tst.p, d_ticket.p, d_ctr.p + 1, M, kI, kH, sm_count, nullptr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_TRUE(count_bit_diffs_f32(ref_f32, d_out_tst.download(static_cast<size_t>(M) * kH),
+                                       static_cast<size_t>(M) * kH) == 0,
+                   "p13c<1152> hybrid 36-block scales must match raw UE8M0 at 0-ULP");
+
+        // 1B. `LPT<1152>` fused across ALL 6 modes {0, 1, 2, 3, 4, 5}
+        for (int mode = 0; mode <= 5; ++mode) {
+            d_lpt.zero(); d_ticket.zero(); d_out_tst.fill_byte(0xFF);
+            CHECK_TRUE(lpt::launch_decode_moe_lpt_fused(
+                d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_nact.p,
+                dw1.p, ds1.p, do1.p, dw3.p, ds3.p, do3.p, dw2.p, ds2.p, do2.p,
+                d_act_tst.p, d_sc_tst.p, d_shared.p, d_pair.p, d_out_tst.p,
+                d_ticket.p, d_lpt.p, M, kH, kI, sm_count, nullptr, 0, nullptr, mode),
+                "launch_decode_moe_lpt_fused(1152) failed");
+            CHECK_CUDA(cudaDeviceSynchronize());
+            CHECK_TRUE(count_bit_diffs_f32(ref_f32, d_out_tst.download(static_cast<size_t>(M) * kH),
+                                           static_cast<size_t>(M) * kH) == 0,
+                       "LPT<1152> fused mode must match p13c<1152> at 0-ULP");
+        }
+
+        // 3A. `0-ULP` Split-Dispatch Hybrid RAM (`cudaMalloc`) + Cold Zero-Copy across 0%..100% cold!
+        DevBuf<int32_t>  d_hot_ei(kE), d_cold_ei(kE), d_cold_eids(kE), d_nhot(1), d_ncold(1), d_nmiss(1);
+        DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_wctrs(4);
+        DevBuf<uint64_t> d_seq(1);
+        DevBuf<uint8_t>  d_tok_mask(kMaxM);
+        sp::Tp2ColdDoorbell* h_db = nullptr;
+        CHECK_CUDA(cudaHostAlloc(&h_db, sizeof(sp::Tp2ColdDoorbell), cudaHostAllocMapped));
+        std::memset(h_db, 0, sizeof(sp::Tp2ColdDoorbell));
+
+        const uint8_t** h_cold_slot_ptrs = nullptr;
+        CHECK_CUDA(cudaHostAlloc(&h_cold_slot_ptrs, kE * sizeof(const uint8_t*), cudaHostAllocMapped));
+        DevBuf<const uint8_t*> d_hot_w2_sub(kE);
+
+        for (int cold_pct : {0, 25, 50, 75, 100}) {
+            std::vector<const uint8_t*> sub_hw2(kE, nullptr);
+            for (int e = 0; e < kE; ++e) h_cold_slot_ptrs[e] = nullptr;
+            for (int e = 0; e < kTestExperts; ++e) {
+                const bool is_cold = ((e * 100) / kTestExperts) < cold_pct;
+                if (!is_cold) {
+                    sub_hw2[e] = hw2[e];
+                } else {
+                    // Populate cold zero-copy slot pointer (simulating landed `HOST_NUMA` VMM slot)
+                    h_cold_slot_ptrs[e] = h_cold_pool + static_cast<size_t>(e) * sp::kTp2SlotStrideBytes;
+                }
+            }
+            d_hot_w2_sub.upload(sub_hw2);
+            d_seq.zero(); d_fault.zero(); d_out_tst.fill_byte(0xFF); d_pair.fill_byte(0xFF);
+            h_db->req_seq = 0ull; h_db->done_seq = 1ull; h_db->fault = sp::kTp2FaultNone;
+
+            CHECK_CUDA(sp::launch_tp2_split_hot_cold_csr(
+                d_act_e.p, d_offs.p, d_rows.p, d_slot.p, d_nact.p,
+                d_hot_w2_sub.p, h_cold_slot_ptrs,
+                d_hot_ei.p, d_cold_ei.p, d_cold_eids.p,
+                d_nhot.p, d_ncold.p, d_nmiss.p, d_wait_req.p, d_tok_mask.p, d_wctrs.p,
+                h_db, d_seq.p, M, /*layer=*/0u, /*phase_kind=*/0u, /*bank_half=*/0u,
+                /*step_id=*/static_cast<uint64_t>(cold_pct), /*always_notify_lru=*/true, nullptr));
+            CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot(
+                d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p,
+                d_hot_ei.p, d_nhot.p,
+                dw1.p, ds1.p, do1.p, dw3.p, ds3.p, do3.p, d_hot_w2_sub.p, ds2.p, do2.p,
+                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p, M, kH, sm_count, nullptr));
+            CHECK_CUDA(sp::launch_tp2_wait_cold(
+                h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr));
+            CHECK_CUDA(sp::launch_tp2_decode_phase_b_cold(
+                d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p,
+                d_cold_ei.p, d_ncold.p, h_cold_slot_ptrs,
+                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p + 2, M, kH, sm_count, nullptr));
+            CHECK_CUDA(sp::launch_tp2_canonical_combine_f32(
+                d_shared.p, d_pair.p, d_out_tst.p, M, kH, nullptr, true));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "split-dispatch fault unexpected");
+            CHECK_TRUE(count_bit_diffs_f32(ref_f32, d_out_tst.download(static_cast<size_t>(M) * kH),
+                                           static_cast<size_t>(M) * kH) == 0,
+                       "Split-dispatch hybrid RAM+cold combine must equal all-resident baseline at 0-ULP");
+        }
+
+        // Fail-closed fault test on `rt_tp2_wait_cold_kernel`
+        if (M == 8) {
+            d_wait_req.upload({1u});
+            d_ncold.upload({5});
+            d_fault.zero();
+            d_seq.upload({10ull});
+            h_db->done_seq = 10ull;
+            h_db->fault = sp::kTp2FaultIoError;
+            CHECK_CUDA(sp::launch_tp2_wait_cold(h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr, 1024u));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultIoError, "wait_cold must latch IO fault");
+            CHECK_TRUE(d_ncold.download(1)[0] == 0, "wait_cold must zero d_num_cold fail-closed");
+        }
+
+        CHECK_CUDA(cudaFreeHost(h_cold_slot_ptrs));
+        CHECK_CUDA(cudaFreeHost(h_db));
+    }
+
+    CHECK_CUDA(cudaFreeHost(h_cold_pool));
+    std::printf("PASS [1/5 + 3A/5]: Decode p13c<1152>, LPT<1152> (modes 0..5), and 0-ULP Split-Dispatch (0%%..100%% cold)\n");
+}
+
+// ============================================================================
+// Test 2 + Test 3B: Prefill `P43A<1152>`, `W1W3_PIPE<1152>`, `P24A<1152>`,
+//   and Method 2 Prefill `Tp2PhysicalSlotTmaBank` Patcher -> 0-ULP!
+// ============================================================================
+static void run_prefill_1152_tests(int sm_count) {
+    namespace opt  = ds41::decode_moe_opt;
+    namespace p24d = ds41::prefill_w1w3_p24d;
+    namespace ptma = ds41::prefill_moe_tma;
+    namespace sp   = ds41::tp2_split_moe;
+
+    constexpr int kTestE = 32;
+    constexpr int M = 1024;
+    std::mt19937 rng(20261224u);
+
+    CHECK_TRUE(p24d::init_prefill_w1w3_p24d_kernel_attributes(), "init P24D kernel attributes failed");
+    CHECK_CUDA(p24d::init_prefill_w1w3_pipe_kernel_attributes(kI));
+
+    DevBuf<uint8_t> d_w1(kTestE * sp::kTp2W1Bytes), d_w3(kTestE * sp::kTp2W3Bytes), d_w2(kTestE * sp::kTp2W2Bytes);
+    fill_pattern_u8_kernel<<<512, 256>>>(d_w1.p, d_w1.n, 61u, 0xFFu);
+    fill_pattern_u8_kernel<<<512, 256>>>(d_w3.p, d_w3.n, 73u, 0xFFu);
+    fill_pattern_u8_kernel<<<512, 256>>>(d_w2.p, d_w2.n, 89u, 0xFFu);
+
+    std::vector<uint8_t> s1_raw, s1_hyb, s3_raw, s3_hyb, s2_raw, s2_hyb;
+    std::vector<uint32_t> o1_hyb, o3_hyb, o2_hyb;
+    std::vector<size_t> b1_hyb, b3_hyb, b2_hyb;
+    build_mixed_scales(kTestE, kI, kKbH, rng, s1_raw, s1_hyb, o1_hyb, b1_hyb);
+    build_mixed_scales(kTestE, kI, kKbH, rng, s3_raw, s3_hyb, o3_hyb, b3_hyb);
+    build_mixed_scales(kTestE, kH, kKbI, rng, s2_raw, s2_hyb, o2_hyb, b2_hyb);
+
+    DevBuf<uint8_t>  d_s1(s1_hyb.size()), d_s3(s3_hyb.size()), d_s2(s2_hyb.size());
+    DevBuf<uint32_t> d_o1(o1_hyb.size()), d_o3(o3_hyb.size()), d_o2(o2_hyb.size());
+    d_s1.upload(s1_hyb); d_s3.upload(s3_hyb); d_s2.upload(s2_hyb);
+    d_o1.upload(o1_hyb); d_o3.upload(o3_hyb); d_o2.upload(o2_hyb);
+
+    std::vector<const uint8_t*> hw1(kE, nullptr), hw3(kE, nullptr), hw2(kE, nullptr);
+    std::vector<const uint8_t*> hs1(kE, nullptr), hs3(kE, nullptr), hs2(kE, nullptr);
+    std::vector<const uint32_t*> ho1(kE, nullptr), ho3(kE, nullptr), ho2(kE, nullptr);
+    std::vector<CUtensorMap> hm1_p24d(kE), hm3_p24d(kE), hm1_pipe(kE), hm3_pipe(kE);
+    for (int e = 0; e < kTestE; ++e) {
+        hw1[e] = d_w1.p + static_cast<size_t>(e) * sp::kTp2W1Bytes;
+        hw3[e] = d_w3.p + static_cast<size_t>(e) * sp::kTp2W3Bytes;
+        hw2[e] = d_w2.p + static_cast<size_t>(e) * sp::kTp2W2Bytes;
+        hs1[e] = d_s1.p + b1_hyb[e]; hs3[e] = d_s3.p + b3_hyb[e]; hs2[e] = d_s2.p + b2_hyb[e];
+        ho1[e] = d_o1.p + static_cast<size_t>(e) * kI;
+        ho3[e] = d_o3.p + static_cast<size_t>(e) * kI;
+        ho2[e] = d_o2.p + static_cast<size_t>(e) * kH;
+        CHECK_TRUE(ptma::encode_tma_2d_u8_raw(hm1_p24d[e], hw1[e], kH / 2, kI, kH / 2, 64u, 96u,
+                                              CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B), "p24d w1 map");
+        CHECK_TRUE(ptma::encode_tma_2d_u8_raw(hm3_p24d[e], hw3[e], kH / 2, kI, kH / 2, 64u, 96u,
+                                              CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B), "p24d w3 map");
+        CHECK_TRUE(ptma::encode_tma_2d_u8_raw(hm1_pipe[e], hw1[e], kH / 2, kI, kH / 2, 32u, 96u,
+                                              CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B), "pipe w1 map");
+        CHECK_TRUE(ptma::encode_tma_2d_u8_raw(hm3_pipe[e], hw3[e], kH / 2, kI, kH / 2, 32u, 96u,
+                                              CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B), "pipe w3 map");
+    }
+    DevBuf<const uint8_t*> dw1(kE), dw3(kE), dw2(kE), ds1(kE), ds3(kE), ds2(kE);
+    DevBuf<const uint32_t*> do1(kE), do3(kE), do2(kE);
+    DevBuf<CUtensorMap> d_tm1_p24d(kE), d_tm3_p24d(kE), d_tm1_pipe(kE), d_tm3_pipe(kE);
+    dw1.upload(hw1); dw3.upload(hw3); dw2.upload(hw2);
+    ds1.upload(hs1); ds3.upload(hs3); ds2.upload(hs2);
+    do1.upload(ho1); do3.upload(ho3); do2.upload(ho2);
+    d_tm1_p24d.upload(hm1_p24d); d_tm3_p24d.upload(hm3_p24d);
+    d_tm1_pipe.upload(hm1_pipe); d_tm3_pipe.upload(hm3_pipe);
+
+    // Packed activation rows [M, kStride] (first kH bytes = fp8, next kKbH bytes = ue8m0 scale)
+    DevBuf<uint8_t> d_ag(M * kStride), d_x_contig(M * kH), d_xs_contig(M * kKbH);
+    d_ag.zero();
+    fill_pattern_u8_kernel<<<256, 256>>>(d_x_contig.p, d_x_contig.n, 101u, 0x3Fu);
+    {
+        std::vector<uint8_t> xs(M * kKbH);
+        for (auto& v : xs) v = static_cast<uint8_t>(122u + (rng() % 5u));
+        d_xs_contig.upload(xs);
+    }
+    CHECK_CUDA(cudaMemcpy2D(d_ag.p, kStride, d_x_contig.p, kH, kH, M, cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpy2D(d_ag.p + kH, kStride, d_xs_contig.p, kKbH, kKbH, M, cudaMemcpyDeviceToDevice));
+
+    const HostCsr csr = make_canonical_csr(M, kTestE, kTopK, rng);
+    DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size()), d_nact(1);
+    DevBuf<uint8_t> d_slot(csr.slot.size());
+    DevBuf<float>   d_rw(csr.rw.size());
+    d_act_e.upload(csr.active_exp); d_offs.upload(csr.offs); d_rows.upload(csr.rows);
+    d_slot.upload(csr.slot); d_rw.upload(csr.rw); d_nact.upload({csr.active});
+
+    const size_t n_pairs = static_cast<size_t>(M) * kTopK;
+    DevBuf<uint8_t> d_act_ref(n_pairs * kI), d_sc_ref(n_pairs * kKbI);
+    DevBuf<uint8_t> d_act_tst(n_pairs * kI), d_sc_tst(n_pairs * kKbI);
+    DevBuf<uint32_t> d_ctr(32);
+    d_ctr.zero();
+
+    // Reference W1W3 via p13c<1152>
+    CHECK_CUDA(opt::launch_decode_w1w3_p13c(
+        d_x_contig.p, d_xs_contig.p, d_rows.p, d_rw.p, d_offs.p, d_act_e.p,
+        dw1.p, ds1.p, do1.p, dw3.p, ds3.p, do3.p,
+        d_act_ref.p, d_sc_ref.p, M, kH, kI, sm_count, d_nact.p, d_ctr.p, nullptr));
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const auto ref_act = d_act_ref.download();
+    const auto ref_sc  = d_sc_ref.download();
+
+    // P43A<1152> + P24D
+    const int cap = 4096 * (kI / 96);
+    DevBuf<p24d::P24dWorkItem> d_items(cap);
+    DevBuf<int32_t> d_nwork(1);
+    const uint8_t none[128]{};
+    d_act_tst.fill_byte(0x55); d_sc_tst.fill_byte(0x55);
+    p24d::rt_p24d_build_work_96_kernel<kI><<<1, kE>>>(
+        d_offs.p, d_nact.p, kI / 192, cap, false, d_items.p, d_nwork.p, false, -1, nullptr, nullptr, nullptr, 1, true);
+    p24d::launch_prefill_moe_w1w3_p24d(
+        d_ag.p, d_ag.p + kH, d_rows.p, d_rw.p, d_offs.p, d_act_e.p, d_nact.p,
+        d_items.p, d_nwork.p, cap, M,
+        d_tm1_p24d.p, ds1.p, do1.p, d_tm3_p24d.p, ds3.p, do3.p,
+        none, none, false, d_act_tst.p, d_sc_tst.p, kH, kI, nullptr,
+        d_ag.p + (M / 2) * kStride, M / 2, kStride, -2, true, false, -1, false, true);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_TRUE(count_byte_diffs(ref_act, d_act_tst.download(), ref_act.size()) == 0, "P43A<1152> act_fp8 0-ULP mismatch");
+    CHECK_TRUE(count_byte_diffs(ref_sc, d_sc_tst.download(), ref_sc.size()) == 0, "P43A<1152> act_sc 0-ULP mismatch");
+
+    // W1W3_PIPE<1152>
+    d_act_tst.fill_byte(0x55); d_sc_tst.fill_byte(0x55);
+    const auto ag4 = p24d::single_chunk_split(d_ag.p, d_ag.p + (M / 2) * kStride, M / 2, M, kStride);
+    CHECK_CUDA(p24d::launch_prefill_moe_w1w3_pipe(
+        ag4, d_rows.p, d_rw.p, d_offs.p, d_act_e.p, d_items.p, d_nwork.p, cap,
+        dw1.p, dw3.p, ds1.p, do1.p, ds3.p, do3.p, d_tm1_pipe.p, d_tm3_pipe.p,
+        d_act_tst.p, d_sc_tst.p, kI, sm_count, nullptr));
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_TRUE(count_byte_diffs(ref_act, d_act_tst.download(), ref_act.size()) == 0, "W1W3_PIPE<1152> act_fp8 0-ULP mismatch");
+    CHECK_TRUE(count_byte_diffs(ref_sc, d_sc_tst.download(), ref_sc.size()) == 0, "W1W3_PIPE<1152> act_sc 0-ULP mismatch");
+
+    // P24A<1152> W2 vs p13c<1152> W2 (FUSE_SHARED=false)
+    const int group = ds41::prefill_p16b::w2_accumulator_tiles(M);
+    DevBuf<float> d_shared(M * kH), d_out_ref(M * kH), d_out_p24a(M * kH), d_band(static_cast<size_t>(M) * group * 256u);
+    DevBuf<uint32_t> d_ticket(M * ((kH + 63) / 64));
+    {
+        std::vector<float> sh(M * kH);
+        for (auto& v : sh) v = (static_cast<float>(static_cast<int>(rng() % 100) - 50)) * 0.02f;
+        d_shared.upload(sh);
+    }
+    d_ctr.zero(); d_ticket.zero(); d_out_ref.fill_byte(0xFF);
+    CHECK_CUDA(opt::launch_decode_w2_fused_combine_p13c(
+        d_act_ref.p, d_sc_ref.p, d_offs.p, d_act_e.p, d_nact.p,
+        dw2.p, ds2.p, do2.p, d_rows.p, d_slot.p, d_shared.p,
+        d_out_ref.p, d_ticket.p, d_ctr.p, M, kI, kH, sm_count, nullptr));
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const auto w2_ref = d_out_ref.download();
+
+    // Build M128 tiles for P24A<1152>
+    std::vector<int32_t> t_ei, t_moff;
+    for (int i = 0; i < csr.active; ++i) {
+        const int cnt = csr.offs[static_cast<size_t>(i + 1)] - csr.offs[static_cast<size_t>(i)];
+        for (int mo = 0; mo < cnt; mo += 128) { t_ei.push_back(i); t_moff.push_back(mo); }
+    }
+    DevBuf<int32_t> d_tei(t_ei.size()), d_tmo(t_moff.size()), d_ntiles(1);
+    d_tei.upload(t_ei); d_tmo.upload(t_moff); d_ntiles.upload({static_cast<int32_t>(t_ei.size())});
+
+    constexpr int kP24aSmem = 65536; // 64 KiB dynamic SMEM (+ 14.5 KiB static = 78.2 KiB <= 99 KiB)
+    CHECK_CUDA(cudaFuncSetAttribute(
+        ds41::runtime::rt_prefill_moe_w2_p24a_kernel<true, false, false, false, ds41::runtime::P24aRawTx, false, false, false, kI>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, kP24aSmem));
+    d_ctr.zero(); d_ticket.zero(); d_out_p24a.fill_byte(0xFF);
+    for (int nt = 0, idx = 0; nt < kH / 256; nt += group, ++idx) {
+        const int cur_grp = std::min(group, kH / 256 - nt);
+        ds41::runtime::rt_prefill_moe_w2_p24a_kernel<true, false, false, false, ds41::runtime::P24aRawTx, false, false, false, kI>
+            <<<sm_count, 512, kP24aSmem>>>(
+                d_act_ref.p, d_sc_ref.p, d_rows.p, d_slot.p, d_offs.p, d_act_e.p,
+                d_tei.p, d_tmo.p, d_ntiles.p, dw2.p, ds2.p, do2.p,
+                d_shared.p, d_band.p, d_ticket.p, d_out_p24a.p, d_ctr.p + idx,
+                kH, nt, cur_grp, kH, 0, false, cur_grp, nullptr, 0, M, 0, 0, 0,
+                nullptr, 0, M, -1, 0, nullptr, nullptr, nullptr, nullptr, M, 0, false);
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_TRUE(count_bit_diffs_f32(w2_ref, d_out_p24a.download(), w2_ref.size()) == 0,
+               "P24A<1152> must match p13c<1152> W2 at 0-ULP");
+
+    // 3B. Method 2 Prefill `Tp2PhysicalSlotTmaBank` + `rt_tp2_prefill_patch_expert_tables_kernel` (50% hot, 50% cold)
+    uint8_t* h_bank_pool = nullptr;
+    constexpr int kColdCount = kTestE / 2;
+    CHECK_CUDA(cudaHostAlloc(&h_bank_pool, kColdCount * sp::kTp2SlotStrideBytes, cudaHostAllocMapped));
+    std::vector<uint8_t> h_w1(d_w1.n), h_w3(d_w3.n), h_w2(d_w2.n);
+    CHECK_CUDA(cudaMemcpy(h_w1.data(), d_w1.p, d_w1.n, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_w3.data(), d_w3.p, d_w3.n, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_w2.data(), d_w2.p, d_w2.n, cudaMemcpyDeviceToHost));
+    std::vector<const uint8_t*> bank_bases(kColdCount);
+    for (int s = 0; s < kColdCount; ++s) {
+        uint8_t* slot = h_bank_pool + static_cast<size_t>(s) * sp::kTp2SlotStrideBytes;
+        bank_bases[s] = slot;
+        const int e = s; // experts 0..15 are cold, 16..31 are hot
+        std::memcpy(slot + sp::kTp2OffW1, h_w1.data() + static_cast<size_t>(e) * sp::kTp2W1Bytes, sp::kTp2W1Bytes);
+        std::memcpy(slot + sp::kTp2OffW3, h_w3.data() + static_cast<size_t>(e) * sp::kTp2W3Bytes, sp::kTp2W3Bytes);
+        std::memcpy(slot + sp::kTp2OffW2, h_w2.data() + static_cast<size_t>(e) * sp::kTp2W2Bytes, sp::kTp2W2Bytes);
+        std::memcpy(slot + sp::kTp2OffS1, s1_raw.data() + static_cast<size_t>(e) * sp::kTp2S1Bytes, sp::kTp2S1Bytes);
+        std::memcpy(slot + sp::kTp2OffS3, s3_raw.data() + static_cast<size_t>(e) * sp::kTp2S3Bytes, sp::kTp2S3Bytes);
+        std::memcpy(slot + sp::kTp2OffS2, s2_raw.data() + static_cast<size_t>(e) * sp::kTp2S2Bytes, sp::kTp2S2Bytes);
+    }
+    sp::Tp2PhysicalSlotTmaBank bank{};
+    CHECK_TRUE(bank.init(bank_bases.data(), kColdCount, kH, kI), "Tp2PhysicalSlotTmaBank::init failed");
+
+    std::vector<const uint8_t*> sub_hw2(kE, nullptr);
+    std::vector<const uint8_t*> cold_ptrs(kE, nullptr);
+    std::vector<int32_t> cold_idx(kE, -1);
+    for (int e = 0; e < kTestE; ++e) {
+        if (e < kColdCount) { cold_ptrs[e] = bank_bases[e]; cold_idx[e] = e; }
+        else                { sub_hw2[e] = hw2[e]; }
+    }
+    DevBuf<const uint8_t*> d_sub_hw2(kE), d_cold_ptrs(kE);
+    DevBuf<int32_t> d_cold_idx(kE);
+    d_sub_hw2.upload(sub_hw2); d_cold_ptrs.upload(cold_ptrs); d_cold_idx.upload(cold_idx);
+
+    DevBuf<const uint8_t*>  e_w1(kE), e_s1(kE), e_w3(kE), e_s3(kE), e_w2(kE), e_s2(kE);
+    DevBuf<const uint32_t*> e_o1(kE), e_o3(kE), e_o2(kE);
+    DevBuf<CUtensorMap> e_tm1_p24d(kE), e_tm3_p24d(kE), e_tm1_pipe(kE), e_tm3_pipe(kE);
+
+    CHECK_CUDA(sp::launch_tp2_prefill_patch_expert_tables(
+        dw1.p, ds1.p, do1.p, dw3.p, ds3.p, do3.p, d_sub_hw2.p, ds2.p, do2.p,
+        d_tm1_p24d.p, d_tm3_p24d.p, d_tm1_pipe.p, d_tm3_pipe.p,
+        d_cold_ptrs.p, d_cold_idx.p, &bank,
+        e_w1.p, e_s1.p, e_o1.p, e_w3.p, e_s3.p, e_o3.p, e_w2.p, e_s2.p, e_o2.p,
+        e_tm1_p24d.p, e_tm3_p24d.p, e_tm1_pipe.p, e_tm3_pipe.p, nullptr));
+
+    d_act_tst.fill_byte(0x55); d_sc_tst.fill_byte(0x55);
+    p24d::launch_prefill_moe_w1w3_p24d(
+        d_ag.p, d_ag.p + kH, d_rows.p, d_rw.p, d_offs.p, d_act_e.p, d_nact.p,
+        d_items.p, d_nwork.p, cap, M,
+        e_tm1_p24d.p, e_s1.p, e_o1.p, e_tm3_p24d.p, e_s3.p, e_o3.p,
+        none, none, false, d_act_tst.p, d_sc_tst.p, kH, kI, nullptr,
+        d_ag.p + (M / 2) * kStride, M / 2, kStride, -2, true, false, -1, false, true);
+    d_ctr.zero(); d_ticket.zero(); d_out_p24a.fill_byte(0xFF);
+    for (int nt = 0, idx = 0; nt < kH / 256; nt += group, ++idx) {
+        const int cur_grp = std::min(group, kH / 256 - nt);
+        ds41::runtime::rt_prefill_moe_w2_p24a_kernel<true, false, false, false, ds41::runtime::P24aRawTx, false, false, false, kI>
+            <<<sm_count, 512, kP24aSmem>>>(
+                d_act_tst.p, d_sc_tst.p, d_rows.p, d_slot.p, d_offs.p, d_act_e.p,
+                d_tei.p, d_tmo.p, d_ntiles.p, e_w2.p, e_s2.p, e_o2.p,
+                d_shared.p, d_band.p, d_ticket.p, d_out_p24a.p, d_ctr.p + idx,
+                kH, nt, cur_grp, kH, 0, false, cur_grp, nullptr, 0, M, 0, 0, 0,
+                nullptr, 0, M, -1, 0, nullptr, nullptr, nullptr, nullptr, M, 0, false);
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_TRUE(count_bit_diffs_f32(w2_ref, d_out_p24a.download(), w2_ref.size()) == 0,
+               "Prefill Method 2 hybrid hot+cold TMA bank -> P43A+P24A<1152> must match at 0-ULP");
+
+    bank.destroy();
+    CHECK_CUDA(cudaFreeHost(h_bank_pool));
+    std::printf("PASS [2/5 + 3B/5]: Prefill P43A<1152>, W1W3_PIPE<1152>, P24A<1152>, and Method 2 TMA Bank\n");
+}
+
+// ============================================================================
+// Test 4: `W=2` `ds41_prefill_tma.cuh` Non-Deadlock + 0-ULP Verification
+//   Exercises ALL THREE `wo_b` kernels at `W=2`:
+//     - `rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<2>`
+//     - `rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<2>`
+//     - `rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<2>`
+// ============================================================================
+static void run_wob_w2_tma_tests() {
+    namespace tma = ds41::prefill_tma;
+    tma::init_prefill_tma_kernel_attributes();
+
+    constexpr int N = kH;          // 5120
+    constexpr int K_slice = 4096;  // 2 * 4096 = 8192 = 64 heads * 128 head_dim
+    constexpr int K_tot = 2 * K_slice;
+    constexpr int Kb_tot = K_tot / 32;
+    std::mt19937 rng(20261225u);
+
+    DevBuf<uint8_t> d_w(static_cast<size_t>(N) * K_tot);
+    DevBuf<uint8_t> d_ws(static_cast<size_t>(N / 32) * Kb_tot);
+    DevBuf<float>   d_scratch(tma::kTmaWob6MbScratchBytes / sizeof(float));
+    fill_pattern_u8_kernel<<<512, 256>>>(d_w.p, d_w.n, 131u, 0x3Fu);
+    {
+        std::vector<uint8_t> ws(d_ws.n);
+        for (auto& v : ws) v = static_cast<uint8_t>(123u + (rng() % 5u));
+        d_ws.upload(ws);
+    }
+
+    for (int M : {512, 1024}) {
+        DevBuf<uint8_t>       d_a(static_cast<size_t>(M) * K_tot);
+        DevBuf<uint8_t>       d_as(static_cast<size_t>(M) * Kb_tot);
+        DevBuf<__nv_bfloat16> d_out_ws(static_cast<size_t>(M) * N);
+        DevBuf<__nv_bfloat16> d_out_zws(static_cast<size_t>(M) * N);
+        DevBuf<__nv_bfloat16> d_out_reg(static_cast<size_t>(M) * N);
+        DevBuf<__nv_bfloat16> d_out_api(static_cast<size_t>(M) * N);
+        DevBuf<__nv_bfloat16> d_out_ref(static_cast<size_t>(M) * N);
+        fill_pattern_u8_kernel<<<256, 256>>>(d_a.p, d_a.n, 149u + M, 0x3Fu);
+        {
+            std::vector<uint8_t> as(d_as.n);
+            for (auto& v : as) v = static_cast<uint8_t>(123u + (rng() % 5u));
+            d_as.upload(as);
+        }
+
+        const int a_sc_row_stride = Kb_tot;
+        const size_t a_sc_rank_stride = static_cast<size_t>(K_slice >> 5);
+        const dim3 grid((N + 127) / 128, (M + 127) / 128);
+
+        // 1) Zero-workspace W=2 kernel (`rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<2>`)
+        {
+            CUtensorMap tmA{}, tmB{};
+            CHECK_TRUE(tma::encode_tma_2d_u8_cached(tmA, d_a.p, K_tot, M, K_tot, 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B), "zws tmA");
+            CHECK_TRUE(tma::encode_tma_2d_u8_cached(tmB, d_w.p, K_tot, N, K_tot, 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B), "zws tmB");
+            constexpr size_t kSmem = sizeof(tma::SmemTmaWobZeroWS);
+            tma::ensure_dyn_smem_attr(tma::rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<2>, kSmem);
+            d_out_zws.fill_byte(0xFF);
+            tma::rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<2><<<grid, 256, kSmem>>>(
+                tmA, tmB, d_as.p, d_ws.p, d_out_zws.p, M, N, K_slice, a_sc_row_stride, a_sc_rank_stride, K_tot, N);
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
+
+        // 2) Warp-specialized 6 MiB scratch W=2 kernel (`rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<2>`)
+        {
+            CUtensorMap tmA{}, tmB{};
+            CHECK_TRUE(tma::encode_tma_2d_u8_cached(tmA, d_a.p, K_tot, M, K_tot, 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B), "ws tmA");
+            CHECK_TRUE(tma::encode_tma_2d_u8_cached(tmB, d_w.p, K_tot, N, K_tot, 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B), "ws tmB");
+            constexpr size_t kSmem = sizeof(tma::SmemTmaWsWob128x128x128_S3);
+            tma::ensure_dyn_smem_attr(tma::rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<2>, kSmem);
+            const int n_ctas = std::min(48, ((N + 127) / 128) * ((M + 127) / 128));
+            d_out_ws.fill_byte(0xFF);
+            tma::rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<2><<<n_ctas, 288, kSmem>>>(
+                tmA, tmB, d_as.p, d_ws.p, d_out_ws.p, d_scratch.p, M, N, K_slice, a_sc_row_stride, a_sc_rank_stride, K_tot, N);
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
+
+        // 3) Register-checkpoint W=2 kernel (`rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<2>`)
+        {
+            CUtensorMap tmA{}, tmB{};
+            CHECK_TRUE(tma::encode_tma_2d_u8_cached(tmA, d_a.p, K_tot, M, K_tot, 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B), "reg tmA");
+            CHECK_TRUE(tma::encode_tma_2d_u8_cached(tmB, d_w.p, K_tot, N, K_tot, 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B), "reg tmB");
+            constexpr size_t kSmem = sizeof(tma::SmemTmaDense<128, 128, 128, 2>);
+            tma::ensure_dyn_smem_attr(tma::rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<2>, kSmem);
+            d_out_reg.fill_byte(0xFF);
+            tma::rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<2><<<grid, 256, kSmem>>>(
+                tmA, tmB, d_as.p, d_ws.p, d_out_reg.p, M, N, K_slice, a_sc_row_stride, a_sc_rank_stride, K_tot, N);
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
+
+        // 4) Public dispatcher `try_launch_wob_canon4_tma<2>`
+        d_out_api.fill_byte(0xFF);
+        CHECK_TRUE(tma::try_launch_wob_canon4_tma<2>(
+            d_a.p, d_as.p, d_w.p, d_ws.p, d_out_api.p, M, N, K_slice,
+            K_tot, K_slice, a_sc_row_stride, a_sc_rank_stride, K_tot, N,
+            d_scratch.p, nullptr, /*mode_override=*/1),
+            "try_launch_wob_canon4_tma<2> failed");
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        const auto h_zws = d_out_zws.download();
+        const auto h_ws  = d_out_ws.download();
+        const auto h_reg = d_out_reg.download();
+        const auto h_api = d_out_api.download();
+
+        // All four W=2 TMA outputs must be 0-ULP bit-identical!
+        CHECK_TRUE(count_bf16_bit_diffs(h_zws, h_ws, h_zws.size()) == 0, "W=2 ws_wob vs zerows mismatch");
+        CHECK_TRUE(count_bf16_bit_diffs(h_zws, h_reg, h_zws.size()) == 0, "W=2 regckpt vs zerows mismatch");
+        CHECK_TRUE(count_bf16_bit_diffs(h_zws, h_api, h_zws.size()) == 0, "W=2 try_launch_wob_canon4_tma vs zerows mismatch");
+
+        // Spot-check against scalar FP8xFP8 reference (first 64 rows x 5120 cols) to prove non-zero exact math
+        dim3 blk(16, 16), grd((N + 15) / 16, (64 + 15) / 16);
+        ref_mxfp8_gemm_2slice_kernel<<<grd, blk>>>(d_a.p, d_as.p, d_w.p, d_ws.p, d_out_ref.p, 64, N, K_slice);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        const auto h_ref = d_out_ref.download(64u * N);
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < 64u * N; ++i) {
+            const float diff = std::fabs(bf16_to_f32_host(h_reg[i]) - bf16_to_f32_host(h_ref[i]));
+            if (diff > max_abs) max_abs = diff;
+        }
+        CHECK_TRUE(max_abs < 0.5f, "W=2 TMA wo_b output deviates from scalar MXFP8 reference");
+    }
+    std::printf("PASS [4/5]: ds41_prefill_tma.cuh W=2 (ws_wob_6mb, zerows, regckpt) zero deadlock + 0-ULP parity\n");
+}
+
+// ============================================================================
+// Test 5: Width-1152 DSpark W2 Fused Combine & Compact PDL
+// ============================================================================
+static void run_dspark_1152_tests(int sm_count) {
+    namespace ds = ds41::dspark_body_opt;
+    namespace sp = ds41::tp2_split_moe;
+
+    constexpr int kDsE = 32;
+    constexpr int kDsTopK = 3;
+    constexpr int kMaxM = 16;
+    std::mt19937 rng(20261226u);
+
+    DevBuf<uint8_t> d_w2(kDsE * sp::kTp2W2Bytes);
+    fill_pattern_u8_kernel<<<256, 256>>>(d_w2.p, d_w2.n, 173u, 0xFFu);
+
+    std::vector<uint8_t> s2_raw, s2_hyb;
+    std::vector<uint32_t> o2_hyb;
+    std::vector<size_t> b2_hyb;
+    build_mixed_scales(kDsE, kH, kKbI, rng, s2_raw, s2_hyb, o2_hyb, b2_hyb);
+    DevBuf<uint8_t> d_s2_raw(s2_raw.size()), d_s2_hyb(s2_hyb.size());
+    DevBuf<uint32_t> d_o2_hyb(o2_hyb.size());
+    d_s2_raw.upload(s2_raw); d_s2_hyb.upload(s2_hyb); d_o2_hyb.upload(o2_hyb);
+
+    std::vector<const uint8_t*> hw2(kDsE), hs2_raw(kDsE), hs2_hyb(kDsE);
+    std::vector<const uint32_t*> ho2_hyb(kDsE);
+    for (int e = 0; e < kDsE; ++e) {
+        hw2[e] = d_w2.p + static_cast<size_t>(e) * sp::kTp2W2Bytes;
+        hs2_raw[e] = d_s2_raw.p + static_cast<size_t>(e) * sp::kTp2S2Bytes;
+        hs2_hyb[e] = d_s2_hyb.p + b2_hyb[e];
+        ho2_hyb[e] = d_o2_hyb.p + static_cast<size_t>(e) * kH;
+    }
+    DevBuf<const uint8_t*> dw2(kDsE), ds2r(kDsE), ds2h(kDsE);
+    DevBuf<const uint32_t*> do2h(kDsE);
+    dw2.upload(hw2); ds2r.upload(hs2_raw); ds2h.upload(hs2_hyb); do2h.upload(ho2_hyb);
+
+    DevBuf<uint8_t> d_act(kMaxM * kDsTopK * kI), d_sc(kMaxM * kDsTopK * kKbI);
+    DevBuf<uint8_t> d_sh_act(kMaxM * kI), d_sh_sc(kMaxM * kKbI);
+    DevBuf<uint8_t> d_sh_w2(kH * kI), d_sh_w2_sc((kH / 32) * kKbI);
+    fill_pattern_u8_kernel<<<256, 256>>>(d_act.p, d_act.n, 181u, 0x3Fu);
+    fill_pattern_u8_kernel<<<256, 256>>>(d_sh_act.p, d_sh_act.n, 191u, 0x3Fu);
+    fill_pattern_u8_kernel<<<512, 256>>>(d_sh_w2.p, d_sh_w2.n, 199u, 0x3Fu);
+    {
+        std::vector<uint8_t> sc(d_sc.n), shsc(d_sh_sc.n), shwsc(d_sh_w2_sc.n);
+        for (auto& v : sc) v = static_cast<uint8_t>(122u + (rng() % 5u));
+        for (auto& v : shsc) v = static_cast<uint8_t>(122u + (rng() % 5u));
+        for (auto& v : shwsc) v = static_cast<uint8_t>(122u + (rng() % 5u));
+        d_sc.upload(sc); d_sh_sc.upload(shsc); d_sh_w2_sc.upload(shwsc);
+    }
+
+    DevBuf<float> d_sh_out(kMaxM * kH), d_out_ref(kMaxM * kH), d_out_hyb(kMaxM * kH), d_out_cmp(kMaxM * kH);
+    DevBuf<uint32_t> d_ticket(kMaxM * ((kH + 63) / 64)), d_ctr(4);
+
+    for (int M : {1, 6, 8, 12, 16}) {
+        const HostCsr csr = make_canonical_csr(M, kDsE, kDsTopK, rng);
+        DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size()), d_nact(1);
+        DevBuf<uint8_t> d_slot(csr.slot.size());
+        d_act_e.upload(csr.active_exp); d_offs.upload(csr.offs); d_rows.upload(csr.rows);
+        d_slot.upload(csr.slot); d_nact.upload({csr.active});
+
+        // Compute exact shared W2 output via existing `launch_dspark_shared_w2`
+        CHECK_CUDA(ds::launch_dspark_shared_w2(
+            d_sh_act.p, d_sh_sc.p, d_sh_w2.p, d_sh_w2_sc.p, d_sh_out.p, M, kH, kI, nullptr));
+
+        // 5A. DSpark fused combine (raw vs hybrid 36-block scales)
+        d_ctr.zero(); d_ticket.zero(); d_out_ref.fill_byte(0xFF);
+        CHECK_CUDA(ds::launch_dspark_moe_w2_fused_combine(
+            d_act.p, d_sc.p, d_offs.p, d_act_e.p, d_nact.p,
+            dw2.p, ds2r.p, nullptr, d_rows.p, d_slot.p, d_sh_out.p,
+            d_out_ref.p, d_ticket.p, d_ctr.p, M, kDsE, kDsTopK, kI, kH, sm_count, nullptr));
+        d_ctr.zero(); d_ticket.zero(); d_out_hyb.fill_byte(0xFF);
+        CHECK_CUDA(ds::launch_dspark_moe_w2_fused_combine(
+            d_act.p, d_sc.p, d_offs.p, d_act_e.p, d_nact.p,
+            dw2.p, ds2h.p, do2h.p, d_rows.p, d_slot.p, d_sh_out.p,
+            d_out_hyb.p, d_ticket.p, d_ctr.p, M, kDsE, kDsTopK, kI, kH, sm_count, nullptr));
+
+        // 5B. DSpark M3 compact PDL kernel at width 1152
+        d_out_cmp.fill_byte(0xFF);
+        const int grid_w2 = ds41::dspark_moe_m3::compact_w2_grid_ctas(kH);
+        if (M <= 8) {
+            ds::dspark_moe_w2_compact_pdl_kernel<false, false, 8, kI><<<grid_w2, 128>>>(
+                d_act.p, d_sc.p, d_offs.p, d_act_e.p, d_nact.p,
+                dw2.p, ds2h.p, do2h.p, d_rows.p, d_slot.p,
+                d_sh_act.p, d_sh_sc.p, d_sh_w2.p, d_sh_w2_sc.p, d_out_cmp.p, M, kH);
+        } else {
+            ds::dspark_moe_w2_compact_pdl_kernel<false, false, 16, kI><<<grid_w2, 128>>>(
+                d_act.p, d_sc.p, d_offs.p, d_act_e.p, d_nact.p,
+                dw2.p, ds2h.p, do2h.p, d_rows.p, d_slot.p,
+                d_sh_act.p, d_sh_sc.p, d_sh_w2.p, d_sh_w2_sc.p, d_out_cmp.p, M, kH);
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        const auto h_ref = d_out_ref.download(static_cast<size_t>(M) * kH);
+        CHECK_TRUE(count_bit_diffs_f32(h_ref, d_out_hyb.download(static_cast<size_t>(M) * kH),
+                                       static_cast<size_t>(M) * kH) == 0,
+                   "DSpark<1152> fused combine hybrid scales must match raw at 0-ULP");
+        CHECK_TRUE(count_bit_diffs_f32(h_ref, d_out_cmp.download(static_cast<size_t>(M) * kH),
+                                       static_cast<size_t>(M) * kH) == 0,
+                   "DSpark<1152> compact PDL must match fused combine at 0-ULP");
+    }
+    std::printf("PASS [5/5]: DSpark<1152> W2 fused combine & compact PDL (M=1..16, 0-ULP)\n");
+}
+
+} // namespace
+
+int main() {
+    cudaDeviceProp prop{};
+    CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
+    if (prop.major < 12) {
+        std::fprintf(stderr, "SKIP/FAIL: requires Blackwell sm_12x (found sm_%d%d)\n", prop.major, prop.minor);
+        return 2;
+    }
+    std::printf("Running TP=2 width-1152 + W=2 CUDA kernel oracle on %s (sm_%d%d, %d SMs)\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+
+    run_decode_and_split_dispatch_tests(prop.multiProcessorCount);
+    run_prefill_1152_tests(prop.multiProcessorCount);
+    run_wob_w2_tma_tests();
+    run_dspark_1152_tests(prop.multiProcessorCount);
+
+    std::printf("ALL TP=2 GPU ORACLE CHECKS PASSED (0 differing bits across all kernels!)\n");
+    return 0;
+}

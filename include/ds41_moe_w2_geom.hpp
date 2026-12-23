@@ -19,6 +19,7 @@
 
 namespace ds41::moe_w2 {
 
+inline constexpr int kTp2InterPerRank = kMoeInterSize / 2; // 1152
 inline constexpr int kTp3InterPerRank = kMoeInterSize / 3; // 768
 inline constexpr int kSmemPerSm       = 96 * 1024;         // GB10
 inline constexpr int kOutColsPerCta   = 64;                // two 32-column loops
@@ -26,11 +27,18 @@ inline constexpr int kOutColsPerCta   = 64;                // two 32-column loop
 constexpr bool p13c_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == 576 || inter_rank == kTp3InterPerRank;
 }
+// Includes width 1152 (TP2, 2x576 chunked SMEM) for kernel instantiation and direct launchers.
+constexpr bool p13c_kernel_width(int inter_rank) noexcept {
+    return p13c_width(inter_rank) || inter_rank == kTp2InterPerRank;
+}
 
 // Widths with LPT kernels. 768 has the split pair at modes 0 and 1 only (lpt_mode_768 below), in one wave unless
 // DS41_TP3_MOE_2WAVE_AR is on (ds41_tp3_moe_2wave.hpp).
 constexpr bool lpt_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank;
+}
+constexpr bool lpt_kernel_width(int inter_rank) noexcept {
+    return lpt_width(inter_rank) || inter_rank == kTp2InterPerRank;
 }
 
 // Widths with the M <= 8 row tiles (DS41_C1_W1W3, DS41_C1_W2) and the RedAsync overlap of W1/W3 and W2.
@@ -43,6 +51,7 @@ constexpr bool wormhole_width(int inter_rank) noexcept {
 
 // Widths with the DSpark router, W1/W3 and W2 kernels of the fast draft body. The M3 chain needs c1_width.
 constexpr bool dspark_width(int inter_rank) noexcept { return p13c_width(inter_rank); }
+constexpr bool dspark_kernel_width(int inter_rank) noexcept { return p13c_kernel_width(inter_rank); }
 
 // LPT without a two-wave sink.
 constexpr bool one_wave_only(int inter_rank) noexcept { return lpt_width(inter_rank) && !wormhole_width(inter_rank); }
@@ -98,29 +107,43 @@ constexpr int lpt_mode_768(int rows, int mode, bool forced) noexcept {
     return rows <= 64 ? 0 : 1; // mode 0 is the one that overlaps W1/W3 and W2
 }
 
+// LPT mode at width 1152 (TP2, K_CHUNK = 576): 26.1 KiB (M16, modes 0/1) and 31.2 KiB (M32, modes 4/5)
+// both stay <= 32 KiB (3 CTAs/SM), while heavy modes 2/3 fit 2 CTAs/SM at 34.5 KiB.
+constexpr int lpt_mode_1152(int rows, int mode, bool forced) noexcept {
+    if (rows > kMaxVerifyRows) return (mode == 3) ? 3 : ((mode == 1) ? 1 : 4);
+    if (forced) return (mode >= 0 && mode <= 5) ? mode : 0;
+    return (rows <= 26) ? 0 : 4;
+}
+
 template <int K_DIM>
 struct Geom {
-    static_assert(K_DIM == 512 || K_DIM == 576 || K_DIM == 768);
-    static constexpr int kBlks       = K_DIM / 32;                       // 16, 18, 24
-    static constexpr int kSfWords    = K_DIM == 768 ? 6 : 5;             // 4 block scales per word
-    static constexpr int kAStride    = K_DIM == 512 ? 32 : (K_DIM == 576 ? 40 : 48); // uint4, multiple of 8 for the c ^ (row & 7) swizzle
+    static_assert(K_DIM == 512 || K_DIM == 576 || K_DIM == 768 || K_DIM == 1152);
+    // Width 1152 stages K in 2 symmetric chunks of 576 (18 scale blocks each) with live FP32 accumulators,
+    // keeping p13c/LPT SMEM <= 32 KiB (4/4/3 CTAs/SM in p13c, 3 CTAs/SM in LPT modes 0/1/4/5) and strict
+    // ascending k = 0..35 MMA order (0-ULP bit-exact).
+    static constexpr int kChunkDim   = K_DIM == 1152 ? 576 : K_DIM;      // 512, 576, 768, 576
+    static constexpr int kNumChunks  = K_DIM / kChunkDim;                // 1, 1, 1, 2
+    static constexpr int kTotalBlks  = K_DIM / 32;                       // 16, 18, 24, 36
+    static constexpr int kBlks       = kChunkDim / 32;                   // 16, 18, 24, 18 (per staged chunk)
+    static constexpr int kSfWords    = kChunkDim == 768 ? 6 : 5;         // 4 block scales per word (per chunk)
+    static constexpr int kAStride    = kChunkDim == 512 ? 32 : (kChunkDim == 576 ? 40 : 48); // uint4, multiple of 8 for the c ^ (row & 7) swizzle
     static constexpr int kBStride    = kBlks + 1;                        // odd: no bank conflicts
-    static constexpr int kBurstU4    = 32 * kBlks;                       // one 32-row weight tile
-    static constexpr int kBurstIters = (kBurstU4 + 127) / 128;           // 4, 5, 6
+    static constexpr int kBurstU4    = 32 * kBlks;                       // one 32-row staged weight chunk
+    static constexpr int kBurstIters = (kBurstU4 + 127) / 128;           // 4, 5, 6, 5
     // Resident CTAs per SM. The first task of an M <= 8 CTA is its block index and tasks wait on
     // tickets of earlier tasks, so the grid must never be larger than what is resident.
     static constexpr int kCtasHalfM  = 4;                                // 8-row tile
-    static constexpr int kCtasSub1   = K_DIM == 768 ? 3 : 4;             // 16-row tile
-    static constexpr int kCtasSub2   = K_DIM == 768 ? 2 : 3;             // 32-row tile
+    static constexpr int kCtasSub1   = K_DIM == 768 ? 3 : 4;             // 16-row tile (4 at 1152 via K_CHUNK=576)
+    static constexpr int kCtasSub2   = K_DIM == 768 ? 2 : 3;             // 32-row tile (3 at 1152 via K_CHUNK=576)
 
-    // Row of the u-th uint4 of a weight tile: exact u / kBlks for u < kBurstU4.
+    // Row of the u-th uint4 of a staged weight chunk: exact u / kBlks for u < kBurstU4.
     DS41_W2_HD static constexpr int burst_row(int u) noexcept {
-        return K_DIM == 512 ? (u >> 4) : (K_DIM == 576 ? ((u * 3641) >> 16) : ((u * 2731) >> 16));
+        return kChunkDim == 512 ? (u >> 4) : (kChunkDim == 576 ? ((u * 3641) >> 16) : ((u * 2731) >> 16));
     }
     // Static shared memory of one CTA, without alignment padding between the arrays.
     DS41_W2_HD static constexpr int smem_bytes(int m_tile, int n_cta = kOutColsPerCta) noexcept {
-        return m_tile * kAStride * 16 + m_tile * kSfWords * 4 // activations and their scales
-             + 32 * kBStride * 16 + n_cta * kSfWords * 4      // weight tile and its scales
+        return m_tile * kAStride * 16 + m_tile * kSfWords * 4 // activations and their scales (one chunk)
+             + 32 * kBStride * 16 + n_cta * kSfWords * 4      // weight tile and its scales (one chunk)
              + m_tile * 4 + m_tile + 4;                       // token, slot, task
     }
 };
@@ -152,9 +175,16 @@ inline constexpr int kNTile = 192; // intermediate columns of one W1/W3 tile
 DS41_W2_HD constexpr bool has_tile_kernels(int inter) noexcept {
     return inter == kMoeInterPerRank || inter == moe_w2::kTp3InterPerRank;
 }
+// Includes TP2 width 1152 (6 x 192, 9 x 128, 8 x 6 = 48 SMs exact in P43A) for kernel templates/launchers.
+DS41_W2_HD constexpr bool has_tile_kernel_inst(int inter) noexcept {
+    return has_tile_kernels(inter) || inter == moe_w2::kTp2InterPerRank;
+}
 
 // The world size that has this many expert columns per rank.
 DS41_W2_HD constexpr int tile_world(int inter) noexcept { return inter == moe_w2::kTp3InterPerRank ? 3 : 4; }
+DS41_W2_HD constexpr int tile_kernel_world(int inter) noexcept {
+    return inter == moe_w2::kTp2InterPerRank ? 2 : tile_world(inter);
+}
 
 // Calls fn(std::integral_constant<int, width>) for the instance of a run-time width. Every width without
 // its own instance gets 576, so check has_tile_kernels() first where the width matters.
@@ -163,10 +193,18 @@ constexpr decltype(auto) with_tile_width(int inter, Fn&& fn) {
     if (inter == moe_w2::kTp3InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp3InterPerRank>{});
     return fn(std::integral_constant<int, kMoeInterPerRank>{});
 }
+template <class Fn>
+constexpr decltype(auto) with_tile_width_all(int inter, Fn&& fn) {
+    if (inter == moe_w2::kTp2InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp2InterPerRank>{});
+    if (inter == moe_w2::kTp3InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp3InterPerRank>{});
+    return fn(std::integral_constant<int, kMoeInterPerRank>{});
+}
 
-// 576 = 3 x 192 = 4 x 128 + 64. 768 = 4 x 192 = 6 x 128: no odd W1/W3 panel and no K64 half step in W2.
-static_assert(kMoeInterPerRank % kNTile == 0 && moe_w2::kTp3InterPerRank % kNTile == 0);
-static_assert(moe_w2::kTp3InterPerRank % 128 == 0);
+// 576 = 3 x 192 = 4 x 128 + 64. 768 = 4 x 192 = 6 x 128. 1152 = 6 x 192 = 9 x 128 (8 x 6 = 48 SMs exact).
+static_assert(kMoeInterPerRank % kNTile == 0 && moe_w2::kTp3InterPerRank % kNTile == 0 &&
+              moe_w2::kTp2InterPerRank % kNTile == 0);
+static_assert(moe_w2::kTp3InterPerRank % 128 == 0 && moe_w2::kTp2InterPerRank % 128 == 0);
+static_assert(48 % (moe_w2::kTp2InterPerRank / kNTile) == 0);
 
 } // namespace ds41::prefill_moe
 
