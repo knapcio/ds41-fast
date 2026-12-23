@@ -554,7 +554,7 @@ void test_uneven_round_ends_sooner() {
 void test_finish_weight_env() {
     const auto read = [](int world) { return pb::Config::from_env(0u, {}, world).finish_weight; };
     unsetenv("DS41_BUDGET_FINISH_WEIGHT");
-    REQUIRE(read(3) == 1.0f && read(4) == 0.0f && read(2) == 0.0f && read(1) == 0.0f);
+    REQUIRE(read(3) == 1.5f && read(4) == 0.0f && read(2) == 0.0f && read(1) == 0.0f);
     REQUIRE(pb::Config::from_env().finish_weight == 0.0f && pb::Config{}.finish_weight == 0.0f);
     const std::array<std::pair<const char*, float>, 7> good = {{
         {"0", 0.0f}, {"0.0", 0.0f}, {"1.0", 1.0f}, {"1.5", 1.5f}, {"2", 2.0f}, {"9", 3.0f}, {"-1", 0.0f}}};
@@ -565,7 +565,7 @@ void test_finish_weight_env() {
     }
     for (const char* bad : {"", "x", "1,5", "1.5x", "nan", "inf"}) {
         setenv("DS41_BUDGET_FINISH_WEIGHT", bad, 1);
-        REQUIRE(read(3) == 1.0f && read(4) == 0.0f);
+        REQUIRE(read(3) == 1.5f && read(4) == 0.0f);
     }
     unsetenv("DS41_BUDGET_FINISH_WEIGHT");
 }

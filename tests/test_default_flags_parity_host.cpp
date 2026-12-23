@@ -118,6 +118,9 @@ int main() {
         "DS41_BUDGET_FINISH_WEIGHT",
         "DS41_C1_K8_UNLOCK_TP3",
         "DS41_TP3_ROUTER_RANK2",
+        "DS41_TP3_QTAIL_HEADS",
+        "DS41_PREFILL_CSA2_PRUNE",
+        "DS41_PF_CSA2_PRUNE",
         "DS41_DECODE_M32_FAST",
         "DS41_FORCE_PREFILL_FAST",
         "DS41_PREFILL_W1W3_PIPE",
@@ -323,9 +326,11 @@ int main() {
         assert(cost.forward_ms(1, 8) == 28.6f && cost.forward_ms(64, 8) == 132.3f);
         assert(cost.tail_ms_per_row == 0.8f);
     }
-    // Two planner changes that act on three nodes. Four nodes keep their plans and their startup digest.
+    // Two planner changes and prefill CSA2 prune default on three nodes. Four nodes keep their plans and startup digest.
     assert(ds41::profiled_budget::Config::from_env(0u, {}, 4).finish_weight == 0.0f);
-    assert(ds41::profiled_budget::Config::from_env(0u, {}, 3).finish_weight == 1.0f);
+    assert(ds41::profiled_budget::Config::from_env(0u, {}, 3).finish_weight == 1.5f);
+    assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(4) == -1);
+    assert(ds41::csa2_prune::env_prefill_csa2_prune_mode(3) == 0);
     assert(!ds41::c1::TreeCostV2Config::from_env({}, 4).k8_unlocked);
     assert(ds41::c1::TreeCostV2Config::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
     assert(ds41::c1::TreeCostV2Config::from_env({}, 3).k8_unlocked);

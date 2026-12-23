@@ -162,7 +162,7 @@ bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
         return true;
     }
     if (!want.on()) {
-        if (r2::parse_qtail(env).on()) {
+        if (env != nullptr && env[0] != '\0' && r2::parse_qtail(env).on()) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: ignored, it is for three ranks\n", rank, r2::kQtailEnv, env);
         }
         return true;
@@ -192,8 +192,9 @@ bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
             !check_cuda(cudaMemset(d_qtail_stage_, 0, r2::kQtailStageElems * sizeof(__nv_bfloat16)), "d_qtail_stage", err_out)) return false;
         tp3_qtail_ = want;
     }
+    const char* env_disp = (env != nullptr && env[0] != '\0') ? env : "auto";
     std::fprintf(stderr, "[ds41_tp4] rank=%d %s=%s: rank 2 computes the last %d query heads of ranks 0 and 1 at %d..%d rows, "
-                 "%d at %d..%d rows (%s)\n", rank, r2::kQtailEnv, env, want.narrow, r2::kQtailMinM, r2::kQtailNarrowM, want.wide,
+                 "%d at %d..%d rows (%s)\n", rank, r2::kQtailEnv, env_disp, want.narrow, r2::kQtailMinM, r2::kQtailNarrowM, want.wide,
                  r2::kQtailNarrowM + 1, r2::kQtailMaxM, off == nullptr ? "on" : off);
     return true;
 }
@@ -208,9 +209,11 @@ bool Ds41Tp4Runtime::init_tp3_router_rank2(std::string* err_out) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: %s='%s' not recognised (expected 0 or 1), off\n", rank, r2::kRouterEnv, v);
         return true;
     }
-    if (!r2::parse(v)) return true;
+    if (!r2::parse_router(v)) return true;
     if (!r2::applies(weights_->world_size())) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: ignored, it is for three ranks\n", rank, r2::kRouterEnv);
+        if (v != nullptr && v[0] != '\0') {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: ignored, it is for three ranks\n", rank, r2::kRouterEnv);
+        }
         return true;
     }
     const char* missing = nullptr;

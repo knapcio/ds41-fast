@@ -52,12 +52,13 @@ These switches matter only with three Sparks, or work differently there. None of
 | `DS41_SP_PREFILL` | `1` | `0` returns to one all-reduce of all rows per sublayer |
 | `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
-| `DS41_TP3_ROUTER_RANK2` | `0` | `1` lets rank 2 compute the MoE router for all three ranks in decode passes up to 16 rows, with one more small exchange per layer. The output stays the same |
-| `DS41_TP3_QTAIL_HEADS` | `0` | `auto` lets rank 2 compute the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and send them over the ring. `2`, `4` and `6` fix the number. The output stays bit-identical. Not measured |
+| `DS41_TP3_ROUTER_RANK2` | `1` | Rank 2 computes the MoE router for all three ranks in decode passes up to 16 rows, with one more small exchange per layer (`0` disables). The output stays bit-identical |
+| `DS41_TP3_QTAIL_HEADS` | `auto` | Rank 2 computes the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and sends them over the ring (`2`, `4`, `6` fix the count; `0` disables). The output stays bit-identical |
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | `327680` | From this size on the attention all-reduce takes two rounds instead of one hop. 20,480 bytes are one row, so the default is 16 rows. The MoE all-reduce has its own limit, `DS41_DECODE_RSAG_MIN_BYTES`, `524288` (26 rows) |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | `1` holds the weight prefetch of the two-round MoE all-reduce back until the first round is done |
 | `DS41_TP3_COST_SCALE` | `0` | `1` plans draft trees with estimated step times for three ranks instead of those measured on four |
-| `DS41_BUDGET_FINISH_WEIGHT` | `1` | At 2 or more streams, the request that will finish last gets more of the drafts. `0` counts all requests the same, as four Sparks do; up to `3` is allowed |
+| `DS41_BUDGET_FINISH_WEIGHT` | `1.5` | At 2 or more streams, the request that will finish last gets more of the drafts. `0` counts all requests the same, as four Sparks do; up to `3` is allowed |
+| `DS41_PREFILL_CSA2_PRUNE` | `0` | Disables prefill CSA2 page certificate pruning on three nodes (four nodes keep `auto`). Setting `1` re-enables it |
 | `DS41_C1_K8_UNLOCK_TP3` | `1` | A single stream with reliable drafts verifies eight at once instead of seven. `0` turns it off |
 | `DS41_TP3_ROUTER_ONE_WAVE` | `3` | Up to 32 rows, the router and shared-expert launch fits on 48 SMs in one wave (`1` = 1–16 rows five-per-SM, `2` = 17–32 rows 16-column tiles, `3` = both, `0` = old grid). The output stays bit-identical |
 | `DS41_DEC_CQSP64` | `1` | Attention of the decoder layers in split prefill of one prompt: each rank computes all 64 heads for its own third of the rows, as in the encoder layers. `0` returns to 24, 24 and 16 heads for all rows, with an FP32 sum per layer |

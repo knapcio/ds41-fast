@@ -641,7 +641,7 @@ void Ds41Tp4Runtime::launch_prefill_mxf4_full_indexer(
         (slot_id >= 0) &&
         (d_csa2_super_c_ != nullptr) && (d_csa2_r_lo_ != nullptr) && (d_csa2_r_hi_ != nullptr) &&
         ds41::csa2_prune::should_use_prefill_csa2_prune(
-            ds41::csa2_prune::env_prefill_csa2_prune_mode(),
+            ds41::csa2_prune::env_prefill_csa2_prune_mode(weights_->world_size()),
             max_ctx_tokens, max_c_len, num_super_pages_aligned, csa2_cert_max_pages_,
             ds41::csa2_prune::env_prefill_csa2_prune_min_ctx());
     const bool q8 = ds41::csa2_prune::prefill_indexer_takes_q8(

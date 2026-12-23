@@ -54,7 +54,9 @@ static void test_flag() {
 // DS41_TP3_QTAIL_HEADS: values, rows, and the startup digest.
 static void test_qtail_flag() {
     using P = r2::QtailPolicy;
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0"}) CHECK(!r2::parse_qtail(v).on() && r2::qtail_recognised(v));
+    CHECK(!r2::parse_qtail("0").on() && r2::qtail_recognised("0"));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "auto"})
+        CHECK((r2::parse_qtail(v) == P{6, 4}) && r2::qtail_recognised(v));
     for (const char* v : {"1", "3", "5", "8", "-2", "2 ", " 2", "04", "24", "on", "AUTO", "aut", "auto ", "autos"})
         CHECK(!r2::parse_qtail(v).on() && !r2::qtail_recognised(v));
     CHECK((r2::parse_qtail("auto") == P{6, 4}) && (r2::parse_qtail("2") == P{2, 2}) && (r2::parse_qtail("4") == P{4, 4}) &&
@@ -66,6 +68,8 @@ static void test_qtail_flag() {
     }
 
     ::unsetenv(r2::kQtailEnv);
+    for (int w = 0; w <= 5; ++w) CHECK(r2::qtail_from_env(w).on() == (w == 3)); // default auto on three ranks; four ranks ignore it
+    ::setenv(r2::kQtailEnv, "0", 1);
     for (int w = 0; w <= 5; ++w) CHECK(!r2::qtail_from_env(w).on());
     ::setenv(r2::kQtailEnv, "auto", 1);
     for (int w = 0; w <= 5; ++w) CHECK(r2::qtail_from_env(w).on() == (w == 3)); // four ranks ignore it
@@ -312,10 +316,14 @@ static uint64_t fnv(uint64_t h, uint64_t tag) { // the fold of src/engine/14_c_a
 static void test_router_flag() {
     CHECK(std::strcmp(r2::kRouterEnv, "DS41_TP3_ROUTER_RANK2") == 0 && std::strcmp(r2::kRouterEnv, r2::kEnv) != 0);
     ::unsetenv(r2::kRouterEnv);
-    ::setenv(r2::kEnv, "1", 1); // the other switch does not turn this one on
+    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3) && !r2::enabled(w));
+    ::setenv(r2::kRouterEnv, "", 1);
+    for (int w = 0; w <= 5; ++w) CHECK(r2::router_requested(w) == (w == 3));
+    ::setenv(r2::kEnv, "1", 1); // the other switch does not turn this one back on when explicitly 0
+    ::setenv(r2::kRouterEnv, "0", 1);
     for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w));
     ::unsetenv(r2::kEnv);
-    for (const char* v : {"", "0", "2", "1 ", "on", "true"}) {
+    for (const char* v : {"0", "2", "1 ", "on", "true"}) {
         ::setenv(r2::kRouterEnv, v, 1);
         for (int w = 0; w <= 5; ++w) CHECK(!r2::router_requested(w));
     }

@@ -76,8 +76,12 @@ inline int parse_env_tristate(const char* primary, const char* alias = nullptr) 
     return -1;
 }
 
-inline int env_prefill_csa2_prune_mode() noexcept {
-    return parse_env_tristate("DS41_PREFILL_CSA2_PRUNE", "DS41_PF_CSA2_PRUNE");
+inline int env_prefill_csa2_prune_mode(int world_size = 4) noexcept {
+    const int m = parse_env_tristate("DS41_PREFILL_CSA2_PRUNE", "DS41_PF_CSA2_PRUNE");
+    if (m >= 0) return m;
+    // Three ranks: page pruning checks cost ~300-500 tok/s at 64K-256K while pruning ~0% of real pages.
+    // Four ranks keep the existing auto (-1) regime unchanged.
+    return world_size == 3 ? 0 : -1;
 }
 
 inline int env_prefill_csa2_prune_min_ctx() noexcept {

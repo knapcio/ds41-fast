@@ -82,8 +82,12 @@ constexpr uint64_t startup_tag(bool l14, bool mhc) noexcept {
 }
 
 // --- DS41_TP3_ROUTER_RANK2 ---------------------------------------------------
+// Default ON (1) on three ranks, ignored elsewhere; "0" disables.
 inline constexpr const char* kRouterEnv = "DS41_TP3_ROUTER_RANK2";
-inline bool router_requested(int world) noexcept { return applies(world) && parse(std::getenv(kRouterEnv)); }
+constexpr bool parse_router(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || (v[0] == '1' && v[1] == '\0');
+}
+inline bool router_requested(int world) noexcept { return applies(world) && parse_router(std::getenv(kRouterEnv)); }
 
 inline constexpr int kRouterRank    = 2;
 inline constexpr int kRouterMaxRows = 16; // up to here the top-6 kernel and the ring packet are the small ones
@@ -139,10 +143,10 @@ struct QtailPolicy {
 constexpr bool qtail_is_auto(const char* v) noexcept {
     return v != nullptr && v[0] == 'a' && v[1] == 'u' && v[2] == 't' && v[3] == 'o' && v[4] == '\0';
 }
-// "auto", "2", "4" or "6". Everything else is off.
+// Unset, empty or "auto" -> {6, 4}; "2", "4" or "6" -> fixed; "0" or unrecognised -> off.
 constexpr QtailPolicy parse_qtail(const char* v) noexcept {
-    if (qtail_is_auto(v)) return {6, 4};
-    if (v != nullptr && (v[0] == '2' || v[0] == '4' || v[0] == '6') && v[1] == '\0') return {v[0] - '0', v[0] - '0'};
+    if (v == nullptr || v[0] == '\0' || qtail_is_auto(v)) return {6, 4};
+    if ((v[0] == '2' || v[0] == '4' || v[0] == '6') && v[1] == '\0') return {v[0] - '0', v[0] - '0'};
     return {};
 }
 constexpr bool qtail_recognised(const char* v) noexcept {

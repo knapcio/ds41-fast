@@ -141,8 +141,11 @@ std::vector<Row> table() {
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
         {"DS41_TP3_RANK2_BALANCE", "0", kOptIn, [] { return b(ds41::tp3_rank2::enabled(3)); }},
-        {"DS41_TP3_ROUTER_RANK2", "0", kOptIn, [] { return b(ds41::tp3_rank2::router_requested(3)); }},
-        {"DS41_TP3_QTAIL_HEADS", "0", kOptIn, [] { return n(ds41::tp3_rank2::qtail_from_env(3).heads(6)); }},
+        {"DS41_TP3_ROUTER_RANK2", "1", kOn, [] {
+            return ds41::tp3_rank2::router_requested(4) ? std::string("on at four nodes") : b(ds41::tp3_rank2::router_requested(3)); }},
+        {"DS41_TP3_QTAIL_HEADS", "auto", kOn, [] {
+            const auto p = ds41::tp3_rank2::qtail_from_env(3);
+            return (!ds41::tp3_rank2::qtail_from_env(4).on() && p.narrow == 6 && p.wide == 4) ? std::string("auto") : std::string("other"); }},
         {"DS41_DSPARK_PREP_FAST", "1", kOn, [] { return b((ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
@@ -275,7 +278,7 @@ std::vector<Row> table() {
         {"DS41_TP3_COST_SCALE", "0", kOptIn, [] { return b(ds41::tp3_cost::from_env(3).on()); }},
         {"DS41_BUDGET_FINISH_WEIGHT", "0", kOptIn, [] {
             const auto beta = [](int world) { return ds41::profiled_budget::Config::from_env(0u, {}, world).finish_weight; };
-            return beta(3) == 1.0f ? n(static_cast<long long>(beta(4))) : std::string("not 1 on three nodes"); }},
+            return beta(3) == 1.5f ? n(static_cast<long long>(beta(4))) : std::string("not 1.5 on three nodes"); }},
         {"DS41_C1_K8_UNLOCK_TP3", "1", kOn, [] {
             const auto on = [](int world) { return ds41::c1::TreeCostV2Config::from_env({}, world).k8_unlocked; };
             return on(4) ? std::string("on at four nodes") : b(on(3)); }},

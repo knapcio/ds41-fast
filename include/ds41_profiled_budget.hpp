@@ -239,8 +239,8 @@ struct CostTable {
     }
 };
 
-// DS41_BUDGET_FINISH_WEIGHT: exponent of finish_weights(). On at three ranks, off elsewhere.
-inline constexpr float kThreeRankFinishWeight = 1.0f;
+// DS41_BUDGET_FINISH_WEIGHT: exponent of finish_weights(). On (1.5) at three ranks, off elsewhere.
+inline constexpr float kThreeRankFinishWeight = 1.5f;
 inline constexpr float kMaxFinishWeight       = 3.0f;
 
 inline float finish_weight_from_env(int world) noexcept {
