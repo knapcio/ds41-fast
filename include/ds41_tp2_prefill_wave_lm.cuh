@@ -23,7 +23,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -381,38 +380,6 @@ inline bool prestream_matches_cold_eids(
     std::sort(a.begin(), a.end());
     std::sort(b.begin(), b.end());
     return a == b;
-}
-
-// DS41_OFFLOAD_PREFILL_AHEAD: most cold experts of the next layer that a prefill sweep reads before that layer is
-// routed, 0 = off (default). Between the last wave of a layer and the routing of the next one the drive has nothing to
-// do. The router of the next layer, applied to the expert input of this one, tells which experts the prompt will need.
-// Only the source of bytes changes: the waves are planned after routing, as without it.
-inline constexpr int   kPrefillGuessRows     = 128;    // most rows that vote, the last ones of the sweep
-inline constexpr float kPrefillGuessMinValue = 332.0f; // 90 % sure, in units of ds41::router_pred::place_value()
-// Three of ten picks of a row are not in its predicted six. Spread over the other experts, each is worth this much.
-inline constexpr float kPrefillGuessRowFloor = 0.66f;
-
-inline uint32_t parse_prefill_ahead_env(const char* raw, int world_size) noexcept {
-    if (!ds41::tp::uses_nvme_offload(world_size) || !raw || raw[0] == '\0') return 0u;
-    char* end = nullptr;
-    const long v = std::strtol(raw, &end, 10);
-    return end == raw || *end != '\0' || v <= 0 ? 0u : static_cast<uint32_t>(std::min<long>(v, kNumExperts));
-}
-
-// Up to `limit` likely experts that are not in RAM, in ascending order. The first wave takes the lowest ids until the
-// bank is full, so the pick ends where that is expected. `votes` come from `voters` of the `rows` rows of the layer.
-inline std::vector<uint16_t> pick_prefill_guesses(const uint32_t* votes, int voters, int rows, const bool* resident,
-                                                  uint32_t bank_slots, uint32_t limit) {
-    std::vector<uint16_t> eids;
-    const float per_voter = static_cast<float>(rows) / static_cast<float>(std::max(voters, 1));
-    float expected = 0.0f;
-    for (int e = 0; e < kNumExperts && eids.size() < limit && expected < static_cast<float>(bank_slots); ++e) {
-        if (resident[e]) continue;
-        const float value = (static_cast<float>(votes[e]) + kPrefillGuessRowFloor * static_cast<float>(voters)) * per_voter;
-        expected += 1.0f - std::exp2(-0.01f * value);
-        if (value >= kPrefillGuessMinValue) eids.push_back(static_cast<uint16_t>(e));
-    }
-    return eids;
 }
 
 struct Tp2WaveEffectivePtrTables {

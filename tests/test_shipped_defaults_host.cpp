@@ -89,7 +89,6 @@
 #include "ds41_tp2_cold_shield.hpp"
 #include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
-#include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp3_moe_2wave.hpp"
@@ -375,9 +374,6 @@ std::vector<Row> table() {
             return n(int(ds41::tp2::resolve_read_ahead_depth(std::getenv("DS41_OFFLOAD_READ_AHEAD_DEPTH")))); }},
         {"DS41_OFFLOAD_READ_AHEAD_TAIL", "0", kOptIn, [] {
             return b(ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))); }},
-        {"DS41_OFFLOAD_PREFILL_AHEAD", "0", kOptIn, [] {
-            const char* raw = std::getenv("DS41_OFFLOAD_PREFILL_AHEAD");
-            return n(int(ds41::tp2_wave_lm::parse_prefill_ahead_env(raw, 1) + ds41::tp2_wave_lm::parse_prefill_ahead_env(raw, 2))); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},

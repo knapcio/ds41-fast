@@ -2755,17 +2755,6 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         return false;
     }
 
-    tp2_pf_ahead_max_ = ds41::tp2_wave_lm::parse_prefill_ahead_env(std::getenv("DS41_OFFLOAD_PREFILL_AHEAD"),
-                                                                   weights_->world_size());
-    constexpr size_t kGuessRows = static_cast<size_t>(ds41::tp2_wave_lm::kPrefillGuessRows);
-    if (tp2_pf_ahead_max_ > 0u &&
-        (!alloc_dev_z(&d_tp2_guess_x_, kGuessRows * kHiddenSize * sizeof(__nv_bfloat16), "d_tp2_guess_x") ||
-         !alloc_dev_z(&d_tp2_guess_raw_, kGuessRows * kNumRoutedExperts * sizeof(float), "d_tp2_guess_raw") ||
-         !alloc_pin(&h_tp2_guess_value_, static_cast<size_t>(kNumRoutedExperts) * sizeof(uint32_t), "h_tp2_guess_value") ||
-         !check_cuda(cudaEventCreateWithFlags(&tp2_guess_ev_, cudaEventDisableTiming), "tp2_guess_ev", err_out))) {
-        return false;
-    }
-
     // Build flat DS41EXPB offset & disk-slot lookup tables
     const size_t total_exp = static_cast<size_t>(ds41::tp2::kNumLayers) * ds41::tp2::kNumExperts;
     tp2_expb_byte_offsets_.assign(total_exp, 0ULL);
@@ -3121,13 +3110,6 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_tok_cold_mask_);
     freep(d_tp2_partials_);
     freep(d_tp2_pred_raw_);
-    freep(d_tp2_guess_x_);
-    freep(d_tp2_guess_raw_);
-    freeh(h_tp2_guess_value_);
-    if (tp2_guess_ev_ != nullptr) {
-        if (!preserve_gpu_bufs) (void)cudaEventDestroy(tp2_guess_ev_);
-        tp2_guess_ev_ = nullptr;
-    }
     freep(d_tp2_pf_ei_map_);
     freep(d_tp2_pf_num_sub_);
     freep(d_tp2_pf_slot_ptrs_);

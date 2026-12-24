@@ -79,50 +79,6 @@ bool Ds41Tp4Runtime::tp2_start_prestream(int layer, int bank, std::string* err_o
     return true;
 }
 
-// The layer whose first experts the sweep of `layer` guesses, -1 for none.
-int Ds41Tp4Runtime::tp2_guess_after(int layer) const noexcept {
-    const int next = layer + 1;
-    if (tp2_pf_ahead_max_ == 0u || next >= tp2_pf_end_layer_ || !weights_->has_layer(next)) return -1;
-    const LayerWeights& w = weights_->layer(next);
-    const bool usable = w.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 &&
-                        (reinterpret_cast<uintptr_t>(w.ffn_gate_weight.data) & 15u) == 0u;
-    return usable ? next : -1;
-}
-
-// Queues the guess for `layer` behind the read of the first bank. The GPU has nothing else to do until that lands.
-bool Ds41Tp4Runtime::tp2_launch_guess(int layer, const Tp2PrefillChunk& c, std::string* err_out) {
-    if (layer < 0) return true;
-    const LayerWeights& w = weights_->layer(layer);
-    const int    tail  = ced_exact_compute_tail_for_layer(layer); // later layers may drop earlier rows
-    tp2_guess_rows_    = tail > 0 ? std::min(c.M, tail) : c.M;
-    const int    rows  = std::min(tp2_guess_rows_, ds41::tp2_wave_lm::kPrefillGuessRows);
-    const size_t first = static_cast<size_t>(c.M - rows);
-    return check_cuda(ds41::router_pred::launch_prefill_guess(
-                          c.act_fp8 + first * kHiddenSize, c.act_scale + first * (kHiddenSize / 32), rows,
-                          static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data), w.ffn_gate_bias.data,
-                          w.ffn_gate_bias.dtype, w.shared_w1.rows, d_tp2_guess_x_, d_tp2_guess_raw_, h_tp2_guess_value_,
-                          stream_), "tp2 prefill guess", err_out) &&
-           check_cuda(cudaEventRecord(tp2_guess_ev_, stream_), "tp2 prefill guess record", err_out);
-}
-
-// Reads the guessed experts of `layer` while the GPU finishes the layer before it.
-bool Ds41Tp4Runtime::tp2_start_guess_read(int layer, int bank, std::string* err_out) {
-    if (layer < 0) return true;
-    if (!check_cuda(cudaEventSynchronize(tp2_guess_ev_), "tp2 prefill guess wait", err_out)) return false;
-    auto eids = ds41::tp2_wave_lm::pick_prefill_guesses(
-        h_tp2_guess_value_, std::min(tp2_guess_rows_, ds41::tp2_wave_lm::kPrefillGuessRows), tp2_guess_rows_,
-        tp2_resident_mask(layer).data(), tp2_prefill_bank_slots_, std::min(tp2_pf_ahead_max_, tp2_prefill_bank_slots_));
-    if (eids.empty()) return true;
-    tp2_guess_read_ += eids.size();
-    ds41::tp2::PrefillBankHandle handle{};
-    if (!tp2_start_bank_read(layer, std::move(eids), bank, handle, err_out)) return false;
-    tp2_pf_prestream_valid_  = true;
-    tp2_pf_prestream_layer_  = layer;
-    tp2_pf_prestream_bank_   = bank;
-    tp2_pf_prestream_handle_ = std::move(handle);
-    return true;
-}
-
 std::array<bool, kNumRoutedExperts> Ds41Tp4Runtime::tp2_resident_mask(int layer) const noexcept {
     std::array<bool, kNumRoutedExperts> mask{};
     for (int e = 0; e < kNumRoutedExperts; ++e) {
@@ -405,25 +361,10 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         reads[static_cast<size_t>(first_bank)] = std::move(tp2_pf_prestream_handle_);
         tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
         (void)drain_tp2_pf_prestream(); // only resets the state, the handle is ours now
-    } else if (tp2_pf_prestream_valid_ && tp2_pf_prestream_layer_ == layer) {
-        // Guessed before the routing: keep what the first wave needs and read the rest of it.
-        first_bank = tp2_pf_prestream_bank_ & 1;
-        ds41::tp2::PrefillBankHandle have = std::move(tp2_pf_prestream_handle_);
-        tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
-        (void)drain_tp2_pf_prestream();
-        uint32_t hits = 0u;
-        if (!tp2_prefill_ctrl_.finish_chunk_async(have) ||
-            !tp2_prefill_ctrl_.start_rest_async(static_cast<uint32_t>(layer), plan.waves[0].cold_eids, have,
-                                                reads[static_cast<size_t>(first_bank)], hits)) {
-            return fail("TP=2 wave sweep: the read ahead failed");
-        }
-        tp2_guess_used_ += hits;
     } else {
         if (!drain_tp2_pf_prestream(err_out) ||
             !tp2_start_bank_read(layer, plan.waves[0].cold_eids, 0, reads[0], err_out)) return false;
     }
-    const int guess_layer = prestream_layer < 0 ? tp2_guess_after(layer) : -1;
-    if (!tp2_launch_guess(guess_layer, chunks[n_chunks - 1], err_out)) return false;
     const int num_waves = static_cast<int>(plan.waves.size());
     for (int w = 0; w < num_waves; ++w) {
         const int bank = first_bank ^ (w & 1), next = bank ^ 1;
@@ -435,13 +376,6 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
                                   reads[static_cast<size_t>(next)], err_out)
             : tp2_start_prestream(prestream_layer, next, err_out);
         if (!started || !run_wave(plan.waves[static_cast<size_t>(w)], bank, num_waves == 1)) return false;
-        // Behind the launch: the other bank may still be in use, and the GPU should not wait for the host.
-        if (w + 1 == num_waves && !tp2_start_guess_read(guess_layer, next, err_out)) return false;
-    }
-    if (tp2_prefill_ctrl_.profiled() && layer + 1 == tp2_pf_end_layer_) {
-        std::fprintf(stderr, "[ds41_tp2_prefill_nvme] rank=%d rows=%d idle_ms=%.1f ahead_read=%llu ahead_used=%llu\n",
-                     weights_->rank(), rows, static_cast<double>(tp2_prefill_ctrl_.idle_ns()) / 1e6,
-                     static_cast<unsigned long long>(tp2_guess_read_), static_cast<unsigned long long>(tp2_guess_used_));
     }
     drain_on_failure.rt = nullptr;
     return true;

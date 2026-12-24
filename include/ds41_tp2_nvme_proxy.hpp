@@ -1878,7 +1878,6 @@ struct PrefillBankHandle {
     bool                  in_flight = false;
     uint64_t              submit_ns = 0ULL;
     std::vector<uint16_t> eids;
-    std::vector<uint16_t> slots; // bank slot of each expert, empty = its place in `eids`
 };
 
 struct PrefillBankStats {
@@ -2107,52 +2106,6 @@ public:
         return submit_bank_ops_async_(layer, /*chunk_tag=*/0xFFFFu, bank_idx, out_h, eids, offsets);
     }
 
-    // `have` is a finished read of `layer` that was made before anybody knew which experts the bank needs. Those of it
-    // in `want` stay where they are, the missing ones go into the slots that are left. `out_hits` = experts that stay.
-    bool start_rest_async(uint32_t layer, const std::vector<uint16_t>& want, const PrefillBankHandle& have,
-                          PrefillBankHandle& out_h, uint32_t& out_hits) {
-        const uint32_t bank = have.bank;
-        out_hits    = 0u;
-        out_h       = PrefillBankHandle{};
-        out_h.bank  = bank;
-        out_h.layer = layer;
-        if (!initialized_ || bank >= kPrefillScratchBanks || layer >= kNumLayers || have.layer != layer ||
-            have.in_flight || !have.slots.empty() || want.size() > cfg_.slots_per_bank || engine_->is_faulted()) {
-            return false;
-        }
-        std::array<bool, kNumExperts> wanted{}, there{};
-        for (const uint16_t e : want) {
-            if (e >= kNumExperts || wanted[e]) return false;
-            wanted[e] = true;
-        }
-        std::vector<bool> taken(cfg_.slots_per_bank, false);
-        for (size_t i = 0u; i < have.eids.size(); ++i) {
-            const uint16_t e = have.eids[i];
-            if (wanted[e]) {
-                there[e] = taken[i] = true;
-                ++out_hits;
-            } else {
-                bank_ptrs_[bank][e].store(nullptr, std::memory_order_relaxed);
-            }
-        }
-        std::vector<std::pair<uint64_t, uint16_t>> missing; // in disk order
-        for (const uint16_t e : want) {
-            if (!there[e]) missing.emplace_back(expert_file_offset(layer, e), e);
-        }
-        if (missing.empty()) return true;
-        std::sort(missing.begin(), missing.end());
-        std::vector<uint16_t> eids;
-        std::vector<uint64_t> offsets;
-        uint32_t slot = 0u;
-        for (const auto& [offset, e] : missing) {
-            while (taken[slot]) ++slot; // want.size() <= slots_per_bank: there is one
-            eids.push_back(e);
-            offsets.push_back(offset);
-            out_h.slots.push_back(static_cast<uint16_t>(slot++));
-        }
-        return submit_bank_ops_async_(layer, /*chunk_tag=*/0xFFFFu, bank, out_h, eids, offsets);
-    }
-
     // Wait for bank async DMA completion, verify integrity, emit dmb osh, publish bank pointers.
     bool finish_chunk_async(PrefillBankHandle& h) {
         if (!h.in_flight) return true;
@@ -2164,13 +2117,12 @@ public:
         const uint64_t wait_dt = steady_now_ns() - wait_t0;
         total_nvme_wait_ns_.fetch_add(wait_dt, std::memory_order_relaxed);
         if (arbiter_) arbiter_->exit_prefill();
-        idle_since_ns_ = steady_now_ns();
         if (!ok || !completed || engine_->is_faulted()) return false;
 
         abi_host_to_gpu_dma_fence();
         for (uint32_t i = 0u; i < h.eids.size(); ++i) {
             const uint16_t eid = h.eids[i];
-            bank_ptrs_[h.bank][eid].store(cfg_.slot(h.bank, h.slots.empty() ? i : h.slots[i]).ptr, std::memory_order_release);
+            bank_ptrs_[h.bank][eid].store(cfg_.slot(h.bank, i).ptr, std::memory_order_release);
         }
         abi_host_to_gpu_dma_fence();
 
@@ -2219,9 +2171,6 @@ public:
     }
 
     uint32_t slots_per_bank() const noexcept { return cfg_.slots_per_bank; }
-    // Time between the end of one bank read and the start of the next one, gaps of 100 ms and more left out.
-    uint64_t idle_ns() const noexcept { return idle_ns_; }
-    bool     profiled() const noexcept { return profile_nvme_; }
 
 private:
     bool submit_bank_ops_async_(
@@ -2233,12 +2182,12 @@ private:
         const std::vector<uint64_t>& offsets
     ) {
         const uint32_t n = static_cast<uint32_t>(eids.size());
-        if (h.slots.empty()) clear_bank_ptrs(bank); // else the rest of the bank stays
+        clear_bank_ptrs(bank);
         h.eids = eids;
 
         std::vector<ExpertReadOp> ops(n);
         for (uint32_t i = 0u; i < n; ++i) {
-            const PrefillBankConfig::Slot slot = cfg_.slot(bank, h.slots.empty() ? i : h.slots[i]);
+            const PrefillBankConfig::Slot slot = cfg_.slot(bank, i);
             ops[i].file_offset = offsets[i];
             ops[i].dst         = slot.ptr;
             ops[i].byte_len    = static_cast<uint32_t>(cfg_.slot_bytes);
@@ -2284,8 +2233,6 @@ private:
         }
         h.submit_ns = sub_t0;
         h.in_flight = true;
-        if (idle_since_ns_ != 0ULL && sub_t0 - idle_since_ns_ < 100000000ULL) idle_ns_ += sub_t0 - idle_since_ns_;
-        idle_since_ns_ = 0ULL;
         return true;
     }
 
@@ -2309,8 +2256,6 @@ private:
     std::atomic<uint64_t>     total_cold_experts_read_{0ULL};
     std::atomic<uint64_t>     total_cold_bytes_read_{0ULL};
     std::atomic<uint64_t>     total_nvme_wait_ns_{0ULL};
-    uint64_t                  idle_since_ns_ = 0ULL; // the sweeps run on one thread
-    uint64_t                  idle_ns_       = 0ULL;
     std::array<std::array<std::atomic<const uint8_t*>, kNumExperts>, kPrefillScratchBanks> bank_ptrs_{};
 };
 

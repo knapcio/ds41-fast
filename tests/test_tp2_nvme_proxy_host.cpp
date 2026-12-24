@@ -667,39 +667,6 @@ void test_suite_6_start_eids_async_and_overflow_staging() {
                 (16ULL * kNumExperts + eids_lba[i]) * kSimSlotBytes;
             PROXY_CHECK(verify_pattern(exp_off, ptr, kSimSlotBytes));
         }
-        // A read before the routing guessed cold0 + 5, 10 and 20. The bank needs 1, 10 and 30: 10 stays, 1 and 30 come in.
-        const auto holds = [&](uint16_t e) {
-            const uint8_t* ptr = ctrl.bank_expert_ptr(1u, e);
-            return ptr != nullptr && verify_pattern(kTmaAlignBytes + (16ULL * kNumExperts + e) * kSimSlotBytes, ptr, kSimSlotBytes);
-        };
-        const auto e_of = [&](uint32_t i) { return static_cast<uint16_t>(cold0 + i); };
-        const uint64_t read0 = ctrl.stats().total_cold_experts_read;
-        PrefillBankHandle rest{};
-        uint32_t hits = 0u;
-        PROXY_CHECK(ctrl.start_rest_async(16u, {e_of(1u), e_of(10u), e_of(24u)}, h, rest, hits));
-        PROXY_CHECK(hits == 1u && rest.in_flight && rest.eids.size() == 2u);
-        PROXY_CHECK(ctrl.bank_expert_ptr(1u, e_of(5u)) == nullptr && ctrl.bank_expert_ptr(1u, e_of(20u)) == nullptr);
-        PROXY_CHECK(ctrl.finish_chunk_async(rest));
-        PROXY_CHECK(holds(e_of(1u)) && holds(e_of(10u)) && holds(e_of(24u)));
-        PROXY_CHECK(ctrl.bank_expert_ptr(1u, e_of(10u)) == bank1.bytes_ptr() + 1u * kSimSlotBytes);
-        PROXY_CHECK(ctrl.stats().total_cold_experts_read == read0 + 2u);
-        // Every guess was right but there is more to read: a full bank. Then every guess was right and that was all.
-        PrefillBankHandle two{}, full{}, same{};
-        const uint16_t pair[2] = {e_of(2u), e_of(3u)};
-        PROXY_CHECK(ctrl.start_eids_async(16u, pair, 2u, 1u, two) && ctrl.finish_chunk_async(two));
-        PROXY_CHECK(ctrl.start_rest_async(16u, {e_of(2u), e_of(3u), e_of(4u), e_of(6u)}, two, full, hits) && hits == 2u);
-        PROXY_CHECK(ctrl.finish_chunk_async(full));
-        PROXY_CHECK(holds(e_of(2u)) && holds(e_of(3u)) && holds(e_of(4u)) && holds(e_of(6u)));
-        PROXY_CHECK(ctrl.start_eids_async(16u, pair, 2u, 1u, two) && ctrl.finish_chunk_async(two));
-        PROXY_CHECK(ctrl.start_rest_async(16u, {e_of(3u)}, two, same, hits) && hits == 1u && !same.in_flight);
-        PROXY_CHECK(ctrl.finish_chunk_async(same) && holds(e_of(3u)) && ctrl.bank_expert_ptr(1u, e_of(2u)) == nullptr);
-        // Refused: another layer, a read that is still open, the same expert twice, more than the bank holds.
-        PROXY_CHECK(!ctrl.start_rest_async(17u, {e_of(3u)}, two, same, hits));
-        PrefillBankHandle open = two;
-        open.in_flight = true;
-        PROXY_CHECK(!ctrl.start_rest_async(16u, {e_of(3u)}, open, same, hits));
-        PROXY_CHECK(!ctrl.start_rest_async(16u, {e_of(3u), e_of(3u)}, two, same, hits));
-        PROXY_CHECK(!ctrl.start_rest_async(16u, {e_of(1u), e_of(2u), e_of(3u), e_of(4u), e_of(5u)}, two, same, hits));
         // Reject overflow count > slots_per_bank
         PrefillBankHandle hbad{};
         const uint16_t too_many[5] = {
