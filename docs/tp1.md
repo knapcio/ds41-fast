@@ -52,13 +52,16 @@ ls -l "$PACK"
 - A pack for two, three or four Sparks does not work here.
 - To pin one revision of the checkpoint, use the [longer version of these steps](running.md#2-pin-the-checkpoint-and-pack-all-ranks) with `WORLD=1`.
 
-**A pack from before the compact form:** older packers wrote every expert at its full size. Such a pack works as before. To get the smaller file without packing again, convert it into a new directory:
+**A pack from before the compact form:** up to v0.18 the packer wrote every expert at its full size. Such a pack works as before, and you do not have to do anything. The size of `rank0.experts.bin` says which form it has: 289.9&nbsp;GB full, 278.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory:
 
 ```bash
 python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp1" "$HOME/models/ds41-pack-tp1-compact"
 ```
 
-The old pack is only read. The script reads every new expert back from the drive and compares its SHA-256 with the original. It needs 278&nbsp;GB of free space, the other files become hard links. Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory.
+- The old pack is only read. The script unpacks every new expert again from the drive and compares its SHA-256 with the original. `rank0.experts.bin` is then byte for byte the file that the packer writes today.
+- It needs 278&nbsp;GB of free space and took under 5 minutes here. The other files become hard links and need no space.
+- Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory and start the server. The log says `experts file and resident slots: compact`.
+- Once the server runs, you can delete the old directory. Keep it if you want to go back to v0.18 or older: those versions refuse the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
 
 The directory must then have these ten files:
 

@@ -7,10 +7,10 @@ A compact rank{r}.experts.bin is 4 % smaller, so a missing expert arrives 4 % so
 scales are packed without loss (include/ds41_tp2_compact_slot.hpp). The packer writes this form by itself; this script is
 for packs that exist already.
 
-The source is only read. After writing, every expert is read back from the drive and unpacked, and its SHA-256 must be the
-one that the source file lists. Only then the new file gets its name. The other files of the pack are hard links, or
-copies if the new directory is on another file system. Needs free space for the new experts file: 278 GB with
-one Spark, 139 GB per rank with two.
+Stop the server first, the workers need a few GB of memory. The source is only read. After writing, every expert is read
+back from the drive and unpacked, and its SHA-256 must be the one that the source file lists. Only then the new file gets
+its name. The other files of the pack are hard links, or copies if the new directory is on another file system. Needs
+free space for the new experts file: 278 GB with one Spark, 139 GB per rank with two.
 """
 
 from __future__ import annotations
@@ -206,7 +206,7 @@ def main() -> None:
     ap.add_argument("out_dir", help="new directory for the compact pack")
     ap.add_argument("--experts-only", action="store_true", help="write only the experts file, without the rest of the pack")
     ap.add_argument("--jobs", type=int, default=0, help="worker processes (default: one per CPU core)")
-    ap.add_argument("--limit-gbps", type=float, default=0.0, help="slow down to this many GB per second, for use beside a running server")
+    ap.add_argument("--limit-gbps", type=float, default=0.0, help="convert at most this many GB per second")
     args = ap.parse_args()
 
     src_dir, out_dir = os.path.realpath(args.pack_dir), os.path.realpath(args.out_dir)
