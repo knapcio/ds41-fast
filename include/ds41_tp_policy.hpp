@@ -93,7 +93,7 @@ constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp
 
 // Most rows of an attention output whose wo_b kernel writes its partial sums straight into the ring's send slot.
 // Above, a separate kernel copies them. Four ranks send larger outputs in wormhole waves and keep the old limit.
-constexpr int wo_b_direct_mr_max_rows(int world_size) noexcept { return world_size == 3 ? 64 : 32; }
+constexpr int wo_b_direct_mr_max_rows(int world_size) noexcept { return (world_size == 3 || world_size == 2) ? 64 : 32; }
 
 constexpr int num_features_off(const TpFeaturePolicy& p) noexcept {
     int n = 0;

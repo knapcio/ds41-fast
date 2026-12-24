@@ -40,7 +40,7 @@ struct DynamicKConfig {
     uint64_t expert_slot_bytes      = kExpertSlotBytes; // 9,437,184 B (9.000 MiB)
 
     // Calibrated GB10 TP=2 physics parameters (frozen constants for BINV=1 determinism)
-    double   nvme_bw_gbs            = 9.5;     // Sustained random io_uring READ_FIXED GB/s
+    double   nvme_bw_gbs            = 11.4;    // Live measured single-SQE io_uring READ_FIXED GB/s
     double   dram_bw_gbs            = 238.0;   // Sustained GB10 LPDDR5X GB/s
     double   nvme_base_lat_ms       = 0.10;    // Per-layer NVMe IRQ/submit overhead when misses > 0
     double   overlap_efficiency     = 0.90;    // Fraction of Hot-MoE window overlapping cold DMA
@@ -50,9 +50,11 @@ struct DynamicKConfig {
     double   init_accept_prob       = 0.80;    // Initial per-draft-token geometric acceptance prob
     double   hysteresis_margin      = 0.04;    // 4% relative gain required to step K back UP
     uint32_t step_up_cooldown_steps = 3u;      // Min steps after stepping K down before stepping up
+    uint32_t min_k_low_c            = 0u;      // Optional floor on K for C<=2 (0 = unrestricted)
+    double   dense_attn_base_ms     = 0.72;    // Per-layer fixed dense Attn+Router+RoCE+Head ms (28.7 ms / 40L)
 
-    // Allowed discrete K ladder (highest to lowest) for smooth, predictable transitions
-    static constexpr std::array<uint32_t, 4> kLadder = {5u, 3u, 1u, 0u};
+    // Full discrete K ladder (highest to lowest) including 4 and 2 for fine Prose control
+    static constexpr std::array<uint32_t, 6> kLadder = {5u, 4u, 3u, 2u, 1u, 0u};
 };
 
 struct DynamicKDecision {
@@ -89,6 +91,8 @@ public:
 
         p_cold_ewma_         = cfg_.init_p_cold;
         accept_prob_ewma_    = cfg_.init_accept_prob;
+        accept_acc_ewma_     = cfg_.init_accept_prob;
+        accept_rej_ewma_     = 1.0 - cfg_.init_accept_prob;
         has_observed_misses_ = false;
         last_active_reqs_    = 0u;
         last_chosen_k_       = cfg_.base_max_k;
@@ -113,11 +117,16 @@ public:
     uint32_t avg_resident_cap() const noexcept { return cfg_.avg_resident_cap; }
 
     // Deterministically observe completed step outcomes (identical inputs on both TP=2 ranks!).
+    // Uses exact truncated-geometric MLE sufficient statistics (EWMA of per-request accepted drafts
+    // vs per-request rejections): E[acc] / (E[acc] + E[rej]) === p identically for every p in (0,1),
+    // every K >= 1, and every concurrency C >= 1 (fixing the raw acc/K underestimation bug!).
     void observe_step(
         uint64_t step_lookups,
         uint64_t step_cold_misses,
         uint32_t step_accepted_draft = 0u,
-        uint32_t step_proposed_draft = 0u
+        uint32_t step_proposed_draft = 0u,
+        uint32_t active_reqs = 1u,
+        uint32_t step_rejects = 0xFFFFFFFFu
     ) noexcept {
         ++total_steps_;
         if (steps_since_drop_ < 1000000u) ++steps_since_drop_;
@@ -137,11 +146,27 @@ public:
         }
 
         if (step_proposed_draft > 0u) {
-            const uint32_t acc = std::min<uint32_t>(step_accepted_draft, step_proposed_draft);
-            const double inst_a = static_cast<double>(acc) / static_cast<double>(step_proposed_draft);
-            accept_prob_ewma_ = cfg_.accept_ewma_alpha * inst_a +
-                                (1.0 - cfg_.accept_ewma_alpha) * accept_prob_ewma_;
-            accept_prob_ewma_ = std::clamp(accept_prob_ewma_, 0.05, 0.98);
+            const uint32_t acc  = std::min<uint32_t>(step_accepted_draft, step_proposed_draft);
+            const uint32_t reqs = std::clamp<uint32_t>(active_reqs, 1u, step_proposed_draft);
+            double rej = 0.0;
+            if (step_rejects != 0xFFFFFFFFu) {
+                rej = static_cast<double>(std::min<uint32_t>(step_rejects, reqs));
+            } else if (acc < step_proposed_draft) {
+                rej = static_cast<double>(std::min<uint32_t>(reqs, step_proposed_draft - acc));
+            } else {
+                // Right-censored: all proposed drafts were accepted (0 rejections observed).
+                rej = 0.0;
+            }
+            const double d_reqs = static_cast<double>(reqs);
+            const double acc_per_req = static_cast<double>(acc) / d_reqs;
+            const double rej_per_req = rej / d_reqs;
+            const double a = cfg_.accept_ewma_alpha;
+            accept_acc_ewma_ = a * acc_per_req + (1.0 - a) * accept_acc_ewma_;
+            accept_rej_ewma_ = a * rej_per_req + (1.0 - a) * accept_rej_ewma_;
+            const double denom = accept_acc_ewma_ + accept_rej_ewma_;
+            if (denom > 1e-12) {
+                accept_prob_ewma_ = std::clamp(accept_acc_ewma_ / denom, 0.05, 0.98);
+            }
         }
     }
 
@@ -153,6 +178,8 @@ public:
 
     void set_observed_accept_prob(double accept_prob) noexcept {
         accept_prob_ewma_ = std::clamp(std::isfinite(accept_prob) ? accept_prob : cfg_.init_accept_prob, 0.05, 0.98);
+        accept_acc_ewma_  = accept_prob_ewma_;
+        accept_rej_ewma_  = 1.0 - accept_prob_ewma_;
     }
 
     // Exact coupon-collector expected distinct cold experts touched per layer for M verify rows.
@@ -214,7 +241,7 @@ public:
 
         // Per-layer GPU compute (anchored to GB10 TP=2 pure-RAM timings: M=6 ~62 ms, M=24 ~118 ms, M=48 ~168 ms):
         //   - Dense Attn + mHC + Shared + 1-hop RoCE + LM head amortized per layer
-        const double dense_attn_l_ms = 0.62 + 0.008 * static_cast<double>(m);
+        const double dense_attn_l_ms = cfg_.dense_attn_base_ms + 0.008 * static_cast<double>(m);
         //   - Routed hot MoE streaming from cudaMalloc (~238 GB/s)
         const double hot_moe_l_ms    = (hot_l * blob_mb) / cfg_.dram_bw_gbs;
         //   - Cold MoE compute (once DMA arrives, ~238-251 GB/s)
@@ -291,11 +318,14 @@ public:
             }
         }
 
-        // Build candidate K values from ladder {5, 3, 1, 0} plus ceiling_k/max_allowed_k if distinct.
-        std::array<uint32_t, 6> cands{};
+        // Build candidate K values from ladder {5, 4, 3, 2, 1, 0} plus ceiling_k/max_allowed_k if distinct.
+        const uint32_t min_k_floor = (active_reqs <= 2u && cfg_.min_k_low_c > 0u)
+            ? std::min<uint32_t>(cfg_.min_k_low_c, max_allowed_k)
+            : 0u;
+        std::array<uint32_t, 8> cands{};
         uint32_t nc = 0u;
         auto push_unique = [&](uint32_t kv) noexcept {
-            if (kv > max_allowed_k) return;
+            if (kv > max_allowed_k || kv < min_k_floor) return;
             for (uint32_t i = 0u; i < nc; ++i) {
                 if (cands[i] == kv) return;
             }
@@ -303,7 +333,7 @@ public:
         };
         push_unique(max_allowed_k);
         for (uint32_t kv : DynamicKConfig::kLadder) push_unique(kv);
-        if (nc == 0u) push_unique(0u);
+        if (nc == 0u) push_unique(min_k_floor);
 
         // NVMe-saturation guard for concurrent batches:
         // At C=1..2 with warm hit rates (p_cold <= 2.5%), keep K=5 (DSpark is 100% RAM-pinned).
@@ -479,13 +509,17 @@ public:
         h = detail::fnv_mix_u64(h, total_misses_);
         mix_f64(p_cold_ewma_);
         mix_f64(accept_prob_ewma_);
+        mix_f64(accept_acc_ewma_);
+        mix_f64(accept_rej_ewma_);
         return h;
     }
 
 private:
     DynamicKConfig cfg_{};
     double         p_cold_ewma_         = 0.02;
-    double         accept_prob_ewma_    = 0.72;
+    double         accept_prob_ewma_    = 0.80;
+    double         accept_acc_ewma_     = 0.80;
+    double         accept_rej_ewma_     = 0.20;
     bool           has_observed_misses_ = false;
     uint32_t       last_active_reqs_    = 0u;
     uint32_t       last_chosen_k_       = 5u;

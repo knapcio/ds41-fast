@@ -231,6 +231,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILE_OPS` | `0` | test only | Kernel profile |
 | `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
+| `DS41_TP2_PROFILE_NVME` | `0` | test only | TP2 NVMe proxy and prefill sweep timing summary |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |
 | `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |

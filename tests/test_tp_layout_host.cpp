@@ -585,7 +585,7 @@ static void test_feature_policy() {
               p.w1w3_pipe == prefill_moe::has_tile_kernels(768));
     }
     // wo_b writes into the send slot up to two row tiles with three ranks, and as before with any other count.
-    for (int w = 0; w <= 5; ++w) CHECK(tp::wo_b_direct_mr_max_rows(w) == (w == 3 ? 64 : 32));
+    for (int w = 0; w <= 5; ++w) CHECK(tp::wo_b_direct_mr_max_rows(w) == ((w == 3 || w == 2) ? 64 : 32));
 
     // One rank never had the multi-rank features, and still starts when one is requested.
     {

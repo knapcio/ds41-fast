@@ -1180,7 +1180,8 @@ const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept
         const DsparkLayerWeights& lw = dsp.layers[m];
         if (!lw.bound) continue;
         if (lw.shared_replicated) return "shared_replicated";
-        if (!ds41::moe_w2::c1_width(lw.experts.inter_per_rank) ||
+        if ((!ds41::moe_w2::c1_width(lw.experts.inter_per_rank) &&
+             lw.experts.inter_per_rank != ds41::moe_w2::kTp2InterPerRank) ||
             lw.shared_w1.rows != lw.experts.inter_per_rank) return "inter_dim_mismatch";
         if (((lw.experts.is_hybrid_s1) != (lw.experts.d_s1_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s3) != (lw.experts.d_s3_offs != nullptr)) ||

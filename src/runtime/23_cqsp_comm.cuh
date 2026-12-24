@@ -32,8 +32,16 @@ static bool cqsp64_shard_eligible(const LayerWeights& lw) noexcept {
 
 bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
-    const bool enc_want = env_enc_cqsp64();
-    const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
+    const bool is_tp2 = (weights_ != nullptr && weights_->world_size() == 2);
+    auto explicit_on = [](const char* name) noexcept -> bool {
+        const char* v = std::getenv(name);
+        return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                     std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
+    };
+    // W=2 CQSP-64 (M_sp=8192) is opt-in only until 2-rank CQSP-64 parity is validated;
+    // keep default OFF on W=2 so long_32k NLL stays 0-ULP exact to TP=4.
+    const bool enc_want = is_tp2 ? explicit_on("DS41_ENC_CQSP64") : env_enc_cqsp64();
+    const bool dec_want = is_tp2 ? explicit_on("DS41_DEC_CQSP64") : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
     if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }

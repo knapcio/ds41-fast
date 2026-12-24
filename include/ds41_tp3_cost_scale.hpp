@@ -31,6 +31,33 @@ struct Scale {
 
 inline constexpr Scale kThreeRanks{1.2, 1.4, 4.0 / 3.0, 1.5};
 
+// Post-Wave-A TP=2 GB10 NVMe-aware deterministic cost scale (world == 2 with NVMe offload).
+// Derived strictly from deterministic lockstep `p_cold` (ZERO wall-clock timings, BINV=1 safe!):
+//   p_cold = 0.00 (all-RAM TP=2): M=1 ~46.2 ms, marginal row ~4.2..4.8 ms, sibling ~3.56 ms
+//   p_cold = 0.02 (warm):         M=1 ~48.7 ms, marginal row ~5.4..6.0 ms, sibling ~4.27 ms
+//   p_cold = 0.05 (prose):        M=1 ~52.5 ms, marginal row ~7.0..7.8 ms, sibling ~5.34 ms
+//   p_cold = 0.10 (cold spike):   M=1 ~58.8 ms, marginal row ~9.7..10.9 ms, sibling ~7.12 ms
+inline constexpr Scale kTwoRanksBase{2.20, 2.00, 2.00, 2.00};
+
+inline Scale tp2_scale_for_p_cold(double p_cold) noexcept {
+    const double pc = (p_cold > 0.0) ? (p_cold < 0.50 ? p_cold : 0.50) : 0.0;
+    return Scale{
+        2.20 + 6.0 * pc,
+        2.00 + 25.0 * pc,
+        2.00 + 20.0 * pc,
+        2.00,
+    };
+}
+
+// Opt-out via DS41_TP2_COST_SCALE=0 (default ON when world == 2 && tp2_offload).
+inline Scale tp2_scale_from_env(int world, bool tp2_offload = true, double p_cold = 0.02) noexcept {
+    if (world != 2 || !tp2_offload) return Scale{};
+    if (const char* v = std::getenv("DS41_TP2_COST_SCALE"); v && *v && std::strcmp(v, "0") == 0) {
+        return Scale{};
+    }
+    return tp2_scale_for_p_cold(p_cold);
+}
+
 inline Scale from_env(int world) noexcept {
     const char* v = std::getenv("DS41_TP3_COST_SCALE");
     return world == 3 && v && std::strcmp(v, "1") == 0 ? kThreeRanks : Scale{};

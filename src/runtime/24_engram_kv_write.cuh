@@ -416,6 +416,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
         const int wg_rows = lw.comp_wgate.rows;
         const bool use_local_pair_356b =
+            enc_cqsp64_enabled_ &&
             env_enc_cqsp64() &&
             lw.comp_wgate.valid() && wg_rows > 0 &&
             (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&

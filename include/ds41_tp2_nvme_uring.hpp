@@ -56,7 +56,7 @@ namespace ds41::tp2 {
 // GB10 NVMe Constants, Generation Tagging & Architecture Barriers
 // ============================================================================
 
-inline constexpr uint32_t kRingEntries           = 256u;
+inline constexpr uint32_t kRingEntries           = 1024u;
 inline constexpr uint32_t kApstKeepaliveMs       = 7u;   // Strictly < 25 ms Stage-1 APST cliff!
 inline constexpr uint32_t kMinApstKeepaliveMs    = 5u;
 inline constexpr uint32_t kMaxApstKeepaliveMs    = 10u;
@@ -426,6 +426,22 @@ enum class NvmePriority : uint8_t {
     P3_KvL2                = 3u, // Deferred Writeback: NVMe KV L2 stores (write_qd=2, paused on expert demand)
 };
 
+// Distinguishes non-fatal preemption/deferral of background P2/P3/Lookahead work
+// from critical-path Fatal faults so a deferred arbiter wait NEVER poisons `ring_faulted_`!
+enum class ArbiterAcquireStatus : uint8_t {
+    Acquired   = 0u,
+    WouldBlock = 1u, // Non-fatal preemption/deferral (P2/P3/Lookahead)
+    Fatal      = 2u, // Critical-path timeout, invalid cap, or already-faulted ring
+};
+
+inline constexpr bool is_background_preemptible(NvmePriority prio) noexcept {
+    return prio == NvmePriority::P2_L14Engram_Lookahead || prio == NvmePriority::P3_KvL2;
+}
+
+inline constexpr bool is_background_preemptible(IoPriority prio) noexcept {
+    return prio == IoPriority::Lookahead;
+}
+
 class NvmeArbiter {
 public:
     static constexpr uint32_t kMaxInflightMdts         = 128u; // Legacy single-ring 16 MiB cap (preserved for Stage A)
@@ -603,6 +619,20 @@ public:
         if (!try_add_total_bytes(bytes)) return false;
         inflight_p0_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
         return true;
+    }
+
+    ArbiterAcquireStatus try_acquire_bytes_status(NvmePriority prio, uint64_t bytes) noexcept {
+        if (bytes == 0ULL) return ArbiterAcquireStatus::Acquired;
+        if (bytes > kBlkMqMaxInflightBytes) return ArbiterAcquireStatus::Fatal;
+        if (try_acquire_bytes(prio, bytes)) return ArbiterAcquireStatus::Acquired;
+        return ArbiterAcquireStatus::WouldBlock;
+    }
+
+    ArbiterAcquireStatus try_acquire_status(IoPriority prio, uint32_t mdts_units) noexcept {
+        if (mdts_units == 0u) return ArbiterAcquireStatus::Acquired;
+        if (mdts_units > kMaxInflightMdts) return ArbiterAcquireStatus::Fatal;
+        if (try_acquire(prio, mdts_units)) return ArbiterAcquireStatus::Acquired;
+        return ArbiterAcquireStatus::WouldBlock;
     }
 
     void release_bytes(NvmePriority prio, uint64_t bytes) noexcept {
@@ -870,11 +900,53 @@ private:
 enum class StripePolicy : uint8_t {
     // Splits every read strictly into <= max_sqe_bytes (128 KiB MDTS).
     // For a 9.000 MiB TP=2 expert, produces exactly 72 x 128 KiB = 9 x 8 SQEs!
-    Mdts128K = 0u,
+    Mdts128K  = 0u,
     // k=1 -> 72 x 128 KiB, k=2 -> 2 x 24 x 384 KiB (48 SQEs), k>=3 -> 8 x 1,152 KiB/expert
     // (always exact 128 KiB MDTS multiples AND always exact mod-8!).
-    Adaptive = 1u,
+    Adaptive  = 1u,
+    // Single large O_DIRECT SQE per ExpertReadOp up to kMaxSqeBytes (1x6 MiB W13,
+    // 1x3 MiB W2, 1x9 MiB prefill). Linux blk-mq splits into 48/24/72 hardware 128 KiB
+    // BIOs automatically -> 11.44-12.91 GB/s on GB10 NVMe (>2.1x faster than Mdts128K),
+    // and requires zero mod-8 dummy 4 KiB padding SQEs!
+    LargeRole = 2u,
 };
+
+inline const char* stripe_policy_name(StripePolicy p) noexcept {
+    switch (p) {
+        case StripePolicy::Mdts128K:  return "mdts128k";
+        case StripePolicy::Adaptive:  return "adaptive";
+        case StripePolicy::LargeRole: return "large";
+        default:                      return "unknown";
+    }
+}
+
+inline StripePolicy parse_stripe_policy(const char* val, StripePolicy fallback = StripePolicy::LargeRole) noexcept {
+    if (!val || val[0] == '\0') return fallback;
+    auto eq_ci = [](const char* a, const char* b) noexcept -> bool {
+        while (*a && *b) {
+            char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+            if (ca != cb) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (eq_ci(val, "large") || eq_ci(val, "large_role") || eq_ci(val, "largerole")) {
+        return StripePolicy::LargeRole;
+    }
+    if (eq_ci(val, "adaptive")) {
+        return StripePolicy::Adaptive;
+    }
+    if (eq_ci(val, "mdts128k") || eq_ci(val, "128k") || eq_ci(val, "mdts")) {
+        return StripePolicy::Mdts128K;
+    }
+    return fallback;
+}
+
+inline StripePolicy resolve_stripe_policy_env(StripePolicy fallback = StripePolicy::LargeRole) noexcept {
+    return parse_stripe_policy(std::getenv("DS41_TP2_NVME_STRIPE_POLICY"), fallback);
+}
 
 struct ExpertReadOp {
     uint64_t file_offset = 0ULL;
@@ -925,7 +997,9 @@ inline bool plan_expert_read_sqes(
     if (!ops) return false;
 
     uint32_t stripe_bytes = mdts_bytes;
-    if (stripe_policy == StripePolicy::Adaptive) {
+    if (stripe_policy == StripePolicy::LargeRole) {
+        stripe_bytes = kMaxSqeBytes;            // 1 SQE per op up to kMaxSqeBytes (blk-mq splits into 128 KiB BIOs)
+    } else if (stripe_policy == StripePolicy::Adaptive) {
         if (count == 1u) {
             stripe_bytes = mdts_bytes;          // 128 KiB -> 72 SQEs for 9 MiB (9 x 8)
         } else if (count == 2u) {
@@ -961,7 +1035,8 @@ inline bool plan_expert_read_sqes(
 
     const uint32_t real_cnt = static_cast<uint32_t>(out_sqes.size());
     uint32_t pad_cnt = 0u;
-    if (pad_mod8_enabled && pad_buf != nullptr && real_cnt > 0u && real_cnt < ring_entries) {
+    const bool do_pad = pad_mod8_enabled && (stripe_policy != StripePolicy::LargeRole);
+    if (do_pad && pad_buf != nullptr && real_cnt > 0u && real_cnt < ring_entries) {
         pad_cnt = pad_count_mod8(real_cnt, ring_entries);
         for (uint32_t p = 0u; p < pad_cnt; ++p) {
             UringReadSqe sqe{};
@@ -1335,7 +1410,7 @@ private:
 
 struct Tp2NvmeEngineConfig {
     UringBackendConfig backend_cfg{};
-    StripePolicy       stripe_policy              = StripePolicy::Mdts128K;
+    StripePolicy       stripe_policy              = resolve_stripe_policy_env(StripePolicy::LargeRole);
     uint32_t           mdts_bytes                 = kMdtsBytes;
     bool               pad_mod8_enabled           = true;
     uint32_t           apst_keepalive_ms          = kApstKeepaliveMs;       // Clamped to [5, 10] ms
@@ -1345,16 +1420,18 @@ struct Tp2NvmeEngineConfig {
 };
 
 struct Tp2NvmeEngineStats {
-    uint64_t sync_batches        = 0ULL;
-    uint64_t role_major_batches  = 0ULL;
-    uint64_t w13_phases_done     = 0ULL;
-    uint64_t w2_phases_done      = 0ULL;
-    uint64_t async_batches       = 0ULL;
-    uint64_t experts_read        = 0ULL;
-    uint64_t sqes_submitted      = 0ULL;
-    uint64_t pad_sqes_submitted  = 0ULL;
-    uint64_t bytes_read          = 0ULL;
-    uint64_t keepalive_ticks     = 0ULL;
+    uint64_t sync_batches              = 0ULL;
+    uint64_t role_major_batches        = 0ULL;
+    uint64_t combined_role_major_batches = 0ULL;
+    uint64_t w13_phases_done           = 0ULL;
+    uint64_t w2_phases_done            = 0ULL;
+    uint64_t async_batches             = 0ULL;
+    uint64_t experts_read              = 0ULL;
+    uint64_t sqes_submitted            = 0ULL;
+    uint64_t pad_sqes_submitted        = 0ULL;
+    uint64_t bytes_read                = 0ULL;
+    uint64_t keepalive_ticks           = 0ULL;
+    uint64_t arbiter_would_block       = 0ULL;
 };
 
 struct AsyncReadFlight {
@@ -1488,6 +1565,18 @@ public:
         return static_cast<NvmeFaultCode>(last_fault_code_.load(std::memory_order_acquire));
     }
 
+    ArbiterAcquireStatus last_arbiter_status() const noexcept {
+        return static_cast<ArbiterAcquireStatus>(last_arbiter_status_.load(std::memory_order_acquire));
+    }
+
+    NvmeArbiter* arbiter() const noexcept {
+        return arbiter_;
+    }
+
+    const Tp2NvmeEngineConfig& config() const noexcept {
+        return cfg_;
+    }
+
     bool is_ready() const noexcept {
         std::lock_guard<std::mutex> lk(io_mu_);
         return !ring_faulted_.load(std::memory_order_acquire) && backend_ && backend_->is_open();
@@ -1576,11 +1665,8 @@ public:
         }
 
         const uint64_t total_role_bytes = static_cast<uint64_t>(w13_block_bytes) + static_cast<uint64_t>(w2_block_bytes);
-        w13_ops_scratch_.clear();
-        w2_ops_scratch_.clear();
-        w13_ops_scratch_.reserve(count);
-        w2_ops_scratch_.reserve(count);
-
+        sorted_ops_scratch_.clear();
+        sorted_ops_scratch_.reserve(count);
         for (uint32_t i = 0u; i < count; ++i) {
             const auto& op = ops[i];
             if (op.byte_len < total_role_bytes || !op.dst ||
@@ -1589,6 +1675,25 @@ public:
                 latch_fault_locked(NvmeFaultCode::BadAlign);
                 return false;
             }
+            sorted_ops_scratch_.push_back(op);
+        }
+
+        // LBA-sort ops by file_offset ascending before building W13 and W2 ops so NVMe
+        // sequential read-ahead and blk-mq dispatch stay monotonically ordered!
+        if (sorted_ops_scratch_.size() > 1u) {
+            std::sort(sorted_ops_scratch_.begin(), sorted_ops_scratch_.end(),
+                      [](const ExpertReadOp& a, const ExpertReadOp& b) noexcept {
+                          if (a.file_offset != b.file_offset) return a.file_offset < b.file_offset;
+                          return a.slot_tag < b.slot_tag;
+                      });
+        }
+
+        w13_ops_scratch_.clear();
+        w2_ops_scratch_.clear();
+        w13_ops_scratch_.reserve(count);
+        w2_ops_scratch_.reserve(count);
+
+        for (const auto& op : sorted_ops_scratch_) {
             auto* base_ptr = static_cast<uint8_t*>(op.dst);
             ExpertReadOp w13{};
             w13.file_offset = op.file_offset;
@@ -1607,7 +1712,231 @@ public:
             w2_ops_scratch_.push_back(w2);
         }
 
-        // Phase 0: Role-0 W13 (`6.000 MiB = 48 x 128 KiB = 6 x 8` mod-8 SQEs/expert) at `P0_W13`!
+        // Continuous Zero-Bubble W13+W2 Single-io_uring_enter Pipeline:
+        // When all W13 + W2 SQEs fit in ring_entries AND total_bytes <= 96 MiB blk-mq ceiling
+        // (holds for ALL decode batches <= 10 experts), submit W13 (gen_w13) AND W2 (gen_w2)
+        // in ONE io_uring_enter and fire on_w13_ready() the microsecond W13 finishes while W2
+        // is ALREADY in flight on NVMe! Falls back cleanly to 2-phase waves if larger.
+        const uint32_t qd          = backend_->ring_entries();
+        const uint32_t gen_w13     = alloc_generation_locked();
+        const uint32_t gen_w2      = alloc_generation_locked();
+        const uint64_t w13_bytes   = static_cast<uint64_t>(count) * static_cast<uint64_t>(w13_block_bytes);
+        const uint64_t w2_bytes    = static_cast<uint64_t>(count) * static_cast<uint64_t>(w2_block_bytes);
+        const uint64_t total_bytes = w13_bytes + w2_bytes;
+
+        uint32_t w13_real = 0u, w13_pad = 0u;
+        uint32_t w2_real  = 0u, w2_pad  = 0u;
+        if (!plan_expert_read_sqes(w13_ops_scratch_.data(), count, gen_w13, cfg_.stripe_policy,
+                                   cfg_.mdts_bytes, /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   sqe_scratch_, &w13_real, &w13_pad) ||
+            !plan_expert_read_sqes(w2_ops_scratch_.data(), count, gen_w2, cfg_.stripe_policy,
+                                   cfg_.mdts_bytes, /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   w2_sqe_scratch_, &w2_real, &w2_pad)) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+
+        const uint32_t combined_real = w13_real + w2_real;
+        const bool need_pad = cfg_.pad_mod8_enabled &&
+                              (cfg_.stripe_policy != StripePolicy::LargeRole) &&
+                              (pad_buf_ptr_ != nullptr);
+        const uint32_t combined_pad  = need_pad ? pad_count_mod8(combined_real, qd) : 0u;
+        const uint32_t combined_sqes = combined_real + combined_pad;
+
+        if (combined_real > 0u && combined_sqes <= qd && total_bytes <= kBlkMqMaxInflightBytes) {
+            wave_scratch_.clear();
+            wave_scratch_.reserve(combined_sqes);
+            wave_scratch_.insert(wave_scratch_.end(), sqe_scratch_.begin(), sqe_scratch_.end());
+            wave_scratch_.insert(wave_scratch_.end(), w2_sqe_scratch_.begin(), w2_sqe_scratch_.end());
+            for (uint32_t p = 0u; p < combined_pad; ++p) {
+                UringReadSqe ps{};
+                ps.file_offset = 0ULL;
+                ps.dst         = pad_buf_ptr_;
+                ps.len         = kPageBytes;
+                ps.buf_index   = pad_buf_index_;
+                ps.user_data   = kPadTag;
+                ps.is_pad      = true;
+                wave_scratch_.push_back(ps);
+            }
+
+            // Hold P0_W13 priority while W13 is pending/in-flight; release w13_bytes + p0_waiting
+            // the microsecond W13 completes so P1 L1 Engram can proceed while W2 finishes, while
+            // w2_bytes remains charged (blocking P2/P3) until W2 finishes.
+            struct CombinedArbGuard {
+                NvmeArbiter* arb        = nullptr;
+                bool         p0_entered = false;
+                uint64_t     held_bytes = 0ULL;
+
+                void release_w13(uint64_t w13_b) noexcept {
+                    if (!arb) return;
+                    const uint64_t rel = std::min<uint64_t>(held_bytes, w13_b);
+                    if (rel > 0ULL) {
+                        arb->release_bytes(NvmePriority::P0_W13, rel);
+                        held_bytes -= rel;
+                    }
+                    if (p0_entered) {
+                        arb->exit_p0_w13();
+                        p0_entered = false;
+                    }
+                }
+                void release_all() noexcept {
+                    if (!arb) return;
+                    if (held_bytes > 0ULL) {
+                        arb->release_bytes(NvmePriority::P0_W13, held_bytes);
+                        held_bytes = 0ULL;
+                    }
+                    if (p0_entered) {
+                        arb->exit_p0_w13();
+                        p0_entered = false;
+                    }
+                }
+                ~CombinedArbGuard() noexcept { release_all(); }
+            } arb_guard{arbiter_, false, 0ULL};
+
+            if (arbiter_) {
+                arbiter_->enter_p0_w13();
+                arb_guard.p0_entered = true;
+                const ArbiterAcquireStatus ast = acquire_arbiter_prio_blocking(NvmePriority::P0_W13, total_bytes);
+                last_arbiter_status_.store(static_cast<uint8_t>(ast), std::memory_order_release);
+                if (ast != ArbiterAcquireStatus::Acquired) {
+                    arb_guard.release_all();
+                    latch_fault_locked(NvmeFaultCode::Timeout);
+                    return false;
+                }
+                arb_guard.held_bytes = total_bytes;
+            }
+
+            NvmeFaultCode fault = NvmeFaultCode::None;
+            if (!backend_->submit_sqes(wave_scratch_.data(), combined_sqes, fault)) {
+                arb_guard.release_all();
+                latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+                return false;
+            }
+
+            uint32_t w13_rem      = w13_real;
+            uint32_t w2_rem       = w2_real;
+            uint32_t pad_rem      = combined_pad;
+            bool     w13_notified = false;
+            uint64_t verified_bytes = 0ULL;
+
+            const uint64_t eff_timeout_ms = (cfg_.backend_cfg.enter_timeout_ms > 0u)
+                                                ? static_cast<uint64_t>(cfg_.backend_cfg.enter_timeout_ms)
+                                                : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
+            const uint64_t deadline_ns = steady_now_ns() + eff_timeout_ms * 1000000ULL;
+
+            while (w13_rem > 0u || w2_rem > 0u || pad_rem > 0u) {
+                if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+                    arb_guard.release_all();
+                    latch_fault_locked(NvmeFaultCode::RingClosed);
+                    return false;
+                }
+
+                // While W13 is still pending, cap zero-syscall poll at w13_rem so we fire
+                // on_w13_ready() at the earliest possible CQE boundary without over-reaping W2.
+                const uint32_t total_rem = w13_rem + w2_rem + pad_rem;
+                const uint32_t reap_cap  = (w13_rem > 0u) ? w13_rem : total_rem;
+
+                if (!backend_->poll_cqes(reap_cap, cqe_scratch_, fault)) {
+                    arb_guard.release_all();
+                    last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+                    latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+                    return false;
+                }
+                if (cqe_scratch_.empty()) {
+                    if (!backend_->wait_cqes(1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
+                        arb_guard.release_all();
+                        last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+                        latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::Timeout);
+                        return false;
+                    }
+                    if (cqe_scratch_.empty()) {
+                        if (steady_now_ns() >= deadline_ns) {
+                            arb_guard.release_all();
+                            latch_fault_locked(NvmeFaultCode::Timeout);
+                            return false;
+                        }
+                        cpu_relax();
+                        continue;
+                    }
+                }
+
+                for (const auto& cqe : cqe_scratch_) {
+                    if (user_data_is_pad(cqe.user_data)) {
+                        if (pad_rem == 0u) {
+                            arb_guard.release_all();
+                            latch_fault_locked(NvmeFaultCode::ForeignCqe);
+                            return false;
+                        }
+                        --pad_rem;
+                        continue;
+                    }
+
+                    const uint32_t g       = user_data_gen(cqe.user_data);
+                    const uint32_t exp_len = user_data_payload(cqe.user_data);
+                    if (g != gen_w13 && g != gen_w2) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::ForeignCqe);
+                        return false;
+                    }
+                    if (cqe.res < 0) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::IoError);
+                        return false;
+                    }
+                    if (static_cast<uint32_t>(cqe.res) != exp_len) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::ShortRead);
+                        return false;
+                    }
+
+                    if (g == gen_w13) {
+                        if (w13_rem == 0u) {
+                            arb_guard.release_all();
+                            latch_fault_locked(NvmeFaultCode::ForeignCqe);
+                            return false;
+                        }
+                        --w13_rem;
+                        verified_bytes += static_cast<uint64_t>(cqe.res);
+                        if (w13_rem == 0u && !w13_notified) {
+                            // All W13 CQEs verified! Release W13 budget, emit ARM64 dmb osh,
+                            // and wake GPU immediately while W2 SQEs are ALREADY in flight!
+                            arb_guard.release_w13(w13_bytes);
+                            host_to_gpu_dma_fence();
+                            ++stats_.w13_phases_done;
+                            w13_notified = true;
+                            if (on_w13_ready) {
+                                on_w13_ready();
+                            }
+                        }
+                    } else {
+                        if (w2_rem == 0u) {
+                            arb_guard.release_all();
+                            latch_fault_locked(NvmeFaultCode::ForeignCqe);
+                            return false;
+                        }
+                        --w2_rem;
+                        verified_bytes += static_cast<uint64_t>(cqe.res);
+                    }
+                }
+            }
+
+            arb_guard.release_all();
+            last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+            host_to_gpu_dma_fence();
+
+            stats_.sqes_submitted              += combined_sqes;
+            stats_.pad_sqes_submitted          += combined_pad;
+            stats_.bytes_read                  += verified_bytes;
+            ++stats_.w2_phases_done;
+            ++stats_.role_major_batches;
+            ++stats_.combined_role_major_batches;
+            ++stats_.sync_batches;
+            stats_.experts_read                += count;
+            return true;
+        }
+
+        // Large-batch fallback (> qd or > 96 MiB blk-mq ceiling): two-phase wave submission
+        // strictly preserving <= 96 MiB inflight ceiling.
         {
             NvmeArbiter::P0W13Guard p0_guard(arbiter_);
             if (!execute_sync_role_waves_locked(
@@ -1624,7 +1953,7 @@ public:
             on_w13_ready();
         }
 
-        // Phase 1: Role-1 W2 (`3.000 MiB = 24 x 128 KiB = 3 x 8` mod-8 SQEs/expert) at `P1_W2_L1Engram`!
+        // Phase 1: Role-1 W2 at `P1_W2_L1Engram`!
         if (!execute_sync_role_waves_locked(
                 w2_ops_scratch_.data(), static_cast<uint32_t>(w2_ops_scratch_.size()),
                 NvmePriority::P1_W2_L1Engram, /*use_decode_spin=*/true)) {
@@ -1634,6 +1963,50 @@ public:
         host_to_gpu_dma_fence();
         ++stats_.w2_phases_done;
         ++stats_.role_major_batches;
+        ++stats_.sync_batches;
+        stats_.experts_read += count;
+        return true;
+    }
+
+    // Synchronous read under explicit 4-priority NvmeArbiter class (`P0_W13`..`P3_KvL2`).
+    // For background preemptible priorities (`P2_L14Engram_Lookahead`, `P3_KvL2`), arbiter
+    // preemption returns `false` with `last_arbiter_status() == WouldBlock` and NEVER
+    // latches `ring_faulted_`!
+    bool read_experts_prio_sync(
+        const ExpertReadOp* ops,
+        uint32_t count,
+        NvmePriority prio
+    ) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+            latch_fault_locked(NvmeFaultCode::RingClosed);
+            return false;
+        }
+        if (count == 0u) return true;
+        if (!ops) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+        if (flight_.active) {
+            if (!drain_inflight_locked(/*blocking=*/true)) return false;
+            if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
+                return false;
+            }
+        }
+        sorted_ops_scratch_.assign(ops, ops + count);
+        if (sorted_ops_scratch_.size() > 1u) {
+            std::sort(sorted_ops_scratch_.begin(), sorted_ops_scratch_.end(),
+                      [](const ExpertReadOp& a, const ExpertReadOp& b) noexcept {
+                          if (a.file_offset != b.file_offset) return a.file_offset < b.file_offset;
+                          return a.slot_tag < b.slot_tag;
+                      });
+        }
+        const bool use_decode_spin = (prio == NvmePriority::P0_W13 || prio == NvmePriority::P1_W2_L1Engram);
+        if (!execute_sync_role_waves_locked(
+                sorted_ops_scratch_.data(), count, prio, use_decode_spin)) {
+            return false;
+        }
+        host_to_gpu_dma_fence();
         ++stats_.sync_batches;
         stats_.experts_read += count;
         return true;
@@ -1712,7 +2085,8 @@ public:
             }
 
             uint32_t wave_pad = 0u;
-            if (cfg_.pad_mod8_enabled && pad_buf_ptr_ != nullptr && chunk < qd) {
+            if (cfg_.pad_mod8_enabled && cfg_.stripe_policy != StripePolicy::LargeRole &&
+                pad_buf_ptr_ != nullptr && chunk < qd) {
                 wave_pad = pad_count_mod8(chunk, qd);
                 for (uint32_t p = 0u; p < wave_pad; ++p) {
                     UringReadSqe ps{};
@@ -1729,7 +2103,14 @@ public:
             const uint32_t total_wave = chunk + wave_pad;
             uint32_t acquired_weight = 0u;
             if (arbiter_) {
-                if (!acquire_arbiter_blocking(priority, wave_mdts, acquired_weight)) {
+                const ArbiterAcquireStatus ast = acquire_arbiter_blocking(priority, wave_mdts, acquired_weight);
+                last_arbiter_status_.store(static_cast<uint8_t>(ast), std::memory_order_release);
+                if (ast == ArbiterAcquireStatus::WouldBlock) {
+                    // Non-fatal preemption/deferral of background Lookahead: NEVER latch ring_faulted_!
+                    ++stats_.arbiter_would_block;
+                    return false;
+                }
+                if (ast != ArbiterAcquireStatus::Acquired) {
                     latch_fault_locked(NvmeFaultCode::Timeout);
                     return false;
                 }
@@ -1831,7 +2212,8 @@ public:
                 sqe_scratch_.push_back(s);
                 ++real_sqes;
             }
-            if (cfg_.pad_mod8_enabled && pad_buf_ptr_ != nullptr && real_sqes < qd) {
+            if (cfg_.pad_mod8_enabled && cfg_.stripe_policy != StripePolicy::LargeRole &&
+                pad_buf_ptr_ != nullptr && real_sqes < qd) {
                 pad_sqes = pad_count_mod8(real_sqes, qd);
                 for (uint32_t p = 0u; p < pad_sqes; ++p) {
                     UringReadSqe ps{};
@@ -1862,8 +2244,13 @@ public:
         if (arbiter_) {
             if (!arbiter_->try_acquire(priority, mdts_units)) {
                 // Non-fatal arbiter rejection for subordinate Lookahead / busy prefill!
+                last_arbiter_status_.store(static_cast<uint8_t>(ArbiterAcquireStatus::WouldBlock),
+                                           std::memory_order_release);
+                ++stats_.arbiter_would_block;
                 return false;
             }
+            last_arbiter_status_.store(static_cast<uint8_t>(ArbiterAcquireStatus::Acquired),
+                                       std::memory_order_release);
         }
 
         NvmeFaultCode fault = NvmeFaultCode::None;
@@ -1929,11 +2316,22 @@ private:
         return g;
     }
 
-    bool acquire_arbiter_prio_blocking(
+    ArbiterAcquireStatus acquire_arbiter_prio_blocking(
         NvmePriority prio,
         uint64_t bytes
     ) noexcept {
-        if (!arbiter_ || bytes == 0ULL) return true;
+        if (!arbiter_ || bytes == 0ULL) return ArbiterAcquireStatus::Acquired;
+        if (ring_faulted_.load(std::memory_order_acquire)) return ArbiterAcquireStatus::Fatal;
+        if (bytes > NvmeArbiter::kBlkMqMaxInflightBytes) return ArbiterAcquireStatus::Fatal;
+
+        // Background preemptible priorities (P2 lookahead, P3 KV-L2) MUST NEVER block
+        // into a Fatal timeout or poison `ring_faulted_` when preempted by P0/P1!
+        if (is_background_preemptible(prio)) {
+            return arbiter_->try_acquire_bytes(prio, bytes)
+                       ? ArbiterAcquireStatus::Acquired
+                       : ArbiterAcquireStatus::WouldBlock;
+        }
+
         const uint64_t timeout_ms = (cfg_.arbiter_timeout_ms > 0u)
                                         ? static_cast<uint64_t>(cfg_.arbiter_timeout_ms)
                                         : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
@@ -1941,11 +2339,11 @@ private:
 
         uint32_t iter = 0u;
         while (true) {
-            if (ring_faulted_.load(std::memory_order_acquire)) return false;
+            if (ring_faulted_.load(std::memory_order_acquire)) return ArbiterAcquireStatus::Fatal;
             if (arbiter_->try_acquire_bytes(prio, bytes)) {
-                return true;
+                return ArbiterAcquireStatus::Acquired;
             }
-            if (steady_now_ns() >= deadline_ns) return false;
+            if (steady_now_ns() >= deadline_ns) return ArbiterAcquireStatus::Fatal;
             if (iter < 256u) {
                 cpu_relax();
             } else {
@@ -1956,8 +2354,8 @@ private:
         }
     }
 
-    // Shared wave-submission loop for Role-Major W13 (`P0_W13`) and W2 (`P1_W2_L1Engram`)
-    // strictly enforcing `<= 96 MiB` (`768 x 128 KiB`) `blk-mq` inflight ceiling & mod-8 padding!
+    // Shared wave-submission loop for Role-Major W13 (`P0_W13`), W2 (`P1_W2_L1Engram`), and
+    // priority-aware reads, strictly enforcing `<= 96 MiB` (`768 x 128 KiB`) `blk-mq` inflight ceiling!
     bool execute_sync_role_waves_locked(
         const ExpertReadOp* ops,
         uint32_t count,
@@ -1968,8 +2366,7 @@ private:
         const uint32_t gen = alloc_generation_locked();
         uint32_t real_sqes = 0u;
         uint32_t pad_sqes  = 0u;
-        // Role-Major always splits at exact MDTS (128 KiB): W13 = 48 (6x8), W2 = 24 (3x8)!
-        if (!plan_expert_read_sqes(ops, count, gen, StripePolicy::Mdts128K, cfg_.mdts_bytes,
+        if (!plan_expert_read_sqes(ops, count, gen, cfg_.stripe_policy, cfg_.mdts_bytes,
                                    /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
                                    sqe_scratch_, &real_sqes, &pad_sqes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
@@ -1978,7 +2375,9 @@ private:
         if (real_sqes == 0u) return true;
 
         const uint32_t raw_wave_cap = (qd >= kIrqModulus) ? (qd - (qd % kIrqModulus)) : qd;
-        const uint64_t wave_byte_cap = kBlkMqMaxInflightBytes; // Strictly <= 96 MiB!
+        const uint64_t wave_byte_cap = (prio == NvmePriority::P2_L14Engram_Lookahead)
+                                           ? NvmeArbiter::kP2LookaheadMaxBytes
+                                           : kBlkMqMaxInflightBytes;
         size_t pos = 0u;
         while (pos < sqe_scratch_.size()) {
             if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
@@ -2004,7 +2403,8 @@ private:
             }
 
             uint32_t wave_pad = 0u;
-            if (cfg_.pad_mod8_enabled && pad_buf_ptr_ != nullptr && chunk < qd) {
+            if (cfg_.pad_mod8_enabled && cfg_.stripe_policy != StripePolicy::LargeRole &&
+                pad_buf_ptr_ != nullptr && chunk < qd) {
                 wave_pad = pad_count_mod8(chunk, qd);
                 for (uint32_t p = 0u; p < wave_pad; ++p) {
                     UringReadSqe ps{};
@@ -2020,7 +2420,14 @@ private:
 
             const uint32_t total_wave = chunk + wave_pad;
             if (arbiter_) {
-                if (!acquire_arbiter_prio_blocking(prio, wave_bytes)) {
+                const ArbiterAcquireStatus ast = acquire_arbiter_prio_blocking(prio, wave_bytes);
+                last_arbiter_status_.store(static_cast<uint8_t>(ast), std::memory_order_release);
+                if (ast == ArbiterAcquireStatus::WouldBlock) {
+                    // Non-fatal preemption/deferral of P2/P3 background work: NEVER latch ring_faulted_!
+                    ++stats_.arbiter_would_block;
+                    return false;
+                }
+                if (ast != ArbiterAcquireStatus::Acquired) {
                     latch_fault_locked(NvmeFaultCode::Timeout);
                     return false;
                 }
@@ -2057,16 +2464,26 @@ private:
         return true;
     }
 
-    bool acquire_arbiter_blocking(
+    ArbiterAcquireStatus acquire_arbiter_blocking(
         IoPriority prio,
         uint32_t mdts_units,
         uint32_t& out_acquired_weight
     ) noexcept {
         out_acquired_weight = 0u;
-        if (!arbiter_) return true;
+        if (!arbiter_) return ArbiterAcquireStatus::Acquired;
+        if (ring_faulted_.load(std::memory_order_acquire)) return ArbiterAcquireStatus::Fatal;
         const uint32_t weight_cap = NvmeArbiter::kMaxInflightMdts - NvmeArbiter::kEngramReservedMdts;
         const uint32_t req = std::min<uint32_t>(mdts_units, weight_cap);
-        if (req == 0u) return true;
+        if (req == 0u) return ArbiterAcquireStatus::Acquired;
+
+        // Background speculative Lookahead MUST return WouldBlock (non-fatal) when preempted!
+        if (is_background_preemptible(prio)) {
+            if (arbiter_->try_acquire(prio, req)) {
+                out_acquired_weight = req;
+                return ArbiterAcquireStatus::Acquired;
+            }
+            return ArbiterAcquireStatus::WouldBlock;
+        }
 
         const uint64_t timeout_ms = (cfg_.arbiter_timeout_ms > 0u)
                                         ? static_cast<uint64_t>(cfg_.arbiter_timeout_ms)
@@ -2075,12 +2492,12 @@ private:
 
         uint32_t iter = 0u;
         while (true) {
-            if (ring_faulted_.load(std::memory_order_acquire)) return false;
+            if (ring_faulted_.load(std::memory_order_acquire)) return ArbiterAcquireStatus::Fatal;
             if (arbiter_->try_acquire(prio, req)) {
                 out_acquired_weight = req;
-                return true;
+                return ArbiterAcquireStatus::Acquired;
             }
-            if (steady_now_ns() >= deadline_ns) return false;
+            if (steady_now_ns() >= deadline_ns) return ArbiterAcquireStatus::Fatal;
             if (iter < 256u) {
                 cpu_relax();
             } else {
@@ -2270,14 +2687,17 @@ private:
     AsyncReadFlight                    flight_{};
     Tp2NvmeEngineStats                 stats_{};
     std::vector<UringReadSqe>          sqe_scratch_;
+    std::vector<UringReadSqe>          w2_sqe_scratch_;
     std::vector<UringReadSqe>          wave_scratch_;
     std::vector<UringCqe>              cqe_scratch_;
+    std::vector<ExpertReadOp>          sorted_ops_scratch_;
     std::vector<ExpertReadOp>          w13_ops_scratch_;
     std::vector<ExpertReadOp>          w2_ops_scratch_;
 
     std::atomic<bool>                  ring_faulted_{false};
     std::atomic<bool>                  buffers_quarantined_{false};
     std::atomic<uint32_t>              last_fault_code_{0u};
+    std::atomic<uint8_t>               last_arbiter_status_{0u};
     std::atomic<uint64_t>              last_io_ns_{0ULL};
 
     mutable std::mutex                 keepalive_mu_;

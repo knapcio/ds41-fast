@@ -1248,13 +1248,17 @@ bool Ds41Tp4Runtime::init(
                         return false;
                     }
                     mhc_shard_attn_ = true;
+                    const bool tp2_mhc = (weights_->world_size() == 2);
                     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=1 (attention only; splits %d..%d, %zu B/row/rank)\n",
                                  weights_->rank(),
-                                 tp3_mhc_balance_ ? 4 * msh::tp3_first_sum(weights_->rank()) : msh::rank_split_begin(weights_->rank()),
-                                 tp3_mhc_balance_ ? 4 * (msh::tp3_first_sum(weights_->rank()) + msh::tp3_sums(weights_->rank())) - 1
-                                                  : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1,
-                                 tp3_mhc_balance_ ? static_cast<size_t>(msh::kCols * msh::tp3_sums(weights_->rank())) * sizeof(float)
-                                                  : msh::kPayloadBytesPerRow);
+                                 tp2_mhc ? 4 * msh::tp2_first_sum(weights_->rank())
+                                         : (tp3_mhc_balance_ ? 4 * msh::tp3_first_sum(weights_->rank()) : msh::rank_split_begin(weights_->rank())),
+                                 tp2_mhc ? 4 * (msh::tp2_first_sum(weights_->rank()) + msh::kTp2Sums) - 1
+                                         : (tp3_mhc_balance_ ? 4 * (msh::tp3_first_sum(weights_->rank()) + msh::tp3_sums(weights_->rank())) - 1
+                                                             : msh::rank_split_begin(weights_->rank()) + msh::kSplitsPerRank - 1),
+                                 tp2_mhc ? msh::kTp2PayloadBytesPerRow
+                                         : (tp3_mhc_balance_ ? static_cast<size_t>(msh::kCols * msh::tp3_sums(weights_->rank())) * sizeof(float)
+                                                             : msh::kPayloadBytesPerRow));
                 }
             }
         }
@@ -2252,11 +2256,15 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
     const uint32_t avg_cap = tp2_stage_a::resolve_tp2_avg_cap(std::getenv("DS41_TP2_AVG_CAP"));
     tp2_staging_slots_      = tp2_stage_a::resolve_tp2_staging_slots(
         std::getenv("DS41_TP2_STAGING_SLOTS"), tp2_stage_a::kDefaultModeBStagingSlots);
-    tp2_prefill_bank_slots_ = tp2_stage_a::resolve_tp2_prefill_bank_slots(std::getenv("DS41_TP2_PREFILL_BANK_SLOTS"));
+    tp2_prefill_bank_slots_ = tp2_stage_a::resolve_tp2_prefill_bank_slots(
+        std::getenv("DS41_TP2_PREFILL_BANK_SLOTS"), tp2_stage_a::kDefaultModeBPrefillBankSlots);
 
+    const int default_partials_max_m = (d_pf_scratch_arena_ != nullptr)
+        ? tp2_stage_a::kDefaultModeBPartialsMaxM
+        : tp2_stage_a::kDefaultPartialsMaxM;
     const int partials_cap_cfg = static_cast<int>(tp2_stage_a::resolve_clamped_u32_env(
         std::getenv("DS41_TP2_PARTIALS_MAX_M"),
-        static_cast<uint32_t>(tp2_stage_a::kDefaultPartialsMaxM),
+        static_cast<uint32_t>(default_partials_max_m),
         static_cast<uint32_t>(kDecodeGraphMaxM),
         static_cast<uint32_t>(std::max(kDecodeGraphMaxM, cfg_.max_batch_tokens))));
     tp2_partials_max_m_ = std::max(kDecodeGraphMaxM, std::min(cfg_.max_batch_tokens, partials_cap_cfg));
@@ -2376,18 +2384,21 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
         !alloc_dev_z(&d_tp2_hot_ei_map_,    static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_hot_ei_map") ||
         !alloc_dev_z(&d_tp2_cold_ei_map_,   static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_cold_ei_map") ||
         !alloc_dev_z(&d_tp2_cold_eids_,     static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_cold_eids") ||
-        !alloc_dev_z(&d_tp2_num_hot_,       sizeof(int32_t), "d_tp2_num_hot") ||
-        !alloc_dev_z(&d_tp2_num_cold_,      sizeof(int32_t), "d_tp2_num_cold") ||
-        !alloc_dev_z(&d_tp2_num_misses_,    sizeof(int32_t), "d_tp2_num_misses") ||
-        !alloc_dev_z(&d_tp2_tok_cold_mask_, mask_bytes, "d_tp2_tok_cold_mask") ||
-        !alloc_dev_z(&d_tp2_partials_,      partials_bytes, "d_tp2_partials") ||
-        !alloc_dev_z(&d_tp2_pf_ei_map_,     2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_pf_ei_map") ||
-        !alloc_dev_z(&d_tp2_pf_num_sub_,    2u * sizeof(int32_t), "d_tp2_pf_num_sub") ||
-        !alloc_dev_z(&d_tp2_pf_slot_ptrs_,  2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "d_tp2_pf_slot_ptrs") ||
-        !alloc_pin(&h_tp2_pf_num_active_,   sizeof(int32_t), "h_tp2_pf_num_active") ||
-        !alloc_pin(&h_tp2_pf_active_exp_,   static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "h_tp2_pf_active_exp") ||
-        !alloc_pin(&h_tp2_pf_ei_map_,       3u * static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "h_tp2_pf_ei_map") ||
-        !alloc_pin(&h_tp2_pf_num_sub_,      3u * sizeof(int32_t), "h_tp2_pf_num_sub") ||
+        !alloc_dev_z(&d_tp2_num_hot_,          sizeof(int32_t), "d_tp2_num_hot") ||
+        !alloc_dev_z(&d_tp2_num_cold_,         sizeof(int32_t), "d_tp2_num_cold") ||
+        !alloc_dev_z(&d_tp2_num_misses_,       sizeof(int32_t), "d_tp2_num_misses") ||
+        !alloc_dev_z(&d_tp2_hot_active_ptrs_,  static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*), "d_tp2_hot_active_ptrs") ||
+        !alloc_dev_z(&d_tp2_cold_active_ptrs_, static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*), "d_tp2_cold_active_ptrs") ||
+        !alloc_dev_z(&d_tp2_step_id_dev_,      sizeof(uint64_t), "d_tp2_step_id_dev") ||
+        !alloc_dev_z(&d_tp2_tok_cold_mask_,    mask_bytes, "d_tp2_tok_cold_mask") ||
+        !alloc_dev_z(&d_tp2_partials_,         partials_bytes, "d_tp2_partials") ||
+        !alloc_dev_z(&d_tp2_pf_ei_map_,        2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_pf_ei_map") ||
+        !alloc_dev_z(&d_tp2_pf_num_sub_,       2u * sizeof(int32_t), "d_tp2_pf_num_sub") ||
+        !alloc_dev_z(&d_tp2_pf_slot_ptrs_,     2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "d_tp2_pf_slot_ptrs") ||
+        !alloc_pin(&h_tp2_pf_num_active_,      sizeof(int32_t), "h_tp2_pf_num_active") ||
+        !alloc_pin(&h_tp2_pf_active_exp_,      static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "h_tp2_pf_active_exp") ||
+        !alloc_pin(&h_tp2_pf_ei_map_,          3u * static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "h_tp2_pf_ei_map") ||
+        !alloc_pin(&h_tp2_pf_num_sub_,         4u * sizeof(int32_t), "h_tp2_pf_num_sub") ||
         !alloc_pin(&h_tp2_pf_slot_ptrs_,    2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "h_tp2_pf_slot_ptrs") ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[0], cudaEventDisableTiming), "tp2_pf_bank_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[1], cudaEventDisableTiming), "tp2_pf_bank_ev[1]", err_out)) {
@@ -2609,6 +2620,9 @@ void Ds41Tp4Runtime::destroy_tp2_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_num_hot_);
     freep(d_tp2_num_cold_);
     freep(d_tp2_num_misses_);
+    freep(d_tp2_hot_active_ptrs_);
+    freep(d_tp2_cold_active_ptrs_);
+    freep(d_tp2_step_id_dev_);
     freep(d_tp2_tok_cold_mask_);
     freep(d_tp2_partials_);
     freep(d_tp2_pf_ei_map_);

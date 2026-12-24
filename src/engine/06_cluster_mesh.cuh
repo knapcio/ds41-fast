@@ -1638,7 +1638,7 @@ public:
             }
 #endif
 #if defined(DS41_RING_HAS_FUSED_IDX_A2A)
-            if (ring_direct_active()) {
+            if (ring_direct_active() && tp_policy_.prefill_indexer) {
                 hooks.ring_direct_a2a_active = ring_proxy_.direct_mr_active();
                 hooks.ring_direct_a2a_max_chunk_bytes = std::min(
                     roce_chunk_bytes_, std::min(kRingSlotTxBytes / 4u, kRingSlotRxBytes));

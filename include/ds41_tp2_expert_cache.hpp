@@ -538,16 +538,19 @@ class Tp2LayerDirectory {
 public:
     // Pure integer Q24.8 Decaying-LFU with exact half-life hl = 32 steps:
     //   decay every 4 steps by 939 / 1024 -> (939 / 1024)^8 = 0.499948 (exact hl=32.00!).
-    static constexpr uint32_t kLfuScoreUnit     = 256u;
-    static constexpr uint32_t kLfuDecayInterval = 4u;
-    static constexpr uint32_t kLfuDecayNum      = 939u;
-    static constexpr uint32_t kLfuDecayShift    = 10u;
-    static constexpr uint32_t kLfuMaxScore      = 0xFFFFFF00u;
+    static constexpr uint32_t kLfuScoreUnit           = 256u;
+    static constexpr uint32_t kDefaultLfuAdmitScore   = 384u; // 1.5x unit: above coldest boot-seeded slots
+    static constexpr uint32_t kDefaultMruProtectSteps = 4u;   // Probation window preventing instant re-eviction
+    static constexpr uint32_t kLfuDecayInterval       = 4u;
+    static constexpr uint32_t kLfuDecayNum            = 939u;
+    static constexpr uint32_t kLfuDecayShift          = 10u;
+    static constexpr uint32_t kLfuMaxScore            = 0xFFFFFF00u;
 
     Tp2LayerDirectory() {
         slot_of_.fill(kNotResident);
         eid_of_slot_.fill(kInvalidExpert);
         last_used_.fill(0ULL);
+        last_step_.fill(0ULL);
         lfu_score_.fill(0u);
     }
 
@@ -556,22 +559,25 @@ public:
         uint32_t base_cap,
         uint32_t pin_count,
         EvictionPolicy policy,
-        uint32_t lfu_admit_score = kLfuScoreUnit
+        uint32_t lfu_admit_score = kDefaultLfuAdmitScore,
+        uint32_t mru_protect_steps = kDefaultMruProtectSteps
     ) noexcept {
-        layer_idx_       = layer_idx;
-        base_cap_        = std::min<uint32_t>(base_cap, kNumExperts);
-        loaned_cap_      = 0u;
-        pin_count_       = std::min<uint32_t>(pin_count, base_cap_);
-        policy_          = policy;
-        lfu_admit_score_ = (lfu_admit_score == 0u) ? 1u : std::min<uint32_t>(lfu_admit_score, kLfuMaxScore);
-        tick_            = 0ULL;
-        step_count_      = 0ULL;
-        generation_      = 0ULL;
-        has_pending_     = false;
+        layer_idx_         = layer_idx;
+        base_cap_          = std::min<uint32_t>(base_cap, kNumExperts);
+        loaned_cap_        = 0u;
+        pin_count_         = std::min<uint32_t>(pin_count, base_cap_);
+        policy_            = policy;
+        lfu_admit_score_   = (lfu_admit_score == 0u) ? 1u : std::min<uint32_t>(lfu_admit_score, kLfuMaxScore);
+        mru_protect_steps_ = mru_protect_steps;
+        tick_              = 0ULL;
+        step_count_        = 0ULL;
+        generation_        = 0ULL;
+        has_pending_       = false;
 
         slot_of_.fill(kNotResident);
         eid_of_slot_.fill(kInvalidExpert);
         last_used_.fill(0ULL);
+        last_step_.fill(0ULL);
         lfu_score_.fill(0u);
     }
 
@@ -582,6 +588,7 @@ public:
         slot_of_[eid]      = static_cast<int32_t>(slot);
         eid_of_slot_[slot] = eid;
         last_used_[slot]   = ++tick_;
+        last_step_[slot]   = 0ULL; // Boot slots are not MRU-probation protected
         lfu_score_[slot]   = std::min<uint32_t>(initial_lfu_score, kLfuMaxScore);
         return true;
     }
@@ -601,7 +608,9 @@ public:
     int32_t  slot_of(uint16_t eid) const noexcept { return (eid < kNumExperts) ? slot_of_[eid] : kNotResident; }
     uint16_t eid_of_slot(uint32_t slot) const noexcept { return (slot < kNumExperts) ? eid_of_slot_[slot] : kInvalidExpert; }
     uint64_t last_used_of_slot(uint32_t slot) const noexcept { return (slot < kNumExperts) ? last_used_[slot] : 0ULL; }
+    uint64_t last_step_of_slot(uint32_t slot) const noexcept { return (slot < kNumExperts) ? last_step_[slot] : 0ULL; }
     uint32_t lfu_score_of_slot(uint32_t slot) const noexcept { return (slot < kNumExperts) ? lfu_score_[slot] : 0u; }
+    uint32_t mru_protect_steps() const noexcept { return mru_protect_steps_; }
 
     bool is_pinned_slot(uint32_t slot) const noexcept { return slot < pin_count_; }
     bool is_loan_slot(uint32_t slot) const noexcept { return slot >= base_cap_ && slot < effective_cap(); }
@@ -780,6 +789,7 @@ public:
             if (sl >= 0 && static_cast<uint32_t>(sl) < cap) {
                 const uint32_t u = static_cast<uint32_t>(sl);
                 last_used_[u] = ++tick_;
+                last_step_[u] = step_count_;
                 if (u >= pin_count_) {
                     lfu_score_[u] = (lfu_score_[u] <= kLfuMaxScore - kLfuScoreUnit)
                                         ? (lfu_score_[u] + kLfuScoreUnit)
@@ -787,6 +797,12 @@ public:
                 }
             }
         }
+
+        // Compute deterministic median-safe admission score ONCE before cold admissions so
+        // freshly admitted cold experts are never placed below untouched boot-seeded slots
+        // (`257..512`) and do not ping-pong evict on the very next step.
+        const uint32_t eff_admit_score =
+            res.admissions.empty() ? lfu_admit_score_ : compute_effective_admit_score_const();
 
         // Admit cold experts in ascending expert-ID order
         for (const auto& adm : res.admissions) {
@@ -802,7 +818,8 @@ public:
             slot_of_[adm.expert_id] = adm.ram_slot;
             eid_of_slot_[s]         = adm.expert_id;
             last_used_[s]           = ++tick_;
-            lfu_score_[s]           = lfu_admit_score_;
+            last_step_[s]           = step_count_;
+            lfu_score_[s]           = eff_admit_score;
         }
 
         res.active   = false;
@@ -833,6 +850,7 @@ public:
                 slot_of_[cur] = kNotResident;
                 eid_of_slot_[s] = kInvalidExpert;
                 last_used_[s]   = 0ULL;
+                last_step_[s]   = 0ULL;
                 lfu_score_[s]   = 0u;
             }
         }
@@ -851,6 +869,7 @@ public:
         for (uint32_t s = old_eff; s < old_eff + add_slots; ++s) {
             eid_of_slot_[s] = kInvalidExpert;
             last_used_[s]   = 0ULL;
+            last_step_[s]   = 0ULL;
             lfu_score_[s]   = 0u;
         }
         loaned_cap_ += add_slots;
@@ -877,6 +896,7 @@ public:
                 slot_of_[old_eid] = kNotResident;
                 eid_of_slot_[idx] = kInvalidExpert;
                 last_used_[idx]   = 0ULL;
+                last_step_[idx]   = 0ULL;
                 lfu_score_[idx]   = 0u;
             }
             out_evicted.push_back(ev);
@@ -963,10 +983,12 @@ public:
         } else {
             if (cur != kInvalidExpert) return false;
         }
+        const uint32_t eff_admit_score = compute_effective_admit_score_const();
         slot_of_[entry.expert_id] = entry.ram_slot;
         eid_of_slot_[s]           = entry.expert_id;
         last_used_[s]             = ++tick_;
-        lfu_score_[s]             = lfu_admit_score_;
+        last_step_[s]             = (step_count_ > 0ULL) ? step_count_ : 1ULL;
+        lfu_score_[s]             = eff_admit_score;
         return true;
     }
 
@@ -983,6 +1005,7 @@ public:
         for (uint32_t s = 0u; s < cap; ++s) {
             h = detail::fnv_mix_u16(h, eid_of_slot_[s]);
             h = detail::fnv_mix_u64(h, last_used_[s]);
+            h = detail::fnv_mix_u64(h, last_step_[s]);
             h = detail::fnv_mix_u32(h, lfu_score_[s]);
         }
         return h;
@@ -1014,61 +1037,99 @@ public:
     }
 
 private:
+    // Deterministic median unpinned LFU admission score: ensures newly admitted cold experts
+    // enter at >= max(lfu_admit_score_, median_unpinned_lfu_score) so untouched boot-seeded
+    // slots (257..512) are evicted before newly admitted warm experts.
+    uint32_t compute_effective_admit_score_const() const noexcept {
+        if (policy_ != EvictionPolicy::DecayingLfu) return lfu_admit_score_;
+        const uint32_t cap = effective_cap();
+        uint32_t scores[kNumExperts];
+        uint32_t n = 0u;
+        for (uint32_t s = pin_count_; s < cap; ++s) {
+            if (eid_of_slot_[s] != kInvalidExpert) {
+                scores[n++] = lfu_score_[s];
+            }
+        }
+        if (n == 0u) return lfu_admit_score_;
+        const uint32_t mid = n / 2u;
+        std::nth_element(scores, scores + mid, scores + n);
+        const uint32_t median_score = scores[mid];
+        return std::min<uint32_t>(std::max<uint32_t>(lfu_admit_score_, median_score), kLfuMaxScore);
+    }
+
+    bool is_mru_probation_protected(uint32_t slot) const noexcept {
+        return policy_ == EvictionPolicy::DecayingLfu &&
+               mru_protect_steps_ > 0u &&
+               last_step_[slot] > 0ULL &&
+               step_count_ < last_step_[slot] + static_cast<uint64_t>(mru_protect_steps_);
+    }
+
     int32_t pick_victim_slot_const(
         const std::array<uint8_t, kNumExperts>& protected_slot,
         const std::array<uint8_t, kNumExperts>& claimed_slot
     ) const noexcept {
         const uint32_t cap = effective_cap();
-        int32_t best = kNotResident;
-        for (uint32_t s = pin_count_; s < cap; ++s) {
-            if (protected_slot[s] || claimed_slot[s]) continue;
-            const uint16_t ce = eid_of_slot_[s];
-            if (ce == kInvalidExpert) continue;
-            if (best == kNotResident) {
-                best = static_cast<int32_t>(s);
-                continue;
-            }
-            const uint32_t bs = static_cast<uint32_t>(best);
-            const uint16_t be = eid_of_slot_[bs];
-            bool better = false;
-            if (policy_ == EvictionPolicy::DecayingLfu) {
-                if (lfu_score_[s] != lfu_score_[bs]) {
-                    better = lfu_score_[s] < lfu_score_[bs];
-                } else if (last_used_[s] != last_used_[bs]) {
-                    better = last_used_[s] < last_used_[bs];
-                } else if (ce != be) {
-                    better = ce < be;
-                } else {
-                    better = s < bs;
+        // Pass 0: honor MRU probation window (never evict a slot touched within the last
+        // `mru_protect_steps_` steps unless all unpinned unprotected slots are in probation).
+        // Pass 1: deterministic fallback when all unpinned candidates are within probation.
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool enforce_mru = (pass == 0 && policy_ == EvictionPolicy::DecayingLfu && mru_protect_steps_ > 0u);
+            if (pass == 1 && (policy_ != EvictionPolicy::DecayingLfu || mru_protect_steps_ == 0u)) break;
+            int32_t best = kNotResident;
+            for (uint32_t s = pin_count_; s < cap; ++s) {
+                if (protected_slot[s] || claimed_slot[s]) continue;
+                const uint16_t ce = eid_of_slot_[s];
+                if (ce == kInvalidExpert) continue;
+                if (enforce_mru && is_mru_probation_protected(s)) continue;
+                if (best == kNotResident) {
+                    best = static_cast<int32_t>(s);
+                    continue;
                 }
-            } else {
-                if (last_used_[s] != last_used_[bs]) {
-                    better = last_used_[s] < last_used_[bs];
-                } else if (ce != be) {
-                    better = ce < be;
+                const uint32_t bs = static_cast<uint32_t>(best);
+                const uint16_t be = eid_of_slot_[bs];
+                bool better = false;
+                if (policy_ == EvictionPolicy::DecayingLfu) {
+                    if (lfu_score_[s] != lfu_score_[bs]) {
+                        better = lfu_score_[s] < lfu_score_[bs];
+                    } else if (last_used_[s] != last_used_[bs]) {
+                        better = last_used_[s] < last_used_[bs];
+                    } else if (ce != be) {
+                        better = ce < be;
+                    } else {
+                        better = s < bs;
+                    }
                 } else {
-                    better = s < bs;
+                    if (last_used_[s] != last_used_[bs]) {
+                        better = last_used_[s] < last_used_[bs];
+                    } else if (ce != be) {
+                        better = ce < be;
+                    } else {
+                        better = s < bs;
+                    }
                 }
+                if (better) best = static_cast<int32_t>(s);
             }
-            if (better) best = static_cast<int32_t>(s);
+            if (best != kNotResident) return best;
         }
-        return best;
+        return kNotResident;
     }
 
-    uint32_t       layer_idx_       = 0u;
-    uint32_t       base_cap_        = 0u;
-    uint32_t       loaned_cap_      = 0u;
-    uint32_t       pin_count_       = 0u;
-    EvictionPolicy policy_          = EvictionPolicy::DecayingLfu;
-    uint32_t       lfu_admit_score_ = kLfuScoreUnit;
-    uint64_t       tick_            = 0ULL;
-    uint64_t       step_count_      = 0ULL;
-    uint64_t       generation_      = 0ULL;
-    bool           has_pending_     = false;
+    uint32_t       layer_idx_         = 0u;
+    uint32_t       base_cap_          = 0u;
+    uint32_t       loaned_cap_        = 0u;
+    uint32_t       pin_count_         = 0u;
+    EvictionPolicy policy_            = EvictionPolicy::DecayingLfu;
+    uint32_t       lfu_admit_score_   = kDefaultLfuAdmitScore;
+    uint32_t       mru_protect_steps_ = kDefaultMruProtectSteps;
+    uint64_t       tick_              = 0ULL;
+    uint64_t       step_count_        = 0ULL;
+    uint64_t       generation_        = 0ULL;
+    bool           has_pending_       = false;
 
     std::array<int32_t,  kNumExperts> slot_of_{};
     std::array<uint16_t, kNumExperts> eid_of_slot_{};
     std::array<uint64_t, kNumExperts> last_used_{};
+    std::array<uint64_t, kNumExperts> last_step_{};
     std::array<uint32_t, kNumExperts> lfu_score_{};
 };
 
@@ -1077,19 +1138,20 @@ private:
 // ============================================================================
 
 struct Tp2ExpertCacheConfig {
-    uint32_t        avg_cap          = kCalibratedBaseAvgCap; // Default 280 / 384 (72.9%)
-    bool            nonuniform_caps  = true;
-    uint32_t        min_layer_floor  = kDefaultMinLayerFloor; // 192 -> supports M<=32 single-pass
+    uint32_t        avg_cap           = kCalibratedBaseAvgCap; // Default 265 / 384
+    bool            nonuniform_caps   = true;
+    uint32_t        min_layer_floor   = kDefaultMinLayerFloor; // 192 -> supports M<=32 single-pass
     // Pin floor: set explicit_pin in [0..384] OR leave UINT32_MAX to use pin_ratio_pct.
-    uint32_t        explicit_pin     = 0u;                    // Default pin=0 (all-dynamic)
-    uint32_t        pin_ratio_pct    = 0u;                    // e.g. 30 for ~30% pin A/B
-    uint32_t        min_dyn_headroom = 0u;                    // Optional guard (e.g. 32)
-    EvictionPolicy  policy           = EvictionPolicy::DecayingLfu;
-    PoolBackingMode backing_mode     = PoolBackingMode::HybridCudaMallocHostNuma;
-    uint32_t        lfu_admit_score  = Tp2LayerDirectory::kLfuScoreUnit;
-    uint32_t        prefill_chunk_m  = 16384u;
+    uint32_t        explicit_pin      = 0u;                    // Default pin=0 (all-dynamic)
+    uint32_t        pin_ratio_pct     = 0u;                    // e.g. 30 for ~30% pin A/B
+    uint32_t        min_dyn_headroom  = 0u;                    // Optional guard (e.g. 32)
+    EvictionPolicy  policy            = EvictionPolicy::DecayingLfu;
+    PoolBackingMode backing_mode      = PoolBackingMode::HybridCudaMallocHostNuma;
+    uint32_t        lfu_admit_score   = Tp2LayerDirectory::kDefaultLfuAdmitScore;
+    uint32_t        mru_protect_steps = Tp2LayerDirectory::kDefaultMruProtectSteps;
+    uint32_t        prefill_chunk_m   = 16384u;
     uint64_t        expert_slot_bytes = kExpertSlotBytes;
-    uint64_t        boot_meta_digest = 0ULL;
+    uint64_t        boot_meta_digest  = 0ULL;
     // Optional explicit per-layer overrides (if has_explicit_layer_caps is true).
     bool            has_explicit_layer_caps = false;
     std::array<uint32_t, kNumLayers> explicit_layer_caps{};
@@ -1154,7 +1216,7 @@ struct GlobalExpertSlotPoolConfig {
     double         lru_window_frac     = 0.5;    // Protect MRU 50% of dynamic slots
     uint32_t       lfu_half_life       = 128u;   // Supported: 32 or 128 (pure integer Q24.8!)
     EvictionPolicy policy              = EvictionPolicy::DecayingLfu;
-    uint32_t       lfu_admit_score     = Tp2LayerDirectory::kLfuScoreUnit;
+    uint32_t       lfu_admit_score     = Tp2LayerDirectory::kDefaultLfuAdmitScore;
 };
 
 class GlobalExpertSlotPool {
@@ -1536,6 +1598,26 @@ public:
             }
         }
 
+        // Compute median unpinned LFU score for `res.layer` once before cold admissions so
+        // newly admitted experts are not immediately below untouched boot-seeded slots.
+        uint32_t eff_admit_score = cfg_.lfu_admit_score;
+        if (cfg_.policy == EvictionPolicy::DecayingLfu && !res.admissions.empty()) {
+            uint32_t scores[kNumExperts];
+            uint32_t n = 0u;
+            for (uint32_t e = 0u; e < kNumExperts; ++e) {
+                const int32_t gs = slot_of_[res.layer][e];
+                if (gs >= 0 && static_cast<uint32_t>(gs) < S && !slots_[static_cast<uint32_t>(gs)].pinned) {
+                    scores[n++] = slots_[static_cast<uint32_t>(gs)].lfu_score;
+                }
+            }
+            if (n > 0u) {
+                const uint32_t mid = n / 2u;
+                std::nth_element(scores, scores + mid, scores + n);
+                eff_admit_score = std::min<uint32_t>(
+                    std::max<uint32_t>(cfg_.lfu_admit_score, scores[mid]), kLfuMaxScore);
+            }
+        }
+
         // Evict victims & admit cold experts in LBA-sorted order
         for (const auto& adm : res.admissions) {
             if (adm.global_slot == kNotResident) continue;
@@ -1552,7 +1634,7 @@ public:
             m.owner_layer = static_cast<int16_t>(res.layer);
             m.owner_eid   = adm.expert_id;
             m.last_used   = ++tick_;
-            m.lfu_score   = cfg_.lfu_admit_score;
+            m.lfu_score   = eff_admit_score;
             slot_of_[res.layer][adm.expert_id] = adm.global_slot;
             ++layer_resident_count_[res.layer];
         }
@@ -1825,7 +1907,8 @@ public:
         }
 
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
-            layers_[l].init(l, base_caps_[l], layer_pins_[l], cfg.policy, cfg.lfu_admit_score);
+            layers_[l].init(l, base_caps_[l], layer_pins_[l], cfg.policy,
+                            cfg.lfu_admit_score, cfg.mru_protect_steps);
             for (uint32_t s = 0u; s < base_caps_[l]; ++s) {
                 // Tiny deterministic boot tie-breaker score so early evictions follow hotset rank
                 const uint32_t boot_score =

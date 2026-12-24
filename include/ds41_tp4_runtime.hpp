@@ -48,12 +48,14 @@
 
 namespace ds41::runtime::tp2_stage_a {
 
-inline constexpr uint32_t kDefaultAvgCap           = 267u; // ~69.5% residency across 40 layers (~93.9 GiB)
-inline constexpr uint32_t kDefaultPrefillBankSlots = 16u;  // 2 x 16 x 9 MiB = 288 MiB double-buffered bank
-inline constexpr uint32_t kDefaultStagingSlots     = ds41::tp2::kDefaultDemandStaging; // 64 x 9 MiB = 576 MiB (Mode A)
-inline constexpr uint32_t kDefaultModeBStagingSlots = 1u;  // 1 x 9 MiB in Mode B (direct-to-resident; reclaims 567 MiB!)
-inline constexpr int      kDefaultPartialsMaxM     = 2048; // 2048 x 6 x 5120 x 4 B = 240 MiB cap
-inline constexpr uint64_t kDefaultMinFreeRamFloorMiB = 3072ULL; // 3 GiB hard OS/driver floor
+inline constexpr uint32_t kDefaultAvgCap                = 267u; // ~69.5% residency across 40 layers (~93.9 GiB)
+inline constexpr uint32_t kDefaultPrefillBankSlots      = 16u;  // Stage A default (2 x 16 x 9 MiB = 288 MiB)
+inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // Mode B default: 2 x 8 x 9 MiB = 144 MiB (reclaims 144 MiB)
+inline constexpr uint32_t kDefaultStagingSlots          = ds41::tp2::kDefaultDemandStaging; // 64 x 9 MiB = 576 MiB (Mode A)
+inline constexpr uint32_t kDefaultModeBStagingSlots     = 1u;   // 1 x 9 MiB in Mode B (direct-to-resident; reclaims 567 MiB!)
+inline constexpr int      kDefaultPartialsMaxM          = 2048; // Fallback when DS41_PF_SCRATCH=0 (240 MiB cap)
+inline constexpr int      kDefaultModeBPartialsMaxM     = 64;   // 64 x 6 x 5120 x 4 B = 7.5 MiB when prefill reuses d_pf_scratch_arena_ (reclaims 232.5 MiB!)
+inline constexpr uint64_t kDefaultMinFreeRamFloorMiB    = 3072ULL; // 3 GiB hard OS/driver floor
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
 // sibling `.ds41` -> `.experts.bin` substitution.
@@ -4865,7 +4867,7 @@ private:
     uint64_t tp2_residency_digest_u64_ = 0ULL;
     uint64_t tp2_step_id_             = 1ULL;
     int      tp2_partials_max_m_      = 0;
-    uint32_t tp2_prefill_bank_slots_  = tp2_stage_a::kDefaultPrefillBankSlots;
+    uint32_t tp2_prefill_bank_slots_  = tp2_stage_a::kDefaultModeBPrefillBankSlots;
     uint32_t tp2_staging_slots_       = tp2_stage_a::kDefaultModeBStagingSlots;
     tp2_stage_a::Tp2EwmaTracker tp2_ewma_{};
 
@@ -4901,15 +4903,18 @@ private:
     int32_t*       d_tp2_hot_ei_map_    = nullptr; // [384]
     int32_t*       d_tp2_cold_ei_map_   = nullptr; // [384]
     int32_t*       d_tp2_cold_eids_     = nullptr; // [384]
-    int32_t*       d_tp2_num_hot_       = nullptr; // [1]
-    int32_t*       d_tp2_num_cold_      = nullptr; // [1]
-    int32_t*       d_tp2_num_misses_    = nullptr; // [1]
-    uint8_t*       d_tp2_tok_cold_mask_ = nullptr; // [aligned(max_M, 4)]
-    float*         d_tp2_partials_      = nullptr; // [tp2_partials_max_m_ * 6 * kHiddenSize]
-    int32_t*       h_tp2_pf_num_active_ = nullptr; // pinned [1]
-    int32_t*       h_tp2_pf_active_exp_ = nullptr; // pinned [384]
-    int32_t*       h_tp2_pf_ei_map_     = nullptr; // pinned [3 * 384] ([0]=b0, [1]=b1, [2]=hot)
-    int32_t*       h_tp2_pf_num_sub_    = nullptr; // pinned [3]       ([0]=b0, [1]=b1, [2]=hot)
+    int32_t*       d_tp2_num_hot_         = nullptr; // [1]
+    int32_t*       d_tp2_num_cold_        = nullptr; // [1]
+    int32_t*       d_tp2_num_misses_      = nullptr; // [1]
+    const uint8_t** d_tp2_hot_active_ptrs_  = nullptr; // [384] cudaMalloc device-resident active hot slot ptrs
+    const uint8_t** d_tp2_cold_active_ptrs_ = nullptr; // [384] cudaMalloc device-resident active cold slot ptrs
+    uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)
+    uint8_t*       d_tp2_tok_cold_mask_   = nullptr; // [aligned(max_M, 4)]
+    float*         d_tp2_partials_        = nullptr; // [tp2_partials_max_m_ * 6 * kHiddenSize]
+    int32_t*       h_tp2_pf_num_active_   = nullptr; // pinned [1]
+    int32_t*       h_tp2_pf_active_exp_   = nullptr; // pinned [384]
+    int32_t*       h_tp2_pf_ei_map_       = nullptr; // pinned [3 * 384] ([0]=b0, [1]=b1, [2]=hot)
+    int32_t*       h_tp2_pf_num_sub_      = nullptr; // pinned [4]       ([0]=b0, [1]=b1, [2]=hot_even, [3]=hot_odd)
     int32_t*       d_tp2_pf_ei_map_     = nullptr; // [2 * 384]
     int32_t*       d_tp2_pf_num_sub_    = nullptr; // [2]
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]

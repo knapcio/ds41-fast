@@ -327,7 +327,7 @@ inline bool routed_expert_m3_layout_valid(
     const RawTensorDesc& s3,
     const RawTensorDesc& s2
 ) noexcept {
-    if (!ds41::moe_w2::c1_width(inter_rank)) return false;
+    if (!ds41::moe_w2::c1_width(inter_rank) && inter_rank != ds41::moe_w2::kTp2InterPerRank) return false;
     return routed_expert_structurally_valid(inter_rank, hidden_dim, w1, w3, w2, s1, s3, s2);
 }
 
@@ -365,7 +365,8 @@ inline constexpr bool can_use_dspark_moe_m3_pdl(const DsparkMoeM3DispatchParams&
     const int max_m = p.allow_m16 ? kDsparkM3ExtMaxM : kDsparkM3MaxM;
     if (p.M < 1 || p.M > max_m) return false;
     if (p.H != kDsparkM3Hidden) return false;
-    if (!ds41::moe_w2::c1_width(p.I_rank) || p.I_shared != p.I_rank) return false;
+    if ((!ds41::moe_w2::c1_width(p.I_rank) && p.I_rank != ds41::moe_w2::kTp2InterPerRank) ||
+        p.I_shared != p.I_rank) return false;
     if (p.topk != kDsparkM3TopK) return false;
     if (p.E_mtp <= 0 || p.E_mtp > kDsparkM3MaxExperts || (p.E_mtp & 7) != 0) return false;
     if (p.sm_count <= 0) return false;

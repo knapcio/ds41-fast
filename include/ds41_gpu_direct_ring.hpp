@@ -735,10 +735,12 @@ DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank) 
 // Unlike TP4 the order is not symmetric: rank r sits at index 1 - k of its k-th peer, so a TP3
 // sender must address the remote `rx_buf` / flags with ring_peer_index(peer, self, 3).
 DS41_RING_HD inline constexpr int ring_peer_rank(int self_rank, int peer_idx, int world) noexcept {
+    if (world == 2) return ds41::tp::tp2_peer_rank(self_rank, peer_idx);
     return world == 3 ? ds41::tp::tp3_peer_rank(self_rank, peer_idx) : ds41::tp::tp4_peer_rank(self_rank, peer_idx);
 }
 
 DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank, int world) noexcept {
+    if (world == 2) return ds41::tp::tp2_peer_index(self_rank, peer_rank);
     return world == 3 ? ds41::tp::tp3_peer_index(self_rank, peer_rank) : ds41::tp::tp4_peer_index(self_rank, peer_rank);
 }
 

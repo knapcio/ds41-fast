@@ -759,10 +759,105 @@ public:
     bool any_active() const noexcept { return any_active_; }
     bool hot_cache_enabled() const noexcept { return cache_enabled_; }
 
-    // Stage B W2: Attach unified TP=2 NvmeArbiter & active-inference APST keepalive gating.
+    // Stage B W2 / Wave A1: Attach unified TP=2 NvmeArbiter & active-inference APST keepalive gating.
+    // Supports both per-instance attachment (`attach_tp2_nvme_arbiter` / `attach_nvme_arbiter`)
+    // and process-wide binding (`set_global_tp2_nvme_arbiter`) so TP=2 runtime can bind
+    // `tp2_uring_.arbiter()` without affecting TP=3/TP=4 (where arbiter stays nullptr -> zero overhead).
     void attach_tp2_nvme_arbiter(ds41::tp2::NvmeArbiter* arbiter) noexcept {
         tp2_arbiter_ = arbiter;
     }
+
+    void attach_nvme_arbiter(ds41::tp2::NvmeArbiter* arbiter) noexcept {
+        attach_tp2_nvme_arbiter(arbiter);
+    }
+
+    static void set_global_tp2_nvme_arbiter(ds41::tp2::NvmeArbiter* arbiter) noexcept {
+        global_tp2_nvme_arbiter_.store(arbiter, std::memory_order_release);
+    }
+
+    static ds41::tp2::NvmeArbiter* global_tp2_nvme_arbiter() noexcept {
+        return global_tp2_nvme_arbiter_.load(std::memory_order_acquire);
+    }
+
+    ds41::tp2::NvmeArbiter* active_tp2_nvme_arbiter() const noexcept {
+        return tp2_arbiter_ ? tp2_arbiter_ : global_tp2_nvme_arbiter_.load(std::memory_order_acquire);
+    }
+
+    // RAII P0_W13 backpressure guard for ExternalEngramStore NVMe reads when a TP=2
+    // NvmeArbiter is attached. Zero-overhead no-op when `arb == nullptr` (TP=3/4).
+    //   - `speculative == true`: non-fatal preemption (`acquired == false` -> caller skips
+    //     background prefetch cleanly without faulting or stalling `P0_W13`).
+    //   - `speculative == false`: yields to active `P0_W13` up to `max_yield_ns` (default 5 ms)
+    //     so critical MoE W13 misses get strict priority, while bounding wait so forward
+    //     progress can never deadlock.
+    struct EngramArbiterGuard {
+        ds41::tp2::NvmeArbiter* arb      = nullptr;
+        ds41::tp2::NvmePriority prio     = ds41::tp2::NvmePriority::P1_W2_L1Engram;
+        uint64_t                bytes    = 0ULL;
+        bool                    acquired = true;
+        bool                    marked_critical = false;
+
+        EngramArbiterGuard(
+            ds41::tp2::NvmeArbiter* a,
+            ds41::tp2::NvmePriority p,
+            uint64_t req_bytes,
+            bool speculative,
+            uint64_t max_yield_ns = 5000000ULL
+        ) noexcept : arb(a), prio(p) {
+            if (!arb) return;
+            const uint64_t clamped = std::clamp<uint64_t>(
+                req_bytes,
+                static_cast<uint64_t>(ds41::tp2::kPageBytes),
+                (p == ds41::tp2::NvmePriority::P2_L14Engram_Lookahead)
+                    ? ds41::tp2::NvmeArbiter::kP2LookaheadMaxBytes
+                    : ds41::tp2::NvmeArbiter::kBlkMqMaxInflightBytes);
+            if (!speculative) {
+                arb->enter_engram_critical();
+                marked_critical = true;
+            }
+            if (arb->try_acquire_bytes(prio, clamped)) {
+                bytes = clamped;
+                acquired = true;
+                return;
+            }
+            if (speculative && ds41::tp2::is_background_preemptible(prio)) {
+                acquired = false;
+                return;
+            }
+            const uint64_t deadline = ds41::tp2::steady_now_ns() + max_yield_ns;
+            uint32_t iter = 0u;
+            while (ds41::tp2::steady_now_ns() < deadline) {
+                if (arb->try_acquire_bytes(prio, clamped)) {
+                    bytes = clamped;
+                    acquired = true;
+                    return;
+                }
+                if (iter < 128u) {
+                    ds41::tp2::cpu_relax();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+                ++iter;
+            }
+            // Speculative prefetch skips cleanly on sustained P0_W13 pressure; critical
+            // demand reads proceed after bounded yield without leaking any arbiter credits.
+            acquired = !speculative;
+        }
+
+        ~EngramArbiterGuard() noexcept {
+            if (arb && bytes > 0ULL) {
+                arb->release_bytes(prio, bytes);
+                bytes = 0ULL;
+            }
+            if (arb && marked_critical) {
+                arb->exit_engram_critical();
+                marked_critical = false;
+            }
+        }
+
+        EngramArbiterGuard(const EngramArbiterGuard&)            = delete;
+        EngramArbiterGuard& operator=(const EngramArbiterGuard&) = delete;
+    };
 
     void set_inference_active(bool active) noexcept {
         apst_keepalive_.set_inference_active(active);
@@ -801,7 +896,7 @@ public:
         if (!lease || lease.bytes() < ds41::engram::kPageBytes) return 0u;
         return l14_lookahead_.drip_on_layer_gap(
             current_layer,
-            tp2_arbiter_,
+            active_tp2_nvme_arbiter(),
             hot_cache_.rowcache_4way(),
             [&](uint64_t page_off, uint8_t* dst_4k) -> bool {
                 void* slab_dst = lease.slice(0u, ds41::engram::kPageBytes);
@@ -2092,6 +2187,14 @@ private:
         if (sc.miss_indices.empty()) {
             if (on_nvme_submit) on_nvme_submit(on_nvme_submit_ctx);
         } else {
+            // Respect TP=2 NvmeArbiter P0_W13 backpressure when attached (no-op on TP=3/4).
+            const uint64_t est_engram_bytes =
+                static_cast<uint64_t>(sc.miss_indices.size()) * static_cast<uint64_t>(ds41::engram::kPageBytes);
+            EngramArbiterGuard arb_guard(
+                active_tp2_nvme_arbiter(),
+                ds41::tp2::NvmePriority::P1_W2_L1Engram,
+                est_engram_bytes,
+                /*speculative=*/false);
             auto lease = ls.reader->acquire_slab_lease();
             if (!lease) return false;
             const size_t max_slab_pages = lease.bytes() / ds41::engram::kPageBytes;
@@ -2850,6 +2953,22 @@ private:
         ds41::engram_dpf::StepPrefetchCache& scache = (li == 0) ? step_pf_cache_ : step_pf_cache_l14_;
         const uint16_t key_layer = static_cast<uint16_t>(ls.layer_id);
         const size_t K = sc.owned_gids.size();
+
+        if (sc.miss_indices.empty()) return;
+
+        // Respect TP=2 NvmeArbiter P0_W13 backpressure for speculative draft prefetch:
+        // L14 uses P2 (instant non-fatal skip on P0/P1 pressure), L1 uses P1 (brief 1 ms yield
+        // to P0_W13, non-fatal skip if still busy since demand lookup fetches any missed rows).
+        const uint64_t est_pf_bytes =
+            static_cast<uint64_t>(sc.miss_indices.size()) * static_cast<uint64_t>(ds41::engram::kPageBytes);
+        EngramArbiterGuard pf_arb_guard(
+            active_tp2_nvme_arbiter(),
+            (li == 0) ? ds41::tp2::NvmePriority::P1_W2_L1Engram
+                      : ds41::tp2::NvmePriority::P2_L14Engram_Lookahead,
+            est_pf_bytes,
+            /*speculative=*/true,
+            /*max_yield_ns=*/1000000ULL);
+        if (!pf_arb_guard.acquired) return;
 
         auto lease = ls.reader->acquire_slab_lease();
         if (!lease) return;
@@ -4318,6 +4437,7 @@ private:
     ds41::engram::EngramHotCache hot_cache_;
     ds41::engram::L14EngramLookaheadScheduler l14_lookahead_;
     ds41::tp2::NvmeArbiter* tp2_arbiter_ = nullptr;
+    inline static std::atomic<ds41::tp2::NvmeArbiter*> global_tp2_nvme_arbiter_{nullptr};
     HostWorkerPool engram_pool_l1_{8};
     HostWorkerPool engram_pool_l14_{8};
 

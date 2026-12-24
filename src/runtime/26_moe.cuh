@@ -238,7 +238,8 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         if (err_out) *err_out = "TP=2 NVMe offload is faulted (fail-closed) at layer " + std::to_string(layer_id);
         return false;
     }
-    if (!tp2_slot_table_dev_ || !tp2_doorbell_dev_ || !tp2_doorbell_host_ || !tp2_gpu_fault_dev_ || !d_tp2_partials_) {
+    if (!tp2_slot_table_dev_ || !tp2_slot_table_host_ || !tp2_doorbell_dev_ || !tp2_doorbell_host_ ||
+        !tp2_gpu_fault_dev_ || !d_tp2_partials_ || !d_tp2_hot_active_ptrs_ || !d_tp2_cold_active_ptrs_) {
         if (err_out) *err_out = "TP=2 offload device tables not initialized";
         return false;
     }
@@ -277,15 +278,17 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 M, static_cast<uint32_t>(layer_id),
                 ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u, tp2_step_id_,
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
-                doorbell_flags),
+                doorbell_flags, 200000000u,
+                d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
-                d_hot_ptrs, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                d_tp2_work_ctrs_, M, H, sm_count_, stream_),
+                d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                d_tp2_work_ctrs_, M, H, sm_count_, stream_,
+                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }
@@ -295,22 +298,25 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
                     d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                    tp2_gpu_fault_dev_, M, H, sm_count_, stream_, 200000000u, comm_.ring_fault_dev),
+                    tp2_gpu_fault_dev_, M, H, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
+                    d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }
         } else {
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
                     tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                    d_tp2_num_cold_, tp2_gpu_fault_dev_, stream_, 200000000u, comm_.ring_fault_dev),
+                    d_tp2_num_cold_, tp2_gpu_fault_dev_, stream_, 200000000u, comm_.ring_fault_dev,
+                    d_cold_ptrs_mut, d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
                     "tp2 wait_cold", err_out)) {
                 return false;
             }
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_b_cold(
                     d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
-                    d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                    d_tp2_work_ctrs_, M, H, sm_count_, stream_),
+                    d_tp2_cold_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
+                    d_tp2_work_ctrs_, M, H, sm_count_, stream_,
+                    /*dev_ptr_table=*/true, tp2_gpu_fault_dev_),
                     "tp2 decode_phase_b_cold", err_out)) {
                 return false;
             }
@@ -337,7 +343,8 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 /*hot_slot_ptrs=*/nullptr, d_cold_ptrs_mut, d_tp2_promo_barrier_,
                 static_cast<uint32_t>(layer_id), stream_,
                 ds41::tp2_split_moe::kTp2SlotStrideBytes, /*grid_ctas=*/1,
-                /*hot_slot_ids=*/nullptr, d_cold_slots_mut),
+                /*hot_slot_ids=*/nullptr, d_cold_slots_mut,
+                d_tp2_cold_eids_, d_tp2_num_cold_),
                 "tp2 release_cold_staging", err_out)) {
             return false;
         }
@@ -367,10 +374,64 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         }
     }
 
+    // Copy this layer's static hot pointer table (3 KiB) ONCE into device-resident `cudaMalloc`
+    // `d_tp2_hot_active_ptrs_` so prefill hot compute uses GPU `__ldg` instead of per-tile C2C `ld.acquire.sys`!
+    if (!check_cuda(cudaMemcpyAsync(
+            d_tp2_hot_active_ptrs_,
+            tp2_slot_table_host_->hot_slot_ptrs[layer_id],
+            static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*),
+            cudaMemcpyHostToDevice, stream_),
+            "tp2 pf copy hot_active_ptrs", err_out)) {
+        return false;
+    }
+
     // Complete shared expert once for the full [0..M) batch before canonical combine consumes d_shared_out_.
     if (!finish_shared()) return false;
 
-    const int win_cap = std::max(1, tp2_partials_max_m_);
+    // Count this layer's total cold experts from the already-quiesced host hot-pointer table (~200 ns).
+    int layer_total_cold = 0;
+    for (int e = 0; e < kNumRoutedExperts; ++e) {
+        if (tp2_slot_table_host_->hot_slot_ptrs[layer_id][e] == nullptr) {
+            ++layer_total_cold;
+        }
+    }
+
+    // Zero-extra-RAM 1-Sweep Prefill (`DS41_TP2_PREFILL_1SWEEP=1` default):
+    // Reuses idle `d_pf_scratch_arena_` (~1,394.8 MiB) for FP32 partials + cold W2-tail/S2 stash:
+    //   - M <= 11,766 -> T = 1 (1 sweep, zero stash copy)
+    //   - M = 16,384  -> T = 2 (N_tile = 2560: 960 MiB partials + <=250 MiB cold stash + 16 MiB CSR = 1,226 MiB)
+    //     -> 1 SINGLE NVMe sweep for the full 16K chunk with 0-ULP parity and ZERO extra RAM!
+    const char* env_1sweep = std::getenv("DS41_TP2_PREFILL_1SWEEP");
+    const bool enable_1sweep = (!env_1sweep || env_1sweep[0] == '\0') ? true : (std::atoi(env_1sweep) != 0);
+    const auto tile_plan = ds41::tp2_split_moe::plan_tp2_prefill_w2_tiles(
+        M, H,
+        (d_pf_scratch_arena_ != nullptr) ? pf_scratch_arena_bytes_ : 0u,
+        layer_total_cold,
+        tp2_partials_max_m_,
+        enable_1sweep);
+
+    float* pf_partials        = d_tp2_partials_;
+    uint8_t* pf_stash_base    = nullptr;
+    int    win_cap            = std::max(1, tile_plan.win_cap);
+    const float* pf_sh_base   = run_shared ? d_shared_out_ : nullptr;
+    int32_t* pf_csr_blk       = reinterpret_cast<int32_t*>(d_moe_out_band_);
+    const int n_tile          = (tile_plan.tile_width > 0) ? tile_plan.tile_width : H;
+    const bool multi_tile     = (tile_plan.num_tiles > 1);
+    if (tile_plan.use_arena && d_pf_scratch_arena_ != nullptr) {
+        if (run_shared && d_shared_out_ != nullptr && d_shared_out_ != d_moe_out) {
+            if (!check_cuda(cudaMemcpyAsync(
+                    d_moe_out, d_shared_out_,
+                    static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream_),
+                    "tp2 pf preserve shared_out before arena partials", err_out)) {
+                return false;
+            }
+        }
+        pf_partials   = reinterpret_cast<float*>(d_pf_scratch_arena_ + tile_plan.partials_offset);
+        pf_stash_base = multi_tile ? (d_pf_scratch_arena_ + tile_plan.stash_offset) : nullptr;
+        pf_sh_base    = run_shared ? d_moe_out : nullptr;
+        pf_csr_blk    = reinterpret_cast<int32_t*>(d_pf_scratch_arena_ + tile_plan.csr_tail_offset);
+    }
     for (int m0 = 0; m0 < M; m0 += win_cap) {
         const int sub_m = std::min(win_cap, M - m0);
         const int32_t* cur_num_active = d_num_active;
@@ -382,7 +443,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             const float*   win_rw   = d_routed_rw   + static_cast<size_t>(m0) * kTopK;
             cur_num_active = d_num_active_;
             if (sub_m >= 128) {
-                int32_t* d_csr_blk = reinterpret_cast<int32_t*>(d_moe_out_band_);
+                int32_t* d_csr_blk = pf_csr_blk;
                 const int n_pairs = sub_m * kTopK;
                 rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
                     win_eids, n_pairs, d_csr_blk);
@@ -454,10 +515,24 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             }
         }
 
+        // Clear the device-resident stash pointer table (`d_tp2_cold_active_ptrs_`, idle during prefill)
+        // so any un-stashed expert entry fails closed cleanly before Tile 1..T-1 W2 runs.
+        if (multi_tile) {
+            if (!check_cuda(cudaMemsetAsync(
+                    d_tp2_cold_active_ptrs_, 0,
+                    static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*), stream_),
+                    "tp2 pf zero cold stash ptrs", err_out)) {
+                return false;
+            }
+        }
+
         const uint8_t* const win_act_fp8 = d_act_fp8   + static_cast<size_t>(m0) * H;
         const uint8_t* const win_act_sc  = d_act_scale + static_cast<size_t>(m0) * (H / 32);
 
-        // Compute ALL hot resident experts on GPU while NVMe streams chunk 0 into bank 0!
+        // Zero-extra-RAM Prefill Hot-Bank Interleaving (0-ULP):
+        // Upload the window's full `h_hot_map[0..n_hot-1]` ONCE, then slice hot compute across
+        // `plan.num_chunks` so each double-buffered NVMe chunk overlaps with ~1/N hot slice
+        // instead of blocking chunk 2 behind all ~252 hot experts!
         int32_t n_hot = 0;
         int32_t* const h_hot_map = h_tp2_pf_ei_map_ + 2 * kNumRoutedExperts;
         for (uint16_t e : plan.hot_eids) {
@@ -465,26 +540,63 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 h_hot_map[n_hot++] = eid_to_ei[e];
             }
         }
+        const uint32_t num_hot_slices = ds41::tp2_split_moe::tp2_prefill_num_hot_slices(n_hot, plan.num_chunks);
         if (n_hot > 0) {
-            h_tp2_pf_num_sub_[2] = n_hot;
-            if (!check_cuda(cudaMemsetAsync(d_tp2_work_ctrs_, 0, 4u * sizeof(uint32_t), stream_),
-                            "tp2 pf hot work_ctrs", err_out) ||
-                !check_cuda(cudaMemcpyAsync(d_tp2_hot_ei_map_, h_hot_map,
+            if (!check_cuda(cudaMemcpyAsync(d_tp2_hot_ei_map_, h_hot_map,
                                             static_cast<size_t>(n_hot) * sizeof(int32_t),
-                                            cudaMemcpyHostToDevice, stream_), "tp2 pf hot ei_map", err_out) ||
-                !check_cuda(cudaMemcpyAsync(d_tp2_num_hot_, &h_tp2_pf_num_sub_[2], sizeof(int32_t),
-                                            cudaMemcpyHostToDevice, stream_), "tp2 pf hot num", err_out) ||
-                !check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
-                    win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
-                    d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
-                    d_hot_ptrs, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                    d_tp2_work_ctrs_, sub_m, H, sm_count_, stream_),
-                    "tp2 pf hot compute", err_out)) {
+                                            cudaMemcpyHostToDevice, stream_),
+                            "tp2 pf hot ei_map", err_out)) {
                 return false;
             }
         }
+        auto launch_hot_slice = [&](uint32_t slice_idx) -> bool {
+            const auto sl = ds41::tp2_split_moe::tp2_prefill_hot_slice(n_hot, plan.num_chunks, slice_idx);
+            if (sl.count <= 0) return true;
+            // Ping-pong host pinned count slots [2] and [3]: slice s-2 is guaranteed complete
+            // via cudaEventSynchronize(tp2_pf_bank_ev_[next_bank]) before slot reuse.
+            int32_t* const h_cnt_slot = &h_tp2_pf_num_sub_[2u + (slice_idx & 1u)];
+            *h_cnt_slot = sl.count;
+            if (!check_cuda(cudaMemsetAsync(d_tp2_work_ctrs_, 0, 4u * sizeof(uint32_t), stream_),
+                            "tp2 pf hot work_ctrs", err_out) ||
+                !check_cuda(cudaMemcpyAsync(d_tp2_num_hot_, h_cnt_slot, sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream_),
+                            "tp2 pf hot num", err_out)) {
+                return false;
+            }
+            if (!multi_tile) {
+                return check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
+                    win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                    d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_ + sl.begin, d_tp2_num_hot_,
+                    d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, pf_partials,
+                    d_tp2_work_ctrs_, sub_m, H, sm_count_, stream_,
+                    /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
+                    "tp2 pf hot compute", err_out);
+            }
+            return check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
+                       win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_,
+                       d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_ + sl.begin, d_tp2_num_hot_,
+                       d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_,
+                       d_tp2_work_ctrs_ + 0, sub_m, H, sm_count_, stream_,
+                       /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
+                       "tp2 pf hot w1w3", err_out) &&
+                   check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_tile_slots(
+                       d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                       d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_ + sl.begin, d_tp2_num_hot_,
+                       d_tp2_hot_active_ptrs_, pf_partials, d_tp2_work_ctrs_ + 1,
+                       sub_m, n_tile, sm_count_, stream_,
+                       /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_,
+                       /*col0=*/0, /*w2_col_base=*/0,
+                       ds41::tp2_split_moe::kTp2OffW2, ds41::tp2_split_moe::kTp2OffS2),
+                       "tp2 pf hot w2 tile0", err_out);
+        };
 
-        // Double-buffered cold-bank sweep (bank 0 <-> bank 1)
+        // Launch hot slice 0 while NVMe streams chunk 0 into bank 0!
+        if (num_hot_slices > 0u) {
+            if (!launch_hot_slice(0u)) return false;
+        }
+
+        // Double-buffered cold-bank sweep (bank 0 <-> bank 1) interleaved with hot slices 1..N-1
+        int total_stashed_cold = 0;
         for (uint32_t chunk = 0u; chunk < plan.num_chunks; ++chunk) {
             const uint32_t cur_bank  = chunk & 1u;
             const uint32_t next_bank = (chunk + 1u) & 1u;
@@ -538,32 +650,123 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                                                 cudaMemcpyHostToDevice, stream_), "tp2 pf cold num", err_out) ||
                     !check_cuda(cudaMemcpyAsync(d_b_ptrs, h_b_ptrs,
                                                 static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*),
-                                                cudaMemcpyHostToDevice, stream_), "tp2 pf cold slot_ptrs", err_out) ||
-                    !check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
-                        win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
-                        d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
-                        d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                        d_b_ctrs, sub_m, H, sm_count_, stream_),
-                        "tp2 pf cold compute", err_out)) {
+                                                cudaMemcpyHostToDevice, stream_), "tp2 pf cold slot_ptrs", err_out)) {
                     return false;
                 }
+                if (!multi_tile) {
+                    if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
+                            win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
+                            d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_, pf_partials,
+                            d_b_ctrs, sub_m, H, sm_count_, stream_,
+                            /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
+                            "tp2 pf cold compute", err_out)) {
+                        return false;
+                    }
+                } else {
+                    if (total_stashed_cold + n_sub > tile_plan.max_stashed_cold) {
+                        poison_on_tp2_fault();
+                        if (err_out) *err_out = "TP=2 1-sweep cold W2 stash capacity exceeded";
+                        return false;
+                    }
+                    if (!check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
+                            win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_,
+                            d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
+                            d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_,
+                            d_b_ctrs + 0, sub_m, H, sm_count_, stream_,
+                            /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
+                            "tp2 pf cold w1w3", err_out) ||
+                        !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_tile_slots(
+                            d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                            d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
+                            d_b_ptrs, pf_partials, d_b_ctrs + 1,
+                            sub_m, n_tile, sm_count_, stream_,
+                            /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_,
+                            /*col0=*/0, /*w2_col_base=*/0,
+                            ds41::tp2_split_moe::kTp2OffW2, ds41::tp2_split_moe::kTp2OffS2),
+                            "tp2 pf cold w2 tile0", err_out) ||
+                        !check_cuda(ds41::tp2_split_moe::launch_tp2_stash_cold_w2_tail(
+                            d_active_exp_, d_b_map, n_sub, d_b_ptrs,
+                            pf_stash_base, total_stashed_cold, tile_plan.max_stashed_cold,
+                            tile_plan.stash_src_off, tile_plan.stash_copy_bytes, tile_plan.stash_slot_stride,
+                            d_tp2_cold_active_ptrs_, d_tp2_cold_ei_map_,
+                            sm_count_, stream_, tp2_gpu_fault_dev_),
+                            "tp2 pf stash cold w2 tail", err_out)) {
+                        return false;
+                    }
+                    total_stashed_cold += n_sub;
+                }
             }
+            // Record cur_bank completion event IMMEDIATELY after cold compute (+ stash copy,
+            // BEFORE hot slice chunk+1) so NVMe never overwrites live bank weights and can
+            // recycle cur_bank while GPU computes hot slice chunk+1!
             if (!check_cuda(cudaEventRecord(tp2_pf_bank_ev_[cur_bank], stream_),
                             "tp2 pf record bank_ev", err_out)) {
                 return false;
             }
+            if (chunk + 1u < num_hot_slices) {
+                if (!launch_hot_slice(chunk + 1u)) return false;
+            }
         }
 
-        // Canonical ascending-slot FP32 combine for window [m0, m0 + sub_m)
-        const float* const win_sh_ptr = run_shared ? (d_shared_out_ + static_cast<size_t>(m0) * H) : nullptr;
+        // Canonical ascending-slot FP32 combine for Tile 0 (`col0 = 0`, width `n_tile`)
+        const float* const win_sh_ptr = (pf_sh_base != nullptr) ? (pf_sh_base + static_cast<size_t>(m0) * H) : nullptr;
         float* const win_out_ptr      = d_moe_out + static_cast<size_t>(m0) * H;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
-                win_sh_ptr, d_tp2_partials_, win_out_ptr,
-                sub_m, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
-                "tp2 pf canonical_combine_f32", err_out)) {
+                win_sh_ptr, pf_partials, win_out_ptr,
+                sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
+                /*out_stride=*/H, /*col0=*/0),
+                "tp2 pf canonical_combine_f32 tile0", err_out)) {
             return false;
         }
-        // Stage B W4 (MiaAI-Lab 0030/0038/0110): discard dead window SwiGLU scratch in L2 (sm_120+).
+
+        // Tiles 1 .. T-1: W2-only from resident hot slots + arena-stashed cold W2-tail/S2
+        // (reusing live `d_moe_act_fp8_` / `d_moe_act_sc_` from Tile 0 -> ZERO extra NVMe I/O!).
+        for (int tile = 1; tile < tile_plan.num_tiles; ++tile) {
+            const int col0 = tile * n_tile;
+            if (!check_cuda(cudaMemsetAsync(d_tp2_work_ctrs_, 0, 4u * sizeof(uint32_t), stream_),
+                            "tp2 pf tileN work_ctrs", err_out)) {
+                return false;
+            }
+            if (n_hot > 0) {
+                if (!check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_tile_slots(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                        d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, /*d_num_subset=*/nullptr,
+                        d_tp2_hot_active_ptrs_, pf_partials, d_tp2_work_ctrs_ + 0,
+                        sub_m, n_tile, sm_count_, stream_,
+                        /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_,
+                        /*col0=*/col0, /*w2_col_base=*/0,
+                        ds41::tp2_split_moe::kTp2OffW2, ds41::tp2_split_moe::kTp2OffS2,
+                        /*fixed_num_subset=*/n_hot),
+                        "tp2 pf hot w2 tileN", err_out)) {
+                    return false;
+                }
+            }
+            if (total_stashed_cold > 0) {
+                if (!check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_tile_slots(
+                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
+                        d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, /*d_num_subset=*/nullptr,
+                        d_tp2_cold_active_ptrs_, pf_partials, d_tp2_work_ctrs_ + 1,
+                        sub_m, n_tile, sm_count_, stream_,
+                        /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_,
+                        /*col0=*/col0, /*w2_col_base=*/n_tile,
+                        /*w2_slot_off=*/0u, /*s2_slot_off=*/tile_plan.stash_s2_off,
+                        /*fixed_num_subset=*/total_stashed_cold),
+                        "tp2 pf cold stash w2 tileN", err_out)) {
+                    return false;
+                }
+            }
+            if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
+                    win_sh_ptr, pf_partials, win_out_ptr,
+                    sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
+                    /*out_stride=*/H, /*col0=*/col0),
+                    "tp2 pf canonical_combine_f32 tileN", err_out)) {
+                return false;
+            }
+        }
+
+        // Stage B W4 (MiaAI-Lab 0030/0038/0110): discard dead window SwiGLU scratch in L2 AFTER
+        // all W2 tiles have finished reading `d_moe_act_fp8_` / `d_moe_act_sc_` (sm_120+).
         const size_t pf_dead_act_bytes = static_cast<size_t>(sub_m) * kTopK * static_cast<size_t>(I_rank);
         const size_t pf_dead_sc_bytes  = static_cast<size_t>(sub_m) * kTopK * static_cast<size_t>(I_rank / 32);
         if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_fp8_, pf_dead_act_bytes, stream_),

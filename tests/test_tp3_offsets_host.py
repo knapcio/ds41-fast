@@ -260,7 +260,7 @@ WIRING = (
     (ATTN, "tp_policy_.even_sp_a2a &&", 2),
     (PINGPONG, "tp_policy_.even_sp_a2a &&", 3),
     (PAIRED, "tp_policy_.even_sp_a2a &&", 1),
-    (ATTN, "tp_policy_.prefill_indexer &&", 1),
+    (ATTN, "tp_policy_.prefill_indexer &&", 2),
     # Rank 2 has 16 heads like a rank of four. Without the policy it alone would plan the gather.
     (CQSP, "} else if (tp_policy_.cqsp64_gather && cqsp64_shard_eligible(lw)) {", 1),
     # Gathers behind a CED offset need more padding with three ranks.

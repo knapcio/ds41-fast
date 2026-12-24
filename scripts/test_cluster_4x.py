@@ -840,7 +840,9 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out.count("--worker"), 1)
             for text in ("--world-size 2 ", "DS41_WORLD_SIZE=2 ", "DS41_MAX_SLOTS=16 ",
                          "DS41_KV_TOKENS=2097152 ", "DS41_MAX_MODEL_LEN=327680 ",
-                         "DS41_ENGRAM_CACHE_MIB=512 ", "DS41_Z2B_MXFP8=0 ",
+                         "DS41_ENGRAM_CACHE_MIB=384 ", "DS41_ENGRAM_SAFETY_FLOOR_MIB=3072 ",
+                         "DS41_TP2_AVG_CAP=252 ", "DS41_TP2_CUDA_GRAPH=1 ",
+                         "DS41_PREFIX_MICRO_CONT=1 ", "DS41_Z2B_MXFP8=0 ",
                          "MALLOC_ARENA_MAX=2 ", "MALLOC_MMAP_THRESHOLD_=131072 ",
                          "DS41_PACK_DIR=~/models/ds41-pack-tp2 "):
                 self.assertEqual(out.count(text), 2, text)

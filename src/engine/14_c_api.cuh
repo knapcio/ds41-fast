@@ -906,23 +906,76 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 min_draft_max, std::min(parsed_draft_max, ds41::runtime::kMaxSpecK));
 
             // Initialize TP=2 NVMe-aware Dynamic-K governor + Stage B W3 Knapsack K,
-            // Pre-L0 dead_rows_tau, and COPY_FIRST fast-path when world_size == 2 & offload active.
+            // Pre-L0 dead_rows_tau, COPY_FIRST fast-path, and real TP=2 NVMe-aware
+            // TreeCostV2 pricing when world_size == 2 & offload active.
             if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
+                eng->engram_store.attach_tp2_nvme_arbiter(eng->tp4_runtime.tp2_nvme_arbiter());
                 ds41::tp2::DynamicKConfig dk_cfg{};
                 dk_cfg.base_max_k = static_cast<uint32_t>(
                     std::max(0, std::min(eng->spec_k, ds41::runtime::kMaxSpecK)));
+                // Use calibrated GB10 TP=2 physics defaults (nvme_bw_gbs = 11.4,
+                // dense_attn_base_ms = 0.72, min_k_low_c = 0) with explicit env overrides.
+                if (const char* bw_e = std::getenv("DS41_TP2_DK_NVME_BW"); bw_e && *bw_e) {
+                    const double v = std::strtod(bw_e, nullptr);
+                    if (std::isfinite(v) && v >= 0.5 && v <= 50.0) dk_cfg.nvme_bw_gbs = v;
+                }
+                if (const char* mk_e = std::getenv("DS41_TP2_DK_MIN_K"); mk_e && *mk_e) {
+                    const long v = std::strtol(mk_e, nullptr, 10);
+                    dk_cfg.min_k_low_c = static_cast<uint32_t>(std::clamp<long>(v, 0, ds41::runtime::kMaxSpecK));
+                }
+                const uint32_t rt_avg_cap = ds41::runtime::tp2_stage_a::resolve_tp2_avg_cap(
+                    std::getenv("DS41_TP2_AVG_CAP"));
                 const uint32_t rt_min_cap = eng->tp4_runtime.tp2_min_layer_cap();
+                if (rt_avg_cap > 0u) {
+                    dk_cfg.avg_resident_cap = rt_avg_cap;
+                }
                 if (rt_min_cap >= ds41::tp2::kTopK) {
                     dk_cfg.min_layer_cap = rt_min_cap;
                 }
                 eng->tp2_dynamic_k.reset(dk_cfg);
+                if (rt_avg_cap > 0u && rt_min_cap >= ds41::tp2::kTopK) {
+                    eng->tp2_dynamic_k.update_resident_caps(rt_avg_cap, rt_min_cap);
+                }
                 eng->tp2_dynamic_k.set_knapsack_enabled(
                     ds41::tp2::knapsack_k_enabled_from_env(static_cast<int>(cfg->world_size), true));
-                eng->tp2_dynamic_k.set_dead_rows_cfg(
-                    ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), true));
+                {
+                    auto dr_cfg = ds41::tp2::DeadRowsTauConfig::from_env(
+                        static_cast<int>(cfg->world_size), true);
+                    const char* dr_env = std::getenv("DS41_TP2_DEAD_ROWS_TAU");
+                    if (!dr_env || !*dr_env) {
+                        // Adaptive NVMe-aware dead-row survival threshold: gentler at warm
+                        // p_cold=0.01 (0.215) and tighter under cold misses (p_cold=0.10 -> 0.35).
+                        dr_cfg.tau              = 0.20;
+                        dr_cfg.nvme_slope_boost = 1.50;
+                        dr_cfg.enabled          = true;
+                    }
+                    eng->tp2_dynamic_k.set_dead_rows_cfg(dr_cfg);
+                }
                 eng->tp2_dynamic_k.set_copy_first_cfg(
                     ds41::copy_first::CopyFirstConfig::from_env(static_cast<int>(cfg->world_size), true));
-                eng->tp2_dynamic_k_active = true;
+                // Re-price C1 TreeCostV2 & draft planners using real TP=2 NVMe-aware costs
+                // BEFORE StartupAgreement so both ranks agree bit-for-bit on the TP=2 cost curve.
+                const auto tp2_scale = ds41::tp3_cost::tp2_scale_from_env(
+                    static_cast<int>(cfg->world_size), true, dk_cfg.init_p_cold);
+                if (tp2_scale.on()) {
+                    eng->tp3_cost = tp2_scale;
+                    eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env(
+                        eng->tp3_cost, static_cast<int>(cfg->world_size));
+                    eng->c1_tree_cost_v2.tp2_priced = true;
+                    eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
+                    eng->static_spec_cost = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
+                    eng->c1_bayes_tree_ctrl.configure_priors(
+                        static_cast<float>(eng->static_spec_cost.base_step_ms),
+                        static_cast<float>(eng->static_spec_cost.per_row_ms),
+                        static_cast<float>(eng->static_spec_cost.fork_row_ms));
+                    eng->profiled_budget_cfg = ds41::profiled_budget::Config::from_env(
+                        ds41::m192_fast::mask(), eng->tp3_cost, static_cast<int>(cfg->world_size));
+                }
+                bool dk_on = true;
+                if (const char* dk_e = std::getenv("DS41_TP2_DYNAMIC_K"); dk_e && *dk_e) {
+                    dk_on = (std::atoi(dk_e) != 0);
+                }
+                eng->tp2_dynamic_k_active = dk_on;
             } else {
                 eng->tp2_dynamic_k.set_dead_rows_cfg(
                     ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), false));
@@ -1815,16 +1868,19 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 static_cast<unsigned long long>(eng->startup_digest));
             if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%u/%u TP2 NVMe offload ACTIVE (min_layer_cap=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, base_k=%d, residency_digest=0x%016llx)\n",
+                    "[ds41_engine] rank=%u/%u TP2 NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
                     cfg->rank, cfg->world_size,
+                    eng->tp2_dynamic_k.avg_resident_cap(),
                     eng->tp4_runtime.tp2_min_layer_cap(),
                     eng->tp2_dynamic_k_active ? 1 : 0,
                     eng->tp2_dynamic_k.knapsack_enabled() ? 1 : 0,
                     eng->tp2_dynamic_k.dead_rows_cfg().tau,
+                    eng->tp2_dynamic_k.dead_rows_cfg().nvme_slope_boost,
                     eng->tp2_dynamic_k.copy_first_cfg().enabled ? 1 : 0,
                     eng->slice.cfg.dual_regime.enabled ? 1 : 0,
                     eng->slice.cfg.packed_short.enabled ? 1 : 0,
                     eng->slice.cfg.suffix_replay.enabled ? 1 : 0,
+                    eng->c1_tree_cost_v2.step_ms[1],
                     eng->spec_k,
                     static_cast<unsigned long long>(eng->tp4_runtime.tp2_residency_digest_u64()));
             }
@@ -1949,6 +2005,10 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         }
     } catch (...) {
         gpu_quarantined = true;
+    }
+    engine->engram_store.attach_tp2_nvme_arbiter(nullptr);
+    if (ExternalEngramStore::global_tp2_nvme_arbiter() == engine->tp4_runtime.tp2_nvme_arbiter()) {
+        ExternalEngramStore::set_global_tp2_nvme_arbiter(nullptr);
     }
     try {
         if (!engine->cluster.shutdown_and_close(engine->cfg.rank == 0 && !gpu_quarantined, gpu_quarantined)) {

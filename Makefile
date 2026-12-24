@@ -913,7 +913,13 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_w1_memory_host \
 	$(BUILD)/test_tp2_w2_nvme_engram_host \
 	$(BUILD)/test_tp2_w3_sched_spec_host \
-	$(BUILD)/test_tp2_w4_kernels_roce_host
+	$(BUILD)/test_tp2_w4_kernels_roce_host \
+	$(BUILD)/test_tp2_nvme_uring_host \
+	$(BUILD)/test_tp2_nvme_proxy_host \
+	$(BUILD)/test_tp2_split_moe_host \
+	$(BUILD)/test_tp2_prefill_1sweep_host \
+	$(BUILD)/test_tp2_expert_cache_host \
+	$(BUILD)/test_tp2_dynamic_k_host
 
 $(BUILD)/test_tp2_layout_host: tests/test_tp2_layout_host.cpp include/ds41_inline_w2_scales.hpp include/ds41_prefill_paired_32k.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
@@ -947,6 +953,24 @@ $(BUILD)/test_tp2_w3_sched_spec_host: tests/test_tp2_w3_sched_spec_host.cpp incl
 
 $(BUILD)/test_tp2_w4_kernels_roce_host: tests/test_tp2_w4_kernels_roce_host.cpp include/ds41_decode_graph.hpp include/ds41_ptx_l2_hints.cuh include/ds41_roce_td_verbs.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+$(BUILD)/test_tp2_nvme_uring_host: tests/test_tp2_nvme_uring_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp2_nvme_proxy_host: tests/test_tp2_nvme_proxy_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp2_split_moe_host: tests/test_tp2_split_moe_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+$(BUILD)/test_tp2_prefill_1sweep_host: tests/test_tp2_prefill_1sweep_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_prefill_slice.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp include/ds41_tp2_expert_cache.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/test_tp2_dynamic_k_host: tests/test_tp2_dynamic_k_host.cpp include/ds41_tp2_dynamic_k.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_tp3_cost_scale.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 .PHONY: test-tp2
 test-tp2: $(TP2_HOST_BINS)

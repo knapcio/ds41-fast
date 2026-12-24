@@ -96,6 +96,7 @@ inline Candidate prompt_winner(const Candidate* gathered, int rank, int world = 
                (remote.score == local.score && remote.token_id < local.token_id)
             ? remote : local;
     };
+    if (world == 2) return pick(gathered[0], gathered[1]);
     if (world == 3) return pick(pick(gathered[0], gathered[1]), gathered[2]);
     return pick(pick(gathered[rank], gathered[rank ^ 1]),
                 pick(gathered[rank ^ 2], gathered[rank ^ 3]));

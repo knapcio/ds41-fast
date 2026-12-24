@@ -569,6 +569,18 @@ void test_dual_regime_packed_prefill_and_wiring() {
         }
         const std::vector<int> want_raw = {2, 5, 8, 11, 14, 17, 20};
         CHECK(raw_cuts == want_raw);
+
+        // Wave A3: TP=2 default lifts active_decode_chunk_cap -> 16384 (Staggered C4: 14 -> 4 sweeps!)
+        // with 2-layer Engram-safe yielding for rows > 8192 and TP=2 non-poison parking_fits(16384, 16384, 2)!
+        ps::DualRegimeConfig tp2_def{};
+        tp2_def.enabled = true;
+        CHECK(tp2_def.active_decode_chunk_cap == 16384);
+        CHECK(ps::parking_fits(16384, 16384, 2, false));
+        CHECK(!ps::parking_fits(16384, 16384, 2, true));
+        const auto wide_dec = ps::plan_dual_regime_prefill(tp2_def, /*active_decoders=*/2, 16384, 0, 15457, true);
+        CHECK(wide_dec.regime == ps::PrefillRegime::ActiveDecodeInterleave);
+        CHECK(wide_dec.chunk_cap == 16384);
+        CHECK((wide_dec.full_segment_mask & ps::kEngramNoYieldMask) == 0u);
     }
 
     // 4b. PackedShortPrefillPlanner: 8x C8 prompts packed into ONE MoE sweep (saves 7/8 NVMe sweeps!)

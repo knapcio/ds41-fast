@@ -35,13 +35,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace ds41::tp2 {
@@ -208,9 +212,46 @@ struct Tp2PoolBacking {
 // Lock-Free In-Graph NVMe Proxy Thread (Demand-First + Optional Probation)
 // ============================================================================
 
+// Resolve default NVMe proxy CPU pinning:
+//   - Unset or "auto": highest online CPU core (`sysconf(_SC_NPROCESSORS_ONLN) - 1`,
+//     typically CPU 19 Cortex-X925 on GB10).
+//   - `DS41_TP2_NVME_PIN_CPU=-1` (or "off"/"none"): disables CPU pinning (-1).
+//   - `DS41_TP2_NVME_PIN_CPU=<N>`: pins to CPU N (clamped to online range).
+inline int resolve_default_nvme_pin_cpu() noexcept {
+    const long nprocs   = ::sysconf(_SC_NPROCESSORS_ONLN);
+    const int  auto_cpu = (nprocs > 0L) ? static_cast<int>(nprocs - 1L) : -1;
+    const char* env     = std::getenv("DS41_TP2_NVME_PIN_CPU");
+    if (!env || env[0] == '\0') {
+        return auto_cpu;
+    }
+    if (std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return auto_cpu;
+    }
+    if (std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0 ||
+        std::strcmp(env, "none") == 0 || std::strcmp(env, "NONE") == 0) {
+        return -1;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(env, &end, 10);
+    if (errno != 0 || end == env || (end && *end != '\0')) {
+        return auto_cpu;
+    }
+    if (v < 0L) return -1;
+    if (nprocs > 0L && v >= nprocs) return static_cast<int>(nprocs - 1L);
+    return static_cast<int>(v);
+}
+
+inline bool nvme_profile_env_enabled() noexcept {
+    const char* env = std::getenv("DS41_TP2_PROFILE_NVME");
+    if (!env || env[0] == '\0') return false;
+    return std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+           std::strcmp(env, "TRUE") == 0 || std::strcmp(env, "yes") == 0;
+}
+
 struct Tp2NvmeProxyConfig {
     uint32_t rank                        = 0u;
-    int      pin_cpu                     = -1;      // >= 0 pins proxy thread on Linux (e.g. Cortex-X925)
+    int      pin_cpu                     = resolve_default_nvme_pin_cpu(); // Auto-selects highest online core (CPU 19 Cortex-X925 on GB10); -1 disables
     int      sched_fifo_prio             = 45;
     uint32_t lookahead_max               = 0u;      // DEFAULT OFF (0 = zero probation I/O, zero queue inversion)
     bool     enable_role_major_pipeline  = true;    // Stage B W2: two-phase W13 (6 MiB) -> W2 (3 MiB) early wakeup
@@ -227,6 +268,11 @@ struct Tp2NvmeProxyStats {
     uint64_t w13_early_wakeups      = 0ULL;
     uint64_t total_lookups          = 0ULL;
     uint64_t total_cold_misses      = 0ULL;
+    uint64_t total_cold_experts_read = 0ULL;
+    uint64_t total_cold_bytes_read  = 0ULL;
+    uint64_t total_nvme_wait_ns     = 0ULL;
+    uint64_t total_w13_wait_ns      = 0ULL;
+    uint64_t nvme_read_calls        = 0ULL;
     uint64_t lookahead_issued       = 0ULL;
     uint64_t probation_hits         = 0ULL;
     uint64_t promotions_emitted     = 0ULL;
@@ -300,6 +346,12 @@ public:
         ring_faulted_.store(false, std::memory_order_release);
         abort_requested_.store(false, std::memory_order_release);
         stats_ = Tp2NvmeProxyStats{};
+        prof_cold_experts_read_.store(0ULL, std::memory_order_relaxed);
+        prof_cold_bytes_read_.store(0ULL, std::memory_order_relaxed);
+        prof_nvme_wait_ns_.store(0ULL, std::memory_order_relaxed);
+        prof_w13_wait_ns_.store(0ULL, std::memory_order_relaxed);
+        prof_nvme_read_calls_.store(0ULL, std::memory_order_relaxed);
+        profile_nvme_ = nvme_profile_env_enabled();
 
         // Publish initial boot-resident slot_ptrs into hot_slot_ptrs (and legacy slot_table_).
         if (slot_table_)  slot_table_->clear();
@@ -332,7 +384,8 @@ public:
     }
 
     void stop() noexcept {
-        if (running_.load(std::memory_order_acquire)) {
+        const bool was_running = running_.load(std::memory_order_acquire);
+        if (was_running) {
             stop_flag_.store(true, std::memory_order_release);
             if (worker_.joinable()) worker_.join();
             running_.store(false, std::memory_order_release);
@@ -340,6 +393,11 @@ public:
         std::lock_guard<std::mutex> lk(io_mu_);
         if (la_inflight_ && engine_) {
             drain_lookahead_locked(/*blocking=*/true);
+        }
+        if (was_running && profile_nvme_ &&
+            (stats_.requests_handled > 0ULL ||
+             prof_nvme_read_calls_.load(std::memory_order_relaxed) > 0ULL)) {
+            print_profile_summary_locked(stderr);
         }
     }
 
@@ -390,10 +448,37 @@ public:
 
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     bool lookahead_enabled() const noexcept { return lookahead_enabled_; }
+    int  effective_pin_cpu() const noexcept { return cfg_.pin_cpu; }
 
     Tp2NvmeProxyStats stats() const noexcept {
         std::lock_guard<std::mutex> lk(io_mu_);
-        return stats_;
+        Tp2NvmeProxyStats out = stats_;
+        out.total_cold_experts_read = prof_cold_experts_read_.load(std::memory_order_relaxed);
+        out.total_cold_bytes_read   = prof_cold_bytes_read_.load(std::memory_order_relaxed);
+        out.total_nvme_wait_ns      = prof_nvme_wait_ns_.load(std::memory_order_relaxed);
+        out.total_w13_wait_ns       = prof_w13_wait_ns_.load(std::memory_order_relaxed);
+        out.nvme_read_calls         = prof_nvme_read_calls_.load(std::memory_order_relaxed);
+        return out;
+    }
+
+    // Lock-free atomic timing/volume counters (safe to poll from telemetry threads)
+    uint64_t total_cold_experts_read() const noexcept {
+        return prof_cold_experts_read_.load(std::memory_order_relaxed);
+    }
+    uint64_t total_cold_bytes_read() const noexcept {
+        return prof_cold_bytes_read_.load(std::memory_order_relaxed);
+    }
+    uint64_t total_nvme_wait_ns() const noexcept {
+        return prof_nvme_wait_ns_.load(std::memory_order_relaxed);
+    }
+    uint64_t total_w13_wait_ns() const noexcept {
+        return prof_w13_wait_ns_.load(std::memory_order_relaxed);
+    }
+
+    void print_profile_summary(FILE* out = stderr) const noexcept {
+        if (!out) return;
+        std::lock_guard<std::mutex> lk(io_mu_);
+        print_profile_summary_locked(out);
     }
 
     std::mutex& io_mutex() noexcept { return io_mu_; }
@@ -876,6 +961,13 @@ private:
             ops[i].slot_tag    = best;
         }
 
+        if (np > 1u) {
+            std::sort(ops, ops + np, [](const ExpertReadOp& a, const ExpertReadOp& b) noexcept {
+                if (a.file_offset != b.file_offset) return a.file_offset < b.file_offset;
+                return a.slot_tag < b.slot_tag;
+            });
+        }
+
         if (!engine_->submit_experts_async(ops, np, IoPriority::Lookahead)) {
             if (engine_->is_faulted()) {
                 latch_proxy_fault_locked(engine_->last_fault_code());
@@ -1124,6 +1216,15 @@ private:
             }
         }
 
+        // LBA-sort cold NVMe read ops by physical file_offset ascending for sequential SSD dispatch!
+        if (nvme_ops.size() > 1u) {
+            std::sort(nvme_ops.begin(), nvme_ops.end(),
+                      [](const ExpertReadOp& a, const ExpertReadOp& b) noexcept {
+                          if (a.file_offset != b.file_offset) return a.file_offset < b.file_offset;
+                          return a.slot_tag < b.slot_tag;
+                      });
+        }
+
         bool io_ok = true;
         const bool use_role_major =
             cfg_.enable_role_major_pipeline &&
@@ -1164,6 +1265,8 @@ private:
 
         bool w13_published = false;
         if (!nvme_ops.empty()) {
+            const uint64_t io_t0 = steady_now_ns();
+            uint64_t w13_ns = 0ULL;
             if (use_role_major) {
                 io_ok = engine_->read_experts_role_major_sync(
                     nvme_ops.data(),
@@ -1172,6 +1275,7 @@ private:
                         // All Role-0 W13 (6.000 MiB) CQEs complete & fenced with `dmb osh`!
                         // Publish cold pointers & release `w13_done_seq` IMMEDIATELY so GPU
                         // overlaps Cold W13+SwiGLU with Role-1 W2 (3.000 MiB) NVMe DMA!
+                        w13_ns = steady_now_ns() - io_t0;
                         publish_cold_ptrs_for_w13();
                         publish_w13_done_seq_locked(req_seq);
                         w13_published = true;
@@ -1183,6 +1287,19 @@ private:
             } else {
                 io_ok = engine_->read_experts_sync(
                     nvme_ops.data(), static_cast<uint32_t>(nvme_ops.size()), IoPriority::DemandMiss);
+            }
+            const uint64_t io_dt = steady_now_ns() - io_t0;
+            prof_nvme_wait_ns_.fetch_add(io_dt, std::memory_order_relaxed);
+            prof_nvme_read_calls_.fetch_add(1ULL, std::memory_order_relaxed);
+            if (w13_ns > 0ULL) {
+                prof_w13_wait_ns_.fetch_add(w13_ns, std::memory_order_relaxed);
+            }
+            if (io_ok) {
+                const uint64_t n_ops = static_cast<uint64_t>(nvme_ops.size());
+                uint64_t op_bytes = 0ULL;
+                for (const auto& op : nvme_ops) op_bytes += static_cast<uint64_t>(op.byte_len);
+                prof_cold_experts_read_.fetch_add(n_ops, std::memory_order_relaxed);
+                prof_cold_bytes_read_.fetch_add(op_bytes, std::memory_order_relaxed);
             }
         }
 
@@ -1289,10 +1406,38 @@ private:
 
         // Second explicit ARM64 `dmb osh` immediately BEFORE releasing `done_seq`!
         publish_done_seq_locked(req_seq);
+        if (profile_nvme_ && (stats_.requests_handled % 4000ULL) == 0ULL) {
+            print_profile_summary_locked(stderr);
+        }
+    }
+
+    void print_profile_summary_locked(FILE* out) const noexcept {
+        const uint64_t cold_exp  = prof_cold_experts_read_.load(std::memory_order_relaxed);
+        const uint64_t cold_b    = prof_cold_bytes_read_.load(std::memory_order_relaxed);
+        const uint64_t wait_ns   = prof_nvme_wait_ns_.load(std::memory_order_relaxed);
+        const uint64_t w13_ns    = prof_w13_wait_ns_.load(std::memory_order_relaxed);
+        const double   cold_mib  = static_cast<double>(cold_b) / (1024.0 * 1024.0);
+        const double   wait_ms   = static_cast<double>(wait_ns) / 1e6;
+        const double   gbps      = (wait_ns > 0ULL) ? (static_cast<double>(cold_b) / static_cast<double>(wait_ns)) : 0.0;
+        const double   avg_w13   = (stats_.w13_early_wakeups > 0ULL)
+                                       ? (static_cast<double>(w13_ns) / (1e6 * static_cast<double>(stats_.w13_early_wakeups)))
+                                       : 0.0;
+        std::fprintf(out,
+                     "[ds41_tp2_nvme_proxy] rank=%u pin_cpu=%d reqs=%llu lru_only=%llu "
+                     "cold_exp=%llu cold_mib=%.1f nvme_wait_ms=%.2f eff_gbps=%.2f "
+                     "avg_w13_ms=%.3f role_major=%llu prob_hits=%llu\n",
+                     cfg_.rank, cfg_.pin_cpu,
+                     static_cast<unsigned long long>(stats_.requests_handled),
+                     static_cast<unsigned long long>(stats_.lru_only_requests),
+                     static_cast<unsigned long long>(cold_exp),
+                     cold_mib, wait_ms, gbps, avg_w13,
+                     static_cast<unsigned long long>(stats_.role_major_pipelined),
+                     static_cast<unsigned long long>(stats_.probation_hits));
     }
 
     bool                initialized_       = false;
     bool                lookahead_enabled_ = false;
+    bool                profile_nvme_      = false;
     Tp2NvmeProxyConfig  cfg_{};
     Tp2ExpertCacheDir*  cache_             = nullptr;
     Tp2NvmeUringEngine* engine_            = nullptr;
@@ -1324,6 +1469,11 @@ private:
     std::array<uint16_t, kLookaheadMaxK> la_eids_{};
     std::array<uint32_t, kLookaheadMaxK> la_slots_{};
     Tp2NvmeProxyStats           stats_{};
+    std::atomic<uint64_t>       prof_cold_experts_read_{0ULL};
+    std::atomic<uint64_t>       prof_cold_bytes_read_{0ULL};
+    std::atomic<uint64_t>       prof_nvme_wait_ns_{0ULL};
+    std::atomic<uint64_t>       prof_w13_wait_ns_{0ULL};
+    std::atomic<uint64_t>       prof_nvme_read_calls_{0ULL};
 };
 
 // ============================================================================
@@ -1363,12 +1513,31 @@ struct PrefillBankHandle {
     uint32_t              bank      = 0u;
     uint32_t              layer     = 0u;
     bool                  in_flight = false;
+    uint64_t              submit_ns = 0ULL;
     std::vector<uint16_t> eids;
+};
+
+struct PrefillBankStats {
+    uint64_t all_hot_sweeps          = 0ULL;
+    uint64_t sparse_sweeps           = 0ULL;
+    uint64_t bulk_sweeps             = 0ULL;
+    uint64_t chunks_completed        = 0ULL;
+    uint64_t total_cold_experts_read = 0ULL;
+    uint64_t total_cold_bytes_read   = 0ULL;
+    uint64_t total_nvme_wait_ns      = 0ULL;
 };
 
 class PrefillColdBankController {
 public:
     PrefillColdBankController() = default;
+    ~PrefillColdBankController() {
+        if (profile_nvme_ &&
+            (chunks_completed_.load(std::memory_order_relaxed) > 0ULL ||
+             sparse_sweeps_.load(std::memory_order_relaxed) > 0ULL ||
+             bulk_sweeps_.load(std::memory_order_relaxed) > 0ULL)) {
+            print_profile_summary(stderr);
+        }
+    }
 
     bool init(
         const PrefillBankConfig& cfg,
@@ -1384,11 +1553,19 @@ public:
         for (uint32_t b = 0u; b < kPrefillScratchBanks; ++b) {
             if (!cfg.bank_bases[b]) return false;
         }
-        cfg_         = cfg;
-        cache_       = cache;
-        engine_      = engine;
-        arbiter_     = arbiter;
-        initialized_ = true;
+        cfg_          = cfg;
+        cache_        = cache;
+        engine_       = engine;
+        arbiter_      = arbiter;
+        initialized_  = true;
+        profile_nvme_ = nvme_profile_env_enabled();
+        all_hot_sweeps_.store(0ULL, std::memory_order_relaxed);
+        sparse_sweeps_.store(0ULL, std::memory_order_relaxed);
+        bulk_sweeps_.store(0ULL, std::memory_order_relaxed);
+        chunks_completed_.store(0ULL, std::memory_order_relaxed);
+        total_cold_experts_read_.store(0ULL, std::memory_order_relaxed);
+        total_cold_bytes_read_.store(0ULL, std::memory_order_relaxed);
+        total_nvme_wait_ns_.store(0ULL, std::memory_order_relaxed);
         clear_bank_ptrs(0u);
         clear_bank_ptrs(1u);
         return true;
@@ -1449,6 +1626,7 @@ public:
             out_plan.mode             = PrefillSweepMode::AllHot;
             out_plan.cold_touch_ratio = 0.0f;
             out_plan.num_chunks       = 0u;
+            all_hot_sweeps_.fetch_add(1ULL, std::memory_order_relaxed);
             return true;
         }
 
@@ -1463,9 +1641,11 @@ public:
             // Short-prompt TTFT protection: stream ONLY the sparse touched cold experts!
             out_plan.mode          = PrefillSweepMode::SparseDemand;
             out_plan.cold_to_fetch = std::move(touched_cold);
+            sparse_sweeps_.fetch_add(1ULL, std::memory_order_relaxed);
         } else {
             // Dense prefill chunk: sweep ALL non-resident experts of layer L in ascending disk order!
             out_plan.mode = PrefillSweepMode::ContiguousBulk;
+            bulk_sweeps_.fetch_add(1ULL, std::memory_order_relaxed);
             out_plan.cold_to_fetch.reserve(total_cold);
             for (uint16_t e = 0u; e < kNumExperts; ++e) {
                 if (!cache_->is_expert_resident(layer, e)) {
@@ -1533,10 +1713,42 @@ public:
         }
 
         if (arbiter_) arbiter_->enter_prefill();
-        if (!engine_->submit_experts_async(ops.data(), n, IoPriority::PrefillSweep)) {
+        const uint64_t sub_t0 = steady_now_ns();
+        constexpr uint64_t kPrefillArbiterTimeoutNs = 15000000000ULL; // 15 s fail-closed bound
+        uint32_t wait_iter = 0u;
+        bool submitted = false;
+        while (true) {
+            if (engine_->submit_experts_async(ops.data(), n, IoPriority::PrefillSweep)) {
+                submitted = true;
+                break;
+            }
+            if (engine_->is_faulted() ||
+                engine_->last_arbiter_status() != ArbiterAcquireStatus::WouldBlock) {
+                break;
+            }
+            if (steady_now_ns() - sub_t0 > kPrefillArbiterTimeoutNs) {
+                std::fprintf(stderr,
+                    "[ds41_tp2_prefill_nvme] FATAL: start_chunk_async(layer=%u, chunk=%u, n=%u) arbiter wait timed out\n",
+                    plan.layer, chunk_idx, n);
+                break;
+            }
+            if (wait_iter < 128u) {
+                cpu_relax();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            ++wait_iter;
+        }
+        if (!submitted) {
+            std::fprintf(stderr,
+                "[ds41_tp2_prefill_nvme] start_chunk_async FAILED: layer=%u chunk=%u bank=%u n=%u faulted=%d fault=%u arb_status=%u\n",
+                plan.layer, chunk_idx, bank, n, engine_->is_faulted() ? 1 : 0,
+                static_cast<unsigned>(engine_->last_fault_code()),
+                static_cast<unsigned>(engine_->last_arbiter_status()));
             if (arbiter_) arbiter_->exit_prefill();
             return false;
         }
+        h.submit_ns = sub_t0;
         h.in_flight = true;
         return true;
     }
@@ -1546,8 +1758,11 @@ public:
         if (!h.in_flight) return true;
         h.in_flight = false;
 
+        const uint64_t wait_t0 = steady_now_ns();
         bool completed = false;
         const bool ok = engine_->poll_or_wait_async(/*blocking=*/true, &completed);
+        const uint64_t wait_dt = steady_now_ns() - wait_t0;
+        total_nvme_wait_ns_.fetch_add(wait_dt, std::memory_order_relaxed);
         if (arbiter_) arbiter_->exit_prefill();
         if (!ok || !completed || engine_->is_faulted()) return false;
 
@@ -1558,7 +1773,44 @@ public:
             bank_ptrs_[h.bank][eid].store(ptr, std::memory_order_release);
         }
         abi_host_to_gpu_dma_fence();
+
+        const uint64_t n_exp = static_cast<uint64_t>(h.eids.size());
+        chunks_completed_.fetch_add(1ULL, std::memory_order_relaxed);
+        total_cold_experts_read_.fetch_add(n_exp, std::memory_order_relaxed);
+        total_cold_bytes_read_.fetch_add(n_exp * cfg_.slot_bytes, std::memory_order_relaxed);
         return true;
+    }
+
+    PrefillBankStats stats() const noexcept {
+        PrefillBankStats s{};
+        s.all_hot_sweeps          = all_hot_sweeps_.load(std::memory_order_relaxed);
+        s.sparse_sweeps           = sparse_sweeps_.load(std::memory_order_relaxed);
+        s.bulk_sweeps             = bulk_sweeps_.load(std::memory_order_relaxed);
+        s.chunks_completed        = chunks_completed_.load(std::memory_order_relaxed);
+        s.total_cold_experts_read = total_cold_experts_read_.load(std::memory_order_relaxed);
+        s.total_cold_bytes_read   = total_cold_bytes_read_.load(std::memory_order_relaxed);
+        s.total_nvme_wait_ns      = total_nvme_wait_ns_.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    void print_profile_summary(FILE* out = stderr) const noexcept {
+        if (!out) return;
+        const PrefillBankStats s = stats();
+        const double mib     = static_cast<double>(s.total_cold_bytes_read) / (1024.0 * 1024.0);
+        const double wait_ms = static_cast<double>(s.total_nvme_wait_ns) / 1e6;
+        const double gbps    = (s.total_nvme_wait_ns > 0ULL)
+                                   ? (static_cast<double>(s.total_cold_bytes_read) /
+                                      static_cast<double>(s.total_nvme_wait_ns))
+                                   : 0.0;
+        std::fprintf(out,
+                     "[ds41_tp2_prefill_nvme] sweeps(all_hot=%llu sparse=%llu bulk=%llu) "
+                     "chunks=%llu cold_exp=%llu cold_mib=%.1f nvme_wait_ms=%.2f eff_gbps=%.2f\n",
+                     static_cast<unsigned long long>(s.all_hot_sweeps),
+                     static_cast<unsigned long long>(s.sparse_sweeps),
+                     static_cast<unsigned long long>(s.bulk_sweeps),
+                     static_cast<unsigned long long>(s.chunks_completed),
+                     static_cast<unsigned long long>(s.total_cold_experts_read),
+                     mib, wait_ms, gbps);
     }
 
     const uint8_t* bank_expert_ptr(uint32_t bank, uint16_t eid) const noexcept {
@@ -1576,11 +1828,19 @@ private:
         }
     }
 
-    bool                      initialized_ = false;
+    bool                      initialized_  = false;
+    bool                      profile_nvme_ = false;
     PrefillBankConfig         cfg_{};
-    const Tp2ExpertCacheDir*  cache_       = nullptr;
-    Tp2NvmeUringEngine*       engine_      = nullptr;
-    NvmeArbiter*              arbiter_     = nullptr;
+    const Tp2ExpertCacheDir*  cache_        = nullptr;
+    Tp2NvmeUringEngine*       engine_       = nullptr;
+    NvmeArbiter*              arbiter_      = nullptr;
+    mutable std::atomic<uint64_t> all_hot_sweeps_{0ULL};
+    mutable std::atomic<uint64_t> sparse_sweeps_{0ULL};
+    mutable std::atomic<uint64_t> bulk_sweeps_{0ULL};
+    std::atomic<uint64_t>     chunks_completed_{0ULL};
+    std::atomic<uint64_t>     total_cold_experts_read_{0ULL};
+    std::atomic<uint64_t>     total_cold_bytes_read_{0ULL};
+    std::atomic<uint64_t>     total_nvme_wait_ns_{0ULL};
     std::array<std::array<std::atomic<const uint8_t*>, kNumExperts>, kPrefillScratchBanks> bank_ptrs_{};
 };
 

@@ -644,8 +644,8 @@ void test_width_768() {
         return routed_expert_m3_layout_valid(k, 5120, desc(W, cols, 2560), desc(W, cols, 2560), desc(W, 5120, cols / 2),
                                              desc(S, cols, 160), desc(S, cols, 160), desc(S, 5120, cols / 32));
     };
-    assert(valid(768, 768) && valid(576, 576));
-    assert(!valid(768, 576) && !valid(576, 768) && !valid(1152, 1152));
+    assert(valid(768, 768) && valid(576, 576) && valid(1152, 1152));
+    assert(!valid(768, 576) && !valid(576, 768) && !valid(1152, 768) && !valid(2304, 2304));
 
     // W1/W3: every block of the shared and the routed experts is one task, and the first CTAs cover
     // the shared expert.

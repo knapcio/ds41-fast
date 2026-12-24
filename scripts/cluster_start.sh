@@ -169,6 +169,7 @@ DEF_MAX_SLOTS=64
 DEF_KV_TOKENS=20971520
 DEF_MAX_MODEL_LEN=1048576
 DEF_ENGRAM_CACHE_MIB=8192
+DEF_ENGRAM_SAFETY_FLOOR_MIB=4096
 DS41_TP3_SWITCHED="${DS41_TP3_SWITCHED:-0}"
 if [[ "$WORLD_SIZE" == 3 ]]; then
   # Direct cables: port 0 goes to the next rank, port 1 to the previous one. Behind a switch port 0 serves both.
@@ -181,13 +182,15 @@ if [[ "$WORLD_SIZE" == 3 ]]; then
   DEF_ENGRAM_CACHE_MIB=2048
 elif [[ "$WORLD_SIZE" == 2 ]]; then
   # Direct 200G dual-rail QSFP DAC (port 0 <-> port 0) or optional 400G quad-rail (port 0 + port 1).
-  # Compact TP=2 defaults: 16 slots (full C8 concurrency), 320K ctx (>= 256K + output reserve), 512 MiB Engram cache.
+  # Compact TP=2 defaults: 16 slots (full C8 concurrency), 320K ctx (>= 256K + output reserve),
+  # 384 MiB 4-way Engram cache + 3072 MiB reserve floor for safe 128 GiB GB10 boot (~4.7-5.3 GiB free).
   DEF_PEERS="198.51.100.11:29610,198.51.100.12:29610"
   DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611"
   DEF_MAX_SLOTS=16
   DEF_KV_TOKENS=2097152
   DEF_MAX_MODEL_LEN=327680
-  DEF_ENGRAM_CACHE_MIB=512
+  DEF_ENGRAM_CACHE_MIB=384
+  DEF_ENGRAM_SAFETY_FLOOR_MIB=3072
 fi
 DS41_PEERS="${DS41_PEERS:-$DEF_PEERS}"
 DS41_PEERS_RAIL1="${DS41_PEERS_RAIL1:-$DEF_PEERS_RAIL1}"
@@ -258,9 +261,12 @@ env_default DS41_C1_TREE_COST_V2=1
 env_default DS41_C1_DUAL_CONF_CUTOFF=1
 env_default DS41_GRAPH_NODE_PRIO=0
 env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
-env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-4096}"
+env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-$DEF_ENGRAM_SAFETY_FLOOR_MIB}"
 if [[ "$WORLD_SIZE" == 3 ]]; then env_default DS41_ENABLE_TP3=1; fi # the engine refuses 3 ranks without it
 if [[ "$WORLD_SIZE" == 2 ]]; then
+  env_default DS41_TP2_AVG_CAP=252
+  env_default DS41_TP2_CUDA_GRAPH=1
+  env_default DS41_PREFIX_MICRO_CONT=1
   env_default DS41_Z2B_MXFP8=0
   env_default MALLOC_ARENA_MAX=2
   env_default MALLOC_MMAP_THRESHOLD_=131072

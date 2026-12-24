@@ -6,6 +6,7 @@ This page has only what is specific to this topology: hardware, network settings
 
 - No switch? [Four Sparks in a cable ring](switchless-ring.md)
 - Three Sparks? [TP=3](tp3.md)
+- Two Sparks? [TP=2 Native Lossless + NVMe Offload](tp2.md)
 
 ## Hardware
 

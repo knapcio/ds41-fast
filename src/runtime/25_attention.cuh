@@ -1658,7 +1658,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         cqsp64_local_idx,
                         M, max_c_len, env_strided_enc_indexer_min_clen()) &&
                     (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
-                    tp_policy_.even_sp_a2a && use_longctx && idx_same_slot && is_full_scan_layer &&
+                    tp_policy_.prefill_indexer && tp_policy_.even_sp_a2a && use_longctx && idx_same_slot && is_full_scan_layer &&
                     (layer_id < kCandidateSourceLayer) &&
                     ((M & 15) == 0) && ((M_sp_stride & 3) == 0) && (M_sp_stride >= 4) &&
                     (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&

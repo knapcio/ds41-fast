@@ -1,0 +1,309 @@
+// ============================================================================
+// tests/test_tp2_dynamic_k_host.cpp — TP=2 Dynamic-K, Geometric-MLE,
+//                                     TreeCostV2 & Knapsack Wiring Suite
+//
+// Verifies:
+//   1. Calibrated GB10 TP=2 physics defaults (`nvme_bw_gbs = 11.4`,
+//      `dense_attn_base_ms = 0.72`) and full 6-step `kLadder = {5,4,3,2,1,0}`
+//      (able to choose K=4 and K=2 smoothly on Prose!).
+//   2. Geometric-MLE acceptance inversion in `DynamicKGovernor::observe_step()`
+//      (fixes the severe raw `acc/K` underestimation bug across both C=1 and
+//      multi-stream C>1, including right-censored `acc == K` steps!).
+//   3. Live `update_resident_caps(avg_cap, min_cap)` propagation into both
+//      `DynamicKGovernor` and `knapsack_physics()`.
+//   4. Real TP=2 NVMe-aware `TreeCostV2Config` pricing (`tp2_scale_from_env`
+//      and `with_tp2_p_cold`) with deterministic monotonicity in `p_cold`,
+//      env override preservation, and bit-exact TP=4 digest invariance.
+//   5. Engine wiring contracts in `src/engine/12_step_tp4.cuh` and
+//      `src/engine/14_c_api.cuh` (Knapsack not clobbered by uniform K,
+//      CopyFirst probed before Knapsack, `update_resident_caps` wired).
+// ============================================================================
+
+#include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_tp2_dynamic_k.hpp"
+#include "ds41_tp3_cost_scale.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+namespace {
+
+using namespace ds41::tp2;
+
+int g_checks   = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                                           \
+    do {                                                                                      \
+        ++g_checks;                                                                           \
+        if (!(cond)) {                                                                        \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);            \
+            ++g_failures;                                                                     \
+        }                                                                                     \
+    } while (0)
+
+struct SplitMix64 {
+    uint64_t s;
+    explicit SplitMix64(uint64_t seed) noexcept : s(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31u);
+    }
+    double u01() noexcept {
+        return static_cast<double>(next() >> 11u) * (1.0 / 9007199254740992.0);
+    }
+};
+
+std::string read_text_file(const char* rel_path) {
+    std::ifstream ifs(rel_path);
+    if (!ifs.is_open()) return {};
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+void test_defaults_and_full_k_ladder() {
+    std::printf("[Test 1] Calibrated TP=2 defaults & full 6-step kLadder {5,4,3,2,1,0}...\n");
+
+    DynamicKConfig cfg{};
+    CHECK(std::fabs(cfg.nvme_bw_gbs - 11.4) < 1e-9);
+    CHECK(std::fabs(cfg.dense_attn_base_ms - 0.72) < 1e-9);
+    CHECK(DynamicKConfig::kLadder.size() == 6u);
+    CHECK(DynamicKConfig::kLadder[0] == 5u);
+    CHECK(DynamicKConfig::kLadder[1] == 4u);
+    CHECK(DynamicKConfig::kLadder[2] == 3u);
+    CHECK(DynamicKConfig::kLadder[3] == 2u);
+    CHECK(DynamicKConfig::kLadder[4] == 1u);
+    CHECK(DynamicKConfig::kLadder[5] == 0u);
+
+    // Verify intermediate ladder values K=4 and K=2 are reachable (not skipped!)
+    bool saw_k2 = false;
+    bool saw_k4 = false;
+    for (double p_acc : {0.35, 0.45, 0.55, 0.65, 0.75, 0.85}) {
+        for (double p_cold : {0.01, 0.03, 0.05, 0.08, 0.12, 0.16}) {
+            for (uint32_t c : {1u, 2u, 4u}) {
+                DynamicKConfig tcfg{};
+                tcfg.avg_resident_cap = 252u;
+                tcfg.min_layer_cap    = 192u;
+                tcfg.enforce_single_pass_cap = true;
+                DynamicKGovernor gov(tcfg);
+                gov.set_observed_accept_prob(p_acc);
+                gov.set_observed_p_cold(p_cold);
+                const auto d = gov.choose_k(c);
+                if (d.chosen_k == 2u) saw_k2 = true;
+                if (d.chosen_k == 4u) saw_k4 = true;
+            }
+        }
+    }
+    CHECK(saw_k2);
+    CHECK(saw_k4);
+
+    // Verify update_resident_caps(252, 192) propagates cleanly to governor & knapsack physics
+    DynamicKGovernor gov{};
+    gov.update_resident_caps(252u, 192u);
+    CHECK(gov.avg_resident_cap() == 252u);
+    CHECK(gov.min_layer_cap() == 192u);
+    const auto phys = gov.knapsack_physics();
+    CHECK(phys.avg_resident_cap == 252u);
+    CHECK(phys.min_layer_cap == 192u);
+    CHECK(std::fabs(phys.nvme_bw_gbs - 11.4) < 1e-9);
+}
+
+void test_geometric_mle_observe_step() {
+    std::printf("[Test 2] Geometric-MLE acceptance inversion (C=1 and C=4, censored & truncated)...\n");
+
+    // 2a. Single-stream Monte Carlo truncated geometric draws at K=5 for true p in {0.40, 0.60, 0.80}
+    // Under old broken `acc / K`, true p=0.60 at K=5 produced 0.276!
+    // Under exact truncated-geometric MLE, E[acc]/(E[acc]+E[rej]) converges right to true p!
+    for (double true_p : {0.40, 0.60, 0.80}) {
+        DynamicKConfig cfg{};
+        cfg.accept_ewma_alpha = 0.02; // Smooth averaging to verify unbiased convergence
+        DynamicKGovernor gov(cfg);
+        SplitMix64 rng(0x123456789ULL ^ static_cast<uint64_t>(true_p * 1000.0));
+        double sum_est = 0.0;
+        constexpr int kWarmup = 400;
+        constexpr int kEval   = 2000;
+        for (int step = 0; step < kWarmup + kEval; ++step) {
+            uint32_t acc = 0u;
+            while (acc < 5u && rng.u01() < true_p) ++acc;
+            gov.observe_step(0ULL, 0ULL, acc, 5u, 1u);
+            if (step >= kWarmup) sum_est += gov.accept_prob_ewma();
+        }
+        const double mean_est = sum_est / static_cast<double>(kEval);
+        std::printf("  C=1 K=5 true_p=%.2f -> estimated_p=%.4f\n", true_p, mean_est);
+        CHECK(std::fabs(mean_est - true_p) < 0.03);
+    }
+
+    // 2b. Multi-stream C=4 with exact per-stream reject counts (matches 12_step_tp4.cuh!)
+    {
+        constexpr double true_p = 0.60;
+        DynamicKConfig cfg{};
+        cfg.accept_ewma_alpha = 0.03;
+        DynamicKGovernor gov_exact(cfg), gov_fallback(cfg);
+        SplitMix64 rng(0xCAFEBABEULL);
+        double sum_exact = 0.0;
+        double sum_fb    = 0.0;
+        constexpr int kWarmup = 300;
+        constexpr int kEval   = 1500;
+        for (int step = 0; step < kWarmup + kEval; ++step) {
+            uint32_t tot_acc = 0u;
+            uint32_t tot_rej = 0u;
+            for (int r = 0; r < 4; ++r) {
+                uint32_t acc = 0u;
+                while (acc < 5u && rng.u01() < true_p) ++acc;
+                tot_acc += acc;
+                if (acc < 5u) ++tot_rej;
+            }
+            gov_exact.observe_step(0ULL, 0ULL, tot_acc, 20u, 4u, tot_rej);
+            gov_fallback.observe_step(0ULL, 0ULL, tot_acc, 20u, 4u);
+            if (step >= kWarmup) {
+                sum_exact += gov_exact.accept_prob_ewma();
+                sum_fb    += gov_fallback.accept_prob_ewma();
+            }
+        }
+        const double mean_exact = sum_exact / static_cast<double>(kEval);
+        const double mean_fb    = sum_fb / static_cast<double>(kEval);
+        std::printf("  C=4 K=5 true_p=%.2f -> exact_mle=%.4f fallback_mle=%.4f\n",
+                    true_p, mean_exact, mean_fb);
+        CHECK(std::fabs(mean_exact - true_p) < 0.025);
+        CHECK(std::fabs(mean_fb - true_p) < 0.045);
+    }
+
+    // 2c. Censored all-accepted steps (acc=5, prop=5) raise estimate smoothly above 0.88!
+    {
+        DynamicKGovernor gov{};
+        gov.set_observed_accept_prob(0.60);
+        for (int i = 0; i < 15; ++i) {
+            gov.observe_step(0ULL, 0ULL, 5u, 5u, 1u, 0u);
+        }
+        CHECK(gov.accept_prob_ewma() > 0.90);
+        CHECK(gov.accept_prob_ewma() <= 0.98);
+    }
+
+    // 2d. Deterministic fixed-input lockstep digest check
+    {
+        DynamicKGovernor g0{}, g1{};
+        for (uint32_t i = 0u; i < 50u; ++i) {
+            const uint32_t acc = i % 6u;
+            const uint32_t rej = (acc < 5u) ? 1u : 0u;
+            g0.observe_step(240ULL, 6ULL, acc, 5u, 1u, rej);
+            g1.observe_step(240ULL, 6ULL, acc, 5u, 1u, rej);
+            CHECK(g0.digest_u64() == g1.digest_u64());
+        }
+    }
+}
+
+void test_tp2_nvme_aware_tree_cost_v2() {
+    std::printf("[Test 3] TP=2 NVMe-aware TreeCostV2 pricing & TP=4 digest invariance...\n");
+
+    unsetenv("DS41_TP2_COST_SCALE");
+    unsetenv("DS41_TP3_COST_SCALE");
+    unsetenv("DS41_C1_TREE_COST_V2");
+    unsetenv("DS41_C1_TREE_COST_V2_MS");
+    unsetenv("DS41_C1_TREE_V2_STEP_MS");
+    unsetenv("DS41_C1_TREE_V2_SIBLING_MS");
+    unsetenv("DS41_C1_TREE_V2_CONT_MS");
+
+    // 3a. TP=4 default digest remains bit-exact (0xa7e8257f75ec951fULL)!
+    const auto tp4 = ds41::c1::TreeCostV2Config::from_env({}, 4);
+    CHECK(tp4.digest_u64() == 0xa7e8257f75ec951fULL);
+
+    // 3b. TP=2 scale produces realistic post-Wave-A GB10 prices (floor 46..59 ms, marginal 4.5..10 ms)
+    const auto s_warm  = ds41::tp3_cost::tp2_scale_from_env(2, true, 0.02);
+    const auto s_prose = ds41::tp3_cost::tp2_scale_from_env(2, true, 0.05);
+    const auto s_cold  = ds41::tp3_cost::tp2_scale_from_env(2, true, 0.10);
+    CHECK(s_warm.on() && s_prose.on() && s_cold.on());
+    CHECK(!ds41::tp3_cost::tp2_scale_from_env(4, true, 0.02).on());
+    CHECK(!ds41::tp3_cost::tp2_scale_from_env(2, false, 0.02).on());
+
+    const auto c_warm  = ds41::c1::TreeCostV2Config::from_env(s_warm, 2);
+    const auto c_prose = c_warm.with_tp2_p_cold(0.05);
+    const auto c_cold  = c_warm.with_tp2_p_cold(0.10);
+
+    // Floor M=1 in [46, 52] ms at warm p_cold=2%, growing monotonically with p_cold
+    CHECK(c_warm.step_ms[1] >= 46.0 && c_warm.step_ms[1] <= 52.0);
+    CHECK(c_prose.step_ms[1] > c_warm.step_ms[1]);
+    CHECK(c_cold.step_ms[1] > c_prose.step_ms[1]);
+
+    // Marginal row cost (M=6 - M=1)/5 in [4.5, 6.5] ms at warm p_cold=2%, NOT TP=4's 1.8 ms!
+    const double warm_slope = (c_warm.step_ms[6] - c_warm.step_ms[1]) / 5.0;
+    const double cold_slope = (c_cold.step_ms[6] - c_cold.step_ms[1]) / 5.0;
+    std::printf("  TP2 TreeCostV2 warm(2%%): M1=%.2fms M6=%.2fms slope=%.2fms/row sib=%.2fms init_tps=%.1f\n",
+                c_warm.step_ms[1], c_warm.step_ms[6], warm_slope, c_warm.sibling_ms, c_warm.init_tps);
+    std::printf("  TP2 TreeCostV2 cold(10%%): M1=%.2fms M6=%.2fms slope=%.2fms/row sib=%.2fms\n",
+                c_cold.step_ms[1], c_cold.step_ms[6], cold_slope, c_cold.sibling_ms);
+    CHECK(warm_slope >= 4.5 && warm_slope <= 6.5);
+    CHECK(cold_slope > warm_slope + 2.5);
+    CHECK(c_warm.sibling_ms >= 3.5 && c_warm.sibling_ms <= 5.5);
+    CHECK(c_cold.sibling_ms > 6.0 && c_cold.sibling_ms <= 9.0);
+    CHECK(c_warm.init_tps >= 30.0 && c_warm.init_tps <= 55.0);
+
+    // TreeRenewalState::reset initializes ema_ms to real TP=2 step_ms[6] (not stale 30 ms!)
+    ds41::c1::TreeRenewalState rs{};
+    rs.reset(c_warm);
+    CHECK(std::fabs(rs.ema_ms - c_warm.step_ms[6]) < 1e-6);
+    CHECK(std::fabs(rs.current_hurdle_tps(c_warm) - c_warm.init_tps) < 0.5);
+
+    // Explicit env overrides MUST win over with_tp2_p_cold!
+    setenv("DS41_C1_TREE_V2_SIBLING_MS", "6.25", 1);
+    const auto c_ovr = ds41::c1::TreeCostV2Config::from_env(s_warm, 2);
+    CHECK(std::fabs(c_ovr.sibling_ms - 6.25) < 1e-6);
+    const auto c_ovr_cold = c_ovr.with_tp2_p_cold(0.10);
+    CHECK(std::fabs(c_ovr_cold.sibling_ms - 6.25) < 1e-6);
+    unsetenv("DS41_C1_TREE_V2_SIBLING_MS");
+
+    // Opt-out DS41_TP2_COST_SCALE=0 disables TP=2 scale cleanly
+    setenv("DS41_TP2_COST_SCALE", "0", 1);
+    CHECK(!ds41::tp3_cost::tp2_scale_from_env(2, true, 0.05).on());
+    unsetenv("DS41_TP2_COST_SCALE");
+}
+
+void test_engine_wiring_contracts() {
+    std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
+
+    const std::string e12 = read_text_file("src/engine/12_step_tp4.cuh");
+    const std::string e14 = read_text_file("src/engine/14_c_api.cuh");
+    CHECK(!e12.empty());
+    CHECK(!e14.empty());
+
+    // Knapsack not clobbered by uniform tp2_k_dec.chosen_k
+    CHECK(e12.find("bool knapsack_applied = false;") != std::string::npos);
+    CHECK(e12.find("knapsack_applied = true;") != std::string::npos);
+    CHECK(e12.find("if (!knapsack_applied)") != std::string::npos);
+    CHECK(e12.find("if (adapt_depth_step && !knapsack_applied)") != std::string::npos);
+    // CopyFirst probed BEFORE KnapsackKAllocator
+    CHECK(e12.find("ks_in[idx].has_copy_draft   = has_copy_cand;") != std::string::npos);
+    // Live deterministic p_cold fed to step_tree_cost_v2
+    CHECK(e12.find("with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())") != std::string::npos);
+    // Exact per-stream rejects passed into observe_step
+    CHECK(e12.find("tp2_step_reject_reqs") != std::string::npos);
+    // Startup wiring in 14_c_api.cuh: live avg_resident_cap + TP=2 TreeCostV2 + adaptive dead_rows_tau
+    CHECK(e14.find("resolve_tp2_avg_cap(") != std::string::npos);
+    CHECK(e14.find("update_resident_caps(rt_avg_cap, rt_min_cap)") != std::string::npos);
+    CHECK(e14.find("tp2_scale_from_env(") != std::string::npos);
+    CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
+}
+
+} // namespace
+
+int main() {
+    test_defaults_and_full_k_ladder();
+    test_geometric_mle_observe_step();
+    test_tp2_nvme_aware_tree_cost_v2();
+    test_engine_wiring_contracts();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "[FAIL] test_tp2_dynamic_k_host: %d failures out of %d checks\n",
+                     g_failures, g_checks);
+        return 1;
+    }
+    std::printf("[ALL PASS] test_tp2_dynamic_k_host (%d checks passed!)\n", g_checks);
+    return 0;
+}

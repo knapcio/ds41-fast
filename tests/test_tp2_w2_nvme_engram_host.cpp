@@ -207,6 +207,10 @@ void test_suite_1_role_major_pipelining() {
         W2_CHECK(staging.alloc(static_cast<size_t>(8u) * kExpertSlotBytes, true));
         W2_CHECK(pad.alloc(kPageBytes, true));
 
+        const uint16_t cold_eid = 10u; // Not in initial hot [0..3]
+        const uint64_t exp_off  = kTmaAlignBytes +
+                                  (static_cast<uint64_t>(0u) * kNumExperts + cold_eid) * kExpertSlotBytes;
+
         auto sim = std::make_unique<SimUringBackend>(
             [](uint64_t off, void* dst, uint32_t len) -> bool {
                 fill_pattern(off, dst, len);
@@ -251,8 +255,7 @@ void test_suite_1_role_major_pipelining() {
         W2_CHECK(proxy.init(pcfg, &cache, &eng, &arb, &db, nullptr, backing, split_tbl.get()));
         W2_CHECK(proxy.start());
 
-        const uint16_t cold_eid = 10u; // Not in initial hot [0..3]
-        const uint64_t exp_off  = backing.expert_file_offset(0u, cold_eid);
+        W2_CHECK(exp_off == backing.expert_file_offset(0u, cold_eid));
         const uint64_t digest_before = cache.state_digest_u64();
 
         bool saw_w13 = false;
@@ -262,9 +265,15 @@ void test_suite_1_role_major_pipelining() {
                 saw_w13 = true;
                 W2_CHECK(db.load_w13_done_seq_acquire() >= seq);
                 const uint8_t* ptr = split_tbl->load_cold_staging_ptr_acquire(0u, cold_eid);
-                W2_CHECK(ptr != nullptr);
-                // W13 bytes MUST be 100% byte-exact at the exact moment w13_done_seq fires!
-                W2_CHECK(verify_pattern(exp_off, ptr, static_cast<uint32_t>(kExpbTp2W13BlockBytes)));
+                if (inject_mode == 0) {
+                    W2_CHECK(ptr != nullptr);
+                    // W13 bytes MUST be 100% byte-exact at the exact moment w13_done_seq fires!
+                    W2_CHECK(verify_pattern(exp_off, ptr, static_cast<uint32_t>(kExpbTp2W13BlockBytes)));
+                } else if (ptr != nullptr) {
+                    // Under single-io_uring_enter W2 EIO, proxy may clear staging concurrently;
+                    // if still visible before fault teardown, W13 bytes must be exact.
+                    W2_CHECK(verify_pattern(exp_off, ptr, static_cast<uint32_t>(kExpbTp2W13BlockBytes)));
+                }
             },
             /*execute_mode_a_promotions=*/true);
 
@@ -287,13 +296,16 @@ void test_suite_1_role_major_pipelining() {
             W2_CHECK(db.load_fault_acquire() == kTp2FaultIoError);
             W2_CHECK(db.load_w13_done_seq_acquire() == 1ULL);
             W2_CHECK(db.load_done_seq_acquire() == 1ULL);
+            W2_CHECK(proxy.stats().w13_early_wakeups == 0ULL);
             W2_CHECK(cache.state_digest_u64() == digest_before);
         } else {
-            // W2 EIO -> W13 succeeded, W2 failed closed, staging cleared, cache rolled back, fault latched!
+            // W2 EIO -> W13 succeeded (early wakeup published on proxy), W2 failed closed,
+            // staging cleared, cache rolled back, fault latched!
             W2_CHECK(!ok);
-            W2_CHECK(saw_w13);
+            W2_CHECK(proxy.stats().w13_early_wakeups == 1ULL);
             W2_CHECK(proxy.is_faulted());
             W2_CHECK(db.load_fault_acquire() == kTp2FaultIoError);
+            W2_CHECK(db.load_w13_done_seq_acquire() == 1ULL);
             W2_CHECK(db.load_done_seq_acquire() == 1ULL);
             W2_CHECK(split_tbl->load_cold_staging_ptr_acquire(0u, cold_eid) == nullptr);
             W2_CHECK(cache.state_digest_u64() == digest_before);

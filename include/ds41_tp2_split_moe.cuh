@@ -255,22 +255,31 @@ inline Tp2SplitScheduleHost split_hot_cold_schedule_host(
 
 // Exact IEEE-754 left-associated FP32 canonical combine matching `rt_tp2_canonical_combine_f32_kernel`,
 // `p13c`, `LPT`, and `P24A`: `((((((shared + p[0]) + p[1]) + p[2]) + p[3]) + p[4]) + p[5])`.
-// Fail-closed: when `fault != kTp2FaultNone`, zeros `moe_out` instead of summing stale partials.
+// Supports column-tiled partials of width `H` written into `[M, out_stride]` at `[col0, col0 + H)`.
+// Fail-closed: when `fault != kTp2FaultNone`, zeros the target columns of `moe_out` instead of summing stale partials.
 inline void canonical_combine_f32_host(
-    const float* shared_out, // [M, H] (nullable)
+    const float* shared_out, // [M, out_stride] (nullable; may alias moe_out)
     const float* partials,   // [M * kTp2TopK, H] indexed by (tok * kTp2TopK + slot)
-    float* moe_out,          // [M, H]
+    float* moe_out,          // [M, out_stride]
     int M,
     int H,
-    uint32_t fault = kTp2FaultNone
+    uint32_t fault = kTp2FaultNone,
+    int out_stride = 0,
+    int col0 = 0
 ) noexcept {
     if (M <= 0 || H <= 0) return;
+    const int eff_stride = (out_stride > 0) ? out_stride : H;
     if (fault != kTp2FaultNone) {
-        std::memset(moe_out, 0, static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float));
+        for (int tok = 0; tok < M; ++tok) {
+            std::memset(
+                moe_out + static_cast<size_t>(tok) * static_cast<size_t>(eff_stride) + static_cast<size_t>(col0),
+                0,
+                static_cast<size_t>(H) * sizeof(float));
+        }
         return;
     }
     for (int tok = 0; tok < M; ++tok) {
-        const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(H);
+        const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(eff_stride) + static_cast<size_t>(col0);
         const size_t pbase = static_cast<size_t>(tok) * static_cast<size_t>(kTp2TopK);
         for (int col = 0; col < H; ++col) {
             float acc = shared_out ? shared_out[row_off + static_cast<size_t>(col)] : 0.0f;
@@ -339,6 +348,200 @@ inline Tp2PrefillBankPlan plan_prefill_cold_sweeps(
         half ^= 1;
     }
     return plan;
+}
+
+// Zero-extra-RAM Prefill Hot-Bank Interleaving slice planner (0-ULP):
+// Splits `n_hot` active hot experts into `max(1, num_chunks)` contiguous,
+// disjoint slices (when `num_chunks >= 2`) so GPU hot compute interleaves
+// 1:1 with double-buffered cold-bank NVMe chunks instead of stalling NVMe
+// behind an entire 252-expert hot wave.
+struct Tp2HotSliceRange {
+    int32_t begin = 0;
+    int32_t count = 0;
+};
+
+inline constexpr uint32_t tp2_prefill_num_hot_slices(int32_t n_hot, uint32_t num_chunks) noexcept {
+    if (n_hot <= 0) return 0u;
+    return (num_chunks >= 2u) ? num_chunks : 1u;
+}
+
+inline constexpr Tp2HotSliceRange tp2_prefill_hot_slice(
+    int32_t n_hot,
+    uint32_t num_chunks,
+    uint32_t slice_idx
+) noexcept {
+    if (n_hot <= 0) return {0, 0};
+    const uint32_t slices = (num_chunks >= 2u) ? num_chunks : 1u;
+    if (slice_idx >= slices) return {n_hot, 0};
+    const uint32_t base = static_cast<uint32_t>(n_hot) / slices;
+    const uint32_t rem  = static_cast<uint32_t>(n_hot) % slices;
+    const uint32_t beg  = slice_idx * base + (slice_idx < rem ? slice_idx : rem);
+    const uint32_t cnt  = base + (slice_idx < rem ? 1u : 0u);
+    return {static_cast<int32_t>(beg), static_cast<int32_t>(cnt)};
+}
+
+// ============================================================================
+// Zero-Extra-RAM 1-Sweep Column-Tiled W2 + Arena Stash Planner (0-ULP):
+//   Partitions output width `H = 5120` into `T in {1, 2, 4, 8}` equal column
+//   tiles of width `N_tile = H / T` (multiples of 64). Inside a 9.000 MiB
+//   expert slot (`W2` @ 6,291,456, `S2` @ 9,240,576), W2 columns `[N_tile..H)`
+//   are directly contiguous with `S2` (`(H - N_tile) * 576 + H * 36` bytes =
+//   1,658,880 B at T=2). One single GPU D2D copy per active cold expert retains
+//   all remaining W2 tiles + S2 scales in the idle scratch arena, turning 16K
+//   prefill from 2 NVMe sweeps -> 1 NVMe sweep with ZERO extra RAM!
+// ============================================================================
+inline constexpr size_t kTp2PrefillArenaCsrTailBytes = 16ULL << 20; // 16 MiB
+
+inline constexpr size_t tp2_align_up(size_t v, size_t a) noexcept {
+    return (a <= 1u) ? v : ((v + (a - 1u)) & ~(a - 1u));
+}
+
+struct Tp2PrefillW2TilePlan {
+    bool   use_arena         = false; // True when reusing d_pf_scratch_arena_
+    int    num_tiles         = 1;     // T in {1, 2, 4, 8}
+    int    tile_width        = 0;     // N_tile = H / T (multiple of 64 when T > 1)
+    int    win_cap           = 1;     // Max rows per window (== M for 1-sweep)
+    int    num_windows       = 1;     // ceil(M / win_cap) (== 1 for 1-sweep!)
+    int    max_stashed_cold  = 0;     // Max active cold experts fitting in stash region
+    size_t partials_offset   = 0u;    // Byte offset of pf_partials inside arena (0)
+    size_t partials_bytes    = 0u;    // Byte size of [win_rows, 6, N_tile] FP32 partials
+    size_t stash_offset      = 0u;    // 256B-aligned offset of cold W2-tail + S2 stash in arena
+    size_t stash_src_off     = 0u;    // Byte offset inside 9 MiB slot: kTp2OffW2 + N_tile * 576
+    size_t stash_copy_bytes  = 0u;    // Bytes copied per active cold expert: (H - N_tile)*576 + H*36
+    size_t stash_slot_stride = 0u;    // 256B-aligned stride per stashed cold expert
+    size_t stash_s2_off      = 0u;    // Byte offset of S2[0] inside a stashed slot: (H - N_tile)*576
+    size_t stash_total_bytes = 0u;    // max_stashed_cold * stash_slot_stride
+    size_t csr_tail_offset   = 0u;    // arena_bytes - csr_tail_bytes
+    size_t csr_tail_bytes    = 0u;    // Reserved CSR tail bytes
+    size_t arena_slack_bytes = 0u;    // Unused bytes between stash_end and csr_tail_offset
+};
+
+inline constexpr Tp2PrefillW2TilePlan plan_tp2_prefill_w2_tiles(
+    int M,
+    int H,
+    size_t arena_bytes,
+    int n_cold_experts,
+    int default_win_cap,
+    bool enable_1sweep = true,
+    size_t csr_tail_bytes = kTp2PrefillArenaCsrTailBytes
+) noexcept {
+    Tp2PrefillW2TilePlan plan{};
+    const int eff_default = (default_win_cap > 0) ? default_win_cap : 1;
+    const int eff_m       = (M > 0) ? M : 0;
+    const int eff_cold    = (n_cold_experts > 0) ? n_cold_experts : 0;
+    plan.use_arena   = false;
+    plan.num_tiles   = 1;
+    plan.tile_width  = (H > 0) ? H : 0;
+    plan.win_cap     = eff_default;
+    plan.num_windows = (eff_m > 0) ? ((eff_m + eff_default - 1) / eff_default) : 0;
+
+    if (eff_m <= 0 || H <= 0) return plan;
+
+    const size_t row_partials_t1 = static_cast<size_t>(kTp2TopK) * static_cast<size_t>(H) * sizeof(float);
+    if (eff_m <= eff_default) {
+        plan.partials_bytes = static_cast<size_t>(eff_m) * row_partials_t1;
+        plan.num_windows    = 1;
+        return plan;
+    }
+
+    if (arena_bytes <= csr_tail_bytes + row_partials_t1) {
+        plan.partials_bytes = static_cast<size_t>(eff_default) * row_partials_t1;
+        return plan;
+    }
+
+    const size_t usable_arena = arena_bytes - csr_tail_bytes;
+    const int arena_cap_t1    = static_cast<int>(usable_arena / row_partials_t1);
+
+    // 1. Prefer T = 1 single-window arena reuse when full-width partials already fit (zero stash copy).
+    if (eff_m <= arena_cap_t1) {
+        plan.use_arena         = true;
+        plan.num_tiles         = 1;
+        plan.tile_width        = H;
+        plan.win_cap           = arena_cap_t1;
+        plan.num_windows       = 1;
+        plan.partials_offset   = 0u;
+        plan.partials_bytes    = static_cast<size_t>(eff_m) * row_partials_t1;
+        plan.stash_offset      = tp2_align_up(plan.partials_bytes, 256u);
+        plan.csr_tail_offset   = usable_arena;
+        plan.csr_tail_bytes    = csr_tail_bytes;
+        plan.arena_slack_bytes = usable_arena - plan.partials_bytes;
+        return plan;
+    }
+
+    // 2. Otherwise try smallest T in {2, 4, 8} so [M, 6, H/T] partials + cold W2/S2 stash fit in 1 sweep!
+    constexpr size_t kW2RowBytes = static_cast<size_t>(kTp2InterRank / 2); // 576 B/col
+    constexpr size_t kS2RowBytes = static_cast<size_t>(kTp2KBlksI);        //  36 B/col
+    const bool slot_w2_s2_contiguous = (static_cast<size_t>(H) * kW2RowBytes == (kTp2OffS2 - kTp2OffW2));
+    if (enable_1sweep && slot_w2_s2_contiguous) {
+        constexpr int kTileChoices[3] = {2, 4, 8};
+        for (int ti = 0; ti < 3; ++ti) {
+            const int T = kTileChoices[ti];
+            if ((H % (T * 64)) != 0) continue;
+            const int n_tile = H / T;
+            const size_t p_bytes = static_cast<size_t>(eff_m) * static_cast<size_t>(kTp2TopK) *
+                                   static_cast<size_t>(n_tile) * sizeof(float);
+            const size_t s_off = tp2_align_up(p_bytes, 256u);
+            if (s_off > usable_arena) continue;
+            const size_t w2_tail_b  = static_cast<size_t>(H - n_tile) * kW2RowBytes;
+            const size_t s2_b       = static_cast<size_t>(H) * kS2RowBytes;
+            const size_t copy_b     = w2_tail_b + s2_b;
+            const size_t slot_str   = tp2_align_up(copy_b, 256u);
+            const size_t stash_tot  = static_cast<size_t>(eff_cold) * slot_str;
+            if (stash_tot <= (usable_arena - s_off)) {
+                plan.use_arena         = true;
+                plan.num_tiles         = T;
+                plan.tile_width        = n_tile;
+                plan.win_cap           = eff_m;
+                plan.num_windows       = 1;
+                plan.max_stashed_cold  = eff_cold;
+                plan.partials_offset   = 0u;
+                plan.partials_bytes    = p_bytes;
+                plan.stash_offset      = s_off;
+                plan.stash_src_off     = kTp2OffW2 + static_cast<size_t>(n_tile) * kW2RowBytes;
+                plan.stash_copy_bytes  = copy_b;
+                plan.stash_slot_stride = slot_str;
+                plan.stash_s2_off      = w2_tail_b;
+                plan.stash_total_bytes = stash_tot;
+                plan.csr_tail_offset   = usable_arena;
+                plan.csr_tail_bytes    = csr_tail_bytes;
+                plan.arena_slack_bytes = usable_arena - (s_off + stash_tot);
+                return plan;
+            }
+        }
+    }
+
+    // 3. Fallback: existing T = 1 windowed loop (arena-backed when arena_cap_t1 > eff_default).
+    if (arena_cap_t1 > eff_default) {
+        plan.use_arena         = true;
+        plan.num_tiles         = 1;
+        plan.tile_width        = H;
+        plan.win_cap           = arena_cap_t1;
+        plan.num_windows       = (eff_m + arena_cap_t1 - 1) / arena_cap_t1;
+        plan.partials_offset   = 0u;
+        plan.partials_bytes    = static_cast<size_t>(arena_cap_t1) * row_partials_t1;
+        plan.csr_tail_offset   = usable_arena;
+        plan.csr_tail_bytes    = csr_tail_bytes;
+        plan.arena_slack_bytes = usable_arena - plan.partials_bytes;
+    } else {
+        plan.partials_bytes = static_cast<size_t>(eff_default) * row_partials_t1;
+    }
+    return plan;
+}
+
+// Mirrors device-side monotonic `d_step_id_dev` progression in `rt_tp2_split_hot_cold_csr_kernel`
+// (ensures CUDA Graph replay emits strictly monotonic `step_id` across steps while keeping all
+// layers of a single step on the same `step_id`).
+inline constexpr uint64_t tp2_advance_dev_step_id(
+    uint64_t& cur_dev_step_id,
+    uint32_t layer,
+    uint64_t arg_step_id
+) noexcept {
+    if (layer == 0u || cur_dev_step_id == 0ull) {
+        cur_dev_step_id = (cur_dev_step_id == 0ull && arg_step_id > 0ull)
+            ? arg_step_id
+            : (cur_dev_step_id + 1ull);
+    }
+    return cur_dev_step_id;
 }
 
 // Host reference mirroring `ds41::decode_moe_opt::detail::decode_row_scales_36_chunk` bit-for-bit.
@@ -434,6 +637,12 @@ namespace detail {
 
 __device__ __forceinline__ const uint8_t* ld_acquire_sys_ptr(const uint8_t* const* addr) {
     return ds41::tp2::abi_dev_ld_acquire_sys_ptr(addr);
+}
+
+__device__ __forceinline__ const uint8_t* ldg_dev_ptr(const uint8_t* const* addr) {
+    static_assert(sizeof(const uint8_t*) == sizeof(unsigned long long));
+    const unsigned long long raw = __ldg(reinterpret_cast<const unsigned long long*>(addr));
+    return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(raw));
 }
 
 __device__ __forceinline__ void st_release_sys_ptr(const uint8_t** addr, const uint8_t* val) {
@@ -586,9 +795,13 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     bool always_notify_lru,
     uint32_t* __restrict__ d_fault_out = nullptr,    // [1] (nullable, latched fail-closed)
     uint32_t doorbell_flags = ds41::tp2::kTp2DoorbellFlagNone,
-    uint32_t max_backpressure_spins = 200000000u
+    uint32_t max_backpressure_spins = 200000000u,
+    const uint8_t** __restrict__ d_hot_active_ptrs = nullptr, // [384] cudaMalloc device-side hot slot ptrs
+    uint64_t* __restrict__ d_step_id_dev = nullptr            // [1] cudaMalloc monotonic step_id (CUDA Graph safe)
 ) {
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     if (d_work_ctrs != nullptr && tid < 4) {
         d_work_ctrs[tid] = 0u;
     }
@@ -598,50 +811,154 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
         }
     }
 
-    __shared__ uint64_t sm_hot_bm[kTp2BitmapWords];
-    __shared__ uint64_t sm_cold_bm[kTp2BitmapWords];
+    __shared__ uint32_t sm_hot_bm_u32[kTp2BitmapWords * 2];
+    __shared__ uint32_t sm_cold_bm_u32[kTp2BitmapWords * 2];
+    __shared__ int32_t  sm_wh[12]; // 384 / 32 = 12 warp chunks
+    __shared__ int32_t  sm_wc[12];
+    __shared__ int32_t  sm_wm[12];
+    __shared__ int32_t  sm_nh;
+    __shared__ int32_t  sm_nc;
+    __shared__ int32_t  sm_nm;
     __shared__ int32_t  sm_n_cold;
 
-    if (tid < kTp2BitmapWords) {
-        sm_hot_bm[tid] = 0ull;
-        sm_cold_bm[tid] = 0ull;
+    if (tid < kTp2BitmapWords * 2) {
+        sm_hot_bm_u32[tid]  = 0u;
+        sm_cold_bm_u32[tid] = 0u;
+    }
+    if (tid < 12) {
+        sm_wh[tid] = 0;
+        sm_wc[tid] = 0;
+        sm_wm[tid] = 0;
     }
     __syncthreads();
 
     const int raw_n_act = *d_num_active;
     const int n_act = (raw_n_act < 0) ? 0 : (raw_n_act > kTp2NumExperts ? kTp2NumExperts : raw_n_act);
 
-    // Thread 0 performs canonical single-pass order-preserving partition (n_act <= 384 -> ~1.2 us).
-    if (tid == 0) {
-        int nh = 0;
-        int nc = 0;
-        int nm = 0;
-        for (int ei = 0; ei < n_act; ++ei) {
-            const int e = active_exp[ei];
-            if (e < 0 || e >= kTp2NumExperts) continue;
-            const int w = e >> 6;
-            const uint64_t bit = 1ull << (e & 63);
-            const uint8_t* hptr = (hot_w2_ptrs != nullptr)
-                ? detail::ld_acquire_sys_ptr(hot_w2_ptrs + e)
+    // Parallel active-expert classification across all 256 threads (concurrent C2C loads +
+    // direct population of cudaMalloc `d_hot_active_ptrs[e]`), preserving canonical ascending
+    // `ei` order via warp-ballot + 12-warp exclusive prefix sum!
+    auto classify_ei = [&](int ei, int& out_e, bool& out_h, bool& out_c, bool& out_m) {
+        out_e = -1;
+        out_h = false;
+        out_c = false;
+        out_m = false;
+        if (ei >= n_act) return;
+        const int e = active_exp[ei];
+        if (e < 0 || e >= kTp2NumExperts) return;
+        out_e = e;
+        const uint8_t* hptr = (hot_w2_ptrs != nullptr)
+            ? detail::ld_acquire_sys_ptr(hot_w2_ptrs + e)
+            : nullptr;
+        if (hptr != nullptr) {
+            out_h = true;
+            if (d_hot_active_ptrs != nullptr) d_hot_active_ptrs[e] = hptr;
+            atomicOr(&sm_hot_bm_u32[e >> 5], 1u << (e & 31));
+        } else {
+            out_c = true;
+            if (d_hot_active_ptrs != nullptr) d_hot_active_ptrs[e] = nullptr;
+            atomicOr(&sm_cold_bm_u32[e >> 5], 1u << (e & 31));
+            const uint8_t* staged = (cold_slot_ptrs != nullptr)
+                ? detail::ld_acquire_sys_ptr(cold_slot_ptrs + e)
                 : nullptr;
-            if (hptr != nullptr) {
-                d_hot_ei_map[nh++] = ei;
-                sm_hot_bm[w] |= bit;
-            } else {
-                d_cold_ei_map[nc] = ei;
-                d_cold_eids[nc]   = e;
-                ++nc;
-                sm_cold_bm[w] |= bit;
-                const uint8_t* staged = (cold_slot_ptrs != nullptr)
-                    ? detail::ld_acquire_sys_ptr(cold_slot_ptrs + e)
-                    : nullptr;
-                if (staged == nullptr) ++nm;
-            }
+            out_m = (staged == nullptr);
         }
+    };
+
+    const uint32_t lane_lt_mask = (1u << lane) - 1u;
+
+    // Round 0: ei in [0..255] across warps 0..7
+    const int ei0 = tid;
+    int e0 = -1;
+    bool h0 = false, c0 = false, m0 = false;
+    classify_ei(ei0, e0, h0, c0, m0);
+    const uint32_t hm0 = __ballot_sync(0xFFFFFFFFu, h0);
+    const uint32_t cm0 = __ballot_sync(0xFFFFFFFFu, c0);
+    const uint32_t mm0 = __ballot_sync(0xFFFFFFFFu, m0);
+    const int32_t h_in0 = static_cast<int32_t>(__popc(hm0 & lane_lt_mask));
+    const int32_t c_in0 = static_cast<int32_t>(__popc(cm0 & lane_lt_mask));
+    if (lane == 0) {
+        sm_wh[warp] = static_cast<int32_t>(__popc(hm0));
+        sm_wc[warp] = static_cast<int32_t>(__popc(cm0));
+        sm_wm[warp] = static_cast<int32_t>(__popc(mm0));
+    }
+
+    // Round 1: ei in [256..383] across warps 0..3 (warps 4..7 evaluate false uniformly)
+    const int ei1 = tid + 256;
+    int e1 = -1;
+    bool h1 = false, c1 = false, m1 = false;
+    if (ei1 < kTp2NumExperts) {
+        classify_ei(ei1, e1, h1, c1, m1);
+    }
+    const uint32_t hm1 = __ballot_sync(0xFFFFFFFFu, h1);
+    const uint32_t cm1 = __ballot_sync(0xFFFFFFFFu, c1);
+    const uint32_t mm1 = __ballot_sync(0xFFFFFFFFu, m1);
+    const int32_t h_in1 = static_cast<int32_t>(__popc(hm1 & lane_lt_mask));
+    const int32_t c_in1 = static_cast<int32_t>(__popc(cm1 & lane_lt_mask));
+    if (lane == 0 && warp < 4) {
+        sm_wh[8 + warp] = static_cast<int32_t>(__popc(hm1));
+        sm_wc[8 + warp] = static_cast<int32_t>(__popc(cm1));
+        sm_wm[8 + warp] = static_cast<int32_t>(__popc(mm1));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t nh = 0, nc = 0, nm = 0;
+        #pragma unroll
+        for (int w = 0; w < 12; ++w) {
+            const int32_t wh = sm_wh[w];
+            const int32_t wc = sm_wc[w];
+            sm_wh[w] = nh;
+            sm_wc[w] = nc;
+            nh += wh;
+            nc += wc;
+            nm += sm_wm[w];
+        }
+        sm_nh = nh;
+        sm_nc = nc;
+        sm_nm = nm;
+    }
+    __syncthreads();
+
+    // Parallel canonical ascending-ei scatter into d_hot_ei_map / d_cold_ei_map / d_cold_eids
+    if (h0) {
+        d_hot_ei_map[sm_wh[warp] + h_in0] = ei0;
+    }
+    if (c0) {
+        const int32_t idx = sm_wc[warp] + c_in0;
+        d_cold_ei_map[idx] = ei0;
+        d_cold_eids[idx]   = e0;
+    }
+    if (warp < 4) {
+        if (h1) {
+            d_hot_ei_map[sm_wh[8 + warp] + h_in1] = ei1;
+        }
+        if (c1) {
+            const int32_t idx = sm_wc[8 + warp] + c_in1;
+            d_cold_ei_map[idx] = ei1;
+            d_cold_eids[idx]   = e1;
+        }
+    }
+
+    if (tid == 0) {
+        const int nh = sm_nh;
+        const int nc = sm_nc;
+        const int nm = sm_nm;
         sm_n_cold = nc;
         *d_num_hot = nh;
         *d_num_cold = nc;
         if (d_num_nvme_misses != nullptr) *d_num_nvme_misses = nm;
+
+        // Device-side monotonic step_id so CUDA Graph replay never sends a frozen step_id!
+        uint64_t eff_step_id = step_id;
+        if (d_step_id_dev != nullptr) {
+            uint64_t cur = *d_step_id_dev;
+            if (layer == 0u || cur == 0ull) {
+                cur = (cur == 0ull && step_id > 0ull) ? step_id : (cur + 1ull);
+                *d_step_id_dev = cur;
+            }
+            eff_step_id = cur;
+        }
 
         // Always ring doorbell on all-hot layers (`nc == 0 && nh > 0`) when `always_notify_lru` is true,
         // keeping Rank 0 & Rank 1 LRU clocks in strict lockstep without stalling GPU compute!
@@ -701,7 +1018,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
             } else {
                 if (d_req_seq_state != nullptr) *d_req_seq_state = next_seq;
                 Tp2DoorbellSlot& slot = doorbell->slots[next_seq & ds41::tp2::kTp2DoorbellRingMask];
-                slot.step_id         = step_id;
+                slot.step_id         = eff_step_id;
                 slot.layer           = layer;
                 slot.flags           = (nc == 0)
                     ? (doorbell_flags | ds41::tp2::kTp2DoorbellFlagLruOnly)
@@ -712,11 +1029,13 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
                 slot.num_cold        = static_cast<uint16_t>(nc);
                 slot.num_nvme_misses = static_cast<uint16_t>(nm);
                 slot.reserved0       = 0u;
-                slot.gen_seq         = static_cast<uint32_t>(step_id);
+                slot.gen_seq         = static_cast<uint32_t>(eff_step_id);
                 #pragma unroll
                 for (int w = 0; w < kTp2BitmapWords; ++w) {
-                    slot.hot_bm[w]  = sm_hot_bm[w];
-                    slot.cold_bm[w] = sm_cold_bm[w];
+                    slot.hot_bm[w]  = static_cast<uint64_t>(sm_hot_bm_u32[w * 2]) |
+                                      (static_cast<uint64_t>(sm_hot_bm_u32[w * 2 + 1]) << 32);
+                    slot.cold_bm[w] = static_cast<uint64_t>(sm_cold_bm_u32[w * 2]) |
+                                      (static_cast<uint64_t>(sm_cold_bm_u32[w * 2 + 1]) << 32);
                 }
                 detail::fence_acq_rel_sys();
                 detail::st_release_sys_u64(&doorbell->req_seq, next_seq);
@@ -761,72 +1080,95 @@ static __global__ void rt_tp2_wait_cold_kernel(
     int32_t* __restrict__ d_num_cold,
     uint32_t* __restrict__ d_fault_out,
     uint32_t max_spins = 200000000u,
-    uint32_t* __restrict__ d_ring_fault = nullptr
+    uint32_t* __restrict__ d_ring_fault = nullptr,
+    const uint8_t* const* __restrict__ cold_staging_ptrs = nullptr,
+    const int32_t* __restrict__ d_cold_eids = nullptr,
+    const uint8_t** __restrict__ d_cold_active_ptrs = nullptr
 ) {
-    if (threadIdx.x != 0) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    int32_t copy_n_cold = 0;
 
-    auto fail_closed = [&](uint32_t f) {
+    if (lane == 0) {
+        bool ok = true;
+        auto fail_closed = [&](uint32_t f) {
+            ok = false;
+            if (d_fault_out != nullptr) {
+                detail::atomic_or_sys_u32(d_fault_out, f);
+            }
+            if (doorbell != nullptr) {
+                detail::atomic_or_sys_u32(&doorbell->fault, f);
+            }
+            // Fail-closed: suppress Phase B compute on corrupted/timed-out cold reads.
+            if (d_num_cold != nullptr) *d_num_cold = 0;
+            if (d_ring_fault != nullptr) {
+                detail::atomic_or_sys_u32(d_ring_fault, kTp2RingStatusTransportFailed);
+            }
+            detail::fence_acq_rel_sys();
+        };
+
+        // Propagate any pre-existing fault latched by Step 0 immediately.
         if (d_fault_out != nullptr) {
-            detail::atomic_or_sys_u32(d_fault_out, f);
-        }
-        if (doorbell != nullptr) {
-            detail::atomic_or_sys_u32(&doorbell->fault, f);
-        }
-        // Fail-closed: suppress Phase B compute on corrupted/timed-out cold reads.
-        if (d_num_cold != nullptr) *d_num_cold = 0;
-        if (d_ring_fault != nullptr) {
-            detail::atomic_or_sys_u32(d_ring_fault, kTp2RingStatusTransportFailed);
-        }
-        detail::fence_acq_rel_sys();
-    };
-
-    // Propagate any pre-existing fault latched by Step 0 immediately.
-    if (d_fault_out != nullptr) {
-        const uint32_t prev_f = detail::ld_acquire_sys_u32(d_fault_out);
-        if (prev_f != kTp2FaultNone) {
-            fail_closed(prev_f);
-            return;
-        }
-    }
-
-    // All-hot / no-wait path: still check sticky doorbell fault before Phase C.
-    if (d_wait_required != nullptr && *d_wait_required == 0u) {
-        if (doorbell != nullptr) {
-            const uint32_t f = detail::ld_acquire_sys_u32(&doorbell->fault);
-            if (f != kTp2FaultNone) {
-                fail_closed(f);
+            const uint32_t prev_f = detail::ld_acquire_sys_u32(d_fault_out);
+            if (prev_f != kTp2FaultNone) {
+                fail_closed(prev_f);
             }
         }
-        return;
-    }
 
-    if (doorbell == nullptr) {
-        fail_closed(kTp2FaultInvalid);
-        return;
-    }
-
-    const uint64_t target = (d_req_seq_state != nullptr)
-        ? *d_req_seq_state
-        : detail::ld_acquire_sys_u64(&doorbell->req_seq);
-    uint32_t spins = 0u;
-    uint32_t fault = kTp2FaultNone;
-    while (detail::ld_acquire_sys_u64(&doorbell->done_seq) < target) {
-        if (++spins >= max_spins) {
-            fault = kTp2FaultTimeout;
-            break;
-        }
+        if (ok) {
+            // All-hot / no-wait path: still check sticky doorbell fault before Phase C.
+            if (d_wait_required != nullptr && *d_wait_required == 0u) {
+                if (doorbell != nullptr) {
+                    const uint32_t f = detail::ld_acquire_sys_u32(&doorbell->fault);
+                    if (f != kTp2FaultNone) {
+                        fail_closed(f);
+                    }
+                }
+            } else if (doorbell == nullptr) {
+                fail_closed(kTp2FaultInvalid);
+            } else {
+                const uint64_t target = (d_req_seq_state != nullptr)
+                    ? *d_req_seq_state
+                    : detail::ld_acquire_sys_u64(&doorbell->req_seq);
+                uint32_t spins = 0u;
+                uint32_t fault = kTp2FaultNone;
+                while (detail::ld_acquire_sys_u64(&doorbell->done_seq) < target) {
+                    if (++spins >= max_spins) {
+                        fault = kTp2FaultTimeout;
+                        break;
+                    }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-        __nanosleep(64u);
+                    __nanosleep(64u);
 #endif
+                }
+
+                detail::fence_acq_rel_sys();
+                const uint32_t db_fault = detail::ld_acquire_sys_u32(&doorbell->fault);
+                if (db_fault != kTp2FaultNone) {
+                    fault = db_fault;
+                }
+                if (fault != kTp2FaultNone) {
+                    fail_closed(fault);
+                }
+            }
+        }
+
+        if (ok && d_num_cold != nullptr) {
+            const int32_t nc = *d_num_cold;
+            copy_n_cold = (nc > 0) ? ((nc > kTp2NumExperts) ? kTp2NumExperts : nc) : 0;
+        }
     }
 
-    detail::fence_acq_rel_sys();
-    const uint32_t db_fault = detail::ld_acquire_sys_u32(&doorbell->fault);
-    if (db_fault != kTp2FaultNone) {
-        fault = db_fault;
-    }
-    if (fault != kTp2FaultNone) {
-        fail_closed(fault);
+    // Copy ONLY the `n_cold` active cold slot pointers from mapped `cold_staging_ptrs` into
+    // device `cudaMalloc` `d_cold_active_ptrs` so Phase B W2 executes with ZERO per-tile C2C loads!
+    copy_n_cold = __shfl_sync(0xFFFFFFFFu, copy_n_cold, 0);
+    if (copy_n_cold > 0 && cold_staging_ptrs != nullptr &&
+        d_cold_eids != nullptr && d_cold_active_ptrs != nullptr) {
+        for (int i = lane; i < copy_n_cold; i += 32) {
+            const int e = d_cold_eids[i];
+            if (e >= 0 && e < kTp2NumExperts) {
+                d_cold_active_ptrs[e] = detail::ld_acquire_sys_ptr(cold_staging_ptrs + e);
+            }
+        }
     }
 }
 
@@ -846,69 +1188,92 @@ static __global__ void rt_tp2_wait_cold_w13_kernel(
     int32_t* __restrict__ d_num_cold,
     uint32_t* __restrict__ d_fault_out,
     uint32_t max_spins = 200000000u,
-    uint32_t* __restrict__ d_ring_fault = nullptr
+    uint32_t* __restrict__ d_ring_fault = nullptr,
+    const uint8_t* const* __restrict__ cold_staging_ptrs = nullptr,
+    const int32_t* __restrict__ d_cold_eids = nullptr,
+    const uint8_t** __restrict__ d_cold_active_ptrs = nullptr
 ) {
-    if (threadIdx.x != 0) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    int32_t copy_n_cold = 0;
 
-    auto fail_closed = [&](uint32_t f) {
+    if (lane == 0) {
+        bool ok = true;
+        auto fail_closed = [&](uint32_t f) {
+            ok = false;
+            if (d_fault_out != nullptr) {
+                detail::atomic_or_sys_u32(d_fault_out, f);
+            }
+            if (doorbell != nullptr) {
+                detail::atomic_or_sys_u32(&doorbell->fault, f);
+            }
+            if (d_num_cold != nullptr) *d_num_cold = 0;
+            if (d_ring_fault != nullptr) {
+                detail::atomic_or_sys_u32(d_ring_fault, kTp2RingStatusTransportFailed);
+            }
+            detail::fence_acq_rel_sys();
+        };
+
         if (d_fault_out != nullptr) {
-            detail::atomic_or_sys_u32(d_fault_out, f);
-        }
-        if (doorbell != nullptr) {
-            detail::atomic_or_sys_u32(&doorbell->fault, f);
-        }
-        if (d_num_cold != nullptr) *d_num_cold = 0;
-        if (d_ring_fault != nullptr) {
-            detail::atomic_or_sys_u32(d_ring_fault, kTp2RingStatusTransportFailed);
-        }
-        detail::fence_acq_rel_sys();
-    };
-
-    if (d_fault_out != nullptr) {
-        const uint32_t prev_f = detail::ld_acquire_sys_u32(d_fault_out);
-        if (prev_f != kTp2FaultNone) {
-            fail_closed(prev_f);
-            return;
-        }
-    }
-
-    if (d_wait_required != nullptr && *d_wait_required == 0u) {
-        if (doorbell != nullptr) {
-            const uint32_t f = detail::ld_acquire_sys_u32(&doorbell->fault);
-            if (f != kTp2FaultNone) {
-                fail_closed(f);
+            const uint32_t prev_f = detail::ld_acquire_sys_u32(d_fault_out);
+            if (prev_f != kTp2FaultNone) {
+                fail_closed(prev_f);
             }
         }
-        return;
-    }
 
-    if (doorbell == nullptr) {
-        fail_closed(kTp2FaultInvalid);
-        return;
-    }
-
-    const uint64_t target = (d_req_seq_state != nullptr)
-        ? *d_req_seq_state
-        : detail::ld_acquire_sys_u64(&doorbell->req_seq);
-    uint32_t spins = 0u;
-    uint32_t fault = kTp2FaultNone;
-    while (detail::ld_acquire_sys_u64(&doorbell->w13_done_seq) < target) {
-        if (++spins >= max_spins) {
-            fault = kTp2FaultTimeout;
-            break;
-        }
+        if (ok) {
+            if (d_wait_required != nullptr && *d_wait_required == 0u) {
+                if (doorbell != nullptr) {
+                    const uint32_t f = detail::ld_acquire_sys_u32(&doorbell->fault);
+                    if (f != kTp2FaultNone) {
+                        fail_closed(f);
+                    }
+                }
+            } else if (doorbell == nullptr) {
+                fail_closed(kTp2FaultInvalid);
+            } else {
+                const uint64_t target = (d_req_seq_state != nullptr)
+                    ? *d_req_seq_state
+                    : detail::ld_acquire_sys_u64(&doorbell->req_seq);
+                uint32_t spins = 0u;
+                uint32_t fault = kTp2FaultNone;
+                while (detail::ld_acquire_sys_u64(&doorbell->w13_done_seq) < target) {
+                    if (++spins >= max_spins) {
+                        fault = kTp2FaultTimeout;
+                        break;
+                    }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-        __nanosleep(64u);
+                    __nanosleep(64u);
 #endif
+                }
+
+                detail::fence_acq_rel_sys();
+                const uint32_t db_fault = detail::ld_acquire_sys_u32(&doorbell->fault);
+                if (db_fault != kTp2FaultNone) {
+                    fault = db_fault;
+                }
+                if (fault != kTp2FaultNone) {
+                    fail_closed(fault);
+                }
+            }
+        }
+
+        if (ok && d_num_cold != nullptr) {
+            const int32_t nc = *d_num_cold;
+            copy_n_cold = (nc > 0) ? ((nc > kTp2NumExperts) ? kTp2NumExperts : nc) : 0;
+        }
     }
 
-    detail::fence_acq_rel_sys();
-    const uint32_t db_fault = detail::ld_acquire_sys_u32(&doorbell->fault);
-    if (db_fault != kTp2FaultNone) {
-        fault = db_fault;
-    }
-    if (fault != kTp2FaultNone) {
-        fail_closed(fault);
+    // Copy ONLY the `n_cold` active cold slot pointers into device `cudaMalloc` `d_cold_active_ptrs`
+    // so Cold W13+SwiGLU executes with ZERO per-tile C2C `ld.acquire.sys` loads!
+    copy_n_cold = __shfl_sync(0xFFFFFFFFu, copy_n_cold, 0);
+    if (copy_n_cold > 0 && cold_staging_ptrs != nullptr &&
+        d_cold_eids != nullptr && d_cold_active_ptrs != nullptr) {
+        for (int i = lane; i < copy_n_cold; i += 32) {
+            const int e = d_cold_eids[i];
+            if (e >= 0 && e < kTp2NumExperts) {
+                d_cold_active_ptrs[e] = detail::ld_acquire_sys_ptr(cold_staging_ptrs + e);
+            }
+        }
     }
 }
 
@@ -921,7 +1286,7 @@ static __global__ void rt_tp2_wait_cold_w13_kernel(
 //    - Writes canonical CSR `act_fp8`/`act_scale` rows at original `p0..p1-1`.
 //    - 20.7 KiB SMEM -> 4 CTAs/SM, 0 spills, 0-ULP bit-exact to `ds41_decode_moe_opt`!
 // ============================================================================
-template <bool INDIRECT_SLOTS>
+template <bool INDIRECT_SLOTS, bool IS_COLD = true, bool DEV_PTR_TABLE = false>
 __global__ __launch_bounds__(128, 4)
 void rt_tp2_split_w1w3_kernel(
     const uint8_t* __restrict__ x_fp8,                // [M, K]
@@ -940,12 +1305,13 @@ void rt_tp2_split_w1w3_kernel(
     const uint8_t* const* __restrict__ s3_ptrs,
     const uint32_t* const* __restrict__ s3_offs,
     // Cold / uniform-slot (`INDIRECT_SLOTS == true`) slot base pointer table:
-    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384], read via ld.acquire.sys.global.u64
+    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384], __ldg if DEV_PTR_TABLE else ld.acquire.sys
     uint8_t* __restrict__ act_fp8_out,                // [M*6, N]
     uint8_t* __restrict__ act_sc_out,                 // [M*6, N/32]
     int K,
     int N,
-    uint32_t* __restrict__ work_ctr                   // [1] (nullable)
+    uint32_t* __restrict__ work_ctr,                  // [1] (nullable)
+    uint32_t* __restrict__ d_fault_out = nullptr      // [1] (nullable, latched fail-closed on null slot)
 ) {
     using namespace ds41::decode_moe_opt::detail;
     constexpr int M_TILE = 8;
@@ -1021,8 +1387,16 @@ void rt_tp2_split_w1w3_kernel(
         const uint32_t* o3_e = nullptr;
 
         if constexpr (INDIRECT_SLOTS) {
-            const uint8_t* slot_base = detail::ld_acquire_sys_ptr(cold_slot_ptrs + e);
-            if (slot_base == nullptr) continue; // fail-closed guard
+            const uint8_t* slot_base = DEV_PTR_TABLE
+                ? detail::ldg_dev_ptr(cold_slot_ptrs + e)
+                : detail::ld_acquire_sys_ptr(cold_slot_ptrs + e);
+            if (slot_base == nullptr) {
+                if (tid == 0 && d_fault_out != nullptr) {
+                    detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+                    detail::fence_acq_rel_sys();
+                }
+                continue; // fail-closed guard
+            }
             w1_e = slot_base + kTp2OffW1;
             w3_e = slot_base + kTp2OffW3;
             s1_e = slot_base + kTp2OffS1;
@@ -1036,7 +1410,13 @@ void rt_tp2_split_w1w3_kernel(
             w3_e = w3_ptrs[e];
             s3_e = s3_ptrs[e];
             o3_e = s3_offs ? s3_offs[e] : nullptr;
-            if (w1_e == nullptr || w3_e == nullptr) continue;
+            if (w1_e == nullptr || w3_e == nullptr) {
+                if (tid == 0 && d_fault_out != nullptr) {
+                    detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+                    detail::fence_acq_rel_sys();
+                }
+                continue;
+            }
         }
 
         const int gn_g = n_tile + col_w;
@@ -1069,9 +1449,9 @@ void rt_tp2_split_w1w3_kernel(
 
         for (int m_off = 0; m_off < m_cnt; m_off += M_TILE) {
             const int m_valid = min(M_TILE, m_cnt - m_off);
-            // Tag all cold/streamed HOST_NUMA loads unconditionally with L2::evict_first
-            // so one-shot cold experts never evict hot cudaMalloc experts out of GB10 24 MiB L2.
-            const uint64_t w_pol = INDIRECT_SLOTS ? ef : ((m_off + M_TILE >= m_cnt) ? ef : el);
+            // Keep hot resident weights cacheable in GB10 24 MiB L2 (`el`); tag ONLY one-shot
+            // cold streamed experts (`IS_COLD == true`) with `L2::evict_first` (`ef`).
+            const uint64_t w_pol = IS_COLD ? ef : el;
 
             if (tid < M_TILE) {
                 sm_rids[tid] = (tid < m_valid) ? expert_rows[p0 + m_off + tid] : -1;
@@ -1207,6 +1587,288 @@ void rt_tp2_split_w1w3_kernel(
 }
 
 // ============================================================================
+// 9b. Wide Prefill Split-Dispatch W1+W3+SwiGLU+MXFP8 Quant Kernel (M_TILE = 32)
+//     - Processes 32 tokens/expert per W1+W3 weight sweep (2x mma.m16n8k32 halves)
+//       -> 4x fewer W1+W3 DRAM reads vs M_TILE=8 during TP=2 prefill!
+//     - 32.5 KiB SMEM -> 3 CTAs/SM on GB10, 0-ULP bit-exact to M_TILE=8!
+// ============================================================================
+template <bool INDIRECT_SLOTS, bool IS_COLD = true, bool DEV_PTR_TABLE = false>
+__global__ __launch_bounds__(128, 3)
+void rt_tp2_split_w1w3_m32_kernel(
+    const uint8_t* __restrict__ x_fp8,                // [M, K]
+    const uint8_t* __restrict__ x_scale,              // [M, K/32]
+    const int32_t* __restrict__ expert_rows,          // [M*6]
+    const float*   __restrict__ pair_rw,              // [M*6]
+    const int32_t* __restrict__ expert_offs,          // [n_act+1]
+    const int32_t* __restrict__ active_exp,           // [n_act]
+    const int32_t* __restrict__ ei_map,               // [num_subset]
+    const int32_t* __restrict__ d_num_subset,         // [1]
+    const uint8_t* const* __restrict__ cold_slot_ptrs,// [384], __ldg if DEV_PTR_TABLE else ld.acquire.sys
+    uint8_t* __restrict__ act_fp8_out,                // [M*6, N]
+    uint8_t* __restrict__ act_sc_out,                 // [M*6, N/32]
+    int K,
+    int N,
+    uint32_t* __restrict__ work_ctr,                  // [1] (nullable)
+    uint32_t* __restrict__ d_fault_out = nullptr      // [1] (nullable, latched fail-closed on null slot)
+) {
+    using namespace ds41::decode_moe_opt::detail;
+    constexpr int M_TILE = 32;
+    constexpr int M_SUB  = 2;
+
+    const int n_sub = *d_num_subset;
+    if (n_sub <= 0) return;
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp_id  = tid >> 5;
+    const int lane     = tid & 31;
+    const int g        = lane >> 2;
+    const int t        = lane & 3;
+    const int hw       = lane >> 4;
+    const int hl       = lane & 15;
+    const int a_lane_r = lane & 15;
+    const int a_lane_c = lane >> 4;
+    const int col_w    = warp_id * 8 + g;
+
+    const int n_ntiles      = (N + 31) >> 5;
+    const int total_tasks   = n_sub * n_ntiles;
+    const int k_blocks      = K >> 5;
+    const int k_steps       = k_blocks >> 4;
+    const int n_blocks      = N >> 5;
+    const int row_u4_stride = K >> 5;
+
+    const uint64_t ef = evict_first_pol();
+    const uint64_t el = evict_last_pol();
+
+    __shared__ __align__(16) union {
+        struct {
+            uint4 smA[M_TILE][32];
+            uint4 smW1[32][16];
+            uint4 smW3[32][16];
+        } p;
+        float smAct[M_TILE][36];
+    } sm;
+    __shared__ __align__(16) uint32_t smSFA[M_TILE][4];
+    __shared__ int32_t sm_rids[M_TILE];
+    __shared__ float   sm_rw[M_TILE];
+    __shared__ int32_t sm_task;
+
+    int static_task = static_cast<int>(blockIdx.x);
+    while (true) {
+        int task;
+        if (work_ctr != nullptr) {
+            if (tid == 0) sm_task = static_cast<int>(atomicAdd(work_ctr, 1u));
+            __syncthreads();
+            task = sm_task;
+            if (task >= total_tasks) break;
+        } else {
+            task = static_task;
+            if (task >= total_tasks) break;
+            static_task += static_cast<int>(gridDim.x);
+        }
+
+        const int sub_idx = task / n_ntiles;
+        const int nb      = task - sub_idx * n_ntiles;
+        const int ei      = (ei_map != nullptr) ? __ldg(ei_map + sub_idx) : sub_idx;
+        const int n_tile  = nb * 32;
+        if (n_tile >= N) continue;
+
+        const int p0    = expert_offs[ei];
+        const int p1    = expert_offs[ei + 1];
+        const int m_cnt = p1 - p0;
+        if (m_cnt <= 0) continue;
+
+        const int e = active_exp[ei];
+        const uint8_t* slot_base = DEV_PTR_TABLE
+            ? detail::ldg_dev_ptr(cold_slot_ptrs + e)
+            : detail::ld_acquire_sys_ptr(cold_slot_ptrs + e);
+        if (slot_base == nullptr) {
+            if (tid == 0 && d_fault_out != nullptr) {
+                detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+                detail::fence_acq_rel_sys();
+            }
+            continue;
+        }
+        const uint8_t* const w1_e = slot_base + kTp2OffW1;
+        const uint8_t* const w3_e = slot_base + kTp2OffW3;
+        const uint8_t* const s1_e = slot_base + kTp2OffS1;
+        const uint8_t* const s3_e = slot_base + kTp2OffS3;
+
+        const int gn_g = n_tile + col_w;
+        const bool gn_g_valid = (gn_g < N);
+        const uint8_t* const sp1_row = gn_g_valid ? (s1_e + static_cast<size_t>(gn_g) * k_blocks) : nullptr;
+        const uint8_t* const sp3_row = gn_g_valid ? (s3_e + static_cast<size_t>(gn_g) * k_blocks) : nullptr;
+
+        const int warp_n_base = n_tile + warp_id * 8;
+        const uint4* w1_warp = reinterpret_cast<const uint4*>(w1_e + static_cast<size_t>(warp_n_base) * (K >> 1));
+        const uint4* w3_warp = reinterpret_cast<const uint4*>(w3_e + static_cast<size_t>(warp_n_base) * (K >> 1));
+        const bool warp_full8 = (warp_n_base + 8 <= N);
+
+        for (int m_off = 0; m_off < m_cnt; m_off += M_TILE) {
+            const int m_valid   = min(M_TILE, m_cnt - m_off);
+            const int m_sub_act = (m_valid + 15) >> 4;
+            const int r_end     = m_sub_act * 16;
+            const uint64_t w_pol = IS_COLD ? ((m_off + M_TILE >= m_cnt) ? ef : el) : el;
+
+            if (tid < M_TILE) {
+                sm_rids[tid] = (tid < m_valid) ? expert_rows[p0 + m_off + tid] : -1;
+                sm_rw[tid]   = (tid < m_valid) ? __ldg(pair_rw + p0 + m_off + tid) : 0.0f;
+            }
+            if (m_valid < r_end) {
+                const int pad_u4 = (r_end - m_valid) * 32;
+                for (int u = tid; u < pad_u4; u += 128) {
+                    const int mr = m_valid + (u >> 5);
+                    sm.p.smA[mr][(u & 31) ^ (mr & 7)] = make_uint4(0u, 0u, 0u, 0u);
+                }
+                if (tid >= m_valid && tid < r_end) {
+                    smSFA[tid][0] = 0x7F7F7F7Fu; smSFA[tid][1] = 0x7F7F7F7Fu;
+                    smSFA[tid][2] = 0x7F7F7F7Fu; smSFA[tid][3] = 0x7F7F7F7Fu;
+                }
+            }
+            __syncthreads();
+
+            float g0[M_SUB] = {}, g1[M_SUB] = {}, g2[M_SUB] = {}, g3[M_SUB] = {};
+            float u0[M_SUB] = {}, u1[M_SUB] = {}, u2[M_SUB] = {}, u3[M_SUB] = {};
+
+            #pragma unroll 1
+            for (int ks = 0; ks < k_steps; ++ks) {
+                const int kb0 = ks * 16;
+
+                const int tot_a = m_valid * 32;
+                for (int u = tid; u < tot_a; u += 128) {
+                    const int mr = u >> 5, c16 = u & 31;
+                    const int rid = sm_rids[mr];
+                    const uint4* src = reinterpret_cast<const uint4*>(
+                        x_fp8 + static_cast<size_t>(rid) * K + kb0 * 32);
+                    sm.p.smA[mr][c16 ^ (mr & 7)] = __ldg(src + c16);
+                }
+                if (tid < m_valid) {
+                    const int rid = sm_rids[tid];
+                    const uint4 sv = __ldg(reinterpret_cast<const uint4*>(
+                        x_scale + static_cast<size_t>(rid) * k_blocks + kb0));
+                    smSFA[tid][0] = sv.x; smSFA[tid][1] = sv.y; smSFA[tid][2] = sv.z; smSFA[tid][3] = sv.w;
+                }
+
+                #pragma unroll
+                for (int r2 = 0; r2 < 4; ++r2) {
+                    const int r  = r2 * 2 + hw;
+                    const int lr = warp_id * 8 + r;
+                    const bool ok = warp_full8 || (warp_n_base + r < N);
+                    uint4 v1 = ok ? ld_u4_pol(w1_warp + static_cast<size_t>(r) * row_u4_stride + kb0 + hl, w_pol)
+                                  : make_uint4(0u, 0u, 0u, 0u);
+                    uint4 v3 = ok ? ld_u4_pol(w3_warp + static_cast<size_t>(r) * row_u4_stride + kb0 + hl, w_pol)
+                                  : make_uint4(0u, 0u, 0u, 0u);
+                    const int sw = hl ^ (lr & 7);
+                    sm.p.smW1[lr][sw] = v1;
+                    sm.p.smW3[lr][sw] = v3;
+                }
+                const uint32_t my_sf1 = gn_g_valid
+                    ? read_4sc_hoisted(sp1_row, 255u, 0u, kb0 + t * 4, k_blocks) : 0x7F7F7F7Fu;
+                const uint32_t my_sf3 = gn_g_valid
+                    ? read_4sc_hoisted(sp3_row, 255u, 0u, kb0 + t * 4, k_blocks) : 0x7F7F7F7Fu;
+                __syncthreads();
+
+                const uint32_t sf1_q[4] = {
+                    __shfl_sync(0xFFFFFFFFu, my_sf1, g * 4 + 0),
+                    __shfl_sync(0xFFFFFFFFu, my_sf1, g * 4 + 1),
+                    __shfl_sync(0xFFFFFFFFu, my_sf1, g * 4 + 2),
+                    __shfl_sync(0xFFFFFFFFu, my_sf1, g * 4 + 3)
+                };
+                const uint32_t sf3_q[4] = {
+                    __shfl_sync(0xFFFFFFFFu, my_sf3, g * 4 + 0),
+                    __shfl_sync(0xFFFFFFFFu, my_sf3, g * 4 + 1),
+                    __shfl_sync(0xFFFFFFFFu, my_sf3, g * 4 + 2),
+                    __shfl_sync(0xFFFFFFFFu, my_sf3, g * 4 + 3)
+                };
+                uint32_t sfa[M_SUB][4];
+                #pragma unroll
+                for (int ms = 0; ms < M_SUB; ++ms) {
+                    if (ms < m_sub_act) {
+                        const int r0 = ms * 16 + g;
+                        const int sr = (t & 1) ? (r0 + 8) : r0;
+                        sfa[ms][0] = smSFA[sr][0]; sfa[ms][1] = smSFA[sr][1];
+                        sfa[ms][2] = smSFA[sr][2]; sfa[ms][3] = smSFA[sr][3];
+                    }
+                }
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t sfb1_pk = sf1_q[q];
+                    const uint32_t sfb3_pk = sf3_q[q];
+                    const int base_kb = q * 4;
+                    auto one = [&](auto bid_tag) {
+                        constexpr int bid = decltype(bid_tag)::value;
+                        const int kb_in = base_kb + bid;
+                        const int swb = kb_in ^ (col_w & 7);
+                        const uint8_t* pb1 = reinterpret_cast<const uint8_t*>(&sm.p.smW1[col_w][swb]);
+                        const uint8_t* pb3 = reinterpret_cast<const uint8_t*>(&sm.p.smW3[col_w][swb]);
+                        const uint32_t pk1 = __byte_perm(
+                            static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb1 + t * 2)),
+                            static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb1 + 8 + t * 2)), 0x5410u);
+                        const uint32_t pk3 = __byte_perm(
+                            static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb3 + t * 2)),
+                            static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb3 + 8 + t * 2)), 0x5410u);
+                        uint32_t b1_0, b1_1, b3_0, b3_1;
+                        expand_8fp4_to_mxf8f6f4_b(pk1, b1_0, b1_1);
+                        expand_8fp4_to_mxf8f6f4_b(pk3, b3_0, b3_1);
+                        const int ac = kb_in * 2 + a_lane_c;
+                        #pragma unroll
+                        for (int ms = 0; ms < M_SUB; ++ms) {
+                            if (ms < m_sub_act) {
+                                const int ar = ms * 16 + a_lane_r;
+                                uint32_t a0, a1, a2, a3;
+                                ldmatrix_x4(a0, a1, a2, a3, &sm.p.smA[ar][ac ^ (ar & 7)]);
+                                mma_m16n8k32_e4m3_e2m1_bid<bid>(g0[ms], g1[ms], g2[ms], g3[ms], a0, a1, a2, a3, b1_0, b1_1, sfa[ms][q], sfb1_pk);
+                                mma_m16n8k32_e4m3_e2m1_bid<bid>(u0[ms], u1[ms], u2[ms], u3[ms], a0, a1, a2, a3, b3_0, b3_1, sfa[ms][q], sfb3_pk);
+                            }
+                        }
+                    };
+                    one(std::integral_constant<int, 0>{});
+                    one(std::integral_constant<int, 1>{});
+                    one(std::integral_constant<int, 2>{});
+                    one(std::integral_constant<int, 3>{});
+                }
+                __syncthreads();
+            }
+
+            const int local_c0 = warp_id * 8 + t * 2;
+            const int local_c1 = local_c0 + 1;
+            #pragma unroll
+            for (int ms = 0; ms < M_SUB; ++ms) {
+                if (ms < m_sub_act) {
+                    const int r0 = ms * 16 + g;
+                    const int r1 = r0 + 8;
+                    if (r0 < m_valid) {
+                        const float rw = sm_rw[r0];
+                        sm.smAct[r0][local_c0] = exact1214_swiglu_rw(g0[ms], u0[ms], rw);
+                        sm.smAct[r0][local_c1] = exact1214_swiglu_rw(g1[ms], u1[ms], rw);
+                    }
+                    if (r1 < m_valid) {
+                        const float rw = sm_rw[r1];
+                        sm.smAct[r1][local_c0] = exact1214_swiglu_rw(g2[ms], u2[ms], rw);
+                        sm.smAct[r1][local_c1] = exact1214_swiglu_rw(g3[ms], u3[ms], rw);
+                    }
+                }
+            }
+            __syncthreads();
+
+            for (int mr = warp_id; mr < m_valid; mr += 4) {
+                const float v = (n_tile + lane < N) ? sm.smAct[mr][lane] : 0.0f;
+                float amax = fabsf(v);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                const uint8_t s = ue8m0_from_amax_fp8(amax);
+                const float inv_s = ue8m0_to_inv_float(s);
+                const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * inv_s)));
+                const size_t pair_idx = static_cast<size_t>(p0 + m_off + mr);
+                if (n_tile + lane < N) st_u8_pol(act_fp8_out + pair_idx * N + n_tile + lane, q, el);
+                if (lane == 0) st_u8_pol(act_sc_out + pair_idx * n_blocks + nb, s, el);
+            }
+            if (m_off + M_TILE < m_cnt) __syncthreads();
+        }
+        __syncthreads();
+    }
+}
+
+// ============================================================================
 // 10. Split-Dispatch Width-1152 W2 Disjoint-Partials Kernel (Hot OR Cold!)
 //     - HARD 0-ULP INVARIANT: Writes ONLY to disjoint
 //       `d_partials[(tok * kTp2TopK + slot) * N + col]` — NEVER `d_moe_out`!
@@ -1217,7 +1879,7 @@ void rt_tp2_split_w1w3_kernel(
 //       hot slots) via `ld.acquire.sys.global.u64` on `cold_slot_ptrs[e] + kTp2OffW2/S2`
 //       directly (ZERO staging copy!).
 // ============================================================================
-template <int M_SUB, bool INDIRECT_SLOTS>
+template <int M_SUB, bool INDIRECT_SLOTS, bool IS_COLD = true, bool DEV_PTR_TABLE = false>
 __global__ __launch_bounds__(128, M_SUB == 1 ? 4 : 3)
 void rt_tp2_split_w2_partials_kernel(
     const uint8_t* __restrict__ act_fp8,             // [M*6, 1152]
@@ -1229,12 +1891,18 @@ void rt_tp2_split_w2_partials_kernel(
     const uint8_t* const* __restrict__ w2_ptrs,      // hot `cudaMalloc` W2 table (nullable if INDIRECT_SLOTS)
     const uint8_t* const* __restrict__ s2_ptrs,      // hot `cudaMalloc` S2 table
     const uint32_t* const* __restrict__ s2_offs,     // hot hybrid scale offsets (nullable for raw UE8M0)
-    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384] HOST_NUMA slot bases (INDIRECT_SLOTS)
+    const uint8_t* const* __restrict__ cold_slot_ptrs, // [384] slot bases (__ldg if DEV_PTR_TABLE else ld.acquire.sys)
     const int32_t* __restrict__ expert_rows,         // [M*6]
     const uint8_t* __restrict__ pair_slot,           // [M*6] in {0..5}
     float* __restrict__ d_partials,                  // [M * 6, N] indexed by (tok * 6 + slot)
-    int N,
-    uint32_t* __restrict__ work_ctr                  // [1] (nullable)
+    int N,                                           // Output tile width (5120 for T=1, 2560 for T=2, ...)
+    uint32_t* __restrict__ work_ctr,                 // [1] (nullable)
+    uint32_t* __restrict__ d_fault_out = nullptr,    // [1] (nullable, latched fail-closed on null slot)
+    int col0 = 0,                                    // Global output column offset of this tile
+    int w2_col_base = 0,                             // Global W2 column stored at byte offset w2_slot_off
+    size_t w2_slot_off = kTp2OffW2,                  // Byte offset from slot_base to W2 row w2_col_base
+    size_t s2_slot_off = kTp2OffS2,                  // Byte offset from slot_base to S2 row 0
+    int fixed_num_subset = 0                         // Used when d_num_subset == nullptr
 ) {
     static_assert(M_SUB == 1 || M_SUB == 2);
     using namespace ds41::decode_moe_opt::detail;
@@ -1248,7 +1916,7 @@ void rt_tp2_split_w2_partials_kernel(
     constexpr int N_CTA        = 64;
     constexpr int W2_ROW_BYTES = K_DIM >> 1;    // 576 B = 36 uint4/row
 
-    const int n_sub = *d_num_subset;
+    const int n_sub = (d_num_subset != nullptr) ? *d_num_subset : fixed_num_subset;
     if (n_sub <= 0) return;
 
     const int tid      = static_cast<int>(threadIdx.x);
@@ -1300,6 +1968,7 @@ void rt_tp2_split_w2_partials_kernel(
         if (n_cta_base >= N) continue;
 
         const int ei    = (ei_map != nullptr) ? __ldg(ei_map + sub_idx) : sub_idx;
+        if (ei < 0) continue;
         const int p0    = expert_offs[ei];
         const int p1    = expert_offs[ei + 1];
         const int m_cnt = p1 - p0;
@@ -1310,16 +1979,30 @@ void rt_tp2_split_w2_partials_kernel(
         const uint8_t*  s2_e = nullptr;
         const uint32_t* o2_e = nullptr;
         if constexpr (INDIRECT_SLOTS) {
-            const uint8_t* slot_base = detail::ld_acquire_sys_ptr(cold_slot_ptrs + e);
-            if (slot_base == nullptr) continue; // fail-closed guard
-            w2_e = slot_base + kTp2OffW2;
-            s2_e = slot_base + kTp2OffS2;
+            const uint8_t* slot_base = DEV_PTR_TABLE
+                ? detail::ldg_dev_ptr(cold_slot_ptrs + e)
+                : detail::ld_acquire_sys_ptr(cold_slot_ptrs + e);
+            if (slot_base == nullptr) {
+                if (tid == 0 && d_fault_out != nullptr) {
+                    detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+                    detail::fence_acq_rel_sys();
+                }
+                continue; // fail-closed guard
+            }
+            w2_e = slot_base + w2_slot_off;
+            s2_e = slot_base + s2_slot_off;
             o2_e = nullptr;
         } else {
             w2_e = w2_ptrs[e];
             s2_e = s2_ptrs[e];
             o2_e = s2_offs ? s2_offs[e] : nullptr;
-            if (w2_e == nullptr) continue;
+            if (w2_e == nullptr) {
+                if (tid == 0 && d_fault_out != nullptr) {
+                    detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+                    detail::fence_acq_rel_sys();
+                }
+                continue;
+            }
         }
 
         const int num_nl = min(N_LOOPS, (N - n_cta_base + 31) >> 5);
@@ -1328,17 +2011,18 @@ void rt_tp2_split_w2_partials_kernel(
             const int m_valid   = min(M_TILE, m_cnt - m_off);
             const int m_sub_act = (m_valid + 15) >> 4;
             const bool half_m   = (m_valid <= 8);
-            const uint64_t w_pol = INDIRECT_SLOTS ? ef : ((m_off + M_TILE >= m_cnt) ? ef : el);
+            const uint64_t w_pol = IS_COLD ? ((m_off + M_TILE >= m_cnt) ? ef : el) : el;
 
             if (tid < m_valid) {
                 sm_tok[tid]  = __ldg(expert_rows + p0 + m_off + tid);
                 sm_slot[tid] = __ldg(pair_slot   + p0 + m_off + tid);
             }
 
+            const int w2_col_delta = col0 - w2_col_base;
             auto issue_nl_chunk = [&](int nl_idx, int kc, uint4 wreg[5]) {
                 const int n_tile = n_cta_base + nl_idx * 32;
                 const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
-                    w2_e + static_cast<size_t>(n_tile) * W2_ROW_BYTES);
+                    w2_e + static_cast<size_t>(w2_col_delta + n_tile) * W2_ROW_BYTES);
                 const bool full32 = (n_tile + 32 <= N);
                 #pragma unroll
                 for (int it = 0; it < 5; ++it) {
@@ -1385,7 +2069,7 @@ void rt_tp2_split_w2_partials_kernel(
 
                 if (tid < N_CTA) {
                     uint32_t w0, w1, w2, w3, w4;
-                    decode_row_scales_36_chunk(s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                    decode_row_scales_36_chunk(s2_e, o2_e, col0 + n_cta_base + tid, col0 + N, kc, w0, w1, w2, w3, w4);
                     smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2;
                     smSFB[tid][3] = w3; smSFB[tid][4] = w4;
                 }
@@ -1529,6 +2213,7 @@ void rt_tp2_split_w2_partials_kernel(
     }
 }
 
+
 // ============================================================================
 // 11. Phase C: ONE Canonical Ascending-Slot FP32 Combine (`0-ULP` Guaranteed!)
 //     Folds `d_shared_out` + `d_partials[(tok*6 + 0..5)]` in strict ascending
@@ -1538,27 +2223,40 @@ void rt_tp2_split_w2_partials_kernel(
 //     `d_moe_out` instead of summing stale cross-request cold partials!
 // ============================================================================
 static __global__ void rt_tp2_canonical_combine_f32_kernel(
-    const float* __restrict__ d_shared_out, // [M, H] (nullable)
-    float* __restrict__ d_partials,         // [M * 6, H]
-    float* __restrict__ d_moe_out,          // [M, H]
+    const float* d_shared_out,              // [M, eff_out_stride] (nullable; may safely alias d_moe_out!)
+    float* __restrict__ d_partials,         // [M * 6, H] (tile stride == H)
+    float* d_moe_out,                       // [M, eff_out_stride]
     int M,
-    int H,
+    int H,                                  // Tile width (5120 for T=1, 2560 for T=2, ...)
     bool discard_partials_l2,
-    const uint32_t* __restrict__ d_fault_out = nullptr
+    const uint32_t* __restrict__ d_fault_out = nullptr,
+    int out_stride = 0,                     // Full output row stride (0 -> H)
+    int col0 = 0                            // Global column offset in d_shared_out / d_moe_out
 ) {
     using namespace ds41::decode_moe_opt::detail;
     const int tok = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
     const int col = static_cast<int>(blockIdx.x) * 128 + lane * 4;
-    if (tok >= M || col >= H) return;
+    if (tok >= M) return;
 
-    const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(H) + static_cast<size_t>(col);
-    if (d_fault_out != nullptr && detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) {
-        if (col + 3 < H) {
+    const int eff_out_stride = (out_stride > 0) ? out_stride : H;
+    const bool aligned_out_f4 = (((col0 | eff_out_stride) & 3) == 0);
+
+    // Warp-uniform fault check (1 C2C load per warp instead of 32, keeps all 32 lanes converged!)
+    int faulted = 0;
+    if (lane == 0 && d_fault_out != nullptr) {
+        faulted = (detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) ? 1 : 0;
+    }
+    faulted = __shfl_sync(0xFFFFFFFFu, faulted, 0);
+    if (faulted != 0) {
+        if (col + 3 < H && aligned_out_f4) {
+            const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(eff_out_stride) +
+                                   static_cast<size_t>(col0 + col);
             *reinterpret_cast<float4*>(d_moe_out + row_off) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        } else {
+        } else if (col < H) {
             for (int c = col; c < H && c < col + 4; ++c) {
-                d_moe_out[static_cast<size_t>(tok) * static_cast<size_t>(H) + static_cast<size_t>(c)] = 0.0f;
+                d_moe_out[static_cast<size_t>(tok) * static_cast<size_t>(eff_out_stride) +
+                          static_cast<size_t>(col0 + c)] = 0.0f;
             }
         }
         return;
@@ -1566,11 +2264,13 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
 
     const uint64_t ef = evict_first_pol();
     const uint64_t el = evict_last_pol();
-    const size_t pbase   = static_cast<size_t>(tok) * static_cast<size_t>(kTp2TopK);
+    const size_t pbase = static_cast<size_t>(tok) * static_cast<size_t>(kTp2TopK);
 
-    if (col + 3 < H) {
+    if (col + 3 < H && aligned_out_f4) {
+        const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(eff_out_stride) +
+                               static_cast<size_t>(col0 + col);
         float4 acc = (d_shared_out != nullptr)
-            ? __ldg(reinterpret_cast<const float4*>(d_shared_out + row_off))
+            ? *reinterpret_cast<const float4*>(d_shared_out + row_off)
             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         #pragma unroll
         for (int s = 0; s < kTp2TopK; ++s) {
@@ -1582,24 +2282,113 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
             acc.w = __fadd_rn(acc.w, pv.w);
         }
         st_f4_pol(reinterpret_cast<float4*>(d_moe_out + row_off), acc, el);
-
-        // Discard 128B L2 lines of dead partials (each 8 consecutive lanes = 32 floats = 128 B).
-        if (discard_partials_l2 && (lane & 7) == 0 && (col + 31) < H) {
-            __syncwarp();
-            #pragma unroll
-            for (int s = 0; s < kTp2TopK; ++s) {
-                detail::discard_l2_128b(d_partials + (pbase + static_cast<size_t>(s)) * H + col);
-            }
-        }
-    } else {
+    } else if (col < H) {
         for (int c = col; c < H && c < col + 4; ++c) {
-            const size_t off = static_cast<size_t>(tok) * H + c;
-            float acc = (d_shared_out != nullptr) ? __ldg(d_shared_out + off) : 0.0f;
+            const size_t off = static_cast<size_t>(tok) * static_cast<size_t>(eff_out_stride) +
+                               static_cast<size_t>(col0 + c);
+            float acc = (d_shared_out != nullptr) ? d_shared_out[off] : 0.0f;
             #pragma unroll
             for (int s = 0; s < kTp2TopK; ++s) {
                 acc = __fadd_rn(acc, d_partials[(pbase + static_cast<size_t>(s)) * H + c]);
             }
             d_moe_out[off] = acc;
+        }
+    }
+
+    // Converge ALL 32 lanes BEFORE any lane issues `discard.global.L2` on a shared 128B line
+    // (each 8 consecutive lanes = 32 floats = 128 B).
+    if (discard_partials_l2) {
+        __syncwarp(0xFFFFFFFFu);
+        if ((lane & 7) == 0 && (col + 31) < H) {
+            #pragma unroll
+            for (int s = 0; s < kTp2TopK; ++s) {
+                detail::discard_l2_128b(d_partials + (pbase + static_cast<size_t>(s)) * H + col);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 11A. Zero-Extra-RAM 1-Sweep Cold W2-Tail + S2 GPU D2D Gather-Stash Kernel
+//      Copies `[stash_src_off .. stash_src_off + stash_copy_bytes)` for all
+//      `n_sub` active cold experts in the current bank into the arena stash
+//      BEFORE `tp2_pf_bank_ev_[cur_bank]` is recorded, recording each stashed
+//      base pointer in `d_stash_ptrs[e]` and `ei` in `d_all_cold_ei_map`!
+// ============================================================================
+static __global__ void rt_tp2_stash_cold_w2_tail_kernel(
+    const int32_t* __restrict__ active_exp,            // [n_act]
+    const int32_t* __restrict__ bank_ei_map,           // [n_sub]
+    int n_sub,
+    const uint8_t* const* __restrict__ bank_slot_ptrs, // [384] device ptr table for cur_bank
+    uint8_t* __restrict__ stash_base,                  // arena stash start
+    int stash_slot_begin,                              // first stash slot index for this bank
+    int max_stash_slots,                               // fail-closed upper bound
+    size_t stash_src_off,                              // kTp2OffW2 + N_tile * 576
+    size_t stash_copy_bytes,                           // (H - N_tile) * 576 + H * 36
+    size_t stash_slot_stride,                          // 256B-aligned stride per stashed expert
+    const uint8_t** __restrict__ d_stash_ptrs,         // [384] output stash pointer table
+    int32_t* __restrict__ d_all_cold_ei_map,           // [384] output concatenated cold ei_map
+    uint32_t* __restrict__ d_fault_out = nullptr       // [1] fail-closed fault latch
+) {
+    if (n_sub <= 0 || stash_copy_bytes == 0u) return;
+    if (stash_slot_begin < 0 || stash_slot_begin + n_sub > max_stash_slots || stash_base == nullptr) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u && d_fault_out != nullptr) {
+            detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+            detail::fence_acq_rel_sys();
+        }
+        return;
+    }
+
+    if (blockIdx.x == 0u) {
+        for (int i = static_cast<int>(threadIdx.x); i < n_sub; i += static_cast<int>(blockDim.x)) {
+            const int ei = bank_ei_map[i];
+            const int e  = active_exp[ei];
+            const uint8_t* src_slot = (e >= 0 && e < kTp2NumExperts)
+                ? detail::ldg_dev_ptr(bank_slot_ptrs + e)
+                : nullptr;
+            const int slot_idx = stash_slot_begin + i;
+            if (src_slot == nullptr) {
+                d_all_cold_ei_map[slot_idx] = -1;
+                if (d_fault_out != nullptr) {
+                    detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
+                    detail::fence_acq_rel_sys();
+                }
+            } else {
+                uint8_t* dst = stash_base + static_cast<size_t>(slot_idx) * stash_slot_stride;
+                d_stash_ptrs[e] = dst;
+                d_all_cold_ei_map[slot_idx] = ei;
+            }
+        }
+    }
+
+    const size_t global_tid    = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                                 static_cast<size_t>(threadIdx.x);
+    const size_t global_stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    const size_t n_u4          = stash_copy_bytes >> 4;
+    const size_t tail_off      = n_u4 << 4;
+
+    for (int i = 0; i < n_sub; ++i) {
+        const int ei = bank_ei_map[i];
+        const int e  = active_exp[ei];
+        if (e < 0 || e >= kTp2NumExperts) continue;
+        const uint8_t* src_slot = detail::ldg_dev_ptr(bank_slot_ptrs + e);
+        if (src_slot == nullptr) continue;
+        const uint8_t* src = src_slot + stash_src_off;
+        uint8_t*       dst = stash_base + static_cast<size_t>(stash_slot_begin + i) * stash_slot_stride;
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u;
+        if (aligned16) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(src);
+            uint4*       dst4 = reinterpret_cast<uint4*>(dst);
+            for (size_t u = global_tid; u < n_u4; u += global_stride) {
+                dst4[u] = src4[u];
+            }
+            for (size_t b = tail_off + global_tid; b < stash_copy_bytes; b += global_stride) {
+                dst[b] = src[b];
+            }
+        } else {
+            for (size_t b = global_tid; b < stash_copy_bytes; b += global_stride) {
+                dst[b] = src[b];
+            }
         }
     }
 }
@@ -1626,7 +2415,9 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     uint32_t layer,
     size_t copy_bytes = kTp2SlotStrideBytes,
     int32_t* __restrict__ hot_slot_ids = nullptr,     // [384] optional diagnostic mirror
-    int32_t* __restrict__ cold_staging_slots = nullptr // [384] optional diagnostic mirror
+    int32_t* __restrict__ cold_staging_slots = nullptr, // [384] optional diagnostic mirror
+    const int32_t* __restrict__ d_cold_eids = nullptr,  // [384] sparse active cold eids (avoids 384-elem C2C scan!)
+    const int32_t* __restrict__ d_num_cold = nullptr    // [1]
 ) {
     if (doorbell == nullptr) return;
     if (d_wait_required != nullptr && *d_wait_required == 0u) return;
@@ -1707,13 +2498,26 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         }
     }
 
-    // Clear ALL transient `cold_staging_ptrs` for this layer so recycled staging slots
+    // Clear transient `cold_staging_ptrs` for this layer so recycled staging slots
     // can never appear as cached hits on a subsequent step.
+    // Fast path: clear ONLY `d_cold_eids[0..n_cold-1]` (typically 0-2 experts instead of 384 C2C reads!).
     if (cold_staging_ptrs != nullptr) {
-        for (int e = static_cast<int>(threadIdx.x); e < kTp2NumExperts; e += static_cast<int>(blockDim.x)) {
-            if (detail::ld_acquire_sys_ptr(cold_staging_ptrs + e) != nullptr) {
-                if (cold_staging_slots != nullptr) cold_staging_slots[e] = -1;
-                detail::st_release_sys_ptr(cold_staging_ptrs + e, nullptr);
+        if (!faulted && d_cold_eids != nullptr && d_num_cold != nullptr) {
+            const int raw_nc = *d_num_cold;
+            const int nc = (raw_nc < 0) ? 0 : (raw_nc > kTp2NumExperts ? kTp2NumExperts : raw_nc);
+            for (int i = static_cast<int>(threadIdx.x); i < nc; i += static_cast<int>(blockDim.x)) {
+                const int e = d_cold_eids[i];
+                if (e >= 0 && e < kTp2NumExperts) {
+                    if (cold_staging_slots != nullptr) cold_staging_slots[e] = -1;
+                    detail::st_release_sys_ptr(cold_staging_ptrs + e, nullptr);
+                }
+            }
+        } else {
+            for (int e = static_cast<int>(threadIdx.x); e < kTp2NumExperts; e += static_cast<int>(blockDim.x)) {
+                if (detail::ld_acquire_sys_ptr(cold_staging_ptrs + e) != nullptr) {
+                    if (cold_staging_slots != nullptr) cold_staging_slots[e] = -1;
+                    detail::st_release_sys_ptr(cold_staging_ptrs + e, nullptr);
+                }
             }
         }
     }
@@ -1862,7 +2666,9 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     cudaStream_t stream,
     uint32_t* d_fault_out = nullptr,
     uint32_t doorbell_flags = ds41::tp2::kTp2DoorbellFlagNone,
-    uint32_t max_backpressure_spins = 200000000u
+    uint32_t max_backpressure_spins = 200000000u,
+    const uint8_t** d_hot_active_ptrs = nullptr,
+    uint64_t* d_step_id_dev = nullptr
 ) noexcept {
     rt_tp2_split_hot_cold_csr_kernel<<<1, 256, 0, stream>>>(
         d_active_exp, d_expert_offs, d_expert_rows, d_pair_slot, d_num_active,
@@ -1871,7 +2677,8 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
         d_num_hot, d_num_cold, d_num_nvme_misses, d_wait_required,
         d_tok_cold_mask, d_work_ctrs, doorbell, d_req_seq_state,
         M, layer, phase_kind, bank_half, step_id, always_notify_lru,
-        d_fault_out, doorbell_flags, max_backpressure_spins);
+        d_fault_out, doorbell_flags, max_backpressure_spins,
+        d_hot_active_ptrs, d_step_id_dev);
     return cudaPeekAtLastError();
 }
 
@@ -1883,10 +2690,14 @@ inline cudaError_t launch_tp2_wait_cold(
     uint32_t* d_fault_out,
     cudaStream_t stream,
     uint32_t max_spins = 200000000u,
-    uint32_t* d_ring_fault = nullptr
+    uint32_t* d_ring_fault = nullptr,
+    const uint8_t* const* cold_staging_ptrs = nullptr,
+    const int32_t* d_cold_eids = nullptr,
+    const uint8_t** d_cold_active_ptrs = nullptr
 ) noexcept {
     rt_tp2_wait_cold_kernel<<<1, 32, 0, stream>>>(
-        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault);
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault,
+        cold_staging_ptrs, d_cold_eids, d_cold_active_ptrs);
     return cudaPeekAtLastError();
 }
 
@@ -1899,10 +2710,14 @@ inline cudaError_t launch_tp2_wait_cold_w13(
     uint32_t* d_fault_out,
     cudaStream_t stream,
     uint32_t max_spins = 200000000u,
-    uint32_t* d_ring_fault = nullptr
+    uint32_t* d_ring_fault = nullptr,
+    const uint8_t* const* cold_staging_ptrs = nullptr,
+    const int32_t* d_cold_eids = nullptr,
+    const uint8_t** d_cold_active_ptrs = nullptr
 ) noexcept {
     rt_tp2_wait_cold_w13_kernel<<<1, 32, 0, stream>>>(
-        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault);
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault,
+        cold_staging_ptrs, d_cold_eids, d_cold_active_ptrs);
     return cudaPeekAtLastError();
 }
 
@@ -1932,16 +2747,18 @@ inline cudaError_t launch_tp2_decode_phase_a_hot(
     int M,
     int H,
     int sm_count,
-    cudaStream_t stream
+    cudaStream_t stream,
+    uint32_t* d_fault_out = nullptr
 ) noexcept {
     const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
-    rt_tp2_split_w1w3_kernel<false><<<grid_w1, 128, 0, stream>>>(
+    rt_tp2_split_w1w3_kernel<false, false, true><<<grid_w1, 128, 0, stream>>>(
         d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
         d_hot_ei_map, d_num_hot,
         d_hot_w1_ptrs, d_hot_s1_ptrs, d_hot_s1_offs,
         d_hot_w3_ptrs, d_hot_s3_ptrs, d_hot_s3_offs,
         nullptr,
-        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr);
+        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr,
+        d_fault_out);
     cudaError_t err = cudaPeekAtLastError();
     if (err != cudaSuccess) return err;
 
@@ -1949,20 +2766,24 @@ inline cudaError_t launch_tp2_decode_phase_a_hot(
     const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
         (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
     if (use_m32) {
-        rt_tp2_split_w2_partials_kernel<2, false><<<grid_w2, 128, 0, stream>>>(
+        rt_tp2_split_w2_partials_kernel<2, false, false, true><<<grid_w2, 128, 0, stream>>>(
             d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
             d_hot_w2_ptrs, d_hot_s2_ptrs, d_hot_s2_offs, nullptr,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr,
+            d_fault_out);
     } else {
-        rt_tp2_split_w2_partials_kernel<1, false><<<grid_w2, 128, 0, stream>>>(
+        rt_tp2_split_w2_partials_kernel<1, false, false, true><<<grid_w2, 128, 0, stream>>>(
             d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
             d_hot_w2_ptrs, d_hot_s2_ptrs, d_hot_s2_offs, nullptr,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
+            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr,
+            d_fault_out);
     }
     return cudaPeekAtLastError();
 }
 
-// Phase A launcher for uniform 9.000 MiB raw-UE8M0 resident slots (`Tp2SplitSlotTable::hot_slot_ptrs[L]`).
+// Phase A launcher for uniform 9.000 MiB raw-UE8M0 slots (`d_tp2_hot_active_ptrs_` or prefill bank ptrs).
+// When `dev_ptr_table == true`, reads `d_hot_slot_ptrs[e]` via GPU `__ldg` (zero C2C `ld.acquire.sys`!).
+// When `is_cold == false`, keeps weights L2-cacheable (`el`) instead of `L2::evict_first` (`ef`).
 inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     const uint8_t* d_x_fp8,
     const uint8_t* d_x_scale,
@@ -1981,32 +2802,191 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     int M,
     int H,
     int sm_count,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool dev_ptr_table = false,
+    bool is_cold = false,
+    uint32_t* d_fault_out = nullptr
 ) noexcept {
-    const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
-    rt_tp2_split_w1w3_kernel<true><<<grid_w1, 128, 0, stream>>>(
-        d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
-        d_hot_ei_map, d_num_hot,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        d_hot_slot_ptrs,
-        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr);
-    cudaError_t err = cudaPeekAtLastError();
-    if (err != cudaSuccess) return err;
+    auto dispatch = [&](auto is_cold_tag, auto dev_tbl_tag) -> cudaError_t {
+        constexpr bool kIsCold = decltype(is_cold_tag)::value;
+        constexpr bool kDevTbl = decltype(dev_tbl_tag)::value;
+        if (M >= 64) {
+            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * 3;
+            rt_tp2_split_w1w3_m32_kernel<true, kIsCold, kDevTbl><<<grid_w1, 128, 0, stream>>>(
+                d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+                d_hot_ei_map, d_num_hot,
+                d_hot_slot_ptrs,
+                d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr,
+                d_fault_out);
+        } else {
+            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
+            rt_tp2_split_w1w3_kernel<true, kIsCold, kDevTbl><<<grid_w1, 128, 0, stream>>>(
+                d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+                d_hot_ei_map, d_num_hot,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                d_hot_slot_ptrs,
+                d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr,
+                d_fault_out);
+        }
+        cudaError_t err = cudaPeekAtLastError();
+        if (err != cudaSuccess) return err;
 
-    const bool use_m32 = (M >= 24);
-    const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
-        (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
-    if (use_m32) {
-        rt_tp2_split_w2_partials_kernel<2, true><<<grid_w2, 128, 0, stream>>>(
-            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
-            nullptr, nullptr, nullptr, d_hot_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
-    } else {
-        rt_tp2_split_w2_partials_kernel<1, true><<<grid_w2, 128, 0, stream>>>(
-            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
-            nullptr, nullptr, nullptr, d_hot_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr);
+        const bool use_m32 = (M >= 24);
+        const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
+            (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
+        if (use_m32) {
+            rt_tp2_split_w2_partials_kernel<2, true, kIsCold, kDevTbl><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
+                nullptr, nullptr, nullptr, d_hot_slot_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr,
+                d_fault_out);
+        } else {
+            rt_tp2_split_w2_partials_kernel<1, true, kIsCold, kDevTbl><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
+                nullptr, nullptr, nullptr, d_hot_slot_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 1) : nullptr,
+                d_fault_out);
+        }
+        return cudaPeekAtLastError();
+    };
+    if (dev_ptr_table) {
+        return is_cold ? dispatch(std::true_type{}, std::true_type{})
+                       : dispatch(std::false_type{}, std::true_type{});
     }
+    return is_cold ? dispatch(std::true_type{}, std::false_type{})
+                   : dispatch(std::false_type{}, std::false_type{});
+}
+
+// Split prefill W1+W3+SwiGLU+MXFP8-quant launcher (for 1-sweep column-tiled W2!).
+inline cudaError_t launch_tp2_prefill_w1w3_slots(
+    const uint8_t* d_x_fp8,
+    const uint8_t* d_x_scale,
+    const int32_t* d_expert_rows,
+    const float* d_pair_rw,
+    const int32_t* d_expert_offs,
+    const int32_t* d_active_exp,
+    const int32_t* d_ei_map,
+    const int32_t* d_num_subset,
+    const uint8_t* const* d_slot_ptrs,
+    uint8_t* d_act_fp8,
+    uint8_t* d_act_scale,
+    uint32_t* d_work_ctr,
+    int M,
+    int H,
+    int sm_count,
+    cudaStream_t stream,
+    bool dev_ptr_table = true,
+    bool is_cold = false,
+    uint32_t* d_fault_out = nullptr
+) noexcept {
+    auto dispatch = [&](auto is_cold_tag, auto dev_tbl_tag) -> cudaError_t {
+        constexpr bool kIsCold = decltype(is_cold_tag)::value;
+        constexpr bool kDevTbl = decltype(dev_tbl_tag)::value;
+        if (M >= 64) {
+            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * 3;
+            rt_tp2_split_w1w3_m32_kernel<true, kIsCold, kDevTbl><<<grid_w1, 128, 0, stream>>>(
+                d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+                d_ei_map, d_num_subset, d_slot_ptrs,
+                d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctr, d_fault_out);
+        } else {
+            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
+            rt_tp2_split_w1w3_kernel<true, kIsCold, kDevTbl><<<grid_w1, 128, 0, stream>>>(
+                d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+                d_ei_map, d_num_subset,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                d_slot_ptrs,
+                d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctr, d_fault_out);
+        }
+        return cudaPeekAtLastError();
+    };
+    if (dev_ptr_table) {
+        return is_cold ? dispatch(std::true_type{}, std::true_type{})
+                       : dispatch(std::false_type{}, std::true_type{});
+    }
+    return is_cold ? dispatch(std::true_type{}, std::false_type{})
+                   : dispatch(std::false_type{}, std::false_type{});
+}
+
+// Split prefill column-tiled W2 partials launcher (supports both full 9 MiB slots and
+// compact stashed W2-tail + S2 slots with zero pointer-underflow UB!).
+inline cudaError_t launch_tp2_prefill_w2_tile_slots(
+    const uint8_t* d_act_fp8,
+    const uint8_t* d_act_scale,
+    const int32_t* d_expert_rows,
+    const uint8_t* d_pair_slot,
+    const int32_t* d_expert_offs,
+    const int32_t* d_active_exp,
+    const int32_t* d_ei_map,
+    const int32_t* d_num_subset,
+    const uint8_t* const* d_slot_ptrs,
+    float* d_partials,
+    uint32_t* d_work_ctr,
+    int M,
+    int N_tile,
+    int sm_count,
+    cudaStream_t stream,
+    bool dev_ptr_table = true,
+    bool is_cold = false,
+    uint32_t* d_fault_out = nullptr,
+    int col0 = 0,
+    int w2_col_base = 0,
+    size_t w2_slot_off = kTp2OffW2,
+    size_t s2_slot_off = kTp2OffS2,
+    int fixed_num_subset = 0
+) noexcept {
+    auto dispatch = [&](auto is_cold_tag, auto dev_tbl_tag) -> cudaError_t {
+        constexpr bool kIsCold = decltype(is_cold_tag)::value;
+        constexpr bool kDevTbl = decltype(dev_tbl_tag)::value;
+        const bool use_m32 = (M >= 24);
+        const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
+            (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
+        if (use_m32) {
+            rt_tp2_split_w2_partials_kernel<2, true, kIsCold, kDevTbl><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_ei_map, d_num_subset,
+                nullptr, nullptr, nullptr, d_slot_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, N_tile, d_work_ctr, d_fault_out,
+                col0, w2_col_base, w2_slot_off, s2_slot_off, fixed_num_subset);
+        } else {
+            rt_tp2_split_w2_partials_kernel<1, true, kIsCold, kDevTbl><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_ei_map, d_num_subset,
+                nullptr, nullptr, nullptr, d_slot_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, N_tile, d_work_ctr, d_fault_out,
+                col0, w2_col_base, w2_slot_off, s2_slot_off, fixed_num_subset);
+        }
+        return cudaPeekAtLastError();
+    };
+    if (dev_ptr_table) {
+        return is_cold ? dispatch(std::true_type{}, std::true_type{})
+                       : dispatch(std::false_type{}, std::true_type{});
+    }
+    return is_cold ? dispatch(std::true_type{}, std::false_type{})
+                   : dispatch(std::false_type{}, std::false_type{});
+}
+
+inline cudaError_t launch_tp2_stash_cold_w2_tail(
+    const int32_t* d_active_exp,
+    const int32_t* d_bank_ei_map,
+    int n_sub,
+    const uint8_t* const* d_bank_slot_ptrs,
+    uint8_t* d_stash_base,
+    int stash_slot_begin,
+    int max_stash_slots,
+    size_t stash_src_off,
+    size_t stash_copy_bytes,
+    size_t stash_slot_stride,
+    const uint8_t** d_stash_ptrs,
+    int32_t* d_all_cold_ei_map,
+    int sm_count,
+    cudaStream_t stream,
+    uint32_t* d_fault_out = nullptr
+) noexcept {
+    if (n_sub <= 0 || stash_copy_bytes == 0u) return cudaSuccess;
+    const int grid = (sm_count > 0 ? sm_count : 48) * 2;
+    rt_tp2_stash_cold_w2_tail_kernel<<<grid, 256, 0, stream>>>(
+        d_active_exp, d_bank_ei_map, n_sub, d_bank_slot_ptrs,
+        d_stash_base, stash_slot_begin, max_stash_slots,
+        stash_src_off, stash_copy_bytes, stash_slot_stride,
+        d_stash_ptrs, d_all_cold_ei_map, d_fault_out);
     return cudaPeekAtLastError();
 }
 
@@ -2030,40 +3010,51 @@ inline cudaError_t launch_tp2_decode_phase_b_cold(
     int M,
     int H,
     int sm_count,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool dev_ptr_table = false,
+    uint32_t* d_fault_out = nullptr
 ) noexcept {
-    const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
-    rt_tp2_split_w1w3_kernel<true><<<grid_w1, 128, 0, stream>>>(
-        d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
-        d_cold_ei_map, d_num_cold,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        d_cold_slot_ptrs,
-        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr);
-    cudaError_t err = cudaPeekAtLastError();
-    if (err != cudaSuccess) return err;
+    auto dispatch = [&](auto dev_tbl_tag) -> cudaError_t {
+        constexpr bool kDevTbl = decltype(dev_tbl_tag)::value;
+        const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
+        rt_tp2_split_w1w3_kernel<true, true, kDevTbl><<<grid_w1, 128, 0, stream>>>(
+            d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+            d_cold_ei_map, d_num_cold,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            d_cold_slot_ptrs,
+            d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr,
+            d_fault_out);
+        cudaError_t err = cudaPeekAtLastError();
+        if (err != cudaSuccess) return err;
 
-    const bool use_m32 = (M >= 24);
-    const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
-        (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
-    if (use_m32) {
-        rt_tp2_split_w2_partials_kernel<2, true><<<grid_w2, 128, 0, stream>>>(
-            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
-            nullptr, nullptr, nullptr, d_cold_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
-    } else {
-        rt_tp2_split_w2_partials_kernel<1, true><<<grid_w2, 128, 0, stream>>>(
-            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
-            nullptr, nullptr, nullptr, d_cold_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
-    }
-    return cudaPeekAtLastError();
+        const bool use_m32 = (M >= 24);
+        const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
+            (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
+        if (use_m32) {
+            rt_tp2_split_w2_partials_kernel<2, true, true, kDevTbl><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+                nullptr, nullptr, nullptr, d_cold_slot_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr,
+                d_fault_out);
+        } else {
+            rt_tp2_split_w2_partials_kernel<1, true, true, kDevTbl><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+                nullptr, nullptr, nullptr, d_cold_slot_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr,
+                d_fault_out);
+        }
+        return cudaPeekAtLastError();
+    };
+    return dev_ptr_table ? dispatch(std::true_type{}) : dispatch(std::false_type{});
 }
 
 // Stage B W2: Role-Major W13 -> W2 Pipelined Phase B launcher (`-33%` cold-miss stall, 0-ULP bit-identical!):
-//   1. `launch_tp2_wait_cold_w13()` wakes the microsecond Role-0 W13 (`6.000 MiB`) lands.
-//   2. Immediately runs Cold `W13 + SwiGLU` while NVMe streams Role-1 `W2` (`3.000 MiB`) in parallel!
+//   1. `launch_tp2_wait_cold_w13()` wakes the microsecond Role-0 W13 (`6.000 MiB`) lands and copies
+//      ONLY `n_cold` pointers into device `d_cold_active_ptrs` (`cudaMalloc`).
+//   2. Immediately runs Cold `W13 + SwiGLU` reading `d_cold_active_ptrs` via `__ldg` (zero C2C!)
+//      while NVMe streams Role-1 `W2` (`3.000 MiB`) in parallel!
 //   3. `launch_tp2_wait_cold()` waits on `done_seq` (`w2_done_seq`) and checks sticky fault.
-//   4. Runs Cold `W2` writing disjoint `d_partials` for Phase C canonical ascending-slot combine!
+//   4. Runs Cold `W2` reading `d_cold_active_ptrs` via `__ldg` into disjoint `d_partials`!
 // Credit: Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).
 inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     const uint8_t* d_x_fp8,
@@ -2089,39 +3080,77 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     int sm_count,
     cudaStream_t stream,
     uint32_t max_spins = 200000000u,
-    uint32_t* d_ring_fault = nullptr
+    uint32_t* d_ring_fault = nullptr,
+    const int32_t* d_cold_eids = nullptr,
+    const uint8_t** d_cold_active_ptrs = nullptr
 ) noexcept {
+    const bool use_dev_tbl = (d_cold_eids != nullptr && d_cold_active_ptrs != nullptr);
+    const uint8_t* const* const compute_ptrs = use_dev_tbl
+        ? static_cast<const uint8_t* const*>(d_cold_active_ptrs)
+        : d_cold_slot_ptrs;
+
     cudaError_t err = launch_tp2_wait_cold_w13(
-        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault);
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault,
+        use_dev_tbl ? d_cold_slot_ptrs : nullptr, d_cold_eids, d_cold_active_ptrs);
     if (err != cudaSuccess) return err;
 
     const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
-    rt_tp2_split_w1w3_kernel<true><<<grid_w1, 128, 0, stream>>>(
-        d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
-        d_cold_ei_map, d_num_cold,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        d_cold_slot_ptrs,
-        d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr);
+    if (use_dev_tbl) {
+        rt_tp2_split_w1w3_kernel<true, true, true><<<grid_w1, 128, 0, stream>>>(
+            d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+            d_cold_ei_map, d_num_cold,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            compute_ptrs,
+            d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr,
+            d_fault_out);
+    } else {
+        rt_tp2_split_w1w3_kernel<true, true, false><<<grid_w1, 128, 0, stream>>>(
+            d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
+            d_cold_ei_map, d_num_cold,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            compute_ptrs,
+            d_act_fp8, d_act_scale, H, kTp2InterRank, d_work_ctrs ? (d_work_ctrs + 2) : nullptr,
+            d_fault_out);
+    }
     err = cudaPeekAtLastError();
     if (err != cudaSuccess) return err;
 
     err = launch_tp2_wait_cold(
-        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault);
+        doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault,
+        use_dev_tbl ? d_cold_slot_ptrs : nullptr, d_cold_eids, d_cold_active_ptrs);
     if (err != cudaSuccess) return err;
 
     const bool use_m32 = (M >= 24);
     const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
         (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
-    if (use_m32) {
-        rt_tp2_split_w2_partials_kernel<2, true><<<grid_w2, 128, 0, stream>>>(
-            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
-            nullptr, nullptr, nullptr, d_cold_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
+    if (use_dev_tbl) {
+        if (use_m32) {
+            rt_tp2_split_w2_partials_kernel<2, true, true, true><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+                nullptr, nullptr, nullptr, compute_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr,
+                d_fault_out);
+        } else {
+            rt_tp2_split_w2_partials_kernel<1, true, true, true><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+                nullptr, nullptr, nullptr, compute_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr,
+                d_fault_out);
+        }
     } else {
-        rt_tp2_split_w2_partials_kernel<1, true><<<grid_w2, 128, 0, stream>>>(
-            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
-            nullptr, nullptr, nullptr, d_cold_slot_ptrs,
-            d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr);
+        if (use_m32) {
+            rt_tp2_split_w2_partials_kernel<2, true, true, false><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+                nullptr, nullptr, nullptr, compute_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr,
+                d_fault_out);
+        } else {
+            rt_tp2_split_w2_partials_kernel<1, true, true, false><<<grid_w2, 128, 0, stream>>>(
+                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+                nullptr, nullptr, nullptr, compute_ptrs,
+                d_expert_rows, d_pair_slot, d_partials, H, d_work_ctrs ? (d_work_ctrs + 3) : nullptr,
+                d_fault_out);
+        }
     }
     return cudaPeekAtLastError();
 }
@@ -2134,15 +3163,29 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     int H,
     cudaStream_t stream,
     bool discard_partials_l2 = true,
-    const uint32_t* d_fault_out = nullptr
+    const uint32_t* d_fault_out = nullptr,
+    int out_stride = 0,
+    int col0 = 0
 ) noexcept {
     if (M <= 0 || H <= 0) return cudaSuccess;
+    const int eff_stride = (out_stride > 0) ? out_stride : H;
     const bool can_discard = discard_partials_l2 &&
         ((reinterpret_cast<uintptr_t>(d_partials) & 127u) == 0u) && ((H & 31) == 0);
-    const dim3 grid(static_cast<unsigned int>((H + 127) / 128), static_cast<unsigned int>(M));
-    rt_tp2_canonical_combine_f32_kernel<<<grid, 32, 0, stream>>>(
-        d_shared_out, d_partials, d_moe_out, M, H, can_discard, d_fault_out);
-    return cudaPeekAtLastError();
+    constexpr int kMaxGridY = 65535;
+    for (int m0 = 0; m0 < M; m0 += kMaxGridY) {
+        const int chunk_m = (M - m0 < kMaxGridY) ? (M - m0) : kMaxGridY;
+        const dim3 grid(static_cast<unsigned int>((H + 127) / 128), static_cast<unsigned int>(chunk_m));
+        const float* sh_ptr = d_shared_out
+            ? (d_shared_out + static_cast<size_t>(m0) * static_cast<size_t>(eff_stride))
+            : nullptr;
+        float* part_ptr = d_partials + static_cast<size_t>(m0) * static_cast<size_t>(kTp2TopK) * static_cast<size_t>(H);
+        float* out_ptr  = d_moe_out + static_cast<size_t>(m0) * static_cast<size_t>(eff_stride);
+        rt_tp2_canonical_combine_f32_kernel<<<grid, 32, 0, stream>>>(
+            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, d_fault_out, eff_stride, col0);
+        const cudaError_t err = cudaPeekAtLastError();
+        if (err != cudaSuccess) return err;
+    }
+    return cudaSuccess;
 }
 
 inline cudaError_t launch_tp2_promote_staging_to_resident(
@@ -2158,13 +3201,16 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
     size_t copy_bytes = kTp2SlotStrideBytes,
     int grid_ctas = 16,
     int32_t* hot_slot_ids = nullptr,
-    int32_t* cold_staging_slots = nullptr
+    int32_t* cold_staging_slots = nullptr,
+    const int32_t* d_cold_eids = nullptr,
+    const int32_t* d_num_cold = nullptr
 ) noexcept {
     const int eff_grid = (d_barrier_ctr == nullptr || grid_ctas <= 1) ? 1 : grid_ctas;
     rt_tp2_promote_staging_to_resident_kernel<<<eff_grid, 256, 0, stream>>>(
         doorbell, d_req_seq_state, d_wait_required, d_fault_out,
         hot_slot_ptrs, cold_staging_ptrs, d_barrier_ctr,
-        layer, copy_bytes, hot_slot_ids, cold_staging_slots);
+        layer, copy_bytes, hot_slot_ids, cold_staging_slots,
+        d_cold_eids, d_num_cold);
     return cudaPeekAtLastError();
 }
 

@@ -70,7 +70,7 @@ bool Ds41Tp4Runtime::pp_layer_uses_cqsp64(int L, int ma, int mb) const noexcept 
 }
 
 bool Ds41Tp4Runtime::split_prefill_ok() const noexcept {
-    if (!sp_world_ok()) return false;
+    if (!sp_world_ok() || tp2_offload_active_) return false;
     if (tp_policy_.even_sp_a2a) return true;
     if (!comm_.sp_prefill_enabled || !env_enc_cqsp64()) return false;
     for (int L = 0; L < kNumEncoderLayers; ++L) {
@@ -124,7 +124,9 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
         cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || h_c1_ != nullptr || op_prof_ != nullptr ||
         d_h4_b_ == nullptr || rows > cfg_.max_batch_tokens || !env_prefill_mhc_skip_h4b() ||
         !sp_prefill_eligible_for_rows(rows) ||
-        !ds41::prefill_slice::parking_fits(rows, cfg_.max_batch_tokens, sp_ranks())) {
+        !ds41::prefill_slice::parking_fits(
+            rows, cfg_.max_batch_tokens, sp_ranks(),
+            (prefill_slice_test_ & ds41::prefill_slice::kTestPoison) != 0)) {
         return false;
     }
     // If ping-pong can be selected for `rows`, require rank-uniform skip_h4b eligibility so

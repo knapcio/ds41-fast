@@ -52,11 +52,15 @@ struct TreeCostV2Config {
     static constexpr double kDefaultMaxTps         = 180.0;
     static constexpr double kDefaultPlantAlpha     = 0.12;
 
-    bool   enabled         = false;
-    bool   closed_loop     = true;
-    bool   bias_correct    = true;
-    bool   plant_id        = false;
-    bool   k8_unlocked     = false; // DS41_C1_K8_UNLOCK_TP3 (three ranks): K=8 needs no 5% lead for its first try
+    bool   enabled                 = false;
+    bool   closed_loop             = true;
+    bool   bias_correct            = true;
+    bool   plant_id                = false;
+    bool   k8_unlocked             = false; // DS41_C1_K8_UNLOCK_TP3 (three ranks): K=8 needs no 5% lead for its first try
+    bool   has_explicit_step_ms    = false; // True when DS41_C1_TREE_COST_V2_MS / DS41_C1_TREE_V2_STEP_MS parsed
+    bool   has_explicit_sibling_ms = false; // True when DS41_C1_TREE_V2_SIBLING_MS parsed
+    bool   has_explicit_cont_ms    = false; // True when DS41_C1_TREE_V2_CONT_MS parsed
+    bool   tp2_priced              = false; // True when priced via TP=2 NVMe-aware model (preserves TP=3/TP=4 reset)
     double step_ms[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
     };
@@ -92,8 +96,8 @@ struct TreeCostV2Config {
         for (int i = 2; i <= kMaxM; ++i) {
             if (step_ms[i] < step_ms[i - 1]) step_ms[i] = step_ms[i - 1];
         }
-        sibling_ms      = static_cast<double>(quant_us(std::clamp(sibling_ms, 0.50, 5.00))) / 1000.0;
-        cont_ms         = static_cast<double>(quant_us(std::clamp(cont_ms, 0.50, 5.00))) / 1000.0;
+        sibling_ms      = static_cast<double>(quant_us(std::clamp(sibling_ms, 0.50, 20.00))) / 1000.0;
+        cont_ms         = static_cast<double>(quant_us(std::clamp(cont_ms, 0.50, 20.00))) / 1000.0;
         renewal_alpha   = static_cast<double>(quant_1e4(std::clamp(renewal_alpha, 0.50, 1.25))) / 10000.0;
         bias_lo         = static_cast<double>(quant_1e4(std::clamp(bias_lo, 0.30, 1.00))) / 10000.0;
         bias_hi         = static_cast<double>(quant_1e4(std::clamp(bias_hi, 1.00, 1.50))) / 10000.0;
@@ -254,14 +258,33 @@ struct TreeCostV2Config {
     static TreeCostV2Config from_env(const tp3_cost::Scale& scale = {}, int world = 4) noexcept {
         TreeCostV2Config cfg{};
         cfg.scale_defaults(scale);
+        cfg.tp2_priced      = (world == 2 && scale.on());
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
         if (cfg.k8_unlocked) cfg.step_ms[9] = cfg.step_ms[8] * tp3_cost::kM9OverM8;
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
         cfg.plant_id        = opt_in(std::getenv("DS41_C1_TREE_V2_PLANT_ID"));
-        cfg.sibling_ms      = parse_double("DS41_C1_TREE_V2_SIBLING_MS", cfg.sibling_ms, 0.50, 5.00);
-        cfg.cont_ms         = parse_double("DS41_C1_TREE_V2_CONT_MS", cfg.cont_ms, 0.50, 5.00);
+        {
+            const double prev_sib = cfg.sibling_ms;
+            cfg.sibling_ms = parse_double("DS41_C1_TREE_V2_SIBLING_MS", cfg.sibling_ms, 0.50, 20.00);
+            if (const char* v = std::getenv("DS41_C1_TREE_V2_SIBLING_MS"); v && *v) {
+                char* end = nullptr;
+                const double d = std::strtod(v, &end);
+                cfg.has_explicit_sibling_ms = (end != v && *end == '\0' && std::isfinite(d));
+            }
+            (void)prev_sib;
+        }
+        {
+            const double prev_cont = cfg.cont_ms;
+            cfg.cont_ms = parse_double("DS41_C1_TREE_V2_CONT_MS", cfg.cont_ms, 0.50, 20.00);
+            if (const char* v = std::getenv("DS41_C1_TREE_V2_CONT_MS"); v && *v) {
+                char* end = nullptr;
+                const double d = std::strtod(v, &end);
+                cfg.has_explicit_cont_ms = (end != v && *end == '\0' && std::isfinite(d));
+            }
+            (void)prev_cont;
+        }
         cfg.renewal_alpha   = parse_double("DS41_C1_TREE_V2_RENEWAL_ALPHA", kDefaultRenewalAlpha, 0.50, 1.25);
         cfg.bias_lo         = parse_double("DS41_C1_TREE_V2_BIAS_LO", kDefaultBiasLo, 0.30, 1.00);
         cfg.bias_hi         = parse_double("DS41_C1_TREE_V2_BIAS_HI", kDefaultBiasHi, 1.00, 1.50);
@@ -273,13 +296,35 @@ struct TreeCostV2Config {
         cfg.max_tps         = parse_double("DS41_C1_TREE_V2_MAX_TPS", kDefaultMaxTps, cfg.min_tps, 400.0);
         cfg.plant_alpha     = parse_double("DS41_C1_TREE_V2_PLANT_ALPHA", kDefaultPlantAlpha, 0.01, 0.50);
         if (const char* spec = std::getenv("DS41_C1_TREE_COST_V2_MS"); spec && *spec) {
-            (void)cfg.apply_step_ms_spec(spec);
+            if (cfg.apply_step_ms_spec(spec)) cfg.has_explicit_step_ms = true;
         }
         if (const char* spec = std::getenv("DS41_C1_TREE_V2_STEP_MS"); spec && *spec) {
-            (void)cfg.apply_step_ms_spec(spec);
+            if (cfg.apply_step_ms_spec(spec)) cfg.has_explicit_step_ms = true;
         }
         cfg.canonicalize();
         return cfg;
+    }
+
+    // Returns a deterministic TP=2 NVMe-aware view of this config scaled by live lockstep `p_cold`
+    // (ZERO wall-clock reads, BINV=1 exact across ranks). Respects any explicit user env overrides.
+    TreeCostV2Config with_tp2_p_cold(double p_cold) const noexcept {
+        TreeCostV2Config out = *this;
+        if (!out.enabled) return out;
+        const auto s = tp3_cost::tp2_scale_for_p_cold(p_cold);
+        if (!out.has_explicit_step_ms) {
+            for (int m = 1; m <= kMaxM; ++m) {
+                out.step_ms[m] = s.step(kDefaultStepMs[m], kDefaultStepMs[1]);
+            }
+        }
+        if (!out.has_explicit_sibling_ms) {
+            out.sibling_ms = kDefaultSiblingMs * s.expert;
+        }
+        if (!out.has_explicit_cont_ms) {
+            out.cont_ms = kDefaultContMs * s.expert;
+        }
+        out.tp2_priced = true;
+        out.canonicalize();
+        return out;
     }
 
     int64_t sibling_us() const noexcept { return quant_us(sibling_ms); }
@@ -402,8 +447,8 @@ struct TreeRenewalState {
         active        = cfg.enabled;
         steps         = 0u;
         bias_steps    = 0u;
-        ema_ms        = 30.0;
-        ema_emit      = std::max(1.0, cfg.init_tps * 0.030);
+        ema_ms        = cfg.tp2_priced ? std::clamp(cfg.step_ms[6], 5.0, 250.0) : 30.0;
+        ema_emit      = std::max(1.0, cfg.init_tps * (ema_ms * 0.001));
         // Start bias EMAs at 0 so the Bayesian prior tau0 / tau0 = 1.0 governs
         // neutrally until genuine speculative exposure (pred_spec > 0) arrives.
         ema_pred_spec = 0.0;
