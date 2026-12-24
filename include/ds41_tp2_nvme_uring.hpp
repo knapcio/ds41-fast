@@ -110,15 +110,6 @@ inline constexpr uint32_t next_generation(uint32_t cur) noexcept {
     return (n == 0u) ? 1u : n;
 }
 
-// Mod-8 IRQ-coalescing padding count in [0..7] without exceeding queue depth.
-inline constexpr uint32_t pad_count_mod8(uint32_t n_sqes, uint32_t qd = kRingEntries) noexcept {
-    if (n_sqes == 0u || n_sqes >= qd) return 0u;
-    const uint32_t rem = n_sqes % kIrqModulus;
-    if (rem == 0u) return 0u;
-    const uint32_t pad = kIrqModulus - rem;
-    return (n_sqes + pad <= qd) ? pad : 0u;
-}
-
 inline bool is_o_direct_aligned(uint64_t file_offset, const void* dst, uint32_t byte_len) noexcept {
     if (byte_len == 0u) return true;
     if (!dst) return false;
@@ -909,8 +900,8 @@ enum class StripePolicy : uint8_t {
     Adaptive  = 1u,
     // Single large O_DIRECT SQE per ExpertReadOp up to kMaxSqeBytes (1x6 MiB W13,
     // 1x3 MiB W2, 1x9 MiB prefill). Linux blk-mq splits into 48/24/72 hardware 128 KiB
-    // BIOs automatically -> 11.44-12.91 GB/s on GB10 NVMe (>2.1x faster than Mdts128K),
-    // and requires zero mod-8 dummy 4 KiB padding SQEs!
+    // BIOs automatically -> 11.44-12.91 GB/s on GB10 NVMe (>2.1x faster than Mdts128K).
+    // Whole raw experts need no pad reads; compact ones and rests of a read-ahead do (append_irq_pads).
     LargeRole = 2u,
 };
 
@@ -973,6 +964,34 @@ struct UringCqe {
     uint64_t user_data = 0ULL;
     int32_t  res       = 0;
 };
+
+// Drive commands of one read: the kernel splits an SQE at `mdts_bytes`.
+inline constexpr uint32_t nvme_commands(uint32_t bytes, uint32_t mdts_bytes) noexcept {
+    return std::max<uint32_t>(1u, static_cast<uint32_t>((uint64_t{bytes} + mdts_bytes - 1u) / mdts_bytes));
+}
+
+// The drive raises an interrupt after every 8th finished command, or when a timer runs out about 0.1 ms later. So a
+// batch whose commands are no multiple of 8 gets up to 7 reads of the first page of the file, and its last bytes do not
+// wait for the timer. `ahead_commands` are in flight already. Appends to `sqes` and returns the number of pad reads, 0
+// if they do not fit in the ring.
+inline uint32_t append_irq_pads(
+    std::vector<UringReadSqe>& sqes, uint32_t mdts_bytes, uint32_t ring_entries, void* pad_buf, uint16_t pad_buf_index,
+    uint32_t ahead_commands = 0u
+) {
+    if (pad_buf == nullptr || sqes.empty()) return 0u;
+    uint64_t commands = ahead_commands;
+    for (const UringReadSqe& s : sqes) commands += nvme_commands(s.len, mdts_bytes);
+    const uint32_t pads = static_cast<uint32_t>((kIrqModulus - commands % kIrqModulus) % kIrqModulus);
+    if (sqes.size() + pads > ring_entries) return 0u;
+    UringReadSqe pad{};
+    pad.dst       = pad_buf;
+    pad.len       = kPageBytes;
+    pad.buf_index = pad_buf_index;
+    pad.user_data = kPadTag;
+    pad.is_pad    = true;
+    sqes.insert(sqes.end(), pads, pad);
+    return pads;
+}
 
 // Splits ExpertReadOp[0..count-1] into MDTS-aligned SQEs tagged with generation `gen`.
 // Returns false on invalid arguments, misalignment, or offset overflow.
@@ -1038,21 +1057,8 @@ inline bool plan_expert_read_sqes(
     }
 
     const uint32_t real_cnt = static_cast<uint32_t>(out_sqes.size());
-    uint32_t pad_cnt = 0u;
-    const bool do_pad = pad_mod8_enabled && (stripe_policy != StripePolicy::LargeRole);
-    if (do_pad && pad_buf != nullptr && real_cnt > 0u && real_cnt < ring_entries) {
-        pad_cnt = pad_count_mod8(real_cnt, ring_entries);
-        for (uint32_t p = 0u; p < pad_cnt; ++p) {
-            UringReadSqe sqe{};
-            sqe.file_offset = 0ULL;
-            sqe.dst         = pad_buf;
-            sqe.len         = kPageBytes;
-            sqe.buf_index   = pad_buf_index;
-            sqe.user_data   = kPadTag;
-            sqe.is_pad      = true;
-            out_sqes.push_back(sqe);
-        }
-    }
+    const uint32_t pad_cnt =
+        pad_mod8_enabled ? append_irq_pads(out_sqes, mdts_bytes, ring_entries, pad_buf, pad_buf_index) : 0u;
     if (out_real_sqes) *out_real_sqes = real_cnt;
     if (out_pad_sqes)  *out_pad_sqes  = pad_cnt;
     return true;
@@ -1459,6 +1465,13 @@ private:
 // Tp2NvmeUringEngine — Hardened Multi-Mode Fixed-Buffer Engine
 // ============================================================================
 
+// Read-ahead lane: background reads for experts that a later layer will probably need. A demand read never waits
+// for them. It goes out at once and shares the drive with at most kReadAheadMaxChunks chunks (2 MiB), which is what
+// an io_uring request that is already on the drive costs, because it cannot be called back.
+inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
+inline constexpr uint32_t kReadAheadMaxChunks  = 4u;
+inline constexpr uint32_t kReadAheadLane       = 16u; // what a ring can be configured to
+
 struct Tp2NvmeEngineConfig {
     UringBackendConfig backend_cfg{};
     StripePolicy       stripe_policy              = resolve_stripe_policy_env(StripePolicy::LargeRole);
@@ -1468,6 +1481,11 @@ struct Tp2NvmeEngineConfig {
     bool               enable_apst_keepalive      = false;                  // Enable on real SSD fd
     bool               apst_active_inference_only = false;                  // When true: sleeps cleanly on condvar while idle (MiaAI-Lab 0057)
     uint32_t           arbiter_timeout_ms         = kDefaultEnterTimeoutMs; // Bounded arbiter wait deadline
+    // The read-ahead lane, see try_read_ahead(). Without `read_ahead_budget` its bytes are not taken from the arbiter:
+    // for a ring whose owner announces its reads itself (ds41_tp2_prefill_stream.hpp).
+    uint32_t           read_ahead_chunk_bytes     = kReadAheadChunkBytes;
+    uint32_t           read_ahead_chunks          = kReadAheadMaxChunks; // up to kReadAheadLane
+    bool               read_ahead_budget          = true;
 };
 
 struct Tp2NvmeEngineStats {
@@ -1487,12 +1505,6 @@ struct Tp2NvmeEngineStats {
     uint64_t read_ahead_bytes          = 0ULL; // landed; not part of bytes_read
     uint64_t read_ahead_failed         = 0ULL;
 };
-
-// Read-ahead lane: background reads for experts that a later layer will probably need. A demand read never waits
-// for them. It goes out at once and shares the drive with at most kReadAheadMaxChunks chunks (2 MiB), which is what
-// an io_uring request that is already on the drive costs, because it cannot be called back.
-inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
-inline constexpr uint32_t kReadAheadMaxChunks  = 4u;
 
 struct ReadAheadResult {
     uint32_t slot_tag = 0u;
@@ -1825,20 +1837,15 @@ public:
         }
 
         const uint32_t combined_real = w13_real + w2_real;
-        const bool need_pad = cfg_.pad_mod8_enabled &&
-                              (cfg_.stripe_policy != StripePolicy::LargeRole) &&
-                              (pad_buf_ptr_ != nullptr);
-        const uint32_t combined_pad  = need_pad ? pad_count_mod8(combined_real, qd) : 0u;
-        const uint32_t combined_sqes = combined_real + combined_pad;
 
         // Also with nothing left to read: chunks that are still landing then finish the read.
-        const bool combined = combined_sqes <= qd && total_bytes <= kBlkMqMaxInflightBytes;
+        const bool combined = combined_real <= qd && total_bytes <= kBlkMqMaxInflightBytes;
 
         // The read-ahead chunks stay in flight next to a combined read. A batch that would not fit with them, or that
         // needs waves of its own, lets them land first.
         uint32_t ahead_rem = 0u, ahead_w2_rem = 0u;
         if (!mark_needed_read_ahead_locked(sorted_ops_scratch_, w13_block_bytes, ahead_rem, ahead_w2_rem)) return false;
-        if (!combined || combined_sqes + read_ahead_inflight_locked() > qd ||
+        if (!combined || combined_real + read_ahead_inflight_locked() + kIrqModulus > qd ||
             total_bytes + read_ahead_inflight_bytes_locked() > kBlkMqMaxInflightBytes) {
             if (!reap_read_ahead_locked(/*blocking=*/true) ||
                 !mark_needed_read_ahead_locked(sorted_ops_scratch_, w13_block_bytes, ahead_rem, ahead_w2_rem)) {
@@ -1848,19 +1855,11 @@ public:
 
         if (combined) {
             wave_scratch_.clear();
-            wave_scratch_.reserve(combined_sqes);
+            wave_scratch_.reserve(combined_real + kIrqModulus);
             wave_scratch_.insert(wave_scratch_.end(), sqe_scratch_.begin(), sqe_scratch_.end());
             wave_scratch_.insert(wave_scratch_.end(), w2_sqe_scratch_.begin(), w2_sqe_scratch_.end());
-            for (uint32_t p = 0u; p < combined_pad; ++p) {
-                UringReadSqe ps{};
-                ps.file_offset = 0ULL;
-                ps.dst         = pad_buf_ptr_;
-                ps.len         = kPageBytes;
-                ps.buf_index   = pad_buf_index_;
-                ps.user_data   = kPadTag;
-                ps.is_pad      = true;
-                wave_scratch_.push_back(ps);
-            }
+            const uint32_t combined_pad  = append_pads_locked(wave_scratch_);
+            const uint32_t combined_sqes = combined_real + combined_pad;
 
             // Hold P0_W13 priority while W13 is pending/in-flight; release w13_bytes + p0_waiting
             // the microsecond W13 completes so P1 L1 Engram can proceed while W2 finishes, while
@@ -2191,22 +2190,7 @@ public:
                 return false;
             }
 
-            uint32_t wave_pad = 0u;
-            if (cfg_.pad_mod8_enabled && cfg_.stripe_policy != StripePolicy::LargeRole &&
-                pad_buf_ptr_ != nullptr && chunk < qd) {
-                wave_pad = pad_count_mod8(chunk, qd);
-                for (uint32_t p = 0u; p < wave_pad; ++p) {
-                    UringReadSqe ps{};
-                    ps.file_offset = 0ULL;
-                    ps.dst         = pad_buf_ptr_;
-                    ps.len         = kPageBytes;
-                    ps.buf_index   = pad_buf_index_;
-                    ps.user_data   = kPadTag;
-                    ps.is_pad      = true;
-                    wave_scratch_.push_back(ps);
-                }
-            }
-
+            const uint32_t wave_pad   = append_pads_locked(wave_scratch_);
             const uint32_t total_wave = chunk + wave_pad;
             uint32_t acquired_weight = 0u;
             if (arbiter_) {
@@ -2328,20 +2312,7 @@ public:
                 sqe_scratch_.push_back(s);
                 ++real_sqes;
             }
-            if (cfg_.pad_mod8_enabled && cfg_.stripe_policy != StripePolicy::LargeRole &&
-                pad_buf_ptr_ != nullptr && real_sqes < qd) {
-                pad_sqes = pad_count_mod8(real_sqes, qd);
-                for (uint32_t p = 0u; p < pad_sqes; ++p) {
-                    UringReadSqe ps{};
-                    ps.file_offset = 0ULL;
-                    ps.dst         = pad_buf_ptr_;
-                    ps.len         = kPageBytes;
-                    ps.buf_index   = pad_buf_index_;
-                    ps.user_data   = kPadTag;
-                    ps.is_pad      = true;
-                    sqe_scratch_.push_back(ps);
-                }
-            }
+            pad_sqes = append_pads_locked(sqe_scratch_);
         }
 
         const uint32_t total_sqes = static_cast<uint32_t>(sqe_scratch_.size());
@@ -2424,16 +2395,18 @@ public:
     bool try_read_ahead(const ExpertReadOp& op) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) return false;
-        if (op.byte_len == 0u || op.byte_len > kReadAheadChunkBytes ||
+        if (op.byte_len == 0u || op.byte_len > cfg_.read_ahead_chunk_bytes ||
             !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
             op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
             return false;
         }
         if (flight_.active) return false;
-        const auto chunk = std::find_if(read_ahead_.begin(), read_ahead_.end(), [](const ReadAheadChunk& c) noexcept {
+        const auto lane = read_ahead_.begin() + std::min(cfg_.read_ahead_chunks, kReadAheadLane);
+        const auto chunk = std::find_if(read_ahead_.begin(), lane, [](const ReadAheadChunk& c) noexcept {
             return c.state == ReadAheadChunk::State::Free;
         });
-        if (chunk == read_ahead_.end()) return false;
+        if (chunk == lane) return false;
+        NvmeArbiter* const arbiter_ = cfg_.read_ahead_budget ? this->arbiter_ : nullptr;
         if (arbiter_ && !arbiter_->try_acquire_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len)) {
             ++stats_.arbiter_would_block;
             return false;
@@ -2582,22 +2555,7 @@ private:
                 return false;
             }
 
-            uint32_t wave_pad = 0u;
-            if (cfg_.pad_mod8_enabled && cfg_.stripe_policy != StripePolicy::LargeRole &&
-                pad_buf_ptr_ != nullptr && chunk < qd) {
-                wave_pad = pad_count_mod8(chunk, qd);
-                for (uint32_t p = 0u; p < wave_pad; ++p) {
-                    UringReadSqe ps{};
-                    ps.file_offset = 0ULL;
-                    ps.dst         = pad_buf_ptr_;
-                    ps.len         = kPageBytes;
-                    ps.buf_index   = pad_buf_index_;
-                    ps.user_data   = kPadTag;
-                    ps.is_pad      = true;
-                    wave_scratch_.push_back(ps);
-                }
-            }
-
+            const uint32_t wave_pad   = append_pads_locked(wave_scratch_);
             const uint32_t total_wave = chunk + wave_pad;
             if (arbiter_) {
                 const ArbiterAcquireStatus ast = acquire_arbiter_prio_blocking(prio, wave_bytes);
@@ -2831,6 +2789,19 @@ private:
         return true;
     }
 
+    // Pad reads for the batch in `sqes`, which goes to the drive behind the read-ahead chunks in flight.
+    uint32_t append_pads_locked(std::vector<UringReadSqe>& sqes) const {
+        if (!cfg_.pad_mod8_enabled) return 0u;
+        uint32_t ahead_commands = 0u, ahead_sqes = 0u;
+        for (const ReadAheadChunk& c : read_ahead_) {
+            if (c.state != ReadAheadChunk::State::InFlight) continue;
+            ahead_commands += nvme_commands(c.bytes, cfg_.mdts_bytes);
+            ++ahead_sqes;
+        }
+        return append_irq_pads(sqes, cfg_.mdts_bytes, backend_->ring_entries() - ahead_sqes, pad_buf_ptr_, pad_buf_index_,
+                               ahead_commands);
+    }
+
     uint32_t read_ahead_inflight_locked() const noexcept {
         uint32_t n = 0u;
         for (const ReadAheadChunk& c : read_ahead_) n += (c.state == ReadAheadChunk::State::InFlight) ? 1u : 0u;
@@ -2857,7 +2828,7 @@ private:
             if (c.state != ReadAheadChunk::State::InFlight || c.gen != user_data_gen(cqe.user_data)) continue;
             const bool ok = cqe.res >= 0 && static_cast<uint32_t>(cqe.res) == c.bytes;
             c.state = ok ? ReadAheadChunk::State::Landed : ReadAheadChunk::State::Failed;
-            if (arbiter_) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, c.bytes);
+            if (arbiter_ && cfg_.read_ahead_budget) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, c.bytes);
             if (ok) stats_.read_ahead_bytes += c.bytes;
             else    ++stats_.read_ahead_failed;
             return &c;
@@ -2921,7 +2892,7 @@ private:
 
     // Gives the budget of chunks in flight back and forgets all of them; the ring is about to be closed.
     void reset_read_ahead_locked() noexcept {
-        if (const uint64_t bytes = read_ahead_inflight_bytes_locked(); arbiter_ && bytes > 0ULL) {
+        if (const uint64_t bytes = read_ahead_inflight_bytes_locked(); arbiter_ && cfg_.read_ahead_budget && bytes > 0ULL) {
             arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, bytes);
         }
         read_ahead_ = {};
@@ -2966,7 +2937,7 @@ private:
     NvmeArbiter*                       arbiter_       = nullptr;
     uint32_t                           next_gen_      = 1u;
     AsyncReadFlight                    flight_{};
-    std::array<ReadAheadChunk, kReadAheadMaxChunks> read_ahead_{};
+    std::array<ReadAheadChunk, kReadAheadLane> read_ahead_{};
     Tp2NvmeEngineStats                 stats_{};
     std::vector<UringReadSqe>          sqe_scratch_;
     std::vector<UringReadSqe>          w2_sqe_scratch_;

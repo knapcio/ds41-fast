@@ -402,7 +402,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
-                    {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(offload_spec.slot_bytes),
+                    {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
                      early_promote ? promo_cfg.grid_ctas : 0}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
@@ -441,7 +441,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     promo_cfg.is_mode_a ? d_hot_ptrs_mut : nullptr,
                     d_cold_ptrs_mut, d_tp2_promo_barrier_,
                     static_cast<uint32_t>(layer_id), promo_stream,
-                    static_cast<size_t>(offload_spec.slot_bytes), promo_cfg.grid_ctas,
+                    static_cast<size_t>(tp2_pool_backing_.slot_bytes), promo_cfg.grid_ctas,
                     promo_cfg.is_mode_a ? d_hot_slots_mut : nullptr,
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
@@ -509,6 +509,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         (tp2_prefill_bank_slots_ > 0u);
     if (use_eid_wave) {
         Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared ? d_shared_out_ : nullptr, d_moe_out, M};
+        tp2_trace('A', layer_id, 0, 0, M, true);
         if (!tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
@@ -527,6 +528,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             (void)drain_tp2_pf_prestream();
             return false;
         }
+        if (layer_id + 1 >= tp2_pf_end_layer_) tp2_trace_flush();
         return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed wave sweep", err_out);
     }
 
@@ -1760,6 +1762,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
             }
         }
+        const bool offload_prefill =
+            nvme_offload_active_ && (sp_active || force_prefill_kernels || !tp2_decode_split_eligible(M));
+        if (offload_prefill && !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, err_out)) return false;
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
     if (tap) {

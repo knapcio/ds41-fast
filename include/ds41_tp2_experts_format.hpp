@@ -6,13 +6,16 @@
 //
 // Matches `pack/pack_model_1214.py` (`SplitExpertsBinWriter`) byte-for-byte:
 //   - 256-byte little-endian `Ds41ExpbHeader`:
-//       magic="DS41EXPB", ver=1, rank, world_size, flags (bit0=SORTED, bit1=ROLE_MAJOR),
+//       magic="DS41EXPB", ver=1, rank, world_size, flags (bit0=SORTED, bit1=ROLE_MAJOR, bit2=COMPACT),
 //       num_layers, experts_per_layer, hidden_size=5120, inter_rank=1152,
 //       blob_stride_bytes=9,437,184 (9.000 MiB = 72 x 128 KiB mod-8 MDTS),
 //       payload_bytes=9,424,896 (Role-Major: [w1, w3, s1, s3, 24 KiB pad | w2, s2], 12 KiB tail pad),
 //       sub-offsets [w1, w3, w2, s1, s3, s2],
 //       table_offset=256, data_offset=align_up(256 + N*64, 131072),
 //       total_file_bytes, checkpoint_sha256[32], order_sha256[32], reserved[64].
+//   - With the flag COMPACT a blob is a compact slot (`compact_slot_layout`, packed scales): [w1, w3, s1, s3, s2, wide
+//     rows | w2], 9,048,064 B at W=2 and 18,100,224 B at W=1. Stride and payload_bytes are the same: there is no padding.
+//     An engine that does not know the flag refuses the file.
 //   - N x 64-byte `Ds41ExpbEntry` table at byte 256:
 //       (layer_id, expert_id, disk_slot, flags, byte_offset, payload_bytes,
 //        sha256[32] computed over exact `payload_bytes`, with zero tail pad).
@@ -62,7 +65,8 @@ inline constexpr char     kExpbMagic[8]           = {'D', 'S', '4', '1', 'E', 'X
 inline constexpr uint32_t kExpbVersion            = 1u;
 inline constexpr uint32_t kExpbFlagSorted         = 1u << 0;
 inline constexpr uint32_t kExpbFlagRoleMajor      = 1u << 1; // Role-Major [W1, W3, S1, S3, pad | W2, S2, pad]
-inline constexpr uint32_t kExpbValidFlagsMask     = kExpbFlagSorted | kExpbFlagRoleMajor;
+inline constexpr uint32_t kExpbFlagCompact        = 1u << 2; // blobs are compact slots, `ds41_tp2_compact_slot.hpp`
+inline constexpr uint32_t kExpbValidFlagsMask     = kExpbFlagSorted | kExpbFlagRoleMajor | kExpbFlagCompact;
 inline constexpr uint32_t kExpbAnyRank            = 0xFFFFFFFFu;
 inline constexpr uint16_t kExpbInvalidSlot        = 0xFFFFu;
 
@@ -140,7 +144,7 @@ struct Ds41ExpbHeader {
     uint32_t version;              //   8..11  1
     uint32_t rank;                 //  12..15  TP rank [0..world_size-1]
     uint32_t world_size;           //  16..19  TP world size (2 for TP=2)
-    uint32_t flags;                //  20..23  bit0 = kExpbFlagSorted, bit1 = kExpbFlagRoleMajor
+    uint32_t flags;                //  20..23  bit0 = kExpbFlagSorted, bit1 = kExpbFlagRoleMajor, bit2 = kExpbFlagCompact
     uint32_t num_layers;           //  24..27  number of MoE layers in file (40)
     uint32_t experts_per_layer;    //  28..31  routed experts per layer (384)
     uint32_t hidden_size;          //  32..35  5120
@@ -570,7 +574,7 @@ struct ExpbValidateOptions {
     const uint8_t* expected_checkpoint_sha256         = nullptr;      // optional 32-byte checkpoint binding
     bool           require_mod8_align                 = true;         // true: 1 MiB blob_stride & 128 KiB data_offset
     bool           require_tp2_9mib_geometry          = false;        // true: require H=5120, I=1152, 9.000 MiB stride
-    bool           require_canonical_offload_geometry = false;        // true: match NvmeOffloadSpec::for_world(world_size) (18 MiB W=1, 9 MiB W=2)
+    bool           require_canonical_offload_geometry = false;        // true: match NvmeOffloadSpec::for_world(world_size), raw or compact
     bool           use_o_direct                       = true;
     bool           allow_buffered_fallback            = true;
 };
@@ -677,34 +681,49 @@ inline bool validate_expb_header(
             return fail("DS41EXPB does not match canonical TP=2 9.000 MiB geometry");
         }
     }
+    const bool compact = (hdr.flags & kExpbFlagCompact) != 0u;
     if (opts.require_canonical_offload_geometry) {
         const auto spec = ds41::tp::NvmeOffloadSpec::for_world(static_cast<int>(hdr.world_size));
+        const auto slot = ds41::tp::compact_slot_layout(spec.blob_offsets());
         if (!spec.active ||
             hdr.hidden_size != static_cast<uint32_t>(ds41::kHiddenSize) ||
             hdr.inter_rank != static_cast<uint32_t>(spec.inter_per_rank) ||
-            hdr.payload_bytes != spec.payload_bytes ||
-            hdr.blob_stride_bytes != spec.slot_bytes) {
+            hdr.payload_bytes != (compact ? slot.stride_bytes : spec.payload_bytes) ||
+            hdr.blob_stride_bytes != (compact ? slot.stride_bytes : spec.slot_bytes)) {
             return fail("DS41EXPB does not match canonical NVMe offload geometry for world_size");
         }
     }
 
-    // Verify the internal raw-UE8M0 Role-Major W13/W2 blob geometry against the canonical builder. Dimensions are at
-    // most 65536 (checked above), so its 64-bit sums cannot overflow. Narrow test packs align W2 to 64 KiB or, without
-    // mod-8, to 4 KiB; both real widths give the canonical 1 MiB offset either way.
+    // Verify the internal Role-Major W13/W2 blob geometry against the canonical builder. Dimensions are at most 65536
+    // (checked above), so its 64-bit sums cannot overflow.
     using ds41::tp::make_offload_blob_offsets;
     const int ir = static_cast<int>(hdr.inter_rank);
     const int h  = static_cast<int>(hdr.hidden_size);
-    ds41::tp::OffloadBlobOffsets exp = make_offload_blob_offsets(ir, h, kExpbTmaAlignBytes);
-    if (hdr.off_w2_weight != exp.off_w2 && !opts.require_mod8_align) {
-        exp = make_offload_blob_offsets(ir, h, kExpbPageBytes);
-    }
-    if (hdr.off_w2_weight != exp.off_w2) {
-        return fail("DS41EXPB internal blob Role-Major off_w2_weight mismatch");
-    }
-    if (hdr.off_w1_weight != exp.off_w1 || hdr.off_w3_weight != exp.off_w3 ||
-        hdr.off_w1_scale  != exp.off_s1 || hdr.off_w3_scale  != exp.off_s3 ||
-        hdr.off_w2_scale  != exp.off_s2 || hdr.payload_bytes != exp.payload_bytes) {
-        return fail("DS41EXPB internal blob sub-offsets or payload_bytes mismatch");
+    const auto offsets_match = [&hdr](const auto& exp, uint64_t payload_bytes) {
+        return hdr.off_w1_weight == exp.off_w1 && hdr.off_w3_weight == exp.off_w3 &&
+               hdr.off_w1_scale  == exp.off_s1 && hdr.off_w3_scale  == exp.off_s3 &&
+               hdr.off_w2_scale  == exp.off_s2 && hdr.payload_bytes == payload_bytes;
+    };
+    if (compact) {
+        const ds41::tp::CompactSlotLayout exp = ds41::tp::compact_slot_layout(make_offload_blob_offsets(ir, h));
+        if (!exp.valid()) return fail("DS41EXPB compact flag with an expert width that has no compact form");
+        if (hdr.off_w2_weight != exp.off_w2 || !offsets_match(exp, exp.stride_bytes) ||
+            hdr.blob_stride_bytes != exp.stride_bytes) {
+            return fail("DS41EXPB compact blob sub-offsets, payload_bytes or blob_stride_bytes mismatch");
+        }
+    } else {
+        // Narrow test packs align W2 to 64 KiB or, without mod-8, to 4 KiB; both real widths give the canonical 1 MiB
+        // offset either way.
+        ds41::tp::OffloadBlobOffsets exp = make_offload_blob_offsets(ir, h, kExpbTmaAlignBytes);
+        if (hdr.off_w2_weight != exp.off_w2 && !opts.require_mod8_align) {
+            exp = make_offload_blob_offsets(ir, h, kExpbPageBytes);
+        }
+        if (hdr.off_w2_weight != exp.off_w2) {
+            return fail("DS41EXPB internal blob Role-Major off_w2_weight mismatch");
+        }
+        if (!offsets_match(exp, exp.payload_bytes)) {
+            return fail("DS41EXPB internal blob sub-offsets or payload_bytes mismatch");
+        }
     }
 
     if (hdr.blob_stride_bytes < hdr.payload_bytes ||
@@ -712,7 +731,7 @@ inline bool validate_expb_header(
         (hdr.blob_stride_bytes % kExpbPageBytes) != 0ULL) {
         return fail("DS41EXPB blob_stride_bytes out of bounds or unaligned");
     }
-    if (opts.require_mod8_align) {
+    if (opts.require_mod8_align && !compact) {
         uint64_t exp_stride = 0ULL;
         if (!expb_detail::checked_align_up_u64(hdr.payload_bytes, kExpbMod8BlockBytes, exp_stride) ||
             hdr.blob_stride_bytes != exp_stride) {
@@ -941,8 +960,9 @@ inline bool verify_expb_boot_sha256(
     const uint64_t stride = index.hdr.blob_stride_bytes;
     const uint64_t s3_b = static_cast<uint64_t>(index.hdr.inter_rank) *
                           (static_cast<uint64_t>(index.hdr.hidden_size) / 32ULL);
-    const uint64_t w13_pad_begin = index.hdr.off_w3_scale + s3_b;
-    const uint64_t w13_pad_end   = index.hdr.off_w2_weight;
+    const bool     compact       = (index.hdr.flags & kExpbFlagCompact) != 0u; // no padding, the hash covers every byte
+    const uint64_t w13_pad_begin = compact ? 0ULL : index.hdr.off_w3_scale + s3_b;
+    const uint64_t w13_pad_end   = compact ? 0ULL : index.hdr.off_w2_weight;
     const size_t chunk_cap = static_cast<size_t>(std::min<uint64_t>(stride, kExpbMod8BlockBytes));
     expb_detail::AlignedBuf bounce;
     if (!bounce.alloc(kExpbTmaAlignBytes, chunk_cap)) {
@@ -1033,6 +1053,7 @@ inline bool verify_expb_boot_sha256(
 // if empty, uses identity ordering `0..experts_per_layer-1`.
 // `fill_fn(layer_id, eid, dst_payload, payload_bytes)` populates the exact unpadded payload;
 // tail padding `[payload_bytes, blob_stride_bytes)` is guaranteed zeroed.
+// `compact`: the payload is a compact slot (`write_resident_slot` makes one), for the two real widths only.
 inline bool write_expb_file_atomic(
     const std::string& path,
     uint32_t rank,
@@ -1045,7 +1066,8 @@ inline bool write_expb_file_atomic(
     const std::vector<std::vector<uint16_t>>& order_per_layer,
     const std::function<void(uint32_t layer_id, uint32_t eid, uint8_t* dst, size_t payload_bytes)>& fill_fn,
     bool mod8_align = true,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    bool compact = false
 ) {
     if (err_out) err_out->clear();
     if (world_size == 0u || world_size > 4u || rank >= world_size ||
@@ -1088,12 +1110,17 @@ inline bool write_expb_file_atomic(
     order_hash.finish(order_sha);
 
     const uint64_t w2_align     = mod8_align ? static_cast<uint64_t>(kExpbTmaAlignBytes) : static_cast<uint64_t>(kExpbPageBytes);
-    const uint64_t stride_align = mod8_align ? kExpbMod8BlockBytes : static_cast<uint64_t>(kExpbPageBytes);
+    const uint64_t stride_align = mod8_align && !compact ? kExpbMod8BlockBytes : static_cast<uint64_t>(kExpbPageBytes);
     const uint64_t data_align   = mod8_align ? static_cast<uint64_t>(kExpbMdtsBytes) : static_cast<uint64_t>(kExpbPageBytes);
 
     const ds41::tp::OffloadBlobOffsets geo = ds41::tp::make_offload_blob_offsets(
         static_cast<int>(inter_rank), static_cast<int>(hidden_size), w2_align);
-    const uint64_t payload_bytes = geo.payload_bytes;
+    const ds41::tp::CompactSlotLayout slot = ds41::tp::compact_slot_layout(geo);
+    if (compact && !slot.valid()) {
+        if (err_out) *err_out = "this expert width has no compact form";
+        return false;
+    }
+    const uint64_t payload_bytes = compact ? slot.stride_bytes : geo.payload_bytes;
     uint64_t blob_stride   = 0ULL;
     uint64_t num_entries   = 0ULL;
     uint64_t table_bytes   = 0ULL;
@@ -1147,7 +1174,7 @@ inline bool write_expb_file_atomic(
 
             std::memset(blob.data(), 0, blob.size());
             fill_fn(l, eid, blob.data(), static_cast<size_t>(payload_bytes));
-            if (geo.w13_pad_bytes > 0ULL) {
+            if (!compact && geo.w13_pad_bytes > 0ULL) {
                 std::memset(blob.data() + static_cast<size_t>(geo.w13_raw_bytes), 0,
                             static_cast<size_t>(geo.w13_pad_bytes));
             }
@@ -1175,7 +1202,7 @@ inline bool write_expb_file_atomic(
     hdr.version           = kExpbVersion;
     hdr.rank              = rank;
     hdr.world_size        = world_size;
-    hdr.flags             = kExpbFlagRoleMajor | (custom_sorted ? kExpbFlagSorted : 0u);
+    hdr.flags             = kExpbFlagRoleMajor | (custom_sorted ? kExpbFlagSorted : 0u) | (compact ? kExpbFlagCompact : 0u);
     hdr.num_layers        = num_layers;
     hdr.experts_per_layer = experts_per_layer;
     hdr.hidden_size       = hidden_size;
@@ -1184,10 +1211,10 @@ inline bool write_expb_file_atomic(
     hdr.payload_bytes     = payload_bytes;
     hdr.off_w1_weight     = geo.off_w1;
     hdr.off_w3_weight     = geo.off_w3;
-    hdr.off_w2_weight     = geo.off_w2;
+    hdr.off_w2_weight     = compact ? slot.off_w2 : geo.off_w2;
     hdr.off_w1_scale      = geo.off_s1;
-    hdr.off_w3_scale      = geo.off_s3;
-    hdr.off_w2_scale      = geo.off_s2;
+    hdr.off_w3_scale      = compact ? slot.off_s3 : geo.off_s3;
+    hdr.off_w2_scale      = compact ? slot.off_s2 : geo.off_s2;
     hdr.table_offset      = kExpbHeaderBytes;
     hdr.data_offset       = data_offset;
     hdr.total_file_bytes  = total_bytes;

@@ -247,7 +247,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILE_OPS` | `0` | test only | Kernel profile |
 | `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
-| `DS41_TP2_COMPACT_SLOTS` | `1` | on | One and two nodes: resident experts take 17.262 instead of 18 MiB on one node and 8.629 instead of 9 MiB on two, so the same memory holds more of them ([tp2.md](tp2.md#settings--tuning)). `DS41_TP2_SCALE_HYB=0`, the old name, still turns it off |
+| `DS41_TP2_COMPACT_SLOTS` | `1` | on | One and two nodes: resident experts take 17.262 instead of 18 MiB on one node and 8.629 instead of 9 MiB on two, so the same memory holds more of them ([tp2.md](tp2.md#settings--tuning)). `DS41_TP2_SCALE_HYB=0`, the old name, still turns it off. An experts file in the compact form has only compact experts, whatever this says |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | value | Two nodes: most experts read ahead per layer from NVMe during decode, guessed from past requests, `0` = off ([tp2.md](tp2.md#settings--tuning)). One node: default `0`. Not used while `DS41_OFFLOAD_ROUTER_PRED` is on |
 | `DS41_TP2_C1_PLANNER_DEPTH` | `1` | on | Two nodes, one stream with a temperature above 0: the draft planner picks the depth from the confidence of each draft, up to 8 drafts. `0`, or temperature 0, stops at `DS41_SPEC_K`. One node: default `0`, up to 7 drafts with `1`. Same output |
 | `DS41_TP2_EVICTION` | `corouted` | value | One node: which expert leaves RAM when a missing one comes in. `corouted` = learns which experts are used together, `lfu` = the least used one. Two nodes: default `lfu`, same value on both. Same output |
@@ -257,6 +257,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP1_LAYER_MAJOR` | `1` | on | One node, NVMe expert offload: several chunks of a long cold prompt go through layers 0 to 19 together and share one read of the cold experts per layer. Each chunk keeps its rows and kernels, so the output has the same bits; `0` = chunk by chunk. Their buffers borrow resident expert slots of layers 35 to 39 until layer 20 starts, and the experts from those slots load again when they are needed. Prompts of one chunk run as before, and so do prompts next to a request that is generating, with images, or with a grammar. Other node counts ignore it. On one Spark a prompt of 41,264 tokens gave the same output with `1` and `0`, and prefill at 32K to 128K got faster ([numbers](../CHANGELOG.md#highlights--changes-v0190)) |
 | `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` | `4` | value | Most chunks per read, `2` to `8`: `4` = 64K tokens with chunks of 16K, or 32K with chunks of 8K. Four chunks borrow about 3.6 GiB of expert slots at 16K and 1.8 GiB at 8K; if the layers cannot lend that much, fewer chunks go together, for example 5 instead of `8` chunks of 16K with 130 slots per layer. New requests wait until all chunks of a read are done |
 | `DS41_TP2_PROFILE_NVME` | `0` | test only | TP2 NVMe proxy and prefill sweep timing summary |
+| `DS41_PREFILL_WAVE_TRACE` | `0` | test only | One and two nodes: a file for the timeline of the expert waves of each prefill chunk |
+| `DS41_PREFILL_STREAM` | `0` | opt-in | One and two nodes: the experts that a prefill reads from the SSD come as one stream instead of bank by bank |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |
 | `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |
@@ -467,6 +469,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | :--- | :--- | :--- |
 | `DS41_PREFILL_CHUNK` | `16384` | Maximum prefill superbatch chunk size (automatically clamped to `8192` if `MemAvailable` is tight). |
 | `DS41_TP2_PREFILL_BANK0_PRESTREAM` | `0` | One and two nodes, NVMe expert offload: prefill reads only the missing experts that a chunk uses. `1` reads all missing experts of layers 0 to 36 for chunks of 1,024 tokens or more, before it is known which ones the chunk needs. That measured slower. Same value on both nodes, same output bits. |
+| `DS41_PREFILL_STREAM` | `0` | One and two nodes, NVMe expert offload: `1` turns the two prefill banks into one pool of slots with its own reader thread. The drive keeps reading while the GPU computes, first what the layer needs, then what the next layer will probably need. The output bits stay the same. Turns `DS41_TP2_PREFILL_BANK0_PRESTREAM` off |
+| `DS41_PREFILL_STREAM_GUESS` | `1` | With the stream: reads an expert ahead once the router of the next layer, on a sample of up to 4,096 rows, sends that many of them to it. `0` reads only what is certain |
 | `DS41_PREFILL_HYBRID_16K_W1W3` | `1` | Mode-4 hybrid unified-W1W3 + split-W2 prefill schedule for `M >= 8193`. Set `0` to disable. |
 | `DS41_CED_P42D_FUSE_SHARED` | `1` | Fused shared-expert reduction in tiled Direct-MR CED W2. Set `0` to disable. |
 | `DS41_CED_W2_P24B_MIN_M` | `320` | Minimum CED token count for Direct-MR tiled W2 (`320..INT_MAX`). |
