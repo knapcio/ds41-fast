@@ -58,6 +58,12 @@ constexpr bool supports(int inter_rank, int rows, int hidden) noexcept {
 }
 
 #ifdef __CUDACC__
+// A test can hold up single blocks here: 0 = before a block does anything, 1 = floats stored but not announced,
+// 2 = activations stored but not announced.
+#ifndef DS41_SPLIT_STRIPS_TEST_POINT
+#define DS41_SPLIT_STRIPS_TEST_POINT(where) ((void)0)
+#endif
+
 namespace detail {
 
 using namespace ds41::decode_moe_opt::detail;
@@ -115,12 +121,12 @@ __device__ __forceinline__ void blocks_to_fragments(const uint4& v, int lane, ui
 }
 
 // acc += rows of A * the eight columns of the chunk, block after block. `a` and `sf`: the A rows (row r stores fragment
-// column c at c ^ (r & 7)) and their scales from the chunk's first block on. `eight`: at most eight rows, which fill both
-// halves of the tile.
+// column c at c ^ (r & 7)) and their scales from the chunk's first block on. Up to eight rows fill both halves of the
+// tile. Tile rows without a row of their own take row 0, and nobody uses their results.
 template <int kN, int kStrideA, int kStrideSf>
 __device__ __forceinline__ void multiply_chunk(
     float (&acc)[4], const Chunk<kN>& b, const ScaleRow& s, const uint8_t* wide_pool, const uint4* a, const uint32_t* sf_a,
-    bool eight, const Lane& at
+    int rows, const Lane& at
 ) {
     const uint8_t* wide = nullptr;
     if (s.packed && b.base == 0xFFu) wide = ds41::tp2::wide_scale_row(s.row, b.base, wide_pool); // rare
@@ -133,8 +139,10 @@ __device__ __forceinline__ void multiply_chunk(
               : wide != nullptr   ? __ldg(reinterpret_cast<const uint32_t*>(wide) + s.skip + q)
                                   : ds41::tp2::unpack_scales4(b.base, b.d[i]);
     }
-    const int ar = eight ? (at.lane & 7) : (at.lane & 15);
-    const int sr = eight ? at.g : ((at.t & 1) ? at.g + 8 : at.g);
+    int ar = rows <= 8 ? (at.lane & 7) : (at.lane & 15);
+    int sr = rows <= 8 ? at.g : ((at.t & 1) ? at.g + 8 : at.g);
+    ar = ar < rows ? ar : 0;
+    sr = sr < rows ? sr : 0;
     #pragma unroll
     for (int j = 0; j < kN; ++j) {
         const uint32_t sfb = __shfl_sync(0xFFFFFFFFu, sf[j >> 2], at.g * 4 + (j & 3));
@@ -243,6 +251,17 @@ __device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* p) {
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
+// Between blocks, one lane announces what its whole warp has stored: __syncwarp() orders the stores before the atomic of
+// that lane, and on the reading side the atomic before the loads of the others.
+__device__ __forceinline__ uint32_t atomic_inc_acq_rel_gpu(uint32_t* p) {
+    uint32_t v;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void atomic_inc_release_gpu(uint32_t* p) {
+    uint32_t v;
+    asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");
+}
 // Loads that skip the L1: another block has written the data during this launch.
 __device__ __forceinline__ uint4 ld_cg_u4(const uint4* p) {
     uint4 v;
@@ -284,7 +303,11 @@ struct SharedW2 {
     };
     Rows    rows[2];
     int32_t next[2];
+    int32_t late[2]; // a wait of the step before ran out, see run_w2
 };
+
+// Longest wait of W2 for the activations of its group, about two seconds. Their writers have started and wait for nobody.
+inline constexpr long long kMaxWaitCycles = 4'400'000'000LL;
 
 // Runs in every thread of the block. kLive: this launch writes the activations, `ready[group]` counts their tiles.
 template <int K_DIM, int kRows, bool kLive>
@@ -314,27 +337,27 @@ __device__ __forceinline__ void run_w2(
         #pragma unroll
         for (int kc = 0; kc < kChunks; ++kc) issue_chunk(strip[kc], row + kc * 36, scales(k, kc), at, ef);
     };
-    auto stage_rows = [&](int group, Rows& to) {
+    auto stage_rows = [&](int group, Rows& to, int32_t& late) {
         const Group s = groups[group];
-        if constexpr (kLive) { // the writers never wait, so this ends; after a second something is broken
-            for (int tries = 0; ld_acquire_gpu_u32(ready + group) != static_cast<uint32_t>(kBlks); ++tries) {
-                if (tries > 5000000) {
+        if constexpr (kLive) { // every thread waits for itself, which orders its loads
+            for (long long since = clock64(); ld_acquire_gpu_u32(ready + group) != static_cast<uint32_t>(kBlks);) {
+                if (clock64() - since > kMaxWaitCycles) { // the combine step writes zeros for a pass with a fault
                     if (p.d_fault_out != nullptr) ds41::tp2::abi_dev_atomic_or_sys_u32(p.d_fault_out, ds41::tp2::kTp2FaultTimeout);
-                    break;
+                    late = 1;
+                    return;
                 }
                 __nanosleep(100);
             }
         }
-        const int end = s.rows <= 8 ? 8 : kRows;
-        for (int u = tid; u < end * kBlks * 2; u += 128) {
+        for (int u = tid; u < s.rows * kBlks * 2; u += 128) {
             const int r = u / (kBlks * 2), c = u - r * (kBlks * 2);
             const uint4* const from = reinterpret_cast<const uint4*>(p.act_fp8 + static_cast<size_t>(s.p0 + r) * K_DIM) + c;
-            to.a[r][c ^ (r & 7)] = r >= s.rows ? make_uint4(0u, 0u, 0u, 0u) : kLive ? ld_cg_u4(from) : __ldg(from);
+            to.a[r][c ^ (r & 7)] = kLive ? ld_cg_u4(from) : __ldg(from);
         }
-        for (int u = tid; u < end * (kBlks / 4); u += 128) {
+        for (int u = tid; u < s.rows * (kBlks / 4); u += 128) {
             const int r = u / (kBlks / 4), c = u - r * (kBlks / 4);
             const uint32_t* const from = reinterpret_cast<const uint32_t*>(p.act_scale + static_cast<size_t>(s.p0 + r) * kBlks) + c;
-            to.sf[r][c] = r >= s.rows ? 0x7F7F7F7Fu : kLive ? ld_cg_u32(from) : __ldg(from);
+            to.sf[r][c] = kLive ? ld_cg_u32(from) : __ldg(from);
         }
         if (tid < s.rows) to.pair[tid] = __ldg(p.expert_rows + s.p0 + tid) * 6 + __ldg(p.pair_slot + s.p0 + tid);
     };
@@ -344,24 +367,31 @@ __device__ __forceinline__ void run_w2(
         #pragma unroll
         for (int kc = 0; kc < kChunks; ++kc) {
             multiply_chunk<9, kBlks * 2, kBlks / 4>(
-                acc, strip[kc], scales(k, kc), k.slot + kPacked.off_wide, &in.a[0][kc * 72], &in.sf[0][kc * 9], rows <= 8, at);
+                acc, strip[kc], scales(k, kc), k.slot + kPacked.off_wide, &in.a[0][kc * 72], &in.sf[0][kc * 9], rows, at);
         }
         float* const out = p.d_partials + k.col + 2 * at.t;
         if (at.g < rows)     st_partial(out + static_cast<size_t>(in.pair[at.g]) * H, acc[0], acc[1], el);
         if (at.g + 8 < rows) st_partial(out + static_cast<size_t>(in.pair[at.g + 8]) * H, acc[2], acc[3], el);
     };
 
-    // The first two tasks of a block are fixed, the counter hands out the others.
+    // The first two tasks of a block are fixed: no other block waits for them. The counter hands out the others.
     const int grid = static_cast<int>(gridDim.x), first = static_cast<int>(blockIdx.x);
     if (first >= total) return;
+    if constexpr (kLive) {
+        if (tid == 0) sm.late[0] = sm.late[1] = 0;
+        __syncthreads();
+    }
     Chunk<9> buf[2][kChunks];
     Task     cur  = open(first);
     int      half = 0; // cur's half of `sm.rows`
     issue(cur, buf[0]);
-    stage_rows(cur.group, sm.rows[0]);
+    stage_rows(cur.group, sm.rows[0], sm.late[0]);
     if (tid == 0) sm.next[0] = first + grid;
     auto step = [&](int i) { // multiplies `cur` from buf[i] and fetches its successor
         __syncthreads();
+        if constexpr (kLive) {
+            if (sm.late[i] != 0) return false; // before anything reads the rows
+        }
         const int  next = sm.next[i];
         const bool more = next < total;
         Task       nxt  = cur;
@@ -373,7 +403,7 @@ __device__ __forceinline__ void run_w2(
             if (tid == 0) got = atomicAdd(work_ctr, 1u);
             if (nxt.group != cur.group) {
                 to = half ^ 1;
-                stage_rows(nxt.group, sm.rows[to]);
+                stage_rows(nxt.group, sm.rows[to], sm.late[i ^ 1]);
             }
         }
         multiply(cur, sm.rows[half], buf[i]);
@@ -397,6 +427,8 @@ struct SharedW13 {
 // A task is one strip with whole rows, 20 KiB of W1 and 20 KiB of W3. Every warp holds a quarter of the input range of
 // both and multiplies when the accumulators of the quarter below have arrived. The scale of 32 columns needs four tasks:
 // each leaves its floats in the row of `d_partials` that W2 fills later, and the last of the four quantizes them.
+// W2 of any block waits for these tasks, so a block takes each of them from the queue: one that has not started yet must
+// not own any. `sm.next[0]` holds the first.
 template <int I>
 __device__ __forceinline__ void run_w13(
     const Pass& p, const GroupTable& groups, int n_groups, SharedW13& sm, uint32_t* work_ctr, uint32_t* ready, uint32_t* strips_done
@@ -407,7 +439,7 @@ __device__ __forceinline__ void run_w13(
     const int  tid = static_cast<int>(threadIdx.x);
     const Lane at{tid >> 5, tid & 31, (tid & 31) >> 2, tid & 3};
     const uint64_t el = evict_last_pol(), ef = evict_first_pol();
-    const int  total = n_groups * kStrips, first = static_cast<int>(blockIdx.x), grid = static_cast<int>(gridDim.x);
+    const int  total = n_groups * kStrips, first = sm.next[0];
     if (first >= total) return;
 
     // The quarter of W1 and of W3 that this warp holds: two apart, so both chains run at the same time.
@@ -443,7 +475,7 @@ __device__ __forceinline__ void run_w13(
         #pragma unroll
         for (int c = 0; c < 4; ++c) acc[c] = q > 0 ? sm.acc[mat][at.lane][c] : 0.0f;
         multiply_chunk<kN, kBlks * 2, kBlks / 4>(
-            acc, b, scales(k, mat), k.slot + kPacked.off_wide, &sm.a[0][q * 8 * kN], &sm.sf[0][q * kN], true, at);
+            acc, b, scales(k, mat), k.slot + kPacked.off_wide, &sm.a[0][q * 8 * kN], &sm.sf[0][q * kN], groups[k.group].rows, at);
         #pragma unroll
         for (int c = 0; c < 4; ++c) sm.acc[mat][at.lane][c] = acc[c];
     };
@@ -462,12 +494,12 @@ __device__ __forceinline__ void run_w13(
     auto publish = [&](const Task& k) { // warp 0
         const Group  s    = groups[k.group];
         const int    tile = k.col / kTileCols;
-        __threadfence();
+        DS41_SPLIT_STRIPS_TEST_POINT(1);
         __syncwarp();
-        uint32_t before = at.lane == 0 ? atomicAdd(strips_done + k.group * kTiles + tile, 1u) : 0u;
+        uint32_t before = at.lane == 0 ? atomic_inc_acq_rel_gpu(strips_done + k.group * kTiles + tile) : 0u;
         before = __shfl_sync(0xFFFFFFFFu, before, 0);
         if ((before & 3u) != 3u) return;
-        __threadfence();
+        __syncwarp();
         for (int r = 0; r < s.rows; ++r) { // as rt_tp2_split_w1w3_kernel does it
             const float v = ld_cg_f32(float_row(s, r) + tile * kTileCols + at.lane);
             float amax = fabsf(v);
@@ -479,18 +511,17 @@ __device__ __forceinline__ void run_w13(
             st_u8_pol(p.act_fp8 + pair * I + tile * kTileCols + at.lane, q, el);
             if (at.lane == 0) st_u8_pol(p.act_scale + pair * kTiles + tile, scale, el);
         }
-        __threadfence();
+        DS41_SPLIT_STRIPS_TEST_POINT(2);
         __syncwarp();
-        if (at.lane == 0) atomicAdd(ready + k.group, 1u);
+        if (at.lane == 0) atomic_inc_release_gpu(ready + k.group);
     };
 
-    // The first two tasks of a block are fixed, the counter hands out the others.
     Task cur = open(first), done = cur;
     bool to_publish = false;
     issue(cur);
     stage_rows(cur.group);
-    if (tid == 0) sm.next[0] = first + grid;
-    int i = 0;
+    if (tid == 0) sm.next[1] = static_cast<int32_t>(atomicAdd(work_ctr, 1u));
+    int i = 1;
     while (true) {
         __syncthreads();
         const int next = sm.next[i];
@@ -512,7 +543,7 @@ __device__ __forceinline__ void run_w13(
         issue(cur);
         if (cur.group != done.group) stage_rows(cur.group);
         i ^= 1;
-        if (tid == 0) sm.next[i] = 2 * grid + static_cast<int32_t>(got);
+        if (tid == 0) sm.next[i] = static_cast<int32_t>(got);
     }
     if (at.warp == 0) publish(done);
 }
@@ -541,6 +572,8 @@ __global__ __launch_bounds__(128, kCtasPerSm) void rt_split_experts_kernel(Pass 
         detail::SharedW13             w13;
         detail::SharedW2<I, kRowsAll> w2;
     } sm;
+    DS41_SPLIT_STRIPS_TEST_POINT(0);
+    if (threadIdx.x == 0) sm.w13.next[0] = static_cast<int32_t>(atomicAdd(p.work_ctr, 1u)); // read() has the barriers
     const int n = groups.template read<kRowsAll, true>(
         n_sub, p.expert_offs, p.active_exp, p.ei_map, p.slot_ptrs, p.d_fault_out);
     detail::run_w13<I>(p, groups, n, sm.w13, p.work_ctr, p.counters, p.counters + kMaxGroups);

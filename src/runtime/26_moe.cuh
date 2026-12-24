@@ -463,7 +463,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -475,7 +475,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -875,7 +875,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                 win_sh_ptr, pf_partials, win_out_ptr,
                 sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                /*out_stride=*/H, /*col0=*/0),
+                /*out_stride=*/H, /*col0=*/0, nullptr, d_tp2_fault_snap_),
                 "tp2 pf canonical_combine_f32 tile0", err_out)) {
             return false;
         }
@@ -919,7 +919,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     win_sh_ptr, pf_partials, win_out_ptr,
                     sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/H, /*col0=*/col0),
+                    /*out_stride=*/H, /*col0=*/col0, nullptr, d_tp2_fault_snap_),
                     "tp2 pf canonical_combine_f32 tileN", err_out)) {
                 return false;
             }

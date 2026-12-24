@@ -28,7 +28,6 @@
 #include <random>
 #include <string>
 #include <vector>
-#include <ctime>
 
 namespace sp  = ds41::tp2_split_moe;
 namespace tp2 = ds41::tp2;
@@ -71,44 +70,6 @@ static __global__ __launch_bounds__(128, 4) void read_floor_kernel(
         for (int i = 0; i < 16; ++i) { const uint4 v = __ldg(p + i * 128); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
     }
     if (acc == 0x12345678u) *sink = acc;
-}
-
-static __global__ void wait_for_host_kernel(const uint32_t* go, uint32_t want) {
-    while (tp2::abi_dev_ld_acquire_sys_u32(go) != want) __nanosleep(256);
-}
-
-static __global__ void see_fault_kernel(const uint32_t* fault, uint32_t* seen) {
-    const uint32_t f = threadIdx.x == 0 ? *fault : 0u;
-    if (threadIdx.x == 0 && f != 0u) atomicAdd(seen, 1u);
-}
-
-// The combine reads the fault word with an ordinary load. A fault that the host writes while the kernels are queued must
-// reach every block of the next kernel, although the kernel before it has just read the old value on every SM.
-static void check_fault_visibility(int sms) {
-    uint32_t *fault, *go, *seen;
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&fault), 4096, cudaHostAllocDefault));
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&go), 4096, cudaHostAllocDefault));
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&seen), 4096, cudaHostAllocDefault));
-    cudaStream_t st;
-    CK(cudaStreamCreate(&st));
-    int missed = 0, early = 0;
-    for (uint32_t r = 1; r <= 2000; ++r) {
-        __atomic_store_n(fault, 0u, __ATOMIC_RELEASE);
-        seen[0] = seen[1] = 0u;
-        see_fault_kernel<<<sms * 8, 32, 0, st>>>(fault, seen);
-        wait_for_host_kernel<<<1, 1, 0, st>>>(go, r);
-        see_fault_kernel<<<sms * 8, 32, 0, st>>>(fault, seen + 1);
-        while (cudaStreamQuery(st) != cudaErrorNotReady) {}
-        timespec ts{0, 20000};
-        nanosleep(&ts, nullptr);
-        __atomic_store_n(fault, 2u, __ATOMIC_RELEASE);
-        __atomic_store_n(go, r, __ATOMIC_RELEASE);
-        CK(cudaStreamSynchronize(st));
-        early += seen[0] != 0u;
-        missed += seen[1] != static_cast<uint32_t>(sms * 8);
-    }
-    std::printf("fault visibility: 2000 rounds, %d with a block that missed the fault, %d early\n", missed, early);
-    if (missed) { std::printf("FAIL: an ordinary load misses a fault\n"); std::exit(1); }
 }
 
 struct Csr { std::vector<int32_t> active, offs, rows; std::vector<uint8_t> slot; std::vector<float> rw; };
@@ -217,6 +178,7 @@ static int run(int argc, char** argv) {
     const uint8_t** h_tables = nullptr; // hot_slot_ptrs and cold_staging_ptrs of every layer, host memory as in the engine
     CK(cudaHostAlloc(&h_tables, 2 * kLayers * kE * sizeof(uint8_t*), cudaHostAllocMapped));
     Dev<const uint8_t*> d_hot_act(kE), d_cold_act(kE);
+    Dev<uint32_t> d_snap(1);
 
     int bad = 0;
     for (size_t ri = 0; ri < rows_list.size(); ++ri) {
@@ -282,7 +244,7 @@ static int run(int argc, char** argv) {
                 d_hot_act.p, d_step.p, nullptr, 0.0f, d_strip_ctrs.p));
         };
         auto combine = [&](int l, cudaStream_t st) {
-            CK(sp::launch_tp2_canonical_combine_f32(d_shared.p, d_part.p, d_out.p + static_cast<size_t>(l) * M * kH, M, kH, st, true, h_fault));
+            CK(sp::launch_tp2_canonical_combine_f32(d_shared.p, d_part.p, d_out.p + static_cast<size_t>(l) * M * kH, M, kH, st, true, h_fault, 0, 0, nullptr, d_snap.p));
         };
         auto w13 = [&](int l, cudaStream_t st) {
             sp::rt_tp2_split_w1w3_kernel<true, false, true><<<sms * 4, 128, 0, st>>>(
@@ -384,6 +346,5 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i) if (!std::strcmp(argv[i], "--width")) width = std::atoi(argv[i + 1]);
     int sms = 0;
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-    check_fault_visibility(sms);
     return width == 2304 ? run<2304>(argc, argv) : run<1152>(argc, argv);
 }

@@ -2516,8 +2516,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     const uint64_t counts_bytes =
         eviction == ds41::tp2::EvictionPolicy::CoRouted ? ds41::tp2::kNumLayers * ds41::tp2::CoRoutingStats::kPairBytes : 0ULL;
-    const uint64_t aux_tp2_bytes =
-        aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes + ds41::tp2::kPageBytes;
+    const uint64_t strip_ctr_bytes =
+        ds41::tp2_split_moe::env_tp2_decode_stream() ? ds41::split_strips::kCounterWords * sizeof(uint32_t) : 0ULL;
+    const uint64_t aux_tp2_bytes = aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes +
+        strip_ctr_bytes + ds41::tp2::kPageBytes;
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
@@ -2738,7 +2740,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const size_t mask_bytes = (static_cast<size_t>(std::max(cfg_.max_batch_tokens, 1)) + 3u) & ~static_cast<size_t>(3u);
 
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
-        !alloc_dev_z(&d_tp2_strip_ctrs_,    ds41::split_strips::kCounterWords * sizeof(uint32_t), "d_tp2_strip_ctrs") ||
+        !alloc_dev_z(&d_tp2_fault_snap_,    sizeof(uint32_t), "d_tp2_fault_snap") ||
+        (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
         !alloc_dev_z(&d_tp2_req_seq_,       sizeof(uint64_t), "d_tp2_req_seq") ||
         !alloc_dev_z(&d_tp2_wait_req_,      sizeof(uint32_t), "d_tp2_wait_req") ||
         !alloc_dev_z(&d_tp2_promo_barrier_, ds41::tp2_split_moe::kTp2PromoCtrWords * sizeof(uint32_t),
@@ -3121,7 +3124,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
         }
     }
 
-    freep(d_tp2_work_ctrs_); freep(d_tp2_strip_ctrs_);
+    freep(d_tp2_work_ctrs_); freep(d_tp2_fault_snap_); freep(d_tp2_strip_ctrs_);
     freep(d_tp2_req_seq_);
     freep(d_tp2_wait_req_);
     freep(d_tp2_promo_barrier_);

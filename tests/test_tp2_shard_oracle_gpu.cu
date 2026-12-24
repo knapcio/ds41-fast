@@ -25,6 +25,8 @@
 //          Phase C fail-closed zeroing checks.
 //        - Compact resident slots (`ds41_tp2_compact_slot.hpp`): experts with wide scale
 //          rows, packed by the promotion kernel, vs the same experts in raw slots.
+//        - Late blocks: the decode stream kernel gives the same bits if single blocks start or announce their work late.
+//        - Fault boundary: a fault that the host latches before a combine makes every block of it write zeros.
 //        - Cold shield (`ds41_tp2_cold_shield.hpp`): the CSR and combine kernels vs their host twins.
 //        - Prefill Method 2 (`Tp2PhysicalSlotTmaBank` + table patcher ->
 //          `P43A<1152>` + `P24A<1152>`) vs all-resident baseline -> exact 0 bit diffs!
@@ -41,6 +43,32 @@
 
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
+
+// Holds up some blocks of the decode stream kernel at one of its test points, see ds41_split_strips.cuh.
+struct LateBlocks {
+    int      where;  // test point, -1 = off
+    int      block;  // this block only, -1 = one block in `one_in`, drawn anew at every pass of the point
+    uint32_t one_in;
+    uint32_t us;
+};
+__device__ LateBlocks g_late = {-1, -1, 1u, 0u};
+__device__ __forceinline__ void hold_up_late_blocks(int where) {
+    const LateBlocks l = g_late;
+    if (l.where != where) return;
+    if (l.block >= 0) {
+        if (static_cast<int>(blockIdx.x) != l.block) return;
+    } else if (((blockIdx.x * 2654435761u + static_cast<uint32_t>(clock64() >> 12)) >> 16) % l.one_in != 0u) {
+        return;
+    }
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t0));
+    do {
+        __nanosleep(500);
+        asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+    } while (t - t0 < static_cast<unsigned long long>(l.us) * 1000ull);
+}
+#define DS41_SPLIT_STRIPS_TEST_POINT(where) hold_up_late_blocks(where)
+
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_dspark_body_opt.cuh"
@@ -890,6 +918,28 @@ static void run_compact_slot_tests(int sm_count) {
         }
         CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "compact slot kernels must not fault");
 
+        // Late blocks. No block may wait for one that has not started: number 95 comes long after the others would have
+        // given up. The other two stretch the time between writing data and announcing it.
+        std::vector<LateBlocks> lates = {{0, -1, 4u, 300u}, {1, -1, 8u, 100u}, {2, -1, 8u, 100u}};
+        if (M == 4) lates.push_back({0, 95, 1u, 4000000u});
+        for (const LateBlocks& late : lates) {
+            CHECK_CUDA(cudaMemcpyToSymbol(g_late, &late, sizeof(late)));
+            for (int rep = 0; rep < 5; ++rep) {
+                clear_counters(); d_partials.fill_byte(0xFF); d_act.fill_byte(0xFF); d_sc.fill_byte(0xFF);
+                CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
+                    d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, d_refs_compact.p,
+                    d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
+                    /*is_cold=*/false, d_fault.p, /*decode_stream=*/true, d_strip_ctrs.p));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "a late block must not make the others give up");
+                CHECK_TRUE(count_bit_diffs_f32(ref_partials, d_partials.download(n_part), n_part) == 0,
+                           "late blocks must not change a bit");
+                if (late.block >= 0) break;
+            }
+        }
+        const LateBlocks none{-1, -1, 1u, 0u};
+        CHECK_CUDA(cudaMemcpyToSymbol(g_late, &none, sizeof(none)));
+
         // A slot that is missing latches the fault, and the pass ends.
         std::vector<const uint8_t*> refs_hole = refs_compact;
         refs_hole[csr.active_exp[1]] = nullptr;
@@ -911,6 +961,52 @@ static void run_compact_slot_tests(int sm_count) {
     CHECK_CUDA(cudaFreeHost(h_hot));
     CHECK_CUDA(cudaFreeHost(h_raw));
     std::printf("PASS [3C/5]: compact resident slots of width %d with wide scale rows match raw slots (0-ULP)\n", kI);
+}
+
+// ============================================================================
+// Test 3E: the fault boundary of the combine kernel. The host latches a fault while the kernels are queued, after a
+//   combine of the same stream has read the healthy word in every block. All blocks of the next one must write zeros.
+// ============================================================================
+static __global__ void wait_for_host_kernel(uint32_t* here, const uint32_t* go, uint32_t want) {
+    ds41::tp2::abi_dev_fence_acq_rel_sys();
+    ds41::tp2::abi_dev_atomic_or_sys_u32(here, want);
+    while (ds41::tp2::abi_dev_ld_acquire_sys_u32(go) != want) __nanosleep(256);
+}
+
+static void run_fault_boundary_tests() {
+    namespace sp = ds41::tp2_split_moe;
+    constexpr int kM = 5, kRounds = 1000;
+    uint32_t* h = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h, 4096, cudaHostAllocMapped));
+    std::memset(h, 0, 4096);
+    uint32_t *const fault = h, *const here = h + 256, *const go = h + 512;
+    DevBuf<float> d_part(kM * kTopK * kH), d_a(kM * kH), d_b(kM * kH);
+    DevBuf<uint32_t> d_snap(1);
+    d_part.upload(std::vector<float>(d_part.n, 1.0f));
+    cudaStream_t st;
+    CHECK_CUDA(cudaStreamCreate(&st));
+    int with_values = 0, with_zeros = 0;
+    for (uint32_t r = 1; r <= kRounds; ++r) {
+        __atomic_store_n(fault, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(here, 0u, __ATOMIC_RELEASE);
+        for (float* out : {d_a.p, d_b.p}) {
+            if (out == d_b.p) wait_for_host_kernel<<<1, 1, 0, st>>>(here, go, r);
+            CHECK_CUDA(sp::launch_tp2_canonical_combine_f32(nullptr, d_part.p, out, kM, kH, st, /*discard_partials_l2=*/false,
+                                                            fault, 0, 0, nullptr, d_snap.p));
+        }
+        while (__atomic_load_n(here, __ATOMIC_ACQUIRE) != r) {}
+        __atomic_store_n(fault, sp::kTp2FaultIoError, __ATOMIC_RELEASE);
+        __atomic_store_n(go, r, __ATOMIC_RELEASE);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        const auto a = d_a.download(d_a.n), b = d_b.download(d_b.n);
+        with_values += std::all_of(a.begin(), a.end(), [](float v) { return v == 6.0f; });
+        with_zeros  += std::all_of(b.begin(), b.end(), [](float v) { return v == 0.0f; });
+    }
+    CHECK_TRUE(with_values == kRounds, "a fault after the combine of a layer must not reach that layer");
+    CHECK_TRUE(with_zeros == kRounds, "every block of the combine must see a fault that the host latched before it");
+    CHECK_CUDA(cudaStreamDestroy(st));
+    CHECK_CUDA(cudaFreeHost(h));
+    std::printf("PASS [3E/5]: a fault of the host reaches every block of the next combine (%d rounds)\n", kRounds);
 }
 
 // ============================================================================
@@ -1520,6 +1616,7 @@ int main() {
     run_compact_slot_tests<ds41::moe_w2::kTp2InterPerRank>(prop.multiProcessorCount);
     run_compact_slot_tests<ds41::moe_w2::kTp1InterPerRank>(prop.multiProcessorCount);
     run_cold_shield_tests();
+    run_fault_boundary_tests();
     run_prefill_1152_tests(prop.multiProcessorCount);
     run_wob_w2_tma_tests();
     run_dspark_1152_tests(prop.multiProcessorCount);

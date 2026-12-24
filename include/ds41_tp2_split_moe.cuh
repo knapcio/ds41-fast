@@ -3226,6 +3226,13 @@ void rt_tp2_split_w2_wave_accum_kernel(
 //     Rows that `cold_shield` has cut take the shared expert only: no kernel has
 //     written all of their partials, and finite states keep the numeric checks quiet.
 // ============================================================================
+// Copies the fault word for the combine that follows on the stream: this is the point up to which a layer takes note of
+// faults. All kernels of the layer have run, and the acquire sees every fault that the host has latched so far. A later
+// one belongs to reads for later layers, and the host refuses the results of the pass anyway.
+static __global__ void rt_tp2_fault_snapshot_kernel(const uint32_t* d_fault_out, uint32_t* d_fault_snapshot) {
+    *d_fault_snapshot = detail::ld_acquire_sys_u32(d_fault_out);
+}
+
 static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const float* d_shared_out,              // [M, eff_out_stride] (nullable; may safely alias d_moe_out!)
     float* __restrict__ d_partials,         // [M * 6, H] (tile stride == H)
@@ -3236,7 +3243,8 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const uint32_t* __restrict__ d_fault_out = nullptr,
     int out_stride = 0,                     // Full output row stride (0 -> H)
     int col0 = 0,                           // Global column offset in d_shared_out / d_moe_out
-    const ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr // [1] (nullable)
+    const ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
+    bool fault_is_snapshot = false          // d_fault_out is the copy of rt_tp2_fault_snapshot_kernel
 ) {
     using namespace ds41::decode_moe_opt::detail;
     const int tok = static_cast<int>(blockIdx.y);
@@ -3250,10 +3258,9 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     // Warp-uniform fault check (1 C2C load per warp instead of 32, keeps all 32 lanes converged!)
     int faulted = 0;
     if (lane == 0 && d_fault_out != nullptr) {
-        // An ordinary load on purpose. Every kernel that latches a fault runs earlier in stream order, and the wait
-        // kernel has copied the host's faults. A sys-scoped load goes to the host once per block, one block after the
-        // other: 0.27 us each, 1.3 ms for the 40 layers of a decode step and 0.43 ms per row of a prefill pass.
-        faulted = (*d_fault_out != kTp2FaultNone) ? 1 : 0;
+        // A sys-scoped load goes to the host once per block, one block after the other: 0.27 us each, 1.3 ms for the
+        // 40 layers of a decode step of three rows. The snapshot costs one such load per layer.
+        faulted = ((fault_is_snapshot ? *d_fault_out : detail::ld_acquire_sys_u32(d_fault_out)) != kTp2FaultNone) ? 1 : 0;
     }
     faulted = __shfl_sync(0xFFFFFFFFu, faulted, 0);
     if (faulted != 0) {
@@ -4436,9 +4443,16 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     const uint32_t* d_fault_out = nullptr,
     int out_stride = 0,
     int col0 = 0,
-    const ds41::cold_shield::Rows* d_cold_shield = nullptr
+    const ds41::cold_shield::Rows* d_cold_shield = nullptr,
+    uint32_t* d_fault_snapshot = nullptr // [1] device word of this stream, null: every block asks the host
 ) noexcept {
     if (M <= 0 || H <= 0) return cudaSuccess;
+    const bool snapshot = d_fault_out != nullptr && d_fault_snapshot != nullptr;
+    if (snapshot) {
+        rt_tp2_fault_snapshot_kernel<<<1, 1, 0, stream>>>(d_fault_out, d_fault_snapshot);
+        const cudaError_t err = cudaPeekAtLastError();
+        if (err != cudaSuccess) return err;
+    }
     const int eff_stride = (out_stride > 0) ? out_stride : H;
     const bool can_discard = discard_partials_l2 &&
         ((reinterpret_cast<uintptr_t>(d_partials) & 127u) == 0u) && ((H & 31) == 0);
@@ -4452,8 +4466,8 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
         float* part_ptr = d_partials + static_cast<size_t>(m0) * static_cast<size_t>(kTp2TopK) * static_cast<size_t>(H);
         float* out_ptr  = d_moe_out + static_cast<size_t>(m0) * static_cast<size_t>(eff_stride);
         rt_tp2_canonical_combine_f32_kernel<<<grid, 32, 0, stream>>>(
-            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, d_fault_out, eff_stride, col0,
-            m0 == 0 ? d_cold_shield : nullptr);
+            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, snapshot ? d_fault_snapshot : d_fault_out, eff_stride, col0,
+            m0 == 0 ? d_cold_shield : nullptr, snapshot);
         const cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }
