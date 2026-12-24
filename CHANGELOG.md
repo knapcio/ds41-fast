@@ -49,6 +49,8 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
     | Code | 16.6&nbsp;tok/s | 18.1&nbsp;tok/s | 18.4&nbsp;tok/s |
     | Changing topics | 14.9&nbsp;tok/s | 15.7&nbsp;tok/s | 16.2&nbsp;tok/s |
 
+    At temperature 0, all three together against "Before" on the same Spark, three prompts of each kind, 700 generated tokens or fewer each: prose 15.2 to 16.4, code 15.4 to 16.7, structured text 30.9 to 32.6&nbsp;tok/s. The answers were identical.
+
 - **Prefill (one and two Sparks):** for each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`). The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
 - **Prompt rows shared between two Sparks (`DS41_ENC_CQSP64=1`, on):** in the first 20 layers each Spark computes the attention of its own half of the prompt rows with all 64 heads, so less data crosses the cable. Same output bits. Measured on two Sparks at 2,200&nbsp;MHz:
 
