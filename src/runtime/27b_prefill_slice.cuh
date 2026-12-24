@@ -525,6 +525,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const int   s_p15k_src     = p15k_phys_resolved_src_;
     const auto  s_diag         = last_prefill_diag_;
     const auto  s_agreed_w2    = pp_agreed_w2_plan_;
+    const int   s_pf_end       = tp2_pf_end_layer_; // with 40 from a decode step, layer 19 would read ahead for nothing
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
@@ -556,6 +557,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     p15k_phys_resolved_src_    = s_p15k_src;
     last_prefill_diag_         = s_diag;
     pp_agreed_w2_plan_         = s_agreed_w2;
+    tp2_pf_end_layer_          = s_pf_end;
     if (!go) {
         if (err_out) *err_out = "prefill chunk abandoned while suspended";
         return false;
