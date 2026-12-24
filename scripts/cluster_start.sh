@@ -312,7 +312,7 @@ if nvme_offload_world; then
   # rank counts.
   env_default DS41_TP2_AVG_CAP=auto
   env_default DS41_TP2_CUDA_GRAPH=1
-  env_default DS41_PREFIX_MICRO_CONT=1
+  if [[ "$WORLD_SIZE" == 2 ]]; then env_default DS41_PREFIX_MICRO_CONT=1; fi # one node has no SP prefill, which it needs
   env_default DS41_Z2B_MXFP8=0
   env_default MALLOC_ARENA_MAX=2
   env_default MALLOC_MMAP_THRESHOLD_=131072

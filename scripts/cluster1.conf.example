@@ -24,4 +24,4 @@ DS41_VISION=1
 # the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18 MiB instead. Also set:
 # CUDA Graph decode, instant warm prefix continuation, 384 MiB 4-way Engram cache, no duplicate Z2B GPU copy, and a cap
 # on glibc malloc arenas.
-DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=384 DS41_TP2_AVG_CAP=auto DS41_TP2_CUDA_GRAPH=1 DS41_PREFIX_MICRO_CONT=1 DS41_Z2B_MXFP8=0 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072)
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=384 DS41_TP2_AVG_CAP=auto DS41_TP2_CUDA_GRAPH=1 DS41_Z2B_MXFP8=0 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072)

@@ -56,7 +56,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFIX_RESUME` | `2` | on | Resumes inside a cached prefix; `2` = latest exact start |
 | `DS41_PREFIX_SHARE` | `1` | on | Requests share a cached prefix without consuming it |
 | `DS41_PREFIX_INFLIGHT_SHARE` | `1` | on | Requests that arrive together prefill a shared prefix once |
-| `DS41_PREFIX_MICRO_CONT` | `1` | on | Continues a cached prompt by up to 1,024 rows without a replay. Three nodes: off unless set to `1` |
+| `DS41_PREFIX_MICRO_CONT` | `1` | on | Continues a cached prompt by up to 1,024 rows without a replay. Three nodes: off unless set to `1`. One node: always off |
 | `DS41_L20_CKPT` | `0` | opt-in | Resumes a prompt that leaves a cached one shortly before its end without a replay |
 | `DS41_L20_CKPT_STEP` | `2048` | value | Distance of these checkpoints in tokens |
 | `DS41_L20_CKPT_MIB` | `512` | value | Memory for them on each node |
