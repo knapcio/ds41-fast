@@ -5811,12 +5811,22 @@ private:
         poisoned_.store(true, std::memory_order_release);
         if (!ring_alloc_.is_allocated() || ring_alloc_.control_host() == nullptr) return;
         ds41::comm::GpuDirectRingControl* ctrl = ring_alloc_.control_host();
-        const uint32_t first = ds41::comm::ring_host_latch_fault_release_u32(
-            &ctrl->fault, ds41::comm::kRingStatusTransportFailed);
-        if (ring_fault_logged_.exchange(true, std::memory_order_acq_rel)) return;
+        uint32_t first = 0u;
+        {
+            // One step: between the two, another caller would report the code that this one has just written.
+            std::lock_guard<std::mutex> lk(ring_fault_mu_);
+            first = ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, ds41::comm::kRingStatusTransportFailed);
+            if (ring_fault_logged_) return;
+            ring_fault_logged_ = true;
+        }
+        // Kernels may still run, so only the published doorbells count, not gpu_seq_counter.
+        uint64_t op = ctrl->initial_seq;
+        for (const ds41::comm::GpuDirectRingSlot& slot : ctrl->slots) {
+            const uint64_t ready = ds41::comm::ring_host_load_acquire(&slot.gpu_ready_seq);
+            if (ds41::comm::ring_seq_gt(ready, op)) op = ready;
+        }
         std::fprintf(stderr, "[ds41_engine] rank=%d FATAL: ring poisoned, first fault: %s (%u), last op signalled: %llu\n",
-                     rank_, ds41::comm::ring_status_name(first), first,
-                     static_cast<unsigned long long>(ds41::comm::ring_host_load_acquire(&ctrl->gpu_seq_counter)));
+                     rank_, ds41::comm::ring_status_name(first), first, static_cast<unsigned long long>(op));
     }
 
     bool check_ring_fault(bool from_bg_thread = false) noexcept {
@@ -10342,7 +10352,8 @@ private:
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool connected_ = false;
     std::atomic<bool> poisoned_{false};
-    std::atomic<bool> ring_fault_logged_{false}; // latch_ring_fault() has reported the first fault of this session
+    std::mutex ring_fault_mu_;
+    bool ring_fault_logged_ = false; // latch_ring_fault() has reported the first fault of this session
     bool worker_shutdown_ = false;
     bool worker_clean_shutdown_ = false;
     uint32_t engram_seq_ = 0x70000000u;

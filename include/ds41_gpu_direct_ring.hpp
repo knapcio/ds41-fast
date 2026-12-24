@@ -435,6 +435,9 @@ inline constexpr uint32_t kRingStatusTransportFailed = 3u;
 inline constexpr uint32_t kRingStatusShutdown        = 4u;
 inline constexpr uint32_t kRingStatusTimeout         = 5u;
 
+// For logs. Some GPU kernels (the timeout of a few waits, the CDFP16 bounds and header checks) still OR their code into
+// the fault word, so two codes can mix: 2|5, 3|5 and 3|4 give 7, and 2|4 gives 6. A mix can also look like a single
+// code: 1|2, 1|3 and 2|3 give 3, and 1|5 and 4|5 give 5.
 inline constexpr const char* ring_status_name(uint32_t code) noexcept {
     switch (code) {
         case kRingStatusOk:              return "none";
@@ -443,6 +446,10 @@ inline constexpr const char* ring_status_name(uint32_t code) noexcept {
         case kRingStatusTransportFailed: return "transport failed";
         case kRingStatusShutdown:        return "shutdown";
         case kRingStatusTimeout:         return "timeout";
+        case kRingStatusShutdown | kRingStatusInvalidBounds:
+            return "mixed: shutdown and invalid bounds";
+        case kRingStatusTimeout | kRingStatusTransportFailed:
+            return "mixed: timeout and transport failed, or another pair";
         default:                         return "unknown";
     }
 }
