@@ -3922,11 +3922,12 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     uint32_t* d_fault_out = nullptr,
     bool decode_stream = env_tp2_decode_stream(),
     uint32_t* d_strip_ctrs = nullptr // [split_strips::kCounterWords], cleared by the CSR step; null: no single launch
+    // The single launch also needs d_fault_out: a wait that runs out leaves its work undone and must be able to say so.
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
-    if (decode_stream && dev_ptr_table && d_work_ctrs != nullptr && d_strip_ctrs != nullptr &&
+    if (decode_stream && dev_ptr_table && d_work_ctrs != nullptr && d_strip_ctrs != nullptr && d_fault_out != nullptr &&
         ds41::split_strips::supports(inter_rank, M, H)) {
         return ds41::split_strips::launch_split_experts(
             {d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_pair_slot, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,

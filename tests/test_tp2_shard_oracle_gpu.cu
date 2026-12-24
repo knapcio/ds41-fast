@@ -91,12 +91,15 @@ __device__ __forceinline__ void hold_up_late_blocks(int where) {
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -967,10 +970,14 @@ static void run_compact_slot_tests(int sm_count) {
 // Test 3E: the fault boundary of the combine kernel. The host latches a fault while the kernels are queued, after a
 //   combine of the same stream has read the healthy word in every block. All blocks of the next one must write zeros.
 // ============================================================================
-static __global__ void wait_for_host_kernel(uint32_t* here, const uint32_t* go, uint32_t want) {
+static __global__ void wait_for_host_kernel(uint32_t* here, const uint32_t* go, uint32_t want, uint32_t* d_gave_up) {
     ds41::tp2::abi_dev_fence_acq_rel_sys();
     ds41::tp2::abi_dev_atomic_or_sys_u32(here, want);
-    while (ds41::tp2::abi_dev_ld_acquire_sys_u32(go) != want) __nanosleep(256);
+    const long long since = clock64();
+    while (ds41::tp2::abi_dev_ld_acquire_sys_u32(go) != want) {
+        if (clock64() - since > 20'000'000'000LL) { *d_gave_up = 1u; return; } // about ten seconds
+        __nanosleep(256);
+    }
 }
 
 static void run_fault_boundary_tests() {
@@ -981,27 +988,39 @@ static void run_fault_boundary_tests() {
     std::memset(h, 0, 4096);
     uint32_t *const fault = h, *const here = h + 256, *const go = h + 512;
     DevBuf<float> d_part(kM * kTopK * kH), d_a(kM * kH), d_b(kM * kH);
-    DevBuf<uint32_t> d_snap(1);
+    DevBuf<uint32_t> d_snap(1), d_gave_up(1);
+    d_gave_up.zero();
     d_part.upload(std::vector<float>(d_part.n, 1.0f));
     cudaStream_t st;
     CHECK_CUDA(cudaStreamCreate(&st));
+    // The host side of the gate has a thread of its own: a launch may block until the kernel ends.
+    std::atomic<bool> host_gave_up{false};
+    std::thread gate([&] {
+        for (uint32_t r = 1; r <= kRounds; ++r) {
+            const auto since = std::chrono::steady_clock::now();
+            while (__atomic_load_n(here, __ATOMIC_ACQUIRE) != r) {
+                if (std::chrono::steady_clock::now() - since > std::chrono::seconds(10)) { host_gave_up = true; return; }
+            }
+            __atomic_store_n(fault, sp::kTp2FaultIoError, __ATOMIC_RELEASE);
+            __atomic_store_n(go, r, __ATOMIC_RELEASE);
+        }
+    });
     int with_values = 0, with_zeros = 0;
-    for (uint32_t r = 1; r <= kRounds; ++r) {
+    for (uint32_t r = 1; r <= kRounds && !host_gave_up; ++r) {
         __atomic_store_n(fault, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(here, 0u, __ATOMIC_RELEASE);
         for (float* out : {d_a.p, d_b.p}) {
-            if (out == d_b.p) wait_for_host_kernel<<<1, 1, 0, st>>>(here, go, r);
+            if (out == d_b.p) wait_for_host_kernel<<<1, 1, 0, st>>>(here, go, r, d_gave_up.p);
             CHECK_CUDA(sp::launch_tp2_canonical_combine_f32(nullptr, d_part.p, out, kM, kH, st, /*discard_partials_l2=*/false,
                                                             fault, 0, 0, nullptr, d_snap.p));
         }
-        while (__atomic_load_n(here, __ATOMIC_ACQUIRE) != r) {}
-        __atomic_store_n(fault, sp::kTp2FaultIoError, __ATOMIC_RELEASE);
-        __atomic_store_n(go, r, __ATOMIC_RELEASE);
         CHECK_CUDA(cudaStreamSynchronize(st));
         const auto a = d_a.download(d_a.n), b = d_b.download(d_b.n);
         with_values += std::all_of(a.begin(), a.end(), [](float v) { return v == 6.0f; });
         with_zeros  += std::all_of(b.begin(), b.end(), [](float v) { return v == 0.0f; });
     }
+    gate.join();
+    CHECK_TRUE(!host_gave_up && d_gave_up.download(1)[0] == 0u, "the gate between host and GPU must open in time");
     CHECK_TRUE(with_values == kRounds, "a fault after the combine of a layer must not reach that layer");
     CHECK_TRUE(with_zeros == kRounds, "every block of the combine must see a fault that the host latched before it");
     CHECK_CUDA(cudaStreamDestroy(st));

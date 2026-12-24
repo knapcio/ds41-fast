@@ -164,9 +164,10 @@ struct Rig {
     cudaStream_t compute{}, disk{};
     cudaEvent_t loaded[2]{}, used[2]{};
 
-    explicit Rig(const Slots& s, int rows)
+    // `rows`: of the largest chunk, `all_rows`: of the chunks behind one set of waves.
+    explicit Rig(const Slots& s, int rows, int all_rows)
         : slots(s), pairs(size_t(rows) * 6 + kGuardPairs), inter(pairs * kI), inter_sc(pairs * kKBlks),
-          band(size_t(rows) * 1024), ticket(2 * size_t(rows) * tma::kW2Bands), ctr(4) {
+          band(size_t(rows) * 1024), ticket(size_t(all_rows) * tma::kW2Bands), ctr(4) {
         for (cudaStream_t* s : {&compute, &disk}) CHECK_CUDA(cudaStreamCreate(s));
         for (int b = 0; b < 2; ++b) for (cudaEvent_t* e : {&loaded[b], &used[b]}) CHECK_CUDA(cudaEventCreate(e));
     }
@@ -433,7 +434,8 @@ int main(int argc, char** argv) {
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
 
     const Slots slots;
-    Rig rig(slots, g_max_m);
+    const int short_rows[2] = {std::min(g_max_m, 700), 129};
+    Rig rig(slots, g_max_m, g_max_m + std::max(g_max_m, short_rows[0] + short_rows[1]));
     int checks = 0;
     unsigned seed = 1100;
     for (const int m : rows) {
@@ -451,7 +453,7 @@ int main(int argc, char** argv) {
     Chunk a(zipf(g_max_m, 1.1, ++seed), ++seed), b(zipf(g_max_m, 1.1, ++seed), ++seed);
     checks += several_chunks(rig, {&a, &b});
     // Small chunks: the last one of a prompt, or several short prompts.
-    Chunk x(zipf(g_max_m, 1.0, ++seed), ++seed), y(zipf(std::min(g_max_m, 700), 1.1, ++seed), ++seed), z(hot_six(129, 40), ++seed);
+    Chunk x(zipf(g_max_m, 1.0, ++seed), ++seed), y(zipf(short_rows[0], 1.1, ++seed), ++seed), z(hot_six(short_rows[1], 40), ++seed);
     checks += several_chunks(rig, {&x, &y, &z});
     if (2 * g_max_m > 4 * m0) {
         Chunk p(zipf(m0, 1.2, ++seed), ++seed), q(zipf(m0 + 1, 0.8, ++seed), ++seed), r(hot_six(m0, 7), ++seed),
