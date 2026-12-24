@@ -37,7 +37,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.15.0 keeps startup protocol revision 20 of v0.14.0, and its new defaults change what the ranks exchange.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and under default settings a cluster mixing v0.15.0 with an older version refuses to start.
+**v0.19.0 has startup protocol revision 22.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.19.0 with an older version refuses to start.
 
 **Always update both files together, on every node.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the nodes.
 

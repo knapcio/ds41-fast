@@ -4,7 +4,7 @@
 
 Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The model is larger than the memory of one or two Sparks, so the most used routed experts stay in RAM and the engine reads the others from the local SSD when a layer needs them. The weights are the original ones. Two Sparks need one QSFP cable and no switch, one Spark needs no network. Setup, settings and limits: [TP=1](docs/tp1.md), [TP=2](docs/tp2.md).
 
-**Upgrading from v0.18.0:** packs for three and four Sparks stay valid. One and two Sparks each need their own pack (`--world-size 1` or `2`). Update `ds41-serve` and `libds41_fast.so` together on all nodes.
+**Upgrading from v0.18.0:** packs for three and four Sparks stay valid. One and two Sparks each need their own pack (`--world-size 1` or `2`). Startup protocol revision is now **22**: update `ds41-serve` and `libds41_fast.so` together on all nodes.
 
 ### Verified TP=1 Results (one NVIDIA DGX Spark, built-in defaults, {{BENCH_BUILD}}, GPU clock {{BENCH_CLOCK}}, Vision ON, GLP off)
 
@@ -81,6 +81,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 ### Fixes (any number of Sparks)
 
+- **Pauses during decode when `DS41_PEERS` is a Wi-Fi network (two to four Sparks):** every 10&nbsp;s rank 0 asked the other ranks over TCP whether their memory runs low, and the step waited for the answers. A lost packet cost 0.3 to 1.4&nbsp;s. While a request runs, the question now goes over the cables. v0.18.0 has the same pauses.
 - The server now appends to its log. Before, it could write over the `WATCHDOG_KILL` line, which says that the watchdog stopped the server because memory ran low.
 
 ### Fixes (one and two Sparks with NVMe offload)

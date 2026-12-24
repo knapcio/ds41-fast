@@ -50,7 +50,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 
 ### Wired 200G control plane (`DS41_PEERS`)
 
-If your Sparks only share a Wi-Fi management network, occasional wireless packet loss or retransmit bursts can still cause ~1.3&nbsp;s TCP control stalls during request admission, prefix-cache replay, or staggered concurrency. Pointing `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables, and leaving `DS41_HOSTS` on your SSH management addresses) eliminates Wi-Fi from the control path and delivers ~0.01&nbsp;s warm replays and 1.18&nbsp;s zero-jitter staggered C4 gaps:
+If your Sparks only share a Wi-Fi management network, occasional wireless packet loss or retransmit bursts can still cause ~1.3&nbsp;s TCP control stalls during request admission, prefix-cache replay, or staggered concurrency. Since v0.19.0 a running decode no longer waits for this network. Pointing `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables, and leaving `DS41_HOSTS` on your SSH management addresses) eliminates Wi-Fi from the control path and delivers ~0.01&nbsp;s warm replays and 1.18&nbsp;s zero-jitter staggered C4 gaps:
 
 ```bash
 # Example using RFC 5737 documentation addresses routed over the 200G ConnectX-7 mesh:
