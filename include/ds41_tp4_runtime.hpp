@@ -2888,9 +2888,9 @@ public:
         uint32_t prompt_total_len = 0
     );
 
-    // Several prefill chunks of one prompt with one pass over the encoder experts, on one offloading rank
-    // (ds41_tp1_layer_major.hpp, DS41_TP1_LAYER_MAJOR). The bits are those of forward_tokens() chunk by chunk, and that
-    // is also what runs if a gate says no.
+    // Several prefill chunks of one prompt with one pass over the encoder experts, on one or two offloading ranks
+    // (ds41_tp1_layer_major.hpp). The bits are those of forward_tokens() chunk by chunk, and that is also what runs if a
+    // gate of any rank says no. All ranks call it with the same group.
     // How many chunks of `chunk_rows` rows fit now, 0 = none.
     int tp1_layer_major_subchunks(int chunk_rows) const;
     bool forward_tokens_tp1_layer_major(
@@ -3884,6 +3884,7 @@ private:
         cudaStream_t stream,
         std::string* err_out
     );
+    bool run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out);
     bool run_sp_allgather_bytes(
         const void* d_in_quarter,
         void* d_out_full,
@@ -4000,8 +4001,23 @@ private:
         const LayerWeights* glp_fuse_next_lw = nullptr,
         bool* glp_fused_next_out = nullptr
     );
-    void launch_local_ffn_to_next(int layer_id, const LayerWeights& next_lw, int rows, const float* pre_mix,
-                                  __nv_bfloat16* h4_out);
+    // The rows of this rank in the buffers between the experts of one layer and the attention of the next.
+    struct FfnToNextRows {
+        const __nv_bfloat16* h4_b;
+        const float*         post;
+        const float*         comb;
+        const float*         pre_mix;
+        __nv_bfloat16*       h4_out;
+        float*               mixes;
+        __nv_bfloat16*       x_norm;
+        float*               rsqrt;
+        uint8_t*             act_fp8;
+        uint8_t*             act_scale;
+        int                  rows;
+        int                  class_rows; // picks the kernel, the same number on every rank
+    };
+    template <class Sub>
+    void launch_ffn_to_next(int layer_id, const LayerWeights& next_lw, const Sub* d_sub, const FfnToNextRows& v);
     bool run_kv_source_write(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -5603,7 +5619,7 @@ private:
     // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
     bool tp2_quiesce_decode(std::string* err_out);
 
-    // Layer-major encoder of one rank, src/runtime/28c_tp1_layer_major.cuh.
+    // Layer-major encoder, src/runtime/28c_tp1_layer_major.cuh.
     struct Tp1LmFrame { // what one chunk keeps while the others run
         __nv_bfloat16* h4_b      = nullptr;
         float*         moe_out   = nullptr;
@@ -5629,8 +5645,11 @@ private:
                                   std::string* err_out);
     // Frame of the chunk whose attention runs. forward_single_layer_impl() then stops in front of the routed experts.
     const Tp1LmFrame* tp1_lm_frame_ = nullptr;
+    int      tp1_lm_layer_     = 0;    // its layer
+    bool     tp1_lm_has_shared(int layer) const noexcept;
     int      tp1_lm_subs_      = 0;    // most chunks of one sweep, 0 = off
     bool     tp1_lm_tail_      = false; // DS41_TP1_LAYER_MAJOR_TAIL
+    bool     tp1_lm_split() const noexcept { return weights_->world_size() > 1; } // the ranks share the rows of a chunk
     uint64_t tp1_lm_fallbacks_ = 0ULL;
     bool     tp1_lm_logged_    = false;
 

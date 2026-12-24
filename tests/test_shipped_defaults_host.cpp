@@ -246,6 +246,7 @@ std::vector<Row> table() {
         {"DS41_NVME_KV", "0", kOptIn, [] { return b(ds41::nvme_kv::TierConfig::from_env().enabled); }},
         {"DS41_KV_VMM", "1", kOn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
         {"DS41_PREFILL_SRTF", "1", kOn, [] { return b(ds41::PrefillOrder::from_env().srtf); }},
+        {"DS41_PREFILL_EVEN_ROWS", "0", kOptIn, [] { return n(ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), 2)); }},
         {"DS41_PREFILL_SRTF_TIE_ROWS", "0", kOptIn, [] { return n(ds41::PrefillOrder::from_env().tie_rows); }},
         {"DS41_SP_MIN_M", "640", kValue, [] { return n(ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true, 4)); }},
         {"DS41_TP3_AG_CHUNK_KB", "4096", kValue, [] {
@@ -415,6 +416,7 @@ std::vector<Row> table() {
              using ds41::tp1_lm::max_subchunks_from_env;
              return b(max_subchunks_from_env(1) > 0 && max_subchunks_from_env(2) == 0 && max_subchunks_from_env(4) == 0);
          }},
+        {"DS41_TP2_LAYER_MAJOR", "0", kOptIn, [] { return b(ds41::tp1_lm::max_subchunks_from_env(2) > 0); }},
         {"DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "4", kValue, [] { return n(ds41::tp1_lm::max_subchunks_from_env(1)); }},
         {"DS41_TP1_LAYER_MAJOR_TAIL", "0", kOptIn, [] { return b(ds41::tp1_lm::short_tail_from_env()); }},
         {"DS41_TP1_ENGRAM_AHEAD", "0", kOptIn, [] { return n(ds41::tp1_lm::engram_ahead_from_env()); }},

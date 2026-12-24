@@ -135,7 +135,10 @@ constexpr uint32_t kFwdFlagPairRun               = 1u << 26;
 constexpr uint32_t kFwdFlagColdShield            = 1u << 28;
 // DS41_PREFILL_SHARED: the rows are the chunk of one prompt in a pass over several. The next command brings another one,
 // and the first command without the bit is the last chunk and starts the pass.
-constexpr uint32_t kFwdFlagSharedPrefill         = 1u << 29;
+constexpr uint32_t kFwdFlagSharedPrefill         = 1u << 30;
+// DS41_TP2_LAYER_MAJOR: a WireLayerMajor trailer ends the frame. The rows are several prefill chunks that share the
+// encoder expert reads (forward_tokens_tp1_layer_major).
+constexpr uint32_t kFwdFlagLayerMajor            = 1u << 29;
 // Per-request GLP dual-model control: run this forward with GLP OFF (0-ULP stock) on a GLP-loaded engine.
 constexpr uint32_t kFwdFlagGlpDisable            = 1u << 27;
 // DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
@@ -166,6 +169,13 @@ static_assert((kFwdFlagSharedPrefill & (kFwdFlagColdShield | kFwdFlagCompactPref
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);
+// It goes with the flags of a plain prefill chunk alone.
+constexpr uint32_t kFwdLayerMajorAllows = 1u | 2u | 4u | kFwdFlagLayerMajor | kFwdFlagCompactPrefill | kFwdFlagInlineTruncate |
+                                          kFwdFlagGlpDisable;
+static_assert((kFwdFlagLayerMajor & (kFwdFlagSharedPrefill | kFwdFlagColdShield | kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable |
+                                     kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                     kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
+                                     ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 
@@ -196,6 +206,16 @@ struct WirePaired32k {
     }
 };
 static_assert(sizeof(WirePaired32k) == 8 && std::is_trivially_copyable<WirePaired32k>::value);
+
+struct WireLayerMajor {
+    ds41::tp1_lm::Group group{};
+    bool valid(int total_m) const noexcept {
+        return group.count >= 2 && group.count <= ds41::tp1_lm::kMaxSubchunks && group.chunk_rows > 0 &&
+               group.chunk_rows <= ds41::runtime::kMaxPrefillBatch && group.last_rows > 0 &&
+               group.last_rows <= group.chunk_rows && group.rows() == total_m;
+    }
+};
+static_assert(sizeof(WireLayerMajor) == 12 && std::is_trivially_copyable<WireLayerMajor>::value);
 
 using ds41::ctrl::kMaxWireForkBranches;
 using ds41::ctrl::WireForkCmd;

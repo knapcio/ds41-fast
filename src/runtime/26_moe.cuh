@@ -1015,16 +1015,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             return run_sp_reducescatter_f32_to_bf16(
                 d_shared_out_, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
         }
-        if (M_pad > M) {
-            if (!check_cuda(cudaMemsetAsync(
-                    d_moe_out + static_cast<size_t>(M) * H, 0,
-                    static_cast<size_t>(M_pad - M) * H * sizeof(float), stream_),
-                    "finish_sp_moe_rs pad memset", err_out)) {
-                return false;
-            }
-        }
-        return run_sp_reducescatter_f32_to_bf16(
-            d_moe_out, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
+        return run_sp_block_moe_reducescatter(d_moe_out, sp_bf16_dst, M, err_out);
     };
 
     auto prof_start = [&]() {
@@ -1945,7 +1936,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         shared_out_scope.restore();
         if (sp_active) {
-            return finish_sp_moe_rs();
+            return tp1_lm_frame_ ? true : finish_sp_moe_rs(); // the layer-major encoder has no routed experts yet
         }
         arm_next_layer_wait_l2pf();
         if (skip_allreduce) return true;

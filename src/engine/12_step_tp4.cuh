@@ -609,9 +609,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return prefill_unfinished(r) && !r.inflight_hold.active();
     };
     // Queue entry of a waiting prompt, with the rows until the nearest request held for it can resume.
+    // The kernels of an image chunk depend on its borders, so a prompt with images keeps full chunks.
+    auto even_rows_of = [&](const ActiveReq& r) noexcept -> int32_t {
+        return r.has_vision || !nvme_offload_active_locked(engine) ? 0 : engine->prefill_even_rows;
+    };
     auto prefill_queue_item = [&](uint64_t id, const ActiveReq& r) -> ds41::PrefillQueueItem {
         const int32_t total = static_cast<int32_t>(r.prompt.size());
-        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial};
+        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial,
+                                    even_rows_of(r)};
         if (!engine->prefix_inflight_share_enabled) return item;
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
@@ -1337,12 +1342,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 continue;
             }
 
-            // DS41_TP1_LAYER_MAJOR: the next chunks of a long prompt share the encoder reads of one offloading rank.
+            // DS41_TP1_LAYER_MAJOR, DS41_TP2_LAYER_MAJOR: the next chunks of a long prompt share the encoder expert reads.
             // Only an idle prefill takes them, because the other requests wait for all chunks at once. Everything else,
             // and a prompt that has no second chunk, runs below as before. So does DS41_PREFILL_DIGEST=1, which hashes the
             // state behind every chunk. With 2 only the hash behind the last chunk of a prompt means something.
             ds41::tp1_lm::Group lm_group{};
-            const int lm_subs = // 0 with more than one rank
+            const int lm_subs = // 0 with three or four ranks
                 engine->use_tp4_runtime ? engine->tp4_runtime.tp1_layer_major_subchunks(chunk) : 0;
             if (lm_subs >= 2 && chunk == engine->max_prefill_chunk && resident_decoders == 0 && !slice.active() &&
                 slice.digest != 1 && !was_resume_first && !r.grammar.active() && !engine->profile_ops_enabled &&
@@ -1374,6 +1379,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 StepProfileStats* const pf_prof = engine->prefill_prof.enabled ? &engine->prefill_prof : nullptr;
                 if (pf_prof) {
                     pf_prof->reset_window();
+                    engine->cluster.set_profiler(pf_prof);
                     engine->engram_store.set_profiler(pf_prof);
                 }
                 const auto t0 = std::chrono::steady_clock::now();
@@ -1386,10 +1392,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // inside the group and hold up its reads.
                 ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
                 ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
+                if (engine->cluster.is_active()) pf_guard.enable_nonblocking_abort();
                 if (is_final) {
                     just_prefilled.reserve(just_prefilled.size() + 1u);
                     produced.reserve(produced.size() + 1u);
                     finished_ids.reserve(finished_ids.size() + 1u);
+                }
+
+                const WireLayerMajor wire_lm{lm_group};
+                if (!engine->cluster.broadcast_forward(
+                        slot_ids.data(), token_ids.data(), positions.data(), sps.data(), M,
+                        (is_final ? 2u : 4u) | req_glp_fwd_flag, prompt_total_len, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                        0u, nullptr, nullptr, nullptr, nullptr, &wire_lm)) {
+                    return DS41_ERR_INTERNAL;
                 }
 
                 ds41::runtime::ForwardOutput fout{};
@@ -1522,7 +1537,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t rem_after = static_cast<int32_t>(r.prompt.size()) - next_pos0;
                 const int32_t next_max_chunk =
                     ds41::effective_prefill_chunk_cap(engine->max_prefill_chunk, sl.is_short);
-                const int next_chunk = std::min(rem_after, next_max_chunk);
+                const int next_chunk = ds41::next_long_chunk(rem_after, next_max_chunk, sl.is_short ? 0 : even_rows_of(r));
                 if (next_chunk >= 128) {
                     const bool next_vis_class = vis_class(next_pos0, next_pos0 + next_chunk);
                     const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&

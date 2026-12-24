@@ -367,6 +367,19 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     return true;
 }
 
+// Sums the experts of a chunk of M rows over the ranks and leaves the block of this rank in BF16. The rows behind M up
+// to sp_pad(M) are cleared first, so d_moe_out has to have them.
+bool Ds41Tp4Runtime::run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out) {
+    const int pad = sp_pad(M) - M;
+    if (pad > 0 && !check_cuda(cudaMemsetAsync(d_moe_out + static_cast<size_t>(M) * kHiddenSize, 0,
+                                               static_cast<size_t>(pad) * kHiddenSize * sizeof(float), stream_),
+                               "SP experts pad memset", err_out)) {
+        return false;
+    }
+    return run_sp_reducescatter_f32_to_bf16(
+        d_moe_out, d_out_bf16, static_cast<size_t>(sp_pad(M)) * kHiddenSize, stream_, err_out);
+}
+
 bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     const void* d_in_quarter,
     void* d_out_full,
