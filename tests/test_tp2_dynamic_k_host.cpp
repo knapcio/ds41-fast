@@ -844,9 +844,12 @@ void test_engine_wiring_contracts() {
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env();") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
-    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step &&");
+    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step &&\n"
+                                   "                engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&\n"
+                                   "                engine->tp4_runtime.gumbel_top8_active());");
+    const size_t clamp_at = e12.find("if (cap > tp2_k_cap) cap = tp2_k_cap;");
     CHECK(lone_at != std::string::npos && gate_at != std::string::npos && lone_at < gate_at);
-    CHECK(lone_at < e12.find("if (cap > tp2_k_cap) cap = tp2_k_cap;"));
+    CHECK(clamp_at != std::string::npos && gate_at < clamp_at);
     CHECK(e12.find("tp2_k_cap = static_cast<int>(tp2_k_dec.chosen_k)") == std::string::npos);
     // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
     CHECK(e14.find("dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);

@@ -469,9 +469,7 @@ public:
         }
         std::lock_guard<std::mutex> lk(io_mu_);
         set_lookahead_plan_locked(LookaheadPlan{});
-        const bool reading_ahead = std::any_of(probation_.begin(), probation_.end(),
-                                               [](const ProbationEntry& p) noexcept { return p.inflight != 0u; });
-        if (reading_ahead && !is_faulted()) (void)collect_lookahead_locked(/*wait=*/true);
+        if (reading_ahead_locked() && !is_faulted()) (void)collect_lookahead_locked(/*wait=*/true);
         if (was_running && profile_nvme_ &&
             (stats_.requests_handled > 0ULL ||
              prof_nvme_read_calls_.load(std::memory_order_relaxed) > 0ULL)) {
@@ -1158,7 +1156,6 @@ private:
                 fresh.layer = layer;
                 fresh.eid   = eid;
                 fresh.valid = true;
-                fresh.far   = job.far;
                 probation_[static_cast<size_t>(ps)] = fresh;
             }
             ProbationEntry& p = probation_[static_cast<size_t>(ps)];
@@ -1180,6 +1177,7 @@ private:
                 break;
             }
             if (p.submitted == 0u) {
+                p.far = job.far;
                 ++stats_.lookahead_issued;
                 stats_.lookahead_far_issued += p.far ? 1u : 0u;
             }
@@ -1224,7 +1222,7 @@ private:
                 const uint64_t next_seq = last_seq + 1ULL;
                 if (profile_nvme_) book_gap(next_seq);
                 handle_demand_request(next_seq);
-                if (profile_nvme_) gap_since_ns_ = idle_since_ns_ = steady_now_ns();
+                if (profile_nvme_) open_gap();
                 last_seq = next_seq;
                 last_seq_.store(last_seq, std::memory_order_release);
                 last_active = steady_now_ns();
@@ -1250,23 +1248,32 @@ private:
 
     // DS41_TP2_PROFILE_NVME: how long no request was open, and how much of it the drive had nothing to do.
     void book_gap(uint64_t req_seq) {
-        if (gap_since_ns_ == 0ULL) return;
         const uint64_t now = steady_now_ns();
         std::lock_guard<std::mutex> lk(io_mu_);
-        if (doorbell_->slot_for_seq(req_seq).layer == 0u) {
+        gap_layer_ = doorbell_->slot_for_seq(req_seq).layer; // this request is not served yet, so the GPU keeps the slot
+        if (gap_since_ns_ == 0ULL) return;
+        if (gap_layer_ == 0u) {
             if (now - gap_since_ns_ < 50000000ULL) stats_.step_gap_ns += now - gap_since_ns_; // else a prompt came between
         } else {
             stats_.gap_ns += now - gap_since_ns_;
             if (idle_since_ns_ != 0ULL) stats_.gap_idle_ns += now - idle_since_ns_;
         }
     }
+    void open_gap() {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        gap_since_ns_  = steady_now_ns();
+        idle_since_ns_ = reading_ahead_locked() ? 0ULL : gap_since_ns_;
+    }
+    bool reading_ahead_locked() const noexcept {
+        return std::any_of(probation_.begin(), probation_.end(),
+                           [](const ProbationEntry& p) noexcept { return p.inflight != 0u; });
+    }
     void note_idle_locked() {
-        const bool busy = std::any_of(probation_.begin(), probation_.end(),
-                                      [](const ProbationEntry& p) noexcept { return p.inflight != 0u; });
+        const bool busy = reading_ahead_locked();
         if (!busy && idle_since_ns_ == 0ULL) idle_since_ns_ = steady_now_ns();
         if (busy && idle_since_ns_ != 0ULL) {
             const uint64_t now = steady_now_ns();
-            if (gap_since_ns_ != 0ULL && doorbell_->slot_for_seq(last_seq_.load(std::memory_order_relaxed)).layer + 1u < kNumLayers) {
+            if (gap_since_ns_ != 0ULL && gap_layer_ + 1u < kNumLayers) {
                 stats_.gap_idle_ns += now - idle_since_ns_;
             }
             idle_since_ns_ = 0ULL;
@@ -1752,6 +1759,7 @@ private:
     uint32_t                    la_bytes_       = 0u;   // leading bytes of an expert that are read ahead first
     bool                        la_whole_       = false; // then the rest
     uint64_t                    gap_since_ns_   = 0ULL; // profile only: the last request was served then
+    uint32_t                    gap_layer_      = 0u;   // ... its layer
     uint64_t                    idle_since_ns_  = 0ULL; // ... and the drive has had nothing to do since then
     uint64_t                    la_first_tick_  = 0ULL; // probation slots from this tick on belong to the plan
     std::vector<ReadAheadResult> la_results_;
