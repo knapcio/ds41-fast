@@ -111,6 +111,7 @@ void test_suite_1_role_major_pipelining() {
     static_assert(offsetof(Tp2DoorbellAbi, done_seq) == 128u);
     static_assert(offsetof(Tp2DoorbellAbi, fault) == 136u);
     static_assert(offsetof(Tp2DoorbellAbi, w13_done_seq) == 168u);
+    static_assert(offsetof(Tp2DoorbellAbi, early_promo_seq) == 176u);
     static_assert(offsetof(Tp2DoorbellAbi, slots) == 384u);
     static_assert(offsetof(Tp2DoorbellAbi, out_promotions) == 896u);
     static_assert(kTp2AbiW13BlockBytes == 6u * 1024u * 1024u);
@@ -195,7 +196,7 @@ void test_suite_1_role_major_pipelining() {
 
     // 1c. End-to-end Tp2NvmeProxy two-phase `w13_done_seq -> done_seq` pipelining + injected EIO
     //     on BOTH W13 phase and W2 phase!
-    auto run_proxy_case = [&](int inject_mode) {
+    auto run_proxy_case = [&](int inject_mode, bool early) { // early: DS41_TP2_EARLY_PROMOTE
         // inject_mode: 0 = clean, 1 = EIO during W13 (SQE #8), 2 = EIO during W2 (SQE #52, after all 48 W13 SQEs!)
         Tp2ExpertCacheConfig ccfg{};
         ccfg.avg_cap         = 4u;
@@ -261,13 +262,31 @@ void test_suite_1_role_major_pipelining() {
 
         W2_CHECK(exp_off == backing.expert_file_offset(0u, cold_eid));
         const uint64_t digest_before = cache.state_digest_u64();
+        const auto residents = [&] {
+            uint32_t n = 0u;
+            for (uint16_t e = 0u; e < kNumExperts; ++e) n += cache.layer(0u).is_resident(e) ? 1u : 0u;
+            return n;
+        };
+        const uint32_t residents_before = residents();
+        W2_CHECK(residents_before == 4u);
 
         bool saw_w13 = false;
         const bool ok = proxy.submit_and_wait_layer_pipelined(
-            0u, &cold_eid, 1u, /*gen_seq=*/1u, DOORBELL_FLAG_NONE,
+            0u, &cold_eid, 1u, /*gen_seq=*/1u, early ? DOORBELL_FLAG_EARLY_PROMOTE : DOORBELL_FLAG_NONE,
             [&](uint64_t seq) {
                 saw_w13 = true;
                 W2_CHECK(db.load_w13_done_seq_acquire() >= seq);
+                // The GPU acts on the records only if this word names its request.
+                W2_CHECK((db.early_promo_seq == seq) == early);
+                if (early) {
+                    const Tp2PromotionRecord& pr = db.out_promotions[0];
+                    W2_CHECK(db.out_num_promotions == 1u && pr.expert_id == cold_eid && pr.layer == 0u);
+                    W2_CHECK(pr.dst_resident_ptr == backing.resident_slot_ptr(0u, static_cast<uint32_t>(pr.resident_slot_id)));
+                    W2_CHECK(verify_pattern(exp_off, pr.src_staging_ptr, static_cast<uint32_t>(kExpbTp2W13BlockBytes)));
+                    // Whoever lived in that slot was taken out of the table before.
+                    W2_CHECK(pr.victim_eid >= 0 &&
+                             split_tbl->load_hot_ptr_acquire(0u, static_cast<uint16_t>(pr.victim_eid)) == nullptr);
+                }
                 const uint8_t* ptr = split_tbl->load_cold_staging_ptr_acquire(0u, cold_eid);
                 if (inject_mode == 0) {
                     W2_CHECK(ptr != nullptr);
@@ -312,16 +331,26 @@ void test_suite_1_role_major_pipelining() {
             W2_CHECK(db.load_w13_done_seq_acquire() == 1ULL);
             W2_CHECK(db.load_done_seq_acquire() == 1ULL);
             W2_CHECK(split_tbl->load_cold_staging_ptr_acquire(0u, cold_eid) == nullptr);
-            W2_CHECK(cache.state_digest_u64() == digest_before);
+            if (!early) {
+                W2_CHECK(cache.state_digest_u64() == digest_before && residents() == residents_before);
+            } else {
+                // The slot of the victim may hold half of the new expert: nobody may count as resident in it.
+                const uint16_t victim = static_cast<uint16_t>(db.out_promotions[0].victim_eid);
+                W2_CHECK(residents() == residents_before - 1u && !cache.layer(0u).is_resident(victim));
+                W2_CHECK(!cache.layer(0u).is_resident(cold_eid));
+                W2_CHECK(split_tbl->load_hot_ptr_acquire(0u, victim) == nullptr);
+            }
         }
 
         proxy.stop();
         eng.shutdown();
     };
 
-    run_proxy_case(0); // Clean W13 -> W2 pipeline
-    run_proxy_case(1); // Injected EIO in W13
-    run_proxy_case(2); // Injected EIO in W2
+    for (const bool early : {false, true}) {
+        run_proxy_case(0, early); // Clean W13 -> W2 pipeline
+        run_proxy_case(1, early); // Injected EIO in W13
+        run_proxy_case(2, early); // Injected EIO in W2
+    }
     std::printf("  PASS Suite 1 (W13->W2 ordering, <=96 MiB blk-mq cap, W13/W2 EIO fail-closed)\n");
 }
 

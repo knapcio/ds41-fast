@@ -116,6 +116,7 @@ enum Tp2DoorbellFlags : uint32_t {
     kTp2DoorbellFlagScratchSubpass = 1u << 1, // Wide batch (M*6 > min_layer_cap) sub-pass
     kTp2DoorbellFlagLruOnly        = 1u << 2, // All-hot LRU update (nc == 0, fire-and-forget)
     kTp2DoorbellFlagRoleMajorSplit = 1u << 3, // Two-phase W13 (6 MiB) -> W2 (3 MiB) pipelined wakeup
+    kTp2DoorbellFlagEarlyPromote   = 1u << 4, // Role-major, Mode A: promotion records come with W13, see early_promo_seq
 };
 
 enum Tp2DoorbellPhaseKind : uint16_t {
@@ -356,7 +357,8 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     uint32_t reserved_cl1;       // offset 156
     uint64_t out_promo_seq;      // offset 160: req_seq that produced out_promotions[]
     uint64_t w13_done_seq;       // offset 168: CPU completed Role-0 W13 (6.000 MiB) <= w13_done_seq
-    uint8_t  pad_cl1[128 - 48];
+    uint64_t early_promo_seq;    // offset 176: req_seq whose out_promotions[] are complete before its W13 is published
+    uint8_t  pad_cl1[128 - 56];
 
     // Cache Line 2 (bytes 256..383): GPU -> CPU non-blocking lookahead seqlock
     // Odd prefetch_seq = writer active, even = committed snapshot.
@@ -435,6 +437,7 @@ static_assert(offsetof(Tp2DoorbellAbi, out_probation_hits) == 148);
 static_assert(offsetof(Tp2DoorbellAbi, out_num_promotions) == 152);
 static_assert(offsetof(Tp2DoorbellAbi, out_promo_seq) == 160);
 static_assert(offsetof(Tp2DoorbellAbi, w13_done_seq) == 168);
+static_assert(offsetof(Tp2DoorbellAbi, early_promo_seq) == 176);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_seq) == 256);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_layer) == 264);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_count) == 268);

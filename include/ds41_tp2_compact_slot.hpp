@@ -402,6 +402,61 @@ DS41_CSLOT_HD bool store_wide_slot_row(
     return true;
 }
 
+// The drive delivers the W13 block of a blob before its W2 block. `kW13` is the part of a resident slot that comes from
+// the first block, `kW2` the part from the second. Both together, in this order, write the bytes that `kAll` writes; the
+// pool counter of the wide rows carries over from one to the other.
+enum class SlotPart : uint32_t { kAll, kW13, kW2 };
+
+struct SlotWritePlan {
+    struct Range { uint64_t dst, src, bytes; };
+    CompactSlotLayout l{};           // of a compact slot
+    Range             copy[2]{};     // byte for byte; `bytes` may be 0
+    uint32_t          row_begin = 0u; // scale rows to pack, none for a raw slot
+    uint32_t          row_end   = 0u;
+    bool              valid     = false;
+};
+
+DS41_CSLOT_HD constexpr SlotWritePlan slot_write_plan(size_t raw_bytes, bool compact, SlotPart part) noexcept {
+    SlotWritePlan p{};
+    if (!compact && part == SlotPart::kAll) {
+        p.copy[0] = {0ULL, 0ULL, raw_bytes};
+        p.valid   = true;
+        return p;
+    }
+    const ds41::tp::OffloadBlobOffsets raw = ds41::tp::offload_blob_offsets_for_slot_bytes(raw_bytes);
+    p.l     = compact_slot_layout(raw);
+    p.valid = p.l.valid();
+    if (!p.valid) return p;
+    const bool w13 = part != SlotPart::kW2, w2 = part != SlotPart::kW13;
+    if (!compact) {
+        const uint64_t begin = w13 ? 0ULL : raw.off_w2;
+        p.copy[0] = {begin, begin, (w2 ? static_cast<uint64_t>(raw_bytes) : raw.off_w2) - begin};
+        return p;
+    }
+    if (w13) p.copy[0] = {0ULL, 0ULL, p.l.off_w2}; // W1, W3
+    if (w2)  p.copy[1] = {p.l.off_w2, raw.off_w2, raw.w2_bytes};
+    p.row_begin = w13 ? 0u : 2u * p.l.rows_w13;
+    p.row_end   = w2 ? p.l.scale_rows() : 2u * p.l.rows_w13;
+    return p;
+}
+
+// Host twin of the device writer, for memory the CPU may write. `pool_used`: 0 before the first part.
+inline bool write_resident_slot_part(
+    uint8_t* ref, const uint8_t* raw, size_t raw_bytes, SlotPart part, uint32_t& pool_used
+) {
+    const SlotWritePlan p = slot_write_plan(raw_bytes, slot_ref_is_compact(ref), part);
+    if (!p.valid) return false;
+    uint8_t* const dst = slot_ref_address(ref);
+    for (const auto& c : p.copy) std::memcpy(dst + c.dst, raw + c.src, static_cast<size_t>(c.bytes));
+    for (uint32_t r = p.row_begin; r < p.row_end; ++r) {
+        const uint32_t need = pack_slot_scale_row(p.l, raw, r, dst + p.l.off_s1);
+        if (need == 0u) continue;
+        if (!store_wide_slot_row(p.l, raw, r, dst + p.l.off_s1, pool_used)) return false;
+        pool_used += need;
+    }
+    return true;
+}
+
 // Writes the raw blob `raw` (`raw_bytes` long, which names its width) into the resident slot `ref`, in the layout the
 // reference names. `copy(dst, src, bytes) -> bool` moves the bytes (memcpy, cudaMemcpy, ...); the scales of a compact
 // slot are packed on the host first. Returns false when a copy fails, the wide rows exceed the pool, or a compact slot
