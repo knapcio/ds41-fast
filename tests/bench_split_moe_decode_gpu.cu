@@ -8,7 +8,7 @@
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
 //                              [--pool SLOTS] [--only TEXT]
 //
-// "level N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
+// "stream N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 //
 // Every variant must give the output bytes of the first one. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error.
 
@@ -252,6 +252,8 @@ static int run(int argc, char** argv) {
             d_x.up(x); d_xs.up(xs);
         }
         Dev<uint8_t>  d_act(np * kI), d_sc(np * (kI / 32));
+        Dev<uint32_t> d_strip_ctrs(ds41::split_strips::kCounterWords);
+        CK(cudaMemset(d_strip_ctrs.p, 0, d_strip_ctrs.n * sizeof(uint32_t)));
         Dev<float>    d_part(np * kH), d_shared(static_cast<size_t>(M) * kH), d_out(static_cast<size_t>(kLayers) * M * kH);
         Dev<int32_t>  d_hot_ei(kE), d_cold_ei(kE), d_cold_eids(kE), d_nhot(1), d_ncold(1), d_nmiss(1);
         Dev<uint32_t> d_wait(1), d_ctrs(16), d_promo(sp::kTp2PromoCtrWords), d_sink(1);
@@ -270,7 +272,7 @@ static int run(int argc, char** argv) {
                 h_tables + l * kE, h_tables + (kLayers + l) * kE, d_hot_ei.p, d_cold_ei.p, d_cold_eids.p,
                 d_nhot.p, d_ncold.p, d_nmiss.p, d_wait.p, nullptr, d_ctrs.p, db, d_seq.p, M, static_cast<uint32_t>(l),
                 tp2::kTp2PhaseDecodeSplit, 0u, 1ull, true, st, h_fault, tp2::kTp2DoorbellFlagRoleMajorSplit, 200000000u,
-                d_hot_act.p, d_step.p));
+                d_hot_act.p, d_step.p, nullptr, 0.0f, d_strip_ctrs.p));
         };
         auto combine = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_canonical_combine_f32(d_shared.p, d_part.p, d_out.p + static_cast<size_t>(l) * M * kH, M, kH, st, true, h_fault));
@@ -282,16 +284,16 @@ static int run(int argc, char** argv) {
                 sp::make_offload_blob_offsets(kI, kH));
             CK(cudaPeekAtLastError());
         };
-        auto phase_a = [&](int l, cudaStream_t st, int stream_level) {
+        auto phase_a = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_a_hot_slots(
                 d_x.p, d_xs.p, d_rows.p + l * np, d_rw.p + l * np, d_slot.p + l * np, d_offs.p + l * (kE + 1), d_active.p + l * kE,
-                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, M, kH, kI, sms, st, true, false, h_fault, stream_level));
+                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, M, kH, kI, sms, st, true, false, h_fault, stream, d_strip_ctrs.p));
         };
-        auto phase_b = [&](int l, cudaStream_t st, int stream_level) {
+        auto phase_b = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_b_cold_pipelined(
                 d_x.p, d_xs.p, d_rows.p + l * np, d_rw.p + l * np, d_slot.p + l * np, d_offs.p + l * (kE + 1), d_active.p + l * kE,
                 d_cold_ei.p, d_ncold.p, h_tables + (kLayers + l) * kE, d_act.p, d_sc.p, d_part.p, d_ctrs.p, db, d_seq.p, d_wait.p,
-                h_fault, M, kH, kI, sms, st, 200000000u, nullptr, d_cold_eids.p, d_cold_act.p, sp::Tp2EarlyPromote{}, stream_level));
+                h_fault, M, kH, kI, sms, st, 200000000u, nullptr, d_cold_eids.p, d_cold_act.p, sp::Tp2EarlyPromote{}, stream));
         };
         auto promote = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_promote_staging_to_resident(
@@ -303,12 +305,12 @@ static int run(int argc, char** argv) {
             CK(cudaPeekAtLastError());
         };
         const size_t w1b = kSlot.raw.w1_bytes;
-        for (int lv : {0, 1, 2}) {
-            const std::string n = " level " + std::to_string(lv);
+        for (int lv : {0, 1}) {
+            const std::string n = " stream " + std::to_string(lv);
             arms.push_back({"stage" + n, [&, lv](int l, cudaStream_t st) { csr_of(l, st); phase_a(l, st, lv); phase_b(l, st, lv); combine(l, st); if (!cold) promote(l, st); }, true});
         }
-        for (int lv : {0, 1, 2}) {
-            const std::string n = " level " + std::to_string(lv);
+        for (int lv : {0, 1}) {
+            const std::string n = " stream " + std::to_string(lv);
             arms.push_back({"csr+W13+W2" + n, [&, lv](int l, cudaStream_t st) { csr_of(l, st); phase_a(l, st, lv); }, false});
         }
         arms.push_back({"csr", [&](int l, cudaStream_t st) { csr_of(l, st); }, false});

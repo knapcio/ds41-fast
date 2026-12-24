@@ -2721,6 +2721,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const size_t mask_bytes = (static_cast<size_t>(std::max(cfg_.max_batch_tokens, 1)) + 3u) & ~static_cast<size_t>(3u);
 
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
+        !alloc_dev_z(&d_tp2_strip_ctrs_,    ds41::split_strips::kCounterWords * sizeof(uint32_t), "d_tp2_strip_ctrs") ||
         !alloc_dev_z(&d_tp2_req_seq_,       sizeof(uint64_t), "d_tp2_req_seq") ||
         !alloc_dev_z(&d_tp2_wait_req_,      sizeof(uint32_t), "d_tp2_wait_req") ||
         !alloc_dev_z(&d_tp2_promo_barrier_, ds41::tp2_split_moe::kTp2PromoCtrWords * sizeof(uint32_t),
@@ -3091,7 +3092,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
         }
     }
 
-    freep(d_tp2_work_ctrs_);
+    freep(d_tp2_work_ctrs_); freep(d_tp2_strip_ctrs_);
     freep(d_tp2_req_seq_);
     freep(d_tp2_wait_req_);
     freep(d_tp2_promo_barrier_);

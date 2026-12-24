@@ -5642,6 +5642,7 @@ private:
 
     // Device scratch buffers for TP=2 Split-MoE (decode + prefill cold bank)
     uint32_t*      d_tp2_work_ctrs_     = nullptr; // [12]: [0..3] hot/dec, [4..7] pf bank 0, [8..11] pf bank 1
+    uint32_t*      d_tp2_strip_ctrs_    = nullptr; // [split_strips::kCounterWords], for DS41_TP2_DECODE_STREAM
     uint64_t*      d_tp2_req_seq_       = nullptr; // [1]
     uint32_t*      d_tp2_wait_req_      = nullptr; // [1]
     uint32_t*      d_tp2_promo_barrier_ = nullptr; // [kTp2PromoCtrWords]

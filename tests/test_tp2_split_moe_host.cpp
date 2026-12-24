@@ -713,10 +713,11 @@ static void test_wave_b2_source_wiring_invariants() {
     const std::string strips = read_file_text("include/ds41_split_strips.cuh");
     CHECK(strips.find("slot_ref_address(") != std::string::npos && strips.find("slot_ref_is_compact(") != std::string::npos);
 
-    // DS41_TP2_DECODE_STREAM: phase A and the pipelined phase B take the register-fed W2 under the same condition.
-    CHECK(sp::parse_tp2_decode_stream_env(nullptr) == sp::kTp2DecodeStreamDefault);
-    CHECK(sp::parse_tp2_decode_stream_env("0") == 0 && sp::parse_tp2_decode_stream_env("1") == 1);
-    CHECK(sp::parse_tp2_decode_stream_env("9") == 2 && sp::parse_tp2_decode_stream_env("-1") == 0);
+    // DS41_TP2_DECODE_STREAM: phase A and the pipelined phase B read from registers under the same condition.
+    CHECK(sp::parse_tp2_decode_stream_env(nullptr) == sp::kTp2DecodeStreamDefault && sp::parse_tp2_decode_stream_env("") == sp::kTp2DecodeStreamDefault);
+    CHECK(!sp::parse_tp2_decode_stream_env("0") && sp::parse_tp2_decode_stream_env("1"));
+    CHECK(s26_src.find("cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_)") != std::string::npos); // the CSR step clears the words
+    CHECK(s26_src.find("env_tp2_decode_stream(), d_tp2_strip_ctrs_)") != std::string::npos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pa_pos) < pb_pos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pbp_pos) != std::string::npos);
     CHECK(ds41::split_strips::supports(1152, 23, 5120) && !ds41::split_strips::supports(1152, 24, 5120) && ds41::split_strips::supports(2304, 1, 5120));

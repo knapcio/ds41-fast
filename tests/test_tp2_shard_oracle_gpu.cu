@@ -835,14 +835,21 @@ static void run_compact_slot_tests(int sm_count) {
     DevBuf<uint8_t> d_x(kMaxM * kH), d_xs(kMaxM * kKbH);
     DevBuf<uint8_t> d_act(kMaxM * kTopK * kI), d_sc(kMaxM * kTopK * kKbI);
     DevBuf<float>   d_partials(kMaxM * kTopK * kH), d_out(kMaxM * kH);
-    DevBuf<uint32_t> d_ctrs(4);
+    DevBuf<uint32_t> d_ctrs(4), d_strip_ctrs(ds41::split_strips::kCounterWords);
+    d_strip_ctrs.zero();
+    // For a decode pass with DS41_TP2_DECODE_STREAM. The CSR step clears the same words.
+    auto clear_counters = [&] {
+        d_ctrs.zero();
+        CHECK_CUDA(cudaMemset(d_strip_ctrs.p, 0, ds41::split_strips::kMaxGroups * sizeof(uint32_t)));
+    };
     std::vector<uint8_t> x(d_x.n), xs(d_xs.n);
     for (auto& v : x) v = static_cast<uint8_t>(rng() & 0xBFu);
     for (auto& v : xs) v = static_cast<uint8_t>(122u + rng() % 6u);
     d_x.upload(x);
     d_xs.upload(xs);
 
-    for (int M : {4, kMaxM}) { // the M8/M16 kernels, then the M32 ones
+    // Up to 8 rows per expert, more than one tile of the strips, and the M32 kernels.
+    for (int M : {4, 8, 23, kMaxM}) {
         const HostCsr csr = make_canonical_csr(M, kTestE, kTopK, rng);
         DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size()), d_nact(1);
         DevBuf<int32_t> d_ei(csr.active_exp.size());
@@ -854,29 +861,50 @@ static void run_compact_slot_tests(int sm_count) {
         d_slot.upload(csr.slot); d_rw.upload(csr.rw); d_nact.upload({csr.active});
 
         const size_t n_part = static_cast<size_t>(M) * kTopK * kH, n_out = static_cast<size_t>(M) * kH;
-        std::vector<float> partials[2], out[2];
-        for (int compact = 0; compact < 2; ++compact) {
+        std::vector<float> ref_partials, ref_out;
+        for (int variant = 0; variant < 4; ++variant) {
+            const bool compact = (variant & 1) != 0;
+            const bool stream  = variant >= 2;
             const uint8_t* const* slots = compact ? d_refs_compact.p : d_refs_raw.p;
-            d_ctrs.zero(); d_partials.fill_byte(0xFF); d_out.fill_byte(0xFF);
+            clear_counters(); d_partials.fill_byte(0xFF); d_out.fill_byte(0xFF); d_act.fill_byte(0xFF); d_sc.fill_byte(0xFF);
             CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, slots,
                 d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
-                /*is_cold=*/false, d_fault.p));
+                /*is_cold=*/false, d_fault.p, stream, d_strip_ctrs.p));
             CHECK_CUDA(sp::launch_tp2_prefill_w2_wave_accum_slots(
                 d_act.p, d_sc.p, d_offs.p, d_act_e.p, csr.active, slots, d_rows.p, d_slot.p, nullptr, d_out.p,
                 M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true, /*is_cold=*/false, d_fault.p));
             CHECK_CUDA(cudaDeviceSynchronize());
-            partials[compact] = d_partials.download(n_part);
-            out[compact]      = d_out.download(n_out);
+            const std::vector<float> partials = d_partials.download(n_part), out = d_out.download(n_out);
+            if (variant == 0) {
+                size_t n_live = 0;
+                for (float v : partials) n_live += std::isfinite(v) && v != 0.0f;
+                CHECK_TRUE(n_live > n_part / 2, "the raw reference must hold real values");
+                ref_partials = partials;
+                ref_out      = out;
+            }
+            CHECK_TRUE(count_bit_diffs_f32(ref_partials, partials, n_part) == 0,
+                       "decode from raw and compact slots, staged and streamed, must match at 0-ULP");
+            CHECK_TRUE(count_bit_diffs_f32(ref_out, out, n_out) == 0,
+                       "prefill wave W2 from compact slots must match raw slots at 0-ULP");
         }
         CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "compact slot kernels must not fault");
-        size_t n_live = 0;
-        for (float v : partials[0]) n_live += std::isfinite(v) && v != 0.0f;
-        CHECK_TRUE(n_live > n_part / 2, "the raw reference must hold real values");
-        CHECK_TRUE(count_bit_diffs_f32(partials[0], partials[1], n_part) == 0,
-                   "decode from compact slots must match raw slots at 0-ULP");
-        CHECK_TRUE(count_bit_diffs_f32(out[0], out[1], n_out) == 0,
-                   "prefill wave W2 from compact slots must match raw slots at 0-ULP");
+
+        // A slot that is missing latches the fault, and the pass ends.
+        std::vector<const uint8_t*> refs_hole = refs_compact;
+        refs_hole[csr.active_exp[1]] = nullptr;
+        DevBuf<const uint8_t*> d_refs_hole(kE);
+        d_refs_hole.upload(refs_hole);
+        for (bool stream : {false, true}) {
+            clear_counters(); d_fault.zero();
+            CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
+                d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, d_refs_hole.p,
+                d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
+                /*is_cold=*/false, d_fault.p, stream, d_strip_ctrs.p));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultIoError, "a missing slot must latch the fault");
+        }
+        d_fault.zero();
     }
 
     CHECK_CUDA(cudaFreeHost(h_db));

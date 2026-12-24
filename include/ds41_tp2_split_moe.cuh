@@ -266,20 +266,17 @@ inline constexpr bool tp2_should_use_w1w3_m32(int M, bool decode_m32_enabled) no
     return (M >= kTp2PrefillW13M32MinM) || (decode_m32_enabled && M >= kTp2DecodeW13M32MinM);
 }
 
-// DS41_TP2_DECODE_STREAM, how a decode pass reads its experts:
-//   0  W1/W3 and W2 staged in shared memory, resident weights with the evict_last hint
-//   1  W2 straight into registers in strips (ds41_split_strips.cuh)
-//   2  also: resident W1/W3 with the evict_first hint and two blocks per SM instead of four
-inline constexpr int kTp2DecodeStreamDefault = 0;
+// DS41_TP2_DECODE_STREAM=1: a decode pass of up to 23 rows reads its experts straight into registers in address order
+// (ds41_split_strips.cuh): the resident ones in one launch, and W2 of the cold ones. 0: staged in shared memory.
+inline constexpr bool kTp2DecodeStreamDefault = false;
 
-inline int parse_tp2_decode_stream_env(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return kTp2DecodeStreamDefault;
-    return std::min(std::max(std::atoi(v), 0), 2);
+inline bool parse_tp2_decode_stream_env(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' ? kTp2DecodeStreamDefault : v[0] != '0';
 }
 
-inline int env_tp2_decode_stream() noexcept {
-    static const int level = parse_tp2_decode_stream_env(std::getenv("DS41_TP2_DECODE_STREAM"));
-    return level;
+inline bool env_tp2_decode_stream() noexcept {
+    static const bool on = parse_tp2_decode_stream_env(std::getenv("DS41_TP2_DECODE_STREAM"));
+    return on;
 }
 
 // Mode A vs Mode B promotion epilogue launch plan (100% CUDA-Graph safe).
@@ -1396,7 +1393,8 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const uint8_t** __restrict__ d_hot_active_ptrs = nullptr, // [384] cudaMalloc device-side hot slot ptrs
     uint64_t* __restrict__ d_step_id_dev = nullptr,           // [1] cudaMalloc monotonic step_id (CUDA Graph safe)
     ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
-    float cold_shield_tau = 0.0f                              // threshold of this layer
+    float cold_shield_tau = 0.0f,                             // threshold of this layer
+    uint32_t* __restrict__ d_strip_ctrs = nullptr             // [split_strips::kCounterWords] (nullable)
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1404,6 +1402,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     if (d_work_ctrs != nullptr && tid < 4) {
         d_work_ctrs[tid] = 0u;
     }
+    if (d_strip_ctrs != nullptr && tid < ds41::split_strips::kMaxGroups) d_strip_ctrs[tid] = 0u;
     if (d_tok_cold_mask != nullptr) {
         for (int tok = tid; tok < M; tok += 256) {
             d_tok_cold_mask[tok] = 0u;
@@ -3758,9 +3757,11 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     const uint8_t** d_hot_active_ptrs = nullptr,
     uint64_t* d_step_id_dev = nullptr,
     ds41::cold_shield::Rows* d_cold_shield = nullptr,
-    float cold_shield_tau = 0.0f
+    float cold_shield_tau = 0.0f,
+    uint32_t* d_strip_ctrs = nullptr
 ) noexcept {
     if (d_cold_shield != nullptr && M > ds41::cold_shield::kMaxPassRows) return cudaErrorInvalidValue;
+    static_assert(ds41::split_strips::kMaxGroups <= 256); // one thread per word
     rt_tp2_split_hot_cold_csr_kernel<<<1, 256, 0, stream>>>(
         d_active_exp, d_expert_offs, d_expert_rows, d_pair_slot, d_num_active,
         d_hot_w2_ptrs, d_cold_slot_ptrs,
@@ -3769,7 +3770,7 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
         d_tok_cold_mask, d_work_ctrs, doorbell, d_req_seq_state,
         M, layer, phase_kind, bank_half, step_id, always_notify_lru,
         d_fault_out, doorbell_flags, max_backpressure_spins,
-        d_hot_active_ptrs, d_step_id_dev, d_cold_shield, cold_shield_tau);
+        d_hot_active_ptrs, d_step_id_dev, d_cold_shield, cold_shield_tau, d_strip_ctrs);
     return cudaPeekAtLastError();
 }
 
@@ -3910,12 +3911,19 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     bool dev_ptr_table = false,
     bool is_cold = false,
     uint32_t* d_fault_out = nullptr,
-    int decode_stream = env_tp2_decode_stream()
+    bool decode_stream = env_tp2_decode_stream(),
+    uint32_t* d_strip_ctrs = nullptr // [split_strips::kCounterWords], cleared by the CSR step; null: no single launch
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
-    const bool strips = decode_stream >= 1 && d_work_ctrs != nullptr && ds41::split_strips::supports(inter_rank, M, H);
+    if (decode_stream && dev_ptr_table && d_work_ctrs != nullptr && d_strip_ctrs != nullptr &&
+        ds41::split_strips::supports(inter_rank, M, H)) {
+        return ds41::split_strips::launch_split_experts(
+            {d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_pair_slot, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
+             d_hot_slot_ptrs, d_act_fp8, d_act_scale, d_partials, d_work_ctrs, d_strip_ctrs, d_fault_out, blob_offs},
+            sm_count, stream);
+    }
     auto dispatch = [&](auto is_cold_tag, auto dev_tbl_tag) -> cudaError_t {
         constexpr bool kIsCold = decltype(is_cold_tag)::value;
         constexpr bool kDevTbl = decltype(dev_tbl_tag)::value;
@@ -3928,7 +3936,7 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, H, inter_rank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr,
                 d_fault_out, blob_offs);
         } else {
-            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * (decode_stream >= 2 ? 2 : Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm);
+            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
             rt_tp2_split_w1w3_kernel<true, kIsCold, kDevTbl><<<grid_w1, 128, 0, stream>>>(
                 d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
                 d_hot_ei_map, d_num_hot,
@@ -3940,11 +3948,6 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
         cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
 
-        if (strips) {
-            return ds41::split_strips::launch_split_w2_strips(
-                d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot, d_hot_slot_ptrs, kDevTbl,
-                d_expert_rows, d_pair_slot, d_partials, d_work_ctrs + 1, d_fault_out, blob_offs, sm_count, stream);
-        }
         const bool use_m32 = (M >= 24);
         const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
             (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
@@ -4306,7 +4309,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     const int32_t* d_cold_eids = nullptr,
     const uint8_t** d_cold_active_ptrs = nullptr,
     const Tp2EarlyPromote& early = Tp2EarlyPromote{},
-    int decode_stream = env_tp2_decode_stream()
+    bool decode_stream = env_tp2_decode_stream()
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     // Unlike the waits, the early promotion has no fallback for a missing word.
@@ -4326,7 +4329,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     if (err != cudaSuccess) return err;
 
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
-    const bool strips = decode_stream >= 1 && d_work_ctrs != nullptr && ds41::split_strips::supports(inter_rank, M, H);
+    const bool strips = decode_stream && d_work_ctrs != nullptr && ds41::split_strips::supports(inter_rank, M, H);
     if (use_w13_m32) {
         const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3M32CtasPerSm;
         if (use_dev_tbl) {
@@ -4382,9 +4385,10 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     if (err != cudaSuccess) return err;
 
     if (strips) {
-        return ds41::split_strips::launch_split_w2_strips(
-            d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold, compute_ptrs, use_dev_tbl,
-            d_expert_rows, d_pair_slot, d_partials, d_work_ctrs + 3, d_fault_out, blob_offs, sm_count, stream);
+        const ds41::split_strips::Pass w2{
+            nullptr, nullptr, d_expert_rows, nullptr, d_pair_slot, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+            compute_ptrs, d_act_fp8, d_act_scale, d_partials, d_work_ctrs + 3, nullptr, d_fault_out, blob_offs};
+        return ds41::split_strips::launch_split_w2_strips(w2, use_dev_tbl, sm_count, stream);
     }
     const bool use_m32 = (M >= 24);
     const int grid_w2 = (sm_count > 0 ? sm_count : 48) *

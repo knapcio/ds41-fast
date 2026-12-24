@@ -370,7 +370,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
                 doorbell_flags, 200000000u,
                 d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_,
-                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id)),
+                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
@@ -382,7 +382,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
                 d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                 d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
-                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
+                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_,
+                ds41::tp2_split_moe::env_tp2_decode_stream(), d_tp2_strip_ctrs_),
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }

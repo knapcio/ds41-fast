@@ -1,19 +1,25 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_split_strips.cuh: W2 of the routed experts in a decode pass, for the two widths that stream experts from
-//   the SSD (1,152 columns with two ranks, 2,304 with one), 0-ULP equal to rt_tp2_split_w2_partials_kernel.
+// include/ds41_split_strips.cuh: the routed experts of a decode pass for the two widths that stream them from the SSD
+//   (1,152 columns with two ranks, 2,304 with one), 0-ULP equal to rt_tp2_split_w1w3_kernel followed by
+//   rt_tp2_split_w2_partials_kernel.
 //
 // A pass reads 10 to 60 experts per layer once, far more than the 24 MiB L2 holds, so DRAM sets the time. One GB10
-// streams 255 to 260 GB/s if few, large, contiguous pieces are outstanding, and 160 to 220 GB/s otherwise. Therefore:
-//   - A block computes 32 output columns, a warp eight of them (a strip). Weights go straight into registers, never
-//     through shared memory: lane 4g + t loads blocks t, t + 4, ... (16 bytes each) of row g, and four shuffles turn the
-//     blocks of four lanes into the B fragments of four multiplications.
-//   - One barrier per step. Right behind it the four warps ask for the next 32 whole rows together, then they multiply
-//     those that the step before has asked for. Blocks take the pieces in address order.
+// streams 255 to 260 GB/s if about 2 MB in few contiguous pieces are outstanding, and 160 to 220 GB/s if many warps read
+// scattered lines. Therefore:
+//   - A warp computes strips of eight output columns. Weights go straight into registers, never through shared memory:
+//     lane 4g + t loads blocks t, t + 4, ... (16 bytes each) of row g, and four shuffles turn the blocks of four lanes
+//     into the B fragments of four multiplications.
+//   - The four warps of a block ask for one contiguous piece together, right behind a barrier: 32 whole rows of W2, or
+//     eight whole rows of W1 and of W3. Blocks take the pieces in address order.
 //   - Two blocks per SM. More of them only make DRAM slower.
-//   - All weights carry the evict_first hint: the activations and partials that the next kernels read stay in the L2.
+//   - All weights carry the evict_first hint: the activations and partials that are read next stay in the L2.
 // Per output value the multiplications and their order (ascending blocks) are the same, so the bits are.
+//
+//   rt_split_experts_kernel     W1, W3, SwiGLU, quantization and W2 in one launch: the first pieces of W2 are read while
+//                               the last ones of W1 and W3 are multiplied. For resident experts.
+//   rt_split_w2_strips_kernel   W2 alone. For cold experts, whose W2 comes from the drive after W1 and W3.
 // ============================================================================
 
 #include "ds41_tp2_compact_slot.hpp"
@@ -31,8 +37,13 @@ namespace ds41::split_strips {
 inline constexpr int kMaxGroups = 138; // expert row groups of one pass: 23 rows with six experts each
 inline constexpr int kTileCols  = 32;  // one strip per warp
 inline constexpr int kCtasPerSm = 2;
+inline constexpr int kRowsAll   = 8;   // one launch: rows of the A tile for the three matrices. Experts with more take more tasks.
 
-// W2: rows of the A tile, so that two of them per block and two blocks fit into one SM.
+// Words of the counter buffer behind the caller's own: per row group the 32-column tiles of the activations that are
+// ready (zero at the start of a pass), then per such tile the strips that are done (starts at zero, a pass adds four).
+inline constexpr int kCounterWords = kMaxGroups + kMaxGroups * (2304 / 32);
+
+// W2 alone: rows of the A tile, so that two of them per block and two blocks fit into one SM.
 template <int K_DIM> inline constexpr int kRowsW2 = K_DIM == 1152 ? 16 : 8;
 
 struct Group {            // some rows of one expert
@@ -199,90 +210,128 @@ struct GroupTable {
 
 } // namespace detail
 
-// W2: act -> partials.
-template <int K_DIM, bool DEV_PTR_TABLE>
-__global__ __launch_bounds__(128, kCtasPerSm)
-void rt_split_w2_strips_kernel(
-    const uint8_t* __restrict__ act_fp8,              // [M*6, K_DIM]
-    const uint8_t* __restrict__ act_scale,            // [M*6, K_DIM/32]
-    const int32_t* __restrict__ expert_offs,          // [n_act + 1]
-    const int32_t* __restrict__ active_exp,           // [n_act]
-    const int32_t* __restrict__ ei_map,               // [num_subset] (nullable)
-    const int32_t* __restrict__ d_num_subset,         // [1]
-    const uint8_t* const* __restrict__ slot_ptrs,     // [384], __ldg if DEV_PTR_TABLE else ld.acquire.sys
-    const int32_t* __restrict__ expert_rows,          // [M*6]
-    const uint8_t* __restrict__ pair_slot,            // [M*6] in {0..5}
-    float* __restrict__ d_partials,                   // [M*6, H] indexed by (tok * 6 + slot)
-    int H,
-    uint32_t* __restrict__ work_ctr,                  // [1], zero
-    uint32_t* __restrict__ d_fault_out,               // [1] (nullable)
-    size_t raw_off_w2,
-    size_t raw_off_s2
-) {
-    using namespace detail;
-    constexpr int    kBlks     = K_DIM / 32; // 36 or 72
-    constexpr int    kChunks   = kBlks / 36;
-    constexpr int    kRows     = kRowsW2<K_DIM>;
-    constexpr auto   kPacked   = ds41::tp2::compact_slot_layout(K_DIM);
-    static_assert(kPacked.w2_split == static_cast<uint32_t>(kChunks));
+// The inputs and outputs of a pass. Unused members are null.
+struct Pass {
+    const uint8_t* x_fp8;                // [M, H]
+    const uint8_t* x_scale;              // [M, H/32]
+    const int32_t* expert_rows;          // [M*6]
+    const float*   pair_rw;              // [M*6]
+    const uint8_t* pair_slot;            // [M*6] in {0..5}
+    const int32_t* expert_offs;          // [n_act + 1]
+    const int32_t* active_exp;           // [n_act]
+    const int32_t* ei_map;               // [num_subset] (nullable)
+    const int32_t* d_num_subset;         // [1]
+    const uint8_t* const* slot_ptrs;     // [384], __ldg if DEV_PTR_TABLE else ld.acquire.sys
+    uint8_t*       act_fp8;              // [M*6, I]
+    uint8_t*       act_scale;            // [M*6, I/32]
+    float*         d_partials;           // [M*6, H] indexed by (tok * 6 + slot)
+    uint32_t*      work_ctr;             // [1] or [2], zero
+    uint32_t*      counters;             // [kCounterWords], see there
+    uint32_t*      d_fault_out;          // [1] (nullable)
+    ds41::tp::OffloadBlobOffsets raw;
+};
 
-    const int n_sub = *d_num_subset;
-    if (n_sub <= 0) return;
+namespace detail {
 
+__device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+// Loads that skip the L1: another block has written the data during this launch.
+__device__ __forceinline__ uint4 ld_cg_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ uint32_t ld_cg_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ float ld_cg_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ void st_partial(float* p, float x, float y, uint64_t pol) {
+    asm volatile("st.global.cg.L2::cache_hint.v2.f32 [%0], {%1,%2}, %3;" :: "l"(p), "f"(x), "f"(y), "l"(pol) : "memory");
+}
+
+struct Task {
+    int            group;
+    int            col;    // first of the eight output columns
+    const uint8_t* slot;   // address without the tag
+    bool           packed;
+};
+__device__ __forceinline__ Task open_task(const GroupTable& groups, int group, int col) {
+    const uint8_t* const ref = groups[group].slot;
+    return Task{group, col, ds41::tp2::slot_ref_address(ref), ds41::tp2::slot_ref_is_compact(ref)};
+}
+
+// ---- W2: act -> partials --------------------------------------------------------------------------------------------
+template <int K_DIM, int kRows>
+struct SharedW2 {
     struct Rows { // the rows of one group
-        uint4    a[kRows][kBlks * 2];
-        uint32_t sf[kRows][kBlks / 4];
+        uint4    a[kRows][K_DIM / 16];
+        uint32_t sf[kRows][K_DIM / 128];
         int32_t  pair[kRows]; // tok * 6 + slot
     };
-    __shared__ __align__(16) Rows  sm_rows[2];
-    __shared__ __align__(16) GroupTable groups;
-    __shared__ int32_t sm_next[2];
+    Rows    rows[2];
+    int32_t next[2];
+};
+
+// Runs in every thread of the block. kLive: this launch writes the activations, `ready[group]` counts their tiles.
+template <int K_DIM, int kRows, bool kLive>
+__device__ __forceinline__ void run_w2(
+    const Pass& p, const GroupTable& groups, int n_groups, SharedW2<K_DIM, kRows>& sm, uint32_t* work_ctr, const uint32_t* ready
+) {
+    constexpr int  kBlks   = K_DIM / 32; // 36 or 72
+    constexpr int  kChunks = kBlks / 36;
+    constexpr auto kPacked = ds41::tp2::compact_slot_layout(K_DIM);
+    static_assert(kPacked.w2_split == static_cast<uint32_t>(kChunks));
+    using Rows = typename SharedW2<K_DIM, kRows>::Rows;
 
     const int  tid = static_cast<int>(threadIdx.x);
     const Lane at{tid >> 5, tid & 31, (tid & 31) >> 2, tid & 3};
     const uint64_t el = evict_last_pol(), ef = evict_first_pol();
-    const int  tiles = H / kTileCols;
-    const int  total = groups.read<kRows, DEV_PTR_TABLE>(
-        n_sub, expert_offs, active_exp, ei_map, slot_ptrs, d_fault_out) * tiles;
+    const int  H = p.raw.hidden, tiles = H / kTileCols, total = n_groups * tiles;
 
-    struct Task {
-        int            group, col; // `col`: first of the eight output columns of this warp
-        const uint8_t* slot;       // address without the tag
-        bool           packed;
-    };
-    auto open = [&](int task) {
-        const int group = task / tiles;
-        const uint8_t* const ref = groups[group].slot;
-        return Task{group, (task - group * tiles) * kTileCols + at.warp * 8, ds41::tp2::slot_ref_address(ref),
-                    ds41::tp2::slot_ref_is_compact(ref)};
-    };
+    auto open = [&](int task) { return open_task(groups, task / tiles, (task % tiles) * kTileCols + at.warp * 8); };
     auto scales = [&](const Task& k, int kc) { // every 36 blocks have a packed row of their own
         const size_t row = static_cast<size_t>(k.col + at.g);
         return ScaleRow{k.packed ? k.slot + kPacked.off_s2 + (row * kChunks + kc) * ds41::tp2::kPackedRowBytesW2
-                                 : k.slot + raw_off_s2 + row * kBlks + kc * 36, 0, k.packed};
+                                 : k.slot + p.raw.off_s2 + row * kBlks + kc * 36, 0, k.packed};
     };
     auto issue = [&](const Task& k, Chunk<9> (&strip)[kChunks]) {
         const uint4* const row = reinterpret_cast<const uint4*>(
-            k.slot + (k.packed ? kPacked.off_w2 : raw_off_w2) + static_cast<size_t>(k.col + at.g) * (K_DIM / 2));
+            k.slot + (k.packed ? kPacked.off_w2 : p.raw.off_w2) + static_cast<size_t>(k.col + at.g) * (K_DIM / 2));
         #pragma unroll
         for (int kc = 0; kc < kChunks; ++kc) issue_chunk(strip[kc], row + kc * 36, scales(k, kc), at, ef);
     };
     auto stage_rows = [&](int group, Rows& to) {
         const Group& s = groups[group];
+        if constexpr (kLive) { // the writers never wait, so this ends; after a second something is broken
+            for (int tries = 0; ld_acquire_gpu_u32(ready + group) != static_cast<uint32_t>(kBlks); ++tries) {
+                if (tries > 5000000) {
+                    if (p.d_fault_out != nullptr) ds41::tp2::abi_dev_atomic_or_sys_u32(p.d_fault_out, ds41::tp2::kTp2FaultTimeout);
+                    break;
+                }
+                __nanosleep(100);
+            }
+        }
         const int end = s.rows <= 8 ? 8 : kRows;
         for (int u = tid; u < end * kBlks * 2; u += 128) {
             const int r = u / (kBlks * 2), c = u - r * (kBlks * 2);
-            to.a[r][c ^ (r & 7)] = r < s.rows
-                ? __ldg(reinterpret_cast<const uint4*>(act_fp8 + static_cast<size_t>(s.p0 + r) * K_DIM) + c)
-                : make_uint4(0u, 0u, 0u, 0u);
+            const uint4* const from = reinterpret_cast<const uint4*>(p.act_fp8 + static_cast<size_t>(s.p0 + r) * K_DIM) + c;
+            to.a[r][c ^ (r & 7)] = r >= s.rows ? make_uint4(0u, 0u, 0u, 0u) : kLive ? ld_cg_u4(from) : __ldg(from);
         }
         for (int u = tid; u < end * (kBlks / 4); u += 128) {
             const int r = u / (kBlks / 4), c = u - r * (kBlks / 4);
-            to.sf[r][c] = r < s.rows
-                ? __ldg(reinterpret_cast<const uint32_t*>(act_scale + static_cast<size_t>(s.p0 + r) * kBlks) + c)
-                : 0x7F7F7F7Fu;
+            const uint32_t* const from = reinterpret_cast<const uint32_t*>(p.act_scale + static_cast<size_t>(s.p0 + r) * kBlks) + c;
+            to.sf[r][c] = r >= s.rows ? 0x7F7F7F7Fu : kLive ? ld_cg_u32(from) : __ldg(from);
         }
-        if (tid < s.rows) to.pair[tid] = __ldg(expert_rows + s.p0 + tid) * 6 + __ldg(pair_slot + s.p0 + tid);
+        if (tid < s.rows) to.pair[tid] = __ldg(p.expert_rows + s.p0 + tid) * 6 + __ldg(p.pair_slot + s.p0 + tid);
     };
     auto multiply = [&](const Task& k, const Rows& in, const Chunk<9> (&strip)[kChunks]) {
         const int rows = groups[k.group].rows;
@@ -292,15 +341,9 @@ void rt_split_w2_strips_kernel(
             multiply_chunk<9, kBlks * 2, kBlks / 4>(
                 acc, strip[kc], scales(k, kc), k.slot + kPacked.off_wide, &in.a[0][kc * 72], &in.sf[0][kc * 9], rows <= 8, at);
         }
-        auto store = [&](int r, float x, float y) {
-            if (r < rows) {
-                asm volatile("st.global.cg.L2::cache_hint.v2.f32 [%0], {%1,%2}, %3;"
-                             :: "l"(d_partials + static_cast<size_t>(in.pair[r]) * H + k.col + 2 * at.t), "f"(x), "f"(y), "l"(el)
-                             : "memory");
-            }
-        };
-        store(at.g, acc[0], acc[1]);
-        store(at.g + 8, acc[2], acc[3]);
+        float* const out = p.d_partials + k.col + 2 * at.t;
+        if (at.g < rows)     st_partial(out + static_cast<size_t>(in.pair[at.g]) * H, acc[0], acc[1], el);
+        if (at.g + 8 < rows) st_partial(out + static_cast<size_t>(in.pair[at.g + 8]) * H, acc[2], acc[3], el);
     };
 
     // The first two tasks of a block are fixed, the counter hands out the others.
@@ -308,13 +351,13 @@ void rt_split_w2_strips_kernel(
     if (first >= total) return;
     Chunk<9> buf[2][kChunks];
     Task     cur  = open(first);
-    int      half = 0; // cur's half of `sm_rows`
+    int      half = 0; // cur's half of `sm.rows`
     issue(cur, buf[0]);
-    stage_rows(cur.group, sm_rows[0]);
-    if (tid == 0) sm_next[0] = first + grid;
+    stage_rows(cur.group, sm.rows[0]);
+    if (tid == 0) sm.next[0] = first + grid;
     auto step = [&](int i) { // multiplies `cur` from buf[i] and fetches its successor
         __syncthreads();
-        const int  next = sm_next[i];
+        const int  next = sm.next[i];
         const bool more = next < total;
         Task       nxt  = cur;
         uint32_t   got  = 0u;
@@ -325,39 +368,207 @@ void rt_split_w2_strips_kernel(
             if (tid == 0) got = atomicAdd(work_ctr, 1u);
             if (nxt.group != cur.group) {
                 to = half ^ 1;
-                stage_rows(nxt.group, sm_rows[to]);
+                stage_rows(nxt.group, sm.rows[to]);
             }
         }
-        multiply(cur, sm_rows[half], buf[i]);
+        multiply(cur, sm.rows[half], buf[i]);
         if (!more) return false;
         cur  = nxt;
         half = to;
-        if (tid == 0) sm_next[i ^ 1] = 2 * grid + static_cast<int32_t>(got);
+        if (tid == 0) sm.next[i ^ 1] = 2 * grid + static_cast<int32_t>(got);
         return true;
     };
     while (step(0) && step(1)) {}
 }
 
-// `dev_ptr_table`: the pointer table is in device memory, not written by the host while kernels run.
-inline cudaError_t launch_split_w2_strips(
-    const uint8_t* act_fp8, const uint8_t* act_scale, const int32_t* expert_offs, const int32_t* active_exp,
-    const int32_t* ei_map, const int32_t* d_num_subset, const uint8_t* const* slot_ptrs, bool dev_ptr_table,
-    const int32_t* expert_rows, const uint8_t* pair_slot, float* d_partials, uint32_t* work_ctr, uint32_t* d_fault_out,
-    const ds41::tp::OffloadBlobOffsets& raw, int sm_count, cudaStream_t stream
-) noexcept {
-    const int grid = (sm_count > 0 ? sm_count : 48) * kCtasPerSm;
-    auto launch = [&](auto k_dim, auto dev_table) {
-        rt_split_w2_strips_kernel<decltype(k_dim)::value, decltype(dev_table)::value><<<grid, 128, 0, stream>>>(
-            act_fp8, act_scale, expert_offs, active_exp, ei_map, d_num_subset, slot_ptrs, expert_rows, pair_slot,
-            d_partials, raw.hidden, work_ctr, d_fault_out, raw.off_w2, raw.off_s2);
+// ---- W1, W3, SwiGLU and quantization: x -> act -----------------------------------------------------------------------
+struct SharedW13 {
+    uint4    a[kRowsAll][320];
+    uint32_t sf[kRowsAll][40];
+    float    acc[2][32][4];
+    int32_t  next[2];
+};
+
+// A task is one strip with whole rows, 20 KiB of W1 and 20 KiB of W3. Every warp holds a quarter of the input range of
+// both and multiplies when the accumulators of the quarter below have arrived. The scale of 32 columns needs four tasks:
+// each leaves its floats in the row of `d_partials` that W2 fills later, and the last of the four quantizes them.
+template <int I>
+__device__ __forceinline__ void run_w13(
+    const Pass& p, const GroupTable& groups, int n_groups, SharedW13& sm, uint32_t* work_ctr, uint32_t* ready, uint32_t* strips_done
+) {
+    constexpr int  kH = 5120, kBlks = kH / 32, kWarps = 4, kN = kBlks / (4 * kWarps), kStrips = I / 8, kTiles = I / kTileCols;
+    constexpr auto kPacked = ds41::tp2::compact_slot_layout(I);
+
+    const int  tid = static_cast<int>(threadIdx.x);
+    const Lane at{tid >> 5, tid & 31, (tid & 31) >> 2, tid & 3};
+    const uint64_t el = evict_last_pol(), ef = evict_first_pol();
+    const int  total = n_groups * kStrips, first = static_cast<int>(blockIdx.x), grid = static_cast<int>(gridDim.x);
+    if (first >= total) return;
+
+    // The quarter of W1 and of W3 that this warp holds: two apart, so both chains run at the same time.
+    const int quarter[2] = {at.warp, (at.warp + 2) & 3};
+    auto open = [&](int task) { return open_task(groups, task / kStrips, (task % kStrips) * 8); };
+    auto scales = [&](const Task& k, int mat) {
+        const size_t row = static_cast<size_t>(k.col + at.g);
+        return ScaleRow{k.packed ? k.slot + (mat ? kPacked.off_s3 : kPacked.off_s1) + row * ds41::tp2::kPackedRowBytesW13
+                                 : k.slot + (mat ? p.raw.off_s3 : p.raw.off_s1) + row * kBlks, quarter[mat] * kN, k.packed};
     };
-    auto width = [&](auto k_dim) {
-        if (dev_ptr_table) launch(k_dim, std::true_type{});
-        else               launch(k_dim, std::false_type{});
+    Chunk<kN> w1, w3;
+    auto issue = [&](const Task& k) {
+        const size_t row = static_cast<size_t>(k.col + at.g) * (kH / 2);
+        issue_chunk(w1, reinterpret_cast<const uint4*>(k.slot + p.raw.off_w1 + row) + quarter[0] * 4 * kN, scales(k, 0), at, ef);
+        issue_chunk(w3, reinterpret_cast<const uint4*>(k.slot + p.raw.off_w3 + row) + quarter[1] * 4 * kN, scales(k, 1), at, ef);
     };
-    if (raw.inter_per_rank == 1152) width(std::integral_constant<int, 1152>{});
-    else                            width(std::integral_constant<int, 2304>{});
+    auto stage_rows = [&](int group) {
+        const Group& s = groups[group];
+        for (int u = tid; u < s.rows * kBlks * 2; u += 128) {
+            const int r = u / (kBlks * 2), c = u - r * (kBlks * 2);
+            sm.a[r][c ^ (r & 7)] = __ldg(reinterpret_cast<const uint4*>(
+                p.x_fp8 + static_cast<size_t>(__ldg(p.expert_rows + s.p0 + r)) * kH) + c);
+        }
+        for (int u = tid; u < s.rows * (kBlks / 4); u += 128) {
+            const int r = u / (kBlks / 4), c = u - r * (kBlks / 4);
+            sm.sf[r][c] = __ldg(reinterpret_cast<const uint32_t*>(
+                p.x_scale + static_cast<size_t>(__ldg(p.expert_rows + s.p0 + r)) * kBlks) + c);
+        }
+    };
+    auto multiply = [&](const Task& k, int mat, const Chunk<kN>& b) {
+        const int q = quarter[mat];
+        float acc[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[c] = q > 0 ? sm.acc[mat][at.lane][c] : 0.0f;
+        multiply_chunk<kN, kBlks * 2, kBlks / 4>(
+            acc, b, scales(k, mat), k.slot + kPacked.off_wide, &sm.a[0][q * 8 * kN], &sm.sf[0][q * kN], true, at);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) sm.acc[mat][at.lane][c] = acc[c];
+    };
+    // Row r of a group keeps its floats in the partials of its own pair: nothing else touches them before W2 of the group.
+    auto float_row = [&](const Group& s, int r) {
+        return p.d_partials + static_cast<size_t>(__ldg(p.expert_rows + s.p0 + r) * 6 + __ldg(p.pair_slot + s.p0 + r)) * kH;
+    };
+    auto store_floats = [&](const Task& k) { // warp 0
+        const Group& s = groups[k.group];
+        if (at.g >= s.rows) return;
+        const float rw = __ldg(p.pair_rw + s.p0 + at.g);
+        st_partial(float_row(s, at.g) + k.col + 2 * at.t,
+                   exact1214_swiglu_rw(sm.acc[0][at.lane][0], sm.acc[1][at.lane][0], rw),
+                   exact1214_swiglu_rw(sm.acc[0][at.lane][1], sm.acc[1][at.lane][1], rw), el);
+    };
+    auto publish = [&](const Task& k) { // warp 0
+        const Group& s    = groups[k.group];
+        const int    tile = k.col / kTileCols;
+        __threadfence();
+        __syncwarp();
+        uint32_t before = at.lane == 0 ? atomicAdd(strips_done + k.group * kTiles + tile, 1u) : 0u;
+        before = __shfl_sync(0xFFFFFFFFu, before, 0);
+        if ((before & 3u) != 3u) return;
+        __threadfence();
+        for (int r = 0; r < s.rows; ++r) { // as rt_tp2_split_w1w3_kernel does it
+            const float v = ld_cg_f32(float_row(s, r) + tile * kTileCols + at.lane);
+            float amax = fabsf(v);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const uint8_t scale = ue8m0_from_amax_fp8(amax);
+            const uint8_t q = float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, v * ue8m0_to_inv_float(scale))));
+            const size_t  pair = static_cast<size_t>(s.p0 + r);
+            st_u8_pol(p.act_fp8 + pair * I + tile * kTileCols + at.lane, q, el);
+            if (at.lane == 0) st_u8_pol(p.act_scale + pair * kTiles + tile, scale, el);
+        }
+        __threadfence();
+        __syncwarp();
+        if (at.lane == 0) atomicAdd(ready + k.group, 1u);
+    };
+
+    // The first two tasks of a block are fixed, the counter hands out the others.
+    Task cur = open(first), done = cur;
+    bool to_publish = false;
+    issue(cur);
+    stage_rows(cur.group);
+    if (tid == 0) sm.next[0] = first + grid;
+    int i = 0;
+    while (true) {
+        __syncthreads();
+        const int next = sm.next[i];
+        uint32_t  got  = 0u;
+        if (tid == 0) got = atomicAdd(work_ctr, 1u);
+        #pragma unroll 1
+        for (int q = 0; q < kWarps; ++q) {
+            if (q == quarter[0]) multiply(cur, 0, w1);
+            if (q == quarter[1]) multiply(cur, 1, w3);
+            // Warp 0 is idle here, and none of its loads are on their way, which the fences would wait for.
+            if (q == 1 && at.warp == 0 && to_publish) publish(done);
+            __syncthreads();
+        }
+        if (at.warp == 0) store_floats(cur);
+        done       = cur;
+        to_publish = true;
+        if (next >= total) break;
+        cur = open(next);
+        issue(cur);
+        if (cur.group != done.group) stage_rows(cur.group);
+        i ^= 1;
+        if (tid == 0) sm.next[i] = 2 * grid + static_cast<int32_t>(got);
+    }
+    if (at.warp == 0) publish(done);
+}
+
+} // namespace detail
+
+// W2 alone.
+template <int K_DIM, bool DEV_PTR_TABLE>
+__global__ __launch_bounds__(128, kCtasPerSm) void rt_split_w2_strips_kernel(Pass p) {
+    const int n_sub = *p.d_num_subset;
+    if (n_sub <= 0) return;
+    __shared__ __align__(16) detail::GroupTable groups;
+    __shared__ __align__(16) detail::SharedW2<K_DIM, kRowsW2<K_DIM>> sm;
+    const int n = groups.template read<kRowsW2<K_DIM>, DEV_PTR_TABLE>(
+        n_sub, p.expert_offs, p.active_exp, p.ei_map, p.slot_ptrs, p.d_fault_out);
+    detail::run_w2<K_DIM, kRowsW2<K_DIM>, false>(p, groups, n, sm, p.work_ctr, nullptr);
+}
+
+// The three matrices in one launch.
+template <int I>
+__global__ __launch_bounds__(128, kCtasPerSm) void rt_split_experts_kernel(Pass p) {
+    const int n_sub = *p.d_num_subset;
+    if (n_sub <= 0) return;
+    __shared__ __align__(16) detail::GroupTable groups;
+    __shared__ __align__(16) union {
+        detail::SharedW13             w13;
+        detail::SharedW2<I, kRowsAll> w2;
+    } sm;
+    const int n = groups.template read<kRowsAll, true>(
+        n_sub, p.expert_offs, p.active_exp, p.ei_map, p.slot_ptrs, p.d_fault_out);
+    detail::run_w13<I>(p, groups, n, sm.w13, p.work_ctr, p.counters, p.counters + kMaxGroups);
+    __syncthreads();
+    detail::run_w2<I, kRowsAll, true>(p, groups, n, sm.w2, p.work_ctr + 1, p.counters);
+}
+
+namespace detail {
+template <class Launch>
+inline cudaError_t launch_by_width(int inter_rank, Launch&& launch) noexcept {
+    if (inter_rank == 1152)      launch(std::integral_constant<int, 1152>{});
+    else if (inter_rank == 2304) launch(std::integral_constant<int, 2304>{});
+    else                         return cudaErrorInvalidValue;
     return cudaPeekAtLastError();
+}
+} // namespace detail
+
+// `slot_ptrs` in device memory, `work_ctr` two words.
+inline cudaError_t launch_split_experts(const Pass& p, int sm_count, cudaStream_t stream) noexcept {
+    const int grid = (sm_count > 0 ? sm_count : 48) * kCtasPerSm;
+    return detail::launch_by_width(p.raw.inter_per_rank, [&](auto width) {
+        rt_split_experts_kernel<decltype(width)::value><<<grid, 128, 0, stream>>>(p);
+    });
+}
+
+// `dev_ptr_table`: `slot_ptrs` is in device memory, not written by the host while kernels run. `work_ctr`: one word.
+inline cudaError_t launch_split_w2_strips(const Pass& p, bool dev_ptr_table, int sm_count, cudaStream_t stream) noexcept {
+    const int grid = (sm_count > 0 ? sm_count : 48) * kCtasPerSm;
+    return detail::launch_by_width(p.raw.inter_per_rank, [&](auto width) {
+        constexpr int I = decltype(width)::value;
+        if (dev_ptr_table) rt_split_w2_strips_kernel<I, true><<<grid, 128, 0, stream>>>(p);
+        else               rt_split_w2_strips_kernel<I, false><<<grid, 128, 0, stream>>>(p);
+    });
 }
 
 #endif // __CUDACC__
