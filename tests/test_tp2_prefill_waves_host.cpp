@@ -489,6 +489,27 @@ void test_bank_size_keeps_bits() {
     CHECK(same_bits(b16.out[0], b32.out[0]) && same_bits(b16.out[0], b40.out[0]) && same_bits(b16.out[0], b64.out[0]));
 }
 
+void test_guess() {
+    CHECK(wl::parse_prefill_ahead_env(nullptr, 1) == 0u && wl::parse_prefill_ahead_env("", 2) == 0u);
+    CHECK(wl::parse_prefill_ahead_env("16", 2) == 16u && wl::parse_prefill_ahead_env("4", 1) == 4u);
+    CHECK(wl::parse_prefill_ahead_env("16", 3) == 0u && wl::parse_prefill_ahead_env("16", 4) == 0u);
+    CHECK(wl::parse_prefill_ahead_env("-1", 1) == 0u && wl::parse_prefill_ahead_env("4x", 1) == 0u);
+    CHECK(wl::parse_prefill_ahead_env("99999", 1) == uint32_t(wl::kNumExperts));
+    CHECK(wl::prefill_guess_rows(5, 40) == 40 && wl::prefill_guess_rows(5, 4096) == wl::kPrefillGuessRows);
+    CHECK(wl::prefill_guess_rows(ds41::kNumLayers - 1, 4096) == 1);
+
+    std::array<uint32_t, wl::kNumExperts> value{};
+    std::array<bool, wl::kNumExperts>     resident{};
+    for (int e = 0; e < wl::kNumExperts; ++e) {
+        value[size_t(e)]    = e % 2 == 0 ? wl::kPrefillGuessMinValue : wl::kPrefillGuessMinValue - 1u;
+        resident[size_t(e)] = e % 3 == 0;
+    }
+    const auto some = wl::pick_prefill_guesses(value.data(), resident.data(), 5u);
+    CHECK((some == std::vector<uint16_t>{2, 4, 8, 10, 14}));
+    CHECK(wl::pick_prefill_guesses(value.data(), resident.data(), 0u).empty());
+    CHECK(wl::pick_prefill_guesses(value.data(), resident.data(), wl::kNumExperts).size() == wl::kNumExperts / 3u);
+}
+
 std::string read_text(const char* path) {
     std::ifstream f(path);
     std::stringstream s;
@@ -509,6 +530,7 @@ void test_wiring() {
     CHECK(has(waves, "launch_tp2_prefill_w1w3_slots(") && has(waves, "launch_tp2_prefill_w2_wave_accum_slots("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
+    CHECK(has(waves, "tp2_launch_guess(guess_layer") && has(waves, "start_rest_async("));
     CHECK(has(init, "plan_prefill_banks(") && has(init, "DS41_TP2_CAP_PROFILE") && has(init, "drain_tp2_pf_prestream("));
     CHECK(has(pair, "tp2_layer_major_gate().reject_reason()") && has(fwd, "tp2_lm_ready_ || split_prefill_ok()"));
 }
@@ -554,6 +576,7 @@ int main() {
     test_hold_rule();
     test_joint_tail_sweep();
     test_bank_size_keeps_bits();
+    test_guess();
     test_wiring();
     std::printf("[ALL PASS] test_tp2_prefill_waves_host (%d checks)\n", g_checks);
     return 0;

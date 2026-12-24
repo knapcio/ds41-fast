@@ -7,6 +7,7 @@
 #include "ds41_nvme_router_pred.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,50 @@ using ds41::tp2::Tp2DoorbellAbi;
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
 #define CU(c) CHECK((c) == cudaSuccess)
+
+// DS41_OFFLOAD_PREFILL_AHEAD: the votes from the quantized rows against the same scores counted on the host, and the
+// rows against the router kernel on dequantized ones.
+void test_prefill_guess(const __nv_bfloat16* d_gate, const float* d_bias, const std::vector<float>& bias, int I, cudaStream_t st) {
+    constexpr int E = ds41::kNumRoutedExperts, H = ds41::kHiddenSize, kRows = 128;
+    std::mt19937 rng(12u);
+    std::vector<uint8_t> act(size_t(kRows) * H), scale(size_t(kRows) * H / 32);
+    uint8_t *d_act, *d_scale;
+    __nv_bfloat16* d_x;
+    float* d_raw;
+    uint32_t* value;
+    CU(cudaMalloc(&d_act, act.size()));
+    CU(cudaMalloc(&d_scale, scale.size()));
+    CU(cudaMalloc(&d_x, act.size() * 2));
+    CU(cudaMalloc(&d_raw, size_t(kRows) * E * 4));
+    CU(cudaHostAlloc(&value, E * 4, cudaHostAllocDefault));
+    for (const int rows : {1, 15, 16, 17, 40, 127, 128}) {
+        for (auto& v : act) do v = uint8_t(rng()); while ((v & 0x7Fu) == 0x7Fu); // no NaN
+        for (auto& v : scale) v = uint8_t(120u + rng() % 6u);
+        CU(cudaMemcpy(d_act, act.data(), act.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(d_scale, scale.data(), scale.size(), cudaMemcpyHostToDevice));
+        std::fill(value, value + E, 0xFFFFFFFFu);
+        CU(rp::launch_prefill_guess(d_act, d_scale, rows, d_gate, d_bias, ds41::pack::DTYPE_F32, I, d_x, d_raw, value, st));
+        CU(cudaStreamSynchronize(st));
+        std::vector<__nv_bfloat16> x(size_t(rows) * H);
+        std::vector<float> raw(size_t(rows) * E);
+        CU(cudaMemcpy(x.data(), d_x, x.size() * 2, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(raw.data(), d_raw, raw.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < x.size(); ++i) {
+            const int      e = (act[i] >> 3) & 15, m = act[i] & 7;
+            const float    a = e == 0 ? std::ldexp(float(m), -9) : std::ldexp(1.0f + float(m) / 8.0f, e - 7);
+            const float    v = std::ldexp((act[i] & 0x80u) != 0u ? -a : a, int(scale[i >> 5]) - 127);
+            CHECK(__bfloat162float(x[i]) == v); // four significant bits: exact in bf16
+        }
+        std::vector<uint32_t> want(E, 0u);
+        for (int m = 0; m < rows; ++m) {
+            int32_t top[ds41::kTopK];
+            rp::row_top6(raw.data() + size_t(m) * E, bias.data(), top);
+            for (int k = 0; k < ds41::kTopK; ++k) if (top[k] >= 0) want[size_t(top[k])] += rp::place_value(k);
+        }
+        CHECK(std::equal(want.begin(), want.end(), value));
+    }
+    std::printf("PASS prefill guess\n");
+}
 
 int main() {
     constexpr int E = ds41::kNumRoutedExperts, H = ds41::kHiddenSize, kL = 7;
@@ -49,6 +94,8 @@ int main() {
     CU(cudaMemcpy(d_bias, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice));
     cudaStream_t st;
     CU(cudaStreamCreate(&st));
+
+    test_prefill_guess(d_gate, d_bias, bias, I, st);
 
     int only_second = 0, only_next = 0, both = 0, none = 0, filled = 0;
     uint64_t seq = 100u, line = 0u;

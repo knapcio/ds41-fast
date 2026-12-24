@@ -382,6 +382,34 @@ inline bool prestream_matches_cold_eids(
     return a == b;
 }
 
+// DS41_OFFLOAD_PREFILL_AHEAD: most cold experts of the next layer that a prefill sweep reads before that layer is
+// routed, 0 = off (default). Between the last wave of a layer and the routing of the next one the drive has nothing to
+// do. The router of the next layer, applied to the expert input of this one, tells which experts the prompt will need.
+// Only the source of bytes changes: the waves are planned after routing, as without it.
+inline constexpr int      kPrefillGuessRows     = 128;  // the last rows of the sweep; later layers may drop earlier ones
+inline constexpr uint32_t kPrefillGuessMinValue = 332u; // 90 % sure, in units of ds41::router_pred::place_value()
+
+inline uint32_t parse_prefill_ahead_env(const char* raw, int world_size) noexcept {
+    if (!ds41::tp::uses_nvme_offload(world_size) || !raw || raw[0] == '\0') return 0u;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    return end == raw || *end != '\0' || v <= 0 ? 0u : static_cast<uint32_t>(std::min<long>(v, kNumExperts));
+}
+
+// The rows of the next layer that count: all but the last layer keep at least the last 128 of a prompt.
+inline constexpr int prefill_guess_rows(int next_layer, int rows) noexcept {
+    return next_layer >= ds41::kNumLayers - 1 ? std::min(rows, 1) : std::min(rows, kPrefillGuessRows);
+}
+
+// The first `limit` likely experts that are not in RAM, in ascending order: the first wave takes the lowest ids.
+inline std::vector<uint16_t> pick_prefill_guesses(const uint32_t* value, const bool* resident, uint32_t limit) {
+    std::vector<uint16_t> eids;
+    for (int e = 0; e < kNumExperts && eids.size() < limit; ++e) {
+        if (!resident[e] && value[e] >= kPrefillGuessMinValue) eids.push_back(static_cast<uint16_t>(e));
+    }
+    return eids;
+}
+
 struct Tp2WaveEffectivePtrTables {
     std::array<const uint8_t*,  kNumExperts> slot_bases{};
     std::array<const uint8_t*,  kNumExperts> w1_ptrs{};

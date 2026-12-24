@@ -5533,6 +5533,10 @@ private:
     bool tp2_start_bank_read(int layer, std::vector<uint16_t> eids, int bank,
                              ds41::tp2::PrefillBankHandle& handle, std::string* err_out);
     bool tp2_start_prestream(int layer, int bank, std::string* err_out);
+    // DS41_OFFLOAD_PREFILL_AHEAD, see include/ds41_tp2_prefill_wave_lm.cuh.
+    int  tp2_guess_after(int layer) const noexcept;
+    bool tp2_launch_guess(int layer, const Tp2PrefillChunk& chunk, std::string* err_out);
+    bool tp2_start_guess_read(int layer, int bank, std::string* err_out);
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk) const noexcept;
@@ -5593,6 +5597,13 @@ private:
     int      tp2_pf_prestream_bank_      = 0;
     ds41::tp2::PrefillBankHandle tp2_pf_prestream_handle_{};
     int      tp2_pf_end_layer_           = kNumLayers; // first layer the running prefill does not compute
+    uint32_t       tp2_pf_ahead_max_  = 0u;      // DS41_OFFLOAD_PREFILL_AHEAD, 0 = off and nothing below exists
+    __nv_bfloat16* d_tp2_guess_x_     = nullptr; // [kPrefillGuessRows, 5120]
+    float*         d_tp2_guess_raw_   = nullptr; // [kPrefillGuessRows, 384]
+    uint32_t*      h_tp2_guess_value_ = nullptr; // pinned [384]
+    cudaEvent_t    tp2_guess_ev_      = nullptr; // `h_tp2_guess_value_` is written
+    uint64_t       tp2_guess_read_    = 0ULL;    // experts
+    uint64_t       tp2_guess_used_    = 0ULL;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
