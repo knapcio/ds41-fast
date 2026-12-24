@@ -133,7 +133,7 @@ scripts/cluster_stop.sh --config cluster.conf
 A start takes {{TP2_BOOT_S}}&nbsp;s. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. A good start has these lines on both, with the same `residency_digest`:
 
 ```text
-[ds41_engine] rank=0 NVMe offload ACTIVE (avg_cap=..., min_layer_cap=..., split_rows=..., dynamic_k=1, knapsack_k=1, ...)
+[ds41_engine] rank=0 NVMe offload ACTIVE (avg_cap=..., min_layer_cap=..., split_rows=..., dynamic_k=1, ...)
 READY engine='ds41-fast-sm121a-v0.6-tp2'
 ```
 

@@ -102,7 +102,7 @@ scripts/cluster_stop.sh --config cluster.conf
 A start takes {{TP1_BOOT_S}}&nbsp;s. The log is `~/.cache/ds41-fast-cluster/rank0.log`. A good start has these lines:
 
 ```text
-[ds41_engine] rank=0 NVMe offload ACTIVE (avg_cap=..., min_layer_cap=..., split_rows=..., dynamic_k=1, knapsack_k=1, ...)
+[ds41_engine] rank=0 NVMe offload ACTIVE (avg_cap=..., min_layer_cap=..., split_rows=..., dynamic_k=1, ...)
 READY engine='ds41-fast-sm121a-v0.6-tp1'
 ```
 
@@ -110,10 +110,10 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## How it works
 
-- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 18&nbsp;MiB on the SSD, all of them 270&nbsp;GiB. RAM holds {{TP1_RESIDENT_AVG}} experts per layer on average, between {{TP1_RESIDENT_MIN}} and {{TP1_RESIDENT_MAX}}: layers that spread their work over more experts get more places. The most used experts stay in RAM, and the others are replaced as requests change.
+- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 18&nbsp;MiB on the SSD, all of them 270&nbsp;GiB. RAM holds {{TP1_RESIDENT_AVG}} experts per layer on average, between {{TP1_RESIDENT_MIN}} and {{TP1_RESIDENT_MAX}}: layers that spread their work over more experts get more places. While the server runs, the engine learns which experts are used together, keeps those that go with the present text and replaces the others.
 - **Compact places.** In RAM an expert takes 17.262&nbsp;MiB instead of 18, so more of them fit into the same memory. The result has the same bits. The [TP=2 page](tp2.md#how-it-works) explains the format.
-- **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. The experts file is only read, never written.
-- **Read-ahead.** While a layer waits for its own experts, the GPU asks the router of the next layer which experts it will probably pick. Those reads start as soon as the drive is free. A wrong guess costs a read and nothing else.
+- **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. During that wait the first two are also copied to their place in RAM. The experts file is only read, never written.
+- **Read-ahead.** While a layer waits for its own experts, the GPU asks the router of the next layer which experts it will probably pick. The first two weight matrices of all guesses are read first, then the third, as soon as the drive is free. A wrong guess costs a read and nothing else.
 - **Long prompts.** Prefill runs in chunks of 16,384 tokens. For each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next one is read. A long prompt therefore costs far fewer reads per token than decoding. Up to four chunks of one prompt go through the first 20 layers together and share these reads, so a 64K prompt reads the missing experts of those layers once instead of four times. They do so only while no other request is generating.
 - **Drafts.** Speculative decoding verifies several drafted tokens at once. More tokens need more experts, so the engine makes drafts shorter when many experts are missing, and longer when most are in RAM.
 - **More memory for experts.** `embed.weight` stays on the SSD, with 16,384 of its rows in RAM, which frees about 1.08&nbsp;GiB. The draft model uses the LM head (the last matrix, which scores the next token) of the main model and keeps no copy of its own, which saves 562&nbsp;MiB. The vision weights are loaded when an image arrives and dropped after 60&nbsp;s without one. On a Spark without a desktop session, the engine also uses 1,968&nbsp;MiB of display memory that Linux does not count as RAM. If that memory is not available, the log says why, and the engine starts without it.
