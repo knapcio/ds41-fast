@@ -16,11 +16,13 @@ namespace wl = ds41::tp2_wave_lm;
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::abort(); } } while (0)
 
-constexpr uint64_t kSlot = 2ULL * kStreamChunkBytes; // two requests per expert
+constexpr uint64_t kRaw     = kExpbTp2Geometry.slot_bytes;
+constexpr uint64_t kCompact = compact_slot_layout(kExpbTp2Geometry).stride_bytes;
+uint64_t           g_slot   = kRaw; // one expert in the file
 constexpr uint64_t kWord = 64u * 1024u;              // one word per 64 KiB says which byte of the file this is
 
 uint64_t offset_of(uint32_t layer, uint16_t eid) {
-    return kTmaAlignBytes + (static_cast<uint64_t>(layer) * 384u + (eid * 7u) % 384u) * kSlot;
+    return kTmaAlignBytes + (static_cast<uint64_t>(layer) * 384u + (eid * 7u) % 384u) * g_slot;
 }
 
 // Completes its requests in random order, a few per poll.
@@ -85,8 +87,10 @@ private:
     bool                           open_ = false;
 };
 
-bool holds(const uint8_t* p, uint32_t layer, uint16_t eid) {
-    for (uint64_t b = 0u; b < kSlot; b += kWord) {
+bool holds(const uint8_t* ref, uint32_t layer, uint16_t eid) {
+    if (slot_ref_is_compact(ref) != (g_slot == kCompact)) return false;
+    const uint8_t* const p = slot_ref_address(ref);
+    for (uint64_t b = 0u; b < g_slot; b += kWord) {
         uint64_t v = 0ULL;
         std::memcpy(&v, p + b, 8u);
         if (v != offset_of(layer, eid) + b) return false;
@@ -103,7 +107,7 @@ struct Rig {
 
     Rig(uint32_t slots, uint32_t seed, bool thread, uint32_t window = kStreamWindowBytes / kStreamChunkBytes,
         uint32_t timeout_ms = kDefaultEnterTimeoutMs) {
-        CHECK(slab.alloc(slots * kSlot, true) && pad.alloc(kPageBytes, true));
+        CHECK(slab.alloc(slots * g_slot, true) && pad.alloc(kPageBytes, true));
         auto d = std::make_unique<LazyDrive>(seed);
         drive = d.get();
         Tp2NvmeEngineConfig c{};
@@ -113,8 +117,8 @@ struct Rig {
         c.backend_cfg.enter_timeout_ms = timeout_ms;
         CHECK(engine.init(c, std::move(d), {{slab.data(), slab.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}}, 1u, pad.data()));
         PrefillStream::Config s{};
-        for (uint32_t i = 0u; i < slots; ++i) s.slots.push_back({slab.bytes_ptr() + i * kSlot, 0u});
-        s.slot_bytes  = kSlot;
+        for (uint32_t i = 0u; i < slots; ++i) s.slots.push_back({slab.bytes_ptr() + i * g_slot, 0u});
+        s.slot_bytes  = g_slot;
         s.file_offset = offset_of;
         s.wave_done   = [this](uint64_t w) { return w <= gpu_done.load(); };
         CHECK(stream.init(std::move(s), &engine, thread));
@@ -177,7 +181,7 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread) {
                 CHECK(n > 0u && n <= used.full && at + n <= needed.size());
                 Running w{rig.stream.next_id(), layer, {}};
                 for (size_t i = at; i < at + n; ++i) {
-                    const uint8_t* p = rig.stream.slot_ptr(static_cast<int>(layer), needed[i]);
+                    const uint8_t* p = rig.stream.slot_ref(static_cast<int>(layer), needed[i]);
                     CHECK(p != nullptr && holds(p, layer, needed[i]));
                     w.reads.push_back({p, needed[i]});
                     for (size_t s = 0u; s < seeds.size(); ++s) {
@@ -188,7 +192,7 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread) {
                 const bool last = at + n == needed.size();
                 for (; seeded < seeds.size(); ++seeded) {
                     if (!last && (seeds[seeded] / 48u + 1u) * 48u > needed[at + n]) break;
-                    CHECK(seed_ptr[seeded] == rig.stream.slot_ptr(static_cast<int>(layer), seeds[seeded]));
+                    CHECK(seed_ptr[seeded] == rig.stream.slot_ref(static_cast<int>(layer), seeds[seeded]));
                     CHECK(holds(seed_ptr[seeded], layer, seeds[seeded]));
                     w.reads.push_back({seed_ptr[seeded], seeds[seeded]});
                     rig.stream.release_hold(static_cast<int>(layer), seeds[seeded]);
@@ -261,7 +265,7 @@ void the_end_of_a_prefill_waits_for_the_drive_only() {
         CHECK(rig.stream.launched(rig.stream.next_id(), 0u, 2u, {}, [] { return true; })); // still on the GPU below
         rig.stream.guess(40, {1, 2, 5, 6, 7, 8});
         CHECK(rig.stream.finish_reads() && rig.drive->in_flight() == 0u);
-        CHECK(rig.stream.slot_ptr(39, 3) != nullptr && rig.stream.slot_ptr(40, 1) == nullptr);
+        CHECK(rig.stream.slot_ref(39, 3) != nullptr && rig.stream.slot_ref(40, 1) == nullptr);
         rig.gpu_done.store(1u);
         CHECK(rig.stream.drain());
     }
@@ -273,16 +277,16 @@ void a_dropped_guess_stops_reading() {
     rig.stream.begin_layer(1, {});
     rig.stream.guess(2, {50});
     while (rig.drive->asked == 0u) rig.stream.pump();
-    CHECK(rig.drive->asked == 1u && kSlot == 2u * kStreamChunkBytes);
+    CHECK(rig.drive->asked == 1u && g_slot > kStreamChunkBytes);
     rig.stream.begin_layer(2, {60});
     while (rig.stream.next_wave(0u, {1u, 1u}) == 0u) {}
-    CHECK(rig.drive->asked == 1u + (kSlot + kStreamChunkBytes - 1u) / kStreamChunkBytes);
+    CHECK(rig.drive->asked == 1u + (g_slot + kStreamChunkBytes - 1u) / kStreamChunkBytes);
     CHECK(rig.stream.stats().read == 1u && !rig.stream.failed());
     // The same expert again, now needed: read from the start.
     CHECK(rig.stream.launched(1u, 0u, 1u, {}, [] { return true; }));
     rig.gpu_done.store(1u);
     rig.stream.begin_layer(2, {50});
-    CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u && holds(rig.stream.slot_ptr(2, 50), 2u, 50u));
+    CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u && holds(rig.stream.slot_ref(2, 50), 2u, 50u));
 }
 
 // One read never lands while others keep landing.
@@ -324,13 +328,16 @@ void waves_cover_every_expert() {
 
 int main() {
     waves_cover_every_expert();
-    a_right_guess_is_read_once();
-    a_failed_read_ends_the_sweep();
-    a_failed_unused_read_fails_the_prefill();
-    the_end_of_a_prefill_waits_for_the_drive_only();
-    a_dropped_guess_stops_reading();
-    a_stuck_read_does_not_hide_behind_others();
-    for (uint32_t seed = 1u; seed <= 24u; ++seed) random_layers(seed, 6u + seed, false);
-    for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(100u + seed, 8u + 3u * seed, true);
+    for (const uint64_t slot : {kRaw, kCompact}) {
+        g_slot = slot;
+        a_right_guess_is_read_once();
+        a_failed_read_ends_the_sweep();
+        a_failed_unused_read_fails_the_prefill();
+        the_end_of_a_prefill_waits_for_the_drive_only();
+        a_dropped_guess_stops_reading();
+        a_stuck_read_does_not_hide_behind_others();
+        for (uint32_t seed = 1u; seed <= 24u; ++seed) random_layers(seed, 6u + seed, false);
+        for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(100u + seed, 8u + 3u * seed, true);
+    }
     std::puts("test_tp2_prefill_stream_host: ok");
 }

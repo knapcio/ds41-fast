@@ -385,6 +385,28 @@ void test_suite_1_large_role_and_env_override() {
         URING_CHECK(sqes[i].len == kExpertSlotBytes);
     }
 
+    // Compact experts are 47 + 23 commands of 128 KiB. Pads fill up to a multiple of 8, and count what is in flight.
+    const auto compact = ds41::tp::expert_blob_form(9048064ULL);
+    URING_CHECK(compact.compact && nvme_commands(static_cast<uint32_t>(compact.w13_block_bytes), kMdtsBytes) == 47u &&
+                nvme_commands(static_cast<uint32_t>(compact.w2_block_bytes), kMdtsBytes) == 23u);
+    for (uint32_t n = 1u; n <= 3u; ++n) {
+        for (uint32_t i = 0u; i < n; ++i) pf_ops[i].byte_len = static_cast<uint32_t>(compact.w13_block_bytes);
+        URING_CHECK(plan_expert_read_sqes(pf_ops, n, 13u, StripePolicy::LargeRole, kMdtsBytes,
+                                          true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+        URING_CHECK(real_cnt == n && pad_cnt == n && sqes.size() == 2u * n && (47u * n + pad_cnt) % 8u == 0u);
+        for (uint32_t i = 0u; i < 2u * n; ++i) {
+            URING_CHECK(sqes[i].is_pad == (i >= n));
+            if (i >= n) URING_CHECK(sqes[i].len == kPageBytes && sqes[i].dst == pad.data() && sqes[i].user_data == kPadTag);
+        }
+        sqes.resize(n);
+        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, pad.data(), 1u, /*ahead_commands=*/n) == 0u);
+        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, pad.data(), 1u, n + 1u) == 7u && sqes.size() == n + 7u);
+        sqes.resize(n);
+        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, 2u * n - 1u, pad.data(), 1u) == 0u && sqes.size() == n); // full ring
+        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, nullptr, 1u) == 0u);
+    }
+    for (auto& op : pf_ops) op.byte_len = static_cast<uint32_t>(kExpertSlotBytes);
+
     // Backwards compatibility: Mdts128K (3 x 72 = 216 SQEs) & Adaptive (3 x 8 = 24 SQEs)
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 14u, StripePolicy::Mdts128K, kMdtsBytes,
                                       true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));

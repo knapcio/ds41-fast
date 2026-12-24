@@ -2325,17 +2325,20 @@ bool Ds41Tp4Runtime::init_tp2_display_carveout(int cuda_device) noexcept {
     return false;
 }
 
-// Chooses the resident slot layout. Compact slots (`DS41_TP2_COMPACT_SLOTS`, default on) need Mode A and an experts
-// file in which the scales of every expert fit. Two ranks must choose the same one: the slot size sets the layer
-// caps, and the two residency directories run in lockstep.
+// Chooses the resident slot layout. A compact experts file has compact slots, always. With a raw file, compact slots
+// (`DS41_TP2_COMPACT_SLOTS`, default on) need Mode A and scales that fit for every expert. Two ranks must choose the
+// same one: the slot size sets the layer caps, and the two residency directories run in lockstep.
 bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, std::string* err_out) {
     const auto  t0 = std::chrono::steady_clock::now();
     std::string why;
     uint64_t    local_ok  = 0ULL;
     uint32_t    pool_used = 0u; // wide-row pool bytes of the expert that needs most
     out_compact = false;
-    const auto layout = ds41::tp2::compact_slot_layout(nvme_spec().blob_offsets());
-    if (!is_mode_a) {
+    const auto layout       = ds41::tp2::compact_slot_layout(nvme_spec().blob_offsets());
+    const bool compact_file = (tp2_expb_index_.hdr.flags & ds41::tp2::kExpbFlagCompact) != 0u;
+    if (compact_file) {
+        local_ok = 1ULL;
+    } else if (!is_mode_a) {
         why = "Mode B reads NVMe straight into resident slots";
     } else if (!env_flag_default_on("DS41_TP2_COMPACT_SLOTS")) {
         why = "DS41_TP2_COMPACT_SLOTS=0";
@@ -2356,6 +2359,17 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }
+    if (compact_file) {
+        if (can_vote && !out_compact) {
+            if (err_out) *err_out = "the experts file of this rank is compact, but " + why;
+            return false;
+        }
+        out_compact = true;
+        std::fprintf(stderr, "[ds41_tp2] rank=%d experts file and resident slots: compact, %llu B (raw %llu B)\n",
+                     weights_->rank(), static_cast<unsigned long long>(layout.stride_bytes),
+                     static_cast<unsigned long long>(layout.raw.slot_bytes));
+        return true;
+    }
     const double check_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (out_compact) {
         std::fprintf(stderr, "[ds41_tp2] rank=%d resident slots: compact, %llu B (raw %llu B), wide scale rows use "
@@ -2375,6 +2389,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_residency_digest_u64_    = 0ULL;
     tp2_step_id_                 = 1ULL;
     tp1_lm_subs_                 = 0;
+    share_max_parts_             = 0;
     tp2_carveout_resident_bytes_ = 0ULL;
     tp2_resident_cuda_ptrs_.fill(nullptr);
     tp2_resident_from_carveout_.fill(false);
@@ -2451,9 +2466,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (!resolve_tp2_compact_slots(is_mode_a, compact_slots, err_out)) {
         return false;
     }
-    // Before the budget: tp2_sweep_max_rows() depends on it. The layer-major encoder borrows its memory from the
-    // contiguous slabs of mode A.
-    tp1_lm_subs_ = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
+    // Before the budget: tp2_sweep_max_rows() depends on them. The layer-major encoder and the shared pass borrow their
+    // memory from the contiguous slabs of mode A.
+    tp1_lm_subs_     = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
+    tp1_lm_tail_ = tp1_lm_subs_ > 0 && ds41::tp1_lm::short_tail_from_env();
+    share_max_parts_ = is_mode_a ? ds41::shared_prefill::max_parts_from_env(weights_->world_size()) : 0;
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
         tp2_pool_mode_, std::getenv("DS41_TP2_STAGING_SLOTS"), weights_->world_size());
@@ -2463,7 +2480,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // Only mode A has a staging ring worth sharing. Mode B reads misses into their resident slots.
     const auto pf_banks = ds41::tp2::plan_prefill_banks(
         tp2_prefill_own_slots_, tp2_staging_slots_, is_mode_a && env_flag_default_on("DS41_TP2_PREFILL_BANK_STAGING"),
-        offload_spec.slab_layout().split_slots);
+        ds41::tp2::expert_slab_layout(tp2_expb_index_.hdr.blob_stride_bytes).split_slots);
     tp2_prefill_bank_slots_ = pf_banks.total();
     // Two banks of one slot are too few for a stream. They keep the reads bank by bank.
     const bool prefill_stream = is_mode_a && ds41::tp2_wave_lm::env_prefill_stream() &&
@@ -2955,7 +2972,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     pcfg.guess_from_history = read_ahead.from_history;
     pcfg.lookahead_whole    = tp2_router_pred_.enabled && tp2_router_pred_.whole;
     pcfg.enable_role_major_pipeline =
-        (slot_bytes == offload_spec.slot_bytes) &&
+        ds41::tp::expert_blob_form(slot_bytes).valid() &&
         env_flag_default_on("DS41_TP2_ROLE_MAJOR_PIPELINE");
     tp2_decode_doorbell_flags_ = ds41::tp2_split_moe::decode_doorbell_flags(
         pcfg.enable_role_major_pipeline, is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_EARLY_PROMOTE"));
