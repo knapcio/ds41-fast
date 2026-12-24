@@ -1161,10 +1161,10 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head, %d tokens, up to %d rows, %d warps per scan CTA)\n",
                      weights_->rank(), vocab_rows, max_rows, lmhead_g16_warps_);
     }
-    // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
+    // DS41_DSPARK_HEAD_G16: the drafter scans the coarse plane of the target head. Local to a rank:
     // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
     dspark_head_g16_ = false;
-    if (ds41::dspark_g16::env_enabled() && weights_->has_dspark()) {
+    if (ds41::dspark_g16::env_enabled(weights_->world_size()) && weights_->has_dspark()) {
         const int vocab_local = weights_->lmhead_g16().vocab_local;
         const bool have_plane = lmhead_g16_enabled_ && vocab_local == weights_->head_weight().rows;
         const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&

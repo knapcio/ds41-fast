@@ -623,7 +623,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (env_chunk > 8192) {
                 size_t avail_mib = 0u;
                 if (read_proc_memavailable_mib(avail_mib)) {
-                    const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * 0.215 + 64.0);
+                    // One node has all 64 heads: its Q, O and mHC buffers take more RAM per row.
+                    const double mib_per_row = tp_topo.uses_rdma ? 0.215 : 0.28;
+                    const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * mib_per_row + 64.0);
                     if (avail_mib < eff_min_free_mib + est_16k_mib) {
                         std::fprintf(stderr,
                             "[ds41_engine] rank=%u WARNING: MemAvailable=%zu MiB < hard_floor(%zu)+scratch(%zu) MiB for DS41_PREFILL_CHUNK=%d; clamping to 8192 (if other ranks do not clamp, startup agreement will fail — set DS41_PREFILL_CHUNK=8192 on all ranks)\n",
