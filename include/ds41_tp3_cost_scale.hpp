@@ -81,12 +81,20 @@ inline Scale offload_scale_for_p_cold(int world_size, double p_cold) noexcept {
 }
 
 // On by default for one and two ranks with NVMe offload. DS41_TP2_COST_SCALE=0 turns it off.
+inline bool offload_scale_enabled(int world_size) noexcept {
+    const char* v = std::getenv("DS41_TP2_COST_SCALE");
+    return ds41::tp::uses_nvme_offload(world_size) && !(v && *v && std::strcmp(v, "0") == 0);
+}
+
 inline Scale offload_scale_from_env(int world_size, bool offload, double p_cold) noexcept {
-    if (!ds41::tp::uses_nvme_offload(world_size) || !offload) return Scale{};
-    if (const char* v = std::getenv("DS41_TP2_COST_SCALE"); v && *v && std::strcmp(v, "0") == 0) {
-        return Scale{};
-    }
-    return offload_scale_for_p_cold(world_size, p_cold);
+    return offload && offload_scale_enabled(world_size) ? offload_scale_for_p_cold(world_size, p_cold) : Scale{};
+}
+
+// Highest temperature at which the confidence rules of the draft tree (DualConf, C2T) apply unless their own
+// *_MAX_TEMP says otherwise. The cap keeps T=1 prose out, where a draft row costs four ranks next to nothing.
+// On one rank every row can bring NVMe reads, so T=1 is in. Speed only, never tokens.
+inline double draft_conf_max_temp(int world_size, double max_temp) noexcept {
+    return world_size == 1 && offload_scale_enabled(world_size) && max_temp < 1.0 ? 1.0 : max_temp;
 }
 
 inline Scale offload_scale_from_env(int world_size) noexcept {

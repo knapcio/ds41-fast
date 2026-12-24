@@ -486,13 +486,14 @@ struct ScaleRowCompact {
         }
     }
 
-    // Row of an offloaded expert, raw or packed.
-    __device__ __forceinline__ void init_slot(const uint8_t* table, int sc_row, int k_blks, int I_dim) {
+    // Row of the S1 or S3 table of an offloaded expert, raw or packed.
+    __device__ __forceinline__ void init_slot(const uint8_t* table, bool is_s1, int sc_row, int k_blks, int I_dim) {
         if (sc_row >= I_dim) {
             meta = 255u;
             return;
         }
-        const auto r = ds41::tp2::open_slot_scale_row(table, static_cast<uint32_t>(sc_row), static_cast<uint32_t>(k_blks));
+        const auto r = ds41::tp2::open_slot_scale_row(table, static_cast<uint32_t>(sc_row), static_cast<uint32_t>(k_blks),
+                                                      ds41::tp2::s13_to_wide_rows(I_dim, is_s1));
         sp_row   = r.row;
         base_rep = replicate_u8x4(static_cast<uint8_t>(r.base));
         const bool raw = r.mode == ds41::tp2::kScaleRowRaw;
@@ -566,13 +567,14 @@ struct ScaleRowSmemM1 {
         }
     }
 
-    // Row of an offloaded expert, raw or packed.
-    __device__ __forceinline__ void init_slot(const uint8_t* table, int sc_row, int k_blks, int I_dim) {
+    // Row of the S1 or S3 table of an offloaded expert, raw or packed.
+    __device__ __forceinline__ void init_slot(const uint8_t* table, bool is_s1, int sc_row, int k_blks, int I_dim) {
         if (sc_row >= I_dim) {
             meta = 255u;
             return;
         }
-        const auto r = ds41::tp2::open_slot_scale_row(table, static_cast<uint32_t>(sc_row), static_cast<uint32_t>(k_blks));
+        const auto r = ds41::tp2::open_slot_scale_row(table, static_cast<uint32_t>(sc_row), static_cast<uint32_t>(k_blks),
+                                                      ds41::tp2::s13_to_wide_rows(I_dim, is_s1));
         sp_row   = r.row;
         base_rep = replicate_u8x4(static_cast<uint8_t>(r.base));
         meta     = r.mode == ds41::tp2::kScaleRowRaw ? 0u : r.mode;
@@ -751,7 +753,7 @@ using SmemW1W3P24d384t = Smem384<96>;
 //     Warps 0..11  (384T, 2x6): Consumers @ setmaxnreg.inc(160)
 //     Warps 12..15 (128T):      Producers @ setmaxnreg.dec(32)
 //
-// EXPERT_WAVE (both kernels): one wave of the TP=2 expert offload. The tensor maps were rewritten in place, the
+// EXPERT_WAVE (both kernels): one wave of the expert offload (W <= 2). The tensor maps were rewritten in place, the
 // scale tables are those of expert slots (raw or packed rows), and the activations are plain [M, H] rows. Consumers
 // get 152 registers and producers 56: with 32 the producers spill on nvcc 13.0.88. Both splits use all 64K registers
 // of an SM.
@@ -839,7 +841,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         const uint8_t*  s_e = is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e];
         detail::ScaleRowSmemM1 ws;
         if constexpr (EXPERT_WAVE) {
-            ws.init_slot(s_e, sc_row, k_blks, I_dim);
+            ws.init_slot(s_e, is_s1, sc_row, k_blks, I_dim);
         } else {
             const uint32_t* o_e = is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr);
             ws.init(s_e, o_e, sc_row, k_blks, I_dim);
@@ -1248,7 +1250,7 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
         const int sc_loc = is_s1 ? tid : (tid - N_TILE);
         detail::ScaleRowCompact ws;
         if constexpr (EXPERT_WAVE) {
-            ws.init_slot(is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e], n0 + sc_loc, k_blks, I_dim);
+            ws.init_slot(is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e], is_s1, n0 + sc_loc, k_blks, I_dim);
         } else {
             ws.init(is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e],
                     is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr),

@@ -62,7 +62,7 @@ public:
         if (slots == 0u) return true;
         const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
         const uintptr_t bytes = static_cast<uintptr_t>(slots) * stride_of(compact);
-        if (!base || (lo & 15u) != 0u || lo + bytes < lo) return false;
+        if (!base || bytes == 0u || (lo & 15u) != 0u || lo + bytes < lo) return false;
         const auto at = std::lower_bound(slabs_.begin(), slabs_.end(), lo,
                                          [](const Slab& s, uintptr_t a) { return s.lo < a; });
         if (at != slabs_.end() && lo + bytes > at->lo) return false;
@@ -102,7 +102,7 @@ public:
 
 private:
     uintptr_t stride_of(bool compact) const noexcept {
-        return compact ? ds41::tp2::kCompactSlotStrideBytes : raw_.slot_bytes;
+        return compact ? ds41::tp2::compact_slot_layout(raw_).stride_bytes : raw_.slot_bytes;
     }
     struct Slab {
         uintptr_t lo;
@@ -116,7 +116,7 @@ private:
 };
 
 // Per-expert tables of one wave, uploaded with a single copy. Scale rows have a fixed stride in both slot layouts,
-// so there are no hybrid-scale offset tables. The kernels read s1, s3 and s2 through `tp2::open_slot_scale_row`.
+// so there are no hybrid-scale offset tables. s1, s3 and s2 are tagged like the slot: bit 0 is set if the rows are packed.
 struct WaveTable {
     TensorMapBytes w1[kExperts];
     TensorMapBytes w3[kExperts];

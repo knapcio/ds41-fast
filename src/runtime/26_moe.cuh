@@ -238,7 +238,8 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
     return check_cuda(ds41::router_pred::launch_nvme_predict_next_layer_cold(
                           d_x_norm, gate, nw.ffn_gate_bias.data, nw.ffn_gate_bias.dtype,
                           &tp2_slot_table_dev_->hot_slot_ptrs[next][0], d_tp2_req_seq_, tp2_doorbell_dev_,
-                          d_tp2_pred_raw_, next, M, nw.shared_w1.rows, tp2_router_pred_.max_candidates, s_aux_),
+                          d_tp2_pred_raw_, next, M, nw.shared_w1.rows, tp2_router_pred_.max_candidates, s_aux_,
+                          d_cold_shield_),
                       "next-layer router pred", err_out);
 }
 
@@ -317,7 +318,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u, tp2_step_id_,
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
                 doorbell_flags, 200000000u,
-                d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_),
+                d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_,
+                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id)),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
@@ -405,7 +407,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             }
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
-                    M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
+                    M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -416,7 +419,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         } else {
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
-                    M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
+                    M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }

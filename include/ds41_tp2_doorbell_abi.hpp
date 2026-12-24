@@ -59,7 +59,7 @@ inline constexpr size_t   kTp2DoorbellBytes         = 4096u; // Single 4 KiB HOS
 inline constexpr uint32_t kTp2DoorbellNumLayers     = static_cast<uint32_t>(ds41::kNumLayers);        // 40
 inline constexpr uint32_t kTp2DoorbellNumExperts    = static_cast<uint32_t>(ds41::kNumRoutedExperts); // 384
 inline constexpr uint32_t kTp2DoorbellBitmapWords   = (kTp2DoorbellNumExperts + 63u) / 64u;           // 6
-inline constexpr uint32_t kTp2DoorbellLookaheadMaxK = 4u;
+inline constexpr uint32_t kTp2DoorbellLookaheadMaxK = 6u;
 inline constexpr uint32_t kTp2DoorbellMaxPromotions = 100u;  // 100 x 32 B = 3,200 B -> 4,096 B exact!
 
 // Mirrors ds41::comm::kRingStatusTransportFailed (= 3u) without pulling in ring headers.
@@ -363,10 +363,10 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     uint64_t prefetch_seq;                             // offset 256
     uint32_t prefetch_layer;                           // offset 264
     uint32_t prefetch_count;                           // offset 268
-    uint32_t prefetch_eids[kTp2DoorbellLookaheadMaxK]; // offset 272 (16 B)
-    uint64_t prefetch_bm[kTp2DoorbellBitmapWords];     // offset 288 (48 B)
-    uint64_t prefetch_after_seq;                       // offset 336: read ahead only once this request is served
-    uint8_t  pad_cl2[128 - 88];
+    uint32_t prefetch_eids[kTp2DoorbellLookaheadMaxK]; // offset 272 (24 B)
+    uint64_t prefetch_bm[kTp2DoorbellBitmapWords];     // offset 296 (48 B)
+    uint64_t prefetch_after_seq;                       // offset 344: read ahead only once this request is served
+    uint8_t  pad_cl2[128 - 96];
 
     // Cache Lines 3..6 (bytes 384..895): 4-slot GPU -> CPU request ring
     Tp2DoorbellSlot slots[kTp2DoorbellRingSlots];      // offset 384 (512 B)
@@ -439,8 +439,8 @@ static_assert(offsetof(Tp2DoorbellAbi, prefetch_seq) == 256);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_layer) == 264);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_count) == 268);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_eids) == 272);
-static_assert(offsetof(Tp2DoorbellAbi, prefetch_bm) == 288);
-static_assert(offsetof(Tp2DoorbellAbi, prefetch_after_seq) == 336);
+static_assert(offsetof(Tp2DoorbellAbi, prefetch_bm) == 296);
+static_assert(offsetof(Tp2DoorbellAbi, prefetch_after_seq) == 344);
 static_assert(offsetof(Tp2DoorbellAbi, slots) == 384);
 static_assert(offsetof(Tp2DoorbellAbi, out_promotions) == 896);
 

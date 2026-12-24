@@ -40,6 +40,7 @@
 #include "ds41_propcal.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_startup_agree.hpp"
+#include "ds41_tp2_cold_shield.hpp"
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_vision_tp.hpp"
 
@@ -305,6 +306,7 @@ public:
     uint32_t worker_fwd_vis_seq_ = 0u;
     WirePrefillSlice worker_prefill_slice_{};
     WirePaired32k worker_paired_32k_{};
+    ds41::cold_shield::Rows worker_cold_shield_{};
 };
 } // namespace engine
 #undef DualRailRoceLink
@@ -346,6 +348,7 @@ struct Fwd {
     uint32_t vis_seq = 0u;
     WirePrefillSlice slice{};
     WirePaired32k pair{};
+    ds41::cold_shield::Rows shield{};
     std::shared_ptr<const std::vector<int32_t>> prompt; // null: the caller names no prompt
     uint64_t key = 0u;
     int rows() const { return int(tokens.size()); }
@@ -382,7 +385,8 @@ WireForkCmd a_fork(int32_t src) {
     return c;
 }
 
-// The CMD_FORWARD encoder of v0.16.0, written again on purpose: with the switch off no byte may change.
+// The CMD_FORWARD encoder of v0.16.0, written again on purpose: with the switch off no byte may change. The cold shield
+// came later, as the last trailer.
 std::vector<uint8_t> v016_bytes(const Fwd& f) {
     std::vector<uint8_t> out;
     auto put = [&](const void* p, size_t n) {
@@ -400,6 +404,7 @@ std::vector<uint8_t> v016_bytes(const Fwd& f) {
     if (f.vis_seq != 0u) flags |= 1u << 20;
     if (f.slice.generation != 0u) flags |= 1u << 22;
     if (f.pair.chunk0_tokens != 0) flags |= 1u << 23;
+    if (f.shield.armed()) flags |= 1u << 27;
     put_u32(0x4453434Du);
     put_u32(1u);
     put_u32(uint32_t(f.rows()));
@@ -435,6 +440,7 @@ std::vector<uint8_t> v016_bytes(const Fwd& f) {
     if (f.vis_seq != 0u) put_u32(f.vis_seq);
     if (f.slice.generation != 0u) put(&f.slice, sizeof(f.slice));
     if (f.pair.chunk0_tokens != 0) put(&f.pair, sizeof(f.pair));
+    if (f.shield.armed()) put(&f.shield, sizeof(f.shield));
     return out;
 }
 
@@ -448,7 +454,7 @@ bool broadcast(Mesh& m, const Fwd& f) {
         f.extra_flags, f.prompt_total_len, f.snap_slots.data(), f.snap_ks.data(), int(f.snap_slots.size()),
         f.has_fork ? &f.fork : nullptr, f.la_tokens.empty() ? nullptr : &f.la, f.la_tokens.data(), f.vis_seq,
         f.slice.generation != 0u ? &f.slice : nullptr, f.pair.chunk0_tokens != 0 ? &f.pair : nullptr,
-        f.prompt ? &src : nullptr);
+        f.prompt ? &src : nullptr, f.shield.armed() ? &f.shield : nullptr);
 }
 
 // Everything a worker gets out of one command.
@@ -464,11 +470,13 @@ struct Got {
     WireEngramLookaheadHdr la{};
     WirePrefillSlice slice{};
     WirePaired32k pair{};
+    ds41::cold_shield::Rows shield{};
 };
 void keep_trailers(const Mesh& w, Got& g) {
     g.vis_seq = w.worker_fwd_vis_seq_;
     g.slice = w.worker_prefill_slice_;
     g.pair = w.worker_paired_32k_;
+    g.shield = w.worker_cold_shield_;
 }
 Got poll_worker(Mesh& w, int timeout_ms) {
     Got g;
@@ -498,7 +506,8 @@ bool same_got(const Got& a, const Got& b) {
            same_vec(a.snap_ks, b.snap_ks) && same(&a.fork, &b.fork, sizeof(a.fork)) && same(&a.la, &b.la, sizeof(a.la)) &&
            same_vec(a.la_tokens, b.la_tokens) && same_vec(a.trunc, b.trunc) && a.has_trunc == b.has_trunc &&
            a.has_trunc_fork == b.has_trunc_fork && same(&a.trunc_fork, &b.trunc_fork, sizeof(a.trunc_fork)) &&
-           a.vis_seq == b.vis_seq && same(&a.slice, &b.slice, sizeof(a.slice)) && same(&a.pair, &b.pair, sizeof(a.pair));
+           a.vis_seq == b.vis_seq && same(&a.slice, &b.slice, sizeof(a.slice)) && same(&a.pair, &b.pair, sizeof(a.pair)) &&
+           same(&a.shield, &b.shield, sizeof(a.shield));
 }
 // What the parser makes of the v0.16.0 bytes: the reference for every compact command.
 Got v016_got(const Fwd& f) {
@@ -507,6 +516,7 @@ Got v016_got(const Fwd& f) {
     CHECK(parse(w, v016_bytes(f), g));
     CHECK(same_vec(g.slots, f.slots) && same_vec(g.tokens, f.tokens) && same_vec(g.positions, f.positions));
     CHECK(same_sps(g.sps, f.sps) && same_vec(g.la_tokens, f.la_tokens));
+    CHECK(same(&g.shield, &f.shield, sizeof(f.shield)));
     return g;
 }
 
@@ -710,6 +720,14 @@ void test_command_matrix() {
                 f.has_fork = true;
                 f.fork = a_fork(f.slots[0]);
                 cases.push_back(f);
+                if (m > 1) { // cold shield, alone and behind a deferred truncate
+                    const float conf[] = {0.9f, 0.5f, 0.25f};
+                    f = base;
+                    f.shield = ds41::cold_shield::arm(std::min(m, 4), conf, 3);
+                    cases.push_back(f);
+                    f.trunc = {{3, 100, -1, 2, 90}};
+                    cases.push_back(f);
+                }
                 f = base; // everything that can go together
                 f.trunc = {{3, 100, -1, 2, 90}};
                 add_lookahead(f, 777);
@@ -791,6 +809,40 @@ void test_decode_batches_stay_long() {
     f.positions[5] = f.positions[4];
     expect_long(f);
     std::printf("[PASS] %d decode batches keep the long form\n", n);
+}
+
+// A cold shield that is not one of this pass must neither be sent nor be taken.
+void test_broken_cold_shield() {
+    const float conf[] = {0.9f, 0.5f, 0.25f};
+    Fwd f = prefill(4, true, 5u);
+    f.shield = ds41::cold_shield::arm(4, conf, 3);
+    const std::vector<uint8_t> good = v016_bytes(f);
+    const auto taken = [&](const ds41::cold_shield::Rows& s, size_t keep) {
+        std::vector<uint8_t> bytes = good;
+        std::memcpy(bytes.data() + bytes.size() - sizeof(s), &s, sizeof(s));
+        bytes.resize(bytes.size() - sizeof(s) + keep);
+        Mesh w(1, 4, false);
+        Got g;
+        const bool ok = parse(w, bytes, g);
+        CHECK(ok != w.poisoned_);
+        return ok;
+    };
+    ds41::cold_shield::Rows s = f.shield;
+    CHECK(taken(s, sizeof(s)));
+    CHECK(!taken(s, sizeof(s) - 4u)); // cut off
+    s.live = 3;
+    CHECK(!taken(s, sizeof(s))); // a cut before the first layer
+    s = f.shield;
+    s.rows = s.live = 5;
+    CHECK(!taken(s, sizeof(s))); // more rows than the pass
+    s.rows = s.live = 1;
+    CHECK(!taken(s, sizeof(s)));
+
+    Mesh w(1, 4, false); // a command without one clears it
+    Got g;
+    CHECK(parse(w, good, g) && g.shield.armed());
+    CHECK(parse(w, v016_bytes(prefill(4, true, 5u)), g) && !g.shield.armed());
+    std::printf("[PASS] cold shield trailer: checked, and cleared by the next command\n");
 }
 
 // ---- 3. Broken compact commands ----------------------------------------------------------------------------------
@@ -1758,6 +1810,7 @@ int main() {
     test_rows_uniform();
     test_command_matrix();
     test_decode_batches_stay_long();
+    test_broken_cold_shield();
     test_broken_compact_commands();
     test_frames();
     test_burst_plan();

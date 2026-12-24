@@ -44,6 +44,7 @@ namespace sp   = ds41::tp2_split_moe;
 namespace tail = ds41::tp2_tail;
 
 constexpr uint64_t kSlot = tp2::kTp2AbiSlotStrideBytes;
+constexpr tp2::CompactSlotLayout kPacked = tp2::compact_slot_layout(1152);
 
 // Addresses only, nothing is read or written.
 const uint8_t* at(uint64_t slots, uint64_t extra = 0u) {
@@ -84,7 +85,7 @@ void test_slot_index() {
     CHECK(index.size() == 0 && index.find(at(10)) == -1);
 
     // Compact slots have a stride of their own and are only known by their tagged reference.
-    const auto packed = [](uint64_t i) { return at(100) + i * tp2::kCompactSlotStrideBytes; };
+    const auto packed = [](uint64_t i) { return at(100) + i * kPacked.stride_bytes; };
     CHECK(index.add_slab(packed(0), 30, /*compact=*/true));
     CHECK(!index.add_slab(packed(29), 1, true) && !index.add_slab(at(128), 1)); // 30 compact slots take 28.8 raw ones
     CHECK(index.add_slab(at(129), 3));
@@ -121,9 +122,10 @@ void test_packed_scale_decoders() {
     }
 }
 
-// `compact`: the residents have packed scales. Staging and the banks are always raw.
-void test_wave_table(bool compact) {
+// `compact`: the residents have packed scales. Staging and the banks are always raw. `l`: the expert width.
+void test_wave_table(bool compact, const tp2::CompactSlotLayout& l) {
     tma::SlotIndex index;
+    index.clear(l.raw);
     CHECK(index.add_slab(at(100), 252, compact) && index.add_slab(at(2000), 64) && index.add_slab(at(3000), 8));
     std::vector<tma::TensorMapBytes> maps(2u * static_cast<size_t>(index.size()));
     for (size_t i = 0; i < maps.size(); ++i) {
@@ -154,12 +156,12 @@ void test_wave_table(bool compact) {
             CHECK(std::memcmp(&table->w1[e], &maps[2 * i], 128) == 0);
             CHECK(std::memcmp(&table->w3[e], &maps[2 * i + 1], 128) == 0);
             if (tp2::slot_ref_is_compact(b)) { // the scale tables keep the tag, the weights are plain addresses
-                CHECK(table->s1[e] == b + tp2::kCompactOffS1 && table->s3[e] == b + tp2::kCompactOffS3);
-                CHECK(table->w2[e] == b - 1 + tp2::kCompactOffW2 && table->s2[e] == b + tp2::kCompactOffS2);
+                CHECK(table->s1[e] == b + l.off_s1 && table->s3[e] == b + l.off_s3);
+                CHECK(table->w2[e] == b - 1 + l.off_w2 && table->s2[e] == b + l.off_s2);
                 continue;
             }
-            CHECK(table->s1[e] == b + sp::kTp2OffS1 && table->s3[e] == b + sp::kTp2OffS3);
-            CHECK(table->w2[e] == b + sp::kTp2OffW2 && table->s2[e] == b + sp::kTp2OffS2);
+            CHECK(table->s1[e] == b + l.raw.off_s1 && table->s3[e] == b + l.raw.off_s3);
+            CHECK(table->w2[e] == b + l.raw.off_w2 && table->s2[e] == b + l.raw.off_s2);
         }
     };
     CHECK(tma::fill_wave_table(bases.data(), index, maps, *table));
@@ -539,8 +541,10 @@ int main() {
     test_one_node_slots();
     test_tma_switch();
     test_slot_index();
-    test_wave_table(false);
-    test_wave_table(true);
+    for (const bool compact : {false, true}) {
+        test_wave_table(compact, kPacked);
+        test_wave_table(compact, tp2::compact_slot_layout(2304));
+    }
     test_packed_scale_decoders();
     test_table_memory();
     test_w1w3_grid_bound();

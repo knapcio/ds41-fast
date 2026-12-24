@@ -536,23 +536,39 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             const uint8_t*  s2_e = s2_ptrs[e];
             const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
             const int sc_col = col_global + tid;
-            const uint8_t* sp2_row;
-            uint8_t mode2_row;
-            if (o2_e == nullptr) {
+            const uint8_t* sp2_row = nullptr;
+            uint8_t mode2_row = 255u;
+            bool packed_slot = false; // S2 of a compact expert slot (its table pointer is tagged)
+            if constexpr (ds41::tp2::has_compact_slots(InterWidth)) packed_slot = ds41::tp2::slot_ref_is_compact(s2_e);
+            if (packed_slot) {
+            } else if (o2_e == nullptr) {
                 sp2_row   = s2_e + static_cast<size_t>(sc_col) * K_BLKS;
                 mode2_row = 255u;
-                if constexpr (ds41::tp2::has_compact_slots(InterWidth)) {
-                    // S2 of an expert slot, raw or packed.
-                    static_assert(ds41::tp2::kScaleRowRaw == 255u);
-                    const auto r = ds41::tp2::open_slot_scale_row(s2_e, static_cast<uint32_t>(sc_col), K_BLKS);
-                    sp2_row   = r.row;
-                    mode2_row = static_cast<uint8_t>(r.mode);
-                }
             } else {
                 sp2_row   = s2_e + __ldg(o2_e + sc_col);
                 mode2_row = __ldg(sp2_row);
             }
-            if (mode2_row == 1u) {
+            if (packed_slot) {
+                if constexpr (ds41::tp2::has_compact_slots(InterWidth)) {
+                    constexpr auto kSlot       = ds41::tp2::compact_slot_layout(InterWidth);
+                    constexpr int  kSplit      = static_cast<int>(kSlot.w2_split);
+                    constexpr int  kRowWords   = static_cast<int>(ds41::tp2::kScaleBlksW2) / 4;
+                    constexpr uint32_t kToWide = static_cast<uint32_t>(kSlot.off_wide - kSlot.off_s2);
+                    static_assert(kSplit * kRowWords == SFW);
+                    const uint8_t* const table = ds41::tp2::slot_ref_address(s2_e);
+                    #pragma unroll 1
+                    for (int h = 0; h < kSplit; ++h) {
+                        const auto r = ds41::tp2::open_packed_scale_row(
+                            table, static_cast<uint32_t>(sc_col * kSplit + h), ds41::tp2::kScaleBlksW2, table + kToWide);
+                        #pragma unroll 1
+                        for (int ks = 0; ks < kRowWords; ++ks) {
+                            smSFB[h * kRowWords + ks][tid] = (r.mode == ds41::tp2::kScaleRowRaw)
+                                ? ds41::tp2::load_scale_u32(r.row + ks * 4)
+                                : ds41::tp2::unpack_scales4(r.base, ds41::tp2::load_scale_u8(r.row + 2 + ks));
+                        }
+                    }
+                }
+            } else if (mode2_row == 1u) {
                 const uint32_t b = __ldg(sp2_row + 1);
                 if constexpr (SFW > 6) {
                     #pragma unroll 1

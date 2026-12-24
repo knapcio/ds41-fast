@@ -346,7 +346,7 @@ __global__ void rt_cert_int8_build_kernel(
     const bool row_nonfinite = (sm_nf[0] != 0u);
     const float amax = sm_max[0];
     const float sc = (!row_nonfinite && amax > 0.0f) ? (amax / 127.0f) : 0.0f;
-    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const float inv_sc = ds41::dspark_g16::int8_inv_scale(sc);
     const double w_norm = (tid == 0) ? sqrt(sm_sum[0]) : 0.0;
 
     int8_t* dst = w_int8 + static_cast<size_t>(v) * K;
@@ -356,8 +356,7 @@ __global__ void rt_cert_int8_build_kernel(
         if (row_nonfinite || !isfinite(val)) {
             dst[k] = 0;
         } else {
-            float qf = fminf(127.0f, fmaxf(-127.0f, val * inv_sc));
-            int qi = __float2int_rn(qf);
+            const int qi = ds41::dspark_g16::int8_weight(val, inv_sc);
             dst[k] = static_cast<int8_t>(qi);
             float deq = static_cast<float>(qi) * sc;
             double diff = static_cast<double>(val) - static_cast<double>(deq);

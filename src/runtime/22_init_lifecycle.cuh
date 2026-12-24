@@ -1161,7 +1161,7 @@ bool Ds41Tp4Runtime::init(
     }
     // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
     // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
-    dspark_head_g16_ = false;
+    dspark_head_g16_ = dspark_head_bf16_refine_ = false;
     if (ds41::dspark_g16::env_enabled() && weights_->has_dspark()) {
         const int vocab_local = weights_->lmhead_g16().vocab_local;
         const bool have_plane = lmhead_g16_enabled_ && vocab_local == weights_->head_weight().rows;
@@ -1991,21 +1991,30 @@ bool Ds41Tp4Runtime::init(
                        !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) &&
                        !(head == &owned_dspark_int8_head_ && env_cert_hi4_low_m())) {
                 auto& state = *static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
-                // The g16 draft head refines from Packed7 and never scans Packed5.
+                // The g16 draft head refines from head.weight, with the scales of this table, or from Packed7. It never
+                // scans Packed5.
+                const auto& hw = weights_->head_weight();
+                dspark_head_bf16_refine_ = dspark_head_g16_ && head == &owned_dspark_int8_head_ &&
+                    (reinterpret_cast<uintptr_t>(hw.data) & 15u) == 0u &&
+                    ds41::dspark_g16::env_refine_from_bf16(weights_->world_size());
                 const bool want_draft5 = ds41::p37d::env_dspark_head_packed5() && !dspark_head_g16_;
-                if (!check_cuda(ds41::dspark_p17f::prepare_packed7(state, head->w_int8, head->row_scale,
-                                                                  head->vocab_local, head->hidden_size, want_draft5),
-                                "initialize DSpark packed7", err_out)) {
+                if (dspark_head_bf16_refine_) {
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_HEAD_BF16_REFINE=1: draft head refines from head.weight, "
+                                 "no Packed7 copy (at least %zu MiB saved)\n", weights_->rank(),
+                                 (static_cast<size_t>(head->vocab_local) * ds41::dspark_g16::kPacked7RowMin) >> 20);
+                } else if (!check_cuda(ds41::dspark_p17f::prepare_packed7(state, head->w_int8, head->row_scale,
+                                                                          head->vocab_local, head->hidden_size, want_draft5),
+                                       "initialize DSpark packed7", err_out)) {
                     destroy();
                     return false;
                 }
-                if (dspark_head_g16_ && !state.packed7.tiles) {
+                if (dspark_head_g16_ && !dspark_head_bf16_refine_ && !state.packed7.tiles) {
                     dspark_head_g16_ = false; // the raw INT8 head stays, as without the flag
                     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DSPARK_HEAD_G16=1: not active, no memory for Packed7\n", weights_->rank());
                 }
                 // A shared certified matrix must stay raw for target verification.
-                // For a private proposal head retain only the scales and packed bytes.
-                if (state.packed7.tiles && head == &owned_dspark_int8_head_) {
+                // For a private proposal head retain only the scales and packed bytes, if there are any.
+                if ((dspark_head_bf16_refine_ || state.packed7.tiles) && head == &owned_dspark_int8_head_) {
                     cudaFree(const_cast<int8_t*>(head->w_int8));
                     owned_dspark_int8_head_.w_int8 = nullptr;
                 }
@@ -2287,8 +2296,8 @@ bool Ds41Tp4Runtime::init_tp2_display_carveout(int cuda_device) noexcept {
     return false;
 }
 
-// Chooses the resident slot layout. Compact slots (`DS41_TP2_SCALE_HYB`, default on) need Mode A and an experts
-// file in which the scales of every expert fit. They exist on two nodes only. Both ranks must choose the same one: the slot size sets the layer
+// Chooses the resident slot layout. Compact slots (`DS41_TP2_COMPACT_SLOTS`, default on) need Mode A and an experts
+// file in which the scales of every expert fit. Two ranks must choose the same one: the slot size sets the layer
 // caps, and the two residency directories run in lockstep.
 bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, std::string* err_out) {
     const auto  t0 = std::chrono::steady_clock::now();
@@ -2296,19 +2305,21 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     uint64_t    local_ok  = 0ULL;
     uint32_t    pool_used = 0u; // wide-row pool bytes of the expert that needs most
     out_compact = false;
-    if (!ds41::tp2::has_compact_slots(nvme_spec().inter_per_rank)) return true; // one node: raw 18 MiB slots only
+    const auto layout = ds41::tp2::compact_slot_layout(nvme_spec().blob_offsets());
     if (!is_mode_a) {
         why = "Mode B reads NVMe straight into resident slots";
-    } else if (!env_flag_default_on("DS41_TP2_SCALE_HYB")) {
+    } else if (!env_flag_default_on("DS41_TP2_COMPACT_SLOTS")) {
+        why = "DS41_TP2_COMPACT_SLOTS=0";
+    } else if (!env_flag_default_on("DS41_TP2_SCALE_HYB")) { // the name of this switch before one node had it
         why = "DS41_TP2_SCALE_HYB=0";
     } else if (ds41::tp2::expb_scales_are_packable(tp2_experts_fd_, tp2_expb_index_, /*n_threads=*/8u, &why,
-                                                         &pool_used)) {
+                                                  &pool_used)) {
         local_ok = 1ULL;
     }
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
     if (can_vote && !comm_.allgather_host_small(&local_ok, votes.data(), sizeof(uint64_t), comm_seq_++)) {
-        if (err_out) *err_out = "TP=2 resident slot layout consensus allgather failed";
+        if (err_out) *err_out = "resident slot layout consensus allgather failed";
         return false;
     }
     out_compact = tp2_stage_a::compact_slots_agreed(
@@ -2320,12 +2331,11 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     if (out_compact) {
         std::fprintf(stderr, "[ds41_tp2] rank=%d resident slots: compact, %llu B (raw %llu B), wide scale rows use "
                              "at most %u of %u B, scale check %.2fs\n",
-                     weights_->rank(), static_cast<unsigned long long>(ds41::tp2::kCompactSlotStrideBytes),
-                     static_cast<unsigned long long>(ds41::tp2::kExpertSlotBytes), pool_used,
-                     ds41::tp2::kWideRowPoolBytes, check_s);
+                     weights_->rank(), static_cast<unsigned long long>(layout.stride_bytes),
+                     static_cast<unsigned long long>(layout.raw.slot_bytes), pool_used, layout.pool_bytes, check_s);
     } else {
         std::fprintf(stderr, "[ds41_tp2] rank=%d resident slots: raw, %llu B (%s)\n", weights_->rank(),
-                     static_cast<unsigned long long>(ds41::tp2::kExpertSlotBytes), why.c_str());
+                     static_cast<unsigned long long>(layout.raw.slot_bytes), why.c_str());
     }
     return true;
 }
@@ -2434,7 +2444,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_partials_max_m_ = std::max(kDecodeGraphMaxM, std::min(cfg_.max_batch_tokens, partials_cap_cfg));
 
     const uint64_t slot_bytes          = tp2_expb_index_.hdr.blob_stride_bytes; // file, staging, banks
-    const uint64_t resident_slot_bytes = compact_slots ? ds41::tp2::kCompactSlotStrideBytes : slot_bytes;
+    const uint64_t resident_slot_bytes =
+        compact_slots ? ds41::tp2::compact_slot_layout(offload_spec.blob_offsets()).stride_bytes : slot_bytes;
     const size_t partials_bytes =
         static_cast<size_t>(tp2_partials_max_m_) * static_cast<size_t>(kTopK) *
         static_cast<size_t>(kHiddenSize) * sizeof(float);
@@ -2545,6 +2556,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     // Next-layer read-ahead. Its slots are not part of the plan above, so the resident caps are the same with it on
     // and off. If the RAM does not hold them as well, the offload runs without it.
+    cold_shield_cfg_ = ds41::cold_shield::config_from_env(weights_->world_size());
     tp2_router_pred_ = ds41::router_pred::config_from_env(weights_->world_size());
     auto read_ahead  = tp2_stage_a::plan_read_ahead(
         tp2_router_pred_, std::getenv("DS41_TP2_LOOKAHEAD_MAX"), is_mode_a, weights_->world_size());
@@ -2934,6 +2946,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      read_ahead.from_history ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
     }
+    if (cold_shield_cfg_.enabled) {
+        std::fprintf(stderr,
+                     "[ds41_tp2] rank=%d cold shield on: tau=%.3f per new cold expert at layer 0, %.3f at the last one "
+                     "(DS41_TP2_COLD_SHIELD=0 turns it off)\n",
+                     weights_->rank(), cold_shield_cfg_.tau_at(0), cold_shield_cfg_.tau_at(kNumLayers - 1));
+    }
     return true;
 }
 
@@ -3002,6 +3020,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     release_slab(tp2_probation_slab_);
     release_slab(tp2_pad_slab_);
     tp2_router_pred_ = ds41::router_pred::Config{};
+    cold_shield_cfg_ = ds41::cold_shield::Config{};
 
     auto freep = [preserve_gpu_bufs](auto*& p) noexcept {
         if (p) {
@@ -4306,6 +4325,7 @@ void Ds41Tp4Runtime::destroy() {
             if (owned_dspark_int8_head_.row_bound) cudaFree(const_cast<float*>(owned_dspark_int8_head_.row_bound));
         }
         owned_dspark_int8_head_ = CertInt8HeadView{};
+        dspark_head_bf16_refine_ = false;
         freep(d_dspark_int4_w_);
         freep(d_dspark_int4_amax_);
         d_dspark_int4_rscale_ = nullptr;

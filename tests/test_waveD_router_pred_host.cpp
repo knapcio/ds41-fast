@@ -472,7 +472,7 @@ void test_config() {
         return rp::resolve_config(world, on, k, skip);
     };
     const rp::Config w1 = cfg(1, nullptr);
-    CHECK(w1.enabled && w1.max_candidates == 3u);
+    CHECK(w1.enabled && w1.max_candidates == 5u && cfg(2, "1").max_candidates == 3u);
     for (int l = 0; l < ds41::kNumLayers; ++l) {
         const bool want = l >= 2 && l <= 38 && l != 15 && l != 16;
         CHECK(w1.predicts(l, 1) == want && w1.predicts(l, 16) == want);
@@ -484,8 +484,12 @@ void test_config() {
     CHECK(!cfg(2, nullptr).predicts(5, 1));
     CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled); // all experts in RAM
 
-    CHECK(cfg(1, "1", "1").max_candidates == 1u && cfg(1, "1", "2").max_candidates == 2u);
-    for (const char* bad : {"0", "4", "-1", "x", "", "11"}) CHECK(cfg(1, "1", bad).max_candidates == 3u);
+    for (uint32_t k = 1u; k <= rp::kMaxCandidates; ++k) {
+        for (const int w : {1, 2}) CHECK(cfg(w, "1", std::to_string(k).c_str()).max_candidates == k);
+    }
+    for (const char* bad : {"0", "7", "-1", "x", "", "11"}) {
+        CHECK(cfg(1, "1", bad).max_candidates == 5u && cfg(2, "1", bad).max_candidates == 3u);
+    }
 
     CHECK(cfg(1, "1", nullptr, "").predicts(0, 1) && !cfg(1, "1", nullptr, "").predicts(39, 1));
     const rp::Config some = cfg(1, "1", nullptr, "3,7-9");
@@ -571,7 +575,7 @@ void test_router_math() {
     for (int trial = 0; trial < 600; ++trial) {
         const int      rows  = 1 + trial % 16;
         const bool     ties  = trial % 3 == 0;
-        const uint32_t k     = 1u + uint32_t(trial / 7) % 3u;
+        const uint32_t k     = 1u + uint32_t(trial / 7) % rp::kMaxCandidates;
         const uint32_t in_ram = trial % 11 == 0 ? 384u : uint32_t(rng() % 380u);
         std::vector<float> raw(size_t(rows) * E), b(static_cast<size_t>(E));
         const auto score = [&] { return ties ? 0.25f * float(rng() % 5u) : gauss(rng); };
@@ -606,6 +610,10 @@ void test_hint_line() {
     CHECK(r.doorbell->prefetch_eids[0] == 5u && r.doorbell->prefetch_eids[1] == 70u && r.doorbell->prefetch_eids[2] == 383u);
     const uint64_t want[kBitmapWords] = {1ULL << 5, 1ULL << 6, 0u, 0u, 0u, 1ULL << 63};
     CHECK(std::memcmp(r.doorbell->prefetch_bm, want, sizeof(want)) == 0);
+    r.hint(4u, {10u, 11u, 12u, 13u, 14u, 15u}, 9u); // the widest one leaves its neighbours alone
+    CHECK(r.doorbell->prefetch_seq == 4ULL && r.doorbell->prefetch_count == rp::kMaxCandidates);
+    for (uint32_t i = 0u; i < rp::kMaxCandidates; ++i) CHECK(r.doorbell->prefetch_eids[i] == 10u + i);
+    CHECK(r.doorbell->prefetch_bm[0] == 0xFC00ULL && r.doorbell->prefetch_after_seq == 9ULL);
     r.arbiter.exit_prefill();
     CHECK(r.drive->guesses() == 0u); // request 9 has not been served
 }
@@ -826,25 +834,26 @@ void test_gating(int world, uint64_t w13, uint64_t w2) {
     CHECK(r.done(late) && eventually([&] { return d.in_flight() == 0u; }));
 
     // Slots that served a hit belong to the GPU until it reports the layer done. Two more hints have to share the rest.
-    const auto three = r.cold(30u, 3u);
+    const uint32_t n    = cfg.max_candidates; // half of the slots
+    const auto     held = r.cold(30u, n);
     uint64_t landed = r.engine.stats().read_ahead_bytes;
-    r.hint(30u, three);
-    CHECK(r.read_ahead(landed += 3u * w13));
-    const uint64_t s3 = r.ring(30u, three);
+    r.hint(30u, held);
+    CHECK(r.read_ahead(landed += n * w13));
+    const uint64_t s3 = r.ring(30u, held);
     CHECK(eventually([&] { return r.done(s3); }));
     for (uint32_t l : {31u, 32u}) {
-        r.hint(l, r.cold(l, 3u));
-        CHECK(r.read_ahead(landed += 3u * w13));
-        for (uint16_t e : three) {
+        r.hint(l, r.cold(l, n));
+        CHECK(r.read_ahead(landed += n * w13));
+        for (uint16_t e : held) {
             CHECK(r.in_probation(30u, e));
             r.check_expert(30u, e);
         }
     }
     r.proxy.release_layer_staging(30u, s3);
-    r.step(32u, r.cold(32u, 3u)); // the second hint is there, the first one made room for it
-    CHECK(r.proxy.stats().probation_hits == 6ULL);
-    r.step(31u, r.cold(31u, 3u));
-    CHECK(r.proxy.stats().probation_hits == 6ULL);
+    r.step(32u, r.cold(32u, n)); // the second hint is there, the first one made room for it
+    CHECK(r.proxy.stats().probation_hits == 2ULL * n);
+    r.step(31u, r.cold(31u, n));
+    CHECK(r.proxy.stats().probation_hits == 2ULL * n);
 }
 
 // ---------------------------------------------------------------------------

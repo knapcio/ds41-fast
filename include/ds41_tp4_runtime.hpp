@@ -33,6 +33,7 @@
 #include "ds41_gb10_display_carveout.hpp"
 #include "ds41_nvme_offload_spec.hpp"
 #include "ds41_nvme_router_pred.hpp"
+#include "ds41_tp2_cold_shield.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_experts_format.hpp"
@@ -166,9 +167,13 @@ inline uint32_t resolve_tp2_avg_cap(
     return resolve_clamped_u32_env(env_avg_cap, default_avg_cap, 1u, ds41::tp2::kNumExperts);
 }
 
-// The raw slot size behind a resident slot size: 9 MiB for a compact slot, else the size itself (18 MiB at W=1).
+// The raw slot size behind a resident slot size: 18 MiB (W=1) or 9 MiB (W=2) for a compact slot, else the size itself.
 inline constexpr uint64_t raw_slot_bytes_of(uint64_t resident_slot_bytes) noexcept {
-    return resident_slot_bytes == ds41::tp2::kCompactSlotStrideBytes ? ds41::tp2::kExpertSlotBytes : resident_slot_bytes;
+    for (int w = 1; w <= 2; ++w) {
+        const auto l = ds41::tp2::compact_slot_layout(ds41::tp::NvmeOffloadSpec::for_world(w).blob_offsets());
+        if (resident_slot_bytes == l.stride_bytes) return l.raw.slot_bytes;
+    }
+    return resident_slot_bytes;
 }
 
 // DS41_TP2_AVG_CAP is a memory budget in raw slots per layer. This is the number of residents of `slot_bytes` that
@@ -179,9 +184,10 @@ inline constexpr uint32_t residents_for_avg_cap(uint32_t avg_cap, uint64_t slot_
     return cap < ds41::tp2::kNumExperts ? static_cast<uint32_t>(cap) : ds41::tp2::kNumExperts;
 }
 static_assert(residents_for_avg_cap(kDefaultAvgCap, ds41::tp2::kExpertSlotBytes) == kDefaultAvgCap);
-static_assert(residents_for_avg_cap(kDefaultAvgCap, ds41::tp2::kCompactSlotStrideBytes) == 278u);
-static_assert(residents_for_avg_cap(252u, ds41::tp2::kCompactSlotStrideBytes) == 262u);
-static_assert(residents_for_avg_cap(130u, ds41::tp::NvmeOffloadSpec::for_world(1).slot_bytes) == 130u); // W=1: raw only
+static_assert(residents_for_avg_cap(kDefaultAvgCap, ds41::tp2::compact_slot_layout(1152).stride_bytes) == 278u);
+static_assert(residents_for_avg_cap(252u, ds41::tp2::compact_slot_layout(1152).stride_bytes) == 262u);
+static_assert(residents_for_avg_cap(130u, ds41::tp::NvmeOffloadSpec::for_world(1).slot_bytes) == 130u);
+static_assert(residents_for_avg_cap(130u, ds41::tp2::compact_slot_layout(2304).stride_bytes) == 135u);
 
 // DS41_TP2_AVG_CAP=auto: the number of resident slots, over all layers, that MemAvailable and the display
 // carve-out pay for. An average cap is a multiple of 40 slots and leaves up to 39 of them unused.
@@ -2370,6 +2376,9 @@ struct ForwardOutput {
     // Pass 15P: If true, bypasses PB-Cert-BV Stage 1 and runs full BF16 LM head directly
     // (used for SAM bypass, Fork-Verify, or TokenVerify steps where full BF16 logits are needed).
     bool disable_pb_cert = false;
+    // DS41_TP2_COLD_SHIELD, in and out: survival of the rows of a one-stream verify pass (`cold_shield::arm`). After the
+    // forward `live` tells how many of them this rank kept valid. Samples and KV of the other rows are garbage.
+    ds41::cold_shield::Rows cold_shield{};
 
     // Per-token sampled winners (length M; populated when `run_lm_head == true` and `!skip_lm_head`).
     std::vector<TokenSampleOutput> sampled;
@@ -2538,6 +2547,7 @@ public:
     bool is_nvme_offload() const noexcept { return nvme_offload_active_; }
     uint64_t tp2_residency_digest_u64() const noexcept { return tp2_residency_digest_u64_; }
     uint64_t tp2_prefill_seed_startup_tag() const noexcept { return tp2_prefill_seed_tag_; }
+    uint64_t cold_shield_startup_tag() const noexcept { return cold_shield_cfg_.startup_tag(); }
     bool nvme_offload_is_faulted() const noexcept {
         return tp2_stage_a::check_tp2_faulted(
             tp2_proxy_.is_faulted(),
@@ -3375,7 +3385,8 @@ public:
 
     // Pass 8A: Ensure per-row symmetric INT8 LM head is ready for DSpark proposal drafting.
     // Reuses `weights_->cert_int8_head()` with ZERO extra VRAM when already attached;
-    // otherwise builds an owned compact INT8 copy from BF16 `head.weight` once on GPU.
+    // otherwise builds an owned compact INT8 copy from BF16 `head.weight` once on GPU. If the drafter has dropped the
+    // raw table since, this brings back the same bytes, from Packed7 or from `head.weight`.
     bool ensure_cert_int8_head(std::string* err_out = nullptr);
     // Target LM head. All of it only depends on settings that the startup agreement covers and on the
     // row count, except whether the INT8 table is resident, which no other rank needs to know.
@@ -3481,6 +3492,11 @@ public:
     // draft) may still run on the GPU and the ring. The vote then does not wait for that work. Its faults are found
     // by the check behind it.
     bool vote_all_ranks(bool local_ok, bool* all_ok, bool work_queued = false);
+    // DS41_TP2_COLD_SHIELD: this rank may cut draft rows off a verify pass.
+    bool cold_shield_enabled() const noexcept { return cold_shield_cfg_.enabled; }
+    // After an armed pass: `live` becomes the smallest one of all ranks. Each rank cuts by its own cold experts, and a
+    // row is valid only if every rank added its share. Every rank must call it. False if the transport failed.
+    bool agree_cold_shield(ds41::cold_shield::Rows& shield);
     // Numerical quarantine: this rank saw NaN/Inf in a KV latent it stored for the slot. Rank-local,
     // valid after a stream sync, holds until the slot is reset.
     bool slot_state_faulted(int slot_id) const noexcept {
@@ -4377,6 +4393,7 @@ private:
     int            lmhead_g16_warps_           = 16;    // DS41_LMHEAD_G16_WARPS (startup snapshot)
     int            lmhead_g16_max_rows_        = ds41::lmhead_g16::kMaxRows; // DS41_LMHEAD_G16_MAX_M (startup snapshot)
     bool           dspark_head_g16_            = false; // DS41_DSPARK_HEAD_G16=1 and usable on this rank (startup snapshot)
+    bool           dspark_head_bf16_refine_    = false; // DS41_DSPARK_HEAD_BF16_REFINE: it refines from head.weight, no Packed7 (startup snapshot)
     bool           lmhead_int8_refused_        = false; // no memory for the INT8 table behind g16: dense head above its rows
     bool           prefill_superbatch_enabled_ = true;  // DS41_PREFILL_SUPERBATCH (startup snapshot)
     uint64_t       cublaslt_startup_tag_    = 0ULL;  // Frozen cuBLASLt availability/version/row-split tag
@@ -4709,6 +4726,8 @@ private:
     // DS41_CSA2_SHARED_BIGM: row groups of the running decode step in d_dec_meta_slab_, one entry per
     // indexer tile. Null outside such a step: the indexers then use their uniform query groups.
     const LctxQueryGroups* d_csa2_groups_ = nullptr;
+    // Points into the decode slab during a pass that may be cut (DS41_TP2_COLD_SHIELD), else null.
+    ds41::cold_shield::Rows* d_cold_shield_ = nullptr;
     uint64_t*      d_sample_seeds_  = nullptr; // [max_M]
     uint64_t*      d_sample_pos_    = nullptr; // [max_M]
     float*         d_sample_temps_  = nullptr; // [max_M]
@@ -5432,6 +5451,7 @@ private:
     std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kPrefillScratchBanks> tp2_prefill_bank_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
+    ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
     ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};
     ds41::tp2::NvmeArbiter               tp2_arbiter_{};

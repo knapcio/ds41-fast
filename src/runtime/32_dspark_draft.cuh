@@ -345,9 +345,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const CertInt8HeadView* int8_head = nullptr;
     if (env_dspark_int8_head() && hw.dtype == ds41::pack::DTYPE_BF16 && hw.cols == H) {
         int8_head = active_dspark_int8_head();
-        if (!int8_head && head_state && head_state->packed7.tiles &&
-            head_state->packed_scale == owned_dspark_int8_head_.row_scale) {
-            int8_head = &owned_dspark_int8_head_;
+        if (!int8_head && (dspark_head_bf16_refine_ ||
+                           (head_state && head_state->packed7.tiles &&
+                            head_state->packed_scale == owned_dspark_int8_head_.row_scale))) {
+            int8_head = &owned_dspark_int8_head_; // without its raw table
         }
         if (!int8_head) {
             std::string cert_err;
@@ -538,8 +539,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // as they do next to the INT8 table of the pack.
     auto ensure_raw_proposal = [&]() {
         if (int8_head->w_int8) return true;
-        if (!check_cuda(ds41::dspark_p17f::restore_raw_head(head_state->packed7,
-                        owned_dspark_int8_head_.w_int8, stream_), "restore DSpark INT8", err_out)) return false;
+        if (!ensure_cert_int8_head(err_out)) return false;
         if (lmhead_g16_enabled_) return true;
         // With DS41_DSPARK_WAIT_L2PF the body graphs refer to it too.
         if (dspark_wait_l2pf_) invalidate_dspark_body_graphs();
@@ -651,9 +651,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool packed7_ready = int8_head && head_state && head_state->packed7.tiles &&
         head_state->packed_scale == int8_head->row_scale && !svd_head && !int4_head.valid() &&
         ds41::p37d::env_dspark_head_packed7();
-    // DS41_DSPARK_HEAD_G16: 4-bit scan plus exact refinement from Packed7, for batches of up to 56 rows.
+    const bool bf16_refine = dspark_head_bf16_refine_ && int8_head == &owned_dspark_int8_head_ && !svd_head &&
+        !int4_head.valid();
+    // DS41_DSPARK_HEAD_G16: 4-bit scan plus exact refinement from head.weight or Packed7, for batches of up to 56 rows.
     // Never for exact Token/Block verification (save_draft_logits), whose acceptance reads the proposal logits.
-    const bool use_g16_head = dspark_head_g16_ && packed7_ready && !int8_head->split_nibble && !res16_fuse_in_head &&
+    const bool use_g16_head = dspark_head_g16_ && (bf16_refine || packed7_ready) && !int8_head->split_nibble && !res16_fuse_in_head &&
         ds41::dspark_g16::use_for_draft(std::min(B, B_chunk) * n_base, V_local, H, save_draft_logits);
     const bool use_packed7 = !use_g16_head && packed7_ready &&
         ds41::p37d::can_launch_packed7(std::min(B, B_chunk) * n_base, V_local, H,
@@ -840,6 +842,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             g16d::Head h;
             h.coarse    = weights_->lmhead_g16().coarse;
             h.packed    = head_state->packed7;
+            h.bf16      = bf16_refine ? static_cast<const __nv_bfloat16*>(hw.data) : nullptr;
+            h.vocab_local = V_local;
             h.row_scale = int8_head->row_scale;
             h.cand      = d_dspark_g16_cand_;
             h.sms       = sm_count_;

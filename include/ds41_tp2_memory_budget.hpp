@@ -55,7 +55,8 @@ inline constexpr uint64_t kTp2ExpertW1Bytes      = 1152ULL * 2560ULL; // 2,949,1
 inline constexpr uint64_t kTp2ExpertW3Bytes      = 1152ULL * 2560ULL; // 2,949,120 B (45 x 64 KiB)
 inline constexpr uint64_t kTp2ExpertW2Bytes      = 5120ULL * 576ULL;  // 2,949,120 B (45 x 64 KiB)
 inline constexpr uint64_t kTp2ExpertNibbleBytes  = kTp2ExpertW1Bytes + kTp2ExpertW3Bytes + kTp2ExpertW2Bytes; // 8,847,360 B (8.4375 MiB)
-inline constexpr uint64_t kTp2ExpertCompactSlotBytes = ds41::tp2::kCompactSlotStrideBytes; // 9,048,064 B (8.629 MiB)
+inline constexpr uint64_t kTp2ExpertCompactSlotBytes =
+    ds41::tp2::compact_slot_layout(ds41::tp2::kExpbTp2Geometry).stride_bytes; // 9,048,064 B (8.629 MiB)
 inline constexpr uint64_t kTp2ExpertStreamSlotBytes  = 9437184ULL;    // 9.000 MiB (72 x 128 KiB mod-8)
 
 inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;

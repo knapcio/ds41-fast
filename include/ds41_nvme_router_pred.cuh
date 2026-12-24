@@ -7,7 +7,7 @@
 //   1. The router projection of layer L+1 on the normalized FFN input of layer L: the existing BINV router kernel
 //      with the untouched gate weights, into a buffer of its own.
 //   2. `rt_nvme_predict_next_layer_cold_kernel` (1 CTA): top 6 of every row, value of every expert over the rows,
-//      experts that layer L+1 has in RAM masked out, the best 1..3 into the lookahead line of the doorbell.
+//      experts that layer L+1 has in RAM masked out, the best 1..6 into the lookahead line of the doorbell.
 //
 // Every value that changes from step to step is read on the device, so both launches may sit in a CUDA graph.
 // ============================================================================
@@ -24,6 +24,8 @@
 
 namespace ds41::router_pred {
 
+static_assert(kMaxCandidates <= ds41::tp2::kTp2DoorbellLookaheadMaxK, "A guess has to fit the hint in the doorbell");
+
 // 384 threads: one per expert, or 12 warps of 32 lanes that take one row each.
 static __global__ void rt_nvme_predict_next_layer_cold_kernel(
     const float* __restrict__ raw_scores,              // [M, 384] scores of layer L+1
@@ -34,7 +36,8 @@ static __global__ void rt_nvme_predict_next_layer_cold_kernel(
     ds41::tp2::Tp2DoorbellAbi* __restrict__ doorbell,
     uint32_t next_layer,
     int M,
-    int max_candidates
+    int max_candidates,
+    const ds41::cold_shield::Rows* __restrict__ cold_shield // [1] (nullable) rows that layer L has cut do not vote
 ) {
     constexpr int kWarps = kNumRoutedExperts / 32;
     __shared__ uint32_t sm_value[kNumRoutedExperts];
@@ -45,7 +48,10 @@ static __global__ void rt_nvme_predict_next_layer_cold_kernel(
     if (tid < static_cast<int>(kMaxCandidates)) sm_best[tid] = 0u;
     __syncthreads();
 
+    const int shield_rows = cold_shield != nullptr ? cold_shield->rows : 0;
+    const int shield_live = cold_shield != nullptr ? cold_shield->live : 0;
     for (int m = tid >> 5; m < M; m += kWarps) {
+        if (ds41::cold_shield::is_cut(m, shield_rows, shield_live)) continue;
         const float* row = raw_scores + static_cast<size_t>(m) * kNumRoutedExperts;
         float score[kWarps];
         #pragma unroll
@@ -120,7 +126,8 @@ inline cudaError_t launch_nvme_predict_next_layer_cold(
     const uint64_t* d_req_seq,
     ds41::tp2::Tp2DoorbellAbi* doorbell,
     float* d_raw,                           // [kMaxRows, 384] scratch
-    int next_layer, int M, int I_shared, uint32_t max_candidates, cudaStream_t stream
+    int next_layer, int M, int I_shared, uint32_t max_candidates, cudaStream_t stream,
+    const ds41::cold_shield::Rows* d_cold_shield = nullptr
 ) {
     if (M < 1 || M > kMaxRows) return cudaErrorInvalidValue;
     // No PDL: a dependent start would tie the kernel to whatever this stream ran before it.
@@ -129,7 +136,7 @@ inline cudaError_t launch_nvme_predict_next_layer_cold(
     if (err != cudaSuccess) return err;
     rt_nvme_predict_next_layer_cold_kernel<<<1, kNumRoutedExperts, 0, stream>>>(
         d_raw, next_gate_bias, next_bias_dtype, next_hot_slot_ptrs, d_req_seq, doorbell,
-        static_cast<uint32_t>(next_layer), M, static_cast<int>(max_candidates));
+        static_cast<uint32_t>(next_layer), M, static_cast<int>(max_candidates), d_cold_shield);
     return cudaPeekAtLastError();
 }
 

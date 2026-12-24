@@ -36,7 +36,7 @@
 
 namespace ds41::tp2 {
 
-inline constexpr uint32_t kLookaheadMaxExperts     = 4u; // Reads per layer; also the width of the doorbell hint
+inline constexpr uint32_t kLookaheadMaxExperts     = 4u; // Reads per layer planned from history
 inline constexpr uint32_t kLookaheadDefaultExperts = 4u;
 
 // Slots for that many guesses per layer: the GPU may still read those of layer L while the ones for L+1 come in.
@@ -106,11 +106,14 @@ private:
 static_assert(kNumExperts <= 0x1FFu, "Edge entries hold 9-bit expert ids");
 static_assert(sizeof(NextLayerEdges) == 122880u);
 
+// What the proxy reads ahead for one layer, from either source.
 struct LookaheadPlan {
+    static constexpr uint32_t kCapacity = 6u; // The widest doorbell hint
     uint32_t layer = 0u;
     uint32_t count = 0u;
-    std::array<uint16_t, kLookaheadMaxExperts> eids{}; // Most confident first
+    std::array<uint16_t, kCapacity> eids{}; // Most confident first
 };
+static_assert(kLookaheadMaxExperts <= LookaheadPlan::kCapacity);
 
 struct LookaheadPredictorStats {
     uint64_t guesses       = 0ULL; // Every scored guess, read or not

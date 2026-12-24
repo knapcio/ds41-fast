@@ -127,6 +127,9 @@ constexpr uint32_t kFwdFlagCompactPrefill        = 1u << 25;
 // DS41_PREFILL_MULTI_PAIR_CMD: the token ids of this pair and of its lookahead come from the run that
 // ds41_prefill_pair_run.hpp describes. Only on the wire, like the bit above, and only with kFwdFlagPaired32k.
 constexpr uint32_t kFwdFlagPairRun               = 1u << 26;
+// DS41_TP2_COLD_SHIELD: a cold_shield::Rows trailer ends the frame. The rank may cut rows off this verify pass, and all
+// ranks agree on the live rows behind it (Ds41Tp4Runtime::agree_cold_shield).
+constexpr uint32_t kFwdFlagColdShield            = 1u << 27;
 // DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
 // of a cold chunk of > 1024 rows (Ds41Tp4Runtime::set_next_force_prefill_class). No trailer.
 constexpr uint32_t kFwdFlagForcePrefillClass     = ds41::prefix_resume::kForwardFlagForcePrefillClass;
@@ -143,6 +146,9 @@ static_assert(((kFwdFlagCompactPrefill | kFwdFlagPairRun) &
                (kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                 kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u &&
               kFwdFlagCompactPrefill != kFwdFlagPairRun);
+static_assert((kFwdFlagColdShield & (kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagForcePrefillClass |
+                                     kFwdForcePrefillExcludes | kFwdFlagDisablePbCert | kFwdFlagInlineEngramLookahead |
+                                     kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);
@@ -212,7 +218,8 @@ constexpr size_t kDecodeTrailerBytes = sizeof(ds41::ctrl::InlineTruncateWireHdr)
 constexpr size_t kDecodeRowBytes = 3 * sizeof(int32_t) + sizeof(WireSampleParams);
 static_assert(sizeof(StepCmdHeader) + ds41::kMaxVerifyRows * kDecodeRowBytes +
     sizeof(uint32_t) + ds41::kMaxSlots * 2 * sizeof(int32_t) + sizeof(WireForkCmd) +
-    kDecodeTrailerBytes <= ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
+    kDecodeTrailerBytes + sizeof(ds41::cold_shield::Rows) <= ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
+static_assert(std::is_trivially_copyable<ds41::cold_shield::Rows>::value);
 static_assert(sizeof(StepCmdHeader) + sizeof(uint64_t) + kDecodeTrailerBytes +
     ds41::kMaxSlots * (kDecodeRowBytes + sizeof(ds41::propcal_p19c::DevicePropCalTable5x4) +
         sizeof(ds41::propcal_p19c::DeviceSlotSuffixTable) + sizeof(float) +

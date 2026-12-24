@@ -14,6 +14,10 @@
 //   select    the best refine_cap() tokens of each draft row
 //   refine    their INT8 logits from Packed7      about 4.6 KB per token
 //
+// Packed7 is a copy of the INT8 weights: 147 MB on four ranks, 590 MB on one. With DS41_DSPARK_HEAD_BF16_REFINE
+// (default on for one and two ranks, where RAM holds experts) the refinement quantizes the rows of head.weight
+// again instead, 10 KB per token. int8_weight() is what made the INT8 table, so the logits keep their bits.
+//
 // What is exact. A refined logit has the bits of the stock INT8 head for that batch size (FP32 GEMV
 // order up to 8 rows, tensor-core order above). Every other logit is the 4-bit approximation. The
 // rollout also reads those: they enter the residual mass and can win after the Markov bias. So the
@@ -25,6 +29,7 @@
 
 #include "ds41_lmhead_g16_rt.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -52,6 +57,32 @@ inline constexpr bool parse_enabled(const char* v) noexcept {
     return v == nullptr || v[0] == '\0' || conc_unify::parse_strict_opt_in(v);
 }
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16")); }
+
+// Refine from the BF16 head.weight instead of Packed7.
+inline constexpr bool refine_from_bf16(int world_size, const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' ? world_size <= 2 : conc_unify::parse_strict_opt_in(v);
+}
+inline bool env_refine_from_bf16(int world_size) noexcept {
+    return refine_from_bf16(world_size, std::getenv("DS41_DSPARK_HEAD_BF16_REFINE"));
+}
+
+// One INT8 weight of the certified head: a BF16 weight times 1 / row scale, rounded to nearest even.
+DS41_G16_HD int int8_weight(float val, float inv_scale) noexcept {
+#if defined(__CUDA_ARCH__)
+    return __float2int_rn(fminf(127.0f, fmaxf(-127.0f, val * inv_scale)));
+#else
+    return static_cast<int>(std::lrintf(std::fminf(127.0f, std::fmaxf(-127.0f, val * inv_scale))));
+#endif
+}
+// 1 / row scale. 0 marks a row of zeros: all of it is zero, or it has a NaN or infinity and is never screened.
+DS41_G16_HD float int8_inv_scale(float row_scale) noexcept { return row_scale > 0.0f ? 1.0f / row_scale : 0.0f; }
+
+// Four INT8 weights of a row from two words of head.weight, in the byte order of the table.
+DS41_G16_HD uint32_t int8x4_from_bf16(uint32_t w01, uint32_t w23, float inv_scale) noexcept {
+    if (!(inv_scale > 0.0f)) return 0u;
+    const auto q = [inv_scale](uint32_t bits) { return static_cast<uint32_t>(int8_weight(g16::bits_f32(bits), inv_scale)) & 0xFFu; };
+    return q(w01 << 16) | (q(w01 & 0xFFFF0000u) << 8) | (q(w23 << 16) << 16) | (q(w23 & 0xFFFF0000u) << 24);
+}
 
 // Supports TP1 (129,280), TP2 (64,640), TP3 (43,104/43,072), and TP4 (32,320) vocab shards.
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {

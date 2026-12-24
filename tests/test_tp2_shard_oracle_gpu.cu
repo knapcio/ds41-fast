@@ -25,6 +25,7 @@
 //          Phase C fail-closed zeroing checks.
 //        - Compact resident slots (`ds41_tp2_compact_slot.hpp`): experts with wide scale
 //          rows, packed by the promotion kernel, vs the same experts in raw slots.
+//        - Cold shield (`ds41_tp2_cold_shield.hpp`): the CSR and combine kernels vs their host twins.
 //        - Prefill Method 2 (`Tp2PhysicalSlotTmaBank` + table patcher ->
 //          `P43A<1152>` + `P24A<1152>`) vs all-resident baseline -> exact 0 bit diffs!
 //   4. `W=2` `ds41_prefill_tma.cuh` Non-Deadlock & 0-ULP Parity:
@@ -741,29 +742,33 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
 
 // ============================================================================
 // Test 3C: compact resident slots. The promotion kernel packs raw staged experts, among them scale rows that span
-//   more than 3, and the split kernels must compute the same bits from the compact slots as from the raw ones.
+//   more than 3, and the split kernels must compute the same bits from the compact slots as from the raw ones. `kI`: 1152 (W=2) or 2304 (W=1).
 // ============================================================================
+template <int kI>
 static void run_compact_slot_tests(int sm_count) {
     namespace sp  = ds41::tp2_split_moe;
     namespace tp2 = ds41::tp2;
+    constexpr tp2::CompactSlotLayout kSlot = tp2::compact_slot_layout(kI);
+    constexpr size_t kRawBytes = kSlot.raw.slot_bytes;
+    constexpr int kKbI   = kI / 32;
     constexpr int kTestE = 8;
     constexpr int kMaxM  = 32;
     std::mt19937 rng(20261224u);
 
     uint8_t* h_raw = nullptr;
-    CHECK_CUDA(cudaHostAlloc(&h_raw, (kTestE + 1) * sp::kTp2SlotStrideBytes, cudaHostAllocMapped));
-    auto raw_slot = [&](int e) { return h_raw + static_cast<size_t>(e) * sp::kTp2SlotStrideBytes; };
-    for (size_t i = 0; i < (kTestE + 1) * sp::kTp2SlotStrideBytes; i += 4u) {
+    CHECK_CUDA(cudaHostAlloc(&h_raw, (kTestE + 1) * kRawBytes, cudaHostAllocMapped));
+    auto raw_slot = [&](int e) { return h_raw + static_cast<size_t>(e) * kRawBytes; };
+    for (size_t i = 0; i < (kTestE + 1) * kRawBytes; i += 4u) {
         const uint32_t v = rng();
         std::memcpy(h_raw + i, &v, 4u);
     }
-    // Expert 0 fills the pool to the last byte with 216 S1 rows, expert `kTestE` needs one S1 row more. The others
+    // Expert 0 fills the pool with S1 rows, expert `kTestE` needs one S1 row more. The others
     // have about one wide row in 60, in S1, S3 and S2.
-    constexpr uint32_t kFullRows = tp2::kWideRowPoolBytes / tp2::kScaleBlksW13;
+    constexpr uint32_t kFullRows = kSlot.pool_bytes / tp2::kScaleBlksW13;
     for (int e = 0; e <= kTestE; ++e) {
         const uint32_t n_first = e == 0 ? kFullRows : e == kTestE ? kFullRows + 1u : 0u;
-        for (uint32_t row = 0u; row < tp2::kSlotScaleRows; ++row) {
-            const tp2::SlotScaleRow at = tp2::locate_slot_scale_row(row);
+        for (uint32_t row = 0u; row < kSlot.scale_rows(); ++row) {
+            const tp2::SlotScaleRow at = tp2::locate_slot_scale_row(kSlot, row);
             const bool     wide = n_first > 0u ? row < n_first : rng() % 60u == 0u;
             const uint32_t span = wide ? 4u + rng() % 5u : rng() % 4u;
             const uint32_t base = 116u + rng() % 8u;
@@ -776,7 +781,7 @@ static void run_compact_slot_tests(int sm_count) {
     }
 
     // Promote all experts, twice: the second run needs the counters that the first one reset.
-    DevBuf<uint8_t>  d_compact((kTestE + 1) * static_cast<size_t>(tp2::kCompactSlotStrideBytes));
+    DevBuf<uint8_t>  d_compact((kTestE + 1) * static_cast<size_t>(kSlot.stride_bytes));
     DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_promo_ctr(sp::kTp2PromoCtrWords);
     DevBuf<uint64_t> d_seq(1);
     const uint8_t**  h_hot = nullptr;
@@ -784,7 +789,7 @@ static void run_compact_slot_tests(int sm_count) {
     CHECK_CUDA(cudaHostAlloc(&h_hot, kE * sizeof(uint8_t*), cudaHostAllocMapped));
     CHECK_CUDA(cudaHostAlloc(&h_db, sizeof(sp::Tp2DoorbellAbi), cudaHostAllocMapped));
     auto compact_ref = [&](int e) {
-        return tp2::make_slot_ref(d_compact.p + static_cast<size_t>(e) * tp2::kCompactSlotStrideBytes, true);
+        return tp2::make_slot_ref(d_compact.p + static_cast<size_t>(e) * kSlot.stride_bytes, true);
     };
     auto promote = [&](int e_begin, int e_end, uint64_t seq) {
         for (int e = 0; e < kE; ++e) h_hot[e] = nullptr;
@@ -799,7 +804,7 @@ static void run_compact_slot_tests(int sm_count) {
         d_seq.upload({seq});
         CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(
             h_db, d_seq.p, d_wait_req.p, d_fault.p, h_hot, nullptr, d_promo_ctr.p, /*layer=*/0u, nullptr,
-            sp::kTp2SlotStrideBytes, /*grid_ctas=*/16));
+            kRawBytes, /*grid_ctas=*/16));
         CHECK_CUDA(cudaDeviceSynchronize());
         for (uint32_t c : d_promo_ctr.download()) CHECK_TRUE(c == 0u, "promotion counters must self-reset");
     };
@@ -877,7 +882,118 @@ static void run_compact_slot_tests(int sm_count) {
     CHECK_CUDA(cudaFreeHost(h_db));
     CHECK_CUDA(cudaFreeHost(h_hot));
     CHECK_CUDA(cudaFreeHost(h_raw));
-    std::printf("PASS [3C/5]: compact resident slots with wide scale rows match raw slots (0-ULP)\n");
+    std::printf("PASS [3C/5]: compact resident slots of width %d with wide scale rows match raw slots (0-ULP)\n", kI);
+}
+
+// ============================================================================
+// Test 3D: cold shield. The split kernel must cut the same rows and ring for the same experts as its host twin, over
+//   several layers of one pass, and the combine kernel must never read a partial of a cut row.
+// ============================================================================
+static void run_cold_shield_tests() {
+    namespace sp = ds41::tp2_split_moe;
+    namespace cs = ds41::cold_shield;
+    constexpr int kTestE = 96;
+    constexpr int kFork  = 2; // fork siblings behind the rows of the stream
+    std::mt19937 rng(20261225u);
+
+    sp::Tp2DoorbellAbi* h_db = nullptr;
+    const uint8_t** h_cold = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h_db, sizeof(sp::Tp2DoorbellAbi), cudaHostAllocMapped));
+    CHECK_CUDA(cudaHostAlloc(&h_cold, kE * sizeof(uint8_t*), cudaHostAllocMapped));
+    for (int e = 0; e < kE; ++e) h_cold[e] = nullptr;
+
+    constexpr int kMaxM = cs::kMaxRows + kFork;
+    DevBuf<cs::Rows> d_shield(1);
+    DevBuf<const uint8_t*> d_hot(kE);
+    DevBuf<int32_t>  d_hot_ei(kE), d_cold_ei(kE), d_cold_eids(kE), d_nhot(1), d_ncold(1), d_nmiss(1), d_nact(1);
+    DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_wctrs(4);
+    DevBuf<uint64_t> d_seq(1);
+    DevBuf<float>    d_shared(kMaxM * kH), d_partials(kMaxM * kTopK * kH), d_out(kMaxM * kH);
+    int cut_layers = 0, whole_passes = 0;
+
+    for (int pass = 0; pass < 60; ++pass) {
+        const int rows = 2 + static_cast<int>(rng() % (cs::kMaxRows - 1));
+        const int M    = rows + (pass % 3 == 0 ? kFork : 0);
+        float conf[cs::kMaxRows];
+        for (float& c : conf) c = 0.5f + 0.5f * static_cast<float>(rng() % 1000u) / 1000.0f;
+        // Every fifth pass has the pointer but no shield: nothing may be cut.
+        cs::Rows want = pass % 5 == 4 ? cs::Rows{} : cs::arm(rows, conf, rows - 1);
+        d_shield.upload({want});
+        d_seq.zero(); d_fault.zero();
+        h_db->reset();
+
+        for (int layer = 0; layer < 4; ++layer) {
+            const HostCsr csr = make_canonical_csr(M, kTestE, kTopK, rng);
+            const float tau = 0.02f * static_cast<float>(pass % 12);
+            bool hot[kE]{};
+            std::vector<const uint8_t*> hot_ptrs(kE, nullptr);
+            for (int e = 0; e < kTestE; ++e) {
+                hot[e] = rng() % 4u != 0u;
+                if (hot[e]) hot_ptrs[e] = reinterpret_cast<const uint8_t*>(h_db); // only compared with null
+            }
+            d_hot.upload(hot_ptrs);
+            DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size());
+            DevBuf<uint8_t> d_slot(csr.slot.size());
+            d_act_e.upload(csr.active_exp); d_offs.upload(csr.offs); d_rows.upload(csr.rows);
+            d_slot.upload(csr.slot); d_nact.upload({csr.active});
+
+            const uint64_t seq = static_cast<uint64_t>(layer) + 1ull;
+            h_db->done_seq = seq;
+            CHECK_CUDA(sp::launch_tp2_split_hot_cold_csr(
+                d_act_e.p, d_offs.p, d_rows.p, d_slot.p, d_nact.p, d_hot.p, h_cold,
+                d_hot_ei.p, d_cold_ei.p, d_cold_eids.p, d_nhot.p, d_ncold.p, d_nmiss.p, d_wait_req.p,
+                nullptr, d_wctrs.p, h_db, d_seq.p, M, static_cast<uint32_t>(layer), 0u, 0u, /*step_id=*/1ull,
+                /*always_notify_lru=*/true, nullptr, d_fault.p, ds41::tp2::kTp2DoorbellFlagNone, 200000000u,
+                nullptr, nullptr, d_shield.p, tau));
+
+            const int before = want.live;
+            const sp::Tp2SplitScheduleHost ref = sp::split_hot_cold_schedule_host(
+                M, csr.active, csr.active_exp.data(), csr.offs.data(), csr.rows.data(), csr.slot.data(),
+                hot, nullptr, want.armed() ? &want : nullptr, tau);
+            cut_layers += want.live < before;
+
+            // Partials of cut rows are NaN: nothing computes them in a real pass.
+            std::vector<float> shared(d_shared.n), partials(d_partials.n), out_ref(static_cast<size_t>(M) * kH);
+            for (auto& v : shared) v = 0.01f * static_cast<float>(static_cast<int>(rng() % 201u) - 100);
+            for (auto& v : partials) v = 0.003f * static_cast<float>(static_cast<int>(rng() % 2001u) - 1000);
+            for (int r = want.live; r < want.rows; ++r) {
+                std::fill_n(partials.begin() + static_cast<ptrdiff_t>(r) * kTopK * kH, kTopK * kH, NAN);
+            }
+            d_shared.upload(shared); d_partials.upload(partials); d_out.fill_byte(0xFF);
+            sp::canonical_combine_f32_host(shared.data(), partials.data(), out_ref.data(), M, kH,
+                                           sp::kTp2FaultNone, 0, 0, want.armed() ? &want : nullptr);
+            CHECK_CUDA(sp::launch_tp2_canonical_combine_f32(
+                d_shared.p, d_partials.p, d_out.p, M, kH, nullptr, true, d_fault.p, 0, 0, d_shield.p));
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            const cs::Rows got = d_shield.download(1)[0];
+            CHECK_TRUE(got.live == want.live && got.rows == want.rows, "cold shield must cut the rows that the host cuts");
+            CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "cold shield must not fault");
+            const size_t nh = ref.hot_ei_map.size(), nc = ref.cold_ei_map.size();
+            CHECK_TRUE(d_nhot.download(1)[0] == static_cast<int32_t>(nh) && d_ncold.download(1)[0] == static_cast<int32_t>(nc),
+                       "cold shield: number of hot and cold experts");
+            const auto same = [](const DevBuf<int32_t>& got_ids, const std::vector<int32_t>& ids) {
+                const std::vector<int32_t> all = got_ids.download();
+                return std::equal(ids.begin(), ids.end(), all.begin());
+            };
+            CHECK_TRUE(same(d_hot_ei, ref.hot_ei_map) && same(d_cold_ei, ref.cold_ei_map) && same(d_cold_eids, ref.cold_eids),
+                       "cold shield: hot and cold experts");
+            const sp::Tp2DoorbellSlot& bell = h_db->slots[seq & 3u];
+            for (int w = 0; w < sp::kTp2BitmapWords; ++w) {
+                CHECK_TRUE(bell.cold_bm[w] == ref.cold_bm[static_cast<size_t>(w)] &&
+                               bell.hot_bm[w] == ref.hot_bm[static_cast<size_t>(w)],
+                           "cold shield: the doorbell must not name experts of cut rows");
+            }
+            CHECK_TRUE(count_bit_diffs_f32(out_ref, d_out.download(out_ref.size()), out_ref.size()) == 0,
+                       "cold shield: combine must match its host twin at 0-ULP");
+        }
+        whole_passes += want.armed() && want.live == want.rows;
+    }
+    CHECK_TRUE(cut_layers > 10 && whole_passes > 5, "the cold shield cases must cover both outcomes");
+
+    CHECK_CUDA(cudaFreeHost(h_cold));
+    CHECK_CUDA(cudaFreeHost(h_db));
+    std::printf("PASS [3D/5]: cold shield kernels match their host twins (%d layers cut rows)\n", cut_layers);
 }
 
 // ============================================================================
@@ -1373,7 +1489,9 @@ int main() {
                 prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
     run_decode_and_split_dispatch_tests(prop.multiProcessorCount);
-    run_compact_slot_tests(prop.multiProcessorCount);
+    run_compact_slot_tests<ds41::moe_w2::kTp2InterPerRank>(prop.multiProcessorCount);
+    run_compact_slot_tests<ds41::moe_w2::kTp1InterPerRank>(prop.multiProcessorCount);
+    run_cold_shield_tests();
     run_prefill_1152_tests(prop.multiProcessorCount);
     run_wob_w2_tma_tests();
     run_dspark_1152_tests(prop.multiProcessorCount);

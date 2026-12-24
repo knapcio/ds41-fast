@@ -161,6 +161,7 @@
 4 29_decode_forward.cuh: M <= 128
 1 29_decode_forward.cuh: M <= 4608
 1 29_decode_forward.cuh: M <= 8192
+1 29_decode_forward.cuh: M <= ds41::cold_shield::kMaxPassRows
 1 29_decode_forward.cuh: M <= ds41::kPrefillBatchMaxRows
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM

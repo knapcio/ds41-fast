@@ -222,11 +222,40 @@ __global__ __launch_bounds__(512) void g16d_select_kernel(
 }
 
 // ------------------------------------------------------------------------------------- refine
+// Where the refinement gets the INT8 weights of a token from. Packed7 stores them, HeadBf16 makes them again from
+// head.weight and the row scales. Both give the same bytes. One warp reads a token in ten tiles of 512 columns:
+// token_meta() once, from kMetaLanes lanes, tile_meta() per tile on every lane, tile_lane() the 16 weights of a lane.
+using HeadBf16 = const uint4*; // [V_local, kXRow]
+template <class Weights> constexpr int kMetaLanes = 10;
+template <> constexpr int kMetaLanes<HeadBf16> = 32;
+
+__device__ __forceinline__ p37d::Tile token_meta(const p37d::HeadView& packed, const float*, int id, int lane) {
+    return packed.tiles[static_cast<uint32_t>(id) * 10u + lane];
+}
+__device__ __forceinline__ p37d::Tile tile_meta(const p37d::Tile& meta, int tile) {
+    return {__shfl_sync(0xFFFFFFFFu, meta.mask, tile), __shfl_sync(0xFFFFFFFFu, meta.offset, tile)};
+}
+__device__ __forceinline__ uint4 tile_lane(const p37d::HeadView& packed, int id, int tile, int lane, const p37d::Tile& at) {
+    const auto w = p37d::decode_lane<7>(packed, static_cast<uint32_t>(id) * 10u + tile, lane, at);
+    return make_uint4(w.x, w.y, w.z, w.w);
+}
+
+__device__ __forceinline__ float token_meta(HeadBf16, const float* row_scale, int id, int) {
+    return dg::int8_inv_scale(row_scale[id]);
+}
+__device__ __forceinline__ float tile_meta(float inv_scale, int) { return inv_scale; }
+__device__ __forceinline__ uint4 tile_lane(HeadBf16 head, int id, int tile, int lane, float inv_scale) {
+    const uint4* w = head + static_cast<size_t>(id) * kXRow + (tile * 32 + lane) * 2;
+    const uint4 a = __ldg(w), b = __ldg(w + 1);
+    return make_uint4(dg::int8x4_from_bf16(a.x, a.y, inv_scale), dg::int8x4_from_bf16(a.z, a.w, inv_scale),
+                      dg::int8x4_from_bf16(b.x, b.y, inv_scale), dg::int8x4_from_bf16(b.z, b.w, inv_scale));
+}
+
 // Up to 8 draft rows. One warp per token: loads, order of additions and shuffle tree of the stock
 // Packed7 GEMV, so the FP32 result has the same bits.
-template <class... N>
+template <class Weights, class... N>
 __global__ __launch_bounds__(128, 6) void g16d_refine_gemv_kernel(
-    const __nv_bfloat16* __restrict__ X, const float* __restrict__ row_scale, p37d::HeadView packed,
+    const __nv_bfloat16* __restrict__ X, const float* __restrict__ row_scale, Weights weights,
     const int32_t* __restrict__ cand, float* __restrict__ Y, int cap, N... vocab_rows
 ) {
     const ShardRows<N...> V_rows{vocab_rows...};
@@ -235,12 +264,11 @@ __global__ __launch_bounds__(128, 6) void g16d_refine_gemv_kernel(
     const int id = cand[static_cast<size_t>(m) * cap + blockIdx.x * 4 + threadIdx.y];
     if (id < 0) return;
     const uint4* x = reinterpret_cast<const uint4*>(X) + static_cast<size_t>(m) * kXRow;
-    const auto meta = packed.tiles[static_cast<uint32_t>(id) * 10u + (lane < 10 ? lane : 0)];
+    const auto meta = token_meta(weights, row_scale, id, lane < kMetaLanes<Weights> ? lane : 0);
     float acc[1] = {0.0f};
     #pragma unroll 2
     for (int tile = 0; tile < 10; ++tile) {
-        const p37d::Tile t{__shfl_sync(0xFFFFFFFFu, meta.mask, tile), __shfl_sync(0xFFFFFFFFu, meta.offset, tile)};
-        const auto w = p37d::decode_lane<7>(packed, static_cast<uint32_t>(id) * 10u + tile, lane, t);
+        const uint4 w = tile_lane(weights, id, tile, lane, tile_meta(meta, tile));
         const int col8 = (tile * 32 + lane) * 2;
         dspark_int8::head_dot8<1, true>(acc, x, kXRow, col8, w.x, w.y, 1.0f, 1);
         dspark_int8::head_dot8<1, true>(acc, x, kXRow, col8 + 1, w.z, w.w, 1.0f, 1);
@@ -261,9 +289,9 @@ static_assert(sizeof(RefineSmem) <= 48 * 1024);
 // More than 8 draft rows. One CTA per draft row and 8 tokens. Warp 0 runs the k16 steps in ascending
 // order from zero with BF16 weights, like the stock tensor-core head, so the bits are the same. The
 // draft row is row 0 of the product; the other 15 are zero.
-template <class... N>
+template <class Weights, class... N>
 __global__ __launch_bounds__(256) void g16d_refine_tc_kernel(
-    const uint4* __restrict__ X, const float* __restrict__ row_scale, p37d::HeadView packed,
+    const uint4* __restrict__ X, const float* __restrict__ row_scale, Weights weights,
     const int32_t* __restrict__ cand, float* __restrict__ Y, int cap, N... vocab_rows
 ) {
     const ShardRows<N...> V_rows{vocab_rows...};
@@ -276,13 +304,12 @@ __global__ __launch_bounds__(256) void g16d_refine_tc_kernel(
     if (lane == 0) sm.id[warp] = id;
     for (int i = tid; i < kXRow; i += 256) reinterpret_cast<uint4*>(sm.x)[i] = __ldg(X + static_cast<size_t>(m) * kXRow + i);
 
-    p37d::Tile meta{};
-    if (id >= 0 && lane < 10) meta = packed.tiles[static_cast<uint32_t>(id) * 10u + lane];
+    decltype(token_meta(weights, row_scale, id, lane)) meta{};
+    if (id >= 0 && lane < kMetaLanes<Weights>) meta = token_meta(weights, row_scale, id, lane);
     const auto fetch = [&](int tile) -> uint4 {
-        const p37d::Tile at{__shfl_sync(0xFFFFFFFFu, meta.mask, tile), __shfl_sync(0xFFFFFFFFu, meta.offset, tile)};
+        const auto at = tile_meta(meta, tile);
         if (id < 0) return make_uint4(0u, 0u, 0u, 0u);
-        const auto w = p37d::decode_lane<7>(packed, static_cast<uint32_t>(id) * 10u + tile, lane, at);
-        return make_uint4(w.x, w.y, w.z, w.w);
+        return tile_lane(weights, id, tile, lane, at);
     };
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     uint4 w = fetch(0);
@@ -345,7 +372,8 @@ inline cudaError_t configure(int vocab_rows = V) {
 struct Head {
     const uint8_t* coarse = nullptr;   // LmHeadG16View::coarse
     p37d::HeadView packed{};           // exact INT8 weights, 7-bit packing
-    const float* row_scale = nullptr;  // their scale per vocabulary row
+    const __nv_bfloat16* bf16 = nullptr; // or head.weight itself, with vocab_local set: `packed` is not read then
+    const float* row_scale = nullptr;  // scale of the INT8 weights per vocabulary row
     int32_t* cand = nullptr;           // [kCandBytes]
     int vocab_local = 0;               // 0: use packed.rows (32,320 on W=4; 43,104/43,072 on W=3; 64,640 on W=2)
     int sms = 48;
@@ -356,12 +384,27 @@ struct Head {
 
     bool valid() const noexcept {
         const int vl = effective_vocab();
-        return coarse != nullptr && row_scale != nullptr && cand != nullptr && packed.bits == 7 &&
-               g16::shard_supported(vl) && static_cast<int>(packed.rows) == vl &&
+        if (coarse == nullptr || row_scale == nullptr || cand == nullptr || !g16::shard_supported(vl)) return false;
+        if (bf16 != nullptr) return (reinterpret_cast<uintptr_t>(bf16) & 15u) == 0u;
+        return packed.bits == 7 && static_cast<int>(packed.rows) == vl &&
                packed.cols == K && packed.tiles != nullptr && packed.low != nullptr && packed.seventh != nullptr &&
                packed.patches != nullptr;
     }
 };
+
+template <class Weights, class... N>
+inline cudaError_t launch_refine(
+    const Head& h, Weights weights, const __nv_bfloat16* x, float* Y, int rows, cudaStream_t stream, int cap, N... vocab_rows
+) {
+    using ds41::pdl_epilogue::launch_pdl_kernel;
+    if (rows <= dg::kGemvRows) {
+        return launch_pdl_kernel<true>(dim3(cap / 4, rows), dim3(32, 4), 0, stream, g16d_refine_gemv_kernel<Weights, N...>,
+                                       x, h.row_scale, weights, static_cast<const int32_t*>(h.cand), Y, cap, vocab_rows...);
+    }
+    return launch_pdl_kernel<true>(dim3(cap / 8, rows), dim3(256), 0, stream, g16d_refine_tc_kernel<Weights, N...>,
+                                   reinterpret_cast<const uint4*>(x), h.row_scale, weights,
+                                   static_cast<const int32_t*>(h.cand), Y, cap, vocab_rows...);
+}
 
 template <class... N>
 inline cudaError_t launch_shard(
@@ -377,12 +420,9 @@ inline cudaError_t launch_shard(
     st = launch_pdl_kernel<true>(dim3(rows), dim3(512), 0, stream, g16d_select_kernel<N...>,
                                  static_cast<const float*>(Y), h.cand, cap, vocab_rows...);
     if (st != cudaSuccess) return st;
-    if (rows <= dg::kGemvRows) {
-        return launch_pdl_kernel<true>(dim3(cap / 4, rows), dim3(32, 4), 0, stream, g16d_refine_gemv_kernel<N...>,
-                                       x, h.row_scale, h.packed, static_cast<const int32_t*>(h.cand), Y, cap, vocab_rows...);
-    }
-    return launch_pdl_kernel<true>(dim3(cap / 8, rows), dim3(256), 0, stream, g16d_refine_tc_kernel<N...>,
-                                   x4, h.row_scale, h.packed, static_cast<const int32_t*>(h.cand), Y, cap, vocab_rows...);
+    return h.bf16 != nullptr
+        ? launch_refine(h, reinterpret_cast<HeadBf16>(h.bf16), x, Y, rows, stream, cap, vocab_rows...)
+        : launch_refine(h, h.packed, x, Y, rows, stream, cap, vocab_rows...);
 }
 
 // Y [rows, V_local] in the logits buffer of the drafter. cap < 0: the shipped number of refined tokens,

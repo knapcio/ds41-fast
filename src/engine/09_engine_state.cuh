@@ -166,6 +166,14 @@ struct ds41_engine_t {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);
     }
+    ds41::cold_shield::Stats cold_shield_stats{};           // DS41_TP2_COLD_SHIELD
+    void log_cold_shield_stats() const noexcept {
+        const auto& s = cold_shield_stats;
+        if (s.passes == 0u) return;
+        std::fprintf(stderr, "[ds41_tp2] rank=%u cold shield: cut %llu of %llu passes, %llu of %llu rows\n", cfg.rank,
+                     static_cast<unsigned long long>(s.cut_passes), static_cast<unsigned long long>(s.passes),
+                     static_cast<unsigned long long>(s.cut_rows), static_cast<unsigned long long>(s.rows));
+    }
     ds41::routing::DualConfCutoffConfig c1_dual_conf_cfg{}; // Wave 4 opt-in: DS41_C1_DUAL_CONF_CUTOFF (default 0, TVD=0)
     ds41::routing::C2TCalibratorConfig c1_c2t_calib_cfg{};  // Opt-in: DS41_C1_C2T_CALIB (default 0, 30-param logistic, TVD=0, BINV=1)
     ds41::c1::OptTreeConfig c1_opt_tree_cfg{};              // DS41_C1_OPT_TREE (default 1 since v0.13.0, joint T=0 depth + sibling plan)

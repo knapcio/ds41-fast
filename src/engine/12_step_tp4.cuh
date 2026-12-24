@@ -3852,7 +3852,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
                 // Wave 4 opt-in (`DS41_C1_DUAL_CONF_CUTOFF`, default 0):
                 // Dual-confidence speculative prefix cutoff (TVD=0 under Shared-Gumbel BINV=1).
-                // Optional request-local temperature gate (`DS41_C1_DUAL_CONF_MAX_TEMP`, default 0.70; 0 = off).
+                // Optional request-local temperature gate (`DS41_C1_DUAL_CONF_MAX_TEMP`, default 0.70, 1.0 on one rank; 0 = off).
                 // Limits primary, sibling, continuation, corpus-tail, and SAM-chain rows to
                 // the surviving depth while preserving the first draft token (j=0).
                 const size_t conf_off =
@@ -5354,6 +5354,18 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
             }
+            // DS41_TP2_COLD_SHIELD: let the GPU end this pass early once a draft row costs more cold experts than its
+            // chance is worth. Greedy and shared-Gumbel verification only (see ds41_tp2_cold_shield.hpp), and not with
+            // the C1 pipeline, which commits on the GPU.
+            ds41::cold_shield::Rows shield{};
+            if (engine->tp4_runtime.cold_shield_enabled() && dec_slots.size() == 1u && !keep_logits_eff &&
+                pipe_cmd == 0u && !dec_slots[0].use_block_verify && !dec_slots[0].used_copy_draft &&
+                dec_slots[0].neural_idx >= 0) {
+                const size_t off = static_cast<size_t>(dec_slots[0].neural_idx) * static_cast<size_t>(max_k_neural);
+                if (off + static_cast<size_t>(dec_slots[0].k_neural) <= draft_confs.size()) {
+                    shield = ds41::cold_shield::arm(dec_slots[0].k_slot + 1, draft_confs.data() + off, dec_slots[0].k_neural);
+                }
+            }
             produced.reserve(produced.size() + static_cast<size_t>(total_verify_rows) + dec_slots.size());
             finished_ids.reserve(finished_ids.size() + dec_slots.size());
             if (engine->cluster.is_active()) {
@@ -5368,7 +5380,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         (B_snap > 0) ? snap_slot_ids.data() : nullptr,
                         (B_snap > 0) ? snap_ks.data() : nullptr,
                         B_snap,
-                        fork_active_this_step ? &pending_prepare_fork_cmd : nullptr)) {
+                        fork_active_this_step ? &pending_prepare_fork_cmd : nullptr,
+                        nullptr, nullptr, 0u, nullptr, nullptr, nullptr, shield.armed() ? &shield : nullptr)) {
                     engine->tp4_runtime.clear_pending_grammar_masks();
                     return DS41_ERR_INTERNAL;
                 }
@@ -5421,6 +5434,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             fout.keep_full_logits = keep_logits_eff;
             fout.skip_target_sample = all_block_verify_exec;
             fout.disable_pb_cert = disable_pb_cert_step;
+            fout.cold_shield = shield;
             // forward_tokens invalidates the draft posterior and may queue the next draft.
             if (use_spec_dspark && !use_spec_eagle3 && use_gumbel_top8_step) {
                 for (auto& sds : dec_slots) {
@@ -5454,7 +5468,17 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             if (pipe && pipe->prefetch_started) pf_guard.release_outer_owner();
             else pf_guard.abort_nonblocking = false;
+            if (!engine->tp4_runtime.agree_cold_shield(fout.cold_shield)) {
+                produced.clear();
+                return DS41_ERR_INTERNAL;
+            }
             engine->cluster.note_collective_sync();
+            // Rows of the stream from here on hold garbage: no sample of theirs may be used, and their KV is rolled back.
+            const int32_t live_rows = shield.armed() ? fout.cold_shield.live : std::numeric_limits<int32_t>::max();
+            if (shield.armed()) {
+                engine->cold_shield_stats.add(fout.cold_shield);
+                if ((engine->cold_shield_stats.passes & 1023u) == 0u) engine->log_cold_shield_stats();
+            }
             if (dp) dp->target_forward_ms += StepProfileStats::ms_since(tf);
             if (!fout.skip_target_sample && static_cast<int>(fout.sampled.size()) < total_verify_rows) {
                 return DS41_ERR_INTERNAL;
@@ -5698,6 +5722,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 int accepted_primary = 0;
                 bool took_sibling = false;
                 int32_t hit_fork_idx = -1;
+                // Drafts that a live row has checked. Acceptance statistics learn from these only: a row that the
+                // cold shield cut says nothing about its draft.
+                const int32_t k_checked        = std::min(sds.k_slot, live_rows);
+                const int32_t k_neural_checked = std::min(sds.k_neural, live_rows);
+                int32_t cut_hit = 0; // 1 if the last of them holds as well, but the row behind it is cut
 
                 const auto* packet = pipe_cmd && pipe && pipe->verified ? &pipe->current().packet : nullptr;
                 if (packet) {
@@ -5717,15 +5746,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (used_bv) {
                         a = bv_outs[static_cast<size_t>(sds.bv_idx)].accepted_drafts;
                     } else {
-                        while (a < sds.k_slot) {
-                            const int32_t target_tok = fout.sampled[static_cast<size_t>(sds.batch_offset + a)].token_id;
-                            const int32_t draft_tok = sds.draft_token_at(a, draft_toks, max_k_neural);
-                            if (target_tok == draft_tok) {
-                                ++a;
-                            } else {
-                                break;
-                            }
-                        }
+                        const auto walked = ds41::cold_shield::walk(sds.k_slot, live_rows, [&](int32_t j) {
+                            return fout.sampled[static_cast<size_t>(sds.batch_offset + j)].token_id ==
+                                   sds.draft_token_at(j, draft_toks, max_k_neural);
+                        });
+                        a       = walked.accepted;
+                        cut_hit = walked.hits - walked.accepted;
                     }
                     accepted_primary = a;
                     for (int j = 0; j <= a; ++j) {
@@ -5979,7 +6005,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (grammar_inc_check && accepted_primary > accepted_drafts) {
                     accepted_primary = accepted_drafts;
+                    cut_hit = 0;
                 }
+                const int32_t hits = accepted_primary + cut_hit;
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
                 // `win_fork_kv_len = emitted - (accepted_primary + 1)` (0 if EOS/max_tokens hit on or before alt_0!).
                 int32_t win_fork_kv_len = 0;
@@ -6080,7 +6108,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (engine->wrong_path_reuse_enabled &&
                     !r.grammar.active() &&
                     !used_bv && !used_fork_exact_fp64 && !took_sibling && !req_done &&
-                    sds.k_slot > 0 && accepted_primary < sds.k_slot) {
+                    sds.k_slot > 0 && accepted_primary < std::min(sds.k_slot, live_rows - 1)) {
                     const int stale_base_row = sds.batch_offset + accepted_primary + 1;
                     const int stale_base_pos = sds.base_pos + accepted_primary + 1;
                     if (engine->wpr_v2_enabled) {
@@ -6088,7 +6116,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         int32_t stale_n = 0;
                         const int max_d = std::min<int>(
                             ds41::gumbel_top8::kWprV2MaxEntries,
-                            sds.k_slot - accepted_primary);
+                            std::min(sds.k_slot, live_rows - 1) - accepted_primary);
                         for (int d = 0; d < max_d; ++d) {
                             const int srow = stale_base_row + d;
                             if (srow >= 0 && srow < static_cast<int>(fout.sampled.size())) {
@@ -6111,8 +6139,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (sds.k_slot > 0) {
                     if (emitted > 0 && !quarantined) {
-                        const uint32_t k_s = static_cast<uint32_t>(sds.k_slot);
-                        const uint32_t acc_s = static_cast<uint32_t>(std::clamp<int32_t>(accepted_drafts, 0, sds.k_slot));
+                        const uint32_t k_s = static_cast<uint32_t>(k_checked);
+                        const uint32_t acc_s = static_cast<uint32_t>(std::clamp<int32_t>(accepted_drafts + cut_hit, 0, k_checked));
                         tp2_step_prop_sum += k_s;
                         tp2_step_acc_sum += acc_s;
                         ++tp2_step_spec_reqs;
@@ -6126,8 +6154,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (sds.draft_survival_n > 0 && emitted > 0 && !quarantined) {
                     // Also when the budget verified none of the drafts: their survival still informs the depth.
-                    r.run_score.observe(sds.draft_survival, sds.draft_survival_n, sds.k_neural,
-                                        std::min<int>(accepted_primary, sds.k_neural));
+                    r.run_score.observe(sds.draft_survival, sds.draft_survival_n, k_neural_checked,
+                                        std::min<int>(hits, k_neural_checked));
                 }
 
                 // Pass 27A: Strictly post-verify per-committed-token 384-bit MoE-TETRIS affinity update
@@ -6187,10 +6215,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         (void)r.ew_estimator.observe_accepted(sds.k_slot, accepted_drafts);
                     } else if (!sds.sam_chain_tokens.empty()) {
                         const int32_t sam_acc = std::max<int32_t>(0, accepted_primary - sds.k_neural);
-                        const int32_t neural_acc = std::min(accepted_primary, sds.k_neural);
+                        const int32_t neural_acc = std::min(hits, k_neural_checked);
                         engine->metrics.sam_accepted_total += static_cast<uint64_t>(sam_acc);
-                        r.accept_tracker.observe(sds.k_neural, neural_acc);
-                        (void)r.ew_estimator.observe_accepted(sds.k_neural, neural_acc);
+                        r.accept_tracker.observe(k_neural_checked, neural_acc);
+                        (void)r.ew_estimator.observe_accepted(k_neural_checked, neural_acc);
                         r.wide_copy_policy.observe_narrow(emitted, narrow_step_ms());
                         if (use_spec_dspark && !use_spec_eagle3 && sds.neural_idx >= 0 && sds.k_neural > 0) {
                             const float* conf_ptr = (!draft_confs.empty() && draft_confs[0] >= 0.0f)
@@ -6198,16 +6226,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 : nullptr;
                             if (conf_ptr) {
                                 float zero_m[ds41::runtime::kMaxSpecK]{};
-                                (void)r.margin_irls.observe_step(zero_m, sds.k_neural, neural_acc, r.params.temperature, conf_ptr);
+                                (void)r.margin_irls.observe_step(zero_m, k_neural_checked, neural_acc, r.params.temperature, conf_ptr);
                             }
                             if (r.spec_state.frozen_snap.prop_step_active && r.params.temperature > 0.0f) {
                                 const auto tel = build_block_verify_telemetry<ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotOut>(
-                                    nullptr, sds.k_neural, neural_acc, conf_ptr, sds.k_neural);
+                                    nullptr, k_neural_checked, neural_acc, conf_ptr, k_neural_checked);
                                 (void)r.spec_state.finish_step_proposal_cal(&tel, nullptr, 0);
                             }
                         }
                     } else {
-                        r.accept_tracker.observe(sds.k_slot, accepted_primary);
+                        r.accept_tracker.observe(k_checked, hits);
                         r.wide_copy_policy.observe_narrow(emitted, narrow_step_ms());
                         const ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotOut* bv_out_ptr =
                             used_bv ? &bv_outs[static_cast<size_t>(sds.bv_idx)] : nullptr;
@@ -6216,7 +6244,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         } else if (is_fork_slot0 && used_fork_exact_fp64) {
                             (void)r.ew_estimator.observe_weights(fork_vr.w, sds.k_slot, accepted_primary);
                         } else {
-                            (void)r.ew_estimator.observe_accepted(sds.k_slot, accepted_primary);
+                            (void)r.ew_estimator.observe_accepted(k_checked, hits);
                         }
                         if (use_spec_dspark && !use_spec_eagle3 && sds.neural_idx >= 0) {
                             const float* conf_ptr = (!draft_confs.empty() && draft_confs[0] >= 0.0f)
@@ -6224,7 +6252,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 : nullptr;
                             if (conf_ptr) {
                                 float zero_m[ds41::runtime::kMaxSpecK]{};
-                                (void)r.margin_irls.observe_step(zero_m, sds.k_slot, accepted_primary, r.params.temperature, conf_ptr);
+                                (void)r.margin_irls.observe_step(zero_m, k_checked, hits, r.params.temperature, conf_ptr);
                             }
                             if (r.spec_state.frozen_snap.prop_step_active &&
                                 r.params.temperature > 0.0f && (used_bv || used_fork_exact_fp64)) {
@@ -6242,28 +6270,28 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     // Pass 25B: Strictly post-verify per-request OCO & HfdThinkGuard updates (BINV=1 exact!).
                     if (emitted > 0 && use_spec_dspark && !use_spec_eagle3 && !sds.used_copy_draft &&
                         sds.neural_idx >= 0 && sds.k_neural > 0) {
-                        const int32_t neural_acc_p25 = std::min<int32_t>(accepted_primary, sds.k_neural);
+                        const int32_t neural_acc_p25 = std::min<int32_t>(hits, k_neural_checked);
                         if (sds.oco_pi1_valid) {
                             r.spec_state.oco_cal.observe_step_outcomes(
-                                sds.k_neural, neural_acc_p25, sds.oco_pi1);
+                                k_neural_checked, neural_acc_p25, sds.oco_pi1);
                         } else if (!draft_confs.empty() && draft_confs[0] >= 0.0f) {
                             const float* cptr = draft_confs.data() +
                                 static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
                             r.spec_state.oco_cal.observe_step_outcomes(
-                                sds.k_neural, neural_acc_p25, cptr);
+                                k_neural_checked, neural_acc_p25, cptr);
                         }
                         const bool hfd_upd_step =
                             used_bv && engine->tp4_runtime.hfd_enabled() &&
                             r.spec_state.hfd_guard.allow_hfd_this_step();
                         r.spec_state.hfd_guard.observe_step(
-                            sds.k_neural, neural_acc_p25, step_emit_toks, emitted, hfd_upd_step);
+                            k_neural_checked, neural_acc_p25, step_emit_toks, emitted, hfd_upd_step);
                     }
 
                     // v0.11.0 Pillar 1: Strictly post-verify request-local adaptive-depth feedback (neural steps).
                     if (s_i == 0u && emitted > 0 && !quarantined && (c1_adapt_depth_step || c1_pld_step) &&
                         sds.draft_source != ds41::c1::DraftSource::PLD && !sds.used_copy_draft) {
-                        const int n_prop = (sds.k_neural > 0) ? sds.k_neural : sds.k_slot;
-                        const int n_acc  = std::min<int>(accepted_primary, n_prop);
+                        const int n_prop = (sds.k_neural > 0) ? k_neural_checked : k_checked;
+                        const int n_acc  = std::min<int>(hits, n_prop);
                         const double mod_ms = ds41::c1::C1AdaptiveDepthState::modeled_primary_ms(
                             step_tree_cost_v2, n_prop, c1_kv_delta_ms);
                         r.c1_adapt_state.observe_neural_step(

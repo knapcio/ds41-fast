@@ -2582,10 +2582,12 @@ public:
         uint32_t vision_chunk_seq = 0u,
         const WirePrefillSlice* prefill_slice = nullptr,
         const WirePaired32k* paired_32k = nullptr,
-        const ds41::prefill_run::Source* prompt = nullptr
+        const ds41::prefill_run::Source* prompt = nullptr,
+        const ds41::cold_shield::Rows* cold_shield = nullptr
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (M <= 0 || !slot_ids || !token_ids || !positions) return false;
+        if (cold_shield != nullptr && !cold_shield->valid(M)) return false;
         if (prefill_slice != nullptr && !prefill_slice->valid()) return false;
         if (paired_32k != nullptr && !paired_32k->valid(M)) return false;
 
@@ -2615,7 +2617,8 @@ public:
                                    (prefill_slice ? kFwdFlagPrefillSlice : 0u) |
                                    (paired_32k ? kFwdFlagPaired32k : 0u) |
                                    (compact ? kFwdFlagCompactPrefill : 0u) |
-                                   (pair_run ? kFwdFlagPairRun : 0u);
+                                   (pair_run ? kFwdFlagPairRun : 0u) |
+                                   (cold_shield ? kFwdFlagColdShield : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_FORWARD, static_cast<uint32_t>(M),
                           hdr_flags, prompt_total_len};
         const size_t meta_bytes = static_cast<size_t>(M) * sizeof(int32_t);
@@ -2636,7 +2639,8 @@ public:
         const size_t vis_seq_bytes = has_vis_seq ? sizeof(uint32_t) : 0u;
         size_t total = sizeof(hdr) + row_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
                        (prefill_slice ? sizeof(WirePrefillSlice) : 0u) +
-                       (paired_32k ? sizeof(WirePaired32k) : 0u);
+                       (paired_32k ? sizeof(WirePaired32k) : 0u) +
+                       (cold_shield ? sizeof(*cold_shield) : 0u);
         // Vision-bearing and grammar-masked forwards MUST travel over the exact same TCP FIFO as
         // CMD_VISION_CHUNK / CMD_GRAMMAR_MASK so RDMA ctrl can NEVER overtake staged state!
         const bool force_tcp = has_vis_seq || force_tcp_next_ctrl_;
@@ -2730,6 +2734,10 @@ public:
         if (paired_32k) {
             std::memcpy(p, paired_32k, sizeof(WirePaired32k));
             p += sizeof(WirePaired32k);
+        }
+        if (cold_shield) {
+            std::memcpy(p, cold_shield, sizeof(*cold_shield));
+            p += sizeof(*cold_shield);
         }
 
         force_tcp_next_ctrl_ = false;
@@ -3689,6 +3697,7 @@ public:
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
+    const ds41::cold_shield::Rows& last_worker_cold_shield() const noexcept { return worker_cold_shield_; }
 
     static bool valid_ctrl_slot_id(int32_t s) noexcept {
         return s >= 0 && s < ds41::kMaxSlots;
@@ -4246,6 +4255,13 @@ public:
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
+            }
+            worker_cold_shield_ = ds41::cold_shield::Rows{};
+            if ((hdr.flags & kFwdFlagColdShield) != 0u &&
+                (!reader.read_exact(&worker_cold_shield_, sizeof(worker_cold_shield_)) ||
+                 !worker_cold_shield_.valid(static_cast<int>(M)))) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
             }
             return WorkerPollStatus::CmdForward;
         }
@@ -10732,6 +10748,7 @@ private:
     std::vector<int32_t> worker_kv_vmm_slabs_;
     WirePrefillSlice worker_prefill_slice_{};
     WirePaired32k worker_paired_32k_{};
+    ds41::cold_shield::Rows worker_cold_shield_{};
     std::vector<WireSampleParams> worker_wire_sp_;
     ds41::grammar::StagedGrammarMasks worker_grammar_masks_{};
     std::vector<uint8_t> worker_grammar_raw_buf_;

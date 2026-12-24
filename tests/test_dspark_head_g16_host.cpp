@@ -131,9 +131,62 @@ void selection() {
     CHECK(select(ties, 64).empty() && select(ties, 128).size() == 100);
 }
 
+// The refinement from head.weight makes the bytes of the INT8 table again, for the rows of the table builder.
+void refine_from_bf16() {
+    for (const char* v : {static_cast<const char*>(nullptr), ""})
+        for (int world = 1; world <= 4; ++world) CHECK(dg::refine_from_bf16(world, v) == (world <= 2));
+    for (int world = 1; world <= 4; ++world) CHECK(dg::refine_from_bf16(world, "1") && !dg::refine_from_bf16(world, "0"));
+
+    std::mt19937 rng(7);
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto bf16 = [](float f) { return static_cast<uint16_t>(g16::f32_bits(f) >> 16); };
+    long weights = 0, halves = 0;
+    for (int row = 0; row < 20000; ++row) {
+        std::vector<uint16_t> w(64);
+        const int kind = row % 8;
+        for (auto& b : w) {
+            b = static_cast<uint16_t>(rng());
+            if (kind < 6) b = static_cast<uint16_t>((b & 0x83FFu) | 0x3800u); // finite, of similar size
+            if (kind == 4) b &= 0x807Fu;                                       // subnormals
+            if (kind == 5) b = bf16(static_cast<float>(static_cast<int>(rng() % 255u) - 127) * 0.5f); // many ties
+        }
+        if (kind == 3) std::fill(w.begin(), w.end(), row % 16 == 3 ? 0x8000u : 0u);
+        if (kind == 5) w[0] = bf16(127.0f);
+        if (kind == 6) w[rng() % w.size()] = bf16(row % 16 == 6 ? inf : -inf);
+
+        // rt_cert_int8_build_kernel, written out
+        float amax = 0.0f;
+        bool finite = true;
+        for (uint16_t b : w) {
+            const float f = g16::bf16_to_f32(b);
+            finite = finite && std::isfinite(f);
+            if (std::isfinite(f)) amax = std::max(amax, std::fabs(f));
+        }
+        const float scale = finite && amax > 0.0f ? amax / 127.0f : 0.0f, inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        CHECK(g16::f32_bits(dg::int8_inv_scale(scale)) == g16::f32_bits(inv));
+        for (size_t k = 0; k < w.size(); k += 4) {
+            const uint32_t got = dg::int8x4_from_bf16(w[k] | static_cast<uint32_t>(w[k + 1]) << 16, w[k + 2] | static_cast<uint32_t>(w[k + 3]) << 16,
+                                                      dg::int8_inv_scale(scale));
+            for (size_t i = 0; i < 4; ++i, ++weights) {
+                const float f = g16::bf16_to_f32(w[k + i]);
+                int want = 0;
+                if (finite) {
+                    const float q = std::min(127.0f, std::max(-127.0f, f * inv));
+                    const float down = std::floor(q), frac = q - down; // nearest, ties to even
+                    want = static_cast<int>(down) + (frac > 0.5f || (frac == 0.5f && std::fmod(down, 2.0f) != 0.0f));
+                    halves += frac == 0.5f;
+                }
+                CHECK(static_cast<int8_t>(got >> (8 * i)) == want);
+            }
+        }
+    }
+    CHECK(weights == 64 * 20000 && halves > 10000);
+}
+
 } // namespace
 
 int main() {
+    refine_from_bf16();
     switch_and_sizes();
     wide_layout();
     selection();

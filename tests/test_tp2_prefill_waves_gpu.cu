@@ -12,12 +12,12 @@
 //      expert every time its bank comes round, and the pinned tables, the tile list and the counts are rewritten while
 //      the wave before is still running. The host waits only for the last use of the bank it overwrites. Same bytes
 //      as in 1, where every expert has one slot.
-//   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones. Width 1152 only.
+//   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones.
 //
 // Usage: test_tp2_prefill_waves_gpu_<width> [rows...]   (default 3584 4100 8192 16384)
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
-#define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node, raw only
+#define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node
 #endif
 #include "w1w3_gpu_fixture.cuh"
 #include "ds41_tp2_compact_slot.hpp"
@@ -40,8 +40,8 @@ using ds41::runtime::Tp2WaveLaunch;
 constexpr int kRowsDefault[] = {3584, 4100, 8192, 16384};
 constexpr int kSms = 48, kGuardPairs = 256;
 constexpr auto kRaw = ds41::tp::make_offload_blob_offsets(kI);
-constexpr bool kHasPacked = ds41::tp2::has_compact_slots(kI);
-constexpr size_t kSlot = kRaw.slot_bytes, kPacked = ds41::tp2::kCompactSlotStrideBytes;
+constexpr size_t kSlot = kRaw.slot_bytes, kPacked = ds41::tp2::compact_slot_layout(kI).stride_bytes;
+static_assert(kPacked != 0, "both offload widths have compact slots");
 constexpr int kSlots = 96; // physical slots. Experts share them, no two neighbours the same.
 constexpr int kBank = 24;
 constexpr int kAllSlots = kSlots + 2 * kBank; // the two banks of queued_sweep() lie behind the others
@@ -53,7 +53,7 @@ int slot_of(int e) { return (e * 37 + e / kSlots) % kSlots; }
 // Random MXFP4 weights and raw UE8M0 scales in the slot layout of the expert file, and the shared slots once more in
 // the compact layout.
 struct Slots {
-    Buf<uint8_t> mem{kAllSlots * kSlot}, packed{kHasPacked ? kSlots * kPacked : 1};
+    Buf<uint8_t> mem{kAllSlots * kSlot}, packed{kSlots * kPacked};
     tma::SlotIndex index;
     std::vector<tma::TensorMapBytes> maps;
 
@@ -74,7 +74,7 @@ struct Slots {
             }
         }
         std::vector<uint8_t> blob(kSlot);
-        for (int i = 0; kHasPacked && i < kSlots; ++i) {
+        for (int i = 0; i < kSlots; ++i) {
             CHECK_CUDA(cudaMemcpy(blob.data(), mem.p + i * kSlot, kSlot, cudaMemcpyDeviceToHost));
             const bool fits = ds41::tp2::write_resident_slot(
                 ds41::tp2::make_slot_ref(packed.p + i * kPacked, true), blob.data(), blob.size(),
@@ -84,7 +84,7 @@ struct Slots {
             CHECK_TRUE(fits, "compact slot");
         }
         index.clear(kRaw);
-        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && (!kHasPacked || index.add_slab(packed.p, kSlots, /*compact=*/true)), "slabs");
+        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && index.add_slab(packed.p, kSlots, /*compact=*/true), "slabs");
         maps.resize(2 * size_t(index.size()));
         CHECK_TRUE(index.for_each([&](int32_t i, const uint8_t* slot) {
             for (int k = 0; k < 2; ++k) {
@@ -367,12 +367,9 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                 c.out.compare(out, (how + ": output").c_str());
                 checks += 3;
             };
-            if (kHasPacked) {
-                CHECK_TRUE(rig.sweep({&c}, on, false, alias, true) == waves, "wave count");
-                same(what + ", scalar, compact");
-            }
+            CHECK_TRUE(rig.sweep({&c}, on, false, alias, true) == waves, "wave count");
+            same(what + ", scalar, compact");
             for (const bool compact : {false, true}) {
-                if (compact && !kHasPacked) continue;
                 const std::string how = what + (compact ? ", compact" : "");
                 CHECK_TRUE(rig.sweep({&c}, on, true, alias, compact) == waves, "wave count");
                 same(how);

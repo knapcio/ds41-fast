@@ -249,11 +249,11 @@ static void test_m7_bucket_and_meta_slab() {
 
     // 2. DecodeMetaSlab layout & dynamic copy_bytes calculation
     REQUIRE(sizeof(DecodeMetaForkPod) == 64u);
-    REQUIRE(offsetof(DecodeMetaSlab, batch_win_prev) == 8960u);
-    REQUIRE(decode_meta_slab_copy_bytes(0, true)  == 8960u);
-    REQUIRE(decode_meta_slab_copy_bytes(6, false) == 8960u);
-    REQUIRE(decode_meta_slab_copy_bytes(6, true)  == 8960u + 6u * 128u * 4u);
-    REQUIRE(decode_meta_slab_copy_bytes(7, true)  == 8960u + 7u * 128u * 4u);
+    REQUIRE(offsetof(DecodeMetaSlab, batch_win_prev) == 9024u);
+    REQUIRE(decode_meta_slab_copy_bytes(0, true)  == 9024u);
+    REQUIRE(decode_meta_slab_copy_bytes(6, false) == 9024u);
+    REQUIRE(decode_meta_slab_copy_bytes(6, true)  == 9024u + 6u * 128u * 4u);
+    REQUIRE(decode_meta_slab_copy_bytes(7, true)  == 9024u + 7u * 128u * 4u);
     REQUIRE(decode_meta_slab_copy_bytes(192, true) == sizeof(DecodeMetaSlab));
     REQUIRE(decode_meta_slab_copy_bytes(200, true) == sizeof(DecodeMetaSlab));
 

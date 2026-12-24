@@ -684,6 +684,16 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok, bool work_queue
     return false;
 }
 
+bool Ds41Tp4Runtime::agree_cold_shield(ds41::cold_shield::Rows& shield) {
+    if (!shield.armed() || !weights_ || weights_->world_size() <= 1) return true;
+    if (!comm_.allreduce_argmax) return false;
+    DistributedArgmaxCandidate cand{};
+    cand.score = -static_cast<double>(shield.live); // the largest wins
+    if (!comm_.allreduce_argmax(&cand, 1, comm_seq_++)) return false;
+    shield.live = std::clamp(static_cast<int32_t>(-cand.score), 1, shield.rows);
+    return true;
+}
+
 ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds() const noexcept {
     ds41::prefix_resume::DispatchThresholds th{};
     const char* sp_env = std::getenv("DS41_SP_PREFILL");

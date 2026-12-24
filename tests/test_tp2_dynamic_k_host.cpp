@@ -426,7 +426,11 @@ void test_offload_cost_scale_one_and_two_ranks() {
     setenv("DS41_TP2_COST_SCALE", "0", 1);
     CHECK(!cost::offload_scale_from_env(1).on());
     CHECK(!cost::offload_scale_from_env(2).on());
+    CHECK(cost::draft_conf_max_temp(1, 0.70) == 0.70);
     unsetenv("DS41_TP2_COST_SCALE");
+    // The confidence rules of the draft tree reach T=1 on one rank only, and never lower a cap.
+    CHECK(cost::draft_conf_max_temp(1, 0.70) == 1.0 && cost::draft_conf_max_temp(1, 2.0) == 2.0);
+    for (const int w : {2, 3, 4}) CHECK(cost::draft_conf_max_temp(w, 0.70) == 0.70);
 
     const auto tree1 = Tree::from_env(one, 1);
     CHECK(tree1.offload_world == 1);

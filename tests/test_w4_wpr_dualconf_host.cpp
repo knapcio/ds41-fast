@@ -306,6 +306,15 @@ void test_dual_conf_cutoff_env_prevalidation_and_temp_gate() {
         CHECK(bit_eq(cfg.max_temp, 0.0), "explicit MAX_TEMP=0 must set unrestricted mode");
         CHECK(cfg.temp_eligible(1.0f), "max_temp=0.0 is unrestricted");
     }
+    // One rank with NVMe offload passes a default of 1.0: T=1 is in, greedy stays out, an explicit cap wins.
+    for (const char* v : {"", "-0.5"}) {
+        setenv("DS41_C1_DUAL_CONF_MAX_TEMP", v, 1);
+        const auto cfg = DualConfCutoffConfig::from_env(1.0);
+        CHECK(cfg.temp_eligible(1.0f) && cfg.temp_eligible(0.6f) && !cfg.temp_eligible(1.1f) && !cfg.temp_eligible(0.0f),
+              "default cap 1.0 admits 0 < T <= 1");
+    }
+    setenv("DS41_C1_DUAL_CONF_MAX_TEMP", "0.70", 1);
+    CHECK(!DualConfCutoffConfig::from_env(1.0).temp_eligible(1.0f), "an explicit cap beats the default");
     setenv("DS41_C1_DUAL_CONF_C", "0.20junk", 1);
     setenv("DS41_C1_DUAL_CONF_P", "nan", 1);
     setenv("DS41_C1_DUAL_CONF_MAX_TEMP", "15.0", 1);

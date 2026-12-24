@@ -60,12 +60,12 @@ void test_one_source() {
     const auto is = [](const sa::ReadAheadPlan& p, uint32_t guesses, bool history) {
         return p.max_guesses == guesses && p.from_history == history && p.slots() == 2u * guesses;
     };
-    CHECK(is(plan(1, nullptr), 3u, false) && is(plan(2, nullptr), 4u, true)); // Defaults
+    CHECK(is(plan(1, nullptr), 5u, false) && is(plan(2, nullptr), 4u, true)); // Defaults
     CHECK(is(plan(1, "0"), 0u, false) && is(plan(2, "0"), 4u, true));
     CHECK(is(plan(2, "1"), 3u, false) && is(plan(2, "1", "4"), 3u, false)); // The router wins
     CHECK(is(plan(1, "0", "2"), 2u, true) && is(plan(2, nullptr, "0"), 0u, false));
     CHECK(is(plan(2, nullptr, nullptr, false), 0u, false) && is(plan(2, "1", nullptr, false), 3u, false)); // Mode B
-    CHECK(probation_slots_for(kLookaheadMaxExperts) == kProbationSlots);
+    CHECK(probation_slots_for(ds41::router_pred::kMaxCandidates) == kProbationSlots);
 }
 
 // One rank's directory and predictor, driven the way the proxy drives them.

@@ -98,13 +98,13 @@ __device__ __forceinline__ void gpu_fence_acq_rel_sys() {
 
 inline constexpr uint32_t kDoorbellCacheLine     = kTp2DoorbellCacheLine;     // 128 B
 inline constexpr uint32_t kMaxInlinePromotions   = kTp2DoorbellMaxPromotions; // 100 (fits 4 KiB page)
-inline constexpr uint32_t kLookaheadMaxK         = kTp2DoorbellLookaheadMaxK; // 4
-inline constexpr uint32_t kProbationSlots        = probation_slots_for(kLookaheadMaxK); // 8, at most (0 B when OFF)
+inline constexpr uint32_t kLookaheadMaxK         = kTp2DoorbellLookaheadMaxK; // 6
+inline constexpr uint32_t kProbationSlots        = probation_slots_for(kLookaheadMaxK); // 12, at most (0 B when OFF)
 inline constexpr uint32_t kDefaultDemandStaging  = 64u;  // 64 x 9 MiB = 576 MiB < 1 GiB
 inline constexpr uint32_t kPrefillScratchBanks   = 2u;   // Double-buffered A/B banks
 inline constexpr uint32_t kDefaultPrefillSlots   = 64u;  // 64 x 9 MiB = 576 MiB < 1 GiB (or 48 = 432 MiB)
 
-static_assert(kLookaheadMaxExperts == kLookaheadMaxK, "One lookahead plan fits one doorbell hint");
+static_assert(LookaheadPlan::kCapacity == kLookaheadMaxK, "One lookahead plan holds one doorbell hint");
 static_assert(uint64_t(kProbationSlots) * kExpertSlotBytes < kMaxRegisteredBufBytes,
               "Probation ring must fit < 1 GiB IORING_REGISTER_BUFFERS limit");
 static_assert(uint64_t(kDefaultDemandStaging) * kExpertSlotBytes < kMaxRegisteredBufBytes,
@@ -198,8 +198,10 @@ struct Tp2PoolBacking {
         return static_cast<uint16_t>(direct_vmm_buf_index(layer, slot, slot_bytes));
     }
 
+    // 0 if compact slots are asked of a slot size that has none.
     uint64_t resident_slot_stride() const noexcept {
-        return resident_compact ? kCompactSlotStrideBytes : slot_bytes;
+        return resident_compact
+            ? compact_slot_layout(ds41::tp::offload_blob_offsets_for_slot_bytes(slot_bytes)).stride_bytes : slot_bytes;
     }
 
     // Slot reference (`ds41_tp2_compact_slot.hpp`): the slot address, tagged when the slot is compact.
@@ -372,7 +374,7 @@ public:
         }
         // The drive writes Mode B's resident slots directly, so those keep the raw file layout.
         if (backing.resident_compact &&
-            (backing.mode != PoolBackingMode::HybridCudaMallocHostNuma || backing.slot_bytes != kExpertSlotBytes)) {
+            (backing.mode != PoolBackingMode::HybridCudaMallocHostNuma || backing.resident_slot_stride() == 0ULL)) {
             return false;
         }
 

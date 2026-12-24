@@ -54,6 +54,7 @@
 #include "ds41_moe_w2_geom.hpp"
 #include "ds41_nvme_offload_spec.hpp"
 #include "ds41_ptx_l2_hints.cuh"
+#include "ds41_tp2_cold_shield.hpp"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 
@@ -308,13 +309,32 @@ inline Tp2SplitScheduleHost split_hot_cold_schedule_host(
     const int32_t* expert_rows,
     const uint8_t* pair_slot,
     const bool* hot_resident,
-    const bool* cold_slot_loaded = nullptr
+    const bool* cold_slot_loaded = nullptr,
+    ds41::cold_shield::Rows* cold_shield = nullptr, // `live` falls here as it does on the GPU
+    float cold_shield_tau = 0.0f
 ) {
     Tp2SplitScheduleHost out{};
     out.tok_cold_mask.assign(static_cast<size_t>(M > 0 ? M : 0), 0u);
+    std::vector<int> first_row(static_cast<size_t>(n_act > 0 ? n_act : 0), 0);
+    if (cold_shield != nullptr) {
+        uint32_t new_cold[ds41::cold_shield::kMaxRows]{};
+        for (int ei = 0; ei < n_act; ++ei) {
+            int first = cold_shield->rows;
+            for (int p = expert_offs[ei]; p < expert_offs[ei + 1]; ++p) {
+                first = std::min(first, ds41::cold_shield::deciding_row(expert_rows[p], cold_shield->rows));
+            }
+            first_row[static_cast<size_t>(ei)] = first;
+            const int e = active_exp[ei];
+            if (first > 0 && first < cold_shield->rows && e >= 0 && e < kTp2NumExperts && !hot_resident[e]) ++new_cold[first];
+        }
+        cold_shield->live = ds41::cold_shield::live_prefix(
+            cold_shield->live, cold_shield->surv, new_cold, cold_shield_tau);
+    }
     for (int ei = 0; ei < n_act; ++ei) {
         const int e = active_exp[ei];
         if (e < 0 || e >= kTp2NumExperts) continue;
+        if (cold_shield != nullptr &&
+            ds41::cold_shield::is_cut(first_row[static_cast<size_t>(ei)], cold_shield->rows, cold_shield->live)) continue;
         const int w = e >> 6;
         const uint64_t bit = 1ull << (e & 63);
         if (hot_resident[e]) {
@@ -353,7 +373,8 @@ inline void canonical_combine_f32_host(
     int H,
     uint32_t fault = kTp2FaultNone,
     int out_stride = 0,
-    int col0 = 0
+    int col0 = 0,
+    const ds41::cold_shield::Rows* cold_shield = nullptr
 ) noexcept {
     if (M <= 0 || H <= 0) return;
     const int eff_stride = (out_stride > 0) ? out_stride : H;
@@ -369,9 +390,10 @@ inline void canonical_combine_f32_host(
     for (int tok = 0; tok < M; ++tok) {
         const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(eff_stride) + static_cast<size_t>(col0);
         const size_t pbase = static_cast<size_t>(tok) * static_cast<size_t>(kTp2TopK);
+        const bool cut = cold_shield != nullptr && ds41::cold_shield::is_cut(tok, cold_shield->rows, cold_shield->live);
         for (int col = 0; col < H; ++col) {
             float acc = shared_out ? shared_out[row_off + static_cast<size_t>(col)] : 0.0f;
-            for (int s = 0; s < kTp2TopK; ++s) {
+            for (int s = 0; s < kTp2TopK && !cut; ++s) {
                 volatile float sum = acc + partials[(pbase + static_cast<size_t>(s)) * static_cast<size_t>(H) +
                                                     static_cast<size_t>(col)];
                 acc = sum;
@@ -1049,14 +1071,14 @@ struct ScaleRow {
     uint8_t        base = 0u;
 };
 
-// `offs`: hybrid row offsets (nullable). `packed`: `scales` is the packed table of a compact slot.
+// `offs`: hybrid row offsets (nullable). `packed`: `scales` is the packed table of a compact slot with pool `wide`.
 __device__ __forceinline__ ScaleRow open_scale_row(
-    const uint8_t* scales, const uint32_t* offs, bool packed, int gn, int k_blocks
+    const uint8_t* scales, const uint32_t* offs, bool packed, const uint8_t* wide, int gn, int k_blocks
 ) {
     ScaleRow r;
     if (packed) {
-        const ds41::tp2::ScaleRowRef p =
-            ds41::tp2::open_packed_scale_row(scales, static_cast<uint32_t>(gn), static_cast<uint32_t>(k_blocks));
+        const ds41::tp2::ScaleRowRef p = ds41::tp2::open_packed_scale_row(
+            scales, static_cast<uint32_t>(gn), static_cast<uint32_t>(k_blocks), wide);
         r.sp   = p.row;
         r.mode = static_cast<uint8_t>(p.mode);
         r.base = static_cast<uint8_t>(p.base);
@@ -1071,17 +1093,17 @@ __device__ __forceinline__ ScaleRow open_scale_row(
 }
 
 // 18 W2 scale blocks of row `gn` (see `decode_row_scales_chunk`), from raw, hybrid or packed rows. `K_BLKS`: blocks
-// per row, 36 at W=2 and 72 at W=1. Only the former has packed rows.
+// per row, 36 at W=2 and 72 at W=1. `wide`: the wide-row pool of a compact slot.
 template <int K_BLKS>
 __device__ __forceinline__ void read_w2_scale_chunk(
-    const uint8_t* s2, const uint32_t* o2, bool packed, int gn, int n_rows, int kc,
+    const uint8_t* s2, const uint32_t* o2, bool packed, const uint8_t* wide, int gn, int n_rows, int kc,
     uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3, uint32_t& w4
 ) {
-    if constexpr (K_BLKS == static_cast<int>(ds41::tp2::kScaleBlksW2)) {
-        if (packed) {
-            ds41::tp2::unpack_w2_scale_chunk(s2, gn, n_rows, kc, w0, w1, w2, w3, w4);
-            return;
-        }
+    if (packed) {
+        constexpr uint32_t kSplit = ds41::tp2::compact_slot_layout(K_BLKS * 32).w2_split;
+        static_assert(kSplit != 0u);
+        ds41::tp2::unpack_w2_scale_chunk(s2, wide, kSplit, gn, n_rows, kc, w0, w1, w2, w3, w4);
+        return;
     }
     ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(s2, o2, gn, n_rows, kc, w0, w1, w2, w3, w4);
 }
@@ -1115,16 +1137,19 @@ __device__ __forceinline__ bool write_resident_slot_strided(
         copy_from_staging_strided(dst, src, raw_bytes, global_tid, global_stride);
         return true;
     }
-    copy_from_staging_strided(dst, src, ds41::tp2::kCompactOffW2, global_tid, global_stride); // W1, W3
-    copy_from_staging_strided(dst + ds41::tp2::kCompactOffW2, src + kTp2OffW2, kTp2W2Bytes, global_tid, global_stride);
-    uint8_t* const scales = dst + ds41::tp2::kCompactOffS1;
+    const ds41::tp2::CompactSlotLayout l =
+        ds41::tp2::compact_slot_layout(ds41::tp::offload_blob_offsets_for_slot_bytes(raw_bytes));
+    if (!l.valid()) return false;
+    copy_from_staging_strided(dst, src, l.off_w2, global_tid, global_stride); // W1, W3
+    copy_from_staging_strided(dst + l.off_w2, src + l.raw.off_w2, l.raw.w2_bytes, global_tid, global_stride);
+    uint8_t* const scales = dst + l.off_s1;
     bool           fits   = true;
-    for (size_t r = global_tid; r < ds41::tp2::kSlotScaleRows; r += global_stride) {
+    for (size_t r = global_tid; r < l.scale_rows(); r += global_stride) {
         const uint32_t row  = static_cast<uint32_t>(r);
-        const uint32_t need = ds41::tp2::pack_slot_scale_row(src, row, scales);
+        const uint32_t need = ds41::tp2::pack_slot_scale_row(l, src, row, scales);
         if (need != 0u) {
             fits &= d_pool_used != nullptr &&
-                ds41::tp2::store_wide_slot_row(src, row, scales, atomicAdd(d_pool_used, need));
+                ds41::tp2::store_wide_slot_row(l, src, row, scales, atomicAdd(d_pool_used, need));
         }
     }
     return fits;
@@ -1253,6 +1278,9 @@ struct Tp2PhysicalSlotTmaBank {
 //      `slots[seq & 3]`, eliminating overwrite races on all-hot LRU updates.
 //    - Rings doorbell on `nc == 0 && nh > 0` when `always_notify_lru == true`
 //      (fire-and-forget LRU update with `*d_wait_required = 0u`).
+//    - With `cold_shield` (ds41_tp2_cold_shield.hpp): ends the live prefix of the pass where the drafts are no longer
+//      worth their new cold experts, and leaves the experts that only cut rows use out of both sides. At most 256
+//      active experts then.
 // ============================================================================
 static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const int32_t* __restrict__ active_exp,          // [n_act]
@@ -1283,7 +1311,9 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     uint32_t doorbell_flags = ds41::tp2::kTp2DoorbellFlagNone,
     uint32_t max_backpressure_spins = 200000000u,
     const uint8_t** __restrict__ d_hot_active_ptrs = nullptr, // [384] cudaMalloc device-side hot slot ptrs
-    uint64_t* __restrict__ d_step_id_dev = nullptr            // [1] cudaMalloc monotonic step_id (CUDA Graph safe)
+    uint64_t* __restrict__ d_step_id_dev = nullptr,           // [1] cudaMalloc monotonic step_id (CUDA Graph safe)
+    ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
+    float cold_shield_tau = 0.0f                              // threshold of this layer
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1321,15 +1351,45 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const int raw_n_act = *d_num_active;
     const int n_act = (raw_n_act < 0) ? 0 : (raw_n_act > kTp2NumExperts ? kTp2NumExperts : raw_n_act);
 
+    bool cut0 = false; // only cut rows use the expert `ei == tid`
+    if (cold_shield != nullptr) {
+        __shared__ uint32_t sm_new_cold[ds41::cold_shield::kMaxRows];
+        __shared__ int32_t  sm_live;
+        if (tid < ds41::cold_shield::kMaxRows) sm_new_cold[tid] = 0u;
+        __syncthreads();
+        const int rows = cold_shield->rows;
+        int first = rows;
+        if (rows > 0 && tid < n_act) {
+            const int p1 = expert_offs[tid + 1];
+            for (int p = expert_offs[tid]; p < p1; ++p) {
+                const int r = ds41::cold_shield::deciding_row(expert_rows[p], rows);
+                if (r < first) first = r;
+            }
+            const int e = active_exp[tid];
+            if (first > 0 && first < rows && e >= 0 && e < kTp2NumExperts &&
+                (hot_w2_ptrs == nullptr || detail::ld_acquire_sys_ptr(hot_w2_ptrs + e) == nullptr)) {
+                atomicAdd(&sm_new_cold[first], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const int live = cold_shield->live;
+            sm_live = ds41::cold_shield::live_prefix(live, cold_shield->surv, sm_new_cold, cold_shield_tau);
+            if (sm_live != live) cold_shield->live = sm_live;
+        }
+        __syncthreads();
+        cut0 = ds41::cold_shield::is_cut(first, rows, sm_live);
+    }
+
     // Parallel active-expert classification across all 256 threads (concurrent C2C loads +
     // direct population of cudaMalloc `d_hot_active_ptrs[e]`), preserving canonical ascending
     // `ei` order via warp-ballot + 12-warp exclusive prefix sum!
-    auto classify_ei = [&](int ei, int& out_e, bool& out_h, bool& out_c, bool& out_m) {
+    auto classify_ei = [&](int ei, bool cut, int& out_e, bool& out_h, bool& out_c, bool& out_m) {
         out_e = -1;
         out_h = false;
         out_c = false;
         out_m = false;
-        if (ei >= n_act) return;
+        if (ei >= n_act || cut) return;
         const int e = active_exp[ei];
         if (e < 0 || e >= kTp2NumExperts) return;
         out_e = e;
@@ -1357,7 +1417,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const int ei0 = tid;
     int e0 = -1;
     bool h0 = false, c0 = false, m0 = false;
-    classify_ei(ei0, e0, h0, c0, m0);
+    classify_ei(ei0, cut0, e0, h0, c0, m0);
     const uint32_t hm0 = __ballot_sync(0xFFFFFFFFu, h0);
     const uint32_t cm0 = __ballot_sync(0xFFFFFFFFu, c0);
     const uint32_t mm0 = __ballot_sync(0xFFFFFFFFu, m0);
@@ -1377,7 +1437,7 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     int32_t h_in1 = 0, c_in1 = 0;
     if (has_round1) {
         if (ei1 < kTp2NumExperts) {
-            classify_ei(ei1, e1, h1, c1, m1);
+            classify_ei(ei1, false, e1, h1, c1, m1);
         }
         const uint32_t hm1 = __ballot_sync(0xFFFFFFFFu, h1);
         const uint32_t cm1 = __ballot_sync(0xFFFFFFFFu, c1);
@@ -1885,6 +1945,7 @@ void rt_tp2_split_w1w3_kernel(
         const uint8_t*  w3_e = nullptr;
         const uint8_t*  s3_e = nullptr;
         const uint32_t* o3_e = nullptr;
+        const uint8_t*  wide_rows = nullptr;
         bool packed_scales   = false;
 
         if constexpr (INDIRECT_SLOTS) {
@@ -1903,6 +1964,7 @@ void rt_tp2_split_w1w3_kernel(
             w3_e = slot.w3;
             s1_e = slot.s1;
             s3_e = slot.s3;
+            wide_rows     = slot.wide;
             packed_scales = slot.compact;
         } else {
             w1_e = w1_ptrs[e];
@@ -1924,8 +1986,8 @@ void rt_tp2_split_w1w3_kernel(
         const bool gn_g_valid = (gn_g < N);
         detail::ScaleRow row1{}, row3{};
         if (gn_g_valid) {
-            row1 = detail::open_scale_row(s1_e, o1_e, packed_scales, gn_g, k_blocks);
-            row3 = detail::open_scale_row(s3_e, o3_e, packed_scales, gn_g, k_blocks);
+            row1 = detail::open_scale_row(s1_e, o1_e, packed_scales, wide_rows, gn_g, k_blocks);
+            row3 = detail::open_scale_row(s3_e, o3_e, packed_scales, wide_rows, gn_g, k_blocks);
         }
 
         const int warp_n_base = n_tile + warp_id * 8;
@@ -2181,8 +2243,8 @@ void rt_tp2_split_w1w3_m32_kernel(
         const bool gn_g_valid = (gn_g < N);
         detail::ScaleRow row1{}, row3{};
         if (gn_g_valid) {
-            row1 = detail::open_scale_row(slot.s1, nullptr, slot.compact, gn_g, k_blocks);
-            row3 = detail::open_scale_row(slot.s3, nullptr, slot.compact, gn_g, k_blocks);
+            row1 = detail::open_scale_row(slot.s1, nullptr, slot.compact, slot.wide, gn_g, k_blocks);
+            row3 = detail::open_scale_row(slot.s3, nullptr, slot.compact, slot.wide, gn_g, k_blocks);
         }
 
         const int warp_n_base = n_tile + warp_id * 8;
@@ -2467,6 +2529,7 @@ __device__ __forceinline__ void tp2_split_w2_partials_impl(
         const uint8_t*  w2_e = nullptr;
         const uint8_t*  s2_e = nullptr;
         const uint32_t* o2_e = nullptr;
+        const uint8_t*  wide_rows = nullptr;
         bool packed_scales   = false;
         if constexpr (INDIRECT_SLOTS) {
             const uint8_t* slot_base = DEV_PTR_TABLE
@@ -2479,9 +2542,10 @@ __device__ __forceinline__ void tp2_split_w2_partials_impl(
                 }
                 continue; // fail-closed guard
             }
-            const ds41::tp2::Tp2SlotViewW2 slot = ds41::tp2::view_expert_slot_w2(slot_base, w2_slot_off, s2_slot_off);
+            const ds41::tp2::Tp2SlotViewW2 slot = ds41::tp2::view_expert_slot_w2(slot_base, w2_slot_off, s2_slot_off, K_DIM);
             w2_e = slot.w2;
             s2_e = slot.s2;
+            wide_rows     = slot.wide;
             packed_scales = slot.compact;
         } else {
             w2_e = w2_ptrs[e];
@@ -2560,7 +2624,7 @@ __device__ __forceinline__ void tp2_split_w2_partials_impl(
 
                 if (tid < N_CTA) {
                     uint32_t w0, w1, w2, w3, w4;
-                    detail::read_w2_scale_chunk<K_BLKS>(s2_e, o2_e, packed_scales, col0 + n_cta_base + tid, col0 + N, kc,
+                    detail::read_w2_scale_chunk<K_BLKS>(s2_e, o2_e, packed_scales, wide_rows, col0 + n_cta_base + tid, col0 + N, kc,
                                                 w0, w1, w2, w3, w4);
                     smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2;
                     smSFB[tid][3] = w3; smSFB[tid][4] = w4;
@@ -2923,7 +2987,7 @@ void rt_tp2_split_w2_wave_accum_kernel(
 
                     if (tid < N_CTA) {
                         uint32_t w0, w1, w2, w3, w4;
-                        detail::read_w2_scale_chunk<K_BLKS>(slot_v.s2, nullptr, slot_v.compact, n_cta_base + tid, H, kc,
+                        detail::read_w2_scale_chunk<K_BLKS>(slot_v.s2, nullptr, slot_v.compact, slot_v.wide, n_cta_base + tid, H, kc,
                                                     w0, w1, w2, w3, w4);
                         smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2;
                         smSFB[tid][3] = w3; smSFB[tid][4] = w4;
@@ -3074,6 +3138,8 @@ void rt_tp2_split_w2_wave_accum_kernel(
 //     lines of `d_partials` to avoid DRAM writeback.
 //     Fail-closed: when `d_fault_out != nullptr && *d_fault_out != 0`, zeros
 //     `d_moe_out` instead of summing stale cross-request cold partials!
+//     Rows that `cold_shield` has cut take the shared expert only: no kernel has
+//     written all of their partials, and finite states keep the numeric checks quiet.
 // ============================================================================
 static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const float* d_shared_out,              // [M, eff_out_stride] (nullable; may safely alias d_moe_out!)
@@ -3084,7 +3150,8 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     bool discard_partials_l2,
     const uint32_t* __restrict__ d_fault_out = nullptr,
     int out_stride = 0,                     // Full output row stride (0 -> H)
-    int col0 = 0                            // Global column offset in d_shared_out / d_moe_out
+    int col0 = 0,                           // Global column offset in d_shared_out / d_moe_out
+    const ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr // [1] (nullable)
 ) {
     using namespace ds41::decode_moe_opt::detail;
     const int tok = static_cast<int>(blockIdx.y);
@@ -3118,6 +3185,7 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const uint64_t ef = evict_first_pol();
     const uint64_t el = evict_last_pol();
     const size_t pbase = static_cast<size_t>(tok) * static_cast<size_t>(kTp2TopK);
+    const bool cut = cold_shield != nullptr && ds41::cold_shield::is_cut(tok, cold_shield->rows, cold_shield->live);
 
     if (col + 3 < H && aligned_out_f4) {
         const size_t row_off = static_cast<size_t>(tok) * static_cast<size_t>(eff_out_stride) +
@@ -3125,14 +3193,16 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
         float4 acc = (d_shared_out != nullptr)
             ? *reinterpret_cast<const float4*>(d_shared_out + row_off)
             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        #pragma unroll
-        for (int s = 0; s < kTp2TopK; ++s) {
-            const float4 pv = ld_f4_cg_pol(
-                reinterpret_cast<const float4*>(d_partials + (pbase + static_cast<size_t>(s)) * H + col), ef);
-            acc.x = __fadd_rn(acc.x, pv.x);
-            acc.y = __fadd_rn(acc.y, pv.y);
-            acc.z = __fadd_rn(acc.z, pv.z);
-            acc.w = __fadd_rn(acc.w, pv.w);
+        if (!cut) {
+            #pragma unroll
+            for (int s = 0; s < kTp2TopK; ++s) {
+                const float4 pv = ld_f4_cg_pol(
+                    reinterpret_cast<const float4*>(d_partials + (pbase + static_cast<size_t>(s)) * H + col), ef);
+                acc.x = __fadd_rn(acc.x, pv.x);
+                acc.y = __fadd_rn(acc.y, pv.y);
+                acc.z = __fadd_rn(acc.z, pv.z);
+                acc.w = __fadd_rn(acc.w, pv.w);
+            }
         }
         st_f4_pol(reinterpret_cast<float4*>(d_moe_out + row_off), acc, el);
     } else if (col < H) {
@@ -3142,7 +3212,7 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
             float acc = (d_shared_out != nullptr) ? d_shared_out[off] : 0.0f;
             #pragma unroll
             for (int s = 0; s < kTp2TopK; ++s) {
-                acc = __fadd_rn(acc, d_partials[(pbase + static_cast<size_t>(s)) * H + c]);
+                if (!cut) acc = __fadd_rn(acc, d_partials[(pbase + static_cast<size_t>(s)) * H + c]);
             }
             d_moe_out[off] = acc;
         }
@@ -3572,8 +3642,11 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     uint32_t doorbell_flags = ds41::tp2::kTp2DoorbellFlagNone,
     uint32_t max_backpressure_spins = 200000000u,
     const uint8_t** d_hot_active_ptrs = nullptr,
-    uint64_t* d_step_id_dev = nullptr
+    uint64_t* d_step_id_dev = nullptr,
+    ds41::cold_shield::Rows* d_cold_shield = nullptr,
+    float cold_shield_tau = 0.0f
 ) noexcept {
+    if (d_cold_shield != nullptr && M > ds41::cold_shield::kMaxPassRows) return cudaErrorInvalidValue;
     rt_tp2_split_hot_cold_csr_kernel<<<1, 256, 0, stream>>>(
         d_active_exp, d_expert_offs, d_expert_rows, d_pair_slot, d_num_active,
         d_hot_w2_ptrs, d_cold_slot_ptrs,
@@ -3582,7 +3655,7 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
         d_tok_cold_mask, d_work_ctrs, doorbell, d_req_seq_state,
         M, layer, phase_kind, bank_half, step_id, always_notify_lru,
         d_fault_out, doorbell_flags, max_backpressure_spins,
-        d_hot_active_ptrs, d_step_id_dev);
+        d_hot_active_ptrs, d_step_id_dev, d_cold_shield, cold_shield_tau);
     return cudaPeekAtLastError();
 }
 
@@ -3696,7 +3769,7 @@ inline cudaError_t launch_tp2_decode_phase_a_hot(
     return cudaPeekAtLastError();
 }
 
-// Phase A launcher for resident slots (TP2: 9 MiB raw or compact, TP1: 18 MiB raw) or prefill bank slots.
+// Phase A launcher for resident slots (9 MiB at two ranks and 18 MiB at one, raw or compact) or prefill bank slots.
 // When `dev_ptr_table == true`, reads `d_hot_slot_ptrs[e]` via GPU `__ldg` (zero C2C `ld.acquire.sys`!).
 // When `is_cold == false`, keeps weights L2-cacheable (`el`) instead of `L2::evict_first` (`ef`).
 inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
@@ -4205,7 +4278,8 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     bool discard_partials_l2 = true,
     const uint32_t* d_fault_out = nullptr,
     int out_stride = 0,
-    int col0 = 0
+    int col0 = 0,
+    const ds41::cold_shield::Rows* d_cold_shield = nullptr
 ) noexcept {
     if (M <= 0 || H <= 0) return cudaSuccess;
     const int eff_stride = (out_stride > 0) ? out_stride : H;
@@ -4221,7 +4295,8 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
         float* part_ptr = d_partials + static_cast<size_t>(m0) * static_cast<size_t>(kTp2TopK) * static_cast<size_t>(H);
         float* out_ptr  = d_moe_out + static_cast<size_t>(m0) * static_cast<size_t>(eff_stride);
         rt_tp2_canonical_combine_f32_kernel<<<grid, 32, 0, stream>>>(
-            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, d_fault_out, eff_stride, col0);
+            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, d_fault_out, eff_stride, col0,
+            m0 == 0 ? d_cold_shield : nullptr);
         const cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }

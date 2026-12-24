@@ -1120,6 +1120,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 fout.keep_full_logits = (fwd_flags & 8u) != 0u;
                 fout.skip_target_sample = (fwd_flags & 16u) != 0u;
                 fout.disable_pb_cert = (fwd_flags & kFwdFlagDisablePbCert) != 0u;
+                fout.cold_shield = engine->cluster.last_worker_cold_shield();
                 if ((fwd_flags & kFwdFlagPrefillSlice) != 0u) {
                     // DS41_PREFILL_SLICE: rank 0 chose the cuts. Stop exactly there and go back to
                     // serving commands; CMD_PREFILL_RESUME continues this chunk.
@@ -1191,6 +1192,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     }
                     return DS41_ERR_INTERNAL;
                 }
+                if (!engine->tp4_runtime.agree_cold_shield(fout.cold_shield)) return DS41_ERR_INTERNAL;
                 vis_tx_guard.armed = false;
                 if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started) {
                     pf_guard.release_outer_owner(); // The next draft already owns the caches.

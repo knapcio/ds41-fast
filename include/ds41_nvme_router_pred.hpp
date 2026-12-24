@@ -14,12 +14,13 @@
 // This header holds the rules that the kernel (`ds41_nvme_router_pred.cuh`) and its host twin share.
 //
 //   DS41_OFFLOAD_ROUTER_PRED       1 = on, 0 = off. Default: on at W=1, off at W=2. No effect at W >= 3.
-//   DS41_OFFLOAD_ROUTER_PRED_K     experts per layer to read ahead, 1..3 (default 3)
+//   DS41_OFFLOAD_ROUTER_PRED_K     experts per layer to read ahead, 1..6. Default: 5 at W=1, 3 at W=2
 //   DS41_OFFLOAD_ROUTER_PRED_SKIP  layers that do not predict, as "a-b,c" (default "0-1,15-16")
 // ============================================================================
 
 #include "ds41_config.h"
 #include "ds41_nvme_offload_spec.hpp"
+#include "ds41_tp2_cold_shield.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -34,12 +35,15 @@
 namespace ds41::router_pred {
 
 inline constexpr int      kMaxRows       = 16; // decode passes; wider ones have no idle drive to use
-inline constexpr uint32_t kMaxCandidates = 3u;
+inline constexpr uint32_t kMaxCandidates = 6u;
 inline constexpr int      kLastLayer     = kNumLayers - 2; // the last layer with a next one
+
+// One node holds about half as many experts in RAM as each of two nodes, so more of a guess is cold there.
+constexpr uint32_t default_candidates(int world_size) noexcept { return world_size == 1 ? 5u : 3u; }
 
 struct Config {
     bool     enabled        = false;
-    uint32_t max_candidates = kMaxCandidates;
+    uint32_t max_candidates = 0u;
     uint64_t layers         = 0ULL; // bit L: layer L predicts layer L+1
 
     constexpr bool predicts(int layer, int rows) const noexcept {
@@ -86,7 +90,8 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
     c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : world_size == 1;
-    if (k != nullptr && k[0] >= '1' && k[0] <= '3' && k[1] == '\0') {
+    c.max_candidates = default_candidates(world_size);
+    if (k != nullptr && k[0] >= '1' && k[0] <= static_cast<char>('0' + kMaxCandidates) && k[1] == '\0') {
         c.max_candidates = static_cast<uint32_t>(k[0] - '0');
     }
     uint64_t skipped = kDefaultSkip;
@@ -157,9 +162,11 @@ inline void row_top6(const float* raw, const float* bias, int32_t (&top)[kTopK])
 
 // `raw` = [rows, 384] router scores of layer L+1 on the state of layer L. `resident(eid)` = in RAM at layer L+1.
 template <class Resident>
-Prediction predict_host(const float* raw, const float* bias, int rows, uint32_t max_candidates, Resident&& resident) {
+Prediction predict_host(const float* raw, const float* bias, int rows, uint32_t max_candidates, Resident&& resident,
+                        const ds41::cold_shield::Rows& shield = {}) {
     uint32_t value[kNumRoutedExperts]{};
     for (int m = 0; m < rows && m < kMaxRows; ++m) {
+        if (ds41::cold_shield::is_cut(m, shield.rows, shield.live)) continue;
         int32_t top[kTopK];
         row_top6(raw + static_cast<size_t>(m) * kNumRoutedExperts, bias, top);
         for (int k = 0; k < kTopK; ++k) {

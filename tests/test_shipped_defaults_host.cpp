@@ -82,6 +82,7 @@
 #include "ds41_engram_queue_lookahead.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
+#include "ds41_tp2_cold_shield.hpp"
 #include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp3_moe_2wave.hpp"
@@ -340,12 +341,21 @@ std::vector<Row> table() {
             // On at one node only.
             using ds41::router_pred::config_from_env;
             return config_from_env(1).enabled && !config_from_env(2).enabled ? std::string("1") : std::string("other"); }},
-        {"DS41_OFFLOAD_ROUTER_PRED_K", "3", kValue, [] { return n(int(ds41::router_pred::config_from_env(1).max_candidates)); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_K", "5", kValue, [] {
+            // One node; 3 at two.
+            using ds41::router_pred::config_from_env;
+            return config_from_env(2).max_candidates == 3u ? n(int(config_from_env(1).max_candidates)) : std::string("other"); }},
         {"DS41_OFFLOAD_ROUTER_PRED_SKIP", "0-1,15-16", kValue, [] {
             const auto c = ds41::router_pred::config_from_env(1);
             std::string skipped;
             for (int l = 0; l <= ds41::router_pred::kLastLayer; ++l) if (!c.predicts(l, 1)) skipped += n(l) + " ";
             return skipped == "0 1 15 16 " ? std::string("0-1,15-16") : skipped; }},
+        {"DS41_TP2_COLD_SHIELD", "1", kOn, [] {
+            // On at one node only.
+            using ds41::cold_shield::config_from_env;
+            return config_from_env(1).enabled && !config_from_env(2).enabled ? std::string("1") : std::string("other"); }},
+        {"DS41_TP2_COLD_SHIELD_TAU", "0.32", kValue, [] {
+            return ds41::cold_shield::config_from_env(1).tau == 0.32f ? std::string("0.32") : std::string("other"); }},
         {"DS41_NVME_KV_VERIFY", "0", kTest, [] { return b(ds41::nvme_kv::TierConfig::from_env().verify_device); }},
         {"DS41_VERIFY_EXPERTS_SHA256", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_VERIFY_EXPERTS_SHA256\"); vsha && std::atoi(vsha) != 0"},
         {"DS41_VISION_CACHE_VERIFY", "0", kTest, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_VERIFY\", 0) != 0"},
@@ -357,7 +367,11 @@ std::vector<Row> table() {
         {"DS41_PROFILE_OPS", "0", kTest, {}, api, "const char* ops_env = std::getenv(\"DS41_PROFILE_OPS\")"},
         {"DS41_PROFILE_SKEW", "0", kTest, {}, mesh, "if (const char* ep = std::getenv(\"DS41_PROFILE_SKEW\"))"},
         {"DS41_PROFILE_EXPERTS", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_PROFILE_EXPERTS\")"},
-        {"DS41_TP2_SCALE_HYB", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_SCALE_HYB\")"},
+        {"DS41_DSPARK_HEAD_BF16_REFINE", "1", kOn, [] {
+            // On at one and two nodes only.
+            using ds41::dspark_g16::env_refine_from_bf16;
+            return env_refine_from_bf16(3) || env_refine_from_bf16(4) ? std::string("other") : b(env_refine_from_bf16(1) && env_refine_from_bf16(2)); }},
+        {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
          }},

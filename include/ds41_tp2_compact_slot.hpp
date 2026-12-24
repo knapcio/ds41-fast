@@ -1,24 +1,25 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_tp2_compact_slot.hpp: resident (RAM) layout of one TP=2 routed
-//   expert with losslessly packed UE8M0 scales.
+// include/ds41_tp2_compact_slot.hpp: resident (RAM) layout of one routed expert
+//   with losslessly packed UE8M0 scales, for both widths that stream experts from
+//   NVMe: 1,152 columns (W=2) and 2,304 columns (W=1).
 //
-// Only experts of 1,152 columns (W=2) have this layout. The 18 MiB slots of W=1 are
-// always raw, see `has_compact_slots`.
-//
-// On disk and in every staging buffer an expert is the raw 9.000 MiB DS41EXPB
-// blob: [W1, W3, S1, S3, pad | W2, S2, pad]. A resident slot can instead hold
+// On disk and in every staging buffer an expert is the raw DS41EXPB blob (9 MiB at
+// W=2, 18 MiB at W=1): [W1, W3, S1, S3, pad | W2, S2, pad]. A resident slot can
+// instead hold
 //
 //   [W1, W3, W2 | S1, S3, S2 | wide rows]      MXFP4 weights byte for byte, scales packed
 //
-// Each scale row becomes one base byte (the row minimum) plus one 2-bit delta
+// Each packed row becomes one base byte (the row minimum) plus one 2-bit delta
 // per 32-weight block, so a row packs exactly when max - min <= 3. The row
 // stride is fixed, so no offset table is needed:
-//   S1 / S3: 1152 rows x (1 + 160/4) = 41 B     S2: 5120 rows x (1 + 36/4) = 10 B
+//   S1 / S3: one row per column of the expert, 1 + 160/4 = 41 B
+//   S2:      36 blocks per packed row, 1 + 36/4 = 10 B. A 72-block row of W=1 is two
+//            packed rows with a base each, so both widths pack the same 36-block rows.
 // A wider row (about 1 in 2,300 of the 1214 weights) is kept raw in a pool that S1, S3
 // and S2 share, and its packed row says where:
-//   [0xFF, 1, u16 (byte offset from the start of its S table) / 4]
+//   [0xFF, 1, u16 (byte offset from the start of the pool) / 4]
 // No packed row looks like that: base + delta <= 255, so base 0xFF has only zero
 // deltas. All 256 scale values stay usable, and a normal row costs its reader one
 // compare of the base byte.
@@ -52,48 +53,93 @@ namespace ds41::tp2 {
 // ----------------------------------------------------------------------------
 // 1. Layout
 // ----------------------------------------------------------------------------
-inline constexpr uint32_t kScaleRowsW13     = kExpbTp2InterRank;          // 1152 rows in S1 and in S3
-inline constexpr uint32_t kScaleBlksW13     = kExpbTp2HiddenSize / 32u;   // 160 blocks per row
-inline constexpr uint32_t kScaleRowsW2      = kExpbTp2HiddenSize;         // 5120 rows in S2
-inline constexpr uint32_t kScaleBlksW2      = kExpbTp2InterRank / 32u;    // 36 blocks per row
+inline constexpr uint32_t kScaleBlksW13       = kExpbTp2HiddenSize / 32u; // 160 blocks per S1 or S3 row
+inline constexpr uint32_t kScaleBlksW2        = kExpbTp2InterRank / 32u;  // 36 blocks per packed S2 row, at any width
 inline constexpr uint32_t kPackedScaleMaxSpan = 3u;                       // 2-bit deltas
+inline constexpr uint64_t kSlotPartAlign      = 128ULL;                   // TMA base alignment
 
 DS41_CSLOT_HD constexpr uint32_t packed_scale_row_bytes(uint32_t blocks) noexcept { return 1u + blocks / 4u; }
-constexpr uint64_t align_slot_part(uint64_t v, uint64_t align) noexcept { return (v + align - 1ULL) / align * align; }
+DS41_CSLOT_HD constexpr uint64_t align_slot_part(uint64_t v, uint64_t align) noexcept {
+    return (v + align - 1ULL) / align * align;
+}
 
 inline constexpr uint32_t kPackedRowBytesW13 = packed_scale_row_bytes(kScaleBlksW13); // 41
 inline constexpr uint32_t kPackedRowBytesW2  = packed_scale_row_bytes(kScaleBlksW2);  // 10
-inline constexpr uint64_t kSlotPartAlign     = 128ULL;                                // TMA base alignment
 
-inline constexpr uint64_t kCompactOffW1 = 0ULL;
-inline constexpr uint64_t kCompactOffW3 = kCompactOffW1 + kExpbTp2W1Bytes;            // 2,949,120
-inline constexpr uint64_t kCompactOffW2 = kCompactOffW3 + kExpbTp2W3Bytes;            // 5,898,240
-inline constexpr uint64_t kCompactOffS1 = kCompactOffW2 + kExpbTp2W2Bytes;            // 8,847,360
-inline constexpr uint64_t kCompactOffS3 =
-    kCompactOffS1 + align_slot_part(uint64_t(kScaleRowsW13) * kPackedRowBytesW13, kSlotPartAlign); // 8,894,592
-inline constexpr uint64_t kCompactOffS2 =
-    kCompactOffS3 + align_slot_part(uint64_t(kScaleRowsW13) * kPackedRowBytesW13, kSlotPartAlign); // 8,941,824
-inline constexpr uint64_t kCompactOffWide =
-    kCompactOffS2 + align_slot_part(uint64_t(kScaleRowsW2) * kPackedRowBytesW2, kSlotPartAlign);   // 8,993,024
-// At least 52 KiB for wide rows (fits 100% of real 1214 experts: max 47,196 B at L39 E7 with +16% headroom),
-// then whole pages per slot, as the residency directory requires of every slot size.
-inline constexpr uint64_t kCompactSlotStrideBytes =
-    align_slot_part(kCompactOffWide + 52ULL * 1024ULL, kExpbPageBytes);                            // 9,048,064
-inline constexpr uint32_t kWideRowPoolBytes =
-    static_cast<uint32_t>(kCompactSlotStrideBytes - kCompactOffWide);           // 55,040: 344 S1/S3 or 1528 S2 rows
-inline constexpr uint64_t kCompactScaleBytes = kCompactSlotStrideBytes - kCompactOffS1;            // 200,704
+// Does this expert width have a compact layout at all? W >= 3 keeps every expert in RAM and has none.
+DS41_CSLOT_HD constexpr bool has_compact_slots(int inter_per_rank) noexcept {
+    return inter_per_rank == static_cast<int>(kExpbTp2InterRank) || inter_per_rank == 2 * static_cast<int>(kExpbTp2InterRank);
+}
 
+// The compact slot of one expert width, next to the raw blob it is packed from.
+struct CompactSlotLayout {
+    ds41::tp::OffloadBlobOffsets raw{};
+    uint32_t w2_split     = 0u;   // packed rows per S2 row: 1 (W=2), 2 (W=1). 0: this width has no compact slots
+    uint32_t rows_w13     = 0u;   // packed rows in S1 and in S3
+    uint32_t rows_w2      = 0u;   // packed rows in S2
+    uint64_t off_w1       = 0ULL;
+    uint64_t off_w3       = 0ULL;
+    uint64_t off_w2       = 0ULL;
+    uint64_t off_s1       = 0ULL; // start of the scale region
+    uint64_t off_s3       = 0ULL;
+    uint64_t off_s2       = 0ULL;
+    uint64_t off_wide     = 0ULL; // pool of raw wide rows
+    uint32_t pool_bytes   = 0u;
+    uint64_t stride_bytes = 0ULL;
+
+    DS41_CSLOT_HD constexpr bool     valid() const noexcept { return w2_split != 0u; }
+    DS41_CSLOT_HD constexpr uint32_t scale_rows() const noexcept { return 2u * rows_w13 + rows_w2; }
+    DS41_CSLOT_HD constexpr uint64_t scale_bytes() const noexcept { return stride_bytes - off_s1; }
+};
+
+DS41_CSLOT_HD constexpr CompactSlotLayout compact_slot_layout(const ds41::tp::OffloadBlobOffsets& raw) noexcept {
+    CompactSlotLayout l{};
+    if (!has_compact_slots(raw.inter_per_rank)) return l;
+    l.raw      = raw;
+    l.w2_split = static_cast<uint32_t>(raw.inter_per_rank) / kExpbTp2InterRank;
+    l.rows_w13 = static_cast<uint32_t>(raw.inter_per_rank);
+    l.rows_w2  = static_cast<uint32_t>(raw.hidden) * l.w2_split;
+    l.off_w1   = raw.off_w1;
+    l.off_w3   = raw.off_w3; // W1 and W3 keep their raw offsets, so they copy as one block
+    l.off_w2   = l.off_w3 + raw.w3_bytes;
+    l.off_s1   = l.off_w2 + raw.w2_bytes;
+    l.off_s3   = l.off_s1 + align_slot_part(static_cast<uint64_t>(l.rows_w13) * kPackedRowBytesW13, kSlotPartAlign);
+    l.off_s2   = l.off_s3 + align_slot_part(static_cast<uint64_t>(l.rows_w13) * kPackedRowBytesW13, kSlotPartAlign);
+    l.off_wide = l.off_s2 + align_slot_part(static_cast<uint64_t>(l.rows_w2) * kPackedRowBytesW2, kSlotPartAlign);
+    // The wide rows of the real 1214 experts need at most 47,196 B at W=2 and 94,104 B at W=1 (both L39 E7). The pool
+    // holds at least 52 KiB or 108 KiB, then whole pages per slot, as the residency directory requires.
+    const uint64_t pool_min = (l.w2_split == 1u ? 52ULL : 108ULL) * 1024ULL;
+    l.stride_bytes = align_slot_part(l.off_wide + pool_min, kExpbPageBytes);
+    l.pool_bytes   = static_cast<uint32_t>(l.stride_bytes - l.off_wide);
+    return l;
+}
+
+DS41_CSLOT_HD constexpr CompactSlotLayout compact_slot_layout(int inter_per_rank) noexcept {
+    return compact_slot_layout(ds41::tp::make_offload_blob_offsets(inter_per_rank));
+}
+
+// Distance from the S1 or S3 table of a compact slot to its pool, for readers that hold only the table.
+DS41_CSLOT_HD constexpr uint32_t s13_to_wide_rows(int inter_per_rank, bool is_s1) noexcept {
+    const CompactSlotLayout l = compact_slot_layout(inter_per_rank);
+    return static_cast<uint32_t>(l.off_wide - (is_s1 ? l.off_s1 : l.off_s3));
+}
+
+namespace compact_slot_checks {
+constexpr bool well_formed(const CompactSlotLayout& l) {
+    return l.valid() && l.off_w3 == l.raw.w1_bytes && l.off_w2 == l.raw.off_s1 && l.off_s3 % kSlotPartAlign == 0ULL &&
+           l.off_w3 % kSlotPartAlign == 0ULL && l.off_w2 % kSlotPartAlign == 0ULL && l.off_s1 % kSlotPartAlign == 0ULL &&
+           l.off_s2 % kSlotPartAlign == 0ULL && l.off_wide % kSlotPartAlign == 0ULL &&
+           l.stride_bytes % kExpbPageBytes == 0ULL && l.pool_bytes / 4u <= 0xFFFFu; // every pool word has a u16 offset
+}
+inline constexpr CompactSlotLayout kW1 = compact_slot_layout(ds41::tp::NvmeOffloadSpec::for_world(1).inter_per_rank);
+inline constexpr CompactSlotLayout kW2 = compact_slot_layout(ds41::tp::NvmeOffloadSpec::for_world(2).inter_per_rank);
 static_assert(kScaleBlksW13 % 4u == 0u && kScaleBlksW2 % 4u == 0u, "a packed row holds whole delta bytes");
 static_assert(kPackedRowBytesW13 == 41u && kPackedRowBytesW2 == 10u);
-static_assert(kCompactOffW3 % kSlotPartAlign == 0ULL && kCompactOffW2 % kSlotPartAlign == 0ULL &&
-              kCompactOffS1 % kSlotPartAlign == 0ULL && kCompactOffS3 % kSlotPartAlign == 0ULL &&
-              kCompactOffS2 % kSlotPartAlign == 0ULL && kCompactOffWide % kSlotPartAlign == 0ULL &&
-              kCompactSlotStrideBytes % kSlotPartAlign == 0ULL,
-              "every part of a compact slot must be TMA aligned");
-static_assert(kCompactSlotStrideBytes == 9048064ULL && kWideRowPoolBytes == 55040u);
-static_assert(kCompactScaleBytes / 4ULL <= 0xFFFFULL, "a 16-bit word offset from any S table reaches every wide row");
-static_assert(kCompactOffW1 == kExpbTp2OffW1Weight && kCompactOffW3 == kExpbTp2OffW3Weight && kCompactOffW2 == kExpbTp2OffW1Scale,
-              "W1 and W3 keep their raw offsets, so they copy as one block");
+static_assert(well_formed(kW1) && well_formed(kW2));
+static_assert(kW2.stride_bytes == 9048064ULL && kW2.pool_bytes == 55040u && kW2.scale_rows() == 7424u);
+static_assert(kW1.stride_bytes == 18100224ULL && kW1.pool_bytes == 114176u && kW1.scale_rows() == 14848u);
+static_assert(!compact_slot_layout(768).valid() && !compact_slot_layout(576).valid());
+} // namespace compact_slot_checks
 
 // ----------------------------------------------------------------------------
 // 2. Slot references
@@ -111,11 +157,6 @@ DS41_CSLOT_HD uint8_t* make_slot_ref(uint8_t* address, bool compact) noexcept {
     return address + (compact ? 1 : 0);
 }
 
-// Does this expert width have a compact layout at all? W=1 (2,304 columns) does not.
-DS41_CSLOT_HD constexpr bool has_compact_slots(int inter_per_rank) noexcept {
-    return inter_per_rank == static_cast<int>(kExpbTp2InterRank);
-}
-
 struct Tp2SlotView {
     const uint8_t* w1;
     const uint8_t* w3;
@@ -123,22 +164,25 @@ struct Tp2SlotView {
     const uint8_t* s1;
     const uint8_t* s3;
     const uint8_t* s2;
-    bool           compact; // s1/s3/s2 are packed rows
+    const uint8_t* wide;    // pool of wide rows
+    bool           compact; // s1/s3/s2 are packed rows, and `wide` is set
 };
 
-// `raw` is the geometry of a raw slot of this rank's width. The compact layout has only one.
+// `raw` is the geometry of a raw slot of this rank's width. The compact layout follows from it.
 DS41_CSLOT_HD Tp2SlotView view_expert_slot(
     const uint8_t* ref, ds41::tp::OffloadBlobOffsets raw = kExpbTp2Geometry
 ) noexcept {
-    const bool     compact = slot_ref_is_compact(ref);
-    const uint8_t* p       = slot_ref_address(ref);
+    const bool              compact = slot_ref_is_compact(ref);
+    const uint8_t*          p       = slot_ref_address(ref);
+    const CompactSlotLayout l       = compact_slot_layout(raw);
     return Tp2SlotView{
         p + raw.off_w1,
-        p + (compact ? kCompactOffW3 : raw.off_w3),
-        p + (compact ? kCompactOffW2 : raw.off_w2),
-        p + (compact ? kCompactOffS1 : raw.off_s1),
-        p + (compact ? kCompactOffS3 : raw.off_s3),
-        p + (compact ? kCompactOffS2 : raw.off_s2),
+        p + raw.off_w3,
+        p + (compact ? l.off_w2 : raw.off_w2),
+        p + (compact ? l.off_s1 : raw.off_s1),
+        p + (compact ? l.off_s3 : raw.off_s3),
+        p + (compact ? l.off_s2 : raw.off_s2),
+        p + l.off_wide,
         compact};
 }
 
@@ -146,12 +190,17 @@ DS41_CSLOT_HD Tp2SlotView view_expert_slot(
 struct Tp2SlotViewW2 {
     const uint8_t* w2;
     const uint8_t* s2;
+    const uint8_t* wide;
     bool           compact;
 };
-DS41_CSLOT_HD Tp2SlotViewW2 view_expert_slot_w2(const uint8_t* ref, uint64_t raw_off_w2, uint64_t raw_off_s2) noexcept {
-    const bool     compact = slot_ref_is_compact(ref);
-    const uint8_t* p       = slot_ref_address(ref);
-    return Tp2SlotViewW2{p + (compact ? kCompactOffW2 : raw_off_w2), p + (compact ? kCompactOffS2 : raw_off_s2), compact};
+DS41_CSLOT_HD Tp2SlotViewW2 view_expert_slot_w2(
+    const uint8_t* ref, uint64_t raw_off_w2, uint64_t raw_off_s2, int inter_per_rank
+) noexcept {
+    const bool              compact = slot_ref_is_compact(ref);
+    const uint8_t*          p       = slot_ref_address(ref);
+    const CompactSlotLayout l       = compact_slot_layout(inter_per_rank);
+    return Tp2SlotViewW2{p + (compact ? l.off_w2 : raw_off_w2), p + (compact ? l.off_s2 : raw_off_s2), p + l.off_wide,
+                         compact};
 }
 
 // ----------------------------------------------------------------------------
@@ -192,10 +241,10 @@ DS41_CSLOT_HD uint32_t unpack_scales4(uint32_t base, uint32_t deltas) noexcept {
     return d + base * 0x01010101u;
 }
 
-// The raw scales of packed row `row` of table `table`, or nullptr if the row holds deltas. `base` is row[0].
-DS41_CSLOT_HD const uint8_t* wide_scale_row(const uint8_t* table, const uint8_t* row, uint32_t base) noexcept {
+// The raw scales of the packed row at `row`, or nullptr if it holds deltas. `base` is row[0], `wide` the pool.
+DS41_CSLOT_HD const uint8_t* wide_scale_row(const uint8_t* row, uint32_t base, const uint8_t* wide) noexcept {
     if (base != 0xFFu || load_scale_u8(row + 1) == 0u) return nullptr;
-    return table + 4u * (load_scale_u8(row + 2) | (load_scale_u8(row + 3) << 8));
+    return wide + 4u * (load_scale_u8(row + 2) | (load_scale_u8(row + 3) << 8));
 }
 
 // One scale row in the terms of the kernels that also read hybrid scales. `kScaleRowRaw`: the scales start at `row`.
@@ -208,17 +257,25 @@ struct ScaleRowRef {
     uint32_t       base;
 };
 
-// Row `row` of an S table of a compact slot. `table` is a plain address.
-DS41_CSLOT_HD ScaleRowRef open_packed_scale_row(const uint8_t* table, uint32_t row, uint32_t blocks) noexcept {
+// Packed row `row` of an S table of a compact slot. `table` is a plain address, `wide` the slot's pool.
+DS41_CSLOT_HD ScaleRowRef open_packed_scale_row(
+    const uint8_t* table, uint32_t row, uint32_t blocks, const uint8_t* wide
+) noexcept {
     const uint8_t* const p    = table + static_cast<size_t>(row) * packed_scale_row_bytes(blocks);
     const uint32_t       base = load_scale_u8(p);
-    if (const uint8_t* wide = wide_scale_row(table, p, base)) return ScaleRowRef{wide, kScaleRowRaw, 0u};
+    if (const uint8_t* raw = wide_scale_row(p, base, wide)) return ScaleRowRef{raw, kScaleRowRaw, 0u};
     return ScaleRowRef{p - 1, 2u, base};
 }
 
 // Row `row` of an S table of any slot. `table` is tagged like the slot reference: bit 0 is set if its rows are packed.
-DS41_CSLOT_HD ScaleRowRef open_slot_scale_row(const uint8_t* table, uint32_t row, uint32_t blocks) noexcept {
-    if (slot_ref_is_compact(table)) return open_packed_scale_row(slot_ref_address(table), row, blocks);
+// `to_wide` is the distance from the table to the pool in a compact slot (`off_wide - off_s1`, ...).
+DS41_CSLOT_HD ScaleRowRef open_slot_scale_row(
+    const uint8_t* table, uint32_t row, uint32_t blocks, uint32_t to_wide
+) noexcept {
+    if (slot_ref_is_compact(table)) {
+        const uint8_t* const t = slot_ref_address(table);
+        return open_packed_scale_row(t, row, blocks, t + to_wide);
+    }
     return ScaleRowRef{table + static_cast<size_t>(row) * blocks, kScaleRowRaw, 0u};
 }
 
@@ -251,18 +308,19 @@ DS41_CSLOT_HD bool pack_scale_row(const uint8_t* raw, uint32_t blocks, uint8_t* 
     return true;
 }
 
-// Blocks [18 * kc, 18 * kc + 17] of packed S2 row `row`, in the word layout of
-// `decode_row_scales_36_chunk` (w4 holds blocks 16 and 17, its upper half is scale 1.0).
-// Rows at or past `n_rows` read as scale 1.0.
+// Blocks [18 * kc, 18 * kc + 17] of S2 row `row` of a compact slot, in the word layout of
+// `decode_row_scales_36_chunk` (w4 holds blocks 16 and 17, its upper half is scale 1.0). `w2_split`: packed rows per
+// S2 row, each two chunks long. Rows at or past `n_rows` read as scale 1.0.
 DS41_CSLOT_HD void unpack_w2_scale_chunk(
-    const uint8_t* s2, int row, int n_rows, int kc,
+    const uint8_t* s2, const uint8_t* pool, uint32_t w2_split, int row, int n_rows, int kc,
     uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3, uint32_t& w4
 ) noexcept {
     w0 = w1 = w2 = w3 = w4 = 0x7F7F7F7Fu;
     if (row >= n_rows) return;
-    const uint8_t* p    = s2 + static_cast<size_t>(row) * kPackedRowBytesW2;
+    const uint8_t* p = s2 + (static_cast<size_t>(row) * w2_split + static_cast<size_t>(kc >> 1)) * kPackedRowBytesW2;
+    kc &= 1; // chunk of the packed row
     const uint32_t base = load_scale_u8(p);
-    if (const uint8_t* wide = wide_scale_row(s2, p, base)) {
+    if (const uint8_t* wide = wide_scale_row(p, base, pool)) {
         // Block 18 starts in the middle of an aligned word: read from block 16 on and shift by two bytes.
         const uint32_t sh = 16u * static_cast<uint32_t>(kc);
         const uint32_t a0 = load_scale_u32(wide + sh), a1 = load_scale_u32(wide + sh + 4u);
@@ -291,54 +349,51 @@ DS41_CSLOT_HD void unpack_w2_scale_chunk(
 // ----------------------------------------------------------------------------
 // 4. Raw blob -> compact slot
 // ----------------------------------------------------------------------------
-inline constexpr uint32_t kSlotScaleRows = 2u * kScaleRowsW13 + kScaleRowsW2; // 7424: S1, S3, then S2
-
-// Where scale row `row` (numbered S1, S3, S2) lives. The slot offsets count from the compact slot's scale region
-// (`kCompactScaleBytes`, i.e. slot address + kCompactOffS1), which the functions below call `scales`.
+// Scale row `row` of a compact slot, numbered S1, S3, then S2 (`CompactSlotLayout::scale_rows` in all). The slot offset
+// counts from the scale region (slot address + `off_s1`, `scale_bytes()` long), which the functions below call `scales`.
 struct SlotScaleRow {
     size_t   raw;    // offset of the raw row in the blob
-    uint32_t table;  // slot offset of the row's S table
-    uint32_t packed; // slot offset of the packed row
+    uint32_t packed; // offset of the packed row in the scale region
     uint32_t blocks; // scales in the row
 };
 
-DS41_CSLOT_HD SlotScaleRow locate_slot_scale_row(uint32_t row) noexcept {
-    if (row >= 2u * kScaleRowsW13) {
-        const uint32_t r = row - 2u * kScaleRowsW13;
-        const uint32_t t = static_cast<uint32_t>(kCompactOffS2 - kCompactOffS1);
-        return {static_cast<size_t>(kExpbTp2OffW2Scale) + static_cast<size_t>(r) * kScaleBlksW2, t,
-                t + r * kPackedRowBytesW2, kScaleBlksW2};
+DS41_CSLOT_HD constexpr SlotScaleRow locate_slot_scale_row(const CompactSlotLayout& l, uint32_t row) noexcept {
+    if (row >= 2u * l.rows_w13) {
+        const uint32_t r = row - 2u * l.rows_w13;
+        return {static_cast<size_t>(l.raw.off_s2) + static_cast<size_t>(r) * kScaleBlksW2,
+                static_cast<uint32_t>(l.off_s2 - l.off_s1) + r * kPackedRowBytesW2, kScaleBlksW2};
     }
-    const bool     s3 = row >= kScaleRowsW13;
-    const uint32_t r  = s3 ? row - kScaleRowsW13 : row;
-    const uint32_t t  = s3 ? static_cast<uint32_t>(kCompactOffS3 - kCompactOffS1) : 0u;
-    return {static_cast<size_t>(s3 ? kExpbTp2OffW3Scale : kExpbTp2OffW1Scale) + static_cast<size_t>(r) * kScaleBlksW13,
-            t, t + r * kPackedRowBytesW13, kScaleBlksW13};
+    const bool     s3 = row >= l.rows_w13;
+    const uint32_t r  = s3 ? row - l.rows_w13 : row;
+    return {static_cast<size_t>(s3 ? l.raw.off_s3 : l.raw.off_s1) + static_cast<size_t>(r) * kScaleBlksW13,
+            (s3 ? static_cast<uint32_t>(l.off_s3 - l.off_s1) : 0u) + r * kPackedRowBytesW13, kScaleBlksW13};
 }
 
 // Packs row `row` of the raw blob into `scales`. Returns 0, or for a wide row the pool bytes it needs: reserve
 // them and call `store_wide_slot_row`.
-DS41_CSLOT_HD uint32_t pack_slot_scale_row(const uint8_t* raw_blob, uint32_t row, uint8_t* scales) noexcept {
-    const SlotScaleRow at  = locate_slot_scale_row(row);
+DS41_CSLOT_HD uint32_t pack_slot_scale_row(
+    const CompactSlotLayout& l, const uint8_t* raw_blob, uint32_t row, uint8_t* scales
+) noexcept {
+    const SlotScaleRow at  = locate_slot_scale_row(l, row);
     const uint8_t*     raw = raw_blob + at.raw;
     uint8_t*           out = scales + at.packed;
     // Constant row lengths, so that nvcc unrolls the loads from staging memory.
-    if (row >= 2u * kScaleRowsW13) return pack_scale_row(raw, kScaleBlksW2, out) ? 0u : kScaleBlksW2;
+    if (at.blocks == kScaleBlksW2) return pack_scale_row(raw, kScaleBlksW2, out) ? 0u : kScaleBlksW2;
     return pack_scale_row(raw, kScaleBlksW13, out) ? 0u : kScaleBlksW13;
 }
 
 // Stores wide row `row` at byte `pool_off` of the pool and points its packed row there. Returns false, writing
 // nothing, if it would end past the pool. Rows may reserve in any order: whether they all fit depends on the sum only.
 DS41_CSLOT_HD bool store_wide_slot_row(
-    const uint8_t* raw_blob, uint32_t row, uint8_t* scales, uint32_t pool_off
+    const CompactSlotLayout& l, const uint8_t* raw_blob, uint32_t row, uint8_t* scales, uint32_t pool_off
 ) noexcept {
-    const SlotScaleRow at = locate_slot_scale_row(row);
-    if (pool_off > kWideRowPoolBytes - at.blocks) return false;
-    const uint32_t dst = static_cast<uint32_t>(kCompactOffWide - kCompactOffS1) + pool_off;
+    const SlotScaleRow at = locate_slot_scale_row(l, row);
+    if (pool_off > l.pool_bytes - at.blocks) return false;
+    uint8_t* const dst = scales + static_cast<size_t>(l.off_wide - l.off_s1) + pool_off;
     for (uint32_t i = 0u; i < at.blocks; i += 4u) {
-        store_scale_u32(scales + dst + i, load_scale_u32(raw_blob + at.raw + i));
+        store_scale_u32(dst + i, load_scale_u32(raw_blob + at.raw + i));
     }
-    const uint32_t words = (dst - at.table) / 4u;
+    const uint32_t words = pool_off / 4u;
     uint8_t* const out   = scales + at.packed;
     out[0] = uint8_t{0xFF};
     out[1] = uint8_t{1};
@@ -347,31 +402,33 @@ DS41_CSLOT_HD bool store_wide_slot_row(
     return true;
 }
 
-// Writes the raw blob `raw` (`raw_bytes` long) into the resident slot `ref`, in the layout the reference
-// names. `copy(dst, src, bytes) -> bool` moves the bytes (memcpy, cudaMemcpy, ...); the scales of a compact
-// slot are packed on the host first. Returns false when a copy fails or the wide rows exceed the pool.
+// Writes the raw blob `raw` (`raw_bytes` long, which names its width) into the resident slot `ref`, in the layout the
+// reference names. `copy(dst, src, bytes) -> bool` moves the bytes (memcpy, cudaMemcpy, ...); the scales of a compact
+// slot are packed on the host first. Returns false when a copy fails, the wide rows exceed the pool, or a compact slot
+// is asked of a blob of another size.
 template <typename CopyFn>
 inline bool write_resident_slot(uint8_t* ref, const uint8_t* raw, size_t raw_bytes, CopyFn&& copy) {
     uint8_t* const dst = slot_ref_address(ref);
     if (!slot_ref_is_compact(ref)) return copy(dst, raw, raw_bytes);
-    if (raw_bytes < kExpbTp2PayloadBytes) return false;
-    std::vector<uint8_t> scales(static_cast<size_t>(kCompactScaleBytes), uint8_t{0});
+    const CompactSlotLayout l = compact_slot_layout(ds41::tp::offload_blob_offsets_for_slot_bytes(raw_bytes));
+    if (!l.valid()) return false;
+    std::vector<uint8_t> scales(static_cast<size_t>(l.scale_bytes()), uint8_t{0});
     uint32_t pool_used = 0u;
-    for (uint32_t r = 0u; r < kSlotScaleRows; ++r) {
-        const uint32_t need = pack_slot_scale_row(raw, r, scales.data());
+    for (uint32_t r = 0u; r < l.scale_rows(); ++r) {
+        const uint32_t need = pack_slot_scale_row(l, raw, r, scales.data());
         if (need == 0u) continue;
-        if (!store_wide_slot_row(raw, r, scales.data(), pool_used)) return false;
+        if (!store_wide_slot_row(l, raw, r, scales.data(), pool_used)) return false;
         pool_used += need;
     }
-    return copy(dst, raw, static_cast<size_t>(kCompactOffW2)) &&
-           copy(dst + kCompactOffW2, raw + kExpbTp2OffW2Weight, static_cast<size_t>(kExpbTp2W2Bytes)) &&
-           copy(dst + kCompactOffS1, scales.data(), scales.size());
+    return copy(dst, raw, static_cast<size_t>(l.off_w2)) &&
+           copy(dst + l.off_w2, raw + l.raw.off_w2, static_cast<size_t>(l.raw.w2_bytes)) &&
+           copy(dst + l.off_s1, scales.data(), scales.size());
 }
 
 // ----------------------------------------------------------------------------
 // 5. Boot check: do the scales of every expert in the file fit a compact slot?
 // ----------------------------------------------------------------------------
-// Reads only the scale regions (0.55 MB of each 9.44 MB blob) with `n_threads` parallel readers.
+// Reads only the scale regions (0.55 MB of each 9.44 MB blob, 1.1 of 18.9 MB at W=1) with `n_threads` parallel readers.
 // `fd` may be O_DIRECT: both regions are whole 4 KiB pages. On false, `why` says which expert or read failed.
 // `max_pool_used` receives the most wide-row pool bytes that one of the checked experts needs.
 inline bool expb_scales_are_packable(
@@ -380,15 +437,16 @@ inline bool expb_scales_are_packable(
 ) {
     if (why) why->clear();
     if (max_pool_used) *max_pool_used = 0u;
-    if (fd < 0 || !index.valid() || index.hdr.blob_stride_bytes != kExpbTp2BlobStrideBytes ||
-        index.hdr.inter_rank != kExpbTp2InterRank || index.hdr.hidden_size != kExpbTp2HiddenSize) {
-        if (why) *why = "not a 9.000 MiB TP=2 experts file";
+    const CompactSlotLayout l =
+        compact_slot_layout(ds41::tp::offload_blob_offsets_for_slot_bytes(index.hdr.blob_stride_bytes));
+    if (fd < 0 || !index.valid() || !l.valid() ||
+        index.hdr.inter_rank != static_cast<uint32_t>(l.raw.inter_per_rank) ||
+        index.hdr.hidden_size != static_cast<uint32_t>(l.raw.hidden)) {
+        if (why) *why = "not a 9 MiB (W=2) or 18 MiB (W=1) experts file";
         return false;
     }
-    constexpr size_t kS13Bytes = static_cast<size_t>(kExpbTp2S1Bytes + kExpbTp2S3Bytes);
-    constexpr size_t kS2Bytes  = static_cast<size_t>(kExpbTp2S2Bytes);
-    static_assert(kExpbTp2OffW3Scale == kExpbTp2OffW1Scale + kExpbTp2S1Bytes);
-    static_assert(kS13Bytes % kExpbPageBytes == 0u && kS2Bytes % kExpbPageBytes == 0u);
+    const size_t s13_bytes = static_cast<size_t>(l.raw.s1_bytes + l.raw.s3_bytes); // S3 follows S1
+    const size_t s2_bytes  = static_cast<size_t>(l.raw.s2_bytes);
 
     enum : int { kOk = 0, kNoMemory = 1, kReadFailed = 2, kPoolFull = 3 };
     const size_t          n_experts = index.entries.size();
@@ -402,15 +460,15 @@ inline bool expb_scales_are_packable(
             if (status.compare_exchange_strong(expected, s)) bad.store(i);
         };
         expb_detail::AlignedBuf buf;
-        if (!buf.alloc(kExpbTmaAlignBytes, kS13Bytes + kS2Bytes)) return fail(kNoMemory, 0u);
+        if (!buf.alloc(kExpbTmaAlignBytes, s13_bytes + s2_bytes)) return fail(kNoMemory, 0u);
         auto* const s13 = static_cast<uint8_t*>(buf.ptr);
-        auto* const s2  = s13 + kS13Bytes;
+        auto* const s2  = s13 + s13_bytes;
         while (status.load(std::memory_order_relaxed) == kOk) {
             const size_t i = next.fetch_add(1u);
             if (i >= n_experts) return;
             const uint64_t off = index.entries[i].byte_offset;
-            if (!expb_detail::pread_exact(fd, s13, kS13Bytes, off + kExpbTp2OffW1Scale) ||
-                !expb_detail::pread_exact(fd, s2, kS2Bytes, off + kExpbTp2OffW2Scale)) {
+            if (!expb_detail::pread_exact(fd, s13, s13_bytes, off + l.raw.off_s1) ||
+                !expb_detail::pread_exact(fd, s2, s2_bytes, off + l.raw.off_s2)) {
                 return fail(kReadFailed, i);
             }
             uint32_t need = 0u;
@@ -422,11 +480,11 @@ inline bool expb_scales_are_packable(
                     }
                 }
             };
-            add_wide_rows(s13, 2u * kScaleRowsW13, kScaleBlksW13);
-            add_wide_rows(s2, kScaleRowsW2, kScaleBlksW2);
+            add_wide_rows(s13, 2u * l.rows_w13, kScaleBlksW13);
+            add_wide_rows(s2, l.rows_w2, kScaleBlksW2);
             uint32_t seen = max_pool.load(std::memory_order_relaxed);
             while (need > seen && !max_pool.compare_exchange_weak(seen, need)) {}
-            if (need > kWideRowPoolBytes) return fail(kPoolFull, i);
+            if (need > l.pool_bytes) return fail(kPoolFull, i);
         }
     };
     std::vector<std::thread> pool;
@@ -440,7 +498,7 @@ inline bool expb_scales_are_packable(
     if (why) {
         const Ds41ExpbEntry& e = index.entries[bad.load()];
         const std::string at = " at layer " + std::to_string(e.layer_id) + " expert " + std::to_string(e.expert_id);
-        *why = s == kPoolFull ? "wide scale rows need over " + std::to_string(kWideRowPoolBytes) + " B" + at
+        *why = s == kPoolFull ? "wide scale rows need over " + std::to_string(l.pool_bytes) + " B" + at
              : s == kReadFailed ? "scale read failed" + at
                                 : std::string("no memory for the scale check");
     }

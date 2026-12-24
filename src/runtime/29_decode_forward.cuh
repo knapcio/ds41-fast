@@ -792,6 +792,13 @@ bool Ds41Tp4Runtime::forward_tokens(
         env_longctx_opt() && env_longctx_shared_idx() &&
         (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr) &&
         csa2_tiles > 0 && csa2_tiles <= kLctxMaxTiles;
+    // DS41_TP2_COLD_SHIELD. Which kernels get the pointer depends on M and the configuration alone, so a captured graph
+    // fits every step. A pass that must not be cut finds zero rows behind it.
+    const bool may_cut_rows =
+        use_dec_meta_slab && cold_shield_cfg_.enabled && !gin.is_prefill && M > 1 &&
+        M <= ds41::cold_shield::kMaxPassRows && tp2_decode_split_eligible(M);
+    const ds41::cold_shield::Rows shield =
+        may_cut_rows && out && out->cold_shield.valid(M) ? out->cold_shield : ds41::cold_shield::Rows{};
 
     struct DecodeMetaSlabScopeGuard {
         Ds41Tp4Runtime* rt = nullptr;
@@ -807,7 +814,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         uint64_t* s_sample_pos     = nullptr;
         float*    s_sample_temps   = nullptr;
         int32_t*  s_batch_win_prev = nullptr;
-        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable, bool csa2_groups) noexcept
+        DecodeMetaSlabScopeGuard(Ds41Tp4Runtime* r, bool enable, bool csa2_groups, bool may_cut) noexcept
             : rt(r), active(enable) {
             if (active && rt && rt->d_dec_meta_slab_) {
                 s_slot_ids       = rt->d_slot_ids_;
@@ -834,6 +841,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_temps_   = slab->sample_temps;
                 rt->d_batch_win_prev_ = slab->batch_win_prev;
                 rt->d_csa2_groups_    = csa2_groups ? slab->csa2_groups : nullptr;
+                rt->d_cold_shield_    = may_cut ? &slab->cold_shield : nullptr;
             }
         }
         ~DecodeMetaSlabScopeGuard() noexcept { restore(); }
@@ -851,11 +859,12 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_sample_temps_   = s_sample_temps;
                 rt->d_batch_win_prev_ = s_batch_win_prev;
                 rt->d_csa2_groups_    = nullptr;
+                rt->d_cold_shield_    = nullptr;
                 active = false;
             }
         }
     };
-    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped};
+    DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped, may_cut_rows};
 
     // Pass 15Q: Ensure decode never inherits a persisting L2 reservation from a prior prefill,
     // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never inside per-layer W2!),
@@ -913,6 +922,10 @@ bool Ds41Tp4Runtime::forward_tokens(
     staged_seed_.clear();
     auto sync_forward = [&](bool decode, const char* tag, bool copy_taps = true, bool queue_c1 = false,
                             bool stage_seed = false, bool overlap_auto_seed = false) -> bool {
+        // Back into the word it came from: the upload is ahead of it on this stream.
+        if (shield.armed() && !check_cuda(cudaMemcpyAsync(
+                &h_dec_meta_slab_->cold_shield.live, &d_dec_meta_slab_->cold_shield.live, sizeof(int32_t),
+                cudaMemcpyDeviceToHost, stream_), "D2H live rows", err_out)) return false;
         const bool counts = (decode || short_prompt) && profile_experts_ && M <= kDecodeGraphMaxM;
         const auto dma = ds41::c1::transfer(ds41::moe_tetris::kTetrisBufBytes,
             decode && copy_taps && tetris_step_tap_mask != 0u, counts);
@@ -972,6 +985,14 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (comm_.poison_ring) comm_.poison_ring();
             if (err_out) *err_out = "NVMe offload fault latched during forward_tokens (fail-closed)";
             return false;
+        }
+        if (shield.armed()) {
+            const int32_t live = h_dec_meta_slab_->cold_shield.live;
+            if (live < 1 || live > shield.rows) {
+                if (err_out) *err_out = "cold shield returned " + std::to_string(live) + " live rows";
+                return false;
+            }
+            out->cold_shield.live = live;
         }
         if (stages) {
             const auto t = p36a::summarize(h_stage_stamps_, cfg_.start_layer, cfg_.end_layer);
@@ -1152,6 +1173,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             std::memcpy(h_slab->token_ids, token_ids, meta_i32_bytes);
         }
         fill_tap_dst(h_slab->tap_slot_dst);
+        h_slab->cold_shield = shield;
         if (want_prestage_decode) {
             fill_comp_pairs(h_slab->comp_pair_even, h_slab->comp_save_even);
             if (do_head && !skip_target_sample_eff) {
