@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -300,6 +301,422 @@ static void test_mode_b_ram_defaults_and_source_invariants() {
     CHECK(s26_src.find("tp2_prefill_hot_slice") != std::string::npos);
 }
 
+static void test_wave_b2_decode_w13_m32_dispatch_and_0ulp_parity() {
+    namespace sp = ds41::tp2_split_moe;
+
+    // 1. SMEM budget & occupancy static checks
+    static_assert(sp::Tp2SplitSmemBudget::kDecodeW1W3M32SmemBytes == 33540u);
+    static_assert(sp::Tp2SplitSmemBudget::kDecodeW1W3M32CtasPerSm == 3);
+    static_assert(sp::Tp2SplitSmemBudget::kDecodeW1W3M32SmemBytes *
+                  sp::Tp2SplitSmemBudget::kDecodeW1W3M32CtasPerSm <=
+                  sp::Tp2SplitSmemBudget::kGb10SmemPerSm);
+
+    // 2. Env parsing (`DS41_TP2_DECODE_W13_M32`, default ON)
+    CHECK(sp::parse_tp2_decode_w13_m32_env(nullptr) == true);
+    CHECK(sp::parse_tp2_decode_w13_m32_env("") == true);
+    CHECK(sp::parse_tp2_decode_w13_m32_env("1") == true);
+    CHECK(sp::parse_tp2_decode_w13_m32_env("0") == false);
+
+    // 3. M >= 12 dispatch predicate (ON vs opt-out OFF)
+    for (int M = 1; M < 12; ++M) {
+        CHECK(!sp::tp2_should_use_w1w3_m32(M, /*decode_m32_enabled=*/true));
+        CHECK(!sp::tp2_should_use_w1w3_m32(M, /*decode_m32_enabled=*/false));
+    }
+    for (int M = 12; M < 64; ++M) {
+        CHECK(sp::tp2_should_use_w1w3_m32(M, /*decode_m32_enabled=*/true));
+        CHECK(!sp::tp2_should_use_w1w3_m32(M, /*decode_m32_enabled=*/false));
+    }
+    for (int M : {64, 128, 256, 1024}) {
+        CHECK(sp::tp2_should_use_w1w3_m32(M, /*decode_m32_enabled=*/true));
+        CHECK(sp::tp2_should_use_w1w3_m32(M, /*decode_m32_enabled=*/false));
+    }
+
+    // 4. 0-ULP equivalence: M_TILE=32 (2x m16 sub-tiles) vs M_TILE=1 single-row GEMV
+    //    using identical ascending K=0..159 (10 steps x 4 quads x 4 blocks) MMA order,
+    //    exact1214 SwiGLU+rw, and UE8M0 block-32 quantization!
+    constexpr int K_BLKS = 160;
+    constexpr int N_TILE = 32;
+    std::mt19937 rng(0xB21234u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    auto run_tiled_w13 = [&](int M, int m_tile,
+                             const std::vector<float>& x_blk,
+                             const std::vector<float>& w1_blk,
+                             const std::vector<float>& w3_blk,
+                             const std::vector<float>& rw,
+                             std::vector<uint32_t>& out_act_bits,
+                             std::vector<uint8_t>& out_sc) {
+        out_act_bits.assign(static_cast<size_t>(M) * N_TILE, 0u);
+        out_sc.assign(static_cast<size_t>(M), 0u);
+        for (int m_off = 0; m_off < M; m_off += m_tile) {
+            const int m_valid = std::min(m_tile, M - m_off);
+            const int m_sub_act = (m_tile == 32) ? ((m_valid + 15) >> 4) : 1;
+            const int sub_rows  = (m_tile == 32) ? 16 : m_tile;
+            std::vector<float> g_acc(static_cast<size_t>(m_valid) * N_TILE, 0.0f);
+            std::vector<float> u_acc(static_cast<size_t>(m_valid) * N_TILE, 0.0f);
+
+            for (int ks = 0; ks < K_BLKS / 16; ++ks) {
+                for (int q = 0; q < 4; ++q) {
+                    for (int bid = 0; bid < 4; ++bid) {
+                        const int kb = ks * 16 + q * 4 + bid;
+                        for (int ms = 0; ms < m_sub_act; ++ms) {
+                            for (int r_in = 0; r_in < sub_rows; ++r_in) {
+                                const int mr = ms * sub_rows + r_in;
+                                if (mr >= m_valid) continue;
+                                const float xv = x_blk[static_cast<size_t>(m_off + mr) * K_BLKS + kb];
+                                for (int c = 0; c < N_TILE; ++c) {
+                                    volatile float pg = g_acc[static_cast<size_t>(mr) * N_TILE + c] +
+                                                        xv * w1_blk[static_cast<size_t>(c) * K_BLKS + kb];
+                                    volatile float pu = u_acc[static_cast<size_t>(mr) * N_TILE + c] +
+                                                        xv * w3_blk[static_cast<size_t>(c) * K_BLKS + kb];
+                                    g_acc[static_cast<size_t>(mr) * N_TILE + c] = pg;
+                                    u_acc[static_cast<size_t>(mr) * N_TILE + c] = pu;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int mr = 0; mr < m_valid; ++mr) {
+                float row_act[N_TILE]{};
+                float amax = 0.0f;
+                const float r = rw[static_cast<size_t>(m_off + mr)];
+                for (int c = 0; c < N_TILE; ++c) {
+                    const float g = g_acc[static_cast<size_t>(mr) * N_TILE + c];
+                    const float u = u_acc[static_cast<size_t>(mr) * N_TILE + c];
+                    const float sig = 1.0f / (1.0f + std::exp(-g));
+                    const float sw = (g * sig) * u * r;
+                    row_act[c] = sw;
+                    amax = std::max(amax, std::fabs(sw));
+                    out_act_bits[static_cast<size_t>(m_off + mr) * N_TILE + c] = f32_bits(sw);
+                }
+                const int exp_val = (amax > 0.0f) ? (static_cast<int>(std::ceil(std::log2(amax / 448.0f))) + 127) : 0;
+                out_sc[static_cast<size_t>(m_off + mr)] =
+                    static_cast<uint8_t>(std::clamp(exp_val, 0, 254));
+            }
+        }
+    };
+
+    for (int M : {1, 8, 12, 16, 24, 32, 48}) {
+        std::vector<float> x_blk(static_cast<size_t>(M) * K_BLKS);
+        std::vector<float> w1_blk(static_cast<size_t>(N_TILE) * K_BLKS);
+        std::vector<float> w3_blk(static_cast<size_t>(N_TILE) * K_BLKS);
+        std::vector<float> rw(static_cast<size_t>(M));
+        for (float& v : x_blk) v = dist(rng);
+        for (float& v : w1_blk) v = dist(rng);
+        for (float& v : w3_blk) v = dist(rng);
+        for (float& v : rw) v = std::fabs(dist(rng)) * 0.25f + 0.05f;
+
+        std::vector<uint32_t> bits_m1, bits_m8, bits_m32;
+        std::vector<uint8_t>  sc_m1, sc_m8, sc_m32;
+        run_tiled_w13(M, 1,  x_blk, w1_blk, w3_blk, rw, bits_m1,  sc_m1);
+        run_tiled_w13(M, 8,  x_blk, w1_blk, w3_blk, rw, bits_m8,  sc_m8);
+        run_tiled_w13(M, 32, x_blk, w1_blk, w3_blk, rw, bits_m32, sc_m32);
+
+        CHECK(bits_m32 == bits_m1);
+        CHECK(bits_m32 == bits_m8);
+        CHECK(sc_m32 == sc_m1);
+        CHECK(sc_m32 == sc_m8);
+    }
+}
+
+static void test_wave_b2_fused_csr_doorbell_transitions() {
+    namespace sp = ds41::tp2_split_moe;
+
+    sp::Tp2DoorbellAbi db{};
+    db.reset();
+    uint64_t req_seq_state = 0ull;
+    uint64_t step_id_dev   = 0ull;
+    uint32_t gpu_fault     = sp::kTp2FaultNone;
+
+    // 1. All-hot layer (n_cold == 0, nh == 6): rings doorbell with kTp2DoorbellFlagLruOnly, wait_required == false!
+    {
+        sp::Tp2SplitScheduleHost hot_only{};
+        hot_only.hot_ei_map = {0, 1, 2, 3, 4, 5};
+        hot_only.hot_bm[0]  = 0x3Full;
+        hot_only.num_nvme_misses = 0;
+
+        const auto r = sp::tp2_csr_doorbell_transition_host(
+            hot_only, db, req_seq_state, step_id_dev,
+            /*layer=*/0u, ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u,
+            /*arg_step_id=*/1ull, /*always_notify_lru=*/true,
+            ds41::tp2::kTp2DoorbellFlagRoleMajorSplit, gpu_fault);
+        CHECK(r.rang_doorbell);
+        CHECK(!r.wait_required);
+        CHECK(!r.faulted);
+        CHECK(r.published_seq == 1ull);
+        CHECK(r.effective_cold == 0);
+        CHECK((r.slot_flags & ds41::tp2::kTp2DoorbellFlagLruOnly) != 0u);
+        CHECK((r.slot_flags & ds41::tp2::kTp2DoorbellFlagRoleMajorSplit) != 0u);
+        CHECK(db.load_req_seq_acquire() == 1ull);
+        CHECK(db.slot_for_seq(1ull).num_hot == 6u);
+        CHECK(db.slot_for_seq(1ull).num_cold == 0u);
+        CHECK(db.slot_for_seq(1ull).num_nvme_misses == 0u);
+        CHECK(db.slot_for_seq(1ull).step_id == 1ull);
+    }
+
+    // 2. Cold-miss layer (n_cold == 2, nm == 2): wait_required == true, NO LRU-only flag
+    {
+        sp::Tp2SplitScheduleHost mixed{};
+        mixed.hot_ei_map  = {0, 1, 2, 3};
+        mixed.cold_ei_map = {4, 5};
+        mixed.cold_eids   = {100, 200};
+        mixed.hot_bm[0]   = 0x0Full;
+        mixed.cold_bm[1]  = 1ull << (100 - 64);
+        mixed.cold_bm[3]  = 1ull << (200 - 192);
+        mixed.num_nvme_misses = 2;
+
+        const auto r = sp::tp2_csr_doorbell_transition_host(
+            mixed, db, req_seq_state, step_id_dev,
+            /*layer=*/1u, ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u,
+            /*arg_step_id=*/1ull, /*always_notify_lru=*/true,
+            ds41::tp2::kTp2DoorbellFlagRoleMajorSplit, gpu_fault);
+        CHECK(r.rang_doorbell);
+        CHECK(r.wait_required);
+        CHECK(!r.faulted);
+        CHECK(r.published_seq == 2ull);
+        CHECK(r.effective_cold == 2);
+        CHECK((r.slot_flags & ds41::tp2::kTp2DoorbellFlagLruOnly) == 0u);
+        CHECK(db.load_req_seq_acquire() == 2ull);
+        CHECK(db.slot_for_seq(2ull).layer == 1u);
+        CHECK(db.slot_for_seq(2ull).num_hot == 4u);
+        CHECK(db.slot_for_seq(2ull).num_cold == 2u);
+        CHECK(db.slot_for_seq(2ull).num_nvme_misses == 2u);
+        CHECK(db.slot_for_seq(2ull).cold_bm[1] == (1ull << (100 - 64)));
+        CHECK(db.slot_for_seq(2ull).cold_bm[3] == (1ull << (200 - 192)));
+    }
+
+    // 3. Cold already staged (n_cold == 1, nm == 0): wait_required == false, effective_cold == 1
+    {
+        sp::Tp2SplitScheduleHost staged{};
+        staged.hot_ei_map  = {0, 1, 2, 3, 4};
+        staged.cold_ei_map = {5};
+        staged.cold_eids   = {77};
+        staged.num_nvme_misses = 0;
+
+        const auto r = sp::tp2_csr_doorbell_transition_host(
+            staged, db, req_seq_state, step_id_dev,
+            /*layer=*/2u, ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u,
+            /*arg_step_id=*/1ull, /*always_notify_lru=*/true,
+            ds41::tp2::kTp2DoorbellFlagNone, gpu_fault);
+        CHECK(r.rang_doorbell);
+        CHECK(!r.wait_required);
+        CHECK(r.effective_cold == 1);
+        CHECK((r.slot_flags & ds41::tp2::kTp2DoorbellFlagLruOnly) == 0u);
+        CHECK(r.published_seq == 3ull);
+    }
+
+    // 4. 4-slot ring backpressure timeout -> fail-closed (latches timeout, zeroes effective_cold, sets wait_required)
+    {
+        db.store_done_seq_release(0ull);
+        req_seq_state = 4ull; // next_seq = 5 > 4 while done_seq == 0 -> ring full!
+        sp::Tp2SplitScheduleHost cold1{};
+        cold1.cold_ei_map = {0};
+        cold1.cold_eids   = {12};
+        cold1.num_nvme_misses = 1;
+
+        const auto r = sp::tp2_csr_doorbell_transition_host(
+            cold1, db, req_seq_state, step_id_dev,
+            /*layer=*/3u, ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u,
+            /*arg_step_id=*/1ull, /*always_notify_lru=*/true,
+            ds41::tp2::kTp2DoorbellFlagRoleMajorSplit, gpu_fault);
+        CHECK(!r.rang_doorbell);
+        CHECK(r.faulted);
+        CHECK(r.fault == sp::kTp2FaultTimeout);
+        CHECK(r.effective_cold == 0);
+        CHECK(r.wait_required);
+        CHECK((gpu_fault & sp::kTp2FaultTimeout) != 0u);
+        CHECK((db.load_fault_acquire() & sp::kTp2FaultTimeout) != 0u);
+    }
+}
+
+static void test_wave_b2_fused_promote_and_l2_discard_contract() {
+    namespace sp = ds41::tp2_split_moe;
+
+    // 1. Mode A vs Mode B launch config planner
+    const auto cfg_a_aux = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/true, /*has_ev=*/true);
+    CHECK(cfg_a_aux.is_mode_a && cfg_a_aux.grid_ctas == 16 && cfg_a_aux.overlap_on_aux);
+    const auto cfg_a_noaux = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/false, /*has_ev=*/true);
+    CHECK(cfg_a_noaux.is_mode_a && cfg_a_noaux.grid_ctas == 16 && !cfg_a_noaux.overlap_on_aux);
+    const auto cfg_a_noev = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/true, /*has_ev=*/false);
+    CHECK(cfg_a_noev.is_mode_a && cfg_a_noev.grid_ctas == 16 && !cfg_a_noev.overlap_on_aux);
+    const auto cfg_b = sp::plan_tp2_promote_launch(/*is_mode_a=*/false, /*has_aux=*/true, /*has_ev=*/true);
+    CHECK(!cfg_b.is_mode_a && cfg_b.grid_ctas == 1 && !cfg_b.overlap_on_aux);
+
+    constexpr size_t kTestCopyBytes = 4096u;
+    constexpr uintptr_t kActBase = 0x100000u; // 128B aligned
+    constexpr uintptr_t kScBase  = 0x200000u; // 128B aligned
+    constexpr size_t kM1ActBytes = 1u * 6u * 1152u; // 6,912 B = 54 x 128B lines
+    constexpr size_t kM1ScBytes  = 1u * 6u * 36u;   //   216 B =  1 x 128B interior line
+
+    // 2. Hot-hit fast path (`wait_required == 0`): discards dead scratch L2 & returns without touching doorbell/tables
+    {
+        sp::Tp2DoorbellAbi db{};
+        db.reset();
+        db.promo_done_seq = 5ull;
+        std::array<const uint8_t*, sp::kTp2NumExperts> hot_ptrs{};
+        std::array<int32_t, sp::kTp2NumExperts> hot_ids{};
+        hot_ids.fill(-1);
+        std::array<const uint8_t*, sp::kTp2NumExperts> cold_ptrs{};
+        std::array<int32_t, sp::kTp2NumExperts> cold_slots{};
+        cold_slots.fill(-1);
+
+        const auto res = sp::tp2_promote_and_discard_host(
+            &db, /*target=*/6ull, /*wait_required=*/0u, sp::kTp2FaultNone,
+            hot_ptrs.data(), hot_ids.data(), cold_ptrs.data(), cold_slots.data(),
+            nullptr, 0, /*layer=*/4u, kTestCopyBytes,
+            kActBase, kM1ActBytes, kScBase, kM1ScBytes, /*l2_discard_enabled=*/true);
+        CHECK(res.early_exited_hot_hit);
+        CHECK(res.discarded_act_lines == 54u);
+        CHECK(res.discarded_sc_lines == 1u);
+        CHECK(res.promotions_copied == 0u);
+        CHECK(res.hot_ptrs_published == 0u);
+        CHECK(res.cold_ptrs_cleared == 0u);
+        CHECK(!res.promo_seq_advanced);
+        CHECK(db.load_promo_done_seq_acquire() == 5ull);
+    }
+
+    // 3. Mode A cold-miss promotion + fused L2 discard + sparse cold staging clear + promo_done_seq release
+    {
+        sp::Tp2DoorbellAbi db{};
+        db.reset();
+        std::vector<uint8_t> stg0(kTestCopyBytes, 0x5Au), stg1(kTestCopyBytes, 0xA5u);
+        std::vector<uint8_t> dst0(kTestCopyBytes, 0x00u), dst1(kTestCopyBytes, 0x00u);
+
+        std::array<const uint8_t*, sp::kTp2NumExperts> hot_ptrs{};
+        std::array<int32_t, sp::kTp2NumExperts> hot_ids{};
+        hot_ids.fill(-1);
+        std::array<const uint8_t*, sp::kTp2NumExperts> cold_ptrs{};
+        std::array<int32_t, sp::kTp2NumExperts> cold_slots{};
+        cold_slots.fill(-1);
+
+        const uint16_t e0 = 17u, e1 = 211u;
+        cold_ptrs[e0]  = stg0.data();
+        cold_slots[e0] = 0;
+        cold_ptrs[e1]  = stg1.data();
+        cold_slots[e1] = 1;
+        const std::array<int32_t, 2> cold_eids = {static_cast<int32_t>(e0), static_cast<int32_t>(e1)};
+
+        db.req_seq            = 12ull;
+        db.done_seq           = 12ull;
+        db.out_promo_seq      = 12ull;
+        db.out_num_promotions = 2u;
+        db.out_promotions[0]  = sp::Tp2PromotionRecord{7u, e0, 0, 41, -1, stg0.data(), dst0.data()};
+        db.out_promotions[1]  = sp::Tp2PromotionRecord{7u, e1, 1, 99, 5,  stg1.data(), dst1.data()};
+
+        const auto res = sp::tp2_promote_and_discard_host(
+            &db, /*target=*/12ull, /*wait_required=*/1u, sp::kTp2FaultNone,
+            hot_ptrs.data(), hot_ids.data(), cold_ptrs.data(), cold_slots.data(),
+            cold_eids.data(), 2, /*layer=*/7u, kTestCopyBytes,
+            kActBase, 16u * kM1ActBytes, kScBase, 16u * kM1ScBytes, /*l2_discard_enabled=*/true);
+        CHECK(!res.early_exited_hot_hit);
+        CHECK(res.discarded_act_lines == 16u * 54u);
+        CHECK(res.discarded_sc_lines == (16u * kM1ScBytes) / 128u);
+        CHECK(res.promotions_copied == 2u);
+        CHECK(res.hot_ptrs_published == 2u);
+        CHECK(res.cold_ptrs_cleared == 2u);
+        CHECK(res.promo_seq_advanced);
+        CHECK(dst0 == stg0 && dst1 == stg1);
+        CHECK(hot_ptrs[e0] == dst0.data() && hot_ids[e0] == 41);
+        CHECK(hot_ptrs[e1] == dst1.data() && hot_ids[e1] == 99);
+        CHECK(cold_ptrs[e0] == nullptr && cold_slots[e0] == -1);
+        CHECK(cold_ptrs[e1] == nullptr && cold_slots[e1] == -1);
+        CHECK(db.load_promo_done_seq_acquire() == 12ull);
+    }
+
+    // 4. Faulted Mode A layer: fail-closed (no copy, no hot publish, full cold clear, promo_done_seq unchanged)
+    {
+        sp::Tp2DoorbellAbi db{};
+        db.reset();
+        db.promo_done_seq     = 12ull;
+        db.req_seq            = 13ull;
+        db.out_promo_seq      = 13ull;
+        db.out_num_promotions = 1u;
+        std::vector<uint8_t> stg(kTestCopyBytes, 0x77u), dst(kTestCopyBytes, 0xCCu);
+        db.out_promotions[0]  = sp::Tp2PromotionRecord{7u, 33u, 0, 12, -1, stg.data(), dst.data()};
+
+        std::array<const uint8_t*, sp::kTp2NumExperts> hot_ptrs{};
+        std::array<int32_t, sp::kTp2NumExperts> hot_ids{};
+        hot_ids.fill(-1);
+        std::array<const uint8_t*, sp::kTp2NumExperts> cold_ptrs{};
+        std::array<int32_t, sp::kTp2NumExperts> cold_slots{};
+        cold_slots.fill(-1);
+        cold_ptrs[33]  = stg.data();
+        cold_slots[33] = 0;
+        cold_ptrs[99]  = stg.data();
+        cold_slots[99] = 1;
+
+        const auto res = sp::tp2_promote_and_discard_host(
+            &db, /*target=*/13ull, /*wait_required=*/1u, sp::kTp2FaultIoError,
+            hot_ptrs.data(), hot_ids.data(), cold_ptrs.data(), cold_slots.data(),
+            nullptr, 0, /*layer=*/7u, kTestCopyBytes,
+            kActBase, kM1ActBytes, kScBase, kM1ScBytes, /*l2_discard_enabled=*/false);
+        CHECK(res.discarded_act_lines == 0u && res.discarded_sc_lines == 0u);
+        CHECK(res.promotions_copied == 0u);
+        CHECK(res.hot_ptrs_published == 0u);
+        CHECK(res.cold_ptrs_cleared == 2u);
+        CHECK(!res.promo_seq_advanced);
+        CHECK(dst[0] == 0xCCu);
+        CHECK(hot_ptrs[33] == nullptr && hot_ids[33] == -1);
+        CHECK(cold_ptrs[33] == nullptr && cold_ptrs[99] == nullptr);
+        CHECK(db.load_promo_done_seq_acquire() == 12ull);
+    }
+}
+
+static void test_wave_b2_source_wiring_invariants() {
+    const std::string sp_src  = read_file_text("include/ds41_tp2_split_moe.cuh");
+    const std::string s26_src = read_file_text("src/runtime/26_moe.cuh");
+    CHECK(!sp_src.empty() && !s26_src.empty());
+
+    // 1. Batched decode M_TILE=32 W13 dispatch (`DS41_TP2_DECODE_W13_M32`, M >= 12) wired in Phase A & Phase B
+    CHECK(sp_src.find("DS41_TP2_DECODE_W13_M32") != std::string::npos);
+    CHECK(sp_src.find("tp2_should_use_w1w3_m32") != std::string::npos);
+    const size_t pa_pos = sp_src.find("launch_tp2_decode_phase_a_hot_slots");
+    const size_t pb_pos = sp_src.find("launch_tp2_decode_phase_b_cold(");
+    const size_t pbp_pos = sp_src.find("launch_tp2_decode_phase_b_cold_pipelined(");
+    CHECK(pa_pos != std::string::npos && pb_pos != std::string::npos && pbp_pos != std::string::npos);
+    CHECK(sp_src.find("rt_tp2_split_w1w3_m32_kernel<true, kIsCold, kDevTbl>", pa_pos) < pb_pos);
+    CHECK(sp_src.find("rt_tp2_split_w1w3_m32_kernel<true, true, kDevTbl>", pb_pos) < pbp_pos);
+    CHECK(sp_src.find("rt_tp2_split_w1w3_m32_kernel<true, true, true>", pbp_pos) != std::string::npos);
+
+    // 2. Zero `L2::evict_first` on hot resident pointers (`IS_COLD == false`)
+    CHECK(sp_src.find("const uint64_t ef = IS_COLD ? evict_first_pol() : el;") != std::string::npos);
+
+    // 3. Fused dead-scratch L2 discard & cold-source `L2::evict_first` inside `rt_tp2_promote_staging_to_resident_kernel`
+    const size_t promo_k_pos = sp_src.find("rt_tp2_promote_staging_to_resident_kernel(");
+    CHECK(promo_k_pos != std::string::npos);
+    CHECK(sp_src.find("discard_global_l2_128b", promo_k_pos) != std::string::npos);
+    CHECK(sp_src.find("ld_global_nc_evict_first_u4(src4 + idx)", promo_k_pos) != std::string::npos);
+
+    // 4. `26_moe.cuh` decode path wiring:
+    //    - `finish_shared()` joins AFTER cold W2 and RIGHT BEFORE canonical_combine_f32
+    //    - Separate `launch_discard_dead_scratch_l2` calls removed from decode branch (folded into promote!)
+    //    - Mode A `is_mode_a` wires `d_hot_ptrs_mut`, `d_hot_slots_mut`, `promo_cfg.grid_ctas`, and `s_aux_` overlap
+    const size_t dec_beg = s26_src.find("if (use_decode_split)");
+    const size_t dec_end = s26_src.find("run_tp2_offload_moe_routed decode", dec_beg);
+    CHECK(dec_beg != std::string::npos && dec_end != std::string::npos && dec_beg < dec_end);
+    const std::string dec_block = s26_src.substr(dec_beg, dec_end - dec_beg);
+
+    const size_t pos_b_pipe = dec_block.find("launch_tp2_decode_phase_b_cold_pipelined");
+    const size_t pos_b_cold = dec_block.find("launch_tp2_decode_phase_b_cold(");
+    const size_t pos_fin_sh = dec_block.find("if (!finish_shared()) return false;");
+    const size_t pos_comb   = dec_block.find("launch_tp2_canonical_combine_f32");
+    CHECK(pos_b_pipe != std::string::npos && pos_b_cold != std::string::npos);
+    CHECK(pos_fin_sh != std::string::npos && pos_comb != std::string::npos);
+    CHECK(pos_b_pipe < pos_fin_sh && pos_b_cold < pos_fin_sh && pos_fin_sh < pos_comb);
+
+    // Separate L2 discard launches eliminated from decode branch (-2 launches/layer = -80/step)
+    CHECK(dec_block.find("launch_discard_dead_scratch_l2") == std::string::npos);
+    CHECK(dec_block.find("PoolBackingMode::HybridCudaMallocHostNuma") != std::string::npos);
+    CHECK(dec_block.find("plan_tp2_promote_launch") != std::string::npos);
+    CHECK(dec_block.find("d_hot_ptrs_mut") != std::string::npos);
+    CHECK(dec_block.find("d_hot_slots_mut") != std::string::npos);
+    CHECK(dec_block.find("promo_cfg.overlap_on_aux") != std::string::npos);
+    CHECK(dec_block.find("launch_promote_and_discard(s_aux_)") != std::string::npos);
+    CHECK(dec_block.find("/*d_tok_cold_mask=*/nullptr") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -307,6 +724,10 @@ int main() {
     test_prefill_hot_bank_interleaving_0ulp_parity();
     test_cuda_graph_monotonic_step_id();
     test_mode_b_ram_defaults_and_source_invariants();
+    test_wave_b2_decode_w13_m32_dispatch_and_0ulp_parity();
+    test_wave_b2_fused_csr_doorbell_transitions();
+    test_wave_b2_fused_promote_and_l2_discard_contract();
+    test_wave_b2_source_wiring_invariants();
     std::printf("[ALL PASS] test_tp2_split_moe_host (%d checks passed, 0 failures)\n", g_checks);
     return 0;
 }

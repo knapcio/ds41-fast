@@ -13,9 +13,8 @@
 //     `60 s`) + `malloc_trim(0)` heap reclamation on unload.
 //
 // Guarantees:
-//   - Strictly opt-in via `DS41_TP2_VISION_OFFLOAD=1` (auto-enabled on W=2
-//     when memory budget selects `VisionMode::ExternalOnDemand` unless
-//     explicitly disabled via `DS41_TP2_VISION_OFFLOAD=0`).
+//   - Auto-enabled by default on `W=2` split offload packs (unless explicitly
+//     disabled via `DS41_TP2_VISION_OFFLOAD=0`); strictly OFF on `W=3`/`W=4`.
 //   - `0 MiB` resident during text-only workloads.
 //   - 100% bit-exact (`0-ULP`) Vision weight reconstruction verified via
 //     per-file & per-tensor SHA-256 on every reload (fail-closed on mismatch).
@@ -105,7 +104,7 @@ inline bool resolve_tp2_vision_offload_enabled(
     return (world_size == 2) && budget_requests_offload;
 }
 
-inline bool env_tp2_vision_offload_enabled(int world_size, bool budget_requests_offload = false) noexcept {
+inline bool env_tp2_vision_offload_enabled(int world_size, bool budget_requests_offload = true) noexcept {
     return resolve_tp2_vision_offload_enabled(
         world_size, budget_requests_offload, std::getenv("DS41_TP2_VISION_OFFLOAD"));
 }

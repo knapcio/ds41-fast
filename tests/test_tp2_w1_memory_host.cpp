@@ -449,13 +449,17 @@ void test_gb10_display_carveout() {
 void test_vision_nvme_offload() {
     using namespace ds41::vision_offload;
 
-    // 3A. Env & policy resolvers
+    // 3A. Env & policy resolvers (Wave B1: default ON on W=2 split packs, strictly OFF on W=3/4)
     W1_CHECK(resolve_tp2_vision_offload_enabled(2, true, nullptr));
     W1_CHECK(!resolve_tp2_vision_offload_enabled(2, false, nullptr));
     W1_CHECK(!resolve_tp2_vision_offload_enabled(2, true, "0"));
     W1_CHECK(resolve_tp2_vision_offload_enabled(2, false, "1"));
     W1_CHECK(!resolve_tp2_vision_offload_enabled(4, true, nullptr));
     W1_CHECK(!resolve_tp2_vision_offload_enabled(3, true, nullptr));
+    ::unsetenv("DS41_TP2_VISION_OFFLOAD");
+    W1_CHECK(env_tp2_vision_offload_enabled(2));
+    W1_CHECK(!env_tp2_vision_offload_enabled(3));
+    W1_CHECK(!env_tp2_vision_offload_enabled(4));
     W1_CHECK(resolve_vision_idle_unload_sec(nullptr) == 60u);
     W1_CHECK(resolve_vision_idle_unload_sec("15") == 15u);
     W1_CHECK(resolve_vision_idle_unload_sec("0") == 0u);
@@ -640,6 +644,25 @@ void test_vision_nvme_offload() {
         W1_CHECK(::write(fd, img.data(), img.size()) == static_cast<ssize_t>(img.size()));
         ::close(fd);
 
+        // PackVmmLoader keeps SEC_VISION_VIT resident by default on WORLD=2 split packs when unset
+        // (opt-in via DS41_TP2_VISION_OFFLOAD=1 until lazy Ds41VisionEncoder GPU bind is wired).
+        ::unsetenv("DS41_TP2_VISION_OFFLOAD");
+        PackVmmLoader auto_loader;
+        PackLoadOptions auto_opts{};
+        auto_opts.use_o_direct          = false;
+        auto_opts.skip_section_mask     = 0u; // Real TP=2 split pack has zero SEC_MOE_EXPERTS
+        auto_opts.verify_skipped_sha256 = true;
+        W1_CHECK(auto_loader.load_file(pack_file.path, auto_opts));
+        W1_CHECK((auto_loader.skip_section_mask() & (1u << SEC_VISION_VIT)) == 0u);
+        W1_CHECK(!auto_loader.is_tensor_skipped(auto_loader.find("vision.aligner.w2.weight")));
+
+        ::setenv("DS41_TP2_VISION_OFFLOAD", "0", 1);
+        PackVmmLoader optout_loader;
+        W1_CHECK(optout_loader.load_file(pack_file.path, auto_opts));
+        ::unsetenv("DS41_TP2_VISION_OFFLOAD");
+        W1_CHECK((optout_loader.skip_section_mask() & (1u << SEC_VISION_VIT)) == 0u);
+        W1_CHECK(!optout_loader.is_tensor_skipped(optout_loader.find("vision.aligner.w2.weight")));
+
         // PackVmmLoader with DS41_TP2_VISION_OFFLOAD=1 skips SEC_VISION_VIT while verifying SHA-256!
         ::setenv("DS41_TP2_VISION_OFFLOAD", "1", 1);
         PackVmmLoader loader;
@@ -758,6 +781,15 @@ void test_global_pool_and_stage_b_budget() {
     // 4A. Stage B-1 / B-2 Reconciled Memory Budget (77.2%-78.4% residency, floor >= 3072 MiB!)
     {
         using namespace ds41::tp2_budget;
+
+        // Wave B1 Mode A preset: +1,968 MiB display carve-out + 24-slot (216 MiB) staging + NVMe Vision
+        const auto p_wb = Tp2ReclamationPolicy::wave_b_mode_a();
+        const auto b_wb = compute_tp2_memory_budget(p_wb);
+        W1_CHECK(b_wb.viable);
+        W1_CHECK(b_wb.display_carveout_bytes == bytes_from_mib(1968ULL));
+        W1_CHECK(b_wb.nvme_staging_bytes == bytes_from_mib(216ULL));
+        W1_CHECK(b_wb.vision_workspace_bytes == 0ULL);
+        W1_CHECK(b_wb.max_resident_per_layer >= 274u);
 
         // Stage B-1 Uniform VMM (9.000 MiB + 1968 MiB Carve-Out + 12b BF16 + NVMe Vision)
         const auto p_b1 = Tp2ReclamationPolicy::stage_b1_uniform_vmm();

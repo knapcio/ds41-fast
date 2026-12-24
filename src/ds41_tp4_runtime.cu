@@ -20,6 +20,7 @@
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_tp2_split_moe.cuh"
+#include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_c1_decode.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_prefill_cdfp16_gate.hpp"

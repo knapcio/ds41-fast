@@ -134,9 +134,11 @@ __device__ __forceinline__ uint64_t ld_global_nc_evict_first_u64(const uint64_t*
 
 __device__ __forceinline__ uint2 ld_global_nc_evict_first_u2(const uint2* ptr) noexcept {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
     uint2 v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::evict_first.v2.u32 {%0, %1}, [%2];"
-                 : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    asm volatile("ld.global.cg.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+                 : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(pol));
     return v;
 #else
     return __ldg(ptr);
@@ -145,9 +147,11 @@ __device__ __forceinline__ uint2 ld_global_nc_evict_first_u2(const uint2* ptr) n
 
 __device__ __forceinline__ uint4 ld_global_nc_evict_first_u4(const uint4* ptr) noexcept {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
     uint4 v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    asm volatile("ld.global.cg.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(pol));
     return v;
 #else
     return __ldg(ptr);

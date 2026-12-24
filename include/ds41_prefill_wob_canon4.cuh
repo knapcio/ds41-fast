@@ -33,6 +33,9 @@
 //   1. Split4     `[4, M_sp, K_slice]`: a_row_stride = K_slice, a_rank_stride = M_sp * K_slice
 //   2. Contiguous `[M_sp, 4*K_slice]` : a_row_stride = 4*K_slice, a_rank_stride = K_slice
 //
+// Two ranks (`W = 2`): contiguous input only, K_slice = 4096 (two 4096-column halves).
+// The result is `RNE_BF16(__fadd_rn(p0, p1))`, the reduction order of tp::canonical_sum(world = 2).
+//
 // Three ranks (`W = 3`): contiguous input only, K_slice = 3072, and the slices are 3072, 3072 and
 // 2048 columns. The result is `RNE_BF16(__fadd_rn(__fadd_rn(p0, p1), p2))`, the reduction order of
 // tp::canonical_sum(world = 3). Only `s01` is parked.
@@ -228,7 +231,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
 
         #pragma unroll 1
         for (int slice_r = 0; slice_r < W; ++slice_r) {
-            const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
+            const int k_steps_slice = (W != 3) ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
             const uint8_t* A_sl = A_fp8 + static_cast<size_t>(slice_r) * a_rank_stride;
             const uint8_t* AS_sl = A_scale + static_cast<size_t>(slice_r) * a_sc_rank_stride;
             const uint8_t* W_sl = W_fp8 + slice_r * K_slice;
@@ -371,7 +374,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_wob_canon4_128x128_persist_
                         wc4_st_f2_el(&slot_base[(idx + 1) * 32], make_float2(d2[mi][ni], d3[mi][ni]), el);
                     }
                 __syncthreads();
-            } else if (slice_r == 1) {
+            } else if (W > 2 && slice_r == 1) {
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi)
                     #pragma unroll
@@ -529,7 +532,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_ker
         const size_t as_r_off = static_cast<size_t>(slice_r) * a_sc_rank_stride;
         const int w_r_off = slice_r * K_slice;
         const int ws_r_off = slice_r * k_blocks_slice;
-        const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
+        const int k_steps_slice = (W != 3) ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
 
         auto issue_step = [&](int st, int ks) {
             const int k_in = ks * K_STEP;
@@ -640,17 +643,19 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_wob_canon4_smem_128x128_ker
         }
     }
 
-    run_slice(1, d0, d1, d2, d3);
-    #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-        const int lr0 = wm + mi * 16 + g, lr1 = lr0 + 8;
+    if constexpr (W > 2) {
+        run_slice(1, d0, d1, d2, d3);
         #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int lc = wn + ni * 8 + t * 2;
-            const float2 prev0 = *reinterpret_cast<const float2*>(&sm.smS01[lr0][lc]);
-            const float2 prev1 = *reinterpret_cast<const float2*>(&sm.smS01[lr1][lc]);
-            *reinterpret_cast<float2*>(&sm.smS01[lr0][lc]) = make_float2(__fadd_rn(prev0.x, d0[mi][ni]), __fadd_rn(prev0.y, d1[mi][ni]));
-            *reinterpret_cast<float2*>(&sm.smS01[lr1][lc]) = make_float2(__fadd_rn(prev1.x, d2[mi][ni]), __fadd_rn(prev1.y, d3[mi][ni]));
+        for (int mi = 0; mi < 4; ++mi) {
+            const int lr0 = wm + mi * 16 + g, lr1 = lr0 + 8;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int lc = wn + ni * 8 + t * 2;
+                const float2 prev0 = *reinterpret_cast<const float2*>(&sm.smS01[lr0][lc]);
+                const float2 prev1 = *reinterpret_cast<const float2*>(&sm.smS01[lr1][lc]);
+                *reinterpret_cast<float2*>(&sm.smS01[lr0][lc]) = make_float2(__fadd_rn(prev0.x, d0[mi][ni]), __fadd_rn(prev0.y, d1[mi][ni]));
+                *reinterpret_cast<float2*>(&sm.smS01[lr1][lc]) = make_float2(__fadd_rn(prev1.x, d2[mi][ni]), __fadd_rn(prev1.y, d3[mi][ni]));
+            }
         }
     }
 
@@ -727,6 +732,7 @@ inline void launch_prefill_wob_canon4(
     TileVariant variant = TileVariant::Auto,
     bool allow_tma = true
 ) {
+    static_assert(W == 2 || W == 3 || W == 4, "wob_canon4 supports W in {2, 3, 4}");
     if (M <= 0 || N <= 0 || K_slice <= 0) return;
     if (allow_tma && variant == TileVariant::Auto) {
         // Pass 16I GB10 silicon receipt: Warp-Specialized TMA 128x128x128 3S (6 MiB L2 scratch)
@@ -816,7 +822,9 @@ inline void launch_prefill_wob_canon4_contig(
 }
 
 // `wo_b` over the contiguous 8192-column `wo_a` output of every group, reduced as `world` ranks would.
-// Three ranks: slices of 3072, 3072 and 2048 columns.
+// Two ranks:   two 4096-column slices -> RNE_BF16(__fadd_rn(p0, p1)).
+// Three ranks: slices of 3072, 3072 and 2048 columns -> RNE_BF16(__fadd_rn(__fadd_rn(p0, p1), p2)).
+// Four ranks:  four 2048-column slices -> RNE_BF16(__fadd_rn(__fadd_rn(p0, p1), __fadd_rn(p2, p3))).
 inline void launch_prefill_wob_contig_for_world(
     int world,
     const uint8_t* A_contig_fp8,
@@ -830,15 +838,23 @@ inline void launch_prefill_wob_contig_for_world(
     TileVariant variant = TileVariant::Auto,
     bool allow_tma = true
 ) {
-    if (world != 3) {
-        launch_prefill_wob_canon4_contig(A_contig_fp8, A_contig_scale, W_fp8, W_scale, C_bf16,
-                                         M_sp, N, tp::kOMidDim / 4, d_l2_scratch, stream, variant, allow_tma);
+    if (world == 2) {
+        constexpr int k = static_cast<int>(tp::o_mid_range(0, 2).size()), k_all = tp::kOMidDim;
+        static_assert(k == 4096 && k_all == 8192 && k_all == 2 * k);
+        launch_prefill_wob_canon4<2>(
+            A_contig_fp8, A_contig_scale, W_fp8, W_scale, C_bf16, M_sp, N, k,
+            k_all, k, k_all / 32, k / 32, k_all, N, d_l2_scratch, stream, variant, allow_tma);
         return;
     }
-    constexpr int k = static_cast<int>(tp::o_mid_range(0, 3).size()), k_all = tp::kOMidDim;
-    launch_prefill_wob_canon4<3>(
-        A_contig_fp8, A_contig_scale, W_fp8, W_scale, C_bf16, M_sp, N, k,
-        k_all, k, k_all / 32, k / 32, k_all, N, d_l2_scratch, stream, variant, allow_tma);
+    if (world == 3) {
+        constexpr int k = static_cast<int>(tp::o_mid_range(0, 3).size()), k_all = tp::kOMidDim;
+        launch_prefill_wob_canon4<3>(
+            A_contig_fp8, A_contig_scale, W_fp8, W_scale, C_bf16, M_sp, N, k,
+            k_all, k, k_all / 32, k / 32, k_all, N, d_l2_scratch, stream, variant, allow_tma);
+        return;
+    }
+    launch_prefill_wob_canon4_contig(A_contig_fp8, A_contig_scale, W_fp8, W_scale, C_bf16,
+                                     M_sp, N, tp::kOMidDim / 4, d_l2_scratch, stream, variant, allow_tma);
 }
 
 }  // namespace ds41::prefill_wob_canon4

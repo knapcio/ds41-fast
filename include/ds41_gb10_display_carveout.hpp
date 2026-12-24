@@ -255,6 +255,7 @@ public:
     ) noexcept;
 
     void release() noexcept;
+    void detach_for_quarantine() noexcept;
 
     // Sub-allocates `size_bytes` aligned to `alignment` (power of 2, default 64 KiB)
     // from the matching cacheability region. Returns false if insufficient capacity.

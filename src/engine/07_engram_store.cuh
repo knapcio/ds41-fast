@@ -3839,7 +3839,9 @@ private:
         const int32_t* h_positions,
         int mc,
         __nv_bfloat16* d_engram_rows_bf16,
-        cudaStream_t stream
+        cudaStream_t stream,
+        int caller_sp_row_off = -1,
+        int caller_sp_rows = -1
     ) {
         const int li = (layer_id == ds41::kEngramLayers[0]) ? 0
                      : (layer_id == ds41::kEngramLayers[1] ? 1 : -1);
@@ -4028,17 +4030,85 @@ private:
             int eff_sp_rows    = sp_rows;
             size_t sparse_buf_row_base = 0u;
             if (sp_quarter_active) {
-                // A block across the A/B cut means that the caller runs the batch unsplit. The dense buffer
-                // holds all rows; the sparse one holds the shares of the halves, which do not fit.
-                const bool across = m0 < layout.ma && m0 + mc > layout.ma;
-                if (across && layer_sparse) return ds41::runtime::EngramFetchStatus::ERROR;
-                const auto own = (across ? ds41::runtime::SpEngramRows{cur_M, 0, world_size_} : layout).window(m0, rank_);
+                // Fail-closed A/B-split vs unsplit Block-SP ownership guard:
+                // Under `layer_sparse == true`, the sparse A2A buffer holds ONLY the rank's A/B-split
+                // half shares when `layout.ma > 0` (or unsplit shares when `layout.ma == 0`).
+                // Never silently return READY with `sp_plan.skip == true` or partial/stale rows when
+                // the caller's `(sp_row_off, sp_rows)` or block geometry contradicts `layout.window(m0, rank_)`.
+                constexpr int kEngramDedupBlockCap = 2304;
+                const bool across = layout.ma > 0 && m0 < layout.ma && m0 + mc > layout.ma;
+                bool caller_is_unsplit = across;
+                if (layout.ma > 0 && !caller_is_unsplit) {
+                    const bool rank_aligned = ds41::runtime::env_engram_sp_grid();
+                    const int half_m0    = (m0 < layout.ma) ? m0 : (m0 - layout.ma);
+                    const int half_M     = (m0 < layout.ma) ? layout.ma : layout.tail();
+                    const int half_share = (m0 < layout.ma) ? layout.a_rows() : layout.tail_stride();
+                    if (rank_aligned && half_share > 0 &&
+                        (half_m0 / half_share) != ((half_m0 + mc - 1) / half_share)) {
+                        caller_is_unsplit = true;
+                    } else if (cur_M >= kEngramDedupBlockCap) {
+                        const int exp_ab_mc = ds41::runtime::engram_block_rows(
+                            half_m0, half_M, kEngramDedupBlockCap, rank_aligned, world_size_);
+                        const int exp_unsplit_mc = ds41::runtime::engram_block_rows(
+                            m0, cur_M, kEngramDedupBlockCap, rank_aligned, world_size_);
+                        if (mc != exp_ab_mc && mc == exp_unsplit_mc) {
+                            caller_is_unsplit = true;
+                        }
+                    }
+                }
+                if (caller_is_unsplit && layer_sparse) {
+                    std::fprintf(stderr,
+                        "[ds41_engram] FAIL-CLOSED ownership desync rank=%d layer=%d M=%d ma=%d m0=%d mc=%d: "
+                        "unsplit Block-SP caller contradicts sparse A/B-split layout\n",
+                        rank_, layer_id, cur_M, layout.ma, m0, mc);
+                    return ds41::runtime::EngramFetchStatus::ERROR;
+                }
+                const auto own = (caller_is_unsplit ? ds41::runtime::SpEngramRows{cur_M, 0, world_size_} : layout)
+                                     .window(m0, rank_);
                 eff_sp_row_off = own.first;
                 eff_sp_rows    = own.rows;
                 sparse_buf_row_base = static_cast<size_t>(own.buf_first);
+                if (caller_sp_row_off >= 0 && caller_sp_rows >= 0 &&
+                    (caller_sp_row_off != eff_sp_row_off || caller_sp_rows != eff_sp_rows)) {
+                    if (layer_sparse) {
+                        std::fprintf(stderr,
+                            "[ds41_engram] FAIL-CLOSED ownership desync rank=%d layer=%d M=%d ma=%d m0=%d mc=%d: "
+                            "caller=(%d,%d) != layout=(%d,%d)\n",
+                            rank_, layer_id, cur_M, layout.ma, m0, mc,
+                            caller_sp_row_off, caller_sp_rows, eff_sp_row_off, eff_sp_rows);
+                        return ds41::runtime::EngramFetchStatus::ERROR;
+                    }
+                    eff_sp_row_off = caller_sp_row_off;
+                    eff_sp_rows    = caller_sp_rows;
+                }
             }
             const ds41::runtime::SpEngramChunkPlan sp_plan =
                 ds41::runtime::plan_sp_engram_chunk(m0, mc, sp_quarter_active, eff_sp_row_off, eff_sp_rows);
+            if (sp_quarter_active && layer_sparse) {
+                if (caller_sp_row_off >= 0 && caller_sp_rows >= 0) {
+                    const ds41::runtime::SpEngramChunkPlan caller_plan =
+                        ds41::runtime::plan_sp_engram_chunk(m0, mc, true, caller_sp_row_off, caller_sp_rows);
+                    if (sp_plan.skip && !caller_plan.skip) {
+                        std::fprintf(stderr,
+                            "[ds41_engram] FAIL-CLOSED silent skip desync rank=%d layer=%d m0=%d mc=%d\n",
+                            rank_, layer_id, m0, mc);
+                        return ds41::runtime::EngramFetchStatus::ERROR;
+                    }
+                }
+                if (!sp_plan.skip) {
+                    const size_t local_q_end =
+                        sparse_buf_row_base + static_cast<size_t>(sp_plan.run_lo - eff_sp_row_off) +
+                        static_cast<size_t>(sp_plan.run_mc);
+                    if (sp_plan.run_lo < eff_sp_row_off || local_q_end > static_cast<size_t>(sp_rows)) {
+                        std::fprintf(stderr,
+                            "[ds41_engram] FAIL-CLOSED sparse bounds violation rank=%d layer=%d M=%d ma=%d "
+                            "m0=%d mc=%d run=[%d,%d) eff=[%d,%d) sp_rows=%d\n",
+                            rank_, layer_id, cur_M, layout.ma, m0, mc,
+                            sp_plan.run_lo, sp_plan.run_hi, eff_sp_row_off, eff_sp_row_off + eff_sp_rows, sp_rows);
+                        return ds41::runtime::EngramFetchStatus::ERROR;
+                    }
+                }
+            }
             if (!sp_plan.skip) {
                 auto th = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (layer_sparse) {

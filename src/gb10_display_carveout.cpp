@@ -178,27 +178,42 @@ namespace {
 
 #if defined(__linux__)
 
-// NVIDIA Open-GPU-Kernel-Modules RM ioctl ABI definitions (self-contained, zero SDK header dep)
+// NVIDIA Open-GPU-Kernel-Modules RM ioctl ABI definitions (nv_escape.h / cl0000.h / cl0080.h / cl003e.h / nvos.h)
 inline constexpr uint32_t kNvIoctlMagic                = 'F';
 inline constexpr uint32_t kNvEscRmFree                 = 0x29u;
 inline constexpr uint32_t kNvEscRmControl              = 0x2Au;
 inline constexpr uint32_t kNvEscRmAlloc                = 0x2Bu;
-inline constexpr uint32_t kNvEscRmVidHeapControl       = 0x4Au;
 
-inline constexpr uint32_t kNv01RootClient              = 0x00000041u;
+inline constexpr uint32_t kNv01Root                    = 0x00000000u;
 inline constexpr uint32_t kNv01Device0                 = 0x00000080u;
 inline constexpr uint32_t kNv01MemorySystem            = 0x0000003Eu;
-inline constexpr uint32_t kNv0000CtrlOsUnixExportFd    = 0x00000201u;
 
-// NVOS32 display carve-out flags (NVOS32_ATTR2_ISO_YES, HUGE_2MB, GPU_CACHEABLE_NO)
-inline constexpr uint32_t kNvos32FunctionAllocSize     = 2u;
-inline constexpr uint32_t kNvos32TypePrimary           = 1u;
-inline constexpr uint32_t kNvos32AttrPageSizeHuge      = (2u << 23);
-inline constexpr uint32_t kNvos32AttrLocationVidmem    = (0u << 25);
-inline constexpr uint32_t kNvos32Attr2IsoYes           = (1u << 16);
-inline constexpr uint32_t kNvos32Attr2PageSizeHuge2Mb  = (1u << 18);
-inline constexpr uint32_t kNvos32Attr2GpuCacheableYes  = (1u << 2);
-inline constexpr uint32_t kNvos32Attr2GpuCacheableNo   = (2u << 2);
+inline constexpr uint32_t kNv0000CtrlGpuGetAttachedIds   = 0x00000201u;
+inline constexpr uint32_t kNv0000CtrlGpuGetIdInfoV2      = 0x00000205u;
+inline constexpr uint32_t kNv0000CtrlGpuAttachIds        = 0x00000215u;
+inline constexpr uint32_t kNv0000CtrlGpuGetUuidFromId    = 0x00000275u;
+inline constexpr uint32_t kNv0000CtrlOsUnixExportObjFd   = 0x00003D05u;
+
+inline constexpr uint32_t kNv0000CtrlGpuAttachAllProbed  = 0x0000FFFFu;
+inline constexpr uint32_t kNv0000CtrlGpuInvalidId        = 0xFFFFFFFFu;
+inline constexpr uint32_t kNv0000CtrlGpuUuidBinSha1      = 0x00000002u;
+inline constexpr uint32_t kNv0000CtrlOsUnixExportTypeRm  = 1u;
+inline constexpr uint32_t kNv0000GpuMaxGidLength         = 256u;
+inline constexpr uint32_t kNvMaxDevices                  = 32u;
+
+// NVOS32 contiguous 2 MiB ISO scanout attributes (nvos.h)
+inline constexpr uint32_t kNvos32TypeImage               = 0u;
+inline constexpr uint32_t kNvos32AllocFlagsAlignForce    = 0x00000100u;
+inline constexpr uint32_t kNvos32AttrScanout =
+    (3u << 23) | // NVOS32_ATTR_PAGE_SIZE_HUGE
+    (1u << 25) | // NVOS32_ATTR_LOCATION_PCI
+    (2u << 27) | // NVOS32_ATTR_PHYSICALITY_CONTIGUOUS
+    (2u << 29);  // NVOS32_ATTR_COHERENCY_CACHED
+inline constexpr uint32_t kNvos32Attr2ScanoutBase =
+    (1u << 18) | // NVOS32_ATTR2_ISO_YES
+    (1u << 20);  // NVOS32_ATTR2_PAGE_SIZE_HUGE_2MB
+inline constexpr uint32_t kNvos32Attr2GpuCacheableYes    = (1u << 2);
+inline constexpr uint32_t kNvos32Attr2GpuCacheableNo     = (2u << 2);
 
 struct Nvos21Parameters {
     uint32_t hRoot;
@@ -227,48 +242,83 @@ struct Nvos54Parameters {
     uint32_t status;
 };
 
+struct Nv0000AllocParams {
+    uint32_t hClient;
+    uint32_t processID;
+    char     processName[100];
+    uint64_t pOsPidInfo;
+};
+
 struct Nv0080AllocParameters {
     uint32_t deviceId;
     uint32_t hClientShare;
     uint32_t hTargetClient;
     uint32_t hTargetDevice;
     uint32_t flags;
-    uint32_t pad0;
     uint64_t vaSpaceSize;
     uint64_t vaStartInternal;
     uint64_t vaLimitInternal;
     uint32_t vaMode;
-    uint32_t pad1;
 };
 
 struct NvMemoryAllocParams {
     uint32_t owner;
     uint32_t type;
     uint32_t flags;
+    uint32_t width;
+    uint32_t height;
+    int32_t  pitch;
     uint32_t attr;
+    uint32_t attr2;
     uint32_t format;
     uint32_t comprCovg;
     uint32_t zcullCovg;
-    uint32_t pad0;
     uint64_t rangeLo;
     uint64_t rangeHi;
     uint64_t size;
     uint64_t alignment;
     uint64_t offset;
     uint64_t limit;
-    uint32_t attr2;
+    uint64_t address;
     uint32_t ctagOffset;
+    uint32_t hVASpace;
+    uint32_t internalflags;
+    uint32_t tag;
     int32_t  numaNode;
-    uint32_t pad1;
+};
+
+struct Nv0000AttachIdsParams {
+    uint32_t gpuIds[kNvMaxDevices];
+    uint32_t failedId;
+};
+
+struct Nv0000AttachedIdsParams {
+    uint32_t gpuIds[kNvMaxDevices];
+};
+
+struct Nv0000GpuIdInfoV2Params {
+    uint32_t gpuId;
+    uint32_t gpuFlags;
+    uint32_t deviceInstance;
+    uint32_t subDeviceInstance;
+    uint32_t sliStatus;
+    uint32_t boardId;
+    uint32_t gpuInstance;
+    int32_t  numaId;
+};
+
+struct Nv0000UuidFromGpuIdParams {
+    uint32_t gpuId;
+    uint32_t flags;
+    uint8_t  gpuUuid[kNv0000GpuMaxGidLength];
+    uint32_t uuidStrLen;
 };
 
 struct Nv0000OsUnixExportObjectToFdParams {
-    struct {
-        uint32_t type;
-        uint32_t pad0;
-        uint32_t hObject;
-        uint32_t pad1;
-    } object;
+    uint32_t type;
+    uint32_t hDevice;
+    uint32_t hParent;
+    uint32_t hObject;
     int32_t  fd;
     uint32_t flags;
 };
@@ -295,6 +345,8 @@ struct CuMemAccessDesc {
 
 struct CudaDriverVmmApi {
     void* lib = nullptr;
+    CuResult (*cuDeviceGet)(int*, int) = nullptr;
+    CuResult (*cuDeviceGetUuid)(void*, int) = nullptr;
     CuResult (*cuMemImportFromShareableHandle)(CuMemGenericAllocHandle*, void*, int) = nullptr;
     CuResult (*cuMemAddressReserve)(CuDevicePtr*, size_t, size_t, CuDevicePtr, uint64_t) = nullptr;
     CuResult (*cuMemMap)(CuDevicePtr, size_t, size_t, CuMemGenericAllocHandle, uint64_t) = nullptr;
@@ -310,6 +362,9 @@ struct CudaDriverVmmApi {
         lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) return false;
         auto sym = [&](const char* name) noexcept -> void* { return ::dlsym(lib, name); };
+        cuDeviceGet     = reinterpret_cast<decltype(cuDeviceGet)>(sym("cuDeviceGet"));
+        cuDeviceGetUuid = reinterpret_cast<decltype(cuDeviceGetUuid)>(sym("cuDeviceGetUuid_v2"));
+        if (!cuDeviceGetUuid) cuDeviceGetUuid = reinterpret_cast<decltype(cuDeviceGetUuid)>(sym("cuDeviceGetUuid"));
         cuMemImportFromShareableHandle = reinterpret_cast<decltype(cuMemImportFromShareableHandle)>(
             sym("cuMemImportFromShareableHandle"));
         cuMemAddressReserve = reinterpret_cast<decltype(cuMemAddressReserve)>(sym("cuMemAddressReserve"));
@@ -373,8 +428,10 @@ public:
         }
 
         uint32_t h_client = 0u;
-        uint32_t h_device = 0xD5410001u;
-        uint32_t h_mem    = 0xD5410002u;
+        uint32_t h_device = 0x00010001u;
+        uint32_t h_mem    = 0x00020001u;
+        bool     has_dev  = false;
+        bool     has_mem  = false;
 
         auto rm_free_obj = [&](uint32_t parent, uint32_t obj) noexcept {
             if (ctl_fd < 0 || h_client == 0u || obj == 0u) return;
@@ -385,20 +442,35 @@ public:
             (void)::ioctl(ctl_fd, _IOWR(kNvIoctlMagic, kNvEscRmFree, Nvos00Parameters), &fp);
         };
 
+        auto rm_ctrl = [&](uint32_t obj, uint32_t cmd, void* params, uint32_t params_sz) noexcept -> bool {
+            Nvos54Parameters cp{};
+            cp.hClient    = h_client;
+            cp.hObject    = obj;
+            cp.cmd        = cmd;
+            cp.flags      = 0u;
+            cp.params     = reinterpret_cast<uint64_t>(params);
+            cp.paramsSize = params_sz;
+            return (::ioctl(ctl_fd, _IOWR(kNvIoctlMagic, kNvEscRmControl, Nvos54Parameters), &cp) == 0 &&
+                    cp.status == 0u);
+        };
+
         auto cleanup_rm = [&]() noexcept {
-            rm_free_obj(h_device, h_mem);
-            rm_free_obj(h_client, h_device);
-            rm_free_obj(h_client, h_client);
+            if (has_mem) { rm_free_obj(h_device, h_mem); has_mem = false; }
+            if (has_dev) { rm_free_obj(h_client, h_device); has_dev = false; }
+            if (h_client != 0u) { rm_free_obj(h_client, h_client); h_client = 0u; }
             if (ctl_fd >= 0) {
                 ::close(ctl_fd);
                 ctl_fd = -1;
             }
         };
 
-        // 1. Allocate RM root client
+        // 1. Allocate RM root client (NV01_ROOT = 0x0)
         {
+            Nv0000AllocParams rp{};
             Nvos21Parameters ap{};
-            ap.hClass = kNv01RootClient;
+            ap.hClass      = kNv01Root;
+            ap.pAllocParms = reinterpret_cast<uint64_t>(&rp);
+            ap.paramsSize  = sizeof(rp);
             if (::ioctl(ctl_fd, _IOWR(kNvIoctlMagic, kNvEscRmAlloc, Nvos21Parameters), &ap) != 0 ||
                 ap.status != 0u || ap.hObjectNew == 0u) {
                 cleanup_rm();
@@ -408,10 +480,51 @@ public:
             h_client = ap.hObjectNew;
         }
 
-        // 2. Allocate RM device handle for target GPU
+        // 2. Attach all probed RM GPUs and resolve deviceInstance matching CUDA device UUID
+        {
+            Nv0000AttachIdsParams attach{};
+            attach.gpuIds[0] = kNv0000CtrlGpuAttachAllProbed;
+            attach.gpuIds[1] = kNv0000CtrlGpuInvalidId;
+            if (!rm_ctrl(h_client, kNv0000CtrlGpuAttachIds, &attach, sizeof(attach))) {
+                cleanup_rm();
+                if (reason_out) *reason_out = "rm_gpu_attach_failed";
+                return false;
+            }
+        }
+
+        uint32_t device_instance = static_cast<uint32_t>(std::max(0, cfg.cuda_device));
+        if (vmm_.cuDeviceGet != nullptr && vmm_.cuDeviceGetUuid != nullptr) {
+            int cu_dev = 0;
+            uint8_t target_uuid[16]{};
+            if (vmm_.cuDeviceGet(&cu_dev, std::max(0, cfg.cuda_device)) == kCudaSuccess &&
+                vmm_.cuDeviceGetUuid(target_uuid, cu_dev) == kCudaSuccess) {
+                Nv0000AttachedIdsParams attached{};
+                if (rm_ctrl(h_client, kNv0000CtrlGpuGetAttachedIds, &attached, sizeof(attached))) {
+                    for (uint32_t i = 0u; i < kNvMaxDevices; ++i) {
+                        const uint32_t gid = attached.gpuIds[i];
+                        if (gid == 0u || gid == kNv0000CtrlGpuInvalidId) continue;
+                        Nv0000UuidFromGpuIdParams ureq{};
+                        ureq.gpuId = gid;
+                        ureq.flags = kNv0000CtrlGpuUuidBinSha1;
+                        if (rm_ctrl(h_client, kNv0000CtrlGpuGetUuidFromId, &ureq, sizeof(ureq)) &&
+                            std::memcmp(ureq.gpuUuid, target_uuid, 16u) == 0) {
+                            Nv0000GpuIdInfoV2Params info{};
+                            info.gpuId = gid;
+                            if (rm_ctrl(h_client, kNv0000CtrlGpuGetIdInfoV2, &info, sizeof(info))) {
+                                device_instance = info.deviceInstance;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Allocate RM device handle (NV01_DEVICE_0)
         {
             Nv0080AllocParameters dp{};
-            dp.deviceId = static_cast<uint32_t>(std::max(0, cfg.cuda_device));
+            dp.deviceId     = device_instance;
+            dp.hClientShare = h_client;
             Nvos21Parameters ap{};
             ap.hRoot         = h_client;
             ap.hObjectParent = h_client;
@@ -421,14 +534,14 @@ public:
             ap.paramsSize    = sizeof(dp);
             if (::ioctl(ctl_fd, _IOWR(kNvIoctlMagic, kNvEscRmAlloc, Nvos21Parameters), &ap) != 0 ||
                 ap.status != 0u) {
-                h_device = 0u;
                 cleanup_rm();
                 if (reason_out) *reason_out = "rm_device_alloc_failed";
                 return false;
             }
+            has_dev = true;
         }
 
-        // 3. Allocate GB10 DISPLAY_FRM carve-out in 2 MiB hugepages via NV_ESC_RM_ALLOC
+        // 4. Allocate GB10 scanout carve-out in 2 MiB hugepages via NV_ESC_RM_ALLOC(NV01_MEMORY_SYSTEM)
         uint64_t granted = 0ULL;
         const uint32_t cache_attr2 = (cfg.cache_policy == CarveoutCachePolicy::GpuCacheableNo)
             ? kNvos32Attr2GpuCacheableNo
@@ -437,9 +550,10 @@ public:
         for (uint64_t try_bytes = req; try_bytes >= kCarveoutGranuleBytes; ) {
             NvMemoryAllocParams mp{};
             mp.owner     = 0x44533431u; // "DS41"
-            mp.type      = kNvos32TypePrimary;
-            mp.attr      = kNvos32AttrPageSizeHuge | kNvos32AttrLocationVidmem;
-            mp.attr2     = kNvos32Attr2IsoYes | kNvos32Attr2PageSizeHuge2Mb | cache_attr2;
+            mp.type      = kNvos32TypeImage;
+            mp.flags     = kNvos32AllocFlagsAlignForce;
+            mp.attr      = kNvos32AttrScanout;
+            mp.attr2     = kNvos32Attr2ScanoutBase | cache_attr2;
             mp.size      = try_bytes;
             mp.alignment = kCarveoutGranuleBytes;
 
@@ -454,6 +568,7 @@ public:
             if (::ioctl(ctl_fd, _IOWR(kNvIoctlMagic, kNvEscRmAlloc, Nvos21Parameters), &ap) == 0 &&
                 ap.status == 0u) {
                 granted = try_bytes;
+                has_mem = true;
                 break;
             }
             if (!cfg.allow_partial) break;
@@ -462,37 +577,36 @@ public:
         }
 
         if (granted == 0ULL) {
-            h_mem = 0u;
             cleanup_rm();
             if (reason_out) *reason_out = "rm_display_carveout_alloc_unavailable";
             return false;
         }
 
-        // 4. Export RM memory object to shareable POSIX FD
-        int share_fd = -1;
+        // 5. Export RM memory object to shareable POSIX FD (`NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD`)
+        int share_fd = ::open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
+        if (share_fd < 0) {
+            cleanup_rm();
+            if (reason_out) *reason_out = "rm_export_fd_open_failed";
+            return false;
+        }
         {
             Nv0000OsUnixExportObjectToFdParams ep{};
-            ep.object.type    = 0u; // RM object
-            ep.object.hObject = h_mem;
-            ep.fd             = -1;
+            ep.type    = kNv0000CtrlOsUnixExportTypeRm;
+            ep.hDevice = h_device;
+            ep.hParent = h_device;
+            ep.hObject = h_mem;
+            ep.fd      = share_fd;
+            ep.flags   = 0u;
 
-            Nvos54Parameters cp{};
-            cp.hClient    = h_client;
-            cp.hObject    = h_client;
-            cp.cmd        = kNv0000CtrlOsUnixExportFd;
-            cp.params     = reinterpret_cast<uint64_t>(&ep);
-            cp.paramsSize = sizeof(ep);
-
-            if (::ioctl(ctl_fd, _IOWR(kNvIoctlMagic, kNvEscRmControl, Nvos54Parameters), &cp) != 0 ||
-                cp.status != 0u || ep.fd < 0) {
+            if (!rm_ctrl(h_client, kNv0000CtrlOsUnixExportObjFd, &ep, sizeof(ep))) {
+                ::close(share_fd);
                 cleanup_rm();
                 if (reason_out) *reason_out = "rm_export_fd_failed";
                 return false;
             }
-            share_fd = ep.fd;
         }
 
-        // 5. Import into CUDA Driver VMM, reserve 2 MiB-aligned VA, map, and grant device RW access
+        // 6. Import into CUDA Driver VMM, reserve 2 MiB-aligned VA, map, and grant device RW access
         CuMemGenericAllocHandle vmm_handle = 0ULL;
         CuDevicePtr va = 0ULL;
         const CuResult r_imp = vmm_.cuMemImportFromShareableHandle(
@@ -773,6 +887,16 @@ void Gb10DisplayCarveoutPool::release() noexcept {
     cacheable_cursor_   = 0ULL;
     uncacheable_cursor_ = 0ULL;
     status_reason_      = "released";
+}
+
+void Gb10DisplayCarveoutPool::detach_for_quarantine() noexcept {
+    // Quarantined teardown: GPU DMA may still reference mapped VMM pages.
+    // Drop handles without unmapping so ~Gb10DisplayCarveoutPool() never faults the GPU.
+    cacheable_          = DisplayCarveoutRegion{};
+    uncacheable_        = DisplayCarveoutRegion{};
+    cacheable_cursor_   = 0ULL;
+    uncacheable_cursor_ = 0ULL;
+    status_reason_      = "quarantined";
 }
 
 bool Gb10DisplayCarveoutPool::suballocate(

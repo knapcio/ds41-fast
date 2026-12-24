@@ -223,6 +223,16 @@ struct Tp2ReclamationPolicy {
         return p;
     }
 
+    static constexpr Tp2ReclamationPolicy wave_b_mode_a() noexcept {
+        Tp2ReclamationPolicy p = v2_recommended();
+        p.vision_mode          = VisionMode::ExternalOnDemand;               // +1,137 MiB (Vision 100% ON via NVMe reload)
+        p.display_carveout_mib = ds41::gb10_carveout::kDefaultCarveoutMiB;   // +1,968 MiB outside Linux MemTotal
+        p.nvme_staging_mib     = 216ULL;                                     // 24 x 9.000 MiB (+360 MiB vs 64 slots)
+        p.floor_mib            = 4608ULL;                                    // 4.50 GiB free headroom floor
+        p.expert_slot_bytes    = kTp2ExpertStreamSlotBytes;                  // 9.000 MiB Mode A cudaMalloc
+        return p;
+    }
+
     static constexpr Tp2ReclamationPolicy from_preset(BudgetPreset preset) noexcept {
         switch (preset) {
             case BudgetPreset::V0Naive:               return v0_naive();
@@ -246,6 +256,20 @@ inline bool resolve_z2b_mxfp8_for_world(int world_size, const char* env_override
 
 inline bool env_z2b_mxfp8_for_world(int world_size) noexcept {
     return resolve_z2b_mxfp8_for_world(world_size, std::getenv("DS41_Z2B_MXFP8"));
+}
+
+// TP=2 default Vision mode is ExternalOnDemand (0 MiB resident during text decode/prefill,
+// 100% Vision ON via SHA-256-verified NVMe reload + 60s idle unload) unless explicitly
+// disabled via DS41_TP2_VISION_OFFLOAD=0; TP=3/TP=4 keep VisionMode::Replicated.
+inline VisionMode resolve_default_vision_mode_for_world(
+    int world_size,
+    const char* env_override = nullptr
+) noexcept {
+    if (ds41::vision_offload::resolve_tp2_vision_offload_enabled(
+            world_size, /*budget_requests_offload=*/(world_size == kTp2WorldSize), env_override)) {
+        return VisionMode::ExternalOnDemand;
+    }
+    return VisionMode::Replicated;
 }
 
 inline uint64_t resolve_tp2_min_free_mib_from_env() noexcept {
@@ -473,7 +497,8 @@ inline Tp2BudgetApproval approve_tp2_moe_budget(
     uint64_t observed_mem_avail_mib,
     bool has_mem_avail,
     uint64_t expert_slot_bytes = kTp2ExpertStreamSlotBytes,
-    uint64_t min_floor_mib = kTp2AbsMinFreeRamMiB
+    uint64_t min_floor_mib = kTp2AbsMinFreeRamMiB,
+    uint64_t carveout_backed_mib = 0ULL
 ) noexcept {
     Tp2BudgetApproval out{};
     out.effective_floor_mib    = std::max<uint64_t>(kTp2AbsMinFreeRamMiB, min_floor_mib);
@@ -500,8 +525,9 @@ inline Tp2BudgetApproval approve_tp2_moe_budget(
         return out;
     }
 
-    const uint64_t headroom_bytes = (observed_mem_avail_mib - out.effective_floor_mib) * kMiB;
-    const uint64_t live_cap_slots = headroom_bytes / expert_slot_bytes;
+    const uint64_t linux_headroom_mib = observed_mem_avail_mib - out.effective_floor_mib;
+    const uint64_t total_headroom_bytes = (linux_headroom_mib + carveout_backed_mib) * kMiB;
+    const uint64_t live_cap_slots = total_headroom_bytes / expert_slot_bytes;
     const uint64_t target_slots   = std::min<uint64_t>(
         budget.max_total_resident_slots,
         std::min<uint64_t>(live_cap_slots, static_cast<uint64_t>(kTp2NumLayers) * kTp2MaxLayerCap));
@@ -513,9 +539,10 @@ inline Tp2BudgetApproval approve_tp2_moe_budget(
     }
 
     const uint64_t alloc_mib = mib_ceil(target_slots * expert_slot_bytes);
-    if (observed_mem_avail_mib < out.effective_floor_mib + alloc_mib) {
+    const uint64_t linux_alloc_mib = (alloc_mib > carveout_backed_mib) ? (alloc_mib - carveout_backed_mib) : 0ULL;
+    if (observed_mem_avail_mib < out.effective_floor_mib + linux_alloc_mib) {
         // Trim slots down by ceiling rounding difference if needed
-        const uint64_t safe_bytes = (observed_mem_avail_mib - out.effective_floor_mib) * kMiB;
+        const uint64_t safe_bytes = (linux_headroom_mib + carveout_backed_mib) * kMiB;
         const uint64_t safe_slots = safe_bytes / expert_slot_bytes;
         if (safe_slots < min_total_slots) {
             out.reason = "insufficient_headroom_after_rounding";
@@ -527,13 +554,16 @@ inline Tp2BudgetApproval approve_tp2_moe_budget(
     }
 
     const uint64_t final_alloc_mib = mib_ceil(static_cast<uint64_t>(out.approved_total_slots) * expert_slot_bytes);
-    if (observed_mem_avail_mib < out.effective_floor_mib + final_alloc_mib) {
+    const uint64_t final_linux_alloc_mib = (final_alloc_mib > carveout_backed_mib)
+        ? (final_alloc_mib - carveout_backed_mib)
+        : 0ULL;
+    if (observed_mem_avail_mib < out.effective_floor_mib + final_linux_alloc_mib) {
         out.approved_total_slots = 0u;
         out.reason = "floor_breach_rejected";
         return out;
     }
 
-    out.post_alloc_free_mib = observed_mem_avail_mib - final_alloc_mib;
+    out.post_alloc_free_mib = observed_mem_avail_mib - final_linux_alloc_mib;
     out.approved_avg_cap    = out.approved_total_slots / static_cast<uint32_t>(kTp2NumLayers);
     out.approved            = true;
     out.reason              = "approved";

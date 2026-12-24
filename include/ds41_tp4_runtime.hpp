@@ -30,6 +30,7 @@
 //          FP64 Philox4x32 Gumbel-Max sampling!
 // ============================================================================
 
+#include "ds41_gb10_display_carveout.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_experts_format.hpp"
@@ -50,12 +51,16 @@ namespace ds41::runtime::tp2_stage_a {
 
 inline constexpr uint32_t kDefaultAvgCap                = 267u; // ~69.5% residency across 40 layers (~93.9 GiB)
 inline constexpr uint32_t kDefaultPrefillBankSlots      = 16u;  // Stage A default (2 x 16 x 9 MiB = 288 MiB)
-inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // Mode B default: 2 x 8 x 9 MiB = 144 MiB (reclaims 144 MiB)
-inline constexpr uint32_t kDefaultStagingSlots          = ds41::tp2::kDefaultDemandStaging; // 64 x 9 MiB = 576 MiB (Mode A)
+inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // 2 x 8 x 9 MiB = 144 MiB (reclaims 144 MiB)
+inline constexpr uint32_t kDefaultModeAStagingSlots     = 64u;  // 64 x 9 MiB = 576 MiB (covers M<=10 worst-case 60 misses: all C=1 + c1_opt_tree!)
+inline constexpr uint32_t kMinModeAStagingSlots         = 8u;   // Minimum Mode A staging ring (>= top-6 single-token miss)
+inline constexpr uint32_t kMaxModeAStagingSlots         = 96u;  // Maximum Mode A staging ring (864 MiB < 1 GiB)
+inline constexpr uint32_t kDefaultStagingSlots          = kDefaultModeAStagingSlots; // Mode A default: 64 slots (576 MiB)
 inline constexpr uint32_t kDefaultModeBStagingSlots     = 1u;   // 1 x 9 MiB in Mode B (direct-to-resident; reclaims 567 MiB!)
 inline constexpr int      kDefaultPartialsMaxM          = 2048; // Fallback when DS41_PF_SCRATCH=0 (240 MiB cap)
 inline constexpr int      kDefaultModeBPartialsMaxM     = 64;   // 64 x 6 x 5120 x 4 B = 7.5 MiB when prefill reuses d_pf_scratch_arena_ (reclaims 232.5 MiB!)
 inline constexpr uint64_t kDefaultMinFreeRamFloorMiB    = 3072ULL; // 3 GiB hard OS/driver floor
+inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 4608ULL; // 4.5 GiB safe free-RAM target for DS41_TP2_AVG_CAP=auto
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
 // sibling `.ds41` -> `.experts.bin` substitution.
@@ -112,11 +117,91 @@ inline uint32_t resolve_clamped_u32_env(
     return static_cast<uint32_t>(v);
 }
 
+// Resolves `DS41_TP2_POOL_MODE`:
+//   - Default / "cuda_malloc" / "mode_a" / "hybrid": Mode A (`HybridCudaMallocHostNuma`, 234.5 GB/s hot tier)
+//   - "host_numa" / "mode_b" / "direct_vmm" / "vmm": Mode B (`DirectHostNumaVmm`, clean fallback)
+inline ds41::tp2::PoolBackingMode resolve_tp2_pool_mode(const char* env_pool_mode = nullptr) noexcept {
+    if (!env_pool_mode || env_pool_mode[0] == '\0') {
+        return ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+    }
+    if (std::strcmp(env_pool_mode, "host_numa") == 0 ||
+        std::strcmp(env_pool_mode, "HOST_NUMA") == 0 ||
+        std::strcmp(env_pool_mode, "mode_b") == 0 ||
+        std::strcmp(env_pool_mode, "MODE_B") == 0 ||
+        std::strcmp(env_pool_mode, "modeb") == 0 ||
+        std::strcmp(env_pool_mode, "vmm") == 0 ||
+        std::strcmp(env_pool_mode, "direct_vmm") == 0 ||
+        std::strcmp(env_pool_mode, "direct_host_numa_vmm") == 0 ||
+        std::strcmp(env_pool_mode, "b") == 0 ||
+        std::strcmp(env_pool_mode, "B") == 0 ||
+        std::strcmp(env_pool_mode, "0") == 0) {
+        return ds41::tp2::PoolBackingMode::DirectHostNumaVmm;
+    }
+    return ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+}
+
+inline bool is_tp2_avg_cap_auto(const char* env_avg_cap) noexcept {
+    if (!env_avg_cap || env_avg_cap[0] == '\0') return false;
+    return std::strcmp(env_avg_cap, "auto") == 0 || std::strcmp(env_avg_cap, "AUTO") == 0;
+}
+
 inline uint32_t resolve_tp2_avg_cap(
     const char* env_avg_cap = nullptr,
     uint32_t default_avg_cap = kDefaultAvgCap
 ) noexcept {
+    if (is_tp2_avg_cap_auto(env_avg_cap)) {
+        return std::clamp(default_avg_cap, 1u, ds41::tp2::kNumExperts);
+    }
     return resolve_clamped_u32_env(env_avg_cap, default_avg_cap, 1u, ds41::tp2::kNumExperts);
+}
+
+inline uint32_t compute_auto_tp2_avg_cap(
+    uint64_t avail_mib,
+    uint64_t min_free_ram_mib,
+    uint64_t aux_bytes,
+    uint64_t carveout_backed_bytes,
+    uint64_t slot_bytes,
+    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB,
+    uint32_t fallback_avg_cap = kDefaultAvgCap
+) noexcept {
+    if (avail_mib == 0ULL) {
+        return std::clamp(fallback_avg_cap, 1u, ds41::tp2::kNumExperts);
+    }
+    const uint64_t eff_floor_mib = std::max<uint64_t>(
+        kDefaultMinFreeRamFloorMiB, std::max<uint64_t>(min_free_ram_mib, target_headroom_mib));
+    const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t linux_budget_mib = (avail_mib > eff_floor_mib + aux_mib)
+        ? (avail_mib - eff_floor_mib - aux_mib)
+        : 0ULL;
+    const uint64_t total_budget_bytes = (linux_budget_mib << 20) + carveout_backed_bytes;
+    const uint64_t per_avg_cap_bytes =
+        static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
+    uint32_t cap = static_cast<uint32_t>(total_budget_bytes / per_avg_cap_bytes);
+    if (cap > ds41::tp2::kNumExperts) cap = ds41::tp2::kNumExperts;
+    return cap;
+}
+
+inline uint64_t plan_carveout_resident_bytes(
+    const std::array<uint32_t, ds41::tp2::kNumLayers>& caps,
+    uint64_t slot_bytes,
+    uint64_t carveout_remaining_bytes,
+    uint64_t alignment = ds41::gb10_carveout::kCarveoutDefaultSubAlign
+) noexcept {
+    if (carveout_remaining_bytes == 0ULL || slot_bytes == 0ULL) return 0ULL;
+    if (alignment == 0ULL || (alignment & (alignment - 1ULL)) != 0ULL) return 0ULL;
+    uint64_t cursor = 0ULL;
+    uint64_t backed = 0ULL;
+    for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
+        const uint64_t layer_bytes = static_cast<uint64_t>(caps[l]) * slot_bytes;
+        if (layer_bytes == 0ULL) continue;
+        const uint64_t aligned = ds41::gb10_carveout::align_up_pow2(cursor, alignment);
+        if (aligned < cursor || aligned > carveout_remaining_bytes) continue;
+        if (layer_bytes <= carveout_remaining_bytes - aligned) {
+            cursor = aligned + layer_bytes;
+            backed += layer_bytes;
+        }
+    }
+    return backed;
 }
 
 inline uint32_t resolve_tp2_prefill_bank_slots(
@@ -131,6 +216,18 @@ inline uint32_t resolve_tp2_staging_slots(
     uint32_t default_slots = kDefaultStagingSlots
 ) noexcept {
     return resolve_clamped_u32_env(env_slots, default_slots, 1u, ds41::tp2::kMaxInlinePromotions);
+}
+
+inline uint32_t resolve_tp2_staging_slots_for_mode(
+    ds41::tp2::PoolBackingMode mode,
+    const char* env_slots = nullptr
+) noexcept {
+    if (mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) {
+        return resolve_clamped_u32_env(
+            env_slots, kDefaultModeAStagingSlots, kMinModeAStagingSlots, kMaxModeAStagingSlots);
+    }
+    return resolve_clamped_u32_env(
+        env_slots, kDefaultModeBStagingSlots, 1u, ds41::tp2::kMaxInlinePromotions);
 }
 
 inline bool compute_stage_a_layer_caps(
@@ -170,12 +267,17 @@ inline bool check_tp2_mem_budget(
     uint64_t slot_bytes,
     uint32_t requested_avg_cap,
     uint32_t* out_recommended_avg_cap = nullptr,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    uint64_t carveout_backed_bytes = 0ULL
 ) {
     if (out_recommended_avg_cap) *out_recommended_avg_cap = requested_avg_cap;
     if (avail_mib == 0ULL) return true; // /proc/meminfo unavailable (e.g. non-Linux host tests)
     const uint64_t floor_mib = std::max<uint64_t>(min_free_ram_mib, kDefaultMinFreeRamFloorMiB);
-    const uint64_t need_bytes = resident_bytes + aux_bytes;
+    // Display carve-out resides in physical LPDDR5X outside Linux MemTotal; subtract it from Linux RAM pressure!
+    const uint64_t linux_resident_bytes = (resident_bytes > carveout_backed_bytes)
+        ? (resident_bytes - carveout_backed_bytes)
+        : 0ULL;
+    const uint64_t need_bytes = linux_resident_bytes + aux_bytes;
     const uint64_t need_mib = (need_bytes + (1ULL << 20) - 1ULL) >> 20;
     if (avail_mib >= floor_mib + need_mib) {
         return true;
@@ -186,7 +288,8 @@ inline bool check_tp2_mem_budget(
         : 0ULL;
     const uint64_t per_avg_cap_bytes =
         static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
-    uint32_t rec = static_cast<uint32_t>((budget_res_mib << 20) / per_avg_cap_bytes);
+    const uint64_t total_budget_res_bytes = (budget_res_mib << 20) + carveout_backed_bytes;
+    uint32_t rec = static_cast<uint32_t>(total_budget_res_bytes / per_avg_cap_bytes);
     if (rec > ds41::tp2::kNumExperts) rec = ds41::tp2::kNumExperts;
     if (out_recommended_avg_cap) *out_recommended_avg_cap = rec;
     if (err_out) {
@@ -311,6 +414,118 @@ inline bool check_tp2_faulted(
         return true;
     }
     return false;
+}
+
+// Builds the fixed-buffer registration list for Mode A (`HybridCudaMallocHostNuma`):
+//   - [0]: demand staging ring (`HOST_NUMA`, <= 1 GiB)
+//   - [1]: 4 KiB mod-8 dummy pad buffer
+// Resident expert slabs live in `cudaMalloc` (or GB10 Display Carve-Out VMM) and are NOT
+// registered with `io_uring_register_buffers`.
+inline constexpr uint16_t kModeAStagingBufIdx = 0u;
+inline constexpr uint16_t kModeAPadBufIdx     = 1u;
+
+inline bool build_mode_a_registered_buffers(
+    const ds41::tp2::Tp2HostNumaSlab& staging_slab,
+    const ds41::tp2::Tp2HostNumaSlab& pad_slab,
+    std::vector<ds41::tp2::RegisteredBufDesc>& out_bufs
+) {
+    out_bufs.clear();
+    if (!staging_slab || !pad_slab) return false;
+    out_bufs.reserve(2u);
+    out_bufs.push_back(ds41::tp2::RegisteredBufDesc{
+        const_cast<void*>(staging_slab.data()), staging_slab.requested_bytes()});
+    out_bufs.push_back(ds41::tp2::RegisteredBufDesc{
+        const_cast<void*>(pad_slab.data()), pad_slab.requested_bytes()});
+    return ds41::tp2::validate_registered_buffers(out_bufs);
+}
+
+// Populates Mode A (`HybridCudaMallocHostNuma`) initial resident experts (`disk_slot < cap[L]`)
+// by reading batches (`<= demand_staging_slots`) into `demand_staging_base` via `io_uring`,
+// copying each slot to its `cudaMalloc` / carve-out resident destination via `copy_to_resident`
+// (`cudaMemcpyHostToDevice` on GPU or `std::memcpy` in host-only unit tests), publishing
+// `hot_slot_ptrs` in `Tp2SplitSlotTable`, and computing the exact lockstep startup digest!
+template <typename CopyToResidentFn>
+inline bool preload_mode_a_residency_from_expb(
+    const ds41::tp2::Ds41ExpbIndex& expb_idx,
+    const std::array<uint32_t, ds41::tp2::kNumLayers>& layer_caps,
+    uint32_t prefill_chunk_m,
+    ds41::tp2::Tp2NvmeUringEngine& uring,
+    const ds41::tp2::Tp2PoolBacking& backing,
+    ds41::tp2::Tp2SplitSlotTable& split_table,
+    ds41::tp2::Tp2ExpertCacheDir& cache_dir,
+    uint64_t& out_residency_digest_u64,
+    CopyToResidentFn&& copy_to_resident,
+    std::string* err_out = nullptr
+) {
+    out_residency_digest_u64 = 0ULL;
+    if (!expb_idx.valid() ||
+        backing.mode != ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma ||
+        !backing.demand_staging_base ||
+        backing.demand_staging_slots == 0u) {
+        if (err_out) *err_out = "invalid Mode A preload arguments";
+        return false;
+    }
+
+    ds41::tp2::Tp2ExpertCacheConfig ccfg{};
+    ccfg.has_explicit_layer_caps = true;
+    ccfg.explicit_layer_caps     = layer_caps;
+    ccfg.nonuniform_caps         = true;
+    ccfg.policy                  = ds41::tp2::EvictionPolicy::DecayingLfu;
+    ccfg.backing_mode            = ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+    ccfg.prefill_chunk_m         = prefill_chunk_m;
+    ccfg.expert_slot_bytes       = expb_idx.hdr.blob_stride_bytes;
+    ccfg.boot_meta_digest        = compute_expb_boot_meta_digest(expb_idx);
+
+    if (!cache_dir.init_from_expb(ccfg, expb_idx)) {
+        if (err_out) *err_out = "Tp2ExpertCacheDir::init_from_expb failed (Mode A)";
+        return false;
+    }
+
+    split_table.clear();
+    const uint32_t max_batch = std::min<uint32_t>(backing.demand_staging_slots, 16u);
+    std::vector<ds41::tp2::ExpertReadOp> ops(max_batch);
+
+    for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
+        const uint32_t cap = cache_dir.layer_cap(l);
+        for (uint32_t s = 0u; s < cap; ) {
+            const uint32_t batch = std::min<uint32_t>(max_batch, cap - s);
+            for (uint32_t i = 0u; i < batch; ++i) {
+                const uint32_t slot = s + i;
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                uint8_t* stage_dst  = backing.demand_staging_ptr(i);
+                uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
+                if (!stage_dst || !res_dst || eid >= ds41::tp2::kNumExperts) {
+                    if (err_out) *err_out = "Mode A staging or resident slot pointer missing during preload";
+                    return false;
+                }
+                ops[i].file_offset = expb_idx.byte_offset_of[l][eid];
+                ops[i].dst         = stage_dst;
+                ops[i].byte_len    = static_cast<uint32_t>(expb_idx.hdr.blob_stride_bytes);
+                ops[i].buf_index   = backing.demand_staging_buf_idx;
+                ops[i].slot_tag    = slot;
+            }
+            if (!uring.read_experts_sync(ops.data(), batch, ds41::tp2::IoPriority::DemandMiss)) {
+                if (err_out) *err_out = "Mode A initial NVMe expert preload read failed";
+                return false;
+            }
+            for (uint32_t i = 0u; i < batch; ++i) {
+                const uint32_t slot    = s + i;
+                const uint16_t eid     = expb_idx.eid_of_disk_slot[l][slot];
+                uint8_t*       res_dst = backing.resident_slot_ptr(l, slot);
+                const uint8_t* stg_src = backing.demand_staging_ptr(i);
+                if (!copy_to_resident(res_dst, stg_src, static_cast<size_t>(expb_idx.hdr.blob_stride_bytes))) {
+                    if (err_out) *err_out = "Mode A host-to-device preload copy failed";
+                    return false;
+                }
+                split_table.publish_hot(l, eid, res_dst, static_cast<int32_t>(slot));
+            }
+            s += batch;
+        }
+    }
+
+    ds41::tp2::abi_host_to_gpu_dma_fence();
+    out_residency_digest_u64 = cache_dir.startup_digest_u64();
+    return out_residency_digest_u64 != 0ULL;
 }
 
 // Builds the fixed-buffer registration list for Mode B (`DirectHostNumaVmm`):
@@ -4840,9 +5055,10 @@ private:
         return true;
     }
 
-    // WORLD=2 Stage A NVMe Expert Offload (Mode B Direct-to-HOST_NUMA VMM)
+    // WORLD=2 NVMe Expert Offload (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_tp2_nvme_offload(std::string* err_out);
     void destroy_tp2_nvme_offload(bool preserve_gpu_bufs) noexcept;
+    bool init_tp2_display_carveout(int cuda_device) noexcept;
     bool run_tp2_offload_moe_routed(
         int layer_id,
         int M,
@@ -4861,6 +5077,24 @@ private:
         std::string* err_out
     );
 
+    bool tp2_decode_split_eligible(int M) const noexcept {
+        if (!tp2_offload_active_ || M <= 0 || M > tp2_partials_max_m_) return false;
+        if (static_cast<uint64_t>(M) * 6ULL > static_cast<uint64_t>(tp2_cache_dir_.min_layer_cap())) {
+            return false;
+        }
+        const bool is_mode_a_pool =
+            (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
+        if (is_mode_a_pool) {
+            const uint64_t mode_a_stage_cap = std::min<uint64_t>(
+                static_cast<uint64_t>(tp2_staging_slots_),
+                static_cast<uint64_t>(ds41::tp2::kTp2DoorbellMaxPromotions));
+            if (static_cast<uint64_t>(M) * 6ULL > mode_a_stage_cap) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool     tp2_offload_active_      = false;
     bool     tp2_decode_active_flag_  = false;
     int      tp2_experts_fd_          = -1;
@@ -4868,7 +5102,14 @@ private:
     uint64_t tp2_step_id_             = 1ULL;
     int      tp2_partials_max_m_      = 0;
     uint32_t tp2_prefill_bank_slots_  = tp2_stage_a::kDefaultModeBPrefillBankSlots;
-    uint32_t tp2_staging_slots_       = tp2_stage_a::kDefaultModeBStagingSlots;
+    uint32_t tp2_staging_slots_       = tp2_stage_a::kDefaultModeAStagingSlots;
+    ds41::tp2::PoolBackingMode                   tp2_pool_mode_ = ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+    std::array<uint8_t*, kNumLayers>             tp2_resident_cuda_ptrs_{};
+    std::array<bool, kNumLayers>                 tp2_resident_from_carveout_{};
+    ds41::gb10_carveout::Gb10DisplayCarveoutPool tp2_display_carveout_{};
+    bool                                         tp2_carveout_probed_         = false;
+    uint64_t                                     tp2_carveout_resident_bytes_ = 0ULL;
+    std::vector<const void*>                     tp2_carveout_ptrs_;
     tp2_stage_a::Tp2EwmaTracker tp2_ewma_{};
 
     ds41::tp2::Ds41ExpbIndex tp2_expb_index_{};

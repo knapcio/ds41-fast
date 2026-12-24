@@ -247,33 +247,36 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
     auto* const slot_tbl_bytes = reinterpret_cast<uint8_t*>(tp2_slot_table_dev_);
     const size_t layer_ptr_off = static_cast<size_t>(layer_id) * ds41::tp2::kTp2DoorbellNumExperts * sizeof(const uint8_t*);
     const size_t layer_i32_off = static_cast<size_t>(layer_id) * ds41::tp2::kTp2DoorbellNumExperts * sizeof(int32_t);
-    const uint8_t* const* const d_hot_ptrs = reinterpret_cast<const uint8_t* const*>(
+    const uint8_t** const d_hot_ptrs_mut = reinterpret_cast<const uint8_t**>(
         slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, hot_slot_ptrs) + layer_ptr_off);
+    const uint8_t* const* const d_hot_ptrs = static_cast<const uint8_t* const*>(d_hot_ptrs_mut);
+    int32_t* const d_hot_slots_mut = reinterpret_cast<int32_t*>(
+        slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, hot_slot_ids) + layer_i32_off);
     const uint8_t** const d_cold_ptrs_mut = reinterpret_cast<const uint8_t**>(
         slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, cold_staging_ptrs) + layer_ptr_off);
     int32_t* const d_cold_slots_mut = reinterpret_cast<int32_t*>(
         slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, cold_staging_slots) + layer_i32_off);
 
     const bool use_decode_split =
-        !sp_active && !force_prefill_kernels &&
-        (M > 0 && M <= tp2_partials_max_m_) &&
-        (static_cast<uint64_t>(M) * 6ULL <= static_cast<uint64_t>(tp2_cache_dir_.min_layer_cap()));
+        !sp_active && !force_prefill_kernels && tp2_decode_split_eligible(M);
 
     if (use_decode_split) {
-        // Mode B Decode / Verify Split-MoE Pipeline (0-ULP guaranteed):
-        //   Step 0: Partition active experts into hot/cold & ring Tp2DoorbellAbi (fire-and-forget on all-hot LRU).
-        //   Phase A: GPU computes hot resident experts while CPU Tp2NvmeProxy fetches cold misses via io_uring.
-        //   Wait:   rt_tp2_wait_cold_kernel spins on done_seq with watchdog fail-closed poisoning.
-        //   Phase B: GPU computes cold experts directly from Mode B HOST_NUMA VMM pointers (zero staging copy).
-        //   Phase C: ONE canonical ascending-slot FP32 combine (+ shared expert), zeroing output on fault.
-        //   Cleanup: Clear transient cold_staging_ptrs & advance promo_done_seq.
+        // Wave B2 Decode / Verify Split-MoE Pipeline (0-ULP guaranteed, 100% CUDA-Graph safe):
+        //   - Shared expert (`shared_w1w3` + `shared_w2`) is already running asynchronously on `s_aux_`
+        //     and joins via `finish_shared()` AFTER cold W2 completes (right before Phase C combine).
+        //   - Step 0: Fused 1-CTA hot/cold CSR partition + `d_hot_active_ptrs_` populate + Tp2DoorbellAbi ring.
+        //   - Phase A: GPU computes hot resident experts (`M_TILE=32` W13 when M >= 12) while CPU proxy fetches cold.
+        //   - Phase B: Role-Major W13->W2 pipelined wait + cold compute (`M_TILE=32` W13 when M >= 12).
+        //   - Phase C + Epilogue: Canonical ascending-slot FP32 combine (+ shared expert), overlapped on `s_aux_`
+        //     in Mode A with 16-CTA GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
+        //     + `hot_slot_ptrs`/`hot_slot_ids` publish + sparse cold staging clear + `promo_done_seq` release!
         const uint32_t doorbell_flags = tp2_decode_doorbell_flags_;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_split_hot_cold_csr(
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_slot_, d_num_active,
                 d_hot_ptrs, d_cold_ptrs_mut,
                 d_tp2_hot_ei_map_, d_tp2_cold_ei_map_, d_tp2_cold_eids_,
                 d_tp2_num_hot_, d_tp2_num_cold_, d_tp2_num_misses_, d_tp2_wait_req_,
-                d_tp2_tok_cold_mask_, d_tp2_work_ctrs_,
+                /*d_tok_cold_mask=*/nullptr, d_tp2_work_ctrs_,
                 tp2_doorbell_dev_, d_tp2_req_seq_,
                 M, static_cast<uint32_t>(layer_id),
                 ds41::tp2::kTp2PhaseDecodeSplit, /*bank_half=*/0u, tp2_step_id_,
@@ -321,32 +324,66 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 return false;
             }
         }
+        // Join async shared_expert (`s_aux_`) AFTER cold W2 finishes and RIGHT BEFORE Phase C combine!
         if (!finish_shared()) return false;
-        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
-                run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
-                M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
-                "tp2 canonical_combine_f32", err_out)) {
-            return false;
-        }
-        // Stage B W4 (MiaAI-Lab 0030/0038/0110, Apache-2.0): discard dead intermediate MoE
-        // SwiGLU FP8/scale scratch from GB10 L2 after final W2 read (sm_120+ guarded, 0-ULP).
+
+        // Wave B2: Mode A (`HybridCudaMallocHostNuma`) promotes via 16-CTA GPU D2D publishing
+        // `hot_slot_ptrs`/`hot_slot_ids`, and folds both dead-scratch L2 discards (`d_moe_act_fp8_`
+        // + `d_moe_act_sc_`, saving 2 launches/layer = 80 launches/step!). In Mode A, overlap the
+        // epilogue on `s_aux_` concurrently with `canonical_combine_f32` (intra-layer fork/join).
+        const bool is_mode_a =
+            (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
+        const auto promo_cfg = ds41::tp2_split_moe::plan_tp2_promote_launch(
+            is_mode_a,
+            s_aux_ != nullptr,
+            tp2_pf_bank_ev_[0] != nullptr && tp2_pf_bank_ev_[1] != nullptr);
         const size_t dead_act_bytes = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank);
         const size_t dead_sc_bytes  = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank / 32);
-        if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_fp8_, dead_act_bytes, stream_),
-                        "tp2 discard dead moe_act_fp8 L2", err_out) ||
-            !check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_sc_, dead_sc_bytes, stream_),
-                        "tp2 discard dead moe_act_sc L2", err_out)) {
-            return false;
-        }
-        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_promote_staging_to_resident(
-                tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_, tp2_gpu_fault_dev_,
-                /*hot_slot_ptrs=*/nullptr, d_cold_ptrs_mut, d_tp2_promo_barrier_,
-                static_cast<uint32_t>(layer_id), stream_,
-                ds41::tp2_split_moe::kTp2SlotStrideBytes, /*grid_ctas=*/1,
-                /*hot_slot_ids=*/nullptr, d_cold_slots_mut,
-                d_tp2_cold_eids_, d_tp2_num_cold_),
-                "tp2 release_cold_staging", err_out)) {
-            return false;
+
+        auto launch_promote_and_discard = [&](cudaStream_t promo_stream) -> bool {
+            return check_cuda(ds41::tp2_split_moe::launch_tp2_promote_staging_to_resident(
+                    tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_, tp2_gpu_fault_dev_,
+                    promo_cfg.is_mode_a ? d_hot_ptrs_mut : nullptr,
+                    d_cold_ptrs_mut, d_tp2_promo_barrier_,
+                    static_cast<uint32_t>(layer_id), promo_stream,
+                    ds41::tp2_split_moe::kTp2SlotStrideBytes, promo_cfg.grid_ctas,
+                    promo_cfg.is_mode_a ? d_hot_slots_mut : nullptr,
+                    d_cold_slots_mut,
+                    d_tp2_cold_eids_, d_tp2_num_cold_,
+                    d_moe_act_fp8_, dead_act_bytes,
+                    d_moe_act_sc_, dead_sc_bytes),
+                    "tp2 release_cold_staging_and_discard_l2", err_out);
+        };
+
+        if (promo_cfg.overlap_on_aux) {
+            if (!check_cuda(cudaEventRecord(tp2_pf_bank_ev_[0], stream_), "tp2 promo fork record", err_out) ||
+                !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_pf_bank_ev_[0], 0), "tp2 promo fork wait", err_out)) {
+                return false;
+            }
+            aux_stream_used_ = true;
+            if (!launch_promote_and_discard(s_aux_) ||
+                !check_cuda(cudaEventRecord(tp2_pf_bank_ev_[1], s_aux_), "tp2 promo done record", err_out)) {
+                return false;
+            }
+            if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
+                    run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
+                    M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
+                    "tp2 canonical_combine_f32", err_out)) {
+                return false;
+            }
+            if (!check_cuda(cudaStreamWaitEvent(stream_, tp2_pf_bank_ev_[1], 0), "tp2 promo join wait", err_out)) {
+                return false;
+            }
+        } else {
+            if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
+                    run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
+                    M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_),
+                    "tp2 canonical_combine_f32", err_out)) {
+                return false;
+            }
+            if (!launch_promote_and_discard(stream_)) {
+                return false;
+            }
         }
         return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed decode", err_out);
     }

@@ -21,6 +21,8 @@
 #endif
 
 #include "ds41_prefill_slice.hpp"
+#include "ds41_tp2_prefill_plan.hpp"
+#include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
 
 #include <algorithm>
@@ -504,6 +506,454 @@ static void test_source_wiring_contracts() {
     CHECK(ps.find("live_bytes_bound_overlap(") != std::string::npos);
     CHECK(ps.find("active_decode_chunk_cap = 16384;") != std::string::npos);
     CHECK(s27.find("kTestPoison) != 0") != std::string::npos);
+
+    // Wave B3 source wiring contracts
+    const std::string eng = read_file_text("src/engine/07_engram_store.cuh");
+    const std::string wob = read_file_text("include/ds41_prefill_wob_canon4.cuh");
+    const std::string f29 = read_file_text("src/runtime/29_decode_forward.cuh");
+    CHECK(!eng.empty() && !wob.empty() && !f29.empty());
+
+    CHECK(eng.find("caller_is_unsplit && layer_sparse") != std::string::npos);
+    CHECK(eng.find("FAIL-CLOSED ownership desync") != std::string::npos);
+    CHECK(eng.find("sp_plan.skip && !caller_plan.skip") != std::string::npos);
+
+    CHECK(wob.find("if (world == 2)") != std::string::npos);
+    CHECK(wob.find("launch_prefill_wob_canon4<2>(") != std::string::npos);
+    CHECK(wob.find("W > 2 && slice_r == 1") != std::string::npos);
+    CHECK(wob.find("if constexpr (W > 2)") != std::string::npos);
+
+    CHECK(f29.find("DS41_TP2_PREFILL_WAVE_LM_INCLUDED") != std::string::npos);
+    CHECK(f29.find("plan_tp2_layer_major_superchunk(") != std::string::npos);
+}
+
+// ============================================================================
+// Suite 7: Wave B3 Zero-Partials Ascending-`eid` Wave Sweep Planner + 0-ULP
+//          Ticketed Multi-Wave Accumulation (500 Random Tokens) + `eff_*`
+// ============================================================================
+static void test_wave_b3_ascending_eid_waves_and_0ulp() {
+    std::printf("[Suite 7] plan_ascending_eid_waves: all-hot/sparse/bulk, cap=226..384, bank=8/16/64/72, 0-ULP 500 tok...\n");
+    namespace wl = ds41::tp2_wave_lm;
+    namespace sp = ds41::tp2_split_moe;
+
+    // 7a. Fail-closed invalid inputs
+    {
+        std::array<bool, wl::kNumExperts> res{};
+        res.fill(true);
+        CHECK(!wl::plan_ascending_eid_waves(nullptr, nullptr, 64).valid);
+        CHECK(!wl::plan_ascending_eid_waves(res.data(), nullptr, 0).valid);
+        CHECK(!wl::plan_ascending_eid_waves(res.data(), nullptr, -4).valid);
+    }
+
+    // 7b. All-hot cases: (i) 384/384 resident; (ii) 226/384 resident but all active experts happen to be hot!
+    {
+        std::array<bool, wl::kNumExperts> res{};
+        std::array<bool, wl::kNumExperts> act{};
+        res.fill(true);
+        act.fill(true);
+        const auto p_full = wl::plan_ascending_eid_waves(res, act, 64);
+        CHECK(p_full.valid && p_full.all_hot && p_full.num_cold_waves == 0);
+        CHECK(p_full.waves.size() == 1u);
+        CHECK(p_full.waves[0].bank_idx == -1 && p_full.waves[0].e_lo == 0 && p_full.waves[0].e_hi == 384);
+        CHECK(p_full.waves[0].num_hot() == 384 && p_full.waves[0].num_cold() == 0);
+        CHECK(p_full.partials_bytes == 0u && p_full.stash_copy_bytes == 0u);
+
+        // Partial residency (226/384), active mask hits ONLY resident experts -> still 0 cold waves!
+        res.fill(false);
+        act.fill(false);
+        for (int e = 0; e < 226; ++e) res[static_cast<size_t>(e)] = true;
+        for (int e = 0; e < 226; e += 3) act[static_cast<size_t>(e)] = true;
+        const auto p_hot_only = wl::plan_ascending_eid_waves(res, act, 64);
+        CHECK(p_hot_only.valid && p_hot_only.all_hot && p_hot_only.num_cold_waves == 0);
+        CHECK(p_hot_only.waves.size() == 1u && p_hot_only.waves[0].bank_idx == -1);
+    }
+
+    // 7c. Exhaustive cap in {226, 256, 280, 320, 384} x bank_slots in {8, 16, 48, 64, 72} (sparse + bulk)
+    std::mt19937 rng(0xB301E1Du);
+    for (int cap : {226, 256, 280, 320, 384}) {
+        // Interleaved non-contiguous resident pattern (realistic Zipf hot-set!)
+        std::array<bool, wl::kNumExperts> res{};
+        std::vector<int> perm(wl::kNumExperts);
+        for (int i = 0; i < wl::kNumExperts; ++i) perm[static_cast<size_t>(i)] = i;
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int i = 0; i < cap; ++i) res[static_cast<size_t>(perm[static_cast<size_t>(i)])] = true;
+
+        for (bool sparse : {false, true}) {
+            std::array<bool, wl::kNumExperts> act{};
+            int want_active = 0;
+            int want_active_cold = 0;
+            for (int e = 0; e < wl::kNumExperts; ++e) {
+                const bool is_act = sparse ? ((e % 7) == 0 || (e % 11) == 0) : true;
+                act[static_cast<size_t>(e)] = is_act;
+                if (is_act) {
+                    ++want_active;
+                    if (!res[static_cast<size_t>(e)]) ++want_active_cold;
+                }
+            }
+            for (int bs : {8, 16, 48, 64, 72}) {
+                const auto p = wl::plan_ascending_eid_waves(res, act, bs);
+                CHECK(p.valid);
+                CHECK(p.partials_bytes == 0u && p.stash_copy_bytes == 0u);
+                CHECK(p.total_active == want_active);
+                CHECK(p.total_active_cold == want_active_cold);
+                if (want_active_cold == 0) {
+                    CHECK(p.all_hot && p.num_cold_waves == 0 && p.waves.size() == 1u);
+                } else {
+                    const int expected_w = (want_active_cold + bs - 1) / bs;
+                    CHECK(!p.all_hot);
+                    CHECK(static_cast<int>(p.waves.size()) == expected_w);
+                    CHECK(p.num_cold_waves == expected_w);
+                    CHECK(p.waves.front().e_lo == 0);
+                    CHECK(p.waves.back().e_hi == wl::kNumExperts);
+
+                    std::array<int, wl::kNumExperts> seen_active{};
+                    int prev_hi = 0;
+                    for (size_t wi = 0; wi < p.waves.size(); ++wi) {
+                        const auto& w = p.waves[wi];
+                        CHECK(w.wave_idx == static_cast<int>(wi));
+                        CHECK(w.bank_idx == static_cast<int>(wi & 1u));
+                        CHECK(w.e_lo == prev_hi && w.e_lo < w.e_hi);
+                        CHECK(w.num_cold() <= bs);
+                        for (int e = w.e_lo; e < w.e_hi; ++e) {
+                            CHECK(p.wave_of_eid[static_cast<size_t>(e)] == static_cast<int16_t>(wi));
+                        }
+                        for (size_t k = 0; k < w.active_eids.size(); ++k) {
+                            const int e = static_cast<int>(w.active_eids[k]);
+                            CHECK(e >= w.e_lo && e < w.e_hi);
+                            if (k > 0) CHECK(w.active_eids[k] > w.active_eids[k - 1]);
+                            ++seen_active[static_cast<size_t>(e)];
+                        }
+                        prev_hi = w.e_hi;
+                    }
+                    for (int e = 0; e < wl::kNumExperts; ++e) {
+                        CHECK(seen_active[static_cast<size_t>(e)] == (act[static_cast<size_t>(e)] ? 1 : 0));
+                    }
+                }
+            }
+        }
+    }
+
+    // 7d. Wave CSR slicing & Unified `eff_*` table builder + fail-closed missing pointer test
+    {
+        std::array<bool, wl::kNumExperts> res{};
+        std::array<bool, wl::kNumExperts> act{};
+        std::vector<int32_t> active_exp;
+        std::array<const uint8_t*, wl::kNumExperts> hot_ptrs{};
+        std::array<const uint8_t*, wl::kNumExperts> cold_ptrs{};
+        std::array<uint8_t, 64> dummy_base{};
+        for (int e = 0; e < wl::kNumExperts; ++e) {
+            res[static_cast<size_t>(e)] = ((e % 3) != 0); // 256 hot, 128 cold
+            act[static_cast<size_t>(e)] = ((e & 1) == 0); // 192 active
+            if (act[static_cast<size_t>(e)]) active_exp.push_back(e);
+            if (res[static_cast<size_t>(e)]) {
+                hot_ptrs[static_cast<size_t>(e)] = dummy_base.data() + (e & 31);
+            } else {
+                cold_ptrs[static_cast<size_t>(e)] = dummy_base.data() + 32 + (e & 31);
+            }
+        }
+        const auto p = wl::plan_ascending_eid_waves(res, act, 16);
+        CHECK(p.valid && p.waves.size() == 4u); // 64 active cold / 16 = 4 waves
+        int total_sliced = 0;
+        for (const auto& w : p.waves) {
+            const auto sl = wl::find_wave_csr_slice(active_exp.data(), static_cast<int>(active_exp.size()), w.e_lo, w.e_hi);
+            CHECK(sl.valid && sl.ei_count == w.num_active());
+            total_sliced += sl.ei_count;
+            wl::Tp2WaveEffectivePtrTables eff{};
+            CHECK(wl::build_wave_effective_ptrs(w, hot_ptrs.data(), cold_ptrs.data(), eff));
+            CHECK(eff.bound_hot == w.num_hot() && eff.bound_cold == w.num_active_cold());
+            for (int e = 0; e < wl::kNumExperts; ++e) {
+                const bool in_w = (e >= w.e_lo && e < w.e_hi && act[static_cast<size_t>(e)]);
+                if (in_w) {
+                    CHECK(eff.w1_ptrs[static_cast<size_t>(e)] == eff.slot_bases[static_cast<size_t>(e)] + sp::kTp2OffW1);
+                    CHECK(eff.w2_ptrs[static_cast<size_t>(e)] == eff.slot_bases[static_cast<size_t>(e)] + sp::kTp2OffW2);
+                    CHECK(eff.s2_ptrs[static_cast<size_t>(e)] == eff.slot_bases[static_cast<size_t>(e)] + sp::kTp2OffS2);
+                    CHECK(eff.s2_offs[static_cast<size_t>(e)] == nullptr);
+                } else {
+                    CHECK(eff.w1_ptrs[static_cast<size_t>(e)] == nullptr);
+                    CHECK(eff.w2_ptrs[static_cast<size_t>(e)] == nullptr);
+                }
+            }
+            // Fail-closed: missing cold bank pointer must fail cleanly and leave tables cleared!
+            if (!w.active_cold_eids.empty()) {
+                auto bad_cold = cold_ptrs;
+                bad_cold[static_cast<size_t>(w.active_cold_eids[0])] = nullptr;
+                CHECK(!wl::build_wave_effective_ptrs(w, hot_ptrs.data(), bad_cold.data(), eff));
+                CHECK(eff.bound_hot == 0 && eff.bound_cold == 0);
+            }
+        }
+        CHECK(total_sliced == static_cast<int>(active_exp.size()));
+    }
+
+    // 7e. 0-ULP Bit-Exact Ascending-Ticket Multi-Wave Accumulation vs `canonical_combine_f32_host`
+    //     across 500 random tokens (forward & reverse CTA arrival order, bank_slots=8/16/64/72)!
+    {
+        constexpr int M = 500;
+        constexpr int H = 32;
+        std::uniform_real_distribution<float> fdist(-4.0f, 4.0f);
+        std::vector<int32_t> routed_eids(static_cast<size_t>(M) * wl::kTopK);
+        std::array<bool, wl::kNumExperts> act{};
+        std::array<bool, wl::kNumExperts> res{};
+
+        std::vector<int> pool(wl::kNumExperts);
+        for (int i = 0; i < wl::kNumExperts; ++i) pool[static_cast<size_t>(i)] = i;
+        std::shuffle(pool.begin(), pool.end(), rng);
+        for (int i = 0; i < 226; ++i) res[static_cast<size_t>(pool[static_cast<size_t>(i)])] = true;
+
+        for (int tok = 0; tok < M; ++tok) {
+            std::array<int, wl::kTopK> pick{};
+            int got = 0;
+            while (got < wl::kTopK) {
+                const int cand = static_cast<int>(rng() % wl::kNumExperts);
+                bool dup = false;
+                for (int j = 0; j < got; ++j) if (pick[static_cast<size_t>(j)] == cand) dup = true;
+                if (!dup) pick[static_cast<size_t>(got++)] = cand;
+            }
+            std::sort(pick.begin(), pick.end()); // Router outputs strictly ascending eids!
+            for (int s = 0; s < wl::kTopK; ++s) {
+                routed_eids[static_cast<size_t>(tok) * wl::kTopK + static_cast<size_t>(s)] = pick[static_cast<size_t>(s)];
+                act[static_cast<size_t>(pick[static_cast<size_t>(s)])] = true;
+            }
+        }
+
+        std::vector<float> shared(static_cast<size_t>(M) * H);
+        std::vector<float> partials(static_cast<size_t>(M) * wl::kTopK * H);
+        for (float& v : shared)   v = fdist(rng);
+        for (float& v : partials) v = fdist(rng);
+
+        std::vector<float> ref_with_sh(static_cast<size_t>(M) * H, 0.0f);
+        std::vector<float> ref_no_sh(static_cast<size_t>(M) * H, 0.0f);
+        sp::canonical_combine_f32_host(shared.data(), partials.data(), ref_with_sh.data(), M, H);
+        sp::canonical_combine_f32_host(nullptr, partials.data(), ref_no_sh.data(), M, H);
+
+        for (int bs : {8, 16, 64, 72}) {
+            const auto plan = wl::plan_ascending_eid_waves(res, act, bs);
+            CHECK(plan.valid && plan.num_cold_waves >= 2);
+            for (bool rev : {false, true}) {
+                std::vector<float> got_sh(static_cast<size_t>(M) * H, -999.0f);
+                std::vector<uint32_t> tickets;
+                CHECK(wl::accumulate_ascending_eid_waves_f32_host(
+                    plan, routed_eids.data(), shared.data(), partials.data(), got_sh.data(), M, H, &tickets, rev));
+                CHECK(tickets.size() == static_cast<size_t>(M));
+                for (uint32_t t : tickets) CHECK(t == 0u);
+                for (size_t i = 0; i < ref_with_sh.size(); ++i) {
+                    CHECK(f32_bits(got_sh[i]) == f32_bits(ref_with_sh[i]));
+                }
+
+                std::vector<float> got_nosh(static_cast<size_t>(M) * H, -999.0f);
+                CHECK(wl::accumulate_ascending_eid_waves_f32_host(
+                    plan, routed_eids.data(), nullptr, partials.data(), got_nosh.data(), M, H, nullptr, rev));
+                for (size_t i = 0; i < ref_no_sh.size(); ++i) {
+                    CHECK(f32_bits(got_nosh[i]) == f32_bits(ref_no_sh[i]));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Suite 8: Wave B3 Deterministic Next-Layer Bank-0 Pre-Stream Planner
+// ============================================================================
+static void test_wave_b3_deterministic_bank0_prestream() {
+    std::printf("[Suite 8] plan_deterministic_bank0_prestream: L0 all-hot, LBA sort, resident disjointness...\n");
+    namespace wl = ds41::tp2_wave_lm;
+    namespace sp = ds41::tp2_split_moe;
+
+    // 8a. Layer 0 (384/384 resident) -> valid, has_work == false, empty cold list!
+    {
+        std::array<bool, wl::kNumExperts> res_all{};
+        res_all.fill(true);
+        const auto p0 = wl::plan_deterministic_bank0_prestream(0, res_all, 64);
+        CHECK(p0.valid && !p0.has_work);
+        CHECK(p0.total_cold_in_layer == 0);
+        CHECK(p0.wave0_e_lo == 0 && p0.wave0_e_hi == 384);
+        CHECK(p0.wave0_cold_eids_asc.empty() && p0.cold_eids_lba.empty() && p0.cold_file_offsets_lba.empty());
+    }
+
+    // 8b. Permuted disk_slot_of & explicit byte_offset_of across bank_slots={8,16,64,72}
+    {
+        std::array<bool, wl::kNumExperts> res{};
+        for (int e = 0; e < wl::kNumExperts; ++e) {
+            res[static_cast<size_t>(e)] = ((e * 17 + 5) % 384) < 226; // 226 resident, 158 cold
+        }
+        std::vector<uint32_t> disk_slot_of(static_cast<size_t>(wl::kNumLayers) * wl::kNumExperts, 0u);
+        std::vector<uint64_t> byte_offset_of(static_cast<size_t>(wl::kNumLayers) * wl::kNumExperts, 0ULL);
+        constexpr int kLayer = 7;
+        for (int e = 0; e < wl::kNumExperts; ++e) {
+            const size_t flat = static_cast<size_t>(kLayer) * wl::kNumExperts + static_cast<size_t>(e);
+            // Reverse physical disk layout to verify LBA sorting genuinely reorders Wave 0 experts!
+            const uint32_t dslot = static_cast<uint32_t>(wl::kNumExperts - 1 - e);
+            disk_slot_of[flat]   = dslot;
+            byte_offset_of[flat] = wl::kDefaultFileDataOffset +
+                                   (static_cast<uint64_t>(kLayer) * wl::kNumExperts + dslot) * sp::kTp2SlotStrideBytes;
+        }
+
+        for (int bs : {8, 16, 64, 72}) {
+            const auto pre_d = wl::plan_deterministic_bank0_prestream(kLayer, res, bs, disk_slot_of.data(), nullptr);
+            const auto pre_b = wl::plan_deterministic_bank0_prestream(kLayer, res, bs, nullptr, byte_offset_of.data());
+            const auto bulk  = wl::plan_ascending_eid_waves(res.data(), nullptr, bs, /*contiguous_bulk_cold=*/true);
+
+            CHECK(pre_d.valid && pre_d.has_work);
+            CHECK(pre_b.valid && pre_b.has_work);
+            CHECK(pre_d.total_cold_in_layer == 158 && pre_b.total_cold_in_layer == 158);
+            CHECK(pre_d.wave0_e_lo == 0 && pre_d.wave0_e_hi == bulk.waves[0].e_hi);
+            CHECK(pre_d.wave0_cold_eids_asc == bulk.waves[0].cold_eids);
+            CHECK(pre_d.cold_eids_lba == pre_b.cold_eids_lba);
+            CHECK(pre_d.cold_file_offsets_lba == pre_b.cold_file_offsets_lba);
+            CHECK(static_cast<int>(pre_d.cold_eids_lba.size()) == bs);
+
+            // Strictly ascending LBA offsets, 100% disjoint from resident set, exact same set as Wave 0!
+            for (size_t i = 0; i < pre_d.cold_eids_lba.size(); ++i) {
+                const uint16_t e = pre_d.cold_eids_lba[i];
+                CHECK(!res[static_cast<size_t>(e)]);
+                CHECK(static_cast<int>(e) >= pre_d.wave0_e_lo && static_cast<int>(e) < pre_d.wave0_e_hi);
+                if (i > 0) {
+                    CHECK(pre_d.cold_file_offsets_lba[i] > pre_d.cold_file_offsets_lba[i - 1]);
+                }
+            }
+            auto sorted_lba = pre_d.cold_eids_lba;
+            std::sort(sorted_lba.begin(), sorted_lba.end());
+            CHECK(sorted_lba == pre_d.wave0_cold_eids_asc);
+        }
+
+        // Fail-closed on invalid layer / bank_slots
+        CHECK(!wl::plan_deterministic_bank0_prestream(-1, res, 64).valid);
+        CHECK(!wl::plan_deterministic_bank0_prestream(40, res, 64).valid);
+        CHECK(!wl::plan_deterministic_bank0_prestream(1, res, 0).valid);
+    }
+}
+
+// ============================================================================
+// Suite 9: Wave B3 Zero-Extra-RAM 32K (S=2) / 64K (S=4) & Staggered C4 (S=3)
+//          Layer-Major Super-Chunk Planner & Disjoint Byte-Range Proofs
+// ============================================================================
+static void test_wave_b3_layer_major_superchunk_planner() {
+    std::printf("[Suite 9] plan_tp2_layer_major_superchunk: S=2 32K, S=4 64K, Staggered C4 S=3, fail-closed...\n");
+    namespace wl = ds41::tp2_wave_lm;
+    namespace pf = ds41::tp2_prefill;
+
+    constexpr size_t kArenaBytes  = 1462590464ull;       // 1,394.835 MiB GB10 16K ScratchArena peak
+    constexpr size_t kH4ABytes    = 640ULL << 20;        // 671,088,640 B (d_h4_a_)
+    constexpr size_t kH4BBytes    = 640ULL << 20;        // 671,088,640 B (d_h4_b_)
+    constexpr size_t kSubOutBytes = 320ULL << 20;        // 335,544,320 B (d_sub_out_)
+    constexpr int    kSubM        = 16384;
+
+    // Exact per-subchunk byte math: 320 MiB h4, 320 MiB moe_out, 83.25 MiB FFN staging!
+    CHECK(wl::tp2_ffn_staging_slot_bytes(kSubM) == 87293952ull);
+
+    // 9a. S = 2 (32,768 tokens): fits inside d_h4_a_ ALONE (d_h4_b_ untouched!), works with & without decoders!
+    for (int dec : {0, 1, 3}) {
+        for (bool cqsp : {true, false}) {
+            const auto p32 = wl::plan_tp2_layer_major_superchunk(
+                32768, kSubM, kArenaBytes, kH4ABytes, kH4BBytes, kSubOutBytes, dec, cqsp);
+            CHECK(p32.valid);
+            CHECK(p32.num_subchunks == 2);
+            CHECK(p32.extra_permanent_ram_bytes == 0u);
+            CHECK(!p32.uses_h4_b);
+            CHECK(p32.h4_b_free_bytes == kH4BBytes);
+            CHECK(p32.compatible_with_slicing);
+            CHECK(p32.phase1_disjoint_ok && p32.phase2_disjoint_ok);
+            CHECK(p32.nvme_sweeps_saved == 1);
+            CHECK(p32.h4_slice_bytes == (320ULL << 20));
+            CHECK(p32.moe_out_slot_bytes == (320ULL << 20));
+            CHECK(p32.arena_moe_out_bytes == (320ULL << 20));
+            CHECK(p32.subchunks[0].h4_range.backing == wl::SuperChunkBacking::H4A);
+            CHECK(p32.subchunks[1].h4_range.backing == wl::SuperChunkBacking::H4A);
+            CHECK(p32.subchunks[0].moe_out_range.backing == wl::SuperChunkBacking::SubOut);
+            CHECK(p32.subchunks[1].moe_out_range.backing == wl::SuperChunkBacking::ScratchArena);
+            CHECK(p32.arena_ffn_phase2_begin == 1288002560ull); // 1,228.335 MiB
+            CHECK(p32.arena_ffn_phase2_end == kArenaBytes);
+            if (cqsp) {
+                CHECK(p32.arena_ffn_phase1_begin == (528ULL << 20));
+                CHECK(p32.arena_ffn_phase1_end == (528ULL << 20) + 2u * 87293952ull);
+            } else {
+                CHECK(p32.subchunks[0].ffn_phase1_range.backing == wl::SuperChunkBacking::ActFp8);
+            }
+        }
+    }
+
+    // 9b. S = 4 (65,536 tokens, resident_decoders == 0): uses d_h4_a_ + d_h4_b_, 960 MiB arena moe_out,
+    //     333 MiB FFN staging at [1,061.8..1,394.8 MiB) (staged in d_o_local_ tail [528..861 MiB) during Phase 1!)
+    for (bool cqsp : {true, false}) {
+        const auto p64 = wl::plan_tp2_layer_major_superchunk(
+            65536, kSubM, kArenaBytes, kH4ABytes, kH4BBytes, kSubOutBytes, /*resident_decoders=*/0, cqsp);
+        CHECK(p64.valid);
+        CHECK(p64.num_subchunks == 4);
+        CHECK(p64.extra_permanent_ram_bytes == 0u);
+        CHECK(p64.uses_h4_b && p64.h4_b_free_bytes == 0u);
+        CHECK(p64.phase1_disjoint_ok && p64.phase2_disjoint_ok);
+        CHECK(p64.nvme_sweeps_saved == 3);
+        CHECK(p64.arena_moe_out_bytes == (960ULL << 20));
+        CHECK(p64.arena_ffn_phase2_begin == 1113414656ull); // 1,061.835 MiB
+        CHECK(p64.arena_ffn_phase2_end == kArenaBytes);
+        CHECK(p64.arena_phase2_csr_gap_bytes == 106781696ull); // 101.835 MiB >= 16 MiB
+        if (cqsp) {
+            CHECK(p64.arena_ffn_phase1_begin == (528ULL << 20));
+            CHECK(p64.arena_ffn_phase1_end == (861ULL << 20)); // Exact 528 + 333 = 861 MiB!
+            CHECK(p64.arena_ffn_phase1_end < p64.arena_ffn_phase2_begin); // Disjoint D2D relocation!
+        }
+    }
+
+    // 9c. S = 4 with active resident_decoders > 0 MUST fail closed!
+    {
+        const auto p64_dec = wl::plan_tp2_layer_major_superchunk(
+            65536, kSubM, kArenaBytes, kH4ABytes, kH4BBytes, kSubOutBytes, /*resident_decoders=*/1, true);
+        CHECK(!p64_dec.valid);
+        CHECK(p64_dec.extra_permanent_ram_bytes == 0u);
+    }
+
+    // 9d. Coalesced Multi-Slot Long Prefill (Staggered C4 S = 3 distinct request slots with active decoder!)
+    {
+        const int slots[3]  = {1, 2, 3};
+        const int tokens[3] = {15460, 15460, 15459};
+        const auto pc4 = wl::plan_tp2_coalesced_multislot_prefill(
+            slots, tokens, 3, kSubM, kArenaBytes, kH4ABytes, kH4BBytes, kSubOutBytes,
+            /*resident_decoders=*/1, /*use_enc_cqsp64=*/true);
+        CHECK(pc4.valid);
+        CHECK(pc4.coalesced_multislot && pc4.per_slot_attention_isolated);
+        CHECK(pc4.num_subchunks == 3 && pc4.nvme_sweeps_saved == 2);
+        CHECK(pc4.yield_cadence_layers == 2); // 2-layer Engram-safe yield cadence!
+        CHECK(pc4.h4_b_free_bytes == (320ULL << 20)); // >> 44.53 MiB overlap parking & 5 MiB yield!
+        CHECK(pc4.compatible_with_slicing);
+        CHECK(pc4.phase1_disjoint_ok && pc4.phase2_disjoint_ok);
+        CHECK(pc4.extra_permanent_ram_bytes == 0u);
+        for (int s = 0; s < 3; ++s) {
+            CHECK(pc4.subchunks[static_cast<size_t>(s)].slot_id == slots[s]);
+            CHECK(pc4.subchunks[static_cast<size_t>(s)].tokens == tokens[s]);
+        }
+
+        // Duplicate slot IDs must fail closed!
+        const int dup_slots[3] = {1, 2, 1};
+        CHECK(!wl::plan_tp2_coalesced_multislot_prefill(
+            dup_slots, tokens, 3, kSubM, kArenaBytes, kH4ABytes, kH4BBytes, kSubOutBytes, 1, true).valid);
+    }
+
+    // 9e. Fail-closed when arena_bytes / h4_a_bytes / sub_out_bytes are too small!
+    {
+        CHECK(!wl::plan_tp2_layer_major_superchunk(
+            32768, kSubM, 400ULL << 20, kH4ABytes, kH4BBytes, kSubOutBytes, 0, true).valid);
+        CHECK(!wl::plan_tp2_layer_major_superchunk(
+            65536, kSubM, 1200ULL << 20, kH4ABytes, kH4BBytes, kSubOutBytes, 0, true).valid);
+        CHECK(!wl::plan_tp2_layer_major_superchunk(
+            32768, kSubM, kArenaBytes, 300ULL << 20, kH4BBytes, kSubOutBytes, 0, true).valid);
+        CHECK(!wl::plan_tp2_layer_major_superchunk(
+            32768, kSubM, kArenaBytes, kH4ABytes, kH4BBytes, 200ULL << 20, 0, true).valid);
+    }
+
+    // 9f. Env helpers & ds41_tp2_prefill_plan.hpp SuperChunkSweepSummary integration
+    {
+        CHECK(wl::parse_tp2_prefill_eid_wave_env(nullptr, true) == true);
+        CHECK(wl::parse_tp2_prefill_eid_wave_env("0", true) == false);
+        CHECK(wl::parse_tp2_prefill_layer_major_env("1", false) == true);
+        CHECK(wl::parse_tp2_prefill_layer_major_env("false", true) == false);
+        CHECK(wl::parse_tp2_prefill_bank0_prestream_env("no", true) == false);
+
+        const auto sum64 = pf::plan_layer_major_superchunk_sweeps(65536u, 16384u, 0u, false);
+        CHECK(sum64.valid && sum64.subchunks_per_superchunk == 4u && sum64.num_superchunk_sweeps == 1u);
+        CHECK(sum64.encoder_sweeps_saved == 3u && sum64.ced_decoder_sweeps == 1u && sum64.extra_permanent_ram_bytes == 0ULL);
+
+        const auto sum_c4 = pf::plan_layer_major_superchunk_sweeps(46379u, 16384u, 1u, true);
+        CHECK(sum_c4.valid && sum_c4.subchunks_per_superchunk == 3u && sum_c4.num_superchunk_sweeps == 1u);
+        CHECK(sum_c4.compatible_with_slicing && sum_c4.encoder_sweeps_saved == 2u);
+    }
 }
 
 } // namespace
@@ -515,6 +965,9 @@ int main() {
     test_parking_overlap_and_tp234_bounds();
     test_staggered_c4_4_sweeps_and_dual_regime();
     test_source_wiring_contracts();
+    test_wave_b3_ascending_eid_waves_and_0ulp();
+    test_wave_b3_deterministic_bank0_prestream();
+    test_wave_b3_layer_major_superchunk_planner();
     std::printf("[ALL PASS] test_tp2_prefill_1sweep_host (%d checks passed, 0 failures)\n", g_checks);
     return 0;
 }

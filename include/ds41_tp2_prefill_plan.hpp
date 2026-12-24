@@ -39,10 +39,13 @@ inline constexpr int      kNumLayers           = ds41::tp2_budget::kTp2NumLayers
 inline constexpr int      kNumEncoderLayers    = ds41::tp2_budget::kTp2EncoderLayers; // 20
 inline constexpr int      kNumDecoderLayers    = ds41::tp2_budget::kTp2DecoderLayers; // 20
 inline constexpr uint32_t kNumExperts          = static_cast<uint32_t>(ds41::tp2_budget::kTp2NumExperts); // 384
+inline constexpr uint32_t kSubchunk16k         = 16384u;
 inline constexpr uint32_t kMacroChunk32k       = 32768u;
+inline constexpr uint32_t kMacroChunk64k       = 65536u;
 inline constexpr uint32_t kDefaultCedTailCap   = 2541u;
 inline constexpr uint32_t kDefaultBankSlots48  = 48u;
 inline constexpr uint32_t kDefaultBankSlots64  = 64u;
+inline constexpr uint32_t kDefaultBankSlots72  = 72u;
 inline constexpr uint32_t kDefaultNumBanks     = 2u;
 inline constexpr float    kDefaultSparseThresh = 0.25f;
 inline constexpr uint64_t kDefaultExpertBytes  = ds41::tp2_budget::kTp2ExpertStreamSlotBytes; // 9.000 MiB (72 x 128 KiB)
@@ -370,6 +373,55 @@ inline PromptPrefillPlan plan_prompt_prefill(
     plan.valid = (plan.ced_decoder_sweeps <= 1u);
     plan.reject_reason = plan.valid ? "ok" : "ced_sweep_invariant_violated";
     return plan;
+}
+
+// Wave B3: Zero-extra-RAM Layer-Major Super-Chunk Encoder Sweep Planner (32K S=2 / 64K S=4 / Coalesced C4 S=2..3).
+// Computes exact encoder NVMe sweep count & savings when combining S x 16K sub-chunks under ONE Layer-Major
+// L0..L19 sweep with zero-partials ascending-eid waves (0 MiB extra permanent RAM).
+struct SuperChunkSweepSummary {
+    bool     valid                      = false;
+    uint32_t total_tokens               = 0u;
+    uint32_t subchunk_m                 = kSubchunk16k;
+    uint32_t subchunks_per_superchunk   = 1u; // S in {1, 2, 3, 4}
+    uint32_t num_superchunk_sweeps      = 0u;
+    uint32_t baseline_16k_sweeps        = 0u;
+    uint32_t encoder_sweeps_saved       = 0u;
+    uint32_t ced_decoder_sweeps         = 0u; // Guaranteed <= 1
+    bool     uses_h4_b                  = false;
+    bool     compatible_with_slicing    = true;
+    uint64_t extra_permanent_ram_bytes  = 0ULL; // Strictly 0 B
+};
+
+inline SuperChunkSweepSummary plan_layer_major_superchunk_sweeps(
+    uint32_t total_tokens,
+    uint32_t subchunk_m,
+    uint32_t resident_decoders,
+    bool coalesced_multislot = false,
+    bool any_decoder_cold = true
+) noexcept {
+    SuperChunkSweepSummary s{};
+    s.total_tokens              = total_tokens;
+    s.subchunk_m                = (subchunk_m > 0u) ? subchunk_m : kSubchunk16k;
+    s.extra_permanent_ram_bytes = 0ULL;
+    if (total_tokens == 0u) return s;
+
+    s.baseline_16k_sweeps = (total_tokens + s.subchunk_m - 1u) / s.subchunk_m;
+    uint32_t max_s = (resident_decoders == 0u) ? 4u : (coalesced_multislot ? 3u : 2u);
+    s.subchunks_per_superchunk = std::min(s.baseline_16k_sweeps, max_s);
+    if (s.subchunks_per_superchunk == 0u) s.subchunks_per_superchunk = 1u;
+
+    s.num_superchunk_sweeps =
+        (s.baseline_16k_sweeps + s.subchunks_per_superchunk - 1u) / s.subchunks_per_superchunk;
+    s.encoder_sweeps_saved =
+        (s.baseline_16k_sweeps > s.num_superchunk_sweeps)
+            ? (s.baseline_16k_sweeps - s.num_superchunk_sweeps)
+            : 0u;
+    s.ced_decoder_sweeps      = any_decoder_cold ? 1u : 0u;
+    s.uses_h4_b               = (s.subchunks_per_superchunk > 2u);
+    s.compatible_with_slicing = (s.subchunks_per_superchunk <= 3u);
+    s.valid                   = (s.ced_decoder_sweeps <= 1u) &&
+                                (resident_decoders == 0u || s.compatible_with_slicing);
+    return s;
 }
 
 } // namespace ds41::tp2_prefill

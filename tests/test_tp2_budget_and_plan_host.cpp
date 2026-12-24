@@ -169,6 +169,12 @@ void test_memory_budget_and_reclamation() {
     REQ_CHECK(resolve_z2b_mxfp8_for_world(2, "1"));
     REQ_CHECK(!resolve_z2b_mxfp8_for_world(4, "0"));
 
+    // Wave B1 Vision offload default policy: ExternalOnDemand on TP=2 unless disabled, Replicated on TP=3/4
+    REQ_CHECK(resolve_default_vision_mode_for_world(2, nullptr) == VisionMode::ExternalOnDemand);
+    REQ_CHECK(resolve_default_vision_mode_for_world(2, "0") == VisionMode::Replicated);
+    REQ_CHECK(resolve_default_vision_mode_for_world(3, nullptr) == VisionMode::Replicated);
+    REQ_CHECK(resolve_default_vision_mode_for_world(4, nullptr) == VisionMode::Replicated);
+
     // V0 Naive (9.000 MiB canonical stride): 243/384
     const auto p_v0 = Tp2ReclamationPolicy::v0_naive();
     REQ_CHECK(p_v0.expert_slot_bytes == kTp2ExpertStreamSlotBytes);
@@ -270,6 +276,18 @@ void test_memory_budget_and_reclamation() {
     REQ_CHECK(ok_full.approved);
     REQ_CHECK(ok_full.approved_total_slots == b_v2.max_total_resident_slots);
     REQ_CHECK(ok_full.post_alloc_free_mib >= 4096ULL);
+
+    // Wave B1 Mode A budget + carveout_backed_mib runtime admission approval
+    const auto p_wb = Tp2ReclamationPolicy::wave_b_mode_a();
+    const auto b_wb = compute_tp2_memory_budget(p_wb);
+    REQ_CHECK(b_wb.viable);
+    REQ_CHECK(b_wb.display_carveout_bytes == bytes_from_mib(1968ULL));
+    REQ_CHECK(b_wb.nvme_staging_bytes == bytes_from_mib(216ULL));
+    const auto ok_wb_no_co = approve_tp2_moe_budget(b_wb, 96000ULL, true, kTp2ExpertStreamSlotBytes, 4608ULL, 0ULL);
+    const auto ok_wb_co    = approve_tp2_moe_budget(b_wb, 96000ULL, true, kTp2ExpertStreamSlotBytes, 4608ULL, 1968ULL);
+    REQ_CHECK(ok_wb_no_co.approved && ok_wb_co.approved);
+    REQ_CHECK(ok_wb_co.approved_total_slots > ok_wb_no_co.approved_total_slots);
+    REQ_CHECK(ok_wb_co.post_alloc_free_mib >= 4608ULL);
 
     // Unified cap[0..39] reconciliation check: ds41_tp2_memory_budget == ds41_tp2_expert_cache!
     for (uint32_t avg : {243u, 265u, 274u, 280u, 288u}) {

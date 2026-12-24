@@ -24,6 +24,7 @@
 // ============================================================================
 
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
+#include "ds41_dspark_head_g16.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp4_runtime.hpp"
 
@@ -223,21 +224,57 @@ static void test_stage_a_gates_and_env_resolution() {
 
     // Defaults and clamping
     REQ_CHECK(sa::resolve_tp2_avg_cap(nullptr) == 267u);
+    REQ_CHECK(sa::resolve_tp2_avg_cap("auto") == 267u);
+    REQ_CHECK(sa::is_tp2_avg_cap_auto("auto"));
+    REQ_CHECK(sa::is_tp2_avg_cap_auto("AUTO"));
+    REQ_CHECK(!sa::is_tp2_avg_cap_auto("252"));
+    REQ_CHECK(!sa::is_tp2_avg_cap_auto(nullptr));
+    REQ_CHECK(sa::resolve_tp2_avg_cap("252") == 252u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("0") == 1u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("999") == 384u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("240") == 240u);
     REQ_CHECK(sa::resolve_tp2_avg_cap("notanumber") == 267u);
 
+    // Pool mode selector: Mode A (`HybridCudaMallocHostNuma`) default ON, Mode B clean fallback
+    REQ_CHECK(sa::resolve_tp2_pool_mode(nullptr) == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
+    REQ_CHECK(sa::resolve_tp2_pool_mode("") == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
+    REQ_CHECK(sa::resolve_tp2_pool_mode("cuda_malloc") == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
+    REQ_CHECK(sa::resolve_tp2_pool_mode("mode_a") == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
+    REQ_CHECK(sa::resolve_tp2_pool_mode("host_numa") == ds41::tp2::PoolBackingMode::DirectHostNumaVmm);
+    REQ_CHECK(sa::resolve_tp2_pool_mode("mode_b") == ds41::tp2::PoolBackingMode::DirectHostNumaVmm);
+    REQ_CHECK(sa::resolve_tp2_pool_mode("direct_vmm") == ds41::tp2::PoolBackingMode::DirectHostNumaVmm);
+
+    // Mode A staging default 64 slots (576 MiB, covers M<=10 worst-case 60 misses), clamped [8, 96]
     REQ_CHECK(sa::resolve_tp2_staging_slots(nullptr) == 64u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots_for_mode(
+                  ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, nullptr) == 64u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots_for_mode(
+                  ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, "2") == 8u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots_for_mode(
+                  ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, "32") == 32u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots_for_mode(
+                  ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, "128") == 96u);
+    REQ_CHECK(sa::resolve_tp2_staging_slots_for_mode(
+                  ds41::tp2::PoolBackingMode::DirectHostNumaVmm, nullptr) == 1u);
     REQ_CHECK(sa::resolve_tp2_staging_slots(nullptr, sa::kDefaultModeBStagingSlots) == 1u);
     REQ_CHECK(sa::resolve_tp2_staging_slots("16", sa::kDefaultModeBStagingSlots) == 16u);
     REQ_CHECK(sa::resolve_tp2_staging_slots("500") == ds41::tp2::kMaxInlinePromotions);
 
+    // DSpark G16 proposal head unblocked for TP=2 (64,640), TP=3 (43,104/43,072), TP=4 (32,320)
+    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(64640));
+    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(43104));
+    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(43072));
+    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(32320));
+    REQ_CHECK(!ds41::lmhead_g16::shard_supported_tp2(16384));
+    REQ_CHECK(ds41::dspark_g16::can_launch(8, 64640, 5120));
+    REQ_CHECK(ds41::dspark_g16::can_launch(56, 64640, 5120));
+
     // RAM pre-check against MemAvailable + >=3072 MiB hard floor (fail-closed with exact recommended avg_cap)
+    // plus GB10 Display Carve-Out subtraction and DS41_TP2_AVG_CAP=auto headroom solver!
     {
         const uint64_t slot_b = ds41::tp2::kExpbTp2BlobStrideBytes;
         const uint64_t res_267_b = 267ULL * 40ULL * slot_b; // 96,120 MiB
-        const uint64_t aux_b = (1ULL + 32ULL) * slot_b + (240ULL << 20);
+        const uint64_t aux_b = (24ULL + 16ULL) * slot_b + (8ULL << 20); // 24 staging + 2x8 prefill + 8 MiB
         uint32_t rec = 0u;
         std::string berr;
         // Plenty of RAM -> passes
@@ -250,8 +287,30 @@ static void test_stage_a_gates_and_env_resolution() {
         // Confirm recommended avg_cap actually fits within the same MemAvailable!
         const uint64_t res_rec_b = static_cast<uint64_t>(rec) * 40ULL * slot_b;
         REQ_CHECK(sa::check_tp2_mem_budget(90000ULL, 3072ULL, res_rec_b, aux_b, slot_b, rec, nullptr, &berr));
-        // /proc/meminfo unavailable (0) -> does not spuriously fail
+        // With +1,968 MiB display carve-out backing resident bytes, a tight host that failed without
+        // carve-out succeeds cleanly without breaching Linux MemAvailable floor!
+        const uint64_t carveout_b = 1968ULL << 20;
+        const uint64_t tight_for_267_mib = 98000ULL; // < 96,120 + 368 + 3,072 = 99,560 MiB
+        REQ_CHECK(!sa::check_tp2_mem_budget(tight_for_267_mib, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr, 0ULL));
+        REQ_CHECK(sa::check_tp2_mem_budget(tight_for_267_mib, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr, carveout_b));
+
+        // DS41_TP2_AVG_CAP=auto preserves >= 4.5 GiB (4,608 MiB) headroom & lands in 262..268 on GB10!
+        const uint32_t auto_cap = sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b);
+        REQ_CHECK(auto_cap >= 262u && auto_cap <= 268u);
+        const uint64_t auto_res_b = static_cast<uint64_t>(auto_cap) * 40ULL * slot_b;
+        REQ_CHECK(sa::check_tp2_mem_budget(101000ULL, 4608ULL, auto_res_b, aux_b, slot_b, auto_cap, nullptr, &berr, 0ULL));
+        // Auto-cap with carveout adds capacity cleanly (+5 avg_cap for 1,968 MiB!)
+        const uint32_t auto_cap_co = sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, carveout_b, slot_b);
+        REQ_CHECK(auto_cap_co >= auto_cap + 5u);
+        // /proc/meminfo unavailable (0) -> fallback default 267 & does not spuriously fail
+        REQ_CHECK(sa::compute_auto_tp2_avg_cap(0ULL, 3072ULL, aux_b, 0ULL, slot_b) == 267u);
         REQ_CHECK(sa::check_tp2_mem_budget(0ULL, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr));
+
+        // plan_carveout_resident_bytes simulation checks
+        std::array<uint32_t, ds41::tp2::kNumLayers> small_caps{};
+        small_caps.fill(100u); // 100 * 9 MiB = 900 MiB/layer -> 2 layers fit in 1,968 MiB
+        const uint64_t planned_co = sa::plan_carveout_resident_bytes(small_caps, slot_b, carveout_b);
+        REQ_CHECK(planned_co == 2ULL * 100ULL * slot_b);
     }
 
     REQ_CHECK(sa::resolve_tp2_prefill_bank_slots(nullptr) == 16u);
@@ -423,6 +482,124 @@ static void test_expb_validation_and_mode_b_residency_bootstrap() {
     REQ_CHECK(!ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
 }
 
+static void test_mode_a_cuda_malloc_residency_bootstrap() {
+    namespace sa = ds41::runtime::tp2_stage_a;
+    namespace tp2 = ds41::tp2;
+
+    constexpr uint64_t kTestSlotBytes = 65536ULL;
+    auto run_mode_a_rank = [&](uint32_t rank,
+                               const std::array<uint32_t, tp2::kNumLayers>& caps,
+                               bool reverse_l0,
+                               uint64_t& out_digest) {
+        const auto expb_idx = make_synthetic_expb_index(rank, 2u, kTestSlotBytes, reverse_l0);
+
+        // Mode A registers ONLY {staging_slab, pad_slab} (2 buffers: idx 0 & idx 1).
+        tp2::Tp2HostNumaSlab staging_slab{};
+        tp2::Tp2HostNumaSlab pad_slab{};
+        constexpr uint32_t kTestStagingSlots = 8u;
+        REQ_CHECK(staging_slab.alloc(static_cast<size_t>(kTestStagingSlots * kTestSlotBytes), false, true));
+        REQ_CHECK(pad_slab.alloc(tp2::kPageBytes, true, true));
+
+        std::vector<tp2::RegisteredBufDesc> bufs;
+        REQ_CHECK(sa::build_mode_a_registered_buffers(staging_slab, pad_slab, bufs));
+        REQ_CHECK(bufs.size() == 2u);
+        REQ_CHECK(sa::kModeAStagingBufIdx == 0u && sa::kModeAPadBufIdx == 1u);
+
+        // Allocate contiguous per-layer resident slabs (simulating cudaMalloc + Display Carve-Out)
+        std::array<std::vector<uint8_t>, tp2::kNumLayers> res_mem{};
+        tp2::Tp2PoolBacking backing{};
+        backing.mode                   = tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+        backing.slot_bytes             = kTestSlotBytes;
+        backing.file_data_offset       = expb_idx.hdr.data_offset;
+        backing.demand_staging_base    = staging_slab.bytes_ptr();
+        backing.demand_staging_slots   = kTestStagingSlots;
+        backing.demand_staging_buf_idx = sa::kModeAStagingBufIdx;
+        backing.resident_is_device_mem = false; // Host simulation memory
+        for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+            res_mem[l].assign(static_cast<size_t>(caps[l]) * static_cast<size_t>(kTestSlotBytes), 0u);
+            backing.resident_layer_bases[l] = res_mem[l].data();
+        }
+
+        auto sim_read = [&](uint64_t file_offset, void* dst, uint32_t len) -> bool {
+            if (file_offset < expb_idx.hdr.data_offset) return false;
+            const uint64_t rel = file_offset - expb_idx.hdr.data_offset;
+            const uint64_t gidx = rel / kTestSlotBytes;
+            const uint32_t l = static_cast<uint32_t>(gidx / tp2::kNumExperts);
+            const uint32_t s = static_cast<uint32_t>(gidx % tp2::kNumExperts);
+            const uint8_t tag = static_cast<uint8_t>(((l * 29u) ^ (s * 13u) ^ 0xA5u) & 0xFFu);
+            std::memset(dst, tag, len);
+            return true;
+        };
+
+        tp2::Tp2NvmeUringEngine uring{};
+        tp2::Tp2NvmeEngineConfig ucfg{};
+        ucfg.enable_apst_keepalive = false;
+        REQ_CHECK(uring.init(ucfg,
+                             std::make_unique<tp2::SimUringBackend>(sim_read),
+                             bufs,
+                             sa::kModeAPadBufIdx,
+                             pad_slab.data()));
+
+        auto split_table = std::make_unique<tp2::Tp2SplitSlotTable>();
+        tp2::Tp2ExpertCacheDir cache_dir{};
+        std::string err;
+        uint64_t copy_calls = 0ULL;
+        REQ_CHECK(sa::preload_mode_a_residency_from_expb(
+            expb_idx, caps, 4096u, uring, backing, *split_table, cache_dir, out_digest,
+            [&](uint8_t* dst, const uint8_t* src, size_t n) -> bool {
+                std::memcpy(dst, src, n);
+                ++copy_calls;
+                return true;
+            },
+            &err));
+        REQ_CHECK(out_digest != 0ULL);
+        uint64_t expected_copies = 0ULL;
+        for (uint32_t c : caps) expected_copies += c;
+        REQ_CHECK(copy_calls == expected_copies);
+
+        // Verify hot_slot_ptrs population and exact payload bytes copied into every Mode A resident slot!
+        for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+            uint32_t hot_cnt = 0u;
+            for (uint16_t e = 0u; e < tp2::kNumExperts; ++e) {
+                const uint8_t* hp = split_table->load_hot_ptr_acquire(l, e);
+                const uint8_t* cp = split_table->load_cold_staging_ptr_acquire(l, e);
+                REQ_CHECK(cp == nullptr);
+                const uint16_t ds = expb_idx.disk_slot_of[l][e];
+                if (ds < caps[l]) {
+                    REQ_CHECK(hp == backing.resident_slot_ptr(l, ds));
+                    const uint8_t expected_tag = static_cast<uint8_t>(((l * 29u) ^ (ds * 13u) ^ 0xA5u) & 0xFFu);
+                    REQ_CHECK(hp[0] == expected_tag && hp[kTestSlotBytes - 1u] == expected_tag);
+                    ++hot_cnt;
+                } else {
+                    REQ_CHECK(hp == nullptr);
+                }
+            }
+            REQ_CHECK(hot_cnt == caps[l]);
+        }
+        uring.shutdown();
+    };
+
+    // Exercise multi-batch preload (> kTestStagingSlots = 8) across all 40 layers
+    std::array<uint32_t, tp2::kNumLayers> caps_a{};
+    caps_a.fill(11u);
+    uint64_t dig_r0 = 0ULL, dig_r1 = 0ULL, dig_r1_rev = 0ULL;
+    run_mode_a_rank(0u, caps_a, false, dig_r0);
+    run_mode_a_rank(1u, caps_a, false, dig_r1);
+    REQ_CHECK(dig_r0 == dig_r1);
+
+    ds41::StartupAgreement sa_pair[2] = {make_base_agreement(2u), make_base_agreement(2u)};
+    ds41::apply_tp2_residency_startup_agreement(sa_pair[0], dig_r0);
+    ds41::apply_tp2_residency_startup_agreement(sa_pair[1], dig_r1);
+    std::string agree_err;
+    REQ_CHECK(ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+
+    run_mode_a_rank(1u, caps_a, true, dig_r1_rev);
+    REQ_CHECK(dig_r1_rev != dig_r0);
+    sa_pair[1] = make_base_agreement(2u);
+    ds41::apply_tp2_residency_startup_agreement(sa_pair[1], dig_r1_rev);
+    REQ_CHECK(!ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+}
+
 static void test_ewma_fault_propagation_and_arbiter() {
     namespace sa = ds41::runtime::tp2_stage_a;
     namespace tp2 = ds41::tp2;
@@ -471,6 +648,7 @@ int main() {
     test_startup_agreement_w2_and_w3_w4_bit_identity();
     test_stage_a_gates_and_env_resolution();
     test_expb_validation_and_mode_b_residency_bootstrap();
+    test_mode_a_cuda_malloc_residency_bootstrap();
     test_ewma_fault_propagation_and_arbiter();
     std::printf("[ALL PASS] test_tp2_stage_a_runtime_host (%d checks)\n", g_checks);
     return 0;

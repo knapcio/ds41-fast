@@ -1464,7 +1464,11 @@ bool Ds41Tp4Runtime::forward_tokens(
             // Pass 6A P0-2 / Pass 12A: Only consult graph cache when locally healthy & enabled;
             // when disabled or capture fails, still execute the exact same prestaged segment
             // `run_decode_graph_segment(...)` eagerly so all 4 ranks stay in lockstep!
-            const bool allow_graph_cache = DecodeGraphGate::should_attempt(gin);
+            // On TP=2 NVMe offload, only decode-split-eligible M values are CUDA-Graph safe
+            // (larger M falls back to the eager host-sync prefill cold-bank sweep).
+            const bool allow_graph_cache =
+                DecodeGraphGate::should_attempt(gin) &&
+                (!tp2_offload_active_ || tp2_decode_split_eligible(M));
             decode_graphs_.advance_capture_step();
             if (do_head) prepare_lm_head(M, keep_full_logits_graph_ok); // may allocate: not inside a capture
             auto exec_decode_segment = [&](uint8_t segment, uint8_t cur_engram_bits) -> bool {
@@ -1548,6 +1552,10 @@ bool Ds41Tp4Runtime::forward_tokens(
                                 }
                                 if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_) {
                                     decode_graphs_.invalidate_all();
+                                    std::fprintf(stderr,
+                                        "[ds41_tp4] rank=%d fatal capture recovery failure for M=%d seg=%u (end=%s, body=%s)\n",
+                                        weights_->rank(), M, static_cast<unsigned>(segment),
+                                        cudaGetErrorString(cap_end), cap_err.c_str());
                                     if (err_out) {
                                         *err_out = c1_moe_pdl_redasync_fatal_
                                             ? "C1 MoE PDL red.async runtime poisoned during graph capture"
@@ -4329,7 +4337,31 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         }
     };
     reject_if(!paired_32k_enabled_, "flag_off");
-    reject_if(tp2_offload_active_, "tp2_offload_active");
+    if (tp2_offload_active_) {
+#ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
+        if (weights_->world_size() == 2 && ds41::tp2_wave_lm::env_tp2_prefill_layer_major()) {
+            const size_t h4_a_b = static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
+            const size_t h4_b_b = h4_a_b;
+            const size_t sub_out_b = static_cast<size_t>(cfg_.max_batch_tokens) * kHiddenSize * sizeof(float);
+            const auto lm_plan = ds41::tp2_wave_lm::plan_tp2_layer_major_superchunk(
+                M_pair, ds41::paired_32k::kFullChunkTokens,
+                pf_scratch_arena_bytes_, h4_a_b, h4_b_b, sub_out_b,
+                /*resident_decoders=*/(prefill_slice_cuts_ != nullptr) ? 1 : 0,
+                enc_cqsp64_enabled_ && env_enc_cqsp64());
+            if (!lm_plan.valid) {
+                reject_if(true, lm_plan.reject_reason);
+            } else {
+                // Layer-Major super-chunk layout verified (0 B extra permanent RAM); stays on
+                // fail-closed sequential fallback until 26_moe.cuh Wave B3 ascending-eid sweep is wired.
+                reject_if(true, "tp2_layer_major_ready_pending_moe_wave_wiring");
+            }
+        } else {
+            reject_if(true, "tp2_offload_active");
+        }
+#else
+        reject_if(true, "tp2_offload_active");
+#endif
+    }
     reject_if(!p32k_scratch_ready_, "scratch_not_ready");
     reject_if(!p32k_w2_smem_ready_, "w2_smem_not_ready");
     reject_if(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");

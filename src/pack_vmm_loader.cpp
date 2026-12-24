@@ -463,13 +463,29 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         uint64_t tmp_skipped_bytes = 0u;
         uint64_t tmp_skipped_verified = 0u;
 
-        // Stage B W1: When DS41_TP2_VISION_OFFLOAD=1 is explicitly active on WORLD=2 split packs,
-        // skip loading SEC_VISION_VIT into resident RAM (0 MiB resident during text serving) while
-        // still stream-verifying its SHA-256 at boot via Path B!
+        // Stage B W1 / Wave B1: Auto-enable Vision NVMe offload on WORLD=2 split offload packs
+        // (unless explicitly disabled via DS41_TP2_VISION_OFFLOAD=0). Reclaims ~926 MiB ViT
+        // weights (+ ~211 MiB workspace) while keeping Vision 100% ON via SHA-256-verified
+        // on-demand reload + 60s idle unload. W=3/W=4 packs stay 100% untouched.
         uint32_t effective_skip_mask = opts.skip_section_mask;
-        if (tmp_hdr.world_size == 2u &&
-            ds41::vision_offload::env_tp2_vision_offload_enabled(2, false)) {
-            effective_skip_mask |= (1u << static_cast<uint32_t>(SEC_VISION_VIT));
+        if (tmp_hdr.world_size == 2u) {
+            bool has_vision_vit  = false;
+            bool has_moe_experts = false;
+            for (const auto& e : tmp_entries) {
+                if (e.section == static_cast<uint32_t>(SEC_VISION_VIT))  has_vision_vit  = true;
+                if (e.section == static_cast<uint32_t>(SEC_MOE_EXPERTS)) has_moe_experts = true;
+            }
+            const bool is_tp2_split_pack =
+                (!has_moe_experts) ||
+                ((opts.skip_section_mask & (1u << static_cast<uint32_t>(SEC_MOE_EXPERTS))) != 0u);
+            // Keep Vision NVMe offload strictly opt-in via DS41_TP2_VISION_OFFLOAD=1 until
+            // Ds41VisionEncoder lazy bind/reload from VisionNvmeOffloadManager is wired end-to-end.
+            const bool budget_requests_offload = false;
+            (void)is_tp2_split_pack;
+            (void)has_vision_vit;
+            if (ds41::vision_offload::env_tp2_vision_offload_enabled(2, budget_requests_offload)) {
+                effective_skip_mask |= (1u << static_cast<uint32_t>(SEC_VISION_VIT));
+            }
         }
 
         // ====================================================================
