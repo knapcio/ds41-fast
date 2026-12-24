@@ -356,8 +356,6 @@ static void test_cap_profile() {
     REQ_CHECK(bud::parse_cap_profile("tail", p) && p == bud::CapProfile::Tail);
     REQ_CHECK(std::string(bud::cap_profile_name(p)) == "tail");
     REQ_CHECK(bud::parse_cap_profile("entropy", p) && p == bud::CapProfile::Entropy);
-    REQ_CHECK(bud::parse_cap_profile("routed", p) && p == bud::CapProfile::Routed);
-    REQ_CHECK(std::string(bud::cap_profile_name(p)) == "routed");
     REQ_CHECK(!bud::parse_cap_profile("Tail", p) && !bud::parse_cap_profile("1", p));
 
     const auto caps_of = [](uint32_t avg, bud::CapProfile profile) {
@@ -390,9 +388,6 @@ static void test_cap_profile() {
         REQ_CHECK(sum(tail, 20u, 40u) > sum(entropy, 20u, 40u));
         REQ_CHECK(sum(tail, 1u, 20u) < sum(entropy, 1u, 20u));
         REQ_CHECK(tail == caps_of(avg, bud::CapProfile::Tail));
-        const Caps routed = caps_of(avg, bud::CapProfile::Routed);
-        REQ_CHECK(sum(routed, 0u, 40u) == avg * 40u && routed != entropy);
-        REQ_CHECK(*std::min_element(routed.begin(), routed.end()) >= 192u);
         // Both ranks must start with the same profile.
         const uint64_t d = digest_of(tail);
         REQ_CHECK(d == digest_of(tail) && d != digest_of(entropy));

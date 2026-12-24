@@ -39,11 +39,12 @@
 #include "ds41_tp2_experts_format.hpp"
 #include "ds41_tp2_memory_budget.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
+#include "ds41_tp2_prefill_stream.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
-#include "ds41_tp2_tail_batch.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_ws_loan.hpp"
+#include "ds41_shared_prefill.hpp"
 
 #include <algorithm>
 #include <array>
@@ -267,7 +268,7 @@ inline uint64_t plan_carveout_resident_bytes(
 }
 
 // A prefill bank is one registered slab, so it holds at most the slab split of its stride: 112 slots at 9 MiB, 56 at
-// 18 MiB.
+// 18 MiB. The split of a compact stride is the same or larger by a slot or two.
 inline uint32_t resolve_tp2_prefill_bank_slots(
     const char* env_slots = nullptr,
     uint32_t default_slots = kDefaultPrefillBankSlots,
@@ -519,10 +520,11 @@ inline bool validate_expb_for_offload_runtime(
         }
         return false;
     }
-    if (idx.hdr.blob_stride_bytes != spec.slot_bytes) {
+    const uint64_t compact_bytes = ds41::tp2::compact_slot_layout(spec.blob_offsets()).stride_bytes;
+    if (idx.hdr.blob_stride_bytes != spec.slot_bytes && idx.hdr.blob_stride_bytes != compact_bytes) {
         if (err_out) {
-            *err_out = "DS41EXPB blob_stride_bytes mismatch (expected " +
-                       std::to_string(spec.slot_bytes >> 20) + ".000 MiB)";
+            *err_out = "DS41EXPB blob_stride_bytes mismatch (expected " + std::to_string(spec.slot_bytes >> 20) +
+                       ".000 MiB, or " + std::to_string(compact_bytes) + " B with packed scales)";
         }
         return false;
     }
@@ -739,7 +741,7 @@ inline bool preload_residency_from_expb(
                     return false;
                 }
                 ops[i].file_offset = expb_idx.byte_offset_of[l][eid];
-                ops[i].dst         = read_dst;
+                ops[i].dst         = ds41::tp2::slot_ref_address(read_dst);
                 ops[i].byte_len    = static_cast<uint32_t>(slot_bytes);
                 ops[i].buf_index   = buf_idx_fn(l, slot, i);
                 ops[i].slot_tag    = slot;
@@ -2267,6 +2269,14 @@ inline Tp4CommHooks make_roce_comm_hooks(
     return hooks;
 }
 
+struct EngramSeriesChunk {
+    const int32_t* slot_ids;
+    const int32_t* token_ids;
+    const int32_t* positions;
+    int            M;
+    uint8_t*       d_raw; // M * tp1_lm::kEngramRawTokenBytes on the device, not used for the last chunk
+};
+
 struct EngramRuntimeProvider {
     // Optional callback to fetch Engram raw rows `[M, 24, 256]` BF16 on device for `layer_id` in {1, 14}.
     // Pass 6A P1-2 fail-closed contract:
@@ -2325,6 +2335,9 @@ struct EngramRuntimeProvider {
         int ma1_tokens,
         int ma2_tokens
     )> start_prefetch_paired;
+    // The rows of both Engram layers for every chunk of such a pass, so that no layer waits for them. One rank only,
+    // null when it is off. finish_prefetch ends it: before the memory behind d_raw goes to someone else.
+    std::function<bool(const EngramSeriesChunk* chunks, int n)> start_prefetch_series;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
@@ -2889,6 +2902,24 @@ public:
         std::string* err_out = nullptr,
         uint32_t prompt_total_len = 0
     );
+
+    // The next chunks of several prompts with one pass over the experts, on one or two offloading ranks
+    // (ds41_shared_prefill.hpp, DS41_PREFILL_SHARED). The bits are those of forward_tokens() for one prompt after the
+    // other, and that is also what runs if a gate says no. All ranks call it with the same parts.
+    struct SharedPrefillPart { // the arguments of forward_tokens()
+        const int32_t*            slot_ids         = nullptr;
+        const int32_t*            token_ids        = nullptr;
+        const int32_t*            positions        = nullptr;
+        int                       M                = 0;
+        const ds41::SampleParams* sample_params    = nullptr;
+        ForwardOutput*            out              = nullptr;
+        uint32_t                  prompt_total_len = 0;
+    };
+    int shared_prefill_max_parts() const noexcept { return share_max_parts_; } // 0 = off
+    bool tp1_layer_major_tail() const noexcept { return tp1_lm_tail_; } // may a short last chunk join a group?
+    // How many of the first chunks have room for their buffers now, 0 if fewer than two.
+    int shared_prefill_fit(const std::vector<int>& rows) const;
+    bool forward_tokens_shared(const std::vector<SharedPrefillPart>& parts, std::string* err_out = nullptr);
 
     // Executes a single transformer layer `L` in-place on device 4-stream state
     // `d_h4 [M, 4, 5120]` BF16 and `d_pre_mix [M, 4]` FP32 (exposed for modular testing).
@@ -5486,7 +5517,7 @@ private:
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
-    bool tp2_admit_seeds(const std::vector<ds41::tp2::PrefillAdmitEntry>& seeds, int e_lo, int e_hi, int bank,
+    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
                          std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
@@ -5524,9 +5555,9 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
     };
-    // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared tail pass up to four
-    // prompts.
-    static constexpr int kTp2MaxPrefillChunks = std::max(ds41::tp2_tail::kMaxPrompts, ds41::tp1_lm::kMaxSubchunks);
+    // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared pass one chunk of up
+    // to eight prompts.
+    static constexpr int kTp2MaxPrefillChunks = std::max(ds41::shared_prefill::kMaxParts, ds41::tp1_lm::kMaxSubchunks);
 
     bool drain_tp2_pf_prestream(std::string* err_out = nullptr) noexcept;
     bool tp2_bulk_cold(int layer, int rows) const noexcept;
@@ -5534,6 +5565,17 @@ private:
     bool tp2_start_bank_read(int layer, std::vector<uint16_t> eids, int bank,
                              ds41::tp2::PrefillBankHandle& handle, std::string* err_out);
     bool tp2_start_prestream(int layer, int bank, std::string* err_out);
+    // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
+    bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
+    bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out);
+    void tp2_stream_guess(int layer);
+    ds41::tp2::PrefillStream tp2_pf_stream_;
+    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
+    int      tp2_guess_chunks_ = 0; // blocks of counts in it, one per chunk
+    int32_t* d_tp2_guess_eids_ = nullptr;
+    float*   d_tp2_guess_rw_   = nullptr;
+    int32_t* d_tp2_guess_blk_  = nullptr;
+    int32_t* h_tp2_guess_blk_  = nullptr;
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk) const noexcept;
@@ -5545,7 +5587,10 @@ private:
                                     const std::function<bool(int)>& bind_csr, std::string* err_out);
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
-    int tp2_sweep_max_rows() const noexcept { return std::max(2, tp1_lm_subs_) * cfg_.max_batch_tokens; }
+    int tp2_sweep_max_rows() const noexcept {
+        return std::max({2, tp1_lm_subs_, share_max_parts_}) * cfg_.max_batch_tokens +
+               (tp1_lm_tail_ ? ds41::tp1_lm::kDecoderTailRows : 0);
+    }
     size_t tp2_ticket_words(int rows) const noexcept {
         return static_cast<size_t>(rows) * ds41::tp2_prefill_tma::kW2Bands;
     }
@@ -5561,6 +5606,7 @@ private:
     struct Tp1LmFrame { // what one chunk keeps while the others run
         __nv_bfloat16* h4_b      = nullptr;
         float*         moe_out   = nullptr;
+        uint8_t*       engram    = nullptr; // rows of the chunk before this one, see tp1_lm::kEngramRaw
         uint8_t*       act_fp8   = nullptr;
         uint8_t*       act_scale = nullptr;
         int32_t*       topk      = nullptr;
@@ -5575,7 +5621,7 @@ private:
     };
     struct Tp1LmBind;
     struct Tp1LmOps;
-    std::array<uint32_t, kNumLayers> tp1_lm_lendable() const noexcept;
+    std::array<uint32_t, kNumLayers> tp1_lm_lendable(int first_lender = ds41::tp1_lm::kLowestLender) const noexcept;
     const char* tp1_lm_reject_reason(const int32_t* slot_ids, const int32_t* positions, const ds41::tp1_lm::Group& group,
                                      const ForwardOutput* out, uint32_t prompt_total_len) const;
     bool tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const uint8_t* d_act_scale, int M, bool run_shared,
@@ -5583,6 +5629,7 @@ private:
     // Frame of the chunk whose attention runs. forward_single_layer_impl() then stops in front of the routed experts.
     const Tp1LmFrame* tp1_lm_frame_ = nullptr;
     int      tp1_lm_subs_      = 0;    // most chunks of one sweep, 0 = off
+    bool     tp1_lm_tail_      = false; // DS41_TP1_LAYER_MAJOR_TAIL
     uint64_t tp1_lm_fallbacks_ = 0ULL;
     bool     tp1_lm_logged_    = false;
 
@@ -5614,6 +5661,30 @@ private:
     uint64_t                                   tp2_ws_returns_ = 0ULL;
     uint64_t                                   tp2_ws_checks_  = 0ULL;
 
+    // Several prompts in one pass, src/runtime/28d_shared_prefill.cuh.
+    struct ShareState;
+    struct SharePart;
+    struct ShareOps;
+    const char* share_reject_reason(const std::vector<SharedPrefillPart>& parts) const;
+    // Chunks of several prompts, or a DS41_TP1_LAYER_MAJOR group with its short last chunk.
+    int share_most_parts() const noexcept {
+        return std::max(share_max_parts_, tp1_lm_tail_ ? std::min(tp1_lm_subs_ + 1, ds41::shared_prefill::kMaxParts) : 0);
+    }
+    // Rows of d_h4_b_ to keep for a chunk of `rows` rows while its experts run. The sharded prefill does not use them.
+    bool share_owns_h4b(int rows) const noexcept { return !sp_prefill_eligible_for_rows(rows); }
+    // Called in front of the routed experts of `layer`. Returns when they are in `out`.
+    bool share_wait_for_experts(int layer, const uint8_t* act_fp8, const uint8_t* act_scale, bool run_shared,
+                                float* out, int M, std::string* err_out);
+    // Whether run_nvme_offload_moe_routed() takes the decode path, which computes the routed experts at once.
+    bool nvme_offload_takes_decode_split(int M, bool sp_active, bool force_prefill_kernels) const noexcept {
+        return !sp_active && !force_prefill_kernels && tp2_decode_split_eligible(M);
+    }
+    SharePart* share_part_       = nullptr; // whose forward_tokens() runs now
+    int        share_h4b_rows_   = 0;       // rows of d_h4_b_ that the current layer reads behind its experts, -1 = a shard
+    int        share_max_parts_  = 0;       // most prompts of one pass, 0 = off
+    uint64_t   share_passes_     = 0ULL;
+    uint64_t   share_fallbacks_  = 0ULL;
+
     bool     nvme_offload_active_         = false;
     bool     tp2_decode_active_flag_     = false;
     bool     tp2_lm_handoff_l20_active_  = false;
@@ -5622,6 +5693,10 @@ private:
     int      tp2_pf_prestream_bank_      = 0;
     ds41::tp2::PrefillBankHandle tp2_pf_prestream_handle_{};
     int      tp2_pf_end_layer_           = kNumLayers; // first layer the running prefill does not compute
+    struct Tp2WaveTrace; // DS41_PREFILL_WAVE_TRACE, measurement only
+    std::shared_ptr<Tp2WaveTrace> tp2_wave_trace_;
+    void tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept;
+    void tp2_trace_flush() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     uint64_t tp2_prefill_seed_tag_       = 0ULL;

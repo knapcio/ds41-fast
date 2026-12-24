@@ -600,8 +600,7 @@ inline constexpr std::array<double, kTp2NumLayers> default_1214_entropy_weights(
 //   Entropy: the calibrated weights above.
 //   Tail:    all 384 experts of L0, and three times the weight for the CED decoder L20..L39 relative to L1..L19.
 //            The total stays the same, so L1..L19 pay for it with more cold reads in every prefill chunk.
-//   Routed:  the weights with the fewest cold experts per decode step, see `routed_1214_weights`.
-enum class CapProfile : uint8_t { Entropy = 0, Tail = 1, Routed = 2 };
+enum class CapProfile : uint8_t { Entropy = 0, Tail = 1 };
 
 inline constexpr int kCapProfileTailFirstLayer = 20;
 
@@ -609,35 +608,16 @@ inline constexpr int kCapProfileTailFirstLayer = 20;
 inline bool parse_cap_profile(const char* name, CapProfile& out) noexcept {
     out = CapProfile::Entropy;
     if (name == nullptr || name[0] == '\0' || std::strcmp(name, "entropy") == 0) return true;
-    if (std::strcmp(name, "tail") == 0) {
-        out = CapProfile::Tail;
-        return true;
-    }
-    if (std::strcmp(name, "routed") != 0) return false;
-    out = CapProfile::Routed;
+    if (std::strcmp(name, "tail") != 0) return false;
+    out = CapProfile::Tail;
     return true;
 }
 
 inline constexpr const char* cap_profile_name(CapProfile profile) noexcept {
-    return profile == CapProfile::Tail ? "tail" : profile == CapProfile::Routed ? "routed" : "entropy";
-}
-
-// Fitted to 1,750 decode steps of prose, code, structured text and chat in five languages: the expert directory was
-// replayed over the routed experts of every layer with different caps, and each slot went to the layer where it saves
-// the most cold experts. One set for one and two Sparks, a quarter of it is the entropy set. On the half of the steps
-// that it was not fitted to it has 2.6 to 4.3 % fewer cold experts than the entropy set with the same total.
-inline constexpr std::array<double, kTp2NumLayers> routed_1214_weights() noexcept {
-    return {{
-        2.23, 2.11, 1.70, 1.36, 1.38, 1.24, 0.73, 0.74, // L00..L07
-        0.85, 0.73, 0.67, 0.75, 1.05, 1.31, 0.63, 1.55, // L08..L15
-        0.53, 0.90, 0.79, 1.84, 0.67, 0.82, 0.75, 1.32, // L16..L23
-        0.50, 0.29, 0.48, 0.83, 0.51, 0.66, 0.64, 0.77, // L24..L31
-        0.80, 0.84, 0.93, 1.10, 0.97, 1.29, 1.34, 1.38  // L32..L39
-    }};
+    return profile == CapProfile::Tail ? "tail" : "entropy";
 }
 
 inline constexpr std::array<double, kTp2NumLayers> cap_profile_weights(CapProfile profile) noexcept {
-    if (profile == CapProfile::Routed) return routed_1214_weights();
     std::array<double, kTp2NumLayers> w = default_1214_entropy_weights();
     if (profile != CapProfile::Tail) return w;
     // The solver never exceeds 384, so this weight fills L0 before any other layer gets a slot above the floor.

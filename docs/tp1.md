@@ -21,7 +21,7 @@ This page has what is specific to one Spark. The build and the API are the same 
 | What | Size | Needed for |
 | :--- | ---: | :--- |
 | Checkpoint from Hugging Face | about 510&nbsp;GB | Packing only |
-| `rank0.experts.bin`: all 15,360 routed experts | 289.9&nbsp;GB | Running |
+| `rank0.experts.bin`: all 15,360 routed experts | 278.0&nbsp;GB | Running |
 | `engram_L1_rank0.bin` and `engram_L14_rank0.bin` | 209.7&nbsp;GB (2 × 104.9) | Running |
 | `rank0.ds41`: everything else | {{TP1_RANK0_DS41_GB}}&nbsp;GB | Running |
 | **Whole pack** | **{{TP1_PACK_TOTAL_GB}}&nbsp;GB** | Running |
@@ -51,6 +51,17 @@ ls -l "$PACK"
 - The packer writes the experts to their own file, `rank0.experts.bin`, for one and two Sparks. Do not turn this off with `--no-split-experts-bin`: the launcher stops without that file.
 - A pack for two, three or four Sparks does not work here.
 - To pin one revision of the checkpoint, use the [longer version of these steps](running.md#2-pin-the-checkpoint-and-pack-all-ranks) with `WORLD=1`.
+
+**A pack from before the compact form:** up to v0.18 the packer wrote every expert at its full size. Such a pack works as before, and you do not have to do anything. The size of `rank0.experts.bin` says which form it has: 289.9&nbsp;GB full, 278.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory:
+
+```bash
+python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp1" "$HOME/models/ds41-pack-tp1-compact"
+```
+
+- The old pack is only read. The script unpacks every new expert again from the drive and compares its SHA-256 with the original. `rank0.experts.bin` is then byte for byte the file that the packer writes today.
+- It needs 278&nbsp;GB of free space and took under 5 minutes here. The other files become hard links and need no space.
+- Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory and start the server. The log says `experts file and resident slots: compact`.
+- Once the server runs, you can delete the old directory. Keep it if you want to go back to v0.18 or older: those versions refuse the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
 
 The directory must then have these ten files:
 
@@ -110,8 +121,8 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## How it works
 
-- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 18&nbsp;MiB on the SSD, all of them 270&nbsp;GiB. RAM holds {{TP1_RESIDENT_AVG}} experts per layer on average, between {{TP1_RESIDENT_MIN}} and {{TP1_RESIDENT_MAX}}: layers that spread their work over more experts get more places. While the server runs, the engine learns which experts are used together, keeps those that go with the present text and replaces the others.
-- **Compact places.** In RAM an expert takes 17.262&nbsp;MiB instead of 18, so more of them fit into the same memory. The result has the same bits. The [TP=2 page](tp2.md#how-it-works) explains the format.
+- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 17.262&nbsp;MiB, all of them 259&nbsp;GiB on the SSD. RAM holds {{TP1_RESIDENT_AVG}} experts per layer on average, between {{TP1_RESIDENT_MIN}} and {{TP1_RESIDENT_MAX}}: layers that spread their work over more experts get more places. While the server runs, the engine learns which experts are used together, keeps those that go with the present text and replaces the others.
+- **Compact experts.** Packed scales make an expert 17.262&nbsp;MiB instead of 18, on the SSD and in RAM. A missing one arrives sooner, and more of them fit into the same memory. The result has the same bits. The [TP=2 page](tp2.md#how-it-works) explains the format.
 - **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. During that wait the first two are also copied to their place in RAM. The experts file is only read, never written.
 - **Read-ahead.** While a layer waits for its own experts, the GPU asks the router of the next layer which experts it will probably pick. The first two weight matrices of all guesses are read first, then the third, as soon as the drive is free. A wrong guess costs a read and nothing else.
 - **Long prompts.** Prefill runs in chunks of 16,384 tokens. For each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next one is read. A long prompt therefore costs far fewer reads per token than decoding. Up to four chunks of one prompt go through the first 20 layers together and share these reads, so a 64K prompt reads the missing experts of those layers once instead of four times. They do so only while no other request is generating.
@@ -128,9 +139,9 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | Setting | Default on one Spark | What it does |
 | :--- | :--- | :--- |
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 8.5&nbsp;GiB for the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
-| `DS41_TP2_COMPACT_SLOTS` | `1` | Compact places. `0` keeps 18&nbsp;MiB per expert |
-| `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `routed` gives each place to the layer where it saved the most reads in recorded decode steps. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
-| `DS41_TP2_WS_LOAN` | `0` | `1` lets experts use the prefill workspace while the server decodes: about 264 more places, with no more memory. A prompt or turn with more than 512 new tokens takes back what it needs first, in less than 50&nbsp;ms: with 2,048 tokens 225 of the places stay, with more than 8,192 none. `DS41_TP2_WS_LOAN_KEEP_ROWS` (`8192`) lowers that limit. The output is the same. `2` also checks before every pass that nobody wrote into these places (slow, for tests) |
+| `DS41_TP2_COMPACT_SLOTS` | `1` | Only for a pack from before the compact form: `1` packs the scales in RAM, `0` keeps 18&nbsp;MiB per expert |
+| `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_WS_LOAN` | `0` | `1` lets experts use the prefill workspace while the server decodes: about 264 more places, with no more memory. A prompt or turn with more than 512 new tokens takes back what it needs first, in less than 50&nbsp;ms: with 2,048 tokens 225 of the places stay, with more than 8,192 none. `DS41_TP2_WS_LOAN_KEEP_ROWS` (`8192`) lowers that limit, and with `0` every such prompt takes back all places. The answers are the same. `2` also checks before every pass that nobody wrote into these places (slow, for tests) |
 | `DS41_TP2_EVICTION` | `corouted` | Which expert leaves RAM when a missing one comes in. `corouted` learns while the server runs which experts are used together, and keeps those that go with the present text. `lfu` removes the one used least of late. The output is the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED_K` | `5` | Most experts to read ahead per layer, `1` to `6`. Each takes 36&nbsp;MiB of memory |
@@ -190,7 +201,7 @@ The first requests after a start are slower, because the experts they need are n
 ## Limits
 
 - **Speed depends on the SSD and on the text.** A new topic needs other experts, so speed drops for a while and then recovers. Many requests on different topics compete for the same places in RAM.
-- **Follow-up messages start slowly.** The engine computes the last 5,000 tokens or so of the conversation again, because it cannot continue directly from the end of the cached prompt as on two and four Sparks. In conversations of 2K, 13K and 45K tokens the first token of a short follow-up came after 6.9 to 7.5&nbsp;s at 2,200&nbsp;MHz.
+- **Long follow-up messages start slowly.** A text message of up to 1,024 new tokens continues directly from the end of the cached prompt: in 22 conversations of 1K to 48K tokens its first token came after 2.0 to 4.8&nbsp;s at 2,200&nbsp;MHz, against 4.8 to 18.8&nbsp;s without the cache. For a longer message, or one in a conversation with images, the engine may compute the last 5,000 tokens or so again.
 - **16 request slots** by default, instead of 64 on three or four Sparks.
 - **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done. To leave more room, for example for many long prompts and images at the same time, set `DS41_TP2_AVG_CAP` to a number: `auto` equals about `121` on a Spark without a desktop session, and each step down frees 720&nbsp;MiB.

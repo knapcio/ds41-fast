@@ -138,6 +138,7 @@ namespace {
 #include "runtime/28_prefill_pingpong.cuh"
 #include "runtime/28b_prefill_paired_32k.cuh"
 #include "runtime/28c_tp1_layer_major.cuh"
+#include "runtime/28d_shared_prefill.cuh"
 #include "runtime/29_decode_forward.cuh"
 #include "runtime/30_dspark_window.cuh"
 #include "runtime/31_dspark_body.cuh"

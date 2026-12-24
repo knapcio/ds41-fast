@@ -543,6 +543,13 @@ inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on, bool
     return has_cyclic4 ? cyclic4_on : requested;
 }
 
+// The ranks of the cluster. Without sequence-parallel prefill several ranks run other mHC kernels in a cold chunk than
+// in a forced one, so they need it, and a tail that qualifies. One rank shares neither chunks nor tails: its cold chunks
+// of any size run the kernels of a forced one, or kernels that round alike.
+inline constexpr bool micro_cont_ranks_ok(int world, bool sp_prefill, bool tail_ok) noexcept {
+    return world == 1 || (sp_prefill && tail_ok);
+}
+
 // CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).
 inline constexpr uint32_t kForwardFlagForcePrefillClass = 1u << 24;
 // Chunks that may carry it: 1..1024 prompt rows inside [0, prompt_total_len).

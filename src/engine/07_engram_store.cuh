@@ -659,7 +659,10 @@ public:
                     }
                     touched_bytes += raw_bytes;
                 }
-                (void)ensure_device_raw_stage(raw_bytes);
+                // One rank decodes one block of rows at a time.
+                (void)ensure_device_raw_stage(own_raw_rows(max_prefill_chunk)
+                    ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes)
+                    : raw_bytes);
             }
             if (!(sparse_elig && gpu_dequant_enabled_)) {
                 touch_pinned(pf_buf_[li], pf_rows * ds41::runtime::kEngramFlatDim, pool_for(li));
@@ -683,7 +686,7 @@ public:
             touch_vec(sc.row_ids, total_req);
             touch_vec(sc.owned_out_idx, est_k);
             touch_vec(sc.owned_gids, est_k);
-            touch_vec(sc.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
+            if (!own_raw_rows(max_prefill_chunk)) touch_vec(sc.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
             touch_vec(sc.miss_indices, est_k);
             if (cache_enabled_) sc.cache_lookups.reserve(est_k);
             if (sparse_elig) {
@@ -739,6 +742,7 @@ public:
 
     bool close(bool preserve_gpu_bufs = false) {
         stop_prefetch_thread();
+        close_series(preserve_gpu_bufs);
         draft_lanes_.reset();
         engram_pool_l1_.stop();
         engram_pool_l14_.stop();
@@ -1481,6 +1485,7 @@ public:
     // Drains any remaining background prefetch work at the end of forward_tokens
     // (no-op in ~20 ns on normal completion since L14 finished 25+ layers earlier).
     void finish_batch(bool preserve_launched_lookahead = false) noexcept {
+        finish_series();
         if (!pf_thread_started_) {
             clear_lookahead_state();
             return;
@@ -1748,6 +1753,11 @@ public:
             return start_draft_prefetch(&pipe.plan.slot, &r.tokens[r.emitted - 1], &anchor,
                 1, pipe.plan.draft_k, mb, {&slot, pipe.sequence, mb}, &pipe.plan);
         };
+        if (tp1_ahead_ == 2 && own_raw_rows(sp_min_m_)) {
+            prov.start_prefetch_series = [this](const ds41::runtime::EngramSeriesChunk* chunks, int n) {
+                return start_series(chunks, n);
+            };
+        }
         prov.finish_prefetch = [this]() {
             this->finish_batch();
         };
@@ -1758,6 +1768,166 @@ public:
     }
 
 private:
+    // The rows of both Engram layers for all chunks of a pass that runs the encoder layer by layer (one rank). The
+    // buffers of the store hold one chunk per layer, so every chunk but the last goes on to memory of the caller.
+    static constexpr size_t kRawTokenBytes =
+        static_cast<size_t>(ds41::runtime::kEngramRowsPerLayer) * ds41::engram::kPhysicalRowBytes;
+    static_assert(kRawTokenBytes == ds41::tp1_lm::kEngramRawTokenBytes);
+    struct SeriesItem {
+        int         li = 0, slot = 0, pos0 = 0, M = 0;
+        uint8_t*    d_raw = nullptr; // null: the rows stay in pf_raw_buf_[li]
+        bool        ready = false, ok = false;
+        bool        used  = false;   // the GPU has the last decode of these rows in its queue, in front of used_ev
+        cudaEvent_t used_ev = nullptr;
+    };
+    struct Series {
+        std::thread                       thread;
+        std::mutex                        mu;
+        std::condition_variable           cv;
+        std::vector<SeriesItem>           items; // layer 1 for every chunk, then layer 14
+        std::vector<std::vector<int64_t>> toks4; // per chunk
+        bool                              cancel = false;
+        cudaStream_t                      copy_stream = nullptr;
+    };
+
+    bool start_series(const ds41::runtime::EngramSeriesChunk* chunks, int n) {
+        if (n < 2 || !prefetch_enabled_ || !pf_thread_started_) return false;
+        for (int s = 0; s < n; ++s) {
+            if (!is_sp_sparse_a2a_eligible(0, chunks[s].M, false) || !is_sp_sparse_a2a_eligible(1, chunks[s].M, false)) return false;
+            if (s + 1 < n && !chunks[s].d_raw) return false;
+        }
+        finish_batch(); // the workers are idle and leave their buffers alone
+        if (!series_.copy_stream && cudaStreamCreateWithFlags(&series_.copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            series_.copy_stream = nullptr;
+            return false;
+        }
+        series_.cancel = false;
+        series_.items.resize(2u * static_cast<size_t>(n));
+        series_.toks4.resize(static_cast<size_t>(n));
+        for (int s = 0; s < n; ++s) {
+            const auto& c = chunks[s];
+            snapshot_toks4(c.slot_ids, c.token_ids, c.positions, c.M, series_.toks4[static_cast<size_t>(s)]);
+            for (int li = 0; li < 2; ++li) {
+                SeriesItem& it = series_.items[static_cast<size_t>(li * n + s)];
+                const cudaEvent_t ev = it.used_ev;
+                it = SeriesItem{li, c.slot_ids[0], c.positions[0], c.M, s + 1 < n ? c.d_raw : nullptr};
+                it.used_ev = ev;
+                if (!ev && cudaEventCreateWithFlags(&it.used_ev, cudaEventDisableTiming) != cudaSuccess) return false;
+            }
+        }
+        series_.thread = std::thread([this, n]() { series_loop(n); });
+        return true;
+    }
+
+    // One read after the other. The first layer has only layer 0 in front of it, the second one twelve layers.
+    void series_loop(int n) noexcept {
+        for (size_t i = 0u; i < series_.items.size(); ++i) {
+            SeriesItem& it = series_.items[i];
+            const size_t s = i % static_cast<size_t>(n);
+            const auto cancelled = [this]() {
+                std::lock_guard<std::mutex> lk(series_.mu);
+                return series_.cancel;
+            };
+            bool ok = !cancelled() &&
+                wait_h2d_event_safe(pf_h2d_ev_[it.li], pf_h2d_ev_recorded_[it.li], pf_h2d_stream_[it.li], "series_reuse");
+            LayerScratch& sc = pf_scratch_[it.li];
+            if (ok) {
+                uint64_t hits = 0u, misses = 0u;
+                size_t own = 0u;
+                sc.allow_read_rings = true;
+                ok = prepare_local_rows_sparse_a2a(
+                    it.li, series_.toks4[s].data(), ds41::runtime::SpEngramRows{it.M, 0, 1}, pf_buf_[it.li], &pf_raw_buf_[it.li],
+                    sc, pool_for(it.li), hits, misses, own, /*defer_cache_commit=*/cache_enabled_);
+            }
+            if (ok && it.d_raw) {
+                if (it.li == 1) { // layer 1 reads the same memory
+                    SeriesItem& before = series_.items[s];
+                    std::unique_lock<std::mutex> lk(series_.mu);
+                    series_.cv.wait(lk, [&]() { return before.used || series_.cancel; });
+                    ok = !series_.cancel;
+                    lk.unlock();
+                    ok = ok && cudaEventSynchronize(before.used_ev) == cudaSuccess;
+                }
+                ok = ok && cudaMemcpyAsync(it.d_raw, pf_raw_buf_[it.li].data(), static_cast<size_t>(it.M) * kRawTokenBytes,
+                                           cudaMemcpyHostToDevice, series_.copy_stream) == cudaSuccess &&
+                     cudaStreamSynchronize(series_.copy_stream) == cudaSuccess;
+            }
+            {
+                std::lock_guard<std::mutex> lk(series_.mu);
+                it.ok    = ok;
+                it.ready = true;
+            }
+            series_.cv.notify_all();
+            // The next requests go on from the end of the prompt, so only these rows are worth a place in the cache.
+            if (ok && !it.d_raw && cache_enabled_) commit_scratch_misses_to_cache(sc);
+        }
+    }
+
+    // Joins the reads. Nothing copies into the memory of the caller afterwards.
+    void finish_series() noexcept {
+        if (!series_.thread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(series_.mu);
+            series_.cancel = true;
+        }
+        series_.cv.notify_all();
+        series_.thread.join();
+    }
+
+    void close_series(bool preserve_gpu_bufs) noexcept {
+        finish_series();
+        for (auto& it : series_.items) if (it.used_ev && !preserve_gpu_bufs) (void)cudaEventDestroy(it.used_ev);
+        series_.items.clear();
+        if (series_.copy_stream && !preserve_gpu_bufs) (void)cudaStreamDestroy(series_.copy_stream);
+        series_.copy_stream = nullptr;
+    }
+
+    // ABSENT: these rows are not part of the series.
+    ds41::runtime::EngramFetchStatus fetch_series_rows(int li, int slot, int pos, int mc, __nv_bfloat16* d_out,
+                                                       cudaStream_t stream, StepProfileStats* prof) {
+        using Status = ds41::runtime::EngramFetchStatus;
+        SeriesItem* it = nullptr;
+        for (auto& x : series_.items) if (x.li == li && x.slot == slot && pos >= x.pos0 && pos - x.pos0 < x.M) it = &x;
+        if (!it) return Status::ABSENT;
+        const int m0 = pos - it->pos0;
+        if (mc > it->M - m0) return Status::ERROR;
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::unique_lock<std::mutex> lk(series_.mu);
+            series_.cv.wait(lk, [&]() { return it->ready; });
+            if (!it->ok) return Status::ERROR;
+            if (prof) {
+                const double ms = StepProfileStats::ms_since(t0);
+                prof->engram_nvme_ms += ms;
+                (li == 0 ? prof->engram_l1_nvme_ms : prof->engram_l14_nvme_ms) += ms;
+            }
+        }
+        const size_t at = static_cast<size_t>(m0) * kRawTokenBytes, bytes = static_cast<size_t>(mc) * kRawTokenBytes;
+        const uint8_t* d_src = it->d_raw ? it->d_raw + at : nullptr;
+        if (!d_src) {
+            if (!ensure_device_raw_stage(bytes) ||
+                cudaMemcpyAsync(d_engram_raw_stage_, pf_raw_buf_[li].data() + at, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                !record_h2d_event_safe(pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], stream, "series_h2d")) {
+                return Status::ERROR;
+            }
+            d_src = d_engram_raw_stage_;
+        }
+        const size_t head_rows = static_cast<size_t>(mc) * ds41::runtime::kEngramRowsPerLayer;
+        rt_engram_dequant_264b_to_bf16_kernel<<<static_cast<unsigned int>(head_rows), 256, 0, stream>>>(d_src, d_out, head_rows);
+        if (cudaGetLastError() != cudaSuccess) return Status::ERROR;
+        if (m0 + mc == it->M) {
+            if (cudaEventRecord(it->used_ev, stream) != cudaSuccess) return Status::ERROR;
+            {
+                std::lock_guard<std::mutex> lk(series_.mu);
+                it->used = true;
+            }
+            series_.cv.notify_all();
+        }
+        return Status::READY;
+    }
+
+    Series series_{};
+
     void print_stall_line() noexcept {
         ds41::engram_stall::Line line;
         if (!stall_.take(apst_keepalive_.clock(), ds41::engram_stall::now_ns(), line)) return;
@@ -1832,7 +2002,17 @@ private:
             ? ds41::tp::sp_pad_rows(M, world_size_) : M);
     }
 
+    // DS41_TP1_ENGRAM_AHEAD: a prefill chunk of one rank takes the path of the sparse exchange without an exchange. Its
+    // rows go from the drive to their place in pf_raw_buf_ and the GPU decodes them, with the bits of the host decoder.
+    bool own_raw_rows(int M) const noexcept {
+        return tp1_ahead_ != 0 && !tp_policy_.uses_rdma && gpu_dequant_enabled_ && direct_dst_enabled_ && coalesce_enabled_ &&
+               M >= sp_min_m_;
+    }
+
     bool is_sp_sparse_a2a_eligible(int li, int M, bool fused_decode) const noexcept {
+        if (own_raw_rows(M)) {
+            return li >= 0 && li < 2 && layers_[li].active && layers_[li].is_packed4k && !fused_decode;
+        }
         return sparse_a2a_enabled_ &&
                li >= 0 && li < 2 &&
                layers_[li].active &&
@@ -2995,6 +3175,7 @@ private:
     }
 
     void stop_prefetch_thread() {
+        finish_series();
         if (!pf_thread_started_) return;
         draft_pf_stop_.store(true, std::memory_order_release);
         pf_cancel_.store(true, std::memory_order_release);
@@ -4212,6 +4393,12 @@ private:
         LayerStore& ls = layers_[li];
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
 
+        if (series_.thread.joinable()) {
+            const auto st = fetch_series_rows(li, h_slot_ids[0], h_positions[0], mc, d_engram_rows_bf16, stream, prof);
+            if (st != ds41::runtime::EngramFetchStatus::ABSENT) return st;
+            finish_series();
+        }
+
         // Fast path: consume async parallel-prefetched full-batch buffer!
         // On decode (M <= 96, both layers active), L1 waits for BOTH L1 & L14 local NVMe and fuses
         // [L1 | L14] into ONE SINGLE `hypercube_gather_disjoint_bf16` call (halving RoCE round-trips
@@ -4826,6 +5013,7 @@ private:
 
     int rank_ = 0;
     int world_size_ = 1;
+    int tp1_ahead_ = ds41::tp1_lm::engram_ahead_from_env();
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool any_active_ = false;
     bool vision_enabled_ = false;
