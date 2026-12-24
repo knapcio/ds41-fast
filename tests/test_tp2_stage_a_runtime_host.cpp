@@ -490,6 +490,62 @@ static void test_exact_total_slot_residency() {
                                              spec.default_avg_cap) == 0u);
     }
 
+    // Fewer slots can need more RAM: the caps change, and other layers fit into the carve-out. With 2,176 MiB of
+    // carve-out and 88,602 MiB of RAM 10,520 compact slots fit, 10,519 do not.
+    const auto budget_of = [](uint64_t ram_mib, uint64_t carveout_mib, uint64_t slot_b, uint32_t min_cap) {
+        sa::AutoSlotBudget b{};
+        b.avail_mib                = ram_mib + sa::kDefaultAutoHeadroomMiB;
+        b.carveout_remaining_bytes = carveout_mib << 20;
+        b.slot_bytes               = slot_b;
+        b.min_layer_cap            = min_cap;
+        b.fallback_avg_cap         = 252u;
+        return b;
+    };
+    const auto own_total = [](const sa::AutoSlotBudget& b) { return sa::solve_common_auto_total_slots(&b, 1); };
+    const auto entropy   = ds41::tp2_budget::CapProfile::Entropy;
+    const uint64_t compact_b = tp2::kCompactSlotStrideBytes;
+    const uint32_t min_cap2  = ds41::tp::NvmeOffloadSpec::for_world(2).min_layer_cap;
+    const auto     uneven    = budget_of(88602ULL, 2176ULL, compact_b, min_cap2);
+    const auto     peer      = budget_of((10519ULL * compact_b + (1ULL << 20) - 1ULL) >> 20, 0ULL, compact_b, min_cap2);
+    REQ_CHECK(uneven.fits(10520u, entropy) && !uneven.fits(10519u, entropy));
+    REQ_CHECK(own_total(uneven) >= 10520u && own_total(peer) == 10519u);
+    const std::array<sa::AutoSlotBudget, 2> pair{uneven, peer};
+    const uint32_t common = sa::solve_common_auto_total_slots(pair.data(), 2);
+    REQ_CHECK(common == sa::solve_common_auto_total_slots(std::array<sa::AutoSlotBudget, 2>{peer, uneven}.data(), 2));
+    REQ_CHECK(common < 10519u && uneven.fits(common, entropy) && peer.fits(common, entropy));
+    for (uint32_t t = common + 1u; t <= 10519u; ++t) REQ_CHECK(!uneven.fits(t, entropy) || !peer.fits(t, entropy));
+
+    // In general the common total is the largest one that every rank accepts, in any rank order. One rank alone gets
+    // what it got before.
+    for (const int world : {1, 2}) {
+        const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world);
+        for (const uint64_t slot_b : {spec.slot_bytes, world == 2 ? compact_b : spec.slot_bytes}) {
+            for (uint32_t i = 0u; i < 60u; ++i) {
+                const auto a = budget_of(70000ULL + 331ULL * i, (i * 977ULL) % 6500ULL, slot_b, spec.min_layer_cap);
+                const auto b = budget_of(70000ULL + 331ULL * i + (i * 613ULL) % 1500ULL, (i * 1409ULL) % 6500ULL,
+                                         slot_b, spec.min_layer_cap);
+                const uint32_t ta = own_total(a), tb = own_total(b);
+                REQ_CHECK(ta == sa::solve_auto_total_slots(a.avail_mib, 0ULL, 0ULL, a.carveout_remaining_bytes, slot_b,
+                                                           a.min_layer_cap, a.fallback_avg_cap));
+                const std::array<sa::AutoSlotBudget, 2> ab{a, b}, ba{b, a};
+                const uint32_t t = sa::solve_common_auto_total_slots(ab.data(), 2);
+                REQ_CHECK(t == sa::solve_common_auto_total_slots(ba.data(), 2) && t <= std::min(ta, tb));
+                REQ_CHECK(a.fits(t, entropy) && b.fits(t, entropy));
+                for (uint32_t u = t + 1u; u <= std::min(ta, tb); ++u) {
+                    REQ_CHECK(!a.fits(u, entropy) || !b.fits(u, entropy));
+                }
+            }
+        }
+    }
+    // A rank without /proc/meminfo takes part with its fallback cap, one without RAM stops everybody.
+    std::array<sa::AutoSlotBudget, 2> odd{uneven, sa::AutoSlotBudget{}};
+    odd[1].slot_bytes       = compact_b;
+    odd[1].min_layer_cap    = min_cap2;
+    odd[1].fallback_avg_cap = 252u;
+    REQ_CHECK(sa::solve_common_auto_total_slots(odd.data(), 2) <= 252u * 40u);
+    odd[1].avail_mib = 5000ULL;
+    REQ_CHECK(sa::solve_common_auto_total_slots(odd.data(), 2) == 0u);
+
     // Both ranks compare all 40 caps at startup, so one slot more on one rank is refused.
     tp2::Tp2ExpertCacheConfig cfg{};
     cfg.has_explicit_layer_caps = true;

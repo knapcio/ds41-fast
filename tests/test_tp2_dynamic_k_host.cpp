@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_spec.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp3_cost_scale.hpp"
 
@@ -533,6 +534,179 @@ void test_k0_probe() {
     }
 }
 
+// Concurrent requests as the engine plans them: governor, knapsack, probe, then the verified drafts go back into the
+// acceptance of each request and of the governor. The knapsack prices rows by the acceptance of each request, which
+// only drafts refresh, so the probe has to survive its plan.
+struct ConcurrentRun {
+    DynamicKGovernor                             gov;
+    std::vector<ds41::CensoredAcceptanceTracker> requests;
+    std::vector<uint32_t>                        room;                  // Context and token limit of each request
+    std::vector<uint32_t>                        probed;                // Probes per request
+    int                                          verify_limit    = 32;
+    bool                                         drafter_works   = true;
+    int                                          probe           = -1;  // Of the last step
+    uint32_t                                     draft_rows      = 0u;
+
+    ConcurrentRun(int world, uint32_t clients, double p_cold, uint32_t probe_steps = 16u)
+        : requests(clients, ds41::CensoredAcceptanceTracker{0.90f, 4.0f, 1.0f}), room(clients, 5u), probed(clients) {
+        auto cfg = DynamicKConfig::for_world(world);
+        cfg.k0_probe_steps = probe_steps;
+        gov.reset(cfg);
+        gov.set_observed_p_cold(p_cold);
+    }
+
+    void reject_everything() {
+        for (int i = 0; i < 60; ++i) {
+            for (auto& r : requests) (void)r.observe(5, 0);
+            const auto c = static_cast<uint32_t>(requests.size());
+            gov.observe_step(0ULL, 0ULL, 0u, 5u * c, c, c);
+        }
+    }
+
+    // `accepts(i)`: whether request i accepts its drafts on this step.
+    template <typename Accepts>
+    void step(Accepts&& accepts) {
+        const auto n = static_cast<uint32_t>(requests.size());
+        const auto d = gov.choose_k(n, 5u);
+        std::vector<KnapsackStreamInput> in(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            in[i].request_id       = 100u + i;
+            in[i].ewma_accept_prob = requests[i].p_token();
+        }
+        const auto plan = gov.choose_knapsack_k(in.data(), n, static_cast<uint32_t>(verify_limit));
+        std::vector<int> k(plan.slot_k.begin(), plan.slot_k.end());
+        CHECK(k.size() == n);
+        const int limit = keep_inside_split_limit(
+            std::min(verify_limit, static_cast<int>(d.max_reqs_per_pass)), plan.total_verify_rows_m, gov.split_row_limit());
+        for (uint32_t i = 0u; i < n; ++i) in[i].max_k = std::min(in[i].max_k, room[i]);
+        probe = gov.reserve_probe_row(in.data(), k.data(), n, limit);
+        uint32_t rows = 0u, accepted = 0u, drafting = 0u, rejects = 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            CHECK(k[i] >= 0);
+            if (k[i] == 0 || !drafter_works) continue;
+            const int acc = accepts(i) ? k[i] : 0;
+            (void)requests[i].observe(k[i], acc);
+            rows += static_cast<uint32_t>(k[i]);
+            accepted += static_cast<uint32_t>(acc);
+            ++drafting;
+            rejects += acc < k[i] ? 1u : 0u;
+        }
+        if (probe >= 0) {
+            // Exactly one row more than the roots, for a request that may still draft.
+            CHECK(plan.total_verify_rows_m == n && (!drafter_works || rows == 1u));
+            CHECK(k[static_cast<size_t>(probe)] == 1 && room[static_cast<size_t>(probe)] > 0u);
+            CHECK(static_cast<int>(n) + 1 <= limit);
+            ++probed[static_cast<size_t>(probe)];
+        } else {
+            CHECK(!drafter_works || rows == plan.total_verify_rows_m - n);
+        }
+        draft_rows = rows;
+        gov.observe_step(0ULL, 0ULL, accepted, rows, std::max(1u, drafting), rejects);
+    }
+};
+
+void test_k0_probe_survives_knapsack() {
+    std::printf("[Test 3g] The K=0 probe survives the knapsack plan of concurrent requests...\n");
+    const auto never = [](uint32_t) { return false; };
+    const auto always = [](uint32_t) { return true; };
+    for (const int world : {1, 2}) {
+        for (const uint32_t clients : {2u, 4u, 8u}) {
+            // Drafts stay bad: one row on every 16th step, and each request gets its turn.
+            ConcurrentRun bad(world, clients, 0.30);
+            bad.reject_everything();
+            for (uint32_t i = 1u; i <= 16u * 8u * clients; ++i) {
+                bad.step(never);
+                CHECK((bad.probe >= 0) == (i % 16u == 0u));
+                CHECK(bad.draft_rows == (i % 16u == 0u ? 1u : 0u));
+            }
+            for (const uint32_t p : bad.probed) CHECK(p == 8u);
+
+            // One request accepts its drafts again: it leaves K=0. Two ranks with the same history decide alike.
+            const uint32_t good = clients - 1u;
+            ConcurrentRun a(world, clients, 0.30), b(world, clients, 0.30);
+            a.reject_everything();
+            b.reject_everything();
+            const auto only_good = [good](uint32_t i) { return i == good; };
+            uint32_t planned = 0u;
+            for (int i = 0; i < 3000 && planned == 0u; ++i) {
+                a.step(only_good);
+                b.step(only_good);
+                CHECK(a.probe == b.probe && a.draft_rows == b.draft_rows);
+                CHECK(a.gov.digest_u64() == b.gov.digest_u64());
+                if (a.probe < 0) planned = a.draft_rows;
+            }
+            CHECK(planned > 0u);
+            for (uint32_t i = 0u; i < clients; ++i) CHECK(i == good ? a.probed[i] >= 1u : a.probed[i] == 1u);
+
+            // Without the probe nothing ever changes.
+            ConcurrentRun stuck(world, clients, 0.30, /*probe_steps=*/0u);
+            stuck.reject_everything();
+            for (int i = 0; i < 400; ++i) {
+                stuck.step(always);
+                CHECK(stuck.draft_rows == 0u);
+            }
+        }
+    }
+
+    // The uniform governor may prefer K > 0 while the knapsack drafts nothing. That is probed too.
+    ConcurrentRun split(2, 4u, 0.10);
+    split.reject_everything();
+    for (int i = 1; i <= 64; ++i) {
+        split.gov.set_observed_accept_prob(0.90);
+        CHECK(split.gov.choose_k(4u, 5u).chosen_k > 0u);
+        split.step(never);
+        CHECK((split.probe >= 0) == (i % 16 == 0));
+    }
+
+    // A probe without a proposal waits 16 steps too.
+    ConcurrentRun silent(2, 4u, 0.30);
+    silent.reject_everything();
+    silent.drafter_works = false;
+    for (int i = 1; i <= 64; ++i) {
+        silent.step(never);
+        CHECK((silent.probe >= 0) == (i % 16 == 0));
+    }
+
+    // Limits: requests at the end of their context or token limit, the row limit and the split decode limit.
+    ConcurrentRun ends(2, 4u, 0.30);
+    ends.reject_everything();
+    ends.room = {0u, 0u, 1u, 0u};
+    for (int i = 1; i <= 64; ++i) ends.step(never);
+    CHECK((ends.probed == std::vector<uint32_t>{0u, 0u, 4u, 0u}));
+    ends.room = {0u, 0u, 0u, 0u};
+    for (int i = 1; i <= 64; ++i) ends.step(never);
+    CHECK(ends.probed[2] == 4u);
+    for (const bool by_split : {false, true}) {
+        ConcurrentRun full(2, 4u, 0.30);
+        full.reject_everything();
+        if (by_split) full.gov.update_split_row_limit(4u);
+        else          full.verify_limit = 4;
+        for (int i = 1; i <= 64; ++i) {
+            full.step(never);
+            CHECK(full.probe < 0 && full.draft_rows == 0u);
+        }
+        full.gov.update_split_row_limit(5u); // One free row is enough
+        full.verify_limit = 5;
+        for (int i = 1; i <= 16; ++i) full.step(never);
+        CHECK(std::count(full.probed.begin(), full.probed.end(), 1u) == 1);
+    }
+
+    // The probe period and a pending probe are part of the state digest.
+    auto cfg = DynamicKConfig::for_world(2);
+    const DynamicKGovernor every16(cfg);
+    cfg.k0_probe_steps = 8u;
+    CHECK(every16.digest_u64() != DynamicKGovernor(cfg).digest_u64());
+    ConcurrentRun p(2, 2u, 0.30);
+    p.reject_everything();
+    for (int i = 0; i < 15; ++i) p.step(never);
+    (void)p.gov.choose_k(2u, 0u); // No draft allowed, so no probe is pending
+    const uint64_t idle = p.gov.digest_u64();
+    std::array<KnapsackStreamInput, 2> in{};
+    std::array<int, 2> k{};
+    CHECK(p.gov.reserve_probe_row(in.data(), k.data(), 2u, 32) == 0 && k[0] == 1 && k[1] == 0);
+    CHECK(p.gov.digest_u64() != idle);
+}
+
 void test_engine_wiring_contracts() {
     std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
 
@@ -546,6 +720,13 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("knapsack_applied = true;") != std::string::npos);
     CHECK(e12.find("if (!knapsack_applied)") != std::string::npos);
     CHECK(e12.find("if (adapt_depth_step && !knapsack_applied)") != std::string::npos);
+    // The probe is reserved after the last change of the caps and of the row limit, and the pruner keeps its row
+    const size_t probe_at = e12.find("tp2_probe_idx = engine->tp2_dynamic_k.reserve_probe_row(");
+    CHECK(probe_at != std::string::npos);
+    CHECK(e12.find("verify_limit = ds41::tp2::keep_inside_split_limit(") < probe_at);
+    CHECK(e12.find("best_k = slot_k_caps[static_cast<size_t>(i)];") < probe_at);
+    CHECK(e12.find("target_ks = slot_k_caps;") > probe_at);
+    CHECK(e12.find("pruned_ks[i] = std::max(pruned_ks[i], 1);") != std::string::npos);
     // CopyFirst probed BEFORE KnapsackKAllocator
     CHECK(e12.find("ks_in[idx].has_copy_draft   = has_copy_cand;") != std::string::npos);
     // Live deterministic p_cold fed to step_tree_cost_v2
@@ -576,6 +757,7 @@ int main() {
     test_split_row_limit();
     test_offload_cost_scale_one_and_two_ranks();
     test_k0_probe();
+    test_k0_probe_survives_knapsack();
     test_engine_wiring_contracts();
 
     if (g_failures != 0) {

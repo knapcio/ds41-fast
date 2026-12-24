@@ -48,6 +48,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -269,17 +270,16 @@ inline uint32_t resolve_tp2_staging_slots_for_mode(
     const char* env_slots = nullptr,
     int world_size = 2
 ) noexcept {
+    const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
+    // The ring is one registered slab too, in both modes: at 18 MiB per slot the 1 GiB limit allows 56 slots.
+    const uint32_t slab_slots = spec.active ? spec.slab_layout().split_slots : ds41::tp2::kNumExperts;
     if (mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) {
-        const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
         const uint32_t def_slots = spec.active ? spec.default_staging_slots : kDefaultModeAStagingSlots;
-        // The ring is one registered slab too: at 18 MiB per slot the 1 GiB limit allows 56 slots, not 96.
-        const uint32_t max_slots = spec.active
-            ? std::min(kMaxModeAStagingSlots, spec.slab_layout().split_slots)
-            : kMaxModeAStagingSlots;
-        return resolve_clamped_u32_env(env_slots, def_slots, kMinModeAStagingSlots, max_slots);
+        return resolve_clamped_u32_env(env_slots, def_slots, kMinModeAStagingSlots,
+                                       std::min(kMaxModeAStagingSlots, slab_slots));
     }
-    return resolve_clamped_u32_env(
-        env_slots, kDefaultModeBStagingSlots, 1u, ds41::tp2::kMaxInlinePromotions);
+    return resolve_clamped_u32_env(env_slots, kDefaultModeBStagingSlots, 1u,
+                                   std::min(ds41::tp2::kMaxInlinePromotions, slab_slots));
 }
 
 // Layer caps for an exact number of resident slots (DS41_TP2_AVG_CAP=auto).
@@ -321,8 +321,35 @@ inline bool compute_stage_a_layer_caps(
         avg * ds41::tp2::kNumLayers, out_caps, out_min_cap, out_max_cap, min_layer_cap, profile);
 }
 
-// The largest total for which the layers outside the display carve-out stay within the RAM budget. Which
-// layers fit into the carve-out depends on their caps, so each candidate is planned on its own.
+// What one rank plans its resident slots with. Exchanged between the ranks as raw bytes, so without padding.
+struct AutoSlotBudget {
+    uint64_t avail_mib                = 0ULL;
+    uint64_t min_free_ram_mib         = 0ULL;
+    uint64_t aux_bytes                = 0ULL;
+    uint64_t carveout_remaining_bytes = 0ULL;
+    uint64_t slot_bytes               = 0ULL;
+    uint64_t target_headroom_mib      = kDefaultAutoHeadroomMiB;
+    uint32_t min_layer_cap            = 0u;
+    uint32_t fallback_avg_cap         = 0u;
+
+    uint32_t max_total(uint64_t carveout_bytes) const noexcept {
+        return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_bytes, slot_bytes,
+                                        target_headroom_mib, fallback_avg_cap);
+    }
+
+    // The layers outside the display carve-out stay within the RAM budget. Which layers fit into the carve-out
+    // depends on their caps, so each total is planned on its own: a smaller one can need more RAM.
+    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile) const noexcept {
+        std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
+        uint32_t mn = 0u;
+        uint32_t mx = 0u;
+        return compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
+               total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
+    }
+};
+static_assert(sizeof(AutoSlotBudget) == 6u * sizeof(uint64_t) + 2u * sizeof(uint32_t));
+
+// The largest total that fits on this rank.
 inline uint32_t solve_auto_total_slots(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -334,22 +361,39 @@ inline uint32_t solve_auto_total_slots(
     ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
     uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB
 ) noexcept {
-    const auto budget = [&](uint64_t carveout_bytes) noexcept {
-        return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_bytes, slot_bytes,
-                                        target_headroom_mib, fallback_avg_cap);
-    };
-    const uint32_t ram_only = budget(0ULL);
+    const AutoSlotBudget b{avail_mib, min_free_ram_mib, aux_bytes, carveout_remaining_bytes, slot_bytes,
+                           target_headroom_mib, min_layer_cap, fallback_avg_cap};
+    const uint32_t ram_only = b.max_total(0ULL);
     if (avail_mib == 0ULL) return ram_only;
-    for (uint32_t total = budget(carveout_remaining_bytes); total > ram_only; --total) {
-        std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
-        uint32_t mn = 0u;
-        uint32_t mx = 0u;
-        if (compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
-            total <= budget(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes))) {
-            return total;
-        }
+    for (uint32_t total = b.max_total(carveout_remaining_bytes); total > ram_only; --total) {
+        if (b.fits(total, profile)) return total;
     }
     return ram_only;
+}
+
+// The largest total that fits on every rank. The smallest of the ranks' own totals need not fit on the others, so
+// the search goes on down from there. Every rank runs it over the same budgets and gets the same total without
+// another exchange. It ends at the latest at the smallest RAM-only total, which needs no carve-out.
+inline uint32_t solve_common_auto_total_slots(
+    const AutoSlotBudget* ranks,
+    int world_size,
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
+) noexcept {
+    uint32_t total    = std::numeric_limits<uint32_t>::max();
+    uint32_t ram_only = total;
+    for (int r = 0; r < world_size; ++r) {
+        const AutoSlotBudget& b = ranks[r];
+        total = std::min(total, solve_auto_total_slots(
+            b.avail_mib, b.min_free_ram_mib, b.aux_bytes, b.carveout_remaining_bytes, b.slot_bytes,
+            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib));
+        ram_only = std::min(ram_only, b.max_total(0ULL));
+    }
+    while (total > ram_only && !std::all_of(ranks, ranks + world_size, [&](const AutoSlotBudget& b) noexcept {
+               return b.fits(total, profile);
+           })) {
+        --total;
+    }
+    return total;
 }
 
 inline bool check_tp2_mem_budget(

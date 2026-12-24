@@ -473,10 +473,16 @@ public:
                 mem_avail_mib, has_mem_avail, vmm_hard_floor_mib, kv_budget_mib);
             eff_cap = std::min(eff_cap, fresh_cap);
         }
-        const size_t cache_mb = std::min(cache_auto_res.cache_mib, eff_cap);
+        size_t cache_mb = std::min(cache_auto_res.cache_mib, eff_cap);
         const bool clamped_by_vmm = (cache_mb < cache_auto_res.cache_mib);
+        bool use_rc4 = ds41::engram::engram_rowcache_4way_enabled_from_env(world_size_);
+        if (use_rc4 && ds41::tp::uses_nvme_offload(world_size_)) {
+            const size_t rc4_mb = ds41::engram_pw::rowcache_4way_mib(cache_mb, cache_auto_res.used_auto_mode);
+            use_rc4 = rc4_mb > 0u;
+            if (use_rc4) cache_mb = rc4_mb;
+        }
         const size_t total_sub = cache_mb + kv_budget_mib;
-        const size_t post_free_mib = clamped_by_vmm
+        const size_t post_free_mib = (cache_mb < cache_auto_res.cache_mib)
             ? ((has_mem_avail && mem_avail_mib > total_sub) ? (mem_avail_mib - total_sub) : 0u)
             : cache_auto_res.post_alloc_free_mib;
         std::fprintf(stderr,
@@ -488,18 +494,10 @@ public:
 
         cache_enabled_ = false;
         if (cache_mb > 0u) {
-            const bool use_rc4 = ds41::engram::engram_rowcache_4way_enabled_from_env(world_size_);
-            size_t eff_cache_mb = cache_mb;
-            if (ds41::tp::uses_nvme_offload(world_size_) && use_rc4 && cache_auto_res.used_auto_mode) {
-                // Stage B W2: TP=2 default 384 MiB (clamped to [256, 512] MiB and eff_cap)
-                eff_cache_mb = std::min<size_t>(
-                    std::clamp<size_t>(eff_cache_mb, 256u, 512u),
-                    std::min<size_t>(384u, eff_cap));
-            }
             ds41::engram::HotCacheConfig hcfg{};
             hcfg.entry_bytes = ds41::engram::kPhysicalRowBytes; // 264 B (256 FP8 + 8 UE8M0)
             hcfg.tier1_budget_bytes = 0u;
-            hcfg.tier2_budget_bytes = eff_cache_mb * 1024ull * 1024ull;
+            hcfg.tier2_budget_bytes = cache_mb * 1024ull * 1024ull;
             hcfg.combined_budget_bytes = hcfg.tier2_budget_bytes;
             hcfg.verify_integrity = false; // Zero CRC overhead on hot DRAM lookups
             hcfg.admit_misses_to_tier2 = true;
