@@ -519,7 +519,8 @@ void test_config() {
     CHECK(rp::config_from_env(1).enabled && !rp::config_from_env(2).enabled);
 
     // Two layers ahead needs both layers, and there is no layer behind the last one. Only the exact values count.
-    CHECK(!w1.two_layers && !w1.whole && !w1.predicts_second(5, 1));
+    CHECK(!w1.two_layers && w1.whole && !w1.predicts_second(5, 1));
+    CHECK(!rp::resolve_config(2, "1", nullptr, nullptr).whole && rp::resolve_config(2, "1", nullptr, nullptr, nullptr, "1").whole);
     const rp::Config far = rp::resolve_config(1, nullptr, nullptr, nullptr, "2", "1");
     CHECK(far.two_layers && far.whole);
     for (int l = -1; l < ds41::kNumLayers; ++l) {
@@ -530,7 +531,7 @@ void test_config() {
     CHECK(!rp::resolve_config(3, "1", nullptr, nullptr, "2", "1").two_layers);
     for (const char* bad : {"1", "3", "22", "", "x"}) {
         CHECK(!rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).two_layers);
-        CHECK(!rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole);
+        CHECK(rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole == (bad[0] == '\0'));
     }
 
     // Guesses for the next layer keep their places, the others get what is left.

@@ -18,7 +18,8 @@
 //   DS41_OFFLOAD_ROUTER_PRED_SKIP  layers that do not predict, as "a-b,c" (default "0-1,15-16")
 //   DS41_OFFLOAD_ROUTER_PRED_REACH 1 = the next layer only. 2 = the places of K that it leaves free go to guesses for the
 //                                  layer after it, made with the router of that one. Default: 1
-//   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too. Default: 0
+//   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too.
+//                                  Default: 1 at W=1, 0 at W=2
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
 // the layers it had read all guesses and stood idle until the next request.
@@ -110,7 +111,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     if (skip != nullptr) (void)parse_layer_list(skip, skipped); // "" = skip none
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
-    c.whole      = w2 != nullptr && w2[0] == '1' && w2[1] == '\0';
+    c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
     return c;
 }
 
