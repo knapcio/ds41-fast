@@ -784,7 +784,8 @@ inline bool finish_sliced_engram_locked(ds41_engine_t* engine, bool final_chunk)
     return final_chunk || engine->engram_store.park_batch();
 }
 
-// DS41_PREFILL_DIGEST=1: state left behind by a single-slot prefill chunk, for exactness tests.
+// DS41_PREFILL_DIGEST: state left behind by a single-slot prefill chunk, for exactness tests. 2 also keeps the chunks
+// of DS41_TP1_LAYER_MAJOR together, so that only the line behind the last chunk of a prompt compares.
 inline void log_prefill_digest_locked(
     ds41_engine_t* engine, int32_t slot, int32_t pos0, int rows, uint32_t prompt_total_len
 ) {

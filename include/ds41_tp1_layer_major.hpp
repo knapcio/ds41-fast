@@ -27,7 +27,7 @@ inline constexpr int kEncoderLayers     = 20;
 inline constexpr int kMaxSubchunks      = 8;
 inline constexpr int kDefaultSubchunks  = 4;
 inline constexpr int kFirstLender       = 35; // L35..L39 lend, the last layer first
-inline constexpr int kNumLenders        = kNumLayers - kFirstLender;
+inline constexpr int kLowestLender      = 28; // down to L28 if they have too little room
 // A chunk with this many rows or fewer at the end of the prompt leaves decoder rows to the chunk before it. Then that
 // chunk has to be the last one of its group, because only the last one runs decoder layers.
 inline constexpr int kDecoderTailRows   = prefix_resume::kCedExactTrapRows;
@@ -51,6 +51,11 @@ inline int max_subchunks_from_env(int world_size) noexcept {
     return max_subchunks(world_size, std::getenv("DS41_TP1_LAYER_MAJOR"),
                          std::getenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS"));
 }
+
+// DS41_TP1_ENGRAM_AHEAD (default 0), one rank: 1 = the GPU decodes the Engram rows of a prefill chunk, 2 = also reads
+// them for all chunks of a group while the layers in front of them run.
+inline int engram_ahead(const char* v) noexcept { return v ? std::clamp(std::atoi(v), 0, 2) : 0; }
+inline int engram_ahead_from_env() noexcept { return engram_ahead(std::getenv("DS41_TP1_ENGRAM_AHEAD")); }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Which chunks go together
@@ -98,10 +103,13 @@ enum Buffer : int {
     kPreMix,
     kSlotIds,
     kPositions,
+    kEngramRaw, // rows of an Engram layer as they lie on the drive, for the chunk before this frame's
     kNumBuffers,
 };
 
 inline constexpr size_t kBufferAlign = 4096u;
+
+inline constexpr size_t kEngramRawTokenBytes = 24u * 264u; // 3 n-gram orders x 8 heads, 256 FP8 values and 8 scales each
 
 constexpr size_t row_bytes(int buffer) noexcept {
     constexpr size_t h = kHiddenSize;
@@ -116,6 +124,7 @@ constexpr size_t row_bytes(int buffer) noexcept {
         case kHcPost:        return kHcMult * sizeof(float);
         case kHcComb:        return 16u * sizeof(float);
         case kPreMix:        return kHcMult * sizeof(float);
+        case kEngramRaw:     return kEngramRawTokenBytes;
         default:             return sizeof(int32_t);
     }
 }
@@ -125,8 +134,10 @@ constexpr size_t buffer_bytes(int buffer, int rows) noexcept {
     return (padded * row_bytes(buffer) + kBufferAlign - 1u) / kBufferAlign * kBufferAlign;
 }
 
-// The first frame uses the buffers of the runtime for the two that nothing else touches between its layers.
-constexpr bool borrowed(int frame, int buffer) noexcept {
+// The first frame uses the buffers of the runtime for the two that nothing else touches between its layers. `engram`:
+// the Engram rows of all chunks are read ahead. Those of the last chunk stay in the buffer of the reader.
+constexpr bool borrowed(int frame, int buffer, bool engram) noexcept {
+    if (buffer == kEngramRaw) return engram && frame > 0;
     return frame > 0 || (buffer != kH4b && buffer != kTopk && buffer != kTopkN);
 }
 
@@ -154,57 +165,62 @@ constexpr uint32_t lendable_slots(uint32_t cap, uint32_t pinned) noexcept {
     return free < cap / 2u ? free : cap / 2u;
 }
 
-// Places `frames` frames of `rows` rows. `lendable[l]` is the limit of layer l, 0 if it cannot lend. Every lender gives
-// about the same number of slots: the last slots of a layer hold its coldest experts at boot, so a small loan from each
-// layer costs less than a large one from few. No plan if the frames do not fit.
-inline Loan plan_loan(int frames, int rows, uint64_t slot_bytes, const std::array<uint32_t, kNumLayers>& lendable) {
+// Places `frames` frames of `rows` rows. `lendable[l]` is the limit of layer l, 0 if it cannot lend. The layers from
+// kFirstLender on give about the same number of slots each: the last slots of a layer hold its coldest experts at boot,
+// so a small loan from each layer costs less than a large one from few. An earlier layer joins only if they have too
+// little room, because it computes more rows after the loan. No plan if the frames do not fit.
+inline Loan plan_loan(int frames, int rows, uint64_t slot_bytes, const std::array<uint32_t, kNumLayers>& lendable,
+                      bool engram = false) {
     if (frames < 1 || frames > kMaxSubchunks || rows <= 0 || slot_bytes == 0u) return {};
     struct Piece { int frame, buffer; size_t bytes; };
     std::vector<Piece> pieces;
     size_t total = 0u;
     for (int f = 0; f < frames; ++f) {
         for (int b = 0; b < kNumBuffers; ++b) {
-            if (!borrowed(f, b)) continue;
+            if (!borrowed(f, b, engram)) continue;
             pieces.push_back({f, b, buffer_bytes(b, rows)});
             total += pieces.back().bytes;
         }
     }
     std::stable_sort(pieces.begin(), pieces.end(), [](const Piece& a, const Piece& b) { return a.bytes > b.bytes; });
 
-    uint32_t most = 0u;
-    for (int l = kFirstLender; l < kNumLayers; ++l) most = std::max(most, lendable[static_cast<size_t>(l)]);
-    for (uint32_t quota = static_cast<uint32_t>(total / (slot_bytes * kNumLenders)) + 1u; quota <= most; ++quota) {
-        Loan loan{};
-        loan.frames = frames;
-        loan.rows   = rows;
-        std::array<size_t, kNumLayers> used{};
-        bool ok = true;
-        for (const Piece& p : pieces) {
-            int l = kNumLayers - 1;
-            while (l >= kFirstLender && used[static_cast<size_t>(l)] + p.bytes >
-                                            std::min(quota, lendable[static_cast<size_t>(l)]) * slot_bytes) --l;
-            if (l < kFirstLender) {
-                ok = false;
-                break;
+    for (int lowest = kFirstLender; lowest >= kLowestLender; --lowest) {
+        uint32_t most = 0u;
+        for (int l = lowest; l < kNumLayers; ++l) most = std::max(most, lendable[static_cast<size_t>(l)]);
+        const uint64_t lenders = static_cast<uint64_t>(kNumLayers - lowest);
+        for (uint32_t quota = static_cast<uint32_t>(total / (slot_bytes * lenders)) + 1u; quota <= most; ++quota) {
+            Loan loan{};
+            loan.frames = frames;
+            loan.rows   = rows;
+            std::array<size_t, kNumLayers> used{};
+            bool ok = true;
+            for (const Piece& p : pieces) {
+                int l = kNumLayers - 1;
+                while (l >= lowest && used[static_cast<size_t>(l)] + p.bytes >
+                                          std::min(quota, lendable[static_cast<size_t>(l)]) * slot_bytes) --l;
+                if (l < lowest) {
+                    ok = false;
+                    break;
+                }
+                loan.at[static_cast<size_t>(p.frame)][static_cast<size_t>(p.buffer)] = {l, used[static_cast<size_t>(l)]};
+                used[static_cast<size_t>(l)] += p.bytes;
             }
-            loan.at[static_cast<size_t>(p.frame)][static_cast<size_t>(p.buffer)] = {l, used[static_cast<size_t>(l)]};
-            used[static_cast<size_t>(l)] += p.bytes;
+            if (!ok) continue;
+            for (int l = lowest; l < kNumLayers; ++l) {
+                loan.slots[static_cast<size_t>(l)] =
+                    static_cast<uint32_t>((used[static_cast<size_t>(l)] + slot_bytes - 1u) / slot_bytes);
+            }
+            return loan;
         }
-        if (!ok) continue;
-        for (int l = kFirstLender; l < kNumLayers; ++l) {
-            loan.slots[static_cast<size_t>(l)] =
-                static_cast<uint32_t>((used[static_cast<size_t>(l)] + slot_bytes - 1u) / slot_bytes);
-        }
-        return loan;
     }
     return {};
 }
 
 // The largest loan of at most `max_subs` frames, empty below two.
 inline Loan plan_largest_loan(int max_subs, int rows, uint64_t slot_bytes,
-                              const std::array<uint32_t, kNumLayers>& lendable) {
+                              const std::array<uint32_t, kNumLayers>& lendable, bool engram = false) {
     for (int n = std::min(max_subs, kMaxSubchunks); n >= 2; --n) {
-        Loan loan = plan_loan(n, rows, slot_bytes, lendable);
+        Loan loan = plan_loan(n, rows, slot_bytes, lendable, engram);
         if (loan.frames == n) return loan;
     }
     return {};

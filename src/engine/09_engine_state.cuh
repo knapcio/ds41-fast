@@ -12,7 +12,7 @@
 struct PrefillSliceRun {
     ds41::prefill_slice::Config cfg{}; // ds41_engine_create() reads it from the environment for its world size
     ds41::prefill_slice::CostModel cost{};
-    bool digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 1) != 0;
+    int  digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 2);
 
     uint32_t generation = 0u;
     uint32_t cuts = 0u;

@@ -2266,6 +2266,14 @@ inline Tp4CommHooks make_roce_comm_hooks(
     return hooks;
 }
 
+struct EngramSeriesChunk {
+    const int32_t* slot_ids;
+    const int32_t* token_ids;
+    const int32_t* positions;
+    int            M;
+    uint8_t*       d_raw; // M * tp1_lm::kEngramRawTokenBytes on the device, not used for the last chunk
+};
+
 struct EngramRuntimeProvider {
     // Optional callback to fetch Engram raw rows `[M, 24, 256]` BF16 on device for `layer_id` in {1, 14}.
     // Pass 6A P1-2 fail-closed contract:
@@ -2324,6 +2332,9 @@ struct EngramRuntimeProvider {
         int ma1_tokens,
         int ma2_tokens
     )> start_prefetch_paired;
+    // The rows of both Engram layers for every chunk of such a pass, so that no layer waits for them. One rank only,
+    // null when it is off. finish_prefetch ends it: before the memory behind d_raw goes to someone else.
+    std::function<bool(const EngramSeriesChunk* chunks, int n)> start_prefetch_series;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
@@ -5560,6 +5571,7 @@ private:
     struct Tp1LmFrame { // what one chunk keeps while the others run
         __nv_bfloat16* h4_b      = nullptr;
         float*         moe_out   = nullptr;
+        uint8_t*       engram    = nullptr; // rows of the chunk before this one, see tp1_lm::kEngramRaw
         uint8_t*       act_fp8   = nullptr;
         uint8_t*       act_scale = nullptr;
         int32_t*       topk      = nullptr;

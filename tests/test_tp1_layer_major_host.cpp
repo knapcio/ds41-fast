@@ -144,6 +144,11 @@ constexpr int ced_exact_win_tail_for_layer(int l) { return kSwaWindow + (kSwaWin
 constexpr int kCsrParallelBlocks = 48;
 struct TcDecodeGemvScopeGuard { TcDecodeGemvScopeGuard(bool, bool, int) {} ~TcDecodeGemvScopeGuard() {} };
 
+struct EngramSeriesChunk {
+    const int32_t *slot_ids, *token_ids, *positions;
+    int            M;
+    uint8_t*       d_raw;
+};
 struct ForwardOutput {
     bool  lm_head_last_row_only = false, skip_lm_head = false, keep_full_logits = false;
     float* h_local_logits_out = nullptr;
@@ -255,6 +260,7 @@ public:
     struct Tp1LmFrame {
         __nv_bfloat16* h4_b = nullptr;
         float*   moe_out = nullptr;
+        uint8_t *engram = nullptr;
         uint8_t *act_fp8 = nullptr, *act_scale = nullptr;
         int32_t *topk = nullptr, *topk_n = nullptr, *eids = nullptr;
         float   *rw = nullptr, *hc_post = nullptr, *hc_comb = nullptr, *pre_mix = nullptr;
@@ -336,7 +342,9 @@ public:
         std::vector<uint32_t> engram;
         if (is_engram_layer(layer)) {
             // A chunk of a group finds its rows in the prefetch buffers, never on the path without a prefetch.
-            if (tp1_lm_frame_ != nullptr && engram_.start_prefetch_layer) {
+            if (tp1_lm_frame_ != nullptr && !engram_series.empty()) {
+                use_engram_series(layer, h_pos[0], M);
+            } else if (tp1_lm_frame_ != nullptr && engram_.start_prefetch_layer) {
                 CHECK(engram_ahead == (std::array<int, 3>{layer, h_pos[0], M}));
                 engram_ahead = {};
             }
@@ -590,8 +598,28 @@ public:
     struct {
         std::function<void(const int32_t*, int, bool)> stall_pass;
         std::function<bool(int, const int32_t*, const int32_t*, const int32_t*, int)> start_prefetch_layer;
+        std::function<bool(const EngramSeriesChunk*, int)> start_prefetch_series;
         std::function<void()> finish_prefetch;
     } engram_;
+    // The reader of all chunks: layer 1 lies in the memory of every chunk but the last, then layer 14.
+    std::vector<EngramSeriesChunk> engram_series;
+    int engram_series_uses = 0;
+    static uint8_t engram_byte(int layer, int pos, size_t i) { return uint8_t(mix(uint32_t(pos * 64 + layer), uint32_t(i >> 12))); }
+    void fill_engram(int layer, const EngramSeriesChunk& c, int pos0) {
+        enqueue(stream_, [=] {
+            for (size_t i = 0; i < size_t(c.M) * tp1_lm::kEngramRawTokenBytes; i += 4096u) c.d_raw[i] = engram_byte(layer, pos0, i);
+        });
+    }
+    void use_engram_series(int layer, int pos0, int M) {
+        const size_t s = size_t(engram_series_uses++) % engram_series.size();
+        const EngramSeriesChunk c = engram_series[s];
+        CHECK(c.positions[0] == pos0 && c.M == M && (c.d_raw == nullptr) == (s + 1u == engram_series.size()));
+        if (c.d_raw == nullptr) return;
+        enqueue(stream_, [=] {
+            for (size_t i = 0; i < size_t(M) * tp1_lm::kEngramRawTokenBytes; i += 4096u) CHECK(c.d_raw[i] == engram_byte(layer, pos0, i));
+        });
+        if (layer == kEngramLayers[0]) fill_engram(kEngramLayers[1], c, pos0);
+    }
     // The proxy without its thread. The real one is tested below.
     struct Proxy {
         Ds41Tp4Runtime& rt;
@@ -763,8 +791,9 @@ std::array<uint32_t, ds41::kNumLayers> lendable_of_default_pool() {
 void test_loan_plan() {
     CHECK(lm::lendable_slots(130u, 0u) == 65u && lm::lendable_slots(130u, 100u) == 30u && lm::lendable_slots(10u, 12u) == 0u);
     const auto lendable = lendable_of_default_pool();
+    auto tight = lendable;
     const auto check = [](const lm::Loan& loan, int frames, int rows, uint64_t slot,
-                          const std::array<uint32_t, ds41::kNumLayers>& lendable) {
+                          const std::array<uint32_t, ds41::kNumLayers>& lendable, bool engram = false) {
         CHECK(loan.frames == frames && loan.rows == rows);
         // No two buffers overlap, all are aligned and inside the slots of their layer.
         struct Span { int layer; size_t from, to; };
@@ -773,9 +802,9 @@ void test_loan_plan() {
         for (int f = 0; f < frames; ++f) {
             for (int b = 0; b < lm::kNumBuffers; ++b) {
                 const lm::Place& p = loan.at[size_t(f)][size_t(b)];
-                CHECK((p.layer >= 0) == lm::borrowed(f, b));
+                CHECK((p.layer >= 0) == lm::borrowed(f, b, engram));
                 if (p.layer < 0) continue;
-                CHECK(p.layer >= lm::kFirstLender && p.layer < ds41::kNumLayers && p.offset % lm::kBufferAlign == 0u);
+                CHECK(p.layer >= lm::kLowestLender && p.layer < ds41::kNumLayers && p.offset % lm::kBufferAlign == 0u);
                 const Span s{p.layer, p.offset, p.offset + lm::buffer_bytes(b, rows)};
                 CHECK(s.to <= loan.slots[size_t(p.layer)] * slot);
                 for (const Span& o : spans) CHECK(o.layer != s.layer || o.to <= s.from || s.to <= o.from);
@@ -785,28 +814,38 @@ void test_loan_plan() {
         }
         for (int l = 0; l < ds41::kNumLayers; ++l) {
             CHECK(loan.slots[size_t(l)] <= lendable[size_t(l)]);
-            CHECK(l >= lm::kFirstLender || loan.slots[size_t(l)] == 0u);
+            CHECK(l >= lm::kLowestLender || loan.slots[size_t(l)] == 0u);
         }
         CHECK(loan.total_slots() * slot >= bytes);
-        std::printf("  %d x %5d rows: %6.1f MiB in %3u slots, L35..L39 = %u/%u/%u/%u/%u\n", frames, rows, double(bytes) / 1048576.0,
-                    loan.total_slots(), loan.slots[35], loan.slots[36], loan.slots[37], loan.slots[38], loan.slots[39]);
+        std::printf("  %d x %5d rows: %6.1f MiB in %3u slots, L28..L39 =", frames, rows, double(bytes) / 1048576.0, loan.total_slots());
+        for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) std::printf(" %u", loan.slots[size_t(l)]);
+        std::printf("\n");
     };
     for (int frames = 2; frames <= 8; ++frames) {
         check(lm::plan_loan(frames, 8192, Runtime::kSlot, lendable), frames, 8192, Runtime::kSlot, lendable);
     }
-    // Chunks of 16K, the default: four of them, 64K rows per sweep, fit with raw and with compact slots. With fewer
-    // slots the group gets smaller, and eight chunks never fit.
+    // Chunks of 16K, the default: four of them, 64K rows per sweep, fit in L35..L39 with raw and with compact slots.
+    // With fewer slots the group gets smaller. Eight chunks need the layers down to L28 as well.
     for (const uint64_t slot : {Runtime::kSlot, uint64_t{18100224}}) {
         for (const auto& [cap, four, eight] : {std::array<int, 3>{80, 3, 3}, {100, 4, 4}, {123, 4, 5}, {139, 4, 5}}) {
             std::array<uint32_t, ds41::kNumLayers> n{};
             for (int l = lm::kFirstLender; l < ds41::kNumLayers; ++l) n[size_t(l)] = lm::lendable_slots(uint32_t(cap), 0u);
             check(lm::plan_largest_loan(4, 16384, slot, n), four, 16384, slot, n);
             check(lm::plan_largest_loan(8, 16384, slot, n), eight, 16384, slot, n);
+            for (int l = lm::kLowestLender; l < lm::kFirstLender; ++l) n[size_t(l)] = lm::lendable_slots(uint32_t(cap), 0u);
+            const lm::Loan same = lm::plan_loan(four, 16384, slot, n);
+            CHECK(same.frames == four && std::all_of(same.slots.begin(), same.slots.begin() + lm::kFirstLender, [](uint32_t s) { return s == 0u; }));
+            check(lm::plan_largest_loan(8, 16384, slot, n), 8, 16384, slot, n);
         }
+    }
+    CHECK(lm::engram_ahead(nullptr) == 0 && lm::engram_ahead("1") == 1 && lm::engram_ahead("2") == 2 && lm::engram_ahead("7") == 2);
+    for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) tight[size_t(l)] = 65u;
+    for (const int frames : {2, 4, 8}) {
+        check(lm::plan_loan(frames, 16384, Runtime::kSlot, tight, true), frames, 16384, Runtime::kSlot, tight, true);
     }
     CHECK(lm::plan_group(65536, 16384, 4).rows() == 65536 && lm::plan_group(65536, 16384, 3).count == 3);
     // Less room gives fewer chunks, and none below two.
-    auto tight = lendable;
+    tight = lendable;
     CHECK(lm::plan_largest_loan(4, 8192, Runtime::kSlot, tight).frames == 4);
     CHECK(lm::plan_largest_loan(8, 8192, Runtime::kSlot, tight).frames == 8);
     for (int l = lm::kFirstLender; l < ds41::kNumLayers; ++l) tight[size_t(l)] = 18u;
@@ -923,7 +962,8 @@ struct Result {
 int32_t token_at(int pos) { return int32_t(mix(uint32_t(pos), 4242u) >> 8); }
 
 // The prefill loop of the engine: rows [from, total) of a prompt, groups of at most `subs` chunks.
-Result run(int from, int total, int subs, const std::function<void(Runtime&)>& change = {}) {
+// `series`: the Engram rows of all chunks are read ahead.
+Result run(int from, int total, int subs, const std::function<void(Runtime&)>& change = {}, bool series = false) {
     Runtime rt(subs);
     if (change) change(rt);
     int prefetched = 0, wanted = 0, finished = 0;
@@ -933,7 +973,24 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
         rt.engram_ahead = {layer, p[0], rows};
         return ++prefetched > 0;
     };
-    rt.engram_.finish_prefetch = [&] { ++finished; };
+    if (series) {
+        rt.engram_.start_prefetch_series = [&](const ds41::runtime::EngramSeriesChunk* c, int n) {
+            CHECK(rt.engram_series.empty());
+            rt.engram_series.assign(c, c + n);
+            for (int s = 0; s + 1 < n; ++s) rt.fill_engram(ds41::kEngramLayers[0], c[s], c[s].positions[0]);
+            return true;
+        };
+    }
+    rt.engram_.finish_prefetch = [&] {
+        if (!rt.engram_series.empty()) { // before the slots go back
+            CHECK(rt.engram_series_uses == ds41::kNumEngramLayers * int(rt.engram_series.size()));
+            CHECK(rt.lends(ds41::kNumLayers - 1) != 0u);
+            rt.engram_series.clear();
+            rt.engram_series_uses = 0;
+            return;
+        }
+        ++finished;
+    };
     ForwardOutput out{};
     std::string err;
     for (int at = from; at < total;) {
@@ -957,7 +1014,7 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
         for (auto* v : {&slots, &tokens, &pos}) std::fill(v->begin(), v->end(), -1);
         for (int l = 0; l < ds41::kNumLayers; ++l) CHECK(rt.lends(l) == 0u);
         CHECK(!rt.forward_is_prefill_ && rt.inline_win_p0_ == -1 && rt.tp1_lm_frame_ == nullptr);
-        if (rt.tp2_proxy_.loans > loans) wanted += ds41::kNumEngramLayers * g.count; // the group shared its sweeps
+        if (rt.tp2_proxy_.loans > loans && !series) wanted += ds41::kNumEngramLayers * g.count; // the group shared its sweeps
         CHECK(prefetched == wanted);
         at += M;
     }
@@ -989,6 +1046,8 @@ void test_bits() {
     };
     for (const Case& c : cases) {
         const Result off = run(c.from, c.total, 0), on = run(c.from, c.total, c.subs);
+        const Result ahead = run(c.from, c.total, c.subs, {}, /*series=*/true);
+        CHECK(ahead.sampled == on.sampled && ahead.kv == on.kv && ahead.loans == on.loans && ahead.fallbacks == 0u);
         CHECK(off.sampled.size() == 1u && off.sampled == on.sampled);
         CHECK(off.kv == on.kv);
         CHECK(off.loans == 0 && on.loans > 0 && on.fallbacks == 0u);
