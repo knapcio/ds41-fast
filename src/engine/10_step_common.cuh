@@ -2521,7 +2521,8 @@ inline bool kv_vmm_shrink_tick_due(const ds41_engine_t* engine, std::chrono::ste
 
 // Rank 0: periodically (or immediately under local OR worker MemAvailable pressure) unmap cold
 // empty slabs back to Linux across all TP4 ranks while preserving live, parked, and active pages.
-inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = false) {
+// `want_avail_mib`: less free RAM than this also counts as pressure on rank 0.
+inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = false, uint64_t want_avail_mib = 0u) {
     if (kv_vmm_is_faulted(engine)) {
         latch_kv_vmm_fatal_locked(engine, "shrink_tick on faulted engine");
         return false;
@@ -2545,7 +2546,8 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     size_t avail_mib = 0u;
     const bool has_avail = read_proc_memavailable_mib(avail_mib);
-    const bool local_pressure = !has_avail || (static_cast<uint64_t>(avail_mib) < floor_mib + vcfg.pressure_margin_mib);
+    const bool local_pressure = !has_avail ||
+        static_cast<uint64_t>(avail_mib) < std::max<uint64_t>(floor_mib + vcfg.pressure_margin_mib, want_avail_mib);
 
     const bool idle = engine->reqs.empty();
     int reserved_free_pages = 0;
@@ -2625,6 +2627,38 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         }
     }
     return kv_vmm_apply_sync_locked(engine, cmd, slabs, nullptr, deadline);
+}
+
+// Rank 0, before an image is admitted: on an idle server parked prompts must not keep out the vision weights.
+// False: fatal.
+inline bool make_room_for_vision_locked(ds41_engine_t* engine, uint64_t want_avail_mib) {
+    if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
+        !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
+        return true;
+    }
+    auto& pool = engine->tp4_runtime.kv_pool();
+    if (!pool.vmm_enabled() || pool.has_active_fork()) return true;
+    int dropped = 0;
+    const bool ok = ds41::kv_vmm::make_room_idle(
+        want_avail_mib, pool.vmm_state().physical_mapped_bytes() >> 20,
+        [](uint64_t& mib) {
+            size_t v = 0u;
+            const bool known = read_proc_memavailable_mib(v);
+            mib = v;
+            return known;
+        },
+        [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, want_avail_mib); },
+        [&]() -> int {
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
+            if (victim < 0) return 0;
+            if (!evict_parked_slot_lockstep_locked(engine, victim)) return -1;
+            ++dropped;
+            return 1;
+        });
+    if (dropped > 0) {
+        std::fprintf(stderr, "[ds41_engine] dropped %d parked prompts to make room for the vision encoder\n", dropped);
+    }
+    return ok;
 }
 
 inline void refresh_slot_metrics_locked(ds41_engine_t* engine) noexcept {

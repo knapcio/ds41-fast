@@ -2398,6 +2398,29 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             return rows * static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
         };
+        // RAM for the images that prefill reads from `start` on, with the encoder if it has to be loaded first.
+        auto images_need_mib = [&](int32_t start) -> size_t {
+            // Budget GPU slab + 2x host staging + TCP sync buffer + 64 MiB headroom
+            size_t need_mib = (needed_vis_bytes(start) * 4u + 1048575u) / 1048576u + 64u;
+            if (!engine->vision_offload_lazy || engine->vision_encoder.is_ready()) return need_mib;
+            bool needs_encode = false;
+            ds41::vision::VisionGrid1214 max_enc_grid{};
+            uint64_t max_enc_patches = 0u;
+            for (size_t i = 0u; i < num_images; ++i) {
+                const auto& im = images[i];
+                const bool verify = im.features_bf16 && im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
+                if (image_needed(i, start) && (!im.features_bf16 || verify)) {
+                    needs_encode = true;
+                    const ds41::vision::VisionGrid1214 g{im.n_vit_h, im.n_vit_w};
+                    if (g.valid() && g.num_patches() > max_enc_patches) {
+                        max_enc_patches = g.num_patches();
+                        max_enc_grid = g;
+                    }
+                }
+            }
+            if (needs_encode) need_mib += vision_reload_need_mib(engine, max_enc_grid);
+            return need_mib;
+        };
         // Watchdog-safe aggregate vision slab & live MemAvailable admission plus a check that every
         // needed image has pixel data. Runs before any slot mutation or ViT encoding, and again if
         // a planned reuse fell back to an earlier start.
@@ -2442,29 +2465,7 @@ static ds41_status_t ds41_engine_submit_internal(
             size_t avail_mib = 0u;
             if (read_proc_memavailable_mib(avail_mib)) {
                 const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-                // Budget GPU slab + 2x host staging + TCP sync buffer + 64 MiB headroom
-                const size_t total_staging_bytes = vis_slab_bytes * 4u;
-                size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
-                if (engine->vision_offload_lazy && !engine->vision_encoder.is_ready()) {
-                    bool needs_encode = false;
-                    ds41::vision::VisionGrid1214 max_enc_grid{};
-                    uint64_t max_enc_patches = 0u;
-                    for (size_t i = 0u; i < num_images; ++i) {
-                        const auto& im = images[i];
-                        const bool verify = im.features_bf16 && im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
-                        if (image_needed(i, start) && (!im.features_bf16 || verify)) {
-                            needs_encode = true;
-                            const ds41::vision::VisionGrid1214 g{im.n_vit_h, im.n_vit_w};
-                            if (g.valid() && g.num_patches() > max_enc_patches) {
-                                max_enc_patches = g.num_patches();
-                                max_enc_grid = g;
-                            }
-                        }
-                    }
-                    if (needs_encode) {
-                        need_mib += vision_reload_need_mib(engine, max_enc_grid);
-                    }
-                }
+                const size_t need_mib = images_need_mib(start);
                 if (avail_mib < floor_mib + need_mib) {
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
@@ -2475,6 +2476,14 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             return DS41_OK;
         };
+
+        // One and two ranks load the encoder on demand. Before the prefix search, which must not lose its donor.
+        if (has_vision && engine->vision_offload_lazy &&
+            !make_room_for_vision_locked(
+                engine, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib) + images_need_mib(0) + 32u)) {
+            if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
+        }
 
         const uint64_t req_salt_id = opts ? opts->cache_salt_hash : 0ULL;
 

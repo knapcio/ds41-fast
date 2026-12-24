@@ -1,6 +1,7 @@
 // tests/test_kv_vmm_host.cpp — Host unit & fault-injection tests for Elastic CUDA VMM KV Pool (`DS41_KV_VMM`)
 // Uses unconditional REQ_CHECK (never assert) so release builds (-DNDEBUG -Werror) exercise every invariant.
 #include "ds41_ctrl_fastpath.hpp"
+#include "ds41_kv_make_room.hpp"
 #include "ds41_kv_vmm.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_prefix_resume.hpp"
@@ -1389,6 +1390,32 @@ static void test_four_rank_protocol_real_threads_and_faults() {
 }
 
 // The probe while a request runs: four ranks, two votes each.
+static void test_make_room_idle() {
+    using ds41::kv_vmm::make_room_idle;
+    // `free` MiB of RAM, `empty` MiB in empty slabs, parked prompts of the given sizes.
+    struct Box { uint64_t free; uint64_t empty; std::vector<uint64_t> parked; int shrinks = 0; int evicts = 0; };
+    const auto run = [](Box& b, uint64_t want, bool known = true, int fatal_evict = -2, bool fatal_shrink = false) {
+        uint64_t mapped = b.empty;
+        for (const uint64_t p : b.parked) mapped += p;
+        return make_room_idle(
+            want, mapped, [&](uint64_t& m) { m = b.free; return known; },
+            [&] { ++b.shrinks; b.free += b.empty; b.empty = 0u; return !fatal_shrink; },
+            [&]() -> int {
+                if (b.evicts == fatal_evict) return -1;
+                if (b.parked.empty()) return 0;
+                b.empty += b.parked.front(); b.parked.erase(b.parked.begin()); ++b.evicts;
+                return 1;
+            });
+    };
+    { Box b{5000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u) && b.shrinks == 0 && b.evicts == 0); }          // enough RAM
+    { Box b{4597u, 90u, {300u}}; REQ_CHECK(run(b, 4682u) && b.shrinks == 1 && b.evicts == 0); }          // empty slabs do
+    { Box b{4597u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u) && b.evicts == 2 && b.parked.size() == 1u); }
+    { Box b{4000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u) && b.shrinks == 0 && b.parked.size() == 1u); }  // cannot help
+    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, /*known=*/false) && b.shrinks == 0); }
+    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(!run(b, 4682u, true, /*fatal_evict=*/1)); }
+    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(!run(b, 4682u, true, -2, /*fatal_shrink=*/true)); }
+}
+
 static void test_ring_probe_votes() {
     struct Vote {
         std::mutex m;
@@ -1729,6 +1756,7 @@ int main() {
     test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
     test_four_rank_protocol_real_threads_and_faults();
+    test_make_room_idle();
     test_ring_probe_votes();
     test_shrink_policy_pressure_and_active_reserve();
     test_teardown_quarantine_and_transfer_buffer_preservation();
