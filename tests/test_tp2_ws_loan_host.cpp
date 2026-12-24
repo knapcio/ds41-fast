@@ -247,9 +247,11 @@ void test_directory() {
     CHECK(misses_with < 2ULL * misses_without); // twice as many rounds had more slots
 }
 
-void test_proxy(bool compact) {
-    const Ds41ExpbIndex idx = make_full_index();
-    SimPool pool(compact);
+void test_proxy(bool compact, bool compact_file) {
+    const Ds41ExpbIndex idx = make_full_index(kLayoutW2, compact_file);
+    SimPool::Options opt{};
+    opt.compact_file = compact_file;
+    SimPool pool(compact, opt);
     constexpr uint32_t L = SimPool::kLayer, kCap = SimPool::kCap, kLoan = 3u;
     const size_t stride = static_cast<size_t>(pool.backing.resident_slot_stride());
     // Loan slots anywhere, in any order.
@@ -318,8 +320,13 @@ void test_proxy(bool compact) {
         read({e0, static_cast<uint16_t>(e0 + 1u), static_cast<uint16_t>(e0 + 2u)});
         read({e0, static_cast<uint16_t>(e0 + 1u), static_cast<uint16_t>(e0 + 2u)});
         CHECK(check_all(kCap + kLoan) == kCap + kLoan);
+        // The layer-major and the shared prefill borrow base slots, so they need the workspace back first, all of it.
+        std::array<uint32_t, kNumLayers> borrow{};
+        borrow[L] = 2u;
+        CHECK(!proxy.lend_resident_slots(borrow));
         close(moved, evicted, 2u);
         CHECK(moved == 1u && evicted == 1u && check_all(kCap + 2u) == kCap + 2u);
+        CHECK(!proxy.lend_resident_slots(borrow));
         close(moved, evicted, 2u);
         CHECK(moved == 0u && evicted == 0u);
         if (round % 2u == 1u) { // lent again before the rest is taken back: the new slot is empty
@@ -330,6 +337,13 @@ void test_proxy(bool compact) {
         for (uint16_t i = 0u; i < kLoan; ++i) CHECK(cache.layer(L).is_resident(static_cast<uint16_t>(e0 + i)));
         read({static_cast<uint16_t>(e0 + 5u)});
         CHECK(check_all(kCap) == kCap);
+        if (round % 2u == 0u) {
+            CHECK(proxy.lend_resident_slots(borrow) && check_all(kCap - 2u) == kCap - 2u);
+            CHECK(!proxy.open_loan());
+            proxy.return_resident_slots();
+            read({static_cast<uint16_t>(e0 + 6u), static_cast<uint16_t>(e0 + 7u)});
+            CHECK(check_all(kCap) == kCap);
+        }
     }
     CHECK(proxy.fault_code() == NvmeFaultCode::None);
     proxy.stop();
@@ -341,8 +355,9 @@ int main() {
     test_plan();
     test_arena();
     test_directory();
-    test_proxy(false);
-    test_proxy(true);
+    test_proxy(false, false);
+    test_proxy(true, false);
+    test_proxy(true, true);
     std::printf("test_tp2_ws_loan_host: %d checks passed\n", tp2_sim::g_checks);
     return 0;
 }
