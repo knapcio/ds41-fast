@@ -343,7 +343,7 @@ __device__ __forceinline__ void run_w2(
             for (long long since = clock64(); ld_acquire_gpu_u32(ready + group) != static_cast<uint32_t>(kBlks);) {
                 if (clock64() - since > kMaxWaitCycles) { // the combine step writes zeros for a pass with a fault
                     if (p.d_fault_out != nullptr) ds41::tp2::abi_dev_atomic_or_sys_u32(p.d_fault_out, ds41::tp2::kTp2FaultTimeout);
-                    late = 1;
+                    atomicExch(&late, 1);
                     return;
                 }
                 __nanosleep(100);
