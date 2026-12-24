@@ -130,7 +130,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 7.5&nbsp;GiB for the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
 | `DS41_TP2_COMPACT_SLOTS` | `1` | Compact places. `0` keeps 18&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
-| `DS41_TP2_EVICTION` | `lfu` | Which expert leaves RAM when a missing one comes in. `lfu`: the one used least of late. `corouted` also learns which experts are used together and keeps those that go with the present text. The output is the same |
+| `DS41_TP2_EVICTION` | `corouted` | Which expert leaves RAM when a missing one comes in. `corouted` learns while the server runs which experts are used together, and keeps those that go with the present text. `lfu` removes the one used least of late. The output is the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED_K` | `5` | Most experts to read ahead per layer, `1` to `6`. Each takes 36&nbsp;MiB of memory |
 | `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |

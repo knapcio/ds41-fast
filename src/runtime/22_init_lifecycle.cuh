@@ -2492,7 +2492,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         : 0ULL;
     const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
     ds41::tp2::EvictionPolicy eviction{};
-    if (!ds41::tp2::parse_eviction_policy(env_eviction, eviction)) {
+    if (!ds41::tp2::parse_eviction_policy(env_eviction, weights_->world_size(), eviction)) {
         if (err_out) *err_out = std::string("DS41_TP2_EVICTION must be lfu or corouted, got '") + env_eviction + "'";
         return false;
     }

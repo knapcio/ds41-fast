@@ -415,12 +415,15 @@ void test_co_routed_lockstep_and_abort() {
 void test_eviction_switch() {
     std::printf("[Test 9] DS41_TP2_EVICTION names...\n");
     EvictionPolicy p = EvictionPolicy::Lru;
-    CHECK(parse_eviction_policy(nullptr, p) && p == kDefaultOffloadEviction);
-    CHECK(parse_eviction_policy("", p) && p == kDefaultOffloadEviction);
-    CHECK(parse_eviction_policy("corouted", p) && p == EvictionPolicy::CoRouted);
-    CHECK(parse_eviction_policy("lfu", p) && p == EvictionPolicy::DecayingLfu);
-    CHECK(!parse_eviction_policy("lru", p));
-    CHECK(!parse_eviction_policy("Corouted", p));
+    for (const int world : {1, 2}) {
+        const EvictionPolicy unset = world == 1 ? EvictionPolicy::CoRouted : EvictionPolicy::DecayingLfu;
+        CHECK(parse_eviction_policy(nullptr, world, p) && p == unset);
+        CHECK(parse_eviction_policy("", world, p) && p == unset);
+        CHECK(parse_eviction_policy("corouted", world, p) && p == EvictionPolicy::CoRouted);
+        CHECK(parse_eviction_policy("lfu", world, p) && p == EvictionPolicy::DecayingLfu);
+        CHECK(!parse_eviction_policy("lru", world, p));
+        CHECK(!parse_eviction_policy("Corouted", world, p));
+    }
 }
 
 } // namespace

@@ -397,9 +397,12 @@ std::vector<Row> table() {
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] { return b(ds41::tp2::c1_planner_depth_from_env()); }},
-        {"DS41_TP2_EVICTION", "lfu", kValue, [] {
-             ds41::tp2::EvictionPolicy p{};
-             return std::string(ds41::tp2::parse_eviction_policy(nullptr, p) ? ds41::tp2::eviction_policy_name(p) : "other");
+        {"DS41_TP2_EVICTION", "corouted", kValue, [] {
+             // One node. Two nodes: lfu.
+             ds41::tp2::EvictionPolicy p{}, p2{};
+             const bool ok = ds41::tp2::parse_eviction_policy(nullptr, 1, p) && ds41::tp2::parse_eviction_policy(nullptr, 2, p2) &&
+                             p2 == ds41::tp2::EvictionPolicy::DecayingLfu;
+             return std::string(ok ? ds41::tp2::eviction_policy_name(p) : "other");
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},

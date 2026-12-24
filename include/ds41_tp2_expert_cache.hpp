@@ -159,10 +159,14 @@ enum class EvictionPolicy : uint8_t {
 
 // DS41_TP2_EVICTION, the same value on both ranks (the policy is part of the startup digest).
 // False for an unknown name, so a typo stops the boot instead of picking a policy silently.
-inline constexpr EvictionPolicy kDefaultOffloadEviction = EvictionPolicy::DecayingLfu;
+// Default: CoRouted at W=1, where it measured 6 to 9 % faster. W=2 keeps twice the experts in RAM, and there it made no
+// difference.
+inline constexpr EvictionPolicy default_offload_eviction(int world_size) noexcept {
+    return world_size == 1 ? EvictionPolicy::CoRouted : EvictionPolicy::DecayingLfu;
+}
 
-inline bool parse_eviction_policy(const char* name, EvictionPolicy& out) noexcept {
-    out = kDefaultOffloadEviction;
+inline bool parse_eviction_policy(const char* name, int world_size, EvictionPolicy& out) noexcept {
+    out = default_offload_eviction(world_size);
     if (name == nullptr || name[0] == '\0') return true;
     if (std::strcmp(name, "lfu") == 0) {
         out = EvictionPolicy::DecayingLfu;
