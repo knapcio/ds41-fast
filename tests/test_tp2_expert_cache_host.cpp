@@ -397,9 +397,18 @@ void test_co_routed_lockstep_and_abort() {
     CHECK(seeded > 0u);
     CHECK(r0->state_digest_u64() == r1->state_digest_u64());
 
-    // One step more on one rank only: the digest sees it, counted or not.
-    const uint16_t e = 5u;
-    CHECK(r0->reserve_decode_batch(kLayer, &e, 1u, a) && r0->commit_reservation(a));
+    // One more step on each rank, with another missing expert that takes no slot. Only the counts differ then, and the
+    // digest sees that before and after they are settled.
+    std::vector<uint16_t> missing;
+    for (uint16_t e = 0u; e < kNumExperts && missing.size() < 2u; ++e) {
+        if (!r0->is_expert_resident(kLayer, e)) missing.push_back(e);
+    }
+    CHECK(missing.size() == 2u);
+    CHECK(r0->reserve_decode_batch(kLayer, &missing[0], 1u, a, /*admit_cold=*/false) && r0->commit_reservation(a));
+    CHECK(r1->reserve_decode_batch(kLayer, &missing[1], 1u, a, /*admit_cold=*/false) && r1->commit_reservation(a));
+    CHECK(r0->state_digest_u64() != r1->state_digest_u64());
+    r0->settle_step(kLayer);
+    r1->settle_step(kLayer);
     CHECK(r0->state_digest_u64() != r1->state_digest_u64());
 }
 

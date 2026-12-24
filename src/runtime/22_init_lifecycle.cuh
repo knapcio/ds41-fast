@@ -2490,8 +2490,17 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         ? ds41::tp2_prefill_tma::memory_bytes(uint64_t{ds41::tp2::kNumLayers} * kNumRoutedExperts + aux_slots,
                                               static_cast<uint64_t>(tp2_sweep_max_rows()))
         : 0ULL;
+    const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
+    ds41::tp2::EvictionPolicy eviction{};
+    if (!ds41::tp2::parse_eviction_policy(env_eviction, eviction)) {
+        if (err_out) *err_out = std::string("DS41_TP2_EVICTION must be lfu or corouted, got '") + env_eviction + "'";
+        return false;
+    }
+
+    const uint64_t counts_bytes =
+        eviction == ds41::tp2::EvictionPolicy::CoRouted ? ds41::tp2::kNumLayers * ds41::tp2::CoRoutingStats::kPairBytes : 0ULL;
     const uint64_t aux_tp2_bytes =
-        aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + ds41::tp2::kPageBytes;
+        aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes + ds41::tp2::kPageBytes;
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
@@ -2501,13 +2510,6 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         if (err_out) {
             *err_out = std::string("DS41_TP2_CAP_PROFILE must be entropy or tail, got '") + env_cap_profile + "'";
         }
-        return false;
-    }
-
-    const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
-    ds41::tp2::EvictionPolicy eviction{};
-    if (!ds41::tp2::parse_eviction_policy(env_eviction, eviction)) {
-        if (err_out) *err_out = std::string("DS41_TP2_EVICTION must be lfu or corouted, got '") + env_eviction + "'";
         return false;
     }
 

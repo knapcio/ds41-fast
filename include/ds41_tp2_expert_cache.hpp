@@ -632,6 +632,7 @@ public:
     static constexpr uint32_t kRatioUnit    = 16u;
     static constexpr uint32_t kSmoothing    = 256u;      // pulls the ratio of rarely seen pairs towards the same value
     static constexpr int64_t  kUsesWeight   = 4;         // 1 : 1/4
+    static constexpr uint64_t kPairBytes    = uint64_t{kNumExperts} * kNumExperts * sizeof(uint16_t); // memory of pairs_
 
     void reset() {
         pairs_.assign(static_cast<size_t>(kNumExperts) * kNumExperts, 0u);
