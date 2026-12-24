@@ -698,7 +698,7 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(promo_k_pos < early_k_pos && early_k_pos < seed_k_pos);
     CHECK(sp_src.find("detail::write_promotions_strided(", promo_k_pos) < early_k_pos);
     CHECK(sp_src.find("detail::write_promotions_strided(", early_k_pos) < seed_k_pos);
-    CHECK(sp_src.find("detail::write_resident_slot_strided(dst_ref, src, raw_bytes, d_pool_used", seed_k_pos) != std::string::npos);
+    CHECK(sp_src.find("detail::write_resident_slot_strided(dst_ref, src, blob_bytes, d_pool_used", seed_k_pos) != std::string::npos);
     CHECK(sp_src.find("cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream)", seed_k_pos) != std::string::npos);
     // Every kernel that reads a published slot reference resolves it through `view_expert_slot`.
     for (const char* k : {"void rt_tp2_split_w1w3_kernel(", "void rt_tp2_split_w1w3_m32_kernel(",

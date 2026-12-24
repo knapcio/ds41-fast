@@ -404,12 +404,15 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     index.clear(raw);
     bool ok = true;
     const auto slots_of = [&](const ds41::tp2::Tp2HostNumaSlab& s) {
-        return static_cast<uint32_t>(s.requested_bytes() / raw.slot_bytes);
+        return static_cast<uint32_t>(s.requested_bytes() / tp2_pool_backing_.slot_bytes);
     };
-    const auto add = [&](const ds41::tp2::Tp2HostNumaSlab& s) { ok = ok && (!s || index.add_slab(s.bytes_ptr(), slots_of(s))); };
+    const bool blob_compact = tp2_pool_backing_.blob_compact();
+    const auto add = [&](const ds41::tp2::Tp2HostNumaSlab& s) {
+        ok = ok && (!s || index.add_slab(s.bytes_ptr(), slots_of(s), blob_compact));
+    };
     for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
         if (tp2_resident_cuda_ptrs_[l]) {
-            ok = ok && index.add_slab(tp2_resident_cuda_ptrs_[l], caps[l], tp2_pool_backing_.resident_compact);
+            ok = ok && index.add_slab(tp2_resident_cuda_ptrs_[l], caps[l], tp2_pool_backing_.resident_compact || blob_compact);
         }
         for (const auto& slab : tp2_resident_slabs_[l]) add(slab);
     }

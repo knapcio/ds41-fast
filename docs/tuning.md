@@ -247,7 +247,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILE_OPS` | `0` | test only | Kernel profile |
 | `DS41_PROFILE_SKEW` | `0` | test only | Rank skew profile |
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
-| `DS41_TP2_COMPACT_SLOTS` | `1` | on | One and two nodes: resident experts take 17.262 instead of 18 MiB on one node and 8.629 instead of 9 MiB on two, so the same memory holds more of them ([tp2.md](tp2.md#settings--tuning)). `DS41_TP2_SCALE_HYB=0`, the old name, still turns it off |
+| `DS41_TP2_COMPACT_SLOTS` | `1` | on | One and two nodes: resident experts take 17.262 instead of 18 MiB on one node and 8.629 instead of 9 MiB on two, so the same memory holds more of them ([tp2.md](tp2.md#settings--tuning)). `DS41_TP2_SCALE_HYB=0`, the old name, still turns it off. An experts file in the compact form has only compact experts, whatever this says |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | value | Two nodes: most experts read ahead per layer from NVMe during decode, guessed from past requests, `0` = off ([tp2.md](tp2.md#settings--tuning)). One node: default `0`. Not used while `DS41_OFFLOAD_ROUTER_PRED` is on |
 | `DS41_TP2_C1_PLANNER_DEPTH` | `1` | on | Two nodes, one stream with a temperature above 0: the draft planner picks the depth from the confidence of each draft, up to 8 drafts. `0`, or temperature 0, stops at `DS41_SPEC_K`. One node: default `0`, up to 7 drafts with `1`. Same output |
 | `DS41_TP2_EVICTION` | `corouted` | value | One node: which expert leaves RAM when a missing one comes in. `corouted` = learns which experts are used together, `lfu` = the least used one. Two nodes: default `lfu`, same value on both. Same output |

@@ -21,7 +21,7 @@ This page has what is specific to two Sparks. The build and the API are the same
 
 | What | Each Spark | Needed for |
 | :--- | ---: | :--- |
-| `rank<r>.experts.bin`: half of each of the 15,360 routed experts | 145.0&nbsp;GB | Running |
+| `rank<r>.experts.bin`: half of each of the 15,360 routed experts | 139.0&nbsp;GB | Running |
 | `engram_L1_rank<r>.bin` and `engram_L14_rank<r>.bin` | 104.9&nbsp;GB (2 × 52.4) | Running |
 | `rank<r>.ds41`: everything else | {{TP2_RANK_DS41_GB}}&nbsp;GB | Running |
 | **Whole share** | **{{TP2_PACK_RANK_GB}}&nbsp;GB** | Running |
@@ -91,6 +91,14 @@ rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} spark-02:ds41-run/
 
 Rank 0 needs the same ten files with `rank0` in their names. Afterwards you can delete the files of rank 1 there.
 
+**A pack from before the compact form:** older packers wrote every expert at its full size. Such a pack works as before. To get the smaller file without packing again, convert it into a new directory, on both Sparks:
+
+```bash
+python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp2" "$HOME/models/ds41-pack-tp2-compact"
+```
+
+The old pack is only read. The script reads every new expert back from the drive and compares its SHA-256 with the original. It needs 139&nbsp;GB of free space, the other files become hard links. Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory.
+
 Optional: this checks the free memory, the MTU, the error counters of the link and the headers of the pack files. Run it on each Spark with its own rank, and name the two network interfaces of the cable:
 
 ```bash
@@ -143,8 +151,8 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 
 ## How it works
 
-- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. Each Spark has half of every expert, 9&nbsp;MiB, together 135&nbsp;GiB. RAM holds {{TP2_RESIDENT_AVG}} of the 384 per layer on average, between {{TP2_RESIDENT_MIN}} and {{TP2_RESIDENT_MAX}}: layers that spread their work over more experts get more places. The most used experts stay in RAM, and the others are replaced as requests change.
-- **Compact places.** In RAM an expert takes 8.629&nbsp;MiB instead of 9, because its scale bytes are stored as one base byte per row plus small offsets. The few rows that do not fit this form stay as they are. The kernels rebuild the original bytes, so the result has the same bits. If one of the two Sparks cannot use compact places, both use 9&nbsp;MiB.
+- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. Each Spark has half of every expert, 8.629&nbsp;MiB, together 129&nbsp;GiB on its SSD. RAM holds {{TP2_RESIDENT_AVG}} of the 384 per layer on average, between {{TP2_RESIDENT_MIN}} and {{TP2_RESIDENT_MAX}}: layers that spread their work over more experts get more places. The most used experts stay in RAM, and the others are replaced as requests change.
+- **Compact experts.** On the SSD and in RAM, an expert takes 8.629&nbsp;MiB instead of 9, because its scale bytes are stored as one base byte per row plus small offsets. The few rows that do not fit this form stay as they are. The kernels rebuild the original bytes, so the result has the same bits. Both Sparks need the same form of the experts file.
 - **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. The experts files are only read, never written.
 - **Both Sparks in step.** The two halves of an expert are needed at the same moment. Both Sparks therefore keep the same experts in RAM and replace them in the same order. `residency_digest` in the log is a checksum of that state.
 - **Read-ahead.** While a layer computes and the drive has nothing else to do, each Spark reads up to 4 experts that the next layer will probably need, guessed from past requests. A guess is only read while guesses like it have been right often enough. A wrong one costs a read and nothing else.
@@ -164,7 +172,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | Setting | Default on two Sparks | What it does |
 | :--- | :--- | :--- |
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 9.5&nbsp;GiB for the KV cache, the Engram cache and buffers; both Sparks agree on a number that fits on both. A number sets the average per layer in places of 9&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
-| `DS41_TP2_COMPACT_SLOTS` | `1` | Compact places. `0` keeps 9&nbsp;MiB per expert |
+| `DS41_TP2_COMPACT_SLOTS` | `1` | Only for a pack from before the compact form: `1` packs the scales in RAM, `0` keeps 9&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_TP2_EVICTION` | `lfu` | Which expert leaves RAM when a missing one comes in. `lfu`: the one used least of late. `corouted` also learns which experts are used together and keeps those that go with the present text. That is the default on one Spark, but on two it made no difference. The output is the same |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | Most experts to read ahead per layer, `1` to `4`, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
@@ -234,6 +242,7 @@ The first requests after a start are slower, because the experts they need are n
 | Message or symptom | What to do |
 | :--- | :--- |
 | `rank<r>.experts.bin` is missing or has a wrong header | Copy it again, or pack again with `--world-size 2` and without `--no-split-experts-bin` |
+| `the experts file of this rank is compact, but the peer rank needs raw slots` | Convert the pack on the other Spark too, or use the old pack on both |
 | `uses RFC 5737 documentation IP` | Replace the example addresses in `DS41_PEERS` |
 | The two Sparks disagree at the startup check | Use the same build, pack and settings on both. The launcher copies the settings, not the files |
 | The memory plan does not fit | Set `DS41_TP2_AVG_CAP` to the value in the message, or close other programs |

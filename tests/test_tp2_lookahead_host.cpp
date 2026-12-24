@@ -136,58 +136,71 @@ void test_predictor() {
 
 // Counts the bytes read from each half of the file blobs.
 struct ReadCounter {
+    ds41::tp::ExpertBlobForm form = ds41::tp::expert_blob_form(kExpertSlotBytes);
     std::mutex mu;
     uint64_t   w13 = 0u, w2 = 0u;
     void add(uint64_t off, uint32_t len) {
         std::lock_guard<std::mutex> lk(mu);
         for (off -= kTmaAlignBytes; len > 0u;) {
-            const uint64_t in    = off % kExpertSlotBytes;
-            const uint64_t end   = in < kExpbTp2W13BlockBytes ? kExpbTp2W13BlockBytes : kExpertSlotBytes;
+            const uint64_t in    = off % form.slot_bytes;
+            const uint64_t end   = in < form.w13_block_bytes ? form.w13_block_bytes : form.slot_bytes;
             const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(len, end - in));
-            (in < kExpbTp2W13BlockBytes ? w13 : w2) += chunk;
+            (in < form.w13_block_bytes ? w13 : w2) += chunk;
             off += chunk;
             len -= chunk;
         }
     }
 };
 
-void test_role_major_with_ready_bytes() {
-    SimPool pool(/*compact=*/false);
+void test_role_major_with_ready_bytes(bool compact_file) {
+    SimPool::Options opt{};
+    opt.compact_file = compact_file;
+    SimPool pool(compact_file, opt);
+    const ds41::tp::ExpertBlobForm form = pool.file.form();
+    const uint32_t w13 = static_cast<uint32_t>(form.w13_block_bytes), w2 = static_cast<uint32_t>(form.w2_block_bytes);
     ReadCounter reads;
-    pool.file.on_read = [&](uint64_t off, uint32_t len) { reads.add(off, len); };
+    reads.form = form;
+    pool.file.on_read = [&](uint64_t off, uint32_t len) {
+        if (off != 0u) reads.add(off, len); // not the pad reads
+    };
     auto op_for = [&](uint32_t slot, uint16_t eid, uint32_t ready) {
         ExpertReadOp op{};
-        op.file_offset = kTmaAlignBytes + (uint64_t(SimPool::kLayer) * kNumExperts + eid) * kExpertSlotBytes;
-        op.dst         = pool.staging.bytes_ptr() + slot * kExpertSlotBytes;
+        op.file_offset = kTmaAlignBytes + (uint64_t(SimPool::kLayer) * kNumExperts + eid) * form.slot_bytes;
+        op.dst         = pool.staging.bytes_ptr() + slot * form.slot_bytes;
+        op.byte_len    = static_cast<uint32_t>(form.slot_bytes);
         op.slot_tag    = slot;
         op.ready_bytes = ready;
         return op;
     };
     // How much of the W1/W3 block of each of two experts was read ahead: nothing, one chunk or all of it
-    const uint32_t kReady[] = {0u, kReadAheadChunkBytes, static_cast<uint32_t>(kExpbTp2W13BlockBytes)};
+    const uint32_t kReady[] = {0u, kReadAheadChunkBytes, w13};
     for (uint32_t pick = 0u; pick < 9u; ++pick) {
         const uint32_t ready[2] = {kReady[pick % 3u], kReady[pick / 3u]};
-        std::memset(pool.staging.bytes_ptr(), 0, 2u * kExpertSlotBytes);
+        std::memset(pool.staging.bytes_ptr(), 0, 2u * form.slot_bytes);
         const uint16_t eids[2] = {50u, 51u};
         ExpertReadOp ops[2];
         for (uint32_t i = 0u; i < 2u; ++i) {
             ops[i] = op_for(i, eids[i], ready[i]);
-            std::memcpy(ops[i].dst, pool.file.of(SimPool::kLayer, eids[i]).data(), ready[i]);
+            std::memcpy(ops[i].dst, pool.file.stored_of(SimPool::kLayer, eids[i]).data(), ready[i]);
         }
         reads.w13 = reads.w2 = 0u;
+        const uint64_t pads_before = pool.engine.stats().pad_sqes_submitted;
         uint32_t wakeups = 0u;
         CHECK(pool.engine.read_experts_role_major_sync(ops, 2u, [&]() {
             ++wakeups;
             for (uint32_t i = 0u; i < 2u; ++i) {
-                CHECK(std::memcmp(ops[i].dst, pool.file.of(SimPool::kLayer, eids[i]).data(),
-                                  kExpbTp2W13BlockBytes) == 0);
+                CHECK(std::memcmp(ops[i].dst, pool.file.stored_of(SimPool::kLayer, eids[i]).data(), w13) == 0);
             }
-        }, static_cast<uint32_t>(kExpbTp2W13BlockBytes), static_cast<uint32_t>(kExpbTp2W2BlockBytes)));
+        }, w13, w2));
         CHECK(wakeups == 1u);
         for (uint32_t i = 0u; i < 2u; ++i) {
-            CHECK(std::memcmp(ops[i].dst, pool.file.of(SimPool::kLayer, eids[i]).data(), kExpertSlotBytes) == 0);
+            CHECK(std::memcmp(ops[i].dst, pool.file.stored_of(SimPool::kLayer, eids[i]).data(), form.slot_bytes) == 0);
         }
-        CHECK(reads.w13 == 2u * kExpbTp2W13BlockBytes - ready[0] - ready[1] && reads.w2 == 2u * kExpbTp2W2BlockBytes);
+        CHECK(reads.w13 == 2u * uint64_t(w13) - ready[0] - ready[1] && reads.w2 == 2u * uint64_t(w2));
+        // The drive gets a multiple of 8 commands of 128 KiB, so that no read waits for its interrupt timer.
+        uint32_t commands = 0u;
+        for (const uint32_t bytes : {w13 - ready[0], w13 - ready[1], w2, w2}) commands += (bytes + kMdtsBytes - 1u) / kMdtsBytes;
+        CHECK(pool.engine.stats().pad_sqes_submitted - pads_before == (8u - commands % 8u) % 8u);
         CHECK(pool.arbiter.total_inflight_bytes() == 0u && !pool.arbiter.is_expert_demand_active());
     }
 }
@@ -206,9 +219,12 @@ struct ProxyRank {
         : pool(compact, with_lookahead(opt, lookahead_env)) {
         uint64_t digest = 0u;
         std::string err;
-        CHECK(sa::preload_mode_a_residency_from_expb(make_full_index(), pool.caps(), 4096u, pool.engine, pool.backing,
+        CHECK(sa::preload_mode_a_residency_from_expb(make_full_index(kLayoutW2, opt.compact_file), pool.caps(), 4096u, pool.engine, pool.backing,
                                                      *table, cache, digest, host_copy, &err));
-        pool.file.on_read = [this](uint64_t off, uint32_t len) { reads.add(off, len); };
+        reads.form = pool.file.form();
+        pool.file.on_read = [this](uint64_t off, uint32_t len) {
+            if (off != 0u) reads.add(off, len); // not the pad reads
+        };
         db.reset();
         Tp2NvmeProxyConfig cfg{};
         cfg.pin_cpu            = -1;
@@ -229,7 +245,7 @@ struct ProxyRank {
     // Reads expert `eid` of `layer` ahead, as a doorbell hint, and waits until its last chunk was started.
     void read_ahead(uint32_t layer, uint32_t eid) {
         const Tp2NvmeProxyStats before = proxy.stats();
-        const uint64_t want = before.lookahead_bytes + kExpbTp2W13BlockBytes;
+        const uint64_t want = before.lookahead_bytes + reads.form.w13_block_bytes;
         proxy.publish_lookahead_hint(layer, &eid, 1u);
         for (int i = 0; i < 5000 && proxy.stats().lookahead_bytes < want; ++i) idle();
         CHECK(proxy.stats().lookahead_bytes == want && proxy.stats().lookahead_issued == before.lookahead_issued + 1u);
@@ -240,14 +256,14 @@ struct ProxyRank {
         const auto check_cold = [&](uint64_t bytes) {
             for (uint16_t e : eids) {
                 const uint8_t* p = table->load_cold_staging_ptr_acquire(layer, e);
-                if (p != nullptr) CHECK(std::memcmp(p, pool.file.of(layer, e).data(), bytes) == 0);
+                if (p != nullptr) CHECK(std::memcmp(slot_ref_address(p), pool.file.stored_of(layer, e).data(), bytes) == 0);
                 else              CHECK(slot_matches_blob(table->load_hot_ptr_acquire(layer, e), pool.file.of(layer, e)));
             }
         };
         CHECK(proxy.submit_and_wait_layer_pipelined(layer, eids.data(), eids.size(), ++gen, DOORBELL_FLAG_NONE,
-                                                    [&](uint64_t) { check_cold(kExpbTp2W13BlockBytes); },
+                                                    [&](uint64_t) { check_cold(reads.form.w13_block_bytes); },
                                                     /*execute_mode_a_promotions=*/false));
-        check_cold(kExpertSlotBytes);
+        check_cold(reads.form.slot_bytes);
         if (promote) finish(layer, eids);
     }
 
@@ -257,7 +273,7 @@ struct ProxyRank {
         if (db.out_promo_seq == seq) {
             for (uint32_t i = 0u; i < db.out_num_promotions; ++i) {
                 const Tp2PromotionRecord& pr = db.out_promotions[i];
-                CHECK(write_resident_slot(pr.dst_resident_ptr, pr.src_staging_ptr, kExpertSlotBytes, host_copy));
+                CHECK(write_resident_slot(pr.dst_resident_ptr, pr.src_staging_ptr, reads.form.slot_bytes, host_copy));
                 table->publish_hot(pr.layer, pr.expert_id, pr.dst_resident_ptr, pr.resident_slot_id);
             }
         }
@@ -285,12 +301,14 @@ void check_same_decisions(const ProxyRank& a, const ProxyRank& b) {
     }
 }
 
-void test_proxy(bool compact) {
+void test_proxy(bool compact, bool compact_file) {
     // Four layers that cycle through six linked experts each, with room for four: every request misses.
     constexpr uint32_t kLayers = 4u, kCycle = 6u, kSteps = 72u;
     SimPool::Options opt{};
-    opt.num_layers = kLayers;
+    opt.num_layers   = kLayers;
+    opt.compact_file = compact_file;
     ProxyRank on(compact, opt, nullptr); // The default
+    const ds41::tp::ExpertBlobForm form = on.pool.file.form();
     ProxyRank off(compact, opt, "0");
     uint64_t cold = 0u;
     for (uint32_t step = 0u; step < kSteps; ++step) {
@@ -312,19 +330,21 @@ void test_proxy(bool compact) {
     CHECK(st.probation_hits > 0u && st.probation_hits <= st.lookahead_issued);
     CHECK(st.fault_events == 0u && so.fault_events == 0u);
     // What was read ahead of a hit is not read again on the critical path; every expert reads W2 once, on demand.
-    CHECK(so.total_cold_bytes_read == cold * kExpertSlotBytes);
-    CHECK(st.probation_hit_bytes > 0u && st.probation_hit_bytes <= st.probation_hits * kExpbTp2W13BlockBytes);
-    CHECK(st.total_cold_bytes_read == cold * kExpertSlotBytes - st.probation_hit_bytes);
-    CHECK(on.reads.w2 == cold * kExpbTp2W2BlockBytes && off.reads.w2 == on.reads.w2);
-    CHECK(on.reads.w13 == cold * kExpbTp2W13BlockBytes - st.probation_hit_bytes + st.lookahead_bytes);
+    CHECK(so.total_cold_bytes_read == cold * form.slot_bytes);
+    CHECK(st.probation_hit_bytes > 0u && st.probation_hit_bytes <= st.probation_hits * form.w13_block_bytes);
+    CHECK(st.total_cold_bytes_read == cold * form.slot_bytes - st.probation_hit_bytes);
+    CHECK(on.reads.w2 == cold * form.w2_block_bytes && off.reads.w2 == on.reads.w2);
+    CHECK(on.reads.w13 == cold * form.w13_block_bytes - st.probation_hit_bytes + st.lookahead_bytes);
     CHECK(on.pool.arbiter.total_inflight_bytes() == 0u);
     std::printf("  proxy (%s residents): prob_hits=%llu of %llu read ahead, %llu cold experts\n",
-                compact ? "compact" : "raw", static_cast<unsigned long long>(st.probation_hits),
+                compact_file ? "compact file and" : compact ? "compact" : "raw", static_cast<unsigned long long>(st.probation_hits),
                 static_cast<unsigned long long>(st.lookahead_issued), static_cast<unsigned long long>(cold));
 }
 
-void test_zero_copy_and_hold() {
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr);
+void test_zero_copy_and_hold(bool compact_file) {
+    SimPool::Options opt{};
+    opt.compact_file = compact_file;
+    ProxyRank r(/*compact=*/true, opt, nullptr);
     const uint32_t L = SimPool::kLayer;
     const auto in_probation = [&](const uint8_t* p) {
         return p >= r.pool.probation.bytes_ptr() && p < r.pool.probation.bytes_ptr() + r.pool.probation.requested_bytes();
@@ -342,7 +362,7 @@ void test_zero_copy_and_hold() {
     CHECK(held != nullptr);
     // Until the GPU has promoted it, more reads than there are other slots leave this one alone.
     for (uint32_t e = 200u; e < 200u + 2u * kProbationSlots; ++e) r.read_ahead(L, e);
-    CHECK(std::memcmp(held, r.pool.file.of(L, 100u).data(), kExpertSlotBytes) == 0);
+    CHECK(slot_ref_is_compact(held) == compact_file && slot_matches_blob(held, r.pool.file.of(L, 100u)));
     r.finish(L, {100u, 101u});
     // The oldest reads were replaced, the newest are still there; unused ones never became resident.
     r.serve(L, {200u}, true);
@@ -550,22 +570,25 @@ private:
 
 // Mode B copies a hit into its resident slot, so the bytes have to be there first. If they never arrive, the request
 // fails with the drive's fault code before it touches a victim.
-void test_mode_b_hit_with_stalled_chunks() {
+void test_mode_b_hit_with_stalled_chunks(bool compact_file) {
     constexpr uint32_t L = SimPool::kLayer, kCap = SimPool::kCap;
     SimFile file;
-    for (uint32_t s = 0u; s < 7u; ++s) file.blobs.push_back(make_blob(100u + s));
+    for (uint32_t s = 0u; s < 7u; ++s) file.add(make_blob(100u + s), compact_file);
+    const uint64_t slot_bytes = file.form().slot_bytes;
 
     auto slabs = std::make_unique<std::array<std::array<Tp2HostNumaSlab, kMaxSlabsPerLayer>, kNumLayers>>();
     Tp2HostNumaSlab staging, pad, probation;
-    CHECK((*slabs)[L][0].alloc(kCap * kExpertSlotBytes, true, true) && staging.alloc(kExpertSlotBytes, true, true));
-    CHECK(pad.alloc(kPageBytes, true, true) && probation.alloc(kProbationSlots * kExpertSlotBytes, true, true));
+    CHECK((*slabs)[L][0].alloc(kCap * slot_bytes, true, true) && staging.alloc(slot_bytes, true, true));
+    CHECK(pad.alloc(kPageBytes, true, true) && probation.alloc(kProbationSlots * slot_bytes, true, true));
     Tp2PoolBacking backing;
     backing.mode                   = PoolBackingMode::DirectHostNumaVmm;
+    backing.slot_bytes             = slot_bytes;
+    backing.resident_compact       = compact_file;
     backing.direct_vmm_slabs[L][0] = (*slabs)[L][0].bytes_ptr();
     backing.demand_staging_base    = staging.bytes_ptr();
     backing.demand_staging_slots   = 1u;
     std::vector<RegisteredBufDesc> bufs;
-    CHECK(sa::build_mode_b_registered_buffers(*slabs, staging, pad, kExpertSlotBytes, bufs));
+    CHECK(sa::build_mode_b_registered_buffers(*slabs, staging, pad, slot_bytes, bufs));
     const auto pad_idx             = static_cast<uint16_t>(bufs.size() - 1u);
     backing.demand_staging_buf_idx = static_cast<uint16_t>(pad_idx - 1u);
     sa::attach_probation_slab(probation, bufs, backing);
@@ -616,20 +639,21 @@ void test_mode_b_hit_with_stalled_chunks() {
 
     // A healthy hit is copied and completed.
     request({10u, 11u, 12u});
-    read_ahead(13u, kExpbTp2W13BlockBytes);
+    read_ahead(13u, file.form().w13_block_bytes);
     request({13u});
     CHECK(!proxy.is_faulted() && db.out_probation_hits == 1u);
     const std::vector<uint16_t> resident = {10u, 11u, 12u, 13u};
     for (const uint16_t e : resident) {
         CHECK(cache.is_expert_resident(L, e));
         const int32_t slot = cache.layer(L).slot_of(e);
-        CHECK(std::memcmp(backing.resident_slot_ptr(L, static_cast<uint32_t>(slot)), file.of(L, e).data(),
-                          kExpertSlotBytes) == 0);
+        const uint8_t* const ref = backing.resident_slot_ptr(L, static_cast<uint32_t>(slot));
+        CHECK(slot_ref_is_compact(ref) == compact_file && table->load_hot_ptr_acquire(L, e) == ref);
+        CHECK(std::memcmp(slot_ref_address(ref), file.stored_of(L, e).data(), slot_bytes) == 0);
     }
 
     // Two chunks land, the rest hangs. Then the request for that expert comes and has to evict two others.
     const std::vector<uint8_t> before((*slabs)[L][0].bytes_ptr(),
-                                      (*slabs)[L][0].bytes_ptr() + kCap * kExpertSlotBytes);
+                                      (*slabs)[L][0].bytes_ptr() + kCap * slot_bytes);
     const uint8_t* const hot = table->load_hot_ptr_acquire(L, 10u);
     serve_only = 2;
     read_ahead(50u, 3u * kReadAheadChunkBytes);
@@ -654,16 +678,18 @@ int main() {
     test_env();
     test_one_source();
     test_predictor();
-    test_role_major_with_ready_bytes();
-    for (const bool compact : {false, true}) test_proxy(compact);
-    test_zero_copy_and_hold();
+    for (const bool compact_file : {false, true}) test_role_major_with_ready_bytes(compact_file);
+    test_proxy(false, false);
+    test_proxy(true, false);
+    test_proxy(true, true);
+    for (const bool compact_file : {false, true}) test_zero_copy_and_hold(compact_file);
     test_overflow_ignores_hits();
     test_request_meets_read_in_flight();
     test_unadmitted_hit_is_released_like_staging();
     test_late_failure_spares_the_ring();
     test_detached_proxy_forgets_the_doorbell();
     test_stalled_read_ahead_times_out();
-    test_mode_b_hit_with_stalled_chunks();
+    for (const bool compact_file : {false, true}) test_mode_b_hit_with_stalled_chunks(compact_file);
     std::printf("[ALL PASS] test_tp2_lookahead_host (%d checks passed, 0 failures)\n", g_checks);
     return 0;
 }

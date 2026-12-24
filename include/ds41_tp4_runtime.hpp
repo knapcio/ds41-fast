@@ -266,7 +266,7 @@ inline uint64_t plan_carveout_resident_bytes(
 }
 
 // A prefill bank is one registered slab, so it holds at most the slab split of its stride: 112 slots at 9 MiB, 56 at
-// 18 MiB.
+// 18 MiB. The split of a compact stride is the same or larger by a slot or two.
 inline uint32_t resolve_tp2_prefill_bank_slots(
     const char* env_slots = nullptr,
     uint32_t default_slots = kDefaultPrefillBankSlots,
@@ -518,10 +518,11 @@ inline bool validate_expb_for_offload_runtime(
         }
         return false;
     }
-    if (idx.hdr.blob_stride_bytes != spec.slot_bytes) {
+    const uint64_t compact_bytes = ds41::tp2::compact_slot_layout(spec.blob_offsets()).stride_bytes;
+    if (idx.hdr.blob_stride_bytes != spec.slot_bytes && idx.hdr.blob_stride_bytes != compact_bytes) {
         if (err_out) {
-            *err_out = "DS41EXPB blob_stride_bytes mismatch (expected " +
-                       std::to_string(spec.slot_bytes >> 20) + ".000 MiB)";
+            *err_out = "DS41EXPB blob_stride_bytes mismatch (expected " + std::to_string(spec.slot_bytes >> 20) +
+                       ".000 MiB, or " + std::to_string(compact_bytes) + " B with packed scales)";
         }
         return false;
     }
@@ -738,7 +739,7 @@ inline bool preload_residency_from_expb(
                     return false;
                 }
                 ops[i].file_offset = expb_idx.byte_offset_of[l][eid];
-                ops[i].dst         = read_dst;
+                ops[i].dst         = ds41::tp2::slot_ref_address(read_dst);
                 ops[i].byte_len    = static_cast<uint32_t>(slot_bytes);
                 ops[i].buf_index   = buf_idx_fn(l, slot, i);
                 ops[i].slot_tag    = slot;

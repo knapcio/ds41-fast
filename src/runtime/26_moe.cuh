@@ -402,7 +402,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
-                    {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(offload_spec.slot_bytes),
+                    {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
                      early_promote ? promo_cfg.grid_ctas : 0}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
@@ -441,7 +441,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     promo_cfg.is_mode_a ? d_hot_ptrs_mut : nullptr,
                     d_cold_ptrs_mut, d_tp2_promo_barrier_,
                     static_cast<uint32_t>(layer_id), promo_stream,
-                    static_cast<size_t>(offload_spec.slot_bytes), promo_cfg.grid_ctas,
+                    static_cast<size_t>(tp2_pool_backing_.slot_bytes), promo_cfg.grid_ctas,
                     promo_cfg.is_mode_a ? d_hot_slots_mut : nullptr,
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
