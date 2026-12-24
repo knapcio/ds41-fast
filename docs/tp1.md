@@ -137,6 +137,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | `DS41_TP2_C1_PLANNER_DEPTH` | `1` | A single request drafts up to seven tokens when its drafts hold, as on three and four Sparks. `0` stops at five. The output does not change |
 | `DS41_TP2_DK_MIN_K` | `0` | Shortest draft with one or two active requests. `0` lets the engine skip drafts when they do not pay |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops late drafts that are unlikely to be used: below a probability of 0.20, more when many experts are missing. A number from `0` to `0.99` fixes the limit, `0` keeps all drafts |
+| `DS41_TP2_EARLY_PROMOTE` | `1` | Copies the first two weight matrices of a missing expert to its place in RAM while the GPU still waits for the third. `0` copies all three afterwards. The output is the same |
 | `DS41_TP2_COLD_SHIELD` | `0` | `1` lets the engine drop the last drafts in the middle of a pass when the experts they need cost too many reads. The output stays the same. It is off because it did not make decoding faster. `DS41_TP2_COLD_SHIELD_TAU` (`0.32`) sets how early it cuts: a higher value cuts more, `0` never cuts |
 | `DS41_COPY_FIRST` | `1` | Drafts from the text of the conversation when the answer repeats it, without running the draft model |
 | `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |

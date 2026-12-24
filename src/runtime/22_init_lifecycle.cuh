@@ -2943,7 +2943,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         (slot_bytes == offload_spec.slot_bytes) &&
         env_flag_default_on("DS41_TP2_ROLE_MAJOR_PIPELINE");
     tp2_decode_doorbell_flags_ = ds41::tp2_split_moe::decode_doorbell_flags(
-        pcfg.enable_role_major_pipeline, is_mode_a, std::getenv("DS41_TP2_EARLY_PROMOTE"));
+        pcfg.enable_role_major_pipeline, is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_EARLY_PROMOTE"));
     if (!tp2_proxy_.init(pcfg,
                          &tp2_cache_dir_,
                          &tp2_uring_,

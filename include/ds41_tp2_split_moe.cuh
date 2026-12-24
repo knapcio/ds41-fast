@@ -284,11 +284,15 @@ inline constexpr Tp2PromoteLaunchConfig plan_tp2_promote_launch(
     return cfg;
 }
 
-// Doorbell flags of every decode request. DS41_TP2_EARLY_PROMOTE (default 0): write the W13 half of a promotion while
-// the GPU waits for W2. It needs the two-phase read and resident slots that the GPU fills (Mode A).
-inline uint32_t decode_doorbell_flags(bool role_major, bool is_mode_a, const char* early_promote_env) noexcept {
+// Doorbell flags of every decode request. DS41_TP2_EARLY_PROMOTE: write the W13 half of a promotion while the GPU waits
+// for W2. It needs the two-phase read and resident slots that the GPU fills (Mode A). Default: on at W=1, where it
+// measured 1 to 2 % faster, off at W=2, where it made no difference.
+inline uint32_t decode_doorbell_flags(
+    bool role_major, bool is_mode_a, int world_size, const char* early_promote_env) noexcept {
     if (!role_major) return ds41::tp2::kTp2DoorbellFlagNone;
-    const bool early = is_mode_a && early_promote_env != nullptr && std::atoi(early_promote_env) != 0;
+    const bool wanted = (early_promote_env != nullptr && early_promote_env[0] != '\0') ? std::atoi(early_promote_env) != 0
+                                                                                       : world_size == 1;
+    const bool early = is_mode_a && wanted;
     return ds41::tp2::kTp2DoorbellFlagRoleMajorSplit |
            (early ? ds41::tp2::kTp2DoorbellFlagEarlyPromote : ds41::tp2::kTp2DoorbellFlagNone);
 }

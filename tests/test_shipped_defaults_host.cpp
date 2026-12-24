@@ -399,7 +399,7 @@ std::vector<Row> table() {
              ds41::tp2::EvictionPolicy p{};
              return std::string(ds41::tp2::parse_eviction_policy(nullptr, p) ? ds41::tp2::eviction_policy_name(p) : "other");
          }},
-        {"DS41_TP2_EARLY_PROMOTE", "0", kOptIn, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_TP2_EARLY_PROMOTE\")"},
+        {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {
              // On at one node only.

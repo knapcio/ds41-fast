@@ -609,9 +609,13 @@ void test_slot_parts(const CompactSlotLayout& l) {
     }
     // The switch needs the two-phase read and slots that the GPU fills.
     const uint32_t rm = kTp2DoorbellFlagRoleMajorSplit;
-    CHECK(sp::decode_doorbell_flags(true, true, nullptr) == rm && sp::decode_doorbell_flags(true, true, "0") == rm);
-    CHECK(sp::decode_doorbell_flags(true, true, "1") == (rm | kTp2DoorbellFlagEarlyPromote));
-    CHECK(sp::decode_doorbell_flags(true, false, "1") == rm && sp::decode_doorbell_flags(false, true, "1") == 0u);
+    const uint32_t early = rm | kTp2DoorbellFlagEarlyPromote;
+    CHECK(sp::decode_doorbell_flags(true, true, 1, nullptr) == early && sp::decode_doorbell_flags(true, true, 1, "") == early);
+    CHECK(sp::decode_doorbell_flags(true, true, 2, nullptr) == rm && sp::decode_doorbell_flags(true, true, 2, "") == rm);
+    for (const int world : {1, 2}) {
+        CHECK(sp::decode_doorbell_flags(true, true, world, "0") == rm && sp::decode_doorbell_flags(true, true, world, "1") == early);
+        CHECK(sp::decode_doorbell_flags(true, false, world, "1") == rm && sp::decode_doorbell_flags(false, true, world, "1") == 0u);
+    }
 }
 
 void test_avg_cap_gain() {
