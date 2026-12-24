@@ -166,6 +166,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_AVG_CAP` | `252` | Memory for experts, in places of 9&nbsp;MiB per layer. Compact places fit 262 experts into it. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 6.5&nbsp;GiB; both Sparks then agree on a number that fits on both. If the value does not fit, the start stops and the message names one that does |
 | `DS41_TP2_SCALE_HYB` | `1` | Compact places. `0` keeps 9&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_EVICTION` | `lfu` | Which expert leaves RAM when a missing one comes in. `lfu`: the one used least of late. `corouted` also learns which experts are used together and keeps those that go with the present text. The output is the same |
 | `DS41_TP2_LOOKAHEAD_MAX` | `{{DEFAULT_TP2_LOOKAHEAD_MAX}}` | Most experts to read ahead per layer, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED` | `0` | `1` lets the GPU guess with the router of the next layer instead, up to `DS41_OFFLOAD_ROUTER_PRED_K` experts per layer. This is the default on one Spark |
 | `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |

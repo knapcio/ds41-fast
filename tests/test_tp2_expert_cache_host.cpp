@@ -12,6 +12,9 @@
 //   4. GlobalExpertSlotPool also assigns median-safe admission scores and
 //      protects freshly admitted cold experts across both ranks.
 //   5. 100% 2-rank lockstep determinism (`state_digest_u64()`) and invariants.
+//   6. DS41_TP2_EVICTION=corouted: integer log2, fewer misses than the LFU when the topic changes, equal state on
+//      two ranks that count their steps at different times, no trace of an aborted step, counts that stay in range,
+//      prefill seeds, and a startup digest that names the policy.
 // ============================================================================
 
 #include "ds41_tp2_expert_cache.hpp"
@@ -20,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -204,12 +208,224 @@ void test_global_slot_pool_cold_admission_survives() {
     CHECK(p1.verify_invariants());
 }
 
+// Floor of log2 plus the linear part below the top bit, in Q10, without floating point.
+int32_t log2_q10_reference(uint32_t x) {
+    int32_t top = 0;
+    while ((x >> (top + 1)) != 0u) ++top;
+    const uint64_t below = static_cast<uint64_t>(x) - (1ULL << top);
+    return (top << 10) + static_cast<int32_t>((below << 10) >> top);
+}
+
+void test_co_routed_log2_is_integer_exact() {
+    std::printf("[Test 4] log2_q10 equals the integer reference...\n");
+    bool same = true;
+    for (uint32_t x = 1u; x < (1u << 20); ++x) same = same && log2_q10(x) == log2_q10_reference(x);
+    for (uint32_t x = 1u << 20; x < (1u << 24); x += 61u) same = same && log2_q10(x) == log2_q10_reference(x);
+    CHECK(same);
+    CHECK(log2_q10((1u << 24) - 1u) == log2_q10_reference((1u << 24) - 1u));
+}
+
+// Decode traffic with topics: a step takes 10 experts from the 48 of its topic and 3 that every topic uses, and each
+// fourth step 1 at random. The topic changes every 12 steps. The generator is an LCG, so every platform sees the same
+// traffic.
+class TopicTraffic {
+public:
+    explicit TopicTraffic(uint32_t topics) : topics_(topics) {}
+
+    std::vector<uint16_t> next() {
+        const uint32_t step = step_++;
+        if (step % 12u == 0u) topic_ = draw(topics_);
+        std::vector<uint16_t> eids;
+        for (int i = 0; i < 10; ++i) {
+            const uint32_t rank = std::min(draw(48u), draw(48u)); // low ranks are used more
+            eids.push_back(static_cast<uint16_t>(24u + ((topic_ * 30u + rank) * 7u) % 360u));
+        }
+        for (int i = 0; i < 3; ++i) eids.push_back(static_cast<uint16_t>(draw(24u)));
+        if (step % 4u == 0u) eids.push_back(static_cast<uint16_t>(draw(kNumExperts)));
+        return eids;
+    }
+
+private:
+    uint32_t draw(uint32_t n) {
+        state_ = state_ * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>((state_ >> 33u) % n);
+    }
+    uint64_t state_ = 42ULL;
+    uint32_t topics_, topic_ = 0u, step_ = 0u;
+};
+
+uint64_t cold_experts(EvictionPolicy policy, uint32_t cap, uint32_t steps) {
+    auto dir = std::make_unique<Tp2LayerDirectory>();
+    dir->init(3u, cap, 0u, policy);
+    for (uint32_t s = 0u; s < cap; ++s) CHECK(dir->assign_initial(s, static_cast<uint16_t>(s), 257u + cap - s));
+    TopicTraffic traffic(12u);
+    LayerReservation res{};
+    uint64_t cold = 0ULL;
+    for (uint32_t t = 0u; t < steps; ++t) {
+        const auto eids = traffic.next();
+        if (!dir->reserve_decode_batch(eids.data(), eids.size(), res)) return ~0ULL;
+        if (t >= steps / 5u) cold += res.cold_eids.size();
+        if (!dir->commit_reservation(res)) return ~0ULL;
+    }
+    CHECK(dir->verify_invariants());
+    return cold;
+}
+
+void test_co_routed_keeps_the_experts_of_the_topic() {
+    std::printf("[Test 5] CoRouted misses less than the LFU when topics change...\n");
+    struct Case { uint32_t cap, max_pct; }; // most cold experts allowed, in percent of the LFU's
+    for (const auto [cap, max_pct] : {Case{129u, 95u}, Case{274u, 85u}}) {
+        const uint64_t lfu = cold_experts(EvictionPolicy::DecayingLfu, cap, 8000u);
+        const uint64_t cor = cold_experts(EvictionPolicy::CoRouted, cap, 8000u);
+        std::printf("  cap %u: lfu %llu, corouted %llu cold experts\n", cap,
+                    static_cast<unsigned long long>(lfu), static_cast<unsigned long long>(cor));
+        CHECK(lfu != ~0ULL && cor != ~0ULL && lfu > 1000ULL);
+        CHECK(cor * 100ULL < lfu * max_pct);
+    }
+}
+
+// Expert 100 comes with experts 0..9 only, expert 200 with every step. While 0..9 are active both are certain, so the
+// one that belongs to them stays longer. In the other steps it is the first to go.
+void test_co_routed_prefers_related_over_popular() {
+    std::printf("[Test 6] CoRouted ranks a related expert above a popular one...\n");
+    CoRoutingStats stats;
+    stats.reset();
+    const uint64_t related[kBitmapWords] = {0x3FFULL, 1ULL << 36u, 0ULL, 1ULL << 8u, 0ULL, 0ULL};       // 0..9, 100, 200
+    const uint64_t others[kBitmapWords]  = {0x3FFULL << 20u, 0ULL, 0ULL, 1ULL << 8u, 0ULL, 0ULL};       // 20..29, 200
+    for (int t = 0; t < 2000; ++t) stats.record_step(t % 100 < 10 ? related : others);
+    const uint64_t now_related[kBitmapWords] = {0x3FFULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    const uint64_t now_others[kBitmapWords]  = {0x3FFULL << 20u, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+    std::array<int64_t, kNumExperts> keep{};
+    stats.keep_scores(now_related, keep);
+    CHECK(keep[100] > keep[200] && keep[200] > keep[300]);
+    stats.keep_scores(now_others, keep);
+    CHECK(keep[200] > keep[100]);
+    CHECK(stats.verify_invariants());
+}
+
+// Expert 100 was in every step of a long text. A new text uses expert 101 in one step of ten. After 1,000 steps of it
+// the new expert counts for more, although it has 20 times fewer uses since boot.
+void test_co_routed_forgets_the_last_text() {
+    std::printf("[Test 7] CoRouted follows a new text...\n");
+    CoRoutingStats stats;
+    stats.reset();
+    const uint64_t old_text[kBitmapWords] = {0ULL, 1ULL << 36u, 0ULL, 0ULL, 0ULL, 0ULL}; // 100
+    const uint64_t new_text[kBitmapWords] = {0ULL, 1ULL << 37u, 0ULL, 0ULL, 0ULL, 0ULL}; // 101
+    const uint64_t none[kBitmapWords]     = {};
+    std::array<int64_t, kNumExperts> keep{};
+    for (int t = 0; t < 2000; ++t) stats.record_step(old_text);
+    stats.record_step(new_text);
+    stats.keep_scores(none, keep);
+    CHECK(keep[100] > keep[101]); // one use is not a new text
+    for (int t = 0; t < 1000; ++t) stats.record_step(t % 10 == 0 ? new_text : none);
+    stats.keep_scores(none, keep);
+    CHECK(keep[101] > keep[100]);
+
+    // Four uses just now count for more than eight uses 60 steps ago.
+    stats.reset();
+    for (int t = 0; t < 68; ++t) stats.record_step(t < 8 ? old_text : none);
+    for (int t = 0; t < 4; ++t) stats.record_step(new_text);
+    stats.keep_scores(none, keep);
+    CHECK(keep[101] > keep[100]);
+}
+
+void test_co_routed_lockstep_and_abort() {
+    std::printf("[Test 8] CoRouted: two ranks, late counting, aborts, seeds, 20,000 steps...\n");
+    Tp2ExpertCacheConfig cfg{};
+    cfg.avg_cap         = 200u;
+    cfg.nonuniform_caps = false;
+    cfg.policy          = EvictionPolicy::CoRouted;
+    auto r0 = std::make_unique<Tp2ExpertCacheDir>(), r1 = std::make_unique<Tp2ExpertCacheDir>();
+    CHECK(r0->init(cfg) && r1->init(cfg));
+
+    Tp2ExpertCacheConfig lfu = cfg;
+    lfu.policy = EvictionPolicy::DecayingLfu;
+    auto other = std::make_unique<Tp2ExpertCacheDir>();
+    CHECK(other->init(lfu));
+    CHECK(r0->startup_digest_u64() == r1->startup_digest_u64());
+    CHECK(r0->startup_digest_u64() != other->startup_digest_u64());
+
+    constexpr uint32_t kLayer = 7u;
+    TopicTraffic traffic(12u);
+    auto hist = std::make_unique<PrefillRoutingHistogram>();
+    LayerReservation a{}, b{};
+    bool same = true, aborts_clean = true, counts_ok = true;
+    uint32_t seeded = 0u;
+    for (uint32_t t = 0u; t < 20000u; ++t) { // counts are halved after 8,192 steps
+        const auto eids = traffic.next();
+        if (t % 97u == 0u) { // rank 0 loses a read and repeats the step
+            const uint64_t before = r0->state_digest_u64();
+            same = same && r0->reserve_decode_batch(kLayer, eids.data(), eids.size(), a);
+            r0->abort_reservation(a);
+            aborts_clean = aborts_clean && r0->state_digest_u64() == before;
+        }
+        same = same && r0->reserve_decode_batch(kLayer, eids.data(), eids.size(), a) &&
+               r1->reserve_decode_batch(kLayer, eids.data(), eids.size(), b);
+        same = same && a.admissions.size() == b.admissions.size() && a.admissions.size() == a.cold_eids.size();
+        for (size_t i = 0u; same && i < a.admissions.size(); ++i) {
+            same = a.admissions[i].expert_id == b.admissions[i].expert_id &&
+                   a.admissions[i].victim_eid == b.admissions[i].victim_eid &&
+                   a.admissions[i].ram_slot == b.admissions[i].ram_slot && a.admissions[i].ram_slot >= 0;
+        }
+        same = same && r0->commit_reservation(a) && r1->commit_reservation(b);
+        if (t % 3u != 0u) r0->settle_step(kLayer); // rank 1 counts only when the next step asks for it
+        if (t % 1000u == 999u) {                    // a prompt: 32 seeds, planned by one settled and one unsettled rank
+            hist->reset();
+            for (int i = 0; i < 400; ++i) {
+                for (const uint16_t e : traffic.next()) hist->record(kLayer, e);
+            }
+            std::vector<PrefillAdmitEntry> s0, s1;
+            CHECK(r0->layer(kLayer).plan_post_prefill_admit(*hist, 32u, s0));
+            CHECK(r1->layer(kLayer).plan_post_prefill_admit(*hist, 32u, s1));
+            same = same && s0.size() == s1.size();
+            for (size_t i = 0u; same && i < s0.size(); ++i) {
+                same = s0[i].expert_id == s1[i].expert_id && s0[i].ram_slot == s1[i].ram_slot;
+            }
+            for (const auto& e : s0) same = same && r0->layer_mut(kLayer).apply_post_prefill_entry(e);
+            for (const auto& e : s1) same = same && r1->layer_mut(kLayer).apply_post_prefill_entry(e);
+            seeded += static_cast<uint32_t>(s0.size());
+            for (const auto& e : s0) same = same && r0->is_expert_resident(kLayer, e.expert_id);
+        }
+        if (t % 251u == 0u) {
+            same = same && r0->state_digest_u64() == r1->state_digest_u64();
+            counts_ok = counts_ok && r0->layer(kLayer).verify_invariants() && r1->layer(kLayer).verify_invariants();
+        }
+    }
+    CHECK(same);
+    CHECK(aborts_clean);
+    CHECK(counts_ok);
+    CHECK(seeded > 0u);
+    CHECK(r0->state_digest_u64() == r1->state_digest_u64());
+
+    // One step more on one rank only: the digest sees it, counted or not.
+    const uint16_t e = 5u;
+    CHECK(r0->reserve_decode_batch(kLayer, &e, 1u, a) && r0->commit_reservation(a));
+    CHECK(r0->state_digest_u64() != r1->state_digest_u64());
+}
+
+void test_eviction_switch() {
+    std::printf("[Test 9] DS41_TP2_EVICTION names...\n");
+    EvictionPolicy p = EvictionPolicy::Lru;
+    CHECK(parse_eviction_policy(nullptr, p) && p == kDefaultOffloadEviction);
+    CHECK(parse_eviction_policy("", p) && p == kDefaultOffloadEviction);
+    CHECK(parse_eviction_policy("corouted", p) && p == EvictionPolicy::CoRouted);
+    CHECK(parse_eviction_policy("lfu", p) && p == EvictionPolicy::DecayingLfu);
+    CHECK(!parse_eviction_policy("lru", p));
+    CHECK(!parse_eviction_policy("Corouted", p));
+}
+
 } // namespace
 
 int main() {
     test_boot_seeded_cold_admission_not_instantly_evicted();
     test_mru_probation_window_and_fallback();
     test_global_slot_pool_cold_admission_survives();
+    test_co_routed_log2_is_integer_exact();
+    test_co_routed_keeps_the_experts_of_the_topic();
+    test_co_routed_prefers_related_over_popular();
+    test_co_routed_forgets_the_last_text();
+    test_co_routed_lockstep_and_abort();
+    test_eviction_switch();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "[FAIL] test_tp2_expert_cache_host: %d failures out of %d checks\n",

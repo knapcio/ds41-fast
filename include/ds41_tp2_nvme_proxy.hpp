@@ -581,6 +581,16 @@ public:
 
     std::mutex& io_mutex() noexcept { return io_mu_; }
 
+    // DS41_TP2_PREFILL_SEED: the experts that a prefill sweep of `layer` should keep. Under the lock, because the
+    // proxy counts the last decode step after it has reported that step as done (Tp2LayerDirectory::settle_step).
+    void plan_prefill_seeds(uint32_t layer, const PrefillRoutingHistogram& hist, uint32_t max_admit,
+                            const PrefillSweepOrder& order, std::vector<PrefillAdmitEntry>& out) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || layer >= kNumLayers) return;
+        cache_->settle_step(layer);
+        (void)cache_->layer(layer).plan_post_prefill_admit(hist, max_admit, out, &order);
+    }
+
     // DS41_TP2_PREFILL_SEED: makes an expert resident whose bytes a prefill sweep has just read. The caller
     // has waited for all decode requests. `copy(dst_slot)` queues the copy on the stream that runs the sweep,
     // so work that is queued earlier still reads the replaced expert and later work reads the new one.
@@ -1237,6 +1247,7 @@ private:
             (void)cache_->commit_reservation(res);
             publish_done_seq_locked(req_seq);
             plan_from_history_locked(layer, active_bm, res.cold_eids);
+            cache_->settle_step(layer); // the GPU is computing already
             return;
         }
 
@@ -1578,6 +1589,7 @@ private:
         // Second explicit ARM64 `dmb osh` immediately BEFORE releasing `done_seq`!
         publish_done_seq_locked(req_seq);
         plan_from_history_locked(layer, active_bm, res.cold_eids);
+        cache_->settle_step(layer);
         if (profile_nvme_ && (stats_.requests_handled % 4000ULL) == 0ULL) {
             print_profile_summary_locked(stderr);
         }

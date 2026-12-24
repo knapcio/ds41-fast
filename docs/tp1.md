@@ -129,6 +129,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | `DS41_TP2_AVG_CAP` | `{{DEFAULT_TP1_AVG_CAP}}` | Memory for experts, in places of 18&nbsp;MiB per layer. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 6.5&nbsp;GiB. If the value does not fit, the start stops and the message names one that does |
 | `DS41_TP2_SCALE_HYB` | `{{DEFAULT_TP1_SCALE_HYB}}` | Compact places for the experts in RAM, so that more fit into the same memory |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_EVICTION` | `lfu` | Which expert leaves RAM when a missing one comes in. `lfu`: the one used least of late. `corouted` also learns which experts are used together and keeps those that go with the present text. The output is the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED_K` | `{{DEFAULT_TP1_ROUTER_PRED_K}}` | Most experts to read ahead per layer. Each takes 36&nbsp;MiB of memory |
 | `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |
