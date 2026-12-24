@@ -55,6 +55,7 @@
 #include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_shared_prefill.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
@@ -415,7 +416,9 @@ std::vector<Row> table() {
              return b(max_subchunks_from_env(1) > 0 && max_subchunks_from_env(2) == 0 && max_subchunks_from_env(4) == 0);
          }},
         {"DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "4", kValue, [] { return n(ds41::tp1_lm::max_subchunks_from_env(1)); }},
+        {"DS41_TP1_LAYER_MAJOR_TAIL", "0", kOptIn, [] { return b(ds41::tp1_lm::short_tail_from_env()); }},
         {"DS41_TP1_ENGRAM_AHEAD", "0", kOptIn, [] { return n(ds41::tp1_lm::engram_ahead_from_env()); }},
+        {"DS41_PREFILL_SHARED", "0", kOptIn, [] { return n(ds41::shared_prefill::max_parts_from_env(1)); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
         {"DS41_PREFILL_STREAM", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},

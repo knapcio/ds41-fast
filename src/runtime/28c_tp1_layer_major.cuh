@@ -8,6 +8,7 @@
 //   - the routed experts of all chunks are one run_tp2_prefill_wave_sweep();
 //   - the step behind the experts, which forward_single_layer_impl() would run next, comes first in the next layer;
 //   - layers 20..39 are forward_tokens() for one chunk after the other, handed over at the entry of layer 20.
+// A group whose last chunk is short runs in forward_tokens_shared() instead, see Group::two_tails().
 // No kernel is new and no chunk sees another row count than alone, so all bits are those of the run chunk by chunk.
 
 // Makes the runtime work on the buffers of one frame.
@@ -67,10 +68,10 @@ bool Ds41Tp4Runtime::tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const ui
 
 // Slots that each layer may lend now. Only contiguous cudaMalloc slabs lend: the display carve-out has its own memory
 // attributes, and mode B slots are registered host memory.
-std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable() const noexcept {
+std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable(int first_lender) const noexcept {
     std::array<uint32_t, kNumLayers> n{};
     if (!nvme_offload_active_ || tp2_pool_backing_.mode != ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) return n;
-    for (int l = ds41::tp1_lm::kLowestLender; l < kNumLayers; ++l) {
+    for (int l = first_lender; l < kNumLayers; ++l) {
         const auto i = static_cast<size_t>(l);
         if (tp2_resident_cuda_ptrs_[i] == nullptr || tp2_resident_from_carveout_[i]) continue;
         const auto& dir = tp2_cache_dir_.layer(static_cast<uint32_t>(l));
@@ -384,6 +385,20 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         group.last_rows <= 0 || group.last_rows > group.chunk_rows) {
         if (err_out) *err_out = "Invalid forward_tokens_tp1_layer_major arguments";
         return false;
+    }
+    if (group.two_tails()) {
+        // The short last chunk leaves decoder rows to the chunk before it, so both need the experts of layers 20..39.
+        std::vector<ForwardOutput> skip(static_cast<size_t>(group.count - 1));
+        std::vector<SharedPrefillPart> parts;
+        for (int s = 0; s < group.count; ++s) {
+            const int first = group.first(s);
+            const bool last = s + 1 == group.count;
+            if (!last) skip[static_cast<size_t>(s)].skip_lm_head = true;
+            parts.push_back({slot_ids + first, token_ids + first, positions + first, group.size(s),
+                             last && sample_params ? sample_params + first : nullptr,
+                             last ? out : &skip[static_cast<size_t>(s)], prompt_total_len});
+        }
+        return forward_tokens_shared(parts, err_out);
     }
     const int M = group.rows();
     for (int m = 0; m < M; ++m) {

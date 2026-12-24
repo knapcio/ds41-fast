@@ -700,10 +700,16 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
         st = s.co.start([engine]() -> bool {
             auto& run = engine->slice;
             ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
+            std::vector<ds41::runtime::Ds41Tp4Runtime::SharedPrefillPart> in;
+            for (auto& p : run.parts) {
+                in.push_back({run.slot_ids.data() + p.first, run.token_ids.data() + p.first, run.positions.data() + p.first,
+                              p.rows, run.sample_params.empty() ? nullptr : run.sample_params.data() + p.first, &p.fout,
+                              p.prompt_total_len});
+            }
+            if (in.size() > 1u) return engine->tp4_runtime.forward_tokens_shared(in, &run.err);
             return engine->tp4_runtime.forward_tokens(
-                run.slot_ids.data(), run.token_ids.data(), run.positions.data(), run.rows(),
-                run.sample_params.empty() ? nullptr : run.sample_params.data(),
-                &run.fout, nullptr, nullptr, &run.err, run.prompt_total_len);
+                in[0].slot_ids, in[0].token_ids, in[0].positions, in[0].M, in[0].sample_params, in[0].out,
+                nullptr, nullptr, &run.err, in[0].prompt_total_len);
         });
     } else {
         ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
@@ -778,10 +784,11 @@ inline void abandon_prefill_slice_locked(ds41_engine_t* engine) noexcept {
 }
 
 // A sliced chunk finished: retire its Engram batch. The next chunk's lookahead is parked so that the
-// decode steps before that chunk do not throw it away.
-inline bool finish_sliced_engram_locked(ds41_engine_t* engine, bool final_chunk) noexcept {
+// decode steps before that chunk do not throw it away. A pass over several prompts has none.
+inline bool finish_sliced_engram_locked(ds41_engine_t* engine) noexcept {
+    const auto& parts = engine->slice.parts;
     engine->engram_store.finish_batch(/*preserve_launched_lookahead=*/true);
-    return final_chunk || engine->engram_store.park_batch();
+    return parts.size() > 1u || parts[0].final_chunk || engine->engram_store.park_batch();
 }
 
 // DS41_PREFILL_DIGEST: state left behind by a single-slot prefill chunk, for exactness tests. 2 also keeps the chunks
@@ -1670,8 +1677,8 @@ inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(con
         d.prefill_done = q.prefill_done;
         // A suspended chunk (DS41_PREFILL_SLICE) is already cut and has cleared resume_first_chunk.
         // A chunk with forced prefill kernels (DS41_PREFIX_MICRO_CONT) is never sliced.
-        const bool suspended = engine->slice.active() && engine->slice.request_id == id;
-        d.first_chunk = suspended ? engine->slice.rows() : q.resume_first_chunk;
+        const auto* suspended = engine->slice.suspended_part(id);
+        d.first_chunk = suspended ? suspended->rows : q.resume_first_chunk;
         d.first_forced = !suspended && q.resume_force_class;
         d.seq_len = pool.slot_seq_len(q.slot_id);
         d.redirect_armed = pool.resume_redirect_armed(q.slot_id);
@@ -1780,7 +1787,7 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
         const bool needs_plan = pr::hold_needs_plan(
             r.inflight_hold, found, found ? lead->second.admit_serial : 0ULL,
             found && (lead->second.cancelled || lead->second.faulted()),
-            found && engine->slice.active() && engine->slice.request_id == r.inflight_hold.leader_id,
+            found && engine->slice.suspended_part(r.inflight_hold.leader_id) != nullptr,
             found ? lead->second.prefill_done : 0);
         auto held_ms = [&]() { return StepProfileStats::ms_since(r.inflight_hold_t0); };
         const pr::HoldOutcome out = pr::resolve_hold(
@@ -2193,29 +2200,19 @@ inline void reserve_active_kv_budget_locked(
         }
         return;
     }
-    int32_t slice_slot = -1;
-    int32_t slice_end_pos = 0;
-    if (engine->slice.active() && !engine->slice.slot_ids.empty() &&
-        engine->slice.slot_ids.size() == engine->slice.positions.size()) {
-        slice_slot = engine->slice.slot_ids[0];
-        for (size_t i = 0; i < engine->slice.positions.size(); ++i) {
-            if (engine->slice.slot_ids[i] == slice_slot && engine->slice.positions[i] + 1 > slice_end_pos) {
-                slice_end_pos = engine->slice.positions[i] + 1;
-            }
-        }
-    }
-    bool slice_accounted = false;
+    std::vector<int32_t> live_slots;
     for (const auto& [_, q] : engine->reqs) {
-        if (!q.cancelled) {
-            b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
-            if (q.slot_id == slice_slot) slice_accounted = true;
-        } else if (slice_slot >= 0 && q.slot_id == slice_slot && slice_end_pos > 0) {
-            b.reserve(pool, q.slot_id, static_cast<uint64_t>(slice_end_pos), 0ULL);
-            slice_accounted = true;
-        }
+        if (q.cancelled) continue;
+        b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
+        live_slots.push_back(q.slot_id);
     }
-    if (slice_slot >= 0 && !slice_accounted && slice_end_pos > 0) {
-        b.reserve(pool, slice_slot, static_cast<uint64_t>(slice_end_pos), 0ULL);
+    const auto& s = engine->slice;
+    if (!s.active()) return;
+    for (const auto& p : s.parts) {
+        const size_t first = static_cast<size_t>(p.first);
+        const int32_t slot = s.slot_ids[first];
+        if (std::find(live_slots.begin(), live_slots.end(), slot) != live_slots.end()) continue;
+        b.reserve(pool, slot, static_cast<uint64_t>(s.positions[first] + p.rows), 0ULL);
     }
 }
 

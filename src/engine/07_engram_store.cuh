@@ -661,7 +661,7 @@ public:
                 }
                 // One rank decodes one block of rows at a time.
                 (void)ensure_device_raw_stage(own_raw_rows(max_prefill_chunk)
-                    ? std::min<size_t>(raw_bytes, static_cast<size_t>(ds41::engram_dedup_p24d::kMaxEngramDedupChunk) * kRawTokenBytes)
+                    ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes)
                     : raw_bytes);
             }
             if (!(sparse_elig && gpu_dequant_enabled_)) {
@@ -2005,7 +2005,7 @@ private:
     // DS41_TP1_ENGRAM_AHEAD: a prefill chunk of one rank takes the path of the sparse exchange without an exchange. Its
     // rows go from the drive to their place in pf_raw_buf_ and the GPU decodes them, with the bits of the host decoder.
     bool own_raw_rows(int M) const noexcept {
-        return tp1_ahead_ != 0 && world_size_ == 1 && gpu_dequant_enabled_ && direct_dst_enabled_ && coalesce_enabled_ &&
+        return tp1_ahead_ != 0 && !tp_policy_.uses_rdma && gpu_dequant_enabled_ && direct_dst_enabled_ && coalesce_enabled_ &&
                M >= sp_min_m_;
     }
 

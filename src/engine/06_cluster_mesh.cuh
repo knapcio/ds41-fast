@@ -4261,6 +4261,12 @@ public:
                     return WorkerPollStatus::Error;
                 }
             }
+            // Behind all trailers: a chunk that more chunks follow is plain rows.
+            if ((hdr.flags & kFwdFlagSharedPrefill) != 0u &&
+                (hdr.flags & (kFwdForcePrefillExcludes | kFwdFlagForcePrefillClass | kFwdFlagInlineEngramLookahead)) != 0u) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
             worker_cold_shield_ = ds41::cold_shield::Rows{};
             if ((hdr.flags & kFwdFlagColdShield) != 0u &&
                 (!reader.read_exact(&worker_cold_shield_, sizeof(worker_cold_shield_)) ||

@@ -295,12 +295,33 @@ public:
         for (const auto& [p, n] : buffers_) munmap(p, n);
     }
 
-    std::array<uint32_t, kNumLayers> tp1_lm_lendable() const noexcept;
+    std::array<uint32_t, kNumLayers> tp1_lm_lendable(int first_lender = ds41::tp1_lm::kLowestLender) const noexcept;
     int  tp1_layer_major_subchunks(int chunk_rows) const;
     const char* tp1_lm_reject_reason(const int32_t*, const int32_t*, const tp1_lm::Group&, const ForwardOutput*, uint32_t) const;
     bool tp1_lm_keep_expert_input(const uint8_t*, const uint8_t*, int, bool, std::string*);
     bool forward_tokens_tp1_layer_major(const int32_t*, const int32_t*, const int32_t*, const tp1_lm::Group&,
                                         const SampleParams*, ForwardOutput*, std::string*, uint32_t);
+    // Has its own test (test_shared_prefill_host). Here only: which chunks it gets.
+    struct SharedPrefillPart {
+        const int32_t *slot_ids = nullptr, *token_ids = nullptr, *positions = nullptr;
+        int                 M             = 0;
+        const SampleParams* sample_params = nullptr;
+        ForwardOutput*      out           = nullptr;
+        uint32_t            prompt_total_len = 0;
+    };
+    std::vector<int> shared_rows;
+    bool forward_tokens_shared(const std::vector<SharedPrefillPart>& parts, std::string* err_out) {
+        for (size_t s = 0; s < parts.size(); ++s) {
+            const auto& p = parts[s];
+            CHECK(p.out->skip_lm_head == (s + 1 < parts.size()) && p.out->lm_head_last_row_only == (s + 1 == parts.size()));
+            shared_rows.push_back(p.M);
+            if (!forward_tokens(p.slot_ids, p.token_ids, p.positions, p.M, p.sample_params, p.out, nullptr, nullptr, err_out,
+                                p.prompt_total_len)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     // ----- the parts of the runtime that 28c calls -----
     bool launch_embed_mhc_init(const int32_t* h_tokens, const int32_t* d_tokens, __nv_bfloat16* h4, float* pre_mix, int M,
@@ -779,6 +800,30 @@ void test_switches_and_groups() {
     CHECK(lm::plan_group(8192 + 2541, 8192, 4).count == 0 && lm::plan_group(8192 + 2542, 8192, 4).count == 2);
     CHECK(lm::plan_group(8192 + 2542, 8192, 4).last_rows == 2542);
     CHECK(lm::plan_group(3 * 8192 + 100, 8192, 4).count == 3);
+    // With the switch a short rest goes along, but not a single row and not behind chunks that already fill two groups.
+    CHECK(!lm::short_tail(nullptr) && !lm::short_tail("0") && lm::short_tail("1"));
+    for (int rest = 0; rest <= 2600; ++rest) {
+        const lm::Group g = lm::plan_group(8192 + rest, 8192, 4, true), old = lm::plan_group(8192 + rest, 8192, 4);
+        CHECK(g.count == (rest >= 2 ? 2 : 0) && (rest < 2 || (g.rows() == 8192 + rest && g.last_rows == rest)));
+        CHECK(g.two_tails() == (rest >= 2 && rest <= lm::kDecoderTailRows));
+        CHECK(g.two_tails() || (g.count == old.count && g.last_rows == old.last_rows));
+    }
+    for (int full = 1; full <= 4; ++full) { // however many have room: nobody is lost, and the short rest is never cut
+        for (int fit = 0; fit <= full + 1; fit += fit ? 1 : 2) {
+            int left = full * 8192 + 100, groups = 0;
+            while (left > 0) {
+                lm::Group g = lm::plan_group(left, 8192, 4, true);
+                if (g.two_tails()) g = lm::leave_last(g, std::min(fit, g.count));
+                CHECK(g.count == 0 || g.count >= 2);
+                left -= g.count > 0 ? g.rows() : std::min(left, 8192);
+                CHECK(left >= 0 && (left == 0 || left % 8192 == 100));
+                ++groups;
+            }
+            CHECK(groups == (fit >= full + 1 ? 1 : 2));
+        }
+    }
+    CHECK(lm::plan_group(4 * 8192 + 100, 8192, 4, true).count == 5 && lm::plan_group(8 * 8192 + 100, 8192, 8, true).count == 8);
+    CHECK(lm::plan_group(5 * 8192 + 100, 8192, 4, true).count == 4 && !lm::plan_group(5 * 8192, 8192, 4, true).two_tails());
     CHECK(lm::plan_group(5000, 2048, 4).count == 0); // chunks shorter than the tail
 }
 
@@ -1067,6 +1112,27 @@ void test_bits() {
     CHECK(!(run(0, 2 * kChunk, 0).kv == run(1, 2 * kChunk + 1, 0).kv));
 }
 
+// A last chunk that leaves decoder rows to the chunk before it goes through forward_tokens_shared(), cut where the run
+// chunk by chunk cuts.
+void test_two_tails() {
+    for (const int rest : {2, 700, lm::kDecoderTailRows}) {
+        const int total = 2 * kChunk + rest;
+        const Result off = run(0, total, 0);
+        Runtime rt(4);
+        const lm::Group g = lm::plan_group(total, kChunk, 4, true);
+        CHECK(g.count == 3 && g.two_tails() && g.rows() == total);
+        std::vector<int32_t> slots(size_t(total), kPromptSlot), tokens, pos;
+        for (int m = 0; m < total; ++m) { pos.push_back(m); tokens.push_back(token_at(m)); }
+        ForwardOutput out{};
+        out.lm_head_last_row_only = true;
+        std::string err;
+        CHECK(rt.forward_tokens_tp1_layer_major(slots.data(), tokens.data(), pos.data(), g, nullptr, &out, &err, uint32_t(total)));
+        CHECK(cudaStreamSynchronize(rt.stream_) == cudaSuccess);
+        CHECK((rt.shared_rows == std::vector<int>{kChunk, kChunk, rest}));
+        CHECK(rt.kv == off.kv && out.sampled == off.sampled && rt.tp2_proxy_.loans == 0);
+    }
+}
+
 void test_fallbacks() {
     const int total = 4 * kChunk;
     const Result off = run(0, total, 0);
@@ -1148,6 +1214,7 @@ int main() {
     test_lending();
     test_lending_with_proxy();
     test_bits();
+    test_two_tails();
     test_fallbacks();
     test_failures();
     std::printf("test_tp1_layer_major_host: %d checks passed\n", g_checks);
