@@ -2884,7 +2884,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         ? ds41::tp2_wave_lm::parse_tp2_prefill_seed_env(std::getenv("DS41_TP2_PREFILL_SEED"), weights_->world_size())
         : 0u;
     tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::prefill_seed_startup_tag(
-        tp2_prefill_seed_max_, tp2_prefill_bank_slots_, ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream(weights_->world_size()));
+        tp2_prefill_seed_max_, tp2_prefill_bank_slots_, ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream());
 
     // Initialize double-buffered PrefillColdBankController (never mutates decode cache LRU)
     ds41::tp2::PrefillBankConfig pf_cfg{};
