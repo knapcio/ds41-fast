@@ -43,6 +43,7 @@
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_tail_batch.hpp"
 #include "ds41_tp1_layer_major.hpp"
+#include "ds41_tp2_ws_loan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -5584,6 +5585,34 @@ private:
     int      tp1_lm_subs_      = 0;    // most chunks of one sweep, 0 = off
     uint64_t tp1_lm_fallbacks_ = 0ULL;
     bool     tp1_lm_logged_    = false;
+
+    // DS41_TP2_WS_LOAN: expert slots behind the heads of the scratch buffers, src/runtime/26c_tp2_ws_loan.cuh.
+    bool plan_tp2_ws_loan(const std::array<uint32_t, kNumLayers>& caps, uint32_t total_slots,
+                          ds41::tp2_budget::CapProfile profile, uint64_t stride, std::string* err_out);
+    bool tp2_ws_claim(int rows, std::string* err_out);
+    bool tp2_ws_take_back(int rows, uint64_t t0);
+    bool tp2_ws_check();
+    bool tp2_ws_sums(uint32_t n);
+    uint64_t tp2_ws_sum(size_t i) const noexcept { return reinterpret_cast<uint64_t>(h_tp2_ws_ptrs_[2u * tp2_ws_slots_.size() + i]); }
+    struct Tp2WsPass { // a pass with many rows: the workspace stays with it, also while a decode step runs inside
+        ds41::tp2_ws::Owner& owner;
+        const bool           large;
+        Tp2WsPass(Ds41Tp4Runtime& rt, int rows) noexcept : owner(rt.tp2_ws_owner_), large(rows > ds41::tp2_ws::kLevelRows[0]) { owner.large += large; }
+        ~Tp2WsPass() { owner.large -= large; }
+        Tp2WsPass(const Tp2WsPass&)            = delete;
+        Tp2WsPass& operator=(const Tp2WsPass&) = delete;
+    };
+    ds41::tp2_ws::Mode                         tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
+    ds41::tp2_ws::Owner                        tp2_ws_owner_{};
+    int                                        tp2_ws_keep_rows_ = 0; // a pass with more rows takes everything back
+    ds41::tp2_ws::Plan                         tp2_ws_plan_;          // what each scratch buffer keeps per level
+    std::vector<ds41::tp2_ws::Region>          tp2_ws_regions_;
+    std::vector<uint8_t*>                      tp2_ws_slots_;         // tp2_pool_backing_.loan_slots points into it
+    std::array<std::array<uint32_t, kNumLayers>, ds41::tp2_ws::kLevels + 1u> tp2_ws_layer_slots_{}; // left at each level
+    std::vector<std::pair<uint16_t, uint64_t>> tp2_ws_seen_;      // expert and sum per slot, for Mode::Check
+    uint8_t**                                  h_tp2_ws_ptrs_ = nullptr; // slots for the kernels, then their sums
+    uint64_t                                   tp2_ws_returns_ = 0ULL;
+    uint64_t                                   tp2_ws_checks_  = 0ULL;
 
     bool     nvme_offload_active_         = false;
     bool     tp2_decode_active_flag_     = false;

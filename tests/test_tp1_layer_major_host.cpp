@@ -555,6 +555,9 @@ public:
     // ----- small helpers -----
     bool rejoin_aux_stream_checked(std::string* err, const char* what) { return check_cuda(cudaStreamSynchronize(s_aux_), what, err); }
     bool tp2_quiesce_decode(std::string*) { ++quiesced; return true; }
+    bool tp2_ws_claim(int rows, std::string*) { claimed = rows; return true; } // DS41_TP2_WS_LOAN
+    struct Tp2WsPass { Tp2WsPass(Ds41Tp4Runtime&, int) {} };
+    int claimed = 0;
     bool nvme_offload_is_faulted() const { return nvme_faulted; }
     void poison_nvme_offload() { nvme_faulted = true; }
     void mark_teardown_quarantined() { quarantined = true; }

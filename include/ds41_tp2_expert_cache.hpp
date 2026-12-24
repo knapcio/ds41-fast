@@ -608,6 +608,14 @@ struct EvictedLoanSlot {
     int32_t  ram_slot   = kNotResident;
 };
 
+// An expert that goes from a loan slot to a slot of the base set.
+struct LoanMove {
+    uint32_t layer     = 0u;
+    uint16_t expert_id = kInvalidExpert;
+    int32_t  from      = kNotResident;
+    int32_t  to        = kNotResident;
+};
+
 // log2(x) in Q10 for 1 <= x < 2^24, linear between powers of two. The conversion to float is exact in that range, so
 // this is an integer function of x: the position of the top bit and the bits below it. It vectorizes, a clz does not
 // with every compiler.
@@ -1122,6 +1130,58 @@ public:
             out_evicted.push_back(ev);
         }
         loaned_cap_ -= reclaim_slots;
+        return true;
+    }
+
+    // Ends the loan but for the first `loan` slots and keeps the experts that decode needs most: the coldest residents
+    // leave the cache, in the order of the decode eviction and whatever slot they have, and those behind the new cap
+    // move into the free slots below it.
+    bool reclaim_loan_keep_hot(uint32_t loan, std::vector<LoanMove>& moves, std::vector<EvictedLoanSlot>& out_evicted) {
+        if (has_pending_ || lent_cap_ != 0u) return false;
+        if (loaned_cap_ <= loan) return true;
+        const uint32_t cap = effective_cap(), new_cap = base_cap_ + loan;
+        uint32_t residents = 0u;
+        for (uint32_t s = pin_count_; s < cap; ++s) residents += eid_of_slot_[s] != kInvalidExpert;
+        const std::array<uint8_t, kNumExperts> none{};
+        std::array<uint8_t, kNumExperts> evict{};
+        std::array<int64_t, kNumExperts> keep{};
+        if (policy_ == EvictionPolicy::CoRouted) {
+            settle_step();
+            const uint64_t no_rows[kBitmapWords]{};
+            co_routing_.keep_scores(no_rows, keep);
+        }
+        for (uint32_t n = new_cap - pin_count_; n < residents; ++n) {
+            const int32_t victim = pick_victim_slot_const(none, evict, keep);
+            if (victim == kNotResident) return false;
+            evict[static_cast<uint32_t>(victim)] = 1u;
+        }
+        const auto clear = [&](uint32_t s) {
+            eid_of_slot_[s] = kInvalidExpert;
+            last_used_[s]   = 0ULL;
+            last_step_[s]   = 0ULL;
+            lfu_score_[s]   = 0u;
+        };
+        for (uint32_t s = pin_count_; s < cap; ++s) {
+            if (!evict[s]) continue;
+            const uint16_t eid = eid_of_slot_[s];
+            out_evicted.push_back({layer_idx_, static_cast<int32_t>(eid), static_cast<int32_t>(s)});
+            slot_of_[eid] = kNotResident;
+            clear(s);
+        }
+        uint32_t to = pin_count_;
+        for (uint32_t s = new_cap; s < cap; ++s) {
+            const uint16_t eid = eid_of_slot_[s];
+            if (eid == kInvalidExpert) continue;
+            while (eid_of_slot_[to] != kInvalidExpert) ++to; // there is one per expert left
+            moves.push_back({layer_idx_, eid, static_cast<int32_t>(s), static_cast<int32_t>(to)});
+            slot_of_[eid]    = static_cast<int32_t>(to);
+            eid_of_slot_[to] = eid;
+            last_used_[to]   = last_used_[s];
+            last_step_[to]   = last_step_[s];
+            lfu_score_[to]   = lfu_score_[s];
+            clear(s);
+        }
+        loaned_cap_ = loan;
         return true;
     }
 
@@ -2522,6 +2582,19 @@ public:
             host_to_gpu_dma_fence();
         }
         return true;
+    }
+
+    // Ends every loan but for the first `loan` slots of a layer (Tp2LayerDirectory::reclaim_loan_keep_hot), all layers
+    // or none.
+    bool reclaim_loans_keep_hot(const std::array<uint32_t, kNumLayers>& loan, std::vector<LoanMove>& moves,
+                                std::vector<EvictedLoanSlot>& out_evicted) {
+        if (!initialized_ || has_global_pool_) return false;
+        for (const auto& layer : layers_) {
+            if (layer.has_pending() || layer.lent_cap() != 0u) return false;
+        }
+        bool ok = true;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) ok = layers_[l].reclaim_loan_keep_hot(loan[l], moves, out_evicted) && ok;
+        return ok;
     }
 
     // Lends the last slots of each layer, all layers or none. The caller holds the lock of the proxy

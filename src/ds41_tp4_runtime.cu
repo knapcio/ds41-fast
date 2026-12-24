@@ -132,6 +132,7 @@ namespace {
 #include "runtime/25_attention.cuh"
 #include "runtime/26_moe.cuh"
 #include "runtime/26b_tp2_prefill_waves.cuh"
+#include "runtime/26c_tp2_ws_loan.cuh"
 #include "runtime/27_layer_forward.cuh"
 #include "runtime/27b_prefill_slice.cuh"
 #include "runtime/28_prefill_pingpong.cuh"

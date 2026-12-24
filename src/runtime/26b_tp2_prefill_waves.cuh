@@ -413,6 +413,9 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
         }
         for (const auto& slab : tp2_resident_slabs_[l]) add(slab);
     }
+    if (!tp2_ws_slots_.empty()) {
+        for (const auto& r : tp2_ws_regions_) ok = ok && index.add_slab(reinterpret_cast<const uint8_t*>(r.first), r.slots, tp2_pool_backing_.resident_compact);
+    }
     add(tp2_staging_slab_);
     for (const auto& slab : tp2_prefill_bank_slabs_) add(slab);
     if (!ok) return off("the expert slabs overlap or are misaligned");
