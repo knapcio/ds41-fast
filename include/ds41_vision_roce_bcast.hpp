@@ -474,7 +474,7 @@ inline bool ring_host_bcast_root0_bytes(
             const ds41::comm::GpuDirectRingSlot& check_slot =
                 ctrl->slots[ds41::comm::ring_slot_index(next_seq, ctrl->initial_seq)];
             if (cnt > check_slot.rx_capacity_bytes || !check_slot.rx_buf[pidx_from_root0]) {
-                ds41::comm::ring_host_or_release_u32(&ctrl->fault, ds41::comm::kRingStatusInvalidBounds);
+                ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, ds41::comm::kRingStatusInvalidBounds);
                 if (worker_comp_out) worker_comp_out->status = ds41::vision::kVisionRxFault;
                 return false;
             }
