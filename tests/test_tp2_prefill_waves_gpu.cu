@@ -12,7 +12,8 @@
 //      expert every time its bank comes round, and the pinned tables, the tile list and the counts are rewritten while
 //      the wave before is still running. The host waits only for the last use of the bank it overwrites. Same bytes
 //      as in 1, where every expert has one slot.
-//   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones.
+//   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones, and with all
+//      experts in compact slots, as a compact experts file gives them.
 //
 // Usage: test_tp2_prefill_waves_gpu_<width> [rows...]   (default 3584 4100 8192 16384)
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
@@ -53,7 +54,7 @@ int slot_of(int e) { return (e * 37 + e / kSlots) % kSlots; }
 // Random MXFP4 weights and raw UE8M0 scales in the slot layout of the expert file, and the shared slots once more in
 // the compact layout.
 struct Slots {
-    Buf<uint8_t> mem{kAllSlots * kSlot}, packed{kSlots * kPacked};
+    Buf<uint8_t> mem{kAllSlots * kSlot}, packed{kAllSlots * kPacked};
     tma::SlotIndex index;
     std::vector<tma::TensorMapBytes> maps;
 
@@ -74,7 +75,7 @@ struct Slots {
             }
         }
         std::vector<uint8_t> blob(kSlot);
-        for (int i = 0; i < kSlots; ++i) {
+        for (int i = 0; i < kAllSlots; ++i) {
             CHECK_CUDA(cudaMemcpy(blob.data(), mem.p + i * kSlot, kSlot, cudaMemcpyDeviceToHost));
             const bool fits = ds41::tp2::write_resident_slot(
                 ds41::tp2::make_slot_ref(packed.p + i * kPacked, true), blob.data(), blob.size(),
@@ -84,7 +85,7 @@ struct Slots {
             CHECK_TRUE(fits, "compact slot");
         }
         index.clear(kRaw);
-        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && index.add_slab(packed.p, kSlots, /*compact=*/true), "slabs");
+        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && index.add_slab(packed.p, kAllSlots, /*compact=*/true), "slabs");
         maps.resize(2 * size_t(index.size()));
         CHECK_TRUE(index.for_each([&](int32_t i, const uint8_t* slot) {
             for (int k = 0; k < 2; ++k) {
@@ -103,6 +104,8 @@ struct Slots {
         return compact ? ds41::tp2::make_slot_ref(packed.p + i * kPacked, true) : mem.p + i * kSlot;
     }
 };
+
+enum class Form { kRaw, kCompactResidents, kCompactFile };
 
 struct Chunk {
     Csr csr;
@@ -187,10 +190,11 @@ struct Rig {
         CHECK_TRUE(std::all_of(left.begin(), left.end(), [](uint32_t v) { return v == 0u; }), "tickets left behind");
     }
 
+    static bool is_compact(Form f, bool resident) { return f == Form::kCompactFile || (f == Form::kCompactResidents && resident); }
+
     // One pass over the experts for all chunks, as Ds41Tp4Runtime::run_tp2_prefill_wave_sweep does it.
-    // `compact`: the resident experts have packed scales.
     int sweep(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool use_tma, bool alias,
-              bool compact = false) {
+              Form form = Form::kRaw) {
         const auto plan = begin(chunks, resident, alias);
         // Host copies live until the sweep is over: the tables on the device change without a host sync.
         std::vector<std::unique_ptr<tma::WaveTable>> host_maps;
@@ -203,7 +207,7 @@ struct Rig {
             host_table.push_back(std::make_unique<std::array<const uint8_t*, kE>>());
             auto& bases = *host_table.back();
             bases.fill(nullptr);
-            for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, compact && resident[e]);
+            for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, is_compact(form, resident[e]));
             if (use_tma) {
                 host_maps.push_back(std::make_unique<tma::WaveTable>());
                 CHECK_TRUE(tma::fill_wave_table(bases.data(), slots.index, slots.maps, *host_maps.back()), "wave table");
@@ -228,7 +232,7 @@ struct Rig {
     }
 
     // The tensor-core sweep of one chunk with moving experts and without a device-wide sync between the waves.
-    int queued_sweep(Chunk& c, const std::array<bool, kE>& resident, bool alias, bool compact) {
+    int queued_sweep(Chunk& c, const std::array<bool, kE>& resident, bool alias, Form form) {
         const auto plan = begin({&c}, resident, alias);
         CHECK_CUDA(cudaDeviceSynchronize()); // the setup ran on the default stream
         std::array<int, 2 * kBank> holds;
@@ -241,16 +245,19 @@ struct Rig {
             WaveHost& h = wave_host.p[bank];
             // The read of the bank. The position of an expert changes from round to round.
             std::array<const uint8_t*, kE> bases{};
-            for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, compact && resident[e]);
+            for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, is_compact(form, resident[e]));
             CHECK_TRUE(wave.cold_eids.size() <= size_t(kBank), "bank size");
             for (size_t i = 0; i < wave.cold_eids.size(); ++i) {
                 const int e = wave.cold_eids[i], home = slot_of(e);
                 const size_t at = bank * kBank + (i + wi) % kBank;
-                uint8_t* const slot = slots.mem.p + (kSlots + at) * kSlot;
-                CHECK_CUDA(cudaMemcpyAsync(slot, slots.mem.p + size_t(home) * kSlot, kSlot, cudaMemcpyDeviceToDevice, disk));
+                const bool packed  = form == Form::kCompactFile;
+                uint8_t* const mem = packed ? slots.packed.p : slots.mem.p;
+                const size_t bytes = packed ? kPacked : kSlot;
+                uint8_t* const slot = mem + (kSlots + at) * bytes;
+                CHECK_CUDA(cudaMemcpyAsync(slot, mem + size_t(home) * bytes, bytes, cudaMemcpyDeviceToDevice, disk));
                 reassigned += holds[at] >= 0 && holds[at] != home;
                 holds[at] = home;
-                if (bases[size_t(e)]) bases[size_t(e)] = slot;
+                if (bases[size_t(e)]) bases[size_t(e)] = ds41::tp2::make_slot_ref(slot, packed);
             }
             CHECK_CUDA(cudaEventRecord(loaded[bank], disk));
             CHECK_CUDA(cudaStreamWaitEvent(compute, loaded[bank], 0));
@@ -367,14 +374,17 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                 c.out.compare(out, (how + ": output").c_str());
                 checks += 3;
             };
-            CHECK_TRUE(rig.sweep({&c}, on, false, alias, true) == waves, "wave count");
-            same(what + ", scalar, compact");
-            for (const bool compact : {false, true}) {
-                const std::string how = what + (compact ? ", compact" : "");
-                CHECK_TRUE(rig.sweep({&c}, on, true, alias, compact) == waves, "wave count");
+            for (const Form form : {Form::kCompactResidents, Form::kCompactFile}) {
+                CHECK_TRUE(rig.sweep({&c}, on, false, alias, form) == waves, "wave count");
+                same(what + (form == Form::kCompactFile ? ", scalar, compact file" : ", scalar, compact"));
+            }
+            for (const Form form : {Form::kRaw, Form::kCompactResidents, Form::kCompactFile}) {
+                const std::string how =
+                    what + (form == Form::kRaw ? "" : form == Form::kCompactResidents ? ", compact" : ", compact file");
+                CHECK_TRUE(rig.sweep({&c}, on, true, alias, form) == waves, "wave count");
                 same(how);
                 if (waves < 3) continue;
-                CHECK_TRUE(rig.queued_sweep(c, on, alias, compact) == waves, "wave count");
+                CHECK_TRUE(rig.queued_sweep(c, on, alias, form) == waves, "wave count");
                 same(how + ", queued");
             }
         }

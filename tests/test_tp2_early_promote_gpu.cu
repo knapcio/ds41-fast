@@ -1,6 +1,7 @@
 // tests/test_tp2_early_promote_gpu.cu - DS41_TP2_EARLY_PROMOTE on one GB10, for the expert widths of one and two ranks.
 //
-// 1. Early kernel + promotion kernel write the bytes that the promotion kernel writes alone, into raw and compact slots.
+// 1. Early kernel + promotion kernel write the bytes that the promotion kernel writes alone, into raw and compact slots,
+//    and from staging slots of a compact experts file.
 //    The W2 block of the staging slots and both completion words arrive only after the early kernel is done. The W2
 //    part of the resident slots is checked in between.
 // 2. Without the word of the proxy (`early_promo_seq`) the early kernel writes nothing and the promotion writes all.
@@ -28,25 +29,29 @@ using namespace ds41::tp2;
 constexpr int kExperts = 5;
 constexpr uint32_t kLayer = 7u;
 
+enum class Form { kRaw, kCompactSlots, kCompactFile };
+
 struct Rig {
-    size_t           slot, stride;
+    size_t           raw, slot, stride, off_w2; // raw blob, blob of the file, resident slot, second block of the blob
     CompactSlotLayout l;
-    bool             compact;
+    bool             compact, file;
     cudaStream_t     s{};
-    uint8_t *        blobs{}, *staging{}, *resident{};
+    uint8_t *        blobs{}, *stored{}, *staging{}, *resident{};
     Tp2DoorbellAbi*  db{};
     const uint8_t ** hot{}, **cold{};
     uint64_t*        d_req{};
     uint32_t *       d_wait{}, *d_fault{}, *d_ctr{};
     int32_t *        d_eids{}, *d_nc{};
 
-    Rig(int inter, bool compact_) : compact(compact_) {
-        const auto raw = ds41::tp::make_offload_blob_offsets(inter);
-        l      = compact_slot_layout(raw);
-        slot   = raw.slot_bytes;
-        stride = compact ? l.stride_bytes : slot;
+    Rig(int inter, Form form) : compact(form != Form::kRaw), file(form == Form::kCompactFile) {
+        const auto g = ds41::tp::make_offload_blob_offsets(inter);
+        l      = compact_slot_layout(g);
+        raw    = g.slot_bytes;
+        slot   = file ? l.stride_bytes : raw;
+        stride = compact ? l.stride_bytes : raw;
+        off_w2 = file ? l.off_w2 : g.off_w2;
         CHECK_CUDA(cudaStreamCreate(&s));
-        blobs = static_cast<uint8_t*>(std::malloc(kExperts * slot));
+        blobs = static_cast<uint8_t*>(std::malloc(kExperts * raw));
         CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&staging), kExperts * slot, cudaHostAllocDefault));
         CHECK_CUDA(cudaMalloc(&resident, kExperts * stride));
         CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&db), sizeof(*db), cudaHostAllocDefault));
@@ -60,17 +65,25 @@ struct Rig {
         CHECK_CUDA(cudaMalloc(&d_nc, 4));
         CHECK_CUDA(cudaMemset(d_ctr, 0, sp::kTp2PromoCtrWords * 4));
         std::mt19937_64 rng(inter);
-        for (size_t i = 0; i < kExperts * slot / 8; ++i) reinterpret_cast<uint64_t*>(blobs)[i] = rng();
+        for (size_t i = 0; i < kExperts * raw / 8; ++i) reinterpret_cast<uint64_t*>(blobs)[i] = rng();
         // As in the real weights: most scale rows span at most 3, one in 200 is wide.
         for (int e = 0; e < kExperts; ++e) {
             for (uint32_t r = 0; r < l.scale_rows(); ++r) {
                 const SlotScaleRow at = locate_slot_scale_row(l, r);
                 const bool wide = rng() % 200 == 0;
                 const unsigned base = 100 + rng() % 20;
-                for (uint32_t k = 0; k < at.blocks; ++k) blobs[e * slot + at.raw + k] = uint8_t(base + rng() % (wide ? 12 : 4));
+                for (uint32_t k = 0; k < at.blocks; ++k) blobs[e * raw + at.raw + k] = uint8_t(base + rng() % (wide ? 12 : 4));
             }
         }
+        stored = blobs;
+        if (!file) return;
+        stored = static_cast<uint8_t*>(std::calloc(kExperts, slot));
+        for (int e = 0; e < kExperts; ++e) {
+            CHECK(write_resident_slot(make_slot_ref(stored + e * slot, true), blobs + e * raw, raw,
+                                      [](uint8_t* d, const uint8_t* p, size_t n) { std::memcpy(d, p, n); return true; }));
+        }
     }
+    uint8_t* src(int e) { return make_slot_ref(staging + e * slot, file); }
     uint8_t* ref(int e) { return make_slot_ref(resident + e * stride, compact); }
 
     void arm(uint64_t seq, bool early_word) {
@@ -80,8 +93,8 @@ struct Rig {
         int32_t eids[kExperts];
         for (int e = 0; e < kExperts; ++e) {
             eids[e] = 40 + e;
-            cold[40 + e] = staging + e * slot;
-            db->out_promotions[e] = Tp2PromotionRecord{kLayer, uint16_t(40 + e), int16_t(e), e, -1, staging + e * slot, ref(e)};
+            cold[40 + e] = src(e);
+            db->out_promotions[e] = Tp2PromotionRecord{kLayer, uint16_t(40 + e), int16_t(e), e, -1, src(e), ref(e)};
         }
         const uint32_t one = 1u;
         const int32_t  nc  = kExperts;
@@ -96,8 +109,8 @@ struct Rig {
     }
     // The bytes of the first (W13) or second (W2) block of every staging slot arrive.
     void land(bool w2) {
-        const size_t off_w2 = l.raw.off_w2, off = w2 ? off_w2 : 0, n = w2 ? slot - off_w2 : off_w2;
-        for (int e = 0; e < kExperts; ++e) std::memcpy(staging + e * slot + off, blobs + e * slot + off, n);
+        const size_t off = w2 ? off_w2 : 0, n = w2 ? slot - off_w2 : off_w2;
+        for (int e = 0; e < kExperts; ++e) std::memcpy(staging + e * slot + off, stored + e * slot + off, n);
     }
     void w2_done(uint64_t seq) { db->out_promo_seq = db->done_seq = seq; }
     void early(int grid) {
@@ -111,7 +124,7 @@ struct Rig {
             CHECK(sp::launch_tp2_decode_phase_b_cold_pipelined(
                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_nc, cold, nullptr, nullptr,
                       nullptr, nullptr, has(0, db), has(1, d_req), has(2, d_wait), has(3, d_fault), 1, 4096,
-                      slot == 9437184u ? 1152 : 2304, 48, s, 1000u, nullptr, nullptr, nullptr,
+                      l.raw.inter_per_rank, 48, s, 1000u, nullptr, nullptr, nullptr,
                       {has(4, d_ctr), kLayer, slot, 16}) == cudaErrorInvalidValue);
             CHECK(cudaStreamQuery(s) == cudaSuccess);
         }
@@ -142,6 +155,7 @@ struct Rig {
             const uint8_t* const g = got.data() + e * stride;
             if (!compact) { CHECK(same(g + l.raw.off_w2, slot - l.raw.off_w2)); continue; }
             CHECK(same(g + l.off_w2, l.raw.w2_bytes));
+            if (file) continue; // the first block brings the packed scales of W2 along
             for (uint32_t r = 2u * l.rows_w13; r < l.scale_rows(); ++r) {
                 const SlotScaleRow at = locate_slot_scale_row(l, r);
                 CHECK(same(g + l.off_s1 + at.packed, 1u + (at.blocks + 3u) / 4u));
@@ -151,10 +165,11 @@ struct Rig {
     // Reads every scale row and weight back, so that the order in which wide rows took their place does not matter.
     void check_slots(const std::vector<uint8_t>& got) {
         for (int e = 0; e < kExperts; ++e) {
-            const uint8_t* const b = blobs + e * slot;
+            const uint8_t* const b = blobs + e * raw;
             const uint8_t* const g = got.data() + e * stride;
-            if (!compact) { CHECK(std::memcmp(g, b, slot) == 0); continue; }
-            CHECK(std::memcmp(g, b, l.off_w2) == 0);
+            if (!compact || file) CHECK(std::memcmp(g, stored + e * slot, slot) == 0);
+            if (!compact) continue;
+            CHECK(std::memcmp(g, b, l.off_s1) == 0);
             CHECK(std::memcmp(g + l.off_w2, b + l.raw.off_w2, l.raw.w2_bytes) == 0);
             for (uint32_t r = 0; r < l.scale_rows(); ++r) {
                 const SlotScaleRow at = locate_slot_scale_row(l, r);
@@ -174,8 +189,8 @@ double ms(cudaEvent_t a, cudaEvent_t b) { float t = 0; CHECK_CUDA(cudaEventElaps
 
 int main() {
     for (const int inter : {1152, 2304}) {
-        for (const bool compact : {false, true}) {
-            Rig r(inter, compact);
+        for (const Form form : {Form::kRaw, Form::kCompactSlots, Form::kCompactFile}) {
+            Rig r(inter, form);
             CHECK_CUDA(cudaStreamSynchronize(r.s));
             r.check_launcher_refuses();
             for (const int grid : {1, 16, 48}) {
@@ -193,7 +208,7 @@ int main() {
                 CHECK(r.db->promo_done_seq == 0u && r.hot[40] == nullptr && r.cold[40] != nullptr);
                 r.check_w2_untouched(r.slots());
                 // The second half must not read W13 again.
-                for (int e = 0; e < kExperts; ++e) std::memset(r.staging + e * r.slot, 0xA5, r.l.raw.off_w2);
+                for (int e = 0; e < kExperts; ++e) std::memset(r.staging + e * r.slot, 0xA5, r.off_w2);
                 r.land(true); r.w2_done(6);
                 r.promote(grid, true);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
@@ -241,7 +256,7 @@ int main() {
                 }
                 const double n = kReps * kExperts, gb = 2.0 * double(r.stride) / 1e6; // read + write
                 std::printf("width %d %s grid %2d: whole %.4f ms per expert (%.0f GB/s), early %.4f, rest %.4f\n",
-                            inter, compact ? "compact" : "raw    ", grid, whole / n, gb / (whole / n), early / n, late / n);
+                            inter, form == Form::kRaw ? "raw         " : form == Form::kCompactSlots ? "compact     " : "compact file", grid, whole / n, gb / (whole / n), early / n, late / n);
             }
         }
     }

@@ -18,6 +18,7 @@
 // No CUDA in this header. The runtime passes in how to see that a wave is done.
 // ============================================================================
 
+#include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 
 #include <algorithm>
@@ -51,7 +52,7 @@ public:
     };
     struct Config {
         std::vector<Slot> slots;
-        uint64_t          slot_bytes = 0ULL;
+        uint64_t          slot_bytes = 0ULL; // one expert in the file, raw or compact
         std::function<uint64_t(uint32_t layer, uint16_t eid)> file_offset;
         std::function<bool(uint64_t wave)> wave_done; // has the GPU finished this wave and all before it?
         std::function<void()> on_thread_start;        // CPU affinity
@@ -185,10 +186,12 @@ public:
         }
     }
 
-    const uint8_t* slot_ptr(int layer, uint16_t eid) const {
+    // Slot reference of an expert that has arrived, nullptr for any other.
+    const uint8_t* slot_ref(int layer, uint16_t eid) const {
         std::lock_guard<std::mutex> lk(mu_);
         const int i = find_locked(layer, eid);
-        return i >= 0 && slots_[static_cast<size_t>(i)].use != Use::Reading ? cfg_.slots[static_cast<size_t>(i)].ptr : nullptr;
+        if (i < 0 || slots_[static_cast<size_t>(i)].use == Use::Reading) return nullptr;
+        return make_slot_ref(cfg_.slots[static_cast<size_t>(i)].ptr, ds41::tp::expert_blob_form(cfg_.slot_bytes).compact);
     }
 
     // The next wave number. The stream asks for a wave with wave_done() only after launched().

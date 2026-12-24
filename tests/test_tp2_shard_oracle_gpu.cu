@@ -854,29 +854,32 @@ static void run_compact_slot_tests(int sm_count) {
         d_slot.upload(csr.slot); d_rw.upload(csr.rw); d_nact.upload({csr.active});
 
         const size_t n_part = static_cast<size_t>(M) * kTopK * kH, n_out = static_cast<size_t>(M) * kH;
-        std::vector<float> partials[2], out[2];
-        for (int compact = 0; compact < 2; ++compact) {
-            const uint8_t* const* slots = compact ? d_refs_compact.p : d_refs_raw.p;
+        std::vector<float> partials[3], out[3];
+        for (int v = 0; v < 3; ++v) { // raw, compact residents, staging slots of a compact file
+            const uint8_t* const* slots = v ? d_refs_compact.p : d_refs_raw.p;
+            const bool is_cold = v == 2;
             d_ctrs.zero(); d_partials.fill_byte(0xFF); d_out.fill_byte(0xFF);
             CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, slots,
                 d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
-                /*is_cold=*/false, d_fault.p));
+                is_cold, d_fault.p));
             CHECK_CUDA(sp::launch_tp2_prefill_w2_wave_accum_slots(
                 d_act.p, d_sc.p, d_offs.p, d_act_e.p, csr.active, slots, d_rows.p, d_slot.p, nullptr, d_out.p,
-                M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true, /*is_cold=*/false, d_fault.p));
+                M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true, is_cold, d_fault.p));
             CHECK_CUDA(cudaDeviceSynchronize());
-            partials[compact] = d_partials.download(n_part);
-            out[compact]      = d_out.download(n_out);
+            partials[v] = d_partials.download(n_part);
+            out[v]      = d_out.download(n_out);
         }
         CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "compact slot kernels must not fault");
         size_t n_live = 0;
         for (float v : partials[0]) n_live += std::isfinite(v) && v != 0.0f;
         CHECK_TRUE(n_live > n_part / 2, "the raw reference must hold real values");
-        CHECK_TRUE(count_bit_diffs_f32(partials[0], partials[1], n_part) == 0,
-                   "decode from compact slots must match raw slots at 0-ULP");
-        CHECK_TRUE(count_bit_diffs_f32(out[0], out[1], n_out) == 0,
-                   "prefill wave W2 from compact slots must match raw slots at 0-ULP");
+        for (int v = 1; v < 3; ++v) {
+            CHECK_TRUE(count_bit_diffs_f32(partials[0], partials[v], n_part) == 0,
+                       "decode from compact slots must match raw slots at 0-ULP");
+            CHECK_TRUE(count_bit_diffs_f32(out[0], out[v], n_out) == 0,
+                       "prefill wave W2 from compact slots must match raw slots at 0-ULP");
+        }
     }
 
     CHECK_CUDA(cudaFreeHost(h_db));

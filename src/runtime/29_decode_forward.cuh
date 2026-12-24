@@ -3624,8 +3624,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
             // unfused BF16 h4_a. The fused layer 19 -> 20 kernel rounds a few elements differently,
             // so no prefill chunk fuses layer 19 -> 20: not a CED chunk, a scoring forward, a batch of
-            // short prompts, or a chunk of the prefill class without SP.
-            ((sp_active || force_prefill_class) && L == 19);
+            // short prompts, or a chunk of the prefill class without SP. One rank never has SP: there no text
+            // chunk of any size fuses, so that a short continuation (DS41_PREFIX_MICRO_CONT) equals the cold run.
+            ((sp_active || force_prefill_class || (binv_prefill && !tp_policy_.sp_prefill)) && L == 19);
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
