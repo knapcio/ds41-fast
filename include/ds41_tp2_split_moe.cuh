@@ -54,6 +54,7 @@
 #include "ds41_moe_w2_geom.hpp"
 #include "ds41_nvme_offload_spec.hpp"
 #include "ds41_ptx_l2_hints.cuh"
+#include "ds41_split_strips.cuh"
 #include "ds41_tp2_cold_shield.hpp"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
@@ -263,6 +264,19 @@ inline bool env_tp2_decode_w13_m32_enabled() noexcept {
 
 inline constexpr bool tp2_should_use_w1w3_m32(int M, bool decode_m32_enabled) noexcept {
     return (M >= kTp2PrefillW13M32MinM) || (decode_m32_enabled && M >= kTp2DecodeW13M32MinM);
+}
+
+// DS41_TP2_DECODE_STREAM=1: a decode pass reads its experts straight into registers in address order
+// (ds41_split_strips.cuh): the resident ones in one launch, and W2 of the cold ones. 0: staged in shared memory.
+inline constexpr bool kTp2DecodeStreamDefault = false;
+
+inline bool parse_tp2_decode_stream_env(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' ? kTp2DecodeStreamDefault : v[0] != '0';
+}
+
+inline bool env_tp2_decode_stream() noexcept {
+    static const bool on = parse_tp2_decode_stream_env(std::getenv("DS41_TP2_DECODE_STREAM"));
+    return on;
 }
 
 // Mode A vs Mode B promotion epilogue launch plan (100% CUDA-Graph safe).
@@ -1380,13 +1394,17 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     const uint8_t** __restrict__ d_hot_active_ptrs = nullptr, // [384] cudaMalloc device-side hot slot ptrs
     uint64_t* __restrict__ d_step_id_dev = nullptr,           // [1] cudaMalloc monotonic step_id (CUDA Graph safe)
     ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
-    float cold_shield_tau = 0.0f                              // threshold of this layer
+    float cold_shield_tau = 0.0f,                             // threshold of this layer
+    uint32_t* __restrict__ d_strip_ctrs = nullptr             // [split_strips::kCounterWords] (nullable)
 ) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     if (d_work_ctrs != nullptr && tid < 4) {
         d_work_ctrs[tid] = 0u;
+    }
+    if (d_strip_ctrs != nullptr) {
+        for (int i = tid; i < ds41::split_strips::kMaxGroups; i += 256) d_strip_ctrs[i] = 0u;
     }
     if (d_tok_cold_mask != nullptr) {
         for (int tok = tid; tok < M; tok += 256) {
@@ -3208,6 +3226,13 @@ void rt_tp2_split_w2_wave_accum_kernel(
 //     Rows that `cold_shield` has cut take the shared expert only: no kernel has
 //     written all of their partials, and finite states keep the numeric checks quiet.
 // ============================================================================
+// Copies the fault word for the combine that follows on the stream: this is the point up to which a layer takes note of
+// faults. All kernels of the layer have run, and the acquire sees every fault that the host has latched so far. A later
+// one belongs to reads for later layers, and the host refuses the results of the pass anyway.
+static __global__ void rt_tp2_fault_snapshot_kernel(const uint32_t* d_fault_out, uint32_t* d_fault_snapshot) {
+    *d_fault_snapshot = detail::ld_acquire_sys_u32(d_fault_out);
+}
+
 static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const float* d_shared_out,              // [M, eff_out_stride] (nullable; may safely alias d_moe_out!)
     float* __restrict__ d_partials,         // [M * 6, H] (tile stride == H)
@@ -3218,7 +3243,8 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     const uint32_t* __restrict__ d_fault_out = nullptr,
     int out_stride = 0,                     // Full output row stride (0 -> H)
     int col0 = 0,                           // Global column offset in d_shared_out / d_moe_out
-    const ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr // [1] (nullable)
+    const ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
+    bool fault_is_snapshot = false          // d_fault_out is the copy of rt_tp2_fault_snapshot_kernel
 ) {
     using namespace ds41::decode_moe_opt::detail;
     const int tok = static_cast<int>(blockIdx.y);
@@ -3232,7 +3258,9 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     // Warp-uniform fault check (1 C2C load per warp instead of 32, keeps all 32 lanes converged!)
     int faulted = 0;
     if (lane == 0 && d_fault_out != nullptr) {
-        faulted = (detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) ? 1 : 0;
+        // A sys-scoped load goes to the host once per block, one block after the other: 0.27 us each, 1.3 ms for the
+        // 40 layers of a decode step of three rows. The snapshot costs one such load per layer.
+        faulted = ((fault_is_snapshot ? *d_fault_out : detail::ld_acquire_sys_u32(d_fault_out)) != kTp2FaultNone) ? 1 : 0;
     }
     faulted = __shfl_sync(0xFFFFFFFFu, faulted, 0);
     if (faulted != 0) {
@@ -3739,7 +3767,8 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     const uint8_t** d_hot_active_ptrs = nullptr,
     uint64_t* d_step_id_dev = nullptr,
     ds41::cold_shield::Rows* d_cold_shield = nullptr,
-    float cold_shield_tau = 0.0f
+    float cold_shield_tau = 0.0f,
+    uint32_t* d_strip_ctrs = nullptr
 ) noexcept {
     if (d_cold_shield != nullptr && M > ds41::cold_shield::kMaxPassRows) return cudaErrorInvalidValue;
     rt_tp2_split_hot_cold_csr_kernel<<<1, 256, 0, stream>>>(
@@ -3750,7 +3779,7 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
         d_tok_cold_mask, d_work_ctrs, doorbell, d_req_seq_state,
         M, layer, phase_kind, bank_half, step_id, always_notify_lru,
         d_fault_out, doorbell_flags, max_backpressure_spins,
-        d_hot_active_ptrs, d_step_id_dev, d_cold_shield, cold_shield_tau);
+        d_hot_active_ptrs, d_step_id_dev, d_cold_shield, cold_shield_tau, d_strip_ctrs);
     return cudaPeekAtLastError();
 }
 
@@ -3866,7 +3895,8 @@ inline cudaError_t launch_tp2_decode_phase_a_hot(
 
 // Phase A launcher for resident slots (9 MiB at two ranks and 18 MiB at one, raw or compact) or prefill bank slots.
 // When `dev_ptr_table == true`, reads `d_hot_slot_ptrs[e]` via GPU `__ldg` (zero C2C `ld.acquire.sys`!).
-// When `is_cold == false`, keeps weights L2-cacheable (`el`) instead of `L2::evict_first` (`ef`).
+// When `is_cold == false`, keeps weights L2-cacheable (`el`) instead of `L2::evict_first` (`ef`), unless
+// `decode_stream` (DS41_TP2_DECODE_STREAM) says otherwise.
 inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     const uint8_t* d_x_fp8,
     const uint8_t* d_x_scale,
@@ -3889,11 +3919,20 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     cudaStream_t stream,
     bool dev_ptr_table = false,
     bool is_cold = false,
-    uint32_t* d_fault_out = nullptr
+    uint32_t* d_fault_out = nullptr,
+    bool decode_stream = env_tp2_decode_stream(),
+    uint32_t* d_strip_ctrs = nullptr // [split_strips::kCounterWords], cleared by the CSR step; null: no single launch
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
+    if (decode_stream && dev_ptr_table && d_work_ctrs != nullptr && d_strip_ctrs != nullptr &&
+        ds41::split_strips::supports(inter_rank, M, H)) {
+        return ds41::split_strips::launch_split_experts(
+            {d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_pair_slot, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
+             d_hot_slot_ptrs, d_act_fp8, d_act_scale, d_partials, d_work_ctrs, d_strip_ctrs, d_fault_out, blob_offs},
+            sm_count, stream);
+    }
     auto dispatch = [&](auto is_cold_tag, auto dev_tbl_tag) -> cudaError_t {
         constexpr bool kIsCold = decltype(is_cold_tag)::value;
         constexpr bool kDevTbl = decltype(dev_tbl_tag)::value;
@@ -3944,12 +3983,13 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
         });
         return cudaPeekAtLastError();
     };
+    const bool evict_first = is_cold || decode_stream >= 2;
     if (dev_ptr_table) {
-        return is_cold ? dispatch(std::true_type{}, std::true_type{})
-                       : dispatch(std::false_type{}, std::true_type{});
+        return evict_first ? dispatch(std::true_type{}, std::true_type{})
+                           : dispatch(std::false_type{}, std::true_type{});
     }
-    return is_cold ? dispatch(std::true_type{}, std::false_type{})
-                   : dispatch(std::false_type{}, std::false_type{});
+    return evict_first ? dispatch(std::true_type{}, std::false_type{})
+                       : dispatch(std::false_type{}, std::false_type{});
 }
 
 // Split prefill W1+W3+SwiGLU+MXFP8-quant launcher (for 1-sweep column-tiled W2!).
@@ -4277,7 +4317,8 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     uint32_t* d_ring_fault = nullptr,
     const int32_t* d_cold_eids = nullptr,
     const uint8_t** d_cold_active_ptrs = nullptr,
-    const Tp2EarlyPromote& early = Tp2EarlyPromote{}
+    const Tp2EarlyPromote& early = Tp2EarlyPromote{},
+    bool decode_stream = env_tp2_decode_stream()
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     // Unlike the waits, the early promotion has no fallback for a missing word.
@@ -4297,6 +4338,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     if (err != cudaSuccess) return err;
 
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
+    const bool strips = decode_stream && d_work_ctrs != nullptr && ds41::split_strips::supports(inter_rank, M, H);
     if (use_w13_m32) {
         const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3M32CtasPerSm;
         if (use_dev_tbl) {
@@ -4351,6 +4393,12 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
         nullptr, nullptr, nullptr);
     if (err != cudaSuccess) return err;
 
+    if (strips) {
+        const ds41::split_strips::Pass w2{
+            nullptr, nullptr, d_expert_rows, nullptr, d_pair_slot, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold,
+            compute_ptrs, d_act_fp8, d_act_scale, d_partials, d_work_ctrs + 3, nullptr, d_fault_out, blob_offs};
+        return ds41::split_strips::launch_split_w2_strips(w2, use_dev_tbl, sm_count, stream);
+    }
     const bool use_m32 = (M >= 24);
     const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
         (use_m32 ? Tp2SplitSmemBudget::kDecodeW2Sub2CtasPerSm : Tp2SplitSmemBudget::kDecodeW2Sub1CtasPerSm);
@@ -4395,9 +4443,16 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     const uint32_t* d_fault_out = nullptr,
     int out_stride = 0,
     int col0 = 0,
-    const ds41::cold_shield::Rows* d_cold_shield = nullptr
+    const ds41::cold_shield::Rows* d_cold_shield = nullptr,
+    uint32_t* d_fault_snapshot = nullptr // [1] device word of this stream, null: every block asks the host
 ) noexcept {
     if (M <= 0 || H <= 0) return cudaSuccess;
+    const bool snapshot = d_fault_out != nullptr && d_fault_snapshot != nullptr;
+    if (snapshot) {
+        rt_tp2_fault_snapshot_kernel<<<1, 1, 0, stream>>>(d_fault_out, d_fault_snapshot);
+        const cudaError_t err = cudaPeekAtLastError();
+        if (err != cudaSuccess) return err;
+    }
     const int eff_stride = (out_stride > 0) ? out_stride : H;
     const bool can_discard = discard_partials_l2 &&
         ((reinterpret_cast<uintptr_t>(d_partials) & 127u) == 0u) && ((H & 31) == 0);
@@ -4411,8 +4466,8 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
         float* part_ptr = d_partials + static_cast<size_t>(m0) * static_cast<size_t>(kTp2TopK) * static_cast<size_t>(H);
         float* out_ptr  = d_moe_out + static_cast<size_t>(m0) * static_cast<size_t>(eff_stride);
         rt_tp2_canonical_combine_f32_kernel<<<grid, 32, 0, stream>>>(
-            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, d_fault_out, eff_stride, col0,
-            m0 == 0 ? d_cold_shield : nullptr);
+            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, snapshot ? d_fault_snapshot : d_fault_out, eff_stride, col0,
+            m0 == 0 ? d_cold_shield : nullptr, snapshot);
         const cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }

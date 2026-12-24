@@ -15,7 +15,7 @@
 //   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones, and with all
 //      experts in compact slots, as a compact experts file gives them.
 //
-// Usage: test_tp2_prefill_waves_gpu_<width> [rows...]   (default 3584 4100 8192 16384)
+// Usage: test_tp2_prefill_waves_gpu_<width> [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
 #define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node
@@ -38,7 +38,7 @@ namespace wl  = ds41::tp2_wave_lm;
 namespace sp  = ds41::tp2_split_moe;
 using ds41::runtime::Tp2WaveLaunch;
 
-constexpr int kRowsDefault[] = {3584, 4100, 8192, 16384};
+constexpr int kRowsDefault[] = {129, 512, 1000, 2048, 3584, 4100, 8192, 16384};
 constexpr int kSms = 48, kGuardPairs = 256;
 constexpr auto kRaw = ds41::tp::make_offload_blob_offsets(kI);
 constexpr size_t kSlot = kRaw.slot_bytes, kPacked = ds41::tp2::compact_slot_layout(kI).stride_bytes;
@@ -418,7 +418,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
     }
     for (int m : rows) {
-        CHECK_TRUE(m >= w::kP43aMinM && m <= 16384, "rows must be 3584..16384");
+        CHECK_TRUE(m >= tma::kMinRowsFloor && m <= 16384, "rows must be 129..16384");
         g_max_m = std::max(g_max_m, m);
     }
     CHECK_CUDA(cudaSetDevice(0));
@@ -450,6 +450,9 @@ int main(int argc, char** argv) {
     const int m0 = w::kP43aMinM;
     Chunk a(zipf(g_max_m, 1.1, ++seed), ++seed), b(zipf(g_max_m, 1.1, ++seed), ++seed);
     checks += several_chunks(rig, {&a, &b});
+    // Small chunks: the last one of a prompt, or several short prompts.
+    Chunk x(zipf(g_max_m, 1.0, ++seed), ++seed), y(zipf(std::min(g_max_m, 700), 1.1, ++seed), ++seed), z(hot_six(129, 40), ++seed);
+    checks += several_chunks(rig, {&x, &y, &z});
     if (2 * g_max_m > 4 * m0) {
         Chunk p(zipf(m0, 1.2, ++seed), ++seed), q(zipf(m0 + 1, 0.8, ++seed), ++seed), r(hot_six(m0, 7), ++seed),
               t(sample_weights(m0, std::vector<double>(kE, 1.0), ++seed), ++seed);

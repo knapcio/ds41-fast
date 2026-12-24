@@ -42,6 +42,22 @@ inline bool enabled_for(int inter_per_rank) noexcept {
     return (inter_per_rank == kInter || inter_per_rank == kInterTp1) && parse_enabled(std::getenv("DS41_TP2_PREFILL_TMA"));
 }
 
+// DS41_TP2_PREFILL_TMA_ROWS: the smallest chunk that uses these kernels. The scalar kernels read each expert once per
+// 32 of its rows, these once per 96 or 128.
+inline constexpr int kMinRowsDefault = 4096;
+inline constexpr int kMinRowsFloor   = 129; // smaller batches take the decode path
+inline int parse_min_rows(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') return kMinRowsDefault;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (*end != '\0' || v <= 0) return kMinRowsDefault;
+    return static_cast<int>(std::clamp<long>(v, kMinRowsFloor, kMinRowsDefault));
+}
+inline int env_min_rows() noexcept {
+    static const int v = parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"));
+    return v;
+}
+
 // Storage of one CUtensorMap. Opaque here, the runtime checks size and alignment against the driver type.
 struct alignas(128) TensorMapBytes {
     uint8_t bytes[128];

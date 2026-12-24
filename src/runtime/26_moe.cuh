@@ -369,7 +369,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
                 doorbell_flags, 200000000u,
                 d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_,
-                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id)),
+                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
@@ -381,7 +381,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
                 d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                 d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
-                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
+                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_,
+                ds41::tp2_split_moe::env_tp2_decode_stream(), d_tp2_strip_ctrs_),
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }
@@ -462,7 +463,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -474,7 +475,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -874,7 +875,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                 win_sh_ptr, pf_partials, win_out_ptr,
                 sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                /*out_stride=*/H, /*col0=*/0),
+                /*out_stride=*/H, /*col0=*/0, nullptr, d_tp2_fault_snap_),
                 "tp2 pf canonical_combine_f32 tile0", err_out)) {
             return false;
         }
@@ -918,7 +919,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     win_sh_ptr, pf_partials, win_out_ptr,
                     sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/H, /*col0=*/col0),
+                    /*out_stride=*/H, /*col0=*/col0, nullptr, d_tp2_fault_snap_),
                     "tp2 pf canonical_combine_f32 tileN", err_out)) {
                 return false;
             }
