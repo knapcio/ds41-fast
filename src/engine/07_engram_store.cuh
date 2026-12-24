@@ -4385,26 +4385,8 @@ private:
                 // Never silently return READY with `sp_plan.skip == true` or partial/stale rows when
                 // the caller's `(sp_row_off, sp_rows)` or block geometry contradicts `layout.window(m0, rank_)`.
                 constexpr int kEngramDedupBlockCap = 2304;
-                const bool across = layout.ma > 0 && m0 < layout.ma && m0 + mc > layout.ma;
-                bool caller_is_unsplit = across;
-                if (layout.ma > 0 && !caller_is_unsplit) {
-                    const bool rank_aligned = ds41::runtime::env_engram_sp_grid();
-                    const int half_m0    = (m0 < layout.ma) ? m0 : (m0 - layout.ma);
-                    const int half_M     = (m0 < layout.ma) ? layout.ma : layout.tail();
-                    const int half_share = (m0 < layout.ma) ? layout.a_rows() : layout.tail_stride();
-                    if (rank_aligned && half_share > 0 &&
-                        (half_m0 / half_share) != ((half_m0 + mc - 1) / half_share)) {
-                        caller_is_unsplit = true;
-                    } else if (cur_M >= kEngramDedupBlockCap) {
-                        const int exp_ab_mc = ds41::runtime::engram_block_rows(
-                            half_m0, half_M, kEngramDedupBlockCap, rank_aligned, world_size_);
-                        const int exp_unsplit_mc = ds41::runtime::engram_block_rows(
-                            m0, cur_M, kEngramDedupBlockCap, rank_aligned, world_size_);
-                        if (mc != exp_ab_mc && mc == exp_unsplit_mc) {
-                            caller_is_unsplit = true;
-                        }
-                    }
-                }
+                const bool caller_is_unsplit = ds41::runtime::engram_caller_is_unsplit(
+                    layout, m0, mc, kEngramDedupBlockCap, ds41::runtime::env_engram_sp_grid());
                 if (caller_is_unsplit && layer_sparse) {
                     std::fprintf(stderr,
                         "[ds41_engram] FAIL-CLOSED ownership desync rank=%d layer=%d M=%d ma=%d m0=%d mc=%d: "

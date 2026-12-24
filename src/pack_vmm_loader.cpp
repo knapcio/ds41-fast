@@ -261,13 +261,11 @@ inline bool is_section_skipped(uint32_t section, uint32_t skip_mask) noexcept {
     return (section < 32u) && ((skip_mask & (1u << section)) != 0u);
 }
 
+// A pack may be a symlink, for example into a model cache; the target has to be a regular file.
 inline bool open_pack_fd(const std::string& path, bool use_o_direct, ScopedFd& out_fd) noexcept {
     int base_flags = O_RDONLY;
 #if defined(O_CLOEXEC)
     base_flags |= O_CLOEXEC;
-#endif
-#if defined(O_NOFOLLOW)
-    base_flags |= O_NOFOLLOW;
 #endif
     int flags = base_flags;
 #if defined(__linux__) && defined(O_DIRECT)
@@ -277,8 +275,7 @@ inline bool open_pack_fd(const std::string& path, bool use_o_direct, ScopedFd& o
 #endif
     out_fd.reset(::open(path.c_str(), flags));
     if (out_fd.fd < 0 && flags != base_flags) {
-        // Graceful fallback if filesystem does not support O_DIRECT (e.g., tmpfs/macOS),
-        // strictly preserving O_NOFOLLOW | O_CLOEXEC.
+        // Graceful fallback if filesystem does not support O_DIRECT (e.g., tmpfs/macOS).
         out_fd.reset(::open(path.c_str(), base_flags));
     }
     if (out_fd.fd < 0) return false;

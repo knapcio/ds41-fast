@@ -26,6 +26,8 @@
 //   automatically to standard `ibv_post_send` on `EOPNOTSUPP` / `ENOSYS`.
 // ============================================================================
 
+#include "ds41_tp_policy.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -70,14 +72,24 @@ inline constexpr bool roce_td_is_unsupported_errno(int err) noexcept {
         ;
 }
 
-inline bool parse_roce_td_enabled_str(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return true; // default ON (auto-falls back on EOPNOTSUPP)
-    return std::atoi(v) != 0;
-}
+// How the QPs of a link post, by number of nodes. `env` is DS41_ROCE_TD_VERBS.
+// Two nodes: thread-domain verbs unless `env` is 0, inline writes as large as the QP takes, and a full send queue
+// (ENOMEM) is drained and retried. Three and four nodes: plain ibv_post_send, the two-sided QP inlines up to 64 bytes, and
+// ENOMEM fails the post. `env` = 1 turns on the thread domains there and changes nothing else. A QP without support for
+// thread domains falls back to plain verbs.
+struct RoceVerbsPolicy {
+    bool     thread_domains     = false;
+    uint32_t imm_inline_bytes   = kRoceTdMinInlineBytes; // two-sided QP: size to ask for
+    uint32_t imm_inline_limit   = kRoceTdMinInlineBytes; // and largest write to inline, also if the QP takes more
+    uint32_t max_enomem_retries = 0u;
+};
 
-inline bool roce_td_env_enabled() noexcept {
-    static const bool on = parse_roce_td_enabled_str(std::getenv("DS41_ROCE_TD_VERBS"));
-    return on;
+inline RoceVerbsPolicy roce_verbs_policy(const char* env, int world_size) noexcept {
+    RoceVerbsPolicy p{};
+    const bool two = ds41::tp::tp_feature_policy(world_size).roce_td_verbs;
+    if (two) p = {true, kRoceTdPreferredInlineBytes, UINT32_MAX, kRoceTdDefaultMaxRetries};
+    if (env != nullptr && env[0] != '\0') p.thread_domains = std::atoi(env) != 0;
+    return p;
 }
 
 // Parses a single RDMA proxy CPU specification string:
@@ -246,6 +258,7 @@ struct RoceTdQpParams {
     uint32_t max_recv_sge         = 1u;
     uint32_t preferred_inline     = kRoceTdPreferredInlineBytes;
     uint32_t fallback_inline      = kRoceTdMinInlineBytes;
+    uint32_t inline_limit         = UINT32_MAX; // caps the inline size that the created QP reports
     bool     sq_sig_all           = false;
     bool     enable_rdma_write    = true;
     bool     enable_write_imm     = false;
@@ -369,7 +382,7 @@ public:
                         td_ready = true;
                         stats_.td_active = true;
                         stats_.fallback_reason = RoceTdFallbackReason::None;
-                        stats_.max_inline_data = actual_inline;
+                        stats_.max_inline_data = std::min(actual_inline, params.inline_limit);
                     } else {
                         if (qp_) {
                             ops_.destroy_qp(qp_);
@@ -398,7 +411,7 @@ public:
                 return false;
             }
             stats_.td_active = false;
-            stats_.max_inline_data = actual_inline;
+            stats_.max_inline_data = std::min(actual_inline, params.inline_limit);
         }
         return true;
     }

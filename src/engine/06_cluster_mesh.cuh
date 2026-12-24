@@ -543,6 +543,7 @@ public:
                 rcfg.stripe_threshold = ring_rsbal_min_bytes_;
                 rcfg.alloc_fn = cuda_pinned_mapped_alloc;
                 rcfg.free_fn = cuda_pinned_free;
+                rcfg.world_size = world_size;
 
                 auto link = std::make_unique<ds41::comm::DualRailRoceLink>();
                 bool linked = false;
@@ -617,6 +618,7 @@ public:
             acfg.stripe_threshold = ring_rsbal_min_bytes_;
             acfg.alloc_fn = cuda_pinned_mapped_alloc;
             acfg.free_fn = cuda_pinned_free;
+            acfg.world_size = world_size;
             auto alink = std::make_unique<ds41::comm::DualRailRoceLink>();
             bool alinked = false;
             const int max_attempts = is_srv ? 1 : 20;

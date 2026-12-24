@@ -209,7 +209,7 @@ struct DualRailRoceLink::RailState {
 
     bool init(const std::string& dev_name, int gid_idx, uint32_t rail,
               uint8_t* tx, size_t tx_bytes, uint8_t* rx, size_t rx_total_bytes,
-              size_t rx_slot_stride, uint32_t psn) {
+              size_t rx_slot_stride, uint32_t psn, const RoceVerbsPolicy& verbs) {
         rail_id = rail;
         has_pending_r = false;
         ring_drained_head = 0u;
@@ -238,22 +238,23 @@ struct DualRailRoceLink::RailState {
         rx_mr = ibv_reg_mr(pd, rx, rx_total_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
         if (!cq || !tx_mr || !rx_mr) return false;
 
-        const bool try_td = roce_td_env_enabled();
-
         // Stage B W4 (MiaAI-Lab 0111, Apache-2.0): Lockless thread-domain extended verbs
         // (`ibv_alloc_td` + `ibv_alloc_parent_domain` + `ibv_create_qp_ex`) with automatic
         // runtime fallback to standard `ibv_create_qp` / `ibv_post_send` on EOPNOTSUPP.
+        // `verbs` decides whether to try them.
         RoceTdQpParams qp_params{};
         qp_params.max_send_wr      = 128u;
         qp_params.max_recv_wr      = 128u;
         qp_params.max_send_sge     = 1u;
         qp_params.max_recv_sge     = 1u;
-        qp_params.preferred_inline = kRoceTdPreferredInlineBytes;
+        qp_params.preferred_inline = verbs.imm_inline_bytes;
         qp_params.fallback_inline  = kRoceTdMinInlineBytes;
+        qp_params.inline_limit     = verbs.imm_inline_limit;
+        qp_params.max_enomem_retries = verbs.max_enomem_retries;
         qp_params.sq_sig_all       = false;
         qp_params.enable_rdma_write = true;
         qp_params.enable_write_imm  = true;
-        if (!qp_td_.init_qp(ctx, pd, cq, cq, qp_params, try_td)) return false;
+        if (!qp_td_.init_qp(ctx, pd, cq, cq, qp_params, verbs.thread_domains)) return false;
         qp = qp_td_.qp();
 
         // Dedicated Direct-MR ring CQ & RC QP (one-sided RDMA_WRITE + inline flag, zero recv reposts).
@@ -269,10 +270,11 @@ struct DualRailRoceLink::RailState {
         ring_params.max_recv_sge      = 1u;
         ring_params.preferred_inline  = kRoceTdPreferredInlineBytes;
         ring_params.fallback_inline   = kRoceTdMinInlineBytes;
+        ring_params.max_enomem_retries = verbs.max_enomem_retries;
         ring_params.sq_sig_all        = false;
         ring_params.enable_rdma_write = true;
         ring_params.enable_write_imm  = false;
-        if (!ring_td_.init_qp(ctx, pd, ring_cq, ring_cq, ring_params, try_td)) return false;
+        if (!ring_td_.init_qp(ctx, pd, ring_cq, ring_cq, ring_params, verbs.thread_domains)) return false;
         ring_qp = ring_td_.qp();
         ring_max_inline = ring_td_.max_inline_data();
         if (!ring_qp || ring_max_inline < kRoceTdMinInlineBytes) return false;
@@ -1023,6 +1025,7 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         profile_skew_ = (std::atoi(ps) != 0);
     }
 
+    const RoceVerbsPolicy verbs = roce_verbs_policy(std::getenv("DS41_ROCE_TD_VERBS"), cfg.world_size);
     uint32_t base_psn = cfg.is_server ? 0x1000u : 0x2000u;
     bool mr_ready = false;
 
@@ -1038,8 +1041,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
             std::memset(rx_buf_, 0, rx_total_bytes);
             r0_ = new RailState();
             r1_ = new RailState();
-            if (r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1) &&
-                r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2)) {
+            if (r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs) &&
+                r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs)) {
                 mr_ready = true;
             } else {
                 r0_->destroy(); delete r0_; r0_ = nullptr;
@@ -1069,8 +1072,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
 
         r0_ = new RailState();
         r1_ = new RailState();
-        if (!r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1) ||
-            !r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2)) {
+        if (!r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs) ||
+            !r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs)) {
             disconnect();
             return false;
         }

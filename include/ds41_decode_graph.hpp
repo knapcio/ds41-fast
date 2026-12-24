@@ -875,6 +875,24 @@ inline constexpr int engram_block_rows(int m0, int M, int cap, bool rank_aligned
     return rows < left ? rows : left;
 }
 
+// True if the block of mc rows at batch row m0 cannot come from the A/B split of `layout`, so its caller did not split the
+// batch. A half of up to kEngramFixedBlockRows rows has no rank-aligned grid: its block covers the shares of several ranks.
+inline constexpr bool engram_caller_is_unsplit(const SpEngramRows& layout, int m0, int mc, int cap,
+                                               bool rank_aligned) noexcept {
+    if (layout.ma <= 0) return false;
+    const bool in_a = m0 < layout.ma;
+    if (in_a && m0 + mc > layout.ma) return true;
+    const int half_m0    = in_a ? m0 : m0 - layout.ma;
+    const int half_M     = in_a ? layout.ma : layout.tail();
+    const int half_share = in_a ? layout.a_rows() : layout.tail_stride();
+    if (rank_aligned && half_M > kEngramFixedBlockRows && half_share > 0 &&
+        half_m0 / half_share != (half_m0 + mc - 1) / half_share) {
+        return true;
+    }
+    return layout.M >= cap && mc != engram_block_rows(half_m0, half_M, cap, rank_aligned, layout.world) &&
+           mc == engram_block_rows(m0, layout.M, cap, rank_aligned, layout.world);
+}
+
 // Row counts at which boot runs `engram.wkv` through cuBLASLt once: the quarters of a full 16K chunk
 // (2,304 and 1,792), the cap of the fixed grid (2,048), and quarters of chunks of 4.6K to 11.5K rows.
 // Other row counts occur too (odd chunk tails, 4-gram dedup) and build their plan on first use.
@@ -1728,6 +1746,13 @@ public:
             *aux_used_flag_ = false;
         }
         return wait_ok;
+    }
+
+    // Join here, or leave it to the caller's own join of `aux_stream_` later: `aux_used_flag_` then stays set.
+    bool join_or_defer(bool join_now) noexcept {
+        if (join_now) return join();
+        forked_ = false;
+        return true;
     }
 
     bool is_forked() const noexcept { return forked_; }
