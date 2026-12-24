@@ -752,7 +752,7 @@ static void run_compact_slot_tests(int sm_count) {
     constexpr size_t kRawBytes = kSlot.raw.slot_bytes;
     constexpr int kKbI   = kI / 32;
     constexpr int kTestE = 8;
-    constexpr int kMaxM  = 32;
+    constexpr int kMaxM  = 64;
     std::mt19937 rng(20261224u);
 
     uint8_t* h_raw = nullptr;
@@ -849,7 +849,7 @@ static void run_compact_slot_tests(int sm_count) {
     d_xs.upload(xs);
 
     // Up to 8 rows per expert, more than one tile of the strips, and the M32 kernels.
-    for (int M : {4, 8, 23, kMaxM}) {
+    for (int M : {4, 8, 23, 32, kMaxM}) {
         const HostCsr csr = make_canonical_csr(M, kTestE, kTopK, rng);
         DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size()), d_nact(1);
         DevBuf<int32_t> d_ei(csr.active_exp.size());

@@ -720,7 +720,7 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(s26_src.find("env_tp2_decode_stream(), d_tp2_strip_ctrs_)") != std::string::npos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pa_pos) < pb_pos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pbp_pos) != std::string::npos);
-    CHECK(ds41::split_strips::supports(1152, 23, 5120) && !ds41::split_strips::supports(1152, 24, 5120) && ds41::split_strips::supports(2304, 1, 5120));
+    CHECK(ds41::split_strips::supports(1152, 64, 5120) && !ds41::split_strips::supports(1152, 65, 5120) && ds41::split_strips::supports(2304, 1, 5120));
     CHECK(!ds41::split_strips::supports(576, 3, 5120) && !ds41::split_strips::supports(768, 3, 5120) && !ds41::split_strips::supports(1152, 3, 5100));
 
     // 4. `26_moe.cuh` decode path wiring:

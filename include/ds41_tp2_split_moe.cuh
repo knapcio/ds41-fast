@@ -266,7 +266,7 @@ inline constexpr bool tp2_should_use_w1w3_m32(int M, bool decode_m32_enabled) no
     return (M >= kTp2PrefillW13M32MinM) || (decode_m32_enabled && M >= kTp2DecodeW13M32MinM);
 }
 
-// DS41_TP2_DECODE_STREAM=1: a decode pass of up to 23 rows reads its experts straight into registers in address order
+// DS41_TP2_DECODE_STREAM=1: a decode pass reads its experts straight into registers in address order
 // (ds41_split_strips.cuh): the resident ones in one launch, and W2 of the cold ones. 0: staged in shared memory.
 inline constexpr bool kTp2DecodeStreamDefault = false;
 
@@ -1402,7 +1402,9 @@ static __global__ void rt_tp2_split_hot_cold_csr_kernel(
     if (d_work_ctrs != nullptr && tid < 4) {
         d_work_ctrs[tid] = 0u;
     }
-    if (d_strip_ctrs != nullptr && tid < ds41::split_strips::kMaxGroups) d_strip_ctrs[tid] = 0u;
+    if (d_strip_ctrs != nullptr) {
+        for (int i = tid; i < ds41::split_strips::kMaxGroups; i += 256) d_strip_ctrs[i] = 0u;
+    }
     if (d_tok_cold_mask != nullptr) {
         for (int tok = tid; tok < M; tok += 256) {
             d_tok_cold_mask[tok] = 0u;
@@ -3761,7 +3763,6 @@ inline cudaError_t launch_tp2_split_hot_cold_csr(
     uint32_t* d_strip_ctrs = nullptr
 ) noexcept {
     if (d_cold_shield != nullptr && M > ds41::cold_shield::kMaxPassRows) return cudaErrorInvalidValue;
-    static_assert(ds41::split_strips::kMaxGroups <= 256); // one thread per word
     rt_tp2_split_hot_cold_csr_kernel<<<1, 256, 0, stream>>>(
         d_active_exp, d_expert_offs, d_expert_rows, d_pair_slot, d_num_active,
         d_hot_w2_ptrs, d_cold_slot_ptrs,

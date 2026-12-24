@@ -34,7 +34,7 @@
 
 namespace ds41::split_strips {
 
-inline constexpr int kMaxGroups = 138; // expert row groups of one pass: 23 rows with six experts each
+inline constexpr int kMaxGroups = 384; // expert row groups of one pass: 64 rows with six experts each
 inline constexpr int kTileCols  = 32;  // one strip per warp
 inline constexpr int kCtasPerSm = 2;
 inline constexpr int kRowsAll   = 8;   // one launch: rows of the A tile for the three matrices. Experts with more take more tasks.
@@ -158,11 +158,15 @@ __device__ __forceinline__ void multiply_chunk(
 // The row groups of a pass in shared memory, so that a task costs no dependent loads. A group is stored at its first pair
 // row, and `at` lists those rows in ascending order: every block of the grid must number the groups alike.
 struct GroupTable {
-    Group    by_row[kMaxGroups];
-    uint32_t starts[(kMaxGroups + 31) / 32]; // bit r: a group starts at pair row r
-    uint8_t  at[kMaxGroups];
+    const uint8_t* slot[kMaxGroups];
+    uint32_t       starts[kMaxGroups / 32]; // bit r: a group starts at pair row r
+    uint16_t       at[kMaxGroups];
+    uint8_t        rows[kMaxGroups];
 
-    __device__ __forceinline__ const Group& operator[](int i) const { return by_row[at[i]]; }
+    __device__ __forceinline__ Group operator[](int i) const {
+        const int r = at[i];
+        return Group{slot[r], r, rows[r]};
+    }
 
     // Returns the number of groups. All threads of the block call it; it ends with a barrier.
     template <int kRows, bool DEV_PTR_TABLE>
@@ -178,10 +182,10 @@ struct GroupTable {
             const int ei = ei_map != nullptr ? __ldg(ei_map + i) : i;
             const int p0 = __ldg(expert_offs + ei), p1 = min(__ldg(expert_offs + ei + 1), kMaxGroups);
             const uint8_t* const* const pp = slot_ptrs + __ldg(active_exp + ei);
-            const uint8_t* const slot = DEV_PTR_TABLE
+            const uint8_t* const base = DEV_PTR_TABLE
                 ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(__ldg(reinterpret_cast<const unsigned long long*>(pp))))
                 : ds41::tp2::abi_dev_ld_acquire_sys_ptr(pp);
-            if (slot == nullptr) { // fail closed: latch the fault and leave the expert out
+            if (base == nullptr) { // fail closed: latch the fault and leave the expert out
                 if (d_fault_out != nullptr) {
                     ds41::tp2::abi_dev_atomic_or_sys_u32(d_fault_out, ds41::tp2::kTp2FaultIoError);
                     ds41::tp2::abi_dev_fence_acq_rel_sys();
@@ -189,7 +193,8 @@ struct GroupTable {
                 continue;
             }
             for (int r = p0; r < p1; r += kRows) {
-                by_row[r] = Group{slot, r, min(p1 - r, kRows)};
+                slot[r] = base;
+                rows[r] = static_cast<uint8_t>(min(p1 - r, kRows));
                 atomicOr(&starts[r >> 5], 1u << (r & 31));
             }
         }
@@ -201,7 +206,7 @@ struct GroupTable {
             if (((starts[r >> 5] >> (r & 31)) & 1u) == 0u) continue;
             int before = __popc(starts[r >> 5] & ((1u << (r & 31)) - 1u));
             for (int w = 0; w < (r >> 5); ++w) before += __popc(starts[w]);
-            at[before] = static_cast<uint8_t>(r);
+            at[before] = static_cast<uint16_t>(r);
         }
         __syncthreads();
         return n;
@@ -310,7 +315,7 @@ __device__ __forceinline__ void run_w2(
         for (int kc = 0; kc < kChunks; ++kc) issue_chunk(strip[kc], row + kc * 36, scales(k, kc), at, ef);
     };
     auto stage_rows = [&](int group, Rows& to) {
-        const Group& s = groups[group];
+        const Group s = groups[group];
         if constexpr (kLive) { // the writers never wait, so this ends; after a second something is broken
             for (int tries = 0; ld_acquire_gpu_u32(ready + group) != static_cast<uint32_t>(kBlks); ++tries) {
                 if (tries > 5000000) {
@@ -420,7 +425,7 @@ __device__ __forceinline__ void run_w13(
         issue_chunk(w3, reinterpret_cast<const uint4*>(k.slot + p.raw.off_w3 + row) + quarter[1] * 4 * kN, scales(k, 1), at, ef);
     };
     auto stage_rows = [&](int group) {
-        const Group& s = groups[group];
+        const Group s = groups[group];
         for (int u = tid; u < s.rows * kBlks * 2; u += 128) {
             const int r = u / (kBlks * 2), c = u - r * (kBlks * 2);
             sm.a[r][c ^ (r & 7)] = __ldg(reinterpret_cast<const uint4*>(
@@ -447,7 +452,7 @@ __device__ __forceinline__ void run_w13(
         return p.d_partials + static_cast<size_t>(__ldg(p.expert_rows + s.p0 + r) * 6 + __ldg(p.pair_slot + s.p0 + r)) * kH;
     };
     auto store_floats = [&](const Task& k) { // warp 0
-        const Group& s = groups[k.group];
+        const Group s = groups[k.group];
         if (at.g >= s.rows) return;
         const float rw = __ldg(p.pair_rw + s.p0 + at.g);
         st_partial(float_row(s, at.g) + k.col + 2 * at.t,
@@ -455,7 +460,7 @@ __device__ __forceinline__ void run_w13(
                    exact1214_swiglu_rw(sm.acc[0][at.lane][1], sm.acc[1][at.lane][1], rw), el);
     };
     auto publish = [&](const Task& k) { // warp 0
-        const Group& s    = groups[k.group];
+        const Group  s    = groups[k.group];
         const int    tile = k.col / kTileCols;
         __threadfence();
         __syncwarp();
