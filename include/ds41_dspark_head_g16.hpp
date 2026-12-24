@@ -64,6 +64,12 @@ inline bool env_enabled(int world_size) noexcept { return parse_enabled(std::get
 inline constexpr bool refine_from_bf16(int world_size, const char* v) noexcept {
     return v == nullptr || v[0] == '\0' ? world_size <= 2 : conc_unify::parse_strict_opt_in(v);
 }
+// Streams per draft batch while no other INT8 copy is in RAM: a wider scan than kMaxRows would have to build one, up to
+// 631 MiB behind the back of the memory floor.
+inline constexpr int streams_without_int8_copy(int streams, int rows_per_stream) noexcept {
+    const int fit = rows_per_stream > 0 ? kMaxRows / rows_per_stream : streams;
+    return streams < fit ? streams : (fit > 1 ? fit : 1);
+}
 inline bool env_refine_from_bf16(int world_size) noexcept {
     return refine_from_bf16(world_size, std::getenv("DS41_DSPARK_HEAD_BF16_REFINE"));
 }

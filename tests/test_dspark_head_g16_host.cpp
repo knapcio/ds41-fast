@@ -139,6 +139,14 @@ void refine_from_bf16() {
     for (const char* v : {static_cast<const char*>(nullptr), ""})
         for (int world = 1; world <= 4; ++world) CHECK(dg::refine_from_bf16(world, v) == (world <= 2));
     for (int world = 1; world <= 4; ++world) CHECK(dg::refine_from_bf16(world, "1") && !dg::refine_from_bf16(world, "0"));
+    // No draft batch outgrows the scan, so none builds the INT8 table again.
+    for (int streams = 1; streams <= 64; ++streams) {
+        for (int k = 1; k <= 8; ++k) {
+            const int s = dg::streams_without_int8_copy(streams, k);
+            CHECK(s >= 1 && s <= streams && dg::use_for_draft(s * k, 129280, g16::kHidden, false));
+            CHECK(s == streams || (s + 1) * k > dg::kMaxRows);
+        }
+    }
 
     std::mt19937 rng(7);
     const float inf = std::numeric_limits<float>::infinity();

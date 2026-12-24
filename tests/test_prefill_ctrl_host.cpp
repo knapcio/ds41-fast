@@ -404,7 +404,7 @@ std::vector<uint8_t> v016_bytes(const Fwd& f) {
     if (f.vis_seq != 0u) flags |= 1u << 20;
     if (f.slice.generation != 0u) flags |= 1u << 22;
     if (f.pair.chunk0_tokens != 0) flags |= 1u << 23;
-    if (f.shield.armed()) flags |= 1u << 27;
+    if (f.shield.armed()) flags |= 1u << 28;
     put_u32(0x4453434Du);
     put_u32(1u);
     put_u32(uint32_t(f.rows()));

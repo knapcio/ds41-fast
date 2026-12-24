@@ -362,7 +362,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     }
 
-    const int B_chunk = std::max(1, logits_buf_rows_ / n_base);
+    int B_chunk = std::max(1, logits_buf_rows_ / n_base);
+    if (dspark_head_bf16_refine_) B_chunk = ds41::dspark_g16::streams_without_int8_copy(B_chunk, n_base);
     // Pass 23A (P0-A fix): Split `capture_trace_draft_logits` from `save_draft_logits` so
     // `DS41_TRACE_DUMP_PATH` allocates/writes `d_draft_logits_local_` WITHOUT disabling `use_gumbel_top8`!
     const bool need_draft_logits_buf = save_draft_logits || capture_trace_draft_logits;

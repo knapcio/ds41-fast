@@ -2020,10 +2020,11 @@ bool Ds41Tp4Runtime::init(
                        !(head == &owned_dspark_int8_head_ && env_cert_hi4_low_m())) {
                 auto& state = *static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
                 // The g16 draft head refines from head.weight, with the scales of this table, or from Packed7. It never
-                // scans Packed5.
+                // scans Packed5. Exact Token and Block verification read all proposal logits, so they need Packed7.
                 const auto& hw = weights_->head_weight();
                 dspark_head_bf16_refine_ = dspark_head_g16_ && head == &owned_dspark_int8_head_ &&
                     (reinterpret_cast<uintptr_t>(hw.data) & 15u) == 0u &&
+                    ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel &&
                     ds41::dspark_g16::env_refine_from_bf16(weights_->world_size());
                 const bool want_draft5 = ds41::p37d::env_dspark_head_packed5() && !dspark_head_g16_;
                 if (dspark_head_bf16_refine_) {

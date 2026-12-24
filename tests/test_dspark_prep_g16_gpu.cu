@@ -531,6 +531,11 @@ void bf16_refine(const __nv_bfloat16* x, int n_rows) {
             CUDA(g16d::launch(h, x + static_cast<size_t>(M % (n_rows - M)) * K, y, M, S));
             sync();
             const auto want = download(y, cells);
+            // No cell may pass because the second launch did not write it.
+            std::vector<uint32_t> poison(cells);
+            std::memcpy(poison.data(), want.data(), cells * 4);
+            for (auto& p : poison) p = ~p;
+            CUDA(cudaMemcpy(y, poison.data(), cells * 4, cudaMemcpyHostToDevice));
             CUDA(g16d::launch(b, x + static_cast<size_t>(M % (n_rows - M)) * K, y, M, S));
             sync();
             if (std::memcmp(want.data(), download(y, cells).data(), cells * 4) != 0)
