@@ -302,6 +302,17 @@ bool Ds41Tp4Runtime::init_tp3_moe_2wave(std::string* err_out) {
         } else if (!check_cuda(e, "prepare_mesh3_redasync_kernels", err_out)) {
             return false;
         }
+        if (missing == nullptr && c1_opts.redasync_fast_m8 != 0u) {
+            const cudaError_t e2 = lpt::prepare_mesh3_redasync_fast_m8_kernels(c1_opts.redasync_fast_m8);
+            if (e2 == cudaErrorInvalidConfiguration) {
+                (void)cudaGetLastError();
+                std::fprintf(stderr,
+                    "[ds41_tp4] rank=%d DS41_MOE_REDASYNC_FAST_M8: fallback to 0 on 2-wave (< 3 CTAs/SM); keeping 2-wave active\n",
+                    rank);
+            } else if (!check_cuda(e2, "prepare_mesh3_redasync_fast_m8_kernels", err_out)) {
+                return false;
+            }
+        }
     }
     if (missing != nullptr) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: off, needs %s\n", rank, w2::kEnv, missing);

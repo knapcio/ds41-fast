@@ -20,6 +20,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace ds41;
@@ -207,7 +208,9 @@ void test_tp2_feature_policy() {
         CHECK(t1.offload.active && t1.offload.slot_bytes == (18ULL << 20) &&
               t1.offload.mdts_w13_chunks == 96u && t1.offload.mdts_w2_chunks == 48u &&
               t1.offload.min_layer_cap == 72u && t1.offload.default_avg_cap == 130u &&
-              t1.offload.default_prefill_chunk == 8192 && t1.default_prefill_chunk == 8192);
+              t1.offload.default_prefill_chunk == 16384 && t1.default_prefill_chunk == 16384);
+        // The specs are temporaries at most call sites, so a reference to their geometry would dangle.
+        static_assert(!std::is_reference_v<decltype(tp::NvmeOffloadSpec::for_world(2).blob_offsets())>);
         CHECK(p1.lmhead_g16 && p1.sampled_tree && p1.l20_ckpt && p1.c1_t1 && !p1.uses_rdma && p1.nvme_offload);
         CHECK(!p1.sharded_mhc && !p1.mhc_behind_ar && !p1.fused_mhc_epilogue);
 

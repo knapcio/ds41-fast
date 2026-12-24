@@ -123,7 +123,7 @@ struct TpTopologySpec {
     bool            nvme_offload          = false; // W in {1, 2}
     bool            default_lazy_vision   = false; // W in {1, 2}
     bool            default_z2b_mxfp8     = false; // W in {3, 4}
-    int             default_prefill_chunk = 16384; // 8192 (W=1), 16384 (W>=2)
+    int             default_prefill_chunk = 16384;
     const char*     engine_name           = "ds41-fast-sm121a-v0.6-tp1";
     NvmeOffloadSpec offload{};
     TpFeaturePolicy features{};
@@ -178,7 +178,7 @@ static_assert(TpTopologySpec::for_world(1).valid && !TpTopologySpec::for_world(1
               TpTopologySpec::for_world(1).nvme_offload && TpTopologySpec::for_world(1).inter_per_rank == kInter1 &&
               TpTopologySpec::for_world(1).local_heads(0) == kLocalHeads1 &&
               TpTopologySpec::for_world(1).vocab_rows(0) == kVocabRows1 &&
-              TpTopologySpec::for_world(1).default_prefill_chunk == 8192);
+              TpTopologySpec::for_world(1).default_prefill_chunk == 16384);
 static_assert(TpTopologySpec::for_world(2).valid && TpTopologySpec::for_world(2).uses_rdma &&
               TpTopologySpec::for_world(2).nvme_offload && TpTopologySpec::for_world(2).inter_per_rank == kInter2 &&
               TpTopologySpec::for_world(2).local_heads(0) == kLocalHeads2 &&

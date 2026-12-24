@@ -1,6 +1,6 @@
 # Running ds41-fast
 
-This guide builds the CUDA library and Rust frontend once, packs the model, and runs one server across three or four DGX Sparks. Only rank 0 listens for HTTP on `127.0.0.1:8199`. The other ranks run in worker mode.
+This guide builds the CUDA library and Rust frontend once, packs the model, and runs one server across one to four DGX Sparks. Only rank 0 listens for HTTP on `127.0.0.1:8199`. The other ranks run in worker mode.
 
 **Everything here applies to every topology**, unless a line says otherwise. Cables, addresses and limits are on the page of your topology:
 
@@ -9,6 +9,8 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | Four Sparks with a switch | [tp4.md](tp4.md) |
 | Four Sparks in a cable ring | [switchless-ring.md](switchless-ring.md) |
 | Three Sparks (experimental) | [tp3.md](tp3.md) |
+| Two Sparks | [tp2.md](tp2.md) |
+| One Spark | [tp1.md](tp1.md) |
 
 - **New install:** follow [From Hugging Face to the first request](#from-hugging-face-to-the-first-request).
 - **Already on an earlier version:** follow [Upgrading from an earlier version](#upgrading-from-an-earlier-version).
@@ -62,6 +64,8 @@ Clone the repository on **rank 0**, then run the build and deployment blocks in 
 git clone https://github.com/knapcio/ds41-fast.git
 cd ds41-fast
 ```
+
+**One or two Sparks:** do step 1 here, then follow [TP=1](tp1.md#pack-the-model) or [TP=2](tp2.md#pack-the-model), which have all other steps.
 
 Then name your Sparks in rank order. The number of hosts, `WORLD`, decides how the model is packed. The later blocks use both variables:
 
@@ -180,7 +184,7 @@ du -sh "$MODEL" "$PACK"
 
 ### 3. Distribute and verify each rank
 
-Rank 0 keeps the full pack. Each worker receives the same executable, shared library, tokenizer, Engram hash metadata and manifests, plus its own weights, both Engram tables and certified INT8 head. Use a fresh destination for each release.
+Rank 0 keeps the full pack. Each worker receives the same executable, shared library, tokenizer, Engram hash metadata and manifests, plus its own weights, both Engram tables and certified INT8 head. With one or two Sparks, every rank also needs its `rank<r>.experts.bin`, the file with the routed experts. A single Spark has nothing to copy. Use a fresh destination for each release.
 
 ```bash
 for ((r = 0; r < WORLD; r++)); do
@@ -188,6 +192,7 @@ for ((r = 0; r < WORLD; r++)); do
   files=(pack_manifest.json tokenizer.json engram_manifest.json cert_int8_manifest.json
          engram_hash_meta_1214.bin "rank$r.ds41" "engram_L1_rank$r.bin" "engram_L14_rank$r.bin"
          "ds41_cert_int8_head_rank$r.bin")
+  if (( WORLD <= 2 )); then files+=("rank$r.experts.bin"); fi   # one and two Sparks only
   (cd "$PACK" && sha256sum "${files[@]}") > "receipts/rank$r.sha256"
   if (( r > 0 )); then
     ssh "$host" "mkdir -p ds41-run models/ds41-pack-tp$WORLD"
@@ -208,12 +213,14 @@ Copy the template once and set `DS41_HOSTS`, `DS41_PEERS` and `DS41_VERBS`. What
 | [Four in a ring](switchless-ring.md#configure-and-launch) | Management-LAN addresses | Leave as it is | `DS41_SPARKNET_MAP` in `DS41_ENV` |
 | [Three in a ring](tp3.md#settings) | Management-LAN addresses | Four devices | |
 | [Three, switched](tp3.md#behind-a-switch) | RoCE addresses | Two devices | `DS41_TP3_SWITCHED=1` |
+| [Two, one cable](tp2.md#configure-and-start) | Cable or management-LAN addresses | Two devices, four with a second cable | |
+| [One](tp1.md#configure-and-start) | None | None | |
 
-The engine uses the first GID index for both devices of a cable. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`, and rank 0 also its control listeners. The number of `DS41_HOSTS` selects three or four ranks.
+The engine uses the first GID index for both devices of a cable. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`, and rank 0 also its control listeners. The number of `DS41_HOSTS` selects the number of ranks.
 
 ```bash
 example=scripts/cluster.conf.example
-if (( WORLD == 3 )); then example=scripts/cluster3.conf.example; fi
+if (( WORLD < 4 )); then example=scripts/cluster$WORLD.conf.example; fi
 if [[ ! -e cluster.conf ]]; then cp "$example" cluster.conf; fi
 "${EDITOR:-vi}" cluster.conf
 scripts/cluster_start.sh --config cluster.conf --dry-run
@@ -259,6 +266,8 @@ Since **v0.10.1**, Native Vision is **on by default** (`0.00 MiB` extra weight R
 | External vision pack (rarely needed) | `--vision-pack FILE` | `DS41_VISION_PACK` | [vision.md](vision.md#external-vision-pack) |
 | GLP vector file | `--glp FILE` | `DS41_GLP_FILE` | [glp.md](glp.md) |
 | GLP strength, `0.0` to `8.0` | `--glp-alpha A` | `DS41_GLP_ALPHA` | [glp.md](glp.md) |
+| Serve stock + GLP together | `--glp-dual-model` | `DS41_GLP_DUAL_MODEL=1` | [glp.md](glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model) |
+| Custom GLP model ID (implies dual) | `--glp-model-name NAME` | `DS41_GLP_MODEL_NAME` | [glp.md](glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model) |
 
 ```bash
 # Disable Vision (text-only)
@@ -266,6 +275,9 @@ scripts/cluster_start.sh --config cluster.conf --no-vision
 
 # Steering, starting with the alpha 0 identity control
 scripts/cluster_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-alpha 0
+
+# Serve stock (deepseek-v4.1-flash-1214) and Weightless GLP (deepseek-v4.1-flash-1214-weightless) at once
+scripts/cluster_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-alpha 1.0 --glp-dual-model
 ```
 
 - Vision reserves a 211.30&nbsp;MiB workspace and adds 0.00&nbsp;MiB of weight RAM.
@@ -513,7 +525,7 @@ done
 ```
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
-- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'` (`-tp3` with three Sparks). The current engine still logs this v0.6 name, so it does not mean an old build is running.
+- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'` (`-tp3`, `-tp2` or `-tp1` with fewer Sparks). The current engine still logs this v0.6 name, so it does not mean an old build is running.
 - Check for the `kv_tokens` and `slots` of your config (`20971520` and `64` in the four-Spark example), `kv_packed_only=1`, `cert_int8=0ulp-g16` (`0ulp-on` with `DS41_LMHEAD_G16=0`) and the intended speculative depth. Compare the startup agreement values of all ranks. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.

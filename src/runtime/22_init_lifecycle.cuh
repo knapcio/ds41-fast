@@ -27,6 +27,8 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     mix(static_cast<uint64_t>(ds41::prefill_w1w3_p24d::env_w1w3_p43a()));
     h = ds41::prefill_p24a::fold_w2_decoupled_tx_startup_digest(
         h, ds41::prefill_p24a::env_w2_decoupled_tx_mode());
+    h = ds41::prefill_p24a::fold_w2_decoupled_tx_unified_startup_digest(
+        h, ds41::prefill_p24a::env_w2_decoupled_tx_unified());
     h = startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
                        cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks()), env_m1_p24b(), env_pp_fuse_p43b());
     // Fold all transport-critical prefill W2 overrides so no two ranks can diverge across
@@ -1159,10 +1161,10 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1 (two-stage 4-bit LM head, %d tokens, up to %d rows, %d warps per scan CTA)\n",
                      weights_->rank(), vocab_rows, max_rows, lmhead_g16_warps_);
     }
-    // DS41_DSPARK_HEAD_G16 (default 1): the drafter scans the coarse plane of the target head. Local to a rank:
+    // DS41_DSPARK_HEAD_G16: the drafter scans the coarse plane of the target head. Local to a rank:
     // the packets of the rollout keep their size, and every rank merges the same gathered bytes.
     dspark_head_g16_ = false;
-    if (ds41::dspark_g16::env_enabled() && weights_->has_dspark()) {
+    if (ds41::dspark_g16::env_enabled(weights_->world_size()) && weights_->has_dspark()) {
         const int vocab_local = weights_->lmhead_g16().vocab_local;
         const bool have_plane = lmhead_g16_enabled_ && vocab_local == weights_->head_weight().rows;
         const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&
@@ -1470,6 +1472,19 @@ bool Ds41Tp4Runtime::init(
                     fail_what = "prepare_m32_redasync_kernels";
                 }
             }
+            if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64) && c1_opts.redasync_fast_m8 != 0u) {
+                const cudaError_t fm8_err = ds41::decode_moe_lpt::prepare_m32_redasync_fast_m8_kernels(
+                    redasync_width, c1_opts.redasync_fast_m8);
+                if (fm8_err == cudaErrorInvalidConfiguration) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr,
+                        "[ds41_tp4] rank=%d DS41_MOE_REDASYNC_FAST_M8: fallback to 0 (< 3 CTAs/SM); keeping RedAsync active\n",
+                        weights_->rank());
+                } else if (fm8_err != cudaSuccess) {
+                    fail_err = fm8_err;
+                    fail_what = "prepare_m32_redasync_fast_m8_kernels";
+                }
+            }
             if (fail_err != cudaSuccess) {
                 if (pdl_ra_explicit || !is_recoverable_pdl_err(fail_err)) {
                     (void)check_cuda(fail_err, fail_what ? fail_what : "c1_moe_pdl_redasync init", err_out);
@@ -1634,6 +1649,19 @@ bool Ds41Tp4Runtime::init(
                          m32::kPdlMinM, m32::kMaxM, rp.known ? "" : " WARNING: value not recognised, off",
                          rp.mask != 0u && !ds41::decode_fused::decode_pdl_env_enabled() ? " WARNING: DS41_DECODE_PDL=0, inactive" : "");
         }
+    }
+    // DS41_MOE_REDASYNC_FAST_M8 (default 3 since v0.18.0): changes no output bit.
+    {
+        namespace m32 = ds41::m32_fast;
+        const auto& fm8 = m32::moe_redasync_fast_m8_snapshot();
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MOE_REDASYNC_FAST_M8=%u: w1w3=%d w2=%d at %d-%d rows%s%s\n",
+                     weights_->rank(), fm8.mask,
+                     (fm8.mask & m32::kFastM8W1W3) ? 1 : 0,
+                     (fm8.mask & m32::kFastM8W2) ? 1 : 0,
+                     m32::kMinM, m32::kMaxM64,
+                     fm8.known ? "" : " WARNING: value not recognised, off",
+                     fm8.mask != 0u && !(c1_moe_pdl_redasync_ && ds41::decode_moe_opt::decode_pdl_env_default())
+                         ? " WARNING: needs DS41_C1_MOE_PDL_REDASYNC and DS41_DECODE_PDL, inactive" : "");
     }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
     {
@@ -2463,22 +2491,21 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
     uint32_t total_slots = 0u;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
-        total_slots = tp2_stage_a::solve_auto_total_slots(
+        const tp2_stage_a::AutoSlotBudget own_budget{
             avail_mib, min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
-            offload_spec.min_layer_cap, default_avg_cap, cap_profile);
+            tp2_stage_a::kDefaultAutoHeadroomMiB, offload_spec.min_layer_cap, default_avg_cap};
+        std::array<tp2_stage_a::AutoSlotBudget, kWorldSize> budgets{};
+        budgets[0]       = own_budget;
+        int budget_ranks = 1;
         if (weights_->world_size() > 1 && comm_.allgather_host_small) {
-            const uint64_t local_total = total_slots;
-            std::array<uint64_t, kWorldSize> peer_totals{};
-            if (!comm_.allgather_host_small(&local_total, peer_totals.data(), sizeof(uint64_t), comm_seq_++)) {
+            budget_ranks = weights_->world_size();
+            if (!comm_.allgather_host_small(&own_budget, budgets.data(), sizeof(own_budget), comm_seq_++)) {
                 if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto cross-rank consensus allgather failed";
                 return false;
             }
-            for (int r = 0; r < weights_->world_size(); ++r) {
-                total_slots = static_cast<uint32_t>(
-                    std::min<uint64_t>(total_slots, peer_totals[static_cast<size_t>(r)]));
-            }
         }
+        total_slots = tp2_stage_a::solve_common_auto_total_slots(budgets.data(), budget_ranks, cap_profile);
         if (total_slots < ds41::tp2::kNumLayers) {
             if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto: not enough free RAM for one resident expert per layer";
             return false;
@@ -4493,6 +4520,7 @@ void Ds41Tp4Runtime::clear_glp() noexcept {
         d_glp_rsqrt_part_ = nullptr;
     }
     glp_enabled_ = false;
+    glp_step_active_ = true;
     glp_alpha_ = 0.0f;
     glp_hook_point_ = ds41::GlpHookPoint::PostLayerResidual;
     glp_cache_namespace_id_ = ds41::glp::kStockCacheNamespaceId;

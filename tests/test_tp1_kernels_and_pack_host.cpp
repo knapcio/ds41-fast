@@ -538,6 +538,13 @@ static void test_mode_b_slabs_and_registered_buffers() {
         CHECK(sa::resolve_tp2_staging_slots_for_mode(
                   tp2::PoolBackingMode::HybridCudaMallocHostNuma, "9999", w.world) == w.staging_max);
         CHECK(static_cast<uint64_t>(w.staging_max) * w.slot_bytes < (1ULL << 30));
+        // Mode B: the promotion records allow 100 slots, one slab of 18 MiB slots only 56.
+        for (const uint32_t asked : {1u, 56u, 57u, 100u, 9999u}) {
+            const uint32_t got = sa::resolve_tp2_staging_slots_for_mode(
+                tp2::PoolBackingMode::DirectHostNumaVmm, std::to_string(asked).c_str(), w.world);
+            CHECK(got == std::min({asked, w.split, tp2::kMaxInlinePromotions}));
+            CHECK(got * w.slot_bytes <= tp2::kMaxRegisteredBufBytes);
+        }
     }
     std::printf("[PASS] test_mode_b_slabs_and_registered_buffers\n");
 }

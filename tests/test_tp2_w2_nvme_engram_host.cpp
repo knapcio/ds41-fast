@@ -12,6 +12,7 @@
 // ============================================================================
 
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_prewarm.hpp"
 #include "ds41_engram_rowcache_4way.hpp"
 #include "ds41_engram_uring.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
@@ -26,7 +27,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
+#include <iterator>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -624,6 +628,38 @@ void test_suite_3_engram_rowcache_and_l14_lookahead() {
     ::unsetenv("DS41_ENGRAM_ROWCACHE_4WAY");
     for (int world = 1; world <= 4; ++world) {
         W2_CHECK(ds41::engram::engram_rowcache_4way_enabled_from_env(world) == (world <= 2));
+    }
+
+    // Its size never exceeds what the RAM floor leaves, with automatic and with explicit sizing.
+    {
+        namespace pw = ds41::engram_pw;
+        constexpr size_t kFloor = 3072u;
+        const auto size_of = [](size_t avail, const char* spec) {
+            const auto granted = pw::parse_engram_cache_mib_spec(spec, avail, true, 0u, kFloor, kFloor);
+            const size_t mib   = pw::rowcache_4way_mib(granted.cache_mib, granted.used_auto_mode);
+            W2_CHECK(mib <= granted.cache_mib && (mib == 0u || avail - mib >= kFloor));
+            return mib;
+        };
+        for (const char* spec : {"auto", "384", "2048"}) {
+            for (size_t avail = 1024u; avail <= 9000u; avail += 7u) (void)size_of(avail, spec);
+        }
+        W2_CHECK(size_of(3136u, "auto") == 64u);  // 64 MiB above the floor
+        W2_CHECK(size_of(3135u, "auto") == 0u);   // Too small for the 4-way cache
+        W2_CHECK(size_of(3072u, "384") == 0u);
+        W2_CHECK(size_of(3272u, "auto") == 192u); // Whole steps of 64 MiB
+        W2_CHECK(size_of(9000u, "auto") == 384u);
+        W2_CHECK(size_of(9000u, "2048") == 2048u);
+
+        // The cache itself stays inside its budget, too.
+        RowCacheConfig small{};
+        small.budget_bytes = pw::kRowCache4WayMinMiB << 20u;
+        EngramRowCache4Way tiny;
+        W2_CHECK(tiny.init(small) && tiny.capacity_rows() > 0u && tiny.total_memory_bytes() <= small.budget_bytes);
+
+        std::ifstream f("src/engine/07_engram_store.cuh");
+        const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        W2_CHECK(src.find("rowcache_4way_mib(cache_mb, cache_auto_res.used_auto_mode)") != std::string::npos);
+        W2_CHECK(src.find("hcfg.tier2_budget_bytes = cache_mb * 1024ull * 1024ull;") != std::string::npos);
     }
 
     // 3c. EngramHotCache wired to 4-way RowCache backend + 12-Layer (L2..L13) L14 Engram Lookahead!

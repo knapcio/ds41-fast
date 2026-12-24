@@ -153,7 +153,7 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 - **More memory for experts.** The vision weights are loaded when an image arrives and dropped after 60&nbsp;s without one. On Sparks without a desktop session, the engine also uses 1,968&nbsp;MiB of display memory that Linux does not count as RAM. If that memory is not available, the log says why, and the engine starts without it.
 - **Same output.** Which experts are in RAM decides how fast a token comes, never which token. The weights are the original ones, and a request gives the same output alone or next to others. The output is not expected to match that of one, three or four Sparks bit for bit, because each of them adds up a different number of partial sums.
 
-The [Engram tables](architecture.md) are read from the SSD in every topology. Here the cache for them is small, 384&nbsp;MiB per Spark.
+The [Engram tables](architecture.md) are read from the SSD in every topology. Here the cache for them is small, 384&nbsp;MiB per Spark or less.
 
 <a id="settings--tuning"></a>
 
@@ -163,7 +163,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 
 | Setting | Default on two Sparks | What it does |
 | :--- | :--- | :--- |
-| `DS41_TP2_AVG_CAP` | `252` | Memory for experts, in places of 9&nbsp;MiB per layer. Compact places fit 262 experts into it. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 6.5&nbsp;GiB; both Sparks then use the smaller result. If the value does not fit, the start stops and the message names one that does |
+| `DS41_TP2_AVG_CAP` | `252` | Memory for experts, in places of 9&nbsp;MiB per layer. Compact places fit 262 experts into it. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 6.5&nbsp;GiB; both Sparks then agree on a number that fits on both. If the value does not fit, the start stops and the message names one that does |
 | `DS41_TP2_SCALE_HYB` | `1` | Compact places. `0` keeps 9&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_TP2_LOOKAHEAD_MAX` | `{{DEFAULT_TP2_LOOKAHEAD_MAX}}` | Most experts to read ahead per layer, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
@@ -172,6 +172,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_DK_MIN_K` | `0` | Shortest draft with one or two active requests. `0` lets the engine skip drafts when they do not pay |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops late drafts that are unlikely to be used: below a probability of 0.20, more when many experts are missing. A number from `0` to `0.99` fixes the limit, `0` keeps all drafts |
 | `DS41_COPY_FIRST` | `1` | Drafts from the text of the conversation when the answer repeats it, without running the draft model |
+| `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
 | `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Places that each of the two prefill banks has for itself; it borrows 32 more from decoding. `32` gives waves of 64 experts for 432&nbsp;MiB more memory |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
@@ -180,7 +181,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights only when an image arrives. `0` keeps them in RAM. `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) sets how long they stay |
 | `DS41_VISION` | `1` | `0` turns images off and saves a 211&nbsp;MiB workspace |
-| `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables |
+| `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables. `auto` uses at most 384&nbsp;MiB. The cache never takes more than `DS41_ENGRAM_SAFETY_FLOOR_MIB` (`3072`) leaves free, so it can end up smaller. The log shows the final size |
 | `DS41_MIN_FREE_MIB` | `3072` | The launcher does not start, and its watchdog stops the engine, below this much free memory |
 
 `DS41_PORT`, `DS41_MAX_SLOTS`, `DS41_KV_TOKENS`, `DS41_MAX_MODEL_LEN`, `DS41_VISION` and `DS41_MIN_FREE_MIB` are lines of their own in `cluster.conf`. All others go into the `DS41_ENV=(...)` array, which must stay on one line. Change one setting at a time and compare with your own prompts. [tuning.md](tuning.md) lists the settings that all topologies share.

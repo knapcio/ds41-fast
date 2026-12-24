@@ -58,11 +58,11 @@ inline constexpr int      kMaxVmmBufs                = 4;
 inline constexpr int      kDefaultSlabPages          = 2048; // ~44.5 MiB packed (36 MiB comp_fp4 + 8.5 MiB idx_packed)
 inline constexpr int      kMinSlabPages              = 256;
 inline constexpr int      kMaxSlabPages              = 8192;
-inline constexpr int      kDefaultInitSlabs          = 4;    // ~178 MiB warm boot pool (~210K tokens)
-inline constexpr int      kDefaultMinSlabs           = 4;    // ~178 MiB steady-state floor (1 slab under acute pressure)
+inline constexpr int      kDefaultInitSlabs          = 8;    // ~356 MiB warm boot pool (~420K tokens; avoids first-32K..256K map stall)
+inline constexpr int      kDefaultMinSlabs           = 16;   // ~712 MiB steady-state floor (still shrinks to 1 slab under pressure)
 inline constexpr int      kDefaultHeadroomSlabs      = 2;    // ~89 MiB warm headroom ahead of active demand
 inline constexpr int      kDefaultShrinkHysteresis   = 4;    // avoid map/unmap thrash between consecutive requests
-inline constexpr int      kDefaultShrinkCooldownMs   = 2000;
+inline constexpr int      kDefaultShrinkCooldownMs   = 30000;
 inline constexpr uint64_t kDefaultPressureMarginMiB  = 1024ULL;
 inline constexpr int      kForkReservePages          = 64;   // covers F<=4 COW forks + partial tail copy + rollback
 inline constexpr uint32_t kMaxWireSlabs              = 16384u;

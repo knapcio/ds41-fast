@@ -1058,7 +1058,10 @@ inline bool plan_expert_read_sqes(
     return true;
 }
 
-// Largest merged read: ten experts of 9 MiB (W=2) or five of 18 MiB (W=1).
+// Largest merged read: ten experts of 9 MiB (W=2) or five of 18 MiB (W=1). This bounds one SQE, not what is in
+// flight. The merged reads of a prefill bank are submitted together: with the default bank sizes up to 432 MiB (24
+// slots of 18 MiB) at W=1 and 360 MiB (40 slots of 9 MiB) at W=2. The arbiter counts such a bank as at most 14 MiB
+// (kMaxInflightMdts minus the Engram reserve), so its 96 MiB ceiling does not cover prefill banks.
 inline constexpr uint64_t kMaxCoalescedSqeBytes = kBlkMqMaxInflightBytes;
 static_assert(kMaxCoalescedSqeBytes <= kMaxSqeBytes);
 
