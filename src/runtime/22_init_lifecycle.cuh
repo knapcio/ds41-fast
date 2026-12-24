@@ -2454,6 +2454,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // Before the budget: tp2_sweep_max_rows() depends on it. The layer-major encoder borrows its memory from the
     // contiguous slabs of mode A.
     tp1_lm_subs_ = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
+    tp2_pf_prof_.on = ds41::tp2::nvme_profile_env_enabled();
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
         tp2_pool_mode_, std::getenv("DS41_TP2_STAGING_SLOTS"), weights_->world_size());

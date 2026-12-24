@@ -993,7 +993,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 ds41::runtime::Ds41Tp4Runtime::StepGlpGuard step_glp_guard(&engine->tp4_runtime, step_glp_active);
                 const bool is_paired_32k = (fwd_flags & kFwdFlagPaired32k) != 0u;
                 const WirePaired32k wire_p32k = is_paired_32k ? engine->cluster.last_worker_paired_32k() : WirePaired32k{};
-                if (is_paired_32k) {
+                const ds41::tp1_lm::Group lm_group = engine->cluster.last_worker_layer_major().group;
+                if (lm_group.count > 0) {
+                    // The runtime starts all Engram reads of the group.
+                    if (!engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], lm_group.chunk_rows)) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                } else if (is_paired_32k) {
                     if (!engine->paired_32k_ready || !engine->tp4_runtime.paired_32k_scratch_ready() ||
                         !wire_p32k.valid(M)) {
                         std::fprintf(stderr,
@@ -1159,7 +1165,17 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 bool fwd_ok = false;
                 {
                     Tp2DecodeActiveScopeGuard tp2_dec_guard(engine, !is_prefill);
-                    fwd_ok = is_paired_32k
+                    fwd_ok = lm_group.count > 0
+                        ? engine->tp4_runtime.forward_tokens_tp1_layer_major(
+                              slot_ids.data(),
+                              token_ids.data(),
+                              positions.data(),
+                              lm_group,
+                              has_sp ? sample_params.data() : nullptr,
+                              &fout,
+                              &ferr,
+                              prompt_total_len)
+                        : is_paired_32k
                         ? engine->tp4_runtime.forward_tokens_paired_32k(
                               slot_ids.data(),
                               token_ids.data(),
@@ -1187,7 +1203,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     if (!fwd_ok) {
                         std::fprintf(stderr, "[ds41_engine] worker rank=%u %s failed: %s\n",
                                      engine->cfg.rank,
-                                     is_paired_32k ? "forward_tokens_paired_32k" : "forward_tokens",
+                                     lm_group.count > 0 ? "forward_tokens_tp1_layer_major"
+                                     : is_paired_32k    ? "forward_tokens_paired_32k" : "forward_tokens",
                                      ferr.c_str());
                     }
                     if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started) {
@@ -1203,7 +1220,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 } else {
                     pf_guard.mark_success_preserve_lookahead();
                 }
-                if (is_paired_32k) {
+                if (lm_group.count > 0) {
+                    const int last = lm_group.first(lm_group.count - 1);
+                    prime_hfd_after_prefill_forward_locked(engine, slot_ids.data() + last, positions.data() + last,
+                                                           lm_group.last_rows, prompt_total_len, fout);
+                } else if (is_paired_32k) {
                     prime_hfd_after_prefill_forward_locked(
                         engine, slot_ids.data() + wire_p32k.chunk0_tokens,
                         positions.data() + wire_p32k.chunk0_tokens,

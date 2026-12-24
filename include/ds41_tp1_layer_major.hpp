@@ -1,5 +1,5 @@
 #pragma once
-// One offloading rank: cold prefill of several chunks with one pass over the encoder experts.
+// One or two offloading ranks: cold prefill of several chunks with one pass over the encoder experts.
 //
 // Chunk after chunk, every chunk reads the cold experts of L0..L19 from the NVMe again. Here up to eight chunks of
 // one prompt go through the encoder layer by layer, and their MoE shares one wave sweep
@@ -9,10 +9,15 @@
 // What a chunk must keep while the others run lies in a frame. The frames are borrowed from the resident expert slots
 // of the last decoder layers, which no encoder layer reads. They go back before the first decoder layer computes.
 //
+// Two ranks split the rows of a chunk as forward_tokens() does (block sequence-parallel). A frame then holds the mHC
+// streams of the rows of its rank alone, and the experts of a chunk end in the same reduce-scatter as before, one
+// chunk after the other. Both ranks lend the same slots, because their caches hold the same experts.
+//
 // Plain C++17: the runtime and tests/test_tp1_layer_major_host.cpp run the same plan and the same order.
 
 #include "ds41_config.h"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,11 +40,13 @@ inline constexpr int kDecoderTailRows   = prefix_resume::kCedExactTrapRows;
 // ---------------------------------------------------------------------------------------------------------------------
 // Switches
 
-// DS41_TP1_LAYER_MAJOR (default 1) and DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS (2..8, default 4). 0 = off, which is the
-// only answer for more than one rank.
+inline constexpr int kMaxRanks = 2;
+
+// DS41_TP1_LAYER_MAJOR (one rank, default 1) or DS41_TP2_LAYER_MAJOR (two ranks, default 0), and for both
+// DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS (2..8, default 4). 0 = off, which is the only answer for more ranks.
 inline int max_subchunks(int world_size, const char* enable, const char* max_subs) noexcept {
-    if (world_size != 1) return 0;
-    if (enable && enable[0] != '\0' && std::atoi(enable) == 0) return 0;
+    if (world_size < 1 || world_size > kMaxRanks) return 0;
+    if (enable && enable[0] != '\0' ? std::atoi(enable) == 0 : world_size != 1) return 0;
     if (!max_subs || max_subs[0] == '\0') return kDefaultSubchunks;
     char* end = nullptr;
     const long v = std::strtol(max_subs, &end, 10);
@@ -48,7 +55,7 @@ inline int max_subchunks(int world_size, const char* enable, const char* max_sub
 }
 
 inline int max_subchunks_from_env(int world_size) noexcept {
-    return max_subchunks(world_size, std::getenv("DS41_TP1_LAYER_MAJOR"),
+    return max_subchunks(world_size, std::getenv(world_size == 1 ? "DS41_TP1_LAYER_MAJOR" : "DS41_TP2_LAYER_MAJOR"),
                          std::getenv("DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS"));
 }
 
@@ -69,7 +76,11 @@ struct Group {
 // kernels depend on the row count of a chunk. They may start at any position, also inside a page of compressed KV: the
 // writer then encodes the index keys of the chunk before it again, but an encoder layer that reads those keys also
 // writes them, so that chunk has read them already.
+//
+// No group depends on the number of ranks: kDecoderTailRows also keeps every chunk above the 1,024 rows per rank from
+// which on the sequence-parallel layers of two ranks use one set of mHC kernels.
 inline Group plan_group(int remaining, int chunk_rows, int max_subs) noexcept {
+    static_assert(kDecoderTailRows >= 1024 * kMaxRanks);
     if (max_subs < 2 || chunk_rows <= kDecoderTailRows || remaining <= chunk_rows) return {};
     const int full = std::min({remaining / chunk_rows, max_subs, kMaxSubchunks});
     const int rest = remaining - full * chunk_rows;
@@ -120,8 +131,13 @@ constexpr size_t row_bytes(int buffer) noexcept {
     }
 }
 
-constexpr size_t buffer_bytes(int buffer, int rows) noexcept {
-    const size_t padded = (static_cast<size_t>(rows) + 3u) / 4u * 4u;
+// Rows of a chunk that a buffer holds on each of `ranks` ranks.
+constexpr int buffer_rows(int buffer, int rows, int ranks) noexcept {
+    return buffer == kH4b ? static_cast<int>(tp::sp_stride(rows, ranks)) : rows;
+}
+
+constexpr size_t buffer_bytes(int buffer, int rows, int ranks = 1) noexcept {
+    const size_t padded = (static_cast<size_t>(buffer_rows(buffer, rows, ranks)) + 3u) / 4u * 4u;
     return (padded * row_bytes(buffer) + kBufferAlign - 1u) / kBufferAlign * kBufferAlign;
 }
 
@@ -157,15 +173,16 @@ constexpr uint32_t lendable_slots(uint32_t cap, uint32_t pinned) noexcept {
 // Places `frames` frames of `rows` rows. `lendable[l]` is the limit of layer l, 0 if it cannot lend. Every lender gives
 // about the same number of slots: the last slots of a layer hold its coldest experts at boot, so a small loan from each
 // layer costs less than a large one from few. No plan if the frames do not fit.
-inline Loan plan_loan(int frames, int rows, uint64_t slot_bytes, const std::array<uint32_t, kNumLayers>& lendable) {
-    if (frames < 1 || frames > kMaxSubchunks || rows <= 0 || slot_bytes == 0u) return {};
+inline Loan plan_loan(int frames, int rows, uint64_t slot_bytes, const std::array<uint32_t, kNumLayers>& lendable,
+                      int ranks = 1) {
+    if (frames < 1 || frames > kMaxSubchunks || rows <= 0 || slot_bytes == 0u || ranks < 1) return {};
     struct Piece { int frame, buffer; size_t bytes; };
     std::vector<Piece> pieces;
     size_t total = 0u;
     for (int f = 0; f < frames; ++f) {
         for (int b = 0; b < kNumBuffers; ++b) {
             if (!borrowed(f, b)) continue;
-            pieces.push_back({f, b, buffer_bytes(b, rows)});
+            pieces.push_back({f, b, buffer_bytes(b, rows, ranks)});
             total += pieces.back().bytes;
         }
     }
@@ -202,12 +219,21 @@ inline Loan plan_loan(int frames, int rows, uint64_t slot_bytes, const std::arra
 
 // The largest loan of at most `max_subs` frames, empty below two.
 inline Loan plan_largest_loan(int max_subs, int rows, uint64_t slot_bytes,
-                              const std::array<uint32_t, kNumLayers>& lendable) {
+                              const std::array<uint32_t, kNumLayers>& lendable, int ranks = 1) {
     for (int n = std::min(max_subs, kMaxSubchunks); n >= 2; --n) {
-        Loan loan = plan_loan(n, rows, slot_bytes, lendable);
+        Loan loan = plan_loan(n, rows, slot_bytes, lendable, ranks);
         if (loan.frames == n) return loan;
     }
     return {};
+}
+
+// What the ranks compare before they start: the group and the slots that it borrows. Never 0.
+inline uint64_t agreement_tag(const Group& g, int first_position, const Loan& loan) noexcept {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto add = [&h](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+    for (const int v : {g.count, g.chunk_rows, g.last_rows, first_position}) add(static_cast<uint64_t>(v));
+    for (const uint32_t n : loan.slots) add(n);
+    return h | 1u;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

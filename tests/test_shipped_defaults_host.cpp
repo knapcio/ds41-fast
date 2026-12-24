@@ -413,6 +413,7 @@ std::vector<Row> table() {
              using ds41::tp1_lm::max_subchunks_from_env;
              return b(max_subchunks_from_env(1) > 0 && max_subchunks_from_env(2) == 0 && max_subchunks_from_env(4) == 0);
          }},
+        {"DS41_TP2_LAYER_MAJOR", "0", kOptIn, [] { return b(ds41::tp1_lm::max_subchunks_from_env(2) > 0); }},
         {"DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "4", kValue, [] { return n(ds41::tp1_lm::max_subchunks_from_env(1)); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},

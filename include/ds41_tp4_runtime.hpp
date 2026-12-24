@@ -956,8 +956,10 @@ enum class RingArSite : uint32_t; // ds41_gpu_direct_ring.hpp
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -2873,9 +2875,9 @@ public:
         uint32_t prompt_total_len = 0
     );
 
-    // Several prefill chunks of one prompt with one pass over the encoder experts, on one offloading rank
-    // (ds41_tp1_layer_major.hpp, DS41_TP1_LAYER_MAJOR). The bits are those of forward_tokens() chunk by chunk, and that
-    // is also what runs if a gate says no.
+    // Several prefill chunks of one prompt with one pass over the encoder experts, on one or two offloading ranks
+    // (ds41_tp1_layer_major.hpp). The bits are those of forward_tokens() chunk by chunk, and that is also what runs if a
+    // gate of any rank says no. All ranks call it with the same group.
     // How many chunks of `chunk_rows` rows fit now, 0 = none.
     int tp1_layer_major_subchunks(int chunk_rows) const;
     bool forward_tokens_tp1_layer_major(
@@ -3851,6 +3853,7 @@ private:
         cudaStream_t stream,
         std::string* err_out
     );
+    bool run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out);
     bool run_sp_allgather_bytes(
         const void* d_in_quarter,
         void* d_out_full,
@@ -3967,8 +3970,23 @@ private:
         const LayerWeights* glp_fuse_next_lw = nullptr,
         bool* glp_fused_next_out = nullptr
     );
-    void launch_local_ffn_to_next(int layer_id, const LayerWeights& next_lw, int rows, const float* pre_mix,
-                                  __nv_bfloat16* h4_out);
+    // The rows of this rank in the buffers between the experts of one layer and the attention of the next.
+    struct FfnToNextRows {
+        const __nv_bfloat16* h4_b;
+        const float*         post;
+        const float*         comb;
+        const float*         pre_mix;
+        __nv_bfloat16*       h4_out;
+        float*               mixes;
+        __nv_bfloat16*       x_norm;
+        float*               rsqrt;
+        uint8_t*             act_fp8;
+        uint8_t*             act_scale;
+        int                  rows;
+        int                  class_rows; // picks the kernel, the same number on every rank
+    };
+    template <class Sub>
+    void launch_ffn_to_next(int layer_id, const LayerWeights& next_lw, const Sub* d_sub, const FfnToNextRows& v);
     bool run_kv_source_write(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -5523,6 +5541,43 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
     };
+    // DS41_TP2_PROFILE_NVME: where the encoder sweeps of one pass wait for the NVMe. One line behind layer 19.
+    struct Tp2SweepProfile {
+        bool     on = false;
+        uint64_t t_begin = 0, first_ns = 0, later_ns = 0, starved_ns = 0, bank_ns = 0;
+        int      rows = 0, sweeps = 0, active = 0, cold = 0, waves = 0;
+
+        uint64_t now() const noexcept {
+            return on ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count()) : 0ULL;
+        }
+        void begin(int layer, int m) noexcept {
+            if (!on || layer != 0) return;
+            *this = Tp2SweepProfile{};
+            on = true;
+            t_begin = now();
+            rows = m;
+        }
+        void sweep(int n_active, int n_cold, int n_waves) noexcept {
+            ++sweeps, active += n_active, cold += n_cold, waves += n_waves;
+        }
+        void read_wait(uint64_t t0, bool first, bool gpu_idle) noexcept {
+            if (!on) return;
+            const uint64_t ns = now() - t0;
+            (first ? first_ns : later_ns) += ns;
+            if (gpu_idle) starved_ns += ns;
+        }
+        void bank_wait(uint64_t t0) noexcept { bank_ns += now() - t0; }
+        void end(int layer, int rank) const noexcept {
+            if (!on || layer != 19 || rows == 0) return;
+            std::fprintf(stderr, "[ds41_pf_sweep] rank=%d rows=%d L0-19 %.0f ms: read wait first %.0f later %.0f (GPU idle at the "
+                         "end %.0f), bank wait %.0f; %d sweeps, active %d, cold %d, waves %d\n", rank, rows,
+                         static_cast<double>(now() - t_begin) / 1e6, static_cast<double>(first_ns) / 1e6,
+                         static_cast<double>(later_ns) / 1e6, static_cast<double>(starved_ns) / 1e6,
+                         static_cast<double>(bank_ns) / 1e6, sweeps, active, cold, waves);
+        }
+    } tp2_pf_prof_;
+
     // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared tail pass up to four
     // prompts.
     static constexpr int kTp2MaxPrefillChunks = std::max(ds41::tp2_tail::kMaxPrompts, ds41::tp1_lm::kMaxSubchunks);
@@ -5556,7 +5611,7 @@ private:
     // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
     bool tp2_quiesce_decode(std::string* err_out);
 
-    // Layer-major encoder of one rank, src/runtime/28c_tp1_layer_major.cuh.
+    // Layer-major encoder, src/runtime/28c_tp1_layer_major.cuh.
     struct Tp1LmFrame { // what one chunk keeps while the others run
         __nv_bfloat16* h4_b      = nullptr;
         float*         moe_out   = nullptr;
@@ -5581,7 +5636,10 @@ private:
                                   std::string* err_out);
     // Frame of the chunk whose attention runs. forward_single_layer_impl() then stops in front of the routed experts.
     const Tp1LmFrame* tp1_lm_frame_ = nullptr;
+    int      tp1_lm_layer_     = 0;    // its layer
+    bool     tp1_lm_has_shared(int layer) const noexcept;
     int      tp1_lm_subs_      = 0;    // most chunks of one sweep, 0 = off
+    bool     tp1_lm_split() const noexcept { return weights_->world_size() > 1; } // the ranks share the rows of a chunk
     uint64_t tp1_lm_fallbacks_ = 0ULL;
     bool     tp1_lm_logged_    = false;
 

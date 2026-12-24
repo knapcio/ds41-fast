@@ -36,7 +36,9 @@ bool Ds41Tp4Runtime::tp2_start_bank_read(int layer, std::vector<uint16_t> eids, 
         const uint64_t ob = tp2_prefill_ctrl_.expert_file_offset(l, b);
         return oa != ob ? oa < ob : a < b;
     });
+    const uint64_t t_bank = tp2_pf_prof_.now();
     if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[bank]), "tp2 wave wait bank", err_out)) return false;
+    tp2_pf_prof_.bank_wait(t_bank);
     if (tp2_prefill_ctrl_.start_eids_async(l, eids.data(), static_cast<uint32_t>(eids.size()),
                                            static_cast<uint32_t>(bank), handle)) {
         return true;
@@ -282,6 +284,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     }
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");
+    tp2_pf_prof_.begin(layer, rows);
+    tp2_pf_prof_.sweep(plan.total_active, plan.total_cold_to_fetch, static_cast<int>(plan.waves.size()));
     std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
     if (tp2_seeds_from(rows)) {
         const auto l = static_cast<uint32_t>(layer);
@@ -368,8 +372,13 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     const int num_waves = static_cast<int>(plan.waves.size());
     for (int w = 0; w < num_waves; ++w) {
         const int bank = first_bank ^ (w & 1), next = bank ^ 1;
+        const uint64_t t_read = tp2_pf_prof_.now();
         if (!tp2_prefill_ctrl_.finish_chunk_async(reads[static_cast<size_t>(bank)])) {
             return fail("TP=2 cold bank read failed");
+        }
+        if (tp2_pf_prof_.on) {
+            tp2_pf_prof_.read_wait(t_read, w == 0, cudaStreamQuery(stream_) == cudaSuccess);
+            (void)cudaGetLastError(); // "not ready" is no error
         }
         const bool started = w + 1 < num_waves
             ? tp2_start_bank_read(layer, plan.waves[static_cast<size_t>(w + 1)].cold_eids, next,
@@ -377,6 +386,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             : tp2_start_prestream(prestream_layer, next, err_out);
         if (!started || !run_wave(plan.waves[static_cast<size_t>(w)], bank, num_waves == 1)) return false;
     }
+    tp2_pf_prof_.end(layer, weights_->rank());
     drain_on_failure.rt = nullptr;
     return true;
 }
