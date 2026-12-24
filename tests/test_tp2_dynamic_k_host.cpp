@@ -705,6 +705,18 @@ void test_k0_probe_survives_knapsack() {
     std::array<int, 2> k{};
     CHECK(p.gov.reserve_probe_row(in.data(), k.data(), 2u, 32) == 0 && k[0] == 1 && k[1] == 0);
     CHECK(p.gov.digest_u64() != idle);
+
+    // An unlikely token falls under the dead-row threshold. The floor of one live draft keeps it for the probe.
+    ds41::tp2::DeadRowsTauConfig dead;
+    dead.enabled = true;
+    dead.tau = 0.20;
+    dead.nvme_slope_boost = 1.50; // the engine defaults
+    for (const float conf : {0.0f, 0.50f}) {
+        dead.min_live_drafts = 0u;
+        CHECK(ds41::tp2::compute_dead_rows_plan(1u, &conf, dead, 0.30).last_live_k == 0u);
+        dead.min_live_drafts = 1u;
+        CHECK(ds41::tp2::compute_dead_rows_plan(1u, &conf, dead, 0.30).last_live_k == 1u);
+    }
 }
 
 void test_engine_wiring_contracts() {
@@ -725,8 +737,20 @@ void test_engine_wiring_contracts() {
     CHECK(probe_at != std::string::npos);
     CHECK(e12.find("verify_limit = ds41::tp2::keep_inside_split_limit(") < probe_at);
     CHECK(e12.find("best_k = slot_k_caps[static_cast<size_t>(i)];") < probe_at);
-    CHECK(e12.find("target_ks = slot_k_caps;") > probe_at);
-    CHECK(e12.find("pruned_ks[i] = std::max(pruned_ks[i], 1);") != std::string::npos);
+    // `find() > probe_at` alone would also hold for a missing line (npos).
+    const auto after_probe = [&](const char* line) {
+        const size_t at = e12.find(line);
+        return at != std::string::npos && at > probe_at;
+    };
+    CHECK(!after_probe("no such line"));
+    CHECK(after_probe("target_ks = slot_k_caps;"));
+    // Exactly one row: no wide copy, no pruning, no dead row and no suffix chain for the probe
+    CHECK(after_probe("(adapt_wide_step && !is_tp2_probe(sds)"));
+    CHECK(after_probe("if (is_tp2_probe(dec_slots[i])) pruned_ks[i] = std::max(pruned_ks[i], 1);"));
+    CHECK(after_probe("if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);"));
+    CHECK(after_probe("if (is_tp2_probe(sds)) continue;"));
+    CHECK(after_probe("sds.k_slot = sds.k_neural + added;"));
+    CHECK(e12.find("if (is_tp2_probe(sds)) continue;") < e12.find("sds.k_slot = sds.k_neural + added;"));
     // CopyFirst probed BEFORE KnapsackKAllocator
     CHECK(e12.find("ks_in[idx].has_copy_draft   = has_copy_cand;") != std::string::npos);
     // Live deterministic p_cold fed to step_tree_cost_v2
