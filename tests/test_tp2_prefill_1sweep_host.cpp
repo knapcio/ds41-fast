@@ -964,6 +964,11 @@ static void test_wave_b3_layer_major_superchunk_planner() {
         CHECK(wl::parse_tp2_prefill_layer_major_env("1", false) == true);
         CHECK(wl::parse_tp2_prefill_layer_major_env("false", true) == false);
         CHECK(wl::parse_tp2_prefill_bank0_prestream_env("no", true) == false);
+        unsetenv("DS41_TP2_PREFILL_BANK0_PRESTREAM");
+        CHECK(!wl::env_tp2_prefill_bank0_prestream(1) && wl::env_tp2_prefill_bank0_prestream(2));
+        setenv("DS41_TP2_PREFILL_BANK0_PRESTREAM", "1", 1);
+        CHECK(wl::env_tp2_prefill_bank0_prestream(1));
+        unsetenv("DS41_TP2_PREFILL_BANK0_PRESTREAM");
 
         const auto sum64 = pf::plan_layer_major_superchunk_sweeps(65536u, 16384u, 0u, false);
         CHECK(sum64.valid && sum64.subchunks_per_superchunk == 4u && sum64.num_superchunk_sweeps == 1u);

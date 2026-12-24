@@ -89,8 +89,10 @@ inline bool parse_tp2_prefill_bank0_prestream_env(const char* raw, bool default_
     return parse_env_bool_flag(raw, default_val);
 }
 
-inline bool env_tp2_prefill_bank0_prestream() noexcept {
-    return parse_tp2_prefill_bank0_prestream_env(std::getenv("DS41_TP2_PREFILL_BANK0_PRESTREAM"), true);
+// Off by default on one node: its slots hold a third of the experts, so reading all the others costs more than
+// knowing the first bank before routing saves.
+inline bool env_tp2_prefill_bank0_prestream(int world_size) noexcept {
+    return parse_tp2_prefill_bank0_prestream_env(std::getenv("DS41_TP2_PREFILL_BANK0_PRESTREAM"), world_size != 1);
 }
 
 // What the 32K layer-major encoder needs before the scheduler may offer it a pair of 16K chunks. Both ranks vote

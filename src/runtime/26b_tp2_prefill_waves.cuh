@@ -47,7 +47,7 @@ bool Ds41Tp4Runtime::tp2_start_bank_read(int layer, std::vector<uint16_t> eids, 
 
 // Reads every cold expert of `layer` in bulk for a sweep of `rows` rows? Then its reads are known before routing.
 bool Ds41Tp4Runtime::tp2_bulk_cold(int layer, int rows) const noexcept {
-    return ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream() && !tp2_expb_byte_offsets_.empty() &&
+    return ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream(weights_->world_size()) && !tp2_expb_byte_offsets_.empty() &&
            ds41::tp2_wave_lm::use_bulk_cold(rows, layer);
 }
 

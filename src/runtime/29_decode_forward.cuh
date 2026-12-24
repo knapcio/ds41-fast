@@ -4468,7 +4468,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             tp2_agree = ds41::paired_32k::fold_u64_fnv1a(tp2_agree, static_cast<uint64_t>(tp2_prefill_bank_slots_));
             tp2_agree = ds41::paired_32k::fold_u64_fnv1a(tp2_agree, use_enc_cqsp64 ? 1ULL : 0ULL);
             tp2_agree = ds41::paired_32k::fold_u64_fnv1a(
-                tp2_agree, ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream() ? 1ULL : 0ULL);
+                tp2_agree, ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream(weights_->world_size()) ? 1ULL : 0ULL);
             if (tp2_agree == 0ULL) tp2_agree = 1ULL;
 
             // Trap 1: Early TP=2 vote & return strictly BEFORE TP=4 p32k_scratch_ready_ checks!

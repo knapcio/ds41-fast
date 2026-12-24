@@ -30,5 +30,5 @@ DS41_VISION=1
 # CUDA Graph decode, adaptive Dynamic-K & NVMe-aware dead-rows TAU, instant warm prefix continuation,
 # 384 MiB 4-way Engram cache, disable duplicate Z2B GPU copy, and cap glibc malloc arenas to prevent multi-GiB ARM64 heap bloat.
 # DS41_TP2_AVG_CAP=auto fills the RAM that is free at boot, minus a reserve, instead of a fixed number. Both nodes then
-# use the smaller of the two results.
+# use one number that fits on each of them.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=384 DS41_TP2_AVG_CAP=252 DS41_TP2_CUDA_GRAPH=1 DS41_PREFIX_MICRO_CONT=1 DS41_Z2B_MXFP8=0 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072)
