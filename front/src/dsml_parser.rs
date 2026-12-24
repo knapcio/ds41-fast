@@ -8,6 +8,8 @@
 //!     [`MarkedText`] carries those positions from the token decoder through the stop filter.
 //!  3. NEVER emits truncated/unclosed `<｜DSML｜ invoke>` in either full or streaming
 //!     mode -> 100% exact parity on both valid and truncated completions!
+//!  4. Without tools (`parse_tools == false`) a generated `<｜DSML｜ calls>` block is neither a tool
+//!     call nor visible text: it is dropped, identically in full and streaming mode.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolParam {
@@ -179,23 +181,16 @@ fn split_thinking(raw: &MarkedText, thinking_prefilled: bool) -> (&str, usize) {
 }
 
 pub fn parse_completion(raw: &MarkedText, thinking_prefilled: bool, parse_tools: bool) -> ParsedCompletion {
-    if parse_tools {
-        return parse_dsml(raw, thinking_prefilled);
+    let mut parsed = parse_dsml(raw, thinking_prefilled);
+    if !parse_tools {
+        parsed.tool_calls.clear();
+        parsed.truncated_tool_call = false;
+        parsed.segments.clear();
+        if !parsed.content.is_empty() {
+            parsed.segments.push(ContentSegment::Text(parsed.content.clone()));
+        }
     }
-    let (reasoning_slice, start) = split_thinking(raw, thinking_prefilled);
-    let content = raw.text[start..].trim().to_string();
-    let segments = if content.is_empty() {
-        Vec::new()
-    } else {
-        vec![ContentSegment::Text(content.clone())]
-    };
-    ParsedCompletion {
-        reasoning: reasoning_slice.to_string(),
-        content,
-        tool_calls: Vec::new(),
-        segments,
-        truncated_tool_call: false,
-    }
+    parsed
 }
 
 fn push_full_prose_segment(
@@ -539,11 +534,11 @@ impl StreamingDsmlSseState {
     }
 
     pub fn completed_tool_calls(&self) -> usize {
-        self.completed_tool_calls
+        if self.parse_tools { self.completed_tool_calls } else { 0 }
     }
 
     pub fn had_truncated_tool_call(&self) -> bool {
-        self.truncated_tool_call
+        self.parse_tools && self.truncated_tool_call
     }
 
     fn emit_prose_segment(&mut self, text: &str, out: &mut Vec<StreamEvent>) {
@@ -572,6 +567,21 @@ impl StreamingDsmlSseState {
     }
 
     pub fn push<F>(
+        &mut self,
+        delta: &MarkedText,
+        is_done: bool,
+        format_non_string: &F,
+        out: &mut Vec<StreamEvent>,
+    ) where
+        F: Fn(&str) -> String,
+    {
+        self.advance(delta, is_done, format_non_string, out);
+        if !self.parse_tools {
+            out.retain(|ev| matches!(ev, StreamEvent::ReasoningDelta(_) | StreamEvent::TextDelta(_)));
+        }
+    }
+
+    fn advance<F>(
         &mut self,
         delta: &MarkedText,
         is_done: bool,
@@ -628,17 +638,6 @@ impl StreamingDsmlSseState {
                             push_coalesced_event(out, StreamEvent::ReasoningDelta(emit.to_string()));
                         }
                         self.buf.drain_to(cut);
-                    }
-                    break;
-                }
-
-                DsmlStreamPhase::Prose if !self.parse_tools => {
-                    if !self.buf.is_empty() {
-                        let text = std::mem::take(&mut self.buf).text;
-                        self.emit_prose_segment(&text, out);
-                    }
-                    if is_done {
-                        self.pending_ws.clear();
                     }
                     break;
                 }
