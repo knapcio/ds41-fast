@@ -1008,7 +1008,17 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
             h = mix(buf.data(), n * kEntry, h);
             if (n == 64 && kv.d_idx_k_packed_pool()) { // a partial page has undefined tail bytes
                 ok = ok && cudaMemcpy(ibuf.data(), kv.d_idx_k_packed_pool() + phys, ibuf.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
-                hi = mix(ibuf.data(), ibuf.size(), hi);
+                // Values, not bytes: large local chunks encode a key a second time, with another block scale.
+                const auto* pg = reinterpret_cast<const ds41::longctx::PackedIndexPage*>(ibuf.data());
+                float key[128];
+                for (int e = 0; e < 64; ++e) {
+                    for (int d = 0; d < 128; ++d) {
+                        // + 0.0f: -0 and +0 have the same value.
+                        key[d] = ds41::kv_layout::unpack_fp4(pg->values[e], d,
+                                                            std::ldexp(1.0f, int(pg->scales[e][d >> 5]) - 127)) + 0.0f;
+                    }
+                    hi = mix(key, sizeof(key), hi);
+                }
             }
             if (p % 32 == 31) { add(comp, h); add(idx, hi); } // running hash every 2,048 entries
         }
