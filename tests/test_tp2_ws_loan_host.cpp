@@ -34,11 +34,6 @@ void test_plan() {
     CHECK(ws::parse_mode("0", m) && m == ws::Mode::Off && ws::parse_mode("1", m) && m == ws::Mode::On);
     CHECK(ws::parse_mode("2", m) && m == ws::Mode::Check);
     for (const char* bad : {"3", "-1", "on", "11"}) CHECK(!ws::parse_mode(bad, m) && m == ws::Mode::Off);
-    CHECK(ws::keep_rows(nullptr) == 8192 && ws::keep_rows("0") == 512 && ws::keep_rows("4095") == 2048 && ws::keep_rows("99999") == 8192);
-    CHECK(ws::level_of(1, 8192) == 0u && ws::level_of(512, 8192) == 0u && ws::level_of(513, 8192) == 1u && ws::level_of(4096, 8192) == 3u);
-    CHECK(ws::level_of(8193, 8192) == ws::kLevels && ws::level_of(ws::kAllRows, 8192) == ws::kLevels);
-    CHECK(ws::level_of(512, 512) == 0u && ws::level_of(513, 512) == ws::kLevels && ws::level_of(2049, 2048) == ws::kLevels);
-
     const auto same = [](const std::vector<ws::Span>& a, const std::vector<ws::Span>& b) {
         return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const ws::Span& x, const ws::Span& y) {
             return x.begin == y.begin && x.end == y.end;
@@ -48,52 +43,56 @@ void test_plan() {
     CHECK(same(ws::gaps(100u, {{40u, 60u}, {0u, 10u}, {50u, 55u}, {20u, 20u}}), {{10u, 40u}, {60u, 100u}}));
     CHECK(same(ws::gaps(100u, {{0u, 30u}, {90u, 120u}}), {{30u, 90u}}) && ws::gaps(100u, {{0u, 100u}}).empty());
 
-    uintptr_t first = 0u;
-    CHECK(ws::slots_in(1u, 4096u + 3u * 8192u, 8192u, first) == 3u && first == 4096u);
-    CHECK(ws::slots_in(4096u, 5u * 8192u + 100u, 8192u, first) == 4u && first == 8192u);
-    CHECK(ws::slots_in(4096u, 4096u + 8191u, 8192u, first) == 0u && ws::slots_in(5000u, 5001u, 8192u, first) == 0u);
+    const auto cut = [](uintptr_t lo, uintptr_t hi, uint32_t n, uintptr_t first) {
+        const ws::Region r = ws::slots_in(lo, hi, 8192u);
+        return r.slots == n && (n == 0u || r.first == first);
+    };
+    CHECK(cut(1u, 4096u + 3u * 8192u, 3u, 4096u) && cut(4096u, 5u * 8192u + 100u, 4u, 8192u));
+    CHECK(cut(4096u, 4096u + 8191u, 0u, 0u) && cut(5000u, 5001u, 0u, 0u));
 
     const std::array<uint32_t, 4> base{10u, 20u, 30u, 383u}, target{14u, 20u, 29u, 384u};
     CHECK((ws::split_loan(base, target, 5u, 384u) == std::array<uint32_t, 4>{4u, 0u, 0u, 1u}));
     CHECK((ws::split_loan(base, target, 3u, 384u) == std::array<uint32_t, 4>{3u, 0u, 0u, 0u}));
     CHECK((ws::split_loan(base, target, 9u, 384u) == std::array<uint32_t, 4>{6u, 1u, 1u, 1u}));
 
-    // Lent after two small passes. A larger one takes back what it needs, and nothing is lent while it runs or waits.
+    // Lent after two small passes. A larger one takes all of it back, and nothing is lent while it runs or waits.
     ws::Owner o;
-    const auto small = [&](bool parked = false) { return o.next(0u, parked); };
-    CHECK(!o.lent() && small() == ws::Step::Keep && o.next(2u, false) == ws::Step::Keep && small() == ws::Step::Keep);
-    CHECK(small() == ws::Step::Lend && o.lent() && o.held == 0u && small() == ws::Step::Keep);
-    CHECK(o.next(2u, false) == ws::Step::TakeBack && o.lent() && o.held == 2u);
-    CHECK(o.next(1u, false) == ws::Step::Keep && o.next(2u, false) == ws::Step::Keep && o.held == 2u);
-    CHECK(o.next(3u, false) == ws::Step::TakeBack && o.held == 3u);
-    CHECK(small() == ws::Step::Keep && small() == ws::Step::Lend && o.held == 0u);
-    CHECK(o.next(ws::kLevels, false) == ws::Step::TakeBack && !o.lent());
+    const auto small = [&](bool parked = false) { return o.next(ws::kHeadRows, parked); };
+    CHECK(!o.lent && small() == ws::Step::Keep && o.next(ws::kHeadRows + 1, false) == ws::Step::Keep && small() == ws::Step::Keep);
+    CHECK(small() == ws::Step::Lend && o.lent && small() == ws::Step::Keep);
+    CHECK(o.next(ws::kHeadRows + 1, false) == ws::Step::TakeBack && !o.lent);
+    CHECK(o.next(ws::kAllRows, false) == ws::Step::Keep && small() == ws::Step::Keep && small() == ws::Step::Lend);
+    // A sliced prefill of 2,048 rows with decode steps in between: parked first, then its next part, then done.
+    CHECK(o.next(2048, false) == ws::Step::TakeBack);
     o.large = 1;
-    for (int i = 0; i < 5; ++i) CHECK(small() == ws::Step::Keep);
+    for (int i = 0; i < 5; ++i) CHECK(small(/*parked=*/true) == ws::Step::Keep && !o.lent);
+    for (int i = 0; i < 5; ++i) CHECK(small() == ws::Step::Keep && !o.lent);
     o.large = 0;
-    for (int i = 0; i < 5; ++i) CHECK(small(/*parked=*/true) == ws::Step::Keep);
+    for (int i = 0; i < 5; ++i) CHECK(small(/*parked=*/true) == ws::Step::Keep && !o.lent);
     CHECK(small() == ws::Step::Keep && small() == ws::Step::Lend);
 
-    // Two buffers of 20,000 and 300 rows. A slot has the highest level whose rows end before it.
-    ws::Plan plan;
-    constexpr size_t kRow = 1024u;
-    plan.add_rows(1u << 20, 20000u, kRow);
-    plan.add_rows(1u << 30, 300u, kRow);
-    CHECK(plan.tails.size() == 1u && plan.keep[4].size() == 2u);
+    // Two buffers of 20,000 and 300 rows. No slot reaches into the first rows or behind the end.
+    std::vector<ws::Span> tails;
+    constexpr size_t kRow = 1024u, kAt = 1u << 20, kKeep = ws::kHeadRows + ws::kPadRows;
+    ws::add_tail(tails, kAt, 20000u, kRow);
+    ws::add_tail(tails, 1u << 30, 300u, kRow);
+    CHECK(tails.size() == 1u);
     for (const uint64_t stride : {uint64_t{65536}, uint64_t{1000 * 4096}, uint64_t{40u << 20}}) {
-        std::vector<ws::Region> regions;
-        const auto slots = ws::cut_slots(plan, stride, regions);
-        const auto n = ws::count_levels(slots);
-        CHECK(slots.size() == (stride > (20u << 20) ? 0u : regions[0].slots) && n[0] == slots.size());
-        for (size_t i = 0; i < slots.size(); ++i) {
-            const uint64_t row = (slots[i].at - (1u << 20)) / kRow; // the first row under the slot
-            CHECK(slots[i].at % ws::kSlotAlign == 0u && slots[i].at + stride <= (1u << 20) + 20000u * kRow);
-            CHECK(row >= static_cast<uint64_t>(ws::kLevelRows[slots[i].level] + ws::kPadRows));
-            CHECK(slots[i].level + 1u == ws::kLevels || row < static_cast<uint64_t>(ws::kLevelRows[slots[i].level + 1u] + ws::kPadRows));
-            CHECK(i == 0u || slots[i].level <= slots[i - 1u].level);
-            for (size_t k = 0; k < ws::kLevels; ++k) CHECK((i < n[k]) == (slots[i].level >= k));
+        const auto regions = ws::cut_slots(tails, stride);
+        const uint32_t n = ws::count_slots(regions);
+        CHECK(n == (20000u - kKeep) * kRow / stride && regions.size() == (n > 0u ? 1u : 0u));
+        for (const ws::Region& g : regions) {
+            CHECK(g.first % ws::kSlotAlign == 0u && g.first >= kAt + kKeep * kRow && g.first + n * stride <= kAt + 20000u * kRow);
         }
     }
+
+    // One vote for the form of the slots and for the loan. A rank without slots to lend, or another pool mode, votes 0.
+    const uint64_t a = ws::slot_vote(true, 377u, 361u), b = ws::slot_vote(false, 380u, 360u), none = ws::slot_vote(true, 0u, 0u);
+    const auto both = [](uint64_t x, uint64_t y) { return std::array<uint64_t, 2>{x, y}; };
+    CHECK(none == 1ULL && ws::slot_vote(false, 0u, 0u) == 0ULL && ws::slot_vote(true, 70000u, 0u) == ((0xFFFFULL << 16) | 1ULL));
+    CHECK(ws::loan_slots_agreed(true, a, 2, both(a, b).data()) == 377u && ws::loan_slots_agreed(false, b, 2, both(a, b).data()) == 360u);
+    CHECK(ws::loan_slots_agreed(true, a, 2, both(a, none).data()) == 0u && ws::loan_slots_agreed(false, b, 2, both(none, b).data()) == 0u);
+    CHECK(ws::loan_slots_agreed(true, a, 1, nullptr) == 377u && ws::loan_slots_agreed(true, a, 2, nullptr) == 0u);
 }
 
 void test_arena() {
@@ -107,7 +106,7 @@ void test_arena() {
     };
     for (const size_t inter : {size_t{2304}, size_t{1152}}) {
         const auto full = ar::make_tp4_scratch_dims(16384u, 16u, 327680u, inter, inter, ds41::kHiddenSize);
-        for (const size_t rows : {size_t{512}, size_t{1024}, size_t{2560}}) {
+        for (const size_t rows : {static_cast<size_t>(ws::kHeadRows + ws::kPadRows), size_t{2560}}) {
             const auto few = ar::make_tp4_scratch_dims(rows, 16u, 327680u, inter, inter, ds41::kHiddenSize);
             std::vector<std::pair<size_t, size_t>> big, small;
             const size_t peak = measure(full, big);
@@ -172,10 +171,12 @@ struct Rank {
         }
     }
     void open(const std::array<uint32_t, kNumLayers>& loan) { CHECK(dir.expand_layer_caps(loan)); }
-    std::pair<size_t, size_t> close(const std::array<uint32_t, kNumLayers>& left = {}) {
+    std::pair<size_t, size_t> close() {
         std::vector<LoanMove> moves;
         std::vector<EvictedLoanSlot> gone;
-        CHECK(dir.reclaim_loans_keep_hot(left, moves, gone));
+        const uint64_t loaned = dir.total_loaned_slots();
+        CHECK(dir.reclaim_loans_keep_hot(moves, gone));
+        CHECK(moves.size() <= loaned && gone.size() <= loaned); // what it reserves before it changes anything
         for (const auto& ev : gone) CHECK(!dir.is_expert_resident(ev.layer, static_cast<uint16_t>(ev.expert_id)));
         for (const auto& mv : moves) {
             CHECK(mem[mv.layer][static_cast<uint32_t>(mv.from)] == mv.expert_id);
@@ -186,19 +187,16 @@ struct Rank {
         for (uint32_t l = 0u; l < kNumLayers; ++l) { // what is behind the caps now belongs to somebody else
             for (uint32_t s = dir.layer(l).effective_cap(); s < kNumExperts; ++s) mem[l][s] = kInvalidExpert;
         }
-        uint64_t want = 0ULL;
-        for (uint32_t n : left) want += n;
-        CHECK(dir.total_loaned_slots() == want);
+        CHECK(dir.total_loaned_slots() == 0ULL);
         return {moves.size(), gone.size()};
     }
 };
 
 void test_directory() {
-    std::array<uint32_t, kNumLayers> caps{}, loan{}, part{};
+    std::array<uint32_t, kNumLayers> caps{}, loan{};
     for (uint32_t l = 0u; l < kNumLayers; ++l) {
         caps[l] = 40u + l;
         loan[l] = l % 7u; // some layers get nothing
-        part[l] = loan[l] / 2u;
     }
     Rank a(caps), b(caps);
     std::mt19937 rng(7u);
@@ -227,16 +225,13 @@ void test_directory() {
         if (lent) {
             std::vector<uint32_t> before(kNumLayers);
             for (uint32_t l = 0u; l < kNumLayers; ++l) before[l] = a.residents(l);
-            for (const auto& left : {part, std::array<uint32_t, kNumLayers>{}}) { // in two steps
-                const auto n = a.close(left);
-                CHECK(n == b.close(left));
-                moved += n.first;
-                evicted += n.second;
-                for (uint32_t l = 0u; l < kNumLayers; ++l) {
-                    CHECK(a.residents(l) == std::min(before[l], caps[l] + left[l])); // no more than needed leave
-                    CHECK(a.dir.is_expert_resident(l, static_cast<uint16_t>((l * 11u) % kNumExperts)));
-                }
-                a.check();
+            const auto n = a.close();
+            CHECK(n == b.close());
+            moved += n.first;
+            evicted += n.second;
+            for (uint32_t l = 0u; l < kNumLayers; ++l) {
+                CHECK(a.residents(l) == std::min(before[l], caps[l])); // no more than needed leave
+                CHECK(a.dir.is_expert_resident(l, static_cast<uint16_t>((l * 11u) % kNumExperts)));
             }
         }
         a.check();
@@ -245,6 +240,15 @@ void test_directory() {
     }
     CHECK(moved > 0u && evicted > 0u);
     CHECK(misses_with < 2ULL * misses_without); // twice as many rounds had more slots
+
+    // New loan slots are empty, so they must not raise the number of rows that decode at once. 64 + 2 x 63 staging slots
+    // hold the 190 misses of 31 rows. With the loan in the count it would be 32 rows, which can miss 192 times.
+    caps.fill(192u);
+    loan.fill(5u);
+    Rank c(caps);
+    c.open(loan);
+    const auto rows = [](uint32_t cap) { return sa::split_decode_row_limit(cap, 64u, true, 190u); };
+    CHECK(c.dir.min_layer_cap() == 197u && c.dir.min_layer_base_cap() == 192u && rows(192u) == 31u && rows(197u) == 32u);
 }
 
 void test_proxy(bool compact, bool compact_file) {
@@ -296,15 +300,13 @@ void test_proxy(bool compact, bool compact_file) {
         }
         return n;
     };
-    const auto close = [&](uint32_t& moved, uint32_t& evicted, uint32_t left = 0u) {
+    const auto close = [&](uint32_t& moved, uint32_t& evicted) {
         moved = 0u;
-        std::array<uint32_t, kNumLayers> loan{};
-        loan[L] = left;
-        CHECK(proxy.close_loan(loan, [&](uint8_t* dst, const uint8_t* src) {
+        CHECK(proxy.close_loan([&](uint8_t* dst, const uint8_t* src) {
             std::memcpy(dst, src, stride);
             ++moved;
         }, &evicted));
-        for (uint32_t i = left; i < kLoan; ++i) std::fill_n(slots[i], stride, uint8_t{0xA5}); // the prefill writes over them
+        for (uint32_t i = 0u; i < kLoan; ++i) std::fill_n(slots[i], stride, uint8_t{0xA5}); // the prefill writes over them
     };
     CHECK(check_all(kCap) == kCap);
     uint32_t moved = 9u, evicted = 9u;
@@ -324,16 +326,11 @@ void test_proxy(bool compact, bool compact_file) {
         std::array<uint32_t, kNumLayers> borrow{};
         borrow[L] = 2u;
         CHECK(!proxy.lend_resident_slots(borrow));
-        close(moved, evicted, 2u);
-        CHECK(moved == 1u && evicted == 1u && check_all(kCap + 2u) == kCap + 2u);
-        CHECK(!proxy.lend_resident_slots(borrow));
-        close(moved, evicted, 2u);
-        CHECK(moved == 0u && evicted == 0u);
-        if (round % 2u == 1u) { // lent again before the rest is taken back: the new slot is empty
-            CHECK(proxy.open_loan() && check_all(kCap + kLoan) == kCap + 2u);
+        if (round % 2u == 1u) { // opened twice: nothing changes
+            CHECK(proxy.open_loan() && check_all(kCap + kLoan) == kCap + kLoan);
         }
         close(moved, evicted);
-        CHECK(moved == 2u && evicted == 2u && check_all(kCap) == kCap);
+        CHECK(moved == kLoan && evicted == kLoan && check_all(kCap) == kCap);
         for (uint16_t i = 0u; i < kLoan; ++i) CHECK(cache.layer(L).is_resident(static_cast<uint16_t>(e0 + i)));
         read({static_cast<uint16_t>(e0 + 5u)});
         CHECK(check_all(kCap) == kCap);

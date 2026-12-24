@@ -434,6 +434,11 @@ bool Ds41Tp4Runtime::prefill_slice_point(
             if (!rt->prefill_slice_abandoning_ && rt->comm_.check_fault) (void)rt->comm_.check_fault();
         }
     } fail_guard{this, true};
+    // The parking area and the rows that stay in place must not hold experts (DS41_TP2_WS_LOAN).
+    if (tp2_ws_owner_.lent) {
+        if (err_out) *err_out = "a prefill slice of " + std::to_string(M) + " rows found the workspace lent";
+        return false;
+    }
     if (!ensure_prefill_slice_events(err_out)) return false;
     if (!prefill_join_streams_to_main(err_out)) return false;
 

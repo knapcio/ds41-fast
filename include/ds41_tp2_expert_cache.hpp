@@ -1133,13 +1133,13 @@ public:
         return true;
     }
 
-    // Ends the loan but for the first `loan` slots and keeps the experts that decode needs most: the coldest residents
-    // leave the cache, in the order of the decode eviction and whatever slot they have, and those behind the new cap
-    // move into the free slots below it.
-    bool reclaim_loan_keep_hot(uint32_t loan, std::vector<LoanMove>& moves, std::vector<EvictedLoanSlot>& out_evicted) {
+    // Ends the loan and keeps the experts that decode needs most: the coldest residents leave the cache, in the order of
+    // the decode eviction and whatever slot they have, and those in loan slots move into the free base slots. Adds at
+    // most loaned_cap() entries to each list.
+    bool reclaim_loan_keep_hot(std::vector<LoanMove>& moves, std::vector<EvictedLoanSlot>& out_evicted) {
         if (has_pending_ || lent_cap_ != 0u) return false;
-        if (loaned_cap_ <= loan) return true;
-        const uint32_t cap = effective_cap(), new_cap = base_cap_ + loan;
+        if (loaned_cap_ == 0u) return true;
+        const uint32_t cap = effective_cap(), new_cap = base_cap_;
         uint32_t residents = 0u;
         for (uint32_t s = pin_count_; s < cap; ++s) residents += eid_of_slot_[s] != kInvalidExpert;
         const std::array<uint8_t, kNumExperts> none{};
@@ -1181,7 +1181,7 @@ public:
             lfu_score_[to]   = lfu_score_[s];
             clear(s);
         }
-        loaned_cap_ = loan;
+        loaned_cap_ = 0u;
         return true;
     }
 
@@ -2342,6 +2342,12 @@ public:
     uint64_t                     startup_digest_u64() const noexcept { return startup_digest_; }
     const LayerOrderTable&       preload_order() const noexcept { return preload_order_; }
 
+    uint32_t min_layer_base_cap() const noexcept { // without loan slots
+        uint32_t mn = kNumExperts;
+        for (const auto& layer : layers_) mn = std::min(mn, layer.base_cap());
+        return mn;
+    }
+
     uint32_t min_layer_cap() const noexcept {
         uint32_t mn = kNumExperts;
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
@@ -2584,16 +2590,18 @@ public:
         return true;
     }
 
-    // Ends every loan but for the first `loan` slots of a layer (Tp2LayerDirectory::reclaim_loan_keep_hot), all layers
-    // or none.
-    bool reclaim_loans_keep_hot(const std::array<uint32_t, kNumLayers>& loan, std::vector<LoanMove>& moves,
-                                std::vector<EvictedLoanSlot>& out_evicted) {
+    // Ends every loan (Tp2LayerDirectory::reclaim_loan_keep_hot), all layers or none.
+    bool reclaim_loans_keep_hot(std::vector<LoanMove>& moves, std::vector<EvictedLoanSlot>& out_evicted) {
         if (!initialized_ || has_global_pool_) return false;
         for (const auto& layer : layers_) {
             if (layer.has_pending() || layer.lent_cap() != 0u) return false;
         }
+        // Room for everything first, so that no exception stops this halfway.
+        const size_t most = static_cast<size_t>(total_loaned_slots());
+        moves.reserve(moves.size() + most);
+        out_evicted.reserve(out_evicted.size() + most);
         bool ok = true;
-        for (uint32_t l = 0u; l < kNumLayers; ++l) ok = layers_[l].reclaim_loan_keep_hot(loan[l], moves, out_evicted) && ok;
+        for (auto& layer : layers_) ok = layer.reclaim_loan_keep_hot(moves, out_evicted) && ok;
         return ok;
     }
 

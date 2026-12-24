@@ -532,18 +532,17 @@ bool Ds41Tp4Runtime::init(
     // Scratch with one entry per row. With DS41_TP2_WS_LOAN=1 the memory behind the first rows also holds expert slots
     // (ds41_tp2_ws_loan.hpp).
     tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
-    tp2_ws_plan_ = {};
+    tp2_ws_tails_.clear();
     if (!ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), tp2_ws_mode_)) {
         if (err_out) *err_out = "DS41_TP2_WS_LOAN must be 0, 1 or 2";
         destroy();
         return false;
     }
     if (!tp2_offload_planned) tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
-    tp2_ws_keep_rows_ = ds41::tp2_ws::keep_rows(std::getenv("DS41_TP2_WS_LOAN_KEEP_ROWS"));
     const bool ws_loan = tp2_ws_mode_ != ds41::tp2_ws::Mode::Off;
     const auto alloc_rows = [&](auto&& alloc, auto** ptr, size_t rows, size_t row_bytes, const char* tag) {
         if (!alloc(ptr, rows * row_bytes, tag)) return false;
-        if (ws_loan) tp2_ws_plan_.add_rows(reinterpret_cast<uintptr_t>(*ptr), rows, row_bytes);
+        if (ws_loan) ds41::tp2_ws::add_tail(tp2_ws_tails_, reinterpret_cast<uintptr_t>(*ptr), rows, row_bytes);
         return true;
     };
 
@@ -1019,29 +1018,23 @@ bool Ds41Tp4Runtime::init(
                 ? sa::c4_local_topk_bytes(static_cast<size_t>(max_M), sp_ranks())
                 : 0u;
             if (ws_loan) {
-                // The same buffers for a pass with the rows of each level: they keep that much from their start.
-                const uintptr_t at = reinterpret_cast<uintptr_t>(d_pf_scratch_arena_);
-                std::vector<ds41::tp2_ws::Span> first;
-                bool same = true;
-                for (size_t k = 0; same && k < ds41::tp2_ws::kLevels; ++k) {
-                    sa::RuntimeScratchDims few = sdims;
-                    few.max_m = few.max_m_pad4 = std::min(sdims.max_m, static_cast<size_t>(ds41::tp2_ws::kLevelRows[k] + ds41::tp2_ws::kPadRows));
-                    few.eng_chunk         = std::min(sdims.eng_chunk, few.max_m);
-                    few.moe_pair_out_rows = std::min(sdims.moe_pair_out_rows, ds41::moe_w2::pair_out_rows(
-                        inter_rank, few.max_m, static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H)));
-                    sa::RuntimeScratchPtrs<__nv_bfloat16, ds41::longctx::PackedIndexQuery> none{};
-                    std::vector<std::pair<size_t, size_t>> few_spans;
-                    sa::ScratchArena small{};
-                    small.spans = &few_spans;
-                    same = sa::bind_runtime_scratch_arena(small, few, none, alloc_z) && few_spans.size() == arena_spans.size();
-                    for (size_t i = 0; same && i < few_spans.size(); ++i) {
-                        const size_t from = arena_spans[i].first, to = from + few_spans[i].second;
-                        tp2_ws_plan_.keep[k].push_back({at + from, at + to});
-                        if (k == 0) first.push_back({from, to});
+                // The same buffers for a pass with few rows: each keeps that much from its start.
+                sa::RuntimeScratchDims few = sdims;
+                few.max_m = few.max_m_pad4 = std::min(sdims.max_m, static_cast<size_t>(ds41::tp2_ws::kHeadRows + ds41::tp2_ws::kPadRows));
+                few.eng_chunk         = std::min(sdims.eng_chunk, few.max_m);
+                few.moe_pair_out_rows = std::min(sdims.moe_pair_out_rows, ds41::moe_w2::pair_out_rows(
+                    inter_rank, few.max_m, static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H)));
+                sa::RuntimeScratchPtrs<__nv_bfloat16, ds41::longctx::PackedIndexQuery> none{};
+                std::vector<std::pair<size_t, size_t>> few_spans;
+                sa::ScratchArena small{};
+                small.spans = &few_spans;
+                if (sa::bind_runtime_scratch_arena(small, few, none, alloc_z) && few_spans.size() == arena_spans.size()) {
+                    std::vector<ds41::tp2_ws::Span> heads;
+                    for (size_t i = 0; i < few_spans.size(); ++i) {
+                        heads.push_back({arena_spans[i].first, arena_spans[i].first + few_spans[i].second});
                     }
-                }
-                if (same) {
-                    for (const auto& gap : ds41::tp2_ws::gaps(arena.peak, first)) tp2_ws_plan_.tails.push_back({at + gap.begin, at + gap.end});
+                    const uintptr_t at = reinterpret_cast<uintptr_t>(d_pf_scratch_arena_);
+                    for (const auto& gap : ds41::tp2_ws::gaps(arena.peak, heads)) tp2_ws_tails_.push_back({at + gap.begin, at + gap.end});
                 }
             }
             pf_scratch_arena_bytes_ = arena.peak;
@@ -2372,13 +2365,15 @@ bool Ds41Tp4Runtime::init_tp2_display_carveout(int cuda_device) noexcept {
 
 // Chooses the resident slot layout. A compact experts file has compact slots, always. With a raw file, compact slots
 // (`DS41_TP2_COMPACT_SLOTS`, default on) need Mode A and scales that fit for every expert. Two ranks must choose the
-// same one: the slot size sets the layer caps, and the two residency directories run in lockstep.
-bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, std::string* err_out) {
+// same one: the slot size sets the layer caps, and the two residency directories run in lockstep. The same vote gives the
+// number of loan slots of every rank (DS41_TP2_WS_LOAN).
+bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, std::string* err_out) {
     const auto  t0 = std::chrono::steady_clock::now();
     std::string why;
     uint64_t    local_ok  = 0ULL;
     uint32_t    pool_used = 0u; // wide-row pool bytes of the expert that needs most
     out_compact = false;
+    out_loan    = 0u;
     const auto layout       = ds41::tp2::compact_slot_layout(nvme_spec().blob_offsets());
     const bool compact_file = (tp2_expb_index_.hdr.flags & ds41::tp2::kExpbFlagCompact) != 0u;
     if (compact_file) {
@@ -2393,14 +2388,19 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
                                                   &pool_used)) {
         local_ok = 1ULL;
     }
+    const auto loan_slots = [&](uint64_t stride) { // the pool of Mode A alone can hold slots in other memory
+        return is_mode_a ? ds41::tp2_ws::count_slots(ds41::tp2_ws::cut_slots(tp2_ws_tails_, stride)) : 0u;
+    };
+    const uint64_t own_vote = ds41::tp2_ws::slot_vote(local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes));
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
-    if (can_vote && !comm_.allgather_host_small(&local_ok, votes.data(), sizeof(uint64_t), comm_seq_++)) {
+    if (can_vote && !comm_.allgather_host_small(&own_vote, votes.data(), sizeof(uint64_t), comm_seq_++)) {
         if (err_out) *err_out = "resident slot layout consensus allgather failed";
         return false;
     }
-    out_compact = tp2_stage_a::compact_slots_agreed(
-        local_ok != 0ULL, weights_->world_size(), can_vote ? votes.data() : nullptr);
+    const uint64_t* all = can_vote ? votes.data() : nullptr;
+    out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
+    out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }
@@ -2508,7 +2508,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const bool is_mode_a = (tp2_pool_mode_ == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
 
     bool compact_slots = false;
-    if (!resolve_tp2_compact_slots(is_mode_a, compact_slots, err_out)) {
+    uint32_t ws_loan_slots = 0u;
+    if (!resolve_tp2_compact_slots(is_mode_a, compact_slots, ws_loan_slots, err_out)) {
         return false;
     }
     // Before the budget: tp2_sweep_max_rows() depends on them. The layer-major encoder and the shared pass borrow their
@@ -2846,7 +2847,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
             tp2_pool_backing_.resident_layer_bases[l] = tp2_resident_cuda_ptrs_[l];
         }
-        if (!plan_tp2_ws_loan(caps, total_slots, cap_profile, resident_slot_bytes, err_out)) return false;
+        if (!plan_tp2_ws_loan(caps, total_slots, ws_loan_slots, cap_profile, resident_slot_bytes, err_out)) return false;
     } else {
         tp2_pool_backing_.demand_staging_buf_idx = tp2_stage_a::mode_b_staging_buf_idx(slot_bytes);
         tp2_pool_backing_.resident_is_device_mem = false;
@@ -4630,7 +4631,7 @@ void Ds41Tp4Runtime::destroy() {
     tp2_carveout_ptrs_.clear();
     tp2_carveout_probed_         = false;
     tp2_carveout_resident_bytes_ = 0ULL;
-    tp2_ws_plan_ = {};
+    tp2_ws_tails_.clear();
     initialized_ = false;
     owns_resources_ = false;
 }

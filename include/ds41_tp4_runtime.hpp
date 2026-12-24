@@ -659,7 +659,7 @@ inline void set_staging_agreement(ds41::tp2::Tp2ExpertCacheConfig& cfg, const ds
 inline bool compact_slots_agreed(bool local_ok, int world_size, const uint64_t* votes) noexcept {
     if (world_size <= 1) return local_ok;
     if (!local_ok || votes == nullptr) return false;
-    return std::all_of(votes, votes + world_size, [](uint64_t v) { return v != 0ULL; });
+    return std::all_of(votes, votes + world_size, [](uint64_t v) { return (v & 1ULL) != 0ULL; }); // tp2_ws::slot_vote
 }
 
 // Largest batch that decodes on the split hot/cold path; larger ones take the slower prefill bank path.
@@ -2639,14 +2639,15 @@ public:
     }
     bool  tp2_ewma_initialized() const noexcept { return tp2_ewma_.is_initialized(); }
     float tp2_ewma_cold_miss_rate() const noexcept { return tp2_ewma_.observed_rate_or_neg1(); }
+    // Without the loan slots: they are empty when they open, so a batch cannot count on them.
     uint32_t tp2_min_layer_cap() const noexcept {
-        return nvme_offload_active_ ? tp2_cache_dir_.min_layer_cap() : 0u;
+        return nvme_offload_active_ ? tp2_cache_dir_.min_layer_base_cap() : 0u;
     }
     // Rows up to which a decode batch runs on the split path (tp2_decode_split_eligible); 0 without offload.
     uint32_t tp2_split_decode_row_limit() const noexcept {
         if (!nvme_offload_active_) return 0u;
         return tp2_stage_a::split_decode_row_limit(
-            tp2_cache_dir_.min_layer_cap(), static_cast<uint32_t>(std::max(0, tp2_partials_max_m_)),
+            tp2_min_layer_cap(), static_cast<uint32_t>(std::max(0, tp2_partials_max_m_)),
             tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma,
             tp2_staging_slots_ + tp2_overflow_staging_slots_);
     }
@@ -5510,7 +5511,7 @@ private:
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);
-    bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, std::string* err_out);
+    bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, std::string* err_out);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
@@ -5634,28 +5635,26 @@ private:
     bool     tp1_lm_logged_    = false;
 
     // DS41_TP2_WS_LOAN: expert slots behind the heads of the scratch buffers, src/runtime/26c_tp2_ws_loan.cuh.
-    bool plan_tp2_ws_loan(const std::array<uint32_t, kNumLayers>& caps, uint32_t total_slots,
+    bool plan_tp2_ws_loan(const std::array<uint32_t, kNumLayers>& caps, uint32_t total_slots, uint32_t loan,
                           ds41::tp2_budget::CapProfile profile, uint64_t stride, std::string* err_out);
     bool tp2_ws_claim(int rows, std::string* err_out);
-    bool tp2_ws_take_back(int rows, uint64_t t0);
+    bool tp2_ws_take_back(uint64_t t0);
     bool tp2_ws_check();
     bool tp2_ws_sums(uint32_t n);
     uint64_t tp2_ws_sum(size_t i) const noexcept { return reinterpret_cast<uint64_t>(h_tp2_ws_ptrs_[2u * tp2_ws_slots_.size() + i]); }
     struct Tp2WsPass { // a pass with many rows: the workspace stays with it, also while a decode step runs inside
         ds41::tp2_ws::Owner& owner;
         const bool           large;
-        Tp2WsPass(Ds41Tp4Runtime& rt, int rows) noexcept : owner(rt.tp2_ws_owner_), large(rows > ds41::tp2_ws::kLevelRows[0]) { owner.large += large; }
+        Tp2WsPass(Ds41Tp4Runtime& rt, int rows) noexcept : owner(rt.tp2_ws_owner_), large(rows > ds41::tp2_ws::kHeadRows) { owner.large += large; }
         ~Tp2WsPass() { owner.large -= large; }
         Tp2WsPass(const Tp2WsPass&)            = delete;
         Tp2WsPass& operator=(const Tp2WsPass&) = delete;
     };
     ds41::tp2_ws::Mode                         tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
     ds41::tp2_ws::Owner                        tp2_ws_owner_{};
-    int                                        tp2_ws_keep_rows_ = 0; // a pass with more rows takes everything back
-    ds41::tp2_ws::Plan                         tp2_ws_plan_;          // what each scratch buffer keeps per level
-    std::vector<ds41::tp2_ws::Region>          tp2_ws_regions_;
-    std::vector<uint8_t*>                      tp2_ws_slots_;         // tp2_pool_backing_.loan_slots points into it
-    std::array<std::array<uint32_t, kNumLayers>, ds41::tp2_ws::kLevels + 1u> tp2_ws_layer_slots_{}; // left at each level
+    std::vector<ds41::tp2_ws::Span>            tp2_ws_tails_;     // the scratch memory behind the heads, addresses
+    std::vector<ds41::tp2_ws::Region>          tp2_ws_regions_;   // the slots in it
+    std::vector<uint8_t*>                      tp2_ws_slots_;     // tp2_pool_backing_.loan_slots points into it
     std::vector<std::pair<uint16_t, uint64_t>> tp2_ws_seen_;      // expert and sum per slot, for Mode::Check
     uint8_t**                                  h_tp2_ws_ptrs_ = nullptr; // slots for the kernels, then their sums
     uint64_t                                   tp2_ws_returns_ = 0ULL;

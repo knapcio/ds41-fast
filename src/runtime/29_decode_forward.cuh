@@ -433,7 +433,7 @@ void Ds41Tp4Runtime::log_new_faults() noexcept {
 
 #ifdef DS41_TEST_POISON
 void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
-    const size_t m = static_cast<size_t>(tp2_ws_owner_.lent() ? std::min(ds41::tp2_ws::kLevelRows[0], cfg_.max_batch_tokens) : cfg_.max_batch_tokens);
+    const size_t m = static_cast<size_t>(tp2_ws_owner_.lent ? std::min(ds41::tp2_ws::kHeadRows, cfg_.max_batch_tokens) : cfg_.max_batch_tokens);
     auto nan_fill = [&](void* p, size_t bytes) { if (p) (void)cudaMemsetAsync(p, 0xFF, bytes, stream_); };
     nan_fill(d_comp_latent_, m * kHeadDim * sizeof(__nv_bfloat16));
     nan_fill(d_comp_ckv_, m * kHeadDim * sizeof(float));

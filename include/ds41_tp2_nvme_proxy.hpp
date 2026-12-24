@@ -675,16 +675,16 @@ public:
         return cache_->expand_layer_caps(add);
     }
 
-    // Takes them back but for the first `loan` slots of a layer. The caller has waited for all decode requests and for
-    // every stream that uses resident slots. `move(dst, src)` names an expert that goes to another slot of its layer. The
-    // caller copies all of them before anything reads an expert.
+    // Takes them back. The caller has waited for all decode requests and for every stream that uses resident slots.
+    // `move(dst, src)` names an expert that goes to another slot of its layer. The caller copies all of them before
+    // anything reads an expert.
     template <typename MoveFn>
-    bool close_loan(const std::array<uint32_t, kNumLayers>& loan, MoveFn&& move, uint32_t* evicted = nullptr) {
+    bool close_loan(MoveFn&& move, uint32_t* evicted = nullptr) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (!initialized_ || is_faulted() || !split_table_) return false;
         std::vector<LoanMove>        moves;
         std::vector<EvictedLoanSlot> gone;
-        if (!cache_->reclaim_loans_keep_hot(loan, moves, gone)) return false;
+        if (!cache_->reclaim_loans_keep_hot(moves, gone)) return false;
         for (const auto& ev : gone) {
             const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
             split_table_->clear_hot(ev.layer, eid);

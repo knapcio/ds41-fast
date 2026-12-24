@@ -3,6 +3,9 @@
 #error "src/runtime/26c_tp2_ws_loan.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 
+// Work that does not claim the workspace (drafts, slot copies) stays in the rows that a sliced prefill leaves to it.
+static_assert(ds41::tp2_ws::kHeadRows == ds41::prefill_slice::kForeignRows);
+
 // One number per slot that changes with any of its words (DS41_TP2_WS_LOAN=2).
 static __global__ void rt_tp2_slot_sum_kernel(uint8_t* const* slots, uint64_t bytes, uint64_t* out) {
     const uint4* const p = reinterpret_cast<const uint4*>(slots[blockIdx.x]);
@@ -27,121 +30,89 @@ static __global__ void rt_tp2_slot_move_kernel(uint8_t* const* pairs, uint64_t b
     for (uint64_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 
-// Cuts the workspace into slots and shares them among the layers. All ranks use the same number of slots per level.
-bool Ds41Tp4Runtime::plan_tp2_ws_loan(const std::array<uint32_t, kNumLayers>& caps, uint32_t total_slots,
+// Cuts the workspace into slots and shares `loan` of them, which all ranks agreed on, among the layers.
+bool Ds41Tp4Runtime::plan_tp2_ws_loan(const std::array<uint32_t, kNumLayers>& caps, uint32_t total_slots, uint32_t loan,
                                       ds41::tp2_budget::CapProfile profile, uint64_t stride, std::string* err_out) {
     namespace ws = ds41::tp2_ws;
     tp2_ws_slots_.clear();
     tp2_ws_regions_.clear();
-    tp2_ws_layer_slots_ = {};
     tp2_pool_backing_.loan_count.fill(0u);
-    const auto slots = ws::cut_slots(tp2_ws_plan_, stride, tp2_ws_regions_);
-    struct Offer {
-        ws::LevelCounts slots;
-        int32_t         keep_rows;
-    };
-    const Offer own{ws::count_levels(slots), tp2_ws_keep_rows_};
-    std::array<Offer, kWorldSize> offers{};
-    offers[0] = own;
-    int ranks = 1;
-    if (weights_->world_size() > 1 && comm_.allgather_host_small) {
-        ranks = weights_->world_size();
-        if (!comm_.allgather_host_small(&own, offers.data(), sizeof(own), comm_seq_++)) {
-            if (err_out) *err_out = "DS41_TP2_WS_LOAN agreement failed";
-            return false;
-        }
-    }
-    ws::LevelCounts use{};
-    for (size_t k = 0; k < ws::kLevels; ++k) {
-        use[k] = kNumLayers * kNumRoutedExperts - total_slots;
-        for (int r = 0; r < ranks; ++r) {
-            const Offer& o = offers[static_cast<size_t>(r)];
-            use[k] = o.keep_rows == own.keep_rows ? std::min(use[k], o.slots[k]) : 0u;
-        }
-    }
-    if (use[0] == 0u) {
-        if (tp2_ws_mode_ != ws::Mode::Off) {
-            std::fprintf(stderr, "[ds41_tp2] rank=%d WARNING: DS41_TP2_WS_LOAN has no effect, this rank lends %u slots\n",
-                         weights_->rank(), own.slots[0]);
-        }
+    if (tp2_ws_mode_ == ws::Mode::Off) return true;
+    loan = std::min(loan, kNumLayers * kNumRoutedExperts - total_slots);
+    if (loan == 0u) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d WARNING: DS41_TP2_WS_LOAN has no effect, a rank has no slots to lend\n",
+                     weights_->rank());
         return true;
     }
+    tp2_ws_regions_ = ws::cut_slots(tp2_ws_tails_, stride);
+    for (const ws::Region& r : tp2_ws_regions_) {
+        for (uint32_t i = 0u; i < r.slots && tp2_ws_slots_.size() < loan; ++i) {
+            tp2_ws_slots_.push_back(reinterpret_cast<uint8_t*>(r.first + i * stride));
+        }
+    }
+    if (tp2_ws_slots_.size() != loan) {
+        if (err_out) *err_out = "DS41_TP2_WS_LOAN: the workspace has fewer slots than this rank has offered";
+        return false;
+    }
 
-    // From the level that stays longest to the first: each time the layers get what a budget of that size would give.
-    std::array<uint32_t, kNumLayers> have = caps;
-    std::array<std::vector<uint8_t*>, kNumLayers> of_layer;
-    uint32_t given = 0u;
-    for (size_t k = ws::kLevels; k-- > 0;) {
-        std::array<uint32_t, kNumLayers> target = have;
-        uint32_t lo = 0u, hi = 0u;
-        if (!tp2_stage_a::compute_stage_a_layer_caps_for_total(total_slots + use[k], target, lo, hi, nvme_spec().min_layer_cap, profile)) {
-            target = have;
-        }
-        const auto more = ws::split_loan(have, target, use[k] - given, static_cast<uint32_t>(kNumRoutedExperts));
-        for (size_t l = 0; l < more.size(); ++l) {
-            for (uint32_t i = 0u; i < more[l]; ++i) of_layer[l].push_back(reinterpret_cast<uint8_t*>(slots[given++].at));
-            have[l] += more[l];
-            tp2_ws_layer_slots_[k][l] = static_cast<uint32_t>(of_layer[l].size());
-        }
+    // The layers get what a budget with that many more slots would give them.
+    std::array<uint32_t, kNumLayers> target = caps;
+    uint32_t lo = 0u, hi = 0u;
+    if (!tp2_stage_a::compute_stage_a_layer_caps_for_total(total_slots + loan, target, lo, hi, nvme_spec().min_layer_cap, profile)) {
+        target = caps;
     }
-    for (const auto& s : of_layer) tp2_ws_slots_.insert(tp2_ws_slots_.end(), s.begin(), s.end());
+    tp2_pool_backing_.loan_begin = caps;
+    tp2_pool_backing_.loan_count = ws::split_loan(caps, target, loan, static_cast<uint32_t>(kNumRoutedExperts));
     size_t at = 0u;
-    for (size_t l = 0; l < of_layer.size(); ++l) {
-        tp2_pool_backing_.loan_begin[l] = caps[l];
-        tp2_pool_backing_.loan_count[l] = static_cast<uint32_t>(of_layer[l].size());
+    for (size_t l = 0; l < caps.size(); ++l) {
         tp2_pool_backing_.loan_slots[l] = tp2_ws_slots_.data() + at;
-        at += of_layer[l].size();
+        at += tp2_pool_backing_.loan_count[l];
     }
-    if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_ws_ptrs_), at * 4u * sizeof(uint8_t*), cudaHostAllocMapped),
+    if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_ws_ptrs_), loan * 4u * sizeof(uint8_t*), cudaHostAllocMapped),
                     "tp2 workspace loan slots", err_out)) {
         return false;
     }
-    std::string stay;
-    for (size_t k = 1; k < ws::kLevels && ws::kLevelRows[k] <= tp2_ws_keep_rows_; ++k) {
-        stay += (k > 1 ? ", " : ". Left at ") + std::to_string(ws::kLevelRows[k]) + ": " + std::to_string(use[k]);
-    }
     std::fprintf(stderr, "[ds41_tp2] rank=%d workspace loan on: %u more expert slots (%llu MiB) in the scratch buffers, for passes "
-                 "with up to %d rows%s%s\n", weights_->rank(), use[0], static_cast<unsigned long long>((use[0] * stride) >> 20),
-                 ws::kLevelRows[0], stay.c_str(), tp2_ws_mode_ == ws::Mode::Check ? " (checked before every pass)" : "");
+                 "with up to %d rows%s\n", weights_->rank(), loan, static_cast<unsigned long long>((loan * stride) >> 20),
+                 ws::kHeadRows, tp2_ws_mode_ == ws::Mode::Check ? " (checked before every pass)" : "");
     return true;
 }
 
-// Called first in every forward pass, on all ranks with the same rows.
+// Called first in every forward pass, on all ranks with the same rows. Work outside of one that needs more than the heads
+// of the scratch buffers calls it too.
 bool Ds41Tp4Runtime::tp2_ws_claim(int rows, std::string* err_out) {
     namespace ws = ds41::tp2_ws;
     if (tp2_ws_slots_.empty() || !nvme_offload_active_) return true;
     const bool     check = tp2_ws_mode_ == ws::Mode::Check;
-    const bool     lent  = tp2_ws_owner_.lent();
-    const ws::Step step  = tp2_ws_owner_.next(ws::level_of(rows, tp2_ws_keep_rows_), prefill_parked_);
+    const bool     lent  = tp2_ws_owner_.lent;
+    const ws::Step step  = tp2_ws_owner_.next(rows, prefill_parked_);
     if (step == ws::Step::Keep && !(check && lent)) return true;
 
-    // The proxy has answered every request, and no stream uses the buffers or the slots.
+    // The new owner is set. After a failure below, also an exception, no later pass may rely on it.
+    struct PoisonGuard {
+        Ds41Tp4Runtime* rt;
+        ~PoisonGuard() { if (rt) rt->poison_nvme_offload(); }
+    } guard{this};
+    // Behind this the proxy has answered every request, and no stream uses the buffers or the slots.
     const uint64_t t0 = ds41::tp2::steady_now_ns();
     if (!tp2_quiesce_decode(err_out)) return false;
-    if (!sync_all_streams_for_vmm_unmap()) {
-        if (err_out) *err_out = "GPU synchronization failed before the workspace changed hands";
+    if (!sync_all_streams_for_vmm_unmap() || (check && lent && !tp2_ws_check()) ||
+        (step == ws::Step::Lend && !tp2_proxy_.open_loan()) || (step == ws::Step::TakeBack && !tp2_ws_take_back(t0))) {
+        if (err_out) *err_out = "The prefill workspace could not change hands (DS41_TP2_WS_LOAN)";
         return false;
     }
-    bool ok = !(check && lent) || tp2_ws_check();
-    if (ok && step == ws::Step::Lend) ok = tp2_proxy_.open_loan();
-    if (ok && step == ws::Step::TakeBack) ok = tp2_ws_take_back(rows, t0);
-    if (ok && check && step != ws::Step::Keep) {
-        tp2_ws_seen_.assign(tp2_ws_slots_.size(), {});
-        ok = !tp2_ws_owner_.lent() || tp2_ws_check();
-    }
-    if (ok) return true;
-    poison_nvme_offload();
-    if (err_out) *err_out = "The prefill workspace could not change hands (DS41_TP2_WS_LOAN)";
-    return false;
+    if (check && step != ws::Step::Keep) tp2_ws_seen_.assign(tp2_ws_slots_.size(), {});
+    guard.rt = nullptr;
+    return true;
 }
 
-bool Ds41Tp4Runtime::tp2_ws_take_back(int rows, uint64_t t0) {
+bool Ds41Tp4Runtime::tp2_ws_take_back(uint64_t t0) {
     const uint64_t bytes  = tp2_pool_backing_.resident_slot_stride();
     const auto     blocks = static_cast<unsigned int>((bytes + kSlotMoveBlock - 1ULL) / kSlotMoveBlock);
     uint8_t**      d_ptrs = nullptr;
     uint32_t       moved = 0u, evicted = 0u;
     if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ptrs), h_tp2_ws_ptrs_, 0) != cudaSuccess ||
-        !tp2_proxy_.close_loan(tp2_ws_layer_slots_[tp2_ws_owner_.held], [&](uint8_t* dst, uint8_t* src) {
+        !tp2_proxy_.close_loan([&](uint8_t* dst, uint8_t* src) {
             h_tp2_ws_ptrs_[2u * moved]      = dst;
             h_tp2_ws_ptrs_[2u * moved + 1u] = src;
             ++moved;
@@ -162,10 +133,8 @@ bool Ds41Tp4Runtime::tp2_ws_take_back(int rows, uint64_t t0) {
     }
     const uint64_t n = ++tp2_ws_returns_;
     if ((n & (n - 1ULL)) == 0ULL) {
-        uint32_t left = 0u;
-        for (uint32_t s : tp2_ws_layer_slots_[tp2_ws_owner_.held]) left += s;
-        std::fprintf(stderr, "[ds41_tp2] rank=%d workspace loan %llu: %u slots left for a pass with %d rows, %u experts evicted, %u "
-                     "moved, %.1f ms\n", weights_->rank(), static_cast<unsigned long long>(n), left, rows, evicted, moved,
+        std::fprintf(stderr, "[ds41_tp2] rank=%d workspace loan %llu given back: %u experts evicted, %u moved, %.1f ms\n",
+                     weights_->rank(), static_cast<unsigned long long>(n), evicted, moved,
                      static_cast<double>(ds41::tp2::steady_now_ns() - t0) * 1e-6);
     }
     return true;

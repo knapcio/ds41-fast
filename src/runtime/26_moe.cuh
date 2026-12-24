@@ -564,7 +564,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     const bool enable_1sweep = (!env_1sweep || env_1sweep[0] == '\0') ? true : (std::atoi(env_1sweep) != 0);
     const auto tile_plan = ds41::tp2_split_moe::plan_tp2_prefill_w2_tiles(
         M, offload_spec.blob_offsets(),
-        (d_pf_scratch_arena_ != nullptr && !tp2_ws_owner_.lent()) ? pf_scratch_arena_bytes_ : 0u,
+        (d_pf_scratch_arena_ != nullptr && !tp2_ws_owner_.lent) ? pf_scratch_arena_bytes_ : 0u,
         layer_total_cold,
         tp2_partials_max_m_,
         enable_1sweep);
