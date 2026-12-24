@@ -503,7 +503,7 @@ static void test_exact_total_slot_residency() {
     };
     const auto own_total = [](const sa::AutoSlotBudget& b) { return sa::solve_common_auto_total_slots(&b, 1); };
     const auto entropy   = ds41::tp2_budget::CapProfile::Entropy;
-    const uint64_t compact_b = tp2::kCompactSlotStrideBytes;
+    const uint64_t compact_b = tp2::compact_slot_layout(1152u).stride_bytes;
     const uint32_t min_cap2  = ds41::tp::NvmeOffloadSpec::for_world(2).min_layer_cap;
     const auto     uneven    = budget_of(88602ULL, 2176ULL, compact_b, min_cap2);
     const auto     peer      = budget_of((10519ULL * compact_b + (1ULL << 20) - 1ULL) >> 20, 0ULL, compact_b, min_cap2);
@@ -519,7 +519,7 @@ static void test_exact_total_slot_residency() {
     // what it got before.
     for (const int world : {1, 2}) {
         const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world);
-        for (const uint64_t slot_b : {spec.slot_bytes, world == 2 ? compact_b : spec.slot_bytes}) {
+        for (const uint64_t slot_b : {spec.slot_bytes, world == 2 ? compact_b : tp2::compact_slot_layout(2304u).stride_bytes}) {
             for (uint32_t i = 0u; i < 60u; ++i) {
                 const auto a = budget_of(70000ULL + 331ULL * i, (i * 977ULL) % 6500ULL, slot_b, spec.min_layer_cap);
                 const auto b = budget_of(70000ULL + 331ULL * i + (i * 613ULL) % 1500ULL, (i * 1409ULL) % 6500ULL,
