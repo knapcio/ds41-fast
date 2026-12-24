@@ -120,6 +120,37 @@ ds41-serve --lib /path/to/libds41_fast.so \
   --glp-alpha 0.65
 ```
 
+## Serving Stock and Weightless GLP Simultaneously (`--glp-dual-model`)
+
+You can serve both the unsteered stock model and the Weightless GLP-steered model from a single engine instance at the same time — zero extra model weights, zero repacking, and `0-ULP` bit-exact stock outputs on normal requests.
+
+Pass `--glp-dual-model` (and optionally `--glp-model-name NAME`, which implies `--glp-dual-model`) together with `--glp`:
+
+```bash
+# Cluster launcher (also configurable via DS41_GLP_DUAL_MODEL=1 / DS41_GLP_MODEL_NAME in cluster.conf)
+scripts/cluster_start.sh --config cluster.conf \
+  --glp /path/to/vector.gguf --glp-alpha 1.0 --glp-dual-model
+
+# Direct ds41-serve on rank 0 (workers only need --glp / --glp-alpha)
+ds41-serve --lib /path/to/libds41_fast.so \
+  --rank 0 --world-size 4 \
+  --pack /path/to/rank0.ds41 \
+  --peers ... --verbs ... \
+  --glp /path/to/vector.gguf \
+  --glp-alpha 1.0 \
+  --glp-dual-model
+```
+
+- **`/v1/models` lists both models:**
+  1. `<model-name>` (default `deepseek-v4.1-flash-1214`) — runs with GLP **OFF** (`0-ULP` bit-identical to running without `--glp`, zero GLP kernels executed).
+  2. `<glp-model-name>` (default `<model-name>-weightless`, e.g. `deepseek-v4.1-flash-1214-weightless`) — runs with GLP **ON** (`0-ULP` bit-identical to single-model `--glp`).
+- **Routing:** Select the model via the `"model"` field on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. Unknown model IDs return HTTP `404` (`model_not_found`).
+- **Strict isolation & full speed:**
+  - Stock requests use `cache_namespace_id = 0` and steered requests use the GLP namespace ID, so prefix caches, prefix resume, in-flight prefix sharing, and NVMe KV L2 entries never mix between the two models.
+  - Decode CUDA Graphs are keyed by the step's GLP state (`glp_active`), keeping separate cached graphs for stock and steered steps with zero re-capture when alternating.
+  - When both stock and steered requests are active concurrently, the scheduler partitions steps by GLP class with fair round-robin alternation so every step is homogeneous across all ranks.
+- **Backwards compatibility:** Omitting `--glp-dual-model` and `--glp-model-name` preserves the single-model `--glp` behavior where `<model-name>` is steered.
+
 ### Safety checks
 
 - **Same vector everywhere.** The launcher compares the file's SHA-256 across all four hosts. At startup the ranks exchange `StartupAgreement`, which covers the enabled state, vector file and effective alpha. Any mismatch aborts before a request is admitted.

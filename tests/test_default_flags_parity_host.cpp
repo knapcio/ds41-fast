@@ -25,6 +25,8 @@
 #include "ds41_early_work.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_engram_p32k_double_buf.hpp"
+#include "ds41_engram_queue_lookahead.hpp"
 #include "ds41_force_prefill_fast.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hybrid_toprace.hpp"
@@ -37,13 +39,16 @@
 #include "ds41_multislot_sync.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_predraft_compact.hpp"
+#include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_profiled_budget.hpp"
+#include "ds41_ring4_opt.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
@@ -119,6 +124,8 @@ int main() {
         "DS41_ROUTER_SORT4",
         "DS41_TP3_ROUTER_ONE_WAVE",
         "DS41_ROUTER_SHARED_M32_PDL",
+        "DS41_MOE_REDASYNC_FAST_M8",
+        "DS41_RING4_WORMHOLE_PAIRED_RS",
         "DS41_BUDGET_FINISH_WEIGHT",
         "DS41_C1_K8_UNLOCK_TP3",
         "DS41_TP3_ROUTER_RANK2",
@@ -144,6 +151,9 @@ int main() {
         "DS41_TP3_WQB_FULL_L2PF",
         "DS41_DSPARK_WAIT_L2PF",
         "DS41_ENGRAM_QUEUE_LOOKAHEAD",
+        "DS41_ENGRAM_P32K_DOUBLE_BUF",
+        "DS41_W2_DECOUPLED_TX_UNIFIED",
+        "DS41_PREFILL_MULTI_PAIR_CMD",
         "DS41_ATTN_WINDOW_L2PF",
         "DS41_ATTN_L2PF_MB",
         "DS41_ATTN_L2PF_CTAS",
@@ -245,7 +255,15 @@ int main() {
     assert(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel);
     assert(ds41::pingpong::PingPongConfig::from_env().hybrid_16k_w1w3 == true);
     const auto c1_opts = ds41::c1::options();
-    assert(c1_opts.w1w3 == true && c1_opts.w2 == true);
+    assert(c1_opts.w1w3 == true && c1_opts.w2 == true && c1_opts.redasync_fast_m8 == ds41::m32_fast::kFastM8All);
+    assert(ds41::m32_fast::moe_redasync_fast_m8_mask() == ds41::m32_fast::kFastM8All);
+    assert(ds41::prefill_p24a::env_w2_decoupled_tx_unified() == true);
+    assert(ds41::engram_p32k_dbuf::env_enabled() == true);
+    assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 4) == true);
+    assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 3) == true);
+    assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 2) == false);
+    assert(ds41::prefill_run::enabled_from_env() == true);
+    assert(ds41::ring4_opt::from_env(true).wormhole_paired_rs == false);
     assert(ds41::p20bd::router_ldg256_enabled() == true);
     assert(ds41::decode_fused::router_sort4_enabled() == true);
     assert(ds41::decode_fused::parse_router_sort4("") == true);
@@ -534,6 +552,26 @@ int main() {
     for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
         setenv("DS41_PREFIX_MICRO_CONT", text, 1);
         assert(ds41::prefix_resume::micro_cont_enabled_from_env() == want);
+    }
+    // v0.18.0 promoted Wave-9 defaults and explicit =0 rollback overrides:
+    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
+        setenv("DS41_W2_DECOUPLED_TX_UNIFIED", text, 1);
+        assert(ds41::prefill_p24a::env_w2_decoupled_tx_unified() == want);
+        setenv("DS41_ENGRAM_P32K_DOUBLE_BUF", text, 1);
+        assert(ds41::engram_p32k_dbuf::env_enabled() == want);
+        setenv("DS41_ENGRAM_QUEUE_LOOKAHEAD", text, 1);
+        assert(ds41::engram_queue_lookahead::enabled(std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD"), 4) == want);
+        setenv("DS41_PREFILL_MULTI_PAIR_CMD", text, 1);
+        assert(ds41::prefill_run::enabled_from_env() == want);
+    }
+    {
+        unsigned fm8 = 99u;
+        assert(ds41::m32_fast::parse_moe_redasync_fast_m8_into(nullptr, fm8) && fm8 == 3u);
+        assert(ds41::m32_fast::parse_moe_redasync_fast_m8_into("", fm8) && fm8 == 3u);
+        assert(ds41::m32_fast::parse_moe_redasync_fast_m8_into("0", fm8) && fm8 == 0u);
+        assert(ds41::m32_fast::parse_moe_redasync_fast_m8_into("1", fm8) && fm8 == 1u);
+        assert(ds41::m32_fast::parse_moe_redasync_fast_m8_into("2", fm8) && fm8 == 2u);
+        assert(ds41::m32_fast::parse_moe_redasync_fast_m8_into("3", fm8) && fm8 == 3u);
     }
 
     std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults and overrides verified)\n");

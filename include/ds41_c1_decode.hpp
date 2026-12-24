@@ -96,6 +96,7 @@ struct Options {
     bool tile8 = false; // M = 9..32: these tiles for experts with at most eight rows
     bool redasync = false; // M = 9..32: overlap the general W1/W3 and W2 tiles per expert
     bool redasync64 = false; // the same for M = 33..64 (DS41_DECODE_M64_FAST)
+    unsigned redasync_fast_m8 = 0u; // M = 9..64 RedAsync: fast m_cnt <= 8 path (DS41_MOE_REDASYNC_FAST_M8; default 3 via options())
     constexpr bool any() const noexcept { return w1w3 || w2; }
 };
 
@@ -104,7 +105,8 @@ inline Options options() noexcept {
                                default_on(std::getenv("DS41_C1_W2")),
                                (m32_fast::mask() & m32_fast::kMoeTile8) != 0u,
                                (m32_fast::mask() & m32_fast::kMoeRedAsync) != 0u,
-                               m32_fast::moe_two_wave64_on(m32_fast::mask(), m32_fast::kMinM64)};
+                               m32_fast::moe_two_wave64_on(m32_fast::mask(), m32_fast::kMinM64),
+                               m32_fast::moe_redasync_fast_m8_mask()};
     return flags;
 }
 

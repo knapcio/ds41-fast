@@ -120,6 +120,41 @@ inline constexpr uint64_t fold_w2_decoupled_tx_startup_digest(
     return h;
 }
 
+// FlashOverlap Decoupled W2 TX extension for unified W2 paths:
+//   - Mode 1 (`kAttnPingPongUnifiedMoe`, 7K..8K, 10 bands x 20 layers)
+//   - SingleBatch & Cyclic-4 CED (`4K` and `L20..L35` tail, 5 bands x 16..20 layers)
+// Default ON (=1) since v0.18.0 (`=0` disables). When enabled alongside
+// DS41_W2_DECOUPLED_TX={1,2}, moves Direct-MR `reserve_tx` + `signal_tx_decoupled`
+// onto `stream_` and keeps `comm_stream_` dedicated to `ring4_paired_forward` +
+// `wait_reduce_band`, eliminating the per-band serialized stage-1 RDMA stall on
+// `ring4` and cross-stream ping-pong on K4. 0-ULP exact.
+inline constexpr bool kDefaultW2DecoupledTxUnified = true;
+
+inline constexpr bool parse_w2_decoupled_tx_unified(
+    const char* v, bool default_val = kDefaultW2DecoupledTxUnified
+) noexcept {
+    return ds41::parse_bool_with_default(v, default_val);
+}
+
+inline bool env_w2_decoupled_tx_unified() noexcept {
+    return parse_w2_decoupled_tx_unified(std::getenv("DS41_W2_DECOUPLED_TX_UNIFIED"));
+}
+
+// Fail-closed startup digest fold for DS41_W2_DECOUPLED_TX_UNIFIED.
+// Folds tag when true (default ON in v0.18.0); leaves digest unchanged when false (`=0`).
+inline constexpr uint64_t fold_w2_decoupled_tx_unified_startup_digest(
+    uint64_t h,
+    bool unified
+) noexcept {
+    if (!unified) return h;
+    constexpr uint64_t kTag = (0x464F5755ULL << 32) | 1ULL; // "FOWU" | unified=1
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h ^= (kTag >> (i * 8u)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 // ============================================================================
 // 1. Direct-MR Persisting L2 Window Planner
 // ============================================================================
@@ -361,6 +396,24 @@ inline bool can_use_w2_decoupled_tx_split_ab(
     return true;
 }
 
+inline bool can_use_w2_decoupled_tx_unified(
+    bool unified_enabled,
+    int decoupled_mode,
+    bool resw2,
+    bool plan_valid,
+    int num_bands,
+    size_t q_bytes,
+    size_t negotiated_pairwise_min_bytes,
+    bool has_decoupled_hooks,
+    uint32_t ring_slots
+) noexcept {
+    if (!unified_enabled || decoupled_mode <= 0 || resw2 || !has_decoupled_hooks) return false;
+    if (ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) return false;
+    if (!plan_valid || num_bands < 2) return false;
+    if (q_bytes <= negotiated_pairwise_min_bytes) return false;
+    return true;
+}
+
 inline bool can_use_w2_decoupled_tx(
     bool decoupled_enabled,
     bool dmr_lag1,
@@ -477,6 +530,97 @@ inline bool verify_w2_decoupled_tx_schedule(
     // Drain remaining outstanding bands on `comm_stream_` before `mbB.ev_w2_rs`.
     // (When `total >= ring_slots`, `total - ring_slots` was already retired by the tail fence,
     //  leaving exactly `ring_slots - 1` bands still pending.)
+    const uint32_t first_pending = (total >= ring_slots) ? (total - ring_slots + 1u) : 0u;
+    for (uint32_t rem = first_pending; rem < total; ++rem) {
+        const uint32_t bslot = rem % ring_slots;
+        const uint64_t expected_seq = gpu_seq_start + static_cast<uint64_t>(rem) + 1ull;
+        if (!band_slot_rx_live[bslot] || band_slot_seq[bslot] != expected_seq) return false;
+        if (!retire_band_rx(bslot)) return false;
+    }
+    for (uint32_t i = 0u; i < ring_slots; ++i) {
+        if (band_slot_rx_live[i] || slot_rx_live[i] || slot_meta_live[i]) return false;
+    }
+    return gpu_seq == gpu_seq_start + static_cast<uint64_t>(total);
+}
+
+// Unified single-pass decoupled W2 TX verifier (Mode 1 10-band Split-AB & SingleBatch/CED 5-band).
+inline bool verify_w2_decoupled_tx_unified_schedule(
+    int num_bands,
+    uint32_t ring_slots,
+    uint64_t initial_seq,
+    uint64_t gpu_seq_start,
+    bool late_rx_fence = false
+) noexcept {
+    if (num_bands < 2 || num_bands > 1024 ||
+        ring_slots < kP24aRingSlots || ring_slots > kP24aRingSlotLimit) {
+        return false;
+    }
+    const uint32_t total = static_cast<uint32_t>(num_bands);
+    uint64_t gpu_seq = gpu_seq_start;
+    uint8_t  band_slot_rx_live[kP24aRingSlotLimit]{};
+    uint64_t band_slot_seq[kP24aRingSlotLimit]{};
+    uint32_t band_slot_sidx[kP24aRingSlotLimit]{};
+    uint8_t  slot_tx_live[kP24aRingSlotLimit]{};
+    uint64_t slot_tx_seq[kP24aRingSlotLimit]{};
+    uint8_t  slot_rx_live[kP24aRingSlotLimit]{};
+    uint64_t slot_rx_seq[kP24aRingSlotLimit]{};
+    uint8_t  slot_meta_live[kP24aRingSlotLimit]{};
+
+    auto retire_band_rx = [&](uint32_t bslot_to_retire) -> bool {
+        if (!band_slot_rx_live[bslot_to_retire]) return false;
+        const uint64_t prev_seq  = band_slot_seq[bslot_to_retire];
+        const uint32_t prev_sidx = band_slot_sidx[bslot_to_retire];
+        if (!slot_rx_live[prev_sidx] || slot_rx_seq[prev_sidx] != prev_seq) return false;
+        slot_rx_live[prev_sidx]            = 0u;
+        slot_meta_live[prev_sidx]          = 0u;
+        band_slot_rx_live[bslot_to_retire] = 0u;
+        return true;
+    };
+
+    for (uint32_t bd = 0u; bd < total; ++bd) {
+        const uint32_t bslot = bd % ring_slots;
+        const uint64_t next_seq = gpu_seq + 1ull;
+        const uint32_t sidx = static_cast<uint32_t>(
+            ((next_seq - initial_seq) - 1ull) % static_cast<uint64_t>(ring_slots));
+
+        if (!late_rx_fence && bd >= ring_slots) {
+            if (!retire_band_rx(bslot)) return false;
+        }
+        if (bd >= ring_slots) {
+            const uint64_t expected_prev = next_seq - static_cast<uint64_t>(ring_slots);
+            if (!slot_tx_live[sidx] || slot_tx_seq[sidx] != expected_prev) return false;
+            slot_tx_live[sidx] = 0u;
+        }
+        if (slot_tx_live[sidx]) return false;
+        if (late_rx_fence && bd >= ring_slots) {
+            if (!retire_band_rx(bslot)) return false;
+        }
+        if (bd + 1u == total && total >= ring_slots) {
+            const uint32_t next_bslot = (bslot + 1u) % ring_slots;
+            if (!retire_band_rx(next_bslot)) return false;
+        }
+        if (slot_rx_live[sidx] || slot_meta_live[sidx] || band_slot_rx_live[bslot]) return false;
+
+        ++gpu_seq;
+        if (gpu_seq != next_seq) return false;
+        slot_tx_live[sidx]       = 1u;
+        slot_tx_seq[sidx]        = gpu_seq;
+        slot_rx_live[sidx]       = 1u;
+        slot_rx_seq[sidx]        = gpu_seq;
+        slot_meta_live[sidx]     = 1u;
+        band_slot_seq[bslot]     = gpu_seq;
+        band_slot_sidx[bslot]    = sidx;
+        band_slot_rx_live[bslot] = 1u;
+    }
+
+    // Verify a subsequent non-pairwise collective at S_last + 1 lands on an already-retired RX slot!
+    {
+        const uint64_t next_coll_seq = gpu_seq + 1ull;
+        const uint32_t next_coll_sidx = static_cast<uint32_t>(
+            ((next_coll_seq - initial_seq) - 1ull) % static_cast<uint64_t>(ring_slots));
+        if (slot_rx_live[next_coll_sidx] || slot_meta_live[next_coll_sidx]) return false;
+    }
+
     const uint32_t first_pending = (total >= ring_slots) ? (total - ring_slots + 1u) : 0u;
     for (uint32_t rem = first_pending; rem < total; ++rem) {
         const uint32_t bslot = rem % ring_slots;

@@ -684,7 +684,7 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok, bool work_queue
     return false;
 }
 
-ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds() const noexcept {
+ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds_for_glp(bool step_glp) const noexcept {
     ds41::prefix_resume::DispatchThresholds th{};
     const char* sp_env = std::getenv("DS41_SP_PREFILL");
     const bool sp_env_on = !sp_env || sp_env[0] == '\0' || std::atoi(sp_env) != 0;
@@ -698,7 +698,7 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     // (test_glp_pingpong_runtime_gpu runs both paths), so the path alone never splits a class:
     // with GLP the runtime switches path at 7,168 rows, the compiled class stays at 4,096. The
     // engine then applies DS41_PREFIX_CLASS_MIN_M (default 1025).
-    th.pp_min_m = std::min(pingpong_min_rows(), ds41::prefix_resume::kKernelClassMinRows);
+    th.pp_min_m = std::min(pingpong_min_rows_for_glp(step_glp), ds41::prefix_resume::kKernelClassMinRows);
     // Kernel switches inside the ping-pong range. Forcing a kernel on below its automatic
     // threshold (DS41_PREFILL_MOE_TMA_W1W3=1, DS41_W1W3_P24D=1) only makes this conservative.
     static_assert(ds41::prefix_resume::kKernelClassMinRows >= ds41::prefill_moe_tma::kMoeTmaW1W3MinMAuto &&

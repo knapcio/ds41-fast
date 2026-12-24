@@ -77,7 +77,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             if (dec.park()) {
                 std::vector<int32_t> toks(hist.begin(), hist.begin() + cur_seq);
                 parked_ok = engine->parked_mgr.park_slot_in_namespace(
-                    slot, std::move(toks), dec.ckpts, engine->cache_namespace_id, r.cache_salt_id,
+                    slot, std::move(toks), dec.ckpts, r.cache_ns_id, r.cache_salt_id,
                     dec.mode == cp::Mode::kResumeOnly, r.share_link);
                 if (parked_ok) {
                     if (dec.mode == cp::Mode::kResumeOnly) engine->prefix_stats.cancel_parks_resume_only++;
@@ -117,7 +117,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
                 engine->slot_history[static_cast<size_t>(slot)].begin(),
                 engine->slot_history[static_cast<size_t>(slot)].begin() + cur_seq);
             parked_ok = engine->parked_mgr.park_slot_in_namespace(
-                slot, std::move(toks), std::move(ckpts), engine->cache_namespace_id,
+                slot, std::move(toks), std::move(ckpts), it->second.cache_ns_id,
                 it->second.cache_salt_id, false, it->second.share_link);
         }
         } // !was_cancelled
@@ -709,6 +709,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &engine->prefill_fairness,
         engine->prefill_order);
     for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
+    // Dual-model GLP isolation: never pack stock (glp=0) and steered (glp=1) prefill slices into one batch.
+    std::vector<uint8_t> pf_glp_class;
+    ds41::dual_glp::partition_prefill_plan_by_glp(
+        pf_plan,
+        [&](uint64_t req_id) noexcept { return engine->reqs.at(req_id).glp_active; },
+        pf_glp_class);
     const int pf_batch_cap = engine->tp4_runtime.has_dspark()
         ? std::min(ds41::kPrefillBatchMaxRows, dspark_batch_tap_row_cap(engine))
         : ds41::kPrefillBatchMaxRows;
@@ -744,7 +750,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     auto pf_groups = group_prefill_slices(
         pf_plan, engine->max_prefill_chunk, engine->batch_prefill_enabled && !any_vl_prefill,
         /*max_batch_tokens=*/eff_pf_batch_cap, /*max_slice_tokens=*/eff_pf_slice_cap,
-        &pf_solo, engine->batch_invariant_exact);
+        &pf_solo, engine->batch_invariant_exact, &pf_glp_class);
 
     if (!pf_groups.empty() && engine->cluster.has_pending_truncate()) {
         if (!engine->cluster.flush_pending_truncate()) return DS41_ERR_INTERNAL;
@@ -770,7 +776,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
             engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
                 r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                prefix_dispatch_thresholds(engine),
+                prefix_dispatch_thresholds(engine, r.glp_active),
                 forced_prefill_class ||
                     (engine->prefix_micro_cont_enabled && !r.has_vision && r.images.empty()));
         }
@@ -983,6 +989,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!grp.is_batched) {
             const auto& sl = pf_plan[grp.start_idx];
             auto& r = engine->reqs.at(sl.request_id);
+            const bool req_step_glp = r.glp_active;
+            const uint32_t req_glp_fwd_flag =
+                (engine->tp4_runtime.glp_loaded_active() && !req_step_glp) ? kFwdFlagGlpDisable : 0u;
+            ds41::runtime::Ds41Tp4Runtime::StepGlpGuard pf_glp_guard(&engine->tp4_runtime, req_step_glp);
             const bool was_resume_first = (r.resume_first_chunk > 0);
             int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
             if (slice.cfg.dual_regime.enabled && resident_decoders > 0 && !was_resume_first && !sl.is_short) {
@@ -1109,7 +1119,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 auto t_chunk0 = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
                 const bool is_final_pair = (r.prefill_done + M_pair >= static_cast<int32_t>(r.prompt.size()));
-                const uint32_t prefill_fwd_flags = is_final_pair ? 2u : 4u;
+                const uint32_t prefill_fwd_flags = (is_final_pair ? 2u : 4u) | req_glp_fwd_flag;
                 const uint32_t prompt_total_len = static_cast<uint32_t>(r.prompt.size());
 
                 record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M_pair);
@@ -1266,9 +1276,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         engine->batch_invariant_exact
                     },
                     slice.cfg.suffix_replay);
-            const uint32_t prefill_fwd_flags = is_final_prefill_chunk
-                ? (suffix_replay_plan.eligible ? 0u : 2u)
-                : 4u;
+            const uint32_t prefill_fwd_flags =
+                (is_final_prefill_chunk ? (suffix_replay_plan.eligible ? 0u : 2u) : 4u) | req_glp_fwd_flag;
             const uint32_t prompt_total_len = suffix_replay_plan.eligible
                 ? suffix_replay_plan.prompt_total_len_override
                 : static_cast<uint32_t>(r.prompt.size());
@@ -1358,7 +1367,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled())
                         ? ExternalEngramStore::prefetch_split(
-                            next.rows, next.rows < engine->tp4_runtime.pingpong_min_rows() || vis_class_of(q, 0, next.rows),
+                            next.rows, next.rows < engine->tp4_runtime.pingpong_min_rows_for_glp(q.glp_active) || vis_class_of(q, 0, next.rows),
                             static_cast<int>(engine->cfg.world_size)) : 0;
                     la_hdr.slot_id = q.slot_id;
                     la_hdr.pos0 = 0;
@@ -1530,6 +1539,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 slice.final_chunk = is_final_prefill_chunk;
                 slice.cold_chunk = is_cold_first_chunk;
                 slice.prompt_total_len = prompt_total_len;
+                slice.glp_active = req_step_glp;
                 slice.fout = fout;
                 slice.slot_ids.swap(slot_ids);
                 slice.token_ids.swap(token_ids);
@@ -1657,6 +1667,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const int total_M = static_cast<int>(token_ids.size());
         if (total_M <= 0) continue;
 
+        const bool batch_step_glp = engine->reqs.at(packed[0].request_id).glp_active;
+        const uint32_t batch_glp_fwd_flag =
+            (engine->tp4_runtime.glp_loaded_active() && !batch_step_glp) ? kFwdFlagGlpDisable : 0u;
+        ds41::runtime::Ds41Tp4Runtime::StepGlpGuard batch_pf_glp_guard(&engine->tp4_runtime, batch_step_glp);
+
         const bool prof_pf = engine->prefill_prof.enabled;
         StepProfileStats* pf_prof = prof_pf ? &engine->prefill_prof : nullptr;
         if (pf_prof) {
@@ -1693,7 +1708,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const uint32_t prefill_fwd_flags =
             (any_final ? 0u : 4u) |
             (seed_prefill_dspark_win ? kFwdFlagSeedPrefillDsparkWin : 0u) |
-            (use_slice_tails_head ? kFwdFlagLmHeadSliceTails : 0u);
+            (use_slice_tails_head ? kFwdFlagLmHeadSliceTails : 0u) |
+            batch_glp_fwd_flag;
 
         // Stage & vote grammar masks BEFORE starting Engram background prefetch so
         // vote_all_ranks() on peer_links_[rank_^1] never races hypercube_allgather_compact_268b()!
@@ -1908,6 +1924,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (k.rows >= slice.cfg.min_rows && psl::defer_decode(slice.cfg, slice.cost, layer, k, slack)) elig_ids.clear();
     }
 
+    const int pre_partition_elig_count = static_cast<int>(elig_ids.size());
+    bool glp_decode_mixed = false;
+    // Dual-model GLP decode class partitioning: keep every decode step 100% homogeneous in GLP
+    // class (`glp=0` stock OR `glp=1` steered) with fair round-robin alternation when both classes
+    // have runnable streams. Homogeneous batches incur zero overhead; stock steps execute 0 GLP hooks.
+    const bool step_decode_glp = ds41::dual_glp::partition_homogeneous_glp_batch(
+        elig_ids,
+        [&](uint64_t req_id) noexcept { return engine->reqs.at(req_id).glp_active; },
+        engine->glp_rr_prefer_steered,
+        &glp_decode_mixed);
+    const uint32_t decode_glp_fwd_flag =
+        (engine->tp4_runtime.glp_loaded_active() && !step_decode_glp) ? kFwdFlagGlpDisable : 0u;
+    ds41::runtime::Ds41Tp4Runtime::StepGlpGuard decode_glp_guard(&engine->tp4_runtime, step_decode_glp);
+
     using RowBudget = ds41::GlobalScoredPrefixBudget;
     static_assert(RowBudget::kVerifyRows == ds41::runtime::kDecodeGraphMaxM);
     int active_decode = static_cast<int>(elig_ids.size());
@@ -1916,7 +1946,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     for (const auto& kv : engine->reqs) {
         if (!kv.second.cancelled && !kv.second.faulted()) ++live_request_count;
     }
-    const int pre_partition_elig_count = active_decode;
     struct DecodeCostNote { // feeds the slice planner; timing never reaches a worker
         PrefillSliceRun* run;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -2140,7 +2169,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (engine->cluster.is_active()) {
                 auto tb = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (!engine->cluster.broadcast_forward(
-                        d_slots.data(), d_tokens.data(), d_positions.data(), d_sps.data(), M)) {
+                        d_slots.data(), d_tokens.data(), d_positions.data(), d_sps.data(), M,
+                        decode_glp_fwd_flag)) {
                     engine->tp4_runtime.clear_pending_grammar_masks();
                     return DS41_ERR_INTERNAL;
                 }
@@ -5338,7 +5368,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int B_snap = static_cast<int>(snap_slot_ids.size());
             uint32_t pipe_cmd = 0;
             auto* pipe = engine->tp4_runtime.c1_pipeline();
-            if (pipe && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_grammar_verify && !dp &&
+            if (pipe && !glp_decode_mixed && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_grammar_verify && !dp &&
                 !ds41::p36a::profile_requested(std::getenv("DS41_DECODE_STAGE_PROF")) &&
                 dec_slots.size() == 1 && B_snap == 1 && neural_slot_ids.size() == 1 &&
                 !dec_slots[0].use_block_verify) {
@@ -5361,7 +5391,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const uint32_t fwd_extra_flags =
                     (keep_logits_eff ? 8u : 0u) |
                     (all_block_verify_exec ? 16u : 0u) |
-                    (disable_pb_cert_step ? kFwdFlagDisablePbCert : 0u) | pipe_cmd;
+                    (disable_pb_cert_step ? kFwdFlagDisablePbCert : 0u) |
+                    decode_glp_fwd_flag | pipe_cmd;
                 if (!engine->cluster.broadcast_forward(
                         v_slots.data(), v_tokens.data(), v_positions.data(), v_sps.data(),
                         total_verify_rows, fwd_extra_flags, 0u,

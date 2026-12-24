@@ -284,9 +284,16 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     int max_batch_tokens = kPrefillBatchMaxRows,
     int max_slice_tokens = 512,
     const std::vector<uint8_t>* solo = nullptr, // solo[i] != 0: slice i is never batched
-    bool batch_invariant = true
+    bool batch_invariant = true,
+    const std::vector<uint8_t>* batch_class = nullptr // optional per-slice compatibility class (only equal classes pack)
 ) {
     const auto is_solo = [&](size_t k) { return solo != nullptr && k < solo->size() && (*solo)[k] != 0u; };
+    const auto same_class = [&](size_t a, size_t b) {
+        if (!batch_class) return true;
+        const uint8_t ca = a < batch_class->size() ? (*batch_class)[a] : 0u;
+        const uint8_t cb = b < batch_class->size() ? (*batch_class)[b] : 0u;
+        return ca == cb;
+    };
     std::vector<PrefillBatchGroup> groups;
     const size_t n = pf_plan.size();
     if (n == 0u || max_prefill_chunk <= 0) return groups;
@@ -314,7 +321,7 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
         while (j < n) {
             const int cj = std::min(pf_plan[j].chunk_tokens, max_prefill_chunk);
             if (cj <= 0) break;
-            if (cj > eff_slice_cap || cj > eff_batch_cap - sum || is_solo(j)) break;
+            if (cj > eff_slice_cap || cj > eff_batch_cap - sum || is_solo(j) || !same_class(i, j)) break;
             sum += cj;
             ++j;
         }

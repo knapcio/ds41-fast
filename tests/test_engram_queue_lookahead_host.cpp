@@ -33,8 +33,8 @@ static bool none(const qla::Next& n) { return n.rows == 0; }
 
 static void test_env() {
     for (const char* v : {(const char*)nullptr, ""}) {
-        CHECK(qla::enabled(v, 3));
-        for (int world : {1, 2, 4}) CHECK(!qla::enabled(v, world));
+        for (int world : {3, 4}) CHECK(qla::enabled(v, world));
+        for (int world : {1, 2}) CHECK(!qla::enabled(v, world));
     }
     for (int world : {3, 4}) {
         CHECK(qla::enabled("1", world) && qla::enabled("on", world));

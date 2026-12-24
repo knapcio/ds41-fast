@@ -2619,16 +2619,19 @@ public:
     // every ping-pong span contains: forward_tokens then runs every chunk single-batch. With
     // DS41_PP_GLP=1 (default) a steered text chunk takes ping-pong, so the answer is yes as without GLP.
     // Conservative: true when unsure.
-    bool vision_chunk_changes_dispatch() const noexcept {
+    bool vision_chunk_changes_dispatch_for_glp(bool step_glp) const noexcept {
         int span_end = std::min(cfg_.end_layer, 20); // shortest pp_end_layer in forward_tokens
         if (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer) {
             span_end = std::min(span_end, dspark_tap_layers_[0]);
         }
         return ds41::prefix_image::vision_changes_dispatch(
-            cfg_.start_layer, span_end, [this](int L) {
+            cfg_.start_layer, span_end, [this, step_glp](int L) {
                 return ds41::glp::glp_layer_blocks_pingpong(
-                    glp_layer_active(L), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+                    glp_layer_active_for(L, step_glp), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
             });
+    }
+    bool vision_chunk_changes_dispatch() const noexcept {
+        return vision_chunk_changes_dispatch_for_glp(glp_step_active_);
     }
 
     // Verify all bound MoE layers carry exact [384] BF16 or F32 `layers.{L}.ffn.gate.bias_vl`.
@@ -3522,7 +3525,10 @@ public:
     void clear_slot_state_fault(int slot_id) noexcept;
     void log_new_faults() noexcept;
     // Chunk-size dispatch thresholds used by the level-2 planner (rank-consistent).
-    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept;
+    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds_for_glp(bool step_glp) const noexcept;
+    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept {
+        return prefix_resume_dispatch_thresholds_for_glp(glp_step_active_);
+    }
     bool sample_from_slot_last_hidden(
         int slot_id,
         int32_t position,
@@ -3545,24 +3551,54 @@ public:
     bool set_glp(const ds41::GlpFile& glp, std::string* err_out = nullptr);
     void clear_glp() noexcept;
     bool has_glp() const noexcept { return glp_enabled_; }
-    bool glp_active() const noexcept { return glp_enabled_ && glp_alpha_ != 0.0f && glp_steered_count_ > 0; }
-    // True when GLP steers any layer in `[start_layer, end_layer)`.
-    bool glp_steers_range(int start_layer, int end_layer) const noexcept {
-        if (!glp_active()) return false;
+    // Boot-time capability: true when a GLP vector with alpha > 0 and >=1 steered layer is loaded.
+    bool glp_loaded_active() const noexcept { return glp_enabled_ && glp_alpha_ != 0.0f && glp_steered_count_ > 0; }
+    // Effective per-step active state (false on unsteered stock requests in dual-model mode -> 0-ULP stock).
+    bool glp_active() const noexcept { return glp_step_active_ && glp_loaded_active(); }
+    bool step_glp_active() const noexcept { return glp_active(); }
+    void set_step_glp_active(bool on) noexcept { glp_step_active_ = on; }
+    struct StepGlpGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        bool prev = true;
+        StepGlpGuard(Ds41Tp4Runtime* r, bool on) noexcept
+            : rt(r), prev(r ? r->glp_step_active_ : true) {
+            if (rt) rt->glp_step_active_ = on;
+        }
+        ~StepGlpGuard() noexcept {
+            if (rt) rt->glp_step_active_ = prev;
+        }
+        StepGlpGuard(const StepGlpGuard&) = delete;
+        StepGlpGuard& operator=(const StepGlpGuard&) = delete;
+    };
+    // True when GLP steers any layer in `[start_layer, end_layer)` under `step_glp`.
+    bool glp_steers_range_for(int start_layer, int end_layer, bool step_glp) const noexcept {
+        if (!step_glp || !glp_loaded_active()) return false;
         const int lo = std::max(0, start_layer);
         const int hi = std::min(kNumLayers, end_layer);
         for (int L = lo; L < hi; ++L) {
-            if (glp_layer_active(L)) return true;
+            if (glp_layer_active_for(L, step_glp)) return true;
         }
         return false;
     }
-    bool glp_blocks_pingpong_for_range(int start_layer, int end_layer) const noexcept {
+    bool glp_steers_range(int start_layer, int end_layer) const noexcept {
+        return glp_steers_range_for(start_layer, end_layer, glp_step_active_);
+    }
+    bool glp_blocks_pingpong_for_range_glp(int start_layer, int end_layer, bool step_glp) const noexcept {
         return ds41::glp::glp_layer_blocks_pingpong(
-            glp_steers_range(start_layer, end_layer), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+            glp_steers_range_for(start_layer, end_layer, step_glp), glp_hook_point_,
+            ds41::glp::glp_pingpong_switch_snapshot());
+    }
+    bool glp_blocks_pingpong_for_range(int start_layer, int end_layer) const noexcept {
+        return glp_blocks_pingpong_for_range_glp(start_layer, end_layer, glp_step_active_);
+    }
+    int32_t pingpong_min_rows_for_range_glp(int start_layer, int end_layer, bool step_glp) const noexcept {
+        if (glp_blocks_pingpong_for_range_glp(start_layer, end_layer, step_glp)) {
+            return std::numeric_limits<int32_t>::max();
+        }
+        return ds41::pingpong::effective_min_rows(glp_steers_range_for(start_layer, end_layer, step_glp));
     }
     int32_t pingpong_min_rows_for_range(int start_layer, int end_layer) const noexcept {
-        if (glp_blocks_pingpong_for_range(start_layer, end_layer)) return std::numeric_limits<int32_t>::max();
-        return ds41::pingpong::effective_min_rows(glp_steers_range(start_layer, end_layer));
+        return pingpong_min_rows_for_range_glp(start_layer, end_layer, glp_step_active_);
     }
     int noced_pingpong_end_layer() const noexcept {
         const int end = std::min(cfg_.end_layer,
@@ -3574,27 +3610,39 @@ public:
     }
     // Ping-pong threshold for non-CED forwards (e.g. prompt_logprobs with prompt_total_len == 0),
     // covering the full extended ping-pong range `[start_layer, noced_pingpong_end_layer())`.
+    int32_t pingpong_min_rows_noced_for_glp(bool step_glp) const noexcept {
+        return pingpong_min_rows_for_range_glp(cfg_.start_layer, noced_pingpong_end_layer(), step_glp);
+    }
     int32_t pingpong_min_rows_noced() const noexcept {
-        return pingpong_min_rows_for_range(cfg_.start_layer, noced_pingpong_end_layer());
+        return pingpong_min_rows_noced_for_glp(glp_step_active_);
     }
     // True when GLP steers a layer of the ping-pong range (the range ends at 20 with CED).
-    bool glp_steers_pingpong_range() const noexcept {
-        if (!glp_active()) return false;
+    bool glp_steers_pingpong_range_for(bool step_glp) const noexcept {
+        if (!step_glp || !glp_loaded_active()) return false;
         const char* e = std::getenv("DS41_CED_PREFILL");
         const bool ced_on = (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
         const bool ced_active = ced_on && (cfg_.start_layer <= 20) && (cfg_.end_layer == kNumLayers);
         const int pp_end = ced_active ? std::min(cfg_.end_layer, 20) : noced_pingpong_end_layer();
-        return glp_steers_range(cfg_.start_layer, pp_end);
+        return glp_steers_range_for(cfg_.start_layer, pp_end, step_glp);
+    }
+    bool glp_steers_pingpong_range() const noexcept {
+        return glp_steers_pingpong_range_for(glp_step_active_);
     }
     // Every steered layer has the same hook, so one steered layer decides for the whole range.
-    bool glp_blocks_pingpong() const noexcept {
+    bool glp_blocks_pingpong_for(bool step_glp) const noexcept {
         return ds41::glp::glp_layer_blocks_pingpong(
-            glp_steers_pingpong_range(), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+            glp_steers_pingpong_range_for(step_glp), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+    }
+    bool glp_blocks_pingpong() const noexcept {
+        return glp_blocks_pingpong_for(glp_step_active_);
     }
     // Chunks below this row count use single-batch prefill. INT32_MAX: GLP blocks ping-pong altogether.
+    int32_t pingpong_min_rows_for_glp(bool step_glp) const noexcept {
+        if (glp_blocks_pingpong_for(step_glp)) return std::numeric_limits<int32_t>::max();
+        return ds41::pingpong::effective_min_rows(glp_steers_pingpong_range_for(step_glp));
+    }
     int32_t pingpong_min_rows() const noexcept {
-        if (glp_blocks_pingpong()) return std::numeric_limits<int32_t>::max();
-        return ds41::pingpong::effective_min_rows(glp_steers_pingpong_range());
+        return pingpong_min_rows_for_glp(glp_step_active_);
     }
     float glp_alpha() const noexcept { return glp_alpha_; }
     ds41::GlpHookPoint glp_hook_point() const noexcept { return glp_hook_point_; }
@@ -4752,9 +4800,12 @@ private:
     int32_t*       d_dspark_prev_toks_   = nullptr; // [max_slots]
     float*         d_dspark_conf_        = nullptr; // [max_slots] confidence_proj probs
 
-    bool glp_layer_active(int layer_id) const noexcept {
-        return glp_enabled_ && glp_alpha_ != 0.0f && d_glp_dirs_ != nullptr &&
+    bool glp_layer_active_for(int layer_id, bool step_glp) const noexcept {
+        return step_glp && glp_enabled_ && glp_alpha_ != 0.0f && d_glp_dirs_ != nullptr &&
                layer_id >= 0 && layer_id < kNumLayers && glp_layer_mask_[layer_id] != 0u;
+    }
+    bool glp_layer_active(int layer_id) const noexcept {
+        return glp_layer_active_for(layer_id, glp_step_active_);
     }
     bool glp_post_layer_active(int layer_id) const noexcept {
         return glp_layer_active(layer_id) && glp_hook_point_ == ds41::GlpHookPoint::PostLayerResidual;
@@ -4768,6 +4819,7 @@ private:
 
     // Opt-in Weightless GLP device state (d_glp_dirs_ == nullptr when OFF or alpha == 0 -> 0 extra VRAM)
     bool glp_enabled_ = false;
+    bool glp_step_active_ = true; // Per-step toggle (false on unsteered stock requests in dual-model mode)
     float glp_alpha_ = 0.0f;
     ds41::GlpHookPoint glp_hook_point_ = ds41::GlpHookPoint::PostLayerResidual;
     uint64_t glp_cache_namespace_id_ = ds41::glp::kStockCacheNamespaceId;

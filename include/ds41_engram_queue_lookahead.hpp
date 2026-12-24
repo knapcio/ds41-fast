@@ -5,7 +5,7 @@
 //
 // The Engram lookahead reads the rows of a prompt's next chunk while the GPU still runs L15..L39 of the current
 // one. A final chunk has no next chunk, so the first chunk of the prompt behind it used to start its NVMe reads
-// cold. `DS41_ENGRAM_QUEUE_LOOKAHEAD` (default 1 with three ranks, 0 with four; an explicit value wins) uses the
+// cold. `DS41_ENGRAM_QUEUE_LOOKAHEAD` (default 1 with three or four ranks, 0 with fewer; an explicit value wins) uses the
 // lookahead of a final chunk for that prompt.
 //
 // Rank 0 predicts the next turn with the scheduler's own planner and sends the choice in the lookahead header that
@@ -28,9 +28,9 @@ inline constexpr int32_t kMinRows = 128; // the store takes no smaller lookahead
 // several times as long as the reads for the same number of rows.
 inline constexpr int32_t kMaxRowsPerCurrentRow = 4;
 
-// `env` is the value of DS41_ENGRAM_QUEUE_LOOKAHEAD. Unset: on with three ranks only.
+// `env` is the value of DS41_ENGRAM_QUEUE_LOOKAHEAD. Unset: on with three or four ranks (`world >= 3`).
 inline constexpr bool enabled(const char* env, int world) noexcept {
-    return parse_bool_with_default(env, world == 3);
+    return parse_bool_with_default(env, world >= 3);
 }
 
 struct Prompt {
