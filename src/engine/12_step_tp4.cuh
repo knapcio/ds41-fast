@@ -2596,6 +2596,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 ks_in.data(), slot_k_caps.data(), slot_k_caps.size(), verify_limit);
             if (tp2_probe_idx >= 0) max_spec_k_cap = 1;
         }
+        // The probe costs exactly one row: no pass below may drop its token or add another one.
+        const auto is_tp2_probe = [&](const auto& sds) {
+            return tp2_probe_idx >= 0 && sds.req_id == elig_ids[static_cast<size_t>(tp2_probe_idx)];
+        };
 
         // Pass 11D/12G/15B/15L/15P/19A: Per-slot pre-draft Adaptive-K planning
         const bool conf_gate_c1_step = ds41::GlobalScoredPrefixBudget::parse_env_conf_gate_c1();
@@ -2810,7 +2814,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int wide_query_cap = (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
                     ? std::min(std::min(max_k_pos, max_k_gen),
                                std::min(ds41::runtime::kMaxSpecK, draft_room))
-                    : (adapt_wide_step
+                    : (adapt_wide_step && !is_tp2_probe(sds)
                         ? std::min(std::min(max_k_pos, max_k_gen),
                                    adapt::copy_cap(k_slot, verify_limit, total_verify_rows, rows_reserved))
                         : k_slot);
@@ -4562,9 +4566,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // so copy-draft front-runners cannot leapfrog stragglers or blow row budget!
                 // The K=0 probe keeps its one row, whatever the token: it is there to measure the acceptance.
                 for (size_t i = 0; i < dec_slots.size(); ++i) {
-                    if (tp2_probe_idx >= 0 && dec_slots[i].req_id == elig_ids[static_cast<size_t>(tp2_probe_idx)]) {
-                        pruned_ks[i] = std::max(pruned_ks[i], 1);
-                    }
+                    if (is_tp2_probe(dec_slots[i])) pruned_ks[i] = std::max(pruned_ks[i], 1);
                     if (dec_slots[i].k_slot > 0 &&
                         (dec_slots[i].neural_idx >= 0 || dec_slots[i].used_copy_draft)) {
                         dec_slots[i].k_slot = std::min(dec_slots[i].k_slot, pruned_ks[i]);
@@ -4622,10 +4624,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const size_t base_off =
                         static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
                     if (base_off + static_cast<size_t>(sds.k_slot) > draft_confs.size()) continue;
+                    auto dr_cfg = engine->tp2_dynamic_k.dead_rows_cfg();
+                    if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);
                     const auto dr_plan = ds41::tp2::compute_dead_rows_plan(
                         static_cast<uint32_t>(sds.k_slot),
                         draft_confs.data() + base_off,
-                        engine->tp2_dynamic_k.dead_rows_cfg(),
+                        dr_cfg,
                         engine->tp2_dynamic_k.p_cold_ewma());
                     if (dr_plan.pruned_rows > 0u) {
                         sds.k_slot = static_cast<int32_t>(dr_plan.last_live_k);
@@ -4829,6 +4833,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         (step_verify_mode == ds41::bverify::SpecVerifyMode::Gumbel);
                     if (!is_greedy && !is_stoch_sam && !is_gumbel_sam) continue;
 
+                    if (is_tp2_probe(sds)) continue; // no suffix after the token of the K=0 probe
                     // (2) Post-DSpark SAM Chaining (j = k_neural .. K-1): greedy (T<=0) AND exact PointMass (T>0)!
                     // Keep calibration sweep verify M exact by skipping post-budget SAM expansion during sweep.
                     if (profiled_budget_step && engine->profiled_budget_cfg.sweep) continue;
