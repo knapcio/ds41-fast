@@ -54,7 +54,7 @@
 #include "ds41_moe_w2_geom.hpp"
 #include "ds41_nvme_offload_spec.hpp"
 #include "ds41_ptx_l2_hints.cuh"
-#include "ds41_split_w2_strips.cuh"
+#include "ds41_split_strips.cuh"
 #include "ds41_tp2_cold_shield.hpp"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
@@ -268,8 +268,8 @@ inline constexpr bool tp2_should_use_w1w3_m32(int M, bool decode_m32_enabled) no
 
 // DS41_TP2_DECODE_STREAM, how a decode pass reads its experts:
 //   0  W1/W3 and W2 staged in shared memory, resident weights with the evict_last hint
-//   1  W2 straight into registers (ds41_split_w2_strips.cuh)
-//   2  also: resident W1/W3 with the evict_first hint, so that a pass does not push its own scratch out of the L2
+//   1  W2 straight into registers in strips (ds41_split_strips.cuh)
+//   2  also: resident W1/W3 with the evict_first hint and two blocks per SM instead of four
 inline constexpr int kTp2DecodeStreamDefault = 0;
 
 inline int parse_tp2_decode_stream_env(const char* v) noexcept {
@@ -3915,7 +3915,7 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
-    const bool w2_strips = decode_stream >= 1 && d_work_ctrs != nullptr && ds41::split_w2::supports(inter_rank, M, H);
+    const bool strips = decode_stream >= 1 && d_work_ctrs != nullptr && ds41::split_strips::supports(inter_rank, M, H);
     auto dispatch = [&](auto is_cold_tag, auto dev_tbl_tag) -> cudaError_t {
         constexpr bool kIsCold = decltype(is_cold_tag)::value;
         constexpr bool kDevTbl = decltype(dev_tbl_tag)::value;
@@ -3928,7 +3928,7 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, H, inter_rank, d_work_ctrs ? (d_work_ctrs + 0) : nullptr,
                 d_fault_out, blob_offs);
         } else {
-            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm;
+            const int grid_w1 = (sm_count > 0 ? sm_count : 48) * (decode_stream >= 2 ? 2 : Tp2SplitSmemBudget::kDecodeW1W3CtasPerSm);
             rt_tp2_split_w1w3_kernel<true, kIsCold, kDevTbl><<<grid_w1, 128, 0, stream>>>(
                 d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
                 d_hot_ei_map, d_num_hot,
@@ -3940,11 +3940,10 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
         cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
 
-        if (w2_strips) {
-            return ds41::split_w2::launch_split_w2_strips(
+        if (strips) {
+            return ds41::split_strips::launch_split_w2_strips(
                 d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot, d_hot_slot_ptrs, kDevTbl,
-                d_expert_rows, d_pair_slot, d_partials, M, H, inter_rank, d_work_ctrs + 1, d_fault_out,
-                blob_offs.off_w2, blob_offs.off_s2, sm_count, stream);
+                d_expert_rows, d_pair_slot, d_partials, d_work_ctrs + 1, d_fault_out, blob_offs, sm_count, stream);
         }
         const bool use_m32 = (M >= 24);
         const int grid_w2 = (sm_count > 0 ? sm_count : 48) *
@@ -4327,6 +4326,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     if (err != cudaSuccess) return err;
 
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
+    const bool strips = decode_stream >= 1 && d_work_ctrs != nullptr && ds41::split_strips::supports(inter_rank, M, H);
     if (use_w13_m32) {
         const int grid_w1 = (sm_count > 0 ? sm_count : 48) * Tp2SplitSmemBudget::kDecodeW1W3M32CtasPerSm;
         if (use_dev_tbl) {
@@ -4381,11 +4381,10 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
         nullptr, nullptr, nullptr);
     if (err != cudaSuccess) return err;
 
-    if (decode_stream >= 1 && d_work_ctrs != nullptr && ds41::split_w2::supports(inter_rank, M, H)) {
-        return ds41::split_w2::launch_split_w2_strips(
+    if (strips) {
+        return ds41::split_strips::launch_split_w2_strips(
             d_act_fp8, d_act_scale, d_expert_offs, d_active_exp, d_cold_ei_map, d_num_cold, compute_ptrs, use_dev_tbl,
-            d_expert_rows, d_pair_slot, d_partials, M, H, inter_rank, d_work_ctrs + 3, d_fault_out,
-            blob_offs.off_w2, blob_offs.off_s2, sm_count, stream);
+            d_expert_rows, d_pair_slot, d_partials, d_work_ctrs + 3, d_fault_out, blob_offs, sm_count, stream);
     }
     const bool use_m32 = (M >= 24);
     const int grid_w2 = (sm_count > 0 ? sm_count : 48) *

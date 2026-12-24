@@ -6,6 +6,9 @@
 // `done_seq` is always ahead answers the kernels, and "cold" experts lie in staging slots that are already filled.
 //
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
+//                              [--pool SLOTS] [--only TEXT]
+//
+// "level N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 //
 // Every variant must give the output bytes of the first one. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error.
 
@@ -157,6 +160,7 @@ static int run(int argc, char** argv) {
     auto ints = [](const char* s) { std::vector<int> v; for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; } return v; };
     for (int i = 1; i + 1 < argc; ++i) {
         if (!std::strcmp(argv[i], "--reps")) reps = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--pool")) pool = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--cold")) cold = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--rows")) rows_list = ints(argv[++i]);
         else if (!std::strcmp(argv[i], "--experts")) u_list = ints(argv[++i]);

@@ -1833,7 +1833,7 @@ test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
 # Routed experts of one decode step at the widths of one and two ranks, from a pool larger than the L2: the bytes of every
 # variant and the time of 40 layers. No model needed. SPLIT_MOE_ARGS="--width 2304 --rows 3 --experts 13".
 .PHONY: bench-split-moe-decode-gpu
-$(BUILD)/bench_split_moe_decode_gpu: tests/bench_split_moe_decode_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_split_w2_strips.cuh include/ds41_tp2_compact_slot.hpp | $(BUILD)
+$(BUILD)/bench_split_moe_decode_gpu: tests/bench_split_moe_decode_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_split_strips.cuh include/ds41_tp2_compact_slot.hpp | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -lpthread -ldl -o $@
 
 bench-split-moe-decode-gpu: $(BUILD)/bench_split_moe_decode_gpu

@@ -710,17 +710,17 @@ static void test_wave_b2_source_wiring_invariants() {
         CHECK(view < sp_src.find("__global__", beg));
     }
 
-    const std::string strips = read_file_text("include/ds41_split_w2_strips.cuh");
-    CHECK(strips.find("slot_ref_address(ref)") != std::string::npos && strips.find("slot_ref_is_compact(ref)") != std::string::npos);
+    const std::string strips = read_file_text("include/ds41_split_strips.cuh");
+    CHECK(strips.find("slot_ref_address(") != std::string::npos && strips.find("slot_ref_is_compact(") != std::string::npos);
 
     // DS41_TP2_DECODE_STREAM: phase A and the pipelined phase B take the register-fed W2 under the same condition.
     CHECK(sp::parse_tp2_decode_stream_env(nullptr) == sp::kTp2DecodeStreamDefault);
     CHECK(sp::parse_tp2_decode_stream_env("0") == 0 && sp::parse_tp2_decode_stream_env("1") == 1);
     CHECK(sp::parse_tp2_decode_stream_env("9") == 2 && sp::parse_tp2_decode_stream_env("-1") == 0);
-    CHECK(sp_src.find("ds41::split_w2::supports(inter_rank, M, H)", pa_pos) < pb_pos);
-    CHECK(sp_src.find("ds41::split_w2::supports(inter_rank, M, H)", pbp_pos) != std::string::npos);
-    CHECK(ds41::split_w2::supports(1152, 23, 5120) && !ds41::split_w2::supports(1152, 24, 5120) && ds41::split_w2::supports(2304, 1, 5120));
-    CHECK(!ds41::split_w2::supports(576, 3, 5120) && !ds41::split_w2::supports(768, 3, 5120) && !ds41::split_w2::supports(1152, 3, 5100));
+    CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pa_pos) < pb_pos);
+    CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pbp_pos) != std::string::npos);
+    CHECK(ds41::split_strips::supports(1152, 23, 5120) && !ds41::split_strips::supports(1152, 24, 5120) && ds41::split_strips::supports(2304, 1, 5120));
+    CHECK(!ds41::split_strips::supports(576, 3, 5120) && !ds41::split_strips::supports(768, 3, 5120) && !ds41::split_strips::supports(1152, 3, 5100));
 
     // 4. `26_moe.cuh` decode path wiring:
     //    - `finish_shared()` joins AFTER cold W2 and RIGHT BEFORE canonical_combine_f32
