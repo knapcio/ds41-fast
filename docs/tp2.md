@@ -169,6 +169,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_LOOKAHEAD_MAX` | `{{DEFAULT_TP2_LOOKAHEAD_MAX}}` | Most experts to read ahead per layer, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED` | `0` | `1` lets the GPU guess with the router of the next layer instead, up to `DS41_OFFLOAD_ROUTER_PRED_K` experts per layer. This is the default on one Spark |
 | `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |
+| `DS41_TP2_C1_PLANNER_DEPTH` | `0` | `1` lets a single request draft up to seven tokens (eight on two Sparks) when its drafts hold, as on three and four Sparks. `0` stops at five. The output does not change |
 | `DS41_TP2_DK_MIN_K` | `0` | Shortest draft with one or two active requests. `0` lets the engine skip drafts when they do not pay |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops late drafts that are unlikely to be used: below a probability of 0.20, more when many experts are missing. A number from `0` to `0.99` fixes the limit, `0` keeps all drafts |
 | `DS41_COPY_FIRST` | `1` | Drafts from the text of the conversation when the answer repeats it, without running the draft model |

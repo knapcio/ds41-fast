@@ -29,6 +29,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace ds41::tp2 {
@@ -56,6 +57,7 @@ struct DynamicKConfig {
     uint32_t min_k_low_c            = 0u;      // Optional floor on K for C<=2 (0 = unrestricted)
     uint32_t k0_probe_steps         = 16u;     // At K=0, one step in this many drafts K=1 (0 = never)
     double   dense_attn_base_ms     = 0.72;    // Per-layer fixed dense Attn+Router+RoCE+Head ms (28.7 ms / 40L)
+    bool     c1_planner_depth       = false;   // DS41_TP2_C1_PLANNER_DEPTH, see lone_request_depth_cap()
 
     // Full discrete K ladder (highest to lowest) including 4 and 2 for fine Prose control
     static constexpr std::array<uint32_t, 6> kLadder = {5u, 4u, 3u, 2u, 1u, 0u};
@@ -91,6 +93,26 @@ struct DynamicKDecision {
     bool     needs_scratch_subpass    = false; // True when active_reqs > min_layer_cap / 6 (M*6 > min_layer_cap even at K=0)
     uint32_t max_reqs_per_pass        = 0u;    // Safe single-pass request cap: min_layer_cap / kTopK
 };
+
+// DS41_TP2_C1_PLANNER_DEPTH: `1` turns it on, unset or any other text leaves it off.
+inline bool c1_planner_depth_from_env() noexcept {
+    const char* v = std::getenv("DS41_TP2_C1_PLANNER_DEPTH");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+// Longest draft of a step with one request. The governor knows only the mean acceptance and never plans more than
+// DS41_SPEC_K drafts. With `planner_prunes` the C=1 planners cut each draft by its own confidence at the same
+// NVMe-aware prices, so the governor only decides whether to draft at all, and the depth follows
+// DS41_C1_ADAPT_DEPTH as on three and four ranks. The limits of one cache pass and of the split decode path hold.
+inline int lone_request_depth_cap(
+    const DynamicKDecision& plan, uint32_t split_row_limit, bool planner_prunes
+) noexcept {
+    const int planned = static_cast<int>(plan.chosen_k);
+    if (!planner_prunes || planned == 0 || plan.k0_probe) return planned;
+    uint32_t rows = plan.max_reqs_per_pass;
+    if (split_row_limit > 0u) rows = std::min(rows, split_row_limit);
+    return std::max(planned, static_cast<int>(rows) - 1); // a plan past the split path keeps its depth
+}
 
 class DynamicKGovernor {
 public:
@@ -142,6 +164,7 @@ public:
 
     uint32_t min_layer_cap() const noexcept { return cfg_.min_layer_cap; }
     uint32_t split_row_limit() const noexcept { return cfg_.split_row_limit; }
+    bool c1_planner_depth() const noexcept { return cfg_.c1_planner_depth; }
     uint32_t avg_resident_cap() const noexcept { return cfg_.avg_resident_cap; }
 
     // Deterministically observe completed step outcomes (identical inputs on both TP=2 ranks!).
