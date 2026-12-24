@@ -505,9 +505,20 @@ static void test_pack_layout_detection() {
     ::setenv("DS41_FORCE_HOST_SLAB", "1", 1);
     std::string err;
 
+    // A one-rank pack without routed experts loads its vision weights on demand: the layout is known from the
+    // metadata, but nothing is mapped yet.
+    ::unsetenv("DS41_TP2_VISION_OFFLOAD");
     {
         ds41::pack::PackVmmLoader loader;
         assert(loader.load_file(rep_path, /*use_o_direct=*/false));
+        assert(detect_pack_vision_layout(loader, &err) == VisionWeightLayout::None);
+        assert(detect_pack_vision_layout_metadata(loader, &err) == VisionWeightLayout::Replicated);
+    }
+    {
+        ::setenv("DS41_TP2_VISION_OFFLOAD", "0", 1);
+        ds41::pack::PackVmmLoader loader;
+        assert(loader.load_file(rep_path, /*use_o_direct=*/false));
+        ::unsetenv("DS41_TP2_VISION_OFFLOAD");
         assert(detect_pack_vision_layout(loader, &err) == VisionWeightLayout::Replicated);
         assert(pack_has_all_vision_tensors(loader, &err));
     }

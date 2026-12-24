@@ -198,7 +198,22 @@ bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
     return true;
 }
 
-bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
+void Ds41Tp4Runtime::poison_nvme_offload() noexcept {
+    if (tp2_gpu_fault_host_ != nullptr &&
+        __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE) == ds41::tp2::kTp2FaultNone) {
+        __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultIoError, __ATOMIC_RELEASE);
+    }
+    if (comm_.ring_fault_host != nullptr) {
+        __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+    }
+    if (comm_.abort_transport) {
+        comm_.abort_transport();
+    } else if (comm_.poison_ring) {
+        comm_.poison_ring();
+    }
+}
+
+bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     int layer_id,
     int M,
     int H,
@@ -215,32 +230,19 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
     float* d_moe_out,
     std::string* err_out
 ) {
-    auto poison_on_tp2_fault = [&]() noexcept {
-        if (tp2_gpu_fault_host_ != nullptr &&
-            __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE) == ds41::tp2::kTp2FaultNone) {
-            __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultIoError, __ATOMIC_RELEASE);
-        }
-        if (comm_.ring_fault_host != nullptr) {
-            __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
-        }
-        if (comm_.abort_transport) {
-            comm_.abort_transport();
-        } else if (comm_.poison_ring) {
-            comm_.poison_ring();
-        }
-    };
-    if (layer_id < 0 || layer_id >= kNumLayers || I_rank != ds41::tp2_split_moe::kTp2InterRank) {
-        if (err_out) *err_out = "TP=2 offload MoE invalid layer_id or expert width";
+    const auto offload_spec = ds41::tp::NvmeOffloadSpec::for_world(weights_->world_size());
+    if (layer_id < 0 || layer_id >= kNumLayers || !offload_spec.active || I_rank != offload_spec.inter_per_rank) {
+        if (err_out) *err_out = "NVMe offload MoE invalid layer_id or expert width";
         return false;
     }
-    if (tp2_is_faulted()) {
-        poison_on_tp2_fault();
-        if (err_out) *err_out = "TP=2 NVMe offload is faulted (fail-closed) at layer " + std::to_string(layer_id);
+    if (nvme_offload_is_faulted()) {
+        poison_nvme_offload();
+        if (err_out) *err_out = "NVMe offload is faulted (fail-closed) at layer " + std::to_string(layer_id);
         return false;
     }
     if (!tp2_slot_table_dev_ || !tp2_slot_table_host_ || !tp2_doorbell_dev_ || !tp2_doorbell_host_ ||
         !tp2_gpu_fault_dev_ || !d_tp2_partials_ || !d_tp2_hot_active_ptrs_ || !d_tp2_cold_active_ptrs_) {
-        if (err_out) *err_out = "TP=2 offload device tables not initialized";
+        if (err_out) *err_out = "NVMe offload device tables not initialized";
         return false;
     }
 
@@ -301,7 +303,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
                 d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                d_tp2_work_ctrs_, M, H, sm_count_, stream_,
+                d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
                 /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
@@ -312,7 +314,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
                     d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                    tp2_gpu_fault_dev_, M, H, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
+                    tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
@@ -329,7 +331,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
                     d_tp2_cold_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                    d_tp2_work_ctrs_, M, H, sm_count_, stream_,
+                    d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
                     /*dev_ptr_table=*/true, tp2_gpu_fault_dev_),
                     "tp2 decode_phase_b_cold", err_out)) {
                 return false;
@@ -357,7 +359,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     promo_cfg.is_mode_a ? d_hot_ptrs_mut : nullptr,
                     d_cold_ptrs_mut, d_tp2_promo_barrier_,
                     static_cast<uint32_t>(layer_id), promo_stream,
-                    ds41::tp2_split_moe::kTp2SlotStrideBytes, promo_cfg.grid_ctas,
+                    static_cast<size_t>(offload_spec.slot_bytes), promo_cfg.grid_ctas,
                     promo_cfg.is_mode_a ? d_hot_slots_mut : nullptr,
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
@@ -396,7 +398,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 return false;
             }
         }
-        return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed decode", err_out);
+        return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed decode", err_out);
     }
 
     // Prefill / Wide-Batch Double-Buffered Cold-Bank Path (NEVER mutates decode LRU cache!):
@@ -406,34 +408,34 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
         const uint64_t t0_ns = ds41::tp2::steady_now_ns();
         while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
-            if (tp2_is_faulted()) {
-                poison_on_tp2_fault();
-                if (err_out) *err_out = "TP=2 NVMe proxy faulted before prefill cold sweep";
+            if (nvme_offload_is_faulted()) {
+                poison_nvme_offload();
+                if (err_out) *err_out = "NVMe proxy faulted before prefill cold sweep";
                 return false;
             }
             if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
                 if (tp2_gpu_fault_host_ != nullptr) {
                     __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
                 }
-                poison_on_tp2_fault();
-                if (err_out) *err_out = "TP=2 NVMe proxy quiesce timeout before prefill cold sweep";
+                poison_nvme_offload();
+                if (err_out) *err_out = "NVMe proxy quiesce timeout before prefill cold sweep";
                 return false;
             }
             ds41::tp2::cpu_relax();
         }
         const uint64_t promo_target = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
         while (tp2_doorbell_host_->load_promo_done_seq_acquire() < promo_target) {
-            if (tp2_is_faulted()) {
-                poison_on_tp2_fault();
-                if (err_out) *err_out = "TP=2 NVMe proxy faulted waiting for decode staging release";
+            if (nvme_offload_is_faulted()) {
+                poison_nvme_offload();
+                if (err_out) *err_out = "NVMe proxy faulted waiting for decode staging release";
                 return false;
             }
             if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
                 if (tp2_gpu_fault_host_ != nullptr) {
                     __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
                 }
-                poison_on_tp2_fault();
-                if (err_out) *err_out = "TP=2 decode staging release timeout before prefill cold sweep";
+                poison_nvme_offload();
+                if (err_out) *err_out = "NVMe decode staging release timeout before prefill cold sweep";
                 return false;
             }
             ds41::tp2::cpu_relax();
@@ -506,7 +508,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             static_cast<int>(tp2_prefill_bank_slots_), contiguous_bulk_cold);
         if (!wave_plan.valid) {
             drain_prestream();
-            poison_on_tp2_fault();
+            poison_nvme_offload();
             if (err_out) *err_out = "plan_ascending_eid_waves failed";
             return false;
         }
@@ -552,7 +554,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     pre_plan.cold_eids_lba.data(),
                     static_cast<uint32_t>(pre_plan.cold_eids_lba.size()),
                     static_cast<uint32_t>(dst_bank), ph)) {
-                poison_on_tp2_fault();
+                poison_nvme_offload();
                 if (err_out) *err_out = "PrefillColdBankController::start_eids_async(L+1 prestream) failed";
                 return false;
             }
@@ -584,13 +586,13 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_,
                                 d_expert_offs_, d_active_exp_, /*d_ei_map=*/nullptr, d_tp2_pf_num_sub_,
                                 d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_,
-                                d_tp2_work_ctrs_, M, H, sm_count_, stream_,
+                                d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
                                 /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
                                 "tp2 wave all_hot w1w3", err_out) ||
                     !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
                                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, n_act,
                                 d_tp2_hot_active_ptrs_, d_expert_rows_, d_pair_slot_,
-                                win_sh_ptr, d_moe_out, M, H, sm_count_, stream_,
+                                win_sh_ptr, d_moe_out, M, H, I_rank, sm_count_, stream_,
                                 /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
                                 "tp2 wave all_hot w2 accum", err_out)) {
                     drain_prestream();
@@ -612,7 +614,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 drain_prestream();
                 return false;
             }
-            return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed wave all_hot", err_out);
+            return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed wave all_hot", err_out);
         }
 
         // Validate contiguous CSR slices for every wave (fail-closed against non-monotonic CSR).
@@ -624,7 +626,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 ds41::tp2_wave_lm::find_wave_csr_slice(h_tp2_pf_active_exp_, n_act, w.e_lo, w.e_hi);
             if (!csr_slices[static_cast<size_t>(wi)].valid) {
                 drain_prestream();
-                poison_on_tp2_fault();
+                poison_nvme_offload();
                 if (err_out) *err_out = "find_wave_csr_slice failed (non-ascending active_exp)";
                 return false;
             }
@@ -674,7 +676,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     static_cast<uint32_t>(layer_id), w0_lba.data(),
                     static_cast<uint32_t>(w0_lba.size()),
                     static_cast<uint32_t>(wave_start_bank), bank_h[static_cast<size_t>(wave_start_bank)])) {
-                poison_on_tp2_fault();
+                poison_nvme_offload();
                 if (err_out) *err_out = "PrefillColdBankController::start_eids_async(wave0) failed";
                 return false;
             }
@@ -690,7 +692,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             const int next_bank = cur_bank ^ 1;
 
             if (!tp2_prefill_ctrl_.finish_chunk_async(bank_h[static_cast<size_t>(cur_bank)])) {
-                poison_on_tp2_fault();
+                poison_nvme_offload();
                 if (err_out) *err_out = "PrefillColdBankController::finish_chunk_async(wave) failed";
                 return false;
             }
@@ -710,7 +712,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                             static_cast<uint32_t>(layer_id), wn_lba.data(),
                             static_cast<uint32_t>(wn_lba.size()),
                             static_cast<uint32_t>(next_bank), bank_h[static_cast<size_t>(next_bank)])) {
-                        poison_on_tp2_fault();
+                        poison_nvme_offload();
                         if (err_out) *err_out = "PrefillColdBankController::start_eids_async(next wave) failed";
                         return false;
                     }
@@ -729,17 +731,17 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     const uint8_t* ptr = tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(cur_bank), e);
                     if (!ptr) {
                         drain_prestream();
-                        poison_on_tp2_fault();
+                        poison_nvme_offload();
                         if (err_out) *err_out = "PrefillColdBankController returned null wave bank expert ptr";
                         return false;
                     }
                     cold_bank_ptrs[static_cast<size_t>(e)] = ptr;
                 }
                 if (!ds41::tp2_wave_lm::build_wave_effective_ptrs(
-                        wave, tp2_slot_table_host_->hot_slot_ptrs[layer_id],
+                        wave, offload_spec.blob_offsets(), tp2_slot_table_host_->hot_slot_ptrs[layer_id],
                         cold_bank_ptrs.data(), eff_ptrs)) {
                     drain_prestream();
-                    poison_on_tp2_fault();
+                    poison_nvme_offload();
                     if (err_out) *err_out = "build_wave_effective_ptrs failed";
                     return false;
                 }
@@ -759,14 +761,14 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                                 d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin,
                                 /*d_ei_map=*/nullptr, d_b_num,
                                 d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_,
-                                d_b_ctrs, M, H, sm_count_, stream_,
+                                d_b_ctrs, M, H, I_rank, sm_count_, stream_,
                                 /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
                                 "tp2 wave w1w3", err_out) ||
                     !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
                                 d_moe_act_fp8_, d_moe_act_sc_,
                                 d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin, sl.ei_count,
                                 d_b_ptrs, d_expert_rows_, d_pair_slot_,
-                                win_sh_ptr, d_moe_out, M, H, sm_count_, stream_,
+                                win_sh_ptr, d_moe_out, M, H, I_rank, sm_count_, stream_,
                                 /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
                                 "tp2 wave w2 accum", err_out)) {
                     drain_prestream();
@@ -787,7 +789,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             drain_prestream();
             return false;
         }
-        return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed wave sweep", err_out);
+        return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed wave sweep", err_out);
     }
 
     // Fallback path (`DS41_TP2_PREFILL_EID_WAVE=0`): drain any stale pre-stream first.
@@ -818,7 +820,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
     const char* env_1sweep = std::getenv("DS41_TP2_PREFILL_1SWEEP");
     const bool enable_1sweep = (!env_1sweep || env_1sweep[0] == '\0') ? true : (std::atoi(env_1sweep) != 0);
     const auto tile_plan = ds41::tp2_split_moe::plan_tp2_prefill_w2_tiles(
-        M, H,
+        M, offload_spec.blob_offsets(),
         (d_pf_scratch_arena_ != nullptr) ? pf_scratch_arena_bytes_ : 0u,
         layer_total_cold,
         tp2_partials_max_m_,
@@ -903,7 +905,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         ds41::tp2::PrefillSweepPlan plan{};
         if (!tp2_prefill_ctrl_.plan_layer_sweep(
                 static_cast<uint32_t>(layer_id), active_u16.data(), active_u16.size(), plan)) {
-            poison_on_tp2_fault();
+            poison_nvme_offload();
             if (err_out) *err_out = "PrefillColdBankController::plan_layer_sweep failed";
             return false;
         }
@@ -923,7 +925,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         // Kick off chunk 0 async NVMe read into bank 0 BEFORE hot-expert GPU compute (full overlap!).
         if (plan.num_chunks > 0u) {
             if (!tp2_prefill_ctrl_.start_chunk_async(plan, 0u, 0u, bank_h[0])) {
-                poison_on_tp2_fault();
+                poison_nvme_offload();
                 if (err_out) *err_out = "PrefillColdBankController::start_chunk_async(0) failed";
                 return false;
             }
@@ -982,7 +984,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                     d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_ + sl.begin, d_tp2_num_hot_,
                     d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, pf_partials,
-                    d_tp2_work_ctrs_, sub_m, H, sm_count_, stream_,
+                    d_tp2_work_ctrs_, sub_m, H, I_rank, sm_count_, stream_,
                     /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
                     "tp2 pf hot compute", err_out);
             }
@@ -990,17 +992,17 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                        win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_,
                        d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_ + sl.begin, d_tp2_num_hot_,
                        d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_,
-                       d_tp2_work_ctrs_ + 0, sub_m, H, sm_count_, stream_,
+                       d_tp2_work_ctrs_ + 0, sub_m, H, I_rank, sm_count_, stream_,
                        /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
                        "tp2 pf hot w1w3", err_out) &&
                    check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_tile_slots(
                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                        d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_ + sl.begin, d_tp2_num_hot_,
                        d_tp2_hot_active_ptrs_, pf_partials, d_tp2_work_ctrs_ + 1,
-                       sub_m, n_tile, sm_count_, stream_,
+                       sub_m, n_tile, I_rank, sm_count_, stream_,
                        /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_,
                        /*col0=*/0, /*w2_col_base=*/0,
-                       ds41::tp2_split_moe::kTp2OffW2, ds41::tp2_split_moe::kTp2OffS2),
+                       offload_spec.off_w2, offload_spec.off_s2),
                        "tp2 pf hot w2 tile0", err_out);
         };
 
@@ -1016,7 +1018,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             const uint32_t next_bank = (chunk + 1u) & 1u;
 
             if (!tp2_prefill_ctrl_.finish_chunk_async(bank_h[cur_bank])) {
-                poison_on_tp2_fault();
+                poison_nvme_offload();
                 if (err_out) *err_out = "PrefillColdBankController::finish_chunk_async failed";
                 return false;
             }
@@ -1028,7 +1030,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                     }
                 }
                 if (!tp2_prefill_ctrl_.start_chunk_async(plan, chunk + 1u, next_bank, bank_h[next_bank])) {
-                    poison_on_tp2_fault();
+                    poison_nvme_offload();
                     if (err_out) *err_out = "PrefillColdBankController::start_chunk_async(next) failed";
                     return false;
                 }
@@ -1042,7 +1044,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                 if (e < kNumRoutedExperts && eid_to_ei[e] >= 0) {
                     const uint8_t* ptr = tp2_prefill_ctrl_.bank_expert_ptr(cur_bank, e);
                     if (!ptr) {
-                        poison_on_tp2_fault();
+                        poison_nvme_offload();
                         if (err_out) *err_out = "PrefillColdBankController returned null bank expert ptr";
                         return false;
                     }
@@ -1072,32 +1074,32 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                             win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                             d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
                             d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_, pf_partials,
-                            d_b_ctrs, sub_m, H, sm_count_, stream_,
+                            d_b_ctrs, sub_m, H, I_rank, sm_count_, stream_,
                             /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
                             "tp2 pf cold compute", err_out)) {
                         return false;
                     }
                 } else {
                     if (total_stashed_cold + n_sub > tile_plan.max_stashed_cold) {
-                        poison_on_tp2_fault();
-                        if (err_out) *err_out = "TP=2 1-sweep cold W2 stash capacity exceeded";
+                        poison_nvme_offload();
+                        if (err_out) *err_out = "1-sweep cold W2 stash capacity exceeded";
                         return false;
                     }
                     if (!check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
                             win_act_fp8, win_act_sc, d_expert_rows_, d_pair_rw_,
                             d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
                             d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_,
-                            d_b_ctrs + 0, sub_m, H, sm_count_, stream_,
+                            d_b_ctrs + 0, sub_m, H, I_rank, sm_count_, stream_,
                             /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
                             "tp2 pf cold w1w3", err_out) ||
                         !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_tile_slots(
                             d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                             d_expert_offs_, d_active_exp_, d_b_map, d_b_num,
                             d_b_ptrs, pf_partials, d_b_ctrs + 1,
-                            sub_m, n_tile, sm_count_, stream_,
+                            sub_m, n_tile, I_rank, sm_count_, stream_,
                             /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_,
                             /*col0=*/0, /*w2_col_base=*/0,
-                            ds41::tp2_split_moe::kTp2OffW2, ds41::tp2_split_moe::kTp2OffS2),
+                            offload_spec.off_w2, offload_spec.off_s2),
                             "tp2 pf cold w2 tile0", err_out) ||
                         !check_cuda(ds41::tp2_split_moe::launch_tp2_stash_cold_w2_tail(
                             d_active_exp_, d_b_map, n_sub, d_b_ptrs,
@@ -1147,10 +1149,10 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                         d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                         d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, /*d_num_subset=*/nullptr,
                         d_tp2_hot_active_ptrs_, pf_partials, d_tp2_work_ctrs_ + 0,
-                        sub_m, n_tile, sm_count_, stream_,
+                        sub_m, n_tile, I_rank, sm_count_, stream_,
                         /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_,
                         /*col0=*/col0, /*w2_col_base=*/0,
-                        ds41::tp2_split_moe::kTp2OffW2, ds41::tp2_split_moe::kTp2OffS2,
+                        offload_spec.off_w2, offload_spec.off_s2,
                         /*fixed_num_subset=*/n_hot),
                         "tp2 pf hot w2 tileN", err_out)) {
                     return false;
@@ -1161,7 +1163,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
                         d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                         d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, /*d_num_subset=*/nullptr,
                         d_tp2_cold_active_ptrs_, pf_partials, d_tp2_work_ctrs_ + 1,
-                        sub_m, n_tile, sm_count_, stream_,
+                        sub_m, n_tile, I_rank, sm_count_, stream_,
                         /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_,
                         /*col0=*/col0, /*w2_col_base=*/n_tile,
                         /*w2_slot_off=*/0u, /*s2_slot_off=*/tile_plan.stash_s2_off,
@@ -1191,7 +1193,7 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         }
     }
 
-    return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed prefill", err_out);
+    return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed prefill", err_out);
 }
 
 bool Ds41Tp4Runtime::run_moe_sublayer(
@@ -2177,8 +2179,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
     };
 
-    if (tp2_offload_active_) {
-        if (!run_tp2_offload_moe_routed(
+    if (nvme_offload_active_) {
+        if (!run_nvme_offload_moe_routed(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,

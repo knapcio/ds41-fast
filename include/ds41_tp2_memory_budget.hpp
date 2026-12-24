@@ -21,6 +21,7 @@
 #include "ds41_config.h"
 #include "ds41_gb10_display_carveout.hpp"
 #include "ds41_packed_bf16.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_vision_nvme_offload.hpp"
 
 #include <algorithm>
@@ -248,17 +249,18 @@ struct Tp2ReclamationPolicy {
     }
 };
 
-// TP=2 default for DS41_Z2B_MXFP8 is OFF (false), whereas TP=4/TP=3 retain default ON (true).
+// Default of DS41_Z2B_MXFP8, from the shared topology policy: OFF where experts stream from NVMe (W <= 2, saves the
+// duplicate buffer), ON at W=3 and W=4.
 inline bool resolve_z2b_mxfp8_for_world(int world_size, const char* env_override) noexcept {
-    const bool default_val = (world_size != kTp2WorldSize);
-    return ds41::parse_bool_with_default(env_override, default_val);
+    return ds41::parse_bool_with_default(
+        env_override, ds41::tp::TpTopologySpec::for_world(world_size).default_z2b_mxfp8);
 }
 
 inline bool env_z2b_mxfp8_for_world(int world_size) noexcept {
     return resolve_z2b_mxfp8_for_world(world_size, std::getenv("DS41_Z2B_MXFP8"));
 }
 
-// TP=2 default Vision mode is ExternalOnDemand (0 MiB resident during text decode/prefill,
+// Default Vision mode at W <= 2 is ExternalOnDemand (0 MiB resident during text decode/prefill,
 // 100% Vision ON via SHA-256-verified NVMe reload + 60s idle unload) unless explicitly
 // disabled via DS41_TP2_VISION_OFFLOAD=0; TP=3/TP=4 keep VisionMode::Replicated.
 inline VisionMode resolve_default_vision_mode_for_world(
@@ -266,7 +268,8 @@ inline VisionMode resolve_default_vision_mode_for_world(
     const char* env_override = nullptr
 ) noexcept {
     if (ds41::vision_offload::resolve_tp2_vision_offload_enabled(
-            world_size, /*budget_requests_offload=*/(world_size == kTp2WorldSize), env_override)) {
+            world_size, /*budget_requests_offload=*/ds41::tp::TpTopologySpec::for_world(world_size).default_lazy_vision,
+            env_override)) {
         return VisionMode::ExternalOnDemand;
     }
     return VisionMode::Replicated;

@@ -19,6 +19,7 @@
 
 namespace ds41::moe_w2 {
 
+inline constexpr int kTp1InterPerRank = kMoeInterSize;     // 2304
 inline constexpr int kTp2InterPerRank = kMoeInterSize / 2; // 1152
 inline constexpr int kTp3InterPerRank = kMoeInterSize / 3; // 768
 inline constexpr int kSmemPerSm       = 96 * 1024;         // GB10
@@ -29,17 +30,17 @@ constexpr bool p13c_width(int inter_rank) noexcept {
            inter_rank == kTp3InterPerRank || inter_rank == kTp2InterPerRank;
 }
 constexpr bool p13c_kernel_width(int inter_rank) noexcept {
-    return p13c_width(inter_rank);
+    return p13c_width(inter_rank) || inter_rank == kTp1InterPerRank;
 }
 
 // Widths with LPT kernels. 768 has the split pair at modes 0 and 1 only (lpt_mode_768 below), in one wave unless
-// DS41_TP3_MOE_2WAVE_AR is on (ds41_tp3_moe_2wave.hpp). 1152 stages K in 2x576 chunks (lpt_mode_1152 below).
+// DS41_TP3_MOE_2WAVE_AR is on (ds41_tp3_moe_2wave.hpp). 1152/2304 stage K in 576-wide chunks (lpt_mode_1152 below).
 constexpr bool lpt_width(int inter_rank) noexcept {
     return inter_rank == 512 || inter_rank == kMoeInterPerRank ||
            inter_rank == kTp3InterPerRank || inter_rank == kTp2InterPerRank;
 }
 constexpr bool lpt_kernel_width(int inter_rank) noexcept {
-    return lpt_width(inter_rank);
+    return lpt_width(inter_rank) || inter_rank == kTp1InterPerRank;
 }
 
 // Widths with the M <= 8 row tiles (DS41_C1_W1W3, DS41_C1_W2) and the RedAsync overlap of W1/W3 and W2.
@@ -53,6 +54,10 @@ constexpr bool wormhole_width(int inter_rank) noexcept {
 // Widths with the DSpark router, W1/W3 and W2 kernels of the fast draft body. The M3 chain needs c1_width.
 constexpr bool dspark_width(int inter_rank) noexcept { return p13c_width(inter_rank); }
 constexpr bool dspark_kernel_width(int inter_rank) noexcept { return p13c_kernel_width(inter_rank); }
+
+// The same two checks for the static_assert of a kernel: nvcc rejects a call of a host function there.
+template <int K_DIM> inline constexpr bool kP13cKernelWidth   = p13c_kernel_width(K_DIM);
+template <int K_DIM> inline constexpr bool kDsparkKernelWidth = dspark_kernel_width(K_DIM);
 
 // LPT without a two-wave sink.
 constexpr bool one_wave_only(int inter_rank) noexcept { return lpt_width(inter_rank) && !wormhole_width(inter_rank); }
@@ -118,13 +123,13 @@ constexpr int lpt_mode_1152(int rows, int mode, bool forced) noexcept {
 
 template <int K_DIM>
 struct Geom {
-    static_assert(K_DIM == 512 || K_DIM == 576 || K_DIM == 768 || K_DIM == 1152);
-    // Width 1152 stages K in 2 symmetric chunks of 576 (18 scale blocks each) with live FP32 accumulators,
-    // keeping p13c/LPT SMEM <= 32 KiB (4/4/3 CTAs/SM in p13c, 3 CTAs/SM in LPT modes 0/1/4/5) and strict
-    // ascending k = 0..35 MMA order (0-ULP bit-exact).
-    static constexpr int kChunkDim   = K_DIM == 1152 ? 576 : K_DIM;      // 512, 576, 768, 576
-    static constexpr int kNumChunks  = K_DIM / kChunkDim;                // 1, 1, 1, 2
-    static constexpr int kTotalBlks  = K_DIM / 32;                       // 16, 18, 24, 36
+    static_assert(K_DIM == 512 || K_DIM == 576 || K_DIM == 768 || K_DIM == 1152 || K_DIM == 2304);
+    // Widths 1152 (TP2) and 2304 (TP1) stage K in 2 or 4 symmetric chunks of 576 (18 scale blocks each)
+    // with live FP32 accumulators, keeping p13c/LPT SMEM <= 32 KiB (4/4/3 CTAs/SM in p13c, 3 CTAs/SM in
+    // LPT modes 0/1/4/5) and strict ascending k = 0..35 / 0..71 MMA order (0-ULP bit-exact).
+    static constexpr int kChunkDim   = (K_DIM == 1152 || K_DIM == 2304) ? 576 : K_DIM; // 512, 576, 768, 576, 576
+    static constexpr int kNumChunks  = K_DIM / kChunkDim;                // 1, 1, 1, 2, 4
+    static constexpr int kTotalBlks  = K_DIM / 32;                       // 16, 18, 24, 36, 72
     static constexpr int kBlks       = kChunkDim / 32;                   // 16, 18, 24, 18 (per staged chunk)
     static constexpr int kSfWords    = kChunkDim == 768 ? 6 : 5;         // 4 block scales per word (per chunk)
     static constexpr int kAStride    = kChunkDim == 512 ? 32 : (kChunkDim == 576 ? 40 : 48); // uint4, multiple of 8 for the c ^ (row & 7) swizzle
@@ -178,7 +183,7 @@ DS41_W2_HD constexpr bool has_tile_kernels(int inter) noexcept {
     return inter == kMoeInterPerRank || inter == moe_w2::kTp3InterPerRank || inter == moe_w2::kTp2InterPerRank;
 }
 DS41_W2_HD constexpr bool has_tile_kernel_inst(int inter) noexcept {
-    return has_tile_kernels(inter);
+    return has_tile_kernels(inter) || inter == moe_w2::kTp1InterPerRank;
 }
 
 // The world size that has this many expert columns per rank.
@@ -186,7 +191,7 @@ DS41_W2_HD constexpr int tile_world(int inter) noexcept {
     return inter == moe_w2::kTp2InterPerRank ? 2 : (inter == moe_w2::kTp3InterPerRank ? 3 : 4);
 }
 DS41_W2_HD constexpr int tile_kernel_world(int inter) noexcept {
-    return tile_world(inter);
+    return inter == moe_w2::kTp1InterPerRank ? 1 : tile_world(inter);
 }
 
 // Calls fn(std::integral_constant<int, width>) for the instance of a run-time width. Every width without
@@ -199,14 +204,17 @@ constexpr decltype(auto) with_tile_width(int inter, Fn&& fn) {
 }
 template <class Fn>
 constexpr decltype(auto) with_tile_width_all(int inter, Fn&& fn) {
+    if (inter == moe_w2::kTp1InterPerRank) return fn(std::integral_constant<int, moe_w2::kTp1InterPerRank>{});
     return with_tile_width(inter, static_cast<Fn&&>(fn));
 }
 
-// 576 = 3 x 192 = 4 x 128 + 64. 768 = 4 x 192 = 6 x 128. 1152 = 6 x 192 = 9 x 128 (8 x 6 = 48 SMs exact).
+// 576 = 3 x 192 = 4 x 128 + 64. 768 = 4 x 192 = 6 x 128. 1152 = 6 x 192 = 9 x 128 (8 x 6 = 48 SMs). 2304 = 12 x 192 = 18 x 128 (4 x 12 = 48 SMs).
 static_assert(kMoeInterPerRank % kNTile == 0 && moe_w2::kTp3InterPerRank % kNTile == 0 &&
-              moe_w2::kTp2InterPerRank % kNTile == 0);
-static_assert(moe_w2::kTp3InterPerRank % 128 == 0 && moe_w2::kTp2InterPerRank % 128 == 0);
-static_assert(48 % (moe_w2::kTp2InterPerRank / kNTile) == 0);
+              moe_w2::kTp2InterPerRank % kNTile == 0 && moe_w2::kTp1InterPerRank % kNTile == 0);
+static_assert(moe_w2::kTp3InterPerRank % 128 == 0 && moe_w2::kTp2InterPerRank % 128 == 0 &&
+              moe_w2::kTp1InterPerRank % 128 == 0);
+static_assert(48 % (moe_w2::kTp2InterPerRank / kNTile) == 0 &&
+              48 % (moe_w2::kTp1InterPerRank / kNTile) == 0);
 
 } // namespace ds41::prefill_moe
 

@@ -694,7 +694,7 @@ static void test_wave_b2_source_wiring_invariants() {
     //    - Separate `launch_discard_dead_scratch_l2` calls removed from decode branch (folded into promote!)
     //    - Mode A `is_mode_a` wires `d_hot_ptrs_mut`, `d_hot_slots_mut`, `promo_cfg.grid_ctas`, and `s_aux_` overlap
     const size_t dec_beg = s26_src.find("if (use_decode_split)");
-    const size_t dec_end = s26_src.find("run_tp2_offload_moe_routed decode", dec_beg);
+    const size_t dec_end = s26_src.find("run_nvme_offload_moe_routed decode", dec_beg);
     CHECK(dec_beg != std::string::npos && dec_end != std::string::npos && dec_beg < dec_end);
     const std::string dec_block = s26_src.substr(dec_beg, dec_end - dec_beg);
 

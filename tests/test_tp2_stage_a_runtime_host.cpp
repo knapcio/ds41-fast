@@ -7,7 +7,7 @@
 //      `tp2_residency_digest_u64` folds strictly when `world_size == 2`,
 //      `W=1`/`W=3`/`W=4` startup digests remain 100% bit-identical, and any
 //      1-bit cross-rank residency mismatch fails closed on `W=2`.
-//   2. `is_tp2_offload()` / missing routed experts / Stage A eager CUDA graph
+//   2. `is_nvme_offload()` / missing routed experts / Stage A eager CUDA graph
 //      gates (`DS41_TP2_CUDA_GRAPH=1` opt-in; `W=3`/`W=4` untouched) and
 //      `resolve_tp2_experts_bin_path` sibling + env-override resolution.
 //   3. Mode B (`DirectHostNumaVmm`) VMM residency initialization contract:
@@ -204,9 +204,9 @@ static void test_stage_a_gates_and_env_resolution() {
               "/override/custom.experts.bin");
     REQ_CHECK(sa::resolve_tp2_experts_bin_path("", nullptr).empty());
 
-    // Missing in-pack routed experts gate: ONLY W=2 + tp2_offload_active
+    // Missing in-pack routed experts gate: ONLY NVMe-offload worlds (W <= 2) + offload_active
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(1, false));
-    REQ_CHECK(!sa::allow_missing_pack_routed_experts(1, true));
+    REQ_CHECK(sa::allow_missing_pack_routed_experts(1, true));
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(2, false));
     REQ_CHECK(sa::allow_missing_pack_routed_experts(2, true));
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(3, false));
@@ -260,12 +260,14 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(sa::resolve_tp2_staging_slots("16", sa::kDefaultModeBStagingSlots) == 16u);
     REQ_CHECK(sa::resolve_tp2_staging_slots("500") == ds41::tp2::kMaxInlinePromotions);
 
-    // DSpark G16 proposal head unblocked for TP=2 (64,640), TP=3 (43,104/43,072), TP=4 (32,320)
-    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(64640));
-    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(43104));
-    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(43072));
-    REQ_CHECK(ds41::lmhead_g16::shard_supported_tp2(32320));
-    REQ_CHECK(!ds41::lmhead_g16::shard_supported_tp2(16384));
+    // DSpark G16 proposal head unified across W=1 (129,280), W=2 (64,640), W=3 (43,104/43,072), W=4 (32,320)
+    REQ_CHECK(ds41::lmhead_g16::shard_supported(129280));
+    REQ_CHECK(ds41::lmhead_g16::shard_supported(64640));
+    REQ_CHECK(ds41::lmhead_g16::shard_supported(43104));
+    REQ_CHECK(ds41::lmhead_g16::shard_supported(43072));
+    REQ_CHECK(ds41::lmhead_g16::shard_supported(32320));
+    REQ_CHECK(!ds41::lmhead_g16::shard_supported(16384));
+    REQ_CHECK(ds41::dspark_g16::can_launch(8, 129280, 5120));
     REQ_CHECK(ds41::dspark_g16::can_launch(8, 64640, 5120));
     REQ_CHECK(ds41::dspark_g16::can_launch(56, 64640, 5120));
 
@@ -357,6 +359,16 @@ static void test_expb_validation_and_mode_b_residency_bootstrap() {
 
         auto idx_bad_stride = make_synthetic_expb_index(0u, 2u, 65536ULL);
         REQ_CHECK(!sa::validate_expb_for_tp2_runtime(idx_bad_stride, 0, &err));
+
+        // Canonical W=1 (18 MiB, I=2304) EXPB offload validation
+        const auto w1_spec = ds41::tp::NvmeOffloadSpec::for_world(1);
+        auto idx_w1 = make_synthetic_expb_index(0u, 1u, w1_spec.slot_bytes);
+        idx_w1.hdr.inter_rank = static_cast<uint32_t>(w1_spec.inter_per_rank);
+        idx_w1.hdr.payload_bytes = w1_spec.payload_bytes;
+        REQ_CHECK(sa::validate_expb_for_offload_runtime(idx_w1, 1, 0, &err));
+        REQ_CHECK(!sa::validate_expb_for_offload_runtime(idx_w1, 2, 0, &err));
+        REQ_CHECK(!sa::validate_expb_for_offload_runtime(idx_w1, 1, 1, &err));
+        REQ_CHECK(!sa::validate_expb_for_offload_runtime(idx_w1, 4, 0, &err));
     }
 
     // 2. End-to-end Mode B VMM residency initialization on 2 independent ranks (compact 64 KiB slots for fast ASan)
@@ -386,7 +398,7 @@ static void test_expb_validation_and_mode_b_residency_bootstrap() {
         REQ_CHECK(pad_slab.alloc(tp2::kPageBytes, true, true));
 
         std::vector<tp2::RegisteredBufDesc> bufs;
-        REQ_CHECK(sa::build_mode_b_registered_buffers(res_slabs, staging_slab, pad_slab, bufs));
+        REQ_CHECK(sa::build_mode_b_registered_buffers(res_slabs, staging_slab, pad_slab, kTestSlotBytes, bufs));
         REQ_CHECK(bufs.size() == static_cast<size_t>(sa::kModeBPadBufIdx) + 1u);
         REQ_CHECK(bufs.size() == 162u);
 

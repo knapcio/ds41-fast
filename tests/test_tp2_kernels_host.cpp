@@ -453,23 +453,25 @@ static void test_mhc_sharded_directmr_lmhead_attn_tp2() {
         }
     }
 
-    // 4. LM head g16 + DSpark head g16 for TP=2 V_local = 64,640
+    // 4. LM head g16 + DSpark head g16 unified for W=1 (129,280) & W=2 (64,640)
     namespace lmg = ds41::lmhead_g16;
     namespace dsg = ds41::dspark_g16;
+    static_assert(lmg::kVocabRows1 == 129280);
     static_assert(lmg::kVocabRows2 == 64640);
-    assert(lmg::shard_supported_tp2(64640));
-    assert(lmg::shard_fits_tp2(0, 2, 64640) && lmg::shard_fits_tp2(1, 2, 64640));
-    assert(!lmg::shard_fits_tp2(2, 2, 64640));
+    assert(lmg::shard_supported(129280) && lmg::shard_supported(64640));
+    assert(lmg::shard_fits(0, 1, 129280) && !lmg::shard_fits(1, 1, 129280));
+    assert(lmg::shard_fits(0, 2, 64640) && lmg::shard_fits(1, 2, 64640));
+    assert(!lmg::shard_fits(2, 2, 64640));
     {
         const float gathered[4] = {1.5f, 3.25f, 2.75f, -4.0f}; // [2 ranks][2 rows]
         assert(lmg::merge_threshold<2>(1.0, gathered, 2, 0) == 2.75);
         assert(lmg::merge_threshold<2>(1.0, gathered, 2, 1) == 3.25);
     }
+    assert(dsg::can_launch(1, 129280, 5120) && dsg::can_launch(56, 129280, 5120));
     assert(dsg::can_launch(1, 64640, 5120) && dsg::can_launch(56, 64640, 5120));
+    assert(!dsg::can_launch(0, 64640, 5120) && !dsg::can_launch(57, 64640, 5120));
     assert(dsg::use_for_draft(8, 64640, 5120, false));
     assert(!dsg::use_for_draft(8, 64640, 5120, true));
-    assert(dsg::can_launch_vocab(1, 64640, 5120) && dsg::can_launch_vocab(56, 64640, 5120));
-    assert(!dsg::can_launch_vocab(0, 64640, 5120) && !dsg::can_launch_vocab(57, 64640, 5120));
     assert(dsg::plane_bytes(64640) == static_cast<size_t>(64640) * 5120u / 16u * 9u);
 
     // 5. 32-head Decode Attention SWA/CSA2 plan check (H_local = 32, 32 % 16 == 0 -> zero tail window!)

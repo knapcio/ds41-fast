@@ -272,7 +272,7 @@ inline bool nvme_kv_should_pause_for_tp2_decode_locked(
     const ds41_engine_t* engine,
     bool in_decode_step = false
 ) noexcept {
-    if (!tp2_offload_active_locked(engine)) return false;
+    if (!nvme_offload_active_locked(engine)) return false;
     if (in_decode_step || engine->tp2_decode_active || tp2_nvme_kv_pacer().is_expert_demand_active()) return true;
     if (engine->cfg.rank == 0u) {
         for (const auto& kv : engine->reqs) {
@@ -284,7 +284,7 @@ inline bool nvme_kv_should_pause_for_tp2_decode_locked(
     return false;
 }
 
-inline void nvme_kv_sync_tp2_decode_pause_locked(
+inline void nvme_kv_sync_offload_decode_pause_locked(
     ds41_engine_t* engine,
     bool in_decode_step
 ) noexcept {
@@ -310,12 +310,12 @@ struct Tp2DecodeActiveScopeGuard {
             eng->engram_store.set_inference_active(true);
             engram_apst_active = true;
         }
-        if (!is_decode || !tp2_offload_active_locked(eng)) return;
+        if (!is_decode || !nvme_offload_active_locked(eng)) return;
         active = true;
         eng->tp2_decode_active = true;
         tp2_nvme_kv_pacer().enter_expert_demand();
         eng->tp4_runtime.tp2_set_decode_active(true);
-        nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/true);
+        nvme_kv_sync_offload_decode_pause_locked(eng, /*in_decode_step=*/true);
     }
 
     ~Tp2DecodeActiveScopeGuard() noexcept {
@@ -323,7 +323,7 @@ struct Tp2DecodeActiveScopeGuard {
             eng->tp2_decode_active = false;
             tp2_nvme_kv_pacer().exit_expert_demand();
             eng->tp4_runtime.tp2_set_decode_active(false);
-            nvme_kv_sync_tp2_decode_pause_locked(eng, /*in_decode_step=*/false);
+            nvme_kv_sync_offload_decode_pause_locked(eng, /*in_decode_step=*/false);
         }
         if (engram_apst_active && eng) {
             eng->engram_store.set_inference_active(false);
@@ -412,7 +412,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     const auto* rt = &engine->tp4_runtime;
     const int32_t spill_slot = c.slot;
     auto gpu_sync_lost = t->gpu_sync_lost;
-    const bool is_tp2 = tp2_offload_active_locked(engine);
+    const bool is_tp2 = nvme_offload_active_locked(engine);
     job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> bool {
         if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
         // Stage B W2: Enforce write_qd <= 2 and atomic expert_demand_active yield on TP=2!
@@ -483,7 +483,7 @@ inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* be
     if (began) *began = false;
     auto& t = *engine->nvme_kv;
     if (!flush && nvme_kv_should_pause_for_tp2_decode_locked(engine, /*in_decode_step=*/false)) {
-        nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/true);
+        nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/true);
         return true;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -655,7 +655,7 @@ inline bool nvme_kv_tick_due(const ds41_engine_t* engine, std::chrono::steady_cl
 // Rank 0: at most once per 250 ms. Returns false only if a broadcast failed.
 inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     auto& t = *engine->nvme_kv;
-    nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+    nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
     if (engine->reqs.empty()) nvme_kv_maintain_locked(engine);
     const auto now = std::chrono::steady_clock::now();
     if (now < t.next_tick) return true;

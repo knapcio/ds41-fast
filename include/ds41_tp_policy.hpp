@@ -17,6 +17,7 @@
 
 #include "ds41_config.h"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_nvme_offload_spec.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <string>
@@ -28,11 +29,12 @@ struct TpCapabilities {
     int inter_per_rank = 0; // routed-expert width of the loaded pack. 0: an even split of the 2304 columns
 };
 
-// X(field, runs, name in the boot log, no commas). `runs` may use `four` (four ranks), `two` (two ranks),
-// `even` (two or four ranks), `ring` (two, three or four) and `width` (expert columns per rank).
+// X(field, runs, name in the boot log, no commas). `runs` may use `valid` (W in 1..4), `four` (four ranks),
+// `two` (two ranks), `even` (two or four ranks), `eq_shares` (one, two or four ranks), `ring` (two, three or four)
+// and `width` (expert columns per rank).
 // Three ranks use sharded_mhc only with DS41_TP3_RANK2_BALANCE=1.
 #define DS41_TP_FEATURES(X)                                                                                          \
-    /* four ranks, three and two */                                                                                  \
+    /* four ranks, three, two, and (where single-rank-capable) one */                                                \
     X(sp_prefill,         ring,                                         "sequence-parallel prefill")                 \
     X(split_prefill,      ring && prefill_moe::has_tile_kernels(width), "ping-pong and paired 32K prefill")          \
     X(sparse_engram,      ring,                                         "sparse Engram exchange")                    \
@@ -49,14 +51,14 @@ struct TpCapabilities {
     X(sharded_engram,     ring,                                         "sharded Engram projection")                 \
     X(sharded_main_proj,  ring,                                         "sharded DSpark projection")                 \
     X(sharded_indexer,    ring,                                         "sharded CSA2 indexer")                      \
-    X(lmhead_g16,         ring,                                         "4-bit LM head")                             \
-    X(sampled_tree,       ring,                                         "routing-aware draft trees")                 \
+    X(lmhead_g16,         valid,                                        "4-bit LM head")                             \
+    X(sampled_tree,       valid,                                        "routing-aware draft trees")                 \
     X(rdma_ctrl,          ring,                                         "RDMA control messages")                     \
-    X(l20_ckpt,           ring,                                         "layer 20 checkpoints")                      \
+    X(l20_ckpt,           valid,                                        "layer 20 checkpoints")                      \
     X(vision_roce_bcast,  ring,                                         "RDMA vision broadcast")                     \
     /* even world sizes (four and two): equal head and group shares */                                               \
     X(even_sp_a2a,        even,                                         "prefill all-to-all with equal shares")      \
-    X(c1_t1,              even,                                         "tree policies of one stream at T=1")             \
+    X(c1_t1,              eq_shares,                                    "tree policies of one stream at T=1")        \
     /* four ranks only: the boot log of three/two ranks lists these */                                               \
     X(wormhole,           four,                                         "wormhole waves")                            \
     X(shortlist_1ag,      four,                                         "one-round draft head exchange")             \
@@ -72,24 +74,125 @@ struct TpFeaturePolicy {
     DS41_TP_FEATURES(DS41_TP_FIELD)
 #undef DS41_TP_FIELD
 
+    // Topology-level mode switches (outside the TP4 reference boot-log table so W=4 keeps 0 features off).
+    bool uses_rdma        = false; // W in {2, 3, 4}
+    bool nvme_offload     = false; // W in {1, 2}
+    bool lazy_vision      = false; // W in {1, 2}
+    bool default_z2b_mxfp8 = false; // W in {3, 4}
+
     // Any projection that reads only this rank's rows and gathers the rest.
     constexpr bool sharded_reads() const noexcept { return sharded_qkv || sharded_engram || sharded_main_proj; }
 };
 
+using TpPolicy = TpFeaturePolicy;
+
 constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
-    [[maybe_unused]] const bool four  = c.world_size == 4;
-    [[maybe_unused]] const bool two   = c.world_size == 2;
-    [[maybe_unused]] const bool even  = four || two;
-    [[maybe_unused]] const bool ring  = ds41::tp::ring_world(c.world_size);
-    [[maybe_unused]] const int  width = c.inter_per_rank > 0 ? c.inter_per_rank
-                                                             : kMoeInterSize / (c.world_size > 0 ? c.world_size : 1);
+    [[maybe_unused]] const bool valid     = c.world_size >= 1 && c.world_size <= kMaxWorld;
+    [[maybe_unused]] const bool four      = c.world_size == 4;
+    [[maybe_unused]] const bool two       = c.world_size == 2;
+    [[maybe_unused]] const bool even      = four || two;
+    [[maybe_unused]] const bool eq_shares = (c.world_size == 1) || even;
+    [[maybe_unused]] const bool ring      = ds41::tp::ring_world(c.world_size);
+    [[maybe_unused]] const int  width     = c.inter_per_rank > 0 ? c.inter_per_rank
+                                                                 : kMoeInterSize / (c.world_size > 0 ? c.world_size : 1);
     TpFeaturePolicy p{};
 #define DS41_TP_SET(field, runs, name) p.field = (runs);
     DS41_TP_FEATURES(DS41_TP_SET)
 #undef DS41_TP_SET
+    p.uses_rdma         = ring;
+    p.nvme_offload      = uses_nvme_offload(c.world_size);
+    p.lazy_vision       = uses_nvme_offload(c.world_size);
+    p.default_z2b_mxfp8 = (c.world_size == 3 || c.world_size == 4);
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }
+
+// Unified W in {1, 2, 3, 4} topology descriptor: single source of truth for sharding geometry,
+// RDMA vs LocalNoOpComm mode, NVMe offload parameters, prefill chunk sizing, and engine naming.
+struct TpTopologySpec {
+    int             world_size            = 0;
+    int             inter_per_rank        = 0;     // 2304, 1152, 768, 576
+    int             heads_rank0           = 0;     // 64, 32, 24, 16
+    int             o_mid_rank0           = 0;     // 8192, 4096, 3072, 2048
+    int             vocab_rank0           = 0;     // 129280, 64640, 43104, 32320
+    int             engram_cols_rank0     = 0;     // 24, 12, 8, 6
+    bool            valid                 = false; // W in {1, 2, 3, 4}
+    bool            ring_world            = false; // W in {2, 3, 4}
+    bool            uses_rdma             = false; // W in {2, 3, 4}
+    bool            nvme_offload          = false; // W in {1, 2}
+    bool            default_lazy_vision   = false; // W in {1, 2}
+    bool            default_z2b_mxfp8     = false; // W in {3, 4}
+    int             default_prefill_chunk = 16384; // 8192 (W=1), 16384 (W>=2)
+    const char*     engine_name           = "ds41-fast-sm121a-v0.6-tp1";
+    NvmeOffloadSpec offload{};
+    TpFeaturePolicy features{};
+
+    constexpr int local_heads(int rank) const noexcept {
+        return valid ? static_cast<int>(head_range(rank, world_size).size()) : 0;
+    }
+    constexpr int vocab_rows(int rank) const noexcept {
+        return valid ? static_cast<int>(vocab_range(rank, world_size).size()) : 0;
+    }
+    constexpr int o_mid_cols(int rank) const noexcept {
+        return valid ? static_cast<int>(o_mid_range(rank, world_size).size()) : 0;
+    }
+    constexpr int num_peers() const noexcept {
+        return valid ? ds41::tp::num_peers(world_size) : 0;
+    }
+
+    static constexpr bool supports_width(int inter_rank) noexcept {
+        return inter_rank == kInter1 || inter_rank == kInter2 ||
+               inter_rank == kInter3 || inter_rank == kInter4;
+    }
+
+    static constexpr TpTopologySpec for_world(int W) noexcept {
+        TpTopologySpec t{};
+        t.world_size = W;
+        t.offload    = NvmeOffloadSpec::for_world(W);
+        t.features   = tp_feature_policy(W);
+        if (W < 1 || W > kMaxWorld) {
+            return t;
+        }
+        t.valid                 = true;
+        t.inter_per_rank        = static_cast<int>(moe_inter_range(0, W).size());
+        t.heads_rank0           = static_cast<int>(head_range(0, W).size());
+        t.o_mid_rank0           = static_cast<int>(o_mid_range(0, W).size());
+        t.vocab_rank0           = static_cast<int>(vocab_range(0, W).size());
+        t.engram_cols_rank0     = kEngramHashCols / W;
+        t.ring_world            = ds41::tp::ring_world(W);
+        t.uses_rdma             = t.ring_world;
+        t.nvme_offload          = t.features.nvme_offload;
+        t.default_lazy_vision   = t.features.lazy_vision;
+        t.default_z2b_mxfp8     = t.features.default_z2b_mxfp8;
+        t.default_prefill_chunk = t.offload.default_prefill_chunk;
+        t.engine_name           = (W == 1) ? "ds41-fast-sm121a-v0.6-tp1"
+                                : (W == 2) ? "ds41-fast-sm121a-v0.6-tp2"
+                                : (W == 3) ? "ds41-fast-sm121a-v0.6-tp3"
+                                           : "ds41-fast-sm121a-v0.6-tp4";
+        return t;
+    }
+};
+
+static_assert(TpTopologySpec::for_world(1).valid && !TpTopologySpec::for_world(1).uses_rdma &&
+              TpTopologySpec::for_world(1).nvme_offload && TpTopologySpec::for_world(1).inter_per_rank == kInter1 &&
+              TpTopologySpec::for_world(1).local_heads(0) == kLocalHeads1 &&
+              TpTopologySpec::for_world(1).vocab_rows(0) == kVocabRows1 &&
+              TpTopologySpec::for_world(1).default_prefill_chunk == 8192);
+static_assert(TpTopologySpec::for_world(2).valid && TpTopologySpec::for_world(2).uses_rdma &&
+              TpTopologySpec::for_world(2).nvme_offload && TpTopologySpec::for_world(2).inter_per_rank == kInter2 &&
+              TpTopologySpec::for_world(2).local_heads(0) == kLocalHeads2 &&
+              TpTopologySpec::for_world(2).vocab_rows(0) == kVocabRows2 &&
+              TpTopologySpec::for_world(2).default_prefill_chunk == 16384);
+static_assert(TpTopologySpec::for_world(3).valid && TpTopologySpec::for_world(3).uses_rdma &&
+              !TpTopologySpec::for_world(3).nvme_offload && TpTopologySpec::for_world(3).inter_per_rank == kInter3 &&
+              TpTopologySpec::for_world(3).local_heads(0) == 24 && TpTopologySpec::for_world(3).local_heads(2) == 16);
+static_assert(TpTopologySpec::for_world(4).valid && TpTopologySpec::for_world(4).uses_rdma &&
+              !TpTopologySpec::for_world(4).nvme_offload && TpTopologySpec::for_world(4).inter_per_rank == kInter4 &&
+              TpTopologySpec::for_world(4).local_heads(0) == kLocalHeads4 &&
+              TpTopologySpec::for_world(4).vocab_rows(0) == kVocabRows4);
+static_assert(TpTopologySpec::supports_width(2304) && TpTopologySpec::supports_width(1152) &&
+              TpTopologySpec::supports_width(768) && TpTopologySpec::supports_width(576) &&
+              !TpTopologySpec::supports_width(512));
 
 // Most rows of an attention output whose wo_b kernel writes its partial sums straight into the ring's send slot.
 // Above, a separate kernel copies them. Four ranks send larger outputs in wormhole waves and keep the old limit.

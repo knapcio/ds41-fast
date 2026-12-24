@@ -902,6 +902,8 @@ test-host: $(BUILD)/test_dspark_k7_protect_host
 $(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
+TP1_HOST_BINS := $(BUILD)/test_tp1_kernels_and_pack_host
+
 TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_layout_host \
 	$(BUILD)/test_tp2_ring_host \
@@ -972,11 +974,17 @@ $(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp includ
 $(BUILD)/test_tp2_dynamic_k_host: tests/test_tp2_dynamic_k_host.cpp include/ds41_tp2_dynamic_k.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_tp3_cost_scale.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-.PHONY: test-tp2
+$(BUILD)/test_tp1_kernels_and_pack_host: tests/test_tp1_kernels_and_pack_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_nvme_offload_spec.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_moe_w2_geom.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_config.h pack/pack_model_1214.py | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+.PHONY: test-tp1 test-tp2
+test-tp1: $(TP1_HOST_BINS)
+	@for bin in $(TP1_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
+
 test-tp2: $(TP2_HOST_BINS)
 	@for bin in $(TP2_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
 
-test-host: $(BUILD)/test_conc_unify_host $(TP2_HOST_BINS)
+test-host: $(BUILD)/test_conc_unify_host $(TP1_HOST_BINS) $(TP2_HOST_BINS)
 test-host: $(BUILD)/test_sparknet_config_host $(BUILD)/test_dspark_m3_pdl_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_multislot_sync_a1_a3_host
 test-host: $(BUILD)/test_v07_vision_host
 test-host: $(BUILD)/test_vision_tp_host
@@ -996,17 +1004,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
 	./$(BUILD)/test_tp_layout_host
-	./$(BUILD)/test_tp2_layout_host
-	./$(BUILD)/test_tp2_ring_host
-	./$(BUILD)/test_tp2_kernels_host
-	./$(BUILD)/test_tp2_nvme_cache_host
-	./$(BUILD)/test_tp2_budget_and_plan_host
-	./$(BUILD)/test_tp2_stage_a_runtime_host
-	./$(BUILD)/test_tp2_stage_a_engine_host
-	./$(BUILD)/test_tp2_w1_memory_host
-	./$(BUILD)/test_tp2_w2_nvme_engram_host
-	./$(BUILD)/test_tp2_w3_sched_spec_host
-	./$(BUILD)/test_tp2_w4_kernels_roce_host
+	@for bin in $(TP1_HOST_BINS) $(TP2_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_tp3_moe_2wave_host
 	./$(BUILD)/test_tp3_vision_roce_host
@@ -1691,7 +1689,7 @@ test-p38b-gpu: tests/test_p38b_b3_adapter_gpu.cu include/ds41_dspark_b3_adapter.
 	$(NVCC) $(NVCC_FLAGS) $< -o $(BUILD)/test_p38b_b3_adapter_gpu
 	./$(BUILD)/test_p38b_b3_adapter_gpu
 
-cuda-check: | $(BUILD)
+cuda-check: cuda-check-offload | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_mxfp4_moe.cu -o $(BUILD)/ds41_mxfp4_moe.o
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_mxfp4_blackwell_mma.cu -o $(BUILD)/ds41_mxfp4_blackwell_mma.o
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_mhc_norm.cu -o $(BUILD)/ds41_mhc_norm.o
@@ -1706,6 +1704,12 @@ cuda-check: | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_glp.cu -o $(BUILD)/kernel_ds41_glp.o
 	$(NVCC) $(NVCC_FLAGS) -c kernels/ds41_c1_megakernel.cu -o $(BUILD)/ds41_c1_megakernel.o
 	$(NVCC) $(NVCC_FLAGS) -c vision/ds41_vision_kernels.cu -o $(BUILD)/ds41_vision_kernels.o
+
+# Compile only, no GPU: the NVMe-offload MoE launchers and kernels for one and two ranks (expert widths 2304 and
+# 1152). The host tests never see the __CUDACC__ half of ds41_tp2_split_moe.cuh.
+.PHONY: cuda-check-offload
+cuda-check-offload: tests/test_offload_cuda_smoke.cu | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -c $< -o $(BUILD)/test_offload_cuda_smoke.o
 
 # Both CUDA and C++ objects depend on shared headers, including include/ds41_gpu_direct_ring.hpp.
 LIB_CUDA_HDRS := $(wildcard include/*.hpp include/*.cuh include/*.h kernels/* vision/*.hpp) \

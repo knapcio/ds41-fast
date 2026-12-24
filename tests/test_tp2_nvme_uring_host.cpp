@@ -39,6 +39,10 @@ static int g_checks = 0;
         }                                                                                           \
     } while (0)
 
+// Role-major split of the 9 MiB TP=2 expert.
+constexpr uint32_t kW13Bytes = static_cast<uint32_t>(kExpbTp2W13BlockBytes);
+constexpr uint32_t kW2Bytes  = static_cast<uint32_t>(kExpbTp2W2BlockBytes);
+
 void fill_pattern(uint64_t file_offset, void* dst, uint32_t len) noexcept {
     auto* p = static_cast<uint8_t*>(dst);
     uint64_t off = file_offset;
@@ -449,7 +453,7 @@ void test_suite_2_zero_bubble_single_enter_w13_w2() {
             }
             // Now let the mock NVMe complete the in-flight W2 CQEs!
             b_raw->release_held_w2();
-        });
+        }, kW13Bytes, kW2Bytes);
 
         URING_CHECK(ok);
         URING_CHECK(cb_fired);
@@ -517,7 +521,7 @@ void test_suite_2_zero_bubble_single_enter_w13_w2() {
                 URING_CHECK(verify_pattern(ops[i].file_offset, ops[i].dst,
                                            static_cast<uint32_t>(kExpbTp2W13BlockBytes)));
             }
-        }));
+        }, kW13Bytes, kW2Bytes));
         URING_CHECK(cb_fired);
         URING_CHECK(arb.total_inflight_bytes() == 0ULL);
         for (uint32_t i = 0u; i < kNumExp; ++i) {
@@ -564,7 +568,7 @@ void test_suite_2_zero_bubble_single_enter_w13_w2() {
         const bool ok = eng.read_experts_role_major_sync(ops.data(), kNumExp, [&]() {
             cb_fired = true;
             b_raw->release_held_w2();
-        });
+        }, kW13Bytes, kW2Bytes);
         URING_CHECK(!ok);
         URING_CHECK(cb_fired);
         URING_CHECK(eng.is_faulted());
@@ -603,7 +607,7 @@ void test_suite_2_zero_bubble_single_enter_w13_w2() {
                       static_cast<uint32_t>(kExpertSlotBytes), 0u, i};
         }
         bool cb_fired = false;
-        URING_CHECK(eng.read_experts_role_major_sync(ops.data(), kNumExp, [&]() { cb_fired = true; }));
+        URING_CHECK(eng.read_experts_role_major_sync(ops.data(), kNumExp, [&]() { cb_fired = true; }, kW13Bytes, kW2Bytes));
         URING_CHECK(cb_fired);
         URING_CHECK(eng.stats().combined_role_major_batches == 0ULL);
         URING_CHECK(eng.stats().role_major_batches == 1ULL);
@@ -683,7 +687,7 @@ void test_suite_3_arbiter_would_block_vs_fatal() {
 
     // Immediately after P0/Demand releases, the SAME engine serves critical role-major reads cleanly!
     bool w13_ok = false;
-    URING_CHECK(eng.read_experts_role_major_sync(&op, 1u, [&]() { w13_ok = true; }));
+    URING_CHECK(eng.read_experts_role_major_sync(&op, 1u, [&]() { w13_ok = true; }, kW13Bytes, kW2Bytes));
     URING_CHECK(w13_ok);
     URING_CHECK(!eng.is_faulted());
     URING_CHECK(verify_pattern(op.file_offset, op.dst, op.byte_len));

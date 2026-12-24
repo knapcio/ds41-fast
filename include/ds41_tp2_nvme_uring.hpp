@@ -245,19 +245,22 @@ inline bool validate_registered_buffers(
     return true;
 }
 
-// Compute expected per-sub-slab byte sizes for Mode B (4 < 1 GiB sub-slabs/layer).
-// Returns false if any sub-slab would exceed 1 GiB.
+// Per-sub-slab byte sizes for Mode B, split by expert_slab_layout(slot_bytes): 112 slots per slab at 9 MiB, 56 at
+// 18 MiB. Fails if a slab would exceed 1 GiB, or if `N` slabs cannot hold the layer (18 MiB slots need 7).
+template <size_t N>
 inline bool plan_mode_b_layer_slab_sizes(
     const std::array<uint32_t, kNumLayers>& layer_caps,
     uint64_t slot_bytes,
-    std::array<std::array<uint64_t, kSlabsPerLayer>, kNumLayers>& out_slab_bytes,
+    std::array<std::array<uint64_t, N>, kNumLayers>& out_slab_bytes,
     uint32_t* out_active_slabs = nullptr
 ) noexcept {
+    const ExpertSlabLayout layout = expert_slab_layout(slot_bytes);
+    if (!layout.valid()) return false;
     uint32_t active = 0u;
     for (uint32_t l = 0u; l < kNumLayers; ++l) {
         uint32_t rem = std::min<uint32_t>(layer_caps[l], kNumExperts);
-        for (uint32_t k = 0u; k < kSlabsPerLayer; ++k) {
-            const uint32_t slots = std::min<uint32_t>(rem, kSlabSplitSlots);
+        for (size_t k = 0u; k < N; ++k) {
+            const uint32_t slots = std::min<uint32_t>(rem, layout.split_slots);
             const uint64_t bytes = static_cast<uint64_t>(slots) * slot_bytes;
             if (bytes > kMaxRegisteredBufBytes) return false;
             out_slab_bytes[l][k] = bytes;
@@ -1665,22 +1668,22 @@ public:
         InferenceActivityGuard& operator=(const InferenceActivityGuard&) = delete;
     };
 
-    // Role-Major Two-Phase Pipelined Read (`W13` 6.000 MiB -> `on_w13_ready` -> `W2` 3.000 MiB):
+    // Role-Major Two-Phase Pipelined Read (`W13` -> `on_w13_ready` -> `W2`; 6 + 3 MiB at W=2, 12 + 6 MiB at W=1):
     //   Credit: Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).
-    //   - Phase 0 (`NvmePriority::P0_W13`): reads `[0, w13_bytes)` (`48 x 128 KiB = 6 x 8` mod-8 SQEs
+    //   - Phase 0 (`NvmePriority::P0_W13`): reads `[0, w13_bytes)` (48 or 96 x 128 KiB, mod-8 SQEs
     //     per expert) for ALL `count` experts FIRST under the `<= 96 MiB` (`768 x 128 KiB`) blk-mq cap.
     //     Issues ARM64 `dmb osh` and invokes `on_w13_ready()` the microsecond all W13 CQEs complete so
     //     GPU launches cold `W13 + SwiGLU` immediately!
     //   - Phase 1 (`NvmePriority::P1_W2_L1Engram`): streams `[w13_bytes, w13_bytes + w2_bytes)`
-    //     (`24 x 128 KiB = 3 x 8` mod-8 SQEs per expert) in parallel with GPU `W13 + SwiGLU`, issues
+    //     (24 or 48 x 128 KiB, mod-8 SQEs per expert) in parallel with GPU `W13 + SwiGLU`, issues
     //     ARM64 `dmb osh`, and returns true so caller publishes `done_seq` (`w2_done_seq`).
     //   - Fail-closed on EIO / ShortRead / Timeout / ForeignCqe in EITHER phase!
     bool read_experts_role_major_sync(
         const ExpertReadOp* ops,
         uint32_t count,
-        const std::function<void()>& on_w13_ready = nullptr,
-        uint32_t w13_block_bytes = static_cast<uint32_t>(kExpbTp2W13BlockBytes),
-        uint32_t w2_block_bytes = static_cast<uint32_t>(kExpbTp2W2BlockBytes)
+        const std::function<void()>& on_w13_ready,
+        uint32_t w13_block_bytes,
+        uint32_t w2_block_bytes
     ) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
@@ -1756,7 +1759,7 @@ public:
 
         // Continuous Zero-Bubble W13+W2 Single-io_uring_enter Pipeline:
         // When all W13 + W2 SQEs fit in ring_entries AND total_bytes <= 96 MiB blk-mq ceiling
-        // (holds for ALL decode batches <= 10 experts), submit W13 (gen_w13) AND W2 (gen_w2)
+        // (holds for decode batches of <= 10 experts at 9 MiB, <= 5 at 18 MiB), submit W13 (gen_w13) AND W2 (gen_w2)
         // in ONE io_uring_enter and fire on_w13_ready() the microsecond W13 finishes while W2
         // is ALREADY in flight on NVMe! Falls back cleanly to 2-phase waves if larger.
         const uint32_t qd          = backend_->ring_entries();

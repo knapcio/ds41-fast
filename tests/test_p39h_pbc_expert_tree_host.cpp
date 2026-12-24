@@ -140,8 +140,9 @@ void test_tree() {
     assert(ctrl.plan(8, easy).k_star == 7 && ctrl.plan(6, easy).k_star == 6);
     const auto short_plan = ctrl.plan(7, hard);
     assert(short_plan.k_star == 3 && short_plan.m_eff == 4);
-    assert(std::abs(short_plan.expected_experts_per_layer - 16.5) < .3);
-    assert(std::abs(ctrl.plan(5, easy).expected_experts_per_layer - 21.8) < 1e-8);
+    // Six rows anchor at 18.25 experts per layer; four rows: 6 + (17.5 - 6) * 12.25 / 17.
+    assert(std::abs(short_plan.expected_experts_per_layer - 14.287) < .001);
+    assert(std::abs(ctrl.plan(5, easy).expected_experts_per_layer - 18.25) < 1e-8);
     const float steady[5]{.66f, .52f, .37f, .35f, .31f};
     const auto full = ctrl.plan(5, steady);
     assert(full.k_star == 5 && full.survival[4] == steady[4]);

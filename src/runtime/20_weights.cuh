@@ -4,70 +4,6 @@
 #endif
 
 // ============================================================================
-// Stage B W1 Side-State Registry for Ds41ModelWeights
-//   - Manages optional Display Carve-Out regions, 12-bit Packed BF16 device
-//     views (`head.weight` / `embed.weight`), and Vision NVMe offload cleanup
-//     without modifying `Ds41ModelWeights` layout in `ds41_tp4_runtime.hpp`.
-// ============================================================================
-struct W1WeightsSideState {
-    ::ds41::packed_bf16::PackedBf16DeviceView                 head_packed12{};
-    ::ds41::packed_bf16::PackedBf16DeviceView                 embed_packed12{};
-    std::vector<void*>                                        owned_packed12_dev_ptrs;
-    std::vector<::ds41::gb10_carveout::DisplayCarveoutRegion> carveout_regions;
-    bool                                                      vision_offload_active = false;
-};
-
-static std::mutex& w1_side_state_mutex() noexcept {
-    static std::mutex mu;
-    return mu;
-}
-
-static std::unordered_map<const Ds41ModelWeights*, W1WeightsSideState>& w1_side_state_map() {
-    static std::unordered_map<const Ds41ModelWeights*, W1WeightsSideState> map;
-    return map;
-}
-
-static void release_w1_side_state(const Ds41ModelWeights* owner) noexcept {
-    W1WeightsSideState st{};
-    {
-        std::lock_guard<std::mutex> lk(w1_side_state_mutex());
-        auto it = w1_side_state_map().find(owner);
-        if (it == w1_side_state_map().end()) return;
-        st = std::move(it->second);
-        w1_side_state_map().erase(it);
-    }
-    for (void* p : st.owned_packed12_dev_ptrs) {
-        if (p) cudaFree(p);
-    }
-    if (const auto* ops = ::ds41::gb10_carveout::get_runtime_ops(); ops && ops->free_slab) {
-        for (auto& reg : st.carveout_regions) {
-            if (reg.valid()) ops->free_slab(reg);
-        }
-    }
-    if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks(); vhooks && vhooks->detach_owner) {
-        vhooks->detach_owner(owner);
-    }
-}
-
-[[maybe_unused]] static ::ds41::packed_bf16::PackedBf16DeviceView query_w1_head_packed12(
-    const Ds41ModelWeights* owner
-) noexcept {
-    std::lock_guard<std::mutex> lk(w1_side_state_mutex());
-    auto it = w1_side_state_map().find(owner);
-    return (it != w1_side_state_map().end()) ? it->second.head_packed12
-                                             : ::ds41::packed_bf16::PackedBf16DeviceView{};
-}
-
-[[maybe_unused]] static ::ds41::packed_bf16::PackedBf16DeviceView query_w1_embed_packed12(
-    const Ds41ModelWeights* owner
-) noexcept {
-    std::lock_guard<std::mutex> lk(w1_side_state_mutex());
-    auto it = w1_side_state_map().find(owner);
-    return (it != w1_side_state_map().end()) ? it->second.embed_packed12
-                                             : ::ds41::packed_bf16::PackedBf16DeviceView{};
-}
-
-// ============================================================================
 // Ds41ModelWeights Implementation
 // ============================================================================
 
@@ -95,7 +31,18 @@ Ds41ModelWeights::~Ds41ModelWeights() {
 }
 
 void Ds41ModelWeights::release() {
-    release_w1_side_state(this);
+    for (void* p : side_state_.owned_packed12_dev_ptrs) {
+        if (p) cudaFree(p);
+    }
+    if (const auto* ops = ::ds41::gb10_carveout::get_runtime_ops(); ops && ops->free_slab) {
+        for (auto& reg : side_state_.carveout_regions) {
+            if (reg.valid()) ops->free_slab(reg);
+        }
+    }
+    if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks(); vhooks && vhooks->detach_owner) {
+        vhooks->detach_owner(this);
+    }
+    side_state_ = SideState{};
     if (cert_int8_head_.w_int8) {
         ds41::cert_p17c::cuda::unregister_decoupled_hi4_plane(cert_int8_head_.w_int8);
     }
@@ -117,7 +64,7 @@ void Ds41ModelWeights::release() {
     dspark_ = Ds41DsparkWeights{};
     num_bound_layers_ = 0;
     head_vocab_offset_ = 0;
-    tp2_offload_active_ = false;
+    nvme_offload_active_ = false;
     tp2_experts_bin_path_.clear();
     has_checkpoint_sha256_ = false;
     checkpoint_sha256_.fill(0u);
@@ -1101,11 +1048,12 @@ bool Ds41ModelWeights::bind_from_pack(
         has_checkpoint_sha256_ = true;
     }
 
-    // WORLD=2 external NVMe expert offload (`rank{r}.experts.bin`):
+    // NVMe-offload worlds (`W <= 2`) external routed experts (`rank{r}.experts.bin`):
     // Resolved via explicit argument, prior `set_tp2_experts_bin_path()`, or `DS41_TP2_EXPERTS_BIN`.
-    // Missing in-pack routed experts (`layers.{L}.ffn.experts.*`) are permitted ONLY on W=2 when
+    // Missing in-pack routed experts (`layers.{L}.ffn.experts.*`) are permitted ONLY on W <= 2 when
     // external `experts.bin` is active; W=3 and W=4 remain strictly fail-closed.
-    if (world_size_ == 2) {
+    const auto offload_spec = ds41::tp::NvmeOffloadSpec::for_world(world_size_);
+    if (offload_spec.active) {
         const char* env_expb = std::getenv("DS41_TP2_EXPERTS_BIN");
         std::string resolved_expb = !experts_bin_path.empty()
             ? experts_bin_path
@@ -1113,14 +1061,17 @@ bool Ds41ModelWeights::bind_from_pack(
         const bool pack_has_routed = (loader.find("layers.0.ffn.experts.0.w1.weight") != nullptr);
         if (!resolved_expb.empty()) {
             if (::access(resolved_expb.c_str(), R_OK) != 0) {
-                if (err_out) *err_out = "WORLD=2 experts.bin is not readable: " + resolved_expb;
+                if (err_out) {
+                    *err_out = "WORLD=" + std::to_string(world_size_) + " experts.bin is not readable: " + resolved_expb;
+                }
                 return false;
             }
-            tp2_offload_active_   = true;
+            nvme_offload_active_   = true;
             tp2_experts_bin_path_ = resolved_expb;
         } else if (!pack_has_routed) {
             if (err_out) {
-                *err_out = "WORLD=2 split pack has no routed experts in .ds41 and no experts.bin path "
+                *err_out = "WORLD=" + std::to_string(world_size_) +
+                           " split pack has no routed experts in .ds41 and no experts.bin path "
                            "(pass experts_bin_path or set DS41_TP2_EXPERTS_BIN)";
             }
             return false;
@@ -1281,10 +1232,10 @@ bool Ds41ModelWeights::bind_from_pack(
                 (void)cudaGetLastError(); // Recoverable OOM: fail closed to full BF16 router
             }
         }
-        if (tp2_stage_a::allow_missing_pack_routed_experts(world_size_, tp2_offload_active_)) {
+        if (tp2_stage_a::allow_missing_pack_routed_experts(world_size_, nvme_offload_active_)) {
             lw.experts = Mxfp4ExpertTable{};
             lw.experts.num_experts = kNumRoutedExperts;
-            lw.experts.inter_per_rank = 1152;
+            lw.experts.inter_per_rank = offload_spec.inter_per_rank;
         } else {
             if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
         }
@@ -1323,12 +1274,11 @@ bool Ds41ModelWeights::bind_from_pack(
         return false;
     }
 
-    // Stage B W1: Record optional TP=2 Vision NVMe offload active state when SEC_VISION_VIT
-    // was skipped at boot (0 MiB resident during text serving; reloaded on-demand on image req).
-    if (world_size_ == 2 &&
+    // Record optional lazy Vision NVMe offload active state on NVMe-offload worlds (`W <= 2`)
+    // when SEC_VISION_VIT was skipped at boot (0 MiB resident during text serving).
+    if (offload_spec.active &&
         (loader.skip_section_mask() & (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u) {
-        std::lock_guard<std::mutex> lk(w1_side_state_mutex());
-        w1_side_state_map()[this].vision_offload_active = true;
+        side_state_.vision_offload_active = true;
     }
 
     return num_bound_layers_ > 0;

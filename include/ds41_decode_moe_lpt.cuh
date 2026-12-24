@@ -529,8 +529,11 @@ inline void dispatch_compact_lpt(int rows, int hidden, c1::Options opts, Launch 
             return launch(std::true_type{}, std::true_type{});
         }
     }
-    if constexpr ((c1::supports_width(KD) || KD == ds41::moe_w2::kTp2InterPerRank) && (DMR == 0 || DMR == 1)) {
-        constexpr int kPolicyWidth = (KD == ds41::moe_w2::kTp2InterPerRank) ? kMoeInterPerRank : KD;
+    if constexpr ((c1::supports_width(KD) ||
+                   KD == ds41::moe_w2::kTp2InterPerRank ||
+                   KD == ds41::moe_w2::kTp1InterPerRank) && (DMR == 0 || DMR == 1)) {
+        constexpr int kPolicyWidth = (KD == ds41::moe_w2::kTp2InterPerRank ||
+                                      KD == ds41::moe_w2::kTp1InterPerRank) ? kMoeInterPerRank : KD;
         if (c1::supports(rows, hidden, kPolicyWidth, /*split tile layout=*/true, /*mode=*/0, DMR)) {
             if (opts.w1w3 && opts.w2) return launch(std::true_type{}, std::true_type{});
             if (opts.w1w3) return launch(std::true_type{}, std::false_type{});
@@ -550,7 +553,9 @@ template<int KD, class Launch>
 inline void dispatch_lpt_tile8(int rows, int hidden, bool split, c1::Options opts, Launch launch) {
     constexpr std::integral_constant<int, kLptTileM16> m16{};
     constexpr std::integral_constant<int, kLptTileM8> m8{};
-    if constexpr (c1::supports_width(KD) || KD == ds41::moe_w2::kTp2InterPerRank) {
+    if constexpr (c1::supports_width(KD) ||
+                  KD == ds41::moe_w2::kTp2InterPerRank ||
+                  KD == ds41::moe_w2::kTp1InterPerRank) {
         if (opts.tile8 && split && hidden == kHiddenSize &&
             rows >= m32_fast::kMinM && rows <= m32_fast::kMaxM) {
             if (opts.w1w3 && opts.w2) return launch(m8, m8);
@@ -1143,9 +1148,12 @@ static_assert(kLptThreeCtaBytes<false> <= 32768); // modes 0, 1
 static_assert(kLptThreeCtaBytes<true>  <= 32768); // modes 4, 5
 static_assert(kLptThreeCtaBytes<false, 768> <= 32768); // modes 0, 1 at width 768
 static_assert(kLptThreeCtaBytes<true, 768>  >  32768); // why modes 4 and 5 do not exist there
-// Width 1152 (TP=2) uses K_CHUNK=576 staging (kLay<1152>==576), keeping BOTH M16 and M32 <= 32 KiB (3 CTAs/SM).
+// Widths 1152 (TP=2) and 2304 (TP=1) use K_CHUNK=576 staging (kLay<1152>==kLay<2304>==576),
+// keeping BOTH M16 and M32 <= 32 KiB (3 CTAs/SM).
 static_assert(kLptThreeCtaBytes<false, kLay<1152>> <= 32768);
 static_assert(kLptThreeCtaBytes<true,  kLay<1152>> <= 32768);
+static_assert(kLptThreeCtaBytes<false, kLay<2304>> <= 32768);
+static_assert(kLptThreeCtaBytes<true,  kLay<2304>> <= 32768);
 
 } // namespace detail
 
@@ -1804,19 +1812,19 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
     uint32_t max_ready_spins = 200000000u,
     bool* aborted_out = nullptr
 ) {
-    static_assert(K_DIM == 512 || K_DIM == 576 || (K_DIM == 768 && !W2_M32) || K_DIM == 1152);
+    static_assert(K_DIM == 512 || K_DIM == 576 || (K_DIM == 768 && !W2_M32) || K_DIM == 1152 || K_DIM == 2304);
     constexpr int SFW = detail::kSfW<K_DIM>;
     constexpr int M_SUB        = (W2_M32 && !C1) ? 2 : 1; // C1: at most eight rows
     constexpr int M_TILE       = M_SUB * 16;
     constexpr int N_LOOPS      = 2;
     constexpr int N_CTA        = 64;
-    constexpr int K_BLKS       = K_DIM >> 5;           // 16, 18, 24 or 36
-    constexpr int U4_ROW       = K_DIM >> 4;           // 32, 36, 48 or 72
+    constexpr int K_BLKS       = K_DIM >> 5;           // 16, 18, 24, 36 or 72
+    constexpr int U4_ROW       = K_DIM >> 4;           // 32, 36, 48, 72 or 144
     constexpr int SM_A_STRIDE  = LptComputeUnionT<W1_FULL16, W2_M32, kLay<K_DIM>>::W2_STRIDE; // 36, 40 or 48
     constexpr int SWZ_MASK     = (SM_A_STRIDE == 36) ? 3 : 7;
-    constexpr int BURST_U4     = 32 * ((K_DIM == 1152) ? 18 : K_BLKS); // 512, 576 or 768
+    constexpr int BURST_U4     = 32 * ((K_DIM == 1152 || K_DIM == 2304) ? 18 : K_BLKS); // 512, 576 or 768
     constexpr int BURST_ITERS  = (BURST_U4 + 127) / 128; // 4, 5 or 6
-    constexpr int W2_ROW_BYTES = K_DIM >> 1;           // 256, 288, 384 or 576
+    constexpr int W2_ROW_BYTES = K_DIM >> 1;           // 256, 288, 384, 576 or 1152
 
     const int tid      = static_cast<int>(threadIdx.x);
     const int warp_id  = tid >> 5;
@@ -1845,10 +1853,11 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         const bool half_m   = C1 || (m_valid <= 8);
         const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
 
-        if constexpr (K_DIM == 1152) {
+        if constexpr (K_DIM == 1152 || K_DIM == 2304) {
             constexpr int CHUNK_DIM  = 576;
             constexpr int CHUNK_BLKS = 18;
             constexpr int CHUNK_U4   = 36;
+            constexpr int NUM_CHUNKS = K_DIM / CHUNK_DIM;
             auto issue_nl_chunk = [&](int nl_idx, int kc, uint4 wreg[5]) {
                 const int n_tile = n_cta_base + nl_idx * 32;
                 const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
@@ -1861,7 +1870,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
                         const int r  = (u * 3641) >> 16;
                         const int kb = u - r * CHUNK_BLKS;
                         wreg[it] = (full32 || (n_tile + r < N))
-                            ? ld_u4_l1na_pol(w2_tile_u4 + r * 36 + kc * CHUNK_BLKS + kb, w_pol)
+                            ? ld_u4_l1na_pol(w2_tile_u4 + r * K_BLKS + kc * CHUNK_BLKS + kb, w_pol)
                             : make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
@@ -1950,12 +1959,12 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             const int tot_a_u4 = m_valid * CHUNK_U4;
 
             #pragma unroll 1
-            for (int kc = 0; kc < 2; ++kc) {
+            for (int kc = 0; kc < NUM_CHUNKS; ++kc) {
                 if (kc > 0) __syncthreads();
 
                 if (tid < N_CTA) {
                     uint32_t w0, w1, w2, w3, w4;
-                    ds41::decode_moe_opt::detail::decode_row_scales_36_chunk(
+                    ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
                         s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
                     sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
                     sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
@@ -2004,8 +2013,8 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
 
                 #pragma unroll 1
                 for (int nl = 0; nl < num_nl; ++nl) {
-                    if (nl + 1 < num_nl) issue_nl_chunk(nl + 1, kc, wreg);
-                    else if (kc == 0)    issue_nl_chunk(0, 1, wreg);
+                    if (nl + 1 < num_nl)          issue_nl_chunk(nl + 1, kc, wreg);
+                    else if (kc + 1 < NUM_CHUNKS) issue_nl_chunk(0, kc + 1, wreg);
 
                     const int sf_row = nl * 32 + col_w;
                     const uint32_t sf0 = sm.w2.smSFB[sf_row][0], sf1 = sm.w2.smSFB[sf_row][1],
@@ -2505,7 +2514,7 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
     uint32_t active_sidx = 0u,
     uint64_t active_seq = 0ull
 ) {
-    static_assert(K_DIM == 512 || K_DIM == 576 || (K_DIM == 768 && !W2_M32) || K_DIM == 1152);
+    static_assert(K_DIM == 512 || K_DIM == 576 || (K_DIM == 768 && !W2_M32) || K_DIM == 1152 || K_DIM == 2304);
     constexpr int SFW = detail::kSfW<K_DIM>;
     constexpr int M_SUB        = W2_M32 ? 2 : 1;
     constexpr int M_TILE       = M_SUB * 16;
@@ -2515,7 +2524,7 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
     constexpr int U4_ROW       = K_DIM >> 4;
     constexpr int SM_A_STRIDE  = LptComputeUnionT<W1_FULL16, W2_M32, kLay<K_DIM>>::W2_STRIDE;
     constexpr int SWZ_MASK     = (SM_A_STRIDE == 36) ? 3 : 7;
-    constexpr int BURST_U4     = 32 * ((K_DIM == 1152) ? 18 : K_BLKS);
+    constexpr int BURST_U4     = 32 * ((K_DIM == 1152 || K_DIM == 2304) ? 18 : K_BLKS);
     constexpr int BURST_ITERS  = (BURST_U4 + 127) / 128;
     constexpr int W2_ROW_BYTES = K_DIM >> 1;
 
@@ -2546,10 +2555,11 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
         const bool half_m   = (m_valid <= 8);
         const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
 
-        if constexpr (K_DIM == 1152) {
+        if constexpr (K_DIM == 1152 || K_DIM == 2304) {
             constexpr int CHUNK_DIM  = 576;
             constexpr int CHUNK_BLKS = 18;
             constexpr int CHUNK_U4   = 36;
+            constexpr int NUM_CHUNKS = K_DIM / CHUNK_DIM;
             auto issue_nl_chunk = [&](int nl_idx, int kc, uint4 wreg[5]) {
                 const int n_tile = n_cta_base + nl_idx * 32;
                 const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
@@ -2562,7 +2572,7 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
                         const int r  = (u * 3641) >> 16;
                         const int kb = u - r * CHUNK_BLKS;
                         wreg[it] = (full32 || (n_tile + r < N))
-                            ? ld_u4_l1na_pol(w2_tile_u4 + r * 36 + kc * CHUNK_BLKS + kb, w_pol)
+                            ? ld_u4_l1na_pol(w2_tile_u4 + r * K_BLKS + kc * CHUNK_BLKS + kb, w_pol)
                             : make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
@@ -2600,12 +2610,12 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
             const int tot_a_u4 = m_valid * CHUNK_U4;
 
             #pragma unroll 1
-            for (int kc = 0; kc < 2; ++kc) {
+            for (int kc = 0; kc < NUM_CHUNKS; ++kc) {
                 if (kc > 0) __syncthreads();
 
                 if (tid < N_CTA) {
                     uint32_t w0, w1, w2, w3, w4;
-                    ds41::decode_moe_opt::detail::decode_row_scales_36_chunk(
+                    ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
                         s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
                     sm.w2.smSFB[tid][0] = w0; sm.w2.smSFB[tid][1] = w1;
                     sm.w2.smSFB[tid][2] = w2; sm.w2.smSFB[tid][3] = w3; sm.w2.smSFB[tid][4] = w4;
@@ -2654,8 +2664,8 @@ __device__ __forceinline__ void run_w2_tile_inplace_ticket(
 
                 #pragma unroll 1
                 for (int nl = 0; nl < num_nl; ++nl) {
-                    if (nl + 1 < num_nl) issue_nl_chunk(nl + 1, kc, wreg);
-                    else if (kc == 0)    issue_nl_chunk(0, 1, wreg);
+                    if (nl + 1 < num_nl)          issue_nl_chunk(nl + 1, kc, wreg);
+                    else if (kc + 1 < NUM_CHUNKS) issue_nl_chunk(0, kc + 1, wreg);
 
                     const int sf_row = nl * 32 + col_w;
                     const uint32_t sf0 = sm.w2.smSFB[sf_row][0], sf1 = sm.w2.smSFB[sf_row][1],
@@ -4028,22 +4038,24 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
 }
 
 namespace detail {
-// One bit per device. Widths 768 and 1152 are prepared independently of 576.
+// One bit per device. Widths 768, 1152 and 2304 are prepared independently of 576.
+inline int redasync_mask_slot(int I_rank) noexcept {
+    if (I_rank == ds41::moe_w2::kTp3InterPerRank) return 1;
+    if (I_rank == ds41::moe_w2::kTp2InterPerRank) return 2;
+    if (I_rank == ds41::moe_w2::kTp1InterPerRank) return 3;
+    return 0;
+}
 inline std::atomic<uint64_t>& c1_pdl_redasync_prepared_mask(int I_rank) noexcept {
-    static std::atomic<uint64_t> mask[3]{};
-    const int idx = (I_rank == ds41::moe_w2::kTp3InterPerRank) ? 1
-                  : (I_rank == ds41::moe_w2::kTp2InterPerRank) ? 2 : 0;
-    return mask[idx];
+    static std::atomic<uint64_t> mask[4]{};
+    return mask[redasync_mask_slot(I_rank)];
 }
 inline bool c1_pdl_redasync_is_prepared(int dev, int I_rank) noexcept {
     if (dev < 0 || dev >= 64) return false;
     return (c1_pdl_redasync_prepared_mask(I_rank).load(std::memory_order_acquire) & (1ull << dev)) != 0ull;
 }
 inline std::atomic<uint64_t>& m32_redasync_prepared_mask(int I_rank) noexcept {
-    static std::atomic<uint64_t> mask[3]{};
-    const int idx = (I_rank == ds41::moe_w2::kTp3InterPerRank) ? 1
-                  : (I_rank == ds41::moe_w2::kTp2InterPerRank) ? 2 : 0;
-    return mask[idx];
+    static std::atomic<uint64_t> mask[4]{};
+    return mask[redasync_mask_slot(I_rank)];
 }
 inline bool m32_redasync_is_prepared(int dev, int I_rank) noexcept {
     if (dev < 0 || dev >= 64) return false;
@@ -4075,7 +4087,9 @@ inline bool mesh3_redasync_is_prepared(int dev) noexcept {
 // DS41_TP3_MOE_2WAVE_AR has one, for 17..64 rows (prepare_mesh3_redasync_kernels).
 inline cudaError_t prepare_c1_pdl_redasync_kernels(bool stripe = ds41::wormhole::c1_rdma_stripe_env(),
                                                    int I_rank = kMoeInterPerRank) {
-    if (!c1::supports_width(I_rank) && I_rank != ds41::moe_w2::kTp2InterPerRank) return cudaErrorInvalidValue;
+    if (!c1::supports_width(I_rank) &&
+        I_rank != ds41::moe_w2::kTp2InterPerRank &&
+        I_rank != ds41::moe_w2::kTp1InterPerRank) return cudaErrorInvalidValue;
     int dev = -1;
     cudaError_t e = cudaGetDevice(&dev);
     if (e != cudaSuccess) return e;
@@ -4093,6 +4107,11 @@ inline cudaError_t prepare_c1_pdl_redasync_kernels(bool stripe = ds41::wormhole:
         e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<0, false, false, 1152>);
         if (e != cudaSuccess) return e;
         e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, 1152>);
+        if (e != cudaSuccess) return e;
+    } else if (I_rank == ds41::moe_w2::kTp1InterPerRank) {
+        e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<0, false, false, 2304>);
+        if (e != cudaSuccess) return e;
+        e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<1, false, false, 2304>);
         if (e != cudaSuccess) return e;
     } else {
         e = cfg(rt_moe_decode_w2_lpt_redasync_kernel<0>);
@@ -4114,7 +4133,9 @@ inline cudaError_t prepare_c1_pdl_redasync_kernels(bool stripe = ds41::wormhole:
 
 // The 9..64-row pair, every sink of the width. Call it before a graph capture, like the one above.
 inline cudaError_t prepare_m32_redasync_kernels(int I_rank = kMoeInterPerRank) {
-    if (!c1::supports_width(I_rank) && I_rank != ds41::moe_w2::kTp2InterPerRank) return cudaErrorInvalidValue;
+    if (!c1::supports_width(I_rank) &&
+        I_rank != ds41::moe_w2::kTp2InterPerRank &&
+        I_rank != ds41::moe_w2::kTp1InterPerRank) return cudaErrorInvalidValue;
     int dev = -1;
     cudaError_t e = cudaGetDevice(&dev);
     if (e != cudaSuccess) return e;
@@ -4137,6 +4158,13 @@ inline cudaError_t prepare_m32_redasync_kernels(int I_rank = kMoeInterPerRank) {
         prepare(rt_moe_decode_w2_lpt_redasync_kernel<0, true, true,  1152>);
         prepare(rt_moe_decode_w2_lpt_redasync_kernel<1, true, false, 1152>);
         prepare(rt_moe_decode_w2_lpt_redasync_kernel<1, true, true,  1152>);
+    } else if (I_rank == ds41::moe_w2::kTp1InterPerRank) {
+        prepare(rt_moe_decode_w1w3_lpt_redasync_kernel<0, true>);
+        prepare(rt_moe_decode_w1w3_lpt_redasync_kernel<1, true>);
+        prepare(rt_moe_decode_w2_lpt_redasync_kernel<0, true, false, 2304>);
+        prepare(rt_moe_decode_w2_lpt_redasync_kernel<0, true, true,  2304>);
+        prepare(rt_moe_decode_w2_lpt_redasync_kernel<1, true, false, 2304>);
+        prepare(rt_moe_decode_w2_lpt_redasync_kernel<1, true, true,  2304>);
     } else {
         sink(std::integral_constant<int, 0>{});
         sink(std::integral_constant<int, 1>{});
@@ -4500,7 +4528,7 @@ inline cudaError_t launch_decode_w1w3_lpt(
     cudaStream_t stream,
     int pdl_override = -1, bool compact = false
 ) {
-    if (!ds41::moe_w2::lpt_width(N) && N != ds41::moe_w2::kTp2InterPerRank) return cudaErrorInvalidValue;
+    if (!ds41::moe_w2::lpt_width(N) && N != ds41::moe_w2::kTp2InterPerRank && N != ds41::moe_w2::kTp1InterPerRank) return cudaErrorInvalidValue;
     const int max_active = (M * kTopK < kNumRoutedExperts) ? (M * kTopK) : kNumRoutedExperts;
     const int ntiles     = (N + 31) / 32;
     const bool use_full16 = !compact && (M >= 7);
@@ -4700,7 +4728,7 @@ inline cudaError_t launch_decode_w2_lpt_lockfree(
     uint32_t* d_shared_done_flag = kLptSharedDoneFlag,
     uint32_t* d_w2_arrive_ctr    = nullptr
 ) {
-    if (!ds41::moe_w2::lpt_width(K) && K != ds41::moe_w2::kTp2InterPerRank) return cudaErrorInvalidValue;
+    if (!ds41::moe_w2::lpt_width(K) && K != ds41::moe_w2::kTp2InterPerRank && K != ds41::moe_w2::kTp1InterPerRank) return cudaErrorInvalidValue;
     const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, N, K);
     const int max_active = (M * kTopK < kNumRoutedExperts) ? (M * kTopK) : kNumRoutedExperts;
     const int ntiles     = (N + 63) / 64;
@@ -4737,6 +4765,9 @@ inline cudaError_t launch_decode_w2_lpt_lockfree(
     } else if (K == 1152) {
         if (use_m32) dispatch(std::integral_constant<int, 1152>{}, std::true_type{});
         else         dispatch(std::integral_constant<int, 1152>{}, std::false_type{});
+    } else if (K == 2304) {
+        if (use_m32) dispatch(std::integral_constant<int, 2304>{}, std::true_type{});
+        else         dispatch(std::integral_constant<int, 2304>{}, std::false_type{});
     }
     return cudaPeekAtLastError();
 }
@@ -4774,7 +4805,7 @@ inline bool launch_decode_moe_lpt_ordered(
     c1::Options c1_opts = {},
     LptPdlRedAsyncCtx pdl_ra = {}
 ) {
-    if (!ds41::moe_w2::lpt_width(I_rank) && I_rank != ds41::moe_w2::kTp2InterPerRank) return false;
+    if (!ds41::moe_w2::lpt_width(I_rank) && I_rank != ds41::moe_w2::kTp2InterPerRank && I_rank != ds41::moe_w2::kTp1InterPerRank) return false;
     // Width 768 has no fused kernel. Its split pair gives the same bits, but only a fused kernel can
     // poll the shared-expert flag of a low-level caller.
     const bool has_fused = I_rank != ds41::moe_w2::kTp3InterPerRank;
@@ -4795,7 +4826,8 @@ inline bool launch_decode_moe_lpt_ordered(
     const bool use_pdl   = ds41::decode_moe_opt::decode_pdl_enabled(M, pdl_override);
 
     // Without a context for the second stream the split launch below stays as it was.
-    const int ra_policy_width = (I_rank == ds41::moe_w2::kTp2InterPerRank) ? kMoeInterPerRank : I_rank;
+    const int ra_policy_width = (I_rank == ds41::moe_w2::kTp2InterPerRank ||
+                                 I_rank == ds41::moe_w2::kTp1InterPerRank) ? kMoeInterPerRank : I_rank;
     const bool m32_redasync = pdl_ra.valid() &&
         m32_moe_redasync_supported(M, H, ra_policy_width, split, mode, c1_opts.redasync,
             pdl_override < 0 ? ds41::decode_moe_opt::decode_pdl_env_default() : pdl_override != 0,
@@ -4814,7 +4846,9 @@ inline bool launch_decode_moe_lpt_ordered(
 #if CUDART_VERSION >= 12030
         constexpr bool RaC1 = !M32 && T13 == kLptTileC1 && T2 == kLptTileC1;
         constexpr bool RaGeneral = T13 == kLptTileM16 && T2 == kLptTileM16;
-        if constexpr ((c1::supports_width(KD) || KD == ds41::moe_w2::kTp2InterPerRank) &&
+        if constexpr ((c1::supports_width(KD) ||
+                       KD == ds41::moe_w2::kTp2InterPerRank ||
+                       KD == ds41::moe_w2::kTp1InterPerRank) &&
                       !F16 && !INP && (RaC1 || RaGeneral)) {
             const bool overlap = RaGeneral ? m32_redasync : c1_moe_pdl_redasync_supported(
                 M, H, ra_policy_width, split, mode, kLptTwoWaves<DMR> ? 1 : DMR, // 2: dispatch_compact_lpt let only the stripe in
@@ -5064,6 +5098,8 @@ inline bool launch_decode_moe_lpt_ordered(
         dispatch_dmr(std::integral_constant<int, 768>{});
     } else if (I_rank == 1152) {
         dispatch_dmr(std::integral_constant<int, 1152>{});
+    } else if (I_rank == 2304) {
+        dispatch_dmr(std::integral_constant<int, 2304>{});
     }
     return joined;
 }

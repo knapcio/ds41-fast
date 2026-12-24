@@ -129,24 +129,24 @@ inline ds41::bverify::ProposalCalibratorConfig parse_proposal_calibrator_config_
 }
 
 inline void latch_kv_vmm_fatal_locked(ds41_engine_t* engine, const char* why) noexcept;
-inline void nvme_kv_sync_tp2_decode_pause_locked(ds41_engine_t* engine, bool in_decode_step = false) noexcept;
+inline void nvme_kv_sync_offload_decode_pause_locked(ds41_engine_t* engine, bool in_decode_step = false) noexcept;
 
 // ============================================================================
-// TP=2 Stage A Engine Helpers (Dynamic-K Governor, Sub-Pass Slicing &
+// NVMe Offload Engine Helpers for W <= 2 (Dynamic-K Governor, Sub-Pass Slicing &
 // Rank-Symmetric Post-Step NVMe Fault Vote — Strictly No-Op on WORLD=3/4!)
 // ============================================================================
 
-inline bool tp2_offload_active_locked(const ds41_engine_t* engine) noexcept {
+inline bool nvme_offload_active_locked(const ds41_engine_t* engine) noexcept {
     return engine != nullptr &&
-           engine->cfg.world_size == 2u &&
+           ds41::tp::uses_nvme_offload(static_cast<int>(engine->cfg.world_size)) &&
            engine->use_tp4_runtime &&
            engine->tp4_runtime.is_initialized() &&
-           engine->tp4_runtime.is_tp2_offload();
+           engine->tp4_runtime.is_nvme_offload();
 }
 
 // Refresh DynamicKGovernor with deterministic lockstep runtime EWMA cold-miss rate
 // and binding min_layer_cap before selecting lossless speculative depth K (Rank 0).
-inline ds41::tp2::DynamicKDecision plan_tp2_dynamic_k_step(
+inline ds41::tp2::DynamicKDecision plan_nvme_offload_dynamic_k_step(
     ds41::tp2::DynamicKGovernor& gov,
     uint32_t active_reqs,
     uint32_t req_max_k,
@@ -164,7 +164,7 @@ inline ds41::tp2::DynamicKDecision plan_tp2_dynamic_k_step(
 
 // Fair round-robin sub-pass slicing when active_reqs > max_reqs_per_pass (min_layer_cap / 6),
 // ensuring single-pass cache capacity M * 6 <= min_layer_cap is never breached.
-inline void slice_tp2_subpass_batch(
+inline void slice_nvme_offload_subpass_batch(
     std::vector<uint64_t>& elig_ids,
     uint32_t max_reqs_per_pass,
     uint64_t& rr_cursor
@@ -180,21 +180,21 @@ inline void slice_tp2_subpass_batch(
     rr_cursor += static_cast<uint64_t>(cap);
 }
 
-// Mandatory rank-symmetric post-step NVMe fault vote across both TP=2 ranks.
-// Runs after every TP=2 forward step on BOTH Rank 0 and Rank 1 using the fast host collective
+// Mandatory rank-symmetric post-step NVMe fault vote. At W=1 only the local fault state counts.
+// At W=2 it runs after every forward step on BOTH Rank 0 and Rank 1 using the fast host collective
 // (`vote_all_ranks`, which tolerates a poisoned GPU ring via allow_ring_fault=true) so if EITHER
 // rank hits an NVMe io_uring EIO, short read, or doorbell watchdog timeout, BOTH ranks latch
 // terminal fault cleanly without hanging and never emit corrupt tokens (0-ULP fail-closed!).
-inline bool tp2_post_step_fault_vote_locked(
+inline bool nvme_offload_fault_vote_locked(
     ds41_engine_t* engine,
     bool fwd_ok,
     bool advance_step_counter = true
 ) noexcept {
-    if (!tp2_offload_active_locked(engine)) {
+    if (!nvme_offload_active_locked(engine)) {
         return true;
     }
-    const bool local_tp2_fault = engine->tp4_runtime.tp2_is_faulted();
-    const uint32_t local_fault = (!fwd_ok || local_tp2_fault) ? 1u : 0u;
+    const bool local_offload_fault = engine->tp4_runtime.nvme_offload_is_faulted();
+    const uint32_t local_fault = (!fwd_ok || local_offload_fault) ? 1u : 0u;
     bool all_ok = (local_fault == 0u);
     bool vote_ok = true;
     if (engine->cluster.is_active()) {
@@ -205,9 +205,9 @@ inline bool tp2_post_step_fault_vote_locked(
     }
     if (!vote_ok || !all_ok || local_fault != 0u) {
         std::fprintf(stderr,
-            "[ds41_engine] rank=%u FATAL: TP=2 post-step NVMe fault vote failed "
-            "(fwd_ok=%d, local_tp2_fault=%d, vote_ok=%d, all_ok=%d); latching terminal fault\n",
-            engine->cfg.rank, fwd_ok ? 1 : 0, local_tp2_fault ? 1 : 0,
+            "[ds41_engine] rank=%u FATAL: NVMe offload post-step fault vote failed "
+            "(fwd_ok=%d, local_offload_fault=%d, vote_ok=%d, all_ok=%d); latching terminal fault\n",
+            engine->cfg.rank, fwd_ok ? 1 : 0, local_offload_fault ? 1 : 0,
             vote_ok ? 1 : 0, all_ok ? 1 : 0);
         engine->fatal_faulted = true;
         engine->terminal_fault = true;
@@ -217,7 +217,7 @@ inline bool tp2_post_step_fault_vote_locked(
         return false;
     }
     if (advance_step_counter) {
-        engine->tp4_runtime.tp2_on_step_complete(++engine->tp2_step_seq);
+        engine->tp4_runtime.nvme_offload_on_step_complete(++engine->nvme_offload_step_seq);
     }
     return true;
 }
@@ -703,7 +703,7 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
         st = s.co.resume();
     }
     if (st == State::Suspended) {
-        if (!tp2_post_step_fault_vote_locked(engine, /*fwd_ok=*/true, /*advance_step_counter=*/false)) {
+        if (!nvme_offload_fault_vote_locked(engine, /*fwd_ok=*/true, /*advance_step_counter=*/false)) {
             engine->tp4_runtime.set_prefill_slice_abandoning(true);
             s.co.abort();
             engine->tp4_runtime.set_prefill_slice_abandoning(false);
@@ -725,7 +725,7 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
     }
     engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);
     const bool slice_done_ok = (st == State::Done && s.co.result());
-    const bool tp2_slice_ok = tp2_post_step_fault_vote_locked(
+    const bool tp2_slice_ok = nvme_offload_fault_vote_locked(
         engine, slice_done_ok, /*advance_step_counter=*/true);
     if (slice_done_ok && tp2_slice_ok) {
         slice_vis_owner.completed_normally = true;

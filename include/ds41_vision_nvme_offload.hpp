@@ -21,6 +21,7 @@
 //   - RAII `ScopedVisionPin` prevents idle auto-unload while a vision job runs.
 // ============================================================================
 
+#include "ds41_nvme_offload_spec.hpp"
 #include "ds41_pack.h"
 
 #include <atomic>
@@ -100,8 +101,8 @@ inline bool resolve_tp2_vision_offload_enabled(
                std::strcmp(env_override, "TRUE") == 0 ||
                std::strcmp(env_override, "on") == 0;
     }
-    // Auto-enabled on W=2 when budget selects ExternalOnDemand; strictly OFF on W=3/4.
-    return (world_size == 2) && budget_requests_offload;
+    // Auto-enabled on NVMe-offload worlds (W <= 2) when budget selects ExternalOnDemand; strictly OFF on W=3/4.
+    return ds41::tp::uses_nvme_offload(world_size) && budget_requests_offload;
 }
 
 inline bool env_tp2_vision_offload_enabled(int world_size, bool budget_requests_offload = true) noexcept {

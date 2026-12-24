@@ -19,8 +19,8 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
-    if (tp2_offload_active_ && tp2_is_faulted()) {
-        if (err_out) *err_out = "TP=2 NVMe offload runtime faulted (fail-closed)";
+    if (nvme_offload_active_ && nvme_offload_is_faulted()) {
+        if (err_out) *err_out = "NVMe offload runtime faulted (fail-closed)";
         return false;
     }
     if (mhc_recovery_fatal_) {
@@ -505,8 +505,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
-    if (tp2_offload_active_ && tp2_is_faulted()) {
-        if (err_out) *err_out = "TP=2 NVMe offload runtime faulted (fail-closed)";
+    if (nvme_offload_active_ && nvme_offload_is_faulted()) {
+        if (err_out) *err_out = "NVMe offload runtime faulted (fail-closed)";
         return false;
     }
     if (mhc_recovery_fatal_) {
@@ -748,8 +748,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, gin.is_prefill);
     gin.M                     = M;
     gin.cuda_graph_enabled    = tp2_stage_a::effective_cuda_graph_enabled(
-        cuda_graph_enabled_, tp2_offload_active_, std::getenv("DS41_TP2_CUDA_GRAPH"));
-    if (tp2_offload_active_ && !gin.is_prefill) {
+        cuda_graph_enabled_, nvme_offload_active_, std::getenv("DS41_TP2_CUDA_GRAPH"));
+    if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
     }
     gin.world_size            = weights_->world_size();
@@ -963,12 +963,12 @@ bool Ds41Tp4Runtime::forward_tokens(
                 !seed_dspark_window_from_taps_dev(d_batch_taps_, slot_ids, positions, M, err_out) ||
                 !check_cuda(cudaEventSynchronize(ev_auto_seed_out_), tag, err_out)) return false;
         } else if (!sync_decode_output_stream(tag, err_out)) return false;
-        if (tp2_offload_active_ && tp2_is_faulted()) {
+        if (nvme_offload_active_ && nvme_offload_is_faulted()) {
             if (comm_.ring_fault_host != nullptr) {
                 __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
             }
             if (comm_.poison_ring) comm_.poison_ring();
-            if (err_out) *err_out = "TP=2 NVMe offload fault latched during forward_tokens (fail-closed)";
+            if (err_out) *err_out = "NVMe offload fault latched during forward_tokens (fail-closed)";
             return false;
         }
         if (stages) {
@@ -1470,7 +1470,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             // (larger M falls back to the eager host-sync prefill cold-bank sweep).
             const bool allow_graph_cache =
                 DecodeGraphGate::should_attempt(gin) &&
-                (!tp2_offload_active_ || tp2_decode_split_eligible(M));
+                (!nvme_offload_active_ || tp2_decode_split_eligible(M));
             decode_graphs_.advance_capture_step();
             if (do_head) prepare_lm_head(M, keep_full_logits_graph_ok); // may allocate: not inside a capture
             auto exec_decode_segment = [&](uint8_t segment, uint8_t cur_engram_bits) -> bool {
@@ -1742,7 +1742,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 // via Direct-MR GPU Ring -> ZERO host hypercube_allreduce_argmax round-trip!
                 // Pass 27A: Piggyback 3 KiB MoE-TETRIS router top-6 D2H BEFORE the existing stream sync!
                 const bool queue_c1 = pipe_cmd && pipe && sample_params && out && !auto_seed_dspark_win &&
-                    (use_graph_ring_argmax || weights_->world_size() == 1) &&
+                    (use_graph_ring_argmax || !tp_policy_.uses_rdma) &&
                     (!comm_.check_fault || comm_.check_queued_fault) &&
                     cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers &&
                     !want_keep_full_logits && M <= dspark_max_tap_rows_ &&
@@ -2018,7 +2018,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         bool local_pp_ok = false;
         uint64_t pp_wire = 0ULL;
         const bool pp_entry_ok =
-            !tp2_offload_active_ &&
+            !nvme_offload_active_ &&
             single_slot_contig && split_prefill_ok() &&
             (comm_stream_ != nullptr) && env_sp_wo_a2a() &&
             static_cast<bool>(comm_.alltoall_bytes) &&
@@ -4200,8 +4200,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
     }
-    if (tp2_offload_active_ && tp2_is_faulted()) {
-        if (err_out) *err_out = "TP=2 NVMe offload runtime faulted (fail-closed)";
+    if (nvme_offload_active_ && nvme_offload_is_faulted()) {
+        if (err_out) *err_out = "NVMe offload runtime faulted (fail-closed)";
         return false;
     }
     if (mhc_recovery_fatal_) {
@@ -4344,14 +4344,16 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         }
     };
     reject_if(!paired_32k_enabled_, "flag_off");
-    if (tp2_offload_active_) {
+    if (nvme_offload_active_) {
 #ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
-        if (weights_->world_size() == 2 &&
+        const auto offload_spec = ds41::tp::NvmeOffloadSpec::for_world(weights_->world_size());
+        if (tp_policy_.nvme_offload && offload_spec.active &&
             ds41::tp2_wave_lm::env_tp2_prefill_layer_major() &&
             ds41::tp2_wave_lm::env_tp2_prefill_eid_wave()) {
             const int H = kHiddenSize;
             const int H4 = kHcMult * H;
             const int R = weights_->rank();
+            const int W_lm = weights_->world_size();
             const int max_m_cfg = cfg_.max_batch_tokens;
             const int max_m_pad4 = ((max_m_cfg + 3) / 4) * 4;
             const int sp_stride_max = sp_stride(max_m_cfg);
@@ -4363,7 +4365,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             const size_t h4_a_b    = static_cast<size_t>(max_m_pad4) * H4 * sizeof(__nv_bfloat16);
             const size_t h4_b_b    = h4_a_b;
             const size_t sub_out_b = static_cast<size_t>(max_m_pad4) * H * sizeof(float);
-            const size_t act_fp8_b = static_cast<size_t>(max_m_pad4) * static_cast<size_t>(std::max(8192, ds41::tp::max_attn_shard(2).heads * kHeadDim));
+            const size_t act_fp8_b = static_cast<size_t>(max_m_pad4) * static_cast<size_t>(std::max(8192, ds41::tp::max_attn_shard(W_lm).heads * kHeadDim));
             const auto lm_plan = ds41::tp2_wave_lm::plan_tp2_layer_major_superchunk(
                 M_pair, ds41::paired_32k::kFullChunkTokens,
                 pf_scratch_arena_bytes_, h4_a_b, h4_b_b, sub_out_b,
@@ -4374,7 +4376,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             const size_t tkn_slot_b   = ds41::tp2_wave_lm::align_up_sz(static_cast<size_t>(sp_stride_max) * sizeof(int32_t), 256u);
             const size_t tk_save_tot  = 2u * (tk_slot_b + tkn_slot_b);
             const size_t q_local_b    = ds41::tp2_wave_lm::align_up_sz(
-                static_cast<size_t>(max_m_pad4 + 4) * static_cast<size_t>(ds41::tp::max_attn_shard(2).heads) * kHeadDim * sizeof(__nv_bfloat16), 256u);
+                static_cast<size_t>(max_m_pad4 + 4) * static_cast<size_t>(ds41::tp::max_attn_shard(W_lm).heads) * kHeadDim * sizeof(__nv_bfloat16), 256u);
             const size_t o_local_end  = q_local_b + q_local_b;
 
             bool tp2_ok = true;
@@ -4430,7 +4432,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     weights_->layer(L).hc_ffn_fn.dtype != ds41::pack::DTYPE_F32 ||
                     weights_->layer(L).attn_norm.dtype != ds41::pack::DTYPE_BF16 ||
                     weights_->layer(L).ffn_norm.dtype != ds41::pack::DTYPE_BF16 ||
-                    weights_->layer(L).experts.inter_per_rank != ds41::tp2_split_moe::kTp2InterRank) {
+                    weights_->layer(L).experts.inter_per_rank != offload_spec.inter_per_rank) {
                     tp2_reject(true, "tp2_lm_layer_not_ready");
                 }
             }
@@ -4508,20 +4510,20 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
                 const uint64_t t0_ns = ds41::tp2::steady_now_ns();
                 while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
-                    if (tp2_is_faulted()) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                    if (nvme_offload_is_faulted()) { poison_nvme_offload(); return fail_tp2_lm(); }
                     if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
                         if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                        poison_on_tp2_fault();
+                        poison_nvme_offload();
                         return fail_tp2_lm();
                     }
                     ds41::tp2::cpu_relax();
                 }
                 const uint64_t ptgt = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
                 while (tp2_doorbell_host_->load_promo_done_seq_acquire() < ptgt) {
-                    if (tp2_is_faulted()) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                    if (nvme_offload_is_faulted()) { poison_nvme_offload(); return fail_tp2_lm(); }
                     if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
                         if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                        poison_on_tp2_fault();
+                        poison_nvme_offload();
                         return fail_tp2_lm();
                     }
                     ds41::tp2::cpu_relax();
@@ -4645,7 +4647,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                         pre_plan.cold_eids_lba.data(),
                         static_cast<uint32_t>(pre_plan.cold_eids_lba.size()),
                         static_cast<uint32_t>(dst_bank), ph)) {
-                    poison_on_tp2_fault();
+                    poison_nvme_offload();
                     if (err_out) *err_out = "tp2_lm start_eids_async(L+1 prestream) failed";
                     return false;
                 }
@@ -4973,13 +4975,13 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                                         p2_fp8, p2_sc, d_expert_rows_, d_pair_rw_,
                                         d_expert_offs_, d_active_exp_, nullptr, d_tp2_pf_num_sub_,
                                         d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_,
-                                        d_tp2_work_ctrs_, sub_m[s], H, sm_count_, stream_,
+                                        d_tp2_work_ctrs_, sub_m[s], H, offload_spec.inter_per_rank, sm_count_, stream_,
                                         true, false, tp2_gpu_fault_dev_), "tp2_lm ah w1w3", err_out) ||
                             !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
                                         d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, n_act_s,
                                         d_tp2_hot_active_ptrs_, d_expert_rows_, d_pair_slot_,
                                         run_shared ? sc_moe_out[s] : nullptr, sc_moe_out[s],
-                                        sub_m[s], H, sm_count_, stream_,
+                                        sub_m[s], H, offload_spec.inter_per_rank, sm_count_, stream_,
                                         true, false, tp2_gpu_fault_dev_), "tp2_lm ah w2", err_out)) {
                             return fail_tp2_lm();
                         }
@@ -5027,7 +5029,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                                 static_cast<uint32_t>(L), w0_lba.data(),
                                 static_cast<uint32_t>(w0_lba.size()),
                                 static_cast<uint32_t>(wave_start_bank), bank_h[static_cast<size_t>(wave_start_bank)])) {
-                            poison_on_tp2_fault();
+                            poison_nvme_offload();
                             return fail_tp2_lm();
                         }
                     }
@@ -5037,7 +5039,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                         const int cur_bank  = wave_start_bank ^ (wi & 1);
                         const int next_bank = cur_bank ^ 1;
                         if (!tp2_prefill_ctrl_.finish_chunk_async(bank_h[static_cast<size_t>(cur_bank)])) {
-                            poison_on_tp2_fault();
+                            poison_nvme_offload();
                             return fail_tp2_lm();
                         }
                         if (wi + 1 < num_waves) {
@@ -5051,7 +5053,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                                         static_cast<uint32_t>(L), wn_lba.data(),
                                         static_cast<uint32_t>(wn_lba.size()),
                                         static_cast<uint32_t>(next_bank), bank_h[static_cast<size_t>(next_bank)])) {
-                                    poison_on_tp2_fault();
+                                    poison_nvme_offload();
                                     return fail_tp2_lm();
                                 }
                             }
@@ -5062,12 +5064,13 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                         cold_bank_ptrs.fill(nullptr);
                         for (uint16_t e : wave.active_cold_eids) {
                             const uint8_t* ptr = tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(cur_bank), e);
-                            if (!ptr) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                            if (!ptr) { poison_nvme_offload(); return fail_tp2_lm(); }
                             cold_bank_ptrs[static_cast<size_t>(e)] = ptr;
                         }
                         if (!ds41::tp2_wave_lm::build_wave_effective_ptrs(
-                                wave, tp2_slot_table_host_->hot_slot_ptrs[L], cold_bank_ptrs.data(), eff_ptrs)) {
-                            poison_on_tp2_fault();
+                                wave, offload_spec.blob_offsets(), tp2_slot_table_host_->hot_slot_ptrs[L],
+                                cold_bank_ptrs.data(), eff_ptrs)) {
+                            poison_nvme_offload();
                             return fail_tp2_lm();
                         }
                         const uint8_t** const d_b_ptrs = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(cur_bank) * kNumRoutedExperts;
@@ -5083,7 +5086,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                             const auto sl = ds41::tp2_wave_lm::find_wave_csr_slice(
                                 h_sub_active_exp[static_cast<size_t>(s)].data(),
                                 h_sub_n_act[static_cast<size_t>(s)], wave.e_lo, wave.e_hi);
-                            if (!sl.valid) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                            if (!sl.valid) { poison_nvme_offload(); return fail_tp2_lm(); }
                             if (sl.ei_count <= 0) continue;
                             const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
                             const uint8_t* p2_fp8  = sc_p2[s] + sc_l.act_fp8_off;
@@ -5101,14 +5104,14 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                                             d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin,
                                             nullptr, d_b_num,
                                             d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_,
-                                            d_b_ctrs, sub_m[s], H, sm_count_, stream_,
+                                            d_b_ctrs, sub_m[s], H, offload_spec.inter_per_rank, sm_count_, stream_,
                                             true, true, tp2_gpu_fault_dev_), "tp2_lm w1w3", err_out) ||
                                 !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
                                             d_moe_act_fp8_, d_moe_act_sc_,
                                             d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin, sl.ei_count,
                                             d_b_ptrs, d_expert_rows_, d_pair_slot_,
                                             run_shared ? sc_moe_out[s] : nullptr, sc_moe_out[s],
-                                            sub_m[s], H, sm_count_, stream_,
+                                            sub_m[s], H, offload_spec.inter_per_rank, sm_count_, stream_,
                                             true, true, tp2_gpu_fault_dev_), "tp2_lm w2 accum", err_out)) {
                                 return fail_tp2_lm();
                             }
@@ -5175,7 +5178,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     !check_cuda(cudaStreamSynchronize(stream_), "sync tp2_lm", err_out)) {
                     return fail_tp2_lm();
                 }
-                if (tp2_is_faulted()) {
+                if (nvme_offload_is_faulted()) {
                     if (comm_.ring_fault_host) __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
                     if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "TP=2 NVMe fault latched during TP=2 Layer-Major";
@@ -5230,9 +5233,9 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kChunk1Handoff;
             return true;
         }
-        reject_if(true, "tp2_offload_active");
+        reject_if(true, "nvme_offload_active");
 #else
-        reject_if(true, "tp2_offload_active");
+        reject_if(true, "nvme_offload_active");
 #endif
     }
     reject_if(!p32k_scratch_ready_, "scratch_not_ready");
@@ -5759,12 +5762,12 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (!check_cuda(cudaStreamSynchronize(stream_), "sync forward_tokens_paired_32k", err_out)) {
             return fail_after_kv_mutation();
         }
-        if (tp2_offload_active_ && tp2_is_faulted()) {
+        if (nvme_offload_active_ && nvme_offload_is_faulted()) {
             if (comm_.ring_fault_host != nullptr) {
                 __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
             }
             if (comm_.poison_ring) comm_.poison_ring();
-            if (err_out) *err_out = "TP=2 NVMe offload fault latched during forward_tokens_paired_32k (fail-closed)";
+            if (err_out) *err_out = "NVMe offload fault latched during forward_tokens_paired_32k (fail-closed)";
             return fail_after_kv_mutation();
         }
         log_pair_times();

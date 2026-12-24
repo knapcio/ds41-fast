@@ -61,16 +61,18 @@ ALLOWED = (
 )
 
 
-# A comparison of the world size with a number other than 1 or 2, and the three-rank peer order by hand.
+# A comparison of the world size with 1, 2, 3, or 4 (or k*WorldSize), and the three-rank peer order by hand.
 WORLD_LITERAL = re.compile(r"(?<![\w.])(?:[A-Za-z_]\w*(?:\.|->))*(?:world_size\(\)|world_size_?|world_?|W)\s*(?:==|!=|<|>=)\s*"
-                           r"(?:static_cast<\w+>\(\s*)?(?:[34]u?\b|(?:\w+::)*k\w*WorldSize\b)")
+                           r"(?:static_cast<\w+>\(\s*)?(?:[1234]u?\b|(?:\w+::)*k\w*WorldSize\b)")
 PEER_ORDER = re.compile(r"\brank_?\s*\+\s*[12]\w*\s*\)\s*%\s*3\b")
 ONE_ROW = "one row of equal shards is already contiguous, uneven shards have padding"
 UNEVEN_SLOT = "a slot is longer than the shard of ranks 1 and 2, so the sender passes its size"
+SINGLE_RANK = "single-rank local fast path (no cross-rank exchange needed)"
 # (file, code on the same line, how often, reason)
 WORLD_ALLOWED = (
     ("22_init_lifecycle.cuh", "if (weights_->world_size() == 3) {", 1, "prints the policy"),
     ("22_init_lifecycle.cuh", "if (W != kWorldSize || V_local * W != ds41::b2::V) {", 1, "adapter file of four vocabulary shards"),
+    ("06_cluster_mesh.cuh", "if (world_size != 1 || rank != 0) return false;", 1, "fail-closed LocalNoOpComm validation"),
     ("06_cluster_mesh.cuh", "world_size_ != 4", 16, "precondition of a four-rank algorithm"),
     ("06_cluster_mesh.cuh", "const int hops = (world_size_ == 4) ? 2 : 1;", 3, "rounds of the host hypercube"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 && num_elems >= 16u) {", 1, "split of the host all-reduce"),
@@ -79,17 +81,33 @@ WORLD_ALLOWED = (
     ("06_cluster_mesh.cuh", "world_size_ == 3 ? nullptr : link(2)", 1, "the third link of four ranks"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 || (tp_policy_.gpu_ring &&", 1, "four ranks also have the host BF16 all-gather"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 && ring_direct_active())", 1, "all-to-all of the four-rank ring"),
+    ("06_cluster_mesh.cuh", "if (world_size == 2", 4, "quad-rail 400G setup of two ranks"),
+    ("06_cluster_mesh.cuh", "world_size_ == 2 && aux_peer_link_", 3, "quad-rail aux link registration of two ranks"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2 && ring_direct_active())", 1, "direct-ring all-to-all of two ranks"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2 &&", 1, "quad-rail aux link slab check of two ranks"),
+    ("06_cluster_mesh.cuh", "const size_t tx_part_cap = (world_size_ == 2)", 1, "even-world all-to-all slot division"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2) return tp2_host_reducescatter_f32_to_bf16(", 1, "pairwise host reduce-scatter of two ranks"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2) {", 1, "pairwise host all-gather of two ranks"),
     ("03_device_mem_mma.cuh", "if constexpr (W == 4)", 2, "sum order inside a kernel"),
-    ("03_device_mem_mma.cuh", "if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3>", 1, "picks the kernel instance"),
+    ("03_device_mem_mma.cuh", "else if constexpr (W == 2)", 1, "sum order inside a kernel"),
+    ("03_device_mem_mma.cuh", "if (world == 2)      rt_sp_wo_a2a_reduce4_to_bf16_kernel<2>", 1, "picks the kernel instance"),
+    ("03_device_mem_mma.cuh", "else if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3>", 1, "picks the kernel instance"),
     ("22_init_lifecycle.cuh", "if (W == 3 && comm_.sp_prefill_enabled) {", 1, "prints which prefill runs"),
     ("23_cqsp_comm.cuh", "if (M == 1 && W == kWorldSize) {", 1, ONE_ROW),
     ("30_dspark_window.cuh", "if (count == 1 && W == kWorldSize) {", 1, ONE_ROW),
     ("37_early_work.cuh", "} else if (M == 1 && W == kWorldSize) {", 1, ONE_ROW),
     ("25_attention.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
     ("31_dspark_body.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
+    ("31_dspark_body.cuh", "p17f_on && (W == 1) && (s_aux_ != nullptr) &&", 1, SINGLE_RANK),
+    ("32_dspark_draft.cuh", "weights_->world_size() == 1", 3, SINGLE_RANK),
+    ("33_verify.cuh", "weights_->world_size() != 1", 1, SINGLE_RANK),
+    ("33_verify.cuh", "(W == 1 ||", 2, SINGLE_RANK),
+    ("37_early_work.cuh", "(weights_->world_size() == 1 || comm_.is_graph_capturable);", 1, SINGLE_RANK),
     ("06_cluster_mesh.cuh", "if (world_size == 3", 5, "cabling and handshake of the triangle"),
-    ("07_engram_store.cuh", "world_size == 3", 2, "Engram owner map of three ranks"),
-    ("14_c_api.cuh", "cfg->world_size == 3u", 3, "experimental notice, engine name and ring revision in the digest"),
+    ("07_engram_store.cuh", "world_size == 3", 2, "Engram owner map of three/two ranks"),
+    ("12_step_tp4.cuh", "engine->cfg.world_size == 1u", 3, SINGLE_RANK),
+    ("14_c_api.cuh", "cfg->world_size == 3u", 2, "experimental notice and ring3 revision in the digest"),
+    ("14_c_api.cuh", "cfg->world_size == 2u", 1, "ring2 wire revision and quad-rail flag in the digest"),
     ("14_c_api.cuh", "if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {", 1, "vision pack cut for four ranks"),
 )
 
@@ -320,7 +338,8 @@ def self_test():
     for code, want in (
         ("if (weights_->world_size() == 4) {", True), ("(W == kWorldSize) &&", True), ("cfg->world_size == 4u", True),
         ("world_size_ != static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)", True), ("rt.weights_->world_size() != 4", True),
-        ("engine->cfg.world_size == 4 &&", True), ("if (W > 1)", False), ("world_size_ <= 1", False), ("W == 1", False),
+        ("engine->cfg.world_size == 4 &&", True), ("if (world_size == 2)", True), ("W == 1", True),
+        ("if (W > 1)", False), ("world_size_ <= 1", False),
         ("TOTAL_W == 4", False),
     ):
         assert bool(WORLD_LITERAL.search(code)) == want, code

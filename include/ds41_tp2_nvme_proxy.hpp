@@ -154,9 +154,9 @@ struct Tp2PoolBacking {
 #endif
 
     // Mode B (Direct-to-VMM):
-    //   - direct_vmm_slabs[L][0..3]: up to 4 < 1 GiB HOST_NUMA VMM sub-slabs/layer
-    //     registered at buf_index = 4 * L + sub_slab
-    std::array<std::array<uint8_t*, kSlabsPerLayer>, kNumLayers> direct_vmm_slabs{};
+    //   - direct_vmm_slabs[L][k]: HOST_NUMA VMM sub-slabs of < 1 GiB, split by slab_layout()
+    //     (4 x 112 slots at 9 MiB, 7 x 56 slots at 18 MiB) and registered at resident_buf_index(L, slot)
+    std::array<std::array<uint8_t*, kMaxSlabsPerLayer>, kNumLayers> direct_vmm_slabs{};
 
     // Optional Mode A overflow demand staging slabs (reuses idle prefill cold banks during decode!)
     // Misses [demand_staging_slots .. demand_staging_slots + overflow_staging_total_slots - 1]
@@ -173,14 +173,21 @@ struct Tp2PoolBacking {
     uint32_t probation_slots    = 0u;
     uint16_t probation_buf_idx  = RegisteredBufLayout::kUnusedBufIdx;
 
+    ExpertSlabLayout slab_layout() const noexcept { return expert_slab_layout(slot_bytes); }
+
+    // Mode B: registered-buffer index of the sub-slab that holds this resident slot.
+    uint16_t resident_buf_index(uint32_t layer, uint32_t slot) const noexcept {
+        return static_cast<uint16_t>(direct_vmm_buf_index(layer, slot, slot_bytes));
+    }
+
     uint8_t* resident_slot_ptr(uint32_t layer, uint32_t slot) const noexcept {
         if (layer >= kNumLayers || slot >= kNumExperts) return nullptr;
         if (mode == PoolBackingMode::HybridCudaMallocHostNuma) {
             uint8_t* base = resident_layer_bases[layer];
             return base ? (base + static_cast<uint64_t>(slot) * slot_bytes) : nullptr;
         }
-        const uint32_t sub = slot_sub_slab(slot);
-        if (sub >= kSlabsPerLayer) return nullptr;
+        const uint32_t sub = slot_sub_slab(slot, slot_bytes);
+        if (sub >= kMaxSlabsPerLayer) return nullptr;
         uint8_t* base = direct_vmm_slabs[layer][sub];
         return base ? (base + slot_offset_in_slab(slot, slot_bytes)) : nullptr;
     }
@@ -632,7 +639,7 @@ public:
             return false;
         }
 
-        // Phase 0 wait: wake the microsecond Role-0 W13 (`6.000 MiB`) completes!
+        // Phase 0 wait: wake the microsecond Role-0 W13 (6 MiB at W=2, 12 MiB at W=1) completes!
         while (doorbell_->load_w13_done_seq_acquire() < seq) {
             if (!running_.load(std::memory_order_acquire)) return false;
             if (steady_now_ns() - t0 > timeout_ns) {
@@ -653,7 +660,7 @@ public:
             on_w13_observed(seq);
         }
 
-        // Phase 1 wait: wait for Role-1 W2 (`3.000 MiB`) completion (`done_seq >= seq`).
+        // Phase 1 wait: wait for Role-1 W2 (3 MiB at W=2, 6 MiB at W=1) completion (`done_seq >= seq`).
         while (doorbell_->load_done_seq_acquire() < seq) {
             if (!running_.load(std::memory_order_acquire)) return false;
             if (steady_now_ns() - t0 > timeout_ns) {
@@ -1240,7 +1247,7 @@ private:
             } else {
                 const uint32_t vs = static_cast<uint32_t>(adm.ram_slot);
                 dst_ptrs[i]     = backing_.resident_slot_ptr(layer, vs);
-                dst_buf_idxs[i] = static_cast<uint16_t>(direct_vmm_buf_index(layer, vs));
+                dst_buf_idxs[i] = backing_.resident_buf_index(layer, vs);
             }
         }
         staging_cursor_ = tmp_cursor;
@@ -1288,10 +1295,11 @@ private:
         }
 
         bool io_ok = true;
+        // W13 / W2 split of this slot size: 12 + 6 MiB at W=1, 6 + 3 MiB at W=2, none for any other stride.
+        const ds41::tp::OffloadBlobOffsets role_split =
+            ds41::tp::offload_blob_offsets_for_slot_bytes(backing_.slot_bytes);
         const bool use_role_major =
-            cfg_.enable_role_major_pipeline &&
-            (backing_.slot_bytes == kExpbTp2BlobStrideBytes) &&
-            !nvme_ops.empty();
+            cfg_.enable_role_major_pipeline && (role_split.slot_bytes != 0ULL) && !nvme_ops.empty();
 
         // Helper publishing staging/direct pointers for all cold misses (called right after W13 lands
         // in Role-Major pipelined mode so GPU can read W1/W3/S1/S3 while W2 streams!).
@@ -1334,15 +1342,17 @@ private:
                     nvme_ops.data(),
                     static_cast<uint32_t>(nvme_ops.size()),
                     [&]() noexcept {
-                        // All Role-0 W13 (6.000 MiB) CQEs complete & fenced with `dmb osh`!
+                        // All Role-0 W13 CQEs complete & fenced with `dmb osh`!
                         // Publish cold pointers & release `w13_done_seq` IMMEDIATELY so GPU
-                        // overlaps Cold W13+SwiGLU with Role-1 W2 (3.000 MiB) NVMe DMA!
+                        // overlaps Cold W13+SwiGLU with Role-1 W2 NVMe DMA!
                         w13_ns = steady_now_ns() - io_t0;
                         publish_cold_ptrs_for_w13();
                         publish_w13_done_seq_locked(req_seq);
                         w13_published = true;
                         ++stats_.w13_early_wakeups;
-                    });
+                    },
+                    static_cast<uint32_t>(role_split.w13_block_bytes),
+                    static_cast<uint32_t>(role_split.w2_block_bytes));
                 if (io_ok) {
                     ++stats_.role_major_pipelined;
                 }
@@ -1613,7 +1623,9 @@ public:
         NvmeArbiter* arbiter = nullptr
     ) {
         if (!cache || !cache->is_initialized() || !engine) return false;
-        if (cfg.slots_per_bank == 0u || cfg.slots_per_bank > kSlabSplitSlots) return false;
+        if (cfg.slots_per_bank == 0u || cfg.slots_per_bank > expert_slab_layout(cfg.slot_bytes).split_slots) {
+            return false;
+        }
         if (static_cast<uint64_t>(cfg.slots_per_bank) * cfg.slot_bytes > kMaxRegisteredBufBytes) {
             return false;
         }

@@ -53,12 +53,9 @@ inline constexpr bool parse_enabled(const char* v) noexcept {
 }
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16")); }
 
-// Supports TP4 (32,320), TP3 (43,104/43,072), and TP2 (64,640) vocab shards.
+// Supports TP1 (129,280), TP2 (64,640), TP3 (43,104/43,072), and TP4 (32,320) vocab shards.
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {
-    return rows >= 1 && rows <= kMaxRows && g16::shard_supported_tp2(vocab_local) && hidden == g16::kHidden;
-}
-inline constexpr bool can_launch_vocab(int rows, int vocab_local, int hidden) noexcept {
-    return can_launch(rows, vocab_local, hidden);
+    return rows >= 1 && rows <= kMaxRows && g16::shard_supported(vocab_local) && hidden == g16::kHidden;
 }
 
 inline constexpr bool use_for_draft(int rows, int vocab_local, int hidden, bool save_draft_logits) noexcept {

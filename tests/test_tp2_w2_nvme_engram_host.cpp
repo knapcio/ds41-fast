@@ -174,7 +174,7 @@ void test_suite_1_role_major_pipelining() {
                 W2_CHECK(verify_pattern(ops[i].file_offset, ops[i].dst, static_cast<uint32_t>(kExpbTp2W13BlockBytes)));
             }
             w13_cb_fired.store(true, std::memory_order_release);
-        });
+        }, static_cast<uint32_t>(kExpbTp2W13BlockBytes), static_cast<uint32_t>(kExpbTp2W2BlockBytes));
         W2_CHECK(ok);
         W2_CHECK(!ordering_violation.load(std::memory_order_acquire));
         W2_CHECK(w13_cb_fired.load(std::memory_order_acquire));

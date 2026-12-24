@@ -34,7 +34,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                      cfg->rank, cfg->world_size, ds41::tp::kEnableTp3Env);
         return DS41_ERR_INVALID_ARG;
     }
-    const auto tp_policy = ds41::tp::tp_feature_policy(static_cast<int>(cfg->world_size));
+    const auto tp_topo = ds41::tp::TpTopologySpec::for_world(static_cast<int>(cfg->world_size));
+    const auto& tp_policy = tp_topo.features;
     if (cfg->world_size == 3u) {
         std::fprintf(stderr, "[ds41_engine] rank=%u EXPERIMENTAL world_size=3 enabled by %s=1\n",
                      cfg->rank, ds41::tp::kEnableTp3Env);
@@ -344,9 +345,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     cfg->rank, hdr.rank, hdr.world_size, cfg->rank, cfg->world_size);
                 return DS41_ERR_INVALID_ARG;
             }
-            // Stage B W1: When DS41_TP2_VISION_OFFLOAD=1 skipped SEC_VISION_VIT at boot,
+            // When lazy Vision NVMe offload skipped SEC_VISION_VIT at boot (W <= 2),
             // attach an on-demand VisionNvmeOffloadManager to `eng` (0 MiB resident while idle).
-            if (cfg->world_size == 2u &&
+            if (tp_policy.lazy_vision &&
                 (eng->vmm_loader.skip_section_mask() &
                  (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u) {
                 if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
@@ -377,7 +378,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // Bind zero-copy weights (accept full 40-layer packs AND partial packs for testing!)
             std::string tp2_expb_arg;
-            if (cfg->world_size == 2u) {
+            if (tp_policy.nvme_offload) {
                 const char* env_expb = std::getenv("DS41_TP2_EXPERTS_BIN");
                 const std::string cand = ds41::runtime::tp2_stage_a::resolve_tp2_experts_bin_path(
                     cfg->pack_path ? std::string(cfg->pack_path) : std::string{}, env_expb);
@@ -579,7 +580,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             fcfg.max_slots = static_cast<int>(cfg->max_slots);
             fcfg.kv_pool_tokens = cfg->kv_pool_tokens ? static_cast<int>(cfg->kv_pool_tokens) : 524288;
             fcfg.max_model_len = cfg->max_model_len ? static_cast<int>(cfg->max_model_len) : ds41::kMaxCtx;
-            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch (clamped to 8192 below if MemAvailable is tight).
+            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch (8192 default on W=1 via topology spec; clamped below if MemAvailable is tight).
+            if (!tp_topo.uses_rdma) {
+                env_chunk = tp_topo.default_prefill_chunk; // 8192 on W=1 (reclaims ~2.90 GiB scratch)
+            }
             if (const char* ec = std::getenv("DS41_PREFILL_CHUNK"); ec && ec[0] != '\0') {
                 int parsed = std::atoi(ec);
                 if (parsed >= 64 && parsed <= ds41::runtime::kMaxPrefillBatch) env_chunk = parsed;
@@ -761,7 +765,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             ? vhooks->get_manager_for_owner(eng.get())
                             : nullptr;
                         if (!vmgr || vmgr->num_tensors() != ds41::vision::VisionConfig1214::kExpectedTensors ||
-                            cfg->world_size != 2u) {
+                            !tp_policy.lazy_vision) {
                             std::fprintf(stderr,
                                 "[ds41_engine] rank=%u FATAL: SEC_VISION_VIT skipped for lazy offload but manager unavailable/invalid "
                                 "(mgr=%p tensors=%zu world=%u)\n",
@@ -882,7 +886,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
 
             if (eng->num_bound_layers == ds41::kNumLayers) {
-                eng->engine_name = cfg->world_size == 2u ? "ds41-fast-sm121a-v0.6-tp2" : (cfg->world_size == 3u ? "ds41-fast-sm121a-v0.6-tp3" : "ds41-fast-sm121a-v0.6-tp4");
+                eng->engine_name = tp_topo.engine_name;
             } else {
                 eng->engine_name = "ds41-fast-sm121a-v0.6-bringup";
             }
@@ -957,10 +961,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->draft_max_k = std::max(
                 min_draft_max, std::min(parsed_draft_max, ds41::runtime::kMaxSpecK));
 
-            // Initialize TP=2 NVMe-aware Dynamic-K governor + Stage B W3 Knapsack K,
-            // Pre-L0 dead_rows_tau, COPY_FIRST fast-path, and real TP=2 NVMe-aware
-            // TreeCostV2 pricing when world_size == 2 & offload active.
-            if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
+            // Initialize NVMe-aware Dynamic-K governor + Knapsack K, Pre-L0 dead_rows_tau,
+            // COPY_FIRST fast-path, and NVMe-aware TreeCostV2 pricing when NVMe offload is active (`W <= 2`).
+            if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 eng->engram_store.attach_tp2_nvme_arbiter(eng->tp4_runtime.tp2_nvme_arbiter());
                 ds41::tp2::DynamicKConfig dk_cfg{};
                 dk_cfg.base_max_k = static_cast<uint32_t>(
@@ -983,6 +986,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (rt_min_cap >= ds41::tp2::kTopK) {
                     dk_cfg.min_layer_cap = rt_min_cap;
                 }
+                // NVMe bytes of one miss: 18 MiB at W=1, 9 MiB at W=2.
+                dk_cfg.expert_slot_bytes = tp_topo.offload.slot_bytes;
                 eng->tp2_dynamic_k.reset(dk_cfg);
                 if (rt_avg_cap > 0u && rt_min_cap >= ds41::tp2::kTopK) {
                     eng->tp2_dynamic_k.update_resident_caps(rt_avg_cap, rt_min_cap);
@@ -1917,9 +1922,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_prefill_enabled ? 1 : 0,
                 eng->pin_cpu_core,
                 static_cast<unsigned long long>(eng->startup_digest));
-            if (cfg->world_size == 2u && eng->tp4_runtime.is_tp2_offload()) {
+            if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%u/%u TP2 NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
+                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
                     cfg->rank, cfg->world_size,
                     eng->tp2_dynamic_k.avg_resident_cap(),
                     eng->tp4_runtime.tp2_min_layer_cap(),
@@ -3866,7 +3871,7 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                         }
                     }
                     if (forward_ok) {
-                        nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+                        nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
                         ds41::runtime::ForwardOutput fout{};
                         fout.skip_lm_head = true;
                         std::string ferr;
@@ -3878,7 +3883,7 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                         }
                     }
                     if (!engine->cluster.is_active() || workers_entered_forward) {
-                        const bool tp2_vote_ok = tp2_post_step_fault_vote_locked(engine, forward_ok);
+                        const bool tp2_vote_ok = nvme_offload_fault_vote_locked(engine, forward_ok);
                         forward_ok = forward_ok && tp2_vote_ok;
                     }
                     if (forward_ok) {
@@ -4298,7 +4303,7 @@ ds41_status_t ds41_engine_step_early(
             latch_kv_vmm_fatal_locked(engine, "step on faulted engine/mesh");
             return DS41_ERR_INTERNAL;
         }
-        if (tp2_offload_active_locked(engine) && engine->tp4_runtime.tp2_is_faulted()) {
+        if (nvme_offload_active_locked(engine) && engine->tp4_runtime.nvme_offload_is_faulted()) {
             engine->fatal_faulted = true;
             engine->terminal_fault = true;
             abort_cluster_fatal_locked(engine);
@@ -4383,10 +4388,10 @@ ds41_status_t ds41_engine_step_early(
             invocation_committed = true;
         }
         if (engine->reqs.empty()) {
-            if (tp2_offload_active_locked(engine)) {
+            if (nvme_offload_active_locked(engine)) {
                 engine->tp2_decode_active = false;
                 engine->tp4_runtime.tp2_set_decode_active(false);
-                nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+                nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
             }
             // Pass 27D: Fail-closed explicit flush before returning idle!
             if (engine->cluster.is_active() && engine->cfg.rank == 0 && engine->cluster.has_pending_truncate()) {
@@ -4546,17 +4551,17 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
             latch_kv_vmm_fatal_locked(engine, "idle_tick on faulted engine/mesh");
             return DS41_ERR_INTERNAL;
         }
-        if (tp2_offload_active_locked(engine) && engine->tp4_runtime.tp2_is_faulted()) {
+        if (nvme_offload_active_locked(engine) && engine->tp4_runtime.nvme_offload_is_faulted()) {
             engine->fatal_faulted = true;
             engine->terminal_fault = true;
             abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
-        if (tp2_offload_active_locked(engine) && engine->reqs.empty()) {
+        if (nvme_offload_active_locked(engine) && engine->reqs.empty()) {
             engine->tp2_decode_active = false;
             engine->tp4_runtime.tp2_set_decode_active(false);
-            nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+            nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
         }
         if (engine->cfg.rank != 0) return DS41_OK;
         engine->maint_deferred_since = {};
@@ -4610,7 +4615,7 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
             std::lock_guard<std::mutex> lk(engine->mu);
             if (engine_has_terminal_fault(engine)) return DS41_ERR_INTERNAL;
             if (!engine->tp4_runtime.is_initialized()) return DS41_ERR_INTERNAL;
-            if (tp2_offload_active_locked(engine) && engine->tp4_runtime.tp2_is_faulted()) return DS41_ERR_INTERNAL;
+            if (nvme_offload_active_locked(engine) && engine->tp4_runtime.nvme_offload_is_faulted()) return DS41_ERR_INTERNAL;
             if (engine->cfg.world_size > 1 && !engine->cluster.is_healthy()) return DS41_ERR_INTERNAL;
             return DS41_OK;
         } catch (...) {

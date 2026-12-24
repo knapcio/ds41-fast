@@ -15,9 +15,10 @@
 //         cudaMalloc (full GPU L2 bandwidth) + cold demand staging ring, prefill
 //         scratch banks, and doorbell in HOST_NUMA VMM (direct O_DIRECT
 //         io_uring READ_FIXED + async D2D promotion).
-//       * Mode B (DirectHostNumaVmm, A/B mode): 4 < 1 GiB HOST_NUMA VMM
-//         sub-slabs/layer (112 x 9.00 MiB = 1,008 MiB = 504 x 2 MiB hugepages
-//         each, strictly below Linux's 1 GiB IORING_REGISTER_BUFFERS limit).
+//       * Mode B (DirectHostNumaVmm, A/B mode): HOST_NUMA VMM sub-slabs of at
+//         most 1,008 MiB (504 x 2 MiB hugepages, strictly below Linux's 1 GiB
+//         IORING_REGISTER_BUFFERS limit): 4 x 112 slots/layer at 9 MiB (W=2),
+//         7 x 56 slots/layer at 18 MiB (W=1).
 //   - Strict prefill isolation: prefill classification is const and NEVER
 //     mutates the decode directory; optional deterministic post-prefill Top-K
 //     routing histogram admission runs explicitly between prefill and decode.
@@ -118,13 +119,18 @@ static_assert(kExpertSlotBytes % kMdtsBytes == 0ULL,
 static_assert(kExpertMdtsChunks == 72u && (kExpertMdtsChunks % kIrqModulus) == 0u,
               "9.000 MiB expert must split into 72 x 128 KiB = 9 x 8 mod-8 SQEs");
 
-// Linux IORING_REGISTER_BUFFERS 1 GiB per-iovec cap -> 4 x 1,008 MiB slabs/layer
+// Linux IORING_REGISTER_BUFFERS 1 GiB per-iovec cap -> 1,008 MiB slabs. The split follows from the slot stride
+// (ds41::tp::expert_slab_layout); the constants below are the TP=2 (9 MiB) case.
+using ds41::tp::ExpertSlabLayout;
+using ds41::tp::expert_slab_layout;
+inline constexpr uint32_t kMaxSlabsPerLayer      = ds41::tp::kOffloadMaxSlabsPerLayer; // 7: storage bound for every stride
 inline constexpr uint64_t kMaxRegisteredBufBytes = 1ULL << 30; // 1 GiB
 inline constexpr uint64_t kVmmHugepageBytes      = 2ULL << 20; // 2 MiB
-inline constexpr uint32_t kSlabSplitSlots        = 112u;       // 112 * 9 MiB = 1,008 MiB = 504 * 2 MiB
-inline constexpr uint32_t kSlabsPerLayer         = 4u;         // 4 * 112 = 448 >= 384
+inline constexpr uint32_t kSlabSplitSlots        = expert_slab_layout(kExpertSlotBytes).split_slots;     // 112 * 9 MiB = 1,008 MiB
+inline constexpr uint32_t kSlabsPerLayer         = expert_slab_layout(kExpertSlotBytes).slabs_per_layer; // 4 * 112 = 448 >= 384
 inline constexpr uint32_t kLayerSlabBufCount     = kNumLayers * kSlabsPerLayer; // 160
 
+static_assert(kSlabSplitSlots == 112u && kSlabsPerLayer == 4u, "TP=2 slab split must stay 4 x 112 slots");
 static_assert(uint64_t(kSlabSplitSlots) * kExpertSlotBytes < kMaxRegisteredBufBytes,
               "Per-slab byte size must stay strictly below Linux 1 GiB IORING_REGISTER_BUFFERS cap");
 static_assert((uint64_t(kSlabSplitSlots) * kExpertSlotBytes) % kVmmHugepageBytes == 0ULL,
@@ -140,8 +146,8 @@ enum class PoolBackingMode : uint8_t {
     // cold demand staging ring, double-buffered prefill scratch banks & doorbell in
     // CU_MEM_LOCATION_TYPE_HOST_NUMA VMM (direct O_DIRECT io_uring READ_FIXED + async D2D promote).
     HybridCudaMallocHostNuma = 0u,
-    // Mode B (Direct-to-VMM A/B mode): 4 < 1 GiB HOST_NUMA VMM sub-slabs/layer
-    // (112 x 9.00 MiB = 1,008 MiB each) with zero-copy direct-to-victim READ_FIXED.
+    // Mode B (Direct-to-VMM A/B mode): HOST_NUMA VMM sub-slabs of at most 1,008 MiB
+    // (4 x 112 slots at 9 MiB, 7 x 56 slots at 18 MiB) with zero-copy direct-to-victim READ_FIXED.
     DirectHostNumaVmm        = 1u,
 };
 
@@ -150,19 +156,22 @@ enum class EvictionPolicy : uint8_t {
     DecayingLfu = 1u,
 };
 
-inline constexpr uint32_t slot_sub_slab(uint32_t slot) noexcept {
-    return slot / kSlabSplitSlots;
+// Mode B address of a slot: sub-slab, byte offset inside it, and the registered buffer index (slabs are registered
+// layer by layer). The stride is a required argument, because the split differs between 9 MiB and 18 MiB slots.
+inline constexpr uint32_t slot_sub_slab(uint32_t slot, uint64_t slot_bytes) noexcept {
+    return expert_slab_layout(slot_bytes).sub_slab(slot);
 }
 
-inline constexpr uint64_t slot_offset_in_slab(uint32_t slot, uint64_t slot_bytes = kExpertSlotBytes) noexcept {
-    return static_cast<uint64_t>(slot % kSlabSplitSlots) * slot_bytes;
+inline constexpr uint64_t slot_offset_in_slab(uint32_t slot, uint64_t slot_bytes) noexcept {
+    return static_cast<uint64_t>(expert_slab_layout(slot_bytes).slot_in_slab(slot)) * slot_bytes;
 }
 
-inline constexpr uint32_t direct_vmm_buf_index(uint32_t layer, uint32_t slot) noexcept {
-    return layer * kSlabsPerLayer + slot_sub_slab(slot);
+inline constexpr uint32_t direct_vmm_buf_index(uint32_t layer, uint32_t slot, uint64_t slot_bytes) noexcept {
+    return layer * expert_slab_layout(slot_bytes).slabs_per_layer + slot_sub_slab(slot, slot_bytes);
 }
 
-// Reconciled V2 Recommended safe cap at exact 9.000 MiB (9,437,184 B) stride & Replicated Vision.
+// Average cap of the standalone planners and of a default-constructed cache config. The runtime never uses it: it
+// passes explicit layer caps, planned from NvmeOffloadSpec::default_avg_cap or DS41_TP2_AVG_CAP.
 inline constexpr uint32_t kCalibratedBaseAvgCap = 265u;
 inline constexpr uint32_t kDefaultMinLayerFloor = ds41::tp2_budget::kTp2MinLayerCap; // 192 (M <= 32 single-pass)
 
@@ -1150,6 +1159,7 @@ struct Tp2ExpertCacheConfig {
     uint32_t        lfu_admit_score   = Tp2LayerDirectory::kDefaultLfuAdmitScore;
     uint32_t        mru_protect_steps = Tp2LayerDirectory::kDefaultMruProtectSteps;
     uint32_t        prefill_chunk_m   = 16384u;
+    uint32_t        world_size        = kWorldSizeTp2;         // recorded in the residency agreement
     uint64_t        expert_slot_bytes = kExpertSlotBytes;
     uint64_t        boot_meta_digest  = 0ULL;
     // Optional explicit per-layer overrides (if has_explicit_layer_caps is true).
@@ -1345,13 +1355,11 @@ public:
     bool     has_pending() const noexcept { return has_pending_; }
 
     // Physical sub-slab mapping for Mode B / IORING_REGISTER_BUFFERS (< 1 GiB per slab):
-    static constexpr uint32_t global_slot_sub_slab(uint32_t global_slot) noexcept {
-        return global_slot / kSlabSplitSlots;
+    static constexpr uint32_t global_slot_sub_slab(uint32_t global_slot, uint64_t slot_bytes) noexcept {
+        return slot_sub_slab(global_slot, slot_bytes);
     }
-    static constexpr uint64_t global_slot_offset_in_slab(
-        uint32_t global_slot, uint64_t slot_bytes = kExpertSlotBytes
-    ) noexcept {
-        return static_cast<uint64_t>(global_slot % kSlabSplitSlots) * slot_bytes;
+    static constexpr uint64_t global_slot_offset_in_slab(uint32_t global_slot, uint64_t slot_bytes) noexcept {
+        return slot_offset_in_slab(global_slot, slot_bytes);
     }
 
     // Const prefill classification (NEVER mutates ticks, LFU scores, or residency!).
@@ -1873,6 +1881,8 @@ public:
     bool init(const Tp2ExpertCacheConfig& cfg, const LayerOrderTable* preload_order = nullptr) {
         if (cfg.avg_cap == 0u || cfg.avg_cap > kNumExperts) return false;
         if (cfg.expert_slot_bytes == 0ULL || (cfg.expert_slot_bytes % kPageBytes) != 0ULL) return false;
+        const ExpertSlabLayout slab_layout = expert_slab_layout(cfg.expert_slot_bytes);
+        if (!slab_layout.valid() || !ds41::tp::uses_nvme_offload(static_cast<int>(cfg.world_size))) return false;
 
         LayerOrderTable order = preload_order ? *preload_order : make_identity_order();
         if (!validate_order_table(order)) return false;
@@ -1923,14 +1933,14 @@ public:
 
         agreement_ = Tp2ResidencyAgreement{};
         agreement_.version           = 1u;
-        agreement_.world_size        = kWorldSizeTp2;
+        agreement_.world_size        = cfg_.world_size;
         agreement_.num_layers        = kNumLayers;
         agreement_.num_experts       = kNumExperts;
         agreement_.avg_cap           = cfg_.avg_cap;
         agreement_.min_layer_cap     = min_base_cap_;
         agreement_.max_layer_cap     = max_base_cap_;
         agreement_.prefill_chunk_m   = cfg_.prefill_chunk_m;
-        agreement_.slab_split_slots  = kSlabSplitSlots;
+        agreement_.slab_split_slots  = slab_layout.split_slots;
         agreement_.expert_slot_bytes = cfg_.expert_slot_bytes;
         agreement_.nonuniform_caps   = cfg_.nonuniform_caps ? 1u : 0u;
         agreement_.eviction_policy   = static_cast<uint8_t>(cfg_.policy);

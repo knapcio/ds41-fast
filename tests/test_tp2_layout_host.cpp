@@ -196,6 +196,36 @@ void test_tp2_feature_policy() {
     CHECK(p2.w1w3_pipe == prefill_moe::has_tile_kernels(1152));
     CHECK(p2.split_prefill == prefill_moe::has_tile_kernels(1152));
 
+    // Unified TpTopologySpec & NvmeOffloadSpec invariants across W in {1, 2, 3, 4}
+    {
+        const auto t1 = tp::TpTopologySpec::for_world(1);
+        const auto t2 = tp::TpTopologySpec::for_world(2);
+        const auto t3 = tp::TpTopologySpec::for_world(3);
+        const auto t4 = tp::TpTopologySpec::for_world(4);
+        CHECK(t1.valid && !t1.uses_rdma && !t1.ring_world && t1.nvme_offload && t1.default_lazy_vision && !t1.default_z2b_mxfp8);
+        CHECK(t1.inter_per_rank == kInter1 && t1.local_heads(0) == kLocalHeads1 && t1.vocab_rows(0) == kVocabRows1);
+        CHECK(t1.offload.active && t1.offload.slot_bytes == (18ULL << 20) &&
+              t1.offload.mdts_w13_chunks == 96u && t1.offload.mdts_w2_chunks == 48u &&
+              t1.offload.min_layer_cap == 72u && t1.offload.default_avg_cap == 130u &&
+              t1.offload.default_prefill_chunk == 8192 && t1.default_prefill_chunk == 8192);
+        CHECK(p1.lmhead_g16 && p1.sampled_tree && p1.l20_ckpt && p1.c1_t1 && !p1.uses_rdma && p1.nvme_offload);
+        CHECK(!p1.sharded_mhc && !p1.mhc_behind_ar && !p1.fused_mhc_epilogue);
+
+        CHECK(t2.valid && t2.uses_rdma && t2.ring_world && t2.nvme_offload && t2.default_lazy_vision && !t2.default_z2b_mxfp8);
+        CHECK(t2.inter_per_rank == kInter2 && t2.local_heads(0) == kLocalHeads2 && t2.vocab_rows(0) == kVocabRows2);
+        CHECK(t2.offload.active && t2.offload.slot_bytes == (9ULL << 20) &&
+              t2.offload.mdts_w13_chunks == 48u && t2.offload.mdts_w2_chunks == 24u &&
+              t2.offload.min_layer_cap == 192u && t2.offload.default_avg_cap == 267u &&
+              t2.offload.default_prefill_chunk == 16384 && t2.default_prefill_chunk == 16384);
+
+        CHECK(t3.valid && t3.uses_rdma && !t3.nvme_offload && !t3.offload.active && t3.default_z2b_mxfp8);
+        CHECK(t3.inter_per_rank == kInter3 && t3.local_heads(0) == 24 && t3.local_heads(2) == 16);
+        CHECK(t4.valid && t4.uses_rdma && !t4.nvme_offload && !t4.offload.active && t4.default_z2b_mxfp8);
+        CHECK(t4.inter_per_rank == kInter4 && t4.local_heads(0) == kLocalHeads4 && t4.vocab_rows(0) == kVocabRows4);
+        CHECK(tp::TpTopologySpec::supports_width(2304) && tp::TpTopologySpec::supports_width(1152) &&
+              tp::TpTopologySpec::supports_width(768) && tp::TpTopologySpec::supports_width(576));
+    }
+
     // Boot-log feature name count matches num_features_off for every world.
     for (int w = 0; w <= 5; ++w) {
         const P p = tp::tp_feature_policy(w);

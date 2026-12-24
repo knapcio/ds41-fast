@@ -32,7 +32,7 @@ static bool cqsp64_shard_eligible(const LayerWeights& lw) noexcept {
 
 bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
-    const bool is_tp2 = (weights_ != nullptr && weights_->world_size() == 2);
+    const bool is_tp2 = (weights_ != nullptr && tp_policy_.nvme_offload);
     auto explicit_on = [](const char* name) noexcept -> bool {
         const char* v = std::getenv(name);
         return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
@@ -327,6 +327,14 @@ bool Ds41Tp4Runtime::run_allreduce_f32(
     return false;
 }
 
+// Sequence-parallel byte exchanges on a single rank. In place they are the identity (the layer 20 checkpoint resume
+// gathers that way). With a separate output they would leave it unwritten, so they fail instead of reporting success.
+static bool sp_single_rank_exchange(const void* d_in, const void* d_out, const char* what, std::string* err_out) {
+    if (d_in == d_out) return true;
+    if (err_out) *err_out = std::string(what) + " with a separate output is not supported at world_size 1";
+    return false;
+}
+
 bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     const float* d_in,
     __nv_bfloat16* d_out_bf16,
@@ -335,6 +343,10 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     std::string* err_out
 ) {
     if (total_elems == 0u) return true;
+    if (weights_->world_size() <= 1) { // converts FP32 to BF16, so it is never the identity
+        if (err_out) *err_out = "SP ReduceScatter is not supported at world_size 1";
+        return false;
+    }
     if (!comm_.reducescatter_f32_to_bf16) {
         if (err_out) *err_out = "SP ReduceScatter requires comm_.reducescatter_f32_to_bf16";
         return false;
@@ -362,6 +374,7 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     std::string* err_out
 ) {
     if (quarter_bytes == 0u) return true;
+    if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_quarter, d_out_full, "SP AllGather", err_out);
     if (!comm_.allgather_bytes) {
         if (err_out) *err_out = "SP AllGather requires comm_.allgather_bytes";
         return false;
@@ -414,6 +427,7 @@ bool Ds41Tp4Runtime::run_sp_alltoall_bytes(
     std::string* err_out
 ) {
     if (quarter_bytes == 0u) return true;
+    if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_4q, d_out_4q, "SP All-to-All", err_out);
     if (!comm_.alltoall_bytes) {
         if (err_out) *err_out = "SP All-to-All requires comm_.alltoall_bytes";
         return false;

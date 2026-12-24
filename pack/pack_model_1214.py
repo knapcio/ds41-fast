@@ -36,7 +36,7 @@ import struct
 import sys
 import time
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ds41_pack as dp
@@ -60,7 +60,8 @@ EXPERTS_BIN_FLAG_ROLE_MAJOR = 1 << 1
 EXPERTS_BIN_TMA_ALIGN = 64 * 1024            # 64 KiB TMA alignment (6.000 MiB exact for TP=2 W13!)
 EXPERTS_BIN_MDTS_BYTES = 128 * 1024          # 128 KiB hardware MDTS on GB10 NVMe
 EXPERTS_BIN_MOD8_BLOCK = 8 * EXPERTS_BIN_MDTS_BYTES  # 1,048,576 B (8 x 128 KiB mod-8 IRQ coalescing + 64 KiB TMA)
-TP2_EXPERT_BLOB_STRIDE = 9 * EXPERTS_BIN_MOD8_BLOCK  # 9,437,184 B = 9.000 MiB = 72 x 128 KiB
+TP2_EXPERT_BLOB_STRIDE = 9 * EXPERTS_BIN_MOD8_BLOCK   # 9,437,184 B = 9.000 MiB = 72 x 128 KiB
+TP1_EXPERT_BLOB_STRIDE = 18 * EXPERTS_BIN_MOD8_BLOCK  # 18,874,368 B = 18.000 MiB = 144 x 128 KiB
 EXPERTS_BIN_HDR_FMT = "<8sIIIIIIIIQQQQQQQQQQQ32s32s64s"
 EXPERTS_BIN_HDR_SIZE = struct.calcsize(EXPERTS_BIN_HDR_FMT)
 assert EXPERTS_BIN_HDR_SIZE == 256
@@ -158,6 +159,78 @@ def tp4_shard_policy(
         elif name == "aligner.w2.weight":
             return "col"
     return "rep"
+
+
+def offload_experts_default(world_size: int) -> bool:
+    """TP<=2 (W=1,2) spills routed MXFP4 experts to host/NVMe `DS41EXPB` slots by default."""
+    return int(world_size) in (1, 2)
+
+
+def resolve_split_experts_bin(requested: Optional[bool], world_size: int, tensor_names: Iterable[str]) -> bool:
+    """Decide once, for dry runs and real packs, whether routed experts go to rank{r}.experts.bin.
+
+    None follows the world size: on for W=1 and W=2, whose runtime streams experts from that file, off for W=3 and
+    W=4. A partial pack without routed experts has nothing to split. True and False override the default.
+    """
+    has_experts = any(parse_target_expert_tensor(n) is not None for n in tensor_names)
+    if requested is None:
+        return offload_experts_default(world_size) and has_experts
+    if requested and not has_experts:
+        raise ValueError("--split-experts-bin requested, but no layers.*.ffn.experts.* tensors were selected")
+    return bool(requested)
+
+
+def compute_experts_bin_layout(hidden_size: int, inter_rank: int) -> Dict[str, int]:
+    """Single source of truth for Role-Major `DS41EXPB` sub-offsets, payload, and mod-8 stride."""
+    h = int(hidden_size)
+    ir = int(inter_rank)
+    if h <= 0 or ir <= 0 or h % 32 != 0 or ir % 32 != 0:
+        raise ValueError(f"Expert dims must be positive multiples of 32: H={h}, I={ir}")
+
+    w1_bytes = ir * (h // 2)
+    w3_bytes = ir * (h // 2)
+    w2_bytes = h * (ir // 2)
+    s1_bytes = ir * (h // 32)
+    s3_bytes = ir * (h // 32)
+    s2_bytes = h * (ir // 32)
+
+    off_w1 = 0
+    off_w3 = off_w1 + w1_bytes
+    off_s1 = off_w3 + w3_bytes
+    off_s3 = off_s1 + s1_bytes
+    w13_raw_end = off_s3 + s3_bytes
+    off_w2 = dp.align_up(w13_raw_end, EXPERTS_BIN_TMA_ALIGN)
+    off_s2 = off_w2 + w2_bytes
+    payload_bytes = off_s2 + s2_bytes
+    # Exact 1 MiB (8 x 128 KiB mod-8 MDTS) stride alignment -> 9 MiB (TP=2) / 18 MiB (TP=1)
+    blob_stride_bytes = dp.align_up(payload_bytes, EXPERTS_BIN_MOD8_BLOCK)
+
+    if h == 5120 and ir == 1152:
+        assert off_w2 == 6_291_456
+        assert payload_bytes == 9_424_896
+        assert blob_stride_bytes == TP2_EXPERT_BLOB_STRIDE
+    elif h == 5120 and ir == 2304:
+        assert off_w2 == 12_582_912
+        assert payload_bytes == 18_849_792
+        assert blob_stride_bytes == TP1_EXPERT_BLOB_STRIDE
+
+    return {
+        "w1_bytes": w1_bytes,
+        "w3_bytes": w3_bytes,
+        "w2_bytes": w2_bytes,
+        "s1_bytes": s1_bytes,
+        "s3_bytes": s3_bytes,
+        "s2_bytes": s2_bytes,
+        "off_w1": off_w1,
+        "off_w3": off_w3,
+        "off_s1": off_s1,
+        "off_s3": off_s3,
+        "w13_raw_end": w13_raw_end,
+        "off_w2": off_w2,
+        "off_s2": off_s2,
+        "payload_bytes": payload_bytes,
+        "blob_stride_bytes": blob_stride_bytes,
+    }
 
 
 def _check_shard_vision(shard_vision: bool, world_size: int) -> None:
@@ -371,48 +444,26 @@ class SplitExpertsBinWriter:
         self.order_sha256 = bytes(order_sha256)
         self.flags = EXPERTS_BIN_FLAG_ROLE_MAJOR | (EXPERTS_BIN_FLAG_SORTED if custom_sorted else 0)
 
-        if self.hidden_size % 32 != 0 or self.inter_rank % 32 != 0:
-            raise ValueError(f"Expert dims must be multiples of 32: H={self.hidden_size}, I={self.inter_rank}")
-
-        w1_bytes = self.inter_rank * (self.hidden_size // 2)
-        w3_bytes = self.inter_rank * (self.hidden_size // 2)
-        w2_bytes = self.hidden_size * (self.inter_rank // 2)
-        s1_bytes = self.inter_rank * (self.hidden_size // 32)
-        s3_bytes = self.inter_rank * (self.hidden_size // 32)
-        s2_bytes = self.hidden_size * (self.inter_rank // 32)
-
-        off_w1 = 0
-        off_w3 = off_w1 + w1_bytes
-        off_s1 = off_w3 + w3_bytes
-        off_s3 = off_s1 + s1_bytes
-        w13_raw_end = off_s3 + s3_bytes
-        off_w2 = dp.align_up(w13_raw_end, EXPERTS_BIN_TMA_ALIGN)
-        off_s2 = off_w2 + w2_bytes
-
+        layout = compute_experts_bin_layout(self.hidden_size, self.inter_rank)
         self.sub_offsets = {
-            ("w1", "weight"): off_w1,
-            ("w3", "weight"): off_w3,
-            ("w2", "weight"): off_w2,
-            ("w1", "scale"): off_s1,
-            ("w3", "scale"): off_s3,
-            ("w2", "scale"): off_s2,
+            ("w1", "weight"): layout["off_w1"],
+            ("w3", "weight"): layout["off_w3"],
+            ("w2", "weight"): layout["off_w2"],
+            ("w1", "scale"): layout["off_s1"],
+            ("w3", "scale"): layout["off_s3"],
+            ("w2", "scale"): layout["off_s2"],
         }
         self.sub_sizes = {
-            ("w1", "weight"): w1_bytes,
-            ("w3", "weight"): w3_bytes,
-            ("w2", "weight"): w2_bytes,
-            ("w1", "scale"): s1_bytes,
-            ("w3", "scale"): s3_bytes,
-            ("w2", "scale"): s2_bytes,
+            ("w1", "weight"): layout["w1_bytes"],
+            ("w3", "weight"): layout["w3_bytes"],
+            ("w2", "weight"): layout["w2_bytes"],
+            ("w1", "scale"): layout["s1_bytes"],
+            ("w3", "scale"): layout["s3_bytes"],
+            ("w2", "scale"): layout["s2_bytes"],
         }
-        self.w13_raw_end = w13_raw_end
-        self.payload_bytes = off_s2 + s2_bytes
-        # Exact 1 MiB (8 x 128 KiB mod-8 MDTS) stride alignment -> 9,437,184 B (9.000 MiB) for full TP=2!
-        self.blob_stride_bytes = dp.align_up(self.payload_bytes, EXPERTS_BIN_MOD8_BLOCK)
-        if self.hidden_size == 5120 and self.inter_rank == 1152:
-            assert off_w2 == 6_291_456
-            assert self.payload_bytes == 9_424_896
-            assert self.blob_stride_bytes == TP2_EXPERT_BLOB_STRIDE
+        self.w13_raw_end = layout["w13_raw_end"]
+        self.payload_bytes = layout["payload_bytes"]
+        self.blob_stride_bytes = layout["blob_stride_bytes"]
 
         self.num_entries = self.num_layers * self.experts_per_layer
         self.table_offset = EXPERTS_BIN_HDR_SIZE
@@ -584,18 +635,11 @@ def verify_experts_bin(path: str, verify_sha256: bool = True) -> Dict[str, objec
             raise ValueError(f"Bad DS41EXPB magic/version: {magic!r} v{ver}")
         if (flags & EXPERTS_BIN_FLAG_ROLE_MAJOR) == 0:
             raise ValueError(f"DS41EXPB missing required EXPERTS_BIN_FLAG_ROLE_MAJOR: flags=0x{flags:x}")
-        w1_b = inter_rank * (hidden_size // 2)
-        w3_b = inter_rank * (hidden_size // 2)
-        w2_b = hidden_size * (inter_rank // 2)
-        s1_b = inter_rank * (hidden_size // 32)
-        s3_b = inter_rank * (hidden_size // 32)
-        s2_b = hidden_size * (inter_rank // 32)
-        w13_raw_end = w1_b + w3_b + s1_b + s3_b
-        exp_w2_off = dp.align_up(w13_raw_end, EXPERTS_BIN_TMA_ALIGN)
-        exp_s2_off = exp_w2_off + w2_b
-        exp_payload = exp_s2_off + s2_b
+        layout = compute_experts_bin_layout(hidden_size, inter_rank)
+        w13_raw_end = layout["w13_raw_end"]
         if (w1_off, w3_off, s1_off, s3_off, w2_off, s2_off, payload_bytes) != (
-            0, w1_b, w1_b + w3_b, w1_b + w3_b + s1_b, exp_w2_off, exp_s2_off, exp_payload
+            layout["off_w1"], layout["off_w3"], layout["off_s1"], layout["off_s3"],
+            layout["off_w2"], layout["off_s2"], layout["payload_bytes"],
         ):
             raise ValueError(
                 f"DS41EXPB Role-Major sub-offsets/payload mismatch in {path}: "
@@ -963,9 +1007,13 @@ def _stream_pack_ranks(
     shard_wo_b: bool = False,
     shard_attn_decoder: bool = False,
     shard_engram_wkv: bool = False,
-    split_experts_bin: bool = False,
+    split_experts_bin: Optional[bool] = None,
     expert_order_path: Optional[str] = None,
+    emit_manifest: bool,
 ) -> Dict[str, object]:
+    """Pack `ranks` in one pass. Returns the manifest with `emit_manifest`, else the stats of the single rank."""
+    if not emit_manifest and len(ranks) != 1:
+        raise ValueError(f"per-rank stats need exactly one rank, got {list(ranks)}")
     _check_shard_vision(shard_vision, world_size)
     _check_even_sharding_flags(world_size, shard_wo_b, shard_attn_decoder, shard_engram_wkv)
     t0 = time.perf_counter()
@@ -978,6 +1026,9 @@ def _stream_pack_ranks(
     cosharded_vit = dp.detect_1214_cosharded_vit(wm)
 
     by_shard, skipped_engram = _select_tensors_by_shard(wm, only_layers=only_layers)
+    split_experts_bin = resolve_split_experts_bin(
+        split_experts_bin, world_size, (n for names in by_shard.values() for n in names)
+    )
 
     if dry_run:
         res: Dict[str, object] = {
@@ -1013,11 +1064,12 @@ def _stream_pack_ranks(
             res["tensors_packable"] = exact_tensors
             res["est_logical_bytes_per_rank"] = est_rank_bytes
             res["est_logical_gib_per_rank"] = round(est_rank_bytes / (1024.0 ** 3), 3)
-            if split_experts_bin and split_meta["layer_ids"]:
+            if split_experts_bin:
                 h_sz = int(split_meta["hidden_size"])
                 i_rk = int(split_meta["inter_rank"])
-                p_bytes = 3 * i_rk * (h_sz // 2) + 2 * i_rk * (h_sz // 32) + h_sz * (i_rk // 32)
-                stride = dp.align_up(p_bytes, EXPERTS_BIN_MOD8_BLOCK)
+                layout = compute_experts_bin_layout(h_sz, i_rk)
+                p_bytes = layout["payload_bytes"]
+                stride = layout["blob_stride_bytes"]
                 n_exp = sum(len(v) for v in split_meta["experts_by_layer"].values())  # type: ignore[union-attr]
                 data_off = dp.align_up(EXPERTS_BIN_HDR_SIZE + n_exp * EXPERTS_BIN_ENTRY_SIZE, EXPERTS_BIN_MDTS_BYTES)
                 res["experts_bin_est"] = {
@@ -1025,6 +1077,8 @@ def _stream_pack_ranks(
                     "num_experts": n_exp,
                     "hidden_size": h_sz,
                     "inter_rank": i_rk,
+                    "off_w2": layout["off_w2"],
+                    "off_s2": layout["off_s2"],
                     "payload_bytes": p_bytes,
                     "blob_stride_bytes": stride,
                     "total_file_bytes": data_off + n_exp * stride,
@@ -1070,8 +1124,6 @@ def _stream_pack_ranks(
         if split_experts_bin:
             layer_ids: List[int] = split_meta["layer_ids"]  # type: ignore[assignment]
             experts_by_layer: Dict[int, List[int]] = split_meta["experts_by_layer"]  # type: ignore[assignment]
-            if not layer_ids:
-                raise ValueError("--split-experts-bin requested, but no layers.*.ffn.experts.* tensors were selected")
             order_map, order_sha, custom_sorted = _load_expert_order_map(
                 expert_order_path, layer_ids, experts_by_layer, ckpt_sha
             )
@@ -1183,7 +1235,7 @@ def _stream_pack_ranks(
             ew.close()
 
     elapsed = time.perf_counter() - t0
-    if len(ranks) == 1:
+    if not emit_manifest:
         r0 = ranks[0]
         out_stats = dict(rank_stats[r0])
         out_stats["cosharded_vit_1214"] = cosharded_vit
@@ -1203,7 +1255,7 @@ def _stream_pack_ranks(
         out_stats["peak_rss_mib"] = round(_peak_rss_mib(), 1)
         return out_stats
 
-    # Multi-rank summary + deterministic manifest (keep default W=4/W=3 manifest keys bit-identical)
+    # Manifest of all ranks, also for W=1 (keep default W=4/W=3 manifest keys bit-identical)
     digest_h = hashlib.sha256()
     ranks_list = []
     for r in sorted(ranks):
@@ -1258,7 +1310,7 @@ def pack_model(
     shard_wo_b: bool = False,
     shard_attn_decoder: bool = False,
     shard_engram_wkv: bool = False,
-    split_experts_bin: bool = False,
+    split_experts_bin: Optional[bool] = None,
     expert_order_path: Optional[str] = None,
 ) -> Dict[str, object]:
     """Pack a single rank's .ds41 file in constant RAM via StreamingPackWriter."""
@@ -1279,6 +1331,7 @@ def pack_model(
         use_scale_hybrid=use_scale_hybrid,
         dry_run=dry_run,
         verbose=verbose,
+        emit_manifest=False,
     )
 
 
@@ -1297,7 +1350,7 @@ def pack_all_ranks(
     shard_wo_b: bool = False,
     shard_attn_decoder: bool = False,
     shard_engram_wkv: bool = False,
-    split_experts_bin: bool = False,
+    split_experts_bin: Optional[bool] = None,
     expert_order_path: Optional[str] = None,
 ) -> Dict[str, object]:
     """Pack rank0.ds41 .. rank{world_size-1}.ds41 + pack_manifest.json in ONE sequential pass."""
@@ -1324,6 +1377,7 @@ def pack_all_ranks(
         use_scale_hybrid=use_scale_hybrid,
         dry_run=dry_run,
         verbose=verbose,
+        emit_manifest=True,
     )
     if not dry_run:
         manifest = res["manifest"]
@@ -1352,7 +1406,7 @@ def pack_all_ranks(
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Streaming TP4/TP3/TP2 DeepSeek-V4.1-Flash-1214 packer -> 64 KiB O_DIRECT rank{r}.ds41"
+        description="Streaming TP4/TP3/TP2/TP1 DeepSeek-V4.1-Flash-1214 packer -> 64 KiB O_DIRECT rank{r}.ds41"
     )
     ap.add_argument("--model-dir", required=True, help="Directory containing model.safetensors.index.json & shards")
     ap.add_argument("--out", default="build/rank0.ds41", help="Output .ds41 file (single-rank mode)")
@@ -1366,7 +1420,9 @@ def main():
     ap.add_argument("--shard-wo-b", action="store_true", help="Column-shard attn.wo_b across even TP ranks (-0.806 GiB/rank at TP2)")
     ap.add_argument("--shard-attn-decoder", action="store_true", help="TP-shard decoder L20..39 and DSpark mtp.* attn.{wq_b,wo_a,wo_b,attn_sink} across even ranks")
     ap.add_argument("--shard-engram-wkv", action="store_true", help="Row-shard layers.{1,14}.engram.wkv across even TP ranks (-0.151 GiB/rank at TP2)")
-    ap.add_argument("--split-experts-bin", action="store_true", help="Write target layers.*.ffn.experts.* to contiguous 9 MiB-aligned rank{r}.experts.bin (DS41EXPB)")
+    split = ap.add_mutually_exclusive_group()
+    split.add_argument("--split-experts-bin", dest="split_experts_bin", action="store_true", default=None, help="Write target layers.*.ffn.experts.* to contiguous 9 MiB (TP=2) / 18 MiB (TP=1) aligned rank{r}.experts.bin (DS41EXPB). Default: on for --world-size 1 and 2, off for 3 and 4")
+    split.add_argument("--no-split-experts-bin", dest="split_experts_bin", action="store_false", help="Keep routed experts inside rank{r}.ds41")
     ap.add_argument("--expert-order", default="", help="Optional DS41ORD1 binary or JSON per-layer frequency order for --split-experts-bin")
     ap.add_argument("--no-scale-hybrid", action="store_true", help="Disable hybrid 1b/2b UE8M0 scale coding")
     ap.add_argument("--layers", default="", help="Comma-separated layer IDs for partial pack (e.g. 0,1,2)")

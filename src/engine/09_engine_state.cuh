@@ -272,7 +272,7 @@ struct ds41_engine_t {
     bool     tp2_dynamic_k_active = false;
     bool     tp2_decode_active = false;
     bool     nvme_kv_tp2_decode_paused = false;
-    uint64_t tp2_step_seq = 0ULL;
+    uint64_t nvme_offload_step_seq = 0ULL;
     uint64_t tp2_subpass_rr_cursor = 0ULL;
     // DS41_KV_VMM (default off): elastic CUDA VMM KV pool grow/shrink timing & terminal fault latch.
     bool startup_complete = false;

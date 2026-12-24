@@ -451,8 +451,8 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_cyclic3(
     return d;
 }
 
-// For kernels that know the world size at compile time. World 4 is the plain four-rank call. `Cyclic3`: the
-// rows of three ranks are cyclic.
+// For kernels that know the world size at compile time. World 1 writes locally with peer_k = -1.
+// World 4 is the plain four-rank call. `Cyclic3`: the rows of three ranks are cyclic.
 template <int World, bool Cyclic3 = false>
 DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_for(
     int tok,
@@ -465,9 +465,18 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_for(
     int split_mb_sp,
     int c4_trim_off
 ) noexcept {
-    static_assert(World == 2 || World == 3 || (World == 4 && !Cyclic3));
+    static_assert(World == 1 || World == 2 || World == 3 || (World == 4 && !Cyclic3));
     static_assert(!Cyclic3 || World == 3);
-    if constexpr (Cyclic3) {
+    if constexpr (World == 1) {
+        (void)self_rank; (void)q_rows; (void)split_m_a; (void)split_ma_sp; (void)split_mb_sp; (void)c4_trim_off;
+        W2DirectMrTokenDest d{};
+        d.owner_rank = 0;
+        d.peer_k     = -1;
+        d.local_row  = tok;
+        d.elem_off   = static_cast<size_t>(tok) * static_cast<size_t>(band_cols) +
+                       static_cast<size_t>(col_in_band);
+        return d;
+    } else if constexpr (Cyclic3) {
         return w2_direct_mr_map_token_cyclic3(tok, self_rank, band_cols, col_in_band, c4_trim_off);
     } else if constexpr (World == 2) {
         return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,

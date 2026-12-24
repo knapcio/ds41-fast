@@ -318,19 +318,22 @@ __device__ __forceinline__ void decode_row_scales_24(
     for (int i = 0; i < 6; ++i) w[i] = read_4sc_hoisted(sp, mode, base, i * 4, 24);
 }
 
-// Chunked decoding for 36-block rows (I_rank = 1152, TP2): decodes 18 blocks [kc*18 .. kc*18+17]
-// into 5 packed uint32_t words (`w0..w3` = 16 blocks, `w4.lo16` = blocks 16..17, `w4.hi16` = 0x7F7F).
-// Supports raw UE8M0 (`o2_e == nullptr`), hybrid mode 0 (raw), mode 1 (5 bytes = 36 bits), and
-// mode 2 (9 bytes = 72 bits). Rows past N read as scale 1 (0x7F).
-__device__ __forceinline__ void decode_row_scales_36_chunk(
+// Chunked decoding for multi-chunk rows (K_TOTAL_BLKS = 36 for I_rank=1152, or 72 for I_rank=2304):
+// decodes 18 blocks [kc*18 .. kc*18+17] into 5 packed uint32_t words (`w0..w3` = 16 blocks,
+// `w4.lo16` = blocks 16..17, `w4.hi16` = 0x7F7F).
+// Supports raw UE8M0 (`o2_e == nullptr`), hybrid mode 0 (raw), mode 1 (5 or 9 bytes), and
+// mode 2 (9 or 18 bytes). Rows past N read as scale 1 (0x7F).
+template <int K_TOTAL_BLKS = 36>
+__device__ __forceinline__ void decode_row_scales_chunk(
     const uint8_t* s2_e, const uint32_t* o2_e, int gn, int N, int kc,
     uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3, uint32_t& w4
 ) {
+    static_assert(K_TOTAL_BLKS == 36 || K_TOTAL_BLKS == 72);
     w0 = w1 = w2 = w3 = w4 = 0x7F7F7F7Fu;
     if (gn >= N) return;
     const int blk_off = kc * 18;
     if (o2_e == nullptr) {
-        const uint8_t* p = s2_e + static_cast<size_t>(gn) * 36u + blk_off;
+        const uint8_t* p = s2_e + static_cast<size_t>(gn) * K_TOTAL_BLKS + blk_off;
         w0 = load_u32_unaligned(p + 0);
         w1 = load_u32_unaligned(p + 4);
         w2 = load_u32_unaligned(p + 8);
@@ -342,12 +345,12 @@ __device__ __forceinline__ void decode_row_scales_36_chunk(
     const uint8_t mode = __ldg(sp);
     if (mode == 1u) {
         const uint32_t base = __ldg(sp + 1);
-        const uint64_t bits = static_cast<uint64_t>(__ldg(sp + 2))
-                            | (static_cast<uint64_t>(__ldg(sp + 3)) << 8)
-                            | (static_cast<uint64_t>(__ldg(sp + 4)) << 16)
-                            | (static_cast<uint64_t>(__ldg(sp + 5)) << 24)
-                            | (static_cast<uint64_t>(__ldg(sp + 6)) << 32);
-        const uint32_t cb = static_cast<uint32_t>((bits >> blk_off) & 0x3FFFFu);
+        const int byte_idx  = blk_off >> 3;
+        const int bit_shift = blk_off & 7;
+        const uint32_t raw24 = static_cast<uint32_t>(__ldg(sp + 2 + byte_idx))
+                             | (static_cast<uint32_t>(__ldg(sp + 3 + byte_idx)) << 8)
+                             | (static_cast<uint32_t>(__ldg(sp + 4 + byte_idx)) << 16);
+        const uint32_t cb = (raw24 >> bit_shift) & 0x3FFFFu;
         auto p4_1 = [&](uint32_t b) -> uint32_t {
             return (base + ((b >> 0) & 1u)) | ((base + ((b >> 1) & 1u)) << 8)
                  | ((base + ((b >> 2) & 1u)) << 16) | ((base + ((b >> 3) & 1u)) << 24);
@@ -359,31 +362,26 @@ __device__ __forceinline__ void decode_row_scales_36_chunk(
         w4 = (base + ((cb >> 16) & 1u)) | ((base + ((cb >> 17) & 1u)) << 8) | 0x7F7F0000u;
     } else if (mode == 2u) {
         const uint32_t base = __ldg(sp + 1);
+        const int byte_idx  = (kc * 9) >> 1;
+        const int bit_shift = (kc & 1) * 4;
+        const uint8_t* bp   = sp + 2 + byte_idx;
+        const uint64_t raw40 = static_cast<uint64_t>(__ldg(bp + 0))
+                             | (static_cast<uint64_t>(__ldg(bp + 1)) << 8)
+                             | (static_cast<uint64_t>(__ldg(bp + 2)) << 16)
+                             | (static_cast<uint64_t>(__ldg(bp + 3)) << 24)
+                             | (static_cast<uint64_t>(__ldg(bp + 4)) << 32);
+        const uint64_t cb = raw40 >> bit_shift;
         auto p4_2 = [&](uint32_t byte) -> uint32_t {
             return (base + ((byte >> 0) & 3u)) | ((base + ((byte >> 2) & 3u)) << 8)
                  | ((base + ((byte >> 4) & 3u)) << 16) | ((base + ((byte >> 6) & 3u)) << 24);
         };
-        if (kc == 0) {
-            w0 = p4_2(__ldg(sp + 2));
-            w1 = p4_2(__ldg(sp + 3));
-            w2 = p4_2(__ldg(sp + 4));
-            w3 = p4_2(__ldg(sp + 5));
-            const uint32_t b4 = __ldg(sp + 6);
-            w4 = (base + (b4 & 3u)) | ((base + ((b4 >> 2) & 3u)) << 8) | 0x7F7F0000u;
-        } else {
-            const uint64_t hi = (static_cast<uint64_t>(__ldg(sp + 6)) >> 4)
-                              | (static_cast<uint64_t>(__ldg(sp + 7)) << 4)
-                              | (static_cast<uint64_t>(__ldg(sp + 8)) << 12)
-                              | (static_cast<uint64_t>(__ldg(sp + 9)) << 20)
-                              | (static_cast<uint64_t>(__ldg(sp + 10)) << 28);
-            w0 = p4_2(static_cast<uint32_t>(hi >> 0));
-            w1 = p4_2(static_cast<uint32_t>(hi >> 8));
-            w2 = p4_2(static_cast<uint32_t>(hi >> 16));
-            w3 = p4_2(static_cast<uint32_t>(hi >> 24));
-            w4 = (base + static_cast<uint32_t>((hi >> 32) & 3u))
-               | ((base + static_cast<uint32_t>((hi >> 34) & 3u)) << 8)
-               | 0x7F7F0000u;
-        }
+        w0 = p4_2(static_cast<uint32_t>(cb >> 0));
+        w1 = p4_2(static_cast<uint32_t>(cb >> 8));
+        w2 = p4_2(static_cast<uint32_t>(cb >> 16));
+        w3 = p4_2(static_cast<uint32_t>(cb >> 24));
+        w4 = (base + static_cast<uint32_t>((cb >> 32) & 3u))
+           | ((base + static_cast<uint32_t>((cb >> 34) & 3u)) << 8)
+           | 0x7F7F0000u;
     } else {
         const uint8_t* p = sp + 1 + blk_off;
         w0 = load_u32_unaligned(p + 0);
@@ -392,6 +390,13 @@ __device__ __forceinline__ void decode_row_scales_36_chunk(
         w3 = load_u32_unaligned(p + 12);
         w4 = static_cast<uint32_t>(__ldg(p + 16)) | (static_cast<uint32_t>(__ldg(p + 17)) << 8) | 0x7F7F0000u;
     }
+}
+
+__device__ __forceinline__ void decode_row_scales_36_chunk(
+    const uint8_t* s2_e, const uint32_t* o2_e, int gn, int N, int kc,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3, uint32_t& w4
+) {
+    decode_row_scales_chunk<36>(s2_e, o2_e, gn, N, kc, w0, w1, w2, w3, w4);
 }
 
 } // namespace detail
@@ -1675,16 +1680,17 @@ void rt_moe_decode_w2_fast_p13c_kernel(
     uint32_t*      __restrict__ w2_arrive_ctr    = nullptr  // Pass 15M: self-resetting grid arrive counter
 ) {
     using namespace detail;
-    static_assert(K_DIM == 512 || K_DIM == 576 || K_DIM == 768 || K_DIM == 1152);
+    static_assert(ds41::moe_w2::kP13cKernelWidth<K_DIM>);
     static_assert(M_SUB == 1 || M_SUB == 2);
     static_assert(!HALF_M || M_SUB == 1);
     static_assert(N_LOOPS == 1 || N_LOOPS == 2 || N_LOOPS == 4);
     using W2Geom = ds41::moe_w2::Geom<K_DIM>;
     constexpr int M_TILE       = HALF_M ? 8 : (M_SUB * 16);
     constexpr int N_CTA        = N_LOOPS * 32;
-    constexpr int K_CHUNK      = W2Geom::kChunkDim;    // 512, 576, 768, or 576 (for K_DIM == 1152)
+    constexpr int K_CHUNK      = W2Geom::kChunkDim;    // 512, 576, 768, or 576 (for K_DIM in {1152, 2304})
+    constexpr int NUM_CHUNKS   = W2Geom::kNumChunks;   // 1, 1, 1, 2, or 4
     constexpr int K_BLKS       = W2Geom::kBlks;        // 16, 18 or 24 (per staged chunk)
-    constexpr int K_TOTAL_BLKS = W2Geom::kTotalBlks;   // 16, 18, 24 or 36
+    constexpr int K_TOTAL_BLKS = W2Geom::kTotalBlks;   // 16, 18, 24, 36 or 72
     constexpr int U4_ROW       = K_CHUNK >> 4;         // 32, 36 or 48 (per staged chunk)
     constexpr int SF_WORDS     = W2Geom::kSfWords;     // 5, or 6 for 24 blocks
     constexpr int SM_A_STRIDE  = W2Geom::kAStride;     // 32, 40 or 48
@@ -1795,7 +1801,7 @@ void rt_moe_decode_w2_fast_p13c_kernel(
         const uint8_t* s2_e  = s2_ptrs[e];
         const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
 
-        if constexpr (K_DIM != 1152) {
+        if constexpr (NUM_CHUNKS == 1) {
         if (tid < N_CTA) {
             if constexpr (K_BLKS == 24) {
                 uint32_t w[6];
@@ -1824,10 +1830,10 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                 }
             }
 
-            if constexpr (K_DIM == 1152) {
-                // Width-1152 2x576 chunked staging: keeps SMEM <= 32 KiB (4/4/3 CTAs/SM),
+            if constexpr (NUM_CHUNKS > 1) {
+                // Multi-chunk 576-wide staging (TP2: 2x576, TP1: 4x576): keeps SMEM <= 32 KiB (4/4/3 CTAs/SM),
                 // loads smA/smSFA/smSFB once per chunk across all num_nl weight tiles, and
-                // executes strict ascending k = 0..17 then 18..35 MMAs into live FP32 regs (0-ULP!).
+                // executes strict ascending k = 0..K_TOTAL_BLKS-1 MMAs into live FP32 regs (0-ULP!).
                 float dc0[N_LOOPS][M_SUB], dc1[N_LOOPS][M_SUB], dc2[N_LOOPS][M_SUB], dc3[N_LOOPS][M_SUB];
                 #pragma unroll
                 for (int nl = 0; nl < N_LOOPS; ++nl)
@@ -1840,7 +1846,7 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                     const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
                         w2_e + static_cast<size_t>(n_tile) * W2_ROW_BYTES);
                     const bool full32 = (n_tile + 32 <= N);
-                    const int kc_u4 = kc * K_BLKS; // 0 or 18 uint4s (0 or 288 B)
+                    const int kc_u4 = kc * K_BLKS; // kc * 18 uint4s
                     #pragma unroll
                     for (int it = 0; it < BURST_ITERS; ++it) {
                         const int u = it * 128 + tid;
@@ -1867,13 +1873,13 @@ void rt_moe_decode_w2_fast_p13c_kernel(
 
                 const int r_end = HALF_M ? 8 : (m_sub_act * 16);
                 #pragma unroll 1
-                for (int kc = 0; kc < 2; ++kc) {
+                for (int kc = 0; kc < NUM_CHUNKS; ++kc) {
                     if (kc > 0) __syncthreads();
                     uint4 wreg[BURST_ITERS];
                     issue_nl_chunk(0, kc, wreg);
                     if (tid < N_CTA) {
                         uint32_t w0, w1, w2, w3, w4;
-                        decode_row_scales_36_chunk(s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                        decode_row_scales_chunk<K_TOTAL_BLKS>(s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
                         smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2; smSFB[tid][3] = w3; smSFB[tid][4] = w4;
                     }
                     if constexpr (USE_PDL) {
@@ -2309,7 +2315,7 @@ void rt_moe_decode_w2_fast_p13c_kernel(
                     __syncthreads();
                 }
             }
-            } // K_DIM != 1152
+            } // NUM_CHUNKS == 1
 
             if constexpr (FUSE_COMBINE) {
                 __syncthreads();
@@ -2552,6 +2558,7 @@ inline cudaError_t launch_decode_w2_fused_combine_p13c(
     if (K == 576) return dispatch_k(std::integral_constant<int, 576>{});
     else if (K == 768) return dispatch_k(std::integral_constant<int, 768>{});
     else if (K == 1152) return dispatch_k(std::integral_constant<int, 1152>{});
+    else if (K == 2304) return dispatch_k(std::integral_constant<int, 2304>{});
     else if (K == 512) return dispatch_k(std::integral_constant<int, 512>{});
     return cudaErrorInvalidValue;
 }

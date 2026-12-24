@@ -109,12 +109,11 @@ static void test_w2_tile_planner_and_arena_layout() {
 
     constexpr size_t kArenaBytes   = 1462590464ull; // 1,394.835 MiB real GB10 16K ScratchArena peak
     constexpr size_t kCsrTailBytes = 16ULL << 20;   // 16,777,216 B
-    constexpr int    kH            = sp::kTp2Hidden; // 5120
     constexpr int    kDefaultCap   = 64;             // Mode B dedicated partials cap
 
     // 1a. Small batch M <= 64 -> dedicated d_tp2_partials_ (zero arena reuse!)
     {
-        const auto p = sp::plan_tp2_prefill_w2_tiles(64, kH, kArenaBytes, 158, kDefaultCap);
+        const auto p = sp::plan_tp2_prefill_w2_tiles(64, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(!p.use_arena);
         CHECK(p.num_tiles == 1);
         CHECK(p.tile_width == 5120);
@@ -124,7 +123,7 @@ static void test_w2_tile_planner_and_arena_layout() {
 
     // 1b. Medium batches M = 2048, 8192, 11766 -> T = 1 single-window arena (zero stash copy!)
     for (int M : {2048, 8192, 11766}) {
-        const auto p = sp::plan_tp2_prefill_w2_tiles(M, kH, kArenaBytes, 158, kDefaultCap);
+        const auto p = sp::plan_tp2_prefill_w2_tiles(M, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(p.use_arena);
         CHECK(p.num_tiles == 1);
         CHECK(p.tile_width == 5120);
@@ -136,7 +135,7 @@ static void test_w2_tile_planner_and_arena_layout() {
 
     // 1c. Boundary M = 11767 -> immediately switches to T = 2, 1 single window!
     {
-        const auto p = sp::plan_tp2_prefill_w2_tiles(11767, kH, kArenaBytes, 158, kDefaultCap);
+        const auto p = sp::plan_tp2_prefill_w2_tiles(11767, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(p.use_arena);
         CHECK(p.num_tiles == 2);
         CHECK(p.tile_width == 2560);
@@ -147,7 +146,7 @@ static void test_w2_tile_planner_and_arena_layout() {
 
     // 1d. M = 16,384 across ALL n_cold in 0..192 (exact match to Opus #2 §4.3!)
     for (int n_cold = 0; n_cold <= 192; ++n_cold) {
-        const auto p = sp::plan_tp2_prefill_w2_tiles(16384, kH, kArenaBytes, n_cold, kDefaultCap);
+        const auto p = sp::plan_tp2_prefill_w2_tiles(16384, sp::kTp2BlobOffsets, kArenaBytes, n_cold, kDefaultCap);
         CHECK(p.use_arena);
         CHECK(p.num_tiles == 2);
         CHECK(p.tile_width == 2560);
@@ -164,7 +163,7 @@ static void test_w2_tile_planner_and_arena_layout() {
     }
     // Exact Opus §4.3 slack at M = 16,384, n_cold = 158: 177,077,248 B!
     {
-        const auto p158 = sp::plan_tp2_prefill_w2_tiles(16384, kH, kArenaBytes, 158, kDefaultCap);
+        const auto p158 = sp::plan_tp2_prefill_w2_tiles(16384, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(p158.stash_total_bytes == 262103040ull);
         CHECK(p158.arena_slack_bytes == 177077248ull);
         CHECK(p158.csr_tail_offset == kArenaBytes - kCsrTailBytes);
@@ -175,7 +174,7 @@ static void test_w2_tile_planner_and_arena_layout() {
 
     // 1e. M = 32,768 (T = 4) and M = 65,536 (T = 8) exact Opus §4.3 numbers + graceful fallback!
     {
-        const auto p32k = sp::plan_tp2_prefill_w2_tiles(32768, kH, kArenaBytes, 158, kDefaultCap);
+        const auto p32k = sp::plan_tp2_prefill_w2_tiles(32768, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(p32k.use_arena && p32k.num_tiles == 4 && p32k.tile_width == 1280 && p32k.num_windows == 1);
         CHECK(p32k.partials_bytes == 1006632960ull);
         CHECK(p32k.stash_copy_bytes == 2396160ull);
@@ -183,7 +182,7 @@ static void test_w2_tile_planner_and_arena_layout() {
         CHECK(p32k.arena_slack_bytes == 60587008ull);
         verify_arena_non_overlap(p32k, kArenaBytes);
 
-        const auto p64k = sp::plan_tp2_prefill_w2_tiles(65536, kH, kArenaBytes, 158, kDefaultCap);
+        const auto p64k = sp::plan_tp2_prefill_w2_tiles(65536, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(p64k.use_arena && p64k.num_tiles == 8 && p64k.tile_width == 640 && p64k.num_windows == 1);
         CHECK(p64k.partials_bytes == 1006632960ull);
         CHECK(p64k.stash_copy_bytes == 2764800ull);
@@ -192,7 +191,7 @@ static void test_w2_tile_planner_and_arena_layout() {
         verify_arena_non_overlap(p64k, kArenaBytes);
 
         // 159 cold experts at 64K overflows T=8 by ~423 KB -> MUST fall back cleanly to T=1 windowed!
-        const auto p64k_fb = sp::plan_tp2_prefill_w2_tiles(65536, kH, kArenaBytes, 159, kDefaultCap);
+        const auto p64k_fb = sp::plan_tp2_prefill_w2_tiles(65536, sp::kTp2BlobOffsets, kArenaBytes, 159, kDefaultCap);
         CHECK(p64k_fb.use_arena && p64k_fb.num_tiles == 1 && p64k_fb.win_cap == 11766 && p64k_fb.num_windows == 6);
         verify_arena_non_overlap(p64k_fb, kArenaBytes);
     }
@@ -200,7 +199,7 @@ static void test_w2_tile_planner_and_arena_layout() {
     // 1f. DS41_TP2_PREFILL_1SWEEP=0 fallback at M = 16,384 -> existing 2-window T=1 path!
     {
         const auto p_off = sp::plan_tp2_prefill_w2_tiles(
-            16384, kH, kArenaBytes, 158, kDefaultCap, /*enable_1sweep=*/false);
+            16384, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap, /*enable_1sweep=*/false);
         CHECK(p_off.use_arena && p_off.num_tiles == 1 && p_off.win_cap == 11766 && p_off.num_windows == 2);
         verify_arena_non_overlap(p_off, kArenaBytes);
     }
@@ -216,7 +215,6 @@ static void test_stash_addressing_exact_parity() {
     namespace sp = ds41::tp2_split_moe;
 
     constexpr size_t kArenaBytes = 1462590464ull;
-    constexpr int    kH          = sp::kTp2Hidden; // 5120
     constexpr size_t kW2RowBytes = static_cast<size_t>(sp::kTp2InterRank / 2); // 576
     constexpr size_t kS2RowBytes = static_cast<size_t>(sp::kTp2KBlksI);        // 36
 
@@ -229,7 +227,7 @@ static void test_stash_addressing_exact_parity() {
     const int test_ms[3] = {16384, 32768, 65536};
     const int want_ts[3] = {2, 4, 8};
     for (int idx = 0; idx < 3; ++idx) {
-        const auto plan = sp::plan_tp2_prefill_w2_tiles(test_ms[idx], kH, kArenaBytes, 158, 64);
+        const auto plan = sp::plan_tp2_prefill_w2_tiles(test_ms[idx], sp::kTp2BlobOffsets, kArenaBytes, 158, 64);
         CHECK(plan.num_tiles == want_ts[idx]);
 
         // Perform the exact single contiguous stash copy performed by `rt_tp2_stash_cold_w2_tail_kernel`
@@ -661,7 +659,7 @@ static void test_wave_b3_ascending_eid_waves_and_0ulp() {
             CHECK(sl.valid && sl.ei_count == w.num_active());
             total_sliced += sl.ei_count;
             wl::Tp2WaveEffectivePtrTables eff{};
-            CHECK(wl::build_wave_effective_ptrs(w, hot_ptrs.data(), cold_ptrs.data(), eff));
+            CHECK(wl::build_wave_effective_ptrs(w, ds41::tp2_split_moe::kTp2BlobOffsets, hot_ptrs.data(), cold_ptrs.data(), eff));
             CHECK(eff.bound_hot == w.num_hot() && eff.bound_cold == w.num_active_cold());
             for (int e = 0; e < wl::kNumExperts; ++e) {
                 const bool in_w = (e >= w.e_lo && e < w.e_hi && act[static_cast<size_t>(e)]);
@@ -679,7 +677,7 @@ static void test_wave_b3_ascending_eid_waves_and_0ulp() {
             if (!w.active_cold_eids.empty()) {
                 auto bad_cold = cold_ptrs;
                 bad_cold[static_cast<size_t>(w.active_cold_eids[0])] = nullptr;
-                CHECK(!wl::build_wave_effective_ptrs(w, hot_ptrs.data(), bad_cold.data(), eff));
+                CHECK(!wl::build_wave_effective_ptrs(w, ds41::tp2_split_moe::kTp2BlobOffsets, hot_ptrs.data(), bad_cold.data(), eff));
                 CHECK(eff.bound_hot == 0 && eff.bound_cold == 0);
             }
         }
@@ -1081,7 +1079,7 @@ static void test_wave_c1_direct_mr_and_w2_wave_accum_0ulp() {
     const std::string src_22 = read_file_text("src/runtime/22_init_lifecycle.cuh");
     const std::string src_26 = read_file_text("src/runtime/26_moe.cuh");
     const std::string src_29 = read_file_text("src/runtime/29_decode_forward.cuh");
-    CHECK(src_22.find("shared_inter_max = (W == 2) ? 1152 : kMoeInterSize") != std::string::npos);
+    CHECK(src_22.find("NvmeOffloadSpec::for_world(W).inter_per_rank") != std::string::npos);
     CHECK(src_22.find("tp2_overflow_staging_slots_") != std::string::npos);
     CHECK(src_22.find("tp2_pf_prestream_valid_") != std::string::npos);
     CHECK(src_26.find("launch_tp2_prefill_w2_wave_accum_slots") != std::string::npos);

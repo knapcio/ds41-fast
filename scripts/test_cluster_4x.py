@@ -22,6 +22,7 @@ START3 = HERE / "cluster_3x_start.sh"
 STOP3 = HERE / "cluster_3x_stop.sh"
 EXAMPLE3 = HERE / "cluster3.conf.example"
 EXAMPLE2 = HERE / "cluster2.conf.example"
+EXAMPLE1 = HERE / "cluster1.conf.example"
 # The newest release in the changelog. The launcher banner must name it.
 VERSION = re.search(r"^## (v[0-9.]+)", (HERE.parent / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)[1]
 
@@ -346,9 +347,9 @@ class LauncherTests(unittest.TestCase):
 
     def test_three_node_ring_rejects_bad_settings(self):
         for script in (START, STOP):
-            for args in (["--world-size", "1"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):
-                self.invoke(*args, script=script, reject="--world-size must be 2, 3, or 4")
-            self.invoke("--world-size", script=script, reject="--world-size requires 2, 3, or 4")
+            for args in (["--world-size", "0"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):
+                self.invoke(*args, script=script, reject="--world-size must be 1, 2, 3, or 4")
+            self.invoke("--world-size", script=script, reject="--world-size requires 1, 2, 3, or 4")
             self.invoke("--world-size=4", "--world-size=3", script=script, reject="duplicate --world-size")
         four_hosts = "DS41_HOSTS=(a b c d)\n"
         for script in (START3, STOP3):
@@ -396,9 +397,12 @@ class LauncherTests(unittest.TestCase):
         out2 = self.invoke(DS41_HOSTS="a b")
         self.assertIn(f"{VERSION} TP2", out2)
         self.assertEqual(out2.count("DS41_WORLD_SIZE=2 "), 2)
+        out1 = self.invoke(DS41_HOSTS="a")
+        self.assertIn(f"{VERSION} TP1", out1)
+        self.assertEqual(out1.count("DS41_WORLD_SIZE=1 "), 1)
         for script in (START, STOP):
-            for hosts in ("", "a", "a b c d e"):
-                self.invoke(script=script, DS41_HOSTS=hosts, reject="must list 2, 3, or 4 hosts")
+            for hosts in ("", "a b c d e"):
+                self.invoke(script=script, DS41_HOSTS=hosts, reject="must list 1, 2, 3, or 4 hosts")
 
     def test_compat_wrappers(self):
         scripts = sorted(HERE.glob("cluster*.sh"))
@@ -871,6 +875,88 @@ class LauncherTests(unittest.TestCase):
                              capture_output=True, text=True, timeout=15)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("RFC 5737", res.stderr)
+
+    def test_single_node_config_and_dry_run(self):
+        for config in ("DS41_HOSTS=(localhost)\n", EXAMPLE1.read_text()):
+            out = self.invoke("--port", "8201", config=config)
+            self.assertIn(f"{VERSION} TP1", out)
+            self.assertIn("1-node TP1", out)
+            self.assertNotIn("2-node TP2", out)
+            self.assertNotIn("rank1", out)
+            self.assertIn("single-node local", out)
+            self.assertIn("no RDMA peers/verbs", out)
+            self.assertIn("across 1 ranks", out)
+            self.assertIn("rank<r>.experts.bin (DS41EXPB)", out)
+            self.assertEqual(out.count("--bind"), 1)
+            self.assertIn("--bind 127.0.0.1:8201", out)
+            self.assertEqual(out.count("--worker"), 0)
+            self.assertNotIn("--peers", out)
+            self.assertNotIn("--verbs", out)
+            for text in ("--world-size 1 ", "DS41_WORLD_SIZE=1 ", "DS41_MAX_SLOTS=16 ",
+                         "DS41_KV_TOKENS=2097152 ", "DS41_MAX_MODEL_LEN=327680 ",
+                         "DS41_ENGRAM_CACHE_MIB=384 ", "DS41_ENGRAM_SAFETY_FLOOR_MIB=3072 ",
+                         "DS41_TP2_AVG_CAP=134 ", "DS41_TP2_CUDA_GRAPH=1 ",
+                         "DS41_PREFIX_MICRO_CONT=1 ", "DS41_Z2B_MXFP8=0 ",
+                         "MALLOC_ARENA_MAX=2 ", "MALLOC_MMAP_THRESHOLD_=131072 ",
+                         "DS41_PACK_DIR=~/models/ds41-pack-tp1 "):
+                self.assertEqual(out.count(text), 1, text)
+
+        # TP=3 / TP=4-only settings must still be rejected cleanly on TP=1.
+        self.invoke("--world-size=1", DS41_TP3_SWITCHED="1", reject="needs three nodes")
+        self.invoke("--world-size=1", config="DS41_ENV=(DS41_TRANSPORT=sparknet)\n", reject="4-node ring transport")
+
+        # cluster_stop.sh supports 1 node via --world-size=1 and cluster1.conf.example.
+        for args, cfg in ((["--world-size=1"], ""), ([], EXAMPLE1.read_text())):
+            out_stop = self.invoke(*args, script=STOP, config=cfg)
+            self.assertEqual(out_stop.count("acquire "), 1)
+            self.assertNotIn("rank1", out_stop)
+
+    def test_single_node_local_preflight_without_ssh(self):
+        with tempfile.TemporaryDirectory() as work:
+            pack = Path(work)
+            (pack / "rank0.ds41").write_bytes(b"pack")
+            (pack / "rank0.experts.bin").write_bytes(b"DS41EXPB" + bytes(248))
+            for layer in (1, 14):
+                (pack / f"engram_L{layer}_rank0.bin").write_bytes(b"eng")
+            (pack / "engram_hash_meta_1214.bin").write_bytes(b"meta")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(
+                DS41_SSH="false",  # a call would fail: localhost must not go through SSH
+                DS41_HOSTS="localhost",
+                DS41_PACK_DIR=".",
+                DS41_PREBOOT_COMPACT="0",
+                DS41_SERVE_BIN="/bin/bash",
+                DS41_LIB="/bin/bash",
+            )
+            res_ok = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_ok.returncode, 0)
+            self.assertIn("pre-flight on 1 nodes", res_ok.stdout)
+            self.assertIn("missing pack manifest", res_ok.stderr)
+
+            (pack / "rank0.experts.bin").write_bytes(b"BADMAGIC" + bytes(248))
+            res_bad = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("invalid TP1 expert offload magic", res_bad.stderr)
+
+    def test_single_node_uses_ssh_unless_the_host_is_this_machine(self):
+        self_name = subprocess.run(["hostname", "-s"], capture_output=True, text=True, check=True).stdout.strip()
+        hosts = {"localhost": False, "127.0.0.1": False, self_name: False,
+                 "node0": True, "user@localhost": True, "10.0.0.1": True}
+        for host, over_ssh in hosts.items():
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as work:
+                calls = Path(work) / "calls"
+                # Records the target, then runs the script here, like a real node would.
+                (Path(work) / "fake-ssh").write_text('printf "%s\\n" "$1" >>calls\nexec bash -c "$2"\n')
+                env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+                env.update(DS41_SSH="bash fake-ssh", DS41_HOSTS=host, DS41_RUN_DIR=str(Path(work) / "run"),
+                           DS41_PACK_DIR=work, DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash")
+                for script, text in ((START, "missing TP1 pack"), (STOP, "rank 0 not running")):
+                    calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", script], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+                    self.assertIn(text, result.stdout + result.stderr)
+                    self.assertEqual(calls.read_text().split() if calls.exists() else [], [host] if over_ssh else [])
+                out = self.invoke(DS41_HOSTS=host)
+                self.assertIn("single-node over SSH" if over_ssh else "single-node local, no SSH", out)
 
     def test_two_node_preflight_experts_bin_and_engram(self):
         with tempfile.TemporaryDirectory() as work:

@@ -354,14 +354,14 @@ struct Tp2WaveEffectivePtrTables {
 // and every expert outside the wave is cleared to nullptr (fail-closed!).
 inline bool build_wave_effective_ptrs(
     const AscendingEidWave& wave,
+    const ds41::tp::OffloadBlobOffsets& blob, // slot geometry of the expert width of this rank
     const uint8_t* const* hot_slot_ptrs,
     const uint8_t* const* cold_bank_slot_ptrs,
     Tp2WaveEffectivePtrTables& out,
     const uint32_t* const* hot_s2_offs = nullptr
 ) noexcept {
-    namespace sp = ds41::tp2_split_moe;
     out.clear();
-    if (!hot_slot_ptrs || wave.e_lo < 0 || wave.e_hi > kNumExperts || wave.e_lo > wave.e_hi) {
+    if (!hot_slot_ptrs || blob.slot_bytes == 0ULL || wave.e_lo < 0 || wave.e_hi > kNumExperts || wave.e_lo > wave.e_hi) {
         return false;
     }
     for (uint16_t e_u16 : wave.active_eids) {
@@ -379,12 +379,12 @@ inline bool build_wave_effective_ptrs(
         }
         const size_t idx = static_cast<size_t>(e);
         out.slot_bases[idx] = base;
-        out.w1_ptrs[idx]    = base + sp::kTp2OffW1;
-        out.w3_ptrs[idx]    = base + sp::kTp2OffW3;
-        out.s1_ptrs[idx]    = base + sp::kTp2OffS1;
-        out.s3_ptrs[idx]    = base + sp::kTp2OffS3;
-        out.w2_ptrs[idx]    = base + sp::kTp2OffW2;
-        out.s2_ptrs[idx]    = base + sp::kTp2OffS2;
+        out.w1_ptrs[idx]    = base + blob.off_w1;
+        out.w3_ptrs[idx]    = base + blob.off_w3;
+        out.s1_ptrs[idx]    = base + blob.off_s1;
+        out.s3_ptrs[idx]    = base + blob.off_s3;
+        out.w2_ptrs[idx]    = base + blob.off_w2;
+        out.s2_ptrs[idx]    = base + blob.off_s2;
         out.s2_offs[idx]    = (is_hot && hot_s2_offs) ? hot_s2_offs[e] : nullptr;
         if (is_hot) ++out.bound_hot;
         else        ++out.bound_cold;

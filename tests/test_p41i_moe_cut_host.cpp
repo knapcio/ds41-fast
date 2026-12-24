@@ -76,8 +76,9 @@ void test_cost_and_forks() {
     CHECK(eligible(true, true, Mode::Gumbel));
     CHECK(!c1::opt_in(nullptr) && !c1::opt_in("10") && c1::opt_in("1"));
     CHECK(step_us(prose, prior(5, 0)) == prose.step_us(5, 0));
-    CHECK(std::abs(1-prior(3, 0)/prior(5, 0)-.2345) < .0001);
-    CHECK(std::abs((prior(5, 0)-prior(3, 0))*expert_us - 3850.) < 2.);
+    // 14.287 experts at four rows against 18.25 at six.
+    CHECK(std::abs(1-prior(3, 0)/prior(5, 0)-.2172) < .0001);
+    CHECK(std::abs((prior(5, 0)-prior(3, 0))*expert_us - 2985.) < 2.);
     Planner t;
     t.prices = prose;
     double p[]{.95,.95,.95,.14,.95}, q[]{0.,0.,0.,.04}, r[]{0.,0.,0.,.03};

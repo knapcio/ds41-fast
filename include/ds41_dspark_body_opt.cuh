@@ -1686,20 +1686,22 @@ void dspark_moe_w2_fused_combine_kernel(
     uint32_t*      __restrict__ ticket,        // [M, N/N_CTA] zero-init, self-resetting
     DsparkW2DirectMrSink dmr_sink = {}
 ) {
-    static_assert(K_DIM == 512 || K_DIM == 576 || K_DIM == 768 || K_DIM == 1152);
-    constexpr int SFW = K_DIM == 768 ? 6 : 5;
+    static_assert(ds41::moe_w2::kDsparkKernelWidth<K_DIM>);
+    using W2Geom = ds41::moe_w2::Geom<K_DIM>;
+    constexpr int SFW = W2Geom::kSfWords;
     static_assert(M_SUB == 1 || M_SUB == 2);
     static_assert(N_LOOPS == 1 || N_LOOPS == 2 || N_LOOPS == 4);
     static_assert(TOPK >= 1 && TOPK <= 8);
     constexpr int M_TILE       = M_SUB * 16;
     constexpr int N_CTA        = N_LOOPS * 32;
-    constexpr int K_BLKS       = K_DIM >> 5;
-    constexpr int CHUNK_BLKS   = (K_DIM == 1152) ? 18 : K_BLKS;
+    constexpr int K_BLKS       = W2Geom::kTotalBlks;
+    constexpr int CHUNK_BLKS   = W2Geom::kBlks;
+    constexpr int NUM_CHUNKS   = W2Geom::kNumChunks;
     constexpr int U4_ROW       = K_DIM >> 4;
-    constexpr int SM_A_STRIDE  = (K_DIM == 512) ? 32 : (K_DIM == 768) ? 48 : 40;
-    constexpr int SM_B_STRIDE  = CHUNK_BLKS + 1;
-    constexpr int BURST_U4     = 32 * CHUNK_BLKS;
-    constexpr int BURST_ITERS  = (BURST_U4 + 127) / 128;
+    constexpr int SM_A_STRIDE  = W2Geom::kAStride;
+    constexpr int SM_B_STRIDE  = W2Geom::kBStride;
+    constexpr int BURST_U4     = W2Geom::kBurstU4;
+    constexpr int BURST_ITERS  = W2Geom::kBurstIters;
     constexpr int W2_ROW_BYTES = K_DIM >> 1;
     constexpr uint32_t LAST_SLOT = static_cast<uint32_t>(TOPK - 1);
 
@@ -1783,7 +1785,7 @@ void dspark_moe_w2_fused_combine_kernel(
         const uint8_t* s2_e  = s2_ptrs[e];
         const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
 
-        if constexpr (K_DIM != 1152) {
+        if constexpr (NUM_CHUNKS == 1) {
         if (tid < N_CTA) {
             if constexpr (K_BLKS == 24) {
                 uint32_t w[6];
@@ -1810,9 +1812,9 @@ void dspark_moe_w2_fused_combine_kernel(
                 sm_slot[tid] = __ldg(pair_slot   + p0 + m_off + tid);
             }
 
-            if constexpr (K_DIM == 1152) {
-                constexpr int CHUNK_DIM = 576;
-                constexpr int CHUNK_U4  = 36;
+            if constexpr (NUM_CHUNKS > 1) {
+                constexpr int CHUNK_DIM = W2Geom::kChunkDim;
+                constexpr int CHUNK_U4  = CHUNK_DIM >> 4;
                 auto issue_nl_chunk = [&](int nl_idx, int kc, uint4 wreg[5]) {
                     const int n_tile = n_cta_base + nl_idx * 32;
                     const uint4* w2_tile_u4 = reinterpret_cast<const uint4*>(
@@ -1823,9 +1825,9 @@ void dspark_moe_w2_fused_combine_kernel(
                         const int u = it * 128 + tid;
                         if (it < 4 || u < 576) {
                             const int r  = (u * 3641) >> 16;
-                            const int kb = u - r * 18;
+                            const int kb = u - r * CHUNK_BLKS;
                             wreg[it] = (full32 || (n_tile + r < N))
-                                ? detail::ld_u4_pol(w2_tile_u4 + r * 36 + kc * 18 + kb, w_pol)
+                                ? detail::ld_u4_pol(w2_tile_u4 + r * K_BLKS + kc * CHUNK_BLKS + kb, w_pol)
                                 : make_uint4(0u, 0u, 0u, 0u);
                         }
                     }
@@ -1836,7 +1838,7 @@ void dspark_moe_w2_fused_combine_kernel(
                         const int u = it * 128 + tid;
                         if (it < 4 || u < 576) {
                             const int r  = (u * 3641) >> 16;
-                            const int kb = u - r * 18;
+                            const int kb = u - r * CHUNK_BLKS;
                             smb.smB[r][kb] = wreg[it];
                         }
                     }
@@ -1856,11 +1858,11 @@ void dspark_moe_w2_fused_combine_kernel(
                 const int tot_a_u4 = m_valid * CHUNK_U4;
 
                 #pragma unroll 1
-                for (int kc = 0; kc < 2; ++kc) {
+                for (int kc = 0; kc < NUM_CHUNKS; ++kc) {
                     if (kc > 0) __syncthreads();
                     if (tid < N_CTA) {
                         uint32_t w0, w1, w2, w3, w4;
-                        ds41::decode_moe_opt::detail::decode_row_scales_36_chunk(
+                        ds41::decode_moe_opt::detail::decode_row_scales_chunk<K_BLKS>(
                             s2_e, o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
                         smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2;
                         smSFB[tid][3] = w3; smSFB[tid][4] = w4;
@@ -1873,7 +1875,7 @@ void dspark_moe_w2_fused_combine_kernel(
                         smA[mr][c16 ^ (mr & 7)] = __ldg(src + c16);
                     }
                     if (tid < m_valid) {
-                        const uint8_t* sp = act_scale + static_cast<size_t>(p0 + m_off + tid) * K_BLKS + kc * 18;
+                        const uint8_t* sp = act_scale + static_cast<size_t>(p0 + m_off + tid) * K_BLKS + kc * CHUNK_BLKS;
                         smSFA[tid][0] = detail::load_u32_unaligned(sp + 0);
                         smSFA[tid][1] = detail::load_u32_unaligned(sp + 4);
                         smSFA[tid][2] = detail::load_u32_unaligned(sp + 8);
@@ -1900,7 +1902,7 @@ void dspark_moe_w2_fused_combine_kernel(
                     #pragma unroll 1
                     for (int nl = 0; nl < num_nl; ++nl) {
                         if (nl + 1 < num_nl) issue_nl_chunk(nl + 1, kc, wreg);
-                        else if (kc == 0)    issue_nl_chunk(0, 1, wreg);
+                        else if (kc + 1 < NUM_CHUNKS) issue_nl_chunk(0, kc + 1, wreg);
 
                         const int sf_row = nl * 32 + col_w;
                         const uint32_t sf0 = smSFB[sf_row][0], sf1 = smSFB[sf_row][1],
@@ -2204,7 +2206,7 @@ void dspark_moe_w2_fused_combine_kernel(
                     __syncthreads();
                 }
             }
-            } // end K_DIM == 1152 vs else
+            } // end NUM_CHUNKS > 1 vs else (fused_combine)
 
             __syncthreads();
             bool need_fence_any = false;
@@ -2869,17 +2871,19 @@ void dspark_moe_w2_compact_pdl_kernel(
 ) {
     using namespace ds41::decode_moe_opt::detail;
     static_assert(M_TILE == 8 || M_TILE == 16, "M3 w2_compact supports M_TILE in {8, 16}");
-    static_assert(K_DIM == 576 || K_DIM == 768 || K_DIM == 1152, "M3 w2_compact supports expert widths 576, 768, and 1152");
+    static_assert(K_DIM == 576 || K_DIM == 768 || K_DIM == 1152 || K_DIM == 2304,
+                  "M3 w2_compact supports expert widths 576, 768, 1152, and 2304");
     using W2Geom = ds41::moe_w2::Geom<K_DIM>;
-    constexpr int K_BLKS       = W2Geom::kBlks;       // 18 (576/1152 chunk) or 24 (768)
-    constexpr int TOTAL_BLKS   = W2Geom::kTotalBlks;  // 18, 24, or 36
+    constexpr int K_BLKS       = W2Geom::kBlks;       // 18 (576/1152/2304 chunk) or 24 (768)
+    constexpr int TOTAL_BLKS   = W2Geom::kTotalBlks;  // 18, 24, 36, or 72
     constexpr int CHUNK_DIM    = W2Geom::kChunkDim;   // 576 or 768
+    constexpr int NUM_CHUNKS   = W2Geom::kNumChunks;  // 1, 1, 2, or 4
     constexpr int HALF_BLKS    = K_BLKS / 2;          // shared W2 runs in 2 halves per chunk
     constexpr int SFW          = W2Geom::kSfWords;    // 5 or 6
     constexpr int U4_ROW       = CHUNK_DIM >> 4;      // 36 or 48
     constexpr int BURST_U4     = W2Geom::kBurstU4;    // 576 or 768
     constexpr int BURST_ITERS  = W2Geom::kBurstIters; // 5 or 6
-    constexpr int W2_ROW_BYTES = K_DIM >> 1;          // 288, 384, or 576: routed MXFP4 row
+    constexpr int W2_ROW_BYTES = K_DIM >> 1;          // 288, 384, 576, or 1152: routed MXFP4 row
     constexpr int CHUNK_BYTES  = CHUNK_DIM >> 1;      // 288 or 384: half a shared MXFP8 chunk
 
     const int n_cta_base = static_cast<int>(blockIdx.x) * 32;
@@ -2936,10 +2940,10 @@ void dspark_moe_w2_compact_pdl_kernel(
         for (int it = 0; it < BURST_ITERS; ++it) {
             const int u = it * 128 + tid;
             if (it < 4 || u < BURST_U4) {
-                if constexpr (K_DIM == 1152) {
+                if constexpr (NUM_CHUNKS > 1) {
                     const int r  = W2Geom::burst_row(u);
                     const int kb = u - r * K_BLKS;
-                    wreg[it] = ld_u4_pol(w2_u4 + r * 36 + kc * 18 + kb, ef);
+                    wreg[it] = ld_u4_pol(w2_u4 + r * TOTAL_BLKS + kc * K_BLKS + kb, ef);
                 } else {
                     wreg[it] = ld_u4_pol(w2_u4 + u, ef);
                 }
@@ -2971,8 +2975,8 @@ void dspark_moe_w2_compact_pdl_kernel(
     ds41::decode_fused::detail::pdl_wait<USE_PDL>();
 
     if (n_cta_base < N) {
-        if constexpr (K_DIM == 1152) {
-            // ---- PHASE 1 (TP=2): SHARED EXPERT W2 (2 chunks of 576 = 4 halves of 9 K-blocks, 0-ULP) ----
+        if constexpr (NUM_CHUNKS > 1) {
+            // ---- PHASE 1 (TP=1/2): SHARED EXPERT W2 (NUM_CHUNKS chunks of 576 = 4 or 8 halves of 9 K-blocks, 0-ULP) ----
             float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
             const int ar_sh = (M_TILE <= 8) ? (a_lane_r & 7) : a_lane_r;
             const int row_sfa_sh = (M_TILE <= 8) ? g : (g + (t & 1) * 8);
@@ -2980,7 +2984,7 @@ void dspark_moe_w2_compact_pdl_kernel(
             uint4 pre_r0[BURST_ITERS];
 
             #pragma unroll 1
-            for (int kc = 0; kc < 2; ++kc) {
+            for (int kc = 0; kc < NUM_CHUNKS; ++kc) {
                 if (kc > 0) {
                     __syncthreads();
                     if (tid < K_BLKS) {
@@ -3034,7 +3038,7 @@ void dspark_moe_w2_compact_pdl_kernel(
                 store_chunk(pre_sh1);
                 __syncthreads();
 
-                if (kc == 1 && n_act > 0) {
+                if (kc + 1 == NUM_CHUNKS && n_act > 0) {
                     load_routed_e_chunk(active_exp[0], 0, pre_r0);
                 }
                 #pragma unroll
@@ -3061,7 +3065,7 @@ void dspark_moe_w2_compact_pdl_kernel(
             }
             __syncthreads();
 
-            // ---- PHASE 2 (TP=2): ROUTED EXPERTS W2 (2 chunks of 576 = 36 K-blocks, 0-ULP) ----
+            // ---- PHASE 2 (TP=1/2): ROUTED EXPERTS W2 (NUM_CHUNKS chunks of 576, 0-ULP) ----
             if (n_act > 0) {
                 #pragma unroll 1
                 for (int ei = 0; ei < n_act; ++ei) {
@@ -3078,12 +3082,12 @@ void dspark_moe_w2_compact_pdl_kernel(
 
                     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                     #pragma unroll 1
-                    for (int kc = 0; kc < 2; ++kc) {
+                    for (int kc = 0; kc < NUM_CHUNKS; ++kc) {
                         if (kc > 0) __syncthreads();
                         store_chunk(pre_r0);
                         if (tid < 32) {
                             uint32_t w0, w1, w2, w3, w4;
-                            decode_row_scales_36_chunk(s2_ptrs[e], o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
+                            decode_row_scales_chunk<TOTAL_BLKS>(s2_ptrs[e], o2_e, n_cta_base + tid, N, kc, w0, w1, w2, w3, w4);
                             smSFB[tid][0] = w0; smSFB[tid][1] = w1; smSFB[tid][2] = w2;
                             smSFB[tid][3] = w3; smSFB[tid][4] = w4;
                         }
@@ -3105,8 +3109,8 @@ void dspark_moe_w2_compact_pdl_kernel(
                         }
                         __syncthreads();
 
-                        if (kc == 0) {
-                            load_routed_e_chunk(e, 1, pre_r0);
+                        if (kc + 1 < NUM_CHUNKS) {
+                            load_routed_e_chunk(e, kc + 1, pre_r0);
                         } else if (ei + 1 < n_act) {
                             load_routed_e_chunk(active_exp[ei + 1], 0, pre_r0);
                         }
@@ -3376,7 +3380,7 @@ void dspark_moe_w2_compact_pdl_kernel(
                 if (ei + 1 < n_act) __syncthreads();
             }
         }
-        } // end K_DIM == 1152 vs else
+        } // end NUM_CHUNKS > 1 vs else (compact_pdl)
     }
 
     // ---- PHASE 3: DIRECT-MR 1-WAVE CREDIT + EXACT FP32 ASCENDING-SLOT FOLD EPILOGUE ----
@@ -3940,6 +3944,7 @@ inline cudaError_t launch_dspark_moe_w2_fused_combine(
     if (I_rank == 576) return dispatch(std::integral_constant<int, 576>{});
     if (I_rank == 768) return dispatch(std::integral_constant<int, 768>{});
     if (I_rank == 1152) return dispatch(std::integral_constant<int, 1152>{});
+    if (I_rank == 2304) return dispatch(std::integral_constant<int, 2304>{});
     if (I_rank == 512) return dispatch(std::integral_constant<int, 512>{});
     return cudaErrorInvalidValue; // nothing was launched
 }
@@ -4068,7 +4073,9 @@ inline cudaError_t launch_dspark_moe_m3_pdl(
 ) {
     if (M <= 0 || M > ds41::dspark_moe_m3::kDsparkM3ExtMaxM ||
         E_mtp <= 0 || (E_mtp & 7) != 0 || H <= 0 ||
-        (!ds41::moe_w2::c1_width(I_rank) && I_rank != ds41::moe_w2::kTp2InterPerRank)) {
+        (!ds41::moe_w2::c1_width(I_rank) &&
+         I_rank != ds41::moe_w2::kTp2InterPerRank &&
+         I_rank != ds41::moe_w2::kTp1InterPerRank)) {
         return cudaErrorInvalidValue;
     }
     const int grid_router = E_mtp / 8;
@@ -4125,6 +4132,7 @@ inline cudaError_t launch_dspark_moe_m3_pdl(
                        : launch_chain(k_tag, std::false_type{}, std::false_type{}, mtile_tag);
     };
     auto dispatch_mtile = [&](auto mtile_tag) -> cudaError_t {
+        if (I_rank == 2304) return dispatch_k(std::integral_constant<int, 2304>{}, mtile_tag);
         if (I_rank == 1152) return dispatch_k(std::integral_constant<int, 1152>{}, mtile_tag);
         return I_rank == 768 ? dispatch_k(std::integral_constant<int, 768>{}, mtile_tag)
                              : dispatch_k(std::integral_constant<int, 576>{}, mtile_tag);

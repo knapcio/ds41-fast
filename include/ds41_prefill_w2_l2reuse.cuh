@@ -546,14 +546,10 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             if (mode2_row == 1u) {
                 const uint32_t b = __ldg(sp2_row + 1);
                 if constexpr (SFW > 6) {
-                    const uint64_t bits_all = static_cast<uint64_t>(__ldg(sp2_row + 2))
-                                            | (static_cast<uint64_t>(__ldg(sp2_row + 3)) << 8)
-                                            | (static_cast<uint64_t>(__ldg(sp2_row + 4)) << 16)
-                                            | (static_cast<uint64_t>(__ldg(sp2_row + 5)) << 24)
-                                            | (static_cast<uint64_t>(__ldg(sp2_row + 6)) << 32);
                     #pragma unroll 1
                     for (int ks = 0; ks < SFW; ++ks) {
-                        const uint32_t bits = static_cast<uint32_t>((bits_all >> (ks * 4)) & 0x0Fu);
+                        const uint8_t byte_v = __ldg(sp2_row + 2 + (ks >> 1));
+                        const uint32_t bits = (static_cast<uint32_t>(byte_v) >> ((ks & 1) << 2)) & 0x0Fu;
                         smSFB[ks][tid] = (b + ((bits >> 0) & 1u))
                                        | ((b + ((bits >> 1) & 1u)) << 8)
                                        | ((b + ((bits >> 2) & 1u)) << 16)
@@ -574,27 +570,20 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                 }
             } else if (mode2_row == 2u) {
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
                 if constexpr (SFW > 6) {
-                    const uint32_t bits_mid = static_cast<uint32_t>(__ldg(sp2_row + 6))
-                                            | (static_cast<uint32_t>(__ldg(sp2_row + 7)) << 8)
-                                            | (static_cast<uint32_t>(__ldg(sp2_row + 8)) << 16)
-                                            | (static_cast<uint32_t>(__ldg(sp2_row + 9)) << 24);
-                    const uint32_t bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 10));
                     #pragma unroll 1
                     for (int ks = 0; ks < SFW; ++ks) {
-                        const uint32_t bv = (ks < 4) ? ((bits_lo >> (ks * 8)) & 0xFFu)
-                                          : ((ks < 8) ? ((bits_mid >> ((ks - 4) * 8)) & 0xFFu)
-                                                      : (bits_hi & 0xFFu));
+                        const uint32_t bv = static_cast<uint32_t>(__ldg(sp2_row + 2 + ks));
                         smSFB[ks][tid] = (b + ((bv >> 0) & 3u))
                                        | ((b + ((bv >> 2) & 3u)) << 8)
                                        | ((b + ((bv >> 4) & 3u)) << 16)
                                        | ((b + ((bv >> 6) & 3u)) << 24);
                     }
                 } else {
+                    const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
                     uint32_t bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 6));
                     if constexpr (SFW == 6) bits_hi |= static_cast<uint32_t>(__ldg(sp2_row + 7)) << 8;
                     #pragma unroll
@@ -716,7 +705,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             }
             __syncthreads();
         } else {
-            // InterWidth == 1152 (FULL == 9, SFW == 9, zero K64 tail):
+            // InterWidth >= 1152 (1152: FULL == 9, SFW == 9; 2304: FULL == 18, SFW == 18, zero K64 tail):
             // Rolled outer K-loop (`#pragma unroll 1`) indexing smSFB[ks_step] inside the loop
             // keeps register pressure <= 128 regs with 0 spills under `__maxnreg__(128)`!
             auto compute_step_rolled = [&](int st, int ks) {

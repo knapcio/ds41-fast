@@ -230,10 +230,10 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     return DS41_ERR_INTERNAL;
                 }
             }
-            if (tp2_offload_active_locked(engine)) {
+            if (nvme_offload_active_locked(engine)) {
                 engine->tp2_decode_active = false;
                 engine->tp4_runtime.tp2_set_decode_active(false);
-                nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+                nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
             }
             if (engine->nvme_kv) nvme_kv_maintain_locked(engine);
             return DS41_OK;
@@ -1146,7 +1146,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 }
                 ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
                 if (is_prefill) {
-                    nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+                    nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
                 }
                 std::string ferr;
                 bool fwd_ok = false;
@@ -1175,7 +1175,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                               &ferr,
                               prompt_total_len);
                 }
-                const bool tp2_vote_ok = tp2_post_step_fault_vote_locked(engine, fwd_ok);
+                const bool tp2_vote_ok = nvme_offload_fault_vote_locked(engine, fwd_ok);
                 if (!tp2_vote_ok || !fwd_ok) {
                     if (!fwd_ok) {
                         std::fprintf(stderr, "[ds41_engine] worker rank=%u %s failed: %s\n",

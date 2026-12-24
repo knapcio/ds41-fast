@@ -32,7 +32,8 @@ void switch_and_sizes() {
     static_assert(dg::kMaxRows == 56, "64 rows and more did not pay on a GB10");
     CHECK(!dg::can_launch(0, g16::kVocabLocal, g16::kHidden) && !dg::can_launch(dg::kMaxRows + 1, g16::kVocabLocal, g16::kHidden));
     CHECK(!dg::use_for_draft(dg::kMaxRows + 1, g16::kVocabLocal, g16::kHidden, false));
-    CHECK(!dg::can_launch(5, g16::kVocabLocal * 4, g16::kHidden) && !dg::can_launch(5, g16::kVocabLocal, 4096));
+    CHECK(dg::can_launch(5, g16::kVocabRows1, g16::kHidden) && dg::can_launch(5, g16::kVocabRows2, g16::kHidden));
+    CHECK(!dg::can_launch(5, 16384, g16::kHidden) && !dg::can_launch(5, g16::kVocabLocal, 4096));
     for (int m = 1; m <= dg::kMaxRows; ++m) {
         CHECK(dg::can_launch(m, g16::kVocabLocal, g16::kHidden));
         // Exact Token/Block verification reads the draft logits, so it keeps the INT8 head at every size.

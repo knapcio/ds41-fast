@@ -424,10 +424,11 @@ inline constexpr int compact_w2_ctas_per_sm(int m_tile, int inter_rank) noexcept
 }
 
 // Static shared memory of one W2 CTA, without the padding between the arrays.
-// Width 1152 (TP=2) stages two 576-wide (18-block) chunks, sharing the exact 576 SMEM footprint.
+// Widths 1152 (TP=2) and 2304 (TP=1) stage 576-wide (18-block) chunks, sharing the exact 576 SMEM footprint.
 inline constexpr int compact_w2_smem_bytes(int m_tile, int inter_rank) noexcept {
     const bool w768 = inter_rank == ds41::moe_w2::kTp3InterPerRank;
-    const int blks = (inter_rank == ds41::moe_w2::kTp2InterPerRank) ? 18 : (inter_rank / 32);
+    const int blks = (inter_rank == ds41::moe_w2::kTp2InterPerRank ||
+                      inter_rank == ds41::moe_w2::kTp1InterPerRank) ? 18 : (inter_rank / 32);
     const int a_stride = w768 ? 48 : 40, sf_bytes = w768 ? 24 : 20;
     return (m_tile * a_stride + 32 * (blks + 1)) * 16 // activations and one weight tile
          + (m_tile + 32) * sf_bytes                   // routed scales

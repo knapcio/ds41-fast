@@ -412,7 +412,7 @@ public:
             // On TP=2, enable active-inference-only mode (Credit: MiaAI-Lab 0057) so the SSD
             // sleeps cleanly when idle and wakes on first inference step.
             const bool rotate = ds41::explicit_opt_in("DS41_ENGRAM_KEEPALIVE_ROTATE");
-            const bool active_only_apst = (world_size == 2) || ds41::explicit_opt_in("DS41_ENGRAM_APST_ACTIVE_ONLY");
+            const bool active_only_apst = ds41::tp::uses_nvme_offload(world_size) || ds41::explicit_opt_in("DS41_ENGRAM_APST_ACTIVE_ONLY");
             (void)apst_keepalive_.start(first_opened_path, ds41::engram::kDefaultApstIntervalMs, true, -1,
                                         rotate, stall_log_, active_only_apst);
             if (stall_log_) {
@@ -475,7 +475,7 @@ public:
         if (cache_mb > 0u) {
             const bool use_rc4 = ds41::engram::engram_rowcache_4way_enabled_from_env(world_size_);
             size_t eff_cache_mb = cache_mb;
-            if (world_size_ == 2 && use_rc4 && cache_auto_res.used_auto_mode) {
+            if (ds41::tp::uses_nvme_offload(world_size_) && use_rc4 && cache_auto_res.used_auto_mode) {
                 // Stage B W2: TP=2 default 384 MiB (clamped to [256, 512] MiB and eff_cap)
                 eff_cache_mb = std::min<size_t>(
                     std::clamp<size_t>(eff_cache_mb, 256u, 512u),

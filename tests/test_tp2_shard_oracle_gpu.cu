@@ -611,14 +611,14 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p,
                 d_hot_ei.p, d_nhot.p,
                 dw1.p, ds1.p, do1.p, dw3.p, ds3.p, do3.p, d_hot_w2_sub.p, ds2.p, do2.p,
-                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p, M, kH, sm_count, nullptr));
+                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p, M, kH, kI, sm_count, nullptr));
             CHECK_CUDA(sp::launch_tp2_wait_cold(
                 h_db, d_seq.p, d_wait_req.p, d_ncold.p, d_fault.p, nullptr, 200000000u, d_ring_fault.p));
             // Pass `d_wctrs.p` directly — Phase B consumes `d_work_ctrs[2..3]` internally!
             CHECK_CUDA(sp::launch_tp2_decode_phase_b_cold(
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p,
                 d_cold_ei.p, d_ncold.p, h_cold_slot_ptrs,
-                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p, M, kH, sm_count, nullptr));
+                d_act_tst.p, d_sc_tst.p, d_pair.p, d_wctrs.p, M, kH, kI, sm_count, nullptr));
             CHECK_CUDA(sp::launch_tp2_canonical_combine_f32(
                 d_shared.p, d_pair.p, d_out_tst.p, M, kH, nullptr, true, d_fault.p));
             CHECK_CUDA(cudaDeviceSynchronize());
@@ -952,7 +952,7 @@ static void run_prefill_1152_tests(int sm_count) {
         d_tm1_p24d.p, d_tm3_p24d.p, d_tm1_pipe.p, d_tm3_pipe.p,
         d_cold_ptrs.p, d_cold_idx.p, &bank,
         e_w1.p, e_s1.p, e_o1.p, e_w3.p, e_s3.p, e_o3.p, e_w2.p, e_s2.p, e_o2.p,
-        e_tm1_p24d.p, e_tm3_p24d.p, e_tm1_pipe.p, e_tm3_pipe.p, nullptr));
+        e_tm1_p24d.p, e_tm3_p24d.p, e_tm1_pipe.p, e_tm3_pipe.p, kI, nullptr));
 
     d_act_tst.fill_byte(0x55); d_sc_tst.fill_byte(0x55);
     p24d::launch_prefill_moe_w1w3_p24d(

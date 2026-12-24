@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# cluster_stop.sh — cleanly stop ds41-serve and the per-node watchdogs of a 2-, 3-, or 4-Spark cluster over SSH.
+# cluster_stop.sh — cleanly stop ds41-serve and the per-node watchdogs of a 1-, 2-, 3-, or 4-Spark setup over SSH.
+# A single host that is this machine (localhost, 127.0.0.1 or its `hostname -s`) is stopped without SSH.
 #
 # Usage:
 #   scripts/cluster_stop.sh [options]
 #
 # Options:
 #   --config FILE     Read DS41_* settings from FILE (parsed line by line, never executed).
-#   --world-size N    2, 3, or 4. Default: the number of DS41_HOSTS, or 4 if none are set. Must match them.
+#   --world-size N    1, 2, 3, or 4. Default: the number of DS41_HOSTS, or 4 if none are set. Must match them.
 #   --timeout SEC     Grace period in seconds between SIGTERM and SIGKILL (default: 10).
 #   --gen ID          Only stop/unlink PID files matching launch generation ID (used by rollback).
 #   --dry-run         Print what would be stopped on each node without running SSH.
 #   -h, --help        Show this help text.
 #
 # Environment / --config variables (defaults are RFC 5737 / generic placeholders — override them):
-#   DS41_HOSTS        2, 3, or 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
+#   DS41_HOSTS        1 to 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
 #   DS41_RUN_DIR      Private remote dir containing rank<r>.pid and rank<r>-watchdog.pid
 #                     (default: ~/.cache/ds41-fast-cluster)
 #   DS41_STOP_TIMEOUT SIGTERM -> SIGKILL grace period in seconds (default: 10)
@@ -42,7 +43,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$SEEN_CLI_WORLD_SIZE" == 0 ]] || die "duplicate --world-size option"
       SEEN_CLI_WORLD_SIZE=1
       if [[ "$1" == *=* ]]; then WORLD_SIZE="${1#*=}"; shift
-      else [[ $# -ge 2 ]] || die "--world-size requires 2, 3, or 4"; WORLD_SIZE="$2"; shift 2; fi ;;
+      else [[ $# -ge 2 ]] || die "--world-size requires 1, 2, 3, or 4"; WORLD_SIZE="$2"; shift 2; fi ;;
     --config)    [[ $# -ge 2 ]] || die "--config requires a file"; CONFIG_FILE="$2"; shift 2 ;;
     --config=*)  CONFIG_FILE="${1#*=}"; shift ;;
     --timeout)   [[ $# -ge 2 ]] || die "--timeout requires seconds"; CLI_TIMEOUT="$2"; shift 2 ;;

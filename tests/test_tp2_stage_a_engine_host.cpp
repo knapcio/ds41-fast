@@ -56,16 +56,16 @@ struct MockTp2Runtime {
     uint64_t step_complete_calls  = 0ULL;
     std::vector<bool> decode_active_trace;
 
-    bool     is_tp2_offload() const noexcept { return offload_enabled; }
+    bool     is_nvme_offload() const noexcept { return offload_enabled; }
     uint64_t tp2_residency_digest_u64() const noexcept { return residency_digest; }
-    bool     tp2_is_faulted() const noexcept { return faulted; }
+    bool     nvme_offload_is_faulted() const noexcept { return faulted; }
     float    tp2_ewma_cold_miss_rate() const noexcept { return ewma_cold_miss_rate; }
     uint32_t tp2_min_layer_cap() const noexcept { return min_layer_cap; }
     void     tp2_set_decode_active(bool active) noexcept {
         decode_active = active;
         decode_active_trace.push_back(active);
     }
-    void     tp2_on_step_complete(uint64_t step_id) noexcept {
+    void     nvme_offload_on_step_complete(uint64_t step_id) noexcept {
         last_completed_step = step_id;
         ++step_complete_calls;
     }
@@ -100,7 +100,7 @@ struct MockEngineRank {
     bool tp2_decode_active = false;
     bool nvme_kv_tp2_decode_paused = false;
     bool tp2_dynamic_k_active = false;
-    uint64_t tp2_step_seq = 0ULL;
+    uint64_t nvme_offload_step_seq = 0ULL;
     uint64_t tp2_subpass_rr_cursor = 0ULL;
     uint32_t vote_calls = 0u;
 
@@ -110,12 +110,12 @@ struct MockEngineRank {
     std::vector<MockReq> reqs;
     std::vector<int32_t> produced_tokens;
 
-    bool tp2_offload_active() const noexcept {
-        return world_size == 2u && rt.is_tp2_offload();
+    bool nvme_offload_active() const noexcept {
+        return world_size == 2u && rt.is_nvme_offload();
     }
 
     bool nvme_kv_should_pause_for_tp2_decode(bool in_decode_step = false) const noexcept {
-        if (!tp2_offload_active()) return false;
+        if (!nvme_offload_active()) return false;
         if (in_decode_step || tp2_decode_active) return true;
         if (rank == 0u) {
             for (const auto& r : reqs) {
@@ -161,7 +161,7 @@ struct MockDecodeScopeGuard {
     bool active = false;
 
     MockDecodeScopeGuard(MockEngineRank* e, bool is_decode) noexcept : eng(e) {
-        if (!is_decode || !eng || !eng->tp2_offload_active()) return;
+        if (!is_decode || !eng || !eng->nvme_offload_active()) return;
         active = true;
         eng->tp2_decode_active = true;
         eng->rt.tp2_set_decode_active(true);
@@ -175,8 +175,8 @@ struct MockDecodeScopeGuard {
     }
 };
 
-// Mirrors `plan_tp2_dynamic_k_step` in `src/engine/10_step_common.cuh`
-static ds41::tp2::DynamicKDecision plan_tp2_dynamic_k_step(
+// Mirrors `plan_nvme_offload_dynamic_k_step` in `src/engine/10_step_common.cuh`
+static ds41::tp2::DynamicKDecision plan_nvme_offload_dynamic_k_step(
     ds41::tp2::DynamicKGovernor& gov,
     uint32_t active_reqs,
     uint32_t req_max_k,
@@ -192,8 +192,8 @@ static ds41::tp2::DynamicKDecision plan_tp2_dynamic_k_step(
     return gov.choose_k(active_reqs, req_max_k);
 }
 
-// Mirrors `slice_tp2_subpass_batch` in `src/engine/10_step_common.cuh`
-static void slice_tp2_subpass_batch(
+// Mirrors `slice_nvme_offload_subpass_batch` in `src/engine/10_step_common.cuh`
+static void slice_nvme_offload_subpass_batch(
     std::vector<uint64_t>& elig_ids,
     uint32_t max_reqs_per_pass,
     uint64_t& rr_cursor
@@ -209,7 +209,7 @@ static void slice_tp2_subpass_batch(
     rr_cursor += static_cast<uint64_t>(cap);
 }
 
-// Mirrors `tp2_post_step_fault_vote_locked` across a 2-rank cluster.
+// Mirrors `nvme_offload_fault_vote_locked` across a 2-rank cluster.
 static bool run_symmetric_post_step_fault_vote(
     MockEngineRank& r0,
     MockEngineRank& r1,
@@ -218,8 +218,8 @@ static bool run_symmetric_post_step_fault_vote(
     bool transport_ok
 ) noexcept {
     auto apply_one = [](MockEngineRank& r, bool fwd_ok, bool vote_ok, bool all_ok) noexcept -> bool {
-        if (!r.tp2_offload_active()) return true;
-        const uint32_t local_fault = (!fwd_ok || r.rt.tp2_is_faulted()) ? 1u : 0u;
+        if (!r.nvme_offload_active()) return true;
+        const uint32_t local_fault = (!fwd_ok || r.rt.nvme_offload_is_faulted()) ? 1u : 0u;
         if (r.cluster_active) ++r.vote_calls;
         if (!vote_ok || !all_ok || local_fault != 0u) {
             r.fatal_faulted = true;
@@ -228,17 +228,17 @@ static bool run_symmetric_post_step_fault_vote(
             r.produced_tokens.clear();
             return false;
         }
-        r.rt.tp2_on_step_complete(++r.tp2_step_seq);
+        r.rt.nvme_offload_on_step_complete(++r.nvme_offload_step_seq);
         return true;
     };
 
-    const bool active_r0 = r0.tp2_offload_active();
-    const bool active_r1 = r1.tp2_offload_active();
+    const bool active_r0 = r0.nvme_offload_active();
+    const bool active_r1 = r1.nvme_offload_active();
     if (!active_r0 && !active_r1) {
         return true;
     }
-    const uint32_t f0 = (!fwd_ok_r0 || r0.rt.tp2_is_faulted()) ? 1u : 0u;
-    const uint32_t f1 = (!fwd_ok_r1 || r1.rt.tp2_is_faulted()) ? 1u : 0u;
+    const uint32_t f0 = (!fwd_ok_r0 || r0.rt.nvme_offload_is_faulted()) ? 1u : 0u;
+    const uint32_t f1 = (!fwd_ok_r1 || r1.rt.nvme_offload_is_faulted()) ? 1u : 0u;
     const bool all_ok = transport_ok && (f0 == 0u) && (f1 == 0u);
     const bool ok0 = apply_one(r0, fwd_ok_r0, transport_ok, all_ok);
     const bool ok1 = apply_one(r1, fwd_ok_r1, transport_ok, all_ok);
@@ -281,8 +281,8 @@ static void test_dynamic_k_governor_integration() {
     ds41::tp2::DynamicKGovernor gov_r1(cfg);
 
     // 1) Warm C=1..2 keeps full K=5
-    const auto d_c1_warm = plan_tp2_dynamic_k_step(gov_r0, 1u, 5u, 0.01f, 192u);
-    const auto d_c1_warm_r1 = plan_tp2_dynamic_k_step(gov_r1, 1u, 5u, 0.01f, 192u);
+    const auto d_c1_warm = plan_nvme_offload_dynamic_k_step(gov_r0, 1u, 5u, 0.01f, 192u);
+    const auto d_c1_warm_r1 = plan_nvme_offload_dynamic_k_step(gov_r1, 1u, 5u, 0.01f, 192u);
     CHECK(d_c1_warm.chosen_k == 5u);
     CHECK(!d_c1_warm.needs_scratch_subpass);
     CHECK(d_c1_warm.max_reqs_per_pass == 32u);
@@ -290,8 +290,8 @@ static void test_dynamic_k_governor_integration() {
     CHECK(gov_r0.digest_u64() == gov_r1.digest_u64());
 
     // 2) C=8 with elevated cold-miss rate throttles K down below 5 (killing the C=8 NVMe cliff!)
-    const auto d_c8_warm = plan_tp2_dynamic_k_step(gov_r0, 8u, 5u, 0.02f, 192u);
-    const auto d_c8_cold = plan_tp2_dynamic_k_step(gov_r0, 8u, 5u, 0.25f, 192u);
+    const auto d_c8_warm = plan_nvme_offload_dynamic_k_step(gov_r0, 8u, 5u, 0.02f, 192u);
+    const auto d_c8_cold = plan_nvme_offload_dynamic_k_step(gov_r0, 8u, 5u, 0.25f, 192u);
     CHECK(d_c8_warm.verify_rows_m * ds41::tp2::kTopK <= 192u);
     CHECK(d_c8_cold.chosen_k <= d_c8_warm.chosen_k);
     CHECK(d_c8_cold.chosen_k <= 1u);
@@ -299,7 +299,7 @@ static void test_dynamic_k_governor_integration() {
 
     // 3) Single-pass cap enforcement: min_layer_cap = 192 -> max_m = 32;
     //    at C=8, M = 8 * (K + 1) <= 32 => K <= 3 strictly!
-    const auto d_c8_cap = plan_tp2_dynamic_k_step(gov_r0, 8u, 5u, 0.0f, 192u);
+    const auto d_c8_cap = plan_nvme_offload_dynamic_k_step(gov_r0, 8u, 5u, 0.0f, 192u);
     CHECK(d_c8_cap.chosen_k <= 3u);
     CHECK(d_c8_cap.clamped_by_layer_cap);
     CHECK(!d_c8_cap.needs_scratch_subpass);
@@ -307,7 +307,7 @@ static void test_dynamic_k_governor_integration() {
     // 4) Sub-pass slicing when active_reqs > max_reqs_per_pass (e.g., C=48 > 32)
     std::vector<uint64_t> all_48;
     for (uint64_t id = 100u; id < 148u; ++id) all_48.push_back(id);
-    const auto d_over = plan_tp2_dynamic_k_step(gov_r0, 48u, 5u, 0.05f, 192u);
+    const auto d_over = plan_nvme_offload_dynamic_k_step(gov_r0, 48u, 5u, 0.05f, 192u);
     CHECK(d_over.needs_scratch_subpass);
     CHECK(d_over.chosen_k == 0u);
     CHECK(d_over.max_reqs_per_pass == 32u);
@@ -316,11 +316,11 @@ static void test_dynamic_k_governor_integration() {
     std::set<uint64_t> seen;
     for (int step = 0; step < 3; ++step) {
         auto batch = all_48;
-        slice_tp2_subpass_batch(batch, d_over.max_reqs_per_pass, rr_cursor);
+        slice_nvme_offload_subpass_batch(batch, d_over.max_reqs_per_pass, rr_cursor);
         CHECK(batch.size() == 32u);
         std::set<uint64_t> uniq(batch.begin(), batch.end());
         CHECK(uniq.size() == 32u); // zero duplicates within a sub-pass
-        const auto d_sub = plan_tp2_dynamic_k_step(
+        const auto d_sub = plan_nvme_offload_dynamic_k_step(
             gov_r0, static_cast<uint32_t>(batch.size()), 5u, 0.05f, 192u);
         CHECK(!d_sub.needs_scratch_subpass);
         CHECK(d_sub.verify_rows_m * ds41::tp2::kTopK <= 192u);
@@ -330,18 +330,18 @@ static void test_dynamic_k_governor_integration() {
 
     // 5) Step-up cooldown advances cleanly via observe_step(0, 0, accepted, proposed)
     ds41::tp2::DynamicKGovernor gov_hyst(cfg);
-    const auto h0 = plan_tp2_dynamic_k_step(gov_hyst, 4u, 5u, 0.005f, 192u);
-    const auto h1 = plan_tp2_dynamic_k_step(gov_hyst, 4u, 5u, 0.30f, 192u);
+    const auto h0 = plan_nvme_offload_dynamic_k_step(gov_hyst, 4u, 5u, 0.005f, 192u);
+    const auto h1 = plan_nvme_offload_dynamic_k_step(gov_hyst, 4u, 5u, 0.30f, 192u);
     CHECK(h1.chosen_k < h0.chosen_k);
     // Immediately after drop, cooldown blocks stepping back up even if miss rate drops
-    const auto h2 = plan_tp2_dynamic_k_step(gov_hyst, 4u, 5u, 0.005f, 192u);
+    const auto h2 = plan_nvme_offload_dynamic_k_step(gov_hyst, 4u, 5u, 0.005f, 192u);
     CHECK(h2.chosen_k == h1.chosen_k);
     CHECK(h2.held_by_hysteresis);
     // Advance cooldown steps via observe_step(0, 0, acc, prop)
     for (uint32_t s = 0u; s < cfg.step_up_cooldown_steps + 1u; ++s) {
         gov_hyst.observe_step(0ULL, 0ULL, 4u, 4u);
     }
-    const auto h3 = plan_tp2_dynamic_k_step(gov_hyst, 4u, 5u, 0.005f, 192u);
+    const auto h3 = plan_nvme_offload_dynamic_k_step(gov_hyst, 4u, 5u, 0.005f, 192u);
     CHECK(h3.chosen_k > h1.chosen_k);
 
     ++g_pass;
@@ -399,7 +399,7 @@ static void test_rank_symmetric_post_step_fault_vote() {
         CHECK(r[0].produced_tokens.empty());
     }
 
-    // Case 4: Rank 1 forward_tokens returned false even before tp2_is_faulted() set -> symmetric fail-closed!
+    // Case 4: Rank 1 forward_tokens returned false even before nvme_offload_is_faulted() set -> symmetric fail-closed!
     {
         auto r = make_pair();
         CHECK(!run_symmetric_post_step_fault_vote(r[0], r[1], true, false, true));
@@ -639,7 +639,7 @@ static void test_expb_preflight_and_engine_wiring() {
         dcfg.min_layer_cap = 192u;
         dcfg.init_p_cold   = 0.02;
         ds41::tp2::DynamicKGovernor gov(dcfg);
-        (void)plan_tp2_dynamic_k_step(gov, 1u, 6u, -1.0f, 192u);
+        (void)plan_nvme_offload_dynamic_k_step(gov, 1u, 6u, -1.0f, 192u);
         CHECK(std::fabs(gov.p_cold_ewma() - 0.02) < 1e-9);
     }
 
@@ -654,27 +654,31 @@ static void test_expb_preflight_and_engine_wiring() {
 
     CHECK(s09.find("ds41_tp2_dynamic_k.hpp") != std::string::npos);
     CHECK(s09.find("DynamicKGovernor tp2_dynamic_k") != std::string::npos);
-    CHECK(s10.find("is_tp2_offload()") != std::string::npos);
-    CHECK(s10.find("tp2_is_faulted()") != std::string::npos);
-    CHECK(s10.find("tp2_on_step_complete(") != std::string::npos);
+    CHECK(s10.find("is_nvme_offload()") != std::string::npos);
+    CHECK(s10.find("nvme_offload_is_faulted()") != std::string::npos);
+    CHECK(s10.find("nvme_offload_on_step_complete(") != std::string::npos);
     CHECK(s10.find("vote_all_ranks(") != std::string::npos);
     CHECK(s10b.find("tp2_set_decode_active(true)") != std::string::npos);
     CHECK(s10b.find("tp2_set_decode_active(false)") != std::string::npos);
-    CHECK(s10b.find("nvme_kv_sync_tp2_decode_pause_locked") != std::string::npos);
+    CHECK(s10b.find("nvme_kv_sync_offload_decode_pause_locked") != std::string::npos);
     CHECK(s11.find("Tp2DecodeActiveScopeGuard") != std::string::npos);
-    CHECK(s11.find("tp2_post_step_fault_vote_locked") != std::string::npos);
+    CHECK(s11.find("nvme_offload_fault_vote_locked") != std::string::npos);
     CHECK(s12.find("tp2_ewma_cold_miss_rate()") != std::string::npos);
     CHECK(s12.find("tp2_min_layer_cap()") != std::string::npos);
-    CHECK(s12.find("plan_tp2_dynamic_k_step(") != std::string::npos);
-    CHECK(s12.find("slice_tp2_subpass_batch(") != std::string::npos);
+    CHECK(s12.find("plan_nvme_offload_dynamic_k_step(") != std::string::npos);
+    CHECK(s12.find("slice_nvme_offload_subpass_batch(") != std::string::npos);
     CHECK(s12.find("Tp2DecodeActiveScopeGuard") != std::string::npos);
-    CHECK(s12.find("tp2_post_step_fault_vote_locked") != std::string::npos);
+    CHECK(s12.find("nvme_offload_fault_vote_locked") != std::string::npos);
     CHECK(s14.find("tp2_residency_digest_u64()") != std::string::npos);
     CHECK(s14.find("apply_tp2_residency_startup_agreement") != std::string::npos);
     CHECK(s14.find("resolve_tp2_experts_bin_path") != std::string::npos);
     CHECK(s14.find("fcfg.tp2_experts_bin_path") != std::string::npos);
-    CHECK(s14.find("tp2_post_step_fault_vote_locked") != std::string::npos);
-    CHECK(s14.find("ds41-fast-sm121a-v0.6-tp2") != std::string::npos);
+    CHECK(s14.find("nvme_offload_fault_vote_locked") != std::string::npos);
+    CHECK(s14.find("tp_topo.engine_name") != std::string::npos);
+    CHECK(std::strcmp(ds41::tp::TpTopologySpec::for_world(1).engine_name, "ds41-fast-sm121a-v0.6-tp1") == 0);
+    CHECK(std::strcmp(ds41::tp::TpTopologySpec::for_world(2).engine_name, "ds41-fast-sm121a-v0.6-tp2") == 0);
+    CHECK(std::strcmp(ds41::tp::TpTopologySpec::for_world(3).engine_name, "ds41-fast-sm121a-v0.6-tp3") == 0);
+    CHECK(std::strcmp(ds41::tp::TpTopologySpec::for_world(4).engine_name, "ds41-fast-sm121a-v0.6-tp4") == 0);
     CHECK(sh.find("rank$RANK.experts.bin") != std::string::npos);
     CHECK(sh.find("DS41EXPB") != std::string::npos);
 

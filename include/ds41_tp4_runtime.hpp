@@ -31,6 +31,7 @@
 // ============================================================================
 
 #include "ds41_gb10_display_carveout.hpp"
+#include "ds41_nvme_offload_spec.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_experts_format.hpp"
@@ -49,7 +50,7 @@
 
 namespace ds41::runtime::tp2_stage_a {
 
-inline constexpr uint32_t kDefaultAvgCap                = 267u; // ~69.5% residency across 40 layers (~93.9 GiB)
+inline constexpr uint32_t kDefaultAvgCap                = ds41::tp::NvmeOffloadSpec::for_world(2).default_avg_cap; // 267: ~69.5% residency (~93.9 GiB)
 inline constexpr uint32_t kDefaultPrefillBankSlots      = 16u;  // Stage A default (2 x 16 x 9 MiB = 288 MiB)
 inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // 2 x 8 x 9 MiB = 144 MiB (reclaims 144 MiB)
 inline constexpr uint32_t kDefaultModeAStagingSlots     = 64u;  // 64 x 9 MiB = 576 MiB (covers M<=10 worst-case 60 misses: all C=1 + c1_opt_tree!)
@@ -82,22 +83,29 @@ inline std::string resolve_tp2_experts_bin_path(
 }
 
 // Missing in-pack routed experts (`layers.{L}.ffn.experts.*`) are permitted ONLY on
-// WORLD=2 when external `rank{r}.experts.bin` offload is active; W=3/W=4 stay fail-closed.
+// NVMe-offload worlds (`W <= 2`) when external `rank{r}.experts.bin` offload is active;
+// W=3 and W=4 stay strictly fail-closed.
 inline constexpr bool allow_missing_pack_routed_experts(
     int world_size,
-    bool tp2_offload_active
+    bool offload_active
 ) noexcept {
-    return (world_size == 2) && tp2_offload_active;
+    return ds41::tp::uses_nvme_offload(world_size) && offload_active;
 }
 
-// Stage A MVP runs TP=2 NVMe offload decode eager by default unless `DS41_TP2_CUDA_GRAPH=1`
-// is explicitly set; W=3 and W=4 keep `base_enabled` untouched.
+// Average cap when DS41_TP2_AVG_CAP is not set (130 at W=1, 267 at W=2). The launcher sets that variable.
+inline constexpr uint32_t resolve_offload_default_avg_cap(int world_size) noexcept {
+    const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
+    return spec.active ? spec.default_avg_cap : kDefaultAvgCap;
+}
+
+// NVMe offload (W <= 2) decodes eagerly unless `DS41_TP2_CUDA_GRAPH=1` is set; W=3 and W=4 keep `base_enabled`
+// untouched. The `DS41_TP2_*` variables predate TP=1 and apply to both offload worlds.
 inline bool effective_cuda_graph_enabled(
     bool base_enabled,
-    bool tp2_offload_active,
+    bool nvme_offload_active,
     const char* tp2_graph_env = nullptr
 ) noexcept {
-    if (!tp2_offload_active) return base_enabled;
+    if (!nvme_offload_active) return base_enabled;
     if (!base_enabled) return false;
     return (tp2_graph_env != nullptr && tp2_graph_env[0] != '\0' && std::atoi(tp2_graph_env) != 0);
 }
@@ -204,11 +212,15 @@ inline uint64_t plan_carveout_resident_bytes(
     return backed;
 }
 
+// A prefill bank is one registered slab, so it holds at most the slab split of its stride: 112 slots at 9 MiB, 56 at
+// 18 MiB.
 inline uint32_t resolve_tp2_prefill_bank_slots(
     const char* env_slots = nullptr,
-    uint32_t default_slots = kDefaultPrefillBankSlots
+    uint32_t default_slots = kDefaultPrefillBankSlots,
+    uint64_t slot_bytes = ds41::tp2::kExpertSlotBytes
 ) noexcept {
-    return resolve_clamped_u32_env(env_slots, default_slots, 1u, ds41::tp2::kSlabSplitSlots);
+    const uint32_t max_slots = std::max(1u, ds41::tp2::expert_slab_layout(slot_bytes).split_slots);
+    return resolve_clamped_u32_env(env_slots, default_slots, 1u, max_slots);
 }
 
 inline uint32_t resolve_tp2_staging_slots(
@@ -220,11 +232,17 @@ inline uint32_t resolve_tp2_staging_slots(
 
 inline uint32_t resolve_tp2_staging_slots_for_mode(
     ds41::tp2::PoolBackingMode mode,
-    const char* env_slots = nullptr
+    const char* env_slots = nullptr,
+    int world_size = 2
 ) noexcept {
     if (mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) {
-        return resolve_clamped_u32_env(
-            env_slots, kDefaultModeAStagingSlots, kMinModeAStagingSlots, kMaxModeAStagingSlots);
+        const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
+        const uint32_t def_slots = spec.active ? spec.default_staging_slots : kDefaultModeAStagingSlots;
+        // The ring is one registered slab too: at 18 MiB per slot the 1 GiB limit allows 56 slots, not 96.
+        const uint32_t max_slots = spec.active
+            ? std::min(kMaxModeAStagingSlots, spec.slab_layout().split_slots)
+            : kMaxModeAStagingSlots;
+        return resolve_clamped_u32_env(env_slots, def_slots, kMinModeAStagingSlots, max_slots);
     }
     return resolve_clamped_u32_env(
         env_slots, kDefaultModeBStagingSlots, 1u, ds41::tp2::kMaxInlinePromotions);
@@ -234,15 +252,17 @@ inline bool compute_stage_a_layer_caps(
     uint32_t avg_cap,
     std::array<uint32_t, ds41::tp2::kNumLayers>& out_caps,
     uint32_t& out_min_cap,
-    uint32_t& out_max_cap
+    uint32_t& out_max_cap,
+    uint32_t min_layer_cap = ds41::tp2_budget::kTp2MinLayerCap
 ) noexcept {
     out_caps.fill(0u);
     out_min_cap = 0u;
     out_max_cap = 0u;
     if (avg_cap == 0u || avg_cap > ds41::tp2::kNumExperts) return false;
     const uint32_t total_slots = avg_cap * ds41::tp2::kNumLayers;
-    const uint32_t floor_cap = (avg_cap >= ds41::tp2_budget::kTp2MinLayerCap)
-        ? ds41::tp2_budget::kTp2MinLayerCap
+    const uint32_t eff_min = std::max<uint32_t>(1u, min_layer_cap);
+    const uint32_t floor_cap = (avg_cap >= eff_min)
+        ? eff_min
         : std::max<uint32_t>(1u, avg_cap);
     if (!ds41::tp2_budget::compute_nonuniform_layer_caps(
             total_slots, ds41::tp2_budget::default_1214_entropy_weights(), out_caps, floor_cap)) {
@@ -293,7 +313,7 @@ inline bool check_tp2_mem_budget(
     if (rec > ds41::tp2::kNumExperts) rec = ds41::tp2::kNumExperts;
     if (out_recommended_avg_cap) *out_recommended_avg_cap = rec;
     if (err_out) {
-        *err_out = "TP=2 NVMe offload RAM budget exceeded: MemAvailable=" + std::to_string(avail_mib) +
+        *err_out = "NVMe offload RAM budget exceeded: MemAvailable=" + std::to_string(avail_mib) +
                    " MiB < planned=" + std::to_string(need_mib) + " MiB + floor=" + std::to_string(floor_mib) +
                    " MiB (requested avg_cap=" + std::to_string(requested_avg_cap) +
                    "; set DS41_TP2_AVG_CAP=" + std::to_string(rec) + " on ALL ranks)";
@@ -327,8 +347,9 @@ inline uint64_t compute_expb_boot_meta_digest(const ds41::tp2::Ds41ExpbIndex& id
     return h;
 }
 
-inline bool validate_expb_for_tp2_runtime(
+inline bool validate_expb_for_offload_runtime(
     const ds41::tp2::Ds41ExpbIndex& idx,
+    int expected_world_size,
     int expected_rank,
     std::string* err_out = nullptr
 ) {
@@ -336,8 +357,13 @@ inline bool validate_expb_for_tp2_runtime(
         if (err_out) *err_out = "DS41EXPB index invalid";
         return false;
     }
-    if (idx.hdr.world_size != 2u) {
-        if (err_out) *err_out = "DS41EXPB world_size mismatch (expected 2)";
+    const auto spec = ds41::tp::NvmeOffloadSpec::for_world(expected_world_size);
+    if (!spec.active) {
+        if (err_out) *err_out = "DS41EXPB offload unsupported for world_size=" + std::to_string(expected_world_size);
+        return false;
+    }
+    if (idx.hdr.world_size != static_cast<uint32_t>(expected_world_size)) {
+        if (err_out) *err_out = "DS41EXPB world_size mismatch (expected " + std::to_string(expected_world_size) + ")";
         return false;
     }
     if (idx.hdr.rank != static_cast<uint32_t>(expected_rank)) {
@@ -346,16 +372,30 @@ inline bool validate_expb_for_tp2_runtime(
     }
     if (idx.hdr.num_layers != ds41::tp2::kNumLayers ||
         idx.hdr.experts_per_layer != ds41::tp2::kNumExperts ||
-        idx.hdr.hidden_size != 5120u ||
-        idx.hdr.inter_rank != 1152u) {
-        if (err_out) *err_out = "DS41EXPB geometry mismatch (expected 40L x 384E x H=5120 x I=1152)";
+        idx.hdr.hidden_size != static_cast<uint32_t>(ds41::kHiddenSize) ||
+        idx.hdr.inter_rank != static_cast<uint32_t>(spec.inter_per_rank)) {
+        if (err_out) {
+            *err_out = "DS41EXPB geometry mismatch (expected 40L x 384E x H=5120 x I=" +
+                       std::to_string(spec.inter_per_rank) + ")";
+        }
         return false;
     }
-    if (idx.hdr.blob_stride_bytes != ds41::tp2::kExpertSlotBytes) {
-        if (err_out) *err_out = "DS41EXPB blob_stride_bytes mismatch (expected 9.000 MiB)";
+    if (idx.hdr.blob_stride_bytes != spec.slot_bytes) {
+        if (err_out) {
+            *err_out = "DS41EXPB blob_stride_bytes mismatch (expected " +
+                       std::to_string(spec.slot_bytes >> 20) + ".000 MiB)";
+        }
         return false;
     }
     return true;
+}
+
+inline bool validate_expb_for_tp2_runtime(
+    const ds41::tp2::Ds41ExpbIndex& idx,
+    int expected_rank,
+    std::string* err_out = nullptr
+) {
+    return validate_expb_for_offload_runtime(idx, 2, expected_rank, err_out);
 }
 
 struct Tp2EwmaTracker {
@@ -439,30 +479,31 @@ inline bool build_mode_a_registered_buffers(
     return ds41::tp2::validate_registered_buffers(out_bufs);
 }
 
-// Populates Mode A (`HybridCudaMallocHostNuma`) initial resident experts (`disk_slot < cap[L]`)
-// by reading batches (`<= demand_staging_slots`) into `demand_staging_base` via `io_uring`,
-// copying each slot to its `cudaMalloc` / carve-out resident destination via `copy_to_resident`
-// (`cudaMemcpyHostToDevice` on GPU or `std::memcpy` in host-only unit tests), publishing
-// `hot_slot_ptrs` in `Tp2SplitSlotTable`, and computing the exact lockstep startup digest!
-template <typename CopyToResidentFn>
-inline bool preload_mode_a_residency_from_expb(
+// Shared canonical preload helper for Mode A (staging -> H2D copy) and Mode B (direct VMM):
+// reads initial resident experts (`disk_slot < cap[L]`) in deterministic lockstep order via
+// `io_uring`, commits each slot to its resident pointer, publishes `hot_slot_ptrs`, fences
+// ARM64 C2C visibility, and computes the exact startup residency digest.
+template <typename ReadDstFn, typename BufIdxFn, typename CommitSlotFn>
+inline bool preload_residency_from_expb(
     const ds41::tp2::Ds41ExpbIndex& expb_idx,
     const std::array<uint32_t, ds41::tp2::kNumLayers>& layer_caps,
     uint32_t prefill_chunk_m,
+    ds41::tp2::PoolBackingMode expected_mode,
+    uint32_t max_batch,
     ds41::tp2::Tp2NvmeUringEngine& uring,
     const ds41::tp2::Tp2PoolBacking& backing,
     ds41::tp2::Tp2SplitSlotTable& split_table,
     ds41::tp2::Tp2ExpertCacheDir& cache_dir,
     uint64_t& out_residency_digest_u64,
-    CopyToResidentFn&& copy_to_resident,
+    ReadDstFn&& read_dst_fn,
+    BufIdxFn&& buf_idx_fn,
+    CommitSlotFn&& commit_slot_fn,
     std::string* err_out = nullptr
 ) {
     out_residency_digest_u64 = 0ULL;
-    if (!expb_idx.valid() ||
-        backing.mode != ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma ||
-        !backing.demand_staging_base ||
-        backing.demand_staging_slots == 0u) {
-        if (err_out) *err_out = "invalid Mode A preload arguments";
+    if (!expb_idx.valid() || backing.mode != expected_mode || max_batch == 0u ||
+        backing.slot_bytes != expb_idx.hdr.blob_stride_bytes) {
+        if (err_out) *err_out = "invalid NVMe residency preload arguments";
         return false;
     }
 
@@ -471,19 +512,20 @@ inline bool preload_mode_a_residency_from_expb(
     ccfg.explicit_layer_caps     = layer_caps;
     ccfg.nonuniform_caps         = true;
     ccfg.policy                  = ds41::tp2::EvictionPolicy::DecayingLfu;
-    ccfg.backing_mode            = ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma;
+    ccfg.backing_mode            = expected_mode;
     ccfg.prefill_chunk_m         = prefill_chunk_m;
+    ccfg.world_size              = expb_idx.hdr.world_size;
     ccfg.expert_slot_bytes       = expb_idx.hdr.blob_stride_bytes;
     ccfg.boot_meta_digest        = compute_expb_boot_meta_digest(expb_idx);
 
     if (!cache_dir.init_from_expb(ccfg, expb_idx)) {
-        if (err_out) *err_out = "Tp2ExpertCacheDir::init_from_expb failed (Mode A)";
+        if (err_out) *err_out = "Tp2ExpertCacheDir::init_from_expb failed";
         return false;
     }
 
     split_table.clear();
-    const uint32_t max_batch = std::min<uint32_t>(backing.demand_staging_slots, 16u);
     std::vector<ds41::tp2::ExpertReadOp> ops(max_batch);
+    const size_t slot_bytes = static_cast<size_t>(expb_idx.hdr.blob_stride_bytes);
 
     for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
         const uint32_t cap = cache_dir.layer_cap(l);
@@ -492,29 +534,28 @@ inline bool preload_mode_a_residency_from_expb(
             for (uint32_t i = 0u; i < batch; ++i) {
                 const uint32_t slot = s + i;
                 const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
-                uint8_t* stage_dst  = backing.demand_staging_ptr(i);
+                uint8_t* read_dst   = read_dst_fn(l, slot, i);
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
-                if (!stage_dst || !res_dst || eid >= ds41::tp2::kNumExperts) {
-                    if (err_out) *err_out = "Mode A staging or resident slot pointer missing during preload";
+                if (!read_dst || !res_dst || eid >= ds41::tp2::kNumExperts) {
+                    if (err_out) *err_out = "staging or resident slot pointer missing during preload";
                     return false;
                 }
                 ops[i].file_offset = expb_idx.byte_offset_of[l][eid];
-                ops[i].dst         = stage_dst;
-                ops[i].byte_len    = static_cast<uint32_t>(expb_idx.hdr.blob_stride_bytes);
-                ops[i].buf_index   = backing.demand_staging_buf_idx;
+                ops[i].dst         = read_dst;
+                ops[i].byte_len    = static_cast<uint32_t>(slot_bytes);
+                ops[i].buf_index   = buf_idx_fn(l, slot, i);
                 ops[i].slot_tag    = slot;
             }
             if (!uring.read_experts_sync(ops.data(), batch, ds41::tp2::IoPriority::DemandMiss)) {
-                if (err_out) *err_out = "Mode A initial NVMe expert preload read failed";
+                if (err_out) *err_out = "initial NVMe expert preload read failed";
                 return false;
             }
             for (uint32_t i = 0u; i < batch; ++i) {
-                const uint32_t slot    = s + i;
-                const uint16_t eid     = expb_idx.eid_of_disk_slot[l][slot];
-                uint8_t*       res_dst = backing.resident_slot_ptr(l, slot);
-                const uint8_t* stg_src = backing.demand_staging_ptr(i);
-                if (!copy_to_resident(res_dst, stg_src, static_cast<size_t>(expb_idx.hdr.blob_stride_bytes))) {
-                    if (err_out) *err_out = "Mode A host-to-device preload copy failed";
+                const uint32_t slot = s + i;
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
+                if (!commit_slot_fn(res_dst, static_cast<const uint8_t*>(ops[i].dst), slot_bytes)) {
+                    if (err_out) *err_out = "preload slot commit/copy failed";
                     return false;
                 }
                 split_table.publish_hot(l, eid, res_dst, static_cast<int32_t>(slot));
@@ -528,25 +569,68 @@ inline bool preload_mode_a_residency_from_expb(
     return out_residency_digest_u64 != 0ULL;
 }
 
-// Builds the fixed-buffer registration list for Mode B (`DirectHostNumaVmm`):
-//   - [0 .. 159]: resident sub-slabs `4 * L + k` (or 4 KiB pad for unused sub-slabs)
-//   - [160]: demand staging ring
-//   - [161]: 4 KiB mod-8 dummy pad buffer
-inline constexpr uint16_t kModeBStagingBufIdx = static_cast<uint16_t>(
-    ds41::tp2::kNumLayers * ds41::tp2::kSlabsPerLayer); // 160
-inline constexpr uint16_t kModeBPadBufIdx     = static_cast<uint16_t>(kModeBStagingBufIdx + 1u); // 161
+// Mode A (`HybridCudaMallocHostNuma`) preload: reads into demand staging, copies to cudaMalloc/carve-out.
+template <typename CopyToResidentFn>
+inline bool preload_mode_a_residency_from_expb(
+    const ds41::tp2::Ds41ExpbIndex& expb_idx,
+    const std::array<uint32_t, ds41::tp2::kNumLayers>& layer_caps,
+    uint32_t prefill_chunk_m,
+    ds41::tp2::Tp2NvmeUringEngine& uring,
+    const ds41::tp2::Tp2PoolBacking& backing,
+    ds41::tp2::Tp2SplitSlotTable& split_table,
+    ds41::tp2::Tp2ExpertCacheDir& cache_dir,
+    uint64_t& out_residency_digest_u64,
+    CopyToResidentFn&& copy_to_resident,
+    std::string* err_out = nullptr
+) {
+    if (!backing.demand_staging_base || backing.demand_staging_slots == 0u) {
+        out_residency_digest_u64 = 0ULL;
+        if (err_out) *err_out = "invalid Mode A preload arguments";
+        return false;
+    }
+    const uint32_t max_batch = std::min<uint32_t>(backing.demand_staging_slots, 16u);
+    return preload_residency_from_expb(
+        expb_idx, layer_caps, prefill_chunk_m,
+        ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, max_batch,
+        uring, backing, split_table, cache_dir, out_residency_digest_u64,
+        [&](uint32_t, uint32_t, uint32_t i) noexcept { return backing.demand_staging_ptr(i); },
+        [&](uint32_t, uint32_t, uint32_t) noexcept { return backing.demand_staging_buf_idx; },
+        [&](uint8_t* res_dst, const uint8_t* stg_src, size_t bytes) {
+            return copy_to_resident(res_dst, stg_src, bytes);
+        },
+        err_out);
+}
 
+// Builds the fixed-buffer registration list for Mode B (`DirectHostNumaVmm`), with S = slabs per layer of the slot
+// stride (4 at 9 MiB, 7 at 18 MiB):
+//   - [0 .. 40*S - 1]: resident sub-slabs `S * L + k` (or 4 KiB pad for unused sub-slabs)
+//   - [40*S]:          demand staging ring       (160 at W=2, 280 at W=1)
+//   - [40*S + 1]:      4 KiB mod-8 dummy pad buf (161 at W=2, 281 at W=1)
+inline constexpr uint16_t mode_b_staging_buf_idx(uint64_t slot_bytes) noexcept {
+    return static_cast<uint16_t>(
+        ds41::tp2::kNumLayers * ds41::tp2::expert_slab_layout(slot_bytes).slabs_per_layer);
+}
+inline constexpr uint16_t mode_b_pad_buf_idx(uint64_t slot_bytes) noexcept {
+    return static_cast<uint16_t>(mode_b_staging_buf_idx(slot_bytes) + 1u);
+}
+inline constexpr uint16_t kModeBStagingBufIdx = mode_b_staging_buf_idx(ds41::tp2::kExpertSlotBytes); // W=2: 160
+inline constexpr uint16_t kModeBPadBufIdx     = mode_b_pad_buf_idx(ds41::tp2::kExpertSlotBytes);     // W=2: 161
+static_assert(kModeBStagingBufIdx == 160u && kModeBPadBufIdx == 161u, "W=2 buffer indices must not move");
+
+template <size_t N>
 inline bool build_mode_b_registered_buffers(
-    const std::array<std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kSlabsPerLayer>, ds41::tp2::kNumLayers>& resident_slabs,
+    const std::array<std::array<ds41::tp2::Tp2HostNumaSlab, N>, ds41::tp2::kNumLayers>& resident_slabs,
     const ds41::tp2::Tp2HostNumaSlab& staging_slab,
     const ds41::tp2::Tp2HostNumaSlab& pad_slab,
+    uint64_t slot_bytes,
     std::vector<ds41::tp2::RegisteredBufDesc>& out_bufs
 ) {
     out_bufs.clear();
-    if (!staging_slab || !pad_slab) return false;
-    out_bufs.reserve(static_cast<size_t>(kModeBPadBufIdx) + 1u);
+    const ds41::tp2::ExpertSlabLayout layout = ds41::tp2::expert_slab_layout(slot_bytes);
+    if (!staging_slab || !pad_slab || !layout.valid() || layout.slabs_per_layer > N) return false;
+    out_bufs.reserve(static_cast<size_t>(mode_b_pad_buf_idx(slot_bytes)) + 1u);
     for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
-        for (uint32_t k = 0u; k < ds41::tp2::kSlabsPerLayer; ++k) {
+        for (uint32_t k = 0u; k < layout.slabs_per_layer; ++k) {
             ds41::tp2::RegisteredBufDesc rb{};
             if (resident_slabs[l][k]) {
                 rb.base  = const_cast<void*>(resident_slabs[l][k].data());
@@ -565,9 +649,7 @@ inline bool build_mode_b_registered_buffers(
     return ds41::tp2::validate_registered_buffers(out_bufs);
 }
 
-// Populates Mode B initial resident experts (`disk_slot < cap[L]`) sequentially per layer
-// via `Tp2NvmeUringEngine::read_experts_sync()`, wires `Tp2SplitSlotTable`, and initializes
-// `Tp2ExpertCacheDir` in deterministic cross-rank lockstep order -> returns startup digest.
+// Mode B (`DirectHostNumaVmm`) preload: reads directly into registered resident VMM slabs.
 inline bool preload_mode_b_residency_from_expb(
     const ds41::tp2::Ds41ExpbIndex& expb_idx,
     const std::array<uint32_t, ds41::tp2::kNumLayers>& layer_caps,
@@ -579,66 +661,16 @@ inline bool preload_mode_b_residency_from_expb(
     uint64_t& out_residency_digest_u64,
     std::string* err_out = nullptr
 ) {
-    out_residency_digest_u64 = 0ULL;
-    if (!expb_idx.valid() || backing.mode != ds41::tp2::PoolBackingMode::DirectHostNumaVmm) {
-        if (err_out) *err_out = "invalid Mode B preload arguments";
-        return false;
-    }
-
-    ds41::tp2::Tp2ExpertCacheConfig ccfg{};
-    ccfg.has_explicit_layer_caps = true;
-    ccfg.explicit_layer_caps     = layer_caps;
-    ccfg.nonuniform_caps         = true;
-    ccfg.policy                  = ds41::tp2::EvictionPolicy::DecayingLfu;
-    ccfg.backing_mode            = ds41::tp2::PoolBackingMode::DirectHostNumaVmm;
-    ccfg.prefill_chunk_m         = prefill_chunk_m;
-    ccfg.expert_slot_bytes       = expb_idx.hdr.blob_stride_bytes;
-    ccfg.boot_meta_digest        = compute_expb_boot_meta_digest(expb_idx);
-
-    if (!cache_dir.init_from_expb(ccfg, expb_idx)) {
-        if (err_out) *err_out = "Tp2ExpertCacheDir::init_from_expb failed";
-        return false;
-    }
-
-    split_table.clear();
-    constexpr uint32_t kPreloadBatch = 16u;
-    std::array<ds41::tp2::ExpertReadOp, kPreloadBatch> ops{};
-
-    for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
-        const uint32_t cap = cache_dir.layer_cap(l);
-        for (uint32_t s = 0u; s < cap; ) {
-            const uint32_t batch = std::min<uint32_t>(kPreloadBatch, cap - s);
-            for (uint32_t i = 0u; i < batch; ++i) {
-                const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
-                uint8_t* dst        = backing.resident_slot_ptr(l, slot);
-                if (!dst || eid >= ds41::tp2::kNumExperts) {
-                    if (err_out) *err_out = "Mode B resident slot pointer missing during preload";
-                    return false;
-                }
-                ops[i].file_offset = expb_idx.byte_offset_of[l][eid];
-                ops[i].dst         = dst;
-                ops[i].byte_len    = static_cast<uint32_t>(expb_idx.hdr.blob_stride_bytes);
-                ops[i].buf_index   = static_cast<uint16_t>(ds41::tp2::direct_vmm_buf_index(l, slot));
-                ops[i].slot_tag    = slot;
-            }
-            if (!uring.read_experts_sync(ops.data(), batch, ds41::tp2::IoPriority::DemandMiss)) {
-                if (err_out) *err_out = "Mode B initial NVMe expert preload read failed";
-                return false;
-            }
-            for (uint32_t i = 0u; i < batch; ++i) {
-                const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
-                split_table.publish_hot(l, eid, backing.resident_slot_ptr(l, slot),
-                                        static_cast<int32_t>(slot));
-            }
-            s += batch;
-        }
-    }
-
-    ds41::tp2::abi_host_to_gpu_dma_fence();
-    out_residency_digest_u64 = cache_dir.startup_digest_u64();
-    return out_residency_digest_u64 != 0ULL;
+    return preload_residency_from_expb(
+        expb_idx, layer_caps, prefill_chunk_m,
+        ds41::tp2::PoolBackingMode::DirectHostNumaVmm, /*max_batch=*/16u,
+        uring, backing, split_table, cache_dir, out_residency_digest_u64,
+        [&](uint32_t l, uint32_t slot, uint32_t) noexcept { return backing.resident_slot_ptr(l, slot); },
+        [&](uint32_t l, uint32_t slot, uint32_t) noexcept {
+            return backing.resident_buf_index(l, slot);
+        },
+        [](uint8_t*, const uint8_t*, size_t) noexcept { return true; },
+        err_out);
 }
 
 } // namespace ds41::runtime::tp2_stage_a
@@ -1055,7 +1087,7 @@ struct LmHeadG16View {
 
     bool valid() const noexcept {
         return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
-               ds41::lmhead_g16::shard_supported_tp2(vocab_local);
+               ds41::lmhead_g16::shard_supported(vocab_local);
     }
 };
 
@@ -1157,7 +1189,7 @@ public:
     );
 
     void set_tp2_experts_bin_path(const std::string& path) { tp2_experts_bin_path_ = path; }
-    bool tp2_offload_active() const noexcept { return tp2_offload_active_; }
+    bool nvme_offload_active() const noexcept { return nvme_offload_active_; }
     const std::string& tp2_experts_bin_path() const noexcept { return tp2_experts_bin_path_; }
     bool has_checkpoint_sha256() const noexcept { return has_checkpoint_sha256_; }
     const uint8_t* checkpoint_sha256() const noexcept {
@@ -1213,13 +1245,27 @@ public:
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
     const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
     bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
-    // The planes support the BF16 head shard of a cluster of two, three, or four ranks.
+    // The planes support the canonical BF16 head shard of W in {1, 2, 3, 4}.
     bool fits_lmhead_g16() const noexcept {
         return head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
-               head_w_.cols == ds41::lmhead_g16::kHidden && ds41::lmhead_g16::shard_fits_tp2(rank_, world_size_, head_w_.rows);
+               head_w_.cols == ds41::lmhead_g16::kHidden && ds41::lmhead_g16::shard_fits(rank_, world_size_, head_w_.rows);
     }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }
+
+    // Per-instance optional memory-optimization side state (12-bit packed BF16 views,
+    // GB10 Display Carve-Out regions, lazy Vision NVMe offload flag) owned directly by
+    // this Ds41ModelWeights instance (zero process-global mutable maps!).
+    struct SideState {
+        ds41::packed_bf16::PackedBf16DeviceView                 head_packed12{};
+        ds41::packed_bf16::PackedBf16DeviceView                 embed_packed12{};
+        std::vector<void*>                                      owned_packed12_dev_ptrs;
+        std::vector<ds41::gb10_carveout::DisplayCarveoutRegion> carveout_regions;
+        bool                                                    vision_offload_active = false;
+    };
+    const ds41::packed_bf16::PackedBf16DeviceView& head_packed12() const noexcept { return side_state_.head_packed12; }
+    const ds41::packed_bf16::PackedBf16DeviceView& embed_packed12() const noexcept { return side_state_.embed_packed12; }
+    bool vision_offload_active() const noexcept { return side_state_.vision_offload_active; }
 
 private:
     bool decode_or_bind_fp8(
@@ -1276,10 +1322,11 @@ private:
     // Owned GPU buffers ONLY for decoded tiny dense FP8 scales and expert pointer/offset tables
     std::vector<void*> owned_gpu_allocs_;
     void* registered_host_slab_ = nullptr;
-    bool tp2_offload_active_ = false;
+    bool nvme_offload_active_ = false;
     std::string tp2_experts_bin_path_;
     bool has_checkpoint_sha256_ = false;
     std::array<uint8_t, 32> checkpoint_sha256_{};
+    SideState side_state_{};
 };
 
 // ============================================================================
@@ -2089,7 +2136,7 @@ struct ForwardConfig {
     bool run_embed       = true;
     bool run_lm_head     = true;
     uint64_t min_free_ram_mib = kHardMinFreeRamMiB; // wired from Ds41LoadConfig::min_free_ram_mib (clamped >= 3072)
-    std::string tp2_experts_bin_path;               // optional override for WORLD=2 rank{r}.experts.bin
+    std::string tp2_experts_bin_path;               // optional override of rank{r}.experts.bin (W <= 2)
 };
 
 struct ForwardBatchMeta {
@@ -2341,10 +2388,10 @@ public:
     uint64_t cublaslt_startup_tag() const noexcept { return cublaslt_startup_tag_; }
     uint64_t prefill_transport_hw_digest() const noexcept;
 
-    // WORLD=2 Stage A NVMe Expert Offload public contract (for src/engine/)
-    bool is_tp2_offload() const noexcept { return tp2_offload_active_; }
+    // NVMe expert offload of W <= 2: public contract for src/engine/
+    bool is_nvme_offload() const noexcept { return nvme_offload_active_; }
     uint64_t tp2_residency_digest_u64() const noexcept { return tp2_residency_digest_u64_; }
-    bool tp2_is_faulted() const noexcept {
+    bool nvme_offload_is_faulted() const noexcept {
         return tp2_stage_a::check_tp2_faulted(
             tp2_proxy_.is_faulted(),
             tp2_uring_.is_faulted(),
@@ -2355,25 +2402,25 @@ public:
     bool  tp2_ewma_initialized() const noexcept { return tp2_ewma_.is_initialized(); }
     float tp2_ewma_cold_miss_rate() const noexcept { return tp2_ewma_.observed_rate_or_neg1(); }
     uint32_t tp2_min_layer_cap() const noexcept {
-        return tp2_offload_active_ ? tp2_cache_dir_.min_layer_cap() : 0u;
+        return nvme_offload_active_ ? tp2_cache_dir_.min_layer_cap() : 0u;
     }
     uint32_t tp2_resolved_avg_cap() const noexcept {
-        return tp2_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
+        return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
     void tp2_set_decode_active(bool active) noexcept {
-        if (!tp2_offload_active_ || active == tp2_decode_active_flag_) return;
+        if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
         if (active) tp2_arbiter_.enter_active_decode();
         else        tp2_arbiter_.exit_active_decode();
     }
-    void tp2_on_step_complete(uint64_t step_id) noexcept {
-        if (!tp2_offload_active_) return;
+    void nvme_offload_on_step_complete(uint64_t step_id) noexcept {
+        if (!nvme_offload_active_) return;
         const auto st = tp2_proxy_.stats();
         tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses);
         if (step_id >= tp2_step_id_) tp2_step_id_ = step_id + 1ULL;
     }
     ds41::tp2::NvmeArbiter* tp2_nvme_arbiter() noexcept {
-        return tp2_offload_active_ ? &tp2_arbiter_ : nullptr;
+        return nvme_offload_active_ ? &tp2_arbiter_ : nullptr;
     }
 #ifdef DS41_TEST_HOOKS
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
@@ -5073,11 +5120,13 @@ private:
         return true;
     }
 
-    // WORLD=2 NVMe Expert Offload (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
-    bool init_tp2_nvme_offload(std::string* err_out);
-    void destroy_tp2_nvme_offload(bool preserve_gpu_bufs) noexcept;
+    // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
+    bool init_nvme_offload(std::string* err_out);
+    void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
-    bool run_tp2_offload_moe_routed(
+    // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
+    void poison_nvme_offload() noexcept;
+    bool run_nvme_offload_moe_routed(
         int layer_id,
         int M,
         int H,
@@ -5096,7 +5145,7 @@ private:
     );
 
     bool tp2_decode_split_eligible(int M) const noexcept {
-        if (!tp2_offload_active_ || M <= 0 || M > tp2_partials_max_m_) return false;
+        if (!nvme_offload_active_ || M <= 0 || M > tp2_partials_max_m_) return false;
         if (static_cast<uint64_t>(M) * 6ULL > static_cast<uint64_t>(tp2_cache_dir_.min_layer_cap())) {
             return false;
         }
@@ -5119,7 +5168,7 @@ private:
         return true;
     }
 
-    bool     tp2_offload_active_         = false;
+    bool     nvme_offload_active_         = false;
     bool     tp2_decode_active_flag_     = false;
     bool     tp2_lm_handoff_l20_active_  = false;
     bool     tp2_pf_prestream_valid_     = false;
@@ -5145,7 +5194,7 @@ private:
     ds41::tp2::Ds41ExpbIndex tp2_expb_index_{};
     std::vector<uint64_t>    tp2_expb_byte_offsets_;
     std::vector<uint32_t>    tp2_expb_disk_slots_;
-    std::array<std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kSlabsPerLayer>, kNumLayers> tp2_resident_slabs_{};
+    std::array<std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kMaxSlabsPerLayer>, kNumLayers> tp2_resident_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_staging_slab_{};
     std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kPrefillScratchBanks> tp2_prefill_bank_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};

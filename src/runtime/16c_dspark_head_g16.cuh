@@ -357,7 +357,7 @@ struct Head {
     bool valid() const noexcept {
         const int vl = effective_vocab();
         return coarse != nullptr && row_scale != nullptr && cand != nullptr && packed.bits == 7 &&
-               g16::shard_supported_tp2(vl) && static_cast<int>(packed.rows) == vl &&
+               g16::shard_supported(vl) && static_cast<int>(packed.rows) == vl &&
                packed.cols == K && packed.tiles != nullptr && packed.low != nullptr && packed.seventh != nullptr &&
                packed.patches != nullptr;
     }
@@ -390,7 +390,7 @@ inline cudaError_t launch_shard(
 inline cudaError_t launch(const Head& h, const __nv_bfloat16* x, float* Y, int rows, cudaStream_t stream, int cap = -1) {
     if (cap < 0) cap = dg::refine_cap(rows);
     const int vl = h.effective_vocab();
-    if (!h.valid() || x == nullptr || Y == nullptr || !dg::can_launch_vocab(rows, vl, K) || cap > dg::kMaxCap || cap % 8 != 0 ||
+    if (!h.valid() || x == nullptr || Y == nullptr || !dg::can_launch(rows, vl, K) || cap > dg::kMaxCap || cap % 8 != 0 ||
         (reinterpret_cast<uintptr_t>(x) & 15u) != 0u) return cudaErrorInvalidValue;
     return vl == V ? launch_shard(h, x, Y, rows, stream, cap) : launch_shard(h, x, Y, rows, stream, cap, vl);
 }

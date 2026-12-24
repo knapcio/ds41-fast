@@ -701,7 +701,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Credits: NVIDIA/Flare (`packed-prefill-design.md`, PR #153) & Robert Hattala (`TF_DS_PACK_PREFILL`).
     const ds41::packed_prefill::PackedShortPrefillPlanner tp2_packed_planner(slice.cfg.packed_short);
     const bool tp2_packed_short_active =
-        slice.cfg.packed_short.enabled && (tp2_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
+        slice.cfg.packed_short.enabled && (nvme_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
     const int32_t eff_pf_short_thresh = tp2_packed_short_active
         ? std::max<int32_t>(pf_short_thresh, slice.cfg.packed_short.max_prompt_tokens)
         : pf_short_thresh;
@@ -1183,11 +1183,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 auto tf = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 engine->step_committed_mutation = true;
                 r.resume_first_chunk = 0;
-                nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+                nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
                 const bool pf_p32k_ok = engine->tp4_runtime.forward_tokens_paired_32k(
                         slot_ids.data(), token_ids.data(), positions.data(), M1, M2,
                         sps.data(), &fout, &ferr, prompt_total_len);
-                const bool pf_p32k_tp2_ok = tp2_post_step_fault_vote_locked(engine, pf_p32k_ok);
+                const bool pf_p32k_tp2_ok = nvme_offload_fault_vote_locked(engine, pf_p32k_ok);
                 if (!pf_p32k_tp2_ok || !pf_p32k_ok) {
                     if (!pf_p32k_ok) {
                         std::fprintf(stderr, "[ds41_engine] rank=0 prefill forward_tokens_paired_32k failed: %s\n",
@@ -1556,12 +1556,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             r.resume_first_chunk = resume_rows_left;
             r.resume_force_class = resume_rows_left > 0;
             engine->tp4_runtime.set_next_force_prefill_class(force_prefill_class);
-            nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+            nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
             ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
             const bool pf_fwd_ok = engine->tp4_runtime.forward_tokens(
                     slot_ids.data(), token_ids.data(), positions.data(), chunk,
                     sps.data(), &fout, nullptr, nullptr, &ferr, prompt_total_len);
-            const bool pf_tp2_ok = tp2_post_step_fault_vote_locked(engine, pf_fwd_ok);
+            const bool pf_tp2_ok = nvme_offload_fault_vote_locked(engine, pf_fwd_ok);
             if (!pf_tp2_ok || !pf_fwd_ok) {
                 if (engine->profile_ops_enabled) engine->tp4_runtime.set_op_profiler(nullptr);
                 if (!pf_fwd_ok) {
@@ -1749,12 +1749,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         std::string ferr;
         auto tf = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         engine->step_committed_mutation = true;
-        nvme_kv_sync_tp2_decode_pause_locked(engine, /*in_decode_step=*/false);
+        nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
         ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
         const bool bpf_fwd_ok = engine->tp4_runtime.forward_tokens(
                 slot_ids.data(), token_ids.data(), positions.data(), total_M,
                 sps.data(), &fout, nullptr, nullptr, &ferr, prompt_total_len);
-        const bool bpf_tp2_ok = tp2_post_step_fault_vote_locked(engine, bpf_fwd_ok);
+        const bool bpf_tp2_ok = nvme_offload_fault_vote_locked(engine, bpf_fwd_ok);
         if (!bpf_tp2_ok || !bpf_fwd_ok) {
             if (!bpf_fwd_ok) {
                 std::fprintf(stderr, "[ds41_engine] rank=0 batched prefill (slices=%zu, M=%d) forward_tokens failed: %s\n",
@@ -2001,7 +2001,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     }
     // TP=2 Stage A Dynamic-K Governor: deterministically caps draft depth K and enforces
     // single-pass cache capacity (M * 6 <= min_layer_cap) via round-robin sub-pass slicing.
-    const bool tp2_gov_step = tp2_offload_active_locked(engine) && engine->tp2_dynamic_k_active;
+    const bool tp2_gov_step = nvme_offload_active_locked(engine) && engine->tp2_dynamic_k_active;
     ds41::tp2::DynamicKDecision tp2_k_dec{};
     bool tp2_force_k0 = false;
     if (tp2_gov_step && active_decode > 0) {
@@ -2009,7 +2009,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             std::max(0, std::min(engine->spec_k, ds41::runtime::kMaxSpecK)));
         const float tp2_miss_rate = engine->tp4_runtime.tp2_ewma_cold_miss_rate();
         const uint32_t tp2_min_cap = engine->tp4_runtime.tp2_min_layer_cap();
-        tp2_k_dec = plan_tp2_dynamic_k_step(
+        tp2_k_dec = plan_nvme_offload_dynamic_k_step(
             engine->tp2_dynamic_k,
             static_cast<uint32_t>(active_decode),
             tp2_req_max_k,
@@ -2017,9 +2017,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             tp2_min_cap);
         if (tp2_k_dec.needs_scratch_subpass && tp2_k_dec.max_reqs_per_pass > 0u &&
             static_cast<uint32_t>(active_decode) > tp2_k_dec.max_reqs_per_pass) {
-            slice_tp2_subpass_batch(elig_ids, tp2_k_dec.max_reqs_per_pass, engine->tp2_subpass_rr_cursor);
+            slice_nvme_offload_subpass_batch(elig_ids, tp2_k_dec.max_reqs_per_pass, engine->tp2_subpass_rr_cursor);
             active_decode = static_cast<int>(elig_ids.size());
-            tp2_k_dec = plan_tp2_dynamic_k_step(
+            tp2_k_dec = plan_nvme_offload_dynamic_k_step(
                 engine->tp2_dynamic_k,
                 static_cast<uint32_t>(active_decode),
                 tp2_req_max_k,
@@ -2157,7 +2157,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         d_slots.data(), d_tokens.data(), d_positions.data(), M,
                         d_sps.data(), &fout, nullptr, nullptr, &ferr);
             }
-            const bool dec_tp2_ok = tp2_post_step_fault_vote_locked(engine, dec_fwd_ok);
+            const bool dec_tp2_ok = nvme_offload_fault_vote_locked(engine, dec_fwd_ok);
             if (!dec_tp2_ok || !dec_fwd_ok) {
                 if (!dec_fwd_ok) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 decode forward_tokens failed: %s\n", ferr.c_str());
@@ -5430,7 +5430,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         v_slots.data(), v_tokens.data(), v_positions.data(), total_verify_rows,
                         v_sps.data(), &fout, nullptr, nullptr, &ferr);
             }
-            const bool spec_tp2_ok = tp2_post_step_fault_vote_locked(engine, spec_fwd_ok);
+            const bool spec_tp2_ok = nvme_offload_fault_vote_locked(engine, spec_fwd_ok);
             if (!spec_tp2_ok || !spec_fwd_ok) {
                 if (!spec_fwd_ok) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 spec verify forward_tokens failed: %s\n", ferr.c_str());

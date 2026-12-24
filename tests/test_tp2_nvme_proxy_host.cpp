@@ -4,7 +4,8 @@
 //      `DS41_TP2_NVME_PIN_CPU` env override (`-1` disables, `auto`, explicit ID)
 //   2. LBA-sorting of cold `nvme_ops` in `Tp2NvmeProxy` under scrambled disk permutation
 //   3. End-to-end `Tp2NvmeProxy` `LargeRole` single-io_uring_enter W13+W2 overlap
-//      (verifying `on_w13_observed` fires BEFORE W2 CQEs finish + W2 EIO fail-closed)
+//      (verifying `on_w13_observed` fires BEFORE W2 CQEs finish + W2 EIO fail-closed),
+//      with 9 MiB slots (W=2, 6 + 3 MiB) and 18 MiB slots (W=1, 12 + 6 MiB)
 //   4. Lightweight atomic timing/volume counters in `Tp2NvmeProxy` and
 //      `PrefillColdBankController` + `DS41_TP2_PROFILE_NVME=1` summary output
 //   5. Lookahead `WouldBlock` preemption under `P0W13Guard` never poisons proxy/ring
@@ -281,18 +282,30 @@ void test_suite_2_and_3_lba_sort_overlap_and_w2_fault() {
     ::unsetenv("DS41_TP2_NVME_STRIPE_POLICY");
     ::unsetenv("DS41_TP2_NVME_PIN_CPU");
 
-    auto run_case = [&](bool inject_w2_eio) {
+    // W13/W2 block sizes are literals on purpose: 6 + 3 MiB at W=2, 12 + 6 MiB at W=1.
+    struct SlotGeom {
+        uint32_t world_size;
+        uint64_t slot_bytes;
+        uint32_t w13_bytes;
+        uint32_t w2_bytes;
+    };
+    constexpr SlotGeom kTp2Slot{2u, 9437184ULL, 6291456u, 3145728u};
+    constexpr SlotGeom kTp1Slot{1u, 18874368ULL, 12582912u, 6291456u};
+
+    auto run_case = [&](const SlotGeom& g, bool inject_w2_eio) {
         Tp2ExpertCacheConfig ccfg{};
         ccfg.avg_cap         = 8u;
         ccfg.nonuniform_caps = false;
         ccfg.explicit_pin    = 0u;
         ccfg.pin_ratio_pct   = 0u;
+        ccfg.world_size        = g.world_size;
+        ccfg.expert_slot_bytes = g.slot_bytes;
         Tp2ExpertCacheDir cache;
         PROXY_CHECK(cache.init(ccfg));
 
         Tp2HostNumaSlab res_l0, staging, pad;
-        PROXY_CHECK(res_l0.alloc(static_cast<size_t>(8u) * kExpertSlotBytes, true));
-        PROXY_CHECK(staging.alloc(static_cast<size_t>(8u) * kExpertSlotBytes, true));
+        PROXY_CHECK(res_l0.alloc(static_cast<size_t>(8u) * g.slot_bytes, true));
+        PROXY_CHECK(staging.alloc(static_cast<size_t>(8u) * g.slot_bytes, true));
         PROXY_CHECK(pad.alloc(kPageBytes, true));
 
         // Non-monotonic physical disk_slot_of permutation for layer 0 so LBA order != logical eid order!
@@ -321,7 +334,7 @@ void test_suite_2_and_3_lba_sort_overlap_and_w2_fault() {
 
         Tp2PoolBacking backing{};
         backing.mode                    = PoolBackingMode::HybridCudaMallocHostNuma;
-        backing.slot_bytes              = kExpertSlotBytes;
+        backing.slot_bytes              = g.slot_bytes;
         backing.file_data_offset        = kTmaAlignBytes;
         backing.disk_slot_of            = disk_slots.data();
         backing.resident_layer_bases[0] = res_l0.bytes_ptr();
@@ -355,7 +368,7 @@ void test_suite_2_and_3_lba_sort_overlap_and_w2_fault() {
                     const uint8_t* ptr = split_tbl->load_cold_staging_ptr_acquire(0u, eid);
                     PROXY_CHECK(ptr != nullptr);
                     const uint64_t off = backing.expert_file_offset(0u, eid);
-                    PROXY_CHECK(verify_pattern(off, ptr, static_cast<uint32_t>(kExpbTp2W13BlockBytes)));
+                    PROXY_CHECK(verify_pattern(off, ptr, g.w13_bytes));
                 }
                 b_raw->release_w2();
             },
@@ -365,6 +378,11 @@ void test_suite_2_and_3_lba_sort_overlap_and_w2_fault() {
         const auto batches = b_raw->batches();
         PROXY_CHECK(batches.size() == 1u);
         PROXY_CHECK(batches[0].size() == 8u);
+        for (size_t i = 0u; i < 4u; ++i) {
+            PROXY_CHECK(batches[0][i].len == g.w13_bytes);
+            PROXY_CHECK(batches[0][4u + i].len == g.w2_bytes);
+            PROXY_CHECK(batches[0][4u + i].file_offset == batches[0][i].file_offset + g.w13_bytes);
+        }
         for (size_t i = 1u; i < 4u; ++i) {
             PROXY_CHECK(batches[0][i - 1u].file_offset < batches[0][i].file_offset);
             PROXY_CHECK(batches[0][4u + i - 1u].file_offset < batches[0][4u + i].file_offset);
@@ -378,11 +396,11 @@ void test_suite_2_and_3_lba_sort_overlap_and_w2_fault() {
                 const uint8_t* hp = split_tbl->load_hot_ptr_acquire(0u, eid);
                 PROXY_CHECK(hp != nullptr);
                 PROXY_CHECK(verify_pattern(backing.expert_file_offset(0u, eid), hp,
-                                           static_cast<uint32_t>(kExpertSlotBytes)));
+                                           static_cast<uint32_t>(g.slot_bytes)));
             }
             const Tp2NvmeProxyStats st = proxy.stats();
             PROXY_CHECK(st.total_cold_experts_read == 4ULL);
-            PROXY_CHECK(st.total_cold_bytes_read == 4ULL * kExpertSlotBytes);
+            PROXY_CHECK(st.total_cold_bytes_read == 4ULL * g.slot_bytes);
             PROXY_CHECK(st.nvme_read_calls == 1ULL);
             PROXY_CHECK(st.total_nvme_wait_ns > 0ULL);
             PROXY_CHECK(st.total_w13_wait_ns > 0ULL);
@@ -401,8 +419,10 @@ void test_suite_2_and_3_lba_sort_overlap_and_w2_fault() {
         eng.shutdown();
     };
 
-    run_case(/*inject_w2_eio=*/false);
-    run_case(/*inject_w2_eio=*/true);
+    for (const SlotGeom& g : {kTp2Slot, kTp1Slot}) {
+        run_case(g, /*inject_w2_eio=*/false);
+        run_case(g, /*inject_w2_eio=*/true);
+    }
     std::printf("  PASS Suite 2/3\n");
 }
 

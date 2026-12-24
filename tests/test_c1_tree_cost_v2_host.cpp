@@ -637,7 +637,7 @@ void test_three_rank_prices() {
     namespace tp3 = ds41::tp3_cost;
     static_assert(ds41::tp::tp_feature_policy(2).sampled_tree && ds41::tp::tp_feature_policy(3).sampled_tree &&
                   ds41::tp::tp_feature_policy(4).sampled_tree);
-    static_assert(!ds41::tp::tp_feature_policy(1).sampled_tree);
+    static_assert(ds41::tp::tp_feature_policy(1).sampled_tree && !ds41::tp::tp_feature_policy(5).sampled_tree);
     static_assert(!ds41::tp::tp_feature_policy(3).c1_t1 && ds41::tp::tp_feature_policy(4).c1_t1);
     clear_v2_env();
     unsetenv("DS41_TP3_COST_SCALE");

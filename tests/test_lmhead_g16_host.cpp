@@ -573,20 +573,23 @@ void test_head_choice() {
     std::puts("head choice: g16 for M <= 16, INT8 above, dense for logits, off = unchanged");
 }
 
-// Which head shards have kernels, and which one a rank must have.
+// Which head shards have kernels, and which one a rank must have across W in {1, 2, 3, 4}.
 void test_shards() {
-    CHECK(g16::kVocabLocal == 32320 && g16::vocab_rows3(0) == 43104 && g16::vocab_rows3(1) == 43104 && g16::vocab_rows3(2) == 43072);
+    CHECK(g16::kVocabLocal == 32320 && g16::kVocabRows2 == 64640 && g16::kVocabRows1 == 129280);
+    CHECK(g16::vocab_rows3(0) == 43104 && g16::vocab_rows3(1) == 43104 && g16::vocab_rows3(2) == 43072);
     CHECK(g16::vocab_rows3(0) + g16::vocab_rows3(1) + g16::vocab_rows3(2) == ds41::kVocabSize);
-    for (int v : {32320, 43104, 43072}) CHECK(g16::shard_supported(v) && v % g16::kTileRows == 0);
-    for (int v : {0, -1, 8, 32312, 32328, 43064, 43080, 43096, 43112, 64640, 129280}) CHECK(!g16::shard_supported(v));
+    for (int v : {32320, 43104, 43072, 64640, 129280}) CHECK(g16::shard_supported(v) && v % g16::kTileRows == 0);
+    for (int v : {0, -1, 8, 32312, 32328, 43064, 43080, 43096, 43112, 64632, 64648, 129272}) CHECK(!g16::shard_supported(v));
     for (int r = 0; r < 4; ++r) CHECK(g16::shard_fits(r, 4, 32320) && !g16::shard_fits(r, 4, 43104) && !g16::shard_fits(r, 4, 43072));
     for (int r = 0; r < 3; ++r) {
         CHECK(g16::shard_fits(r, 3, r == 2 ? 43072 : 43104) && !g16::shard_fits(r, 3, r == 2 ? 43104 : 43072)); // not the shard of another rank
         CHECK(!g16::shard_fits(r, 3, 129280));
     }
     CHECK(!g16::shard_fits(3, 3, 43072) && !g16::shard_fits(-1, 3, 43104));
-    CHECK(!g16::shard_fits(0, 1, 129280) && !g16::shard_fits(0, 2, 64640) && !g16::shard_fits(0, 2, 43104));
-    std::puts("shards: 32,320 rows on four ranks, 43,104, 43,104 and 43,072 on three, no others");
+    for (int r = 0; r < 2; ++r) CHECK(g16::shard_fits(r, 2, 64640) && !g16::shard_fits(r, 2, 43104) && !g16::shard_fits(r, 2, 32320));
+    CHECK(!g16::shard_fits(2, 2, 64640));
+    CHECK(g16::shard_fits(0, 1, 129280) && !g16::shard_fits(1, 1, 129280) && !g16::shard_fits(0, 1, 64640));
+    std::puts("shards: canonical W=1 (129,280), W=2 (64,640), W=3 (43,104/43,072), W=4 (32,320) rows");
 }
 
 void test_memory(int rows) {

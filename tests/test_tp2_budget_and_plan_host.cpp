@@ -162,14 +162,18 @@ struct TempPathGuard {
 void test_memory_budget_and_reclamation() {
     using namespace ds41::tp2_budget;
 
-    // DS41_Z2B_MXFP8 default policy: OFF on TP=2, ON on TP=3 and TP=4
+    // DS41_Z2B_MXFP8 default policy: OFF on TP=1 and TP=2, ON on TP=3 and TP=4
+    REQ_CHECK(!resolve_z2b_mxfp8_for_world(1, nullptr));
+    REQ_CHECK(resolve_z2b_mxfp8_for_world(1, "1"));
     REQ_CHECK(!resolve_z2b_mxfp8_for_world(2, nullptr));
     REQ_CHECK(resolve_z2b_mxfp8_for_world(3, nullptr));
     REQ_CHECK(resolve_z2b_mxfp8_for_world(4, nullptr));
     REQ_CHECK(resolve_z2b_mxfp8_for_world(2, "1"));
     REQ_CHECK(!resolve_z2b_mxfp8_for_world(4, "0"));
 
-    // Wave B1 Vision offload default policy: ExternalOnDemand on TP=2 unless disabled, Replicated on TP=3/4
+    // Wave B1 Vision offload default policy: ExternalOnDemand on TP=1/2 unless disabled, Replicated on TP=3/4
+    REQ_CHECK(resolve_default_vision_mode_for_world(1, nullptr) == VisionMode::ExternalOnDemand);
+    REQ_CHECK(resolve_default_vision_mode_for_world(1, "0") == VisionMode::Replicated);
     REQ_CHECK(resolve_default_vision_mode_for_world(2, nullptr) == VisionMode::ExternalOnDemand);
     REQ_CHECK(resolve_default_vision_mode_for_world(2, "0") == VisionMode::Replicated);
     REQ_CHECK(resolve_default_vision_mode_for_world(3, nullptr) == VisionMode::Replicated);

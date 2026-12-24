@@ -1,0 +1,25 @@
+# Single Spark (TP=1 Native Lossless + NVMe Offload). Copy to cluster.conf and start with scripts/cluster_start.sh.
+# localhost, 127.0.0.1 or this machine's `hostname -s` runs without SSH. Any other host is started over SSH.
+# One rank needs no RDMA peers or verbs.
+DS41_HOSTS=(localhost)
+
+# Rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT>.
+DS41_PORT=8199
+# 16 slots supports full C=8 concurrency without queueing while keeping fixed KV buffers compact.
+DS41_MAX_SLOTS=16
+# Address space, not resident RAM: DS41_KV_VMM (on by default) maps pages on demand.
+DS41_KV_TOKENS=2097152
+# >= 320K context guarantees 256K prompts + output reserve never skip.
+DS41_MAX_MODEL_LEN=327680
+DS41_ENGRAM_SAFETY_FLOOR_MIB=3072
+DS41_MIN_FREE_MIB=3072
+DS41_PREBOOT_COMPACT=1
+DS41_HEALTH_TIMEOUT=300
+# Native Vision is ON by default; set DS41_VISION=0 for text-only serving (+211 MiB workspace saved).
+DS41_VISION=1
+
+# Keep the array on one line.
+# TP=1 launcher defaults (the engine alone would plan 130): 134 avg resident 18.0 MiB experts/layer (~94 GiB hot pool budget),
+# CUDA Graph decode, adaptive Dynamic-K & NVMe-aware dead-rows TAU, instant warm prefix continuation,
+# 384 MiB 4-way Engram cache, disable duplicate Z2B GPU copy, and cap glibc malloc arenas.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=384 DS41_TP2_AVG_CAP=134 DS41_TP2_CUDA_GRAPH=1 DS41_PREFIX_MICRO_CONT=1 DS41_Z2B_MXFP8=0 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072)

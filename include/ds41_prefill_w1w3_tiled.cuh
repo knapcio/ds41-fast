@@ -189,7 +189,7 @@ DS41_P24D_HD void emit_p43a(int ei, int rows, int begin, int total, int limit,
                             P24dWorkItem* out) noexcept {
     constexpr int NT = InterWidth / kW1W3P24dNTile;  // N panels per M tile (3@576, 4@768, 6@1152)
     constexpr int PER = 48 / NT;                     // M tiles per wave (16@576, 12@768, 8@1152)
-    static_assert(ds41::prefill_moe::has_tile_kernels(InterWidth) && InterWidth % kW1W3P24dNTile == 0 && PER * NT == 48);
+    static_assert(ds41::prefill_moe::has_tile_kernel_inst(InterWidth) && InterWidth % kW1W3P24dNTile == 0 && PER * NT == 48);
     if (rows <= 0) return;
     const int hot = total & 65535, cold = total >> 16;
     const int share = (PER * hot + (hot + cold) / 2) / (hot + cold);
@@ -1514,7 +1514,7 @@ inline void launch_prefill_moe_w1w3_p24d(
                                 : p41h::sized_main_blocks(M, n_tiles, limit);
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
     if (!work_ready) {
-        ds41::prefill_moe::with_tile_width(I_rank, [&](auto w) {
+        ds41::prefill_moe::with_tile_width_all(I_rank, [&](auto w) {
             rt_p24d_build_work_96_kernel<decltype(w)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
                 expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
                 sized, sparse_cutoff, nullptr, nullptr, nullptr, group, p43a);
@@ -1631,7 +1631,7 @@ inline cudaError_t launch_prefill_moe_w1w3_p24d_4way(
     auto* witems = static_cast<P24dWorkItem*>(d_work_items_buf);
     cudaError_t lerr = cudaSuccess;
     if (!work_ready) {
-        ds41::prefill_moe::with_tile_width(I_rank, [&](auto w) {
+        ds41::prefill_moe::with_tile_width_all(I_rank, [&](auto w) {
             rt_p24d_build_work_96_kernel<decltype(w)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
                 expert_offs, d_num_active, n_tiles, sized ? work_cap : max_work, reuse, witems, d_num_work,
                 sized, -1, nullptr, nullptr, nullptr, group, p43a);
