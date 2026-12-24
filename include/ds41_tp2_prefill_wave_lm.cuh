@@ -99,7 +99,7 @@ inline bool env_tp2_prefill_bank0_prestream() noexcept {
 
 // DS41_PREFILL_STREAM=1: the cold experts of a prefill come through one pool of slots (ds41_tp2_prefill_stream.hpp).
 inline bool env_prefill_stream() noexcept {
-    return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), false);
+    return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), true);
 }
 
 // The next layer's router on the input of this layer's experts says which experts that layer will probably use. A

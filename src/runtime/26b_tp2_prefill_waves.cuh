@@ -343,7 +343,7 @@ uint64_t Ds41Tp4Runtime::tp2_guess_bytes() noexcept {
     return kTp2GuessPairs * (sizeof(int32_t) + sizeof(float)) + 2u * kTp2GuessBlkBytes;
 }
 
-// DS41_PREFILL_STREAM=1: both banks become one pool of slots with its own reader thread.
+// DS41_PREFILL_STREAM (on): both banks become one pool of slots with its own reader thread.
 bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks) {
     ds41::tp2::PrefillStream::Config c{};
     for (uint32_t i = 0u; i < banks.slots_per_bank; ++i) {

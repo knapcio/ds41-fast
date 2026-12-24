@@ -62,6 +62,15 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Repeated benchmark prompt, 128K | 6,964&nbsp;tok/s | 8,028&nbsp;tok/s |
   | Ordinary text, 31,470 tokens | 3,847&nbsp;tok/s | 4,156&nbsp;tok/s |
 
+- **Experts as one stream (one and two Sparks, `DS41_PREFILL_STREAM=1`, on):** while the GPU computes a prompt, the SSD keeps reading. The experts of a layer go to the GPU as they arrive, and those that the next layer will probably need, according to its router on a sample of the rows, are read before that layer starts. Same output bits. Time to the first token of ordinary text (code and documentation), averages of the prompts of each size:
+
+  | Prompt | One Spark, off | One Spark, on | Two Sparks, off | Two Sparks, on |
+  | :--- | ---: | ---: | ---: | ---: |
+  | 15,000 to 18,000 tokens | 17.7&nbsp;s | 15.2&nbsp;s | 5.3&nbsp;s | 3.7&nbsp;s |
+  | 8,000 to 11,000 tokens | 13.6&nbsp;s | 12.4&nbsp;s | 3.8&nbsp;s | 2.7&nbsp;s |
+  | About 2,000 tokens | 10.7&nbsp;s | 10.1&nbsp;s | 2.8&nbsp;s | 1.9&nbsp;s |
+  | 1,000 to 1,400 tokens | 9.8&nbsp;s | 9.4&nbsp;s | 2.3&nbsp;s | 1.7&nbsp;s |
+
 - **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) and prompts next to a request that is generating run as before. Measured on one Spark:
 
   | Prompt | Chunk by chunk | Shared reads |
