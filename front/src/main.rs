@@ -5661,8 +5661,10 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
-    let mut submit_opts = ffi::Ds41SubmitOpts::default();
-    submit_opts.flags = resolved_model.glp_flag;
+    let submit_opts = ffi::Ds41SubmitOpts {
+        flags: resolved_model.glp_flag,
+        ..Default::default()
+    };
     let submit_res = if submit_opts.is_default() {
         if images.is_empty() {
             backend.submit_request(&params, prompt_ids)
@@ -6468,8 +6470,10 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
 
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let mut submit_opts = ffi::Ds41SubmitOpts::default();
-    submit_opts.flags = resolved_model.glp_flag;
+    let submit_opts = ffi::Ds41SubmitOpts {
+        flags: resolved_model.glp_flag,
+        ..Default::default()
+    };
     let submit_res = if submit_opts.is_default() {
         if images.is_empty() {
             backend.submit_request(&params, prompt_ids)

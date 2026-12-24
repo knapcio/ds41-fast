@@ -1265,8 +1265,10 @@ fn create<B: EngineBackend>(
         .resolve(request.requested_model.as_deref())
         .map_err(|msg| error("404 Not Found", "invalid_request_error", Some("model"), Some("model_not_found"), &msg))?;
     request.resolved_model = resolved_model.model_id;
-    let mut submit_opts = ffi::Ds41SubmitOpts::default();
-    submit_opts.flags = resolved_model.glp_flag;
+    let submit_opts = ffi::Ds41SubmitOpts {
+        flags: resolved_model.glp_flag,
+        ..Default::default()
+    };
     let grammar = match request.compiled_schema.take() {
         Some(schema) => {
             if !backend.grammar_enabled() {
