@@ -49,6 +49,34 @@
 namespace ds41::tp2 {
 
 // ============================================================================
+// 0. Expert demand of a verify pass, shared by both planners below
+// ============================================================================
+
+// Distinct routed experts per layer. The first row of a stream brings its six. A draft row shares most of its six with
+// the rows before it, and what an accepted row reads is needed by the next pass anyway, so it counts as 2.45.
+inline constexpr double kDraftRowExperts = 2.45;
+
+inline double expert_draws(uint32_t streams, uint32_t draft_rows) noexcept {
+    return static_cast<double>(kTopK) * streams + kDraftRowExperts * draft_rows;
+}
+
+// Hot experts per layer: about 96 of the residents take nearly all of the draws.
+inline double expected_hot_experts(double draws, double p_cold, uint32_t avg_resident_cap) noexcept {
+    const double cap   = static_cast<double>(avg_resident_cap);
+    const double n_hot = std::max(1.0, std::min(cap, 96.0));
+    return std::clamp(n_hot * (1.0 - std::exp(-(1.0 - std::clamp(p_cold, 0.0, 1.0)) * draws / n_hot)), 0.0, cap);
+}
+
+// Cold experts per layer. `p_cold` is misses over lookups, and the proxy counts one lookup per distinct expert of a
+// layer. So it applies to the distinct draws, not to six picks of every row.
+inline double expected_cold_experts(double draws, double p_cold, uint32_t avg_resident_cap) noexcept {
+    if (avg_resident_cap >= kNumExperts || !(draws > 0.0) || !(p_cold > 0.0)) return 0.0;
+    const double n_cold = static_cast<double>(kNumExperts - avg_resident_cap);
+    const double q      = std::min(p_cold, 1.0) / n_cold;
+    return q >= 1.0 ? n_cold : n_cold * (1.0 - std::pow(1.0 - q, draws));
+}
+
+// ============================================================================
 // 1. Pre-L0 Dead Verification Rows (`dead_rows_tau`) — 0-ULP & TVD=0 Proof
 // ============================================================================
 
@@ -246,7 +274,38 @@ struct KnapsackPhysics {
     double   nvme_base_lat_ms   = 0.10;
     double   overlap_efficiency = 0.90;
     bool     role_major_pipe    = true;  // W2 Role-Major W13->W2 overlap factor
+    uint32_t split_row_limit    = 0u;    // Last row count of the split decode path; 0 = no such limit
 };
+
+// Host round trip per layer on the prefill bank path: the host reads the active experts back before it starts the NVMe
+// reads. An estimate, not measured on a GB10.
+inline constexpr double kBankPathSyncMs = 0.05;
+
+inline bool past_split_limit(uint32_t rows, uint32_t split_row_limit) noexcept {
+    return split_row_limit > 0u && rows > split_row_limit;
+}
+
+// Time per layer in which the GPU waits for cold experts. On the split decode path resident experts run during the
+// reads and W2 is read behind W1/W3. A batch past `split_row_limit` takes the prefill bank path and hides nothing.
+inline double exposed_nvme_ms(
+    const KnapsackPhysics& phys, uint32_t rows, double cold_experts, double hot_moe_ms
+) noexcept {
+    const double blob_mb = static_cast<double>(phys.expert_slot_bytes) / 1e6;
+    const bool   bank    = past_split_limit(rows, phys.split_row_limit);
+    const double pipe    = (phys.role_major_pipe && !bank) ? 0.67 : 1.0;
+    const double read_ms = (cold_experts > 1e-9)
+        ? (phys.nvme_base_lat_ms + pipe * (cold_experts * blob_mb) / std::max(0.5, phys.nvme_bw_gbs))
+        : 0.0;
+    if (bank) return kBankPathSyncMs + read_ms;
+    return std::max(0.0, read_ms - std::clamp(phys.overlap_efficiency, 0.0, 1.0) * (0.07 + hot_moe_ms));
+}
+
+// Row limit for the rest of a step. A plan inside the split limit stays inside it, because the drafts added later
+// (copy chains, the C=1 tree) are not priced for the bank path.
+inline int keep_inside_split_limit(int verify_limit, uint32_t planned_rows, uint32_t split_row_limit) noexcept {
+    if (split_row_limit == 0u || past_split_limit(planned_rows, split_row_limit)) return verify_limit;
+    return std::min(verify_limit, static_cast<int>(split_row_limit));
+}
 
 struct KnapsackConfig {
     bool     enabled                 = true;
@@ -294,23 +353,6 @@ public:
         cfg_.physics.min_layer_cap    = std::clamp<uint32_t>(min_layer_cap, kTopK, kNumExperts);
     }
 
-    // Exact coupon-collector expected distinct cold experts per layer for M verify rows.
-    static double expected_cold_per_layer(
-        uint32_t verify_rows_m,
-        double ewma_p_cold,
-        uint32_t avg_resident_cap
-    ) noexcept {
-        const uint32_t n_cold = (kNumExperts > avg_resident_cap)
-                                    ? (kNumExperts - avg_resident_cap)
-                                    : 0u;
-        if (verify_rows_m == 0u || n_cold == 0u || !(ewma_p_cold > 0.0)) return 0.0;
-        const double pc = std::clamp(ewma_p_cold, 0.0, 1.0);
-        const double q = (static_cast<double>(kTopK) * pc) / static_cast<double>(n_cold);
-        if (q >= 1.0) return static_cast<double>(n_cold);
-        const double miss_prob = 1.0 - std::pow(1.0 - q, static_cast<double>(verify_rows_m));
-        return static_cast<double>(n_cold) * std::clamp(miss_prob, 0.0, 1.0);
-    }
-
     // Deterministic TP=2 NVMe-aware verify step time `ver_ms_at(M, ewma_p_cold)` (ZERO wall-clock reads!).
     static double ver_ms_at(
         uint32_t verify_rows_m,
@@ -322,35 +364,22 @@ public:
         const uint32_t m = std::max<uint32_t>(1u, verify_rows_m);
         const uint32_t c = std::max<uint32_t>(1u, active_reqs);
         const double pc = std::clamp(std::isfinite(ewma_p_cold) ? ewma_p_cold : 0.0, 0.0, 1.0);
-        const double ph = 1.0 - pc;
-        const double cold_l = expected_cold_per_layer(m, pc, phys.avg_resident_cap);
+        const double draws  = expert_draws(c, m - std::min(m, c));
+        const double cold_l = expected_cold_experts(draws, pc, phys.avg_resident_cap);
+        const double hot_l  = expected_hot_experts(draws, pc, phys.avg_resident_cap);
         if (out_cold_per_layer) *out_cold_per_layer = cold_l;
-
-        // Zipfian hot expert union across C root rows + (M - C) correlated speculative rows.
-        const double n_hot_eff = std::min<double>(static_cast<double>(phys.avg_resident_cap), 96.0);
-        const uint32_t spec_rows = (m > c) ? (m - c) : 0u;
-        const double eff_picks = ph * (6.0 * static_cast<double>(c) + 2.45 * static_cast<double>(spec_rows));
-        const double hot_l = std::clamp(
-            n_hot_eff * (1.0 - std::exp(-eff_picks / std::max(1.0, n_hot_eff))),
-            0.0, static_cast<double>(phys.avg_resident_cap));
 
         const double blob_mb = static_cast<double>(phys.expert_slot_bytes) / 1e6;
         const double dense_attn_l_ms = 0.62 + 0.008 * static_cast<double>(m);
         const double hot_moe_l_ms    = (hot_l * blob_mb) / std::max(10.0, phys.dram_bw_gbs);
         const double cold_moe_l_ms   = (cold_l * blob_mb) / std::max(10.0, phys.dram_bw_gbs);
 
-        // Role-Major W13->W2 pipelining hides ~33% of exposed NVMe latency behind W13+SwiGLU compute.
-        const double pipe_scale = phys.role_major_pipe ? 0.67 : 1.0;
-        const double nvme_l_ms = (cold_l > 1e-9)
-            ? (phys.nvme_base_lat_ms + pipe_scale * (cold_l * blob_mb) / std::max(0.5, phys.nvme_bw_gbs))
-            : 0.0;
-        const double overlap_window_ms = std::clamp(phys.overlap_efficiency, 0.0, 1.0) * (0.07 + hot_moe_l_ms);
-        double exposed_nvme_l_ms = std::max(0.0, nvme_l_ms - overlap_window_ms);
+        double exposed_nvme_l_ms = exposed_nvme_ms(phys, m, cold_l, hot_moe_l_ms);
 
         // Smooth max(rank0, rank1) NVMe tail-skew penalty on exposed NVMe time when linear cold
         // demand exceeds sustainable per-layer overlap budget (> 2.5 cold experts/layer at C>=4).
         if (c >= 4u && exposed_nvme_l_ms > 0.0) {
-            const double linear_cold_l = static_cast<double>(m) * static_cast<double>(kTopK) * pc;
+            const double linear_cold_l = draws * pc;
             if (linear_cold_l > 2.5) {
                 exposed_nvme_l_ms *= (1.0 + 0.08 * (linear_cold_l - 2.5));
             }

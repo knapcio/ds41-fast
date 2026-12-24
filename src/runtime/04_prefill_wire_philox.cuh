@@ -17,6 +17,7 @@ inline bool prefill_cublaslt_allowed() {
 #include "ds41_prefill_w2_l2reuse.cuh"
 #include "ds41_prefill_fused.cuh"
 #include "ds41_prefill_w2_dual_mb.cuh"
+#include "ds41_tp2_prefill_tma.cuh"
 #include "ds41_prefill_mhc64.cuh"
 #define DS41_PREFILL_MHC_P21B_DEFINE_KERNELS 1
 #include "ds41_prefill_mhc_direct_ag.cuh"

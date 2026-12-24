@@ -1,0 +1,169 @@
+#pragma once
+// TP=2 prefill MoE waves on the tensor-core kernels P43A (W1/W3) and P24A (W2) at expert width 1152.
+//
+// A wave covers the contiguous expert range [e_lo, e_hi) of one layer. Its experts live in resident slots, in
+// a prefill bank or in demand staging, so the per-expert tables change with every wave. Tensor maps describe an
+// address, not an expert: they are encoded once per physical slot at startup, and each wave copies the maps of
+// its experts into a table indexed by expert ID. W1 and W3 lie at the same offsets in raw and in compact slots
+// (`ds41_tp2_compact_slot.hpp`). The scale tables do not: their pointers carry the tag of the slot reference.
+//
+// W2 accumulates straight into the output. All pairs of a wave precede those of the next one in the canonical
+// slot order, so the tickets of P24A carry over from wave to wave and return to zero with slot 5.
+//
+// Host-only code. The launches are in src/runtime/26b_tp2_prefill_waves.cuh.
+
+#include "ds41_config.h"
+#include "ds41_tp2_compact_slot.hpp"
+#include "ds41_tp2_doorbell_abi.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace ds41::tp2_prefill_tma {
+
+inline constexpr int kExperts   = ds41::kNumRoutedExperts;
+inline constexpr int kInter     = 1152;                   // expert columns per rank
+inline constexpr int kW2Bands   = ds41::kHiddenSize / 256; // P24A output tiles of 256 columns
+inline constexpr int kTileRows  = 128;                    // rows of one P24A tile
+inline constexpr int kW1w3Rows  = 96;                     // rows of one P43A tile
+inline constexpr int kW1w3Cols  = 192;                    // columns of one P43A tile
+
+// DS41_TP2_PREFILL_TMA: 1 (default) = P43A + P24A, 0 = the scalar slot kernels. The output is the same.
+inline bool parse_enabled(const char* raw) noexcept {
+    return !raw || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
+}
+// The kernels exist for kInter columns only, so W=1 with 2,304 columns always uses the scalar ones.
+inline bool enabled_for(int inter_per_rank) noexcept {
+    return inter_per_rank == kInter && parse_enabled(std::getenv("DS41_TP2_PREFILL_TMA"));
+}
+
+// Storage of one CUtensorMap. Opaque here, the runtime checks size and alignment against the driver type.
+struct alignas(128) TensorMapBytes {
+    uint8_t bytes[128];
+};
+
+// Reference of an expert slot -> index over all slabs that can hold experts.
+class SlotIndex {
+public:
+    void clear() noexcept {
+        slabs_.clear();
+        total_ = 0;
+    }
+
+    // Slabs may be added in any address order. Overlaps and misaligned slabs are refused.
+    bool add_slab(const uint8_t* base, uint32_t slots, bool compact = false) {
+        if (slots == 0u) return true;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t bytes = static_cast<uintptr_t>(slots) * stride_of(compact);
+        if (!base || (lo & 15u) != 0u || lo + bytes < lo) return false;
+        const auto at = std::lower_bound(slabs_.begin(), slabs_.end(), lo,
+                                         [](const Slab& s, uintptr_t a) { return s.lo < a; });
+        if (at != slabs_.end() && lo + bytes > at->lo) return false;
+        if (at != slabs_.begin() && std::prev(at)->hi > lo) return false;
+        slabs_.insert(at, Slab{lo, lo + bytes, total_, compact});
+        total_ += static_cast<int32_t>(slots);
+        return true;
+    }
+
+    int32_t size() const noexcept { return total_; }
+
+    // -1 for a reference that is not the start of a known slot or names the wrong layout.
+    int32_t find(const uint8_t* ref) const noexcept {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(ds41::tp2::slot_ref_address(ref));
+        const auto after = std::upper_bound(slabs_.begin(), slabs_.end(), a,
+                                            [](uintptr_t x, const Slab& s) { return x < s.lo; });
+        if (after == slabs_.begin()) return -1;
+        const Slab& s = *std::prev(after);
+        const uintptr_t off = a - s.lo;
+        const uintptr_t stride = stride_of(s.compact);
+        if (a >= s.hi || off % stride != 0u || ds41::tp2::slot_ref_is_compact(ref) != s.compact) return -1;
+        return s.first + static_cast<int32_t>(off / stride);
+    }
+
+    // Calls f(index, address) for every slot and stops at the first false.
+    template <class F>
+    bool for_each(F f) const {
+        for (const Slab& s : slabs_) {
+            int32_t i = s.first;
+            for (uintptr_t a = s.lo; a < s.hi; a += stride_of(s.compact), ++i) {
+                if (!f(i, reinterpret_cast<const uint8_t*>(a))) return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    static constexpr uintptr_t stride_of(bool compact) noexcept {
+        return compact ? ds41::tp2::kCompactSlotStrideBytes : ds41::tp2::kTp2AbiSlotStrideBytes;
+    }
+    struct Slab {
+        uintptr_t lo;
+        uintptr_t hi;
+        int32_t   first;
+        bool      compact;
+    };
+    std::vector<Slab> slabs_; // ascending address
+    int32_t           total_ = 0;
+};
+
+// Per-expert tables of one wave, uploaded with a single copy. Scale rows have a fixed stride in both slot layouts,
+// so there are no hybrid-scale offset tables. The kernels read s1, s3 and s2 through `tp2::open_slot_scale_row`.
+struct WaveTable {
+    TensorMapBytes w1[kExperts];
+    TensorMapBytes w3[kExperts];
+    const uint8_t* s1[kExperts];
+    const uint8_t* s3[kExperts];
+    const uint8_t* w2[kExperts];
+    const uint8_t* s2[kExperts];
+};
+
+// Memory for `slots` expert slots and sweeps of up to `rows` rows: the W1 and W3 maps of every slot, the tables of
+// the two banks (pinned and on the device) and the W2 tickets.
+inline constexpr uint64_t memory_bytes(uint64_t slots, uint64_t rows) noexcept {
+    return 2u * slots * sizeof(TensorMapBytes) + 4u * sizeof(WaveTable) + rows * kW2Bands * sizeof(uint32_t);
+}
+
+// `slot_bases[e]` is null for experts outside the wave. `maps` holds the W1 and W3 maps of slot i at 2i and
+// 2i + 1. False if a reference is unknown: the wave must not run. `out` is reused from wave to wave, so the entry
+// of an absent expert is cleared completely.
+inline bool fill_wave_table(const uint8_t* const* slot_bases, const SlotIndex& index,
+                            const std::vector<TensorMapBytes>& maps, WaveTable& out) noexcept {
+    using namespace ds41::tp2;
+    if (!slot_bases || maps.size() != 2u * static_cast<size_t>(index.size())) return false;
+    for (int e = 0; e < kExperts; ++e) {
+        const uint8_t* const base = slot_bases[e];
+        if (!base) {
+            std::memset(&out.w1[e], 0, sizeof(out.w1[e]));
+            std::memset(&out.w3[e], 0, sizeof(out.w3[e]));
+            out.s1[e] = out.s3[e] = out.w2[e] = out.s2[e] = nullptr;
+            continue;
+        }
+        const int32_t i = index.find(base);
+        if (i < 0) return false;
+        out.w1[e] = maps[2u * static_cast<size_t>(i)];
+        out.w3[e] = maps[2u * static_cast<size_t>(i) + 1u];
+        const Tp2SlotView v = view_expert_slot(base);
+        const int tag = v.compact ? 1 : 0;
+        out.s1[e] = v.s1 + tag;
+        out.s3[e] = v.s3 + tag;
+        out.w2[e] = v.w2;
+        out.s2[e] = v.s2 + tag;
+    }
+    return true;
+}
+
+// Upper bound of the P43A blocks for `pairs` rows spread over `experts` experts. The launcher sizes its grid
+// for a whole chunk, a wave holds a part of it and every surplus block costs a launch.
+inline constexpr int w1w3_blocks(int pairs, int experts) noexcept {
+    return (pairs / kW1w3Rows + experts) * (kInter / kW1w3Cols);
+}
+
+// Entries of the runtime's tile table. A full 16K chunk needs at most a third of them.
+inline constexpr int kTileCap = 4096;
+static_assert(16384 * ds41::kTopK / kTileRows + kExperts <= kTileCap);
+
+} // namespace ds41::tp2_prefill_tma

@@ -30,6 +30,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -265,6 +266,113 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     unsetenv("DS41_TP2_COST_SCALE");
 }
 
+// The proxy counts one lookup per distinct expert of a layer, so p_cold * (distinct experts) is the number of misses.
+void test_cold_experts_follow_distinct_draws() {
+    std::printf("[Test 3b] Cold experts follow distinct draws, not six picks per row...\n");
+    using namespace ds41::tp2;
+    CHECK(expert_draws(1u, 0u) == 6.0 && std::fabs(expert_draws(2u, 5u) - 24.25) < 1e-12);
+    CHECK(expected_cold_experts(6.0, 0.0, 280u) == 0.0 && expected_cold_experts(0.0, 0.5, 280u) == 0.0);
+    CHECK(expected_cold_experts(6.0, 1.0, 384u) == 0.0);                          // everything is resident
+    CHECK(expected_cold_experts(1e9, 1.0, 280u) <= 104.0);                        // no more than there are
+    for (double pc : {0.01, 0.03, 0.05, 0.10}) {
+        // Passes without drafts keep their price. A draft row costs 2.45/6 of the misses of a stream's first row.
+        const double root = expected_cold_experts(expert_draws(1u, 0u), pc, 280u);
+        const double five = expected_cold_experts(expert_draws(1u, 5u), pc, 280u);
+        CHECK(std::fabs(root - 6.0 * pc) < 0.02 * 6.0 * pc);
+        CHECK(std::fabs((five - root) / 5.0 - kDraftRowExperts * pc) < 0.03 * kDraftRowExperts * pc);
+
+        // Both planners use the same count.
+        DynamicKConfig cfg{};
+        cfg.avg_resident_cap = 280u;
+        DynamicKGovernor gov(cfg);
+        double knapsack_cold = -1.0;
+        (void)KnapsackKAllocator::ver_ms_at(6u, 1u, pc, gov.knapsack_physics(), &knapsack_cold);
+        CHECK(std::fabs(knapsack_cold - five) < 1e-12);
+        CHECK(gov.expected_nvme_bytes_per_step(1u, 5u, pc) ==
+              static_cast<uint64_t>(std::llround(kNumLayers * five * static_cast<double>(cfg.expert_slot_bytes))));
+    }
+
+    // Prose at T=1: with 5% misses and 0.6 acceptance a depth of 5 stays open to the tree planner. At 20% it does not.
+    auto depth = [](double accept, double pc) {
+        DynamicKConfig cfg{};
+        cfg.avg_resident_cap = 280u;
+        DynamicKGovernor gov(cfg);
+        gov.set_observed_accept_prob(accept);
+        gov.set_observed_p_cold(pc);
+        return gov.choose_k(1u).chosen_k;
+    };
+    CHECK(depth(0.6, 0.05) == 5u);
+    CHECK(depth(0.6, 0.20) <= 2u);
+    for (double a : {0.5, 0.6, 0.7, 0.8})
+        for (double lo : {0.0, 0.02, 0.05, 0.10}) CHECK(depth(a, lo) >= depth(a, lo + 0.05));
+}
+
+// Past the runtime's split decode limit a batch takes the prefill bank path. Both planners price that.
+void test_split_row_limit() {
+    std::printf("[Test 3c] Split decode row limit: unchanged prices inside, the bank path past it...\n");
+    constexpr uint32_t kLimit = 13u; // Mode A with 64 + 16 staging slots
+    auto governor = [](uint32_t limit, double accept, double pc) {
+        DynamicKConfig cfg{};
+        cfg.avg_resident_cap = 280u;
+        cfg.min_layer_cap    = 234u;
+        cfg.split_row_limit  = limit;
+        DynamicKGovernor gov(cfg);
+        gov.set_observed_accept_prob(accept);
+        gov.set_observed_p_cold(pc);
+        return gov;
+    };
+    auto knapsack_rows = [](const DynamicKGovernor& gov, uint32_t c, double accept) {
+        std::vector<KnapsackStreamInput> in(c);
+        for (uint32_t i = 0u; i < c; ++i) {
+            in[i].request_id       = i;
+            in[i].ewma_accept_prob = accept;
+        }
+        return gov.choose_knapsack_k(in.data(), in.size(), 192u).total_verify_rows_m;
+    };
+    uint32_t avoided = 0u, crossed = 0u;
+    for (double pc : {0.0, 0.005, 0.02, 0.05, 0.10, 0.20}) {
+        const auto free_gov = governor(0u, 0.8, pc), gov = governor(kLimit, 0.8, pc);
+        for (uint32_t m = 1u; m <= 39u; ++m) {
+            const double unpriced = free_gov.ver_ms_at(m, 1u), priced = gov.ver_ms_at(m, 1u);
+            CHECK(m <= kLimit ? priced == unpriced : priced > unpriced);
+            CHECK(m == 1u || priced > gov.ver_ms_at(m - 1u, 1u));
+        }
+        for (double accept : {0.5, 0.7, 0.85}) {
+            for (uint32_t c = 1u; c <= kLimit; ++c) {
+                auto a = governor(0u, accept, pc), b = governor(kLimit, accept, pc);
+                const DynamicKDecision da = a.choose_k(c), db = b.choose_k(c);
+                CHECK(db.max_reqs_per_pass == 39u); // the hard cap has not moved
+                if (da.verify_rows_m <= kLimit) CHECK(db.chosen_k == da.chosen_k);
+                if (da.verify_rows_m > kLimit && db.verify_rows_m <= kLimit) ++avoided;
+                if (db.verify_rows_m > kLimit) {
+                    ++crossed;
+                    // Crossing has to pay: no depth inside the limit promises more tokens per second.
+                    for (uint32_t k = 0u; c * (k + 1u) <= kLimit && k <= 5u; ++k) {
+                        double cold = 0.0, ms = 0.0, tps = 0.0;
+                        uint64_t bytes = 0u;
+                        b.evaluate_candidate(c, k, pc, cold, bytes, ms, tps);
+                        CHECK(db.predicted_tok_per_s >= tps);
+                    }
+                }
+                const uint32_t ka = knapsack_rows(a, c, accept), kb = knapsack_rows(b, c, accept);
+                if (ka <= kLimit) CHECK(kb == ka);
+            }
+        }
+    }
+    CHECK(avoided > 0u && crossed > 0u);
+    // Four coding streams with 5% misses stay on the split path; without the limit both planners leave it.
+    CHECK(knapsack_rows(governor(0u, 0.85, 0.05), 4u, 0.85) > kLimit);
+    CHECK(knapsack_rows(governor(kLimit, 0.85, 0.05), 4u, 0.85) == kLimit);
+
+    // Both ranks need the same limit.
+    CHECK(governor(0u, 0.8, 0.02).digest_u64() != governor(kLimit, 0.8, 0.02).digest_u64());
+
+    // Drafts added after the plan (copy chains, the C=1 tree) stay inside, unless the plan has crossed already.
+    CHECK(keep_inside_split_limit(192, 6u, kLimit) == 13 && keep_inside_split_limit(192, 13u, kLimit) == 13);
+    CHECK(keep_inside_split_limit(192, 14u, kLimit) == 192 && keep_inside_split_limit(192, 6u, 0u) == 192);
+    CHECK(keep_inside_split_limit(8, 6u, kLimit) == 8);
+}
+
 void test_engine_wiring_contracts() {
     std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
 
@@ -288,7 +396,12 @@ void test_engine_wiring_contracts() {
     CHECK(e14.find("tp2_resolved_avg_cap()") != std::string::npos);
     CHECK(e14.find("update_resident_caps(rt_avg_cap, rt_min_cap)") != std::string::npos);
     CHECK(e14.find("tp2_scale_from_env(") != std::string::npos);
+    CHECK(e14.find("eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
+    // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
+    CHECK(e14.find("dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
+    CHECK(e12.find("tp2_split_rows = engine->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
+    CHECK(e12.find("verify_limit = ds41::tp2::keep_inside_split_limit(") != std::string::npos);
 }
 
 } // namespace
@@ -297,6 +410,8 @@ int main() {
     test_defaults_and_full_k_ladder();
     test_geometric_mle_observe_step();
     test_tp2_nvme_aware_tree_cost_v2();
+    test_cold_experts_follow_distinct_draws();
+    test_split_row_limit();
     test_engine_wiring_contracts();
 
     if (g_failures != 0) {

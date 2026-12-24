@@ -176,7 +176,7 @@ void test_tp2_feature_policy() {
 
     // W=4 and W=3 zero regression.
     CHECK(tp::num_features_off(p4) == 0 && tp::features_off(p4).empty());
-    CHECK(tp::num_features_off(p3) == 10 && !p3.even_sp_a2a && p3.sp_prefill && p3.gpu_ring && p3.direct_mr);
+    CHECK(tp::num_features_off(p3) == 11 && !p3.even_sp_a2a && !p3.gumbel_1ag && p3.sp_prefill && p3.gpu_ring && p3.direct_mr);
     CHECK(!p1.sp_prefill && !p1.gpu_ring && !p1.direct_mr && !p1.even_sp_a2a);
 
     // W=2 enables ring collectives, sequence parallel, even_sp_a2a, and c1_t1.
@@ -187,7 +187,7 @@ void test_tp2_feature_policy() {
     CHECK(p2.even_sp_a2a && p2.c1_t1);
 
     // W=4-only features remain strictly gated off at W=2.
-    CHECK(!p2.wormhole && !p2.shortlist_1ag && !p2.compact_engram && !p2.cyclic4_tail);
+    CHECK(p2.gumbel_1ag && !p2.wormhole && !p2.shortlist_1ag && !p2.compact_engram && !p2.cyclic4_tail);
     CHECK(!p2.prefill_indexer && !p2.cqsp64_gather && !p2.joint_w2 && !p2.vision_tp);
 
     // Width-dependent features track the loaded pack width cleanly.

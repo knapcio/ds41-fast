@@ -9,12 +9,12 @@
 //     main routed experts/layer (9.000 MiB each) spill to NVMe.
 //   - At C=1..2 with warm hit rates, K=5 speculation yields a major decode
 //     speedup with tiny cold-miss overhead.
-//   - At C=8, unthrottled K=5 (M = 48 verify rows) amplifies unique cold
-//     experts/layer by coupon-collector saturation (up to ~5.4x more NVMe read
-//     bytes per step than K=0!), causing a severe throughput cliff.
+//   - At C=8, unthrottled K=5 (M = 48 verify rows) reads about 3x as many cold
+//     experts per layer as K=0 (a draft row adds 2.45 distinct experts, not 6),
+//     causing a severe throughput cliff.
 //   - Smoothly throttling K down (K = 5 -> 3 -> 1 -> 0) based on active_reqs
 //     and deterministic lockstep EWMA cold-miss rate cuts C=8 NVMe volume up
-//     to 5.4x while preserving 100% 0-ULP / TVD=0 / BINV=1 lossless exactness.
+//     to 3x while preserving 100% 0-ULP / TVD=0 / BINV=1 lossless exactness.
 //   - 100% deterministic across both ranks: consumes ONLY shared batch state
 //     (active_reqs, resident caps, canonical lookup/miss counts) — NEVER wall
 //     clocks or rank-local I/O latency!
@@ -37,6 +37,7 @@ struct DynamicKConfig {
     uint32_t avg_resident_cap       = kCalibratedBaseAvgCap; // 280 / 384
     uint32_t min_layer_cap          = kDefaultMinLayerFloor; // 192 -> guards M * 6 <= min_layer_cap
     bool     enforce_single_pass_cap = true;   // Clamp K so C*(K+1)*6 <= min_layer_cap
+    uint32_t split_row_limit        = 0u;      // Last row count of the split decode path; 0 = no such limit
     uint64_t expert_slot_bytes      = kExpertSlotBytes; // 9,437,184 B (9.000 MiB)
 
     // Calibrated GB10 TP=2 physics parameters (frozen constants for BINV=1 determinism)
@@ -114,7 +115,11 @@ public:
         cfg_.min_layer_cap = std::clamp<uint32_t>(min_layer_cap, kTopK, kNumExperts);
     }
 
+    // The runtime's split decode limit. It follows min_layer_cap and the staging slots, so refresh both together.
+    void update_split_row_limit(uint32_t rows) noexcept { cfg_.split_row_limit = rows; }
+
     uint32_t min_layer_cap() const noexcept { return cfg_.min_layer_cap; }
+    uint32_t split_row_limit() const noexcept { return cfg_.split_row_limit; }
     uint32_t avg_resident_cap() const noexcept { return cfg_.avg_resident_cap; }
 
     // Deterministically observe completed step outcomes (identical inputs on both TP=2 ranks!).
@@ -183,42 +188,10 @@ public:
         accept_rej_ewma_  = 1.0 - accept_prob_ewma_;
     }
 
-    // Exact coupon-collector expected distinct cold experts touched per layer for M verify rows.
-    double expected_cold_experts_per_layer(uint32_t verify_rows_m, double p_cold) const noexcept {
-        const uint32_t n_cold = (kNumExperts > cfg_.avg_resident_cap)
-                                    ? (kNumExperts - cfg_.avg_resident_cap)
-                                    : 0u;
-        if (verify_rows_m == 0u || n_cold == 0u || p_cold <= 0.0) return 0.0;
-        const double pc = std::clamp(p_cold, 0.0, 1.0);
-        const double per_row_cold_picks = static_cast<double>(kTopK) * pc;
-        const double q = per_row_cold_picks / static_cast<double>(n_cold);
-        if (q >= 1.0) return static_cast<double>(n_cold);
-        const double miss_prob = 1.0 - std::pow(1.0 - q, static_cast<double>(verify_rows_m));
-        return static_cast<double>(n_cold) * std::clamp(miss_prob, 0.0, 1.0);
-    }
-
-    // Expected distinct hot experts touched per layer accounting for Zipfian intra-sequence
-    // reuse across speculative rows (anchored to real 1214 traces: M=6 -> ~22, M=24 -> ~54, M=48 -> ~80).
-    double expected_hot_experts_per_layer(
-        uint32_t active_reqs,
-        uint32_t k,
-        double p_cold
-    ) const noexcept {
-        if (active_reqs == 0u || cfg_.avg_resident_cap == 0u) return 0.0;
-        const double ph = 1.0 - std::clamp(p_cold, 0.0, 1.0);
-        // Effective Zipfian working set of hot experts (~96 out of ~280 resident)
-        const double n_hot_eff = std::min<double>(static_cast<double>(cfg_.avg_resident_cap), 96.0);
-        // Root rows draw ~6.0 hot picks; correlated speculative rows of the same request add ~2.45
-        const double eff_picks = ph * (6.0 * static_cast<double>(active_reqs) +
-                                       2.45 * static_cast<double>(active_reqs * k));
-        const double u_hot = n_hot_eff * (1.0 - std::exp(-eff_picks / n_hot_eff));
-        return std::clamp(u_hot, 0.0, static_cast<double>(cfg_.avg_resident_cap));
-    }
-
     // Expected NVMe bytes read across all 40 layers for one decode step at (C, K, p_cold).
     uint64_t expected_nvme_bytes_per_step(uint32_t active_reqs, uint32_t k, double p_cold) const noexcept {
-        const uint32_t m = active_reqs * (k + 1u);
-        const double cold_per_layer = expected_cold_experts_per_layer(m, p_cold);
+        const double cold_per_layer =
+            expected_cold_experts(expert_draws(active_reqs, active_reqs * k), p_cold, cfg_.avg_resident_cap);
         const double total_bytes = static_cast<double>(kNumLayers) * cold_per_layer *
                                    static_cast<double>(cfg_.expert_slot_bytes);
         if (total_bytes <= 0.0) return 0ULL;
@@ -236,8 +209,9 @@ public:
         double& out_tok_per_s
     ) const noexcept {
         const uint32_t m = std::max<uint32_t>(1u, active_reqs * (k + 1u));
-        const double cold_l = expected_cold_experts_per_layer(m, p_cold);
-        const double hot_l  = expected_hot_experts_per_layer(active_reqs, k, p_cold);
+        const double draws  = expert_draws(active_reqs, active_reqs * k);
+        const double cold_l = expected_cold_experts(draws, p_cold, cfg_.avg_resident_cap);
+        const double hot_l  = expected_hot_experts(draws, p_cold, cfg_.avg_resident_cap);
         const double blob_mb = static_cast<double>(cfg_.expert_slot_bytes) / 1e6;
 
         // Per-layer GPU compute (anchored to GB10 TP=2 pure-RAM timings: M=6 ~62 ms, M=24 ~118 ms, M=48 ~168 ms):
@@ -248,15 +222,7 @@ public:
         //   - Cold MoE compute (once DMA arrives, ~238-251 GB/s)
         const double cold_moe_l_ms   = (cold_l * blob_mb) / cfg_.dram_bw_gbs;
 
-        // Role-Major W13->W2 pipelining hides ~33% of exposed NVMe latency behind W13+SwiGLU compute.
-        const double pipe_scale = cfg_.role_major_pipe ? 0.67 : 1.0;
-        // Per-layer NVMe read time (bounded by sustained random io_uring READ_FIXED BW)
-        const double nvme_l_ms = (cold_l > 1e-9)
-                                     ? (cfg_.nvme_base_lat_ms + pipe_scale * (cold_l * blob_mb) / cfg_.nvme_bw_gbs)
-                                     : 0.0;
-        // Resident-first overlap hides cold DMA behind Shared Expert (0.07 ms) + Hot MoE
-        const double overlap_window_ms = cfg_.overlap_efficiency * (0.07 + hot_moe_l_ms);
-        const double exposed_nvme_l_ms = std::max(0.0, nvme_l_ms - overlap_window_ms);
+        const double exposed_nvme_l_ms = exposed_nvme_ms(knapsack_physics(), m, cold_l, hot_moe_l_ms);
 
         // DSpark 3-layer drafter is 100% RAM-pinned (3.2 GiB): ~3.37 ms @ C=1 K=5, ~9.4 ms @ C=8 K=5
         const double dspark_ms = (k > 0u)
@@ -368,15 +334,15 @@ public:
             double   tps    = 0.0;
             evaluate_candidate(active_reqs, kv, p_cold, cold_l, nbytes, sms, tps);
 
-            // At C <= 2 when linear cold demand M * 6 * p_cold <= 1.5 experts/layer (unsaturated
+            // At C <= 2 when linear cold demand draws * p_cold <= 1.5 experts/layer (unsaturated
             // NVMe), keep full K=max_allowed_k because the 3.2 GiB DSpark drafter is 100% RAM-pinned.
-            const uint32_t m = active_reqs * (kv + 1u);
-            const double linear_cold_l = static_cast<double>(m) * static_cast<double>(kTopK) * p_cold;
+            const double linear_cold_l = expert_draws(active_reqs, active_reqs * kv) * p_cold;
             double score = tps;
-            if (active_reqs <= 2u && kv == max_allowed_k && linear_cold_l <= 1.5) {
+            if (active_reqs <= 2u && kv == max_allowed_k && linear_cold_l <= 1.5 &&
+                !past_split_limit(active_reqs * (kv + 1u), cfg_.split_row_limit)) {
                 score *= 1.08;
             }
-            // Penalize NVMe-saturated wide speculation where linear cold demand M*6*p_cold
+            // Penalize NVMe-saturated wide speculation where linear cold demand draws * p_cold
             // exceeds sustainable per-layer NVMe overlap budget (> 2.5 cold experts/layer at C>=4).
             if (active_reqs >= 4u && kv > 0u) {
                 if (linear_cold_l > 2.5) {
@@ -460,6 +426,7 @@ public:
         phys.nvme_base_lat_ms   = cfg_.nvme_base_lat_ms;
         phys.overlap_efficiency = cfg_.overlap_efficiency;
         phys.role_major_pipe    = cfg_.role_major_pipe;
+        phys.split_row_limit    = cfg_.split_row_limit;
         return phys;
     }
 
@@ -505,6 +472,7 @@ public:
         h = detail::fnv_mix_u32(h, cfg_.base_max_k);
         h = detail::fnv_mix_u32(h, cfg_.avg_resident_cap);
         h = detail::fnv_mix_u32(h, cfg_.min_layer_cap);
+        h = detail::fnv_mix_u32(h, cfg_.split_row_limit);
         h = detail::fnv_mix_u32(h, last_active_reqs_);
         h = detail::fnv_mix_u32(h, last_chosen_k_);
         h = detail::fnv_mix_u32(h, steps_since_drop_);

@@ -687,7 +687,18 @@ static void test_wave_b2_source_wiring_invariants() {
     const size_t promo_k_pos = sp_src.find("rt_tp2_promote_staging_to_resident_kernel(");
     CHECK(promo_k_pos != std::string::npos);
     CHECK(sp_src.find("discard_global_l2_128b", promo_k_pos) != std::string::npos);
-    CHECK(sp_src.find("ld_global_nc_evict_first_u4(src4 + idx)", promo_k_pos) != std::string::npos);
+    const size_t copy_fn_pos = sp_src.find("void copy_from_staging_strided(");
+    CHECK(copy_fn_pos != std::string::npos && copy_fn_pos < promo_k_pos);
+    CHECK(sp_src.find("ld_global_nc_evict_first_u4(src4 + i)", copy_fn_pos) < promo_k_pos);
+    CHECK(sp_src.find("detail::copy_from_staging_strided(dst, src, copy_bytes", promo_k_pos) != std::string::npos);
+    // Every kernel that reads a published slot reference resolves it through `view_expert_slot`.
+    for (const char* k : {"void rt_tp2_split_w1w3_kernel(", "void rt_tp2_split_w1w3_m32_kernel(",
+                          "void tp2_split_w2_partials_impl(", "void rt_tp2_split_w2_wave_accum_kernel("}) {
+        const size_t beg = sp_src.find(k);
+        CHECK(beg != std::string::npos);
+        const size_t view = std::min(sp_src.find("view_expert_slot(slot_base", beg), sp_src.find("view_expert_slot_w2(slot_base", beg));
+        CHECK(view < sp_src.find("__global__", beg));
+    }
 
     // 4. `26_moe.cuh` decode path wiring:
     //    - `finish_shared()` joins AFTER cold W2 and RIGHT BEFORE canonical_combine_f32
@@ -714,6 +725,9 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(dec_block.find("d_hot_slots_mut") != std::string::npos);
     CHECK(dec_block.find("promo_cfg.overlap_on_aux") != std::string::npos);
     CHECK(dec_block.find("launch_promote_and_discard(s_aux_)") != std::string::npos);
+    // This block is captured into a CUDA graph: it must not record the events that prefill synchronizes on.
+    CHECK(dec_block.find("tp2_promo_ev_[0]") != std::string::npos);
+    CHECK(dec_block.find("tp2_pf_bank_ev_") == std::string::npos);
     CHECK(dec_block.find("/*d_tok_cold_mask=*/nullptr") != std::string::npos);
 }
 

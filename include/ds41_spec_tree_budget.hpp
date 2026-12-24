@@ -19,12 +19,17 @@ struct PrimaryBudget {
     }
 };
 
-inline StaticSpecCostTable prose_cost_from_env() noexcept {
+// The prices are four-rank measurements. `scale` turns them into those of two or three ranks, like the static table's.
+inline StaticSpecCostTable prose_cost_from_env(const tp3_cost::Scale& scale = {}) noexcept {
     using Price = c1_dink::ProseCost;
-    auto t = StaticSpecCostTable::from_env();
-    t.base_step_ms = c1_dink::detail::parse_env_double("DS41_C1_TREE_FLOOR_MS", Price::floor_ms, 1., 200.);
-    t.per_row_ms = c1_dink::detail::parse_env_double("DS41_C1_TREE_ROW_MS", Price::primary_ms, .1, 20.);
-    t.fork_row_ms = c1_dink::detail::parse_env_double("DS41_C1_TREE_FORK_MS", Price::fork_ms, .05, 20.);
+    auto t = StaticSpecCostTable::from_env(scale);
+    const double one_row = Price::floor_ms + Price::primary_ms;
+    const double row_ms  = scale.on() ? Price::primary_ms * scale.more_rows : Price::primary_ms;
+    const double floor   = scale.on() ? one_row * scale.first_row - row_ms : Price::floor_ms;
+    const double fork_ms = scale.on() ? Price::fork_ms * scale.expert : Price::fork_ms;
+    t.base_step_ms = c1_dink::detail::parse_env_double("DS41_C1_TREE_FLOOR_MS", floor, 1., 200.);
+    t.per_row_ms = c1_dink::detail::parse_env_double("DS41_C1_TREE_ROW_MS", row_ms, .1, 20.);
+    t.fork_row_ms = c1_dink::detail::parse_env_double("DS41_C1_TREE_FORK_MS", fork_ms, .05, 20.);
     return t;
 }
 
@@ -34,11 +39,11 @@ struct TreePolicy {
     bool prose = true;
     StaticSpecCostTable cost{};
 
-    static TreePolicy from_env() noexcept {
+    static TreePolicy from_env(const tp3_cost::Scale& scale = {}) noexcept {
         using c1_dink::detail::parse_env_bool;
         return {parse_env_bool("DS41_B2_TREE_CAL", true),
                 parse_env_bool("DS41_B2_TREE_BUDGET", true),
-                parse_env_bool("DS41_C1_TREE_PROSE_COST", true), prose_cost_from_env()};
+                parse_env_bool("DS41_C1_TREE_PROSE_COST", true), prose_cost_from_env(scale)};
     }
 
     bool use_budget(bool b2_step, int min_k) const noexcept {

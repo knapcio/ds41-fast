@@ -93,6 +93,29 @@ inline bool env_tp2_prefill_bank0_prestream() noexcept {
     return parse_tp2_prefill_bank0_prestream_env(std::getenv("DS41_TP2_PREFILL_BANK0_PRESTREAM"), true);
 }
 
+// What the 32K layer-major encoder needs before the scheduler may offer it a pair of 16K chunks. Both ranks vote
+// on it once at startup. Conditions that change per request are checked again before each pair.
+struct LayerMajorGate {
+    bool pair_enabled = false; // DS41_PREFILL_PAIRED_32K_W1W3
+    bool switches_on  = false; // DS41_TP2_PREFILL_LAYER_MAJOR and DS41_TP2_PREFILL_EID_WAVE
+    bool full_chunks  = false; // 16K prefill chunks through all 40 layers
+    bool cqsp64       = false; // DS41_ENC_CQSP64=1 and the switches it depends on
+    bool layers_ready = false; // every encoder layer has CQSP-64 weights, F32 mHC and experts of this rank's width
+    bool comm_ready   = false; // the collectives of sequence-parallel prefill
+
+    // Null when the encoder can run.
+    constexpr const char* reject_reason() const noexcept {
+        return !pair_enabled ? "DS41_PREFILL_PAIRED_32K_W1W3 is off"
+             : !switches_on  ? "DS41_TP2_PREFILL_LAYER_MAJOR or DS41_TP2_PREFILL_EID_WAVE is off"
+             : !full_chunks  ? "it needs 16384-row prefill chunks through all layers"
+             : !cqsp64       ? "it needs DS41_ENC_CQSP64=1"
+             : !layers_ready ? "an encoder layer has no CQSP-64 weights"
+             : !comm_ready   ? "sequence-parallel prefill is off"
+                             : nullptr;
+    }
+    constexpr bool ready() const noexcept { return reject_reason() == nullptr; }
+};
+
 // ============================================================================
 // 2. Zero-Partials Ascending-`eid` Wave Sweep Planner
 //
@@ -128,6 +151,15 @@ struct AscendingEidWave {
     int num_active_cold() const noexcept { return static_cast<int>(active_cold_eids.size()); }
     int num_active() const noexcept { return static_cast<int>(active_eids.size()); }
 };
+
+// Reading every cold expert of a layer, up to 1 GiB, pays off only if the rows use nearly all of them. The pre-stream
+// of the next layer reads such a bulk wave before that layer is routed, so it follows the same rule.
+// Smaller batches (decode fallback, short prompts) read just the experts that they route to.
+inline constexpr int kBulkColdMinRows  = 1024;
+inline constexpr int kBulkColdEndLayer = 37; // L37..L39: sparse CED tail (<= 6 active experts at L39)
+inline constexpr bool use_bulk_cold(int rows, int layer) noexcept {
+    return rows >= kBulkColdMinRows && layer < kBulkColdEndLayer;
+}
 
 struct AscendingEidWavePlan {
     bool                               valid                = false;
@@ -378,13 +410,14 @@ inline bool build_wave_effective_ptrs(
             return false;
         }
         const size_t idx = static_cast<size_t>(e);
+        const ds41::tp2::Tp2SlotView slot = ds41::tp2::view_expert_slot(base, blob);
         out.slot_bases[idx] = base;
-        out.w1_ptrs[idx]    = base + blob.off_w1;
-        out.w3_ptrs[idx]    = base + blob.off_w3;
-        out.s1_ptrs[idx]    = base + blob.off_s1;
-        out.s3_ptrs[idx]    = base + blob.off_s3;
-        out.w2_ptrs[idx]    = base + blob.off_w2;
-        out.s2_ptrs[idx]    = base + blob.off_s2;
+        out.w1_ptrs[idx]    = slot.w1;
+        out.w3_ptrs[idx]    = slot.w3;
+        out.s1_ptrs[idx]    = slot.s1;
+        out.s3_ptrs[idx]    = slot.s3;
+        out.w2_ptrs[idx]    = slot.w2;
+        out.s2_ptrs[idx]    = slot.s2;
         out.s2_offs[idx]    = (is_hot && hot_s2_offs) ? hot_s2_offs[e] : nullptr;
         if (is_hot) ++out.bound_hot;
         else        ++out.bound_cold;

@@ -1117,8 +1117,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, M1)) {
                     return DS41_ERR_INTERNAL;
                 }
-                engine->engram_store.start_prefetch_paired(
-                    slot_ids.data(), token_ids.data(), positions.data(), M1, M2, pf_pp_ma1, pf_pp_ma2);
+                if (!engine->tp4_runtime.tp2_layer_major_ready()) {
+                    engine->engram_store.start_prefetch_paired(
+                        slot_ids.data(), token_ids.data(), positions.data(), M1, M2, pf_pp_ma1, pf_pp_ma2);
+                }
                 ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
                 ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
                 if (engine->cluster.is_active()) pf_guard.enable_nonblocking_abort();
@@ -2009,12 +2011,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             std::max(0, std::min(engine->spec_k, ds41::runtime::kMaxSpecK)));
         const float tp2_miss_rate = engine->tp4_runtime.tp2_ewma_cold_miss_rate();
         const uint32_t tp2_min_cap = engine->tp4_runtime.tp2_min_layer_cap();
+        const uint32_t tp2_split_rows = engine->tp4_runtime.tp2_split_decode_row_limit();
         tp2_k_dec = plan_nvme_offload_dynamic_k_step(
             engine->tp2_dynamic_k,
             static_cast<uint32_t>(active_decode),
             tp2_req_max_k,
             tp2_miss_rate,
-            tp2_min_cap);
+            tp2_min_cap,
+            tp2_split_rows);
         if (tp2_k_dec.needs_scratch_subpass && tp2_k_dec.max_reqs_per_pass > 0u &&
             static_cast<uint32_t>(active_decode) > tp2_k_dec.max_reqs_per_pass) {
             slice_nvme_offload_subpass_batch(elig_ids, tp2_k_dec.max_reqs_per_pass, engine->tp2_subpass_rr_cursor);
@@ -2024,7 +2028,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 static_cast<uint32_t>(active_decode),
                 tp2_req_max_k,
                 tp2_miss_rate,
-                tp2_min_cap);
+                tp2_min_cap,
+                tp2_split_rows);
         }
         // Do not let uniform K=0 preempt per-stream KnapsackKAllocator when concurrent
         // streams still have single-pass row room (M = C < max_reqs_per_pass).
@@ -2157,7 +2162,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         d_slots.data(), d_tokens.data(), d_positions.data(), M,
                         d_sps.data(), &fout, nullptr, nullptr, &ferr);
             }
-            const bool dec_tp2_ok = nvme_offload_fault_vote_locked(engine, dec_fwd_ok);
+            const bool dec_tp2_ok = nvme_offload_fault_vote_locked(engine, dec_fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/true);
             if (!dec_tp2_ok || !dec_fwd_ok) {
                 if (!dec_fwd_ok) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 decode forward_tokens failed: %s\n", ferr.c_str());
@@ -2399,6 +2404,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // knapsack optimization using deterministic `ver_ms_at(M, ewma_cold_miss)` while strictly
         // enforcing `M * 6 <= min_layer_cap`. 100% deterministic on rank 0 -> broadcast via `slot_k_caps`.
         bool knapsack_applied = false;
+        uint32_t tp2_planned_rows = tp2_k_dec.verify_rows_m;
         if (tp2_gov_step && active_decode >= 2 && engine->tp2_dynamic_k.knapsack_enabled() &&
             !binv_exact_bv_step && !copy_only_step) {
             const auto& cf_cfg = engine->tp2_dynamic_k.copy_first_cfg();
@@ -2447,6 +2453,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (slot_k_caps[idx] > max_spec_k_cap) max_spec_k_cap = slot_k_caps[idx];
                 }
                 knapsack_applied = true;
+                tp2_planned_rows = k_alloc.total_verify_rows_m;
             }
         }
 
@@ -2508,6 +2515,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (tp2_k_dec.max_reqs_per_pass > 0u) {
                 verify_limit = std::min<int>(verify_limit, static_cast<int>(tp2_k_dec.max_reqs_per_pass));
             }
+            verify_limit = ds41::tp2::keep_inside_split_limit(
+                verify_limit, tp2_planned_rows, engine->tp2_dynamic_k.split_row_limit());
             if (!knapsack_applied) {
                 const int tp2_k_cap = static_cast<int>(tp2_k_dec.chosen_k);
                 max_spec_k_cap = 0;
@@ -5430,7 +5439,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         v_slots.data(), v_tokens.data(), v_positions.data(), total_verify_rows,
                         v_sps.data(), &fout, nullptr, nullptr, &ferr);
             }
-            const bool spec_tp2_ok = nvme_offload_fault_vote_locked(engine, spec_fwd_ok);
+            const bool spec_tp2_ok = nvme_offload_fault_vote_locked(engine, spec_fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/true);
             if (!spec_tp2_ok || !spec_fwd_ok) {
                 if (!spec_fwd_ok) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 spec verify forward_tokens failed: %s\n", ferr.c_str());

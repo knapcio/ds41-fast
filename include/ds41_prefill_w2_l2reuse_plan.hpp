@@ -12,6 +12,7 @@
 
 #include "ds41_config.h"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_tp2_compact_slot.hpp"
 
 #include <algorithm>
 #include <cstddef>

@@ -44,6 +44,7 @@
 #include "ds41_prefill_moe_tma.cuh"
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_tma.cuh"
+#include "ds41_tp2_compact_slot.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -384,6 +385,12 @@ __device__ __forceinline__ void p24d_ldmatrix_x4(
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
 }
 
+// Tensor maps are read by a proxy of their own, which a kernel start does not synchronize with earlier writes to
+// device memory (PTX ISA, "API synchronization"). The thread that issues the copies must acquire a rewritten map.
+__device__ __forceinline__ void p24d_acquire_tmap(const CUtensorMap* map) {
+    asm volatile("fence.proxy.tensormap::generic.acquire.sys [%0], 128;" :: "l"(map) : "memory");
+}
+
 __device__ __forceinline__ void p24d_mbar_arrive(uint64_t* mbar) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t maddr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
@@ -479,6 +486,20 @@ struct ScaleRowCompact {
         }
     }
 
+    // Row of an offloaded expert, raw or packed.
+    __device__ __forceinline__ void init_slot(const uint8_t* table, int sc_row, int k_blks, int I_dim) {
+        if (sc_row >= I_dim) {
+            meta = 255u;
+            return;
+        }
+        const auto r = ds41::tp2::open_slot_scale_row(table, static_cast<uint32_t>(sc_row), static_cast<uint32_t>(k_blks));
+        sp_row   = r.row;
+        base_rep = replicate_u8x4(static_cast<uint8_t>(r.base));
+        const bool raw = r.mode == ds41::tp2::kScaleRowRaw;
+        const bool aligned16 = raw && (reinterpret_cast<uintptr_t>(sp_row) & 15u) == 0u && (k_blks & 15) == 0;
+        meta = (raw ? 0u : r.mode) | (aligned16 ? (1u << 16) : 0u);
+    }
+
     __device__ __forceinline__ uint32_t load(int ks) {
         const uint32_t md = meta & 0xFFu;
         if (md == 255u) return 0x7F7F7F7Fu;
@@ -543,6 +564,18 @@ struct ScaleRowSmemM1 {
             if (md == 0u) ++sp_row;
             meta = md | pm1;
         }
+    }
+
+    // Row of an offloaded expert, raw or packed.
+    __device__ __forceinline__ void init_slot(const uint8_t* table, int sc_row, int k_blks, int I_dim) {
+        if (sc_row >= I_dim) {
+            meta = 255u;
+            return;
+        }
+        const auto r = ds41::tp2::open_slot_scale_row(table, static_cast<uint32_t>(sc_row), static_cast<uint32_t>(k_blks));
+        sp_row   = r.row;
+        base_rep = replicate_u8x4(static_cast<uint8_t>(r.base));
+        meta     = r.mode == ds41::tp2::kScaleRowRaw ? 0u : r.mode;
     }
 
     __device__ __forceinline__ uint32_t load(int ks, const uint32_t* sm_hw5) const {
@@ -717,8 +750,13 @@ using SmemW1W3P24d384t = Smem384<96>;
 // 2C. Kernel 1: `96x192x128` S2 TRUE `setmaxnreg` Warp-Specialized (512T)
 //     Warps 0..11  (384T, 2x6): Consumers @ setmaxnreg.inc(160)
 //     Warps 12..15 (128T):      Producers @ setmaxnreg.dec(32)
+//
+// EXPERT_WAVE (both kernels): one wave of the TP=2 expert offload. The tensor maps were rewritten in place, the
+// scale tables are those of expert slots (raw or packed rows), and the activations are plain [M, H] rows. Consumers
+// get 152 registers and producers 56: with 32 the producers spill on nvcc 13.0.88. Both splits use all 64K registers
+// of an SM.
 // ============================================================================
-template <bool USE_GRID_CONST, bool PRIME_TMA = false, bool FOUR_WAY = false>
+template <bool USE_GRID_CONST, bool PRIME_TMA = false, bool FOUR_WAY = false, bool EXPERT_WAVE = false>
 __global__ __launch_bounds__(512, 1)
 void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const __grid_constant__ CUtensorMap tmW1_all,
@@ -766,7 +804,12 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     const int k_blks  = H >> 5;
 
     if constexpr (!USE_GRID_CONST) {
-        if (tid == 0) {
+        // Thread 384 issues every tensor copy of this kernel.
+        if (tid == (EXPERT_WAVE ? 384 : 0)) {
+            if constexpr (EXPERT_WAVE) {
+                detail::p24d_acquire_tmap(d_w1_tmaps + e);
+                detail::p24d_acquire_tmap(d_w3_tmaps + e);
+            }
             ds41::prefill_moe_tma::p18c_prefetch_tmap(d_w1_tmaps + e);
             ds41::prefill_moe_tma::p18c_prefetch_tmap(d_w3_tmaps + e);
         }
@@ -794,9 +837,13 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
         const int col_loc = is_s1 ? tid : (tid - N_TILE);
         const int sc_row  = n0 + col_loc;
         const uint8_t*  s_e = is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e];
-        const uint32_t* o_e = is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr);
         detail::ScaleRowSmemM1 ws;
-        ws.init(s_e, o_e, sc_row, k_blks, I_dim);
+        if constexpr (EXPERT_WAVE) {
+            ws.init_slot(s_e, sc_row, k_blks, I_dim);
+        } else {
+            const uint32_t* o_e = is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr);
+            ws.init(s_e, o_e, sc_row, k_blks, I_dim);
+        }
         const uint64_t ws_addr = reinterpret_cast<uintptr_t>(ws.sp_row);
         if (is_s1) {
             sm.sm_ws1_ptr_lo[col_loc] = static_cast<uint32_t>(ws_addr);
@@ -839,7 +886,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
     };
 
     if (tid >= 384) {
-        detail::p24d_setmaxnreg_dec<32>();
+        detail::p24d_setmaxnreg_dec<EXPERT_WAVE ? 56 : 32>();
         const P24dWorkItem p_it = sm.meta.it;
         const int p_e_start = sm.meta.e_start;
         const int p_e_cnt   = sm.meta.e_cnt;
@@ -890,7 +937,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
                         const uint8_t* xp = ag4.resolve(rid);
                         sm.sm_xptr[pt]   = xp;
                         sm.sm_xscptr[pt] = xp + H;
-                    } else if (ag_row_stride > 0) {
+                    } else if (!EXPERT_WAVE && ag_row_stride > 0) {
                         const uint8_t* xp = ds41::prefill_moe_tma::split_ag_row(
                             x_fp8, x_fp8_b, rid, ag_split_m, ag_row_stride);
                         sm.sm_xptr[pt]   = xp;
@@ -940,7 +987,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
             drain(m_off, m_valid, tile.has_next());
         }
     } else {
-        detail::p24d_setmaxnreg_inc<160>();
+        detail::p24d_setmaxnreg_inc<EXPERT_WAVE ? 152 : 160>();
         const P24dWorkItem c_it = sm.meta.it;
         const int c_e_cnt   = sm.meta.e_cnt;
         const int c_k_steps = H / K_STEP;
@@ -1101,7 +1148,7 @@ void rt_prefill_moe_w1w3_p24d_ws_kernel(
 // 2D. 384T, 2x6 warps. Each warp has one, two or three 16x32 fragments.
 //     Fastest for medium batch sizes M = 4096..11999 on GB10 sm_121a.
 // ============================================================================
-template <bool USE_GRID_CONST, int M_TILE = 96, bool FOUR_WAY = false>
+template <bool USE_GRID_CONST, int M_TILE = 96, bool FOUR_WAY = false, bool EXPERT_WAVE = false>
 __global__ __launch_bounds__(384, 1)
 void rt_prefill_moe_w1w3_p24d_384t_kernel(
     const __grid_constant__ CUtensorMap tmW1_all,
@@ -1153,6 +1200,10 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
 
     if constexpr (!USE_GRID_CONST) {
         if (tid == 0) {
+            if constexpr (EXPERT_WAVE) {
+                detail::p24d_acquire_tmap(d_w1_tmaps + e);
+                detail::p24d_acquire_tmap(d_w3_tmaps + e);
+            }
             ds41::prefill_moe_tma::p18c_prefetch_tmap(d_w1_tmaps + e);
             ds41::prefill_moe_tma::p18c_prefetch_tmap(d_w3_tmaps + e);
         }
@@ -1178,7 +1229,7 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
                     const uint8_t* xp = ag4.resolve(rid);
                     sm.sm_xptr[tid]   = xp;
                     sm.sm_xscptr[tid] = xp + H;
-                } else if (ag_row_stride > 0) {
+                } else if (!EXPERT_WAVE && ag_row_stride > 0) {
                     const uint8_t* xp = ds41::prefill_moe_tma::split_ag_row(
                         x_fp8, x_fp8_b, rid, ag_split_m, ag_row_stride);
                     sm.sm_xptr[tid]   = xp;
@@ -1196,9 +1247,13 @@ void rt_prefill_moe_w1w3_p24d_384t_kernel(
         const bool is_s1 = (tid < N_TILE);
         const int sc_loc = is_s1 ? tid : (tid - N_TILE);
         detail::ScaleRowCompact ws;
-        ws.init(is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e],
-                is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr),
-                n0 + sc_loc, k_blks, I_dim);
+        if constexpr (EXPERT_WAVE) {
+            ws.init_slot(is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e], n0 + sc_loc, k_blks, I_dim);
+        } else {
+            ws.init(is_s1 ? w1_s_ptrs[e] : w3_s_ptrs[e],
+                    is_s1 ? (w1_o_ptrs ? w1_o_ptrs[e] : nullptr) : (w3_o_ptrs ? w3_o_ptrs[e] : nullptr),
+                    n0 + sc_loc, k_blks, I_dim);
+        }
         __syncthreads();
 
         const int a_lim = m_valid * 8;
@@ -1454,6 +1509,8 @@ inline bool init_prefill_w1w3_p24d_kernel_attributes() noexcept {
     reg(rt_prefill_moe_w1w3_p24d_ws_kernel<true,  true,  true>, kSmemWs);
     reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true>,  kSmem384t);
     reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true,  96, true>,  kSmem384t);
+    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, false, true>, kSmemWs);
+    reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, false, true>,  kSmem384t);
     auto init_small = [&](auto rows) {
         constexpr int R = decltype(rows)::value;
         reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R>, static_cast<int>(sizeof(Smem384<R>)));
@@ -1466,6 +1523,7 @@ inline bool init_prefill_w1w3_p24d_kernel_attributes() noexcept {
     return ok;
 }
 
+// `wave_blocks` > 0: the CSR is one expert wave of a chunk with at most this many work items, see EXPERT_WAVE.
 inline void launch_prefill_moe_w1w3_p24d(
     const uint8_t* x_fp8,
     const uint8_t* x_scale,
@@ -1500,15 +1558,17 @@ inline void launch_prefill_moe_w1w3_p24d(
     bool           request_sized = false,
     int            sparse_cutoff = -1,
     bool           prime_tma = false,
-    bool           request_p43a = env_w1w3_p43a()
+    bool           request_p43a = env_w1w3_p43a(),
+    int            wave_blocks = 0
 ) noexcept {
     const int n_tiles = compute_n_tiles_192(I_rank);
     const int group = env_w1w3_p24d_grp();
     const bool reuse = sparse_cutoff < 0 && env_p24d_mtile_reuse();
     const bool sized = use_sized_queues(M, I_rank, work_cap, reuse, request_sized);
     const bool p43a = request_p43a && use_p43a(M, H, I_rank, reuse, group, sparse_cutoff);
-    const int limit = reuse ? ds41::kNumRoutedExperts * n_tiles
-                            : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
+    const int chunk_limit = reuse ? ds41::kNumRoutedExperts * n_tiles
+                                  : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
+    const int limit = wave_blocks > 0 && wave_blocks < chunk_limit ? wave_blocks : chunk_limit;
     const int max_work = !sized ? (limit < work_cap ? limit : work_cap)
                          : p43a ? p43a_sized_blocks(M, n_tiles, limit)
                                 : p41h::sized_main_blocks(M, n_tiles, limit);
@@ -1555,8 +1615,8 @@ inline void launch_prefill_moe_w1w3_p24d(
     const bool use_ws = should_use_ws_variant(M, ws_mode);
     if (use_ws) {
         constexpr size_t kSmem = sizeof(SmemW1W3P24dWs);
-        auto launch_ws = [&](auto stack, auto prime) {
-            rt_prefill_moe_w1w3_p24d_ws_kernel<decltype(stack)::value, decltype(prime)::value>
+        auto launch_ws = [&](auto stack, auto prime, auto rewritten) {
+            rt_prefill_moe_w1w3_p24d_ws_kernel<decltype(stack)::value, decltype(prime)::value, false, decltype(rewritten)::value>
                 <<<max_work, 512, kSmem, stream>>>(
                     tm1, tm3, x_fp8, x_scale, expert_rows, pair_rw, expert_offs, active_experts,
                     tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
@@ -1564,26 +1624,25 @@ inline void launch_prefill_moe_w1w3_p24d(
                     x_fp8_b, ag_split_m, ag_row_stride);
         };
         auto dispatch = [&](auto stack) {
-            if (prime_tma && !reuse) launch_ws(stack, std::true_type{});
-            else launch_ws(stack, std::false_type{});
+            if (prime_tma && !reuse) launch_ws(stack, std::true_type{}, std::false_type{});
+            else launch_ws(stack, std::false_type{}, std::false_type{});
         };
-        if (use_stack) dispatch(std::true_type{});
+        if (wave_blocks > 0) launch_ws(std::false_type{}, std::false_type{}, std::true_type{});
+        else if (use_stack) dispatch(std::true_type{});
         else dispatch(std::false_type{});
     } else {
         constexpr size_t kSmem = sizeof(SmemW1W3P24d384t);
-        if (use_stack) {
-            rt_prefill_moe_w1w3_p24d_384t_kernel<true><<<max_work, 384, kSmem, stream>>>(
-                tm1, tm3, x_fp8, x_scale, expert_rows, pair_rw, expert_offs, active_experts,
-                tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
-                act_fp8, act_scale, H, I_rank, witems, d_num_work,
-                x_fp8_b, ag_split_m, ag_row_stride);
-        } else {
-            rt_prefill_moe_w1w3_p24d_384t_kernel<false><<<max_work, 384, kSmem, stream>>>(
-                tm1, tm3, x_fp8, x_scale, expert_rows, pair_rw, expert_offs, active_experts,
-                tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
-                act_fp8, act_scale, H, I_rank, witems, d_num_work,
-                x_fp8_b, ag_split_m, ag_row_stride);
-        }
+        auto launch_384t = [&](auto stack, auto rewritten) {
+            rt_prefill_moe_w1w3_p24d_384t_kernel<decltype(stack)::value, 96, false, decltype(rewritten)::value>
+                <<<max_work, 384, kSmem, stream>>>(
+                    tm1, tm3, x_fp8, x_scale, expert_rows, pair_rw, expert_offs, active_experts,
+                    tm1_dev, w1_s_ptrs, w1_o_ptrs, tm3_dev, w3_s_ptrs, w3_o_ptrs,
+                    act_fp8, act_scale, H, I_rank, witems, d_num_work,
+                    x_fp8_b, ag_split_m, ag_row_stride);
+        };
+        if (wave_blocks > 0) launch_384t(std::false_type{}, std::true_type{});
+        else if (use_stack) launch_384t(std::true_type{}, std::false_type{});
+        else launch_384t(std::false_type{}, std::false_type{});
     }
 }
 

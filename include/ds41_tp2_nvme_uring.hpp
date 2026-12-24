@@ -957,6 +957,7 @@ struct ExpertReadOp {
     uint32_t byte_len    = static_cast<uint32_t>(kExpertSlotBytes);
     uint16_t buf_index   = 0u;
     uint32_t slot_tag    = 0u; // Optional caller-defined tag
+    uint32_t ready_bytes = 0u; // Role-major reads only: W13 bytes the read-ahead lane has put, or is putting, at dst
 };
 
 struct UringReadSqe {
@@ -1477,6 +1478,32 @@ struct Tp2NvmeEngineStats {
     uint64_t bytes_read                = 0ULL;
     uint64_t keepalive_ticks           = 0ULL;
     uint64_t arbiter_would_block       = 0ULL;
+    uint64_t read_ahead_chunks         = 0ULL;
+    uint64_t read_ahead_bytes          = 0ULL; // landed; not part of bytes_read
+    uint64_t read_ahead_failed         = 0ULL;
+};
+
+// Read-ahead lane: background reads for experts that a later layer will probably need. A demand read never waits
+// for them. It goes out at once and shares the drive with at most kReadAheadMaxChunks chunks (2 MiB), which is what
+// an io_uring request that is already on the drive costs, because it cannot be called back.
+inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
+inline constexpr uint32_t kReadAheadMaxChunks  = 4u;
+
+struct ReadAheadResult {
+    uint32_t slot_tag = 0u;
+    uint32_t bytes    = 0u;
+    bool     ok       = false;
+};
+
+struct ReadAheadChunk {
+    enum class State : uint8_t { Free, InFlight, Landed, Failed };
+    State          state       = State::Free;
+    bool           needed      = false; // the running demand read counts on these bytes
+    uint32_t       gen         = 0u;
+    uint32_t       bytes       = 0u;
+    uint32_t       slot_tag    = 0u;
+    const uint8_t* dst         = nullptr;
+    uint64_t       deadline_ns = 0ULL; // set at submission: polling does not extend it
 };
 
 struct AsyncReadFlight {
@@ -1566,6 +1593,7 @@ public:
         arbiter_       = arbiter;
         next_gen_      = 1u;
         flight_        = AsyncReadFlight{};
+        read_ahead_    = {};
         stats_         = Tp2NvmeEngineStats{};
         last_io_ns_.store(steady_now_ns(), std::memory_order_release);
 
@@ -1582,6 +1610,7 @@ public:
             arbiter_->release(flight_.priority, flight_.mdts_units);
         }
         flight_ = AsyncReadFlight{};
+        reset_read_ahead_locked();
         if (backend_) {
             backend_->close_ring();
             if (backend_->buffers_quarantined()) {
@@ -1678,6 +1707,8 @@ public:
     //     (24 or 48 x 128 KiB, mod-8 SQEs per expert) in parallel with GPU `W13 + SwiGLU`, issues
     //     ARM64 `dmb osh`, and returns true so caller publishes `done_seq` (`w2_done_seq`).
     //   - Fail-closed on EIO / ShortRead / Timeout / ForeignCqe in EITHER phase!
+    //   - An op with `ready_bytes` skips that part of W13. `on_w13_ready()` then also waits for the read-ahead chunks
+    //     that are still writing it, and one of those failing fails the read. Other chunks stay in the background.
     bool read_experts_role_major_sync(
         const ExpertReadOp* ops,
         uint32_t count,
@@ -1701,7 +1732,7 @@ public:
             return false;
         }
 
-        // Drain any in-flight async lookahead FIRST and IMMEDIATELY re-check fault state!
+        // Drain any in-flight async batch FIRST and IMMEDIATELY re-check fault state!
         if (flight_.active) {
             if (!drain_inflight_locked(/*blocking=*/true)) return false;
             if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
@@ -1715,6 +1746,7 @@ public:
         for (uint32_t i = 0u; i < count; ++i) {
             const auto& op = ops[i];
             if (op.byte_len < total_role_bytes || !op.dst ||
+                op.ready_bytes > w13_block_bytes || (op.ready_bytes % kPageBytes) != 0u ||
                 !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
                 op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
                 latch_fault_locked(NvmeFaultCode::BadAlign);
@@ -1738,12 +1770,14 @@ public:
         w13_ops_scratch_.reserve(count);
         w2_ops_scratch_.reserve(count);
 
+        uint64_t w13_bytes = 0ULL;
         for (const auto& op : sorted_ops_scratch_) {
             auto* base_ptr = static_cast<uint8_t*>(op.dst);
             ExpertReadOp w13{};
-            w13.file_offset = op.file_offset;
-            w13.dst         = base_ptr;
-            w13.byte_len    = w13_block_bytes;
+            w13.file_offset = op.file_offset + op.ready_bytes;
+            w13.dst         = base_ptr + op.ready_bytes;
+            w13.byte_len    = w13_block_bytes - op.ready_bytes;
+            w13_bytes += w13.byte_len;
             w13.buf_index   = op.buf_index;
             w13.slot_tag    = op.slot_tag;
             w13_ops_scratch_.push_back(w13);
@@ -1765,7 +1799,6 @@ public:
         const uint32_t qd          = backend_->ring_entries();
         const uint32_t gen_w13     = alloc_generation_locked();
         const uint32_t gen_w2      = alloc_generation_locked();
-        const uint64_t w13_bytes   = static_cast<uint64_t>(count) * static_cast<uint64_t>(w13_block_bytes);
         const uint64_t w2_bytes    = static_cast<uint64_t>(count) * static_cast<uint64_t>(w2_block_bytes);
         const uint64_t total_bytes = w13_bytes + w2_bytes;
 
@@ -1788,7 +1821,21 @@ public:
         const uint32_t combined_pad  = need_pad ? pad_count_mod8(combined_real, qd) : 0u;
         const uint32_t combined_sqes = combined_real + combined_pad;
 
-        if (combined_real > 0u && combined_sqes <= qd && total_bytes <= kBlkMqMaxInflightBytes) {
+        const bool combined = combined_real > 0u && combined_sqes <= qd && total_bytes <= kBlkMqMaxInflightBytes;
+
+        // The read-ahead chunks stay in flight next to a combined read. A batch that would not fit with them, or that
+        // needs waves of its own, lets them land first.
+        uint32_t ahead_rem = 0u;
+        if (!mark_needed_read_ahead_locked(sorted_ops_scratch_, ahead_rem)) return false;
+        if (!combined || combined_sqes + read_ahead_inflight_locked() > qd ||
+            total_bytes + read_ahead_inflight_bytes_locked() > kBlkMqMaxInflightBytes) {
+            if (!reap_read_ahead_locked(/*blocking=*/true) ||
+                !mark_needed_read_ahead_locked(sorted_ops_scratch_, ahead_rem)) {
+                return false;
+            }
+        }
+
+        if (combined) {
             wave_scratch_.clear();
             wave_scratch_.reserve(combined_sqes);
             wave_scratch_.insert(wave_scratch_.end(), sqe_scratch_.begin(), sqe_scratch_.end());
@@ -1861,15 +1908,27 @@ public:
             uint32_t w13_rem      = w13_real;
             uint32_t w2_rem       = w2_real;
             uint32_t pad_rem      = combined_pad;
-            bool     w13_notified = false;
             uint64_t verified_bytes = 0ULL;
+
+            // Every W13 byte is at its place: release its budget, emit ARM64 `dmb osh` and wake the GPU while the W2
+            // SQEs are already in flight.
+            bool w13_notified = false;
+            auto notify_w13 = [&]() {
+                if (w13_notified || w13_rem > 0u || ahead_rem > 0u) return;
+                w13_notified = true;
+                arb_guard.release_w13(w13_bytes);
+                host_to_gpu_dma_fence();
+                ++stats_.w13_phases_done;
+                if (on_w13_ready) on_w13_ready();
+            };
+            notify_w13(); // read ahead in full
 
             const uint64_t eff_timeout_ms = (cfg_.backend_cfg.enter_timeout_ms > 0u)
                                                 ? static_cast<uint64_t>(cfg_.backend_cfg.enter_timeout_ms)
                                                 : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
             const uint64_t deadline_ns = steady_now_ns() + eff_timeout_ms * 1000000ULL;
 
-            while (w13_rem > 0u || w2_rem > 0u || pad_rem > 0u) {
+            while (w13_rem > 0u || ahead_rem > 0u || w2_rem > 0u || pad_rem > 0u) {
                 if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
                     arb_guard.release_all();
                     latch_fault_locked(NvmeFaultCode::RingClosed);
@@ -1878,8 +1937,8 @@ public:
 
                 // While W13 is still pending, cap zero-syscall poll at w13_rem so we fire
                 // on_w13_ready() at the earliest possible CQE boundary without over-reaping W2.
-                const uint32_t total_rem = w13_rem + w2_rem + pad_rem;
-                const uint32_t reap_cap  = (w13_rem > 0u) ? w13_rem : total_rem;
+                const uint32_t total_rem = w13_rem + w2_rem + pad_rem + read_ahead_inflight_locked();
+                const uint32_t reap_cap  = (w13_rem + ahead_rem > 0u) ? (w13_rem + ahead_rem) : total_rem;
 
                 if (!backend_->poll_cqes(reap_cap, cqe_scratch_, fault)) {
                     arb_guard.release_all();
@@ -1919,9 +1978,22 @@ public:
                     const uint32_t g       = user_data_gen(cqe.user_data);
                     const uint32_t exp_len = user_data_payload(cqe.user_data);
                     if (g != gen_w13 && g != gen_w2) {
-                        arb_guard.release_all();
-                        latch_fault_locked(NvmeFaultCode::ForeignCqe);
-                        return false;
+                        const ReadAheadChunk* chunk = finish_read_ahead_locked(cqe);
+                        if (chunk == nullptr) {
+                            arb_guard.release_all();
+                            latch_fault_locked(NvmeFaultCode::ForeignCqe);
+                            return false;
+                        }
+                        if (chunk->needed) {
+                            if (chunk->state != ReadAheadChunk::State::Landed) {
+                                arb_guard.release_all();
+                                latch_fault_locked(cqe.res < 0 ? NvmeFaultCode::IoError : NvmeFaultCode::ShortRead);
+                                return false;
+                            }
+                            --ahead_rem;
+                            notify_w13();
+                        }
+                        continue;
                     }
                     if (cqe.res < 0) {
                         arb_guard.release_all();
@@ -1942,17 +2014,7 @@ public:
                         }
                         --w13_rem;
                         verified_bytes += static_cast<uint64_t>(cqe.res);
-                        if (w13_rem == 0u && !w13_notified) {
-                            // All W13 CQEs verified! Release W13 budget, emit ARM64 dmb osh,
-                            // and wake GPU immediately while W2 SQEs are ALREADY in flight!
-                            arb_guard.release_w13(w13_bytes);
-                            host_to_gpu_dma_fence();
-                            ++stats_.w13_phases_done;
-                            w13_notified = true;
-                            if (on_w13_ready) {
-                                on_w13_ready();
-                            }
-                        }
+                        notify_w13();
                     } else {
                         if (w2_rem == 0u) {
                             arb_guard.release_all();
@@ -2032,12 +2094,7 @@ public:
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
-        if (flight_.active) {
-            if (!drain_inflight_locked(/*blocking=*/true)) return false;
-            if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
-                return false;
-            }
-        }
+        if (!settle_ring_locked()) return false;
         sorted_ops_scratch_.assign(ops, ops + count);
         if (sorted_ops_scratch_.size() > 1u) {
             std::sort(sorted_ops_scratch_.begin(), sorted_ops_scratch_.end(),
@@ -2075,13 +2132,7 @@ public:
             return false;
         }
 
-        // If an async lookahead flight is active, drain it FIRST and IMMEDIATELY re-check ring_faulted_!
-        if (flight_.active) {
-            if (!drain_inflight_locked(/*blocking=*/true)) return false;
-            if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
-                return false;
-            }
-        }
+        if (!settle_ring_locked()) return false;
 
         const uint32_t qd = backend_->ring_entries();
         const uint32_t gen = alloc_generation_locked();
@@ -2221,6 +2272,7 @@ public:
             return false;
         }
         if (coalesced_ops_scratch_.empty()) return true;
+        if (!reap_read_ahead_locked(/*blocking=*/true)) return false;
         const ExpertReadOp* eff_ops = coalesced_ops_scratch_.data();
         const uint32_t eff_count    = static_cast<uint32_t>(coalesced_ops_scratch_.size());
 
@@ -2356,6 +2408,64 @@ public:
         return ok;
     }
 
+    // Starts one read-ahead chunk of up to kReadAheadChunkBytes. Never waits: false means "not now" (all chunks in
+    // flight, an async batch on the ring, or the arbiter has work that comes first) or a faulted ring.
+    bool try_read_ahead(const ExpertReadOp& op) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) return false;
+        if (op.byte_len == 0u || op.byte_len > kReadAheadChunkBytes ||
+            !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
+            op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
+            return false;
+        }
+        if (flight_.active) return false;
+        const auto chunk = std::find_if(read_ahead_.begin(), read_ahead_.end(), [](const ReadAheadChunk& c) noexcept {
+            return c.state == ReadAheadChunk::State::Free;
+        });
+        if (chunk == read_ahead_.end()) return false;
+        if (arbiter_ && !arbiter_->try_acquire_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len)) {
+            ++stats_.arbiter_would_block;
+            return false;
+        }
+
+        const uint32_t gen = alloc_generation_locked();
+        UringReadSqe sqe{};
+        sqe.file_offset = op.file_offset;
+        sqe.dst         = op.dst;
+        sqe.len         = op.byte_len;
+        sqe.buf_index   = op.buf_index;
+        sqe.user_data   = encode_user_data(gen, op.byte_len);
+        NvmeFaultCode fault = NvmeFaultCode::None;
+        if (!backend_->submit_sqes(&sqe, 1u, fault)) {
+            if (arbiter_) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len);
+            latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+            return false;
+        }
+        chunk->state    = ReadAheadChunk::State::InFlight;
+        chunk->needed   = false;
+        chunk->gen      = gen;
+        chunk->bytes    = op.byte_len;
+        chunk->slot_tag = op.slot_tag;
+        chunk->dst      = static_cast<const uint8_t*>(op.dst);
+        chunk->deadline_ns = steady_now_ns() + enter_timeout_ns();
+        ++stats_.read_ahead_chunks;
+        ++stats_.sqes_submitted;
+        return true;
+    }
+
+    // Appends the read-ahead chunks that finished since the last call, without a syscall unless `wait` asks to let
+    // all of them land. A failed chunk is only a result here. Returns false on a faulted ring.
+    bool collect_read_ahead(std::vector<ReadAheadResult>& out, bool wait = false) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (ring_faulted_.load(std::memory_order_acquire) || !reap_read_ahead_locked(wait)) return false;
+        for (ReadAheadChunk& c : read_ahead_) {
+            if (c.state != ReadAheadChunk::State::Landed && c.state != ReadAheadChunk::State::Failed) continue;
+            out.push_back({c.slot_tag, c.bytes, c.state == ReadAheadChunk::State::Landed});
+            c = ReadAheadChunk{};
+        }
+        return true;
+    }
+
     // Cancel & fail-close the ring cleanly (for fault injection / abort wakeup).
     void force_fault(NvmeFaultCode code = NvmeFaultCode::Aborted) noexcept {
         std::lock_guard<std::mutex> lk(io_mu_);
@@ -2363,6 +2473,12 @@ public:
     }
 
 private:
+    uint64_t enter_timeout_ns() const noexcept {
+        const uint32_t ms = cfg_.backend_cfg.enter_timeout_ms > 0u ? cfg_.backend_cfg.enter_timeout_ms
+                                                                   : kDefaultEnterTimeoutMs;
+        return static_cast<uint64_t>(ms) * 1000000ULL;
+    }
+
     uint32_t alloc_generation_locked() noexcept {
         const uint32_t g = next_gen_;
         next_gen_ = next_generation(next_gen_);
@@ -2617,10 +2733,7 @@ private:
     bool drain_inflight_locked(bool blocking) {
         if (!flight_.active) return true;
 
-        const uint64_t timeout_ms = (cfg_.backend_cfg.enter_timeout_ms > 0u)
-                                        ? static_cast<uint64_t>(cfg_.backend_cfg.enter_timeout_ms)
-                                        : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
-        const uint64_t deadline_ns = steady_now_ns() + timeout_ms * 1000000ULL;
+        const uint64_t deadline_ns = steady_now_ns() + enter_timeout_ns();
 
         do {
             if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
@@ -2707,6 +2820,105 @@ private:
         return true;
     }
 
+    uint32_t read_ahead_inflight_locked() const noexcept {
+        uint32_t n = 0u;
+        for (const ReadAheadChunk& c : read_ahead_) n += (c.state == ReadAheadChunk::State::InFlight) ? 1u : 0u;
+        return n;
+    }
+
+    uint64_t read_ahead_inflight_bytes_locked() const noexcept {
+        uint64_t n = 0ULL;
+        for (const ReadAheadChunk& c : read_ahead_) n += (c.state == ReadAheadChunk::State::InFlight) ? c.bytes : 0u;
+        return n;
+    }
+
+    bool read_ahead_overdue_locked() const noexcept {
+        const uint64_t now = steady_now_ns();
+        return std::any_of(read_ahead_.begin(), read_ahead_.end(), [now](const ReadAheadChunk& c) noexcept {
+            return c.state == ReadAheadChunk::State::InFlight && now >= c.deadline_ns;
+        });
+    }
+
+    // Books the completion of a read-ahead chunk. Returns nullptr when the CQE belongs to none.
+    const ReadAheadChunk* finish_read_ahead_locked(const UringCqe& cqe) noexcept {
+        if (user_data_is_pad(cqe.user_data)) return nullptr;
+        for (ReadAheadChunk& c : read_ahead_) {
+            if (c.state != ReadAheadChunk::State::InFlight || c.gen != user_data_gen(cqe.user_data)) continue;
+            const bool ok = cqe.res >= 0 && static_cast<uint32_t>(cqe.res) == c.bytes;
+            c.state = ok ? ReadAheadChunk::State::Landed : ReadAheadChunk::State::Failed;
+            if (arbiter_) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, c.bytes);
+            if (ok) stats_.read_ahead_bytes += c.bytes;
+            else    ++stats_.read_ahead_failed;
+            return &c;
+        }
+        return nullptr;
+    }
+
+    // Takes finished chunks off the completion queue. Only valid while nothing else is in flight.
+    bool reap_read_ahead_locked(bool blocking) {
+        for (uint32_t left = read_ahead_inflight_locked(); left > 0u; left = read_ahead_inflight_locked()) {
+            NvmeFaultCode fault = NvmeFaultCode::None;
+            const bool ok = blocking ? backend_->wait_cqes(left, /*use_decode_spin=*/true, cqe_scratch_, fault)
+                                     : backend_->poll_cqes(left, cqe_scratch_, fault);
+            if (!ok) {
+                latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+                return false;
+            }
+            if (cqe_scratch_.empty()) {
+                // A chunk that never lands must not keep its arbiter share for good. Its slot is still a DMA target,
+                // so the ring fails closed, as for a blocking wait.
+                if (!blocking && !read_ahead_overdue_locked()) return true;
+                latch_fault_locked(NvmeFaultCode::Timeout);
+                return false;
+            }
+            for (const UringCqe& cqe : cqe_scratch_) {
+                if (finish_read_ahead_locked(cqe) == nullptr) {
+                    latch_fault_locked(NvmeFaultCode::ForeignCqe);
+                    return false;
+                }
+            }
+            last_io_ns_.store(steady_now_ns(), std::memory_order_release);
+            host_to_gpu_dma_fence();
+            if (!blocking) return true;
+        }
+        return true;
+    }
+
+    // Finds the chunks that still write into the `ready_bytes` of these ops. A chunk in there that has failed since
+    // the caller last collected fails the read: the caller already counts its bytes as present.
+    bool mark_needed_read_ahead_locked(const std::vector<ExpertReadOp>& ops, uint32_t& out_inflight) noexcept {
+        out_inflight = 0u;
+        for (ReadAheadChunk& c : read_ahead_) {
+            if (c.state == ReadAheadChunk::State::Free) continue;
+            c.needed = std::any_of(ops.begin(), ops.end(), [&c](const ExpertReadOp& op) noexcept {
+                const uint8_t* lo = static_cast<const uint8_t*>(op.dst);
+                return op.ready_bytes > 0u && c.dst >= lo && c.dst + c.bytes <= lo + op.ready_bytes;
+            });
+            if (!c.needed) continue;
+            if (c.state == ReadAheadChunk::State::Failed) {
+                latch_fault_locked(NvmeFaultCode::IoError);
+                return false;
+            }
+            out_inflight += (c.state == ReadAheadChunk::State::InFlight) ? 1u : 0u;
+        }
+        return true;
+    }
+
+    // Gives the budget of chunks in flight back and forgets all of them; the ring is about to be closed.
+    void reset_read_ahead_locked() noexcept {
+        if (const uint64_t bytes = read_ahead_inflight_bytes_locked(); arbiter_ && bytes > 0ULL) {
+            arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, bytes);
+        }
+        read_ahead_ = {};
+    }
+
+    // A blocking read owns the completion queue: the async batch and the read-ahead chunks finish first.
+    bool settle_ring_locked() {
+        if (flight_.active && !drain_inflight_locked(/*blocking=*/true)) return false;
+        return reap_read_ahead_locked(/*blocking=*/true) && !ring_faulted_.load(std::memory_order_acquire) &&
+               backend_ && backend_->is_open();
+    }
+
     void latch_fault_locked(NvmeFaultCode code) noexcept {
         const uint32_t prev = last_fault_code_.load(std::memory_order_acquire);
         if (prev == static_cast<uint32_t>(NvmeFaultCode::None)) {
@@ -2715,6 +2927,7 @@ private:
         ring_faulted_.store(true, std::memory_order_release);
         release_flight_arbiter_locked();
         flight_.active = false;
+        reset_read_ahead_locked();
         if (backend_) {
             backend_->cancel_all_inflight();
             backend_->close_ring();
@@ -2738,6 +2951,7 @@ private:
     NvmeArbiter*                       arbiter_       = nullptr;
     uint32_t                           next_gen_      = 1u;
     AsyncReadFlight                    flight_{};
+    std::array<ReadAheadChunk, kReadAheadMaxChunks> read_ahead_{};
     Tp2NvmeEngineStats                 stats_{};
     std::vector<UringReadSqe>          sqe_scratch_;
     std::vector<UringReadSqe>          w2_sqe_scratch_;

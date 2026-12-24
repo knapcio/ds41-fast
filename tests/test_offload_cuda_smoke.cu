@@ -1,10 +1,12 @@
-// Compile-only check of the CUDA half of ds41_tp2_split_moe.cuh (`make cuda-check-offload`, no GPU needed).
+// Compile-only check of the CUDA half of ds41_tp2_split_moe.cuh and ds41_nvme_router_pred.cuh
+// (`make cuda-check-offload`, no GPU needed).
 //
 // The host tests build without __CUDACC__, so they see neither the kernels nor the launchers. This unit instantiates
 // every width-dependent launcher and its kernels the way the runtime calls them: the expert width and the slot offsets
 // come from the geometry of the world size. A launcher that falls back to a two-rank width does not compile here.
 
 #include "ds41_nvme_offload_spec.hpp"
+#include "ds41_nvme_router_pred.cuh"
 #include "ds41_tp2_split_moe.cuh"
 
 namespace sp = ds41::tp2_split_moe;
@@ -49,6 +51,8 @@ cudaError_t offload_cuda_smoke(int world_size, cudaStream_t stream) {
                                                    tmaps, tmaps, ptrs, i32, nullptr, ptrs_out, ptrs_out, offs_out,
                                                    ptrs_out, ptrs_out, offs_out, ptrs_out, ptrs_out, offs_out,
                                                    tmaps_out, tmaps_out, tmaps_out, tmaps_out, I, stream),
+        ds41::router_pred::launch_nvme_predict_next_layer_cold(nullptr, nullptr, f32, 0u, ptrs, u64, db, f32_out, 3, M,
+                                                               I, ds41::router_pred::kMaxCandidates, stream),
     };
     for (cudaError_t rc : rcs) {
         if (rc != cudaSuccess) return rc;

@@ -55,6 +55,7 @@
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_nvme_kv_tier.hpp"
+#include "ds41_nvme_router_pred.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #include "ds41_pp_profile_stages.hpp"
 #include "ds41_prefill_ctrl.hpp"
@@ -80,6 +81,7 @@
 #include "ds41_engram_queue_lookahead.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
+#include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_vision_roce_bcast.hpp"
@@ -329,6 +331,16 @@ std::vector<Row> table() {
         {"DS41_C1_K8_UNLOCK_TP3", "1", kOn, [] {
             const auto on = [](int world) { return ds41::c1::TreeCostV2Config::from_env({}, world).k8_unlocked; };
             return on(4) ? std::string("on at four nodes") : b(on(3)); }},
+        {"DS41_OFFLOAD_ROUTER_PRED", "1", kOn, [] {
+            // On at one node only.
+            using ds41::router_pred::config_from_env;
+            return config_from_env(1).enabled && !config_from_env(2).enabled ? std::string("1") : std::string("other"); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_K", "3", kValue, [] { return n(int(ds41::router_pred::config_from_env(1).max_candidates)); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_SKIP", "0-1,15-16", kValue, [] {
+            const auto c = ds41::router_pred::config_from_env(1);
+            std::string skipped;
+            for (int l = 0; l <= ds41::router_pred::kLastLayer; ++l) if (!c.predicts(l, 1)) skipped += n(l) + " ";
+            return skipped == "0 1 15 16 " ? std::string("0-1,15-16") : skipped; }},
         {"DS41_NVME_KV_VERIFY", "0", kTest, [] { return b(ds41::nvme_kv::TierConfig::from_env().verify_device); }},
         {"DS41_VERIFY_EXPERTS_SHA256", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_VERIFY_EXPERTS_SHA256\"); vsha && std::atoi(vsha) != 0"},
         {"DS41_VISION_CACHE_VERIFY", "0", kTest, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_VERIFY\", 0) != 0"},
@@ -340,6 +352,8 @@ std::vector<Row> table() {
         {"DS41_PROFILE_OPS", "0", kTest, {}, api, "const char* ops_env = std::getenv(\"DS41_PROFILE_OPS\")"},
         {"DS41_PROFILE_SKEW", "0", kTest, {}, mesh, "if (const char* ep = std::getenv(\"DS41_PROFILE_SKEW\"))"},
         {"DS41_PROFILE_EXPERTS", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_PROFILE_EXPERTS\")"},
+        {"DS41_TP2_SCALE_HYB", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_SCALE_HYB\")"},
+        {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
@@ -402,7 +416,7 @@ void check_unlisted_test_switches(const std::vector<Row>& rows) {
     const std::set<std::string> not_switches = {
         "DS41_SPEC_VERIFY_MODE", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_C",
         "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE", "DS41_C1_PIPE_ALLOW_DYNK",
-        "DS41_BENCH_TOKENIZER"};
+        "DS41_BENCH_TOKENIZER", "DS41_TP2_CAP_PROFILE"};
     std::set<std::string> listed;
     for (const auto& r : rows) listed.insert(r.name);
     const std::regex var("\"(DS41_[A-Z0-9_]+)\"");

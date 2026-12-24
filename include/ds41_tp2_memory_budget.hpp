@@ -21,6 +21,7 @@
 #include "ds41_config.h"
 #include "ds41_gb10_display_carveout.hpp"
 #include "ds41_packed_bf16.hpp"
+#include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp_policy.hpp"
 #include "ds41_vision_nvme_offload.hpp"
 
@@ -29,6 +30,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 
 namespace ds41::tp2_budget {
@@ -53,8 +55,7 @@ inline constexpr uint64_t kTp2ExpertW1Bytes      = 1152ULL * 2560ULL; // 2,949,1
 inline constexpr uint64_t kTp2ExpertW3Bytes      = 1152ULL * 2560ULL; // 2,949,120 B (45 x 64 KiB)
 inline constexpr uint64_t kTp2ExpertW2Bytes      = 5120ULL * 576ULL;  // 2,949,120 B (45 x 64 KiB)
 inline constexpr uint64_t kTp2ExpertNibbleBytes  = kTp2ExpertW1Bytes + kTp2ExpertW3Bytes + kTp2ExpertW2Bytes; // 8,847,360 B (8.4375 MiB)
-inline constexpr uint64_t kTp2ExpertHybScaleBytes = 97536ULL;         // ~95.25 KiB with inline_w2_u64
-inline constexpr uint64_t kTp2ExpertCompactSlotBytes = 8978432ULL;    // 8.5625 MiB (137 x 64 KiB)
+inline constexpr uint64_t kTp2ExpertCompactSlotBytes = ds41::tp2::kCompactSlotStrideBytes; // 9,048,064 B (8.629 MiB)
 inline constexpr uint64_t kTp2ExpertStreamSlotBytes  = 9437184ULL;    // 9.000 MiB (72 x 128 KiB mod-8)
 
 inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
@@ -84,8 +85,8 @@ enum class BudgetPreset : uint8_t {
     V3MaxRam             = 3,
     V3WithLoan           = 4,
     StageB1UniformVmm    = 5, // +1968 MiB Carve-Out + 12b BF16 + NVMe Vision (9.00 MiB VMM -> ~11,207 slots = 73.0%)
-    StageB2HybridCompact = 6, // +8.5625 MiB cudaMalloc hot + enc wq_b/wo_a (-> ~11,855 slots = 77.2%)
-    StageB2HybridWithLoan = 7, // Stage B-2 + 1536 MiB Elastic KV Loan (floor >= 3072 MiB -> ~12,034 slots = 78.4%)
+    StageB2HybridCompact = 6, // +8.629 MiB cudaMalloc hot + enc wq_b/wo_a (-> ~11,802 slots = 76.8%)
+    StageB2HybridWithLoan = 7, // Stage B-2 + 1536 MiB Elastic KV Loan (floor >= 3072 MiB -> ~11,980 slots = 78.0%)
 };
 
 struct Tp2ReclamationPolicy {
@@ -108,7 +109,7 @@ struct Tp2ReclamationPolicy {
     bool       packed_bf16_lm_embed  = false; // Exact 12-bit packed BF16 (0-ULP, -25% head/embed/comp = ~316..356 MiB)
     uint64_t   packed_bf16_reclaim_mib = ds41::packed_bf16::kTp2TotalReclaimMiB; // 356 MiB (configurable 316..356 MiB)
     bool       raw_ue8m0_no_row_offs = false; // True in Stage B-1 uniform 9.000 MiB raw UE8M0 mode (0 MiB row_offs)
-    bool       compact_hot_cuda_malloc = false; // True in Stage B-2 Hybrid 8.5625 MiB cudaMalloc hot tier
+    bool       compact_hot_cuda_malloc = false; // True in Stage B-2: compact cudaMalloc hot slots
     bool       global_slot_pool      = false; // Unified cross-layer GlobalExpertSlotPool
     uint64_t   extra_kernel_uvm_mib  = 0ULL;  // Optional Stage C 64 KiB kernel + UVM leaf packing (+1,824 MiB)
     uint32_t   max_model_len         = kTp2MinCtxTokens;     // >= 327,680 (320K)
@@ -208,10 +209,9 @@ struct Tp2ReclamationPolicy {
     ) noexcept {
         Tp2ReclamationPolicy p = stage_b1_uniform_vmm();
         p.shard_encoder_wq_wo     = true;
-        p.raw_ue8m0_no_row_offs   = false;
-        p.compact_hot_cuda_malloc = true;
+        p.compact_hot_cuda_malloc = true; // packed rows have a fixed stride: still no row offset tables
         p.packed_bf16_reclaim_mib = packed_bf16_mib;
-        p.expert_slot_bytes       = kTp2ExpertCompactSlotBytes; // 8.5625 MiB (8,978,432 B) compact hot tier!
+        p.expert_slot_bytes       = kTp2ExpertCompactSlotBytes; // compact hot tier
         return p;
     }
 
@@ -593,6 +593,36 @@ inline constexpr std::array<double, kTp2NumLayers> default_1214_entropy_weights(
         0.78, 0.81, 0.85, 0.90, // L32..L35
         0.94, 0.98, 1.02, 1.08  // L36..L39
     }};
+}
+
+// How the resident slots are spread over the layers (`DS41_TP2_CAP_PROFILE`, the same value on both ranks).
+//   Entropy: the calibrated weights above.
+//   Tail:    all 384 experts of L0, and three times the weight for the CED decoder L20..L39 relative to L1..L19.
+//            The total stays the same, so L1..L19 pay for it with more cold reads in every prefill chunk.
+enum class CapProfile : uint8_t { Entropy = 0, Tail = 1 };
+
+inline constexpr int kCapProfileTailFirstLayer = 20;
+
+// False for an unknown name, so a typo stops the boot instead of picking a profile silently.
+inline bool parse_cap_profile(const char* name, CapProfile& out) noexcept {
+    out = CapProfile::Entropy;
+    if (name == nullptr || name[0] == '\0' || std::strcmp(name, "entropy") == 0) return true;
+    if (std::strcmp(name, "tail") != 0) return false;
+    out = CapProfile::Tail;
+    return true;
+}
+
+inline constexpr const char* cap_profile_name(CapProfile profile) noexcept {
+    return profile == CapProfile::Tail ? "tail" : "entropy";
+}
+
+inline constexpr std::array<double, kTp2NumLayers> cap_profile_weights(CapProfile profile) noexcept {
+    std::array<double, kTp2NumLayers> w = default_1214_entropy_weights();
+    if (profile != CapProfile::Tail) return w;
+    // The solver never exceeds 384, so this weight fills L0 before any other layer gets a slot above the floor.
+    w[0] = 1.0e6;
+    for (int l = kCapProfileTailFirstLayer; l < kTp2NumLayers; ++l) w[static_cast<size_t>(l)] *= 3.0;
+    return w;
 }
 
 // Deterministic bounded Hamilton water-filling allocator.

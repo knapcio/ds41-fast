@@ -9,20 +9,23 @@ namespace ds41::gumbel_1ag {
 
 // Each tile contributes its exact Top-64, even if all winners belong to
 // the same thread stripe. Reuse the idle receive buffer until the gather.
+// Grid: tiles, depths, shards of this rank. `vocab` is the length of a logits row.
 static __global__ void select_tiles(const float* logits, uint64_t* partial, int vocab) {
     using Sort = cub::BlockRadixSort<uint64_t, 256, kTileSize / 256>;
     __shared__ Sort::TempStorage tmp;
     uint64_t keys[kTileSize / 256];
+    const float* row = logits + blockIdx.y * vocab + blockIdx.z * kShardVocab;
     #pragma unroll
     for (int i = 0; i < kTileSize / 256; ++i) {
         const int v = blockIdx.x * kTileSize + threadIdx.x + 256 * i;
-        keys[i] = v < vocab ? key(logits[blockIdx.y * vocab + v], v) : 0;
+        keys[i] = v < kShardVocab ? key(row[v], v) : 0;
     }
     Sort(tmp).SortDescendingBlockedToStriped(keys, 0, 32 + kIdBits);
     if (threadIdx.x < kLocal)
-        partial[(blockIdx.y * kTiles + blockIdx.x) * kLocal + threadIdx.x] = keys[0];
+        partial[((blockIdx.z * gridDim.y + blockIdx.y) * kTiles + blockIdx.x) * kLocal + threadIdx.x] = keys[0];
 }
 
+// Grid: depths, shards of this rank.
 static __global__ void pack_rows(const uint64_t* partial, const int8_t* weights, const float* scale,
                                  ShortlistCandI8* local, int offset) {
     constexpr int n = kTiles * kLocal / 256;
@@ -31,15 +34,16 @@ static __global__ void pack_rows(const uint64_t* partial, const int8_t* weights,
     __shared__ uint64_t top[kLocal];
     uint64_t keys[n];
     const int t = threadIdx.x;
+    const int row = blockIdx.y * gridDim.x + blockIdx.x, base = blockIdx.y * kShardVocab;
     #pragma unroll
     for (int i = 0; i < n; ++i)
-        keys[i] = partial[blockIdx.x * kTiles * kLocal + t + i * 256];
+        keys[i] = partial[row * kTiles * kLocal + t + i * 256];
     Sort(tmp).SortDescendingBlockedToStriped(keys, 0, 32 + kIdBits);
     if (t < kLocal) top[t] = keys[0];
     __syncthreads();
     for (int c = t / 16; c < kLocal; c += 16) {
-        const int v = token(top[c]);
-        auto& dst = local[blockIdx.x * kLocal + c];
+        const int v = top[c] ? base + token(top[c]) : -1;
+        auto& dst = local[row * kLocal + c];
         if ((t & 15) == 0) {
             dst.tok_id = v < 0 ? -1 : offset + v;
             dst.base_logit = v < 0 ? -INFINITY : value(top[c]);
@@ -49,6 +53,14 @@ static __global__ void pack_rows(const uint64_t* partial, const int8_t* weights,
         reinterpret_cast<uint4*>(dst.mk_w)[t & 15] = v < 0 ? make_uint4(0,0,0,0) :
             reinterpret_cast<const uint4*>(weights)[v * 16 + (t & 15)];
     }
+}
+
+// Shortlist of this rank's shards, ready for the gather.
+inline void launch_shortlist(const float* logits, uint64_t* partial, const int8_t* weights, const float* scale,
+                             ShortlistCandI8* local, int vocab, int offset, int depth, cudaStream_t stream) {
+    const int shards = shards_per_rank(vocab);
+    select_tiles<<<dim3(kTiles, depth, shards), 256, 0, stream>>>(logits, partial, vocab);
+    pack_rows<<<dim3(depth, shards), 256, 0, stream>>>(partial, weights, scale, local, offset);
 }
 
 // One warp per candidate, matching P17F's eight FMAs, halving tree and row scale.

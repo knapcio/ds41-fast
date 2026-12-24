@@ -82,10 +82,12 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const uint8_t* const* __restrict__ w2_ptrs,
     const uint8_t* const* __restrict__ s2_ptrs,
     const uint32_t* const* __restrict__ s2_offs,
-    const float* __restrict__ shared_out,
-    float* __restrict__ out_fp32_band,
+    // No __restrict__ on these three: the waves of two ranks accumulate in the output, which may also hold the
+    // shared expert (ds41_tp2_prefill_tma.cuh). The tickets order every access.
+    const float* shared_out,
+    float* out_fp32_band,
     uint32_t* __restrict__ ticket_band,
-    float* __restrict__ moe_out_f32,
+    float* moe_out_f32,
     uint32_t* __restrict__ work_ctr,
     int N, int nt256_start, int nt256_per_band,
     int out_row_stride, int out_col_base,
@@ -539,6 +541,13 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             if (o2_e == nullptr) {
                 sp2_row   = s2_e + static_cast<size_t>(sc_col) * K_BLKS;
                 mode2_row = 255u;
+                if constexpr (ds41::tp2::has_compact_slots(InterWidth)) {
+                    // S2 of an expert slot, raw or packed.
+                    static_assert(ds41::tp2::kScaleRowRaw == 255u);
+                    const auto r = ds41::tp2::open_slot_scale_row(s2_e, static_cast<uint32_t>(sc_col), K_BLKS);
+                    sp2_row   = r.row;
+                    mode2_row = static_cast<uint8_t>(r.mode);
+                }
             } else {
                 sp2_row   = s2_e + __ldg(o2_e + sc_col);
                 mode2_row = __ldg(sp2_row);

@@ -33,8 +33,9 @@
 //         (`cudaMalloc` in Mode A, or persistent 4x1,008 MiB VMM in Mode B)
 //       * `cold_staging_ptrs[40][384]` : transient single-layer cold staging
 //         pointers ONLY, cleared back to `nullptr` after Phase B / promotion!
-//     All non-null entries address uniform 9.000 MiB (`9,437,184 B`) raw-UE8M0
-//     expert blobs with identical sub-offsets (`kTp2AbiOffW1..kTp2AbiOffS2`).
+//     Staged entries address 9.000 MiB (`9,437,184 B`) raw-UE8M0 expert blobs with
+//     sub-offsets `kTp2AbiOffW1..kTp2AbiOffS2`. A resident entry is a slot reference:
+//     the same raw blob, or a compact slot when bit 0 is set (`ds41_tp2_compact_slot.hpp`).
 // ============================================================================
 
 #include "ds41_config.h"
@@ -281,7 +282,7 @@ struct alignas(8) Tp2PromotionRecord {
     int32_t        resident_slot_id; // offset  8: destination resident slot index (-1 if not admitted)
     int32_t        victim_eid;       // offset 12: evicted logical expert ID (-1 if none)
     const uint8_t* src_staging_ptr;  // offset 16: HOST_NUMA staging source (9.000 MiB raw UE8M0)
-    uint8_t*       dst_resident_ptr; // offset 24: cudaMalloc resident destination (9.000 MiB raw UE8M0)
+    uint8_t*       dst_resident_ptr; // offset 24: cudaMalloc resident slot reference (raw or compact)
 };
 
 static_assert(std::is_standard_layout<Tp2PromotionRecord>::value);
@@ -364,7 +365,8 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     uint32_t prefetch_count;                           // offset 268
     uint32_t prefetch_eids[kTp2DoorbellLookaheadMaxK]; // offset 272 (16 B)
     uint64_t prefetch_bm[kTp2DoorbellBitmapWords];     // offset 288 (48 B)
-    uint8_t  pad_cl2[128 - 80];
+    uint64_t prefetch_after_seq;                       // offset 336: read ahead only once this request is served
+    uint8_t  pad_cl2[128 - 88];
 
     // Cache Lines 3..6 (bytes 384..895): 4-slot GPU -> CPU request ring
     Tp2DoorbellSlot slots[kTp2DoorbellRingSlots];      // offset 384 (512 B)
@@ -438,6 +440,7 @@ static_assert(offsetof(Tp2DoorbellAbi, prefetch_layer) == 264);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_count) == 268);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_eids) == 272);
 static_assert(offsetof(Tp2DoorbellAbi, prefetch_bm) == 288);
+static_assert(offsetof(Tp2DoorbellAbi, prefetch_after_seq) == 336);
 static_assert(offsetof(Tp2DoorbellAbi, slots) == 384);
 static_assert(offsetof(Tp2DoorbellAbi, out_promotions) == 896);
 
@@ -445,9 +448,9 @@ static_assert(offsetof(Tp2DoorbellAbi, out_promotions) == 896);
 // 6. Clean Split Resident (`hot_slot_ptrs`) vs Transient Staging
 //    (`cold_staging_ptrs`) Pointer Table (`HOST_NUMA` VMM Coherent Memory)
 //
-//    Every non-null pointer targets a uniform 9.000 MiB raw-UE8M0 expert blob:
-//      - `hot_slot_ptrs[L][e]`     : persistent resident slot ONLY (never staging!)
-//      - `cold_staging_ptrs[L][e]` : transient single-layer cold slot ONLY
+//      - `hot_slot_ptrs[L][e]`     : persistent resident slot reference ONLY, raw or
+//                                    compact (never staging!)
+//      - `cold_staging_ptrs[L][e]` : transient single-layer raw 9.000 MiB cold slot ONLY
 //                                    (cleared to nullptr after Phase B / promote!)
 // ============================================================================
 

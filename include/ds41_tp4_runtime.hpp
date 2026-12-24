@@ -32,12 +32,15 @@
 
 #include "ds41_gb10_display_carveout.hpp"
 #include "ds41_nvme_offload_spec.hpp"
+#include "ds41_nvme_router_pred.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_experts_format.hpp"
 #include "ds41_tp2_memory_budget.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
+#include "ds41_tp2_prefill_tma.hpp"
+#include "ds41_tp2_tail_batch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -163,6 +166,23 @@ inline uint32_t resolve_tp2_avg_cap(
     return resolve_clamped_u32_env(env_avg_cap, default_avg_cap, 1u, ds41::tp2::kNumExperts);
 }
 
+// The raw slot size behind a resident slot size: 9 MiB for a compact slot, else the size itself (18 MiB at W=1).
+inline constexpr uint64_t raw_slot_bytes_of(uint64_t resident_slot_bytes) noexcept {
+    return resident_slot_bytes == ds41::tp2::kCompactSlotStrideBytes ? ds41::tp2::kExpertSlotBytes : resident_slot_bytes;
+}
+
+// DS41_TP2_AVG_CAP is a memory budget in raw slots per layer. This is the number of residents of `slot_bytes` that
+// fit in it. So a setting that was checked for free RAM keeps its RAM, and compact slots hold more experts.
+inline constexpr uint32_t residents_for_avg_cap(uint32_t avg_cap, uint64_t slot_bytes) noexcept {
+    if (slot_bytes == 0ULL) return avg_cap;
+    const uint64_t cap = avg_cap * raw_slot_bytes_of(slot_bytes) / slot_bytes;
+    return cap < ds41::tp2::kNumExperts ? static_cast<uint32_t>(cap) : ds41::tp2::kNumExperts;
+}
+static_assert(residents_for_avg_cap(kDefaultAvgCap, ds41::tp2::kExpertSlotBytes) == kDefaultAvgCap);
+static_assert(residents_for_avg_cap(kDefaultAvgCap, ds41::tp2::kCompactSlotStrideBytes) == 278u);
+static_assert(residents_for_avg_cap(252u, ds41::tp2::kCompactSlotStrideBytes) == 262u);
+static_assert(residents_for_avg_cap(130u, ds41::tp::NvmeOffloadSpec::for_world(1).slot_bytes) == 130u); // W=1: raw only
+
 inline uint32_t compute_auto_tp2_avg_cap(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -253,7 +273,8 @@ inline bool compute_stage_a_layer_caps(
     std::array<uint32_t, ds41::tp2::kNumLayers>& out_caps,
     uint32_t& out_min_cap,
     uint32_t& out_max_cap,
-    uint32_t min_layer_cap = ds41::tp2_budget::kTp2MinLayerCap
+    uint32_t min_layer_cap = ds41::tp2_budget::kTp2MinLayerCap,
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
 ) noexcept {
     out_caps.fill(0u);
     out_min_cap = 0u;
@@ -265,7 +286,7 @@ inline bool compute_stage_a_layer_caps(
         ? eff_min
         : std::max<uint32_t>(1u, avg_cap);
     if (!ds41::tp2_budget::compute_nonuniform_layer_caps(
-            total_slots, ds41::tp2_budget::default_1214_entropy_weights(), out_caps, floor_cap)) {
+            total_slots, ds41::tp2_budget::cap_profile_weights(profile), out_caps, floor_cap)) {
         return false;
     }
     uint32_t mn = ds41::tp2::kNumExperts;
@@ -313,10 +334,13 @@ inline bool check_tp2_mem_budget(
     if (rec > ds41::tp2::kNumExperts) rec = ds41::tp2::kNumExperts;
     if (out_recommended_avg_cap) *out_recommended_avg_cap = rec;
     if (err_out) {
+        // The setting counts raw slots, so name one whose memory fits (residents_for_avg_cap never exceeds it).
+        const uint64_t rec_setting = std::min<uint64_t>(
+            total_budget_res_bytes / (static_cast<uint64_t>(ds41::tp2::kNumLayers) * raw_slot_bytes_of(slot_bytes)), ds41::tp2::kNumExperts);
         *err_out = "NVMe offload RAM budget exceeded: MemAvailable=" + std::to_string(avail_mib) +
                    " MiB < planned=" + std::to_string(need_mib) + " MiB + floor=" + std::to_string(floor_mib) +
-                   " MiB (requested avg_cap=" + std::to_string(requested_avg_cap) +
-                   "; set DS41_TP2_AVG_CAP=" + std::to_string(rec) + " on ALL ranks)";
+                   " MiB (requested " + std::to_string(requested_avg_cap) + " residents per layer" +
+                   "; set DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) + " on ALL ranks)";
     }
     return false;
 }
@@ -479,9 +503,66 @@ inline bool build_mode_a_registered_buffers(
     return ds41::tp2::validate_registered_buffers(out_bufs);
 }
 
+// Next-layer read-ahead has one source of guesses at a time: the router of the next layer on the GPU
+// (`DS41_OFFLOAD_ROUTER_PRED`, on by default on one node), else the requests the proxy has served
+// (`DS41_TP2_LOOKAHEAD_MAX`, Mode A, on by default on two nodes). The reads and their memory are the same for both.
+struct ReadAheadPlan {
+    uint32_t max_guesses  = 0u; // Experts per layer, 0 = off
+    bool     from_history = false;
+    constexpr uint32_t slots() const noexcept { return ds41::tp2::probation_slots_for(max_guesses); }
+};
+
+inline ReadAheadPlan plan_read_ahead(const ds41::router_pred::Config& router, const char* env_lookahead_max,
+                                     bool is_mode_a, int world_size) noexcept {
+    if (router.enabled) return {router.max_candidates, false};
+    const uint32_t n = ds41::tp2::resolve_lookahead_max(env_lookahead_max, is_mode_a, world_size);
+    return {n, n > 0u};
+}
+
+// Read-ahead memory: registers the slab with the decode ring and hands its slots to the proxy.
+inline void attach_probation_slab(
+    ds41::tp2::Tp2HostNumaSlab& slab,
+    std::vector<ds41::tp2::RegisteredBufDesc>& bufs,
+    ds41::tp2::Tp2PoolBacking& backing
+) {
+    backing.probation_base    = slab.bytes_ptr();
+    backing.probation_slots   = static_cast<uint32_t>(slab.requested_bytes() / backing.slot_bytes);
+    backing.probation_buf_idx = static_cast<uint16_t>(bufs.size());
+    bufs.push_back(ds41::tp2::RegisteredBufDesc{backing.probation_base, slab.requested_bytes()});
+}
+
+// The staging capacities of `backing` become part of the cross-rank startup digest.
+inline void set_staging_agreement(ds41::tp2::Tp2ExpertCacheConfig& cfg, const ds41::tp2::Tp2PoolBacking& backing) noexcept {
+    cfg.staging_slots      = backing.demand_staging_slots;
+    cfg.overflow_slots     = backing.overflow_staging_total_slots;
+    cfg.prefill_bank_slots = backing.prefill_bank_slots;
+}
+
+// Compact resident slots need the vote of every rank. Without votes (no collective hook) several ranks use raw slots.
+inline bool compact_slots_agreed(bool local_ok, int world_size, const uint64_t* votes) noexcept {
+    if (world_size <= 1) return local_ok;
+    if (!local_ok || votes == nullptr) return false;
+    return std::all_of(votes, votes + world_size, [](uint64_t v) { return v != 0ULL; });
+}
+
+// Largest batch that decodes on the split hot/cold path; larger ones take the slower prefill bank path.
+// In the worst case all six picks of a row miss. Mode A must be able to stage all of them at once.
+inline constexpr uint32_t split_decode_row_limit(
+    uint32_t min_layer_cap,
+    uint32_t partials_max_m,
+    bool mode_a,
+    uint32_t stage_slots // demand + overflow
+) noexcept {
+    uint32_t rows = std::min(partials_max_m, min_layer_cap / ds41::tp2::kTopK);
+    const uint32_t max_cold = min_layer_cap < ds41::tp2::kNumExperts ? ds41::tp2::kNumExperts - min_layer_cap : 0u;
+    if (mode_a && max_cold > stage_slots) rows = std::min(rows, stage_slots / ds41::tp2::kTopK);
+    return rows;
+}
+static_assert(split_decode_row_limit(234u, 64u, true, 64u + 16u) == 13u);
+
 // Shared canonical preload helper for Mode A (staging -> H2D copy) and Mode B (direct VMM):
 // reads initial resident experts (`disk_slot < cap[L]`) in deterministic lockstep order via
-// `io_uring`, commits each slot to its resident pointer, publishes `hot_slot_ptrs`, fences
+// `io_uring`, commits each slot in the layout of its resident reference (raw or compact), publishes `hot_slot_ptrs`, fences
 // ARM64 C2C visibility, and computes the exact startup residency digest.
 template <typename ReadDstFn, typename BufIdxFn, typename CommitSlotFn>
 inline bool preload_residency_from_expb(
@@ -515,7 +596,8 @@ inline bool preload_residency_from_expb(
     ccfg.backing_mode            = expected_mode;
     ccfg.prefill_chunk_m         = prefill_chunk_m;
     ccfg.world_size              = expb_idx.hdr.world_size;
-    ccfg.expert_slot_bytes       = expb_idx.hdr.blob_stride_bytes;
+    ccfg.expert_slot_bytes       = backing.resident_slot_stride(); // part of the cross-rank startup digest
+    set_staging_agreement(ccfg, backing);
     ccfg.boot_meta_digest        = compute_expb_boot_meta_digest(expb_idx);
 
     if (!cache_dir.init_from_expb(ccfg, expb_idx)) {
@@ -554,7 +636,8 @@ inline bool preload_residency_from_expb(
                 const uint32_t slot = s + i;
                 const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
-                if (!commit_slot_fn(res_dst, static_cast<const uint8_t*>(ops[i].dst), slot_bytes)) {
+                if (!ds41::tp2::write_resident_slot(
+                        res_dst, static_cast<const uint8_t*>(ops[i].dst), slot_bytes, commit_slot_fn)) {
                     if (err_out) *err_out = "preload slot commit/copy failed";
                     return false;
                 }
@@ -737,6 +820,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+namespace ds41::tp2_wave_lm { struct LayerMajorGate; }
 namespace ds41::hfd {
 class HfdDeviceBank;
 }
@@ -1740,7 +1824,8 @@ struct Tp4CommHooks {
     // `out_all[0..world_size * bytes_per_rank)` in canonical rank order `0..world_size-1`).
     // Used by Distributed Exact Block Verification (~120-240 B/slot, ZERO full-vocab AllGather!).
     std::function<bool(const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq)> allgather_host_small;
-    std::function<bool(bool local_ok, bool* all_ok, uint32_t seq)> vote_bool;
+    // `work_queued`: see Ds41Tp4Runtime::vote_all_ranks.
+    std::function<bool(bool local_ok, bool* all_ok, uint32_t seq, bool work_queued)> vote_bool;
 
     // Optional Pass 6B Sequence-Parallel Prefill collective hooks (0-ULP bit-exact, W=4):
     //   - reducescatter_f32_to_bf16: canonical ((r0+r1)+(r2+r3)) FP32 ReduceScatter -> RNE BF16
@@ -2404,6 +2489,17 @@ public:
     uint32_t tp2_min_layer_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.min_layer_cap() : 0u;
     }
+    // Rows up to which a decode batch runs on the split path (tp2_decode_split_eligible); 0 without offload.
+    uint32_t tp2_split_decode_row_limit() const noexcept {
+        if (!nvme_offload_active_) return 0u;
+        return tp2_stage_a::split_decode_row_limit(
+            tp2_cache_dir_.min_layer_cap(), static_cast<uint32_t>(std::max(0, tp2_partials_max_m_)),
+            tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma,
+            tp2_staging_slots_ + tp2_overflow_staging_slots_);
+    }
+    // Stops the NVMe proxy and drops the pointers into the cluster's ring memory. Every path that closes the cluster
+    // calls it first. `preserve_gpu_bufs`: the GPU state is unknown, so wake all waiters and do not wait for streams.
+    void release_tp2_ring_borrows(bool preserve_gpu_bufs) noexcept;
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
@@ -2618,7 +2714,11 @@ public:
     // Cluster-agreed CQSP-64 startup prewarm & paired-32K scratch allocation (fail-closed back to stock 16K).
     bool prewarm_prefill_cluster_agreed(std::string* err_out = nullptr);
     bool init_paired_32k_cluster_agreed(std::string* err_out = nullptr, bool* fatal_out = nullptr);
-    bool paired_32k_scratch_ready() const noexcept { return p32k_scratch_ready_; }
+    // True once every rank agreed at startup that pairs of 16K chunks can run: with the paired scratch, or on two
+    // offloading ranks with the layer-major encoder, which needs no extra memory.
+    bool paired_32k_scratch_ready() const noexcept { return p32k_scratch_ready_ || tp2_lm_ready_; }
+    // The layer-major encoder reads Engram rows itself, one chunk after the other, so a paired prefetch is wasted.
+    bool tp2_layer_major_ready() const noexcept { return tp2_lm_ready_; }
     bool forward_tokens_paired_32k(
         const int32_t* slot_ids,
         const int32_t* token_ids,
@@ -3315,7 +3415,10 @@ public:
     const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport
     // failed; *all_ok tells whether every rank reported success.
-    bool vote_all_ranks(bool local_ok, bool* all_ok);
+    // `work_queued`: the caller has already read the results it votes on, and later work (the DSpark seed, a queued
+    // draft) may still run on the GPU and the ring. The vote then does not wait for that work. Its faults are found
+    // by the check behind it.
+    bool vote_all_ranks(bool local_ok, bool* all_ok, bool work_queued = false);
     // Numerical quarantine: this rank saw NaN/Inf in a KV latent it stored for the slot. Rank-local,
     // valid after a stream sync, holds until the slot is reset.
     bool slot_state_faulted(int slot_id) const noexcept {
@@ -3926,6 +4029,10 @@ private:
                layer_id >= kNumEncoderLayers && layer_id < kNumLayers &&
                enc_cqsp64_layers_[static_cast<size_t>(layer_id)].ready;
     }
+    // CQSP-64 with the switches that the layer-major encoder depends on.
+    bool tp2_lm_cqsp64_on() const noexcept;
+    bool tp2_lm_layers_ready() const noexcept;
+    ds41::tp2_wave_lm::LayerMajorGate tp2_layer_major_gate() const noexcept;
     bool enc_cqsp64_index_group_ready(int index_source_layer) const noexcept {
         if (!enc_cqsp64_enabled_) return false;
         int end_l = -1;
@@ -3971,6 +4078,8 @@ private:
 
     const Ds41ModelWeights* weights_ = nullptr;
     ds41::tp::TpFeaturePolicy tp_policy_{}; // what exists at this world size, set by init()
+    // Geometry and defaults of the expert offload at this world size. Inactive with three or four ranks.
+    ds41::tp::NvmeOffloadSpec nvme_spec() const noexcept { return ds41::tp::NvmeOffloadSpec::for_world(weights_->world_size()); }
     ForwardConfig           cfg_{};
     Tp4CommHooks            comm_{};
     EngramRuntimeProvider   engram_{};
@@ -4099,6 +4208,7 @@ private:
     bool                    aux_stream_drain_failed_ = false;
     bool                    initialized_ = false;
     bool                    teardown_quarantined_ = false;
+    bool                    owns_resources_       = false; // set by init(), cleared by a complete destroy()
     uint32_t                comm_seq_ = 1;
 
     // Precomputed RoPE base frequencies [2][32] on device:
@@ -4231,6 +4341,7 @@ private:
     // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1):
     // 0 bytes allocated when flag is OFF or cluster boot vote declines.
     bool           p32k_scratch_ready_      = false;
+    bool           tp2_lm_ready_            = false; // two offloading ranks: the startup vote on tp2_layer_major_gate()
     bool           p32k_w2_smem_ready_      = false;
     int            p32k_inter_rank_         = 0;
     bool           w1w3_pipe_ready_         = false; // DS41_PREFILL_W1W3_PIPE=1 and its kernel is configured (startup snapshot)
@@ -5122,6 +5233,7 @@ private:
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);
+    bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, std::string* err_out);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
@@ -5140,32 +5252,55 @@ private:
         bool sp_active,
         bool force_prefill_kernels,
         const std::function<bool()>& finish_shared,
+        const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
         std::string* err_out
     );
+    // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
+    // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before `d_x_norm`
+    // or the request number change.
+    bool launch_offload_router_pred(
+        int layer_id, int M, const __nv_bfloat16* d_x_norm, bool& launched, std::string* err_out);
+
+    // One prefill chunk of a layer for the TP=2 wave sweep (src/runtime/26b_tp2_prefill_waves.cuh).
+    struct Tp2PrefillChunk {
+        const uint8_t* act_fp8   = nullptr; // [M, H]
+        const uint8_t* act_scale = nullptr; // [M, H / 32]
+        const float*   shared    = nullptr; // [M, H], null without a shared expert, may equal `out`
+        float*         out       = nullptr; // [M, H]
+        int            M         = 0;
+        int            first_row = 0;       // rows of the chunks before it, set by the sweep
+        int            n_act     = 0;
+        std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
+        std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
+    };
+    // The layer-major encoder has two chunks of one prompt, a shared tail pass up to four prompts.
+    static constexpr int kTp2MaxPrefillChunks = ds41::tp2_tail::kMaxPrompts;
+
+    bool drain_tp2_pf_prestream(std::string* err_out = nullptr) noexcept;
+    bool tp2_bulk_cold(int layer, int rows) const noexcept;
+    int  tp2_prestream_after(int layer, int rows) const noexcept;
+    bool tp2_start_bank_read(int layer, std::vector<uint16_t> eids, int bank,
+                             ds41::tp2::PrefillBankHandle& handle, std::string* err_out);
+    bool tp2_start_prestream(int layer, int bank, std::string* err_out);
+    std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
+    bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
+    bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk) const noexcept;
+    bool tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar, std::string* err_out);
+    bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
+                         bool cold, bool only, std::string* err_out);
+    bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer, bool bulk_cold,
+                                    Tp2PrefillChunk* chunks, int n_chunks,
+                                    const std::function<bool(int)>& bind_csr, std::string* err_out);
+    bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
+    // W2 tickets for the rows of one sweep. The chunks lie one after the other.
+    int tp2_sweep_max_rows() const noexcept { return 2 * cfg_.max_batch_tokens; }
+    size_t tp2_ticket_words(int rows) const noexcept {
+        return static_cast<size_t>(rows) * ds41::tp2_prefill_tma::kW2Bands;
+    }
 
     bool tp2_decode_split_eligible(int M) const noexcept {
-        if (!nvme_offload_active_ || M <= 0 || M > tp2_partials_max_m_) return false;
-        if (static_cast<uint64_t>(M) * 6ULL > static_cast<uint64_t>(tp2_cache_dir_.min_layer_cap())) {
-            return false;
-        }
-        const bool is_mode_a_pool =
-            (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
-        if (is_mode_a_pool) {
-            const uint64_t total_stage_cap =
-                static_cast<uint64_t>(tp2_staging_slots_) +
-                static_cast<uint64_t>(tp2_overflow_staging_slots_);
-            const uint64_t max_cold_possible =
-                (tp2_cache_dir_.min_layer_cap() < ds41::tp2::kNumExperts)
-                    ? static_cast<uint64_t>(ds41::tp2::kNumExperts - tp2_cache_dir_.min_layer_cap())
-                    : 0ULL;
-            const uint64_t worst_case_misses = std::min<uint64_t>(
-                static_cast<uint64_t>(M) * 6ULL, max_cold_possible);
-            if (worst_case_misses > total_stage_cap) {
-                return false;
-            }
-        }
-        return true;
+        return M > 0 && static_cast<uint32_t>(M) <= tp2_split_decode_row_limit();
     }
 
     bool     nvme_offload_active_         = false;
@@ -5175,12 +5310,14 @@ private:
     int      tp2_pf_prestream_layer_     = -1;
     int      tp2_pf_prestream_bank_      = 0;
     ds41::tp2::PrefillBankHandle tp2_pf_prestream_handle_{};
+    int      tp2_pf_end_layer_           = kNumLayers; // first layer the running prefill does not compute
     uint32_t tp2_overflow_staging_slots_ = 0u;
     int      tp2_experts_fd_          = -1;
     uint64_t tp2_residency_digest_u64_ = 0ULL;
     uint64_t tp2_step_id_             = 1ULL;
     int      tp2_partials_max_m_      = 0;
-    uint32_t tp2_prefill_bank_slots_  = tp2_stage_a::kDefaultModeBPrefillBankSlots;
+    uint32_t tp2_prefill_bank_slots_  = tp2_stage_a::kDefaultModeBPrefillBankSlots; // one bank of a wave sweep
+    uint32_t tp2_prefill_own_slots_   = tp2_stage_a::kDefaultModeBPrefillBankSlots; // the part in tp2_prefill_bank_slabs_
     uint32_t tp2_staging_slots_       = tp2_stage_a::kDefaultModeAStagingSlots;
     ds41::tp2::PoolBackingMode                   tp2_pool_mode_ = ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma;
     std::array<uint8_t*, kNumLayers>             tp2_resident_cuda_ptrs_{};
@@ -5198,6 +5335,8 @@ private:
     ds41::tp2::Tp2HostNumaSlab tp2_staging_slab_{};
     std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kPrefillScratchBanks> tp2_prefill_bank_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
+    ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
+    ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};
     ds41::tp2::NvmeArbiter               tp2_arbiter_{};
     ds41::tp2::Tp2NvmeUringEngine        tp2_uring_{};
@@ -5219,7 +5358,7 @@ private:
     uint32_t*      d_tp2_work_ctrs_     = nullptr; // [12]: [0..3] hot/dec, [4..7] pf bank 0, [8..11] pf bank 1
     uint64_t*      d_tp2_req_seq_       = nullptr; // [1]
     uint32_t*      d_tp2_wait_req_      = nullptr; // [1]
-    uint32_t*      d_tp2_promo_barrier_ = nullptr; // [1]
+    uint32_t*      d_tp2_promo_barrier_ = nullptr; // [kTp2PromoCtrWords]
     int32_t*       d_tp2_hot_ei_map_    = nullptr; // [384]
     int32_t*       d_tp2_cold_ei_map_   = nullptr; // [384]
     int32_t*       d_tp2_cold_eids_     = nullptr; // [384]
@@ -5231,15 +5370,26 @@ private:
     uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)
     uint8_t*       d_tp2_tok_cold_mask_   = nullptr; // [aligned(max_M, 4)]
     float*         d_tp2_partials_        = nullptr; // [tp2_partials_max_m_ * 6 * kHiddenSize]
+    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::kMaxRows, 384] next layer's router scores
     int32_t*       h_tp2_pf_num_active_   = nullptr; // pinned [1]
     int32_t*       h_tp2_pf_active_exp_   = nullptr; // pinned [384]
+    int32_t*       h_tp2_pf_expert_offs_  = nullptr; // pinned [385]
     int32_t*       h_tp2_pf_ei_map_       = nullptr; // pinned [3 * 384] ([0]=b0, [1]=b1, [2]=hot)
-    int32_t*       h_tp2_pf_num_sub_      = nullptr; // pinned [4]       ([0]=b0, [1]=b1, [2]=hot_even, [3]=hot_odd)
+    int32_t*       h_tp2_pf_num_sub_      = nullptr; // pinned [2 * kTp2MaxPrefillChunks]: sweep [bank][chunk]; sliced path [0]=b0, [1]=b1, [2]=hot_even, [3]=hot_odd
     int32_t*       d_tp2_pf_ei_map_     = nullptr; // [2 * 384]
     int32_t*       d_tp2_pf_num_sub_    = nullptr; // [2]
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
-    cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr};
+    cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
+    cudaEvent_t    tp2_promo_ev_[2]     = {nullptr, nullptr}; // fork and join of s_aux_ in decode; captured by graphs, so never a bank event
+
+    // DS41_TP2_PREFILL_TMA: the tensor maps of every expert slot and the tables of the two banks
+    bool                                               tp2_pf_tma_ready_ = false;
+    ds41::tp2_prefill_tma::SlotIndex                   tp2_pf_slot_index_{};
+    std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_slot_maps_;           // W1 and W3 of slot i at 2i, 2i + 1
+    ds41::tp2_prefill_tma::WaveTable*                  h_tp2_pf_tma_     = nullptr; // pinned [2]
+    ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
+    uint32_t*      d_tp2_pf_ticket_     = nullptr; // [tp2_ticket_words(tp2_sweep_max_rows())]
 };
 
 // Lightweight debug/unit-test wrappers around the runtime's exact MXFP8 linear kernels

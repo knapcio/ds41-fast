@@ -6,14 +6,14 @@
 //      active-inference-only 7 ms APST keepalive, KV-L2 write_qd=2)
 //   3. 4-Way 64B-Aligned EngramRowCache4Way + Decaying 4-Hash Count-Min Sketch
 //      + Bit-63 Advisory Pin + Zero-Tombstone BackwardShiftMap + 12-Layer L14 Lookahead
-//   4. Speculative Cross-Layer (L+1/L+2) Expert Lookahead + Isolated 16-Slot
-//      Probation Ring (0 LRU pollution, BINV=1) + 10,000+ Step TSan Stress!
+//   4. 10,000-step TSan stress across all four arbiter priorities (P0/P1 demand,
+//      P2 expert + L14 Engram lookahead, P3 KV-L2). The expert lookahead itself
+//      is covered by `tests/test_tp2_lookahead_host.cpp`.
 // ============================================================================
 
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_rowcache_4way.hpp"
 #include "ds41_engram_uring.hpp"
-#include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
@@ -741,101 +741,23 @@ void test_suite_3_engram_rowcache_and_l14_lookahead() {
 }
 
 // ============================================================================
-// Suite 4: Speculative Cross-Layer Lookahead + Probation Isolation + TSan 10K+
+// Suite 4: Arbiter stress across all four priorities (TSan 10K+)
 // ============================================================================
-void test_suite_4_cross_layer_lookahead_and_tsan_stress() {
+void test_suite_4_arbiter_priority_stress() {
     using namespace ds41::tp2;
-    std::printf("[Suite 4] Cross-Layer (L+1/L+2) Lookahead, Zero LRU Pollution (BINV=1) & 10,000-Step TSan Stress...\n");
+    std::printf("[Suite 4] 10,000-Step TSan Stress across P0/P1/P2/P3...\n");
 
-    static_assert(sizeof(CrossLayerMarkovTable) == 122880u);
-    static_assert(kCrossLayerProbationSlots == 16u);
-    static_assert(kCrossLayerMaxPredict == 2u);
-
-    // 4a. Default env gate is OFF
-    if (!std::getenv("DS41_TP2_LOOKAHEAD")) {
-        W2_CHECK(!tp2_cross_layer_lookahead_enabled_from_env());
-    }
-
-    // 4b. 3-Signal predictor + Probation ring isolation + ZERO LRU mutation (BINV=1)
+    // 4a. Four priorities contending for one arbiter
     {
-        Tp2ExpertCacheConfig ccfg{};
-        ccfg.avg_cap         = 64u;
-        ccfg.nonuniform_caps = false;
-        ccfg.explicit_pin    = 0u;
-        ccfg.pin_ratio_pct   = 0u;
-        Tp2ExpertCacheDir cache_ref, cache_la;
-        W2_CHECK(cache_ref.init(ccfg));
-        W2_CHECK(cache_la.init(ccfg));
-        W2_CHECK(cache_ref.state_digest_u64() == cache_la.state_digest_u64());
-
-        // Build & seal immutable 122 KiB Markov table
-        auto markov = std::make_unique<CrossLayerMarkovTable>();
-        markov->clear();
-        for (uint32_t l = 0u; l + 1u < kNumLayers; ++l) {
-            for (uint16_t e = 0u; e < kNumExperts; ++e) {
-                const uint16_t dst_cold = static_cast<uint16_t>(100u + ((e + l) % 200u));
-                W2_CHECK(markov->set_edge(l, e, 0u, dst_cold, 100u));
-                W2_CHECK(markov->set_edge(l, e, 1u, static_cast<uint16_t>((dst_cold + 7u) % kNumExperts), 60u));
-            }
-        }
-        Tp2CrossLayerPredictor pred;
-        pred.load_and_seal_markov(*markov);
-        W2_CHECK(pred.is_markov_sealed());
-
-        // Seed Signal C from DSpark for L1/L2
-        const uint16_t dspark_eids[2] = {250u, 251u};
-        pred.seed_from_dspark(1ULL, 1u, dspark_eids, 2u);
-
-        // Predict from L0 -> must emit <= 2 cold experts (never hot [0..63]!)
-        const uint16_t l0_active[2] = {5u, 12u};
-        const LookaheadPlan plan = pred.predict_next_layers(1ULL, 0u, l0_active, 2u, cache_la);
-        W2_CHECK(plan.count > 0u && plan.count <= kCrossLayerMaxPredict);
-        for (uint32_t i = 0u; i < plan.count; ++i) {
-            W2_CHECK(!cache_la.is_expert_resident(plan.items[i].target_layer, plan.items[i].expert_id));
-        }
-
-        // Isolated 16-slot probation ring (use small 4 KiB slots in this unit check to keep fast under TSan)
-        constexpr uint64_t kSimSlotBytes = 4096ULL;
-        std::vector<uint8_t> prob_mem(kCrossLayerProbationSlots * kSimSlotBytes, 0u);
-        Tp2ProbationRing ring;
-        W2_CHECK(ring.init(prob_mem.data(), kCrossLayerProbationSlots, kSimSlotBytes));
-
         NvmeArbiter arb;
-        auto read_slot = [](uint32_t layer, uint16_t eid, uint8_t* dst, uint64_t bytes) -> bool {
-            const uint64_t off = (static_cast<uint64_t>(layer) * kNumExperts + eid) * kSimSlotBytes;
-            fill_pattern(off, dst, static_cast<uint32_t>(bytes));
-            return true;
-        };
-
-        // Preemption check: when P0_W13 is active, lookahead executes ZERO reads!
-        {
-            NvmeArbiter::P0W13Guard p0(&arb);
-            W2_CHECK(ring.execute_plan_p2(plan, &arb, read_slot) == 0u);
-            W2_CHECK(ring.stats().preempted_by_demand >= 1ULL);
-        }
-
-        // When idle, lookahead lands into probation ring WITHOUT mutating cache_la!
-        const uint32_t landed = ring.execute_plan_p2(plan, &arb, read_slot);
-        W2_CHECK(landed == plan.count);
-        W2_CHECK(cache_la.state_digest_u64() == cache_ref.state_digest_u64());
-
-        // Hit verification: 0-ULP byte-exact from probation ring, AND lockstep cache updates stay 100% identical!
-        std::vector<uint8_t> check_buf(kSimSlotBytes, 0u);
-        const auto& c0 = plan.items[0];
-        const uint8_t* ptr = ring.lookup_ready(c0.target_layer, c0.expert_id, check_buf.data(), /*consume=*/true);
-        W2_CHECK(ptr != nullptr);
-        const uint64_t exp_off = (static_cast<uint64_t>(c0.target_layer) * kNumExperts + c0.expert_id) * kSimSlotBytes;
-        W2_CHECK(verify_pattern(exp_off, check_buf.data(), static_cast<uint32_t>(kSimSlotBytes)));
-        W2_CHECK(cache_la.state_digest_u64() == cache_ref.state_digest_u64());
-
         // 10,000-step multi-threaded TSan stress across ALL 4 priorities:
-        //   Thread 1: P0_W13 / P1_W2 demand + lockstep cache_ref vs cache_la parity!
-        //   Thread 2: P2 cross-layer predictor + probation ring + superseding!
+        //   Thread 1: P0_W13 / P1_W2 demand!
+        //   Thread 2: P2 expert lookahead (one W13 block at a time)!
         //   Thread 3: P2 12-layer L14 Engram lookahead + EngramRowCache4Way!
         //   Thread 4: P3 KV-L2 background writer (write_qd = 2)!
         constexpr uint32_t kSteps = 10000u;
         std::atomic<bool> stop_bg{false};
-        std::atomic<uint64_t> step_counter{0ULL};
+        std::atomic<uint64_t> p2_reads_done{0ULL};
         std::atomic<uint64_t> p3_writes_done{0ULL};
         std::atomic<bool> tsan_err{false};
 
@@ -846,26 +768,18 @@ void test_suite_4_cross_layer_lookahead_and_tsan_stress() {
         W2_CHECK(engram_rc.init(rcfg));
         ds41::engram::L14EngramLookaheadScheduler l14_sched;
 
-        // Thread 2: P2 Cross-Layer Lookahead worker
+        // Thread 2: P2 expert lookahead worker, as `submit_experts_async` charges it
         std::thread th_la([&]() {
-            uint64_t iter = 0ULL;
+            constexpr uint32_t kUnits = static_cast<uint32_t>(kExpbTp2W13BlockBytes / kMdtsBytes);
             while (!stop_bg.load(std::memory_order_acquire)) {
-                const uint64_t st = step_counter.load(std::memory_order_acquire);
-                const uint32_t l  = static_cast<uint32_t>(iter % 38u);
-                const uint16_t act[2] = {
-                    static_cast<uint16_t>((st + iter) % kNumExperts),
-                    static_cast<uint16_t>((st * 3u + iter + 17u) % kNumExperts)
-                };
-                // Thread-safe predictor snapshot (cache_ref is mutated ONLY by Thread 1,
-                // so read static/non-mutating predictions here or lockstep snapshot).
-                LookaheadPlan lp{};
-                lp.step_seq = st;
-                lp.count    = 2u;
-                lp.items[0] = LookaheadCandidate{l + 1u, static_cast<uint16_t>(100u + (act[0] % 200u)), 100u, 1u};
-                lp.items[1] = LookaheadCandidate{l + 2u, static_cast<uint16_t>(100u + (act[1] % 200u)), 80u, 2u};
-                (void)ring.execute_plan_p2(lp, &arb, read_slot);
-                ++iter;
-                if ((iter & 31u) == 0u) std::this_thread::yield();
+                if (arb.try_acquire(IoPriority::Lookahead, kUnits)) {
+                    if (arb.total_inflight_bytes() > kBlkMqMaxInflightBytes) {
+                        tsan_err.store(true, std::memory_order_release);
+                    }
+                    p2_reads_done.fetch_add(1ULL, std::memory_order_relaxed);
+                    arb.release(IoPriority::Lookahead, kUnits);
+                }
+                std::this_thread::yield();
             }
         });
 
@@ -923,17 +837,8 @@ void test_suite_4_cross_layer_lookahead_and_tsan_stress() {
             }
         });
 
-        // Main Thread (Thread 1): 10,000 steps of P0 W13 -> P1 W2 demand + lockstep BINV=1 parity check!
+        // Main Thread (Thread 1): 10,000 steps of P0 W13 -> P1 W2 demand!
         for (uint32_t s = 1u; s <= kSteps; ++s) {
-            step_counter.store(s, std::memory_order_release);
-            ring.supersede_before(s);
-            const uint32_t layer = s % kNumLayers;
-            const uint16_t e0 = static_cast<uint16_t>(100u + ((s * 17u) % 200u));
-            const uint16_t e1 = static_cast<uint16_t>((s * 31u) % 64u);
-            uint64_t bm[kBitmapWords]{};
-            bm[e0 >> 6u] |= (1ULL << (e0 & 63u));
-            bm[e1 >> 6u] |= (1ULL << (e1 & 63u));
-
             // Simulate P0 W13 + P1 W2 arbitration under 96 MiB cap
             {
                 NvmeArbiter::P0W13Guard p0(&arb);
@@ -946,30 +851,7 @@ void test_suite_4_cross_layer_lookahead_and_tsan_stress() {
                 W2_CHECK(arb.total_inflight_bytes() <= kBlkMqMaxInflightBytes);
                 arb.release_bytes(NvmePriority::P1_W2_L1Engram, kExpbTp2W2BlockBytes);
             }
-
-            // Probation ring lookup on rank B (cache_la) MUST NOT cause any divergence from cache_ref!
-            std::vector<uint8_t> prob_copy(kSimSlotBytes);
-            const uint8_t* hit_p = ring.lookup_ready(layer, e0, prob_copy.data(), /*consume=*/true);
-            if (hit_p != nullptr) {
-                const uint64_t off = (static_cast<uint64_t>(layer) * kNumExperts + e0) * kSimSlotBytes;
-                W2_CHECK(verify_pattern(off, prob_copy.data(), static_cast<uint32_t>(kSimSlotBytes)));
-            }
-
-            // Record Signal A into predictor concurrently (thread-safe!)
-            pred.record_observed_cold(s, layer, bm);
-
-            // Both ranks commit the EXACT same router bitmap into Tp2ExpertCacheDir!
-            LayerReservation r_ref{}, r_la{};
-            W2_CHECK(cache_ref.reserve_decode_bitmap(layer, bm, r_ref, true));
-            W2_CHECK(cache_la.reserve_decode_bitmap(layer, bm, r_la, true));
-            W2_CHECK(cache_ref.commit_reservation(r_ref));
-            W2_CHECK(cache_la.commit_reservation(r_la));
-            if ((s & 255u) == 0u) {
-                W2_CHECK(cache_ref.state_digest_u64() == cache_la.state_digest_u64());
-            }
         }
-        W2_CHECK(cache_ref.state_digest_u64() == cache_la.state_digest_u64());
-
         stop_bg.store(true, std::memory_order_release);
         th_la.join();
         th_engram.join();
@@ -979,68 +861,13 @@ void test_suite_4_cross_layer_lookahead_and_tsan_stress() {
         W2_CHECK(arb.total_inflight_bytes() == 0ULL);
         W2_CHECK(arb.peak_inflight_bytes() <= kBlkMqMaxInflightBytes);
         W2_CHECK(arb.kv_write_qd() == 0u);
-        std::printf("    10,000-step stress: peak_inflight=%.2f MiB (<=96 MiB), probation_hits=%llu, p3_writes=%llu, BINV=1 parity exact!\n",
+        std::printf("    10,000-step stress: peak_inflight=%.2f MiB (<=96 MiB), p2_reads=%llu, p3_writes=%llu\n",
                     static_cast<double>(arb.peak_inflight_bytes()) / (1024.0 * 1024.0),
-                    static_cast<unsigned long long>(ring.stats().probation_hits),
+                    static_cast<unsigned long long>(p2_reads_done.load()),
                     static_cast<unsigned long long>(p3_writes_done.load()));
     }
 
-    // 4c. P1-6 regression: Tp2ProbationRing when ALL slots are concurrently Loading MUST NOT
-    //     overwrite slot 0 (`alloc_lru_slot_locked()` returns -1 and second caller breaks cleanly)!
-    {
-        constexpr uint64_t kSlotB = 4096ULL;
-        std::vector<uint8_t> mem(kSlotB, 0u); // 1-slot probation ring
-        Tp2ProbationRing sat_ring;
-        W2_CHECK(sat_ring.init(mem.data(), 1u, kSlotB));
-
-        LookaheadPlan p1{};
-        p1.step_seq = 1u;
-        p1.count = 1u;
-        p1.items[0] = {1u, 100u, 100u, 1u};
-
-        LookaheadPlan p2{};
-        p2.step_seq = 1u;
-        p2.count = 1u;
-        p2.items[0] = {2u, 200u, 100u, 1u};
-
-        std::atomic<bool> t1_entered{false};
-        std::atomic<bool> t1_release{false};
-        std::atomic<bool> t2_wrote{false};
-
-        std::thread th1([&]() {
-            const uint32_t l = sat_ring.execute_plan_p2(p1, nullptr, [&](uint32_t, uint16_t, uint8_t* dst, uint64_t n) {
-                std::memset(dst, 0xA1, static_cast<size_t>(n));
-                t1_entered.store(true, std::memory_order_release);
-                while (!t1_release.load(std::memory_order_acquire)) {
-                    std::this_thread::yield();
-                }
-                return true;
-            });
-            W2_CHECK(l == 1u);
-        });
-
-        while (!t1_entered.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-        // Slot 0 is currently Loading in th1; th2 MUST NOT overwrite slot 0!
-        const uint32_t l2 = sat_ring.execute_plan_p2(p2, nullptr, [&](uint32_t, uint16_t, uint8_t* dst, uint64_t n) {
-            t2_wrote.store(true, std::memory_order_release);
-            std::memset(dst, 0xB2, static_cast<size_t>(n));
-            return true;
-        });
-        W2_CHECK(l2 == 0u);
-        W2_CHECK(!t2_wrote.load(std::memory_order_acquire));
-
-        t1_release.store(true, std::memory_order_release);
-        th1.join();
-
-        std::vector<uint8_t> out(kSlotB, 0u);
-        const uint8_t* rp = sat_ring.lookup_ready(1u, 100u, out.data(), /*consume=*/true);
-        W2_CHECK(rp == out.data());
-        W2_CHECK(out[0] == 0xA1 && out[kSlotB - 1u] == 0xA1);
-    }
-
-    // 4d. P1-1 & P1-9 source wiring checks: APST InferenceActiveGuard + Role-Major W13->W2 pipeline
+    // 4b. P1-1 & P1-9 source wiring checks: APST InferenceActiveGuard + Role-Major W13->W2 pipeline
     {
         auto read_src = [](const char* path) -> std::string {
             FILE* f = std::fopen(path, "rb");
@@ -1065,7 +892,7 @@ void test_suite_4_cross_layer_lookahead_and_tsan_stress() {
         W2_CHECK(s26.find("launch_tp2_decode_phase_b_cold_pipelined") != std::string::npos);
         W2_CHECK(s26.find("launch_tp2_decode_phase_b_cold(") != std::string::npos);
     }
-    std::printf("  PASS Suite 4 (3-signal predictor, 122 KiB Markov, probation isolation, 10,000-step TSan clean)\n");
+    std::printf("  PASS Suite 4 (10,000-step arbiter stress, source wiring)\n");
 }
 
 } // namespace
@@ -1074,7 +901,7 @@ int main() {
     test_suite_1_role_major_pipelining();
     test_suite_2_arbiter_and_defensive_storage();
     test_suite_3_engram_rowcache_and_l14_lookahead();
-    test_suite_4_cross_layer_lookahead_and_tsan_stress();
+    test_suite_4_arbiter_priority_stress();
     std::printf("\n[ALL PASS] test_tp2_w2_nvme_engram_host (%d checks passed, 0 failures)\n", g_checks);
     return 0;
 }

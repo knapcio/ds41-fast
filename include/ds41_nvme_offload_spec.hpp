@@ -165,14 +165,12 @@ DS41_OFFLOAD_HD constexpr OffloadBlobOffsets offload_blob_offsets_for_slot_bytes
 // default_avg_cap is what the library plans with when DS41_TP2_AVG_CAP is not set. scripts/cluster_start.sh and
 // cluster<N>.conf.example set DS41_TP2_AVG_CAP themselves: a deployment choice for a tuned node, not a second default.
 struct NvmeOffloadSpec : OffloadBlobOffsets {
-    bool     active                  = false; // true iff W in {1, 2}
-    int      world_size              = 0;
-    uint64_t compact_slot_bytes      = 0ULL;  // 64 KiB-aligned SCALE_HYB hot slot
-    uint64_t compact_slot_ceil_bytes = 0ULL;  // Zero-overflow 2-bit worst-case ceiling
-    uint32_t min_layer_cap           = 0u;    // 72 (W=1), 192 (W=2), 384 (W=3,4)
-    uint32_t default_avg_cap         = 0u;    // 130 (W=1), 267 (W=2), 384 (W=3,4)
-    uint32_t default_staging_slots   = 0u;    // 32 (W=1: 576 MiB), 64 (W=2: 576 MiB)
-    int      default_prefill_chunk   = 16384; // 8192 (W=1), 16384 (W>=2)
+    bool     active                = false; // true iff W in {1, 2}
+    int      world_size            = 0;
+    uint32_t min_layer_cap         = 0u;    // 72 (W=1), 192 (W=2), 384 (W=3,4)
+    uint32_t default_avg_cap       = 0u;    // 130 (W=1), 267 (W=2), 384 (W=3,4)
+    uint32_t default_staging_slots = 0u;    // 32 (W=1: 576 MiB), 64 (W=2: 576 MiB)
+    int      default_prefill_chunk = 16384; // 8192 (W=1), 16384 (W>=2)
 
     DS41_OFFLOAD_HD constexpr const OffloadBlobOffsets& blob_offsets() const noexcept { return *this; }
 
@@ -191,17 +189,6 @@ struct NvmeOffloadSpec : OffloadBlobOffsets {
 
         static_cast<OffloadBlobOffsets&>(s) = make_offload_blob_offsets(W == 1 ? kInter1 : kInter2);
         s.active = true;
-
-        const uint64_t h       = static_cast<uint64_t>(s.hidden);
-        const uint64_t iu      = static_cast<uint64_t>(s.inter_per_rank);
-        const uint64_t nibbles = s.w1_bytes + s.w3_bytes + s.w2_bytes;
-        // Worst-case 2-bit hybrid scales: 2 * I * (2 + H/128) + H * (2 + I/128)
-        const uint64_t hyb_ceil_scales =
-            2ULL * iu * (2ULL + (h / 32ULL + 3ULL) / 4ULL) +
-            h * (2ULL + (iu / 32ULL + 3ULL) / 4ULL);
-        s.compact_slot_ceil_bytes = offload_align_up(nibbles + hyb_ceil_scales, kOffloadTmaAlignBytes);
-        s.compact_slot_bytes      = (W == 1) ? (274ULL * kOffloadTmaAlignBytes)  // 17.125 MiB
-                                             : (137ULL * kOffloadTmaAlignBytes); //  8.5625 MiB
 
         if (W == 1) {
             s.min_layer_cap         = 72u;   // M <= 12 x top-6
@@ -245,7 +232,6 @@ static_assert((kW1.off_w1 % kOffloadTmaAlignBytes) == 0ULL &&
               (kW1.off_s3 % kOffloadPageBytes) == 0ULL &&
               (kW1.off_s2 % kOffloadPageBytes) == 0ULL);
 static_assert(kW1.min_layer_cap == 72u && kW1.default_avg_cap == 130u && kW1.default_prefill_chunk == 8192);
-static_assert(kW1.compact_slot_bytes == 17956864ULL && kW1.compact_slot_ceil_bytes == 18022400ULL);
 
 static_assert(kW2.active && kW2.inter_per_rank == 1152);
 static_assert(kW2.w1_bytes == 2949120ULL && kW2.w3_bytes == 2949120ULL && kW2.w2_bytes == 2949120ULL);
@@ -267,7 +253,6 @@ static_assert((kW2.off_w1 % kOffloadTmaAlignBytes) == 0ULL &&
               (kW2.off_s3 % kOffloadPageBytes) == 0ULL &&
               (kW2.off_s2 % kOffloadPageBytes) == 0ULL);
 static_assert(kW2.min_layer_cap == 192u && kW2.default_avg_cap == 267u && kW2.default_prefill_chunk == 16384);
-static_assert(kW2.compact_slot_bytes == 8978432ULL);
 
 static_assert(kW1.slab_layout().split_slots == 56u && kW1.slab_layout().slabs_per_layer == 7u &&
               kW1.slab_layout().max_slab_bytes == kOffloadSlabCapBytes);
@@ -275,7 +260,7 @@ static_assert(kW2.slab_layout().split_slots == 112u && kW2.slab_layout().slabs_p
               kW2.slab_layout().max_slab_bytes == kOffloadSlabCapBytes);
 static_assert(offload_blob_offsets_for_slot_bytes(kW1.slot_bytes).off_s2 == kW1.off_s2 &&
               offload_blob_offsets_for_slot_bytes(kW2.slot_bytes).off_s2 == kW2.off_s2 &&
-              offload_blob_offsets_for_slot_bytes(kW1.compact_slot_bytes).slot_bytes == 0ULL);
+              offload_blob_offsets_for_slot_bytes(kW2.slot_bytes - kOffloadTmaAlignBytes).slot_bytes == 0ULL);
 
 static_assert(!kW3.active && kW3.slot_bytes == 0ULL && kW3.min_layer_cap == 384u && kW3.default_prefill_chunk == 16384);
 static_assert(!kW4.active && kW4.slot_bytes == 0ULL && kW4.min_layer_cap == 384u && kW4.default_prefill_chunk == 16384);

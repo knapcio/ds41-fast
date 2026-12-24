@@ -23,6 +23,8 @@
 //          baseline -> exact 0 bit diffs!
 //        - Fail-closed fault/timeout latch, `d_ring_fault` poisoning, and
 //          Phase C fail-closed zeroing checks.
+//        - Compact resident slots (`ds41_tp2_compact_slot.hpp`): experts with wide scale
+//          rows, packed by the promotion kernel, vs the same experts in raw slots.
 //        - Prefill Method 2 (`Tp2PhysicalSlotTmaBank` + table patcher ->
 //          `P43A<1152>` + `P24A<1152>`) vs all-resident baseline -> exact 0 bit diffs!
 //   4. `W=2` `ds41_prefill_tma.cuh` Non-Deadlock & 0-ULP Parity:
@@ -569,7 +571,7 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
 
         // 3A. `0-ULP` Split-Dispatch Hybrid RAM (`cudaMalloc`) + Cold Zero-Copy across 0%..100% cold!
         DevBuf<int32_t>  d_hot_ei(kE), d_cold_ei(kE), d_cold_eids(kE), d_nhot(1), d_ncold(1), d_nmiss(1);
-        DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_ring_fault(1), d_wctrs(4), d_promo_ctr(1);
+        DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_ring_fault(1), d_wctrs(4), d_promo_ctr(sp::kTp2PromoCtrWords);
         DevBuf<uint64_t> d_seq(1);
         DevBuf<uint8_t>  d_tok_mask(kMaxM);
         sp::Tp2DoorbellAbi* h_db = nullptr;
@@ -735,6 +737,147 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
 
     CHECK_CUDA(cudaFreeHost(h_cold_pool));
     std::printf("PASS [1/5 + 3A/5]: Decode p13c<1152>, LPT<1152> (modes 0..5), and 0-ULP Split-Dispatch (0%%..100%% cold)\n");
+}
+
+// ============================================================================
+// Test 3C: compact resident slots. The promotion kernel packs raw staged experts, among them scale rows that span
+//   more than 3, and the split kernels must compute the same bits from the compact slots as from the raw ones.
+// ============================================================================
+static void run_compact_slot_tests(int sm_count) {
+    namespace sp  = ds41::tp2_split_moe;
+    namespace tp2 = ds41::tp2;
+    constexpr int kTestE = 8;
+    constexpr int kMaxM  = 32;
+    std::mt19937 rng(20261224u);
+
+    uint8_t* h_raw = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h_raw, (kTestE + 1) * sp::kTp2SlotStrideBytes, cudaHostAllocMapped));
+    auto raw_slot = [&](int e) { return h_raw + static_cast<size_t>(e) * sp::kTp2SlotStrideBytes; };
+    for (size_t i = 0; i < (kTestE + 1) * sp::kTp2SlotStrideBytes; i += 4u) {
+        const uint32_t v = rng();
+        std::memcpy(h_raw + i, &v, 4u);
+    }
+    // Expert 0 fills the pool to the last byte with 216 S1 rows, expert `kTestE` needs one S1 row more. The others
+    // have about one wide row in 60, in S1, S3 and S2.
+    constexpr uint32_t kFullRows = tp2::kWideRowPoolBytes / tp2::kScaleBlksW13;
+    for (int e = 0; e <= kTestE; ++e) {
+        const uint32_t n_first = e == 0 ? kFullRows : e == kTestE ? kFullRows + 1u : 0u;
+        for (uint32_t row = 0u; row < tp2::kSlotScaleRows; ++row) {
+            const tp2::SlotScaleRow at = tp2::locate_slot_scale_row(row);
+            const bool     wide = n_first > 0u ? row < n_first : rng() % 60u == 0u;
+            const uint32_t span = wide ? 4u + rng() % 5u : rng() % 4u;
+            const uint32_t base = 116u + rng() % 8u;
+            uint8_t* const p    = raw_slot(e) + at.raw;
+            for (uint32_t k = 0u; k < at.blocks; ++k) p[k] = static_cast<uint8_t>(base + rng() % (span + 1u));
+            const uint32_t lo = rng() % at.blocks;
+            p[lo] = static_cast<uint8_t>(base);
+            p[(lo + 1u + rng() % (at.blocks - 1u)) % at.blocks] = static_cast<uint8_t>(base + span);
+        }
+    }
+
+    // Promote all experts, twice: the second run needs the counters that the first one reset.
+    DevBuf<uint8_t>  d_compact((kTestE + 1) * static_cast<size_t>(tp2::kCompactSlotStrideBytes));
+    DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_promo_ctr(sp::kTp2PromoCtrWords);
+    DevBuf<uint64_t> d_seq(1);
+    const uint8_t**  h_hot = nullptr;
+    sp::Tp2DoorbellAbi* h_db = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h_hot, kE * sizeof(uint8_t*), cudaHostAllocMapped));
+    CHECK_CUDA(cudaHostAlloc(&h_db, sizeof(sp::Tp2DoorbellAbi), cudaHostAllocMapped));
+    auto compact_ref = [&](int e) {
+        return tp2::make_slot_ref(d_compact.p + static_cast<size_t>(e) * tp2::kCompactSlotStrideBytes, true);
+    };
+    auto promote = [&](int e_begin, int e_end, uint64_t seq) {
+        for (int e = 0; e < kE; ++e) h_hot[e] = nullptr;
+        h_db->reset();
+        h_db->req_seq = h_db->done_seq = h_db->out_promo_seq = seq;
+        h_db->out_num_promotions = static_cast<uint32_t>(e_end - e_begin);
+        for (int e = e_begin; e < e_end; ++e) {
+            h_db->out_promotions[e - e_begin] = sp::Tp2PromotionRecord{
+                /*layer=*/0u, static_cast<uint16_t>(e), /*staging_slot=*/static_cast<int16_t>(e), /*resident_slot_id=*/e,
+                /*victim_eid=*/-1, raw_slot(e), compact_ref(e)};
+        }
+        d_seq.upload({seq});
+        CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(
+            h_db, d_seq.p, d_wait_req.p, d_fault.p, h_hot, nullptr, d_promo_ctr.p, /*layer=*/0u, nullptr,
+            sp::kTp2SlotStrideBytes, /*grid_ctas=*/16));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        for (uint32_t c : d_promo_ctr.download()) CHECK_TRUE(c == 0u, "promotion counters must self-reset");
+    };
+    d_wait_req.upload({1u});
+    d_fault.zero();
+    d_promo_ctr.zero();
+    d_compact.fill_byte(0xAA);
+    for (uint64_t seq : {1ull, 2ull}) {
+        promote(0, kTestE, seq);
+        CHECK_TRUE(h_db->fault == sp::kTp2FaultNone && h_db->promo_done_seq == seq, "compact promotion must succeed");
+        for (int e = 0; e < kTestE; ++e) {
+            CHECK_TRUE(h_hot[e] == compact_ref(e), "compact promotion must publish the tagged reference");
+        }
+    }
+    promote(kTestE, kTestE + 1, 3ull);
+    CHECK_TRUE(h_db->fault == sp::kTp2FaultInvalid && h_db->promo_done_seq != 3ull && h_hot[kTestE] == nullptr,
+               "an expert with more wide rows than the pool holds must latch the fault and stay unpublished");
+
+    std::vector<const uint8_t*> refs_raw(kE, nullptr), refs_compact(kE, nullptr);
+    for (int e = 0; e < kTestE; ++e) {
+        refs_raw[e]     = raw_slot(e);
+        refs_compact[e] = compact_ref(e);
+    }
+    DevBuf<const uint8_t*> d_refs_raw(kE), d_refs_compact(kE);
+    d_refs_raw.upload(refs_raw);
+    d_refs_compact.upload(refs_compact);
+
+    DevBuf<uint8_t> d_x(kMaxM * kH), d_xs(kMaxM * kKbH);
+    DevBuf<uint8_t> d_act(kMaxM * kTopK * kI), d_sc(kMaxM * kTopK * kKbI);
+    DevBuf<float>   d_partials(kMaxM * kTopK * kH), d_out(kMaxM * kH);
+    DevBuf<uint32_t> d_ctrs(4);
+    std::vector<uint8_t> x(d_x.n), xs(d_xs.n);
+    for (auto& v : x) v = static_cast<uint8_t>(rng() & 0xBFu);
+    for (auto& v : xs) v = static_cast<uint8_t>(122u + rng() % 6u);
+    d_x.upload(x);
+    d_xs.upload(xs);
+
+    for (int M : {4, kMaxM}) { // the M8/M16 kernels, then the M32 ones
+        const HostCsr csr = make_canonical_csr(M, kTestE, kTopK, rng);
+        DevBuf<int32_t> d_act_e(csr.active_exp.size()), d_offs(csr.offs.size()), d_rows(csr.rows.size()), d_nact(1);
+        DevBuf<int32_t> d_ei(csr.active_exp.size());
+        DevBuf<uint8_t> d_slot(csr.slot.size());
+        DevBuf<float>   d_rw(csr.rw.size());
+        std::vector<int32_t> ei(csr.active_exp.size());
+        for (size_t i = 0; i < ei.size(); ++i) ei[i] = static_cast<int32_t>(i);
+        d_act_e.upload(csr.active_exp); d_offs.upload(csr.offs); d_rows.upload(csr.rows); d_ei.upload(ei);
+        d_slot.upload(csr.slot); d_rw.upload(csr.rw); d_nact.upload({csr.active});
+
+        const size_t n_part = static_cast<size_t>(M) * kTopK * kH, n_out = static_cast<size_t>(M) * kH;
+        std::vector<float> partials[2], out[2];
+        for (int compact = 0; compact < 2; ++compact) {
+            const uint8_t* const* slots = compact ? d_refs_compact.p : d_refs_raw.p;
+            d_ctrs.zero(); d_partials.fill_byte(0xFF); d_out.fill_byte(0xFF);
+            CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
+                d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, slots,
+                d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
+                /*is_cold=*/false, d_fault.p));
+            CHECK_CUDA(sp::launch_tp2_prefill_w2_wave_accum_slots(
+                d_act.p, d_sc.p, d_offs.p, d_act_e.p, csr.active, slots, d_rows.p, d_slot.p, nullptr, d_out.p,
+                M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true, /*is_cold=*/false, d_fault.p));
+            CHECK_CUDA(cudaDeviceSynchronize());
+            partials[compact] = d_partials.download(n_part);
+            out[compact]      = d_out.download(n_out);
+        }
+        CHECK_TRUE(d_fault.download(1)[0] == sp::kTp2FaultNone, "compact slot kernels must not fault");
+        size_t n_live = 0;
+        for (float v : partials[0]) n_live += std::isfinite(v) && v != 0.0f;
+        CHECK_TRUE(n_live > n_part / 2, "the raw reference must hold real values");
+        CHECK_TRUE(count_bit_diffs_f32(partials[0], partials[1], n_part) == 0,
+                   "decode from compact slots must match raw slots at 0-ULP");
+        CHECK_TRUE(count_bit_diffs_f32(out[0], out[1], n_out) == 0,
+                   "prefill wave W2 from compact slots must match raw slots at 0-ULP");
+    }
+
+    CHECK_CUDA(cudaFreeHost(h_db));
+    CHECK_CUDA(cudaFreeHost(h_hot));
+    CHECK_CUDA(cudaFreeHost(h_raw));
+    std::printf("PASS [3C/5]: compact resident slots with wide scale rows match raw slots (0-ULP)\n");
 }
 
 // ============================================================================
@@ -1230,6 +1373,7 @@ int main() {
                 prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
     run_decode_and_split_dispatch_tests(prop.multiProcessorCount);
+    run_compact_slot_tests(prop.multiProcessorCount);
     run_prefill_1152_tests(prop.multiProcessorCount);
     run_wob_w2_tma_tests();
     run_dspark_1152_tests(prop.multiProcessorCount);

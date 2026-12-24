@@ -181,8 +181,10 @@ static ds41::tp2::DynamicKDecision plan_nvme_offload_dynamic_k_step(
     uint32_t active_reqs,
     uint32_t req_max_k,
     float rt_ewma_cold_miss_rate,
-    uint32_t rt_min_layer_cap
+    uint32_t rt_min_layer_cap,
+    uint32_t rt_split_row_limit = 0u
 ) noexcept {
+    gov.update_split_row_limit(rt_split_row_limit);
     if (rt_min_layer_cap >= ds41::tp2::kTopK) {
         gov.update_min_layer_cap(rt_min_layer_cap);
     }
@@ -669,6 +671,24 @@ static void test_expb_preflight_and_engine_wiring() {
     CHECK(s12.find("slice_nvme_offload_subpass_batch(") != std::string::npos);
     CHECK(s12.find("Tp2DecodeActiveScopeGuard") != std::string::npos);
     CHECK(s12.find("nvme_offload_fault_vote_locked") != std::string::npos);
+    // Decode votes do not wait for the seed or the draft queued behind the tokens. Prefill votes still drain.
+    CHECK(s10.find("&all_ok, /*work_queued=*/decode_step)") != std::string::npos);
+    CHECK(s11.find("fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/!is_prefill)") != std::string::npos);
+    CHECK(s12.find("spec_fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/true)") != std::string::npos);
+    CHECK(s12.find("dec_fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/true)") != std::string::npos);
+    for (const char* prefill : {"engine, pf_fwd_ok)", "engine, bpf_fwd_ok)", "engine, pf_p32k_ok)"})
+        CHECK(s12.find(prefill) != std::string::npos);
+    // Every shutdown of a cluster with a live runtime first stops the NVMe proxy, which writes to the ring memory.
+    for (const std::string* src : {&s10, &s14}) {
+        size_t closes = 0u;
+        for (size_t at = src->find("cluster.shutdown_and_close("); at != std::string::npos;
+             at = src->find("cluster.shutdown_and_close(", at + 1u)) {
+            const size_t rel = src->rfind("tp4_runtime.release_tp2_ring_borrows(", at);
+            CHECK(rel != std::string::npos && at - rel < 200u);
+            ++closes;
+        }
+        CHECK(closes == (src == &s10 ? 1u : 2u));
+    }
     CHECK(s14.find("tp2_residency_digest_u64()") != std::string::npos);
     CHECK(s14.find("apply_tp2_residency_startup_agreement") != std::string::npos);
     CHECK(s14.find("resolve_tp2_experts_bin_path") != std::string::npos);

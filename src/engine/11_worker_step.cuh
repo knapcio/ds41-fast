@@ -1010,7 +1010,9 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                             slot_ids[0], positions[0], wire_p32k.chunk0_tokens)) {
                         return DS41_ERR_INTERNAL;
                     }
-                    if (p4.valid()) {
+                    if (engine->tp4_runtime.tp2_layer_major_ready()) {
+                        // It fetches the rows of each chunk itself.
+                    } else if (p4.valid()) {
                         engine->engram_store.start_prefetch_paired(
                             slot_ids.data(), token_ids.data(), positions.data(),
                             wire_p32k.chunk0_tokens, wire_p32k.chunk1_tokens, pp_ma1, pp_ma2);
@@ -1175,7 +1177,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                               &ferr,
                               prompt_total_len);
                 }
-                const bool tp2_vote_ok = nvme_offload_fault_vote_locked(engine, fwd_ok);
+                const bool tp2_vote_ok = nvme_offload_fault_vote_locked(engine, fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/!is_prefill);
                 if (!tp2_vote_ok || !fwd_ok) {
                     if (!fwd_ok) {
                         std::fprintf(stderr, "[ds41_engine] worker rank=%u %s failed: %s\n",

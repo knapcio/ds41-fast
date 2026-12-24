@@ -11,6 +11,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -22,6 +23,13 @@
 namespace ds41::pack {
 
 namespace {
+
+// `layers.<L>.ffn.experts.*`, the only tensors that a split pack (W=1 or W=2) moves to `rank{r}.experts.bin`. The
+// section does not tell: the drafter's `mtp.<L>.ffn.experts.*` stay in the pack and are SEC_MOE_EXPERTS too.
+bool is_main_layer_routed_expert(const TensorEntry& e) noexcept {
+    const std::string_view name(e.name, strnlen(e.name, sizeof(e.name)));
+    return name.substr(0, 7) == "layers." && name.find(".ffn.experts.") != std::string_view::npos;
+}
 
 // Self-contained FIPS 180-4 SHA-256 helper (zero link dependency on external crypto/glp TUs)
 struct InlineSha256 {
@@ -469,14 +477,14 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         // on-demand reload + 60s idle unload. W=3/W=4 packs stay 100% untouched.
         uint32_t effective_skip_mask = opts.skip_section_mask;
         if (tmp_hdr.world_size == 1u || tmp_hdr.world_size == 2u) {
-            bool has_vision_vit  = false;
-            bool has_moe_experts = false;
+            bool has_vision_vit     = false;
+            bool has_routed_experts = false;
             for (const auto& e : tmp_entries) {
-                if (e.section == static_cast<uint32_t>(SEC_VISION_VIT))  has_vision_vit  = true;
-                if (e.section == static_cast<uint32_t>(SEC_MOE_EXPERTS)) has_moe_experts = true;
+                if (e.section == static_cast<uint32_t>(SEC_VISION_VIT)) has_vision_vit = true;
+                if (is_main_layer_routed_expert(e))                     has_routed_experts = true;
             }
             const bool is_split_pack =
-                (!has_moe_experts) ||
+                (!has_routed_experts) ||
                 ((opts.skip_section_mask & (1u << static_cast<uint32_t>(SEC_MOE_EXPERTS))) != 0u);
             const bool budget_requests_offload = has_vision_vit && is_split_pack;
             if (ds41::vision_offload::env_tp2_vision_offload_enabled(

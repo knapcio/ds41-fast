@@ -1224,8 +1224,8 @@ public:
             hooks.allgather_host_small = [this](const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq) -> bool {
                 return this->hypercube_allgather_host_small(local_in, out_all, bytes_per_rank, seq, false, false);
             };
-            hooks.vote_bool = [this](bool local_ok, bool* all_ok, uint32_t seq) -> bool {
-                return this->vote_bool_all_ranks(local_ok, all_ok, seq);
+            hooks.vote_bool = [this](bool local_ok, bool* all_ok, uint32_t seq, bool work_queued) -> bool {
+                return this->vote_bool_all_ranks(local_ok, all_ok, seq, work_queued);
             };
             if (ring_direct_active()) {
                 hooks.is_graph_capturable = true;
@@ -10424,7 +10424,7 @@ private:
     // re-probes ring health immediately before transmission so a late GPU fault downgrades
     // local_ok to false and still transmits the failure vote over SparkNet's isolated host_ctx_
     // or live peer_links_ instead of letting healthy peers wait until timeout.
-    bool vote_bool_all_ranks(bool local_ok, bool* all_ok, uint32_t seq) {
+    bool vote_bool_all_ranks(bool local_ok, bool* all_ok, uint32_t seq, bool work_queued) {
         if (all_ok) *all_ok = false;
         if (world_size_ <= 1) {
             if (all_ok) *all_ok = local_ok;
@@ -10438,7 +10438,9 @@ private:
             using_sparknet = true;
         }
 #endif
-        const bool ring_faulted = !drain_ring_pending(need_legacy_sync, /*poison_on_fault=*/false);
+        const bool drain = ds41::sync_opt::vote_drains_ring(work_queued, using_sparknet, ring_proxy_.direct_mr_active());
+        const bool ring_faulted = drain ? !drain_ring_pending(need_legacy_sync, /*poison_on_fault=*/false)
+                                        : !ring_healthy_probe();
         bool transport_faulted = ring_faulted;
         if (ar_gpu_read_pending_ || ar_gpu_read_unproven_) {
             if (!retire_ar_gpu_read()) {

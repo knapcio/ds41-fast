@@ -16,7 +16,7 @@
 //   4. GlobalExpertSlotPool + allocate_dynamic_slots_lba() + lru_window_frac=0.5
 //      lockstep determinism across 20,000 steps, dynamic cross-layer expansion
 //      with min_layer_guarantee=192, elastic global loan, and Stage B-1/B-2
-//      reconciled budget (77.2%-78.4% residency, MemAvailable floor >= 3072 MiB).
+//      reconciled budget (76.8%-78.0% residency, MemAvailable floor >= 3072 MiB).
 // ============================================================================
 
 #include "ds41_gb10_display_carveout.hpp"
@@ -658,6 +658,27 @@ void test_vision_nvme_offload() {
         W1_CHECK(!auto_loader.is_tensor_skipped(auto_loader.find("norm.weight")));
         W1_CHECK(auto_loader.skipped_verified_tensors() == 1u);
 
+        // The drafter's experts stay in a split pack in the same section, so only the main layers' names count.
+        for (const auto& [name, offloads] : {std::pair{"mtp.0.ffn.experts.0.w1.weight", true},
+                                             std::pair{"layers.0.ffn.shared_experts.w1.weight", true},
+                                             std::pair{"layers.0.ffn.experts.0.w1.weight", false}}) {
+            TempFileGuard named_file{make_temp_path("pack_vis_named")};
+            std::vector<uint8_t> named_img = img;
+            TensorEntry named = te[0];
+            std::memset(named.name, 0, sizeof(named.name));
+            std::strncpy(named.name, name, sizeof(named.name) - 1u);
+            named.section = SEC_MOE_EXPERTS;
+            std::memcpy(named_img.data() + ph.table_offset, &named, sizeof(named));
+            const int nfd = ::open(named_file.path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            W1_CHECK(nfd >= 0);
+            W1_CHECK(::write(nfd, named_img.data(), named_img.size()) == static_cast<ssize_t>(named_img.size()));
+            ::close(nfd);
+            PackVmmLoader named_loader;
+            W1_CHECK(named_loader.load_file(named_file.path, auto_opts));
+            W1_CHECK(named_loader.is_tensor_skipped(named_loader.find("vision.aligner.w2.weight")) == offloads);
+            W1_CHECK(!named_loader.is_tensor_skipped(named_loader.find(name)));
+        }
+
         ::setenv("DS41_TP2_VISION_OFFLOAD", "0", 1);
         PackVmmLoader optout_loader;
         W1_CHECK(optout_loader.load_file(pack_file.path, auto_opts));
@@ -870,7 +891,7 @@ void test_vision_nvme_offload() {
 // Suite 4: GlobalExpertSlotPool + allocate_dynamic_slots_lba() + Stage B Budget
 // ============================================================================
 void test_global_pool_and_stage_b_budget() {
-    // 4A. Stage B-1 / B-2 Reconciled Memory Budget (77.2%-78.4% residency, floor >= 3072 MiB!)
+    // 4A. Stage B-1 / B-2 Reconciled Memory Budget (76.8%-78.0% residency, floor >= 3072 MiB!)
     {
         using namespace ds41::tp2_budget;
 
@@ -894,26 +915,34 @@ void test_global_pool_and_stage_b_budget() {
         W1_CHECK(b_b1.max_total_resident_slots >= 11200u && b_b1.max_total_resident_slots <= 11215u);
         W1_CHECK(b_b1.residency_pct() >= 72.9 && b_b1.residency_pct() <= 73.1);
 
-        // Stage B-2 Hybrid Compact (8.5625 MiB cudaMalloc hot tier -> 11,855 slots = 77.2%!)
+        // Compact resident slots add about 13 experts per layer to the Mode A default at equal RAM.
+        auto p_wb_compact = p_wb;
+        p_wb_compact.expert_slot_bytes = kTp2ExpertCompactSlotBytes;
+        const auto b_wb_compact = compute_tp2_memory_budget(p_wb_compact);
+        W1_CHECK(b_wb_compact.viable);
+        W1_CHECK(b_wb_compact.max_resident_per_layer >= b_wb.max_resident_per_layer + 11u);
+        W1_CHECK(b_wb_compact.max_resident_per_layer <= b_wb.max_resident_per_layer + 14u);
+
+        // Stage B-2 Hybrid Compact (8.629 MiB cudaMalloc hot tier, no row offsets -> ~11,775 slots = 76.7%)
         const auto p_b2 = Tp2ReclamationPolicy::stage_b2_hybrid_compact();
         const auto b_b2 = compute_tp2_memory_budget(p_b2);
         W1_CHECK(b_b2.viable);
         W1_CHECK(b_b2.effective_floor_bytes == bytes_from_mib(4608ULL));
-        W1_CHECK(b_b2.max_total_resident_slots >= 11850u && b_b2.max_total_resident_slots <= 11860u);
-        W1_CHECK(b_b2.residency_pct() >= 77.15 && b_b2.residency_pct() <= 77.25);
+        W1_CHECK(b_b2.max_total_resident_slots >= 11768u && b_b2.max_total_resident_slots <= 11785u);
+        W1_CHECK(b_b2.row_offs_bytes == 0ULL && b_b2.residency_pct() >= 76.55 && b_b2.residency_pct() <= 76.78);
 
-        // Also check 336 MiB packed BF16 variant stays in 77.15%-77.25%
+        // The 336 MiB packed BF16 variant stays within a few slots of it
         const auto b_b2_336 = compute_tp2_memory_budget(Tp2ReclamationPolicy::stage_b2_hybrid_compact(336ULL));
         W1_CHECK(b_b2_336.viable);
-        W1_CHECK(b_b2_336.max_total_resident_slots >= 11845u && b_b2_336.max_total_resident_slots <= 11860u);
+        W1_CHECK(b_b2_336.max_total_resident_slots >= 11765u && b_b2_336.max_total_resident_slots <= 11785u);
 
-        // Stage B-2 + Elastic KV Loan (1,536 MiB loan -> 12,034 slots = 78.4%, floor == 3,072 MiB!)
+        // Stage B-2 + Elastic KV Loan (1,536 MiB loan -> ~11,953 slots = 77.8%, floor == 3,072 MiB!)
         const auto p_b2_loan = Tp2ReclamationPolicy::stage_b2_hybrid_with_loan(1536ULL);
         const auto b_b2_loan = compute_tp2_memory_budget(p_b2_loan);
         W1_CHECK(b_b2_loan.viable);
         W1_CHECK(b_b2_loan.effective_floor_bytes == bytes_from_mib(3072ULL));
-        W1_CHECK(b_b2_loan.max_total_resident_slots >= 12030u && b_b2_loan.max_total_resident_slots <= 12040u);
-        W1_CHECK(b_b2_loan.residency_pct() >= 78.30 && b_b2_loan.residency_pct() <= 78.45);
+        W1_CHECK(b_b2_loan.max_total_resident_slots >= 11945u && b_b2_loan.max_total_resident_slots <= 11965u);
+        W1_CHECK(b_b2_loan.residency_pct() >= 77.70 && b_b2_loan.residency_pct() <= 77.95);
 
         // Oversized KV loan (e.g. 4096 MiB) NEVER breaches 3,072 MiB hard floor!
         const auto b_b2_over = compute_tp2_memory_budget(Tp2ReclamationPolicy::stage_b2_hybrid_with_loan(4096ULL));
@@ -1159,7 +1188,7 @@ void test_global_pool_and_stage_b_budget() {
         W1_CHECK(dir.verify_all_invariants());
     }
 
-    std::printf("[PASS] Suite 4: GlobalExpertSlotPool (20k lockstep steps, LBA sort, L0=384/384, floor>=192, Stage B 77.2%%-78.4%%)\n");
+    std::printf("[PASS] Suite 4: GlobalExpertSlotPool (20k lockstep steps, LBA sort, L0=384/384, floor>=192, Stage B 76.8%%-78.0%%)\n");
 }
 
 } // namespace

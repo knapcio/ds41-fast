@@ -1,7 +1,7 @@
 // ============================================================================
 // tests/test_tp2_prefill_1sweep_host.cpp — Wave A3 Host Verification:
 //   1. Zero-Extra-RAM 1-Sweep 16K/32K/64K Column-Tiled W2 + Arena Stash Planner
-//      (`plan_tp2_prefill_w2_tiles`), exact Opus §4.3 byte budgets & non-overlap
+//      (`plan_tp2_prefill_w2_tiles`), exact byte budgets & non-overlap
 //   2. Contiguous W2-Tail + S2 Stash Addressing Parity (`T = 2, 4, 8`) with
 //      ZERO pointer-underflow UB (`w2_slot_off = 0, w2_col_base = N_tile`)
 //   3. 0-ULP Bit-Exact Multi-Tile Canonical Combine (including in-place
@@ -104,7 +104,7 @@ static void verify_arena_non_overlap(
 // Suite 1: `plan_tp2_prefill_w2_tiles` Exact Byte Math & Non-Overlap Proofs
 // ============================================================================
 static void test_w2_tile_planner_and_arena_layout() {
-    std::printf("[Suite 1] plan_tp2_prefill_w2_tiles: M=64..65536, n_cold=0..265, Opus §4.3 exact bytes...\n");
+    std::printf("[Suite 1] plan_tp2_prefill_w2_tiles: M=64..65536, n_cold=0..265, exact bytes...\n");
     namespace sp = ds41::tp2_split_moe;
 
     constexpr size_t kArenaBytes   = 1462590464ull; // 1,394.835 MiB real GB10 16K ScratchArena peak
@@ -144,7 +144,7 @@ static void test_w2_tile_planner_and_arena_layout() {
         verify_arena_non_overlap(p, kArenaBytes);
     }
 
-    // 1d. M = 16,384 across ALL n_cold in 0..192 (exact match to Opus #2 §4.3!)
+    // 1d. M = 16,384 across ALL n_cold in 0..192 (exact match)
     for (int n_cold = 0; n_cold <= 192; ++n_cold) {
         const auto p = sp::plan_tp2_prefill_w2_tiles(16384, sp::kTp2BlobOffsets, kArenaBytes, n_cold, kDefaultCap);
         CHECK(p.use_arena);
@@ -161,7 +161,7 @@ static void test_w2_tile_planner_and_arena_layout() {
         CHECK(p.stash_total_bytes == static_cast<size_t>(n_cold) * 1658880ull);
         verify_arena_non_overlap(p, kArenaBytes);
     }
-    // Exact Opus §4.3 slack at M = 16,384, n_cold = 158: 177,077,248 B!
+    // Exact slack at M = 16,384, n_cold = 158: 177,077,248 B!
     {
         const auto p158 = sp::plan_tp2_prefill_w2_tiles(16384, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(p158.stash_total_bytes == 262103040ull);
@@ -172,7 +172,7 @@ static void test_w2_tile_planner_and_arena_layout() {
                     static_cast<double>(p158.arena_slack_bytes) / (1024.0 * 1024.0));
     }
 
-    // 1e. M = 32,768 (T = 4) and M = 65,536 (T = 8) exact Opus §4.3 numbers + graceful fallback!
+    // 1e. M = 32,768 (T = 4) and M = 65,536 (T = 8) exact numbers + graceful fallback!
     {
         const auto p32k = sp::plan_tp2_prefill_w2_tiles(32768, sp::kTp2BlobOffsets, kArenaBytes, 158, kDefaultCap);
         CHECK(p32k.use_arena && p32k.num_tiles == 4 && p32k.tile_width == 1280 && p32k.num_windows == 1);
@@ -566,6 +566,24 @@ static void test_wave_b3_ascending_eid_waves_and_0ulp() {
         const auto p_hot_only = wl::plan_ascending_eid_waves(res, act, 64);
         CHECK(p_hot_only.valid && p_hot_only.all_hot && p_hot_only.num_cold_waves == 0);
         CHECK(p_hot_only.waves.size() == 1u && p_hot_only.waves[0].bank_idx == -1);
+    }
+
+    // 7b2. Only large prefill reads whole banks. A decode fallback or a short prompt reads what it routes to.
+    {
+        CHECK(!wl::use_bulk_cold(14, 0) && !wl::use_bulk_cold(64, 0) && !wl::use_bulk_cold(1023, 0));
+        CHECK(wl::use_bulk_cold(1024, 0) && wl::use_bulk_cold(8192, 36) && !wl::use_bulk_cold(8192, 37));
+        std::array<bool, wl::kNumExperts> res{};
+        std::array<bool, wl::kNumExperts> act{};
+        for (int e = 0; e < 280; ++e) res[static_cast<size_t>(e)] = true;
+        act[3] = act[300] = act[383] = true; // 14 rows with two cold experts
+        auto cold_reads = [&](int rows) {
+            size_t n = 0u;
+            for (const auto& w : wl::plan_ascending_eid_waves(res, act, 64, wl::use_bulk_cold(rows, 0)).waves) {
+                n += w.cold_eids.size();
+            }
+            return n;
+        };
+        CHECK(cold_reads(14) == 2u && cold_reads(1023) == 2u && cold_reads(1024) == 104u);
     }
 
     // 7c. Exhaustive cap in {226, 256, 280, 320, 384} x bank_slots in {8, 16, 48, 64, 72} (sparse + bulk)
@@ -1077,14 +1095,15 @@ static void test_wave_c1_direct_mr_and_w2_wave_accum_0ulp() {
 
     // Source wiring checks for Wave C.1 deliverables.
     const std::string src_22 = read_file_text("src/runtime/22_init_lifecycle.cuh");
-    const std::string src_26 = read_file_text("src/runtime/26_moe.cuh");
+    const std::string src_26b = read_file_text("src/runtime/26b_tp2_prefill_waves.cuh");
     const std::string src_29 = read_file_text("src/runtime/29_decode_forward.cuh");
     CHECK(src_22.find("NvmeOffloadSpec::for_world(W).inter_per_rank") != std::string::npos);
     CHECK(src_22.find("tp2_overflow_staging_slots_") != std::string::npos);
-    CHECK(src_22.find("tp2_pf_prestream_valid_") != std::string::npos);
-    CHECK(src_26.find("launch_tp2_prefill_w2_wave_accum_slots") != std::string::npos);
-    CHECK(src_26.find("layer_id < 37") != std::string::npos);
-    CHECK(src_26.find("start_eids_async") != std::string::npos);
+    CHECK(src_22.find("drain_tp2_pf_prestream()") != std::string::npos);
+    CHECK(src_26b.find("launch_tp2_prefill_w2_wave_accum_slots") != std::string::npos);
+    CHECK(src_26b.find("use_bulk_cold(") != std::string::npos);
+    CHECK(src_26b.find("start_eids_async") != std::string::npos);
+    CHECK(wl::kBulkColdEndLayer == 37);
     CHECK(src_29.find("tp2_lm_handoff_l20_active_") != std::string::npos);
     CHECK(src_29.find("tp2_layer_major_ready_pending_moe_wave_wiring") == std::string::npos);
 }

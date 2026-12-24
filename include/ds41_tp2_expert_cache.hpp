@@ -358,7 +358,7 @@ inline bool load_expb_order_atomic(
 // ============================================================================
 
 struct Tp2ResidencyAgreement {
-    uint32_t version           = 1u;
+    uint32_t version           = 2u;
     uint32_t world_size        = kWorldSizeTp2;
     uint32_t num_layers        = kNumLayers;
     uint32_t num_experts       = kNumExperts;
@@ -367,6 +367,10 @@ struct Tp2ResidencyAgreement {
     uint32_t max_layer_cap     = 0u;
     uint32_t prefill_chunk_m   = 16384u;
     uint32_t slab_split_slots  = kSlabSplitSlots;
+    // These decide which misses are admitted and which batches run the split decode path that updates the cache.
+    uint32_t staging_slots      = 0u;
+    uint32_t overflow_slots     = 0u;
+    uint32_t prefill_bank_slots = 0u;
     uint64_t expert_slot_bytes = kExpertSlotBytes;
     uint8_t  nonuniform_caps   = 1u;
     uint8_t  eviction_policy   = static_cast<uint8_t>(EvictionPolicy::DecayingLfu);
@@ -390,6 +394,9 @@ inline uint64_t compute_residency_agreement_digest(const Tp2ResidencyAgreement& 
     h = detail::fnv_mix_u32(h, a.max_layer_cap);
     h = detail::fnv_mix_u32(h, a.prefill_chunk_m);
     h = detail::fnv_mix_u32(h, a.slab_split_slots);
+    h = detail::fnv_mix_u32(h, a.staging_slots);
+    h = detail::fnv_mix_u32(h, a.overflow_slots);
+    h = detail::fnv_mix_u32(h, a.prefill_bank_slots);
     h = detail::fnv_mix_u64(h, a.expert_slot_bytes);
     h = detail::fnv_mix_u8(h, a.nonuniform_caps);
     h = detail::fnv_mix_u8(h, a.eviction_policy);
@@ -431,6 +438,11 @@ inline bool verify_residency_agreement(
     if (r0.max_layer_cap != r1.max_layer_cap)         return fail("max_layer_cap", r0.max_layer_cap, r1.max_layer_cap);
     if (r0.prefill_chunk_m != r1.prefill_chunk_m)     return fail("prefill_chunk_m", r0.prefill_chunk_m, r1.prefill_chunk_m);
     if (r0.slab_split_slots != r1.slab_split_slots)   return fail("slab_split_slots", r0.slab_split_slots, r1.slab_split_slots);
+    if (r0.staging_slots != r1.staging_slots)         return fail("staging_slots", r0.staging_slots, r1.staging_slots);
+    if (r0.overflow_slots != r1.overflow_slots)       return fail("overflow_slots", r0.overflow_slots, r1.overflow_slots);
+    if (r0.prefill_bank_slots != r1.prefill_bank_slots) {
+        return fail("prefill_bank_slots", r0.prefill_bank_slots, r1.prefill_bank_slots);
+    }
     if (r0.expert_slot_bytes != r1.expert_slot_bytes) return fail("expert_slot_bytes", r0.expert_slot_bytes, r1.expert_slot_bytes);
     if (r0.nonuniform_caps != r1.nonuniform_caps)     return fail("nonuniform_caps", r0.nonuniform_caps, r1.nonuniform_caps);
     if (r0.eviction_policy != r1.eviction_policy)     return fail("eviction_policy", r0.eviction_policy, r1.eviction_policy);
@@ -1160,6 +1172,10 @@ struct Tp2ExpertCacheConfig {
     uint32_t        mru_protect_steps = Tp2LayerDirectory::kDefaultMruProtectSteps;
     uint32_t        prefill_chunk_m   = 16384u;
     uint32_t        world_size        = kWorldSizeTp2;         // recorded in the residency agreement
+    // Effective staging capacities of this rank, for the startup agreement only.
+    uint32_t        staging_slots      = 0u;
+    uint32_t        overflow_slots     = 0u;
+    uint32_t        prefill_bank_slots = 0u;
     uint64_t        expert_slot_bytes = kExpertSlotBytes;
     uint64_t        boot_meta_digest  = 0ULL;
     // Optional explicit per-layer overrides (if has_explicit_layer_caps is true).
@@ -1932,7 +1948,6 @@ public:
         }
 
         agreement_ = Tp2ResidencyAgreement{};
-        agreement_.version           = 1u;
         agreement_.world_size        = cfg_.world_size;
         agreement_.num_layers        = kNumLayers;
         agreement_.num_experts       = kNumExperts;
@@ -1941,6 +1956,9 @@ public:
         agreement_.max_layer_cap     = max_base_cap_;
         agreement_.prefill_chunk_m   = cfg_.prefill_chunk_m;
         agreement_.slab_split_slots  = slab_layout.split_slots;
+        agreement_.staging_slots      = cfg_.staging_slots;
+        agreement_.overflow_slots     = cfg_.overflow_slots;
+        agreement_.prefill_bank_slots = cfg_.prefill_bank_slots;
         agreement_.expert_slot_bytes = cfg_.expert_slot_bytes;
         agreement_.nonuniform_caps   = cfg_.nonuniform_caps ? 1u : 0u;
         agreement_.eviction_policy   = static_cast<uint8_t>(cfg_.policy);

@@ -88,6 +88,13 @@ inline constexpr bool should_overlap_auto_seed(
     return true;
 }
 
+// A vote of all ranks normally drains the ring first: it waits for the GPU stream and for every send. With
+// `work_queued` that would also wait for the next draft or the DSpark seed, so the vote only probes the health of the
+// ring. This needs host links that share no queue pair with the ring: SparkNet's host context, or Direct-MR.
+inline constexpr bool vote_drains_ring(bool work_queued, bool sparknet_active, bool direct_mr_active) noexcept {
+    return !(work_queued && (sparknet_active || direct_mr_active));
+}
+
 // ----------------------------------------------------------------------------
 // A7: Dedicated s_ckpt_ async checkpoint pinned staging layout & FSM
 // ----------------------------------------------------------------------------

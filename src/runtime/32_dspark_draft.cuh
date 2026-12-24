@@ -986,13 +986,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 
         if (use_gumbel_1ag) {
             namespace sl = ds41::gumbel_1ag;
-            static_assert(sl::kTiles * sizeof(uint64_t) <= sizeof(sl::ShortlistCandI8));
-            auto* partial = static_cast<uint64_t*>(d_dspark_sl_gather_);
-            auto* local = static_cast<sl::ShortlistCandI8*>(d_dspark_sl_local_);
-            sl::select_tiles<<<dim3(sl::kTiles, K), 256, 0, stream_>>>(d_logits_local_, partial, V_local);
-            sl::pack_rows<<<K, 256, 0, stream_>>>(partial, mk_i8_w, mk_i8_sc, local, vocab_off);
-            if (!comm_.allgather_decode_bytes(local, d_dspark_sl_gather_, sl::rank_bytes(K), stream_)) {
-                if (step_err) *step_err = "TP4 Shared-Gumbel shortlist AllGather failed";
+            sl::launch_shortlist(d_logits_local_, static_cast<uint64_t*>(d_dspark_sl_gather_), mk_i8_w, mk_i8_sc,
+                                 static_cast<sl::ShortlistCandI8*>(d_dspark_sl_local_), V_local, vocab_off, K, stream_);
+            if (!comm_.allgather_decode_bytes(d_dspark_sl_local_, d_dspark_sl_gather_, sl::rank_bytes(K, V_local), stream_)) {
+                if (step_err) *step_err = "Shared-Gumbel shortlist AllGather failed";
                 return false;
             }
         }
@@ -1020,6 +1017,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             return check_cuda(cudaGetLastError(), "run_chunk_head_and_rollout_sl1ag", step_err);
         }
 
+        // The shortlist path packs its Top-16 as four packets with any number of ranks.
+        const int gathered_packets = use_gumbel_1ag ? ds41::kWorldSize : weights_->world_size();
         for (int j = 0; j < K; ++j) {
             const bool paired = j > 0 && j <= y_count;
             const int histories = paired ? 2 : bc;
@@ -1180,7 +1179,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 }
                 if (b2_active) {
                     ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<true><<<histories, 32, 0, stream_>>>(
-                        d_top12_gather, weights_->world_size(), d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+                        d_top12_gather, gathered_packets, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
                         d_sample_top_ps_, conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev,
                         histories, j * bc, (stream_mb_publish && b0 == 0 && bc == 1) ? d_dspark_stream_mb_ : nullptr,
                         d_b2_weights_, d_b2_ctx_, paired ? 0 : n_base, queued_publication, y_row);
@@ -1192,7 +1191,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     const bool fuse_mb = stream_mb_publish && (b0 == 0) && (bc == 1);
                     ds41::dspark_p17f::dspark_reduce_asym_top16_lse_pack_p17f_kernel<><<<histories, 32, 0, stream_>>>(
                         tp4_ring_mode ? d_top12_gather : d_top12_local,
-                        tp4_ring_mode ? weights_->world_size() : 1,
+                        tp4_ring_mode ? gathered_packets : 1,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                         conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev, histories, j * bc,
                         fuse_mb ? d_dspark_stream_mb_ : nullptr, nullptr, nullptr, 0, queued_publication, y_row);
@@ -1203,7 +1202,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 } else {
                     dspark_int8::dspark_reduce_asym_top16_lse_pack_kernel<><<<bc, 32, 0, stream_>>>(
                         tp4_ring_mode ? d_top12_gather : d_top12_local,
-                        tp4_ring_mode ? weights_->world_size() : 1,
+                        tp4_ring_mode ? gathered_packets : 1,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                         conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev, bc, j * bc);
                     if (stream_mb_publish && b0 == 0) {

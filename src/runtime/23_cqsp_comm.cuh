@@ -38,8 +38,9 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
         return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
                      std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
     };
-    // W=2 CQSP-64 (M_sp=8192) is opt-in only until 2-rank CQSP-64 parity is validated;
-    // keep default OFF on W=2 so long_32k NLL stays 0-ULP exact to TP=4.
+    // Two ranks run it on request only. It uses the same two-term sum over the ranks (RNE_BF16(p0 + p1) over
+    // 2 x 4096 columns) as the ordinary attention path, but a run on two nodes has not yet confirmed equal prefill
+    // digests. The 32K layer-major encoder needs it. Two ranks never match the bits of four: those add four terms.
     const bool enc_want = is_tp2 ? explicit_on("DS41_ENC_CQSP64") : env_enc_cqsp64();
     const bool dec_want = is_tp2 ? explicit_on("DS41_DEC_CQSP64") : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
     if (!sp_world_ok() || (!enc_want && !dec_want)) {

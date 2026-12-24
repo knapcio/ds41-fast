@@ -3,7 +3,7 @@
 // ============================================================================
 // ds41_tp2_nvme_proxy.hpp — Lock-Free In-Graph HOST_NUMA 4-Slot Ring Doorbell
 //                           Proxy, Double-Buffered Prefill Bank Controller &
-//                           Opt-In Isolated 16-Slot Probation Lookahead
+//                           Isolated Probation Read-Ahead for the Next Layer
 //
 // Zero CUDA Graph breaks:
 //   - GPU posts `(layer, hot_bm[6], cold_bm[6], ...)` into canonical 4-slot
@@ -25,9 +25,20 @@
 //         into 4 < 1 GiB HOST_NUMA VMM sub-slabs/layer (`buf_index = 4*L + s/112`).
 //   - Explicit `disk_slot_of` / `expert_byte_offset_of` permutation lookup for
 //     both demand reads and strictly ascending sequential prefill sweeps.
+//
+// Read-ahead for the next layer (`lookahead_max` guesses per layer, 0 = off):
+//   - A guess comes from one of two sources. Either the GPU posts a hint to the doorbell (the real router of the
+//     next layer, `ds41_nvme_router_pred.hpp`), or the proxy guesses from the requests it has served
+//     (`guess_from_history`, `ds41_tp2_cross_layer_lookahead.hpp`). Both fill the same plan; all below is shared.
+//   - A plan follows one request. The proxy reads for it only after that request is served in full and until the
+//     next one arrives, in chunks of 512 KiB with at most 2 MiB in flight. A demand read never waits for a guess.
+//   - The W13 bytes go to a probation slot. A demand miss that finds its expert there is computed and promoted right
+//     from that slot and reads only what is missing. The cache directory never sees a guess, right or wrong, so
+//     admissions and evictions are the same with and without it, and the same on both ranks.
 // ============================================================================
 
 #include "ds41_tp2_cross_layer_lookahead.hpp"
+#include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
@@ -43,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -87,11 +99,12 @@ __device__ __forceinline__ void gpu_fence_acq_rel_sys() {
 inline constexpr uint32_t kDoorbellCacheLine     = kTp2DoorbellCacheLine;     // 128 B
 inline constexpr uint32_t kMaxInlinePromotions   = kTp2DoorbellMaxPromotions; // 100 (fits 4 KiB page)
 inline constexpr uint32_t kLookaheadMaxK         = kTp2DoorbellLookaheadMaxK; // 4
-inline constexpr uint32_t kProbationSlots        = 16u;  // 16 x 9 MiB = 144 MiB (0 B when OFF)
+inline constexpr uint32_t kProbationSlots        = probation_slots_for(kLookaheadMaxK); // 8, at most (0 B when OFF)
 inline constexpr uint32_t kDefaultDemandStaging  = 64u;  // 64 x 9 MiB = 576 MiB < 1 GiB
 inline constexpr uint32_t kPrefillScratchBanks   = 2u;   // Double-buffered A/B banks
 inline constexpr uint32_t kDefaultPrefillSlots   = 64u;  // 64 x 9 MiB = 576 MiB < 1 GiB (or 48 = 432 MiB)
 
+static_assert(kLookaheadMaxExperts == kLookaheadMaxK, "One lookahead plan fits one doorbell hint");
 static_assert(uint64_t(kProbationSlots) * kExpertSlotBytes < kMaxRegisteredBufBytes,
               "Probation ring must fit < 1 GiB IORING_REGISTER_BUFFERS limit");
 static_assert(uint64_t(kDefaultDemandStaging) * kExpertSlotBytes < kMaxRegisteredBufBytes,
@@ -133,9 +146,13 @@ struct Tp2PoolBacking {
     const uint64_t* expert_byte_offset_of = nullptr;
 
     // Mode A (Hybrid):
-    //   - resident_layer_bases[L]: cudaMalloc (or host sim) contiguous layer slab [layer_cap * slot_bytes]
+    //   - resident_layer_bases[L]: cudaMalloc (or host sim) contiguous layer slab
+    //     [layer_cap * resident_slot_stride()]
+    //   - resident_compact: resident slots use the packed-scale layout of `ds41_tp2_compact_slot.hpp`.
+    //     Staging, prefill banks, probation and the file always hold the raw `slot_bytes` blob.
     //   - demand_staging_base: HOST_NUMA VMM staging ring [demand_staging_slots * slot_bytes]
     std::array<uint8_t*, kNumLayers> resident_layer_bases{};
+    bool                             resident_compact       = false;
     uint8_t*                         demand_staging_base    = nullptr;
     uint32_t                         demand_staging_slots   = 0u;
     uint16_t                         demand_staging_buf_idx = 0u;
@@ -167,8 +184,9 @@ struct Tp2PoolBacking {
     std::array<uint16_t, kMaxOverflowStagingBanks> overflow_staging_buf_idxs{
         RegisteredBufLayout::kUnusedBufIdx, RegisteredBufLayout::kUnusedBufIdx};
     uint32_t overflow_staging_total_slots = 0u;
+    uint32_t prefill_bank_slots           = 0u; // Per bank; only for the cross-rank startup agreement
 
-    // Optional 16-slot HOST_NUMA probation ring (nullptr / 0 when lookahead OFF -> 0 B RAM!)
+    // Optional HOST_NUMA probation slots (nullptr / 0 when lookahead OFF -> 0 B RAM!)
     uint8_t* probation_base     = nullptr;
     uint32_t probation_slots    = 0u;
     uint16_t probation_buf_idx  = RegisteredBufLayout::kUnusedBufIdx;
@@ -180,11 +198,18 @@ struct Tp2PoolBacking {
         return static_cast<uint16_t>(direct_vmm_buf_index(layer, slot, slot_bytes));
     }
 
+    uint64_t resident_slot_stride() const noexcept {
+        return resident_compact ? kCompactSlotStrideBytes : slot_bytes;
+    }
+
+    // Slot reference (`ds41_tp2_compact_slot.hpp`): the slot address, tagged when the slot is compact.
+    // Publish it as is; write the slot with `write_resident_slot`.
     uint8_t* resident_slot_ptr(uint32_t layer, uint32_t slot) const noexcept {
         if (layer >= kNumLayers || slot >= kNumExperts) return nullptr;
         if (mode == PoolBackingMode::HybridCudaMallocHostNuma) {
             uint8_t* base = resident_layer_bases[layer];
-            return base ? (base + static_cast<uint64_t>(slot) * slot_bytes) : nullptr;
+            return base ? make_slot_ref(base + static_cast<uint64_t>(slot) * resident_slot_stride(), resident_compact)
+                        : nullptr;
         }
         const uint32_t sub = slot_sub_slab(slot, slot_bytes);
         if (sub >= kMaxSlabsPerLayer) return nullptr;
@@ -288,9 +313,9 @@ struct Tp2NvmeProxyConfig {
     uint32_t rank                        = 0u;
     int      pin_cpu                     = resolve_default_nvme_pin_cpu(); // Auto-selects highest online core (CPU 19 Cortex-X925 on GB10); -1 disables
     int      sched_fifo_prio             = 45;
-    uint32_t lookahead_max               = 0u;      // DEFAULT OFF (0 = zero probation I/O, zero queue inversion)
+    uint32_t lookahead_max               = 0u;      // Most experts read ahead per layer (0 = off); needs probation slots
+    bool     guess_from_history          = false;   // Plan them from the served requests, not only from doorbell hints
     bool     enable_role_major_pipeline  = true;    // Stage B W2: two-phase W13 (6 MiB) -> W2 (3 MiB) early wakeup
-    bool     enable_cross_layer_lookahead = false;  // Opt-in DS41_TP2_LOOKAHEAD=1 (default OFF)
     uint64_t spin_budget_ns              = 2000000ULL; // 2 ms hot spin before short sleep
     uint32_t idle_sleep_us               = 50u;
     uint32_t promo_wait_ms               = 10000u;  // Bounded wait for GPU promo_done_seq before staging reuse
@@ -308,8 +333,10 @@ struct Tp2NvmeProxyStats {
     uint64_t total_nvme_wait_ns     = 0ULL;
     uint64_t total_w13_wait_ns      = 0ULL;
     uint64_t nvme_read_calls        = 0ULL;
-    uint64_t lookahead_issued       = 0ULL;
-    uint64_t probation_hits         = 0ULL;
+    uint64_t lookahead_issued       = 0ULL; // experts read ahead, in full or in part
+    uint64_t lookahead_bytes        = 0ULL;
+    uint64_t probation_hits         = 0ULL; // demand misses that found some of their bytes read ahead
+    uint64_t probation_hit_bytes    = 0ULL;
     uint64_t promotions_emitted     = 0ULL;
     uint64_t fault_events           = 0ULL;
 };
@@ -331,8 +358,7 @@ public:
         Tp2SlotPtrTable* slot_table,
         const Tp2PoolBacking& backing,
         Tp2SplitSlotTable* split_table = nullptr,
-        uint32_t* ring_fault_ptr = nullptr,
-        Tp2CrossLayerPredictor* cross_layer_predictor = nullptr
+        uint32_t* ring_fault_ptr = nullptr
     ) {
         stop();
         if (!cache || !cache->is_initialized() || !engine || !doorbell ||
@@ -341,6 +367,11 @@ public:
         }
         if (backing.mode == PoolBackingMode::HybridCudaMallocHostNuma &&
             (!backing.demand_staging_base || backing.demand_staging_slots == 0u)) {
+            return false;
+        }
+        // The drive writes Mode B's resident slots directly, so those keep the raw file layout.
+        if (backing.resident_compact &&
+            (backing.mode != PoolBackingMode::HybridCudaMallocHostNuma || backing.slot_bytes != kExpertSlotBytes)) {
             return false;
         }
 
@@ -353,28 +384,25 @@ public:
         slot_table_     = slot_table;
         split_table_    = split_table;
         ring_fault_ptr_ = ring_fault_ptr;
-        predictor_      = cross_layer_predictor;
         backing_        = backing;
 
-        const bool want_cross_la = cfg_.enable_cross_layer_lookahead && (predictor_ != nullptr);
-        const uint32_t eff_la_max = (cfg_.lookahead_max > 0u)
-                                        ? cfg_.lookahead_max
-                                        : (want_cross_la ? kCrossLayerMaxPredict : 0u);
-        lookahead_enabled_ = (eff_la_max > 0u &&
+        lookahead_enabled_ = (cfg_.lookahead_max > 0u &&
                               backing_.probation_base != nullptr &&
                               backing_.probation_slots > 0u &&
                               backing_.probation_buf_idx != RegisteredBufLayout::kUnusedBufIdx);
-        if (lookahead_enabled_) {
-            cfg_.lookahead_max = std::min<uint32_t>(eff_la_max, kLookaheadMaxK);
-        } else {
-            cfg_.lookahead_max = 0u;
-        }
+        cfg_.lookahead_max = lookahead_enabled_ ? std::min<uint32_t>(cfg_.lookahead_max, kLookaheadMaxK) : 0u;
+        predictor_ = (lookahead_enabled_ && cfg_.guess_from_history) ? std::make_unique<Tp2NextLayerPredictor>()
+                                                                     : nullptr;
+        // W13 / W2 split of this slot size: 12 + 6 MiB at W=1, 6 + 3 MiB at W=2. Any other stride (host simulations)
+        // has none and is read as a whole. Only W13 is read ahead.
+        role_split_ = ds41::tp::offload_blob_offsets_for_slot_bytes(backing_.slot_bytes);
+        role_major_ = cfg_.enable_role_major_pipeline && role_split_.slot_bytes != 0ULL;
+        la_bytes_   = static_cast<uint32_t>(role_split_.slot_bytes != 0ULL ? role_split_.w13_block_bytes
+                                                                           : backing_.slot_bytes);
 
         probation_.assign(lookahead_enabled_ ? backing_.probation_slots : 0u, ProbationEntry{});
         probation_tick_  = 0ULL;
-        la_inflight_     = false;
-        la_layer_        = 0u;
-        la_count_        = 0u;
+        set_lookahead_plan_locked(LookaheadPlan{});
         staging_cursor_  = 0u;
         staging_slot_seq_.assign(backing_.demand_staging_slots, 0ULL);
         last_promo_seq_  = 0ULL;
@@ -412,7 +440,7 @@ public:
         if (running_.load(std::memory_order_acquire)) return true;
         stop_flag_.store(false, std::memory_order_release);
         last_seq_.store(doorbell_->load_done_seq_acquire(), std::memory_order_release);
-        last_pf_seq_.store(abi_host_load_acquire_u64(&doorbell_->prefetch_seq), std::memory_order_release);
+        last_pf_seq_ = abi_host_load_acquire_u64(&doorbell_->prefetch_seq);
         running_.store(true, std::memory_order_release);
         worker_ = std::thread([this]() { proxy_loop(); });
         return true;
@@ -426,14 +454,40 @@ public:
             running_.store(false, std::memory_order_release);
         }
         std::lock_guard<std::mutex> lk(io_mu_);
-        if (la_inflight_ && engine_) {
-            drain_lookahead_locked(/*blocking=*/true);
-        }
+        la_plan_.count = 0u;
+        const bool reading_ahead = std::any_of(probation_.begin(), probation_.end(),
+                                               [](const ProbationEntry& p) noexcept { return p.inflight != 0u; });
+        if (reading_ahead && !is_faulted()) (void)collect_lookahead_locked(/*wait=*/true);
         if (was_running && profile_nvme_ &&
             (stats_.requests_handled > 0ULL ||
              prof_nvme_read_calls_.load(std::memory_order_relaxed) > 0ULL)) {
             print_profile_summary_locked(stderr);
         }
+    }
+
+    // Stops the proxy and forgets the ring's fault word: the cluster owns that memory and may free it next.
+    // The doorbell stays attached, so GPU waits and fault checks still work.
+    void stop_and_detach_ring() noexcept {
+        stop(); // lets the read-ahead in flight land; a fault of the drive may still go to the ring
+        std::lock_guard<std::mutex> lk(io_mu_);
+        ring_fault_ptr_ = nullptr;
+    }
+
+    // Stops the proxy and forgets all borrowed memory. The owner calls this before it frees the doorbell and the
+    // tables; is_faulted(), abort_on_fault() and stop() stay safe afterwards.
+    void stop_and_detach() noexcept {
+        stop();
+        std::lock_guard<std::mutex> lk(io_mu_);
+        initialized_       = false;
+        lookahead_enabled_ = false;
+        ring_fault_ptr_    = nullptr;
+        doorbell_          = nullptr;
+        slot_table_        = nullptr;
+        split_table_       = nullptr;
+        cache_             = nullptr;
+        engine_            = nullptr;
+        arbiter_           = nullptr;
+        backing_           = Tp2PoolBacking{};
     }
 
     void wait_idle() const noexcept {
@@ -481,6 +535,7 @@ public:
         return RankFaultVote{cfg_.rank, is_faulted(), fault_code()};
     }
 
+    bool is_initialized() const noexcept { return initialized_; }
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     bool lookahead_enabled() const noexcept { return lookahead_enabled_; }
     int  effective_pin_cpu() const noexcept { return cfg_.pin_cpu; }
@@ -494,6 +549,11 @@ public:
         out.total_w13_wait_ns       = prof_w13_wait_ns_.load(std::memory_order_relaxed);
         out.nvme_read_calls         = prof_nvme_read_calls_.load(std::memory_order_relaxed);
         return out;
+    }
+
+    LookaheadPredictorStats predictor_stats() const noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        return predictor_ ? predictor_->stats() : LookaheadPredictorStats{};
     }
 
     // Lock-free atomic timing/volume counters (safe to poll from telemetry threads)
@@ -737,43 +797,8 @@ public:
             return true;
         }
 
-        // Mode A post-compute promotion: NEVER call CPU `std::memcpy` onto a `cudaMalloc` pointer!
-        if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma &&
-            doorbell_->out_promo_seq == seq &&
-            doorbell_->out_num_promotions > 0u) {
-            const uint32_t np = std::min<uint32_t>(doorbell_->out_num_promotions, kMaxInlinePromotions);
-            for (uint32_t i = 0u; i < np; ++i) {
-                const auto& pr = doorbell_->out_promotions[i];
-                if (!pr.src_staging_ptr || !pr.dst_resident_ptr || pr.expert_id >= kNumExperts) continue;
-                if (backing_.mode_a_promote_fn != nullptr) {
-                    if (!backing_.mode_a_promote_fn(pr.dst_resident_ptr, pr.src_staging_ptr,
-                                                    static_cast<size_t>(backing_.slot_bytes),
-                                                    backing_.mode_a_promote_ctx)) {
-                        abort_on_fault(NvmeFaultCode::Aborted);
-                        return false;
-                    }
-                } else if (backing_.resident_is_device_mem) {
-                    // Fail closed: device `cudaMalloc` resident slots MUST be promoted on GPU via
-                    // `rt_tp2_promote_staging_to_resident_kernel` (or an explicit `mode_a_promote_fn`)!
-                    abort_on_fault(NvmeFaultCode::Aborted);
-                    return false;
-                } else {
-#if !defined(__CUDACC__) && !defined(DS41_ENABLE_CUDA_VMM)
-                    // Pure host-only unit-test simulation buffer (non-CUDA build).
-                    std::memcpy(pr.dst_resident_ptr, pr.src_staging_ptr,
-                                static_cast<size_t>(backing_.slot_bytes));
-#else
-                    abort_on_fault(NvmeFaultCode::Aborted);
-                    return false;
-#endif
-                }
-                if (split_table_) {
-                    split_table_->publish_hot(pr.layer, pr.expert_id, pr.dst_resident_ptr, pr.resident_slot_id);
-                }
-                if (slot_table_) {
-                    slot_table_->publish(pr.layer, pr.expert_id, pr.dst_resident_ptr, pr.resident_slot_id);
-                }
-            }
+        if (!execute_host_promotions_if_needed(seq)) {
+            return false;
         }
 
         // Clear any transient `kNotResident` pointers in legacy `slot_table_` (e.g. NO_ADMIT / subpass)
@@ -790,20 +815,31 @@ public:
         return true;
     }
 
-    // Host/GPU-side helper: non-blocking atomic seqlock lookahead hint publish (100% TSan clean!).
+    // Host twin of `rt_nvme_predict_next_layer_cold_kernel`: publishes up to `kLookaheadMaxK` experts of
+    // `target_layer`, best guess first, through the seqlock. They are read once request `after_seq` is served; by
+    // default that is the latest request.
     void publish_lookahead_hint(
         uint32_t target_layer,
         const uint32_t* eids,
-        uint32_t count
+        uint32_t count,
+        uint64_t after_seq = std::numeric_limits<uint64_t>::max()
     ) noexcept {
         if (!doorbell_ || !lookahead_enabled_ || count == 0u || target_layer >= kNumLayers || !eids) {
             return;
         }
+        if (after_seq == std::numeric_limits<uint64_t>::max()) after_seq = doorbell_->load_req_seq_acquire();
         const uint32_t n    = std::min<uint32_t>(count, kLookaheadMaxK);
         const uint64_t base = abi_host_load_relaxed_u64(&doorbell_->prefetch_seq);
         abi_host_store_release_u64(&doorbell_->prefetch_seq, base + 1ULL); // Odd: writing
+        std::atomic_thread_fence(std::memory_order_release);
+        uint64_t bm[kBitmapWords]{};
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (eids[i] < kNumExperts) bm[eids[i] >> 6u] |= 1ULL << (eids[i] & 63u);
+        }
+        for (uint32_t w = 0u; w < kBitmapWords; ++w) abi_host_store_relaxed_u64(&doorbell_->prefetch_bm[w], bm[w]);
         abi_host_store_relaxed_u32(&doorbell_->prefetch_layer, target_layer);
         abi_host_store_relaxed_u32(&doorbell_->prefetch_count, n);
+        abi_host_store_relaxed_u64(&doorbell_->prefetch_after_seq, after_seq);
         for (uint32_t i = 0u; i < kLookaheadMaxK; ++i) {
             abi_host_store_relaxed_u32(&doorbell_->prefetch_eids[i], (i < n) ? eids[i] : 0u);
         }
@@ -821,11 +857,15 @@ private:
         }
     }
 
+    // One slot of the probation ring: the leading bytes of an expert that was read ahead of its layer.
     struct ProbationEntry {
-        uint32_t layer = 0xFFFFFFFFu;
-        uint16_t eid   = kInvalidExpert;
-        uint64_t tick  = 0ULL;
-        bool     valid = false;
+        uint32_t layer     = 0xFFFFFFFFu;
+        uint16_t eid       = kInvalidExpert;
+        bool     valid     = false; // a demand miss may take the slot
+        uint32_t submitted = 0u;    // bytes [0, submitted) are in the slot or on their way
+        uint32_t inflight  = 0u;    // bytes still on their way
+        uint64_t tick      = 0ULL;
+        uint64_t busy_seq  = 0ULL;  // the GPU reads the slot until `promo_done_seq` reaches this request
     };
 
     int32_t find_probation_locked(uint32_t layer, uint16_t eid) const noexcept {
@@ -835,6 +875,30 @@ private:
             }
         }
         return -1;
+    }
+
+    void set_lookahead_plan_locked(const LookaheadPlan& plan) noexcept {
+        la_plan_       = plan;
+        la_next_       = 0u;
+        la_first_tick_ = probation_tick_ + 1ULL;
+    }
+
+    // A slot that neither the drive nor the GPU uses: an empty one, else the oldest guess that is not part of the
+    // current plan. Returns -1 when there is none; the caller tries again later and never waits.
+    int32_t free_probation_slot_locked() const noexcept {
+        const uint64_t released = doorbell_->load_promo_done_seq_acquire();
+        int32_t  best     = -1;
+        uint64_t best_key = la_first_tick_;
+        for (uint32_t s = 0u; s < probation_.size(); ++s) {
+            const ProbationEntry& p = probation_[s];
+            if (p.inflight != 0u || p.busy_seq > released) continue;
+            const uint64_t key = p.valid ? p.tick : 0ULL;
+            if (key < best_key) {
+                best_key = key;
+                best     = static_cast<int32_t>(s);
+            }
+        }
+        return best;
     }
 
     bool wait_promo_done_locked(uint64_t target_seq) noexcept {
@@ -875,34 +939,34 @@ private:
         doorbell_->store_done_seq_release(req_seq);
     }
 
-    bool execute_host_promotions_if_needed(uint64_t seq) noexcept {
+    // Mode A promotions for host callers. A CPU copy onto `cudaMalloc` memory is never allowed: device
+    // slots need `mode_a_promote_fn` (the runtime itself promotes in a GPU kernel), otherwise fail closed.
+    bool execute_host_promotions_if_needed(uint64_t seq) {
         if (backing_.mode != PoolBackingMode::HybridCudaMallocHostNuma ||
             doorbell_->out_promo_seq != seq ||
             doorbell_->out_num_promotions == 0u) {
             return true;
         }
+        const auto copy = [this](uint8_t* dst, const uint8_t* src, size_t bytes) -> bool {
+            if (backing_.mode_a_promote_fn != nullptr) {
+                return backing_.mode_a_promote_fn(dst, src, bytes, backing_.mode_a_promote_ctx);
+            }
+#if !defined(__CUDACC__) && !defined(DS41_ENABLE_CUDA_VMM)
+            if (!backing_.resident_is_device_mem) {
+                std::memcpy(dst, src, bytes);
+                return true;
+            }
+#endif
+            return false;
+        };
         const uint32_t np = std::min<uint32_t>(doorbell_->out_num_promotions, kMaxInlinePromotions);
         for (uint32_t i = 0u; i < np; ++i) {
             const auto& pr = doorbell_->out_promotions[i];
             if (!pr.src_staging_ptr || !pr.dst_resident_ptr || pr.expert_id >= kNumExperts) continue;
-            if (backing_.mode_a_promote_fn != nullptr) {
-                if (!backing_.mode_a_promote_fn(pr.dst_resident_ptr, pr.src_staging_ptr,
-                                                static_cast<size_t>(backing_.slot_bytes),
-                                                backing_.mode_a_promote_ctx)) {
-                    abort_on_fault(NvmeFaultCode::Aborted);
-                    return false;
-                }
-            } else if (backing_.resident_is_device_mem) {
+            if (!write_resident_slot(pr.dst_resident_ptr, pr.src_staging_ptr,
+                                     static_cast<size_t>(backing_.slot_bytes), copy)) {
                 abort_on_fault(NvmeFaultCode::Aborted);
                 return false;
-            } else {
-#if !defined(__CUDACC__) && !defined(DS41_ENABLE_CUDA_VMM)
-                std::memcpy(pr.dst_resident_ptr, pr.src_staging_ptr,
-                            static_cast<size_t>(backing_.slot_bytes));
-#else
-                abort_on_fault(NvmeFaultCode::Aborted);
-                return false;
-#endif
             }
             if (split_table_) {
                 split_table_->publish_hot(pr.layer, pr.expert_id, pr.dst_resident_ptr, pr.resident_slot_id);
@@ -914,110 +978,110 @@ private:
         return true;
     }
 
-    void drain_lookahead_locked(bool blocking) {
-        if (!la_inflight_) return;
-        bool completed = false;
-        const bool ok = engine_->poll_or_wait_async(blocking, &completed);
-        if (!ok || engine_->is_faulted()) {
-            la_inflight_ = false;
-            la_count_    = 0u;
+    // Books the read-ahead chunks that have landed; with `wait`, all of them. A failed chunk costs that one guess and
+    // is not read again. Returns false on a faulted ring.
+    bool collect_lookahead_locked(bool wait) {
+        la_results_.clear();
+        if (!engine_->collect_read_ahead(la_results_, wait)) {
             latch_proxy_fault_locked(engine_->last_fault_code());
-            return;
+            return false;
         }
-        if (completed) {
-            for (uint32_t i = 0u; i < la_count_; ++i) {
-                const uint32_t ps = la_slots_[i];
-                if (ps < probation_.size()) {
-                    probation_[ps].layer = la_layer_;
-                    probation_[ps].eid   = la_eids_[i];
-                    probation_[ps].tick  = ++probation_tick_;
-                    probation_[ps].valid = true;
-                }
+        for (const ReadAheadResult& r : la_results_) {
+            if (r.slot_tag >= probation_.size()) continue;
+            ProbationEntry& p = probation_[r.slot_tag];
+            p.inflight -= std::min(p.inflight, r.bytes);
+            if (!r.ok) {
+                p.valid = false;
+                if (la_next_ < la_plan_.count && p.layer == la_plan_.layer && p.eid == la_plan_.eids[la_next_]) ++la_next_;
             }
-            la_inflight_ = false;
-            la_count_    = 0u;
         }
+        return true;
     }
 
-    void start_lookahead_locked(uint32_t target_layer, const uint32_t* eids, uint32_t count) {
-        if (!lookahead_enabled_ || is_faulted() || target_layer >= kNumLayers || count == 0u) return;
-        if (arbiter_ && !arbiter_->lookahead_permitted()) return;
-        if (la_inflight_) {
-            drain_lookahead_locked(/*blocking=*/false);
-            if (la_inflight_ || is_faulted()) return;
+    // Takes a committed hint that follows the request served last. One for a request that is still open stays where
+    // it is, one that a newer request has overtaken is dropped.
+    bool take_lookahead_hint_locked(uint64_t served_seq) noexcept {
+        const uint64_t s1 = abi_host_load_acquire_u64(&doorbell_->prefetch_seq);
+        if (s1 == last_pf_seq_ || (s1 & 1ULL) != 0ULL) return false;
+        const uint32_t layer = abi_host_load_relaxed_u32(&doorbell_->prefetch_layer);
+        const uint32_t count = abi_host_load_relaxed_u32(&doorbell_->prefetch_count);
+        const uint64_t after = abi_host_load_relaxed_u64(&doorbell_->prefetch_after_seq);
+        uint32_t eids[kLookaheadMaxK]{};
+        for (uint32_t i = 0u; i < kLookaheadMaxK; ++i) {
+            eids[i] = abi_host_load_relaxed_u32(&doorbell_->prefetch_eids[i]);
         }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (abi_host_load_acquire_u64(&doorbell_->prefetch_seq) != s1 || after > served_seq) return false;
+        last_pf_seq_ = s1;
+        if (after < served_seq || layer >= kNumLayers || count > kLookaheadMaxK) return false;
 
-        const uint32_t max_k = std::min<uint32_t>(count, cfg_.lookahead_max);
-        uint16_t to_pf[kLookaheadMaxK]{};
-        uint32_t np = 0u;
-        for (uint32_t i = 0u; i < max_k; ++i) {
-            if (eids[i] >= kNumExperts) continue;
-            const uint16_t e = static_cast<uint16_t>(eids[i]);
-            if (cache_->is_expert_resident(target_layer, e)) continue;
-            bool dup = false;
-            for (uint32_t j = 0u; j < np; ++j) {
-                if (to_pf[j] == e) { dup = true; break; }
+        LookaheadPlan hint{};
+        hint.layer = layer;
+        for (uint32_t i = 0u; i < std::min<uint32_t>(count, cfg_.lookahead_max); ++i) {
+            if (eids[i] < kNumExperts) hint.eids[hint.count++] = static_cast<uint16_t>(eids[i]);
+        }
+        if (hint.count == 0u) return false;
+        set_lookahead_plan_locked(hint);
+        return true;
+    }
+
+    // The other source: after a request is served, guess the misses of the next layer from the requests so far.
+    void plan_from_history_locked(uint32_t layer, const uint64_t active_bm[kBitmapWords],
+                                  const std::vector<uint16_t>& cold_eids) noexcept {
+        if (!predictor_) return;
+        set_lookahead_plan_locked(predictor_->on_request(layer, active_bm, cold_eids.data(),
+                                                         static_cast<uint32_t>(cold_eids.size()), *cache_,
+                                                         cfg_.lookahead_max));
+    }
+
+    // One round of read-ahead between two demand requests: books what has landed, takes a new hint and starts chunks,
+    // best guess first. Stops as soon as a request arrives and never waits. Returns true if anything moved.
+    bool pump_lookahead_locked(uint64_t served_seq) {
+        if (!collect_lookahead_locked(/*wait=*/false)) return false;
+        bool moved = !la_results_.empty();
+        moved |= take_lookahead_hint_locked(served_seq);
+        while (la_next_ < la_plan_.count) {
+            if (doorbell_->load_req_seq_acquire() != served_seq) break;
+            if (arbiter_ && !arbiter_->lookahead_permitted()) break;
+            const uint32_t layer = la_plan_.layer;
+            const uint16_t eid   = la_plan_.eids[la_next_];
+            int32_t ps = find_probation_locked(layer, eid);
+            if (ps < 0) {
+                if (cache_->is_expert_resident(layer, eid)) {
+                    ++la_next_;
+                    continue;
+                }
+                ps = free_probation_slot_locked();
+                if (ps < 0) break;
+                ProbationEntry fresh{};
+                fresh.layer = layer;
+                fresh.eid   = eid;
+                fresh.valid = true;
+                probation_[static_cast<size_t>(ps)] = fresh;
             }
-            if (dup) continue;
-            const int32_t ex = find_probation_locked(target_layer, e);
-            if (ex >= 0) {
-                probation_[static_cast<size_t>(ex)].tick = ++probation_tick_;
+            ProbationEntry& p = probation_[static_cast<size_t>(ps)];
+            p.tick = ++probation_tick_;
+            if (p.submitted >= la_bytes_) {
+                ++la_next_;
                 continue;
             }
-            to_pf[np++] = e;
-        }
-        if (np == 0u) return;
-
-        // Pick LRU probation slots and invalidate BEFORE DMA begins
-        uint32_t chosen[kLookaheadMaxK]{};
-        ExpertReadOp ops[kLookaheadMaxK]{};
-        for (uint32_t i = 0u; i < np; ++i) {
-            uint32_t best = 0u;
-            uint64_t best_key = std::numeric_limits<uint64_t>::max();
-            for (uint32_t s = 0u; s < probation_.size(); ++s) {
-                bool taken = false;
-                for (uint32_t j = 0u; j < i; ++j) {
-                    if (chosen[j] == s) { taken = true; break; }
-                }
-                if (taken) continue;
-                const uint64_t key = probation_[s].valid ? probation_[s].tick : 0ULL;
-                if (key < best_key) {
-                    best_key = key;
-                    best     = s;
-                }
+            ExpertReadOp op{};
+            op.file_offset = backing_.expert_file_offset(layer, eid) + p.submitted;
+            op.dst         = backing_.probation_slot_ptr(static_cast<uint32_t>(ps)) + p.submitted;
+            op.byte_len    = std::min<uint32_t>(kReadAheadChunkBytes, la_bytes_ - p.submitted);
+            op.buf_index   = backing_.probation_buf_idx;
+            op.slot_tag    = static_cast<uint32_t>(ps);
+            if (!engine_->try_read_ahead(op)) {
+                if (engine_->is_faulted()) latch_proxy_fault_locked(engine_->last_fault_code());
+                break;
             }
-            probation_[best].valid = false;
-            chosen[i] = best;
-
-            ops[i].file_offset = backing_.expert_file_offset(target_layer, to_pf[i]);
-            ops[i].dst         = backing_.probation_slot_ptr(best);
-            ops[i].byte_len    = static_cast<uint32_t>(backing_.slot_bytes);
-            ops[i].buf_index   = backing_.probation_buf_idx;
-            ops[i].slot_tag    = best;
+            if (p.submitted == 0u) ++stats_.lookahead_issued;
+            p.submitted += op.byte_len;
+            p.inflight  += op.byte_len;
+            stats_.lookahead_bytes += op.byte_len;
+            moved = true;
         }
-
-        if (np > 1u) {
-            std::sort(ops, ops + np, [](const ExpertReadOp& a, const ExpertReadOp& b) noexcept {
-                if (a.file_offset != b.file_offset) return a.file_offset < b.file_offset;
-                return a.slot_tag < b.slot_tag;
-            });
-        }
-
-        if (!engine_->submit_experts_async(ops, np, IoPriority::Lookahead)) {
-            if (engine_->is_faulted()) {
-                latch_proxy_fault_locked(engine_->last_fault_code());
-            }
-            return;
-        }
-
-        la_inflight_ = true;
-        la_layer_    = target_layer;
-        la_count_    = np;
-        for (uint32_t i = 0u; i < np; ++i) {
-            la_eids_[i]  = to_pf[i];
-            la_slots_[i] = chosen[i];
-        }
-        stats_.lookahead_issued += np;
+        return moved;
     }
 
     void latch_proxy_fault_locked(NvmeFaultCode code) noexcept {
@@ -1057,42 +1121,10 @@ private:
                 continue;
             }
 
-            // 2. Non-blocking reap of any in-flight lookahead prefetch (0 syscalls)
+            // 2. Read ahead for the next layer while no request is open.
             if (lookahead_enabled_ && !is_faulted()) {
                 std::unique_lock<std::mutex> lk(io_mu_, std::try_to_lock);
-                if (lk.owns_lock() && la_inflight_) {
-                    drain_lookahead_locked(/*blocking=*/false);
-                    if (!la_inflight_) last_active = steady_now_ns();
-                }
-            }
-
-            // 3. Opportunistic lookahead ONLY when idle, fault-free, and arbiter permits!
-            if (lookahead_enabled_ && !is_faulted() &&
-                (!arbiter_ || arbiter_->lookahead_permitted())) {
-                const uint64_t last_pf = last_pf_seq_.load(std::memory_order_acquire);
-                const uint64_t s1      = abi_host_load_acquire_u64(&doorbell_->prefetch_seq);
-                if (s1 > last_pf && (s1 & 1ULL) == 0ULL) {
-                    const uint32_t pl = abi_host_load_relaxed_u32(&doorbell_->prefetch_layer);
-                    const uint32_t pc = abi_host_load_relaxed_u32(&doorbell_->prefetch_count);
-                    uint32_t pe[kLookaheadMaxK]{};
-                    for (uint32_t i = 0u; i < kLookaheadMaxK; ++i) {
-                        pe[i] = abi_host_load_relaxed_u32(&doorbell_->prefetch_eids[i]);
-                    }
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    const uint64_t s2      = abi_host_load_acquire_u64(&doorbell_->prefetch_seq);
-                    const uint64_t req_now = doorbell_->load_req_seq_acquire();
-                    if (s1 == s2 && req_now == last_seq) {
-                        last_pf_seq_.store(s2, std::memory_order_release);
-                        if (pl < kNumLayers && pc > 0u && pc <= kLookaheadMaxK) {
-                            std::unique_lock<std::mutex> lk(io_mu_, std::try_to_lock);
-                            if (lk.owns_lock() && (!arbiter_ || arbiter_->lookahead_permitted())) {
-                                start_lookahead_locked(pl, pe, pc);
-                                last_active = steady_now_ns();
-                            }
-                        }
-                        continue;
-                    }
-                }
+                if (lk.owns_lock() && pump_lookahead_locked(last_seq)) last_active = steady_now_ns();
             }
 
             if (steady_now_ns() - last_active < cfg_.spin_budget_ns) {
@@ -1112,10 +1144,10 @@ private:
         // Snapshot the canonical 4-slot ring descriptor for `req_seq`.
         const Tp2DoorbellSlot req_slot = doorbell_->slot_for_seq(req_seq);
 
-        // Always drain any in-flight lookahead FIRST and IMMEDIATELY re-check fault state!
-        if (la_inflight_) {
-            drain_lookahead_locked(/*blocking=*/true);
-        }
+        // The guesses end here. Chunks that are still in flight stay in the background; nothing below waits for one
+        // unless this request uses its bytes.
+        la_plan_.count = 0u;
+        if (lookahead_enabled_ && !is_faulted()) (void)collect_lookahead_locked(/*wait=*/false);
 
         const uint32_t layer = req_slot.layer;
         if (is_faulted() || abort_requested_.load(std::memory_order_acquire) || layer >= kNumLayers) {
@@ -1152,10 +1184,19 @@ private:
             ++stats_.lru_only_requests;
             (void)cache_->commit_reservation(res);
             publish_done_seq_locked(req_seq);
+            plan_from_history_locked(layer, active_bm, res.cold_eids);
             return;
         }
 
-        const uint32_t nm = static_cast<uint32_t>(res.admissions.size());
+        // Fail closed before any victim is touched: give the reservation back, latch, and wake the GPU.
+        const auto reject = [&](NvmeFaultCode code) noexcept {
+            cache_->abort_reservation(res);
+            if (!is_faulted()) latch_proxy_fault_locked(code);
+            publish_done_seq_locked(req_seq);
+        };
+
+        const uint32_t nm     = static_cast<uint32_t>(res.admissions.size());
+        const bool     mode_a = backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma;
 
         // Mode A: misses 0..demand_staging_slots-1 use demand staging (with promotion records up to
         // kMaxInlinePromotions); misses beyond demand_staging_slots stage into idle overflow banks
@@ -1163,24 +1204,18 @@ private:
         // Mode B: Null victim slot_ptrs first, then direct zero-copy DMA into VMM victim slots.
         const uint32_t mode_a_stage_cap =
             backing_.demand_staging_slots + backing_.overflow_staging_total_slots;
-        if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma &&
+        if (mode_a &&
             (nm > mode_a_stage_cap ||
              (backing_.overflow_staging_total_slots == 0u && nm > kMaxInlinePromotions))) {
-            cache_->abort_reservation(res);
-            latch_proxy_fault_locked(NvmeFaultCode::OverCap);
-            publish_done_seq_locked(req_seq);
+            reject(NvmeFaultCode::OverCap);
             return;
         }
 
         // Before overwriting `doorbell_->out_promotions[]`, ensure the GPU has finished
         // reading the previous cold request's promotion records!
-        if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma && last_promo_seq_ != 0ULL) {
-            if (!wait_promo_done_locked(last_promo_seq_)) {
-                cache_->abort_reservation(res);
-                if (!is_faulted()) latch_proxy_fault_locked(NvmeFaultCode::Aborted);
-                publish_done_seq_locked(req_seq);
-                return;
-            }
+        if (mode_a && last_promo_seq_ != 0ULL && !wait_promo_done_locked(last_promo_seq_)) {
+            reject(NvmeFaultCode::Aborted);
+            return;
         }
 
         // Allocate staging / destination slots FIRST (waiting on `promo_done_seq` before
@@ -1190,64 +1225,59 @@ private:
         std::vector<uint8_t*> dst_ptrs(nm, nullptr);
         std::vector<uint16_t> dst_buf_idxs(nm, backing_.demand_staging_buf_idx);
         std::vector<int16_t>  st_slots(nm, -1);
+        std::vector<int32_t>  pb_slots(nm, -1); // probation slot whose bytes serve this miss
         uint32_t              tmp_cursor    = staging_cursor_;
         bool                  used_overflow = false;
 
         for (uint32_t i = 0u; i < nm; ++i) {
             auto& adm = res.admissions[i];
-            if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma ||
-                adm.ram_slot == kNotResident) {
-                if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma &&
-                    i >= backing_.demand_staging_slots) {
-                    if (!used_overflow && overflow_in_use_seq_ != 0ULL) {
-                        if (!wait_promo_done_locked(overflow_in_use_seq_)) {
-                            cache_->abort_reservation(res);
-                            if (!is_faulted()) latch_proxy_fault_locked(NvmeFaultCode::Aborted);
-                            publish_done_seq_locked(req_seq);
-                            return;
-                        }
-                    }
-                    uint16_t ov_bidx = RegisteredBufLayout::kUnusedBufIdx;
-                    uint8_t* ov_ptr  = backing_.overflow_staging_ptr(
-                        i - backing_.demand_staging_slots, &ov_bidx);
-                    if (!ov_ptr || ov_bidx == RegisteredBufLayout::kUnusedBufIdx) {
-                        cache_->abort_reservation(res);
-                        latch_proxy_fault_locked(NvmeFaultCode::OverCap);
-                        publish_done_seq_locked(req_seq);
-                        return;
-                    }
-                    // Strictly compute-only (NO_ADMIT): never evict a victim or falsely mark resident.
-                    adm.ram_slot    = kNotResident;
-                    adm.victim_eid  = -1;
-                    st_slots[i]     = -1;
-                    dst_ptrs[i]     = ov_ptr;
-                    dst_buf_idxs[i] = ov_bidx;
-                    used_overflow   = true;
-                    continue;
+            // Strictly compute-only (NO_ADMIT) beyond the staging ring: never evict a victim or falsely mark
+            // resident. The miss index alone decides, so both ranks agree whatever each of them read ahead.
+            const bool overflow = mode_a && i >= backing_.demand_staging_slots;
+            if (overflow) {
+                adm.ram_slot   = kNotResident;
+                adm.victim_eid = -1;
+            }
+
+            pb_slots[i] = find_probation_locked(layer, adm.expert_id);
+            if (!mode_a && adm.ram_slot != kNotResident) {
+                // Mode B computes from the resident slot; a hit is copied there.
+                const uint32_t vs = static_cast<uint32_t>(adm.ram_slot);
+                dst_ptrs[i]     = backing_.resident_slot_ptr(layer, vs);
+                dst_buf_idxs[i] = backing_.resident_buf_index(layer, vs);
+            } else if (pb_slots[i] >= 0) {
+                // Zero copy: the GPU computes and promotes this expert straight from its probation slot.
+                dst_ptrs[i]     = backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i]));
+                dst_buf_idxs[i] = backing_.probation_buf_idx;
+            } else if (overflow) {
+                if (!used_overflow && overflow_in_use_seq_ != 0ULL && !wait_promo_done_locked(overflow_in_use_seq_)) {
+                    reject(NvmeFaultCode::Aborted);
+                    return;
                 }
+                uint16_t ov_bidx = RegisteredBufLayout::kUnusedBufIdx;
+                uint8_t* ov_ptr  = backing_.overflow_staging_ptr(i - backing_.demand_staging_slots, &ov_bidx);
+                if (!ov_ptr || ov_bidx == RegisteredBufLayout::kUnusedBufIdx) {
+                    reject(NvmeFaultCode::OverCap);
+                    return;
+                }
+                dst_ptrs[i]     = ov_ptr;
+                dst_buf_idxs[i] = ov_bidx;
+                used_overflow   = true;
+            } else {
                 if (!backing_.demand_staging_base || backing_.demand_staging_slots == 0u) {
-                    cache_->abort_reservation(res);
-                    latch_proxy_fault_locked(NvmeFaultCode::OverCap);
-                    publish_done_seq_locked(req_seq);
+                    reject(NvmeFaultCode::OverCap);
                     return;
                 }
                 const uint32_t st = tmp_cursor % backing_.demand_staging_slots;
-                if (st < staging_slot_seq_.size() && staging_slot_seq_[st] != 0ULL) {
-                    if (!wait_promo_done_locked(staging_slot_seq_[st])) {
-                        cache_->abort_reservation(res);
-                        if (!is_faulted()) latch_proxy_fault_locked(NvmeFaultCode::Aborted);
-                        publish_done_seq_locked(req_seq);
-                        return;
-                    }
+                if (st < staging_slot_seq_.size() && staging_slot_seq_[st] != 0ULL &&
+                    !wait_promo_done_locked(staging_slot_seq_[st])) {
+                    reject(NvmeFaultCode::Aborted);
+                    return;
                 }
                 st_slots[i]     = static_cast<int16_t>(st);
                 dst_ptrs[i]     = backing_.demand_staging_ptr(st);
                 dst_buf_idxs[i] = backing_.demand_staging_buf_idx;
                 ++tmp_cursor;
-            } else {
-                const uint32_t vs = static_cast<uint32_t>(adm.ram_slot);
-                dst_ptrs[i]     = backing_.resident_slot_ptr(layer, vs);
-                dst_buf_idxs[i] = backing_.resident_buf_index(layer, vs);
             }
         }
         staging_cursor_ = tmp_cursor;
@@ -1261,28 +1291,45 @@ private:
             }
         }
 
-        uint32_t prob_hits = 0u;
-        for (uint32_t i = 0u; i < nm; ++i) {
-            const auto& adm = res.admissions[i];
-            uint8_t* dst    = dst_ptrs[i];
-            uint16_t bidx   = dst_buf_idxs[i];
+        // Only a role-major read can take over chunks in flight. For the others, and before a copy into a Mode B
+        // resident slot, the bytes of a hit have to be there first.
+        const auto copies_hit = [&](uint32_t i) noexcept {
+            return pb_slots[i] >= 0 && dst_ptrs[i] != backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i]));
+        };
+        bool settle_first = false;
+        for (uint32_t i = 0u; i < nm; ++i) settle_first |= pb_slots[i] >= 0 && (!role_major_ || copies_hit(i));
+        if (settle_first) (void)collect_lookahead_locked(/*wait=*/true);
 
-            // Check probation ring hit first (avoids NVMe read completely! Both probation and dst are HOST_NUMA.)
-            const int32_t ps = lookahead_enabled_ ? find_probation_locked(layer, adm.expert_id) : -1;
-            if (ps >= 0 && dst != nullptr) {
-                std::memcpy(dst, backing_.probation_slot_ptr(static_cast<uint32_t>(ps)),
-                            static_cast<size_t>(backing_.slot_bytes));
-                probation_[static_cast<size_t>(ps)].valid = false;
-                ++prob_hits;
-            } else {
-                ExpertReadOp op{};
-                op.file_offset = backing_.expert_file_offset(layer, adm.expert_id);
-                op.dst         = dst;
-                op.byte_len    = static_cast<uint32_t>(backing_.slot_bytes);
-                op.buf_index   = bidx;
-                op.slot_tag    = i;
-                nvme_ops.push_back(op);
+        uint32_t prob_hits      = 0u;
+        uint64_t prob_hit_bytes = 0ULL;
+        for (uint32_t i = 0u; i < nm; ++i) {
+            ExpertReadOp op{};
+            op.file_offset = backing_.expert_file_offset(layer, res.admissions[i].expert_id);
+            op.dst         = dst_ptrs[i];
+            op.byte_len    = static_cast<uint32_t>(backing_.slot_bytes);
+            op.buf_index   = dst_buf_idxs[i];
+            op.slot_tag    = i;
+            if (pb_slots[i] >= 0) {
+                ProbationEntry& p = probation_[static_cast<size_t>(pb_slots[i])];
+                if (p.valid && p.submitted > 0u) { // not valid: a chunk has failed just now, read all of it
+                    if (copies_hit(i)) {
+                        std::memcpy(op.dst, backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i])), p.submitted);
+                    }
+                    op.ready_bytes = p.submitted;
+                    prob_hit_bytes += p.submitted;
+                    ++prob_hits;
+                }
+                p.valid = false;
+                if (!copies_hit(i)) p.busy_seq = req_seq;
             }
+            if (!role_major_) { // plain reads know no `ready_bytes`: skip that part here
+                op.file_offset += op.ready_bytes;
+                op.dst          = dst_ptrs[i] + op.ready_bytes;
+                op.byte_len    -= op.ready_bytes;
+                op.ready_bytes  = 0u;
+                if (op.byte_len == 0u) continue;
+            }
+            nvme_ops.push_back(op);
         }
 
         // LBA-sort cold NVMe read ops by physical file_offset ascending for sequential SSD dispatch!
@@ -1295,18 +1342,12 @@ private:
         }
 
         bool io_ok = true;
-        // W13 / W2 split of this slot size: 12 + 6 MiB at W=1, 6 + 3 MiB at W=2, none for any other stride.
-        const ds41::tp::OffloadBlobOffsets role_split =
-            ds41::tp::offload_blob_offsets_for_slot_bytes(backing_.slot_bytes);
-        const bool use_role_major =
-            cfg_.enable_role_major_pipeline && (role_split.slot_bytes != 0ULL) && !nvme_ops.empty();
-
         // Helper publishing staging/direct pointers for all cold misses (called right after W13 lands
         // in Role-Major pipelined mode so GPU can read W1/W3/S1/S3 while W2 streams!).
         auto publish_cold_ptrs_for_w13 = [&]() noexcept {
             for (uint32_t i = 0u; i < nm; ++i) {
                 const auto& adm = res.admissions[i];
-                if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma) {
+                if (mode_a) {
                     if (split_table_) {
                         split_table_->publish_cold_staging(layer, adm.expert_id, dst_ptrs[i], st_slots[i]);
                     }
@@ -1337,7 +1378,7 @@ private:
         if (!nvme_ops.empty()) {
             const uint64_t io_t0 = steady_now_ns();
             uint64_t w13_ns = 0ULL;
-            if (use_role_major) {
+            if (role_major_) {
                 io_ok = engine_->read_experts_role_major_sync(
                     nvme_ops.data(),
                     static_cast<uint32_t>(nvme_ops.size()),
@@ -1351,8 +1392,8 @@ private:
                         w13_published = true;
                         ++stats_.w13_early_wakeups;
                     },
-                    static_cast<uint32_t>(role_split.w13_block_bytes),
-                    static_cast<uint32_t>(role_split.w2_block_bytes));
+                    static_cast<uint32_t>(role_split_.w13_block_bytes),
+                    static_cast<uint32_t>(role_split_.w2_block_bytes));
                 if (io_ok) {
                     ++stats_.role_major_pipelined;
                 }
@@ -1369,7 +1410,7 @@ private:
             if (io_ok) {
                 const uint64_t n_ops = static_cast<uint64_t>(nvme_ops.size());
                 uint64_t op_bytes = 0ULL;
-                for (const auto& op : nvme_ops) op_bytes += static_cast<uint64_t>(op.byte_len);
+                for (const auto& op : nvme_ops) op_bytes += static_cast<uint64_t>(op.byte_len - op.ready_bytes);
                 prof_cold_experts_read_.fetch_add(n_ops, std::memory_order_relaxed);
                 prof_cold_bytes_read_.fetch_add(op_bytes, std::memory_order_relaxed);
             }
@@ -1385,7 +1426,7 @@ private:
                     slot_table_->clear_entry(layer, res.admissions[i].expert_id);
                 }
             }
-            if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma) {
+            if (mode_a) {
                 cache_->abort_reservation(res);
                 // Re-publish any victims we optimistically cleared since cudaMalloc slots are intact
                 for (const auto& adm : res.admissions) {
@@ -1409,11 +1450,6 @@ private:
 
         (void)cache_->commit_reservation(res);
 
-        // Optional Signal A update for cross-layer lookahead predictor (NEVER mutates cache_!).
-        if (predictor_ != nullptr && cfg_.enable_cross_layer_lookahead) {
-            predictor_->record_observed_cold(req_slot.step_id, layer, req_slot.cold_bm);
-        }
-
         uint32_t n_promos = 0u;
         bool used_staging = false;
         for (uint32_t i = 0u; i < nm; ++i) {
@@ -1422,9 +1458,11 @@ private:
                 used_staging = true;
                 const uint32_t st = static_cast<uint32_t>(st_slots[i]);
                 if (st < staging_slot_seq_.size()) staging_slot_seq_[st] = req_seq;
+            } else if (pb_slots[i] >= 0 && !copies_hit(i)) {
+                used_staging = true; // the GPU reads the probation slot, `busy_seq` holds it
             }
 
-            if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma) {
+            if (mode_a) {
                 // Mode A: publish transient staging pointer ONLY into `cold_staging_ptrs`
                 // (never pollute `hot_slot_ptrs`!). GPU promotion kernel flips `hot_slot_ptrs`
                 // after D2D copy into `cudaMalloc`.
@@ -1478,10 +1516,12 @@ private:
             last_promo_seq_ = req_seq;
         }
         stats_.probation_hits     += prob_hits;
+        stats_.probation_hit_bytes += prob_hit_bytes;
         stats_.promotions_emitted += n_promos;
 
         // Second explicit ARM64 `dmb osh` immediately BEFORE releasing `done_seq`!
         publish_done_seq_locked(req_seq);
+        plan_from_history_locked(layer, active_bm, res.cold_eids);
         if (profile_nvme_ && (stats_.requests_handled % 4000ULL) == 0ULL) {
             print_profile_summary_locked(stderr);
         }
@@ -1501,14 +1541,18 @@ private:
         std::fprintf(out,
                      "[ds41_tp2_nvme_proxy] rank=%u pin_cpu=%d reqs=%llu lru_only=%llu "
                      "cold_exp=%llu cold_mib=%.1f nvme_wait_ms=%.2f eff_gbps=%.2f "
-                     "avg_w13_ms=%.3f role_major=%llu prob_hits=%llu\n",
+                     "avg_w13_ms=%.3f role_major=%llu prob_hits=%llu "
+                     "ahead_exp=%llu ahead_mib=%.1f ahead_hit_mib=%.1f\n",
                      cfg_.rank, cfg_.pin_cpu,
                      static_cast<unsigned long long>(stats_.requests_handled),
                      static_cast<unsigned long long>(stats_.lru_only_requests),
                      static_cast<unsigned long long>(cold_exp),
                      cold_mib, wait_ms, gbps, avg_w13,
                      static_cast<unsigned long long>(stats_.role_major_pipelined),
-                     static_cast<unsigned long long>(stats_.probation_hits));
+                     static_cast<unsigned long long>(stats_.probation_hits),
+                     static_cast<unsigned long long>(stats_.lookahead_issued),
+                     static_cast<double>(stats_.lookahead_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(stats_.probation_hit_bytes) / (1024.0 * 1024.0));
     }
 
     bool                initialized_       = false;
@@ -1522,7 +1566,6 @@ private:
     Tp2SlotPtrTable*        slot_table_        = nullptr;
     Tp2SplitSlotTable*      split_table_       = nullptr;
     uint32_t*               ring_fault_ptr_    = nullptr;
-    Tp2CrossLayerPredictor* predictor_         = nullptr;
     Tp2PoolBacking          backing_{};
 
     mutable std::mutex  io_mu_;
@@ -1532,19 +1575,22 @@ private:
     std::atomic<bool>   ring_faulted_{false};
     std::atomic<bool>   abort_requested_{false};
     std::atomic<uint64_t> last_seq_{0ULL};
-    std::atomic<uint64_t> last_pf_seq_{0ULL};
 
     uint32_t                    staging_cursor_ = 0u;
     std::vector<uint64_t>       staging_slot_seq_;
     uint64_t                    last_promo_seq_      = 0ULL;
     uint64_t                    overflow_in_use_seq_ = 0ULL;
+    ds41::tp::OffloadBlobOffsets role_split_{};
+    bool                        role_major_     = false;
     std::vector<ProbationEntry> probation_;
     uint64_t                    probation_tick_ = 0ULL;
-    bool                        la_inflight_    = false;
-    uint32_t                    la_layer_       = 0u;
-    uint32_t                    la_count_       = 0u;
-    std::array<uint16_t, kLookaheadMaxK> la_eids_{};
-    std::array<uint32_t, kLookaheadMaxK> la_slots_{};
+    std::unique_ptr<Tp2NextLayerPredictor> predictor_; // `guess_from_history` only
+    uint64_t                    last_pf_seq_    = 0ULL; // doorbell hint taken last
+    LookaheadPlan               la_plan_{};             // experts to read ahead now, best guess first
+    uint32_t                    la_next_        = 0u;   // first one of them that is not fully submitted
+    uint32_t                    la_bytes_       = 0u;   // leading bytes of an expert that are read ahead
+    uint64_t                    la_first_tick_  = 0ULL; // probation slots from this tick on belong to the plan
+    std::vector<ReadAheadResult> la_results_;
     Tp2NvmeProxyStats           stats_{};
     std::atomic<uint64_t>       prof_cold_experts_read_{0ULL};
     std::atomic<uint64_t>       prof_cold_bytes_read_{0ULL};
@@ -1573,7 +1619,36 @@ struct PrefillBankConfig {
     const uint64_t* expert_byte_offset_of = nullptr;
     std::array<uint8_t*, kPrefillScratchBanks> bank_bases{};
     std::array<uint16_t, kPrefillScratchBanks> bank_buf_indices{};
+    // The last `borrowed_slots` slots of each bank live in another registered slab, 0 = none.
+    uint32_t borrowed_slots = 0u;
+    std::array<uint8_t*, kPrefillScratchBanks> borrowed_bases{};
+    uint16_t borrowed_buf_index = 0u;
+
+    struct Slot {
+        uint8_t* ptr;
+        uint16_t buf_index;
+    };
+    Slot slot(uint32_t bank, uint32_t i) const noexcept {
+        const uint32_t own = slots_per_bank - borrowed_slots;
+        return i < own ? Slot{bank_bases[bank] + static_cast<uint64_t>(i) * slot_bytes, bank_buf_indices[bank]}
+                       : Slot{borrowed_bases[bank] + static_cast<uint64_t>(i - own) * slot_bytes, borrowed_buf_index};
+    }
 };
+
+// Slots of one prefill cold bank: its own slab and, on request, half of the demand staging of decode. Staging
+// holds experts only between a doorbell and the release of its step, so it is idle during a prefill sweep.
+struct PrefillBankPlan {
+    uint32_t own      = 0u;
+    uint32_t borrowed = 0u;
+    constexpr uint32_t total() const noexcept { return own + borrowed; }
+};
+// `max_slots` is what one registered buffer holds: 112 slots of 9 MiB or 56 of 18 MiB.
+inline constexpr PrefillBankPlan plan_prefill_banks(uint32_t own, uint32_t staging_slots, bool borrow,
+                                                    uint32_t max_slots = kSlabSplitSlots) noexcept {
+    const uint32_t room = own < max_slots ? max_slots - own : 0u;
+    const uint32_t half = borrow ? staging_slots / kPrefillScratchBanks : 0u;
+    return {own, half < room ? half : room};
+}
 
 struct PrefillSweepPlan {
     uint32_t              layer            = 0u;
@@ -1629,8 +1704,9 @@ public:
         if (static_cast<uint64_t>(cfg.slots_per_bank) * cfg.slot_bytes > kMaxRegisteredBufBytes) {
             return false;
         }
+        if (cfg.borrowed_slots >= cfg.slots_per_bank) return false;
         for (uint32_t b = 0u; b < kPrefillScratchBanks; ++b) {
-            if (!cfg.bank_bases[b]) return false;
+            if (!cfg.bank_bases[b] || (cfg.borrowed_slots > 0u && !cfg.borrowed_bases[b])) return false;
         }
         cfg_          = cfg;
         cache_        = cache;
@@ -1835,8 +1911,7 @@ public:
         abi_host_to_gpu_dma_fence();
         for (uint32_t i = 0u; i < h.eids.size(); ++i) {
             const uint16_t eid = h.eids[i];
-            const uint8_t* ptr = cfg_.bank_bases[h.bank] + static_cast<uint64_t>(i) * cfg_.slot_bytes;
-            bank_ptrs_[h.bank][eid].store(ptr, std::memory_order_release);
+            bank_ptrs_[h.bank][eid].store(cfg_.slot(h.bank, i).ptr, std::memory_order_release);
         }
         abi_host_to_gpu_dma_fence();
 
@@ -1901,10 +1976,11 @@ private:
 
         std::vector<ExpertReadOp> ops(n);
         for (uint32_t i = 0u; i < n; ++i) {
+            const PrefillBankConfig::Slot slot = cfg_.slot(bank, i);
             ops[i].file_offset = offsets[i];
-            ops[i].dst         = cfg_.bank_bases[bank] + static_cast<uint64_t>(i) * cfg_.slot_bytes;
+            ops[i].dst         = slot.ptr;
             ops[i].byte_len    = static_cast<uint32_t>(cfg_.slot_bytes);
-            ops[i].buf_index   = cfg_.bank_buf_indices[bank];
+            ops[i].buf_index   = slot.buf_index;
             ops[i].slot_tag    = i;
         }
 

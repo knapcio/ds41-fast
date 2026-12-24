@@ -1,6 +1,6 @@
 # Two Sparks (TP=2 Native Lossless + NVMe Offload)
 
-**100% native lossless (`0-ULP`, `BINV=1`, `TVD=0`, unchanged weights) DeepSeek-V4.1-Flash-1214 on two NVIDIA DGX Sparks (256 GiB combined unified memory).** Each Spark holds half of the dense weights, half of the attention heads (32 per rank), half of the vocabulary (64,640 rows per rank), a non-uniform RAM-resident working set of routed experts (`DS41_TP2_AVG_CAP=252`, ~65.6% of all 384 experts per layer in GPU-accessible VMM memory), and streams cold routed experts on demand from its local NVMe (`rank<r>.experts.bin`, `DS41EXPB` role-major format) over lockstep `io_uring` alongside the 4-way NVMe Engram cache.
+**100% native lossless (`0-ULP`, `BINV=1`, `TVD=0`, unchanged weights) DeepSeek-V4.1-Flash-1214 on two NVIDIA DGX Sparks (256 GiB combined unified memory).** Each Spark holds half of the dense weights, half of the attention heads (32 per rank), half of the vocabulary (64,640 rows per rank), a non-uniform RAM-resident working set of routed experts (`DS41_TP2_AVG_CAP=252`: on average 262 of the 384 experts per layer, 68.2%, in GPU-accessible memory), and streams cold routed experts on demand from its local NVMe (`rank<r>.experts.bin`, `DS41EXPB` role-major format) over lockstep `io_uring` alongside the 4-way NVMe Engram cache.
 
 This page covers what is specific to two Sparks. Common build, packing, and operational steps are in [Running ds41-fast](running.md).
 
@@ -27,11 +27,15 @@ The 2-node direct RoCE transport is built into `ds41-fast` (no switch and no `sp
 
 DeepSeek-V4.1-Flash-1214 has 510 GB of native weights (296 GB FP4 routed experts, 203 GB FP8 Engram tables, 11 GB dense/attention/vision/drafter). Fitting all unchanged weights into two 128 GiB Sparks without lossy requantization requires dedicated memory, I/O, and scheduling architecture:
 
-- **Non-uniform per-layer expert residency:** 40 MoE layers × 384 experts (`1,152` intermediate columns per rank, `9.000 MiB` per routed expert per rank) are allocated across an entropy-weighted residency budget (`DS41_TP2_AVG_CAP=252`, minimum 228 resident experts on early layers and up to 384/384 on layer 0), leaving ~6.2–6.7 GiB `MemAvailable` on 128 GiB GB10 nodes (and ≥ 4.5 GiB even with all 41/41 KV slabs mapped during repeated 262K prefills) with Vision ON and 384 MiB 4-way Engram cache (`hard_clamped=0`).
+- **Non-uniform per-layer expert residency:** 40 MoE layers × 384 experts (`1,152` intermediate columns per rank, `9.000 MiB` per routed expert per rank on NVMe, `8.629 MiB` in memory) are allocated across an entropy-weighted residency budget (`DS41_TP2_AVG_CAP=252`, 231 to 341 resident experts per layer), leaving ~6.2–6.7 GiB `MemAvailable` on 128 GiB GB10 nodes (and ≥ 4.5 GiB even with all 41/41 KV slabs mapped during repeated 262K prefills) with Vision ON and 384 MiB 4-way Engram cache (`hard_clamped=0`).
+- **Compact resident slots (`DS41_TP2_SCALE_HYB=1`):** The scale bytes of a resident expert are kept as one base byte per row plus 2-bit offsets. The few rows whose values lie too far apart for that (about 1 in 2,300) stay raw in a 54 KiB area of the slot. This saves 380 KiB per expert, so the same memory holds 10 to 11 more experts per layer. The kernels rebuild the original scale bytes, so results are bit-identical, and the files on NVMe do not change. At boot the scales of every expert are checked, and the log shows how much of the 54 KiB the fullest expert uses. If one expert needs more, or a node uses `DS41_TP2_POOL_MODE=B`, both nodes keep 9 MiB slots.
 - **Role-major `DS41EXPB` NVMe offload (`rank<r>.experts.bin`, `144.96 GB` per rank):** W1/W3 (`6.000 MiB`) and W2 (`3.000 MiB`) are laid out contiguously in role-major order so `io_uring` `O_DIRECT` reads stream W1/W3 and W2 at full PCIe Gen4 line rate (~5.4 GB/s per Spark, ~10.8 GB/s aggregate) with 4-priority arbitration against Engram reads and active-only 7 ms APST keepalive.
 - **Lockstep deterministic cache + exact `0-ULP` math:** Both ranks execute identical lockstep LRU/residency transitions driven strictly by routed expert IDs (verified by `residency_digest`), and every split hot+cold MoE pass combines partials in exact canonical FP32 order (`__fadd_rn(r0, r1)`), matching TP=4 greedy output bit-for-bit (`BINV=1`, `0-ULP`, `TVD=0`).
-- **Wide `M_TILE=32` 1-sweep prefill:** Reuses the idle prefill scratch arena (`~1.39 GiB`, zero extra RAM) to hold up to `11,760` token rows per NVMe sweep (1 sweep for 8K–10K prompts instead of 5) and computes `W1+W3` in `M_TILE=32` MMA tiles (4× fewer expert weight DRAM reads, `0-ULP` exact vs `M_TILE=8`).
-- **Calibrated Dynamic-K & Knapsack speculative decoding:** Adapts DSpark draft length (`K=0..5`, floor `DS41_TP2_DK_MIN_K=4` at low concurrency) to live cold-expert miss rates so single-stream decode stays fast while C4/C8 concurrency avoids NVMe thrashing.
+- **Next-layer read-ahead:** While a decode layer computes, idle NVMe time is used to read W1/W3 of up to four cold experts that the next layer will probably need. By default the proxy guesses them from past requests (`DS41_TP2_LOOKAHEAD_MAX=4`). With `DS41_OFFLOAD_ROUTER_PRED=1` the GPU guesses them with the router of the next layer instead, up to three per layer. Only one of the two runs at a time, and both use the same reads: 512 KiB chunks, at most 2 MiB in flight, never ahead of an expert that a layer is waiting for. The bytes land in separate slots (two per guess, 72 MiB by default), never in the expert cache, so a wrong guess costs only the read and both nodes keep the same cache state. If the router then picks the expert, only the missing part is read. In the proxy log, `prob_hits` counts the used guesses and `ahead_exp` the ones read.
+- **Wide `M_TILE=32` 1-sweep prefill:** Reuses the idle prefill scratch arena (`~1.39 GiB`, zero extra RAM) to hold up to `11,760` token rows per NVMe sweep (1 sweep for 8K–10K prompts instead of 5) and computes `W1+W3` in `M_TILE=32` MMA tiles (4× fewer expert weight DRAM reads, `0-ULP` exact vs `M_TILE=8`). Batches of 1,024 rows or more per node read all cold experts of a layer in bulk; smaller ones read only the experts they use.
+- **Tensor-core MoE waves:** Prefill chunks of 4,096 rows and more run every wave of a sweep on the tiled tensor-core kernels P43A (W1/W3) and P24A (W2) at width 1,152. Tensor maps of all resident and bank slots are encoded at boot, a wave gets a table of the maps it needs, and W2 adds experts in ascending order across waves, so the output has the same bits as the scalar kernels. Shorter chunks, such as the last chunk of the CED tail, stay on the scalar kernels. The GPU check is `make test-tp2-prefill-waves-gpu` (one GB10, no weights).
+- **Prefill banks of 40 experts, no extra RAM:** Each of the two cold banks has 8 slots of its own and borrows 32 from the decode staging ring, which is idle during a prefill sweep.
+- **Calibrated Dynamic-K & Knapsack speculative decoding:** Adapts DSpark draft length (`K=0..5`, floor `DS41_TP2_DK_MIN_K=4` at low concurrency) to live cold-expert miss rates so single-stream decode stays fast while C4/C8 concurrency avoids NVMe thrashing. A decode batch runs on the fast split hot/cold path only while all its expert picks fit the staging slots, which is up to 13 rows by default. Both planners price larger batches for the slower path and exceed the limit only when that still promises more tokens per second. The startup log shows it as `split_rows`.
 - **CUDA Graph decode + instant prefix continuation:** Captures TP=2 decode passes in CUDA Graphs (`DS41_TP2_CUDA_GRAPH=1`) and keeps sequence-parallel prefill + `DS41_PREFIX_MICRO_CONT=1` active for sub-20 ms warm prompt replay.
 
 ## Pack, Copy, and Launch
@@ -44,7 +48,7 @@ DeepSeek-V4.1-Flash-1214 has 510 GB of native weights (296 GB FP4 routed experts
 scripts/cluster_start.sh --config cluster.conf
 ```
 
-Healthy startup logs `READY engine='ds41-fast-sm121a-v0.6-tp2'`, `DS41_PREFIX_MICRO_CONT=1`, and `TP2 NVMe offload ACTIVE (min_layer_cap=228, dynamic_k=1, knapsack_k=1, ...)`.
+Healthy startup logs `READY engine='ds41-fast-sm121a-v0.6-tp2'`, `DS41_PREFIX_MICRO_CONT=1`, and `TP2 NVMe offload ACTIVE (avg_cap=262, min_layer_cap=231, split_rows=13, dynamic_k=1, knapsack_k=1, ...)`.
 
 ## Settings & Tuning
 
@@ -57,12 +61,20 @@ Healthy startup logs `READY engine='ds41-fast-sm121a-v0.6-tp2'`, `DS41_PREFIX_MI
 | `DS41_MAX_MODEL_LEN` | `327680` | Per-request context limit (`>= 256K` + output reserve) |
 | `DS41_ENGRAM_CACHE_MIB` | `384` | Full 4-way Engram row cache (`rc4=1`, `hard_clamped=0` on 128 GiB GB10) |
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `3072` | Post-runtime RAM reserve floor (`~6.2–6.7 GiB` `MemAvailable` after boot with Vision ON) |
-| `DS41_TP2_AVG_CAP` | `252` | Average RAM-resident experts per layer (safe through repeated 262K prefills; lower if your host runs extra desktop services) |
+| `DS41_TP2_AVG_CAP` | `252` | Memory for resident experts, in 9 MiB slots per layer (safe through repeated 262K prefills; lower if your host runs extra desktop services). Compact slots fit more experts into it: `252` holds 262. `auto` sizes it from the free memory at boot |
+| `DS41_TP2_SCALE_HYB` | `1` | Compact resident slots. `0` keeps 9 MiB slots. Both nodes use compact slots only if both can |
+| `DS41_TP2_LOOKAHEAD_MAX` | `4` | Most experts read ahead per layer during decode, guessed from past requests (`0` to `4`, `0` = off and frees 72 MiB). Off with `DS41_TP2_POOL_MODE=B`. Not used while `DS41_OFFLOAD_ROUTER_PRED=1` |
 | `DS41_TP2_CUDA_GRAPH` | `1` | Enables CUDA Graph capture for TP=2 decode steps |
+| `DS41_TP2_PREFILL_TMA` | `1` | Tensor-core kernels for prefill waves (`0` = scalar kernels, same output bits) |
+| `DS41_TP2_PREFILL_BANK_STAGING` | `1` | Prefill banks borrow the idle decode staging slots (`0` = own slots only) |
+| `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Own slots of each prefill bank. `32` gives 2 × 64 experts per wave for 432 MiB more RAM |
+| `DS41_TP2_CAP_PROFILE` | `entropy` | `tail` keeps all of L0 resident and moves slots from L1..L19 to the CED decoder L20..L39. The total does not change, no layer goes below 192, and both ranks need the same value |
+| `DS41_ENC_CQSP64` | `0` | `1` turns on 64-row sequence-parallel encoder attention and with it the layer-major 32K path. Opt-in: not yet run on two Sparks, so compare the prefill digests of `0` and `1` first |
 | `DS41_TP2_DEAD_ROWS_TAU` | `0` | Keeps exact unpruned router rows (`0-ULP` / `TVD=0`) |
 | `DS41_TP2_DK_MIN_K` | `4` | Minimum DSpark draft length at low concurrency (Dynamic-K governor) |
+| `DS41_OFFLOAD_ROUTER_PRED` | `0` | `1` lets the router of the next layer pick the experts to read ahead, in place of the guess from past requests (`0-ULP`, same expert cache; not yet measured on two Sparks) |
 | `DS41_PREFIX_MICRO_CONT` | `1` | Enables instant (`~0.01 s` TTFT) warm prefix continuation |
-| `DS41_VISION` | `1` | Native 1214 Vision ON (zero-copy from `rank0.ds41`; set `0` to save 211 MiB workspace) |
+| `DS41_VISION` | `1` | Native 1214 Vision ON (read from `rank<r>.ds41` when an image arrives and unloaded after 60 s idle, or always loaded with `DS41_TP2_VISION_OFFLOAD=0`; set `0` to save 211 MiB workspace) |
 | `DS41_Z2B_MXFP8` | `0` | Disables duplicate Z2B GPU copy to save RAM for resident experts |
 
 ## Benchmarks

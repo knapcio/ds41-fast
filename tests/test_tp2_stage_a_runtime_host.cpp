@@ -339,6 +339,65 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(low_min == 2u && low_max == 2u);
 }
 
+// DS41_TP2_CAP_PROFILE: names, layer caps and the startup agreement of the two ranks.
+static void test_cap_profile() {
+    namespace sa = ds41::runtime::tp2_stage_a;
+    namespace bud = ds41::tp2_budget;
+    namespace tp2 = ds41::tp2;
+    using Caps = std::array<uint32_t, tp2::kNumLayers>;
+
+    bud::CapProfile p = bud::CapProfile::Tail;
+    REQ_CHECK(bud::parse_cap_profile(nullptr, p) && p == bud::CapProfile::Entropy);
+    REQ_CHECK(bud::parse_cap_profile("", p) && p == bud::CapProfile::Entropy);
+    REQ_CHECK(bud::parse_cap_profile("tail", p) && p == bud::CapProfile::Tail);
+    REQ_CHECK(std::string(bud::cap_profile_name(p)) == "tail");
+    REQ_CHECK(bud::parse_cap_profile("entropy", p) && p == bud::CapProfile::Entropy);
+    REQ_CHECK(!bud::parse_cap_profile("Tail", p) && !bud::parse_cap_profile("1", p));
+
+    const auto caps_of = [](uint32_t avg, bud::CapProfile profile) {
+        Caps caps{};
+        uint32_t lo = 0u, hi = 0u;
+        REQ_CHECK(sa::compute_stage_a_layer_caps(avg, caps, lo, hi, /*min_layer_cap=*/192u, profile));
+        REQ_CHECK(lo == *std::min_element(caps.begin(), caps.end()));
+        REQ_CHECK(hi == *std::max_element(caps.begin(), caps.end()));
+        return caps;
+    };
+    const auto sum = [](const Caps& c, uint32_t a, uint32_t b) {
+        uint32_t s = 0u;
+        for (uint32_t l = a; l < b; ++l) s += c[l];
+        return s;
+    };
+    const auto digest_of = [](const Caps& caps) {
+        tp2::Tp2ExpertCacheConfig cfg{};
+        cfg.has_explicit_layer_caps = true;
+        cfg.explicit_layer_caps     = caps;
+        tp2::Tp2ExpertCacheDir dir;
+        REQ_CHECK(dir.init(cfg));
+        return dir.startup_digest_u64();
+    };
+    for (uint32_t avg : {226u, 240u, 252u, 267u, 300u}) {
+        const Caps entropy = caps_of(avg, bud::CapProfile::Entropy);
+        const Caps tail    = caps_of(avg, bud::CapProfile::Tail);
+        REQ_CHECK(sum(tail, 0u, 40u) == avg * 40u && sum(entropy, 0u, 40u) == avg * 40u);
+        REQ_CHECK(tail[0] == tp2::kNumExperts);
+        REQ_CHECK(*std::min_element(tail.begin(), tail.end()) >= 192u);
+        REQ_CHECK(sum(tail, 20u, 40u) > sum(entropy, 20u, 40u));
+        REQ_CHECK(sum(tail, 1u, 20u) < sum(entropy, 1u, 20u));
+        REQ_CHECK(tail == caps_of(avg, bud::CapProfile::Tail));
+        // Both ranks must start with the same profile.
+        const uint64_t d = digest_of(tail);
+        REQ_CHECK(d == digest_of(tail) && d != digest_of(entropy));
+        ds41::StartupAgreement pair[2] = {make_base_agreement(2u), make_base_agreement(2u)};
+        ds41::apply_tp2_residency_startup_agreement(pair[0], d);
+        ds41::apply_tp2_residency_startup_agreement(pair[1], d);
+        std::string err;
+        REQ_CHECK(ds41::verify_cluster_agreement(pair, 2, &err));
+        pair[1] = make_base_agreement(2u);
+        ds41::apply_tp2_residency_startup_agreement(pair[1], digest_of(entropy));
+        REQ_CHECK(!ds41::verify_cluster_agreement(pair, 2, &err));
+    }
+}
+
 static void test_expb_validation_and_mode_b_residency_bootstrap() {
     namespace sa = ds41::runtime::tp2_stage_a;
     namespace tp2 = ds41::tp2;
@@ -612,6 +671,31 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     REQ_CHECK(!ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
 }
 
+static void test_compact_votes_and_split_row_limit() {
+    namespace sa = ds41::runtime::tp2_stage_a;
+    // Compact residents: every rank has to agree, and several ranks without a way to vote fail closed.
+    const uint64_t all[2] = {1u, 1u}, one[2] = {1u, 0u};
+    REQ_CHECK(sa::compact_slots_agreed(true, 1, nullptr) && !sa::compact_slots_agreed(false, 1, nullptr));
+    REQ_CHECK(!sa::compact_slots_agreed(true, 2, nullptr) && !sa::compact_slots_agreed(false, 2, nullptr));
+    REQ_CHECK(sa::compact_slots_agreed(true, 2, all) && !sa::compact_slots_agreed(true, 2, one));
+    REQ_CHECK(!sa::compact_slots_agreed(false, 2, all));
+
+    // The row limit accepts exactly the batches whose worst case fits the cache and, in Mode A, the staging slots.
+    for (uint32_t cap : {6u, 60u, 192u, 234u, 280u, 300u, 304u, 330u, 383u, 384u}) {
+        for (uint32_t stage : {8u, 16u, 24u, 64u, 80u, 96u, 112u}) {
+            for (const bool mode_a : {false, true}) {
+                const uint32_t limit = sa::split_decode_row_limit(cap, 64u, mode_a, stage);
+                for (uint32_t m = 1u; m <= 100u; ++m) {
+                    const uint32_t picks = m * ds41::tp2::kTopK;
+                    const bool fits = m <= 64u && picks <= cap &&
+                                      (!mode_a || std::min(picks, ds41::tp2::kNumExperts - cap) <= stage);
+                    REQ_CHECK((m <= limit) == fits);
+                }
+            }
+        }
+    }
+}
+
 static void test_ewma_fault_propagation_and_arbiter() {
     namespace sa = ds41::runtime::tp2_stage_a;
     namespace tp2 = ds41::tp2;
@@ -659,9 +743,11 @@ static void test_ewma_fault_propagation_and_arbiter() {
 int main() {
     test_startup_agreement_w2_and_w3_w4_bit_identity();
     test_stage_a_gates_and_env_resolution();
+    test_cap_profile();
     test_expb_validation_and_mode_b_residency_bootstrap();
     test_mode_a_cuda_malloc_residency_bootstrap();
     test_ewma_fault_propagation_and_arbiter();
+    test_compact_votes_and_split_row_limit();
     std::printf("[ALL PASS] test_tp2_stage_a_runtime_host (%d checks)\n", g_checks);
     return 0;
 }

@@ -56,8 +56,7 @@ int main() {
     cudaGraphExec_t exec;
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     for (int r = 0; r < 4; ++r) {
-        sl::select_tiles<<<dim3(sl::kTiles,K),256,0,stream>>>(logits+r*K*V, scratch, V);
-        sl::pack_rows<<<K,256,0,stream>>>(scratch, weights, scales, gathered+r*K*sl::kLocal, r*V);
+        sl::launch_shortlist(logits+r*K*V, scratch, weights, scales, gathered+r*K*sl::kLocal, V, r*V, K, stream);
     }
     for (int j = 0; j < K; ++j) {
         sl::score_rows<<<32,256,0,stream>>>(gathered, prev, emb, 4*V, K, j, 1.f, 1.f, scratch);
@@ -97,6 +96,45 @@ int main() {
     }
     check(cudaGraphExecDestroy(exec));
     check(cudaGraphDestroy(graph));
+
+    // Two ranks with half of the vocabulary each gather the bytes of four ranks. Both shards of a rank have their own
+    // logits, weights and scales, and one row has fewer finite logits than the shortlist is long.
+    {
+        static_assert(sl::kShardVocab == V);
+        auto* rows2    = allocate<float>(2*K*2*V);
+        auto* weights2 = allocate<int8_t>(2*V*256);
+        auto* scales2  = allocate<float>(2*V);
+        auto* scratch2 = allocate<uint64_t>(2*sl::kTiles*K*sl::kLocal);
+        auto* two      = allocate<sl::ShortlistCandI8>(4*K*sl::kLocal);
+        auto hash = [](unsigned x) { x ^= x >> 16; x *= 0x45d9f3bu; x ^= x >> 13; return x * 0x9e3779b1u; };
+        for (int v = 0; v < 2*V; ++v) {
+            scales2[v] = float(hash(v) % 1000 + 1) / 4096;
+            for (int d = 0; d < 256; ++d) weights2[v*256+d] = int8_t(hash(v*256u+d) >> 24);
+        }
+        for (int q = 0; q < 4; ++q)
+            for (int j = 0; j < K; ++j)
+                for (int v = 0; v < V; ++v) {
+                    float x = float(int(hash((q*K+j)*unsigned(V)+v) % 4001) - 2000) / 64;
+                    if (q == 3 && j == 2 && v >= 10) x = -INFINITY;
+                    logits[(q*K+j)*V + v] = x;
+                    rows2[((q/2*K+j)*2 + q%2)*V + v] = x;
+                }
+        for (int q = 0; q < 4; ++q)
+            sl::launch_shortlist(logits+q*K*V, scratch, weights2+q%2*V*256, scales2+q%2*V, gathered+q*K*sl::kLocal, V, q*V, K, stream);
+        for (int r = 0; r < 2; ++r)
+            sl::launch_shortlist(rows2+r*K*2*V, scratch2, weights2, scales2,
+                                 two + r*sl::rank_bytes(K, 2*V)/sizeof(*two), 2*V, r*2*V, K, stream);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        for (int i = 0; i < 4*K*sl::kLocal; ++i) {
+            const int q = i/sl::kLocal/K, j = i/sl::kLocal%K, c = i%sl::kLocal, id = two[i].tok_id;
+            assert(std::memcmp(two+i, gathered+i, sizeof(*two)) == 0);
+            if (q == 3 && j == 2 && c >= 10) { assert(id == -1); continue; }
+            assert(id/V == q && two[i].base_logit == logits[(q*K+j)*V + id%V] && two[i].mk_scale == scales2[id%(2*V)]);
+            assert(std::memcmp(two[i].mk_w, weights2 + size_t(id%(2*V))*256, 256) == 0);
+        }
+        for (void* p : std::vector<void*>{rows2, weights2, scales2, scratch2, two}) check(cudaFree(p));
+    }
 
     // P17F 0-stack refactor: 0-ULP GPU-vs-CPU parity across fast asym, hybrid 48->16,
     // general fallback (duplicates, w=2/3, non-asym >16), analytical Top-16, conditional_top2,

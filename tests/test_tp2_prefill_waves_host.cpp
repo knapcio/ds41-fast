@@ -1,0 +1,530 @@
+// Two-rank prefill waves on the host: tensor-map tables of a wave, slots of the cold banks, the startup gate of the
+// 32K layer-major encoder, and the tails of several prompts behind one pass over the experts.
+
+#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_tp2_compact_slot.hpp"
+#include "ds41_tp2_expert_cache.hpp"
+#include "ds41_tp2_nvme_proxy.hpp"
+#include "ds41_tp2_prefill_tma.hpp"
+#include "ds41_tp2_prefill_wave_lm.cuh"
+#include "ds41_tp2_split_moe.cuh"
+#include "ds41_tp2_tail_batch.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        ++g_checks;                                                              \
+        if (!(cond)) {                                                           \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::exit(1);                                                        \
+        }                                                                        \
+    } while (0)
+
+namespace tma  = ds41::tp2_prefill_tma;
+namespace tp2  = ds41::tp2;
+namespace wl   = ds41::tp2_wave_lm;
+namespace sp   = ds41::tp2_split_moe;
+namespace tail = ds41::tp2_tail;
+
+constexpr uint64_t kSlot = tp2::kTp2AbiSlotStrideBytes;
+
+// Addresses only, nothing is read or written.
+const uint8_t* at(uint64_t slots, uint64_t extra = 0u) {
+    return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x100000000ULL + slots * kSlot + extra));
+}
+
+void test_tma_switch() {
+    CHECK(tma::parse_enabled(nullptr) && tma::parse_enabled("") && tma::parse_enabled("1"));
+    CHECK(!tma::parse_enabled("0"));
+}
+
+void test_slot_index() {
+    tma::SlotIndex index;
+    CHECK(index.size() == 0 && index.find(at(0)) == -1);
+    CHECK(index.add_slab(at(1000), 7));
+    CHECK(index.add_slab(at(10), 5)); // lower address, added later
+    CHECK(index.add_slab(at(15), 3)); // touches the slab before it
+    CHECK(index.add_slab(nullptr, 0));
+    CHECK(index.size() == 15);
+    // Overlap at either end, inside and around; null; misaligned.
+    CHECK(!index.add_slab(at(9), 2) && !index.add_slab(at(17), 1) && !index.add_slab(at(11), 1));
+    CHECK(!index.add_slab(at(5), 50) && !index.add_slab(at(1006, kSlot / 2), 1));
+    CHECK(!index.add_slab(nullptr, 1) && !index.add_slab(at(50, 8), 1));
+    CHECK(index.size() == 15);
+
+    std::set<int32_t> seen;
+    CHECK(index.for_each([&](int32_t i, const uint8_t* slot) {
+        CHECK(index.find(slot) == i);
+        CHECK(index.find(slot + 16) == -1);
+        return seen.insert(i).second;
+    }));
+    CHECK(seen.size() == 15u && *seen.begin() == 0 && *seen.rbegin() == 14);
+    for (uint64_t gone : {9u, 18u, 999u, 1007u}) CHECK(index.find(at(gone)) == -1);
+    int calls = 0;
+    CHECK(!index.for_each([&](int32_t, const uint8_t*) { return ++calls < 4; }));
+    CHECK(calls == 4);
+    index.clear();
+    CHECK(index.size() == 0 && index.find(at(10)) == -1);
+
+    // Compact slots have a stride of their own and are only known by their tagged reference.
+    const auto packed = [](uint64_t i) { return at(100) + i * tp2::kCompactSlotStrideBytes; };
+    CHECK(index.add_slab(packed(0), 30, /*compact=*/true));
+    CHECK(!index.add_slab(packed(29), 1, true) && !index.add_slab(at(128), 1)); // 30 compact slots take 28.8 raw ones
+    CHECK(index.add_slab(at(129), 3));
+    CHECK(index.size() == 33);
+    for (uint64_t i = 0; i < 30u; ++i) {
+        CHECK(index.find(packed(i) + 1) == static_cast<int32_t>(i) && index.find(packed(i)) == -1);
+    }
+    CHECK(index.find(packed(30) + 1) == -1 && index.find(at(101) + 1) == -1);
+    CHECK(index.find(at(129)) == 30 && index.find(at(131)) == 32 && index.find(at(129) + 1) == -1);
+    calls = 0;
+    CHECK(index.for_each([&](int32_t i, const uint8_t* slot) {
+        CHECK(i == calls++);
+        return slot == (i < 30 ? packed(static_cast<uint64_t>(i)) : at(129u + static_cast<uint64_t>(i - 30)));
+    }));
+    CHECK(calls == 33);
+}
+
+// The two scale decoders of the prefill kernels against the one of the compact slots, for every row base and every
+// byte of deltas that a packed row can hold.
+void test_packed_scale_decoders() {
+    for (uint32_t base = 0; base < 256u; ++base) {
+        for (uint32_t d = 0; d < 256u; ++d) {
+            uint32_t want = 0, top = 0;
+            for (uint32_t k = 0; k < 4u; ++k) {
+                const uint32_t v = base + ((d >> (2u * k)) & 3u);
+                top = std::max(top, v);
+                want |= (v & 0xFFu) << (8u * k);
+            }
+            if (top > 255u) continue;
+            CHECK(tp2::unpack_scales4(base, d) == want);
+            CHECK(ds41::prefill_w1w3_p24d::unpack_mode2_4(
+                      ds41::prefill_w1w3_p24d::replicate_u8x4(static_cast<uint8_t>(base)), d) == want);
+        }
+    }
+}
+
+// `compact`: the residents have packed scales. Staging and the banks are always raw.
+void test_wave_table(bool compact) {
+    tma::SlotIndex index;
+    CHECK(index.add_slab(at(100), 252, compact) && index.add_slab(at(2000), 64) && index.add_slab(at(3000), 8));
+    std::vector<tma::TensorMapBytes> maps(2u * static_cast<size_t>(index.size()));
+    for (size_t i = 0; i < maps.size(); ++i) {
+        const uint32_t tag = static_cast<uint32_t>(i) * 0x9E3779B1u;
+        for (size_t b = 0; b < sizeof(maps[i].bytes); ++b) maps[i].bytes[b] = static_cast<uint8_t>(tag >> (8 * (b % 4)));
+    }
+    std::mt19937 rng(41);
+    std::vector<const uint8_t*> slots;
+    index.for_each([&](int32_t i, const uint8_t* s) { slots.push_back(s + (compact && i < 252 ? 1 : 0)); return true; });
+    std::shuffle(slots.begin(), slots.end(), rng);
+    std::array<const uint8_t*, tma::kExperts> bases{};
+    size_t next = 0;
+    for (int e = 0; e < tma::kExperts; ++e) {
+        if (e % 5 != 0) bases[static_cast<size_t>(e)] = slots[next++];
+    }
+    auto table = std::make_unique<tma::WaveTable>();
+    const tma::TensorMapBytes none{};
+    const auto check_table = [&] {
+        for (int e = 0; e < tma::kExperts; ++e) {
+            const uint8_t* const b = bases[static_cast<size_t>(e)];
+            if (!b) {
+                CHECK(!table->s1[e] && !table->s3[e] && !table->w2[e] && !table->s2[e]);
+                CHECK(std::memcmp(&table->w1[e], &none, sizeof(none)) == 0);
+                CHECK(std::memcmp(&table->w3[e], &none, sizeof(none)) == 0);
+                continue;
+            }
+            const size_t i = static_cast<size_t>(index.find(b));
+            CHECK(std::memcmp(&table->w1[e], &maps[2 * i], 128) == 0);
+            CHECK(std::memcmp(&table->w3[e], &maps[2 * i + 1], 128) == 0);
+            if (tp2::slot_ref_is_compact(b)) { // the scale tables keep the tag, the weights are plain addresses
+                CHECK(table->s1[e] == b + tp2::kCompactOffS1 && table->s3[e] == b + tp2::kCompactOffS3);
+                CHECK(table->w2[e] == b - 1 + tp2::kCompactOffW2 && table->s2[e] == b + tp2::kCompactOffS2);
+                continue;
+            }
+            CHECK(table->s1[e] == b + sp::kTp2OffS1 && table->s3[e] == b + sp::kTp2OffS3);
+            CHECK(table->w2[e] == b + sp::kTp2OffW2 && table->s2[e] == b + sp::kTp2OffS2);
+        }
+    };
+    CHECK(tma::fill_wave_table(bases.data(), index, maps, *table));
+    check_table();
+    // The table of a bank is reused. Experts of the last wave that are absent now leave nothing behind, experts
+    // that stay may have moved to another slot, and new ones appear.
+    const auto first = bases;
+    for (int round = 0; round < 3; ++round) {
+        const auto before = bases;
+        int gone = 0, moved = 0, added = 0;
+        std::shuffle(slots.begin(), slots.end(), rng);
+        next = 0;
+        for (int e = 0; e < tma::kExperts; ++e) {
+            const auto at_e = static_cast<size_t>(e);
+            bases[at_e] = (e + round) % 3 == 0 ? slots[next++] : nullptr;
+            gone += before[at_e] && !bases[at_e];
+            moved += before[at_e] && bases[at_e] && before[at_e] != bases[at_e];
+            added += !before[at_e] && bases[at_e];
+        }
+        CHECK(gone > 0 && added > 0 && (round > 0 || moved > 0));
+        CHECK(tma::fill_wave_table(bases.data(), index, maps, *table));
+        check_table();
+    }
+    bases.fill(nullptr);
+    CHECK(tma::fill_wave_table(bases.data(), index, maps, *table));
+    check_table();
+    bases = first;
+    // A slot without maps, a slot in no slab, a reference to the wrong layout and a missing table all stop the wave.
+    bases[3] = at(5000);
+    CHECK(!tma::fill_wave_table(bases.data(), index, maps, *table));
+    bases[3] = at(2000) + 1;
+    CHECK(!tma::fill_wave_table(bases.data(), index, maps, *table));
+    bases[3] = nullptr;
+    CHECK(!tma::fill_wave_table(nullptr, index, maps, *table));
+    maps.pop_back();
+    CHECK(!tma::fill_wave_table(bases.data(), index, maps, *table));
+}
+
+// What the startup RAM check adds for the tables: 5.4 MiB at an average cap of 252, 64 staging slots and 2 x 8 own
+// bank slots. The check itself counts every expert as resident.
+void test_table_memory() {
+    constexpr uint64_t kRows = 2u * 16384u, kAux = 64u + 2u * 8u;
+    const uint64_t at_252 = tma::memory_bytes(40u * 252u + kAux, kRows);
+    CHECK(at_252 == 2u * (40u * 252u + kAux) * 128u + 4u * sizeof(tma::WaveTable) + kRows * tma::kW2Bands * 4u);
+    CHECK(at_252 > 5529600u && at_252 < 5767168u); // 5.27 and 5.5 MiB
+    const uint64_t bound = tma::memory_bytes(uint64_t{tp2::kNumLayers} * tma::kExperts + kAux, kRows);
+    CHECK(bound > at_252 && bound < (7u << 20));
+}
+
+// The P43A grid of a wave must cover every 96-row tile of every expert, for any distribution of its rows.
+void test_w1w3_grid_bound() {
+    std::mt19937 rng(43);
+    for (int it = 0; it < 2000; ++it) {
+        const int experts = 1 + static_cast<int>(rng() % tma::kExperts);
+        int pairs = 0, tiles = 0;
+        for (int e = 0; e < experts; ++e) {
+            const int rows = 1 + static_cast<int>(rng() % (it % 3 == 0 ? 2u : it % 3 == 1 ? 97u : 900u));
+            pairs += rows;
+            tiles += (rows + tma::kW1w3Rows - 1) / tma::kW1w3Rows;
+        }
+        CHECK(tiles * (tma::kInter / tma::kW1w3Cols) <= tma::w1w3_blocks(pairs, experts));
+    }
+}
+
+void test_bank_plan() {
+    using tp2::plan_prefill_banks;
+    // The defaults: 2 x 8 own slots and 64 staging slots make 2 x 40 without another byte.
+    CHECK(plan_prefill_banks(8, 64, true).own == 8u && plan_prefill_banks(8, 64, true).borrowed == 32u);
+    CHECK(plan_prefill_banks(32, 64, true).total() == 64u);
+    CHECK(plan_prefill_banks(8, 64, false).total() == 8u);
+    CHECK(plan_prefill_banks(8, 1, true).total() == 8u);
+    for (uint32_t own = 1; own <= tp2::kSlabSplitSlots; ++own) {
+        for (uint32_t staging = 0; staging <= 96; ++staging) {
+            const auto p = plan_prefill_banks(own, staging, true);
+            CHECK(p.own == own && p.total() <= tp2::kSlabSplitSlots);
+            CHECK(p.borrowed * tp2::kPrefillScratchBanks <= staging);
+        }
+    }
+    // Slots of both banks are distinct, and the borrowed ones stay inside the staging slab.
+    tp2::PrefillBankConfig cfg{};
+    const auto p = plan_prefill_banks(8, 64, true);
+    cfg.slots_per_bank = p.total();
+    cfg.slot_bytes = kSlot;
+    cfg.borrowed_slots = p.borrowed;
+    cfg.borrowed_buf_index = 0;
+    uint8_t* const staging = const_cast<uint8_t*>(at(500));
+    std::set<const uint8_t*> seen;
+    for (uint32_t b = 0; b < tp2::kPrefillScratchBanks; ++b) {
+        cfg.bank_bases[b] = const_cast<uint8_t*>(at(1000 + 100 * b));
+        cfg.bank_buf_indices[b] = static_cast<uint16_t>(1u + b);
+        cfg.borrowed_bases[b] = staging + b * p.borrowed * kSlot;
+        for (uint32_t i = 0; i < cfg.slots_per_bank; ++i) {
+            const auto s = cfg.slot(b, i);
+            CHECK(seen.insert(s.ptr).second);
+            CHECK(i < p.own ? s.ptr == cfg.bank_bases[b] + i * kSlot : s.ptr >= staging && s.ptr < staging + 64 * kSlot);
+            CHECK(s.buf_index == (i < p.own ? 1u + b : 0u));
+        }
+    }
+}
+
+void test_layer_major_gate() {
+    wl::LayerMajorGate g{true, true, true, true, true, true};
+    CHECK(g.ready() && g.reject_reason() == nullptr);
+    std::set<std::string> reasons;
+    for (bool wl::LayerMajorGate::*field : {&wl::LayerMajorGate::pair_enabled, &wl::LayerMajorGate::switches_on,
+                                            &wl::LayerMajorGate::full_chunks, &wl::LayerMajorGate::cqsp64,
+                                            &wl::LayerMajorGate::layers_ready, &wl::LayerMajorGate::comm_ready}) {
+        g.*field = false;
+        CHECK(!g.ready() && reasons.insert(g.reject_reason()).second);
+        g.*field = true;
+    }
+    CHECK(!wl::LayerMajorGate{}.ready());
+}
+
+void test_tail_batches() {
+    CHECK(tail::rows_at(20, 16384) == 2541 && tail::rows_at(21, 16384) == 2414 && tail::rows_at(39, 16384) == 128);
+    CHECK(tail::rows_at(20, 700) == 700 && tail::rows_at(39, 700) == 128);
+
+    const auto shape = [](const std::vector<tail::Prompt>& q) {
+        std::vector<int> counts;
+        int next = 0;
+        for (const auto& b : tail::plan(q)) {
+            CHECK(b.first == next && b.count >= 1 && b.count <= tail::kMaxPrompts && b.rows <= tail::kMaxRows);
+            int rows = 0;
+            for (int i = b.first; i < b.first + b.count; ++i) {
+                rows += q[static_cast<size_t>(i)].rows;
+                CHECK(b.count == 1 || !q[static_cast<size_t>(i)].alone);
+            }
+            CHECK(rows == b.rows);
+            counts.push_back(b.count);
+            next += b.count;
+        }
+        CHECK(counts.empty() || next == static_cast<int>(q.size()));
+        return counts;
+    };
+    using V = std::vector<int>;
+    const tail::Prompt full{2541, false}, image{2541, true}, big{9000, false};
+    CHECK(shape({}).empty());
+    CHECK((shape({full, full, full, full}) == V{4}));
+    CHECK((shape({full, full, full, full, full}) == V{4, 1}));
+    CHECK((shape({full, image, full, full}) == V{1, 1, 2}));
+    CHECK((shape({image, image}) == V{1, 1}));
+    CHECK((shape({big, full, big, full}) == V{2, 2}));
+    CHECK((shape({{16384, false}, {1, false}}) == V{1, 1}));
+    CHECK((shape({{16383, false}, {1, false}}) == V{2}));
+    CHECK(tail::plan({full, {0, false}}).empty() && tail::plan({{16385, false}}).empty());
+
+    std::mt19937 rng(44);
+    for (int it = 0; it < 500; ++it) {
+        std::vector<tail::Prompt> q(rng() % 12u);
+        for (auto& p : q) p = {static_cast<int32_t>(1u + rng() % 16384u), rng() % 5u == 0u};
+        const auto counts = shape(q);
+        CHECK(q.empty() == counts.empty());
+    }
+}
+
+// The closed form of the hold rule against the sums of the completion times.
+void test_hold_rule() {
+    std::mt19937 rng(45);
+    std::uniform_real_distribution<double> ms(0.0, 1000.0);
+    int holds = 0;
+    for (int it = 0; it < 20000; ++it) {
+        const int ready = 1 + static_cast<int>(rng() % 3u);
+        const tail::HoldCosts c{it % 2 ? ms(rng) : ms(rng) * 0.1, ms(rng) * 0.2, ms(rng)};
+        const double now_end = c.reads + ready * c.compute;
+        const double run_now = ready * now_end + (now_end + c.encoder + c.reads + c.compute);
+        const double hold    = (ready + 1) * (c.encoder + c.reads + (ready + 1) * c.compute);
+        if (std::abs(run_now - hold) < 1e-6) continue;
+        CHECK(tail::hold_lowers_mean_ttft(ready, c) == (hold < run_now));
+        holds += hold < run_now;
+    }
+    CHECK(holds > 1000);
+    // The encoder of a cold prompt reads the cold experts of 20 layers, its tail those of 17. Waiting never pays then.
+    for (double compute : {0.0, 50.0, 200.0}) {
+        for (int ready = 1; ready <= 3; ++ready) {
+            CHECK(!tail::hold_lowers_mean_ttft(ready, {20.0 * 30.0, compute, 17.0 * 30.0}));
+        }
+    }
+    CHECK(!tail::hold_lowers_mean_ttft(0, {0, 0, 1}) && !tail::hold_lowers_mean_ttft(4, {0, 0, 1}));
+}
+
+// Routing, slot outputs and CSR of one prompt in one layer.
+struct Prompt {
+    static constexpr int H = 32;
+    int M;
+    std::vector<int32_t> active, offs{0}, rows;
+    std::vector<uint8_t> slot;
+    std::vector<float>   shared, partials, pair_vals;
+
+    Prompt(int m, int experts, std::mt19937& rng) : M(m) {
+        std::uniform_real_distribution<float> val(-3.0f, 3.0f);
+        std::vector<int> eids(wl::kNumExperts);
+        std::iota(eids.begin(), eids.end(), 0);
+        std::shuffle(eids.begin(), eids.end(), rng);
+        std::vector<std::array<int, wl::kTopK>> route(static_cast<size_t>(M));
+        for (auto& r : route) {
+            std::set<int> pick;
+            while (pick.size() < static_cast<size_t>(wl::kTopK)) {
+                pick.insert(eids[rng() % static_cast<unsigned>(experts)]);
+            }
+            std::copy(pick.begin(), pick.end(), r.begin());
+        }
+        shared.resize(static_cast<size_t>(M) * H);
+        partials.resize(static_cast<size_t>(M) * wl::kTopK * H);
+        for (float& v : shared) v = val(rng);
+        for (float& v : partials) v = val(rng);
+        for (int e = 0; e < wl::kNumExperts; ++e) {
+            const size_t before = rows.size();
+            for (int r = 0; r < M; ++r) {
+                for (int s = 0; s < wl::kTopK; ++s) {
+                    if (route[static_cast<size_t>(r)][static_cast<size_t>(s)] != e) continue;
+                    rows.push_back(r);
+                    slot.push_back(static_cast<uint8_t>(s));
+                    const float* v = partials.data() + static_cast<size_t>(r * wl::kTopK + s) * H;
+                    pair_vals.insert(pair_vals.end(), v, v + H);
+                }
+            }
+            if (rows.size() == before) continue;
+            active.push_back(e);
+            offs.push_back(static_cast<int32_t>(rows.size()));
+        }
+    }
+};
+
+struct SweepResult {
+    std::vector<std::vector<float>> out;
+    int cold_reads = 0;
+    int barriers   = 0;
+};
+
+// The loop of Ds41Tp4Runtime::run_tp2_prefill_wave_sweep with the reference W2.
+SweepResult sweep(const std::vector<const Prompt*>& prompts, const std::array<bool, wl::kNumExperts>& resident,
+                  int bank_slots, bool bulk) {
+    std::array<bool, wl::kNumExperts> active{};
+    SweepResult res;
+    for (const Prompt* p : prompts) {
+        for (int32_t e : p->active) active[static_cast<size_t>(e)] = true;
+        res.out.push_back(p->shared); // the output may alias the shared expert
+    }
+    const auto plan = wl::plan_ascending_eid_waves(resident, active, bank_slots, bulk);
+    CHECK(plan.valid);
+    static const uint8_t loaded = 0;
+    std::array<bool, wl::kNumExperts> read{};
+    for (const auto& w : plan.waves) {
+        std::array<const uint8_t*, wl::kNumExperts> slots{};
+        for (uint16_t e : w.hot_eids) slots[e] = &loaded;
+        for (uint16_t e : w.cold_eids) {
+            CHECK(!resident[e] && !read[e]);
+            read[e] = true;
+            slots[e] = &loaded;
+        }
+        res.cold_reads += w.num_cold();
+        res.barriers += w.num_cold() > 0;
+        for (size_t s = 0; s < prompts.size(); ++s) {
+            const Prompt& p = *prompts[s];
+            const auto part = wl::find_wave_csr_slice(p.active.data(), static_cast<int>(p.active.size()), w.e_lo, w.e_hi);
+            CHECK(part.valid);
+            if (part.ei_count == 0) continue;
+            uint32_t fault = 0;
+            CHECK(sp::tp2_w2_wave_accum_ref_host(p.offs.data() + part.ei_begin, p.active.data() + part.ei_begin,
+                                                 part.ei_count, slots.data(), p.rows.data(), p.slot.data(),
+                                                 p.pair_vals.data(), res.out[s].data(), res.out[s].data(), Prompt::H, &fault));
+            CHECK(fault == 0u);
+        }
+    }
+    return res;
+}
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// Prompts that share a sweep get the bits of a sweep of their own, and of the canonical sum.
+void test_joint_tail_sweep() {
+    std::mt19937 rng(46);
+    for (int n : {1, 2, 3, 4}) {
+        for (int resident_slots : {192, 252, 384}) {
+            std::vector<Prompt> prompts;
+            for (int s = 0; s < n; ++s) prompts.emplace_back(40 + 37 * s, s % 2 ? 60 : wl::kNumExperts, rng);
+            std::vector<const Prompt*> all;
+            for (const Prompt& p : prompts) all.push_back(&p);
+            std::array<bool, wl::kNumExperts> resident{};
+            std::vector<int> eids(wl::kNumExperts);
+            std::iota(eids.begin(), eids.end(), 0);
+            std::shuffle(eids.begin(), eids.end(), rng);
+            for (int i = 0; i < resident_slots; ++i) resident[static_cast<size_t>(eids[static_cast<size_t>(i)])] = true;
+
+            for (bool bulk : {true, false}) {
+                for (int bank : {16, 40, 64}) {
+                    const auto joint = sweep(all, resident, bank, bulk);
+                    int solo_reads = 0, solo_barriers = 0;
+                    for (int s = 0; s < n; ++s) {
+                        const Prompt& p = prompts[static_cast<size_t>(s)];
+                        const auto solo = sweep({&p}, resident, bank, bulk);
+                        std::vector<float> want(p.shared.size());
+                        sp::canonical_combine_f32_host(p.shared.data(), p.partials.data(), want.data(), p.M, Prompt::H);
+                        CHECK(same_bits(joint.out[static_cast<size_t>(s)], solo.out[0]));
+                        CHECK(same_bits(solo.out[0], want));
+                        solo_reads += solo.cold_reads;
+                        solo_barriers += solo.barriers;
+                    }
+                    CHECK(joint.cold_reads <= solo_reads && joint.barriers <= solo_barriers);
+                    if (bulk) {
+                        CHECK(joint.cold_reads == wl::kNumExperts - resident_slots);
+                        CHECK(solo_reads == n * joint.cold_reads && solo_barriers == n * joint.barriers);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Larger banks change where the waves end, never the bits. Fewer waves mean fewer NVMe barriers.
+void test_bank_size_keeps_bits() {
+    std::mt19937 rng(47);
+    const Prompt p(300, wl::kNumExperts, rng);
+    std::array<bool, wl::kNumExperts> resident{};
+    for (int e = 0; e < wl::kNumExperts; ++e) resident[static_cast<size_t>(e)] = e % 3 != 0; // 128 cold
+    const auto b16 = sweep({&p}, resident, 16, true), b32 = sweep({&p}, resident, 32, true);
+    const auto b40 = sweep({&p}, resident, 40, true), b64 = sweep({&p}, resident, 64, true);
+    CHECK(b16.barriers == 8 && b32.barriers == 4 && b40.barriers == 4 && b64.barriers == 2);
+    CHECK(same_bits(b16.out[0], b32.out[0]) && same_bits(b16.out[0], b40.out[0]) && same_bits(b16.out[0], b64.out[0]));
+}
+
+std::string read_text(const char* path) {
+    std::ifstream f(path);
+    std::stringstream s;
+    s << f.rdbuf();
+    CHECK(!s.str().empty());
+    return s.str();
+}
+
+// What the units above cannot see: the runtime uses them.
+void test_wiring() {
+    const std::string waves = read_text("src/runtime/26b_tp2_prefill_waves.cuh");
+    const std::string moe   = read_text("src/runtime/26_moe.cuh");
+    const std::string fwd   = read_text("src/runtime/29_decode_forward.cuh");
+    const std::string pair  = read_text("src/runtime/28b_prefill_paired_32k.cuh");
+    const std::string init  = read_text("src/runtime/22_init_lifecycle.cuh");
+    const auto has = [](const std::string& s, const char* what) { return s.find(what) != std::string::npos; };
+    CHECK(has(waves, "fill_wave_table(") && has(waves, "launch_tp2_prefill_wave_tma("));
+    CHECK(has(waves, "launch_tp2_prefill_w1w3_slots(") && has(waves, "launch_tp2_prefill_w2_wave_accum_slots("));
+    CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
+    CHECK(has(fwd, "drain_tp2_pf_prestream("));
+    CHECK(has(init, "plan_prefill_banks(") && has(init, "DS41_TP2_CAP_PROFILE") && has(init, "drain_tp2_pf_prestream("));
+    CHECK(has(pair, "tp2_layer_major_gate().reject_reason()") && has(fwd, "tp2_lm_ready_ || split_prefill_ok()"));
+}
+
+} // namespace
+
+int main() {
+    test_tma_switch();
+    test_slot_index();
+    test_wave_table(false);
+    test_wave_table(true);
+    test_packed_scale_decoders();
+    test_table_memory();
+    test_w1w3_grid_bound();
+    test_bank_plan();
+    test_layer_major_gate();
+    test_tail_batches();
+    test_hold_rule();
+    test_joint_tail_sweep();
+    test_bank_size_keeps_bits();
+    test_wiring();
+    std::printf("[ALL PASS] test_tp2_prefill_waves_host (%d checks)\n", g_checks);
+    return 0;
+}

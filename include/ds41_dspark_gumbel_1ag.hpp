@@ -6,12 +6,25 @@
 namespace ds41::gumbel_1ag {
 using dspark_diet_p20a::ShortlistCandI8;
 inline constexpr int kLocal = 64;
-inline constexpr int kUnion = kWorldSize * kLocal;
+inline constexpr int kUnion = kWorldSize * kLocal; // 4 x 64 = 256 also at two ranks (2 x 2 x 64): intentional TP=4 parity
 inline constexpr int kTiles = 16;
 inline constexpr int kTileSize = 2048;
 inline constexpr int kIdBits = 17;
 inline constexpr unsigned kIdMask = (1u << kIdBits) - 1;
-static_assert(kVocabSize <= (1 << kIdBits) && kVocabSize / kWorldSize <= kTiles * kTileSize);
+// The shortlist is taken per shard of a quarter of the vocabulary, not per rank. Two ranks hold two shards each and
+// gather the same 4 x 64 candidates in the same order as four ranks, so everything behind the gather is shared.
+inline constexpr int kShardVocab = kVocabSize / kWorldSize;
+inline constexpr int kMaxShardsPerRank = 2;
+static_assert(kVocabSize <= (1 << kIdBits) && kShardVocab <= kTiles * kTileSize);
+// The scratch of the Top-128 shortlist holds this rank's shards and their partial sorts.
+static_assert(kMaxShardsPerRank * kLocal <= dspark_diet_p20a::kShortlistTopS);
+static_assert(kMaxShardsPerRank * kTiles * sizeof(uint64_t) <= sizeof(ShortlistCandI8));
+
+// Shards of a rank with `vocab` rows. 0: its rows are not whole shards (three ranks) or do not fit the scratch.
+inline constexpr int shards_per_rank(int vocab) noexcept {
+    const int n = vocab > 0 && vocab % kShardVocab == 0 ? vocab / kShardVocab : 0;
+    return n <= kMaxShardsPerRank ? n : 0;
+}
 
 inline bool enabled() noexcept {
     return dspark_diet_p20a::env_bool_default("DS41_DSPARK_GUMBEL_1AG", false);
@@ -25,11 +38,12 @@ inline bool eligible(bool ready, bool shared_top8, bool need_logits, bool ring, 
     return ready && shared_top8 && !need_logits && ring && fused && !refiner &&
            !history_bias && !residual && !hybrid && batch == 1 && depth >= 2 &&
            depth <= dspark_diet_p20a::kShortlistMaxDepth &&
-           dim == dspark_diet_p20a::kShortlistMaxDim && vocab == kVocabSize / kWorldSize;
+           dim == dspark_diet_p20a::kShortlistMaxDim && shards_per_rank(vocab) > 0;
 }
 
-inline constexpr size_t rank_bytes(int depth) noexcept {
-    return size_t(depth) * kLocal * sizeof(ShortlistCandI8);
+// One rank's part of the gather: [shard][depth][kLocal].
+inline constexpr size_t rank_bytes(int depth, int vocab) noexcept {
+    return size_t(shards_per_rank(vocab)) * size_t(depth) * kLocal * sizeof(ShortlistCandI8);
 }
 
 // Descending finite float, ascending token. Canonicalize signed zero.

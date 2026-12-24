@@ -561,11 +561,11 @@ static void test_residency_agreement_geometry_and_tp2_digests() {
     tp2::Tp2ExpertCacheDir dir4;
     CHECK(!dir4.init(four));
 
-    // The two TP=2 ranks compare these values at startup, so a new build must still agree with an old one. They were
-    // taken before TP=1 changed the shared code. A deliberate change of the caps or of the agreement moves them.
+    // The two TP=2 ranks compare these values at startup, so both nodes need builds that agree. A deliberate change of
+    // the caps or of the agreement moves them; the last one was version 2, which added the staging capacities.
     tp2::Tp2ExpertCacheDir def;
     CHECK(def.init(tp2::Tp2ExpertCacheConfig{}));
-    CHECK(def.startup_digest_u64() == 0xc05704381fea6bd6ULL);
+    CHECK(def.startup_digest_u64() == 0xf77202a85efe4b1dULL);
     CHECK(def.residency_agreement().world_size == 2u && def.residency_agreement().slab_split_slots == 112u);
 
     struct Golden {
@@ -575,9 +575,9 @@ static void test_residency_agreement_geometry_and_tp2_digests() {
     };
     constexpr auto kA = tp2::PoolBackingMode::HybridCudaMallocHostNuma;
     constexpr auto kB = tp2::PoolBackingMode::DirectHostNumaVmm;
-    for (const Golden& g : {Golden{kA, 252u, 0x0a07ec352b1ed0daULL}, Golden{kA, 265u, 0x459d501f29653f06ULL},
-                            Golden{kA, 267u, 0x13dfd633f04f92a1ULL}, Golden{kB, 252u, 0x9b9c8a2a8095580fULL},
-                            Golden{kB, 265u, 0xc4e3243b61cf7d7fULL}, Golden{kB, 267u, 0x5815f93d6fc0f798ULL}}) {
+    for (const Golden& g : {Golden{kA, 252u, 0x3cf858c4be1d2861ULL}, Golden{kA, 265u, 0x74668ee08d04e5adULL},
+                            Golden{kA, 267u, 0xbe313db675d2199eULL}, Golden{kB, 252u, 0xa50eedcc3bf19accULL},
+                            Golden{kB, 265u, 0xec17bc70f65d4114ULL}, Golden{kB, 267u, 0x08f041fa097e59f7ULL}}) {
         tp2::Tp2ExpertCacheConfig c{};
         uint32_t lo = 0u, hi = 0u;
         CHECK(sa::compute_stage_a_layer_caps(g.avg_cap, c.explicit_layer_caps, lo, hi));

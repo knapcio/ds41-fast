@@ -146,13 +146,16 @@ inline bool nvme_offload_active_locked(const ds41_engine_t* engine) noexcept {
 
 // Refresh DynamicKGovernor with deterministic lockstep runtime EWMA cold-miss rate
 // and binding min_layer_cap before selecting lossless speculative depth K (Rank 0).
+// `rt_split_row_limit`: larger batches leave the split decode path, so both planners price them higher.
 inline ds41::tp2::DynamicKDecision plan_nvme_offload_dynamic_k_step(
     ds41::tp2::DynamicKGovernor& gov,
     uint32_t active_reqs,
     uint32_t req_max_k,
     float rt_ewma_cold_miss_rate,
-    uint32_t rt_min_layer_cap
+    uint32_t rt_min_layer_cap,
+    uint32_t rt_split_row_limit
 ) noexcept {
+    gov.update_split_row_limit(rt_split_row_limit);
     if (rt_min_layer_cap >= ds41::tp2::kTopK) {
         gov.update_min_layer_cap(rt_min_layer_cap);
     }
@@ -185,10 +188,13 @@ inline void slice_nvme_offload_subpass_batch(
 // (`vote_all_ranks`, which tolerates a poisoned GPU ring via allow_ring_fault=true) so if EITHER
 // rank hits an NVMe io_uring EIO, short read, or doorbell watchdog timeout, BOTH ranks latch
 // terminal fault cleanly without hanging and never emit corrupt tokens (0-ULP fail-closed!).
+// `decode_step`: the forward pass has returned its tokens and may have queued the DSpark seed or the next draft behind
+// them. The vote must not wait for that work, or the host could not accept while it runs.
 inline bool nvme_offload_fault_vote_locked(
     ds41_engine_t* engine,
     bool fwd_ok,
-    bool advance_step_counter = true
+    bool advance_step_counter = true,
+    bool decode_step = false
 ) noexcept {
     if (!nvme_offload_active_locked(engine)) {
         return true;
@@ -198,7 +204,7 @@ inline bool nvme_offload_fault_vote_locked(
     bool all_ok = (local_fault == 0u);
     bool vote_ok = true;
     if (engine->cluster.is_active()) {
-        vote_ok = engine->tp4_runtime.vote_all_ranks(local_fault == 0u, &all_ok);
+        vote_ok = engine->tp4_runtime.vote_all_ranks(local_fault == 0u, &all_ok, /*work_queued=*/decode_step);
         if (vote_ok && all_ok && engine->cfg.rank == 0u) {
             engine->cluster.note_collective_sync();
         }
@@ -1027,6 +1033,7 @@ inline void abort_cluster_fatal_locked(ds41_engine_t* engine) noexcept {
         const bool preserve_gpu =
             (engine->use_tp4_runtime && engine->tp4_runtime.teardown_quarantined()) ||
             nvme_kv_gpu_sync_lost(engine->nvme_kv);
+        engine->tp4_runtime.release_tp2_ring_borrows(preserve_gpu); // before the ring slab goes away
         if (!engine->cluster.shutdown_and_close(false, preserve_gpu)) {
             if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
                 engine->tp4_runtime.mark_teardown_quarantined();

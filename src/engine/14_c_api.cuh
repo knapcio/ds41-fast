@@ -214,7 +214,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env();
         eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env();
         eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env();
-        eng->tree_policy = ds41::p36c::TreePolicy::from_env();
+        eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost);
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
         eng->c1_bayes_tree_ctrl.configure_priors(
             static_cast<float>(eng->static_spec_cost.base_step_ms),
@@ -988,6 +988,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
                 // NVMe bytes of one miss: 18 MiB at W=1, 9 MiB at W=2.
                 dk_cfg.expert_slot_bytes = tp_topo.offload.slot_bytes;
+                dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();
                 eng->tp2_dynamic_k.reset(dk_cfg);
                 if (rt_avg_cap > 0u && rt_min_cap >= ds41::tp2::kTopK) {
                     eng->tp2_dynamic_k.update_resident_caps(rt_avg_cap, rt_min_cap);
@@ -1020,6 +1021,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->c1_tree_cost_v2.tp2_priced = true;
                     eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
                     eng->static_spec_cost = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
+                    eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1
                     eng->c1_bayes_tree_ctrl.configure_priors(
                         static_cast<float>(eng->static_spec_cost.base_step_ms),
                         static_cast<float>(eng->static_spec_cost.per_row_ms),
@@ -1670,6 +1672,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             "[ds41_engine] rank=%u FATAL: paired_32k post-admission commit failed: %s\n",
                             cfg->rank, p32k_err.c_str());
                         eng->engram_store.close();
+                        eng->tp4_runtime.release_tp2_ring_borrows(eng->tp4_runtime.teardown_quarantined());
                         eng->cluster.shutdown_and_close(cfg->rank == 0);
                         return DS41_ERR_INTERNAL;
                     }
@@ -1924,10 +1927,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 static_cast<unsigned long long>(eng->startup_digest));
             if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
+                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
                     cfg->rank, cfg->world_size,
                     eng->tp2_dynamic_k.avg_resident_cap(),
                     eng->tp4_runtime.tp2_min_layer_cap(),
+                    eng->tp4_runtime.tp2_split_decode_row_limit(),
                     eng->tp2_dynamic_k_active ? 1 : 0,
                     eng->tp2_dynamic_k.knapsack_enabled() ? 1 : 0,
                     eng->tp2_dynamic_k.dead_rows_cfg().tau,
@@ -2078,6 +2082,8 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     if (ExternalEngramStore::global_tp2_nvme_arbiter() == engine->tp4_runtime.tp2_nvme_arbiter()) {
         ExternalEngramStore::set_global_tp2_nvme_arbiter(nullptr);
     }
+    // The NVMe proxy thread reports faults into the ring slab, which the cluster frees next.
+    engine->tp4_runtime.release_tp2_ring_borrows(gpu_quarantined);
     try {
         if (!engine->cluster.shutdown_and_close(engine->cfg.rank == 0 && !gpu_quarantined, gpu_quarantined)) {
             gpu_quarantined = true;

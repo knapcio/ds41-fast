@@ -87,7 +87,7 @@ static void test_geom_and_smem_budgets() {
         assert(p2.dspark_fast_moe);
         assert(p2.c1_t1);
         assert(ds41::tp::num_features_off(p2) == 8);
-        assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(3)) == 10);
+        assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(3)) == 11);
         assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(4)) == 0);
     }
     // Prefill P24A<1152> & W1W3_PIPE<1152> policy gates unlocked
