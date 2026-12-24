@@ -192,7 +192,7 @@ The first requests after a start are slower, because the experts they need are n
 - **Follow-up messages start slowly.** The engine computes the last 5,000 tokens or so of the conversation again, because it cannot continue directly from the end of the cached prompt as on two and four Sparks. In conversations of 2K, 13K and 45K tokens the first token of a short follow-up came after 6.9 to 7.5&nbsp;s at 2,200&nbsp;MHz.
 - **16 request slots** by default, instead of 64 on three or four Sparks.
 - **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
-- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done.
+- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done. To leave more room, for example for many long prompts and images at the same time, set `DS41_TP2_AVG_CAP` to a number: `auto` equals about `121` on a Spark without a desktop session, and each step down frees 720&nbsp;MiB.
 - **Not available on one Spark:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), `DS41_L20_CKPT` (three or four), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`.
 
 ## If the start fails
