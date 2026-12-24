@@ -127,7 +127,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 | Setting | Default on one Spark | What it does |
 | :--- | :--- | :--- |
-| `DS41_TP2_AVG_CAP` | `134` | Memory for experts, in places of 18&nbsp;MiB per layer. Compact places fit {{TP1_RESIDENT_AVG}} experts into it. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 7.5&nbsp;GiB for the KV cache, the Engram cache and buffers. If the value does not fit, the start stops and the message names one that does |
+| `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 7.5&nbsp;GiB for the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
 | `DS41_TP2_COMPACT_SLOTS` | `1` | Compact places. `0` keeps 18&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |

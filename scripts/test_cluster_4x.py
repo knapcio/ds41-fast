@@ -917,7 +917,7 @@ class LauncherTests(unittest.TestCase):
             for text in ("--world-size 2 ", "DS41_WORLD_SIZE=2 ", "DS41_MAX_SLOTS=16 ",
                          "DS41_KV_TOKENS=2097152 ", "DS41_MAX_MODEL_LEN=327680 ",
                          "DS41_ENGRAM_CACHE_MIB=384 ", "DS41_ENGRAM_SAFETY_FLOOR_MIB=3072 ",
-                         "DS41_TP2_AVG_CAP=252 ", "DS41_TP2_CUDA_GRAPH=1 ",
+                         "DS41_TP2_AVG_CAP=auto ", "DS41_TP2_CUDA_GRAPH=1 ",
                          "DS41_PREFIX_MICRO_CONT=1 ", "DS41_Z2B_MXFP8=0 ",
                          "MALLOC_ARENA_MAX=2 ", "MALLOC_MMAP_THRESHOLD_=131072 ",
                          "DS41_PACK_DIR=~/models/ds41-pack-tp2 "):
@@ -967,7 +967,7 @@ class LauncherTests(unittest.TestCase):
             for text in ("--world-size 1 ", "DS41_WORLD_SIZE=1 ", "DS41_MAX_SLOTS=16 ",
                          "DS41_KV_TOKENS=2097152 ", "DS41_MAX_MODEL_LEN=327680 ",
                          "DS41_ENGRAM_CACHE_MIB=384 ", "DS41_ENGRAM_SAFETY_FLOOR_MIB=3072 ",
-                         "DS41_TP2_AVG_CAP=134 ", "DS41_TP2_CUDA_GRAPH=1 ",
+                         "DS41_TP2_AVG_CAP=auto ", "DS41_TP2_CUDA_GRAPH=1 ",
                          "DS41_PREFIX_MICRO_CONT=1 ", "DS41_Z2B_MXFP8=0 ",
                          "MALLOC_ARENA_MAX=2 ", "MALLOC_MMAP_THRESHOLD_=131072 ",
                          "DS41_PACK_DIR=~/models/ds41-pack-tp1 "):
@@ -984,13 +984,13 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("rank1", out_stop)
 
     def test_expert_pool_size_setting(self):
-        for world, default in (("1", "134"), ("2", "252")):
+        for world in ("1", "2"):
             args = ("--world-size", world)
             for value in ("auto", "1", "267", "384"):
                 out = self.invoke(*args, config=f"DS41_ENV=(DS41_TP2_AVG_CAP={value})\n")
                 self.assertEqual(out.count(f"DS41_TP2_AVG_CAP={value} "), int(world))
                 self.assertEqual(out.count("DS41_TP2_AVG_CAP="), int(world))
-            self.assertEqual(self.invoke(*args).count(f"DS41_TP2_AVG_CAP={default} "), int(world))
+            self.assertEqual(self.invoke(*args).count("DS41_TP2_AVG_CAP=auto "), int(world))
             for bad in ("0", "385", "Auto", "-1", ""):
                 self.invoke(*args, config=f"DS41_ENV=(DS41_TP2_AVG_CAP={bad})\n", reject="must be auto or 1..384")
 

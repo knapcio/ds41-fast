@@ -307,10 +307,10 @@ env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
 env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-$DEF_ENGRAM_SAFETY_FLOOR_MIB}"
 if [[ "$WORLD_SIZE" == 3 ]]; then env_default DS41_ENABLE_TP3=1; fi # the engine refuses 3 ranks without it
 if nvme_offload_world; then
-  # Resident experts per layer that this launcher deploys with. The engine alone would plan 267 (TP=2) or 130 (TP=1),
-  # see NvmeOffloadSpec::default_avg_cap. DS41_TP2_* names apply to both rank counts. DS41_TP2_AVG_CAP=auto in
-  # DS41_ENV sizes the pool from the RAM that is free at boot instead.
-  if [[ "$WORLD_SIZE" == 2 ]]; then env_default DS41_TP2_AVG_CAP=252; else env_default DS41_TP2_AVG_CAP=134; fi
+  # Resident experts per layer: sized from the RAM that is free at boot. A fixed number that does not fit stops the
+  # start, and the engine alone would plan one (NvmeOffloadSpec::default_avg_cap). DS41_TP2_* names apply to both
+  # rank counts.
+  env_default DS41_TP2_AVG_CAP=auto
   env_default DS41_TP2_CUDA_GRAPH=1
   env_default DS41_PREFIX_MICRO_CONT=1
   env_default DS41_Z2B_MXFP8=0
@@ -456,7 +456,7 @@ validate_config() {
       DS41_ENGRAM_CACHE_MIB=*)
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
           || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
-      DS41_TP2_AVG_CAP=*) # the engine reads any other text as its own default, which needs more RAM than ours
+      DS41_TP2_AVG_CAP=*) # the engine reads any other text as its own fixed default
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} >= 1 && ${p#*=} <= 384 )); } \
           || die "DS41_TP2_AVG_CAP must be auto or 1..384" ;;
       DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*|DS41_Z2B_MXFP8=*)

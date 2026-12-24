@@ -163,7 +163,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 
 | Setting | Default on two Sparks | What it does |
 | :--- | :--- | :--- |
-| `DS41_TP2_AVG_CAP` | `252` | Memory for experts, in places of 9&nbsp;MiB per layer. Compact places fit 262 experts into it. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 7.5&nbsp;GiB for the KV cache, the Engram cache and buffers; both Sparks then agree on a number that fits on both. If the value does not fit, the start stops and the message names one that does |
+| `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 7.5&nbsp;GiB for the KV cache, the Engram cache and buffers; both Sparks agree on a number that fits on both. A number sets the average per layer in places of 9&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
 | `DS41_TP2_COMPACT_SLOTS` | `1` | Compact places. `0` keeps 9&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | Most experts to read ahead per layer, `1` to `4`, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
@@ -179,7 +179,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Places that each of the two prefill banks has for itself; it borrows 32 more from decoding. `32` gives waves of 64 experts for 432&nbsp;MiB more memory |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
 | `DS41_ENC_CQSP64` | `0` | `1` turns on sequence-parallel attention in the encoder layers, and with it a prefill path that runs 32K tokens layer by layer |
-| `DS41_OFFLOAD_EMBED` | `0` | `1` leaves `embed.weight` on the SSD, with 16,384 of its rows in RAM, and frees about 1.08&nbsp;GiB. Raise `DS41_TP2_AVG_CAP`, or use `auto`, to give that memory to experts |
+| `DS41_OFFLOAD_EMBED` | `0` | `1` leaves `embed.weight` on the SSD, with 16,384 of its rows in RAM, and frees about 1.08&nbsp;GiB. `DS41_TP2_AVG_CAP=auto` gives that memory to experts |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights only when an image arrives. `0` keeps them in RAM. `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) sets how long they stay |
 | `DS41_VISION` | `1` | `0` turns images off and saves a 211&nbsp;MiB workspace |

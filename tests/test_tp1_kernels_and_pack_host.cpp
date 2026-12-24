@@ -463,7 +463,7 @@ static void test_cluster_start_tp1_dry_run() {
     CHECK(out.find("1-node TP1") != std::string::npos);
     CHECK(out.find("--world-size 1 ") != std::string::npos);
     CHECK(out.find("DS41_WORLD_SIZE=1 ") != std::string::npos);
-    CHECK(out.find("DS41_TP2_AVG_CAP=134 ") != std::string::npos);
+    CHECK(out.find("DS41_TP2_AVG_CAP=auto ") != std::string::npos);
     CHECK(out.find("--bind 127.0.0.1:8199") != std::string::npos);
     CHECK(out.find("--peers") == std::string::npos);
     CHECK(out.find("--verbs") == std::string::npos);

@@ -172,13 +172,11 @@ struct ScopedAlignedBuf {
     }
 };
 
+// The path may be a symlink, as for the pack loader (open_pack_fd); the target has to be a regular file.
 bool open_regular_ro(const std::string& path, bool use_o_direct, ScopedFd& out_fd) noexcept {
     int base_flags = O_RDONLY;
 #if defined(O_CLOEXEC)
     base_flags |= O_CLOEXEC;
-#endif
-#if defined(O_NOFOLLOW)
-    base_flags |= O_NOFOLLOW;
 #endif
     int flags = base_flags;
 #if defined(__linux__) && defined(O_DIRECT)
