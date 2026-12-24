@@ -4,10 +4,10 @@
 #endif
 // The waves run over the hot set and the two cold banks. Scalar and tensor-core kernels cover both expert widths.
 //
-// Used with one chunk by run_nvme_offload_moe_routed, with two by the 32K layer-major encoder of two ranks, and with up
-// to eight by the one of a single rank (28c_tp1_layer_major.cuh). It takes the tails of up to four prompts as well
-// (ds41_tp2_tail_batch.hpp), but no caller has more than one ready. The routed W2 accumulates into the output in
-// canonical slot order over all waves, see ds41_tp2_prefill_wave_lm.cuh.
+// Used with one chunk by run_nvme_offload_moe_routed, with two by the 32K layer-major encoder of two ranks, with up to
+// eight by the one of a single rank (28c_tp1_layer_major.cuh), and with up to eight chunks or decoder tails of different
+// prompts by the shared pass (28d_shared_prefill.cuh). The routed W2 accumulates into the output in canonical slot order
+// over all waves, see ds41_tp2_prefill_wave_lm.cuh.
 
 // Ends a cross-layer read that nobody adopted. Must run before anything else writes to the banks, which
 // includes the demand staging of decode, and before a decode graph is captured or replayed. No-op without a read.

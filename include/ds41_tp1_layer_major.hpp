@@ -27,7 +27,6 @@ inline constexpr int kEncoderLayers     = 20;
 inline constexpr int kMaxSubchunks      = 8;
 inline constexpr int kDefaultSubchunks  = 4;
 inline constexpr int kFirstLender       = 35; // L35..L39 lend, the last layer first
-inline constexpr int kNumLenders        = kNumLayers - kFirstLender;
 // A chunk with this many rows or fewer at the end of the prompt leaves decoder rows to the chunk before it. Then that
 // chunk has to be the last one of its group, because only the last one runs decoder layers.
 inline constexpr int kDecoderTailRows   = prefix_resume::kCedExactTrapRows;
@@ -154,50 +153,72 @@ constexpr uint32_t lendable_slots(uint32_t cap, uint32_t pinned) noexcept {
     return free < cap / 2u ? free : cap / 2u;
 }
 
-// Places `frames` frames of `rows` rows. `lendable[l]` is the limit of layer l, 0 if it cannot lend. Every lender gives
-// about the same number of slots: the last slots of a layer hold its coldest experts at boot, so a small loan from each
-// layer costs less than a large one from few. No plan if the frames do not fit.
-inline Loan plan_loan(int frames, int rows, uint64_t slot_bytes, const std::array<uint32_t, kNumLayers>& lendable) {
-    if (frames < 1 || frames > kMaxSubchunks || rows <= 0 || slot_bytes == 0u) return {};
-    struct Piece { int frame, buffer; size_t bytes; };
-    std::vector<Piece> pieces;
+// Places byte ranges into the slots that the lenders give. `lendable[l]` is the limit of layer l, 0 if it cannot lend.
+// Every lender gives about the same number of slots: the last slots of a layer hold its coldest experts at boot, so a
+// small loan from each layer costs less than a large one from few. Layers before `first_lender` do not lend. False if the
+// ranges do not fit.
+inline bool place_ranges(const std::vector<size_t>& bytes, uint64_t slot_bytes,
+                         const std::array<uint32_t, kNumLayers>& lendable, int first_lender,
+                         std::array<uint32_t, kNumLayers>& slots, std::vector<Place>& at) {
+    slots.fill(0u);
+    at.assign(bytes.size(), Place{});
+    if (bytes.empty() || slot_bytes == 0u) return false;
+    std::vector<size_t> order(bytes.size());
     size_t total = 0u;
-    for (int f = 0; f < frames; ++f) {
-        for (int b = 0; b < kNumBuffers; ++b) {
-            if (!borrowed(f, b)) continue;
-            pieces.push_back({f, b, buffer_bytes(b, rows)});
-            total += pieces.back().bytes;
-        }
+    for (size_t i = 0u; i < bytes.size(); ++i) {
+        order[i] = i;
+        total += bytes[i];
     }
-    std::stable_sort(pieces.begin(), pieces.end(), [](const Piece& a, const Piece& b) { return a.bytes > b.bytes; });
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return bytes[a] > bytes[b]; });
 
     uint32_t most = 0u;
-    for (int l = kFirstLender; l < kNumLayers; ++l) most = std::max(most, lendable[static_cast<size_t>(l)]);
-    for (uint32_t quota = static_cast<uint32_t>(total / (slot_bytes * kNumLenders)) + 1u; quota <= most; ++quota) {
-        Loan loan{};
-        loan.frames = frames;
-        loan.rows   = rows;
+    for (int l = first_lender; l < kNumLayers; ++l) most = std::max(most, lendable[static_cast<size_t>(l)]);
+    const uint64_t lenders = static_cast<uint64_t>(kNumLayers - first_lender);
+    for (uint32_t quota = static_cast<uint32_t>(total / (slot_bytes * lenders)) + 1u; quota <= most; ++quota) {
         std::array<size_t, kNumLayers> used{};
         bool ok = true;
-        for (const Piece& p : pieces) {
+        for (const size_t i : order) {
             int l = kNumLayers - 1;
-            while (l >= kFirstLender && used[static_cast<size_t>(l)] + p.bytes >
+            while (l >= first_lender && used[static_cast<size_t>(l)] + bytes[i] >
                                             std::min(quota, lendable[static_cast<size_t>(l)]) * slot_bytes) --l;
-            if (l < kFirstLender) {
+            if (l < first_lender) {
                 ok = false;
                 break;
             }
-            loan.at[static_cast<size_t>(p.frame)][static_cast<size_t>(p.buffer)] = {l, used[static_cast<size_t>(l)]};
-            used[static_cast<size_t>(l)] += p.bytes;
+            at[i] = {l, used[static_cast<size_t>(l)]};
+            used[static_cast<size_t>(l)] += bytes[i];
         }
         if (!ok) continue;
-        for (int l = kFirstLender; l < kNumLayers; ++l) {
-            loan.slots[static_cast<size_t>(l)] =
+        for (int l = first_lender; l < kNumLayers; ++l) {
+            slots[static_cast<size_t>(l)] =
                 static_cast<uint32_t>((used[static_cast<size_t>(l)] + slot_bytes - 1u) / slot_bytes);
         }
-        return loan;
+        return true;
     }
-    return {};
+    return false;
+}
+
+// Places `frames` frames of `rows` rows. No plan if the frames do not fit.
+inline Loan plan_loan(int frames, int rows, uint64_t slot_bytes, const std::array<uint32_t, kNumLayers>& lendable) {
+    if (frames < 1 || frames > kMaxSubchunks || rows <= 0) return {};
+    std::vector<size_t> bytes;
+    std::vector<std::array<int, 2>> piece; // frame, buffer
+    for (int f = 0; f < frames; ++f) {
+        for (int b = 0; b < kNumBuffers; ++b) {
+            if (!borrowed(f, b)) continue;
+            bytes.push_back(buffer_bytes(b, rows));
+            piece.push_back({f, b});
+        }
+    }
+    Loan loan{};
+    std::vector<Place> at;
+    if (!place_ranges(bytes, slot_bytes, lendable, kFirstLender, loan.slots, at)) return {};
+    loan.frames = frames;
+    loan.rows   = rows;
+    for (size_t i = 0u; i < piece.size(); ++i) {
+        loan.at[static_cast<size_t>(piece[i][0])][static_cast<size_t>(piece[i][1])] = at[i];
+    }
+    return loan;
 }
 
 // The largest loan of at most `max_subs` frames, empty below two.

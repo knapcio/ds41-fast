@@ -67,10 +67,10 @@ bool Ds41Tp4Runtime::tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const ui
 
 // Slots that each layer may lend now. Only contiguous cudaMalloc slabs lend: the display carve-out has its own memory
 // attributes, and mode B slots are registered host memory.
-std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable() const noexcept {
+std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable(int first_lender) const noexcept {
     std::array<uint32_t, kNumLayers> n{};
     if (!nvme_offload_active_ || tp2_pool_backing_.mode != ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) return n;
-    for (int l = ds41::tp1_lm::kFirstLender; l < kNumLayers; ++l) {
+    for (int l = first_lender; l < kNumLayers; ++l) {
         const auto i = static_cast<size_t>(l);
         if (tp2_resident_cuda_ptrs_[i] == nullptr || tp2_resident_from_carveout_[i]) continue;
         const auto& dir = tp2_cache_dir_.layer(static_cast<uint32_t>(l));

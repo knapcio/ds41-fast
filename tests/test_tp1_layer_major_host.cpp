@@ -289,7 +289,7 @@ public:
         for (const auto& [p, n] : buffers_) munmap(p, n);
     }
 
-    std::array<uint32_t, kNumLayers> tp1_lm_lendable() const noexcept;
+    std::array<uint32_t, kNumLayers> tp1_lm_lendable(int first_lender = ds41::tp1_lm::kFirstLender) const noexcept;
     int  tp1_layer_major_subchunks(int chunk_rows) const;
     const char* tp1_lm_reject_reason(const int32_t*, const int32_t*, const tp1_lm::Group&, const ForwardOutput*, uint32_t) const;
     bool tp1_lm_keep_expert_input(const uint8_t*, const uint8_t*, int, bool, std::string*);

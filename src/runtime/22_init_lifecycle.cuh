@@ -2375,6 +2375,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_residency_digest_u64_    = 0ULL;
     tp2_step_id_                 = 1ULL;
     tp1_lm_subs_                 = 0;
+    share_max_parts_             = 0;
     tp2_carveout_resident_bytes_ = 0ULL;
     tp2_resident_cuda_ptrs_.fill(nullptr);
     tp2_resident_from_carveout_.fill(false);
@@ -2451,9 +2452,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (!resolve_tp2_compact_slots(is_mode_a, compact_slots, err_out)) {
         return false;
     }
-    // Before the budget: tp2_sweep_max_rows() depends on it. The layer-major encoder borrows its memory from the
-    // contiguous slabs of mode A.
-    tp1_lm_subs_ = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
+    // Before the budget: tp2_sweep_max_rows() depends on them. The layer-major encoder and the shared pass borrow their
+    // memory from the contiguous slabs of mode A.
+    tp1_lm_subs_     = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
+    share_max_parts_ = is_mode_a ? ds41::shared_prefill::max_parts_from_env(weights_->world_size()) : 0;
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
         tp2_pool_mode_, std::getenv("DS41_TP2_STAGING_SLOTS"), weights_->world_size());
