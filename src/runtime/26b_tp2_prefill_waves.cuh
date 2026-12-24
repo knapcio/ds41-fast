@@ -464,6 +464,11 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     }
 
     const bool stream = tp2_pf_stream_.ready();
+    if (wl::test_prefill_read_fault(weights_->rank(), layer, rows)) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_TEST_PREFILL_READ_FAULT: a read fails now\n", weights_->rank());
+        if (stream) tp2_pf_stream_.fail_next_read();
+        else        tp2_prefill_uring_.force_fault(ds41::tp2::NvmeFaultCode::IoError);
+    }
     const auto cold_slot = [&](int bank, uint16_t e) -> const uint8_t* {
         return stream ? tp2_pf_stream_.slot_ptr(layer, e) : tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(bank), e);
     };

@@ -84,7 +84,7 @@ public:
         layer_ = -1;
         in_flight_ = 0u;
         launched_ = done_ = 0ULL;
-        failed_ = stop_ = false;
+        failed_ = stop_ = fail_next_ = false;
         stats_ = Stats{};
         if (own_thread) thread_ = std::thread([this] { run(); });
         return true;
@@ -258,6 +258,12 @@ public:
         }
     }
 
+    // Test hook: the next request that lands counts as failed.
+    void fail_next_read() {
+        std::lock_guard<std::mutex> lk(mu_);
+        fail_next_ = true;
+    }
+
     // One round of the reader without its thread, for host tests.
     void pump() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -364,7 +370,7 @@ private:
             --in_flight_;
             State& s = slots_[r.slot_tag];
             s.landed += r.bytes;
-            if (!r.ok) failed_ = true;
+            if (!r.ok || fail_next_) failed_ = true;
             if (s.landed == cfg_.slot_bytes) {
                 ++stats_.read;
                 if (s.drop) s = State{};
@@ -450,7 +456,7 @@ private:
     int                       layer_ = -1;
     uint32_t                  in_flight_ = 0u;
     uint64_t                  launched_ = 0ULL, done_ = 0ULL;
-    bool                      failed_ = false, stop_ = false, arbiter_busy_ = false;
+    bool                      failed_ = false, stop_ = false, fail_next_ = false, arbiter_busy_ = false;
     Stats                     stats_{};
 };
 

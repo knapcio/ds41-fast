@@ -258,6 +258,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` | `4` | value | Most chunks per read, `2` to `8`: `4` = 64K tokens with chunks of 16K, or 32K with chunks of 8K. Four chunks borrow about 3.6 GiB of expert slots at 16K and 1.8 GiB at 8K; if the layers cannot lend that much, fewer chunks go together, for example 5 instead of `8` chunks of 16K with 130 slots per layer. New requests wait until all chunks of a read are done |
 | `DS41_TP2_PROFILE_NVME` | `0` | test only | TP2 NVMe proxy and prefill sweep timing summary |
 | `DS41_PREFILL_WAVE_TRACE` | `0` | test only | One and two nodes: a file for the timeline of the expert waves of each prefill chunk |
+| `DS41_TEST_PREFILL_READ_FAULT` | `0` | test only | `<rank>,<rows>`: one expert read of that rank fails in the middle of the first prefill chunk with that many rows |
 | `DS41_PREFILL_STREAM` | `0` | opt-in | One and two nodes: the experts that a prefill reads from the SSD come as one stream instead of bank by bank |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |

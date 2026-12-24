@@ -215,9 +215,10 @@ void a_right_guess_is_read_once() {
 }
 
 void a_failed_read_ends_the_sweep() {
-    for (const bool thread : {false, true}) {
+    for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
         Rig rig(8u, 5u, thread);
-        rig.drive->fail_after.store(5);
+        if (hook) rig.stream.fail_next_read();
+        else      rig.drive->fail_after.store(5);
         rig.stream.begin_layer(0, {1, 2, 3, 4, 5, 6});
         uint32_t n = 1u;
         for (size_t at = 0u; at < 6u && n > 0u; at += n) {

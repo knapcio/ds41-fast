@@ -368,6 +368,18 @@ inline AscendingEidWavePlan plan_ascending_eid_waves(
     return plan;
 }
 
+// DS41_TEST_PREFILL_READ_FAULT=<rank>,<rows>: a test. One expert read of that rank fails in layer 10 of the first prefill
+// chunk with that many rows or more, as if the drive had reported an error.
+inline bool test_prefill_read_fault(int rank, int layer, int rows) noexcept {
+    static const char* const raw = std::getenv("DS41_TEST_PREFILL_READ_FAULT");
+    static bool armed = raw != nullptr && raw[0] != '\0';
+    int want_rank = -1, want_rows = 0;
+    if (!armed || layer != 10 || std::sscanf(raw, "%d,%d", &want_rank, &want_rows) != 2) return false;
+    if (rank != want_rank || want_rows < 1 || rows < want_rows) return false;
+    armed = false;
+    return true;
+}
+
 // One wave over [e_lo, e_hi) that reads only what it uses.
 inline AscendingEidWave make_eid_wave(const std::array<bool, kNumExperts>& is_resident,
                                       const std::array<bool, kNumExperts>& active, int idx, int e_lo, int e_hi) {
