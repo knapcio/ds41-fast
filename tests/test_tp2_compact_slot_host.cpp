@@ -590,7 +590,15 @@ void test_slot_parts(const CompactSlotLayout& l) {
             CHECK(sp::tp2_promote_w13_early_host(db, 9ULL, 0u, sp::kTp2FaultNone, 2u, blob.size(), pool_used) == 0u);
             CHECK(sp::tp2_promote_w13_early_host(db, 9ULL, 1u, sp::kTp2FaultNone, 2u, blob.size(), pool_used) ==
                   (announced ? 1u : 0u));
-            CHECK(hot[4] == nullptr && cold[4] != nullptr && db.promo_done_seq == 0ULL);
+            CHECK(db.promo_done_seq == 0ULL && staging == first);
+            // Announced: W1/W3 are there and the W2 weights are not. Otherwise the slot is untouched.
+            const auto untouched = [&](size_t from, size_t to) {
+                return std::all_of(halves.begin() + static_cast<std::ptrdiff_t>(from), halves.begin() + static_cast<std::ptrdiff_t>(to),
+                                   [](uint8_t b) { return b == 0xEEu; });
+            };
+            CHECK(untouched(w2_at, w2_at + static_cast<size_t>(l.raw.w2_bytes)));
+            CHECK(announced ? std::equal(halves.begin(), halves.begin() + static_cast<std::ptrdiff_t>(l.off_w2), blob.begin())
+                            : untouched(0u, bytes));
             staging          = announced ? second : blob;
             db.out_promo_seq = 9ULL;
             const auto res = sp::tp2_promote_and_discard_host(

@@ -4275,6 +4275,11 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     const Tp2EarlyPromote& early = Tp2EarlyPromote{}
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
+    // Unlike the waits, the early promotion has no fallback for a missing word.
+    if (early.grid_ctas > 0 && (doorbell == nullptr || d_req_seq_state == nullptr || d_wait_required == nullptr ||
+                                d_fault_out == nullptr || early.d_barrier_ctr == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
     const bool use_dev_tbl = (d_cold_eids != nullptr && d_cold_active_ptrs != nullptr);
     const uint8_t* const* const compute_ptrs = use_dev_tbl

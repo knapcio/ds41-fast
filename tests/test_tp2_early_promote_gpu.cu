@@ -1,9 +1,11 @@
 // tests/test_tp2_early_promote_gpu.cu - DS41_TP2_EARLY_PROMOTE on one GB10, for the expert widths of one and two ranks.
 //
 // 1. Early kernel + promotion kernel write the bytes that the promotion kernel writes alone, into raw and compact slots.
-//    The W2 block of the staging slots arrives only after the early kernel is done, so a read of it would show.
+//    The W2 block of the staging slots and both completion words arrive only after the early kernel is done. The W2
+//    part of the resident slots is checked in between.
 // 2. Without the word of the proxy (`early_promo_seq`) the early kernel writes nothing and the promotion writes all.
 // 3. A fault keeps both from publishing.
+// 4. The launcher refuses the early kernel without one of the words it reads.
 // Then the times of the two halves, per expert, for several grids.
 //
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
@@ -85,7 +87,7 @@ struct Rig {
         const int32_t  nc  = kExperts;
         db->out_num_promotions = kExperts;
         if (early_word) db->early_promo_seq = seq;
-        db->w13_done_seq = db->done_seq = db->out_promo_seq = seq;
+        db->w13_done_seq = seq; // W2 is still on its way, see w2_done()
         CHECK_CUDA(cudaMemcpy(d_req, &seq, 8, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_wait, &one, 4, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_eids, eids, sizeof(eids), cudaMemcpyHostToDevice));
@@ -97,9 +99,22 @@ struct Rig {
         const size_t off_w2 = l.raw.off_w2, off = w2 ? off_w2 : 0, n = w2 ? slot - off_w2 : off_w2;
         for (int e = 0; e < kExperts; ++e) std::memcpy(staging + e * slot + off, blobs + e * slot + off, n);
     }
+    void w2_done(uint64_t seq) { db->out_promo_seq = db->done_seq = seq; }
     void early(int grid) {
         sp::rt_tp2_promote_w13_early_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_fault, d_ctr, kLayer, slot);
         CHECK_CUDA(cudaGetLastError());
+    }
+    // The launcher refuses the early half without one of the words it needs, before it launches anything.
+    void check_launcher_refuses() {
+        for (int missing = 0; missing < 5; ++missing) {
+            const auto has = [&](int i, auto* p) { return i == missing ? nullptr : p; };
+            CHECK(sp::launch_tp2_decode_phase_b_cold_pipelined(
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_nc, cold, nullptr, nullptr,
+                      nullptr, nullptr, has(0, db), has(1, d_req), has(2, d_wait), has(3, d_fault), 1, 4096,
+                      slot == 9437184u ? 1152 : 2304, 48, s, 1000u, nullptr, nullptr, nullptr,
+                      {has(4, d_ctr), kLayer, slot, 16}) == cudaErrorInvalidValue);
+            CHECK(cudaStreamQuery(s) == cudaSuccess);
+        }
     }
     void promote(int grid, bool early_w13) {
         CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(db, d_req, d_wait, d_fault, hot, cold, d_ctr, kLayer, s, slot,
@@ -119,6 +134,19 @@ struct Rig {
     bool published(uint64_t seq) {
         for (int e = 0; e < kExperts; ++e) if (hot[40 + e] != ref(e) || cold[40 + e] != nullptr) return false;
         return db->promo_done_seq == seq && db->fault == 0u;
+    }
+    // After the early half: W2 and its scales are as before the launch.
+    void check_w2_untouched(const std::vector<uint8_t>& got) {
+        const auto same = [](const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i] != 0xEE) return false; return true; };
+        for (int e = 0; e < kExperts; ++e) {
+            const uint8_t* const g = got.data() + e * stride;
+            if (!compact) { CHECK(same(g + l.raw.off_w2, slot - l.raw.off_w2)); continue; }
+            CHECK(same(g + l.off_w2, l.raw.w2_bytes));
+            for (uint32_t r = 2u * l.rows_w13; r < l.scale_rows(); ++r) {
+                const SlotScaleRow at = locate_slot_scale_row(l, r);
+                CHECK(same(g + l.off_s1 + at.packed, 1u + (at.blocks + 3u) / 4u));
+            }
+        }
     }
     // Reads every scale row and weight back, so that the order in which wide rows took their place does not matter.
     void check_slots(const std::vector<uint8_t>& got) {
@@ -148,9 +176,11 @@ int main() {
     for (const int inter : {1152, 2304}) {
         for (const bool compact : {false, true}) {
             Rig r(inter, compact);
+            CHECK_CUDA(cudaStreamSynchronize(r.s));
+            r.check_launcher_refuses();
             for (const int grid : {1, 16, 48}) {
                 // The whole slot in one go.
-                r.arm(5, false); r.land(false); r.land(true);
+                r.arm(5, false); r.land(false); r.land(true); r.w2_done(5);
                 r.promote(grid, false);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 CHECK(r.published(5) && r.counters_clear());
@@ -161,8 +191,10 @@ int main() {
                 r.early(grid);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 CHECK(r.db->promo_done_seq == 0u && r.hot[40] == nullptr && r.cold[40] != nullptr);
-                std::memset(r.staging, 0xA5, r.l.raw.off_w2); // expert 0: the second half must not read W13 again
-                r.land(true);
+                r.check_w2_untouched(r.slots());
+                // The second half must not read W13 again.
+                for (int e = 0; e < kExperts; ++e) std::memset(r.staging + e * r.slot, 0xA5, r.l.raw.off_w2);
+                r.land(true); r.w2_done(6);
                 r.promote(grid, true);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 CHECK(r.published(6) && r.counters_clear());
@@ -172,6 +204,7 @@ int main() {
                 r.early(grid);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 for (uint8_t b : r.slots()) CHECK(b == 0xEE);
+                r.w2_done(7);
                 r.promote(grid, true);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 CHECK(r.published(7) && r.counters_clear());
@@ -191,13 +224,13 @@ int main() {
                 double whole = 0, early = 0, late = 0;
                 constexpr int kReps = 20;
                 for (int i = -2; i < kReps; ++i) {
-                    r.arm(9, false);
+                    r.arm(9, false); r.w2_done(9);
                     CHECK_CUDA(cudaEventRecord(ev[0], r.s));
                     r.promote(grid, false);
                     CHECK_CUDA(cudaEventRecord(ev[1], r.s));
                     CHECK_CUDA(cudaStreamSynchronize(r.s));
                     if (i >= 0) whole += ms(ev[0], ev[1]);
-                    r.arm(9, true);
+                    r.arm(9, true); r.w2_done(9);
                     CHECK_CUDA(cudaEventRecord(ev[0], r.s));
                     r.early(grid);
                     CHECK_CUDA(cudaEventRecord(ev[1], r.s));
