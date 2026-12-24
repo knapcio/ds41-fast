@@ -110,12 +110,13 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## How it works
 
-- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 18&nbsp;MiB, all of them 270&nbsp;GiB. RAM holds {{TP1_RESIDENT_AVG}} experts per layer on average, between {{TP1_RESIDENT_MIN}} and {{TP1_RESIDENT_MAX}}: layers that spread their work over more experts get more places. The most used experts stay in RAM, and the others are replaced as requests change.
+- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 18&nbsp;MiB on the SSD, all of them 270&nbsp;GiB. RAM holds {{TP1_RESIDENT_AVG}} experts per layer on average, between {{TP1_RESIDENT_MIN}} and {{TP1_RESIDENT_MAX}}: layers that spread their work over more experts get more places. The most used experts stay in RAM, and the others are replaced as requests change.
+- **Compact places.** In RAM an expert takes 17.262&nbsp;MiB instead of 18, so more of them fit into the same memory. The result has the same bits. The [TP=2 page](tp2.md#how-it-works) explains the format.
 - **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. The experts file is only read, never written.
 - **Read-ahead.** While a layer waits for its own experts, the GPU asks the router of the next layer which experts it will probably pick. Those reads start as soon as the drive is free. A wrong guess costs a read and nothing else.
-- **Long prompts.** Prefill runs in chunks of 16,384 tokens. Within a chunk, each layer reads its missing experts once, in waves, and computes one wave while the next one is read. A long prompt therefore costs far fewer reads per token than decoding.
-- **Drafts.** Speculative decoding verifies several drafted tokens at once. More tokens need more experts, so the engine makes drafts shorter when many experts are missing, and longer when most are in RAM.
-- **More memory for experts.** `embed.weight` stays on the SSD, with 16,384 of its rows in RAM, which frees about 1.08&nbsp;GiB. The vision weights are loaded when an image arrives and dropped after 60&nbsp;s without one. On a Spark without a desktop session, the engine also uses 1,968&nbsp;MiB of display memory that Linux does not count as RAM. If that memory is not available, the log says why, and the engine starts without it.
+- **Long prompts.** Prefill runs in chunks of 16,384 tokens. For each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next one is read. A long prompt therefore costs far fewer reads per token than decoding. Up to four chunks of one prompt go through the first 20 layers together and share these reads, so a 64K prompt reads the missing experts of those layers once instead of four times. They do so only while no other request is generating.
+- **Drafts.** Speculative decoding verifies several drafted tokens at once. More tokens need more experts, so the engine makes drafts shorter when many experts are missing, and longer when most are in RAM. With one active request it can also drop the last drafts in the middle of a pass: when reading the experts they need from the SSD costs more than their chance of being accepted is worth ("cold shield").
+- **More memory for experts.** `embed.weight` stays on the SSD, with 16,384 of its rows in RAM, which frees about 1.08&nbsp;GiB. The draft model uses the LM head (the last matrix, which scores the next token) of the main model and keeps no copy of its own, which saves 562&nbsp;MiB. The vision weights are loaded when an image arrives and dropped after 60&nbsp;s without one. On a Spark without a desktop session, the engine also uses 1,968&nbsp;MiB of display memory that Linux does not count as RAM. If that memory is not available, the log says why, and the engine starts without it.
 - **Same output.** Which experts are in RAM decides how fast a token comes, never which token. The weights are the original ones, and a request gives the same output alone or next to others. The output is not expected to match that of two, three or four Sparks bit for bit, because each of them adds up a different number of partial sums.
 
 The [Engram tables](architecture.md) are read from the SSD in every topology. Here the cache for them is small, 384&nbsp;MiB or less.
@@ -126,34 +127,30 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 | Setting | Default on one Spark | What it does |
 | :--- | :--- | :--- |
-| `DS41_TP2_AVG_CAP` | `{{DEFAULT_TP1_AVG_CAP}}` | Memory for experts, in places of 18&nbsp;MiB per layer. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 6.5&nbsp;GiB. If the value does not fit, the start stops and the message names one that does |
-| `DS41_TP2_SCALE_HYB` | `{{DEFAULT_TP1_SCALE_HYB}}` | Compact places for the experts in RAM, so that more fit into the same memory |
+| `DS41_TP2_AVG_CAP` | `134` | Memory for experts, in places of 18&nbsp;MiB per layer. Compact places fit {{TP1_RESIDENT_AVG}} experts into it. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 7.5&nbsp;GiB for the KV cache, the Engram cache and buffers. If the value does not fit, the start stops and the message names one that does |
+| `DS41_TP2_COMPACT_SLOTS` | `1` | Compact places. `0` keeps 18&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |
-| `DS41_OFFLOAD_ROUTER_PRED_K` | `{{DEFAULT_TP1_ROUTER_PRED_K}}` | Most experts to read ahead per layer. Each takes 36&nbsp;MiB of memory |
+| `DS41_OFFLOAD_ROUTER_PRED_K` | `5` | Most experts to read ahead per layer, `1` to `6`. Each takes 36&nbsp;MiB of memory |
 | `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |
 | `DS41_TP2_DK_MIN_K` | `0` | Shortest draft with one or two active requests. `0` lets the engine skip drafts when they do not pay |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops late drafts that are unlikely to be used: below a probability of 0.20, more when many experts are missing. A number from `0` to `0.99` fixes the limit, `0` keeps all drafts |
+| `DS41_TP2_COLD_SHIELD` | `1` | The cold shield described above. It changes the speed, never the output. `0` turns it off. `DS41_TP2_COLD_SHIELD_TAU` (`0.32`) sets how early it cuts: a higher value cuts more, `0` never cuts |
 | `DS41_COPY_FIRST` | `1` | Drafts from the text of the conversation when the answer repeats it, without running the draft model |
 | `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |
-| `DS41_PREFILL_CHUNK` | `16384` | Tokens per prefill chunk. Every chunk reads the missing experts again, so smaller chunks make long prompts slower. If memory is short at the start, the engine uses `8192` and logs a warning |
+| `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model takes its exact scores from the LM head of the main model. `0` keeps a packed INT8 copy for that, which needs 562&nbsp;MiB more. The output is the same. With three or four Sparks the default is `0` |
+| `DS41_PREFILL_CHUNK` | `16384` | Tokens per prefill chunk. Smaller chunks read the missing experts more often, which makes long prompts slower. If memory is short at the start, the engine uses `8192` and logs a warning |
+| `DS41_TP1_LAYER_MAJOR` | `1` | Lets the chunks of a long prompt share their reads in the first 20 layers. `0` runs chunk by chunk, with the same output bits. `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` (`4`) sets how many chunks go together, `2` to `8`. [More about both](tuning.md#shipped-defaults) |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
 | `DS41_OFFLOAD_EMBED` | `1` | Leaves `embed.weight` on the SSD. `0` keeps it in RAM |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights only when an image arrives. `0` keeps them in RAM. `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) sets how long they stay |
 | `DS41_VISION` | `1` | `0` turns images off and saves a 211&nbsp;MiB workspace |
-| `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables. `auto` uses at most 384&nbsp;MiB. The cache never takes more than `DS41_ENGRAM_SAFETY_FLOOR_MIB` (`3072`) leaves free, so it can end up smaller. The log shows the final size |
-| `DS41_MIN_FREE_MIB` | `3072` | The launcher does not start, and its watchdog stops the engine, below this much free memory |
+| `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables. `auto` uses at most 384&nbsp;MiB. It ends up smaller if less than `DS41_ENGRAM_SAFETY_FLOOR_MIB` (`3072`) or `DS41_MIN_FREE_MIB` + 512 would stay free; the higher one counts. The log shows the final size |
+| `DS41_MIN_FREE_MIB` | `3072` | The launcher does not start, and its watchdog stops the engine, below this much free memory. The engine itself gets a limit 512&nbsp;MiB higher, so the KV cache stops growing before the watchdog acts |
 
 `DS41_PORT`, `DS41_MAX_SLOTS`, `DS41_KV_TOKENS`, `DS41_MAX_MODEL_LEN`, `DS41_VISION` and `DS41_MIN_FREE_MIB` are lines of their own in `cluster.conf`. All others go into the `DS41_ENV=(...)` array, which must stay on one line. Change one setting at a time and compare with your own prompts. [tuning.md](tuning.md) lists the settings that all topologies share.
-
-<!-- v0.19.0, STILL BEING MERGED. Update this page when each item lands, then delete this comment:
-     1. Compact scale slots on one node: fill DEFAULT_TP1_SCALE_HYB, DEFAULT_TP1_AVG_CAP and TP1_RESIDENT_AVG / _MIN / _MAX.
-     2. Dropping the redundant draft-head copy on one node: check the DS41_DSPARK_HEAD_G16 row, and mention it in "More memory for experts".
-     3. "Cold shield" tail abort: add its switch to the table and one sentence to "Drafts".
-     4. Wider next-layer read-ahead: fill DEFAULT_TP1_ROUTER_PRED_K; check "36 MiB" and "Read-ahead".
-     5. 32K/64K layer-major prefill on one node: add its switch to the table; update "Long prompts" and check DS41_PREFILL_CHUNK. -->
 
 ## Results
 
@@ -191,7 +188,7 @@ The first requests after a start are slower, because the experts they need are n
 - **Speed depends on the SSD and on the text.** A new topic needs other experts, so speed drops for a while and then recovers. Many requests on different topics compete for the same places in RAM.
 - **16 request slots** by default, instead of 64 on three or four Sparks.
 - **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
-- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. Do not start other large programs next to it.
+- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it.
 - **Not available on one Spark:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), `DS41_L20_CKPT` (three or four), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`.
 
 ## If the start fails

@@ -37,19 +37,34 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot. With two Sparks, both keep the same experts, and the start checks that.
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
-  - **Compact places on two Sparks** (`DS41_TP2_SCALE_HYB=1`): an expert takes 8.629 instead of 9&nbsp;MiB in RAM, so the default setting of `252` holds 262 experts per layer. Same output bits.
-  - **Read-ahead for the next layer:** one Spark asks the router of the next layer (`DS41_OFFLOAD_ROUTER_PRED=1`), two Sparks guess from past requests (`DS41_TP2_LOOKAHEAD_MAX`).
-- **Prefill (one and two Sparks):** a layer reads its missing experts once per chunk, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`). The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
-- **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`), and repeated text is drafted without the draft model (`DS41_COPY_FIRST=1`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake.
+  - **Compact places** (`DS41_TP2_COMPACT_SLOTS=1`): in RAM an expert takes 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two. The default settings of `134` and `252` therefore hold {{TP1_RESIDENT_AVG}} and 262 experts per layer. Same output bits.
+  - **Read-ahead for the next layer:** one Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there.
+- **Prefill (one and two Sparks):** for each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`). The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
+- **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) and prompts next to a request that is generating run as before. Measured on one Spark:
+
+  | Prompt | Chunk by chunk | Shared reads |
+  | :--- | ---: | ---: |
+  | Repeated benchmark prompt, 32K | 2,049&nbsp;tok/s | 2,395&nbsp;tok/s |
+  | Repeated benchmark prompt, 64K | 3,102&nbsp;tok/s | 3,442&nbsp;tok/s |
+  | Repeated benchmark prompt, 128K | 3,692&nbsp;tok/s | 3,864&nbsp;tok/s |
+  | Ordinary text, 31,470 tokens | 1,259&nbsp;tok/s | 1,561&nbsp;tok/s |
+
+- **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`), and repeated text is drafted without the draft model (`DS41_COPY_FIRST=1`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake. With one active request, the engine can also drop the last drafts in the middle of a pass when the experts they need cost too many reads ("cold shield", `DS41_TP2_COLD_SHIELD`, on with one Spark, opt-in with two). The output stays the same. {{COLD_SHIELD_EFFECT}}
 - **More memory for experts (one and two Sparks):**
+  - The draft model uses the LM head of the main model instead of a copy of its own, which saves 562&nbsp;MiB on one Spark and 281&nbsp;MiB per Spark on two (`DS41_DSPARK_HEAD_G16`, `DS41_DSPARK_HEAD_BF16_REFINE`). Both are opt-in with three and four Sparks.
   - 1,968&nbsp;MiB of display memory outside Linux RAM on a Spark without a desktop session (`DS41_GB10_DISPLAY_CARVEOUT=1`). Without it the engine starts as usual.
   - Vision weights are loaded when an image arrives and dropped after 60&nbsp;s (`DS41_TP2_VISION_OFFLOAD=1`, `DS41_VISION_IDLE_UNLOAD_SEC`).
   - `embed.weight` stays on the SSD with 16,384 rows in RAM, which frees 1,102.5&nbsp;MiB (`DS41_OFFLOAD_EMBED`, on with one Spark, opt-in with two).
 - **Tools:** `scripts/fleet-doctor.py` checks a node and its pack before a start, `scripts/memguard.sh` is a memory watchdog for use without the launcher, and `scripts/seccomp-io-uring.json` allows `io_uring` in a Docker container.
 - **Tests:** `make test-tp1` and `make test-tp2` run the host tests of the new modes. `make test-tp2-shard-oracle-gpu` and `make test-tp2-prefill-waves-gpu` run on one Spark without a pack.
 
+### Fixes (any number of Sparks)
+
+- The server now appends to its log. Before, it could write over the `WATCHDOG_KILL` line, which says that the watchdog stopped the server because memory ran low.
+
 ### Fixes (one and two Sparks with NVMe offload)
 
+- The KV cache could grow until the watchdog stopped the server. The launcher now gives the engine a memory floor 512&nbsp;MiB above `DS41_MIN_FREE_MIB`, so the KV cache stops growing first. `DS41_TP2_AVG_CAP=auto` leaves 7.5 instead of 6.5&nbsp;GiB before the KV and Engram caches are allocated.
 - `DS41_TP2_AVG_CAP=auto` on two Sparks: the ranks now agree on a slot count that fits on both. The smaller of the two own counts could need more RAM on the other rank, because fewer slots can fill the display carve-out worse. Update both nodes together.
 - The 4-way Engram row cache no longer grows past the RAM that the safety floor leaves, and below 64 MiB the sharded cache is used instead. The startup log shows the final size.
 - With two or more active requests, a step plan without drafts now lets one request draft one token every 16 steps, so speculation comes back when drafts are accepted again.
@@ -57,20 +72,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 ### Diagnostics
 
-- **Issue [#61](https://github.com/knapcio/ds41-fast/issues/61), reported by `@zhengzhanpeng`:** the cause is not found. v0.19.0 only improves the diagnostics: every rank logs the first ring fault and its code when the ring is poisoned. `DS41_PREFILL_PAIRED_32K_W1W3=0` turns the paired path off.
-
-<!-- ===== v0.19.0: STILL BEING MERGED =====
-     Move each item into "Highlights & Changes" when it lands, with its switch, default and measured effect. Delete the ones that do not make it. -->
-
-### Still being merged
-
-- **{{PENDING}} Compact places on one Spark:** the smaller form of an expert in RAM also works with one Spark (`DS41_TP2_SCALE_HYB`, default {{DEFAULT_TP1_SCALE_HYB}}). {{TP1_SCALE_HYB_EFFECT}}
-- **{{PENDING}} One draft-head copy less on one Spark:** {{TP1_DRAFT_HEAD_COPY_EFFECT}}
-- **{{PENDING}} "Cold shield" tail abort:** switch {{COLD_SHIELD_FLAG}}, default {{DEFAULT_COLD_SHIELD}}. {{COLD_SHIELD_EFFECT}}
-- **{{PENDING}} Wider read-ahead for the next layer:** up to {{DEFAULT_TP1_ROUTER_PRED_K}} experts per layer on one Spark and {{DEFAULT_TP2_LOOKAHEAD_MAX}} on two. {{READ_AHEAD_EFFECT}}
-- **{{PENDING}} Layer-major prefill of 32K and 64K on one Spark:** switch {{TP1_LAYER_MAJOR_FLAG}}, default {{DEFAULT_TP1_LAYER_MAJOR}}. {{TP1_LAYER_MAJOR_EFFECT}}
-
-<!-- ===== end of the items still being merged ===== -->
+- **Issue [#61](https://github.com/knapcio/ds41-fast/issues/61), reported by `@zhengzhanpeng`:** the cause is not found. v0.19.0 only improves the diagnostics: when the ring is poisoned, every rank logs the first fault, its code, and the number of the last ring operation that its GPU had signalled. `DS41_PREFILL_PAIRED_32K_W1W3=0` turns the paired path off.
 
 ## v0.18.0 — 2026-12-23
 

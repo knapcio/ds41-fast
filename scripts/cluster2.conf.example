@@ -18,6 +18,7 @@ DS41_KV_TOKENS=2097152
 # >= 320K context guarantees 256K prompts + output reserve never skip.
 DS41_MAX_MODEL_LEN=327680
 DS41_ENGRAM_SAFETY_FLOOR_MIB=3072
+# The watchdog stops the server below this much free RAM. The engine gets a floor 512 MiB higher.
 DS41_MIN_FREE_MIB=3072
 DS41_PREBOOT_COMPACT=1
 DS41_HEALTH_TIMEOUT=300
@@ -25,10 +26,11 @@ DS41_HEALTH_TIMEOUT=300
 DS41_VISION=1
 
 # Keep the array on one line.
-# TP=2 live-verified defaults: 252 avg resident experts/layer (~6.5-7.0 GiB free on 128 GiB GB10,
+# TP=2 live-verified defaults: RAM for 252 experts of 9 MiB per layer on average, which holds 262 in compact places
+# (~6.5-7.0 GiB free on 128 GiB GB10,
 # stays >4.5 GiB free even with all 41/41 KV slabs mapped during 262K prefill),
 # CUDA Graph decode, adaptive Dynamic-K & NVMe-aware dead-rows TAU, instant warm prefix continuation,
 # 384 MiB 4-way Engram cache, disable duplicate Z2B GPU copy, and cap glibc malloc arenas to prevent multi-GiB ARM64 heap bloat.
-# DS41_TP2_AVG_CAP=auto fills the RAM that is free at boot, minus a reserve, instead of a fixed number. Both nodes then
-# use one number that fits on each of them.
+# DS41_TP2_AVG_CAP=auto fills the RAM that is free at boot instead and leaves 7.5 GiB for the KV cache, the Engram cache
+# and buffers. Both nodes then use one number that fits on each of them.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=384 DS41_TP2_AVG_CAP=252 DS41_TP2_CUDA_GRAPH=1 DS41_PREFIX_MICRO_CONT=1 DS41_Z2B_MXFP8=0 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072)

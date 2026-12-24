@@ -21,7 +21,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | `DS41_KV_TOKENS` | `20971520` (three Sparks: `8388608`) | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
 | `DS41_MAX_MODEL_LEN` | `1048576` | Maximum prompt + generation length (`1024..1048576`, `<= DS41_KV_TOKENS`). |
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` (one or two Sparks: `3072`) | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). Without the launcher the engine uses `9216`, or `3072` on one or two Sparks. |
-| `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). |
+| `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). On one and two Sparks the launcher gives the engine a floor 512&nbsp;MiB higher, so the KV cache stops growing before the watchdog stops the server. |
 | `DS41_PREBOOT_COMPACT` | `1` | Non-fatal pre-launch `compact_memory` pass (`0` to skip). |
 | `DS41_VERIFY_ENGRAM` | `1` (not in the example) | Before a start, each node compares its two Engram tables with the SHA-256 in `engram_manifest.json` in the pack directory. The engine cannot notice two swapped tables of the same size, and they would change the output. The first start reads both tables in full (about 52 GB per node with four ranks, 70 GB with three), later starts only a table that changed. Skipped without a manifest, with `0`, and for tables from `scripts/rebalance_engram_shards.py`, whose header the engine checks itself. |
 
@@ -37,7 +37,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 
 ## 2. Built-In Production Defaults (No Longer Needed in `cluster.conf`)
 
-**The shipped defaults are our production values.** Nothing here is left at a test or debug setting, and you do not need to enable anything to get the published performance. `test_default_flags_parity_host` checks the main ones when the variables are unset.
+**The shipped defaults are the production values.** Nothing here is left at a test or debug setting, and you do not need to enable anything to get the published performance. `test_default_flags_parity_host` checks the main ones when the variables are unset.
 
 Set any variable explicitly in `DS41_ENV=(...)` to override it.
 
@@ -228,7 +228,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP3_COST_SCALE` | `0` | opt-in | Three nodes: estimated three-rank step times in the draft planners |
 | `DS41_BUDGET_FINISH_WEIGHT` | `0` | opt-in | At 2 or more streams, more drafts for the request that will finish last (`0..3`). Three nodes default to `1.5` |
 | `DS41_C1_K8_UNLOCK_TP3` | `1` | on | Three nodes only: a single stream may verify eight drafts without a 5% predicted lead |
-| `DS41_OFFLOAD_ROUTER_PRED` | `1` | on | One node, NVMe expert offload: guesses the experts that the next layer will read and starts their reads while the drive is idle. Two nodes: default `0`, which guesses from past requests (`DS41_TP2_LOOKAHEAD_MAX`); set `1` to try the router. Three and four nodes ignore it. Output and expert cache are the same either way |
+| `DS41_OFFLOAD_ROUTER_PRED` | `1` | on | One node, NVMe expert offload: guesses the experts that the next layer will read and starts their reads while the drive is idle. Two nodes: default `0`, which guesses from past requests (`DS41_TP2_LOOKAHEAD_MAX`), because the router measured 0 to 1.5% slower there; `1` turns it on. Three and four nodes ignore it. Output and expert cache are the same either way |
 | `DS41_OFFLOAD_ROUTER_PRED_K` | `5` | value | Experts to read ahead per layer, `1` to `6`. Two nodes: default `3`. Each takes two expert slots of RAM: 180 MiB in total at `5` on one node, 54 MiB per node at `3` on two |
 | `DS41_OFFLOAD_ROUTER_PRED_SKIP` | `0-1,15-16` | value | Layers that do not guess for the next one, as `a-b,c`; an empty value skips none |
 | `DS41_TP2_COLD_SHIELD` | `1` | on | One node, NVMe expert offload, one stream: stops computing the last draft rows inside a layer when they need experts from NVMe and are unlikely to be reached. Tokens stay the same. Works with greedy and the default `DS41_SPEC_VERIFY_MODE=gumbel`; other verify modes ignore it. Two nodes: default `0`, same value on both. Three and four nodes ignore it |
@@ -246,8 +246,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
 | `DS41_TP2_COMPACT_SLOTS` | `1` | on | One and two nodes: resident experts take 17.262 instead of 18 MiB on one node and 8.629 instead of 9 MiB on two, so the same memory holds more of them ([tp2.md](tp2.md#settings--tuning)). `DS41_TP2_SCALE_HYB=0`, the old name, still turns it off |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | value | Two nodes: most experts read ahead per layer from NVMe during decode, guessed from past requests, `0` = off ([tp2.md](tp2.md#settings--tuning)). One node: default `0`. Not used while `DS41_OFFLOAD_ROUTER_PRED` is on |
-| `DS41_TP2_PREFILL_TMA` | `1` | on | One and two nodes: tensor-core kernels for the expert waves of a prefill chunk of 4,096 rows or more, `0` = scalar kernels with the same output bits. Not yet run on one node ([tp2.md](tp2.md#how-tp2-native-lossless-works)) |
-| `DS41_TP1_LAYER_MAJOR` | `1` | on | One node, NVMe expert offload: several chunks of a long cold prompt go through layers 0 to 19 together and share one read of the cold experts per layer. Each chunk keeps its rows and kernels, so the output has the same bits; `0` = chunk by chunk. Their buffers borrow resident expert slots of layers 35 to 39 until layer 20 starts, and the experts from those slots load again when they are needed. Prompts of one chunk run as before, and so do prompts next to a request that is generating, with images, or with a grammar. Other node counts ignore it. Host-tested, not yet run or timed on a GPU |
+| `DS41_TP2_PREFILL_TMA` | `1` | on | One and two nodes: tensor-core kernels for the expert waves of a prefill chunk of 4,096 rows or more, `0` = scalar kernels with the same output bits ([tp2.md](tp2.md#how-tp2-native-lossless-works)) |
+| `DS41_TP1_LAYER_MAJOR` | `1` | on | One node, NVMe expert offload: several chunks of a long cold prompt go through layers 0 to 19 together and share one read of the cold experts per layer. Each chunk keeps its rows and kernels, so the output has the same bits; `0` = chunk by chunk. Their buffers borrow resident expert slots of layers 35 to 39 until layer 20 starts, and the experts from those slots load again when they are needed. Prompts of one chunk run as before, and so do prompts next to a request that is generating, with images, or with a grammar. Other node counts ignore it. On one Spark a prompt of 41,264 tokens gave the same output with `1` and `0`, and prefill at 32K to 128K got faster ([numbers](../CHANGELOG.md#highlights--changes-v0190)) |
 | `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` | `4` | value | Most chunks per read, `2` to `8`: `4` = 64K tokens with chunks of 16K, or 32K with chunks of 8K. Four chunks borrow about 3.6 GiB of expert slots at 16K and 1.8 GiB at 8K; if the layers cannot lend that much, fewer chunks go together, for example 5 instead of `8` chunks of 16K with 130 slots per layer. New requests wait until all chunks of a read are done |
 | `DS41_TP2_PROFILE_NVME` | `0` | test only | TP2 NVMe proxy and prefill sweep timing summary |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
@@ -459,6 +459,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
 | `DS41_PREFILL_CHUNK` | `16384` | Maximum prefill superbatch chunk size (automatically clamped to `8192` if `MemAvailable` is tight). |
+| `DS41_TP2_PREFILL_BANK0_PRESTREAM` | `0` | One and two nodes, NVMe expert offload: prefill reads only the missing experts that a chunk uses. `1` reads all missing experts of layers 0 to 36 for chunks of 1,024 tokens or more, before it is known which ones the chunk needs. That measured slower. Same value on both nodes, same output bits. |
 | `DS41_PREFILL_HYBRID_16K_W1W3` | `1` | Mode-4 hybrid unified-W1W3 + split-W2 prefill schedule for `M >= 8193`. Set `0` to disable. |
 | `DS41_CED_P42D_FUSE_SHARED` | `1` | Fused shared-expert reduction in tiled Direct-MR CED W2. Set `0` to disable. |
 | `DS41_CED_W2_P24B_MIN_M` | `320` | Minimum CED token count for Direct-MR tiled W2 (`320..INT_MAX`). |
