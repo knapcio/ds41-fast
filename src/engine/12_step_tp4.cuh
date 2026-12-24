@@ -2598,7 +2598,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         // The probe costs exactly one row: no pass below may drop its token or add another one.
         const auto is_tp2_probe = [&](const auto& sds) {
-            return tp2_probe_idx >= 0 && sds.req_id == elig_ids[static_cast<size_t>(tp2_probe_idx)];
+            if (tp2_probe_idx >= 0) return sds.req_id == elig_ids[static_cast<size_t>(tp2_probe_idx)];
+            return tp2_k_dec.k0_probe && !knapsack_applied && elig_ids.size() == 1u; // the probe of a lone request
         };
 
         // Pass 11D/12G/15B/15L/15P/19A: Per-slot pre-draft Adaptive-K planning
@@ -4379,6 +4380,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         k_star = ds41::routing::plan_greedy_adapt_k(
                             k_orig, draft_confs.data() + base_off);
                     }
+                    if (is_tp2_probe(dec_slots[0])) k_star = std::max(k_star, 1);
                     dec_slots[0].k_slot = std::min(k_orig, k_star);
                     if (k_star < k_orig) {
                         b2_k_limit = std::min(b2_k_limit, k_star);

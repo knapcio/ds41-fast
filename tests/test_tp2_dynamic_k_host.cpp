@@ -749,6 +749,9 @@ void test_engine_wiring_contracts() {
     CHECK(after_probe("if (is_tp2_probe(dec_slots[i])) pruned_ks[i] = std::max(pruned_ks[i], 1);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) continue;"));
+    // The probe of a lone request comes from choose_k() and gets the same treatment
+    CHECK(after_probe("return tp2_k_dec.k0_probe && !knapsack_applied && elig_ids.size() == 1u;"));
+    CHECK(after_probe("if (is_tp2_probe(dec_slots[0])) k_star = std::max(k_star, 1);"));
     CHECK(after_probe("sds.k_slot = sds.k_neural + added;"));
     CHECK(e12.find("if (is_tp2_probe(sds)) continue;") < e12.find("sds.k_slot = sds.k_neural + added;"));
     // CopyFirst probed BEFORE KnapsackKAllocator
