@@ -192,7 +192,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 
 ## Results
 
-Measured on {{BENCH_DATE}} on two DGX Sparks with one 200G cable and v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP2_FREE_RAM_GIB}}&nbsp;GiB of memory were free on each Spark.
+Measured on {{BENCH_DATE}} on two DGX Sparks with one 200G cable and v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP2_FREE_RAM_GIB}}&nbsp;GiB of memory were free on each Spark. All tests ran on the same server, one after the other, in this order: concurrency, prefill, staggered C4, needles, NLL, decode, quality, `sparkDash`.
 
 ### SparkModelBench
 
