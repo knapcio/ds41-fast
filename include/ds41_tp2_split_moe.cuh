@@ -3231,7 +3231,10 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     // Warp-uniform fault check (1 C2C load per warp instead of 32, keeps all 32 lanes converged!)
     int faulted = 0;
     if (lane == 0 && d_fault_out != nullptr) {
-        faulted = (detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) ? 1 : 0;
+        // An ordinary load on purpose. Every kernel that latches a fault runs earlier in stream order, and the wait
+        // kernel has copied the host's faults. A sys-scoped load goes to the host once per block, one block after the
+        // other: 0.27 us each, 1.3 ms for the 40 layers of a decode step and 0.43 ms per row of a prefill pass.
+        faulted = (*d_fault_out != kTp2FaultNone) ? 1 : 0;
     }
     faulted = __shfl_sync(0xFFFFFFFFu, faulted, 0);
     if (faulted != 0) {
