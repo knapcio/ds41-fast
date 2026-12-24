@@ -75,7 +75,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   - Vision weights are loaded when an image arrives and dropped after 60&nbsp;s (`DS41_TP2_VISION_OFFLOAD=1`, `DS41_VISION_IDLE_UNLOAD_SEC`).
   - `embed.weight` stays on the SSD with 16,384 rows in RAM, which frees 1,102.5&nbsp;MiB (`DS41_OFFLOAD_EMBED`, on with one Spark, opt-in with two).
 - **Tools:** `scripts/fleet-doctor.py` checks a node and its pack before a start, `scripts/memguard.sh` is a memory watchdog for use without the launcher, and `scripts/seccomp-io-uring.json` allows `io_uring` in a Docker container.
-- **Tests:** `make test-tp1` and `make test-tp2` run the host tests of the new modes. `make test-tp2-shard-oracle-gpu` and `make test-tp2-prefill-waves-gpu` run on one Spark without a pack.
+- **Tests:** `make test-tp1` and `make test-tp2` run the host tests of the new modes. `make test-tp2-shard-oracle-gpu`, `make test-tp2-prefill-waves-gpu`, `make test-tp2-early-promote-gpu` and `make test-offload-router-pred-gpu` run on one Spark without a pack.
 
 ### Fixes (any number of Sparks)
 

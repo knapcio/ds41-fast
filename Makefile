@@ -1822,6 +1822,14 @@ $(BUILD)/test_offload_router_pred_gpu: tests/test_offload_router_pred_gpu.cu inc
 test-offload-router-pred-gpu: $(BUILD)/test_offload_router_pred_gpu
 	./$(BUILD)/test_offload_router_pred_gpu
 
+# DS41_TP2_EARLY_PROMOTE: the two halves of a promotion write the same bytes as one copy. No model needed.
+.PHONY: test-tp2-early-promote-gpu
+$(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
+	./$(BUILD)/test_tp2_early_promote_gpu
+
 # Both CUDA and C++ objects depend on shared headers, including include/ds41_gpu_direct_ring.hpp.
 LIB_CUDA_HDRS := $(wildcard include/*.hpp include/*.cuh include/*.h kernels/* vision/*.hpp) \
 	include/ds41_sparknet_config.hpp include/ds41_sparknet_transport.cuh
