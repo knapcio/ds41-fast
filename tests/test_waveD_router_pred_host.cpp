@@ -9,6 +9,7 @@
 //   6. Hits: only the missing bytes are read, also when the guess is still in flight
 //   7. Failed reads, teardown with reads in flight
 //   8. DS41_OFFLOAD_ROUTER_PRED_W2 and _REACH=2: the order of the reads, W2 hits, guesses two layers ahead
+//   9. DS41_OFFLOAD_READ_AHEAD_DEPTH and _TAIL: chunks in flight, and guesses behind the last W2 bytes of a demand read
 //
 // The expert slots have their real size (18 MiB at W=1, 9 MiB at W=2) and the real W13 / W2 split. The fake drive
 // writes only a few tagged words per 128 KiB, so the slabs stay mostly untouched.
@@ -123,6 +124,7 @@ public:
     std::atomic<bool>     hold_guesses{false};
     std::atomic<bool>     hold_demand{false};
     std::atomic<uint32_t> let_go{0u};          // that many of the held guesses may complete
+    std::atomic<uint32_t> let_demand{0u};      // ... of the held demand reads, W13 first
     std::atomic<uint32_t> fail_guesses{0u};    // the next n guesses complete with EIO
     std::atomic<uint32_t> max_delay_polls{0u}; // a guess completes after 0..n polls
     std::function<void()> after_next_guess;    // runs once on the proxy thread; set it while no guess can start
@@ -244,15 +246,17 @@ private:
     void land_locked(bool hurry) {
         std::deque<Flying> still;
         uint32_t may_go = let_go.load(); // once per pass: the test sets it at any time, and the oldest guess goes first
+        uint32_t may_serve = let_demand.load();
         for (Flying& f : flying_) {
             const bool held = f.guess ? hold_guesses.load() : hold_demand.load();
-            if (held && !(f.guess && may_go > 0u)) {
+            uint32_t&  may  = f.guess ? may_go : may_serve;
+            if (held && may == 0u) {
                 still.push_back(f);
                 continue;
             }
             if (held) {
-                --may_go;
-                --let_go;
+                --may;
+                --(f.guess ? let_go : let_demand);
             }
             if (!hurry && f.polls > 0u) {
                 --f.polls;
@@ -297,6 +301,8 @@ struct RigConfig {
     uint32_t        max_candidates = rp::kMaxCandidates; // 0 = predictor off
     bool            whole          = false; // DS41_OFFLOAD_ROUTER_PRED_W2
     bool            two_layers     = false; // DS41_OFFLOAD_ROUTER_PRED_REACH=2
+    uint32_t        depth          = kReadAheadMaxChunks; // DS41_OFFLOAD_READ_AHEAD_DEPTH
+    bool            tail           = false; // DS41_OFFLOAD_READ_AHEAD_TAIL
 };
 
 class Rig {
@@ -364,13 +370,16 @@ public:
 
         auto owned = std::make_unique<FakeDrive>(slot_bytes);
         drive = owned.get();
-        CHECK(engine.init(Tp2NvmeEngineConfig{}, std::move(owned), bufs, pad_idx, pad_.data(), -1, -1, &arbiter));
+        Tp2NvmeEngineConfig ec{};
+        ec.read_ahead_depth = c.depth;
+        CHECK(engine.init(ec, std::move(owned), bufs, pad_idx, pad_.data(), -1, -1, &arbiter));
 
         doorbell->reset();
         Tp2NvmeProxyConfig pc{};
         pc.pin_cpu        = -1;
         pc.lookahead_max  = c.max_candidates;
         pc.lookahead_whole = c.whole;
+        pc.lookahead_tail  = c.tail;
         pc.spin_budget_ns = 50000000ULL;
         CHECK(proxy.init(pc, &cache, &engine, &arbiter, doorbell.get(), slots.get(), backing));
         CHECK(proxy.lookahead_enabled() == (c.max_candidates > 0u));
@@ -766,8 +775,11 @@ void test_same_residency(uint32_t steps) {
     const std::vector<Step> narrow = make_trace(steps, 24u / 6u), wide = make_trace(steps, 48u / 6u); // rows that fit
     RigConfig w1_far = w1, w2_far = w2, direct_far = direct;
     for (RigConfig* c : {&w1_far, &w2_far, &direct_far}) c->whole = c->two_layers = true;
+    RigConfig w1_tail = w1_far, w2_tail = w2, direct_tail = direct;
+    for (RigConfig* c : {&w1_tail, &w2_tail, &direct_tail}) c->depth = 8u, c->tail = true;
     for (const Case& c : {Case{"W=1", w1}, Case{"W=2", w2}, Case{"direct", direct}, Case{"W=1 far", w1_far},
-                          Case{"W=2 far", w2_far}, Case{"direct far", direct_far}}) {
+                          Case{"W=2 far", w2_far}, Case{"direct far", direct_far}, Case{"W=1 tail", w1_tail},
+                          Case{"W=2 tail", w2_tail}, Case{"direct tail", direct_tail}}) {
         RigConfig off_cfg = c.cfg;
         off_cfg.max_candidates = 0u;
         const std::vector<Step>& trace = c.cfg.cap == 24u ? narrow : wide;
@@ -1179,6 +1191,103 @@ void test_whole_and_second_layer(int world, uint64_t w13, uint64_t w2) {
     CHECK(stays([&] { return d.reads().empty(); }));
 }
 
+// ---------------------------------------------------------------------------
+void test_depth_and_tail(int world, uint64_t w13, uint64_t w2) {
+    std::printf("[9] W=%d: more chunks in flight, and guesses behind the end of a demand read\n", world);
+    CHECK(resolve_read_ahead_depth(nullptr) == 4u && resolve_read_ahead_depth("") == 4u && resolve_read_ahead_depth("8") == 8u);
+    CHECK(resolve_read_ahead_depth("99") == kReadAheadDepthLimit);
+    for (const char* bad : {"0", "-1", "x", "8x"}) CHECK(resolve_read_ahead_depth(bad) == kReadAheadMaxChunks);
+    CHECK(!resolve_read_ahead_tail(nullptr) && !resolve_read_ahead_tail("0") && resolve_read_ahead_tail("1"));
+
+    for (const bool tail : {false, true}) {
+        RigConfig cfg{};
+        cfg.world = world;
+        cfg.depth = 8u;
+        cfg.tail  = tail;
+        Rig r(cfg);
+        FakeDrive& d = *r.drive;
+        d.hold_guesses = d.hold_demand = true;
+
+        // Three misses: W13 of all of them, then W2. The hint for the next layer is there from the start.
+        const auto a = r.cold(3u, 3u), b = r.cold(4u, 2u);
+        const uint64_t seq = r.doorbell->load_req_seq_acquire() + 1ULL;
+        r.hint(4u, b, seq);
+        const uint64_t s1 = r.ring(3u, a);
+        CHECK(s1 == seq && eventually([&] { return d.demands() == 6u; }));
+        CHECK(stays([&] { return d.guesses() == 0u && !r.w13_done(s1); }));
+        d.let_demand = 3u;
+        CHECK(eventually([&] { return r.w13_done(s1); }));
+        // 18 MiB of W2 are missing at W=1, 9 MiB at W=2: too early. With 6 MiB left the drive takes more work.
+        CHECK(stays([&] { return d.guesses() == 0u && !r.done(s1); }));
+        d.let_demand = world == 1 ? 2u : 1u;
+        if (tail) CHECK(eventually([&] { return d.guesses() == 8u; }));
+        CHECK(stays([&] { return d.guesses() == (tail ? 8u : 0u) && !r.done(s1); }));
+        CHECK(r.arbiter.inflight_p2_bytes() == (tail ? 8u * kReadAheadChunkBytes : 0u));
+        // A chunk that lands makes room for the next one, also before the demand read is complete.
+        if (tail) {
+            d.let_go = 2u;
+            CHECK(eventually([&] { return d.guesses() == 10u; }));
+            CHECK(!r.done(s1));
+        }
+        // The demand read does not wait for any of them.
+        d.hold_demand = false;
+        CHECK(eventually([&] { return r.done(s1); }));
+        for (uint16_t e : a) r.check_expert(3u, e);
+        CHECK(eventually([&] { return d.guesses() == (tail ? 10u : 8u); }));
+        d.hold_guesses = false;
+        CHECK(r.read_ahead(2u * w13));
+        r.proxy.release_layer_staging(3u, s1);
+        d.forget_reads();
+        r.step(4u, b);
+        CHECK(d.bytes() == 2u * w2 && r.proxy.stats().probation_hits == 2ULL);
+
+        // A hint that comes while the end of the read is on its way counts as well, one for a later request does not.
+        d.hold_demand = true;
+        d.forget_reads();
+        const auto c = r.cold(7u, 1u), e = r.cold(8u, 1u);
+        const uint64_t s2 = r.ring(7u, c);
+        CHECK(eventually([&] { return d.demands() == 2u; }));
+        d.let_demand = 1u;
+        CHECK(eventually([&] { return r.w13_done(s2); }));
+        r.hint(8u, e, s2 + 1ULL);
+        CHECK(stays([&] { return d.guesses() == 0u; }));
+        r.hint(8u, e, s2);
+        // No engine statistics while a demand read is open: they wait for it.
+        CHECK(tail ? eventually([&] { return d.guesses() == w13 / kReadAheadChunkBytes; })
+                   : stays([&] { return d.guesses() == 0u; }));
+        // Not while Engram needs the drive.
+        r.arbiter.enter_engram_critical();
+        CHECK(eventually([&] { return d.in_flight() == 1u; })); // W2 of the demand read
+        const uint32_t n = d.guesses();
+        CHECK(stays([&] { return d.guesses() == n; }));
+        r.arbiter.exit_engram_critical();
+        d.hold_demand = false;
+        CHECK(eventually([&] { return r.done(s2); }));
+        r.check_expert(7u, c[0]);
+        r.proxy.release_layer_staging(7u, s2);
+        r.step(8u, e);
+
+        // A guess that fails behind the demand read costs the guess only.
+        d.hold_demand = true;
+        const uint64_t failed = r.engine.stats().read_ahead_failed;
+        const auto f = r.cold(10u, 1u), g = r.cold(11u, 1u);
+        const uint64_t s3 = r.ring(10u, f);
+        d.fail_guesses = tail ? 1u : 0u;
+        r.hint(11u, g, s3);
+        d.let_demand = 1u;
+        CHECK(eventually([&] { return r.w13_done(s3); }));
+        if (tail) CHECK(eventually([&] { return d.fail_guesses.load() == 0u && d.in_flight() == 1u; }));
+        d.hold_demand = false;
+        CHECK(eventually([&] { return r.done(s3); }));
+        CHECK(eventually([&] { return r.engine.stats().read_ahead_failed == failed + (tail ? 1u : 0u); }));
+        r.check_expert(10u, f[0]);
+        r.proxy.release_layer_staging(10u, s3);
+        r.step(11u, g);
+        CHECK(!r.proxy.is_faulted());
+        CHECK(eventually([&] { return d.in_flight() == 0u && r.arbiter.inflight_p2_bytes() == 0ULL; }));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1195,6 +1304,8 @@ int main(int argc, char** argv) {
     test_faults_and_teardown(12u * kMiB);
     test_whole_and_second_layer(1, 12u * kMiB, 6u * kMiB);
     test_whole_and_second_layer(2, 6u * kMiB, 3u * kMiB);
+    test_depth_and_tail(1, 12u * kMiB, 6u * kMiB);
+    test_depth_and_tail(2, 6u * kMiB, 3u * kMiB);
     std::printf("PASS (%d checks)\n", g_checks.load());
     return 0;
 }

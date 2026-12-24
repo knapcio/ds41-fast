@@ -529,23 +529,25 @@ public:
 
     // P2 speculative work (12-layer L14 Engram lookahead & cross-layer MoE lookahead) permitted iff
     // zero P0/P1/demand/prefill/critical-engram pressure exists.
-    bool p2_permitted() const noexcept {
+    // `behind_demand`: asked by the demand read itself, whose W13 has landed and whose last W2 bytes are on their way.
+    bool p2_permitted(bool behind_demand = false) const noexcept {
         return p0_waiting_.load(std::memory_order_acquire) == 0u &&
-               demand_pending_.load(std::memory_order_acquire) == 0u &&
+               demand_pending_.load(std::memory_order_acquire) <= (behind_demand ? 1u : 0u) &&
                prefill_active_.load(std::memory_order_acquire) == 0u &&
                engram_critical_.load(std::memory_order_acquire) == 0u &&
-               inflight_p0_bytes_.load(std::memory_order_acquire) == 0ULL &&
+               (behind_demand || inflight_p0_bytes_.load(std::memory_order_acquire) == 0ULL) &&
                inflight_p1_bytes_.load(std::memory_order_acquire) == 0ULL &&
                inflight_weight_.load(std::memory_order_acquire) == 0u;
     }
 
-    bool lookahead_permitted() const noexcept {
-        return p2_permitted();
+    bool lookahead_permitted(bool behind_demand = false) const noexcept {
+        return p2_permitted(behind_demand);
     }
 
     // Unified 4-priority byte-granular acquisition strictly enforcing `total_inflight_bytes <= 96 MiB`
     // AND strict preemption `P0_W13 > P1_W2_L1Engram > P2_L14Engram_Lookahead > P3_KvL2`.
-    bool try_acquire_bytes(NvmePriority prio, uint64_t bytes) noexcept {
+    // `behind_demand` matters for P2 only, see p2_permitted().
+    bool try_acquire_bytes(NvmePriority prio, uint64_t bytes, bool behind_demand = false) noexcept {
         if (bytes == 0ULL) return true;
         if (bytes > kBlkMqMaxInflightBytes) return false;
 
@@ -574,14 +576,14 @@ public:
         }
 
         if (prio == NvmePriority::P2_L14Engram_Lookahead) {
-            if (!p2_permitted()) {
+            if (!p2_permitted(behind_demand)) {
                 p2_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
                 lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
                 return false;
             }
             uint64_t cur_p2 = inflight_p2_bytes_.load(std::memory_order_acquire);
             while (true) {
-                if (!p2_permitted() || cur_p2 + bytes > kP2LookaheadMaxBytes) {
+                if (!p2_permitted(behind_demand) || cur_p2 + bytes > kP2LookaheadMaxBytes) {
                     p2_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
                     lookahead_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
                     return false;
@@ -597,7 +599,7 @@ public:
                 return false;
             }
             // Re-check P0/P1 arrival after claiming bytes to eliminate preemption window.
-            if (!p2_permitted()) {
+            if (!p2_permitted(behind_demand)) {
                 sub_saturating_u64(total_inflight_bytes_, bytes);
                 sub_saturating_u64(inflight_p2_bytes_, bytes);
                 p2_preempted_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -1459,6 +1461,28 @@ private:
 // Tp2NvmeUringEngine — Hardened Multi-Mode Fixed-Buffer Engine
 // ============================================================================
 
+// Read-ahead lane: background reads for experts that a later layer will probably need. A demand read never waits
+// for them. It goes out at once and shares the drive with the few chunks in flight, which is what an io_uring request
+// that is already on the drive costs, because it cannot be called back.
+//
+//   DS41_OFFLOAD_READ_AHEAD_DEPTH  chunks of 512 KiB in flight, 1..16. Default 4. The drive needs 4 MiB in flight for
+//                                  its full speed (12.8 GB/s; 10.5 at 2 MiB); more only delays the next demand read.
+//   DS41_OFFLOAD_READ_AHEAD_TAIL   1 = start while the last W2 bytes of a demand read are still on their way, so the
+//                                  drive does not run empty in between. Default 0: once that read is complete.
+inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
+inline constexpr uint32_t kReadAheadMaxChunks  = 4u;  // default depth
+inline constexpr uint32_t kReadAheadDepthLimit = 16u;
+inline constexpr uint64_t kReadAheadTailBytes  = 6ULL * 1024ULL * 1024ULL; // W2 of one expert at W=1, of two at W=2
+
+inline uint32_t resolve_read_ahead_depth(const char* env) noexcept {
+    if (env == nullptr || env[0] == '\0') return kReadAheadMaxChunks;
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || v < 1L) return kReadAheadMaxChunks;
+    return static_cast<uint32_t>(std::min<long>(v, static_cast<long>(kReadAheadDepthLimit)));
+}
+inline bool resolve_read_ahead_tail(const char* env) noexcept { return env != nullptr && env[0] == '1' && env[1] == '\0'; }
+
 struct Tp2NvmeEngineConfig {
     UringBackendConfig backend_cfg{};
     StripePolicy       stripe_policy              = resolve_stripe_policy_env(StripePolicy::LargeRole);
@@ -1468,6 +1492,7 @@ struct Tp2NvmeEngineConfig {
     bool               enable_apst_keepalive      = false;                  // Enable on real SSD fd
     bool               apst_active_inference_only = false;                  // When true: sleeps cleanly on condvar while idle (MiaAI-Lab 0057)
     uint32_t           arbiter_timeout_ms         = kDefaultEnterTimeoutMs; // Bounded arbiter wait deadline
+    uint32_t           read_ahead_depth           = kReadAheadMaxChunks;    // Read-ahead chunks in flight
 };
 
 struct Tp2NvmeEngineStats {
@@ -1487,12 +1512,6 @@ struct Tp2NvmeEngineStats {
     uint64_t read_ahead_bytes          = 0ULL; // landed; not part of bytes_read
     uint64_t read_ahead_failed         = 0ULL;
 };
-
-// Read-ahead lane: background reads for experts that a later layer will probably need. A demand read never waits
-// for them. It goes out at once and shares the drive with at most kReadAheadMaxChunks chunks (2 MiB), which is what
-// an io_uring request that is already on the drive costs, because it cannot be called back.
-inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
-inline constexpr uint32_t kReadAheadMaxChunks  = 4u;
 
 struct ReadAheadResult {
     uint32_t slot_tag = 0u;
@@ -1703,6 +1722,18 @@ public:
         InferenceActivityGuard& operator=(const InferenceActivityGuard&) = delete;
     };
 
+    // The read-ahead lane as the end of a demand read lends it out: same rules, without the lock that the read holds.
+    class TailLane {
+    public:
+        bool start(const ExpertReadOp& op) { return engine_.start_read_ahead_locked(op, /*behind_demand=*/true); }
+        void collect(std::vector<ReadAheadResult>& out) { engine_.take_finished_read_ahead_locked(out); }
+
+    private:
+        friend class Tp2NvmeUringEngine;
+        explicit TailLane(Tp2NvmeUringEngine& engine) noexcept : engine_(engine) {}
+        Tp2NvmeUringEngine& engine_;
+    };
+
     // Role-Major Two-Phase Pipelined Read (`W13` -> `on_w13_ready` -> `W2`; 6 + 3 MiB at W=2, 12 + 6 MiB at W=1):
     //   Credit: Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).
     //   - Phase 0 (`NvmePriority::P0_W13`): reads `[0, w13_bytes)` (48 or 96 x 128 KiB, mod-8 SQEs
@@ -1716,12 +1747,15 @@ public:
     //   - An op with `ready_bytes` skips that part: W13 first, then W2. `on_w13_ready()` then also waits for the
     //     read-ahead chunks that are still writing W13, the return for those of W2, and one of them failing fails the
     //     read. Other chunks stay in the background.
+    //   - `on_tail` (optional) is called with the read-ahead lane while W13 is there and at most kReadAheadTailBytes
+    //     of W2 are missing. It may start chunks; the read does not wait for them. Not called for a read in waves.
     bool read_experts_role_major_sync(
         const ExpertReadOp* ops,
         uint32_t count,
         const std::function<void()>& on_w13_ready,
         uint32_t w13_block_bytes,
-        uint32_t w2_block_bytes
+        uint32_t w2_block_bytes,
+        const std::function<void(TailLane&)>& on_tail = {}
     ) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
@@ -1939,6 +1973,15 @@ public:
                                                 : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
             const uint64_t deadline_ns = steady_now_ns() + eff_timeout_ms * 1000000ULL;
 
+            // Lends the read-ahead lane out near the end. Returns true while that lasts: then the loop polls and does
+            // not sleep, because the guesses may come at any moment.
+            const auto lend_tail = [&]() {
+                if (!on_tail || !w13_notified || w2_rem == 0u || total_bytes - verified_bytes > kReadAheadTailBytes) return false;
+                TailLane lane(*this);
+                on_tail(lane);
+                return true;
+            };
+
             while (w13_rem > 0u || ahead_rem > 0u || w2_rem > 0u || ahead_w2_rem > 0u || pad_rem > 0u) {
                 if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
                     arb_guard.release_all();
@@ -1958,7 +2001,8 @@ public:
                     return false;
                 }
                 if (cqe_scratch_.empty()) {
-                    if (!backend_->wait_cqes(1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
+                    if (!lend_tail() &&
+                        !backend_->wait_cqes(1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
                         arb_guard.release_all();
                         last_io_ns_.store(steady_now_ns(), std::memory_order_release);
                         latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::Timeout);
@@ -2036,6 +2080,7 @@ public:
                         verified_bytes += static_cast<uint64_t>(cqe.res);
                     }
                 }
+
             }
 
             arb_guard.release_all();
@@ -2423,45 +2468,7 @@ public:
     // flight, an async batch on the ring, or the arbiter has work that comes first) or a faulted ring.
     bool try_read_ahead(const ExpertReadOp& op) {
         std::lock_guard<std::mutex> lk(io_mu_);
-        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) return false;
-        if (op.byte_len == 0u || op.byte_len > kReadAheadChunkBytes ||
-            !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
-            op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
-            return false;
-        }
-        if (flight_.active) return false;
-        const auto chunk = std::find_if(read_ahead_.begin(), read_ahead_.end(), [](const ReadAheadChunk& c) noexcept {
-            return c.state == ReadAheadChunk::State::Free;
-        });
-        if (chunk == read_ahead_.end()) return false;
-        if (arbiter_ && !arbiter_->try_acquire_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len)) {
-            ++stats_.arbiter_would_block;
-            return false;
-        }
-
-        const uint32_t gen = alloc_generation_locked();
-        UringReadSqe sqe{};
-        sqe.file_offset = op.file_offset;
-        sqe.dst         = op.dst;
-        sqe.len         = op.byte_len;
-        sqe.buf_index   = op.buf_index;
-        sqe.user_data   = encode_user_data(gen, op.byte_len);
-        NvmeFaultCode fault = NvmeFaultCode::None;
-        if (!backend_->submit_sqes(&sqe, 1u, fault)) {
-            if (arbiter_) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len);
-            latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
-            return false;
-        }
-        chunk->state    = ReadAheadChunk::State::InFlight;
-        chunk->needed   = false;
-        chunk->gen      = gen;
-        chunk->bytes    = op.byte_len;
-        chunk->slot_tag = op.slot_tag;
-        chunk->dst      = static_cast<const uint8_t*>(op.dst);
-        chunk->deadline_ns = steady_now_ns() + enter_timeout_ns();
-        ++stats_.read_ahead_chunks;
-        ++stats_.sqes_submitted;
-        return true;
+        return start_read_ahead_locked(op, /*behind_demand=*/false);
     }
 
     // Appends the read-ahead chunks that finished since the last call, without a syscall unless `wait` asks to let
@@ -2469,11 +2476,7 @@ public:
     bool collect_read_ahead(std::vector<ReadAheadResult>& out, bool wait = false) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (ring_faulted_.load(std::memory_order_acquire) || !reap_read_ahead_locked(wait)) return false;
-        for (ReadAheadChunk& c : read_ahead_) {
-            if (c.state != ReadAheadChunk::State::Landed && c.state != ReadAheadChunk::State::Failed) continue;
-            out.push_back({c.slot_tag, c.bytes, c.state == ReadAheadChunk::State::Landed});
-            c = ReadAheadChunk{};
-        }
+        take_finished_read_ahead_locked(out);
         return true;
     }
 
@@ -2831,6 +2834,58 @@ private:
         return true;
     }
 
+    bool start_read_ahead_locked(const ExpertReadOp& op, bool behind_demand) {
+        if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) return false;
+        if (op.byte_len == 0u || op.byte_len > kReadAheadChunkBytes ||
+            !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
+            op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
+            return false;
+        }
+        if (flight_.active) return false;
+        const auto lane_end = read_ahead_.begin() + std::clamp(cfg_.read_ahead_depth, 1u, kReadAheadDepthLimit);
+        const auto chunk = std::find_if(read_ahead_.begin(), lane_end, [](const ReadAheadChunk& c) noexcept {
+            return c.state == ReadAheadChunk::State::Free;
+        });
+        if (chunk == lane_end) return false;
+        if (arbiter_ &&
+            !arbiter_->try_acquire_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len, behind_demand)) {
+            ++stats_.arbiter_would_block;
+            return false;
+        }
+
+        const uint32_t gen = alloc_generation_locked();
+        UringReadSqe sqe{};
+        sqe.file_offset = op.file_offset;
+        sqe.dst         = op.dst;
+        sqe.len         = op.byte_len;
+        sqe.buf_index   = op.buf_index;
+        sqe.user_data   = encode_user_data(gen, op.byte_len);
+        NvmeFaultCode fault = NvmeFaultCode::None;
+        if (!backend_->submit_sqes(&sqe, 1u, fault)) {
+            if (arbiter_) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len);
+            latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+            return false;
+        }
+        chunk->state    = ReadAheadChunk::State::InFlight;
+        chunk->needed   = false;
+        chunk->gen      = gen;
+        chunk->bytes    = op.byte_len;
+        chunk->slot_tag = op.slot_tag;
+        chunk->dst      = static_cast<const uint8_t*>(op.dst);
+        chunk->deadline_ns = steady_now_ns() + enter_timeout_ns();
+        ++stats_.read_ahead_chunks;
+        ++stats_.sqes_submitted;
+        return true;
+    }
+
+    void take_finished_read_ahead_locked(std::vector<ReadAheadResult>& out) {
+        for (ReadAheadChunk& c : read_ahead_) {
+            if (c.state != ReadAheadChunk::State::Landed && c.state != ReadAheadChunk::State::Failed) continue;
+            out.push_back({c.slot_tag, c.bytes, c.state == ReadAheadChunk::State::Landed});
+            c = ReadAheadChunk{};
+        }
+    }
+
     uint32_t read_ahead_inflight_locked() const noexcept {
         uint32_t n = 0u;
         for (const ReadAheadChunk& c : read_ahead_) n += (c.state == ReadAheadChunk::State::InFlight) ? 1u : 0u;
@@ -2966,7 +3021,7 @@ private:
     NvmeArbiter*                       arbiter_       = nullptr;
     uint32_t                           next_gen_      = 1u;
     AsyncReadFlight                    flight_{};
-    std::array<ReadAheadChunk, kReadAheadMaxChunks> read_ahead_{};
+    std::array<ReadAheadChunk, kReadAheadDepthLimit> read_ahead_{};
     Tp2NvmeEngineStats                 stats_{};
     std::vector<UringReadSqe>          sqe_scratch_;
     std::vector<UringReadSqe>          w2_sqe_scratch_;
