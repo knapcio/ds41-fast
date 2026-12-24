@@ -67,11 +67,12 @@ std::string read_text(const char* path) {
 // 1. Settings and survival
 // ---------------------------------------------------------------------------
 void test_config() {
-    CHECK(cs::resolve_config(1, nullptr, nullptr).enabled);
+    CHECK(!cs::resolve_config(1, nullptr, nullptr).enabled);
     CHECK(!cs::resolve_config(2, nullptr, nullptr).enabled);
     CHECK(!cs::resolve_config(1, "0", nullptr).enabled);
     CHECK(cs::resolve_config(2, "1", nullptr).enabled);
-    CHECK(cs::resolve_config(1, "", nullptr).enabled);
+    CHECK(!cs::resolve_config(1, "", nullptr).enabled);
+    CHECK(cs::resolve_config(1, "1", nullptr).enabled);
     for (int w : {3, 4}) {
         CHECK(!cs::resolve_config(w, nullptr, nullptr).enabled);
         CHECK(!cs::resolve_config(w, "1", "0.5").enabled);

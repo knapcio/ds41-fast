@@ -362,10 +362,9 @@ std::vector<Row> table() {
             std::string skipped;
             for (int l = 0; l <= ds41::router_pred::kLastLayer; ++l) if (!c.predicts(l, 1)) skipped += n(l) + " ";
             return skipped == "0 1 15 16 " ? std::string("0-1,15-16") : skipped; }},
-        {"DS41_TP2_COLD_SHIELD", "1", kOn, [] {
-            // On at one node only.
+        {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
-            return config_from_env(1).enabled && !config_from_env(2).enabled ? std::string("1") : std::string("other"); }},
+            return b(config_from_env(1).enabled || config_from_env(2).enabled); }},
         {"DS41_TP2_COLD_SHIELD_TAU", "0.32", kValue, [] {
             return ds41::cold_shield::config_from_env(1).tau == 0.32f ? std::string("0.32") : std::string("other"); }},
         {"DS41_NVME_KV_VERIFY", "0", kTest, [] { return b(ds41::nvme_kv::TierConfig::from_env().verify_device); }},

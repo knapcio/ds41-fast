@@ -20,7 +20,7 @@
 // the experts of the draft tokens, and there the output depends on how many drafts were tested. The engine never arms
 // the shield for them.
 //
-//   DS41_TP2_COLD_SHIELD      1 = on, 0 = off. Default: on at W=1, off at W=2. No effect at W >= 3.
+//   DS41_TP2_COLD_SHIELD      1 = on, 0 = off (default: it saved reads but did not make decoding faster). Ignored at W >= 3.
 //   DS41_TP2_COLD_SHIELD_TAU  threshold per new cold expert at layer 0. Default 0.32; it falls to 41.5 % at the last layer
 // Both nodes need the same values (startup agreement).
 // ============================================================================
@@ -69,7 +69,7 @@ struct Config {
 inline Config resolve_config(int world_size, const char* on, const char* tau) noexcept {
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
-    c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : world_size == 1;
+    c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : false;
     if (tau != nullptr && tau[0] != '\0') {
         char* end = nullptr;
         const float v = std::strtof(tau, &end);
