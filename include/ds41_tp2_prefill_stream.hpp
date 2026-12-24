@@ -21,6 +21,7 @@
 #include "ds41_tp2_nvme_uring.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -62,6 +63,8 @@ public:
         uint64_t wait_ns = 0ULL; // the sweep waited with an idle GPU
     };
 
+    static constexpr uint32_t kMinSlots = 4u;
+
     PrefillStream() = default;
     ~PrefillStream() { shutdown(); }
     PrefillStream(const PrefillStream&) = delete;
@@ -70,7 +73,7 @@ public:
     // `engine` needs a read-ahead lane of kStreamWindowBytes, and nothing else may use its ring while the stream runs.
     bool init(Config cfg, Tp2NvmeUringEngine* engine, bool own_thread = true) {
         shutdown();
-        if (!engine || cfg.slots.size() < 4u || cfg.slot_bytes == 0ULL || (cfg.slot_bytes % kPageBytes) != 0ULL ||
+        if (!engine || cfg.slots.size() < kMinSlots || cfg.slot_bytes == 0ULL || (cfg.slot_bytes % kPageBytes) != 0ULL ||
             !cfg.file_offset || !cfg.wave_done) {
             return false;
         }
@@ -111,10 +114,7 @@ public:
     }
 
     bool ready() const noexcept { return engine_ != nullptr; }
-    bool failed() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return failed_;
-    }
+    bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
     Stats stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         return stats_;
@@ -127,17 +127,15 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         layer_ = layer;
         needed_ = needed;
-        for (State& s : slots_) {
-            if (s.use != Use::Reading && s.use != Use::Ready) continue;
+        for (size_t i = 0u; i < slots_.size(); ++i) {
+            State& s = slots_[i];
+            if (s.drop || (s.use != Use::Reading && s.use != Use::Ready)) continue;
             const bool keep = s.layer == layer && std::binary_search(needed.begin(), needed.end(), s.eid);
             if (keep && s.guess) ++stats_.guess_used;
             s.guess = false;
-            if (keep) {
-                s.drop = false;
-            } else {
+            if (!keep) {
                 ++stats_.dropped;
-                if (s.use == Use::Ready) s = State{};
-                else s.drop = true;
+                drop_locked(i);
             }
         }
         queue_.clear();
@@ -226,6 +224,25 @@ public:
         if (s >= 0 && slots_[static_cast<size_t>(s)].wave == kHeld) slots_[static_cast<size_t>(s)].wave = kReleased;
     }
 
+    // The last layer of a prefill is on the GPU. Forgets the guesses that no layer took and waits for their reads: one
+    // that fails has to fail this prefill, not the next one. The slots of running waves come back later.
+    bool finish_reads() {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!engine_) return true;
+        queue_.clear();
+        next_ = certain_ = 0u;
+        for (size_t i = 0u; i < slots_.size(); ++i) {
+            if (slots_[i].use == Use::Reading || slots_[i].use == Use::Ready) drop_locked(i);
+        }
+        const uint64_t t0 = steady_now_ns();
+        while (!failed_ && in_flight_ > 0u) {
+            if (steady_now_ns() - t0 > kStallNs) failed_ = true;
+            else if (thread_.joinable()) landed_.wait_for(lk, std::chrono::microseconds(200));
+            else pump_locked();
+        }
+        return !failed_;
+    }
+
     // Forgets every read and waits until neither the drive nor the GPU uses a slot. Before anything else uses them.
     bool drain() {
         std::unique_lock<std::mutex> lk(mu_);
@@ -237,11 +254,10 @@ public:
         const uint64_t t0 = steady_now_ns();
         while (true) {
             bool used = false;
-            for (State& s : slots_) {
-                if (s.use == Use::Ready) s = State{};
-                if (s.use == Use::Computing && s.wave == kReleased) s.wave = launched_;
-                if (s.use == Use::Computing && s.wave == kHeld) s.wave = launched_;
-                if (s.use == Use::Reading) s.drop = true;
+            for (size_t i = 0u; i < slots_.size(); ++i) {
+                State& s = slots_[i];
+                if (s.use == Use::Computing && (s.wave == kReleased || s.wave == kHeld)) s.wave = launched_;
+                if (s.use == Use::Reading || s.use == Use::Ready) drop_locked(i);
                 used = used || s.use != Use::Free;
             }
             if (failed_ || !used) return !failed_;
@@ -264,6 +280,27 @@ public:
         fail_next_ = true;
     }
 
+    // Test hook: reads an expert that no wave takes, and that read counts as failed. Returns once it is on the drive.
+    bool start_unused_read_that_fails(int layer, uint16_t eid) {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (int i = 0; i < 20000 && !failed_; ++i) {
+            pump_locked(); // lands and forgets what was there before
+            if (in_flight_ == 0u && cur_ < 0 && next_ >= queue_.size() && free_locked() > 0u) {
+                queue_.assign(1u, Want{layer, eid});
+                next_ = 0u;
+                certain_ = 1u; // not held back by the slots that stay free for certain experts
+                fail_next_ = true;
+                pump_locked();
+                wake_locked();
+                return in_flight_ > 0u;
+            }
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            lk.lock();
+        }
+        return false;
+    }
+
     // One round of the reader without its thread, for host tests.
     void pump() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -278,7 +315,7 @@ private:
 
     struct State {
         Use      use     = Use::Free;
-        bool     drop    = false; // nobody needs it any more, free it once it has landed
+        bool     drop    = false; // nobody needs it any more, see drop_locked()
         bool     guess   = false;
         int      layer   = -1;
         uint16_t eid     = 0u;
@@ -290,6 +327,15 @@ private:
         int      layer;
         uint16_t eid;
     };
+
+    // Nobody needs this expert any more. No further request goes out for it. The slot is free once those on the drive
+    // have landed, and until then it stays taken.
+    void drop_locked(size_t i) noexcept {
+        State& s = slots_[i];
+        if (cur_ == static_cast<int>(i)) cur_ = -1;
+        if (s.landed == s.asked) s = State{};
+        else s.drop = true;
+    }
 
     int find_locked(int layer, uint16_t eid) const noexcept {
         for (size_t i = 0u; i < slots_.size(); ++i) {
@@ -371,10 +417,11 @@ private:
             State& s = slots_[r.slot_tag];
             s.landed += r.bytes;
             if (!r.ok || fail_next_) failed_ = true;
-            if (s.landed == cfg_.slot_bytes) {
+            if (s.drop) {
+                if (s.landed == s.asked) s = State{};
+            } else if (s.landed == cfg_.slot_bytes) {
                 ++stats_.read;
-                if (s.drop) s = State{};
-                else s.use = Use::Ready;
+                s.use = Use::Ready;
             }
             moved = true;
         }
@@ -456,7 +503,8 @@ private:
     int                       layer_ = -1;
     uint32_t                  in_flight_ = 0u;
     uint64_t                  launched_ = 0ULL, done_ = 0ULL;
-    bool                      failed_ = false, stop_ = false, fail_next_ = false, arbiter_busy_ = false;
+    std::atomic<bool>         failed_{false}; // stays set: the runtime reports it as a fault of the offload
+    bool                      stop_ = false, fail_next_ = false, arbiter_busy_ = false;
     Stats                     stats_{};
 };
 

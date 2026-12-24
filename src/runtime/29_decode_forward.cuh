@@ -3747,6 +3747,9 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
 
+    // Also when the layers ended early: a read ahead that failed fails this forward.
+    if (!finish_tp2_prefill_reads(err_out)) return false;
+
     const int final_off = ced_view.cur_off;
     const int final_M   = ced_stopped_early ? 0 : (M - final_off);
     dspark_last_batch_m_ = ced_stopped_early ? 0 : M;
@@ -5061,6 +5064,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 return fail_tp2_lm();
             }
             if (!drain_tp2_pf_prestream(err_out)) return fail_tp2_lm();
+            tp2_trace_flush();
             paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kChunk1Handoff;
             return true;
         }

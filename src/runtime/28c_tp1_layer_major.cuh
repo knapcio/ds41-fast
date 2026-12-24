@@ -454,5 +454,6 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     tp2_pf_end_layer_ = kNumEncoderLayers;
 
     if (!ds41::tp1_lm::run_layer_major(ops, group.count)) return fail();
+    tp2_trace_flush();
     return drain_tp2_pf_prestream(err_out) || fail();
 }

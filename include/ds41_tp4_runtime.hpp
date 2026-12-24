@@ -2620,7 +2620,7 @@ public:
         return tp2_stage_a::check_tp2_faulted(
             tp2_proxy_.is_faulted(),
             tp2_uring_.is_faulted(),
-            tp2_prefill_uring_.is_faulted(),
+            tp2_prefill_uring_.is_faulted() || tp2_pf_stream_.failed(),
             tp2_doorbell_host_,
             tp2_gpu_fault_host_);
     }
@@ -5529,6 +5529,7 @@ private:
     static constexpr int kTp2MaxPrefillChunks = std::max(ds41::tp2_tail::kMaxPrompts, ds41::tp1_lm::kMaxSubchunks);
 
     bool drain_tp2_pf_prestream(std::string* err_out = nullptr) noexcept;
+    bool finish_tp2_prefill_reads(std::string* err_out) noexcept;
     bool tp2_bulk_cold(int layer, int rows) const noexcept;
     int  tp2_prestream_after(int layer, int rows) const noexcept;
     bool tp2_start_bank_read(int layer, std::vector<uint16_t> eids, int bank,
@@ -5536,6 +5537,7 @@ private:
     bool tp2_start_prestream(int layer, int bank, std::string* err_out);
     // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
     bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
+    static uint64_t tp2_guess_bytes() noexcept;
     bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out);
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
@@ -5608,6 +5610,7 @@ private:
     std::shared_ptr<Tp2WaveTrace> tp2_wave_trace_;
     void tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept;
     void tp2_trace_flush() noexcept;
+    void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
