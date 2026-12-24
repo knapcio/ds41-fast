@@ -560,7 +560,7 @@ class LauncherTests(unittest.TestCase):
         #    PREFLIGHT_SCRIPT while preserving spaces as a single argument!
         start_src = START.read_text()
         self.assertIn(
-            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21',
+            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; ENGINE_FLOOR_MIB="${21}"; NENV="${22}"; shift 22',
             start_src,
         )
         self.assertIn('GLP_FILE="$(expand "$GLP_IN")"', start_src)
@@ -726,6 +726,21 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('[ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"', start_src)
         self.assertIn('LOW_STREAK=0', start_src)
         self.assertIn('if [ "$LOW_STREAK" -ge 3 ]; then', start_src)
+        # Both write to the end of the log, so the server cannot overwrite WATCHDOG_KILL.
+        self.assertIn('"$@" >>"$LOG" 2>&1 </dev/null 9>&- &', start_src)
+        self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
+
+    def test_engine_floor_above_watchdog_floor(self):
+        """One and two nodes: the engine stops growing 512 MiB above the floor of the watchdog. Others: same floor."""
+        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3072), ("a b c d", 3072)):
+            out = self.invoke(config=f"DS41_HOSTS=({hosts})\n")
+            self.assertEqual(out.count(f"DS41_MIN_FREE_MIB={engine} "), len(hosts.split()))
+            self.assertIn("MemAvailable>=3072 MiB", out)
+        out = self.invoke(config="DS41_HOSTS=(spark-01 spark-02)\nDS41_MIN_FREE_MIB=4096\n")
+        self.assertEqual(out.count("DS41_MIN_FREE_MIB=4608 "), 2)
+        start_src = START.read_text()
+        self.assertIn('"DS41_MIN_FREE_MIB=${ENGINE_FLOOR_MIB}"', start_src)
+        self.assertIn('"$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG"', start_src)
 
     def test_vision_default_on_and_flags(self):
         # Default: vision is ON (zero-copy across all 4 ranks)

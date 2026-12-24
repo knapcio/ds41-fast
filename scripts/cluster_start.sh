@@ -46,7 +46,8 @@
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
-#   DS41_MIN_FREE_MIB     Preflight MemAvailable floor in MiB (>= 3072, default 3072)
+#   DS41_MIN_FREE_MIB     MemAvailable floor in MiB (>= 3072, default 3072): preflight refuses to start below it and the
+#                         watchdog stops a server that stays below it. With 1 or 2 nodes the engine keeps 512 MiB more.
 #   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096)
 #   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
@@ -264,6 +265,9 @@ if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
 fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
+# One and two nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
+ENGINE_FLOOR_MARGIN_MIB=0
+if nvme_offload_world; then ENGINE_FLOOR_MARGIN_MIB=512; fi
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
 DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0
@@ -648,7 +652,7 @@ if [[ "$DRY_RUN" == 1 ]]; then
       fi
     fi
     echo "  $(rank_label "$idx"):"
-    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD_SIZE}${net_env_preview} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
+    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD_SIZE}${net_env_preview} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=$((DS41_MIN_FREE_MIB + ENGINE_FLOOR_MARGIN_MIB)) ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
     echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD_SIZE} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS}${net_cli_preview} ${role_arg}${vis_arg}${glp_rank_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
@@ -892,7 +896,7 @@ while alive; do
 done
 '
 
-LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21
+LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; ENGINE_FLOOR_MIB="${21}"; NENV="${22}"; shift 22
 '"$PRELUDE"'
 '"WD_BODY=$(printf '%q' "$WD_BODY")"'
 ENV_WORDS=(); i=0; while [ "$i" -lt "$NENV" ]; do ENV_WORDS+=("$1"); shift; i=$((i + 1)); done
@@ -946,7 +950,7 @@ RUN_ENV=(
   "DS41_MAX_SLOTS=${MAX_SLOTS}"
   "DS41_KV_TOKENS=${KV_TOKENS}"
   "DS41_MAX_MODEL_LEN=${MAX_MODEL_LEN}"
-  "DS41_MIN_FREE_MIB=${FLOOR_MIB}"
+  "DS41_MIN_FREE_MIB=${ENGINE_FLOOR_MIB}"
   "DS41_LAUNCH_GEN_ID=${GEN_ID}"
 )
 NET_ARGS=()
@@ -963,7 +967,8 @@ if [ "$RANK" = "0" ]; then
 fi
 RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 [ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"
-setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
+: >"$LOG" # the server appends like the watchdog does, or it would write over the WATCHDOG_KILL line
+setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >>"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
 end=$((SECONDS + 10)); ok=0
@@ -1041,7 +1046,7 @@ launch_rank() {
     "$DS41_MIN_FREE_MIB" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" \
     "$DS41_PEERS" "$DS41_PEERS_RAIL1" "$DS41_VERBS" \
     "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" \
-    "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "${args[@]}"
+    "$((DS41_MIN_FREE_MIB + ENGINE_FLOOR_MARGIN_MIB))" "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "${args[@]}"
 }
 
 alive_rank() { remote "${HOSTS[$1]}" "$ALIVE_SCRIPT" "$DS41_RUN_DIR" "$1" "$LAUNCH_GEN_ID"; }
