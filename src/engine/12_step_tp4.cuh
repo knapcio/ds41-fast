@@ -602,9 +602,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return prefill_unfinished(r) && !r.inflight_hold.active();
     };
     // Queue entry of a waiting prompt, with the rows until the nearest request held for it can resume.
+    // The kernels of an image chunk depend on its borders, so a prompt with images keeps full chunks.
+    auto even_rows_of = [&](const ActiveReq& r) noexcept -> int32_t {
+        return r.has_vision || !nvme_offload_active_locked(engine) ? 0 : engine->prefill_even_rows;
+    };
     auto prefill_queue_item = [&](uint64_t id, const ActiveReq& r) -> ds41::PrefillQueueItem {
         const int32_t total = static_cast<int32_t>(r.prompt.size());
-        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial};
+        ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial,
+                                    even_rows_of(r)};
         if (!engine->prefix_inflight_share_enabled) return item;
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
@@ -1419,7 +1424,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t rem_after = static_cast<int32_t>(r.prompt.size()) - next_pos0;
                 const int32_t next_max_chunk =
                     ds41::effective_prefill_chunk_cap(engine->max_prefill_chunk, sl.is_short);
-                const int next_chunk = std::min(rem_after, next_max_chunk);
+                const int next_chunk = ds41::next_long_chunk(rem_after, next_max_chunk, sl.is_short ? 0 : even_rows_of(r));
                 if (next_chunk >= 128) {
                     const bool next_vis_class = vis_class(next_pos0, next_pos0 + next_chunk);
                     const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&

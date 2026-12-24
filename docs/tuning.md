@@ -134,6 +134,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |
 | `DS41_KV_VMM` | `1` | on | Elastic CUDA VMM backing for paged KV pools (zero-RAM VA reservation + on-demand slab map/unmap) |
 | `DS41_PREFILL_SRTF` | `1` | on | The waiting prompt with the least left to prefill goes first |
+| `DS41_PREFILL_EVEN_ROWS` | `0` | opt-in | Two nodes, NVMe expert offload: a prompt whose last chunk would be shorter than this many tokens is cut into the same number of even chunks, for example 24K into 12K + 12K instead of 16K + 8K. A short chunk reads about as many experts from the SSD as a long one, so the GPU would wait for the drive. `1` = `10240`. A rest of 1,024 tokens or fewer, chunks that would all be shorter than this, and prompts with images stay as before. Chunk borders still depend on the prompt alone. Only rank 0 reads it |
 | `DS41_PREFILL_SRTF_TIE_ROWS` | `0` | opt-in | Prompts whose lengths differ by at most this many tokens go in order of arrival |
 | `DS41_SP_MIN_M` | `640` | value | Smallest prefill chunk that is split over the ranks. Three nodes: `256` |
 | `DS41_TP3_AG_CHUNK_KB` | `4096` | value | Three nodes only: largest round of a prefill all-gather in KiB, `0` = 12 MiB rounds |

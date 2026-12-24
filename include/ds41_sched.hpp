@@ -199,6 +199,7 @@ struct PrefillQueueItem {
     // held for its prefix can resume, 0 = nobody waits for it. Held requests are never in the queue.
     int32_t  unblock_tokens   = 0;
     uint64_t arrival          = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
+    int32_t  even_rows        = 0; // for next_long_chunk(), 0 = full chunks and a rest
 };
 
 struct PrefillFairness {
@@ -351,6 +352,30 @@ inline int32_t effective_prefill_chunk_cap(int32_t max_chunk, bool is_short) noe
     return is_short ? max_chunk : ((max_chunk / 2) * 2);
 }
 
+// Two nodes read about the same experts from the SSD for a short chunk as for a full one. Below about 10,000 rows the GPU
+// is done first and waits for the drive.
+inline constexpr int32_t kPrefillEvenRowsTp2 = 10240;
+
+// DS41_PREFILL_EVEN_ROWS=<rows>, default 0 = off: see next_long_chunk(). Two nodes only, 1 takes the measured value.
+inline int32_t prefill_even_rows(const char* v, int world_size) noexcept {
+    const int rows = v && world_size == 2 ? std::atoi(v) : 0;
+    return rows == 1 ? kPrefillEvenRowsTp2 : std::clamp(rows, 0, 16384);
+}
+
+// Rows of the next chunk of a long prompt that has `remaining` rows left. If the rest behind the full chunks is shorter
+// than `even_rows`, all rows go into the same number of even chunks, unless those would be shorter than that as well.
+// That leaves the bits alone: from DS41_PREFIX_CLASS_MIN_M rows on the kernels give a row the same bits in every chunk,
+// which prefix resume rests on as well (ds41_prefix_resume.hpp). A shorter rest stays as it is.
+// The result depends on the prompt alone, never on other requests.
+inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, int32_t even_rows) noexcept {
+    constexpr int32_t kGranule = 128, kMinRest = 1025;
+    if (remaining <= chunk) return remaining;
+    const int32_t n    = (remaining + chunk - 1) / chunk;
+    const int32_t rest = remaining - (n - 1) * chunk;
+    const int32_t even = std::min(chunk, (remaining / n + kGranule - 1) / kGranule * kGranule);
+    return rest >= even_rows || rest < kMinRest || even < even_rows ? chunk : even;
+}
+
 // Traffic-invariant interleaved prefill scheduler:
 //  - If short prompts wait, they run in their own micro-prefill turn (up to max_short_per_step)
 //    without altering the fixed chunk size (`fixed_long_chunk`, even multiple of 256) of any long prompt!
@@ -407,10 +432,10 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 
     if (!longs.empty()) {
         if (fairness) fairness->consecutive_short = 0;
-        // Strict fixed even chunk size (only final tail can be < fixed_long_chunk)
+        // Strict fixed even chunk size (without even_rows only the final tail can be < fixed_long_chunk)
         int32_t aligned_chunk = effective_prefill_chunk_cap(fixed_long_chunk, /*is_short=*/false);
         const PrefillQueueItem& next = longs[first_long_prompt(longs, order)];
-        int32_t take = std::min(aligned_chunk, next.remaining_tokens);
+        int32_t take = next_long_chunk(next.remaining_tokens, aligned_chunk, next.even_rows);
         plan.push_back({next.request_id, take, false});
     }
     return plan;
