@@ -5602,6 +5602,7 @@ private:
     float*         d_tp2_guess_raw_   = nullptr; // [kPrefillGuessRows, 384]
     uint32_t*      h_tp2_guess_value_ = nullptr; // pinned [384]
     cudaEvent_t    tp2_guess_ev_      = nullptr; // `h_tp2_guess_value_` is written
+    int            tp2_guess_rows_    = 0;       // rows of the guessed layer
     uint64_t       tp2_guess_read_    = 0ULL;    // experts
     uint64_t       tp2_guess_used_    = 0ULL;
     uint32_t tp2_overflow_staging_slots_ = 0u;

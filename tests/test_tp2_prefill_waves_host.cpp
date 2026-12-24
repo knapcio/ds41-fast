@@ -495,19 +495,26 @@ void test_guess() {
     CHECK(wl::parse_prefill_ahead_env("16", 3) == 0u && wl::parse_prefill_ahead_env("16", 4) == 0u);
     CHECK(wl::parse_prefill_ahead_env("-1", 1) == 0u && wl::parse_prefill_ahead_env("4x", 1) == 0u);
     CHECK(wl::parse_prefill_ahead_env("99999", 1) == uint32_t(wl::kNumExperts));
-    CHECK(wl::prefill_guess_rows(5, 40) == 40 && wl::prefill_guess_rows(5, 4096) == wl::kPrefillGuessRows);
-    CHECK(wl::prefill_guess_rows(ds41::kNumLayers - 1, 4096) == 1);
-
-    std::array<uint32_t, wl::kNumExperts> value{};
+    // Ten rows: 325.4 votes and the floor of ten rows are 332.
+    std::array<uint32_t, wl::kNumExperts> votes{};
     std::array<bool, wl::kNumExperts>     resident{};
     for (int e = 0; e < wl::kNumExperts; ++e) {
-        value[size_t(e)]    = e % 2 == 0 ? wl::kPrefillGuessMinValue : wl::kPrefillGuessMinValue - 1u;
+        votes[size_t(e)]    = e % 2 == 0 ? 326u : 325u;
         resident[size_t(e)] = e % 3 == 0;
     }
-    const auto some = wl::pick_prefill_guesses(value.data(), resident.data(), 5u);
-    CHECK((some == std::vector<uint16_t>{2, 4, 8, 10, 14}));
-    CHECK(wl::pick_prefill_guesses(value.data(), resident.data(), 0u).empty());
-    CHECK(wl::pick_prefill_guesses(value.data(), resident.data(), wl::kNumExperts).size() == wl::kNumExperts / 3u);
+    const auto pick = [&](int rows, uint32_t slots, uint32_t limit) {
+        return wl::pick_prefill_guesses(votes.data(), 10, rows, resident.data(), slots, limit);
+    };
+    CHECK((pick(10, 40u, 5u) == std::vector<uint16_t>{2, 4, 8, 10, 14}));
+    CHECK(pick(10, 40u, 0u).empty());
+    CHECK(pick(10, 1000u, wl::kNumExperts).size() == wl::kNumExperts / 3u);
+    // Each of the 256 cold experts is needed with 90 %, so nine picks and nine that are left out fill 16 places.
+    CHECK(pick(10, 16u, 1000u).size() == 9u);
+    // Ten voters for 4,000 rows: every expert is needed, and the first bank is known.
+    votes.fill(0u);
+    CHECK(pick(10, 40u, 1000u).empty());
+    const auto all = pick(4000, 40u, 1000u);
+    CHECK(all.size() == 40u && all.front() == 1u && all[1] == 2u && all[2] == 4u && all.back() == 59u);
 }
 
 std::string read_text(const char* path) {

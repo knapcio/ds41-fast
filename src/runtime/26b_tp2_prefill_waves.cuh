@@ -93,7 +93,9 @@ int Ds41Tp4Runtime::tp2_guess_after(int layer) const noexcept {
 bool Ds41Tp4Runtime::tp2_launch_guess(int layer, const Tp2PrefillChunk& c, std::string* err_out) {
     if (layer < 0) return true;
     const LayerWeights& w = weights_->layer(layer);
-    const int    rows  = ds41::tp2_wave_lm::prefill_guess_rows(layer, c.M);
+    const int    tail  = ced_exact_compute_tail_for_layer(layer); // later layers may drop earlier rows
+    tp2_guess_rows_    = tail > 0 ? std::min(c.M, tail) : c.M;
+    const int    rows  = std::min(tp2_guess_rows_, ds41::tp2_wave_lm::kPrefillGuessRows);
     const size_t first = static_cast<size_t>(c.M - rows);
     return check_cuda(ds41::router_pred::launch_prefill_guess(
                           c.act_fp8 + first * kHiddenSize, c.act_scale + first * (kHiddenSize / 32), rows,
@@ -107,8 +109,9 @@ bool Ds41Tp4Runtime::tp2_launch_guess(int layer, const Tp2PrefillChunk& c, std::
 bool Ds41Tp4Runtime::tp2_start_guess_read(int layer, int bank, std::string* err_out) {
     if (layer < 0) return true;
     if (!check_cuda(cudaEventSynchronize(tp2_guess_ev_), "tp2 prefill guess wait", err_out)) return false;
-    auto eids = ds41::tp2_wave_lm::pick_prefill_guesses(h_tp2_guess_value_, tp2_resident_mask(layer).data(),
-                                                        std::min(tp2_pf_ahead_max_, tp2_prefill_bank_slots_));
+    auto eids = ds41::tp2_wave_lm::pick_prefill_guesses(
+        h_tp2_guess_value_, std::min(tp2_guess_rows_, ds41::tp2_wave_lm::kPrefillGuessRows), tp2_guess_rows_,
+        tp2_resident_mask(layer).data(), tp2_prefill_bank_slots_, std::min(tp2_pf_ahead_max_, tp2_prefill_bank_slots_));
     if (eids.empty()) return true;
     tp2_guess_read_ += eids.size();
     ds41::tp2::PrefillBankHandle handle{};
