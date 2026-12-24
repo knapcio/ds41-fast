@@ -939,6 +939,7 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_lookahead_host \
 	$(BUILD)/test_tp2_prefill_1sweep_host \
 	$(BUILD)/test_tp2_prefill_waves_host \
+	$(BUILD)/test_tp2_prefill_stream_host \
 	$(BUILD)/test_tp2_expert_cache_host \
 	$(BUILD)/test_tp2_dynamic_k_host
 
@@ -1006,7 +1007,10 @@ $(BUILD)/test_tp2_lookahead_host: tests/test_tp2_lookahead_host.cpp tests/tp2_si
 $(BUILD)/test_tp2_prefill_1sweep_host: tests/test_tp2_prefill_1sweep_host.cpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_prefill_slice.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_tail_batch.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_prefill_stream_host: tests/test_tp2_prefill_stream_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_split_moe.cuh include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_tail_batch.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
 $(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp include/ds41_tp2_expert_cache.hpp include/ds41_config.h | $(BUILD)
