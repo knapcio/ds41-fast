@@ -2455,7 +2455,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // Before the budget: tp2_sweep_max_rows() depends on them. The layer-major encoder and the shared pass borrow their
     // memory from the contiguous slabs of mode A.
     tp1_lm_subs_     = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
-    tp1_lm_tail_ = tp1_lm_subs_ > 0 && ds41::tp1_lm::short_tail_from_env();
+    // Two ranks would have to agree on the loan of the shared pass first.
+    tp1_lm_tail_     = tp1_lm_subs_ > 0 && !tp1_lm_split() && ds41::tp1_lm::short_tail_from_env();
     share_max_parts_ = is_mode_a ? ds41::shared_prefill::max_parts_from_env(weights_->world_size()) : 0;
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
