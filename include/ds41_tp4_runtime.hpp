@@ -5569,7 +5569,7 @@ private:
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
     int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
-    int            tp2_guess_chunks_   = 0;       // chunks of one pass that have counted for that layer
+    int      tp2_guess_chunks_ = 0; // blocks of counts in it, one per chunk
     int32_t* d_tp2_guess_eids_ = nullptr;
     float*   d_tp2_guess_rw_   = nullptr;
     int32_t* d_tp2_guess_blk_  = nullptr;

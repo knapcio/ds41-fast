@@ -328,7 +328,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
     if (cudaMalloc(&d_tp2_guess_eids_, kPairs * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&d_tp2_guess_rw_, kPairs * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_tp2_guess_blk_, kBlkBytes) != cudaSuccess ||
-        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_guess_blk_), kTp2MaxPrefillChunks * kBlkBytes, cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_guess_blk_), kBlkBytes * kTp2MaxPrefillChunks, cudaHostAllocDefault) != cudaSuccess) {
         return false;
     }
     int device = 0;
@@ -343,14 +343,14 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
 }
 
 // Counts on the GPU which experts `layer` will probably use: its router on `d_x`, the input of the experts one layer
-// before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR. The chunks
-// of one pass come here one after the other, and all of them count.
+// before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR. Several
+// chunks that share the next sweep call this one after the other, and their counts add up.
 bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out) {
     namespace wl = ds41::tp2_wave_lm;
-    const int chunk = tp2_guess_layer_ == layer ? tp2_guess_chunks_ % kTp2MaxPrefillChunks : 0;
-    tp2_guess_layer_ = -1;
-    if (!tp2_pf_stream_.ready() || rows <= 0 || layer >= tp2_pf_end_layer_ || !weights_->has_layer(layer) ||
-        wl::env_stream_guess_min() == 0) {
+    if (tp2_guess_layer_ != layer) tp2_guess_chunks_ = 0;
+    tp2_guess_layer_ = layer;
+    if (tp2_guess_chunks_ >= kTp2MaxPrefillChunks || !tp2_pf_stream_.ready() || rows <= 0 || layer >= tp2_pf_end_layer_ ||
+        !weights_->has_layer(layer) || wl::env_stream_guess_min() == 0) {
         return true;
     }
     const LayerWeights& w = weights_->layer(layer);
@@ -370,25 +370,25 @@ bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x
     rt_router_topk6_canonical_kernel<<<at, 32, 0, stream_>>>(
         d_router_raw_, w.ffn_gate_bias.data, w.ffn_gate_bias.dtype, d_tp2_guess_eids_, d_tp2_guess_rw_, at);
     rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(d_tp2_guess_eids_, at * kTopK, d_tp2_guess_blk_);
-    tp2_guess_layer_  = layer;
-    tp2_guess_chunks_ = chunk + 1;
     constexpr size_t kCounts = static_cast<size_t>(kCsrParallelBlocks) * kNumRoutedExperts;
-    return check_cuda(cudaMemcpyAsync(h_tp2_guess_blk_ + static_cast<size_t>(chunk) * kCounts, d_tp2_guess_blk_, kCounts * sizeof(int32_t),
-                                      cudaMemcpyDeviceToHost, stream_), "prefill guess counts", err_out);
+    int32_t* const h_blk = h_tp2_guess_blk_ + static_cast<size_t>(tp2_guess_chunks_++) * kCounts;
+    return check_cuda(cudaMemcpyAsync(h_blk, d_tp2_guess_blk_, kCounts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_),
+                      "prefill guess counts", err_out);
 }
 
 // Asks the stream for the experts that `layer` will probably use, before its routing is known. `stream_` was idle since
 // launch_tp2_stream_guess().
 void Ds41Tp4Runtime::tp2_stream_guess(int layer) {
-    if (tp2_guess_layer_ != layer) return;
+    const int blocks = tp2_guess_layer_ == layer ? tp2_guess_chunks_ * kCsrParallelBlocks : 0;
     tp2_guess_layer_ = -1;
+    if (blocks == 0) return;
     const auto resident = tp2_resident_mask(layer);
     const int least = ds41::tp2_wave_lm::env_stream_guess_min();
     std::vector<uint16_t> eids;
     for (int e = 0; e < kNumRoutedExperts; ++e) {
         if (resident[static_cast<size_t>(e)]) continue;
         int n = 0;
-        for (int b = 0; b < tp2_guess_chunks_ * kCsrParallelBlocks; ++b) n += h_tp2_guess_blk_[b * kNumRoutedExperts + e];
+        for (int b = 0; b < blocks; ++b) n += h_tp2_guess_blk_[b * kNumRoutedExperts + e];
         if (n >= least) eids.push_back(static_cast<uint16_t>(e));
     }
     tp2_pf_stream_.guess(layer, eids);
