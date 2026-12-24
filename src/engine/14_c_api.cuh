@@ -1093,6 +1093,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // Pass 23A: Opt-in Rank-0 global 4-rank `DS41TRC2` live trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
+            if (cfg->rank == 0u) eng->spec_trace.open_from_env();
             if (cfg->rank == 0u) {
                 try {
                     const std::string tpath = ds41::res16::env_trace_dump_path();
