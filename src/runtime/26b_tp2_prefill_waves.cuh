@@ -13,7 +13,7 @@
 // h = host time, g = GPU time, both in microseconds since the first mark of the chunk.
 struct Ds41Tp4Runtime::Tp2WaveTrace {
     struct Mark { char kind; int layer, wave, bank, count; double host_us; int ev; };
-    static constexpr size_t kMaxMarks = 32768u;
+    static constexpr size_t kFlushAt = 32768u;
     ~Tp2WaveTrace() {
         if (file) std::fclose(file);
         for (cudaEvent_t e : events) (void)cudaEventDestroy(e);
@@ -40,7 +40,7 @@ void Ds41Tp4Runtime::tp2_trace(char kind, int layer, int wave, int bank, int cou
         tp2_wave_trace_->file = f;
     }
     Tp2WaveTrace& t = *tp2_wave_trace_;
-    if (t.marks.size() >= Tp2WaveTrace::kMaxMarks) tp2_trace_flush(); // whatever the caller forgets
+    if (t.marks.size() >= Tp2WaveTrace::kFlushAt) tp2_trace_flush(); // whatever the caller forgets
     const auto next_event = [&]() {
         if (t.used == static_cast<int>(t.events.size())) {
             cudaEvent_t e = nullptr;
