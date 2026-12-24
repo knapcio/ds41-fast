@@ -5077,6 +5077,50 @@ static void test_row_rounded_idx_a2a_pipeline_and_pairwise_sync() {
     std::printf("[PASS] Hole C row-rounded idx_topk/idx_q A2A pipeline gate + Direct-MR proxy pairwise boundary (512 KiB & 8 MiB)\n");
 }
 
+static void test_first_fault_code_preserved() {
+    uint32_t fault = 0u;
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusInvalidBounds) == 0u,
+          "first latch must return 0");
+    CHECK(ring_host_load_acquire_u32(&fault) == kRingStatusInvalidBounds,
+          "first latch must store kRingStatusInvalidBounds (2)");
+    // Second fault (5) must NOT bitwise-OR with 2 into invalid code 7!
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusTimeout) == kRingStatusInvalidBounds,
+          "second latch must return prior fault code");
+    CHECK(ring_host_load_acquire_u32(&fault) == kRingStatusInvalidBounds,
+          "second latch must preserve first fault code (2, not 7)");
+
+    fault = 0u;
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusShutdown) == 0u,
+          "shutdown latch returns 0");
+    CHECK(ring_host_latch_fault_release_u32(&fault, kRingStatusTransportFailed) == kRingStatusShutdown,
+          "transport fault after shutdown returns shutdown (4)");
+    CHECK(ring_host_load_acquire_u32(&fault) == kRingStatusShutdown,
+          "shutdown (4) + transport (3) must preserve 4, not produce 7");
+
+    // Multi-threaded race across all codes 1..5 must always keep exactly one valid code.
+    for (int trial = 0; trial < 200; ++trial) {
+        uint32_t shared_fault = 0u;
+        const uint32_t codes[5] = {
+            kRingStatusInvalidOp,
+            kRingStatusInvalidBounds,
+            kRingStatusTransportFailed,
+            kRingStatusShutdown,
+            kRingStatusTimeout,
+        };
+        std::vector<std::thread> ths;
+        for (int i = 0; i < 5; ++i) {
+            ths.emplace_back([&, i]() {
+                (void)ring_host_latch_fault_release_u32(&shared_fault, codes[(i + trial) % 5]);
+            });
+        }
+        for (auto& th : ths) th.join();
+        const uint32_t final_code = ring_host_load_acquire_u32(&shared_fault);
+        CHECK(final_code >= kRingStatusInvalidOp && final_code <= kRingStatusTimeout,
+              "concurrent fault latch produced invalid code=%u", final_code);
+    }
+    std::printf("[PASS] test_first_fault_code_preserved (#21 atomic CAS keeps first fault code)\n");
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -5101,6 +5145,7 @@ int main() {
     test_rsag_helper_spin_ms_control();
     test_glp_ag_canonicalization_across_rsag_threshold();
     test_row_rounded_idx_a2a_pipeline_and_pairwise_sync();
+    test_first_fault_code_preserved();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

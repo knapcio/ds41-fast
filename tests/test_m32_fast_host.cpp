@@ -249,6 +249,27 @@ static void moe() {
               (split && on && pdl && M >= 33 && M <= 64 && (mode == 0 || mode == 5)));
     }
     CHECK(!c1::Options{}.redasync64);
+    CHECK(c1::Options{}.redasync_fast_m8 == 0u);
+    {
+        using namespace m32_fast;
+        CHECK(MoeRedAsyncFastM8{}.mask == kFastM8All && MoeRedAsyncFastM8{}.known);
+        unsigned out = 99u;
+        CHECK(parse_moe_redasync_fast_m8_into(nullptr, out) && out == kFastM8All);
+        CHECK(parse_moe_redasync_fast_m8_into("", out) && out == kFastM8All);
+        for (unsigned m = 0u; m <= kFastM8All; ++m) {
+            const std::string s = std::to_string(m);
+            CHECK(parse_moe_redasync_fast_m8_into(s.c_str(), out) && out == m);
+        }
+        for (const char* bad : {"4", "7", "01", "1 ", " 1", "-1", "+1", "on", "true", "0x3"}) {
+            out = 99u;
+            CHECK(!parse_moe_redasync_fast_m8_into(bad, out) && out == 0u);
+        }
+        unsetenv("DS41_MOE_REDASYNC_FAST_M8");
+        CHECK(moe_redasync_fast_m8_mask() == kFastM8All && moe_redasync_fast_m8_snapshot().known);
+        CHECK(c1::options().redasync_fast_m8 == kFastM8All);
+        // Output-neutral: does not affect startup agreement tags.
+        CHECK(startup_tag(join(kDefaultMask, 0u)) == 0ULL);
+    }
     // DS41_DECODE_M64_FAST bit 8: mode 5 and the 2560-column split at 33..64, nothing else moves.
     for (unsigned hi : {0u, 6u, 8u, 14u}) for (int M = 1; M <= 96; ++M) {
         const unsigned mask = m32_fast::join(14, hi);

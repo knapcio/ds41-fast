@@ -1403,9 +1403,11 @@ std::vector<Fwd> pairs_of(const Prompt& prompt, uint64_t key, int32_t slot, bool
 }
 
 void test_run_switch_and_split() {
-    CHECK(!run::parse_env(nullptr) && !run::parse_env("") && !run::parse_env("0") && !run::parse_env("on") &&
-          !run::parse_env("2") && !run::parse_env("1 ") && run::parse_env("1"));
+    CHECK(run::parse_env(nullptr) && run::parse_env("") && run::parse_env("1") && run::parse_env("on") &&
+          !run::parse_env("0") && !run::parse_env("off") && !run::parse_env("2") && !run::parse_env("1 "));
     ::unsetenv("DS41_PREFILL_MULTI_PAIR_CMD");
+    CHECK(run::enabled_from_env());
+    ::setenv("DS41_PREFILL_MULTI_PAIR_CMD", "0", 1);
     CHECK(!run::enabled_from_env());
     ::setenv("DS41_PREFILL_MULTI_PAIR_CMD", "1", 1);
     CHECK(run::enabled_from_env());

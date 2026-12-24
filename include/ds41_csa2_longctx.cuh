@@ -5496,6 +5496,7 @@ void lctx_csa2_indexer_prefill_mxf4_kernel(
                     my_ti[qi] = sm_top_i[q * kIndexTopK + kIndexTopK - 1];
                 }
             }
+            __syncthreads(); // every warp finishes reading sm_n_cand[0..Q_BLK-1] before next iter writes
         }
         cur = nxt;
     }

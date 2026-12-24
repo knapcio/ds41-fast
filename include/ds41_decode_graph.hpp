@@ -287,6 +287,7 @@ struct DecodeGraphKey {
     uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles
     uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
     uint8_t  short_idx_skip     = 0; // Pass 12B: bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
+    uint8_t  glp_active         = 0; // Per-step GLP active bit (0 = unsteered stock, 1 = steered GLP)
     uint64_t generation         = 0;
 
     bool operator==(const DecodeGraphKey& o) const noexcept {
@@ -303,6 +304,7 @@ struct DecodeGraphKey {
                longctx_flags == o.longctx_flags &&
                short_idx_skip == o.short_idx_skip &&
                mixed_slots == o.mixed_slots &&
+               glp_active == o.glp_active &&
                generation == o.generation;
     }
 };
@@ -327,7 +329,8 @@ struct DecodeGraphKeyHash {
             (static_cast<uint64_t>(k.segment)            << 22) |
             (static_cast<uint64_t>(k.short_idx_skip)     << 24) |
             (static_cast<uint64_t>(k.longctx_flags)      << 40) |
-            (static_cast<uint64_t>(k.mixed_slots)        << 48);
+            (static_cast<uint64_t>(k.mixed_slots)        << 48) |
+            (static_cast<uint64_t>(k.glp_active)         << 56);
         mix(bits);
         mix(k.generation);
         return static_cast<size_t>(h);

@@ -2,7 +2,7 @@
 
 *This page has only what is specific to this ring. The steps that all topologies share are in [Running ds41-fast](running.md). With a switch, see [tp4.md](tp4.md); with three Sparks, [tp3.md](tp3.md).*
 
-**Status: qualified in v0.17.0 on a physical four-Spark switchless ring (SparkIndex 2.3 = 94.6, #1 Native; opt-in `SPARKNET_DIR` build since v0.7.4).** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
+**Status: qualified on a physical four-Spark switchless ring (`v0.18.0`: SparkIndex 2.3 = 95.5, #1 Unchanged / #2 Overall; opt-in `SPARKNET_DIR` build since v0.7.4).** The stock switched transport is unchanged unless you build with `SPARKNET_DIR` and set `DS41_SPARKNET_MAP`.
 
 The backend is [christopherowen/dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking) (`sparknet`, Apache-2.0) by Christopher Owen, a plain-C RoCE library. On a four-node cable ring it:
 
@@ -38,7 +38,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 ## Configure and launch
 
 1. Deploy the rebuilt `libds41_fast.so` to all four nodes.
-2. Keep `DS41_PEERS` set to the four management LAN endpoints (`<mgmt-ip>:29610`) in rank order. They carry startup handshakes and TCP fallback control traffic. Since compact RDMA control bursts (`DS41_ROCE_PREFILL_CTRL=1`, default ON) carry long prompt chunks directly over the ring (`~0.037 ms` vs `53–161 ms` over Wi-Fi TCP), Wi-Fi management no longer bottlenecks prefill. `DS41_VERBS` is not used on the ring; leave it at its default.
+2. Set `DS41_PEERS` to four mutually reachable endpoints (`<ip>:29610`) in rank order. They carry startup handshakes and TCP control traffic. Management LAN works out of the box (compact RDMA control bursts `DS41_ROCE_PREFILL_CTRL=1` and `DS41_PREFILL_MULTI_PAIR_CMD=1` keep long prompt chunks on the RoCE ring), and routing `DS41_PEERS` over the wired 200G mesh removes remaining Wi-Fi control jitter (see [below](#wired-200g-control-plane-ds41_peers)). `DS41_VERBS` is not used on the ring; leave it at its default.
 3. Put the `sparknet` node map (JSON) at the same absolute path (no `~`) on all four nodes. See [the address plan](#cable-and-address-plan) below.
 4. Add the Sparknet variables to `DS41_ENV` in `cluster.conf`. Keep the array on one line, because the launcher rejects multi-line arrays:
 
@@ -47,6 +47,17 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
    ```
 
 5. Launch with `scripts/cluster_start.sh --config cluster.conf`.
+
+### Wired 200G control plane (`DS41_PEERS`)
+
+If your Sparks only share a Wi-Fi management network, occasional wireless packet loss or retransmit bursts can still cause ~1.3&nbsp;s TCP control stalls during request admission, prefix-cache replay, or staggered concurrency. Pointing `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables, and leaving `DS41_HOSTS` on your SSH management addresses) eliminates Wi-Fi from the control path and delivers ~0.01&nbsp;s warm replays and 1.18&nbsp;s zero-jitter staggered C4 gaps:
+
+```bash
+# Example using RFC 5737 documentation addresses routed over the 200G ConnectX-7 mesh:
+DS41_PEERS="203.0.113.11:29610,203.0.113.12:29610,203.0.113.13:29610,203.0.113.14:29610"
+```
+
+Verify every node can ping all four peer IPs over the wired ring before launching.
 
 ### Environment variables
 
@@ -233,19 +244,19 @@ All four devices should grow by a similar amount. `packet_seq_err` in `ports/1/h
 
 ## Benchmarks
 
-Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.17.0`, pure built-in defaults with zero `DS41_RING4_*` or `DS41_ROCE_PREFILL_CTRL` overrides, CUDA&nbsp;13.5.79 build with `sparknet v0.8.0`, Vision ON, GLP OFF, `20.97M` elastic KV pool, `8 GiB` Engram cache, `0` `packet_seq_err` across all 16 HCAs):
+Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.18.0`, pure built-in defaults, CUDA&nbsp;13.5.79 build with `sparknet v0.8.0`, wired 200G control plane, Vision ON, GLP OFF, `0-ULP` lossless, `0 0 0 0` `packet_seq_err` across all 16 HCAs):
 
-### SparkModelBench (7/7 lanes, `--effort low`, suite `b1bb59a4f9a0`)
+### SparkModelBench (official 7/7 lanes, `--effort low`, commit `7e5b724`)
 
-| Test | Capped 2,200&nbsp;MHz (release parity) | Uncapped (official leaderboard) |
+| Test | Capped 2,200&nbsp;MHz (6-lane baseline) | Uncapped (official 7/7 leaderboard) |
 | :--- | :--- | :--- |
-| **SparkIndex 2.3** | — (6/7 lanes) | **94.6** (`#1 Native`, `11/12` quality, `15/15` gates, `20.0/20.0` fidelity) |
-| Decode, code / prose / structured | **136.4** / **85.2** / **184.6**&nbsp;tok/s | **141.1** / **86.3** / **188.2**&nbsp;tok/s |
-| Concurrency (C1 / C2 / C4 / C8) | 99.4 / 133.8 / **207.3** / **296.6**&nbsp;tok/s | 103.2 / 140.1 / **207.6** / **304.2**&nbsp;tok/s (`308.4` peak) |
-| Staggered C4 wall (gap) | **13.83&nbsp;s** (1.24–1.35&nbsp;s) | **13.66&nbsp;s** (1.30–1.34&nbsp;s) |
-| Cold prefill (8K / 32K / 64K / 128K / 256K) | 11,530 / 17,096 / 17,810 / **17,948** / 17,094&nbsp;tok/s | 11,861 / 16,526 / 16,848 / **17,272** / 16,717&nbsp;tok/s |
-| Warm replay TTFT (8K–256K) | **0.01–0.03&nbsp;s** (`629K–10.2M tok/s`) | **0.004–0.020&nbsp;s** (`396.6×` speedup) |
-| 2-hop needles (16K–128K) &amp; NLL | **24/24** (`52.40&nbsp;s`) · short `1.29618` / 32K `0.55353` (`0.00000` diff vs switched) | **24/24** (`63.82&nbsp;s`) · short `1.29618` / 32K `0.55353` (`0` non-finite) |
+| **SparkIndex 2.3** | — (6/7 lanes) | **95.5** (`95.4933`, **`#1 Unchanged` / `#2 Overall`**, `11/12` quality, `15/15` gates, `20.0/20.0` fidelity) |
+| Decode, code / prose / structured | **142.21** / **87.55** / **193.58**&nbsp;tok/s | **142.83** / **88.32** / **194.77**&nbsp;tok/s (peak `145.7` / `104.8` / `198.2`, structured **`#1 Overall`**) |
+| Concurrency (C1 / C2 / C4 / C8) | 106.31 / 134.61 / **210.20** / **292.97**&nbsp;tok/s | 106.81 / 137.66 / **213.50** / **311.85**&nbsp;tok/s (`316.6` peak) |
+| Staggered C4 wall (max gap) | **13.74&nbsp;s** (R3 `13.70&nbsp;s`, gap `1.18&nbsp;s`) | **13.41&nbsp;s** (R2 `12.99&nbsp;s`, gap `1.18&nbsp;s` every round) |
+| Cold prefill (8K / 32K / 64K / 131K / 262K) | 12,358 / 16,717 / 17,412 / **17,630** / 17,159&nbsp;tok/s | 12,406 / 16,909 / 17,601 / **17,571** / 17,508&nbsp;tok/s |
+| Warm replay TTFT (8K–262K) | **0.004–0.010&nbsp;s** (`22.45M tok/s` at 262K) | **0.004–0.014&nbsp;s** (`19.15M tok/s` at 262K) |
+| 2-hop needles (16K–128K) &amp; NLL | **24/24** (`47.80&nbsp;s`) · `NLL 0.87145` (`0` non-finite) | **24/24** (`47.32&nbsp;s`) · `NLL 0.87145` (short `1.29618` / 32K `0.55353`, `0` non-finite) |
 
 ### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.17.0`, capped 2,200&nbsp;MHz)
 

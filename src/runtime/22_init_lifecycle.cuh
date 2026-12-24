@@ -27,6 +27,8 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     mix(static_cast<uint64_t>(ds41::prefill_w1w3_p24d::env_w1w3_p43a()));
     h = ds41::prefill_p24a::fold_w2_decoupled_tx_startup_digest(
         h, ds41::prefill_p24a::env_w2_decoupled_tx_mode());
+    h = ds41::prefill_p24a::fold_w2_decoupled_tx_unified_startup_digest(
+        h, ds41::prefill_p24a::env_w2_decoupled_tx_unified());
     h = startup_digest(h, env_ced_w2_p24b(), env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m(),
                        cyclic4_ced::env_prefill_moe_p13c_max_m(sp_ranks()), env_m1_p24b(), env_pp_fuse_p43b());
     // Fold all transport-critical prefill W2 overrides so no two ranks can diverge across
@@ -1420,6 +1422,19 @@ bool Ds41Tp4Runtime::init(
                     fail_what = "prepare_m32_redasync_kernels";
                 }
             }
+            if (fail_err == cudaSuccess && (c1_opts.redasync || c1_opts.redasync64) && c1_opts.redasync_fast_m8 != 0u) {
+                const cudaError_t fm8_err = ds41::decode_moe_lpt::prepare_m32_redasync_fast_m8_kernels(
+                    redasync_width, c1_opts.redasync_fast_m8);
+                if (fm8_err == cudaErrorInvalidConfiguration) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr,
+                        "[ds41_tp4] rank=%d DS41_MOE_REDASYNC_FAST_M8: fallback to 0 (< 3 CTAs/SM); keeping RedAsync active\n",
+                        weights_->rank());
+                } else if (fm8_err != cudaSuccess) {
+                    fail_err = fm8_err;
+                    fail_what = "prepare_m32_redasync_fast_m8_kernels";
+                }
+            }
             if (fail_err != cudaSuccess) {
                 if (pdl_ra_explicit || !is_recoverable_pdl_err(fail_err)) {
                     (void)check_cuda(fail_err, fail_what ? fail_what : "c1_moe_pdl_redasync init", err_out);
@@ -1584,6 +1599,19 @@ bool Ds41Tp4Runtime::init(
                          m32::kPdlMinM, m32::kMaxM, rp.known ? "" : " WARNING: value not recognised, off",
                          rp.mask != 0u && !ds41::decode_fused::decode_pdl_env_enabled() ? " WARNING: DS41_DECODE_PDL=0, inactive" : "");
         }
+    }
+    // DS41_MOE_REDASYNC_FAST_M8 (default 3 since v0.18.0): changes no output bit.
+    {
+        namespace m32 = ds41::m32_fast;
+        const auto& fm8 = m32::moe_redasync_fast_m8_snapshot();
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MOE_REDASYNC_FAST_M8=%u: w1w3=%d w2=%d at %d-%d rows%s%s\n",
+                     weights_->rank(), fm8.mask,
+                     (fm8.mask & m32::kFastM8W1W3) ? 1 : 0,
+                     (fm8.mask & m32::kFastM8W2) ? 1 : 0,
+                     m32::kMinM, m32::kMaxM64,
+                     fm8.known ? "" : " WARNING: value not recognised, off",
+                     fm8.mask != 0u && !(c1_moe_pdl_redasync_ && ds41::decode_moe_opt::decode_pdl_env_default())
+                         ? " WARNING: needs DS41_C1_MOE_PDL_REDASYNC and DS41_DECODE_PDL, inactive" : "");
     }
     // DS41_DECODE_M32_FAST (default 14): decode fast paths for 9..32 rows.
     {
@@ -3549,6 +3577,7 @@ void Ds41Tp4Runtime::clear_glp() noexcept {
         d_glp_rsqrt_part_ = nullptr;
     }
     glp_enabled_ = false;
+    glp_step_active_ = true;
     glp_alpha_ = 0.0f;
     glp_hook_point_ = ds41::GlpHookPoint::PostLayerResidual;
     glp_cache_namespace_id_ = ds41::glp::kStockCacheNamespaceId;

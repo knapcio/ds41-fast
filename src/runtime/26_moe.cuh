@@ -1775,7 +1775,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                              use_p24a_sb ? "p24a" : use_tma_w2_sb ? "tma" : "p16b", dmr_bands, dmr_bcols,
                              int(use_p42d_fused_sh), int(persist_m32));
             }
-            const bool use_p24a_early_res = ds41::prefill_p24a::can_use_p24a_early_reserve(
+            const int sb_decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+            const uint32_t sb_ring_slots = comm_.w2_direct_mr_ring_slots;
+            const bool sb_use_decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_unified(
+                ds41::prefill_p24a::env_w2_decoupled_tx_unified(),
+                sb_decoupled_mode, /*resw2=*/false,
+                direct_mr_plan.valid, dmr_bands, dmr_q_el * sizeof(float),
+                comm_.w2_direct_mr_pairwise_min_bytes,
+                static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                sb_ring_slots);
+            const bool sb_decoupled_late_rx = sb_use_decoupled_tx && (sb_decoupled_mode >= 2);
+            const bool use_p24a_early_res = !sb_use_decoupled_tx && ds41::prefill_p24a::can_use_p24a_early_reserve(
                 ds41::prefill_p24a::env_w2_p24a_enabled(),
                 ds41::prefill_p24a::env_w2_p24a_early_reserve(),
                 static_cast<bool>(comm_.w2_direct_mr_reserve_tx_ahead), dmr_bands);
@@ -1794,21 +1805,23 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             } sb_dmr_poison_guard{comm_.poison_ring, false};
 
             sb_dmr_poison_guard.armed = true;
-            if (!comm_.w2_direct_mr_reserve_tx(
-                    0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
-                    d_moe_out, comm_stream_, direct_mr_plan.pad_rank_mask) ||
-                !check_cuda(cudaEventRecord(sp_w2_tx_ev_[0], comm_stream_), "sp_w2_tx_ev[0] record", err_out)) {
-                if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx[0] failed";
-                return false;
-            }
-            if (use_p24a_early_res) {
-                float* d_local_q_1 = d_moe_out + dmr_q_el;
-                if (!comm_.w2_direct_mr_reserve_tx_ahead(
-                        1u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
-                        d_local_q_1, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
-                    !check_cuda(cudaEventRecord(sp_w2_tx_ev_[1], comm_stream_), "sp_w2_tx_ev[1] ahead", err_out)) {
-                    if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead[1] failed";
+            if (!sb_use_decoupled_tx) {
+                if (!comm_.w2_direct_mr_reserve_tx(
+                        0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
+                        d_moe_out, comm_stream_, direct_mr_plan.pad_rank_mask) ||
+                    !check_cuda(cudaEventRecord(sp_w2_tx_ev_[0], comm_stream_), "sp_w2_tx_ev[0] record", err_out)) {
+                    if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx[0] failed";
                     return false;
+                }
+                if (use_p24a_early_res) {
+                    float* d_local_q_1 = d_moe_out + dmr_q_el;
+                    if (!comm_.w2_direct_mr_reserve_tx_ahead(
+                            1u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
+                            d_local_q_1, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
+                        !check_cuda(cudaEventRecord(sp_w2_tx_ev_[1], comm_stream_), "sp_w2_tx_ev[1] ahead", err_out)) {
+                        if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead[1] failed";
+                        return false;
+                    }
                 }
             }
             {
@@ -1817,11 +1830,33 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 p24a_l2.active ? static_cast<void*>(d_moe_out_band_) : nullptr,
                 p24a_l2.win_bytes, p24a_l2.pin_bytes, l2_policy_max_win_bytes_);
             for (int b = 0; b < dmr_bands; ++b) {
+                const uint32_t bslot = sb_use_decoupled_tx
+                    ? (static_cast<uint32_t>(b) % sb_ring_slots)
+                    : static_cast<uint32_t>(b);
                 const int band_sm = (b == 0) ? sm_count : overlap_sm_count;
                 float* d_local_q_b = d_moe_out + static_cast<size_t>(b) * dmr_q_el;
                 const int nt_begin = b * dmr_tpb;
                 const int nt_end   = nt_begin + dmr_tpb;
-                const uint32_t desc_idx = static_cast<uint32_t>(b);
+                const uint32_t desc_idx = sb_use_decoupled_tx ? 0u : static_cast<uint32_t>(b);
+                auto prepare_band_tx = [&](const char* wait_tag) -> bool {
+                    if (sb_use_decoupled_tx) {
+                        if (!sb_decoupled_late_rx && b >= static_cast<int>(sb_ring_slots)) {
+                            if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bslot], 0),
+                                            "sb wait rx_reuse_ev", err_out)) {
+                                return false;
+                            }
+                        }
+                        if (!comm_.w2_direct_mr_reserve_tx(
+                                0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem,
+                                direct_mr_plan.pad_zero_count, d_local_q_b, stream_,
+                                direct_mr_plan.pad_rank_mask)) {
+                            if (err_out && err_out->empty()) *err_out = "Direct-MR W2 Decoupled reserve_tx failed";
+                            return false;
+                        }
+                        return true;
+                    }
+                    return check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), wait_tag, err_out);
+                };
                 if (use_ced_w2_p24b) {
                     const int band_c0 = b * dmr_bcols;
                     if (band_sh_inline && !use_p42d_fused_sh) {
@@ -1833,7 +1868,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                             return false;
                         }
                     }
-                    if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "stream wait sp_w2_tx_ev p24b", err_out)) {
+                    if (!prepare_band_tx("stream wait sp_w2_tx_ev p24b")) {
                         return false;
                     }
                     uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
@@ -1897,8 +1932,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                             lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
                             d_moe_out_band_, H, sub_c0, ced_sub_cols);
                         if (sb == 0) {
-                            if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "stream wait sp_w2_tx_ev p18b", err_out)) {
-                                if (comm_.poison_ring) comm_.poison_ring();
+                            if (!prepare_band_tx("stream wait sp_w2_tx_ev p18b")) {
                                 return false;
                             }
                         }
@@ -1931,8 +1965,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         }
                     }
                     if (nt0 == nt_begin) {
-                        if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), "stream wait sp_w2_tx_ev", err_out)) {
-                            if (comm_.poison_ring) comm_.poison_ring();
+                        if (!prepare_band_tx("stream wait sp_w2_tx_ev")) {
                             return false;
                         }
                     }
@@ -2024,6 +2057,42 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     if (comm_.poison_ring) comm_.poison_ring();
                     return false;
                 }
+                if (sb_use_decoupled_tx) {
+                    if (sb_decoupled_late_rx && b >= static_cast<int>(sb_ring_slots)) {
+                        if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bslot], 0),
+                                        "sb wait late rx_reuse_ev", err_out)) {
+                            return false;
+                        }
+                    }
+                    if (b + 1 == dmr_bands && dmr_bands >= static_cast<int>(sb_ring_slots)) {
+                        const uint32_t next_bslot = (bslot + 1u) % sb_ring_slots;
+                        if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[next_bslot], 0),
+                                        "sb wait tail rx_reuse_ev", err_out)) {
+                            return false;
+                        }
+                    }
+                    ++comm_seq_;
+                    if (!comm_.w2_direct_mr_signal_tx_decoupled(dmr_q_el, stream_, 0u, bslot)) {
+                        if (err_out) *err_out = "Direct-MR W2 Decoupled signal_tx failed";
+                        return false;
+                    }
+                    if (!check_cuda(cudaEventRecord(sp_w2_ev_[bslot], stream_), "sb dec w2_ev record", err_out) ||
+                        !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[bslot], 0),
+                                    "comm_stream wait sb dec w2_ev", err_out)) {
+                        return false;
+                    }
+                    if (!comm_.w2_direct_mr_wait_reduce_band(
+                            d_local_q_b, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
+                            dmr_q_el, H, dmr_bcols, b * dmr_bcols, 0, comm_stream_, bslot)) {
+                        if (err_out) *err_out = "Direct-MR W2 Decoupled wait_reduce_band failed";
+                        return false;
+                    }
+                    if (!check_cuda(cudaEventRecord(sp_w2_tx_ev_[bslot], comm_stream_),
+                                    "sb dec rx_reuse_ev record", err_out)) {
+                        return false;
+                    }
+                    continue;
+                }
                 if (!check_cuda(cudaEventRecord(sp_w2_ev_[b], stream_), "sp_w2_ev dmr record", err_out) ||
                     !check_cuda(cudaStreamWaitEvent(comm_stream_, sp_w2_ev_[b], 0), "comm_stream wait sp_w2_ev dmr", err_out)) {
                     if (comm_.poison_ring) comm_.poison_ring();
@@ -2080,7 +2149,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 }
             }
             }
-            if (dmr_lag1) {
+            if (dmr_lag1 && !sb_use_decoupled_tx) {
                 const int last_b = dmr_bands - 1;
                 float* d_local_q_last = d_moe_out + static_cast<size_t>(last_b) * dmr_q_el;
                 if (!comm_.w2_direct_mr_wait_reduce(

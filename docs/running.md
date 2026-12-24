@@ -259,6 +259,8 @@ Since **v0.10.1**, Native Vision is **on by default** (`0.00 MiB` extra weight R
 | External vision pack (rarely needed) | `--vision-pack FILE` | `DS41_VISION_PACK` | [vision.md](vision.md#external-vision-pack) |
 | GLP vector file | `--glp FILE` | `DS41_GLP_FILE` | [glp.md](glp.md) |
 | GLP strength, `0.0` to `8.0` | `--glp-alpha A` | `DS41_GLP_ALPHA` | [glp.md](glp.md) |
+| Serve stock + GLP together | `--glp-dual-model` | `DS41_GLP_DUAL_MODEL=1` | [glp.md](glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model) |
+| Custom GLP model ID (implies dual) | `--glp-model-name NAME` | `DS41_GLP_MODEL_NAME` | [glp.md](glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model) |
 
 ```bash
 # Disable Vision (text-only)
@@ -266,6 +268,9 @@ scripts/cluster_start.sh --config cluster.conf --no-vision
 
 # Steering, starting with the alpha 0 identity control
 scripts/cluster_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-alpha 0
+
+# Serve stock (deepseek-v4.1-flash-1214) and Weightless GLP (deepseek-v4.1-flash-1214-weightless) at once
+scripts/cluster_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-alpha 1.0 --glp-dual-model
 ```
 
 - Vision reserves a 211.30&nbsp;MiB workspace and adds 0.00&nbsp;MiB of weight RAM.

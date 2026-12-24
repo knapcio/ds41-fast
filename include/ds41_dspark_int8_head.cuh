@@ -4231,6 +4231,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
     __shared__ size_t   sm_row_off[BC_TILE];
     __shared__ size_t   sm_out_off[BC_TILE];
     __shared__ float    sm_bscale[BC_TILE];
+    __shared__ float    sm_mscale[BC_TILE];
     __shared__ float    sm_inv_t[BC_TILE];
     __shared__ float    sm_res16_h[BC_TILE][ds41::res16::kRank];
     __shared__ float    sm_res16_lam[BC_TILE];
@@ -4257,6 +4258,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
             sm_row_off[tid] = static_cast<size_t>(gbi * eff_base_stride + eff_j_base) * static_cast<size_t>(V_local);
             sm_out_off[tid] = static_cast<size_t>(gbi * K + j) * static_cast<size_t>(V_local);
             sm_bscale[tid]  = (base_scale_vec != nullptr) ? __ldg(base_scale_vec + gbi) : base_scale;
+            sm_mscale[tid]  = (mk_scale_vec != nullptr) ? __ldg(mk_scale_vec + gbi) : mk_scale;
             sm_inv_t[tid]   = (temps != nullptr)
                 ? ds41::gumbel_top8::gt8_effective_inv_t(__ldg(temps + gbi))
                 : 1.0f;
@@ -4266,6 +4268,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
         } else {
             sm_valid[tid]  = 0u;
             sm_bscale[tid] = base_scale;
+            sm_mscale[tid] = mk_scale;
             sm_inv_t[tid]  = 1.0f;
             sm_res16_lam[tid] = 0.0f;
         }
@@ -4518,7 +4521,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                 const float inv_t = sm_inv_t[bi];
                 const float base_v = v_ok ? ld_f32_evict(base_logits + roff + v, ef) : 0.0f;
                 const float mk_v   = v_ok ? sm_mk[wid][bi][lane] : 0.0f;
-                float lv = unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * mk_scale);
+                float lv = unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * sm_mscale[bi]);
                 if (has_res16 && v_ok) {
                     const float rlam = sm_res16_lam[bi];
                     if (rlam != 0.0f) {
@@ -4604,7 +4607,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                 const float inv_t = bi_ok ? sm_inv_t[bi] : 1.0f;
                 const float base_v = active ? ld_f32_evict(base_logits + roff + v, ef) : 0.0f;
                 const float mk_v   = active ? sm_mk[wid][bi][l16] : 0.0f;
-                float lv = unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * mk_scale);
+                float lv = !active ? 0.0f : (unit_scales ? (base_v + mk_v) : fmaf(base_v, sm_bscale[bi], mk_v * sm_mscale[bi]));
                 if (has_res16 && active) {
                     const float rlam = sm_res16_lam[bi];
                     if (rlam != 0.0f) {

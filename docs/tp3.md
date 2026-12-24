@@ -72,7 +72,7 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_PREFILL_MOE_P13C_MAX_M` | `384` | Above this row count, split prefill runs the tiled MoE kernels. `768` is the limit of four ranks |
 | `DS41_TP3_WQB_FULL_L2PF` | `1` | At 9–42 decode rows, the MoE all-reduce wait prefetches the whole 15.7&nbsp;MB `wq_b` slice instead of its first 8&nbsp;MiB. `0` = as before |
 | `DS41_DSPARK_WAIT_L2PF` | `1` | The six all-reduce waits of the drafter prefetch up to 2&nbsp;MiB of the weights read next. `0` = off, as with four nodes |
-| `DS41_ENGRAM_QUEUE_LOOKAHEAD` | `1` | The last chunk of a prompt already reads the Engram rows for the next waiting prompt. `0` = off, as with four nodes |
+| `DS41_ENGRAM_QUEUE_LOOKAHEAD` | `1` | The last chunk of a prompt already reads the Engram rows for the next waiting prompt (default `1` on three and four nodes; `0` disables) |
 | `DS41_DECODE_ATTN_HEAD_SPLIT` | `auto` | From 8 rows on, ranks 0 and 1 run their 24 heads as two overlapping blocks of 16. `8` runs three blocks of 8 instead |
 
 The [tuning reference](tuning.md) says more about most of them.

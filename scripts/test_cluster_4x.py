@@ -205,7 +205,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.17.0 TP4", out)
+            self.assertIn("v0.18.0 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -479,9 +479,11 @@ class LauncherTests(unittest.TestCase):
         for args in (["--bind", "0.0.0.0:8199"], ["--bind=0.0.0.0:8199"]):
             self.invoke(*args, reject="127.0.0.1")
             self.invoke(config=f"DS41_EXTRA_ARGS=({' '.join(args)})", reject="127.0.0.1")
-        for args in (["--glp", "vector"], ["--glp=vector"], ["--glp-alpha", "1"], ["--glp-alpha=1"]):
+        for args in (["--glp", "vector"], ["--glp=vector"], ["--glp-alpha", "1"], ["--glp-alpha=1"],
+                     ["--glp-dual-model"], ["--glp-model-name", "alt"], ["--glp-model-name=alt"]):
             self.invoke(config=f"DS41_EXTRA_ARGS=({' '.join(args)})", reject="cannot override")
-        for key in ("DS41_GLP_FILE", "DS41_GLP_ALPHA", "DS41_VISION", "DS41_VISION_PACK"):
+        for key in ("DS41_GLP_FILE", "DS41_GLP_ALPHA", "DS41_GLP_DUAL_MODEL", "DS41_GLP_MODEL_NAME",
+                    "DS41_VISION", "DS41_VISION_PACK"):
             self.invoke(config=f"DS41_ENV=({key}=1)", reject="cannot override")
         for flag in ("--worker", "--rank=1", "--world-size=1", "--max-slots=0",
                      "--lib=/tmp/a.so", "--pack=/tmp/r.ds41", "--peers=10.0.0.1:1",
@@ -582,6 +584,59 @@ class LauncherTests(unittest.TestCase):
                 res.stdout.splitlines(),
                 ["<--glp>", f"<{glp_abs}>", "<--glp-alpha>", "<0.65>"],
             )
+
+    def test_glp_dual_model_serving_and_validation(self):
+        # 1. Valid CLI opt-in dual-model (default steered name and custom --glp-model-name)
+        out = self.invoke("--glp", "~/vec.gguf", "--glp-dual-model")
+        self.assertIn("glp=~/vec.gguf(dual=deepseek-v4.1-flash-1214-weightless)", out)
+        # Only rank 0 receives HTTP-routing flags; all 4 ranks receive --glp
+        self.assertEqual(out.count("--glp ~/vec.gguf"), 4)
+        self.assertEqual(out.count("--glp-dual-model"), 1)
+        self.assertNotIn("--glp-model-name", out)
+
+        out = self.invoke("--glp", "~/vec.gguf", "--glp-alpha", "0.65", "--glp-model-name", "my-weightless")
+        self.assertIn("glp=~/vec.gguf(alpha=0.65,dual=my-weightless)", out)
+        self.assertEqual(out.count("--glp ~/vec.gguf --glp-alpha 0.65"), 4)
+        self.assertEqual(out.count("--glp-dual-model --glp-model-name my-weightless"), 1)
+
+        out = self.invoke("--glp=~/vec.gguf", "--glp-dual-model", "--glp-model-name=custom-glp")
+        self.assertIn("glp=~/vec.gguf(dual=custom-glp)", out)
+        self.assertEqual(out.count("--glp-dual-model --glp-model-name custom-glp"), 1)
+
+        # 2. Environment and config file variants
+        out = self.invoke(DS41_GLP_FILE="/opt/glp/v3.gguf", DS41_GLP_DUAL_MODEL="1")
+        self.assertIn("glp=/opt/glp/v3.gguf(dual=deepseek-v4.1-flash-1214-weightless)", out)
+        self.assertEqual(out.count("--glp-dual-model"), 1)
+
+        out = self.invoke(config=(
+            'DS41_GLP_FILE="~/vec.gguf"\n'
+            "DS41_GLP_ALPHA=1.0\n"
+            "DS41_GLP_DUAL_MODEL=1\n"
+            'DS41_GLP_MODEL_NAME="deepseek-weightless"\n'
+        ))
+        self.assertIn("glp=~/vec.gguf(alpha=1.0,dual=deepseek-weightless)", out)
+        self.assertEqual(out.count("--glp-dual-model --glp-model-name deepseek-weightless"), 1)
+
+        # 3. Fail-closed validation
+        for bad_args, err_sub in (
+            (["--glp-dual-model"], "requires --glp"),
+            (["--glp-model-name", "alt"], "requires --glp"),
+            (["--glp-model-name=alt"], "requires --glp"),
+            (["--glp", "a.gguf", "--glp-dual-model", "--glp-dual-model"], "duplicate --glp-dual-model"),
+            (["--glp", "a.gguf", "--glp-model-name", ""], "--glp-model-name requires"),
+            (["--glp", "a.gguf", "--glp-model-name="], "--glp-model-name requires"),
+            (["--glp", "a.gguf", "--glp-model-name", "--dry-run"], "--glp-model-name requires"),
+            (["--glp", "a.gguf", "--glp-model-name", "a", "--glp-model-name", "b"], "duplicate --glp-model-name"),
+            (["--glp", "a.gguf", "--glp-model-name=a", "--glp-model-name=b"], "duplicate --glp-model-name"),
+            (["--glp", "a.gguf", "--glp-model-name", "deepseek-v4.1-flash-1214"], "cannot equal"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                self.invoke(*bad_args, reject=err_sub)
+
+        self.invoke(DS41_GLP_DUAL_MODEL="1", reject="requires --glp")
+        self.invoke(DS41_GLP_MODEL_NAME="alt", reject="requires --glp")
+        self.invoke(DS41_GLP_FILE="a.gguf", DS41_GLP_DUAL_MODEL="2", reject="DS41_GLP_DUAL_MODEL")
+        self.invoke(config="DS41_GLP_FILE=a.gguf\nDS41_GLP_MODEL_NAME=deepseek-v4.1-flash-1214\n", reject="cannot equal")
 
     def test_cache_size(self):
         for value in ("auto", "0", "16384", "24576"):
@@ -754,7 +809,8 @@ class LauncherTests(unittest.TestCase):
                              ("v0.14.0", True), ("v0140", True),
                              ("v0.15.0", True), ("v0150", True),
                              ("v0.16.0", True), ("v0160", True),
-                             ("v0.17.0", False), ("v0170", False)):
+                             ("v0.17.0", True), ("v0170", True),
+                             ("v0.18.0", False), ("v0180", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -787,7 +843,7 @@ class LauncherTests(unittest.TestCase):
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.17.0 TP4", out)
+        self.assertIn("v0.18.0 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

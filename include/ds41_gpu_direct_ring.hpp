@@ -1011,6 +1011,16 @@ inline uint32_t ring_host_or_release_u32(uint32_t* ptr, uint32_t mask) noexcept 
     return __atomic_fetch_or(ptr, mask, __ATOMIC_RELEASE);
 }
 
+// Latch the first non-zero fault code (1..5) atomically without bitwise-ORing distinct codes.
+inline uint32_t ring_host_latch_fault_release_u32(uint32_t* ptr, uint32_t code) noexcept {
+    if (code == 0u) return ring_host_load_acquire_u32(ptr);
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(ptr, &expected, code, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        return 0u;
+    }
+    return expected;
+}
+
 inline void ring_cpu_pause() noexcept {
 #if defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
@@ -1766,6 +1776,11 @@ struct GpuDirectRingProxyConfig {
     // Switchless four-rank ring only: BF16 all-gathers from this size on go without the CPU relay (see
     // ds41_ring4_opt.hpp). 0: off.
     size_t   ring4_bf16_ag_min_bytes = 0u;
+    // Switchless four-rank ring only (opt-in, default 0): decode AllReduce gathers from this size on go
+    // without the opposite-rank CPU relay (3S per rank, 0-ULP bit-identical).
+    size_t   ring4_decode_ar_min_bytes = 0u;
+    // Switchless four-rank ring only: relay-free Paired-RS for decode Wormhole / RSAG Round 1 (opt-in, default false).
+    bool     ring4_wormhole_paired_rs = false;
     bool     enable_direct_mr   = true;
     uint64_t initial_seq        = 0ull;
     size_t   ring4_ag_min_bytes  = 0u; // Ring4AgConfig; both are ignored unless the transport is a ring4
@@ -1899,6 +1914,7 @@ private:
     struct Ring4Steps; // what the running op still has to forward or publish
     enum class Ring4Gather : uint8_t { BF16_OP, TWO_WAVE, FOUR_WAVE };
     bool ring4_native_ag(size_t nbytes) const noexcept;
+    bool ring4_native_decode_ar(size_t nbytes) const noexcept;
     void ring4_add_gather(
         GpuDirectRingSlot& slot, Ring4Steps& steps, Ring4Gather kind, int wave,
         size_t rx_byte_off, size_t nbytes, bool dual
@@ -1923,9 +1939,11 @@ private:
     GpuDirectRingControl*    ctrl_      = nullptr;
     IRingTransport*          transport_ = nullptr;
     GpuDirectRingProxyConfig cfg_{};
-    bool                     direct_mr_active_ = false;
-    bool                     is_ring4_         = false;
-    size_t                   ring4_ag_min_     = 0u; // effective ring4_bf16_ag_min_bytes, 0: off
+    bool                     direct_mr_active_   = false;
+    bool                     is_ring4_           = false;
+    size_t                   ring4_ag_min_       = 0u; // effective ring4_bf16_ag_min_bytes, 0: off
+    size_t                   ring4_decode_ar_min_ = 0u; // effective ring4_decode_ar_min_bytes, 0: off
+    bool                     ring4_wh_paired_rs_ = false; // effective DS41_RING4_WORMHOLE_PAIRED_RS
     const uint8_t*           slab_base_ = nullptr;
     size_t                   slab_bytes_ = 0;
 
@@ -2013,7 +2031,7 @@ inline bool ring_host_spin_until(GpuDirectRingControl* ctrl, uint32_t timeout_ms
         if (spins == 0u) {
             deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         } else if ((spins & 4095u) == 0u && std::chrono::steady_clock::now() > deadline) {
-            ring_host_or_release_u32(&ctrl->fault, kRingStatusTimeout);
+            ring_host_latch_fault_release_u32(&ctrl->fault, kRingStatusTimeout);
             return false;
         }
         ring_cpu_pause();
@@ -2065,7 +2083,7 @@ inline bool ring_host_try_stage_and_submit_f32(
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
     const size_t nbytes = static_cast<size_t>(elem_count) * sizeof(float);
     if (!slot.tx_buf || nbytes > slot.tx_capacity_bytes) {
-        ring_host_or_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
+        ring_host_latch_fault_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return false;
     }
     std::memcpy(slot.tx_buf, src_f32, nbytes);
@@ -2090,7 +2108,7 @@ inline bool ring_host_try_stage_and_submit_bf16(
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
     const size_t nbytes = static_cast<size_t>(elem_count) * sizeof(uint16_t);
     if (!slot.tx_buf || nbytes > slot.tx_capacity_bytes) {
-        ring_host_or_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
+        ring_host_latch_fault_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return false;
     }
     std::memcpy(slot.tx_buf, src_bf16, nbytes);
@@ -2115,7 +2133,7 @@ inline bool ring_host_try_stage_and_submit_bytes(
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
     const size_t nbytes = static_cast<size_t>(byte_count);
     if (!slot.tx_buf || nbytes > slot.tx_capacity_bytes) {
-        ring_host_or_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
+        ring_host_latch_fault_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return false;
     }
     if (nbytes > 0u) {
@@ -2142,12 +2160,12 @@ inline bool ring_host_try_stage_and_submit_alltoall_bytes(
     const size_t ec = static_cast<size_t>(elem_count);
     const size_t db = static_cast<size_t>(dtype_bytes);
     if (ec > (std::numeric_limits<size_t>::max() / db)) {
-        ring_host_or_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
+        ring_host_latch_fault_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return false;
     }
     const size_t slice_bytes = ec * db;
     if (slice_bytes > (std::numeric_limits<size_t>::max() / world)) {
-        ring_host_or_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
+        ring_host_latch_fault_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return false;
     }
     const size_t total_tx_bytes = slice_bytes * world;
@@ -2157,7 +2175,7 @@ inline bool ring_host_try_stage_and_submit_alltoall_bytes(
     }
     GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
     if (!slot.tx_buf || total_tx_bytes > slot.tx_capacity_bytes || slice_bytes > slot.rx_capacity_bytes) {
-        ring_host_or_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
+        ring_host_latch_fault_release_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return false;
     }
     const size_t r_stride = (in_rank_stride > 0u) ? in_rank_stride : slice_bytes;
@@ -2230,7 +2248,7 @@ inline bool ring_host_wait_slot(GpuDirectRingControl* ctrl, uint64_t seq, uint32
     if (!ring_host_uses_direct_peer_flags(ctrl, &slot)) {
         if (!ring_host_spin_until(ctrl, timeout_ms, [&] { return seen(slot.cpu_done_seq); })) return false;
         if (slot.status == kRingStatusOk) return true;
-        ring_host_or_release_u32(&ctrl->fault, slot.status);
+        ring_host_latch_fault_release_u32(&ctrl->fault, slot.status);
         return false;
     }
     const int  self  = static_cast<int>(ctrl->self_rank);
@@ -2556,6 +2574,14 @@ __device__ __forceinline__ uint32_t ds41_ring_load_fault_device(
     return ds41_ld_acq_sys_u32(&ctrl->fault);
 }
 
+__device__ __forceinline__ uint32_t ds41_ring_latch_fault_sys_u32(
+    uint32_t* __restrict__ ptr,
+    uint32_t code
+) {
+    if (code == 0u) return ds41_ld_acq_sys_u32(ptr);
+    return atomicCAS_system(reinterpret_cast<unsigned int*>(ptr), 0u, static_cast<unsigned int>(code));
+}
+
 // Direct-MR slot send-credit wait: ensures local NIC has completed reading `slot->tx_buf`
 // from `next_seq - kGpuDirectRingSlots` before GPU overwrites `slot->dev_tx_buf`.
 // Fast-path hits in 1 coherent load (~0.1 us) during steady-state 3-slot rotation!
@@ -2580,7 +2606,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_device(
             return ds41_ring_load_fault_device(ctrl) == 0u;
         }
         if (++spins >= max_spin_iters) {
-            atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
+            ds41_ring_latch_fault_sys_u32(&ctrl->fault, static_cast<unsigned int>(kRingStatusTimeout));
             __threadfence_system();
             return false;
         }
@@ -2767,7 +2793,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
 #endif
         if (++spins >= max_spin_iters) {
             if (lane == 0u) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
+                ds41_ring_latch_fault_sys_u32(&ctrl->fault, static_cast<unsigned int>(kRingStatusTimeout));
                 __threadfence_system();
             }
             __syncwarp(0xFFFFFFFFu);
@@ -2849,7 +2875,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_multi_cta_warp_device
         while (!ring_seq_reached(ds41_ld_acq_gpu_u64(&ds->direct_mr_credit_seq), next_seq)) {
             if (ds41_ld_acq_gpu_u32(&ds->fault_cached) != 0u) break;
             if (++spins >= max_spin_iters) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault),
+                ds41_ring_latch_fault_sys_u32(&ctrl->fault,
                                 static_cast<unsigned int>(kRingStatusTimeout));
                 __threadfence_system();
                 ds41_st_rel_gpu_u32(&ds->fault_cached, 1u);
@@ -3026,7 +3052,7 @@ __device__ __forceinline__ uint64_t ds41_ring_signal_ready_device(
             if (!ring_tx_reservation_matches(tx, seq, sidx)) {
                 // Fail before advancing either counter or publishing a doorbell.
                 ds->fault_cached = 1u;
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), kRingStatusInvalidBounds);
+                ds41_ring_latch_fault_sys_u32(&ctrl->fault, kRingStatusInvalidBounds);
                 return ds->gpu_seq_counter;
             }
         }
@@ -3044,7 +3070,7 @@ __device__ __forceinline__ uint64_t ds41_ring_signal_ready_device(
         return seq;
     }
     if (reserved_desc >= 0) {
-        atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), kRingStatusInvalidBounds);
+        ds41_ring_latch_fault_sys_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return *reinterpret_cast<volatile uint64_t*>(&ctrl->gpu_seq_counter);
     }
     if (!skip_ctrl_fault_check && ds41_ring_load_fault_device(ctrl) != 0u) {
@@ -3100,7 +3126,7 @@ static __global__ void ds41_ring_signal_ready_decoupled_kernel(
     if (blockIdx.x != 0 || threadIdx.x != 0 || !ds) return;
     if (band_slot >= kGpuDirectRingDecoupledBandSlots) {
         ds->fault_cached = 1u;
-        atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), kRingStatusInvalidBounds);
+        ds41_ring_latch_fault_sys_u32(&ctrl->fault, kRingStatusInvalidBounds);
         return;
     }
     if (ds->fault_cached != 0u) {
@@ -3385,14 +3411,14 @@ __device__ __forceinline__ bool ds41_ring_wait_done_device(
             __threadfence_system();
             const uint32_t st = *reinterpret_cast<volatile uint32_t*>(&slot->status);
             if (st != kRingStatusOk) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(st));
+                ds41_ring_latch_fault_sys_u32(&ctrl->fault, static_cast<unsigned int>(st));
                 __threadfence_system();
                 return false;
             }
             return ds41_ring_load_fault_device(ctrl) == 0u;
         }
         if (++spins >= max_spin_iters) {
-            atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
+            ds41_ring_latch_fault_sys_u32(&ctrl->fault, static_cast<unsigned int>(kRingStatusTimeout));
             __threadfence_system();
             return false;
         }
@@ -3439,7 +3465,7 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_device(
             return false;
         }
         if (++spins >= max_spin_iters) {
-            atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
+            ds41_ring_latch_fault_sys_u32(&ctrl->fault, static_cast<unsigned int>(kRingStatusTimeout));
             __threadfence_system();
             return false;
         }
@@ -3680,7 +3706,7 @@ __device__ __forceinline__ bool ds41_ring_wait_peer_flags_warp_device(
         }
         if (++spins >= max_spin_iters) {
             if (lane == 0u) {
-                atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
+                ds41_ring_latch_fault_sys_u32(&ctrl->fault, static_cast<unsigned int>(kRingStatusTimeout));
                 __threadfence_system();
             }
             __syncwarp(0xFFFFFFFFu);
@@ -5526,7 +5552,7 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
             if (!pending) break;
             if (spins + 1u >= max_spin_iters) {
                 if (lane == 0u) {
-                    atomicOr_system(reinterpret_cast<unsigned int*>(&ctrl->fault), static_cast<unsigned int>(kRingStatusTimeout));
+                    ds41_ring_latch_fault_sys_u32(&ctrl->fault, static_cast<unsigned int>(kRingStatusTimeout));
                     __threadfence_system();
                 }
                 __syncwarp(0xFFFFFFFFu);

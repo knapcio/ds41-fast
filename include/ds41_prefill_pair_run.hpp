@@ -3,7 +3,7 @@
 // Rank 0 runs a long prompt as pairs of 16K chunks and sent each pair to the workers as a CMD_FORWARD of its own:
 // 32,768 rows of slot, token, position and sampling parameters plus 16,384 lookahead tokens, 1.25 MB per worker.
 // That is more than an RDMA control slot holds, so it went over TCP on the management network while all GPUs were
-// idle. DS41_PREFILL_MULTI_PAIR_CMD=1 (default 0, same value on all ranks) sends the token ids of the prompt once:
+// idle. DS41_PREFILL_MULTI_PAIR_CMD=1 (default 1 since v0.18.0, 0 disables; same value on all ranks) sends the token ids of the prompt once:
 //
 //   first pair    head, sampling parameters, the token ids of this pair and of the pairs after it
 //   later pairs   head, sampling parameters. About 100 bytes, one RDMA control slot.
@@ -21,6 +21,7 @@
 #ifndef DS41_PREFILL_PAIR_RUN_HPP
 #define DS41_PREFILL_PAIR_RUN_HPP
 
+#include "ds41_config.h"
 #include "ds41_prefill_paired_32k.hpp"
 
 #include <algorithm>
@@ -35,7 +36,7 @@
 
 namespace ds41::prefill_run {
 
-inline constexpr bool parse_env(const char* raw) noexcept { return raw && raw[0] == '1' && raw[1] == '\0'; }
+inline constexpr bool parse_env(const char* raw) noexcept { return ds41::parse_bool_with_default(raw, true); }
 inline bool enabled_from_env() noexcept { return parse_env(std::getenv("DS41_PREFILL_MULTI_PAIR_CMD")); }
 
 // Startup agreement: unchanged while off. The tag digit is the revision of the wire format below.
@@ -227,7 +228,10 @@ private:
 // DS41_PREFILL_PAIR_TIMES (measurement only, default 0): where the time between two pairs of a prompt goes, on
 // every rank. `between`: from the end of the last kernel of the pair before to the call of this one (step loop and
 // command). `prepare`: to the launch of its first kernel (votes, checks, uploads). In both the GPU has nothing to do.
-inline bool pair_times_from_env() noexcept { return parse_env(std::getenv("DS41_PREFILL_PAIR_TIMES")); }
+inline bool pair_times_from_env() noexcept {
+    const char* raw = std::getenv("DS41_PREFILL_PAIR_TIMES");
+    return raw && raw[0] == '1' && raw[1] == '\0';
+}
 
 class PairClock {
 public:

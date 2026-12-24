@@ -12,7 +12,7 @@ fn main() {
 
     let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let status = Command::new(&cc)
-        .args(["-O2", "-std=c11", "-fPIC", "-w", "-c", "img/decode.c", "-o"])
+        .args(["-O2", "-DNDEBUG", "-std=c11", "-fPIC", "-w", "-c", "img/decode.c", "-o"])
         .arg(&obj_path)
         .status()
         .unwrap_or_else(|e| panic!("failed to run C compiler '{cc}': {e}"));

@@ -435,8 +435,8 @@ __global__ __launch_bounds__(128, 4) void csa2_build_page_certs_kernel(
         return;
     }
 
-    __shared__ uint8_t sm_val[64][64];
-    __shared__ uint8_t sm_sc[64][4];
+    alignas(16) __shared__ uint8_t sm_val[64][64];
+    alignas(16) __shared__ uint8_t sm_sc[64][4];
     __shared__ double  sm_c_dec[128];
     __shared__ double  sm_r2[2][64];
     __shared__ double  sm_k2[2][64];
