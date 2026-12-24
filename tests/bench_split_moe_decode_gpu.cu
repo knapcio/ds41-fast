@@ -6,7 +6,7 @@
 // `done_seq` is always ahead answers the kernels, and "cold" experts lie in staging slots that are already filled.
 //
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
-//                              [--pool SLOTS] [--only TEXT]
+//                              [--pool SLOTS] [--shared N] [--only TEXT]
 //
 // "stream N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 //
@@ -113,8 +113,9 @@ static void check_fault_visibility(int sms) {
 
 struct Csr { std::vector<int32_t> active, offs, rows; std::vector<uint8_t> slot; std::vector<float> rw; };
 
-// `rows` rows with 6 experts each that touch exactly `u` distinct ones (or as many as they can).
-static Csr make_csr(int rows, int u, std::mt19937& rng) {
+// `rows` rows with 6 experts each that touch exactly `u` distinct ones (or as many as they can). `shared` of them are in
+// every row.
+static Csr make_csr(int rows, int u, int shared, std::mt19937& rng) {
     u = std::max(kTopK, std::min(u, rows * kTopK));
     std::vector<int> ids(kE);
     for (int i = 0; i < kE; ++i) ids[i] = i;
@@ -123,9 +124,13 @@ static Csr make_csr(int rows, int u, std::mt19937& rng) {
     std::vector<std::vector<int>> of(rows);
     int next = 0;
     for (int r = 0; r < rows; ++r) {
+        for (int i = 0; r > 0 && i < std::min(shared, kTopK - 1); ++i) of[r].push_back(of[0][i]);
         const int left = rows - r;
         const int fresh = std::min(kTopK, (u - next + left - 1) / left); // new experts of this row
-        for (int i = 0; i < fresh; ++i) of[r].push_back(ids[next++]);
+        for (int i = 0; i < fresh && static_cast<int>(of[r].size()) < kTopK; ++i) {
+            const int e = ids[next++];
+            if (std::find(of[r].begin(), of[r].end(), e) == of[r].end()) of[r].push_back(e);
+        }
         while (static_cast<int>(of[r].size()) < kTopK) {
             const int e = ids[rng() % static_cast<unsigned>(std::max(next, kTopK))];
             if (std::find(of[r].begin(), of[r].end(), e) == of[r].end()) { of[r].push_back(e); }
@@ -147,6 +152,7 @@ static Csr make_csr(int rows, int u, std::mt19937& rng) {
         }
         if (any) { c.active.push_back(e); c.offs.push_back(static_cast<int32_t>(c.rows.size())); }
     }
+    if (static_cast<int>(c.rows.size()) != rows * kTopK) { std::fprintf(stderr, "a row names an expert twice\n"); std::exit(2); }
     return c;
 }
 
@@ -154,13 +160,14 @@ template <int kI>
 static int run(int argc, char** argv) {
     constexpr tp2::CompactSlotLayout kSlot = tp2::compact_slot_layout(kI);
     constexpr size_t kRaw = kSlot.raw.slot_bytes;
-    int reps = 15, cold = 0, pool = kI == 1152 ? 520 : 300;
+    int reps = 15, cold = 0, shared = 0, pool = kI == 1152 ? 520 : 300;
     std::vector<int> rows_list = {2, 3, 4, 5}, u_list = {10, 13, 16, 19};
     std::string only;
     auto ints = [](const char* s) { std::vector<int> v; for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; } return v; };
     for (int i = 1; i + 1 < argc; ++i) {
         if (!std::strcmp(argv[i], "--reps")) reps = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--pool")) pool = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--shared")) shared = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--cold")) cold = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--rows")) rows_list = ints(argv[++i]);
         else if (!std::strcmp(argv[i], "--experts")) u_list = ints(argv[++i]);
@@ -226,7 +233,7 @@ static int run(int argc, char** argv) {
         size_t experts = 0;
         int next_slot = 0;
         for (int l = 0; l < kLayers; ++l) {
-            const Csr c = make_csr(M, U, rng);
+            const Csr c = make_csr(M, U, shared, rng);
             h_n[l] = static_cast<int32_t>(c.active.size());
             experts += c.active.size();
             std::copy(c.active.begin(), c.active.end(), h_active.begin() + l * kE);
