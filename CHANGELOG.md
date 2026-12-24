@@ -9,7 +9,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 ### Verified TP=1 Results (one NVIDIA DGX Spark, built-in defaults, {{BENCH_BUILD}}, GPU clock {{BENCH_CLOCK}}, Vision ON, GLP off)
 
 - **SparkModelBench (`--effort low`, suite `{{BENCH_SUITE}}`):** **SparkIndex 2.3 = `{{TP1_SPARKINDEX}}`**
-  - **Quality:** `{{TP1_QUALITY}}/12` tasks passed (`{{TP1_GATES}}/15` decode gates).
+  - **Quality:** `{{TP1_QUALITY}}/12` tasks passed; the other three ran into the time limit of 300 s (`{{TP1_GATES}}/15` decode gates).
   - **Prompt NLL:** `{{TP1_NLL_SHORT}}` (short) / `{{TP1_NLL_32K}}` (32K), `{{TP1_NLL_NONFINITE}}` non-finite.
   - **2-hop needles (16K–128K):** `{{TP1_NEEDLES}}/24` in `{{TP1_NEEDLES_S}} s`.
   - **Decode (median):** `{{TP1_CODE}}` Code / `{{TP1_PROSE}}` Prose / `{{TP1_STRUCTURED}} tok/s` Structured.
@@ -34,7 +34,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 - **Launcher and packer for one to four Sparks:** the number of `DS41_HOSTS` selects the topology. A single host that is the local machine starts without SSH. New examples: `scripts/cluster1.conf.example` and `scripts/cluster2.conf.example`. For one and two Sparks, `pack/pack_model_1214.py` writes the routed experts to a file of their own, `rank<r>.experts.bin`, in the new `DS41EXPB` format. The launcher checks that file before a start. It also warns when `cluster.conf` still points to v0.17 or v0.18 files.
 - **Experts on the SSD (one and two Sparks):**
-  - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot. With two Sparks, both keep the same experts, and the start checks that.
+  - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot and leaves 8.5&nbsp;GiB on one Spark and 9.5&nbsp;GiB on two for the KV cache, buffers and images. With two Sparks, both keep the same experts, and the start checks that.
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
   - **Compact places** (`DS41_TP2_COMPACT_SLOTS=1`): in RAM an expert takes 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{TP1_RESIDENT_AVG}} of the 384 experts per layer on one Spark and {{TP2_RESIDENT_AVG}} on two. Same output bits.
