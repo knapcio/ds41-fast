@@ -157,7 +157,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 ## Results
 
-Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. To save time I split the tests between two machines, each of them running the model alone with the same build. On the first, in this order: concurrency, prefill, staggered C4, needles, quality, `sparkDash`. On the second: NLL, decode. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
+Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. To save time I split the tests between two machines, each of them running the model alone with the same build. On the first, in this order: concurrency, prefill, staggered C4, needles, quality, `sparkDash`. On the second: NLL, decode. The released build differs from the measured one only in the memory that two Sparks keep free. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
 
 ### SparkModelBench
 
@@ -168,7 +168,7 @@ Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BE
 | Decode, one stream | **{{TP1_CODE}}** code · **{{TP1_PROSE}}** prose · **{{TP1_STRUCTURED}}** structured tok/s ({{TP1_GATES}} of 15 gates) |
 | Concurrency, 1 / 2 / 4 / 8 requests | {{TP1_C1}} / {{TP1_C2}} / {{TP1_C4}} / {{TP1_C8}}&nbsp;tok/s |
 | Staggered C4, median | {{TP1_STAGGERED_C4_S}}&nbsp;s, {{TP1_STAGGERED_C4_DONE}} of 4 streams complete |
-| Quality | {{TP1_QUALITY}} of 12 tasks |
+| Quality | {{TP1_QUALITY}} of 12 tasks; the other three ran into the time limit of 300&nbsp;s |
 | 2-hop needles, 16K to 128K | {{TP1_NEEDLES}} of 24 in {{TP1_NEEDLES_S}}&nbsp;s |
 | Prompt NLL, lower is better | {{TP1_NLL_SHORT}} short · {{TP1_NLL_32K}} at 32K · {{TP1_NLL_NONFINITE}} non-finite |
 
