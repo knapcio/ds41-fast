@@ -2240,8 +2240,9 @@ inline bool kv_vmm_apply_sync_locked(
 
     // Coordinator refuses immediately if already faulted; workers that already received a valid
     // transaction participate with a negative vote when the control socket is still open so peers
-    // abort cleanly instead of timing out, then poison and fail.
-    if (is_coord && already_faulted) {
+    // abort cleanly instead of timing out, then poison and fail. The ring probe has already reached the
+    // workers here, and they are in the vote: rank 0 joins it with a no.
+    if (is_coord && already_faulted && cmd.op != kKvVmmOpProbeRing) {
         latch_kv_vmm_fatal_locked(engine, "coord sync called on faulted engine");
         return false;
     }
