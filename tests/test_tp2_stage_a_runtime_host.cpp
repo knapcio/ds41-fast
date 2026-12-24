@@ -297,11 +297,11 @@ static void test_stage_a_gates_and_env_resolution() {
         REQ_CHECK(!sa::check_tp2_mem_budget(tight_for_267_mib, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr, 0ULL));
         REQ_CHECK(sa::check_tp2_mem_budget(tight_for_267_mib, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr, carveout_b));
 
-        // DS41_TP2_AVG_CAP=auto preserves >= 6.5 GiB (6,656 MiB) pre-KV/Engram/Graph headroom -> 257..263 on 101 GiB!
+        // DS41_TP2_AVG_CAP=auto leaves 8.5 GiB (8,704 MiB) before KV, Engram and the graphs: 255 on 101,000 MiB.
         const uint32_t auto_cap = sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b);
-        REQ_CHECK(auto_cap >= 257u && auto_cap <= 263u);
+        REQ_CHECK(auto_cap == 255u);
         const uint64_t auto_res_b = static_cast<uint64_t>(auto_cap) * 40ULL * slot_b;
-        REQ_CHECK(sa::check_tp2_mem_budget(101000ULL, 6656ULL, auto_res_b, aux_b, slot_b, auto_cap, nullptr, &berr, 0ULL));
+        REQ_CHECK(sa::check_tp2_mem_budget(101000ULL, 8704ULL, auto_res_b, aux_b, slot_b, auto_cap, nullptr, &berr, 0ULL));
         // Auto-cap with carveout adds capacity cleanly (+5 avg_cap for 1,968 MiB!)
         const uint32_t auto_cap_co = sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, carveout_b, slot_b);
         REQ_CHECK(auto_cap_co >= auto_cap + 5u);

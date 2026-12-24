@@ -20,7 +20,7 @@ DS41_HEALTH_TIMEOUT=300
 DS41_VISION=1
 
 # Keep the array on one line.
-# TP=1 launcher defaults: DS41_TP2_AVG_CAP=auto fills the RAM that is free at boot with experts and leaves 7.5 GiB for
+# TP=1 launcher defaults: DS41_TP2_AVG_CAP=auto fills the RAM that is free at boot with experts and leaves 8.5 GiB for
 # the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18 MiB instead. Also set:
 # CUDA Graph decode, instant warm prefix continuation, 384 MiB 4-way Engram cache, no duplicate Z2B GPU copy, and a cap
 # on glibc malloc arenas.

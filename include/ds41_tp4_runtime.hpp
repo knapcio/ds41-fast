@@ -67,10 +67,12 @@ inline constexpr uint32_t kDefaultModeBStagingSlots     = 1u;   // 1 x 9 MiB in 
 inline constexpr int      kDefaultPartialsMaxM          = 2048; // Fallback when DS41_PF_SCRATCH=0 (240 MiB cap)
 inline constexpr int      kDefaultModeBPartialsMaxM     = 64;   // 64 x 6 x 5120 x 4 B = 7.5 MiB when prefill reuses d_pf_scratch_arena_ (reclaims 232.5 MiB!)
 inline constexpr uint64_t kDefaultMinFreeRamFloorMiB    = 3072ULL; // 3 GiB hard OS/driver floor
-// DS41_TP2_AVG_CAP=auto leaves this much before KV, Engram and the graphs are allocated, about 6.3 GiB after startup.
-// Requests then take up to 1.6 GiB for buffers allocated on first use, 0.9 GiB for vision weights and up to 1.4 GiB for
-// KV. The cluster watchdog stops a server that stays below 3 GiB.
-inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 7680ULL;
+// DS41_TP2_AVG_CAP=auto leaves this much before KV, Engram and the graphs are allocated, about 6.2 GiB after startup.
+// Buffers allocated on first use take about 0.9 GiB of that. The rest holds either the full KV pool (1.7 GiB) or the
+// vision weights (1.1 GiB with their workspace) and about 0.8 GiB of KV, above the 3.5 GiB admission floor. With 7680 the
+// vision weights did not fit again after their first idle unload, and images were refused. The cluster watchdog stops a
+// server that stays below 3 GiB.
+inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 8704ULL;
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
 // sibling `.ds41` -> `.experts.bin` substitution.
