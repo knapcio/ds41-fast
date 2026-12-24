@@ -60,6 +60,7 @@ inline constexpr uint32_t kTp2DoorbellNumLayers     = static_cast<uint32_t>(ds41
 inline constexpr uint32_t kTp2DoorbellNumExperts    = static_cast<uint32_t>(ds41::kNumRoutedExperts); // 384
 inline constexpr uint32_t kTp2DoorbellBitmapWords   = (kTp2DoorbellNumExperts + 63u) / 64u;           // 6
 inline constexpr uint32_t kTp2DoorbellLookaheadMaxK = 6u;
+inline constexpr uint32_t kTp2DoorbellLookaheadLayer2 = 1u << 16; // in prefetch_eids: of layer prefetch_layer + 1
 inline constexpr uint32_t kTp2DoorbellMaxPromotions = 100u;  // 100 x 32 B = 3,200 B -> 4,096 B exact!
 
 // Mirrors ds41::comm::kRingStatusTransportFailed (= 3u) without pulling in ring headers.

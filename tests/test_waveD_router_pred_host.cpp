@@ -8,6 +8,7 @@
 //   5. Gating: when a guess may touch the drive, and that a demand read never waits for one
 //   6. Hits: only the missing bytes are read, also when the guess is still in flight
 //   7. Failed reads, teardown with reads in flight
+//   8. DS41_OFFLOAD_ROUTER_PRED_W2 and _REACH=2: the order of the reads, W2 hits, guesses two layers ahead
 //
 // The expert slots have their real size (18 MiB at W=1, 9 MiB at W=2) and the real W13 / W2 split. The fake drive
 // writes only a few tagged words per 128 KiB, so the slabs stay mostly untouched.
@@ -294,6 +295,8 @@ struct RigConfig {
     uint32_t        cap            = 8u;
     uint32_t        staging        = 8u;
     uint32_t        max_candidates = rp::kMaxCandidates; // 0 = predictor off
+    bool            whole          = false; // DS41_OFFLOAD_ROUTER_PRED_W2
+    bool            two_layers     = false; // DS41_OFFLOAD_ROUTER_PRED_REACH=2
 };
 
 class Rig {
@@ -367,6 +370,7 @@ public:
         Tp2NvmeProxyConfig pc{};
         pc.pin_cpu        = -1;
         pc.lookahead_max  = c.max_candidates;
+        pc.lookahead_whole = c.whole;
         pc.spin_budget_ns = 50000000ULL;
         CHECK(proxy.init(pc, &cache, &engine, &arbiter, doorbell.get(), slots.get(), backing));
         CHECK(proxy.lookahead_enabled() == (c.max_candidates > 0u));
@@ -421,6 +425,11 @@ public:
     void hint(uint32_t layer, const std::vector<uint16_t>& eids, uint64_t after = std::numeric_limits<uint64_t>::max()) {
         const std::vector<uint32_t> wide(eids.begin(), eids.end());
         proxy.publish_lookahead_hint(layer, wide.data(), static_cast<uint32_t>(wide.size()), after);
+    }
+    void hint2(uint32_t layer, const std::vector<uint16_t>& next, const std::vector<uint16_t>& second) {
+        std::vector<uint32_t> wide(next.begin(), next.end());
+        for (uint16_t e : second) wide.push_back(e | kTp2DoorbellLookaheadLayer2);
+        proxy.publish_lookahead_hint(layer, wide.data(), static_cast<uint32_t>(wide.size()));
     }
     bool read_ahead(uint64_t bytes) const {
         return eventually([&] { return engine.stats().read_ahead_bytes >= bytes && drive->in_flight() == 0u; });
@@ -508,6 +517,33 @@ void test_config() {
         ::unsetenv(v);
     }
     CHECK(rp::config_from_env(1).enabled && !rp::config_from_env(2).enabled);
+
+    // Two layers ahead needs both layers, and there is no layer behind the last one. Only the exact values count.
+    CHECK(!w1.two_layers && !w1.whole && !w1.predicts_second(5, 1));
+    const rp::Config far = rp::resolve_config(1, nullptr, nullptr, nullptr, "2", "1");
+    CHECK(far.two_layers && far.whole);
+    for (int l = -1; l < ds41::kNumLayers; ++l) {
+        CHECK(far.predicts_second(l, 3) == (far.predicts(l, 3) && far.predicts(l + 1, 3)));
+    }
+    CHECK(far.predicts_second(2, 1) && far.predicts_second(37, 16) && !far.predicts_second(38, 1));
+    CHECK(!far.predicts_second(14, 1) && !far.predicts_second(5, 17));
+    CHECK(!rp::resolve_config(3, "1", nullptr, nullptr, "2", "1").two_layers);
+    for (const char* bad : {"1", "3", "22", "", "x"}) {
+        CHECK(!rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).two_layers);
+        CHECK(!rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole);
+    }
+
+    // Guesses for the next layer keep their places, the others get what is left.
+    rp::Prediction a{}, b{};
+    a.count = 2u; a.eids[0] = 7u; a.eids[1] = 9u;
+    b.count = 5u;
+    for (uint32_t i = 0u; i < b.count; ++i) b.eids[i] = 100u + i;
+    uint32_t out[rp::kMaxCandidates]{};
+    constexpr uint32_t L2 = kTp2DoorbellLookaheadLayer2;
+    CHECK(rp::merge_hint(a, b, 5u, L2, out) == 5u);
+    CHECK(out[0] == 7u && out[1] == 9u && out[2] == (100u | L2) && out[4] == (102u | L2));
+    CHECK(rp::merge_hint(a, b, 1u, L2, out) == 1u && out[0] == 7u);
+    CHECK(rp::merge_hint(rp::Prediction{}, b, 3u, L2, out) == 3u && out[0] == (100u | L2));
 }
 
 // ---------------------------------------------------------------------------
@@ -673,13 +709,22 @@ Run simulate(const RigConfig& cfg, const std::vector<Step>& trace) {
     for (uint32_t i = 0u; i + 1u < trace.size(); ++i) {
         const Step& now  = trace[i];
         const Step& next = trace[i + 1u];
-        const auto publish = [&](uint64_t after) {
-            std::vector<float> guess = next.scores;
-            for (float& g : guess) g += 0.2f * gauss(rng);
-            const auto p = rp::predict_host(guess.data(), nullptr, next.rows, cfg.max_candidates, [&](uint16_t e) {
-                return r.slots->load_ptr_acquire(next.layer, e) != nullptr;
+        const auto predict = [&](const Step& of, float noise) {
+            std::vector<float> guess = of.scores;
+            for (float& g : guess) g += noise * gauss(rng);
+            return rp::predict_host(guess.data(), nullptr, of.rows, cfg.max_candidates, [&](uint16_t e) {
+                return r.slots->load_ptr_acquire(of.layer, e) != nullptr;
             });
-            if (p.count > 0u) r.proxy.publish_lookahead_hint(next.layer, p.eids, p.count, after);
+        };
+        const auto publish = [&](uint64_t after) {
+            const auto p = predict(next, 0.2f);
+            rp::Prediction q{};
+            if (cfg.two_layers && i + 2u < trace.size() && trace[i + 2u].layer == next.layer + 1u) {
+                q = predict(trace[i + 2u], 0.4f);
+            }
+            uint32_t eids[rp::kMaxCandidates]{};
+            const uint32_t n = rp::merge_hint(p, q, cfg.max_candidates, kTp2DoorbellLookaheadLayer2, eids);
+            if (n > 0u) r.proxy.publish_lookahead_hint(next.layer, eids, n, after);
         };
         // The kernel may write its hint before or after the proxy has served the request it follows.
         const uint64_t seq = r.doorbell->load_req_seq_acquire() + 1ULL;
@@ -718,7 +763,10 @@ void test_same_residency(uint32_t steps) {
     direct.slot_bytes = 4096ULL; // the resident slots are real memory here
     direct.cap        = 48u;
     const std::vector<Step> narrow = make_trace(steps, 24u / 6u), wide = make_trace(steps, 48u / 6u); // rows that fit
-    for (const Case& c : {Case{"W=1", w1}, Case{"W=2", w2}, Case{"direct", direct}}) {
+    RigConfig w1_far = w1, w2_far = w2, direct_far = direct;
+    for (RigConfig* c : {&w1_far, &w2_far, &direct_far}) c->whole = c->two_layers = true;
+    for (const Case& c : {Case{"W=1", w1}, Case{"W=2", w2}, Case{"direct", direct}, Case{"W=1 far", w1_far},
+                          Case{"W=2 far", w2_far}, Case{"direct far", direct_far}}) {
         RigConfig off_cfg = c.cfg;
         off_cfg.max_candidates = 0u;
         const std::vector<Step>& trace = c.cfg.cap == 24u ? narrow : wide;
@@ -738,7 +786,9 @@ void test_same_residency(uint32_t steps) {
         CHECK(off.drive_bytes == off.stats.total_cold_misses * slot);
         CHECK(on.drive_bytes == off.drive_bytes - on.stats.probation_hit_bytes + on.stats.lookahead_bytes);
         CHECK(on.stats.probation_hits > steps / 20u && on.stats.probation_hits <= on.stats.lookahead_issued);
-        std::printf("    %-6s %llu misses, %llu read ahead, %llu of them used, %.0f of %.0f MiB\n", c.name,
+        const bool far = c.cfg.two_layers, w2_ahead = far && c.cfg.slot_bytes == 0ULL;
+        CHECK((on.stats.probation_far_hits > 0ULL) == far && (on.stats.lookahead_w2_bytes > 0ULL) == w2_ahead);
+        std::printf("    %-10s %llu misses, %llu read ahead, %llu of them used, %.0f of %.0f MiB\n", c.name,
                     static_cast<unsigned long long>(on.stats.total_cold_misses),
                     static_cast<unsigned long long>(on.stats.lookahead_issued),
                     static_cast<unsigned long long>(on.stats.probation_hits),
@@ -1004,6 +1054,130 @@ void test_faults_and_teardown(uint64_t w13) {
     }
 }
 
+// ---------------------------------------------------------------------------
+void test_whole_and_second_layer(int world, uint64_t w13, uint64_t w2) {
+    std::printf("[8] W=%d: W2 ahead and two layers ahead\n", world);
+    RigConfig cfg{};
+    cfg.world      = world;
+    cfg.whole      = true;
+    cfg.two_layers = true;
+    Rig r(cfg);
+    FakeDrive& d = *r.drive;
+    const uint64_t slot = w13 + w2;
+
+    // W13 of the next layer, best guess first, its W2, then W13 of the layer after. No W2 for that one.
+    const auto a = r.cold(3u, 2u), b = r.cold(4u, 1u);
+    r.hint2(3u, a, b);
+    CHECK(r.read_ahead(2u * slot + w13));
+    CHECK(stays([&] { return d.bytes() == 2u * slot + w13; }));
+    struct Part { uint32_t layer; uint16_t eid; uint64_t from, to; };
+    const Part want[] = {{3u, a[0], 0u, w13}, {3u, a[1], 0u, w13}, {3u, a[0], w13, slot}, {3u, a[1], w13, slot}, {4u, b[0], 0u, w13}};
+    size_t part = 0u;
+    uint64_t at = 0u;
+    for (const FakeDrive::Read& rd : d.reads()) {
+        CHECK(rd.guess && part < std::size(want));
+        const Part& p = want[part];
+        CHECK(rd.file_offset == r.backing.expert_file_offset(p.layer, p.eid) + p.from + at);
+        at += rd.len;
+        CHECK(p.from + at <= p.to); // no chunk holds bytes of both
+        if (p.from + at == p.to) { ++part; at = 0u; }
+    }
+    CHECK(part == std::size(want));
+    Tp2NvmeProxyStats st = r.proxy.stats();
+    CHECK(st.lookahead_w2_bytes == 2u * w2 && st.lookahead_issued == 3ULL && st.lookahead_far_issued == 1ULL);
+
+    // Everything there: the layer is served without the drive, from the right bytes.
+    d.forget_reads();
+    r.step(3u, a);
+    CHECK(d.reads().empty());
+    // The guess for the layer after survives that request, and the next hint goes on where it ended.
+    r.hint2(4u, b, {});
+    CHECK(eventually([&] { return d.bytes() == w2 && d.in_flight() == 0u; }));
+    CHECK(d.reads().front().file_offset == r.backing.expert_file_offset(4u, b[0]) + w13);
+    r.step(4u, b);
+    CHECK(d.bytes() == w2);
+    st = r.proxy.stats();
+    CHECK(st.probation_hits == 3ULL && st.probation_far_hits == 1ULL && st.probation_hit_bytes == 3u * slot);
+
+    // W2 still on its way when the request comes: the GPU gets W13 at once and the end of the layer waits for W2.
+    d.forget_reads();
+    const auto c = r.cold(7u, 1u);
+    d.after_next_guess = nullptr;
+    d.hold_guesses = true;
+    r.hint(7u, c);
+    const uint32_t w13_chunks = static_cast<uint32_t>(w13 / kReadAheadChunkBytes);
+    d.let_go = w13_chunks;
+    CHECK(eventually([&] { return d.guesses() == w13_chunks + kReadAheadMaxChunks; }));
+    CHECK(eventually([&] { return d.let_go.load() == 0u; }));
+    const uint64_t s1 = r.ring(7u, c);
+    CHECK(eventually([&] { return r.w13_done(s1); }));
+    CHECK(stays([&] { return !r.done(s1); }));
+    CHECK(eventually([&] { return d.demands() > 0u; }));
+    d.hold_guesses = false;
+    CHECK(eventually([&] { return r.done(s1); }));
+    r.check_expert(7u, c[0]);
+    CHECK(d.bytes() == slot);
+    r.proxy.release_layer_staging(7u, s1);
+
+    // The same, but all of W2 is on its way: nothing is left to submit, and the layer still waits for it.
+    d.forget_reads();
+    const auto e = r.cold(9u, 1u);
+    const uint32_t all = static_cast<uint32_t>(slot / kReadAheadChunkBytes);
+    d.hold_guesses = true;
+    r.hint(9u, e);
+    d.let_go = all - 2u;
+    CHECK(eventually([&] { return d.guesses() == all && d.let_go.load() == 0u; }));
+    const uint64_t s2 = r.ring(9u, e);
+    CHECK(eventually([&] { return r.w13_done(s2); }));
+    CHECK(stays([&] { return !r.done(s2) && d.demands() == 0u; }));
+    d.hold_guesses = false;
+    CHECK(eventually([&] { return r.done(s2); }));
+    r.check_expert(9u, e[0]);
+    r.proxy.release_layer_staging(9u, s2);
+
+    // A failed W2 chunk ends that guess only; the reads behind it go on.
+    d.forget_reads();
+    const auto f = r.cold(11u, 1u), g = r.cold(12u, 1u);
+    d.hold_guesses = true;
+    r.hint2(11u, f, g);
+    d.let_go = w13_chunks;
+    CHECK(eventually([&] { return d.guesses() == w13_chunks + kReadAheadMaxChunks && d.let_go.load() == 0u; }));
+    const uint64_t failed = r.engine.stats().read_ahead_failed;
+    d.fail_guesses = 1u; // the next chunk that is submitted
+    d.hold_guesses = false;
+    CHECK(eventually([&] { return r.engine.stats().read_ahead_failed == failed + 1u && d.in_flight() == 0u; }));
+    CHECK(eventually([&] {
+        const auto log = d.reads();
+        return std::any_of(log.begin(), log.end(), [&](const FakeDrive::Read& rd) {
+            return rd.file_offset == r.backing.expert_file_offset(12u, g[0]) + w13 - kReadAheadChunkBytes;
+        });
+    }));
+    r.step(11u, f);
+    r.step(12u, g);
+
+    // A guess of the current plan never loses its slot to another guess of that plan, however old its bytes are.
+    const uint32_t n = cfg.max_candidates;
+    const auto old = r.cold(20u, 1u);
+    uint64_t landed = r.engine.stats().read_ahead_bytes;
+    r.hint2(19u, {}, old);
+    CHECK(r.read_ahead(landed += w13));
+    for (uint32_t l : {25u, 27u}) { // fill the other slots with younger guesses that nobody will use
+        r.hint2(l, {}, r.cold(l + 1u, l == 25u ? n : n - 1u));
+        CHECK(r.read_ahead(landed += uint64_t(l == 25u ? n : n - 1u) * w13));
+    }
+    std::vector<uint16_t> plan = r.cold(20u, n - 1u, uint16_t(old[0] + 1u));
+    plan.push_back(old[0]); // last in the plan, first in line for eviction
+    r.hint(20u, plan);
+    CHECK(r.read_ahead(landed += uint64_t(n - 1u) * slot + w2));
+    CHECK(stays([&] { return r.engine.stats().read_ahead_bytes == landed && d.in_flight() == 0u; })); // W13 not read again
+    CHECK(!r.proxy.is_faulted());
+
+    // Marked guesses for a layer that does not exist are dropped.
+    d.forget_reads();
+    r.hint2(kNumLayers - 1u, {}, {5u});
+    CHECK(stays([&] { return d.reads().empty(); }));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1018,6 +1192,8 @@ int main(int argc, char** argv) {
     test_hits(1, 12u * kMiB, 6u * kMiB);
     test_hits(2, 6u * kMiB, 3u * kMiB);
     test_faults_and_teardown(12u * kMiB);
+    test_whole_and_second_layer(1, 12u * kMiB, 6u * kMiB);
+    test_whole_and_second_layer(2, 6u * kMiB, 3u * kMiB);
     std::printf("PASS (%d checks)\n", g_checks.load());
     return 0;
 }

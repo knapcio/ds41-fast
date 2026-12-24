@@ -16,6 +16,12 @@
 //   DS41_OFFLOAD_ROUTER_PRED       1 = on, 0 = off. Default: on at W=1, off at W=2. No effect at W >= 3.
 //   DS41_OFFLOAD_ROUTER_PRED_K     experts per layer to read ahead, 1..6. Default: 5 at W=1, 3 at W=2
 //   DS41_OFFLOAD_ROUTER_PRED_SKIP  layers that do not predict, as "a-b,c" (default "0-1,15-16")
+//   DS41_OFFLOAD_ROUTER_PRED_REACH 1 = the next layer only. 2 = the places of K that it leaves free go to guesses for the
+//                                  layer after it, made with the router of that one. Default: 1
+//   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too. Default: 0
+//
+// Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
+// the layers it had read all guesses and stood idle until the next request.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -45,10 +51,15 @@ struct Config {
     bool     enabled        = false;
     uint32_t max_candidates = 0u;
     uint64_t layers         = 0ULL; // bit L: layer L predicts layer L+1
+    bool     two_layers     = false; // ... and L+2, if layer L+1 predicts as well
+    bool     whole          = false; // read W2 ahead too
 
     constexpr bool predicts(int layer, int rows) const noexcept {
         return enabled && rows >= 1 && rows <= kMaxRows && layer >= 0 && layer <= kLastLayer &&
                ((layers >> layer) & 1ULL) != 0ULL;
+    }
+    constexpr bool predicts_second(int layer, int rows) const noexcept {
+        return two_layers && predicts(layer, rows) && predicts(layer + 1, rows);
     }
 };
 
@@ -86,7 +97,8 @@ inline bool parse_layer_list(const char* text, uint64_t& out) noexcept {
 // Layers 0, 1, 15 and 16 do not predict by default: the first two, and the two behind the second Engram layer (14).
 inline constexpr uint64_t kDefaultSkip = (1ULL << 0) | (1ULL << 1) | (1ULL << 15) | (1ULL << 16);
 
-inline Config resolve_config(int world_size, const char* on, const char* k, const char* skip) noexcept {
+inline Config resolve_config(int world_size, const char* on, const char* k, const char* skip,
+                             const char* reach = nullptr, const char* w2 = nullptr) noexcept {
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
     c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : world_size == 1;
@@ -96,13 +108,16 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     }
     uint64_t skipped = kDefaultSkip;
     if (skip != nullptr) (void)parse_layer_list(skip, skipped); // "" = skip none
-    c.layers = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
+    c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
+    c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
+    c.whole      = w2 != nullptr && w2[0] == '1' && w2[1] == '\0';
     return c;
 }
 
 inline Config config_from_env(int world_size) noexcept {
     return resolve_config(world_size, std::getenv("DS41_OFFLOAD_ROUTER_PRED"),
-                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_K"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_SKIP"));
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_K"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_SKIP"),
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_REACH"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_W2"));
 }
 
 // The order of the canonical router: higher biased score first, then the lower expert id.
@@ -185,6 +200,16 @@ Prediction predict_host(const float* raw, const float* bias, int rows, uint32_t 
         value[key_eid(best)] = 0u;
     }
     return p;
+}
+
+// The hint of one layer: guesses for L+1, then those for L+2 in the places that are left. `kLayer2` marks the latter
+// (kTp2DoorbellLookaheadLayer2). Returns the number of entries.
+inline uint32_t merge_hint(const Prediction& next, const Prediction& second, uint32_t max_candidates, uint32_t kLayer2,
+                           uint32_t (&out)[kMaxCandidates]) noexcept {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < next.count && n < max_candidates; ++i) out[n++] = next.eids[i];
+    for (uint32_t i = 0u; i < second.count && n < max_candidates; ++i) out[n++] = second.eids[i] | kLayer2;
+    return n;
 }
 
 } // namespace ds41::router_pred

@@ -8,6 +8,7 @@
 //      with the untouched gate weights, into a buffer of its own.
 //   2. `rt_nvme_predict_next_layer_cold_kernel` (1 CTA): top 6 of every row, value of every expert over the rows,
 //      experts that layer L+1 has in RAM masked out, the best 1..6 into the lookahead line of the doorbell.
+// With DS41_OFFLOAD_ROUTER_PRED_REACH=2 the same two launches follow for layer L+2. They add to that line.
 //
 // Every value that changes from step to step is read on the device, so both launches may sit in a CUDA graph.
 // ============================================================================
@@ -37,7 +38,8 @@ static __global__ void rt_nvme_predict_next_layer_cold_kernel(
     uint32_t next_layer,
     int M,
     int max_candidates,
-    const ds41::cold_shield::Rows* __restrict__ cold_shield // [1] (nullable) rows that layer L has cut do not vote
+    const ds41::cold_shield::Rows* __restrict__ cold_shield, // [1] (nullable) rows that layer L has cut do not vote
+    bool second                                       // `next_layer` is L+2: keep the hint for L+1 and fill it up
 ) {
     constexpr int kWarps = kNumRoutedExperts / 32;
     __shared__ uint32_t sm_value[kNumRoutedExperts];
@@ -101,15 +103,27 @@ static __global__ void rt_nvme_predict_next_layer_cold_kernel(
     const uint64_t seq = ds41::tp2::abi_dev_ld_acquire_sys_u64(&doorbell->prefetch_seq);
     ds41::tp2::abi_dev_st_release_sys_u64(&doorbell->prefetch_seq, seq + 1ull);
     ds41::tp2::abi_dev_fence_acq_rel_sys();
-    uint64_t bm[ds41::tp2::kTp2DoorbellBitmapWords] = {};
+    uint64_t bm[ds41::tp2::kTp2DoorbellBitmapWords] = {}; // of the layer `prefetch_layer`
     uint32_t count = 0u;
-    for (uint32_t c = 0u; c < kMaxCandidates && sm_best[c] != 0u; ++c) {
-        const uint32_t eid = key_eid(sm_best[c]);
-        doorbell->prefetch_eids[c] = eid;
-        bm[eid >> 6u] |= 1ull << (eid & 63u);
-        ++count;
+    if (second) {
+        const bool same = doorbell->prefetch_after_seq == *d_req_seq && doorbell->prefetch_layer + 1u == next_layer;
+        count = same ? doorbell->prefetch_count : 0u;
+        for (uint32_t c = 0u; c < kMaxCandidates && sm_best[c] != 0u && count < static_cast<uint32_t>(max_candidates); ++c) {
+            doorbell->prefetch_eids[count++] = key_eid(sm_best[c]) | ds41::tp2::kTp2DoorbellLookaheadLayer2;
+        }
+        if (!same) {
+            for (uint32_t w = 0u; w < ds41::tp2::kTp2DoorbellBitmapWords; ++w) doorbell->prefetch_bm[w] = 0ull;
+        }
+        next_layer -= 1u;
+    } else {
+        for (uint32_t c = 0u; c < kMaxCandidates && sm_best[c] != 0u; ++c) {
+            const uint32_t eid = key_eid(sm_best[c]);
+            doorbell->prefetch_eids[c] = eid;
+            bm[eid >> 6u] |= 1ull << (eid & 63u);
+            ++count;
+        }
+        for (uint32_t w = 0u; w < ds41::tp2::kTp2DoorbellBitmapWords; ++w) doorbell->prefetch_bm[w] = bm[w];
     }
-    for (uint32_t w = 0u; w < ds41::tp2::kTp2DoorbellBitmapWords; ++w) doorbell->prefetch_bm[w] = bm[w];
     doorbell->prefetch_layer     = next_layer;
     doorbell->prefetch_count     = count;
     doorbell->prefetch_after_seq = *d_req_seq;
@@ -117,7 +131,8 @@ static __global__ void rt_nvme_predict_next_layer_cold_kernel(
 }
 
 // `next_*` are those of layer L+1. The caller has posted the request of layer L on a stream that `stream` follows,
-// and keeps `d_x_norm` and `*d_req_seq` as they are until both launches are done.
+// and keeps `d_x_norm` and `*d_req_seq` as they are until both launches are done. With `second`, `next_*` are those of
+// layer L+2, and the launches for L+1 come before on the same stream.
 inline cudaError_t launch_nvme_predict_next_layer_cold(
     const __nv_bfloat16* d_x_norm,          // [M, 5120] normalized FFN input of layer L
     const __nv_bfloat16* next_gate_weight,  // [384, 5120]
@@ -127,7 +142,8 @@ inline cudaError_t launch_nvme_predict_next_layer_cold(
     ds41::tp2::Tp2DoorbellAbi* doorbell,
     float* d_raw,                           // [kMaxRows, 384] scratch
     int next_layer, int M, int I_shared, uint32_t max_candidates, cudaStream_t stream,
-    const ds41::cold_shield::Rows* d_cold_shield = nullptr
+    const ds41::cold_shield::Rows* d_cold_shield = nullptr,
+    bool second = false
 ) {
     if (M < 1 || M > kMaxRows) return cudaErrorInvalidValue;
     // No PDL: a dependent start would tie the kernel to whatever this stream ran before it.
@@ -136,7 +152,7 @@ inline cudaError_t launch_nvme_predict_next_layer_cold(
     if (err != cudaSuccess) return err;
     rt_nvme_predict_next_layer_cold_kernel<<<1, kNumRoutedExperts, 0, stream>>>(
         d_raw, next_gate_bias, next_bias_dtype, next_hot_slot_ptrs, d_req_seq, doorbell,
-        static_cast<uint32_t>(next_layer), M, static_cast<int>(max_candidates), d_cold_shield);
+        static_cast<uint32_t>(next_layer), M, static_cast<int>(max_candidates), d_cold_shield, second);
     return cudaPeekAtLastError();
 }
 
