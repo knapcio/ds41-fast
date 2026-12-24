@@ -895,6 +895,11 @@ PREFILL_CTRL_HOST_DEPS := tests/test_prefill_ctrl_host.cpp $(BUILD)/gen/prefill_
 $(BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
 
+RING_FAULT_LATCH_HOST_DEPS := tests/test_ring_fault_latch_host.cpp $(BUILD)/gen/prefill_ctrl_fault.inc include/ds41_gpu_direct_ring.hpp include/ds41_config.h
+$(BUILD)/test_ring_fault_latch_host: $(RING_FAULT_LATCH_HOST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
+test-host: $(BUILD)/test_ring_fault_latch_host
+
 test-host: $(BUILD)/test_prefill_ctrl_host
 
 $(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_longctx_decode.hpp include/ds41_config.h include/ds41_engram_dedup.hpp | $(BUILD)
@@ -1137,6 +1142,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_sparknet_config_host
 	./$(BUILD)/test_ring4_hardening_host
 	./$(BUILD)/test_prefill_ctrl_host
+	./$(BUILD)/test_ring_fault_latch_host
 	./$(BUILD)/test_scratch_arena_host
 	./$(BUILD)/test_multislot_sync_a1_a3_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
@@ -1222,6 +1228,8 @@ $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp inc
 $(ASAN_BUILD)/test_ring4_hardening_host: $(RING4_HARDENING_DEPS) $(ASAN_BUILD)/host/src/gpu_direct_ring.o | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $(RING4_HARDENING_INC) -pthread $< $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
 $(ASAN_BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
+$(ASAN_BUILD)/test_ring_fault_latch_host: $(RING_FAULT_LATCH_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
 
 $(ASAN_BUILD)/test_tp3_split_prefill_host: $(TP3_SPLIT_PREFILL_HOST_DEPS) | $(ASAN_BUILD)
@@ -1433,6 +1441,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_sparknet_config_host \
 	$(ASAN_BUILD)/test_ring4_hardening_host \
 	$(ASAN_BUILD)/test_prefill_ctrl_host \
+	$(ASAN_BUILD)/test_ring_fault_latch_host \
 	$(ASAN_BUILD)/test_scratch_arena_host \
 	$(ASAN_BUILD)/test_tp3_split_prefill_host \
 	$(ASAN_BUILD)/test_engram_sp_dedup_host \

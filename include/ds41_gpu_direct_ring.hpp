@@ -435,6 +435,18 @@ inline constexpr uint32_t kRingStatusTransportFailed = 3u;
 inline constexpr uint32_t kRingStatusShutdown        = 4u;
 inline constexpr uint32_t kRingStatusTimeout         = 5u;
 
+inline constexpr const char* ring_status_name(uint32_t code) noexcept {
+    switch (code) {
+        case kRingStatusOk:              return "none";
+        case kRingStatusInvalidOp:       return "invalid op";
+        case kRingStatusInvalidBounds:   return "invalid bounds";
+        case kRingStatusTransportFailed: return "transport failed";
+        case kRingStatusShutdown:        return "shutdown";
+        case kRingStatusTimeout:         return "timeout";
+        default:                         return "unknown";
+    }
+}
+
 // ============================================================================
 // Pass 6A/6B P0-1: Cluster-Wide Collective & Ring Capability Agreement
 //   Exchanged over TCP AFTER GpuDirectRingProxy initialization and BEFORE

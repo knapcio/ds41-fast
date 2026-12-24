@@ -30,6 +30,7 @@ public:
         world_size_ = world_size;
         tp_policy_ = ds41::tp::tp_feature_policy(world_size);
         poisoned_ = false;
+        ring_fault_logged_ = false;
         worker_shutdown_ = false;
         tcp_barrier_needed_ = false;
         worker_evict_vmm_tx_id_ = 0u;
@@ -3387,11 +3388,7 @@ public:
     // so peers observe immediate EOF/reset instead of stalling in poll()/recv_all().
     // Registered ring memory stays mapped until shutdown_and_close() quiesces GPU & NIC users.
     void abort_after_vision_fault() noexcept {
-        poisoned_.store(true, std::memory_order_release);
-        if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-            ds41::comm::ring_host_or_release_u32(
-                &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-        }
+        latch_ring_fault();
         for (int r = 0; r < ds41::kWorldSize; ++r) {
             if (worker_ctrl_fds_[static_cast<size_t>(r)] >= 0) {
                 (void)::shutdown(worker_ctrl_fds_[static_cast<size_t>(r)], SHUT_RDWR);
@@ -5798,17 +5795,28 @@ private:
     }
 
     void quiesce_and_poison_ring() noexcept {
-        poisoned_ = true;
-        if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-            ds41::comm::ring_host_or_release_u32(
-                &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-        }
+        latch_ring_fault();
         ring_proxy_.stop();
         // Do NOT destroy sparknet_ here: background Engram prefetch threads may still be
         // finishing a host collective. Destroy sparknet_ only in shutdown_and_close()
         // after Engram threads are joined (matching legacy peer_links_ teardown).
         ring_direct_enabled_ = false;
         ring_ops_pending_ = false;
+    }
+
+    // Poisons the mesh and stops the waits of the GPU kernels. The first fault code stays, so that a timeout on this
+    // rank does not look like a transport failure. Logged once: "none" means that no ring wait failed before this
+    // call, and the rank with the lowest op stopped first.
+    void latch_ring_fault() noexcept {
+        poisoned_.store(true, std::memory_order_release);
+        if (!ring_alloc_.is_allocated() || ring_alloc_.control_host() == nullptr) return;
+        ds41::comm::GpuDirectRingControl* ctrl = ring_alloc_.control_host();
+        const uint32_t first = ds41::comm::ring_host_latch_fault_release_u32(
+            &ctrl->fault, ds41::comm::kRingStatusTransportFailed);
+        if (ring_fault_logged_.exchange(true, std::memory_order_acq_rel)) return;
+        std::fprintf(stderr, "[ds41_engine] rank=%d FATAL: ring poisoned, first fault: %s (%u), last op signalled: %llu\n",
+                     rank_, ds41::comm::ring_status_name(first), first,
+                     static_cast<unsigned long long>(ds41::comm::ring_host_load_acquire(&ctrl->gpu_seq_counter)));
     }
 
     bool check_ring_fault(bool from_bg_thread = false) noexcept {
@@ -5822,11 +5830,7 @@ private:
                 if (!from_bg_thread) {
                     quiesce_and_poison_ring();
                 } else {
-                    poisoned_.store(true, std::memory_order_release);
-                    if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-                        ds41::comm::ring_host_or_release_u32(
-                            &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-                    }
+                    latch_ring_fault();
                 }
                 return false;
             }
@@ -10338,6 +10342,7 @@ private:
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool connected_ = false;
     std::atomic<bool> poisoned_{false};
+    std::atomic<bool> ring_fault_logged_{false}; // latch_ring_fault() has reported the first fault of this session
     bool worker_shutdown_ = false;
     bool worker_clean_shutdown_ = false;
     uint32_t engram_seq_ = 0x70000000u;
