@@ -19,14 +19,17 @@ namespace g16 = ds41::lmhead_g16;
 namespace {
 
 void switch_and_sizes() {
-    for (const char* v : {"0", "2", "01", "1 ", "on", "true"}) CHECK(!dg::parse_enabled(v));
-    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) CHECK(dg::parse_enabled(v));
-    unsetenv("DS41_DSPARK_HEAD_G16");
-    CHECK(dg::env_enabled());
-    setenv("DS41_DSPARK_HEAD_G16", "0", 1);
-    CHECK(!dg::env_enabled());
-    setenv("DS41_DSPARK_HEAD_G16", "1", 1);
-    CHECK(dg::env_enabled());
+    for (int w = 1; w <= 4; ++w) {
+        for (const char* v : {"0", "2", "01", "1 ", "on", "true"}) CHECK(!dg::parse_enabled(v, w));
+        for (const char* v : {static_cast<const char*>(nullptr), ""}) CHECK(dg::parse_enabled(v, w) == (w <= 2));
+        CHECK(dg::parse_enabled("1", w));
+        unsetenv("DS41_DSPARK_HEAD_G16");
+        CHECK(dg::env_enabled(w) == (w <= 2));
+        setenv("DS41_DSPARK_HEAD_G16", "0", 1);
+        CHECK(!dg::env_enabled(w));
+        setenv("DS41_DSPARK_HEAD_G16", "1", 1);
+        CHECK(dg::env_enabled(w));
+    }
     unsetenv("DS41_DSPARK_HEAD_G16");
 
     static_assert(dg::kMaxRows == 56, "64 rows and more did not pay on a GB10");

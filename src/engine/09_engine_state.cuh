@@ -17,6 +17,7 @@ struct PrefillSliceRun {
     uint32_t generation = 0u;
     uint32_t cuts = 0u;
     uint32_t prompt_total_len = 0u;
+    bool glp_active = false; // per-chunk GLP state preserved across suspend/resume
     bool has_vision_roce_tx = false; // A4: active published vision chunk across slice suspend/resume
     bool vision_tx_is_roce = false;  // A4: true when suspended vision chunk used RoCE Direct-MR (5s timer vs 60s legacy TCP)
     std::chrono::steady_clock::time_point vision_tx_tp{}; // A4: deadline anchor for suspended vision slice
@@ -215,6 +216,7 @@ struct ds41_engine_t {
     ds41::BatchConfidenceSchedule conf_sched = ds41::BatchConfidenceSchedule::default_schedule(); // Pass 15B: DS41_CONF_SCHED
     uint64_t b18_epoch = 0u;
     uint64_t exact_bv_rr_cursor = 0u; // Dedicated rotation cursor for BINV exact-BV microbatches (immune to prefill-slice skips)
+    bool glp_rr_prefer_steered = false; // Fair round-robin class alternation for concurrent stock + GLP decode steps
     bool spec_mem_enabled = ds41::explicit_opt_in("DS41_SPEC_MEM");
     std::string spec_mem_path;
     ds41::spec_mem::PersistentSpecMemory spec_memory;

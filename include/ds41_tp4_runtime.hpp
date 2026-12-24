@@ -42,6 +42,7 @@
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_tail_batch.hpp"
+#include "ds41_tp1_layer_major.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -275,17 +277,16 @@ inline uint32_t resolve_tp2_staging_slots_for_mode(
     const char* env_slots = nullptr,
     int world_size = 2
 ) noexcept {
+    const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
+    // The ring is one registered slab too, in both modes: at 18 MiB per slot the 1 GiB limit allows 56 slots.
+    const uint32_t slab_slots = spec.active ? spec.slab_layout().split_slots : ds41::tp2::kNumExperts;
     if (mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) {
-        const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
         const uint32_t def_slots = spec.active ? spec.default_staging_slots : kDefaultModeAStagingSlots;
-        // The ring is one registered slab too: at 18 MiB per slot the 1 GiB limit allows 56 slots, not 96.
-        const uint32_t max_slots = spec.active
-            ? std::min(kMaxModeAStagingSlots, spec.slab_layout().split_slots)
-            : kMaxModeAStagingSlots;
-        return resolve_clamped_u32_env(env_slots, def_slots, kMinModeAStagingSlots, max_slots);
+        return resolve_clamped_u32_env(env_slots, def_slots, kMinModeAStagingSlots,
+                                       std::min(kMaxModeAStagingSlots, slab_slots));
     }
-    return resolve_clamped_u32_env(
-        env_slots, kDefaultModeBStagingSlots, 1u, ds41::tp2::kMaxInlinePromotions);
+    return resolve_clamped_u32_env(env_slots, kDefaultModeBStagingSlots, 1u,
+                                   std::min(ds41::tp2::kMaxInlinePromotions, slab_slots));
 }
 
 // Layer caps for an exact number of resident slots (DS41_TP2_AVG_CAP=auto).
@@ -327,8 +328,35 @@ inline bool compute_stage_a_layer_caps(
         avg * ds41::tp2::kNumLayers, out_caps, out_min_cap, out_max_cap, min_layer_cap, profile);
 }
 
-// The largest total for which the layers outside the display carve-out stay within the RAM budget. Which
-// layers fit into the carve-out depends on their caps, so each candidate is planned on its own.
+// What one rank plans its resident slots with. Exchanged between the ranks as raw bytes, so without padding.
+struct AutoSlotBudget {
+    uint64_t avail_mib                = 0ULL;
+    uint64_t min_free_ram_mib         = 0ULL;
+    uint64_t aux_bytes                = 0ULL;
+    uint64_t carveout_remaining_bytes = 0ULL;
+    uint64_t slot_bytes               = 0ULL;
+    uint64_t target_headroom_mib      = kDefaultAutoHeadroomMiB;
+    uint32_t min_layer_cap            = 0u;
+    uint32_t fallback_avg_cap         = 0u;
+
+    uint32_t max_total(uint64_t carveout_bytes) const noexcept {
+        return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_bytes, slot_bytes,
+                                        target_headroom_mib, fallback_avg_cap);
+    }
+
+    // The layers outside the display carve-out stay within the RAM budget. Which layers fit into the carve-out
+    // depends on their caps, so each total is planned on its own: a smaller one can need more RAM.
+    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile) const noexcept {
+        std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
+        uint32_t mn = 0u;
+        uint32_t mx = 0u;
+        return compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
+               total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
+    }
+};
+static_assert(sizeof(AutoSlotBudget) == 6u * sizeof(uint64_t) + 2u * sizeof(uint32_t));
+
+// The largest total that fits on this rank.
 inline uint32_t solve_auto_total_slots(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -340,22 +368,39 @@ inline uint32_t solve_auto_total_slots(
     ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
     uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB
 ) noexcept {
-    const auto budget = [&](uint64_t carveout_bytes) noexcept {
-        return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_bytes, slot_bytes,
-                                        target_headroom_mib, fallback_avg_cap);
-    };
-    const uint32_t ram_only = budget(0ULL);
+    const AutoSlotBudget b{avail_mib, min_free_ram_mib, aux_bytes, carveout_remaining_bytes, slot_bytes,
+                           target_headroom_mib, min_layer_cap, fallback_avg_cap};
+    const uint32_t ram_only = b.max_total(0ULL);
     if (avail_mib == 0ULL) return ram_only;
-    for (uint32_t total = budget(carveout_remaining_bytes); total > ram_only; --total) {
-        std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
-        uint32_t mn = 0u;
-        uint32_t mx = 0u;
-        if (compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
-            total <= budget(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes))) {
-            return total;
-        }
+    for (uint32_t total = b.max_total(carveout_remaining_bytes); total > ram_only; --total) {
+        if (b.fits(total, profile)) return total;
     }
     return ram_only;
+}
+
+// The largest total that fits on every rank. The smallest of the ranks' own totals need not fit on the others, so
+// the search goes on down from there. Every rank runs it over the same budgets and gets the same total without
+// another exchange. It ends at the latest at the smallest RAM-only total, which needs no carve-out.
+inline uint32_t solve_common_auto_total_slots(
+    const AutoSlotBudget* ranks,
+    int world_size,
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
+) noexcept {
+    uint32_t total    = std::numeric_limits<uint32_t>::max();
+    uint32_t ram_only = total;
+    for (int r = 0; r < world_size; ++r) {
+        const AutoSlotBudget& b = ranks[r];
+        total = std::min(total, solve_auto_total_slots(
+            b.avail_mib, b.min_free_ram_mib, b.aux_bytes, b.carveout_remaining_bytes, b.slot_bytes,
+            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib));
+        ram_only = std::min(ram_only, b.max_total(0ULL));
+    }
+    while (total > ram_only && !std::all_of(ranks, ranks + world_size, [&](const AutoSlotBudget& b) noexcept {
+               return b.fits(total, profile);
+           })) {
+        --total;
+    }
+    return total;
 }
 
 inline bool check_tp2_mem_budget(
@@ -2629,16 +2674,19 @@ public:
     // every ping-pong span contains: forward_tokens then runs every chunk single-batch. With
     // DS41_PP_GLP=1 (default) a steered text chunk takes ping-pong, so the answer is yes as without GLP.
     // Conservative: true when unsure.
-    bool vision_chunk_changes_dispatch() const noexcept {
+    bool vision_chunk_changes_dispatch_for_glp(bool step_glp) const noexcept {
         int span_end = std::min(cfg_.end_layer, 20); // shortest pp_end_layer in forward_tokens
         if (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer) {
             span_end = std::min(span_end, dspark_tap_layers_[0]);
         }
         return ds41::prefix_image::vision_changes_dispatch(
-            cfg_.start_layer, span_end, [this](int L) {
+            cfg_.start_layer, span_end, [this, step_glp](int L) {
                 return ds41::glp::glp_layer_blocks_pingpong(
-                    glp_layer_active(L), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+                    glp_layer_active_for(L, step_glp), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
             });
+    }
+    bool vision_chunk_changes_dispatch() const noexcept {
+        return vision_chunk_changes_dispatch_for_glp(glp_step_active_);
     }
 
     // Verify all bound MoE layers carry exact [384] BF16 or F32 `layers.{L}.ffn.gate.bias_vl`.
@@ -2797,6 +2845,22 @@ public:
         const int32_t* positions,
         int M1,
         int M2,
+        const ds41::SampleParams* sample_params,
+        ForwardOutput* out,
+        std::string* err_out = nullptr,
+        uint32_t prompt_total_len = 0
+    );
+
+    // Several prefill chunks of one prompt with one pass over the encoder experts, on one offloading rank
+    // (ds41_tp1_layer_major.hpp, DS41_TP1_LAYER_MAJOR). The bits are those of forward_tokens() chunk by chunk, and that
+    // is also what runs if a gate says no.
+    // How many chunks of `chunk_rows` rows fit now, 0 = none.
+    int tp1_layer_major_subchunks(int chunk_rows) const;
+    bool forward_tokens_tp1_layer_major(
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        const ds41::tp1_lm::Group& group,
         const ds41::SampleParams* sample_params,
         ForwardOutput* out,
         std::string* err_out = nullptr,
@@ -3538,7 +3602,10 @@ public:
     void clear_slot_state_fault(int slot_id) noexcept;
     void log_new_faults() noexcept;
     // Chunk-size dispatch thresholds used by the level-2 planner (rank-consistent).
-    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept;
+    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds_for_glp(bool step_glp) const noexcept;
+    ds41::prefix_resume::DispatchThresholds prefix_resume_dispatch_thresholds() const noexcept {
+        return prefix_resume_dispatch_thresholds_for_glp(glp_step_active_);
+    }
     bool sample_from_slot_last_hidden(
         int slot_id,
         int32_t position,
@@ -3561,24 +3628,54 @@ public:
     bool set_glp(const ds41::GlpFile& glp, std::string* err_out = nullptr);
     void clear_glp() noexcept;
     bool has_glp() const noexcept { return glp_enabled_; }
-    bool glp_active() const noexcept { return glp_enabled_ && glp_alpha_ != 0.0f && glp_steered_count_ > 0; }
-    // True when GLP steers any layer in `[start_layer, end_layer)`.
-    bool glp_steers_range(int start_layer, int end_layer) const noexcept {
-        if (!glp_active()) return false;
+    // Boot-time capability: true when a GLP vector with alpha > 0 and >=1 steered layer is loaded.
+    bool glp_loaded_active() const noexcept { return glp_enabled_ && glp_alpha_ != 0.0f && glp_steered_count_ > 0; }
+    // Effective per-step active state (false on unsteered stock requests in dual-model mode -> 0-ULP stock).
+    bool glp_active() const noexcept { return glp_step_active_ && glp_loaded_active(); }
+    bool step_glp_active() const noexcept { return glp_active(); }
+    void set_step_glp_active(bool on) noexcept { glp_step_active_ = on; }
+    struct StepGlpGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        bool prev = true;
+        StepGlpGuard(Ds41Tp4Runtime* r, bool on) noexcept
+            : rt(r), prev(r ? r->glp_step_active_ : true) {
+            if (rt) rt->glp_step_active_ = on;
+        }
+        ~StepGlpGuard() noexcept {
+            if (rt) rt->glp_step_active_ = prev;
+        }
+        StepGlpGuard(const StepGlpGuard&) = delete;
+        StepGlpGuard& operator=(const StepGlpGuard&) = delete;
+    };
+    // True when GLP steers any layer in `[start_layer, end_layer)` under `step_glp`.
+    bool glp_steers_range_for(int start_layer, int end_layer, bool step_glp) const noexcept {
+        if (!step_glp || !glp_loaded_active()) return false;
         const int lo = std::max(0, start_layer);
         const int hi = std::min(kNumLayers, end_layer);
         for (int L = lo; L < hi; ++L) {
-            if (glp_layer_active(L)) return true;
+            if (glp_layer_active_for(L, step_glp)) return true;
         }
         return false;
     }
-    bool glp_blocks_pingpong_for_range(int start_layer, int end_layer) const noexcept {
+    bool glp_steers_range(int start_layer, int end_layer) const noexcept {
+        return glp_steers_range_for(start_layer, end_layer, glp_step_active_);
+    }
+    bool glp_blocks_pingpong_for_range_glp(int start_layer, int end_layer, bool step_glp) const noexcept {
         return ds41::glp::glp_layer_blocks_pingpong(
-            glp_steers_range(start_layer, end_layer), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+            glp_steers_range_for(start_layer, end_layer, step_glp), glp_hook_point_,
+            ds41::glp::glp_pingpong_switch_snapshot());
+    }
+    bool glp_blocks_pingpong_for_range(int start_layer, int end_layer) const noexcept {
+        return glp_blocks_pingpong_for_range_glp(start_layer, end_layer, glp_step_active_);
+    }
+    int32_t pingpong_min_rows_for_range_glp(int start_layer, int end_layer, bool step_glp) const noexcept {
+        if (glp_blocks_pingpong_for_range_glp(start_layer, end_layer, step_glp)) {
+            return std::numeric_limits<int32_t>::max();
+        }
+        return ds41::pingpong::effective_min_rows(glp_steers_range_for(start_layer, end_layer, step_glp));
     }
     int32_t pingpong_min_rows_for_range(int start_layer, int end_layer) const noexcept {
-        if (glp_blocks_pingpong_for_range(start_layer, end_layer)) return std::numeric_limits<int32_t>::max();
-        return ds41::pingpong::effective_min_rows(glp_steers_range(start_layer, end_layer));
+        return pingpong_min_rows_for_range_glp(start_layer, end_layer, glp_step_active_);
     }
     int noced_pingpong_end_layer() const noexcept {
         const int end = std::min(cfg_.end_layer,
@@ -3590,27 +3687,39 @@ public:
     }
     // Ping-pong threshold for non-CED forwards (e.g. prompt_logprobs with prompt_total_len == 0),
     // covering the full extended ping-pong range `[start_layer, noced_pingpong_end_layer())`.
+    int32_t pingpong_min_rows_noced_for_glp(bool step_glp) const noexcept {
+        return pingpong_min_rows_for_range_glp(cfg_.start_layer, noced_pingpong_end_layer(), step_glp);
+    }
     int32_t pingpong_min_rows_noced() const noexcept {
-        return pingpong_min_rows_for_range(cfg_.start_layer, noced_pingpong_end_layer());
+        return pingpong_min_rows_noced_for_glp(glp_step_active_);
     }
     // True when GLP steers a layer of the ping-pong range (the range ends at 20 with CED).
-    bool glp_steers_pingpong_range() const noexcept {
-        if (!glp_active()) return false;
+    bool glp_steers_pingpong_range_for(bool step_glp) const noexcept {
+        if (!step_glp || !glp_loaded_active()) return false;
         const char* e = std::getenv("DS41_CED_PREFILL");
         const bool ced_on = (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
         const bool ced_active = ced_on && (cfg_.start_layer <= 20) && (cfg_.end_layer == kNumLayers);
         const int pp_end = ced_active ? std::min(cfg_.end_layer, 20) : noced_pingpong_end_layer();
-        return glp_steers_range(cfg_.start_layer, pp_end);
+        return glp_steers_range_for(cfg_.start_layer, pp_end, step_glp);
+    }
+    bool glp_steers_pingpong_range() const noexcept {
+        return glp_steers_pingpong_range_for(glp_step_active_);
     }
     // Every steered layer has the same hook, so one steered layer decides for the whole range.
-    bool glp_blocks_pingpong() const noexcept {
+    bool glp_blocks_pingpong_for(bool step_glp) const noexcept {
         return ds41::glp::glp_layer_blocks_pingpong(
-            glp_steers_pingpong_range(), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+            glp_steers_pingpong_range_for(step_glp), glp_hook_point_, ds41::glp::glp_pingpong_switch_snapshot());
+    }
+    bool glp_blocks_pingpong() const noexcept {
+        return glp_blocks_pingpong_for(glp_step_active_);
     }
     // Chunks below this row count use single-batch prefill. INT32_MAX: GLP blocks ping-pong altogether.
+    int32_t pingpong_min_rows_for_glp(bool step_glp) const noexcept {
+        if (glp_blocks_pingpong_for(step_glp)) return std::numeric_limits<int32_t>::max();
+        return ds41::pingpong::effective_min_rows(glp_steers_pingpong_range_for(step_glp));
+    }
     int32_t pingpong_min_rows() const noexcept {
-        if (glp_blocks_pingpong()) return std::numeric_limits<int32_t>::max();
-        return ds41::pingpong::effective_min_rows(glp_steers_pingpong_range());
+        return pingpong_min_rows_for_glp(glp_step_active_);
     }
     float glp_alpha() const noexcept { return glp_alpha_; }
     ds41::GlpHookPoint glp_hook_point() const noexcept { return glp_hook_point_; }
@@ -3836,6 +3945,8 @@ private:
         const LayerWeights* glp_fuse_next_lw = nullptr,
         bool* glp_fused_next_out = nullptr
     );
+    void launch_local_ffn_to_next(int layer_id, const LayerWeights& next_lw, int rows, const float* pre_mix,
+                                  __nv_bfloat16* h4_out);
     bool run_kv_source_write(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -4771,9 +4882,12 @@ private:
     int32_t*       d_dspark_prev_toks_   = nullptr; // [max_slots]
     float*         d_dspark_conf_        = nullptr; // [max_slots] confidence_proj probs
 
-    bool glp_layer_active(int layer_id) const noexcept {
-        return glp_enabled_ && glp_alpha_ != 0.0f && d_glp_dirs_ != nullptr &&
+    bool glp_layer_active_for(int layer_id, bool step_glp) const noexcept {
+        return step_glp && glp_enabled_ && glp_alpha_ != 0.0f && d_glp_dirs_ != nullptr &&
                layer_id >= 0 && layer_id < kNumLayers && glp_layer_mask_[layer_id] != 0u;
+    }
+    bool glp_layer_active(int layer_id) const noexcept {
+        return glp_layer_active_for(layer_id, glp_step_active_);
     }
     bool glp_post_layer_active(int layer_id) const noexcept {
         return glp_layer_active(layer_id) && glp_hook_point_ == ds41::GlpHookPoint::PostLayerResidual;
@@ -4787,6 +4901,7 @@ private:
 
     // Opt-in Weightless GLP device state (d_glp_dirs_ == nullptr when OFF or alpha == 0 -> 0 extra VRAM)
     bool glp_enabled_ = false;
+    bool glp_step_active_ = true; // Per-step toggle (false on unsteered stock requests in dual-model mode)
     float glp_alpha_ = 0.0f;
     ds41::GlpHookPoint glp_hook_point_ = ds41::GlpHookPoint::PostLayerResidual;
     uint64_t glp_cache_namespace_id_ = ds41::glp::kStockCacheNamespaceId;
@@ -5386,8 +5501,9 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
     };
-    // The layer-major encoder has two chunks of one prompt, a shared tail pass up to four prompts.
-    static constexpr int kTp2MaxPrefillChunks = ds41::tp2_tail::kMaxPrompts;
+    // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared tail pass up to four
+    // prompts.
+    static constexpr int kTp2MaxPrefillChunks = std::max(ds41::tp2_tail::kMaxPrompts, ds41::tp1_lm::kMaxSubchunks);
 
     bool drain_tp2_pf_prestream(std::string* err_out = nullptr) noexcept;
     bool tp2_bulk_cold(int layer, int rows) const noexcept;
@@ -5406,7 +5522,7 @@ private:
                                     const std::function<bool(int)>& bind_csr, std::string* err_out);
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
-    int tp2_sweep_max_rows() const noexcept { return 2 * cfg_.max_batch_tokens; }
+    int tp2_sweep_max_rows() const noexcept { return std::max(2, tp1_lm_subs_) * cfg_.max_batch_tokens; }
     size_t tp2_ticket_words(int rows) const noexcept {
         return static_cast<size_t>(rows) * ds41::tp2_prefill_tma::kW2Bands;
     }
@@ -5414,6 +5530,38 @@ private:
     bool tp2_decode_split_eligible(int M) const noexcept {
         return M > 0 && static_cast<uint32_t>(M) <= tp2_split_decode_row_limit();
     }
+
+    // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
+    bool tp2_quiesce_decode(std::string* err_out);
+
+    // Layer-major encoder of one rank, src/runtime/28c_tp1_layer_major.cuh.
+    struct Tp1LmFrame { // what one chunk keeps while the others run
+        __nv_bfloat16* h4_b      = nullptr;
+        float*         moe_out   = nullptr;
+        uint8_t*       act_fp8   = nullptr;
+        uint8_t*       act_scale = nullptr;
+        int32_t*       topk      = nullptr;
+        int32_t*       topk_n    = nullptr;
+        int32_t*       eids      = nullptr;
+        float*         rw        = nullptr;
+        float*         hc_post   = nullptr;
+        float*         hc_comb   = nullptr;
+        float*         pre_mix   = nullptr;
+        int32_t*       slot_ids  = nullptr;
+        int32_t*       positions = nullptr;
+    };
+    struct Tp1LmBind;
+    struct Tp1LmOps;
+    std::array<uint32_t, kNumLayers> tp1_lm_lendable() const noexcept;
+    const char* tp1_lm_reject_reason(const int32_t* slot_ids, const int32_t* positions, const ds41::tp1_lm::Group& group,
+                                     const ForwardOutput* out, uint32_t prompt_total_len) const;
+    bool tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const uint8_t* d_act_scale, int M, bool run_shared,
+                                  std::string* err_out);
+    // Frame of the chunk whose attention runs. forward_single_layer_impl() then stops in front of the routed experts.
+    const Tp1LmFrame* tp1_lm_frame_ = nullptr;
+    int      tp1_lm_subs_      = 0;    // most chunks of one sweep, 0 = off
+    uint64_t tp1_lm_fallbacks_ = 0ULL;
+    bool     tp1_lm_logged_    = false;
 
     bool     nvme_offload_active_         = false;
     bool     tp2_decode_active_flag_     = false;

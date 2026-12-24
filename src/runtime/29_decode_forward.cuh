@@ -1474,6 +1474,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 decode_slot_layout(M, all_same_slot, lctx_on, csa2_grouped, gkey_base.short_idx_skip);
             gkey_base.all_same_slot      = slot_layout.one_slot;
             gkey_base.mixed_slots        = slot_layout.mixed_slots;
+            gkey_base.glp_active         = glp_active() ? 1u : 0u;
             gkey_base.generation         = decode_graphs_.generation();
 
             struct PreloadScopeGuard {
@@ -2023,6 +2024,19 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (ds41::moe_w2::p13c_only(inter_sb, kHiddenSize) && tile_moe_ready_) {
             wire ^= 0x54494c4500000000ULL;
         }
+        if (ds41::prefill_p24a::env_w2_decoupled_tx_unified()) {
+            const int sb_dec_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+            const uint32_t sb_rslots = comm_.w2_direct_mr_ring_slots;
+            const bool sb_dec_ok = ds41::prefill_p24a::can_use_w2_decoupled_tx_unified(
+                true, sb_dec_mode, /*resw2=*/false,
+                sb_dmr_plan.valid, sb_dmr_plan.num_bands, sb_dmr_plan.q_elems * sizeof(float),
+                comm_.w2_direct_mr_pairwise_min_bytes,
+                static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                    static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                sb_rslots);
+            wire ^= (0x55444543ULL << 32) ^ (static_cast<uint64_t>(sb_dec_ok ? 1u : 0u) << 24) ^
+                    (static_cast<uint64_t>(sb_dec_mode & 3) << 16) ^ static_cast<uint64_t>(sb_rslots & 0xFFu);
+        }
         return wire;
     };
     if (from_l20) {
@@ -2221,6 +2235,17 @@ bool Ds41Tp4Runtime::forward_tokens(
                             comm_.w2_direct_mr_signal_tx && comm_.w2_direct_mr_wait_reduce,
                         d_moe_out_band_ != nullptr, sp_ranks());
                     agreed.wire_a = agreed.m1_direct.wire;
+                    if (ds41::prefill_p24a::env_w2_decoupled_tx_unified()) {
+                        const int m1_dec_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
+                        agreed.decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_unified(
+                            true, m1_dec_mode, resw2_eff,
+                            agreed.wire_a.valid, agreed.wire_a.num_bands, agreed.wire_a.q_elems * sizeof(float),
+                            comm_.w2_direct_mr_pairwise_min_bytes,
+                            static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
+                                static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
+                            agreed.ring_slots);
+                        agreed.decoupled_mode = agreed.decoupled_tx ? m1_dec_mode : 0;
+                    }
                     const bool m1_staged_cand = M >= 3584 && M <= 8192 && use_w2_p13e_ag &&
                         !env_prefill_w2_l2pin() && ds41::prefill_p24a::env_w2_p24a_enabled() &&
                         env_flag_with_alias("DS41_PP_M1_STAGED_P24A", nullptr, false);

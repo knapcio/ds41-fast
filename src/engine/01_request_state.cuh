@@ -130,6 +130,7 @@ struct ActiveReq {
     ds41::ParkedSlotPrefixManager::ShareLink live_donor_parked{};
     bool live_donor_refused = false; // an attach to this request was voted down: not a donor again
     uint64_t cache_ns_id = 0ULL;     // model + GLP cache namespace at admission
+    bool glp_active = false;         // effective per-request GLP state (false = 0-ULP stock)
     bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
     bool ignore_eos = false;

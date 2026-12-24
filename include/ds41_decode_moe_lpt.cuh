@@ -1186,7 +1186,7 @@ __device__ __forceinline__ void fire_pdl_once(int ks, bool* fired) {
     }
 }
 
-template <bool W1_FULL16, bool W2_M32, bool C1 = false, int PDL_TRIGGER_KS = -1>
+template <bool W1_FULL16, bool W2_M32, bool C1 = false, int PDL_TRIGGER_KS = -1, bool FAST_M8 = false>
 __device__ __forceinline__ void run_w1w3_tile_hybrid(
     LptComputeUnionT<W1_FULL16, W2_M32>& sm,
     LptMetaSmemT<W2_M32>& meta,
@@ -1454,11 +1454,12 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
         return;
     } else {
         if (C1 || m_cnt <= 8) {
+            constexpr bool USE_C1_M8 = C1 || FAST_M8;
             if (tid < 8) {
                 meta.sm_rids[tid] = (tid < m_cnt) ? expert_rows[p0 + tid] : -1;
                 meta.sm_rw[tid]   = (tid < m_cnt) ? __ldg(pair_rw + p0 + tid) : 0.0f;
             }
-            if (!C1 && m_cnt < 8) {
+            if (!USE_C1_M8 && m_cnt < 8) {
                 const int pad_u4 = (8 - m_cnt) * 64;
                 for (int u = tid; u < pad_u4; u += 128) {
                     sm.w1w3.a.smA8[m_cnt + (u >> 6)][u & 63] = make_uint4(0u, 0u, 0u, 0u);
@@ -1497,8 +1498,8 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
             __syncthreads();
 
             // Unused MMA rows may read row zero. Only g < m_cnt reaches SwiGLU.
-            const int ar8 = C1 && (a_lane_r & 7) >= m_cnt ? 0 : (a_lane_r & 7);
-            const int sr8 = C1 && g >= m_cnt ? 0 : g;
+            const int ar8 = USE_C1_M8 && (a_lane_r & 7) >= m_cnt ? 0 : (a_lane_r & 7);
+            const int sr8 = USE_C1_M8 && g >= m_cnt ? 0 : g;
 
             auto run_32_mma_m8 = [&](float& d0, float& d1, float& d2, float& d3, int want_t, int ks) {
                 #pragma unroll 1
@@ -1516,10 +1517,10 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
                             static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb + 8 + t * 2)), 0x5410u);
                         uint32_t b0, b1;
                         expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
-                        const int ac = kb_in * 2 + (C1 ? c1::a_half(lane) : a_lane_c);
+                        const int ac = kb_in * 2 + (USE_C1_M8 ? c1::a_half(lane) : a_lane_c);
                         uint32_t a0, a1, a2, a3;
                         const auto* ap = &sm.w1w3.a.smA8[ar8][ac ^ ar8];
-                        if constexpr (C1) load_c1_a(a0, a1, a2, a3, ap);
+                        if constexpr (USE_C1_M8) load_c1_a(a0, a1, a2, a3, ap);
                         else ldmatrix_x4(a0, a1, a2, a3, ap);
                         mma_m16n8k32_e4m3_e2m1_bid<bid>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa_pk, sfb_pk);
                     };
@@ -1530,19 +1531,14 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
                 }
             };
 
-            if constexpr (C1) {
+            if constexpr (USE_C1_M8) {
                 // Both projections consume the same A slab. Each warp owns
                 // eight B rows, so replacing W1 by W3 needs only warp sync.
                 // Keep one full 512-byte burst in flight and both K chains
                 // strictly ascending, including the mode-2 scale prefetch.
                 #pragma unroll 1
                 for (int ks = 0; ks < k_steps; ++ks) {
-                    if constexpr (PDL_TRIGGER_KS >= 0) {
-                        if (!*pdl_fired && ks == PDL_TRIGGER_KS) {
-                            pdl_launch_dependents<true>();
-                            *pdl_fired = true;
-                        }
-                    }
+                    fire_pdl_once<PDL_TRIGGER_KS>(ks, pdl_fired);
                     issue_w(w3_warp, ks * 32, ef, wreg);
                     run_32_mma_m8(g0, g1, g2, g3, 0, ks);
                     __syncwarp();
@@ -1775,7 +1771,7 @@ __device__ __forceinline__ void run_w1w3_tile_hybrid(
 //   - Supports stride-36 `smA` (`c16 ^ (mr & 3)`) for 3-CTA/SM M_TILE=32!
 // ============================================================================
 template <int K_DIM, bool W1_FULL16, bool W2_M32, bool ACT_CG, int DMR_MODE = 0, bool C1 = false,
-          bool WAIT_READY = false>
+          bool WAIT_READY = false, bool FAST_M8 = false>
 __device__ __forceinline__ void run_w2_tile_lockfree(
     LptComputeUnionT<W1_FULL16, W2_M32, kLay<K_DIM>>& sm,
     LptMetaSmemT<W2_M32, kLay<K_DIM>>& meta,
@@ -1851,6 +1847,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         const int m_valid   = min(M_TILE, m_cnt - m_off);
         const int m_sub_act = (m_valid + 15) >> 4;
         const bool half_m   = C1 || (m_valid <= 8);
+        const bool fast_m8  = C1 || (FAST_M8 && half_m);
         const uint64_t w_pol = (m_off + M_TILE >= m_cnt) ? ef : el;
 
         if constexpr (K_DIM == 1152 || K_DIM == 2304) {
@@ -2217,7 +2214,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
                 act_fp8 + static_cast<size_t>(p0 + m_off + mr) * K_DIM);
             sm.w2.smA[mr][c16 ^ (mr & SWZ_MASK)] = ACT_CG ? ld_u4_cg_pol(src + c16, el) : __ldg(src + c16);
         }
-        const int r_end = C1 ? m_valid : (half_m ? 8 : (m_sub_act * 16));
+        const int r_end = fast_m8 ? m_valid : (half_m ? 8 : (m_sub_act * 16));
         if (m_valid < r_end) {
             const int pad_u4 = (r_end - m_valid) * SM_A_STRIDE;
             for (int u = tid; u < pad_u4; u += 128) {
@@ -2253,7 +2250,7 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
         for (int ms = 0; ms < M_SUB; ++ms) {
             if (ms < m_sub_act) {
                 const int r0 = ms * 16 + g;
-                const int sr = C1 && g >= m_valid ? 0 : (half_m ? g : ((t & 1) ? (r0 + 8) : r0));
+                const int sr = fast_m8 && g >= m_valid ? 0 : (half_m ? g : ((t & 1) ? (r0 + 8) : r0));
                 sfa[ms][0] = meta.smSFA.w2[sr][0]; sfa[ms][1] = meta.smSFA.w2[sr][1];
                 sfa[ms][2] = meta.smSFA.w2[sr][2]; sfa[ms][3] = meta.smSFA.w2[sr][3];
                 sfa[ms][4] = meta.smSFA.w2[sr][4];
@@ -2274,64 +2271,92 @@ __device__ __forceinline__ void run_w2_tile_lockfree(
             const uint32_t sf0 = sm.w2.smSFB[sf_row][0], sf1 = sm.w2.smSFB[sf_row][1],
                            sf2 = sm.w2.smSFB[sf_row][2], sf3 = sm.w2.smSFB[sf_row][3], sf4 = sm.w2.smSFB[sf_row][4];
 
-            auto step_kb = [&](auto bid_tag, int kb, uint32_t sfb_pk, int q_idx) {
-                constexpr int bid = decltype(bid_tag)::value;
-                const uint8_t* pb = reinterpret_cast<const uint8_t*>(&sm.w2.b.smB[col_w][kb]);
-                const uint32_t pk = __byte_perm(
-                    static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb + t * 2)),
-                    static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb + 8 + t * 2)), 0x5410u);
-                uint32_t b0, b1;
-                expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
-                #pragma unroll
-                for (int ms = 0; ms < M_SUB; ++ms) {
-                    if (ms < m_sub_act) {
-                        const int row = half_m ? (a_lane_r & 7) : (ms * 16 + a_lane_r);
-                        const int ar = C1 && row >= m_valid ? 0 : row;
-                        const int ac = kb * 2 + (C1 ? c1::a_half(lane) : a_lane_c);
+            auto run_k_steps = [&](auto m8_fast_tag) {
+                constexpr bool M8F = decltype(m8_fast_tag)::value;
+                const int ar_m8     = (a_lane_r & 7) >= m_valid ? 0 : (a_lane_r & 7);
+                const int ar_m8_swz = ar_m8 & SWZ_MASK;
+                const int ac_m8     = c1::a_half(lane);
+                auto step_kb = [&](auto bid_tag, int kb, uint32_t sfb_pk, int q_idx) {
+                    constexpr int bid = decltype(bid_tag)::value;
+                    const uint8_t* pb = reinterpret_cast<const uint8_t*>(&sm.w2.b.smB[col_w][kb]);
+                    const uint32_t pk = __byte_perm(
+                        static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb + t * 2)),
+                        static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb + 8 + t * 2)), 0x5410u);
+                    uint32_t b0, b1;
+                    expand_8fp4_to_mxf8f6f4_b(pk, b0, b1);
+                    if constexpr (M8F) {
                         uint32_t a0, a1, a2, a3;
-                        const auto* ap = &sm.w2.smA[ar][ac ^ (ar & SWZ_MASK)];
-                        if constexpr (C1) load_c1_a(a0, a1, a2, a3, ap);
-                        else ldmatrix_x4(a0, a1, a2, a3, ap);
-                        mma_m16n8k32_e4m3_e2m1_bid<bid>(d0[ms], d1[ms], d2[ms], d3[ms],
-                                                        a0, a1, a2, a3, b0, b1, sfa[ms][q_idx], sfb_pk);
+                        const auto* ap = &sm.w2.smA[ar_m8][(kb * 2 + ac_m8) ^ ar_m8_swz];
+                        load_c1_a(a0, a1, a2, a3, ap);
+                        mma_m16n8k32_e4m3_e2m1_bid<bid>(d0[0], d1[0], d2[0], d3[0],
+                                                        a0, a1, a2, a3, b0, b1, sfa[0][q_idx], sfb_pk);
+                    } else {
+                        #pragma unroll
+                        for (int ms = 0; ms < M_SUB; ++ms) {
+                            if (ms < m_sub_act) {
+                                const int ar = half_m ? (a_lane_r & 7) : (ms * 16 + a_lane_r);
+                                const int ac = kb * 2 + a_lane_c;
+                                uint32_t a0, a1, a2, a3;
+                                const auto* ap = &sm.w2.smA[ar][ac ^ (ar & SWZ_MASK)];
+                                ldmatrix_x4(a0, a1, a2, a3, ap);
+                                mma_m16n8k32_e4m3_e2m1_bid<bid>(d0[ms], d1[ms], d2[ms], d3[ms],
+                                                                a0, a1, a2, a3, b0, b1, sfa[ms][q_idx], sfb_pk);
+                            }
+                        }
                     }
+                };
+
+                step_kb(std::integral_constant<int, 0>{},  0, sf0, 0);
+                step_kb(std::integral_constant<int, 1>{},  1, sf0, 0);
+                step_kb(std::integral_constant<int, 2>{},  2, sf0, 0);
+                step_kb(std::integral_constant<int, 3>{},  3, sf0, 0);
+                step_kb(std::integral_constant<int, 0>{},  4, sf1, 1);
+                step_kb(std::integral_constant<int, 1>{},  5, sf1, 1);
+                step_kb(std::integral_constant<int, 2>{},  6, sf1, 1);
+                step_kb(std::integral_constant<int, 3>{},  7, sf1, 1);
+                step_kb(std::integral_constant<int, 0>{},  8, sf2, 2);
+                step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
+                step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
+                step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
+                step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
+                step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
+                step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
+                step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
+                if constexpr (K_BLKS >= 18) {
+                    step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
+                    step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
+                }
+                if constexpr (K_BLKS == 24) {
+                    const uint32_t sf5 = sm.w2.smSFB[sf_row][5];
+                    step_kb(std::integral_constant<int, 2>{}, 18, sf4, 4);
+                    step_kb(std::integral_constant<int, 3>{}, 19, sf4, 4);
+                    step_kb(std::integral_constant<int, 0>{}, 20, sf5, 5);
+                    step_kb(std::integral_constant<int, 1>{}, 21, sf5, 5);
+                    step_kb(std::integral_constant<int, 2>{}, 22, sf5, 5);
+                    step_kb(std::integral_constant<int, 3>{}, 23, sf5, 5);
                 }
             };
 
-            step_kb(std::integral_constant<int, 0>{},  0, sf0, 0);
-            step_kb(std::integral_constant<int, 1>{},  1, sf0, 0);
-            step_kb(std::integral_constant<int, 2>{},  2, sf0, 0);
-            step_kb(std::integral_constant<int, 3>{},  3, sf0, 0);
-            step_kb(std::integral_constant<int, 0>{},  4, sf1, 1);
-            step_kb(std::integral_constant<int, 1>{},  5, sf1, 1);
-            step_kb(std::integral_constant<int, 2>{},  6, sf1, 1);
-            step_kb(std::integral_constant<int, 3>{},  7, sf1, 1);
-            step_kb(std::integral_constant<int, 0>{},  8, sf2, 2);
-            step_kb(std::integral_constant<int, 1>{},  9, sf2, 2);
-            step_kb(std::integral_constant<int, 2>{}, 10, sf2, 2);
-            step_kb(std::integral_constant<int, 3>{}, 11, sf2, 2);
-            step_kb(std::integral_constant<int, 0>{}, 12, sf3, 3);
-            step_kb(std::integral_constant<int, 1>{}, 13, sf3, 3);
-            step_kb(std::integral_constant<int, 2>{}, 14, sf3, 3);
-            step_kb(std::integral_constant<int, 3>{}, 15, sf3, 3);
-            if constexpr (K_BLKS >= 18) {
-                step_kb(std::integral_constant<int, 0>{}, 16, sf4, 4);
-                step_kb(std::integral_constant<int, 1>{}, 17, sf4, 4);
-            }
-            if constexpr (K_BLKS == 24) {
-                const uint32_t sf5 = sm.w2.smSFB[sf_row][5];
-                step_kb(std::integral_constant<int, 2>{}, 18, sf4, 4);
-                step_kb(std::integral_constant<int, 3>{}, 19, sf4, 4);
-                step_kb(std::integral_constant<int, 0>{}, 20, sf5, 5);
-                step_kb(std::integral_constant<int, 1>{}, 21, sf5, 5);
-                step_kb(std::integral_constant<int, 2>{}, 22, sf5, 5);
-                step_kb(std::integral_constant<int, 3>{}, 23, sf5, 5);
+            if constexpr (C1) {
+                run_k_steps(std::true_type{});
+            } else if constexpr (FAST_M8) {
+                if (half_m) run_k_steps(std::true_type{});
+                else        run_k_steps(std::false_type{});
+            } else {
+                run_k_steps(std::false_type{});
             }
 
             if constexpr (C1) {
                 // Four adjacent lanes own an aligned 32-byte sector. Store
                 // the live fragment directly, bypassing smB -> smOut reuse
                 // and two CTA barriers per half. Publication is unchanged.
+                if (g < m_valid) {
+                    const int pair = meta.sm_rids[g] * kTopK + meta.sm_slot[g];
+                    float* dst = pair_out + static_cast<size_t>(pair) * N + n_tile + c1::pair_col(tid);
+                    asm volatile("st.global.cg.L2::cache_hint.v2.f32 [%0], {%1,%2}, %3;"
+                                 :: "l"(dst), "f"(d0[0]), "f"(d1[0]), "l"(el) : "memory");
+                }
+            } else if (FAST_M8 && half_m && (n_tile + 32 <= N)) {
                 if (g < m_valid) {
                     const int pair = meta.sm_rids[g] * kTopK + meta.sm_slot[g];
                     float* dst = pair_out + static_cast<size_t>(pair) * N + n_tile + c1::pair_col(tid);
@@ -3671,7 +3696,7 @@ static __global__ void rt_lpt_poison_direct_mr_kernel(
 // GENERAL (bit 8 of DS41_DECODE_M32_FAST for 9..32 rows, of DS41_DECODE_M64_FAST for 33..64): up to
 // 384 experts in the general LPT order, and the M16/M32 tiles of the split kernels instead of the
 // C1 ones. The protocol is the same.
-template <int DMR_MODE, bool GENERAL = false>
+template <int DMR_MODE, bool GENERAL = false, bool FAST_M8 = false>
 __global__ __launch_bounds__(128, 3)
 void rt_moe_decode_w1w3_lpt_redasync_kernel(
     const uint8_t* __restrict__ x_fp8,
@@ -3694,6 +3719,7 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
     LptDirectMrSink dmr_sink = {}
 ) {
     static_assert(DMR_MODE >= 0 && DMR_MODE <= 3);
+    static_assert(GENERAL || !FAST_M8);
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
     const uint64_t ef = evict_first_pol();
@@ -3746,7 +3772,7 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
         if (m_cnt <= 0) { __syncthreads(); continue; }
 
         const int e = active_exp[ei];
-        run_w1w3_tile_hybrid<false, false, !GENERAL, 2>(
+        run_w1w3_tile_hybrid<false, false, !GENERAL, 2, FAST_M8>(
             sm, meta, x_fp8, x_scale, expert_rows, pair_rw,
             p0, m_cnt, e, nb, K, N,
             w1_ptrs, s1_ptrs, s1_offs, w3_ptrs, s3_ptrs, s3_offs,
@@ -3772,7 +3798,7 @@ void rt_moe_decode_w1w3_lpt_redasync_kernel(
     }
 }
 
-template <int DMR_MODE, bool GENERAL = false, bool W2_M32 = false, int K_DIM = 576>
+template <int DMR_MODE, bool GENERAL = false, bool W2_M32 = false, int K_DIM = 576, bool FAST_M8 = false>
 __global__ __launch_bounds__(128, 3)
 void rt_moe_decode_w2_lpt_redasync_kernel(
     const uint8_t* __restrict__ act_fp8,
@@ -3796,6 +3822,7 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
 ) {
     static_assert(DMR_MODE >= 0 && DMR_MODE <= 3);
     static_assert(GENERAL || !W2_M32);
+    static_assert(GENERAL || !FAST_M8);
     using namespace detail;
     const int tid = static_cast<int>(threadIdx.x);
 
@@ -3921,7 +3948,7 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
         if (count <= 0) { __syncthreads(); continue; }
 
         const int e = active_exp[ei];
-        run_w2_tile_lockfree<K_DIM, false, W2_M32, true, DMR_MODE, !GENERAL, true>(
+        run_w2_tile_lockfree<K_DIM, false, W2_M32, true, DMR_MODE, !GENERAL, true, FAST_M8>(
             sm, meta, act_fp8, act_scale, expert_rows, pair_slot,
             p0, count, e, nt, ntiles, H, w2_ptrs, s2_ptrs, s2_offs,
             shared_out, pair_out, moe_out, tile_arrive, nullptr, shared_ready, discard, ef, el,
@@ -4081,6 +4108,48 @@ inline bool mesh3_redasync_is_prepared(int dev) noexcept {
     if (dev < 0 || dev >= 64) return false;
     return (mesh3_redasync_prepared_mask().load(std::memory_order_acquire) & (1ull << dev)) != 0ull;
 }
+inline std::atomic<uint64_t>& m32_redasync_fast_m8_w1w3_prepared_mask(int I_rank) noexcept {
+    static std::atomic<uint64_t> mask[2]{};
+    return mask[I_rank == ds41::moe_w2::kTp3InterPerRank ? 1 : 0];
+}
+inline std::atomic<uint64_t>& m32_redasync_fast_m8_w2_prepared_mask(int I_rank) noexcept {
+    static std::atomic<uint64_t> mask[2]{};
+    return mask[I_rank == ds41::moe_w2::kTp3InterPerRank ? 1 : 0];
+}
+inline bool m32_redasync_fast_m8_is_prepared(int dev, int I_rank, unsigned fast_m8_mask) noexcept {
+    if (dev < 0 || dev >= 64) return false;
+    const uint64_t bit = 1ull << dev;
+    if ((fast_m8_mask & m32_fast::kFastM8W1W3) != 0u &&
+        (m32_redasync_fast_m8_w1w3_prepared_mask(I_rank).load(std::memory_order_acquire) & bit) == 0ull) {
+        return false;
+    }
+    if ((fast_m8_mask & m32_fast::kFastM8W2) != 0u &&
+        (m32_redasync_fast_m8_w2_prepared_mask(I_rank).load(std::memory_order_acquire) & bit) == 0ull) {
+        return false;
+    }
+    return true;
+}
+inline std::atomic<uint64_t>& mesh3_redasync_fast_m8_w1w3_prepared_mask() noexcept {
+    static std::atomic<uint64_t> mask{0};
+    return mask;
+}
+inline std::atomic<uint64_t>& mesh3_redasync_fast_m8_w2_prepared_mask() noexcept {
+    static std::atomic<uint64_t> mask{0};
+    return mask;
+}
+inline bool mesh3_redasync_fast_m8_is_prepared(int dev, unsigned fast_m8_mask) noexcept {
+    if (dev < 0 || dev >= 64) return false;
+    const uint64_t bit = 1ull << dev;
+    if ((fast_m8_mask & m32_fast::kFastM8W1W3) != 0u &&
+        (mesh3_redasync_fast_m8_w1w3_prepared_mask().load(std::memory_order_acquire) & bit) == 0ull) {
+        return false;
+    }
+    if ((fast_m8_mask & m32_fast::kFastM8W2) != 0u &&
+        (mesh3_redasync_fast_m8_w2_prepared_mask().load(std::memory_order_acquire) & bit) == 0ull) {
+        return false;
+    }
+    return true;
+}
 } // namespace detail
 
 // `I_rank`: the expert width whose W2 kernels run. At 768 this prepares no two-wave sink: only
@@ -4184,6 +4253,63 @@ inline cudaError_t prepare_mesh3_redasync_kernels() {
     if (e == cudaSuccess) e = detail::prepare_redasync_kernel(rt_moe_decode_w2_lpt_redasync_kernel<3, true, false, 768>);
     if (e == cudaSuccess && dev >= 0 && dev < 64) {
         detail::mesh3_redasync_prepared_mask().fetch_or(1ull << dev, std::memory_order_release);
+    }
+    return e;
+}
+
+// Opt-in FAST_M8 variants of the 9..64-row RedAsync kernels (`DS41_MOE_REDASYNC_FAST_M8`).
+inline cudaError_t prepare_m32_redasync_fast_m8_kernels(int I_rank = kMoeInterPerRank,
+                                                        unsigned fast_m8_mask = m32_fast::kFastM8All) {
+    fast_m8_mask &= m32_fast::kFastM8All;
+    if (fast_m8_mask == 0u) return cudaSuccess;
+    if (!c1::supports_width(I_rank)) return cudaErrorInvalidValue;
+    int dev = -1;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    const bool do_w1 = (fast_m8_mask & m32_fast::kFastM8W1W3) != 0u;
+    const bool do_w2 = (fast_m8_mask & m32_fast::kFastM8W2) != 0u;
+    auto prepare = [&](auto fn) { if (e == cudaSuccess) e = detail::prepare_redasync_kernel(fn); };
+    auto sink = [&](auto dmr) {
+        constexpr int DMR = decltype(dmr)::value;
+        if (do_w1) prepare(rt_moe_decode_w1w3_lpt_redasync_kernel<DMR, true, true>);
+        if (do_w2) {
+            prepare(rt_moe_decode_w2_lpt_redasync_kernel<DMR, true, false, 576, true>);
+            prepare(rt_moe_decode_w2_lpt_redasync_kernel<DMR, true, true,  576, true>);
+        }
+    };
+    if (I_rank == ds41::moe_w2::kTp3InterPerRank) {
+        if (do_w1) {
+            prepare(rt_moe_decode_w1w3_lpt_redasync_kernel<0, true, true>);
+            prepare(rt_moe_decode_w1w3_lpt_redasync_kernel<1, true, true>);
+        }
+        if (do_w2) {
+            prepare(rt_moe_decode_w2_lpt_redasync_kernel<0, true, false, 768, true>);
+            prepare(rt_moe_decode_w2_lpt_redasync_kernel<1, true, false, 768, true>);
+        }
+    } else {
+        sink(std::integral_constant<int, 0>{});
+        sink(std::integral_constant<int, 1>{});
+        sink(std::integral_constant<int, 2>{});
+    }
+    if (e == cudaSuccess && dev >= 0 && dev < 64) {
+        if (do_w1) detail::m32_redasync_fast_m8_w1w3_prepared_mask(I_rank).fetch_or(1ull << dev, std::memory_order_release);
+        if (do_w2) detail::m32_redasync_fast_m8_w2_prepared_mask(I_rank).fetch_or(1ull << dev, std::memory_order_release);
+    }
+    return e;
+}
+
+inline cudaError_t prepare_mesh3_redasync_fast_m8_kernels(unsigned fast_m8_mask = m32_fast::kFastM8All) {
+    fast_m8_mask &= m32_fast::kFastM8All;
+    if (fast_m8_mask == 0u) return cudaSuccess;
+    int dev = -1;
+    cudaError_t e = cudaGetDevice(&dev);
+    const bool do_w1 = (fast_m8_mask & m32_fast::kFastM8W1W3) != 0u;
+    const bool do_w2 = (fast_m8_mask & m32_fast::kFastM8W2) != 0u;
+    if (e == cudaSuccess && do_w1) e = detail::prepare_redasync_kernel(rt_moe_decode_w1w3_lpt_redasync_kernel<3, true, true>);
+    if (e == cudaSuccess && do_w2) e = detail::prepare_redasync_kernel(rt_moe_decode_w2_lpt_redasync_kernel<3, true, false, 768, true>);
+    if (e == cudaSuccess && dev >= 0 && dev < 64) {
+        if (do_w1) detail::mesh3_redasync_fast_m8_w1w3_prepared_mask().fetch_or(1ull << dev, std::memory_order_release);
+        if (do_w2) detail::mesh3_redasync_fast_m8_w2_prepared_mask().fetch_or(1ull << dev, std::memory_order_release);
     }
     return e;
 }
@@ -4860,6 +4986,7 @@ inline bool launch_decode_moe_lpt_ordered(
                     return;
                 }
                 const bool capturing = (cap_status != cudaStreamCaptureStatusNone);
+                const unsigned fast_m8 = RaGeneral ? (c1_opts.redasync_fast_m8 & m32_fast::kFastM8All) : 0u;
                 int cur_dev = -1;
                 if (cudaGetDevice(&cur_dev) != cudaSuccess ||
                     !(DMR == 3 ? detail::mesh3_redasync_is_prepared(cur_dev)
@@ -4871,6 +4998,17 @@ inline bool launch_decode_moe_lpt_ordered(
                                                         ds41::wormhole::c1_rdma_stripe_env(), KD)) != cudaSuccess) {
                         joined = false;
                         return;
+                    }
+                }
+                if constexpr (RaGeneral) {
+                    if (fast_m8 != 0u &&
+                        !(DMR == 3 ? detail::mesh3_redasync_fast_m8_is_prepared(cur_dev, fast_m8)
+                                   : detail::m32_redasync_fast_m8_is_prepared(cur_dev, KD, fast_m8))) {
+                        if (capturing || (DMR == 3 ? prepare_mesh3_redasync_fast_m8_kernels(fast_m8)
+                                                   : prepare_m32_redasync_fast_m8_kernels(KD, fast_m8)) != cudaSuccess) {
+                            joined = false;
+                            return;
+                        }
                     }
                 }
 
@@ -4899,11 +5037,21 @@ inline bool launch_decode_moe_lpt_ordered(
                 w1_cfg.attrs = w1_attrs;
                 w1_cfg.numAttrs = 2u;
 
-                if (cudaLaunchKernelEx(
-                        &w1_cfg, rt_moe_decode_w1w3_lpt_redasync_kernel<DMR, RaGeneral>,
+                auto launch_w1 = [&](auto fm8_tag) {
+                    constexpr bool FM8 = decltype(fm8_tag)::value;
+                    return cudaLaunchKernelEx(
+                        &w1_cfg, rt_moe_decode_w1w3_lpt_redasync_kernel<DMR, RaGeneral, FM8>,
                         d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_expert_offs, d_active_exp,
                         d_w1_ptrs, d_s1_ptrs, d_s1_offs, d_w3_ptrs, d_s3_ptrs, d_s3_offs,
-                        d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink) != cudaSuccess) {
+                        d_act_fp8, d_act_sc, H, I_rank, d_num_active, d_lpt_state, dmr_sink);
+                };
+                const cudaError_t w1_err = [&] {
+                    if constexpr (RaGeneral) {
+                        if ((fast_m8 & m32_fast::kFastM8W1W3) != 0u) return launch_w1(std::true_type{});
+                    }
+                    return launch_w1(std::false_type{});
+                }();
+                if (w1_err != cudaSuccess) {
                     joined = false;
                     return;
                 }
@@ -4957,12 +5105,22 @@ inline bool launch_decode_moe_lpt_ordered(
                 w2_cfg.blockDim = dim3(128);
                 w2_cfg.dynamicSmemBytes = 0;
                 w2_cfg.stream = pdl_ra.s_w2;
-                if (cudaLaunchKernelEx(
-                        &w2_cfg, rt_moe_decode_w2_lpt_redasync_kernel<DMR, RaGeneral, M32, KD>,
+                auto launch_w2 = [&](auto fm8_tag) {
+                    constexpr bool FM8 = decltype(fm8_tag)::value;
+                    return cudaLaunchKernelEx(
+                        &w2_cfg, rt_moe_decode_w2_lpt_redasync_kernel<DMR, RaGeneral, M32, KD, FM8>,
                         d_act_fp8, d_act_sc, d_expert_offs, d_active_exp, d_num_active,
                         d_w2_ptrs, d_s2_ptrs, rows, d_expert_rows, d_pair_slot,
                         d_shared_out, d_pair_out, d_moe_out, d_tile_arrive, d_lpt_state, H, w2_sink,
-                        200000000u) != cudaSuccess) {
+                        200000000u);
+                };
+                const cudaError_t w2_err = [&] {
+                    if constexpr (RaGeneral) {
+                        if ((fast_m8 & m32_fast::kFastM8W2) != 0u) return launch_w2(std::true_type{});
+                    }
+                    return launch_w2(std::false_type{});
+                }();
+                if (w2_err != cudaSuccess) {
                     recover_post_w1_failure(/*w2_launched=*/false);
                     return;
                 }

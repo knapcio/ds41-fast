@@ -1,5 +1,113 @@
 # Changelog
 
+## v0.19.0 — {{RELEASE_DATE}}
+
+Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The model is larger than the memory of one or two Sparks, so the most used routed experts stay in RAM and the engine reads the others from the local SSD when a layer needs them. The weights are the original ones. Two Sparks need one QSFP cable and no switch, one Spark needs no network. Setup, settings and limits: [TP=1](docs/tp1.md), [TP=2](docs/tp2.md).
+
+**Upgrading from v0.18.0:** packs for three and four Sparks stay valid. One and two Sparks each need their own pack (`--world-size 1` or `2`). Update `ds41-serve` and `libds41_fast.so` together on all nodes.
+
+### Verified TP=1 Results (one NVIDIA DGX Spark, built-in defaults, {{BENCH_BUILD}}, GPU clock {{BENCH_CLOCK}}, Vision ON, GLP off)
+
+- **SparkModelBench (`--effort low`, suite `{{BENCH_SUITE}}`):** **SparkIndex 2.3 = `{{TP1_SPARKINDEX}}`**
+  - **Quality:** `{{TP1_QUALITY}}/12` tasks passed (`{{TP1_GATES}}/15` decode gates).
+  - **Prompt NLL:** `{{TP1_NLL_SHORT}}` (short) / `{{TP1_NLL_32K}}` (32K), `{{TP1_NLL_NONFINITE}}` non-finite.
+  - **2-hop needles (16K–128K):** `{{TP1_NEEDLES}}/24` in `{{TP1_NEEDLES_S}} s`.
+  - **Decode (median):** `{{TP1_CODE}}` Code / `{{TP1_PROSE}}` Prose / `{{TP1_STRUCTURED}} tok/s` Structured.
+  - **Concurrency:** `{{TP1_C1}}` (C=1) / `{{TP1_C2}}` (C=2) / `{{TP1_C4}}` (C=4) / `{{TP1_C8}} tok/s` (C=8).
+  - **Staggered C4:** `{{TP1_STAGGERED_C4_S}} s` median wall, `{{TP1_STAGGERED_C4_DONE}}/4` full streams.
+  - **Cold prefill:** `{{TP1_PREFILL_8K}}` (8K) / `{{TP1_PREFILL_32K}}` (32K) / `{{TP1_PREFILL_64K}}` (64K) / `{{TP1_PREFILL_128K}}` (128K) / `{{TP1_PREFILL_256K}} tok/s` (256K).
+- **`sparkDash`:** `{{TP1_SPARKDASH_C8}} tok/s` (C=8); cold prefill `{{TP1_SPARKDASH_PREFILL_32K}}` (32K) / `{{TP1_SPARKDASH_PREFILL_128K}} tok/s` (128K).
+
+### Verified TP=2 Results (two NVIDIA DGX Sparks, one 200G cable, built-in defaults, {{BENCH_BUILD}}, GPU clock {{BENCH_CLOCK}}, Vision ON, GLP off)
+
+- **SparkModelBench (`--effort low`, suite `{{BENCH_SUITE}}`):** **SparkIndex 2.3 = `{{TP2_SPARKINDEX}}`**
+  - **Quality:** `{{TP2_QUALITY}}/12` tasks passed (`{{TP2_GATES}}/15` decode gates).
+  - **Prompt NLL:** `{{TP2_NLL_SHORT}}` (short) / `{{TP2_NLL_32K}}` (32K), `{{TP2_NLL_NONFINITE}}` non-finite.
+  - **2-hop needles (16K–128K):** `{{TP2_NEEDLES}}/24` in `{{TP2_NEEDLES_S}} s`.
+  - **Decode (median):** `{{TP2_CODE}}` Code / `{{TP2_PROSE}}` Prose / `{{TP2_STRUCTURED}} tok/s` Structured.
+  - **Concurrency:** `{{TP2_C1}}` (C=1) / `{{TP2_C2}}` (C=2) / `{{TP2_C4}}` (C=4) / `{{TP2_C8}} tok/s` (C=8).
+  - **Staggered C4:** `{{TP2_STAGGERED_C4_S}} s` median wall, `{{TP2_STAGGERED_C4_DONE}}/4` full streams.
+  - **Cold prefill:** `{{TP2_PREFILL_8K}}` (8K) / `{{TP2_PREFILL_32K}}` (32K) / `{{TP2_PREFILL_64K}}` (64K) / `{{TP2_PREFILL_128K}}` (128K) / `{{TP2_PREFILL_256K}} tok/s` (256K).
+- **`sparkDash`:** `{{TP2_SPARKDASH_C8}} tok/s` (C=8); cold prefill `{{TP2_SPARKDASH_PREFILL_32K}}` (32K) / `{{TP2_SPARKDASH_PREFILL_128K}} tok/s` (128K).
+
+### Highlights & Changes (v0.19.0)
+
+- **Launcher and packer for one to four Sparks:** the number of `DS41_HOSTS` selects the topology. A single host that is the local machine starts without SSH. New examples: `scripts/cluster1.conf.example` and `scripts/cluster2.conf.example`. For one and two Sparks, `pack/pack_model_1214.py` writes the routed experts to a file of their own, `rank<r>.experts.bin`, in the new `DS41EXPB` format. The launcher checks that file before a start. It also warns when `cluster.conf` still points to v0.17 or v0.18 files.
+- **Experts on the SSD (one and two Sparks):**
+  - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot. With two Sparks, both keep the same experts, and the start checks that.
+  - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
+  - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
+  - **Compact places on two Sparks** (`DS41_TP2_SCALE_HYB=1`): an expert takes 8.629 instead of 9&nbsp;MiB in RAM, so the default setting of `252` holds 262 experts per layer. Same output bits.
+  - **Read-ahead for the next layer:** one Spark asks the router of the next layer (`DS41_OFFLOAD_ROUTER_PRED=1`), two Sparks guess from past requests (`DS41_TP2_LOOKAHEAD_MAX`).
+- **Prefill (one and two Sparks):** a layer reads its missing experts once per chunk, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`). The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
+- **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`), and repeated text is drafted without the draft model (`DS41_COPY_FIRST=1`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake.
+- **More memory for experts (one and two Sparks):**
+  - 1,968&nbsp;MiB of display memory outside Linux RAM on a Spark without a desktop session (`DS41_GB10_DISPLAY_CARVEOUT=1`). Without it the engine starts as usual.
+  - Vision weights are loaded when an image arrives and dropped after 60&nbsp;s (`DS41_TP2_VISION_OFFLOAD=1`, `DS41_VISION_IDLE_UNLOAD_SEC`).
+  - `embed.weight` stays on the SSD with 16,384 rows in RAM, which frees 1,102.5&nbsp;MiB (`DS41_OFFLOAD_EMBED`, on with one Spark, opt-in with two).
+- **Tools:** `scripts/fleet-doctor.py` checks a node and its pack before a start, `scripts/memguard.sh` is a memory watchdog for use without the launcher, and `scripts/seccomp-io-uring.json` allows `io_uring` in a Docker container.
+- **Tests:** `make test-tp1` and `make test-tp2` run the host tests of the new modes. `make test-tp2-shard-oracle-gpu` and `make test-tp2-prefill-waves-gpu` run on one Spark without a pack.
+
+### Fixes (one and two Sparks with NVMe offload)
+
+- `DS41_TP2_AVG_CAP=auto` on two Sparks: the ranks now agree on a slot count that fits on both. The smaller of the two own counts could need more RAM on the other rank, because fewer slots can fill the display carve-out worse. Update both nodes together.
+- The 4-way Engram row cache no longer grows past the RAM that the safety floor leaves, and below 64 MiB the sharded cache is used instead. The startup log shows the final size.
+- With two or more active requests, a step plan without drafts now lets one request draft one token every 16 steps, so speculation comes back when drafts are accepted again.
+- `DS41_TP2_POOL_MODE=host_numa`: a read-ahead that never completes stops the request before its bytes are copied, with the drive's own fault code. On one Spark the staging ring is limited to the 56 slots of 18 MiB that one registered buffer holds.
+
+### Diagnostics
+
+- **Issue [#61](https://github.com/knapcio/ds41-fast/issues/61), reported by `@zhengzhanpeng`:** the cause is not found. v0.19.0 only improves the diagnostics: every rank logs the first ring fault and its code when the ring is poisoned. `DS41_PREFILL_PAIRED_32K_W1W3=0` turns the paired path off.
+
+<!-- ===== v0.19.0: STILL BEING MERGED =====
+     Move each item into "Highlights & Changes" when it lands, with its switch, default and measured effect. Delete the ones that do not make it. -->
+
+### Still being merged
+
+- **{{PENDING}} Compact places on one Spark:** the smaller form of an expert in RAM also works with one Spark (`DS41_TP2_SCALE_HYB`, default {{DEFAULT_TP1_SCALE_HYB}}). {{TP1_SCALE_HYB_EFFECT}}
+- **{{PENDING}} One draft-head copy less on one Spark:** {{TP1_DRAFT_HEAD_COPY_EFFECT}}
+- **{{PENDING}} "Cold shield" tail abort:** switch {{COLD_SHIELD_FLAG}}, default {{DEFAULT_COLD_SHIELD}}. {{COLD_SHIELD_EFFECT}}
+- **{{PENDING}} Wider read-ahead for the next layer:** up to {{DEFAULT_TP1_ROUTER_PRED_K}} experts per layer on one Spark and {{DEFAULT_TP2_LOOKAHEAD_MAX}} on two. {{READ_AHEAD_EFFECT}}
+- **{{PENDING}} Layer-major prefill of 32K and 64K on one Spark:** switch {{TP1_LAYER_MAJOR_FLAG}}, default {{DEFAULT_TP1_LAYER_MAJOR}}. {{TP1_LAYER_MAJOR_EFFECT}}
+
+<!-- ===== end of the items still being merged ===== -->
+
+## v0.18.0 — 2026-12-23
+
+Promotes five Wave-9 switchless-ring performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), raising **TP=4 Switchless Ring** to **SparkIndex 2.3 = `95.5` (`#1 Unchanged` / `#2 Overall`, `194.77 tok/s` structured `#1 Overall`, `0` `packet_seq_err`, no switch)**. Adds simultaneous stock + Weightless GLP dual-model serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves all 20+ open formal-verification audit issues `#14–#34`.
+
+**Upgrading from v0.17.0:** no repacking for three- or four-Spark packs. Update `ds41-serve` and `libds41_fast.so` together on all nodes; startup digests reflect the newly default-on prefill features (set `=0` on all ranks to roll back any promoted switch).
+
+### Verified TP=4 Switchless Ring Results (four NVIDIA DGX Sparks, pure `v0.18.0` built-in defaults, CUDA 13.5.79 + `sparknet v0.8.0`, wired 200G control plane, Vision ON, `0-ULP` lossless, `0 0 0 0` HCA `packet_seq_err`)
+
+- **SparkModelBench (official 7/7 lanes, UNCAPPED stock clocks, `--effort low`, commit `7e5b724`):** **SparkIndex 2.3 = `95.5`** (`95.4933`) — **`#1 Unchanged`** (`as_shipped` native lossless; `+2.2` over #2 unchanged, `+4.4` over `christopherowen/spark-ds41f`), **`#2 Overall`** (ahead of lossy `Ocean's 14` `95.1`, within `0.7` of lossy `Bonelli W5 Speed` `96.2`, with no switch).
+  - **Quality:** `11/12` tasks passed (`statement-redact` hits model output token cap — exact reference parity; `15/15` decode gates).
+  - **Fidelity / Prompt NLL:** **`20.0/20.0`** (`NLL = 0.87145`, short `1.29618` / long 32K `0.55353`, `0` non-finite).
+  - **2-hop needles (16K–128K):** **`24/24`** (`100.00%`) in **`47.32 s`** (`47.80 s` capped).
+  - **Decode (median):** `142.83` Code (peak `145.7`) / `88.32` Prose (peak `104.8`) / **`194.77 tok/s`** Structured (peak `198.2`, **`#1 Overall`**).
+  - **Concurrency (aggregate):** `106.81` (C=1) / `137.66` (C=2) / `213.50` (C=4) / **`311.85 tok/s`** (C=8, peak `316.6`).
+  - **Staggered C4:** **`13.41 s`** median wall (R2 **`12.99 s`**), longest visible gap **`1.18 s`** across every round (zero jitter).
+  - **Cold prefill & warm replay:** `12,406` (`0.004 s` replay, 8K) / `16,909` (`0.006 s`, 32K) / `17,601` (`0.007 s`, 64K) / `17,571` (`0.010 s`, 131K) / `17,508 tok/s` (`0.014 s` / `19.15M tok/s`, 262K).
+- **2,200 MHz Capped Baseline (6-lane SparkModelBench, pure `v0.18.0` built-in defaults, `0 0 0 0` `packet_seq_err`):**
+  - **Decode (median):** `142.21` Code / `87.55` Prose / `193.58 tok/s` Structured.
+  - **Concurrency (aggregate):** `106.31` (C=1) / `134.61` (C=2) / `210.20` (C=4) / `292.97 tok/s` (C=8).
+  - **Staggered C4:** `13.74 s` median wall (R3 `13.70 s`, max gap `1.18 s`).
+  - **Cold prefill & warm replay:** `12,358` (`0.004 s`, 8K) / `16,717` (`0.005 s`, 32K) / `17,412` (`0.006 s`, 64K) / `17,630` (`0.007 s`, 131K) / `17,159 tok/s` (`0.010 s` / `22.45M tok/s`, 262K).
+  - **Fidelity, Needles & Parity:** `NLL = 0.87145` (`0` non-finite), `24/24` needles (`47.80 s`), `0-ULP` parity (`9cff7ab961814552`, `3a103c873a605bad`), Vision smoke PASS.
+
+### Highlights & Changes (v0.18.0)
+
+- **Promoted Wave-9 built-in defaults (all `0-ULP` bit-identical and overridable with `=0`):**
+  - `DS41_W2_DECOUPLED_TX_UNIFIED=1`: extends stream-side decoupled W2 Direct-MR TX to Mode 1 (`7K–8K`) and SingleBatch / Cyclic-4 CED (`4K`, `L20–L35`).
+  - `DS41_ENGRAM_P32K_DOUBLE_BUF=1`: double-buffered eager Chunk-1 Engram prefetch in Paired 32K (~49.5 MiB/rank raw pinned host RAM; hides `C1_L1` and `C1_L14` NVMe stalls behind L0..L13).
+  - `DS41_ENGRAM_QUEUE_LOOKAHEAD=1` (TP=3 and TP=4; `0` for `world < 3`): prefetches Engram rows for the first chunk of the next queued prompt during the current prompt's final chunk.
+  - `DS41_PREFILL_MULTI_PAIR_CMD=1`: sends long-prompt token IDs once across Paired-32K runs so subsequent pairs fit in one ~100-byte RDMA control slot.
+  - `DS41_MOE_REDASYNC_FAST_M8=3` (`1` = W1/W3, `2` = W2, `3` = both): enables the C1 fast `m_cnt <= 8` tile path inside 9–64-row RedAsync routed MoE kernels.
+  - `DS41_RING4_WORMHOLE_PAIRED_RS` remains opt-in (`0`).
+- **Simultaneous stock + Weightless GLP serving (#59, requested by `@pedrib`, inspired by `@christopherowen`'s `spark-ds41f`):** opt-in `--glp-dual-model` / `--glp-model-name` (`DS41_GLP_DUAL_MODEL` / `DS41_GLP_MODEL_NAME`) serves both `deepseek-v4.1-flash-1214` (`0-ULP` stock) and `deepseek-v4.1-flash-1214-weightless` (GLP-steered) from one engine instance with strict prefix/NVMe KV cache namespace isolation and dual-keyed CUDA Graphs ([glp.md](docs/glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model)).
+- **Formal-verification audit hardening (`#14–#34`, reported by Christopher Owen / `@christopherowen` via `spark-ds41f-rattle`):** fixed all 20+ open audit issues across CUDA shared-memory warp races, alignment and numerical guards (`#14`, `#23–#25`, `#28–#29`), NVMe KV crash-recovery/sweep/restore durability (`#15–#19`, `#34`), RDMA setup timeout and atomic CAS fault-latching (`#20–#21`), `io_uring` async cancel safety (`#22`), tokenizer byte-unicode fallback and DSML tool-call truncation (`#26–#27`, `#30`), and `stb_image` DoS/OOB/UB hardening (`#31–#33`).
+- **Active-decode latency, stability & wired 200G control plane:** defers KV VMM slab unmap while decode is active, isolates `HostWorkerPool` concurrency, lowers Engram NVMe APST keepalive to 7 ms, and documents routing `DS41_PEERS` over the wired 200G ConnectX-7 mesh in [switchless-ring.md](docs/switchless-ring.md#wired-200g-control-plane-ds41_peers) to eliminate Wi-Fi control stalls.
+
 ## v0.17.0 — 2026-12-23
 
 Fully qualified **TP=4 Switchless Ring** (`sparknet v0.8.0`, **SparkIndex 2.3 = 94.6, `#1 Native`** uncapped; capped 128K prefill within `0.21%` of TP=4 Switched and `C=64` beating switched at `553.2 tok/s`), universal compact RDMA prefill control bursts (`DS41_ROCE_PREFILL_CTRL=1`), `wo_a` single-pass decode dispatch for 49–64 rows, `3 ms` adaptive idle-engine burst slide, **43 genuinely dead `__global__` CUDA kernels removed** (`-4,639` lines, 100% identical SASS on every remaining kernel), plus pre-release audit fixes and opt-in Wave-8 TP=3 features ready for live TP=3 qualification.

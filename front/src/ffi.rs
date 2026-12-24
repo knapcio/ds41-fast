@@ -17,6 +17,12 @@ pub const DS41_CAP_WEIGHTLESS_GLP: u64 = 1u64 << 8;
 pub const DS41_CAP_GRAMMAR_MASK: u64 = 1u64 << 9;
 /// Rank 0 encodes images in slices between decode steps (DS41_VISION_ASYNC=1).
 pub const DS41_CAP_VISION_ASYNC: u64 = 1u64 << 10;
+/// Engine supports per-request GLP enable/disable via `ds41_submit_opts_t::flags`.
+pub const DS41_CAP_PER_REQ_GLP: u64 = 1u64 << 11;
+pub const DS41_REQ_FLAG_GLP_DISABLE: u8 = 1u8 << 0;
+pub const DS41_REQ_FLAG_GLP_ENABLE: u8 = 1u8 << 1;
+#[allow(dead_code)]
+pub const DS41_REQ_FLAG_KNOWN_MASK: u8 = DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_NONE: u8 = 0;
@@ -158,12 +164,16 @@ pub struct PromptLogprobsOutput {
 pub struct Ds41SubmitOpts {
     pub cache_salt_hash: u64,
     pub ignore_eos: u8,
-    pub reserved: [u8; 7],
+    pub flags: u8,
+    pub reserved: [u8; 6],
 }
 
 impl Ds41SubmitOpts {
     pub fn is_default(&self) -> bool {
-        self.cache_salt_hash == 0 && self.ignore_eos == 0 && self.reserved == [0u8; 7]
+        self.cache_salt_hash == 0
+            && self.ignore_eos == 0
+            && self.flags == 0
+            && self.reserved == [0u8; 6]
     }
 }
 
@@ -172,7 +182,8 @@ const _: () = {
     assert!(std::mem::align_of::<Ds41SubmitOpts>() == 8);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, cache_salt_hash) == 0);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, ignore_eos) == 8);
-    assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved) == 9);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, flags) == 9);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved) == 10);
 };
 
 #[repr(C)]
@@ -311,6 +322,17 @@ type FnPromptLogprobsCancellable = unsafe extern "C" fn(
     Option<FnCancelCheck>,
     *mut c_void,
 ) -> i32;
+type FnPromptLogprobsEx = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    usize,
+    *const Ds41SubmitOpts,
+    *mut f32,
+    *mut i32,
+    *mut f32,
+    Option<FnCancelCheck>,
+    *mut c_void,
+) -> i32;
 type FnSubmitVl = unsafe extern "C" fn(
     *mut c_void,
     *const Ds41ReqParams,
@@ -326,6 +348,16 @@ type FnSubmitImages = unsafe extern "C" fn(
     usize,
     *mut Ds41ImageRef,
     usize,
+) -> i32;
+type FnSubmitImagesEx = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *mut Ds41ImageRef,
+    usize,
+    *const Ds41SubmitOpts,
+    *mut u32,
 ) -> i32;
 type FnVisionBegin = unsafe extern "C" fn(*mut c_void, *const Ds41VisionJobReq, *mut u64) -> i32;
 type FnVisionPoll = unsafe extern "C" fn(*mut c_void, u64, *mut u16, usize, *mut Ds41VisionJobStatus) -> i32;
@@ -517,6 +549,7 @@ pub struct LoadedEngine {
     fn_submit_ex: Option<FnSubmitEx>,
     fn_prompt_logprobs: Option<FnPromptLogprobs>,
     fn_prompt_logprobs_cancellable: Option<FnPromptLogprobsCancellable>,
+    fn_prompt_logprobs_ex: Option<FnPromptLogprobsEx>,
     fn_submit_vl: FnSubmitVl,
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
@@ -530,6 +563,7 @@ pub struct LoadedEngine {
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
     fn_submit_images: Option<FnSubmitImages>,
+    fn_submit_images_ex: Option<FnSubmitImagesEx>,
     fn_vision_begin: Option<FnVisionBegin>,
     fn_vision_poll: Option<FnVisionPoll>,
     fn_vision_cancel: Option<FnCancel>,
@@ -635,6 +669,10 @@ impl LoadedEngine {
                 sym("ds41_engine_prompt_logprobs_cancellable")
                     .ok()
                     .map(|p| std::mem::transmute::<*mut c_void, FnPromptLogprobsCancellable>(p));
+            let fn_prompt_logprobs_ex: Option<FnPromptLogprobsEx> =
+                sym("ds41_engine_prompt_logprobs_ex")
+                    .ok()
+                    .map(|p| std::mem::transmute::<*mut c_void, FnPromptLogprobsEx>(p));
             let fn_submit_vl: FnSubmitVl = std::mem::transmute(sym("ds41_engine_submit_vl")?);
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
@@ -649,6 +687,8 @@ impl LoadedEngine {
                 sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
             let fn_submit_images: Option<FnSubmitImages> =
                 sym("ds41_engine_submit_images").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImages>(p));
+            let fn_submit_images_ex: Option<FnSubmitImagesEx> =
+                sym("ds41_engine_submit_images_ex").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImagesEx>(p));
             let fn_vision_begin: Option<FnVisionBegin> =
                 sym("ds41_engine_vision_begin").ok().map(|p| std::mem::transmute::<*mut c_void, FnVisionBegin>(p));
             let fn_vision_poll: Option<FnVisionPoll> =
@@ -734,6 +774,7 @@ impl LoadedEngine {
                 fn_submit_ex,
                 fn_prompt_logprobs,
                 fn_prompt_logprobs_cancellable,
+                fn_prompt_logprobs_ex,
                 fn_submit_vl,
                 fn_cancel,
                 fn_abort_all,
@@ -744,6 +785,7 @@ impl LoadedEngine {
                 fn_prefix_info,
                 fn_prefix_stats,
                 fn_submit_images,
+                fn_submit_images_ex,
                 fn_vision_begin,
                 fn_vision_poll,
                 fn_vision_cancel,
@@ -821,6 +863,16 @@ impl LoadedEngine {
         want_next: bool,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<PromptLogprobsOutput, i32> {
+        self.prompt_logprobs_ex_cancellable(prompt, &Ds41SubmitOpts::default(), want_next, cancelled)
+    }
+
+    pub fn prompt_logprobs_ex_cancellable(
+        &self,
+        prompt: &[i32],
+        opts: &Ds41SubmitOpts,
+        want_next: bool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<PromptLogprobsOutput, i32> {
         unsafe extern "C" fn check_cancel_atomic(user: *mut c_void) -> c_int {
             if user.is_null() {
                 return 0;
@@ -828,7 +880,13 @@ impl LoadedEngine {
             let flag = unsafe { &*(user as *const std::sync::atomic::AtomicBool) };
             c_int::from(flag.load(std::sync::atomic::Ordering::Acquire))
         }
-        if self.fn_prompt_logprobs_cancellable.is_none() && self.fn_prompt_logprobs.is_none() {
+        if !opts.is_default() && self.fn_prompt_logprobs_ex.is_none() {
+            return Err(DS41_ERR_NOT_FOUND);
+        }
+        if self.fn_prompt_logprobs_ex.is_none()
+            && self.fn_prompt_logprobs_cancellable.is_none()
+            && self.fn_prompt_logprobs.is_none()
+        {
             return Err(DS41_ERR_NOT_FOUND);
         }
         if prompt.is_empty() {
@@ -842,7 +900,21 @@ impl LoadedEngine {
         } else {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
-        let rc = if let Some(fc) = self.fn_prompt_logprobs_cancellable {
+        let rc = if let Some(fe) = self.fn_prompt_logprobs_ex {
+            unsafe {
+                fe(
+                    self.eng,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    opts,
+                    lps.as_mut_ptr(),
+                    tok_ptr,
+                    lp_ptr,
+                    Some(check_cancel_atomic),
+                    (cancelled as *const std::sync::atomic::AtomicBool).cast_mut().cast::<c_void>(),
+                )
+            }
+        } else if let Some(fc) = self.fn_prompt_logprobs_cancellable {
             unsafe {
                 fc(
                     self.eng,
@@ -903,10 +975,53 @@ impl LoadedEngine {
         self.fn_submit_images.is_some()
     }
 
+    pub fn supports_image_refs_ex(&self) -> bool {
+        self.fn_submit_images_ex.is_some()
+    }
+
+    pub fn supports_per_req_glp(&self) -> bool {
+        self.fn_submit_ex.is_some() && (self.info().capabilities & DS41_CAP_PER_REQ_GLP) != 0
+    }
+
     /// `ds41_engine_submit_images`; writes each `result`. Only with `supports_image_refs()`.
     pub fn submit_images(&self, params: &Ds41ReqParams, prompt: &[i32], images: &mut [Ds41ImageRef]) -> i32 {
         let Some(f) = self.fn_submit_images else { return DS41_ERR_INVALID_ARG };
         unsafe { f(self.eng, params, prompt.as_ptr(), prompt.len(), images.as_mut_ptr(), images.len()) }
+    }
+
+    /// `ds41_engine_submit_images_ex`; writes each `result` and returns cached token count.
+    pub fn submit_images_ex(
+        &self,
+        params: &Ds41ReqParams,
+        prompt: &[i32],
+        images: &mut [Ds41ImageRef],
+        opts: &Ds41SubmitOpts,
+    ) -> Result<u32, i32> {
+        if let Some(f) = self.fn_submit_images_ex {
+            let mut cached: u32 = 0;
+            let rc = unsafe {
+                f(
+                    self.eng,
+                    params,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    images.as_mut_ptr(),
+                    images.len(),
+                    opts,
+                    &mut cached,
+                )
+            };
+            if rc == DS41_OK {
+                Ok(cached)
+            } else {
+                Err(rc)
+            }
+        } else if opts.is_default() {
+            let rc = self.submit_images(params, prompt, images);
+            if rc == DS41_OK { Ok(0) } else { Err(rc) }
+        } else {
+            Err(DS41_ERR_NOT_FOUND)
+        }
     }
 
     /// The engine encodes images in slices between steps instead of inside a submit.

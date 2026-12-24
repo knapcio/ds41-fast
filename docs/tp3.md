@@ -9,6 +9,9 @@
 
 This page has only what is specific to three Sparks. The steps that all topologies share are in [Running ds41-fast](running.md).
 
+- One or two Sparks? [TP=1](tp1.md) and [TP=2](tp2.md)
+- Four Sparks? [With a switch](tp4.md) or [in a cable ring](switchless-ring.md)
+
 ## What is different from four Sparks
 
 - **Memory:** each Spark holds a third of the model instead of a quarter, about 22&nbsp;GiB more. The KV pool and the Engram cache are therefore smaller, and less of the pool can be in memory at once.
@@ -40,7 +43,7 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 178&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
 | `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
 | `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. Without a chunk size, each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start |
-| `DS41_VISION` | `1`. Vision ON is qualified on three Sparks alongside the 8.4M elastic KV pool; set `0` to disable |
+| `DS41_VISION` | The example file has `0`, so image requests are refused. Set `1` to turn vision on: it is qualified on three Sparks alongside the 8.4M elastic KV pool, and the [results below](#benchmarks) were measured with it. Without this line, the launcher turns it on |
 
 Do not set `DS41_VISION_TP=1` and do not pack with `--shard-vision`. Both need four ranks and stop with an error.
 
@@ -72,7 +75,7 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_PREFILL_MOE_P13C_MAX_M` | `384` | Above this row count, split prefill runs the tiled MoE kernels. `768` is the limit of four ranks |
 | `DS41_TP3_WQB_FULL_L2PF` | `1` | At 9–42 decode rows, the MoE all-reduce wait prefetches the whole 15.7&nbsp;MB `wq_b` slice instead of its first 8&nbsp;MiB. `0` = as before |
 | `DS41_DSPARK_WAIT_L2PF` | `1` | The six all-reduce waits of the drafter prefetch up to 2&nbsp;MiB of the weights read next. `0` = off, as with four nodes |
-| `DS41_ENGRAM_QUEUE_LOOKAHEAD` | `1` | The last chunk of a prompt already reads the Engram rows for the next waiting prompt. `0` = off, as with four nodes |
+| `DS41_ENGRAM_QUEUE_LOOKAHEAD` | `1` | The last chunk of a prompt already reads the Engram rows for the next waiting prompt (default `1` on three and four nodes; `0` disables) |
 | `DS41_DECODE_ATTN_HEAD_SPLIT` | `auto` | From 8 rows on, ranks 0 and 1 run their 24 heads as two overlapping blocks of 16. `8` runs three blocks of 8 instead |
 
 The [tuning reference](tuning.md) says more about most of them.

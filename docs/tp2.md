@@ -1,105 +1,245 @@
-# Two Sparks (TP=2 Native Lossless + NVMe Offload)
+# Two Sparks (TP=2 with NVMe offload)
 
-**100% native lossless (`0-ULP`, `BINV=1`, `TVD=0`, unchanged weights) DeepSeek-V4.1-Flash-1214 on two NVIDIA DGX Sparks (256 GiB combined unified memory).** Each Spark holds half of the dense weights, half of the attention heads (32 per rank), half of the vocabulary (64,640 rows per rank), a non-uniform RAM-resident working set of routed experts (`DS41_TP2_AVG_CAP=252`: on average 262 of the 384 experts per layer, 68.2%, in GPU-accessible memory), and streams cold routed experts on demand from its local NVMe (`rank<r>.experts.bin`, `DS41EXPB` role-major format) over lockstep `io_uring` alongside the 4-way NVMe Engram cache.
+**Status: {{TP2_STATUS}}.** Two DGX Sparks, connected by one cable, run DeepSeek-V4.1-Flash-1214 with its original weights. Each Spark computes half of every layer. The model is larger than the memory of both together, so each Spark keeps most of its share of the routed experts in RAM and reads the others from its SSD when a layer needs them.
 
-This page covers what is specific to two Sparks. Common build, packing, and operational steps are in [Running ds41-fast](running.md).
+This page has what is specific to two Sparks. The build and the API are the same for all topologies and are described in [Running ds41-fast](running.md).
 
-- Four Sparks with a switch? [TP=4](tp4.md)
-- Four Sparks without a switch? [Four Sparks in a cable ring](switchless-ring.md)
+- One Spark? [TP=1](tp1.md)
 - Three Sparks? [TP=3](tp3.md)
+- Four Sparks? [With a switch](tp4.md) or [in a cable ring](switchless-ring.md)
 
-## Hardware & Cables
+## What you need
 
-- **2 × NVIDIA DGX Spark** (128 GiB unified memory each, PCIe Gen4 NVMe with ≥ 260 GiB free per node for `ds41-pack-tp2`)
-- **1 × 200G QSFP DAC cable** connecting port 0 of Spark 0 directly to port 0 of Spark 1 (dual-rail 200G: `rocep1s0f0:3,roceP2p1s0f0:3`)
-  - Optional 400G quad-rail upgrade: add a second 200G QSFP DAC between port 1 ↔ port 1 and list all four devices (`rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3`).
-- **Management network** (RJ-45 Ethernet or Wi-Fi) for SSH and out-of-band startup control.
+- 2 × NVIDIA DGX Spark with the software from the [stack table](running.md#verified-nvidia-dgx-spark-stack)
+- 1 × 200G QSFP DAC cable between them. No switch. A second cable is optional
+- A management network (RJ-45 or Wi-Fi) for SSH
+- Enough space on the internal NVMe SSD of each Spark (see below). Do not put the packs on a network share or a USB disk
+- No other large program on the machines. The engine uses nearly all of the memory
+- Better without a desktop session. The engine can then also use 1,968&nbsp;MiB per Spark that the firmware keeps for the display ([details](#how-it-works))
 
-Example direct-cable addressing using RFC 5737 documentation placeholders (replace with your own point-to-point `/24` or `/30` subnets, MTU 9000 recommended):
+### Disk space
 
-| Cable | Rail 0 (`rocep1s0f0`) | Rail 1 (`roceP2p1s0f0`) |
+| What | Each Spark | Needed for |
+| :--- | ---: | :--- |
+| `rank<r>.experts.bin`: half of each of the 15,360 routed experts | 145.0&nbsp;GB | Running |
+| `engram_L1_rank<r>.bin` and `engram_L14_rank<r>.bin` | 104.9&nbsp;GB (2 × 52.4) | Running |
+| `rank<r>.ds41`: everything else | {{TP2_RANK_DS41_GB}}&nbsp;GB | Running |
+| **Whole share** | **{{TP2_PACK_RANK_GB}}&nbsp;GB** | Running |
+
+While you pack, rank 0 holds the checkpoint (about 510&nbsp;GB) and both shares, about 1.1&nbsp;TB together. A drive of 1&nbsp;TB is too small for that. In that case, keep the checkpoint on an external disk or pack on another machine. The engine never reads the checkpoint, so you can delete it after packing.
+
+## Cable and addresses
+
+Connect **port 0 of one Spark to port 0 of the other**. Each port shows up as two RDMA devices, because it sits on two PCIe links. One device carries only about half of the 200G, so use both and give each its own subnet. Example with `/24` networks and MTU 9000:
+
+| Device, the same on both Sparks | Rank 0 | Rank 1 |
 | :--- | :--- | :--- |
-| Rank 0 ↔ Rank 1 (Port 0) | `198.51.100.11` ↔ `198.51.100.12` | `192.0.2.1` ↔ `192.0.2.2` |
+| `rocep1s0f0` | `10.12.1.1` | `10.12.1.2` |
+| `roceP2p1s0f0` | `10.12.2.1` | `10.12.2.2` |
 
-The 2-node direct RoCE transport is built into `ds41-fast` (no switch and no `sparknet` required).
+`rdma link` shows which network interface belongs to which device. Set the addresses and the MTU on those interfaces so that they survive a reboot.
 
-## How TP=2 Native Lossless Works
-
-DeepSeek-V4.1-Flash-1214 has 510 GB of native weights (296 GB FP4 routed experts, 203 GB FP8 Engram tables, 11 GB dense/attention/vision/drafter). Fitting all unchanged weights into two 128 GiB Sparks without lossy requantization requires dedicated memory, I/O, and scheduling architecture:
-
-- **Non-uniform per-layer expert residency:** 40 MoE layers × 384 experts (`1,152` intermediate columns per rank, `9.000 MiB` per routed expert per rank on NVMe, `8.629 MiB` in memory) are allocated across an entropy-weighted residency budget (`DS41_TP2_AVG_CAP=252`, 231 to 341 resident experts per layer), leaving ~6.2–6.7 GiB `MemAvailable` on 128 GiB GB10 nodes (and ≥ 4.5 GiB even with all 41/41 KV slabs mapped during repeated 262K prefills) with Vision ON and 384 MiB 4-way Engram cache (`hard_clamped=0`).
-- **Compact resident slots (`DS41_TP2_COMPACT_SLOTS=1`):** The scale bytes of a resident expert are kept as one base byte per row plus 2-bit offsets. The few rows whose values lie too far apart for that (about 1 in 2,300) stay raw in a 54 KiB area of the slot. This saves 380 KiB per expert, so the same memory holds 10 to 11 more experts per layer. On one Spark the numbers are 111.5 KiB, 756 KiB and about 5. The kernels rebuild the original scale bytes, so results are bit-identical, and the files on NVMe do not change. At boot the scales of every expert are checked, and the log shows how much of the 54 KiB the fullest expert uses. If one expert needs more, or a node uses `DS41_TP2_POOL_MODE=B`, both nodes keep 9 MiB slots.
-- **Role-major `DS41EXPB` NVMe offload (`rank<r>.experts.bin`, `144.96 GB` per rank):** W1/W3 (`6.000 MiB`) and W2 (`3.000 MiB`) are laid out contiguously in role-major order so `io_uring` `O_DIRECT` reads stream W1/W3 and W2 at full PCIe Gen4 line rate (~5.4 GB/s per Spark, ~10.8 GB/s aggregate) with 4-priority arbitration against Engram reads and active-only 7 ms APST keepalive.
-- **Lockstep deterministic cache + exact `0-ULP` math:** Both ranks execute identical lockstep LRU/residency transitions driven strictly by routed expert IDs (verified by `residency_digest`), and every split hot+cold MoE pass combines partials in exact canonical FP32 order (`__fadd_rn(r0, r1)`), matching TP=4 greedy output bit-for-bit (`BINV=1`, `0-ULP`, `TVD=0`).
-- **Next-layer read-ahead:** While a decode layer computes, idle NVMe time is used to read W1/W3 of up to four cold experts that the next layer will probably need. By default the proxy guesses them from past requests (`DS41_TP2_LOOKAHEAD_MAX=4`). With `DS41_OFFLOAD_ROUTER_PRED=1` the GPU guesses them with the router of the next layer instead, up to three per layer (five on one Spark). Only one of the two runs at a time, and both use the same reads: 512 KiB chunks, at most 2 MiB in flight, never ahead of an expert that a layer is waiting for. The bytes land in separate slots (two per guess, 72 MiB by default), never in the expert cache, so a wrong guess costs only the read and both nodes keep the same cache state. If the router then picks the expert, only the missing part is read. In the proxy log, `prob_hits` counts the used guesses and `ahead_exp` the ones read.
-- **Wide `M_TILE=32` 1-sweep prefill:** Reuses the idle prefill scratch arena (`~1.39 GiB`, zero extra RAM) to hold up to `11,760` token rows per NVMe sweep (1 sweep for 8K–10K prompts instead of 5) and computes `W1+W3` in `M_TILE=32` MMA tiles (4× fewer expert weight DRAM reads, `0-ULP` exact vs `M_TILE=8`). Batches of 1,024 rows or more per node read all cold experts of a layer in bulk; smaller ones read only the experts they use.
-- **Tensor-core MoE waves:** Prefill chunks of 4,096 rows and more run every wave of a sweep on the tiled tensor-core kernels P43A (W1/W3) and P24A (W2) at width 1,152 (2,304 on one Spark, not yet run there). Tensor maps of all resident and bank slots are encoded at boot, a wave gets a table of the maps it needs, and W2 adds experts in ascending order across waves, so the output has the same bits as the scalar kernels. Shorter chunks, such as the last chunk of the CED tail, stay on the scalar kernels. The GPU check is `make test-tp2-prefill-waves-gpu` (one GB10, no weights).
-- **Prefill banks of 40 experts, no extra RAM:** Each of the two cold banks has 8 slots of its own and borrows 32 from the decode staging ring, which is idle during a prefill sweep.
-- **Calibrated Dynamic-K & Knapsack speculative decoding:** Adapts DSpark draft length (`K=0..5`, floor `DS41_TP2_DK_MIN_K=4` at low concurrency) to live cold-expert miss rates so single-stream decode stays fast while C4/C8 concurrency avoids NVMe thrashing. After 15 steps without a draft, one step tries `K=1`, so that the acceptance estimate cannot get stuck. A decode batch runs on the fast split hot/cold path only while all its expert picks fit the staging slots, which is up to 13 rows by default. Both planners price larger batches for the slower path and exceed the limit only when that still promises more tokens per second. The startup log shows it as `split_rows`.
-- **CUDA Graph decode + instant prefix continuation:** Captures TP=2 decode passes in CUDA Graphs (`DS41_TP2_CUDA_GRAPH=1`) and keeps sequence-parallel prefill + `DS41_PREFIX_MICRO_CONT=1` active for sub-20 ms warm prompt replay.
-
-## Pack, Copy, and Launch
-
-1. **Pack for `WORLD=2`:** Follow [From Hugging Face to the first request](running.md#from-hugging-face-to-the-first-request) with `WORLD=2`. Each rank receives `rank<r>.ds41` (`13.56 GB`), `rank<r>.experts.bin` (`144.96 GB`), `engram_L{1,14}_rank<r>.bin` (`49 GB`), `ds41_cert_int8_head_rank<r>.bin`, `ds41_dspark_svd256.bin`, `engram_hash_meta_1214.bin`, `tokenizer.json`, and manifests in `~/models/ds41-pack-tp2/`.
-2. **Configure `cluster.conf`:** Copy [`scripts/cluster2.conf.example`](../scripts/cluster2.conf.example) to `cluster.conf` and replace the RFC 5737 placeholders (`DS41_HOSTS`, `DS41_PEERS`, and `DS41_VERBS`).
-3. **Launch:**
+**Check the cable** before the first start, with both devices at once. `3` is the usual GID index; `show_gids` lists yours.
 
 ```bash
-scripts/cluster_start.sh --config cluster.conf
+# on rank 1
+ib_write_bw -d rocep1s0f0   -x 3 -p 18515 -D 5 --report_gbits &
+ib_write_bw -d roceP2p1s0f0 -x 3 -p 18516 -D 5 --report_gbits & wait
+# on rank 0
+ib_write_bw -d rocep1s0f0   -x 3 -p 18515 -D 5 --report_gbits 10.12.1.2 &
+ib_write_bw -d roceP2p1s0f0 -x 3 -p 18516 -D 5 --report_gbits 10.12.2.2 & wait
 ```
 
-Healthy startup logs `READY engine='ds41-fast-sm121a-v0.6-tp2'`, `DS41_PREFIX_MICRO_CONT=1`, and `TP2 NVMe offload ACTIVE (avg_cap=262, min_layer_cap=231, split_rows=13, dynamic_k=1, knapsack_k=1, ...)`.
+A good cable gives about the same [rates as in the ring guide](switchless-ring.md#verify-four-nodes). The engine does the rest itself; `sparknet` is not needed.
 
-## Settings & Tuning
+**Second cable (optional):** connect port 1 to port 1, give `rocep1s0f1` and `roceP2p1s0f1` two more subnets, and list all four devices in `DS41_VERBS`.
 
-`scripts/cluster_start.sh` automatically applies all live-verified TP=2 defaults when two hosts are configured:
+## Pack the model
 
-| Setting | TP=2 Default | Purpose |
+[Build the engine](running.md#1-build-on-gb10) on rank 0 first. Then run this at the root of the repository, in the same Python environment:
+
+```bash
+REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
+MODEL="$HOME/models/${REPO##*/}"
+PACK="$HOME/models/ds41-pack-tp2"
+
+hf download "$REPO" --local-dir "$MODEL"
+python3 pack/pack_model_1214.py --model-dir "$MODEL" \
+  --all-ranks --world-size 2 --out-dir "$PACK"
+python3 pack/export_aux_tables_1214.py --model-dir "$MODEL" \
+  --world-size 2 --out-dir "$PACK" --split-engram --cert-int8
+cp "$MODEL/tokenizer.json" "$PACK/tokenizer.json"
+python3 -B pack/export_engram_hash_1214.py --tokenizer "$PACK/tokenizer.json" --out-dir "$PACK"
+ls -l "$PACK"
+```
+
+- The packer writes the experts to their own files, `rank<r>.experts.bin`, for one and two Sparks. Do not turn this off with `--no-split-experts-bin`: the launcher stops without them.
+- A pack for one, three or four Sparks does not work here.
+- To pin one revision of the checkpoint, use the [longer version of these steps](running.md#2-pin-the-checkpoint-and-pack-all-ranks) with `WORLD=2`.
+
+Copy the build and the share of rank 1 to the second Spark, here `spark-02`, and compare the checksums:
+
+```bash
+files=(rank1.ds41 rank1.experts.bin engram_L1_rank1.bin engram_L14_rank1.bin engram_manifest.json
+       ds41_cert_int8_head_rank1.bin cert_int8_manifest.json engram_hash_meta_1214.bin
+       pack_manifest.json tokenizer.json)
+ssh spark-02 'mkdir -p ds41-run models/ds41-pack-tp2'
+rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} spark-02:ds41-run/
+(cd "$PACK" && rsync -a --info=progress2 "${files[@]}" spark-02:models/ds41-pack-tp2/)
+(cd "$PACK" && sha256sum "${files[@]}") | ssh spark-02 'cd models/ds41-pack-tp2 && sha256sum -c -'
+```
+
+Rank 0 needs the same ten files with `rank0` in their names. Afterwards you can delete the files of rank 1 there.
+
+Optional: this checks the free memory, the MTU, the error counters of the link and the headers of the pack files. Run it on each Spark with its own rank, and name the two network interfaces of the cable:
+
+```bash
+python3 scripts/fleet-doctor.py --world-size 2 --rank 0 --pack-dir "$HOME/models/ds41-pack-tp2" \
+  --roce-ifaces INTERFACE_1 INTERFACE_2
+```
+
+## Configure and start
+
+```bash
+cp -n scripts/cluster2.conf.example cluster.conf
+"${EDITOR:-vi}" cluster.conf                       # hosts and addresses
+scripts/cluster_start.sh --config cluster.conf --dry-run
+scripts/cluster_start.sh --config cluster.conf
+
+curl -fsS http://127.0.0.1:8199/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"max_tokens":64}'
+```
+
+What to change in [`scripts/cluster2.conf.example`](../scripts/cluster2.conf.example), with the addresses from above:
+
+```bash
+DS41_HOSTS=(spark-01 spark-02)                          # two hosts select TP=2; rank 0 first
+DS41_PEERS=10.12.1.1:29610,10.12.1.2:29610              # same order
+DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3                  # device:GID index
+# Two cables:
+#DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3
+```
+
+- **`DS41_HOSTS`** are SSH names. The Spark that you start from needs SSH without a password to both, also to itself.
+- **`DS41_PEERS`** carries the first handshake and control traffic. The addresses of the cable work, and so do those of the management network. The model data always goes over the devices in `DS41_VERBS`.
+
+To stop:
+
+```bash
+scripts/cluster_stop.sh --config cluster.conf
+```
+
+A start takes {{TP2_BOOT_S}}&nbsp;s. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. A good start has these lines on both, with the same `residency_digest`:
+
+```text
+[ds41_engine] rank=0 NVMe offload ACTIVE (avg_cap=..., min_layer_cap=..., split_rows=..., dynamic_k=1, knapsack_k=1, ...)
+READY engine='ds41-fast-sm121a-v0.6-tp2'
+```
+
+The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 spark-01`.
+
+<a id="how-tp2-native-lossless-works"></a>
+
+## How it works
+
+- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. Each Spark has half of every expert, 9&nbsp;MiB, together 135&nbsp;GiB. RAM holds 262 of the 384 per layer on average, between 231 and 341: layers that spread their work over more experts get more places. The most used experts stay in RAM, and the others are replaced as requests change.
+- **Compact places.** In RAM an expert takes 8.629&nbsp;MiB instead of 9, because its scale bytes are stored as one base byte per row plus small offsets. The few rows that do not fit this form stay as they are. The kernels rebuild the original bytes, so the result has the same bits. If one of the two Sparks cannot use compact places, both use 9&nbsp;MiB.
+- **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. The experts files are only read, never written.
+- **Both Sparks in step.** The two halves of an expert are needed at the same moment. Both Sparks therefore keep the same experts in RAM and replace them in the same order. `residency_digest` in the log is a checksum of that state.
+- **Read-ahead.** While a layer computes and the drive has nothing else to do, each Spark reads up to {{DEFAULT_TP2_LOOKAHEAD_MAX}} experts that the next layer will probably need, guessed from past requests. A guess is only read while guesses like it have been right often enough. A wrong one costs a read and nothing else.
+- **Long prompts.** Prefill runs in chunks of 16,384 tokens. Within a chunk, each layer reads its missing experts once, in waves of up to 40, and computes one wave while the next one is read. A long prompt therefore costs far fewer reads per token than decoding.
+- **Drafts.** Speculative decoding verifies several drafted tokens at once. More tokens need more experts, so the engine makes drafts shorter when many experts are missing, and longer when most are in RAM.
+- **More memory for experts.** The vision weights are loaded when an image arrives and dropped after 60&nbsp;s without one. On Sparks without a desktop session, the engine also uses 1,968&nbsp;MiB of display memory that Linux does not count as RAM. If that memory is not available, the log says why, and the engine starts without it.
+- **Same output.** Which experts are in RAM decides how fast a token comes, never which token. The weights are the original ones, and a request gives the same output alone or next to others. The output is not expected to match that of one, three or four Sparks bit for bit, because each of them adds up a different number of partial sums.
+
+The [Engram tables](architecture.md) are read from the SSD in every topology. Here the cache for them is small, 384&nbsp;MiB per Spark or less.
+
+<a id="settings--tuning"></a>
+
+## Settings and tuning
+
+The launcher sets good values for two Sparks by itself. These are the ones worth knowing. Use the same values on both Sparks; the launcher does that for you. Names with `TP2` apply to one and two Sparks.
+
+| Setting | Default on two Sparks | What it does |
 | :--- | :--- | :--- |
-| `DS41_MAX_SLOTS` | `16` | Supports full C=8 concurrency without queueing while keeping fixed slot buffers compact |
-| `DS41_KV_TOKENS` | `2097152` | Elastic VMM KV virtual address space (only ~223 MiB mapped at 262K via 288 B packed FP4 KV) |
-| `DS41_MAX_MODEL_LEN` | `327680` | Per-request context limit (`>= 256K` + output reserve) |
-| `DS41_ENGRAM_CACHE_MIB` | `384` | Full 4-way Engram row cache (`rc4=1`, `hard_clamped=0` on 128 GiB GB10) |
-| `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `3072` | Post-runtime RAM reserve floor (`~6.2–6.7 GiB` `MemAvailable` after boot with Vision ON) |
-| `DS41_TP2_AVG_CAP` | `252` | Memory for resident experts, in 9 MiB slots per layer (safe through repeated 262K prefills; lower if your host runs extra desktop services). Compact slots fit more experts into it: `252` holds 262. `auto` fills the memory that is free at boot to the exact slot instead of a multiple of 40, and all ranks use the smallest total |
-| `DS41_TP2_COMPACT_SLOTS` | `1` | Compact resident slots. `0` keeps 9 MiB slots (18 MiB on one Spark). Both nodes use compact slots only if both can. `DS41_TP2_SCALE_HYB=0`, the old name, still turns them off |
-| `DS41_TP2_LOOKAHEAD_MAX` | `4` | Most experts read ahead per layer during decode, guessed from past requests (`0` to `4`, `0` = off and frees 72 MiB). Off with `DS41_TP2_POOL_MODE=B`. Not used while `DS41_OFFLOAD_ROUTER_PRED=1` |
-| `DS41_TP2_PREFILL_SEED` | `1` | A prefill chunk of 128 rows or more keeps up to 16 of the most used cold experts per layer in RAM, in place of residents that the prompt uses less. It reads nothing extra from NVMe. `2` to `64` sets the number, `0` turns it off. Same value and same build on all ranks (startup agreement) |
-| `DS41_TP2_COST_SCALE` | `1` | Plans drafts with step times for one or two Sparks and NVMe misses; `0` uses the four-Spark step times. The one-Spark values are estimates. Changes speed only, never tokens |
-| `DS41_TP2_CUDA_GRAPH` | `1` | Enables CUDA Graph capture for TP=2 decode steps |
-| `DS41_TP2_PREFILL_TMA` | `1` | Tensor-core kernels for prefill waves (`0` = scalar kernels, same output bits) |
-| `DS41_TP2_PREFILL_BANK_STAGING` | `1` | Prefill banks borrow the idle decode staging slots (`0` = own slots only) |
-| `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Own slots of each prefill bank. `32` gives 2 × 64 experts per wave for 432 MiB more RAM |
-| `DS41_TP2_CAP_PROFILE` | `entropy` | `tail` keeps all of L0 resident and moves slots from L1..L19 to the CED decoder L20..L39. The total does not change, no layer goes below 192, and both ranks need the same value |
-| `DS41_ENC_CQSP64` | `0` | `1` turns on 64-row sequence-parallel encoder attention and with it the layer-major 32K path. Opt-in: not yet run on two Sparks, so compare the prefill digests of `0` and `1` first |
-| `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops the last drafts of a request before the first layer when they are unlikely to be reached: below a probability of 0.20, more when many experts are read from NVMe. A number from `0` to `0.99` sets a fixed limit, `0` keeps every draft. Changes speed only |
-| `DS41_TP2_COLD_SHIELD` | `0` (one Spark: `1`) | `1` also stops draft rows inside a layer, when they need experts from NVMe and are unlikely to be reached. One stream only; tokens stay the same. Same value on both ranks (startup agreement). Not yet timed on hardware |
-| `DS41_TP2_COLD_SHIELD_TAU` | `0.32` | Lowest chance of being reached that is worth one NVMe read in the first layer; falls to 41.5% of the value in the last layer. `0` never cuts. Same value on both ranks |
-| `DS41_TP2_DK_MIN_K` | `4` | Minimum DSpark draft length at low concurrency (Dynamic-K governor) |
-| `DS41_OFFLOAD_ROUTER_PRED` | `0` | `1` lets the router of the next layer pick the experts to read ahead, in place of the guess from past requests (`0-ULP`, same expert cache; not yet measured on two Sparks) |
-| `DS41_PREFIX_MICRO_CONT` | `1` | Enables instant (`~0.01 s` TTFT) warm prefix continuation |
-| `DS41_VISION` | `1` | Native 1214 Vision ON (read from `rank<r>.ds41` when an image arrives and unloaded after 60 s idle, or always loaded with `DS41_TP2_VISION_OFFLOAD=0`; set `0` to save 211 MiB workspace) |
-| `DS41_Z2B_MXFP8` | `0` | Disables duplicate Z2B GPU copy to save RAM for resident experts |
-| `DS41_OFFLOAD_EMBED` | `0` (opt-in) | `1` leaves `embed.weight` (1,262.5 MiB) in the pack file and keeps 16,384 exact rows in host RAM; frees about 1.06 GiB per rank. Same output bits. Not yet timed on hardware; the freed RAM goes to more experts only with a higher `DS41_TP2_AVG_CAP`, or with `auto` |
+| `DS41_TP2_AVG_CAP` | `252` | Memory for experts, in places of 9&nbsp;MiB per layer. Compact places fit 262 experts into it. More is faster. Lower it if other programs need memory. `auto` fills what is free at boot and leaves 6.5&nbsp;GiB; both Sparks then agree on a number that fits on both. If the value does not fit, the start stops and the message names one that does |
+| `DS41_TP2_SCALE_HYB` | `1` | Compact places. `0` keeps 9&nbsp;MiB per expert |
+| `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_LOOKAHEAD_MAX` | `{{DEFAULT_TP2_LOOKAHEAD_MAX}}` | Most experts to read ahead per layer, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
+| `DS41_OFFLOAD_ROUTER_PRED` | `0` | `1` lets the GPU guess with the router of the next layer instead, up to `DS41_OFFLOAD_ROUTER_PRED_K` experts per layer. This is the default on one Spark |
+| `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |
+| `DS41_TP2_DK_MIN_K` | `0` | Shortest draft with one or two active requests. `0` lets the engine skip drafts when they do not pay |
+| `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops late drafts that are unlikely to be used: below a probability of 0.20, more when many experts are missing. A number from `0` to `0.99` fixes the limit, `0` keeps all drafts |
+| `DS41_COPY_FIRST` | `1` | Drafts from the text of the conversation when the answer repeats it, without running the draft model |
+| `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |
+| `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
+| `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Places that each of the two prefill banks has for itself; it borrows 32 more from decoding. `32` gives waves of 64 experts for 432&nbsp;MiB more memory |
+| `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
+| `DS41_ENC_CQSP64` | `0` | `1` turns on sequence-parallel attention in the encoder layers, and with it a prefill path that runs 32K tokens layer by layer |
+| `DS41_OFFLOAD_EMBED` | `0` | `1` leaves `embed.weight` on the SSD, with 16,384 of its rows in RAM, and frees about 1.08&nbsp;GiB. Raise `DS41_TP2_AVG_CAP`, or use `auto`, to give that memory to experts |
+| `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |
+| `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights only when an image arrives. `0` keeps them in RAM. `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) sets how long they stay |
+| `DS41_VISION` | `1` | `0` turns images off and saves a 211&nbsp;MiB workspace |
+| `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables. `auto` uses at most 384&nbsp;MiB. The cache never takes more than `DS41_ENGRAM_SAFETY_FLOOR_MIB` (`3072`) leaves free, so it can end up smaller. The log shows the final size |
+| `DS41_MIN_FREE_MIB` | `3072` | The launcher does not start, and its watchdog stops the engine, below this much free memory |
 
-## Benchmarks
+`DS41_PORT`, `DS41_MAX_SLOTS`, `DS41_KV_TOKENS`, `DS41_MAX_MODEL_LEN`, `DS41_VISION` and `DS41_MIN_FREE_MIB` are lines of their own in `cluster.conf`. All others go into the `DS41_ENV=(...)` array, which must stay on one line. Change one setting at a time and compare with your own prompts. [tuning.md](tuning.md) lists the settings that all topologies share.
 
-### Capped 2,200 MHz (6-lane SparkModelBench, 2026-12-24)
+<!-- v0.19.0, STILL BEING MERGED. Update this page when each item lands, then delete this comment:
+     1. "Cold shield" tail abort: if it is also on for two Sparks, add its switch to the table and one sentence to "Drafts".
+     2. Wider next-layer read-ahead: fill DEFAULT_TP2_LOOKAHEAD_MAX; check "18 MiB" and "Read-ahead". -->
 
-Measured on two NVIDIA DGX Sparks (1 × 200G QSFP DAC, MTU 9000, CUDA 13.5.79, `2,200 MHz` GPU clock cap, Vision ON, GLP OFF, `0` IB errors, 100% native lossless unchanged weights):
+## Results
 
-| Lane | Result (`2,200 MHz` capped) |
+Measured on {{BENCH_DATE}} on two DGX Sparks with one 200G cable and v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP2_FREE_RAM_GIB}}&nbsp;GiB of memory were free on each Spark.
+
+### SparkModelBench
+
+**SparkIndex 2.3: {{TP2_SPARKINDEX}}.** [SparkModelBench](https://github.com/enntity/sparkmodelbench) at low reasoning effort, suite `{{BENCH_SUITE}}`.
+
+| Lane | Result |
 | :--- | :--- |
-| Decode, one stream | **27.2** code · **20.2** prose · **36.1** structured tok/s (`15/15` gates) |
-| Concurrency, 1 / 2 / 4 / 8 requests | `19.0` / `24.3` / `34.7` / **`49.3`** tok/s (`49.6` peak) |
-| Staggered C4, median | `120.46 s` (`1.58–2.20 s` max visible gap, `4/4` complete) |
-| 2-hop needles, 16K to 128K | **`24/24`** (100%) in `425.63 s` |
-| Prompt NLL, lower is better | **`1.29569`** short (`+0.00019` vs ref) · `0.55837` at 32K · `0` non-finite |
-| Cold prefill (`8K` / `32K` / `64K` / `128K` / `262K`) | `1,196` / `1,542` / `1,626` / `1,676` / **`1,707`** tok/s (262K 2-pair mean) |
-| Warm replay (`8K` / `32K` / `64K` / `128K` / `262K`) | **`0.006 s`** / **`0.007 s`** / **`0.009 s`** / **`0.012 s`** / **`0.018 s`** |
+| Decode, one stream | **{{TP2_CODE}}** code · **{{TP2_PROSE}}** prose · **{{TP2_STRUCTURED}}** structured tok/s ({{TP2_GATES}} of 15 gates) |
+| Concurrency, 1 / 2 / 4 / 8 requests | {{TP2_C1}} / {{TP2_C2}} / {{TP2_C4}} / {{TP2_C8}}&nbsp;tok/s |
+| Staggered C4, median | {{TP2_STAGGERED_C4_S}}&nbsp;s, {{TP2_STAGGERED_C4_DONE}} of 4 streams complete |
+| Quality | {{TP2_QUALITY}} of 12 tasks |
+| 2-hop needles, 16K to 128K | {{TP2_NEEDLES}} of 24 in {{TP2_NEEDLES_S}}&nbsp;s |
+| Prompt NLL, lower is better | {{TP2_NLL_SHORT}} short · {{TP2_NLL_32K}} at 32K · {{TP2_NLL_NONFINITE}} non-finite |
 
-<!-- UNCAPPED_BENCHMARKS_PENDING: filled immediately after official uncapped 7/7 SparkModelBench completes -->
+| Prompt | 8K | 32K | 64K | 128K | 256K |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Cold prefill, tok/s | {{TP2_PREFILL_8K}} | {{TP2_PREFILL_32K}} | {{TP2_PREFILL_64K}} | {{TP2_PREFILL_128K}} | {{TP2_PREFILL_256K}} |
+| Same prompt again, time to first token | {{TP2_WARM_8K_S}}&nbsp;s | {{TP2_WARM_32K_S}}&nbsp;s | {{TP2_WARM_64K_S}}&nbsp;s | {{TP2_WARM_128K_S}}&nbsp;s | {{TP2_WARM_256K_S}}&nbsp;s |
 
-## Credits & Attribution
+### sparkDash
 
-Our TP=2 NVMe-offload architecture builds on ideas and public benchmarks from across the DGX Spark open-source community — including `@christopherowen` (`spark-ds41f`), `@metaspartan` (`RAD`), `MiaAI-Lab` & contributors, `@ashhart` (`TensorFold`), NVIDIA (`Flare`), and Robert Hattala. See [CREDITS.md](../CREDITS.md) for the complete attribution ledger.
+| [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) test | Result |
+| :--- | :--- |
+| Decode, 8 streams together | {{TP2_SPARKDASH_C8}}&nbsp;tok/s |
+| Cold prefill, 32K / 128K | {{TP2_SPARKDASH_PREFILL_32K}} / {{TP2_SPARKDASH_PREFILL_128K}}&nbsp;tok/s |
+
+The first requests after a start are slower, because the experts they need are not in RAM yet. Send a few prompts before you measure.
+
+## Limits
+
+- **Speed depends on the SSDs and on the text.** A new topic needs other experts, so speed drops for a while and then recovers. Many requests on different topics compete for the same places in RAM. The slower drive of the two sets the pace.
+- **16 request slots** by default, instead of 64 on three or four Sparks.
+- **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
+- **Memory is tight.** Below 3,072&nbsp;MiB of free memory on either Spark the engine is stopped, so that the machine does not hang. Do not start other large programs next to it.
+- **Not available on two Sparks:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_L20_CKPT` (three or four).
+
+## If the start fails
+
+| Message or symptom | What to do |
+| :--- | :--- |
+| `rank<r>.experts.bin` is missing or has a wrong header | Copy it again, or pack again with `--world-size 2` and without `--no-split-experts-bin` |
+| `uses RFC 5737 documentation IP` | Replace the example addresses in `DS41_PEERS` |
+| The two Sparks disagree at the startup check | Use the same build, pack and settings on both. The launcher copies the settings, not the files |
+| The memory plan does not fit | Set `DS41_TP2_AVG_CAP` to the value in the message, or close other programs |
+| `GB10 display carve-out unavailable` | Not an error. The engine runs with 1,968&nbsp;MiB less. It needs a Spark without a desktop session |
+| `io_uring` is not allowed in a container | Start the container with `--security-opt seccomp=scripts/seccomp-io-uring.json` |
+
+## Credits
+
+Much of the offload design follows ideas and public measurements of the DGX Spark community: Christopher Owen (`spark-ds41f`), Carsen Klock (RAD), MiaAI-Lab and contributors, Ash Hart (TensorFold), NVIDIA and Robert Hattala. [Credits](../CREDITS.md) says who did what.

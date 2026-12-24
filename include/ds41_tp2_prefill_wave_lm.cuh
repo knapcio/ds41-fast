@@ -85,12 +85,14 @@ inline bool env_tp2_prefill_layer_major() noexcept {
     return parse_tp2_prefill_layer_major_env(std::getenv("DS41_TP2_PREFILL_LAYER_MAJOR"), true);
 }
 
-inline bool parse_tp2_prefill_bank0_prestream_env(const char* raw, bool default_val = true) noexcept {
+inline bool parse_tp2_prefill_bank0_prestream_env(const char* raw, bool default_val = false) noexcept {
     return parse_env_bool_flag(raw, default_val);
 }
 
+// Off by default: reading every cold expert costs more than knowing the first bank before routing saves, at each
+// prompt length measured on one and two nodes.
 inline bool env_tp2_prefill_bank0_prestream() noexcept {
-    return parse_tp2_prefill_bank0_prestream_env(std::getenv("DS41_TP2_PREFILL_BANK0_PRESTREAM"), true);
+    return parse_tp2_prefill_bank0_prestream_env(std::getenv("DS41_TP2_PREFILL_BANK0_PRESTREAM"), false);
 }
 
 // What the 32K layer-major encoder needs before the scheduler may offer it a pair of 16K chunks. Both ranks vote
@@ -176,7 +178,8 @@ struct AscendingEidWave {
     int num_active() const noexcept { return static_cast<int>(active_eids.size()); }
 };
 
-// Reading every cold expert of a layer, up to 1 GiB, pays off only if the rows use nearly all of them. The pre-stream
+// DS41_TP2_PREFILL_BANK0_PRESTREAM=1: reading every cold expert of a layer, up to 1 GiB, can pay off only if the rows
+// use nearly all of them. The pre-stream
 // of the next layer reads such a bulk wave before that layer is routed, so it follows the same rule.
 // Smaller batches (decode fallback, short prompts) read just the experts that they route to.
 inline constexpr int kBulkColdMinRows  = 1024;

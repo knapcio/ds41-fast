@@ -988,6 +988,9 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
 
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M);
             if (engine->use_tp4_runtime) {
+                const bool step_glp_active =
+                    engine->tp4_runtime.glp_loaded_active() && ((fwd_flags & kFwdFlagGlpDisable) == 0u);
+                ds41::runtime::Ds41Tp4Runtime::StepGlpGuard step_glp_guard(&engine->tp4_runtime, step_glp_active);
                 const bool is_paired_32k = (fwd_flags & kFwdFlagPaired32k) != 0u;
                 const WirePaired32k wire_p32k = is_paired_32k ? engine->cluster.last_worker_paired_32k() : WirePaired32k{};
                 if (is_paired_32k) {
@@ -1138,6 +1141,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     if (!has_sp) s.sample_params.clear();
                     s.fout = fout;
                     s.prompt_total_len = prompt_total_len;
+                    s.glp_active = step_glp_active;
                     s.generation = wire.generation;
                     s.cuts = wire.cuts;
                     s.has_vision_roce_tx = (expected_vis_seq != 0u);

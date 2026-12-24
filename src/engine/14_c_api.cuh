@@ -290,7 +290,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                              !sc.enabled ? " (INACTIVE: DS41_PREFILL_SLICE=0)"
                              : sc.grace_ms == 0 ? " (INACTIVE: DS41_PREFILL_SLICE_GRACE_MS=0)" : "");
             }
-            // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three ranks, 0 with four): silent when off by default.
+            // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three or four ranks, 0 with fewer): silent when off by default.
             const char* qla_env = std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD");
             eng->engram_queue_lookahead =
                 ds41::engram_queue_lookahead::enabled(qla_env, static_cast<int>(cfg->world_size));
@@ -613,9 +613,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             fcfg.max_slots = static_cast<int>(cfg->max_slots);
             fcfg.kv_pool_tokens = cfg->kv_pool_tokens ? static_cast<int>(cfg->kv_pool_tokens) : 524288;
             fcfg.max_model_len = cfg->max_model_len ? static_cast<int>(cfg->max_model_len) : ds41::kMaxCtx;
-            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch (8192 default on W=1 via topology spec; clamped below if MemAvailable is tight).
+            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch, clamped below if MemAvailable is tight.
             if (!tp_topo.uses_rdma) {
-                env_chunk = tp_topo.default_prefill_chunk; // 8192 on W=1 (reclaims ~2.90 GiB scratch)
+                env_chunk = tp_topo.default_prefill_chunk;
             }
             if (const char* ec = std::getenv("DS41_PREFILL_CHUNK"); ec && ec[0] != '\0') {
                 int parsed = std::atoi(ec);
@@ -625,7 +625,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (env_chunk > 8192) {
                 size_t avail_mib = 0u;
                 if (read_proc_memavailable_mib(avail_mib)) {
-                    const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * 0.215 + 64.0);
+                    // One node has all 64 heads: its Q, O and mHC buffers take more RAM per row.
+                    const double mib_per_row = tp_topo.uses_rdma ? 0.215 : 0.28;
+                    const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * mib_per_row + 64.0);
                     if (avail_mib < eff_min_free_mib + est_16k_mib) {
                         std::fprintf(stderr,
                             "[ds41_engine] rank=%u WARNING: MemAvailable=%zu MiB < hard_floor(%zu)+scratch(%zu) MiB for DS41_PREFILL_CHUNK=%d; clamping to 8192 (if other ranks do not clamp, startup agreement will fail — set DS41_PREFILL_CHUNK=8192 on all ranks)\n",
@@ -2199,6 +2201,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
+                             DS41_CAP_PER_REQ_GLP |
                              (engine->use_tp4_runtime ? DS41_CAP_GRAMMAR_MASK : 0ULL) |
                              (vis_cap ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL);
@@ -2251,6 +2254,20 @@ static ds41_status_t ds41_engine_submit_internal(
             if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
         }
     }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const ds41::dual_glp::ResolvedRequestGlp req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) {
+        std::fprintf(stderr,
+            "[ds41_engine] submit rejected req=%llu: invalid per-request GLP flags=0x%02x (engine glp_enabled=%d)\n",
+            static_cast<unsigned long long>(params->request_id),
+            opts ? static_cast<unsigned>(opts->flags) : 0u,
+            engine->glp_file.enabled ? 1 : 0);
+        return DS41_ERR_INVALID_ARG;
+    }
+    const bool req_glp_active = req_glp.glp_active;
+    const uint64_t req_ns_id = req_glp.cache_namespace_id;
     if (has_vision && (!prompt_tokens || !images || prompt_len == 0u)) {
         return DS41_ERR_INVALID_ARG;
     }
@@ -2463,7 +2480,8 @@ static ds41_status_t ds41_engine_submit_internal(
         // in memory. Salted namespaces never restore unsalted persistent NVMe records.
         if (engine->nvme_kv && !has_vision && prompt_len > 0 &&
             req_salt_id == 0ULL &&
-            !nvme_kv_maybe_restore_locked(engine, prompt_tokens, prompt_len, req_prompt, req_max_tok, kv_pool_tokens)) {
+            !nvme_kv_maybe_restore_locked(
+                engine, prompt_tokens, prompt_len, req_ns_id, req_glp_active, req_prompt, req_max_tok, kv_pool_tokens)) {
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
@@ -2472,7 +2490,8 @@ static ds41_status_t ds41_engine_submit_internal(
         // DS41_PREFIX_XMODAL: text and image prompts may reuse each other's prefix, up to the first
         // differing image or vision-chunk boundary (include/ds41_prefix_image.hpp reuse_cap).
         const bool vis_class_matters =
-            engine->use_tp4_runtime && engine->vision_enabled && engine->tp4_runtime.vision_chunk_changes_dispatch();
+            engine->use_tp4_runtime && engine->vision_enabled &&
+            engine->tp4_runtime.vision_chunk_changes_dispatch_for_glp(req_glp_active);
         const int32_t cold_chunk = ds41::prefix_resume::long_lane_chunk(engine->max_prefill_chunk);
         ds41::prefix_image::ReuseCap image_cap{};  // strictest cap met by the search, for the log
         int32_t image_cap_lcp = 0;
@@ -2495,11 +2514,11 @@ static ds41_status_t ds41_engine_submit_internal(
         if (prefix_ok && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             const ds41::prefix_resume::DispatchThresholds gate_disp =
-                prefix_dispatch_thresholds(engine);
+                prefix_dispatch_thresholds(engine, req_glp_active);
             ds41::ParkedSlotPrefixManager::MatchResult gated{};
             ds41::prefix_resume::CkptGate gated_reason = ds41::prefix_resume::CkptGate::kAllow;
             park_match = engine->parked_mgr.find_longest_match_if_in_namespace(
-                prompt_tokens, prompt_len, engine->cache_namespace_id, req_salt_id,
+                prompt_tokens, prompt_len, req_ns_id, req_salt_id,
                 [&](const ds41::ParkedSlotPrefixManager::MatchResult& m) {
                     const auto cap = image_reuse_cap(m.slot_id, m.hit_len);
                     if (cap.cap < m.hit_len) {
@@ -2559,9 +2578,9 @@ static ds41_status_t ds41_engine_submit_internal(
             namespace pr = ds41::prefix_resume;
             const auto cands = engine->parked_mgr.lcp_candidates_in_namespace(
                 prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule,
-                engine->cache_namespace_id, req_salt_id);
+                req_ns_id, req_salt_id);
             uint64_t best_lru = 0u;
-            const pr::DispatchThresholds disp = prefix_dispatch_thresholds(engine);
+            const pr::DispatchThresholds disp = prefix_dispatch_thresholds(engine, req_glp_active);
             for (const auto& c : cands) {
                 if (c.slot_id < 0 || static_cast<size_t>(c.slot_id) >= engine->slot_resume_prov.size()) continue;
                 pr::Inputs in{};
@@ -2611,7 +2630,7 @@ static ds41_status_t ds41_engine_submit_internal(
             const int32_t P = static_cast<int32_t>(prompt_len);
             int32_t donor = -1;
             const auto p = plan_l20_resume_locked(
-                engine, prompt_tokens, prompt_len, req_salt_id,
+                engine, prompt_tokens, prompt_len, req_ns_id, req_glp_active, req_salt_id,
                 resume_plan.found ? resume_plan.replay_rows() : (park_match.found ? P - park_match.hit_len : P), &donor);
             if (p.found) {
                 resume_fallbacks.displace({resume_plan, resume_donor, resume_unsafe});
@@ -2634,11 +2653,11 @@ static ds41_status_t ds41_engine_submit_internal(
             pr::InflightRequest rq{};
             rq.prompt = prompt_tokens;
             rq.prompt_len = static_cast<int32_t>(prompt_len);
-            rq.namespace_id = engine->cache_namespace_id;
+            rq.namespace_id = req_ns_id;
             rq.salt_id = req_salt_id;
             rq.level = engine->prefix_resume_level;
             rq.chunk = engine->max_prefill_chunk;
-            rq.disp = prefix_dispatch_thresholds(engine);
+            rq.disp = prefix_dispatch_thresholds(engine, req_glp_active);
             rq.parked_tokens = resume_plan.found ? resume_plan.keep_len : (park_match.found ? park_match.hit_len : 0);
             rq.parked_start = resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
             inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine),
@@ -3066,7 +3085,7 @@ static ds41_status_t ds41_engine_submit_internal(
         // Arm slot_guard BEFORE nvme_kv_note_hit_locked (which may allocate) so host OOM cannot orphan slot_id!
         if (engine->nvme_kv && adopted_parked && !resume_live && req_salt_id == 0ULL) {
             try {
-                nvme_kv_note_hit_locked(engine, resumed_parked ? resume_donor : park_match.slot_id);
+                nvme_kv_note_hit_locked(engine, resumed_parked ? resume_donor : park_match.slot_id, req_ns_id);
             } catch (...) {
                 // Telemetry touch must never abort or leak an already-adopted slot.
             }
@@ -3467,7 +3486,8 @@ static ds41_status_t ds41_engine_submit_internal(
         r.params = *params;
         r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
         r.cache_salt_id = req_salt_id;
-        r.cache_ns_id = engine->cache_namespace_id;
+        r.cache_ns_id = req_ns_id;
+        r.glp_active = req_glp_active;
         r.admit_serial = ++engine->admit_serial_clock;
         if (engine->c1_routing_tree && engine->moe_tetris_cfg.enabled)
             r.route_history = std::make_unique<ds41::routing::History>();
@@ -3695,8 +3715,8 @@ ds41_status_t ds41_engine_prompt_logprobs(
     int32_t* out_next_token_id,
     float* out_next_logprob
 ) {
-    return ds41_engine_prompt_logprobs_cancellable(
-        engine, prompt_tokens, prompt_len, out_logprobs,
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
         out_next_token_id, out_next_logprob, nullptr, nullptr);
 }
 
@@ -3710,9 +3730,39 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
     ds41_cancel_check_fn should_cancel,
     void* cancel_user
 ) {
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
+        out_next_token_id, out_next_logprob, should_cancel, cancel_user);
+}
+
+ds41_status_t ds41_engine_prompt_logprobs_ex(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+) {
     if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) {
         return DS41_ERR_INVALID_ARG;
     }
+    if (opts) {
+        if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
+        for (size_t i = 0; i < sizeof(opts->reserved); ++i) {
+            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
+        }
+    }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const ds41::dual_glp::ResolvedRequestGlp req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    const bool lp_glp_active = req_glp.glp_active;
     if (engine->cfg.rank != 0 && engine->cluster.is_active()) {
         return DS41_ERR_INVALID_ARG;
     }
@@ -3867,6 +3917,9 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
             bool numerical_fault = false;
             bool cancelled = false;
 
+            ds41::runtime::Ds41Tp4Runtime::StepGlpGuard lp_glp_guard(&engine->tp4_runtime, lp_glp_active);
+            const uint32_t lp_glp_fwd_flag =
+                (engine->tp4_runtime.glp_loaded_active() && !lp_glp_active) ? kFwdFlagGlpDisable : 0u;
             for (size_t pos = 0u; pos < prompt_len; ) {
                 if (should_cancel && should_cancel(cancel_user) != 0) {
                     cancelled = true;
@@ -3909,7 +3962,7 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
                     if (engine->cluster.is_active()) {
                         if (!engine->cluster.broadcast_forward(
                                 slot_ids.data(), token_ids.data(), positions.data(), nullptr, chunk,
-                                /*flags=*/4u, /*prompt_total_len=*/0u)) {
+                                /*flags=*/4u | lp_glp_fwd_flag, /*prompt_total_len=*/0u)) {
                             forward_ok = false;
                         } else {
                             workers_entered_forward = true;
@@ -4052,10 +4105,27 @@ ds41_status_t ds41_engine_submit_images(
     ds41_image_ref_t* images,
     size_t num_images
 ) {
+    return ds41_engine_submit_images_ex(
+        engine, params, prompt_tokens, prompt_len, images, num_images, nullptr, nullptr);
+}
+
+ds41_status_t ds41_engine_submit_images_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
     try {
-        if (num_images == 0u) return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
+        if (num_images == 0u) {
+            return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
+        }
         if (!images) return DS41_ERR_INVALID_ARG;
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, images, num_images);
+        return ds41_engine_submit_internal(
+            engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {

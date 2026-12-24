@@ -1,5 +1,6 @@
 #include "ds41_fast.h"
 #include "ds41_config.h"
+#include "ds41_dual_glp.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_kv_state.hpp"
@@ -32,6 +33,8 @@ struct MockReq {
     int32_t prefill_done = 0;
     bool cancelled = false;
     bool ignore_eos = false;
+    bool glp_active = false;
+    uint64_t cache_ns_id = ds41::glp::kStockCacheNamespaceId;
     bool stepped = false;
     ds41_prefix_info_t prefix{};
     ds41::CedKvStateMachine kv;
@@ -63,6 +66,7 @@ struct ds41_engine_t {
     uint16_t glp_steered_layers = 0u;
     uint64_t startup_digest = 0xD541121400000001ULL;
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
+    bool glp_rr_prefer_steered = false;
     std::mutex mu;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
@@ -214,6 +218,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
+                             DS41_CAP_PER_REQ_GLP |
                              DS41_CAP_GRAMMAR_MASK |
                              (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL);
@@ -283,8 +288,8 @@ ds41_status_t ds41_engine_prompt_logprobs(
     int32_t* out_next_token_id,
     float* out_next_logprob
 ) {
-    return ds41_engine_prompt_logprobs_cancellable(
-        engine, prompt_tokens, prompt_len, out_logprobs,
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
         out_next_token_id, out_next_logprob, nullptr, nullptr);
 }
 
@@ -298,7 +303,34 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
     ds41_cancel_check_fn should_cancel,
     void* cancel_user
 ) {
+    return ds41_engine_prompt_logprobs_ex(
+        engine, prompt_tokens, prompt_len, nullptr, out_logprobs,
+        out_next_token_id, out_next_logprob, should_cancel, cancel_user);
+}
+
+ds41_status_t ds41_engine_prompt_logprobs_ex(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+) {
     if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) return DS41_ERR_INVALID_ARG;
+    if (opts) {
+        if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
+        for (size_t i = 0u; i < sizeof(opts->reserved); ++i) {
+            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
+        }
+    }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const auto req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) return DS41_ERR_INVALID_ARG;
     const bool want_next = (out_next_token_id != nullptr || out_next_logprob != nullptr);
     const uint64_t max_len = engine->cfg.max_model_len ? static_cast<uint64_t>(engine->cfg.max_model_len)
                                                        : static_cast<uint64_t>(ds41::kMaxCtx);
@@ -314,14 +346,16 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
         std::lock_guard<std::mutex> lk(engine->mu);
         if (!engine->reqs.empty()) return DS41_ERR_ADMISSION;
         if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+        const float glp_lp_delta = req_glp.glp_active ? -0.11f : 0.0f;
+        const int32_t glp_tok_shift = req_glp.glp_active ? 17 : 0;
         out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
         for (size_t i = 1u; i < prompt_len; ++i) {
             if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
             const float bucket = static_cast<float>((prompt_tokens[i] & 63) + 1) * 0.05f;
-            out_logprobs[i] = -0.75f - bucket;
+            out_logprobs[i] = -0.75f - bucket + glp_lp_delta;
         }
-        if (out_next_token_id) *out_next_token_id = 32 + static_cast<int32_t>(prompt_len % 90u);
-        if (out_next_logprob) *out_next_logprob = -0.42f;
+        if (out_next_token_id) *out_next_token_id = 32 + static_cast<int32_t>((prompt_len + static_cast<size_t>(glp_tok_shift)) % 90u);
+        if (out_next_logprob) *out_next_logprob = -0.42f + glp_lp_delta;
         return DS41_OK;
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
@@ -345,6 +379,12 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
         }
     }
+    const bool engine_glp_active =
+        engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const auto req_glp = ds41::dual_glp::resolve_request_glp(
+        opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp_active, engine->cache_namespace_id);
+    if (!req_glp.valid) return DS41_ERR_INVALID_ARG;
+    const uint64_t req_ns_id = req_glp.cache_namespace_id;
     const char* sample_err = nullptr;
     if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
         return DS41_ERR_INVALID_ARG;
@@ -370,6 +410,8 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     MockReq r;
     r.params = *params;
     r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
+    r.glp_active = req_glp.glp_active;
+    r.cache_ns_id = req_ns_id;
     if (r.params.top_k < 0) r.params.top_k = 0;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
     r.sam.append_tokens(prompt_tokens, prompt_len);
@@ -383,7 +425,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         size_t lcp = 0;
         if (engine->cfg.reuse_exact && prompt_len > 0) {
             for (const auto& entry : engine->parked) {
-                if (entry.namespace_id != engine->cache_namespace_id || entry.salt_id != req_salt_id) continue;
+                if (entry.namespace_id != req_ns_id || entry.salt_id != req_salt_id) continue;
                 size_t cur = 0;
                 const size_t n = std::min(prompt_len, entry.prompt.size());
                 while (cur < n && entry.prompt[cur] == prompt_tokens[cur]) ++cur;
@@ -445,13 +487,13 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         if (out_cached_tokens) *out_cached_tokens = static_cast<uint32_t>(lcp);
         if (engine->cfg.reuse_exact && prompt_len > 0) {
             for (auto it = engine->parked.begin(); it != engine->parked.end(); ++it) {
-                if (it->namespace_id == engine->cache_namespace_id && it->salt_id == req_salt_id) {
+                if (it->namespace_id == req_ns_id && it->salt_id == req_salt_id) {
                     engine->parked.erase(it);
                     break;
                 }
             }
             MockPrefixEntry pe;
-            pe.namespace_id = engine->cache_namespace_id;
+            pe.namespace_id = req_ns_id;
             pe.salt_id = req_salt_id;
             pe.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
             pe.images = std::move(marks);
@@ -507,8 +549,24 @@ ds41_status_t ds41_engine_submit_images(
     ds41_image_ref_t* images,
     size_t num_images
 ) {
+    return ds41_engine_submit_images_ex(
+        engine, params, prompt_tokens, prompt_len, images, num_images, nullptr, nullptr);
+}
+
+ds41_status_t ds41_engine_submit_images_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
     try {
-        if (num_images == 0u) return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
+        if (num_images == 0u) {
+            return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
+        }
         if (!engine || !params || !prompt_tokens || !images) return DS41_ERR_INVALID_ARG;
         if (!engine->cfg.enable_vision) return DS41_ERR_INVALID_ARG;
         std::vector<ds41::vision::ImageSpanMeta> spans(num_images);
@@ -519,7 +577,7 @@ ds41_status_t ds41_engine_submit_images(
         if (!ds41::vision::validate_vl_image_spans(prompt_tokens, prompt_len, spans.data(), spans.size())) {
             return DS41_ERR_INVALID_ARG;
         }
-        return mock_submit(engine, params, prompt_tokens, prompt_len, images, num_images);
+        return mock_submit(engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
@@ -655,12 +713,22 @@ ds41_status_t ds41_engine_step_early(
         engine->metrics.prefix_cache_misses++;
     }
 
-    // 2. Confidence-scored row auction across decode-ready requests
-    std::vector<ds41::ActiveStreamBid> bids;
-    int32_t slot = 0;
+    // 2. Confidence-scored row auction across decode-ready requests (homogeneous GLP class per step)
+    std::vector<uint64_t> dec_ids;
     for (const auto& [id, r] : engine->reqs) {
         if (r.cancelled) continue;
         if (r.prefill_done < static_cast<int32_t>(r.prompt.size())) continue;
+        dec_ids.push_back(id);
+    }
+    std::sort(dec_ids.begin(), dec_ids.end());
+    (void)ds41::dual_glp::partition_homogeneous_glp_batch(
+        dec_ids,
+        [&](uint64_t id) noexcept { return engine->reqs.at(id).glp_active; },
+        engine->glp_rr_prefer_steered);
+    std::vector<ds41::ActiveStreamBid> bids;
+    int32_t slot = 0;
+    for (uint64_t id : dec_ids) {
+        const auto& r = engine->reqs.at(id);
         bids.push_back({id, slot++, 0.78f, 6, std::max(1, r.params.max_tokens - r.generated)});
     }
     auto allocs = ds41::allocate_rows_confidence_auction(bids, ds41::kMaxDecodeRowsV1);
@@ -763,8 +831,9 @@ ds41_status_t ds41_engine_step_early(
                 }
             }
         } else {
+            const int glp_shift = r.glp_active ? 17 : 0;
             for (int i = 0; i < kMockVocab; ++i) {
-                logits[i] = -2.0f + ((i == ((static_cast<int>(pos) % 90) + 32)) ? 6.0f : 0.0f);
+                logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
             }
             ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
             tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);

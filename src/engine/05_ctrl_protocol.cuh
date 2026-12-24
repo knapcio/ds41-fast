@@ -75,6 +75,8 @@ constexpr uint32_t kNvmeKvSpill = 1u;
 constexpr uint32_t kNvmeKvRestore = 2u;
 constexpr uint32_t kNvmeKvRetain = 3u;
 constexpr uint32_t kNvmeKvMaxSupersede = 4u;
+// WireNvmeKvCmd::reserved bit 0: record belongs to stock namespace (0ULL) on a GLP-enabled engine.
+constexpr uint32_t kNvmeKvFlagStockNs = 1u;
 struct WireNvmeKvCmd {
     uint32_t kind;
     int32_t  slot;
@@ -129,7 +131,9 @@ constexpr uint32_t kFwdFlagCompactPrefill        = 1u << 25;
 constexpr uint32_t kFwdFlagPairRun               = 1u << 26;
 // DS41_TP2_COLD_SHIELD: a cold_shield::Rows trailer ends the frame. The rank may cut rows off this verify pass, and all
 // ranks agree on the live rows behind it (Ds41Tp4Runtime::agree_cold_shield).
-constexpr uint32_t kFwdFlagColdShield            = 1u << 27;
+constexpr uint32_t kFwdFlagColdShield            = 1u << 28;
+// Per-request GLP dual-model control: run this forward with GLP OFF (0-ULP stock) on a GLP-loaded engine.
+constexpr uint32_t kFwdFlagGlpDisable            = 1u << 27;
 // DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
 // of a cold chunk of > 1024 rows (Ds41Tp4Runtime::set_next_force_prefill_class). No trailer.
 constexpr uint32_t kFwdFlagForcePrefillClass     = ds41::prefix_resume::kForwardFlagForcePrefillClass;
@@ -142,11 +146,13 @@ static_assert(kFwdFlagForcePrefillClass == (1u << 24) &&
               (kFwdFlagForcePrefillClass & (kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                             kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
                                             ds41::c1_pipe::kCommandMask | 31u)) == 0u);
-static_assert(((kFwdFlagCompactPrefill | kFwdFlagPairRun) &
+static_assert(((kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable) &
                (kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                 kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u &&
-              kFwdFlagCompactPrefill != kFwdFlagPairRun);
-static_assert((kFwdFlagColdShield & (kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagForcePrefillClass |
+              kFwdFlagCompactPrefill != kFwdFlagPairRun &&
+              kFwdFlagGlpDisable != kFwdFlagCompactPrefill &&
+              kFwdFlagGlpDisable != kFwdFlagPairRun);
+static_assert((kFwdFlagColdShield & (kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable | kFwdFlagForcePrefillClass |
                                      kFwdForcePrefillExcludes | kFwdFlagDisablePbCert | kFwdFlagInlineEngramLookahead |
                                      kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
