@@ -1233,12 +1233,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             // DS41_TP1_LAYER_MAJOR: the next chunks of a long prompt share the encoder reads of one offloading rank.
             // Only an idle prefill takes them, because the other requests wait for all chunks at once. Everything else,
-            // and a prompt that has no second chunk, runs below as before.
+            // and a prompt that has no second chunk, runs below as before. So does DS41_PREFILL_DIGEST, which hashes the
+            // state behind every chunk.
             ds41::tp1_lm::Group lm_group{};
             const int lm_subs = // 0 with more than one rank
                 engine->use_tp4_runtime ? engine->tp4_runtime.tp1_layer_major_subchunks(chunk) : 0;
             if (lm_subs >= 2 && chunk == engine->max_prefill_chunk && resident_decoders == 0 && !slice.active() &&
-                !was_resume_first && !r.grammar.active() && !engine->profile_ops_enabled &&
+                !slice.digest && !was_resume_first && !r.grammar.active() && !engine->profile_ops_enabled &&
                 !ds41::prefill_must_yield_after_chunk(pf_q, sl.request_id, pf_short_thresh, engine->prefill_order, chunk)) {
                 lm_group = ds41::tp1_lm::plan_group(rem_prompt_tokens, chunk, lm_subs);
                 if (vis_class(r.prefill_done, r.prefill_done + lm_group.rows())) lm_group = {};
@@ -1267,9 +1268,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M);
                 if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, chunk)) return DS41_ERR_INTERNAL;
-                // No lookahead for the chunk behind the group: it would start inside the group and hold up its reads.
-                engine->engram_store.start_prefetch_for_batch(
-                    slot_ids.data(), token_ids.data(), positions.data(), chunk, false, 0);
+                // The runtime starts all Engram reads of the group. No lookahead for the chunk behind it: that would start
+                // inside the group and hold up its reads.
                 ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
                 ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
                 if (is_final) {

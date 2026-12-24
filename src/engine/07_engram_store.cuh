@@ -1092,13 +1092,15 @@ public:
     // at t=0 (BEFORE broadcast_forward / embed / L0)! Strictly touches ONLY local NVMe/RAM
     // (zero RoCE calls -> zero race with hypercube_allreduce_f32!).
     // Idempotent: if an identical batch+split prefetch is already active, returns false without restarting.
+    // `only_li` = 0 or 1 reads the rows of L1 or L14 alone. A fetch of the other layer then reads its rows itself.
     bool start_prefetch_for_batch(
         const int32_t* slot_ids,
         const int32_t* token_ids,
         const int32_t* positions,
         int M,
         bool pingpong_ab_split = false,
-        int ma_tokens = 0
+        int ma_tokens = 0,
+        int only_li = -1
     ) {
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || M <= 0 || !slot_ids || !positions) {
             return false;
@@ -1106,10 +1108,12 @@ public:
         const bool valid_pp = pingpong_ab_split && (ma_tokens > 0) && (ma_tokens < M) &&
                               (ma_tokens % ds41::tp::sp_half_align(world_size_)) == 0;
         const int eff_ma = valid_pp ? ma_tokens : 0;
+        const auto wanted = [only_li](int li) noexcept { return only_li < 0 || only_li == li; };
 
         // Idempotent fast-path: outer caller (e.g. ds41_engine prefill before broadcast_forward)
         // may already have launched this exact batch+layout prefetch!
         if (pf_M_ == M && pf_pp_ab_split_ == valid_pp && pf_pp_ma_ == eff_ma &&
+            (!wanted(0) || pf_layer_[0].next_m0 >= 0) && (!wanted(1) || pf_layer_[1].next_m0 >= 0) &&
             static_cast<int>(batch_slots_.size()) == M &&
             static_cast<int>(batch_positions_.size()) == M &&
             std::memcmp(slot_ids, batch_slots_.data(), static_cast<size_t>(M) * sizeof(int32_t)) == 0 &&
@@ -1142,7 +1146,7 @@ public:
         // L1 overlaps Graph A (embed+L0) and L14 overlaps Graph B (L1..L13)!
         const bool fuse_decode =
             parse_fuse_decode_allowed() &&
-            (M <= 96) &&
+            (M <= 96) && only_li < 0 &&
             layers_[0].active && layers_[1].active &&
             layers_[0].reader && layers_[1].reader &&
             layers_[0].is_packed4k && layers_[1].is_packed4k;
@@ -1255,7 +1259,8 @@ public:
                 pf_l1_roce_done_ = false;
                 for (int li = 0; li < 2; ++li) {
                     pf_layer_[li] = PrefetchLayerState{};
-                    pf_layer_active_[li] = true;
+                    if (!wanted(li)) pf_layer_[li].next_m0 = -1; // matches_prefetched_chunk() says no
+                    pf_layer_active_[li] = wanted(li);
                 }
                 pf_cancel_.store(false, std::memory_order_release);
                 p32k_c1_armed_ = false;
@@ -1708,6 +1713,18 @@ public:
                 h_slot_ids, h_token_ids, h_positions, M, pingpong_ab_split, ma_tokens);
             // When an outer engine scope (e.g. prompt_logprobs non-blocking abort guard) already
             // owns batch cleanup, keep ownership solely in the outer guard across layout fallbacks!
+            return started && !this->outer_prefetch_owner_;
+        };
+        prov.start_prefetch_layer = [this](
+            int layer_id,
+            const int32_t* h_slot_ids,
+            const int32_t* h_token_ids,
+            const int32_t* h_positions,
+            int M
+        ) -> bool {
+            const bool started = this->start_prefetch_for_batch(
+                h_slot_ids, h_token_ids, h_positions, M, /*pingpong_ab_split=*/false, /*ma_tokens=*/0,
+                layer_id == ds41::kEngramLayers[0] ? 0 : 1);
             return started && !this->outer_prefetch_owner_;
         };
         prov.start_prefetch_paired = [this](

@@ -2287,6 +2287,14 @@ struct EngramRuntimeProvider {
         bool pingpong_ab_split,
         int ma_tokens
     )> start_prefetch;
+    // The rows of one Engram layer alone, for a pass that runs this layer for several batches in a row.
+    std::function<bool(
+        int layer_id,
+        const int32_t* h_slot_ids,
+        const int32_t* h_token_ids,
+        const int32_t* h_positions,
+        int M
+    )> start_prefetch_layer;
     std::function<bool(
         const int32_t* h_slot_ids,
         const int32_t* h_token_ids,

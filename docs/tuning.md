@@ -243,7 +243,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | value | Two nodes: most experts read ahead per layer from NVMe during decode, guessed from past requests, `0` = off ([tp2.md](tp2.md#settings--tuning)). One node: default `0`. Not used while `DS41_OFFLOAD_ROUTER_PRED` is on |
 | `DS41_TP2_PREFILL_TMA` | `1` | on | One and two nodes: tensor-core kernels for the expert waves of a prefill chunk of 4,096 rows or more, `0` = scalar kernels with the same output bits. Not yet run on one node ([tp2.md](tp2.md#how-tp2-native-lossless-works)) |
 | `DS41_TP1_LAYER_MAJOR` | `1` | on | One node, NVMe expert offload: several chunks of a long cold prompt go through layers 0 to 19 together and share one read of the cold experts per layer. Each chunk keeps its rows and kernels, so the output has the same bits; `0` = chunk by chunk. Their buffers borrow resident expert slots of layers 35 to 39 until layer 20 starts, and the experts from those slots load again when they are needed. Prompts of one chunk run as before, and so do prompts next to a request that is generating, with images, or with a grammar. Other node counts ignore it. Host-tested, not yet run or timed on a GPU |
-| `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` | `4` | value | Most chunks per read, `2` to `8`: `4` = 32K tokens and `8` = 64K with chunks of 8K. They borrow about 1.8 GiB of expert slots at `4` and 3.9 GiB at `8`; if the layers cannot lend that much, fewer chunks go together. New requests wait until all chunks of a read are done |
+| `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` | `4` | value | Most chunks per read, `2` to `8`: `4` = 64K tokens with chunks of 16K, or 32K with chunks of 8K. Four chunks borrow about 3.6 GiB of expert slots at 16K and 1.8 GiB at 8K; if the layers cannot lend that much, fewer chunks go together, for example 5 instead of `8` chunks of 16K with 130 slots per layer. New requests wait until all chunks of a read are done |
 | `DS41_TP2_PROFILE_NVME` | `0` | test only | TP2 NVMe proxy and prefill sweep timing summary |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |
@@ -507,7 +507,7 @@ When no long prompt is waiting, tokens are sent at once, as without this feature
 | `DS41_PREFILL_SLICE_LOG` | `0` | `1` logs one `[ds41_slice]` line per sliced chunk. |
 | `DS41_PREFILL_SLICE_FORCE` | `0` | Tests: fixed cut mask (bit L = suspend before layer L, layers 2..20, `0x1FFFFC` = all), also without decoding streams. |
 | `DS41_PREFILL_SLICE_TEST` | `0` | Tests, set on all ranks: `1` verifies that all live state is unchanged after every resume, including the rows that stay in place; `2` parks everything, overwrites the scratch and restores it, which finds state missing from the live set; `3` both. Use `1` and `2` in separate runs: `2` disables the in-place rows that `1` is meant to check. Slow. |
-| `DS41_PREFILL_DIGEST` | `0` | Tests, set on all ranks: logs a `[ds41_digest]` checksum of the KV pages, rings and last hidden state after every single-prompt prefill chunk. Slow. |
+| `DS41_PREFILL_DIGEST` | `0` | Tests, set on all ranks: logs a `[ds41_digest]` checksum of the KV pages, rings and last hidden state after every single-prompt prefill chunk. On one node it turns `DS41_TP1_LAYER_MAJOR` off. Slow. |
 
 ### Server API
 

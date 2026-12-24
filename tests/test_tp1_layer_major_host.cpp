@@ -89,6 +89,7 @@ namespace {
 
 constexpr int kChunk = 2688; // more than the decoder tail, and quick
 constexpr int kTotalMax = 40000;
+constexpr int kPromptSlot = 3; // not 0, which is what fresh memory holds
 constexpr int H = ds41::kHiddenSize;
 constexpr std::array<int, 12> kCols{0, 1, 31, 32, 63, 1023, 1024, 2559, 2560, 4095, 5088, 5119};
 
@@ -331,14 +332,20 @@ public:
         const int src = layer < 2 ? -1 : layer < 8 ? 0 : layer < 14 ? 1 : layer < 20 ? 2 : 3;
         const int ratio = src < 0 ? 0 : kKvCompressRatios[src];
         if (src >= 0) topk_phys_resolved_src_ = src, topk_owner_ = h_pos[0];
+        const std::vector<int32_t> want_slots(h_slots, h_slots + M);
         std::vector<uint32_t> engram;
         if (is_engram_layer(layer)) {
+            // A chunk of a group finds its rows in the prefetch buffers, never on the path without a prefetch.
+            if (tp1_lm_frame_ != nullptr && engram_.start_prefetch_layer) {
+                CHECK(engram_ahead == (std::array<int, 3>{layer, h_pos[0], M}));
+                engram_ahead = {};
+            }
             for (int r = 0; r < M; ++r) engram.push_back(mix(uint32_t(h_tokens[r]), uint32_t(h_pos[r] * 64 + layer)));
         }
         enqueue(stream_, [=, h4_b = d_h4_b_, topk = d_comp_topk_, topk_n = d_comp_topk_n_, eids = d_router_eids_,
                           rw = d_router_rw_, post = d_hc_post_, comb = d_hc_comb_, slots = d_slot_ids_, pos = d_positions_,
                           shared = d_shared_out_] {
-            CHECK(slots[0] == 0 && slots[M - 1] == 0 && h_slots != nullptr);
+            CHECK(std::equal(want_slots.begin(), want_slots.end(), slots)); // the ids of this chunk were uploaded
             if (!engram.empty()) {
                 each_probe(M, [&](int r) { h4[size_t(r) * kHcMult * H].bits ^= uint16_t(engram[size_t(r)]); });
             }
@@ -460,7 +467,10 @@ public:
             for (int i = 0; i < chunks[s].n_act; ++i) active[size_t(chunks[s].active_exp[size_t(i)])] = true;
         }
         CHECK(rows <= tp2_sweep_max_rows());
-        const auto plan = tp2_wave_lm::plan_ascending_eid_waves(resident, active, int(tp2_prefill_bank_slots_), bulk);
+        // Without a bank the real runtime runs a single chunk another way, which gives the same sums.
+        CHECK(n == 1 || tp2_prefill_bank_slots_ > 0u);
+        const int  bank = tp2_prefill_bank_slots_ > 0u ? int(tp2_prefill_bank_slots_) : 24;
+        const auto plan = tp2_wave_lm::plan_ascending_eid_waves(resident, active, bank, bulk);
         CHECK(plan.valid);
         cold_reads[size_t(layer)] += plan.total_cold_to_fetch;
         if (prestream_valid && prestream_layer == layer) prestream_valid = false;
@@ -579,8 +589,7 @@ public:
     } kv_pool_;
     struct {
         std::function<void(const int32_t*, int, bool)> stall_pass;
-        std::function<bool(const int32_t*, const int32_t*, const int32_t*, int, bool, int)> start_prefetch;
-        std::function<void(bool, bool, bool)> arm_async_prefill_roce;
+        std::function<bool(int, const int32_t*, const int32_t*, const int32_t*, int)> start_prefetch_layer;
         std::function<void()> finish_prefetch;
     } engram_;
     // The proxy without its thread. The real one is tested below.
@@ -602,6 +611,7 @@ public:
 
     KvState kv;
     std::array<int, kNumLayers> sweeps{}, cold_reads{};
+    std::array<int, 3> engram_ahead{}; // layer, first position and rows of the Engram rows in the prefetch buffers
     int  forwards = 0, quiesced = 0, wasted_prestreams = 0, fail_at_layer = -1, glp_layer = -1, prestream_layer = -1, topk_owner_ = -1;
     bool prestream_valid = false, nvme_faulted = false, quarantined = false, sp_world = false, refuse_loan = false;
 
@@ -753,9 +763,9 @@ std::array<uint32_t, ds41::kNumLayers> lendable_of_default_pool() {
 void test_loan_plan() {
     CHECK(lm::lendable_slots(130u, 0u) == 65u && lm::lendable_slots(130u, 100u) == 30u && lm::lendable_slots(10u, 12u) == 0u);
     const auto lendable = lendable_of_default_pool();
-    for (int frames = 2; frames <= 8; ++frames) {
-        const lm::Loan loan = lm::plan_loan(frames, 8192, Runtime::kSlot, lendable);
-        CHECK(loan.frames == frames && loan.rows == 8192);
+    const auto check = [](const lm::Loan& loan, int frames, int rows, uint64_t slot,
+                          const std::array<uint32_t, ds41::kNumLayers>& lendable) {
+        CHECK(loan.frames == frames && loan.rows == rows);
         // No two buffers overlap, all are aligned and inside the slots of their layer.
         struct Span { int layer; size_t from, to; };
         std::vector<Span> spans;
@@ -766,8 +776,8 @@ void test_loan_plan() {
                 CHECK((p.layer >= 0) == lm::borrowed(f, b));
                 if (p.layer < 0) continue;
                 CHECK(p.layer >= lm::kFirstLender && p.layer < ds41::kNumLayers && p.offset % lm::kBufferAlign == 0u);
-                const Span s{p.layer, p.offset, p.offset + lm::buffer_bytes(b, 8192)};
-                CHECK(s.to <= loan.slots[size_t(p.layer)] * Runtime::kSlot);
+                const Span s{p.layer, p.offset, p.offset + lm::buffer_bytes(b, rows)};
+                CHECK(s.to <= loan.slots[size_t(p.layer)] * slot);
                 for (const Span& o : spans) CHECK(o.layer != s.layer || o.to <= s.from || s.to <= o.from);
                 spans.push_back(s);
                 bytes += s.to - s.from;
@@ -777,10 +787,24 @@ void test_loan_plan() {
             CHECK(loan.slots[size_t(l)] <= lendable[size_t(l)]);
             CHECK(l >= lm::kFirstLender || loan.slots[size_t(l)] == 0u);
         }
-        CHECK(loan.total_slots() * Runtime::kSlot >= bytes);
-        std::printf("  %d x 8192 rows: %6.1f MiB in %3u slots, L35..L39 = %u/%u/%u/%u/%u\n", frames, double(bytes) / 1048576.0,
+        CHECK(loan.total_slots() * slot >= bytes);
+        std::printf("  %d x %5d rows: %6.1f MiB in %3u slots, L35..L39 = %u/%u/%u/%u/%u\n", frames, rows, double(bytes) / 1048576.0,
                     loan.total_slots(), loan.slots[35], loan.slots[36], loan.slots[37], loan.slots[38], loan.slots[39]);
+    };
+    for (int frames = 2; frames <= 8; ++frames) {
+        check(lm::plan_loan(frames, 8192, Runtime::kSlot, lendable), frames, 8192, Runtime::kSlot, lendable);
     }
+    // Chunks of 16K, the default: four of them, 64K rows per sweep, fit with raw and with compact slots. With fewer
+    // slots the group gets smaller, and eight chunks never fit.
+    for (const uint64_t slot : {Runtime::kSlot, uint64_t{18100224}}) {
+        for (const auto& [cap, four, eight] : {std::array<int, 3>{80, 3, 3}, {100, 4, 4}, {123, 4, 5}, {139, 4, 5}}) {
+            std::array<uint32_t, ds41::kNumLayers> n{};
+            for (int l = lm::kFirstLender; l < ds41::kNumLayers; ++l) n[size_t(l)] = lm::lendable_slots(uint32_t(cap), 0u);
+            check(lm::plan_largest_loan(4, 16384, slot, n), four, 16384, slot, n);
+            check(lm::plan_largest_loan(8, 16384, slot, n), eight, 16384, slot, n);
+        }
+    }
+    CHECK(lm::plan_group(65536, 16384, 4).rows() == 65536 && lm::plan_group(65536, 16384, 3).count == 3);
     // Less room gives fewer chunks, and none below two.
     auto tight = lendable;
     CHECK(lm::plan_largest_loan(4, 8192, Runtime::kSlot, tight).frames == 4);
@@ -896,13 +920,17 @@ struct Result {
     int      loans = 0, wasted = 0;
 };
 
+int32_t token_at(int pos) { return int32_t(mix(uint32_t(pos), 4242u) >> 8); }
+
 // The prefill loop of the engine: rows [from, total) of a prompt, groups of at most `subs` chunks.
 Result run(int from, int total, int subs, const std::function<void(Runtime&)>& change = {}) {
     Runtime rt(subs);
     if (change) change(rt);
-    int prefetched = 0, finished = 0;
-    rt.engram_.start_prefetch = [&](const int32_t*, const int32_t*, const int32_t*, int rows, bool, int) {
-        CHECK(rows == kChunk);
+    int prefetched = 0, wanted = 0, finished = 0;
+    rt.engram_.start_prefetch_layer = [&](int layer, const int32_t* s, const int32_t* t, const int32_t* p, int rows) {
+        CHECK(rt.engram_ahead == (std::array<int, 3>{})); // the rows before are on the GPU, so the buffers are free
+        CHECK(s[rows - 1] == kPromptSlot && t[rows - 1] == token_at(p[rows - 1]));
+        rt.engram_ahead = {layer, p[0], rows};
         return ++prefetched > 0;
     };
     rt.engram_.finish_prefetch = [&] { ++finished; };
@@ -912,13 +940,14 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
         const lm::Group g = lm::plan_group(total - at, kChunk, rt.tp1_layer_major_subchunks(kChunk));
         CHECK(subs != 0 || g.count == 0);
         const int M = g.count > 0 ? g.rows() : std::min(kChunk, total - at);
-        std::vector<int32_t> slots(size_t(M), 0), tokens(static_cast<size_t>(M)), pos(static_cast<size_t>(M));
+        std::vector<int32_t> slots(size_t(M), kPromptSlot), tokens(static_cast<size_t>(M)), pos(static_cast<size_t>(M));
         for (int m = 0; m < M; ++m) {
             pos[size_t(m)]    = at + m;
-            tokens[size_t(m)] = int32_t(mix(uint32_t(at + m), 4242u) >> 8);
+            tokens[size_t(m)] = token_at(at + m);
         }
         out.skip_lm_head          = at + M < total;
         out.lm_head_last_row_only = !out.skip_lm_head;
+        const int loans = rt.tp2_proxy_.loans;
         const bool ok = g.count > 0
             ? rt.forward_tokens_tp1_layer_major(slots.data(), tokens.data(), pos.data(), g, nullptr, &out, &err, uint32_t(total))
             : rt.forward_tokens(slots.data(), tokens.data(), pos.data(), M, nullptr, &out, nullptr, nullptr, &err, uint32_t(total));
@@ -928,9 +957,11 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
         for (auto* v : {&slots, &tokens, &pos}) std::fill(v->begin(), v->end(), -1);
         for (int l = 0; l < ds41::kNumLayers; ++l) CHECK(rt.lends(l) == 0u);
         CHECK(!rt.forward_is_prefill_ && rt.inline_win_p0_ == -1 && rt.tp1_lm_frame_ == nullptr);
+        if (rt.tp2_proxy_.loans > loans) wanted += ds41::kNumEngramLayers * g.count; // the group shared its sweeps
+        CHECK(prefetched == wanted);
         at += M;
     }
-    CHECK(cudaStreamSynchronize(rt.stream_) == cudaSuccess && prefetched == finished);
+    CHECK(cudaStreamSynchronize(rt.stream_) == cudaSuccess && finished == rt.tp2_proxy_.loans);
     CHECK(rt.kv_pool_.resets == 0 && !rt.nvme_faulted && !rt.quarantined);
     Result r;
     r.kv        = std::move(rt.kv);
@@ -991,7 +1022,8 @@ void test_fallbacks() {
         {"resume", [](Runtime& r) { r.kv_pool_.armed = 1; }},
         {"image", [](Runtime& r) { r.vision_enabled_ = r.pending_vision_class_ = true; }},
         {"class", [](Runtime& r) { r.pending_force_prefill_class_ = true; }},
-        {"bank", [](Runtime& r) { r.tp2_prefill_bank_slots_ = 24; r.refuse_loan = true; }},
+        {"bank", [](Runtime& r) { r.tp2_prefill_bank_slots_ = 0; }},
+        {"loan", [](Runtime& r) { r.refuse_loan = true; }},
     };
     for (const auto& [name, change] : cases) {
         const Result r = run(0, total, 4, change);
