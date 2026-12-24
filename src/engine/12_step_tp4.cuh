@@ -2447,10 +2447,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->draft_dyn_enabled && use_spec_dspark && !use_spec_eagle3 &&
             (engine->spec_k >= 5) && (engine->draft_max_k > base_spec_k_cap) &&
             (binv_exact_bv_step || elig_ids.size() <= 2u);
-        // Draft limit of the governor. One request with confidence-pruned drafts may go deeper than its plan.
+        // Draft limit of the governor. One sampled request with confidence-pruned drafts may go deeper than its plan.
+        // At T=0 it keeps the plan: deeper drafts measured 17 % slower there on structured text.
+        const bool lone_sampled = elig_ids.size() == 1u && engine->reqs.at(elig_ids[0]).params.temperature > 0.0f;
         const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(
             tp2_k_dec, engine->tp2_dynamic_k.split_row_limit(),
-            tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step &&
+            tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step && lone_sampled &&
                 engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&
                 engine->tp4_runtime.gumbel_top8_active());
         auto& slot_k_caps = dsc.slot_k_caps;

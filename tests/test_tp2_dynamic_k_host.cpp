@@ -848,10 +848,13 @@ void test_engine_wiring_contracts() {
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
-    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step &&\n"
+    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step && lone_sampled &&\n"
                                    "                engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&\n"
                                    "                engine->tp4_runtime.gumbel_top8_active());");
     const size_t clamp_at = e12.find("if (cap > tp2_k_cap) cap = tp2_k_cap;");
+    // Only at T > 0: greedy requests lost accepted tokens with deeper drafts
+    CHECK(e12.find("const bool lone_sampled = elig_ids.size() == 1u && "
+                   "engine->reqs.at(elig_ids[0]).params.temperature > 0.0f;") != std::string::npos);
     CHECK(lone_at != std::string::npos && gate_at != std::string::npos && lone_at < gate_at);
     CHECK(clamp_at != std::string::npos && gate_at < clamp_at);
     CHECK(e12.find("tp2_k_cap = static_cast<int>(tp2_k_dec.chosen_k)") == std::string::npos);
