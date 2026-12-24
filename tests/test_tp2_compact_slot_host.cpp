@@ -8,6 +8,7 @@
 //   5. Boot check over an experts file, and boot preload into compact slots
 //   6. Promotion: host mirror of the GPU kernel, and the NVMe proxy end to end, with prefill seeds
 //   7. avg_cap gained at equal RAM
+//   8. Compact experts files: converter, packer, header checks, and the engine reading one
 // ============================================================================
 
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
@@ -21,10 +22,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -61,13 +66,15 @@ void test_layout_and_refs(const CompactSlotLayout& l) {
         CHECK(l.pool_bytes == 114176u && l.scale_rows() == 14848u);
         CHECK(l.pool_bytes >= 108u * 1024u && l.pool_bytes > 94104u); // L39 E7 needs 47,196 + 46,908 B
     }
-    CHECK(l.off_s1 + l.scale_bytes() == l.stride_bytes);
+    CHECK(l.off_s1 + l.scale_bytes() == l.off_w2 && l.off_w2 + g.w2_bytes == l.stride_bytes);
     // The parts do not overlap and all fit.
-    CHECK(l.off_w1 == 0u && l.off_w3 == g.w1_bytes && l.off_w2 == l.off_w3 + g.w3_bytes && l.off_s1 == l.off_w2 + g.w2_bytes);
+    CHECK(l.off_w1 == 0u && l.off_w3 == g.w1_bytes && l.off_s1 == l.off_w3 + g.w3_bytes);
+    // Both blocks of a compact blob are whole pages: the drive reads nothing else.
+    CHECK(l.off_w2 % kPageBytes == 0ULL && g.w2_bytes % kPageBytes == 0ULL);
     CHECK(l.off_s1 + uint64_t(l.rows_w13) * kPackedRowBytesW13 <= l.off_s3);
     CHECK(l.off_s3 + uint64_t(l.rows_w13) * kPackedRowBytesW13 <= l.off_s2);
     CHECK(l.off_s2 + uint64_t(l.rows_w2) * kPackedRowBytesW2 <= l.off_wide);
-    CHECK(l.off_wide + l.pool_bytes == l.stride_bytes);
+    CHECK(l.off_wide + l.pool_bytes == l.off_w2);
     CHECK(uint64_t(l.rows_w2) * kScaleBlksW2 == g.s2_bytes && uint64_t(l.rows_w13) * kScaleBlksW13 == g.s1_bytes);
     CHECK(s13_to_wide_rows(g.inter_per_rank, true) == l.off_wide - l.off_s1);
     CHECK(s13_to_wide_rows(g.inter_per_rank, false) == l.off_wide - l.off_s3);
@@ -113,6 +120,16 @@ void test_layout_and_refs(const CompactSlotLayout& l) {
     CHECK(slot_ref_is_compact(pb.resident_slot_ptr(3u, 2u)));
     CHECK(pb.resident_slot_ptr(4u, 0u) == nullptr); // no slab: null, not a tagged null
     CHECK(pb.demand_staging_ptr(2u) == mem + 2u * raw);
+    // A compact file: every slot is compact, whatever the pool says.
+    for (const bool resident_compact : {true, false}) {
+        pb.resident_compact = resident_compact;
+        pb.slot_bytes       = l.stride_bytes;
+        CHECK(pb.blob_compact() && pb.resident_slot_stride() == l.stride_bytes);
+        CHECK(pb.resident_slot_ptr(3u, 2u) == make_slot_ref(mem + 2u * l.stride_bytes, true));
+        CHECK(pb.demand_staging_ptr(2u) == make_slot_ref(mem + 2u * l.stride_bytes, true));
+        CHECK(pb.resident_slot_ptr(4u, 0u) == nullptr);
+    }
+    pb.resident_compact = true;
     pb.slot_bytes = raw - 65536u; // a slot size without a compact layout
     CHECK(pb.resident_slot_stride() == 0ULL);
 }
@@ -314,7 +331,7 @@ Blob blob_with_wide_rows(const Blob& flat, uint32_t n1, uint32_t n3, uint32_t n2
 // The GPU promotion kernel: threads take rows in stripes and reserve pool room from one counter as they arrive.
 bool pack_like_gpu(const Blob& blob, SlotMem& slot, uint32_t n_threads, uint32_t seed) {
     const CompactSlotLayout& l = slot.l;
-    std::memcpy(slot.base(), blob.data(), static_cast<size_t>(l.off_w2));
+    std::memcpy(slot.base(), blob.data(), static_cast<size_t>(l.off_s1));
     std::memcpy(slot.base() + l.off_w2, blob.data() + l.raw.off_w2, static_cast<size_t>(l.raw.w2_bytes));
     std::vector<uint32_t> order(l.scale_rows());
     std::iota(order.begin(), order.end(), 0u);
@@ -421,16 +438,33 @@ void test_boot_check(const CompactSlotLayout& l) {
 
 void test_preload_and_proxy(const CompactSlotLayout& l) {
     const Ds41ExpbIndex idx = make_full_index(l);
+    const Ds41ExpbIndex compact_idx = make_full_index(l, true);
     SimPool::Options opt{};
     opt.layout = l;
-    uint64_t digest[2] = {0ULL, 0ULL};
-    for (const bool compact : {false, true}) {
+    uint64_t digest[3] = {0ULL, 0ULL, 0ULL};
+    for (const int form : {0, 1, 2}) { // raw file and slots, raw file and compact slots, compact file
+        const bool compact = form != 0;
+        opt.compact_file   = form == 2;
         SimPool pool(compact, opt);
+        const uint64_t blob_bytes = pool.backing.slot_bytes;
+        const uint64_t w13_bytes  = opt.compact_file ? l.off_w2 : l.raw.off_w2;
+        // Every read stays inside one block of one expert.
+        pool.file.on_read = [&](uint64_t off, uint32_t len) {
+            if (off < kTmaAlignBytes) return; // pad read of the header page
+            const uint64_t in = (off - kTmaAlignBytes) % blob_bytes;
+            CHECK(in + len <= blob_bytes && off % kPageBytes == 0u && len % kPageBytes == 0u);
+        };
         auto table = std::make_unique<Tp2SplitSlotTable>();
         Tp2ExpertCacheDir cache;
         std::string err;
-        CHECK(sa::preload_mode_a_residency_from_expb(idx, pool.caps(), 4096u, pool.engine, pool.backing, *table,
-                                                     cache, digest[compact], host_copy, &err));
+        CHECK(sa::preload_mode_a_residency_from_expb(opt.compact_file ? compact_idx : idx, pool.caps(), 4096u, pool.engine,
+                                                     pool.backing, *table, cache, digest[form], host_copy, &err));
+        // From here on W1/W3 and W2 are blocks of their own.
+        pool.file.on_read = [&](uint64_t off, uint32_t len) {
+            if (off < kTmaAlignBytes) return;
+            const uint64_t in = (off - kTmaAlignBytes) % blob_bytes;
+            CHECK(in + len <= (in < w13_bytes ? w13_bytes : blob_bytes));
+        };
         const uint32_t L = SimPool::kLayer;
         for (uint16_t e = 0u; e < SimPool::kCap; ++e) {
             const uint8_t* ref = table->load_hot_ptr_acquire(L, e);
@@ -456,8 +490,10 @@ void test_preload_and_proxy(const CompactSlotLayout& l) {
             CHECK(slot_matches_blob(ref, pool.file.of(L, e)));
         }
         for (uint32_t i = 0u; i < 2u; ++i) {
-            CHECK(!slot_ref_is_compact(db.out_promotions[i].src_staging_ptr));
-            CHECK(reinterpret_cast<uintptr_t>(db.out_promotions[i].src_staging_ptr) % kPageBytes == 0u);
+            const uint8_t* const src = db.out_promotions[i].src_staging_ptr;
+            CHECK(slot_ref_is_compact(src) == opt.compact_file);
+            CHECK(reinterpret_cast<uintptr_t>(slot_ref_address(src)) % kPageBytes == 0u);
+            CHECK(slot_matches_blob(src, pool.file.of(L, cold[i])) || slot_matches_blob(src, pool.file.of(L, cold[1u - i])));
         }
         // Residents that were not evicted are untouched.
         uint32_t kept = 0u;
@@ -476,7 +512,7 @@ void test_preload_and_proxy(const CompactSlotLayout& l) {
         std::vector<PrefillAdmitEntry> seeds;
         CHECK(cache.layer(L).plan_post_prefill_admit(hist, 2u, seeds) && seeds.size() == 2u);
         CHECK(proxy.admit_prefill_expert(seeds[0], [&](uint8_t* dst) {
-            const Blob& bank = pool.file.of(L, 77u);
+            const Blob& bank = pool.file.stored_of(L, 77u);
             return slot_ref_is_compact(dst) == compact && write_resident_slot(dst, bank.data(), bank.size(), host_copy);
         }));
         const uint8_t* const seeded = table->load_hot_ptr_acquire(L, 77u);
@@ -495,8 +531,11 @@ void test_preload_and_proxy(const CompactSlotLayout& l) {
     }
     // Ranks that disagree on the slot layout fail the startup agreement.
     CHECK(digest[0] != 0ULL && digest[1] != 0ULL && digest[0] != digest[1]);
+    // So do ranks of which only one has a compact file.
+    CHECK(digest[2] != 0ULL && digest[2] != digest[0] && digest[2] != digest[1]);
 
-    // Mode B slots are NVMe targets: a compact Mode B pool is refused.
+    // Mode B slots are NVMe targets: a compact Mode B pool over a raw file is refused.
+    opt.compact_file = false;
     Tp2ExpertCacheConfig ccfg{};
     Tp2ExpertCacheDir cache;
     CHECK(cache.init(ccfg));
@@ -507,6 +546,143 @@ void test_preload_and_proxy(const CompactSlotLayout& l) {
     Tp2NvmeProxy proxy;
     CHECK(!proxy.init(Tp2NvmeProxyConfig{}, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing,
                       table.get()));
+}
+
+// The packer, the converter and `write_resident_slot` make the same bytes, and a compact blob is a compact slot.
+void test_compact_blob(const CompactSlotLayout& l) {
+    const Blob raw = make_blob(53u, l), blob = compact_blob(raw);
+    CHECK(blob.size() == l.stride_bytes && slot_matches_blob(make_slot_ref(const_cast<uint8_t*>(blob.data()), true), raw));
+    SlotMem slot(l);
+    for (const bool tagged : {false, true}) { // the source may be a plain address or a slot reference
+        std::memset(slot.base(), 0xA5, static_cast<size_t>(l.stride_bytes));
+        const uint8_t* const src = tagged ? make_slot_ref(const_cast<uint8_t*>(blob.data()), true) : blob.data();
+        CHECK(write_resident_slot(slot.ref(), src, blob.size(), host_copy) && slot.guard_ok());
+        CHECK(std::memcmp(slot.base(), blob.data(), blob.size()) == 0);
+    }
+    // In two parts, each from its own block only.
+    Blob first(blob.size(), 0x5Au), second(blob.size(), 0xA5u);
+    std::memcpy(first.data(), blob.data(), static_cast<size_t>(l.off_w2));
+    std::memcpy(second.data() + l.off_w2, blob.data() + l.off_w2, static_cast<size_t>(l.raw.w2_bytes));
+    std::memset(slot.base(), 0xA5, static_cast<size_t>(l.stride_bytes));
+    uint32_t used = 0u;
+    CHECK(write_resident_slot_part(slot.ref(), first.data(), first.size(), SlotPart::kW13, used));
+    CHECK(slot.base()[l.off_w2] == 0xA5u && slot.base()[l.stride_bytes - 1u] == 0xA5u);
+    CHECK(write_resident_slot_part(slot.ref(), second.data(), second.size(), SlotPart::kW2, used) && used == 0u);
+    CHECK(std::memcmp(slot.base(), blob.data(), blob.size()) == 0 && slot.guard_ok());
+    // A compact blob never goes into a raw slot.
+    CHECK(!write_resident_slot(slot.base(), blob.data(), blob.size(), host_copy));
+}
+
+std::string file_bytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    CHECK(f.good());
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+// A compact experts file: the converter, the packer and the C++ writer make the same file, and the engine takes it.
+void test_experts_file(const CompactSlotLayout& l) {
+    char dir_buf[] = "/tmp/ds41_compact_file_XXXXXX";
+    CHECK(::mkdtemp(dir_buf) != nullptr);
+    const std::string dir = dir_buf, src = dir + "/src", out = dir + "/out";
+    const std::string name = "/rank0.experts.bin";
+    CHECK(::mkdir(src.c_str(), 0755) == 0);
+    std::ofstream(src + "/pack_manifest.json") << "{}";
+
+    const uint32_t world = 2u / l.w2_split, inter = static_cast<uint32_t>(l.raw.inter_per_rank);
+    constexpr uint32_t kLayers = 2u, kPer = 3u;
+    const std::vector<std::vector<uint16_t>> order = {{2u, 0u, 1u}, {0u, 2u, 1u}};
+    uint8_t ckpt[32];
+    std::memset(ckpt, 0x3C, sizeof(ckpt));
+    std::vector<Blob> raw;
+    for (uint32_t i = 0u; i < kLayers * kPer; ++i) raw.push_back(make_blob(900u + i, l));
+    std::string err;
+    const auto write = [&](const std::string& path, bool compact) {
+        return write_expb_file_atomic(
+            path, 0u, world, kLayers, kPer, kExpbTp2HiddenSize, inter, ckpt, order,
+            [&](uint32_t layer, uint32_t eid, uint8_t* dst, size_t bytes) {
+                const Blob& b = raw[layer * kPer + eid];
+                if (compact) {
+                    const Blob c = compact_blob(b);
+                    CHECK(bytes == c.size());
+                    std::memcpy(dst, c.data(), bytes);
+                } else {
+                    std::memcpy(dst, b.data(), bytes);
+                }
+            },
+            true, &err, compact);
+    };
+    CHECK(write(src + name, false) && write(dir + "/want.bin", true));
+    const std::string before = file_bytes(src + name);
+    const auto convert = [&] {
+        return std::system(("python3 -B pack/compact_experts.py --jobs 2 " + src + " " + out + " > " + dir + "/log 2>&1").c_str());
+    };
+    if (convert() != 0) {
+        std::fprintf(stderr, "%s\n", file_bytes(dir + "/log").c_str());
+        CHECK(false);
+    }
+    const std::string want = file_bytes(dir + "/want.bin");
+    CHECK(file_bytes(out + name) == want && file_bytes(src + name) == before);
+    CHECK(file_bytes(out + "/pack_manifest.json") == "{}" && ::access((out + name + ".partial").c_str(), F_OK) != 0);
+    CHECK(convert() != 0 && file_bytes(out + name) == want); // never writes over a file
+
+    // The packer, whose tensors come in any order.
+    {
+        std::ofstream py(dir + "/pack.py");
+        py << "import sys, random\nsys.path.insert(0, 'pack')\nimport pack_model_1214 as pm\n"
+              "from compact_experts import ExpertsFile, _part\n"
+              "src, out = sys.argv[1:]\ns = ExpertsFile(src)\ndata = open(src, 'rb').read()\n"
+              "order = {l: [e[1] for e in s.entries if e[0] == l] for l in (0, 1)}\n"
+              "w = pm.SplitExpertsBinWriter(out, s.rank, s.world_size, [0, 1], order, s.hidden, s.inter,\n"
+              "                             s.checkpoint_sha, s.order_sha, True, compact=True)\n"
+              "parts = [(e, p, k) for e in s.entries for p in ('w1', 'w2', 'w3') for k in ('weight', 'scale')]\n"
+              "random.Random(5).shuffle(parts)\n"
+              "for e, p, k in parts:\n"
+              "    n = p if k == 'weight' else 's' + p[1]\n"
+              "    w.write_part(e[0], e[1], p, k, _part(data[e[4]:e[4] + s.payload], s.layout, n))\n"
+              "w.finalize()\npm.verify_experts_bin(out)\npm.verify_experts_bin(src)\n";
+    }
+    CHECK(std::system(("python3 -B " + dir + "/pack.py " + src + name + " " + dir + "/packed.bin").c_str()) == 0);
+    CHECK(file_bytes(dir + "/packed.bin") == want);
+
+    // The engine side: header, table, boot hashes, blobs.
+    ExpbValidateOptions vopts{};
+    vopts.expected_world_size = world;
+    vopts.use_o_direct        = false;
+    Ds41ExpbIndex idx;
+    CHECK(load_expb_index(out + name, idx, vopts, &err));
+    CHECK(idx.hdr.flags == (kExpbFlagRoleMajor | kExpbFlagSorted | kExpbFlagCompact) && idx.hdr.blob_stride_bytes == l.stride_bytes);
+    CHECK(verify_expb_boot_sha256(out + name, idx, nullptr, &err, false));
+    for (const Ds41ExpbEntry& e : idx.entries) {
+        Blob slot(want.begin() + static_cast<std::ptrdiff_t>(e.byte_offset),
+                  want.begin() + static_cast<std::ptrdiff_t>(e.byte_offset + l.stride_bytes));
+        CHECK(slot_matches_blob(make_slot_ref(slot.data(), true), raw[e.layer_id * kPer + e.expert_id]));
+    }
+    // The flag, the stride and the offsets must agree. An engine without the flag refuses the file as a whole.
+    const auto header_ok = [&](const std::function<void(Ds41ExpbHeader&)>& change) {
+        Ds41ExpbHeader h = idx.hdr;
+        change(h);
+        return validate_expb_header(h, h.total_file_bytes, vopts, nullptr, nullptr, &err);
+    };
+    CHECK(header_ok([](Ds41ExpbHeader&) {}));
+    CHECK(!header_ok([](Ds41ExpbHeader& h) { h.flags &= ~kExpbFlagCompact; }));
+    CHECK(!header_ok([](Ds41ExpbHeader& h) { h.flags |= 1u << 3; }));
+    CHECK(!header_ok([](Ds41ExpbHeader& h) { h.payload_bytes -= 4096u; }));
+    CHECK(!header_ok([&](Ds41ExpbHeader& h) { h.blob_stride_bytes = l.raw.slot_bytes; }));
+    CHECK(!header_ok([](Ds41ExpbHeader& h) { h.off_w2_weight += 4096u; }));
+
+    // A damaged source gives no file.
+    {
+        std::fstream f(src + name, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(static_cast<std::streamoff>(kExpbMdtsBytes + l.raw.off_s2 + 11u));
+        f.put('\x7E');
+    }
+    CHECK(::unlink((out + name).c_str()) == 0);
+    CHECK(convert() != 0 && ::access((out + name).c_str(), F_OK) != 0);
+    CHECK(file_bytes(dir + "/log").find("the source is damaged") != std::string::npos);
+    for (const char* f : {"/src/rank0.experts.bin", "/src/pack_manifest.json", "/out/rank0.experts.bin.partial",
+                          "/out/pack_manifest.json", "/want.bin", "/packed.bin", "/pack.py", "/log", "/src", "/out", ""}) {
+        CHECK(::remove((dir + f).c_str()) == 0);
+    }
 }
 
 void test_promotion_mirror(const CompactSlotLayout& l) {
@@ -597,7 +773,7 @@ void test_slot_parts(const CompactSlotLayout& l) {
                                    [](uint8_t b) { return b == 0xEEu; });
             };
             CHECK(untouched(w2_at, w2_at + static_cast<size_t>(l.raw.w2_bytes)));
-            CHECK(announced ? std::equal(halves.begin(), halves.begin() + static_cast<std::ptrdiff_t>(l.off_w2), blob.begin())
+            CHECK(announced ? std::equal(halves.begin(), halves.begin() + static_cast<std::ptrdiff_t>(l.off_s1), blob.begin())
                             : untouched(0u, bytes));
             staging          = announced ? second : blob;
             db.out_promo_seq = 9ULL;
@@ -671,6 +847,8 @@ int main() {
         test_wide_rows(l);
         test_wide_row_pool_limit(l);
         test_boot_check(l);
+        test_compact_blob(l);
+        test_experts_file(l);
         test_slot_parts(l);
         test_promotion_mirror(l);
         test_preload_and_proxy(l);

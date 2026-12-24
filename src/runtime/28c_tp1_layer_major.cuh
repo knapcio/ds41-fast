@@ -8,6 +8,7 @@
 //   - the routed experts of all chunks are one run_tp2_prefill_wave_sweep();
 //   - the step behind the experts, which forward_single_layer_impl() would run next, comes first in the next layer;
 //   - layers 20..39 are forward_tokens() for one chunk after the other, handed over at the entry of layer 20.
+// A group whose last chunk is short runs in forward_tokens_shared() instead, see Group::two_tails().
 // No kernel is new and no chunk sees another row count than alone, so all bits are those of the run chunk by chunk.
 
 // Makes the runtime work on the buffers of one frame.
@@ -67,10 +68,10 @@ bool Ds41Tp4Runtime::tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const ui
 
 // Slots that each layer may lend now. Only contiguous cudaMalloc slabs lend: the display carve-out has its own memory
 // attributes, and mode B slots are registered host memory.
-std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable() const noexcept {
+std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable(int first_lender) const noexcept {
     std::array<uint32_t, kNumLayers> n{};
     if (!nvme_offload_active_ || tp2_pool_backing_.mode != ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma) return n;
-    for (int l = ds41::tp1_lm::kFirstLender; l < kNumLayers; ++l) {
+    for (int l = first_lender; l < kNumLayers; ++l) {
         const auto i = static_cast<size_t>(l);
         if (tp2_resident_cuda_ptrs_[i] == nullptr || tp2_resident_from_carveout_[i]) continue;
         const auto& dir = tp2_cache_dir_.layer(static_cast<uint32_t>(l));
@@ -82,7 +83,7 @@ std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable() const noexcep
 int Ds41Tp4Runtime::tp1_layer_major_subchunks(int chunk_rows) const {
     if (tp1_lm_subs_ < 2 || chunk_rows <= 0 || chunk_rows > cfg_.max_batch_tokens) return 0;
     return ds41::tp1_lm::plan_largest_loan(tp1_lm_subs_, chunk_rows, tp2_pool_backing_.resident_slot_stride(),
-                                           tp1_lm_lendable()).frames;
+                                           tp1_lm_lendable(), engram_.start_prefetch_series != nullptr).frames;
 }
 
 // Why these chunks have to run one by one, null if they can share the sweeps.
@@ -138,6 +139,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     std::array<Tp1LmFrame, ds41::tp1_lm::kMaxSubchunks>   frames{};
     bool                                                  lent = false;
     bool                                                  engram = false; // this pass has to end the Engram prefetch
+    bool                                                  engram_series = false; // it reads the rows of all chunks
     Carry                                                 carry = Carry::none(); // what finish_ffn() left for attention()
 
     ~Tp1LmOps() { (void)give_back(nullptr); }
@@ -157,10 +159,24 @@ struct Ds41Tp4Runtime::Tp1LmOps {
                                                   positions + first, rows(s));
     }
 
+    // Reads the rows of both Engram layers for all chunks. False: one layer of one chunk at a time, as above.
+    bool prefetch_engram_series() {
+        if (!rt.engram_.start_prefetch_series) return false;
+        std::array<EngramSeriesChunk, ds41::tp1_lm::kMaxSubchunks> chunks{};
+        for (int s = 0; s < group.count; ++s) {
+            const int first = group.first(s);
+            chunks[static_cast<size_t>(s)] = {slot_ids + first, token_ids + first, positions + first, rows(s),
+                                              s + 1 < group.count ? frames[static_cast<size_t>(s) + 1u].engram : nullptr};
+        }
+        engram_series = rt.engram_.start_prefetch_series(chunks.data(), group.count);
+        engram |= engram_series;
+        return engram_series;
+    }
+
     // Takes the slots and lays out the frames. False: nothing has changed and the chunks can run one by one.
     bool borrow() {
         const auto loan = ds41::tp1_lm::plan_loan(group.count, group.chunk_rows, rt.tp2_pool_backing_.resident_slot_stride(),
-                                                  rt.tp1_lm_lendable());
+                                                  rt.tp1_lm_lendable(), rt.engram_.start_prefetch_series != nullptr);
         if (loan.frames != group.count || !rt.tp2_proxy_.lend_resident_slots(loan.slots)) return false;
         lent = true;
         for (int s = 0; s < group.count; ++s) {
@@ -189,14 +205,17 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             at(f.pre_mix, ds41::tp1_lm::kPreMix);
             at(f.slot_ids, ds41::tp1_lm::kSlotIds);
             at(f.positions, ds41::tp1_lm::kPositions);
+            at(f.engram, ds41::tp1_lm::kEngramRaw);
         }
         if (!std::exchange(rt.tp1_lm_logged_, true)) {
+            int lowest = kNumLayers - 1;
+            while (lowest > ds41::tp1_lm::kLowestLender && loan.slots[static_cast<size_t>(lowest) - 1u] != 0u) --lowest;
             std::fprintf(stderr, "[ds41_tp1_lm] layer-major prefill: %d chunks of %d rows per encoder sweep, %u slots "
                          "(%llu MiB) borrowed from L%d..L%d until layer 20\n",
                          group.count, group.chunk_rows, loan.total_slots(),
                          static_cast<unsigned long long>(
                              (loan.total_slots() * rt.tp2_pool_backing_.resident_slot_stride()) >> 20),
-                         ds41::tp1_lm::kFirstLender, kNumLayers - 1);
+                         lowest, kNumLayers - 1);
         }
         return true;
     }
@@ -204,6 +223,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     // Waits for the GPU, then gives the slots back. They stay out of the cache if the wait fails.
     bool give_back(std::string* err) {
         if (!lent) return true;
+        if (std::exchange(engram_series, false)) rt.engram_.finish_prefetch(); // it writes into the slots
         if (!rt.rejoin_aux_stream_checked(err, "tp1 layer-major aux join") ||
             !check_cuda(cudaStreamSynchronize(rt.stream_), "tp1 layer-major release", err)) {
             rt.poison_nvme_offload();
@@ -296,7 +316,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             return false;
         }
         // All rows of this chunk are on their way to the GPU. The next read hides behind the attention.
-        if (is_engram_layer(layer)) prefetch_engram(layer == kEngramLayers[0] ? 0 : 1, s + 1);
+        if (is_engram_layer(layer) && !engram_series) prefetch_engram(layer == kEngramLayers[0] ? 0 : 1, s + 1);
         return true;
     }
 
@@ -365,6 +385,20 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         group.last_rows <= 0 || group.last_rows > group.chunk_rows) {
         if (err_out) *err_out = "Invalid forward_tokens_tp1_layer_major arguments";
         return false;
+    }
+    if (group.two_tails()) {
+        // The short last chunk leaves decoder rows to the chunk before it, so both need the experts of layers 20..39.
+        std::vector<ForwardOutput> skip(static_cast<size_t>(group.count - 1));
+        std::vector<SharedPrefillPart> parts;
+        for (int s = 0; s < group.count; ++s) {
+            const int first = group.first(s);
+            const bool last = s + 1 == group.count;
+            if (!last) skip[static_cast<size_t>(s)].skip_lm_head = true;
+            parts.push_back({slot_ids + first, token_ids + first, positions + first, group.size(s),
+                             last && sample_params ? sample_params + first : nullptr,
+                             last ? out : &skip[static_cast<size_t>(s)], prompt_total_len});
+        }
+        return forward_tokens_shared(parts, err_out);
     }
     const int M = group.rows();
     for (int m = 0; m < M; ++m) {
@@ -447,7 +481,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     } scope{ops, forward_is_prefill_};
     forward_is_prefill_ = true;
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, /*prefill=*/true);
-    ops.prefetch_engram(0, 0); // loads behind layer 0
+    if (!ops.prefetch_engram_series()) ops.prefetch_engram(0, 0); // loads behind layer 0
     if (tp2_seeds_from(M)) {
         tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M - 1], positions[M - 1], static_cast<uint64_t>(M));
     }

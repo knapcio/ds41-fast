@@ -55,6 +55,7 @@
 #include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_shared_prefill.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
@@ -91,6 +92,7 @@
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
+#include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_vision_roce_bcast.hpp"
@@ -339,7 +341,7 @@ std::vector<Row> table() {
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},
         {"DS41_PREFIX_RESUME_UNSAFE_SHIFT", "0", kTest, {}, api, "#if defined(DS41_PREFIX_RESUME_VALIDATION)"},
         {"DS41_PREFIX_DIGEST", "0", kTest, {}, step, "const char* e = std::getenv(\"DS41_PREFIX_DIGEST\");\n        return e && std::atoi(e) != 0;"},
-        {"DS41_PREFILL_DIGEST", "0", kTest, {}, state, "env_int(\"DS41_PREFILL_DIGEST\", 0, 0, 1) != 0"},
+        {"DS41_PREFILL_DIGEST", "0", kTest, {}, state, "env_int(\"DS41_PREFILL_DIGEST\", 0, 0, 2)"},
         {"DS41_PREFILL_PAIR_TIMES", "0", kTest, [] { return b(ds41::prefill_run::pair_times_from_env()); }},
         {"DS41_PREFILL_SLICE_TEST", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "env_int(\"DS41_PREFILL_SLICE_TEST\", 0, 0, 3)"},
         {"DS41_PREFILL_SLICE_FORCE", "0", kTest, [] { return n(ds41::prefill_slice::Config::from_env().force_mask); }},
@@ -414,7 +416,12 @@ std::vector<Row> table() {
              return b(max_subchunks_from_env(1) > 0 && max_subchunks_from_env(2) == 0 && max_subchunks_from_env(4) == 0);
          }},
         {"DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "4", kValue, [] { return n(ds41::tp1_lm::max_subchunks_from_env(1)); }},
+        {"DS41_TP1_LAYER_MAJOR_TAIL", "0", kOptIn, [] { return b(ds41::tp1_lm::short_tail_from_env()); }},
+        {"DS41_TP1_ENGRAM_AHEAD", "0", kOptIn, [] { return n(ds41::tp1_lm::engram_ahead_from_env()); }},
+        {"DS41_PREFILL_SHARED", "0", kOptIn, [] { return n(ds41::shared_prefill::max_parts_from_env(1)); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
+        {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
+        {"DS41_PREFILL_STREAM", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},

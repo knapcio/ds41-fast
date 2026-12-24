@@ -1355,6 +1355,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const int moe_rows = M_q - moe_first;
     stamp_decode(p36a::offset(layer_id, p36a::RouterShared));
     if (moe_stamps) p36a::stamp_kernel<<<1, 1, 0, stream_>>>(moe_stamps);
+    share_h4b_rows_ = use_skip_h4b ? 0 : (sp_active ? -1 : M_q);
     if (!run_moe_sublayer(layer_id, moe_rows, d_x_norm_ + moe_first * H, d_sub_out_, err_out,
                           ffn_x_fp8_ready, sp_active, force_prefill_kernels,
                           /*skip_allreduce=*/want_pdl_ffn_to_next, sp_cyclic4, c4_q_off,

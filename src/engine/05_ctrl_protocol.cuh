@@ -133,6 +133,9 @@ constexpr uint32_t kFwdFlagPairRun               = 1u << 26;
 // DS41_TP2_COLD_SHIELD: a cold_shield::Rows trailer ends the frame. The rank may cut rows off this verify pass, and all
 // ranks agree on the live rows behind it (Ds41Tp4Runtime::agree_cold_shield).
 constexpr uint32_t kFwdFlagColdShield            = 1u << 28;
+// DS41_PREFILL_SHARED: the rows are the chunk of one prompt in a pass over several. The next command brings another one,
+// and the first command without the bit is the last chunk and starts the pass.
+constexpr uint32_t kFwdFlagSharedPrefill         = 1u << 29;
 // Per-request GLP dual-model control: run this forward with GLP OFF (0-ULP stock) on a GLP-loaded engine.
 constexpr uint32_t kFwdFlagGlpDisable            = 1u << 27;
 // DS41_PREFIX_MICRO_CONT: run this forward (<= 1024 prompt rows of one slot) with the prefill kernels
@@ -156,6 +159,10 @@ static_assert(((kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable) &
 static_assert((kFwdFlagColdShield & (kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable | kFwdFlagForcePrefillClass |
                                      kFwdForcePrefillExcludes | kFwdFlagDisablePbCert | kFwdFlagInlineEngramLookahead |
                                      kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+static_assert((kFwdFlagSharedPrefill & (kFwdFlagColdShield | kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable |
+                                        kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                        kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
+                                        ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);

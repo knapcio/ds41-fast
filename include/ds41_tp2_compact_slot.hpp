@@ -1,15 +1,17 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_tp2_compact_slot.hpp: resident (RAM) layout of one routed expert
-//   with losslessly packed UE8M0 scales, for both widths that stream experts from
-//   NVMe: 1,152 columns (W=2) and 2,304 columns (W=1).
+// include/ds41_tp2_compact_slot.hpp: one routed expert with losslessly packed UE8M0
+//   scales, for both widths that stream experts from NVMe: 1,152 columns (W=2) and
+//   2,304 columns (W=1).
 //
-// On disk and in every staging buffer an expert is the raw DS41EXPB blob (9 MiB at
-// W=2, 18 MiB at W=1): [W1, W3, S1, S3, pad | W2, S2, pad]. A resident slot can
-// instead hold
+// The raw DS41EXPB blob (9 MiB at W=2, 18 MiB at W=1) is [W1, W3, S1, S3, pad | W2, S2, pad].
+// The compact form is
 //
-//   [W1, W3, W2 | S1, S3, S2 | wide rows]      MXFP4 weights byte for byte, scales packed
+//   [W1, W3 | S1, S3, S2, wide rows | W2]      MXFP4 weights byte for byte, scales packed
+//
+// A compact file holds these bytes as they are, and so do its staging slots, prefill banks and
+// resident slots. From a raw file the resident slots are packed when they are written.
 //
 // Each packed row becomes one base byte (the row minimum) plus one 2-bit delta
 // per 32-weight block, so a row packs exactly when max - min <= 3. The row
@@ -23,12 +25,12 @@
 // No packed row looks like that: base + delta <= 255, so base 0xFF has only zero
 // deltas. All 256 scale values stay usable, and a normal row costs its reader one
 // compare of the base byte.
-// Boot adds up the wide rows of every expert (`expb_scales_are_packable`) before this
-// layout is chosen; if one expert needs more than the pool, all slots stay raw.
+// With a raw file, boot adds up the wide rows of every expert (`expb_scales_are_packable`)
+// before this layout is chosen; if one expert needs more than the pool, all slots stay raw.
 //
-// A slot reference is the slot address with bit 0 set for a compact slot. Slots
-// are at least 128 B aligned, so the bit is free, and hot, cold and mixed kernel
-// launches share one pointer table without a separate layout argument.
+// A slot reference is the slot address with bit 0 set for a compact slot, resident or
+// staged. Slots are at least 128 B aligned, so the bit is free, and hot, cold and mixed
+// kernel launches share one pointer table without a separate layout argument.
 // ============================================================================
 
 #include "ds41_tp2_experts_format.hpp"
@@ -51,95 +53,24 @@
 namespace ds41::tp2 {
 
 // ----------------------------------------------------------------------------
-// 1. Layout
+// 1. Layout: `compact_slot_layout` in ds41_nvme_offload_spec.hpp
 // ----------------------------------------------------------------------------
-inline constexpr uint32_t kScaleBlksW13       = kExpbTp2HiddenSize / 32u; // 160 blocks per S1 or S3 row
-inline constexpr uint32_t kScaleBlksW2        = kExpbTp2InterRank / 32u;  // 36 blocks per packed S2 row, at any width
-inline constexpr uint32_t kPackedScaleMaxSpan = 3u;                       // 2-bit deltas
-inline constexpr uint64_t kSlotPartAlign      = 128ULL;                   // TMA base alignment
+using ds41::tp::CompactSlotLayout;
+using ds41::tp::compact_slot_layout;
+using ds41::tp::has_compact_slots;
+using ds41::tp::kPackedRowBytesW13;
+using ds41::tp::kPackedRowBytesW2;
+using ds41::tp::kScaleBlksW13;
+using ds41::tp::kScaleBlksW2;
+using ds41::tp::packed_scale_row_bytes;
 
-DS41_CSLOT_HD constexpr uint32_t packed_scale_row_bytes(uint32_t blocks) noexcept { return 1u + blocks / 4u; }
-DS41_CSLOT_HD constexpr uint64_t align_slot_part(uint64_t v, uint64_t align) noexcept {
-    return (v + align - 1ULL) / align * align;
-}
-
-inline constexpr uint32_t kPackedRowBytesW13 = packed_scale_row_bytes(kScaleBlksW13); // 41
-inline constexpr uint32_t kPackedRowBytesW2  = packed_scale_row_bytes(kScaleBlksW2);  // 10
-
-// Does this expert width have a compact layout at all? W >= 3 keeps every expert in RAM and has none.
-DS41_CSLOT_HD constexpr bool has_compact_slots(int inter_per_rank) noexcept {
-    return inter_per_rank == static_cast<int>(kExpbTp2InterRank) || inter_per_rank == 2 * static_cast<int>(kExpbTp2InterRank);
-}
-
-// The compact slot of one expert width, next to the raw blob it is packed from.
-struct CompactSlotLayout {
-    ds41::tp::OffloadBlobOffsets raw{};
-    uint32_t w2_split     = 0u;   // packed rows per S2 row: 1 (W=2), 2 (W=1). 0: this width has no compact slots
-    uint32_t rows_w13     = 0u;   // packed rows in S1 and in S3
-    uint32_t rows_w2      = 0u;   // packed rows in S2
-    uint64_t off_w1       = 0ULL;
-    uint64_t off_w3       = 0ULL;
-    uint64_t off_w2       = 0ULL;
-    uint64_t off_s1       = 0ULL; // start of the scale region
-    uint64_t off_s3       = 0ULL;
-    uint64_t off_s2       = 0ULL;
-    uint64_t off_wide     = 0ULL; // pool of raw wide rows
-    uint32_t pool_bytes   = 0u;
-    uint64_t stride_bytes = 0ULL;
-
-    DS41_CSLOT_HD constexpr bool     valid() const noexcept { return w2_split != 0u; }
-    DS41_CSLOT_HD constexpr uint32_t scale_rows() const noexcept { return 2u * rows_w13 + rows_w2; }
-    DS41_CSLOT_HD constexpr uint64_t scale_bytes() const noexcept { return stride_bytes - off_s1; }
-};
-
-DS41_CSLOT_HD constexpr CompactSlotLayout compact_slot_layout(const ds41::tp::OffloadBlobOffsets& raw) noexcept {
-    CompactSlotLayout l{};
-    if (!has_compact_slots(raw.inter_per_rank)) return l;
-    l.raw      = raw;
-    l.w2_split = static_cast<uint32_t>(raw.inter_per_rank) / kExpbTp2InterRank;
-    l.rows_w13 = static_cast<uint32_t>(raw.inter_per_rank);
-    l.rows_w2  = static_cast<uint32_t>(raw.hidden) * l.w2_split;
-    l.off_w1   = raw.off_w1;
-    l.off_w3   = raw.off_w3; // W1 and W3 keep their raw offsets, so they copy as one block
-    l.off_w2   = l.off_w3 + raw.w3_bytes;
-    l.off_s1   = l.off_w2 + raw.w2_bytes;
-    l.off_s3   = l.off_s1 + align_slot_part(static_cast<uint64_t>(l.rows_w13) * kPackedRowBytesW13, kSlotPartAlign);
-    l.off_s2   = l.off_s3 + align_slot_part(static_cast<uint64_t>(l.rows_w13) * kPackedRowBytesW13, kSlotPartAlign);
-    l.off_wide = l.off_s2 + align_slot_part(static_cast<uint64_t>(l.rows_w2) * kPackedRowBytesW2, kSlotPartAlign);
-    // The wide rows of the real 1214 experts need at most 47,196 B at W=2 and 94,104 B at W=1 (both L39 E7). The pool
-    // holds at least 52 KiB or 108 KiB, then whole pages per slot, as the residency directory requires.
-    const uint64_t pool_min = (l.w2_split == 1u ? 52ULL : 108ULL) * 1024ULL;
-    l.stride_bytes = align_slot_part(l.off_wide + pool_min, kExpbPageBytes);
-    l.pool_bytes   = static_cast<uint32_t>(l.stride_bytes - l.off_wide);
-    return l;
-}
-
-DS41_CSLOT_HD constexpr CompactSlotLayout compact_slot_layout(int inter_per_rank) noexcept {
-    return compact_slot_layout(ds41::tp::make_offload_blob_offsets(inter_per_rank));
-}
+inline constexpr uint32_t kPackedScaleMaxSpan = 3u; // 2-bit deltas
 
 // Distance from the S1 or S3 table of a compact slot to its pool, for readers that hold only the table.
 DS41_CSLOT_HD constexpr uint32_t s13_to_wide_rows(int inter_per_rank, bool is_s1) noexcept {
     const CompactSlotLayout l = compact_slot_layout(inter_per_rank);
     return static_cast<uint32_t>(l.off_wide - (is_s1 ? l.off_s1 : l.off_s3));
 }
-
-namespace compact_slot_checks {
-constexpr bool well_formed(const CompactSlotLayout& l) {
-    return l.valid() && l.off_w3 == l.raw.w1_bytes && l.off_w2 == l.raw.off_s1 && l.off_s3 % kSlotPartAlign == 0ULL &&
-           l.off_w3 % kSlotPartAlign == 0ULL && l.off_w2 % kSlotPartAlign == 0ULL && l.off_s1 % kSlotPartAlign == 0ULL &&
-           l.off_s2 % kSlotPartAlign == 0ULL && l.off_wide % kSlotPartAlign == 0ULL &&
-           l.stride_bytes % kExpbPageBytes == 0ULL && l.pool_bytes / 4u <= 0xFFFFu; // every pool word has a u16 offset
-}
-inline constexpr CompactSlotLayout kW1 = compact_slot_layout(ds41::tp::NvmeOffloadSpec::for_world(1).inter_per_rank);
-inline constexpr CompactSlotLayout kW2 = compact_slot_layout(ds41::tp::NvmeOffloadSpec::for_world(2).inter_per_rank);
-static_assert(kScaleBlksW13 % 4u == 0u && kScaleBlksW2 % 4u == 0u, "a packed row holds whole delta bytes");
-static_assert(kPackedRowBytesW13 == 41u && kPackedRowBytesW2 == 10u);
-static_assert(well_formed(kW1) && well_formed(kW2));
-static_assert(kW2.stride_bytes == 9048064ULL && kW2.pool_bytes == 55040u && kW2.scale_rows() == 7424u);
-static_assert(kW1.stride_bytes == 18100224ULL && kW1.pool_bytes == 114176u && kW1.scale_rows() == 14848u);
-static_assert(!compact_slot_layout(768).valid() && !compact_slot_layout(576).valid());
-} // namespace compact_slot_checks
 
 // ----------------------------------------------------------------------------
 // 2. Slot references
@@ -347,7 +278,7 @@ DS41_CSLOT_HD void unpack_w2_scale_chunk(
 }
 
 // ----------------------------------------------------------------------------
-// 4. Raw blob -> compact slot
+// 4. Blob of the file -> resident slot
 // ----------------------------------------------------------------------------
 // Scale row `row` of a compact slot, numbered S1, S3, then S2 (`CompactSlotLayout::scale_rows` in all). The slot offset
 // counts from the scale region (slot address + `off_s1`, `scale_bytes()` long), which the functions below call `scales`.
@@ -411,77 +342,83 @@ struct SlotWritePlan {
     struct Range { uint64_t dst, src, bytes; };
     CompactSlotLayout l{};           // of a compact slot
     Range             copy[2]{};     // byte for byte; `bytes` may be 0
-    uint32_t          row_begin = 0u; // scale rows to pack, none for a raw slot
+    uint32_t          row_begin = 0u; // scale rows to pack, none if blob and slot have the same form
     uint32_t          row_end   = 0u;
     bool              valid     = false;
 };
 
-DS41_CSLOT_HD constexpr SlotWritePlan slot_write_plan(size_t raw_bytes, bool compact, SlotPart part) noexcept {
+// `blob_bytes`, the stride of the file, names the form of the source. A compact blob goes into compact slots only.
+DS41_CSLOT_HD constexpr SlotWritePlan slot_write_plan(size_t blob_bytes, bool compact, SlotPart part) noexcept {
     SlotWritePlan p{};
-    if (!compact && part == SlotPart::kAll) {
-        p.copy[0] = {0ULL, 0ULL, raw_bytes};
-        p.valid   = true;
+    const ds41::tp::ExpertBlobForm form = ds41::tp::expert_blob_form(blob_bytes);
+    if (form.compact && !compact) return p;
+    if (form.compact == compact) {
+        if (part == SlotPart::kAll) {
+            p.copy[0] = {0ULL, 0ULL, blob_bytes};
+            p.valid   = true;
+        } else if (form.valid()) {
+            const uint64_t at = part == SlotPart::kW2 ? form.w13_block_bytes : 0ULL;
+            p.copy[0] = {at, at, part == SlotPart::kW2 ? form.w2_block_bytes : form.w13_block_bytes};
+            p.valid   = true;
+        }
         return p;
     }
-    const ds41::tp::OffloadBlobOffsets raw = ds41::tp::offload_blob_offsets_for_slot_bytes(raw_bytes);
+    const ds41::tp::OffloadBlobOffsets raw = ds41::tp::offload_blob_offsets_for_slot_bytes(blob_bytes);
     p.l     = compact_slot_layout(raw);
     p.valid = p.l.valid();
     if (!p.valid) return p;
     const bool w13 = part != SlotPart::kW2, w2 = part != SlotPart::kW13;
-    if (!compact) {
-        const uint64_t begin = w13 ? 0ULL : raw.off_w2;
-        p.copy[0] = {begin, begin, (w2 ? static_cast<uint64_t>(raw_bytes) : raw.off_w2) - begin};
-        return p;
-    }
-    if (w13) p.copy[0] = {0ULL, 0ULL, p.l.off_w2}; // W1, W3
+    if (w13) p.copy[0] = {0ULL, 0ULL, p.l.off_s1}; // W1, W3
     if (w2)  p.copy[1] = {p.l.off_w2, raw.off_w2, raw.w2_bytes};
     p.row_begin = w13 ? 0u : 2u * p.l.rows_w13;
     p.row_end   = w2 ? p.l.scale_rows() : 2u * p.l.rows_w13;
     return p;
 }
 
-// Host twin of the device writer, for memory the CPU may write. `pool_used`: 0 before the first part.
+// Host twin of the device writer, for memory the CPU may write. `ref` and `src` are slot references, `blob_bytes` is the
+// stride of the file. `pool_used`: 0 before the first part.
 inline bool write_resident_slot_part(
-    uint8_t* ref, const uint8_t* raw, size_t raw_bytes, SlotPart part, uint32_t& pool_used
+    uint8_t* ref, const uint8_t* src, size_t blob_bytes, SlotPart part, uint32_t& pool_used
 ) {
-    const SlotWritePlan p = slot_write_plan(raw_bytes, slot_ref_is_compact(ref), part);
+    const SlotWritePlan p = slot_write_plan(blob_bytes, slot_ref_is_compact(ref), part);
     if (!p.valid) return false;
-    uint8_t* const dst = slot_ref_address(ref);
-    for (const auto& c : p.copy) std::memcpy(dst + c.dst, raw + c.src, static_cast<size_t>(c.bytes));
+    uint8_t* const       dst  = slot_ref_address(ref);
+    const uint8_t* const blob = slot_ref_address(src);
+    for (const auto& c : p.copy) std::memcpy(dst + c.dst, blob + c.src, static_cast<size_t>(c.bytes));
     for (uint32_t r = p.row_begin; r < p.row_end; ++r) {
-        const uint32_t need = pack_slot_scale_row(p.l, raw, r, dst + p.l.off_s1);
+        const uint32_t need = pack_slot_scale_row(p.l, blob, r, dst + p.l.off_s1);
         if (need == 0u) continue;
-        if (!store_wide_slot_row(p.l, raw, r, dst + p.l.off_s1, pool_used)) return false;
+        if (!store_wide_slot_row(p.l, blob, r, dst + p.l.off_s1, pool_used)) return false;
         pool_used += need;
     }
     return true;
 }
 
-// Writes the raw blob `raw` (`raw_bytes` long, which names its width) into the resident slot `ref`, in the layout the
-// reference names. `copy(dst, src, bytes) -> bool` moves the bytes (memcpy, cudaMemcpy, ...); the scales of a compact
-// slot are packed on the host first. Returns false when a copy fails, the wide rows exceed the pool, or a compact slot
-// is asked of a blob of another size.
+// Writes the blob `src` of a file with stride `blob_bytes` into the resident slot `ref`, in the layout the reference
+// names. `copy(dst, src, bytes) -> bool` moves the bytes (memcpy, cudaMemcpy, ...); scales that need packing are packed
+// on the host first. Returns false when a copy fails, the wide rows exceed the pool, or the blob has no such layout.
 template <typename CopyFn>
-inline bool write_resident_slot(uint8_t* ref, const uint8_t* raw, size_t raw_bytes, CopyFn&& copy) {
-    uint8_t* const dst = slot_ref_address(ref);
-    if (!slot_ref_is_compact(ref)) return copy(dst, raw, raw_bytes);
-    const CompactSlotLayout l = compact_slot_layout(ds41::tp::offload_blob_offsets_for_slot_bytes(raw_bytes));
-    if (!l.valid()) return false;
-    std::vector<uint8_t> scales(static_cast<size_t>(l.scale_bytes()), uint8_t{0});
+inline bool write_resident_slot(uint8_t* ref, const uint8_t* src, size_t blob_bytes, CopyFn&& copy) {
+    const SlotWritePlan p = slot_write_plan(blob_bytes, slot_ref_is_compact(ref), SlotPart::kAll);
+    if (!p.valid) return false;
+    uint8_t* const       dst  = slot_ref_address(ref);
+    const uint8_t* const blob = slot_ref_address(src);
+    std::vector<uint8_t> scales(p.row_end != 0u ? static_cast<size_t>(p.l.scale_bytes()) : 0u, uint8_t{0});
     uint32_t pool_used = 0u;
-    for (uint32_t r = 0u; r < l.scale_rows(); ++r) {
-        const uint32_t need = pack_slot_scale_row(l, raw, r, scales.data());
+    for (uint32_t r = p.row_begin; r < p.row_end; ++r) {
+        const uint32_t need = pack_slot_scale_row(p.l, blob, r, scales.data());
         if (need == 0u) continue;
-        if (!store_wide_slot_row(l, raw, r, scales.data(), pool_used)) return false;
+        if (!store_wide_slot_row(p.l, blob, r, scales.data(), pool_used)) return false;
         pool_used += need;
     }
-    return copy(dst, raw, static_cast<size_t>(l.off_w2)) &&
-           copy(dst + l.off_w2, raw + l.raw.off_w2, static_cast<size_t>(l.raw.w2_bytes)) &&
-           copy(dst + l.off_s1, scales.data(), scales.size());
+    for (const auto& c : p.copy) {
+        if (c.bytes != 0ULL && !copy(dst + c.dst, blob + c.src, static_cast<size_t>(c.bytes))) return false;
+    }
+    return scales.empty() || copy(dst + p.l.off_s1, scales.data(), scales.size());
 }
 
 // ----------------------------------------------------------------------------
-// 5. Boot check: do the scales of every expert in the file fit a compact slot?
+// 5. Boot check: do the scales of every expert in a raw file fit a compact slot?
 // ----------------------------------------------------------------------------
 // Reads only the scale regions (0.55 MB of each 9.44 MB blob, 1.1 of 18.9 MB at W=1) with `n_threads` parallel readers.
 // `fd` may be O_DIRECT: both regions are whole 4 KiB pages. On false, `why` says which expert or read failed.

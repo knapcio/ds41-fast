@@ -723,14 +723,14 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
         const char* e = std::getenv(name);
         return !e || e[0] == '\0' || std::atoi(e) != 0;
     };
-    // Without sequence-parallel prefill a cold run uses other mHC kernels, so require it.
     const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
     const bool tail = ds41::prefix_resume::micro_cont_tail_ok(
         tp_policy_.cyclic4_tail, ced_cyclic4_on(),
         ds41::prefix_resume::micro_cont_strict_opt_in_from_env() || ds41::l20_ckpt::enabled_from_env());
-    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && tail && cfg_.start_layer == 0 &&
+    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
-    return sp && ds41::prefix_resume::micro_cont_supported(
+    const bool ranks = weights_ && ds41::prefix_resume::micro_cont_ranks_ok(weights_->world_size(), sp, tail);
+    return ranks && ds41::prefix_resume::micro_cont_supported(
         /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);
 }
 

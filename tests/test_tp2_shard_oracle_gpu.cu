@@ -862,18 +862,18 @@ static void run_compact_slot_tests(int sm_count) {
 
         const size_t n_part = static_cast<size_t>(M) * kTopK * kH, n_out = static_cast<size_t>(M) * kH;
         std::vector<float> ref_partials, ref_out;
-        for (int variant = 0; variant < 4; ++variant) {
-            const bool compact = (variant & 1) != 0;
-            const bool stream  = variant >= 2;
-            const uint8_t* const* slots = compact ? d_refs_compact.p : d_refs_raw.p;
+        for (int variant = 0; variant < 6; ++variant) {
+            const int  form    = variant % 3; // raw, compact residents, staging slots of a compact file
+            const bool stream  = variant >= 3, is_cold = form == 2;
+            const uint8_t* const* slots = form != 0 ? d_refs_compact.p : d_refs_raw.p;
             clear_counters(); d_partials.fill_byte(0xFF); d_out.fill_byte(0xFF); d_act.fill_byte(0xFF); d_sc.fill_byte(0xFF);
             CHECK_CUDA(sp::launch_tp2_decode_phase_a_hot_slots(
                 d_x.p, d_xs.p, d_rows.p, d_rw.p, d_slot.p, d_offs.p, d_act_e.p, d_ei.p, d_nact.p, slots,
                 d_act.p, d_sc.p, d_partials.p, d_ctrs.p, M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true,
-                /*is_cold=*/false, d_fault.p, stream, d_strip_ctrs.p));
+                is_cold, d_fault.p, stream, d_strip_ctrs.p));
             CHECK_CUDA(sp::launch_tp2_prefill_w2_wave_accum_slots(
                 d_act.p, d_sc.p, d_offs.p, d_act_e.p, csr.active, slots, d_rows.p, d_slot.p, nullptr, d_out.p,
-                M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true, /*is_cold=*/false, d_fault.p));
+                M, kH, kI, sm_count, nullptr, /*dev_ptr_table=*/true, is_cold, d_fault.p));
             CHECK_CUDA(cudaDeviceSynchronize());
             const std::vector<float> partials = d_partials.download(n_part), out = d_out.download(n_out);
             if (variant == 0) {

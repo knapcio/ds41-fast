@@ -2372,7 +2372,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     EngramPrefetchGuard engram_pf_guard{&engram_, false};
-    if (!from_l20 && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
+    // In a shared pass forward_tokens_shared() starts the reads.
+    if (!from_l20 && share_part_ == nullptr && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
         const int pp_ma = pp_will_run ? pp_sel.split.a_tokens : 0;
         engram_pf_guard.active = engram_.start_prefetch(slot_ids, token_ids, positions, M, pp_will_run, pp_ma);
         if (engram_.arm_async_prefill_roce) {
@@ -3328,7 +3329,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         // DS41_PREFILL_SLICE: the uncropped Block-SP encoder owns one contiguous residual shard. When
         // layer L-1 fused layer L's attention preamble, its outputs are live as well.
         if (!pp_will_run && L > cfg_.start_layer && sp_active && !sp_cyclic4 && ced_view.cur_off == 0 &&
-            prefill_slice_due(L)) {
+            share_part_ == nullptr && prefill_slice_due(L)) {
             const size_t ro = static_cast<size_t>(sp_first(M));
             const size_t n = static_cast<size_t>(sp_count(M));
             std::vector<PrefillLiveRegion> live{
@@ -3411,7 +3412,8 @@ bool Ds41Tp4Runtime::forward_tokens(
 
             const int new_off = compute_ced_win_off(20, ced_view.cur_off);
             if (new_off >= M) {
-                if (!drain_tp2_pf_prestream(err_out)) return false;
+                // Another part of a shared pass may still go on to layer 20.
+                if (share_part_ == nullptr && !drain_tp2_pf_prestream(err_out)) return false;
                 ced_stopped_early = true;
                 break; // M_active == 0: ZERO compute, ZERO h4 gather, & ZERO RoCE for layers 20..39!
             }
@@ -3622,8 +3624,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
             // unfused BF16 h4_a. The fused layer 19 -> 20 kernel rounds a few elements differently,
             // so no prefill chunk fuses layer 19 -> 20: not a CED chunk, a scoring forward, a batch of
-            // short prompts, or a chunk of the prefill class without SP.
-            ((sp_active || force_prefill_class) && L == 19);
+            // short prompts, or a chunk of the prefill class without SP. One rank never has SP: there no text
+            // chunk of any size fuses, so that a short continuation (DS41_PREFIX_MICRO_CONT) equals the cold run.
+            ((sp_active || force_prefill_class || (binv_prefill && !tp_policy_.sp_prefill)) && L == 19);
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
@@ -3794,6 +3797,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         const int seed_base = M - n_dspark_seed;
         const bool can_defer_seed =
             defer_dspark_seed_enabled() && do_head && (last_only_head || slice_tails_head) && !ced_stopped_early &&
+            share_part_ == nullptr && // one pending seed at most
             (out != nullptr && out->h_streams4_bf16_out == nullptr &&
              out->h_final_hidden_bf16_out == nullptr && out->h_local_logits_out == nullptr) &&
             (n_dspark_seed <= kSwaWindow);
