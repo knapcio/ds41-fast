@@ -1465,6 +1465,13 @@ private:
 // Tp2NvmeUringEngine — Hardened Multi-Mode Fixed-Buffer Engine
 // ============================================================================
 
+// Read-ahead lane: background reads for experts that a later layer will probably need. A demand read never waits
+// for them. It goes out at once and shares the drive with at most kReadAheadMaxChunks chunks (2 MiB), which is what
+// an io_uring request that is already on the drive costs, because it cannot be called back.
+inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
+inline constexpr uint32_t kReadAheadMaxChunks  = 4u;
+inline constexpr uint32_t kReadAheadLane       = 16u; // what a ring can be configured to
+
 struct Tp2NvmeEngineConfig {
     UringBackendConfig backend_cfg{};
     StripePolicy       stripe_policy              = resolve_stripe_policy_env(StripePolicy::LargeRole);
@@ -1474,6 +1481,11 @@ struct Tp2NvmeEngineConfig {
     bool               enable_apst_keepalive      = false;                  // Enable on real SSD fd
     bool               apst_active_inference_only = false;                  // When true: sleeps cleanly on condvar while idle (MiaAI-Lab 0057)
     uint32_t           arbiter_timeout_ms         = kDefaultEnterTimeoutMs; // Bounded arbiter wait deadline
+    // The read-ahead lane, see try_read_ahead(). Without `read_ahead_budget` its bytes are not taken from the arbiter:
+    // for a ring whose owner announces its reads itself (ds41_tp2_prefill_stream.hpp).
+    uint32_t           read_ahead_chunk_bytes     = kReadAheadChunkBytes;
+    uint32_t           read_ahead_chunks          = kReadAheadMaxChunks; // up to kReadAheadLane
+    bool               read_ahead_budget          = true;
 };
 
 struct Tp2NvmeEngineStats {
@@ -1493,12 +1505,6 @@ struct Tp2NvmeEngineStats {
     uint64_t read_ahead_bytes          = 0ULL; // landed; not part of bytes_read
     uint64_t read_ahead_failed         = 0ULL;
 };
-
-// Read-ahead lane: background reads for experts that a later layer will probably need. A demand read never waits
-// for them. It goes out at once and shares the drive with at most kReadAheadMaxChunks chunks (2 MiB), which is what
-// an io_uring request that is already on the drive costs, because it cannot be called back.
-inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
-inline constexpr uint32_t kReadAheadMaxChunks  = 4u;
 
 struct ReadAheadResult {
     uint32_t slot_tag = 0u;
@@ -2389,16 +2395,18 @@ public:
     bool try_read_ahead(const ExpertReadOp& op) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) return false;
-        if (op.byte_len == 0u || op.byte_len > kReadAheadChunkBytes ||
+        if (op.byte_len == 0u || op.byte_len > cfg_.read_ahead_chunk_bytes ||
             !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
             op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
             return false;
         }
         if (flight_.active) return false;
-        const auto chunk = std::find_if(read_ahead_.begin(), read_ahead_.end(), [](const ReadAheadChunk& c) noexcept {
+        const auto lane = read_ahead_.begin() + std::min(cfg_.read_ahead_chunks, kReadAheadLane);
+        const auto chunk = std::find_if(read_ahead_.begin(), lane, [](const ReadAheadChunk& c) noexcept {
             return c.state == ReadAheadChunk::State::Free;
         });
-        if (chunk == read_ahead_.end()) return false;
+        if (chunk == lane) return false;
+        NvmeArbiter* const arbiter_ = cfg_.read_ahead_budget ? this->arbiter_ : nullptr;
         if (arbiter_ && !arbiter_->try_acquire_bytes(NvmePriority::P2_L14Engram_Lookahead, op.byte_len)) {
             ++stats_.arbiter_would_block;
             return false;
@@ -2820,7 +2828,7 @@ private:
             if (c.state != ReadAheadChunk::State::InFlight || c.gen != user_data_gen(cqe.user_data)) continue;
             const bool ok = cqe.res >= 0 && static_cast<uint32_t>(cqe.res) == c.bytes;
             c.state = ok ? ReadAheadChunk::State::Landed : ReadAheadChunk::State::Failed;
-            if (arbiter_) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, c.bytes);
+            if (arbiter_ && cfg_.read_ahead_budget) arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, c.bytes);
             if (ok) stats_.read_ahead_bytes += c.bytes;
             else    ++stats_.read_ahead_failed;
             return &c;
@@ -2884,7 +2892,7 @@ private:
 
     // Gives the budget of chunks in flight back and forgets all of them; the ring is about to be closed.
     void reset_read_ahead_locked() noexcept {
-        if (const uint64_t bytes = read_ahead_inflight_bytes_locked(); arbiter_ && bytes > 0ULL) {
+        if (const uint64_t bytes = read_ahead_inflight_bytes_locked(); arbiter_ && cfg_.read_ahead_budget && bytes > 0ULL) {
             arbiter_->release_bytes(NvmePriority::P2_L14Engram_Lookahead, bytes);
         }
         read_ahead_ = {};
@@ -2929,7 +2937,7 @@ private:
     NvmeArbiter*                       arbiter_       = nullptr;
     uint32_t                           next_gen_      = 1u;
     AsyncReadFlight                    flight_{};
-    std::array<ReadAheadChunk, kReadAheadMaxChunks> read_ahead_{};
+    std::array<ReadAheadChunk, kReadAheadLane> read_ahead_{};
     Tp2NvmeEngineStats                 stats_{};
     std::vector<UringReadSqe>          sqe_scratch_;
     std::vector<UringReadSqe>          w2_sqe_scratch_;
