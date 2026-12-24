@@ -1347,8 +1347,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (lm_subs >= 2 && chunk == engine->max_prefill_chunk && resident_decoders == 0 && !slice.active() &&
                 slice.digest != 1 && !was_resume_first && !r.grammar.active() && !engine->profile_ops_enabled &&
                 !ds41::prefill_must_yield_after_chunk(pf_q, sl.request_id, pf_short_thresh, engine->prefill_order, chunk)) {
-                lm_group = ds41::tp1_lm::plan_group(rem_prompt_tokens, chunk, lm_subs,
-                                                    engine->tp4_runtime.tp1_layer_major_tail());
+                // forward_tokens_shared() takes chunks of one prompt only if they start on a KV page.
+                const bool tail = engine->tp4_runtime.tp1_layer_major_tail() &&
+                                  (r.prefill_done + chunk) % ds41::prefix_resume::kGranule == 0;
+                lm_group = ds41::tp1_lm::plan_group(rem_prompt_tokens, chunk, lm_subs, tail);
                 if (lm_group.two_tails()) {
                     std::vector<int> rows(static_cast<size_t>(lm_group.count), chunk);
                     rows[0]  = lm_group.last_rows;
