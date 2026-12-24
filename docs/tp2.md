@@ -91,7 +91,7 @@ rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} spark-02:ds41-run/
 
 Rank 0 needs the same ten files with `rank0` in their names. Afterwards you can delete the files of rank 1 there.
 
-**A pack from before the compact form:** up to v0.18 the packer wrote every expert at its full size. Such a pack works as before, and you do not have to do anything. The size of `rank<r>.experts.bin` says which form it has: 145.0&nbsp;GB full, 139.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory, on both Sparks:
+**A pack made with a development build before v0.19.0:** the packer then wrote every expert at its full size. Such a pack still works, and you do not have to do anything. The size of `rank<r>.experts.bin` says which form it has: 145.0&nbsp;GB full, 139.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory, on both Sparks:
 
 ```bash
 python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp2" "$HOME/models/ds41-pack-tp2-compact"
@@ -101,7 +101,7 @@ python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp2" "$HOME/models/ds
 - It needs 139&nbsp;GB of free space per rank and took about 2 minutes here. The other files become hard links and need no space.
 - `pack_manifest.json` stays as it was, so it still lists the size of the old experts file. The engine does not read that entry, but the manifest must be the same on both Sparks. So convert both packs, or copy a new one to both.
 - Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory and start the server. The log says `experts file and resident slots: compact`.
-- Once the server runs, you can delete the old directory. Keep it if you want to go back to v0.18 or older: those versions refuse the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
+- Once the server runs, you can delete the old directory. Keep it if you want to go back to such a build: it cannot read the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
 
 Optional: this checks the free memory, the MTU, the error counters of the link and the headers of the pack files. Run it on each Spark with its own rank, and name the two network interfaces of the cable:
 
