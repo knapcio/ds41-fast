@@ -2528,6 +2528,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         tp2_prefill_own_slots_, tp2_staging_slots_, is_mode_a && env_flag_default_on("DS41_TP2_PREFILL_BANK_STAGING"),
         ds41::tp2::expert_slab_layout(tp2_expb_index_.hdr.blob_stride_bytes).split_slots);
     tp2_prefill_bank_slots_ = pf_banks.total();
+    // Two banks of one slot are too few for a stream. They keep the reads bank by bank.
+    const bool prefill_stream = is_mode_a && ds41::tp2_wave_lm::env_prefill_stream() &&
+                                ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() &&
+                                ds41::tp2::kPrefillScratchBanks * tp2_prefill_bank_slots_ >= ds41::tp2::PrefillStream::kMinSlots;
 
     const int default_partials_max_m = (d_pf_scratch_arena_ != nullptr)
         ? tp2_stage_a::kDefaultModeBPartialsMaxM
@@ -2565,7 +2569,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const uint64_t strip_ctr_bytes =
         ds41::tp2_split_moe::env_tp2_decode_stream() ? ds41::split_strips::kCounterWords * sizeof(uint32_t) : 0ULL;
     const uint64_t aux_tp2_bytes = aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes +
-        strip_ctr_bytes + ds41::tp2::kPageBytes;
+        strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes;
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
@@ -2927,8 +2931,6 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (pf_banks.borrowed > 0u) pf_bufs.push_back({tp2_staging_slab_.data(), tp2_staging_slab_.requested_bytes()});
     ds41::tp2::Tp2NvmeEngineConfig pf_ucfg{};
     pf_ucfg.enable_apst_keepalive = false;
-    const bool prefill_stream = is_mode_a && ds41::tp2_wave_lm::env_prefill_stream() &&
-                                ds41::tp2_wave_lm::env_tp2_prefill_eid_wave();
     if (prefill_stream) {
         pf_ucfg.read_ahead_chunk_bytes = ds41::tp2::kStreamChunkBytes;
         pf_ucfg.read_ahead_chunks      = ds41::tp2::kStreamWindowBytes / ds41::tp2::kStreamChunkBytes;
@@ -3112,6 +3114,8 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     }
 
     // 2. Shutdown both io_uring engines before releasing registered HOST_NUMA slabs
+    if (tp2_wave_trace_ && preserve_gpu_bufs) tp2_trace_forget_events();
+    tp2_wave_trace_.reset();
     tp2_pf_stream_.shutdown();
     tp2_prefill_uring_.shutdown();
     tp2_uring_.shutdown();

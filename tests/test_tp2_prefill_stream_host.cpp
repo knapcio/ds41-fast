@@ -30,6 +30,8 @@ class LazyDrive final : public INvmeUringBackend {
 public:
     explicit LazyDrive(uint32_t seed) : rng_(seed) {}
     std::atomic<int> fail_after{-1};
+    uint32_t         asked = 0u; // requests so far
+    bool             stuck = false;
 
     bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>& bufs, int) override {
         entries_ = cfg.ring_entries;
@@ -48,13 +50,14 @@ public:
             const auto* dst  = static_cast<const uint8_t*>(s[i].dst);
             CHECK(dst >= base && dst + s[i].len <= base + bufs_[s[i].buf_index].bytes);
             flying_.push_back(s[i]);
+            ++asked;
         }
         return true;
     }
     bool poll_cqes(uint32_t max, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
         out.clear();
         fault = NvmeFaultCode::None;
-        for (uint32_t n = static_cast<uint32_t>(rng_() % 4u); n > 0u && out.size() < max && !flying_.empty(); --n) land(out);
+        for (uint32_t n = stuck ? 2u : static_cast<uint32_t>(rng_() % 4u); n > 0u && out.size() < max && flying_.size() > stuck; --n) land(out);
         return true;
     }
     bool wait_cqes(uint32_t want, bool, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
@@ -67,7 +70,7 @@ public:
 
 private:
     void land(std::vector<UringCqe>& out) {
-        const size_t i = rng_() % flying_.size();
+        const size_t i = stuck + rng_() % (flying_.size() - stuck); // the first one never lands
         const UringReadSqe s = flying_[i];
         flying_.erase(flying_.begin() + static_cast<std::ptrdiff_t>(i));
         const bool bad = fail_after.load() >= 0 && fail_after.fetch_sub(1) == 0;
@@ -102,7 +105,8 @@ struct Rig {
     PrefillStream      stream;
     std::atomic<uint64_t> gpu_done{0ULL};
 
-    Rig(uint32_t slots, uint32_t seed, bool thread, uint32_t window = kStreamWindowBytes / kStreamChunkBytes) {
+    Rig(uint32_t slots, uint32_t seed, bool thread, uint32_t window = kStreamWindowBytes / kStreamChunkBytes,
+        uint32_t timeout_ms = kDefaultEnterTimeoutMs) {
         CHECK(slab.alloc(slots * g_slot, true) && pad.alloc(kPageBytes, true));
         auto d = std::make_unique<LazyDrive>(seed);
         drive = d.get();
@@ -110,6 +114,7 @@ struct Rig {
         c.read_ahead_chunk_bytes = kStreamChunkBytes;
         c.read_ahead_chunks      = window;
         c.read_ahead_budget      = false;
+        c.backend_cfg.enter_timeout_ms = timeout_ms;
         CHECK(engine.init(c, std::move(d), {{slab.data(), slab.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}}, 1u, pad.data()));
         PrefillStream::Config s{};
         for (uint32_t i = 0u; i < slots; ++i) s.slots.push_back({slab.bytes_ptr() + i * g_slot, 0u});
@@ -139,7 +144,7 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread) {
             gpu.pop_front();
         }
     };
-    const StreamWaveRule rule{1u + rng() % (slots / 2u), 1u};
+    const StreamWaveRule rule{1u + static_cast<uint32_t>(rng() % (slots / 2u)), 1u};
     const StreamWaveRule used{rule.full, 1u + static_cast<uint32_t>(rng() % rule.full)};
     for (int pass = 0; pass < 3; ++pass) {
         for (uint32_t layer = 0u; layer < 12u; ++layer) {
@@ -219,9 +224,10 @@ void a_right_guess_is_read_once() {
 }
 
 void a_failed_read_ends_the_sweep() {
-    for (const bool thread : {false, true}) {
+    for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
         Rig rig(8u, 5u, thread);
-        rig.drive->fail_after.store(5);
+        if (hook) rig.stream.fail_next_read();
+        else      rig.drive->fail_after.store(5);
         rig.stream.begin_layer(0, {1, 2, 3, 4, 5, 6});
         uint32_t n = 1u;
         for (size_t at = 0u; at < 6u && n > 0u; at += n) {
@@ -231,6 +237,71 @@ void a_failed_read_ends_the_sweep() {
         }
         CHECK(n == 0u && rig.stream.failed() && !rig.stream.drain());
     }
+}
+
+// A read ahead that no layer takes fails after the last wave. The prefill has to see it before it ends.
+void a_failed_unused_read_fails_the_prefill() {
+    for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
+        Rig rig(16u, 6u, thread);
+        rig.stream.begin_layer(38, {});
+        if (hook) {
+            CHECK(rig.stream.start_unused_read_that_fails(39, 7u));
+        } else {
+            rig.drive->fail_after.store(0);
+            rig.stream.guess(39, {7});
+            for (int i = 0; !thread && i < 4 && rig.stream.stats().guessed == 0u; ++i) rig.stream.pump();
+            while (thread && rig.stream.stats().guessed == 0u) std::this_thread::yield();
+        }
+        rig.stream.begin_layer(39, {}); // every expert of layer 39 is resident
+        CHECK(!rig.stream.finish_reads() && rig.stream.failed() && rig.stream.ready());
+    }
+}
+
+void the_end_of_a_prefill_waits_for_the_drive_only() {
+    for (const bool thread : {false, true}) {
+        Rig rig(16u, 9u, thread);
+        rig.stream.begin_layer(39, {3, 4});
+        CHECK(rig.stream.next_wave(0u, {2u, 2u}) == 2u);
+        CHECK(rig.stream.launched(rig.stream.next_id(), 0u, 2u, {}, [] { return true; })); // still on the GPU below
+        rig.stream.guess(40, {1, 2, 5, 6, 7, 8});
+        CHECK(rig.stream.finish_reads() && rig.drive->in_flight() == 0u);
+        CHECK(rig.stream.slot_ref(39, 3) != nullptr && rig.stream.slot_ref(40, 1) == nullptr);
+        rig.gpu_done.store(1u);
+        CHECK(rig.stream.drain());
+    }
+}
+
+// A guess that turns out wrong asks the drive for nothing more, and its slot is free only when its reads have landed.
+void a_dropped_guess_stops_reading() {
+    Rig rig(8u, 4u, false, /*window=*/1u);
+    rig.stream.begin_layer(1, {});
+    rig.stream.guess(2, {50});
+    while (rig.drive->asked == 0u) rig.stream.pump();
+    CHECK(rig.drive->asked == 1u && g_slot > kStreamChunkBytes);
+    rig.stream.begin_layer(2, {60});
+    while (rig.stream.next_wave(0u, {1u, 1u}) == 0u) {}
+    CHECK(rig.drive->asked == 1u + (g_slot + kStreamChunkBytes - 1u) / kStreamChunkBytes);
+    CHECK(rig.stream.stats().read == 1u && !rig.stream.failed());
+    // The same expert again, now needed: read from the start.
+    CHECK(rig.stream.launched(1u, 0u, 1u, {}, [] { return true; }));
+    rig.gpu_done.store(1u);
+    rig.stream.begin_layer(2, {50});
+    CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u && holds(rig.stream.slot_ref(2, 50), 2u, 50u));
+}
+
+// One read never lands while others keep landing.
+void a_stuck_read_does_not_hide_behind_others() {
+    Rig rig(16u, 8u, false, 8u, /*timeout_ms=*/30u);
+    rig.drive->stuck = true;
+    std::vector<uint16_t> needed;
+    for (uint16_t e = 0u; e < 384u; ++e) needed.push_back(e);
+    const uint64_t t0 = steady_now_ns();
+    int layer = 0;
+    while (!rig.stream.failed() && steady_now_ns() - t0 < 5000000000ULL) {
+        rig.stream.begin_layer(++layer % 40, needed); // drops what has landed, so other reads never end
+        for (int i = 0; i < 4; ++i) rig.stream.pump();
+    }
+    CHECK(rig.stream.failed() && rig.engine.last_fault_code() == NvmeFaultCode::Timeout);
 }
 
 void waves_cover_every_expert() {
@@ -261,6 +332,10 @@ int main() {
         g_slot = slot;
         a_right_guess_is_read_once();
         a_failed_read_ends_the_sweep();
+        a_failed_unused_read_fails_the_prefill();
+        the_end_of_a_prefill_waits_for_the_drive_only();
+        a_dropped_guess_stops_reading();
+        a_stuck_read_does_not_hide_behind_others();
         for (uint32_t seed = 1u; seed <= 24u; ++seed) random_layers(seed, 6u + seed, false);
         for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(100u + seed, 8u + 3u * seed, true);
     }

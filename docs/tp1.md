@@ -157,6 +157,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | `DS41_PREFILL_CHUNK` | `16384` | Tokens per prefill chunk. Smaller chunks read the missing experts more often, which makes long prompts slower. If memory is short at the start, the engine uses `8192` and logs a warning |
 | `DS41_TP1_LAYER_MAJOR` | `1` | Lets the chunks of a long prompt share their reads in the first 20 layers. `0` runs chunk by chunk, with the same output bits. `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` (`4`) sets how many chunks go together, `2` to `8`. [More about both](tuning.md#shipped-defaults) |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
+| `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading experts while the GPU computes a prompt, and starts on the next layer early. `0` reads them bank by bank, with the same output bits |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
 | `DS41_OFFLOAD_EMBED` | `1` | Leaves `embed.weight` on the SSD. `0` keeps it in RAM |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |

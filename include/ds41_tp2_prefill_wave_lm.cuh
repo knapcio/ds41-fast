@@ -99,7 +99,7 @@ inline bool env_tp2_prefill_bank0_prestream() noexcept {
 
 // DS41_PREFILL_STREAM=1: the cold experts of a prefill come through one pool of slots (ds41_tp2_prefill_stream.hpp).
 inline bool env_prefill_stream() noexcept {
-    return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), false);
+    return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), true);
 }
 
 // The next layer's router on the input of this layer's experts says which experts that layer will probably use. A
@@ -366,6 +366,25 @@ inline AscendingEidWavePlan plan_ascending_eid_waves(
     }
 
     return plan;
+}
+
+// DS41_TEST_PREFILL_READ_FAULT=<rank>,<rows>[,unused]: a test. One expert read of that rank fails in the first prefill
+// chunk with that many rows or more, as if the drive had reported an error: one that a wave of layer 10 waits for, or
+// with `unused` one that no wave takes, behind the last wave of the chunk. `rows` counts for layer 10.
+enum class TestReadFault : uint8_t { None, Needed, Unused };
+inline TestReadFault test_prefill_read_fault(int rank, int layer, bool last_layer, int rows) noexcept {
+    static const char* const raw = std::getenv("DS41_TEST_PREFILL_READ_FAULT");
+    static bool armed = raw != nullptr && raw[0] != '\0';
+    static bool chosen = false; // this chunk has enough rows; its last layers have fewer
+    int want_rank = -1, want_rows = 0;
+    if (!armed || std::sscanf(raw, "%d,%d", &want_rank, &want_rows) != 2 || rank != want_rank || want_rows < 1) {
+        return TestReadFault::None;
+    }
+    const bool unused = std::strstr(raw, ",unused") != nullptr;
+    if (layer == 10) chosen = rows >= want_rows;
+    if (!chosen || !(unused ? last_layer : layer == 10)) return TestReadFault::None;
+    armed = false;
+    return unused ? TestReadFault::Unused : TestReadFault::Needed;
 }
 
 // One wave over [e_lo, e_hi) that reads only what it uses.

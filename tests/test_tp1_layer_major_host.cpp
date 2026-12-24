@@ -603,6 +603,7 @@ public:
         if (layer >= 0) prestream_valid = true, prestream_layer = layer;
         return true;
     }
+    void tp2_trace_flush() {}
     bool drain_tp2_pf_prestream(std::string* = nullptr) {
         wasted_prestreams += prestream_valid;
         prestream_valid = false;

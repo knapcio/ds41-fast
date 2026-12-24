@@ -9,10 +9,15 @@
 // prompts by the shared pass (28d_shared_prefill.cuh). The routed W2 accumulates into the output in canonical slot order
 // over all waves, see ds41_tp2_prefill_wave_lm.cuh.
 
-// DS41_PREFILL_WAVE_TRACE=<file>: a timeline of every wave sweep, one JSON object per line. Measurement only.
+// DS41_PREFILL_WAVE_TRACE=<file>: a timeline of every wave sweep, one JSON object per line. Measurement only, off with 0.
 // h = host time, g = GPU time, both in microseconds since the first mark of the chunk.
 struct Ds41Tp4Runtime::Tp2WaveTrace {
     struct Mark { char kind; int layer, wave, bank, count; double host_us; int ev; };
+    static constexpr size_t kFlushAt = 32768u;
+    ~Tp2WaveTrace() {
+        if (file) std::fclose(file);
+        for (cudaEvent_t e : events) (void)cudaEventDestroy(e);
+    }
     FILE* file = nullptr;
     std::vector<cudaEvent_t> events;
     std::vector<Mark> marks;
@@ -22,14 +27,20 @@ struct Ds41Tp4Runtime::Tp2WaveTrace {
 };
 
 void Ds41Tp4Runtime::tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept {
-    static const char* const path = std::getenv("DS41_PREFILL_WAVE_TRACE");
-    if (!path || !*path) return;
+    static const char* path = std::getenv("DS41_PREFILL_WAVE_TRACE");
+    if (!path || !*path || std::strcmp(path, "0") == 0) return;
     if (!tp2_wave_trace_) {
+        FILE* const f = std::fopen(path, "a");
+        if (!f) {
+            std::fprintf(stderr, "[ds41_tp2] rank=%d WARNING: DS41_PREFILL_WAVE_TRACE: cannot open %s\n", weights_->rank(), path);
+            path = nullptr;
+            return;
+        }
         tp2_wave_trace_ = std::make_shared<Tp2WaveTrace>();
-        tp2_wave_trace_->file = std::fopen(path, "a");
+        tp2_wave_trace_->file = f;
     }
     Tp2WaveTrace& t = *tp2_wave_trace_;
-    if (!t.file) return;
+    if (t.marks.size() >= Tp2WaveTrace::kFlushAt) tp2_trace_flush(); // whatever the caller forgets
     const auto next_event = [&]() {
         if (t.used == static_cast<int>(t.events.size())) {
             cudaEvent_t e = nullptr;
@@ -53,6 +64,8 @@ void Ds41Tp4Runtime::tp2_trace(char kind, int layer, int wave, int bank, int cou
     }
     t.marks.push_back(m);
 }
+
+void Ds41Tp4Runtime::tp2_trace_forget_events() noexcept { tp2_wave_trace_->events.clear(); }
 
 void Ds41Tp4Runtime::tp2_trace_flush() noexcept {
     if (!tp2_wave_trace_ || !tp2_wave_trace_->file || tp2_wave_trace_->marks.empty()) return;
@@ -93,6 +106,15 @@ bool Ds41Tp4Runtime::drain_tp2_pf_prestream(std::string* err_out) noexcept {
         if (err_out) *err_out = "NVMe offload: the read ahead of a prefill layer failed";
     }
     return ok;
+}
+
+// At the end of every prefill forward, also of one that stops early: no read of the stream is still open, and none of
+// them has failed, the unused ones included.
+bool Ds41Tp4Runtime::finish_tp2_prefill_reads(std::string* err_out) noexcept {
+    if (!tp2_pf_stream_.ready() || tp2_pf_stream_.finish_reads()) return true;
+    poison_nvme_offload();
+    if (err_out) *err_out = "NVMe offload: a read ahead of the prefill failed";
+    return false;
 }
 
 // Reads `eids` of `layer` into `bank` in disk order, after the GPU has finished with the bank.
@@ -310,7 +332,19 @@ bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, co
     return false;
 }
 
-// DS41_PREFILL_STREAM=1: both banks become one pool of slots with its own reader thread.
+namespace {
+constexpr size_t kTp2GuessPairs    = static_cast<size_t>(ds41::tp2_wave_lm::kGuessRows) * kTopK;
+constexpr size_t kTp2GuessBlkBytes = static_cast<size_t>(kCsrParallelBlocks) * kNumRoutedExperts * sizeof(int32_t);
+} // namespace
+
+// What init_tp2_prefill_stream() allocates: 840 KiB, nothing without guesses. The host keeps the counts of every chunk
+// of a shared sweep.
+uint64_t Ds41Tp4Runtime::tp2_guess_bytes() noexcept {
+    if (ds41::tp2_wave_lm::env_stream_guess_min() == 0) return 0ULL;
+    return kTp2GuessPairs * (sizeof(int32_t) + sizeof(float)) + (1u + kTp2MaxPrefillChunks) * kTp2GuessBlkBytes;
+}
+
+// DS41_PREFILL_STREAM (on): both banks become one pool of slots with its own reader thread.
 bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks) {
     ds41::tp2::PrefillStream::Config c{};
     for (uint32_t i = 0u; i < banks.slots_per_bank; ++i) {
@@ -323,12 +357,12 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
     c.arbiter     = &tp2_arbiter_;
     c.file_offset = [this](uint32_t layer, uint16_t e) { return tp2_prefill_ctrl_.expert_file_offset(layer, e); };
     c.wave_done   = [this](uint64_t wave) { return cudaEventQuery(tp2_pf_bank_ev_[wave & 1u]) == cudaSuccess; };
-    constexpr size_t kPairs = static_cast<size_t>(ds41::tp2_wave_lm::kGuessRows) * kTopK;
-    constexpr size_t kBlkBytes = static_cast<size_t>(kCsrParallelBlocks) * kNumRoutedExperts * sizeof(int32_t);
-    if (cudaMalloc(&d_tp2_guess_eids_, kPairs * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&d_tp2_guess_rw_, kPairs * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_tp2_guess_blk_, kBlkBytes) != cudaSuccess ||
-        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_guess_blk_), kBlkBytes * kTp2MaxPrefillChunks, cudaHostAllocDefault) != cudaSuccess) {
+    if (ds41::tp2_wave_lm::env_stream_guess_min() > 0 && // counted by the memory plan, see tp2_guess_bytes()
+        (cudaMalloc(&d_tp2_guess_eids_, kTp2GuessPairs * sizeof(int32_t)) != cudaSuccess ||
+         cudaMalloc(&d_tp2_guess_rw_, kTp2GuessPairs * sizeof(float)) != cudaSuccess ||
+         cudaMalloc(&d_tp2_guess_blk_, kTp2GuessBlkBytes) != cudaSuccess ||
+         cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_guess_blk_), kTp2GuessBlkBytes * kTp2MaxPrefillChunks,
+                       cudaHostAllocDefault) != cudaSuccess)) {
         return false;
     }
     int device = 0;
@@ -467,6 +501,15 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     }
 
     const bool stream = tp2_pf_stream_.ready();
+    const auto test_fault = wl::test_prefill_read_fault(weights_->rank(), layer, layer + 1 >= tp2_pf_end_layer_, rows);
+    if (test_fault != wl::TestReadFault::None) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_TEST_PREFILL_READ_FAULT: %s read of layer %d fails now\n", weights_->rank(),
+                     test_fault == wl::TestReadFault::Needed ? "a needed" : "an unused", layer);
+        if (test_fault == wl::TestReadFault::Needed) {
+            if (stream) tp2_pf_stream_.fail_next_read();
+            else        tp2_prefill_uring_.force_fault(ds41::tp2::NvmeFaultCode::IoError);
+        }
+    }
     const auto cold_slot = [&](int bank, uint16_t e) -> const uint8_t* {
         return stream ? tp2_pf_stream_.slot_ref(layer, e) : tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(bank), e);
     };
@@ -547,6 +590,12 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
                 ",\"guessed\":" + std::to_string(t.guessed) + ",\"used\":" + std::to_string(t.guess_used) +
                 ",\"dropped\":" + std::to_string(t.dropped) + ",\"evicted\":" + std::to_string(t.evicted) +
                 ",\"wait_ms\":" + std::to_string(static_cast<double>(t.wait_ns) * 1e-6) + "}\n";
+        }
+        if (test_fault == wl::TestReadFault::Unused) {
+            uint16_t e = 0u;
+            while (std::binary_search(needed.begin(), needed.end(), e)) ++e;
+            std::fprintf(stderr, "[ds41_tp2] rank=%d the unused read of expert %d is %s\n", weights_->rank(), static_cast<int>(e),
+                         tp2_pf_stream_.start_unused_read_that_fails(layer, e) ? "on the drive" : "NOT started");
         }
         if (!plan.all_hot) {
             drain_on_failure.rt = nullptr;
