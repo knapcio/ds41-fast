@@ -20,10 +20,13 @@
 //           R = 32 (C1..C8)  -> 2.07 MB/slot (100% inside GB10 24 MiB L2)
 //           R = 16 (C9..C16) -> 1.03 MB/slot (16.5 MB total across 16 slots!)
 //       * `b_s[V_local]` in BF16: 64 KiB/slot
-//   - Env gate: `DS41_HFD_FASTWEIGHTS` (default `0`).
+//   - Env gate: `DS41_HFD_FASTWEIGHTS` (default `1` with three and four nodes, `0` with one and two).
 // ============================================================================
 
+#include "ds41_nvme_offload_spec.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -60,7 +63,7 @@ static constexpr uint64_t kKeySaltCtx  = 0xBF58476D1CE4E5B9ULL;
 static constexpr uint64_t kKeySaltTok  = 0x94D049BB133111EBULL;
 
 struct HfdConfig {
-    bool    enabled         = false;  // env DS41_HFD_FASTWEIGHTS (default 0)
+    bool    enabled         = false;  // set by default_config_from_env
     int32_t rank            = kRankHigh; // 32 (C1..C8) or 16 (C9..C16)
     float   eta_b           = 1.00f;  // unigram bias base learning rate (Hessian-calibrated for KL)
     float   eta_f           = 2.00f;  // associative fast-weight base learning rate (Hessian-calibrated)
@@ -78,9 +81,11 @@ struct HfdConfig {
     float   pa_eta_f        = 0.40f;  // greedy T=0 sparse Passive-Aggressive matrix step
 };
 
-inline bool env_hfd_fastweights_enabled() noexcept {
-    const char* s = std::getenv("DS41_HFD_FASTWEIGHTS");
-    if (!s || s[0] == '\0') return false; // default 0
+// DS41_HFD_FASTWEIGHTS. Three and four nodes: on, only 0/false/off/no turns it off. One and two nodes: off, only
+// 1/true/on/yes turns it on.
+inline bool parse_hfd_fastweights(const char* s, int world_size) noexcept {
+    const bool def = !ds41::tp::uses_nvme_offload(world_size);
+    if (!s || s[0] == '\0') return def;
     char buf[16]{};
     size_t n = 0;
     while (s[n] != '\0' && n + 1 < sizeof(buf)) {
@@ -88,10 +93,14 @@ inline bool env_hfd_fastweights_enabled() noexcept {
         ++n;
     }
     buf[n] = '\0';
-    return std::strcmp(buf, "1") == 0 ||
-           std::strcmp(buf, "true") == 0 ||
-           std::strcmp(buf, "on") == 0 ||
-           std::strcmp(buf, "yes") == 0;
+    for (const char* opposite : def ? std::array{"0", "false", "off", "no"} : std::array{"1", "true", "on", "yes"}) {
+        if (std::strcmp(buf, opposite) == 0) return !def;
+    }
+    return def;
+}
+
+inline bool env_hfd_fastweights_enabled(int world_size) noexcept {
+    return parse_hfd_fastweights(std::getenv("DS41_HFD_FASTWEIGHTS"), world_size);
 }
 
 DS41_HFD_HD int32_t choose_rank_for_concurrency(int32_t active_slots) noexcept {
@@ -172,9 +181,9 @@ DS41_HFD_HD void sanitize_config(HfdConfig& cfg) noexcept {
     if (!hfd_isfinite_f32(cfg.pa_eta_f) || cfg.pa_eta_f < 0.0f) cfg.pa_eta_f = 0.40f;
 }
 
-inline HfdConfig default_config_from_env(int32_t active_slots = 1) noexcept {
+inline HfdConfig default_config_from_env(int32_t active_slots, int world_size) noexcept {
     HfdConfig cfg{};
-    cfg.enabled = env_hfd_fastweights_enabled();
+    cfg.enabled = env_hfd_fastweights_enabled(world_size);
     cfg.rank    = choose_rank_for_concurrency(active_slots);
     sanitize_config(cfg);
     return cfg;

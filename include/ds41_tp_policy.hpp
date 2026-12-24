@@ -80,6 +80,7 @@ struct TpFeaturePolicy {
     bool nvme_offload     = false; // W in {1, 2}
     bool lazy_vision      = false; // W in {1, 2}
     bool default_z2b_mxfp8 = false; // W in {3, 4}
+    bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
 
     // Any projection that reads only this rank's rows and gathers the rest.
     constexpr bool sharded_reads() const noexcept { return sharded_qkv || sharded_engram || sharded_main_proj; }
@@ -104,6 +105,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.nvme_offload      = uses_nvme_offload(c.world_size);
     p.lazy_vision       = uses_nvme_offload(c.world_size);
     p.default_z2b_mxfp8 = (c.world_size == 3 || c.world_size == 4);
+    p.roce_td_verbs     = two;
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }

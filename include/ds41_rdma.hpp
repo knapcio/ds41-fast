@@ -106,6 +106,7 @@ struct DualRailConfig {
     void* (*alloc_fn)(size_t bytes) = nullptr;
     void  (*free_fn)(void* ptr)     = nullptr;
     std::string local_ip; // TCP listener address. Standalone benchmarks may omit it.
+    int world_size = 0;   // Selects how the QPs post (roce_verbs_policy). Standalone benchmarks: 0, as on three and four nodes.
 };
 
 // Per-hop rank skew diagnostics (populated ONLY when profile_skew_ is enabled; zero overhead when off).

@@ -185,6 +185,29 @@ void patch_file(const std::string& path, uint64_t off, const void* bytes, size_t
     ::close(fd);
 }
 
+// ---- 0. a pack behind a symlink ----
+void test_symlinked_pack() {
+    for (uint32_t world : {1u, 2u, 3u, 4u}) {
+        TempFile f;
+        PackSpec s{};
+        s.world = world;
+        write_pack(f.path, s);
+        const std::string link = f.path + ".link", dir_link = f.path + ".dir";
+        CHECK(::symlink(f.path.c_str(), link.c_str()) == 0);
+        CHECK(::symlink("/tmp", dir_link.c_str()) == 0);
+        for (bool o_direct : {false, true}) {
+            PackLoadOptions o{};
+            o.use_o_direct = o_direct;
+            PackVmmLoader direct, linked, dir;
+            CHECK(direct.load_file(f.path, o) && linked.load_file(link, o));
+            const auto* e = linked.find(eo::kTensorName);
+            CHECK(e != nullptr && std::memcmp(linked.tensor_data(e), direct.tensor_data(direct.find(eo::kTensorName)), e->data_nbytes) == 0);
+            CHECK(!dir.load_file(dir_link, o)); // still a regular file or nothing
+        }
+        CHECK(::unlink(link.c_str()) == 0 && ::unlink(dir_link.c_str()) == 0);
+    }
+}
+
 // ---- 1. policy ----
 void test_policy() {
     for (const char* env : {static_cast<const char*>(nullptr), "", "0", "1", "on", "off", "junk"}) {
@@ -787,6 +810,7 @@ void test_runtime_wiring() {
 } // namespace
 
 int main() {
+    test_symlinked_pack();
     test_policy();
     test_stage_plan();
     test_small_cache();

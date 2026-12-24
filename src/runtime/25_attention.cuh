@@ -1242,11 +1242,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
 
         // Stage B W4 (MiaAI-Lab 0112): prefetch `idx_wq_b` during KV source write ONLY when
         // short-context DSA skip is NOT active (`!omit_idx_wqb_l2pf`); omitted completely when skipped!
+        // One and two nodes only: its join before the indexer is not timed on three and four.
         SideStreamEventJoinGuard idx_wqb_l2pf_join_guard(
             stream_, s_aux_, ev_l2pf_trigger_, ev_aux_idle_, &aux_stream_used_);
         const bool run_kv_src_write_here =
             is_kv_source_layer(layer_id) && layer_id != 20 && !kv_source_already_written;
-        if (run_kv_src_write_here && is_idx_layer_cur && !omit_idx_wqb_l2pf &&
+        if (tp_policy_.nvme_offload && run_kv_src_write_here && is_idx_layer_cur && !omit_idx_wqb_l2pf &&
             !force_prefill_kernels && !sp_active && M_q > 0 && M_q <= 16 &&
             env_l2pf() && s_aux_ != nullptr && ev_l2pf_trigger_ != nullptr &&
             ev_aux_idle_ != nullptr && lw.idx_wq_b.valid()) {
@@ -2175,7 +2176,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         (s_aux_ != nullptr && ev_l2pf_trigger_ != nullptr), attn_l2pf_cap);
     // Stage B W4 (`@hackenschere` 0135): RAII side-stream join guard spans the entire
     // FlashAttention window so L2PF stays 100% overlapped during FlashAttention AND
-    // always joins back onto `stream_` before `wo_a` or on ANY early error return!
+    // always joins back onto `stream_` on ANY early error return!
     SideStreamEventJoinGuard attn_l2pf_join_guard(
         stream_, s_aux_, ev_l2pf_trigger_, ev_aux_idle_, &aux_stream_used_);
     if (run_attn_window_l2pf) {
@@ -2538,8 +2539,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         rt_rope_tail64_bf16_kernel<<<dim3(H_local, M_q), 32, 0, stream_>>>(
             d_o_local_, d_pos_q, freqs32, M_q, H_local, kHeadDim, true);
     }
-    // Join any forked attention-window L2PF side stream before `wo_a` / capture boundary.
-    if (attn_l2pf_join_guard.is_forked() && !attn_l2pf_join_guard.join()) {
+    // One and two nodes join the side stream of the attention-window L2PF before `wo_a`. Three and four nodes join it at the
+    // end of the segment (rejoin_aux_stream_checked): an event wait here would delay `wo_a` until the prefetch is done and
+    // keep it from overlapping the flash attention (PDL).
+    if (!attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload)) {
         if (err_out) *err_out = "attn_window_l2pf side-stream join failed";
         return false;
     }

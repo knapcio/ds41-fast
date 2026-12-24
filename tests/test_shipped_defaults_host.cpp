@@ -46,6 +46,7 @@
 #include "ds41_glp.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
+#include "ds41_hfd_fastweights.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_kv_vmm.hpp"
@@ -78,6 +79,7 @@
 #include "ds41_predraft_compact.hpp"
 #include "ds41_profiled_budget.hpp"
 #include "ds41_ring4_paired_rs.hpp"
+#include "ds41_roce_td_verbs.hpp"
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_sched.hpp"
@@ -158,6 +160,9 @@ std::vector<Row> table() {
         {"DS41_BATCH_PREFILL", "1", kOn, {}, state, "bool batch_prefill_enabled = true;"},
         {"DS41_CTRL_COALESCE_TRUNC", "1", kOn, [] { return b(ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env()); }},
         {"DS41_ROCE_PREFILL_CTRL", "1", kOn, [] { return b(ds41::prefill_ctrl::enabled_from_env()); }},
+        {"DS41_ROCE_TD_VERBS", "0", kOptIn, [] {
+             return b(ds41::comm::roce_verbs_policy(std::getenv("DS41_ROCE_TD_VERBS"), ds41::kWorldSize).thread_domains);
+         }},
         {"DS41_PREFILL_MULTI_PAIR_CMD", "1", kOn, [] { return b(ds41::prefill_run::enabled_from_env()); }},
         {"DS41_RESPONSES_STORE_MAX", "512", kValue, {}, "front/src/response_store.rs", "env_u32(\"DS41_RESPONSES_STORE_MAX\", 512)"},
         // Decode
@@ -308,6 +313,7 @@ std::vector<Row> table() {
         {"DS41_LMHEAD_G16_MAX_M", "64", kOn, [] { return n(ds41::lmhead_g16::env_max_rows()); }},
         {"DS41_LMHEAD_G16_WARPS", "16", kValue, [] { return n(ds41::lmhead_g16::env_scan_warps()); }},
         {"DS41_DSPARK_HEAD_G16", "0", kOptIn, [] { return b(ds41::dspark_g16::env_enabled(ds41::kWorldSize)); }},
+        {"DS41_HFD_FASTWEIGHTS", "1", kOn, [] { return b(ds41::hfd::env_hfd_fastweights_enabled(ds41::kWorldSize)); }},
         {"DS41_KV_BATCH_SNAPSHOT", "1", kOn, [] { return b(ds41::multislot_sync::env_kv_batch_snapshot()); }},
         {"DS41_MULTISLOT_SYNC_OPT", "0", kOptIn, [] { return b(ds41::multislot_sync::env_multislot_sync_opt()); }},
         {"DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", kOptIn, [] { return b(ds41::multislot_sync::env_dspark_prologue_commit_fix()); }},

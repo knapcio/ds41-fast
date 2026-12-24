@@ -2185,8 +2185,8 @@ bool Ds41Tp4Runtime::init(
         }
     }
 
-    // Pass 15P: HFD-1214 L2-Resident Sharded Hippocampal Fast-Weights (`DS41_HFD_FASTWEIGHTS=1`, <= 18 MB, fail-closed!)
-    hfd_cfg_ = ds41::hfd::default_config_from_env(cfg_.max_slots);
+    // Pass 15P: HFD-1214 L2-Resident Sharded Hippocampal Fast-Weights (`DS41_HFD_FASTWEIGHTS`, <= 18 MB, fail-closed!)
+    hfd_cfg_ = ds41::hfd::default_config_from_env(cfg_.max_slots, weights_->world_size());
     hfd_upd_pending_ = false;
     if (hfd_cfg_.enabled && weights_->has_dspark() && weights_->head_weight().valid()) {
         const size_t kHfdBudgetBytes = 18u * 1024u * 1024u;

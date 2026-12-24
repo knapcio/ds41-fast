@@ -23,6 +23,7 @@
 #include "ds41_ptx_l2_hints.cuh"
 #include "ds41_roce_td_verbs.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -155,6 +156,7 @@ struct MockVerbsState {
     int fail_parent_pd_errno      = 0;
     int fail_create_qp_ex_errno   = 0;
     uint32_t hca_max_inline       = 256u;
+    uint32_t hca_inline_floor     = 0u; // a created QP reports at least this much
     int enomem_burst_remaining    = 0;
     int hard_post_error           = 0;
     std::atomic<bool>* trigger_abort_on_attempt = nullptr;
@@ -228,6 +230,7 @@ struct MockVerbsOps {
             err_out = EINVAL;
             return nullptr;
         }
+        actual_inline = std::max(actual_inline, st->hca_inline_floor);
         ++st->live_qp;
         err_out = 0;
         return reinterpret_cast<QpPtr>(0x3003);
@@ -242,6 +245,7 @@ struct MockVerbsOps {
         const ds41::comm::RoceTdQpParams&, uint32_t& actual_inline
     ) const noexcept {
         if (actual_inline > st->hca_max_inline) return nullptr;
+        actual_inline = std::max(actual_inline, st->hca_inline_floor);
         ++st->live_qp;
         return reinterpret_cast<QpPtr>(0x5005);
     }
@@ -465,6 +469,41 @@ static void test_roce_td_verbs_and_nap() {
         ms.enomem_burst_remaining = 3;
         REQUIRE(!td.post_rdma_write_with_flag(req, nullptr, poll_fn, &drain_ctx));
         td.destroy_all();
+    }
+
+    // 2c'. Three and four nodes post as in v0.18.0: no thread domains unless asked for, at most 64 inline bytes on the
+    // two-sided QP, and a full send queue fails the post at once.
+    {
+        for (const char* env : {static_cast<const char*>(nullptr), "", "0", "1"}) {
+            const bool set = env != nullptr && env[0] != '\0', one = set && env[0] == '1';
+            for (int world : {0, 1, 2, 3, 4}) {
+                const RoceVerbsPolicy v = roce_verbs_policy(env, world);
+                const bool two = world == 2;
+                REQUIRE(v.thread_domains == (set ? one : two));
+                REQUIRE(v.imm_inline_bytes == (two ? 256u : 64u));
+                REQUIRE(v.max_enomem_retries == (two ? 64u : 0u));
+
+                MockVerbsState ms{};
+                ms.hca_inline_floor = 92u; // mlx5 rounds a request for 64 bytes up
+                RoceTdContextT<MockVerbsOps> qp(MockVerbsOps{&ms});
+                RoceTdQpParams p{};
+                p.preferred_inline   = v.imm_inline_bytes;
+                p.inline_limit       = v.imm_inline_limit;
+                p.max_enomem_retries = v.max_enomem_retries;
+                REQUIRE(qp.init_qp(fake_ctx, fake_pd, fake_cq, fake_cq, p, v.thread_domains));
+                REQUIRE(qp.td_active() == v.thread_domains);
+                for (uint32_t len : {64u, 65u, 256u}) {
+                    RoceTdWriteImmReq imm{};
+                    imm.length = len;
+                    REQUIRE(qp.post_rdma_write_imm(imm));
+                    REQUIRE(ms.last_data_inline == (two || len <= 64u));
+                }
+                ms.post_attempts = 0;
+                ms.enomem_burst_remaining = 1;
+                REQUIRE(qp.post_rdma_write_imm(RoceTdWriteImmReq{}) == two);
+                REQUIRE(ms.post_attempts == (two ? 2 : 1));
+            }
+        }
     }
 
     // 2d. RoceIdleNapController state machine
@@ -694,6 +733,22 @@ static void test_graph_resilience_and_side_stream_join() {
         REQUIRE(log[1] == "wait(s=2,ev=10)");
         REQUIRE(log[2] == "rec(ev=20,s=2)");
         REQUIRE(log[3] == "wait(s=1,ev=20)");
+
+        // Three and four nodes leave the join to the end of the segment: the guard must not touch the main stream, neither
+        // where the window ends nor in its destructor, and the flag that makes rejoin_aux_stream_checked join stays set.
+        for (bool join_now : {true, false}) {
+            log.clear();
+            {
+                SideStreamEventJoinGuardT<int, int, MockSideStreamOps> g(
+                    /*main=*/1, /*aux=*/2, /*ev_fork=*/10, /*ev_done=*/20, &aux_used, MockSideStreamOps{&log, false});
+                REQUIRE(g.fork() && g.join_or_defer(join_now) && !g.is_forked());
+            }
+            REQUIRE(aux_used == !join_now);
+            REQUIRE(log.size() == (join_now ? 4u : 2u));
+        }
+        // Without a fork there is nothing to do either way.
+        SideStreamEventJoinGuardT<int, int, MockSideStreamOps> idle(1, 2, 10, 20, &aux_used, MockSideStreamOps{&log, true});
+        REQUIRE(idle.join_or_defer(true) && idle.join_or_defer(false) && aux_used);
     }
 
     // 4e. Stage-B P0-1..P0-4, P1-5, P1-8, P1-9 source contract checks
@@ -749,6 +804,24 @@ static void test_graph_resilience_and_side_stream_join() {
         REQUIRE(s29.find("decode_graphs_.record_capture_failure(skey);") != std::string::npos);
         REQUIRE(s32.find("dspark_full_graphs_.advance_capture_step();") != std::string::npos);
         REQUIRE(s32.find("dspark_body_graphs_.advance_capture_step();") != std::string::npos);
+
+        // Only one and two nodes join the attention window's prefetch before wo_a and prefetch idx_wq_b.
+        REQUIRE(s25.find("attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload)") != std::string::npos);
+        REQUIRE(s25.find("attn_l2pf_join_guard.join()") == std::string::npos);
+        REQUIRE(s25.find("if (tp_policy_.nvme_offload && run_kv_src_write_here && is_idx_layer_cur") != std::string::npos);
+        // The others rely on these joins: a decode segment (captured or eager), the three ends of forward_tokens, one layer.
+        const std::string s27 = read_src("src/runtime/27_layer_forward.cuh");
+        for (const char* at : {"run_decode_graph_segment aux join", "forward_tokens CED aux join",
+                               "forward_tokens head aux join", "forward_tokens no-head aux join"}) {
+            REQUIRE(s29.find(at) != std::string::npos);
+        }
+        REQUIRE(s27.find("forward_single_layer_device aux join") != std::string::npos);
+
+        // Every link of the mesh tells the RDMA layer how many nodes there are.
+        const std::string s06 = read_src("src/engine/06_cluster_mesh.cuh");
+        REQUIRE(s06.find("rcfg.world_size = world_size;") != std::string::npos);
+        REQUIRE(s06.find("acfg.world_size = world_size;") != std::string::npos);
+        REQUIRE(rdma_c.find("roce_verbs_policy(std::getenv(\"DS41_ROCE_TD_VERBS\"), cfg.world_size)") != std::string::npos);
 
         // P1-9: omit_idx_wqb_l2pf actually gates idx_wq_b L2 prefetch
         REQUIRE(s25.find("(void)omit_idx_wqb_l2pf;") == std::string::npos);
