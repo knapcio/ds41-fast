@@ -157,7 +157,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 ## Results
 
-Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. All tests ran on the same server, one after the other, in this order: concurrency, prefill, staggered C4, needles, NLL, decode, quality, `sparkDash`. The decode test therefore had a server that had already learned which experts are used together. Directly after a start it has not.
+Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. To save time I split the tests between two machines, each of them running the model alone with the same build. On the first, in this order: concurrency, prefill, staggered C4, needles, quality. On the second: NLL, decode, `sparkDash`. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
 
 ### SparkModelBench
 
@@ -191,7 +191,7 @@ The first requests after a start are slower, because the experts they need are n
 - **Speed depends on the SSD and on the text.** A new topic needs other experts, so speed drops for a while and then recovers. Many requests on different topics compete for the same places in RAM.
 - **16 request slots** by default, instead of 64 on three or four Sparks.
 - **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
-- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it.
+- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done.
 - **Not available on one Spark:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), `DS41_L20_CKPT` (three or four), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`.
 
 ## If the start fails

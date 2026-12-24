@@ -226,7 +226,7 @@ The first requests after a start are slower, because the experts they need are n
 - **Speed depends on the SSDs and on the text.** A new topic needs other experts, so speed drops for a while and then recovers. Many requests on different topics compete for the same places in RAM. The slower drive of the two sets the pace.
 - **16 request slots** by default, instead of 64 on three or four Sparks.
 - **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
-- **Memory is tight.** Below 3,072&nbsp;MiB of free memory on either Spark the engine is stopped, so that the machine does not hang. The log of that Spark then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it.
+- **Memory is tight.** Below 3,072&nbsp;MiB of free memory on either Spark the engine is stopped, so that the machine does not hang. The log of that Spark then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done.
 - **Not available on two Sparks:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_L20_CKPT` (three or four).
 
 ## If the start fails
