@@ -137,11 +137,25 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     std::string*                                          err_out;
     std::array<Tp1LmFrame, ds41::tp1_lm::kMaxSubchunks>   frames{};
     bool                                                  lent = false;
+    bool                                                  engram = false; // this pass has to end the Engram prefetch
     Carry                                                 carry = Carry::none(); // what finish_ffn() left for attention()
 
     ~Tp1LmOps() { (void)give_back(nullptr); }
 
     int rows(int s) const noexcept { return group.size(s); }
+
+    // Reads the rows of Engram layer kEngramLayers[li] for chunk s, or of the next Engram layer if s is behind the
+    // last chunk. One layer of one chunk at a time, so the prefetch buffers of a single chunk are enough.
+    void prefetch_engram(int li, int s) {
+        if (s == group.count) {
+            ++li;
+            s = 0;
+        }
+        if (li >= kNumEngramLayers || !rt.engram_.start_prefetch_layer) return;
+        const int first = group.first(s);
+        engram |= rt.engram_.start_prefetch_layer(kEngramLayers[li], slot_ids + first, token_ids + first,
+                                                  positions + first, rows(s));
+    }
 
     // Takes the slots and lays out the frames. False: nothing has changed and the chunks can run one by one.
     bool borrow() {
@@ -276,9 +290,14 @@ struct Ds41Tp4Runtime::Tp1LmOps {
         Tp1LmBind bind(rt, f);
         rt.tp1_lm_frame_  = &f;
         rt.inline_win_p0_ = positions[first];
-        return rt.forward_single_layer_impl(layer, slot_ids + first, token_ids + first, positions + first, M,
-                                            rt.d_h4_a_, f.pre_mix, carry, /*next_lw_for_fusion=*/nullptr,
-                                            /*next_attn_carry_out=*/nullptr, err_out);
+        if (!rt.forward_single_layer_impl(layer, slot_ids + first, token_ids + first, positions + first, M,
+                                          rt.d_h4_a_, f.pre_mix, carry, /*next_lw_for_fusion=*/nullptr,
+                                          /*next_attn_carry_out=*/nullptr, err_out)) {
+            return false;
+        }
+        // All rows of this chunk are on their way to the GPU. The next read hides behind the attention.
+        if (is_engram_layer(layer)) prefetch_engram(layer == kEngramLayers[0] ? 0 : 1, s + 1);
+        return true;
     }
 
     // The CSR that the router pass of a chunk leaves on the device, from the ids and weights in its frame.
@@ -419,21 +438,16 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     if (!ops.borrow()) return one_by_one("no slots to borrow");
 
     struct PrefillScope {
-        Ds41Tp4Runtime& rt;
-        bool            prev;
-        bool            engram = false;
+        Tp1LmOps& ops;
+        bool      prev;
         ~PrefillScope() {
-            rt.forward_is_prefill_ = prev;
-            if (engram && rt.engram_.finish_prefetch) rt.engram_.finish_prefetch();
+            ops.rt.forward_is_prefill_ = prev;
+            if (ops.engram && ops.rt.engram_.finish_prefetch) ops.rt.engram_.finish_prefetch();
         }
-    } scope{*this, forward_is_prefill_};
+    } scope{ops, forward_is_prefill_};
     forward_is_prefill_ = true;
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, /*prefill=*/true);
-    // Both Engram layers of the first chunk load behind layer 0. The other chunks fetch their rows when they need them.
-    if (engram_.start_prefetch) {
-        scope.engram = engram_.start_prefetch(slot_ids, token_ids, positions, group.size(0), false, 0);
-        if (engram_.arm_async_prefill_roce) engram_.arm_async_prefill_roce(false, true, true);
-    }
+    ops.prefetch_engram(0, 0); // loads behind layer 0
     if (tp2_seeds_from(M)) {
         tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M - 1], positions[M - 1], static_cast<uint64_t>(M));
     }
