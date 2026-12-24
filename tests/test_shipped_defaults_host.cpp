@@ -88,6 +88,8 @@
 #include "ds41_sync_opt.hpp"
 #include "ds41_tp2_cold_shield.hpp"
 #include "ds41_tp2_cross_layer_lookahead.hpp"
+#include "ds41_tp2_dynamic_k.hpp"
+#include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
@@ -392,6 +394,12 @@ std::vector<Row> table() {
          }},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
+        {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] { return b(ds41::tp2::c1_planner_depth_from_env()); }},
+        {"DS41_TP2_EVICTION", "lfu", kValue, [] {
+             ds41::tp2::EvictionPolicy p{};
+             return std::string(ds41::tp2::parse_eviction_policy(nullptr, p) ? ds41::tp2::eviction_policy_name(p) : "other");
+         }},
+        {"DS41_TP2_EARLY_PROMOTE", "0", kOptIn, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_TP2_EARLY_PROMOTE\")"},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {
              // On at one node only.

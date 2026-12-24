@@ -728,12 +728,10 @@ void test_k0_probe_survives_knapsack() {
 void test_lone_request_depth_cap() {
     setenv("DS41_TP2_C1_PLANNER_DEPTH", "1", 1);
     CHECK(c1_planner_depth_from_env());
-    for (const char* off : {"", "0", "2", "on"}) {
-        setenv("DS41_TP2_C1_PLANNER_DEPTH", off, 1);
-        CHECK(!c1_planner_depth_from_env());
-    }
-    unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
+    setenv("DS41_TP2_C1_PLANNER_DEPTH", "0", 1);
     CHECK(!c1_planner_depth_from_env());
+    unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
+    CHECK(c1_planner_depth_from_env());
 
     struct World { int size; uint32_t avg_cap, min_cap, split_rows; int max_k; };
     // Live values of v0.18: one rank stays inside the 8 rows of its split path, two ranks inside 13
