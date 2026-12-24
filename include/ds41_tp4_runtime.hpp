@@ -39,6 +39,7 @@
 #include "ds41_tp2_experts_format.hpp"
 #include "ds41_tp2_memory_budget.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
+#include "ds41_tp2_prefill_stream.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp1_layer_major.hpp"
@@ -5502,7 +5503,7 @@ private:
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
-    bool tp2_admit_seeds(const std::vector<ds41::tp2::PrefillAdmitEntry>& seeds, int e_lo, int e_hi, int bank,
+    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
                          std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
@@ -5550,6 +5551,17 @@ private:
     bool tp2_start_bank_read(int layer, std::vector<uint16_t> eids, int bank,
                              ds41::tp2::PrefillBankHandle& handle, std::string* err_out);
     bool tp2_start_prestream(int layer, int bank, std::string* err_out);
+    // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
+    bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
+    bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out);
+    void tp2_stream_guess(int layer);
+    ds41::tp2::PrefillStream tp2_pf_stream_;
+    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
+    int      tp2_guess_chunks_ = 0; // blocks of counts in it, one per chunk
+    int32_t* d_tp2_guess_eids_ = nullptr;
+    float*   d_tp2_guess_rw_   = nullptr;
+    int32_t* d_tp2_guess_blk_  = nullptr;
+    int32_t* h_tp2_guess_blk_  = nullptr;
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk) const noexcept;
@@ -5632,6 +5644,10 @@ private:
     int      tp2_pf_prestream_bank_      = 0;
     ds41::tp2::PrefillBankHandle tp2_pf_prestream_handle_{};
     int      tp2_pf_end_layer_           = kNumLayers; // first layer the running prefill does not compute
+    struct Tp2WaveTrace; // DS41_PREFILL_WAVE_TRACE, measurement only
+    std::shared_ptr<Tp2WaveTrace> tp2_wave_trace_;
+    void tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept;
+    void tp2_trace_flush() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     uint64_t tp2_prefill_seed_tag_       = 0ULL;

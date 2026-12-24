@@ -92,6 +92,7 @@
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
+#include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_vision_roce_bcast.hpp"
@@ -417,6 +418,8 @@ std::vector<Row> table() {
         {"DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "4", kValue, [] { return n(ds41::tp1_lm::max_subchunks_from_env(1)); }},
         {"DS41_PREFILL_SHARED", "0", kOptIn, [] { return n(ds41::shared_prefill::max_parts_from_env(1)); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
+        {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
+        {"DS41_PREFILL_STREAM", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},

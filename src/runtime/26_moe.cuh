@@ -509,6 +509,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         (tp2_prefill_bank_slots_ > 0u);
     if (use_eid_wave) {
         Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared ? d_shared_out_ : nullptr, d_moe_out, M};
+        tp2_trace('A', layer_id, 0, 0, M, true);
         if (!tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
@@ -527,6 +528,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             (void)drain_tp2_pf_prestream();
             return false;
         }
+        if (layer_id + 1 >= tp2_pf_end_layer_) tp2_trace_flush();
         return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed wave sweep", err_out);
     }
 
@@ -1770,6 +1772,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
             }
         }
+        const bool offload_prefill =
+            nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
+        if (offload_prefill && !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, err_out)) return false;
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
     if (tap) {

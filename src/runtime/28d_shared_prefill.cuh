@@ -343,6 +343,7 @@ struct Ds41Tp4Runtime::ShareOps {
         }
         bind(s);
         rt.share_part_ = &p;
+        if (!start) rt.tp2_pf_end_layer_ = p.end_layer; // the sweep has the largest one
         const State st = start ? p.co.start([this, &p]() {
             return rt.forward_tokens(p.in.slot_ids, p.in.token_ids, p.in.positions, p.in.M, p.in.sample_params, p.in.out,
                                      nullptr, nullptr, &p.err, p.in.prompt_total_len);

@@ -2861,6 +2861,13 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (pf_banks.borrowed > 0u) pf_bufs.push_back({tp2_staging_slab_.data(), tp2_staging_slab_.requested_bytes()});
     ds41::tp2::Tp2NvmeEngineConfig pf_ucfg{};
     pf_ucfg.enable_apst_keepalive = false;
+    const bool prefill_stream = is_mode_a && ds41::tp2_wave_lm::env_prefill_stream() &&
+                                ds41::tp2_wave_lm::env_tp2_prefill_eid_wave();
+    if (prefill_stream) {
+        pf_ucfg.read_ahead_chunk_bytes = ds41::tp2::kStreamChunkBytes;
+        pf_ucfg.read_ahead_chunks      = ds41::tp2::kStreamWindowBytes / ds41::tp2::kStreamChunkBytes;
+        pf_ucfg.read_ahead_budget      = false;
+    }
     if (!tp2_prefill_uring_.init(pf_ucfg,
                                  ds41::tp2::create_linux_uring_backend(),
                                  pf_bufs,
@@ -2935,6 +2942,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         if (err_out) *err_out = "Failed initializing PrefillColdBankController";
         return false;
     }
+    if (prefill_stream && !init_tp2_prefill_stream(pf_cfg)) {
+        if (err_out) *err_out = "Failed starting the expert stream of the prefill (DS41_PREFILL_STREAM)";
+        return false;
+    }
 
     // Initialize & start background Tp2NvmeProxy thread (owns tp2_uring_ exclusively from here on!)
     ds41::tp2::Tp2NvmeProxyConfig pcfg{};
@@ -2972,12 +2983,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
-                 "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_tma=%d partials_max_m=%d carveout=%llu/%llu MiB "
+                 "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d partials_max_m=%d carveout=%llu/%llu MiB "
                  "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u early_promote=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
-                 tp2_pf_tma_ready_ ? 1 : 0, tp2_partials_max_m_,
+                 tp2_pf_stream_.ready() ? 1 : 0, tp2_pf_tma_ready_ ? 1 : 0, tp2_partials_max_m_,
                  static_cast<unsigned long long>(tp2_display_carveout_.used_bytes() >> 20),
                  static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                  preload_s,
@@ -3034,6 +3045,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     }
 
     // 2. Shutdown both io_uring engines before releasing registered HOST_NUMA slabs
+    tp2_pf_stream_.shutdown();
     tp2_prefill_uring_.shutdown();
     tp2_uring_.shutdown();
 
@@ -3109,6 +3121,9 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_tok_cold_mask_);
     freep(d_tp2_partials_);
     freep(d_tp2_pred_raw_);
+    freep(d_tp2_guess_eids_);
+    freep(d_tp2_guess_rw_);
+    freep(d_tp2_guess_blk_);
     freep(d_tp2_pf_ei_map_);
     freep(d_tp2_pf_num_sub_);
     freep(d_tp2_pf_slot_ptrs_);
@@ -3119,6 +3134,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freeh(h_tp2_pf_ei_map_);
     freeh(h_tp2_pf_num_sub_);
     freeh(h_tp2_pf_slot_ptrs_);
+    freeh(h_tp2_guess_blk_);
 
     tp2_pf_tma_ready_ = false;
     tp2_pf_slot_index_.clear();
