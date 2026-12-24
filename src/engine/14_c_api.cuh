@@ -611,9 +611,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             fcfg.max_slots = static_cast<int>(cfg->max_slots);
             fcfg.kv_pool_tokens = cfg->kv_pool_tokens ? static_cast<int>(cfg->kv_pool_tokens) : 524288;
             fcfg.max_model_len = cfg->max_model_len ? static_cast<int>(cfg->max_model_len) : ds41::kMaxCtx;
-            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch (8192 default on W=1 via topology spec; clamped below if MemAvailable is tight).
+            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch, clamped below if MemAvailable is tight.
             if (!tp_topo.uses_rdma) {
-                env_chunk = tp_topo.default_prefill_chunk; // 8192 on W=1 (reclaims ~2.90 GiB scratch)
+                env_chunk = tp_topo.default_prefill_chunk;
             }
             if (const char* ec = std::getenv("DS41_PREFILL_CHUNK"); ec && ec[0] != '\0') {
                 int parsed = std::atoi(ec);
