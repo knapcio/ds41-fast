@@ -341,8 +341,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     int32_t* const d_cold_slots_mut = reinterpret_cast<int32_t*>(
         slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, cold_staging_slots) + layer_i32_off);
 
-    const bool use_decode_split =
-        !sp_active && !force_prefill_kernels && tp2_decode_split_eligible(M);
+    const bool use_decode_split = nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
 
     if (use_decode_split) {
         // Decode stages misses in the slabs that a cross-layer prefill read may still be writing. During a graph
@@ -500,6 +499,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     // Complete shared expert once for the full [0..M) batch before canonical combine / wave accum consumes d_shared_out_.
     if (!finish_shared()) return false;
     if (tp1_lm_frame_) return tp1_lm_keep_expert_input(d_act_fp8, d_act_scale, M, run_shared, err_out);
+    if (share_part_) return share_wait_for_experts(layer_id, d_act_fp8, d_act_scale, run_shared, d_moe_out, M, err_out);
 
 #ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
     // Zero-Partials Ascending-`eid` Wave Sweep + L+1 Deterministic Bank-0 Pre-Stream + L37..L39 Sparse Skip!
@@ -968,6 +968,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     if (wormhole_2wave_armed_out) *wormhole_2wave_armed_out = false;
     __nv_bfloat16* const sp_bf16_dst =
         (sp_sub_out_bf16_dst != nullptr) ? sp_sub_out_bf16_dst : d_sub_out_bf16_;
+    // A part of a shared prefill pass waits for its experts with the shared expert in its own d_moe_out.
+    struct SharedOutScope {
+        float*& ptr;
+        float*  own;
+        void restore() noexcept { ptr = own; }
+        ~SharedOutScope() { restore(); }
+    } shared_out_scope{d_shared_out_, d_shared_out_};
+    if (share_part_ != nullptr && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels)) {
+        d_shared_out_ = d_moe_out;
+    }
     const LayerWeights& lw = weights_->layer(layer_id);
     const int H = kHiddenSize;
     // Local views only. Both streams consume the same row as the BF16 router.
@@ -1763,7 +1773,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
         }
         const bool offload_prefill =
-            nvme_offload_active_ && (sp_active || force_prefill_kernels || !tp2_decode_split_eligible(M));
+            nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
         if (offload_prefill && !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, err_out)) return false;
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
@@ -1933,6 +1943,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 finish_shared, d_x_in, d_moe_out, err_out)) {
             return false;
         }
+        shared_out_scope.restore();
         if (sp_active) {
             return finish_sp_moe_rs();
         }

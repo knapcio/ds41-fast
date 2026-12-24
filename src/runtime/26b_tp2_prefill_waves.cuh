@@ -4,10 +4,10 @@
 #endif
 // The waves run over the hot set and the two cold banks. Scalar and tensor-core kernels cover both expert widths.
 //
-// Used with one chunk by run_nvme_offload_moe_routed, with two by the 32K layer-major encoder of two ranks, and with up
-// to eight by the one of a single rank (28c_tp1_layer_major.cuh). It takes the tails of up to four prompts as well
-// (ds41_tp2_tail_batch.hpp), but no caller has more than one ready. The routed W2 accumulates into the output in
-// canonical slot order over all waves, see ds41_tp2_prefill_wave_lm.cuh.
+// Used with one chunk by run_nvme_offload_moe_routed, with two by the 32K layer-major encoder of two ranks, with up to
+// eight by the one of a single rank (28c_tp1_layer_major.cuh), and with up to eight chunks or decoder tails of different
+// prompts by the shared pass (28d_shared_prefill.cuh). The routed W2 accumulates into the output in canonical slot order
+// over all waves, see ds41_tp2_prefill_wave_lm.cuh.
 
 // DS41_PREFILL_WAVE_TRACE=<file>: a timeline of every wave sweep, one JSON object per line. Measurement only.
 // h = host time, g = GPU time, both in microseconds since the first mark of the chunk.
@@ -328,7 +328,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
     if (cudaMalloc(&d_tp2_guess_eids_, kPairs * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&d_tp2_guess_rw_, kPairs * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_tp2_guess_blk_, kBlkBytes) != cudaSuccess ||
-        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_guess_blk_), kBlkBytes, cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_guess_blk_), kBlkBytes * kTp2MaxPrefillChunks, cudaHostAllocDefault) != cudaSuccess) {
         return false;
     }
     int device = 0;
@@ -343,12 +343,14 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
 }
 
 // Counts on the GPU which experts `layer` will probably use: its router on `d_x`, the input of the experts one layer
-// before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR.
+// before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR. Several
+// chunks that share the next sweep call this one after the other, and their counts add up.
 bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out) {
     namespace wl = ds41::tp2_wave_lm;
-    tp2_guess_layer_ = -1;
-    if (!tp2_pf_stream_.ready() || rows <= 0 || layer >= tp2_pf_end_layer_ || !weights_->has_layer(layer) ||
-        wl::env_stream_guess_min() == 0) {
+    if (tp2_guess_layer_ != layer) tp2_guess_chunks_ = 0;
+    tp2_guess_layer_ = layer;
+    if (tp2_guess_chunks_ >= kTp2MaxPrefillChunks || !tp2_pf_stream_.ready() || rows <= 0 || layer >= tp2_pf_end_layer_ ||
+        !weights_->has_layer(layer) || wl::env_stream_guess_min() == 0) {
         return true;
     }
     const LayerWeights& w = weights_->layer(layer);
@@ -368,24 +370,25 @@ bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x
     rt_router_topk6_canonical_kernel<<<at, 32, 0, stream_>>>(
         d_router_raw_, w.ffn_gate_bias.data, w.ffn_gate_bias.dtype, d_tp2_guess_eids_, d_tp2_guess_rw_, at);
     rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(d_tp2_guess_eids_, at * kTopK, d_tp2_guess_blk_);
-    tp2_guess_layer_ = layer;
-    return check_cuda(cudaMemcpyAsync(h_tp2_guess_blk_, d_tp2_guess_blk_,
-                                      static_cast<size_t>(kCsrParallelBlocks) * kNumRoutedExperts * sizeof(int32_t),
-                                      cudaMemcpyDeviceToHost, stream_), "prefill guess counts", err_out);
+    constexpr size_t kCounts = static_cast<size_t>(kCsrParallelBlocks) * kNumRoutedExperts;
+    int32_t* const h_blk = h_tp2_guess_blk_ + static_cast<size_t>(tp2_guess_chunks_++) * kCounts;
+    return check_cuda(cudaMemcpyAsync(h_blk, d_tp2_guess_blk_, kCounts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_),
+                      "prefill guess counts", err_out);
 }
 
 // Asks the stream for the experts that `layer` will probably use, before its routing is known. `stream_` was idle since
 // launch_tp2_stream_guess().
 void Ds41Tp4Runtime::tp2_stream_guess(int layer) {
-    if (tp2_guess_layer_ != layer) return;
+    const int blocks = tp2_guess_layer_ == layer ? tp2_guess_chunks_ * kCsrParallelBlocks : 0;
     tp2_guess_layer_ = -1;
+    if (blocks == 0) return;
     const auto resident = tp2_resident_mask(layer);
     const int least = ds41::tp2_wave_lm::env_stream_guess_min();
     std::vector<uint16_t> eids;
     for (int e = 0; e < kNumRoutedExperts; ++e) {
         if (resident[static_cast<size_t>(e)]) continue;
         int n = 0;
-        for (int b = 0; b < kCsrParallelBlocks; ++b) n += h_tp2_guess_blk_[b * kNumRoutedExperts + e];
+        for (int b = 0; b < blocks; ++b) n += h_tp2_guess_blk_[b * kNumRoutedExperts + e];
         if (n >= least) eids.push_back(static_cast<uint16_t>(e));
     }
     tp2_pf_stream_.guess(layer, eids);
