@@ -9,10 +9,79 @@
 // (ds41_tp2_tail_batch.hpp), but no caller has more than one ready. The routed W2 accumulates into the output in
 // canonical slot order over all waves, see ds41_tp2_prefill_wave_lm.cuh.
 
+// DS41_PREFILL_WAVE_TRACE=<file>: a timeline of every wave sweep, one JSON object per line. Measurement only.
+// h = host time, g = GPU time, both in microseconds since the first mark of the chunk.
+struct Ds41Tp4Runtime::Tp2WaveTrace {
+    struct Mark { char kind; int layer, wave, bank, count; double host_us; int ev; };
+    FILE* file = nullptr;
+    std::vector<cudaEvent_t> events;
+    std::vector<Mark> marks;
+    std::string text;
+    int used = 0, last_layer = -1;
+    uint64_t t0 = 0ULL;
+};
+
+void Ds41Tp4Runtime::tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept {
+    static const char* const path = std::getenv("DS41_PREFILL_WAVE_TRACE");
+    if (!path || !*path) return;
+    if (!tp2_wave_trace_) {
+        tp2_wave_trace_ = std::make_shared<Tp2WaveTrace>();
+        tp2_wave_trace_->file = std::fopen(path, "a");
+    }
+    Tp2WaveTrace& t = *tp2_wave_trace_;
+    if (!t.file) return;
+    const auto next_event = [&]() {
+        if (t.used == static_cast<int>(t.events.size())) {
+            cudaEvent_t e = nullptr;
+            (void)cudaEventCreate(&e);
+            t.events.push_back(e);
+        }
+        return t.used++;
+    };
+    if (kind == 'A' && layer <= t.last_layer) tp2_trace_flush();
+    if (kind == 'A') t.last_layer = layer;
+    if (t.marks.empty() && t.used == 0) {
+        const int e = next_event();
+        (void)cudaEventRecord(t.events[static_cast<size_t>(e)], stream_);
+        (void)cudaEventSynchronize(t.events[static_cast<size_t>(e)]);
+        t.t0 = ds41::tp2::steady_now_ns();
+    }
+    Tp2WaveTrace::Mark m{kind, layer, wave, bank, count, static_cast<double>(ds41::tp2::steady_now_ns() - t.t0) * 1e-3, -1};
+    if (gpu) {
+        m.ev = next_event();
+        (void)cudaEventRecord(t.events[static_cast<size_t>(m.ev)], stream_);
+    }
+    t.marks.push_back(m);
+}
+
+void Ds41Tp4Runtime::tp2_trace_flush() noexcept {
+    if (!tp2_wave_trace_ || !tp2_wave_trace_->file || tp2_wave_trace_->marks.empty()) return;
+    Tp2WaveTrace& t = *tp2_wave_trace_;
+    (void)cudaStreamSynchronize(stream_);
+    std::fprintf(t.file, "{\"chunk\":1}\n");
+    for (const auto& m : t.marks) {
+        float ms = -1.0f;
+        if (m.ev >= 0) (void)cudaEventElapsedTime(&ms, t.events[0], t.events[static_cast<size_t>(m.ev)]);
+        std::fprintf(t.file, "{\"k\":\"%c\",\"L\":%d,\"w\":%d,\"b\":%d,\"n\":%d,\"h\":%.1f,\"g\":%.1f}\n", m.kind, m.layer,
+                     m.wave, m.bank, m.count, m.host_us, m.ev >= 0 ? static_cast<double>(ms) * 1e3 : -1.0);
+    }
+    std::fputs(t.text.c_str(), t.file);
+    std::fflush(t.file);
+    t.text.clear();
+    t.marks.clear();
+    t.used = 0;
+}
+
 // Ends a cross-layer read that nobody adopted. Must run before anything else writes to the banks, which
 // includes the demand staging of decode, and before a decode graph is captured or replayed. No-op without a read.
 // On false the read failed and the offload is poisoned.
 bool Ds41Tp4Runtime::drain_tp2_pf_prestream(std::string* err_out) noexcept {
+    if (tp2_pf_stream_.ready()) {
+        if (tp2_pf_stream_.drain()) return true;
+        poison_nvme_offload();
+        if (err_out) *err_out = "NVMe offload: the expert stream of the prefill failed";
+        return false;
+    }
     if (!tp2_pf_prestream_valid_) return true;
     const bool ok = !tp2_pf_prestream_handle_.in_flight || tp2_prefill_ctrl_.finish_chunk_async(tp2_pf_prestream_handle_);
     tp2_pf_prestream_valid_  = false;
@@ -37,8 +106,10 @@ bool Ds41Tp4Runtime::tp2_start_bank_read(int layer, std::vector<uint16_t> eids, 
         return oa != ob ? oa < ob : a < b;
     });
     if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[bank]), "tp2 wave wait bank", err_out)) return false;
+    tp2_trace('q', layer, -1, bank, static_cast<int>(eids.size()), false);
     if (tp2_prefill_ctrl_.start_eids_async(l, eids.data(), static_cast<uint32_t>(eids.size()),
                                            static_cast<uint32_t>(bank), handle)) {
+        tp2_trace('r', layer, -1, bank, static_cast<int>(eids.size()), false);
         return true;
     }
     poison_nvme_offload();
@@ -48,7 +119,7 @@ bool Ds41Tp4Runtime::tp2_start_bank_read(int layer, std::vector<uint16_t> eids, 
 
 // Reads every cold expert of `layer` in bulk for a sweep of `rows` rows? Then its reads are known before routing.
 bool Ds41Tp4Runtime::tp2_bulk_cold(int layer, int rows) const noexcept {
-    return ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream() && !tp2_expb_byte_offsets_.empty() &&
+    return !tp2_pf_stream_.ready() && ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream() && !tp2_expb_byte_offsets_.empty() &&
            ds41::tp2_wave_lm::use_bulk_cold(rows, layer);
 }
 
@@ -223,26 +294,101 @@ bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
     return tp2_prefill_seed_max_ > 0u && rows >= ds41::tp2_wave_lm::kPrefillSeedMinRows;
 }
 
-// Makes the planned experts of the wave [e_lo, e_hi) resident, from the bank that holds them. Runs behind the compute
-// of the wave and before the event that frees the bank.
-bool Ds41Tp4Runtime::tp2_admit_seeds(const std::vector<ds41::tp2::PrefillAdmitEntry>& seeds, int e_lo, int e_hi,
-                                     int bank, std::string* err_out) {
+// Makes a planned expert resident, from the slot `src` that a wave has just used. Runs behind the compute of that wave
+// and before the event that frees the slot.
+bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
+                                    std::string* err_out) {
     uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // free again: every launch clears it first
-    for (const auto& seed : seeds) {
-        if (seed.expert_id < e_lo || seed.expert_id >= e_hi) continue;
-        const uint8_t* const src = tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(bank), seed.expert_id);
-        const bool ok = src != nullptr && tp2_proxy_.admit_prefill_expert(seed, [&](uint8_t* dst_ref) {
-            return check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
-                                  dst_ref, src, static_cast<size_t>(tp2_pool_backing_.slot_bytes), d_pool_used,
-                                  tp2_gpu_fault_dev_, sm_count_, stream_), "tp2 prefill seed copy", err_out);
-        });
-        if (!ok) {
-            poison_nvme_offload();
-            if (err_out && err_out->empty()) *err_out = "DS41_TP2_PREFILL_SEED admission failed";
-            return false;
+    const bool ok = src != nullptr && tp2_proxy_.admit_prefill_expert(seed, [&](uint8_t* dst_ref) {
+        return check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
+                              dst_ref, src, static_cast<size_t>(tp2_pool_backing_.slot_bytes), d_pool_used,
+                              tp2_gpu_fault_dev_, sm_count_, stream_), "tp2 prefill seed copy", err_out);
+    });
+    if (ok) return true;
+    poison_nvme_offload();
+    if (err_out && err_out->empty()) *err_out = "DS41_TP2_PREFILL_SEED admission failed";
+    return false;
+}
+
+// DS41_PREFILL_STREAM=1: both banks become one pool of slots with its own reader thread.
+bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks) {
+    ds41::tp2::PrefillStream::Config c{};
+    for (uint32_t i = 0u; i < banks.slots_per_bank; ++i) {
+        for (uint32_t b = 0u; b < ds41::tp2::kPrefillScratchBanks; ++b) {
+            const auto s = banks.slot(b, i);
+            c.slots.push_back({s.ptr, s.buf_index});
         }
     }
-    return true;
+    c.slot_bytes  = banks.slot_bytes;
+    c.arbiter     = &tp2_arbiter_;
+    c.file_offset = [this](uint32_t layer, uint16_t e) { return tp2_prefill_ctrl_.expert_file_offset(layer, e); };
+    c.wave_done   = [this](uint64_t wave) { return cudaEventQuery(tp2_pf_bank_ev_[wave & 1u]) == cudaSuccess; };
+    constexpr size_t kPairs = static_cast<size_t>(ds41::tp2_wave_lm::kGuessRows) * kTopK;
+    constexpr size_t kBlkBytes = static_cast<size_t>(kCsrParallelBlocks) * kNumRoutedExperts * sizeof(int32_t);
+    if (cudaMalloc(&d_tp2_guess_eids_, kPairs * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_tp2_guess_rw_, kPairs * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_tp2_guess_blk_, kBlkBytes) != cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_guess_blk_), kBlkBytes, cudaHostAllocDefault) != cudaSuccess) {
+        return false;
+    }
+    int device = 0;
+    (void)cudaGetDevice(&device);
+    const char* cpu = std::getenv("DS41_PREFILL_STREAM_CPU"); // a big core that nothing else pins to on one or two nodes
+    const int pin = cpu && cpu[0] != '\0' ? std::atoi(cpu) : (std::thread::hardware_concurrency() == 20u ? 19 : -1);
+    c.on_thread_start = [device, pin] {
+        (void)cudaSetDevice(device);
+        (void)ds41::tp2::pin_io_thread(pin, 0);
+    };
+    return tp2_pf_stream_.init(std::move(c), &tp2_prefill_uring_);
+}
+
+// Counts on the GPU which experts `layer` will probably use: its router on `d_x`, the input of the experts one layer
+// before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR.
+bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out) {
+    namespace wl = ds41::tp2_wave_lm;
+    tp2_guess_layer_ = -1;
+    if (!tp2_pf_stream_.ready() || rows <= 0 || layer >= tp2_pf_end_layer_ || !weights_->has_layer(layer) ||
+        wl::env_stream_guess_min() == 0) {
+        return true;
+    }
+    const LayerWeights& w = weights_->layer(layer);
+    if (w.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16) return true;
+    int at = 0;
+    for (const auto& s : wl::guess_slices(rows)) {
+        if (s.rows == 0) continue;
+        float* const raw = d_router_raw_ + static_cast<size_t>(at) * kNumRoutedExperts;
+        if (!check_cuda(launch_linear_dense<false, 2>(d_x + static_cast<size_t>(s.first) * kHiddenSize,
+                                                      w.ffn_gate_weight.data, w.ffn_gate_weight.dtype, raw, s.rows,
+                                                      kNumRoutedExperts, kHiddenSize, 1.0f, nullptr, stream_),
+                        "prefill router guess", err_out)) {
+            return false;
+        }
+        at += s.rows;
+    }
+    rt_router_topk6_canonical_kernel<<<at, 32, 0, stream_>>>(
+        d_router_raw_, w.ffn_gate_bias.data, w.ffn_gate_bias.dtype, d_tp2_guess_eids_, d_tp2_guess_rw_, at);
+    rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(d_tp2_guess_eids_, at * kTopK, d_tp2_guess_blk_);
+    tp2_guess_layer_ = layer;
+    return check_cuda(cudaMemcpyAsync(h_tp2_guess_blk_, d_tp2_guess_blk_,
+                                      static_cast<size_t>(kCsrParallelBlocks) * kNumRoutedExperts * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, stream_), "prefill guess counts", err_out);
+}
+
+// Asks the stream for the experts that `layer` will probably use, before its routing is known. `stream_` was idle since
+// launch_tp2_stream_guess().
+void Ds41Tp4Runtime::tp2_stream_guess(int layer) {
+    if (tp2_guess_layer_ != layer) return;
+    tp2_guess_layer_ = -1;
+    const auto resident = tp2_resident_mask(layer);
+    const int least = ds41::tp2_wave_lm::env_stream_guess_min();
+    std::vector<uint16_t> eids;
+    for (int e = 0; e < kNumRoutedExperts; ++e) {
+        if (resident[static_cast<size_t>(e)]) continue;
+        int n = 0;
+        for (int b = 0; b < kCsrParallelBlocks; ++b) n += h_tp2_guess_blk_[b * kNumRoutedExperts + e];
+        if (n >= least) eids.push_back(static_cast<uint16_t>(e));
+    }
+    tp2_pf_stream_.guess(layer, eids);
 }
 
 // `prestream_layer`: the layer whose first bank is read behind the last wave, -1 for none.
@@ -282,6 +428,22 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     }
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");
+    tp2_trace('C', layer, static_cast<int>(plan.waves.size()), rows, plan.total_active_cold, false);
+    if (tp2_wave_trace_) {
+        std::string& t = tp2_wave_trace_->text;
+        t += "{\"k\":\"X\",\"L\":" + std::to_string(layer) + ",\"M\":" + std::to_string(rows) + ",\"res\":\"";
+        for (int e = 0; e < kNumRoutedExperts; ++e) t += resident[static_cast<size_t>(e)] ? '1' : '0';
+        t += "\",\"pairs\":[";
+        std::array<int, kNumRoutedExperts> pairs{};
+        for (int s = 0; s < n_chunks; ++s) {
+            for (int i = 0; i < chunks[s].n_act; ++i) {
+                const auto at = static_cast<size_t>(i);
+                pairs[static_cast<size_t>(chunks[s].active_exp[at])] += chunks[s].expert_offs[at + 1] - chunks[s].expert_offs[at];
+            }
+        }
+        for (int e = 0; e < kNumRoutedExperts; ++e) t += (e ? "," : "") + std::to_string(pairs[static_cast<size_t>(e)]);
+        t += "]}\n";
+    }
     std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
     if (tp2_seeds_from(rows)) {
         const auto l = static_cast<uint32_t>(layer);
@@ -290,6 +452,10 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         }
         const ds41::tp2::PrefillSweepOrder order{active.data(), plan.wave_of_eid.data()};
         tp2_proxy_.plan_prefill_seeds(l, tp2_prefill_hist_, tp2_prefill_seed_max_, order, seeds);
+        // In the order of the planned waves, which is the same on both ranks, whatever waves run in the end.
+        std::stable_sort(seeds.begin(), seeds.end(), [&](const auto& a, const auto& b) noexcept {
+            return plan.wave_of_eid[a.expert_id] < plan.wave_of_eid[b.expert_id];
+        });
     }
     // Slot 5 of the last sweep returned every ticket to zero, unless that sweep failed halfway.
     if (any_tma && !check_cuda(cudaMemsetAsync(d_tp2_pf_ticket_, 0,
@@ -297,13 +463,20 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         return false;
     }
 
+    const bool stream = tp2_pf_stream_.ready();
+    const auto cold_slot = [&](int bank, uint16_t e) -> const uint8_t* {
+        return stream ? tp2_pf_stream_.slot_ptr(layer, e) : tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(bank), e);
+    };
+    size_t seeded = 0u;
     std::array<const uint8_t*, kNumRoutedExperts> cold{};
     wl::Tp2WaveEffectivePtrTables tables{};
-    auto run_wave = [&](const wl::AscendingEidWave& wave, int bank, bool only) -> bool {
+    // `record` marks the end of the wave on the GPU.
+    auto run_wave_then = [&](const wl::AscendingEidWave& wave, int bank, bool only, const auto& record) -> bool {
+        tp2_trace('S', layer, wave.wave_idx, bank, wave.num_active(), true);
         if (!wave.active_eids.empty()) {
             cold.fill(nullptr);
             for (const uint16_t e : wave.active_cold_eids) {
-                cold[e] = tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(bank), e);
+                cold[e] = cold_slot(bank, e);
             }
             if (!wl::build_wave_effective_ptrs(wave, nvme_spec().blob_offsets(), tp2_slot_table_host_->hot_slot_ptrs[layer],
                                                cold.data(), tables)) {
@@ -320,12 +493,66 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
                 return false;
             }
         }
-        return tp2_admit_seeds(seeds, wave.e_lo, wave.e_hi, bank, err_out) &&
-               check_cuda(cudaEventRecord(tp2_pf_bank_ev_[bank], stream_), "tp2 wave record bank", err_out);
+        tp2_trace('E', layer, wave.wave_idx, bank, wave.num_active_cold(), true);
+        // The expert that a seed replaces belongs to the same planned wave or to an earlier one, so that wave is over.
+        for (; seeded < seeds.size(); ++seeded) {
+            const auto& seed = seeds[seeded];
+            if (plan.waves[static_cast<size_t>(plan.wave_of_eid[seed.expert_id])].e_hi > wave.e_hi) break;
+            if (!tp2_admit_seed(seed, cold_slot(bank, seed.expert_id), bank, err_out)) return false;
+            if (stream) tp2_pf_stream_.release_hold(layer, seed.expert_id);
+        }
+        return record();
+    };
+    auto run_wave = [&](const wl::AscendingEidWave& wave, int bank, bool only) -> bool {
+        return run_wave_then(wave, bank, only, [&] {
+            return check_cuda(cudaEventRecord(tp2_pf_bank_ev_[bank], stream_), "tp2 wave record bank", err_out);
+        });
     };
 
+    if (stream) {
+        std::vector<uint16_t> needed, held;
+        for (const auto& wave : plan.waves) {
+            needed.insert(needed.end(), wave.active_cold_eids.begin(), wave.active_cold_eids.end());
+        }
+        tp2_pf_stream_.begin_layer(layer, needed);
+        tp2_stream_guess(layer + 1);
+        const ds41::tp2::StreamWaveRule rule = wl::stream_wave_rule(static_cast<int>(tp2_prefill_bank_slots_));
+        int e_lo = 0, idx = 0;
+        for (size_t at = 0u; at < needed.size(); ++idx) {
+            tp2_trace('w', layer, idx, 0, 0, false);
+            const size_t n = tp2_pf_stream_.next_wave(at, rule);
+            if (n == 0u) return fail("TP=2 cold expert stream failed");
+            tp2_trace('d', layer, idx, 0, static_cast<int>(n), false);
+            const bool last = at + n == needed.size();
+            const int e_hi = last ? kNumRoutedExperts : needed[at + n];
+            const uint64_t id = tp2_pf_stream_.next_id();
+            const int table = static_cast<int>(id & 1u);
+            const bool ok = run_wave_then(wl::make_eid_wave(resident, active, idx, e_lo, e_hi), table, last && idx == 0, [&] {
+                held.clear();
+                for (size_t i = seeded; i < seeds.size(); ++i) held.push_back(static_cast<uint16_t>(seeds[i].expert_id));
+                return tp2_pf_stream_.launched(id, at, n, held, [&] {
+                    return check_cuda(cudaEventRecord(tp2_pf_bank_ev_[table], stream_), "tp2 stream record wave", err_out);
+                });
+            });
+            if (!ok) return false;
+            at += n;
+            e_lo = e_hi;
+        }
+        if (tp2_wave_trace_) {
+            const auto t = tp2_pf_stream_.stats();
+            tp2_wave_trace_->text += "{\"k\":\"T\",\"L\":" + std::to_string(layer) + ",\"read\":" + std::to_string(t.read) +
+                ",\"guessed\":" + std::to_string(t.guessed) + ",\"used\":" + std::to_string(t.guess_used) +
+                ",\"dropped\":" + std::to_string(t.dropped) + ",\"evicted\":" + std::to_string(t.evicted) +
+                ",\"wait_ms\":" + std::to_string(static_cast<double>(t.wait_ns) * 1e-6) + "}\n";
+        }
+        if (!plan.all_hot) {
+            drain_on_failure.rt = nullptr;
+            return true;
+        }
+    }
+
     if (plan.all_hot) {
-        if (!drain_tp2_pf_prestream(err_out)) return false;
+        if (!stream && !drain_tp2_pf_prestream(err_out)) return false;
         // Before the launches: the read of the next layer hides behind the compute of this one.
         if (!tp2_start_prestream(prestream_layer, /*bank=*/0, err_out)) return false;
         for (const auto& wave : plan.waves) {
@@ -366,16 +593,22 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             !tp2_start_bank_read(layer, plan.waves[0].cold_eids, 0, reads[0], err_out)) return false;
     }
     const int num_waves = static_cast<int>(plan.waves.size());
+    const bool wave_first = wl::env_prefill_wave_first();
     for (int w = 0; w < num_waves; ++w) {
         const int bank = first_bank ^ (w & 1), next = bank ^ 1;
+        tp2_trace('w', layer, w, bank, 0, false);
         if (!tp2_prefill_ctrl_.finish_chunk_async(reads[static_cast<size_t>(bank)])) {
             return fail("TP=2 cold bank read failed");
         }
+        tp2_trace('d', layer, w, bank, 0, false);
+        // Submitting a bank blocks until most of it is off the queue. So the GPU gets its wave first.
+        const auto& wave = plan.waves[static_cast<size_t>(w)];
+        if (wave_first && !run_wave(wave, bank, num_waves == 1)) return false;
         const bool started = w + 1 < num_waves
             ? tp2_start_bank_read(layer, plan.waves[static_cast<size_t>(w + 1)].cold_eids, next,
                                   reads[static_cast<size_t>(next)], err_out)
             : tp2_start_prestream(prestream_layer, next, err_out);
-        if (!started || !run_wave(plan.waves[static_cast<size_t>(w)], bank, num_waves == 1)) return false;
+        if (!started || (!wave_first && !run_wave(wave, bank, num_waves == 1))) return false;
     }
     drain_on_failure.rt = nullptr;
     return true;
