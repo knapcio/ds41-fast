@@ -37,9 +37,18 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot. With two Sparks, both keep the same experts, and the start checks that.
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
-  - **Compact places** (`DS41_TP2_COMPACT_SLOTS=1`): in RAM an expert takes 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two. The default settings of `134` and `252` therefore hold {{TP1_RESIDENT_AVG}} and 262 experts per layer. Same output bits.
+  - **Compact places** (`DS41_TP2_COMPACT_SLOTS=1`): in RAM an expert takes 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{TP1_RESIDENT_AVG}} of the 384 experts per layer on one Spark and {{TP2_RESIDENT_AVG}} on two. Same output bits.
   - **Read-ahead for the next layer:** one Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there.
 - **Prefill (one and two Sparks):** for each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`). The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
+- **Prompt rows shared between two Sparks (`DS41_ENC_CQSP64=1`, on):** in the first 20 layers each Spark computes the attention of its own half of the prompt rows with all 64 heads, so less data crosses the cable. Same output bits. Measured on two Sparks at 2,200&nbsp;MHz:
+
+  | Prompt | Off | On |
+  | :--- | ---: | ---: |
+  | Repeated benchmark prompt, 8K | 3,792&nbsp;tok/s | 4,041&nbsp;tok/s |
+  | Repeated benchmark prompt, 32K | 6,089&nbsp;tok/s | 6,898&nbsp;tok/s |
+  | Repeated benchmark prompt, 128K | 6,964&nbsp;tok/s | 8,028&nbsp;tok/s |
+  | Ordinary text, 31,470 tokens | 3,847&nbsp;tok/s | 4,156&nbsp;tok/s |
+
 - **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) and prompts next to a request that is generating run as before. Measured on one Spark:
 
   | Prompt | Chunk by chunk | Shared reads |
