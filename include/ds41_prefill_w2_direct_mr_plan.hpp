@@ -139,7 +139,7 @@ inline int env_w2_overlap_sm_reserve(bool direct_mr_tx) noexcept {
 inline constexpr bool kP24aMapsThreeRanks = true;
 
 DS41_P16B_HD constexpr bool w2_direct_mr_world_ok(int world) noexcept {
-    return world == 4 || (world == 3 && kP24aMapsThreeRanks);
+    return world == 4 || (world == 3 && kP24aMapsThreeRanks) || world == 2;
 }
 
 struct W2DirectMrBandPlan {

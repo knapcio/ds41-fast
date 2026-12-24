@@ -1191,12 +1191,17 @@ void run_proxy_stress_mode(PoolBackingMode mode, uint32_t total_layer_steps, boo
         [](uint64_t foff, void* dst, uint32_t len) -> bool {
             if (foff < kDataOff) return false;
             const uint64_t rel = foff - kDataOff;
-            if ((rel % kSimSlotBytes) != 0ULL || len != kSimSlotBytes) return false;
-            const uint64_t idx = rel / kSimSlotBytes;
-            const uint32_t layer = static_cast<uint32_t>(idx / kNumExperts);
-            const uint32_t eid   = static_cast<uint32_t>(idx % kNumExperts);
-            if (layer >= kNumLayers || eid >= kNumExperts) return false;
-            fill_expert_pattern(layer, eid, static_cast<uint8_t*>(dst), len);
+            if ((rel % kSimSlotBytes) != 0ULL || len == 0u || (len % kSimSlotBytes) != 0u) return false;
+            const uint64_t n_slots = static_cast<uint64_t>(len) / kSimSlotBytes;
+            const uint64_t base_idx = rel / kSimSlotBytes;
+            auto* dst_u8 = static_cast<uint8_t*>(dst);
+            for (uint64_t s = 0ULL; s < n_slots; ++s) {
+                const uint64_t idx   = base_idx + s;
+                const uint32_t layer = static_cast<uint32_t>(idx / kNumExperts);
+                const uint32_t eid   = static_cast<uint32_t>(idx % kNumExperts);
+                if (layer >= kNumLayers || eid >= kNumExperts) return false;
+                fill_expert_pattern(layer, eid, dst_u8 + s * kSimSlotBytes, static_cast<size_t>(kSimSlotBytes));
+            }
             return true;
         });
 

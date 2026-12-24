@@ -158,6 +158,16 @@ struct Tp2PoolBacking {
     //     registered at buf_index = 4 * L + sub_slab
     std::array<std::array<uint8_t*, kSlabsPerLayer>, kNumLayers> direct_vmm_slabs{};
 
+    // Optional Mode A overflow demand staging slabs (reuses idle prefill cold banks during decode!)
+    // Misses [demand_staging_slots .. demand_staging_slots + overflow_staging_total_slots - 1]
+    // execute compute-only (NO_ADMIT / zero promotion records emitted).
+    static constexpr uint32_t kMaxOverflowStagingBanks = kPrefillScratchBanks;
+    std::array<uint8_t*, kMaxOverflowStagingBanks> overflow_staging_bases{};
+    std::array<uint32_t, kMaxOverflowStagingBanks> overflow_staging_slots_per_bank{};
+    std::array<uint16_t, kMaxOverflowStagingBanks> overflow_staging_buf_idxs{
+        RegisteredBufLayout::kUnusedBufIdx, RegisteredBufLayout::kUnusedBufIdx};
+    uint32_t overflow_staging_total_slots = 0u;
+
     // Optional 16-slot HOST_NUMA probation ring (nullptr / 0 when lookahead OFF -> 0 B RAM!)
     uint8_t* probation_base     = nullptr;
     uint32_t probation_slots    = 0u;
@@ -178,6 +188,24 @@ struct Tp2PoolBacking {
     uint8_t* demand_staging_ptr(uint32_t st_slot) const noexcept {
         if (!demand_staging_base || st_slot >= demand_staging_slots) return nullptr;
         return demand_staging_base + static_cast<uint64_t>(st_slot) * slot_bytes;
+    }
+
+    uint8_t* overflow_staging_ptr(uint32_t ov_slot, uint16_t* out_buf_idx = nullptr) const noexcept {
+        uint32_t rem = ov_slot;
+        for (uint32_t b = 0u; b < kMaxOverflowStagingBanks; ++b) {
+            const uint32_t n = overflow_staging_slots_per_bank[b];
+            if (overflow_staging_bases[b] == nullptr || n == 0u ||
+                overflow_staging_buf_idxs[b] == RegisteredBufLayout::kUnusedBufIdx) {
+                continue;
+            }
+            if (rem < n) {
+                if (out_buf_idx) *out_buf_idx = overflow_staging_buf_idxs[b];
+                return overflow_staging_bases[b] + static_cast<uint64_t>(rem) * slot_bytes;
+            }
+            rem -= n;
+        }
+        if (out_buf_idx) *out_buf_idx = RegisteredBufLayout::kUnusedBufIdx;
+        return nullptr;
     }
 
     uint8_t* probation_slot_ptr(uint32_t p_slot) const noexcept {
@@ -1122,10 +1150,15 @@ private:
 
         const uint32_t nm = static_cast<uint32_t>(res.admissions.size());
 
-        // Mode A: DMA into HOST_NUMA staging ring slots; emit promotions to cudaMalloc victim slots.
+        // Mode A: misses 0..demand_staging_slots-1 use demand staging (with promotion records up to
+        // kMaxInlinePromotions); misses beyond demand_staging_slots stage into idle overflow banks
+        // (e.g. prefill cold banks) strictly compute-only (NO_ADMIT / zero promotion records).
         // Mode B: Null victim slot_ptrs first, then direct zero-copy DMA into VMM victim slots.
+        const uint32_t mode_a_stage_cap =
+            backing_.demand_staging_slots + backing_.overflow_staging_total_slots;
         if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma &&
-            (nm > backing_.demand_staging_slots || nm > kMaxInlinePromotions)) {
+            (nm > mode_a_stage_cap ||
+             (backing_.overflow_staging_total_slots == 0u && nm > kMaxInlinePromotions))) {
             cache_->abort_reservation(res);
             latch_proxy_fault_locked(NvmeFaultCode::OverCap);
             publish_done_seq_locked(req_seq);
@@ -1144,17 +1177,47 @@ private:
         }
 
         // Allocate staging / destination slots FIRST (waiting on `promo_done_seq` before
-        // reusing any staging slot so DMA never overwrites an in-flight expert!).
+        // reusing any staging or overflow slot so DMA never overwrites an in-flight expert!).
         std::vector<ExpertReadOp> nvme_ops;
         nvme_ops.reserve(nm);
         std::vector<uint8_t*> dst_ptrs(nm, nullptr);
+        std::vector<uint16_t> dst_buf_idxs(nm, backing_.demand_staging_buf_idx);
         std::vector<int16_t>  st_slots(nm, -1);
-        uint32_t              tmp_cursor = staging_cursor_;
+        uint32_t              tmp_cursor    = staging_cursor_;
+        bool                  used_overflow = false;
 
         for (uint32_t i = 0u; i < nm; ++i) {
-            const auto& adm = res.admissions[i];
+            auto& adm = res.admissions[i];
             if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma ||
                 adm.ram_slot == kNotResident) {
+                if (backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma &&
+                    i >= backing_.demand_staging_slots) {
+                    if (!used_overflow && overflow_in_use_seq_ != 0ULL) {
+                        if (!wait_promo_done_locked(overflow_in_use_seq_)) {
+                            cache_->abort_reservation(res);
+                            if (!is_faulted()) latch_proxy_fault_locked(NvmeFaultCode::Aborted);
+                            publish_done_seq_locked(req_seq);
+                            return;
+                        }
+                    }
+                    uint16_t ov_bidx = RegisteredBufLayout::kUnusedBufIdx;
+                    uint8_t* ov_ptr  = backing_.overflow_staging_ptr(
+                        i - backing_.demand_staging_slots, &ov_bidx);
+                    if (!ov_ptr || ov_bidx == RegisteredBufLayout::kUnusedBufIdx) {
+                        cache_->abort_reservation(res);
+                        latch_proxy_fault_locked(NvmeFaultCode::OverCap);
+                        publish_done_seq_locked(req_seq);
+                        return;
+                    }
+                    // Strictly compute-only (NO_ADMIT): never evict a victim or falsely mark resident.
+                    adm.ram_slot    = kNotResident;
+                    adm.victim_eid  = -1;
+                    st_slots[i]     = -1;
+                    dst_ptrs[i]     = ov_ptr;
+                    dst_buf_idxs[i] = ov_bidx;
+                    used_overflow   = true;
+                    continue;
+                }
                 if (!backing_.demand_staging_base || backing_.demand_staging_slots == 0u) {
                     cache_->abort_reservation(res);
                     latch_proxy_fault_locked(NvmeFaultCode::OverCap);
@@ -1170,12 +1233,14 @@ private:
                         return;
                     }
                 }
-                st_slots[i] = static_cast<int16_t>(st);
-                dst_ptrs[i] = backing_.demand_staging_ptr(st);
+                st_slots[i]     = static_cast<int16_t>(st);
+                dst_ptrs[i]     = backing_.demand_staging_ptr(st);
+                dst_buf_idxs[i] = backing_.demand_staging_buf_idx;
                 ++tmp_cursor;
             } else {
                 const uint32_t vs = static_cast<uint32_t>(adm.ram_slot);
-                dst_ptrs[i] = backing_.resident_slot_ptr(layer, vs);
+                dst_ptrs[i]     = backing_.resident_slot_ptr(layer, vs);
+                dst_buf_idxs[i] = static_cast<uint16_t>(direct_vmm_buf_index(layer, vs));
             }
         }
         staging_cursor_ = tmp_cursor;
@@ -1193,10 +1258,7 @@ private:
         for (uint32_t i = 0u; i < nm; ++i) {
             const auto& adm = res.admissions[i];
             uint8_t* dst    = dst_ptrs[i];
-            uint16_t bidx   = backing_.demand_staging_buf_idx;
-            if (st_slots[i] < 0) {
-                bidx = static_cast<uint16_t>(direct_vmm_buf_index(layer, static_cast<uint32_t>(adm.ram_slot)));
-            }
+            uint16_t bidx   = dst_buf_idxs[i];
 
             // Check probation ring hit first (avoids NVMe read completely! Both probation and dst are HOST_NUMA.)
             const int32_t ps = lookahead_enabled_ ? find_probation_locked(layer, adm.expert_id) : -1;
@@ -1398,6 +1460,10 @@ private:
         doorbell_->out_cold_served    = nm;
         doorbell_->out_probation_hits = prob_hits;
         doorbell_->out_promo_seq      = req_seq;
+        if (used_overflow) {
+            used_staging         = true;
+            overflow_in_use_seq_ = req_seq;
+        }
         if (n_promos > 0u || used_staging) {
             last_promo_seq_ = req_seq;
         }
@@ -1460,7 +1526,8 @@ private:
 
     uint32_t                    staging_cursor_ = 0u;
     std::vector<uint64_t>       staging_slot_seq_;
-    uint64_t                    last_promo_seq_ = 0ULL;
+    uint64_t                    last_promo_seq_      = 0ULL;
+    uint64_t                    overflow_in_use_seq_ = 0ULL;
     std::vector<ProbationEntry> probation_;
     uint64_t                    probation_tick_ = 0ULL;
     bool                        la_inflight_    = false;
@@ -1696,61 +1763,48 @@ public:
         const bool has_precomputed = (plan.cold_file_offsets.size() == plan.cold_to_fetch.size()) &&
                                      !disk_slot_of && !byte_offset_of;
 
-        clear_bank_ptrs(bank);
-        h.eids.assign(plan.cold_to_fetch.begin() + static_cast<std::ptrdiff_t>(start),
-                      plan.cold_to_fetch.begin() + static_cast<std::ptrdiff_t>(end));
-
-        std::vector<ExpertReadOp> ops(n);
+        std::vector<uint16_t> eids(
+            plan.cold_to_fetch.begin() + static_cast<std::ptrdiff_t>(start),
+            plan.cold_to_fetch.begin() + static_cast<std::ptrdiff_t>(end));
+        std::vector<uint64_t> offsets(n, 0ULL);
         for (uint32_t i = 0u; i < n; ++i) {
-            const uint16_t eid = h.eids[i];
-            ops[i].file_offset = has_precomputed
+            offsets[i] = has_precomputed
                 ? plan.cold_file_offsets[start + i]
-                : expert_file_offset(plan.layer, eid, disk_slot_of, byte_offset_of);
-            ops[i].dst         = cfg_.bank_bases[bank] + static_cast<uint64_t>(i) * cfg_.slot_bytes;
-            ops[i].byte_len    = static_cast<uint32_t>(cfg_.slot_bytes);
-            ops[i].buf_index   = cfg_.bank_buf_indices[bank];
-            ops[i].slot_tag    = i;
+                : expert_file_offset(plan.layer, eids[i], disk_slot_of, byte_offset_of);
         }
+        return submit_bank_ops_async_(plan.layer, chunk_idx, bank, h, eids, offsets);
+    }
 
-        if (arbiter_) arbiter_->enter_prefill();
-        const uint64_t sub_t0 = steady_now_ns();
-        constexpr uint64_t kPrefillArbiterTimeoutNs = 15000000000ULL; // 15 s fail-closed bound
-        uint32_t wait_iter = 0u;
-        bool submitted = false;
-        while (true) {
-            if (engine_->submit_experts_async(ops.data(), n, IoPriority::PrefillSweep)) {
-                submitted = true;
-                break;
-            }
-            if (engine_->is_faulted() ||
-                engine_->last_arbiter_status() != ArbiterAcquireStatus::WouldBlock) {
-                break;
-            }
-            if (steady_now_ns() - sub_t0 > kPrefillArbiterTimeoutNs) {
-                std::fprintf(stderr,
-                    "[ds41_tp2_prefill_nvme] FATAL: start_chunk_async(layer=%u, chunk=%u, n=%u) arbiter wait timed out\n",
-                    plan.layer, chunk_idx, n);
-                break;
-            }
-            if (wait_iter < 128u) {
-                cpu_relax();
-            } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-            }
-            ++wait_iter;
+    // Submit an explicit (typically LBA-sorted) cold expert list directly into `bank_idx` (0 or 1).
+    bool start_eids_async(
+        uint32_t layer,
+        const uint16_t* eids_lba,
+        uint32_t count,
+        uint32_t bank_idx,
+        PrefillBankHandle& out_h,
+        const uint32_t* disk_slot_of = nullptr,
+        const uint64_t* byte_offset_of = nullptr
+    ) {
+        out_h = PrefillBankHandle{};
+        out_h.bank  = bank_idx;
+        out_h.layer = layer;
+        if (!initialized_ || bank_idx >= kPrefillScratchBanks || layer >= kNumLayers) return false;
+        if (engine_->is_faulted()) return false;
+        if (count == 0u) {
+            clear_bank_ptrs(bank_idx);
+            return true;
         }
-        if (!submitted) {
-            std::fprintf(stderr,
-                "[ds41_tp2_prefill_nvme] start_chunk_async FAILED: layer=%u chunk=%u bank=%u n=%u faulted=%d fault=%u arb_status=%u\n",
-                plan.layer, chunk_idx, bank, n, engine_->is_faulted() ? 1 : 0,
-                static_cast<unsigned>(engine_->last_fault_code()),
-                static_cast<unsigned>(engine_->last_arbiter_status()));
-            if (arbiter_) arbiter_->exit_prefill();
-            return false;
+        if (!eids_lba || count > cfg_.slots_per_bank) return false;
+
+        std::vector<uint16_t> eids(count);
+        std::vector<uint64_t> offsets(count, 0ULL);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint16_t eid = eids_lba[i];
+            if (eid >= kNumExperts) return false;
+            eids[i]    = eid;
+            offsets[i] = expert_file_offset(layer, eid, disk_slot_of, byte_offset_of);
         }
-        h.submit_ns = sub_t0;
-        h.in_flight = true;
-        return true;
+        return submit_bank_ops_async_(layer, /*chunk_tag=*/0xFFFFu, bank_idx, out_h, eids, offsets);
     }
 
     // Wait for bank async DMA completion, verify integrity, emit dmb osh, publish bank pointers.
@@ -1821,6 +1875,68 @@ public:
     uint32_t slots_per_bank() const noexcept { return cfg_.slots_per_bank; }
 
 private:
+    bool submit_bank_ops_async_(
+        uint32_t layer,
+        uint32_t chunk_tag,
+        uint32_t bank,
+        PrefillBankHandle& h,
+        const std::vector<uint16_t>& eids,
+        const std::vector<uint64_t>& offsets
+    ) {
+        const uint32_t n = static_cast<uint32_t>(eids.size());
+        clear_bank_ptrs(bank);
+        h.eids = eids;
+
+        std::vector<ExpertReadOp> ops(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            ops[i].file_offset = offsets[i];
+            ops[i].dst         = cfg_.bank_bases[bank] + static_cast<uint64_t>(i) * cfg_.slot_bytes;
+            ops[i].byte_len    = static_cast<uint32_t>(cfg_.slot_bytes);
+            ops[i].buf_index   = cfg_.bank_buf_indices[bank];
+            ops[i].slot_tag    = i;
+        }
+
+        if (arbiter_) arbiter_->enter_prefill();
+        const uint64_t sub_t0 = steady_now_ns();
+        constexpr uint64_t kPrefillArbiterTimeoutNs = 15000000000ULL; // 15 s fail-closed bound
+        uint32_t wait_iter = 0u;
+        bool submitted = false;
+        while (true) {
+            if (engine_->submit_experts_async(ops.data(), n, IoPriority::PrefillSweep)) {
+                submitted = true;
+                break;
+            }
+            if (engine_->is_faulted() ||
+                engine_->last_arbiter_status() != ArbiterAcquireStatus::WouldBlock) {
+                break;
+            }
+            if (steady_now_ns() - sub_t0 > kPrefillArbiterTimeoutNs) {
+                std::fprintf(stderr,
+                    "[ds41_tp2_prefill_nvme] FATAL: start_chunk_async(layer=%u, chunk=%u, n=%u) arbiter wait timed out\n",
+                    layer, chunk_tag, n);
+                break;
+            }
+            if (wait_iter < 128u) {
+                cpu_relax();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            ++wait_iter;
+        }
+        if (!submitted) {
+            std::fprintf(stderr,
+                "[ds41_tp2_prefill_nvme] start_chunk_async FAILED: layer=%u chunk=%u bank=%u n=%u faulted=%d fault=%u arb_status=%u\n",
+                layer, chunk_tag, bank, n, engine_->is_faulted() ? 1 : 0,
+                static_cast<unsigned>(engine_->last_fault_code()),
+                static_cast<unsigned>(engine_->last_arbiter_status()));
+            if (arbiter_) arbiter_->exit_prefill();
+            return false;
+        }
+        h.submit_ns = sub_t0;
+        h.in_flight = true;
+        return true;
+    }
+
     void clear_bank_ptrs(uint32_t bank) noexcept {
         if (bank >= kPrefillScratchBanks) return;
         for (uint32_t e = 0u; e < kNumExperts; ++e) {

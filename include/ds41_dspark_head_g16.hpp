@@ -47,8 +47,10 @@ inline constexpr int kScanWarps  = 16;
 static_assert(kCapSmall <= kMaxCap && kCapMid <= kMaxCap && kCapWide <= kMaxCap);
 static_assert(kCapSmall % 8 == 0 && kCapMid % 8 == 0 && kCapWide % 8 == 0, "one tensor-core CTA takes 8 tokens");
 
-// Opt-in (default 0): only "1" turns it on.
-inline constexpr bool parse_enabled(const char* v) noexcept { return conc_unify::parse_strict_opt_in(v); }
+// Default on (1): unset or empty turns it on; "0" (or anything other than "1") turns it off.
+inline constexpr bool parse_enabled(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' || conc_unify::parse_strict_opt_in(v);
+}
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16")); }
 
 // Supports TP4 (32,320), TP3 (43,104/43,072), and TP2 (64,640) vocab shards.

@@ -3186,7 +3186,7 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
 
     const int  root  = ring_op_root(slot.op); // -1: every rank sends
     const bool paced = shape.bulk && nbytes > cfg_.pairwise_min_bytes;
-    const bool credit = ring_uses_rx_credit(world);
+    const bool credit = ring_uses_rx_credit_for_op(world, slot.op, nbytes, cfg_.pairwise_min_bytes);
     PeerPlan p{};
     p.wait_ready = credit || root >= 0;
     p.one_sender = (world == 3) && paced && transport_->shared_port();
@@ -3296,7 +3296,11 @@ uint32_t GpuDirectRingProxy::run_rs_f32_ag_bf16_2round(
         PeerPlan r1{}, r2{};
         r1.far_first = r2.far_first = is_ring4_;
         r1.remote_rx_off = r1_rx_off;
-        r1.wait_ready    = ring_uses_rx_credit(world);
+        size_t r1_max_peer_bytes = 0u;
+        for (int q = 0; q < world; ++q) {
+            r1_max_peer_bytes = std::max(r1_max_peer_bytes, part.q_len[q] * sizeof(float));
+        }
+        r1.wait_ready    = ring_uses_rx_credit_for_op(world, slot.op, r1_max_peer_bytes, cfg_.pairwise_min_bytes);
         for (int k = 0; k < world - 1; ++k) {
             const int peer = ring_peer_rank(cfg_.rank, k, world);
             r1.tx[k]       = reinterpret_cast<const uint8_t*>(tx_f32 + part.q_off[peer]);

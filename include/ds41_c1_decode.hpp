@@ -53,8 +53,9 @@ inline bool default_on(const char* value) noexcept {
 }
 
 // C1 verification only. The draft producer retains ownership of available K.
-// Scale the Golden Teacher same-request union increments to the 21.8-expert
-// six-row prose anchor, extending its last marginal to rows seven and eight.
+// Scale the Golden Teacher same-request union increments to the 18.25-expert
+// six-row prose anchor (2.45 marginal experts/row), extending its last marginal
+// to rows seven and eight.
 // A sibling shares the parent KV and uses the separate 1.46-expert prior.
 struct ExpertTreeCost {
     static constexpr int max_k = 7;
@@ -62,7 +63,7 @@ struct ExpertTreeCost {
     static constexpr double sibling = 1.46;
     static constexpr double union_size(int k) noexcept {
         constexpr double contiguous[] = {6., 10.5, 14.2, 17.5, 20.5, 23., 25.5, 28.};
-        return 6. + (contiguous[k] - 6.) * ((21.8 - 6.) / (23. - 6.));
+        return 6. + (contiguous[k] - 6.) * ((18.25 - 6.) / (23. - 6.));
     }
     // Subtract the MoE component already present in the six-row step price.
     static constexpr double chain_ms(int k, double six_row_ms) noexcept {

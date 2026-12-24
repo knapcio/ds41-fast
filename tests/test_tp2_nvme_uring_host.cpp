@@ -701,12 +701,102 @@ void test_suite_3_arbiter_would_block_vs_fatal() {
     std::printf("  PASS Suite 3\n");
 }
 
+void test_suite_4_lba_sqe_coalescing() {
+    std::printf("[Suite 4] LBA-coalesced contiguous READ_FIXED SQEs & kMaxSqeBytes cap...\n");
+
+    Tp2HostNumaSlab slab;
+    Tp2HostNumaSlab pad;
+    constexpr uint32_t kSlotBytes = 9u * 1024u * 1024u;
+    URING_CHECK(slab.alloc(static_cast<size_t>(kSlotBytes) * 8u, false, true));
+    URING_CHECK(pad.alloc(kPageBytes, true, true));
+
+    // Pure helper edge cases:
+    {
+        std::vector<ExpertReadOp> ops(5);
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            ops[i].file_offset = kTmaAlignBytes + static_cast<uint64_t>(i) * kSlotBytes;
+            ops[i].dst         = slab.bytes_ptr() + static_cast<size_t>(i) * kSlotBytes;
+            ops[i].byte_len    = kSlotBytes;
+            ops[i].buf_index   = 0u;
+        }
+        // Gap in file_offset -> must split!
+        ops[3].file_offset = kTmaAlignBytes + 4ULL * kSlotBytes;
+        ops[3].dst         = slab.bytes_ptr() + static_cast<size_t>(3u) * kSlotBytes;
+        ops[3].byte_len    = kSlotBytes;
+        ops[3].buf_index   = 0u;
+        // Different buf_index -> must split even if adjacent!
+        ops[4].file_offset = kTmaAlignBytes + 5ULL * kSlotBytes;
+        ops[4].dst         = slab.bytes_ptr() + static_cast<size_t>(4u) * kSlotBytes;
+        ops[4].byte_len    = kSlotBytes;
+        ops[4].buf_index   = 1u;
+
+        std::vector<ExpertReadOp> merged;
+        URING_CHECK(coalesce_contiguous_read_ops(ops.data(), 5u, merged));
+        URING_CHECK(merged.size() == 3u);
+        URING_CHECK(merged[0].byte_len == 3u * kSlotBytes);
+        URING_CHECK(merged[1].byte_len == kSlotBytes);
+        URING_CHECK(merged[2].byte_len == kSlotBytes && merged[2].buf_index == 1u);
+
+        // Enforce 64 MiB coalesced SQE cap!
+        std::vector<ExpertReadOp> big(3);
+        constexpr uint32_t kHalfCap = 36u * 1024u * 1024u; // 36 MiB (2x = 72 MiB > 64 MiB cap)
+        big[0] = {kTmaAlignBytes, slab.bytes_ptr(), kHalfCap, 0u, 0u};
+        big[1] = {kTmaAlignBytes + kHalfCap, slab.bytes_ptr() + kHalfCap, kHalfCap, 0u, 1u};
+        big[2] = {kTmaAlignBytes + 2ULL * kHalfCap, slab.bytes_ptr() + 2ULL * kHalfCap, kPageBytes, 0u, 2u};
+        URING_CHECK(coalesce_contiguous_read_ops(big.data(), 3u, merged));
+        URING_CHECK(merged.size() == 2u);
+        URING_CHECK(merged[0].byte_len == kHalfCap);
+        URING_CHECK(merged[1].byte_len == kHalfCap + kPageBytes);
+    }
+
+    // End-to-end submit_experts_async: 6 contiguous 9 MiB ops -> 1 single 54 MiB SQE!
+    auto sim = std::make_unique<SimUringBackend>(
+        [](uint64_t off, void* dst, uint32_t len) -> bool {
+            fill_pattern(off, dst, len);
+            return true;
+        });
+    SimUringBackend* sim_raw = sim.get();
+
+    Tp2NvmeEngineConfig cfg{};
+    cfg.stripe_policy = StripePolicy::LargeRole;
+    cfg.enable_apst_keepalive = false;
+    std::vector<RegisteredBufDesc> bufs = {
+        {slab.data(), slab.requested_bytes()},
+        {pad.data(),  pad.requested_bytes()},
+    };
+    Tp2NvmeUringEngine eng;
+    URING_CHECK(eng.init(cfg, std::move(sim), bufs, 1u, pad.data(), /*data_fd=*/10));
+
+    std::vector<ExpertReadOp> run(6);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        run[i] = {
+            kTmaAlignBytes + static_cast<uint64_t>(i) * kSlotBytes,
+            slab.bytes_ptr() + static_cast<size_t>(i) * kSlotBytes,
+            kSlotBytes, 0u, i
+        };
+    }
+    URING_CHECK(eng.submit_experts_async(run.data(), 6u, IoPriority::PrefillSweep));
+    bool completed = false;
+    URING_CHECK(eng.poll_or_wait_async(/*blocking=*/true, &completed));
+    URING_CHECK(completed && !eng.is_faulted());
+    URING_CHECK(sim_raw->total_sqes_submitted() == 1ULL);
+    URING_CHECK(eng.stats().experts_read == 6ULL);
+    URING_CHECK(eng.stats().bytes_read == 6ULL * kSlotBytes);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        URING_CHECK(verify_pattern(run[i].file_offset, run[i].dst, kSlotBytes));
+    }
+    eng.shutdown();
+
+    std::printf("  PASS Suite 4\n");
+}
+
 } // namespace
 
 int main() {
     test_suite_1_large_role_and_env_override();
     test_suite_2_zero_bubble_single_enter_w13_w2();
     test_suite_3_arbiter_would_block_vs_fatal();
+    test_suite_4_lba_sqe_coalescing();
     std::printf("[ALL PASS] test_tp2_nvme_uring_host (%d checks passed)\n", g_checks);
     return 0;
 }

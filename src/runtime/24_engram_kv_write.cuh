@@ -12,7 +12,8 @@ bool Ds41Tp4Runtime::run_engram_layer(
     std::string* err_out,
     bool sp_active,
     int sp_row_off,
-    int sp_rows
+    int sp_rows,
+    int sp_batch_row_off
 ) {
     const LayerWeights& lw = weights_->layer(layer_id);
     if (!lw.engram.valid() || !engram_.fetch_rows) return true; // clean skip when external Engram absent
@@ -64,9 +65,15 @@ bool Ds41Tp4Runtime::run_engram_layer(
         mc = engram_block_rows(m0, M, block_cap, rank_aligned, sp_ranks());
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
         // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
-        const EngramFetchStatus est = engram_.fetch_rows(
-            layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
-            mc, d_engram_rows_, stream_);
+        const int caller_sp_off  = sp_active ? (sp_batch_row_off + sp_row_off) : -1;
+        const int caller_sp_rows = sp_active ? sp_rows : -1;
+        const EngramFetchStatus est = engram_.fetch_rows_sp
+            ? engram_.fetch_rows_sp(
+                  layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
+                  mc, d_engram_rows_, stream_, caller_sp_off, caller_sp_rows)
+            : engram_.fetch_rows(
+                  layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
+                  mc, d_engram_rows_, stream_);
         if (est == EngramFetchStatus::ABSENT) {
             return true;
         }

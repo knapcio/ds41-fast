@@ -1486,6 +1486,30 @@ bool VisionEncoder1214::init_from_pack(
     return true;
 }
 
+bool VisionEncoder1214::init_from_offload_manager(
+    ds41::vision_offload::VisionNvmeOffloadManager& mgr,
+    cudaStream_t stream,
+    std::string* err_out,
+    uint32_t tp_rank,
+    uint32_t tp_size
+) {
+    release();
+    last_alloc_oom_ = false;
+    VisionWeights1214 w{};
+    bool oom = false;
+    if (!load_vision_weights_from_offload_manager(mgr, w, stream, err_out, tp_rank, tp_size, &oom)) {
+        last_alloc_oom_ = oom;
+        return false;
+    }
+    weights_ = w;
+    owns_weights_ = true;
+    if (!ensure_impl(err_out)) {
+        release();
+        return false;
+    }
+    return true;
+}
+
 bool VisionEncoder1214::init_with_weights(const VisionWeights1214& w, std::string* err_out) {
     release();
     VisionWeights1214 copy = w;

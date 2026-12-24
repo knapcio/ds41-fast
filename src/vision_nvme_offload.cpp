@@ -331,11 +331,23 @@ bool hook_attach_pack_slices_for_owner(
     }
 }
 
+VisionNvmeOffloadManager* hook_get_manager_for_owner(const void* owner) noexcept {
+    if (!owner) return nullptr;
+    try {
+        std::lock_guard<std::mutex> lk(owner_registry_mutex());
+        auto it = owner_registry().find(owner);
+        return (it == owner_registry().end()) ? nullptr : it->second;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 const VisionOffloadEngineHooks kDefaultEngineHooks = {
     &hook_ensure_loaded_for_owner,
     &hook_service_idle_for_owner,
     &hook_detach_owner,
     &hook_attach_pack_slices_for_owner,
+    &hook_get_manager_for_owner,
 };
 
 struct VisionHooksRegistrar {
@@ -906,6 +918,149 @@ bool VisionNvmeOffloadManager::maybe_unload_if_idle(TimePoint now) noexcept {
     }
     free_slab_locked();
     return true;
+}
+
+bool VisionNvmeOffloadManager::stream_verified_slices(
+    uint64_t* out_total_bytes,
+    TensorChunkSinkFn sink,
+    void* ctx,
+    TimePoint now,
+    std::string* err_out
+) {
+    if (out_total_bytes) *out_total_bytes = 0ULL;
+    if (!sink) {
+        if (err_out) *err_out = "null sink for stream_verified_slices";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!initialized_) {
+        if (err_out) *err_out = "VisionNvmeOffloadManager not initialized";
+        return false;
+    }
+
+    const auto t0 = Clock::now();
+    ScopedFd fd;
+    if (!open_regular_ro(source_path_, use_o_direct_, fd)) {
+        if (err_out) *err_out = "failed to open vision source for streaming reload";
+        return false;
+    }
+
+    constexpr size_t kBounceBytes = 16ULL * 1024ULL * 1024ULL;
+    ScopedAlignedBuf bounce;
+    if (!bounce.alloc(static_cast<size_t>(kVis1Align), kBounceBytes)) {
+        if (err_out) *err_out = "OOM allocating 16 MiB O_DIRECT vision bounce buffer";
+        return false;
+    }
+
+    // In DS41VIS1 mode, verify whole-payload SHA-256 over 16 MiB bursts BEFORE invoking sink!
+    if (!from_pack_slices_) {
+        VisSha256 payload_sha;
+        uint64_t off = 0ULL;
+        while (off < vis1_hdr_.payload_bytes) {
+            const size_t to_read = static_cast<size_t>(
+                std::min<uint64_t>(kBounceBytes, vis1_hdr_.payload_bytes - off));
+            const size_t req_aligned = static_cast<size_t>(align_up_u64(to_read, kVis1Align));
+            if (req_aligned > kBounceBytes ||
+                !pread_at_least(fd.fd, bounce.ptr, req_aligned, to_read, vis1_hdr_.data_offset + off)) {
+                if (err_out) *err_out = "short O_DIRECT read verifying DS41VIS1 payload";
+                return false;
+            }
+            payload_sha.update(bounce.ptr, to_read);
+            off += to_read;
+        }
+        uint8_t digest[32];
+        payload_sha.finish(digest);
+        if (std::memcmp(digest, vis1_hdr_.payload_sha256, 32u) != 0) {
+            if (err_out) *err_out = "DS41VIS1 payload SHA-256 mismatch on streaming reload (fail-closed)";
+            return false;
+        }
+    }
+
+    uint64_t total_streamed = 0ULL;
+    for (size_t i = 0u; i < descs_.size(); ++i) {
+        const auto& d = descs_[i];
+        const uint64_t foff = from_pack_slices_
+            ? pack_file_offsets_[i]
+            : (vis1_hdr_.data_offset + d.rel_offset);
+        VisSha256 tsha;
+        uint64_t rem = d.nbytes;
+        uint64_t cur_off = foff;
+        uint64_t tensor_byte_off = 0ULL;
+        while (rem > 0ULL) {
+            const uint64_t aligned_off = (cur_off / kVis1Align) * kVis1Align;
+            const uint64_t lead        = cur_off - aligned_off;
+            if (lead >= kBounceBytes) {
+                if (err_out) *err_out = "vision stream alignment lead overflow";
+                return false;
+            }
+            const uint64_t max_payload = static_cast<uint64_t>(kBounceBytes) - lead;
+            const uint64_t take        = std::min<uint64_t>(rem, max_payload);
+            const uint64_t read_len    = align_up_u64(lead + take, kVis1Align);
+            if (read_len == 0ULL || read_len > kBounceBytes) {
+                if (err_out) *err_out = "vision stream read_len overflow";
+                return false;
+            }
+            if (!pread_at_least(
+                    fd.fd, bounce.ptr, static_cast<size_t>(read_len),
+                    static_cast<size_t>(lead + take), aligned_off)) {
+                if (err_out) *err_out = "short O_DIRECT read streaming vision slice";
+                return false;
+            }
+            const uint8_t* chunk_ptr = bounce.ptr + lead;
+            tsha.update(chunk_ptr, static_cast<size_t>(take));
+            if (!sink(ctx, d, tensor_byte_off, chunk_ptr, static_cast<size_t>(take), err_out)) {
+                return false;
+            }
+            cur_off         += take;
+            tensor_byte_off += take;
+            rem             -= take;
+            total_streamed  += take;
+        }
+        uint8_t digest[32];
+        tsha.finish(digest);
+        if (std::memcmp(digest, d.sha256, 32u) != 0) {
+            if (err_out) {
+                *err_out = std::string("vision slice SHA-256 mismatch on streaming reload (fail-closed): ") +
+                           std::string(d.name, ::strnlen(d.name, sizeof(d.name)));
+            }
+            return false;
+        }
+    }
+
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    fd.reset();
+    bounce.reset();
+    trim_host_heap_after_unload();
+    ++trim_calls_;
+
+    const auto t1 = Clock::now();
+    last_reload_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    ++reload_count_;
+    last_used_     = now;
+    has_last_used_ = true;
+    if (out_total_bytes) *out_total_bytes = total_streamed;
+    return true;
+}
+
+void VisionNvmeOffloadManager::mark_external_unloaded() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++unload_count_;
+    has_last_used_ = false;
+    trim_host_heap_after_unload();
+    ++trim_calls_;
+}
+
+bool VisionNvmeOffloadManager::is_expired(TimePoint now) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (idle_unload_sec_ == 0u || !has_last_used_) return false;
+    if (active_pins_.load(std::memory_order_acquire) > 0u) return false;
+    if (now < last_used_) return false;
+    const auto elapsed_sec =
+        std::chrono::duration_cast<std::chrono::seconds>(now - last_used_).count();
+    return elapsed_sec >= static_cast<long long>(idle_unload_sec_);
 }
 
 void VisionNvmeOffloadManager::touch(TimePoint now) noexcept {

@@ -1331,81 +1331,232 @@ bool test_sequence_wraparound() {
 // Suite 6: 3-Slot RX Credit Flow Control (phase_ready_flag[0], Zero Overwrite)
 // ============================================================================
 bool test_rx_credit_flow_control() {
-    std::printf("[Suite 6] 3-slot RX credit flow control (phase_ready_flag[0] hold & async consumer)...\n");
-    Ring2Cluster cl(64u * 1024u, 32u * 1024u, 16u * 1024u, true, 2u, 0ull, 4096u);
-    CHECK(cl.started, "rx credit cluster started");
+    std::printf("[Suite 6] 3-slot RX credit (bulk/bcast/large hold) & W=2 credit-free small decode ops...\n");
 
-    const size_t n = 1024u; // 4096 B -> dual rail
-    // Fill all 3 slots (seq = 1, 2, 3) WITHOUT releasing slot 0 on rank 1 yet!
-    for (uint64_t step = 1ull; step <= 3ull; ++step) {
-        std::vector<float> a(n, static_cast<float>(step * 10u));
-        std::vector<float> b(n, static_cast<float>(step * 10u + 1u));
-        bool ok0 = false, ok1 = false;
-        std::thread t0([&] {
-            auto* c = cl.alloc[0].control_host();
-            if (!ring_host_wait_send_credit(c, step)) return;
-            std::memcpy(c->slots[ring_slot_index(step, 0ull)].tx_buf, a.data(), n * sizeof(float));
-            uint64_t seq = 0;
-            if (!ring_host_try_submit_slot(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, n, sizeof(float), kRingFlagDefault, &seq)) return;
-            if (!ring_host_wait_slot(c, seq)) return;
-            ring_host_release_slot(c, seq); // rank 0 releases immediately
-            ok0 = true;
-        });
-        std::thread t1([&] {
-            auto* c = cl.alloc[1].control_host();
-            if (!ring_host_wait_send_credit(c, step)) return;
-            std::memcpy(c->slots[ring_slot_index(step, 0ull)].tx_buf, b.data(), n * sizeof(float));
-            uint64_t seq = 0;
-            if (!ring_host_try_submit_slot(c, GpuDirectRingOp::ALLREDUCE_F32_1HOP, n, sizeof(float), kRingFlagDefault, &seq)) return;
-            if (!ring_host_wait_slot(c, seq)) return;
-            // Intentionally DO NOT release slot on rank 1 yet!
-            ok1 = true;
-        });
-        t0.join(); t1.join();
-        CHECK(ok0 && ok1, "initial 3 slots filled");
+    // 6a) Policy matrix across W=2, W=3, W=4
+    constexpr size_t kPw = kGpuDirectRingPairwiseMinBytes;
+    CHECK(!ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLREDUCE_F32_1HOP, 160u * 1024u, kPw), "W=2 small AR credit-free");
+    CHECK(!ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLREDUCE_BF16_1HOP, 160u * 1024u, kPw), "W=2 small AR BF16 credit-free");
+    CHECK(!ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLGATHER_BF16_1HOP, kPw, kPw), "W=2 boundary AG BF16 credit-free");
+    CHECK(!ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLGATHER_FP8_1HOP, kPw, kPw), "W=2 boundary AG FP8 credit-free");
+    CHECK(!ring_uses_rx_credit_for_op(2, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 480u * 1024u, kPw), "W=2 small RSAG credit-free");
+    CHECK(ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLREDUCE_F32_1HOP, kPw + 4u, kPw), "W=2 oversized AR keeps credit");
+    CHECK(ring_uses_rx_credit_for_op(2, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, kPw + 4u, kPw), "W=2 oversized RSAG keeps credit");
+    CHECK(ring_uses_rx_credit_for_op(2, GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, 4096u, kPw), "W=2 bulk PREFILL_RS keeps credit");
+    CHECK(ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, 4096u, kPw), "W=2 bulk AG_BYTES keeps credit");
+    CHECK(ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLTOALL_FP8_1HOP, 4096u, kPw), "W=2 bulk A2A_FP8 keeps credit");
+    CHECK(ring_uses_rx_credit_for_op(2, GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP, 4096u, kPw), "W=2 bulk A2A_VAR keeps credit");
+    CHECK(ring_uses_rx_credit_for_op(2, GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, 64u, kPw), "W=2 BCAST keeps credit");
+    CHECK(ring_uses_rx_credit_for_op(3, GpuDirectRingOp::ALLREDUCE_F32_1HOP, 64u, kPw), "W=3 small AR keeps credit");
+    CHECK(!ring_uses_rx_credit_for_op(4, GpuDirectRingOp::ALLREDUCE_F32_1HOP, 64u, kPw), "W=4 small AR credit-free");
+
+    // 6b) Bulk op (ALLGATHER_BYTES_1HOP) STILL blocks op 4 on phase_ready_flag[0] with zero overwrite!
+    {
+        Ring2Cluster cl(64u * 1024u, 32u * 1024u, 16u * 1024u, true, 2u, 0ull, 4096u);
+        CHECK(cl.started, "rx credit cluster started");
+
+        const size_t nbytes = 4096u; // dual rail, bulk op keeps credit
+        for (uint64_t step = 1ull; step <= 3ull; ++step) {
+            std::vector<uint8_t> a(nbytes, static_cast<uint8_t>(step * 10u));
+            std::vector<uint8_t> b(nbytes, static_cast<uint8_t>(step * 10u + 1u));
+            bool ok0 = false, ok1 = false;
+            std::thread t0([&] {
+                auto* c = cl.alloc[0].control_host();
+                if (!ring_host_wait_send_credit(c, step)) return;
+                std::memcpy(c->slots[ring_slot_index(step, 0ull)].tx_buf, a.data(), nbytes);
+                uint64_t seq = 0;
+                if (!ring_host_try_submit_slot(c, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, nbytes, 1u, kRingFlagDefault, &seq)) return;
+                if (!ring_host_wait_slot(c, seq)) return;
+                ring_host_release_slot(c, seq);
+                ok0 = true;
+            });
+            std::thread t1([&] {
+                auto* c = cl.alloc[1].control_host();
+                if (!ring_host_wait_send_credit(c, step)) return;
+                std::memcpy(c->slots[ring_slot_index(step, 0ull)].tx_buf, b.data(), nbytes);
+                uint64_t seq = 0;
+                if (!ring_host_try_submit_slot(c, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, nbytes, 1u, kRingFlagDefault, &seq)) return;
+                if (!ring_host_wait_slot(c, seq)) return;
+                // Intentionally hold slot 0..2 on rank 1!
+                ok1 = true;
+            });
+            t0.join(); t1.join();
+            CHECK(ok0 && ok1, "initial 3 bulk slots filled");
+        }
+
+        auto* c0 = cl.alloc[0].control_host();
+        auto* c1 = cl.alloc[1].control_host();
+        auto& sl1_0 = c1->slots[0];
+
+        std::vector<uint8_t> a4(nbytes, 0xEEu), b4(nbytes, 0xDDu);
+        CHECK(ring_host_wait_send_credit(c0, 4ull), "rank 0 send credit for bulk op 4");
+        std::memcpy(c0->slots[0].tx_buf, a4.data(), nbytes);
+        uint64_t seq0 = 0;
+        CHECK(ring_host_try_submit_slot(c0, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, nbytes, 1u, kRingFlagDefault, &seq0) && seq0 == 4ull,
+              "rank 0 submits bulk op 4");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        CHECK(ring_host_load_acquire(&sl1_0.peer_rx_flag[0][0].seq) == 1ull, "bulk op 4 blocked by RX credit on phase_ready_flag[0]");
+        CHECK(sl1_0.rx_buf[0][0] == 10u && sl1_0.rx_buf[0][nbytes - 1] == 10u, "zero early overwrite while consumer holds bulk slot 0");
+
+        ring_host_release_slot(c1, 1ull);
+        ring_host_release_slot(c1, 2ull);
+        ring_host_release_slot(c1, 3ull);
+
+        CHECK(ring_host_wait_send_credit(c1, 4ull), "rank 1 send credit for bulk op 4");
+        std::memcpy(c1->slots[0].tx_buf, b4.data(), nbytes);
+        uint64_t seq1 = 0;
+        CHECK(ring_host_try_submit_slot(c1, GpuDirectRingOp::ALLGATHER_BYTES_1HOP, nbytes, 1u, kRingFlagDefault, &seq1) && seq1 == 4ull,
+              "rank 1 submits bulk op 4");
+
+        CHECK(ring_host_wait_slot(c0, 4ull) && ring_host_wait_slot(c1, 4ull), "bulk op 4 completes after RX credit release");
+        CHECK(c0->slots[0].rx_buf[0][0] == 0xDDu && sl1_0.rx_buf[0][0] == 0xEEu, "bulk op 4 exact after credit release");
+        ring_host_release_slot(c0, 4ull);
+        ring_host_release_slot(c1, 4ull);
     }
 
-    // Now submit op 4 (reuses slot 0!) on BOTH ranks while rank 1 STILL holds slot 0!
-    // Rank 0 MUST NOT overwrite rank 1's slot 0 rx_buf[0] (which still holds op 1's payload = 10.0f)
-    // until rank 1 calls ring_host_release_slot(ctrl1, 1)!
-    auto* c0 = cl.alloc[0].control_host();
-    auto* c1 = cl.alloc[1].control_host();
-    auto& sl1_0 = c1->slots[0];
+    // 6c) End-to-end W=2 credit-free small decode ops (0 phase_ready_flag RTTs!) + transition to credit-gated ops
+    {
+        Ring2Cluster cl(128u * 1024u, 64u * 1024u, 32u * 1024u, true, 2u, 0ull, 4096u);
+        CHECK(cl.started, "credit-free cluster started");
+        auto* c0 = cl.alloc[0].control_host();
+        auto* c1 = cl.alloc[1].control_host();
 
-    std::vector<float> a4(n, 999.0f), b4(n, 1000.0f);
-    CHECK(ring_host_wait_send_credit(c0, 4ull), "rank 0 send credit for op 4");
-    std::memcpy(c0->slots[0].tx_buf, a4.data(), n * sizeof(float));
-    uint64_t seq0 = 0;
-    CHECK(ring_host_try_submit_slot(c0, GpuDirectRingOp::ALLREDUCE_F32_1HOP, n, sizeof(float), kRingFlagDefault, &seq0) && seq0 == 4ull,
-          "rank 0 submits op 4");
-
-    // Wait 80 ms: rank 1's slot 0 rx_buf[0] MUST still contain op 1's 10.0f (NOT 999.0f!) and peer_rx_flag[0][0].seq == 1!
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    const float* r1_s0_rx = reinterpret_cast<const float*>(sl1_0.rx_buf[0]);
-    CHECK(ring_host_load_acquire(&sl1_0.peer_rx_flag[0][0].seq) == 1ull, "op 4 blocked by RX credit on phase_ready_flag[0]");
-    CHECK(r1_s0_rx[0] == 10.0f && r1_s0_rx[n - 1] == 10.0f, "zero early overwrite while consumer holds slot 0");
-
-    // Now rank 1 reads & releases slot 0, 1, 2 and submits op 4!
-    std::vector<float> r1_op1(n);
-    ring_host_reduce4_f32(sl1_0, 1, r1_op1.data(), nullptr, n);
-    CHECK(r1_op1[0] == 21.0f && r1_op1[n - 1] == 21.0f, "delayed consumer reads exact op 1 sum");
-    ring_host_release_slot(c1, 1ull);
-    ring_host_release_slot(c1, 2ull);
-    ring_host_release_slot(c1, 3ull);
-
-    CHECK(ring_host_wait_send_credit(c1, 4ull), "rank 1 send credit for op 4");
-    std::memcpy(c1->slots[0].tx_buf, b4.data(), n * sizeof(float));
-    uint64_t seq1 = 0;
-    CHECK(ring_host_try_submit_slot(c1, GpuDirectRingOp::ALLREDUCE_F32_1HOP, n, sizeof(float), kRingFlagDefault, &seq1) && seq1 == 4ull,
-          "rank 1 submits op 4");
-
-    CHECK(ring_host_wait_slot(c0, 4ull) && ring_host_wait_slot(c1, 4ull), "op 4 completes immediately after RX credit release");
-    std::vector<float> r0_op4(n), r1_op4(n);
-    ring_host_reduce4_f32(c0->slots[0], 0, r0_op4.data(), nullptr, n);
-    ring_host_reduce4_f32(c1->slots[0], 1, r1_op4.data(), nullptr, n);
-    CHECK(r0_op4[0] == 1999.0f && r1_op4[0] == 1999.0f, "op 4 exact after credit release");
-    ring_host_release_slot(c0, 4ull);
-    ring_host_release_slot(c1, 4ull);
+        constexpr size_t kN = 1024u; // 4096 B FP32 / 2048 B BF16 (<= pairwise_min_bytes)
+        for (uint64_t step = 1ull; step <= 24ull; ++step) {
+            const uint32_t kind = static_cast<uint32_t>((step - 1ull) % 3u);
+            std::vector<float> a(kN, static_cast<float>(step * 3u));
+            std::vector<float> b(kN, static_cast<float>(step * 3u + 1u));
+            std::vector<uint16_t> ab(kN, static_cast<uint16_t>(0x3C00u + step));
+            std::vector<uint16_t> bb(kN, static_cast<uint16_t>(0x4000u + step));
+            std::vector<float> out0(kN), out1(kN);
+            std::vector<uint16_t> ob0(kN), ob1(kN);
+            bool ok0 = false, ok1 = false;
+            std::thread t0([&] {
+                if (!ring_host_wait_send_credit(c0, step)) return;
+                auto& sl = c0->slots[ring_slot_index(step, 0ull)];
+                uint64_t seq = 0;
+                if (kind == 0u) {
+                    std::memcpy(sl.tx_buf, a.data(), kN * sizeof(float));
+                    if (!ring_host_try_submit_slot(c0, GpuDirectRingOp::ALLREDUCE_F32_1HOP, kN, sizeof(float), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c0, seq)) return;
+                    ring_host_reduce4_f32(sl, 0, out0.data(), nullptr, kN);
+                } else if (kind == 1u) {
+                    std::memcpy(sl.tx_buf, ab.data(), kN * sizeof(uint16_t));
+                    if (!ring_host_try_submit_slot(c0, GpuDirectRingOp::ALLGATHER_BF16_1HOP, kN, sizeof(uint16_t), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c0, seq)) return;
+                    std::memcpy(ob0.data(), sl.rx_buf[0], kN * sizeof(uint16_t));
+                } else {
+                    std::memcpy(sl.tx_buf, a.data(), kN * sizeof(float));
+                    if (!ring_host_try_submit_slot(c0, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, kN, sizeof(float), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c0, seq)) return;
+                    ring_host_unpack_bf16ag(sl, 0, nullptr, ob0.data(), kN);
+                }
+                ring_host_release_slot(c0, seq);
+                ok0 = true;
+            });
+            std::thread t1([&] {
+                if (!ring_host_wait_send_credit(c1, step)) return;
+                auto& sl = c1->slots[ring_slot_index(step, 0ull)];
+                uint64_t seq = 0;
+                if (kind == 0u) {
+                    std::memcpy(sl.tx_buf, b.data(), kN * sizeof(float));
+                    if (!ring_host_try_submit_slot(c1, GpuDirectRingOp::ALLREDUCE_F32_1HOP, kN, sizeof(float), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c1, seq)) return;
+                    ring_host_reduce4_f32(sl, 1, out1.data(), nullptr, kN);
+                } else if (kind == 1u) {
+                    std::memcpy(sl.tx_buf, bb.data(), kN * sizeof(uint16_t));
+                    if (!ring_host_try_submit_slot(c1, GpuDirectRingOp::ALLGATHER_BF16_1HOP, kN, sizeof(uint16_t), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c1, seq)) return;
+                    std::memcpy(ob1.data(), sl.rx_buf[0], kN * sizeof(uint16_t));
+                } else {
+                    std::memcpy(sl.tx_buf, b.data(), kN * sizeof(float));
+                    if (!ring_host_try_submit_slot(c1, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, kN, sizeof(float), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c1, seq)) return;
+                    ring_host_unpack_bf16ag(sl, 1, nullptr, ob1.data(), kN);
+                }
+                ring_host_release_slot(c1, seq);
+                ok1 = true;
+            });
+            t0.join(); t1.join();
+            CHECK(ok0 && ok1, "credit-free small op completed");
+            if (kind == 0u) {
+                const float exp = static_cast<float>(step * 6u + 1u);
+                CHECK(out0[0] == exp && out1[0] == exp && out0[kN - 1] == exp && out1[kN - 1] == exp,
+                      "credit-free AR exact");
+            } else if (kind == 1u) {
+                CHECK(ob0[0] == bb[0] && ob1[0] == ab[0] && ob0[kN - 1] == bb[kN - 1] && ob1[kN - 1] == ab[kN - 1],
+                      "credit-free AG BF16 exact");
+            } else {
+                const uint16_t exp = float_to_bf16_rn(static_cast<float>(step * 6u + 1u));
+                CHECK(ob0[0] == exp && ob1[0] == exp && ob0[kN - 1] == exp && ob1[kN - 1] == exp,
+                      "credit-free RSAG exact");
+            }
+        }
+        // Verify ZERO phase_ready_flag credit traffic occurred across all 24 small decode ops!
+        for (uint32_t s = 0u; s < kGpuDirectRingSlots; ++s) {
+            CHECK(ring_host_load_acquire(&c0->slots[s].phase_ready_flag[0].seq) == 0ull,
+                  "rank 0 phase_ready_flag stayed 0 during credit-free small ops");
+            CHECK(ring_host_load_acquire(&c1->slots[s].phase_ready_flag[0].seq) == 0ull,
+                  "rank 1 phase_ready_flag stayed 0 during credit-free small ops");
+        }
+        // Transition cleanly to credit-gated PREFILL_RS_F32_TO_BF16 (seq=25) and BCAST (seq=26).
+        for (uint64_t step : {25ull, 26ull}) {
+            const bool is_bcast = (step == 26ull);
+            std::vector<float> v0(kN, 7.0f), v1(kN, 9.0f);
+            std::vector<uint8_t> src(4096u, 0x5Au), got(4096u, 0u);
+            std::vector<uint16_t> p0(kN), p1(kN);
+            bool ok0 = false, ok1 = false;
+            std::thread t0([&] {
+                if (!ring_host_wait_send_credit(c0, step)) return;
+                auto& sl = c0->slots[ring_slot_index(step, 0ull)];
+                uint64_t seq = 0;
+                if (is_bcast) {
+                    std::memcpy(sl.tx_buf, src.data(), src.size());
+                    if (!ring_host_try_submit_slot(c0, GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, src.size(), 1u, kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c0, seq)) return;
+                } else {
+                    std::memcpy(sl.tx_buf, v0.data(), kN * sizeof(float));
+                    if (!ring_host_try_submit_slot(c0, GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, kN, sizeof(float), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c0, seq)) return;
+                    const float* rx = reinterpret_cast<const float*>(sl.rx_buf[0]);
+                    for (size_t i = 0; i < kN; ++i) p0[i] = float_to_bf16_rn(v0[i] + rx[i]);
+                }
+                ring_host_release_slot(c0, seq);
+                ok0 = true;
+            });
+            std::thread t1([&] {
+                if (!ring_host_wait_send_credit(c1, step)) return;
+                auto& sl = c1->slots[ring_slot_index(step, 0ull)];
+                uint64_t seq = 0;
+                if (is_bcast) {
+                    if (!ring_host_try_submit_slot(c1, GpuDirectRingOp::BCAST_ROOT0_BYTES_1HOP, src.size(), 1u, kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c1, seq)) return;
+                    std::memcpy(got.data(), sl.rx_buf[0], got.size());
+                } else {
+                    std::memcpy(sl.tx_buf, v1.data(), kN * sizeof(float));
+                    if (!ring_host_try_submit_slot(c1, GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, kN, sizeof(float), kRingFlagDefault, &seq)) return;
+                    if (!ring_host_wait_slot(c1, seq)) return;
+                    const float* rx = reinterpret_cast<const float*>(sl.rx_buf[0]);
+                    for (size_t i = 0; i < kN; ++i) p1[i] = float_to_bf16_rn(rx[i] + v1[i]);
+                }
+                ring_host_release_slot(c1, seq);
+                ok1 = true;
+            });
+            t0.join(); t1.join();
+            CHECK(ok0 && ok1, "post-credit-free bulk/bcast op completed");
+            if (is_bcast) {
+                CHECK(std::memcmp(got.data(), src.data(), src.size()) == 0, "post-credit-free bcast exact");
+                CHECK(ring_host_load_acquire(&c0->slots[ring_slot_index(step, 0ull)].phase_ready_flag[0].seq) == step,
+                      "bcast resumed phase_ready_flag credit");
+            } else {
+                const uint16_t exp = float_to_bf16_rn(16.0f);
+                CHECK(p0[0] == exp && p1[0] == exp, "post-credit-free PREFILL_RS exact");
+                CHECK(ring_host_load_acquire(&c0->slots[ring_slot_index(step, 0ull)].phase_ready_flag[0].seq) == step,
+                      "PREFILL_RS resumed phase_ready_flag credit");
+            }
+        }
+    }
     return true;
 }
 

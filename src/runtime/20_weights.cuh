@@ -404,7 +404,7 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
 bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     namespace g16 = ds41::lmhead_g16;
     if (!fits_lmhead_g16()) {
-        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of three or four ranks";
+        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of two, three, or four ranks";
         return false;
     }
     const size_t V = static_cast<size_t>(head_w_.rows), plane = V * g16::kRowBytes, bounds = V * sizeof(float);
@@ -1327,20 +1327,8 @@ bool Ds41ModelWeights::bind_from_pack(
     // was skipped at boot (0 MiB resident during text serving; reloaded on-demand on image req).
     if (world_size_ == 2 &&
         (loader.skip_section_mask() & (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u) {
-        {
-            std::lock_guard<std::mutex> lk(w1_side_state_mutex());
-            w1_side_state_map()[this].vision_offload_active = true;
-        }
-        if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
-            vhooks && vhooks->attach_pack_slices_for_owner && !loader.loaded_path().empty()) {
-            std::string voff_err;
-            (void)vhooks->attach_pack_slices_for_owner(
-                this,
-                loader.loaded_path().c_str(),
-                loader.header().checkpoint_sha256,
-                ::ds41::vision_offload::env_vision_idle_unload_sec(),
-                &voff_err);
-        }
+        std::lock_guard<std::mutex> lk(w1_side_state_mutex());
+        w1_side_state_map()[this].vision_offload_active = true;
     }
 
     return num_bound_layers_ > 0;

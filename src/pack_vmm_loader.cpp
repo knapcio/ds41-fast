@@ -478,11 +478,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             const bool is_tp2_split_pack =
                 (!has_moe_experts) ||
                 ((opts.skip_section_mask & (1u << static_cast<uint32_t>(SEC_MOE_EXPERTS))) != 0u);
-            // Keep Vision NVMe offload strictly opt-in via DS41_TP2_VISION_OFFLOAD=1 until
-            // Ds41VisionEncoder lazy bind/reload from VisionNvmeOffloadManager is wired end-to-end.
-            const bool budget_requests_offload = false;
-            (void)is_tp2_split_pack;
-            (void)has_vision_vit;
+            const bool budget_requests_offload = has_vision_vit && is_tp2_split_pack;
             if (ds41::vision_offload::env_tp2_vision_offload_enabled(2, budget_requests_offload)) {
                 effective_skip_mask |= (1u << static_cast<uint32_t>(SEC_VISION_VIT));
             }

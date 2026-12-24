@@ -1770,8 +1770,8 @@ $(BUILD)/test_early_publish_gpu: tests/test_early_publish_gpu.cpp include/ds41_f
 test-early-publish-gpu: $(BUILD)/test_early_publish_gpu lib-cuda
 	./$< $(BUILD)/libds41_fast.so
 
-$(BUILD)/test_v07_vision_gpu: tests/test_v07_vision_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) tests/test_v07_vision_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp -lpthread -ldl -o $@
+$(BUILD)/test_v07_vision_gpu: tests/test_v07_vision_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp src/vision_nvme_offload.cpp $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) tests/test_v07_vision_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp src/vision_nvme_offload.cpp -lpthread -ldl -o $@
 
 .PHONY: test-v07-vision-gpu
 test-v07-vision-gpu: $(BUILD)/test_v07_vision_gpu
@@ -1781,8 +1781,8 @@ test-v07-vision-gpu: $(BUILD)/test_v07_vision_gpu
 # time per layer at 544x544, 756x756 and 1400x1400. VIT_MMA_ARGS="--reps 9 --check --grid 93x93", and
 # "--pack <pack_dir>/vision_1214.ds41" for whole images on the real weights.
 .PHONY: bench-vision-vit-mma-gpu
-$(BUILD)/bench_vision_vit_mma_gpu: tests/bench_vision_vit_mma_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu vision/ds41_vision_cpu_ref.hpp src/pack_vmm_loader.cpp $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=--warn-on-spills tests/bench_vision_vit_mma_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp -lpthread -ldl -o $@
+$(BUILD)/bench_vision_vit_mma_gpu: tests/bench_vision_vit_mma_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu vision/ds41_vision_cpu_ref.hpp src/pack_vmm_loader.cpp src/vision_nvme_offload.cpp $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xptxas=--warn-on-spills tests/bench_vision_vit_mma_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp src/vision_nvme_offload.cpp -lpthread -ldl -o $@
 
 bench-vision-vit-mma-gpu: $(BUILD)/bench_vision_vit_mma_gpu
 	./$< $(VIT_MMA_ARGS)

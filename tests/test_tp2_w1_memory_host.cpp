@@ -644,8 +644,8 @@ void test_vision_nvme_offload() {
         W1_CHECK(::write(fd, img.data(), img.size()) == static_cast<ssize_t>(img.size()));
         ::close(fd);
 
-        // PackVmmLoader keeps SEC_VISION_VIT resident by default on WORLD=2 split packs when unset
-        // (opt-in via DS41_TP2_VISION_OFFLOAD=1 until lazy Ds41VisionEncoder GPU bind is wired).
+        // PackVmmLoader auto-skips SEC_VISION_VIT by default on WORLD=2 split packs when unset
+        // (Wave B.2-2 lazy GPU bind + 60s idle unload keeps Vision 100% ON).
         ::unsetenv("DS41_TP2_VISION_OFFLOAD");
         PackVmmLoader auto_loader;
         PackLoadOptions auto_opts{};
@@ -653,8 +653,10 @@ void test_vision_nvme_offload() {
         auto_opts.skip_section_mask     = 0u; // Real TP=2 split pack has zero SEC_MOE_EXPERTS
         auto_opts.verify_skipped_sha256 = true;
         W1_CHECK(auto_loader.load_file(pack_file.path, auto_opts));
-        W1_CHECK((auto_loader.skip_section_mask() & (1u << SEC_VISION_VIT)) == 0u);
-        W1_CHECK(!auto_loader.is_tensor_skipped(auto_loader.find("vision.aligner.w2.weight")));
+        W1_CHECK((auto_loader.skip_section_mask() & (1u << SEC_VISION_VIT)) != 0u);
+        W1_CHECK(auto_loader.is_tensor_skipped(auto_loader.find("vision.aligner.w2.weight")));
+        W1_CHECK(!auto_loader.is_tensor_skipped(auto_loader.find("norm.weight")));
+        W1_CHECK(auto_loader.skipped_verified_tensors() == 1u);
 
         ::setenv("DS41_TP2_VISION_OFFLOAD", "0", 1);
         PackVmmLoader optout_loader;
@@ -691,13 +693,103 @@ void test_vision_nvme_offload() {
 
         // P1-3 regression: Engine hooks attach/load/detach pack-slices manager cleanly
         const auto* vhooks = ds41::vision_offload::get_engine_hooks();
-        W1_CHECK(vhooks != nullptr && vhooks->attach_pack_slices_for_owner != nullptr);
+        W1_CHECK(vhooks != nullptr && vhooks->attach_pack_slices_for_owner != nullptr &&
+                 vhooks->get_manager_for_owner != nullptr);
         int dummy_owner = 0;
         std::string hook_err;
         W1_CHECK(vhooks->attach_pack_slices_for_owner(
             &dummy_owner, pack_file.path.c_str(), ckpt_sha, 60u, &hook_err));
+        W1_CHECK(vhooks->get_manager_for_owner(&dummy_owner) != nullptr);
         W1_CHECK(vhooks->ensure_loaded_for_owner(&dummy_owner, &hook_err));
         vhooks->detach_owner(&dummy_owner);
+        W1_CHECK(vhooks->get_manager_for_owner(&dummy_owner) == nullptr);
+
+        // Wave B.2-2: stream_verified_slices (bounded 16 MiB O_DIRECT bounce, zero slab_ retained)
+        // + mark_external_unloaded + is_expired + fail-closed SHA-256 tamper rejection!
+        {
+            struct CollectCtx {
+                std::unordered_map<std::string, std::vector<uint8_t>> got;
+                size_t calls = 0u;
+            };
+            auto sink = [](void* raw_ctx,
+                           const Ds41Vis1TensorDesc& desc,
+                           uint64_t tensor_byte_off,
+                           const uint8_t* host_ptr,
+                           size_t chunk_bytes,
+                           std::string*) noexcept -> bool {
+                auto* c = static_cast<CollectCtx*>(raw_ctx);
+                std::string nm(desc.name, ::strnlen(desc.name, sizeof(desc.name)));
+                auto& dst = c->got[nm];
+                if (dst.size() < static_cast<size_t>(desc.nbytes)) {
+                    dst.resize(static_cast<size_t>(desc.nbytes));
+                }
+                std::memcpy(dst.data() + tensor_byte_off, host_ptr, chunk_bytes);
+                ++c->calls;
+                return true;
+            };
+
+            // Pack-slice streaming: 0 B host slab retained, exact bytes, mark_external_unloaded/is_expired!
+            VisionNvmeOffloadManager spmgr;
+            W1_CHECK(spmgr.init_from_pack_slices(pack_file.path, ckpt_sha, 60u, true, &err));
+            CollectCtx pctx;
+            uint64_t streamed = 0ULL;
+            const auto st0 = VisionNvmeOffloadManager::Clock::now();
+            W1_CHECK(spmgr.stream_verified_slices(&streamed, sink, &pctx, st0, &err));
+            W1_CHECK(streamed == t_align.size());
+            W1_CHECK(!spmgr.is_loaded() && spmgr.resident_bytes() == 0ULL);
+            W1_CHECK(pctx.got["vision.aligner.w2.weight"] == t_align);
+            W1_CHECK(spmgr.stats().reload_count == 1ULL);
+            W1_CHECK(!spmgr.is_expired(st0 + std::chrono::seconds(59)));
+            {
+                auto pin = spmgr.acquire_pin();
+                W1_CHECK(!spmgr.is_expired(st0 + std::chrono::seconds(180)));
+            }
+            W1_CHECK(spmgr.is_expired(st0 + std::chrono::seconds(60)));
+            const uint64_t unloads_before = spmgr.stats().unload_count;
+            const uint64_t trims_before = spmgr.stats().trim_calls;
+            spmgr.mark_external_unloaded();
+            W1_CHECK(spmgr.stats().unload_count == unloads_before + 1ULL);
+            W1_CHECK(spmgr.stats().trim_calls == trims_before + 1ULL);
+            W1_CHECK(!spmgr.is_expired(st0 + std::chrono::seconds(180)));
+
+            // Pack-slice tamper: flip 1 byte -> stream_verified_slices MUST fail closed!
+            {
+                int fd = ::open(pack_file.path.c_str(), O_RDWR);
+                W1_CHECK(fd >= 0);
+                uint8_t b = 0u;
+                W1_CHECK(::pread(fd, &b, 1, static_cast<off_t>(t1_off + 64u)) == 1);
+                b ^= 0x01u;
+                W1_CHECK(::pwrite(fd, &b, 1, static_cast<off_t>(t1_off + 64u)) == 1);
+                ::close(fd);
+                CollectCtx bad_ctx;
+                W1_CHECK(!spmgr.stream_verified_slices(&streamed, sink, &bad_ctx, st0, &err));
+                // Restore byte for cleanliness
+                fd = ::open(pack_file.path.c_str(), O_RDWR);
+                W1_CHECK(fd >= 0);
+                b ^= 0x01u;
+                W1_CHECK(::pwrite(fd, &b, 1, static_cast<off_t>(t1_off + 64u)) == 1);
+                ::close(fd);
+            }
+
+            // DS41VIS1 streaming on tampered vis_file (from 3B above): zero sink calls before reject!
+            CollectCtx vbad_ctx;
+            W1_CHECK(!mgr.stream_verified_slices(&streamed, sink, &vbad_ctx, st0, &err));
+            W1_CHECK(vbad_ctx.calls == 0u);
+            W1_CHECK(!mgr.is_loaded() && mgr.resident_bytes() == 0ULL);
+
+            // DS41VIS1 streaming on a fresh untampered spill file -> bit-exact across all 3 tensors!
+            TempFileGuard vis_clean{make_temp_path("vis1_stream")};
+            W1_CHECK(write_vis1_spill_file(vis_clean.path, 0u, 2u, kVis1FlagShardedTp2, ckpt_sha, srcs, &err));
+            VisionNvmeOffloadManager vmgr;
+            W1_CHECK(vmgr.init_from_vis1(vis_clean.path, ckpt_sha, 60u, true, &err));
+            CollectCtx vctx;
+            W1_CHECK(vmgr.stream_verified_slices(&streamed, sink, &vctx, st0, &err));
+            W1_CHECK(streamed == t_patch.size() + t_blk0.size() + t_align.size());
+            W1_CHECK(!vmgr.is_loaded() && vmgr.resident_bytes() == 0ULL);
+            W1_CHECK(vctx.got["vision.patch_proj.weight"] == t_patch);
+            W1_CHECK(vctx.got["vision.blocks.0.wqkv.weight"] == t_blk0);
+            W1_CHECK(vctx.got["vision.aligner.w2.weight"] == t_align);
+        }
 
         // P1-3 regression: JobTable::fail_open prevents reload-failure livelock
         {

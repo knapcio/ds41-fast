@@ -2606,10 +2606,12 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             ds41::pp_prof::ScopeGuard sg_eng(pp_prof, L, ds41::pp_prof::Stage::kEngram, stream_);
             if (!run_engram_layer(L, slot_ids, token_ids, positions, Ma, d_h4_a_, err_out,
-                                  true, static_cast<int>(mbA.ro_local), Ma_sp) ||
+                                  true, static_cast<int>(mbA.ro_local), Ma_sp,
+                                  static_cast<int>(mbA.off)) ||
                 !run_engram_layer(L, slot_ids + Ma, token_ids + Ma, positions + Ma, Mb,
                                   d_h4_a_ + static_cast<size_t>(Ma) * kHcMult * H, err_out,
-                                  true, static_cast<int>(mbB.ro_local), Mb_sp)) {
+                                  true, static_cast<int>(mbB.ro_local), Mb_sp,
+                                  static_cast<int>(mbB.off))) {
                 return false;
             }
         }

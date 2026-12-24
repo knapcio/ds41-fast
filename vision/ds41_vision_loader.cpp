@@ -6,6 +6,9 @@
 #include "ds41_vision.hpp"
 #include "../include/ds41_pack.h"
 #include "../include/ds41_engram_prewarm.hpp" // NIST-verified SHA-256
+#if defined(__CUDACC__) || defined(DS41_USE_CUDART)
+#include "../include/ds41_vision_nvme_offload.hpp"
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -217,7 +220,8 @@ bool verify_vision_pack_host(
 static bool pack_matches_vision_specs(
     const ds41::pack::PackVmmLoader& loader,
     uint32_t tp_size,
-    std::string* err_out
+    std::string* err_out,
+    bool require_mapped = true
 ) {
     const auto specs = build_expected_specs(tp_size);
     for (const auto& sp : specs) {
@@ -239,16 +243,17 @@ static bool pack_matches_vision_specs(
         if (e->data_nbytes != sp.nbytes || e->logical_nbytes != sp.nbytes) {
             return set_err(err_out, "pack vision tensor byte count mismatch: " + sp.name);
         }
-        if (loader.tensor_data(e) == nullptr) {
+        if (require_mapped && loader.tensor_data(e) == nullptr) {
             return set_err(err_out, "pack vision tensor data pointer is null: " + sp.name);
         }
     }
     return true;
 }
 
-ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout(
+static ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout_impl(
     const ds41::pack::PackVmmLoader& loader,
-    std::string* err_out
+    std::string* err_out,
+    bool require_mapped
 ) {
     using ds41::vision_tp::VisionWeightLayout;
     const ds41::pack::TensorEntry* probe = loader.find("vision.blocks.0.attn.wqkv.weight");
@@ -258,7 +263,7 @@ ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout(
     }
     if (probe->ndim == 2u && probe->shape[0] == 3ULL * VisionConfig1214::kHidden &&
         probe->shape[1] == VisionConfig1214::kHidden) {
-        if (pack_matches_vision_specs(loader, 1u, err_out)) {
+        if (pack_matches_vision_specs(loader, 1u, err_out, require_mapped)) {
             return VisionWeightLayout::Replicated;
         }
         return VisionWeightLayout::None;
@@ -266,13 +271,27 @@ ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout(
     if (probe->ndim == 2u &&
         probe->shape[0] == (3ULL * VisionConfig1214::kHidden) / ds41::vision_tp::kVisionTpWorldSize &&
         probe->shape[1] == VisionConfig1214::kHidden) {
-        if (pack_matches_vision_specs(loader, ds41::vision_tp::kVisionTpWorldSize, err_out)) {
+        if (pack_matches_vision_specs(loader, ds41::vision_tp::kVisionTpWorldSize, err_out, require_mapped)) {
             return VisionWeightLayout::ShardedTp4;
         }
         return VisionWeightLayout::None;
     }
     (void)set_err(err_out, "pack vision.blocks.0.attn.wqkv.weight has unsupported shape for TP1/TP4");
     return VisionWeightLayout::None;
+}
+
+ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout(
+    const ds41::pack::PackVmmLoader& loader,
+    std::string* err_out
+) {
+    return detect_pack_vision_layout_impl(loader, err_out, /*require_mapped=*/true);
+}
+
+ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout_metadata(
+    const ds41::pack::PackVmmLoader& loader,
+    std::string* err_out
+) {
+    return detect_pack_vision_layout_impl(loader, err_out, /*require_mapped=*/false);
 }
 
 bool pack_has_all_vision_tensors(
@@ -652,6 +671,205 @@ bool load_vision_pack_cuda(
     tmp.populate_part_views();
     if (!tmp.valid()) {
         return set_err(err_out, "vision weights binding incomplete");
+    }
+    tmp.d_slab = slab_guard.release();
+    out = tmp;
+    return true;
+}
+
+bool load_vision_weights_from_offload_manager(
+    ds41::vision_offload::VisionNvmeOffloadManager& mgr,
+    VisionWeights1214& out,
+    cudaStream_t stream,
+    std::string* err_out,
+    uint32_t tp_rank,
+    uint32_t tp_size,
+    bool* out_oom
+) {
+    if (out_oom) *out_oom = false;
+    free_vision_weights(out);
+
+    ds41::vision_tp::VisionTpGeometry geom{};
+    if (!ds41::vision_tp::make_vision_tp_geometry(tp_rank, tp_size, geom)) {
+        return set_err(err_out, "invalid vision TP geometry for offload reload");
+    }
+    if (tp_size != 1u || tp_rank != 0u) {
+        return set_err(err_out, "lazy vision offload reload requires replicated TP1 geometry");
+    }
+    if (!mgr.is_initialized()) {
+        return set_err(err_out, "VisionNvmeOffloadManager is not initialized");
+    }
+
+    const auto& descs = mgr.descs();
+    const auto specs = build_expected_specs(1u);
+    if (descs.size() != specs.size()) {
+        return set_err(err_out, "vision offload manager tensor count mismatch");
+    }
+
+    std::unordered_map<std::string, size_t> name_to_idx;
+    name_to_idx.reserve(descs.size());
+    for (size_t i = 0u; i < descs.size(); ++i) {
+        const auto& d = descs[i];
+        std::string nm(d.name, ::strnlen(d.name, sizeof(d.name)));
+        if (nm.empty() || !name_to_idx.emplace(std::move(nm), i).second) {
+            return set_err(err_out, "vision offload manager has empty or duplicate tensor name");
+        }
+    }
+
+    // Validate all 266 expected full replicated BF16 vision tensor specs before allocating VRAM.
+    uint64_t expected_total_bytes = 0ULL;
+    for (const auto& sp : specs) {
+        auto it = name_to_idx.find(sp.name);
+        if (it == name_to_idx.end()) {
+            return set_err(err_out, "vision offload manager missing tensor: " + sp.name);
+        }
+        const auto& d = descs[it->second];
+        if (d.dtype != ds41::pack::DTYPE_BF16) {
+            return set_err(err_out, "vision offload tensor is not BF16: " + sp.name);
+        }
+        if (d.ndim != sp.ndim) {
+            return set_err(err_out, "vision offload tensor ndim mismatch: " + sp.name);
+        }
+        for (uint32_t ax = 0u; ax < sp.ndim; ++ax) {
+            if (d.shape[ax] != sp.shape[ax]) {
+                return set_err(err_out, "vision offload tensor shape mismatch: " + sp.name);
+            }
+        }
+        if (d.nbytes != sp.nbytes) {
+            return set_err(err_out, "vision offload tensor byte count mismatch: " + sp.name);
+        }
+        expected_total_bytes += d.nbytes;
+    }
+
+    uint64_t slab_bytes = 0ULL;
+    std::vector<uint64_t> slab_offs(descs.size(), 0ULL);
+    for (size_t i = 0u; i < descs.size(); ++i) {
+        slab_offs[i] = slab_bytes;
+        slab_bytes = align256(slab_bytes + descs[i].nbytes);
+    }
+
+    struct ScopedCudaMem {
+        void* p = nullptr;
+        ~ScopedCudaMem() noexcept {
+            if (p) (void)cudaFree(p);
+        }
+        ScopedCudaMem(const ScopedCudaMem&) = delete;
+        ScopedCudaMem& operator=(const ScopedCudaMem&) = delete;
+        explicit ScopedCudaMem(void* ptr = nullptr) noexcept : p(ptr) {}
+        void* release() noexcept {
+            void* q = p;
+            p = nullptr;
+            return q;
+        }
+    };
+
+    void* d_slab_raw = nullptr;
+    const cudaError_t cerr = cudaMalloc(&d_slab_raw, static_cast<size_t>(slab_bytes));
+    if (cerr != cudaSuccess || !d_slab_raw) {
+        if (cerr == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            if (out_oom) *out_oom = true;
+        }
+        return set_err(err_out, std::string("cudaMalloc for lazy vision slab failed: ") + cudaGetErrorString(cerr));
+    }
+    ScopedCudaMem slab_guard(d_slab_raw);
+
+    struct StreamCopyCtx {
+        uint8_t* d_slab = nullptr;
+        const std::unordered_map<std::string, size_t>* name_to_idx = nullptr;
+        const std::vector<ds41::vision_offload::Ds41Vis1TensorDesc>* descs = nullptr;
+        const std::vector<uint64_t>* slab_offs = nullptr;
+        cudaStream_t stream = nullptr;
+        uint64_t copied_bytes = 0ULL;
+    } sctx{static_cast<uint8_t*>(slab_guard.p), &name_to_idx, &descs, &slab_offs, stream, 0ULL};
+
+    auto sink = [](void* raw_ctx,
+                   const ds41::vision_offload::Ds41Vis1TensorDesc& desc,
+                   uint64_t tensor_byte_off,
+                   const uint8_t* host_ptr,
+                   size_t chunk_bytes,
+                   std::string* serr) noexcept -> bool {
+        auto* c = static_cast<StreamCopyCtx*>(raw_ctx);
+        try {
+            const std::string nm(desc.name, ::strnlen(desc.name, sizeof(desc.name)));
+            const auto it = c->name_to_idx->find(nm);
+            if (it == c->name_to_idx->end()) {
+                return set_err(serr, "unexpected tensor in vision offload stream: " + nm);
+            }
+            const size_t idx = it->second;
+            const auto& exp = (*c->descs)[idx];
+            if (tensor_byte_off > exp.nbytes || chunk_bytes > exp.nbytes - tensor_byte_off) {
+                return set_err(serr, "vision offload chunk out of bounds for: " + nm);
+            }
+            uint8_t* dst = c->d_slab + (*c->slab_offs)[idx] + tensor_byte_off;
+            const cudaError_t mc = cudaMemcpyAsync(dst, host_ptr, chunk_bytes, cudaMemcpyHostToDevice, c->stream);
+            if (mc != cudaSuccess) {
+                return set_err(serr, std::string("cudaMemcpyAsync lazy vision chunk failed: ") + cudaGetErrorString(mc));
+            }
+            const cudaError_t sc = cudaStreamSynchronize(c->stream);
+            if (sc != cudaSuccess) {
+                return set_err(serr, std::string("cudaStreamSynchronize lazy vision chunk failed: ") + cudaGetErrorString(sc));
+            }
+            c->copied_bytes += static_cast<uint64_t>(chunk_bytes);
+            return true;
+        } catch (...) {
+            return set_err(serr, "exception copying lazy vision chunk to device");
+        }
+    };
+
+    uint64_t streamed_bytes = 0ULL;
+    if (!mgr.stream_verified_slices(
+            &streamed_bytes, sink, &sctx,
+            ds41::vision_offload::VisionNvmeOffloadManager::Clock::now(), err_out)) {
+        return false;
+    }
+    if (streamed_bytes != expected_total_bytes || sctx.copied_bytes != expected_total_bytes) {
+        return set_err(err_out, "vision offload streamed byte count mismatch");
+    }
+
+    auto ptr_of = [&](const std::string& name) -> const __nv_bfloat16* {
+        const size_t idx = name_to_idx.at(name);
+        return reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(slab_guard.p) + slab_offs[idx]);
+    };
+
+    using C = VisionConfig1214;
+    VisionWeights1214 tmp{};
+    tmp.d_slab        = slab_guard.p;
+    tmp.slab_bytes    = static_cast<size_t>(slab_bytes);
+    tmp.zero_copy     = false;
+    tmp.tp_rank       = tp_rank;
+    tmp.tp_size       = tp_size;
+    tmp.pack_sharded  = false;
+    tmp.patch_proj_w  = ptr_of("vision.patch_embed.proj.weight");
+    tmp.patch_proj_b  = ptr_of("vision.patch_embed.proj.bias");
+    for (uint32_t i = 0u; i < C::kNumLayers; ++i) {
+        const std::string b = "vision.blocks." + std::to_string(i) + ".";
+        auto& dst = tmp.blocks[i];
+        dst.norm1_w         = ptr_of(b + "norm1.weight");
+        dst.wqkv_contiguous = true;
+        dst.wqkv_w          = ptr_of(b + "attn.wqkv.weight");
+        dst.wqkv_b          = ptr_of(b + "attn.wqkv.bias");
+        dst.wo_w            = ptr_of(b + "attn.wo.weight");
+        dst.wo_ld           = geom.local_qkv_dim;
+        dst.wo_b            = ptr_of(b + "attn.wo.bias");
+        dst.norm2_w         = ptr_of(b + "norm2.weight");
+        dst.mlp_w1_contiguous = true;
+        dst.mlp_w1          = ptr_of(b + "mlp.w1.weight");
+        dst.mlp_w2          = ptr_of(b + "mlp.w2.weight");
+        dst.mlp_w2_ld       = geom.local_mlp_inter;
+    }
+    tmp.final_norm_w  = ptr_of("vision.norm.weight");
+    tmp.aligner_w1_w  = ptr_of("aligner.w1.weight");
+    tmp.aligner_w1_b  = ptr_of("aligner.w1.bias");
+    tmp.aligner_w2_w  = ptr_of("aligner.w2.weight");
+    tmp.aligner_w2_ld = geom.local_aligner_dim;
+    tmp.aligner_w2_b  = ptr_of("aligner.w2.bias");
+    tmp.image_start   = ptr_of("image_start");
+    tmp.image_newline = ptr_of("image_newline");
+    tmp.image_end     = ptr_of("image_end");
+    tmp.populate_part_views();
+    if (!tmp.valid()) {
+        return set_err(err_out, "lazy vision weights binding incomplete");
     }
     tmp.d_slab = slab_guard.release();
     out = tmp;

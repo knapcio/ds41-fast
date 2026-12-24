@@ -690,7 +690,7 @@ void test_three_rank_prices() {
     test_branch_and_bound_exact_oracle(tp3::kThreeRanks);
 }
 
-// DS41_C1_K8_UNLOCK_TP3: at three ranks only M=9 gets another price, and four ranks see nothing of it.
+// DS41_C1_K8_UNLOCK_TP3: at two or three ranks M=9 gets another price, and four ranks see nothing of it.
 void test_three_rank_k8_unlock() {
     clear_v2_env();
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
@@ -699,14 +699,16 @@ void test_three_rank_k8_unlock() {
     assert(four.digest_u64() == 0xa7e8257f75ec951fULL); // of the release before the switch
     for (const char* v : {"", "0", "1", "junk"}) {
         setenv("DS41_C1_K8_UNLOCK_TP3", v, 1);
-        for (int world : {1, 2, 4}) {
+        for (int world : {1, 4}) {
             const auto c = TreeCostV2Config::from_env({}, world);
             assert(!c.k8_unlocked && c.step_ms[9] == 38.50 && c.digest_u64() == four.digest_u64());
         }
-        // Anything but unset, empty and "1" switches it off, and then three ranks plan like four.
-        const auto c3 = TreeCostV2Config::from_env({}, 3);
-        assert(c3.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
-        assert((c3.digest_u64() == four.digest_u64()) == !c3.k8_unlocked);
+        // Anything but unset, empty and "1" switches it off, and then two/three ranks plan like four.
+        for (int world : {2, 3}) {
+            const auto c_un = TreeCostV2Config::from_env({}, world);
+            assert(c_un.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
+            assert((c_un.digest_u64() == four.digest_u64()) == !c_un.k8_unlocked);
+        }
     }
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
 

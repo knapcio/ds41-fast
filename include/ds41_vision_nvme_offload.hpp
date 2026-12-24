@@ -251,8 +251,44 @@ public:
     ScopedPin acquire_pin() noexcept { return ScopedPin(this); }
     void touch(TimePoint now = Clock::now()) noexcept;
 
+    // Callback invoked with bounded (<= 16 MiB) O_DIRECT-read chunks inside `stream_verified_slices`.
+    // In `DS41VIS1` mode, full `payload_sha256` is verified BEFORE the first sink call; in both
+    // modes, per-tensor SHA-256 is verified fail-closed before `stream_verified_slices` returns true.
+    using TensorChunkSinkFn = bool (*)(
+        void* ctx,
+        const Ds41Vis1TensorDesc& desc,
+        uint64_t tensor_byte_off,
+        const uint8_t* host_ptr,
+        size_t chunk_bytes,
+        std::string* err_out
+    ) noexcept;
+
+    // Streams tensors directly through a bounded 16 MiB O_DIRECT bounce buffer without retaining
+    // `slab_` (zero 2x host/VRAM spike when copying into a `cudaMalloc` slab). Callers MUST discard
+    // any sink output if this returns false.
+    bool stream_verified_slices(
+        uint64_t* out_total_bytes,
+        TensorChunkSinkFn sink,
+        void* ctx,
+        TimePoint now = Clock::now(),
+        std::string* err_out = nullptr
+    );
+
+    // Records an unload performed by an external owner (e.g. `VisionEncoder1214::release()`),
+    // clears `has_last_used_`, increments `unload_count_`, and runs `malloc_trim(0)`.
+    void mark_external_unloaded() noexcept;
+
+    // Returns true iff idle_unload_sec_ > 0, last-used is recorded, active_pins_ == 0,
+    // and elapsed seconds >= idle_unload_sec_.
+    bool is_expired(TimePoint now = Clock::now()) const noexcept;
+
     VisionTensorView find_tensor(const std::string& name) const noexcept;
     size_t           num_tensors() const noexcept { return descs_.size(); }
+    const std::vector<Ds41Vis1TensorDesc>& descs() const noexcept { return descs_; }
+    const std::vector<uint64_t>& pack_file_offsets() const noexcept { return pack_file_offsets_; }
+    const std::string& source_path() const noexcept { return source_path_; }
+    bool             from_pack_slices() const noexcept { return from_pack_slices_; }
+    uint64_t         spill_bytes() const noexcept { return spill_bytes_; }
     bool             is_initialized() const noexcept { return initialized_; }
     bool             is_loaded() const noexcept { return slab_ != nullptr; }
     uint64_t         resident_bytes() const noexcept { return resident_bytes_; }
@@ -304,6 +340,7 @@ struct VisionOffloadEngineHooks {
     bool (*attach_pack_slices_for_owner)(
         const void* owner, const char* pack_path, const uint8_t* expected_checkpoint_sha256,
         uint32_t idle_unload_sec, std::string* err_out) noexcept                      = nullptr;
+    VisionNvmeOffloadManager* (*get_manager_for_owner)(const void* owner) noexcept    = nullptr;
 };
 
 inline std::atomic<const VisionOffloadEngineHooks*>& engine_hooks_slot() noexcept {

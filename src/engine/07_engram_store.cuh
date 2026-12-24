@@ -1568,6 +1568,26 @@ public:
             if (t0 != 0u) this->stall_.waited(ds41::engram_stall::now_ns() - t0);
             return status;
         };
+        prov.fetch_rows_sp = [this](
+            int layer_id,
+            const int32_t* h_slot_ids,
+            const int32_t* h_token_ids,
+            const int32_t* h_positions,
+            int M,
+            __nv_bfloat16* d_engram_rows_bf16,
+            cudaStream_t stream,
+            int caller_sp_row_off,
+            int caller_sp_rows
+        ) -> ds41::runtime::EngramFetchStatus {
+            const bool l1 = layer_id == ds41::kEngramLayers[0];
+            if (this->stall_log_ && !l1) this->print_stall_line();
+            const uint64_t t0 = (this->stall_log_ && l1) ? ds41::engram_stall::now_ns() : 0u;
+            const auto status = this->fetch_rows_impl(
+                layer_id, h_slot_ids, h_token_ids, h_positions, M, d_engram_rows_bf16, stream,
+                caller_sp_row_off, caller_sp_rows);
+            if (t0 != 0u) this->stall_.waited(ds41::engram_stall::now_ns() - t0);
+            return status;
+        };
         if (stall_log_) {
             prov.stall_pass = [this](const int32_t* h_slot_ids, int M, bool prefill) {
                 // Prompt log-probabilities run wide passes that are not marked as prefill.

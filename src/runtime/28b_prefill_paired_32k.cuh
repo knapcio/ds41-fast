@@ -1161,7 +1161,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             return run_engram_layer(L, slot_ids + mb.global_off, token_ids + mb.global_off,
                                     positions + mb.global_off, mb.m,
                                     h4_chunk + static_cast<size_t>(mb.off) * kHcMult * H, err_out,
-                                    true, static_cast<int>(mb.ro_local), mb.m_sp);
+                                    true, static_cast<int>(mb.ro_local), mb.m_sp,
+                                    static_cast<int>(mb.off));
         };
         // stream_ blocked on the microbatch's MoE AllGather, then its shared W1/W3.
         auto wait_moe_ag = [&](const PairedMbView& mb, const char* tag) -> bool {

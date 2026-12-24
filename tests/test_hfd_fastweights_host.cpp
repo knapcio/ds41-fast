@@ -102,8 +102,16 @@ void test_portable_exp_and_config() {
     CHECK(bytes_r16 == static_cast<size_t>(32320) * 17u * 2u, "R=16 slot bytes exact");
     CHECK(bytes_r16 * 16u < 18u * 1024u * 1024u, "16 slots at R=16 must fit comfortably in 24 MiB L2");
 
-    // Verify env gate default = 1 and hard cap <= 3.0f
+    // Verify env gate default = 0 (opt-in) and hard cap <= 3.0f
+    unsetenv("DS41_HFD_FASTWEIGHTS");
+    CHECK(!env_hfd_fastweights_enabled(), "DS41_HFD_FASTWEIGHTS must default off (0)");
+    setenv("DS41_HFD_FASTWEIGHTS", "0", 1);
+    CHECK(!env_hfd_fastweights_enabled(), "DS41_HFD_FASTWEIGHTS=0 must disable");
+    setenv("DS41_HFD_FASTWEIGHTS", "1", 1);
+    CHECK(env_hfd_fastweights_enabled(), "DS41_HFD_FASTWEIGHTS=1 must enable");
+    unsetenv("DS41_HFD_FASTWEIGHTS");
     HfdConfig cfg{};
+    CHECK(!cfg.enabled, "HfdConfig::enabled must default false");
     cfg.max_delta_logit = 99.0f;
     sanitize_config(cfg);
     CHECK(cfg.max_delta_logit <= kMaxDeltaLogitHardCap, "max_delta_logit must be hard-capped <= 3.0");

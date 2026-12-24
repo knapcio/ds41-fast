@@ -576,12 +576,168 @@ void test_suite_4_and_5_counters_profile_and_lookahead_would_block() {
     std::printf("  PASS Suite 4/5\n");
 }
 
+void test_suite_6_start_eids_async_and_overflow_staging() {
+    std::printf("[Suite 6] start_eids_async + Mode A overflow NO_ADMIT staging (0 victim eviction)...\n");
+    constexpr uint32_t kSimSlotBytes = 4096u;
+    constexpr uint32_t kDemandSlots  = 4u;
+    constexpr uint32_t kBankSlots    = 4u;
+
+    Tp2HostNumaSlab st_slab, bank0, bank1, pad;
+    PROXY_CHECK(st_slab.alloc(kDemandSlots * kSimSlotBytes, true, true));
+    PROXY_CHECK(bank0.alloc(kBankSlots * kSimSlotBytes, true, true));
+    PROXY_CHECK(bank1.alloc(kBankSlots * kSimSlotBytes, true, true));
+    PROXY_CHECK(pad.alloc(kPageBytes, true, true));
+    std::vector<uint8_t> res_slab(256u * kSimSlotBytes, 0u);
+
+    auto sim = std::make_unique<ProxyStagedBackend>(/*hold_w2=*/false, /*inject_w2_eio=*/false);
+    ProxyStagedBackend* sim_raw = sim.get();
+    Tp2NvmeEngineConfig ucfg{};
+    ucfg.stripe_policy = StripePolicy::LargeRole;
+    ucfg.enable_apst_keepalive = false;
+    std::vector<RegisteredBufDesc> bufs = {
+        {st_slab.data(), st_slab.requested_bytes()},
+        {pad.data(),     pad.requested_bytes()},
+        {bank0.data(),   bank0.requested_bytes()},
+        {bank1.data(),   bank1.requested_bytes()},
+    };
+    NvmeArbiter arb;
+    Tp2NvmeUringEngine eng;
+    PROXY_CHECK(eng.init(ucfg, std::move(sim), bufs, 1u, pad.data(), /*data_fd=*/12, -1, &arb));
+
+    Tp2ExpertCacheConfig ccfg{};
+    ccfg.avg_cap           = 200u;
+    ccfg.nonuniform_caps   = false;
+    ccfg.expert_slot_bytes = kSimSlotBytes;
+    Tp2ExpertCacheDir cache;
+    PROXY_CHECK(cache.init(ccfg));
+    const uint16_t cold0 = static_cast<uint16_t>(cache.layer_cap(16u));
+    PROXY_CHECK(cold0 >= 1u && static_cast<uint32_t>(cold0) + 25u < kNumExperts);
+
+    // 6a. PrefillColdBankController::start_eids_async with explicit LBA-sorted cold eids
+    {
+        PrefillBankConfig pfc{};
+        pfc.slots_per_bank      = kBankSlots;
+        pfc.slot_bytes          = kSimSlotBytes;
+        pfc.file_data_offset    = kTmaAlignBytes;
+        pfc.bank_bases[0]       = bank0.bytes_ptr();
+        pfc.bank_bases[1]       = bank1.bytes_ptr();
+        pfc.bank_buf_indices[0] = 2u;
+        pfc.bank_buf_indices[1] = 3u;
+        PrefillColdBankController ctrl;
+        PROXY_CHECK(ctrl.init(pfc, &cache, &eng, &arb));
+
+        const uint16_t eids_lba[3] = {
+            static_cast<uint16_t>(cold0 + 5u),
+            static_cast<uint16_t>(cold0 + 10u),
+            static_cast<uint16_t>(cold0 + 20u)};
+        PrefillBankHandle h{};
+        PROXY_CHECK(ctrl.start_eids_async(16u, eids_lba, 3u, 1u, h));
+        PROXY_CHECK(h.in_flight && h.bank == 1u && h.layer == 16u);
+        PROXY_CHECK(ctrl.finish_chunk_async(h));
+        PROXY_CHECK(!h.in_flight);
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            const uint8_t* ptr = ctrl.bank_expert_ptr(1u, eids_lba[i]);
+            PROXY_CHECK(ptr == bank1.bytes_ptr() + i * kSimSlotBytes);
+            const uint64_t exp_off = kTmaAlignBytes +
+                (16ULL * kNumExperts + eids_lba[i]) * kSimSlotBytes;
+            PROXY_CHECK(verify_pattern(exp_off, ptr, kSimSlotBytes));
+        }
+        // Reject overflow count > slots_per_bank
+        PrefillBankHandle hbad{};
+        const uint16_t too_many[5] = {
+            cold0, static_cast<uint16_t>(cold0 + 1u), static_cast<uint16_t>(cold0 + 2u),
+            static_cast<uint16_t>(cold0 + 3u), static_cast<uint16_t>(cold0 + 4u)};
+        PROXY_CHECK(!ctrl.start_eids_async(16u, too_many, 5u, 0u, hbad));
+    }
+
+    // 6b. Mode A overflow staging: 9 cold misses with demand=4, overflow=2x4=8 (total=12!)
+    //     Misses 0..3 promote normally; misses 4..8 land in bank0/bank1 as NO_ADMIT!
+    {
+        Tp2PoolBacking backing{};
+        backing.mode                              = PoolBackingMode::HybridCudaMallocHostNuma;
+        backing.slot_bytes                        = kSimSlotBytes;
+        backing.file_data_offset                  = kTmaAlignBytes;
+        backing.resident_layer_bases[16]          = res_slab.data();
+        backing.demand_staging_base               = st_slab.bytes_ptr();
+        backing.demand_staging_slots              = kDemandSlots;
+        backing.demand_staging_buf_idx            = 0u;
+        backing.overflow_staging_bases[0]         = bank0.bytes_ptr();
+        backing.overflow_staging_bases[1]         = bank1.bytes_ptr();
+        backing.overflow_staging_slots_per_bank[0] = kBankSlots;
+        backing.overflow_staging_slots_per_bank[1] = kBankSlots;
+        backing.overflow_staging_buf_idxs[0]      = 2u;
+        backing.overflow_staging_buf_idxs[1]      = 3u;
+        backing.overflow_staging_total_slots      = 2u * kBankSlots;
+        backing.resident_is_device_mem            = false;
+
+        Tp2DoorbellAbi db{};
+        db.reset();
+        auto split_tbl = std::make_unique<Tp2SplitSlotTable>();
+        Tp2NvmeProxyConfig pcfg{};
+        pcfg.rank          = 0u;
+        pcfg.lookahead_max = 0u;
+        pcfg.pin_cpu       = -1;
+
+        Tp2NvmeProxy proxy;
+        PROXY_CHECK(proxy.init(pcfg, &cache, &eng, &arb, &db, /*slot_table=*/nullptr, backing, split_tbl.get()));
+        PROXY_CHECK(proxy.start());
+
+        uint16_t misses9[9]{};
+        for (uint32_t i = 0u; i < 9u; ++i) misses9[i] = static_cast<uint16_t>(cold0 + 1u + i);
+        PROXY_CHECK(proxy.submit_and_wait_layer(16u, misses9, 9u, 1u, DOORBELL_FLAG_NONE,
+                                                /*execute_mode_a_promotions=*/false));
+        PROXY_CHECK(!proxy.is_faulted());
+        PROXY_CHECK(db.out_cold_served == 9u);
+        PROXY_CHECK(db.out_num_promotions == kDemandSlots); // ONLY demand slots promote!
+
+        // Verify ALL 9 cold pointers are readable with exact data bytes & overflow experts stayed cold!
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            PROXY_CHECK(cache.is_expert_resident(16u, misses9[i]));
+        }
+        for (uint32_t i = 4u; i < 9u; ++i) {
+            PROXY_CHECK(!cache.is_expert_resident(16u, misses9[i]));
+            const uint8_t* ptr = split_tbl->cold_staging_ptrs[16][misses9[i]];
+            PROXY_CHECK(ptr != nullptr);
+            const uint64_t exp_off = kTmaAlignBytes +
+                (16ULL * kNumExperts + misses9[i]) * kSimSlotBytes;
+            PROXY_CHECK(verify_pattern(exp_off, ptr, kSimSlotBytes));
+            const bool in_b0 = (ptr >= bank0.bytes_ptr() && ptr < bank0.bytes_ptr() + bank0.requested_bytes());
+            const bool in_b1 = (ptr >= bank1.bytes_ptr() && ptr < bank1.bytes_ptr() + bank1.requested_bytes());
+            PROXY_CHECK(in_b0 || in_b1);
+        }
+        proxy.release_layer_staging(16u, db.out_promo_seq);
+
+        // Verify the submitted batch used mixed buf_index (0 for demand, 2/3 for overflow)!
+        const auto batches = sim_raw->batches();
+        PROXY_CHECK(!batches.empty());
+        bool saw_buf0 = false, saw_buf2 = false, saw_buf3 = false;
+        for (const auto& s : batches.back()) {
+            if (s.buf_index == 0u) saw_buf0 = true;
+            if (s.buf_index == 2u) saw_buf2 = true;
+            if (s.buf_index == 3u) saw_buf3 = true;
+        }
+        PROXY_CHECK(saw_buf0 && saw_buf2 && saw_buf3);
+
+        // Over-capacity (> demand + overflow = 12) must still fail closed with OverCap!
+        uint16_t misses13[13]{};
+        for (uint32_t i = 0u; i < 13u; ++i) misses13[i] = static_cast<uint16_t>(cold0 + 10u + i);
+        PROXY_CHECK(!proxy.submit_and_wait_layer(16u, misses13, 13u, 2u, DOORBELL_FLAG_NONE));
+        PROXY_CHECK(proxy.fault_code() == NvmeFaultCode::OverCap);
+
+        proxy.stop();
+    }
+
+    eng.shutdown();
+    std::printf("  PASS Suite 6\n");
+}
+
 } // namespace
 
 int main() {
     test_suite_1_cpu_pin_defaults_and_env();
     test_suite_2_and_3_lba_sort_overlap_and_w2_fault();
     test_suite_4_and_5_counters_profile_and_lookahead_would_block();
+    test_suite_6_start_eids_async_and_overflow_staging();
     std::printf("[ALL PASS] test_tp2_nvme_proxy_host (%d checks passed)\n", g_checks);
     return 0;
 }

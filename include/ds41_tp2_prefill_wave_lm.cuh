@@ -308,6 +308,21 @@ inline WaveCsrSlice find_wave_csr_slice(
     return sl;
 }
 
+// Verify exact set equality between LBA-sorted prestreamed eids and Wave 0 cold eids
+// (fail-closed if residency changed or Wave 0 contains any expert not in the prestream handle).
+inline bool prestream_matches_cold_eids(
+    const std::vector<uint16_t>& pre_eids,
+    const std::vector<uint16_t>& wave0_cold_eids
+) noexcept {
+    if (pre_eids.size() != wave0_cold_eids.size()) return false;
+    if (pre_eids.empty()) return true;
+    std::vector<uint16_t> a = pre_eids;
+    std::vector<uint16_t> b = wave0_cold_eids;
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    return a == b;
+}
+
 struct Tp2WaveEffectivePtrTables {
     std::array<const uint8_t*,  kNumExperts> slot_bases{};
     std::array<const uint8_t*,  kNumExperts> w1_ptrs{};

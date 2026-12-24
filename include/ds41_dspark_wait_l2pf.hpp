@@ -3,7 +3,7 @@
 // ============================================================================
 // include/ds41_dspark_wait_l2pf.hpp — L2 prefetch in the six DSpark AllReduce waits
 //
-// `DS41_DSPARK_WAIT_L2PF` (default 1 with three ranks, 0 with four; an explicit value wins). Each of
+// `DS41_DSPARK_WAIT_L2PF` (default 1 with two or three ranks, 0 with four; an explicit value wins). Each of
 // the three draft blocks waits for two AllReduces. While they are in flight, the spare warps of the
 // wait kernel load up to 2 MiB of the weights that the next kernels read:
 //
@@ -30,9 +30,9 @@ using l2pf_windows::SpanPair;
 inline constexpr int    kMaxM     = 8;
 inline constexpr size_t kCapBytes = 2u << 20;
 
-// `env` is the value of DS41_DSPARK_WAIT_L2PF. Unset: on with three ranks only.
+// `env` is the value of DS41_DSPARK_WAIT_L2PF. Unset: on with two or three ranks.
 inline constexpr bool enabled(const char* env, int world) noexcept {
-    return world > 1 && parse_bool_with_default(env, world == 3);
+    return world > 1 && parse_bool_with_default(env, world == 2 || world == 3);
 }
 inline constexpr bool rows_ok(int M) noexcept { return M >= 1 && M <= kMaxM; }
 

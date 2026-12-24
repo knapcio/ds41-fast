@@ -44,6 +44,7 @@ struct DynamicKConfig {
     double   dram_bw_gbs            = 238.0;   // Sustained GB10 LPDDR5X GB/s
     double   nvme_base_lat_ms       = 0.10;    // Per-layer NVMe IRQ/submit overhead when misses > 0
     double   overlap_efficiency     = 0.90;    // Fraction of Hot-MoE window overlapping cold DMA
+    bool     role_major_pipe        = true;    // Role-Major W13->W2 overlap factor (0.67x exposed NVMe)
     double   ewma_alpha             = 0.20;    // Cold-miss rate EWMA smoothing factor (in (0, 1])
     double   accept_ewma_alpha      = 0.15;    // Acceptance rate EWMA smoothing factor
     double   init_p_cold            = 0.02;    // Initial cold-miss probability prior
@@ -207,9 +208,9 @@ public:
         const double ph = 1.0 - std::clamp(p_cold, 0.0, 1.0);
         // Effective Zipfian working set of hot experts (~96 out of ~280 resident)
         const double n_hot_eff = std::min<double>(static_cast<double>(cfg_.avg_resident_cap), 96.0);
-        // Root rows draw ~6.0 hot picks; correlated speculative rows of the same request add ~3.2
+        // Root rows draw ~6.0 hot picks; correlated speculative rows of the same request add ~2.45
         const double eff_picks = ph * (6.0 * static_cast<double>(active_reqs) +
-                                       3.2 * static_cast<double>(active_reqs * k));
+                                       2.45 * static_cast<double>(active_reqs * k));
         const double u_hot = n_hot_eff * (1.0 - std::exp(-eff_picks / n_hot_eff));
         return std::clamp(u_hot, 0.0, static_cast<double>(cfg_.avg_resident_cap));
     }
@@ -247,9 +248,11 @@ public:
         //   - Cold MoE compute (once DMA arrives, ~238-251 GB/s)
         const double cold_moe_l_ms   = (cold_l * blob_mb) / cfg_.dram_bw_gbs;
 
+        // Role-Major W13->W2 pipelining hides ~33% of exposed NVMe latency behind W13+SwiGLU compute.
+        const double pipe_scale = cfg_.role_major_pipe ? 0.67 : 1.0;
         // Per-layer NVMe read time (bounded by sustained random io_uring READ_FIXED BW)
         const double nvme_l_ms = (cold_l > 1e-9)
-                                     ? (cfg_.nvme_base_lat_ms + (cold_l * blob_mb) / cfg_.nvme_bw_gbs)
+                                     ? (cfg_.nvme_base_lat_ms + pipe_scale * (cold_l * blob_mb) / cfg_.nvme_bw_gbs)
                                      : 0.0;
         // Resident-first overlap hides cold DMA behind Shared Expert (0.07 ms) + Hot MoE
         const double overlap_window_ms = cfg_.overlap_efficiency * (0.07 + hot_moe_l_ms);
@@ -456,6 +459,7 @@ public:
         phys.dram_bw_gbs        = cfg_.dram_bw_gbs;
         phys.nvme_base_lat_ms   = cfg_.nvme_base_lat_ms;
         phys.overlap_efficiency = cfg_.overlap_efficiency;
+        phys.role_major_pipe    = cfg_.role_major_pipe;
         return phys;
     }
 

@@ -37,21 +37,201 @@ inline void quarantine_vision_jobs_locked(ds41_engine_t* engine, const char* why
     latch_kv_vmm_fatal_locked(engine, why);
 }
 
-// Stage B W1: On-Demand NVMe Vision Offload hooks (Credit: Christopher Owen
-// `spark-ds41f` `vision_offload.py` & MiaAI-Lab `@JesstLe` / `@NguyenPhan2810`).
-// Zero overhead when vision offload is inactive; reloads DS41VIS1 via O_DIRECT
-// before image execution and auto-unloads + malloc_trim(0) after idle timeout.
-inline bool ensure_vision_offload_ready_locked(ds41_engine_t* engine, std::string* err_out) noexcept {
-    if (!engine) return true;
-    if (const auto* hooks = ::ds41::vision_offload::get_engine_hooks();
-        hooks && hooks->ensure_loaded_for_owner) {
-        return hooks->ensure_loaded_for_owner(engine, err_out);
+// Wave B.2-2: Lazy VisionEncoder1214 GPU bind + RAII pin + 60s idle unload (Credit:
+// Christopher Owen `spark-ds41f` `vision_offload.py` & MiaAI-Lab `@JesstLe` / `@NguyenPhan2810`).
+// Zero overhead when vision offload is inactive; streams verified BF16 weights into a single
+// `cudaMalloc` slab via a bounded 16 MiB O_DIRECT bounce buffer on first image request and
+// releases weights + workspace + `malloc_trim(0)` after `vision_idle_unload_sec`.
+inline size_t vision_grid_extra_need_mib(ds41::vision::VisionGrid1214 grid) noexcept {
+    using ds41::vision::VisionConfig1214;
+    using ds41::vision::VisionEncoder1214;
+    const size_t ws_bytes = grid.valid()
+        ? VisionEncoder1214::workspace_bytes(grid)
+        : VisionEncoder1214::max_workspace_bytes();
+    const size_t patch_bytes = grid.valid()
+        ? std::max(
+              size_t(grid.num_patches()) * VisionConfig1214::kPatchDim * sizeof(float),
+              ds41::vision_dp::stage_bytes(grid.n_vit_h, grid.n_vit_w))
+        : std::max(
+              VisionEncoder1214::max_patch_stage_bytes(),
+              ds41::vision_dp::stage_bytes(3u, 3063u));
+    return (ws_bytes + patch_bytes + 1048575u) / 1048576u;
+}
+
+inline size_t vision_reload_need_mib(
+    const ds41_engine_t* engine,
+    ds41::vision::VisionGrid1214 grid
+) noexcept {
+    if (!engine || !engine->vision_offload_lazy || engine->vision_encoder.is_ready()) {
+        return 0u;
     }
+    const size_t weight_mib =
+        (ds41::vision::VisionConfig1214::kExpectedBytes + 1048575u) / 1048576u;
+    return weight_mib + vision_grid_extra_need_mib(grid) + 64u;
+}
+
+struct VisionOffloadPinGuard {
+    ds41_engine_t* engine = nullptr;
+    ds41::vision_offload::VisionNvmeOffloadManager::ScopedPin pin;
+    bool active = false;
+
+    VisionOffloadPinGuard() = default;
+    VisionOffloadPinGuard(const VisionOffloadPinGuard&) = delete;
+    VisionOffloadPinGuard& operator=(const VisionOffloadPinGuard&) = delete;
+
+    void release() noexcept {
+        if (!active) return;
+        active = false;
+        pin.release();
+        if (engine) {
+            if (engine->vision_active_pins > 0u) --engine->vision_active_pins;
+            if (engine->vision_active_pins == 0u && engine->vision_encoder.is_ready()) {
+                engine->vision_last_used_tp = std::chrono::steady_clock::now();
+                engine->vision_has_last_used = true;
+            }
+            engine = nullptr;
+        }
+    }
+
+    void disarm_for_quarantine() noexcept {
+        // Leave `vision_active_pins` non-zero on quarantined engines so idle unload never touches CUDA.
+        active = false;
+        engine = nullptr;
+    }
+
+    ~VisionOffloadPinGuard() noexcept { release(); }
+};
+
+inline bool acquire_vision_offload_locked(
+    ds41_engine_t* engine,
+    VisionOffloadPinGuard& out_guard,
+    size_t extra_need_mib,
+    ds41_status_t* out_status,
+    std::string* err_out
+) noexcept {
+    if (out_status) *out_status = DS41_OK;
+    if (!engine || !engine->vision_offload_lazy) return true;
+
+    const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+    auto* mgr = (vhooks && vhooks->get_manager_for_owner)
+        ? vhooks->get_manager_for_owner(engine)
+        : nullptr;
+    if (!mgr) {
+        if (err_out) *err_out = "lazy vision offload manager missing";
+        if (out_status) *out_status = DS41_ERR_INTERNAL;
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!out_guard.active) {
+        out_guard.pin = mgr->acquire_pin();
+        ++engine->vision_active_pins;
+        out_guard.engine = engine;
+        out_guard.active = true;
+    }
+
+    if (engine->vision_encoder.is_ready()) {
+        mgr->touch(now);
+        engine->vision_last_used_tp = now;
+        engine->vision_has_last_used = true;
+        return true;
+    }
+
+    // Check host/unified MemAvailable safety floor BEFORE allocating the ~926 MiB CUDA slab!
+    size_t avail_mib = 0u;
+    if (read_proc_memavailable_mib(avail_mib)) {
+        const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
+        const size_t weight_mib =
+            (ds41::vision::VisionConfig1214::kExpectedBytes + 1048575u) / 1048576u;
+        const size_t need_mib = weight_mib + extra_need_mib + 64u;
+        if (avail_mib < floor_mib + need_mib) {
+            if (err_out) {
+                *err_out = "MemAvailable " + std::to_string(avail_mib) +
+                           " MiB < floor(" + std::to_string(floor_mib) +
+                           ") + vision_reload(" + std::to_string(need_mib) + ") MiB";
+            }
+            if (out_status) *out_status = DS41_ERR_OOM_FLOOR;
+            out_guard.release();
+            return false;
+        }
+    }
+
+    bool ok = false;
+    try {
+        ok = engine->vision_encoder.init_from_offload_manager(
+            *mgr, engine->tp4_runtime.stream(), err_out, /*tp_rank=*/0u, /*tp_size=*/1u);
+    } catch (...) {
+        if (err_out) *err_out = "exception during lazy vision reload";
+        ok = false;
+    }
+    if (!ok) {
+        const bool was_oom = engine->vision_encoder.last_alloc_oom();
+        engine->vision_encoder.release();
+        engine->vision_resident_flag.store(false, std::memory_order_release);
+        engine->vision_has_last_used = false;
+        if (out_status) *out_status = was_oom ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
+        out_guard.release();
+        return false;
+    }
+
+    const auto ready_tp = std::chrono::steady_clock::now();
+    engine->vision_resident_flag.store(true, std::memory_order_release);
+    engine->vision_last_used_tp = ready_tp;
+    engine->vision_has_last_used = true;
+    std::fprintf(stderr,
+        "[ds41_engine] rank=%u lazy-reloaded native 1214 vision weights (%.2f MiB VRAM, %.1f ms)\n",
+        engine->cfg.rank,
+        static_cast<double>(engine->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0),
+        mgr->stats().last_reload_ms);
+    return true;
+}
+
+inline bool unload_vision_offload_locked(ds41_engine_t* engine) noexcept {
+    if (!engine || !engine->vision_offload_lazy || !engine->vision_encoder.is_ready()) return false;
+    if (engine->fatal_faulted || engine->terminal_fault ||
+        engine->tp4_runtime.teardown_quarantined() ||
+        engine->vision_active_pins > 0u ||
+        engine->vision_encoder.open_job() != 0u ||
+        engine->vision_jobs.waits()) {
+        return false;
+    }
+    if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
+        quarantine_vision_jobs_locked(engine, "vision idle unload stream synchronization failed");
+        return false;
+    }
+    engine->vision_encoder.release();
+    if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+        vhooks && vhooks->get_manager_for_owner) {
+        if (auto* mgr = vhooks->get_manager_for_owner(engine)) {
+            mgr->mark_external_unloaded();
+        }
+    }
+    engine->vision_resident_flag.store(false, std::memory_order_release);
+    engine->vision_has_last_used = false;
+    std::fprintf(stderr,
+        "[ds41_engine] rank=%u idle-unloaded Vision weights+workspace after %us\n",
+        engine->cfg.rank, engine->vision_idle_unload_sec);
     return true;
 }
 
 inline bool maybe_service_vision_offload_idle_locked(ds41_engine_t* engine) noexcept {
     if (!engine) return false;
+    if (engine->vision_offload_lazy) {
+        if (!engine->vision_resident_flag.load(std::memory_order_relaxed)) return false;
+        if (engine->vision_idle_unload_sec == 0u || !engine->vision_has_last_used ||
+            engine->vision_active_pins > 0u || engine->vision_encoder.open_job() != 0u ||
+            engine->vision_jobs.waits()) {
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now < engine->vision_last_used_tp) return false;
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::seconds>(now - engine->vision_last_used_tp).count();
+        if (elapsed < static_cast<long long>(engine->vision_idle_unload_sec)) {
+            return false;
+        }
+        return unload_vision_offload_locked(engine);
+    }
     if (engine->vision_jobs.waits()) return false;
     if (const auto* hooks = ::ds41::vision_offload::get_engine_hooks();
         hooks && hooks->service_idle_for_owner) {
@@ -66,11 +246,14 @@ inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
     namespace vj = ds41::vision_job;
     vj::Outcome out = vj::Outcome::Lost;
     std::string err;
-    if (engine->vision_jobs.waits()) {
-        if (!ensure_vision_offload_ready_locked(engine, &err)) {
+    VisionOffloadPinGuard vis_pin;
+    if (engine->vision_jobs.waits() && engine->vision_offload_lazy) {
+        ds41_status_t ast = DS41_OK;
+        const size_t extra_mib = vision_grid_extra_need_mib(ds41::vision::VisionGrid1214{3u, 3063u});
+        if (!acquire_vision_offload_locked(engine, vis_pin, extra_mib, &ast, &err)) {
             std::fprintf(stderr, "[ds41_engine] vision offload reload failed: %s\n", err.c_str());
             engine->vision_encoder.drop_units();
-            (void)engine->vision_jobs.fail_open(DS41_ERR_INTERNAL);
+            (void)engine->vision_jobs.fail_open(ast == DS41_ERR_OOM_FLOOR ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL);
             engine->vision_jobs.take_results([&](const vj::Job& j) {
                 const double wall_ms = std::chrono::duration<double, std::milli>(vj::Clock::now() - j.created).count();
                 std::fprintf(stderr,
@@ -88,6 +271,7 @@ inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
         // Thrown with work queued: nobody knows what the GPU still reads.
     }
     if (out == vj::Outcome::Lost) {
+        vis_pin.disarm_for_quarantine();
         std::fprintf(stderr, "[ds41_engine] vision job: GPU wait failed, engine stopped %s\n", err.c_str());
         quarantine_vision_jobs_locked(engine, "vision job stream synchronization failed");
         return false;
@@ -102,6 +286,7 @@ inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
                      j.state == vj::State::Done ? "" : (j.error == DS41_ERR_OOM_FLOOR ? "not enough free memory"
                                                         : j.error == DS41_ERR_ADMISSION ? "deadline passed" : err.c_str()));
     });
+    vis_pin.release();
     (void)maybe_service_vision_offload_idle_locked(engine);
     return true;
 }

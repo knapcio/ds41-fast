@@ -20,7 +20,7 @@
 //           R = 32 (C1..C8)  -> 2.07 MB/slot (100% inside GB10 24 MiB L2)
 //           R = 16 (C9..C16) -> 1.03 MB/slot (16.5 MB total across 16 slots!)
 //       * `b_s[V_local]` in BF16: 64 KiB/slot
-//   - Env gate: `DS41_HFD_FASTWEIGHTS` (default `1`).
+//   - Env gate: `DS41_HFD_FASTWEIGHTS` (default `0`).
 // ============================================================================
 
 #include <algorithm>
@@ -60,7 +60,7 @@ static constexpr uint64_t kKeySaltCtx  = 0xBF58476D1CE4E5B9ULL;
 static constexpr uint64_t kKeySaltTok  = 0x94D049BB133111EBULL;
 
 struct HfdConfig {
-    bool    enabled         = true;   // env DS41_HFD_FASTWEIGHTS (default 1)
+    bool    enabled         = false;  // env DS41_HFD_FASTWEIGHTS (default 0)
     int32_t rank            = kRankHigh; // 32 (C1..C8) or 16 (C9..C16)
     float   eta_b           = 1.00f;  // unigram bias base learning rate (Hessian-calibrated for KL)
     float   eta_f           = 2.00f;  // associative fast-weight base learning rate (Hessian-calibrated)
@@ -80,7 +80,7 @@ struct HfdConfig {
 
 inline bool env_hfd_fastweights_enabled() noexcept {
     const char* s = std::getenv("DS41_HFD_FASTWEIGHTS");
-    if (!s || s[0] == '\0') return true; // default 1
+    if (!s || s[0] == '\0') return false; // default 0
     char buf[16]{};
     size_t n = 0;
     while (s[n] != '\0' && n + 1 < sizeof(buf)) {
@@ -88,13 +88,10 @@ inline bool env_hfd_fastweights_enabled() noexcept {
         ++n;
     }
     buf[n] = '\0';
-    if (std::strcmp(buf, "0") == 0 ||
-        std::strcmp(buf, "false") == 0 ||
-        std::strcmp(buf, "off") == 0 ||
-        std::strcmp(buf, "no") == 0) {
-        return false;
-    }
-    return true;
+    return std::strcmp(buf, "1") == 0 ||
+           std::strcmp(buf, "true") == 0 ||
+           std::strcmp(buf, "on") == 0 ||
+           std::strcmp(buf, "yes") == 0;
 }
 
 DS41_HFD_HD int32_t choose_rank_for_concurrency(int32_t active_slots) noexcept {

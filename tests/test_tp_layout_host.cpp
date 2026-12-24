@@ -597,7 +597,7 @@ static void test_feature_policy() {
     {
         const P two = tp::tp_feature_policy(2);
         CHECK(two.sp_prefill && two.gpu_ring && two.direct_mr && two.gpu_merge && two.sharded_reads() && !two.vision_tp);
-        CHECK(two.even_sp_a2a && two.vision_roce_bcast && !two.cqsp64_gather && !two.wormhole && !two.c1_t1);
+        CHECK(two.even_sp_a2a && two.c1_t1 && two.vision_roce_bcast && !two.cqsp64_gather && !two.wormhole);
         CHECK(two.split_prefill == prefill_moe::has_tile_kernels(1152) &&
               two.w1w3_pipe == prefill_moe::has_tile_kernels(1152) &&
               two.lpt_moe == moe_w2::lpt_width(1152) &&

@@ -241,11 +241,11 @@ struct KnapsackPhysics {
     uint32_t avg_resident_cap   = kCalibratedBaseAvgCap; // 280 / 384
     uint32_t min_layer_cap      = kDefaultMinLayerFloor; // 192 -> guards M * 6 <= min_layer_cap
     uint64_t expert_slot_bytes  = kExpertSlotBytes;      // 9,437,184 B (9.000 MiB)
-    double   nvme_bw_gbs        = 9.5;
+    double   nvme_bw_gbs        = 11.2;
     double   dram_bw_gbs        = 238.0;
     double   nvme_base_lat_ms   = 0.10;
     double   overlap_efficiency = 0.90;
-    bool     role_major_pipe    = false; // Optional W2 Role-Major W13->W2 overlap factor
+    bool     role_major_pipe    = true;  // W2 Role-Major W13->W2 overlap factor
 };
 
 struct KnapsackConfig {
@@ -329,7 +329,7 @@ public:
         // Zipfian hot expert union across C root rows + (M - C) correlated speculative rows.
         const double n_hot_eff = std::min<double>(static_cast<double>(phys.avg_resident_cap), 96.0);
         const uint32_t spec_rows = (m > c) ? (m - c) : 0u;
-        const double eff_picks = ph * (6.0 * static_cast<double>(c) + 3.2 * static_cast<double>(spec_rows));
+        const double eff_picks = ph * (6.0 * static_cast<double>(c) + 2.45 * static_cast<double>(spec_rows));
         const double hot_l = std::clamp(
             n_hot_eff * (1.0 - std::exp(-eff_picks / std::max(1.0, n_hot_eff))),
             0.0, static_cast<double>(phys.avg_resident_cap));

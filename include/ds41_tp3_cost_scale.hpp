@@ -32,20 +32,21 @@ struct Scale {
 inline constexpr Scale kThreeRanks{1.2, 1.4, 4.0 / 3.0, 1.5};
 
 // Post-Wave-A TP=2 GB10 NVMe-aware deterministic cost scale (world == 2 with NVMe offload).
+// Recalibrated for Mode A cudaMalloc hot tier (~234.5 GB/s instead of slow Mode B host mapping).
 // Derived strictly from deterministic lockstep `p_cold` (ZERO wall-clock timings, BINV=1 safe!):
-//   p_cold = 0.00 (all-RAM TP=2): M=1 ~46.2 ms, marginal row ~4.2..4.8 ms, sibling ~3.56 ms
-//   p_cold = 0.02 (warm):         M=1 ~48.7 ms, marginal row ~5.4..6.0 ms, sibling ~4.27 ms
-//   p_cold = 0.05 (prose):        M=1 ~52.5 ms, marginal row ~7.0..7.8 ms, sibling ~5.34 ms
-//   p_cold = 0.10 (cold spike):   M=1 ~58.8 ms, marginal row ~9.7..10.9 ms, sibling ~7.12 ms
-inline constexpr Scale kTwoRanksBase{2.20, 2.00, 2.00, 2.00};
+//   p_cold = 0.00 (all-RAM TP=2): M=1 ~32.6 ms, marginal row ~3.2 ms, sibling ~2.67 ms
+//   p_cold = 0.02 (warm):         M=1 ~34.7 ms, marginal row ~4.1 ms, sibling ~3.31 ms
+//   p_cold = 0.05 (prose):        M=1 ~37.8 ms, marginal row ~5.4 ms, sibling ~4.27 ms
+//   p_cold = 0.10 (cold spike):   M=1 ~43.1 ms, marginal row ~7.5 ms, sibling ~5.87 ms
+inline constexpr Scale kTwoRanksBase{1.55, 1.50, 1.50, 1.50};
 
 inline Scale tp2_scale_for_p_cold(double p_cold) noexcept {
     const double pc = (p_cold > 0.0) ? (p_cold < 0.50 ? p_cold : 0.50) : 0.0;
     return Scale{
-        2.20 + 6.0 * pc,
-        2.00 + 25.0 * pc,
-        2.00 + 20.0 * pc,
-        2.00,
+        1.55 + 5.0 * pc,
+        1.50 + 20.0 * pc,
+        1.50 + 18.0 * pc,
+        1.50,
     };
 }
 
@@ -63,17 +64,17 @@ inline Scale from_env(int world) noexcept {
     return world == 3 && v && std::strcmp(v, "1") == 0 ? kThreeRanks : Scale{};
 }
 
-// DS41_C1_K8_UNLOCK_TP3 (default on, three ranks only): lets a single stream verify eight drafts.
+// DS41_C1_K8_UNLOCK_TP3 (default on, two or three ranks): lets a single stream verify eight drafts.
 //
 // K=8 has to beat K=7 by 5% until one K=8 step has run, and only a K=8 step counts as that trial. The
-// built-in M=9 price is a cautious guess that caps the gain near 1-2%, so the trial never comes. At three
-// ranks M=9 costs 3.5% more than M=8, which is what the few M=9 steps in the logs suggest, and K=8 competes
-// with K=7 on equal terms. Four ranks keep the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
+// built-in M=9 price is a cautious guess that caps the gain near 1-2%, so the trial never comes. At two
+// or three ranks M=9 costs 3.5% more than M=8, so K=8 competes with K=7 on equal terms. Four ranks keep
+// the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
 inline constexpr double kM9OverM8 = 36.10 / 34.87;
 
 inline bool k8_unlock_from_env(int world) noexcept {
     const char* v = std::getenv("DS41_C1_K8_UNLOCK_TP3");
-    return world == 3 && (!v || !*v || std::strcmp(v, "1") == 0);
+    return (world == 2 || world == 3) && (!v || !*v || std::strcmp(v, "1") == 0);
 }
 
 } // namespace ds41::tp3_cost

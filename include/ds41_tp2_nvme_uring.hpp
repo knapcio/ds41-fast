@@ -1054,6 +1054,48 @@ inline bool plan_expert_read_sqes(
     return true;
 }
 
+// Coalesces contiguous (file_offset, dst, buf_index) O_DIRECT-aligned ExpertReadOps
+// up to kMaxSqeBytes so sequential bank runs become single large READ_FIXED SQEs.
+inline bool coalesce_contiguous_read_ops(
+    const ExpertReadOp* ops,
+    uint32_t count,
+    std::vector<ExpertReadOp>& out_ops
+) {
+    out_ops.clear();
+    if (count == 0u) return true;
+    if (!ops) return false;
+    out_ops.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& op = ops[i];
+        if (op.byte_len == 0u) continue;
+        if (!op.dst || !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len)) {
+            out_ops.clear();
+            return false;
+        }
+        if (op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
+            out_ops.clear();
+            return false;
+        }
+        if (!out_ops.empty()) {
+            ExpertReadOp& prev = out_ops.back();
+            const uint64_t merged_len =
+                static_cast<uint64_t>(prev.byte_len) + static_cast<uint64_t>(op.byte_len);
+            const bool same_buf = (prev.buf_index == op.buf_index);
+            const bool adj_off  = (op.file_offset == prev.file_offset + static_cast<uint64_t>(prev.byte_len));
+            const bool adj_dst  = (static_cast<const uint8_t*>(op.dst) ==
+                                   static_cast<const uint8_t*>(prev.dst) + prev.byte_len);
+            constexpr uint64_t kMaxCoalescedSqeBytes = 64ULL << 20;
+            if (same_buf && adj_off && adj_dst &&
+                merged_len <= std::min<uint64_t>(static_cast<uint64_t>(kMaxSqeBytes), kMaxCoalescedSqeBytes)) {
+                prev.byte_len = static_cast<uint32_t>(merged_len);
+                continue;
+            }
+        }
+        out_ops.push_back(op);
+    }
+    return true;
+}
+
 // ============================================================================
 // Backend Interface (Linux Raw io_uring vs Portable SimUringBackend)
 // ============================================================================
@@ -2171,6 +2213,14 @@ public:
             return false;
         }
 
+        if (!coalesce_contiguous_read_ops(ops, count, coalesced_ops_scratch_)) {
+            latch_fault_locked(NvmeFaultCode::BadAlign);
+            return false;
+        }
+        if (coalesced_ops_scratch_.empty()) return true;
+        const ExpertReadOp* eff_ops = coalesced_ops_scratch_.data();
+        const uint32_t eff_count    = static_cast<uint32_t>(coalesced_ops_scratch_.size());
+
         const uint32_t qd = backend_->ring_entries();
         const uint32_t gen = alloc_generation_locked();
         uint32_t real_sqes = 0u;
@@ -2178,37 +2228,37 @@ public:
         // For async prefill/lookahead batches that exceed qd under Mdts128K, automatically switch to Adaptive
         // so the entire async batch fits in one ring submission while remaining exact 128 KiB MDTS aligned!
         StripePolicy pol = cfg_.stripe_policy;
-        if (!plan_expert_read_sqes(ops, count, gen, pol, cfg_.mdts_bytes,
+        if (!plan_expert_read_sqes(eff_ops, eff_count, gen, pol, cfg_.mdts_bytes,
                                    cfg_.pad_mod8_enabled, pad_buf_ptr_, pad_buf_index_, qd,
                                    sqe_scratch_, &real_sqes, &pad_sqes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
         if (sqe_scratch_.size() > qd && pol == StripePolicy::Mdts128K) {
-            if (!plan_expert_read_sqes(ops, count, gen, StripePolicy::Adaptive, cfg_.mdts_bytes,
+            if (!plan_expert_read_sqes(eff_ops, eff_count, gen, StripePolicy::Adaptive, cfg_.mdts_bytes,
                                        cfg_.pad_mod8_enabled, pad_buf_ptr_, pad_buf_index_, qd,
                                        sqe_scratch_, &real_sqes, &pad_sqes)) {
                 latch_fault_locked(NvmeFaultCode::BadAlign);
                 return false;
             }
         }
-        // Final fallback for wide prefill banks (e.g. 64 experts): 1 full-slot READ_FIXED per expert.
+        // Final fallback for wide prefill banks (e.g. 64 experts): 1 READ_FIXED SQE per coalesced extent.
         if (sqe_scratch_.size() > qd) {
             sqe_scratch_.clear();
             real_sqes = 0u;
             pad_sqes  = 0u;
-            for (uint32_t i = 0u; i < count; ++i) {
-                if (ops[i].byte_len == 0u) continue;
-                if (!is_o_direct_aligned(ops[i].file_offset, ops[i].dst, ops[i].byte_len)) {
+            for (uint32_t i = 0u; i < eff_count; ++i) {
+                if (eff_ops[i].byte_len == 0u) continue;
+                if (!is_o_direct_aligned(eff_ops[i].file_offset, eff_ops[i].dst, eff_ops[i].byte_len)) {
                     latch_fault_locked(NvmeFaultCode::BadAlign);
                     return false;
                 }
                 UringReadSqe s{};
-                s.file_offset = ops[i].file_offset;
-                s.dst         = ops[i].dst;
-                s.len         = ops[i].byte_len;
-                s.buf_index   = ops[i].buf_index;
-                s.user_data   = encode_user_data(gen, ops[i].byte_len);
+                s.file_offset = eff_ops[i].file_offset;
+                s.dst         = eff_ops[i].dst;
+                s.len         = eff_ops[i].byte_len;
+                s.buf_index   = eff_ops[i].buf_index;
+                s.user_data   = encode_user_data(gen, eff_ops[i].byte_len);
                 sqe_scratch_.push_back(s);
                 ++real_sqes;
             }
@@ -2691,6 +2741,7 @@ private:
     std::vector<UringReadSqe>          wave_scratch_;
     std::vector<UringCqe>              cqe_scratch_;
     std::vector<ExpertReadOp>          sorted_ops_scratch_;
+    std::vector<ExpertReadOp>          coalesced_ops_scratch_;
     std::vector<ExpertReadOp>          w13_ops_scratch_;
     std::vector<ExpertReadOp>          w2_ops_scratch_;
 

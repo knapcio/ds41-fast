@@ -754,6 +754,36 @@ DS41_RING_HD inline constexpr int ring_peer_index(int self_rank, int peer_rank, 
 // each other. A four-rank producer that submits further ahead needs this credit too.
 DS41_RING_HD inline constexpr bool ring_uses_rx_credit(int world) noexcept { return world == 2 || world == 3; }
 
+// Per-op receive-credit policy (Direct-MR):
+//   - W == 3: every op waits for the peer's phase_ready_flag credit.
+//   - W == 4: only bulk ops and rooted ops (BCAST/QTAIL) wait for credit; small lockstep
+//     decode collectives rely on every rank consuming seq before submitting seq + 1.
+//   - W == 2: matches W == 4 for small lockstep decode collectives (non-bulk, root < 0,
+//     per-peer wire bytes <= pairwise_min_bytes), removing the per-op phase_ready_flag RTT.
+//     Bulk ops, rooted ops (BCAST_ROOT0), and oversized ops (> pairwise_min_bytes) keep
+//     explicit phase_ready_flag credit. Local rx_consumed_seq tracking (ring_uses_rx_credit)
+//     remains active on W == 2 for bulk/bcast and two-sided fallback safety.
+DS41_RING_HD inline constexpr bool ring_op_is_bulk(GpuDirectRingOp op) noexcept {
+    switch (op) {
+        case GpuDirectRingOp::ALLGATHER_BYTES_1HOP:
+        case GpuDirectRingOp::PREFILL_RS_F32_TO_BF16:
+        case GpuDirectRingOp::ALLTOALL_FP8_1HOP:
+        case GpuDirectRingOp::ALLTOALL_VAR_BYTES_1HOP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+DS41_RING_HD inline constexpr bool ring_uses_rx_credit_for_op(
+    int world, GpuDirectRingOp op, size_t peer_bytes, size_t pairwise_min_bytes
+) noexcept {
+    if (world == 3) return true;
+    if (world != 2) return false;
+    if (ring_op_root(op) >= 0 || ring_op_is_bulk(op)) return true;
+    return peer_bytes > pairwise_min_bytes;
+}
+
 // Wraparound-safe 64-bit sequence ordering: true iff `observed >= target` in modular 2^64 order.
 DS41_RING_HD inline constexpr bool ring_seq_reached(uint64_t observed, uint64_t target) noexcept {
     return static_cast<int64_t>(observed - target) >= 0;

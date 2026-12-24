@@ -430,7 +430,7 @@ bool Ds41Tp4Runtime::init(
     const int max_M = static_cast<int>(ds41::tp::sp_alloc_rows(cfg_.max_batch_tokens, W));
     const int max_pairs = max_M * kTopK;
     int inter_rank = kMoeInterSize / W;
-    int shared_inter_max = kMoeInterSize;
+    int shared_inter_max = (W == 2) ? 1152 : kMoeInterSize;
     int enc_shared_inter_max = 0;
     for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
         if (weights_->has_layer(L)) {
@@ -1073,8 +1073,8 @@ bool Ds41Tp4Runtime::init(
         const size_t loc_elems = static_cast<size_t>(tp4_idx_max_m_) * kIndexTopK;
         if (!alloc_z(&d_tp4_idx_local_val_, loc_elems * sizeof(float), "d_tp4_idx_local_val") ||
             !alloc_z(&d_tp4_idx_local_idx_, loc_elems * sizeof(int32_t), "d_tp4_idx_local_idx") ||
-            !alloc_z(&d_tp4_idx_gather_val_, 4u * loc_elems * sizeof(float), "d_tp4_idx_gather_val") ||
-            !alloc_z(&d_tp4_idx_gather_idx_, 4u * loc_elems * sizeof(int32_t), "d_tp4_idx_gather_idx")) {
+            !alloc_z(&d_tp4_idx_gather_val_, static_cast<size_t>(W) * loc_elems * sizeof(float), "d_tp4_idx_gather_val") ||
+            !alloc_z(&d_tp4_idx_gather_idx_, static_cast<size_t>(W) * loc_elems * sizeof(int32_t), "d_tp4_idx_gather_idx")) {
             destroy();
             return false;
         }
@@ -2626,6 +2626,7 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
     // Register fixed buffers and initialize primary decode io_uring engine (7 ms APST keepalive)
     std::vector<ds41::tp2::RegisteredBufDesc> decode_bufs;
     uint16_t decode_pad_buf_idx = tp2_stage_a::kModeBPadBufIdx;
+    tp2_overflow_staging_slots_ = 0u;
     if (is_mode_a) {
         if (!tp2_stage_a::build_mode_a_registered_buffers(
                 tp2_staging_slab_, tp2_pad_slab_, decode_bufs)) {
@@ -2633,6 +2634,24 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
             return false;
         }
         decode_pad_buf_idx = tp2_stage_a::kModeAPadBufIdx;
+        // Zero-RAM overflow demand staging: register idle prefill cold-bank slabs as
+        // compute-only (NO_ADMIT) decode overflow slots (indices 2..3).
+        for (uint32_t b = 0u; b < ds41::tp2::kPrefillScratchBanks; ++b) {
+            if (tp2_prefill_bank_slabs_[b] && tp2_prefill_bank_slots_ > 0u) {
+                const uint16_t bidx = static_cast<uint16_t>(decode_bufs.size());
+                decode_bufs.push_back(ds41::tp2::RegisteredBufDesc{
+                    const_cast<void*>(tp2_prefill_bank_slabs_[b].data()),
+                    tp2_prefill_bank_slabs_[b].requested_bytes()});
+                tp2_pool_backing_.overflow_staging_bases[b]          = tp2_prefill_bank_slabs_[b].bytes_ptr();
+                tp2_pool_backing_.overflow_staging_slots_per_bank[b] = tp2_prefill_bank_slots_;
+                tp2_pool_backing_.overflow_staging_buf_idxs[b]       = bidx;
+                tp2_pool_backing_.overflow_staging_total_slots      += tp2_prefill_bank_slots_;
+            }
+        }
+        if (!ds41::tp2::validate_registered_buffers(decode_bufs, err_out)) {
+            return false;
+        }
+        tp2_overflow_staging_slots_ = tp2_pool_backing_.overflow_staging_total_slots;
     } else {
         if (!tp2_stage_a::build_mode_b_registered_buffers(
                 tp2_resident_slabs_, tp2_staging_slab_, tp2_pad_slab_, decode_bufs)) {
@@ -2759,11 +2778,11 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
 
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (min=%u max=%u, slabs=%u, "
-                 "o_direct=%d) staging=%u prefill_bank=2x%u partials_max_m=%d carveout=%llu/%llu MiB "
+                 "o_direct=%d) staging=%u+%u prefill_bank=2x%u partials_max_m=%d carveout=%llu/%llu MiB "
                  "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, min_cap, max_cap, active_slabs,
-                 used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_prefill_bank_slots_,
+                 used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_,
                  tp2_partials_max_m_,
                  static_cast<unsigned long long>(tp2_display_carveout_.used_bytes() >> 20),
                  static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
@@ -2774,7 +2793,17 @@ bool Ds41Tp4Runtime::init_tp2_nvme_offload(std::string* err_out) {
 }
 
 void Ds41Tp4Runtime::destroy_tp2_nvme_offload(bool preserve_gpu_bufs) noexcept {
-    // 1. Always stop & join proxy thread FIRST before shutting down rings or freeing slabs!
+    // 1. Drain any pending cross-layer pre-stream and stop proxy thread BEFORE shutting down rings!
+    if (tp2_pf_prestream_valid_ && tp2_pf_prestream_handle_.in_flight) {
+        (void)tp2_prefill_ctrl_.finish_chunk_async(tp2_pf_prestream_handle_);
+    }
+    tp2_pf_prestream_valid_     = false;
+    tp2_pf_prestream_layer_     = -1;
+    tp2_pf_prestream_bank_      = 0;
+    tp2_pf_prestream_handle_    = ds41::tp2::PrefillBankHandle{};
+    tp2_overflow_staging_slots_ = 0u;
+    tp2_lm_handoff_l20_active_  = false;
+
     if (preserve_gpu_bufs || tp2_is_faulted()) {
         tp2_proxy_.abort_on_fault(ds41::tp2::NvmeFaultCode::Aborted);
     }

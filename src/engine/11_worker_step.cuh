@@ -440,7 +440,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         }
         case WorkerPollStatus::CmdVisionEncodeDp: {
             if (!engine->vision_enabled || !engine->vision_dp_enabled ||
-                !engine->use_tp4_runtime || !engine->vision_encoder.is_ready()) {
+                !engine->use_tp4_runtime ||
+                (!engine->vision_encoder.is_ready() && !engine->vision_offload_lazy)) {
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: received CmdVisionEncodeDp while data-parallel vision is inactive\n",
                     engine->cfg.rank);
@@ -467,6 +468,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             const auto& patches = engine->cluster.last_worker_vis_encode_patches();
             const ds41::vision_dp::Plan plan{engine->cfg.world_size, static_cast<uint32_t>(batch.size())};
             cudaStream_t vs = engine->tp4_runtime.stream();
+            VisionOffloadPinGuard vis_offload_pin;
             std::vector<uint16_t> span;
             size_t patch_off = 0u;
             for (uint32_t k = 0u; k < plan.count; ++k) {
@@ -476,6 +478,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 const size_t nbytes = ds41::vision_dp::span_bytes(ehdr.n_vit_h, ehdr.n_vit_w);
                 span.resize(nbytes / sizeof(uint16_t));
                 std::string enc_err;
+                ds41_status_t vst = DS41_OK;
+                if (!acquire_vision_offload_locked(
+                        engine, vis_offload_pin, vision_grid_extra_need_mib(grid), &vst, &enc_err)) {
+                    return fail("offload reload", enc_err);
+                }
                 __nv_bfloat16* d_patches = nullptr;
                 __nv_bfloat16* d_span = nullptr;
                 if (!engine->vision_encoder.ensure_bf16_patch_and_span_stage(grid, d_patches, d_span, &enc_err)) {
@@ -491,6 +498,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     return fail("encode", enc_err);
                 }
                 if (cudaStreamSynchronize(vs) != cudaSuccess) {
+                    vis_offload_pin.disarm_for_quarantine();
                     engine->tp4_runtime.mark_teardown_quarantined();
                     return fail("stream sync");
                 }

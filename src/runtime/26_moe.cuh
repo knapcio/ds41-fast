@@ -261,6 +261,17 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         !sp_active && !force_prefill_kernels && tp2_decode_split_eligible(M);
 
     if (use_decode_split) {
+        // Drain any stale cross-layer prefill Bank-0 pre-stream before decode overflow staging
+        // may touch `tp2_prefill_bank_slabs_[0..1]`.
+        if (tp2_pf_prestream_valid_) {
+            if (tp2_pf_prestream_handle_.in_flight) {
+                (void)tp2_prefill_ctrl_.finish_chunk_async(tp2_pf_prestream_handle_);
+            }
+            tp2_pf_prestream_valid_  = false;
+            tp2_pf_prestream_layer_  = -1;
+            tp2_pf_prestream_bank_   = 0;
+            tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
+        }
         // Wave B2 Decode / Verify Split-MoE Pipeline (0-ULP guaranteed, 100% CUDA-Graph safe):
         //   - Shared expert (`shared_w1w3` + `shared_w2`) is already running asynchronously on `s_aux_`
         //     and joins via `finish_shared()` AFTER cold W2 completes (right before Phase C combine).
@@ -389,7 +400,8 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
     }
 
     // Prefill / Wide-Batch Double-Buffered Cold-Bank Path (NEVER mutates decode LRU cache!):
-    // Quiesce any trailing fire-and-forget decode LRU doorbell before inspecting tp2_cache_dir_.
+    // Quiesce any trailing fire-and-forget decode LRU doorbell AND GPU overflow-staging readers
+    // before inspecting tp2_cache_dir_ or reusing tp2_prefill_bank_slabs_.
     {
         const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
         const uint64_t t0_ns = ds41::tp2::steady_now_ns();
@@ -409,6 +421,23 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
             }
             ds41::tp2::cpu_relax();
         }
+        const uint64_t promo_target = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
+        while (tp2_doorbell_host_->load_promo_done_seq_acquire() < promo_target) {
+            if (tp2_is_faulted()) {
+                poison_on_tp2_fault();
+                if (err_out) *err_out = "TP=2 NVMe proxy faulted waiting for decode staging release";
+                return false;
+            }
+            if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+                if (tp2_gpu_fault_host_ != nullptr) {
+                    __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+                }
+                poison_on_tp2_fault();
+                if (err_out) *err_out = "TP=2 decode staging release timeout before prefill cold sweep";
+                return false;
+            }
+            ds41::tp2::cpu_relax();
+        }
     }
 
     // Copy this layer's static hot pointer table (3 KiB) ONCE into device-resident `cudaMalloc`
@@ -422,8 +451,356 @@ bool Ds41Tp4Runtime::run_tp2_offload_moe_routed(
         return false;
     }
 
-    // Complete shared expert once for the full [0..M) batch before canonical combine consumes d_shared_out_.
+    // Complete shared expert once for the full [0..M) batch before canonical combine / wave accum consumes d_shared_out_.
     if (!finish_shared()) return false;
+
+#ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
+    // Zero-Partials Ascending-`eid` Wave Sweep + L+1 Deterministic Bank-0 Pre-Stream + L37..L39 Sparse Skip!
+    const bool use_eid_wave =
+        ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() &&
+        (d_moe_out != nullptr) &&
+        (tp2_prefill_bank_slots_ > 0u);
+    if (use_eid_wave) {
+        auto drain_prestream = [&]() noexcept {
+            if (tp2_pf_prestream_valid_) {
+                if (tp2_pf_prestream_handle_.in_flight) {
+                    (void)tp2_prefill_ctrl_.finish_chunk_async(tp2_pf_prestream_handle_);
+                }
+                tp2_pf_prestream_valid_  = false;
+                tp2_pf_prestream_layer_  = -1;
+                tp2_pf_prestream_bank_   = 0;
+                tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
+            }
+        };
+
+        if (!check_cuda(cudaMemcpyAsync(h_tp2_pf_num_active_, d_num_active, sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream_), "tp2 wave copy num_active", err_out) ||
+            !check_cuda(cudaMemcpyAsync(h_tp2_pf_active_exp_, d_active_exp_,
+                                        static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, stream_), "tp2 wave copy active_exp", err_out) ||
+            !check_cuda(cudaStreamSynchronize(stream_), "tp2 wave sync active_exp", err_out)) {
+            drain_prestream();
+            return false;
+        }
+
+        const int n_act = std::clamp(*h_tp2_pf_num_active_, 0, kNumRoutedExperts);
+        std::array<bool, kNumRoutedExperts> is_res{};
+        std::array<bool, kNumRoutedExperts> act_mask{};
+        for (int e = 0; e < kNumRoutedExperts; ++e) {
+            is_res[static_cast<size_t>(e)] = (tp2_slot_table_host_->hot_slot_ptrs[layer_id][e] != nullptr);
+        }
+        for (int ei = 0; ei < n_act; ++ei) {
+            const int e = h_tp2_pf_active_exp_[ei];
+            if (e >= 0 && e < kNumRoutedExperts) {
+                act_mask[static_cast<size_t>(e)] = true;
+            }
+        }
+
+        const bool want_prestream =
+            ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream() &&
+            !tp2_expb_byte_offsets_.empty();
+        // L37..L39 CED sparse tail: disable contiguous bulk cold reads (<= 6 active experts at L39!).
+        const bool contiguous_bulk_cold = want_prestream && (layer_id < 37);
+        const auto wave_plan = ds41::tp2_wave_lm::plan_ascending_eid_waves(
+            is_res.data(), act_mask.data(),
+            static_cast<int>(tp2_prefill_bank_slots_), contiguous_bulk_cold);
+        if (!wave_plan.valid) {
+            drain_prestream();
+            poison_on_tp2_fault();
+            if (err_out) *err_out = "plan_ascending_eid_waves failed";
+            return false;
+        }
+
+        auto sort_eids_lba = [&](int target_layer, std::vector<uint16_t>& eids) {
+            std::sort(eids.begin(), eids.end(), [&](uint16_t a, uint16_t b) noexcept {
+                const uint64_t oa = ds41::tp2_wave_lm::resolve_expert_file_offset(
+                    target_layer, a,
+                    tp2_expb_disk_slots_.data(), tp2_expb_byte_offsets_.data(),
+                    tp2_expb_index_.hdr.data_offset, tp2_expb_index_.hdr.blob_stride_bytes);
+                const uint64_t ob = ds41::tp2_wave_lm::resolve_expert_file_offset(
+                    target_layer, b,
+                    tp2_expb_disk_slots_.data(), tp2_expb_byte_offsets_.data(),
+                    tp2_expb_index_.hdr.data_offset, tp2_expb_index_.hdr.blob_stride_bytes);
+                if (oa != ob) return oa < ob;
+                return a < b;
+            });
+        };
+
+        auto start_next_layer_prestream = [&](int dst_bank) -> bool {
+            const int next_l = layer_id + 1;
+            if (!want_prestream || next_l >= cfg_.end_layer || next_l >= 37 || next_l >= kNumLayers) {
+                return true;
+            }
+            if (dst_bank < 0 || dst_bank >= 2) return true;
+            std::array<bool, kNumRoutedExperts> is_res_next{};
+            for (int e = 0; e < kNumRoutedExperts; ++e) {
+                is_res_next[static_cast<size_t>(e)] =
+                    (tp2_slot_table_host_->hot_slot_ptrs[next_l][e] != nullptr);
+            }
+            const auto pre_plan = ds41::tp2_wave_lm::plan_deterministic_bank0_prestream(
+                next_l, is_res_next.data(), static_cast<int>(tp2_prefill_bank_slots_),
+                tp2_expb_disk_slots_.data(), tp2_expb_byte_offsets_.data(),
+                tp2_expb_index_.hdr.data_offset, tp2_expb_index_.hdr.blob_stride_bytes);
+            if (!pre_plan.valid || !pre_plan.has_work) return true;
+            if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[dst_bank]),
+                            "tp2 wave wait next-layer prestream bank ev", err_out)) {
+                return false;
+            }
+            ds41::tp2::PrefillBankHandle ph{};
+            if (!tp2_prefill_ctrl_.start_eids_async(
+                    static_cast<uint32_t>(next_l),
+                    pre_plan.cold_eids_lba.data(),
+                    static_cast<uint32_t>(pre_plan.cold_eids_lba.size()),
+                    static_cast<uint32_t>(dst_bank), ph)) {
+                poison_on_tp2_fault();
+                if (err_out) *err_out = "PrefillColdBankController::start_eids_async(L+1 prestream) failed";
+                return false;
+            }
+            tp2_pf_prestream_valid_  = true;
+            tp2_pf_prestream_layer_  = next_l;
+            tp2_pf_prestream_bank_   = dst_bank;
+            tp2_pf_prestream_handle_ = std::move(ph);
+            return true;
+        };
+
+        const float* const win_sh_ptr = run_shared ? d_shared_out_ : nullptr;
+        const size_t pf_dead_act_bytes = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank);
+        const size_t pf_dead_sc_bytes  = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank / 32);
+
+        if (wave_plan.all_hot) {
+            // Trap 12: always drain any pre-streamed handle even if active cold count == 0!
+            drain_prestream();
+            // Launch L+1 Bank-0 pre-stream BEFORE L0's hot MoE compute (hides L1 Bank 0 behind L0!).
+            if (!start_next_layer_prestream(/*dst_bank=*/0)) return false;
+
+            if (n_act > 0) {
+                h_tp2_pf_num_sub_[0] = n_act;
+                if (!check_cuda(cudaMemsetAsync(d_tp2_work_ctrs_, 0, 4u * sizeof(uint32_t), stream_),
+                                "tp2 wave all_hot work_ctrs", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_tp2_pf_num_sub_, &h_tp2_pf_num_sub_[0], sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream_),
+                                "tp2 wave all_hot num_sub", err_out) ||
+                    !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
+                                d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_,
+                                d_expert_offs_, d_active_exp_, /*d_ei_map=*/nullptr, d_tp2_pf_num_sub_,
+                                d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_,
+                                d_tp2_work_ctrs_, M, H, sm_count_, stream_,
+                                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
+                                "tp2 wave all_hot w1w3", err_out) ||
+                    !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
+                                d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, n_act,
+                                d_tp2_hot_active_ptrs_, d_expert_rows_, d_pair_slot_,
+                                win_sh_ptr, d_moe_out, M, H, sm_count_, stream_,
+                                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
+                                "tp2 wave all_hot w2 accum", err_out)) {
+                    drain_prestream();
+                    return false;
+                }
+            } else if (win_sh_ptr != nullptr && win_sh_ptr != d_moe_out) {
+                if (!check_cuda(cudaMemcpyAsync(
+                        d_moe_out, win_sh_ptr,
+                        static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream_), "tp2 wave all_hot shared copy", err_out)) {
+                    drain_prestream();
+                    return false;
+                }
+            }
+            if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_fp8_, pf_dead_act_bytes, stream_),
+                            "tp2 wave discard dead moe_act_fp8 L2", err_out) ||
+                !check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_sc_, pf_dead_sc_bytes, stream_),
+                            "tp2 wave discard dead moe_act_sc L2", err_out)) {
+                drain_prestream();
+                return false;
+            }
+            return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed wave all_hot", err_out);
+        }
+
+        // Validate contiguous CSR slices for every wave (fail-closed against non-monotonic CSR).
+        const int num_waves = static_cast<int>(wave_plan.waves.size());
+        std::vector<ds41::tp2_wave_lm::WaveCsrSlice> csr_slices(static_cast<size_t>(num_waves));
+        for (int wi = 0; wi < num_waves; ++wi) {
+            const auto& w = wave_plan.waves[static_cast<size_t>(wi)];
+            csr_slices[static_cast<size_t>(wi)] =
+                ds41::tp2_wave_lm::find_wave_csr_slice(h_tp2_pf_active_exp_, n_act, w.e_lo, w.e_hi);
+            if (!csr_slices[static_cast<size_t>(wi)].valid) {
+                drain_prestream();
+                poison_on_tp2_fault();
+                if (err_out) *err_out = "find_wave_csr_slice failed (non-ascending active_exp)";
+                return false;
+            }
+        }
+
+        // Trap 9: preserve adopted bank parity! Never hardcode cur_bank = wave_idx & 1.
+        bool adopt_prestream = false;
+        int  wave_start_bank = 0;
+        if (tp2_pf_prestream_valid_ && tp2_pf_prestream_layer_ == layer_id) {
+            if (ds41::tp2_wave_lm::prestream_matches_cold_eids(
+                    tp2_pf_prestream_handle_.eids, wave_plan.waves[0].cold_eids)) {
+                adopt_prestream = true;
+                wave_start_bank = tp2_pf_prestream_bank_ & 1;
+            } else {
+                drain_prestream();
+            }
+        } else if (tp2_pf_prestream_valid_) {
+            drain_prestream();
+        }
+
+        std::array<ds41::tp2::PrefillBankHandle, 2> bank_h{};
+        struct WaveBankDrainGuard {
+            ds41::tp2::PrefillColdBankController* ctrl;
+            std::array<ds41::tp2::PrefillBankHandle, 2>* handles;
+            ~WaveBankDrainGuard() {
+                if (!ctrl || !handles) return;
+                for (auto& h : *handles) {
+                    if (h.in_flight) (void)ctrl->finish_chunk_async(h);
+                }
+            }
+        } wave_drain_guard{&tp2_prefill_ctrl_, &bank_h};
+
+        if (adopt_prestream) {
+            bank_h[static_cast<size_t>(wave_start_bank)] = std::move(tp2_pf_prestream_handle_);
+            tp2_pf_prestream_valid_  = false;
+            tp2_pf_prestream_layer_  = -1;
+            tp2_pf_prestream_bank_   = 0;
+            tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
+        } else if (!wave_plan.waves[0].cold_eids.empty()) {
+            std::vector<uint16_t> w0_lba = wave_plan.waves[0].cold_eids;
+            sort_eids_lba(layer_id, w0_lba);
+            if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[wave_start_bank]),
+                            "tp2 wave wait bank0 ev", err_out)) {
+                return false;
+            }
+            if (!tp2_prefill_ctrl_.start_eids_async(
+                    static_cast<uint32_t>(layer_id), w0_lba.data(),
+                    static_cast<uint32_t>(w0_lba.size()),
+                    static_cast<uint32_t>(wave_start_bank), bank_h[static_cast<size_t>(wave_start_bank)])) {
+                poison_on_tp2_fault();
+                if (err_out) *err_out = "PrefillColdBankController::start_eids_async(wave0) failed";
+                return false;
+            }
+        }
+
+        ds41::tp2_wave_lm::Tp2WaveEffectivePtrTables eff_ptrs{};
+        std::array<const uint8_t*, kNumRoutedExperts> cold_bank_ptrs{};
+
+        for (int wi = 0; wi < num_waves; ++wi) {
+            const auto& wave  = wave_plan.waves[static_cast<size_t>(wi)];
+            const auto& sl    = csr_slices[static_cast<size_t>(wi)];
+            const int cur_bank  = wave_start_bank ^ (wi & 1);
+            const int next_bank = cur_bank ^ 1;
+
+            if (!tp2_prefill_ctrl_.finish_chunk_async(bank_h[static_cast<size_t>(cur_bank)])) {
+                poison_on_tp2_fault();
+                if (err_out) *err_out = "PrefillColdBankController::finish_chunk_async(wave) failed";
+                return false;
+            }
+
+            if (wi + 1 < num_waves) {
+                const auto& next_wave = wave_plan.waves[static_cast<size_t>(wi + 1)];
+                if (!next_wave.cold_eids.empty()) {
+                    if (wi >= 1) {
+                        if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[next_bank]),
+                                        "tp2 wave wait next_bank ev", err_out)) {
+                            return false;
+                        }
+                    }
+                    std::vector<uint16_t> wn_lba = next_wave.cold_eids;
+                    sort_eids_lba(layer_id, wn_lba);
+                    if (!tp2_prefill_ctrl_.start_eids_async(
+                            static_cast<uint32_t>(layer_id), wn_lba.data(),
+                            static_cast<uint32_t>(wn_lba.size()),
+                            static_cast<uint32_t>(next_bank), bank_h[static_cast<size_t>(next_bank)])) {
+                        poison_on_tp2_fault();
+                        if (err_out) *err_out = "PrefillColdBankController::start_eids_async(next wave) failed";
+                        return false;
+                    }
+                }
+            } else {
+                // Last wave of layer L: pre-stream Layer L+1 Bank 0 into `next_bank`!
+                if (!start_next_layer_prestream(next_bank)) {
+                    drain_prestream();
+                    return false;
+                }
+            }
+
+            if (sl.ei_count > 0) {
+                cold_bank_ptrs.fill(nullptr);
+                for (uint16_t e : wave.active_cold_eids) {
+                    const uint8_t* ptr = tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(cur_bank), e);
+                    if (!ptr) {
+                        drain_prestream();
+                        poison_on_tp2_fault();
+                        if (err_out) *err_out = "PrefillColdBankController returned null wave bank expert ptr";
+                        return false;
+                    }
+                    cold_bank_ptrs[static_cast<size_t>(e)] = ptr;
+                }
+                if (!ds41::tp2_wave_lm::build_wave_effective_ptrs(
+                        wave, tp2_slot_table_host_->hot_slot_ptrs[layer_id],
+                        cold_bank_ptrs.data(), eff_ptrs)) {
+                    drain_prestream();
+                    poison_on_tp2_fault();
+                    if (err_out) *err_out = "build_wave_effective_ptrs failed";
+                    return false;
+                }
+                h_tp2_pf_num_sub_[cur_bank] = sl.ei_count;
+                const uint8_t** const d_b_ptrs = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(cur_bank) * kNumRoutedExperts;
+                int32_t* const d_b_num         = d_tp2_pf_num_sub_ + cur_bank;
+                uint32_t* const d_b_ctrs       = d_tp2_work_ctrs_ + 4u * (1u + static_cast<size_t>(cur_bank));
+                if (!check_cuda(cudaMemsetAsync(d_b_ctrs, 0, 4u * sizeof(uint32_t), stream_),
+                                "tp2 wave work_ctrs", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_b_num, &h_tp2_pf_num_sub_[cur_bank], sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream_), "tp2 wave num_sub", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_b_ptrs, eff_ptrs.slot_bases.data(),
+                                                static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*),
+                                                cudaMemcpyHostToDevice, stream_), "tp2 wave eff_ptrs", err_out) ||
+                    !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
+                                d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_,
+                                d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin,
+                                /*d_ei_map=*/nullptr, d_b_num,
+                                d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_,
+                                d_b_ctrs, M, H, sm_count_, stream_,
+                                /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
+                                "tp2 wave w1w3", err_out) ||
+                    !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
+                                d_moe_act_fp8_, d_moe_act_sc_,
+                                d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin, sl.ei_count,
+                                d_b_ptrs, d_expert_rows_, d_pair_slot_,
+                                win_sh_ptr, d_moe_out, M, H, sm_count_, stream_,
+                                /*dev_ptr_table=*/true, /*is_cold=*/true, tp2_gpu_fault_dev_),
+                                "tp2 wave w2 accum", err_out)) {
+                    drain_prestream();
+                    return false;
+                }
+            }
+            if (!check_cuda(cudaEventRecord(tp2_pf_bank_ev_[cur_bank], stream_),
+                            "tp2 wave record bank_ev", err_out)) {
+                drain_prestream();
+                return false;
+            }
+        }
+
+        if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_fp8_, pf_dead_act_bytes, stream_),
+                        "tp2 wave discard dead moe_act_fp8 L2", err_out) ||
+            !check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(d_moe_act_sc_, pf_dead_sc_bytes, stream_),
+                        "tp2 wave discard dead moe_act_sc L2", err_out)) {
+            drain_prestream();
+            return false;
+        }
+        return check_cuda(cudaGetLastError(), "run_tp2_offload_moe_routed wave sweep", err_out);
+    }
+
+    // Fallback path (`DS41_TP2_PREFILL_EID_WAVE=0`): drain any stale pre-stream first.
+    if (tp2_pf_prestream_valid_) {
+        if (tp2_pf_prestream_handle_.in_flight) {
+            (void)tp2_prefill_ctrl_.finish_chunk_async(tp2_pf_prestream_handle_);
+        }
+        tp2_pf_prestream_valid_  = false;
+        tp2_pf_prestream_layer_  = -1;
+        tp2_pf_prestream_bank_   = 0;
+        tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
+    }
+#endif
 
     // Count this layer's total cold experts from the already-quiesced host hot-pointer table (~200 ns).
     int layer_total_cold = 0;

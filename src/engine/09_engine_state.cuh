@@ -374,6 +374,16 @@ struct ds41_engine_t {
     bool                            vision_vit_mma = false; // DS41_VISION_VIT_MMA
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
+    bool                            vision_offload_lazy = false;
+    uint32_t                        vision_idle_unload_sec = ds41::vision_offload::kDefaultIdleUnloadSec;
+    std::chrono::steady_clock::time_point vision_last_used_tp{};
+    bool                            vision_has_last_used = false;
+    std::atomic<bool>               vision_resident_flag{false}; // lock-free check for step & idle watcher
+    uint32_t                        vision_active_pins = 0u;     // protected by engine->mu
+    std::thread                     vision_idle_thread;
+    std::mutex                      vision_idle_mu;
+    std::condition_variable         vision_idle_cv;
+    bool                            vision_idle_stop = false;
     ds41::vision::VisionEncoder1214 vision_encoder;
     // DS41_VISION_ASYNC (include/ds41_vision_job.hpp). Every rank knows the switch; only rank 0 has jobs.
     bool                            vision_async_enabled = false;

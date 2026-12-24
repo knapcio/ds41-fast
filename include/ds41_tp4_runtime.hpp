@@ -60,7 +60,7 @@ inline constexpr uint32_t kDefaultModeBStagingSlots     = 1u;   // 1 x 9 MiB in 
 inline constexpr int      kDefaultPartialsMaxM          = 2048; // Fallback when DS41_PF_SCRATCH=0 (240 MiB cap)
 inline constexpr int      kDefaultModeBPartialsMaxM     = 64;   // 64 x 6 x 5120 x 4 B = 7.5 MiB when prefill reuses d_pf_scratch_arena_ (reclaims 232.5 MiB!)
 inline constexpr uint64_t kDefaultMinFreeRamFloorMiB    = 3072ULL; // 3 GiB hard OS/driver floor
-inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 4608ULL; // 4.5 GiB safe free-RAM target for DS41_TP2_AVG_CAP=auto
+inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 6656ULL; // 6.5 GiB pre-KV/Engram/Graph floor (~4.5+ GiB post-boot MemAvailable)
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
 // sibling `.ds41` -> `.experts.bin` substitution.
@@ -1055,7 +1055,7 @@ struct LmHeadG16View {
 
     bool valid() const noexcept {
         return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
-               ds41::lmhead_g16::shard_supported(vocab_local);
+               ds41::lmhead_g16::shard_supported_tp2(vocab_local);
     }
 };
 
@@ -1213,10 +1213,10 @@ public:
     bool has_cert_int8_head() const noexcept { return cert_int8_head_.valid(); }
     const LmHeadG16View& lmhead_g16() const noexcept { return lmhead_g16_; }
     bool has_lmhead_g16() const noexcept { return lmhead_g16_.valid(); }
-    // The planes need the BF16 head shard of a cluster of three or four ranks.
+    // The planes support the BF16 head shard of a cluster of two, three, or four ranks.
     bool fits_lmhead_g16() const noexcept {
         return head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
-               head_w_.cols == ds41::lmhead_g16::kHidden && ds41::lmhead_g16::shard_fits(rank_, world_size_, head_w_.rows);
+               head_w_.cols == ds41::lmhead_g16::kHidden && ds41::lmhead_g16::shard_fits_tp2(rank_, world_size_, head_w_.rows);
     }
     const dspark_svd::DsparkSvdHeadView& dspark_svd_head() const noexcept { return dspark_svd_head_; }
     bool has_dspark_svd_head() const noexcept { return dspark_svd_head_.valid(); }
@@ -2024,6 +2024,20 @@ struct EngramRuntimeProvider {
         cudaStream_t stream
     )> fetch_rows;
 
+    // Optional SP-ownership-aware overload passing chunk-global (caller_sp_row_off, caller_sp_rows)
+    // (-1, -1 when SP is inactive) to enforce P1-2 fail-closed cross-check in ExternalEngramStore.
+    std::function<EngramFetchStatus(
+        int layer_id,
+        const int32_t* h_slot_ids,
+        const int32_t* h_token_ids,
+        const int32_t* h_positions,
+        int M,
+        __nv_bfloat16* d_engram_rows_bf16,
+        cudaStream_t stream,
+        int caller_sp_row_off,
+        int caller_sp_rows
+    )> fetch_rows_sp;
+
     // Optional t=0 async prefetch lifecycle hooks for prefill/decode batches (fired BEFORE L0 begins!).
     // `pingpong_ab_split == true` indicates A/B microbatch split at `ma_tokens` so sparse A2A partitions
     // each half independently across the 4 ranks.
@@ -2342,6 +2356,9 @@ public:
     float tp2_ewma_cold_miss_rate() const noexcept { return tp2_ewma_.observed_rate_or_neg1(); }
     uint32_t tp2_min_layer_cap() const noexcept {
         return tp2_offload_active_ ? tp2_cache_dir_.min_layer_cap() : 0u;
+    }
+    uint32_t tp2_resolved_avg_cap() const noexcept {
+        return tp2_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
     void tp2_set_decode_active(bool active) noexcept {
         if (!tp2_offload_active_ || active == tp2_decode_active_flag_) return;
@@ -3548,7 +3565,8 @@ private:
         std::string* err_out,
         bool sp_active = false,
         int sp_row_off = 0,
-        int sp_rows = 0
+        int sp_rows = 0,
+        int sp_batch_row_off = 0
     );
     bool forward_single_layer_impl(
         int layer_id,
@@ -5085,18 +5103,30 @@ private:
         const bool is_mode_a_pool =
             (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
         if (is_mode_a_pool) {
-            const uint64_t mode_a_stage_cap = std::min<uint64_t>(
-                static_cast<uint64_t>(tp2_staging_slots_),
-                static_cast<uint64_t>(ds41::tp2::kTp2DoorbellMaxPromotions));
-            if (static_cast<uint64_t>(M) * 6ULL > mode_a_stage_cap) {
+            const uint64_t total_stage_cap =
+                static_cast<uint64_t>(tp2_staging_slots_) +
+                static_cast<uint64_t>(tp2_overflow_staging_slots_);
+            const uint64_t max_cold_possible =
+                (tp2_cache_dir_.min_layer_cap() < ds41::tp2::kNumExperts)
+                    ? static_cast<uint64_t>(ds41::tp2::kNumExperts - tp2_cache_dir_.min_layer_cap())
+                    : 0ULL;
+            const uint64_t worst_case_misses = std::min<uint64_t>(
+                static_cast<uint64_t>(M) * 6ULL, max_cold_possible);
+            if (worst_case_misses > total_stage_cap) {
                 return false;
             }
         }
         return true;
     }
 
-    bool     tp2_offload_active_      = false;
-    bool     tp2_decode_active_flag_  = false;
+    bool     tp2_offload_active_         = false;
+    bool     tp2_decode_active_flag_     = false;
+    bool     tp2_lm_handoff_l20_active_  = false;
+    bool     tp2_pf_prestream_valid_     = false;
+    int      tp2_pf_prestream_layer_     = -1;
+    int      tp2_pf_prestream_bank_      = 0;
+    ds41::tp2::PrefillBankHandle tp2_pf_prestream_handle_{};
+    uint32_t tp2_overflow_staging_slots_ = 0u;
     int      tp2_experts_fd_          = -1;
     uint64_t tp2_residency_digest_u64_ = 0ULL;
     uint64_t tp2_step_id_             = 1ULL;

@@ -215,7 +215,7 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     const auto tp4 = ds41::c1::TreeCostV2Config::from_env({}, 4);
     CHECK(tp4.digest_u64() == 0xa7e8257f75ec951fULL);
 
-    // 3b. TP=2 scale produces realistic post-Wave-A GB10 prices (floor 46..59 ms, marginal 4.5..10 ms)
+    // 3b. TP=2 scale produces realistic Mode A cudaMalloc GB10 prices (floor 32..44 ms, marginal 3.2..7.6 ms)
     const auto s_warm  = ds41::tp3_cost::tp2_scale_from_env(2, true, 0.02);
     const auto s_prose = ds41::tp3_cost::tp2_scale_from_env(2, true, 0.05);
     const auto s_cold  = ds41::tp3_cost::tp2_scale_from_env(2, true, 0.10);
@@ -227,23 +227,23 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     const auto c_prose = c_warm.with_tp2_p_cold(0.05);
     const auto c_cold  = c_warm.with_tp2_p_cold(0.10);
 
-    // Floor M=1 in [46, 52] ms at warm p_cold=2%, growing monotonically with p_cold
-    CHECK(c_warm.step_ms[1] >= 46.0 && c_warm.step_ms[1] <= 52.0);
+    // Floor M=1 in [32, 38] ms at warm p_cold=2% (Mode A cudaMalloc), growing monotonically with p_cold
+    CHECK(c_warm.step_ms[1] >= 32.0 && c_warm.step_ms[1] <= 38.0);
     CHECK(c_prose.step_ms[1] > c_warm.step_ms[1]);
     CHECK(c_cold.step_ms[1] > c_prose.step_ms[1]);
 
-    // Marginal row cost (M=6 - M=1)/5 in [4.5, 6.5] ms at warm p_cold=2%, NOT TP=4's 1.8 ms!
+    // Marginal row cost (M=6 - M=1)/5 in [3.5, 4.8] ms at warm p_cold=2%, NOT TP=4's 1.8 ms!
     const double warm_slope = (c_warm.step_ms[6] - c_warm.step_ms[1]) / 5.0;
     const double cold_slope = (c_cold.step_ms[6] - c_cold.step_ms[1]) / 5.0;
     std::printf("  TP2 TreeCostV2 warm(2%%): M1=%.2fms M6=%.2fms slope=%.2fms/row sib=%.2fms init_tps=%.1f\n",
                 c_warm.step_ms[1], c_warm.step_ms[6], warm_slope, c_warm.sibling_ms, c_warm.init_tps);
     std::printf("  TP2 TreeCostV2 cold(10%%): M1=%.2fms M6=%.2fms slope=%.2fms/row sib=%.2fms\n",
                 c_cold.step_ms[1], c_cold.step_ms[6], cold_slope, c_cold.sibling_ms);
-    CHECK(warm_slope >= 4.5 && warm_slope <= 6.5);
+    CHECK(warm_slope >= 3.5 && warm_slope <= 4.8);
     CHECK(cold_slope > warm_slope + 2.5);
-    CHECK(c_warm.sibling_ms >= 3.5 && c_warm.sibling_ms <= 5.5);
-    CHECK(c_cold.sibling_ms > 6.0 && c_cold.sibling_ms <= 9.0);
-    CHECK(c_warm.init_tps >= 30.0 && c_warm.init_tps <= 55.0);
+    CHECK(c_warm.sibling_ms >= 2.8 && c_warm.sibling_ms <= 4.0);
+    CHECK(c_cold.sibling_ms > 5.0 && c_cold.sibling_ms <= 7.0);
+    CHECK(c_warm.init_tps >= 45.0 && c_warm.init_tps <= 65.0);
 
     // TreeRenewalState::reset initializes ema_ms to real TP=2 step_ms[6] (not stale 30 ms!)
     ds41::c1::TreeRenewalState rs{};
@@ -285,7 +285,7 @@ void test_engine_wiring_contracts() {
     // Exact per-stream rejects passed into observe_step
     CHECK(e12.find("tp2_step_reject_reqs") != std::string::npos);
     // Startup wiring in 14_c_api.cuh: live avg_resident_cap + TP=2 TreeCostV2 + adaptive dead_rows_tau
-    CHECK(e14.find("resolve_tp2_avg_cap(") != std::string::npos);
+    CHECK(e14.find("tp2_resolved_avg_cap()") != std::string::npos);
     CHECK(e14.find("update_resident_caps(rt_avg_cap, rt_min_cap)") != std::string::npos);
     CHECK(e14.find("tp2_scale_from_env(") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);

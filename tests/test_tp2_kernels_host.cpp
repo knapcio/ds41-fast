@@ -78,14 +78,15 @@ static void test_geom_and_smem_budgets() {
     assert(w2::pair_out_rows(1152, 4096, 6, 5120) == w2::pair_out_rows(576, 4096, 6, 5120));
     assert(w2::pair_out_rows(1152, 4096, 6, 5120) < 4096 * 6);
 
-    // TP=2 policy enables split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe (only 9 four-rank features off)
+    // TP=2 policy enables split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe, c1_t1 (only 8 four-rank features off)
     {
         const auto p2 = ds41::tp::tp_feature_policy(2);
         assert(p2.split_prefill);
         assert(p2.w1w3_pipe);
         assert(p2.lpt_moe);
         assert(p2.dspark_fast_moe);
-        assert(ds41::tp::num_features_off(p2) == 9);
+        assert(p2.c1_t1);
+        assert(ds41::tp::num_features_off(p2) == 8);
         assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(3)) == 10);
         assert(ds41::tp::num_features_off(ds41::tp::tp_feature_policy(4)) == 0);
     }

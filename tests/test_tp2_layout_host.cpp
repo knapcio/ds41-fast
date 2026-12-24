@@ -179,15 +179,15 @@ void test_tp2_feature_policy() {
     CHECK(tp::num_features_off(p3) == 10 && !p3.even_sp_a2a && p3.sp_prefill && p3.gpu_ring && p3.direct_mr);
     CHECK(!p1.sp_prefill && !p1.gpu_ring && !p1.direct_mr && !p1.even_sp_a2a);
 
-    // W=2 enables ring collectives, sequence parallel, and even_sp_a2a.
+    // W=2 enables ring collectives, sequence parallel, even_sp_a2a, and c1_t1.
     CHECK(p2.sp_prefill && p2.sparse_engram && p2.gpu_ring && p2.direct_mr);
     CHECK(p2.fused_mhc_epilogue && p2.mhc_behind_ar && p2.sharded_mhc && p2.gpu_merge);
     CHECK(p2.sharded_qkv && p2.sharded_engram && p2.sharded_main_proj && p2.sharded_indexer && p2.sharded_reads());
     CHECK(p2.lmhead_g16 && p2.sampled_tree && p2.rdma_ctrl && p2.l20_ckpt && p2.vision_roce_bcast);
-    CHECK(p2.even_sp_a2a);
+    CHECK(p2.even_sp_a2a && p2.c1_t1);
 
     // W=4-only features remain strictly gated off at W=2.
-    CHECK(!p2.wormhole && !p2.c1_t1 && !p2.shortlist_1ag && !p2.compact_engram && !p2.cyclic4_tail);
+    CHECK(!p2.wormhole && !p2.shortlist_1ag && !p2.compact_engram && !p2.cyclic4_tail);
     CHECK(!p2.prefill_indexer && !p2.cqsp64_gather && !p2.joint_w2 && !p2.vision_tp);
 
     // Width-dependent features track the loaded pack width cleanly.

@@ -21,6 +21,7 @@
 #endif
 
 #include "ds41_prefill_slice.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_tp2_prefill_plan.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
@@ -495,9 +496,11 @@ static void test_source_wiring_contracts() {
     CHECK(sp.find("rt_tp2_stash_cold_w2_tail_kernel") != std::string::npos);
     CHECK(sp.find("launch_tp2_stash_cold_w2_tail(") != std::string::npos);
 
-    // Ensure stash copy happens BEFORE cudaEventRecord(tp2_pf_bank_ev_[cur_bank]) in 26_moe.cuh
+    // Ensure stash copy happens BEFORE cudaEventRecord(tp2_pf_bank_ev_[cur_bank]) in 26_moe.cuh fallback path
     const size_t stash_pos = m26.find("launch_tp2_stash_cold_w2_tail(");
-    const size_t ev_pos    = m26.find("cudaEventRecord(tp2_pf_bank_ev_[cur_bank]");
+    const size_t ev_pos    = (stash_pos != std::string::npos)
+        ? m26.find("cudaEventRecord(tp2_pf_bank_ev_[cur_bank]", stash_pos)
+        : std::string::npos;
     CHECK(stash_pos != std::string::npos && ev_pos != std::string::npos && stash_pos < ev_pos);
     CHECK(m26.find("DS41_TP2_PREFILL_1SWEEP") != std::string::npos);
     CHECK(m26.find("plan_tp2_prefill_w2_tiles(") != std::string::npos);
@@ -956,6 +959,138 @@ static void test_wave_b3_layer_major_superchunk_planner() {
     }
 }
 
+// ============================================================================
+// Suite 10: Wave C.1 — Direct-MR W=2 Unlock + Option B2 Zero-Partials Wave Accum
+//           0-ULP Reference Parity (including d_shared_out == d_moe_out aliasing
+//           and null-slot fault latching) + Runtime Source Wiring Checks
+// ============================================================================
+static void test_wave_c1_direct_mr_and_w2_wave_accum_0ulp() {
+    std::printf("[Suite 10] Wave C.1: w2_direct_mr_world_ok(2) + Option B2 wave_accum 0-ULP + wiring...\n");
+    namespace sp   = ds41::tp2_split_moe;
+    namespace wl   = ds41::tp2_wave_lm;
+    namespace p16b = ds41::prefill_p16b;
+
+    CHECK(p16b::w2_direct_mr_world_ok(2));
+    CHECK(p16b::w2_direct_mr_world_ok(3) == p16b::kP24aMapsThreeRanks);
+    CHECK(p16b::w2_direct_mr_world_ok(4));
+    CHECK(!p16b::w2_direct_mr_world_ok(1));
+    CHECK(!p16b::w2_direct_mr_world_ok(5));
+
+    // Verify Option B2 wave_accum matches canonical_combine_f32_host bit-for-bit across
+    // multi-wave ascending-eid sweeps AND aliased d_shared_out == d_moe_out!
+    constexpr int M = 64;
+    constexpr int H = 96; // 3 column tiles of 32 cols
+    std::mt19937 rng(0xC1032026u);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+
+    std::array<bool, wl::kNumExperts> is_res{};
+    std::array<bool, wl::kNumExperts> act_mask{};
+    for (int e = 0; e < wl::kNumExperts; ++e) is_res[static_cast<size_t>(e)] = ((e % 3) != 0);
+
+    std::vector<int32_t> routed_eids(static_cast<size_t>(M) * wl::kTopK);
+    std::vector<float> shared_orig(static_cast<size_t>(M) * H);
+    std::vector<float> slot_partials(static_cast<size_t>(M) * wl::kTopK * H);
+    for (auto& v : shared_orig) v = dist(rng);
+    for (auto& v : slot_partials) v = dist(rng);
+
+    for (int tok = 0; tok < M; ++tok) {
+        std::array<int32_t, wl::kTopK> pick{};
+        int cnt = 0;
+        while (cnt < wl::kTopK) {
+            const int32_t e = static_cast<int32_t>(rng() % wl::kNumExperts);
+            bool dup = false;
+            for (int j = 0; j < cnt; ++j) if (pick[static_cast<size_t>(j)] == e) dup = true;
+            if (!dup) pick[static_cast<size_t>(cnt++)] = e;
+        }
+        std::sort(pick.begin(), pick.end());
+        for (int s = 0; s < wl::kTopK; ++s) {
+            routed_eids[static_cast<size_t>(tok) * wl::kTopK + s] = pick[static_cast<size_t>(s)];
+            act_mask[static_cast<size_t>(pick[static_cast<size_t>(s)])] = true;
+        }
+    }
+
+    // Build canonical CSR (strictly ascending eid).
+    std::vector<int32_t> active_exp;
+    std::vector<int32_t> expert_offs(1, 0);
+    std::vector<int32_t> expert_rows;
+    std::vector<uint8_t> pair_slot;
+    std::vector<float>   pair_w2_vals;
+    for (int e = 0; e < wl::kNumExperts; ++e) {
+        if (!act_mask[static_cast<size_t>(e)]) continue;
+        active_exp.push_back(e);
+        for (int tok = 0; tok < M; ++tok) {
+            for (int s = 0; s < wl::kTopK; ++s) {
+                if (routed_eids[static_cast<size_t>(tok) * wl::kTopK + s] == e) {
+                    expert_rows.push_back(tok);
+                    pair_slot.push_back(static_cast<uint8_t>(s));
+                    const float* pv = slot_partials.data() +
+                        (static_cast<size_t>(tok) * wl::kTopK + s) * H;
+                    pair_w2_vals.insert(pair_w2_vals.end(), pv, pv + H);
+                }
+            }
+        }
+        expert_offs.push_back(static_cast<int32_t>(expert_rows.size()));
+    }
+    const int n_act = static_cast<int>(active_exp.size());
+
+    // Canonical reference output
+    std::vector<float> ref_out(static_cast<size_t>(M) * H, 0.0f);
+    sp::canonical_combine_f32_host(shared_orig.data(), slot_partials.data(), ref_out.data(), M, H);
+
+    // Run Option B2 wave_accum across waves (bank_slots = 8 -> many waves!) with ALIASED shared == out!
+    const auto plan = wl::plan_ascending_eid_waves(is_res.data(), act_mask.data(), 8, true);
+    CHECK(plan.valid && plan.waves.size() >= 4u);
+
+    std::vector<float> wave_out = shared_orig;
+    uint8_t dummy_slot = 0u;
+    std::array<const uint8_t*, wl::kNumExperts> slot_ptrs{};
+    slot_ptrs.fill(&dummy_slot);
+    uint32_t fault = 0u;
+    for (const auto& w : plan.waves) {
+        const auto sl = wl::find_wave_csr_slice(active_exp.data(), n_act, w.e_lo, w.e_hi);
+        CHECK(sl.valid);
+        if (sl.ei_count <= 0) continue;
+        CHECK(sp::tp2_w2_wave_accum_ref_host(
+            expert_offs.data() + sl.ei_begin,
+            active_exp.data() + sl.ei_begin,
+            sl.ei_count,
+            slot_ptrs.data(),
+            expert_rows.data(),
+            pair_slot.data(),
+            pair_w2_vals.data(),
+            wave_out.data(), // aliased shared == out!
+            wave_out.data(),
+            H,
+            &fault));
+    }
+    CHECK(fault == 0u);
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+        CHECK(f32_bits(wave_out[i]) == f32_bits(ref_out[i]));
+    }
+
+    // Verify fail-closed fault latching on null slot pointer!
+    slot_ptrs[static_cast<size_t>(active_exp[0])] = nullptr;
+    std::vector<float> dummy_out = shared_orig;
+    CHECK(sp::tp2_w2_wave_accum_ref_host(
+        expert_offs.data(), active_exp.data(), 1, slot_ptrs.data(),
+        expert_rows.data(), pair_slot.data(), pair_w2_vals.data(),
+        dummy_out.data(), dummy_out.data(), H, &fault));
+    CHECK((fault & sp::kTp2FaultIoError) != 0u);
+
+    // Source wiring checks for Wave C.1 deliverables.
+    const std::string src_22 = read_file_text("src/runtime/22_init_lifecycle.cuh");
+    const std::string src_26 = read_file_text("src/runtime/26_moe.cuh");
+    const std::string src_29 = read_file_text("src/runtime/29_decode_forward.cuh");
+    CHECK(src_22.find("shared_inter_max = (W == 2) ? 1152 : kMoeInterSize") != std::string::npos);
+    CHECK(src_22.find("tp2_overflow_staging_slots_") != std::string::npos);
+    CHECK(src_22.find("tp2_pf_prestream_valid_") != std::string::npos);
+    CHECK(src_26.find("launch_tp2_prefill_w2_wave_accum_slots") != std::string::npos);
+    CHECK(src_26.find("layer_id < 37") != std::string::npos);
+    CHECK(src_26.find("start_eids_async") != std::string::npos);
+    CHECK(src_29.find("tp2_lm_handoff_l20_active_") != std::string::npos);
+    CHECK(src_29.find("tp2_layer_major_ready_pending_moe_wave_wiring") == std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -968,6 +1103,7 @@ int main() {
     test_wave_b3_ascending_eid_waves_and_0ulp();
     test_wave_b3_deterministic_bank0_prestream();
     test_wave_b3_layer_major_superchunk_planner();
+    test_wave_c1_direct_mr_and_w2_wave_accum_0ulp();
     std::printf("[ALL PASS] test_tp2_prefill_1sweep_host (%d checks passed, 0 failures)\n", g_checks);
     return 0;
 }

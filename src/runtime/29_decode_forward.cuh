@@ -474,11 +474,13 @@ bool Ds41Tp4Runtime::forward_tokens(
 ) {
     const bool p32k_l20_handoff = p32k_handoff_l20_active_;
     p32k_handoff_l20_active_ = false;
+    const bool tp2_lm_l20_handoff = tp2_lm_handoff_l20_active_;
+    tp2_lm_handoff_l20_active_ = false;
     // DS41_L20_CKPT resume: replicated rows on entry to layer 20 are in d_h4_a_, their KV is written.
     const bool l20_frontier = l20_frontier_active_;
     l20_frontier_active_ = false;
-    const bool from_l20 = p32k_l20_handoff || l20_frontier;
-    L20CaptureScope l20_capture(this, /*keep_outer=*/p32k_l20_handoff);
+    const bool from_l20 = p32k_l20_handoff || tp2_lm_l20_handoff || l20_frontier;
+    L20CaptureScope l20_capture(this, /*keep_outer=*/(p32k_l20_handoff || tp2_lm_l20_handoff));
     // One-shot per-row grammar bitmasks: consume and clear immediately at the very top of
     // forward_tokens (BEFORE any early error return) so a staged mask can never leak across steps.
     const bool has_grammar_mask = pending_grammar_active_;
@@ -2334,8 +2336,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
 
     // 2. Initialize 4-stream mHC state & pre_mix (eager / prefill path)
-    if (p32k_l20_handoff) {
-        // Chunk 1 rank-local A/B h4_a & pre_mix_a already staged at L20 entry by forward_tokens_paired_32k.
+    if (p32k_l20_handoff || tp2_lm_l20_handoff) {
+        // Chunk 1 state already staged at L20 entry by forward_tokens_paired_32k / TP=2 Layer-Major.
     } else if (l20_frontier) {
         // Staged by run_l20_resume.
     } else if (d_init_streams4 != nullptr) {
@@ -3066,6 +3068,11 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
             loop_start_layer = 20;
         }
+    } else if (tp2_lm_l20_handoff) {
+        // Replicated [0..M) rows staged in d_h4_a_/d_pre_mix_a_ by TP=2 S=2 Layer-Major super-chunk;
+        // let the standard L20 loop write L20 KV, apply exact CED trim, and run L20..L39!
+        l20_kv_prewritten = false;
+        loop_start_layer  = 20;
     }
     if (pp_will_run) {
         if (!p32k_l20_handoff && !forward_prefill_pingpong_range(
@@ -4339,25 +4346,891 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     reject_if(!paired_32k_enabled_, "flag_off");
     if (tp2_offload_active_) {
 #ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
-        if (weights_->world_size() == 2 && ds41::tp2_wave_lm::env_tp2_prefill_layer_major()) {
-            const size_t h4_a_b = static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
-            const size_t h4_b_b = h4_a_b;
-            const size_t sub_out_b = static_cast<size_t>(cfg_.max_batch_tokens) * kHiddenSize * sizeof(float);
+        if (weights_->world_size() == 2 &&
+            ds41::tp2_wave_lm::env_tp2_prefill_layer_major() &&
+            ds41::tp2_wave_lm::env_tp2_prefill_eid_wave()) {
+            const int H = kHiddenSize;
+            const int H4 = kHcMult * H;
+            const int R = weights_->rank();
+            const int max_m_cfg = cfg_.max_batch_tokens;
+            const int max_m_pad4 = ((max_m_cfg + 3) / 4) * 4;
+            const int sp_stride_max = sp_stride(max_m_cfg);
+            const bool use_enc_cqsp64 =
+                enc_cqsp64_enabled_ && env_enc_cqsp64() &&
+                ds41::prefill_cqsp64::env_cqsp64_all_chunks() &&
+                (ds41::prefill_cqsp64::env_prefill_cqsp64_qtiled_mode() > 0) &&
+                ds41::cyclic4_ced::env_inline_win_prev();
+            const size_t h4_a_b    = static_cast<size_t>(max_m_pad4) * H4 * sizeof(__nv_bfloat16);
+            const size_t h4_b_b    = h4_a_b;
+            const size_t sub_out_b = static_cast<size_t>(max_m_pad4) * H * sizeof(float);
+            const size_t act_fp8_b = static_cast<size_t>(max_m_pad4) * static_cast<size_t>(std::max(8192, ds41::tp::max_attn_shard(2).heads * kHeadDim));
             const auto lm_plan = ds41::tp2_wave_lm::plan_tp2_layer_major_superchunk(
                 M_pair, ds41::paired_32k::kFullChunkTokens,
                 pf_scratch_arena_bytes_, h4_a_b, h4_b_b, sub_out_b,
                 /*resident_decoders=*/(prefill_slice_cuts_ != nullptr) ? 1 : 0,
-                enc_cqsp64_enabled_ && env_enc_cqsp64());
-            if (!lm_plan.valid) {
-                reject_if(true, lm_plan.reject_reason);
-            } else {
-                // Layer-Major super-chunk layout verified (0 B extra permanent RAM); stays on
-                // fail-closed sequential fallback until 26_moe.cuh Wave B3 ascending-eid sweep is wired.
-                reject_if(true, "tp2_layer_major_ready_pending_moe_wave_wiring");
+                use_enc_cqsp64, act_fp8_b);
+
+            const size_t tk_slot_b    = ds41::tp2_wave_lm::align_up_sz(static_cast<size_t>(sp_stride_max) * kIndexTopK * sizeof(int32_t), 256u);
+            const size_t tkn_slot_b   = ds41::tp2_wave_lm::align_up_sz(static_cast<size_t>(sp_stride_max) * sizeof(int32_t), 256u);
+            const size_t tk_save_tot  = 2u * (tk_slot_b + tkn_slot_b);
+            const size_t q_local_b    = ds41::tp2_wave_lm::align_up_sz(
+                static_cast<size_t>(max_m_pad4 + 4) * static_cast<size_t>(ds41::tp::max_attn_shard(2).heads) * kHeadDim * sizeof(__nv_bfloat16), 256u);
+            const size_t o_local_end  = q_local_b + q_local_b;
+
+            bool tp2_ok = true;
+            const char* tp2_reason = "none";
+            auto tp2_reject = [&](bool bad, const char* r) {
+                if (tp2_ok && bad) {
+                    tp2_ok = false;
+                    tp2_reason = r;
+                }
+            };
+            tp2_reject(!paired_32k_enabled_, "flag_off");
+            tp2_reject(!lm_plan.valid, lm_plan.reject_reason);
+            tp2_reject(lm_plan.num_subchunks != 2, "only_s2_enabled");
+            tp2_reject(!use_enc_cqsp64, "cqsp64_or_inline_win_prev_off");
+            tp2_reject(M1 != ds41::paired_32k::kFullChunkTokens, "chunk0_not_16k");
+            tp2_reject(M2 < ds41::paired_32k::kMinSecondChunkTokens || M2 > ds41::paired_32k::kFullChunkTokens, "chunk1_out_of_range");
+            tp2_reject(!contiguous_single_slot, "not_contiguous_single_slot");
+            tp2_reject((positions[0] % ds41::paired_32k::kFullChunkTokens) != 0, "unaligned_pos0");
+            tp2_reject(has_pending_vis, "vision_active");
+            tp2_reject(has_diag_out, "diag_output_requested");
+            tp2_reject(prefill_slice_cuts_ != nullptr, "slice_active");
+            tp2_reject(kv_pool_.has_active_fork(), "fork_active");
+            tp2_reject(kv_pool_.resume_redirect_armed(slot_ids[0]), "resume_redirect_armed");
+            tp2_reject(!cfg_.run_embed || !ced_active || !sp_active, "ced_or_sp_inactive");
+            tp2_reject(glp_hc_fold_layer_active(19), "glp_fold_l19_active");
+            tp2_reject(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");
+            tp2_reject(d_pf_scratch_arena_ == nullptr || d_h4_a_ == nullptr || d_h4_b_ == nullptr ||
+                       d_sub_out_ == nullptr || d_sub_out_bf16_ == nullptr ||
+                       d_pre_mix_a_ == nullptr || d_pre_mix_b_ == nullptr ||
+                       d_hc_post_ == nullptr || d_hc_comb_ == nullptr ||
+                       d_hc_mixes_ == nullptr || d_x_norm_ == nullptr ||
+                       d_act_fp8_ == nullptr || d_act_scale_ == nullptr ||
+                       d_router_raw_ == nullptr || d_router_eids_ == nullptr || d_router_rw_ == nullptr ||
+                       d_shared_act_fp8_ == nullptr || d_shared_act_sc_ == nullptr ||
+                       d_comp_topk_ == nullptr || d_comp_topk_n_ == nullptr ||
+                       d_moe_act_fp8_ == nullptr || d_moe_act_sc_ == nullptr ||
+                       tp2_slot_table_host_ == nullptr || tp2_doorbell_host_ == nullptr ||
+                       d_tp2_work_ctrs_ == nullptr || d_tp2_pf_slot_ptrs_ == nullptr ||
+                       d_tp2_pf_num_sub_ == nullptr || d_tp2_hot_active_ptrs_ == nullptr ||
+                       h_tp2_pf_num_active_ == nullptr || h_tp2_pf_active_exp_ == nullptr ||
+                       h_tp2_pf_num_sub_ == nullptr ||
+                       tp2_pf_bank_ev_[0] == nullptr || tp2_pf_bank_ev_[1] == nullptr ||
+                       tp2_prefill_bank_slots_ == 0u || tp2_expb_byte_offsets_.empty(),
+                       "missing_tp2_lm_scratch");
+            tp2_reject(lm_plan.arena_ffn_phase1_end + tk_save_tot >
+                       std::min(o_local_end, lm_plan.arena_ffn_phase2_begin),
+                       "o_local_tail_no_topk_space");
+            for (int L = 0; L < kNumEncoderLayers && tp2_ok; ++L) {
+                if (!weights_->has_layer(L) || !enc_cqsp64_layer_ready(L) ||
+                    (is_index_source_layer(L) && !enc_cqsp64_index_group_ready(L)) ||
+                    (kv_pool_.d_comp_kv_fp4_pool() == nullptr && compress_ratio_for_layer(L) != 0) ||
+                    weights_->layer(L).hc_attn_fn.dtype != ds41::pack::DTYPE_F32 ||
+                    weights_->layer(L).hc_ffn_fn.dtype != ds41::pack::DTYPE_F32 ||
+                    weights_->layer(L).attn_norm.dtype != ds41::pack::DTYPE_BF16 ||
+                    weights_->layer(L).ffn_norm.dtype != ds41::pack::DTYPE_BF16 ||
+                    weights_->layer(L).experts.inter_per_rank != ds41::tp2_split_moe::kTp2InterRank) {
+                    tp2_reject(true, "tp2_lm_layer_not_ready");
+                }
             }
-        } else {
-            reject_if(true, "tp2_offload_active");
+
+            uint64_t tp2_agree = ds41::paired_32k::fold_u64_fnv1a(14695981039346656037ULL, 0x5450324C4D303032ULL);
+            tp2_agree = ds41::paired_32k::fold_u64_fnv1a(tp2_agree, static_cast<uint64_t>(M1));
+            tp2_agree = ds41::paired_32k::fold_u64_fnv1a(tp2_agree, static_cast<uint64_t>(M2));
+            tp2_agree = ds41::paired_32k::fold_u64_fnv1a(tp2_agree, static_cast<uint64_t>(tp2_prefill_bank_slots_));
+            tp2_agree = ds41::paired_32k::fold_u64_fnv1a(tp2_agree, use_enc_cqsp64 ? 1ULL : 0ULL);
+            tp2_agree = ds41::paired_32k::fold_u64_fnv1a(
+                tp2_agree, ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream() ? 1ULL : 0ULL);
+            if (tp2_agree == 0ULL) tp2_agree = 1ULL;
+
+            // Trap 1: Early TP=2 vote & return strictly BEFORE TP=4 p32k_scratch_ready_ checks!
+            const auto tp2_vote = cluster_vote_ranks(
+                tp2_ok, tp2_ok ? tp2_agree : ds41::paired_32k::kBootAgreeTag);
+            if (!tp2_vote.transport_ok) {
+                if (err_out) *err_out = "Fatal TP=2 Layer-Major vote transport failure";
+                return false;
+            }
+            if (!tp2_ok || !tp2_vote.accepted) {
+                const uint64_t fb_count = ++paired_32k_diag_.fallback_invocations;
+                paired_32k_diag_.last_l20_disp        = ds41::paired_32k::L20Disposition::kFallbackSequential;
+                paired_32k_diag_.last_fallback_reason = tp2_ok ? "cluster_vote_rejected" : tp2_reason;
+                paired_32k_diag_.last_m1              = M1;
+                paired_32k_diag_.last_m2              = M2;
+                if (R == 0 && (fb_count <= 3ULL || (fb_count & (fb_count - 1ULL)) == 0ULL)) {
+                    std::fprintf(stderr,
+                        "[ds41_tp2_lm] rank=0 fallback to sequential (M1=%d M2=%d reason=%s count=%llu)\n",
+                        M1, M2, paired_32k_diag_.last_fallback_reason, static_cast<unsigned long long>(fb_count));
+                }
+                return fallback_sequential();
+            }
+
+            // Execute S=2 (32K) Layer-Major Super-Chunk Encoder across L0..L19!
+            ++paired_32k_diag_.paired_invocations;
+            paired_32k_diag_.last_fallback_reason = "none";
+            paired_32k_diag_.last_m1              = M1;
+            paired_32k_diag_.last_m2              = M2;
+            for (int m = 0; m < M_pair; ++m) {
+                if (slot_ids[m] < 0 || slot_ids[m] >= cfg_.max_slots || positions[m] < 0 || positions[m] >= cfg_.max_model_len) {
+                    if (err_out) *err_out = "Out-of-range slot_id or position in TP=2 Layer-Major";
+                    return false;
+                }
+            }
+            if (engram_.finish_prefetch) engram_.finish_prefetch();
+            if (has_pending_dspark_seed() && !flush_pending_dspark_seed(err_out)) return false;
+            if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
+                if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
+                                "wait HFD before TP=2 LM", err_out)) return false;
+                hfd_upd_pending_ = false;
+            }
+            log_new_faults();
+            ++fault_seq_;
+
+            auto drain_tp2_prestream = [&]() noexcept {
+                if (tp2_pf_prestream_valid_) {
+                    if (tp2_pf_prestream_handle_.in_flight) {
+                        (void)tp2_prefill_ctrl_.finish_chunk_async(tp2_pf_prestream_handle_);
+                    }
+                    tp2_pf_prestream_valid_  = false;
+                    tp2_pf_prestream_layer_  = -1;
+                    tp2_pf_prestream_bank_   = 0;
+                    tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
+                }
+            };
+            auto fail_tp2_lm = [&]() -> bool {
+                drain_tp2_prestream();
+                quarantine_and_reset_slot();
+                return false;
+            };
+
+            // Quiesce any trailing decode doorbell & GPU staging release before touching prefill banks.
+            {
+                const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
+                const uint64_t t0_ns = ds41::tp2::steady_now_ns();
+                while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
+                    if (tp2_is_faulted()) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                    if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+                        if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+                        poison_on_tp2_fault();
+                        return fail_tp2_lm();
+                    }
+                    ds41::tp2::cpu_relax();
+                }
+                const uint64_t ptgt = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
+                while (tp2_doorbell_host_->load_promo_done_seq_acquire() < ptgt) {
+                    if (tp2_is_faulted()) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                    if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+                        if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+                        poison_on_tp2_fault();
+                        return fail_tp2_lm();
+                    }
+                    ds41::tp2::cpu_relax();
+                }
+            }
+
+            constexpr int kS = 2;
+            const int sub_off[kS]       = {0, M1};
+            const int sub_m[kS]         = {M1, M2};
+            const int sub_sp_stride[kS] = {sp_stride(M1), sp_stride(M2)};
+            const int sub_sp[kS]        = {sp_count(M1), sp_count(M2)};
+            const size_t sub_sp_ro[kS]  = {
+                static_cast<size_t>(R) * static_cast<size_t>(sub_sp_stride[0]),
+                static_cast<size_t>(R) * static_cast<size_t>(sub_sp_stride[1])
+            };
+            const auto& ew = weights_->embed_weight();
+            if (!ew.valid()) {
+                if (err_out) *err_out = "embed.weight not bound";
+                return false;
+            }
+
+            // Per-sub-chunk persistent SP slices (0 B extra permanent RAM).
+            __nv_bfloat16* sc_h4[kS] = {
+                d_h4_a_ + lm_plan.subchunks[0].h4_range.begin / sizeof(__nv_bfloat16),
+                d_h4_a_ + lm_plan.subchunks[1].h4_range.begin / sizeof(__nv_bfloat16)
+            };
+            float* sc_pm_a[kS]    = {d_pre_mix_a_, d_pre_mix_a_ + static_cast<size_t>(sp_stride_max) * kHcMult};
+            float* sc_pm_b[kS]    = {d_pre_mix_b_, d_pre_mix_b_ + static_cast<size_t>(sp_stride_max) * kHcMult};
+            float* sc_post[kS]    = {d_hc_post_,   d_hc_post_   + static_cast<size_t>(sp_stride_max) * kHcMult};
+            float* sc_comb[kS]    = {d_hc_comb_,   d_hc_comb_   + static_cast<size_t>(sp_stride_max) * 16u};
+            float* sc_moe_out[kS] = {
+                d_sub_out_,
+                reinterpret_cast<float*>(d_pf_scratch_arena_ + lm_plan.subchunks[1].moe_out_range.begin)
+            };
+            uint8_t* sc_p1[kS] = {
+                d_pf_scratch_arena_ + lm_plan.subchunks[0].ffn_phase1_range.begin,
+                d_pf_scratch_arena_ + lm_plan.subchunks[1].ffn_phase1_range.begin
+            };
+            uint8_t* sc_p2[kS] = {
+                d_pf_scratch_arena_ + lm_plan.subchunks[0].ffn_phase2_range.begin,
+                d_pf_scratch_arena_ + lm_plan.subchunks[1].ffn_phase2_range.begin
+            };
+            const size_t tk_base_off = lm_plan.arena_ffn_phase1_end;
+            int32_t* sc_tk_save[kS]  = {
+                reinterpret_cast<int32_t*>(d_pf_scratch_arena_ + tk_base_off),
+                reinterpret_cast<int32_t*>(d_pf_scratch_arena_ + tk_base_off + tk_slot_b + tkn_slot_b)
+            };
+            int32_t* sc_tkn_save[kS] = {
+                reinterpret_cast<int32_t*>(d_pf_scratch_arena_ + tk_base_off + tk_slot_b),
+                reinterpret_cast<int32_t*>(d_pf_scratch_arena_ + tk_base_off + tk_slot_b + tkn_slot_b + tk_slot_b)
+            };
+            int32_t* const d_csr_blk =
+                reinterpret_cast<int32_t*>(d_pf_scratch_arena_ + lm_plan.arena_moe_out_bytes);
+
+            const int c1_win_tail = ced_exact_trim ? ced_exact_win_tail_for_layer(20) : ced_keep_tail_for_layer(20);
+            const int c1_min_pos  = (c1_win_tail > 0) ? std::max(0, static_cast<int>(prompt_total_len) - c1_win_tail) : 0;
+            const int c1_new_off  = c1_min_pos - positions[M1];
+            const bool c1_early_exit = (!do_head && c1_new_off >= M2);
+
+            auto upload_sub_meta = [&](int s) -> bool {
+                const size_t nb = static_cast<size_t>(sub_m[s]) * sizeof(int32_t);
+                std::memcpy(h_fwd_slot_ids_, slot_ids + sub_off[s], nb);
+                std::memcpy(h_fwd_positions_, positions + sub_off[s], nb);
+                std::memcpy(h_fwd_token_ids_, token_ids + sub_off[s], nb);
+                return check_cuda(cudaMemcpyAsync(d_slot_ids_, h_fwd_slot_ids_, nb, cudaMemcpyHostToDevice, stream_), "tp2_lm slot H2D", err_out) &&
+                       check_cuda(cudaMemcpyAsync(d_positions_, h_fwd_positions_, nb, cudaMemcpyHostToDevice, stream_), "tp2_lm pos H2D", err_out) &&
+                       check_cuda(cudaMemcpyAsync(d_token_ids_, h_fwd_token_ids_, nb, cudaMemcpyHostToDevice, stream_), "tp2_lm tok H2D", err_out);
+            };
+
+            // Trap 2: Embed ONLY rank R's SP slice per sub-chunk, passing nullptr for d_comp_topk_n_!
+            if (!check_cuda(cudaMemsetAsync(d_cand_count_, 0, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), stream_),
+                            "tp2_lm zero cand_count", err_out)) {
+                return fail_tp2_lm();
+            }
+            for (int s = 0; s < kS; ++s) {
+                if (!upload_sub_meta(s)) return fail_tp2_lm();
+                if (sub_sp[s] > 0) {
+                    rt_embed_mhc_init_kernel<<<dim3((H + 255) / 256, sub_sp[s]), 256, 0, stream_>>>(
+                        d_token_ids_ + sub_sp_ro[s], ew.data, ew.dtype,
+                        sc_h4[s], sc_pm_a[s], sub_sp[s], H, ew.rows,
+                        nullptr, nullptr);
+                }
+            }
+            if (!check_cuda(cudaGetLastError(), "tp2_lm embed", err_out)) return fail_tp2_lm();
+
+            const bool want_prestream =
+                ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream() && !tp2_expb_byte_offsets_.empty();
+            auto sort_eids_lba = [&](int target_layer, std::vector<uint16_t>& eids) {
+                std::sort(eids.begin(), eids.end(), [&](uint16_t a, uint16_t b) noexcept {
+                    const uint64_t oa = ds41::tp2_wave_lm::resolve_expert_file_offset(
+                        target_layer, a,
+                        tp2_expb_disk_slots_.data(), tp2_expb_byte_offsets_.data(),
+                        tp2_expb_index_.hdr.data_offset, tp2_expb_index_.hdr.blob_stride_bytes);
+                    const uint64_t ob = ds41::tp2_wave_lm::resolve_expert_file_offset(
+                        target_layer, b,
+                        tp2_expb_disk_slots_.data(), tp2_expb_byte_offsets_.data(),
+                        tp2_expb_index_.hdr.data_offset, tp2_expb_index_.hdr.blob_stride_bytes);
+                    if (oa != ob) return oa < ob;
+                    return a < b;
+                });
+            };
+            auto start_next_layer_prestream = [&](int next_l, int dst_bank) -> bool {
+                if (!want_prestream || next_l >= 37 || next_l >= kNumLayers) return true;
+                if (next_l >= kNumEncoderLayers && c1_early_exit) return true;
+                if (dst_bank < 0 || dst_bank >= 2) return true;
+                std::array<bool, kNumRoutedExperts> is_res_next{};
+                for (int e = 0; e < kNumRoutedExperts; ++e) {
+                    is_res_next[static_cast<size_t>(e)] =
+                        (tp2_slot_table_host_->hot_slot_ptrs[next_l][e] != nullptr);
+                }
+                const auto pre_plan = ds41::tp2_wave_lm::plan_deterministic_bank0_prestream(
+                    next_l, is_res_next.data(), static_cast<int>(tp2_prefill_bank_slots_),
+                    tp2_expb_disk_slots_.data(), tp2_expb_byte_offsets_.data(),
+                    tp2_expb_index_.hdr.data_offset, tp2_expb_index_.hdr.blob_stride_bytes);
+                if (!pre_plan.valid || !pre_plan.has_work) return true;
+                if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[dst_bank]),
+                                "tp2_lm wait prestream bank ev", err_out)) return false;
+                ds41::tp2::PrefillBankHandle ph{};
+                if (!tp2_prefill_ctrl_.start_eids_async(
+                        static_cast<uint32_t>(next_l),
+                        pre_plan.cold_eids_lba.data(),
+                        static_cast<uint32_t>(pre_plan.cold_eids_lba.size()),
+                        static_cast<uint32_t>(dst_bank), ph)) {
+                    poison_on_tp2_fault();
+                    if (err_out) *err_out = "tp2_lm start_eids_async(L+1 prestream) failed";
+                    return false;
+                }
+                tp2_pf_prestream_valid_  = true;
+                tp2_pf_prestream_layer_  = next_l;
+                tp2_pf_prestream_bank_   = dst_bank;
+                tp2_pf_prestream_handle_ = std::move(ph);
+                return true;
+            };
+
+            auto build_csr_for_buf = [&](const int32_t* eids_dev, const float* rw_dev, int m_rows) -> bool {
+                const int n_pairs = m_rows * kTopK;
+                rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
+                    eids_dev, n_pairs, d_csr_blk);
+                rt_moe_pack_csr_scan_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                    d_csr_blk, d_active_exp_, d_expert_offs_, d_num_active_,
+                    0, nullptr, nullptr, nullptr);
+                rt_moe_pack_csr_scatter_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
+                    eids_dev, rw_dev, n_pairs, d_csr_blk,
+                    d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_);
+                return check_cuda(cudaGetLastError(), "tp2_lm build_csr", err_out);
+            };
+
+            std::array<std::array<int32_t, kNumRoutedExperts>, kS> h_sub_active_exp{};
+            std::array<int, kS> h_sub_n_act{};
+            std::array<const uint8_t*, kNumRoutedExperts> cold_bank_ptrs{};
+            ds41::tp2_wave_lm::Tp2WaveEffectivePtrTables eff_ptrs{};
+
+            // Layer-Major S=2 Encoder Loop (L = 0..19): ONE NVMe wave sweep per layer across 32K tokens!
+            for (int L = 0; L < kNumEncoderLayers; ++L) {
+                const LayerWeights& lw = weights_->layer(L);
+                const int I_shared = lw.shared_w1.rows;
+                const bool is_idx_src = is_index_source_layer(L);
+
+                // Phase 1: Per-sub-chunk Engram + Attention + mHC + Router + MoE-AG -> ffn_phase1_range
+                for (int s = 0; s < kS; ++s) {
+                    const int M_s     = sub_m[s];
+                    const int M_sp_s  = sub_sp[s];
+                    const int M_sps   = sub_sp_stride[s];
+                    const size_t sp_ro = sub_sp_ro[s];
+                    const int32_t* s_slots = slot_ids + sub_off[s];
+                    const int32_t* s_toks  = token_ids + sub_off[s];
+                    const int32_t* s_pos   = positions + sub_off[s];
+
+                    // Trap 5: reset per-sub-chunk inline window & physical top-k caches!
+                    topk_phys_resolved_src_   = -1;
+                    cqsp64_phys_resolved_src_ = -1;
+                    p15k_phys_topk_ptr_       = nullptr;
+                    p15k_phys_resolved_src_   = -1;
+                    inline_win_p0_            = s_pos[0];
+                    struct LmWinResetGuard {
+                        int32_t& win_p0;
+                        ~LmWinResetGuard() noexcept { win_p0 = -1; }
+                    } lm_win_guard{inline_win_p0_};
+
+                    if (!upload_sub_meta(s)) return fail_tp2_lm();
+
+                    // Trap 6: Engram on L=1, L=14 staged through d_h4_b_ + sp_ro so rank R=1 indexing matches.
+                    if (is_engram_layer(L) && M_sp_s > 0) {
+                        const size_t slice_b = static_cast<size_t>(M_sp_s) * H4 * sizeof(__nv_bfloat16);
+                        if (!check_cuda(cudaMemcpyAsync(
+                                d_h4_b_ + sp_ro * H4, sc_h4[s], slice_b, cudaMemcpyDeviceToDevice, stream_),
+                                "tp2_lm engram in", err_out)) return fail_tp2_lm();
+                        if (!run_engram_layer(L, s_slots, s_toks, s_pos, M_s, d_h4_b_, err_out,
+                                              /*sp_active=*/true, static_cast<int>(sp_ro), M_sp_s)) {
+                            return fail_tp2_lm();
+                        }
+                        if (!check_cuda(cudaMemcpyAsync(
+                                sc_h4[s], d_h4_b_ + sp_ro * H4, slice_b, cudaMemcpyDeviceToDevice, stream_),
+                                "tp2_lm engram out", err_out)) return fail_tp2_lm();
+                    }
+
+                    // Restore rank-local top-k shard for non-index-source layers (L=3..7, 9..13, 15..19).
+                    if (!is_idx_src && compress_ratio_for_layer(L) > 0 && M_sp_s > 0) {
+                        if (!check_cuda(cudaMemcpyAsync(
+                                d_comp_topk_ + sp_ro * kIndexTopK, sc_tk_save[s],
+                                static_cast<size_t>(M_sp_s) * kIndexTopK * sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, stream_), "tp2_lm restore topk", err_out) ||
+                            !check_cuda(cudaMemcpyAsync(
+                                d_comp_topk_n_ + sp_ro, sc_tkn_save[s],
+                                static_cast<size_t>(M_sp_s) * sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, stream_), "tp2_lm restore topk_n", err_out)) {
+                            return fail_tp2_lm();
+                        }
+                    }
+
+                    // Attention mHC projection -> sc_pm_b[s], sc_post[s], sc_comb[s]; pre-mix -> x_sp/fp8_sp/sc_sp.
+                    __nv_bfloat16* x_sp = d_x_norm_ + sp_ro * H;
+                    uint8_t* fp8_sp     = d_act_fp8_ + sp_ro * H;
+                    uint8_t* sc_sp      = d_act_scale_ + sp_ro * (H / 32);
+                    if (M_sp_s > 0) {
+                        rt_mhc_project_fused_large_f32_kernel<<<(M_sp_s + 31) / 32, 256, 0, stream_>>>(
+                            sc_h4[s], static_cast<const float*>(lw.hc_attn_fn.data),
+                            d_hc_mixes_, M_sp_s, H4, kRmsNormEps);
+                        rt_mhc_split_sinkhorn_kernel<<<M_sp_s, 16, 0, stream_>>>(
+                            d_hc_mixes_,
+                            lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+                            lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+                            sc_pm_b[s], sc_post[s], sc_comb[s], M_sp_s,
+                            nullptr, nullptr, 4);
+                        rt_mhc_pre_mix_rmsnorm_kernel<<<M_sp_s, 256, 0, stream_>>>(
+                            sc_h4[s], sc_pm_a[s], lw.attn_norm.data, lw.attn_norm.dtype,
+                            x_sp, M_sp_s, H, kRmsNormEps, fp8_sp, sc_sp);
+                    }
+
+                    // Attention sublayer (CQSP-64 writes fused fp8/sc and wo_b -> d_sub_out_bf16_, leaving arena [528..1024 MiB) untouched!).
+                    if (!run_attention_sublayer(
+                            L, s_slots, s_pos, M_s, d_x_norm_, d_sub_out_, err_out,
+                            /*x_act_fp8_ready=*/true, /*kv_source_already_written=*/false,
+                            /*sp_active=*/true, M_s, /*force_prefill_kernels=*/true)) {
+                        return fail_tp2_lm();
+                    }
+
+                    // Save rank-local top-k shard produced by index source layers {2, 8, 14}.
+                    if (is_idx_src && compress_ratio_for_layer(L) > 0 && M_sp_s > 0) {
+                        if (!check_cuda(cudaMemcpyAsync(
+                                sc_tk_save[s], d_comp_topk_ + sp_ro * kIndexTopK,
+                                static_cast<size_t>(M_sp_s) * kIndexTopK * sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, stream_), "tp2_lm save topk", err_out) ||
+                            !check_cuda(cudaMemcpyAsync(
+                                sc_tkn_save[s], d_comp_topk_n_ + sp_ro,
+                                static_cast<size_t>(M_sp_s) * sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, stream_), "tp2_lm save topk_n", err_out)) {
+                            return fail_tp2_lm();
+                        }
+                    }
+
+                    // Attention post-update (writes d_h4_b_ then updates sc_h4[s], keeping d_h4_b_ clean).
+                    if (M_sp_s > 0) {
+                        rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, M_sp_s), 256, 0, stream_>>>(
+                            sc_h4[s], d_sub_out_bf16_, sc_post[s], sc_comb[s], d_h4_b_, M_sp_s, H);
+                        if (!check_cuda(cudaMemcpyAsync(
+                                sc_h4[s], d_h4_b_,
+                                static_cast<size_t>(M_sp_s) * H4 * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_), "tp2_lm attn post copy", err_out)) {
+                            return fail_tp2_lm();
+                        }
+
+                        // FFN mHC projection -> sc_pm_a[s], sc_post[s] (ffn_post), sc_comb[s] (ffn_comb).
+                        rt_mhc_project_fused_large_f32_kernel<<<(M_sp_s + 31) / 32, 256, 0, stream_>>>(
+                            sc_h4[s], static_cast<const float*>(lw.hc_ffn_fn.data),
+                            d_hc_mixes_, M_sp_s, H4, kRmsNormEps);
+                        rt_mhc_split_sinkhorn_kernel<<<M_sp_s, 16, 0, stream_>>>(
+                            d_hc_mixes_,
+                            lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype,
+                            lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
+                            sc_pm_a[s], sc_post[s], sc_comb[s], M_sp_s,
+                            nullptr, nullptr, 4);
+                        rt_mhc_pre_mix_rmsnorm_kernel<<<M_sp_s, 256, 0, stream_>>>(
+                            sc_h4[s], sc_pm_b[s], lw.ffn_norm.data, lw.ffn_norm.dtype,
+                            x_sp, M_sp_s, H, kRmsNormEps, fp8_sp, sc_sp);
+
+                        // Router + canonical top-6 (strictly ascending eid).
+                        const bool p13d_router_ok =
+                            env_prefill_attn_opt() && (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
+                            ((H & 63) == 0) && ((kNumRoutedExperts & 1) == 0) &&
+                            (((reinterpret_cast<uintptr_t>(x_sp) | reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data)) & 15u) == 0u);
+                        if (p13d_router_ok) {
+                            ds41::prefill_attn_opt::launch_prefill_bf16_opt<false, 2>(
+                                x_sp, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+                                d_router_raw_, M_sp_s, kNumRoutedExperts, H, 1.0f, nullptr, stream_);
+                        } else if (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 && ((H & 31) == 0)) {
+                            if (!check_cuda(launch_linear_dense<false, 2>(
+                                    x_sp, lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype, d_router_raw_,
+                                    M_sp_s, kNumRoutedExperts, H, 1.0f, nullptr, stream_, true),
+                                    "tp2_lm router dense", err_out)) return fail_tp2_lm();
+                        } else {
+                            rt_router_scores_kernel<<<dim3((kNumRoutedExperts + 3) / 4, M_sp_s), dim3(32, 4), 0, stream_>>>(
+                                x_sp, lw.ffn_gate_weight.data, lw.ffn_gate_weight.dtype, d_router_raw_,
+                                M_sp_s, kNumRoutedExperts, H);
+                        }
+                        rt_router_topk6_canonical_kernel<<<M_sp_s, 32, 0, stream_>>>(
+                            d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
+                            d_router_eids_ + sp_ro * kTopK, d_router_rw_ + sp_ro * kTopK, M_sp_s,
+                            nullptr, kSpMoeAgRowBytes, nullptr, 0u, nullptr, 0, 0);
+                    }
+
+                    // Pack & AllGather {fp8, sc, eids, rw} across both ranks using dead d_q_local_.
+                    const size_t moe_q_bytes = static_cast<size_t>(M_sps) * kSpMoeAgRowBytes;
+                    uint8_t* const sp_packed_all = reinterpret_cast<uint8_t*>(d_q_local_);
+                    uint8_t* const sp_packed_q   = sp_packed_all + static_cast<size_t>(R) * moe_q_bytes;
+                    if (M_sp_s > 0) {
+                        const unsigned int pb = static_cast<unsigned int>(
+                            std::min<size_t>(96u, (static_cast<size_t>(M_sp_s) * kSpMoeAgRowU4 + 255u) / 256u));
+                        rt_sp_pack_moe_ag_kernel<<<pb, 256, 0, stream_>>>(
+                            fp8_sp, sc_sp, d_router_eids_ + sp_ro * kTopK, d_router_rw_ + sp_ro * kTopK,
+                            sp_packed_q, M_sp_s);
+                    }
+                    if (!run_sp_allgather_bytes(sp_packed_q, sp_packed_all, moe_q_bytes, stream_, err_out)) {
+                        return fail_tp2_lm();
+                    }
+                    const unsigned int ub = static_cast<unsigned int>(
+                        std::min<size_t>(96u, (static_cast<size_t>(M_s) * kSpMoeAgRowU4 + 255u) / 256u));
+                    rt_sp_unpack_moe_ag_kernel<<<ub, 256, 0, stream_>>>(
+                        sp_packed_all, d_act_fp8_, d_act_scale_, d_router_eids_, d_router_rw_, M_s, M_sps, R);
+
+                    // Stage gathered FFN inputs into Phase 1 staging slot (`sc_p1[s]`, disjoint from CQSP-64!).
+                    const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
+                    if (!check_cuda(cudaMemcpyAsync(sc_p1[s] + sc_l.act_fp8_off, d_act_fp8_,
+                                                    static_cast<size_t>(M_s) * H, cudaMemcpyDeviceToDevice, stream_),
+                                    "tp2_lm stage p1 fp8", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(sc_p1[s] + sc_l.act_scale_off, d_act_scale_,
+                                                    static_cast<size_t>(M_s) * (H / 32), cudaMemcpyDeviceToDevice, stream_),
+                                    "tp2_lm stage p1 sc", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(sc_p1[s] + sc_l.routed_eids_off, d_router_eids_,
+                                                    static_cast<size_t>(M_s) * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream_),
+                                    "tp2_lm stage p1 eids", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(sc_p1[s] + sc_l.routed_rw_off, d_router_rw_,
+                                                    static_cast<size_t>(M_s) * kTopK * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+                                    "tp2_lm stage p1 rw", err_out)) {
+                        return fail_tp2_lm();
+                    }
+                }
+
+                // Phase 1 -> Phase 2 staging copy (verified pairwise disjoint by verify_superchunk_ranges_disjoint!).
+                for (int s = 0; s < kS; ++s) {
+                    const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
+                    if (!check_cuda(cudaMemcpyAsync(sc_p2[s], sc_p1[s], sc_l.ffn_slot_bytes,
+                                                    cudaMemcpyDeviceToDevice, stream_),
+                                    "tp2_lm p1->p2 copy", err_out)) {
+                        return fail_tp2_lm();
+                    }
+                }
+
+                // Trap 4: Step 2a — Shared expert directly into sc_moe_out[s] using d_shared_act_fp8_/sc_ (outside arena!).
+                const bool run_shared = lw.shared_w1.valid() && lw.shared_w3.valid() && lw.shared_w2.valid();
+                for (int s = 0; s < kS; ++s) {
+                    const int M_s = sub_m[s];
+                    const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
+                    if (!run_shared) {
+                        if (!check_cuda(cudaMemsetAsync(sc_moe_out[s], 0,
+                                                        static_cast<size_t>(M_s) * H * sizeof(float), stream_),
+                                        "tp2_lm zero moe_out", err_out)) return fail_tp2_lm();
+                        continue;
+                    }
+                    const uint8_t* p2_fp8 = sc_p2[s] + sc_l.act_fp8_off;
+                    const uint8_t* p2_sc  = sc_p2[s] + sc_l.act_scale_off;
+                    if ((I_shared & 63) == 0 && (H & 63) == 0 &&
+                        ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u)) {
+                        if (env_prefill_attn_opt() &&
+                            (((reinterpret_cast<uintptr_t>(p2_sc) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
+                               reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u)) {
+                            ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
+                                p2_fp8, p2_sc, lw.shared_w1.weight, lw.shared_w1.scale,
+                                lw.shared_w3.weight, lw.shared_w3.scale,
+                                d_shared_act_fp8_, d_shared_act_sc_, M_s, I_shared, H, stream_,
+                                /*allow_tma=*/true, 0, 0, d_sh_pair_buf_, d_sh_pair_ctr_);
+                        } else {
+                            dim3 sgrid((I_shared + 63) / 64, (M_s + 127) / 128);
+                            rt_shared_w1w3_swiglu_quant_kernel<<<sgrid, 256, 0, stream_>>>(
+                                p2_fp8, p2_sc, lw.shared_w1.weight, lw.shared_w1.scale,
+                                lw.shared_w3.weight, lw.shared_w3.scale,
+                                d_shared_act_fp8_, d_shared_act_sc_, M_s, I_shared, H);
+                        }
+                        if (!check_cuda(cudaGetLastError(), "tp2_lm shared w1w3", err_out) ||
+                            !check_cuda(launch_linear_fp8_prequant(
+                                    d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, sc_moe_out[s], false,
+                                    M_s, H, I_shared, 0, 0, stream_,
+                                    1, 0, 0, 0, 0, 0, nullptr, nullptr, false, /*force_prefill_kernels=*/true),
+                                    "tp2_lm shared w2", err_out)) {
+                            return fail_tp2_lm();
+                        }
+                    } else {
+                        return fail_tp2_lm();
+                    }
+                }
+
+                // Step 2b — ONE NVMe wave sweep across both 16K sub-chunks!
+                if (!check_cuda(cudaMemcpyAsync(
+                        d_tp2_hot_active_ptrs_, tp2_slot_table_host_->hot_slot_ptrs[L],
+                        static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*),
+                        cudaMemcpyHostToDevice, stream_), "tp2_lm copy hot ptrs", err_out)) {
+                    return fail_tp2_lm();
+                }
+                std::array<bool, kNumRoutedExperts> is_res{};
+                std::array<bool, kNumRoutedExperts> union_act{};
+                for (int e = 0; e < kNumRoutedExperts; ++e) {
+                    is_res[static_cast<size_t>(e)] = (tp2_slot_table_host_->hot_slot_ptrs[L][e] != nullptr);
+                }
+                for (int s = 0; s < kS; ++s) {
+                    const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
+                    const int32_t* p2_eids = reinterpret_cast<const int32_t*>(sc_p2[s] + sc_l.routed_eids_off);
+                    const float*   p2_rw   = reinterpret_cast<const float*>(sc_p2[s] + sc_l.routed_rw_off);
+                    if (!build_csr_for_buf(p2_eids, p2_rw, sub_m[s]) ||
+                        !check_cuda(cudaMemcpyAsync(h_tp2_pf_num_active_, d_num_active_, sizeof(int32_t),
+                                                    cudaMemcpyDeviceToHost, stream_), "tp2_lm copy n_act", err_out) ||
+                        !check_cuda(cudaMemcpyAsync(h_tp2_pf_active_exp_, d_active_exp_,
+                                                    static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t),
+                                                    cudaMemcpyDeviceToHost, stream_), "tp2_lm copy act_exp", err_out) ||
+                        !check_cuda(cudaStreamSynchronize(stream_), "tp2_lm sync act_exp", err_out)) {
+                        return fail_tp2_lm();
+                    }
+                    h_sub_n_act[static_cast<size_t>(s)] = std::clamp(*h_tp2_pf_num_active_, 0, kNumRoutedExperts);
+                    for (int ei = 0; ei < h_sub_n_act[static_cast<size_t>(s)]; ++ei) {
+                        const int e = h_tp2_pf_active_exp_[ei];
+                        h_sub_active_exp[static_cast<size_t>(s)][static_cast<size_t>(ei)] = e;
+                        if (e >= 0 && e < kNumRoutedExperts) union_act[static_cast<size_t>(e)] = true;
+                    }
+                }
+
+                const auto wave_plan = ds41::tp2_wave_lm::plan_ascending_eid_waves(
+                    is_res.data(), union_act.data(), static_cast<int>(tp2_prefill_bank_slots_),
+                    /*contiguous_bulk_cold=*/want_prestream);
+                if (!wave_plan.valid) return fail_tp2_lm();
+
+                if (wave_plan.all_hot) {
+                    drain_tp2_prestream();
+                    if (!start_next_layer_prestream(L + 1, /*dst_bank=*/0)) return fail_tp2_lm();
+                    for (int s = 0; s < kS; ++s) {
+                        const int n_act_s = h_sub_n_act[static_cast<size_t>(s)];
+                        if (n_act_s <= 0) continue;
+                        const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
+                        const uint8_t* p2_fp8  = sc_p2[s] + sc_l.act_fp8_off;
+                        const uint8_t* p2_sc   = sc_p2[s] + sc_l.act_scale_off;
+                        const int32_t* p2_eids = reinterpret_cast<const int32_t*>(sc_p2[s] + sc_l.routed_eids_off);
+                        const float*   p2_rw   = reinterpret_cast<const float*>(sc_p2[s] + sc_l.routed_rw_off);
+                        if (!build_csr_for_buf(p2_eids, p2_rw, sub_m[s])) return fail_tp2_lm();
+                        int32_t* const h_n_slot = h_tp2_pf_num_sub_ + s;
+                        *h_n_slot = n_act_s;
+                        if (!check_cuda(cudaMemsetAsync(d_tp2_work_ctrs_, 0, 4u * sizeof(uint32_t), stream_), "tp2_lm ah ctrs", err_out) ||
+                            !check_cuda(cudaMemcpyAsync(d_tp2_pf_num_sub_, h_n_slot, sizeof(int32_t),
+                                                        cudaMemcpyHostToDevice, stream_), "tp2_lm ah num", err_out) ||
+                            !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
+                                        p2_fp8, p2_sc, d_expert_rows_, d_pair_rw_,
+                                        d_expert_offs_, d_active_exp_, nullptr, d_tp2_pf_num_sub_,
+                                        d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_,
+                                        d_tp2_work_ctrs_, sub_m[s], H, sm_count_, stream_,
+                                        true, false, tp2_gpu_fault_dev_), "tp2_lm ah w1w3", err_out) ||
+                            !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
+                                        d_moe_act_fp8_, d_moe_act_sc_, d_expert_offs_, d_active_exp_, n_act_s,
+                                        d_tp2_hot_active_ptrs_, d_expert_rows_, d_pair_slot_,
+                                        run_shared ? sc_moe_out[s] : nullptr, sc_moe_out[s],
+                                        sub_m[s], H, sm_count_, stream_,
+                                        true, false, tp2_gpu_fault_dev_), "tp2_lm ah w2", err_out)) {
+                            return fail_tp2_lm();
+                        }
+                    }
+                } else {
+                    const int num_waves = static_cast<int>(wave_plan.waves.size());
+                    bool adopt_prestream = false;
+                    int  wave_start_bank = 0;
+                    if (tp2_pf_prestream_valid_ && tp2_pf_prestream_layer_ == L) {
+                        if (ds41::tp2_wave_lm::prestream_matches_cold_eids(
+                                tp2_pf_prestream_handle_.eids, wave_plan.waves[0].cold_eids)) {
+                            adopt_prestream = true;
+                            wave_start_bank = tp2_pf_prestream_bank_ & 1;
+                        } else {
+                            drain_tp2_prestream();
+                        }
+                    } else if (tp2_pf_prestream_valid_) {
+                        drain_tp2_prestream();
+                    }
+
+                    std::array<ds41::tp2::PrefillBankHandle, 2> bank_h{};
+                    struct LmBankDrainGuard {
+                        ds41::tp2::PrefillColdBankController* ctrl;
+                        std::array<ds41::tp2::PrefillBankHandle, 2>* handles;
+                        ~LmBankDrainGuard() {
+                            if (!ctrl || !handles) return;
+                            for (auto& h : *handles) {
+                                if (h.in_flight) (void)ctrl->finish_chunk_async(h);
+                            }
+                        }
+                    } lm_drain_guard{&tp2_prefill_ctrl_, &bank_h};
+
+                    if (adopt_prestream) {
+                        bank_h[static_cast<size_t>(wave_start_bank)] = std::move(tp2_pf_prestream_handle_);
+                        tp2_pf_prestream_valid_  = false;
+                        tp2_pf_prestream_layer_  = -1;
+                        tp2_pf_prestream_bank_   = 0;
+                        tp2_pf_prestream_handle_ = ds41::tp2::PrefillBankHandle{};
+                    } else if (!wave_plan.waves[0].cold_eids.empty()) {
+                        std::vector<uint16_t> w0_lba = wave_plan.waves[0].cold_eids;
+                        sort_eids_lba(L, w0_lba);
+                        if (!check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[wave_start_bank]),
+                                        "tp2_lm wait w0 ev", err_out)) return fail_tp2_lm();
+                        if (!tp2_prefill_ctrl_.start_eids_async(
+                                static_cast<uint32_t>(L), w0_lba.data(),
+                                static_cast<uint32_t>(w0_lba.size()),
+                                static_cast<uint32_t>(wave_start_bank), bank_h[static_cast<size_t>(wave_start_bank)])) {
+                            poison_on_tp2_fault();
+                            return fail_tp2_lm();
+                        }
+                    }
+
+                    for (int wi = 0; wi < num_waves; ++wi) {
+                        const auto& wave = wave_plan.waves[static_cast<size_t>(wi)];
+                        const int cur_bank  = wave_start_bank ^ (wi & 1);
+                        const int next_bank = cur_bank ^ 1;
+                        if (!tp2_prefill_ctrl_.finish_chunk_async(bank_h[static_cast<size_t>(cur_bank)])) {
+                            poison_on_tp2_fault();
+                            return fail_tp2_lm();
+                        }
+                        if (wi + 1 < num_waves) {
+                            const auto& nw = wave_plan.waves[static_cast<size_t>(wi + 1)];
+                            if (!nw.cold_eids.empty()) {
+                                if (wi >= 1 && !check_cuda(cudaEventSynchronize(tp2_pf_bank_ev_[next_bank]),
+                                                           "tp2_lm wait next ev", err_out)) return fail_tp2_lm();
+                                std::vector<uint16_t> wn_lba = nw.cold_eids;
+                                sort_eids_lba(L, wn_lba);
+                                if (!tp2_prefill_ctrl_.start_eids_async(
+                                        static_cast<uint32_t>(L), wn_lba.data(),
+                                        static_cast<uint32_t>(wn_lba.size()),
+                                        static_cast<uint32_t>(next_bank), bank_h[static_cast<size_t>(next_bank)])) {
+                                    poison_on_tp2_fault();
+                                    return fail_tp2_lm();
+                                }
+                            }
+                        } else if (!start_next_layer_prestream(L + 1, next_bank)) {
+                            return fail_tp2_lm();
+                        }
+
+                        cold_bank_ptrs.fill(nullptr);
+                        for (uint16_t e : wave.active_cold_eids) {
+                            const uint8_t* ptr = tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(cur_bank), e);
+                            if (!ptr) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                            cold_bank_ptrs[static_cast<size_t>(e)] = ptr;
+                        }
+                        if (!ds41::tp2_wave_lm::build_wave_effective_ptrs(
+                                wave, tp2_slot_table_host_->hot_slot_ptrs[L], cold_bank_ptrs.data(), eff_ptrs)) {
+                            poison_on_tp2_fault();
+                            return fail_tp2_lm();
+                        }
+                        const uint8_t** const d_b_ptrs = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(cur_bank) * kNumRoutedExperts;
+                        int32_t* const d_b_num         = d_tp2_pf_num_sub_ + cur_bank;
+                        uint32_t* const d_b_ctrs       = d_tp2_work_ctrs_ + 4u * (1u + static_cast<size_t>(cur_bank));
+                        if (!check_cuda(cudaMemcpyAsync(d_b_ptrs, eff_ptrs.slot_bases.data(),
+                                                        static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*),
+                                                        cudaMemcpyHostToDevice, stream_), "tp2_lm eff_ptrs", err_out)) {
+                            return fail_tp2_lm();
+                        }
+
+                        for (int s = 0; s < kS; ++s) {
+                            const auto sl = ds41::tp2_wave_lm::find_wave_csr_slice(
+                                h_sub_active_exp[static_cast<size_t>(s)].data(),
+                                h_sub_n_act[static_cast<size_t>(s)], wave.e_lo, wave.e_hi);
+                            if (!sl.valid) { poison_on_tp2_fault(); return fail_tp2_lm(); }
+                            if (sl.ei_count <= 0) continue;
+                            const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
+                            const uint8_t* p2_fp8  = sc_p2[s] + sc_l.act_fp8_off;
+                            const uint8_t* p2_sc   = sc_p2[s] + sc_l.act_scale_off;
+                            const int32_t* p2_eids = reinterpret_cast<const int32_t*>(sc_p2[s] + sc_l.routed_eids_off);
+                            const float*   p2_rw   = reinterpret_cast<const float*>(sc_p2[s] + sc_l.routed_rw_off);
+                            if (!build_csr_for_buf(p2_eids, p2_rw, sub_m[s])) return fail_tp2_lm();
+                            int32_t* const h_n_slot = h_tp2_pf_num_sub_ + 2 * (cur_bank & 1) + s;
+                            *h_n_slot = sl.ei_count;
+                            if (!check_cuda(cudaMemsetAsync(d_b_ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2_lm ctrs", err_out) ||
+                                !check_cuda(cudaMemcpyAsync(d_b_num, h_n_slot, sizeof(int32_t),
+                                                            cudaMemcpyHostToDevice, stream_), "tp2_lm num", err_out) ||
+                                !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
+                                            p2_fp8, p2_sc, d_expert_rows_, d_pair_rw_,
+                                            d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin,
+                                            nullptr, d_b_num,
+                                            d_b_ptrs, d_moe_act_fp8_, d_moe_act_sc_,
+                                            d_b_ctrs, sub_m[s], H, sm_count_, stream_,
+                                            true, true, tp2_gpu_fault_dev_), "tp2_lm w1w3", err_out) ||
+                                !check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
+                                            d_moe_act_fp8_, d_moe_act_sc_,
+                                            d_expert_offs_ + sl.ei_begin, d_active_exp_ + sl.ei_begin, sl.ei_count,
+                                            d_b_ptrs, d_expert_rows_, d_pair_slot_,
+                                            run_shared ? sc_moe_out[s] : nullptr, sc_moe_out[s],
+                                            sub_m[s], H, sm_count_, stream_,
+                                            true, true, tp2_gpu_fault_dev_), "tp2_lm w2 accum", err_out)) {
+                                return fail_tp2_lm();
+                            }
+                        }
+                        if (!check_cuda(cudaEventRecord(tp2_pf_bank_ev_[cur_bank], stream_),
+                                        "tp2_lm record bank_ev", err_out)) return fail_tp2_lm();
+                    }
+                }
+
+                // Step 2c — Lockstep SP ReduceScatter + mHC-post across s = 0..S-1!
+                for (int s = 0; s < kS; ++s) {
+                    const int M_s    = sub_m[s];
+                    const int M_sp_s = sub_sp[s];
+                    const int M_pad  = sp_pad(M_s);
+                    if (M_pad > M_s) {
+                        if (!check_cuda(cudaMemsetAsync(
+                                sc_moe_out[s] + static_cast<size_t>(M_s) * H, 0,
+                                static_cast<size_t>(M_pad - M_s) * H * sizeof(float), stream_),
+                                "tp2_lm pad rs", err_out)) return fail_tp2_lm();
+                    }
+                    if (!run_sp_reducescatter_f32_to_bf16(
+                            sc_moe_out[s], d_sub_out_bf16_, static_cast<size_t>(M_pad) * H, stream_, err_out)) {
+                        return fail_tp2_lm();
+                    }
+                    if (M_sp_s > 0) {
+                        rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, M_sp_s), 256, 0, stream_>>>(
+                            sc_h4[s], d_sub_out_bf16_, sc_post[s], sc_comb[s], d_h4_b_, M_sp_s, H);
+                        if (!check_cuda(cudaMemcpyAsync(
+                                sc_h4[s], d_h4_b_,
+                                static_cast<size_t>(M_sp_s) * H4 * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_), "tp2_lm ffn post copy", err_out)) {
+                            return fail_tp2_lm();
+                        }
+                    }
+                }
+            } // end L = 0..19
+
+            // Post-L19 exit: always write L20 KV for Chunk 0 (s = 0).
+            const LayerWeights& lw20 = weights_->layer(20);
+            {
+                if (!upload_sub_meta(0)) return fail_tp2_lm();
+                if (sub_sp[0] > 0) {
+                    rt_mhc_pre_mix_rmsnorm_kernel<<<sub_sp[0], 256, 0, stream_>>>(
+                        sc_h4[0], sc_pm_a[0], lw20.attn_norm.data, lw20.attn_norm.dtype,
+                        d_x_norm_ + sub_sp_ro[0] * H, sub_sp[0], H, kRmsNormEps);
+                }
+                if (!run_kv_source_write(20, slot_ids, positions, M1, d_x_norm_, err_out, /*sp_active=*/true)) {
+                    return fail_tp2_lm();
+                }
+            }
+
+            if (c1_early_exit) {
+                drain_tp2_prestream();
+                if (!upload_sub_meta(1)) return fail_tp2_lm();
+                if (sub_sp[1] > 0) {
+                    rt_mhc_pre_mix_rmsnorm_kernel<<<sub_sp[1], 256, 0, stream_>>>(
+                        sc_h4[1], sc_pm_a[1], lw20.attn_norm.data, lw20.attn_norm.dtype,
+                        d_x_norm_ + sub_sp_ro[1] * H, sub_sp[1], H, kRmsNormEps);
+                }
+                if (!run_kv_source_write(20, slot_ids + M1, positions + M1, M2, d_x_norm_, err_out, /*sp_active=*/true)) {
+                    return fail_tp2_lm();
+                }
+                if (!rejoin_aux_stream_checked(err_out, "tp2_lm aux join") ||
+                    !check_cuda(cudaStreamSynchronize(stream_), "sync tp2_lm", err_out)) {
+                    return fail_tp2_lm();
+                }
+                if (tp2_is_faulted()) {
+                    if (comm_.ring_fault_host) __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+                    if (comm_.poison_ring) comm_.poison_ring();
+                    if (err_out) *err_out = "TP=2 NVMe fault latched during TP=2 Layer-Major";
+                    return fail_tp2_lm();
+                }
+                if (comm_.check_fault && !comm_.check_fault()) {
+                    if (err_out) *err_out = "TP=2 ring fault detected after TP=2 Layer-Major";
+                    return fail_tp2_lm();
+                }
+                dspark_last_batch_m_ = 0;
+                sync_dspark_slot_state(slot_ids[0]);
+                if (positions[M_pair - 1] + 1 > kv_pool_.slot_seq_len(slot_ids[0])) {
+                    kv_pool_.set_slot_seq_len(slot_ids[0], positions[M_pair - 1] + 1);
+                }
+                kv_pool_.disarm_completed_resume_redirects();
+                paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kBothEarlyExit;
+                return true;
+            }
+
+            // Chunk 1 continues to L20..L39 + CED + LM head: stage through d_h4_b_/d_pre_mix_b_ (zero overlap UB!),
+            // AllGather into replicated [0..M2), set dedicated tp2_lm_handoff_l20_active_ (Trap 7!), and hand off.
+            const size_t c1_h4_slice_b = static_cast<size_t>(sub_sp[1]) * H4 * sizeof(__nv_bfloat16);
+            const size_t c1_pm_slice_b = static_cast<size_t>(sub_sp[1]) * kHcMult * sizeof(float);
+            if (sub_sp[1] > 0) {
+                if (!check_cuda(cudaMemcpyAsync(d_h4_b_, sc_h4[1], c1_h4_slice_b, cudaMemcpyDeviceToDevice, stream_),
+                                "tp2_lm handoff h4 stage", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_pre_mix_b_, sc_pm_a[1], c1_pm_slice_b, cudaMemcpyDeviceToDevice, stream_),
+                                "tp2_lm handoff pm stage", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_h4_a_ + sub_sp_ro[1] * H4, d_h4_b_, c1_h4_slice_b, cudaMemcpyDeviceToDevice, stream_),
+                                "tp2_lm handoff h4 dst", err_out) ||
+                    !check_cuda(cudaMemcpyAsync(d_pre_mix_a_ + sub_sp_ro[1] * kHcMult, d_pre_mix_b_, c1_pm_slice_b, cudaMemcpyDeviceToDevice, stream_),
+                                "tp2_lm handoff pm dst", err_out)) {
+                    return fail_tp2_lm();
+                }
+            }
+            if (!run_sp_allgather_bytes(
+                    d_h4_a_ + sub_sp_ro[1] * H4, d_h4_a_,
+                    static_cast<size_t>(sub_sp_stride[1]) * H4 * sizeof(__nv_bfloat16), stream_, err_out) ||
+                !run_sp_allgather_bytes(
+                    d_pre_mix_a_ + sub_sp_ro[1] * kHcMult, d_pre_mix_a_,
+                    static_cast<size_t>(sub_sp_stride[1]) * kHcMult * sizeof(float), stream_, err_out)) {
+                return fail_tp2_lm();
+            }
+            tp2_lm_handoff_l20_active_ = true;
+            if (!forward_tokens(
+                    slot_ids + M1, token_ids + M1, positions + M1, M2,
+                    sample_params ? (sample_params + M1) : nullptr, out,
+                    nullptr, nullptr, err_out, prompt_total_len)) {
+                return fail_tp2_lm();
+            }
+            drain_tp2_prestream();
+            paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kChunk1Handoff;
+            return true;
         }
+        reject_if(true, "tp2_offload_active");
 #else
         reject_if(true, "tp2_offload_active");
 #endif

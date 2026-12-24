@@ -672,10 +672,15 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     explicit_vpath = vp_env;
                 }
                 const bool vis_tp_req = ds41::vision_tp::env_vision_tp();
+                const bool vis_sec_skipped =
+                    (eng->vmm_loader.skip_section_mask() &
+                     (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u;
                 std::string layout_err;
                 const ds41::vision_tp::VisionWeightLayout pack_vis_layout =
                     explicit_vpath.empty()
-                        ? ds41::vision::detect_pack_vision_layout(eng->vmm_loader, &layout_err)
+                        ? (vis_sec_skipped
+                               ? ds41::vision::detect_pack_vision_layout_metadata(eng->vmm_loader, &layout_err)
+                               : ds41::vision::detect_pack_vision_layout(eng->vmm_loader, &layout_err))
                         : ds41::vision_tp::VisionWeightLayout::None;
                 const bool pack_is_sharded =
                     (pack_vis_layout == ds41::vision_tp::VisionWeightLayout::ShardedTp4);
@@ -748,6 +753,51 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                 cfg->rank, explicit_vpath.c_str(), vis_tp_rank, vis_tp_size,
                                 static_cast<double>(eng->vision_encoder.weights().slab_bytes) / (1024.0 * 1024.0));
                         }
+                    } else if (vis_sec_skipped &&
+                               pack_vis_layout == ds41::vision_tp::VisionWeightLayout::Replicated &&
+                               !eng->vision_tp_enabled) {
+                        const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
+                        auto* vmgr = (vhooks && vhooks->get_manager_for_owner)
+                            ? vhooks->get_manager_for_owner(eng.get())
+                            : nullptr;
+                        if (!vmgr || vmgr->num_tensors() != ds41::vision::VisionConfig1214::kExpectedTensors ||
+                            cfg->world_size != 2u) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] rank=%u FATAL: SEC_VISION_VIT skipped for lazy offload but manager unavailable/invalid "
+                                "(mgr=%p tensors=%zu world=%u)\n",
+                                cfg->rank, static_cast<const void*>(vmgr),
+                                vmgr ? vmgr->num_tensors() : 0u, cfg->world_size);
+                            return DS41_ERR_INTERNAL;
+                        }
+                        eng->vision_offload_lazy = true;
+                        eng->vision_idle_unload_sec = ::ds41::vision_offload::env_vision_idle_unload_sec();
+                        eng->vision_resident_flag.store(false, std::memory_order_release);
+                        if (eng->vision_idle_unload_sec > 0u) {
+                            eng->vision_idle_stop = false;
+                            ds41_engine_t* raw_eng = eng.get();
+                            eng->vision_idle_thread = std::thread([raw_eng]() {
+                                std::unique_lock<std::mutex> ilk(raw_eng->vision_idle_mu);
+                                while (!raw_eng->vision_idle_stop) {
+                                    raw_eng->vision_idle_cv.wait_for(
+                                        ilk, std::chrono::seconds(1),
+                                        [raw_eng]() { return raw_eng->vision_idle_stop; });
+                                    if (raw_eng->vision_idle_stop) break;
+                                    if (!raw_eng->vision_resident_flag.load(std::memory_order_relaxed)) continue;
+                                    ilk.unlock();
+                                    {
+                                        std::unique_lock<std::mutex> elk(raw_eng->mu, std::try_to_lock);
+                                        if (elk.owns_lock()) {
+                                            (void)maybe_service_vision_offload_idle_locked(raw_eng);
+                                        }
+                                    }
+                                    ilk.lock();
+                                }
+                            });
+                        }
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u lazy native 1214 vision offload ARMED from '%s' "
+                            "(0.00 MiB weights + 0.00 MiB workspace at boot; SHA-256 on-demand reload, idle_unload=%us)\n",
+                            cfg->rank, cfg->pack_path, eng->vision_idle_unload_sec);
                     } else if (eng->vision_encoder.init_from_pack(eng->vmm_loader, &verr, vis_tp_rank, vis_tp_size)) {
                         vis_ok = true;
                         std::fprintf(stderr,
@@ -772,16 +822,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             }
                         }
                     }
-                    if (!vis_ok || !eng->vision_encoder.reserve_max_workspace(&verr)) {
+                    if (!eng->vision_offload_lazy) {
+                        if (!vis_ok || !eng->vision_encoder.reserve_max_workspace(&verr)) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] rank=%u FATAL: --vision requested but vision tower init/reserve failed: %s\n",
+                                cfg->rank, verr.c_str());
+                            return DS41_ERR_INTERNAL;
+                        }
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=%u FATAL: --vision requested but vision tower init/reserve failed: %s\n",
-                            cfg->rank, verr.c_str());
-                        return DS41_ERR_INTERNAL;
+                            "[ds41_engine] rank=%u reserved vision encoder workspace+stage (tp=%u/%u, %.2f MiB VRAM) before Engram sizing\n",
+                            cfg->rank, vis_tp_rank, vis_tp_size,
+                            static_cast<double>(eng->vision_encoder.reserved_workspace_bytes()) / (1024.0 * 1024.0));
                     }
-                    std::fprintf(stderr,
-                        "[ds41_engine] rank=%u reserved vision encoder workspace+stage (tp=%u/%u, %.2f MiB VRAM) before Engram sizing\n",
-                        cfg->rank, vis_tp_rank, vis_tp_size,
-                        static_cast<double>(eng->vision_encoder.reserved_workspace_bytes()) / (1024.0 * 1024.0));
                 }
             }
 
@@ -923,8 +975,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const long v = std::strtol(mk_e, nullptr, 10);
                     dk_cfg.min_k_low_c = static_cast<uint32_t>(std::clamp<long>(v, 0, ds41::runtime::kMaxSpecK));
                 }
-                const uint32_t rt_avg_cap = ds41::runtime::tp2_stage_a::resolve_tp2_avg_cap(
-                    std::getenv("DS41_TP2_AVG_CAP"));
+                const uint32_t rt_avg_cap = eng->tp4_runtime.tp2_resolved_avg_cap();
                 const uint32_t rt_min_cap = eng->tp4_runtime.tp2_min_layer_cap();
                 if (rt_avg_cap > 0u) {
                     dk_cfg.avg_resident_cap = rt_avg_cap;
@@ -1948,6 +1999,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
 void ds41_engine_destroy(ds41_engine_t* engine) {
     if (!engine) return;
+    // Stop and join lazy vision idle-unload watcher FIRST (before any teardown or quarantine return).
+    try {
+        {
+            std::lock_guard<std::mutex> ilk(engine->vision_idle_mu);
+            engine->vision_idle_stop = true;
+        }
+        engine->vision_idle_cv.notify_all();
+        if (engine->vision_idle_thread.joinable()) {
+            engine->vision_idle_thread.join();
+        }
+    } catch (...) {
+    }
     engine->log_w4_prune_stats("shutdown");
     engine->log_c1_spec_stats("shutdown");
     // Pass 16B: Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
@@ -2056,13 +2119,13 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         return;
     }
     try {
+        engine->reqs.clear();
+        engine->vision_jobs.clear();
+        engine->vision_encoder.release();
         if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks();
             vhooks && vhooks->detach_owner) {
             vhooks->detach_owner(engine);
         }
-        engine->reqs.clear();
-        engine->vision_jobs.clear();
-        engine->vision_encoder.release();
         engine->worker_vis_slab.reset();
         engine->worker_vis_rx_comp.reset();
         engine->tp4_weights.release();
@@ -2077,10 +2140,11 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     if (!engine || !out_info) return DS41_ERR_INVALID_ARG;
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
+    const bool vis_ready_or_lazy = engine->vision_encoder.is_ready() || engine->vision_offload_lazy;
     const bool vis_cap = engine->vision_enabled &&
                          (!engine->use_tp4_runtime ||
                           (engine->cfg.rank != 0 && !engine->vision_tp_enabled) ||
-                          engine->vision_encoder.is_ready());
+                          vis_ready_or_lazy);
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
@@ -2106,7 +2170,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                : DS41_GLP_HOOK_POST_LAYER_RESIDUAL);
     out_info->vision_active = vis_cap ? 1u : 0u;
     out_info->vision_weights_zero_copy =
-        (vis_cap && engine->use_tp4_runtime &&
+        (vis_cap && engine->use_tp4_runtime && !engine->vision_offload_lazy &&
          (engine->cfg.rank == 0 || engine->vision_tp_enabled || engine->vision_dp_enabled) &&
          engine->vision_encoder.weights().zero_copy)
             ? 1u
@@ -2145,7 +2209,8 @@ static ds41_status_t ds41_engine_submit_internal(
         return DS41_ERR_INVALID_ARG;
     }
     if (has_vision) {
-        if (!engine->vision_enabled || (engine->use_tp4_runtime && !engine->vision_encoder.is_ready())) {
+        if (!engine->vision_enabled ||
+            (engine->use_tp4_runtime && !engine->vision_encoder.is_ready() && !engine->vision_offload_lazy)) {
             std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: vision is disabled or not ready (start with --vision)\n",
                          static_cast<unsigned long long>(params->request_id));
             return DS41_ERR_INVALID_ARG;
@@ -2310,7 +2375,27 @@ static ds41_status_t ds41_engine_submit_internal(
                 const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
                 // Budget GPU slab + 2x host staging + TCP sync buffer + 64 MiB headroom
                 const size_t total_staging_bytes = vis_slab_bytes * 4u;
-                const size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
+                size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
+                if (engine->vision_offload_lazy && !engine->vision_encoder.is_ready()) {
+                    bool needs_encode = false;
+                    ds41::vision::VisionGrid1214 max_enc_grid{};
+                    uint64_t max_enc_patches = 0u;
+                    for (size_t i = 0u; i < num_images; ++i) {
+                        const auto& im = images[i];
+                        const bool verify = im.features_bf16 && im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
+                        if (image_needed(i, start) && (!im.features_bf16 || verify)) {
+                            needs_encode = true;
+                            const ds41::vision::VisionGrid1214 g{im.n_vit_h, im.n_vit_w};
+                            if (g.valid() && g.num_patches() > max_enc_patches) {
+                                max_enc_patches = g.num_patches();
+                                max_enc_grid = g;
+                            }
+                        }
+                    }
+                    if (needs_encode) {
+                        need_mib += vision_reload_need_mib(engine, max_enc_grid);
+                    }
+                }
                 if (avail_mib < floor_mib + need_mib) {
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
@@ -3046,8 +3131,10 @@ static ds41_status_t ds41_engine_submit_internal(
                         d2h_jobs.push_back(std::move(dj));
                     }
                 }
+                VisionOffloadPinGuard vis_offload_pin;
                 auto quarantine_vis_sync_loss = [&]() noexcept {
                     vis_sync_lost = true;
+                    vis_offload_pin.disarm_for_quarantine();
                     engine->fatal_faulted = true;
                     engine->terminal_fault = true;
                     engine->tp4_runtime.mark_teardown_quarantined();
@@ -3238,12 +3325,21 @@ static ds41_status_t ds41_engine_submit_internal(
                             return sync_vis_before_fail(DS41_ERR_INTERNAL);
                         }
                         engine->cluster.note_collective_sync();
-                    } else if (!engine->vision_encoder.encode_span_from_host_patches(
-                            staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
-                        std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
-                        const ds41_status_t vst = engine->vision_encoder.last_alloc_oom()
-                            ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
-                        return sync_vis_before_fail(vst);
+                    } else {
+                        ds41_status_t vst = DS41_OK;
+                        if (!acquire_vision_offload_locked(
+                                engine, vis_offload_pin, vision_grid_extra_need_mib(grid), &vst, &enc_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl lazy vision reload image[%zu] failed: %s\n",
+                                         i, enc_err.c_str());
+                            return sync_vis_before_fail(vst);
+                        }
+                        if (!engine->vision_encoder.encode_span_from_host_patches(
+                                staged_patches, grid, dst, vs, ds41::vision::VisionConfig1214{}, &enc_err)) {
+                            std::fprintf(stderr, "[ds41_engine] submit_vl encode image[%zu] failed: %s\n", i, enc_err.c_str());
+                            const ds41_status_t est = engine->vision_encoder.last_alloc_oom()
+                                ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL;
+                            return sync_vis_before_fail(est);
+                        }
                     }
                     im.result = DS41_IMAGE_ENCODED;
                     if (im.features_out || verify) {
@@ -3304,6 +3400,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     return DS41_ERR_INTERNAL;
                 }
                 vs_guard.armed = false;
+                vis_offload_pin.release();
                 if (async_vis_admit) {
                     for (const auto& dj : d2h_jobs) {
                         const uint16_t* actual = dj.d2h_stage.get();
@@ -3923,7 +4020,8 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         if (engine_has_terminal_fault(engine)) return DS41_ERR_INTERNAL;
-        if (!engine->vision_async_enabled || engine->cfg.rank != 0 || !engine->vision_encoder.is_ready()) {
+        if (!engine->vision_async_enabled || engine->cfg.rank != 0 ||
+            (!engine->vision_encoder.is_ready() && !engine->vision_offload_lazy)) {
             return DS41_ERR_INVALID_ARG;
         }
         ds41::vision_job::Request q{};
@@ -3932,6 +4030,18 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
         q.n_vit_w = req->n_vit_w;
         q.deadline_ms = req->deadline_ms;
         const ds41::vision_job::MemoryView mem = vision_memory_view(engine);
+        const ds41::vision::VisionGrid1214 vgrid{q.n_vit_h, q.n_vit_w};
+        const size_t reload_mib = vgrid.valid() ? vision_reload_need_mib(engine, vgrid) : 0u;
+        if (reload_mib > 0u && mem.known) {
+            const size_t job_mib = (ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) + 1048575u) / 1048576u;
+            if (mem.avail_mib < mem.floor_mib + job_mib + reload_mib) {
+                std::fprintf(stderr,
+                    "[ds41_engine] vision job rejected: grid=%ux%u needs %zu+%zu MiB (with lazy reload), MemAvailable=%llu MiB, floor=%llu MiB\n",
+                    q.n_vit_h, q.n_vit_w, job_mib, reload_mib,
+                    static_cast<unsigned long long>(mem.avail_mib), static_cast<unsigned long long>(mem.floor_mib));
+                return DS41_ERR_OOM_FLOOR;
+            }
+        }
         const ds41_status_t st = engine->vision_jobs.begin(
             q, mem, ds41::vision_job::Clock::now(),
             [&](uint16_t* dst, size_t n) { // as the first step of the encoder, see DS41_VISION_DP
@@ -4298,6 +4408,7 @@ ds41_status_t ds41_engine_step_early(
                 abort_cluster_fatal_locked(engine);
                 return DS41_ERR_INTERNAL;
             }
+            (void)maybe_service_vision_offload_idle_locked(engine);
             engine->step_committed_mutation = false;
             pub_fail_guard.ok = true;
             return DS41_OK;
@@ -4399,6 +4510,7 @@ ds41_status_t ds41_engine_step_early(
                 engine->pending_out[tok.request_id].push_back(tok);
             }
         }
+        (void)maybe_service_vision_offload_idle_locked(engine);
         engine->step_committed_mutation = false;
         pub_fail_guard.ok = true;
         return DS41_OK;

@@ -354,9 +354,9 @@ void test_wqb_full() {
 // DS41_DSPARK_WAIT_L2PF.
 void test_dspark_wait() {
     namespace dw = ds41::dspark_wait_l2pf;
-    // Unset: three ranks only. An explicit value wins on every cluster, a malformed one is off.
-    for (const char* v : {(const char*)nullptr, ""}) CHECK(dw::enabled(v, 3) && !dw::enabled(v, 4) && !dw::enabled(v, 1));
-    for (int world : {3, 4}) {
+    // Unset: two or three ranks only. An explicit value wins on every cluster, a malformed one is off.
+    for (const char* v : {(const char*)nullptr, ""}) CHECK(dw::enabled(v, 2) && dw::enabled(v, 3) && !dw::enabled(v, 4) && !dw::enabled(v, 1));
+    for (int world : {2, 3, 4}) {
         CHECK(dw::enabled("1", world) && dw::enabled("on", world));
         CHECK(!dw::enabled("0", world) && !dw::enabled("off", world) && !dw::enabled("2", world));
     }

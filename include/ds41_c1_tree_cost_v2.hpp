@@ -315,6 +315,9 @@ struct TreeCostV2Config {
             for (int m = 1; m <= kMaxM; ++m) {
                 out.step_ms[m] = s.step(kDefaultStepMs[m], kDefaultStepMs[1]);
             }
+            if (out.k8_unlocked) {
+                out.step_ms[9] = out.step_ms[8] * tp3_cost::kM9OverM8;
+            }
         }
         if (!out.has_explicit_sibling_ms) {
             out.sibling_ms = kDefaultSiblingMs * s.expert;
