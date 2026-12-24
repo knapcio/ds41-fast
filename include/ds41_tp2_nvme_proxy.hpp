@@ -120,6 +120,7 @@ enum DoorbellFlags : uint32_t {
     DOORBELL_FLAG_SCRATCH_SUBPASS  = kTp2DoorbellFlagScratchSubpass,
     DOORBELL_FLAG_LRU_ONLY         = kTp2DoorbellFlagLruOnly,
     DOORBELL_FLAG_ROLE_MAJOR_SPLIT = kTp2DoorbellFlagRoleMajorSplit,
+    DOORBELL_FLAG_EARLY_PROMOTE    = kTp2DoorbellFlagEarlyPromote,
 };
 
 using PromotionRecord  = Tp2PromotionRecord;
@@ -1397,6 +1398,27 @@ private:
                       });
         }
 
+        // The promotion records of this request. The GPU is done with those of the last one (see the wait above).
+        uint32_t n_promos = 0u;
+        for (uint32_t i = 0u; mode_a && i < nm; ++i) {
+            const auto& adm = res.admissions[i];
+            if (adm.ram_slot == kNotResident || n_promos >= kMaxInlinePromotions) continue;
+            Tp2PromotionRecord pr{};
+            pr.layer            = layer;
+            pr.expert_id        = adm.expert_id;
+            pr.staging_slot     = st_slots[i];
+            pr.resident_slot_id = adm.ram_slot;
+            pr.victim_eid       = adm.victim_eid;
+            pr.src_staging_ptr  = dst_ptrs[i];
+            pr.dst_resident_ptr = backing_.resident_slot_ptr(layer, static_cast<uint32_t>(adm.ram_slot));
+            doorbell_->out_promotions[n_promos++] = pr;
+        }
+        // DS41_TP2_EARLY_PROMOTE: from the moment W13 is published, the GPU writes the W13 half of these resident slots.
+        // It reads the records only behind `w13_done_seq`, whose release makes them visible.
+        const bool early_promote = mode_a && role_major_ && (req_slot.flags & DOORBELL_FLAG_EARLY_PROMOTE) != 0u;
+        doorbell_->out_num_promotions = n_promos;
+        if (early_promote) doorbell_->early_promo_seq = req_seq;
+
         bool io_ok = true;
         // Helper publishing staging/direct pointers for all cold misses (called right after W13 lands
         // in Role-Major pipelined mode so GPU can read W1/W3/S1/S3 while W2 streams!).
@@ -1482,7 +1504,10 @@ private:
                     slot_table_->clear_entry(layer, res.admissions[i].expert_id);
                 }
             }
-            if (mode_a) {
+            if (mode_a && early_promote && w13_published) {
+                // The victims' slots may already hold W13 of the experts that were to replace them.
+                cache_->abort_reservation_invalidate_victims(res);
+            } else if (mode_a) {
                 cache_->abort_reservation(res);
                 // Re-publish any victims we optimistically cleared since cudaMalloc slots are intact
                 for (const auto& adm : res.admissions) {
@@ -1506,7 +1531,6 @@ private:
 
         (void)cache_->commit_reservation(res);
 
-        uint32_t n_promos = 0u;
         bool used_staging = false;
         for (uint32_t i = 0u; i < nm; ++i) {
             const auto& adm = res.admissions[i];
@@ -1527,17 +1551,6 @@ private:
                 }
                 if (slot_table_) {
                     slot_table_->publish(layer, adm.expert_id, dst_ptrs[i], adm.ram_slot);
-                }
-                if (adm.ram_slot != kNotResident && n_promos < kMaxInlinePromotions) {
-                    Tp2PromotionRecord pr{};
-                    pr.layer            = layer;
-                    pr.expert_id        = adm.expert_id;
-                    pr.staging_slot     = st_slots[i];
-                    pr.resident_slot_id = adm.ram_slot;
-                    pr.victim_eid       = adm.victim_eid;
-                    pr.src_staging_ptr  = dst_ptrs[i];
-                    pr.dst_resident_ptr = backing_.resident_slot_ptr(layer, static_cast<uint32_t>(adm.ram_slot));
-                    doorbell_->out_promotions[n_promos++] = pr;
                 }
             } else {
                 // Mode B: direct-to-VMM resident slot (or transient staging fallback when kNotResident).
@@ -1560,7 +1573,6 @@ private:
             }
         }
 
-        doorbell_->out_num_promotions = n_promos;
         doorbell_->out_cold_served    = nm;
         doorbell_->out_probation_hits = prob_hits;
         doorbell_->out_promo_seq      = req_seq;

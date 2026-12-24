@@ -375,6 +375,14 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }
+        const bool is_mode_a =
+            (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
+        const auto promo_cfg = ds41::tp2_split_moe::plan_tp2_promote_launch(
+            is_mode_a,
+            s_aux_ != nullptr,
+            tp2_promo_ev_[0] != nullptr && tp2_promo_ev_[1] != nullptr);
+        // DS41_TP2_EARLY_PROMOTE: the W13 half of the promotions, while W2 is still on its way from the drive.
+        const bool early_promote = (doorbell_flags & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u;
         if ((doorbell_flags & ds41::tp2::kTp2DoorbellFlagRoleMajorSplit) != 0u) {
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_b_cold_pipelined(
                     d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
@@ -382,7 +390,9 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
-                    d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
+                    d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
+                    {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(offload_spec.slot_bytes),
+                     early_promote ? promo_cfg.grid_ctas : 0}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }
@@ -411,12 +421,6 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         // `hot_slot_ptrs`/`hot_slot_ids`, and folds both dead-scratch L2 discards (`d_moe_act_fp8_`
         // + `d_moe_act_sc_`, saving 2 launches/layer = 80 launches/step!). In Mode A, overlap the
         // epilogue on `s_aux_` concurrently with `canonical_combine_f32` (intra-layer fork/join).
-        const bool is_mode_a =
-            (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
-        const auto promo_cfg = ds41::tp2_split_moe::plan_tp2_promote_launch(
-            is_mode_a,
-            s_aux_ != nullptr,
-            tp2_promo_ev_[0] != nullptr && tp2_promo_ev_[1] != nullptr);
         const size_t dead_act_bytes = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank);
         const size_t dead_sc_bytes  = static_cast<size_t>(M) * kTopK * static_cast<size_t>(I_rank / 32);
 
@@ -431,7 +435,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
                     d_moe_act_fp8_, dead_act_bytes,
-                    d_moe_act_sc_, dead_sc_bytes),
+                    d_moe_act_sc_, dead_sc_bytes, early_promote),
                     "tp2 release_cold_staging_and_discard_l2", err_out);
         };
 

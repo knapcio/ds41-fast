@@ -284,6 +284,15 @@ inline constexpr Tp2PromoteLaunchConfig plan_tp2_promote_launch(
     return cfg;
 }
 
+// Doorbell flags of every decode request. DS41_TP2_EARLY_PROMOTE (default 0): write the W13 half of a promotion while
+// the GPU waits for W2. It needs the two-phase read and resident slots that the GPU fills (Mode A).
+inline uint32_t decode_doorbell_flags(bool role_major, bool is_mode_a, const char* early_promote_env) noexcept {
+    if (!role_major) return ds41::tp2::kTp2DoorbellFlagNone;
+    const bool early = is_mode_a && early_promote_env != nullptr && std::atoi(early_promote_env) != 0;
+    return ds41::tp2::kTp2DoorbellFlagRoleMajorSplit |
+           (early ? ds41::tp2::kTp2DoorbellFlagEarlyPromote : ds41::tp2::kTp2DoorbellFlagNone);
+}
+
 // ============================================================================
 // 4. Host Reference Helpers (Split Schedule, Canonical Combine, Prefill Bank
 //    Sweep Planner, and 36-Block Hybrid Scale Chunk Decoder)
@@ -733,6 +742,35 @@ inline Tp2CsrDoorbellResultHost tp2_csr_doorbell_transition_host(
     return out;
 }
 
+// Host reference of `rt_tp2_promote_w13_early_kernel`. `pool_used`: the pool counters, one per promotion. Returns the
+// promotions whose first half it wrote.
+inline uint32_t tp2_promote_w13_early_host(
+    Tp2DoorbellAbi& doorbell, uint64_t req_seq_target, uint32_t wait_required, uint32_t gpu_fault, uint32_t layer,
+    size_t copy_bytes, std::vector<uint32_t>& pool_used
+) {
+    if (wait_required == 0u || gpu_fault != kTp2FaultNone || doorbell.load_fault_acquire() != kTp2FaultNone ||
+        ds41::tp2::abi_host_load_acquire_u64(&doorbell.early_promo_seq) != req_seq_target) {
+        return 0u;
+    }
+    const uint32_t n = std::min(doorbell.out_num_promotions, ds41::tp2::kTp2DoorbellMaxPromotions);
+    pool_used.assign(n, 0u);
+    uint32_t written = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const Tp2PromotionRecord& pr = doorbell.out_promotions[i];
+        if (pr.layer != layer || pr.expert_id >= kTp2NumExperts ||
+            pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
+            continue;
+        }
+        if (!ds41::tp2::write_resident_slot_part(pr.dst_resident_ptr, pr.src_staging_ptr, copy_bytes,
+                                                 ds41::tp2::SlotPart::kW13, pool_used[i])) {
+            doorbell.store_fault_release(kTp2FaultInvalid);
+            break;
+        }
+        ++written;
+    }
+    return written;
+}
+
 // Host reference mirroring `rt_tp2_promote_staging_to_resident_kernel` with fused dead-scratch L2
 // discard (executes dead-scratch interior 128B discard on BOTH hot-hit and cold-miss, Mode A D2D
 // promotion + `hot_slot_ptrs`/`hot_slot_ids` publish, sparse `cold_staging_ptrs` clear, and
@@ -764,7 +802,8 @@ inline Tp2PromoteAndDiscardResultHost tp2_promote_and_discard_host(
     size_t act_bytes,
     uintptr_t sc_addr,
     size_t sc_bytes,
-    bool l2_discard_enabled = true
+    bool l2_discard_enabled = true,
+    std::vector<uint32_t>* early_pool_used = nullptr // counters of tp2_promote_w13_early_host if it ran for this layer
 ) {
     Tp2PromoteAndDiscardResultHost res{};
     if (l2_discard_enabled) {
@@ -793,9 +832,14 @@ inline Tp2PromoteAndDiscardResultHost tp2_promote_and_discard_host(
             pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
             continue;
         }
-        const bool copied = ds41::tp2::write_resident_slot(
-            pr.dst_resident_ptr, pr.src_staging_ptr, copy_bytes,
-            [](uint8_t* dst, const uint8_t* src, size_t n) { std::memcpy(dst, src, n); return true; });
+        const bool w13_written = early_pool_used != nullptr && i < early_pool_used->size() &&
+            ds41::tp2::abi_host_load_acquire_u64(&doorbell->early_promo_seq) == req_seq_target;
+        const bool copied = w13_written
+            ? ds41::tp2::write_resident_slot_part(pr.dst_resident_ptr, pr.src_staging_ptr, copy_bytes,
+                                                  ds41::tp2::SlotPart::kW2, (*early_pool_used)[i])
+            : ds41::tp2::write_resident_slot(
+                  pr.dst_resident_ptr, pr.src_staging_ptr, copy_bytes,
+                  [](uint8_t* dst, const uint8_t* src, size_t n) { std::memcpy(dst, src, n); return true; });
         if (!copied) {
             doorbell->store_fault_release(kTp2FaultInvalid);
             faulted = true;
@@ -1126,31 +1170,49 @@ __device__ __forceinline__ void copy_from_staging_strided(
     for (size_t i = done + global_tid; i < bytes; i += global_stride) dst[i] = src[i];
 }
 
-// Device twin of `ds41::tp2::write_resident_slot`: this thread's share of writing the raw blob `src` (`raw_bytes`
-// long) into the resident slot `ref`, in the layout the reference names. Wide scale rows of a compact slot reserve
-// room at `d_pool_used` (zero before the launch) in whatever order threads arrive. Returns false if one does not fit.
+// Device twin of `ds41::tp2::write_resident_slot`: this thread's share of writing `part` of the raw blob `src`
+// (`raw_bytes` long) into the resident slot `ref`, in the layout the reference names. Wide scale rows of a compact slot
+// reserve room at `d_pool_used` (zero before the first part) in whatever order threads arrive. Returns false if one
+// does not fit.
 __device__ __forceinline__ bool write_resident_slot_strided(
-    uint8_t* ref, const uint8_t* src, size_t raw_bytes, uint32_t* d_pool_used, size_t global_tid, size_t global_stride
+    uint8_t* ref, const uint8_t* src, size_t raw_bytes, uint32_t* d_pool_used, size_t global_tid, size_t global_stride,
+    ds41::tp2::SlotPart part = ds41::tp2::SlotPart::kAll
 ) {
     uint8_t* const dst = ds41::tp2::slot_ref_address(ref);
-    if (!ds41::tp2::slot_ref_is_compact(ref)) {
-        copy_from_staging_strided(dst, src, raw_bytes, global_tid, global_stride);
-        return true;
-    }
-    const ds41::tp2::CompactSlotLayout l =
-        ds41::tp2::compact_slot_layout(ds41::tp::offload_blob_offsets_for_slot_bytes(raw_bytes));
-    if (!l.valid()) return false;
-    copy_from_staging_strided(dst, src, l.off_w2, global_tid, global_stride); // W1, W3
-    copy_from_staging_strided(dst + l.off_w2, src + l.raw.off_w2, l.raw.w2_bytes, global_tid, global_stride);
+    const ds41::tp2::SlotWritePlan plan =
+        ds41::tp2::slot_write_plan(raw_bytes, ds41::tp2::slot_ref_is_compact(ref), part);
+    if (!plan.valid) return false;
+    copy_from_staging_strided(dst + plan.copy[0].dst, src + plan.copy[0].src, plan.copy[0].bytes, global_tid, global_stride);
+    copy_from_staging_strided(dst + plan.copy[1].dst, src + plan.copy[1].src, plan.copy[1].bytes, global_tid, global_stride);
+    const ds41::tp2::CompactSlotLayout& l = plan.l;
     uint8_t* const scales = dst + l.off_s1;
     bool           fits   = true;
-    for (size_t r = global_tid; r < l.scale_rows(); r += global_stride) {
+    for (size_t r = plan.row_begin + global_tid; r < plan.row_end; r += global_stride) {
         const uint32_t row  = static_cast<uint32_t>(r);
         const uint32_t need = ds41::tp2::pack_slot_scale_row(l, src, row, scales);
         if (need != 0u) {
             fits &= d_pool_used != nullptr &&
                 ds41::tp2::store_wide_slot_row(l, src, row, scales, atomicAdd(d_pool_used, need));
         }
+    }
+    return fits;
+}
+
+// This thread's share of `part` of the first `n_promos` promotions of `layer`. `d_pool_used`: one counter per promotion
+// (nullable). Returns false if the scales of one did not fit.
+__device__ __forceinline__ bool write_promotions_strided(
+    const Tp2DoorbellAbi* doorbell, uint32_t n_promos, uint32_t layer, size_t raw_bytes, uint32_t* d_pool_used,
+    size_t global_tid, size_t global_stride, ds41::tp2::SlotPart part
+) {
+    bool fits = true;
+    for (uint32_t i = 0u; i < n_promos; ++i) {
+        const Tp2PromotionRecord& pr = doorbell->out_promotions[i];
+        if (pr.layer != layer || pr.expert_id >= kTp2NumExperts ||
+            pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
+            continue;
+        }
+        fits &= write_resident_slot_strided(pr.dst_resident_ptr, pr.src_staging_ptr, raw_bytes,
+                                            d_pool_used != nullptr ? d_pool_used + i : nullptr, global_tid, global_stride, part);
     }
     return fits;
 }
@@ -3355,7 +3417,8 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     uintptr_t discard_act_beg = 0u,                   // interior 128B-aligned dead act_fp8 base (0 = skip)
     size_t    discard_act_lines = 0u,                 // number of interior 128B lines in act_fp8
     uintptr_t discard_sc_beg = 0u,                    // interior 128B-aligned dead act_sc base (0 = skip)
-    size_t    discard_sc_lines = 0u                   // number of interior 128B lines in act_sc
+    size_t    discard_sc_lines = 0u,                  // number of interior 128B lines in act_sc
+    bool      early_w13 = false                       // rt_tp2_promote_w13_early_kernel ran for this layer
 ) {
     const size_t global_tid    = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                                  static_cast<size_t>(threadIdx.x);
@@ -3398,17 +3461,11 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
             : raw_np;
     }
 
-    bool scales_fit = true;
-    for (uint32_t i = 0u; i < n_promos; ++i) {
-        const Tp2PromotionRecord& pr = doorbell->out_promotions[i];
-        if (pr.layer != layer || pr.expert_id >= kTp2NumExperts ||
-            pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
-            continue;
-        }
-        scales_fit &= detail::write_resident_slot_strided(
-            pr.dst_resident_ptr, pr.src_staging_ptr, copy_bytes,
-            d_barrier_ctr != nullptr ? d_barrier_ctr + 1u + i : nullptr, global_tid, global_stride);
-    }
+    // `rt_tp2_promote_w13_early_kernel` ran before on this stream order and saw the same words, so it wrote the other half.
+    const bool w13_written = early_w13 && detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == target;
+    const bool scales_fit  = detail::write_promotions_strided(
+        doorbell, n_promos, layer, copy_bytes, d_barrier_ctr != nullptr ? d_barrier_ctr + 1u : nullptr,
+        global_tid, global_stride, w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll);
     if (!scales_fit) {
         // Boot checked every expert of the file, so these bytes are not what the file held then.
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
@@ -3487,6 +3544,39 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         if (publish && target > detail::ld_acquire_sys_u64(&doorbell->promo_done_seq)) {
             detail::st_release_sys_u64(&doorbell->promo_done_seq, target);
         }
+    }
+}
+
+// ============================================================================
+// 11B'. Early half of the promotion (DS41_TP2_EARLY_PROMOTE)
+//      The drive delivers W13 of all cold experts of a layer before their W2, so the GPU waits for W2 with nothing to
+//      do and an idle memory bus. This kernel runs in that gap, behind the cold W13 compute: it writes the W13 half of
+//      every promotion, two thirds of the bytes. It publishes nothing. The victims have been out of `hot_slot_ptrs`
+//      since before the read began, and no expert of this step is a victim, so nobody reads the slots it writes.
+//      `rt_tp2_promote_staging_to_resident_kernel` writes the rest, publishes and releases.
+// ============================================================================
+static __global__ void rt_tp2_promote_w13_early_kernel(
+    Tp2DoorbellAbi* __restrict__ doorbell,
+    const uint64_t* __restrict__ d_req_seq_state,
+    const uint32_t* __restrict__ d_wait_required,
+    const uint32_t* __restrict__ d_fault_out,
+    uint32_t* __restrict__ d_barrier_ctr, // [kTp2PromoCtrWords], the promotion kernel resets the pool counters
+    uint32_t layer,
+    size_t copy_bytes
+) {
+    if (*d_wait_required == 0u) return;
+    if (detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone ||
+        detail::ld_acquire_sys_u32(&doorbell->fault) != kTp2FaultNone ||
+        detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) != *d_req_seq_state) {
+        return;
+    }
+    const uint32_t raw_np   = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
+    const uint32_t n_promos = raw_np > ds41::tp2::kTp2DoorbellMaxPromotions ? ds41::tp2::kTp2DoorbellMaxPromotions : raw_np;
+    if (!detail::write_promotions_strided(
+            doorbell, n_promos, layer, copy_bytes, d_barrier_ctr + 1u,
+            static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
+            ds41::tp2::SlotPart::kW13)) {
+        detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
     }
 }
 
@@ -4138,6 +4228,14 @@ inline cudaError_t launch_tp2_decode_phase_b_cold(
     return dev_ptr_table ? dispatch(std::true_type{}) : dispatch(std::false_type{});
 }
 
+// Grid of rt_tp2_promote_w13_early_kernel. `grid_ctas == 0`: do not run it.
+struct Tp2EarlyPromote {
+    uint32_t* d_barrier_ctr = nullptr;
+    uint32_t  layer         = 0u;
+    size_t    copy_bytes    = 0u;
+    int       grid_ctas     = 0;
+};
+
 // Stage B W2: Role-Major W13 -> W2 Pipelined Phase B launcher (`-33%` cold-miss stall, 0-ULP bit-identical!):
 //   1. `launch_tp2_wait_cold_w13()` wakes the microsecond Role-0 W13 lands and copies
 //      ONLY `n_cold` pointers into device `d_cold_active_ptrs` (`cudaMalloc`).
@@ -4173,7 +4271,8 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     uint32_t max_spins = 200000000u,
     uint32_t* d_ring_fault = nullptr,
     const int32_t* d_cold_eids = nullptr,
-    const uint8_t** d_cold_active_ptrs = nullptr
+    const uint8_t** d_cold_active_ptrs = nullptr,
+    const Tp2EarlyPromote& early = Tp2EarlyPromote{}
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
@@ -4227,6 +4326,13 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     }
     err = cudaPeekAtLastError();
     if (err != cudaSuccess) return err;
+
+    if (early.grid_ctas > 0) {
+        rt_tp2_promote_w13_early_kernel<<<early.grid_ctas, 256, 0, stream>>>(
+            doorbell, d_req_seq_state, d_wait_required, d_fault_out, early.d_barrier_ctr, early.layer, early.copy_bytes);
+        err = cudaPeekAtLastError();
+        if (err != cudaSuccess) return err;
+    }
 
     // `launch_tp2_wait_cold_w13` already populated `d_cold_active_ptrs` with identical staging
     // pointers, so skip redundant C2C pointer re-reads on the Role-1 W2 completion wait.
@@ -4322,7 +4428,8 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
     void* discard_act_ptr = nullptr,
     size_t discard_act_bytes = 0u,
     void* discard_sc_ptr = nullptr,
-    size_t discard_sc_bytes = 0u
+    size_t discard_sc_bytes = 0u,
+    bool early_w13 = false
 ) noexcept {
     ds41::ptx_l2::AlignedDiscardRange act_r{};
     ds41::ptx_l2::AlignedDiscardRange sc_r{};
@@ -4343,7 +4450,7 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
         layer, copy_bytes, hot_slot_ids, cold_staging_slots,
         d_cold_eids, d_num_cold,
         act_r.begin_addr, act_r.num_lines,
-        sc_r.begin_addr, sc_r.num_lines);
+        sc_r.begin_addr, sc_r.num_lines, early_w13);
     return cudaPeekAtLastError();
 }
 

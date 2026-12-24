@@ -546,6 +546,66 @@ void test_promotion_mirror(const CompactSlotLayout& l) {
     }
 }
 
+// DS41_TP2_EARLY_PROMOTE: a slot written in two halves holds what one write gives, and each half reads only the block
+// of the staging slot that the drive has delivered by then.
+void test_slot_parts(const CompactSlotLayout& l) {
+    const Blob blob = make_blob(47u, l);
+    CHECK(wide_row_bytes(blob) > 0u);
+    const size_t off_w2 = static_cast<size_t>(l.raw.off_w2);
+    for (const bool compact : {false, true}) {
+        const size_t bytes = static_cast<size_t>(compact ? l.stride_bytes : l.raw.slot_bytes);
+        std::vector<uint8_t> whole(bytes, 0xEEu), halves(bytes, 0xEEu);
+        uint32_t used = 0u;
+        CHECK(write_resident_slot_part(make_slot_ref(whole.data(), compact), blob.data(), blob.size(), SlotPart::kAll, used));
+        CHECK(slot_matches_blob(make_slot_ref(whole.data(), compact), blob));
+
+        uint8_t* const ref = make_slot_ref(halves.data(), compact);
+        Blob first(blob.size(), 0x5Au), second(blob.size(), 0xA5u);
+        std::copy(blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(off_w2), first.begin());
+        std::copy(blob.begin() + static_cast<std::ptrdiff_t>(off_w2), blob.end(), second.begin() + static_cast<std::ptrdiff_t>(off_w2));
+        uint32_t used2 = 0u;
+        CHECK(write_resident_slot_part(ref, first.data(), first.size(), SlotPart::kW13, used2));
+        CHECK(halves != whole);
+        // The first half leaves the W2 weights of the slot alone.
+        const size_t w2_at = static_cast<size_t>(compact ? l.off_w2 : l.raw.off_w2);
+        CHECK(std::all_of(halves.begin() + static_cast<std::ptrdiff_t>(w2_at),
+                          halves.begin() + static_cast<std::ptrdiff_t>(w2_at + l.raw.w2_bytes),
+                          [](uint8_t b) { return b == 0xEEu; }));
+        CHECK(write_resident_slot_part(ref, second.data(), second.size(), SlotPart::kW2, used2));
+        CHECK(halves == whole && used2 == used);
+
+        // The same through the promotion: early half, then the promotion that publishes.
+        for (const bool announced : {true, false}) {
+            std::fill(halves.begin(), halves.end(), uint8_t{0xEEu});
+            Tp2DoorbellAbi db{};
+            db.reset();
+            std::array<const uint8_t*, kNumExperts> hot{}, cold{};
+            Blob staging = first;
+            cold[4] = staging.data();
+            const std::array<int32_t, 1> cold_eids = {4};
+            db.out_num_promotions = 1u;
+            db.out_promotions[0]  = Tp2PromotionRecord{2u, 4u, 0, 0, -1, staging.data(), ref};
+            if (announced) db.early_promo_seq = 9ULL;
+            std::vector<uint32_t> pool_used;
+            CHECK(sp::tp2_promote_w13_early_host(db, 9ULL, 0u, sp::kTp2FaultNone, 2u, blob.size(), pool_used) == 0u);
+            CHECK(sp::tp2_promote_w13_early_host(db, 9ULL, 1u, sp::kTp2FaultNone, 2u, blob.size(), pool_used) ==
+                  (announced ? 1u : 0u));
+            CHECK(hot[4] == nullptr && cold[4] != nullptr && db.promo_done_seq == 0ULL);
+            staging          = announced ? second : blob;
+            db.out_promo_seq = 9ULL;
+            const auto res = sp::tp2_promote_and_discard_host(
+                &db, 9ULL, 1u, sp::kTp2FaultNone, hot.data(), nullptr, cold.data(), nullptr, cold_eids.data(), 1, 2u,
+                blob.size(), 0u, 0u, 0u, 0u, false, &pool_used);
+            CHECK(res.promotions_copied == 1u && res.promo_seq_advanced && hot[4] == ref && slot_matches_blob(ref, blob));
+        }
+    }
+    // The switch needs the two-phase read and slots that the GPU fills.
+    const uint32_t rm = kTp2DoorbellFlagRoleMajorSplit;
+    CHECK(sp::decode_doorbell_flags(true, true, nullptr) == rm && sp::decode_doorbell_flags(true, true, "0") == rm);
+    CHECK(sp::decode_doorbell_flags(true, true, "1") == (rm | kTp2DoorbellFlagEarlyPromote));
+    CHECK(sp::decode_doorbell_flags(true, false, "1") == rm && sp::decode_doorbell_flags(false, true, "1") == 0u);
+}
+
 void test_avg_cap_gain() {
     auto residents = [](const char* env, uint64_t slot) {
         return sa::residents_for_avg_cap(sa::resolve_tp2_avg_cap(env), slot);
@@ -599,6 +659,7 @@ int main() {
         test_wide_rows(l);
         test_wide_row_pool_limit(l);
         test_boot_check(l);
+        test_slot_parts(l);
         test_promotion_mirror(l);
         test_preload_and_proxy(l);
     }

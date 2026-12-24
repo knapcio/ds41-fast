@@ -2932,9 +2932,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     pcfg.enable_role_major_pipeline =
         (slot_bytes == offload_spec.slot_bytes) &&
         env_flag_default_on("DS41_TP2_ROLE_MAJOR_PIPELINE");
-    tp2_decode_doorbell_flags_ = pcfg.enable_role_major_pipeline
-        ? ds41::tp2::kTp2DoorbellFlagRoleMajorSplit
-        : ds41::tp2::kTp2DoorbellFlagNone;
+    tp2_decode_doorbell_flags_ = ds41::tp2_split_moe::decode_doorbell_flags(
+        pcfg.enable_role_major_pipeline, is_mode_a, std::getenv("DS41_TP2_EARLY_PROMOTE"));
     if (!tp2_proxy_.init(pcfg,
                          &tp2_cache_dir_,
                          &tp2_uring_,
@@ -2961,7 +2960,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_tma=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u early_promote=%d\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
@@ -2970,7 +2969,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                  preload_s,
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
-                 cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_);
+                 cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_,
+                 (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0);
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
                      "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, guessed %s\n",

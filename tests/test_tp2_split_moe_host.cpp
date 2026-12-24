@@ -694,7 +694,7 @@ static void test_wave_b2_source_wiring_invariants() {
     const size_t slot_fn_pos = sp_src.find("bool write_resident_slot_strided(");
     const size_t seed_k_pos  = sp_src.find("rt_tp2_fill_resident_slot_kernel(");
     CHECK(copy_fn_pos < slot_fn_pos && slot_fn_pos < promo_k_pos && promo_k_pos < seed_k_pos);
-    CHECK(sp_src.find("detail::write_resident_slot_strided(", promo_k_pos) < seed_k_pos);
+    CHECK(sp_src.find("detail::write_promotions_strided(", promo_k_pos) < seed_k_pos);
     CHECK(sp_src.find("detail::write_resident_slot_strided(dst_ref, src, raw_bytes, d_pool_used", seed_k_pos) != std::string::npos);
     CHECK(sp_src.find("cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream)", seed_k_pos) != std::string::npos);
     // Every kernel that reads a published slot reference resolves it through `view_expert_slot`.
@@ -722,6 +722,13 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(pos_b_pipe != std::string::npos && pos_b_cold != std::string::npos);
     CHECK(pos_fin_sh != std::string::npos && pos_comb != std::string::npos);
     CHECK(pos_b_pipe < pos_fin_sh && pos_b_cold < pos_fin_sh && pos_fin_sh < pos_comb);
+    // DS41_TP2_EARLY_PROMOTE: behind the cold W13 compute, ahead of the wait for W2, and told to the promotion.
+    const size_t pos_w13 = sp_src.find("rt_tp2_split_w1w3_m32_kernel<true, true, true>", pbp_pos);
+    const size_t pos_ep  = sp_src.find("rt_tp2_promote_w13_early_kernel<<<", pbp_pos);
+    const size_t pos_w2  = sp_src.find("err = launch_tp2_wait_cold(", pbp_pos);
+    CHECK(pos_ep != std::string::npos && pos_w2 != std::string::npos && pos_w13 < pos_ep && pos_ep < pos_w2);
+    CHECK(dec_block.find("early_promote ? promo_cfg.grid_ctas : 0") < pos_fin_sh);
+    CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote)") != std::string::npos);
 
     // Separate L2 discard launches eliminated from decode branch (-2 launches/layer = -80/step)
     CHECK(dec_block.find("launch_discard_dead_scratch_l2") == std::string::npos);
