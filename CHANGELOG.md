@@ -38,9 +38,17 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
   - **Compact places** (`DS41_TP2_COMPACT_SLOTS=1`): in RAM an expert takes 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{TP1_RESIDENT_AVG}} of the 384 experts per layer on one Spark and {{TP2_RESIDENT_AVG}} on two. Same output bits.
-  - **Which expert leaves RAM (one Spark, `DS41_TP2_EVICTION=corouted`):** while the server runs, it learns which experts are used together and keeps those that go with the present text. Same output bits. Against removing the least used expert, on one Spark at 2,200&nbsp;MHz with six prompts of each kind: prose 16.4 → 17.6&nbsp;tok/s, code 16.6 → 18.1&nbsp;tok/s, prompts on changing topics 14.9 → 15.7&nbsp;tok/s. With two Sparks it made no difference, so the default there is `lfu`.
-  - **Early copies (one Spark, `DS41_TP2_EARLY_PROMOTE=1`):** the first two weight matrices of a missing expert are copied to their place in RAM while the GPU still waits for the third. Same output bits, 1 to 2% faster decoding.
+  - **Which expert leaves RAM (one Spark, `DS41_TP2_EVICTION=corouted`):** while the server runs, it learns which experts are used together and keeps those that go with the present text. With two Sparks it made no difference, so the default there is `lfu`, which removes the expert used least of late.
+  - **Early copies (one Spark, `DS41_TP2_EARLY_PROMOTE=1`):** the first two weight matrices of a missing expert are copied to their place in RAM while the GPU still waits for the third.
   - **Read-ahead for the next layer:** one Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`) and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there.
+  - None of these three settings changes the output. Averages of six prompts of each kind on one Spark at 2,200&nbsp;MHz, 300 generated tokens each. "Before" is `DS41_TP2_EVICTION=lfu`, `DS41_TP2_EARLY_PROMOTE=0` and `DS41_OFFLOAD_ROUTER_PRED_W2=0`:
+
+    | Prompts | Before | `corouted` | All three |
+    | :--- | ---: | ---: | ---: |
+    | Prose | 16.4&nbsp;tok/s | 17.6&nbsp;tok/s | 17.9&nbsp;tok/s |
+    | Code | 16.6&nbsp;tok/s | 18.1&nbsp;tok/s | 18.4&nbsp;tok/s |
+    | Changing topics | 14.9&nbsp;tok/s | 15.7&nbsp;tok/s | 16.2&nbsp;tok/s |
+
 - **Prefill (one and two Sparks):** for each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`). The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
 - **Prompt rows shared between two Sparks (`DS41_ENC_CQSP64=1`, on):** in the first 20 layers each Spark computes the attention of its own half of the prompt rows with all 64 heads, so less data crosses the cable. Same output bits. Measured on two Sparks at 2,200&nbsp;MHz:
 
