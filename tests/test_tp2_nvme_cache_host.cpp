@@ -1079,7 +1079,8 @@ void test_group2_uring_mdts_faults_and_sha256() {
 //                Abort Wakeup — Verified Clean Under ASan/UBSan AND TSan!)
 // ============================================================================
 
-void run_proxy_stress_mode(PoolBackingMode mode, uint32_t total_layer_steps, bool enable_lookahead) {
+void run_proxy_stress_mode(PoolBackingMode mode, uint32_t total_layer_steps, bool enable_lookahead,
+                           EvictionPolicy policy = EvictionPolicy::DecayingLfu) {
     // Compact 4 KiB slot bytes lets us allocate all 40 layers x 384 slots in ~60 MiB
     // while exercising exact 40-layer x 384-expert logic & full byte-level verification under TSan!
     constexpr uint64_t kSimSlotBytes = 4096ULL;
@@ -1090,12 +1091,14 @@ void run_proxy_stress_mode(PoolBackingMode mode, uint32_t total_layer_steps, boo
     ccfg.nonuniform_caps   = true;
     ccfg.min_layer_floor   = 192u;
     ccfg.explicit_pin      = 0u;
-    ccfg.policy            = EvictionPolicy::DecayingLfu;
+    ccfg.policy            = policy;
     ccfg.backing_mode      = mode;
     ccfg.expert_slot_bytes = kSimSlotBytes;
 
     Tp2ExpertCacheDir cache;
     CHECK(cache.init(ccfg));
+    auto alone = std::make_unique<Tp2ExpertCacheDir>(); // the same steps without a proxy, like a second rank
+    CHECK(alone->init(ccfg));
 
     auto slot_table = std::make_unique<Tp2SlotPtrTable>();
     auto doorbell   = std::make_unique<Tp2ProxyDoorbell>();
@@ -1276,6 +1279,8 @@ void run_proxy_stress_mode(PoolBackingMode mode, uint32_t total_layer_steps, boo
                          step, layer, static_cast<unsigned>(mode), fault_code_name(proxy.fault_code()));
         }
         CHECK(ok);
+        LayerReservation res{};
+        CHECK(alone->reserve_decode_batch(layer, route.data(), route.size(), res) && alone->commit_reservation(res));
 
         // Verify EVERY active expert (hot AND cold!) points to valid memory with exact payload!
         for (uint16_t e : route) {
@@ -1297,6 +1302,8 @@ void run_proxy_stress_mode(PoolBackingMode mode, uint32_t total_layer_steps, boo
     // Pause proxy cleanly and test Double-Buffered Prefill Cold-Sweep Banks (2x64 and 2x48)!
     proxy.stop();
     const uint64_t decode_digest_before_pf = cache.state_digest_u64();
+    CHECK(decode_digest_before_pf == alone->state_digest_u64());
+    for (uint32_t l = 0u; l < kNumLayers; ++l) CHECK(!cache.layer(l).has_unsettled_step()); // the proxy counts at once
 
     // The third shape ends every bank in one half of the demand staging, which only mode A registers.
     struct BankShape { uint32_t slots, borrowed; };
@@ -1395,6 +1402,11 @@ void test_group3_multithreaded_proxy_and_fault_wakeups() {
 
     // 3b. Mode B Direct-to-VMM (4 sub-slabs/layer) + opt-in 16-slot probation lookahead (TSan seqlock test!)
     run_proxy_stress_mode(PoolBackingMode::DirectHostNumaVmm, /*steps=*/4000u, /*lookahead=*/true);
+    if (g_failures != 0) return;
+
+    // 3b'. DS41_TP2_EVICTION=corouted
+    run_proxy_stress_mode(PoolBackingMode::HybridCudaMallocHostNuma, /*steps=*/4000u, /*lookahead=*/true,
+                          EvictionPolicy::CoRouted);
     if (g_failures != 0) return;
 
     // 3c. Fault abort wakeup test (mid-stream EIO AND over-cap batch -> zero hang, sticky fault!)

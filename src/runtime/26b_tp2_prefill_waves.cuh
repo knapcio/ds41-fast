@@ -289,7 +289,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             tp2_prefill_hist_.record_csr(l, chunks[s].active_exp.data(), chunks[s].expert_offs.data(), chunks[s].n_act);
         }
         const ds41::tp2::PrefillSweepOrder order{active.data(), plan.wave_of_eid.data()};
-        (void)tp2_cache_dir_.layer(l).plan_post_prefill_admit(tp2_prefill_hist_, tp2_prefill_seed_max_, seeds, &order);
+        tp2_proxy_.plan_prefill_seeds(l, tp2_prefill_hist_, tp2_prefill_seed_max_, order, seeds);
     }
     // Slot 5 of the last sweep returned every ticket to zero, unless that sweep failed halfway.
     if (any_tma && !check_cuda(cudaMemsetAsync(d_tp2_pf_ticket_, 0,

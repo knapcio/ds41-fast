@@ -685,7 +685,8 @@ inline bool preload_residency_from_expb(
     ReadDstFn&& read_dst_fn,
     BufIdxFn&& buf_idx_fn,
     CommitSlotFn&& commit_slot_fn,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    ds41::tp2::EvictionPolicy eviction = ds41::tp2::EvictionPolicy::DecayingLfu
 ) {
     out_residency_digest_u64 = 0ULL;
     if (!expb_idx.valid() || backing.mode != expected_mode || max_batch == 0u ||
@@ -698,7 +699,7 @@ inline bool preload_residency_from_expb(
     ccfg.has_explicit_layer_caps = true;
     ccfg.explicit_layer_caps     = layer_caps;
     ccfg.nonuniform_caps         = true;
-    ccfg.policy                  = ds41::tp2::EvictionPolicy::DecayingLfu;
+    ccfg.policy                  = eviction; // part of the cross-rank startup digest
     ccfg.backing_mode            = expected_mode;
     ccfg.prefill_chunk_m         = prefill_chunk_m;
     ccfg.world_size              = expb_idx.hdr.world_size;
@@ -770,7 +771,8 @@ inline bool preload_mode_a_residency_from_expb(
     ds41::tp2::Tp2ExpertCacheDir& cache_dir,
     uint64_t& out_residency_digest_u64,
     CopyToResidentFn&& copy_to_resident,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    ds41::tp2::EvictionPolicy eviction = ds41::tp2::EvictionPolicy::DecayingLfu
 ) {
     if (!backing.demand_staging_base || backing.demand_staging_slots == 0u) {
         out_residency_digest_u64 = 0ULL;
@@ -787,7 +789,7 @@ inline bool preload_mode_a_residency_from_expb(
         [&](uint8_t* res_dst, const uint8_t* stg_src, size_t bytes) {
             return copy_to_resident(res_dst, stg_src, bytes);
         },
-        err_out);
+        err_out, eviction);
 }
 
 // Builds the fixed-buffer registration list for Mode B (`DirectHostNumaVmm`), with S = slabs per layer of the slot
@@ -848,7 +850,8 @@ inline bool preload_mode_b_residency_from_expb(
     ds41::tp2::Tp2SplitSlotTable& split_table,
     ds41::tp2::Tp2ExpertCacheDir& cache_dir,
     uint64_t& out_residency_digest_u64,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    ds41::tp2::EvictionPolicy eviction = ds41::tp2::EvictionPolicy::DecayingLfu
 ) {
     return preload_residency_from_expb(
         expb_idx, layer_caps, prefill_chunk_m,
@@ -859,7 +862,7 @@ inline bool preload_mode_b_residency_from_expb(
             return backing.resident_buf_index(l, slot);
         },
         [](uint8_t*, const uint8_t*, size_t) noexcept { return true; },
-        err_out);
+        err_out, eviction);
 }
 
 } // namespace ds41::runtime::tp2_stage_a
