@@ -134,6 +134,13 @@ bool Ds41Tp4Runtime::tp2_bind_wave(const uint8_t* const* slot_bases, int bank, b
         if (!ds41::tp2_prefill_tma::fill_wave_table(slot_bases, tp2_pf_slot_index_, tp2_pf_slot_maps_,
                                                     h_tp2_pf_tma_[bank])) {
             poison_nvme_offload();
+            int bad = -1;
+            for (int e = 0; e < kNumRoutedExperts && bad < 0; ++e) {
+                if (slot_bases[e] && tp2_pf_slot_index_.find(slot_bases[e]) < 0) bad = e;
+            }
+            std::fprintf(stderr, "[ds41_tp2] rank=%d no tensor map: expert %d, slot %p, bank %d, %d slots, %zu maps\n",
+                         weights_->rank(), bad, bad < 0 ? nullptr : static_cast<const void*>(slot_bases[bad]), bank,
+                         tp2_pf_slot_index_.size(), tp2_pf_slot_maps_.size());
             if (err_out) *err_out = "TP=2 wave uses an expert slot without a tensor map";
             return false;
         }
@@ -379,16 +386,20 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     namespace tma = ds41::tp2_prefill_tma;
     using ds41::prefill_moe_tma::encode_tma_2d_u8_raw;
     static_assert(sizeof(tma::TensorMapBytes) == sizeof(CUtensorMap) && alignof(tma::TensorMapBytes) >= alignof(CUtensorMap));
-    if (!tma::enabled_for(nvme_spec().inter_per_rank) || !p24d_smem_ok_ || !p24a_smem_ok_ || !d_moe_out_band_ || !d_moe_sparse_ei_ ||
-        !d_moe_num_sparse_ || !d_moe_tile_ei_ || !d_moe_tile_moff_ || !d_moe_num_tiles_) {
-        return false;
-    }
     const int I = nvme_spec().inter_per_rank;
-    const auto& raw = nvme_spec().blob_offsets();
-    if (init_tp2_wave_w2(I) != cudaSuccess) {
+    if (!tma::enabled_for(I)) return false;
+    const auto off = [&](const char* why) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d WARNING: prefill uses the slower scalar kernels, %s\n", weights_->rank(), why);
         (void)cudaGetLastError();
         return false;
+    };
+    if (!p24d_smem_ok_) return off("the W1/W3 kernels have no shared memory");
+    if (!p24a_smem_ok_) return off("the W2 kernels have no shared memory");
+    if (!d_moe_out_band_ || !d_moe_sparse_ei_ || !d_moe_num_sparse_ || !d_moe_tile_ei_ || !d_moe_tile_moff_ || !d_moe_num_tiles_) {
+        return off("a scratch buffer is missing");
     }
+    const auto raw = nvme_spec().blob_offsets();
+    if (init_tp2_wave_w2(I) != cudaSuccess) return off("the W2 wave kernels have no shared memory");
     tma::SlotIndex& index = tp2_pf_slot_index_;
     index.clear(raw);
     bool ok = true;
@@ -404,6 +415,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     }
     add(tp2_staging_slab_);
     for (const auto& slab : tp2_prefill_bank_slabs_) add(slab);
+    if (!ok) return off("the expert slabs overlap or are misaligned");
 
     tp2_pf_slot_maps_.assign(2u * static_cast<size_t>(index.size()), tma::TensorMapBytes{});
     ok = ok && index.for_each([&](int32_t i, const uint8_t* slot) {
@@ -419,10 +431,10 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
         const size_t at = 2u * static_cast<size_t>(i);
         return encode(at, raw.off_w1) && encode(at + 1u, raw.off_w3);
     });
+    if (!ok) return off("a tensor map could not be encoded");
     const size_t ticket_bytes = tp2_ticket_words(tp2_sweep_max_rows()) * sizeof(uint32_t);
-    ok = ok && cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_pf_tma_), 2u * sizeof(tma::WaveTable), cudaHostAllocDefault) == cudaSuccess &&
+    ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_pf_tma_), 2u * sizeof(tma::WaveTable), cudaHostAllocDefault) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_tma_), 2u * sizeof(tma::WaveTable)) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_ticket_), ticket_bytes) == cudaSuccess;
-    if (!ok) (void)cudaGetLastError();
-    return ok;
+    return ok || off("its tables could not be allocated");
 }

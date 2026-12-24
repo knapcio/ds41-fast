@@ -2,7 +2,7 @@
 
 // ============================================================================
 // include/ds41_dspark_head_g16.hpp - DSpark proposal head on the coarse 4-bit plane of the
-// target LM head (DS41_DSPARK_HEAD_G16, default 1). Policy and arithmetic shared by host and
+// target LM head (DS41_DSPARK_HEAD_G16, default 1 on one and two nodes, 0 on three and four). Policy and arithmetic shared by host and
 // device; kernels in src/runtime/16c_dspark_head_g16.cuh. No CUDA types, so
 // tests/test_dspark_head_g16_host.cpp covers every decision made here.
 //
@@ -24,6 +24,7 @@
 // ============================================================================
 
 #include "ds41_lmhead_g16_rt.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -47,11 +48,12 @@ inline constexpr int kScanWarps  = 16;
 static_assert(kCapSmall <= kMaxCap && kCapMid <= kMaxCap && kCapWide <= kMaxCap);
 static_assert(kCapSmall % 8 == 0 && kCapMid % 8 == 0 && kCapWide % 8 == 0, "one tensor-core CTA takes 8 tokens");
 
-// Default on (1): unset or empty turns it on; "0" (or anything other than "1") turns it off.
-inline constexpr bool parse_enabled(const char* v) noexcept {
-    return v == nullptr || v[0] == '\0' || conc_unify::parse_strict_opt_in(v);
+// On by default with one and two nodes, where the memory it saves holds more experts. Four nodes lost prose, C32 and
+// C64 speed with it, so three and four nodes need "1". Every other value turns it off.
+inline constexpr bool parse_enabled(const char* v, int world_size) noexcept {
+    return v == nullptr || v[0] == '\0' ? tp::uses_nvme_offload(world_size) : conc_unify::parse_strict_opt_in(v);
 }
-inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16")); }
+inline bool env_enabled(int world_size) noexcept { return parse_enabled(std::getenv("DS41_DSPARK_HEAD_G16"), world_size); }
 
 // Supports TP1 (129,280), TP2 (64,640), TP3 (43,104/43,072), and TP4 (32,320) vocab shards.
 inline constexpr bool can_launch(int rows, int vocab_local, int hidden) noexcept {

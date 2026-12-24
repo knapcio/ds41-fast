@@ -26,6 +26,7 @@ extern "C" {
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
 #define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)
 #define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
+#define DS41_CAP_PER_REQ_GLP       (1ULL << 11) // per-request GLP enable/disable via ds41_submit_opts_t::flags
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -188,6 +189,13 @@ typedef struct ds41_image_input_t {
     uint32_t     span_len;
 } ds41_image_input_t;
 
+// Per-request flags for ds41_submit_opts_t::flags (advertised by DS41_CAP_PER_REQ_GLP).
+// Default (neither bit set): inherit engine-global GLP setting (backwards-compatible).
+// Setting both bits simultaneously or setting GLP_ENABLE when --glp is not loaded returns DS41_ERR_INVALID_ARG.
+#define DS41_REQ_FLAG_GLP_DISABLE  (1u << 0) // Force GLP OFF for this request (0-ULP stock, cache namespace 0)
+#define DS41_REQ_FLAG_GLP_ENABLE   (1u << 1) // Force GLP ON for this request (requires engine glp_enabled == 1)
+#define DS41_REQ_FLAG_KNOWN_MASK   (DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE)
+
 // Optional extended submission flags for ds41_engine_submit_ex() (zero-initialized = default).
 // `cache_salt_hash` is an exact caller-supplied 64-bit prefix-cache namespace identifier
 // (0 = engine default namespace; non-zero = compared directly alongside the engine's GLP namespace).
@@ -195,7 +203,8 @@ typedef struct ds41_image_input_t {
 typedef struct ds41_submit_opts_t {
     uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
     uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
-    uint8_t  reserved[7];         // must be 0
+    uint8_t  flags;               // DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
+    uint8_t  reserved[6];         // must be 0
 } ds41_submit_opts_t;
 
 // Request admission & execution (rank-invariant lockstep)
@@ -238,6 +247,19 @@ ds41_status_t ds41_engine_prompt_logprobs_cancellable(
     ds41_engine_t* engine,
     const int32_t* prompt_tokens,
     size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob,
+    ds41_cancel_check_fn should_cancel,
+    void* cancel_user
+);
+// Optional symbol (resolve with dlsym): cancellable prompt_logprobs with per-request opts
+// (e.g. DS41_REQ_FLAG_GLP_DISABLE / DS41_REQ_FLAG_GLP_ENABLE for dual-model serving).
+ds41_status_t ds41_engine_prompt_logprobs_ex(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
     float* out_logprobs,
     int32_t* out_next_token_id,
     float* out_next_logprob,
@@ -291,6 +313,18 @@ ds41_status_t ds41_engine_submit_images(
     size_t prompt_len,
     ds41_image_ref_t* images,
     size_t num_images
+);
+// Optional symbol (resolve with dlsym): multimodal submission with per-request opts (including
+// DS41_REQ_FLAG_GLP_DISABLE / DS41_REQ_FLAG_GLP_ENABLE) and cached_tokens readout.
+ds41_status_t ds41_engine_submit_images_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
 );
 
 // Sliced image encoding (DS41_VISION_ASYNC=1, rank 0; optional symbols, resolve with dlsym). Instead of
@@ -490,7 +524,8 @@ static_assert(sizeof(ds41_submit_opts_t) == 16, "ds41_submit_opts_t size");
 static_assert(alignof(ds41_submit_opts_t) == 8, "ds41_submit_opts_t alignment");
 static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts cache_salt_hash offset");
 static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
-static_assert(offsetof(ds41_submit_opts_t, reserved) == 9, "submit_opts reserved offset");
+static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
+static_assert(offsetof(ds41_submit_opts_t, reserved) == 10, "submit_opts reserved offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
 #endif
 

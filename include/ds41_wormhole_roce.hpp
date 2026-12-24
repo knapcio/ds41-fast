@@ -957,7 +957,7 @@ private:
                 if (peer_rail_pending_[k][rail] == 0u) continue;
                 const int n = transport_->poll_direct_send_cq(peer, rail, wr_ids, 32);
                 if (n < 0) {
-                    ds41::comm::ring_host_or_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
+                    ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
                     return false;
                 }
                 for (int i = 0; i < n; ++i) {
@@ -968,7 +968,7 @@ private:
                         peer_rail_pending_[k][rail] == 0u ||
                         total_pending_sends_ == 0u ||
                         wr_seq != (slot_pending_seq_[sidx] & 0x0FFFFFFFFFFFFFFFull)) {
-                        ds41::comm::ring_host_or_release_u32(
+                        ds41::comm::ring_host_latch_fault_release_u32(
                             &ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
                         return false;
                     }
@@ -997,7 +997,7 @@ private:
                 return false;
             }
             if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() > dl) {
-                ds41::comm::ring_host_or_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTimeout);
+                ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTimeout);
                 return false;
             }
             ds41::comm::ring_cpu_pause();
@@ -1488,7 +1488,7 @@ private:
                 slot.status = st;
                 if (st != ds41::comm::kRingStatusOk) {
                     fault_count_.fetch_add(1u, std::memory_order_relaxed);
-                    ds41::comm::ring_host_or_release_u32(&ctrl_->fault, st);
+                    ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, st);
                     ds41::comm::ring_host_to_gpu_dma_fence();
                     ds41::comm::ring_host_store_release(&slot.cpu_done_seq, expected_seq);
                     ds41::comm::ring_host_store_release(&slot.send_done_seq, expected_seq);

@@ -562,6 +562,7 @@ int run() {
     GPU(cudaFuncGetAttributes(&attr, ds41_ring4_paired_step_kernel));
     GPU(cudaFuncGetAttributes(&attr, ds41_ring4_paired_partial_kernel));
     GPU(cudaFuncGetAttributes(&attr, ds41_ring4_paired_reduce_kernel));
+    GPU(cudaFuncGetAttributes(&attr, pair_sum_oracle_kernel));
     {
         Ring4 g;
         Outputs unpaired;

@@ -696,7 +696,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(e12.find("plan_decode_suffix_replay(") != std::string::npos);
         // P0-5 & P1-2 source contract checks
         CHECK(e12.find("engine->batch_invariant_exact && !tp2_packed_short_active") == std::string::npos);
-        CHECK(e12.find("&pf_solo, engine->batch_invariant_exact)") != std::string::npos);
+        CHECK(e12.find("&pf_solo, engine->batch_invariant_exact, &pf_glp_class)") != std::string::npos);
         CHECK(e12.find("suffix_replay_plan.eligible ? 0u : 2u") != std::string::npos);
         CHECK(e12.find("is_final_prefill_chunk && !suffix_replay_plan.eligible") != std::string::npos);
         CHECK(e14.find("ds41_socket_set_tcp_nodelay") != std::string::npos);

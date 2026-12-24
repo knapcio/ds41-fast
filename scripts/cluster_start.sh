@@ -13,6 +13,8 @@
 #   --tokenizer FILE      Tokenizer JSON path on each node (default: <DS41_PACK_DIR>/tokenizer.json; same SHA-256 on all ranks).
 #   --glp FILE            Opt-in Weightless GLP GGUF v3 file path on each node (same SHA-256 on all ranks; default: off).
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
+#   --glp-dual-model      Serve both stock (deepseek-v4.1-flash-1214) and Weightless GLP models at once (requires --glp).
+#   --glp-model-name NAME Model ID for the Weightless GLP model (implies --glp-dual-model, requires --glp; default: deepseek-v4.1-flash-1214-weightless).
 #   --max-slots N         Maximum concurrent request slots 1..64 (default: 64).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
@@ -38,6 +40,8 @@
 #   DS41_TOKENIZER        Tokenizer JSON, same on all ranks     (default: <DS41_PACK_DIR>/tokenizer.json)
 #   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
+#   DS41_GLP_DUAL_MODEL   Serve both stock and Weightless GLP models simultaneously (0|1; default: 0, requires DS41_GLP_FILE)
+#   DS41_GLP_MODEL_NAME   Model ID for the GLP-steered model (implies DS41_GLP_DUAL_MODEL=1, requires DS41_GLP_FILE)
 #   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64)
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
@@ -68,7 +72,7 @@
 
 set -euo pipefail
 
-VERSION="v0.17.0"
+VERSION="v0.19.0"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -85,8 +89,12 @@ DRY_RUN=0
 CLI_TOKENIZER=""
 CLI_GLP_FILE=""
 CLI_GLP_ALPHA=""
+CLI_GLP_DUAL_MODEL=""
+CLI_GLP_MODEL_NAME=""
 SEEN_CLI_GLP=0
 SEEN_CLI_GLP_ALPHA=0
+SEEN_CLI_GLP_DUAL_MODEL=0
+SEEN_CLI_GLP_MODEL_NAME=0
 CLI_MAX_SLOTS=""
 CLI_PORT=""
 CLI_VISION=""
@@ -125,6 +133,18 @@ while [[ $# -gt 0 ]]; do
       val="${1#*=}"
       [[ -n "$val" && "$val" != --* ]] || die "--glp-alpha requires a non-empty float"
       SEEN_CLI_GLP_ALPHA=1; CLI_GLP_ALPHA="$val"; shift ;;
+    --glp-dual-model)
+      [[ "$SEEN_CLI_GLP_DUAL_MODEL" == 0 ]] || die "duplicate --glp-dual-model option"
+      SEEN_CLI_GLP_DUAL_MODEL=1; CLI_GLP_DUAL_MODEL=1; shift ;;
+    --glp-model-name)
+      [[ "$SEEN_CLI_GLP_MODEL_NAME" == 0 ]] || die "duplicate --glp-model-name option"
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "--glp-model-name requires a non-empty model name"
+      SEEN_CLI_GLP_MODEL_NAME=1; CLI_GLP_MODEL_NAME="$2"; shift 2 ;;
+    --glp-model-name=*)
+      [[ "$SEEN_CLI_GLP_MODEL_NAME" == 0 ]] || die "duplicate --glp-model-name option"
+      val="${1#*=}"
+      [[ -n "$val" && "$val" != --* ]] || die "--glp-model-name requires a non-empty model name"
+      SEEN_CLI_GLP_MODEL_NAME=1; CLI_GLP_MODEL_NAME="$val"; shift ;;
     --bind|--bind=*) die "HTTP is restricted to 127.0.0.1; use --port" ;;
     --max-slots)   [[ $# -ge 2 ]] || die "--max-slots requires an integer"; CLI_MAX_SLOTS="$2"; shift 2 ;;
     --max-slots=*) CLI_MAX_SLOTS="${1#*=}"; shift ;;
@@ -216,6 +236,15 @@ DS41_GLP_FILE="${DS41_GLP_FILE:-}"
 [[ -n "$CLI_GLP_FILE" ]] && DS41_GLP_FILE="$CLI_GLP_FILE"
 DS41_GLP_ALPHA="${DS41_GLP_ALPHA:-}"
 [[ -n "$CLI_GLP_ALPHA" ]] && DS41_GLP_ALPHA="$CLI_GLP_ALPHA"
+DS41_GLP_DUAL_MODEL="${DS41_GLP_DUAL_MODEL:-0}"
+[[ -n "$CLI_GLP_DUAL_MODEL" ]] && DS41_GLP_DUAL_MODEL="$CLI_GLP_DUAL_MODEL"
+DS41_GLP_MODEL_NAME="${DS41_GLP_MODEL_NAME:-}"
+[[ -n "$CLI_GLP_MODEL_NAME" ]] && DS41_GLP_MODEL_NAME="$CLI_GLP_MODEL_NAME"
+if [[ -n "$DS41_GLP_MODEL_NAME" ]]; then
+  [[ "$DS41_GLP_DUAL_MODEL" =~ ^[01]$ ]] \
+    || die "DS41_GLP_DUAL_MODEL must be 0 or 1 (got '$DS41_GLP_DUAL_MODEL')"
+  DS41_GLP_DUAL_MODEL=1
+fi
 
 DS41_MAX_SLOTS="${DS41_MAX_SLOTS:-$DEF_MAX_SLOTS}"
 [[ -n "$CLI_MAX_SLOTS" ]] && DS41_MAX_SLOTS="$CLI_MAX_SLOTS"
@@ -383,6 +412,17 @@ validate_config() {
   if [[ -n "$DS41_GLP_ALPHA" && -z "$DS41_GLP_FILE" ]]; then
     die "--glp-alpha / DS41_GLP_ALPHA requires --glp / DS41_GLP_FILE"
   fi
+  [[ "$DS41_GLP_DUAL_MODEL" =~ ^[01]$ ]] \
+    || die "DS41_GLP_DUAL_MODEL must be 0 or 1 (got '$DS41_GLP_DUAL_MODEL')"
+  if [[ "$DS41_GLP_DUAL_MODEL" == 1 && -z "$DS41_GLP_FILE" ]]; then
+    die "--glp-dual-model / DS41_GLP_DUAL_MODEL requires --glp / DS41_GLP_FILE"
+  fi
+  if [[ -n "$DS41_GLP_MODEL_NAME" ]]; then
+    [[ "$DS41_GLP_MODEL_NAME" != *"$nl"* ]] || die "DS41_GLP_MODEL_NAME must be single-line"
+    [[ "$DS41_GLP_MODEL_NAME" != --* ]] || die "DS41_GLP_MODEL_NAME must be a valid model name (got '$DS41_GLP_MODEL_NAME')"
+    [[ "$DS41_GLP_MODEL_NAME" != "deepseek-v4.1-flash-1214" ]] \
+      || die "DS41_GLP_MODEL_NAME cannot equal the stock model name 'deepseek-v4.1-flash-1214'"
+  fi
   if [[ -n "$DS41_GLP_FILE" ]]; then
     [[ "$DS41_GLP_FILE" != *"$nl"* ]] || die "DS41_GLP_FILE must be single-line"
   fi
@@ -402,7 +442,7 @@ validate_config() {
       DS41_SPARKNET_MAP=?*|DS41_TRANSPORT=sparknet)
         [[ "$WORLD_SIZE" == 4 ]] || die "${p%%=*} selects the 4-node ring transport; remove it from DS41_ENV for ${WORLD_SIZE} ranks" ;;
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
-      DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha" ;;
+      DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha / --glp-dual-model / --glp-model-name" ;;
       DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --no-vision / --vision-pack" ;;
       DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*|DS41_CUDA_LIB_DIR=*|DS41_VERIFY_ENGRAM=*)
         die "DS41_ENV cannot override launcher setting ${p%%=*}" ;;
@@ -431,7 +471,7 @@ validate_config() {
   for p in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
     [[ "$p" != *"$nl"* ]] || die "DS41_EXTRA_ARGS entries must not contain newlines"
     case "${p%%=*}" in
-      --glp|--glp-alpha) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --glp / --glp-alpha" ;;
+      --glp|--glp-alpha|--glp-dual-model|--glp-model-name) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --glp / --glp-alpha / --glp-dual-model / --glp-model-name" ;;
       --vision|--no-vision|--vision-pack) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --vision / --no-vision / --vision-pack" ;;
       --bind|--worker|--rank|--world-size|--max-slots|--lib|--pack|--peers|--verbs|--tokenizer)
         die "DS41_EXTRA_ARGS cannot override ${p%%=*}; managed by cluster launcher (only rank 0 binds to 127.0.0.1)" ;;
@@ -490,7 +530,19 @@ mode_summary() {
   [[ "$DS41_PREBOOT_COMPACT" == 1 ]] && compact_str="compact=on(non-fatal)"
   if [[ -n "$DS41_GLP_FILE" ]]; then
     glp_str="glp=${DS41_GLP_FILE}"
-    [[ -n "$DS41_GLP_ALPHA" ]] && glp_str="${glp_str}(alpha=${DS41_GLP_ALPHA})"
+    local glp_meta=()
+    [[ -n "$DS41_GLP_ALPHA" ]] && glp_meta+=("alpha=${DS41_GLP_ALPHA}")
+    if [[ "$DS41_GLP_DUAL_MODEL" == 1 ]]; then
+      if [[ -n "$DS41_GLP_MODEL_NAME" ]]; then
+        glp_meta+=("dual=${DS41_GLP_MODEL_NAME}")
+      else
+        glp_meta+=("dual=deepseek-v4.1-flash-1214-weightless")
+      fi
+    fi
+    if (( ${#glp_meta[@]} > 0 )); then
+      local IFS=','
+      glp_str="${glp_str}(${glp_meta[*]})"
+    fi
   fi
   if [[ "$DS41_VISION" == 1 ]]; then
     if [[ -n "$DS41_VISION_PACK" ]]; then
@@ -519,9 +571,9 @@ warn_legacy_config() {
   local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.16 check.
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.18 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
-    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-6]|v0[6-9]0|v01[0-6]) ]]; then
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-8]|v0[6-9]0|v01[0-8]) ]]; then
       old_bins+=("$base")
     fi
   done
@@ -588,9 +640,16 @@ if [[ "$DRY_RUN" == 1 ]]; then
     else
       vis_arg=" --no-vision"
     fi
+    glp_rank_preview="$glp_preview"
+    if [[ "$idx" == 0 && "$DS41_GLP_DUAL_MODEL" == 1 ]]; then
+      glp_rank_preview+=" --glp-dual-model"
+      if [[ -n "$DS41_GLP_MODEL_NAME" ]]; then
+        glp_rank_preview+=" --glp-model-name ${DS41_GLP_MODEL_NAME}"
+      fi
+    fi
     echo "  $(rank_label "$idx"):"
     echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD_SIZE}${net_env_preview} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
-    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD_SIZE} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS}${net_cli_preview} ${role_arg}${vis_arg}${glp_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
+    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD_SIZE} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS}${net_cli_preview} ${role_arg}${vis_arg}${glp_rank_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
     echo "pre-boot compact: sync, drop_caches (3), and compact_memory (1) (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
@@ -963,6 +1022,12 @@ launch_rank() {
   local args=()
   if [[ "$idx" == 0 ]]; then
     args+=(--bind "${HTTP_BIND_HOST}:${DS41_PORT}")
+    if [[ "$DS41_GLP_DUAL_MODEL" == 1 ]]; then
+      args+=(--glp-dual-model)
+      if [[ -n "$DS41_GLP_MODEL_NAME" ]]; then
+        args+=(--glp-model-name "$DS41_GLP_MODEL_NAME")
+      fi
+    fi
   else
     args+=(--worker)
   fi

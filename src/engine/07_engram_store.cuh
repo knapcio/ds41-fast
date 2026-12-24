@@ -388,6 +388,21 @@ public:
                 pf_h2d_ev_recorded_[i] = H2dFenceState::NONE;
                 pf_h2d_stream_[i] = nullptr;
             }
+            if (p32k_double_buf_enabled_) {
+                for (int i = 0; i < 2; ++i) {
+                    const cudaError_t ev_err = cudaEventCreateWithFlags(&pf_c1_h2d_ev_[i], cudaEventDisableTiming);
+                    if (ev_err != cudaSuccess) {
+                        pf_c1_h2d_ev_[i] = nullptr;
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%d FATAL: Engram cudaEventCreateWithFlags(pf_c1_h2d_ev_[%d]) failed: %s\n",
+                            rank, i, cudaGetErrorString(ev_err));
+                        close();
+                        return false;
+                    }
+                    pf_c1_h2d_ev_recorded_[i] = H2dFenceState::NONE;
+                    pf_c1_h2d_stream_[i] = nullptr;
+                }
+            }
             {
                 const cudaError_t ev_err = cudaEventCreateWithFlags(&sync_h2d_ev_, cudaEventDisableTiming);
                 if (ev_err != cudaSuccess) {
@@ -458,10 +473,16 @@ public:
                 mem_avail_mib, has_mem_avail, vmm_hard_floor_mib, kv_budget_mib);
             eff_cap = std::min(eff_cap, fresh_cap);
         }
-        const size_t cache_mb = std::min(cache_auto_res.cache_mib, eff_cap);
+        size_t cache_mb = std::min(cache_auto_res.cache_mib, eff_cap);
         const bool clamped_by_vmm = (cache_mb < cache_auto_res.cache_mib);
+        bool use_rc4 = ds41::engram::engram_rowcache_4way_enabled_from_env(world_size_);
+        if (use_rc4 && ds41::tp::uses_nvme_offload(world_size_)) {
+            const size_t rc4_mb = ds41::engram_pw::rowcache_4way_mib(cache_mb, cache_auto_res.used_auto_mode);
+            use_rc4 = rc4_mb > 0u;
+            if (use_rc4) cache_mb = rc4_mb;
+        }
         const size_t total_sub = cache_mb + kv_budget_mib;
-        const size_t post_free_mib = clamped_by_vmm
+        const size_t post_free_mib = (cache_mb < cache_auto_res.cache_mib)
             ? ((has_mem_avail && mem_avail_mib > total_sub) ? (mem_avail_mib - total_sub) : 0u)
             : cache_auto_res.post_alloc_free_mib;
         std::fprintf(stderr,
@@ -473,18 +494,10 @@ public:
 
         cache_enabled_ = false;
         if (cache_mb > 0u) {
-            const bool use_rc4 = ds41::engram::engram_rowcache_4way_enabled_from_env(world_size_);
-            size_t eff_cache_mb = cache_mb;
-            if (ds41::tp::uses_nvme_offload(world_size_) && use_rc4 && cache_auto_res.used_auto_mode) {
-                // Stage B W2: TP=2 default 384 MiB (clamped to [256, 512] MiB and eff_cap)
-                eff_cache_mb = std::min<size_t>(
-                    std::clamp<size_t>(eff_cache_mb, 256u, 512u),
-                    std::min<size_t>(384u, eff_cap));
-            }
             ds41::engram::HotCacheConfig hcfg{};
             hcfg.entry_bytes = ds41::engram::kPhysicalRowBytes; // 264 B (256 FP8 + 8 UE8M0)
             hcfg.tier1_budget_bytes = 0u;
-            hcfg.tier2_budget_bytes = eff_cache_mb * 1024ull * 1024ull;
+            hcfg.tier2_budget_bytes = cache_mb * 1024ull * 1024ull;
             hcfg.combined_budget_bytes = hcfg.tier2_budget_bytes;
             hcfg.verify_integrity = false; // Zero CRC overhead on hot DRAM lookups
             hcfg.admit_misses_to_tier2 = true;
@@ -564,6 +577,7 @@ public:
                                   (draft_pf_enabled_ ? 2u : 0u); // "43D"
             h = fnv1a_update(h, &mode, sizeof(mode));
         }
+        h = ds41::engram_p32k_dbuf::fold_startup_digest(h, p32k_double_buf_enabled_, pf != 0u);
         for (int i = 0; i < 2; ++i) {
             const uint8_t la = layers_[i].active ? 1u : 0u;
             const uint8_t pk = layers_[i].is_packed4k ? 1u : 0u;
@@ -680,6 +694,38 @@ public:
                 }
                 touch_vec(sc.sparse_own_indices, est_share);
             }
+            if (p32k_double_buf_enabled_ && sparse_elig) {
+                if (gpu_dequant_enabled_) {
+                    const size_t c1_raw_bytes =
+                        pf_rows * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
+                    if (pf_c1_raw_buf_[li].ensure(c1_raw_bytes)) {
+                        uint8_t* ptr = pf_c1_raw_buf_[li].data();
+                        if (c1_raw_bytes >= 262144u) {
+                            pool_for(li).parallel_for(c1_raw_bytes, 65536u, [&](size_t s, size_t e) {
+                                std::memset(ptr + s, 0, e - s);
+                            });
+                        } else {
+                            std::memset(ptr, 0, c1_raw_bytes);
+                        }
+                        touched_bytes += c1_raw_bytes;
+                    }
+                } else {
+                    touch_pinned(pf_c1_buf_[li], pf_rows * ds41::runtime::kEngramFlatDim, pool_for(li));
+                }
+                auto& sc1 = pf_c1_scratch_[li];
+                touch_vec(sc1.row_ids, total_req);
+                touch_vec(sc1.owned_out_idx, est_k);
+                touch_vec(sc1.owned_gids, est_k);
+                touch_vec(sc1.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
+                touch_vec(sc1.miss_indices, est_k);
+                if (cache_enabled_) sc1.cache_lookups.reserve(est_k);
+                const size_t est_share = est_k / static_cast<size_t>(world_size_) + 128u;
+                const size_t est_per_peer = est_share * ds41::engram::kSparseA2aEntryBytes;
+                for (int q = 0; q < world_size_; ++q) {
+                    if (q != rank_) touch_vec(sc1.sparse_tx[static_cast<size_t>(q)], est_per_peer);
+                }
+                touch_vec(sc1.sparse_own_indices, est_share);
+            }
         }
 
         // Decode fused buffer (2 x 96 rows) + synchronous fallback buffer (<= 256 rows)
@@ -696,6 +742,7 @@ public:
         draft_lanes_.reset();
         engram_pool_l1_.stop();
         engram_pool_l14_.stop();
+        engram_rx_pool_.stop();
         apst_keepalive_.stop();
         bool sync_lost = preserve_gpu_bufs;
         for (int i = 0; i < 2; ++i) {
@@ -714,6 +761,20 @@ public:
                 pf_raw_buf_[i].free_buf();
                 parked_.buf[i].free_buf();
                 parked_.raw_buf[i].free_buf();
+            }
+            if (!sync_lost &&
+                !wait_h2d_event_safe(pf_c1_h2d_ev_[i], pf_c1_h2d_ev_recorded_[i], pf_c1_h2d_stream_[i], "close_pf_c1")) {
+                sync_lost = true;
+            }
+            if (pf_c1_h2d_ev_[i]) {
+                if (!sync_lost) (void)cudaEventDestroy(pf_c1_h2d_ev_[i]);
+                pf_c1_h2d_ev_[i] = nullptr;
+            }
+            if (!sync_lost) {
+                pf_c1_h2d_ev_recorded_[i] = H2dFenceState::NONE;
+                pf_c1_h2d_stream_[i] = nullptr;
+                pf_c1_buf_[i].free_buf();
+                pf_c1_raw_buf_[i].free_buf();
             }
         }
         if (!sync_lost &&
@@ -986,9 +1047,13 @@ public:
             draft_pf_stop_.store(false, std::memory_order_release);
             pf_cancel_.store(false, std::memory_order_release);
             p32k_c1_armed_ = false;
+            p32k_c1_eager_mode_ = false;
             p32k_c1_phase_ = {{0, 0}};
             pf_paired_c1_active_ = false;
+            pf_c1_pending_ = {{false, false}};
+            pf_c1_l1_nvme_done_ = false;
             pf_c1_l1_roce_done_ = false;
+            pf_l14_roce_done_ = false;
             (void)pf_gen_.publish_both();
         }
         pf_cv_.notify_all();
@@ -1059,9 +1124,13 @@ public:
                 {
                     std::lock_guard<std::mutex> lk(pf_mu_);
                     p32k_c1_armed_ = false;
+                    p32k_c1_eager_mode_ = false;
                     p32k_c1_phase_ = {{0, 0}};
                     pf_paired_c1_active_ = false;
+                    pf_c1_pending_ = {{false, false}};
+                    pf_c1_l1_nvme_done_ = true;
                     pf_c1_l1_roce_done_ = true;
+                    pf_l14_roce_done_ = true;
                 }
                 pf_cv_.notify_all();
             }
@@ -1190,9 +1259,13 @@ public:
                 }
                 pf_cancel_.store(false, std::memory_order_release);
                 p32k_c1_armed_ = false;
+                p32k_c1_eager_mode_ = false;
                 p32k_c1_phase_ = {{0, 0}};
                 pf_paired_c1_active_ = false;
+                pf_c1_pending_ = {{false, false}};
+                pf_c1_l1_nvme_done_ = false;
                 pf_c1_l1_roce_done_ = false;
+                pf_l14_roce_done_ = false;
                 (void)pf_gen_.publish_both();
             }
             pf_cv_.notify_all();
@@ -1239,6 +1312,7 @@ public:
         }
 
         (void)start_prefetch_for_batch(slot_ids, token_ids, positions, M1, true, ma1_tokens);
+        wait_c1_prefetch_idle();
         p32k_c1_slots_.assign(slot_ids + M1, slot_ids + M1 + M2);
         p32k_c1_positions_.assign(positions + M1, positions + M1 + M2);
         if (token_ids) {
@@ -1249,15 +1323,31 @@ public:
             p32k_c1_has_tokens_ = false;
         }
         snapshot_toks4(slot_ids + M1, token_ids ? (token_ids + M1) : nullptr, positions + M1, M2, p32k_c1_toks4_);
+        const bool eager_c1 = ds41::engram_p32k_dbuf::can_enable_eager_c1(
+            p32k_double_buf_enabled_,
+            (pf_c1_h2d_ev_[0] != nullptr && pf_c1_h2d_ev_[1] != nullptr),
+            world_size_, M1, M2);
         {
             std::lock_guard<std::mutex> lk(pf_mu_);
             p32k_c1_M_ = M2;
             p32k_c1_ma_ = ma2_tokens;
             p32k_c1_phase_ = {{0, 0}};
             p32k_c1_armed_ = true;
+            p32k_c1_eager_mode_ = eager_c1;
             pf_paired_c1_active_ = true;
+            pf_c1_l1_nvme_done_ = false;
             pf_c1_l1_roce_done_ = false;
+            pf_l14_roce_done_ = false;
+            if (eager_c1) {
+                for (int li = 0; li < 2; ++li) {
+                    pf_c1_layer_[li] = PrefetchLayerState{};
+                    pf_c1_layer_active_[li] = true;
+                    pf_c1_pending_[li] = true;
+                    ++pf_c1_gen_[li];
+                }
+            }
         }
+        if (eager_c1) pf_cv_.notify_all();
         return true;
     }
 
@@ -1410,9 +1500,13 @@ public:
         pf_pp_ab_split_ = false;
         pf_pp_ma_ = 0;
         p32k_c1_armed_ = false;
+        p32k_c1_eager_mode_ = false;
         p32k_c1_phase_ = {{0, 0}};
         pf_paired_c1_active_ = false;
+        pf_c1_pending_ = {{false, false}};
+        pf_c1_l1_nvme_done_ = false;
         pf_c1_l1_roce_done_ = false;
+        pf_l14_roce_done_ = false;
     }
 
     // DS41_PREFILL_SLICE: set the current batch aside so that decode can use the workers, buffers and
@@ -1433,10 +1527,14 @@ public:
                 pf_prefill_roce_mode_ = -1;
                 pf_cv_.notify_all();
             }
-            pf_cv_.wait(lk, [&]() { return !pf_layer_active_[0] && !pf_layer_active_[1]; });
+            pf_cv_.wait(lk, [&]() {
+                return !pf_layer_active_[0] && !pf_layer_active_[1] &&
+                       !pf_c1_layer_active_[0] && !pf_c1_layer_active_[1];
+            });
         }
         for (int li = 0; li < 2; ++li) {
             if (!wait_h2d_event_safe(pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], "pf_park")) return false;
+            if (!wait_h2d_event_safe(pf_c1_h2d_ev_[li], pf_c1_h2d_ev_recorded_[li], pf_c1_h2d_stream_[li], "pf_park_c1")) return false;
         }
         swap_parked();
         p.held = true;
@@ -1444,9 +1542,13 @@ public:
         pf_pp_ab_split_ = false;
         pf_pp_ma_ = 0;
         p32k_c1_armed_ = false;
+        p32k_c1_eager_mode_ = false;
         p32k_c1_phase_ = {{0, 0}};
         pf_paired_c1_active_ = false;
+        pf_c1_pending_ = {{false, false}};
+        pf_c1_l1_nvme_done_ = false;
         pf_c1_l1_roce_done_ = false;
+        pf_l14_roce_done_ = false;
         return true;
     }
 
@@ -2862,6 +2964,12 @@ private:
         pf_stopping_ = false;
         pf_layer_active_[0] = false;
         pf_layer_active_[1] = false;
+        pf_c1_layer_active_[0] = false;
+        pf_c1_layer_active_[1] = false;
+        pf_c1_pending_[0] = false;
+        pf_c1_pending_[1] = false;
+        pf_c1_gen_[0] = 0u;
+        pf_c1_gen_[1] = 0u;
         pf_gen_.reset();
         for (int li = 0; li < 2; ++li) {
             pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
@@ -2886,6 +2994,10 @@ private:
         pf_stopping_ = false;
         pf_layer_active_[0] = false;
         pf_layer_active_[1] = false;
+        pf_c1_layer_active_[0] = false;
+        pf_c1_layer_active_[1] = false;
+        pf_c1_pending_[0] = false;
+        pf_c1_pending_[1] = false;
         pf_M_ = 0;
     }
 
@@ -2896,7 +3008,16 @@ private:
             pf_prefill_roce_mode_ = -1;
             pf_cv_.notify_all();
         }
-        pf_cv_.wait(lk, [&]() { return !pf_layer_active_[0] && !pf_layer_active_[1]; });
+        pf_cv_.wait(lk, [&]() {
+            return !pf_layer_active_[0] && !pf_layer_active_[1] &&
+                   !pf_c1_layer_active_[0] && !pf_c1_layer_active_[1];
+        });
+    }
+
+    void wait_c1_prefetch_idle() noexcept {
+        if (!pf_thread_started_) return;
+        std::unique_lock<std::mutex> lk(pf_mu_);
+        pf_cv_.wait(lk, [&]() { return !pf_c1_layer_active_[0] && !pf_c1_layer_active_[1]; });
     }
 
     // Collects the rows of these tokens that this rank owns and must read from NVMe: sc.miss_indices points
@@ -3414,15 +3535,24 @@ private:
         bool layer_raw_gpu,
         size_t local_own_cnt,
         bool from_bg_thread,
-        uint64_t* out_rx_deq_ns = nullptr
+        uint64_t* out_rx_deq_ns = nullptr,
+        bool use_c1_buf = false
     ) {
         if (out_rx_deq_ns) *out_rx_deq_ns = 0u;
-        uint8_t* q_raw_dst = layer_raw_gpu ? pf_raw_buf_[li].data() : nullptr;
-        __nv_bfloat16* q_dst = layer_raw_gpu ? nullptr : pf_buf_[li].data();
+        uint8_t* q_raw_dst = layer_raw_gpu
+            ? (use_c1_buf ? pf_c1_raw_buf_[li].data() : pf_raw_buf_[li].data())
+            : nullptr;
+        __nv_bfloat16* q_dst = layer_raw_gpu
+            ? nullptr
+            : (use_c1_buf ? pf_c1_buf_[li].data() : pf_buf_[li].data());
+        const auto& tx_vec = use_c1_buf ? pf_c1_scratch_[li].sparse_tx : pf_scratch_[li].sparse_tx;
         const uint32_t sp_rows_u32 = static_cast<uint32_t>(sp_rows);
         const size_t expected_own_rows =
             static_cast<size_t>(sp_rows) * ds41::runtime::kEngramRowsPerLayer;
-        HostWorkerPool& deq_pool = pool_for(li);
+        // Disjoint pool on main-thread (bg=0) RoCE RX scatter so eager Chunk-1
+        // L1 ReadRings NVMe on `engram_pool_l1_` can never block or contend with
+        // Chunk-0 L1 RoCE RX scatter!
+        HostWorkerPool& deq_pool = from_bg_thread ? pool_for(li) : engram_rx_pool_;
         std::atomic<uint64_t> rx_deq_ns{0u};
         const bool track_deq = (out_rx_deq_ns != nullptr);
         size_t rx_entries_total = 0u;
@@ -3470,7 +3600,7 @@ private:
             return !bad_hdr.load(std::memory_order_relaxed);
         };
         const bool a2a_ok = cluster_->exchange_engram_sparse_a2a_268b(
-            pf_scratch_[li].sparse_tx,
+            tx_vec,
             expected_own_rows,
             on_rx,
             &rx_entries_total,
@@ -3493,6 +3623,8 @@ private:
             (void)ds41::engram::pin_thread_x925(ds41::gb10::engram_prefetch_cpu(li), 0);
         }
         uint64_t seen_gen = 0u;
+        uint64_t seen_c1_gen = 0u;
+        bool c0_held_commit = false;
         for (;;) {
             PfJobMode cur_mode = PfJobMode::Batch;
             int cur_M = 0;
@@ -3508,34 +3640,215 @@ private:
             bool cur_lookahead = false;
             bool cur_commit_early = false;
             bool cur_is_c1 = false;
+            bool cur_is_eager_c1 = false;
             bool cur_draft_active = false;
             int cur_draft_B = 0;
             int cur_draft_K = 0;
             const ds41::engram_dpf::DsparkStreamMailbox* cur_draft_mb = nullptr;
             {
                 std::unique_lock<std::mutex> lk(pf_mu_);
-                pf_cv_.wait(lk, [&]() { return pf_gen_.layer[li] != seen_gen || pf_stopping_; });
-                seen_gen = pf_gen_.layer[li];
-                if (pf_stopping_) return;
-                cur_mode = pf_mode_;
-                cur_is_c1 = (cur_mode == PfJobMode::Batch) && p32k_c1_armed_ && (p32k_c1_phase_[li] == 1);
-                cur_M = cur_is_c1 ? p32k_c1_M_ : pf_M_;
-                cur_pp_ab = cur_is_c1 ? true : pf_pp_ab_split_;
-                cur_pp_ma = cur_is_c1 ? p32k_c1_ma_ : pf_pp_ma_;
-                cur_fused = cur_is_c1 ? false : pf_fused_decode_;
-                cur_alloc_ok = cur_is_c1 ? false : pf_fused_alloc_ok_;
-                cur_async_roce = cur_is_c1 ? false : pf_async_roce_;
-                cur_decode_compact = cur_is_c1 ? false : pf_decode_compact_;
-                cur_async_prefill_capable = pf_async_prefill_capable_;
-                cur_rows_ready = !cur_is_c1 && pf_mode_ == PfJobMode::Batch && pf_rows_ready_[li];
-                if (cur_rows_ready) cur_ready_state = pf_layer_[li];
-                pf_rows_ready_[li] = false;
-                cur_lookahead = cur_is_c1 ? false : pf_lookahead_job_;
-                cur_commit_early = cur_lookahead && pf_commit_early_;
-                cur_draft_active = pf_layer_active_[li];
-                cur_draft_B = draft_pf_B_;
-                cur_draft_K = draft_pf_K_;
-                cur_draft_mb = draft_pf_mb_;
+                pf_cv_.wait(lk, [&]() {
+                    return pf_gen_.layer[li] != seen_gen ||
+                           pf_c1_gen_[li] != seen_c1_gen ||
+                           pf_stopping_;
+                });
+                if (pf_stopping_) {
+                    if (c0_held_commit) {
+                        pf_layer_active_[li] = false;
+                        c0_held_commit = false;
+                        pf_cv_.notify_all();
+                    }
+                    return;
+                }
+                if (pf_gen_.layer[li] != seen_gen && !c0_held_commit) {
+                    seen_gen = pf_gen_.layer[li];
+                    cur_mode = pf_mode_;
+                    cur_is_c1 = (cur_mode == PfJobMode::Batch) && p32k_c1_armed_ && !p32k_c1_eager_mode_ &&
+                                (p32k_c1_phase_[li] == 1);
+                    cur_M = cur_is_c1 ? p32k_c1_M_ : pf_M_;
+                    cur_pp_ab = cur_is_c1 ? true : pf_pp_ab_split_;
+                    cur_pp_ma = cur_is_c1 ? p32k_c1_ma_ : pf_pp_ma_;
+                    cur_fused = cur_is_c1 ? false : pf_fused_decode_;
+                    cur_alloc_ok = cur_is_c1 ? false : pf_fused_alloc_ok_;
+                    cur_async_roce = cur_is_c1 ? false : pf_async_roce_;
+                    cur_decode_compact = cur_is_c1 ? false : pf_decode_compact_;
+                    cur_async_prefill_capable = pf_async_prefill_capable_;
+                    cur_rows_ready = !cur_is_c1 && pf_mode_ == PfJobMode::Batch && pf_rows_ready_[li];
+                    if (cur_rows_ready) cur_ready_state = pf_layer_[li];
+                    pf_rows_ready_[li] = false;
+                    cur_lookahead = cur_is_c1 ? false : pf_lookahead_job_;
+                    cur_commit_early = cur_lookahead && pf_commit_early_;
+                    cur_draft_active = pf_layer_active_[li];
+                    cur_draft_B = draft_pf_B_;
+                    cur_draft_K = draft_pf_K_;
+                    cur_draft_mb = draft_pf_mb_;
+                } else {
+                    seen_c1_gen = pf_c1_gen_[li];
+                    cur_is_eager_c1 = true;
+                    cur_is_c1 = true;
+                    cur_mode = PfJobMode::Batch;
+                    cur_M = p32k_c1_M_;
+                    cur_pp_ab = true;
+                    cur_pp_ma = p32k_c1_ma_;
+                    cur_async_prefill_capable = pf_async_prefill_capable_;
+                    cur_draft_active = pf_c1_pending_[li] && p32k_c1_eager_mode_;
+                }
+            }
+
+            if (cur_is_eager_c1) {
+                bool c1_skip = !cur_draft_active || pf_cancel_.load(std::memory_order_acquire);
+                if (!c1_skip && li == 1 && layers_[0].active && layers_[0].reader) {
+                    std::unique_lock<std::mutex> lk(pf_mu_);
+                    pf_cv_.wait(lk, [&]() {
+                        return (pf_l1_nvme_done_ && (pf_c1_l1_nvme_done_ || !pf_c1_layer_active_[0])) ||
+                               !pf_c1_pending_[li] ||
+                               !p32k_c1_eager_mode_ ||
+                               pf_stopping_ ||
+                               pf_cancel_.load(std::memory_order_acquire) ||
+                               pf_c1_gen_[li] != seen_c1_gen;
+                    });
+                    if (pf_stopping_) {
+                        if (c0_held_commit) {
+                            pf_layer_active_[li] = false;
+                            c0_held_commit = false;
+                        }
+                        pf_c1_layer_active_[li] = false;
+                        pf_cv_.notify_all();
+                        return;
+                    }
+                    c1_skip = !pf_c1_pending_[li] || !p32k_c1_eager_mode_ ||
+                              pf_cancel_.load(std::memory_order_acquire) || (pf_c1_gen_[li] != seen_c1_gen);
+                }
+
+                bool c1_ok = false;
+                bool c1_bg_roce = false;
+                bool c1_used_sparse = false;
+                bool c1_used_raw_gpu = false;
+                bool c1_need_commit = false;
+                size_t c1_own_cnt = 0u;
+                uint64_t c1_hits = 0u, c1_misses = 0u;
+                if (!c1_skip && cur_M > 0 && layers_[li].active && layers_[li].reader) {
+                    if (!wait_h2d_event_safe(
+                            pf_c1_h2d_ev_[li], pf_c1_h2d_ev_recorded_[li], pf_c1_h2d_stream_[li], "pf_c1_buf_reuse")) {
+                        c1_ok = false;
+                    } else {
+                        const bool defer_commit = cache_enabled_;
+                        c1_used_sparse = is_sp_sparse_a2a_eligible(li, cur_M, /*fused_decode=*/false);
+                        pf_c1_scratch_[li].allow_read_rings = true;
+                        if (c1_used_sparse) {
+                            const ds41::runtime::SpEngramRows layout{cur_M, cur_pp_ab ? cur_pp_ma : 0, world_size_};
+                            const int sp_rows = layout.rows(rank_);
+                            c1_used_raw_gpu = gpu_dequant_enabled_;
+                            c1_ok = prepare_local_rows_sparse_a2a(
+                                li, p32k_c1_toks4_.data(), layout,
+                                pf_c1_buf_[li], c1_used_raw_gpu ? &pf_c1_raw_buf_[li] : nullptr,
+                                pf_c1_scratch_[li], pool_for(li),
+                                c1_hits, c1_misses, c1_own_cnt, defer_commit);
+                            if (li == 0) {
+                                {
+                                    std::lock_guard<std::mutex> lk(pf_mu_);
+                                    pf_c1_l1_nvme_done_ = true;
+                                }
+                                pf_cv_.notify_all();
+                            }
+                            if (c1_ok && cur_async_prefill_capable && layers_[li].is_packed4k && world_size_ > 1 && cluster_) {
+                                bool do_bg_sparse = false;
+                                {
+                                    std::unique_lock<std::mutex> lk(pf_mu_);
+                                    pf_cv_.wait(lk, [&]() {
+                                        if (pf_stopping_ || pf_cancel_.load(std::memory_order_acquire) ||
+                                            pf_c1_gen_[li] != seen_c1_gen || !p32k_c1_eager_mode_) {
+                                            return true;
+                                        }
+                                        if (pf_prefill_roce_mode_ == 0) return false;
+                                        if (pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[li]) {
+                                            if (li == 0 && !pf_l1_roce_done_ && pf_layer_active_[0]) return false;
+                                            if (li == 1 && !pf_l14_roce_done_ && pf_layer_active_[1]) return false;
+                                        }
+                                        return true;
+                                    });
+                                    if (pf_stopping_) {
+                                        if (c0_held_commit) {
+                                            pf_layer_active_[li] = false;
+                                            c0_held_commit = false;
+                                        }
+                                        pf_c1_layer_active_[li] = false;
+                                        pf_cv_.notify_all();
+                                        return;
+                                    }
+                                    const bool cancelled = pf_cancel_.load(std::memory_order_acquire) ||
+                                        (pf_c1_gen_[li] != seen_c1_gen) || !p32k_c1_eager_mode_;
+                                    const bool prev_bad = (li == 0)
+                                        ? (pf_layer_[0].ready && !pf_layer_[0].ok)
+                                        : (pf_layer_[1].ready && !pf_layer_[1].ok);
+                                    if (!cancelled && !prev_bad && pf_prefill_roce_mode_ > 0 && pf_prefill_roce_layer_[li]) {
+                                        do_bg_sparse = true;
+                                    } else if (prev_bad) {
+                                        c1_ok = false;
+                                    }
+                                }
+                                if (do_bg_sparse) {
+                                    c1_ok = run_sparse_a2a_exchange_and_scatter(
+                                        li, sp_rows, c1_used_raw_gpu, c1_own_cnt,
+                                        /*from_bg_thread=*/true, nullptr, /*use_c1_buf=*/true);
+                                    c1_bg_roce = c1_ok;
+                                }
+                            }
+                        } else {
+                            c1_ok = prepare_local_rows_from_toks4(
+                                li, p32k_c1_toks4_.data(), cur_M, pf_c1_buf_[li], pf_c1_scratch_[li], pool_for(li),
+                                c1_hits, c1_misses, defer_commit);
+                            if (li == 0) {
+                                {
+                                    std::lock_guard<std::mutex> lk(pf_mu_);
+                                    pf_c1_l1_nvme_done_ = true;
+                                }
+                                pf_cv_.notify_all();
+                            }
+                        }
+                        c1_need_commit = c1_ok && defer_commit && !pf_c1_scratch_[li].cache_res.misses.empty();
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(pf_mu_);
+                    pf_c1_layer_[li].ok = c1_ok;
+                    pf_c1_layer_[li].gathered = c1_bg_roce;
+                    pf_c1_layer_[li].sparse_a2a = c1_used_sparse;
+                    pf_c1_layer_[li].raw_gpu_dequant = c1_used_raw_gpu;
+                    pf_c1_layer_[li].sparse_local_own_count = c1_own_cnt;
+                    pf_c1_layer_[li].draft_hits = c1_ok ? pf_c1_scratch_[li].draft_hits : 0;
+                    pf_c1_layer_[li].cache_hits = c1_hits;
+                    pf_c1_layer_[li].cache_misses = c1_misses;
+                    pf_c1_layer_[li].lock_ms = pf_c1_scratch_[li].last_lock_ms;
+                    pf_c1_layer_[li].deq_ms = pf_c1_scratch_[li].last_deq_ms;
+                    pf_c1_layer_[li].ready = true;
+                    pf_c1_pending_[li] = false;
+                    if (li == 0) {
+                        pf_c1_l1_nvme_done_ = true;
+                        pf_c1_l1_roce_done_ = true;
+                    }
+                    if (!c1_need_commit && !c0_held_commit) {
+                        pf_c1_layer_active_[li] = false;
+                    }
+                }
+                pf_cv_.notify_all();
+
+                if (c0_held_commit || c1_need_commit) {
+                    if (!pf_cancel_.load(std::memory_order_acquire)) {
+                        if (c0_held_commit) commit_scratch_misses_to_cache(pf_scratch_[li]);
+                        if (c1_need_commit) commit_scratch_misses_to_cache(pf_c1_scratch_[li]);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(pf_mu_);
+                        if (c0_held_commit) {
+                            pf_layer_active_[li] = false;
+                            c0_held_commit = false;
+                        }
+                        pf_c1_layer_active_[li] = false;
+                    }
+                    pf_cv_.notify_all();
+                }
+                continue;
             }
 
             if (cur_mode == PfJobMode::DraftIncremental) {
@@ -3576,10 +3889,10 @@ private:
                                pf_cancel_.load(std::memory_order_acquire) ||
                                pf_gen_.layer[li] != seen_gen;
                     }
-                    return pf_l1_nvme_done_ ||
-                           pf_l1_roce_done_ ||
-                           pf_layer_[0].ready ||
-                           !pf_layer_active_[0] ||
+                    const bool c1_l1_ready =
+                        !p32k_c1_eager_mode_ || pf_c1_l1_nvme_done_ || !pf_c1_layer_active_[0];
+                    return ((pf_l1_nvme_done_ || pf_l1_roce_done_ || pf_layer_[0].ready || !pf_layer_active_[0]) &&
+                            c1_l1_ready) ||
                            pf_stopping_ ||
                            pf_cancel_.load(std::memory_order_acquire) ||
                            pf_gen_.layer[li] != seen_gen;
@@ -3796,8 +4109,15 @@ private:
                     if (cur_is_c1) {
                         pf_c1_l1_roce_done_ = true;
                     }
+                } else if (!cur_is_c1) {
+                    pf_l14_roce_done_ = true;
                 }
-                if (!need_deferred_commit) {
+                if (need_deferred_commit && !cur_is_c1 && p32k_c1_eager_mode_ &&
+                    pf_c1_pending_[li] && pf_c1_gen_[li] != seen_c1_gen) {
+                    c0_held_commit = true;
+                    need_deferred_commit = false;
+                }
+                if (!need_deferred_commit && !c0_held_commit) {
                     pf_layer_active_[li] = false;
                 }
             }
@@ -3827,13 +4147,14 @@ private:
         int mc
     ) const noexcept {
         const bool use_c1 = p32k_c1_armed_ && (p32k_c1_phase_[li] == 1);
+        const bool use_c1_buf = use_c1 && p32k_c1_eager_mode_;
         const int cur_M = use_c1 ? p32k_c1_M_ : pf_M_;
         const auto& cur_slots = use_c1 ? p32k_c1_slots_ : batch_slots_;
         const auto& cur_pos   = use_c1 ? p32k_c1_positions_ : batch_positions_;
         const auto& cur_toks  = use_c1 ? p32k_c1_tokens_ : batch_tokens_;
         const bool cur_has_tok = use_c1 ? p32k_c1_has_tokens_ : batch_has_tokens_;
         if (cur_M <= 0 || mc <= 0 || !h_slot_ids || !h_positions) return false;
-        const int m0 = pf_layer_[li].next_m0;
+        const int m0 = (use_c1_buf ? pf_c1_layer_[li] : pf_layer_[li]).next_m0;
         if (m0 < 0 || m0 + mc > cur_M) return false;
         if (std::memcmp(h_slot_ids, cur_slots.data() + m0, static_cast<size_t>(mc) * sizeof(int32_t)) != 0) {
             return false;
@@ -3880,10 +4201,18 @@ private:
         // and cross-rank NVMe tail skew!). Prefill (M > 96) stays per-layer so L14 overlaps L2..L13.
         if (pf_thread_started_ && matches_prefetched_chunk(li, h_slot_ids, h_token_ids, h_positions, mc)) {
             const bool use_c1 = p32k_c1_armed_ && (p32k_c1_phase_[li] == 1);
+            const bool use_c1_buf = use_c1 && p32k_c1_eager_mode_;
+            PrefetchLayerState& layer_st = use_c1_buf ? pf_c1_layer_[li] : pf_layer_[li];
+            bool& layer_active_flag = use_c1_buf ? pf_c1_layer_active_[li] : pf_layer_active_[li];
+            PinnedHostBuf<uint8_t>& cur_raw_buf = use_c1_buf ? pf_c1_raw_buf_[li] : pf_raw_buf_[li];
+            PinnedHostBuf<__nv_bfloat16>& cur_bf16_buf = use_c1_buf ? pf_c1_buf_[li] : pf_buf_[li];
+            cudaEvent_t& cur_h2d_ev = use_c1_buf ? pf_c1_h2d_ev_[li] : pf_h2d_ev_[li];
+            H2dFenceState& cur_h2d_rec = use_c1_buf ? pf_c1_h2d_ev_recorded_[li] : pf_h2d_ev_recorded_[li];
+            cudaStream_t& cur_h2d_stream = use_c1_buf ? pf_c1_h2d_stream_[li] : pf_h2d_stream_[li];
             const int cur_M = use_c1 ? p32k_c1_M_ : pf_M_;
             const bool cur_pp_ab = use_c1 ? true : pf_pp_ab_split_;
             const int cur_pp_ma = use_c1 ? p32k_c1_ma_ : pf_pp_ma_;
-            const int m0 = pf_layer_[li].next_m0;
+            const int m0 = layer_st.next_m0;
             const size_t full_elems = static_cast<size_t>(cur_M) * ds41::runtime::kEngramFlatDim;
             const bool sp_quarter_active =
                 ls.is_packed4k &&
@@ -3896,8 +4225,8 @@ private:
             const ds41::runtime::SpEngramRows layout{cur_M, cur_pp_ab ? cur_pp_ma : 0, world_size_};
             const int sp_rows = sp_quarter_active ? layout.rows(rank_) : cur_M;
 
-            if (!pf_layer_[li].consumed) {
-                if (li == 0 && pf_fused_decode_ && !pf_layer_[1].consumed) {
+            if (!layer_st.consumed) {
+                if (li == 0 && !use_c1_buf && pf_fused_decode_ && !pf_layer_[1].consumed) {
                     auto tw = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     bool ok0 = false, ok1 = false;
                     uint64_t hits0 = 0u, misses0 = 0u, hits1 = 0u, misses1 = 0u;
@@ -3964,17 +4293,17 @@ private:
                             pf_prefill_roce_mode_ = -1;
                             pf_cv_.notify_all();
                         }
-                        pf_cv_.wait(lk, [&]() { return pf_layer_[li].ready || !pf_layer_active_[li]; });
-                        layer_ok = pf_layer_[li].ready && pf_layer_[li].ok;
-                        already_gathered = pf_layer_[li].gathered;
-                        layer_sparse = pf_layer_[li].sparse_a2a;
-                        layer_raw_gpu = pf_layer_[li].raw_gpu_dequant;
-                        local_own_cnt = pf_layer_[li].sparse_local_own_count;
-                        if (prof) prof->engram_draft_hits[li] += pf_layer_[li].draft_hits;
-                        hits = pf_layer_[li].cache_hits;
-                        misses = pf_layer_[li].cache_misses;
-                        layer_lock_ms = pf_layer_[li].lock_ms;
-                        layer_deq_ms = pf_layer_[li].deq_ms;
+                        pf_cv_.wait(lk, [&]() { return layer_st.ready || !layer_active_flag; });
+                        layer_ok = layer_st.ready && layer_st.ok;
+                        already_gathered = layer_st.gathered;
+                        layer_sparse = layer_st.sparse_a2a;
+                        layer_raw_gpu = layer_st.raw_gpu_dequant;
+                        local_own_cnt = layer_st.sparse_local_own_count;
+                        if (prof) prof->engram_draft_hits[li] += layer_st.draft_hits;
+                        hits = layer_st.cache_hits;
+                        misses = layer_st.cache_misses;
+                        layer_lock_ms = layer_st.lock_ms;
+                        layer_deq_ms = layer_st.deq_ms;
                     }
                     if (prof) {
                         const double nvme_ms = StepProfileStats::ms_since(tw);
@@ -3999,7 +4328,7 @@ private:
                         if (layer_sparse) {
                             if (!run_sparse_a2a_exchange_and_scatter(
                                     li, sp_rows, layer_raw_gpu, local_own_cnt,
-                                    /*from_bg_thread=*/false, prof ? &rx_deq_ns : nullptr)) {
+                                    /*from_bg_thread=*/false, prof ? &rx_deq_ns : nullptr, use_c1_buf)) {
                                 cluster_->mark_poisoned();
                                 return ds41::runtime::EngramFetchStatus::ERROR;
                             }
@@ -4010,15 +4339,15 @@ private:
                                     pf_scratch_[li].decode_compact_tx.data(),
                                     local_own_cnt,
                                     total_expected,
-                                    pf_raw_buf_[li].data(),
+                                    cur_raw_buf.data(),
                                     /*from_bg_thread=*/false)) {
                                 return ds41::runtime::EngramFetchStatus::ERROR;
                             }
                         } else {
                             __nv_bfloat16* layer_base = pf_fused_decode_
                                 ? (pf_fused_buf_.data() + static_cast<size_t>(li) * full_elems)
-                                : pf_buf_[li].data();
-                            const bool gather_ok = (sp_quarter_active && !pf_pp_ab_split_)
+                                : cur_bf16_buf.data();
+                            const bool gather_ok = (sp_quarter_active && !cur_pp_ab)
                                 ? cluster_->hypercube_reducescatter_disjoint_bf16(
                                       layer_base,
                                       padded_rows(cur_M) * ds41::runtime::kEngramFlatDim)
@@ -4035,17 +4364,17 @@ private:
                             prof->engram_deq_ms += static_cast<double>(rx_deq_ns) * 1e-6;
                         }
                     }
-                    pf_layer_[li].gathered = true;
-                    pf_layer_[li].consumed = true;
+                    layer_st.gathered = true;
+                    layer_st.consumed = true;
                 }
             }
 
             // Pass 11A / 14B / 15M / 18B: 1-shot contiguous async H2D of ONLY needed rows!
-            const bool layer_sparse = pf_layer_[li].sparse_a2a;
-            const bool layer_raw_gpu = pf_layer_[li].raw_gpu_dequant;
+            const bool layer_sparse = layer_st.sparse_a2a;
+            const bool layer_raw_gpu = layer_st.raw_gpu_dequant;
             const __nv_bfloat16* layer_base = pf_fused_decode_
                 ? (pf_fused_buf_.data() + static_cast<size_t>(li) * full_elems)
-                : pf_buf_[li].data();
+                : cur_bf16_buf.data();
             int eff_sp_row_off = 0;
             int eff_sp_rows    = sp_rows;
             size_t sparse_buf_row_base = 0u;
@@ -4151,7 +4480,7 @@ private:
                             return ds41::runtime::EngramFetchStatus::ERROR;
                         }
                         const uint8_t* src_raw =
-                            pf_raw_buf_[li].data() +
+                            cur_raw_buf.data() +
                             local_q_row * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
                         if (cudaMemcpyAsync(
                                 d_engram_raw_stage_,
@@ -4162,7 +4491,7 @@ private:
                             return ds41::runtime::EngramFetchStatus::ERROR;
                         }
                         if (!record_h2d_event_safe(
-                                pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], stream, "pf_h2d_raw")) {
+                                cur_h2d_ev, cur_h2d_rec, cur_h2d_stream, stream, "pf_h2d_raw")) {
                             return ds41::runtime::EngramFetchStatus::ERROR;
                         }
                         if (run_head_rows > 0u) {
@@ -4185,7 +4514,7 @@ private:
                             return ds41::runtime::EngramFetchStatus::ERROR;
                         }
                         if (!record_h2d_event_safe(
-                                pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], stream, "pf_h2d")) {
+                                cur_h2d_ev, cur_h2d_rec, cur_h2d_stream, stream, "pf_h2d")) {
                             return ds41::runtime::EngramFetchStatus::ERROR;
                         }
                     }
@@ -4199,7 +4528,7 @@ private:
                         return ds41::runtime::EngramFetchStatus::ERROR;
                     }
                     const uint8_t* src_raw =
-                        pf_raw_buf_[li].data() +
+                        cur_raw_buf.data() +
                         (static_cast<size_t>(m0) + row_off) * ds41::runtime::kEngramRowsPerLayer *
                             ds41::engram::kPhysicalRowBytes;
                     __nv_bfloat16* dst = d_engram_rows_bf16 + row_off * ds41::runtime::kEngramFlatDim;
@@ -4212,7 +4541,7 @@ private:
                         return ds41::runtime::EngramFetchStatus::ERROR;
                     }
                     if (!record_h2d_event_safe(
-                            pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], stream, "pf_h2d_dec_raw")) {
+                            cur_h2d_ev, cur_h2d_rec, cur_h2d_stream, stream, "pf_h2d_dec_raw")) {
                         return ds41::runtime::EngramFetchStatus::ERROR;
                     }
                     if (run_head_rows > 0u) {
@@ -4237,7 +4566,7 @@ private:
                         return ds41::runtime::EngramFetchStatus::ERROR;
                     }
                     if (!record_h2d_event_safe(
-                            pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], stream, "pf_h2d")) {
+                            cur_h2d_ev, cur_h2d_rec, cur_h2d_stream, stream, "pf_h2d")) {
                         return ds41::runtime::EngramFetchStatus::ERROR;
                     }
                 }
@@ -4245,11 +4574,19 @@ private:
                     prof->engram_h2d_ms += StepProfileStats::ms_since(th);
                 }
             }
-            pf_layer_[li].next_m0 = m0 + mc;
+            layer_st.next_m0 = m0 + mc;
 
             // Streamed 2x16K Paired Engram: as soon as Chunk 0 finishes B1 H2D on layer `li`,
-            // immediately relaunch layer `li`'s worker for Chunk 1 into the SAME slab!
+            // transition to Chunk 1! With DS41_ENGRAM_P32K_DOUBLE_BUF=1, Chunk 1 is ALREADY
+            // running/ready in its disjoint `pf_c1_*` slab -> zero wait & zero relaunch!
             if (p32k_c1_armed_ && p32k_c1_phase_[li] == 0 && pf_layer_[li].next_m0 == pf_M_) {
+                if (p32k_c1_eager_mode_) {
+                    {
+                        std::lock_guard<std::mutex> lk(pf_mu_);
+                        p32k_c1_phase_[li] = 1;
+                    }
+                    return ds41::runtime::EngramFetchStatus::READY;
+                }
                 {
                     std::unique_lock<std::mutex> lk(pf_mu_);
                     pf_cv_.wait(lk, [&]() { return !pf_layer_active_[li] || pf_stopping_; });
@@ -4267,10 +4604,9 @@ private:
 
             // Pass 18B: Multi-Chunk Engram Lookahead Prefetch (32K-128K)!
             // Once final chunk of this step finishes Layer 14 H2D, kick off next chunk's L1+L14 NVMe!
-            if (li == 1 && pf_layer_[1].next_m0 == cur_M &&
+            if (li == 1 && layer_st.next_m0 == cur_M &&
                 (!p32k_c1_armed_ || p32k_c1_phase_[1] == 1) &&
                 la_armed_ && !la_launched_ && la_M_ > 0) {
-                p32k_c1_armed_ = false;
                 launch_armed_lookahead_now();
             }
             return ds41::runtime::EngramFetchStatus::READY;
@@ -4476,9 +4812,13 @@ private:
             }
             pf_cancel_.store(false, std::memory_order_release);
             p32k_c1_armed_ = false;
+            p32k_c1_eager_mode_ = false;
             p32k_c1_phase_ = {{0, 0}};
             pf_paired_c1_active_ = false;
+            pf_c1_pending_ = {{false, false}};
+            pf_c1_l1_nvme_done_ = false;
             pf_c1_l1_roce_done_ = false;
+            pf_l14_roce_done_ = false;
             (void)pf_gen_.publish_both();
         }
         la_launched_ = true;
@@ -4508,6 +4848,7 @@ private:
     bool prio_l1_enabled_ = parse_prio_l1_enabled();
     bool sparse_a2a_enabled_ = parse_sparse_a2a_enabled();
     bool gpu_dequant_enabled_ = ds41::engram::engram_gpu_dequant_enabled_from_env();
+    bool p32k_double_buf_enabled_ = ds41::engram_p32k_dbuf::env_enabled();
     bool lookahead_enabled_ = ds41::engram::engram_lookahead_enabled_from_env();
     bool par_cache_enabled_ = ds41::engram::engram_par_cache_enabled_from_env();
     bool direct_dst_enabled_ = ds41::engram::engram_direct_dst_enabled_from_env();
@@ -4530,6 +4871,7 @@ private:
     inline static std::atomic<ds41::tp2::NvmeArbiter*> global_tp2_nvme_arbiter_{nullptr};
     HostWorkerPool engram_pool_l1_{8};
     HostWorkerPool engram_pool_l14_{8};
+    HostWorkerPool engram_rx_pool_{4};
 
     ds41::engram::ExactHash hash_;
     uint64_t primes_[2][ds41::runtime::kEngramRowsPerLayer]{};
@@ -4539,6 +4881,7 @@ private:
 
     // Per-layer reused scratch buffers (zero contention between parallel L1 & L14 prefetch threads!)
     std::array<LayerScratch, 2> pf_scratch_{};
+    std::array<LayerScratch, 2> pf_c1_scratch_{};
     LayerScratch draft_pf_scratch_{};
     LayerScratch draft_pf_scratch_l14_{};
     LayerScratch sync_scratch_{};
@@ -4558,12 +4901,17 @@ private:
 
     std::array<PinnedHostBuf<__nv_bfloat16>, 2> pf_buf_{};
     std::array<PinnedHostBuf<uint8_t>, 2> pf_raw_buf_{};
+    std::array<PinnedHostBuf<__nv_bfloat16>, 2> pf_c1_buf_{};
+    std::array<PinnedHostBuf<uint8_t>, 2> pf_c1_raw_buf_{};
     uint8_t* d_engram_raw_stage_ = nullptr;
     size_t d_engram_raw_stage_cap_ = 0u;
     PinnedHostBuf<__nv_bfloat16> pf_fused_buf_;
     std::array<cudaEvent_t, 2> pf_h2d_ev_{};
     std::array<H2dFenceState, 2> pf_h2d_ev_recorded_{H2dFenceState::NONE, H2dFenceState::NONE};
     std::array<cudaStream_t, 2> pf_h2d_stream_{};
+    std::array<cudaEvent_t, 2> pf_c1_h2d_ev_{};
+    std::array<H2dFenceState, 2> pf_c1_h2d_ev_recorded_{H2dFenceState::NONE, H2dFenceState::NONE};
+    std::array<cudaStream_t, 2> pf_c1_h2d_stream_{};
 
     // Async parallel background prefetch worker state (2 dedicated threads: L1 & L14!)
     std::vector<int32_t> batch_slots_;
@@ -4608,10 +4956,17 @@ private:
     int pf_M_ = 0;
     bool pf_pp_ab_split_ = false;
     int pf_pp_ma_ = 0;
-    // Streamed 2x16K Paired Engram Chunk 1 metadata snapshot (<= 0.69 MiB; 0 extra pinned slab bytes!).
+    // Streamed 2x16K Paired Engram Chunk 1 metadata snapshot (<= 0.69 MiB; opt-in double-buffered via DS41_ENGRAM_P32K_DOUBLE_BUF=1).
     bool p32k_c1_armed_ = false;
+    bool p32k_c1_eager_mode_ = false;
     bool pf_paired_c1_active_ = false;
+    bool pf_c1_l1_nvme_done_ = false;
     bool pf_c1_l1_roce_done_ = false;
+    bool pf_l14_roce_done_ = false;
+    std::array<bool, 2> pf_c1_layer_active_{{false, false}};
+    std::array<bool, 2> pf_c1_pending_{{false, false}};
+    std::array<uint64_t, 2> pf_c1_gen_{{0u, 0u}};
+    std::array<PrefetchLayerState, 2> pf_c1_layer_{};
     std::array<int, 2> p32k_c1_phase_{{0, 0}};
     int p32k_c1_M_ = 0;
     int p32k_c1_ma_ = 0;
