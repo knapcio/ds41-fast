@@ -149,10 +149,6 @@ inline ds41::tp2::StreamWaveRule stream_wave_rule(int bank_slots) noexcept {
     return r;
 }
 
-inline bool env_prefill_wave_first() noexcept {
-    return parse_env_bool_flag(std::getenv("DS41_PREFILL_WAVE_FIRST"), false);
-}
-
 // What the 32K layer-major encoder needs before the scheduler may offer it a pair of 16K chunks. Both ranks vote
 // on it once at startup. Conditions that change per request are checked again before each pair.
 struct LayerMajorGate {

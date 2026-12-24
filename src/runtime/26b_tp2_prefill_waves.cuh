@@ -593,7 +593,6 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             !tp2_start_bank_read(layer, plan.waves[0].cold_eids, 0, reads[0], err_out)) return false;
     }
     const int num_waves = static_cast<int>(plan.waves.size());
-    const bool wave_first = wl::env_prefill_wave_first();
     for (int w = 0; w < num_waves; ++w) {
         const int bank = first_bank ^ (w & 1), next = bank ^ 1;
         tp2_trace('w', layer, w, bank, 0, false);
@@ -601,14 +600,11 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             return fail("TP=2 cold bank read failed");
         }
         tp2_trace('d', layer, w, bank, 0, false);
-        // Submitting a bank blocks until most of it is off the queue. So the GPU gets its wave first.
-        const auto& wave = plan.waves[static_cast<size_t>(w)];
-        if (wave_first && !run_wave(wave, bank, num_waves == 1)) return false;
         const bool started = w + 1 < num_waves
             ? tp2_start_bank_read(layer, plan.waves[static_cast<size_t>(w + 1)].cold_eids, next,
                                   reads[static_cast<size_t>(next)], err_out)
             : tp2_start_prestream(prestream_layer, next, err_out);
-        if (!started || (!wave_first && !run_wave(wave, bank, num_waves == 1))) return false;
+        if (!started || !run_wave(plan.waves[static_cast<size_t>(w)], bank, num_waves == 1)) return false;
     }
     drain_on_failure.rt = nullptr;
     return true;
