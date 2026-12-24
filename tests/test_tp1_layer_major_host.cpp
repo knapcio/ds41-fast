@@ -567,6 +567,8 @@ public:
 
     int  tp2_prestream_after(int layer, int) const noexcept { return layer + 1 < tp2_pf_end_layer_ ? layer + 1 : -1; }
     bool tp2_bulk_cold(int, int) const noexcept { return false; }
+    void tp2_trace(char, int, int, int, int, bool) noexcept {}
+    void tp2_trace_flush() noexcept {}
     bool tp2_start_prestream(int layer, int bank, std::string*) {
         CHECK(!prestream_valid && (bank == 0 || bank == 1));
         if (layer >= 0) prestream_valid = true, prestream_layer = layer;

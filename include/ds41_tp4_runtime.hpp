@@ -39,6 +39,7 @@
 #include "ds41_tp2_experts_format.hpp"
 #include "ds41_tp2_memory_budget.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
+#include "ds41_tp2_prefill_stream.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_tail_batch.hpp"
@@ -956,10 +957,8 @@ enum class RingArSite : uint32_t; // ds41_gpu_direct_ring.hpp
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -5503,7 +5502,7 @@ private:
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
-    bool tp2_admit_seeds(const std::vector<ds41::tp2::PrefillAdmitEntry>& seeds, int e_lo, int e_hi, int bank,
+    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
                          std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
@@ -5541,43 +5540,6 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
     };
-    // DS41_TP2_PROFILE_NVME: where the encoder sweeps of one pass wait for the NVMe. One line behind layer 19.
-    struct Tp2SweepProfile {
-        bool     on = false;
-        uint64_t t_begin = 0, first_ns = 0, later_ns = 0, starved_ns = 0, bank_ns = 0;
-        int      rows = 0, sweeps = 0, active = 0, cold = 0, waves = 0;
-
-        uint64_t now() const noexcept {
-            return on ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count()) : 0ULL;
-        }
-        void begin(int layer, int m) noexcept {
-            if (!on || layer != 0) return;
-            *this = Tp2SweepProfile{};
-            on = true;
-            t_begin = now();
-            rows = m;
-        }
-        void sweep(int n_active, int n_cold, int n_waves) noexcept {
-            ++sweeps, active += n_active, cold += n_cold, waves += n_waves;
-        }
-        void read_wait(uint64_t t0, bool first, bool gpu_idle) noexcept {
-            if (!on) return;
-            const uint64_t ns = now() - t0;
-            (first ? first_ns : later_ns) += ns;
-            if (gpu_idle) starved_ns += ns;
-        }
-        void bank_wait(uint64_t t0) noexcept { bank_ns += now() - t0; }
-        void end(int layer, int rank) const noexcept {
-            if (!on || layer != 19 || rows == 0) return;
-            std::fprintf(stderr, "[ds41_pf_sweep] rank=%d rows=%d L0-19 %.0f ms: read wait first %.0f later %.0f (GPU idle at the "
-                         "end %.0f), bank wait %.0f; %d sweeps, active %d, cold %d, waves %d\n", rank, rows,
-                         static_cast<double>(now() - t_begin) / 1e6, static_cast<double>(first_ns) / 1e6,
-                         static_cast<double>(later_ns) / 1e6, static_cast<double>(starved_ns) / 1e6,
-                         static_cast<double>(bank_ns) / 1e6, sweeps, active, cold, waves);
-        }
-    } tp2_pf_prof_;
-
     // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared tail pass up to four
     // prompts.
     static constexpr int kTp2MaxPrefillChunks = std::max(ds41::tp2_tail::kMaxPrompts, ds41::tp1_lm::kMaxSubchunks);
@@ -5588,6 +5550,16 @@ private:
     bool tp2_start_bank_read(int layer, std::vector<uint16_t> eids, int bank,
                              ds41::tp2::PrefillBankHandle& handle, std::string* err_out);
     bool tp2_start_prestream(int layer, int bank, std::string* err_out);
+    // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
+    bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
+    bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out);
+    void tp2_stream_guess(int layer);
+    ds41::tp2::PrefillStream tp2_pf_stream_;
+    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
+    int32_t* d_tp2_guess_eids_ = nullptr;
+    float*   d_tp2_guess_rw_   = nullptr;
+    int32_t* d_tp2_guess_blk_  = nullptr;
+    int32_t* h_tp2_guess_blk_  = nullptr;
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk) const noexcept;
@@ -5651,6 +5623,10 @@ private:
     int      tp2_pf_prestream_bank_      = 0;
     ds41::tp2::PrefillBankHandle tp2_pf_prestream_handle_{};
     int      tp2_pf_end_layer_           = kNumLayers; // first layer the running prefill does not compute
+    struct Tp2WaveTrace; // DS41_PREFILL_WAVE_TRACE, measurement only
+    std::shared_ptr<Tp2WaveTrace> tp2_wave_trace_;
+    void tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept;
+    void tp2_trace_flush() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     uint64_t tp2_prefill_seed_tag_       = 0ULL;

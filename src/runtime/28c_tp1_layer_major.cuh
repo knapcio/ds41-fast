@@ -350,6 +350,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     bool moe(int layer) {
         const int total = group.rows();
         std::array<Tp2PrefillChunk, ds41::tp1_lm::kMaxSubchunks> chunks{};
+        rt.tp2_trace('A', layer, 0, 0, total, true);
         for (int s = 0; s < group.count; ++s) {
             const Tp1LmFrame& f = frames[static_cast<size_t>(s)];
             Tp2PrefillChunk& c = chunks[static_cast<size_t>(s)];
@@ -360,8 +361,12 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             c.M         = rows(s);
             if (!bind_csr(s) || !rt.tp2_read_chunk_csr(rt.d_num_active_, c, err_out)) return false;
         }
-        return rt.run_tp2_prefill_wave_sweep(layer, rt.tp2_prestream_after(layer, total), rt.tp2_bulk_cold(layer, total),
-                                             chunks.data(), group.count, [this](int s) { return bind_csr(s); }, err_out);
+        if (!rt.run_tp2_prefill_wave_sweep(layer, rt.tp2_prestream_after(layer, total), rt.tp2_bulk_cold(layer, total),
+                                           chunks.data(), group.count, [this](int s) { return bind_csr(s); }, err_out)) {
+            return false;
+        }
+        if (layer + 1 >= rt.tp2_pf_end_layer_) rt.tp2_trace_flush();
+        return true;
     }
 
     bool decoder(int s) {
