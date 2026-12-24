@@ -1814,6 +1814,14 @@ cuda-check: cuda-check-offload | $(BUILD)
 cuda-check-offload: tests/test_offload_cuda_smoke.cu | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $(BUILD)/test_offload_cuda_smoke.o
 
+# The next-layer expert guesses of the GPU against their host twin. No model needed.
+.PHONY: test-offload-router-pred-gpu
+$(BUILD)/test_offload_router_pred_gpu: tests/test_offload_router_pred_gpu.cu include/ds41_nvme_router_pred.cuh include/ds41_nvme_router_pred.hpp include/ds41_tp2_cold_shield.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_decode_fused.cuh | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-offload-router-pred-gpu: $(BUILD)/test_offload_router_pred_gpu
+	./$(BUILD)/test_offload_router_pred_gpu
+
 # Both CUDA and C++ objects depend on shared headers, including include/ds41_gpu_direct_ring.hpp.
 LIB_CUDA_HDRS := $(wildcard include/*.hpp include/*.cuh include/*.h kernels/* vision/*.hpp) \
 	include/ds41_sparknet_config.hpp include/ds41_sparknet_transport.cuh

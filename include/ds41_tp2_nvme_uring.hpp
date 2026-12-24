@@ -957,7 +957,7 @@ struct ExpertReadOp {
     uint32_t byte_len    = static_cast<uint32_t>(kExpertSlotBytes);
     uint16_t buf_index   = 0u;
     uint32_t slot_tag    = 0u; // Optional caller-defined tag
-    uint32_t ready_bytes = 0u; // Role-major reads only: W13 bytes the read-ahead lane has put, or is putting, at dst
+    uint32_t ready_bytes = 0u; // Role-major reads only: leading bytes the read-ahead lane has put, or is putting, at dst
 };
 
 struct UringReadSqe {
@@ -1504,6 +1504,7 @@ struct ReadAheadChunk {
     enum class State : uint8_t { Free, InFlight, Landed, Failed };
     State          state       = State::Free;
     bool           needed      = false; // the running demand read counts on these bytes
+    bool           needed_w2   = false; // ... for W2 only: the W13 signal does not wait for them
     uint32_t       gen         = 0u;
     uint32_t       bytes       = 0u;
     uint32_t       slot_tag    = 0u;
@@ -1712,8 +1713,9 @@ public:
     //     (24 or 48 x 128 KiB, mod-8 SQEs per expert) in parallel with GPU `W13 + SwiGLU`, issues
     //     ARM64 `dmb osh`, and returns true so caller publishes `done_seq` (`w2_done_seq`).
     //   - Fail-closed on EIO / ShortRead / Timeout / ForeignCqe in EITHER phase!
-    //   - An op with `ready_bytes` skips that part of W13. `on_w13_ready()` then also waits for the read-ahead chunks
-    //     that are still writing it, and one of those failing fails the read. Other chunks stay in the background.
+    //   - An op with `ready_bytes` skips that part: W13 first, then W2. `on_w13_ready()` then also waits for the
+    //     read-ahead chunks that are still writing W13, the return for those of W2, and one of them failing fails the
+    //     read. Other chunks stay in the background.
     bool read_experts_role_major_sync(
         const ExpertReadOp* ops,
         uint32_t count,
@@ -1751,7 +1753,7 @@ public:
         for (uint32_t i = 0u; i < count; ++i) {
             const auto& op = ops[i];
             if (op.byte_len < total_role_bytes || !op.dst ||
-                op.ready_bytes > w13_block_bytes || (op.ready_bytes % kPageBytes) != 0u ||
+                op.ready_bytes > total_role_bytes || (op.ready_bytes % kPageBytes) != 0u ||
                 !is_o_direct_aligned(op.file_offset, op.dst, op.byte_len) ||
                 op.file_offset > std::numeric_limits<uint64_t>::max() - op.byte_len) {
                 latch_fault_locked(NvmeFaultCode::BadAlign);
@@ -1776,21 +1778,25 @@ public:
         w2_ops_scratch_.reserve(count);
 
         uint64_t w13_bytes = 0ULL;
+        uint64_t w2_bytes  = 0ULL;
         for (const auto& op : sorted_ops_scratch_) {
             auto* base_ptr = static_cast<uint8_t*>(op.dst);
+            const uint32_t ready_w13 = std::min<uint32_t>(op.ready_bytes, w13_block_bytes);
+            const uint32_t ready_w2  = op.ready_bytes - ready_w13;
             ExpertReadOp w13{};
-            w13.file_offset = op.file_offset + op.ready_bytes;
-            w13.dst         = base_ptr + op.ready_bytes;
-            w13.byte_len    = w13_block_bytes - op.ready_bytes;
+            w13.file_offset = op.file_offset + ready_w13;
+            w13.dst         = base_ptr + ready_w13;
+            w13.byte_len    = w13_block_bytes - ready_w13;
             w13_bytes += w13.byte_len;
             w13.buf_index   = op.buf_index;
             w13.slot_tag    = op.slot_tag;
             w13_ops_scratch_.push_back(w13);
 
             ExpertReadOp w2{};
-            w2.file_offset = op.file_offset + static_cast<uint64_t>(w13_block_bytes);
-            w2.dst         = base_ptr + w13_block_bytes;
-            w2.byte_len    = w2_block_bytes;
+            w2.file_offset = op.file_offset + static_cast<uint64_t>(w13_block_bytes) + ready_w2;
+            w2.dst         = base_ptr + w13_block_bytes + ready_w2;
+            w2.byte_len    = w2_block_bytes - ready_w2;
+            w2_bytes += w2.byte_len;
             w2.buf_index   = op.buf_index;
             w2.slot_tag    = op.slot_tag;
             w2_ops_scratch_.push_back(w2);
@@ -1804,7 +1810,6 @@ public:
         const uint32_t qd          = backend_->ring_entries();
         const uint32_t gen_w13     = alloc_generation_locked();
         const uint32_t gen_w2      = alloc_generation_locked();
-        const uint64_t w2_bytes    = static_cast<uint64_t>(count) * static_cast<uint64_t>(w2_block_bytes);
         const uint64_t total_bytes = w13_bytes + w2_bytes;
 
         uint32_t w13_real = 0u, w13_pad = 0u;
@@ -1826,16 +1831,17 @@ public:
         const uint32_t combined_pad  = need_pad ? pad_count_mod8(combined_real, qd) : 0u;
         const uint32_t combined_sqes = combined_real + combined_pad;
 
-        const bool combined = combined_real > 0u && combined_sqes <= qd && total_bytes <= kBlkMqMaxInflightBytes;
+        // Also with nothing left to read: chunks that are still landing then finish the read.
+        const bool combined = combined_sqes <= qd && total_bytes <= kBlkMqMaxInflightBytes;
 
         // The read-ahead chunks stay in flight next to a combined read. A batch that would not fit with them, or that
         // needs waves of its own, lets them land first.
-        uint32_t ahead_rem = 0u;
-        if (!mark_needed_read_ahead_locked(sorted_ops_scratch_, ahead_rem)) return false;
+        uint32_t ahead_rem = 0u, ahead_w2_rem = 0u;
+        if (!mark_needed_read_ahead_locked(sorted_ops_scratch_, w13_block_bytes, ahead_rem, ahead_w2_rem)) return false;
         if (!combined || combined_sqes + read_ahead_inflight_locked() > qd ||
             total_bytes + read_ahead_inflight_bytes_locked() > kBlkMqMaxInflightBytes) {
             if (!reap_read_ahead_locked(/*blocking=*/true) ||
-                !mark_needed_read_ahead_locked(sorted_ops_scratch_, ahead_rem)) {
+                !mark_needed_read_ahead_locked(sorted_ops_scratch_, w13_block_bytes, ahead_rem, ahead_w2_rem)) {
                 return false;
             }
         }
@@ -1933,7 +1939,7 @@ public:
                                                 : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
             const uint64_t deadline_ns = steady_now_ns() + eff_timeout_ms * 1000000ULL;
 
-            while (w13_rem > 0u || ahead_rem > 0u || w2_rem > 0u || pad_rem > 0u) {
+            while (w13_rem > 0u || ahead_rem > 0u || w2_rem > 0u || ahead_w2_rem > 0u || pad_rem > 0u) {
                 if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
                     arb_guard.release_all();
                     latch_fault_locked(NvmeFaultCode::RingClosed);
@@ -1995,7 +2001,7 @@ public:
                                 latch_fault_locked(cqe.res < 0 ? NvmeFaultCode::IoError : NvmeFaultCode::ShortRead);
                                 return false;
                             }
-                            --ahead_rem;
+                            --(chunk->needed_w2 ? ahead_w2_rem : ahead_rem);
                             notify_w13();
                         }
                         continue;
@@ -2891,20 +2897,24 @@ private:
 
     // Finds the chunks that still write into the `ready_bytes` of these ops. A chunk in there that has failed since
     // the caller last collected fails the read: the caller already counts its bytes as present.
-    bool mark_needed_read_ahead_locked(const std::vector<ExpertReadOp>& ops, uint32_t& out_inflight) noexcept {
-        out_inflight = 0u;
+    bool mark_needed_read_ahead_locked(
+        const std::vector<ExpertReadOp>& ops, uint32_t w13_block_bytes, uint32_t& out_w13, uint32_t& out_w2
+    ) noexcept {
+        out_w13 = out_w2 = 0u;
         for (ReadAheadChunk& c : read_ahead_) {
             if (c.state == ReadAheadChunk::State::Free) continue;
-            c.needed = std::any_of(ops.begin(), ops.end(), [&c](const ExpertReadOp& op) noexcept {
-                const uint8_t* lo = static_cast<const uint8_t*>(op.dst);
-                return op.ready_bytes > 0u && c.dst >= lo && c.dst + c.bytes <= lo + op.ready_bytes;
+            const auto op = std::find_if(ops.begin(), ops.end(), [&c](const ExpertReadOp& o) noexcept {
+                const uint8_t* lo = static_cast<const uint8_t*>(o.dst);
+                return o.ready_bytes > 0u && c.dst >= lo && c.dst + c.bytes <= lo + o.ready_bytes;
             });
+            c.needed    = op != ops.end();
+            c.needed_w2 = c.needed && c.dst >= static_cast<const uint8_t*>(op->dst) + w13_block_bytes;
             if (!c.needed) continue;
             if (c.state == ReadAheadChunk::State::Failed) {
                 latch_fault_locked(NvmeFaultCode::IoError);
                 return false;
             }
-            out_inflight += (c.state == ReadAheadChunk::State::InFlight) ? 1u : 0u;
+            if (c.state == ReadAheadChunk::State::InFlight) ++(c.needed_w2 ? out_w2 : out_w13);
         }
         return true;
     }

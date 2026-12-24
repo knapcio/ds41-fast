@@ -111,7 +111,8 @@ struct LookaheadPlan {
     static constexpr uint32_t kCapacity = 6u; // The widest doorbell hint
     uint32_t layer = 0u;
     uint32_t count = 0u;
-    std::array<uint16_t, kCapacity> eids{}; // Most confident first
+    std::array<uint16_t, kCapacity> eids{};  // Most confident first
+    std::array<uint8_t, kCapacity>  later{}; // 1 = the expert is of `layer` + 1; those come last
 };
 static_assert(kLookaheadMaxExperts <= LookaheadPlan::kCapacity);
 

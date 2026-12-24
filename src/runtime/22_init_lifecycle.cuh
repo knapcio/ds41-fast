@@ -2929,6 +2929,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     pcfg.rank          = static_cast<uint32_t>(weights_->rank());
     pcfg.lookahead_max      = read_ahead.max_guesses;
     pcfg.guess_from_history = read_ahead.from_history;
+    pcfg.lookahead_whole    = tp2_router_pred_.enabled && tp2_router_pred_.whole;
     pcfg.enable_role_major_pipeline =
         (slot_bytes == offload_spec.slot_bytes) &&
         env_flag_default_on("DS41_TP2_ROLE_MAJOR_PIPELINE");
@@ -2973,8 +2974,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_);
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
+                     tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1,
                      read_ahead.from_history ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
     }
