@@ -179,7 +179,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
 | `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Places that each of the two prefill banks has for itself; it borrows 32 more from decoding. `32` gives waves of 64 experts for 432&nbsp;MiB more memory |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
-| `DS41_ENC_CQSP64` | `0` | `1` turns on sequence-parallel attention in the encoder layers, and with it a prefill path that runs 32K tokens layer by layer |
+| `DS41_ENC_CQSP64` | `1` | Prefill: each Spark computes the encoder attention of its own half of the prompt rows, which needs less traffic between the two. `0` splits the attention heads instead. The output is the same |
 | `DS41_OFFLOAD_EMBED` | `0` | `1` leaves `embed.weight` on the SSD, with 16,384 of its rows in RAM, and frees about 1.08&nbsp;GiB. `DS41_TP2_AVG_CAP=auto` gives that memory to experts |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights only when an image arrives. `0` keeps them in RAM. `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) sets how long they stay |

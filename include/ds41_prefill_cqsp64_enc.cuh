@@ -180,7 +180,7 @@ inline constexpr Cqsp64QtiledPlan select_cqsp64_qtiled_plan(
 
 inline bool env_enc_cqsp64_enabled() noexcept {
     const char* v = std::getenv("DS41_ENC_CQSP64");
-    if (!v || !*v) return true; // Default ON when W == 4 and free RAM allows
+    if (!v || !*v) return true; // Default ON with two or more ranks; pre-sharded packs also need free RAM
     return std::atoi(v) != 0;
 }
 

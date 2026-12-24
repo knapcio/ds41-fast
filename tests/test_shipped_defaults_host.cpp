@@ -234,6 +234,7 @@ std::vector<Row> table() {
         {"DS41_RING_RSAG_HELPER_SPIN_MS", "50", kValue, [] {
             return n(static_cast<long long>(ds41::comm::parse_rsag_helper_spin_ns_env() / 1000000ull)); }},
         {"DS41_PREFILL_CQSP64_ALL_CHUNKS", "1", kOn, [] { return b(ds41::prefill_cqsp64::env_cqsp64_all_chunks()); }},
+        {"DS41_ENC_CQSP64", "1", kOn, {}, "src/runtime/23_cqsp_comm.cuh", "const bool enc_want = env_enc_cqsp64();"},
         {"DS41_GLP_FUSED", "1", kOn, [] { const auto s = ds41::glp::glp_fused_switches_from_env(); return b(s.ffn && s.ag); }},
 
         // Off until qualified, or a choice with a cost
@@ -386,6 +387,8 @@ std::vector<Row> table() {
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
          }},
+        {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
+         "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {
              // On at one node only.

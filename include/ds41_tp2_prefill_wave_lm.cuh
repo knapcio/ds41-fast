@@ -77,12 +77,12 @@ inline bool env_tp2_prefill_eid_wave() noexcept {
     return parse_tp2_prefill_eid_wave_env(std::getenv("DS41_TP2_PREFILL_EID_WAVE"), true);
 }
 
-inline bool parse_tp2_prefill_layer_major_env(const char* raw, bool default_val = true) noexcept {
+inline bool parse_tp2_prefill_layer_major_env(const char* raw, bool default_val = false) noexcept {
     return parse_env_bool_flag(raw, default_val);
 }
 
 inline bool env_tp2_prefill_layer_major() noexcept {
-    return parse_tp2_prefill_layer_major_env(std::getenv("DS41_TP2_PREFILL_LAYER_MAJOR"), true);
+    return parse_tp2_prefill_layer_major_env(std::getenv("DS41_TP2_PREFILL_LAYER_MAJOR"), false);
 }
 
 inline bool parse_tp2_prefill_bank0_prestream_env(const char* raw, bool default_val = false) noexcept {
