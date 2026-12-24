@@ -228,6 +228,9 @@ void test_bank_plan() {
     using tp2::plan_prefill_banks;
     // The defaults: 2 x 8 own slots and 64 staging slots make 2 x 40 without another byte.
     CHECK(plan_prefill_banks(8, 64, true).own == 8u && plan_prefill_banks(8, 64, true).borrowed == 32u);
+    // One node: 32 staging slots make 2 x 24.
+    CHECK(ds41::tp::NvmeOffloadSpec::for_world(1).default_staging_slots == 32u);
+    CHECK(plan_prefill_banks(8, 32, true).own == 8u && plan_prefill_banks(8, 32, true).total() == 24u);
     CHECK(plan_prefill_banks(32, 64, true).total() == 64u);
     CHECK(plan_prefill_banks(8, 64, false).total() == 8u);
     CHECK(plan_prefill_banks(8, 1, true).total() == 8u);
@@ -510,7 +513,30 @@ void test_wiring() {
 
 } // namespace
 
+// One node: 2,304 columns, raw slots of 18 MiB only.
+void test_one_node_slots() {
+    CHECK(tma::enabled_for(1152) && tma::enabled_for(2304) && !tma::enabled_for(576) && !tma::enabled_for(768));
+    const auto raw = ds41::tp::make_offload_blob_offsets(2304);
+    CHECK(raw.slot_bytes == 2u * kSlot);
+    tma::SlotIndex index;
+    index.clear(raw);
+    CHECK(index.add_slab(at(0), 123) && index.add_slab(at(1000), 24));
+    CHECK(index.find(at(2)) == 1 && index.find(at(1)) == -1 && index.find(at(1002)) == 124);
+    CHECK(!index.add_slab(at(245), 1)); // the last half of the first slab
+    std::vector<tma::TensorMapBytes> maps(2u * static_cast<size_t>(index.size()));
+    std::array<const uint8_t*, tma::kExperts> bases{};
+    bases[7] = at(1002);
+    auto table = std::make_unique<tma::WaveTable>();
+    CHECK(tma::fill_wave_table(bases.data(), index, maps, *table));
+    CHECK(table->s1[7] == at(1002) + raw.off_s1 && table->s3[7] == at(1002) + raw.off_s3);
+    CHECK(table->w2[7] == at(1002) + raw.off_w2 && table->s2[7] == at(1002) + raw.off_s2);
+    index.clear();
+    CHECK(index.size() == 0 && index.raw().slot_bytes == kSlot);
+    CHECK(tma::w1w3_blocks(960, 3, 2304) == 2 * tma::w1w3_blocks(960, 3));
+}
+
 int main() {
+    test_one_node_slots();
     test_tma_switch();
     test_slot_index();
     test_wave_table(false);

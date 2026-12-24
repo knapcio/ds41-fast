@@ -89,13 +89,12 @@ struct DeadRowsTauConfig {
     uint32_t min_live_drafts    = 0u;    // Minimum unpruned drafts (0 allows root-only when S_1 < tau)
     double   nvme_slope_boost   = 0.0;   // Optional additive tau lift under elevated cold-miss rate
 
-    // Opt-in / TP=2-aware environment parser:
-    //   - On world_size == 2 with TP=2 offload active: defaults to tau = 0.25 unless overridden.
-    //   - On world_size != 2: defaults to OFF (tau = 0.0) unless explicitly opted in via env.
+    // Environment parser:
+    //   - One or two ranks with NVMe offload active: defaults to tau = 0.25 unless overridden.
+    //   - Otherwise: defaults to OFF (tau = 0.0) unless explicitly opted in via env.
     static DeadRowsTauConfig from_env(int world_size = 2, bool tp2_offload = true) noexcept {
         DeadRowsTauConfig cfg{};
-        const bool tp2_def = (world_size == 2 && tp2_offload);
-        cfg.tau = tp2_def ? 0.25 : 0.0;
+        cfg.tau = (tp2_offload && ds41::tp::uses_nvme_offload(world_size)) ? 0.25 : 0.0;
         if (const char* e = std::getenv("DS41_TP2_DEAD_ROWS_TAU"); e && *e) {
             char* end = nullptr;
             const double v = std::strtod(e, &end);
@@ -252,7 +251,7 @@ inline bool knapsack_k_enabled_from_env(int world_size = 2, bool tp2_offload = t
     if (const char* e = std::getenv("DS41_TP2_KNAPSACK_K"); e && *e) {
         return std::atoi(e) != 0;
     }
-    return (world_size == 2 && tp2_offload);
+    return tp2_offload && ds41::tp::uses_nvme_offload(world_size);
 }
 
 struct KnapsackStreamInput {

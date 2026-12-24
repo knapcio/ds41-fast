@@ -298,7 +298,7 @@ $(BUILD)/test_spec_fork_exact: tests/test_spec_fork_exact.cpp include/ds41_spec_
 $(BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_kv_nvme_l2.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_kv_nvme_l2_host.cpp -o $@
 
-$(BUILD)/test_spec_memory_host: tests/test_spec_memory_host.cpp include/ds41_spec_memory.hpp include/ds41_engram_prewarm.hpp include/ds41_engram_hot_cache.hpp include/ds41_block_verify.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_spec_memory_host: tests/test_spec_memory_host.cpp include/ds41_spec_memory.hpp include/ds41_engram_prewarm.hpp include/ds41_engram_hot_cache.hpp include/ds41_block_verify.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_spec_memory_host.cpp -o $@
 
 $(BUILD)/test_z2b_mxfp8_host: tests/test_z2b_mxfp8_host.cpp include/ds41_z2b_mxfp8.hpp include/ds41_z2b_runtime_bridge.cuh | $(BUILD)
@@ -902,7 +902,7 @@ test-host: $(BUILD)/test_dspark_k7_protect_host
 $(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-TP1_HOST_BINS := $(BUILD)/test_tp1_kernels_and_pack_host
+TP1_HOST_BINS := $(BUILD)/test_tp1_kernels_and_pack_host $(BUILD)/test_waveD_embed_offload_host
 
 TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_layout_host \
@@ -960,7 +960,7 @@ $(BUILD)/test_tp2_w1_memory_host: tests/test_tp2_w1_memory_host.cpp $(BUILD)/hos
 $(BUILD)/test_tp2_w2_nvme_engram_host: tests/test_tp2_w2_nvme_engram_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_engram_hot_cache.hpp include/ds41_engram_rowcache_4way.hpp include/ds41_engram_uring.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_split_moe.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
-$(BUILD)/test_tp2_w3_sched_spec_host: tests/test_tp2_w3_sched_spec_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_copy_first_drafter.hpp include/ds41_packed_short_prefill.hpp include/ds41_prefill_slice.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_w3_sched_spec_host: tests/test_tp2_w3_sched_spec_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_copy_first_drafter.hpp include/ds41_packed_short_prefill.hpp include/ds41_prefill_slice.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_tp2_w4_kernels_roce_host: tests/test_tp2_w4_kernels_roce_host.cpp include/ds41_decode_graph.hpp include/ds41_ptx_l2_hints.cuh include/ds41_roce_td_verbs.hpp include/ds41_config.h | $(BUILD)
@@ -969,7 +969,7 @@ $(BUILD)/test_tp2_w4_kernels_roce_host: tests/test_tp2_w4_kernels_roce_host.cpp 
 $(BUILD)/test_tp2_nvme_uring_host: tests/test_tp2_nvme_uring_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
-$(BUILD)/test_tp2_nvme_proxy_host: tests/test_tp2_nvme_proxy_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_nvme_proxy_host: tests/test_tp2_nvme_proxy_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
 $(BUILD)/test_tp2_split_moe_host: tests/test_tp2_split_moe_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
@@ -990,11 +990,20 @@ $(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp $(BU
 $(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp include/ds41_tp2_expert_cache.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_tp2_dynamic_k_host: tests/test_tp2_dynamic_k_host.cpp include/ds41_tp2_dynamic_k.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_tp3_cost_scale.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_dynamic_k_host: tests/test_tp2_dynamic_k_host.cpp include/ds41_tp2_dynamic_k.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_tp3_cost_scale.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_tp1_kernels_and_pack_host: tests/test_tp1_kernels_and_pack_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_nvme_offload_spec.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_moe_w2_geom.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_config.h pack/pack_model_1214.py | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+# The runtime's staging code with its kernel launch rewritten to a plain call, for a CPU stand-in of the stream.
+$(BUILD)/gen/embed_stage_host.inc: src/runtime/22b_embed_stage.cuh
+	@mkdir -p $(BUILD)/gen
+	sed 's/<<<\(.*\)>>>(/.launch(\1)(/' $< > $@.tmp && mv $@.tmp $@
+
+# Writes one full-size table (1.3 GB) to $TMPDIR and removes it.
+$(BUILD)/test_waveD_embed_offload_host: tests/test_waveD_embed_offload_host.cpp $(BUILD)/gen/embed_stage_host.inc $(BUILD)/host/src/pack_vmm_loader.o include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_nvme_offload_spec.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
 
 .PHONY: test-tp1 test-tp2
 test-tp1: $(TP1_HOST_BINS)
@@ -1668,14 +1677,16 @@ test-w1w3-pipe-single-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
 $(BUILD)/test_prefill_moe_width_gpu_%: tests/test_prefill_moe_width_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh tests/shared_w2_reference.cuh include/ds41_decode_moe_opt.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_direct_mr.cuh $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -DDS41_FIXTURE_INTER=$* -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
 
-# DS41_TP2_PREFILL_TMA: P43A + P24A at width 1152 on waves of resident and cold experts against the scalar slot
-# kernels, every output byte, for one chunk and for up to four behind one set of waves. One GB10, no network, no weights.
-$(BUILD)/test_tp2_prefill_waves_gpu: tests/test_tp2_prefill_waves_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh tests/shared_w2_reference.cuh include/ds41_tp2_prefill_tma.cuh include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_decode_moe_opt.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_direct_mr.cuh $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
+# DS41_TP2_PREFILL_TMA: P43A + P24A on waves of resident and cold experts against the scalar slot kernels, every output
+# byte, for one chunk and for up to four behind one set of waves. One GB10, no network, no weights. Width 1152 is one of
+# two nodes, 2304 is the single node.
+$(BUILD)/test_tp2_prefill_waves_gpu_1152 $(BUILD)/test_tp2_prefill_waves_gpu_2304: $(BUILD)/test_tp2_prefill_waves_gpu_%: tests/test_tp2_prefill_waves_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh tests/shared_w2_reference.cuh include/ds41_tp2_prefill_tma.cuh include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_decode_moe_opt.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_direct_mr.cuh $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -DDS41_FIXTURE_INTER=$* -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
 
 .PHONY: test-tp2-prefill-waves-gpu
-test-tp2-prefill-waves-gpu: $(BUILD)/test_tp2_prefill_waves_gpu
-	./$<
+test-tp2-prefill-waves-gpu: $(BUILD)/test_tp2_prefill_waves_gpu_1152 $(BUILD)/test_tp2_prefill_waves_gpu_2304
+	./$(BUILD)/test_tp2_prefill_waves_gpu_1152
+	./$(BUILD)/test_tp2_prefill_waves_gpu_2304
 
 # DS41_TP3_CYCLIC3_CED: the row kernels of the cyclic tail with three ranks and, as the control, four. One GB10, no
 # network, a few seconds. Its W2 kernel is part of test-tp3-prefill-moe-gpu.

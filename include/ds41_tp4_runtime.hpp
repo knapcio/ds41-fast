@@ -183,6 +183,33 @@ static_assert(residents_for_avg_cap(kDefaultAvgCap, ds41::tp2::kCompactSlotStrid
 static_assert(residents_for_avg_cap(252u, ds41::tp2::kCompactSlotStrideBytes) == 262u);
 static_assert(residents_for_avg_cap(130u, ds41::tp::NvmeOffloadSpec::for_world(1).slot_bytes) == 130u); // W=1: raw only
 
+// DS41_TP2_AVG_CAP=auto: the number of resident slots, over all layers, that MemAvailable and the display
+// carve-out pay for. An average cap is a multiple of 40 slots and leaves up to 39 of them unused.
+inline uint32_t compute_auto_total_slots(
+    uint64_t avail_mib,
+    uint64_t min_free_ram_mib,
+    uint64_t aux_bytes,
+    uint64_t carveout_backed_bytes,
+    uint64_t slot_bytes,
+    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB,
+    uint32_t fallback_avg_cap = kDefaultAvgCap
+) noexcept {
+    constexpr uint32_t kMaxTotal = ds41::tp2::kNumLayers * ds41::tp2::kNumExperts;
+    if (avail_mib == 0ULL) {
+        return std::clamp(fallback_avg_cap, 1u, ds41::tp2::kNumExperts) * ds41::tp2::kNumLayers;
+    }
+    const uint64_t eff_floor_mib = std::max<uint64_t>(
+        kDefaultMinFreeRamFloorMiB, std::max<uint64_t>(min_free_ram_mib, target_headroom_mib));
+    const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t linux_budget_mib = (avail_mib > eff_floor_mib + aux_mib)
+        ? (avail_mib - eff_floor_mib - aux_mib)
+        : 0ULL;
+    const uint64_t total_budget_bytes = (linux_budget_mib << 20) + carveout_backed_bytes;
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(total_budget_bytes / std::max<uint64_t>(slot_bytes, 1ULL), kMaxTotal));
+}
+
+// The same budget as a whole average cap.
 inline uint32_t compute_auto_tp2_avg_cap(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -192,21 +219,8 @@ inline uint32_t compute_auto_tp2_avg_cap(
     uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB,
     uint32_t fallback_avg_cap = kDefaultAvgCap
 ) noexcept {
-    if (avail_mib == 0ULL) {
-        return std::clamp(fallback_avg_cap, 1u, ds41::tp2::kNumExperts);
-    }
-    const uint64_t eff_floor_mib = std::max<uint64_t>(
-        kDefaultMinFreeRamFloorMiB, std::max<uint64_t>(min_free_ram_mib, target_headroom_mib));
-    const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
-    const uint64_t linux_budget_mib = (avail_mib > eff_floor_mib + aux_mib)
-        ? (avail_mib - eff_floor_mib - aux_mib)
-        : 0ULL;
-    const uint64_t total_budget_bytes = (linux_budget_mib << 20) + carveout_backed_bytes;
-    const uint64_t per_avg_cap_bytes =
-        static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
-    uint32_t cap = static_cast<uint32_t>(total_budget_bytes / per_avg_cap_bytes);
-    if (cap > ds41::tp2::kNumExperts) cap = ds41::tp2::kNumExperts;
-    return cap;
+    return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_backed_bytes, slot_bytes,
+                                    target_headroom_mib, fallback_avg_cap) / ds41::tp2::kNumLayers;
 }
 
 inline uint64_t plan_carveout_resident_bytes(
@@ -268,25 +282,19 @@ inline uint32_t resolve_tp2_staging_slots_for_mode(
         env_slots, kDefaultModeBStagingSlots, 1u, ds41::tp2::kMaxInlinePromotions);
 }
 
-inline bool compute_stage_a_layer_caps(
-    uint32_t avg_cap,
+// Layer caps for an exact number of resident slots (DS41_TP2_AVG_CAP=auto).
+inline bool compute_stage_a_layer_caps_for_total(
+    uint32_t total_slots,
     std::array<uint32_t, ds41::tp2::kNumLayers>& out_caps,
     uint32_t& out_min_cap,
     uint32_t& out_max_cap,
     uint32_t min_layer_cap = ds41::tp2_budget::kTp2MinLayerCap,
     ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
 ) noexcept {
-    out_caps.fill(0u);
     out_min_cap = 0u;
     out_max_cap = 0u;
-    if (avg_cap == 0u || avg_cap > ds41::tp2::kNumExperts) return false;
-    const uint32_t total_slots = avg_cap * ds41::tp2::kNumLayers;
-    const uint32_t eff_min = std::max<uint32_t>(1u, min_layer_cap);
-    const uint32_t floor_cap = (avg_cap >= eff_min)
-        ? eff_min
-        : std::max<uint32_t>(1u, avg_cap);
-    if (!ds41::tp2_budget::compute_nonuniform_layer_caps(
-            total_slots, ds41::tp2_budget::cap_profile_weights(profile), out_caps, floor_cap)) {
+    if (!ds41::tp2_budget::compute_layer_caps_for_total_slots(
+            total_slots, ds41::tp2_budget::cap_profile_weights(profile), out_caps, min_layer_cap)) {
         return false;
     }
     uint32_t mn = ds41::tp2::kNumExperts;
@@ -298,6 +306,50 @@ inline bool compute_stage_a_layer_caps(
     out_min_cap = mn;
     out_max_cap = mx;
     return true;
+}
+
+inline bool compute_stage_a_layer_caps(
+    uint32_t avg_cap,
+    std::array<uint32_t, ds41::tp2::kNumLayers>& out_caps,
+    uint32_t& out_min_cap,
+    uint32_t& out_max_cap,
+    uint32_t min_layer_cap = ds41::tp2_budget::kTp2MinLayerCap,
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
+) noexcept {
+    const uint32_t avg = (avg_cap <= ds41::tp2::kNumExperts) ? avg_cap : 0u; // 0 fails below
+    return compute_stage_a_layer_caps_for_total(
+        avg * ds41::tp2::kNumLayers, out_caps, out_min_cap, out_max_cap, min_layer_cap, profile);
+}
+
+// The largest total for which the layers outside the display carve-out stay within the RAM budget. Which
+// layers fit into the carve-out depends on their caps, so each candidate is planned on its own.
+inline uint32_t solve_auto_total_slots(
+    uint64_t avail_mib,
+    uint64_t min_free_ram_mib,
+    uint64_t aux_bytes,
+    uint64_t carveout_remaining_bytes,
+    uint64_t slot_bytes,
+    uint32_t min_layer_cap,
+    uint32_t fallback_avg_cap,
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
+    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB
+) noexcept {
+    const auto budget = [&](uint64_t carveout_bytes) noexcept {
+        return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_bytes, slot_bytes,
+                                        target_headroom_mib, fallback_avg_cap);
+    };
+    const uint32_t ram_only = budget(0ULL);
+    if (avail_mib == 0ULL) return ram_only;
+    for (uint32_t total = budget(carveout_remaining_bytes); total > ram_only; --total) {
+        std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
+        uint32_t mn = 0u;
+        uint32_t mx = 0u;
+        if (compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
+            total <= budget(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes))) {
+            return total;
+        }
+    }
+    return ram_only;
 }
 
 inline bool check_tp2_mem_budget(
@@ -781,6 +833,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_dspark_svd_head.cuh"
 #include "ds41_res16_adapter.hpp"
 #include "ds41_dspark_b2_adapter.hpp"
+#include "ds41_embed_nvme_cache.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_uring.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
@@ -1317,6 +1370,13 @@ public:
     int head_vocab_offset() const noexcept { return head_vocab_offset_; }
 
     const DenseTensorView& embed_weight() const noexcept { return embed_w_; }
+
+    // DS41_OFFLOAD_EMBED: the loader left embed.weight out of the slab. embed_weight() then has the tensor's
+    // shape but no data, and the runtime stages the rows of each batch from this cache. Call it after
+    // bind_from_pack(); the cache must outlive the weights.
+    bool attach_embed_cache(ds41::embed_offload::EmbedNvmeCache* cache, std::string* err_out = nullptr);
+    ds41::embed_offload::EmbedNvmeCache* embed_cache() const noexcept { return embed_cache_; }
+    bool embed_bound() const noexcept { return embed_w_.valid() || embed_cache_ != nullptr; }
     const DenseTensorView& final_norm() const noexcept { return final_norm_w_; }
     const DenseTensorView& head_weight() const noexcept { return head_w_; }
     const LayerWeights& layer(int L) const noexcept { return layers_[L]; }
@@ -1395,6 +1455,7 @@ private:
     int head_vocab_offset_ = 0;
 
     DenseTensorView embed_w_{};
+    ds41::embed_offload::EmbedNvmeCache* embed_cache_ = nullptr;
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
@@ -2476,6 +2537,7 @@ public:
     // NVMe expert offload of W <= 2: public contract for src/engine/
     bool is_nvme_offload() const noexcept { return nvme_offload_active_; }
     uint64_t tp2_residency_digest_u64() const noexcept { return tp2_residency_digest_u64_; }
+    uint64_t tp2_prefill_seed_startup_tag() const noexcept { return tp2_prefill_seed_tag_; }
     bool nvme_offload_is_faulted() const noexcept {
         return tp2_stage_a::check_tp2_faulted(
             tp2_proxy_.is_faulted(),
@@ -3142,7 +3204,7 @@ public:
         const auto& fnw = weights_->final_norm();
         const auto& hw = weights_->head_weight();
         if (W <= 0 ||
-            !dense_ok(ew, kVocabSize, kHiddenSize) ||
+            !(weights_->embed_cache() || dense_ok(ew, kVocabSize, kHiddenSize)) ||
             !dense_ok(fnw, kHiddenSize, 1) ||
             !ds41::tp::head_shard_is_complete(hw.rows, weights_->head_vocab_offset(), weights_->rank(), W) ||
             !dense_ok(hw, hw.rows, kHiddenSize)) {
@@ -3592,6 +3654,22 @@ public:
     const DsparkStepProfile& last_dspark_profile() const noexcept { return dspark_profile_; }
 
 private:
+    // DS41_OFFLOAD_EMBED (src/runtime/22b_embed_stage.cuh). All of it is a plain pass-through while embed.weight
+    // is resident.
+    struct EmbedSource {
+        const int32_t* ids   = nullptr;
+        const void*    data  = nullptr;
+        uint32_t       dtype = 0u;
+        int            rows  = 0;
+    };
+    bool init_embed_stage(std::string* err_out);
+    int  stage_embed_batch(const int32_t* token_ids, int M, std::string* err_out);
+    bool stage_embed_rows(const int32_t* token_ids, int M, std::string* err_out);
+    bool embed_source(const int32_t* d_token_ids, int M, EmbedSource& out, std::string* err_out) const;
+    bool launch_embed_mhc_init(const int32_t* token_ids, const int32_t* d_token_ids, __nv_bfloat16* d_h4,
+                               float* d_pre_mix, int M, int32_t* d_topk_n, int32_t* d_cand_n, std::string* err_out);
+    bool dspark_body_dedups_embed(int B, int blk) const noexcept;
+
     bool prewarm_prefill_cublaslt(std::string* err_out);
     bool run_decode_graph_segment(
         const int32_t* slot_ids,
@@ -4219,6 +4297,17 @@ private:
     // Device batch metadata
     int32_t* d_slot_ids_       = nullptr; // [max_M]
     int32_t* d_token_ids_      = nullptr; // [max_M]
+    // DS41_OFFLOAD_EMBED only: the rows of the batch that is embedded next, and the row number of each token.
+    __nv_bfloat16* d_embed_staged_  = nullptr; // [kStageRows, H]
+    int32_t*       d_embed_row_idx_ = nullptr; // [kStageTokens]
+    struct EmbedStageSegment {
+        uint16_t*   h_rows    = nullptr; // pinned source of d_embed_staged_
+        int32_t*    h_row_idx = nullptr; // pinned source of d_embed_row_idx_
+        cudaEvent_t uploaded  = nullptr;
+    };
+    EmbedStageSegment embed_stage_segs_[2];
+    int               embed_stage_next_    = 0;
+    int               embed_staged_tokens_ = 0; // tokens that the staged rows stand for
     int32_t* d_positions_      = nullptr; // [max_M]
     int32_t* d_batch_win_prev_ = nullptr; // [max_M * 128] maps (m, w) -> batch idx >= 0, or -1 if in ring
     int32_t* d_slot_base_pos_  = nullptr; // [max_slots] starting pos before this batch
@@ -5238,6 +5327,10 @@ private:
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
     void poison_nvme_offload() noexcept;
+    // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
+    bool tp2_seeds_from(int rows) const noexcept;
+    bool tp2_admit_seeds(const std::vector<ds41::tp2::PrefillAdmitEntry>& seeds, int e_lo, int e_hi, int bank,
+                         std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
         int M,
@@ -5312,6 +5405,9 @@ private:
     ds41::tp2::PrefillBankHandle tp2_pf_prestream_handle_{};
     int      tp2_pf_end_layer_           = kNumLayers; // first layer the running prefill does not compute
     uint32_t tp2_overflow_staging_slots_ = 0u;
+    uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
+    uint64_t tp2_prefill_seed_tag_       = 0ULL;
+    ds41::tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     int      tp2_experts_fd_          = -1;
     uint64_t tp2_residency_digest_u64_ = 0ULL;
     uint64_t tp2_step_id_             = 1ULL;

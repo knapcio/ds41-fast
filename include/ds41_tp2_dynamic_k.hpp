@@ -23,6 +23,7 @@
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_knapsack_k.hpp"
 #include "ds41_copy_first_drafter.hpp"
+#include "ds41_tp3_cost_scale.hpp"
 
 #include <algorithm>
 #include <array>
@@ -53,10 +54,27 @@ struct DynamicKConfig {
     double   hysteresis_margin      = 0.04;    // 4% relative gain required to step K back UP
     uint32_t step_up_cooldown_steps = 3u;      // Min steps after stepping K down before stepping up
     uint32_t min_k_low_c            = 0u;      // Optional floor on K for C<=2 (0 = unrestricted)
+    uint32_t k0_probe_steps         = 16u;     // At K=0, one step in this many drafts K=1 (0 = never)
     double   dense_attn_base_ms     = 0.72;    // Per-layer fixed dense Attn+Router+RoCE+Head ms (28.7 ms / 40L)
 
     // Full discrete K ladder (highest to lowest) including 4 and 2 for fine Prose control
     static constexpr std::array<uint32_t, 6> kLadder = {5u, 4u, 3u, 2u, 1u, 0u};
+
+    // The defaults above are those of two ranks. One rank reads 18 MiB per miss, computes a whole layer
+    // alone, keeps fewer experts in RAM and so misses more often (an estimate, see ds41_tp3_cost_scale.hpp).
+    static DynamicKConfig for_world(int world_size) noexcept {
+        DynamicKConfig c{};
+        if (!ds41::tp::uses_nvme_offload(world_size)) return c;
+        const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
+        const auto& two = ds41::tp3_cost::offload_scale(2);
+        const auto& own = ds41::tp3_cost::offload_scale(world_size);
+        c.expert_slot_bytes   = spec.slot_bytes;
+        c.avg_resident_cap    = spec.default_avg_cap;
+        c.min_layer_cap       = spec.min_layer_cap;
+        c.dense_attn_base_ms *= own.ram.first_row / two.ram.first_row;
+        c.init_p_cold         = own.init_p_cold;
+        return c;
+    }
 };
 
 struct DynamicKDecision {
@@ -69,6 +87,7 @@ struct DynamicKDecision {
     double   predicted_tok_per_s      = 0.0;
     bool     clamped_by_layer_cap     = false;
     bool     held_by_hysteresis       = false;
+    bool     k0_probe                 = false; // K=0 won, but this step drafts one token to refresh the acceptance
     bool     needs_scratch_subpass    = false; // True when active_reqs > min_layer_cap / 6 (M*6 > min_layer_cap even at K=0)
     uint32_t max_reqs_per_pass        = 0u;    // Safe single-pass request cap: min_layer_cap / kTopK
 };
@@ -99,6 +118,8 @@ public:
         last_active_reqs_    = 0u;
         last_chosen_k_       = cfg_.base_max_k;
         steps_since_drop_    = cfg_.step_up_cooldown_steps;
+        steps_since_draft_   = 0u;
+        k0_probe_            = false;
         total_steps_         = 0ULL;
         total_lookups_       = 0ULL;
         total_misses_        = 0ULL;
@@ -136,6 +157,13 @@ public:
     ) noexcept {
         ++total_steps_;
         if (steps_since_drop_ < 1000000u) ++steps_since_drop_;
+        // A probe counts even if the drafter proposed nothing, so that it never repeats on every step.
+        if (step_proposed_draft > 0u || k0_probe_) {
+            steps_since_draft_ = 0u;
+        } else if (steps_since_draft_ < 1000000u) {
+            ++steps_since_draft_;
+        }
+        k0_probe_ = false;
 
         if (step_lookups > 0ULL) {
             const uint64_t clamped_misses = std::min<uint64_t>(step_cold_misses, step_lookups);
@@ -393,6 +421,16 @@ public:
         last_active_reqs_ = active_reqs;
         last_chosen_k_    = best_k;
 
+        // Only drafts update the acceptance, so without a probe K=0 would hold forever after a stretch of
+        // rejected drafts. The probe leaves the hysteresis state at K=0.
+        k0_probe_ = best_k == 0u && max_allowed_k > 0u && cfg_.k0_probe_steps > 0u &&
+                    steps_since_draft_ + 1u >= cfg_.k0_probe_steps;
+        if (k0_probe_) {
+            best_k    = 1u;
+            held_hyst = false;
+            evaluate_candidate(active_reqs, best_k, p_cold, best_cold, best_bytes, best_ms, best_tps);
+        }
+
         out.chosen_k                 = best_k;
         out.verify_rows_m            = active_reqs * (best_k + 1u);
         out.ewma_p_cold              = p_cold_ewma_;
@@ -402,6 +440,7 @@ public:
         out.predicted_tok_per_s      = best_tps;
         out.clamped_by_layer_cap     = clamped_cap;
         out.held_by_hysteresis       = held_hyst;
+        out.k0_probe                 = k0_probe_;
         out.needs_scratch_subpass    = needs_subpass;
         out.max_reqs_per_pass        = max_m;
         return out;
@@ -476,6 +515,7 @@ public:
         h = detail::fnv_mix_u32(h, last_active_reqs_);
         h = detail::fnv_mix_u32(h, last_chosen_k_);
         h = detail::fnv_mix_u32(h, steps_since_drop_);
+        h = detail::fnv_mix_u32(h, steps_since_draft_);
         h = detail::fnv_mix_u64(h, total_steps_);
         h = detail::fnv_mix_u64(h, total_lookups_);
         h = detail::fnv_mix_u64(h, total_misses_);
@@ -496,6 +536,8 @@ private:
     uint32_t       last_active_reqs_    = 0u;
     uint32_t       last_chosen_k_       = 5u;
     uint32_t       steps_since_drop_    = 0u;
+    uint32_t       steps_since_draft_   = 0u;
+    bool           k0_probe_            = false;
     uint64_t       total_steps_         = 0ULL;
     uint64_t       total_lookups_       = 0ULL;
     uint64_t       total_misses_        = 0ULL;

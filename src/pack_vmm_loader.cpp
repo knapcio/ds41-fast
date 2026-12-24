@@ -470,6 +470,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         std::vector<size_t> tmp_slab_offsets;
         uint64_t tmp_skipped_bytes = 0u;
         uint64_t tmp_skipped_verified = 0u;
+        uint64_t tmp_external_bytes = 0u;
 
         // Auto-enable Vision NVMe offload on NVMe-offload worlds (W <= 2) split packs
         // (unless explicitly disabled via DS41_TP2_VISION_OFFLOAD=0). Reclaims ~926 MiB ViT
@@ -493,10 +494,23 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             }
         }
 
+        // Tensors that the caller's sink takes instead of the slab.
+        std::vector<uint8_t> external(tmp_entries.size(), 0u);
+        bool any_external = false;
+        for (size_t i = 0; opts.external_sink && i < tmp_entries.size(); ++i) {
+            if (is_section_skipped(tmp_entries[i].section, effective_skip_mask) ||
+                !opts.external_sink->wants(tmp_entries[i])) {
+                continue;
+            }
+            external[i] = 1u;
+            any_external = true;
+            tmp_external_bytes += tmp_entries[i].data_nbytes;
+        }
+
         // ====================================================================
-        // Path A (effective_skip_mask == 0): 100% untouched TP=4 / TP=3 path
+        // Path A (nothing skipped): 100% untouched TP=4 / TP=3 path
         // ====================================================================
-        if (effective_skip_mask == 0u) {
+        if (effective_skip_mask == 0u && !any_external) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
             // On Blackwell GB10, cudaMalloc achieves 250 GB/s cold DRAM & 1536 GB/s L2-hot vs
             // posix_memalign HMM's 158 GB/s cold & 295 GB/s L2-hot (5.2x L2 penalty!).
@@ -747,11 +761,18 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             }
         } else {
             // ================================================================
-            // Path B (opts.skip_section_mask != 0): TP=2 Split-Section Streaming
-            //   - Loads ONLY non-skipped sections into compact 64 KiB-aligned slab_
+            // Path B (a section or an external tensor is skipped): Split-Section Streaming
+            //   - Loads ONLY non-skipped tensors into compact 64 KiB-aligned slab_
             //   - Streams skipped sections (e.g. SEC_MOE_EXPERTS) through bounded
             //     O_DIRECT bounce buffer to verify SHA-256 at boot (fail-closed!)
+            //   - Streams external tensors to their sink and verifies them like loaded ones
             // ================================================================
+            const auto is_skipped = [&](size_t idx) noexcept {
+                return external[idx] != 0u || is_section_skipped(tmp_entries[idx].section, effective_skip_mask);
+            };
+            const auto must_verify = [&](size_t idx) noexcept {
+                return !skip_sha && (!is_skipped(idx) || external[idx] != 0u || opts.verify_skipped_sha256);
+            };
             tmp_slab_offsets.assign(tmp_entries.size(), std::numeric_limits<size_t>::max());
             std::vector<size_t> order(tmp_entries.size());
             for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -765,7 +786,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             size_t cur_slab_off = 0u;
             for (size_t idx : order) {
                 const auto& e = tmp_entries[idx];
-                if (is_section_skipped(e.section, effective_skip_mask)) {
+                if (is_skipped(idx)) {
                     tmp_skipped_bytes += e.data_nbytes;
                     continue;
                 }
@@ -859,19 +880,17 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 // Check whether any tensor touching [win_lo, win_hi) needs to be copied or verified.
                 bool need_read_window = false;
                 for (const auto& pt : partials) {
-                    if (!pt.skipped || pt.verify) {
+                    if (!pt.skipped || pt.verify || external[pt.idx] != 0u) {
                         need_read_window = true;
                         break;
                     }
                 }
                 if (!need_read_window) {
                     for (size_t probe = ord_cursor; probe < order.size(); ++probe) {
-                        const auto& e = tmp_entries[order[probe]];
-                        const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
+                        const size_t idx = order[probe];
+                        const uint64_t rel_off = tmp_entries[idx].data_offset - tmp_hdr.data_offset;
                         if (rel_off >= win_hi) break;
-                        const bool sk = is_section_skipped(e.section, effective_skip_mask);
-                        const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
-                        if (!sk || vf) {
+                        if (!is_skipped(idx) || must_verify(idx) || external[idx] != 0u) {
                             need_read_window = true;
                             break;
                         }
@@ -897,6 +916,9 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     if (!pt.skipped) {
                         const size_t dst_off = pt.slab_off + static_cast<size_t>(win_lo - pt.rel_off);
                         if (!copy_to_slab(dst_off, bptr, nbytes)) return false;
+                    } else if (external[pt.idx] != 0u &&
+                               !opts.external_sink->absorb(e, win_lo - pt.rel_off, bptr, nbytes)) {
+                        return false;
                     }
                     if (pt.verify) {
                         if (pt.is_hyb) {
@@ -933,8 +955,13 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     const uint64_t rel_off = e.data_offset - tmp_hdr.data_offset;
                     if (rel_off >= win_hi) break;
                     const uint64_t rel_end = rel_off + e.data_nbytes;
-                    const bool sk = is_section_skipped(e.section, effective_skip_mask);
-                    const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
+                    const bool sk = is_skipped(idx);
+                    const bool vf = must_verify(idx);
+                    if (external[idx] != 0u && e.data_nbytes > 0u &&
+                        !opts.external_sink->absorb(e, 0u, bptr + static_cast<size_t>(rel_off - win_lo),
+                                                    static_cast<size_t>(std::min(rel_end, win_hi) - rel_off))) {
+                        return false;
+                    }
 
                     if (rel_end <= win_hi) {
                         if (!sk && e.data_nbytes > 0u) {
@@ -1020,15 +1047,14 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
 
             if (!partials.empty()) return false;
             while (ord_cursor < order.size()) {
-                const auto& e = tmp_entries[order[ord_cursor++]];
+                const size_t idx = order[ord_cursor++];
+                const auto& e = tmp_entries[idx];
                 if (e.data_nbytes != 0u) return false;
-                const bool sk = is_section_skipped(e.section, effective_skip_mask);
-                const bool vf = !skip_sha && (!sk || opts.verify_skipped_sha256);
-                if (vf) {
+                if (must_verify(idx)) {
                     uint8_t digest[32];
                     sha256_bytes_inline(nullptr, 0u, digest);
                     if (std::memcmp(digest, e.sha256, 32) != 0) return false;
-                    if (sk) ++tmp_skipped_verified;
+                    if (is_skipped(idx)) ++tmp_skipped_verified;
                 }
             }
 
@@ -1067,6 +1093,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         payload_bytes_ = committed_payload_bytes;
         skip_section_mask_ = effective_skip_mask;
         skipped_payload_bytes_ = tmp_skipped_bytes;
+        external_payload_bytes_ = tmp_external_bytes;
         skipped_verified_tensors_ = tmp_skipped_verified;
         loaded_path_ = path;
 
@@ -1086,13 +1113,14 @@ const TensorEntry* PackVmmLoader::find(const std::string& name) const {
 }
 
 bool PackVmmLoader::is_tensor_skipped(const TensorEntry* e) const {
-    if (!e || skip_section_mask_ == 0u) return false;
-    return is_section_skipped(e->section, skip_section_mask_);
+    if (!e) return false;
+    if (is_section_skipped(e->section, skip_section_mask_)) return true;
+    return external_payload_bytes_ != 0u && !tensor_data(e);
 }
 
 const uint8_t* PackVmmLoader::tensor_data(const TensorEntry* e) const {
     if (!e || !slab_ || e->data_offset < hdr_.data_offset) return nullptr;
-    if (skip_section_mask_ == 0u) {
+    if (slab_offsets_.empty()) {
         return slab_ + (e->data_offset - hdr_.data_offset);
     }
     if (entries_.empty() || e < entries_.data() || e >= entries_.data() + entries_.size()) {
@@ -1130,7 +1158,7 @@ SectionSummary PackVmmLoader::section_summary(SectionKind sec) const {
         if (e.section != static_cast<uint32_t>(sec)) continue;
         ++s.total_tensors;
         s.total_bytes += e.data_nbytes;
-        if (is_section_skipped(e.section, skip_section_mask_)) {
+        if (is_tensor_skipped(&e)) {
             ++s.skipped_tensors;
             s.skipped_bytes += e.data_nbytes;
         } else {

@@ -30,6 +30,7 @@
 // ============================================================================
 
 #include "ds41_block_verify.hpp"
+#include "ds41_nvme_offload_spec.hpp"
 #include "ds41_stochastic_sam.hpp"
 
 #include <algorithm>
@@ -503,14 +504,14 @@ private:
 // ============================================================================
 
 struct CopyFirstConfig {
-    bool     enabled             = true;  // DS41_COPY_FIRST (default 1 on TP=2)
+    bool     enabled             = true;  // DS41_COPY_FIRST (default 1 with NVMe offload)
     uint32_t min_bypass_len      = 2u;    // Minimum copy tokens to bypass GPU DSpark
     uint32_t min_sam_order_t_pos = 4u;    // Minimum n-gram order for T>0 point-mass bypass
     bool     allow_suffix_graft  = true;  // Graft RadSamSpTable onto neural DSpark tails
 
     static CopyFirstConfig from_env(int world_size = 2, bool tp2_offload = true) noexcept {
         CopyFirstConfig cfg{};
-        cfg.enabled = (world_size == 2 && tp2_offload);
+        cfg.enabled = tp2_offload && ds41::tp::uses_nvme_offload(world_size);
         if (const char* e = std::getenv("DS41_COPY_FIRST"); e && *e) {
             cfg.enabled = (std::atoi(e) != 0);
         }

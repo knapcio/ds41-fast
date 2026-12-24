@@ -46,6 +46,7 @@
 #include "ds41_config.h"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_uring.hpp"
+#include "ds41_nvme_offload_spec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -503,6 +504,12 @@ inline CacheAutoSizeResult parse_engram_cache_mib_spec(
     const size_t total_used = detail::saturating_add(kv_budget_mib, res.cache_mib);
     res.post_alloc_free_mib = (mem_available_mib > total_used) ? (mem_available_mib - total_used) : 0u;
     return res;
+}
+
+// DS41_ENGRAM_SAFETY_FLOOR_MIB when unset.
+constexpr size_t default_post_runtime_floor_mib(int world_size) noexcept {
+    const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
+    return spec.engram_floor_mib > 0u ? spec.engram_floor_mib : kPostRuntimeSafetyFloorMiB;
 }
 
 inline size_t parse_engram_safety_floor_mib_spec(

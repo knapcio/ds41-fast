@@ -1,4 +1,4 @@
-// tests/test_tp2_prefill_waves_gpu.cu - prefill MoE waves of two ranks at expert width 1152, on one GB10.
+// tests/test_tp2_prefill_waves_gpu.cu - prefill MoE waves of two ranks (expert width 1152) or one (2304), on one GB10.
 //
 // P43A + P24A (launch_tp2_prefill_wave_tma, the launches of the runtime) against the scalar slot kernels that
 // DS41_TP2_PREFILL_TMA=0 runs. The two share no kernel code. Both get the waves of the runtime's planner: resident
@@ -12,11 +12,13 @@
 //      expert every time its bank comes round, and the pinned tables, the tile list and the counts are rewritten while
 //      the wave before is still running. The host waits only for the last use of the bank it overwrites. Same bytes
 //      as in 1, where every expert has one slot.
-//   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones.
+//   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones. Width 1152 only.
 //
-// Usage: test_tp2_prefill_waves_gpu [rows...]   (default 3584 4100 8192 16384)
+// Usage: test_tp2_prefill_waves_gpu_<width> [rows...]   (default 3584 4100 8192 16384)
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
-#define DS41_FIXTURE_INTER 1152
+#ifndef DS41_FIXTURE_INTER
+#define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node, raw only
+#endif
 #include "w1w3_gpu_fixture.cuh"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
@@ -37,7 +39,9 @@ using ds41::runtime::Tp2WaveLaunch;
 
 constexpr int kRowsDefault[] = {3584, 4100, 8192, 16384};
 constexpr int kSms = 48, kGuardPairs = 256;
-constexpr size_t kSlot = ds41::tp2::kTp2AbiSlotStrideBytes, kPacked = ds41::tp2::kCompactSlotStrideBytes;
+constexpr auto kRaw = ds41::tp::make_offload_blob_offsets(kI);
+constexpr bool kHasPacked = ds41::tp2::has_compact_slots(kI);
+constexpr size_t kSlot = kRaw.slot_bytes, kPacked = ds41::tp2::kCompactSlotStrideBytes;
 constexpr int kSlots = 96; // physical slots. Experts share them, no two neighbours the same.
 constexpr int kBank = 24;
 constexpr int kAllSlots = kSlots + 2 * kBank; // the two banks of queued_sweep() lie behind the others
@@ -49,7 +53,7 @@ int slot_of(int e) { return (e * 37 + e / kSlots) % kSlots; }
 // Random MXFP4 weights and raw UE8M0 scales in the slot layout of the expert file, and the shared slots once more in
 // the compact layout.
 struct Slots {
-    Buf<uint8_t> mem{kAllSlots * kSlot}, packed{kSlots * kPacked};
+    Buf<uint8_t> mem{kAllSlots * kSlot}, packed{kHasPacked ? kSlots * kPacked : 1};
     tma::SlotIndex index;
     std::vector<tma::TensorMapBytes> maps;
 
@@ -58,9 +62,9 @@ struct Slots {
         std::mt19937 rng(78);
         std::vector<uint8_t> s(size_t(kH) * kI / 32);
         for (int i = 0; i < kAllSlots; ++i) {
-            for (const size_t off : {sp::kTp2OffS1, sp::kTp2OffS3, sp::kTp2OffS2}) {
+            for (const size_t off : {size_t(kRaw.off_s1), size_t(kRaw.off_s3), size_t(kRaw.off_s2)}) {
                 // As in the real weights, most rows span at most 3. One row in 100 is wide.
-                const size_t blocks = off == sp::kTp2OffS2 ? kI / 32 : kH / 32;
+                const size_t blocks = off == kRaw.off_s2 ? kI / 32 : kH / 32;
                 for (size_t at = 0; at < s.size(); at += blocks) {
                     const bool wide = rng() % 100 == 0;
                     const unsigned base = 112 + (wide ? 0 : rng() % 9), span = wide ? 12 : 4;
@@ -70,7 +74,7 @@ struct Slots {
             }
         }
         std::vector<uint8_t> blob(kSlot);
-        for (int i = 0; i < kSlots; ++i) {
+        for (int i = 0; kHasPacked && i < kSlots; ++i) {
             CHECK_CUDA(cudaMemcpy(blob.data(), mem.p + i * kSlot, kSlot, cudaMemcpyDeviceToHost));
             const bool fits = ds41::tp2::write_resident_slot(
                 ds41::tp2::make_slot_ref(packed.p + i * kPacked, true), blob.data(), blob.size(),
@@ -79,12 +83,13 @@ struct Slots {
                 });
             CHECK_TRUE(fits, "compact slot");
         }
-        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && index.add_slab(packed.p, kSlots, /*compact=*/true), "slabs");
+        index.clear(kRaw);
+        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && (!kHasPacked || index.add_slab(packed.p, kSlots, /*compact=*/true)), "slabs");
         maps.resize(2 * size_t(index.size()));
         CHECK_TRUE(index.for_each([&](int32_t i, const uint8_t* slot) {
             for (int k = 0; k < 2; ++k) {
                 CUtensorMap m{};
-                if (!ds41::prefill_moe_tma::encode_tma_2d_u8_raw(m, slot + (k ? sp::kTp2OffW3 : sp::kTp2OffW1), kH / 2, kI,
+                if (!ds41::prefill_moe_tma::encode_tma_2d_u8_raw(m, slot + (k ? kRaw.off_w3 : kRaw.off_w1), kH / 2, kI,
                         kH / 2, 64u, tma::kW1w3Rows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return false;
                 std::memcpy(maps[size_t(2 * i + k)].bytes, &m, sizeof(m));
             }
@@ -295,7 +300,7 @@ struct Rig {
     Tp2WaveLaunch wave_launch(const Chunk& c, int lo, int count, size_t bank, int first_row, bool alias, bool only,
                               const int32_t* d_count, const int32_t* d_tiles) {
         Tp2WaveLaunch l{};
-        l.act_fp8 = c.x.p; l.act_scale = c.xs.p; l.shared = alias ? c.out.p : c.shared.p; l.out = c.out.p; l.M = c.M();
+        l.act_fp8 = c.x.p; l.act_scale = c.xs.p; l.shared = alias ? c.out.p : c.shared.p; l.out = c.out.p; l.M = c.M(); l.inter = kI;
         l.expert_rows = c.csr.rows; l.pair_rw = c.rw.p; l.pair_slot = c.csr.slot;
         l.expert_offs = c.csr.offs + lo; l.active_exp = c.csr.act + lo; l.num_active = d_count; l.experts = count;
         l.pairs = c.csr.h_offs[size_t(lo + count)] - c.csr.h_offs[size_t(lo)];
@@ -362,9 +367,12 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                 c.out.compare(out, (how + ": output").c_str());
                 checks += 3;
             };
-            CHECK_TRUE(rig.sweep({&c}, on, false, alias, true) == waves, "wave count");
-            same(what + ", scalar, compact");
+            if (kHasPacked) {
+                CHECK_TRUE(rig.sweep({&c}, on, false, alias, true) == waves, "wave count");
+                same(what + ", scalar, compact");
+            }
             for (const bool compact : {false, true}) {
+                if (compact && !kHasPacked) continue;
                 const std::string how = what + (compact ? ", compact" : "");
                 CHECK_TRUE(rig.sweep({&c}, on, true, alias, compact) == waves, "wave count");
                 same(how);
@@ -440,6 +448,6 @@ int main(int argc, char** argv) {
               t(sample_weights(m0, std::vector<double>(kE, 1.0), ++seed), ++seed);
         checks += several_chunks(rig, {&p, &q, &r, &t});
     }
-    std::printf("PASS test_tp2_prefill_waves_gpu: %d comparisons, 0 ULP\n", checks);
+    std::printf("PASS test_tp2_prefill_waves_gpu, width %d: %d comparisons, 0 ULP\n", kI, checks);
     return 0;
 }

@@ -91,7 +91,7 @@ inline bool env_w1w3_p43a() noexcept {
 inline constexpr bool use_p43a(int m, int h, int i, bool reuse, int group, int cutoff) noexcept {
     // Each expert's row count bounds its last tile, so M need not be a power
     // of two. The TMA and P24D gates set the automatic minimum of 4096.
-    return m >= kP43aMinM && m <= kP43aMaxM && h == 5120 && ds41::prefill_moe::has_tile_kernels(i) &&
+    return m >= kP43aMinM && m <= kP43aMaxM && h == 5120 && ds41::prefill_moe::has_tile_kernel_inst(i) &&
            !reuse && group == 1 && cutoff < 0;
 }
 // Alias retained for callers checking width-parameterized P43A eligibility (now handled by use_p43a).

@@ -432,7 +432,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed decode", err_out);
     }
 
-    // Prefill / Wide-Batch Double-Buffered Cold-Bank Path (NEVER mutates decode LRU cache!):
+    // Prefill / wide-batch path with two cold banks. It leaves the decode cache alone, except for the
+    // experts that DS41_TP2_PREFILL_SEED makes resident in the wave sweep below.
     // Quiesce any trailing fire-and-forget decode LRU doorbell AND GPU overflow-staging readers
     // before inspecting tp2_cache_dir_ or reusing tp2_prefill_bank_slabs_.
     {

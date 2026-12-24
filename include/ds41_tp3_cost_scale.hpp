@@ -12,6 +12,8 @@
 // Those replace a scaled price just as they replace a built-in one. Prices only choose which drafts to
 // verify, so they change the speed and never a token.
 
+#include "ds41_nvme_offload_spec.hpp"
+
 #include <cstdlib>
 #include <cstring>
 
@@ -31,32 +33,70 @@ struct Scale {
 
 inline constexpr Scale kThreeRanks{1.2, 1.4, 4.0 / 3.0, 1.5};
 
-// Post-Wave-A TP=2 GB10 NVMe-aware deterministic cost scale (world == 2 with NVMe offload).
-// Recalibrated for Mode A cudaMalloc hot tier (~234.5 GB/s instead of slow Mode B host mapping).
-// Derived strictly from deterministic lockstep `p_cold` (ZERO wall-clock timings, BINV=1 safe!):
-//   p_cold = 0.00 (all-RAM TP=2): M=1 ~32.6 ms, marginal row ~3.2 ms, sibling ~2.67 ms
-//   p_cold = 0.02 (warm):         M=1 ~34.7 ms, marginal row ~4.1 ms, sibling ~3.31 ms
-//   p_cold = 0.05 (prose):        M=1 ~37.8 ms, marginal row ~5.4 ms, sibling ~4.27 ms
-//   p_cold = 0.10 (cold spike):   M=1 ~43.1 ms, marginal row ~7.5 ms, sibling ~5.87 ms
-inline constexpr Scale kTwoRanksBase{1.55, 1.50, 1.50, 1.50};
+// Planner prices for the worlds that keep a part of the routed experts on NVMe (one or two ranks).
+//
+// The price of a row has a part for RAM work and a part that grows with the lockstep miss rate `p_cold`.
+// Nothing here reads a clock, so all ranks get the same numbers.
+//
+//   Two ranks: calibrated for the cudaMalloc hot tier (~234.5 GB/s).
+//     p_cold = 0.00: M=1 ~32.6 ms, further row ~3.2 ms, sibling ~2.67 ms
+//     p_cold = 0.02: M=1 ~34.7 ms, further row ~4.1 ms, sibling ~3.31 ms
+//     p_cold = 0.10: M=1 ~43.1 ms, further row ~7.5 ms, sibling ~5.87 ms
+//
+//   One rank: an estimate from the two-rank numbers, not timed yet.
+//     RAM part: a rank's share of the dense and expert bytes is 1/W, so a step time is a + b/W. The four-
+//     and two-rank prices fix a and b, and W=1 lies three times as far from W=4 as W=2 does.
+//     NVMe part: a miss reads 18 MiB instead of 9 MiB from the same drive (1.66 ms instead of 0.83 ms at
+//     11.4 GB/s), so each slope doubles.
+struct OffloadScale {
+    Scale  ram;                       // p_cold = 0
+    double first_row_per_miss = 0.0;  // added to the factors of `ram` per unit of p_cold
+    double more_rows_per_miss = 0.0;
+    double expert_per_miss    = 0.0;
+    double init_p_cold        = 0.0;  // assumed miss rate until the first step has been counted
+};
 
-inline Scale tp2_scale_for_p_cold(double p_cold) noexcept {
+inline constexpr double one_rank_factor(double two_ranks) noexcept { return 1.0 + 3.0 * (two_ranks - 1.0); }
+
+inline constexpr OffloadScale kTwoRankOffload{{1.55, 1.50, 1.50, 1.50}, 5.0, 20.0, 18.0, 0.02};
+// 130 of 384 resident experts miss about three times as often as 267 (Zipf exponent 1.3, which gives
+// the 2% of two ranks).
+inline constexpr OffloadScale kOneRankOffload{
+    {one_rank_factor(1.55), one_rank_factor(1.50), one_rank_factor(1.50), one_rank_factor(1.50)},
+    10.0, 40.0, 36.0, 0.06};
+
+inline constexpr const OffloadScale& offload_scale(int world_size) noexcept {
+    return world_size == 1 ? kOneRankOffload : kTwoRankOffload;
+}
+
+inline Scale offload_scale_for_p_cold(int world_size, double p_cold) noexcept {
+    const OffloadScale& o = offload_scale(world_size);
     const double pc = (p_cold > 0.0) ? (p_cold < 0.50 ? p_cold : 0.50) : 0.0;
     return Scale{
-        1.55 + 5.0 * pc,
-        1.50 + 20.0 * pc,
-        1.50 + 18.0 * pc,
-        1.50,
+        o.ram.first_row + o.first_row_per_miss * pc,
+        o.ram.more_rows + o.more_rows_per_miss * pc,
+        o.ram.expert + o.expert_per_miss * pc,
+        o.ram.context,
     };
 }
 
-// Opt-out via DS41_TP2_COST_SCALE=0 (default ON when world == 2 && tp2_offload).
-inline Scale tp2_scale_from_env(int world, bool tp2_offload = true, double p_cold = 0.02) noexcept {
-    if (world != 2 || !tp2_offload) return Scale{};
+// On by default for one and two ranks with NVMe offload. DS41_TP2_COST_SCALE=0 turns it off.
+inline Scale offload_scale_from_env(int world_size, bool offload, double p_cold) noexcept {
+    if (!ds41::tp::uses_nvme_offload(world_size) || !offload) return Scale{};
     if (const char* v = std::getenv("DS41_TP2_COST_SCALE"); v && *v && std::strcmp(v, "0") == 0) {
         return Scale{};
     }
-    return tp2_scale_for_p_cold(p_cold);
+    return offload_scale_for_p_cold(world_size, p_cold);
+}
+
+inline Scale offload_scale_from_env(int world_size) noexcept {
+    return offload_scale_from_env(world_size, true, offload_scale(world_size).init_p_cold);
+}
+
+// The former names.
+inline Scale tp2_scale_for_p_cold(double p_cold) noexcept { return offload_scale_for_p_cold(2, p_cold); }
+inline Scale tp2_scale_from_env(int world_size, bool offload = true, double p_cold = 0.02) noexcept {
+    return offload_scale_from_env(world_size, offload, p_cold);
 }
 
 inline Scale from_env(int world) noexcept {

@@ -96,6 +96,14 @@ inline ds41::dspark_moe_m3::DsparkMoeM3DispatchParams build_dspark_moe_m3_layer_
 }
 } // namespace
 
+// The Pass 15D body embeds the B anchors and the noise token once each instead of all B * blk rows.
+bool Ds41Tp4Runtime::dspark_body_dedups_embed(int B, int blk) const noexcept {
+    const int M_d = B * blk;
+    return dspark_cfg_.body_opt && blk >= 2 && M_d >= 2 && M_d <= kMaxVerifyRows &&
+           weights_->dspark().num_layers >= 1 && d_dspark_mhc_split_ != nullptr &&
+           d_dspark_mhc_arrive_ != nullptr && d_dspark_dedup_ids_ != nullptr;
+}
+
 bool Ds41Tp4Runtime::run_dspark_body_eager(
     int B,
     int blk,
@@ -105,25 +113,15 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     ScopedLinearCfgOverride dspark_lin_cfg(
         dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
     const auto& dsp = weights_->dspark();
-    const auto& ew  = weights_->embed_weight();
     const int M_d = B * blk;
     const int H   = kHiddenSize;
     const int H4  = kHcMult * H;
+    EmbedSource embed{}; // draft_dspark_block staged the rows if embed.weight is offloaded
 
     // Pass 15D: Optimized 3-Layer DSpark Body (Layer-0 Noise-Row Dedup on B+1 rows,
     // 192-CTA Split-8 mHC+Sinkhorn, fused post-update+norm+quant, fused Inv-RoPE+quant,
     // fused Shared + 255 GB/s TOPK=3 ticketed in-place Routed MoE -> 0-ULP, CUDA-Graph safe!).
-    const bool use_p15d =
-        dspark_cfg_.body_opt &&
-        (blk >= 2) &&
-        (M_d >= 2 && M_d <= kMaxVerifyRows) &&
-        (H == kHiddenSize) &&
-        (dsp.num_layers >= 1) &&
-        (d_dspark_mhc_split_ != nullptr) &&
-        (d_dspark_mhc_arrive_ != nullptr) &&
-        (d_dspark_dedup_ids_ != nullptr);
-
-    if (use_p15d) {
+    if (dspark_body_dedups_embed(B, blk)) {
         const int W = weights_->world_size();
         const int R = weights_->rank();
         const auto tp_shard = ds41::tp::attn_shard(R, W);
@@ -707,11 +705,12 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
 
         // Layer 0 Dedup Entry (`B + 1` rows -> fused embed + mHC init + norm + MXFP8 quant!)
         const DsparkLayerWeights& lw0 = dsp.layers[0];
+        if (!embed_source(d_dspark_dedup_ids_, M_ded, embed, err_out)) return false;
         ds41::dspark_body_opt::launch_dspark_dedup_embed_mhc_init_norm_quant(
-            d_dspark_dedup_ids_, ew.data, ew.dtype,
+            embed.ids, embed.data, embed.dtype,
             lw0.attn_norm.data, lw0.attn_norm.dtype,
             d_h4_a_, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
-            M_ded, H, ew.rows, kRmsNormEps, stream_);
+            M_ded, H, embed.rows, kRmsNormEps, stream_);
 
         for (int m = 0; m < dsp.num_layers; ++m) {
             const DsparkLayerWeights& lw = dsp.layers[m];
@@ -1019,8 +1018,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     }
 
     dspark_conf_x_pre_ptr_ = d_h4_b_;
+    if (!embed_source(d_token_ids_, M_d, embed, err_out)) return false;
     rt_embed_mhc_init_kernel<<<dim3((H + 255) / 256, M_d), 256, 0, stream_>>>(
-        d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M_d, H, ew.rows);
+        embed.ids, embed.data, embed.dtype, d_h4_a_, d_pre_mix_a_, M_d, H, embed.rows);
 
     auto launch_dspark_mhc = [&](const __nv_bfloat16* h4_src, const DenseTensorView& fn) {
         if (fn.dtype == ds41::pack::DTYPE_BF16 && ((H4 & 31) == 0)) {

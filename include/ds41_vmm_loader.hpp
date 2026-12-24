@@ -27,7 +27,9 @@ namespace ds41::pack {
 //     per-layer bijection, `order_sha256`, checkpoint binding, 16 MiB table cap,
 //     `O_NOFOLLOW` + `S_ISREG`, and optional streaming boot SHA-256 + zero-pad
 //     verification.
-//   - Zero behavior change when `skip_section_mask == 0` (TP=4 and TP=3 untouched).
+//   - Optional `PackLoadOptions::external_sink` keeps single tensors out of `slab_` and hands their verified bytes
+//     to an owner that reads them on demand later (embed.weight, `ds41_embed_nvme_cache.hpp`).
+//   - Zero behavior change without either option (TP=4 and TP=3 untouched).
 // ============================================================================
 
 inline constexpr uint64_t kTp2ExpertSlotBytes = ds41::tp2::kExpbTp2BlobStrideBytes; // 9,437,184 B (9.000 MiB)
@@ -59,10 +61,22 @@ struct ExpertsBinMeta {
     }
 };
 
+// Takes tensors that shall not occupy the weight slab. The loader asks once per tensor, then streams the bytes
+// of each one it wants, in file order. They are verified only when load_file() has returned true.
+class ExternalTensorSink {
+public:
+    virtual bool wants(const TensorEntry& e) const noexcept = 0;
+    virtual bool absorb(const TensorEntry& e, uint64_t off, const uint8_t* src, size_t n) = 0; // false: load fails
+
+protected:
+    ~ExternalTensorSink() = default;
+};
+
 struct PackLoadOptions {
     bool     use_o_direct          = true;
     uint32_t skip_section_mask     = 0u;   // bit (1u << SectionKind) to skip from slab_
     bool     verify_skipped_sha256 = true; // stream-verify SHA-256 of skipped sections at boot
+    ExternalTensorSink* external_sink = nullptr; // single tensors to keep out of slab_
 };
 
 struct SectionSummary {
@@ -93,6 +107,7 @@ public:
     const PackHeader& header() const { return hdr_; }
     const TensorEntry* find(const std::string& name) const;
     const uint8_t* tensor_data(const TensorEntry* e) const;
+    const uint8_t* slab_data() const noexcept { return slab_; }
     bool slab_is_device() const { return slab_is_device_; }
     bool copy_tensor_to_host(const TensorEntry* e, std::vector<uint8_t>& out) const;
     size_t payload_bytes() const { return payload_bytes_; }
@@ -103,6 +118,7 @@ public:
     const std::string& loaded_path() const noexcept { return loaded_path_; }
     bool is_tensor_skipped(const TensorEntry* e) const;
     uint64_t skipped_payload_bytes() const { return skipped_payload_bytes_; }
+    uint64_t external_payload_bytes() const { return external_payload_bytes_; } // part of skipped_payload_bytes()
     uint64_t skipped_verified_tensors() const { return skipped_verified_tensors_; }
     SectionSummary section_summary(SectionKind sec) const;
     const std::vector<TensorEntry>& entries() const { return entries_; }
@@ -133,7 +149,7 @@ public:
 private:
     PackHeader hdr_{};
     std::vector<TensorEntry> entries_;
-    std::vector<size_t> slab_offsets_; // size == entries_.size() when skip_section_mask_ != 0; SIZE_MAX = skipped
+    std::vector<size_t> slab_offsets_; // empty: slab_ mirrors the file; else one per entry, SIZE_MAX = skipped
     std::unordered_map<std::string, size_t> name_map_;
     uint8_t* slab_ = nullptr;
     bool slab_is_device_ = false;
@@ -141,6 +157,7 @@ private:
     double last_gb_s_ = 0.0;
     uint32_t skip_section_mask_ = 0u;
     uint64_t skipped_payload_bytes_ = 0u;
+    uint64_t external_payload_bytes_ = 0u;
     uint64_t skipped_verified_tensors_ = 0u;
     std::string loaded_path_;
 };

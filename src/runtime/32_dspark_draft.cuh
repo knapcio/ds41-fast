@@ -175,7 +175,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const auto& dsp = weights_->dspark();
     const auto& ew  = weights_->embed_weight();
     const auto& hw  = weights_->head_weight();
-    if (!ew.valid() || !hw.valid()) {
+    if (!weights_->embed_bound() || !hw.valid()) {
         if (err_out) *err_out = "embed.weight and head.weight required for DSpark drafting";
         return false;
     }
@@ -598,10 +598,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const float dspark_base_scale = use_dev_scales ? proposal_base_scale_ : env_dspark_base_scale();
     const float dspark_mk_scale   = use_dev_scales ? proposal_mk_scale_   : env_dspark_mk_scale();
     const bool use_fused_markov_argmax_eff = use_fused_markov_argmax && !use_dev_scales;
-    const bool will_use_p15d_body =
-        dspark_cfg_.body_opt && (blk >= 2) && (M_d >= 2 && M_d <= kMaxVerifyRows) &&
-        (H == kHiddenSize) && (dsp.num_layers >= 1) &&
-        (d_dspark_mhc_split_ != nullptr) && (d_dspark_mhc_arrive_ != nullptr) && (d_dspark_dedup_ids_ != nullptr);
+    const bool will_use_p15d_body = dspark_body_dedups_embed(B, blk);
     dspark_conf_x_pre_ptr_ = (will_use_p15d_body && body_needs_conf) ? d_o_local_ : d_h4_b_;
     // Note: Disable in-place d_logits_local_ HFD add when CausalRefiner K<=8 shares base_logits[0..4]!
     const bool p25b_hfd_masked =
@@ -1507,6 +1504,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             last_dspark_cont_ctx_    = ctx;
         }
     };
+
+    // Before any graph capture or launch of the body below.
+    if (!stage_embed_rows(will_use_p15d_body ? h_dspark_dedup_ids_ : h_dspark_draft_ids_,
+                          will_use_p15d_body ? B + 1 : M_d, err_out)) {
+        return false;
+    }
 
     if (use_full_single_graph_path) {
         if (stream_mb_publish && !dspark_stream_mb_armed_) {

@@ -12,11 +12,16 @@
 // ============================================================================
 
 #include "ds41_tp2_nvme_proxy.hpp"
+#include "ds41_tp2_prefill_wave_lm.cuh"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -751,6 +756,327 @@ void test_suite_6_start_eids_async_and_overflow_staging() {
     std::printf("  PASS Suite 6\n");
 }
 
+// One rank with a layer of resident slots, two scratch banks and a GPU stream that runs its work as late as it
+// may: only an event wait makes it catch up. A slot or bank that is overwritten too early shows up as a wrong
+// expert id in the first bytes of the slot that a wave computes with.
+struct SeedRank {
+    static constexpr uint32_t kLayer = 16u;
+    static constexpr uint32_t kSlotB = 4096u;
+
+    Tp2HostNumaSlab                       staging, pad;
+    NvmeArbiter                           arb;
+    Tp2NvmeUringEngine                    eng;
+    Tp2ExpertCacheDir                     cache;
+    Tp2DoorbellAbi                        db{};
+    std::unique_ptr<Tp2SplitSlotTable>    table = std::make_unique<Tp2SplitSlotTable>();
+    Tp2NvmeProxy                          proxy;
+    Tp2PoolBacking                        backing{};
+    PrefillRoutingHistogram               hist;
+    std::vector<uint8_t>                  slots;
+    std::array<std::vector<uint8_t>, 2>   banks;
+    std::vector<std::function<void()>>    stream;
+    size_t                                done = 0u;
+    bool                                  eager = false;
+
+    void init(uint32_t bank_slots, bool run_eagerly) {
+        eager = run_eagerly;
+        PROXY_CHECK(staging.alloc(4u * kSlotB, true, true));
+        PROXY_CHECK(pad.alloc(kPageBytes, true, true));
+        std::vector<RegisteredBufDesc> bufs = {{staging.data(), staging.requested_bytes()},
+                                               {pad.data(), pad.requested_bytes()}};
+        PROXY_CHECK(eng.init(Tp2NvmeEngineConfig{}, std::make_unique<ProxyStagedBackend>(false, false), bufs, 1u,
+                             pad.data(), 12, -1, &arb));
+        Tp2ExpertCacheConfig ccfg{};
+        ccfg.avg_cap           = 200u;
+        ccfg.nonuniform_caps   = false;
+        ccfg.expert_slot_bytes = kSlotB;
+        PROXY_CHECK(cache.init(ccfg));
+        slots.assign(static_cast<size_t>(cache.layer_cap(kLayer)) * kSlotB, 0u);
+        for (auto& b : banks) b.assign(static_cast<size_t>(bank_slots) * kSlotB, 0u);
+        backing.mode                         = PoolBackingMode::HybridCudaMallocHostNuma;
+        backing.slot_bytes                   = kSlotB;
+        backing.file_data_offset             = kTmaAlignBytes;
+        backing.resident_layer_bases[kLayer] = slots.data();
+        backing.demand_staging_base          = staging.bytes_ptr();
+        backing.demand_staging_slots         = 4u;
+        db.reset();
+        PROXY_CHECK(proxy.init(Tp2NvmeProxyConfig{}, &cache, &eng, &arb, &db, nullptr, backing, table.get()));
+        for (uint32_t s = 0u; s < cache.layer_cap(kLayer); ++s) {
+            put(backing.resident_slot_ptr(kLayer, s), cache.layer(kLayer).eid_of_slot(s));
+        }
+    }
+
+    static void put(uint8_t* slot, uint32_t eid) { std::memcpy(slot, &eid, sizeof(eid)); }
+    static uint32_t get(const uint8_t* slot) { uint32_t e = 0u; std::memcpy(&e, slot, sizeof(e)); return e; }
+
+    void run_to(size_t n) { while (done < n) stream[done++](); }
+    void queue(std::function<void()> op) {
+        stream.push_back(std::move(op));
+        if (eager) run_to(stream.size());
+    }
+
+    // run_tp2_prefill_wave_sweep() with these routed rows per expert.
+    uint32_t sweep(const std::vector<int32_t>& rows, uint32_t bank_slots, bool bulk, uint32_t max_seeds) {
+        run_to(stream.size()); // the sweep reads the routed experts back, which waits for the stream
+        std::array<bool, kNumExperts> resident{}, active{};
+        std::vector<int32_t> active_exp, offs{0};
+        for (uint32_t e = 0u; e < kNumExperts; ++e) {
+            resident[e] = table->hot_slot_ptrs[kLayer][e] != nullptr;
+            active[e]   = rows[e] > 0;
+            if (active[e]) { active_exp.push_back(static_cast<int32_t>(e)); offs.push_back(offs.back() + rows[e]); }
+        }
+        hist.record_csr(kLayer, active_exp.data(), offs.data(), static_cast<int>(active_exp.size()));
+        const auto plan = ds41::tp2_wave_lm::plan_ascending_eid_waves(
+            resident.data(), active.data(), static_cast<int>(bank_slots), bulk);
+        PROXY_CHECK(plan.valid);
+        if (plan.all_hot) return 0u;
+
+        std::vector<PrefillAdmitEntry> seeds;
+        const PrefillSweepOrder order{active.data(), plan.wave_of_eid.data()};
+        PROXY_CHECK(cache.layer(kLayer).plan_post_prefill_admit(hist, max_seeds, seeds, &order));
+        PROXY_CHECK(seeds.size() <= max_seeds);
+        for (size_t i = 0u; i < seeds.size(); ++i) {
+            PROXY_CHECK(active[seeds[i].expert_id] && !resident[seeds[i].expert_id]);
+            PROXY_CHECK(hist.count(kLayer, static_cast<uint16_t>(seeds[i].victim_eid)) < seeds[i].prefill_count);
+            if (i > 0u) {
+                PROXY_CHECK(seeds[i - 1u].prefill_count > seeds[i].prefill_count ||
+                            (seeds[i - 1u].prefill_count == seeds[i].prefill_count &&
+                             seeds[i - 1u].expert_id < seeds[i].expert_id));
+            }
+        }
+
+        uint32_t admitted = 0u;
+        std::array<size_t, 2> bank_event{};
+        for (const auto& wave : plan.waves) {
+            const size_t bank = static_cast<size_t>(wave.wave_idx & 1);
+            run_to(bank_event[bank]); // cudaEventSynchronize before the next read into this bank
+            std::array<const uint8_t*, kNumExperts> bank_ptr{};
+            for (size_t i = 0u; i < wave.cold_eids.size(); ++i) {
+                uint8_t* const dst = banks[bank].data() + i * kSlotB;
+                put(dst, wave.cold_eids[i]);
+                bank_ptr[wave.cold_eids[i]] = dst;
+            }
+            ds41::tp2_wave_lm::Tp2WaveEffectivePtrTables eff{};
+            PROXY_CHECK(ds41::tp2_wave_lm::build_wave_effective_ptrs(
+                wave, ds41::tp::NvmeOffloadSpec::for_world(2).blob_offsets(), table->hot_slot_ptrs[kLayer],
+                bank_ptr.data(), eff));
+            queue([bases = eff.slot_bases, eids = wave.active_eids] {
+                for (const uint16_t e : eids) PROXY_CHECK(get(bases[e]) == e);
+            });
+            for (const auto& seed : seeds) {
+                if (seed.expert_id < wave.e_lo || seed.expert_id >= wave.e_hi) continue;
+                const uint8_t* const src = bank_ptr[seed.expert_id];
+                PROXY_CHECK(src != nullptr);
+                PROXY_CHECK(proxy.admit_prefill_expert(seed, [&](uint8_t* dst) {
+                    queue([dst, src] { std::memcpy(dst, src, kSlotB); });
+                    return true;
+                }));
+                ++admitted;
+            }
+            bank_event[bank] = stream.size();
+        }
+        PROXY_CHECK(admitted == seeds.size());
+        return admitted;
+    }
+
+    // A decode step on this layer, with the misses served as the proxy and the promotion kernel do.
+    void decode(const std::vector<uint16_t>& eids) {
+        run_to(stream.size());
+        LayerReservation res{};
+        PROXY_CHECK(cache.reserve_decode_batch(kLayer, eids.data(), eids.size(), res, true));
+        for (const auto& adm : res.admissions) {
+            if (adm.ram_slot == kNotResident) continue;
+            uint8_t* const dst = backing.resident_slot_ptr(kLayer, static_cast<uint32_t>(adm.ram_slot));
+            if (adm.victim_eid >= 0) table->clear_hot(kLayer, static_cast<uint16_t>(adm.victim_eid));
+            put(dst, adm.expert_id);
+            table->publish_hot(kLayer, adm.expert_id, dst, adm.ram_slot);
+        }
+        PROXY_CHECK(cache.commit_reservation(res));
+    }
+
+    // Directory, pointer table and slot contents name the same experts.
+    void check_consistent() {
+        run_to(stream.size());
+        PROXY_CHECK(cache.verify_all_invariants());
+        for (uint32_t e = 0u; e < kNumExperts; ++e) {
+            const int32_t  slot = cache.layer(kLayer).slot_of(static_cast<uint16_t>(e));
+            const uint8_t* ptr  = table->hot_slot_ptrs[kLayer][e];
+            PROXY_CHECK((slot != kNotResident) == (ptr != nullptr));
+            if (!ptr) continue;
+            PROXY_CHECK(ptr == backing.resident_slot_ptr(kLayer, static_cast<uint32_t>(slot)));
+            PROXY_CHECK(table->hot_slot_ids[kLayer][e] == slot);
+            PROXY_CHECK(get(ptr) == e);
+        }
+    }
+
+    uint64_t resident_rows() const {
+        uint64_t n = 0ULL;
+        for (uint32_t e = 0u; e < kNumExperts; ++e) {
+            if (cache.is_expert_resident(kLayer, static_cast<uint16_t>(e))) n += hist.count(kLayer, static_cast<uint16_t>(e));
+        }
+        return n;
+    }
+};
+
+void test_suite_7_prefill_seed() {
+    std::printf("[Suite 7] DS41_TP2_PREFILL_SEED: planning, order of copies, two ranks in lockstep...\n");
+    namespace wl = ds41::tp2_wave_lm;
+
+    PROXY_CHECK(wl::parse_tp2_prefill_seed_env(nullptr, 1) == 16u && wl::parse_tp2_prefill_seed_env("", 2) == 16u);
+    PROXY_CHECK(wl::parse_tp2_prefill_seed_env("0", 1) == 0u && wl::parse_tp2_prefill_seed_env("0", 2) == 0u);
+    PROXY_CHECK(wl::parse_tp2_prefill_seed_env("1", 2) == 16u && wl::parse_tp2_prefill_seed_env("junk", 2) == 16u);
+    PROXY_CHECK(wl::parse_tp2_prefill_seed_env("5", 2) == 5u && wl::parse_tp2_prefill_seed_env("999", 2) == 64u);
+    PROXY_CHECK(wl::parse_tp2_prefill_seed_env("1", 3) == 0u && wl::parse_tp2_prefill_seed_env(nullptr, 4) == 0u);
+    PROXY_CHECK(wl::prefill_seed_startup_tag(0u, 8u, true) == 0ULL);
+    PROXY_CHECK(wl::prefill_seed_startup_tag(16u, 8u, true) != wl::prefill_seed_startup_tag(16u, 9u, true));
+    PROXY_CHECK(wl::prefill_seed_startup_tag(16u, 8u, true) != wl::prefill_seed_startup_tag(16u, 8u, false));
+    PROXY_CHECK(wl::prefill_seed_startup_tag(16u, 8u, true) != wl::prefill_seed_startup_tag(17u, 8u, true));
+
+    // Counts go on over the chunks of one prompt and start again with another one.
+    {
+        PrefillRoutingHistogram h;
+        const int32_t active[3] = {4, 9, 300};
+        const int32_t offs[4]   = {0, 10, 11, 31};
+        h.begin_chunk(2, 0, 2, 16383, 16384u);
+        h.record_csr(5u, active, offs, 3);
+        PROXY_CHECK(h.count(5u, 4u) == 10u && h.count(5u, 9u) == 1u && h.count(5u, 300u) == 20u && h.count(5u, 5u) == 0u);
+        h.begin_chunk(2, 16384, 2, 20000, 3617u);
+        h.record_csr(5u, active, offs, 3);
+        PROXY_CHECK(h.count(5u, 300u) == 40u && h.total_tokens() == 20001u);
+        h.begin_chunk(3, 20001, 3, 20500, 500u); // another slot
+        PROXY_CHECK(h.count(5u, 300u) == 0u && h.total_tokens() == 500u);
+        h.record_csr(5u, active, offs, 3);
+        h.begin_chunk(3, 0, 3, 499, 500u); // a new prompt in the same slot
+        PROXY_CHECK(h.count(5u, 300u) == 0u);
+    }
+
+    uint64_t total_admitted = 0ULL, total_sweeps = 0ULL;
+    for (const uint32_t bank_slots : {3u, 8u, 64u}) {
+        SeedRank rank[2];
+        rank[0].init(bank_slots, /*run_eagerly=*/false);
+        rank[1].init(bank_slots, /*run_eagerly=*/true);
+        uint64_t rng = 0x9E3779B97F4A7C15ULL ^ bank_slots;
+        const auto next = [&rng]() { rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27; return rng * 0x2545F4914F6CDD1DULL; };
+        int32_t pos = 0;
+        for (int it = 0; it < 120; ++it) {
+            if (it % 5 == 0) pos = 0; // a new prompt with its own favourites
+            const uint32_t shift = static_cast<uint32_t>((it / 5) * 61) % kNumExperts;
+            std::vector<int32_t> rows(kNumExperts, 0);
+            const int draws = (it % 3 == 0) ? 800 : 12000;
+            for (int i = 0; i < draws; ++i) {
+                const double u = static_cast<double>(next() >> 11) * 0x1p-53;
+                ++rows[(static_cast<uint32_t>(std::pow(u, 3.0) * kNumExperts) * 5u + shift) % kNumExperts];
+            }
+            const bool bulk = (it & 1) != 0;
+            std::vector<uint16_t> just_used;
+            for (auto& rk : rank) {
+                rk.hist.begin_chunk(0, pos, 0, pos + draws / 6 - 1, static_cast<uint64_t>(draws / 6));
+            }
+            pos += draws / 6;
+            if (it % 4 == 3) {
+                for (int i = 0; i < 6; ++i) just_used.push_back(static_cast<uint16_t>(next() % kNumExperts));
+                std::sort(just_used.begin(), just_used.end());
+                just_used.erase(std::unique(just_used.begin(), just_used.end()), just_used.end());
+                for (auto& rk : rank) rk.decode(just_used);
+            }
+            std::array<uint32_t, 2> admitted{};
+            for (size_t r = 0u; r < 2u; ++r) {
+                SeedRank& rk = rank[r];
+                const uint64_t digest = rk.cache.state_digest_u64();
+                std::array<bool, kNumExperts> was{};
+                for (uint16_t e = 0u; e < kNumExperts; ++e) was[e] = rk.cache.is_expert_resident(SeedRank::kLayer, e);
+                admitted[r] = rk.sweep(rows, bank_slots, bulk, 16u);
+                // More rows of the prompt now hit a resident expert than with the residents of before.
+                uint64_t old_rows = 0ULL;
+                for (uint16_t e = 0u; e < kNumExperts; ++e) old_rows += was[e] ? rk.hist.count(SeedRank::kLayer, e) : 0u;
+                PROXY_CHECK(admitted[r] == 0u ? rk.resident_rows() == old_rows : rk.resident_rows() > old_rows);
+                if (admitted[r] == 0u) PROXY_CHECK(rk.cache.state_digest_u64() == digest);
+                for (const uint16_t e : just_used) PROXY_CHECK(rk.cache.is_expert_resident(SeedRank::kLayer, e));
+                if (r == 1u || it % 7 == 0) rk.check_consistent();
+            }
+            PROXY_CHECK(admitted[0] == admitted[1]);
+            PROXY_CHECK(rank[0].cache.state_digest_u64() == rank[1].cache.state_digest_u64());
+            total_admitted += admitted[0];
+            ++total_sweeps;
+        }
+        for (auto& rk : rank) rk.check_consistent();
+        PROXY_CHECK(rank[0].proxy.stats().prefill_seeded == rank[1].proxy.stats().prefill_seeded);
+    }
+    PROXY_CHECK(total_admitted > total_sweeps);
+
+    // The residents decide where a sweep cuts its waves. The sums of the same rows do not depend on that.
+    for (const uint32_t bank_slots : {3u, 8u, 64u}) {
+        constexpr int M = 300, H = 8;
+        SeedRank rk;
+        rk.init(bank_slots, true);
+        uint64_t rng = 0xD1B54A32D192ED03ULL ^ bank_slots;
+        const auto next = [&rng]() { rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27; return rng * 0x2545F4914F6CDD1DULL; };
+        const auto value = [&next]() { return static_cast<float>(static_cast<double>(next() >> 11) * 0x1p-50 - 4.0); };
+        std::vector<int32_t> eids, rows(kNumExperts, 0);
+        for (int t = 0; t < M; ++t) {
+            std::array<bool, kNumExperts> pick{};
+            for (int got = 0; got < 6;) {
+                const size_t e = (next() & 1u) ? 340u + next() % 20u : next() % kNumExperts; // some cold favourites
+                if (!pick[e]) { pick[e] = true; ++got; }
+            }
+            for (uint32_t e = 0u; e < kNumExperts; ++e) {
+                if (pick[e]) { eids.push_back(static_cast<int32_t>(e)); ++rows[e]; }
+            }
+        }
+        std::vector<float> shared(static_cast<size_t>(M * H)), partials(static_cast<size_t>(M * 6 * H));
+        for (float& v : shared) v = value();
+        for (float& v : partials) v = value();
+        std::vector<float> want(shared.size());
+        ds41::tp2_split_moe::canonical_combine_f32_host(shared.data(), partials.data(), want.data(), M, H);
+
+        std::vector<int32_t> cuts[2];
+        for (auto& cut : cuts) {
+            std::array<bool, kNumExperts> resident{}, active{};
+            for (uint32_t e = 0u; e < kNumExperts; ++e) {
+                resident[e] = rk.table->hot_slot_ptrs[SeedRank::kLayer][e] != nullptr;
+                active[e]   = rows[e] > 0;
+            }
+            const auto plan = wl::plan_ascending_eid_waves(resident.data(), active.data(), static_cast<int>(bank_slots), true);
+            for (const auto& w : plan.waves) cut.push_back(w.e_hi);
+            std::vector<float> got(want.size(), -1.0f);
+            PROXY_CHECK(wl::accumulate_ascending_eid_waves_f32_host(
+                plan, eids.data(), shared.data(), partials.data(), got.data(), M, H, nullptr, &cut == &cuts[1]));
+            PROXY_CHECK(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0);
+            if (&cut == &cuts[0]) {
+                rk.hist.begin_chunk(0, 0, 0, M - 1, static_cast<uint64_t>(M));
+                PROXY_CHECK(rk.sweep(rows, bank_slots, true, 16u) > 0u);
+            }
+        }
+        PROXY_CHECK(cuts[0] != cuts[1]);
+    }
+
+    // Planned without a sweep: a resident that the prompt uses as often stays, one that it uses less goes.
+    {
+        SeedRank rk;
+        rk.init(8u, true);
+        const uint16_t cold = 350u;
+        PROXY_CHECK(!rk.cache.is_expert_resident(SeedRank::kLayer, cold));
+        std::vector<PrefillAdmitEntry> plan;
+        PrefillRoutingHistogram only;
+        for (uint16_t e = 0u; e < kNumExperts; ++e) {
+            if (e == cold || rk.cache.is_expert_resident(SeedRank::kLayer, e)) only.record(SeedRank::kLayer, e, 7u);
+        }
+        PROXY_CHECK(rk.cache.layer(SeedRank::kLayer).plan_post_prefill_admit(only, 16u, plan));
+        PROXY_CHECK(plan.empty());
+        only.record(SeedRank::kLayer, cold, 1u);
+        PROXY_CHECK(rk.cache.layer(SeedRank::kLayer).plan_post_prefill_admit(only, 16u, plan));
+        PROXY_CHECK(plan.size() == 1u && plan[0].expert_id == cold && plan[0].victim_eid >= 0);
+
+        // A copy that cannot be queued latches a fault, and the slot is not published.
+        PROXY_CHECK(!rk.proxy.admit_prefill_expert(plan[0], [](uint8_t*) { return false; }));
+        PROXY_CHECK(rk.proxy.is_faulted());
+        PROXY_CHECK(rk.table->hot_slot_ptrs[SeedRank::kLayer][cold] == nullptr);
+        PROXY_CHECK(rk.table->hot_slot_ptrs[SeedRank::kLayer][plan[0].victim_eid] == nullptr);
+    }
+    std::printf("  PASS Suite 7 (%llu experts admitted in %llu sweeps)\n",
+                static_cast<unsigned long long>(total_admitted), static_cast<unsigned long long>(total_sweeps));
+}
+
 } // namespace
 
 int main() {
@@ -758,6 +1084,7 @@ int main() {
     test_suite_2_and_3_lba_sort_overlap_and_w2_fault();
     test_suite_4_and_5_counters_profile_and_lookahead_would_block();
     test_suite_6_start_eids_async_and_overflow_staging();
+    test_suite_7_prefill_seed();
     std::printf("[ALL PASS] test_tp2_nvme_proxy_host (%d checks passed)\n", g_checks);
     return 0;
 }

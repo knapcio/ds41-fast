@@ -164,6 +164,13 @@ inline bool env_causal_refiner_enabled() noexcept {
     return std::atoi(v) != 0;
 }
 
+// The refiner's tensors come only from an override pack (load_dspark_overrides_from_env). Whether the pack really
+// has them is known after it was read.
+inline bool env_may_load_refiner() noexcept {
+    const auto set = [](const char* name) noexcept { const char* v = std::getenv(name); return v && *v; };
+    return env_causal_refiner_enabled() && (set("DS41_DSPARK_OVERRIDE_PACK") || set("DS41_DSPARK_MARKOV_OVERRIDE"));
+}
+
 inline bool env_causal_refiner_int8() noexcept {
     const char* v = std::getenv("DS41_CAUSAL_REFINER_INT8");
     if (!v || !*v) return true; // default ON (2x less L2/DRAM traffic, <= 0.0002 acc diff)

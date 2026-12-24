@@ -116,6 +116,30 @@ struct LayerMajorGate {
     constexpr bool ready() const noexcept { return reject_reason() == nullptr; }
 };
 
+// DS41_TP2_PREFILL_SEED (default 1 with NVMe offload, one or two ranks): a prefill sweep keeps the cold
+// experts that the prompt uses most, so that decode starts with fewer misses. It copies them from the scratch
+// banks, without another NVMe read. 0 turns it off, 1 keeps up to 16 experts per layer and sweep, 2..64 set
+// that number. Residency decides where the bytes of an expert are read from, never what they are.
+inline constexpr int      kPrefillSeedMinRows  = 128; // smaller batches say little about the prompt
+inline constexpr uint32_t kPrefillSeedPerLayer = 16u;
+inline constexpr uint32_t kPrefillSeedLimit    = 64u;
+
+inline uint32_t parse_tp2_prefill_seed_env(const char* raw, int world_size) noexcept {
+    if (!ds41::tp::uses_nvme_offload(world_size)) return 0u;
+    if (!raw || raw[0] == '\0') return kPrefillSeedPerLayer;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || v < 0 || v == 1) return kPrefillSeedPerLayer;
+    return static_cast<uint32_t>(std::min<long>(v, static_cast<long>(kPrefillSeedLimit)));
+}
+
+// For the startup agreement: everything that decides which experts a rank keeps. 0 when off.
+inline uint64_t prefill_seed_startup_tag(uint32_t per_layer, uint32_t bank_slots, bool prestream) noexcept {
+    if (per_layer == 0u) return 0ULL;
+    return 0x5345454400000000ULL | (static_cast<uint64_t>(per_layer) << 16) | // "SEED"
+           (static_cast<uint64_t>(bank_slots & 0x7FFFu) << 1) | (prestream ? 1ULL : 0ULL);
+}
+
 // ============================================================================
 // 2. Zero-Partials Ascending-`eid` Wave Sweep Planner
 //

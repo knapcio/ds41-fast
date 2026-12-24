@@ -752,4 +752,41 @@ inline bool compute_nonuniform_layer_caps(
     return ok;
 }
 
+// Layer caps for any number of resident slots, not only a multiple of 40.
+//
+// The multiple of 40 below `total_slots` is split as above. The 0 to 39 slots that are left go one by one
+// to the layers with the highest weight that are not full yet, the lower layer id first on a tie. Without
+// a remainder the caps are those of the average cap, bit for bit. The floor of a layer is `min_layer_cap`
+// or, if the average is lower, the average.
+inline bool compute_layer_caps_for_total_slots(
+    uint32_t total_slots,
+    const std::array<double, kTp2NumLayers>& entropy_weights,
+    std::array<uint32_t, kTp2NumLayers>& out_caps,
+    uint32_t min_layer_cap = kTp2MinLayerCap
+) noexcept {
+    constexpr uint32_t kLayers = static_cast<uint32_t>(kTp2NumLayers);
+    const uint32_t avg_cap = total_slots / kLayers;
+    out_caps.fill(0u);
+    if (avg_cap == 0u || total_slots > kLayers * kTp2MaxLayerCap) return false;
+    const uint32_t floor_cap = std::min(avg_cap, std::max(1u, min_layer_cap));
+    if (!compute_nonuniform_layer_caps(avg_cap * kLayers, entropy_weights, out_caps, floor_cap)) return false;
+
+    std::array<uint32_t, kTp2NumLayers> order{};
+    for (uint32_t l = 0u; l < kLayers; ++l) order[l] = l;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return entropy_weights[a] != entropy_weights[b] ? entropy_weights[a] > entropy_weights[b] : a < b;
+    });
+    uint32_t left = total_slots % kLayers;
+    while (left > 0u) { // ends: total_slots fits below the ceiling, so some layer always has room
+        for (uint32_t i = 0u; i < kLayers && left > 0u; ++i) {
+            uint32_t& cap = out_caps[order[i]];
+            if (cap < kTp2MaxLayerCap) {
+                ++cap;
+                --left;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace ds41::tp2_budget

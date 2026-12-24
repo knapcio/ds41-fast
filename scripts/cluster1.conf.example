@@ -22,4 +22,5 @@ DS41_VISION=1
 # TP=1 launcher defaults (the engine alone would plan 130): 134 avg resident 18.0 MiB experts/layer (~94 GiB hot pool budget),
 # CUDA Graph decode, adaptive Dynamic-K & NVMe-aware dead-rows TAU, instant warm prefix continuation,
 # 384 MiB 4-way Engram cache, disable duplicate Z2B GPU copy, and cap glibc malloc arenas.
+# DS41_TP2_AVG_CAP=auto fills the RAM that is free at boot, minus a reserve, instead of a fixed number.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=384 DS41_TP2_AVG_CAP=134 DS41_TP2_CUDA_GRAPH=1 DS41_PREFIX_MICRO_CONT=1 DS41_Z2B_MXFP8=0 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072)

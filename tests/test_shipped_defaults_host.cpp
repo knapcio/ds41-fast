@@ -36,6 +36,7 @@
 #include "ds41_dspark_head_g16.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
+#include "ds41_embed_nvme_cache.hpp"
 #include "ds41_first_token.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
@@ -82,6 +83,7 @@
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
 #include "ds41_tp2_cross_layer_lookahead.hpp"
+#include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_vision_roce_bcast.hpp"
@@ -266,6 +268,9 @@ std::vector<Row> table() {
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},
         {"DS41_TP3_VISION_ROCE", "0", kOptIn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
+        {"DS41_OFFLOAD_EMBED", "0", kOptIn, [] {
+             return b(ds41::embed_offload::decide(4, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
+         }},
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
         {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
         {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
@@ -353,6 +358,9 @@ std::vector<Row> table() {
         {"DS41_PROFILE_SKEW", "0", kTest, {}, mesh, "if (const char* ep = std::getenv(\"DS41_PROFILE_SKEW\"))"},
         {"DS41_PROFILE_EXPERTS", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "std::getenv(\"DS41_PROFILE_EXPERTS\")"},
         {"DS41_TP2_SCALE_HYB", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_SCALE_HYB\")"},
+        {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
+             return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
+         }},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},

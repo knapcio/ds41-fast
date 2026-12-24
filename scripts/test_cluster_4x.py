@@ -911,6 +911,17 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out_stop.count("acquire "), 1)
             self.assertNotIn("rank1", out_stop)
 
+    def test_expert_pool_size_setting(self):
+        for world, default in (("1", "134"), ("2", "252")):
+            args = ("--world-size", world)
+            for value in ("auto", "1", "267", "384"):
+                out = self.invoke(*args, config=f"DS41_ENV=(DS41_TP2_AVG_CAP={value})\n")
+                self.assertEqual(out.count(f"DS41_TP2_AVG_CAP={value} "), int(world))
+                self.assertEqual(out.count("DS41_TP2_AVG_CAP="), int(world))
+            self.assertEqual(self.invoke(*args).count(f"DS41_TP2_AVG_CAP={default} "), int(world))
+            for bad in ("0", "385", "Auto", "-1", ""):
+                self.invoke(*args, config=f"DS41_ENV=(DS41_TP2_AVG_CAP={bad})\n", reject="must be auto or 1..384")
+
     def test_single_node_local_preflight_without_ssh(self):
         with tempfile.TemporaryDirectory() as work:
             pack = Path(work)

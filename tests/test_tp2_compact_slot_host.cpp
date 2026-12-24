@@ -6,7 +6,7 @@
 //   3. Whole slots: every weight byte and every scale equal the 9.000 MiB blob
 //   4. Wide rows: spans 4..255 at every block of S1, S3 and S2, all scale values, any packing order, a full pool
 //   5. Boot check over an experts file, and boot preload into compact slots
-//   6. Promotion: host mirror of the GPU kernel, and the NVMe proxy end to end
+//   6. Promotion: host mirror of the GPU kernel, and the NVMe proxy end to end, with prefill seeds
 //   7. avg_cap gained at equal RAM
 // ============================================================================
 
@@ -433,6 +433,29 @@ void test_preload_and_proxy() {
             }
         }
         CHECK(kept == SimPool::kCap - 2u);
+
+        // DS41_TP2_PREFILL_SEED: a raw bank slot becomes a resident in the layout of the pool.
+        PrefillRoutingHistogram hist;
+        hist.record(L, 77u, 50u);
+        hist.record(L, 78u, 40u);
+        std::vector<PrefillAdmitEntry> seeds;
+        CHECK(cache.layer(L).plan_post_prefill_admit(hist, 2u, seeds) && seeds.size() == 2u);
+        CHECK(proxy.admit_prefill_expert(seeds[0], [&](uint8_t* dst) {
+            const Blob& bank = pool.file.of(L, 77u);
+            return slot_ref_is_compact(dst) == compact && write_resident_slot(dst, bank.data(), bank.size(), host_copy);
+        }));
+        const uint8_t* const seeded = table->load_hot_ptr_acquire(L, 77u);
+        CHECK(seeded != nullptr && slot_ref_is_compact(seeded) == compact);
+        CHECK(slot_matches_blob(seeded, pool.file.of(L, 77u)));
+        CHECK(seeds[0].victim_eid >= 0 &&
+              table->load_hot_ptr_acquire(L, static_cast<uint16_t>(seeds[0].victim_eid)) == nullptr);
+        // Scales that do not fit stop the proxy, and the expert is never published.
+        const Blob bad = blob_with_wide_rows(make_blob(31u), 200u, 200u, 0u);
+        CHECK(proxy.admit_prefill_expert(seeds[1], [&](uint8_t* dst) {
+            return write_resident_slot(dst, bad.data(), bad.size(), host_copy);
+        }) == !compact);
+        CHECK((table->load_hot_ptr_acquire(L, 78u) == nullptr) == compact);
+        CHECK((proxy.fault_code() == NvmeFaultCode::None) == !compact);
         proxy.stop();
     }
     // Ranks that disagree on the slot layout fail the startup agreement.

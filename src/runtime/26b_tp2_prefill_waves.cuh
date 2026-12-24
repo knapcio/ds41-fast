@@ -2,8 +2,7 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/26b_tp2_prefill_waves.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
-// The waves run over the hot set and the two cold banks. The scalar slot kernels cover both expert widths. The
-// tensor-core kernels exist for 1,152 columns (W=2) only, so tp2_pf_tma_ready_ stays false at W=1.
+// The waves run over the hot set and the two cold banks. Scalar and tensor-core kernels cover both expert widths.
 //
 // Used with one chunk by run_nvme_offload_moe_routed and with two by the 32K layer-major encoder. It takes the tails
 // of up to four prompts as well (ds41_tp2_tail_batch.hpp), but no caller has more than one ready. The routed W2
@@ -108,7 +107,7 @@ bool Ds41Tp4Runtime::tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillC
 // Both sides of DS41_TP2_PREFILL_TMA give the same bits, so ranks and chunks may differ.
 bool Ds41Tp4Runtime::tp2_wave_tma_ok(const Tp2PrefillChunk& c) const noexcept {
     namespace p24d = ds41::prefill_w1w3_p24d;
-    constexpr int I = ds41::tp2_prefill_tma::kInter;
+    const int I = nvme_spec().inter_per_rank;
     // Without a shared expert P24A stores slot 0 as it is, the scalar kernel adds it to +0.
     return tp2_pf_tma_ready_ && c.shared != nullptr && c.M <= cfg_.max_batch_tokens && p24d::env_w1w3_p43a() &&
            p24d::use_p43a(c.M, kHiddenSize, I, p24d::env_p24d_mtile_reuse(), p24d::env_w1w3_p24d_grp(), -1) &&
@@ -185,6 +184,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.shared      = c.shared;
     w.out         = c.out;
     w.M           = c.M;
+    w.inter       = I_rank;
     w.expert_rows = d_expert_rows_;
     w.pair_rw     = d_pair_rw_;
     w.pair_slot   = d_pair_slot_;
@@ -208,6 +208,33 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.w2_ctr      = ctrs;
     w.sm_count    = sm_count_;
     return check_cuda(launch_tp2_prefill_wave_tma(w, stream_), "tp2 wave tma", err_out);
+}
+
+// DS41_TP2_PREFILL_SEED keeps the cold experts that the prompt uses most. Smaller batches say little about it.
+bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
+    return tp2_prefill_seed_max_ > 0u && rows >= ds41::tp2_wave_lm::kPrefillSeedMinRows;
+}
+
+// Makes the planned experts of the wave [e_lo, e_hi) resident, from the bank that holds them. Runs behind the compute
+// of the wave and before the event that frees the bank.
+bool Ds41Tp4Runtime::tp2_admit_seeds(const std::vector<ds41::tp2::PrefillAdmitEntry>& seeds, int e_lo, int e_hi,
+                                     int bank, std::string* err_out) {
+    uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // free again: every launch clears it first
+    for (const auto& seed : seeds) {
+        if (seed.expert_id < e_lo || seed.expert_id >= e_hi) continue;
+        const uint8_t* const src = tp2_prefill_ctrl_.bank_expert_ptr(static_cast<uint32_t>(bank), seed.expert_id);
+        const bool ok = src != nullptr && tp2_proxy_.admit_prefill_expert(seed, [&](uint8_t* dst_ref) {
+            return check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
+                                  dst_ref, src, static_cast<size_t>(tp2_pool_backing_.slot_bytes), d_pool_used,
+                                  tp2_gpu_fault_dev_, sm_count_, stream_), "tp2 prefill seed copy", err_out);
+        });
+        if (!ok) {
+            poison_nvme_offload();
+            if (err_out && err_out->empty()) *err_out = "DS41_TP2_PREFILL_SEED admission failed";
+            return false;
+        }
+    }
+    return true;
 }
 
 // `prestream_layer`: the layer whose first bank is read behind the last wave, -1 for none.
@@ -247,6 +274,15 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     }
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");
+    std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
+    if (tp2_seeds_from(rows)) {
+        const auto l = static_cast<uint32_t>(layer);
+        for (int s = 0; s < n_chunks; ++s) {
+            tp2_prefill_hist_.record_csr(l, chunks[s].active_exp.data(), chunks[s].expert_offs.data(), chunks[s].n_act);
+        }
+        const ds41::tp2::PrefillSweepOrder order{active.data(), plan.wave_of_eid.data()};
+        (void)tp2_cache_dir_.layer(l).plan_post_prefill_admit(tp2_prefill_hist_, tp2_prefill_seed_max_, seeds, &order);
+    }
     // Slot 5 of the last sweep returned every ticket to zero, unless that sweep failed halfway.
     if (any_tma && !check_cuda(cudaMemsetAsync(d_tp2_pf_ticket_, 0,
                                                tp2_ticket_words(rows) * sizeof(uint32_t), stream_), "tp2 wave tickets", err_out)) {
@@ -276,7 +312,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
                 return false;
             }
         }
-        return check_cuda(cudaEventRecord(tp2_pf_bank_ev_[bank], stream_), "tp2 wave record bank", err_out);
+        return tp2_admit_seeds(seeds, wave.e_lo, wave.e_hi, bank, err_out) &&
+               check_cuda(cudaEventRecord(tp2_pf_bank_ev_[bank], stream_), "tp2 wave record bank", err_out);
     };
 
     if (plan.all_hot) {
@@ -345,16 +382,17 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
         !d_moe_num_sparse_ || !d_moe_tile_ei_ || !d_moe_tile_moff_ || !d_moe_num_tiles_) {
         return false;
     }
-    if (cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, false, false, tma::kInter>),
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess) {
+    const int I = nvme_spec().inter_per_rank;
+    const auto& raw = nvme_spec().blob_offsets();
+    if (init_tp2_wave_w2(I) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
     tma::SlotIndex& index = tp2_pf_slot_index_;
-    index.clear();
+    index.clear(raw);
     bool ok = true;
-    const auto slots_of = [](const ds41::tp2::Tp2HostNumaSlab& s) {
-        return static_cast<uint32_t>(s.requested_bytes() / ds41::tp2::kTp2AbiSlotStrideBytes);
+    const auto slots_of = [&](const ds41::tp2::Tp2HostNumaSlab& s) {
+        return static_cast<uint32_t>(s.requested_bytes() / raw.slot_bytes);
     };
     const auto add = [&](const ds41::tp2::Tp2HostNumaSlab& s) { ok = ok && (!s || index.add_slab(s.bytes_ptr(), slots_of(s))); };
     for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
@@ -370,7 +408,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     ok = ok && index.for_each([&](int32_t i, const uint8_t* slot) {
         const auto encode = [&](size_t at, size_t off) {
             CUtensorMap map{};
-            if (!encode_tma_2d_u8_raw(map, slot + off, kHiddenSize / 2, tma::kInter, kHiddenSize / 2, 64u, tma::kW1w3Rows,
+            if (!encode_tma_2d_u8_raw(map, slot + off, kHiddenSize / 2, I, kHiddenSize / 2, 64u, tma::kW1w3Rows,
                                       CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
                 return false;
             }
@@ -378,7 +416,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
             return true;
         };
         const size_t at = 2u * static_cast<size_t>(i);
-        return encode(at, ds41::tp2::kTp2AbiOffW1) && encode(at + 1u, ds41::tp2::kTp2AbiOffW3);
+        return encode(at, raw.off_w1) && encode(at + 1u, raw.off_w3);
     });
     const size_t ticket_bytes = tp2_ticket_words(tp2_sweep_max_rows()) * sizeof(uint32_t);
     ok = ok && cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_pf_tma_), 2u * sizeof(tma::WaveTable), cudaHostAllocDefault) == cudaSuccess &&

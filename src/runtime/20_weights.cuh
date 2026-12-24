@@ -55,6 +55,7 @@ void Ds41ModelWeights::release() {
         registered_host_slab_ = nullptr;
     }
     embed_w_ = DenseTensorView{};
+    embed_cache_ = nullptr;
     final_norm_w_ = DenseTensorView{};
     head_w_ = DenseTensorView{};
     cert_int8_head_ = CertInt8HeadView{};
@@ -511,9 +512,21 @@ void Ds41ModelWeights::set_manual_global(
     rank_ = rank;
     world_size_ = world_size;
     embed_w_ = embed_w;
+    embed_cache_ = nullptr;
     final_norm_w_ = final_norm_w;
     head_w_ = head_w;
     head_vocab_offset_ = head_vocab_offset;
+}
+
+bool Ds41ModelWeights::attach_embed_cache(ds41::embed_offload::EmbedNvmeCache* cache, std::string* err_out) {
+    if (!cache || !cache->ready() || embed_w_.data || embed_w_.dtype != ds41::pack::DTYPE_BF16 ||
+        embed_w_.rows != static_cast<int>(cache->geometry().vocab) ||
+        embed_w_.cols != static_cast<int>(cache->geometry().cols)) {
+        if (err_out) *err_out = "the embed.weight row cache does not match the bound pack";
+        return false;
+    }
+    embed_cache_ = cache;
+    return true;
 }
 
 void Ds41ModelWeights::set_manual_layer(int layer_id, const LayerWeights& lw) {
@@ -1084,21 +1097,25 @@ bool Ds41ModelWeights::bind_from_pack(
     if (!loader.slab_is_device()) {
         int pageable_access = 0;
         (void)cudaDeviceGetAttribute(&pageable_access, cudaDevAttrPageableMemoryAccess, 0);
-        if (!pageable_access && loader.payload_bytes() > 0) {
-            if (const auto* first = loader.find("norm.weight")) {
-                const uint8_t* ptr = loader.tensor_data(first);
-                if (ptr && first->data_offset >= loader.header().data_offset) {
-                    void* slab_base = const_cast<uint8_t*>(ptr - (first->data_offset - loader.header().data_offset));
-                    if (cudaHostRegister(slab_base, loader.payload_bytes(),
-                                         cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
-                        registered_host_slab_ = slab_base;
-                    }
-                }
+        if (!pageable_access && loader.slab_data() && loader.payload_bytes() > 0) {
+            void* slab_base = const_cast<uint8_t*>(loader.slab_data());
+            if (cudaHostRegister(slab_base, loader.payload_bytes(),
+                                 cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
+                registered_host_slab_ = slab_base;
             }
         }
     }
 
-    if (!bind_dense(loader, "embed.weight", embed_w_, require_all_40, err_out)) return false;
+    const auto* embed_e = loader.find("embed.weight");
+    if (embed_e && loader.external_payload_bytes() != 0u && loader.is_tensor_skipped(embed_e)) {
+        embed_w_.dtype  = embed_e->dtype; // shape only, see attach_embed_cache()
+        embed_w_.rows   = static_cast<int>(embed_e->shape[0]);
+        embed_w_.cols   = static_cast<int>(embed_e->shape[1]);
+        embed_w_.nbytes = embed_e->data_nbytes;
+        embed_w_.ndim   = embed_e->ndim;
+    } else if (!bind_dense(loader, "embed.weight", embed_w_, require_all_40, err_out)) {
+        return false;
+    }
     if (embed_w_.valid() && embed_w_.rows != kVocabSize) {
         if (err_out) {
             *err_out = "Unsupported sharded embed.weight (rows=" + std::to_string(embed_w_.rows) +

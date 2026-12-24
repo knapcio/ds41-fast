@@ -690,7 +690,13 @@ static void test_wave_b2_source_wiring_invariants() {
     const size_t copy_fn_pos = sp_src.find("void copy_from_staging_strided(");
     CHECK(copy_fn_pos != std::string::npos && copy_fn_pos < promo_k_pos);
     CHECK(sp_src.find("ld_global_nc_evict_first_u4(src4 + i)", copy_fn_pos) < promo_k_pos);
-    CHECK(sp_src.find("detail::copy_from_staging_strided(dst, src, copy_bytes", promo_k_pos) != std::string::npos);
+    // The promotion and the prefill residency seed write a slot with the same function, in whatever layout it has.
+    const size_t slot_fn_pos = sp_src.find("bool write_resident_slot_strided(");
+    const size_t seed_k_pos  = sp_src.find("rt_tp2_fill_resident_slot_kernel(");
+    CHECK(copy_fn_pos < slot_fn_pos && slot_fn_pos < promo_k_pos && promo_k_pos < seed_k_pos);
+    CHECK(sp_src.find("detail::write_resident_slot_strided(", promo_k_pos) < seed_k_pos);
+    CHECK(sp_src.find("detail::write_resident_slot_strided(dst_ref, src, raw_bytes, d_pool_used", seed_k_pos) != std::string::npos);
+    CHECK(sp_src.find("cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream)", seed_k_pos) != std::string::npos);
     // Every kernel that reads a published slot reference resolves it through `view_expert_slot`.
     for (const char* k : {"void rt_tp2_split_w1w3_kernel(", "void rt_tp2_split_w1w3_m32_kernel(",
                           "void tp2_split_w2_partials_impl(", "void rt_tp2_split_w2_wave_accum_kernel("}) {

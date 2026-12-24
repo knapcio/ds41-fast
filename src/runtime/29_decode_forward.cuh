@@ -82,13 +82,10 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     if (run_embed_init) {
         topk_phys_resolved_src_ = -1;
         cqsp64_phys_resolved_src_ = -1;
-        const auto& ew = weights_->embed_weight();
-        if (!ew.valid()) {
-            if (err_out) *err_out = "embed.weight not bound";
-            return false;
-        }
+        EmbedSource src{}; // forward_tokens staged the rows if embed.weight is offloaded
+        if (!embed_source(d_token_ids_, M, src, err_out)) return false;
         rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M), 256, 0, stream_>>>(
-            d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, ew.rows,
+            src.ids, src.data, src.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, src.rows,
             d_comp_topk_n_, d_cand_count_);
     }
 
@@ -752,6 +749,11 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
     }
+    // The second half of a 32K pair was counted with the pair.
+    if (tp2_seeds_from(M) && !tp2_lm_l20_handoff) {
+        tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M - 1], positions[M - 1],
+                                      static_cast<uint64_t>(M));
+    }
     gin.world_size            = weights_->world_size();
     gin.ring_direct_active    = comm_.is_graph_capturable;
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;
@@ -1397,6 +1399,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
             }
+
+            if (!stage_embed_rows(token_ids, M, err_out)) return false; // before Segment A / graph launch
 
             // 4. Build exact 0-ULP base DecodeGraphKey covering every host branch inside M <= kDecodeGraphMaxM (192)
             int max_pos_batch = 0;
@@ -2368,14 +2372,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
     } else if (cfg_.run_embed) {
-        const auto& ew = weights_->embed_weight();
-        if (!ew.valid()) {
-            if (err_out) *err_out = "embed.weight not bound";
+        if (!launch_embed_mhc_init(token_ids, d_token_ids_, d_h4_a_, d_pre_mix_a_, M,
+                                   d_comp_topk_n_, d_cand_count_, err_out)) {
             return false;
         }
-        rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M), 256, 0, stream_>>>(
-            d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, ew.rows,
-            d_comp_topk_n_, d_cand_count_);
         if (vis_chunk_active_) {
             const int K_vis = static_cast<int>(vis_plan.chunk_rows.size());
             if (vis_buf_cap_ < M || (pin_vis_plan && (!h_vis_chunk_rows_ || !h_vis_embed_idx_ || !h_vis_row_mask_))) {
@@ -4519,6 +4519,11 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 }
             }
 
+            if (tp2_seeds_from(M_pair)) {
+                tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M_pair - 1], positions[M_pair - 1],
+                                              static_cast<uint64_t>(M_pair));
+            }
+
             constexpr int kS = 2;
             const int sub_off[kS]       = {0, M1};
             const int sub_m[kS]         = {M1, M2};
@@ -4528,8 +4533,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 static_cast<size_t>(R) * static_cast<size_t>(sub_sp_stride[0]),
                 static_cast<size_t>(R) * static_cast<size_t>(sub_sp_stride[1])
             };
-            const auto& ew = weights_->embed_weight();
-            if (!ew.valid()) {
+            if (!weights_->embed_bound()) {
                 if (err_out) *err_out = "embed.weight not bound";
                 return false;
             }
@@ -4607,11 +4611,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             }
             for (int s = 0; s < kS; ++s) {
                 if (!bind_sub_meta(s)) return fail_tp2_lm();
-                if (sub_sp[s] > 0) {
-                    rt_embed_mhc_init_kernel<<<dim3((H + 255) / 256, sub_sp[s]), 256, 0, stream_>>>(
-                        d_token_ids_ + sub_sp_ro[s], ew.data, ew.dtype,
-                        sc_h4[s], sc_pm_a[s], sub_sp[s], H, ew.rows,
-                        nullptr, nullptr);
+                if (sub_sp[s] > 0 &&
+                    !launch_embed_mhc_init(token_ids + sub_off[s] + sub_sp_ro[s], d_token_ids_ + sub_sp_ro[s],
+                                           sc_h4[s], sc_pm_a[s], sub_sp[s], nullptr, nullptr, err_out)) {
+                    return fail_tp2_lm();
                 }
             }
             if (!check_cuda(cudaGetLastError(), "tp2_lm embed", err_out)) return fail_tp2_lm();
@@ -5392,8 +5395,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     }
 
     // Embed Chunk 0 -> (d_h4_a_, d_pre_mix_a_) and Chunk 1 -> (d_h4_b_, d_p32k_pre_mix_a_).
-    const auto& ew = weights_->embed_weight();
-    if (!ew.valid()) {
+    if (!weights_->embed_bound()) {
         if (err_out) *err_out = "embed.weight not bound";
         return false;
     }
@@ -5406,12 +5408,12 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         return false;
     }
     if (pair_times_) pair_clock_.launch(ds41::prefill_run::PairClock::Clock::now());
-    rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M1), 256, 0, stream_>>>(
-        d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M1, kHiddenSize, ew.rows,
-        d_comp_topk_n_, d_cand_count_);
-    rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M2), 256, 0, stream_>>>(
-        d_p32k_token_ids_, ew.data, ew.dtype, d_h4_b_, d_p32k_pre_mix_a_, M2, kHiddenSize, ew.rows,
-        nullptr, d_cand_count_);
+    if (!launch_embed_mhc_init(token_ids, d_token_ids_, d_h4_a_, d_pre_mix_a_, M1,
+                               d_comp_topk_n_, d_cand_count_, err_out) ||
+        !launch_embed_mhc_init(token_ids + M1, d_p32k_token_ids_, d_h4_b_, d_p32k_pre_mix_a_, M2,
+                               nullptr, d_cand_count_, err_out)) {
+        return false;
+    }
 
     auto log_pair_times = [&]() {
         if (!pair_times_) return;

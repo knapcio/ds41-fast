@@ -719,6 +719,10 @@ bool Ds41Tp4Runtime::init(
         tetris_last_m_ = 0;
         tetris_last_tap_mask_ = 0u;
     }
+    if (!init_embed_stage(err_out)) {
+        destroy();
+        return false;
+    }
 
     dspark_win_last_pos_.assign(static_cast<size_t>(cfg_.max_slots), -1);
     dspark_win_valid_count_.assign(static_cast<size_t>(cfg_.max_slots), 0);
@@ -2022,6 +2026,12 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
+        if (weights_->embed_cache() && (causal_refiner_w_.valid || d_c1_)) {
+            // The engine keeps embed.weight resident for these; see embed_offload::decide().
+            if (err_out) *err_out = "the causal refiner and DS41_C1_GPU_PIPELINE need DS41_OFFLOAD_EMBED=0";
+            destroy();
+            return false;
+        }
         // Pass 20A: Pre-quantize DSpark's own 3-layer body dense weights + main_proj to Blackwell MXFP4
         // and eff_mk_head to L2-resident per-row symmetric INT8 upfront at boot (~1.4 ms total, 0 warmup spike!).
         std::string p20a_err;
@@ -2451,61 +2461,49 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
 
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
-    uint32_t avg_cap = 0u;
+    uint32_t total_slots = 0u;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
-        avg_cap = tp2_stage_a::compute_auto_tp2_avg_cap(
-            avail_mib, min_free_ram_mib_, aux_tp2_bytes, /*carveout_backed_bytes=*/0ULL, resident_slot_bytes,
-            tp2_stage_a::kDefaultAutoHeadroomMiB, default_avg_cap);
-        if (is_mode_a && tp2_display_carveout_.remaining_bytes() > 0ULL && avg_cap > 0u) {
-            std::array<uint32_t, ds41::tp2::kNumLayers> probe_caps{};
-            uint32_t pmn = 0u, pmx = 0u;
-            if (tp2_stage_a::compute_stage_a_layer_caps(
-                    avg_cap, probe_caps, pmn, pmx, offload_spec.min_layer_cap, cap_profile)) {
-                const uint64_t probe_co = tp2_stage_a::plan_carveout_resident_bytes(
-                    probe_caps, resident_slot_bytes, tp2_display_carveout_.remaining_bytes());
-                if (probe_co > 0ULL) {
-                    avg_cap = tp2_stage_a::compute_auto_tp2_avg_cap(
-                        avail_mib, min_free_ram_mib_, aux_tp2_bytes, probe_co, resident_slot_bytes,
-                        tp2_stage_a::kDefaultAutoHeadroomMiB, default_avg_cap);
-                }
-            }
-        }
+        total_slots = tp2_stage_a::solve_auto_total_slots(
+            avail_mib, min_free_ram_mib_, aux_tp2_bytes,
+            is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
+            offload_spec.min_layer_cap, default_avg_cap, cap_profile);
         if (weights_->world_size() > 1 && comm_.allgather_host_small) {
-            const uint64_t local_cap_u64 = static_cast<uint64_t>(avg_cap);
-            std::array<uint64_t, kWorldSize> peer_caps{};
-            if (!comm_.allgather_host_small(&local_cap_u64, peer_caps.data(), sizeof(uint64_t), comm_seq_++)) {
+            const uint64_t local_total = total_slots;
+            std::array<uint64_t, kWorldSize> peer_totals{};
+            if (!comm_.allgather_host_small(&local_total, peer_totals.data(), sizeof(uint64_t), comm_seq_++)) {
                 if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto cross-rank consensus allgather failed";
                 return false;
             }
-            uint64_t min_peer_cap = local_cap_u64;
             for (int r = 0; r < weights_->world_size(); ++r) {
-                min_peer_cap = std::min<uint64_t>(min_peer_cap, peer_caps[static_cast<size_t>(r)]);
+                total_slots = static_cast<uint32_t>(
+                    std::min<uint64_t>(total_slots, peer_totals[static_cast<size_t>(r)]));
             }
-            if (min_peer_cap == 0ULL) {
-                if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto resolved 0 capacity on peer rank";
-                return false;
-            }
-            avg_cap = static_cast<uint32_t>(min_peer_cap);
+        }
+        if (total_slots < ds41::tp2::kNumLayers) {
+            if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto: not enough free RAM for one resident expert per layer";
+            return false;
         }
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d DS41_TP2_AVG_CAP=auto resolved avg_cap=%u "
-                     "(MemAvailable=%llu MiB, carveout_total=%llu MiB, carveout_rem=%llu MiB, target_floor>=%llu MiB)\n",
-                     weights_->rank(), avg_cap,
+                     "[ds41_tp2] rank=%d DS41_TP2_AVG_CAP=auto resolved total_slots=%u (avg_cap=%u + %u slots, "
+                     "MemAvailable=%llu MiB, carveout_total=%llu MiB, carveout_rem=%llu MiB, target_floor>=%llu MiB)\n",
+                     weights_->rank(), total_slots, total_slots / ds41::tp2::kNumLayers,
+                     total_slots % ds41::tp2::kNumLayers,
                      static_cast<unsigned long long>(avail_mib),
                      static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                      static_cast<unsigned long long>(tp2_display_carveout_.remaining_bytes() >> 20),
                      static_cast<unsigned long long>(std::max<uint64_t>(min_free_ram_mib_, tp2_stage_a::kDefaultAutoHeadroomMiB)));
     } else {
-        avg_cap = tp2_stage_a::residents_for_avg_cap(
+        total_slots = ds41::tp2::kNumLayers * tp2_stage_a::residents_for_avg_cap(
             tp2_stage_a::resolve_tp2_avg_cap(env_avg_cap, default_avg_cap), resident_slot_bytes);
     }
+    const uint32_t avg_cap = total_slots / ds41::tp2::kNumLayers;
 
     std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
     uint32_t min_cap = 0u;
     uint32_t max_cap = 0u;
-    if (!tp2_stage_a::compute_stage_a_layer_caps(
-            avg_cap, caps, min_cap, max_cap, offload_spec.min_layer_cap, cap_profile)) {
-        if (err_out) *err_out = "compute_stage_a_layer_caps failed";
+    if (!tp2_stage_a::compute_stage_a_layer_caps_for_total(
+            total_slots, caps, min_cap, max_cap, offload_spec.min_layer_cap, cap_profile)) {
+        if (err_out) *err_out = "compute_stage_a_layer_caps_for_total failed";
         return false;
     }
 
@@ -2853,6 +2851,14 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
 
+    // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
+    // without waves (DS41_TP2_PREFILL_EID_WAVE=0) has no point where a slot is free. Both run without the seed.
+    tp2_prefill_seed_max_ = (is_mode_a && ds41::tp2_wave_lm::env_tp2_prefill_eid_wave())
+        ? ds41::tp2_wave_lm::parse_tp2_prefill_seed_env(std::getenv("DS41_TP2_PREFILL_SEED"), weights_->world_size())
+        : 0u;
+    tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::prefill_seed_startup_tag(
+        tp2_prefill_seed_max_, tp2_prefill_bank_slots_, ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream());
+
     // Initialize double-buffered PrefillColdBankController (never mutates decode cache LRU)
     ds41::tp2::PrefillBankConfig pf_cfg{};
     pf_cfg.slots_per_bank        = tp2_prefill_bank_slots_;
@@ -2909,18 +2915,18 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         cuda_graph_enabled_, true, std::getenv("DS41_TP2_CUDA_GRAPH"));
 
     std::fprintf(stderr,
-                 "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (%s, min=%u max=%u, slabs=%u, "
+                 "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_tma=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
-                 avg_cap, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
+                 avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
                  tp2_pf_tma_ready_ ? 1 : 0, tp2_partials_max_m_,
                  static_cast<unsigned long long>(tp2_display_carveout_.used_bytes() >> 20),
                  static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                  preload_s,
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
-                 cuda_graph_enabled_ ? 1 : 0);
+                 cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_);
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
                      "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, guessed %s\n",
@@ -2949,6 +2955,8 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     (void)drain_tp2_pf_prestream();
     tp2_overflow_staging_slots_ = 0u;
     tp2_lm_handoff_l20_active_  = false;
+    tp2_prefill_seed_max_       = 0u;
+    tp2_prefill_seed_tag_       = 0ULL;
 
     if (preserve_gpu_bufs || nvme_offload_is_faulted()) {
         tp2_proxy_.abort_on_fault(ds41::tp2::NvmeFaultCode::Aborted);
@@ -3848,6 +3856,12 @@ void Ds41Tp4Runtime::destroy() {
             static_cast<unsigned long long>(ms.a3_batched_snapshot_slots),
             static_cast<unsigned long long>(ms.a3_legacy_snapshot_calls));
     }
+    if (const auto* cache = initialized_ && weights_ ? weights_->embed_cache() : nullptr) {
+        const auto s = cache->stats();
+        std::fprintf(stderr, "[ds41_tp4] rank=%d embed.weight offload: %llu rows staged, %llu read from NVMe in %llu batches\n",
+                     weights_->rank(), static_cast<unsigned long long>(s.rows),
+                     static_cast<unsigned long long>(s.nvme_rows), static_cast<unsigned long long>(s.batches));
+    }
     if (teardown_quarantined_ && !initialized_) {
         // Prior teardown already quarantined unresolved GPU resources: never release on repeated destruction!
         return;
@@ -4087,6 +4101,14 @@ void Ds41Tp4Runtime::destroy() {
         draft_profile_pending_ = false;
         freeh(h_fwd_slot_ids_);
         freeh(h_fwd_token_ids_);
+        for (auto& seg : embed_stage_segs_) {
+            freeh(seg.h_rows);
+            freeh(seg.h_row_idx);
+        }
+        freep(d_embed_staged_);
+        freep(d_embed_row_idx_);
+        embed_stage_next_ = 0;
+        embed_staged_tokens_ = 0;
         freeh(h_fwd_positions_);
         freeh(h_fwd_tap_dst_);
         freeh(h_fwd_pair_even_);
@@ -4372,6 +4394,7 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_shared_done_);
     destroy_ev(ev_l2pf_trigger_);
     destroy_ev(ev_aux_idle_);
+    for (auto& seg : embed_stage_segs_) destroy_ev(seg.uploaded);
     destroy_prefill_slice_events(preserve_gpu_bufs);
     destroy_ev(ev_dspark_mhc_start_);
     destroy_ev(ev_dspark_mhc_done_);

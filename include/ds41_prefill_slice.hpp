@@ -565,8 +565,8 @@ struct Config {
         c.force_mask = uint32_t(env_int("DS41_PREFILL_SLICE_FORCE", 0, 0, int(kCutMaskAll))) & kCutMaskAll;
         c.log = env_int("DS41_PREFILL_SLICE_LOG", 0, 0, 1) != 0;
         c.dual_regime = DualRegimeConfig::from_env(world_size);
-        c.packed_short = ds41::packed_prefill::PackedShortPrefillConfig::from_env(world_size, world_size == 2);
-        c.suffix_replay = ds41::packed_prefill::DecodeSuffixReplayConfig::from_env(world_size, world_size == 2);
+        c.packed_short = ds41::packed_prefill::PackedShortPrefillConfig::from_env(world_size);
+        c.suffix_replay = ds41::packed_prefill::DecodeSuffixReplayConfig::from_env(world_size);
         return c;
     }
 };

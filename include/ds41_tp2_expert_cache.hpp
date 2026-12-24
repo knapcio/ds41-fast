@@ -19,9 +19,9 @@
 //         most 1,008 MiB (504 x 2 MiB hugepages, strictly below Linux's 1 GiB
 //         IORING_REGISTER_BUFFERS limit): 4 x 112 slots/layer at 9 MiB (W=2),
 //         7 x 56 slots/layer at 18 MiB (W=1).
-//   - Strict prefill isolation: prefill classification is const and NEVER
-//     mutates the decode directory; optional deterministic post-prefill Top-K
-//     routing histogram admission runs explicitly between prefill and decode.
+//   - Prefill classification is const and never changes the decode directory. The
+//     one change a prefill makes is the residency seed (DS41_TP2_PREFILL_SEED): the
+//     cold experts that the prompt uses most replace residents that it uses less.
 //   - Full uncompressed startup residency agreement & 64-bit FNV-1a digest.
 //   - Batch capacity guard (M * 6 <= min_layer_cap) signaling scratch sub-pass
 //     fallback for wide batches (M > min_layer_cap / 6).
@@ -466,7 +466,7 @@ inline bool verify_residency_agreement(
 }
 
 // ============================================================================
-// Prefill Routing Histogram (Zero Decode Directory Mutation During Prefill)
+// Prefill Routing Histogram: rows of the current prompt per layer and expert
 // ============================================================================
 
 class PrefillRoutingHistogram {
@@ -491,6 +491,24 @@ public:
         for (size_t i = 0u; i < count; ++i) record(layer, eids[i], delta);
     }
 
+    // One layer of a routed batch in CSR form: active_exp[i] has offs[i + 1] - offs[i] rows.
+    void record_csr(uint32_t layer, const int32_t* active_exp, const int32_t* offs, int n_active) noexcept {
+        if (!active_exp || !offs) return;
+        for (int i = 0; i < n_active; ++i) {
+            if (active_exp[i] < 0 || offs[i + 1] <= offs[i]) continue;
+            record(layer, static_cast<uint16_t>(active_exp[i]), static_cast<uint32_t>(offs[i + 1] - offs[i]));
+        }
+    }
+
+    // Call before a prefill chunk. The counts go on while the chunks continue one prompt and start again
+    // with any other chunk.
+    void begin_chunk(int32_t first_slot, int32_t first_pos, int32_t last_slot, int32_t last_pos, uint64_t rows) noexcept {
+        if (first_slot != next_slot_ || first_pos != next_pos_) reset();
+        next_slot_ = last_slot;
+        next_pos_  = last_pos + 1;
+        add_tokens(rows);
+    }
+
     void add_tokens(uint64_t tokens) noexcept { total_tokens_ += tokens; }
     uint64_t total_tokens() const noexcept { return total_tokens_; }
 
@@ -513,6 +531,14 @@ public:
 private:
     std::array<std::array<uint32_t, kNumExperts>, kNumLayers> counts_{};
     uint64_t total_tokens_ = 0ULL;
+    int32_t  next_slot_    = -1; // where the next chunk of the same prompt starts
+    int32_t  next_pos_     = -1;
+};
+
+// What one wave sweep of a layer reads, and when. Both arrays have kNumExperts entries.
+struct PrefillSweepOrder {
+    const bool*    active      = nullptr; // experts that the batch is routed to
+    const int16_t* wave_of_eid = nullptr; // the wave that computes the expert
 };
 
 struct PrefillAdmitEntry {
@@ -926,11 +952,17 @@ public:
         return true;
     }
 
-    // Deterministic post-prefill Top-K cold expert admission (outside any decode reservation).
+    // Plans which cold experts become resident after a prefill: those with the most rows first, the lower
+    // expert id on a tie, up to `max_admit`. Each one takes a free slot or the coldest resident (in the
+    // order of the decode eviction) that the prompt uses less. Slots that decode has just used stay.
+    //
+    // With `sweep` the experts come from the scratch banks of that sweep while it runs, so only experts that
+    // it reads qualify, and a resident that a later wave still computes with cannot be replaced.
     bool plan_post_prefill_admit(
         const PrefillRoutingHistogram& hist,
         uint32_t max_admit,
-        std::vector<PrefillAdmitEntry>& out_entries
+        std::vector<PrefillAdmitEntry>& out_entries,
+        const PrefillSweepOrder* sweep = nullptr
     ) const {
         if (has_pending_ || max_admit == 0u || effective_cap() <= pin_count_) return true;
 
@@ -942,6 +974,7 @@ public:
         cands.reserve(kNumExperts);
         for (uint16_t e = 0u; e < kNumExperts; ++e) {
             if (slot_of_[e] != kNotResident) continue;
+            if (sweep && !sweep->active[e]) continue;
             const uint32_t c = hist.count(layer_idx_, e);
             if (c > 0u) cands.push_back({e, c});
         }
@@ -952,12 +985,11 @@ public:
             return a.eid < b.eid;
         });
 
-        const uint32_t limit = std::min<uint32_t>(max_admit, static_cast<uint32_t>(cands.size()));
-        const uint32_t cap   = effective_cap();
-        std::array<uint8_t, kNumExperts> protected_slot{};
+        const uint32_t cap = effective_cap();
         std::array<uint8_t, kNumExperts> claimed_slot{};
+        uint32_t admitted = 0u;
 
-        for (uint32_t i = 0u; i < limit; ++i) {
+        for (size_t i = 0u; i < cands.size() && admitted < max_admit; ++i) {
             int32_t chosen = kNotResident;
             int32_t victim = -1;
             for (uint32_t s = pin_count_; s < base_cap_; ++s) {
@@ -975,15 +1007,21 @@ public:
                 }
             }
             if (chosen == kNotResident) {
-                chosen = pick_victim_slot_const(protected_slot, claimed_slot);
-                if (chosen != kNotResident) {
-                    const uint16_t ve = eid_of_slot_[static_cast<uint32_t>(chosen)];
-                    victim = (ve != kInvalidExpert) ? static_cast<int32_t>(ve) : -1;
+                std::array<uint8_t, kNumExperts> protected_slot{};
+                for (uint32_t s = pin_count_; s < cap; ++s) {
+                    const uint16_t r = eid_of_slot_[s];
+                    if (r == kInvalidExpert) continue;
+                    protected_slot[s] =
+                        hist.count(layer_idx_, r) >= cands[i].count ||
+                        (sweep && sweep->active[r] && sweep->wave_of_eid[r] > sweep->wave_of_eid[cands[i].eid]);
                 }
+                chosen = pick_victim_slot_const(protected_slot, claimed_slot, /*allow_probation=*/false);
+                if (chosen == kNotResident) continue; // a later wave may still have a slot for the next one
+                victim = static_cast<int32_t>(eid_of_slot_[static_cast<uint32_t>(chosen)]);
             }
-            if (chosen == kNotResident) break;
             claimed_slot[static_cast<uint32_t>(chosen)] = 1u;
             out_entries.push_back({layer_idx_, cands[i].eid, victim, chosen, cands[i].count});
+            ++admitted;
         }
         return true;
     }
@@ -1087,13 +1125,14 @@ private:
 
     int32_t pick_victim_slot_const(
         const std::array<uint8_t, kNumExperts>& protected_slot,
-        const std::array<uint8_t, kNumExperts>& claimed_slot
+        const std::array<uint8_t, kNumExperts>& claimed_slot,
+        bool allow_probation = true
     ) const noexcept {
         const uint32_t cap = effective_cap();
         // Pass 0: honor MRU probation window (never evict a slot touched within the last
         // `mru_protect_steps_` steps unless all unpinned unprotected slots are in probation).
         // Pass 1: deterministic fallback when all unpinned candidates are within probation.
-        for (int pass = 0; pass < 2; ++pass) {
+        for (int pass = 0; pass < (allow_probation ? 2 : 1); ++pass) {
             const bool enforce_mru = (pass == 0 && policy_ == EvictionPolicy::DecayingLfu && mru_protect_steps_ > 0u);
             if (pass == 1 && (policy_ != EvictionPolicy::DecayingLfu || mru_protect_steps_ == 0u)) break;
             int32_t best = kNotResident;

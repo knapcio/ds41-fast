@@ -1058,8 +1058,12 @@ inline bool plan_expert_read_sqes(
     return true;
 }
 
+// Largest merged read: ten experts of 9 MiB (W=2) or five of 18 MiB (W=1).
+inline constexpr uint64_t kMaxCoalescedSqeBytes = kBlkMqMaxInflightBytes;
+static_assert(kMaxCoalescedSqeBytes <= kMaxSqeBytes);
+
 // Coalesces contiguous (file_offset, dst, buf_index) O_DIRECT-aligned ExpertReadOps
-// up to kMaxSqeBytes so sequential bank runs become single large READ_FIXED SQEs.
+// up to kMaxCoalescedSqeBytes so sequential bank runs become single large READ_FIXED SQEs.
 inline bool coalesce_contiguous_read_ops(
     const ExpertReadOp* ops,
     uint32_t count,
@@ -1088,9 +1092,7 @@ inline bool coalesce_contiguous_read_ops(
             const bool adj_off  = (op.file_offset == prev.file_offset + static_cast<uint64_t>(prev.byte_len));
             const bool adj_dst  = (static_cast<const uint8_t*>(op.dst) ==
                                    static_cast<const uint8_t*>(prev.dst) + prev.byte_len);
-            constexpr uint64_t kMaxCoalescedSqeBytes = 64ULL << 20;
-            if (same_buf && adj_off && adj_dst &&
-                merged_len <= std::min<uint64_t>(static_cast<uint64_t>(kMaxSqeBytes), kMaxCoalescedSqeBytes)) {
+            if (same_buf && adj_off && adj_dst && merged_len <= kMaxCoalescedSqeBytes) {
                 prev.byte_len = static_cast<uint32_t>(merged_len);
                 continue;
             }

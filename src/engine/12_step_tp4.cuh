@@ -2046,7 +2046,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             : engine->c1_tree_cost_v2;
     const double step_expert_cost_scale =
         (tp2_gov_step && engine->tp3_cost.on())
-            ? ds41::tp3_cost::tp2_scale_for_p_cold(engine->tp2_dynamic_k.p_cold_ewma()).expert
+            ? ds41::tp3_cost::offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),
+                                                       engine->tp2_dynamic_k.p_cold_ewma()).expert
             : engine->tp3_cost.expert;
 
     const bool k0_crossover =

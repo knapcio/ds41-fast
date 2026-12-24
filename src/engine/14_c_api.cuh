@@ -332,8 +332,20 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         const bool has_peers = (cfg->peers && cfg->peers[0] != '\0');
 
         if (has_pack) {
+            // DS41_OFFLOAD_EMBED: keep embed.weight on NVMe behind a host row cache (W <= 2).
+            const auto embed_plan = ds41::embed_offload::decide(
+                static_cast<int>(cfg->world_size), std::getenv("DS41_OFFLOAD_EMBED"),
+                ds41::c1_pipe::enabled() || ds41::causal_refiner::env_may_load_refiner());
+            if (embed_plan.note) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u %s: embed.weight %s\n", cfg->rank, embed_plan.note,
+                             embed_plan.fatal ? "cannot be offloaded, set DS41_OFFLOAD_EMBED=0" : "stays resident");
+            }
+            if (embed_plan.fatal) return DS41_ERR_INVALID_ARG;
+
             // Fail-closed: load O_DIRECT VMM pack & validate rank/world_size
-            if (!eng->vmm_loader.load_file(cfg->pack_path, true)) {
+            ds41::pack::PackLoadOptions load_opts{};
+            if (embed_plan.offload) load_opts.external_sink = &eng->embed_cache;
+            if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
                 return DS41_ERR_INVALID_ARG;
@@ -370,7 +382,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             uint64_t h = 14695981039346656037ULL;
             const uint64_t num_tensors = static_cast<uint64_t>(eng->vmm_loader.num_tensors());
-            const uint64_t payload_bytes = static_cast<uint64_t>(eng->vmm_loader.payload_bytes());
+            // An offloaded embed.weight counts, so the setting does not invalidate the KV files on disk.
+            const uint64_t payload_bytes = static_cast<uint64_t>(eng->vmm_loader.payload_bytes()) +
+                                           eng->vmm_loader.external_payload_bytes();
             h = fnv1a_update(h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
             h = fnv1a_update(h, &num_tensors, sizeof(num_tensors));
             h = fnv1a_update(h, &payload_bytes, sizeof(payload_bytes));
@@ -400,6 +414,23 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u bind_from_pack failed: %s\n",
                              cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
+            }
+            if (eng->vmm_loader.external_payload_bytes() != 0u) {
+                const auto* embed_e = eng->vmm_loader.find(ds41::embed_offload::kTensorName);
+                std::string embed_err;
+                if (!embed_e || !eng->embed_cache.open(cfg->pack_path, *embed_e, &embed_err) ||
+                    !eng->tp4_weights.attach_embed_cache(&eng->embed_cache, &embed_err)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, embed_err.c_str());
+                    return DS41_ERR_INVALID_ARG;
+                }
+                const auto& src = eng->embed_cache.source();
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%u embed.weight offloaded: %.1f MiB at offset %llu of '%s', "
+                    "%u rows cached, %.1f MiB host RAM\n",
+                    cfg->rank, static_cast<double>(src.nbytes) / 1048576.0,
+                    static_cast<unsigned long long>(src.offset), src.path.c_str(),
+                    eng->embed_cache.geometry().hot_rows,
+                    static_cast<double>(eng->embed_cache.host_bytes()) / 1048576.0);
             }
             eng->num_bound_layers = eng->tp4_weights.num_bound_layers();
             eng->use_tp4_runtime = true;
@@ -614,7 +645,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          static_cast<double>(eng->max_prefill_chunk) * 0.205 + 42.0);
             fcfg.start_layer = start_layer;
             fcfg.end_layer = end_layer;
-            fcfg.run_embed = eng->tp4_weights.embed_weight().valid();
+            fcfg.run_embed = eng->tp4_weights.embed_bound();
             fcfg.run_lm_head = eng->tp4_weights.final_norm().valid() && eng->tp4_weights.head_weight().valid();
             fcfg.tp2_experts_bin_path = eng->tp4_weights.tp2_experts_bin_path();
 
@@ -843,12 +874,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // Pass 26D: Now that KV pool, CUDA scratch, cert-int8/SVD heads, HFD, and (if --vision)
             // vision weights + reserved encoder scratch are allocated, auto-size Engram hot RAM cache
-            // against exact live post-runtime `MemAvailable` with a default target of 9,216 MiB free.
+            // against exact live post-runtime `MemAvailable` with a default target of 9,216 MiB free
+            // (3,072 MiB with one or two ranks, NvmeOffloadSpec::engram_floor_mib).
             const auto& kv_pool = eng->tp4_runtime.kv_pool();
             eng->kv_vmm_enabled = kv_pool.vmm_enabled();
             const size_t kv_mib = (kv_pool.allocated_bytes() + 1048575u) / 1048576u;
             size_t kv_pending_reserve_mib = 0u;
-            size_t engram_floor_mib = ds41::engram_pw::resolve_engram_safety_floor_mib_from_env();
+            size_t engram_floor_mib = ds41::engram_pw::resolve_engram_safety_floor_mib_from_env(
+                ds41::engram_pw::default_post_runtime_floor_mib(static_cast<int>(cfg->world_size)));
             size_t engram_hard_cap_mib = std::numeric_limits<size_t>::max();
             if (eng->kv_vmm_enabled) {
                 eng->cluster.preallocate_kv_vmm_buffers();
@@ -965,11 +998,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // COPY_FIRST fast-path, and NVMe-aware TreeCostV2 pricing when NVMe offload is active (`W <= 2`).
             if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 eng->engram_store.attach_tp2_nvme_arbiter(eng->tp4_runtime.tp2_nvme_arbiter());
-                ds41::tp2::DynamicKConfig dk_cfg{};
+                // The defaults of this rank count, with explicit env overrides.
+                auto dk_cfg = ds41::tp2::DynamicKConfig::for_world(static_cast<int>(cfg->world_size));
                 dk_cfg.base_max_k = static_cast<uint32_t>(
                     std::max(0, std::min(eng->spec_k, ds41::runtime::kMaxSpecK)));
-                // Use calibrated GB10 TP=2 physics defaults (nvme_bw_gbs = 11.4,
-                // dense_attn_base_ms = 0.72, min_k_low_c = 0) with explicit env overrides.
                 if (const char* bw_e = std::getenv("DS41_TP2_DK_NVME_BW"); bw_e && *bw_e) {
                     const double v = std::strtod(bw_e, nullptr);
                     if (std::isfinite(v) && v >= 0.5 && v <= 50.0) dk_cfg.nvme_bw_gbs = v;
@@ -986,8 +1018,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (rt_min_cap >= ds41::tp2::kTopK) {
                     dk_cfg.min_layer_cap = rt_min_cap;
                 }
-                // NVMe bytes of one miss: 18 MiB at W=1, 9 MiB at W=2.
-                dk_cfg.expert_slot_bytes = tp_topo.offload.slot_bytes;
                 dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();
                 eng->tp2_dynamic_k.reset(dk_cfg);
                 if (rt_avg_cap > 0u && rt_min_cap >= ds41::tp2::kTopK) {
@@ -1010,15 +1040,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
                 eng->tp2_dynamic_k.set_copy_first_cfg(
                     ds41::copy_first::CopyFirstConfig::from_env(static_cast<int>(cfg->world_size), true));
-                // Re-price C1 TreeCostV2 & draft planners using real TP=2 NVMe-aware costs
-                // BEFORE StartupAgreement so both ranks agree bit-for-bit on the TP=2 cost curve.
-                const auto tp2_scale = ds41::tp3_cost::tp2_scale_from_env(
-                    static_cast<int>(cfg->world_size), true, dk_cfg.init_p_cold);
-                if (tp2_scale.on()) {
-                    eng->tp3_cost = tp2_scale;
+                // Re-price the draft planners for one or two ranks with NVMe offload, BEFORE StartupAgreement,
+                // so that the ranks agree on the prices.
+                const auto offload_scale = ds41::tp3_cost::offload_scale_from_env(static_cast<int>(cfg->world_size));
+                if (offload_scale.on()) {
+                    eng->tp3_cost = offload_scale;
                     eng->c1_tree_cost_v2 = ds41::c1::TreeCostV2Config::from_env(
                         eng->tp3_cost, static_cast<int>(cfg->world_size));
-                    eng->c1_tree_cost_v2.tp2_priced = true;
                     eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
                     eng->static_spec_cost = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
                     eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1
@@ -1139,7 +1167,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.engram_meta_digest = eng->engram_store.hash_digest();
                 local_agree.flags          = ds41::STARTUP_FLAG_NONE;
                 const auto& embed = eng->tp4_weights.embed_weight();
-                if (embed.valid() && ds41::embed_replicated(embed.rows, embed.cols)) {
+                if (eng->tp4_weights.embed_bound() && ds41::embed_replicated(embed.rows, embed.cols)) {
                     local_agree.flags |= ds41::STARTUP_FLAG_EMBED_REPLICATED;
                 }
                 if (kv_pool.packed_only())         local_agree.flags |= ds41::STARTUP_FLAG_KV_PACKED_ONLY;
@@ -1347,6 +1375,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // DS41_L20_CKPT: all ranks keep the same checkpoints and know kAdoptFlagL20.
                 if (const uint64_t l20_tag = eng->tp4_runtime.l20_ckpt_startup_tag(); l20_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &l20_tag, sizeof(l20_tag));
+                }
+                // DS41_TP2_PREFILL_SEED: both ranks must keep the same experts after a prefill.
+                if (const uint64_t seed_tag = eng->tp4_runtime.tp2_prefill_seed_startup_tag(); seed_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &seed_tag, sizeof(seed_tag));
                 }
                 // DS41_TP3_RANK2_BALANCE: the ranks split two projections unevenly and must agree on the split.
                 if (const uint64_t r2_tag = eng->tp4_runtime.tp3_rank2_startup_tag(); r2_tag != 0ULL) {

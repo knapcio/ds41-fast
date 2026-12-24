@@ -1,5 +1,6 @@
 #pragma once
-// TP=2 prefill MoE waves on the tensor-core kernels P43A (W1/W3) and P24A (W2) at expert width 1152.
+// Prefill MoE waves of one and two nodes on the tensor-core kernels P43A (W1/W3) and P24A (W2), at expert width 2304
+// and 1152.
 //
 // A wave covers the contiguous expert range [e_lo, e_hi) of one layer. Its experts live in resident slots, in
 // a prefill bank or in demand staging, so the per-expert tables change with every wave. Tensor maps describe an
@@ -26,7 +27,8 @@
 namespace ds41::tp2_prefill_tma {
 
 inline constexpr int kExperts   = ds41::kNumRoutedExperts;
-inline constexpr int kInter     = 1152;                   // expert columns per rank
+inline constexpr int kInter     = 1152;                   // expert columns per rank at W=2
+inline constexpr int kInterTp1  = 2304;                   // and at W=1
 inline constexpr int kW2Bands   = ds41::kHiddenSize / 256; // P24A output tiles of 256 columns
 inline constexpr int kTileRows  = 128;                    // rows of one P24A tile
 inline constexpr int kW1w3Rows  = 96;                     // rows of one P43A tile
@@ -36,9 +38,8 @@ inline constexpr int kW1w3Cols  = 192;                    // columns of one P43A
 inline bool parse_enabled(const char* raw) noexcept {
     return !raw || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
 }
-// The kernels exist for kInter columns only, so W=1 with 2,304 columns always uses the scalar ones.
 inline bool enabled_for(int inter_per_rank) noexcept {
-    return inter_per_rank == kInter && parse_enabled(std::getenv("DS41_TP2_PREFILL_TMA"));
+    return (inter_per_rank == kInter || inter_per_rank == kInterTp1) && parse_enabled(std::getenv("DS41_TP2_PREFILL_TMA"));
 }
 
 // Storage of one CUtensorMap. Opaque here, the runtime checks size and alignment against the driver type.
@@ -49,7 +50,9 @@ struct alignas(128) TensorMapBytes {
 // Reference of an expert slot -> index over all slabs that can hold experts.
 class SlotIndex {
 public:
-    void clear() noexcept {
+    // `raw`: the layout of the raw slots of this rank's width.
+    void clear(const ds41::tp::OffloadBlobOffsets& raw = ds41::tp2::kExpbTp2Geometry) noexcept {
+        raw_ = raw;
         slabs_.clear();
         total_ = 0;
     }
@@ -70,6 +73,7 @@ public:
     }
 
     int32_t size() const noexcept { return total_; }
+    const ds41::tp::OffloadBlobOffsets& raw() const noexcept { return raw_; }
 
     // -1 for a reference that is not the start of a known slot or names the wrong layout.
     int32_t find(const uint8_t* ref) const noexcept {
@@ -97,8 +101,8 @@ public:
     }
 
 private:
-    static constexpr uintptr_t stride_of(bool compact) noexcept {
-        return compact ? ds41::tp2::kCompactSlotStrideBytes : ds41::tp2::kTp2AbiSlotStrideBytes;
+    uintptr_t stride_of(bool compact) const noexcept {
+        return compact ? ds41::tp2::kCompactSlotStrideBytes : raw_.slot_bytes;
     }
     struct Slab {
         uintptr_t lo;
@@ -108,6 +112,7 @@ private:
     };
     std::vector<Slab> slabs_; // ascending address
     int32_t           total_ = 0;
+    ds41::tp::OffloadBlobOffsets raw_ = ds41::tp2::kExpbTp2Geometry;
 };
 
 // Per-expert tables of one wave, uploaded with a single copy. Scale rows have a fixed stride in both slot layouts,
@@ -146,7 +151,7 @@ inline bool fill_wave_table(const uint8_t* const* slot_bases, const SlotIndex& i
         if (i < 0) return false;
         out.w1[e] = maps[2u * static_cast<size_t>(i)];
         out.w3[e] = maps[2u * static_cast<size_t>(i) + 1u];
-        const Tp2SlotView v = view_expert_slot(base);
+        const Tp2SlotView v = view_expert_slot(base, index.raw());
         const int tag = v.compact ? 1 : 0;
         out.s1[e] = v.s1 + tag;
         out.s3[e] = v.s3 + tag;
@@ -158,8 +163,8 @@ inline bool fill_wave_table(const uint8_t* const* slot_bases, const SlotIndex& i
 
 // Upper bound of the P43A blocks for `pairs` rows spread over `experts` experts. The launcher sizes its grid
 // for a whole chunk, a wave holds a part of it and every surplus block costs a launch.
-inline constexpr int w1w3_blocks(int pairs, int experts) noexcept {
-    return (pairs / kW1w3Rows + experts) * (kInter / kW1w3Cols);
+inline constexpr int w1w3_blocks(int pairs, int experts, int inter = kInter) noexcept {
+    return (pairs / kW1w3Rows + experts) * (inter / kW1w3Cols);
 }
 
 // Entries of the runtime's tile table. A full 16K chunk needs at most a third of them.

@@ -23,6 +23,7 @@
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp3_cost_scale.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -373,6 +374,165 @@ void test_split_row_limit() {
     CHECK(keep_inside_split_limit(8, 6u, kLimit) == 8);
 }
 
+// The K with the best expected tokens per ms when each draft is accepted with probability `a`.
+int best_depth(const ds41::c1::TreeCostV2Config& cfg, double a) {
+    int    best_k = 0;
+    double best   = 0.0;
+    double emit   = 1.0;
+    double p      = 1.0;
+    for (int k = 0; k < ds41::c1::TreeCostV2Config::kMaxM; ++k) {
+        if (k > 0) emit += (p *= a);
+        if (const double rate = emit / cfg.step_ms[k + 1]; rate > best) {
+            best   = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
+void test_offload_cost_scale_one_and_two_ranks() {
+    std::printf("[Test 3e] Offload prices of one and two ranks...\n");
+    namespace cost = ds41::tp3_cost;
+    using Tree = ds41::c1::TreeCostV2Config;
+    unsetenv("DS41_TP2_COST_SCALE");
+
+    // Two ranks keep their prices, and the former names are the same functions.
+    for (const double pc : {0.0, 0.02, 0.05, 0.10, 0.50, 0.90}) {
+        const double c = std::min(pc, 0.50);
+        const auto   s = cost::offload_scale_for_p_cold(2, pc);
+        CHECK(s.first_row == 1.55 + 5.0 * c);
+        CHECK(s.more_rows == 1.50 + 20.0 * c);
+        CHECK(s.expert == 1.50 + 18.0 * c);
+        CHECK(s.context == 1.50);
+        CHECK(cost::tp2_scale_for_p_cold(pc).more_rows == s.more_rows);
+        CHECK(cost::tp2_scale_from_env(2, true, pc).first_row == s.first_row);
+    }
+    CHECK(Tree::from_env(cost::offload_scale_from_env(2), 2).digest_u64() == 0x741c7e5e3dadfbe9ULL);
+    CHECK(Tree::from_env(cost::offload_scale_from_env(2), 2).with_tp2_p_cold(0.10).digest_u64() ==
+          0xb9537f1fc8ca6ac1ULL);
+
+    // Three and four ranks hold every expert in RAM.
+    for (const int w : {3, 4}) CHECK(!cost::offload_scale_from_env(w).on());
+    CHECK(Tree::from_env({}, 3).digest_u64() == 0x8e1b992492841cc7ULL);
+    CHECK(Tree::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
+
+    // One rank: priced by default, off with the same switch. A miss costs twice as much as at two ranks.
+    const auto one = cost::offload_scale_from_env(1);
+    CHECK(one.on());
+    CHECK(cost::offload_scale(1).first_row_per_miss == 2.0 * cost::offload_scale(2).first_row_per_miss);
+    CHECK(cost::offload_scale(1).more_rows_per_miss == 2.0 * cost::offload_scale(2).more_rows_per_miss);
+    CHECK(cost::offload_scale(1).expert_per_miss == 2.0 * cost::offload_scale(2).expert_per_miss);
+    CHECK(!cost::offload_scale_from_env(1, false, 0.05).on());
+    setenv("DS41_TP2_COST_SCALE", "0", 1);
+    CHECK(!cost::offload_scale_from_env(1).on());
+    CHECK(!cost::offload_scale_from_env(2).on());
+    unsetenv("DS41_TP2_COST_SCALE");
+
+    const auto tree1 = Tree::from_env(one, 1);
+    CHECK(tree1.offload_world == 1);
+    CHECK(!tree1.k8_unlocked);
+    ds41::c1::TreeRenewalState rs{};
+    rs.reset(tree1);
+    CHECK(std::fabs(rs.ema_ms - tree1.step_ms[6]) < 1e-6);
+    CHECK(std::fabs(rs.current_hurdle_tps(tree1) - tree1.init_tps) < 0.01);
+
+    for (const double pc : {0.0, 0.02, 0.06, 0.15, 0.25, 0.50}) {
+        const auto t1 = tree1.with_tp2_p_cold(pc);
+        const auto t2 = Tree::from_env(cost::offload_scale_from_env(2), 2).with_tp2_p_cold(pc);
+        CHECK(t1.offload_world == 1 && t2.offload_world == 2);
+        // No price runs into a limit, so every further row costs something.
+        for (int m = 2; m <= Tree::kMaxM; ++m) CHECK(t1.step_ms[m] > t1.step_ms[m - 1] + 2.0);
+        CHECK(std::fabs(t1.sibling_ms - Tree::kDefaultSiblingMs * (2.5 + 36.0 * pc)) < 1e-3);
+        for (int m = 1; m <= Tree::kMaxM; ++m) CHECK(t1.step_ms[m] > t2.step_ms[m]);
+        CHECK(best_depth(t1, 0.6) <= best_depth(t2, 0.6));
+    }
+    // More misses, shorter drafts: with 60% acceptance three drafts at four ranks, two at 15% misses, one at 50%.
+    CHECK(best_depth(Tree::from_env({}, 4), 0.6) == 3);
+    CHECK(best_depth(tree1.with_tp2_p_cold(0.15), 0.6) == 2);
+    CHECK(best_depth(tree1.with_tp2_p_cold(0.50), 0.6) == 1);
+
+    // An explicit price wins at one rank too, also above the 250 ms limit of the other rank counts.
+    setenv("DS41_C1_TREE_COST_V2_MS", "80,110,140,170,200,230,260,290,320", 1);
+    const auto pinned = Tree::from_env(one, 1);
+    CHECK(pinned.has_explicit_step_ms);
+    CHECK(pinned.with_tp2_p_cold(0.30).step_ms[9] == 320.0);
+    CHECK(!Tree::from_env(cost::offload_scale_from_env(2), 2).has_explicit_step_ms);
+    unsetenv("DS41_C1_TREE_COST_V2_MS");
+
+    // Governor defaults: two ranks as before, one rank with 18 MiB per miss.
+    const auto g1 = DynamicKConfig::for_world(1);
+    const auto g2 = DynamicKConfig::for_world(2);
+    const DynamicKConfig def{};
+    CHECK(g2.expert_slot_bytes == def.expert_slot_bytes && g2.min_layer_cap == def.min_layer_cap);
+    CHECK(g2.dense_attn_base_ms == def.dense_attn_base_ms && g2.init_p_cold == def.init_p_cold);
+    CHECK(g1.expert_slot_bytes == 2ULL * g2.expert_slot_bytes);
+    CHECK(g1.min_layer_cap == 72u && g1.avg_resident_cap == 130u);
+    CHECK(std::fabs(g1.dense_attn_base_ms - 0.72 * 2.65 / 1.55) < 1e-9);
+    CHECK(g1.init_p_cold == cost::offload_scale(1).init_p_cold);
+}
+
+// Only drafts teach the governor how often drafts are accepted. At K=0 one step in 16 must draft a token, or K=0
+// would hold for good after one stretch of rejected drafts.
+void test_k0_probe() {
+    std::printf("[Test 3f] K=0 drafts one token every 16 steps and recovers...\n");
+    const auto rejecting = [](int world, uint32_t probe_steps) {
+        auto cfg = DynamicKConfig::for_world(world);
+        cfg.k0_probe_steps = probe_steps;
+        DynamicKGovernor g(cfg);
+        g.set_observed_p_cold(0.30);
+        for (int i = 0; i < 60; ++i) g.observe_step(0ULL, 0ULL, 0u, 5u, 1u, 1u);
+        return g;
+    };
+    // One step as the engine runs it. Returns K.
+    const auto step = [](DynamicKGovernor& g, uint32_t clients, bool accept, uint32_t req_max_k = 5u) {
+        const auto d = g.choose_k(clients, req_max_k);
+        CHECK(d.verify_rows_m == clients * (d.chosen_k + 1u));
+        CHECK(!d.k0_probe || d.chosen_k == 1u);
+        const uint32_t drafts = clients * d.chosen_k;
+        if (drafts > 0u) g.observe_step(0ULL, 0ULL, accept ? drafts : 0u, drafts, clients, accept ? 0u : clients);
+        else             g.observe_step(0ULL, 0ULL, 0u, 0u);
+        return d.chosen_k;
+    };
+
+    for (const int world : {1, 2}) {
+        // Drafts stay bad: exactly every 16th step is a probe, and K=0 holds in between.
+        auto g = rejecting(world, 16u);
+        for (int i = 1; i <= 160; ++i) CHECK(step(g, 1u, false) == (i % 16 == 0 ? 1u : 0u));
+
+        // Drafts become good again: the probes raise the acceptance and K follows.
+        uint32_t k = 0u;
+        int steps = 0;
+        for (; steps < 400 && k < 2u; ++steps) k = step(g, 1u, true);
+        CHECK(k >= 2u);
+        CHECK(g.accept_prob_ewma() > 0.5);
+
+        // Without the probe nothing ever changes.
+        auto stuck = rejecting(world, 0u);
+        const double before = stuck.accept_prob_ewma();
+        for (int i = 0; i < 400; ++i) CHECK(step(stuck, 1u, true) == 0u);
+        CHECK(stuck.accept_prob_ewma() == before);
+    }
+
+    // No probe where drafts are not allowed: the caller asks for K=0, or the batch fills the layer cap.
+    auto g = rejecting(2, 16u);
+    for (int i = 0; i < 40; ++i) CHECK(step(g, 1u, true, 0u) == 0u);
+    g = rejecting(2, 16u);
+    for (int i = 0; i < 40; ++i) CHECK(step(g, 32u, true) == 0u); // 32 rows * 6 = 192
+
+    // A probe that ends without a proposal waits 16 steps too. Planning twice in one step changes nothing.
+    g = rejecting(2, 16u);
+    auto twin = g;
+    for (int i = 1; i <= 64; ++i) {
+        const auto d = g.choose_k(1u, 5u);
+        CHECK(d.k0_probe == (i % 16 == 0));
+        CHECK(g.choose_k(1u, 5u).chosen_k == d.chosen_k);
+        g.observe_step(0ULL, 0ULL, 0u, 0u);
+        (void)twin.choose_k(1u, 5u);
+        twin.observe_step(0ULL, 0ULL, 0u, 0u);
+        CHECK(g.digest_u64() == twin.digest_u64());
+    }
+}
+
 void test_engine_wiring_contracts() {
     std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
 
@@ -395,7 +555,9 @@ void test_engine_wiring_contracts() {
     // Startup wiring in 14_c_api.cuh: live avg_resident_cap + TP=2 TreeCostV2 + adaptive dead_rows_tau
     CHECK(e14.find("tp2_resolved_avg_cap()") != std::string::npos);
     CHECK(e14.find("update_resident_caps(rt_avg_cap, rt_min_cap)") != std::string::npos);
-    CHECK(e14.find("tp2_scale_from_env(") != std::string::npos);
+    CHECK(e14.find("offload_scale_from_env(static_cast<int>(cfg->world_size))") != std::string::npos);
+    CHECK(e14.find("DynamicKConfig::for_world(static_cast<int>(cfg->world_size))") != std::string::npos);
+    CHECK(e12.find("offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),") != std::string::npos);
     CHECK(e14.find("eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
     // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
@@ -412,6 +574,8 @@ int main() {
     test_tp2_nvme_aware_tree_cost_v2();
     test_cold_experts_follow_distinct_draws();
     test_split_row_limit();
+    test_offload_cost_scale_one_and_two_ranks();
+    test_k0_probe();
     test_engine_wiring_contracts();
 
     if (g_failures != 0) {

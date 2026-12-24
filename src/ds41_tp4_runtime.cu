@@ -126,6 +126,7 @@ namespace {
 #include "runtime/20_weights.cuh"
 #include "runtime/21_kv_pool.cuh"
 #include "runtime/22_init_lifecycle.cuh"
+#include "runtime/22b_embed_stage.cuh"
 #include "runtime/23_cqsp_comm.cuh"
 #include "runtime/24_engram_kv_write.cuh"
 #include "runtime/25_attention.cuh"

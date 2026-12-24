@@ -707,9 +707,45 @@ void test_dual_regime_packed_prefill_and_wiring() {
     }
 }
 
+// The scheduler features of NVMe offload are on by default with one and two ranks, and only there.
+void test_offload_defaults_by_world() {
+    namespace pp = ds41::packed_prefill;
+    namespace ps = ds41::prefill_slice;
+    using namespace ds41::tp2;
+    using ds41::copy_first::CopyFirstConfig;
+    for (const char* name : {"DS41_TP2_DEAD_ROWS_TAU", "DS41_TP2_KNAPSACK_K", "DS41_COPY_FIRST",
+                             "DS41_PACKED_SHORT_PREFILL", "DS41_DECODE_SUFFIX_REPLAY"}) {
+        ::unsetenv(name);
+    }
+    for (int world = 1; world <= 4; ++world) {
+        const bool on = world <= 2;
+        CHECK(ds41::tp::uses_nvme_offload(world) == on);
+        CHECK(DeadRowsTauConfig::from_env(world, true).enabled == on);
+        CHECK(knapsack_k_enabled_from_env(world, true) == on);
+        CHECK(CopyFirstConfig::from_env(world, true).enabled == on);
+        CHECK(pp::PackedShortPrefillConfig::from_env(world).enabled == on);
+        CHECK(pp::DecodeSuffixReplayConfig::from_env(world).enabled == on);
+        const auto slice = ps::Config::from_env(world);
+        CHECK(slice.packed_short.enabled == on && slice.suffix_replay.enabled == on);
+        // A run without the offload keeps them off with any number of ranks.
+        CHECK(!DeadRowsTauConfig::from_env(world, false).enabled);
+        CHECK(!knapsack_k_enabled_from_env(world, false));
+        CHECK(!CopyFirstConfig::from_env(world, false).enabled);
+        CHECK(!pp::PackedShortPrefillConfig::from_env(world, false).enabled);
+        CHECK(!pp::DecodeSuffixReplayConfig::from_env(world, false).enabled);
+    }
+    // The switches still win over the default.
+    ::setenv("DS41_COPY_FIRST", "0", 1);
+    ::setenv("DS41_PACKED_SHORT_PREFILL", "0", 1);
+    CHECK(!CopyFirstConfig::from_env(1, true).enabled && !ps::Config::from_env(1).packed_short.enabled);
+    ::unsetenv("DS41_COPY_FIRST");
+    ::unsetenv("DS41_PACKED_SHORT_PREFILL");
+}
+
 } // namespace
 
 int main() {
+    test_offload_defaults_by_world();
     test_dead_rows_tau_and_tvd0();
     test_knapsack_k_allocator();
     test_copy_first_drafter_and_tvd0();

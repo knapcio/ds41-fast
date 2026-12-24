@@ -620,6 +620,12 @@ void test_suite_3_engram_rowcache_and_l14_lookahead() {
         W2_CHECK(rc.is_pinned(same_set_keys[1]) && rc.is_pinned(same_set_keys[2]) && rc.is_pinned(same_set_keys[3]));
     }
 
+    // The 4-way row cache is the default with one and two ranks.
+    ::unsetenv("DS41_ENGRAM_ROWCACHE_4WAY");
+    for (int world = 1; world <= 4; ++world) {
+        W2_CHECK(ds41::engram::engram_rowcache_4way_enabled_from_env(world) == (world <= 2));
+    }
+
     // 3c. EngramHotCache wired to 4-way RowCache backend + 12-Layer (L2..L13) L14 Engram Lookahead!
     {
         HotCacheConfig hcfg{};

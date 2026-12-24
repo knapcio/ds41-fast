@@ -20,7 +20,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | `DS41_MAX_SLOTS` | `64` | Maximum concurrent request slots (`1..64`). |
 | `DS41_KV_TOKENS` | `20971520` (three Sparks: `8388608`) | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
 | `DS41_MAX_MODEL_LEN` | `1048576` | Maximum prompt + generation length (`1024..1048576`, `<= DS41_KV_TOKENS`). |
-| `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). |
+| `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` (one or two Sparks: `3072`) | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). Without the launcher the engine uses `9216`, or `3072` on one or two Sparks. |
 | `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). |
 | `DS41_PREBOOT_COMPACT` | `1` | Non-fatal pre-launch `compact_memory` pass (`0` to skip). |
 | `DS41_VERIFY_ENGRAM` | `1` (not in the example) | Before a start, each node compares its two Engram tables with the SHA-256 in `engram_manifest.json` in the pack directory. The engine cannot notice two swapped tables of the same size, and they would change the output. The first start reads both tables in full (about 52 GB per node with four ranks, 70 GB with three), later starts only a table that changed. Skipped without a manifest, with `0`, and for tables from `scripts/rebalance_engram_shards.py`, whose header the engine checks itself. |
@@ -165,6 +165,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_VISION_ROCE_BCAST` | `0` | opt-in | Broadcasts Vision BF16 features over registered Direct-MR RoCE instead of TCP (and enables local async vision staging only when cluster capability is active) |
 | `DS41_RING4_VISION_ROCE` | `1` | on | The same broadcast on a switchless `ring4`, where `DS41_VISION_ROCE_BCAST` has no effect: half of the bytes go clockwise, half counterclockwise |
 | `DS41_TP3_VISION_ROCE` | `0` | opt-in | The same broadcast on three nodes, where the two switches above have no effect: rank 0 writes straight to ranks 1 and 2 |
+| `DS41_OFFLOAD_EMBED` | `0` | opt-in | One and two nodes only, ignored elsewhere; on by default on one node, opt-in on two. `embed.weight` (1,262.5 MiB) stays in the pack file and 16,384 exact rows stay in host RAM. Not available with the causal refiner or `DS41_C1_GPU_PIPELINE=1` ([tp2.md](tp2.md#settings--tuning)) |
 | `DS41_VISION_TP` | `0` | opt-in | Tensor-parallel (TP4) Vision encoder across all four ranks (column-parallel QKV/MLP-W1/Aligner-W1, row-parallel Wo/MLP-W2/Aligner-W2); zero-copy on existing packs, auto-enabled on `--shard-vision` packs |
 | `DS41_VISION_DP` | `0` | opt-in | Data-parallel Vision on 2 to 4 ranks: a request with two or more images to encode sends image `i` to rank `i % world_size` ([vision.md](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1)). `211.3 MiB` workspace on every rank |
 | `DS41_VISION_VIT_MMA` | `1` | on | ViT attention on tensor cores instead of the scalar kernel ([vision.md](vision.md#faster-vit-attention-ds41_vision_vit_mma1)). Any number of ranks, with and without `DS41_VISION_DP` or `DS41_VISION_TP`, no extra memory. Features change by rounding. Same value on all ranks |
@@ -236,6 +237,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PROFILE_EXPERTS` | `0` | test only | Expert statistics |
 | `DS41_TP2_SCALE_HYB` | `1` | on | Two nodes only: resident experts take 8.629 instead of 9 MiB, so the same memory holds more of them ([tp2.md](tp2.md#settings--tuning)) |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | value | Two nodes: most experts read ahead per layer from NVMe during decode, guessed from past requests, `0` = off ([tp2.md](tp2.md#settings--tuning)). One node: default `0`. Not used while `DS41_OFFLOAD_ROUTER_PRED` is on |
+| `DS41_TP2_PREFILL_TMA` | `1` | on | One and two nodes: tensor-core kernels for the expert waves of a prefill chunk of 4,096 rows or more, `0` = scalar kernels with the same output bits. Not yet run on one node ([tp2.md](tp2.md#how-tp2-native-lossless-works)) |
 | `DS41_TP2_PROFILE_NVME` | `0` | test only | TP2 NVMe proxy and prefill sweep timing summary |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |

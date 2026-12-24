@@ -28,6 +28,7 @@
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp4_runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -398,6 +399,109 @@ static void test_cap_profile() {
     }
 }
 
+// DS41_TP2_AVG_CAP=auto plans single slots instead of multiples of 40.
+static void test_exact_total_slot_residency() {
+    namespace sa  = ds41::runtime::tp2_stage_a;
+    namespace tp2 = ds41::tp2;
+    using Caps = std::array<uint32_t, tp2::kNumLayers>;
+    const auto weights = ds41::tp2_budget::default_1214_entropy_weights();
+    std::array<uint32_t, tp2::kNumLayers> order{};
+    for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) order[l] = l;
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return weights[a] > weights[b]; });
+
+    for (const int world : {1, 2}) {
+        const auto     spec = ds41::tp::NvmeOffloadSpec::for_world(world);
+        const uint32_t floor_cap = spec.min_layer_cap;
+        for (uint32_t avg = 1u; avg <= tp2::kNumExperts; ++avg) {
+            // A multiple of 40 gives the caps of the average cap, which the old formula computed like this.
+            Caps old_caps{};
+            REQ_CHECK(ds41::tp2_budget::compute_nonuniform_layer_caps(
+                avg * tp2::kNumLayers, weights, old_caps, std::min(avg, floor_cap)));
+            Caps base{};
+            uint32_t base_min = 0u, base_max = 0u;
+            REQ_CHECK(sa::compute_stage_a_layer_caps(avg, base, base_min, base_max, floor_cap));
+            REQ_CHECK(base == old_caps);
+            if (avg == tp2::kNumExperts) break;
+
+            for (const uint32_t extra : {1u, 7u, 39u}) {
+                Caps caps{};
+                uint32_t mn = 0u, mx = 0u;
+                REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(
+                    avg * tp2::kNumLayers + extra, caps, mn, mx, floor_cap));
+                uint32_t sum = 0u;
+                for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
+                    sum += caps[l];
+                    REQ_CHECK(caps[l] >= base[l] && caps[l] <= tp2::kNumExperts);
+                    REQ_CHECK(caps[l] >= mn && caps[l] <= mx);
+                }
+                REQ_CHECK(sum == avg * tp2::kNumLayers + extra);
+                REQ_CHECK(mn >= base_min);
+                // Heaviest layer first, the lower id on a tie, and full layers are skipped.
+                uint32_t left = extra;
+                Caps want = base;
+                while (left > 0u) {
+                    for (const uint32_t l : order) {
+                        if (left > 0u && want[l] < tp2::kNumExperts) { ++want[l]; --left; }
+                    }
+                }
+                REQ_CHECK(caps == want);
+            }
+        }
+    }
+    Caps caps{};
+    uint32_t mn = 0u, mx = 0u;
+    REQ_CHECK(!sa::compute_stage_a_layer_caps_for_total(39u, caps, mn, mx));
+    REQ_CHECK(!sa::compute_stage_a_layer_caps_for_total(15361u, caps, mn, mx));
+    REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(15360u, caps, mn, mx) && mn == 384u);
+
+    // The solver uses the RAM up to less than one slot, and never less than the average cap did.
+    for (const int world : {1, 2}) {
+        const auto     spec   = ds41::tp::NvmeOffloadSpec::for_world(world);
+        const uint64_t slot_b = spec.slot_bytes;
+        const uint64_t aux_b  = 600ULL << 20;
+        uint32_t       best_gain = 0u;
+        for (uint64_t avail = 60000ULL; avail < 110000ULL; avail += 137ULL) {
+            const uint64_t budget_b = (avail - sa::kDefaultAutoHeadroomMiB - 600ULL) << 20;
+            const uint32_t total    = sa::solve_auto_total_slots(
+                avail, 3072ULL, aux_b, 0ULL, slot_b, spec.min_layer_cap, spec.default_avg_cap);
+            REQ_CHECK(total * slot_b <= budget_b && (total + 1u) * slot_b > budget_b);
+            const uint32_t avg = sa::compute_auto_tp2_avg_cap(avail, 3072ULL, aux_b, 0ULL, slot_b);
+            REQ_CHECK(total / tp2::kNumLayers == avg);
+            best_gain = std::max(best_gain, total - avg * tp2::kNumLayers);
+
+            // With a carve-out the plan for exactly these caps fits, and one more slot does not.
+            const uint64_t co_b = 6000ULL << 20;
+            const auto fits = [&](uint32_t t) {
+                Caps c{};
+                uint32_t lo = 0u, hi = 0u;
+                REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(t, c, lo, hi, spec.min_layer_cap));
+                return t * slot_b - sa::plan_carveout_resident_bytes(c, slot_b, co_b) <= budget_b;
+            };
+            const uint32_t with_co = sa::solve_auto_total_slots(
+                avail, 3072ULL, aux_b, co_b, slot_b, spec.min_layer_cap, spec.default_avg_cap);
+            REQ_CHECK(with_co >= total);
+            REQ_CHECK(fits(with_co));
+            REQ_CHECK(!fits(with_co + 1u));
+        }
+        REQ_CHECK(best_gain >= 38u);
+        REQ_CHECK(sa::solve_auto_total_slots(0ULL, 3072ULL, aux_b, 0ULL, slot_b, spec.min_layer_cap,
+                                             spec.default_avg_cap) == spec.default_avg_cap * tp2::kNumLayers);
+        REQ_CHECK(sa::solve_auto_total_slots(5000ULL, 3072ULL, aux_b, 0ULL, slot_b, spec.min_layer_cap,
+                                             spec.default_avg_cap) == 0u);
+    }
+
+    // Both ranks compare all 40 caps at startup, so one slot more on one rank is refused.
+    tp2::Tp2ExpertCacheConfig cfg{};
+    cfg.has_explicit_layer_caps = true;
+    tp2::Tp2ExpertCacheDir a, b;
+    REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(252u * 40u + 13u, cfg.explicit_layer_caps, mn, mx));
+    REQ_CHECK(a.init(cfg));
+    REQ_CHECK(a.residency_agreement().avg_cap == 252u);
+    REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(252u * 40u + 14u, cfg.explicit_layer_caps, mn, mx));
+    REQ_CHECK(b.init(cfg));
+    REQ_CHECK(a.startup_digest_u64() != b.startup_digest_u64());
+}
+
 static void test_expb_validation_and_mode_b_residency_bootstrap() {
     namespace sa = ds41::runtime::tp2_stage_a;
     namespace tp2 = ds41::tp2;
@@ -744,6 +848,7 @@ int main() {
     test_startup_agreement_w2_and_w3_w4_bit_identity();
     test_stage_a_gates_and_env_resolution();
     test_cap_profile();
+    test_exact_total_slot_residency();
     test_expb_validation_and_mode_b_residency_bootstrap();
     test_mode_a_cuda_malloc_residency_bootstrap();
     test_ewma_fault_propagation_and_arbiter();

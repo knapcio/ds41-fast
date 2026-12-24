@@ -29,6 +29,8 @@
 //   - 100% Native Lossless (`0-ULP`, `BINV=1`, `TVD=0`).
 // ============================================================================
 
+#include "ds41_nvme_offload_spec.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -41,7 +43,7 @@ namespace ds41::packed_prefill {
 // ============================================================================
 
 struct PackedShortPrefillConfig {
-    bool     enabled                  = true;   // DS41_PACKED_SHORT_PREFILL (default 1 on TP=2)
+    bool     enabled                  = true;   // DS41_PACKED_SHORT_PREFILL (default 1 with NVMe offload)
     int32_t  min_packed_requests      = 2;      // Pack when B >= 2 short prompts queued
     int32_t  max_packed_requests      = 8;      // Up to B = 8 requests per packed pass (C8 startup!)
     int32_t  max_prompt_tokens        = 2048;   // Per-request short-prompt eligibility cap
@@ -52,7 +54,7 @@ struct PackedShortPrefillConfig {
 
     static PackedShortPrefillConfig from_env(int world_size = 2, bool tp2_offload = true) noexcept {
         PackedShortPrefillConfig cfg{};
-        cfg.enabled = (world_size == 2 && tp2_offload);
+        cfg.enabled = tp2_offload && ds41::tp::uses_nvme_offload(world_size);
         if (const char* e = std::getenv("DS41_PACKED_SHORT_PREFILL"); e && *e) {
             cfg.enabled = (std::atoi(e) != 0);
         }
@@ -195,13 +197,13 @@ private:
 // ============================================================================
 
 struct DecodeSuffixReplayConfig {
-    bool    enabled                  = true;  // DS41_DECODE_SUFFIX_REPLAY (default 1 on TP=2)
+    bool    enabled                  = true;  // DS41_DECODE_SUFFIX_REPLAY (default 1 with NVMe offload)
     int32_t min_cached_prefix_tokens = 64;    // Requires warm prefix-cache hit
     int32_t max_suffix_tokens        = 8;     // Tiny 1..8-token uncached suffix -> decode graph!
 
     static DecodeSuffixReplayConfig from_env(int world_size = 2, bool tp2_offload = true) noexcept {
         DecodeSuffixReplayConfig cfg{};
-        cfg.enabled = (world_size == 2 && tp2_offload);
+        cfg.enabled = tp2_offload && ds41::tp::uses_nvme_offload(world_size);
         if (const char* e = std::getenv("DS41_DECODE_SUFFIX_REPLAY"); e && *e) {
             cfg.enabled = (std::atoi(e) != 0);
         }

@@ -1104,6 +1104,32 @@ __device__ __forceinline__ void copy_from_staging_strided(
     for (size_t i = done + global_tid; i < bytes; i += global_stride) dst[i] = src[i];
 }
 
+// Device twin of `ds41::tp2::write_resident_slot`: this thread's share of writing the raw blob `src` (`raw_bytes`
+// long) into the resident slot `ref`, in the layout the reference names. Wide scale rows of a compact slot reserve
+// room at `d_pool_used` (zero before the launch) in whatever order threads arrive. Returns false if one does not fit.
+__device__ __forceinline__ bool write_resident_slot_strided(
+    uint8_t* ref, const uint8_t* src, size_t raw_bytes, uint32_t* d_pool_used, size_t global_tid, size_t global_stride
+) {
+    uint8_t* const dst = ds41::tp2::slot_ref_address(ref);
+    if (!ds41::tp2::slot_ref_is_compact(ref)) {
+        copy_from_staging_strided(dst, src, raw_bytes, global_tid, global_stride);
+        return true;
+    }
+    copy_from_staging_strided(dst, src, ds41::tp2::kCompactOffW2, global_tid, global_stride); // W1, W3
+    copy_from_staging_strided(dst + ds41::tp2::kCompactOffW2, src + kTp2OffW2, kTp2W2Bytes, global_tid, global_stride);
+    uint8_t* const scales = dst + ds41::tp2::kCompactOffS1;
+    bool           fits   = true;
+    for (size_t r = global_tid; r < ds41::tp2::kSlotScaleRows; r += global_stride) {
+        const uint32_t row  = static_cast<uint32_t>(r);
+        const uint32_t need = ds41::tp2::pack_slot_scale_row(src, row, scales);
+        if (need != 0u) {
+            fits &= d_pool_used != nullptr &&
+                ds41::tp2::store_wide_slot_row(src, row, scales, atomicAdd(d_pool_used, need));
+        }
+    }
+    return fits;
+}
+
 __device__ __forceinline__ void st_release_sys_ptr(const uint8_t** addr, const uint8_t* val) {
     ds41::tp2::abi_dev_st_release_sys_ptr(addr, val);
 }
@@ -3309,24 +3335,9 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
             pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
             continue;
         }
-        const uint8_t* const src = pr.src_staging_ptr;
-        uint8_t* const       dst = ds41::tp2::slot_ref_address(pr.dst_resident_ptr);
-        if (!ds41::tp2::slot_ref_is_compact(pr.dst_resident_ptr)) {
-            detail::copy_from_staging_strided(dst, src, copy_bytes, global_tid, global_stride);
-            continue;
-        }
-        detail::copy_from_staging_strided(dst, src, ds41::tp2::kCompactOffW2, global_tid, global_stride); // W1, W3
-        detail::copy_from_staging_strided(dst + ds41::tp2::kCompactOffW2, src + kTp2OffW2, kTp2W2Bytes,
-                                          global_tid, global_stride);
-        for (size_t r = global_tid; r < ds41::tp2::kSlotScaleRows; r += global_stride) {
-            const uint32_t row    = static_cast<uint32_t>(r);
-            uint8_t* const scales = dst + ds41::tp2::kCompactOffS1;
-            const uint32_t need   = ds41::tp2::pack_slot_scale_row(src, row, scales);
-            if (need != 0u) { // a wide row: reserve room in the slot's pool, in whatever order threads arrive
-                scales_fit &= d_barrier_ctr != nullptr &&
-                    ds41::tp2::store_wide_slot_row(src, row, scales, atomicAdd(d_barrier_ctr + 1u + i, need));
-            }
-        }
+        scales_fit &= detail::write_resident_slot_strided(
+            pr.dst_resident_ptr, pr.src_staging_ptr, copy_bytes,
+            d_barrier_ctr != nullptr ? d_barrier_ctr + 1u + i : nullptr, global_tid, global_stride);
     }
     if (!scales_fit) {
         // Boot checked every expert of the file, so these bytes are not what the file held then.
@@ -3406,6 +3417,20 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         if (publish && target > detail::ld_acquire_sys_u64(&doorbell->promo_done_seq)) {
             detail::st_release_sys_u64(&doorbell->promo_done_seq, target);
         }
+    }
+}
+
+// ============================================================================
+// 11C. Prefill residency seed (DS41_TP2_PREFILL_SEED): one raw expert of a prefill bank -> a resident slot, in the
+//      layout of the promotion above. Later work on the stream reads the new expert. The host has published it already.
+// ============================================================================
+static __global__ void rt_tp2_fill_resident_slot_kernel(
+    uint8_t* dst_ref, const uint8_t* src, size_t raw_bytes, uint32_t* d_pool_used, uint32_t* d_fault_out
+) {
+    const size_t global_tid    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t global_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    if (!detail::write_resident_slot_strided(dst_ref, src, raw_bytes, d_pool_used, global_tid, global_stride)) {
+        detail::atomic_or_sys_u32(d_fault_out, kTp2FaultInvalid);
     }
 }
 
@@ -4244,6 +4269,18 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
         d_cold_eids, d_num_cold,
         act_r.begin_addr, act_r.num_lines,
         sc_r.begin_addr, sc_r.num_lines);
+    return cudaPeekAtLastError();
+}
+
+// `d_pool_used`: one device word that no other work in flight uses.
+inline cudaError_t launch_tp2_fill_resident_slot(
+    uint8_t* dst_ref, const uint8_t* src, size_t raw_bytes, uint32_t* d_pool_used, uint32_t* d_fault_out,
+    int sm_count, cudaStream_t stream
+) noexcept {
+    const cudaError_t err = cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream);
+    if (err != cudaSuccess) return err;
+    rt_tp2_fill_resident_slot_kernel<<<sm_count > 0 ? sm_count : 48, 256, 0, stream>>>(
+        dst_ref, src, raw_bytes, d_pool_used, d_fault_out);
     return cudaPeekAtLastError();
 }
 

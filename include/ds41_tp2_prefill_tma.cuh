@@ -1,5 +1,5 @@
 #pragma once
-// The kernels of one TP=2 prefill wave, shared by the runtime and tests/test_tp2_prefill_waves_gpu.cu.
+// The kernels of one prefill wave of one or two nodes, shared by the runtime and tests/test_tp2_prefill_waves_gpu.cu.
 // Tables, exactness and the switch: ds41_tp2_prefill_tma.hpp.
 // Like the P24A header it opens no namespace: include it inside ds41::runtime, behind ds41_prefill_w2_l2reuse.cuh.
 // ds41_prefill_w1w3_tiled.cuh and ds41_tp2_prefill_tma.hpp must already be included at global scope.
@@ -11,6 +11,7 @@ struct Tp2WaveLaunch {
     const float*   shared;
     float*         out;
     int            M;
+    int            inter = ds41::tp2_prefill_tma::kInter; // expert columns: 1,152 (W=2) or 2,304 (W=1)
     // CSR of the experts in this wave. The offsets count from the first pair of the chunk.
     const int32_t* expert_rows;
     const float*   pair_rw;
@@ -38,15 +39,36 @@ struct Tp2WaveLaunch {
     int       sm_count;
 };
 
-template <bool FRESH, bool DISCARD>
+template <bool FRESH, bool DISCARD, int I>
 void launch_tp2_wave_w2(const Tp2WaveLaunch& w, float* acc, int group, cudaStream_t stream) {
     namespace tma = ds41::tp2_prefill_tma;
-    rt_prefill_moe_w2_p24a_kernel<DISCARD, false, false, false, P24aRawTx, FRESH, false, false, tma::kInter>
+    rt_prefill_moe_w2_p24a_kernel<DISCARD, false, false, false, P24aRawTx, FRESH, false, false, I>
         <<<w.sm_count, 512, 65536, stream>>>(
             w.inter_fp8, w.inter_scale, w.expert_rows, w.pair_slot, w.expert_offs, w.active_exp,
             w.tile_ei, w.tile_moff, w.num_tiles, w.table->w2, w.table->s2, nullptr,
             w.shared, acc, w.ticket, w.out, w.w2_ctr, ds41::kHiddenSize, 0, tma::kW2Bands, ds41::kHiddenSize, 0, false, group,
             nullptr, 0u, /*q_rows=*/w.M, 0, 0, 0, nullptr, 0, /*m_est_override=*/w.M);
+}
+
+// Calls fn(std::integral_constant<int, width>) with the width of the wave kernels.
+template <class Fn>
+auto with_tp2_wave_width(int inter, Fn&& fn) {
+    namespace tma = ds41::tp2_prefill_tma;
+    return inter == tma::kInterTp1 ? fn(std::integral_constant<int, tma::kInterTp1>{})
+                                   : fn(std::integral_constant<int, tma::kInter>{});
+}
+
+// Shared memory of the two W2 kernels below. Once at startup.
+inline cudaError_t init_tp2_wave_w2(int inter) {
+    return with_tp2_wave_width(inter, [](auto w) {
+        constexpr int I = decltype(w)::value;
+        const cudaError_t e = cudaFuncSetAttribute(
+            (rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, false, false, I>),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        return e != cudaSuccess ? e : cudaFuncSetAttribute(
+            (rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, false, false, I>),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    });
 }
 
 // W1/W3, then W2 into the output.
@@ -57,13 +79,16 @@ inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStrea
         w.act_fp8, w.act_scale, w.expert_rows, w.pair_rw, w.expert_offs, w.active_exp, w.num_active,
         w.work_items, w.num_work, w.work_cap, w.M,
         w.table->w1, w.table->s1, nullptr, w.table->w3, w.table->s3, nullptr, no_stack, no_stack, false,
-        w.inter_fp8, w.inter_scale, ds41::kHiddenSize, tma::kInter, stream, nullptr, 0, 0, -2, false, false, -1, false, true,
-        tma::w1w3_blocks(w.pairs, w.experts));
-    if (w.only) {
-        // Every slot of a row is here: accumulate a few bands at a time in the L2-resident band buffer.
-        launch_tp2_wave_w2<false, true>(w, w.band, ds41::prefill_p16b::w2_accumulator_tiles(w.M), stream);
-    } else {
-        launch_tp2_wave_w2<true, false>(w, w.out, tma::kW2Bands, stream);
-    }
-    return cudaGetLastError();
+        w.inter_fp8, w.inter_scale, ds41::kHiddenSize, w.inter, stream, nullptr, 0, 0, -2, false, false, -1, false, true,
+        tma::w1w3_blocks(w.pairs, w.experts, w.inter));
+    return with_tp2_wave_width(w.inter, [&](auto width) {
+        constexpr int I = decltype(width)::value;
+        if (w.only) {
+            // Every slot of a row is here: accumulate a few bands at a time in the L2-resident band buffer.
+            launch_tp2_wave_w2<false, true, I>(w, w.band, ds41::prefill_p16b::w2_accumulator_tiles(w.M), stream);
+        } else {
+            launch_tp2_wave_w2<true, false, I>(w, w.out, tma::kW2Bands, stream);
+        }
+        return cudaGetLastError();
+    });
 }

@@ -741,9 +741,9 @@ void test_suite_4_lba_sqe_coalescing() {
         URING_CHECK(merged[1].byte_len == kSlotBytes);
         URING_CHECK(merged[2].byte_len == kSlotBytes && merged[2].buf_index == 1u);
 
-        // Enforce 64 MiB coalesced SQE cap!
+        // Enforce the 96 MiB coalesced SQE cap!
         std::vector<ExpertReadOp> big(3);
-        constexpr uint32_t kHalfCap = 36u * 1024u * 1024u; // 36 MiB (2x = 72 MiB > 64 MiB cap)
+        constexpr uint32_t kHalfCap = 52u * 1024u * 1024u; // 52 MiB (2x = 104 MiB > 96 MiB cap)
         big[0] = {kTmaAlignBytes, slab.bytes_ptr(), kHalfCap, 0u, 0u};
         big[1] = {kTmaAlignBytes + kHalfCap, slab.bytes_ptr() + kHalfCap, kHalfCap, 0u, 1u};
         big[2] = {kTmaAlignBytes + 2ULL * kHalfCap, slab.bytes_ptr() + 2ULL * kHalfCap, kPageBytes, 0u, 2u};
@@ -751,6 +751,30 @@ void test_suite_4_lba_sqe_coalescing() {
         URING_CHECK(merged.size() == 2u);
         URING_CHECK(merged[0].byte_len == kHalfCap);
         URING_CHECK(merged[1].byte_len == kHalfCap + kPageBytes);
+
+        // A full prefill bank of neighbours on disk, at both expert sizes. Only addresses count here, nothing is read.
+        for (const int world : {1, 2}) {
+            const uint32_t slot   = static_cast<uint32_t>(ds41::tp::NvmeOffloadSpec::for_world(world).slot_bytes);
+            const uint32_t per_sqe = static_cast<uint32_t>((96ULL << 20) / slot);
+            URING_CHECK(per_sqe == (world == 1 ? 5u : 10u));
+            std::vector<ExpertReadOp> bank(24);
+            for (uint32_t i = 0u; i < 24u; ++i) {
+                bank[i] = {kTmaAlignBytes + static_cast<uint64_t>(i) * slot,
+                           reinterpret_cast<void*>(kTmaAlignBytes + static_cast<uintptr_t>(i) * slot), slot, 0u, i};
+            }
+            // From slot 8 on the bank lies in the staging slab (borrowed slots).
+            for (uint32_t i = 8u; i < 24u; ++i) bank[i].buf_index = 1u;
+            URING_CHECK(coalesce_contiguous_read_ops(bank.data(), 24u, merged));
+            URING_CHECK(merged.size() == 8u / per_sqe + (8u % per_sqe != 0u) + 16u / per_sqe + (16u % per_sqe != 0u));
+            uint64_t next = kTmaAlignBytes;
+            for (const auto& op : merged) {
+                URING_CHECK(op.file_offset == next && reinterpret_cast<uintptr_t>(op.dst) == next);
+                URING_CHECK(op.byte_len % slot == 0u && op.byte_len <= (96u << 20));
+                URING_CHECK(op.buf_index == (next < kTmaAlignBytes + 8ULL * slot ? 0u : 1u));
+                next += op.byte_len;
+            }
+            URING_CHECK(next == kTmaAlignBytes + 24ULL * slot);
+        }
     }
 
     // End-to-end submit_experts_async: 6 contiguous 9 MiB ops -> 1 single 54 MiB SQE!

@@ -37,6 +37,7 @@
 #include "ds41_config.h"
 #include "ds41_engram_rowcache_4way.hpp"
 #include "ds41_engram_uring.hpp"
+#include "ds41_nvme_offload_spec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2039,9 +2040,9 @@ inline bool engram_direct_dst_enabled_from_env() noexcept {
 }
 
 // Stage B W2: 4-way 64B-aligned RowCache + Count-Min Sketch selector (`DS41_ENGRAM_ROWCACHE_4WAY`).
-// Defaults to true on TP=2 (`world_size == 2`) and opt-in on TP=4/TP=3.
+// Default on with NVMe offload (one or two ranks), opt-in on three and four.
 inline bool engram_rowcache_4way_enabled_from_env(int world_size = 4) noexcept {
-    return parse_engram_bool_env("DS41_ENGRAM_ROWCACHE_4WAY", world_size == 2);
+    return parse_engram_bool_env("DS41_ENGRAM_ROWCACHE_4WAY", ds41::tp::uses_nvme_offload(world_size));
 }
 
 // Pass 18B: L1 -> L14 NVMe pipeline release mode (`DS41_ENGRAM_PRIO_L1`):

@@ -338,6 +338,7 @@ struct Tp2NvmeProxyStats {
     uint64_t probation_hits         = 0ULL; // demand misses that found some of their bytes read ahead
     uint64_t probation_hit_bytes    = 0ULL;
     uint64_t promotions_emitted     = 0ULL;
+    uint64_t prefill_seeded         = 0ULL; // experts made resident by DS41_TP2_PREFILL_SEED
     uint64_t fault_events           = 0ULL;
 };
 
@@ -577,6 +578,33 @@ public:
     }
 
     std::mutex& io_mutex() noexcept { return io_mu_; }
+
+    // DS41_TP2_PREFILL_SEED: makes an expert resident whose bytes a prefill sweep has just read. The caller
+    // has waited for all decode requests. `copy(dst_slot)` queues the copy on the stream that runs the sweep,
+    // so work that is queued earlier still reads the replaced expert and later work reads the new one.
+    // A failure leaves the slot undefined and latches a fault.
+    template <typename CopyFn>
+    bool admit_prefill_expert(const PrefillAdmitEntry& entry, CopyFn&& copy) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || !split_table_) return false;
+        if (entry.layer >= kNumLayers || entry.expert_id >= kNumExperts || entry.ram_slot < 0) return false;
+        uint8_t* const dst = backing_.resident_slot_ptr(entry.layer, static_cast<uint32_t>(entry.ram_slot));
+        if (!dst || !cache_->layer_mut(entry.layer).apply_post_prefill_entry(entry)) return false;
+        if (entry.victim_eid >= 0) {
+            const uint16_t victim = static_cast<uint16_t>(entry.victim_eid);
+            split_table_->clear_hot(entry.layer, victim);
+            if (slot_table_) slot_table_->clear_entry(entry.layer, victim);
+        }
+        if (!copy(dst)) {
+            latch_proxy_fault_locked(NvmeFaultCode::Aborted);
+            return false;
+        }
+        split_table_->publish_hot(entry.layer, entry.expert_id, dst, entry.ram_slot);
+        if (slot_table_) slot_table_->publish(entry.layer, entry.expert_id, dst, entry.ram_slot);
+        abi_host_to_gpu_dma_fence();
+        ++stats_.prefill_seeded;
+        return true;
+    }
 
     // Explicitly clears transient `cold_staging_ptrs` for `layer` and releases
     // `promo_done_seq = seq` back to the proxy thread (host equivalent of the
