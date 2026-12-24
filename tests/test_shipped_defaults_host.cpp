@@ -396,7 +396,9 @@ std::vector<Row> table() {
          }},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
-        {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] { return b(ds41::tp2::c1_planner_depth_from_env()); }},
+        {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
+             // On at two nodes only.
+             return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},
         {"DS41_TP2_EVICTION", "corouted", kValue, [] {
              // One node. Two nodes: lfu.
              ds41::tp2::EvictionPolicy p{}, p2{};

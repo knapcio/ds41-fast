@@ -1023,7 +1023,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     dk_cfg.min_layer_cap = rt_min_cap;
                 }
                 dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();
-                dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env();
+                dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));
                 eng->tp2_dynamic_k.reset(dk_cfg);
                 if (rt_avg_cap > 0u && rt_min_cap >= ds41::tp2::kTopK) {
                     eng->tp2_dynamic_k.update_resident_caps(rt_avg_cap, rt_min_cap);

@@ -94,10 +94,11 @@ struct DynamicKDecision {
     uint32_t max_reqs_per_pass        = 0u;    // Safe single-pass request cap: min_layer_cap / kTopK
 };
 
-// DS41_TP2_C1_PLANNER_DEPTH: on unless `0`.
-inline bool c1_planner_depth_from_env() noexcept {
+// DS41_TP2_C1_PLANNER_DEPTH: `1` or `0`. Default: on at W=2, where it measured 1 to 9 % faster. Off at W=1, where the
+// extra rows cost as much in NVMe reads as they saved in steps.
+inline bool c1_planner_depth_from_env(int world_size) noexcept {
     const char* v = std::getenv("DS41_TP2_C1_PLANNER_DEPTH");
-    return !v || std::strcmp(v, "0") != 0;
+    return (v && v[0] != '\0') ? std::strcmp(v, "1") == 0 : world_size == 2;
 }
 
 // Longest draft of a step with one request. The governor knows only the mean acceptance and never plans more than

@@ -726,12 +726,18 @@ void test_k0_probe_survives_knapsack() {
 
 // DS41_TP2_C1_PLANNER_DEPTH: the governor decides whether a lone request drafts, the C=1 planner how deep.
 void test_lone_request_depth_cap() {
-    setenv("DS41_TP2_C1_PLANNER_DEPTH", "1", 1);
-    CHECK(c1_planner_depth_from_env());
-    setenv("DS41_TP2_C1_PLANNER_DEPTH", "0", 1);
-    CHECK(!c1_planner_depth_from_env());
-    unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
-    CHECK(c1_planner_depth_from_env());
+    for (const int world : {1, 2}) {
+        setenv("DS41_TP2_C1_PLANNER_DEPTH", "1", 1);
+        CHECK(c1_planner_depth_from_env(world));
+        for (const char* off : {"0", "2", "on"}) {
+            setenv("DS41_TP2_C1_PLANNER_DEPTH", off, 1);
+            CHECK(!c1_planner_depth_from_env(world));
+        }
+        setenv("DS41_TP2_C1_PLANNER_DEPTH", "", 1);
+        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+        unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
+        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+    }
 
     struct World { int size; uint32_t avg_cap, min_cap, split_rows; int max_k; };
     // Live values of v0.18: one rank stays inside the 8 rows of its split path, two ranks inside 13
@@ -840,7 +846,7 @@ void test_engine_wiring_contracts() {
     CHECK(e14.find("eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
-    CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env();") != std::string::npos);
+    CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
     const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step &&\n"
                                    "                engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&\n"
