@@ -73,6 +73,12 @@ inline constexpr uint64_t kDefaultMinFreeRamFloorMiB    = 3072ULL; // 3 GiB hard
 // vision weights did not fit again after their first idle unload, and images were refused. The cluster watchdog stops a
 // server that stays below 3 GiB.
 inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 8704ULL;
+// Two nodes serve more requests at once. After many prompts of 300K tokens in parallel, rank 0 keeps about 0.9 GiB more in
+// host buffers than one node, and with 8704 the vision weights no longer fit, even on an idle server.
+inline constexpr uint64_t kTwoNodeAutoHeadroomMiB       = 9728ULL;
+inline constexpr uint64_t auto_headroom_mib(int world_size) noexcept {
+    return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB;
+}
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
 // sibling `.ds41` -> `.experts.bin` substitution.

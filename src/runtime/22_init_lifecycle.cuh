@@ -2516,10 +2516,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
     uint32_t total_slots = 0u;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
+        const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size());
         const tp2_stage_a::AutoSlotBudget own_budget{
             avail_mib, min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
-            tp2_stage_a::kDefaultAutoHeadroomMiB, offload_spec.min_layer_cap, default_avg_cap};
+            auto_headroom_mib, offload_spec.min_layer_cap, default_avg_cap};
         std::array<tp2_stage_a::AutoSlotBudget, kWorldSize> budgets{};
         budgets[0]       = own_budget;
         int budget_ranks = 1;
@@ -2543,7 +2544,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      static_cast<unsigned long long>(avail_mib),
                      static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                      static_cast<unsigned long long>(tp2_display_carveout_.remaining_bytes() >> 20),
-                     static_cast<unsigned long long>(std::max<uint64_t>(min_free_ram_mib_, tp2_stage_a::kDefaultAutoHeadroomMiB)));
+                     static_cast<unsigned long long>(std::max<uint64_t>(min_free_ram_mib_, auto_headroom_mib)));
     } else {
         total_slots = ds41::tp2::kNumLayers * tp2_stage_a::residents_for_avg_cap(
             tp2_stage_a::resolve_tp2_avg_cap(env_avg_cap, default_avg_cap), resident_slot_bytes);

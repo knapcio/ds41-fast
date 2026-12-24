@@ -300,6 +300,9 @@ static void test_stage_a_gates_and_env_resolution() {
         // DS41_TP2_AVG_CAP=auto leaves 8.5 GiB (8,704 MiB) before KV, Engram and the graphs: 255 on 101,000 MiB.
         const uint32_t auto_cap = sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b);
         REQ_CHECK(auto_cap == 255u);
+        static_assert(sa::auto_headroom_mib(1) == 8704ULL && sa::auto_headroom_mib(2) == 9728ULL);
+        // Two nodes leave 1 GiB more: three places of 9 MiB per layer fewer.
+        REQ_CHECK(auto_cap - sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b, sa::auto_headroom_mib(2)) <= 3u);
         const uint64_t auto_res_b = static_cast<uint64_t>(auto_cap) * 40ULL * slot_b;
         REQ_CHECK(sa::check_tp2_mem_budget(101000ULL, 8704ULL, auto_res_b, aux_b, slot_b, auto_cap, nullptr, &berr, 0ULL));
         // Auto-cap with carveout adds capacity cleanly (+5 avg_cap for 1,968 MiB!)
