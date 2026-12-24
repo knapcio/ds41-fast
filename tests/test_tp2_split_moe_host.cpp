@@ -665,6 +665,7 @@ static void test_wave_b2_fused_promote_and_l2_discard_contract() {
 }
 
 static void test_wave_b2_source_wiring_invariants() {
+    namespace sp = ds41::tp2_split_moe;
     const std::string sp_src  = read_file_text("include/ds41_tp2_split_moe.cuh");
     const std::string s26_src = read_file_text("src/runtime/26_moe.cuh");
     CHECK(!sp_src.empty() && !s26_src.empty());
@@ -708,6 +709,18 @@ static void test_wave_b2_source_wiring_invariants() {
         const size_t view = std::min(sp_src.find("view_expert_slot(slot_base", beg), sp_src.find("view_expert_slot_w2(slot_base", beg));
         CHECK(view < sp_src.find("__global__", beg));
     }
+
+    const std::string strips = read_file_text("include/ds41_split_w2_strips.cuh");
+    CHECK(strips.find("slot_ref_address(ref)") != std::string::npos && strips.find("slot_ref_is_compact(ref)") != std::string::npos);
+
+    // DS41_TP2_DECODE_STREAM: phase A and the pipelined phase B take the register-fed W2 under the same condition.
+    CHECK(sp::parse_tp2_decode_stream_env(nullptr) == sp::kTp2DecodeStreamDefault);
+    CHECK(sp::parse_tp2_decode_stream_env("0") == 0 && sp::parse_tp2_decode_stream_env("1") == 1);
+    CHECK(sp::parse_tp2_decode_stream_env("9") == 2 && sp::parse_tp2_decode_stream_env("-1") == 0);
+    CHECK(sp_src.find("ds41::split_w2::supports(inter_rank, M, H)", pa_pos) < pb_pos);
+    CHECK(sp_src.find("ds41::split_w2::supports(inter_rank, M, H)", pbp_pos) != std::string::npos);
+    CHECK(ds41::split_w2::supports(1152, 23, 5120) && !ds41::split_w2::supports(1152, 24, 5120) && ds41::split_w2::supports(2304, 1, 5120));
+    CHECK(!ds41::split_w2::supports(576, 3, 5120) && !ds41::split_w2::supports(768, 3, 5120) && !ds41::split_w2::supports(1152, 3, 5100));
 
     // 4. `26_moe.cuh` decode path wiring:
     //    - `finish_shared()` joins AFTER cold W2 and RIGHT BEFORE canonical_combine_f32
