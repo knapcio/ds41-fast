@@ -26,6 +26,7 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_conc_unify.hpp"
+#include "ds41_copy_first_drafter.hpp"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_ctrl_fastpath.hpp"
@@ -373,6 +374,7 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
+        {"DS41_COPY_FIRST", "0", kOptIn, [] { return b(ds41::copy_first::CopyFirstConfig::from_env().enabled); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},
@@ -434,6 +436,8 @@ std::vector<Row> table() {
         {"DS41_PREFILL_ROW_SPLIT_FORCE", "0", kTest, {}, "include/ds41_prefill_superbatch.cuh", "if (e[0] != '\\0' && std::atoi(e) != 0) cfg.policy = RowSplitPolicy::kForceMinK;"},
         {"DS41_FORCE_HOST_SLAB", "0", kTest, {}, "src/pack_vmm_loader.cpp", "!(force_host_env && std::strcmp(force_host_env, \"1\") == 0)"},
         {"DS41_TRACE_DUMP_PATH", "0", kTest, {}, "include/ds41_res16_adapter.hpp", "std::getenv(\"DS41_TRACE_DUMP_PATH\")"},
+        {"DS41_SPEC_TRACE", "0", kTest, {}, "include/ds41_spec_trace.hpp", "std::getenv(\"DS41_SPEC_TRACE\")"},
+        {"DS41_SPEC_TRACE_ROOT", "0", kTest, {}, "include/ds41_spec_trace.hpp", "std::getenv(\"DS41_SPEC_TRACE_ROOT\")"},
         {"DS41_W4_PRUNE_STATS", "0", kTest, [] { return b(ds41::routing::env_w4_prune_stats_enabled()); }},
         {"DS41_C1_SPEC_STATS", "0", kTest, [] { return b(ds41::c1::C1AdaptConfig::from_env().spec_stats); }},
     };

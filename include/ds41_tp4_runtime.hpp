@@ -2663,6 +2663,9 @@ public:
         if (active) tp2_arbiter_.enter_active_decode();
         else        tp2_arbiter_.exit_active_decode();
     }
+    ds41::tp2::Tp2NvmeProxyStats nvme_offload_stats() const noexcept {
+        return nvme_offload_active_ ? tp2_proxy_.stats() : ds41::tp2::Tp2NvmeProxyStats{};
+    }
     void nvme_offload_on_step_complete(uint64_t step_id) noexcept {
         if (!nvme_offload_active_) return;
         const auto st = tp2_proxy_.stats();

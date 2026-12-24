@@ -2145,6 +2145,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         (engine->tp4_runtime.glp_loaded_active() && !step_decode_glp) ? kFwdFlagGlpDisable : 0u;
     ds41::runtime::Ds41Tp4Runtime::StepGlpGuard decode_glp_guard(&engine->tp4_runtime, step_decode_glp);
 
+    const auto trace_t0 = std::chrono::steady_clock::now(); // DS41_SPEC_TRACE
     using RowBudget = ds41::GlobalScoredPrefixBudget;
     static_assert(RowBudget::kVerifyRows == ds41::runtime::kDecodeGraphMaxM);
     int active_decode = static_cast<int>(elig_ids.size());
@@ -2274,7 +2275,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->tp2_dynamic_k.knapsack_enabled() &&
             (tp2_k_dec.max_reqs_per_pass == 0u ||
              static_cast<uint32_t>(active_decode) < tp2_k_dec.max_reqs_per_pass);
-        tp2_force_k0 = (tp2_k_dec.chosen_k == 0u) && !tp2_knapsack_will_plan;
+        tp2_force_k0 = (tp2_k_dec.chosen_k == 0u) && !tp2_knapsack_will_plan &&
+                       !(engine->spec_trace.on() && active_decode == 1 && engine->spec_trace.root_depth(elig_ids[0]) > 0);
     }
     const ds41::c1::TreeCostV2Config step_tree_cost_v2 =
         (tp2_gov_step && engine->c1_tree_cost_v2.enabled && engine->tp3_cost.on())
@@ -2392,6 +2394,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ds41::runtime::ForwardOutput fout{};
             std::string ferr;
             auto tf = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto trace_fwd0 = std::chrono::steady_clock::now();
             engine->step_committed_mutation = true;
             bool dec_fwd_ok = false;
             {
@@ -2424,6 +2427,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             if (static_cast<int>(fout.sampled.size()) < M) {
                 return DS41_ERR_INTERNAL;
+            }
+            if (engine->spec_trace.on() && M == 1) { // a step without drafts, test only
+                const auto& rq = engine->reqs.at(decode_ids[0]);
+                engine->spec_trace.begin_request(decode_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
+                ds41::spec_trace::Step trace{};
+                trace.req    = decode_ids[0];
+                trace.pos    = rq.next_pos;
+                trace.p_cold = tp2_gov_step ? engine->tp2_dynamic_k.p_cold_ewma() : 0.0;
+                trace.begin  = trace_t0;
+                trace.draft0 = trace.draft1 = trace.fwd0 = trace_fwd0;
+                trace.fwd1   = std::chrono::steady_clock::now();
+                trace.emitted.assign(1u, fout.sampled[0].token_id);
+                const auto st = engine->tp4_runtime.nvme_offload_stats();
+                engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
             }
 
             for (int i = 0; i < M; ++i) {
@@ -2578,6 +2595,25 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step && lone_sampled &&
                 engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&
                 engine->tp4_runtime.gumbel_top8_active());
+        // DS41_SPEC_TRACE (test only): one line per step of a lone request. In root mode every step drafts
+        // `trace_root` tokens and verifies none of them.
+        const bool trace_step = engine->spec_trace.on() && elig_ids.size() == 1u;
+        const int trace_root = trace_step ? engine->spec_trace.root_depth(elig_ids[0]) : 0;
+        ds41::spec_trace::Step trace{};
+        if (trace_step) {
+            const auto& rq = engine->reqs.at(elig_ids[0]);
+            engine->spec_trace.begin_request(elig_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
+            trace.req   = elig_ids[0];
+            trace.pos   = rq.next_pos;
+            trace.p_cold = tp2_gov_step ? engine->tp2_dynamic_k.p_cold_ewma() : 0.0;
+            trace.begin = trace_t0;
+            if (rq.pld_index) {
+                const auto hit = rq.pld_index->propose(ds41::spec_trace::kMaxK);
+                trace.copy_match = hit.match_len;
+                trace.copy_n     = hit.count;
+                std::copy_n(hit.tokens, trace.copy_n, trace.copy);
+            }
+        }
         auto& slot_k_caps = dsc.slot_k_caps;
         slot_k_caps.assign(elig_ids.size(), base_spec_k_cap);
         int max_spec_k_cap = base_spec_k_cap;
@@ -2597,8 +2633,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 engine->c1_adapt_cfg, step_tree_cost_v2,
                 base_spec_k_cap, hard_cap0, c1_kv_delta_ms,
                 req.spec_state.static_cost.draft_per_k_ms);
-            slot_k_caps[0] = adapt_k;
-            max_spec_k_cap = std::max(max_spec_k_cap, adapt_k);
+            slot_k_caps[0] = trace_root > 0 ? std::min(trace_root, hard_cap0) : adapt_k;
+            max_spec_k_cap = std::max(max_spec_k_cap, slot_k_caps[0]);
         } else if (draft_dyn_active) {
             const int dyn_cap = std::min(engine->draft_max_k, ds41::runtime::kMaxSpecK);
             const auto* pipe = engine->tp4_runtime.c1_pipeline();
@@ -2764,12 +2800,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             verify_limit = ds41::tp2::keep_inside_split_limit(
                 verify_limit, tp2_planned_rows, engine->tp2_dynamic_k.split_row_limit());
+            const int trace_cap = trace_root > 0 ? slot_k_caps[0] : 0;
             if (!knapsack_applied) {
                 max_spec_k_cap = 0;
                 for (int& cap : slot_k_caps) {
                     if (cap > tp2_k_cap) cap = tp2_k_cap;
                     if (cap > max_spec_k_cap) max_spec_k_cap = cap;
                 }
+                if (trace_cap > 0) slot_k_caps[0] = max_spec_k_cap = trace_cap; // DS41_SPEC_TRACE_ROOT
             } else {
                 // Preserve per-stream KnapsackKAllocator caps; enforce ONLY the hard
                 // single-pass cache capacity guard sum(slot_k_caps[i] + 1) <= max_reqs_per_pass.
@@ -2968,6 +3006,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 r.spec_state.local_tage_ras ? r.spec_state.local_tage_ras.get() : engine->tage_ras.get();
             const int32_t slot_tage_id = r.spec_state.local_tage_ras ? 0 : sds.slot_id;
 
+            if (trace_root > 0) k_slot = 0; // the drafter only
             if (copy_only_step) {
                 if (k_slot > 0) {
                     sds.pld_result = r.pld_index->propose(k_slot); // same committed tokens as planned above
@@ -3511,6 +3550,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t           planned_fork0_cont_alt   = -1;
             int32_t           planned_fork0_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
 
+            if (trace_step) trace.draft0 = trace.draft1 = std::chrono::steady_clock::now();
             if (!neural_slot_ids.empty()) {
                 const int B_sp = static_cast<int>(neural_slot_ids.size());
                 draft_toks.assign(static_cast<size_t>(B_sp) * static_cast<size_t>(max_k_neural), 0);
@@ -3882,6 +3922,29 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         dp->draft_profile.add(engine->tp4_runtime.last_dspark_profile());
                     }
                     dpf_guard.keep_running_until_forward();
+                }
+            }
+
+            if (trace_step) {
+                trace.draft1 = std::chrono::steady_clock::now();
+                const auto& s0 = dec_slots[0];
+                const bool neural = s0.neural_idx >= 0;
+                trace.source = neural ? 'n'
+                    : !s0.used_copy_draft ? '-' : s0.draft_source == ds41::c1::DraftSource::PLD ? 'p' : 'c';
+                trace.drafted = std::min(neural ? max_k_neural : s0.k_slot, ds41::spec_trace::kMaxK);
+                for (int j = 0; j < trace.drafted; ++j) {
+                    // `draft_token_at` needs `k_neural`, which is set further down.
+                    trace.draft[j] = neural ? draft_toks[static_cast<size_t>(j)] : s0.draft_token_at(j, draft_toks, max_k_neural);
+                    trace.conf[j]  = neural ? draft_confs[static_cast<size_t>(j)] : -1.0f;
+                }
+                trace.has_top = neural && fork_top2_ready;
+                if (trace.has_top) {
+                    std::copy_n(fork_prim_toks, trace.drafted, trace.prim);
+                    std::copy_n(fork_sib_toks, trace.drafted, trace.sib);
+                    std::copy_n(fork_sib2_toks, trace.drafted, trace.sib2);
+                    std::copy_n(fork_p1, trace.drafted, trace.p1);
+                    std::copy_n(fork_p2, trace.drafted, trace.p2);
+                    std::copy_n(fork_p3, trace.drafted, trace.p3);
                 }
             }
 
@@ -5217,6 +5280,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
+            if (trace_root > 0) {
+                dec_slots[0].k_slot = dec_slots[0].k_neural = 0;
+                dec_slots[0].sam_chain_tokens.clear();
+            }
+
             // Build final KV snapshot lists & verify batch offsets from confidence-gated + SAM-chained k_slot!
             snap_slot_ids.clear();
             snap_ks.clear();
@@ -5716,6 +5784,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             ds41::c1_pipe::arm(pipe, pipe_cmd, engine->spec_gcouple);
             std::string ferr;
+            if (trace_step) trace.fwd0 = std::chrono::steady_clock::now();
             auto tf = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             bool spec_fwd_ok = false;
             {
@@ -5750,6 +5819,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if ((engine->cold_shield_stats.passes & 1023u) == 0u) engine->log_cold_shield_stats();
             }
             if (dp) dp->target_forward_ms += StepProfileStats::ms_since(tf);
+            if (trace_step) trace.fwd1 = std::chrono::steady_clock::now();
             if (!fout.skip_target_sample && static_cast<int>(fout.sampled.size()) < total_verify_rows) {
                 return DS41_ERR_INTERNAL;
             }
@@ -6370,6 +6440,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 r.next_pos = sds.base_pos + emitted;
                 r.last_token = last_emitted_tok;
+                if (trace_step) {
+                    trace.verified = sds.k_slot;
+                    trace.neural   = sds.k_neural;
+                    trace.rows     = total_verify_rows;
+                    trace.accepted = accepted_primary;
+                    trace.forks    = fork_active_count;
+                    trace.fork_hit = took_sibling;
+                    trace.emitted.assign(step_emit_toks, step_emit_toks + emitted);
+                }
                 // Pass 15S Wave 1: Wrong-Path Reuse (Stale-Row Target Recycling, 0.00 ms cost, TVD = 0.0!).
                 // When step t rejects at depth j* = accepted_primary < k_slot (and did not take a fork hit),
                 // row `j* + 1` ALREADY computed a valid target token at the exact same `next_pos` and exact
@@ -6901,6 +6980,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     tp2_step_prop_sum,
                     std::max<uint32_t>(1u, tp2_step_spec_reqs),
                     tp2_step_reject_reqs);
+            }
+            if (trace_step) {
+                const auto st = engine->tp4_runtime.nvme_offload_stats();
+                engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
             }
             if (dp) {
                 dp->step_total_ms += StepProfileStats::ms_since(t_dec0);

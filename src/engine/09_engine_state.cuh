@@ -201,6 +201,7 @@ struct ds41_engine_t {
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats
     ds41::c1::C1SpecStats   c1_spec_stats{};
+    ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);

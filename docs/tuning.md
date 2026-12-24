@@ -235,6 +235,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_OFFLOAD_ROUTER_PRED_SKIP` | `0-1,15-16` | value | Layers that do not guess for the next one, as `a-b,c`; an empty value skips none |
 | `DS41_OFFLOAD_ROUTER_PRED_REACH` | `1` | value | `2` also guesses for the layer after the next one, with the places of `DS41_OFFLOAD_ROUTER_PRED_K` that the next layer leaves free. Those reads come last. Takes no extra memory |
 | `DS41_OFFLOAD_ROUTER_PRED_W2` | `1` | on | One node: reads the third weight matrix of the guessed experts ahead too, once the first two of every guess for the next layer are read. Two nodes: default `0` |
+| `DS41_COPY_FIRST` | `0` | opt-in | Copies after a repeat of two tokens (four at a temperature above 0) instead of neural drafts. Slower on one and two nodes at temperature 0; `DS41_C1_PLD` copies the longer repeats either way |
 | `DS41_TP2_COLD_SHIELD` | `0` | opt-in | One or two nodes, NVMe expert offload, one stream: `1` stops computing the last draft rows inside a layer when they need experts from NVMe and are unlikely to be reached. Tokens stay the same. Works with greedy and the default `DS41_SPEC_VERIFY_MODE=gumbel`; other verify modes ignore it. Off because it saves reads but did not make decoding faster on code, prose or structured text. Two nodes: same value on both. Three and four nodes ignore it |
 | `DS41_TP2_COLD_SHIELD_TAU` | `0.32` | value | Lowest chance of being reached that is worth one NVMe expert read in the first layer. It falls to 41.5% of the value in the last layer. Higher cuts more, `0` never cuts. Two nodes: same value on both |
 | `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
@@ -274,6 +275,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_ROW_SPLIT_FORCE` | `0` | test only | Forces row-split GEMMs |
 | `DS41_FORCE_HOST_SLAB` | `0` | test only | Loads weights to host memory |
 | `DS41_TRACE_DUMP_PATH` | `0` | test only | Trace capture |
+| `DS41_SPEC_TRACE` | `0` | test only | File for one JSON line per decode step of a lone request: drafts, confidences, verified rows, step time, cold experts. It holds the token ids of prompts and answers. Rank 0 writes it. Output is unchanged |
+| `DS41_SPEC_TRACE_ROOT` | `0` | test only | With `DS41_SPEC_TRACE`: draft this many tokens (`1` to `8`) at every position and verify none, to compare draft policies offline on one text. A list such as `5,8` is taken in turn, one entry per request. Slow |
 | `DS41_W4_PRUNE_STATS` | `0` | test only | Rank-0 Wave-4 WPR/DualConf provenance counters and summary log |
 | `DS41_C1_SPEC_STATS` | `0` | test only | Rank-0 periodic and shutdown C=1 adaptive-depth and PLD telemetry |
 <!-- shipped-defaults:end -->
