@@ -157,7 +157,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 ## Results
 
-Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. To save time I split the tests between two machines, each of them running the model alone with the same build. On the first, in this order: concurrency, prefill, staggered C4, needles, quality. On the second: NLL, decode, `sparkDash`. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
+Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. To save time I split the tests between two machines, each of them running the model alone with the same build. On the first, in this order: concurrency, prefill, staggered C4, needles, quality, `sparkDash`. On the second: NLL, decode. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
 
 ### SparkModelBench
 

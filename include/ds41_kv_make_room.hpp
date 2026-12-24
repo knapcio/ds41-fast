@@ -5,22 +5,29 @@
 
 namespace ds41::kv_vmm {
 
+enum class MakeRoom { kFatal, kShort, kEnough };
+
 // Rank 0, no request active. Unmaps empty KV slabs, then drops parked prompts one by one, least recently used first,
-// until `want_mib` of RAM are free. Drops nothing when even an empty KV pool would not free enough.
+// until `need_mib` + `spare_mib` of RAM are free. The spare is for KV that the request maps itself. Drops nothing when
+// `reclaimable_mib`, all KV that can be unmapped, would not free `need_mib`.
 //   avail(uint64_t&) -> bool   reads MemAvailable; false: unknown
 //   shrink() -> bool           unmaps the empty slabs on all ranks; false: fatal
 //   evict_lru() -> int         1: dropped one parked prompt, 0: none left, -1: fatal
-// Returns false only after a fatal step.
+// kEnough: `need_mib` are free.
 template <typename AvailFn, typename ShrinkFn, typename EvictFn>
-bool make_room_idle(uint64_t want_mib, uint64_t mapped_mib, AvailFn&& avail, ShrinkFn&& shrink, EvictFn&& evict_lru) {
+MakeRoom make_room_idle(uint64_t need_mib, uint64_t spare_mib, uint64_t reclaimable_mib,
+                        AvailFn&& avail, ShrinkFn&& shrink, EvictFn&& evict_lru) {
     uint64_t mib = 0u;
-    if (!avail(mib) || mib >= want_mib || mib + mapped_mib < want_mib) return true;
-    for (;;) {
-        if (!shrink()) return false;
-        if (!avail(mib) || mib >= want_mib) return true;
+    if (!avail(mib) || mib + reclaimable_mib < need_mib) return MakeRoom::kShort;
+    while (mib < need_mib + spare_mib) {
+        if (!shrink()) return MakeRoom::kFatal;
+        if (!avail(mib)) return MakeRoom::kShort;
+        if (mib >= need_mib + spare_mib) break;
         const int evicted = evict_lru();
-        if (evicted <= 0) return evicted == 0;
+        if (evicted < 0) return MakeRoom::kFatal;
+        if (evicted == 0) break;
     }
+    return mib >= need_mib ? MakeRoom::kEnough : MakeRoom::kShort;
 }
 
 } // namespace ds41::kv_vmm

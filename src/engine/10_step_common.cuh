@@ -2629,25 +2629,30 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     return kv_vmm_apply_sync_locked(engine, cmd, slabs, nullptr, deadline);
 }
 
-// Rank 0, before an image is admitted: on an idle server parked prompts must not keep out the vision weights.
-// False: fatal.
-inline bool make_room_for_vision_locked(ds41_engine_t* engine, uint64_t want_avail_mib) {
+// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out the vision
+// weights. kEnough: the same request can be tried again.
+inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib) {
+    using ds41::kv_vmm::MakeRoom;
     if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
         !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
-        return true;
+        return MakeRoom::kShort;
     }
     auto& pool = engine->tp4_runtime.kv_pool();
-    if (!pool.vmm_enabled() || pool.has_active_fork()) return true;
+    const auto& vmm = pool.vmm_state();
+    if (!pool.vmm_enabled() || pool.has_active_fork() || vmm.mapped_slabs() <= 1) return MakeRoom::kShort;
+    // One slab always stays mapped. The request itself may map one more and the headroom.
+    const uint64_t slab_mib = (vmm.physical_mapped_bytes() / static_cast<size_t>(vmm.mapped_slabs())) >> 20;
+    const uint64_t spare_mib = slab_mib * static_cast<uint64_t>(pool.vmm_config().headroom_slabs + 1) + 32u;
     int dropped = 0;
-    const bool ok = ds41::kv_vmm::make_room_idle(
-        want_avail_mib, pool.vmm_state().physical_mapped_bytes() >> 20,
+    const MakeRoom r = ds41::kv_vmm::make_room_idle(
+        need_avail_mib, spare_mib, slab_mib * static_cast<uint64_t>(vmm.mapped_slabs() - 1),
         [](uint64_t& mib) {
             size_t v = 0u;
             const bool known = read_proc_memavailable_mib(v);
             mib = v;
             return known;
         },
-        [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, want_avail_mib); },
+        [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, need_avail_mib + spare_mib); },
         [&]() -> int {
             const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
             if (victim < 0) return 0;
@@ -2655,10 +2660,9 @@ inline bool make_room_for_vision_locked(ds41_engine_t* engine, uint64_t want_ava
             ++dropped;
             return 1;
         });
-    if (dropped > 0) {
-        std::fprintf(stderr, "[ds41_engine] dropped %d parked prompts to make room for the vision encoder\n", dropped);
-    }
-    return ok;
+    std::fprintf(stderr, "[ds41_engine] vision encoder: dropped %d parked prompts to free RAM, %s\n", dropped,
+                 r == MakeRoom::kEnough ? "trying the image again" : "still not enough");
+    return r;
 }
 
 inline void refresh_slot_metrics_locked(ds41_engine_t* engine) noexcept {

@@ -1391,14 +1391,15 @@ static void test_four_rank_protocol_real_threads_and_faults() {
 
 // The probe while a request runs: four ranks, two votes each.
 static void test_make_room_idle() {
-    using ds41::kv_vmm::make_room_idle;
+    using ds41::kv_vmm::MakeRoom;
     // `free` MiB of RAM, `empty` MiB in empty slabs, parked prompts of the given sizes.
     struct Box { uint64_t free; uint64_t empty; std::vector<uint64_t> parked; int shrinks = 0; int evicts = 0; };
-    const auto run = [](Box& b, uint64_t want, bool known = true, int fatal_evict = -2, bool fatal_shrink = false) {
+    const auto run = [](Box& b, uint64_t need, uint64_t spare, bool known = true, int fatal_evict = -2,
+                        bool fatal_shrink = false) {
         uint64_t mapped = b.empty;
         for (const uint64_t p : b.parked) mapped += p;
-        return make_room_idle(
-            want, mapped, [&](uint64_t& m) { m = b.free; return known; },
+        return ds41::kv_vmm::make_room_idle(
+            need, spare, mapped, [&](uint64_t& m) { m = b.free; return known; },
             [&] { ++b.shrinks; b.free += b.empty; b.empty = 0u; return !fatal_shrink; },
             [&]() -> int {
                 if (b.evicts == fatal_evict) return -1;
@@ -1407,13 +1408,17 @@ static void test_make_room_idle() {
                 return 1;
             });
     };
-    { Box b{5000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u) && b.shrinks == 0 && b.evicts == 0); }          // enough RAM
-    { Box b{4597u, 90u, {300u}}; REQ_CHECK(run(b, 4682u) && b.shrinks == 1 && b.evicts == 0); }          // empty slabs do
-    { Box b{4597u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u) && b.evicts == 2 && b.parked.size() == 1u); }
-    { Box b{4000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u) && b.shrinks == 0 && b.parked.size() == 1u); }  // cannot help
-    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, /*known=*/false) && b.shrinks == 0); }
-    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(!run(b, 4682u, true, /*fatal_evict=*/1)); }
-    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(!run(b, 4682u, true, -2, /*fatal_shrink=*/true)); }
+    { Box b{5000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u, 100u) == MakeRoom::kEnough && b.shrinks == 0); }
+    { Box b{4597u, 190u, {300u}}; REQ_CHECK(run(b, 4682u, 100u) == MakeRoom::kEnough && b.shrinks == 1 && b.evicts == 0); }
+    { Box b{4597u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u) == MakeRoom::kEnough && b.evicts == 2); }
+    // Enough, but not the whole spare: every parked prompt goes, and the request is tried again.
+    { Box b{4597u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 100u) == MakeRoom::kEnough && b.parked.empty()); }
+    { Box b{4700u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 50u) == MakeRoom::kEnough && b.evicts == 1); }
+    // Nothing is dropped when it cannot help.
+    { Box b{4000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u, 0u) == MakeRoom::kShort && b.shrinks == 0 && b.evicts == 0); }
+    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, /*known=*/false) == MakeRoom::kShort && b.shrinks == 0); }
+    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, true, /*fatal_evict=*/1) == MakeRoom::kFatal); }
+    { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, true, -2, /*fatal_shrink=*/true) == MakeRoom::kFatal); }
 }
 
 static void test_ring_probe_votes() {
