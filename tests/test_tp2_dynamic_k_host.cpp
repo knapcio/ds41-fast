@@ -19,6 +19,7 @@
 //      CopyFirst probed before Knapsack, `update_resident_caps` wired).
 // ============================================================================
 
+#include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
@@ -723,6 +724,74 @@ void test_k0_probe_survives_knapsack() {
     }
 }
 
+// DS41_TP2_C1_PLANNER_DEPTH: the governor decides whether a lone request drafts, the C=1 planner how deep.
+void test_lone_request_depth_cap() {
+    setenv("DS41_TP2_C1_PLANNER_DEPTH", "1", 1);
+    CHECK(c1_planner_depth_from_env());
+    for (const char* off : {"", "0", "2", "on"}) {
+        setenv("DS41_TP2_C1_PLANNER_DEPTH", off, 1);
+        CHECK(!c1_planner_depth_from_env());
+    }
+    unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
+    CHECK(!c1_planner_depth_from_env());
+
+    struct World { int size; uint32_t avg_cap, min_cap, split_rows; int max_k; };
+    // Live values of v0.18: one rank stays inside the 8 rows of its split path, two ranks inside 13
+    for (const World& w : {World{1, 129u, 104u, 8u, 7}, World{2, 274u, 238u, 13u, 12}}) {
+        auto cfg = DynamicKConfig::for_world(w.size);
+        cfg.avg_resident_cap = w.avg_cap;
+        cfg.min_layer_cap    = w.min_cap;
+        cfg.split_row_limit  = w.split_rows;
+        DynamicKGovernor gov(cfg);
+
+        // Warm and reliable: the plan is DS41_SPEC_K, the planner may go on to the end of the split path
+        gov.set_observed_accept_prob(0.95);
+        const auto warm = gov.choose_k(1u, 5u);
+        CHECK(warm.chosen_k == 5u);
+        CHECK(lone_request_depth_cap(warm, w.split_rows, false) == 5);
+        CHECK(lone_request_depth_cap(warm, w.split_rows, true) == w.max_k);
+
+        // The adaptive depth of three and four ranks now arrives in the step: 5 -> 7 after a full accept
+        ds41::c1::C1AdaptConfig ac{};
+        ac.adapt_max_k = 7;
+        const auto prices = ds41::c1::TreeCostV2Config::from_env(
+            ds41::tp3_cost::offload_scale_from_env(w.size), w.size);
+        ds41::c1::C1AdaptiveDepthState st{};
+        const auto step_k = [&](bool planner) {
+            return std::min(st.select_neural_width(ac, prices, 5, 7),
+                            lone_request_depth_cap(warm, w.split_rows, planner));
+        };
+        CHECK(step_k(true) == 5);
+        st.observe_neural_step(5, 5, 6, 60.0, 5, ac);
+        CHECK(step_k(true) == 7);
+        CHECK(step_k(false) == 5);
+
+        // A low mean acceptance shortens the plan only while no planner sees the single drafts
+        DynamicKGovernor low(cfg);
+        low.set_observed_accept_prob(0.45);
+        low.set_observed_p_cold(w.size == 1 ? 0.10 : 0.06);
+        const auto mid = low.choose_k(1u, 5u);
+        CHECK(mid.chosen_k > 0u && mid.chosen_k < 5u);
+        CHECK(lone_request_depth_cap(mid, w.split_rows, false) == static_cast<int>(mid.chosen_k));
+        CHECK(lone_request_depth_cap(mid, w.split_rows, true) == w.max_k);
+    }
+
+    // K=0 and its one-row probe stay with the governor
+    DynamicKDecision d{};
+    d.max_reqs_per_pass = 17u;
+    d.chosen_k = 0u; d.verify_rows_m = 1u;
+    CHECK(lone_request_depth_cap(d, 8u, true) == 0);
+    d.chosen_k = 1u; d.verify_rows_m = 2u; d.k0_probe = true;
+    CHECK(lone_request_depth_cap(d, 8u, true) == 1);
+    // One cache pass binds when it is the smaller limit or the only one
+    d.k0_probe = false; d.chosen_k = 3u; d.verify_rows_m = 4u; d.max_reqs_per_pass = 6u;
+    CHECK(lone_request_depth_cap(d, 8u, true) == 5);
+    CHECK(lone_request_depth_cap(d, 0u, true) == 5);
+    // A plan past the split path keeps its depth
+    d.chosen_k = 5u; d.verify_rows_m = 6u; d.max_reqs_per_pass = 17u;
+    CHECK(lone_request_depth_cap(d, 4u, true) == 5);
+}
+
 void test_engine_wiring_contracts() {
     std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
 
@@ -772,6 +841,13 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),") != std::string::npos);
     CHECK(e14.find("eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
+    // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
+    CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env();") != std::string::npos);
+    const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
+    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step &&");
+    CHECK(lone_at != std::string::npos && gate_at != std::string::npos && lone_at < gate_at);
+    CHECK(lone_at < e12.find("if (cap > tp2_k_cap) cap = tp2_k_cap;"));
+    CHECK(e12.find("tp2_k_cap = static_cast<int>(tp2_k_dec.chosen_k)") == std::string::npos);
     // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
     CHECK(e14.find("dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
     CHECK(e12.find("tp2_split_rows = engine->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
@@ -789,6 +865,7 @@ int main() {
     test_offload_cost_scale_one_and_two_ranks();
     test_k0_probe();
     test_k0_probe_survives_knapsack();
+    test_lone_request_depth_cap();
     test_engine_wiring_contracts();
 
     if (g_failures != 0) {

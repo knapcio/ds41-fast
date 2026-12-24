@@ -1023,6 +1023,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     dk_cfg.min_layer_cap = rt_min_cap;
                 }
                 dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();
+                dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env();
                 eng->tp2_dynamic_k.reset(dk_cfg);
                 if (rt_avg_cap > 0u && rt_min_cap >= ds41::tp2::kTopK) {
                     eng->tp2_dynamic_k.update_resident_caps(rt_avg_cap, rt_min_cap);
@@ -1967,12 +1968,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 static_cast<unsigned long long>(eng->startup_digest));
             if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
+                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, c1_planner_depth=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
                     cfg->rank, cfg->world_size,
                     eng->tp2_dynamic_k.avg_resident_cap(),
                     eng->tp4_runtime.tp2_min_layer_cap(),
                     eng->tp4_runtime.tp2_split_decode_row_limit(),
                     eng->tp2_dynamic_k_active ? 1 : 0,
+                    eng->tp2_dynamic_k.c1_planner_depth() ? 1 : 0,
                     eng->tp2_dynamic_k.knapsack_enabled() ? 1 : 0,
                     eng->tp2_dynamic_k.dead_rows_cfg().tau,
                     eng->tp2_dynamic_k.dead_rows_cfg().nvme_slope_boost,

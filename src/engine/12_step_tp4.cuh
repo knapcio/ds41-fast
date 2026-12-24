@@ -2447,6 +2447,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->draft_dyn_enabled && use_spec_dspark && !use_spec_eagle3 &&
             (engine->spec_k >= 5) && (engine->draft_max_k > base_spec_k_cap) &&
             (binv_exact_bv_step || elig_ids.size() <= 2u);
+        // Draft limit of the governor. One request with confidence-pruned drafts may go deeper than its plan.
+        const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(
+            tp2_k_dec, engine->tp2_dynamic_k.split_row_limit(),
+            tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step &&
+                engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&
+                engine->tp4_runtime.gumbel_top8_active());
         auto& slot_k_caps = dsc.slot_k_caps;
         slot_k_caps.assign(elig_ids.size(), base_spec_k_cap);
         int max_spec_k_cap = base_spec_k_cap;
@@ -2634,7 +2640,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             verify_limit = ds41::tp2::keep_inside_split_limit(
                 verify_limit, tp2_planned_rows, engine->tp2_dynamic_k.split_row_limit());
             if (!knapsack_applied) {
-                const int tp2_k_cap = static_cast<int>(tp2_k_dec.chosen_k);
                 max_spec_k_cap = 0;
                 for (int& cap : slot_k_caps) {
                     if (cap > tp2_k_cap) cap = tp2_k_cap;
