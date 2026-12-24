@@ -928,7 +928,7 @@ TP2_HOST_BINS := \
 
 # Next-layer expert predictor, for both offload worlds. In the W=1 suite, where the predictor is on by default.
 WAVED_ROUTER_PRED_HOST_DEPS := tests/test_waveD_router_pred_host.cpp include/ds41_nvme_router_pred.hpp include/ds41_nvme_offload_spec.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_cpu_ref.hpp include/ds41_config.h
-TP1_HOST_BINS += $(BUILD)/test_waveD_router_pred_host
+TP1_HOST_BINS += $(BUILD)/test_waveD_router_pred_host $(BUILD)/test_tp1_layer_major_host
 
 $(BUILD)/test_waveD_router_pred_host: $(WAVED_ROUTER_PRED_HOST_DEPS) $(BUILD)/host/src/tp2_expert_offload.o $(BUILD)/host/src/cpu_ref_layer.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o $(BUILD)/host/src/cpu_ref_layer.o -o $@
@@ -1004,6 +1004,14 @@ $(BUILD)/gen/embed_stage_host.inc: src/runtime/22b_embed_stage.cuh
 # Writes one full-size table (1.3 GB) to $TMPDIR and removes it.
 $(BUILD)/test_waveD_embed_offload_host: tests/test_waveD_embed_offload_host.cpp $(BUILD)/gen/embed_stage_host.inc $(BUILD)/host/src/pack_vmm_loader.o include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_nvme_offload_spec.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
+
+# The layer-major prefill of one rank, its runtime file compiled the same way.
+$(BUILD)/gen/tp1_layer_major_host.inc: src/runtime/28c_tp1_layer_major.cuh
+	@mkdir -p $(BUILD)/gen
+	sed -e '/^#ifndef DS41_TP4_RUNTIME_TU/,/^#endif/d' -e 's/<<<\(.*\)>>>(/.launch(\1)(/' $< > $@.tmp && mv $@.tmp $@
+
+$(BUILD)/test_tp1_layer_major_host: tests/test_tp1_layer_major_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/gen/tp1_layer_major_host.inc $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp1_layer_major.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_mhc_behind_ar.hpp include/ds41_prefix_resume.hpp include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
 .PHONY: test-tp1 test-tp2
 test-tp1: $(TP1_HOST_BINS)
@@ -1538,6 +1546,9 @@ $(ASAN_BUILD)/test_tp2_compact_slot_host: tests/test_tp2_compact_slot_host.cpp t
 $(ASAN_BUILD)/test_tp2_lookahead_host: tests/test_tp2_lookahead_host.cpp tests/tp2_sim_pool.hpp $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_compact_slot.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_nvme_router_pred.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/tp2_expert_offload.o -o $@
 
+$(ASAN_BUILD)/test_tp1_layer_major_host: tests/test_tp1_layer_major_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/gen/tp1_layer_major_host.inc $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_tp1_layer_major.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< $(ASAN_BUILD)/host/src/tp2_expert_offload.o -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp2_layout_host \
 	$(ASAN_BUILD)/test_tp2_ring_host \
@@ -1549,6 +1560,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp2_w1_memory_host \
 	$(ASAN_BUILD)/test_tp2_w2_nvme_engram_host \
 	$(ASAN_BUILD)/test_waveD_router_pred_host \
+	$(ASAN_BUILD)/test_tp1_layer_major_host \
 	$(ASAN_BUILD)/test_tp2_w3_sched_spec_host \
 	$(ASAN_BUILD)/test_tp2_w4_kernels_roce_host \
 	$(ASAN_BUILD)/test_tp2_compact_slot_host \

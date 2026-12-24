@@ -606,6 +606,28 @@ public:
         return true;
     }
 
+    // Lends the last resident slots of some layers as plain memory (ds41_tp1_layer_major.hpp), all or nothing. The
+    // caller has waited for all decode requests and for every stream that reads or writes resident slots.
+    bool lend_resident_slots(const std::array<uint32_t, kNumLayers>& slots) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || !split_table_) return false;
+        std::vector<EvictedLoanSlot> evicted;
+        if (!cache_->lend_slots(slots, evicted)) return false;
+        for (const auto& ev : evicted) {
+            const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
+            split_table_->clear_hot(ev.layer, eid);
+            if (slot_table_) slot_table_->clear_entry(ev.layer, eid);
+        }
+        abi_host_to_gpu_dma_fence();
+        return true;
+    }
+
+    // Puts them back empty. The caller has waited for the work that used them.
+    void return_resident_slots() noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        cache_->return_slots();
+    }
+
     // Explicitly clears transient `cold_staging_ptrs` for `layer` and releases
     // `promo_done_seq = seq` back to the proxy thread (host equivalent of the
     // epilogue in `rt_tp2_promote_staging_to_resident_kernel`).

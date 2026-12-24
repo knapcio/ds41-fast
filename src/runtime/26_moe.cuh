@@ -242,6 +242,46 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
                       "next-layer router pred", err_out);
 }
 
+// Waits until the proxy has finished every decode request and the GPU has let go of the decode staging.
+bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
+    const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
+    const uint64_t t0_ns = ds41::tp2::steady_now_ns();
+    while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
+        if (nvme_offload_is_faulted()) {
+            poison_nvme_offload();
+            if (err_out) *err_out = "NVMe proxy faulted before prefill cold sweep";
+            return false;
+        }
+        if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+            if (tp2_gpu_fault_host_ != nullptr) {
+                __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+            }
+            poison_nvme_offload();
+            if (err_out) *err_out = "NVMe proxy quiesce timeout before prefill cold sweep";
+            return false;
+        }
+        ds41::tp2::cpu_relax();
+    }
+    const uint64_t promo_target = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
+    while (tp2_doorbell_host_->load_promo_done_seq_acquire() < promo_target) {
+        if (nvme_offload_is_faulted()) {
+            poison_nvme_offload();
+            if (err_out) *err_out = "NVMe proxy faulted waiting for decode staging release";
+            return false;
+        }
+        if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+            if (tp2_gpu_fault_host_ != nullptr) {
+                __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+            }
+            poison_nvme_offload();
+            if (err_out) *err_out = "NVMe decode staging release timeout before prefill cold sweep";
+            return false;
+        }
+        ds41::tp2::cpu_relax();
+    }
+    return true;
+}
+
 bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     int layer_id,
     int M,
@@ -436,46 +476,11 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     // experts that DS41_TP2_PREFILL_SEED makes resident in the wave sweep below.
     // Quiesce any trailing fire-and-forget decode LRU doorbell AND GPU overflow-staging readers
     // before inspecting tp2_cache_dir_ or reusing tp2_prefill_bank_slabs_.
-    {
-        const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
-        const uint64_t t0_ns = ds41::tp2::steady_now_ns();
-        while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
-            if (nvme_offload_is_faulted()) {
-                poison_nvme_offload();
-                if (err_out) *err_out = "NVMe proxy faulted before prefill cold sweep";
-                return false;
-            }
-            if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
-                if (tp2_gpu_fault_host_ != nullptr) {
-                    __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                }
-                poison_nvme_offload();
-                if (err_out) *err_out = "NVMe proxy quiesce timeout before prefill cold sweep";
-                return false;
-            }
-            ds41::tp2::cpu_relax();
-        }
-        const uint64_t promo_target = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
-        while (tp2_doorbell_host_->load_promo_done_seq_acquire() < promo_target) {
-            if (nvme_offload_is_faulted()) {
-                poison_nvme_offload();
-                if (err_out) *err_out = "NVMe proxy faulted waiting for decode staging release";
-                return false;
-            }
-            if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
-                if (tp2_gpu_fault_host_ != nullptr) {
-                    __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                }
-                poison_nvme_offload();
-                if (err_out) *err_out = "NVMe decode staging release timeout before prefill cold sweep";
-                return false;
-            }
-            ds41::tp2::cpu_relax();
-        }
-    }
+    if (!tp2_quiesce_decode(err_out)) return false;
 
     // Complete shared expert once for the full [0..M) batch before canonical combine / wave accum consumes d_shared_out_.
     if (!finish_shared()) return false;
+    if (tp1_lm_frame_) return tp1_lm_keep_expert_input(d_act_fp8, d_act_scale, M, run_shared, err_out);
 
 #ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
     // Zero-Partials Ascending-`eid` Wave Sweep + L+1 Deterministic Bank-0 Pre-Stream + L37..L39 Sparse Skip!

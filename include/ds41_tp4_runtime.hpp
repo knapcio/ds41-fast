@@ -41,6 +41,7 @@
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_tail_batch.hpp"
+#include "ds41_tp1_layer_major.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2793,6 +2794,22 @@ public:
         uint32_t prompt_total_len = 0
     );
 
+    // Several prefill chunks of one prompt with one pass over the encoder experts, on one offloading rank
+    // (ds41_tp1_layer_major.hpp, DS41_TP1_LAYER_MAJOR). The bits are those of forward_tokens() chunk by chunk, and that
+    // is also what runs if a gate says no.
+    // How many chunks of `chunk_rows` rows fit now, 0 = none.
+    int tp1_layer_major_subchunks(int chunk_rows) const;
+    bool forward_tokens_tp1_layer_major(
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        const ds41::tp1_lm::Group& group,
+        const ds41::SampleParams* sample_params,
+        ForwardOutput* out,
+        std::string* err_out = nullptr,
+        uint32_t prompt_total_len = 0
+    );
+
     // Executes a single transformer layer `L` in-place on device 4-stream state
     // `d_h4 [M, 4, 5120]` BF16 and `d_pre_mix [M, 4]` FP32 (exposed for modular testing).
     bool forward_single_layer_device(
@@ -3820,6 +3837,8 @@ private:
         const LayerWeights* glp_fuse_next_lw = nullptr,
         bool* glp_fused_next_out = nullptr
     );
+    void launch_local_ffn_to_next(int layer_id, const LayerWeights& next_lw, int rows, const float* pre_mix,
+                                  __nv_bfloat16* h4_out);
     bool run_kv_source_write(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -5367,8 +5386,9 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
     };
-    // The layer-major encoder has two chunks of one prompt, a shared tail pass up to four prompts.
-    static constexpr int kTp2MaxPrefillChunks = ds41::tp2_tail::kMaxPrompts;
+    // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared tail pass up to four
+    // prompts.
+    static constexpr int kTp2MaxPrefillChunks = std::max(ds41::tp2_tail::kMaxPrompts, ds41::tp1_lm::kMaxSubchunks);
 
     bool drain_tp2_pf_prestream(std::string* err_out = nullptr) noexcept;
     bool tp2_bulk_cold(int layer, int rows) const noexcept;
@@ -5387,7 +5407,7 @@ private:
                                     const std::function<bool(int)>& bind_csr, std::string* err_out);
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
-    int tp2_sweep_max_rows() const noexcept { return 2 * cfg_.max_batch_tokens; }
+    int tp2_sweep_max_rows() const noexcept { return std::max(2, tp1_lm_subs_) * cfg_.max_batch_tokens; }
     size_t tp2_ticket_words(int rows) const noexcept {
         return static_cast<size_t>(rows) * ds41::tp2_prefill_tma::kW2Bands;
     }
@@ -5395,6 +5415,38 @@ private:
     bool tp2_decode_split_eligible(int M) const noexcept {
         return M > 0 && static_cast<uint32_t>(M) <= tp2_split_decode_row_limit();
     }
+
+    // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
+    bool tp2_quiesce_decode(std::string* err_out);
+
+    // Layer-major encoder of one rank, src/runtime/28c_tp1_layer_major.cuh.
+    struct Tp1LmFrame { // what one chunk keeps while the others run
+        __nv_bfloat16* h4_b      = nullptr;
+        float*         moe_out   = nullptr;
+        uint8_t*       act_fp8   = nullptr;
+        uint8_t*       act_scale = nullptr;
+        int32_t*       topk      = nullptr;
+        int32_t*       topk_n    = nullptr;
+        int32_t*       eids      = nullptr;
+        float*         rw        = nullptr;
+        float*         hc_post   = nullptr;
+        float*         hc_comb   = nullptr;
+        float*         pre_mix   = nullptr;
+        int32_t*       slot_ids  = nullptr;
+        int32_t*       positions = nullptr;
+    };
+    struct Tp1LmBind;
+    struct Tp1LmOps;
+    std::array<uint32_t, kNumLayers> tp1_lm_lendable() const noexcept;
+    const char* tp1_lm_reject_reason(const int32_t* slot_ids, const int32_t* positions, const ds41::tp1_lm::Group& group,
+                                     const ForwardOutput* out, uint32_t prompt_total_len) const;
+    bool tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const uint8_t* d_act_scale, int M, bool run_shared,
+                                  std::string* err_out);
+    // Frame of the chunk whose attention runs. forward_single_layer_impl() then stops in front of the routed experts.
+    const Tp1LmFrame* tp1_lm_frame_ = nullptr;
+    int      tp1_lm_subs_      = 0;    // most chunks of one sweep, 0 = off
+    uint64_t tp1_lm_fallbacks_ = 0ULL;
+    bool     tp1_lm_logged_    = false;
 
     bool     nvme_offload_active_         = false;
     bool     tp2_decode_active_flag_     = false;

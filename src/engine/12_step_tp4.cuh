@@ -1221,6 +1221,90 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 continue;
             }
 
+            // DS41_TP1_LAYER_MAJOR: the next chunks of a long prompt share the encoder reads of one offloading rank.
+            // Only an idle prefill takes them, because the other requests wait for all chunks at once. Everything else,
+            // and a prompt that has no second chunk, runs below as before.
+            ds41::tp1_lm::Group lm_group{};
+            const int lm_subs = // 0 with more than one rank
+                engine->use_tp4_runtime ? engine->tp4_runtime.tp1_layer_major_subchunks(chunk) : 0;
+            if (lm_subs >= 2 && chunk == engine->max_prefill_chunk && resident_decoders == 0 && !slice.active() &&
+                !was_resume_first && !r.grammar.active() && !engine->profile_ops_enabled &&
+                !ds41::prefill_must_yield_after_chunk(pf_q, sl.request_id, pf_short_thresh, engine->prefill_order, chunk)) {
+                lm_group = ds41::tp1_lm::plan_group(rem_prompt_tokens, chunk, lm_subs);
+                if (vis_class(r.prefill_done, r.prefill_done + lm_group.rows())) lm_group = {};
+            }
+            if (lm_group.count > 0) {
+                const int M = lm_group.rows();
+                for (const auto& q : pf_q) {
+                    if (q.request_id != sl.request_id) engine->reqs.at(q.request_id).prefill_wait_turns += lm_group.count - 1;
+                }
+                const std::vector<int32_t> slot_ids(static_cast<size_t>(M), r.slot_id);
+                const std::vector<int32_t> token_ids(r.prompt.begin() + r.prefill_done, r.prompt.begin() + r.prefill_done + M);
+                std::vector<int32_t> positions(static_cast<size_t>(M));
+                std::iota(positions.begin(), positions.end(), r.prefill_done);
+                const std::vector<ds41::SampleParams> sps(
+                    static_cast<size_t>(M),
+                    ds41::SampleParams{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k});
+
+                StepProfileStats* const pf_prof = engine->prefill_prof.enabled ? &engine->prefill_prof : nullptr;
+                if (pf_prof) {
+                    pf_prof->reset_window();
+                    engine->engram_store.set_profiler(pf_prof);
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool is_final = r.prefill_done + M >= static_cast<int32_t>(r.prompt.size());
+                const uint32_t prompt_total_len = static_cast<uint32_t>(r.prompt.size());
+
+                record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), M);
+                if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, chunk)) return DS41_ERR_INTERNAL;
+                // No lookahead for the chunk behind the group: it would start inside the group and hold up its reads.
+                engine->engram_store.start_prefetch_for_batch(
+                    slot_ids.data(), token_ids.data(), positions.data(), chunk, false, 0);
+                ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
+                ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
+                if (is_final) {
+                    just_prefilled.reserve(just_prefilled.size() + 1u);
+                    produced.reserve(produced.size() + 1u);
+                    finished_ids.reserve(finished_ids.size() + 1u);
+                }
+
+                ds41::runtime::ForwardOutput fout{};
+                fout.lm_head_last_row_only = is_final;
+                fout.skip_lm_head = !is_final;
+                std::string ferr;
+                engine->step_committed_mutation = true;
+                r.resume_first_chunk = 0;
+                nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
+                const bool ok = engine->tp4_runtime.forward_tokens_tp1_layer_major(
+                    slot_ids.data(), token_ids.data(), positions.data(), lm_group, sps.data(), &fout, &ferr, prompt_total_len);
+                if (!nvme_offload_fault_vote_locked(engine, ok) || !ok) {
+                    if (!ok) std::fprintf(stderr, "[ds41_engine] rank=0 layer-major prefill failed: %s\n", ferr.c_str());
+                    produced.clear();
+                    return DS41_ERR_INTERNAL;
+                }
+                pf_guard.mark_success_preserve_lookahead();
+                engine->cluster.note_collective_sync();
+                const int last = lm_group.first(lm_group.count - 1);
+                prime_hfd_after_prefill_forward_locked(
+                    engine, slot_ids.data() + last, positions.data() + last, lm_group.last_rows, prompt_total_len, fout);
+                if (pf_prof) {
+                    const double ms = StepProfileStats::ms_since(t0);
+                    pf_prof->target_forward_ms += ms;
+                    pf_prof->flush_prefill(M, ms, &engine->tp4_runtime.last_prefill_diag());
+                }
+
+                ds41::runtime::ForwardOutput no_head{};
+                no_head.skip_lm_head = true;
+                for (int s = 0; s < lm_group.count; ++s) {
+                    const auto from = token_ids.begin() + lm_group.first(s);
+                    const ds41_status_t cst = complete_chunk(
+                        sl.request_id, std::vector<int32_t>(from, from + lm_group.size(s)), lm_group.size(s),
+                        prompt_total_len, is_cold_first_chunk && s == 0, s + 1 == lm_group.count ? fout : no_head);
+                    if (cst != DS41_OK) return cst;
+                }
+                continue;
+            }
+
             std::vector<int32_t> slot_ids(static_cast<size_t>(chunk), r.slot_id);
             std::vector<int32_t> token_ids(static_cast<size_t>(chunk));
             std::vector<int32_t> positions(static_cast<size_t>(chunk));

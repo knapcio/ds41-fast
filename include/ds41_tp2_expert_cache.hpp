@@ -612,6 +612,7 @@ public:
         layer_idx_         = layer_idx;
         base_cap_          = std::min<uint32_t>(base_cap, kNumExperts);
         loaned_cap_        = 0u;
+        lent_cap_          = 0u;
         pin_count_         = std::min<uint32_t>(pin_count, base_cap_);
         policy_            = policy;
         lfu_admit_score_   = (lfu_admit_score == 0u) ? 1u : std::min<uint32_t>(lfu_admit_score, kLfuMaxScore);
@@ -907,7 +908,7 @@ public:
 
     // Elastic Idle-KV Loan expansion (adds empty loan slots [old_eff .. old_eff + add - 1]).
     bool can_expand_loan(uint32_t add_slots) const noexcept {
-        return !has_pending_ && (effective_cap() + add_slots <= kNumExperts);
+        return !has_pending_ && lent_cap_ == 0u && (effective_cap() + add_slots <= kNumExperts);
     }
 
     bool expand_loan(uint32_t add_slots) noexcept {
@@ -950,6 +951,41 @@ public:
         }
         loaned_cap_ -= reclaim_slots;
         return true;
+    }
+
+    // The other direction: the last `slots` of the base set serve as plain memory for a while
+    // (ds41_tp1_layer_major.hpp). Their experts are evicted and the cap shrinks, so nothing below can see or fill
+    // them. return_slots() puts them back empty, and the next cold experts take them first.
+    uint32_t lent_cap() const noexcept { return lent_cap_; }
+
+    bool can_lend_slots(uint32_t slots) const noexcept {
+        return !has_pending_ && loaned_cap_ == 0u && lent_cap_ == 0u && slots <= base_cap_ - pin_count_;
+    }
+
+    bool lend_slots(uint32_t slots, std::vector<EvictedLoanSlot>& out_evicted) {
+        if (!can_lend_slots(slots)) return false;
+        for (uint32_t s = base_cap_ - slots; s < base_cap_; ++s) {
+            const uint16_t eid = eid_of_slot_[s];
+            if (eid == kInvalidExpert) continue;
+            EvictedLoanSlot ev{};
+            ev.layer     = layer_idx_;
+            ev.ram_slot  = static_cast<int32_t>(s);
+            ev.expert_id = static_cast<int32_t>(eid);
+            out_evicted.push_back(ev);
+            slot_of_[eid]   = kNotResident;
+            eid_of_slot_[s] = kInvalidExpert;
+            last_used_[s]   = 0ULL;
+            last_step_[s]   = 0ULL;
+            lfu_score_[s]   = 0u;
+        }
+        base_cap_ -= slots;
+        lent_cap_ = slots;
+        return true;
+    }
+
+    void return_slots() noexcept {
+        base_cap_ += lent_cap_;
+        lent_cap_ = 0u;
     }
 
     // Plans which cold experts become resident after a prefill: those with the most rows first, the lower
@@ -1177,6 +1213,7 @@ private:
     uint32_t       layer_idx_         = 0u;
     uint32_t       base_cap_          = 0u;
     uint32_t       loaned_cap_        = 0u;
+    uint32_t       lent_cap_          = 0u; // slots behind base_cap_ that are lent out
     uint32_t       pin_count_         = 0u;
     EvictionPolicy policy_            = EvictionPolicy::DecayingLfu;
     uint32_t       lfu_admit_score_   = kDefaultLfuAdmitScore;
@@ -2281,6 +2318,24 @@ public:
             host_to_gpu_dma_fence();
         }
         return true;
+    }
+
+    // Lends the last slots of each layer, all layers or none. The caller holds the lock of the proxy
+    // (Tp2NvmeProxy::lend_resident_slots) and clears the pointers of `out_evicted`.
+    bool lend_slots(const std::array<uint32_t, kNumLayers>& slots, std::vector<EvictedLoanSlot>& out_evicted) {
+        out_evicted.clear();
+        if (!initialized_ || has_global_pool_) return false;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            if (slots[l] > 0u && !layers_[l].can_lend_slots(slots[l])) return false;
+        }
+        for (uint32_t l = 0u; l < kNumLayers; ++l) {
+            if (slots[l] > 0u) (void)layers_[l].lend_slots(slots[l], out_evicted);
+        }
+        return true;
+    }
+
+    void return_slots() noexcept {
+        for (auto& layer : layers_) layer.return_slots();
     }
 
     const Tp2LayerDirectory& layer(uint32_t l) const noexcept { return layers_[l]; }

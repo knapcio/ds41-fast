@@ -139,6 +139,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <random>
 #include <string>
 #include <thread>
