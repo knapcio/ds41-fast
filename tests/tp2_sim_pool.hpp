@@ -25,7 +25,7 @@ using namespace ds41::tp2;
 namespace sp = ds41::tp2_split_moe;
 namespace sa = ds41::runtime::tp2_stage_a;
 
-inline int g_checks = 0;
+inline thread_local int g_checks = 0; // of the thread that prints it
 
 #define CHECK(cond)                                                              \
     do {                                                                         \

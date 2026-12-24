@@ -1,10 +1,13 @@
 // ============================================================================
-// tests/test_tp1_layer_major_host.cpp: layer-major prefill of one offloading rank (DS41_TP1_LAYER_MAJOR)
+// tests/test_tp1_layer_major_host.cpp: layer-major prefill of one offloading rank (DS41_TP1_LAYER_MAJOR) and of two
+// (DS41_TP2_LAYER_MAJOR)
 //   1. Switches, grouping of a prompt, and the slots that the frames borrow
 //   2. Lending resident slots: the directory, the cache and the running NVMe proxy
 //   3. The runtime code itself, src/runtime/28c_tp1_layer_major.cuh with its kernel launches rewritten to calls,
 //      over a small model: every bit of the KV state and the output equals the run chunk by chunk
 //   4. Fallbacks and failures
+//   5. The same with two ranks, one thread each: a rank computes the attention of its rows alone, the experts of all
+//      rows with its half, and the ranks agree on every group
 //
 // The stand-in runtime below keeps what can go wrong here. Its stream runs nothing before a synchronize, so a host
 // buffer that dies too early or a missing wait changes the result. Every per-chunk buffer that the layers share is
@@ -23,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,9 +34,11 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -112,6 +118,45 @@ void each_probe(int rows, F f) {
     for (int r = 0; r < rows; ++r) if (probed(r, rows)) f(r);
 }
 
+// Two ranks that wait for each other. Each one sees the pointer of the other until both are done with it.
+class Link {
+public:
+    template <class F>
+    void exchange(int rank, uint64_t what, const void* mine, F&& use) {
+        meet([&] { ptr_[rank] = mine, what_[rank] = what; });
+        CHECK(what_[0] == what_[1]); // the ranks run the same collective
+        use(ptr_[1 - rank]);
+        meet([] {});
+    }
+    template <class T>
+    void allgather(int rank, uint64_t what, T* all, size_t stride) {
+        const std::vector<T> own(all + size_t(rank) * stride, all + size_t(rank + 1) * stride);
+        exchange(rank, what, own.data(), [&](const void* p) {
+            std::copy_n(static_cast<const T*>(p), stride, all + size_t(1 - rank) * stride);
+        });
+    }
+private:
+    template <class F>
+    void meet(F&& set) {
+        std::unique_lock<std::mutex> lk(mu_);
+        set();
+        const uint64_t turn = turn_;
+        if (++here_ == 2) {
+            here_ = 0;
+            ++turn_;
+            cv_.notify_all();
+        } else {
+            CHECK(cv_.wait_for(lk, std::chrono::seconds(120), [&] { return turn_ != turn; }));
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int here_ = 0;
+    uint64_t turn_ = 0;
+    std::array<const void*, 2> ptr_{};
+    std::array<uint64_t, 2> what_{};
+};
+
 struct EvictSpan { uint8_t* base; size_t bytes; };
 
 } // namespace
@@ -156,19 +201,22 @@ struct ForwardOutput {
     std::vector<uint32_t> sampled;
 };
 struct Tensor { uint32_t dtype; };
-struct LayerWeights { Tensor hc_attn_fn{pack::DTYPE_F32}, attn_norm{pack::DTYPE_BF16}; };
+struct LayerWeights { Tensor hc_attn_fn{pack::DTYPE_F32}, attn_norm{pack::DTYPE_BF16}; bool shared_replicated = true; };
 struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxSlots] = {}; };
 
 // Kernels that 28c launches itself.
+inline uint32_t bits(__nv_bfloat16 v) { return v.bits; }
+using ::bits;
+template <class Sub>
 struct PostUpdate {
     auto launch(dim3 grid, int, int, cudaStream_t s) const {
-        return [=](const __nv_bfloat16* h4_b, const float* sub, const float* post, const float* comb, __nv_bfloat16* h4_a,
+        return [=](const __nv_bfloat16* h4_b, const Sub* sub, const float* post, const float* comb, __nv_bfloat16* h4_a,
                    int M, int h) {
             CHECK(grid.x == (H / 8 + 255) / 256 && grid.y == M && h == H);
             enqueue(s, [=] { apply(h4_b, sub, post, comb, h4_a, M, 0u); });
         };
     }
-    static void apply(const __nv_bfloat16* h4_b, const float* sub, const float* post, const float* comb,
+    static void apply(const __nv_bfloat16* h4_b, const Sub* sub, const float* post, const float* comb,
                       __nv_bfloat16* h4_a, int M, uint32_t tag) {
         each_probe(M, [&](int r) {
             for (int k = 0; k < kHcMult; ++k) {
@@ -183,7 +231,7 @@ struct PostUpdate {
         });
     }
 };
-template <bool> constexpr PostUpdate rt_mhc_post_update_kernel{};
+template <bool kSp> constexpr PostUpdate<std::conditional_t<kSp, __nv_bfloat16, float>> rt_mhc_post_update_kernel{};
 
 struct CsrHist {
     auto launch(int blocks, int, int, cudaStream_t s) const {
@@ -266,10 +314,24 @@ public:
         float   *rw = nullptr, *hc_post = nullptr, *hc_comb = nullptr, *pre_mix = nullptr;
         int32_t *slot_ids = nullptr, *positions = nullptr;
     };
+    struct FfnToNextRows {
+        const __nv_bfloat16* h4_b;
+        const float *post, *comb, *pre_mix;
+        __nv_bfloat16* h4_out;
+        float* mixes;
+        __nv_bfloat16* x_norm;
+        float* rsqrt;
+        uint8_t *act_fp8, *act_scale;
+        int rows, class_rows;
+    };
     struct Tp1LmBind;
     struct Tp1LmOps;
 
-    explicit Ds41Tp4Runtime(int subs) : tp1_lm_subs_(subs) {
+    // `link`: the other rank of two. The slots keep the size of one rank, only their number matters here.
+    explicit Ds41Tp4Runtime(int subs, int rank = 0, Link* link = nullptr) : link_(link), tp1_lm_subs_(subs) {
+        own_weights_.world = link ? 2 : 1;
+        own_weights_.own   = rank;
+        sp_world           = link != nullptr;
         tp2_pool_backing_.mode       = tp2::PoolBackingMode::HybridCudaMallocHostNuma;
         tp2_pool_backing_.slot_bytes = kSlot;
         tp2::Tp2ExpertCacheConfig cfg{};
@@ -299,6 +361,8 @@ public:
     int  tp1_layer_major_subchunks(int chunk_rows) const;
     const char* tp1_lm_reject_reason(const int32_t*, const int32_t*, const tp1_lm::Group&, const ForwardOutput*, uint32_t) const;
     bool tp1_lm_keep_expert_input(const uint8_t*, const uint8_t*, int, bool, std::string*);
+    bool tp1_lm_split() const noexcept { return weights_->world_size() > 1; }
+    bool tp1_lm_has_shared(int layer) const noexcept;
     bool forward_tokens_tp1_layer_major(const int32_t*, const int32_t*, const int32_t*, const tp1_lm::Group&,
                                         const SampleParams*, ForwardOutput*, std::string*, uint32_t);
     // Has its own test (test_shared_prefill_host). Here only: which chunks it gets.
@@ -323,13 +387,58 @@ public:
         return true;
     }
 
+    // ----- two ranks -----
+    int  sp_stride(int rows) const { return int(tp::sp_stride(rows, link_ ? 2 : 1)); }
+    int  sp_first(int rows) const { return weights_->rank() * sp_stride(rows); }
+    int  sp_count(int rows) const { return std::max(0, std::min(sp_stride(rows), rows - sp_first(rows))); }
+    int  sp_pad(int rows) const { return link_ ? 2 * sp_stride(rows) : rows; }
+    bool sp_prefill_eligible_for_rows(int rows) const { return link_ && rows >= 1024; }
+    bool tp2_lm_cqsp64_on() const { return cqsp64; }
+    bool tp2_lm_layers_ready() const { return true; }
+    // The rows of each rank start with rows that carry state, as the rows of a chunk do.
+    bool probed_sp(int r, int M) const {
+        const int s = link_ ? sp_stride(M) : M, block = r / s;
+        return probed(r - block * s, std::min(s, M - block * s));
+    }
+    template <class F> void each_probe_sp(int M, F f) const { for (int r = 0; r < M; ++r) if (probed_sp(r, M)) f(r); }
+    struct Vote { bool accepted, transport_ok; };
+    Vote cluster_vote_ranks(bool ok, uint64_t tag) {
+        ++votes;
+        if (vote_breaks) return {false, false};
+        const uint64_t mine = ok ? tag : 0u;
+        uint64_t other = 0u;
+        link_->exchange(weights_->rank(), 1u, &mine, [&](const void* p) { other = *static_cast<const uint64_t*>(p); });
+        return {ok && other == mine, true};
+    }
+    // One rank sums into every element that both computed, and each keeps its block.
+    bool run_sp_block_moe_reducescatter(float* moe_out, __nv_bfloat16* out, int M, std::string*) {
+        CHECK(link_ != nullptr);
+        enqueue(stream_, [=] {
+            std::fill_n(moe_out + size_t(M) * H, size_t(sp_pad(M) - M) * H, 0.0f);
+            const int first = sp_first(M);
+            link_->exchange(weights_->rank(), 2u, moe_out, [&](const void* p) {
+                const float* const peer = static_cast<const float*>(p);
+                const float* const r0 = weights_->rank() == 0 ? moe_out : peer;
+                const float* const r1 = weights_->rank() == 0 ? peer : moe_out;
+                each_probe(sp_count(M), [&](int r) {
+                    for (int c : kCols) {
+                        const size_t i = size_t(first + r) * H + c;
+                        const uint32_t b = bits(r0[i] + r1[i]);
+                        out[size_t(r) * H + c].bits = uint16_t(b >> 16 ^ b);
+                    }
+                });
+            });
+        });
+        return true;
+    }
+
     // ----- the parts of the runtime that 28c calls -----
     bool launch_embed_mhc_init(const int32_t* h_tokens, const int32_t* d_tokens, __nv_bfloat16* h4, float* pre_mix, int M,
                                int32_t* topk_n, int32_t* cand, std::string*) {
         CHECK(h_tokens && cand == d_cand_count_);
         enqueue(stream_, [=] {
             std::memset(topk_n, 0, size_t(M) * 4u);
-            each_probe(M, [&](int r) {
+            each_probe_sp(M, [&](int r) {
                 for (int k = 0; k < kHcMult; ++k) {
                     for (int c : kCols) h4[(size_t(r) * kHcMult + k) * H + c].bits = uint16_t(mix(uint32_t(d_tokens[r]), uint32_t(k * H + c)));
                     pre_mix[r * kHcMult + k] = real(mix(uint32_t(d_tokens[r]), uint32_t(k)));
@@ -339,20 +448,27 @@ public:
         return true;
     }
 
-    void launch_local_ffn_to_next(int layer, const LayerWeights& next, int M, const float* pre_mix, __nv_bfloat16* h4_out) {
-        CHECK(&next == &weights_->layer(layer + 1));
-        const auto *h4_b = d_h4_b_; const auto *sub = d_sub_out_, *post = d_hc_post_, *comb = d_hc_comb_;
+    template <class Sub>
+    void launch_ffn_to_next(int layer, const LayerWeights& next, const Sub* sub, const FfnToNextRows& v) {
+        CHECK(&next == &weights_->layer(layer + 1) && v.rows > 0 && v.class_rows >= v.rows &&
+              (!forward_is_prefill_ || v.class_rows >= 1024)); // a group has no other kernel class
+        const auto at = size_t(v.rsqrt - d_mhc_rsqrt_);
+        CHECK(v.x_norm == d_x_norm_ + at * H && v.act_fp8 == d_act_fp8_ + at * H && v.act_scale == d_act_scale_ + at * (H / 32) &&
+              v.mixes == d_hc_mixes_ + at * 24u && v.h4_out == d_h4_a_ + at * kHcMult * H);
         enqueue(stream_, [=] {
             // The tag stands for the other kernel: a fusion that the run chunk by chunk does not have shows.
-            PostUpdate::apply(h4_b, sub, post, comb, h4_out, M, 0x5A5Au);
-            project(layer + 1, h4_out, pre_mix, M);
+            PostUpdate<Sub>::apply(v.h4_b, sub, v.post, v.comb, v.h4_out, v.rows, 0x5A5Au);
+            project(layer + 1, v.h4_out, v.pre_mix, int(at), v.rows);
         });
     }
 
     bool forward_single_layer_impl(int layer, const int32_t* h_slots, const int32_t* h_tokens, const int32_t* h_pos, int M,
                                    __nv_bfloat16* h4, float* pre_mix, mhc_behind_ar::MhcLayerCarryState carry,
                                    const LayerWeights* next_lw_for_fusion, mhc_behind_ar::MhcLayerCarryState* carry_out,
-                                   std::string* err) {
+                                   std::string* err, bool kv_written = false, bool sp = false) {
+        CHECK(!kv_written && sp == (link_ != nullptr));
+        const int lo = sp ? sp_first(M) : 0, own = sp ? sp_count(M) : M;
+        const bool has_shared = !weights_->layer(layer).shared_replicated || weights_->rank() == 0;
         CHECK(inline_win_p0_ == h_pos[0]);
         CHECK(topk_phys_resolved_src_ == -1 || topk_owner_ == h_pos[0]); // no block table of another chunk
         CHECK(carry.attn_input_ready == carry.attn_mhc_coeff_ready && !(carry.attn_input_ready && is_engram_layer(layer)));
@@ -376,12 +492,14 @@ public:
                           shared = d_shared_out_] {
             CHECK(std::equal(want_slots.begin(), want_slots.end(), slots)); // the ids of this chunk were uploaded
             if (!engram.empty()) {
-                each_probe(M, [&](int r) { h4[size_t(r) * kHcMult * H].bits ^= uint16_t(engram[size_t(r)]); });
+                each_probe(own, [&](int i) { h4[size_t(lo + i) * kHcMult * H].bits ^= uint16_t(engram[size_t(lo + i)]); });
             }
-            if (!carry.attn_input_ready) project(layer, h4, pre_mix, M);
+            if (!carry.attn_input_ready) project(layer, h4 + size_t(lo) * kHcMult * H, pre_mix + size_t(lo) * kHcMult, lo, own);
+            if (sp) link_->allgather(weights_->rank(), 3u, d_x_norm_.p, size_t(sp_stride(M))); // for the window and the keys
             if (layer == 2 || layer == 8 || layer == 14) write_kv(src, ratio, pos, M);
             uint32_t win = kv.window[size_t(layer)];
-            each_probe(M, [&](int r) {
+            std::vector<uint32_t> xs(size_t(sp_pad(M)));
+            each_probe_sp(M, [&](int r) {
                 uint32_t att = win = mix(win, mix(d_x_norm_[r], uint32_t(pos[r])));
                 if (src >= 0) {
                     const int len = (pos[r] + 1) / ratio; // causal: entries of later chunks may be there already
@@ -398,28 +516,33 @@ public:
                         att = mix(att, kv.latent[size_t(src)][size_t(topk[size_t(r) * kIndexTopK + j * 200])]);
                     }
                 }
+                if (r < lo || r >= lo + own) return; // the streams of the other rank
                 for (int k = 0; k < kHcMult; ++k) {
                     for (int c : kCols) {
                         const size_t i = (size_t(r) * kHcMult + k) * H + c;
-                        h4_b[i].bits = uint16_t(mix(mix(h4[i].bits, att), uint32_t(c) ^ bits(d_hc_mixes_[r * kHcMult + k])));
+                        h4_b[i].bits = uint16_t(mix(mix(h4[i].bits, att), uint32_t(c) ^ bits(d_hc_mixes_[size_t(r) * 24u + k])));
                     }
                 }
-                const uint32_t x = mix(att, h4_b[(size_t(r) * kHcMult + 1) * H + 31].bits);
+                const uint32_t x = xs[size_t(r)] = mix(att, h4_b[(size_t(r) * kHcMult + 1) * H + 31].bits);
                 for (int k = 0; k < kHcMult; ++k) {
                     pre_mix[r * kHcMult + k] = real(mix(x, uint32_t(k)));
                     post[r * kHcMult + k]    = real(mix(x, uint32_t(k + 10)));
                 }
                 for (int k = 0; k < 16; ++k) comb[r * 16 + k] = real(mix(x, uint32_t(k + 20)));
+            });
+            if (sp) link_->allgather(weights_->rank(), 4u, xs.data(), size_t(sp_stride(M))); // the experts take all rows
+            each_probe_sp(M, [&](int r) {
+                const uint32_t x = xs[size_t(r)];
                 for (int c : kCols) {
                     d_act_fp8_[size_t(r) * H + c]          = uint8_t(mix(x, uint32_t(c)));
                     d_act_scale_[size_t(r) * H / 32 + c / 32] = uint8_t(mix(x, uint32_t(c / 32 + 7000)));
-                    shared[size_t(r) * H + c]              = real(mix(x, uint32_t(c + 9000)));
+                    shared[size_t(r) * H + c]              = has_shared ? real(mix(x, uint32_t(c + 9000 + weights_->rank()))) : NAN;
                 }
             });
             kv.window[size_t(layer)] = win;
             // Router: ascending experts, of every row.
             for (int r = 0; r < M; ++r) {
-                const uint32_t x = probed(r, M) ? mix(win, d_act_fp8_[size_t(r) * H]) : mix(uint32_t(pos[r]), uint32_t(layer));
+                const uint32_t x = probed_sp(r, M) ? mix(win, d_act_fp8_[size_t(r) * H]) : mix(uint32_t(pos[r]), uint32_t(layer));
                 for (int k = 0; k < kTopK; ++k) {
                     constexpr int span = kNumRoutedExperts / kTopK;
                     const uint32_t h = mix(x, uint32_t(k));
@@ -428,10 +551,10 @@ public:
                 }
             }
         });
-        if (tp1_lm_frame_ != nullptr) return tp1_lm_keep_expert_input(d_act_fp8_, d_act_scale_, M, true, err);
+        if (tp1_lm_frame_ != nullptr) return tp1_lm_keep_expert_input(d_act_fp8_, d_act_scale_, M, has_shared, err);
 
         Tp2PrefillChunk c{};
-        c.act_fp8 = d_act_fp8_; c.act_scale = d_act_scale_; c.shared = d_shared_out_; c.out = d_moe_out_; c.M = M;
+        c.act_fp8 = d_act_fp8_; c.act_scale = d_act_scale_; c.shared = has_shared ? d_shared_out_ : nullptr; c.out = d_moe_out_; c.M = M;
         const auto csr = [&](int) {
             auto* const hist = reinterpret_cast<int32_t*>(d_moe_out_band_);
             rt_moe_pack_csr_hist_kernel.launch(kCsrParallelBlocks, 256, 0, stream_)(d_router_eids_, M * kTopK, hist);
@@ -443,14 +566,23 @@ public:
         if (!csr(0) || !tp2_read_chunk_csr(d_num_active_, c, err) ||
             !run_tp2_prefill_wave_sweep(layer, tp2_prestream_after(layer, M), false, &c, 1, csr, err)) return false;
         d_sub_out_ = d_moe_out_;
-        if (next_lw_for_fusion != nullptr) {
-            launch_local_ffn_to_next(layer, *next_lw_for_fusion, M, pre_mix, h4);
-            *carry_out = mhc_behind_ar::MhcLayerCarryState::fully_precomputed();
-        } else {
-            rt_mhc_post_update_kernel<false>.launch(dim3((H / 8 + 255) / 256, M), 256, 0, stream_)(
-                d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_, h4, M, H);
-            *carry_out = mhc_behind_ar::MhcLayerCarryState::none();
-        }
+        if (sp && !run_sp_block_moe_reducescatter(d_moe_out_, d_sub_out_bf16_, M, err)) return false;
+        const auto o = size_t(lo);
+        const FfnToNextRows v{d_h4_b_ + o * kHcMult * H, d_hc_post_ + o * kHcMult, d_hc_comb_ + o * 16u, pre_mix + o * kHcMult,
+                              h4 + o * kHcMult * H, d_hc_mixes_ + o * 24u, d_x_norm_ + o * H, d_mhc_rsqrt_ + o,
+                              d_act_fp8_ + o * H, d_act_scale_ + o * (H / 32), own, sp ? sp_stride(M) : M};
+        const auto finish = [&](const auto* sub) {
+            if (next_lw_for_fusion != nullptr) {
+                launch_ffn_to_next(layer, *next_lw_for_fusion, sub, v);
+            } else {
+                PostUpdate<std::remove_cv_t<std::remove_pointer_t<decltype(sub)>>>{}.launch(
+                    dim3((H / 8 + 255) / 256, own), 256, 0, stream_)(v.h4_b, sub, v.post, v.comb, v.h4_out, own, H);
+            }
+        };
+        if (sp) finish(static_cast<const __nv_bfloat16*>(d_sub_out_bf16_));
+        else    finish(static_cast<const float*>(d_sub_out_));
+        *carry_out = next_lw_for_fusion != nullptr ? mhc_behind_ar::MhcLayerCarryState::fully_precomputed()
+                                                   : mhc_behind_ar::MhcLayerCarryState::none();
         return true;
     }
 
@@ -464,6 +596,8 @@ public:
 
     int  tp2_prestream_after(int layer, int) const noexcept { return layer + 1 < tp2_pf_end_layer_ ? layer + 1 : -1; }
     bool tp2_bulk_cold(int, int) const noexcept { return false; }
+    void tp2_trace(char, int, int, int, int, bool) noexcept {}
+    void tp2_trace_flush() noexcept {}
     bool tp2_start_prestream(int layer, int bank, std::string*) {
         CHECK(!prestream_valid && (bank == 0 || bank == 1));
         if (layer >= 0) prestream_valid = true, prestream_layer = layer;
@@ -508,18 +642,21 @@ public:
             for (int s = 0; s < n; ++s) {
                 if (!bind_csr(s)) return false;
                 const Tp2PrefillChunk c = chunks[s];
-                enqueue(stream_, [=, lo = w.e_lo, hi = w.e_hi] {
+                enqueue(stream_, [=, lo = w.e_lo, hi = w.e_hi, first = &w == &plan.waves.front()] {
+                    // A rank without the shared expert starts from zero.
+                    if (c.shared == nullptr && first) each_probe_sp(c.M, [&](int r) { for (int col : kCols) c.out[size_t(r) * H + col] = 0.0f; });
                     for (int a = 0; a < *d_num_active_; ++a) {
                         const int e = d_active_exp_[a];
                         CHECK(e == c.active_exp[size_t(a)]); // the CSR on the device is the one of this chunk
                         if (e < lo || e >= hi) continue;
                         for (int q = d_expert_offs_[a]; q < d_expert_offs_[a + 1]; ++q) {
                             const int r = d_expert_rows_[q];
-                            if (!probed(r, c.M)) continue;
+                            if (!probed_sp(r, c.M)) continue;
                             for (int col : kCols) {
                                 const size_t i = size_t(r) * H + col;
-                                const float base = d_pair_slot_[q] == 0 ? c.shared[i] : c.out[i];
-                                volatile float sum = base + d_pair_rw_[q] * real(mix(mix(c.act_fp8[i], c.act_scale[i / 32]), uint32_t(e)));
+                                const float base = d_pair_slot_[q] == 0 && c.shared ? c.shared[i] : c.out[i];
+                                volatile float sum = base + d_pair_rw_[q] * real(mix(mix(c.act_fp8[i], c.act_scale[i / 32]),
+                                                                                     uint32_t(e + 1000 * weights_->rank())));
                                 c.out[i] = sum;
                             }
                         }
@@ -554,7 +691,8 @@ public:
                 const bool fuse = l != kNumEncoderLayers - 1 && !is_engram_layer(l + 1);
                 auto next = mhc_behind_ar::MhcLayerCarryState::none();
                 if (!forward_single_layer_impl(l, slots, tokens, positions, M, d_h4_a_, d_pre_mix_a_, carry,
-                                               fuse ? &weights_->layer(l + 1) : nullptr, &next, err)) return false;
+                                               fuse ? &weights_->layer(l + 1) : nullptr, &next, err, false,
+                                               link_ != nullptr)) return false;
                 carry = next;
             }
             inline_win_p0_ = -1;
@@ -565,10 +703,12 @@ public:
         const int cut = int(prompt_total_len) - ced_exact_win_tail_for_layer(kNumEncoderLayers);
         auto digest = std::make_shared<uint32_t>(0u);
         enqueue(stream_, [=] {
-            project(kNumEncoderLayers, d_h4_a_, d_pre_mix_a_, M);
+            const int lo = link_ ? sp_first(M) : 0;
+            project(kNumEncoderLayers, d_h4_a_ + size_t(lo) * kHcMult * H, d_pre_mix_a_ + size_t(lo) * kHcMult, lo, link_ ? sp_count(M) : M);
+            if (link_) link_->allgather(weights_->rank(), 5u, d_x_norm_.p, size_t(sp_stride(M)));
             write_kv(3, 1, d_positions_, M);
             for (int l = kNumEncoderLayers; l < kNumLayers; ++l) {
-                each_probe(M, [&](int r) {
+                each_probe_sp(M, [&](int r) {
                     if (d_positions_[r] < cut) return;
                     kv.window[size_t(l)] = *digest = mix(kv.window[size_t(l)], mix(d_x_norm_[r], uint32_t(d_positions_[r])));
                 });
@@ -603,9 +743,10 @@ public:
              bool run_embed = true; } cfg_;
     struct Weights {
         std::vector<LayerWeights>& layers;
-        int world = 1;
+        int world = 1, own = 0;
         const LayerWeights& layer(int l) const { return layers[size_t(l)]; }
         int world_size() const { return world; }
+        int rank() const { return own; }
     };
     std::vector<LayerWeights> layers_;
     Weights  own_weights_{layers_};
@@ -620,6 +761,7 @@ public:
         std::function<void(const int32_t*, int, bool)> stall_pass;
         std::function<bool(int, const int32_t*, const int32_t*, const int32_t*, int)> start_prefetch_layer;
         std::function<bool(const EngramSeriesChunk*, int)> start_prefetch_series;
+        std::function<void(bool, bool, bool)> arm_async_prefill_roce;
         std::function<void()> finish_prefetch;
     } engram_;
     // The reader of all chunks: layer 1 lies in the memory of every chunk but the last, then layer 14.
@@ -658,6 +800,10 @@ public:
         }
     } tp2_proxy_{*this};
 
+    Link* link_ = nullptr;
+    int   votes = 0;
+    bool  vote_breaks = false, cqsp64 = true, enc_cqsp64_needs_lazy_gather_ = false;
+
     KvState kv;
     std::array<int, kNumLayers> sweeps{}, cold_reads{};
     std::array<int, 3> engram_ahead{}; // layer, first position and rows of the Engram rows in the prefetch buffers
@@ -688,6 +834,7 @@ public:
     std::array<bool, kNumLayers>     tp2_resident_from_carveout_{};
     uint32_t          tp2_prefill_bank_slots_ = 24;
     const Tp1LmFrame* tp1_lm_frame_ = nullptr;
+    int               tp1_lm_layer_ = 0;
     int               tp1_lm_subs_;
     uint64_t          tp1_lm_fallbacks_ = 0;
 
@@ -704,8 +851,16 @@ public:
     __nv_bfloat16 *d_h4_a_ = buf<__nv_bfloat16>(4 * H), *d_h4_b_ = buf<__nv_bfloat16>(4 * H);
     float *d_shared_out_ = buf<float>(H), *d_moe_out_ = buf<float>(H), *d_sub_out_ = d_moe_out_, *d_moe_out_band_ = buf<float>(H);
     uint8_t *d_act_fp8_ = buf<uint8_t>(H), *d_act_scale_ = buf<uint8_t>(H / 32);
-    uint32_t* d_x_norm_ = buf<uint32_t>(1);
-    float *d_hc_mixes_ = buf<float>(4), *d_hc_post_ = buf<float>(4), *d_hc_comb_ = buf<float>(16), *d_pre_mix_a_ = buf<float>(4);
+    __nv_bfloat16* d_sub_out_bf16_ = buf<__nv_bfloat16>(H);
+    float* d_mhc_rsqrt_ = buf<float>(1);
+    // One word per row, at the start of the row. The real buffer has the BF16 row there.
+    struct NormRows {
+        uint32_t* p;
+        uint32_t& operator[](int r) const { return p[r]; }
+        operator uint32_t*() const { return p; }
+        __nv_bfloat16* operator+(size_t n) const { return reinterpret_cast<__nv_bfloat16*>(uintptr_t(1) << 40) + n; } // never read
+    } d_x_norm_{buf<uint32_t>(1)};
+    float *d_hc_mixes_ = buf<float>(24), *d_hc_post_ = buf<float>(4), *d_hc_comb_ = buf<float>(16), *d_pre_mix_a_ = buf<float>(4);
     int32_t *d_comp_topk_ = buf<int32_t>(kIndexTopK), *d_comp_topk_n_ = buf<int32_t>(1), *d_cand_count_ = buf<int32_t>(1);
     int32_t *d_slot_ids_ = buf<int32_t>(1), *d_positions_ = buf<int32_t>(1), *d_token_ids_ = buf<int32_t>(1);
     int32_t *d_router_eids_ = buf<int32_t>(kTopK), *d_active_exp_ = buf<int32_t>(1), *d_expert_offs_ = buf<int32_t>(1);
@@ -728,16 +883,17 @@ private:
         CHECK(mmap(at, n, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == at);
     }
 
-    // Input of an attention, from the streams or from the fused step in front of it.
-    void project(int layer, const __nv_bfloat16* h4, const float* pre_mix, int M) {
-        each_probe(M, [&](int r) {
+    // Input of an attention, from the streams or from the fused step in front of it: `n` rows from row `first` on.
+    // The streams and the pre-mix point at that row.
+    void project(int layer, const __nv_bfloat16* h4, const float* pre_mix, int first, int n) {
+        each_probe(n, [&](int r) {
             uint32_t x = uint32_t(layer);
             for (int k = 0; k < kHcMult; ++k) {
                 for (int c : kCols) x = mix(x, h4[(size_t(r) * kHcMult + k) * H + c].bits);
                 x = mix(x, bits(pre_mix[r * kHcMult + k]));
-                d_hc_mixes_[r * kHcMult + k] = real(mix(x, uint32_t(k)));
+                d_hc_mixes_[size_t(first + r) * 24u + k] = real(mix(x, uint32_t(k)));
             }
-            d_x_norm_[r] = x;
+            d_x_norm_[first + r] = x;
         });
     }
     // The writer encodes the index keys of a page again if the chunk starts inside it.
@@ -747,7 +903,7 @@ private:
         for (int e = first / 64 * 64; e < first; ++e) key[size_t(e)] = mix(key[size_t(e)], 0xE4C0DEu);
         for (int r = 0; r < M; ++r) {
             if ((pos[r] + 1) % ratio != 0) continue;
-            const uint32_t x = probed(r, M) ? d_x_norm_[r] : uint32_t(pos[r]);
+            const uint32_t x = probed_sp(r, M) ? d_x_norm_[r] : uint32_t(pos[r]);
             kv.latent[size_t(src)][size_t(pos[r] / ratio)] = mix(x, 77u);
             key[size_t(pos[r] / ratio)] = mix(x, 78u);
         }
@@ -771,7 +927,17 @@ void test_switches_and_groups() {
     CHECK(lm::max_subchunks(1, nullptr, "8") == 8 && lm::max_subchunks(1, nullptr, "2") == 2 && lm::max_subchunks(1, nullptr, "3") == 3);
     CHECK(lm::max_subchunks(1, nullptr, "1") == 2 && lm::max_subchunks(1, nullptr, "99") == 8);
     CHECK(lm::max_subchunks(1, nullptr, "x") == 4 && lm::max_subchunks(1, nullptr, "4x") == 4);
-    for (int w : {0, 2, 3, 4, 8}) CHECK(lm::max_subchunks(w, "1", "8") == 0); // only one rank
+    // Two ranks have their own switch, which is off by default. More ranks never do it.
+    CHECK(lm::max_subchunks(2, nullptr, nullptr) == 0 && lm::max_subchunks(2, "", "8") == 0 && lm::max_subchunks(2, "0", "8") == 0);
+    CHECK(lm::max_subchunks(2, "1", nullptr) == 4 && lm::max_subchunks(2, "1", "8") == 8);
+    for (int w : {-1, 0, 3, 4, 8}) CHECK(lm::max_subchunks(w, "1", "8") == 0);
+    setenv("DS41_TP2_LAYER_MAJOR", "1", 1);
+    CHECK(lm::max_subchunks_from_env(2) == 4 && lm::max_subchunks_from_env(1) == 4 && lm::max_subchunks_from_env(4) == 0);
+    unsetenv("DS41_TP2_LAYER_MAJOR");
+    CHECK(lm::max_subchunks_from_env(2) == 0);
+    setenv("DS41_TP1_LAYER_MAJOR", "0", 1);
+    CHECK(lm::max_subchunks_from_env(1) == 0);
+    unsetenv("DS41_TP1_LAYER_MAJOR");
 
     // Encoder sweeps of a whole prompt, and that every chunk ends where it ends alone.
     const auto sweeps = [](int total, int subs, int chunk = 8192) {
@@ -838,7 +1004,7 @@ void test_loan_plan() {
     const auto lendable = lendable_of_default_pool();
     auto tight = lendable;
     const auto check = [](const lm::Loan& loan, int frames, int rows, uint64_t slot,
-                          const std::array<uint32_t, ds41::kNumLayers>& lendable, bool engram = false) {
+                          const std::array<uint32_t, ds41::kNumLayers>& lendable, int ranks = 1, bool engram = false) {
         CHECK(loan.frames == frames && loan.rows == rows);
         // No two buffers overlap, all are aligned and inside the slots of their layer.
         struct Span { int layer; size_t from, to; };
@@ -850,7 +1016,7 @@ void test_loan_plan() {
                 CHECK((p.layer >= 0) == lm::borrowed(f, b, engram));
                 if (p.layer < 0) continue;
                 CHECK(p.layer >= lm::kLowestLender && p.layer < ds41::kNumLayers && p.offset % lm::kBufferAlign == 0u);
-                const Span s{p.layer, p.offset, p.offset + lm::buffer_bytes(b, rows)};
+                const Span s{p.layer, p.offset, p.offset + lm::buffer_bytes(b, rows, ranks)};
                 CHECK(s.to <= loan.slots[size_t(p.layer)] * slot);
                 for (const Span& o : spans) CHECK(o.layer != s.layer || o.to <= s.from || s.to <= o.from);
                 spans.push_back(s);
@@ -886,7 +1052,23 @@ void test_loan_plan() {
     CHECK(lm::engram_ahead(nullptr) == 0 && lm::engram_ahead("1") == 1 && lm::engram_ahead("2") == 2 && lm::engram_ahead("7") == 2);
     for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) tight[size_t(l)] = 65u;
     for (const int frames : {2, 4, 8}) {
-        check(lm::plan_loan(frames, 16384, Runtime::kSlot, tight, true), frames, 16384, Runtime::kSlot, tight, true);
+        check(lm::plan_loan(frames, 16384, Runtime::kSlot, tight, 1, true), frames, 16384, Runtime::kSlot, tight, 1, true);
+    }
+    // Two ranks: half slots, twice as many of them, and streams for half the rows.
+    CHECK(lm::buffer_rows(lm::kH4b, 16384, 2) == 8192 && lm::buffer_rows(lm::kMoeOut, 16384, 2) == 16384);
+    CHECK(lm::buffer_rows(lm::kH4b, 2543, 2) == 1272 && lm::buffer_rows(lm::kH4b, 2543, 1) == 2543);
+    for (const auto& [cap, most] : {std::array<int, 2>{90, 2}, {200, 5}, {268, 8}, {300, 8}}) {
+        std::array<uint32_t, ds41::kNumLayers> n{};
+        for (int l = lm::kFirstLender; l < ds41::kNumLayers; ++l) n[size_t(l)] = lm::lendable_slots(uint32_t(cap), 0u);
+        check(lm::plan_largest_loan(8, 16384, 9048064u, n, 2), most, 16384, 9048064u, n, 2);
+        check(lm::plan_largest_loan(4, 16384, 9048064u, n, 2), std::min(most, 4), 16384, 9048064u, n, 2);
+    }
+    {
+        const lm::Group g{4, 16384, 16384};
+        const lm::Loan  a = lm::plan_loan(4, 8192, Runtime::kSlot, lendable), b = lm::plan_loan(3, 8192, Runtime::kSlot, lendable);
+        const uint64_t tag = lm::agreement_tag(g, 0, a);
+        CHECK(tag != 0u && tag == lm::agreement_tag(g, 0, a) && tag != lm::agreement_tag(g, 0, b));
+        CHECK(tag != lm::agreement_tag(g, 16384, a) && tag != lm::agreement_tag(lm::Group{4, 16384, 16383}, 0, a));
     }
     CHECK(lm::plan_group(65536, 16384, 4).rows() == 65536 && lm::plan_group(65536, 16384, 3).count == 3);
     // Less room gives fewer chunks, and none below two.
@@ -1008,12 +1190,16 @@ int32_t token_at(int pos) { return int32_t(mix(uint32_t(pos), 4242u) >> 8); }
 
 // The prefill loop of the engine: rows [from, total) of a prompt, groups of at most `subs` chunks.
 // `series`: the Engram rows of all chunks are read ahead.
-Result run(int from, int total, int subs, const std::function<void(Runtime&)>& change = {}, bool series = false) {
-    Runtime rt(subs);
+Result run(int from, int total, int subs, const std::function<void(Runtime&)>& change = {}, int rank = 0, Link* link = nullptr,
+           bool series = false) {
+    const auto own = std::make_unique<Runtime>(subs, rank, link); // too large for the stack of a thread
+    Runtime& rt = *own;
     if (change) change(rt);
+    bool armed = true;
     int prefetched = 0, wanted = 0, finished = 0;
     rt.engram_.start_prefetch_layer = [&](int layer, const int32_t* s, const int32_t* t, const int32_t* p, int rows) {
         CHECK(rt.engram_ahead == (std::array<int, 3>{})); // the rows before are on the GPU, so the buffers are free
+        CHECK(std::exchange(armed, link == nullptr)); // and with two ranks the exchange of those rows had started
         CHECK(s[rows - 1] == kPromptSlot && t[rows - 1] == token_at(p[rows - 1]));
         rt.engram_ahead = {layer, p[0], rows};
         return ++prefetched > 0;
@@ -1026,6 +1212,10 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
             return true;
         };
     }
+    rt.engram_.arm_async_prefill_roce = [&](bool on, bool first, bool second) {
+        CHECK(link != nullptr && on && !armed && first == (rt.engram_ahead[0] == ds41::kEngramLayers[0]) && second == !first);
+        armed = true;
+    };
     rt.engram_.finish_prefetch = [&] {
         if (!rt.engram_series.empty()) { // before the slots go back
             CHECK(rt.engram_series_uses == ds41::kNumEngramLayers * int(rt.engram_series.size()));
@@ -1039,7 +1229,13 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
     ForwardOutput out{};
     std::string err;
     for (int at = from; at < total;) {
-        const lm::Group g = lm::plan_group(total - at, kChunk, rt.tp1_layer_major_subchunks(kChunk));
+        // The first rank decides, the other one gets the group with the command.
+        int most = rt.tp1_layer_major_subchunks(kChunk);
+        if (link != nullptr) {
+            const int mine = most;
+            link->exchange(rank, 9u, &mine, [&](const void* p) { most = rank == 0 ? mine : *static_cast<const int*>(p); });
+        }
+        const lm::Group g = lm::plan_group(total - at, kChunk, most);
         CHECK(subs != 0 || g.count == 0);
         const int M = g.count > 0 ? g.rows() : std::min(kChunk, total - at);
         std::vector<int32_t> slots(size_t(M), kPromptSlot), tokens(static_cast<size_t>(M)), pos(static_cast<size_t>(M));
@@ -1076,7 +1272,23 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
     return r;
 }
 
-void test_bits() {
+// Both ranks of two. They must end with the same KV state and output.
+Result run2(int from, int total, int subs, const std::function<void(Runtime&, int)>& change = {}) {
+    Link link;
+    std::array<Result, 2> r;
+    const auto one = [&](int rank) {
+        r[size_t(rank)] = run(from, total, subs, [&](Runtime& rt) { if (change) change(rt, rank); }, rank, &link);
+    };
+    std::thread other(one, 1);
+    one(0);
+    other.join();
+    CHECK(r[0].kv == r[1].kv && r[0].sampled == r[1].sampled && r[0].sweeps == r[1].sweeps && r[0].loans == r[1].loans);
+    CHECK(r[0].cold_reads == r[1].cold_reads && r[0].fallbacks == r[1].fallbacks);
+    return r[0];
+}
+
+void test_bits(int ranks) {
+    const auto run_all = [&](int from, int total, int subs) { return ranks == 2 ? run2(from, total, subs) : run(from, total, subs); };
     struct Case { int from, total, subs, sweeps; };
     const Case cases[] = {
         {0, 2 * kChunk, 2, 1},
@@ -1090,9 +1302,11 @@ void test_bits() {
         {1000 + 37, 1000 + 37 + 4 * kChunk, 4, 1}, // that ends inside a KV page, at an odd position
     };
     for (const Case& c : cases) {
-        const Result off = run(c.from, c.total, 0), on = run(c.from, c.total, c.subs);
-        const Result ahead = run(c.from, c.total, c.subs, {}, /*series=*/true);
-        CHECK(ahead.sampled == on.sampled && ahead.kv == on.kv && ahead.loans == on.loans && ahead.fallbacks == 0u);
+        const Result off = run_all(c.from, c.total, 0), on = run_all(c.from, c.total, c.subs);
+        if (ranks == 1) {
+            const Result ahead = run(c.from, c.total, c.subs, {}, 0, nullptr, /*series=*/true);
+            CHECK(ahead.sampled == on.sampled && ahead.kv == on.kv && ahead.loans == on.loans && ahead.fallbacks == 0u);
+        }
         CHECK(off.sampled.size() == 1u && off.sampled == on.sampled);
         CHECK(off.kv == on.kv);
         CHECK(off.loans == 0 && on.loans > 0 && on.fallbacks == 0u);
@@ -1105,11 +1319,60 @@ void test_bits() {
             reads_on  += on.cold_reads[size_t(l)];
         }
         CHECK(reads_on < reads_off);
-        std::printf("  rows %5d..%5d, %d per group: same bits, %3d -> %2d sweeps, %5d -> %5d cold experts read\n", c.from,
-                    c.total, c.subs, chunks * lm::kEncoderLayers, c.sweeps * lm::kEncoderLayers, reads_off, reads_on);
+        std::printf("  %d ranks, rows %5d..%5d, %d per group: same bits, %3d -> %2d sweeps, %5d -> %5d cold experts read\n",
+                    ranks, c.from, c.total, c.subs, chunks * lm::kEncoderLayers, c.sweeps * lm::kEncoderLayers, reads_off, reads_on);
     }
     // The comparison can fail: one other token changes the state.
-    CHECK(!(run(0, 2 * kChunk, 0).kv == run(1, 2 * kChunk + 1, 0).kv));
+    CHECK(!(run_all(0, 2 * kChunk, 0).kv == run_all(1, 2 * kChunk + 1, 0).kv));
+}
+
+// If one rank cannot take the group, both run the chunks one by one.
+void test_two_ranks_agree() {
+    const int total = 4 * kChunk;
+    const Result off = run2(0, total, 0);
+    const std::pair<const char*, std::function<void(Runtime&)>> cases[] = {
+        {"switch", [](Runtime& r) { r.tp1_lm_subs_ = 0; }},
+        {"GLP", [](Runtime& r) { r.glp_layer = 12; }},
+        {"bank", [](Runtime& r) { r.tp2_prefill_bank_slots_ = 0; }},
+        {"attention", [](Runtime& r) { r.cqsp64 = false; }},
+        {"gather", [](Runtime& r) { r.enc_cqsp64_needs_lazy_gather_ = true; }},
+        {"other slots", [](Runtime& r) { r.tp2_resident_from_carveout_[38] = true; }}, // both could, but not the same way
+    };
+    for (const auto& [name, change] : cases) {
+        for (int who = 0; who < 2; ++who) {
+            if (who == 0 && std::string(name) == "switch") continue; // then nobody asks
+            const Result r = run2(0, total, 4, [&, &fn = change](Runtime& rt, int rank) { if (rank == who) fn(rt); });
+            if (r.fallbacks != 1u || r.loans != 0) std::fprintf(stderr, "case %s\n", name);
+            CHECK(r.fallbacks == 1u && r.loans == 0 && r.kv == off.kv && r.sampled == off.sampled);
+        }
+    }
+    // Each rank with its own half of the shared expert.
+    const auto halves = [](Runtime& rt, int) { for (auto& w : rt.layers_) w.shared_replicated = false; };
+    const Result a = run2(0, total, 0, halves), b = run2(0, total, 4, halves);
+    CHECK(a.kv == b.kv && a.sampled == b.sampled && b.loans == 1 && !(a.kv == off.kv));
+
+    // A vote that fails, or a rank that cannot keep its word, ends the prefill. Nothing has started then.
+    const lm::Group g{4, kChunk, kChunk};
+    std::vector<int32_t> slots(size_t(total), 0), pos(static_cast<size_t>(total));
+    std::iota(pos.begin(), pos.end(), 0);
+    ForwardOutput out{};
+    out.lm_head_last_row_only = true;
+    for (const bool vote : {true, false}) {
+        Link link;
+        const auto one = [&](int rank) {
+            const auto own = std::make_unique<Runtime>(4, rank, &link);
+            Runtime& rt = *own;
+            rt.vote_breaks = vote;
+            rt.refuse_loan = !vote;
+            std::string err;
+            ForwardOutput o = out;
+            CHECK(!rt.forward_tokens_tp1_layer_major(slots.data(), pos.data(), pos.data(), g, nullptr, &o, &err, uint32_t(total)));
+            CHECK(!err.empty() && rt.forwards == 0 && rt.tp2_proxy_.loans == 0 && rt.votes == 1);
+        };
+        std::thread other(one, 1);
+        one(0);
+        other.join();
+    }
 }
 
 // A last chunk that leaves decoder rows to the chunk before it goes through forward_tokens_shared(), cut where the run
@@ -1213,7 +1476,9 @@ int main() {
     test_loan_plan();
     test_lending();
     test_lending_with_proxy();
-    test_bits();
+    test_bits(1);
+    test_bits(2);
+    test_two_ranks_agree();
     test_two_tails();
     test_fallbacks();
     test_failures();

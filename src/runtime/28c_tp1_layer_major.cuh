@@ -1,4 +1,4 @@
-// src/runtime/28c_tp1_layer_major.cuh — several prefill chunks per pass over the encoder experts, one offloading rank
+// src/runtime/28c_tp1_layer_major.cuh — several prefill chunks per pass over the encoder experts
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/28c_tp1_layer_major.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
@@ -10,6 +10,10 @@
 //   - layers 20..39 are forward_tokens() for one chunk after the other, handed over at the entry of layer 20.
 // A group whose last chunk is short runs in forward_tokens_shared() instead, see Group::two_tails().
 // No kernel is new and no chunk sees another row count than alone, so all bits are those of the run chunk by chunk.
+//
+// With two ranks a chunk is sequence-parallel as in forward_tokens(): each rank computes the attention and mHC of its
+// block of rows, and the experts of all rows with its half of their width. The reduce-scatter that ends the experts
+// comes first in finish_ffn().
 
 // Makes the runtime work on the buffers of one frame.
 struct Ds41Tp4Runtime::Tp1LmBind {
@@ -52,11 +56,16 @@ private:
     }
 };
 
+// Whether this rank adds the shared expert of `layer`. If every rank has all of it, only the first one does.
+bool Ds41Tp4Runtime::tp1_lm_has_shared(int layer) const noexcept {
+    return !weights_->layer(layer).shared_replicated || weights_->rank() == 0;
+}
+
 // Called by run_nvme_offload_moe_routed() behind the shared expert. d_act_fp8_ is scratch of the next attention.
 bool Ds41Tp4Runtime::tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const uint8_t* d_act_scale, int M,
                                               bool run_shared, std::string* err_out) {
-    if (!run_shared) {
-        if (err_out) *err_out = "layer-major prefill needs the shared expert on this rank";
+    if (run_shared != tp1_lm_has_shared(tp1_lm_layer_)) {
+        if (err_out) *err_out = "layer-major prefill: another rank has the shared expert than expected";
         return false;
     }
     const size_t bytes = static_cast<size_t>(M) * kHiddenSize;
@@ -83,7 +92,8 @@ std::array<uint32_t, kNumLayers> Ds41Tp4Runtime::tp1_lm_lendable(int first_lende
 int Ds41Tp4Runtime::tp1_layer_major_subchunks(int chunk_rows) const {
     if (tp1_lm_subs_ < 2 || chunk_rows <= 0 || chunk_rows > cfg_.max_batch_tokens) return 0;
     return ds41::tp1_lm::plan_largest_loan(tp1_lm_subs_, chunk_rows, tp2_pool_backing_.resident_slot_stride(),
-                                           tp1_lm_lendable(), engram_.start_prefetch_series != nullptr).frames;
+                                           tp1_lm_lendable(), weights_->world_size(),
+                                           engram_.start_prefetch_series != nullptr).frames;
 }
 
 // Why these chunks have to run one by one, null if they can share the sweeps.
@@ -92,11 +102,18 @@ const char* Ds41Tp4Runtime::tp1_lm_reject_reason(const int32_t* slot_ids, const 
                                                  uint32_t prompt_total_len) const {
     namespace lm = ds41::tp1_lm;
     const int M = group.rows();
-    if (tp1_lm_subs_ < group.count || !nvme_offload_active_) return "switched off"; // always so with more ranks
+    if (tp1_lm_subs_ < group.count || !nvme_offload_active_) return "switched off"; // always so with three or four ranks
     if (group.last_rows <= lm::kDecoderTailRows) return "last chunk too short";
     if (!ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() || tp2_prefill_bank_slots_ == 0u) return "no wave sweep";
     if (!env_flag_default_on("DS41_CED_PREFILL") || !env_flag_default_on("DS41_CED_EXACT_TRIM")) return "no exact CED";
-    if (sp_world_ok()) return "split prefill";
+    if (tp1_lm_split()) {
+        // Both chunk sizes take the split path of forward_tokens(), and nothing is left that it would gather first.
+        if (!sp_prefill_eligible_for_rows(std::min(group.chunk_rows, group.last_rows))) return "no split prefill";
+        if (!tp2_lm_cqsp64_on() || !tp2_lm_layers_ready() || enc_cqsp64_needs_lazy_gather_) return "no split attention";
+        if (!d_sub_out_bf16_ || !d_mhc_rsqrt_) return "missing scratch";
+    } else if (sp_world_ok()) {
+        return "split prefill";
+    }
     if (!ds41::cyclic4_ced::env_inline_win_prev()) return "no inline window";
     if (!cfg_.run_embed || cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers) return "partial model";
     if (op_prof_ != nullptr) return "operator profile";
@@ -144,7 +161,11 @@ struct Ds41Tp4Runtime::Tp1LmOps {
 
     ~Tp1LmOps() { (void)give_back(nullptr); }
 
-    int rows(int s) const noexcept { return group.size(s); }
+    int  rows(int s) const noexcept { return group.size(s); }
+    bool split() const noexcept { return rt.tp1_lm_split(); }
+    // The rows of chunk s whose attention and mHC streams this rank computes.
+    int own_first(int s) const noexcept { return split() ? rt.sp_first(rows(s)) : 0; }
+    int own_rows(int s) const noexcept { return split() ? rt.sp_count(rows(s)) : rows(s); }
 
     // Reads the rows of Engram layer kEngramLayers[li] for chunk s, or of the next Engram layer if s is behind the
     // last chunk. One layer of one chunk at a time, so the prefetch buffers of a single chunk are enough.
@@ -157,6 +178,8 @@ struct Ds41Tp4Runtime::Tp1LmOps {
         const int first = group.first(s);
         engram |= rt.engram_.start_prefetch_layer(kEngramLayers[li], slot_ids + first, token_ids + first,
                                                   positions + first, rows(s));
+        // The ranks exchange these rows behind the compute, as forward_tokens() has it.
+        if (split() && rt.engram_.arm_async_prefill_roce) rt.engram_.arm_async_prefill_roce(true, li == 0, li == 1);
     }
 
     // Reads the rows of both Engram layers for all chunks. False: one layer of one chunk at a time, as above.
@@ -174,9 +197,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     }
 
     // Takes the slots and lays out the frames. False: nothing has changed and the chunks can run one by one.
-    bool borrow() {
-        const auto loan = ds41::tp1_lm::plan_loan(group.count, group.chunk_rows, rt.tp2_pool_backing_.resident_slot_stride(),
-                                                  rt.tp1_lm_lendable(), rt.engram_.start_prefetch_series != nullptr);
+    bool borrow(const ds41::tp1_lm::Loan& loan) {
         if (loan.frames != group.count || !rt.tp2_proxy_.lend_resident_slots(loan.slots)) return false;
         lent = true;
         for (int s = 0; s < group.count; ++s) {
@@ -193,6 +214,8 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             f.topk   = rt.d_comp_topk_;
             f.topk_n = rt.d_comp_topk_n_;
             at(f.h4_b, ds41::tp1_lm::kH4b);
+            // The kernels count from the first row of the chunk, a frame has the rows of this rank alone.
+            if (f.h4_b != rt.d_h4_b_) f.h4_b -= static_cast<size_t>(own_first(s)) * kHcMult * kHiddenSize;
             at(f.moe_out, ds41::tp1_lm::kMoeOut);
             at(f.act_fp8, ds41::tp1_lm::kActFp8);
             at(f.act_scale, ds41::tp1_lm::kActScale);
@@ -260,24 +283,34 @@ struct Ds41Tp4Runtime::Tp1LmOps {
 
     // Step 3 of forward_single_layer_impl() for a layer above 1,024 rows, with the fusion rule of forward_tokens().
     bool finish_ffn(int s, int layer) {
-        const int M = rows(s), H = kHiddenSize;
+        const int M = rows(s), H = kHiddenSize, n = own_rows(s);
+        const auto at = static_cast<size_t>(own_first(s));
         const Tp1LmFrame& f = frames[static_cast<size_t>(s)];
         const LayerWeights& next_lw = rt.weights_->layer(layer + 1);
         const bool fused = layer != kNumEncoderLayers - 1 && !is_engram_layer(layer + 1) &&
                            next_lw.hc_attn_fn.dtype == ds41::pack::DTYPE_F32 &&
                            next_lw.attn_norm.dtype == ds41::pack::DTYPE_BF16;
-        {
-            Tp1LmBind bind(rt, f);
-            rt.d_sub_out_ = f.moe_out;
+        const FfnToNextRows v{
+            f.h4_b + at * kHcMult * H, f.hc_post + at * kHcMult, f.hc_comb + at * 16u, f.pre_mix + at * kHcMult,
+            rt.d_h4_a_ + at * kHcMult * H, rt.d_hc_mixes_ + at * 24u, rt.d_x_norm_ + at * H, rt.d_mhc_rsqrt_ + at,
+            rt.d_act_fp8_ + at * H, rt.d_act_scale_ + at * (H / 32), n, split() ? rt.sp_stride(M) : M};
+        const auto launch = [&](const auto* d_sub) {
+            constexpr bool kSp = std::is_same<decltype(d_sub), const __nv_bfloat16*>::value;
             if (fused) {
-                rt.launch_local_ffn_to_next(layer, next_lw, M, f.pre_mix, rt.d_h4_a_);
-                if (env_prefill_discard_l2()) {
-                    ds41::prefill_p15o::launch_p15o_discard_l2_range(
-                        f.moe_out, static_cast<size_t>(M) * H * sizeof(float), rt.stream_);
-                }
-            } else {
-                rt_mhc_post_update_kernel<false><<<dim3((H / 8 + 255) / 256, M), 256, 0, rt.stream_>>>(
-                    f.h4_b, f.moe_out, f.hc_post, f.hc_comb, rt.d_h4_a_, M, H);
+                rt.launch_ffn_to_next(layer, next_lw, d_sub, v);
+            } else if (n > 0) {
+                rt_mhc_post_update_kernel<kSp><<<dim3((H / 8 + 255) / 256, n), 256, 0, rt.stream_>>>(
+                    v.h4_b, d_sub, v.post, v.comb, v.h4_out, n, H);
+            }
+        };
+        if (split()) {
+            if (!rt.run_sp_block_moe_reducescatter(f.moe_out, rt.d_sub_out_bf16_, M, err_out)) return false;
+            launch(static_cast<const __nv_bfloat16*>(rt.d_sub_out_bf16_));
+        } else {
+            launch(static_cast<const float*>(f.moe_out));
+            if (fused && env_prefill_discard_l2()) {
+                ds41::prefill_p15o::launch_p15o_discard_l2_range(
+                    f.moe_out, static_cast<size_t>(M) * H * sizeof(float), rt.stream_);
             }
         }
         carry = fused ? Carry::fully_precomputed() : Carry::none();
@@ -309,10 +342,12 @@ struct Ds41Tp4Runtime::Tp1LmOps {
         } scope{rt};
         Tp1LmBind bind(rt, f);
         rt.tp1_lm_frame_  = &f;
+        rt.tp1_lm_layer_  = layer;
         rt.inline_win_p0_ = positions[first];
         if (!rt.forward_single_layer_impl(layer, slot_ids + first, token_ids + first, positions + first, M,
                                           rt.d_h4_a_, f.pre_mix, carry, /*next_lw_for_fusion=*/nullptr,
-                                          /*next_attn_carry_out=*/nullptr, err_out)) {
+                                          /*next_attn_carry_out=*/nullptr, err_out,
+                                          /*kv_source_already_written=*/false, /*sp_active=*/split())) {
             return false;
         }
         // All rows of this chunk are on their way to the GPU. The next read hides behind the attention.
@@ -336,18 +371,23 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     bool moe(int layer) {
         const int total = group.rows();
         std::array<Tp2PrefillChunk, ds41::tp1_lm::kMaxSubchunks> chunks{};
+        rt.tp2_trace('A', layer, 0, 0, total, true);
         for (int s = 0; s < group.count; ++s) {
             const Tp1LmFrame& f = frames[static_cast<size_t>(s)];
             Tp2PrefillChunk& c = chunks[static_cast<size_t>(s)];
             c.act_fp8   = f.act_fp8;
             c.act_scale = f.act_scale;
-            c.shared    = f.moe_out;
+            c.shared    = rt.tp1_lm_has_shared(layer) ? f.moe_out : nullptr;
             c.out       = f.moe_out;
             c.M         = rows(s);
             if (!bind_csr(s) || !rt.tp2_read_chunk_csr(rt.d_num_active_, c, err_out)) return false;
         }
-        return rt.run_tp2_prefill_wave_sweep(layer, rt.tp2_prestream_after(layer, total), rt.tp2_bulk_cold(layer, total),
-                                             chunks.data(), group.count, [this](int s) { return bind_csr(s); }, err_out);
+        if (!rt.run_tp2_prefill_wave_sweep(layer, rt.tp2_prestream_after(layer, total), rt.tp2_bulk_cold(layer, total),
+                                           chunks.data(), group.count, [this](int s) { return bind_csr(s); }, err_out)) {
+            return false;
+        }
+        if (layer + 1 >= rt.tp2_pf_end_layer_) rt.tp2_trace_flush();
+        return true;
     }
 
     bool decoder(int s) {
@@ -446,9 +486,23 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         if (err_out) *err_out = "Runtime faulted before layer-major prefill (fail-closed)";
         return false;
     }
-    if (const char* reason = tp1_lm_reject_reason(slot_ids, positions, group, out, prompt_total_len)) {
-        return one_by_one(reason);
+    const char* reason = tp1_lm_reject_reason(slot_ids, positions, group, out, prompt_total_len);
+    ds41::tp1_lm::Loan loan{};
+    if (reason == nullptr) {
+        loan = ds41::tp1_lm::plan_loan(group.count, group.chunk_rows, tp2_pool_backing_.resident_slot_stride(),
+                                       tp1_lm_lendable(), weights_->world_size(), engram_.start_prefetch_series != nullptr);
+        if (loan.frames != group.count) reason = "no slots to borrow";
     }
+    if (tp1_lm_split()) {
+        // The ranks must take the same way, and lend the same slots so that their caches stay equal.
+        const auto vote = cluster_vote_ranks(reason == nullptr, ds41::tp1_lm::agreement_tag(group, positions[0], loan));
+        if (!vote.transport_ok) {
+            if (err_out) *err_out = "layer-major prefill: the vote of the ranks failed";
+            return false;
+        }
+        if (reason == nullptr && !vote.accepted) reason = "another rank declined";
+    }
+    if (reason != nullptr) return one_by_one(reason);
     if (aux_stream_drain_failed_ && !rejoin_aux_stream_checked(err_out, "layer-major prefill entry")) return false;
     if ((async_ckpt_faulted_ || async_ckpt_fsm_.active) && !finish_pending_async_checkpoint(err_out)) return false;
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
@@ -469,7 +523,11 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "idle before layer-major prefill", err_out)) return false;
     }
     Tp1LmOps ops{*this, slot_ids, token_ids, positions, group, sample_params, out, prompt_total_len, err_out};
-    if (!ops.borrow()) return one_by_one("no slots to borrow");
+    if (!ops.borrow(loan)) {
+        if (!tp1_lm_split()) return one_by_one("no slots to borrow");
+        if (err_out) *err_out = "layer-major prefill: this rank cannot lend the slots it has agreed to lend";
+        return false;
+    }
 
     struct PrefillScope {
         Tp1LmOps& ops;
