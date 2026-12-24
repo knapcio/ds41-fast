@@ -1289,6 +1289,20 @@ inline bool run_worker_ack_barrier(
     return true;
 }
 
+// The pressure probe while a request runs. DS41_PEERS may be a Wi-Fi network, where one lost TCP packet holds the
+// decode step for 200 ms or more, so the ranks vote on the ring instead. `vote(ok, &all_ok)` is a vote of all ranks
+// and returns false if the transport failed. Every rank sees the same first vote, so all of them stop or go on.
+template<class VoteFn>
+inline bool run_ring_probe(bool local_ok, bool local_pressure, VoteFn&& vote, bool* any_pressure_out = nullptr) noexcept {
+    if (any_pressure_out) *any_pressure_out = false;
+    bool all_ok = false;
+    if (!vote(local_ok, &all_ok) || !all_ok) return false;
+    bool none_pressed = false;
+    if (!vote(!local_pressure, &none_pressed)) return false;
+    if (any_pressure_out) *any_pressure_out = !none_pressed;
+    return true;
+}
+
 // Teardown quarantine decision shared between Ds41KvPool::vmm_destroy_() and host tests.
 // Whenever a prior GPU fence was lost or teardown stream synchronization fails, BOTH the VMM
 // backing handles/VA AND non-VMM transfer buffers (d_page_tables_, h_page_tables_, d_slot_swa_src_,

@@ -3013,7 +3013,9 @@ public:
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), &cmd, sizeof(cmd));
         if (extra > 0u) std::memcpy(tx_cmd_buf_.data() + sizeof(hdr) + sizeof(cmd), slabs.data(), extra);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &deadline);
+        // Every op but the ring probe is answered over TCP.
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/cmd.op != kKvVmmOpProbeRing, &deadline);
     }
     const WireKvVmmCmd& last_worker_kv_vmm() const noexcept { return worker_kv_vmm_cmd_; }
     const std::vector<int32_t>& last_worker_kv_vmm_slabs() const noexcept { return worker_kv_vmm_slabs_; }

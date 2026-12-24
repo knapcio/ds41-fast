@@ -9,12 +9,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <poll.h>
 #include <sys/socket.h>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1386,6 +1388,62 @@ static void test_four_rank_protocol_real_threads_and_faults() {
     }
 }
 
+// The probe while a request runs: four ranks, two votes each.
+static void test_ring_probe_votes() {
+    struct Vote {
+        std::mutex m;
+        std::condition_variable cv;
+        int in = 0;
+        uint64_t round = 0;
+        bool acc = true;
+        bool result = true;
+        bool cast(bool yes, bool* all_yes) {
+            std::unique_lock<std::mutex> lk(m);
+            acc = acc && yes;
+            const uint64_t mine = round;
+            if (++in == 4) {
+                result = acc;
+                acc = true;
+                in = 0;
+                ++round;
+                cv.notify_all();
+            } else if (!cv.wait_for(lk, std::chrono::seconds(5), [&] { return round != mine; })) {
+                return false; // the ranks disagree on the number of votes
+            }
+            *all_yes = result;
+            return true;
+        }
+    };
+    for (int faulted = -1; faulted < 4; ++faulted) {
+        for (int pressed = 0; pressed < 16; ++pressed) {
+            Vote v;
+            bool ok[4]{}, press[4]{};
+            int votes[4]{};
+            std::thread ranks[4];
+            for (int r = 0; r < 4; ++r) {
+                ranks[r] = std::thread([&, r]() {
+                    ok[r] = run_ring_probe(
+                        r != faulted, ((pressed >> r) & 1) != 0,
+                        [&](bool yes, bool* all) { ++votes[r]; return v.cast(yes, all); }, &press[r]);
+                });
+            }
+            for (auto& t : ranks) t.join();
+            for (int r = 0; r < 4; ++r) {
+                REQ_CHECK(ok[r] == (faulted < 0));
+                REQ_CHECK(votes[r] == (faulted < 0 ? 2 : 1));
+                REQ_CHECK(press[r] == (faulted < 0 && pressed != 0));
+            }
+        }
+    }
+    // A transport that fails in either vote fails the probe.
+    for (int bad = 1; bad <= 2; ++bad) {
+        int n = 0;
+        bool press = true;
+        REQ_CHECK(!run_ring_probe(true, true, [&](bool, bool* all) { *all = true; return ++n != bad; }, &press));
+        REQ_CHECK(n == bad && !press);
+    }
+}
+
 static void test_shrink_policy_pressure_and_active_reserve() {
     const size_t pbytes[2] = {18432u, 4352u};
     const size_t gran = 2u * 1024u * 1024u;
@@ -1671,6 +1729,7 @@ int main() {
     test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
     test_four_rank_protocol_real_threads_and_faults();
+    test_ring_probe_votes();
     test_shrink_policy_pressure_and_active_reserve();
     test_teardown_quarantine_and_transfer_buffer_preservation();
     std::printf("PASS test_kv_vmm_host (%d checks)\n", g_checks);

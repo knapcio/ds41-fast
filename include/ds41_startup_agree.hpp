@@ -106,7 +106,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // and the staged window seed gathers up to 64 rows.
 // 21: the attention AllReduce has its own RSAG threshold (DS41_DECODE_RSAG_MIN_BYTES_ATTN), and three ranks use two
 // rounds there from 16 rows. An older rank would wait for a different transfer.
-inline constexpr uint64_t kStartupProtocolRev = 21ULL;
+// 22: while a request runs, the KV memory pressure probe uses the RDMA control channel and two ring votes. An older rank
+// would wait on TCP.
+inline constexpr uint64_t kStartupProtocolRev = 22ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and

@@ -94,7 +94,7 @@ void test_startup_agreement() {
         assert(vj::fold_startup_agreement(base, false, q) == base); // off: the digest of a build without the feature
         assert(seen.insert(vj::fold_startup_agreement(base, true, q)).second);
     }
-    static_assert(ds41::kStartupProtocolRev == 21ULL, "sliced vision sends nothing new between ranks");
+    static_assert(ds41::kStartupProtocolRev == 22ULL, "sliced vision sends nothing new between ranks");
 
     for (const int world : {3, 4}) {
         std::vector<ds41::StartupAgreement> ranks(static_cast<size_t>(world));

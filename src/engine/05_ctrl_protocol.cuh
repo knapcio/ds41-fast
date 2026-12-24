@@ -54,13 +54,14 @@ enum StepCmdOp : uint32_t {
 constexpr uint32_t kKvVmmOpGrow          = 1u;
 constexpr uint32_t kKvVmmOpShrink        = 2u;
 constexpr uint32_t kKvVmmOpProbe         = 3u;
+constexpr uint32_t kKvVmmOpProbeRing     = 4u; // the probe while a request runs: RDMA control + ring votes, no TCP
 // Distinct named CMD_EVICT_PARKED flags (single source of truth in ds41::ctrl):
 constexpr uint32_t kEvictFlagVmmAck       = ds41::ctrl::kEvictFlagVmmAck;
 constexpr uint32_t kEvictFlagVerifiedVote = ds41::ctrl::kEvictFlagVerifiedVote;
 constexpr uint32_t kEvictFlagValidMask    = ds41::ctrl::kEvictFlagValidMask;
 static_assert((kEvictFlagVmmAck & kEvictFlagVerifiedVote) == 0u);
 struct WireKvVmmCmd {
-    uint32_t op;         // kKvVmmOpGrow, kKvVmmOpShrink, or kKvVmmOpProbe
+    uint32_t op;         // one of kKvVmmOp*
     uint32_t n_slabs;    // number of int32_t slab IDs following on the wire
     uint32_t tx_id;      // monotonic transaction ID assigned by Rank 0
     uint32_t flags;      // reserved (0)

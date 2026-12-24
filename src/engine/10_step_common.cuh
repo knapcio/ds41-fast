@@ -2270,9 +2270,15 @@ inline bool kv_vmm_apply_sync_locked(
         return engine->cluster.vmm_recv_coord(m, deadline);
     };
 
-    if (cmd.op == kKvVmmOpProbe) {
+    if (cmd.op == kKvVmmOpProbe || cmd.op == kKvVmmOpProbeRing) {
         bool worker_press = false;
-        const bool ok = is_coord
+        // Ring votes do not wait for a draft that is already queued. Rank 0 asks about the workers only.
+        const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
+            return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
+        };
+        const bool ok = cmd.op == kKvVmmOpProbeRing
+            ? ds41::kv_vmm::run_ring_probe(!already_faulted, !is_coord && local_press != 0u, vote, &worker_press)
+            : is_coord
             ? ds41::kv_vmm::run_coord_ack_barrier(
                   cmd.tx_id, n_workers, !already_faulted, local_press, send_w, recv_w, &worker_press)
             : ds41::kv_vmm::run_worker_ack_barrier(
@@ -2566,8 +2572,8 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     }
 
     // Periodically poll workers' MemAvailable pressure (every 2s when idle, 10s when active)
-    // so a worker experiencing memory pressure triggers emergency shrink without inserting frequent
-    // TCP barriers into active decode.
+    // so a worker experiencing memory pressure triggers emergency shrink. The active probe stays off
+    // TCP: over Wi-Fi a lost packet would stall the decode step.
     const int64_t probe_interval_ms = idle ? 2000 : 10000;
     if (engine->cluster.is_active() && !local_pressure &&
         pool.vmm_state().mapped_slabs() > 1 && probe_has_reclaimable &&
@@ -2577,7 +2583,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         auto& empty_slabs = engine->kv_vmm_scratch_slabs;
         empty_slabs.clear();
         WireKvVmmCmd pcmd{};
-        pcmd.op = kKvVmmOpProbe;
+        pcmd.op = idle ? kKvVmmOpProbe : kKvVmmOpProbeRing;
         pcmd.n_slabs = 0u;
         pcmd.tx_id = engine->alloc_kv_vmm_tx_id();
         pcmd.flags = 0u;
