@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.19.0 — unreleased
+
+### Fixes (one and two Sparks with NVMe offload)
+
+- `DS41_TP2_AVG_CAP=auto` on two Sparks: the ranks now agree on a slot count that fits on both. The smaller of the two own counts could need more RAM on the other rank, because fewer slots can fill the display carve-out worse. Update both nodes together.
+- The 4-way Engram row cache no longer grows past the RAM that the safety floor leaves, and below 64 MiB the sharded cache is used instead. The startup log shows the final size.
+- With two or more active requests, a step plan without drafts now lets one request draft one token every 16 steps, so speculation comes back when drafts are accepted again.
+- `DS41_TP2_POOL_MODE=host_numa`: a read-ahead that never completes stops the request before its bytes are copied, with the drive's own fault code. On one Spark the staging ring is limited to the 56 slots of 18 MiB that one registered buffer holds.
+
 ## v0.18.0 — 2026-12-23
 
 Promotes five Wave-9 switchless-ring performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), raising **TP=4 Switchless Ring** to **SparkIndex 2.3 = `95.5` (`#1 Unchanged` / `#2 Overall`, `194.77 tok/s` structured `#1 Overall`, `0` `packet_seq_err`, no switch)**. Adds simultaneous stock + Weightless GLP dual-model serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves all 20+ open formal-verification audit issues `#14–#34`.

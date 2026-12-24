@@ -2491,22 +2491,21 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
     uint32_t total_slots = 0u;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
-        total_slots = tp2_stage_a::solve_auto_total_slots(
+        const tp2_stage_a::AutoSlotBudget own_budget{
             avail_mib, min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
-            offload_spec.min_layer_cap, default_avg_cap, cap_profile);
+            tp2_stage_a::kDefaultAutoHeadroomMiB, offload_spec.min_layer_cap, default_avg_cap};
+        std::array<tp2_stage_a::AutoSlotBudget, kWorldSize> budgets{};
+        budgets[0]       = own_budget;
+        int budget_ranks = 1;
         if (weights_->world_size() > 1 && comm_.allgather_host_small) {
-            const uint64_t local_total = total_slots;
-            std::array<uint64_t, kWorldSize> peer_totals{};
-            if (!comm_.allgather_host_small(&local_total, peer_totals.data(), sizeof(uint64_t), comm_seq_++)) {
+            budget_ranks = weights_->world_size();
+            if (!comm_.allgather_host_small(&own_budget, budgets.data(), sizeof(own_budget), comm_seq_++)) {
                 if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto cross-rank consensus allgather failed";
                 return false;
             }
-            for (int r = 0; r < weights_->world_size(); ++r) {
-                total_slots = static_cast<uint32_t>(
-                    std::min<uint64_t>(total_slots, peer_totals[static_cast<size_t>(r)]));
-            }
         }
+        total_slots = tp2_stage_a::solve_common_auto_total_slots(budgets.data(), budget_ranks, cap_profile);
         if (total_slots < ds41::tp2::kNumLayers) {
             if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto: not enough free RAM for one resident expert per layer";
             return false;

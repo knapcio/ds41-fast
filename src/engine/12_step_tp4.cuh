@@ -2436,10 +2436,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // enforcing `M * 6 <= min_layer_cap`. 100% deterministic on rank 0 -> broadcast via `slot_k_caps`.
         bool knapsack_applied = false;
         uint32_t tp2_planned_rows = tp2_k_dec.verify_rows_m;
+        std::vector<ds41::tp2::KnapsackStreamInput> ks_in;
         if (tp2_gov_step && active_decode >= 2 && engine->tp2_dynamic_k.knapsack_enabled() &&
             !binv_exact_bv_step && !copy_only_step) {
             const auto& cf_cfg = engine->tp2_dynamic_k.copy_first_cfg();
-            std::vector<ds41::tp2::KnapsackStreamInput> ks_in(elig_ids.size());
+            ks_in.resize(elig_ids.size());
             for (size_t idx = 0u; idx < elig_ids.size(); ++idx) {
                 const auto& r = engine->reqs.at(elig_ids[idx]);
                 bool has_copy_cand = false;
@@ -2581,6 +2582,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (cap > max_spec_k_cap) max_spec_k_cap = cap;
                 }
             }
+        }
+
+        // The knapsack and the row limits above are final here. A probe takes one more row inside `verify_limit`.
+        int tp2_probe_idx = -1;
+        if (knapsack_applied) {
+            for (size_t idx = 0u; idx < ks_in.size(); ++idx) {
+                const auto& r = engine->reqs.at(elig_ids[idx]);
+                const int room = std::min(max_model_len - 1 - r.next_pos, r.params.max_tokens - r.generated - 1);
+                ks_in[idx].max_k = std::min(ks_in[idx].max_k, static_cast<uint32_t>(std::max(0, room)));
+            }
+            tp2_probe_idx = engine->tp2_dynamic_k.reserve_probe_row(
+                ks_in.data(), slot_k_caps.data(), slot_k_caps.size(), verify_limit);
+            if (tp2_probe_idx >= 0) max_spec_k_cap = 1;
         }
 
         // Pass 11D/12G/15B/15L/15P/19A: Per-slot pre-draft Adaptive-K planning
@@ -4546,7 +4560,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 // Pass 17H.1: Enforce pruned_ks / k_lead_cap on BOTH neural AND copy-draft slots
                 // so copy-draft front-runners cannot leapfrog stragglers or blow row budget!
+                // The K=0 probe keeps its one row, whatever the token: it is there to measure the acceptance.
                 for (size_t i = 0; i < dec_slots.size(); ++i) {
+                    if (tp2_probe_idx >= 0 && dec_slots[i].req_id == elig_ids[static_cast<size_t>(tp2_probe_idx)]) {
+                        pruned_ks[i] = std::max(pruned_ks[i], 1);
+                    }
                     if (dec_slots[i].k_slot > 0 &&
                         (dec_slots[i].neural_idx >= 0 || dec_slots[i].used_copy_draft)) {
                         dec_slots[i].k_slot = std::min(dec_slots[i].k_slot, pruned_ks[i]);

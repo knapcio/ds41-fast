@@ -120,6 +120,7 @@ public:
         steps_since_drop_    = cfg_.step_up_cooldown_steps;
         steps_since_draft_   = 0u;
         k0_probe_            = false;
+        probe_from_id_       = 0ULL;
         total_steps_         = 0ULL;
         total_lookups_       = 0ULL;
         total_misses_        = 0ULL;
@@ -163,6 +164,7 @@ public:
         } else if (steps_since_draft_ < 1000000u) {
             ++steps_since_draft_;
         }
+        if (k0_probe_ && step_accepted_draft == 0u) ++probe_from_id_;
         k0_probe_ = false;
 
         if (step_lookups > 0ULL) {
@@ -490,6 +492,31 @@ public:
         return alloc.allocate(streams, n_streams, p_cold_ewma_);
     }
 
+    // The K=0 probe for a knapsack plan. The knapsack prices each request by its own acceptance, which only drafts
+    // refresh, so a plan without drafts would repeat for good. When the last draft is `k0_probe_steps` steps old, one
+    // request drafts one token. As long as its probes are accepted the same request goes on, so that it soon leaves
+    // K=0; otherwise the next id takes over. Raises that entry of `slot_k` to 1 and returns its index, or returns -1.
+    // `streams[i].max_k` must respect the context and the token limit of the request. Uses only committed state, so
+    // every rank decides alike and the sampled distribution does not change.
+    int reserve_probe_row(const KnapsackStreamInput* streams, int* slot_k, size_t n, int verify_limit) noexcept {
+        if (cfg_.k0_probe_steps == 0u || steps_since_draft_ + 1u < cfg_.k0_probe_steps) return -1;
+        if (n == 0u || verify_limit < 0 || n >= static_cast<size_t>(verify_limit)) return -1;
+        int best = -1;
+        for (size_t i = 0u; i < n; ++i) {
+            if (slot_k[i] > 0) return -1; // The plan drafts already
+            // Cyclic order of the ids from `probe_from_id_` on (unsigned difference).
+            if (streams[i].max_k > 0u &&
+                (best < 0 || streams[i].request_id - probe_from_id_ < streams[best].request_id - probe_from_id_)) {
+                best = static_cast<int>(i);
+            }
+        }
+        if (best < 0) return -1;
+        slot_k[best]   = 1;
+        probe_from_id_ = streams[best].request_id;
+        k0_probe_      = true; // observe_step() starts the wait again even if the drafter proposes nothing
+        return best;
+    }
+
     void set_knapsack_enabled(bool on) noexcept { knapsack_enabled_ = on; }
     bool knapsack_enabled() const noexcept { return knapsack_enabled_; }
 
@@ -516,6 +543,10 @@ public:
         h = detail::fnv_mix_u32(h, last_chosen_k_);
         h = detail::fnv_mix_u32(h, steps_since_drop_);
         h = detail::fnv_mix_u32(h, steps_since_draft_);
+        h = detail::fnv_mix_u32(h, cfg_.k0_probe_steps);
+        h = detail::fnv_mix_u32(h, (k0_probe_ ? 1u : 0u) | (has_observed_misses_ ? 2u : 0u) |
+                                       (knapsack_enabled_ ? 4u : 0u));
+        h = detail::fnv_mix_u64(h, probe_from_id_);
         h = detail::fnv_mix_u64(h, total_steps_);
         h = detail::fnv_mix_u64(h, total_lookups_);
         h = detail::fnv_mix_u64(h, total_misses_);
@@ -538,6 +569,7 @@ private:
     uint32_t       steps_since_drop_    = 0u;
     uint32_t       steps_since_draft_   = 0u;
     bool           k0_probe_            = false;
+    uint64_t       probe_from_id_       = 0ULL; // First candidate of the next probe among concurrent requests
     uint64_t       total_steps_         = 0ULL;
     uint64_t       total_lookups_       = 0ULL;
     uint64_t       total_misses_        = 0ULL;
