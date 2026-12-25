@@ -123,7 +123,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 - **Start of the cluster (two to four Sparks, found and reported by Christopher Owen / `@christopherowen`):**
   - A foreign or silent connection to a port of `DS41_PEERS` no longer blocks or breaks the start. The port stays open until the right rank has greeted, and every wait has a limit and says in the log which rank it is waiting for. The limit behind the RDMA links follows `DS41_RDMA_SETUP_TIMEOUT_MS`. A rank that is lost while the ranks compare their settings ends the start on the others too. A port of rank 0 that leaves no room for the ports above it is refused.
   - All ranks use the smallest prompt chunk that fits any of them. Before, each one chose its size from its own free memory, and the start failed if two differed.
-  - A rank pack with other weights than those of the other ranks is refused, also where only the weights differ that every rank keeps whole.
+  - A rank pack with other weights than those of the other ranks is refused, also where only the weights differ that every rank keeps whole. So is a pack made with other packer options, such as `--replicate-shared` on one rank only.
 
 ### Diagnostics
 
