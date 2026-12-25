@@ -30,7 +30,8 @@ inline bool enabled_from_env() noexcept { return enabled(std::getenv("DS41_PREFI
 // One rank: about 0.25 ms per row, 5 s for the experts of L0..L19 and 4 s for those of L20..L39.
 inline constexpr int64_t kEncoderPass = 20000;
 inline constexpr int64_t kDecoderPass = 16000;
-// What a reuse has to save, about one second. Prompts often arrive together, and only cold ones share a pass.
+// What the replay of a shared beginning has to save, about one second: new conversations often arrive together, and only cold
+// ones share a pass. The next turn of a conversation needs no margin: equal cost is enough, and fewer rows read fewer experts.
 inline constexpr int64_t kMargin = 4096;
 
 struct Passes {
@@ -50,6 +51,14 @@ struct Passes {
         else blocked = true;
     }
 };
+
+// The same for one request. With a grammar its chunks run one by one, so its cached prefix always pays. An internal request
+// (DS41_PREFIX_SPLIT) shares no pass with other prompts.
+inline Passes for_request(Passes p, bool grammar, bool internal) noexcept {
+    if (grammar) return {};
+    if (internal) p.prompts = 0;
+    return p;
+}
 
 // Passes over the encoder experts for `rows` rows in the chunks of the scheduler. Only full ones go together.
 inline int64_t encoder_passes(int64_t rows, const Passes& p) noexcept {
@@ -88,10 +97,10 @@ inline int64_t cold_cost(int64_t rows, const Passes& p) noexcept {
 }
 
 // `prompt` tokens, the first `start` of them cached. `first`: rows of the next chunk if it has to end on a cold chunk
-// boundary, else 0.
-inline bool pays(int32_t prompt, int32_t start, int32_t first, const Passes& p) noexcept {
+// boundary, else 0. `margin`: kMargin, or 0 behind a checkpoint.
+inline bool pays(int32_t prompt, int32_t start, int32_t first, const Passes& p, int64_t margin = kMargin) noexcept {
     if (!p.shared() || start <= 0 || start >= prompt) return true;
-    return cost(static_cast<int64_t>(prompt) - start, first, p) + kMargin <= cold_cost(prompt, p);
+    return cost(static_cast<int64_t>(prompt) - start, first, p) + margin <= cold_cost(prompt, p);
 }
 
 } // namespace ds41::reuse_cost

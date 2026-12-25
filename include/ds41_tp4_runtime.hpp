@@ -1699,6 +1699,16 @@ public:
         }
         return false;
     }
+    bool slots_share_pages(int a, int b) const noexcept {
+        if (a < 0 || a >= max_slots_ || b < 0 || b >= max_slots_) return false;
+        for (int src = 0; src < kNumKvSources; ++src) {
+            if (ds41::prefix_resume::share_a_page(host_page_tables_[static_cast<size_t>(a)][src],
+                                                  host_page_tables_[static_cast<size_t>(b)][src], page_shares_)) {
+                return true;
+            }
+        }
+        return false;
+    }
     // Per-slot write redirect: while armed for `slot_id`, run_kv_source_write sets that slot's
     // page-table entries for [replay_start, keep_len) to the -1 sentinel around each write. Every
     // writer variant already skips entries whose physical page is < 0, so the stores are

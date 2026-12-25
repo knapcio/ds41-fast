@@ -218,7 +218,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
-                             DS41_CAP_PER_REQ_GLP |
+                             DS41_CAP_PER_REQ_GLP | DS41_CAP_REQ_FLAG_GRAMMAR |
                              DS41_CAP_GRAMMAR_MASK |
                              (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL);

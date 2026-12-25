@@ -1652,7 +1652,9 @@ inline ds41::prefix_resume::Plan plan_l20_resume_locked(
 
 // Prefix-cache outcome counters of one request, once its reuse is final: at admission, or for a
 // held request (DS41_PREFIX_INFLIGHT_SHARE) when it leaves the hold.
-inline void note_prefix_outcome_locked(ds41_engine_t* engine, const ActiveReq& r) noexcept {
+inline void note_prefix_outcome_locked(ds41_engine_t* engine, ActiveReq& r) noexcept {
+    if (r.prefix_outcome_noted) return; // a queued prompt that began to wait for a shared beginning (DS41_PREFIX_SPLIT)
+    r.prefix_outcome_noted = true;
     auto& ps = engine->prefix_stats;
     switch (r.prefix_kind) {
         case DS41_PREFIX_KIND_EXACT:  ps.exact_hits++; break;
@@ -1756,10 +1758,15 @@ inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine
     return p;
 }
 
+// The same as the request itself sees it.
+inline ds41::reuse_cost::Passes expert_passes_for_locked(const ds41_engine_t* engine, const ActiveReq& r) {
+    return ds41::reuse_cost::for_request(expert_passes_locked(engine), r.grammar.active(), r.split_key != 0ULL);
+}
+
 // Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
 inline bool reuse_pays(uint64_t request_id, int32_t P, const char* what, int32_t start, int32_t first_chunk,
-                       const ds41::reuse_cost::Passes& passes) {
-    if (ds41::reuse_cost::pays(P, start, first_chunk, passes)) return true;
+                       const ds41::reuse_cost::Passes& passes, int64_t margin = ds41::reuse_cost::kMargin) {
+    if (ds41::reuse_cost::pays(P, start, first_chunk, passes, margin)) return true;
     std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
                  static_cast<unsigned long long>(request_id), P, what, start, passes.waiting);
     return false;
@@ -1857,7 +1864,8 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     }
     // The leader may have left without the prefix that made the wait worth it.
     if (c.action != pr::InflightAction::kNone && !r.has_vision && r.images.empty() &&
-        !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk, expert_passes_locked(engine))) {
+        !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk,
+                    expert_passes_for_locked(engine, r))) {
         c = pr::InflightChoice{};
     }
     return c;
@@ -1893,6 +1901,32 @@ inline std::vector<ds41::prefix_split::Leader> split_leaders_locked(const ds41_e
     return out;
 }
 
+inline ds41::prefix_resume::InflightChoice split_hold_choice(const ds41::prefix_split::Leader& l) noexcept {
+    ds41::prefix_resume::InflightChoice c{ds41::prefix_resume::InflightAction::kHold, {}, l.slot_id, l.request_id, l.serial, l.prefill_done, true};
+    c.plan.keep_len = c.plan.replay_start = c.plan.lcp = l.len;
+    return c;
+}
+
+// Prompts that were queued before anybody shared their beginning wait for the new internal request too, if they have not
+// computed a row yet. Several conversations often start at once, and the first one would compute the beginning a second time.
+inline void hold_queued_prompts_locked(ds41_engine_t* engine, uint64_t leader_id) {
+    namespace ps = ds41::prefix_split;
+    const int32_t min_len = ps::kCheckpointMinTokens;
+    for (auto& [id, q] : engine->reqs) {
+        if (!waits_for_prefill(q) || q.prefill_done != 0 || q.split_key != 0ULL || q.has_vision || !q.images.empty() ||
+            engine->slice.suspended_part(id) != nullptr) {
+            continue;
+        }
+        const int32_t P = static_cast<int32_t>(q.prompt.size());
+        const auto leaders = split_leaders_locked(engine, q.cache_ns_id, q.cache_salt_id);
+        const int best = ps::pick_leader(leaders, q.prompt.data(), P, 0, min_len, expert_passes_for_locked(engine, q).shared());
+        if (best < 0 || leaders[static_cast<size_t>(best)].request_id != leader_id) continue;
+        const auto& l = leaders[static_cast<size_t>(best)];
+        if (!ps::continuation_allowed(l.len, P, engine->max_prefill_chunk, prefix_dispatch_thresholds(engine, q.glp_active))) continue;
+        hold_for_leader_locked(q, id, split_hold_choice(l));
+    }
+}
+
 // Does a live request still wait for the internal request with this serial?
 inline bool split_awaited_locked(const ds41_engine_t* engine, uint64_t serial) noexcept {
     return std::any_of(engine->reqs.begin(), engine->reqs.end(), [serial](const auto& kv) {
@@ -1902,8 +1936,8 @@ inline bool split_awaited_locked(const ds41_engine_t* engine, uint64_t serial) n
 }
 
 // What a request that starts from the parked checkpoint `donor` records about it. A shared beginning is no part of the
-// conversation: without tokens the link joins no lineage (DS41_PREFIX_CHAIN_MAX) and gives no discount. It still names
-// the donor, which goes when its child has a numerical fault.
+// conversation: without tokens the link joins no lineage (DS41_PREFIX_CHAIN_MAX) and gives no discount. Who holds its
+// pages is a question for the page tables (Ds41KvPool::slots_share_pages), as after a numerical fault.
 inline ds41::ParkedSlotPrefixManager::ShareLink share_link_of_locked(ds41_engine_t* engine, int32_t donor, int32_t hit_len) {
     const uint64_t key = engine->parked_mgr.split_key(donor);
     if (key != 0ULL) engine->split_ledger.used(key);

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <utility>
 #include <vector>
 
 #define REQUIRE(cond)                                                                \
@@ -56,7 +57,6 @@ static void test_switch() {
     REQUIRE(ps::enabled_from_env(1) && ps::enabled_from_env(2));
     REQUIRE(!ps::enabled_from_env(3) && !ps::enabled_from_env(4) && !ps::enabled_from_env(0));
     unsetenv("DS41_PREFIX_SPLIT");
-    for (int w = 1; w <= 2; ++w) REQUIRE(ps::min_tokens(w) >= ps::kCheckpointMinTokens);
 }
 
 static void test_cut_point() {
@@ -228,6 +228,85 @@ static void test_ledger() {
     REQUIRE(l.size() == ps::Ledger::kMaxEntries && l.ask(1) && !l.ask(1000));
 }
 
+// A client's submit beside internal requests: no failure leaves its helper behind, and no more of them go than it takes.
+static void test_submit_beside() {
+    enum St { ok, full, no_memory, invalid, fatal };
+    struct World {
+        std::vector<uint64_t> in;     // internal requests that hold a slot, newest last
+        std::vector<uint64_t> waited; // somebody waits for these
+        int free = 0;                 // slots
+        int tries = 0;
+        std::vector<uint64_t> gone;
+    };
+    const auto world = [](std::vector<uint64_t> in, std::vector<uint64_t> waited, int free) {
+        World w;
+        w.in = std::move(in);
+        w.waited = std::move(waited);
+        w.free = free;
+        return w;
+    };
+    const auto run = [](World& w, uint64_t helper, auto&& result) {
+        return ps::submit_beside(helper, ok, full, no_memory, [&] { ++w.tries; return result(w); },
+            [&](uint64_t id, bool idle) {
+                const auto it = std::find(w.in.begin(), w.in.end(), id);
+                if (it == w.in.end()) return false;
+                if (idle && std::count(w.waited.begin(), w.waited.end(), id) != 0) return false;
+                w.in.erase(it);
+                w.gone.push_back(id);
+                ++w.free;
+                return true;
+            },
+            [&]() -> uint64_t { return w.in.empty() ? 0u : w.in.back(); });
+    };
+    const auto needs = [](int slots) { return [slots](World& w) { return w.free >= slots ? ok : full; }; };
+    using Ids = std::vector<uint64_t>;
+
+    World a = world({1, 2, 3}, {}, 1);
+    REQUIRE(run(a, 3, needs(1)) == ok && a.gone.empty() && a.tries == 1);
+    // The table is full: one goes, the own one first, and the others stay.
+    World b = world({1, 2, 3}, {1, 2, 3}, 0);
+    REQUIRE(run(b, 2, needs(1)) == ok && b.gone == Ids{2} && b.in == (Ids{1, 3}));
+    World c = world({1, 2, 3}, {}, 0);
+    REQUIRE(run(c, 0, needs(1)) == ok && c.gone == Ids{3});
+    World d = world({1, 2, 3}, {}, 0);
+    REQUIRE(run(d, 1, needs(2)) == ok && d.gone == (Ids{1, 3}) && d.in == Ids{2});
+    World e = world({1, 2}, {}, 0); // it does not fit at all
+    REQUIRE(run(e, 1, needs(9)) == full && e.in.empty() && e.tries == 3);
+
+    // The client is refused for good: its helper leaves, unless another request waits for it. Nothing else is touched.
+    for (const St bad : {invalid, fatal}) {
+        World f = world({1, 2}, {1}, 4);
+        REQUIRE(run(f, 2, [&](World&) { return bad; }) == bad && f.gone == Ids{2} && f.tries == 1);
+        World g = world({1, 2}, {2}, 4);
+        REQUIRE(run(g, 2, [&](World&) { return bad; }) == bad && g.gone.empty() && g.tries == 1);
+        World h = world({1, 2}, {}, 4);
+        REQUIRE(run(h, 0, [&](World&) { return bad; }) == bad && h.gone.empty() && h.tries == 1);
+    }
+    // No memory: once more without the helper, and only then the refusal. Without a helper it is refused at once.
+    World m = world({1, 2}, {2}, 4);
+    REQUIRE(run(m, 2, [](World& w) { return w.in.size() < 2 ? ok : no_memory; }) == ok && m.gone == Ids{2} && m.tries == 2);
+    World n = world({1, 2}, {}, 4);
+    REQUIRE(run(n, 2, [](World&) { return no_memory; }) == no_memory && n.gone == Ids{2} && n.tries == 2);
+    World o = world({1, 2}, {}, 4);
+    REQUIRE(run(o, 0, [](World&) { return no_memory; }) == no_memory && o.gone.empty() && o.tries == 1);
+
+    // Any order of answers: it ends, and a refused client never leaves an own helper that nobody waits for.
+    std::mt19937 rng(5);
+    for (int i = 0; i < 50000; ++i) {
+        World w;
+        const int k = static_cast<int>(rng() % 6u);
+        for (int j = 1; j <= k; ++j) {
+            w.in.push_back(static_cast<uint64_t>(j));
+            if (rng() % 2u) w.waited.push_back(static_cast<uint64_t>(j));
+        }
+        const uint64_t helper = k > 0 ? rng() % static_cast<uint32_t>(k + 1) : 0u;
+        const St st = run(w, helper, [&](World&) { return static_cast<St>(rng() % 5u); });
+        REQUIRE(w.tries <= k + 2);
+        const bool stays = std::count(w.in.begin(), w.in.end(), helper) != 0;
+        REQUIRE(st == ok || helper == 0 || !stays || std::count(w.waited.begin(), w.waited.end(), helper) != 0);
+    }
+}
+
 int main() {
     test_switch();
     test_cut_point();
@@ -237,6 +316,7 @@ int main() {
     test_leader();
     test_park_and_reuse();
     test_ledger();
+    test_submit_beside();
     std::printf("test_prefix_split_host: PASS\n");
     return 0;
 }

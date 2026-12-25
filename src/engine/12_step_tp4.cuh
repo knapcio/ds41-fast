@@ -160,12 +160,28 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             if (q.live_donor_serial == serial) q.live_donor_parked = {slot, engine->parked_mgr.parked_serial(slot), 0};
         }
     }
+    // DS41_PREFIX_SPLIT: conversations with one shared beginning hold the same KV pages without being one lineage, and a next
+    // turn that took over its slot has no link at all. So the page tables tell who else may have read a suspect page.
+    // Parked ones go. Running ones serve nobody else and never park.
+    std::vector<int32_t> page_sharers;
+    if (numerical_fault && engine->prefix_split_enabled) {
+        const auto& pool = engine->tp4_runtime.kv_pool();
+        for (int32_t s = 0; s < static_cast<int32_t>(engine->slot_history.size()); ++s) {
+            if (s != slot && engine->parked_mgr.is_parked(s) && pool.slots_share_pages(slot, s)) page_sharers.push_back(s);
+        }
+        for (auto& [other_id, q] : engine->reqs) {
+            if (other_id != id && pool.slots_share_pages(slot, q.slot_id)) q.resume_no_park = true;
+        }
+    }
     if (it->second.inflight_hold.active()) note_prefix_outcome_locked(engine, it->second); // cancelled while held
     engine->reqs.erase(it);
     for (const int32_t donor : {suspect_donor, suspect_live_donor}) {
         for (const int32_t s : engine->parked_mgr.lineage(donor)) { // empty if the first donor's walk got it
             if (!evict_parked_slot_lockstep_locked(engine, s)) return DS41_ERR_INTERNAL;
         }
+    }
+    for (const int32_t s : page_sharers) {
+        if (engine->parked_mgr.is_parked(s) && !evict_parked_slot_lockstep_locked(engine, s)) return DS41_ERR_INTERNAL;
     }
     if (parked_ok && !enforce_parked_limits_locked(engine, slot)) {
         if (fp) {
@@ -658,6 +674,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
             if (!h.active() || h.leader_id != id || h.leader_serial != r.admit_serial || !prefill_unfinished(held)) continue;
+            // A shared beginning stands where the first request that waits for it stood.
+            if (h.split) item.arrival = std::min(item.arrival, held.admit_serial);
             const int32_t left = h.rows_left(r.prefill_done);
             if (item.unblock_tokens == 0 || left < item.unblock_tokens) item.unblock_tokens = left;
         }

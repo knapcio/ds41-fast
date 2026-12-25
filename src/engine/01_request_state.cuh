@@ -115,6 +115,7 @@ struct ActiveReq {
     // prompt positions that were not prefilled again.
     uint32_t prefix_kind = 0u;
     int32_t prefix_reused = 0;
+    bool prefix_outcome_noted = false; // counted in the metrics, once per request
     // Pages shared with a parked donor (resume child or DS41_PREFIX_SHARE child): passed to
     // park_slot so the shared prefix is counted once in the parked-token budget.
     ds41::ParkedSlotPrefixManager::ShareLink share_link{};
