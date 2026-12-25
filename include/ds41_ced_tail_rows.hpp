@@ -17,7 +17,8 @@ namespace ds41::ced_tail {
 //   2  the experts of the next layer are guessed only from rows that it computes
 //   4  two nodes: a cut sends only the rows that change their node
 enum : int { kExperts = 1, kGuess = 2, kReshard = 4, kAll = 7 };
-inline constexpr int kDefaultMask = 0;
+// On with two nodes. One node would only guess from fewer rows, which is not measured there.
+inline constexpr int default_mask(int world) noexcept { return world == 2 ? kAll : 0; }
 
 // Three and four nodes keep their schedule. The ranks compare the value at startup: with different lists of rows they
 // would wait for different experts. `shared_pass`: this chunk goes through the layers together with chunks of other
@@ -26,9 +27,9 @@ inline constexpr int kDefaultMask = 0;
 inline int mask_from_env(int world, bool shared_pass = false) noexcept {
     if (world > 2 || (world == 2 && shared_pass)) return 0;
     const char* const raw = std::getenv("DS41_CED_TAIL_ROWS");
-    if (!raw || raw[0] == '\0') return kDefaultMask;
+    if (!raw || raw[0] == '\0') return default_mask(world);
     const int v = std::atoi(raw);
-    return v < 0 || v > kAll ? kDefaultMask : v;
+    return v < 0 || v > kAll ? default_mask(world) : v;
 }
 
 // Rows at the end of a chunk that the experts of a layer have to compute, and those of the layer behind it.

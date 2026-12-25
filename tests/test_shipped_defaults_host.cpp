@@ -500,10 +500,10 @@ std::vector<Row> table() {
         {"DS41_PREFILL_SHARED_BEHIND_AG", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_shared_behind_ag()); }},
         {"DS41_PREFILL_MHC_BEHIND_RS", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_mhc_behind_rs()); }},
         {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
-             // One and two nodes only.
+             // On at two nodes only.
              using ds41::ced_tail::mask_from_env;
-             return mask_from_env(3) == 0 && mask_from_env(4) == 0 && mask_from_env(1) == mask_from_env(2)
-                        ? n(mask_from_env(2)) : std::string("other"); }},
+             return mask_from_env(2) == 7 && mask_from_env(3) == 0 && mask_from_env(4) == 0
+                        ? n(mask_from_env(1)) : std::string("other"); }},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},

@@ -133,14 +133,14 @@ void test_reshard() {
 
 void test_env() {
     CHECK(unsetenv("DS41_CED_TAIL_ROWS") == 0);
-    CHECK(ct::mask_from_env(1) == ct::kDefaultMask && ct::mask_from_env(2) == ct::kDefaultMask);
+    CHECK(ct::mask_from_env(1) == 0 && ct::mask_from_env(2) == ct::kAll && ct::mask_from_env(2, true) == 0);
     CHECK(ct::mask_from_env(3) == 0 && ct::mask_from_env(4) == 0);
     for (int v = -1; v <= 9; ++v) {
         CHECK(setenv("DS41_CED_TAIL_ROWS", std::to_string(v).c_str(), 1) == 0);
-        const int want = v < 0 || v > ct::kAll ? ct::kDefaultMask : v;
-        CHECK(ct::mask_from_env(1) == want && ct::mask_from_env(2) == want);
+        const bool ok = v >= 0 && v <= ct::kAll;
+        CHECK(ct::mask_from_env(1) == (ok ? v : 0) && ct::mask_from_env(2) == (ok ? v : ct::kAll));
         CHECK(ct::mask_from_env(3) == 0 && ct::mask_from_env(4) == 0); // three and four nodes never change
-        CHECK(ct::mask_from_env(2, true) == 0 && ct::mask_from_env(1, true) == want); // DS41_PREFILL_SHARED
+        CHECK(ct::mask_from_env(2, true) == 0 && ct::mask_from_env(1, true) == ct::mask_from_env(1)); // DS41_PREFILL_SHARED
     }
     CHECK(unsetenv("DS41_CED_TAIL_ROWS") == 0);
 }
