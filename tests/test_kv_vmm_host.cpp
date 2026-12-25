@@ -577,6 +577,13 @@ static void test_slow_growth_ends_and_keeps_nothing() {
         GrowNodes c{{{2}}}; SlowGrows g;
         REQ_CHECK(c.ensure(g, 10, 0, 2) == Ensure::kOk && c.tries == 11 && c.free == 10 && c.nothing_kept());
     }
+    { // A shared beginning takes 84 s for two slabs, with 14 slow tries. Its request needs two more, which map at once,
+      // but not with two on top: that would take the rest of the time.
+        GrowNodes c{{{3}}}; SlowGrows g; c.over = milliseconds(1000);
+        REQ_CHECK(c.ensure(g, 20, 0, 2) == Ensure::kOk && c.tries == 15 && c.clock > milliseconds(84000));
+        c.free = 0; c.nodes[0].per_try = 44; g = g.next_request();
+        REQ_CHECK(c.ensure(g, 20, 0, 2) == Ensure::kOk && c.tries == 16 && c.in_time());
+    }
     { // Progress that would take 200 tries.
         GrowNodes c{{{1}}}; SlowGrows g;
         REQ_CHECK(c.ensure(g, 90, 10, 2) == Ensure::kShort && c.in_time() && c.clock > kMaxGrowWait * 9 / 10);

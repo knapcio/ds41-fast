@@ -3876,7 +3876,7 @@ static ds41_status_t submit_text(
     ds41::kv_vmm::SlowGrows grows;
     if (engine && engine->prefix_split_enabled) {
         submit_shared_beginning(engine, params, prompt_tokens, prompt_len, opts, grows);
-        grows = {grows.spent}; // both requests together get the time of one
+        grows = grows.next_request(); // both together get the time of one
     }
     return submit_for_client(engine, params, [&] {
         return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens, &grows);

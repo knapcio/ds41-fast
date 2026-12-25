@@ -40,6 +40,14 @@ struct SlowGrows {
     int      too_many = INT_MAX;    // slabs of a growth that was given up: only a smaller one is tried again
     bool     no_extra = false;      // after a slow growth only what is needed
     bool     pages_kept = false;    // some rank may keep pages for the next try
+
+    // For another request that shares the time. Extras that were slow once must not take what is left of it.
+    SlowGrows next_request() const {
+        SlowGrows g;
+        g.spent = spent;
+        g.no_extra = no_extra;
+        return g;
+    }
 };
 
 enum class GrowTry { kCommitted, kRefused, kFatal };
