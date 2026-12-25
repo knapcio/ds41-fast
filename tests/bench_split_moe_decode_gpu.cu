@@ -6,9 +6,10 @@
 // `done_seq` is always ahead answers the kernels, and "cold" experts lie in staging slots that are already filled.
 //
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
-//                              [--pool SLOTS] [--shared N] [--only TEXT] [--miss LAYERS] [--drive W13_US,W2_US] [--eager 1] [--side 1|2]
+//                              [--pool SLOTS] [--shared N] [--only TEXT] [--miss LAYERS] [--drive W13_US,W2_US] [--eager 1] [--side 1|2] [--pieces 5,13]
 //
 // "stream N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
+// "pieces N" runs the same rows in passes of at most N rows: a row must not depend on how many others run beside it.
 // --cold N: N experts of a layer are not resident, in --miss of the 40 layers (default all). With --drive they are not
 // staged either: a host thread plays the proxy. It puts W1 and W3 into the staging slots, and W2 later, at the given times
 // after the request, and has every expert promoted. A kernel that does not wait for them reads the bytes of another expert.
@@ -36,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <map>
 #include <random>
 #include <string>
@@ -87,6 +89,50 @@ static __global__ __launch_bounds__(128, 4) void read_floor_kernel(
 
 struct Csr { std::vector<int32_t> active, offs, rows; std::vector<uint8_t> slot; std::vector<float> rw; };
 
+// The part of `c` that belongs to the rows m0 .. m0+m-1.
+static Csr cut_csr(const Csr& c, int m0, int m) {
+    Csr out;
+    out.offs.push_back(0);
+    for (size_t i = 0; i < c.active.size(); ++i) {
+        for (int32_t p = c.offs[i]; p < c.offs[i + 1]; ++p) {
+            if (c.rows[p] < m0 || c.rows[p] >= m0 + m) continue;
+            out.rows.push_back(c.rows[p] - m0);
+            out.slot.push_back(c.slot[p]);
+            out.rw.push_back(c.rw[p]);
+        }
+        if (static_cast<int32_t>(out.rows.size()) == out.offs.back()) continue;
+        out.active.push_back(c.active[i]);
+        out.offs.push_back(static_cast<int32_t>(out.rows.size()));
+    }
+    return out;
+}
+
+// The rows m0 .. m0+m-1 of every layer as a pass of their own.
+struct PassCsr {
+    int m0, m;
+    size_t np;
+    Dev<int32_t> active, offs, rows, nact;
+    Dev<uint8_t> slot;
+    Dev<float>   rw;
+    PassCsr(const std::vector<Csr>& layers, int m0_, int m_)
+        : m0(m0_), m(m_), np(static_cast<size_t>(m_) * kTopK), active(kLayers * kE), offs(kLayers * (kE + 1)), rows(kLayers * np),
+          nact(kLayers), slot(kLayers * np), rw(kLayers * np) {
+        std::vector<int32_t> h_active(active.n), h_offs(offs.n), h_rows(rows.n), h_n(kLayers);
+        std::vector<uint8_t> h_slot(slot.n);
+        std::vector<float>   h_rw(rw.n);
+        for (int l = 0; l < kLayers; ++l) {
+            const Csr c = cut_csr(layers[l], m0, m);
+            h_n[l] = static_cast<int32_t>(c.active.size());
+            std::copy(c.active.begin(), c.active.end(), h_active.begin() + l * kE);
+            std::copy(c.offs.begin(), c.offs.end(), h_offs.begin() + l * (kE + 1));
+            std::copy(c.rows.begin(), c.rows.end(), h_rows.begin() + l * np);
+            std::copy(c.slot.begin(), c.slot.end(), h_slot.begin() + l * np);
+            std::copy(c.rw.begin(), c.rw.end(), h_rw.begin() + l * np);
+        }
+        active.up(h_active); offs.up(h_offs); rows.up(h_rows); nact.up(h_n); slot.up(h_slot); rw.up(h_rw);
+    }
+};
+
 // `rows` rows with 6 experts each that touch exactly `u` distinct ones (or as many as they can). `shared` of them are in
 // every row.
 static Csr make_csr(int rows, int u, int shared, std::mt19937& rng) {
@@ -135,7 +181,7 @@ static int run(int argc, char** argv) {
     constexpr tp2::CompactSlotLayout kSlot = tp2::compact_slot_layout(kI);
     constexpr size_t kRaw = kSlot.raw.slot_bytes;
     int reps = 15, cold = 0, shared = 0, miss = kLayers, w13_us = -1, w2_us = 0, eager = 0, beside = 0, pool = kI == 1152 ? 520 : 300;
-    std::vector<int> rows_list = {2, 3, 4, 5}, u_list = {10, 13, 16, 19};
+    std::vector<int> rows_list = {2, 3, 4, 5}, u_list = {10, 13, 16, 19}, pieces = {5, 13};
     std::string only;
     auto ints = [](const char* s) { std::vector<int> v; for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; } return v; };
     for (int i = 1; i + 1 < argc; ++i) {
@@ -145,6 +191,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--cold")) cold = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--rows")) rows_list = ints(argv[++i]);
         else if (!std::strcmp(argv[i], "--experts")) u_list = ints(argv[++i]);
+        else if (!std::strcmp(argv[i], "--pieces")) pieces = ints(argv[++i]);
         else if (!std::strcmp(argv[i], "--only")) only = argv[++i];
         else if (!std::strcmp(argv[i], "--miss")) miss = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--side")) beside = std::atoi(argv[++i]);
@@ -254,26 +301,15 @@ static int run(int argc, char** argv) {
     int bad = 0;
     for (size_t ri = 0; ri < rows_list.size(); ++ri) {
         const int M = rows_list[ri], U = u_list[std::min(ri, u_list.size() - 1)];
-        // One CSR per layer, all in one device buffer each.
         const size_t np = static_cast<size_t>(M) * kTopK;
-        Dev<int32_t> d_active(kLayers * kE), d_offs(kLayers * (kE + 1)), d_rows(kLayers * np), d_nact(kLayers);
-        Dev<uint8_t> d_slot(kLayers * np);
-        Dev<float>   d_rw(kLayers * np);
-        std::vector<int32_t> h_active(d_active.n), h_offs(d_offs.n), h_rows(d_rows.n), h_n(kLayers);
-        std::vector<uint8_t> h_slot(d_slot.n);
-        std::vector<float>   h_rw(d_rw.n);
+        std::vector<Csr> layers;
         std::memset(h_tables, 0, 2 * kLayers * kE * sizeof(uint8_t*));
         size_t experts = 0;
         int next_slot = 0;
         for (int l = 0; l < kLayers; ++l) {
-            const Csr c = make_csr(M, U, shared, rng);
-            h_n[l] = static_cast<int32_t>(c.active.size());
+            layers.push_back(make_csr(M, U, shared, rng));
+            const Csr& c = layers.back();
             experts += c.active.size();
-            std::copy(c.active.begin(), c.active.end(), h_active.begin() + l * kE);
-            std::copy(c.offs.begin(), c.offs.end(), h_offs.begin() + l * (kE + 1));
-            std::copy(c.rows.begin(), c.rows.end(), h_rows.begin() + l * np);
-            std::copy(c.slot.begin(), c.slot.end(), h_slot.begin() + l * np);
-            std::copy(c.rw.begin(), c.rw.end(), h_rw.begin() + l * np);
             for (size_t i = 0; i < c.active.size(); ++i) {
                 if (static_cast<int>(i) < cold && (l * miss) % kLayers < miss) {
                     if (!drive) h_tables[(kLayers + l) * kE + c.active[i]] = tp2::make_slot_ref(h_stage + ((l * cold + i) % kStage) * kBlob, true);
@@ -283,7 +319,8 @@ static int run(int argc, char** argv) {
             }
         }
         std::copy(h_tables, h_tables + tables0.size(), tables0.begin());
-        d_active.up(h_active); d_offs.up(h_offs); d_rows.up(h_rows); d_nact.up(h_n); d_slot.up(h_slot); d_rw.up(h_rw);
+        const PassCsr whole(layers, 0, M);
+        const PassCsr* cur = &whole; // the pass that the launches below read
 
         Dev<uint8_t> d_x(static_cast<size_t>(M) * kH), d_xs(static_cast<size_t>(M) * kKbH);
         {
@@ -369,47 +406,63 @@ static int run(int argc, char** argv) {
         std::vector<Arm> arms;
         auto csr_of = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_split_hot_cold_csr(
-                d_active.p + l * kE, d_offs.p + l * (kE + 1), d_rows.p + l * np, d_slot.p + l * np, d_nact.p + l,
+                cur->active.p + l * kE, cur->offs.p + l * (kE + 1), cur->rows.p + l * cur->np, cur->slot.p + l * cur->np, cur->nact.p + l,
                 h_tables + l * kE, h_tables + (kLayers + l) * kE, d_hot_ei.p, d_cold_ei.p, d_cold_eids.p,
-                d_nhot.p, d_ncold.p, d_nmiss.p, d_wait.p, nullptr, d_ctrs.p, db, d_seq.p, M, static_cast<uint32_t>(l),
+                d_nhot.p, d_ncold.p, d_nmiss.p, d_wait.p, nullptr, d_ctrs.p, db, d_seq.p, cur->m, static_cast<uint32_t>(l),
                 tp2::kTp2PhaseDecodeSplit, 0u, 1ull, true, st, h_fault, sp::decode_doorbell_flags(true, true, early ? 1 : 2, nullptr), 200000000u,
                 d_hot_act.p, d_step.p, nullptr, 0.0f, d_strip_ctrs.p));
         };
         auto combine = [&](int l, cudaStream_t st) {
-            CK(sp::launch_tp2_canonical_combine_f32(d_shared.p, d_part.p, d_out.p + static_cast<size_t>(l) * M * kH, M, kH, st, true, h_fault, 0, 0, nullptr, d_snap.p));
+            const size_t at = cur->m0;
+            CK(sp::launch_tp2_canonical_combine_f32(d_shared.p + at * kH, d_part.p, d_out.p + (static_cast<size_t>(l) * M + at) * kH, cur->m, kH, st, true, h_fault, 0, 0, nullptr, d_snap.p));
         };
         auto w13 = [&](int l, cudaStream_t st) {
             sp::rt_tp2_split_w1w3_kernel<true, false, true><<<sms * 4, 128, 0, st>>>(
-                d_x.p, d_xs.p, d_rows.p + l * np, d_rw.p + l * np, d_offs.p + l * (kE + 1), d_active.p + l * kE, d_hot_ei.p, d_nhot.p,
+                d_x.p + cur->m0 * kH, d_xs.p + cur->m0 * kKbH, cur->rows.p + l * cur->np, cur->rw.p + l * cur->np, cur->offs.p + l * (kE + 1), cur->active.p + l * kE, d_hot_ei.p, d_nhot.p,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_hot_act.p, d_act.p, d_sc.p, kH, kI, d_ctrs.p, h_fault,
                 sp::make_offload_blob_offsets(kI, kH));
             CK(cudaPeekAtLastError());
         };
         auto phase_a = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_a_hot_slots(
-                d_x.p, d_xs.p, d_rows.p + l * np, d_rw.p + l * np, d_slot.p + l * np, d_offs.p + l * (kE + 1), d_active.p + l * kE,
-                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, M, kH, kI, sms, st, true, false, h_fault, stream, d_strip_ctrs.p));
+                d_x.p + cur->m0 * kH, d_xs.p + cur->m0 * kKbH, cur->rows.p + l * cur->np, cur->rw.p + l * cur->np, cur->slot.p + l * cur->np, cur->offs.p + l * (kE + 1), cur->active.p + l * kE,
+                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, cur->m, kH, kI, sms, st, true, false, h_fault, stream, d_strip_ctrs.p));
         };
         auto phase_b = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_b_cold_pipelined(
-                d_x.p, d_xs.p, d_rows.p + l * np, d_rw.p + l * np, d_slot.p + l * np, d_offs.p + l * (kE + 1), d_active.p + l * kE,
+                d_x.p + cur->m0 * kH, d_xs.p + cur->m0 * kKbH, cur->rows.p + l * cur->np, cur->rw.p + l * cur->np, cur->slot.p + l * cur->np, cur->offs.p + l * (kE + 1), cur->active.p + l * kE,
                 d_cold_ei.p, d_ncold.p, h_tables + (kLayers + l) * kE, d_act.p, d_sc.p, d_part.p, d_ctrs.p, db, d_seq.p, d_wait.p,
-                h_fault, M, kH, kI, sms, st, 200000000u, nullptr, d_cold_eids.p, d_cold_act.p,
+                h_fault, cur->m, kH, kI, sms, st, 200000000u, nullptr, d_cold_eids.p, d_cold_act.p,
                 sp::Tp2EarlyPromote{d_promo.p, static_cast<uint32_t>(l), kBlob, early ? 16 : 0}, stream));
         };
         auto promote = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_promote_staging_to_resident(
                 db, d_seq.p, d_wait.p, h_fault, h_tables + l * kE, h_tables + (kLayers + l) * kE, d_promo.p, static_cast<uint32_t>(l), st, kBlob, 16,
-                nullptr, nullptr, d_cold_eids.p, d_ncold.p, d_act.p, np * kI, d_sc.p, np * (kI / 32), early));
+                nullptr, nullptr, d_cold_eids.p, d_ncold.p, d_act.p, cur->np * kI, d_sc.p, cur->np * (kI / 32), early));
         };
         auto rd = [&](int l, cudaStream_t st, size_t off, size_t bytes) {
-            read_floor_kernel<<<sms * 4, 128, 0, st>>>(d_hot_act.p, d_active.p + l * kE, d_nact.p + l, off, bytes, d_ctrs.p, d_sink.p);
+            read_floor_kernel<<<sms * 4, 128, 0, st>>>(d_hot_act.p, cur->active.p + l * kE, cur->nact.p + l, off, bytes, d_ctrs.p, d_sink.p);
             CK(cudaPeekAtLastError());
+        };
+        auto stage = [&](int l, cudaStream_t st, bool stream) {
+            csr_of(l, st); phase_a(l, st, stream); phase_b(l, st, stream); combine(l, st);
+            if (!cold || drive) promote(l, st);
         };
         const size_t w1b = kSlot.raw.w1_bytes;
         for (int lv : {0, 1}) {
             const std::string n = " stream " + std::to_string(lv);
-            arms.push_back({"stage" + n, [&, lv](int l, cudaStream_t st) { if (beside) shared_expert(l, st); csr_of(l, st); phase_a(l, st, lv); phase_b(l, st, lv); combine(l, st); if (!cold || drive) promote(l, st); }, true});
+            arms.push_back({"stage" + n, [&, lv](int l, cudaStream_t st) { if (beside) shared_expert(l, st); stage(l, st, lv); }, true});
+        }
+        std::list<PassCsr> cuts;
+        for (int most : pieces) {
+            if (most < 1 || most >= M) continue;
+            std::vector<const PassCsr*> of;
+            for (int m0 = 0; m0 < M; m0 += most) of.push_back(&cuts.emplace_back(layers, m0, std::min(most, M - m0)));
+            arms.push_back({"pieces " + std::to_string(most), [&, of](int l, cudaStream_t st) {
+                if (beside) shared_expert(l, st);
+                for (const PassCsr* p : of) { cur = p; stage(l, st, true); }
+                cur = &whole;
+            }, true});
         }
         for (int lv : {0, 1}) {
             const std::string n = " stream " + std::to_string(lv);
