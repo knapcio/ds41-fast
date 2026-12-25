@@ -15,6 +15,7 @@
 // Pure C++17 (no CUDA). Rank 0 only. Both answers give the same bits, a wrong one only takes longer.
 // ============================================================================
 
+#include "ds41_shared_prefill.hpp"
 #include "ds41_tp1_layer_major.hpp"
 
 #include <algorithm>
@@ -37,8 +38,13 @@ struct Passes {
     int  own = 0;        // chunks of one prompt in one pass over the encoder, below 2: none
     bool own_tail = false; // a short last chunk goes along (tp1_lm::plan_group)
     int  prompts = 0;    // prompts in one pass, below 2: none
-    int  waiting = 0;    // other prompts that wait and can share a pass
+    int  short_rows = 0; // prompts up to this length have a queue of their own and share no pass
+    int  waiting = 0;    // other prompts that wait for a pass that they can share
     bool shared() const noexcept { return chunk > 0 && (own >= 2 || prompts >= 2); }
+    // A prompt that can share a pass, with `left` rows to compute.
+    void note_waiting(int prompt, int left) noexcept {
+        if (prompt > short_rows && left >= shared_prefill::kMinRows) ++waiting;
+    }
 };
 
 // Passes over the encoder experts for `rows` rows in full chunks.
@@ -54,18 +60,22 @@ inline int64_t encoder_passes(int64_t rows, const Passes& p) noexcept {
 // A prompt whose first chunk of `first` rows runs alone (0: no such chunk) and that computes `rows` rows in all.
 inline int64_t cost(int64_t rows, int64_t first, const Passes& p) noexcept {
     first = std::min(first, rows);
-    return rows + kDecoderPass + kEncoderPass * ((first > 0 ? 1 : 0) + encoder_passes(rows - first, p));
+    // The decoder layers see the last kDecoderTailRows rows, the last of these layers fewer. If some of them are in the
+    // first chunk, both chunks read experts there.
+    constexpr int64_t tail = tp1_lm::kDecoderTailRows;
+    const int64_t rest = rows - first;
+    const int64_t twice = first > 0 && rest > 0 && rest < tail ? kDecoderPass * (tail - rest) / tail : 0;
+    return rows + kDecoderPass + twice + kEncoderPass * ((first > 0 ? 1 : 0) + encoder_passes(rest, p));
 }
 
 // The same prompt without its cached prefix.
 inline int64_t cold_cost(int64_t rows, const Passes& p) noexcept {
     const int64_t chunks = (rows + p.chunk - 1) / p.chunk;
-    int64_t c = cost(rows, 0, p);
-    // The scheduler lets it share with other prompts if more of them wait than it has chunks for one pass itself.
-    if (p.prompts >= 2 && std::min(p.prompts, 1 + p.waiting) > std::min<int64_t>(chunks, std::max(1, p.own))) {
-        c -= kEncoderPass + (chunks == 1 ? kDecoderPass : 0);
-    }
-    return c;
+    // Its next chunk goes along with prompts that wait already if the pass has room, and if more of them wait than it has
+    // chunks for one pass itself. With more prompts than room nobody knows which ones go together: then it counts alone.
+    const bool joins = rows > p.short_rows && p.waiting < p.prompts && 1 + p.waiting > std::min<int64_t>(chunks, std::max(1, p.own));
+    if (!joins) return cost(rows, 0, p);
+    return chunks == 1 ? rows : p.chunk + cost(rows - p.chunk, 0, p);
 }
 
 // `prompt` tokens, the first `start` of them cached. `first`: rows of the next chunk if it has to end on a cold chunk

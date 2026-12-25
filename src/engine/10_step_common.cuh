@@ -1675,27 +1675,66 @@ inline bool passes_beside_answers(const ds41_engine_t* engine) {
            !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
 }
 
+// Does a step count the running answers before it picks prefill? If not, no rule for prefill depends on them. One rank
+// counts them only for DS41_DECODE_SHARE.
+inline bool step_counts_answers(const ds41_engine_t* engine) {
+    const auto& slice = engine->slice;
+    return (slice.cfg.enabled && engine->cluster.is_active()) || slice.cfg.force_mask != 0u || slice.active() ||
+           (slice.share.on() && slice.cfg.force_mask == 0u) ||
+           (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
+}
+
+// Prompts up to 2,048 tokens go together in one batch if the experts are on the drive (DS41_PACKED_SHORT_PREFILL).
+inline bool packed_short_prefill(const ds41_engine_t* engine) {
+    return engine->slice.cfg.packed_short.enabled &&
+           (nvme_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
+}
+inline int32_t short_prompt_rows(const ds41_engine_t* engine) {
+    const int32_t rows = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
+    return packed_short_prefill(engine) ? std::max<int32_t>(rows, engine->slice.cfg.packed_short.max_prompt_tokens) : rows;
+}
+
+// DS41_PREFILL_SHARED: do prompts share passes, and can the next chunk of this one take part? Images are looked at apart.
+inline bool prompts_share_passes(const ds41_engine_t* engine) {
+    return engine->use_tp4_runtime && engine->tp4_runtime.shared_prefill_max_parts() >= 2 && engine->slice.cfg.force_mask == 0u &&
+           !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
+}
+inline bool can_share_pass(const ActiveReq& q) noexcept {
+    return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
+           q.prefill_done < static_cast<int32_t>(q.prompt.size()) && !q.grammar.active() && !q.micro_cont &&
+           q.resume_first_chunk == 0 && q.split_key == 0ULL;
+}
+
 // Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
 // shares with nothing, so such requests do not count.
 inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
     ds41::reuse_cost::Passes p{};
     if (!engine->use_tp4_runtime || !engine->prefix_pass_cost_enabled || engine->tp4_runtime.glp_loaded_active()) return p;
     p.chunk = engine->max_prefill_chunk;
-    p.prompts = engine->tp4_runtime.shared_prefill_max_parts();
+    p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
+    p.short_rows = short_prompt_rows(engine);
     p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
     const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
     p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
-    const bool beside_answers = passes_beside_answers(engine);
+    const bool beside_answers = !step_counts_answers(engine) || passes_beside_answers(engine);
     for (const auto& [id, q] : engine->reqs) {
         if (q.cancelled || q.faulted()) continue;
         const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
         if (left <= 0 && !beside_answers) p.own = 0; // then the chunks of one prompt go one by one
-        if (left >= ds41::shared_prefill::kMinRows && !q.inflight_hold.active() && q.resume_first_chunk == 0 && !q.micro_cont &&
-            !q.has_vision && !q.grammar.active() && !ds41::prefix_split::is_internal(id) && engine->slice.suspended_part(id) == nullptr) {
-            ++p.waiting;
+        if (can_share_pass(q) && !q.has_vision && q.images.empty() && engine->slice.suspended_part(id) == nullptr) {
+            p.note_waiting(static_cast<int>(q.prompt.size()), left);
         }
     }
     return p;
+}
+
+// Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
+inline bool reuse_pays(uint64_t request_id, int32_t P, const char* what, int32_t start, int32_t first_chunk,
+                       const ds41::reuse_cost::Passes& passes) {
+    if (ds41::reuse_cost::pays(P, start, first_chunk, passes)) return true;
+    std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
+                 static_cast<unsigned long long>(request_id), P, what, start, passes.waiting);
+    return false;
 }
 
 // Every running request as a donor candidate, oldest admission first.
@@ -1786,6 +1825,11 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     });
     if (c.action == pr::InflightAction::kAttach &&
         !donor_history_matches_locked(engine, c.slot_id, r.prompt.data(), c.plan.keep_len)) {
+        c = pr::InflightChoice{};
+    }
+    // The leader may have left without the prefix that made the wait worth it.
+    if (c.action != pr::InflightAction::kNone && !r.has_vision && r.images.empty() &&
+        !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk, expert_passes_locked(engine))) {
         c = pr::InflightChoice{};
     }
     return c;
