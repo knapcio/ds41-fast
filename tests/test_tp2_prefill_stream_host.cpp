@@ -223,6 +223,31 @@ void a_right_guess_is_read_once() {
     CHECK(rig.stream.stats().read == 6u);
 }
 
+// The mHC step behind the reduce-scatter: every row once, only rows whose sum is complete, whole tiles of the kernel.
+void a_step_behind_the_reduce_scatter_takes_summed_rows_once() {
+    constexpr int kH = 5120;
+    for (const size_t round : {size_t(12) << 20, size_t(4) << 20, size_t(1) << 20, size_t(4100) * 4u}) {
+        for (const int rows : {8192, 8189, 4096, 1270, 300, 17}) {
+            const size_t step = round / sizeof(float), all = static_cast<size_t>(rows) * kH;
+            int taken = 0, parts = 0;
+            for (size_t done = step; done < all; done += step) {
+                const auto run = wl::rows_arrived(done, kH, taken, rows);
+                CHECK(run.first == taken && run.rows >= 0);
+                if (run.rows == 0) continue;
+                CHECK(run.first % wl::kMhcTileRows == 0 && run.rows >= wl::kMhcBehindMinRows);
+                CHECK(static_cast<size_t>(run.first + run.rows) * kH <= done);
+                CHECK((run.first + run.rows) % wl::kMhcTileRows == 0 || run.first + run.rows == rows);
+                taken += run.rows;
+                ++parts;
+            }
+            CHECK(taken <= rows && (taken == rows || taken % wl::kMhcTileRows == 0));
+            if (round == size_t(12) << 20 && rows == 8192) CHECK(parts == 13 && rows - taken == 208);
+        }
+    }
+    // The padding behind the last row is summed as well, and it is no row.
+    CHECK(wl::rows_arrived(size_t(8192) * kH, kH, 7680, 8189).rows == 509);
+}
+
 void a_failed_read_ends_the_sweep() {
     for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
         Rig rig(8u, 5u, thread);
@@ -328,6 +353,7 @@ void waves_cover_every_expert() {
 
 int main() {
     waves_cover_every_expert();
+    a_step_behind_the_reduce_scatter_takes_summed_rows_once();
     for (const uint64_t slot : {kRaw, kCompact}) {
         g_slot = slot;
         a_right_guess_is_read_once();

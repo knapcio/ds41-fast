@@ -102,6 +102,30 @@ inline bool env_prefill_stream() noexcept {
     return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), true);
 }
 
+// Rows of a chunk: `rows` of them from `first` on.
+struct RowRun {
+    int first = 0;
+    int rows  = 0;
+};
+
+// DS41_PREFILL_MHC_BEHIND_RS (two nodes): the mHC step between two layers starts on the rows that the reduce-scatter has
+// already summed, while the rows behind them are on the cable.
+inline bool env_prefill_mhc_behind_rs() noexcept {
+    return parse_env_bool_flag(std::getenv("DS41_PREFILL_MHC_BEHIND_RS"), false);
+}
+
+// The rows of [0, rows) that a step may take next when `done` elements of `row_elems` per row are summed and the step has
+// taken [0, taken). Runs start at a multiple of kMhcTileRows, the rows of one tile of the mHC kernel, so every tile holds
+// the rows it has in one launch over all of them. Only the run behind the last element may end inside a tile.
+inline constexpr int kMhcTileRows       = 16;
+inline constexpr int kMhcBehindMinRows  = 256; // a shorter run waits for the next round
+inline constexpr RowRun rows_arrived(size_t done, int row_elems, int taken, int rows) noexcept {
+    const size_t whole = done / static_cast<size_t>(row_elems);
+    const int end = whole >= static_cast<size_t>(rows) ? rows : static_cast<int>(whole) / kMhcTileRows * kMhcTileRows;
+    const bool enough = end - taken >= kMhcBehindMinRows;
+    return {taken, enough ? end - taken : 0};
+}
+
 // The next layer's router on the input of this layer's experts says which experts that layer will probably use. A
 // sample of the rows is enough: up to kGuessSlices runs of kGuessSliceRows rows.
 inline constexpr int kGuessSlices    = 4;
