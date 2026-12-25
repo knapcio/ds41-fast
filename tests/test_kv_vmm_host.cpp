@@ -530,7 +530,8 @@ static void test_slow_growth_is_not_repeated() {
     // What is needed comes in time although the extra pages did not: only the extra pages pause.
     REQ_CHECK(admit(300, 0, 300, kGrowMapMs) && asked == (Sizes{300 + 64 + 4096, 300}));
     REQ_CHECK(admit(200, 0, 300, kGrowMapMs) && asked == (Sizes{200}));
-    REQ_CHECK(!admit(400, 1, 200, kGrowMapMs) && asked == (Sizes{400}));
+    // The needed size is the first slow one here, so it gets a second try. The kept pages can make it work.
+    REQ_CHECK(!admit(400, 1, 200, kGrowMapMs) && asked == (Sizes{400, 400}));
     REQ_CHECK(!admit(200, 0, 300, kGrowMapMs) && asked.empty());
     wait();
     // Tries that take a little less than kSlowGrowMs count together, also over dropped slots.
@@ -540,6 +541,24 @@ static void test_slow_growth_is_not_repeated() {
     drop_ms = 20;
     REQ_CHECK(!admit(10000, 64, 0, 300) && asked.size() <= 8u);
     wait();
+    // Only what is needed is slow, after quick refusals of the larger sizes: it gets its second try.
+    {
+        bool grew = true;
+        int tries = 0;
+        const auto late_slow = [&](int target, int headroom, bool& g) {
+            const auto t0 = now;
+            now += milliseconds(target == 300 && headroom == 0 ? kGrowMapMs : 10);
+            pace.note(g = ++tries == 4, t0, now);
+            return true;
+        };
+        pace.slow = false;
+        REQ_CHECK(grow_by_size(pace, now, 300 + 64, 300, 2, late_slow, grew) && grew && tries == 4 && now >= pace.paused_until);
+        wait();
+        tries = -100;
+        pace.slow = false;
+        REQ_CHECK(grow_by_size(pace, now, 300 + 64, 300, 2, late_slow, grew) && !grew && tries == -96 && now < pace.paused_until);
+        wait();
+    }
     // Refused at once, for lack of memory: every size for every parked slot, as before.
     REQ_CHECK(!admit(10000, 4, 0, 1) && asked.size() == 5u * 3u && !pace.slow && now >= pace.extras_after);
     bool grew = true;
@@ -549,15 +568,16 @@ static void test_slow_growth_is_not_repeated() {
 // Rank 0 with up to three workers. Each gets `per_try` pages in one try up to the limit and keeps them after a refusal,
 // as Ds41KvPool::vmm_map_slabs does. A slab has 22 pages and gives 10 free ones.
 struct GrowNodes {
-    struct Node { int per_try; int kept = 0; };
+    struct Node { int per_try; int kept = 0; int late_ms = 0; }; // late_ms: from the start on rank 0 to the one here
     std::vector<Node> nodes;
     int free = 0, left = 400;               // free pages in mapped slabs, and in those that are not mapped
     int parked = 0, per_parked = 1;         // parked prompts, and the free pages that come with each
     int no_memory_after = INT_MAX;          // tries after which every rank refuses at once
+    bool only_needed_is_slow = false;       // larger sizes are refused at once, for lack of memory
     bool fatal = false;                     // the server has to stop
     GrowPace pace{};
     GrowPace::TimePoint clock{std::chrono::hours(1)};
-    int tries = 0, releases = 0, slow_lines = 0;
+    int tries = 0, releases = 0, slow_lines = 0, needed = 0;
 
     GrowPace::TimePoint now() const { return clock; }
     int free_mapped() const { return free; }
@@ -568,13 +588,17 @@ struct GrowNodes {
         ++tries;
         if (fatal) return GrowTry::kFatal;
         clock += std::chrono::milliseconds(4);
-        if (tries > no_memory_after) return GrowTry::kRefused;
+        if (tries > no_memory_after || (only_needed_is_slow && headroom + pages > needed)) return GrowTry::kRefused;
         bool all = true;
+        int late_ms = 0;
         for (Node& n : nodes) {
             n.kept = std::min(22 * slabs, n.kept + n.per_try);
             all = all && n.kept == 22 * slabs;
         }
-        if (!all) clock += std::chrono::milliseconds(kGrowMapMs + 3700); // the slowest page measured comes last
+        for (const Node& n : nodes) if (n.kept < 22 * slabs) late_ms = std::max(late_ms, n.late_ms);
+        if (!all) clock += std::chrono::milliseconds(late_ms + kGrowMapMs + 3700); // the slowest page measured comes last
+        // With 1.5 s for the rollback and the votes: a rank that is later than the deadline ends the engine on all nodes.
+        REQ_CHECK(all || late_ms + kGrowMapMs + 3700 + 1500 < kDefaultTxTimeoutMs);
         for (Node& n : nodes) if (all || n.kept == 22 * slabs) n.kept = 0; // mapped, or given back after the vote
         if (!all) return GrowTry::kRefused;
         free += 10 * slabs;
@@ -586,6 +610,7 @@ struct GrowNodes {
     bool release() { ++releases; for (Node& n : nodes) n.kept = 0; return true; }
     bool nothing_kept() const { return std::all_of(nodes.begin(), nodes.end(), [](const Node& n) { return n.kept == 0; }); }
     Ensure ensure(int hard, int reserve = 10, int headroom = 2) {
+        needed = hard;
         const Ensure r = ensure_free_pages(*this, pace, hard, reserve, headroom);
         REQ_CHECK(r == Ensure::kFatal || nothing_kept()); // nothing else would give the pages back
         REQ_CHECK((r == Ensure::kOk) == (r != Ensure::kFatal && free >= hard));
@@ -604,11 +629,8 @@ struct GrowNodes {
 
 static void test_slow_growth_ends_and_keeps_nothing() {
     using std::chrono::milliseconds;
-    const milliseconds longest(2 * (kGrowMapMs + 3700 + 4)); // of one growth: 21.4 s
+    const milliseconds longest(2 * (kGrowMapMs + 3700 + 4)); // of one growth: 17.4 s
     const milliseconds pause(kGrowPauseMs);
-    // A rank that starts 1.5 s late and asks for the slowest page measured just before its limit still has 2 s for the
-    // rollback and the votes.
-    REQ_CHECK(1500 + 3700 + 2000 + kGrowMapMs < kDefaultTxTimeoutMs);
     { // Enough pages: one try for everything, nothing to give back.
         GrowNodes c{{{1000}, {1000}}};
         REQ_CHECK(c.ensure(40) == Ensure::kOk && c.tries == 1 && c.releases == 0 && c.free == 70);
@@ -649,6 +671,15 @@ static void test_slow_growth_ends_and_keeps_nothing() {
     { // The second try uses the pages of the first: 11 of the 22 that are needed come with each.
         GrowNodes c{{{11}}};
         REQ_CHECK(c.ensure(10) == Ensure::kOk && c.tries == 2 && c.free == 10 && c.releases == 0);
+    }
+    for (int per_try : {11, 10}) { // The same if the larger sizes are refused at once. With 10 the second try fails too.
+        GrowNodes c{{{1000}, {per_try}}}; c.only_needed_is_slow = true; c.parked = 195;
+        REQ_CHECK(c.admit(10) && c.tries == 4 && c.releases == (per_try == 11 ? 0 : 1) && c.parked == (per_try == 11 ? 195 : 185));
+        REQ_CHECK(c.clock - GrowPace::TimePoint(std::chrono::hours(1)) < longest + milliseconds(100));
+    }
+    { // A worker that begins 3 s late is still in time, see the check in grow.
+        GrowNodes c{{{1000}, {1000}, {1000}, {5, 0, 3000}}};
+        REQ_CHECK(c.ensure(40) == Ensure::kShort && c.tries == 2 && c.releases == 1);
     }
     { // The growth on top is optional. If it is slow, the request goes on, and nothing stays kept.
         GrowNodes c{{{1000}, {0}}}; c.free = 40;
