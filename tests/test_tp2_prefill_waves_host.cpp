@@ -59,7 +59,7 @@ void test_tma_switch() {
     for (const int width : {1152, 2304}) {
         CHECK(tma::parse_min_rows("1024", width) == 1024 && tma::parse_min_rows("1", width) == 129);
         CHECK(tma::parse_min_rows("4096", width) == 4096 && tma::parse_min_rows("9000", width) == 4096);
-        CHECK(tma::parse_pipe(nullptr, width) == tma::pipe_default(width) && tma::parse_pipe("", width) == tma::pipe_default(width));
+        CHECK(tma::parse_pipe(nullptr, width) == (width == 1152) && tma::parse_pipe("", width) == (width == 1152));
         CHECK(tma::parse_pipe("1", width) && !tma::parse_pipe("0", width));
         CHECK(tma::pipe_min_rows(width) == (width == 1152 ? 10240 : 16384));
     }
