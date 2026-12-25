@@ -424,6 +424,7 @@ std::vector<Row> table() {
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_PROMO_STREAM", "0", kOptIn, [] { return b(ds41::tp2_split_moe::promo_stream_on(true, std::getenv("DS41_TP2_PROMO_STREAM"))); }},
+        {"DS41_TP2_COLD_BESIDE", "0", kOptIn, [] { return b(ds41::tp2_split_moe::cold_beside_on(true, std::getenv("DS41_TP2_COLD_BESIDE"))); }},
         {"DS41_TP2_COMBINE_TX", "0", kOptIn, [] { return b(ds41::tp2_split_moe::combine_tx_on(2, std::getenv("DS41_TP2_COMBINE_TX"))); }},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {

@@ -381,6 +381,17 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         // While this layer computes and its cold experts come in: guess those of the next one for the proxy.
         bool pred_launched = false;
         if (!launch_offload_router_pred(layer_id, M, d_x_norm, pred_launched, err_out)) return false;
+        // DS41_TP2_COLD_BESIDE: the split has rung the doorbell and written both lists. From here on the resident and the
+        // cold experts share only read inputs and the fault word, which both raise with an atomic OR: their work counters,
+        // activations and partials are apart. The waits of the cold side depend on the host alone.
+        const cudaStream_t cold_stream = tp2_cold_beside_ ? s_promo_ : stream_;
+        if (tp2_cold_beside_) {
+            tp2_promo_open_ = true;
+            if (!check_cuda(cudaEventRecord(tp2_promo_ev_[3], stream_), "tp2 cold fork record", err_out) ||
+                !check_cuda(cudaStreamWaitEvent(cold_stream, tp2_promo_ev_[3], 0), "tp2 cold fork wait", err_out)) {
+                return false;
+            }
+        }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
@@ -405,7 +416,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
                     d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                    tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
+                    tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
                      early_promote ? promo_cfg.grid_ctas : 0}),
@@ -415,7 +426,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         } else {
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
                     tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                    d_tp2_num_cold_, tp2_gpu_fault_dev_, stream_, 200000000u, comm_.ring_fault_dev,
+                    d_tp2_num_cold_, tp2_gpu_fault_dev_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_cold_ptrs_mut, d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
                     "tp2 wait_cold", err_out)) {
                 return false;
@@ -424,12 +435,13 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
                     d_tp2_cold_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                    d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
+                    d_tp2_work_ctrs_, M, H, I_rank, sm_count_, cold_stream,
                     /*dev_ptr_table=*/true, tp2_gpu_fault_dev_),
                     "tp2 decode_phase_b_cold", err_out)) {
                 return false;
             }
         }
+        if (tp2_cold_beside_ && !join_tp2_promo(err_out)) return false;
         // Join async shared_expert (`s_aux_`) AFTER cold W2 finishes and RIGHT BEFORE Phase C combine!
         if (!finish_shared()) return false;
 
@@ -457,7 +469,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
 
         if (promo_cfg.overlap_on_aux) {
             // On s_promo_ the promotions run on under the all-reduce and the next attention, up to join_tp2_promo().
-            const bool late_join = s_promo_ != nullptr;
+            const bool late_join = tp2_promo_late_;
             const cudaStream_t promo_stream = late_join ? s_promo_ : s_aux_;
             if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "tp2 promo fork record", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(promo_stream, tp2_promo_ev_[0], 0), "tp2 promo fork wait", err_out)) {
