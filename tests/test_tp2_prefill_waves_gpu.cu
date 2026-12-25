@@ -14,14 +14,19 @@
 //      as in 1, where every expert has one slot.
 //   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones, and with all
 //      experts in compact slots, as a compact experts file gives them.
+//   5. DS41_TP2_PREFILL_ONE_W2: the waves of 3 without their W2, copies of the W2 half of every cold expert but the last
+//      ones, then one banded W2 pass over all experts with the shared expert in it. Same bytes as in 1.
 //
-// Usage: test_tp2_prefill_waves_gpu_<width> [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
+// Usage: test_tp2_prefill_waves_gpu_<width> [--time] [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
+//        --time: 3 with the shared expert in front against 5, in milliseconds, instead of the comparisons
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
 #define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node
 #endif
 #include "w1w3_gpu_fixture.cuh"
+#include "shared_w2_reference.cuh"
 #include "ds41_tp2_compact_slot.hpp"
+#include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
@@ -36,6 +41,7 @@ namespace {
 namespace tma = ds41::tp2_prefill_tma;
 namespace wl  = ds41::tp2_wave_lm;
 namespace sp  = ds41::tp2_split_moe;
+namespace ow  = ds41::tp2_one_w2;
 using ds41::runtime::Tp2WaveLaunch;
 
 constexpr int kRowsDefault[] = {129, 512, 1000, 2048, 3584, 4100, 8192, 16384};
@@ -110,12 +116,12 @@ enum class Form { kRaw, kCompactResidents, kCompactFile };
 struct Chunk {
     Csr csr;
     std::vector<int32_t> act;
-    Buf<uint8_t> x, xs;
+    Buf<uint8_t> x, xs, sh_x, sh_xs; // input of the routed experts and of the W2 of the shared one
     Buf<float> shared, rw, out;
 
     Chunk(const Tokens& tok, unsigned seed)
-        : csr(tok), x(tok.size() * kH), xs(tok.size() * kKb), shared(tok.size() * kH), rw(tok.size() * 6),
-          out(tok.size() * kH) {
+        : csr(tok), x(tok.size() * kH), xs(tok.size() * kKb), sh_x(tok.size() * kI), sh_xs(tok.size() * kKBlks),
+          shared(tok.size() * kH), rw(tok.size() * 6), out(tok.size() * kH) {
         std::vector<bool> on(kE);
         for (const auto& r : tok) for (int e : r) on[size_t(e)] = true;
         for (int e = 0; e < kE; ++e) if (on[size_t(e)]) act.push_back(e);
@@ -127,9 +133,31 @@ struct Chunk {
         std::vector<float> f(rw.n);
         for (auto& v : f) v = float(1 + rng() % 4096) / 4096.f;
         rw.put(f.data());
-        f.resize(shared.n);
-        for (auto& v : f) v = (int(rng() % 2001) - 1000) * 0.0137f;
-        shared.put(f.data());
+        pattern<<<768, 256>>>(sh_x.p, sh_x.n, seed + 1, 0xbf);
+        s.resize(sh_xs.n);
+        for (auto& v : s) v = uint8_t(118 + rng() % 8);
+        sh_xs.put(s.data());
+        shared_w2();
+    }
+    // The output of the shared expert, as the runtime computes it in front of the waves.
+    void shared_w2(cudaStream_t stream = nullptr) {
+        ds41::runtime::ref_shared_w2_band_kernel<<<dim3(kH / 128, (M() + 63) / 64), 256, 0, stream>>>(
+            sh_x.p, sh_xs.p, weights().w.p, weights().s.p, shared.p, M(), kH, 0, kH);
+        CHECK_CUDA(cudaGetLastError());
+    }
+    struct SharedWeights {
+        Buf<uint8_t> w{size_t(kH) * kI}, s{size_t(kKb) * kKBlks};
+        SharedWeights() {
+            pattern<<<768, 256>>>(w.p, w.n, 4711, 0xbf);
+            std::mt19937 rng(4712);
+            std::vector<uint8_t> h(s.n);
+            for (auto& v : h) v = uint8_t(112 + rng() % 8);
+            s.put(h.data());
+        }
+    };
+    static const SharedWeights& weights() {
+        static const SharedWeights* const w = new SharedWeights;
+        return *w;
     }
     int M() const { return csr.m; }
 };
@@ -162,12 +190,24 @@ struct Rig {
     Pinned<WaveHost> wave_host{2};
     Buf<int32_t> wave_experts{2}, wave_tiles{2};
     cudaStream_t compute{}, disk{};
-    cudaEvent_t loaded[2]{}, used[2]{};
+    cudaEvent_t loaded[2]{}, used[2]{}, from{}, w2_from{}, to{};
+    std::vector<cudaEvent_t> copy_marks; // before and behind every copy of W2 halves
+    size_t copy_marks_used = 0;
+    int w2_tiles = 0; // 0: as many as the plan says
+    cudaEvent_t copy_mark() {
+        if (copy_marks_used == copy_marks.size()) CHECK_CUDA(cudaEventCreate(&copy_marks.emplace_back()));
+        return copy_marks[copy_marks_used++];
+    }
+    // queued_sweep(one_w2): copies of the W2 halves and where W2 finds every expert.
+    Buf<uint8_t> stash;
+    Pinned<const uint8_t*> w2_host{2 * size_t(kE)};
 
     // `rows`: of the largest chunk, `all_rows`: of the chunks behind one set of waves.
     explicit Rig(const Slots& s, int rows, int all_rows)
         : slots(s), pairs(size_t(rows) * 6 + kGuardPairs), inter(pairs * kI), inter_sc(pairs * kKBlks),
-          band(size_t(rows) * 1024), ticket(size_t(all_rows) * tma::kW2Bands), ctr(4) {
+          band(size_t(rows) * 1024), ticket(size_t(all_rows) * tma::kW2Bands), ctr(4),
+          stash(size_t(kE) * ow::w2_part(kRaw, false).stride) {
+        for (cudaEvent_t* e : {&from, &w2_from, &to}) CHECK_CUDA(cudaEventCreate(e));
         for (cudaStream_t* s : {&compute, &disk}) CHECK_CUDA(cudaStreamCreate(s));
         for (int b = 0; b < 2; ++b) for (cudaEvent_t* e : {&loaded[b], &used[b]}) CHECK_CUDA(cudaEventCreate(e));
     }
@@ -233,9 +273,20 @@ struct Rig {
     }
 
     // The tensor-core sweep of one chunk with moving experts and without a device-wide sync between the waves.
-    int queued_sweep(Chunk& c, const std::array<bool, kE>& resident, bool alias, Form form) {
+    // `one_w2`: the waves stop behind W1/W3, and W2 is one pass behind all of them, see banded_w2().
+    int queued_sweep(Chunk& c, const std::array<bool, kE>& resident, bool alias, Form form, bool one_w2 = false, bool time = false) {
         const auto plan = begin({&c}, resident, alias);
+        const ow::Stash room = ow::plan_stash(stash.p, stash.p, int(stash.n / (size_t(kH) * 4)), 0,
+                                              ow::w2_part(kRaw, form == Form::kCompactFile).stride);
+        int copied = 0;
+        std::fill_n(w2_host.p, 2 * kE, nullptr);
         CHECK_CUDA(cudaDeviceSynchronize()); // the setup ran on the default stream
+        copy_marks_used = 0;
+        CHECK_CUDA(cudaEventRecord(from, compute));
+        if (time && !one_w2) {
+            c.shared_w2(compute);
+            CHECK_CUDA(cudaEventRecord(w2_from, compute)); // here: the end of the shared expert
+        }
         std::array<int, 2 * kBank> holds;
         holds.fill(-1);
         int reassigned = 0, overlapped = 0;
@@ -280,16 +331,92 @@ struct Rig {
                 CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
                 const auto l = wave_launch(c, part.ei_begin, part.ei_count, bank, 0, alias, plan.waves.size() == 1,
                                            wave_experts.p + bank, wave_tiles.p + bank);
-                CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, compute));
+                CHECK_CUDA(one_w2 ? ds41::runtime::launch_tp2_wave_w1w3(l, compute) : ds41::runtime::launch_tp2_prefill_wave_tma(l, compute));
+            }
+            if (one_w2) {
+                ds41::runtime::Tp2W2Copies copies{};
+                for (uint16_t e : wave.active_eids) {
+                    ow::W2Refs at = ow::refs_in_slot(bases[e], kRaw);
+                    if (!resident[e] && wi + 1 < plan.waves.size()) { // the last wave keeps its slots
+                        const auto p = ow::w2_part(kRaw, ds41::tp2::slot_ref_is_compact(bases[e]));
+                        uint8_t* const dst = room.at(copied++);
+                        CHECK_TRUE(dst && copies.n < copies.kMax, "room for the copies");
+                        copies.src[copies.n] = ds41::tp2::slot_ref_address(bases[e]) + p.from;
+                        copies.dst[copies.n++] = dst;
+                        copies.bytes = p.bytes;
+                        at = ow::refs_in_copy(dst, bases[e], kRaw);
+                    }
+                    w2_host.p[e] = at.w2;
+                    w2_host.p[kE + e] = at.s2;
+                }
+                if (time) CHECK_CUDA(cudaEventRecord(copy_mark(), compute));
+                CHECK_CUDA(ds41::runtime::launch_tp2_copy_w2(copies, kSms, compute));
+                if (time) CHECK_CUDA(cudaEventRecord(copy_mark(), compute));
             }
             CHECK_CUDA(cudaEventRecord(used[bank], compute));
             overlapped += wi > 0 && cudaEventQuery(used[bank ^ 1u]) == cudaErrorNotReady;
         }
+        if (one_w2) {
+            CHECK_CUDA(cudaEventRecord(w2_from, compute));
+            banded_w2(c);
+        }
+        CHECK_CUDA(cudaEventRecord(to, compute));
         check_tickets();
+        if (time) return int(plan.waves.size());
         // Otherwise this sweep has shown nothing that sweep() does not.
         CHECK_TRUE(reassigned > 0, "no bank slot changed its expert");
         CHECK_TRUE(overlapped > 0, "no wave was queued behind a running one");
         return int(plan.waves.size());
+    }
+
+    // W2 over all experts of the chunk, as the band loop of run_moe_sublayer() does it on one rank of two. There the
+    // half of the other rank goes into the ring, here the whole output into `out`.
+    void banded_w2(Chunk& c) {
+        const auto plan = ds41::prefill_p16b::plan_w2_direct_mr_bands(c.M(), kH, 12u << 20, 0, 0, 0, -1, 2);
+        CHECK_TRUE(plan.valid, "band plan of two ranks");
+        CHECK_CUDA(cudaMemcpyAsync(table.p, w2_host.p, table.bytes(), cudaMemcpyHostToDevice, compute));
+        std::vector<int32_t> ei(tma::kTileCap), moff(tma::kTileCap);
+        const int n = tiles(c, 0, int(c.act.size()), ei.data(), moff.data());
+        // Pageable copies: the runtime makes this list on the GPU.
+        CHECK_CUDA(cudaMemcpyAsync(tile_ei.p, ei.data(), size_t(n) * 4, cudaMemcpyHostToDevice, compute));
+        CHECK_CUDA(cudaMemcpyAsync(tile_moff.p, moff.data(), size_t(n) * 4, cudaMemcpyHostToDevice, compute));
+        CHECK_CUDA(cudaMemcpyAsync(wave_tiles.p, &n, sizeof(n), cudaMemcpyHostToDevice, compute));
+        using namespace ds41::runtime;
+        const int step = w2_tiles > 0 ? w2_tiles : plan.sub_nt;
+        // The band stays in the L2 cache as in production, see StreamL2PolicyGuard.
+        cudaDeviceProp dev{};
+        CHECK_CUDA(cudaGetDeviceProperties(&dev, 0));
+        const auto pin = ds41::prefill_p24a::plan_p24a_l2_pin(size_t(c.M()) * step * 256 * 4, dev.persistingL2CacheMaxSize,
+                                                              dev.accessPolicyMaxWindowSize, ds41::prefill_p24a::env_w2_p24a_l2pin_mb());
+        cudaStreamAttrValue attr{};
+        if (pin.active) {
+            CHECK_CUDA(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin.pin_bytes));
+            attr.accessPolicyWindow = {band.p, pin.win_bytes, pin.hit_ratio, cudaAccessPropertyPersisting, cudaAccessPropertyStreaming};
+            CHECK_CUDA(cudaStreamSetAttribute(compute, cudaStreamAttributeAccessPolicyWindow, &attr));
+        }
+        for (int nt = 0; nt < tma::kW2Bands; nt += step) {
+            CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
+            rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, false, false, kI>
+                <<<kSms, 512, 65536, compute>>>(
+                inter.p, inter_sc.p, c.csr.rows, c.csr.slot, c.csr.offs, c.csr.act, tile_ei.p, tile_moff.p, wave_tiles.p,
+                table.p, table.p + kE, nullptr, nullptr, band.p, ticket.p, c.out.p, ctr.p, kH, nt, step, kH, 0, false,
+                step, nullptr, 0u, c.M(), 0, 0, 0, nullptr, 0, c.M(), -1, 0, c.sh_x.p, c.sh_xs.p,
+                Chunk::weights().w.p, Chunk::weights().s.p, c.M(), 0, false);
+            CHECK_CUDA(cudaGetLastError());
+        }
+        attr.accessPolicyWindow = {};
+        if (pin.active) CHECK_CUDA(cudaStreamSetAttribute(compute, cudaStreamAttributeAccessPolicyWindow, &attr));
+    }
+    // Total, W2 (with one_w2) or shared expert (without), and the copies of W2 halves.
+    std::array<float, 3> milliseconds(bool one_w2) const {
+        const auto between = [](cudaEvent_t a, cudaEvent_t b) {
+            float ms = 0.f;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, a, b));
+            return ms;
+        };
+        std::array<float, 3> t{between(from, to), one_w2 ? between(w2_from, to) : between(from, w2_from), 0.f};
+        for (size_t i = 0; i + 1 < copy_marks_used; i += 2) t[2] += between(copy_marks[i], copy_marks[i + 1]);
+        return t;
     }
 
     // The M128 tiles of the experts [lo, lo + count).
@@ -387,10 +514,34 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                 if (waves < 3) continue;
                 CHECK_TRUE(rig.queued_sweep(c, on, alias, form) == waves, "wave count");
                 same(how + ", queued");
+                if (alias || c.M() < ow::kMinRowsFloor) continue;
+                CHECK_TRUE(rig.queued_sweep(c, on, alias, form, /*one_w2=*/true) == waves, "wave count");
+                same(how + ", one W2 pass");
             }
         }
     }
     return checks;
+}
+
+// Both ways in turn, the median of nine.
+void time_one_w2(Rig& rig, Chunk& c, const char* route) {
+    for (const int resident : {330, 290, 252}) {
+        const auto on = residents(resident, 5);
+        const int plan_tiles = ds41::prefill_p16b::plan_w2_direct_mr_bands(c.M(), kH, 12u << 20, 0, 0, 0, -1, 2).sub_nt;
+        std::vector<std::array<float, 3>> ms[3]; // per wave, one pass, one pass with bands twice as wide
+        int waves = 0;
+        for (int i = 0; i < 27; ++i) {
+            rig.w2_tiles = i % 3 == 2 ? std::min(4, 2 * plan_tiles) : 0;
+            waves = rig.queued_sweep(c, on, false, Form::kCompactFile, i % 3 != 0, true);
+            ms[i % 3].push_back(rig.milliseconds(i % 3 != 0));
+        }
+        for (auto& v : ms) std::sort(v.begin(), v.end());
+        std::printf("M=%5d %-10s resident=%d waves=%d: W2 per wave %.2f ms (%.2f..%.2f), shared %.2f | one W2 pass %.2f ms "
+                    "(%.2f..%.2f), W2 %.2f, copies %.2f | %d tiles %.2f ms, W2 %.2f\n",
+                    c.M(), route, resident, waves, ms[0][4][0], ms[0].front()[0], ms[0].back()[0], ms[0][4][1], ms[1][4][0],
+                    ms[1].front()[0], ms[1].back()[0], ms[1][4][1], ms[1][4][2], std::min(4, 2 * plan_tiles), ms[2][4][0], ms[2][4][1]);
+    }
+    rig.w2_tiles = 0;
 }
 
 int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks) {
@@ -414,6 +565,8 @@ int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::vector<int> rows(std::begin(kRowsDefault), std::end(kRowsDefault));
+    const bool time = argc > 1 && std::strcmp(argv[1], "--time") == 0;
+    if (time) { --argc; ++argv; }
     if (argc > 1) {
         rows.clear();
         for (int i = 1; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
@@ -432,6 +585,8 @@ int main(int argc, char** argv) {
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     CHECK_CUDA(cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, false, false, kI>),
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CHECK_CUDA(cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, false, false, kI>),
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
 
     const Slots slots;
     const int short_rows[2] = {std::min(g_max_m, 700), 129};
@@ -444,10 +599,13 @@ int main(int argc, char** argv) {
             {"six + single rows", hot_six(m, 130)}};
         for (const auto& [name, tok] : routes) {
             Chunk c(tok, ++seed);
-            checks += one_chunk(rig, c, name);
+            if (time) time_one_w2(rig, c, name);
+            else checks += one_chunk(rig, c, name);
         }
+        if (time) continue;
         std::printf("M=%5d: P43A + P24A equal to the scalar kernels on %zu routings\n", m, std::size(routes));
     }
+    if (time) return 0;
     // Two chunks of the largest size, then four that fit in the same tickets.
     const int m0 = w::kP43aMinM;
     Chunk a(zipf(g_max_m, 1.1, ++seed), ++seed), b(zipf(g_max_m, 1.1, ++seed), ++seed);

@@ -91,6 +91,7 @@
 #include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp2_expert_cache.hpp"
+#include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
@@ -445,6 +446,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
+        {"DS41_TP2_PREFILL_ONE_W2", "0", kOptIn, [] { return n(ds41::tp2_one_w2::env_min_rows()); }},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},

@@ -2,9 +2,11 @@
 // 32K layer-major encoder, and the tails of several prompts behind one pass over the experts.
 
 #include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
+#include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
@@ -473,7 +475,75 @@ void test_one_node_slots() {
     CHECK(tma::w1w3_blocks(960, 3, 2304) == 2 * tma::w1w3_blocks(960, 3));
 }
 
+// DS41_TP2_PREFILL_ONE_W2: the switch, the copies of the W2 half, their room, and the bands of two ranks.
+void test_one_w2_pass() {
+    namespace ow = ds41::tp2_one_w2;
+    for (const char* v : {static_cast<const char*>(nullptr), "", "x", "-1", "12a"}) CHECK(ow::parse_min_rows(v, 0) == 0);
+    CHECK(ow::parse_min_rows("0", 7) == 0 && ow::parse_min_rows("1", 0) == ow::kMinRowsDefault);
+    CHECK(ow::parse_min_rows("8192", 0) == 8192 && ow::parse_min_rows("300", 0) == ow::kMinRowsFloor);
+
+    // A copy gives W2 the same bytes as the slot: weights, scales and the wide rows behind packed scales.
+    const auto raw = ds41::tp::make_offload_blob_offsets(1152);
+    std::vector<uint8_t> memory(raw.slot_bytes + 256u), copied(raw.slot_bytes + 256u);
+    const auto align = [](std::vector<uint8_t>& v) { return v.data() + (256u - reinterpret_cast<uintptr_t>(v.data()) % 256u) % 256u; };
+    uint8_t* const slot = align(memory);
+    uint8_t* const copy = align(copied);
+    std::mt19937 rng(5);
+    for (auto& b : memory) b = static_cast<uint8_t>(rng());
+    for (const bool compact : {false, true}) {
+        const auto part = ow::w2_part(raw, compact);
+        CHECK(part.bytes % 16u == 0u && part.stride >= part.bytes && part.stride % ow::kStashAlign == 0u);
+        CHECK(part.from + part.bytes <= (compact ? kPacked.stride_bytes : raw.slot_bytes));
+        std::memcpy(copy, slot + part.from, part.bytes);
+        const uint8_t* const ref = tp2::make_slot_ref(slot, compact);
+        const auto view = tp2::view_expert_slot(ref, raw);
+        const auto a = ow::refs_in_slot(ref, raw), b = ow::refs_in_copy(copy, ref, raw);
+        CHECK(a.w2 == view.w2 && tp2::slot_ref_address(a.s2) == view.s2 && tp2::slot_ref_is_compact(a.s2) == compact);
+        CHECK(tp2::slot_ref_is_compact(b.s2) == compact);
+        CHECK(std::memcmp(a.w2, b.w2, raw.w2_bytes) == 0);
+        const size_t scales = compact ? kPacked.off_w2 - kPacked.off_s2 : raw.s2_bytes; // with the wide rows
+        CHECK(std::memcmp(tp2::slot_ref_address(a.s2), tp2::slot_ref_address(b.s2), scales) == 0);
+        CHECK(b.w2 >= copy && b.w2 + raw.w2_bytes <= copy + part.bytes);
+    }
+
+    // The copies stay inside the two buffers, clear of the rows that this rank keeps, and apart from each other.
+    const auto stride = ow::w2_part(raw, true).stride;
+    constexpr size_t kRow = static_cast<size_t>(ds41::kHiddenSize) * sizeof(float);
+    uint8_t* const shared = reinterpret_cast<uint8_t*>(uintptr_t{0x100000040});
+    uint8_t* const out    = reinterpret_cast<uint8_t*>(uintptr_t{0x200000080});
+    for (const int rows : {4096, 4097, 12000, 16384}) {
+        const int own = (rows + 1) / 2;
+        const auto s = ow::plan_stash(shared, out, 16384, own, stride);
+        CHECK(s.capacity() == s.ranges[0].pieces + s.ranges[1].pieces && s.capacity() >= 150);
+        CHECK(s.at(-1) == nullptr && s.at(s.capacity()) == nullptr);
+        for (int i = 0; i < s.capacity(); ++i) {
+            uint8_t* const p = s.at(i);
+            const bool first = i < s.ranges[0].pieces;
+            uint8_t* const lo = first ? shared : out + static_cast<size_t>(own) * kRow;
+            uint8_t* const hi = (first ? shared : out) + 16384u * kRow;
+            CHECK(reinterpret_cast<uintptr_t>(p) % ow::kStashAlign == 0u && p >= lo && p + stride <= hi);
+            CHECK(i == 0 || i == s.ranges[0].pieces || p == s.at(i - 1) + stride);
+        }
+    }
+    CHECK(ow::plan_stash(nullptr, out, 16384, 8192, stride).capacity() == 0);
+    CHECK(ow::plan_stash(shared, out, 16384, 16385, stride).capacity() == 0);
+    CHECK(ow::room_for_all(149, 235) && !ow::room_for_all(148, 235));
+    CHECK(ow::hold_budget(80) == 30 && ow::hold_budget(0) == 0);
+
+    // Two ranks have a band plan for every chunk, inside the slots of the ring. Three and four keep theirs.
+    using ds41::prefill_p16b::plan_w2_direct_mr_bands;
+    for (int m = 1024; m <= 16384; m += m < 4700 ? 1 : 61) {
+        const auto p = plan_w2_direct_mr_bands(m, 5120, 12u << 20, 0, 0, 0, -1, 2);
+        CHECK(p.valid && p.q_bytes <= (12u << 20) && p.num_bands * p.band_cols == 5120);
+        CHECK(p.q_rows == static_cast<int>(ds41::tp::sp_stride(m, 2)) && p.num_bands * (p.tiles_per_band / p.sub_nt) <= 32);
+    }
+    CHECK(plan_w2_direct_mr_bands(16384, 5120, 12u << 20, 0, 0, 0, -1, 2).num_bands == 20);
+    CHECK(plan_w2_direct_mr_bands(12288, 5120, 12u << 20, 0, 0, 0, -1, 2).num_bands == 10);
+    for (const int world : {3, 4}) CHECK(!plan_w2_direct_mr_bands(16384, 5120, 5u << 20, 0, 0, 0, -1, world).valid);
+}
+
 int main() {
+    test_one_w2_pass();
     test_one_node_slots();
     test_tma_switch();
     test_slot_index();
