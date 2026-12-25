@@ -88,13 +88,15 @@ static_assert(sizeof(TensorEntry) == 232, "TensorEntry layout mismatch");
 
 // Do the packs of all ranks hold this tensor in full? The counterpart of tp4_shard_policy() in pack/pack_model_1214.py.
 // What an option of the packer can split is told by its size. Vision is left out: --shard-vision splits it. The engine
-// refuses a pack with a part of engram.wkv.
+// refuses a pack with a part of engram.wkv. Only names and sizes count: packers before v0.7.0 put the image_* tensors
+// into another section, and a pack of theirs is as good as a new one.
 inline bool held_in_full(const TensorEntry& e, std::string_view name) noexcept {
     const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    const bool vision = name.rfind("vision.", 0) == 0 || name.rfind("aligner.", 0) == 0;
     const uint64_t block = has(".scale") ? uint64_t{ds41::tp::kScaleBlock} : 1u; // a scale stands for 32 weights
     const auto rows = [&](int full) { return e.shape[0] * block == static_cast<uint64_t>(full); };
     const auto cols = [&](int full) { return e.ndim == 2u && e.shape[1] * block == static_cast<uint64_t>(full); };
-    if (e.section == SEC_VISION_VIT || has(".ffn.experts.") || name == "head.weight") return false;
+    if (vision || has(".ffn.experts.") || name == "head.weight") return false;
     if (name == "embed.weight") return rows(ds41::kVocabSize);
     if (has(".attn.wq_b.")) return rows(ds41::kNumHeads * ds41::kHeadDim);
     if (has(".attn.wo_a.")) return rows(ds41::tp::kOMidDim);
