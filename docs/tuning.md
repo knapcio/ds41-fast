@@ -595,24 +595,27 @@ With the experts on the SSD, one Spark needs 5 to 15 s for a chunk of a prompt a
 - Next to an answer, a step takes one batch of short prompts instead of several, the oldest first, and at most 512 tokens in all, because a batch cannot stop between two layers. Every fourth turn at the latest goes to a long prompt.
 - The chunks of a prompt keep their rows and their order, and so do the output bits and the reuse of prefixes.
 
-The table is a simulation, not a measurement (`make build/test_decode_share_host && build/test_decode_share_host sweep 100`): the real planners with step times measured on one Spark, six clients for 8 minutes, prompts of up to 60K tokens, images and chats, mean of 100 runs. For `0` it gives 422 s for the slowest chat answer, and three live runs gave 316, 340 and 493 s.
+Measured on one Spark at 2,200&nbsp;MHz, one run per setting. The load is the same in both: 31 requests from six clients that send the next one when the last one is done, with prompts of up to 48K tokens, images, JSON and chats of 200 or 300 tokens. With 4 to 8 requests of a kind, small differences mean nothing.
 
-| `DS41_DECODE_SHARE` | Slowest chat answer | Time for 300 tokens, slowest / median | Longest pause | Prompt tokens/s next to answers | Mean time to first token |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| `0` | 422 s | 212 / 113 s | 46 s | 1,099 | 11 s |
-| `25` | 386 s | 163 / 113 s | 6 s | 782 (-29 %) | 21 s |
-| `33` | 349 s | 142 / 107 s | 6 s | 701 (-36 %) | 27 s |
-| `40` | 317 s | 130 / 100 s | 6 s | 640 (-42 %) | 32 s |
-| `50` | 266 s | 118 / 89 s | 6 s | 504 (-54 %) | 40 s |
+| | `0` | `33` (default) |
+| :--- | ---: | ---: |
+| Longest pause of an answer in the load | 13.6 s | 3.7 s |
+| Chat answer, slowest / median | 166 / 84 s | 115 / 84 s |
+| JSON answer, slowest / median | 94 / 56 s | 45 / 28 s |
+| Long prompt, slowest / median | 37 / 13 s | 102 / 32 s |
+| Request with an image, slowest / median | 22 / 21 s | 30 / 24 s |
+| Time to first token, mean of all | 10 s | 22 s |
+| All requests done after | 228 s | 213 s |
+| One prompt of 131K tokens next to one answer | 34 s | 66 s |
+| Tokens of that answer in this time, longest pause | 5, 20.3 s | 340, 2.9 s |
+| Four chats without a prompt | 28.7 tokens/s | 28.7 tokens/s |
 
-Measured on one Spark at 2,200&nbsp;MHz with such a load, one run per setting:
+So `33` keeps answers moving, and prompts pay for it: here the first token came after twice the time on average. The prefill itself also runs slower next to an answer. 131K tokens of repeated text took 43.6 s of it instead of 31.0 s, and the time for the answers comes on top.
 
-| `DS41_DECODE_SHARE` | Slowest chat answer | Longest pause of an answer | Slowest long prompt |
-| ---: | ---: | ---: | ---: |
-| `0` | {{tp1.share.off_chat_s}} s | {{tp1.share.off_pause_s}} s | {{tp1.share.off_prompt_s}} s |
-| `33` | {{tp1.share.on_chat_s}} s | {{tp1.share.on_pause_s}} s | {{tp1.share.on_prompt_s}} s |
+- Set `0` if the first token of long prompts matters more to you than running answers, for example for a batch of prompts whose answers nobody watches.
+- Nothing changes for a prompt that arrives while nobody else is being answered.
 
-Set `50` if answers matter more to you than prompts, and `0` for a batch of prompts whose answers nobody watches. On two Sparks a chunk already stops after every second or third layer, which by estimate gives answers about a quarter of the time. There the same simulation gains little (slowest chat answer 176 to 160 s with `33`) and the first token comes later, so it is off unless you set it.
+On two Sparks a chunk already stops after every second or third layer, which by estimate gives answers about a quarter of the time. A simulation showed little gain there (slowest chat answer 160 instead of 176 s with `33`) and a later first token, so it is off unless you set it.
 
 ### Server API
 
