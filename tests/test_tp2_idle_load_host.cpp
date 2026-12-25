@@ -205,7 +205,7 @@ void test_proxy(bool compact, bool compact_file) {
         ++seq;
         CHECK(proxy.submit_and_wait_layer(L, eids.data(), static_cast<uint32_t>(eids.size()), seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
     };
-    const auto check_all = [&](uint32_t want = kCap) {
+    const auto check_all = [&](uint32_t want = SimPool::kCap) {
         uint32_t n = 0u;
         for (uint16_t e = 0u; e < kNumExperts; ++e) {
             const uint8_t* const ref = table->load_hot_ptr_acquire(L, e);
