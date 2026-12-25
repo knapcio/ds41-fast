@@ -622,18 +622,18 @@ inline constexpr const char* cap_profile_name(CapProfile profile) noexcept {
     return profile == CapProfile::Tail ? "tail" : profile == CapProfile::Routed ? "routed" : "entropy";
 }
 
-// Fitted to recorded decode routes of two servers: the expert directory was replayed over them with every cap, and a
-// coordinate search moved the weights through the slot solver to the fewest cold experts, for one Spark (5,066 slots,
-// co-routed eviction) and two (10,720 slots, LFU) at once. The smallest layer keeps the 102 slots that the entropy set
-// gives it on one Spark, because that layer limits the rows of a step. On texts that the fit has not seen it has 3.0 %
-// fewer cold experts than the entropy set on one Spark and 3.5 % fewer on two.
+// Fitted to recorded decode routes of our own prompts only, never to those of a benchmark: the expert directory was
+// replayed over them with every cap, and a coordinate search moved the weights through the slot solver to the fewest cold
+// experts, for one Spark (5,325 slots) and two (10,720) at once, both with co-routed eviction. On one Spark the smallest
+// layer limits the rows of a step, so it never gets fewer slots than from the entropy set. A fit on one half of the
+// recording gives 2.7 to 3.0 % fewer cold experts on the other half on one Spark and 3.9 to 4.2 % on two.
 inline constexpr std::array<double, kTp2NumLayers> routed_1214_weights() noexcept {
     return {{
-        2.41, 2.19, 1.58, 1.23, 1.58, 1.22, 0.57, 0.55, // L00..L07
-        0.63, 0.56, 0.62, 0.66, 0.97, 1.44, 0.65, 1.77, // L08..L15
-        0.55, 0.95, 0.62, 1.84, 0.59, 0.61, 0.63, 1.60, // L16..L23
-        0.55, 0.56, 0.57, 0.79, 0.60, 0.65, 0.64, 0.81, // L24..L31
-        0.78, 0.81, 0.81, 0.90, 0.99, 1.65, 1.53, 1.63  // L32..L39
+        2.21, 2.06, 1.44, 1.13, 1.45, 1.05, 0.60, 0.58, // L00..L07
+        0.72, 0.53, 0.56, 0.60, 0.76, 1.21, 0.61, 1.50, // L08..L15
+        0.55, 0.77, 0.59, 1.93, 0.56, 0.60, 0.59, 1.43, // L16..L23
+        0.54, 0.53, 0.54, 0.75, 0.54, 0.62, 0.55, 0.73, // L24..L31
+        0.93, 0.89, 0.89, 1.00, 1.04, 1.33, 1.29, 1.37  // L32..L39
     }};
 }
 
