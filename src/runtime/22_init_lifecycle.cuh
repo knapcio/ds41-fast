@@ -2565,6 +2565,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // memory from the contiguous slabs of mode A.
     tp1_lm_subs_     = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
     tp1_lm_tail_     = tp1_lm_subs_ > 0 && ds41::tp1_lm::short_tail_from_env(weights_->world_size());
+    tp2_copy_slots_  = tp1_lm_subs_ > 0 ? ds41::tp1_lm::copy_slots_from_env(weights_->world_size()) : 0;
     share_max_parts_ = is_mode_a ? ds41::shared_prefill::max_parts_from_env(weights_->world_size()) : 0;
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
