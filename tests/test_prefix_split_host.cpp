@@ -519,7 +519,7 @@ struct Engine {
         }
     }
     bool pays(const ps::Line& line) const {
-        return (guards & kPays) == 0u || ps::forecast(shape(), line, parts < 2 ? 2 : 0, disp()).pays();
+        return (guards & kPays) == 0u || ps::waiting_pays(shape(), line, 2, disp());
     }
     // The queue with the new prompt `p`. `not_begun`: its internal requests.
     ps::Line line_with(uint64_t fresh, const std::vector<int32_t>& p, std::vector<uint64_t>& not_begun) {
@@ -707,7 +707,7 @@ struct Engine {
             own_rows = 0;
             if (plan[0].is_short) {
                 std::vector<uint8_t> solo;
-                for (const auto& sl : plan) solo.push_back(reqs.at(sl.request_id).micro ? 1u : 0u);
+                for (const auto& sl : plan) solo.push_back(reqs.at(sl.request_id).micro || reqs.at(sl.request_id).internal ? 1u : 0u);
                 for (const auto& g : ds41::group_prefill_slices(plan, kChunk, true, kShortRows, kShortRows, &solo)) {
                     turn.emplace_back();
                     for (size_t i = g.start_idx; i < g.start_idx + g.count; ++i) turn.back().push_back(plan[i].request_id);
@@ -1016,8 +1016,8 @@ static void test_bursts() {
 }
 
 // The comparison is an estimate. With several beginnings of 8,192 tokens and more, prompts can also use rows of each other without the
-// switch, and it misses some of that: of 300,000 batches with other seeds 123 were over the margin, all of this kind, by up to 85 s on
-// two nodes (in seconds of one node) and 19 s on one node. Shorter beginnings never were.
+// switch, and it misses some of that: of 300,000 batches with other seeds 101 were over the margin, one of them on one node (13 s) and
+// 100 on two nodes (up to 85 s, in seconds of one node). Shorter beginnings never were.
 static void test_nobody_waits_longer() {
     std::mt19937 rng(12);
     double gain = 0, most = -1e9;
@@ -1045,7 +1045,49 @@ static void test_nobody_waits_longer() {
     std::printf("  prompts at the same moment: %.0f s less waiting in all, nobody more than %.1f s longer, %d batches over one short chunk; %d waited, "
                 "%d beginnings dropped\n",
                 gain, most, over, waited, dropped);
-    REQUIRE(gain > 0 && waited > 1000 && dropped > 100 && over <= 12);
+    REQUIRE(gain > 0 && waited > 1000 && dropped > 100 && over <= 8);
+}
+
+// Two or four agents that start on one project at the same moment, and short beginnings beside texts of their own.
+static void test_agents_together() {
+    std::mt19937 rng(4);
+    for (const int parts : {4, 1}) {
+        int over = 0, n_all = 0, waited = 0;
+        double most = -1e9;
+        const auto count = [&](Together& b) {
+            const auto lost = b.run();
+            over += lost.first > b.on.longest + 0.01;
+            waited += b.on.waited > 0;
+            most = std::max(most, lost.first);
+            ++n_all;
+        };
+        for (const int32_t least : {8192, 16384, 20000, 24000, 32768, 50000}) {
+            for (const int n : {2, 4}) {
+                for (int round = 0; round < 100; ++round) {
+                    Together b(parts);
+                    const int32_t head = least + static_cast<int32_t>(rng() % 4000u);
+                    for (int i = 0; i < n; ++i) b.submit(conversation(head, 20 + static_cast<int32_t>(rng() % 1000u), i));
+                    count(b);
+                }
+            }
+        }
+        for (int round = 0; round < 2000; ++round) {
+            Together b(parts);
+            const int32_t head = 520 + static_cast<int32_t>(rng() % 1500u);
+            const int n = 2 + static_cast<int>(rng() % 5u);
+            for (int i = 0; i < n; ++i) {
+                const int32_t rest = 20 + static_cast<int32_t>(rng() % 1000u);
+                const bool stranger = rng() % 2u;
+                auto p = conversation(stranger ? 200 + static_cast<int32_t>(rng() % 1500u) : head, rest, i);
+                if (stranger) p[0] = 90000 + i;
+                b.submit(p);
+            }
+            count(b);
+        }
+        std::printf("  agents together, %s: they wait in %d of %d batches, %d over one short chunk, nobody more than %.1f s longer\n",
+                    parts == 4 ? "one node" : "two nodes", waited, n_all, over, most);
+        REQUIRE(over <= 3 && waited > 100);
+    }
 }
 
 // Prompts that come one after the other, twelve in three minutes on average, a third of them with a text of its own. Nobody knows what comes
@@ -1096,6 +1138,49 @@ static void test_arrivals() {
     }
 }
 
+// Agents that start on one project 15 s apart on average, one node. The first ones pay: each chunk behind the beginning takes a pass of its
+// own, the shortest goes first, and cold prompts would have shared one. So it pays from about the fourth or fifth conversation on. A single
+// prompt can lose much more than its short chunk, because another one goes first; the longest wait of all hardly changes.
+static void test_agents_apart() {
+    std::mt19937 rng(5);
+    std::printf("  agents 15 s apart, one node, first token off / on in s, mean (longest wait, middle one of 300 groups):");
+    for (const int n : {2, 3, 4, 6, 12}) {
+        double off = 0, on = 0;
+        std::vector<double> longest[2];
+        for (int round = 0; round < 300; ++round) {
+            const int32_t head = std::vector<int32_t>{1100, 6000, 20000}[static_cast<size_t>(round % 3)] + static_cast<int32_t>(rng() % 2000u);
+            std::vector<std::pair<double, std::vector<int32_t>>> come;
+            for (int i = 0; i < n; ++i) {
+                const double at = static_cast<double>(rng() % 15000u) / 1000 * n;
+                come.push_back({at, conversation(head, 20 + static_cast<int32_t>(rng() % 1000u), i)});
+            }
+            std::sort(come.begin(), come.end());
+            std::map<uint64_t, double> first[2];
+            for (const bool split : {false, true}) {
+                Engine e;
+                e.split = split;
+                for (size_t next = 0; next < come.size() || e.clients(); e.step()) {
+                    if (!e.clients()) e.now = std::max(e.now, come[next].first);
+                    for (; next < come.size() && come[next].first <= e.now; ++next) REQUIRE(e.submit(next + 1, come[next].second) == Engine::ok);
+                }
+                first[split ? 1 : 0] = e.first;
+                longest[split ? 1 : 0].push_back(0);
+            }
+            for (int i = 0; i < n; ++i) {
+                const uint64_t id = static_cast<uint64_t>(i) + 1;
+                const double at = come[static_cast<size_t>(i)].first;
+                off += (first[0].at(id) - at) / (300 * n);
+                on += (first[1].at(id) - at) / (300 * n);
+                for (const int k : {0, 1}) longest[k].back() = std::max(longest[k].back(), first[k].at(id) - at);
+            }
+        }
+        for (auto& l : longest) std::sort(l.begin(), l.end());
+        std::printf(" %d: %.1f/%.1f (%.0f/%.0f)", n, off, on, longest[0][150], longest[1][150]);
+        REQUIRE(n < 6 || on < off);
+    }
+    std::printf("\n");
+}
+
 int main() {
     test_switch();
     test_cut_point();
@@ -1111,7 +1196,9 @@ int main() {
     test_waiting_prompts_random();
     test_bursts();
     test_nobody_waits_longer();
+    test_agents_together();
     test_arrivals();
+    test_agents_apart();
     std::printf("test_prefix_split_host: PASS\n");
     return 0;
 }

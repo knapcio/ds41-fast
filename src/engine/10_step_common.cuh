@@ -2030,9 +2030,8 @@ inline bool split_pays_locked(const ds41_engine_t* engine, const ds41::prefix_sp
     shape.max_short = max_short_prompts(engine);
     shape.order = prefill_order_of(engine);
     shape.fairness = engine->prefill_fairness;
-    // Where cold prompts share passes, the comparison is with those: a replay of a running prompt runs alone.
-    const int32_t level = prefix_inflight_active(engine) && shape.prompts < 2 ? engine->prefix_resume_level : 0;
-    return ds41::prefix_split::forecast(shape, line, level, prefix_dispatch_thresholds(engine)).pays();
+    const int32_t level = prefix_inflight_active(engine) ? engine->prefix_resume_level : 0;
+    return ds41::prefix_split::waiting_pays(shape, line, level, prefix_dispatch_thresholds(engine));
 }
 
 // Does a live request still wait for the internal request with this serial?

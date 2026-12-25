@@ -318,7 +318,8 @@ inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line,
             if (const pr::Plan plan = resumed(w); plan.found) unblock = unblock > 0 ? std::min(unblock, plan.keep_len) : plan.keep_len;
         }
     }
-    for (size_t b = 0; b < helper.size(); ++b) if (first[b] != nullptr) split.push_back({helper[b]});
+    // A short one runs in a batch of its own, like every internal request. A long one goes along with cold prompts.
+    for (size_t b = 0; b < helper.size(); ++b) if (first[b] != nullptr) split.push_back({helper[b], line.beginnings[b] <= shape.short_rows});
 
     std::vector<double> before(n), after(n);
     const auto index = [&](uint64_t id) {
@@ -365,6 +366,12 @@ inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line,
         f.sum += after[i] - before[i];
     }
     return f;
+}
+// Where cold prompts share passes, a prompt behind a long running one either goes along with others or uses its rows. Which of the two it
+// will be depends on when the running one is through, so waiting has to pay against both.
+inline bool waiting_pays(const prefill_forecast::Shape& shape, const Line& line, int32_t level = 0,
+                         const ds41::prefix_resume::DispatchThresholds& disp = {}) {
+    return forecast(shape, line, level, disp).pays() && (level <= 0 || shape.prompts < 2 || forecast(shape, line, 0, disp).pays());
 }
 
 // A client's submit beside internal requests.
