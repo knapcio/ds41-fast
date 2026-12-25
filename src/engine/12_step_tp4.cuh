@@ -590,7 +590,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // DS41_DECODE_SHARE: on one rank the only reason to look at the running answers here.
     const bool share_on = slice.share.on() && slice.cfg.force_mask == 0u;
     ds41::PrefillOrder pf_order = engine->prefill_order;
-    pf_order.one_group = share_on;
+    pf_order.one_group = share_on || nvme_offload_active_locked(engine);
     const bool policy_counts = (slice_bookkeeping && (slice_policy || !share_on)) ||
         (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
     auto count_decoders = [&]() {
@@ -1089,7 +1089,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             slice.add_part(std::move(p), slot_ids.data(), tokens, positions.data(), sps.data());
             q.prefill_wait_turns = 0;
             q.stepped = true;
-            q.resume_first_chunk = 0; // set only for a chunk alone
         }
         for (const auto& q : pf_q) { // the others wait for all of them
             if (std::none_of(chunks.begin(), chunks.end(), [&](const auto& c) { return c.request_id == q.request_id; })) {
@@ -1120,6 +1119,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             return DS41_ERR_INTERNAL;
         }
         engine->step_committed_mutation = true;
+        // Only now: a start that failed is tried again, and with the same rows. Set only for a chunk alone.
+        for (const auto& c : chunks) engine->reqs.at(c.request_id).resume_first_chunk = 0;
         return advance_slice(/*start=*/true);
     };
 
@@ -1174,6 +1175,28 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                          q.images, lo, hi, engine->max_prefill_chunk, q.prefix_reused > 0));
             };
             auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool { return vis_class_of(r, lo, hi); };
+            // Takes back what this chunk has armed for its images, also when an exception ends the step: the pointers belong to
+            // the request and must not reach the next forward.
+            struct Rank0VisTxGuard {
+                ds41_engine_t* eng = nullptr;
+                bool active = false;
+                bool local_inject_armed = false;
+                void disarm_all() noexcept {
+                    active = false;
+                    local_inject_armed = false;
+                }
+                ~Rank0VisTxGuard() noexcept {
+                    if (eng) {
+                        if (active) {
+                            eng->cluster.abort_after_vision_fault();
+                        }
+                        if (active || local_inject_armed) {
+                            eng->tp4_runtime.set_next_vision_inject(nullptr);
+                            eng->tp4_runtime.set_next_vision_class(false);
+                        }
+                    }
+                }
+            };
             // The image rows of this prompt in [lo, hi), num_embeds = 0 if there are none.
             auto vis_rows = [&](int32_t lo, int32_t hi) noexcept {
                 ds41::vision::VisionInjectDesc d{};
@@ -1457,14 +1480,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (chunks.size() > 1u ||
                     (!chunks.empty() && ds41::decode_share::next_cut(0, pass, slice.layer_clock) != 0u)) {
                     const auto images = vis_rows(r.prefill_done, r.prefill_done + chunk);
+                    Rank0VisTxGuard pass_guard{engine, false, true}; // the pass has taken both over when start_pass() returns
                     engine->tp4_runtime.set_next_vision_inject(&images);
                     engine->tp4_runtime.set_next_vision_class(image_chunk && images.num_embeds == 0u);
                     const ds41_status_t sst = start_pass(chunks);
-                    if (sst != DS41_OK) {
-                        engine->tp4_runtime.set_next_vision_inject(nullptr);
-                        engine->tp4_runtime.set_next_vision_class(false);
-                        return sst;
-                    }
+                    if (sst != DS41_OK) return sst;
                     continue;
                 }
             }
@@ -1712,26 +1732,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             //   - `active` owns distributed transport abort (armed immediately before wire publish)
             //   - `local_inject_armed` owns local one-shot descriptor/class cleanup independently
             //     of cluster activity (so single-rank OOM in grammar staging never leaves stale ptrs!)
-            struct Rank0VisTxGuard {
-                ds41_engine_t* eng = nullptr;
-                bool active = false;
-                bool local_inject_armed = false;
-                void disarm_all() noexcept {
-                    active = false;
-                    local_inject_armed = false;
-                }
-                ~Rank0VisTxGuard() noexcept {
-                    if (eng) {
-                        if (active) {
-                            eng->cluster.abort_after_vision_fault();
-                        }
-                        if (active || local_inject_armed) {
-                            eng->tp4_runtime.set_next_vision_inject(nullptr);
-                            eng->tp4_runtime.set_next_vision_class(false);
-                        }
-                    }
-                }
-            } vis_tx_guard{engine, false, false};
+            Rank0VisTxGuard vis_tx_guard{engine, false, false};
 
             // v0.7 Native Vision: if this chunk overlaps the request's image spans, broadcast
             // only this chunk's BF16 rows to workers over RoCE Direct-MR or TCP FIFO with a
