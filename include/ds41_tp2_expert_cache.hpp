@@ -703,6 +703,9 @@ public:
         }
     }
 
+    // The experts of the last step, for a score without a step of its own.
+    const uint64_t* last_active() const noexcept { return prev_.data(); }
+
     // An expert that a prefill has made resident counts as used just now.
     void record_seed(uint16_t eid) noexcept { recent_[eid] = std::max(recent_[eid], kRecentUnit); }
 
@@ -1300,7 +1303,45 @@ public:
         return true;
     }
 
-    bool apply_post_prefill_entry(const PrefillAdmitEntry& entry) noexcept {
+    // Plans which experts come in while no request runs (ds41_tp2_idle_load.hpp): the missing ones with the highest
+    // `value`, up to `max_admit`. Each takes a free slot or replaces the resident with the lowest value among the `worst`
+    // that the next decode steps would evict first, if that value is lower. Loan slots stay as they are.
+    void plan_idle_load(const std::array<uint32_t, kNumExperts>& value, uint32_t worst, uint32_t max_admit,
+                        std::vector<PrefillAdmitEntry>& out) const {
+        if (has_pending_ || policy_ != EvictionPolicy::CoRouted) return;
+        std::vector<uint16_t> want;
+        std::vector<int32_t>  free, go;
+        for (uint16_t e = 0u; e < kNumExperts; ++e) {
+            if (slot_of_[e] == kNotResident && value[e] > 0u) want.push_back(e);
+        }
+        for (uint32_t s = pin_count_; s < base_cap_; ++s) {
+            (eid_of_slot_[s] == kInvalidExpert ? free : go).push_back(static_cast<int32_t>(s));
+        }
+        std::array<int64_t, kNumExperts> keep{};
+        const CoRoutingStats stats = settled_stats();
+        stats.keep_scores(stats.last_active(), keep);
+        const auto eid = [&](int32_t s) { return eid_of_slot_[static_cast<uint32_t>(s)]; };
+        std::sort(go.begin(), go.end(), [&](int32_t a, int32_t b) noexcept {
+            return keep[eid(a)] != keep[eid(b)] ? keep[eid(a)] < keep[eid(b)] : eid(a) < eid(b);
+        });
+        if (go.size() > worst) go.resize(worst);
+        std::stable_sort(go.begin(), go.end(), [&](int32_t a, int32_t b) noexcept { return value[eid(a)] < value[eid(b)]; });
+        std::stable_sort(want.begin(), want.end(), [&](uint16_t a, uint16_t b) noexcept { return value[a] > value[b]; });
+        size_t f = 0u, g = 0u;
+        for (size_t i = 0u; i < want.size() && i < max_admit; ++i) {
+            if (f < free.size()) {
+                out.push_back({layer_idx_, want[i], -1, free[f++], 0u});
+            } else if (g < go.size() && value[eid(go[g])] < value[want[i]]) {
+                out.push_back({layer_idx_, want[i], static_cast<int32_t>(eid(go[g])), go[g], 0u});
+                ++g;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // `used`: the prompt that just ran needed the expert. Without it the expert is the first to leave again.
+    bool apply_post_prefill_entry(const PrefillAdmitEntry& entry, bool used = true) noexcept {
         if (has_pending_ || entry.layer != layer_idx_ || entry.expert_id >= kNumExperts) return false;
         const uint32_t cap = effective_cap();
         if (entry.ram_slot < static_cast<int32_t>(pin_count_) ||
@@ -1321,9 +1362,9 @@ public:
         slot_of_[entry.expert_id] = entry.ram_slot;
         eid_of_slot_[s]           = entry.expert_id;
         last_used_[s]             = ++tick_;
-        last_step_[s]             = (step_count_ > 0ULL) ? step_count_ : 1ULL;
+        last_step_[s]             = !used ? 0ULL : (step_count_ > 0ULL) ? step_count_ : 1ULL;
         lfu_score_[s]             = eff_admit_score;
-        if (policy_ == EvictionPolicy::CoRouted) co_routing_.record_seed(entry.expert_id);
+        if (used && policy_ == EvictionPolicy::CoRouted) co_routing_.record_seed(entry.expert_id);
         return true;
     }
 

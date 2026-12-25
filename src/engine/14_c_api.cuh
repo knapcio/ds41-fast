@@ -4721,6 +4721,24 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
             nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
         }
         if (engine->cfg.rank != 0) return DS41_OK;
+        uint32_t load_ms = 0u;
+        if (engine->reqs.empty() && nvme_offload_active_locked(engine)) {
+            std::string err;
+            if (!engine->tp4_runtime.tp2_idle_load(&load_ms, &err)) {
+                std::fprintf(stderr, "[ds41_engine] idle_tick: %s\n", err.c_str());
+                engine->fatal_faulted = true;
+                engine->terminal_fault = true;
+                abort_cluster_fatal_locked(engine);
+                return DS41_ERR_INTERNAL;
+            }
+        }
+        // While experts come in piece by piece, the work below keeps its own pace.
+        const auto now = std::chrono::steady_clock::now();
+        if (load_ms == 1u && now < engine->idle_upkeep_due) {
+            *next_ms = load_ms;
+            return DS41_OK;
+        }
+        engine->idle_upkeep_due = now + std::chrono::milliseconds(500);
         engine->maint_deferred_since = {};
         bool ok = true;
         if (engine->nvme_kv) {
@@ -4741,6 +4759,7 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
                 if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             }
         }
+        if (load_ms > 0u && (*next_ms == 0u || *next_ms > load_ms)) *next_ms = load_ms;
         return ok ? DS41_OK : DS41_ERR_INTERNAL;
     } catch (const std::bad_alloc&) {
         std::lock_guard<std::mutex> lk(engine->mu);

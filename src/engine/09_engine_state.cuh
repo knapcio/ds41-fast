@@ -115,6 +115,7 @@ struct ds41_engine_t {
     std::chrono::steady_clock::time_point early_step_t0{}; // when the first of them was published
     bool first_token_first = true;                         // DS41_FIRST_TOKEN_FIRST (rank 0, host order only)
     std::chrono::steady_clock::time_point maint_deferred_since{}; // first step that skipped a due tick (zero: none)
+    std::chrono::steady_clock::time_point idle_upkeep_due{};      // next KV work of idle ticks that also load experts
     bool batch_prefix_sample = false;                      // DS41_SYNC_BATCH_PREFIX_SAMPLE, read once at startup
     ds41::TargetLogitRecycler recycler{4096};
 

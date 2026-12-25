@@ -617,17 +617,27 @@ public:
         (void)cache_->layer(layer).plan_post_prefill_admit(hist, max_admit, out, &order);
     }
 
+    // DS41_TP2_IDLE_LOAD. The caller has waited for all decode requests.
+    void plan_idle_load(uint32_t layer, const std::array<uint32_t, kNumExperts>& value, uint32_t worst, uint32_t max_admit,
+                        std::vector<PrefillAdmitEntry>& out) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || layer >= kNumLayers) return;
+        cache_->settle_step(layer);
+        cache_->layer(layer).plan_idle_load(value, worst, max_admit, out);
+    }
+
     // DS41_TP2_PREFILL_SEED: makes an expert resident whose bytes a prefill sweep has just read. The caller
     // has waited for all decode requests. `copy(dst_slot)` queues the copy on the stream that runs the sweep,
     // so work that is queued earlier still reads the replaced expert and later work reads the new one.
     // A failure leaves the slot undefined and latches a fault.
+    // `used`: see Tp2LayerDirectory::apply_post_prefill_entry.
     template <typename CopyFn>
-    bool admit_prefill_expert(const PrefillAdmitEntry& entry, CopyFn&& copy) {
+    bool admit_prefill_expert(const PrefillAdmitEntry& entry, CopyFn&& copy, bool used = true) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (!initialized_ || is_faulted() || !split_table_) return false;
         if (entry.layer >= kNumLayers || entry.expert_id >= kNumExperts || entry.ram_slot < 0) return false;
         uint8_t* const dst = backing_.resident_slot_ptr(entry.layer, static_cast<uint32_t>(entry.ram_slot));
-        if (!dst || !cache_->layer_mut(entry.layer).apply_post_prefill_entry(entry)) return false;
+        if (!dst || !cache_->layer_mut(entry.layer).apply_post_prefill_entry(entry, used)) return false;
         if (entry.victim_eid >= 0) {
             const uint16_t victim = static_cast<uint16_t>(entry.victim_eid);
             split_table_->clear_hot(entry.layer, victim);
