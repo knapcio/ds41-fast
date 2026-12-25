@@ -72,6 +72,17 @@ inline bool short_tail_from_env(int world_size) noexcept {
     return short_tail(world_size, std::getenv("DS41_TP1_LAYER_MAJOR_TAIL"));
 }
 
+// DS41_PREFILL_COPY_COLD (one rank, default 0): so many cold experts of a wave go to device memory before the matrix
+// kernels of a joined launch (DS41_PREFILL_JOIN_CHUNKS) read them. The bank is pinned host memory, which the GPU never
+// keeps in its L2 cache, so every tile reads the weights from DRAM again. `1` = kCopySlots.
+inline constexpr int kCopySlots    = 24;
+inline constexpr int kMaxCopySlots = 48;
+inline int copy_slots(int world_size, const char* v) noexcept {
+    const int n = world_size == 1 && v ? std::atoi(v) : 0;
+    return n == 1 ? kCopySlots : std::clamp(n, 0, kMaxCopySlots);
+}
+inline int copy_slots_from_env(int world_size) noexcept { return copy_slots(world_size, std::getenv("DS41_PREFILL_COPY_COLD")); }
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Which chunks go together
 
@@ -191,6 +202,7 @@ struct Loan {
     int                                                          frames = 0; // 0: no room
     int                                                          rows   = 0;
     std::array<uint32_t, kNumLayers>                             slots{};    // the last slots of each layer
+    std::array<uint32_t, kNumLayers>                             whole{};    // the last ones of them hold no buffer
     std::array<std::array<Place, kNumBuffers>, kMaxSubchunks>    at{};
 
     uint32_t total_slots() const noexcept {
@@ -287,6 +299,24 @@ inline Loan plan_largest_loan(int max_subs, int rows, uint64_t slot_bytes,
         if (loan.frames == n) return loan;
     }
     return {};
+}
+
+// Adds up to `want` whole slots to a loan that has frames, one by one from the layer that lends the least so far. Layers
+// before kFirstLender only give more if they lend already. The number of slots added.
+inline uint32_t add_whole_slots(Loan& loan, uint32_t want, const std::array<uint32_t, kNumLayers>& lendable) noexcept {
+    uint32_t added = 0u;
+    for (; loan.frames > 0 && added < want; ++added) {
+        int best = -1;
+        for (int l = kNumLayers - 1; l >= kLowestLender; --l) {
+            const auto i = static_cast<size_t>(l);
+            if (loan.slots[i] >= lendable[i] || (l < kFirstLender && loan.slots[i] == 0u)) continue;
+            if (best < 0 || loan.slots[i] < loan.slots[static_cast<size_t>(best)]) best = l;
+        }
+        if (best < 0) break;
+        ++loan.slots[static_cast<size_t>(best)];
+        ++loan.whole[static_cast<size_t>(best)];
+    }
+    return added;
 }
 
 // What the ranks compare before they start: `work` and the slots that every layer lends for it. Never 0.

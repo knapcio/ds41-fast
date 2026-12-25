@@ -50,6 +50,7 @@ static_assert(kPacked != 0, "both offload widths have compact slots");
 constexpr int kSlots = 96; // physical slots. Experts share them, no two neighbours the same.
 constexpr int kBank = 24;
 constexpr int kAllSlots = kSlots + 2 * kBank; // the two banks of queued_sweep() lie behind the others
+constexpr int kCopySlots = 5; // fewer than a wave has cold experts, so that it reads from both places
 
 int g_max_m = 0;
 
@@ -59,6 +60,7 @@ int slot_of(int e) { return (e * 37 + e / kSlots) % kSlots; }
 // the compact layout.
 struct Slots {
     Buf<uint8_t> mem{kAllSlots * kSlot}, packed{kAllSlots * kPacked};
+    Buf<uint8_t> copy{kCopySlots * kSlot}, copy_packed{kCopySlots * kPacked}; // DS41_PREFILL_COPY_COLD
     tma::SlotIndex index;
     std::vector<tma::TensorMapBytes> maps, pipe_maps;
 
@@ -90,7 +92,8 @@ struct Slots {
             CHECK_TRUE(fits, "compact slot");
         }
         index.clear(kRaw);
-        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && index.add_slab(packed.p, kAllSlots, /*compact=*/true), "slabs");
+        CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && index.add_slab(packed.p, kAllSlots, /*compact=*/true) &&
+                   index.add_slab(copy.p, kCopySlots) && index.add_slab(copy_packed.p, kCopySlots, /*compact=*/true), "slabs");
         maps.resize(2 * size_t(index.size()));
         pipe_maps.resize(maps.size());
         CHECK_TRUE(index.for_each([&](int32_t i, const uint8_t* slot) {
@@ -111,6 +114,9 @@ struct Slots {
     const uint8_t* ref(int e, bool compact) const {
         const size_t i = size_t(slot_of(e));
         return compact ? ds41::tp2::make_slot_ref(packed.p + i * kPacked, true) : mem.p + i * kSlot;
+    }
+    uint8_t* copy_ref(int i, bool compact) const {
+        return compact ? ds41::tp2::make_slot_ref(copy_packed.p + size_t(i) * kPacked, true) : copy.p + size_t(i) * kSlot;
     }
 };
 
@@ -174,6 +180,9 @@ struct Rig {
     cudaEvent_t loaded[2]{}, used[2]{};
     bool one_fence = true; // DS41_W2_ONE_FENCE of the next tensor-core sweeps
     bool pipe = false; // W1/W3 in the pipelined kernel
+    int copy_cold = 0; // slots for copies of cold experts in a joined sweep
+    int copied = 0;
+    Buf<uint32_t> copy_words{2}; // pool counter and fault of the copy
 
     // `rows`: of the largest chunk, `all_rows`: of the chunks behind one set of waves.
     explicit Rig(const Slots& s, int rows, int all_rows)
@@ -284,6 +293,9 @@ struct Rig {
         }
         std::vector<int32_t> ei(tma::kTileCap), moff(tma::kTileCap);
         std::array<const uint8_t*, kE> bases{};
+        std::array<int, kE> pairs_of{};
+        for (int i = 0; i < j.n_act; ++i) pairs_of[size_t(j.active_exp[size_t(i)])] = j.expert_offs[size_t(i + 1)] - j.expert_offs[size_t(i)];
+        copy_words.fill(0);
         auto table = std::make_unique<tma::WaveTable>();
         int launches = 0;
         for (size_t wi = 0; wi < plan.waves.size(); ++wi) {
@@ -291,6 +303,15 @@ struct Rig {
             const size_t bank = wi & 1u;
             bases.fill(nullptr);
             for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, is_compact(form, resident[e]));
+            // As tp2_copy_cold() does it, for every expert with rows. All waves use the same few slots.
+            uint16_t eids[kE];
+            const int n_copies = tma::plan_copies(wave.active_cold_eids, pairs_of, copy_cold, eids, /*min_rows=*/1);
+            for (int i = 0; i < n_copies; ++i, ++copied) {
+                uint8_t* const to = slots.copy_ref(i, form != Form::kRaw);
+                CHECK_CUDA(sp::launch_tp2_fill_resident_slot(to, bases[eids[i]], form == Form::kCompactFile ? kPacked : kSlot,
+                                                             copy_words.p, copy_words.p + 1, kSms, nullptr));
+                bases[eids[i]] = to;
+            }
             CHECK_TRUE(tma::fill_wave_table(bases.data(), slots.index, slots.maps, *table), "wave table");
             CHECK_CUDA(cudaMemcpy(maps.p + bank, table.get(), sizeof(tma::WaveTable), cudaMemcpyHostToDevice));
             const auto part = wl::find_wave_csr_slice(j.active_exp.data(), j.n_act, wave.e_lo, wave.e_hi);
@@ -318,6 +339,7 @@ struct Rig {
             }
         }
         check_tickets();
+        CHECK_TRUE(copy_words.get()[1] == 0u, "fault of a copy");
         return launches;
     }
 
@@ -523,12 +545,17 @@ int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks) {
         for (const Form form : {Form::kRaw, Form::kCompactResidents, Form::kCompactFile}) for (const bool one_fence : {false, true}) {
             const bool alias = form == Form::kCompactResidents;
             rig.one_fence = one_fence;
-            launches[cap == most] = rig.joined_sweep(chunks, on, alias, form, cap);
-            same(", joined, cap " + std::to_string(cap) + (one_fence ? ", one fence" : ", two fences"));
+            for (const int copies : {0, kCopySlots}) {
+                rig.copy_cold = copies;
+                launches[cap == most] = rig.joined_sweep(chunks, on, alias, form, cap);
+                same(", joined, cap " + std::to_string(cap) + (one_fence ? ", one fence" : ", two fences") + (copies ? ", copied" : ""));
+            }
         }
     }
+    CHECK_TRUE(rig.copied > 0, "no expert was copied");
     CHECK_TRUE(most == room || launches[1] > launches[0], "the smaller cap split no wave");
-    std::printf("%zu chunks, %d pairs: %d and %d joined launches equal to one chunk at a time\n", chunks.size(), all, launches[0], launches[1]);
+    std::printf("%zu chunks, %d pairs: %d and %d joined launches equal to one chunk at a time, %d copies of cold experts\n",
+                chunks.size(), all, launches[0], launches[1], std::exchange(rig.copied, 0));
     return checks;
 }
 

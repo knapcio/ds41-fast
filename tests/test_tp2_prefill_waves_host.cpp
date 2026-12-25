@@ -453,6 +453,9 @@ void test_wiring() {
     CHECK(has(init, "ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank))"));
     // A joined launch cannot take the pipelined kernel, so its tables hold the other maps.
     CHECK(has(waves, "tp2_pf_pipe_ = false; // reads the rows of one chunk only"));
+    // The copies of cold experts come behind the reads of the wave and in front of its table. Seeds keep their source.
+    CHECK(has(waves, "if (joined && !tp2_copy_refs_.empty() && !tp2_copy_cold(") && has(waves, "tp2_admit_seed(seed, cold_slot(bank"));
+    CHECK(waves.find("!tp2_copy_cold(wave") < waves.find("wl::build_wave_effective_ptrs(wave"));
     CHECK(has(waves, "launch_tp2_prefill_w1w3_slots(") && has(waves, "launch_tp2_prefill_w2_wave_accum_slots("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
@@ -550,8 +553,20 @@ void test_join_plan() {
     CHECK(tma::join_bytes(65536) < (4u << 20));
 }
 
+void test_copy_plan() {
+    const std::vector<uint16_t> cold{3, 7, 20, 21, 300, 383};
+    std::array<int, tma::kExperts> rows{};
+    rows[3] = tma::kCopyMinRows; rows[7] = tma::kCopyMinRows - 1; rows[20] = 900; rows[21] = 5000; rows[300] = 900; rows[5] = 9000;
+    uint16_t out[tma::kExperts]{};
+    const auto plan = [&](int slots) { return std::vector<uint16_t>(out, out + tma::plan_copies(cold, rows, slots, out)); };
+    CHECK((plan(24) == std::vector<uint16_t>{3, 20, 21, 300}) && (plan(4) == std::vector<uint16_t>{3, 20, 21, 300}));
+    CHECK((plan(3) == std::vector<uint16_t>{21, 20, 300}) && (plan(1) == std::vector<uint16_t>{21}) && plan(0).empty());
+    CHECK(tma::plan_copies(std::vector<uint16_t>{}, rows, 24, out) == 0);
+}
+
 int main() {
     test_join_plan();
+    test_copy_plan();
     test_one_node_slots();
     test_tma_switch();
     test_slot_index();

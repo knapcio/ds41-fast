@@ -186,6 +186,23 @@ inline bool parse_join(const char* raw, int world_size) noexcept {
 }
 inline bool join_from_env(int world_size) noexcept { return parse_join(std::getenv("DS41_PREFILL_JOIN_CHUNKS"), world_size); }
 
+// A copy to device memory costs an expert about two reads. It pays from this many rows of a joined launch on
+// (tests/bench_tp1_super_csr_gpu.cu).
+inline constexpr int kCopyMinRows = 192;
+
+// The cold experts of a wave that go to device memory first: those with the most rows, at most `slots`. `rows[e]` counts
+// the rows of expert e in all chunks. The order of `cold` decides between equals. Returns how many are in `out`.
+template <class Eids, class Rows>
+int plan_copies(const Eids& cold, const Rows& rows, int slots, uint16_t (&out)[kExperts], int min_rows = kCopyMinRows) {
+    int n = 0;
+    for (const auto e : cold) {
+        if (rows[static_cast<size_t>(e)] >= min_rows && n < kExperts) out[n++] = static_cast<uint16_t>(e);
+    }
+    if (n <= slots) return n;
+    std::stable_sort(out, out + n, [&](uint16_t a, uint16_t b) { return rows[a] > rows[b]; });
+    return std::max(slots, 0);
+}
+
 struct JoinedRows {
     const uint8_t* act[kJoinMaxChunks];
     const uint8_t* scale[kJoinMaxChunks];

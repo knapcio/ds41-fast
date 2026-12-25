@@ -230,15 +230,22 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             at(f.positions, ds41::tp1_lm::kPositions);
             at(f.engram, ds41::tp1_lm::kEngramRaw);
         }
+        for (int l = 0; l < kNumLayers; ++l) {
+            const auto i = static_cast<size_t>(l);
+            const uint32_t end = rt.tp2_cache_dir_.layer(static_cast<uint32_t>(l)).base_cap() + loan.slots[i];
+            for (uint32_t k = end - loan.whole[i]; k < end; ++k) {
+                rt.tp2_copy_refs_.push_back(rt.tp2_pool_backing_.resident_slot_ptr(static_cast<uint32_t>(l), k));
+            }
+        }
         if (!std::exchange(rt.tp1_lm_logged_, true)) {
             int lowest = kNumLayers - 1;
             while (lowest > ds41::tp1_lm::kLowestLender && loan.slots[static_cast<size_t>(lowest) - 1u] != 0u) --lowest;
             std::fprintf(stderr, "[ds41_tp1_lm] layer-major prefill: %d chunks of %d rows per encoder sweep, %u slots "
-                         "(%llu MiB) borrowed from L%d..L%d until layer 20\n",
+                         "(%llu MiB) borrowed from L%d..L%d until layer 20, %zu of them for copies of cold experts\n",
                          group.count, group.chunk_rows, loan.total_slots(),
                          static_cast<unsigned long long>(
                              (loan.total_slots() * rt.tp2_pool_backing_.resident_slot_stride()) >> 20),
-                         lowest, kNumLayers - 1);
+                         lowest, kNumLayers - 1, rt.tp2_copy_refs_.size());
         }
         return true;
     }
@@ -246,6 +253,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
     // Waits for the GPU, then gives the slots back. They stay out of the cache if the wait fails.
     bool give_back(std::string* err) {
         if (!lent) return true;
+        rt.tp2_copy_refs_.clear(); // no later sweep may use them, whatever happens below
         if (std::exchange(engram_series, false)) rt.engram_.finish_prefetch(); // it writes into the slots
         if (!rt.rejoin_aux_stream_checked(err, "tp1 layer-major aux join") ||
             !check_cuda(cudaStreamSynchronize(rt.stream_), "tp1 layer-major release", err)) {
@@ -492,6 +500,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         loan = ds41::tp1_lm::plan_loan(group.count, group.chunk_rows, tp2_pool_backing_.resident_slot_stride(),
                                        tp1_lm_lendable(), weights_->world_size(), engram_.start_prefetch_series != nullptr);
         if (loan.frames != group.count) reason = "no slots to borrow";
+        else if (tp2_copy_slots_ > 0) (void)ds41::tp1_lm::add_whole_slots(loan, static_cast<uint32_t>(tp2_copy_slots_), tp1_lm_lendable());
     }
     if (tp1_lm_split()) {
         // The ranks must take the same way, and lend the same slots so that their caches stay equal.

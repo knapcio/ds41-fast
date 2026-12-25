@@ -459,6 +459,7 @@ std::vector<Row> table() {
              using ds41::tp2_prefill_tma::join_from_env;
              return b(join_from_env(1) && !join_from_env(2));
          }},
+        {"DS41_PREFILL_COPY_COLD", "0", kOptIn, [] { return n(ds41::tp1_lm::copy_slots_from_env(1)); }},
         {"DS41_TP1_LAYER_MAJOR_TAIL", "1", kOn, [] {
              // On at one node only.
              using ds41::tp1_lm::short_tail_from_env;
