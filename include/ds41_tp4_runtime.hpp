@@ -5865,8 +5865,10 @@ private:
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
     cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
-    cudaEvent_t    tp2_promo_ev_[3]     = {nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_; captured by graphs, so never a bank event
-    cudaStream_t   s_promo_             = nullptr; // DS41_TP2_PROMO_STREAM: the promotions of a layer, up to the split of the next one
+    cudaEvent_t    tp2_promo_ev_[4]     = {nullptr, nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_, fork of the cold experts; captured by graphs, so never a bank event
+    cudaStream_t   s_promo_             = nullptr; // for the two switches below
+    bool           tp2_promo_late_      = false;   // DS41_TP2_PROMO_STREAM: s_promo_ has the promotions of a layer, up to the split of the next one
+    bool           tp2_cold_beside_     = false;   // DS41_TP2_COLD_BESIDE: s_promo_ has the cold experts of a layer, up to its combine
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
