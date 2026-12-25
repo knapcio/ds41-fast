@@ -365,9 +365,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             ds41::pack::PackLoadOptions load_opts{};
             ds41::pack::ExternalTensorSinks sinks;
             if (embed_plan.offload) sinks.add(&eng->embed_cache);
-            if (draft_plan.slots > 0) {
-                eng->draft_experts.configure(draft_plan.slots);
+            const bool draft_cache = draft_plan.slots > 0 && eng->draft_experts.configure(cfg->pack_path, draft_plan.slots);
+            if (draft_cache) {
                 sinks.add(&eng->draft_experts);
+            } else if (draft_plan.slots > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_TP1_DSPARK_EXPERT_CACHE needs io_uring to read '%s', all draft "
+                             "experts stay in memory\n", cfg->rank, cfg->pack_path);
             }
             if (!sinks.empty()) load_opts.external_sink = &sinks;
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
@@ -432,8 +435,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             std::string bind_err;
             ds41::dspark_expert_cache::DsparkExpertStore* const draft_experts =
-                draft_plan.slots > 0 && !eng->draft_experts.empty() ? &eng->draft_experts : nullptr;
-            if (draft_experts && !draft_experts->open(cfg->pack_path, &bind_err)) {
+                draft_cache && !eng->draft_experts.empty() ? &eng->draft_experts : nullptr;
+            if (draft_experts && !draft_experts->open(&bind_err)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
             }

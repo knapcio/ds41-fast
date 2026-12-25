@@ -7,17 +7,22 @@
 //   4. A short read, a changed byte, a stop during a wait, a stop during a read, a GPU that gave up, a request that makes no
 //      sense: the waiter always comes back, with a fault, and no credit of the arbiter is lost.
 //   5. Reads of the main model go first, and one that never ends gives a fault instead of an endless wait.
+//   6. A drive that does not answer: the request, stop() and the store end in time, and the late bytes land in memory that
+//      still exists. After any fault the experts of all later calls are zeros.
 
 #include "ds41_dspark_expert_store.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -29,7 +34,7 @@ namespace eo = ds41::embed_offload;
 using namespace ds41::pack;
 using Clock = std::chrono::steady_clock;
 
-int g_checks = 0;
+std::atomic<int> g_checks{0};
 #define CHECK(cond)                                                              \
     do {                                                                         \
         ++g_checks;                                                              \
@@ -125,6 +130,70 @@ void write_pack(const std::string& path, const Spec& s) {
     CHECK(std::fwrite(payload.data(), 1, payload.size(), f) == payload.size() && std::fclose(f) == 0);
 }
 
+const std::vector<uint8_t>& contents() { // of all expert tensors, in the order of their numbers
+    static const std::vector<uint8_t> all = [] {
+        std::vector<uint8_t> v;
+        for (uint64_t id = 0; id < static_cast<uint64_t>(dx::kAllExperts * dx::kParts); ++id)
+            for (uint64_t i = 0; i < kSmall.part_bytes(); ++i) v.push_back(byte_of(id, i));
+        return v;
+    }();
+    return all;
+}
+
+// A drive under the control of the test. A read is done when the test lets it, and only then its bytes arrive.
+class TestReads final : public dx::ExpertReads {
+public:
+    struct Drive {
+        std::mutex mu;
+        int  hold_after = 1 << 30; // reads from this number on stay on their way until release()
+        int  submitted = 0;
+        bool refuse = false;       // submit() fails
+        std::vector<std::function<void()>> late;
+        void release() {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& f : late) f();
+            late.clear();
+        }
+    };
+    explicit TestReads(std::shared_ptr<Drive> d = std::make_shared<Drive>()) : d_(std::move(d)) {}
+    ~TestReads() override { if (fd_ >= 0) ::close(fd_); }
+    bool open(const std::string& path) override {
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        struct stat st{};
+        if (fd_ < 0 || ::fstat(fd_, &st) != 0) return false;
+        size_ = static_cast<uint64_t>(st.st_size);
+        return true;
+    }
+    uint64_t file_size() const override { return size_; }
+    bool submit(int slot, uint64_t offset, void* dst, uint32_t bytes) override {
+        CHECK(slot >= 0 && slot < kSlots && state_[slot] == nullptr);
+        CHECK(offset % 4096u == 0u && reinterpret_cast<uintptr_t>(dst) % 4096u == 0u && bytes % 4096u == 0u);
+        std::lock_guard<std::mutex> lk(d_->mu);
+        if (d_->refuse) return false;
+        auto st = std::make_shared<std::atomic<State>>(State::Pending);
+        state_[slot] = st;
+        const int fd = fd_;
+        const auto go = [st, fd, offset, dst, bytes] {
+            *st = ::pread(fd, dst, bytes, static_cast<off_t>(offset)) == static_cast<ssize_t>(bytes) ? State::Done : State::Failed;
+        };
+        if (d_->submitted++ >= d_->hold_after) d_->late.push_back(go); else go();
+        return true;
+    }
+    State poll(int slot) override {
+        CHECK(state_[slot] != nullptr);
+        const State st = *state_[slot];
+        if (st != State::Pending) state_[slot] = nullptr;
+        return st;
+    }
+    bool settled() const override { return true; }
+
+private:
+    std::shared_ptr<Drive> d_;
+    std::shared_ptr<std::atomic<State>> state_[kSlots];
+    int      fd_ = -1;
+    uint64_t size_ = 0u;
+};
+
 // What the GPU has: the three pointer tables and the two counters. use() does what dspark_expert_wait_kernel does.
 struct Gpu {
     dx::DsparkExpertPage* page;
@@ -132,13 +201,20 @@ struct Gpu {
     const uint8_t*        weight[dx::kParts][dx::kLayers][dx::kExperts]{};
     uint64_t              calls = 0u, reqs = 0u;
     uint64_t              limit_ms = 20000u;
+    uint32_t              dead = 0u;
+    std::vector<uint8_t>  zero = std::vector<uint8_t>(kSmall.part_bytes());
 
     explicit Gpu(const dx::DsparkExpertStore& s) : page(s.page()), pool(s.pool()) {
         for (int k = 0; k < dx::kParts; ++k)
             for (int l = 0; l < dx::kLayers; ++l)
                 for (int x = 0; x < dx::kExperts; ++x) weight[k][l][x] = s.resident(l, x, k);
     }
+    uint32_t end(int layer, const std::vector<int>& active, uint32_t fault) {
+        for (int x : active) for (auto& part : weight) part[layer][x] = zero.data();
+        return dead = fault;
+    }
     uint32_t use(int layer, const std::vector<int>& active) {
+        if (dead) return end(layer, active, dead);
         const uint32_t call = static_cast<uint32_t>(++calls);
         uint64_t miss[dx::kWords]{};
         bool any = false;
@@ -150,22 +226,26 @@ struct Gpu {
         }
         __atomic_store_n(&page->live, call, __ATOMIC_RELAXED);
         if (!any) return dx::kFaultNone;
+        if (const uint32_t f = __atomic_load_n(&page->fault, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&page->gpu_fault, f, __ATOMIC_RELEASE);
+            return end(layer, active, f);
+        }
         const uint64_t seq = ++reqs;
         std::memcpy(page->miss, miss, sizeof(miss));
         page->call = call;
         page->layer = static_cast<uint32_t>(layer);
         __atomic_store_n(&page->req_seq, seq, __ATOMIC_RELEASE);
-        uint32_t fault = __atomic_load_n(&page->gpu_fault, __ATOMIC_ACQUIRE);
-        const auto end = Clock::now() + std::chrono::milliseconds(limit_ms);
+        uint32_t fault = dx::kFaultNone;
+        const auto until = Clock::now() + std::chrono::milliseconds(limit_ms);
         while (fault == dx::kFaultNone && __atomic_load_n(&page->done_seq, __ATOMIC_ACQUIRE) < seq) {
             fault = __atomic_load_n(&page->fault, __ATOMIC_ACQUIRE);
-            if (fault == dx::kFaultNone && Clock::now() > end) fault = dx::kFaultTimeout;
+            if (fault == dx::kFaultNone && Clock::now() > until) fault = dx::kFaultTimeout;
             std::this_thread::yield();
         }
         if (fault == dx::kFaultNone) fault = __atomic_load_n(&page->fault, __ATOMIC_ACQUIRE);
         if (fault != dx::kFaultNone) {
             __atomic_store_n(&page->gpu_fault, fault, __ATOMIC_RELEASE);
-            return fault;
+            return end(layer, active, fault);
         }
         for (int l = 0; l < dx::kLayers; ++l)
             for (int x = 0; x < dx::kExperts; ++x)
@@ -180,7 +260,7 @@ struct Gpu {
             const uint8_t* const p = weight[k][layer][x];
             if (!p) return false;
             const uint64_t id = static_cast<uint64_t>((layer * dx::kExperts + x) * dx::kParts + k);
-            for (uint64_t i = 0; i < kSmall.part_bytes(); ++i) if (p[i] != byte_of(id, i)) return false;
+            if (std::memcmp(p, contents().data() + id * kSmall.part_bytes(), kSmall.part_bytes()) != 0) return false;
         }
         return true;
     }
@@ -194,12 +274,13 @@ struct Gpu {
 struct Rig { // wired the way create_engine() does it
     PackVmmLoader ldr;
     eo::EmbedNvmeCache embed{kEmbed};
-    dx::DsparkExpertStore store{kSmall};
+    std::shared_ptr<TestReads::Drive> drive = std::make_shared<TestReads::Drive>();
+    dx::DsparkExpertStore store{kSmall, std::make_unique<TestReads>(drive)};
     bool load(const std::string& path, int slots, bool with_embed, uint32_t limit_ms = 3000u) {
         ExternalTensorSinks sinks;
         if (with_embed) sinks.add(&embed);
         if (slots > 0) {
-            store.configure(slots, limit_ms);
+            CHECK(store.configure(path, slots, limit_ms));
             sinks.add(&store);
         }
         PackLoadOptions o{};
@@ -223,7 +304,10 @@ void test_policy() {
             const auto d = dx::decide(w, w <= 2, off);
             CHECK(d.slots == 0 && !d.fatal && !d.note);
         }
-        for (const char* bad : {"-1", "101", "x", "50%", "5 0"}) CHECK(dx::decide(w, w <= 2, bad).fatal);
+        for (const char* bad : {"-1", "101", "x", "50%", "5 0", "20"}) { // an error only where the switch applies
+            const auto d = dx::decide(w, w <= 2, bad);
+            CHECK(d.slots == 0 && d.fatal == (w == 1) && d.note != nullptr);
+        }
     }
     CHECK(dx::decide(1, true, "50").slots == 192 && dx::decide(1, true, "34").slots == 131 && dx::decide(1, true, "99").slots == 381);
     CHECK(dx::decide(1, true, "33").fatal && dx::decide(1, true, "1").fatal);
@@ -251,9 +335,10 @@ void test_sinks(const std::string& path) {
             CHECK(w && c && r.ldr.is_tensor_skipped(w) == (slots != 0) && !r.ldr.is_tensor_skipped(c));
             CHECK(r.ldr.tensor_data(c)[0] == byte_of(5000u + (2u * 128u + 127u) * 3u + 2u, 0u));
             CHECK(r.store.empty() == (slots == 0));
+            CHECK(r.store.absorbed_bytes() == (slots ? weights : 0u));
             CHECK(slots != 0 || (!r.store.page() && !r.store.pool() && r.store.pool_bytes() == 0u)); // off costs no memory
             if (slots == 0) continue;
-            CHECK(r.store.open(path, &err) && r.store.ready() && !r.store.open(path + ".none"));
+            CHECK(r.store.open(&err) && r.store.ready() && !r.store.open());
             Gpu g(r.store);
             CHECK(g.residents() == slots);
             for (int l = 0; l < dx::kLayers; ++l)
@@ -265,7 +350,7 @@ void test_sinks(const std::string& path) {
         write_pack(f.path, s);
         Rig r;
         std::string err;
-        CHECK(r.load(f.path, 192, false) && !r.store.open(f.path, &err) && err.find("tensors") != std::string::npos);
+        CHECK(r.load(f.path, 192, false) && !r.store.open(&err) && err.find("tensors") != std::string::npos);
     }
     TempFile f;
     write_pack(f.path, Spec{0, 0}); // no draft model: nothing to serve
@@ -277,8 +362,8 @@ void test_eviction(const std::string& path) {
     for (int slots : {dx::kMinSlots, 192, 381}) {
         Rig r;
         ds41::tp2::NvmeArbiter arb;
-        CHECK(r.load(path, slots, true) && r.store.open(path));
-        r.store.start(&arb);
+        CHECK(r.load(path, slots, true) && r.store.open());
+        CHECK(r.store.start(&arb) && !r.store.start(&arb));
         Gpu g(r.store);
         std::mt19937 rng(static_cast<uint32_t>(slots));
         std::vector<uint64_t> last(dx::kAllExperts, 0u); // a second LRU, kept by the test
@@ -296,7 +381,7 @@ void test_eviction(const std::string& path) {
                     misses += !before[static_cast<size_t>(l * 128 + x)];
                     last[static_cast<size_t>(l * 128 + x)] = g.calls;
                 }
-                for (int i = 0; i < 3; ++i) CHECK(g.right(l, active[rng() % active.size()]));
+                for (int x : active) CHECK(g.right(l, x));
                 // Least recently used: nobody who stayed is older than somebody who left.
                 uint64_t oldest_kept = ~0ull, newest_gone = 0u;
                 for (size_t x = 0; x < last.size(); ++x) {
@@ -313,6 +398,7 @@ void test_eviction(const std::string& path) {
         CHECK(arb.total_inflight_bytes() == 0u);
         CHECK(r.store.fault() == dx::kFaultStopped && g.use(0, pick(rng, dx::kExperts)) == dx::kFaultStopped);
         r.store.stop(); // twice is fine
+        CHECK(!r.store.start(&arb)); // a stop is final
     }
 }
 
@@ -337,7 +423,7 @@ void test_faults() {
         write_pack(f.path, {});
         auto r = std::make_unique<Rig>();
         ds41::tp2::NvmeArbiter arb;
-        CHECK(r->load(f.path, 192, false, limit_ms) && r->store.open(f.path));
+        CHECK(r->load(f.path, 192, false, limit_ms) && r->store.open());
         Gpu g(r->store);
         body(*r, g, f.path, arb);
         r.reset();
@@ -351,7 +437,12 @@ void test_faults() {
         CHECK(g.use(1, {70, 80, 90}) == dx::kFaultNone && g.right(1, 80));
         CHECK(g.use(1, {99, 100, 101, 102}) == dx::kFaultRead && r.store.fault() == dx::kFaultRead);
         const auto t0 = Clock::now();
-        CHECK(g.use(2, {100}) == dx::kFaultRead && g.use(0, {60, 61}) == dx::kFaultNone);
+        const uint64_t asked = g.page->req_seq;
+        for (int l = 0; l < dx::kLayers; ++l) { // resident or not, the experts of all later calls are zeros
+            CHECK(g.use(l, {1, 60, 100}) == dx::kFaultRead);
+            for (int x : {1, 60, 100}) for (const auto& part : g.weight) CHECK(part[l][x] == g.zero.data());
+        }
+        CHECK(g.page->req_seq == asked);
         CHECK(Clock::now() - t0 < std::chrono::seconds(1));
     });
     // One changed bit in the last byte of a tensor.
@@ -437,12 +528,81 @@ void test_faults() {
             CHECK(r.store.fault() == dx::kFaultRead);
         });
     }
+    // The drive does not answer, for the first read or for a later one of several. The request ends at its time limit, so does
+    // stop(), and the bytes arrive when the store is gone. A new store on the same file then works.
+    for (int first : {0, 2, 7}) {
+        TempFile f;
+        write_pack(f.path, {});
+        ds41::tp2::NvmeArbiter arb;
+        auto r = std::make_unique<Rig>();
+        const auto drive = r->drive;
+        CHECK(r->load(f.path, 192, false, 80u) && r->store.open());
+        Gpu g(r->store);
+        drive->hold_after = first;
+        CHECK(r->store.start(&arb));
+        const auto t0 = Clock::now();
+        CHECK(g.use(0, {100, 101, 102}) == dx::kFaultRead);
+        r->store.stop();
+        CHECK(Clock::now() - t0 >= std::chrono::milliseconds(80) && Clock::now() - t0 < std::chrono::seconds(2));
+        CHECK(arb.total_inflight_bytes() == 0u && !drive->late.empty());
+        r.reset();
+        drive->release(); // writes into memory that the store has kept
+        Rig again;
+        CHECK(again.load(f.path, 192, false) && again.store.open() && again.store.start(&arb));
+        Gpu g2(again.store);
+        CHECK(g2.use(0, {100, 101, 102}) == dx::kFaultNone && g2.right(0, 100) && g2.right(0, 102));
+    }
+    // Late, but in time.
+    run([](Rig& r, Gpu& g, const std::string&, auto& arb) {
+        r.drive->hold_after = 1;
+        CHECK(r.store.start(&arb));
+        std::atomic<bool> over{false};
+        std::thread t([&] {
+            while (!over) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                r.drive->release();
+            }
+        });
+        CHECK(g.use(0, {100, 101, 102}) == dx::kFaultNone && g.right(0, 100) && g.right(0, 101) && g.right(0, 102));
+        over = true;
+        t.join();
+    });
+    run([](Rig& r, Gpu& g, const std::string&, auto& arb) { // the kernel takes no more reads
+        r.drive->refuse = true;
+        CHECK(r.store.start(&arb) && g.use(0, {100}) == dx::kFaultRead);
+    });
     // Never started, never opened, never filled.
     run([](Rig&, Gpu&, const std::string&, auto&) {});
     dx::DsparkExpertStore bare;
     bare.abort(true);
     bare.stop();
-    CHECK(bare.fault() == dx::kFaultNone && !bare.open("/nonexistent"));
+    CHECK(bare.fault() == dx::kFaultNone && !bare.open() && !bare.start(nullptr) && !bare.configure("/nonexistent", 192));
+    CHECK(bare.slots() == 0 && bare.absorbed_bytes() == 0u);
+}
+
+// The reads that the engine uses. Without io_uring the store says so before the pack is loaded.
+void test_uring(const std::string& path) {
+    dx::DsparkExpertStore probe{kSmall};
+    if (!probe.configure(path, 192)) {
+        std::printf("no io_uring here: the store stays off, as it should\n");
+        CHECK(probe.slots() == 0 && !probe.open());
+        return;
+    }
+    dx::DsparkExpertStore store{kSmall};
+    PackVmmLoader ldr;
+    PackLoadOptions o{};
+    o.external_sink = &store;
+    ds41::tp2::NvmeArbiter arb;
+    CHECK(store.configure(path, dx::kMinSlots, 3000u) && ldr.load_file(path, o) && store.open() && store.start(&arb));
+    Gpu g(store);
+    std::mt19937 rng(7);
+    for (int i = 0; i < 600; ++i) {
+        const auto a = pick(rng, 1 + static_cast<int>(rng() % 60u));
+        CHECK(g.use(i % 3, a) == dx::kFaultNone);
+        for (int x : a) CHECK(g.right(i % 3, x));
+    }
+    store.stop();
+    CHECK(store.fault() == dx::kFaultStopped && arb.total_inflight_bytes() == 0u);
 }
 
 } // namespace
@@ -453,7 +613,8 @@ int main() {
     write_pack(f.path, {});
     test_sinks(f.path);
     test_eviction(f.path);
+    test_uring(f.path);
     test_faults();
-    std::printf("PASS test_dspark_expert_store_host (%d checks)\n", g_checks);
+    std::printf("PASS test_dspark_expert_store_host (%d checks)\n", g_checks.load());
     return 0;
 }

@@ -5,7 +5,10 @@
 //   - on all three paths: the older MoE, the fused kernels, the chain of two to four nodes (up to 16 rows)
 //   - for 1 to 16 chats, launched one by one and as a captured graph that is replayed
 //   - with the smallest pool, which evicts all the time, and with half of the experts
-// Then a file that is cut short, a changed byte, a stop during a wait and an abort: the stream always ends, with a fault.
+//   - for graphs that are queued one behind the other without a wait of the host
+// Then a file that is cut short, a changed byte, a stop during a wait, an abort, a drive that answers too late or never: the
+// stream always ends, with a fault, and from that layer on every layer computes with zeros instead of memory that the drive
+// may be writing.
 // Then the time of a step of three layers for a hit and for one missing expert.
 // Synthetic weights, no model pack. Needs 0.4 GB in $TMPDIR and about 8 GB of memory.
 #include "ds41_tp4_runtime.hpp"
@@ -176,10 +179,12 @@ struct Fixture {
     uint8_t *fp8 = dev<uint8_t>(MaxM * H), *sc = dev<uint8_t>(MaxM * HB), *slot = dev<uint8_t>(MaxM * TOP), *sh_sc = dev<uint8_t>(MaxM * IB);
     uint32_t *arrive = dev<uint32_t>(16 * IB), *ticket = dev<uint32_t>(MaxM * ((H + 63) / 64)), *ctr = dev<uint32_t>(64);
     Fp8WeightView w1, w3, w2;
-    struct Table { const uint8_t **w[3]; } resident[L];
+    struct Table { const uint8_t **w[3]; } resident[L], zeros[L];
     const uint8_t **es[3]; // scales, the same for every layer
 
     explicit Fixture(const File& f) {
+        const std::vector<const uint8_t*> z(E, dev<uint8_t>(kPart));
+        for (auto& t : zeros) for (auto**& w : t.w) w = put(z);
         CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking)); CUDA(cudaStreamCreateWithFlags(&aux, cudaStreamNonBlocking));
         for (cudaEvent_t* e : {&in, &done}) CUDA(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
         for (cudaEvent_t* e : {&t0, &t1}) CUDA(cudaEventCreate(e));
@@ -267,14 +272,38 @@ struct Fixture {
     }
 };
 
+// The reads of the engine, but from number `from` on the bytes arrive only when the test asks for them.
+class LateReads final : public dx::ExpertReads {
+public:
+    struct Read { uint64_t offset; void* dst; uint32_t bytes; };
+    struct Log { std::mutex mu; int from = 0, n = 0; std::vector<Read> late; };
+    explicit LateReads(std::shared_ptr<Log> log) : log_(std::move(log)) {}
+    bool open(const std::string& path) override { return r_.open(path); }
+    uint64_t file_size() const override { return r_.file_size(); }
+    bool submit(int slot, uint64_t offset, void* dst, uint32_t bytes) override {
+        std::lock_guard<std::mutex> lk(log_->mu);
+        late_[slot] = log_->n++ >= log_->from;
+        if (!late_[slot]) return r_.submit(slot, offset, dst, bytes);
+        log_->late.push_back({offset, dst, bytes});
+        return true;
+    }
+    State poll(int slot) override { return late_[slot] ? State::Pending : r_.poll(slot); }
+    bool settled() const override { return r_.settled(); }
+private:
+    std::shared_ptr<Log> log_;
+    dx::UringExpertReads r_;
+    bool late_[kSlots] = {};
+};
+
 // A store filled the way the pack loader does it, and the GPU's view of it.
 struct Served {
     dx::DsparkExpertStore store;
     ds41::tp2::NvmeArbiter arbiter;
     Fixture::Table t[L];
     dx::DsparkExpertWait w{};
-    Served(const File& f, int slots, uint32_t limit_ms = 8000u) {
-        store.configure(slots, limit_ms);
+    Served(const File& f, int slots, uint32_t limit_ms = 8000u, std::unique_ptr<dx::ExpertReads> reads = nullptr)
+        : store(dx::Geometry{}, std::move(reads)) {
+        if (!store.configure(f.path, slots, limit_ms)) { std::printf("FAIL no io_uring here\n"); std::exit(1); }
         for (int l = 0; l < L; ++l) for (int e = 0; e < E; ++e) for (int k = 0; k < 3; ++k) {
             ds41::pack::TensorEntry te{};
             std::snprintf(te.name, sizeof(te.name), "mtp.%d.ffn.experts.%d.%s.weight", l, e, k == 0 ? "w1" : k == 1 ? "w3" : "w2");
@@ -284,14 +313,14 @@ struct Served {
             if (!store.wants(te) || !store.absorb(te, 0, f.data[kind(l, e)][k].data(), kPart)) { std::printf("FAIL absorb %s\n", te.name); std::exit(1); }
         }
         std::string err;
-        if (!store.open(f.path, &err)) { std::printf("FAIL %s\n", err.c_str()); std::exit(1); }
-        w.page = store.page(); w.pool = store.pool(); w.d_state = dev<uint64_t>(2);
+        if (!store.open(&err)) { std::printf("FAIL %s\n", err.c_str()); std::exit(1); }
+        w.page = store.page(); w.pool = store.pool(); w.d_state = dev<uint64_t>(dx::kStateWords); w.zero = dev<uint8_t>(kPart);
         for (int l = 0; l < L; ++l) for (int k = 0; k < 3; ++k) {
             std::vector<const uint8_t*> v(E); for (int e = 0; e < E; ++e) v[e] = store.resident(l, e, k);
             w.d_weight[k][l] = t[l].w[k] = put(v);
         }
     }
-    ~Served() { store.stop(); CUDA(cudaFree(w.d_state)); for (auto& a : t) for (auto** p : a.w) CUDA(cudaFree(p)); }
+    ~Served() { store.stop(); CUDA(cudaFree(w.d_state)); CUDA(cudaFree(const_cast<uint8_t*>(w.zero))); for (auto& a : t) for (auto** p : a.w) CUDA(cudaFree(p)); }
     dx::DsparkExpertWait wait(int l) const { auto x = w; x.layer = l; return x; }
 };
 
@@ -309,7 +338,53 @@ int check(const Out& a, const Out& b, const char* arm, int M, int l) {
         {a.sh_act, b.sh_act, size_t(M) * I, "shared activations"}, {a.act, b.act, P * I, "routed activations"},
         {a.sc, b.sc, P * IB, "routed scales"}, {a.out, b.out, size_t(M) * H * 4, "output"}};
     int bad = 0;
+    int32_t n = 0;
+    CUDA(cudaMemcpy(&n, a.n_act, 4, cudaMemcpyDeviceToHost));
+    if (n < 1 || n > E) { std::printf("FAIL %s M=%d layer %d: %d experts\n", arm, M, l, n); return 1; }
+    bad += !same(a.active, b.active, size_t(n) * 4, "numbers of the experts", arm, M, l);
     for (const auto& p : parts) bad += !same(p.x, p.y, p.n, p.what, arm, M, l);
+    return bad;
+}
+
+// Several steps in the queue at once, each with a text of its own.
+int test_queue(Fixture& f, const File& file) {
+    constexpr int kSteps = 6;
+    static __nv_bfloat16* in[kSteps][L];
+    static Out a[kSteps][L], b[L], c[kSteps][L];
+    for (auto& s : in) for (auto*& p : s) p = dev<__nv_bfloat16>(MaxM * H);
+    int bad = 0;
+    Served sv(file, dx::kMinSlots);
+    sv.store.start(&sv.arbiter);
+    for (int M : {5, 16, 20, 40}) for (int round = 0; round < 5; ++round) {
+        const auto p = M <= 16 ? Fixture::M3 : Fixture::Fast;
+        for (int i = 0; i < kSteps; ++i) {
+            f.input(M, 0.3f);
+            for (int l = 0; l < L; ++l) {
+                CUDA(cudaMemcpy(in[i][l], f.x[l], size_t(M) * H * 2, cudaMemcpyDeviceToDevice));
+                f.layer(p, l, M, f.resident[l], {}, a[i][l]);
+            }
+            CUDA(cudaStreamSynchronize(f.s));
+        }
+        cudaGraphExec_t g = f.capture([&] { for (int l = 0; l < L; ++l) f.layer(p, l, M, sv.t[l], sv.wait(l), b[l]); });
+        const auto keep = [&](void* to, const void* from, size_t n) { CUDA(cudaMemcpyAsync(to, from, n, cudaMemcpyDeviceToDevice, f.s)); };
+        for (int i = 0; i < kSteps; ++i) {
+            for (int l = 0; l < L; ++l) keep(f.x[l], in[i][l], size_t(M) * H * 2);
+            CUDA(cudaGraphLaunch(g, f.s));
+            for (int l = 0; l < L; ++l) {
+                const Out &o = b[l], &k = c[i][l];
+                keep(k.active, o.active, E * 4); keep(k.offs, o.offs, (E + 1) * 4); keep(k.rows, o.rows, size_t(M) * TOP * 4);
+                keep(k.n_act, o.n_act, 4); keep(k.sh_act, o.sh_act, size_t(M) * I); keep(k.act, o.act, size_t(M) * TOP * I);
+                keep(k.sc, o.sc, size_t(M) * TOP * IB); keep(k.out, o.out, size_t(M) * H * 4);
+            }
+        }
+        CUDA(cudaStreamSynchronize(f.s));
+        CUDA(cudaGraphExecDestroy(g));
+        if (sv.store.fault() != 0u) { std::printf("FAIL queue M=%d: fault %u\n", M, sv.store.fault()); return bad + 1; }
+        for (int i = 0; i < kSteps; ++i) for (int l = 0; l < L; ++l) bad += check(a[i][l], c[i][l], "queue", M, l);
+    }
+    sv.store.stop();
+    std::printf("%s %d graphs queued in groups of %d, %llu waits\n", bad ? "FAIL" : "PASS", 4 * 5 * kSteps, kSteps,
+                (unsigned long long)sv.store.stats().requests);
     return bad;
 }
 
@@ -355,7 +430,7 @@ int test_bytes(Fixture& f, const File& file) {
 
 // Every case must end the stream by itself, soon, and leave a fault that later layers see without waiting.
 int test_faults(Fixture& f) {
-    Out b[L];
+    Out a[L], z[L], b[L];
     int bad = 0;
     const auto expect = [&](const char* what, Served& sv, uint32_t want, double limit_s, bool graph) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -368,9 +443,28 @@ int test_faults(Fixture& f) {
             CUDA(cudaStreamSynchronize(f.s));
             seen = sv.store.fault();
         }
-        if (graph) CUDA(cudaGraphExecDestroy(g));
         const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        const bool ok = seen == want && t < limit_s;
+        bool ok = seen == want && t < limit_s;
+        // The step that met the fault, then the same text again: right up to the fault, zeros from there on.
+        for (int again = 0; again < 2; ++again) {
+            if (again) { if (graph) CUDA(cudaGraphLaunch(g, f.s)); else run(); }
+            for (int l = 0; l < L; ++l) f.layer(Fixture::M3, l, 16, f.resident[l], {}, a[l]);
+            for (int l = 0; l < L; ++l) f.layer(Fixture::M3, l, 16, f.zeros[l], {}, z[l]);
+            CUDA(cudaStreamSynchronize(f.s));
+            const auto out = [&](const Out& o) {
+                std::vector<uint8_t> v(size_t(16) * H * 4); CUDA(cudaMemcpy(v.data(), o.out, v.size(), cudaMemcpyDeviceToHost)); return v;
+            };
+            bool ended = again != 0;
+            for (int l = 0; l < L; ++l) {
+                const auto x = out(b[l]), right = out(a[l]), none = out(z[l]);
+                if (right == none) ok = false;
+                if (!ended && x == right) continue;
+                ended = true;
+                if (x != none) { std::printf("FAIL %s: layer %d has neither the right bytes nor zeros\n", what, l); ok = false; }
+            }
+            ok = ok && ended;
+        }
+        if (graph) CUDA(cudaGraphExecDestroy(g));
         std::printf("%s %s: fault %u after %.2f s\n", ok ? "PASS" : "FAIL", what, seen, t);
         bad += !ok;
     };
@@ -393,6 +487,22 @@ int test_faults(Fixture& f) {
           expect("abort while the GPU waits", sv, dx::kFaultStopped, 10.0, graph); t.join(); sv.arbiter.exit_p0_w13(); }
         { Served sv(good, dx::kMinSlots, 500u); sv.arbiter.enter_p0_w13(); sv.store.start(&sv.arbiter);
           expect("other reads never end", sv, dx::kFaultRead, 10.0, graph); sv.arbiter.exit_p0_w13(); }
+    }
+    for (int from : {0, 5}) { // the drive answers when the request, the step and the store are gone
+        File good;
+        const auto log = std::make_shared<LateReads::Log>();
+        log->from = from;
+        { Served sv(good, dx::kMinSlots, 500u, std::make_unique<LateReads>(log));
+          sv.store.start(&sv.arbiter); expect("the drive is late", sv, dx::kFaultRead, 10.0, from != 0);
+          for (const auto& r : log->late) std::memset(r.dst, 0xEE, r.bytes); // now it writes
+          f.input(16, 0.0f);
+          Out o[L];
+          for (int l = 0; l < L; ++l) f.layer(Fixture::M3, l, 16, sv.t[l], sv.wait(l), o[l]);
+          for (int l = 0; l < L; ++l) f.layer(Fixture::M3, l, 16, f.zeros[l], {}, z[l]);
+          CUDA(cudaStreamSynchronize(f.s));
+          for (int l = 0; l < L; ++l) bad += !same(o[l].out, z[l].out, size_t(16) * H * 4, "output after late bytes", "late", 16, l); }
+        for (const auto& r : log->late) std::memset(r.dst, 0xDD, r.bytes); // kept by the store
+        if (log->late.empty()) { std::printf("FAIL no read was late\n"); ++bad; }
     }
     { File good; Served sv(good, dx::kMinSlots); // nobody answers: the GPU's own limit
       expect("no answer at all", sv, dx::kFaultTimeout, 30.0, false); }
@@ -436,6 +546,7 @@ int main(int argc, char** argv) {
     File file;
     Fixture f(file);
     int bad = test_bytes(f, file);
+    if (!bad) bad = test_queue(f, file);
     if (!bad) bad = test_faults(f);
     if (bad) { std::printf("FAIL\n"); return 1; }
     timing(f, file, reps);

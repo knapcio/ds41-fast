@@ -393,6 +393,7 @@ struct ReaderOptions {
     uint32_t     cqe_wait_timeout_ms        = kDefaultCqeWaitTimeoutMs; // Audit P1-9: 0 = unlimited, >0 bounded wait (default 15s)
     uint32_t     pad_probe_timeout_ms       = 200u; // Limit per probe batch at open(); on timeout the reader runs without padding
     UringPadMode pad_mod8_mode              = UringPadMode::Auto;       // Overridden by DS41_ENGRAM_URING_PAD if set
+    uint32_t     submit_retry_ms            = kFlushSqTimeoutMs; // How long submit_async() tries while the kernel is busy
 };
 
 struct ReaderStats {
@@ -686,6 +687,7 @@ public:
 
         max_sqe_bytes_              = opts.max_sqe_bytes;
         cqe_wait_timeout_ms_        = opts.cqe_wait_timeout_ms;
+        submit_retry_ms_            = opts.submit_retry_ms;
         probe_timeout_ms_           = opts.pad_probe_timeout_ms;
         enforce_o_direct_alignment_ = opts.enforce_o_direct_alignment;
         ring_poisoned_              = false;
@@ -1849,7 +1851,7 @@ private:
         // The kernel takes entries only inside this call (no SQPOLL), so its head says how many it has.
         // 30 s bounded flushSq() backoff on EAGAIN/EBUSY (MiaAI-Lab 0048/0113).
         uint32_t taken = 0u;
-        const auto flush_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kFlushSqTimeoutMs);
+        const auto flush_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(submit_retry_ms_);
         for (uint32_t attempt = 0u; taken < total; ++attempt) {
             const int rc  = detail::sys_io_uring_enter(ring_fd_, total - taken, 0u, 0u, nullptr);
             const int err = rc < 0 ? errno : 0;
@@ -2028,6 +2030,7 @@ private:
     uint64_t                 file_size_                  = 0u;
     uint32_t                 max_sqe_bytes_              = kDefaultMdtsBytes;
     uint32_t                 cqe_wait_timeout_ms_        = kDefaultCqeWaitTimeoutMs;
+    uint32_t                 submit_retry_ms_            = kFlushSqTimeoutMs;
     uint32_t                 probe_timeout_ms_           = 200u;
     uint32_t                 sq_entries_                 = 0u;
     std::shared_ptr<void>    slab_owner_;

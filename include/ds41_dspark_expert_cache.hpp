@@ -50,10 +50,12 @@ static_assert(sizeof(DsparkExpertPage) <= 4096u);
 enum Fault : uint32_t { kFaultNone = 0u, kFaultRead = 1u << 0, kFaultTimeout = 1u << 1, kFaultStopped = 1u << 2 };
 
 // What the wait kernel needs. `page` and the memory at `pool` are host memory, everything else is device memory.
+inline constexpr int kStateWords = 3;
 struct DsparkExpertWait {
     DsparkExpertPage* page    = nullptr;
-    uint64_t*         d_state = nullptr;           // [0] calls so far, [1] requests so far
+    uint64_t*         d_state = nullptr;           // [kStateWords]: calls so far, requests so far, the fault that ended it
     const uint8_t*    pool    = nullptr;
+    const uint8_t*    zero    = nullptr;           // as large as one tensor. Nobody writes it.
     const uint8_t**   d_weight[kParts][kLayers] = {}; // the pointer tables of the layers. w1 == nullptr: not resident
     int               layer = 0;
     constexpr bool active() const { return page != nullptr; }

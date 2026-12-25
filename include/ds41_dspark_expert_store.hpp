@@ -8,6 +8,8 @@
 //            tensors are read with O_DIRECT straight into the slots and checked before the GPU may use them.
 //   errors   A failed, short or late read, a changed tensor or a stop sets a sticky fault. The GPU stops waiting and the
 //            step fails, the same as after a failed read of the main model. Nothing is left out or guessed.
+//   end      Every request has one time limit for all it does, so stop() returns soon even if the drive never answers.
+//            The memory of a read that is still on its way then stays until the process ends.
 //
 // The thread needs neither the engine's lock nor a CUDA call. Reads of the main model that the GPU waits for go first.
 
@@ -26,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,15 +53,57 @@ inline Decision decide(int world_size, bool nvme_offload, const char* env) noexc
     if (!env_is_explicitly_set(env)) return {};
     char* end = nullptr;
     const long pct = std::strtol(env, &end, 10);
-    if (end == env || *end != '\0' || pct < 0 || pct > 100) return {0, true, "is a percentage from 0 to 100"};
-    if (pct == 0 || pct == 100) return {};
+    const bool valid = end != env && *end == '\0' && pct >= 0 && pct <= 100;
+    if (valid && (pct == 0 || pct == 100)) return {};
     if (world_size != 1 || !nvme_offload) {
         return {0, false, "applies to one node that reads experts of the main model from NVMe"};
     }
+    if (!valid) return {0, true, "is a percentage from 0 to 100"};
     const int slots = static_cast<int>((kAllExperts * pct + 99) / 100);
     if (slots < kMinSlots) return {0, true, "must be 0 or at least 34, so that all experts of one layer fit"};
     return {slots, false, nullptr};
 }
+
+// ---- Reads -----------------------------------------------------------------------------------------------
+// Reads that overlap and never make the caller wait. Tests put a drive here that is slow or does not answer.
+class ExpertReads {
+public:
+    enum class State { Pending, Done, Failed };
+    static constexpr int kSlots = static_cast<int>(ds41::engram::RawUringEngramReader::kMaxAsyncBatches);
+
+    virtual ~ExpertReads() = default;
+    virtual bool     open(const std::string& path) = 0; // false: no such file, or reads would block
+    virtual uint64_t file_size() const = 0;
+    virtual bool     submit(int slot, uint64_t offset, void* dst, uint32_t bytes) = 0;
+    virtual State    poll(int slot) = 0;                // Done and Failed free the slot
+    virtual bool     settled() const = 0;               // false: a read that was given up may still write
+};
+
+class UringExpertReads final : public ExpertReads {
+public:
+    bool open(const std::string& path) override {
+        ds41::engram::ReaderOptions opts{};
+        opts.slab_bytes      = 0u; // reads go straight into the slots
+        opts.pad_mod8_mode   = ds41::engram::UringPadMode::Off;
+        opts.submit_retry_ms = 1000u;
+        opts.enforce_o_direct_alignment = true;
+        return reader_.open(path, opts) && reader_.supports_async();
+    }
+    uint64_t file_size() const override { return reader_.file_size(); }
+    bool submit(int slot, uint64_t offset, void* dst, uint32_t bytes) override {
+        const ds41::engram::ReadRequest req{offset, dst, bytes};
+        return reader_.submit_async(static_cast<uint32_t>(slot), &req, 1u);
+    }
+    State poll(int slot) override {
+        using S = ds41::engram::RawUringEngramReader::AsyncState;
+        const S st = reader_.poll_async(static_cast<uint32_t>(slot));
+        return st == S::Pending ? State::Pending : st == S::Done ? State::Done : State::Failed;
+    }
+    bool settled() const override { return !reader_.is_ring_poisoned(); }
+
+private:
+    ds41::engram::RawUringEngramReader reader_;
+};
 
 // ---- Store -----------------------------------------------------------------------------------------------
 struct Geometry {
@@ -80,10 +125,12 @@ struct Stats {
 
 class DsparkExpertStore final : public ds41::pack::ExternalTensorSink {
 public:
-    explicit DsparkExpertStore(Geometry g = Geometry{}) : g_(g) {}
+    explicit DsparkExpertStore(Geometry g = Geometry{}, std::unique_ptr<ExpertReads> reads = nullptr)
+        : g_(g), reads_(std::move(reads)) {}
     ~DsparkExpertStore() {
         stop();
-        if (keep_memory_ || reader_.is_ring_poisoned()) { // the GPU or the drive may still use it
+        if (reads_lost_) (void)reads_.release(); // closing the ring could wait for the drive
+        if (reads_lost_ || keep_memory_) {       // the drive or the GPU may still use it
             pool_.quarantine();
             page_mem_.quarantine();
         }
@@ -91,13 +138,18 @@ public:
     DsparkExpertStore(const DsparkExpertStore&) = delete;
     DsparkExpertStore& operator=(const DsparkExpertStore&) = delete;
 
-    // Less than the GPU waits, so that a drive that does not answer is reported as what it is.
+    // For one request, with all its reads and the time it leaves the drive to others. Less than the GPU waits, so that a
+    // drive that does not answer is reported as what it is.
     static constexpr uint32_t kReadLimitMs = 8000u;
 
-    // Before the pack is loaded.
-    void configure(int slots, uint32_t read_limit_ms = kReadLimitMs) noexcept {
+    // Before the pack is loaded. False: this node cannot read without blocking, so all experts have to stay in memory.
+    bool configure(const std::string& path, int slots, uint32_t read_limit_ms = kReadLimitMs) {
+        if (!reads_) reads_ = std::make_unique<UringExpertReads>();
+        if (slots < kMinSlots || slots >= kAllExperts || !reads_->open(path)) return false;
+        path_     = path;
         slots_    = slots;
         limit_ms_ = read_limit_ms;
+        return true;
     }
     int  slots() const noexcept { return slots_; }
     const Geometry& geometry() const noexcept { return g_; }
@@ -132,28 +184,23 @@ public:
 
     // The pack has no draft experts, so there is nothing to serve.
     bool empty() const noexcept { return absorbed_ == 0; }
+    uint64_t absorbed_bytes() const noexcept { return static_cast<uint64_t>(absorbed_) * g_.part_bytes(); }
     bool ready() const noexcept { return ready_; }
 
-    bool open(const std::string& path, std::string* err_out = nullptr) {
+    // After the pack was loaded.
+    bool open(std::string* err_out = nullptr) {
         const auto fail = [&](const std::string& why) {
             if (err_out) *err_out = "draft experts: " + why;
             return false;
         };
-        if (slots_ < kMinSlots || slots_ >= kAllExperts) return fail("bad number of slots");
+        if (ready_ || slots_ == 0) return fail("not configured, or open already");
         if (absorbed_ != kAllExperts * kParts) {
             return fail("the pack has " + std::to_string(absorbed_) + " of " + std::to_string(kAllExperts * kParts) + " tensors");
         }
-        ds41::engram::ReaderOptions opts{};
-        opts.slab_bytes          = 0u; // reads go straight into the slots
-        opts.pad_mod8_mode       = ds41::engram::UringPadMode::Off;
-        opts.cqe_wait_timeout_ms = limit_ms_;
-        opts.enforce_o_direct_alignment = true;
-        if (!reader_.open(path, opts)) return fail("cannot open '" + path + "'");
         for (const Part& p : parts_) {
             if (p.offset % kUnit != 0u) return fail("a tensor is not aligned to 256 bytes");
-            if (last_page(p) > reader_.file_size()) return fail("'" + path + "' ends too early");
+            if (last_page(p) > reads_->file_size()) return fail("'" + path_ + "' ends too early");
         }
-        path_ = path;
         scratch_ = {};
         ready_ = true;
         return true;
@@ -170,14 +217,16 @@ public:
     }
 
     // ---- serving ----
-    void start(ds41::tp2::NvmeArbiter* arbiter) {
-        if (!ready_ || thread_.joinable()) return;
+    // Once: a stop is final.
+    bool start(ds41::tp2::NvmeArbiter* arbiter) {
+        if (!ready_ || started_) return false;
+        started_ = true;
         arbiter_ = arbiter;
-        stop_.store(false, std::memory_order_relaxed);
         thread_ = std::thread([this] { run(); });
+        return true;
     }
 
-    // Ends the thread after the request it works on. A GPU that asks later gets a fault at once.
+    // Ends the thread after the request it works on, which has a time limit. A GPU that asks later gets a fault at once.
     void stop() noexcept {
         stop_.store(true, std::memory_order_release);
         if (!thread_.joinable()) return;
@@ -213,8 +262,6 @@ private:
         int slot = 0;
     };
     using Clock = std::chrono::steady_clock;
-
-    static constexpr int kAhead = static_cast<int>(ds41::engram::RawUringEngramReader::kMaxAsyncBatches);
 
     // "mtp.<layer>.ffn.experts.<expert>.w<1|3|2>.weight" of the usual shape. Anything else stays an ordinary tensor.
     bool parse(const ds41::pack::TensorEntry& e, int& id) const noexcept {
@@ -358,54 +405,67 @@ private:
         return true;
     }
 
-    // Reads and checks all jobs. The next tensors are on their way while one is checked. On false a fault is set, and no
-    // read is in flight any more unless the ring is poisoned.
+    // Reads and checks all jobs. The next tensors are on their way while one is checked. On false a fault is set. A read
+    // that is still on its way at the time limit is left alone, and its memory is never used again.
     bool read(const std::vector<Job>& jobs) {
-        const auto limit = Clock::now() + std::chrono::milliseconds(limit_ms_);
-        const int  n = static_cast<int>(jobs.size());
-        const uint64_t room = g_.part_room();
+        constexpr auto kPrio = ds41::tp2::NvmePriority::P1_W2_L1Engram;
+        const auto     limit = Clock::now() + std::chrono::milliseconds(limit_ms_);
+        const uint64_t room  = g_.part_room();
+        const int      n = static_cast<int>(jobs.size());
         int  sent = 0, done = 0;
         bool ok = true;
         const auto give_up = [&](const std::string& why) {
             if (ok) fail(why);
             ok = false;
         };
+        const auto nap = [] { std::this_thread::sleep_for(std::chrono::microseconds(10)); };
         while (done < sent || (ok && sent < n)) {
-            while (ok && sent < n && sent - done < kAhead) {
-                const Job& j = jobs[static_cast<size_t>(sent)];
-                if (arbiter_ && !arbiter_->try_acquire_bytes(ds41::tp2::NvmePriority::P1_W2_L1Engram, room)) {
-                    if (sent > done) break; // check what is on its way first
-                    if (stop_.load(std::memory_order_acquire) || fault() != kFaultNone) {
-                        latch(kFaultStopped);
-                        return false; // nothing is in flight
+            if (Clock::now() > limit) {
+                const std::string what = name(jobs[static_cast<size_t>(done)].id);
+                give_up(sent > done ? "the drive did not deliver " + what + " in time" : "other reads left no room for " + what);
+                if (sent > done) reads_lost_ = true;
+                break;
+            }
+            if (ok && sent < n && sent - done < ExpertReads::kSlots) {
+                if (!arbiter_ || arbiter_->try_acquire_bytes(kPrio, room)) {
+                    const Job&  j = jobs[static_cast<size_t>(sent)];
+                    const Part& p = parts_[static_cast<size_t>(j.id)];
+                    const uint64_t first = p.offset / Geometry::kPage * Geometry::kPage;
+                    if (reads_->submit(sent % ExpertReads::kSlots, first, address(j.slot, j.id) - (p.offset - first),
+                                       static_cast<uint32_t>(last_page(p) - first))) {
+                        ++sent;
+                    } else {
+                        if (arbiter_) arbiter_->release_bytes(kPrio, room);
+                        give_up("cannot read " + name(j.id));
                     }
-                    if (Clock::now() > limit) give_up("other reads left no room for " + name(j.id));
-                    else std::this_thread::sleep_for(std::chrono::microseconds(20));
                     continue;
                 }
-                const Part& p = parts_[static_cast<size_t>(j.id)];
-                const uint64_t first = p.offset / Geometry::kPage * Geometry::kPage;
-                const ds41::engram::ReadRequest req{first, address(j.slot, j.id) - (p.offset - first),
-                                                    static_cast<uint32_t>(last_page(p) - first)};
-                if (!reader_.submit_async(static_cast<uint32_t>(sent % kAhead), &req, 1u)) {
-                    if (arbiter_) arbiter_->release_bytes(ds41::tp2::NvmePriority::P1_W2_L1Engram, room);
-                    give_up("cannot read " + name(j.id));
-                    break;
+                if (done == sent) { // nothing is in flight
+                    if (stop_.load(std::memory_order_acquire) || fault() != kFaultNone) {
+                        latch(kFaultStopped);
+                        return false;
+                    }
+                    nap();
+                    continue;
                 }
-                ++sent;
             }
-            if (done == sent) continue;
             const Job& j = jobs[static_cast<size_t>(done)];
-            const auto st = reader_.wait_async(static_cast<uint32_t>(done % kAhead));
-            if (arbiter_) arbiter_->release_bytes(ds41::tp2::NvmePriority::P1_W2_L1Engram, room);
+            const auto st = reads_->poll(done % ExpertReads::kSlots);
+            if (st == ExpertReads::State::Pending) {
+                nap();
+                continue;
+            }
+            if (arbiter_) arbiter_->release_bytes(kPrio, room);
             ++done;
-            if (st != ds41::engram::RawUringEngramReader::AsyncState::Done) {
+            if (st == ExpertReads::State::Failed) {
                 give_up("cannot read " + name(j.id));
             } else if (ok && embed_offload::row_checksum(address(j.slot, j.id), static_cast<size_t>(g_.part_bytes())) !=
                                  parts_[static_cast<size_t>(j.id)].sum) {
                 give_up(name(j.id) + " changed since the start");
             }
         }
+        for (; done < sent; ++done) if (arbiter_) arbiter_->release_bytes(kPrio, room);
+        if (!reads_->settled()) reads_lost_ = true;
         return ok;
     }
 
@@ -413,7 +473,9 @@ private:
     int                       slots_ = 0;
     uint32_t                  limit_ms_ = kReadLimitMs;
     bool                      ready_ = false;
+    bool                      started_ = false;
     bool                      keep_memory_ = false;
+    bool                      reads_lost_ = false; // written by the thread, read after it has ended
     int                       absorbed_ = 0; // complete tensors
     uint64_t                  filled_   = 0u;
     std::vector<uint8_t>      scratch_;      // the tensor that the loader streams right now
@@ -423,7 +485,7 @@ private:
     ds41::tp2::Tp2HostNumaSlab pool_, page_mem_;
     DsparkExpertPage*         page_ = nullptr;
     std::string               path_;
-    ds41::engram::RawUringEngramReader reader_;
+    std::unique_ptr<ExpertReads> reads_;
     ds41::tp2::NvmeArbiter*   arbiter_ = nullptr;
     std::thread               thread_;
     std::atomic<bool>         stop_{false};

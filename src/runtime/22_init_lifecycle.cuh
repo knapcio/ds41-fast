@@ -2378,14 +2378,21 @@ bool Ds41Tp4Runtime::start_draft_experts(std::string* err_out) {
         w.d_weight[1][l] = ex.d_w3_ptrs;
         w.d_weight[2][l] = ex.d_w2_ptrs;
     }
-    constexpr size_t kStateBytes = 2u * sizeof(uint64_t);
-    if (!check_cuda(cudaMalloc(&w.d_state, kStateBytes), "draft expert state", err_out)) return false;
-    draft_expert_wait_.d_state = w.d_state; // stop_draft_experts() frees it
-    if (!check_cuda(cudaMemset(w.d_state, 0, kStateBytes), "draft expert state", err_out)) return false;
+    // The counters and, behind them, the zeros that take the place of all experts after a fault. stop_draft_experts() frees it.
+    constexpr size_t kZerosAt = 256u;
+    const size_t bytes = kZerosAt + static_cast<size_t>(store->geometry().part_bytes());
+    static_assert(kZerosAt >= ds41::dspark_expert_cache::kStateWords * sizeof(uint64_t));
+    if (!check_cuda(cudaMalloc(&w.d_state, bytes), "draft expert state", err_out)) return false;
+    draft_expert_wait_.d_state = w.d_state;
+    if (!check_cuda(cudaMemset(w.d_state, 0, bytes), "draft expert state", err_out)) return false;
     w.page = store->page();
     w.pool = store->pool();
+    w.zero = reinterpret_cast<const uint8_t*>(w.d_state) + kZerosAt;
+    if (!store->start(&tp2_arbiter_)) {
+        if (err_out) *err_out = "the draft experts were stopped before and cannot start again";
+        return false;
+    }
     draft_expert_wait_ = w;
-    store->start(&tp2_arbiter_);
     return true;
 }
 
