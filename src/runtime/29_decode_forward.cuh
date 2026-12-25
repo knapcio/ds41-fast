@@ -4483,7 +4483,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             tp2_reject(kv_pool_.has_active_fork(), "fork_active");
             tp2_reject(kv_pool_.resume_redirect_armed(slot_ids[0]), "resume_redirect_armed");
             tp2_reject(!cfg_.run_embed || !ced_active || !sp_active, "ced_or_sp_inactive");
-            tp2_reject(glp_hc_fold_layer_active(19), "glp_fold_l19_active");
+            tp2_reject(glp_steers_range(0, kNumEncoderLayers), "glp_active"); // this pass has none of the GLP hooks
             tp2_reject(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");
             tp2_reject(d_pf_scratch_arena_ == nullptr || d_h4_a_ == nullptr || d_h4_b_ == nullptr ||
                        d_sub_out_ == nullptr || d_sub_out_bf16_ == nullptr ||
