@@ -1343,7 +1343,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             // DS41_TP1_LAYER_MAJOR, DS41_TP2_LAYER_MAJOR: the next chunks of a long prompt share the encoder expert reads.
-            // Only an idle prefill takes them, because the other requests wait for all chunks at once. Everything else,
+            // The other requests wait for all chunks at once. Two ranks therefore take them only while nothing decodes; one
+            // rank does not count its decoders and always takes them, which means fewer seconds of waiting in all. The rest,
             // and a prompt that has no second chunk, runs below as before. So does DS41_PREFILL_DIGEST=1, which hashes the
             // state behind every chunk. With 2 only the hash behind the last chunk of a prompt means something.
             ds41::tp1_lm::Group lm_group{};
