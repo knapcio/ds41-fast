@@ -301,6 +301,8 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
         for (int nb : kCandsLarge) {
             if (try_nb(nb)) return p;
         }
+        // Half of a 16K chunk times 512 columns is 16 MiB, more than a slot of the ring. One tile per band is 8 MiB.
+        if (world == 2) (void)try_nb(20);
     }
     return p;
 }

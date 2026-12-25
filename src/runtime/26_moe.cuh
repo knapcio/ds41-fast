@@ -311,6 +311,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     const __nv_bfloat16* d_x_norm,
     float* d_moe_out,
     const ds41::tp2_split_moe::Tp2CombineTx& moe_tx,
+    bool one_w2,
     std::string* err_out
 ) {
     const auto offload_spec = nvme_spec();
@@ -526,7 +527,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     if (!tp2_quiesce_decode(err_out)) return false;
 
     // Complete shared expert once for the full [0..M) batch before canonical combine / wave accum consumes d_shared_out_.
-    if (!finish_shared()) return false;
+    // With DS41_TP2_PREFILL_ONE_W2 it is part of the W2 pass of the caller.
+    if (!one_w2 && !finish_shared()) return false;
     if (tp1_lm_frame_) return tp1_lm_keep_expert_input(d_act_fp8, d_act_scale, M, run_shared, err_out);
     if (share_part_) return share_wait_for_experts(layer_id, d_act_fp8, d_act_scale, run_shared, d_moe_out, M, err_out);
 
@@ -537,16 +539,18 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         (d_moe_out != nullptr) &&
         (tp2_prefill_bank_slots_ > 0u);
     if (use_eid_wave) {
-        Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared ? d_shared_out_ : nullptr, d_moe_out, M};
+        // Waves without W2 write neither buffer, whatever this rank does with the shared expert.
+        Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared || one_w2 ? d_shared_out_ : nullptr, d_moe_out, M};
         tp2_trace('A', layer_id, 0, 0, M, true);
         if (!tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
         }
         if (!run_tp2_prefill_wave_sweep(layer_id, tp2_prestream_after(layer_id, M), tp2_bulk_cold(layer_id, M), &chunk, 1,
-                                        nullptr, err_out)) {
+                                        nullptr, err_out, one_w2)) {
             return false;
         }
+        if (one_w2) return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed w1w3 waves", err_out);
         const size_t pairs = static_cast<size_t>(M) * kTopK;
         if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(
                             d_moe_act_fp8_, pairs * static_cast<size_t>(I_rank), stream_),
@@ -1118,6 +1122,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                   ds41::prefill_p16b::env_w2_direct_mr_bands(),
                   sp_cyclic4 ? c4_trim_off : -1, sp_ranks())
             : ds41::prefill_p16b::W2DirectMrBandPlan{};
+    // DS41_TP2_PREFILL_ONE_W2: the wave sweep of the offload runs W1/W3, then the band loop below makes one W2 pass over
+    // all experts of the layer. Every term is the same on both ranks: the two paths use the ring in different ways.
+    const bool one_w2 = sp_active && !sp_cyclic4 && direct_mr_plan.valid && share_part_ == nullptr &&
+                        tp1_lm_frame_ == nullptr && tp2_one_w2_for(M);
+    struct OneW2Guard { // the slots that W2 holds, and the peer, which waits for our bands
+        Ds41Tp4Runtime* rt;
+        ~OneW2Guard() {
+            if (!rt) return;
+            rt->poison_nvme_offload();
+            (void)rt->drain_tp2_pf_prestream();
+        }
+    } one_w2_guard{one_w2 ? this : nullptr};
     const bool use_ced_w2_p24b =
         sp_cyclic4 && direct_mr_plan.valid && direct_mr_plan.c4_trim_off >= 0 &&
         ds41::ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(
@@ -1779,7 +1795,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
             // Both nodes have every row now. The oldest rows of a block tail feed nothing behind this layer: without
             // them in the lists their experts are neither read nor computed.
-            if (sp_moe_ag_done && nvme_offload_active_) skip_rows(ds41::ced_tail::dead_rows(M, tail_rows.live));
+            // Not with one_w2: its bands and the half of the other node have every row of the chunk.
+            if (sp_moe_ag_done && nvme_offload_active_ && !one_w2) skip_rows(ds41::ced_tail::dead_rows(M, tail_rows.live));
             const int32_t* const csr_eids = d_router_eids_ + static_cast<size_t>(dead_rows) * kTopK;
             const float* const   csr_rw   = d_router_rw_ + static_cast<size_t>(dead_rows) * kTopK;
             if (dead_rows > 0) {
@@ -2027,7 +2044,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,
-                finish_shared, d_x_in, d_moe_out, moe_tx, err_out)) {
+                finish_shared, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
             return false;
         }
         shared_out_scope.restore();
@@ -2037,19 +2054,21 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             skip_rows(-dead_rows);
             if (!check_cuda(cudaMemsetAsync(d_moe_out, 0, bytes, stream_), "clear unused tail rows", err_out)) return false;
         }
-        if (sp_active) {
+        if (sp_active && !one_w2) {
             return tp1_lm_frame_ ? true : finish_sp_moe_rs(); // the layer-major encoder has no routed experts yet
         }
-        arm_next_layer_wait_l2pf(moe_tx.on() ? p38a::Direct : 0u);
-        if (moe_tx.on()) return finish_direct_mr(tx_op == kTwoRounds, "Direct-MR AllReduce behind the NVMe offload MoE failed");
-        if (skip_allreduce) return true;
-        ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
-            &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-        return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out,
-                                 /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
+        if (!one_w2) {
+            arm_next_layer_wait_l2pf(moe_tx.on() ? p38a::Direct : 0u);
+            if (moe_tx.on()) return finish_direct_mr(tx_op == kTwoRounds, "Direct-MR AllReduce behind the NVMe offload MoE failed");
+            if (skip_allreduce) return true;
+            ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
+                &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+            return run_allreduce_f32(d_moe_out, static_cast<size_t>(M) * H, err_out,
+                                     /*bf16_ag_exact=*/true, comm::RingArSite::Moe);
+        }
     }
 
-    if (use_a4_c4_prefill) {
+    if (use_a4_c4_prefill || one_w2) {
         // Pass 6D: L2-Hot Per-Band Shared W2!
         // When fused shared W1+W3 runs at prefill M >= 256, run ONLY shared W1+W3+SwiGLU+Quant
         // into d_shared_act_fp8_/sc_ (4.7 MB) here, then run shared W2 PER-BAND directly into
@@ -2138,7 +2157,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // of the configured sparse bucket, then M64/M96.
         prof_start();
         const int max_tiles = std::min(4096, (M * kTopK + a4_m_tile - 1) / a4_m_tile + kNumRoutedExperts);
-        if (use_p16h_hybrid_a4) {
+        if (one_w2) {
+            // The waves have done it.
+        } else if (use_p16h_hybrid_a4) {
             namespace p24d = ds41::prefill_w1w3_p24d;
             const bool ced = (sp_cyclic4 || force_prefill_kernels) &&
                 layer_id >= kNumEncoderLayers && layer_id < kNumLayers && M > 128;
@@ -2289,7 +2310,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
         // Rebuild canonical ascending-ei tile table for persistent ticket-ordered W2 whenever
         // W1W3 used M_TILE=96 or Zipf interleaving (ascending ei guarantees 100% deadlock-free slot 0..5 order!).
-        if (use_w1w3_m96 || use_w2_zipf) {
+        if (use_w1w3_m96 || use_w2_zipf || one_w2) {
             rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                 d_expert_offs_, d_num_active_, a4_m_tile, 4096,
                 d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_);
@@ -2344,6 +2365,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         const bool use_p16b_inband_sh = ds41::prefill_p16b::env_prefill_inband_shared_w2();
         const bool use_p16b_discard   = ds41::prefill_p16b::env_w2_band_discard_l2();
         const bool do_direct_mr_tx = direct_mr_plan.valid && !use_w2_p15l_l2pin;
+        if (one_w2 && !do_direct_mr_tx) {
+            if (err_out) *err_out = "DS41_TP2_PREFILL_ONE_W2: layer " + std::to_string(layer_id) + " has no band loop";
+            return false;
+        }
         if (last_prefill_diag_.pp_mode == 0 && sp_active && M == last_prefill_diag_.ma) {
             last_prefill_diag_.m1_dmr_valid = do_direct_mr_tx ? 1 : 0;
         }
@@ -2631,6 +2656,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
             const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh;
+            if (one_w2 && (!use_p24a_sb || !use_p24a_fused_sh)) { // no other kernel reads the pointers of the waves
+                if (err_out) *err_out = "DS41_TP2_PREFILL_ONE_W2: layer " + std::to_string(layer_id) + " has no fused W2 kernel";
+                return false;
+            }
             if (!ds41::prefill_p24a::prefill_w2_width_ok(I_rank, use_p24a_sb)) {
                 if (err_out) *err_out = "run_moe_sublayer: no tiled W2 kernel for expert width " + std::to_string(I_rank);
                 return false;
@@ -2645,6 +2674,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
             const int sb_decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
             const uint32_t sb_ring_slots = comm_.w2_direct_mr_ring_slots;
+            if (one_w2) tp2_trace('W', layer_id, 0, 0, dmr_bands, true);
             const bool sb_use_decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_unified(
                 ds41::prefill_p24a::env_w2_decoupled_tx_unified(),
                 sb_decoupled_mode, /*resw2=*/false,
@@ -2674,6 +2704,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
             sb_dmr_poison_guard.armed = true;
             if (!sb_use_decoupled_tx) {
+                // The pipelined W1/W3 kernel keeps every SM until it is done, so the reservation waits for the last wave.
+                if (one_w2 && !order_w2_after_moe_ag()) return false;
                 if (!comm_.w2_direct_mr_reserve_tx(
                         0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
                         d_moe_out, comm_stream_, direct_mr_plan.pad_rank_mask) ||
@@ -2857,15 +2889,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, dmr_c4_off);
                         }
                     } else if (use_p24a_sb) {
+                        const uint8_t* const* const w2_ptrs = one_w2 ? d_tp2_pf_slot_ptrs_ : lw.experts.d_w2_ptrs;
+                        const uint8_t* const* const s2_ptrs = one_w2 ? d_tp2_pf_slot_ptrs_ + kNumRoutedExperts : lw.experts.d_s2_ptrs;
+                        const uint32_t* const* const s2_offs = one_w2 ? nullptr : lw.experts.d_s2_offs;
                         auto launch_p24a = [&](auto discard, auto fused, auto fresh, auto inter_w) {
                             constexpr bool kFused = decltype(fused)::value;
-                            auto run = [&](auto tx) {
+                            auto run = [&](auto tx, auto one_fence) {
                                 rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, kFused, false, false, decltype(tx),
-                                                             decltype(fresh)::value, false, false, decltype(inter_w)::value>
+                                                             decltype(fresh)::value, decltype(one_fence)::value, false,
+                                                             decltype(inter_w)::value>
                                     <<<band_sm, 512, 65536, stream_>>>(
                                     d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                     d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
-                                    lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
+                                    w2_ptrs, s2_ptrs, s2_offs,
                                     kFused ? nullptr : sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
                                     H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, !kFused && band_sh_inline, cur_nt,
                                     ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
@@ -2874,9 +2910,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                     kFused ? M : 0, 0, tiled_768 && ds41::p37b::reuse_w2_weights());
                             };
                             if constexpr (ds41::prefill_moe::tile_world(decltype(inter_w)::value) == 3) {
-                                if (sp_cyclic4) return run(P24aCyclic3Tx{});
+                                if (sp_cyclic4) return run(P24aCyclic3Tx{}, std::false_type{});
                             }
-                            run(P24aRawTx{});
+                            if constexpr (!decltype(fresh)::value) { // the variant that the ping-pong loop uses
+                                if (one_w2 && tp2_w2_one_fence_) return run(P24aRawTx{}, std::true_type{});
+                            }
+                            run(P24aRawTx{}, std::false_type{});
                         };
                         ds41::prefill_p24a::dispatch_p24a_band(
                             use_p16b_discard, use_p24a_fused_sh, /*fresh=*/false, I_rank, launch_p24a);
@@ -3041,6 +3080,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 return false;
             }
             sb_dmr_poison_guard.armed = false;
+            if (one_w2 && !finish_tp2_one_w2(layer_id, M, err_out)) return false;
+            one_w2_guard.rt = nullptr;
             return true;
         }
         if (do_sp_w2_overlap) {

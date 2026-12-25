@@ -42,6 +42,7 @@
 #include "ds41_tp2_prefill_stream.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
+#include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
@@ -5609,6 +5610,7 @@ private:
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
+        bool one_w2,
         std::string* err_out
     );
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
@@ -5669,10 +5671,28 @@ private:
                          std::string* err_out);
     bool tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar, std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
-                         bool cold, bool only, std::string* err_out);
+                         bool cold, bool only, bool with_w2, std::string* err_out);
+    // `one_w2`: the waves run W1/W3 only and leave the weights of W2 in d_tp2_pf_slot_ptrs_, for one chunk.
     bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer, bool bulk_cold,
                                     Tp2PrefillChunk* chunks, int n_chunks,
-                                    const std::function<bool(int)>& bind_csr, std::string* err_out);
+                                    const std::function<bool(int)>& bind_csr, std::string* err_out, bool one_w2 = false);
+    // DS41_TP2_PREFILL_ONE_W2 (include/ds41_tp2_one_w2.hpp). Both ranks take the same path for a chunk: it depends on
+    // its rows and on what they agreed on before the first one.
+    bool agree_tp2_one_w2(std::string* err_out);
+    bool tp2_one_w2_for(int rows) const noexcept;
+    ds41::tp2_one_w2::Stash tp2_w2_stash(int rows) const noexcept;
+    bool tp2_keep_w2(int layer, int rows, const std::vector<uint16_t>& eids, std::string* err_out);
+    bool finish_tp2_one_w2(int layer, int rows, std::string* err_out);
+    enum class OneW2 : uint8_t { Unknown, Off, On };
+    OneW2 tp2_one_w2_ = OneW2::Unknown;
+    int   tp2_min_residents_ = 0; // of the layer with the fewest resident slots
+    struct {                      // of the running layer, between its first wave and finish_tp2_one_w2()
+        std::array<bool, kNumRoutedExperts>       hold{}; // cold experts that keep their slot
+        std::vector<uint16_t>                     held;   // the same as a list
+        std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
+        int                                       copies = 0;
+        bool                                      cold = false; // the stream has read something for this layer
+    } tp2_w2_layer_;
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
     int tp2_sweep_max_rows() const noexcept {
