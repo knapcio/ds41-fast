@@ -26,7 +26,7 @@ namespace {
 #define GPU(...) do { const cudaError_t ec = (__VA_ARGS__); if (ec != cudaSuccess) { \
     std::fprintf(stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(ec)); std::exit(2); } } while (0)
 
-constexpr int R = kOLoraRank, K = 4096, H = kHiddenSize, L = 20, MaxM = 12, Guard = 4096;
+constexpr int R = kOLoraRank, K = 4096, H = kHiddenSize, L = 20, MaxM = 64, Guard = 4096;
 constexpr size_t Wa = size_t(kOGroups) * R * K, Wb = size_t(H) * kOGroups * R, MB = size_t(1) << 20;
 constexpr size_t MidMax = size_t(MaxM) * kOGroups * R * 33 / 32, OutMax = size_t(MaxM) * H * 4, Slot = MidMax + OutMax + 2 * Guard;
 
@@ -93,7 +93,8 @@ int main() {
     const auto before = checksum();
 
     int compared = 0;
-    for (int nodes : {2, 1, 4}) for (int m : {1, 3, 5, 8, 12}) {
+    for (int nodes : {2, 1, 4}) for (int m : {1, 3, 5, 8, 12, 16, 24, 32, 39, 64}) {
+        if (m > 12 && nodes != 2) continue;
         const int g = kOGroups / nodes, cols = g * R;
         const size_t la = size_t(g) * R * K, lb = size_t(H) * cols;
         std::vector<cudaGraphExec_t> exec;
@@ -145,7 +146,7 @@ int main() {
             if (want != got) { std::printf("FAIL nodes %d M=%d %.0f MB %d CTA late=%d: other bytes\n", nodes, m, c.mb, c.ctas, c.late); return 1; }
             compared += L;
         }
-        if (m == 3 || m == 8) {
+        if (m == 3 || m == 8 || m > 12) {
             std::vector<std::vector<float>> t(kArms);
             for (size_t i = 0; i < 32; ++i) for (size_t k = 0; k < kArms; ++k) {
                 const size_t j = (k + i) % kArms;
