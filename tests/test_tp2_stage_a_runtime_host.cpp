@@ -420,6 +420,16 @@ static void test_cap_profile() {
         ds41::apply_tp2_residency_startup_agreement(pair[1], digest_of(entropy));
         REQ_CHECK(!ds41::verify_cluster_agreement(pair, 2, &err));
     }
+    // One Spark: the smallest layer limits the rows of a step, so `routed` must not make it smaller.
+    const auto smallest = [](uint32_t total, bud::CapProfile profile) {
+        Caps caps{};
+        uint32_t lo = 0u, hi = 0u;
+        REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(total, caps, lo, hi, /*min_layer_cap=*/72u, profile));
+        return lo;
+    };
+    for (uint32_t total = 4500u; total <= 5800u; total += 100u) {
+        REQ_CHECK(smallest(total, bud::CapProfile::Routed) >= smallest(total, bud::CapProfile::Entropy));
+    }
 }
 
 // Two nodes with different values of DS41_TP2_CAP_PROFILE or DS41_TP2_EVICTION must not start. 7,680 slots are the smallest
