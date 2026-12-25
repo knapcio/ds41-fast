@@ -2870,6 +2870,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_pin(&h_tp2_pf_slot_ptrs_,    2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "h_tp2_pf_slot_ptrs") ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[0], cudaEventDisableTiming), "tp2_pf_bank_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[1], cudaEventDisableTiming), "tp2_pf_bank_ev[1]", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&tp2_pf_csr_ev_, cudaEventDisableTiming), "tp2_pf_csr_ev", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&tp2_pf_front_ev_, cudaEventDisableTiming), "tp2_pf_front_ev", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[0], cudaEventDisableTiming), "tp2_promo_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[1], cudaEventDisableTiming), "tp2_promo_ev[1]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[2], cudaEventDisableTiming), "tp2_promo_ev[2]", err_out) ||
@@ -3232,6 +3234,10 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
         }
     };
 
+    for (cudaEvent_t* ev : {&tp2_pf_csr_ev_, &tp2_pf_front_ev_}) {
+        if (*ev && !preserve_gpu_bufs) (void)cudaEventDestroy(*ev);
+        *ev = nullptr;
+    }
     for (int b = 0; b < 2; ++b) {
         if (tp2_pf_bank_ev_[b]) {
             if (!preserve_gpu_bufs) (void)cudaEventDestroy(tp2_pf_bank_ev_[b]);

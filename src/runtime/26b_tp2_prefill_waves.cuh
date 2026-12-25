@@ -180,22 +180,29 @@ std::array<bool, kNumRoutedExperts> Ds41Tp4Runtime::tp2_resident_mask(int layer)
     return mask;
 }
 
-// Copies the active experts and the row offsets of the CSR on the device to the host. Blocks on `stream_`, so
-// the bank tables of the previous layer are idle afterwards.
-bool Ds41Tp4Runtime::tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out) {
-    if (!check_cuda(cudaMemcpyAsync(h_tp2_pf_num_active_, d_num_active, sizeof(int32_t),
-                                    cudaMemcpyDeviceToHost, stream_), "tp2 wave copy num_active", err_out) ||
-        !check_cuda(cudaMemcpyAsync(h_tp2_pf_active_exp_, d_active_exp_, sizeof(chunk.active_exp),
-                                    cudaMemcpyDeviceToHost, stream_), "tp2 wave copy active_exp", err_out) ||
-        !check_cuda(cudaMemcpyAsync(h_tp2_pf_expert_offs_, d_expert_offs_, sizeof(chunk.expert_offs),
-                                    cudaMemcpyDeviceToHost, stream_), "tp2 wave copy expert_offs", err_out) ||
-        !check_cuda(cudaStreamSynchronize(stream_), "tp2 wave sync csr", err_out)) {
-        return false;
-    }
+// Copies the active experts and the row offsets of the CSR on the device to the host.
+bool Ds41Tp4Runtime::tp2_send_chunk_csr(const int32_t* d_num_active, std::string* err_out) {
+    return check_cuda(cudaMemcpyAsync(h_tp2_pf_num_active_, d_num_active, sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, stream_), "tp2 wave copy num_active", err_out) &&
+           check_cuda(cudaMemcpyAsync(h_tp2_pf_active_exp_, d_active_exp_, sizeof(Tp2PrefillChunk::active_exp),
+                                      cudaMemcpyDeviceToHost, stream_), "tp2 wave copy active_exp", err_out) &&
+           check_cuda(cudaMemcpyAsync(h_tp2_pf_expert_offs_, d_expert_offs_, sizeof(Tp2PrefillChunk::expert_offs),
+                                      cudaMemcpyDeviceToHost, stream_), "tp2 wave copy expert_offs", err_out) &&
+           check_cuda(cudaEventRecord(tp2_pf_csr_ev_, stream_), "tp2 wave record csr", err_out);
+}
+
+// Waits for the last tp2_send_chunk_csr(). The bank tables of the previous layer are idle afterwards. What `stream_` got
+// behind the copy, such as the shared expert, may still run.
+bool Ds41Tp4Runtime::tp2_receive_chunk_csr(Tp2PrefillChunk& chunk, std::string* err_out) {
+    if (!check_cuda(cudaEventSynchronize(tp2_pf_csr_ev_), "tp2 wave sync csr", err_out)) return false;
     chunk.n_act = std::clamp(*h_tp2_pf_num_active_, 0, kNumRoutedExperts);
     std::copy_n(h_tp2_pf_active_exp_, kNumRoutedExperts, chunk.active_exp.begin());
     std::copy_n(h_tp2_pf_expert_offs_, kNumRoutedExperts + 1, chunk.expert_offs.begin());
     return true;
+}
+
+bool Ds41Tp4Runtime::tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out) {
+    return tp2_send_chunk_csr(d_num_active, err_out) && tp2_receive_chunk_csr(chunk, err_out);
 }
 
 // Both sides of DS41_TP2_PREFILL_TMA give the same bits, so ranks and chunks may differ.
@@ -536,6 +543,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
     c.arbiter     = &tp2_arbiter_;
     c.file_offset = [this](uint32_t layer, uint16_t e) { return tp2_prefill_ctrl_.expert_file_offset(layer, e); };
     c.wave_done   = [this](uint64_t wave) { return cudaEventQuery(tp2_pf_bank_ev_[wave & 1u]) == cudaSuccess; };
+    c.front_done  = [this] { return cudaEventQuery(tp2_pf_front_ev_) != cudaErrorNotReady; };
     if (ds41::tp2_wave_lm::env_stream_guess_min() > 0 && // counted by the memory plan, see tp2_guess_bytes()
         (cudaMalloc(&d_tp2_guess_eids_, kTp2GuessPairs * sizeof(int32_t)) != cudaSuccess ||
          cudaMalloc(&d_tp2_guess_rw_, kTp2GuessPairs * sizeof(float)) != cudaSuccess ||
@@ -629,8 +637,8 @@ bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x
                       "prefill guess counts", err_out);
 }
 
-// Asks the stream for the experts that `layer` will probably use, before its routing is known. `stream_` was idle since
-// launch_tp2_stream_guess().
+// Asks the stream for the experts that `layer` will probably use, before its routing is known. The host has waited for a
+// CSR that left behind launch_tp2_stream_guess().
 void Ds41Tp4Runtime::tp2_stream_guess(int layer) {
     const int blocks = tp2_guess_layer_ == layer ? tp2_guess_chunks_ * kCsrParallelBlocks : 0;
     tp2_guess_layer_ = -1;

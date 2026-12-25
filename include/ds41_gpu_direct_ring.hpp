@@ -703,6 +703,13 @@ inline constexpr size_t ring_ag_round_bytes(size_t part_bytes, size_t slot_bytes
     return ((part_bytes + rounds - 1u) / rounds + kStep - 1u) & ~(kStep - 1u);
 }
 
+// How many rounds of an all-gather go out before the caller's own work, see ring_allgather_bytes(). Every round needs a
+// slot of its own until it is unpacked, and with receive credits the peer may fill all of them. Without credits the
+// producer stays one round ahead, as in the two-stage pipeline. `two_stage`: may it be ahead at all?
+inline constexpr size_t ring_ag_rounds_ahead(size_t rounds, bool two_stage, bool rx_credit, size_t slots) noexcept {
+    return std::min(rounds, !two_stage ? size_t{1} : rx_credit ? slots : size_t{2});
+}
+
 // Calls f(std::integral_constant<int, W>{}) for the running world size, so launch sites pick the
 // `template <int W>` kernels in one place. The caller has already checked ring_world_supported.
 template <class F>
@@ -5830,16 +5837,18 @@ static __global__ void ds41_ring_wait_one_peer_kernel(
     if (!ok && lane == 0u) ds->fault_cached = 1u;
 }
 
-// Three ranks, root of a broadcast: it receives nothing and waits for nothing, so no wait releases the slot of
-// the op before (ds41_ring_release_prev_slot) and op `seq + 2` would time out. Launch it after the signal of
-// each broadcast, one thread.
+// Releases the slot of the op `back` before the last signal (ds41_ring_release_prev_slot) without a wait. One thread.
+// All readers of that op are behind us in the stream.
+//   - Root of a broadcast with three ranks: it receives nothing and waits for nothing, so nothing else releases the op
+//     before and op `seq + 2` would time out. Launch it after the signal of each broadcast.
+//   - An all-gather that sends ahead (ring_allgather_bytes): its waits come long after the slots are free.
 template <int W>
 static __global__ void ds41_ring_root_release_kernel(
-    GpuDirectRingControl* __restrict__ ctrl, const GpuRingDevState* __restrict__ ds
+    GpuDirectRingControl* __restrict__ ctrl, const GpuRingDevState* __restrict__ ds, uint64_t back = 1ull
 ) {
     static_assert(ring_uses_rx_credit(W), "only a ring with receive credits has slots to release");
     if (blockIdx.x != 0 || threadIdx.x != 0 || ds->fault_cached != 0u) return;
-    const uint64_t seq = ds->gpu_seq_counter;
+    const uint64_t seq = ds->gpu_seq_counter + 1ull - back;
     ds41_ring_release_prev_slot<W>(ctrl, &ctrl->slots[ring_slot_index(seq, ds->initial_seq)], seq);
 }
 

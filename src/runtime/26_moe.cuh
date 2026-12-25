@@ -526,6 +526,21 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     // before inspecting tp2_cache_dir_ or reusing tp2_prefill_bank_slabs_.
     if (!tp2_quiesce_decode(err_out)) return false;
 
+#ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
+    const bool use_eid_wave =
+        ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() &&
+        (d_moe_out != nullptr) &&
+        (tp2_prefill_bank_slots_ > 0u);
+    // DS41_PREFILL_CSR_EARLY: the routing is complete, and the shared expert below does not touch it.
+    const bool csr_early = use_eid_wave && !tp1_lm_frame_ && !share_part_ && ds41::tp2_wave_lm::env_prefill_csr_early();
+    if (csr_early) {
+        tp2_trace('A', layer_id, 0, 0, M, true);
+        if (!tp2_send_chunk_csr(d_num_active, err_out)) {
+            (void)drain_tp2_pf_prestream();
+            return false;
+        }
+    }
+#endif
     // Complete shared expert once for the full [0..M) batch before canonical combine / wave accum consumes d_shared_out_.
     // With DS41_TP2_PREFILL_ONE_W2 it is part of the W2 pass of the caller.
     if (!one_w2 && !finish_shared()) return false;
@@ -534,15 +549,14 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
 
 #ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
     // Zero-Partials Ascending-`eid` Wave Sweep + L+1 Deterministic Bank-0 Pre-Stream + L37..L39 Sparse Skip!
-    const bool use_eid_wave =
-        ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() &&
-        (d_moe_out != nullptr) &&
-        (tp2_prefill_bank_slots_ > 0u);
     if (use_eid_wave) {
         // Waves without W2 write neither buffer, whatever this rank does with the shared expert.
         Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared || one_w2 ? d_shared_out_ : nullptr, d_moe_out, M};
-        tp2_trace('A', layer_id, 0, 0, M, true);
-        if (!tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
+        tp2_trace(csr_early ? 'H' : 'A', layer_id, 0, 0, M, true);
+        const bool sent = csr_early
+            ? check_cuda(cudaEventRecord(tp2_pf_front_ev_, stream_), "tp2 wave record shared", err_out)
+            : tp2_send_chunk_csr(d_num_active, err_out);
+        if (!sent || !tp2_receive_chunk_csr(chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
         }
@@ -561,6 +575,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             (void)drain_tp2_pf_prestream();
             return false;
         }
+        tp2_trace_stage(PfStage::Discard, layer_id);
         if (layer_id + 1 >= tp2_pf_end_layer_) tp2_trace_flush();
         return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed wave sweep", err_out);
     }
@@ -1264,6 +1279,28 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // Up to how many rows the shared expert takes the P12 W1/W3 kernel when it runs alone.
     int sh_p12_max_m = ds41::decode_fused::kSharedW1W3P12MaxM;
 
+    // The prefill W1/W3 kernel of the shared expert. A row does not depend on the others, so a chunk may go in parts.
+    const bool p13d_sh_ok =
+        (M > 128 || force_prefill_kernels) && env_prefill_attn_opt() &&
+        (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
+        (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
+           reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u);
+    const bool prefill_sh_shape_ok =
+        (I_shared & 63) == 0 && (H & 63) == 0 &&
+        ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u);
+    auto launch_shared_w1w3_rows = [&](int first, int rows, cudaStream_t sh_stream) {
+        return ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
+            d_act_fp8_ + static_cast<size_t>(first) * H, d_act_scale_ + static_cast<size_t>(first) * (H / 32),
+            lw.shared_w1.weight, lw.shared_w1.scale,
+            lw.shared_w3.weight, lw.shared_w3.scale,
+            d_shared_act_fp8_ + static_cast<size_t>(first) * I_shared,
+            d_shared_act_sc_ + static_cast<size_t>(first) * (I_shared / 32), rows, I_shared, H, sh_stream,
+            /*allow_tma=*/true, 0, 0, d_sh_pair_buf_, d_sh_pair_ctr_);
+    };
+    // The rows whose W1/W3 already ran behind the all-gather.
+    int sh_ready_first = 0, sh_ready_rows = 0;
+
     // Helper: Launch Shared Expert on any stream using zero-alias scratch (never clobbers d_act_fp8_!)
     auto launch_shared_expert_on = [&](cudaStream_t sh_stream) -> cudaError_t {
         cudaError_t serr = cudaSuccess;
@@ -1299,21 +1336,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
             if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             return launch_shared_w2_only_on(sh_stream);
-        } else if ((I_shared & 63) == 0 && (H & 63) == 0 &&
-                   ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
-                   ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u)) {
-            const bool p13d_sh_ok =
-                env_prefill_attn_opt() && (M > 128 || force_prefill_kernels) &&
-                (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
-                (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
-                   reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u);
+        } else if (prefill_sh_shape_ok) {
             if (p13d_sh_ok) {
-                ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
-                    d_act_fp8_, d_act_scale_,
-                    lw.shared_w1.weight, lw.shared_w1.scale,
-                    lw.shared_w3.weight, lw.shared_w3.scale,
-                    d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, sh_stream,
-                    /*allow_tma=*/true, 0, 0, d_sh_pair_buf_, d_sh_pair_ctr_);
+                for (const auto& r : ds41::tp2_wave_lm::rows_outside(M, sh_ready_first, sh_ready_rows)) {
+                    if (r.rows > 0) launch_shared_w1w3_rows(r.first, r.rows, sh_stream);
+                }
             } else if (M >= 129 && env_prefill_opt_enabled() && ((H & 127) == 0) &&
                        (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
                        ((reinterpret_cast<uintptr_t>(d_act_scale_) & 3u) == 0u) &&
@@ -1334,6 +1361,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
             }
             if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            tp2_trace_stage(PfStage::SharedW1W3, layer_id);
             return launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                               M, H, I_shared, 0, 0, sh_stream,
                                               1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
@@ -1770,10 +1798,28 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 fp8_sp, sc_sp, eids_dst, rw_dst, sp_packed_q, M_sp);
                         }
                     }
-                    if (!run_sp_allgather_bytes(sp_packed_q, sp_packed_all, moe_q_bytes, stream_, err_out) ||
+                    // DS41_PREFILL_SHARED_BEHIND_AG: finish_shared() then has only the rows of the other ranks left. Our
+                    // own rows are in d_act_fp8_ already, the unpack below skips them too. The decode branches of
+                    // launch_shared_expert_on() take fewer rows than a split chunk has.
+                    std::function<bool()> own_shared;
+                    if (nvme_offload_active_ && run_shared && !wide_sh && p13d_sh_ok && prefill_sh_shape_ok && !sp_cyclic4 &&
+                        !op_prof_ && comm_.allgather_bytes_behind && comm_.allgather_skips_inplace_self &&
+                        ds41::tp2_wave_lm::shared_split_ok(M, static_cast<int>(sp_ro), M_sp) &&
+                        ds41::ced_tail::dead_rows(M, tail_rows.live) == 0 && // skip_rows() would move the finished rows
+                        ds41::tp2_wave_lm::env_prefill_shared_behind_ag()) {
+                        own_shared = [&] {
+                            sh_ready_first = static_cast<int>(sp_ro);
+                            sh_ready_rows  = M_sp;
+                            return check_cuda(launch_shared_w1w3_rows(sh_ready_first, sh_ready_rows, stream_),
+                                              "shared W1/W3 behind the all-gather", err_out);
+                        };
+                    }
+                    tp2_trace_stage(PfStage::Router, layer_id);
+                    if (!run_sp_allgather_bytes(sp_packed_q, sp_packed_all, moe_q_bytes, stream_, err_out, own_shared) ||
                         !order_w2_after_moe_ag()) {
                         return false;
                     }
+                    tp2_trace_stage(PfStage::MoeExchange, layer_id);
                     const unsigned int ub = static_cast<unsigned int>(
                         std::min<size_t>(96u, (static_cast<size_t>(M) * kSpMoeAgRowU4 + 255u) / 256u));
                     if (sp_cyclic4) {
@@ -1793,6 +1839,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
             }
+            tp2_trace_stage(PfStage::Unpack, layer_id);
             // Both nodes have every row now. The oldest rows of a block tail feed nothing behind this layer: without
             // them in the lists their experts are neither read nor computed.
             // Not with one_w2: its bands and the half of the other node have every row of the chunk.
@@ -1832,6 +1879,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         const bool offload_prefill =
             nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
+        tp2_trace_stage(PfStage::Csr, layer_id);
         if (offload_prefill) {
             // Two nodes still guess from the rows without their norm. The guess is a hint, so that costs reads, not bits.
             const auto* const p43b_norm =
@@ -1851,6 +1899,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                           d_act_scale_ + first * (H / 32), reinterpret_cast<__nv_bfloat16*>(d_moe_out));
             if (!ok) return false;
         }
+        tp2_trace_stage(PfStage::Guess, layer_id);
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
     if (tap) {
@@ -2093,11 +2142,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
                        reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u);
                 if (p13d_sh_ok) {
-                    ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
-                        d_act_fp8_, d_act_scale_,
-                        lw.shared_w1.weight, lw.shared_w1.scale,
-                        lw.shared_w3.weight, lw.shared_w3.scale,
-                        d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, stream_);
+                    // All rows in one launch, unless some of them are done already.
+                    for (const auto& r : ds41::tp2_wave_lm::rows_outside(M, sh_ready_first, sh_ready_rows)) {
+                        if (r.rows <= 0) continue;
+                        const size_t first = static_cast<size_t>(r.first);
+                        ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
+                            d_act_fp8_ + first * H, d_act_scale_ + first * (H / 32),
+                            lw.shared_w1.weight, lw.shared_w1.scale,
+                            lw.shared_w3.weight, lw.shared_w3.scale,
+                            d_shared_act_fp8_ + first * I_shared, d_shared_act_sc_ + first * (I_shared / 32),
+                            r.rows, I_shared, H, stream_);
+                    }
                 } else if (M >= 129 && env_prefill_opt_enabled() && ((H & 127) == 0) &&
                     (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
                     ((reinterpret_cast<uintptr_t>(d_act_scale_) & 3u) == 0u) &&
