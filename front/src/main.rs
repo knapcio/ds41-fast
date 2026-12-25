@@ -11568,12 +11568,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(!enc_billing.text.contains("\n\nBe concise."), "stray leading newlines: {:?}", enc_billing.text);
         assert!(enc_billing.text.contains("Be concise."));
 
-        // 7. No tools advertised or tool_choice: "none" preserves literal DSML text (no tool_calls!)
+        // 7. No tools advertised or tool_choice: "none": a generated call is dropped, not shown as text.
         let raw_dsml = "thinking\n</think>Here is an example: <｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
         let no_tools = dsml_parser::parse_completion_with_think(raw_dsml, true, false);
         assert!(no_tools.tool_calls.is_empty());
         assert_eq!(no_tools.reasoning, "thinking\n");
-        assert!(no_tools.content.contains("<｜DSML｜ calls>"), "content={}", no_tools.content);
+        assert_eq!(no_tools.content, "Here is an example:");
         let with_tools = dsml_parser::parse_completion_with_think(raw_dsml, true, true);
         assert_eq!(with_tools.tool_calls.len(), 1);
         assert_eq!(with_tools.tool_calls[0].name, "bash");
@@ -12501,6 +12501,66 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     #[test]
+    fn generated_dsml_call_without_tools_never_reaches_content() {
+        const CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n\
+            <｜DSML｜ parameter name=\"script\" string=\"true\">print(\"hello\");</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"n\" string=\"false\">1</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let check = |raw: &dsml_parser::MarkedText, content: &str| {
+            let full = dsml_parser::parse_completion(raw, true, false);
+            assert_eq!((full.reasoning.as_str(), full.content.as_str()), ("plan", content));
+            assert!(full.tool_calls.is_empty() && !full.truncated_tool_call);
+            let segments: Vec<_> =
+                (!content.is_empty()).then(|| dsml_parser::ContentSegment::Text(content.to_string())).into_iter().collect();
+            assert_eq!(full.segments, segments);
+        };
+        let check_stream = |chunks: &mut dyn FnMut(&mut dsml_parser::StreamingDsmlSseState, &mut Vec<dsml_parser::StreamEvent>), content: &str| {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(true, false);
+            let mut events = Vec::new();
+            chunks(&mut st, &mut events);
+            let (mut reasoning, mut text) = (String::new(), String::new());
+            for ev in events {
+                match ev {
+                    dsml_parser::StreamEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                    dsml_parser::StreamEvent::TextDelta(s) => text.push_str(&s),
+                    other => panic!("tool event without tools: {other:?}"),
+                }
+            }
+            assert_eq!((reasoning.as_str(), text.as_str()), ("plan", content));
+            assert_eq!(st.completed_tool_calls(), 0);
+            assert!(!st.had_truncated_tool_call());
+        };
+
+        // Control tokens: whole, between prose, and cut at every character by the token limit.
+        let mut cases = vec![(format!("plan</think>{CALL}"), ""), (format!("plan</think>Before\n{CALL}\nAfter"), "Before\n\nAfter")];
+        let opener = "<｜DSML｜ calls>".len();
+        cases.extend(
+            CALL.char_indices().filter(|&(i, _)| i >= opener).map(|(i, _)| (format!("plan</think>Before {}", &CALL[..i]), "Before")),
+        );
+        for (raw, content) in &cases {
+            check(&dsml_parser::trusted(raw), content);
+            for step in [1usize, 3, 17, usize::MAX] {
+                let chars: Vec<char> = raw.chars().collect();
+                check_stream(
+                    &mut |st, events| {
+                        let n = chars.chunks(step).len();
+                        for (i, c) in chars.chunks(step).enumerate() {
+                            st.push_str(&c.iter().collect::<String>(), i + 1 == n, &format_non_string_param_json, events);
+                        }
+                    },
+                    content,
+                );
+            }
+        }
+
+        // The same characters spelled with ordinary tokens are the answer's own text and stay.
+        let mut spelled = dsml_parser::trusted("plan</think>");
+        spelled.parts_mut().0.push_str(CALL);
+        check(&spelled, CALL);
+        check_stream(&mut |st, events| st.push(&spelled, true, &format_non_string_param_json, events), CALL);
+    }
+
+    #[test]
     fn test_v071_streaming_dsml_sse_state_exact_parity_across_splits() {
         let cases: &[(&str, bool, bool)] = &[
             (
@@ -12535,7 +12595,7 @@ sys.stdout.buffer.write(out.tobytes())
                 true,
             ),
             (
-                "Literal DSML when tools disabled: <｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
+                "Generated call when tools disabled: <｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
                 false,
                 false,
             ),
