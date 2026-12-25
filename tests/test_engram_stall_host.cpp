@@ -159,7 +159,7 @@ static void slowest_read(const std::string& path) {
     eg::ReaderOptions o;
     o.slab_bytes = 256u * 1024u;
     CHECK(r.open(path, o));
-    rings.open(path, o, 3);
+    rings.open(path, o, 3, 1);
     std::vector<uint8_t> plain(eg::kPageBytes), timed(eg::kPageBytes);
     auto read = [&](std::vector<uint8_t>& dst) {
         CHECK(r.read_one(8 * eg::kPageBytes, r.slab_slice(0, eg::kPageBytes), eg::kPageBytes));

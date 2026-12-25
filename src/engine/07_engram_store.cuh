@@ -243,10 +243,11 @@ public:
                 auto rdr = std::make_unique<ds41::engram::RawUringEngramReader>();
                 if (rdr->open(cand_path, ropts)) {
                     if (i == 0) {
-                        ls.read_rings.open(cand_path, ropts, ds41::engram::read_rings_from_env());
+                        ls.read_rings.open(cand_path, ropts, ds41::engram::read_rings_from_env(), world_size);
                         l1_shard_path = cand_path;
-                    } else if (l14_idle_readers_ = world_size == 1 ? ds41::engram::idle_readers_from_env() : 0; l14_idle_readers_ > 1) {
-                        ls.read_rings.open(cand_path, ropts, l14_idle_readers_);
+                    } else {
+                        l14_idle_readers_ = tp_policy_.uses_rdma ? 0 : ds41::engram::idle_readers_from_env();
+                        if (l14_idle_readers_ > 1) ls.read_rings.open(cand_path, ropts, l14_idle_readers_, world_size);
                     }
                     // Pass 18B: Auto-detect Balanced Head-to-Rank V2 header (`DS41ENG2`) on page 0;
                     // falls back 100% transparently to existing headerless V1 contiguous sharding!
