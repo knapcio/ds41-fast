@@ -100,9 +100,7 @@ inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, 
         if (s.has_vision_roce_tx) s.vision_tx_tp = std::chrono::steady_clock::now();
         return DS41_OK;
     }
-    const int M = s.rows();
-    const bool final_chunk = static_cast<uint32_t>(s.positions[0] + M) >= s.prompt_total_len;
-    if (!finish_sliced_engram_locked(engine, final_chunk)) {
+    if (!finish_sliced_engram_locked(engine)) {
         if (s.has_vision_roce_tx) {
             engine->cluster.abort_after_vision_fault();
             s.has_vision_roce_tx = false;
@@ -112,9 +110,12 @@ inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, 
     }
     s.has_vision_roce_tx = false;
     s.vision_tx_is_roce = false;
-    prime_hfd_after_prefill_forward_locked(
-        engine, s.slot_ids.data(), s.positions.data(), M, s.prompt_total_len, s.fout);
-    log_prefill_digest_locked(engine, s.slot_ids[0], s.positions[0], M, s.prompt_total_len);
+    for (const auto& p : s.parts) {
+        const int32_t* const slot = s.slot_ids.data() + p.first;
+        const int32_t* const pos = s.positions.data() + p.first;
+        prime_hfd_after_prefill_forward_locked(engine, slot, pos, p.rows, p.prompt_total_len, p.fout);
+        log_prefill_digest_locked(engine, *slot, *pos, p.rows, p.prompt_total_len);
+    }
     engine->metrics.steps_total++;
     return DS41_OK;
 }
@@ -991,9 +992,40 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 const bool step_glp_active =
                     engine->tp4_runtime.glp_loaded_active() && ((fwd_flags & kFwdFlagGlpDisable) == 0u);
                 ds41::runtime::Ds41Tp4Runtime::StepGlpGuard step_glp_guard(&engine->tp4_runtime, step_glp_active);
+                if (const bool more = (fwd_flags & kFwdFlagSharedPrefill) != 0u; more || engine->slice.collecting) {
+                    // DS41_PREFILL_SHARED: one command per prompt. The last one starts the pass.
+                    auto& s = engine->slice;
+                    if (s.active() || active_prof != nullptr || !has_sp || !is_prefill || vision_class || force_prefill_class) {
+                        std::fprintf(stderr, "[ds41_engine] worker rank=%u cannot run this shared prefill\n", engine->cfg.rank);
+                        return DS41_ERR_INTERNAL;
+                    }
+                    if (!s.collecting) s.clear_parts();
+                    PrefillSliceRun::Part part{};
+                    part.rows = M;
+                    part.prompt_total_len = prompt_total_len;
+                    part.final_chunk = (fwd_flags & 2u) != 0u;
+                    s.add_part(std::move(part), slot_ids.data(), token_ids.data(), positions.data(), sample_params.data());
+                    s.collecting = more;
+                    if (more) return DS41_OK;
+                    const WirePrefillSlice wire = engine->cluster.last_worker_prefill_slice(); // zero without a stop
+                    s.glp_active = step_glp_active;
+                    s.generation = wire.generation;
+                    s.cuts = wire.cuts;
+                    const auto& p0 = s.parts[0];
+                    if (!engine->engram_store.resume_parked_lookahead(s.slot_ids[0], s.positions[0], p0.rows)) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                    return worker_advance_prefill_slice_locked(engine, /*start=*/true);
+                }
                 const bool is_paired_32k = (fwd_flags & kFwdFlagPaired32k) != 0u;
                 const WirePaired32k wire_p32k = is_paired_32k ? engine->cluster.last_worker_paired_32k() : WirePaired32k{};
-                if (is_paired_32k) {
+                const ds41::tp1_lm::Group lm_group = engine->cluster.last_worker_layer_major().group;
+                if (lm_group.count > 0) {
+                    // The runtime starts all Engram reads of the group.
+                    if (!engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], lm_group.chunk_rows)) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                } else if (is_paired_32k) {
                     if (!engine->paired_32k_ready || !engine->tp4_runtime.paired_32k_scratch_ready() ||
                         !wire_p32k.valid(M)) {
                         std::fprintf(stderr,
@@ -1134,13 +1166,17 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                                      engine->cfg.rank, s.active() ? 1 : 0);
                         return DS41_ERR_INTERNAL;
                     }
+                    PrefillSliceRun::Part part{};
+                    part.rows = M;
+                    part.prompt_total_len = prompt_total_len;
+                    part.final_chunk = static_cast<uint32_t>(positions[0] + M) >= prompt_total_len;
+                    part.fout = fout;
+                    s.parts.assign(1u, part);
                     s.slot_ids.swap(slot_ids);
                     s.token_ids.swap(token_ids);
                     s.positions.swap(positions);
                     s.sample_params.swap(sample_params);
                     if (!has_sp) s.sample_params.clear();
-                    s.fout = fout;
-                    s.prompt_total_len = prompt_total_len;
                     s.glp_active = step_glp_active;
                     s.generation = wire.generation;
                     s.cuts = wire.cuts;
@@ -1159,7 +1195,17 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 bool fwd_ok = false;
                 {
                     Tp2DecodeActiveScopeGuard tp2_dec_guard(engine, !is_prefill);
-                    fwd_ok = is_paired_32k
+                    fwd_ok = lm_group.count > 0
+                        ? engine->tp4_runtime.forward_tokens_tp1_layer_major(
+                              slot_ids.data(),
+                              token_ids.data(),
+                              positions.data(),
+                              lm_group,
+                              has_sp ? sample_params.data() : nullptr,
+                              &fout,
+                              &ferr,
+                              prompt_total_len)
+                        : is_paired_32k
                         ? engine->tp4_runtime.forward_tokens_paired_32k(
                               slot_ids.data(),
                               token_ids.data(),
@@ -1187,7 +1233,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     if (!fwd_ok) {
                         std::fprintf(stderr, "[ds41_engine] worker rank=%u %s failed: %s\n",
                                      engine->cfg.rank,
-                                     is_paired_32k ? "forward_tokens_paired_32k" : "forward_tokens",
+                                     lm_group.count > 0 ? "forward_tokens_tp1_layer_major"
+                                     : is_paired_32k    ? "forward_tokens_paired_32k" : "forward_tokens",
                                      ferr.c_str());
                     }
                     if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started) {
@@ -1203,7 +1250,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 } else {
                     pf_guard.mark_success_preserve_lookahead();
                 }
-                if (is_paired_32k) {
+                if (lm_group.count > 0) {
+                    const int last = lm_group.first(lm_group.count - 1);
+                    prime_hfd_after_prefill_forward_locked(engine, slot_ids.data() + last, positions.data() + last,
+                                                           lm_group.last_rows, prompt_total_len, fout);
+                } else if (is_paired_32k) {
                     prime_hfd_after_prefill_forward_locked(
                         engine, slot_ids.data() + wire_p32k.chunk0_tokens,
                         positions.data() + wire_p32k.chunk0_tokens,

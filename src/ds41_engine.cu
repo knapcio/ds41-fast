@@ -68,6 +68,7 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_prompt_lookup.hpp"
 #include "ds41_c1_adaptive_depth.hpp"
+#include "ds41_spec_trace.hpp"
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_prefix_resume.hpp"
@@ -98,6 +99,7 @@
 #include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_scratch_arena.hpp"
 #include "ds41_vmm_loader.hpp"
 
 #include "kernels/ds41_mxfp4_moe.cu"

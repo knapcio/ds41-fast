@@ -19,12 +19,14 @@
 
 #include "ds41_config.h"
 #include "ds41_tp_layout.hpp"
+#include "ds41_tp2_prefill_stream.hpp"
 #include "ds41_tp2_split_moe.cuh"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -93,6 +95,58 @@ inline bool parse_tp2_prefill_bank0_prestream_env(const char* raw, bool default_
 // prompt length measured on one and two nodes.
 inline bool env_tp2_prefill_bank0_prestream() noexcept {
     return parse_tp2_prefill_bank0_prestream_env(std::getenv("DS41_TP2_PREFILL_BANK0_PRESTREAM"), false);
+}
+
+// DS41_PREFILL_STREAM=1: the cold experts of a prefill come through one pool of slots (ds41_tp2_prefill_stream.hpp).
+inline bool env_prefill_stream() noexcept {
+    return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), true);
+}
+
+// The next layer's router on the input of this layer's experts says which experts that layer will probably use. A
+// sample of the rows is enough: up to kGuessSlices runs of kGuessSliceRows rows.
+inline constexpr int kGuessSlices    = 4;
+inline constexpr int kGuessSliceRows = 1024;
+inline constexpr int kGuessRows      = kGuessSlices * kGuessSliceRows;
+
+struct GuessSlice {
+    int first = 0;
+    int rows  = 0;
+};
+inline std::array<GuessSlice, kGuessSlices> guess_slices(int rows) noexcept {
+    std::array<GuessSlice, kGuessSlices> s{};
+    if (rows <= kGuessRows) {
+        for (int i = 0; i < kGuessSlices; ++i) {
+            const int first = std::min(rows, i * kGuessSliceRows);
+            s[static_cast<size_t>(i)] = {first, std::min(rows - first, kGuessSliceRows)};
+        }
+        return s;
+    }
+    for (int i = 0; i < kGuessSlices; ++i) {
+        s[static_cast<size_t>(i)] = {static_cast<int>(static_cast<int64_t>(rows - kGuessSliceRows) * i / (kGuessSlices - 1)),
+                                     kGuessSliceRows};
+    }
+    return s;
+}
+
+// DS41_PREFILL_STREAM_GUESS=<n>: read an expert ahead once the sample routes n rows to it. 0 turns the guess off.
+inline int env_stream_guess_min() noexcept {
+    const char* raw = std::getenv("DS41_PREFILL_STREAM_GUESS");
+    return raw && raw[0] != '\0' ? std::max(0, std::atoi(raw)) : 1;
+}
+
+// DS41_PREFILL_STREAM_WAVE=<full>,<idle>: a wave takes at most `full` cold experts and at least `idle`.
+inline ds41::tp2::StreamWaveRule stream_wave_rule(int bank_slots) noexcept {
+    ds41::tp2::StreamWaveRule r{};
+    r.full = static_cast<uint32_t>(std::max(1, bank_slots * 3 / 4));
+    r.idle = static_cast<uint32_t>(std::max(1, bank_slots / 5));
+    if (const char* raw = std::getenv("DS41_PREFILL_STREAM_WAVE"); raw && raw[0] != '\0') {
+        unsigned full = 0u, idle = 0u;
+        if (std::sscanf(raw, "%u,%u", &full, &idle) == 2 && idle >= 1u && full >= idle &&
+            full <= static_cast<unsigned>(bank_slots)) {
+            r = {full, idle};
+        }
+    }
+    return r;
 }
 
 // What the 32K layer-major encoder needs before the scheduler may offer it a pair of 16K chunks. Both ranks vote
@@ -312,6 +366,47 @@ inline AscendingEidWavePlan plan_ascending_eid_waves(
     }
 
     return plan;
+}
+
+// DS41_TEST_PREFILL_READ_FAULT=<rank>,<rows>[,unused]: a test. One expert read of that rank fails in the first prefill
+// chunk with that many rows or more, as if the drive had reported an error: one that a wave of layer 10 waits for, or
+// with `unused` one that no wave takes, behind the last wave of the chunk. `rows` counts for layer 10.
+enum class TestReadFault : uint8_t { None, Needed, Unused };
+inline TestReadFault test_prefill_read_fault(int rank, int layer, bool last_layer, int rows) noexcept {
+    static const char* const raw = std::getenv("DS41_TEST_PREFILL_READ_FAULT");
+    static bool armed = raw != nullptr && raw[0] != '\0';
+    static bool chosen = false; // this chunk has enough rows; its last layers have fewer
+    int want_rank = -1, want_rows = 0;
+    if (!armed || std::sscanf(raw, "%d,%d", &want_rank, &want_rows) != 2 || rank != want_rank || want_rows < 1) {
+        return TestReadFault::None;
+    }
+    const bool unused = std::strstr(raw, ",unused") != nullptr;
+    if (layer == 10) chosen = rows >= want_rows;
+    if (!chosen || !(unused ? last_layer : layer == 10)) return TestReadFault::None;
+    armed = false;
+    return unused ? TestReadFault::Unused : TestReadFault::Needed;
+}
+
+// One wave over [e_lo, e_hi) that reads only what it uses.
+inline AscendingEidWave make_eid_wave(const std::array<bool, kNumExperts>& is_resident,
+                                      const std::array<bool, kNumExperts>& active, int idx, int e_lo, int e_hi) {
+    AscendingEidWave w{};
+    w.wave_idx = idx;
+    w.bank_idx = idx & 1;
+    w.e_lo     = e_lo;
+    w.e_hi     = e_hi;
+    for (int e = e_lo; e < e_hi; ++e) {
+        if (!active[static_cast<size_t>(e)]) continue;
+        const auto eid = static_cast<uint16_t>(e);
+        w.active_eids.push_back(eid);
+        if (is_resident[static_cast<size_t>(e)]) {
+            w.hot_eids.push_back(eid);
+        } else {
+            w.cold_eids.push_back(eid);
+            w.active_cold_eids.push_back(eid);
+        }
+    }
+    return w;
 }
 
 inline AscendingEidWavePlan plan_ascending_eid_waves(

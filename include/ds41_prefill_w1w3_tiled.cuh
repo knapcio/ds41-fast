@@ -88,10 +88,11 @@ inline bool env_w1w3_p43a() noexcept {
     return on;
 }
 
-inline constexpr bool use_p43a(int m, int h, int i, bool reuse, int group, int cutoff) noexcept {
+// `min_m`: the expert waves of one and two nodes take smaller chunks and have their own row minimum.
+inline constexpr bool use_p43a(int m, int h, int i, bool reuse, int group, int cutoff, int min_m = kP43aMinM) noexcept {
     // Each expert's row count bounds its last tile, so M need not be a power
     // of two. The TMA and P24D gates set the automatic minimum of 4096.
-    return m >= kP43aMinM && m <= kP43aMaxM && h == 5120 && ds41::prefill_moe::has_tile_kernel_inst(i) &&
+    return m >= min_m && m <= kP43aMaxM && h == 5120 && ds41::prefill_moe::has_tile_kernel_inst(i) &&
            !reuse && group == 1 && cutoff < 0;
 }
 // Alias retained for callers checking width-parameterized P43A eligibility (now handled by use_p43a).
@@ -1567,7 +1568,8 @@ inline void launch_prefill_moe_w1w3_p24d(
     const int group = env_w1w3_p24d_grp();
     const bool reuse = sparse_cutoff < 0 && env_p24d_mtile_reuse();
     const bool sized = use_sized_queues(M, I_rank, work_cap, reuse, request_sized);
-    const bool p43a = request_p43a && use_p43a(M, H, I_rank, reuse, group, sparse_cutoff);
+    const bool p43a = request_p43a && use_p43a(M, H, I_rank, reuse, group, sparse_cutoff,
+                                               wave_blocks > 0 ? kW1W3P24dMinMForce : kP43aMinM);
     const int chunk_limit = reuse ? ds41::kNumRoutedExperts * n_tiles
                                   : compute_max_work_items(M, I_rank, ds41::kNumRoutedExperts, group);
     const int limit = wave_blocks > 0 && wave_blocks < chunk_limit ? wave_blocks : chunk_limit;

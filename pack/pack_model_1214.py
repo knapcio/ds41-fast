@@ -20,6 +20,8 @@ Features:
                                                  frequency-sorted (`DS41ORD1`) `rank{r}.experts.bin` (`DS41EXPB`)
                                                  with 9.000 MiB (9,437,184 B = 72 x 128 KiB mod-8 MDTS, 64 KiB TMA)
                                                  padded blobs + per-expert SHA-256 table; keeps DSpark mtp.* pinned in .ds41.
+                                                 Real W=1 and W=2 packs hold compact blobs instead (losslessly packed
+                                                 scales, 4 % smaller, no padding); --raw-experts keeps the raw form.
   - Excludes the 203 GB Engram tables (kept external on NVMe for QD=12 io_uring prefetch;
     split separately with pack/export_aux_tables_1214.py --split-engram).
   - Supports --dry-run (exact audit from index.json without reading tensor data)
@@ -57,11 +59,17 @@ EXPERTS_BIN_MAGIC = b"DS41EXPB"
 EXPERTS_BIN_VERSION = 1
 EXPERTS_BIN_FLAG_SORTED = 1 << 0
 EXPERTS_BIN_FLAG_ROLE_MAJOR = 1 << 1
+EXPERTS_BIN_FLAG_COMPACT = 1 << 2            # blobs are compact slots, include/ds41_tp2_compact_slot.hpp
 EXPERTS_BIN_TMA_ALIGN = 64 * 1024            # 64 KiB TMA alignment (6.000 MiB exact for TP=2 W13!)
 EXPERTS_BIN_MDTS_BYTES = 128 * 1024          # 128 KiB hardware MDTS on GB10 NVMe
 EXPERTS_BIN_MOD8_BLOCK = 8 * EXPERTS_BIN_MDTS_BYTES  # 1,048,576 B (8 x 128 KiB mod-8 IRQ coalescing + 64 KiB TMA)
 TP2_EXPERT_BLOB_STRIDE = 9 * EXPERTS_BIN_MOD8_BLOCK   # 9,437,184 B = 9.000 MiB = 72 x 128 KiB
 TP1_EXPERT_BLOB_STRIDE = 18 * EXPERTS_BIN_MOD8_BLOCK  # 18,874,368 B = 18.000 MiB = 144 x 128 KiB
+TP2_COMPACT_BLOB_STRIDE = 9_048_064   # 1,489 pages [w1, w3, s1, s3, s2, wide rows] + 720 pages [w2]
+TP1_COMPACT_BLOB_STRIDE = 18_100_224  # 2,979 + 1,440 pages
+COMPACT_BLOCKS_W13 = 160              # scales of one packed S1 or S3 row
+COMPACT_BLOCKS_W2 = 36                # scales of one packed S2 row; a row of W=1 has 72 and becomes two
+COMPACT_PART_ALIGN = 128
 EXPERTS_BIN_HDR_FMT = "<8sIIIIIIIIQQQQQQQQQQQ32s32s64s"
 EXPERTS_BIN_HDR_SIZE = struct.calcsize(EXPERTS_BIN_HDR_FMT)
 assert EXPERTS_BIN_HDR_SIZE == 256
@@ -180,8 +188,13 @@ def resolve_split_experts_bin(requested: Optional[bool], world_size: int, tensor
     return bool(requested)
 
 
-def compute_experts_bin_layout(hidden_size: int, inter_rank: int) -> Dict[str, int]:
-    """Single source of truth for Role-Major `DS41EXPB` sub-offsets, payload, and mod-8 stride."""
+def has_compact_experts(hidden_size: int, inter_rank: int) -> bool:
+    """Only the two real expert widths, W=1 and W=2, have a compact blob. Narrow test packs stay raw."""
+    return int(hidden_size) == 5120 and int(inter_rank) in (1152, 2304)
+
+
+def compute_experts_bin_layout(hidden_size: int, inter_rank: int, compact: bool = False) -> Dict[str, int]:
+    """Single source of truth for Role-Major `DS41EXPB` sub-offsets, payload, and stride, raw or compact."""
     h = int(hidden_size)
     ir = int(inter_rank)
     if h <= 0 or ir <= 0 or h % 32 != 0 or ir % 32 != 0:
@@ -214,7 +227,7 @@ def compute_experts_bin_layout(hidden_size: int, inter_rank: int) -> Dict[str, i
         assert payload_bytes == 18_849_792
         assert blob_stride_bytes == TP1_EXPERT_BLOB_STRIDE
 
-    return {
+    layout = {
         "w1_bytes": w1_bytes,
         "w3_bytes": w3_bytes,
         "w2_bytes": w2_bytes,
@@ -231,6 +244,98 @@ def compute_experts_bin_layout(hidden_size: int, inter_rank: int) -> Dict[str, i
         "payload_bytes": payload_bytes,
         "blob_stride_bytes": blob_stride_bytes,
     }
+    if not compact:
+        return layout
+
+    # The same numbers as `compact_slot_layout` in include/ds41_nvme_offload_spec.hpp.
+    if not has_compact_experts(h, ir):
+        raise ValueError(f"No compact expert blob for H={h}, I={ir}")
+    w13_rows_bytes = dp.align_up(ir * (1 + COMPACT_BLOCKS_W13 // 4), COMPACT_PART_ALIGN)
+    w2_rows = h * (ir // 32 // COMPACT_BLOCKS_W2)
+    layout["off_s3"] = off_s1 + w13_rows_bytes
+    layout["off_s2"] = layout["off_s3"] + w13_rows_bytes
+    layout["off_wide"] = layout["off_s2"] + dp.align_up(w2_rows * (1 + COMPACT_BLOCKS_W2 // 4), COMPACT_PART_ALIGN)
+    layout["off_w2"] = dp.align_up(layout["off_wide"] + (52 if ir == 1152 else 108) * 1024, 4096)
+    layout["pool_bytes"] = layout["off_w2"] - layout["off_wide"]
+    layout["w13_raw_end"] = layout["off_w2"]
+    layout["payload_bytes"] = layout["blob_stride_bytes"] = layout["off_w2"] + w2_bytes
+    assert layout["blob_stride_bytes"] == (TP2_COMPACT_BLOB_STRIDE if ir == 1152 else TP1_COMPACT_BLOB_STRIDE)
+    return layout
+
+
+_SUB_TABLES = [bytes((v - lo) & 0xFF for v in range(256)) for lo in range(256)]
+_ADD_TABLES = [bytes((v + lo) & 0xFF for v in range(256)) for lo in range(256)]
+_DELTA_BYTES = [bytes((v >> sh) & 3 for sh in (0, 2, 4, 6)) for v in range(256)]
+
+
+def _pack_scale_rows(raw: bytes, blocks: int, pool: bytearray) -> bytearray:
+    """Rows of `blocks` UE8M0 scales -> [row minimum, 2-bit deltas]. Wider rows go to `pool`, see
+    include/ds41_tp2_compact_slot.hpp."""
+    n_rows, row_bytes = len(raw) // blocks, 1 + blocks // 4
+    bases = bytearray(n_rows)
+    deltas = []
+    wide = []
+    for r in range(n_rows):
+        row = raw[r * blocks : (r + 1) * blocks]
+        lo = min(row)
+        if max(row) - lo > 3:
+            wide.append((r, row))
+            deltas.append(bytes(blocks))
+            continue
+        bases[r] = lo
+        deltas.append(row.translate(_SUB_TABLES[lo]))
+    # Four delta bytes -> one byte, for the whole table in one integer.
+    x = int.from_bytes(b"".join(deltas), "little")
+    packed = (x | x >> 6 | x >> 12 | x >> 18).to_bytes(len(raw), "little")[::4]
+    out = bytearray(n_rows * row_bytes)
+    out[0::row_bytes] = bases
+    for c in range(blocks // 4):
+        out[1 + c :: row_bytes] = packed[c :: blocks // 4]
+    for r, row in wide:
+        out[r * row_bytes : r * row_bytes + 4] = struct.pack("<BBH", 0xFF, 1, len(pool) // 4)
+        pool.extend(row)
+    return out
+
+
+def pack_expert_scales(s1: bytes, s3: bytes, s2: bytes, layout: Dict[str, int]) -> bytes:
+    """The scale region [off_s1, off_w2) of a compact blob."""
+    pool = bytearray()
+    region = bytearray(layout["off_w2"] - layout["off_s1"])
+    for raw, blocks, off in (
+        (s1, COMPACT_BLOCKS_W13, "off_s1"), (s3, COMPACT_BLOCKS_W13, "off_s3"), (s2, COMPACT_BLOCKS_W2, "off_s2"),
+    ):
+        rows = _pack_scale_rows(bytes(raw), blocks, pool)
+        at = layout[off] - layout["off_s1"]
+        region[at : at + len(rows)] = rows
+    if len(pool) > layout["pool_bytes"]:
+        raise ValueError(
+            f"wide scale rows need {len(pool)} bytes, a compact blob holds {layout['pool_bytes']}: use --raw-experts"
+        )
+    at = layout["off_wide"] - layout["off_s1"]
+    region[at : at + len(pool)] = pool
+    return bytes(region)
+
+
+def unpack_expert_scales(region: bytes, layout: Dict[str, int]) -> Tuple[bytes, bytes, bytes]:
+    """The raw (s1, s3, s2) of the scale region of a compact blob."""
+    pool_at = layout["off_wide"] - layout["off_s1"]
+    tables = []
+    for off, size, blocks in (
+        ("off_s1", "s1_bytes", COMPACT_BLOCKS_W13), ("off_s3", "s3_bytes", COMPACT_BLOCKS_W13),
+        ("off_s2", "s2_bytes", COMPACT_BLOCKS_W2),
+    ):
+        at, row_bytes = layout[off] - layout["off_s1"], 1 + blocks // 4
+        rows = []
+        for p in range(at, at + layout[size] // blocks * row_bytes, row_bytes):
+            base = region[p]
+            if base == 0xFF and region[p + 1] != 0:
+                w = pool_at + 4 * int.from_bytes(region[p + 2 : p + 4], "little")
+                rows.append(region[w : w + blocks])
+            else:
+                deltas = b"".join([_DELTA_BYTES[v] for v in region[p + 1 : p + row_bytes]])
+                rows.append(deltas.translate(_ADD_TABLES[base]))
+        tables.append(b"".join(rows))
+    return tables[0], tables[1], tables[2]
 
 
 def _check_shard_vision(shard_vision: bool, world_size: int) -> None:
@@ -417,6 +522,8 @@ class SplitExpertsBinWriter:
     Total stride is exact 9,437,184 B (9.000 MiB = 72 x 128 KiB = 9 x 8 mod-8 IRQ-coalesced
     MDTS blocks, 64 KiB TMA-aligned for w1/w3/w2, 4 KiB aligned for s1/s3/s2), with a compact
     header and per-expert SHA-256 digest table over `[0, payload_bytes)` (9,424,896 B for TP=2).
+
+    With `compact` a blob is a compact slot: [w1, w3 | s1, s3, s2 packed, wide rows | w2], 9,048,064 B for TP=2.
     """
 
     def __init__(
@@ -431,6 +538,7 @@ class SplitExpertsBinWriter:
         checkpoint_sha256: bytes,
         order_sha256: bytes,
         custom_sorted: bool,
+        compact: bool = False,
     ) -> None:
         self.out_path = out_path
         self.rank = int(rank)
@@ -442,9 +550,16 @@ class SplitExpertsBinWriter:
         self.inter_rank = int(inter_rank)
         self.checkpoint_sha256 = bytes(checkpoint_sha256)
         self.order_sha256 = bytes(order_sha256)
-        self.flags = EXPERTS_BIN_FLAG_ROLE_MAJOR | (EXPERTS_BIN_FLAG_SORTED if custom_sorted else 0)
+        self.compact = bool(compact)
+        self.flags = (
+            EXPERTS_BIN_FLAG_ROLE_MAJOR
+            | (EXPERTS_BIN_FLAG_SORTED if custom_sorted else 0)
+            | (EXPERTS_BIN_FLAG_COMPACT if self.compact else 0)
+        )
 
-        layout = compute_experts_bin_layout(self.hidden_size, self.inter_rank)
+        layout = compute_experts_bin_layout(self.hidden_size, self.inter_rank, self.compact)
+        self.layout = layout
+        self._scales: Dict[int, Dict[str, bytes]] = {}  # compact: scales of experts that still miss a part
         self.sub_offsets = {
             ("w1", "weight"): layout["off_w1"],
             ("w3", "weight"): layout["off_w3"],
@@ -512,11 +627,19 @@ class SplitExpertsBinWriter:
         if self._part_masks[gidx] & bit:
             raise ValueError(f"Duplicate expert sub-tensor L{layer_id}.E{expert_id}.{proj}.{kind}")
         byte_off = self._slot_meta[gidx][3]
-        self._f.seek(byte_off + self.sub_offsets[key])
-        self._f.write(data)
         self._part_masks[gidx] |= bit
+        if self.compact and kind == "scale":
+            scales = self._scales.setdefault(gidx, {})
+            scales[proj] = bytes(data)
+            if len(scales) == 3:
+                self._f.seek(byte_off + self.layout["off_s1"])
+                self._f.write(pack_expert_scales(scales["w1"], scales["w3"], scales["w2"], self.layout))
+                del self._scales[gidx]
+        else:
+            self._f.seek(byte_off + self.sub_offsets[key])
+            self._f.write(data)
         if self._part_masks[gidx] == 0x3F:
-            # All 6 parts written: stream-hash exact contiguous payload [w1, w3, w2, s1, s3, s2]
+            # All 6 parts written: stream-hash the exact contiguous payload
             h = hashlib.sha256()
             self._f.seek(byte_off)
             rem = self.payload_bytes
@@ -528,6 +651,16 @@ class SplitExpertsBinWriter:
                 rem -= len(chunk)
             self._digests[gidx] = h.digest()
 
+    def blob_offsets(self) -> List[int]:
+        """File offset of every blob, in file order."""
+        return [m[3] for m in self._slot_meta]
+
+    def set_digests(self, digests: Sequence[bytes]) -> None:
+        """For blobs that were written to `blob_offsets()` from outside: their SHA-256, in file order."""
+        assert len(digests) == self.num_entries and all(len(d) == 32 for d in digests)
+        self._digests = list(digests)
+        self._part_masks = [0x3F] * self.num_entries
+
     def finalize(self) -> Dict[str, object]:
         if self._finalized or self._closed:
             raise RuntimeError("SplitExpertsBinWriter already finalized or closed")
@@ -538,23 +671,29 @@ class SplitExpertsBinWriter:
                 f"Incomplete split experts bin: {len(missing)} experts missing parts (first: L{lid}.E{eid} mask=0x{self._part_masks[missing[0]]:x})"
             )
 
+        hdr_bin, entries_bin = self._header_and_table()
+        th = hashlib.sha256()
+        th.update(hdr_bin)
+        th.update(entries_bin)
+        self.table_sha256_hex = th.hexdigest()
+
+        self._f.seek(0)
+        self._f.write(hdr_bin)
+        self._f.write(entries_bin)
+        self._f.flush()
+        self._f.close()
+        self._finalized = True
+        self._closed = True
+        return self.stats()
+
+    def _header_and_table(self) -> Tuple[bytes, bytes]:
         entries_bin = bytearray()
         for gidx, (lid, eid, disk_slot, byte_off) in enumerate(self._slot_meta):
             digest = self._digests[gidx]
             assert digest is not None
             entries_bin.extend(
-                struct.pack(
-                    EXPERTS_BIN_ENTRY_FMT,
-                    lid,
-                    eid,
-                    disk_slot,
-                    0,
-                    byte_off,
-                    self.payload_bytes,
-                    digest,
-                )
+                struct.pack(EXPERTS_BIN_ENTRY_FMT, lid, eid, disk_slot, 0, byte_off, self.payload_bytes, digest)
             )
-
         hdr_bin = struct.pack(
             EXPERTS_BIN_HDR_FMT,
             EXPERTS_BIN_MAGIC,
@@ -581,19 +720,9 @@ class SplitExpertsBinWriter:
             self.order_sha256,
             b"\x00" * 64,
         )
-        th = hashlib.sha256()
-        th.update(hdr_bin)
-        th.update(entries_bin)
-        self.table_sha256_hex = th.hexdigest()
+        return hdr_bin, bytes(entries_bin)
 
-        self._f.seek(0)
-        self._f.write(hdr_bin)
-        self._f.write(entries_bin)
-        self._f.flush()
-        self._f.close()
-        self._finalized = True
-        self._closed = True
-
+    def stats(self) -> Dict[str, object]:
         return {
             "format": "ds41-experts-bin-v1",
             "filename": os.path.basename(self.out_path),
@@ -635,7 +764,8 @@ def verify_experts_bin(path: str, verify_sha256: bool = True) -> Dict[str, objec
             raise ValueError(f"Bad DS41EXPB magic/version: {magic!r} v{ver}")
         if (flags & EXPERTS_BIN_FLAG_ROLE_MAJOR) == 0:
             raise ValueError(f"DS41EXPB missing required EXPERTS_BIN_FLAG_ROLE_MAJOR: flags=0x{flags:x}")
-        layout = compute_experts_bin_layout(hidden_size, inter_rank)
+        compact = (flags & EXPERTS_BIN_FLAG_COMPACT) != 0
+        layout = compute_experts_bin_layout(hidden_size, inter_rank, compact)
         w13_raw_end = layout["w13_raw_end"]
         if (w1_off, w3_off, s1_off, s3_off, w2_off, s2_off, payload_bytes) != (
             layout["off_w1"], layout["off_w3"], layout["off_s1"], layout["off_s3"],
@@ -647,7 +777,8 @@ def verify_experts_bin(path: str, verify_sha256: bool = True) -> Dict[str, objec
             )
         if fsize != total_bytes:
             raise ValueError(f"File size {fsize} != header total_file_bytes {total_bytes}")
-        if data_off % EXPERTS_BIN_MDTS_BYTES != 0 or blob_stride % EXPERTS_BIN_MOD8_BLOCK != 0:
+        aligned = blob_stride == payload_bytes if compact else blob_stride % EXPERTS_BIN_MOD8_BLOCK == 0
+        if data_off % EXPERTS_BIN_MDTS_BYTES != 0 or not aligned:
             raise ValueError(f"Unaligned data_off={data_off} or blob_stride={blob_stride}")
         num_entries = num_layers * experts_per_layer
         table_bytes = num_entries * EXPERTS_BIN_ENTRY_SIZE
@@ -1008,6 +1139,7 @@ def _stream_pack_ranks(
     shard_attn_decoder: bool = False,
     shard_engram_wkv: bool = False,
     split_experts_bin: Optional[bool] = None,
+    raw_experts: bool = False,
     expert_order_path: Optional[str] = None,
     emit_manifest: bool,
 ) -> Dict[str, object]:
@@ -1067,7 +1199,7 @@ def _stream_pack_ranks(
             if split_experts_bin:
                 h_sz = int(split_meta["hidden_size"])
                 i_rk = int(split_meta["inter_rank"])
-                layout = compute_experts_bin_layout(h_sz, i_rk)
+                layout = compute_experts_bin_layout(h_sz, i_rk, has_compact_experts(h_sz, i_rk) and not raw_experts)
                 p_bytes = layout["payload_bytes"]
                 stride = layout["blob_stride_bytes"]
                 n_exp = sum(len(v) for v in split_meta["experts_by_layer"].values())  # type: ignore[union-attr]
@@ -1127,6 +1259,7 @@ def _stream_pack_ranks(
             order_map, order_sha, custom_sorted = _load_expert_order_map(
                 expert_order_path, layer_ids, experts_by_layer, ckpt_sha
             )
+            h_sz, i_rk = int(split_meta["hidden_size"]), int(split_meta["inter_rank"])
             for r in ranks:
                 exp_writers[r] = SplitExpertsBinWriter(
                     out_path=_experts_bin_path_for(out_paths[r]),
@@ -1134,11 +1267,12 @@ def _stream_pack_ranks(
                     world_size=world_size,
                     layer_ids=layer_ids,
                     order_map=order_map,
-                    hidden_size=int(split_meta["hidden_size"]),
-                    inter_rank=int(split_meta["inter_rank"]),
+                    hidden_size=h_sz,
+                    inter_rank=i_rk,
                     checkpoint_sha256=ckpt_sha,
                     order_sha256=order_sha,
                     custom_sorted=custom_sorted,
+                    compact=has_compact_experts(h_sz, i_rk) and not raw_experts,
                 )
 
         sorted_ranks = sorted(ranks)
@@ -1311,6 +1445,7 @@ def pack_model(
     shard_attn_decoder: bool = False,
     shard_engram_wkv: bool = False,
     split_experts_bin: Optional[bool] = None,
+    raw_experts: bool = False,
     expert_order_path: Optional[str] = None,
 ) -> Dict[str, object]:
     """Pack a single rank's .ds41 file in constant RAM via StreamingPackWriter."""
@@ -1326,6 +1461,7 @@ def pack_model(
         shard_attn_decoder=shard_attn_decoder,
         shard_engram_wkv=shard_engram_wkv,
         split_experts_bin=split_experts_bin,
+        raw_experts=raw_experts,
         expert_order_path=expert_order_path,
         only_layers=only_layers,
         use_scale_hybrid=use_scale_hybrid,
@@ -1351,6 +1487,7 @@ def pack_all_ranks(
     shard_attn_decoder: bool = False,
     shard_engram_wkv: bool = False,
     split_experts_bin: Optional[bool] = None,
+    raw_experts: bool = False,
     expert_order_path: Optional[str] = None,
 ) -> Dict[str, object]:
     """Pack rank0.ds41 .. rank{world_size-1}.ds41 + pack_manifest.json in ONE sequential pass."""
@@ -1372,6 +1509,7 @@ def pack_all_ranks(
         shard_attn_decoder=shard_attn_decoder,
         shard_engram_wkv=shard_engram_wkv,
         split_experts_bin=split_experts_bin,
+        raw_experts=raw_experts,
         expert_order_path=expert_order_path,
         only_layers=only_layers,
         use_scale_hybrid=use_scale_hybrid,
@@ -1421,8 +1559,9 @@ def main():
     ap.add_argument("--shard-attn-decoder", action="store_true", help="TP-shard decoder L20..39 and DSpark mtp.* attn.{wq_b,wo_a,wo_b,attn_sink} across even ranks")
     ap.add_argument("--shard-engram-wkv", action="store_true", help="Row-shard layers.{1,14}.engram.wkv across even TP ranks (-0.151 GiB/rank at TP2)")
     split = ap.add_mutually_exclusive_group()
-    split.add_argument("--split-experts-bin", dest="split_experts_bin", action="store_true", default=None, help="Write target layers.*.ffn.experts.* to contiguous 9 MiB (TP=2) / 18 MiB (TP=1) aligned rank{r}.experts.bin (DS41EXPB). Default: on for --world-size 1 and 2, off for 3 and 4")
+    split.add_argument("--split-experts-bin", dest="split_experts_bin", action="store_true", default=None, help="Write target layers.*.ffn.experts.* to contiguous 8.6 MiB (TP=2) / 17.3 MiB (TP=1) aligned rank{r}.experts.bin (DS41EXPB). Default: on for --world-size 1 and 2, off for 3 and 4")
     split.add_argument("--no-split-experts-bin", dest="split_experts_bin", action="store_false", help="Keep routed experts inside rank{r}.ds41")
+    ap.add_argument("--raw-experts", action="store_true", help="Write raw expert blobs instead of compact ones (packed scales, 4 %% smaller). For development builds from before v0.19.0")
     ap.add_argument("--expert-order", default="", help="Optional DS41ORD1 binary or JSON per-layer frequency order for --split-experts-bin")
     ap.add_argument("--no-scale-hybrid", action="store_true", help="Disable hybrid 1b/2b UE8M0 scale coding")
     ap.add_argument("--layers", default="", help="Comma-separated layer IDs for partial pack (e.g. 0,1,2)")
@@ -1451,6 +1590,7 @@ def main():
             shard_attn_decoder=args.shard_attn_decoder,
             shard_engram_wkv=args.shard_engram_wkv,
             split_experts_bin=args.split_experts_bin,
+            raw_experts=args.raw_experts,
             expert_order_path=expert_order_path,
             use_scale_hybrid=use_scale_hybrid,
             verbose=not args.quiet,
@@ -1471,6 +1611,7 @@ def main():
             shard_attn_decoder=args.shard_attn_decoder,
             shard_engram_wkv=args.shard_engram_wkv,
             split_experts_bin=args.split_experts_bin,
+            raw_experts=args.raw_experts,
             expert_order_path=expert_order_path,
             use_scale_hybrid=use_scale_hybrid,
             verbose=not args.quiet,

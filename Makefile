@@ -327,6 +327,10 @@ $(BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41
 	$(CXX) $(CXXFLAGS) tests/test_prompt_lookup_host.cpp -o $@
 test-host: $(BUILD)/test_prompt_lookup_host
 
+$(BUILD)/test_spec_trace_host: tests/test_spec_trace_host.cpp include/ds41_spec_trace.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_spec_trace_host.cpp -o $@
+test-host: $(BUILD)/test_spec_trace_host
+
 $(BUILD)/test_c1_adaptive_depth_host: tests/test_c1_adaptive_depth_host.cpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_block_verify.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_c1_adaptive_depth_host.cpp -o $@
 test-host: $(BUILD)/test_c1_adaptive_depth_host
@@ -890,7 +894,7 @@ $(BUILD)/gen/prefill_ctrl_%.inc: src/engine/06_cluster_mesh.cuh tests/cut_ctrl_m
 	@mkdir -p $(BUILD)/gen
 	awk -v part=$* -f tests/cut_ctrl_mesh.awk $< > $@.tmp && mv $@.tmp $@
 
-PREFILL_CTRL_HOST_DEPS := tests/test_prefill_ctrl_host.cpp $(BUILD)/gen/prefill_ctrl_methods.inc $(BUILD)/gen/prefill_ctrl_forward.inc include/ds41_prefill_ctrl.hpp include/ds41_prefill_pair_run.hpp include/ds41_prefill_pingpong.hpp include/ds41_ctrl_fastpath.hpp include/ds41_fork_wire.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_startup_agree.hpp include/ds41_tp2_cold_shield.hpp include/ds41_tp_layout.hpp include/ds41_config.h src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh
+PREFILL_CTRL_HOST_DEPS := tests/test_prefill_ctrl_host.cpp $(BUILD)/gen/prefill_ctrl_methods.inc $(BUILD)/gen/prefill_ctrl_forward.inc include/ds41_prefill_ctrl.hpp include/ds41_prefill_pair_run.hpp include/ds41_prefill_pingpong.hpp include/ds41_ctrl_fastpath.hpp include/ds41_fork_wire.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_startup_agree.hpp include/ds41_tp2_cold_shield.hpp include/ds41_tp1_layer_major.hpp include/ds41_tp_layout.hpp include/ds41_config.h src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh
 
 $(BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
@@ -934,17 +938,19 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_w4_kernels_roce_host \
 	$(BUILD)/test_tp2_nvme_uring_host \
 	$(BUILD)/test_tp2_nvme_proxy_host \
+	$(BUILD)/test_tp2_ws_loan_host \
 	$(BUILD)/test_tp2_split_moe_host \
 	$(BUILD)/test_tp2_compact_slot_host \
 	$(BUILD)/test_tp2_lookahead_host \
 	$(BUILD)/test_tp2_prefill_1sweep_host \
 	$(BUILD)/test_tp2_prefill_waves_host \
+	$(BUILD)/test_tp2_prefill_stream_host \
 	$(BUILD)/test_tp2_expert_cache_host \
 	$(BUILD)/test_tp2_dynamic_k_host
 
 # Next-layer expert predictor, for both offload worlds. In the W=1 suite, where the predictor is on by default.
 WAVED_ROUTER_PRED_HOST_DEPS := tests/test_waveD_router_pred_host.cpp include/ds41_nvme_router_pred.hpp include/ds41_nvme_offload_spec.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_cpu_ref.hpp include/ds41_config.h
-TP1_HOST_BINS += $(BUILD)/test_waveD_router_pred_host $(BUILD)/test_tp1_layer_major_host
+TP1_HOST_BINS += $(BUILD)/test_waveD_router_pred_host $(BUILD)/test_tp1_layer_major_host $(BUILD)/test_shared_prefill_host
 
 $(BUILD)/test_waveD_router_pred_host: $(WAVED_ROUTER_PRED_HOST_DEPS) $(BUILD)/host/src/tp2_expert_offload.o $(BUILD)/host/src/cpu_ref_layer.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o $(BUILD)/host/src/cpu_ref_layer.o -o $@
@@ -988,6 +994,9 @@ $(BUILD)/test_tp2_nvme_uring_host: tests/test_tp2_nvme_uring_host.cpp $(BUILD)/h
 $(BUILD)/test_tp2_nvme_proxy_host: tests/test_tp2_nvme_proxy_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
+$(BUILD)/test_tp2_ws_loan_host: tests/test_tp2_ws_loan_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_ws_loan.hpp include/ds41_scratch_arena.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
 $(BUILD)/test_tp2_split_moe_host: tests/test_tp2_split_moe_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
@@ -1006,7 +1015,10 @@ $(BUILD)/test_tp2_lookahead_host: tests/test_tp2_lookahead_host.cpp tests/tp2_si
 $(BUILD)/test_tp2_prefill_1sweep_host: tests/test_tp2_prefill_1sweep_host.cpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_prefill_slice.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_tail_batch.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_prefill_stream_host: tests/test_tp2_prefill_stream_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_split_moe.cuh include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
 $(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp include/ds41_tp2_expert_cache.hpp include/ds41_config.h | $(BUILD)
@@ -1034,6 +1046,10 @@ $(BUILD)/gen/tp1_layer_major_host.inc: src/runtime/28c_tp1_layer_major.cuh
 
 $(BUILD)/test_tp1_layer_major_host: tests/test_tp1_layer_major_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/gen/tp1_layer_major_host.inc $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp1_layer_major.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_mhc_behind_ar.hpp include/ds41_prefix_resume.hpp include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+SHARED_PREFILL_HOST_DEPS := tests/test_shared_prefill_host.cpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_config.h
+$(BUILD)/test_shared_prefill_host: $(SHARED_PREFILL_HOST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 .PHONY: test-tp1 test-tp2
 test-tp1: $(TP1_HOST_BINS)
@@ -1128,6 +1144,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_c1_dinkelbach_host
 	./$(BUILD)/test_c1_tree_cost_v2_host
 	./$(BUILD)/test_prompt_lookup_host
+	./$(BUILD)/test_spec_trace_host
 	./$(BUILD)/test_c1_adaptive_depth_host
 	./$(BUILD)/test_stochastic_sam_host
 	./$(BUILD)/test_cdfp16_rs_host
@@ -1585,6 +1602,9 @@ $(ASAN_BUILD)/test_tp2_lookahead_host: tests/test_tp2_lookahead_host.cpp tests/t
 $(ASAN_BUILD)/test_tp1_layer_major_host: tests/test_tp1_layer_major_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/gen/tp1_layer_major_host.inc $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_tp1_layer_major.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< $(ASAN_BUILD)/host/src/tp2_expert_offload.o -o $@
 
+$(ASAN_BUILD)/test_shared_prefill_host: $(SHARED_PREFILL_HOST_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp2_layout_host \
 	$(ASAN_BUILD)/test_tp2_ring_host \
@@ -1597,6 +1617,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp2_w2_nvme_engram_host \
 	$(ASAN_BUILD)/test_waveD_router_pred_host \
 	$(ASAN_BUILD)/test_tp1_layer_major_host \
+	$(ASAN_BUILD)/test_shared_prefill_host \
 	$(ASAN_BUILD)/test_tp2_w3_sched_spec_host \
 	$(ASAN_BUILD)/test_tp2_w4_kernels_roce_host \
 	$(ASAN_BUILD)/test_tp2_cold_shield_host \
@@ -1829,6 +1850,15 @@ $(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include
 
 test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
 	./$(BUILD)/test_tp2_early_promote_gpu
+
+# Routed experts of one decode step at the widths of one and two ranks, from a pool larger than the L2: the bytes of every
+# variant and the time of 40 layers. No model needed. SPLIT_MOE_ARGS="--width 2304 --rows 3 --experts 13".
+.PHONY: bench-split-moe-decode-gpu
+$(BUILD)/bench_split_moe_decode_gpu: tests/bench_split_moe_decode_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_split_strips.cuh include/ds41_tp2_compact_slot.hpp | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -lpthread -ldl -o $@
+
+bench-split-moe-decode-gpu: $(BUILD)/bench_split_moe_decode_gpu
+	./$(BUILD)/bench_split_moe_decode_gpu $(SPLIT_MOE_ARGS)
 
 # Both CUDA and C++ objects depend on shared headers, including include/ds41_gpu_direct_ring.hpp.
 LIB_CUDA_HDRS := $(wildcard include/*.hpp include/*.cuh include/*.h kernels/* vision/*.hpp) \

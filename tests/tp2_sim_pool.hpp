@@ -25,7 +25,7 @@ using namespace ds41::tp2;
 namespace sp = ds41::tp2_split_moe;
 namespace sa = ds41::runtime::tp2_stage_a;
 
-inline int g_checks = 0;
+inline thread_local int g_checks = 0; // of the thread that prints it
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -116,6 +116,16 @@ inline uint32_t read_packed_scales4(const uint8_t* table, uint32_t row, uint32_t
     return r.mode == 2u && r.base == r.row[1] ? unpack_scales4(r.base, r.row[2 + (kb0 >> 2)]) : 0u;
 }
 
+// The blob as a compact file holds it. Its unused pool bytes are zero.
+inline Blob compact_blob(const Blob& raw) {
+    Blob b(static_cast<size_t>(layout_of(raw).stride_bytes), uint8_t{0});
+    CHECK(write_resident_slot(make_slot_ref(b.data(), true), raw.data(), raw.size(), [](uint8_t* dst, const uint8_t* src, size_t n) {
+        std::memcpy(dst, src, n);
+        return true;
+    }));
+    return b;
+}
+
 // Every weight byte and every scale the kernels would read through `ref` equals the raw blob.
 inline bool slot_matches_blob(const uint8_t* ref, const Blob& blob) {
     const CompactSlotLayout l = layout_of(blob);
@@ -165,22 +175,29 @@ inline bool slot_matches_blob(const uint8_t* ref, const Blob& blob) {
 // Simulated NVMe over a 40 x 384 experts file whose blob `gidx` is `blobs[gidx % n]`.
 // ----------------------------------------------------------------------------
 struct SimFile {
-    std::vector<Blob> blobs;
+    std::vector<Blob> blobs;  // raw, for comparisons
+    std::vector<Blob> stored; // the same experts in the form of the file
     std::function<void(uint64_t off, uint32_t len)> on_read; // Optional observer
     std::atomic<bool> fail{false};                           // Later reads fail with an I/O error
+    void add(Blob raw, bool compact = false) {
+        stored.push_back(compact ? compact_blob(raw) : raw);
+        blobs.push_back(std::move(raw));
+    }
+    ds41::tp::ExpertBlobForm form() const { return ds41::tp::expert_blob_form(stored[0].size()); }
+    const Blob& stored_of(uint32_t layer, uint32_t slot) const { return stored[(layer * kNumExperts + slot) % stored.size()]; }
     const Blob& of(uint32_t layer, uint32_t slot) const { return blobs[(layer * kNumExperts + slot) % blobs.size()]; }
     bool read(uint64_t off, void* dst, uint32_t len) const {
         if (off < kTmaAlignBytes) return false;
         if (on_read) on_read(off, len);
         if (fail) return false;
         off -= kTmaAlignBytes;
-        const uint64_t slot = blobs[0].size();
+        const uint64_t slot = stored[0].size();
         auto* p = static_cast<uint8_t*>(dst);
         while (len > 0u) {
             const uint64_t gidx  = off / slot;
             const uint64_t in    = off % slot;
             const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(len, slot - in));
-            std::memcpy(p, blobs[gidx % blobs.size()].data() + in, chunk);
+            std::memcpy(p, stored[gidx % stored.size()].data() + in, chunk);
             p += chunk;
             off += chunk;
             len -= chunk;
@@ -200,6 +217,7 @@ struct SimPool {
         uint32_t staging_slots  = 8u;
         uint32_t overflow_slots = 0u; // Compute-only staging beyond `staging_slots`
         bool     probation      = false;
+        bool     compact_file   = false; // needs a compact pool
         CompactSlotLayout layout = kLayoutW2; // expert width
     };
 
@@ -212,13 +230,15 @@ struct SimPool {
 
     explicit SimPool(bool compact) : SimPool(compact, Options{}) {}
     SimPool(bool compact, const Options& options) : opt(options) {
-        for (uint32_t s = 0u; s < opt.num_blobs; ++s) file.blobs.push_back(make_blob(100u + s, opt.layout));
-        const size_t raw_bytes         = static_cast<size_t>(opt.layout.raw.slot_bytes);
-        backing.slot_bytes             = raw_bytes;
+        for (uint32_t s = 0u; s < opt.num_blobs; ++s) {
+            file.add(make_blob(100u + s, opt.layout), opt.compact_file);
+        }
+        const size_t blob_bytes        = file.stored[0].size();
+        backing.slot_bytes             = blob_bytes;
         backing.resident_compact       = compact;
         backing.resident_is_device_mem = false;
         const size_t stride = static_cast<size_t>(backing.resident_slot_stride());
-        CHECK(staging.alloc(opt.staging_slots * raw_bytes, false, true));
+        CHECK(staging.alloc(opt.staging_slots * blob_bytes, false, true));
         CHECK(pad.alloc(kPageBytes, true, true));
         CHECK(resident.alloc(opt.num_layers * kCap * stride, true));
         CHECK(scrap.alloc(stride, true));
@@ -231,7 +251,7 @@ struct SimPool {
         std::vector<RegisteredBufDesc> bufs;
         CHECK(sa::build_mode_a_registered_buffers(staging, pad, bufs));
         if (opt.overflow_slots > 0u) {
-            CHECK(overflow.alloc(opt.overflow_slots * raw_bytes, true, true));
+            CHECK(overflow.alloc(opt.overflow_slots * blob_bytes, true, true));
             backing.overflow_staging_bases[0]          = overflow.bytes_ptr();
             backing.overflow_staging_slots_per_bank[0] = opt.overflow_slots;
             backing.overflow_staging_buf_idxs[0]       = static_cast<uint16_t>(bufs.size());
@@ -239,7 +259,7 @@ struct SimPool {
             bufs.push_back({overflow.bytes_ptr(), overflow.requested_bytes()});
         }
         if (opt.probation) {
-            CHECK(probation.alloc(kProbationSlots * raw_bytes, true, true));
+            CHECK(probation.alloc(kProbationSlots * blob_bytes, true, true));
             sa::attach_probation_slab(probation, bufs, backing);
         }
         Tp2NvmeEngineConfig cfg{};
@@ -286,8 +306,12 @@ inline Ds41ExpbIndex make_flat_index(uint32_t n, const CompactSlotLayout& l = kL
     return idx;
 }
 
-inline Ds41ExpbIndex make_full_index(const CompactSlotLayout& l = kLayoutW2) {
+inline Ds41ExpbIndex make_full_index(const CompactSlotLayout& l = kLayoutW2, bool compact_file = false) {
     Ds41ExpbIndex idx = make_flat_index(kNumExperts, l);
+    if (compact_file) {
+        idx.hdr.flags |= kExpbFlagCompact;
+        idx.hdr.blob_stride_bytes = l.stride_bytes;
+    }
     idx.hdr.num_layers  = kNumLayers;
     idx.hdr.data_offset = kTmaAlignBytes;
     idx.entries.clear();
@@ -300,7 +324,7 @@ inline Ds41ExpbIndex make_full_index(const CompactSlotLayout& l = kLayoutW2) {
             e.layer_id    = layer;
             e.expert_id   = s;
             e.disk_slot   = s;
-            e.byte_offset = kTmaAlignBytes + (uint64_t(layer) * kNumExperts + s) * l.raw.slot_bytes;
+            e.byte_offset = kTmaAlignBytes + (uint64_t(layer) * kNumExperts + s) * idx.hdr.blob_stride_bytes;
             idx.entries.push_back(e);
             idx.disk_slot_of[layer][s]     = static_cast<uint16_t>(s);
             idx.eid_of_disk_slot[layer][s] = static_cast<uint16_t>(s);

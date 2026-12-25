@@ -290,6 +290,11 @@ static void test_toggle_and_images() {
         REQUIRE(pr::micro_cont_tail_ok(true, true, requested) && !pr::micro_cont_tail_ok(true, false, requested));
         REQUIRE(pr::micro_cont_tail_ok(false, false, requested) == requested);
     }
+    // One rank needs neither sequence-parallel prefill nor a tail rule. Several need both.
+    for (const bool sp : {false, true}) for (const bool tail : {false, true}) {
+        REQUIRE(pr::micro_cont_ranks_ok(1, sp, tail));
+        for (int world = 2; world <= 4; ++world) REQUIRE(pr::micro_cont_ranks_ok(world, sp, tail) == (sp && tail));
+    }
 }
 
 static void test_wire_flag_and_startup() {

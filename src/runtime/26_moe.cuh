@@ -341,8 +341,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     int32_t* const d_cold_slots_mut = reinterpret_cast<int32_t*>(
         slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, cold_staging_slots) + layer_i32_off);
 
-    const bool use_decode_split =
-        !sp_active && !force_prefill_kernels && tp2_decode_split_eligible(M);
+    const bool use_decode_split = nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
 
     if (use_decode_split) {
         // Decode stages misses in the slabs that a cross-layer prefill read may still be writing. During a graph
@@ -370,7 +369,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
                 doorbell_flags, 200000000u,
                 d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_,
-                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id)),
+                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
@@ -382,7 +381,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
                 d_tp2_hot_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                 d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
-                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_),
+                /*dev_ptr_table=*/true, /*is_cold=*/false, tp2_gpu_fault_dev_,
+                ds41::tp2_split_moe::env_tp2_decode_stream(), d_tp2_strip_ctrs_),
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }
@@ -402,7 +402,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
-                    {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(offload_spec.slot_bytes),
+                    {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
                      early_promote ? promo_cfg.grid_ctas : 0}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
@@ -441,7 +441,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     promo_cfg.is_mode_a ? d_hot_ptrs_mut : nullptr,
                     d_cold_ptrs_mut, d_tp2_promo_barrier_,
                     static_cast<uint32_t>(layer_id), promo_stream,
-                    static_cast<size_t>(offload_spec.slot_bytes), promo_cfg.grid_ctas,
+                    static_cast<size_t>(tp2_pool_backing_.slot_bytes), promo_cfg.grid_ctas,
                     promo_cfg.is_mode_a ? d_hot_slots_mut : nullptr,
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
@@ -463,7 +463,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -475,7 +475,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -500,6 +500,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     // Complete shared expert once for the full [0..M) batch before canonical combine / wave accum consumes d_shared_out_.
     if (!finish_shared()) return false;
     if (tp1_lm_frame_) return tp1_lm_keep_expert_input(d_act_fp8, d_act_scale, M, run_shared, err_out);
+    if (share_part_) return share_wait_for_experts(layer_id, d_act_fp8, d_act_scale, run_shared, d_moe_out, M, err_out);
 
 #ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
     // Zero-Partials Ascending-`eid` Wave Sweep + L+1 Deterministic Bank-0 Pre-Stream + L37..L39 Sparse Skip!
@@ -509,6 +510,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         (tp2_prefill_bank_slots_ > 0u);
     if (use_eid_wave) {
         Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared ? d_shared_out_ : nullptr, d_moe_out, M};
+        tp2_trace('A', layer_id, 0, 0, M, true);
         if (!tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
@@ -527,6 +529,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             (void)drain_tp2_pf_prestream();
             return false;
         }
+        if (layer_id + 1 >= tp2_pf_end_layer_) tp2_trace_flush();
         return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed wave sweep", err_out);
     }
 
@@ -562,7 +565,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     const bool enable_1sweep = (!env_1sweep || env_1sweep[0] == '\0') ? true : (std::atoi(env_1sweep) != 0);
     const auto tile_plan = ds41::tp2_split_moe::plan_tp2_prefill_w2_tiles(
         M, offload_spec.blob_offsets(),
-        (d_pf_scratch_arena_ != nullptr) ? pf_scratch_arena_bytes_ : 0u,
+        (d_pf_scratch_arena_ != nullptr && !tp2_ws_owner_.lent) ? pf_scratch_arena_bytes_ : 0u,
         layer_total_cold,
         tp2_partials_max_m_,
         enable_1sweep);
@@ -872,7 +875,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                 win_sh_ptr, pf_partials, win_out_ptr,
                 sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                /*out_stride=*/H, /*col0=*/0),
+                /*out_stride=*/H, /*col0=*/0, nullptr, d_tp2_fault_snap_),
                 "tp2 pf canonical_combine_f32 tile0", err_out)) {
             return false;
         }
@@ -916,7 +919,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     win_sh_ptr, pf_partials, win_out_ptr,
                     sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/H, /*col0=*/col0),
+                    /*out_stride=*/H, /*col0=*/col0, nullptr, d_tp2_fault_snap_),
                     "tp2 pf canonical_combine_f32 tileN", err_out)) {
                 return false;
             }
@@ -966,6 +969,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     if (wormhole_2wave_armed_out) *wormhole_2wave_armed_out = false;
     __nv_bfloat16* const sp_bf16_dst =
         (sp_sub_out_bf16_dst != nullptr) ? sp_sub_out_bf16_dst : d_sub_out_bf16_;
+    // A part of a shared prefill pass waits for its experts with the shared expert in its own d_moe_out.
+    struct SharedOutScope {
+        float*& ptr;
+        float*  own;
+        void restore() noexcept { ptr = own; }
+        ~SharedOutScope() { restore(); }
+    } shared_out_scope{d_shared_out_, d_shared_out_};
+    if (share_part_ != nullptr && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels)) {
+        d_shared_out_ = d_moe_out;
+    }
     const LayerWeights& lw = weights_->layer(layer_id);
     const int H = kHiddenSize;
     // Local views only. Both streams consume the same row as the BF16 router.
@@ -1003,16 +1016,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             return run_sp_reducescatter_f32_to_bf16(
                 d_shared_out_, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
         }
-        if (M_pad > M) {
-            if (!check_cuda(cudaMemsetAsync(
-                    d_moe_out + static_cast<size_t>(M) * H, 0,
-                    static_cast<size_t>(M_pad - M) * H * sizeof(float), stream_),
-                    "finish_sp_moe_rs pad memset", err_out)) {
-                return false;
-            }
-        }
-        return run_sp_reducescatter_f32_to_bf16(
-            d_moe_out, sp_bf16_dst, static_cast<size_t>(M_pad) * H, stream_, err_out);
+        return run_sp_block_moe_reducescatter(d_moe_out, sp_bf16_dst, M, err_out);
     };
 
     auto prof_start = [&]() {
@@ -1760,6 +1764,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
             }
         }
+        const bool offload_prefill =
+            nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
+        if (offload_prefill && !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, err_out)) return false;
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
     if (tap) {
@@ -1928,8 +1935,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 finish_shared, d_x_in, d_moe_out, err_out)) {
             return false;
         }
+        shared_out_scope.restore();
         if (sp_active) {
-            return finish_sp_moe_rs();
+            return tp1_lm_frame_ ? true : finish_sp_moe_rs(); // the layer-major encoder has no routed experts yet
         }
         arm_next_layer_wait_l2pf();
         if (skip_allreduce) return true;

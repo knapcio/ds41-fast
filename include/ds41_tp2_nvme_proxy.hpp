@@ -151,8 +151,9 @@ struct Tp2PoolBacking {
     // Mode A (Hybrid):
     //   - resident_layer_bases[L]: cudaMalloc (or host sim) contiguous layer slab
     //     [layer_cap * resident_slot_stride()]
-    //   - resident_compact: resident slots use the packed-scale layout of `ds41_tp2_compact_slot.hpp`.
-    //     Staging, prefill banks, probation and the file always hold the raw `slot_bytes` blob.
+    //   - resident_compact: resident slots use the packed-scale layout of `ds41_tp2_compact_slot.hpp`. Staging,
+    //     prefill banks and probation hold the blob of the file, `slot_bytes` long, which can be compact itself.
+    //     Then so are the resident slots, in both modes.
     //   - demand_staging_base: HOST_NUMA VMM staging ring [demand_staging_slots * slot_bytes]
     std::array<uint8_t*, kNumLayers> resident_layer_bases{};
     bool                             resident_compact       = false;
@@ -201,30 +202,46 @@ struct Tp2PoolBacking {
         return static_cast<uint16_t>(direct_vmm_buf_index(layer, slot, slot_bytes));
     }
 
+    // Loan slots (ds41_tp2_ws_loan.hpp): slot loan_begin[L] + k of layer L is loan_slots[L][k]. Mode A only.
+    std::array<uint32_t, kNumLayers>        loan_begin{};
+    std::array<uint32_t, kNumLayers>        loan_count{};
+    std::array<uint8_t* const*, kNumLayers> loan_slots{};
+
+    // Does the file hold compact blobs? Its stride says so.
+    bool blob_compact() const noexcept { return ds41::tp::expert_blob_form(slot_bytes).compact; }
+
+    // Are the resident slots compact? With a compact file they always are.
+    bool resident_form_compact() const noexcept { return resident_compact || blob_compact(); }
+
     // 0 if compact slots are asked of a slot size that has none.
     uint64_t resident_slot_stride() const noexcept {
-        return resident_compact
+        return resident_compact && !blob_compact()
             ? compact_slot_layout(ds41::tp::offload_blob_offsets_for_slot_bytes(slot_bytes)).stride_bytes : slot_bytes;
     }
 
-    // Slot reference (`ds41_tp2_compact_slot.hpp`): the slot address, tagged when the slot is compact.
-    // Publish it as is; write the slot with `write_resident_slot`.
+    // All pointers below are slot references (`ds41_tp2_compact_slot.hpp`): the slot address, tagged when the slot is
+    // compact. Publish them as they are; a read or a copy needs `slot_ref_address`. Write a resident slot with
+    // `write_resident_slot`.
     uint8_t* resident_slot_ptr(uint32_t layer, uint32_t slot) const noexcept {
         if (layer >= kNumLayers || slot >= kNumExperts) return nullptr;
         if (mode == PoolBackingMode::HybridCudaMallocHostNuma) {
+            if (loan_count[layer] != 0u && slot >= loan_begin[layer]) {
+                const uint32_t k = slot - loan_begin[layer];
+                return k < loan_count[layer] ? make_slot_ref(loan_slots[layer][k], resident_form_compact()) : nullptr;
+            }
             uint8_t* base = resident_layer_bases[layer];
-            return base ? make_slot_ref(base + static_cast<uint64_t>(slot) * resident_slot_stride(), resident_compact)
+            return base ? make_slot_ref(base + static_cast<uint64_t>(slot) * resident_slot_stride(), resident_form_compact())
                         : nullptr;
         }
         const uint32_t sub = slot_sub_slab(slot, slot_bytes);
         if (sub >= kMaxSlabsPerLayer) return nullptr;
         uint8_t* base = direct_vmm_slabs[layer][sub];
-        return base ? (base + slot_offset_in_slab(slot, slot_bytes)) : nullptr;
+        return base ? make_slot_ref(base + slot_offset_in_slab(slot, slot_bytes), blob_compact()) : nullptr;
     }
 
     uint8_t* demand_staging_ptr(uint32_t st_slot) const noexcept {
         if (!demand_staging_base || st_slot >= demand_staging_slots) return nullptr;
-        return demand_staging_base + static_cast<uint64_t>(st_slot) * slot_bytes;
+        return make_slot_ref(demand_staging_base + static_cast<uint64_t>(st_slot) * slot_bytes, blob_compact());
     }
 
     uint8_t* overflow_staging_ptr(uint32_t ov_slot, uint16_t* out_buf_idx = nullptr) const noexcept {
@@ -237,7 +254,7 @@ struct Tp2PoolBacking {
             }
             if (rem < n) {
                 if (out_buf_idx) *out_buf_idx = overflow_staging_buf_idxs[b];
-                return overflow_staging_bases[b] + static_cast<uint64_t>(rem) * slot_bytes;
+                return make_slot_ref(overflow_staging_bases[b] + static_cast<uint64_t>(rem) * slot_bytes, blob_compact());
             }
             rem -= n;
         }
@@ -247,7 +264,7 @@ struct Tp2PoolBacking {
 
     uint8_t* probation_slot_ptr(uint32_t p_slot) const noexcept {
         if (!probation_base || p_slot >= probation_slots) return nullptr;
-        return probation_base + static_cast<uint64_t>(p_slot) * slot_bytes;
+        return make_slot_ref(probation_base + static_cast<uint64_t>(p_slot) * slot_bytes, blob_compact());
     }
 
     uint64_t expert_file_offset(
@@ -383,8 +400,8 @@ public:
             (!backing.demand_staging_base || backing.demand_staging_slots == 0u)) {
             return false;
         }
-        // The drive writes Mode B's resident slots directly, so those keep the raw file layout.
-        if (backing.resident_compact &&
+        // The drive writes Mode B's resident slots directly, so those keep the layout of the file.
+        if (backing.resident_compact && !backing.blob_compact() &&
             (backing.mode != PoolBackingMode::HybridCudaMallocHostNuma || backing.resident_slot_stride() == 0ULL)) {
             return false;
         }
@@ -407,12 +424,11 @@ public:
         cfg_.lookahead_max = lookahead_enabled_ ? std::min<uint32_t>(cfg_.lookahead_max, kLookaheadMaxK) : 0u;
         predictor_ = (lookahead_enabled_ && cfg_.guess_from_history) ? std::make_unique<Tp2NextLayerPredictor>()
                                                                      : nullptr;
-        // W13 / W2 split of this slot size: 12 + 6 MiB at W=1, 6 + 3 MiB at W=2. Any other stride (host simulations)
-        // has none and is read as a whole. W13 is read ahead first.
-        role_split_ = ds41::tp::offload_blob_offsets_for_slot_bytes(backing_.slot_bytes);
-        role_major_ = cfg_.enable_role_major_pipeline && role_split_.slot_bytes != 0ULL;
-        la_bytes_   = static_cast<uint32_t>(role_split_.slot_bytes != 0ULL ? role_split_.w13_block_bytes
-                                                                           : backing_.slot_bytes);
+        // W13 / W2 split of this slot size: 12 + 6 MiB at W=1, 6 + 3 MiB at W=2, a little less for compact blobs. Any
+        // other stride (host simulations) has none and is read as a whole. W13 is read ahead first.
+        blob_form_  = ds41::tp::expert_blob_form(backing_.slot_bytes);
+        role_major_ = cfg_.enable_role_major_pipeline && blob_form_.valid();
+        la_bytes_   = static_cast<uint32_t>(blob_form_.valid() ? blob_form_.w13_block_bytes : backing_.slot_bytes);
         la_whole_   = cfg_.lookahead_whole && la_bytes_ < backing_.slot_bytes;
 
         probation_.assign(lookahead_enabled_ ? backing_.probation_slots : 0u, ProbationEntry{});
@@ -648,6 +664,43 @@ public:
     void return_resident_slots() noexcept {
         std::lock_guard<std::mutex> lk(io_mu_);
         cache_->return_slots();
+    }
+
+    // Gives every layer all of its loan slots, the new ones empty (ds41_tp2_ws_loan.hpp). The caller has waited for all
+    // decode requests and for the work that used the memory.
+    bool open_loan() {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || !split_table_) return false;
+        std::array<uint32_t, kNumLayers> add = backing_.loan_count;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) add[l] -= std::min(add[l], cache_->layer(l).loaned_cap());
+        return cache_->expand_layer_caps(add);
+    }
+
+    // Takes them back. The caller has waited for all decode requests and for every stream that uses resident slots.
+    // `move(dst, src)` names an expert that goes to another slot of its layer. The caller copies all of them before
+    // anything reads an expert.
+    template <typename MoveFn>
+    bool close_loan(MoveFn&& move, uint32_t* evicted = nullptr) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || !split_table_) return false;
+        std::vector<LoanMove>        moves;
+        std::vector<EvictedLoanSlot> gone;
+        if (!cache_->reclaim_loans_keep_hot(moves, gone)) return false;
+        for (const auto& ev : gone) {
+            const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
+            split_table_->clear_hot(ev.layer, eid);
+            if (slot_table_) slot_table_->clear_entry(ev.layer, eid);
+        }
+        for (const auto& mv : moves) {
+            uint8_t* const src = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.from));
+            uint8_t* const dst = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.to));
+            move(slot_ref_address(dst), slot_ref_address(src));
+            split_table_->publish_hot(mv.layer, mv.expert_id, dst, mv.to);
+            if (slot_table_) slot_table_->publish(mv.layer, mv.expert_id, dst, mv.to);
+        }
+        abi_host_to_gpu_dma_fence();
+        if (evicted) *evicted = static_cast<uint32_t>(gone.size());
+        return true;
     }
 
     // Explicitly clears transient `cold_staging_ptrs` for `layer` and releases
@@ -1188,7 +1241,7 @@ private:
             }
             ExpertReadOp op{};
             op.file_offset = backing_.expert_file_offset(layer, eid) + p.submitted;
-            op.dst         = backing_.probation_slot_ptr(static_cast<uint32_t>(ps)) + p.submitted;
+            op.dst         = slot_ref_address(backing_.probation_slot_ptr(static_cast<uint32_t>(ps))) + p.submitted;
             // No chunk crosses from W13 to W2: the W13 signal of a demand read must not wait for W2 bytes.
             const uint32_t end = p.submitted < la_bytes_ ? la_bytes_ : job.bytes;
             op.byte_len    = std::min<uint32_t>(kReadAheadChunkBytes, end - p.submitted);
@@ -1390,7 +1443,7 @@ private:
         // reusing any staging or overflow slot so DMA never overwrites an in-flight expert!).
         std::vector<ExpertReadOp> nvme_ops;
         nvme_ops.reserve(nm);
-        std::vector<uint8_t*> dst_ptrs(nm, nullptr);
+        std::vector<uint8_t*> dst_ptrs(nm, nullptr); // slot references
         std::vector<uint16_t> dst_buf_idxs(nm, backing_.demand_staging_buf_idx);
         std::vector<int16_t>  st_slots(nm, -1);
         std::vector<int32_t>  pb_slots(nm, -1); // probation slot whose bytes serve this miss
@@ -1477,7 +1530,7 @@ private:
         for (uint32_t i = 0u; i < nm; ++i) {
             ExpertReadOp op{};
             op.file_offset = backing_.expert_file_offset(layer, res.admissions[i].expert_id);
-            op.dst         = dst_ptrs[i];
+            op.dst         = slot_ref_address(dst_ptrs[i]);
             op.byte_len    = static_cast<uint32_t>(backing_.slot_bytes);
             op.buf_index   = dst_buf_idxs[i];
             op.slot_tag    = i;
@@ -1485,7 +1538,8 @@ private:
                 ProbationEntry& p = probation_[static_cast<size_t>(pb_slots[i])];
                 if (p.valid && p.submitted > 0u) { // not valid: a chunk has failed just now, read all of it
                     if (copies_hit(i)) {
-                        std::memcpy(op.dst, backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i])), p.submitted);
+                        std::memcpy(op.dst, slot_ref_address(backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i]))),
+                                    p.submitted);
                     }
                     op.ready_bytes = p.submitted;
                     prob_hit_bytes += p.submitted;
@@ -1497,7 +1551,7 @@ private:
             }
             if (!role_major_) { // plain reads know no `ready_bytes`: skip that part here
                 op.file_offset += op.ready_bytes;
-                op.dst          = dst_ptrs[i] + op.ready_bytes;
+                op.dst          = slot_ref_address(dst_ptrs[i]) + op.ready_bytes;
                 op.byte_len    -= op.ready_bytes;
                 op.ready_bytes  = 0u;
                 if (op.byte_len == 0u) continue;
@@ -1600,8 +1654,8 @@ private:
                         w13_published = true;
                         ++stats_.w13_early_wakeups;
                     },
-                    static_cast<uint32_t>(role_split_.w13_block_bytes),
-                    static_cast<uint32_t>(role_split_.w2_block_bytes),
+                    static_cast<uint32_t>(blob_form_.w13_block_bytes),
+                    static_cast<uint32_t>(blob_form_.w2_block_bytes),
                     read_ahead_at_tail);
                 if (io_ok) {
                     ++stats_.role_major_pipelined;
@@ -1786,7 +1840,7 @@ private:
     std::vector<uint64_t>       staging_slot_seq_;
     uint64_t                    last_promo_seq_      = 0ULL;
     uint64_t                    overflow_in_use_seq_ = 0ULL;
-    ds41::tp::OffloadBlobOffsets role_split_{};
+    ds41::tp::ExpertBlobForm    blob_form_{};
     bool                        role_major_     = false;
     std::vector<ProbationEntry> probation_;
     uint64_t                    probation_tick_ = 0ULL;
@@ -1836,7 +1890,7 @@ struct PrefillBankConfig {
     uint16_t borrowed_buf_index = 0u;
 
     struct Slot {
-        uint8_t* ptr;
+        uint8_t* ptr; // plain address
         uint16_t buf_index;
     };
     Slot slot(uint32_t bank, uint32_t i) const noexcept {
@@ -2120,9 +2174,10 @@ public:
         if (!ok || !completed || engine_->is_faulted()) return false;
 
         abi_host_to_gpu_dma_fence();
+        const bool compact = ds41::tp::expert_blob_form(cfg_.slot_bytes).compact;
         for (uint32_t i = 0u; i < h.eids.size(); ++i) {
             const uint16_t eid = h.eids[i];
-            bank_ptrs_[h.bank][eid].store(cfg_.slot(h.bank, i).ptr, std::memory_order_release);
+            bank_ptrs_[h.bank][eid].store(make_slot_ref(cfg_.slot(h.bank, i).ptr, compact), std::memory_order_release);
         }
         abi_host_to_gpu_dma_fence();
 
@@ -2165,6 +2220,7 @@ public:
                      mib, wait_ms, gbps);
     }
 
+    // Slot reference of an expert in a bank, null if it is not there.
     const uint8_t* bank_expert_ptr(uint32_t bank, uint16_t eid) const noexcept {
         if (bank >= kPrefillScratchBanks || eid >= kNumExperts) return nullptr;
         return bank_ptrs_[bank][eid].load(std::memory_order_acquire);

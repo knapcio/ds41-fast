@@ -6,31 +6,38 @@
 // ============================================================================
 // Engine State
 // ============================================================================
-// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers. Used on
-// every rank; scheduling fields are rank 0 only. The vectors are the forward's inputs and stay put
-// until the chunk completes.
+// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers, or the chunks of several
+// prompts that share one pass over the experts (DS41_PREFILL_SHARED). Used on every rank; scheduling fields are rank 0
+// only. The vectors are the forward's inputs and stay put until the pass completes.
 struct PrefillSliceRun {
+    struct Part { // the chunk of one prompt
+        uint64_t request_id = 0u; // rank 0
+        int first = 0;            // its rows in the vectors below
+        int rows = 0;
+        uint32_t prompt_total_len = 0u;
+        bool final_chunk = false;
+        bool cold_chunk = false;  // rank 0
+        ds41::runtime::ForwardOutput fout{};
+    };
+
     ds41::prefill_slice::Config cfg{}; // ds41_engine_create() reads it from the environment for its world size
     ds41::prefill_slice::CostModel cost{};
-    bool digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 1) != 0;
+    int  digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 2);
 
     uint32_t generation = 0u;
     uint32_t cuts = 0u;
-    uint32_t prompt_total_len = 0u;
     bool glp_active = false; // per-chunk GLP state preserved across suspend/resume
     bool has_vision_roce_tx = false; // A4: active published vision chunk across slice suspend/resume
     bool vision_tx_is_roce = false;  // A4: true when suspended vision chunk used RoCE Direct-MR (5s timer vs 60s legacy TCP)
     std::chrono::steady_clock::time_point vision_tx_tp{}; // A4: deadline anchor for suspended vision slice
-    int layer = 0; // next encoder layer of the suspended chunk
+    int layer = 0; // next layer of the suspended chunk, an encoder layer unless several prompts share the pass
+    std::vector<Part> parts;
+    bool collecting = false; // a worker has got some of the parts
     std::vector<int32_t> slot_ids, token_ids, positions;
     std::vector<ds41::SampleParams> sample_params;
-    ds41::runtime::ForwardOutput fout{};
     std::string err;
 
     // Rank 0
-    uint64_t request_id = 0u;
-    bool final_chunk = false;
-    bool cold_chunk = false;
     int next_rows = 0;  // prompt rows after this chunk
     int held = 0;       // consecutive decode-only steps while prefill work waits
     int slices = 0;
@@ -55,6 +62,36 @@ struct PrefillSliceRun {
 
     bool active() const noexcept { return co.suspended(); }
     int rows() const noexcept { return static_cast<int>(slot_ids.size()); }
+    int final_parts() const noexcept {
+        return static_cast<int>(std::count_if(parts.begin(), parts.end(), [](const Part& p) { return p.final_chunk; }));
+    }
+    // The part of request `id` in the suspended pass, null if there is none. Rank 0.
+    const Part* suspended_part(uint64_t id) const noexcept {
+        if (!active()) return nullptr;
+        const auto it = std::find_if(parts.begin(), parts.end(), [id](const Part& p) { return p.request_id == id; });
+        return it != parts.end() ? &*it : nullptr;
+    }
+    // A pass over several prompts: clear, then one call per prompt.
+    void clear_parts() noexcept {
+        parts.clear();
+        for (auto* v : {&slot_ids, &token_ids, &positions}) v->clear();
+        sample_params.clear();
+    }
+    void add_part(Part p, const int32_t* slots, const int32_t* tokens, const int32_t* pos, const ds41::SampleParams* sps) {
+        p.first = rows();
+        p.fout.lm_head_last_row_only = p.final_chunk;
+        p.fout.skip_lm_head = !p.final_chunk;
+        slot_ids.insert(slot_ids.end(), slots, slots + p.rows);
+        token_ids.insert(token_ids.end(), tokens, tokens + p.rows);
+        positions.insert(positions.end(), pos, pos + p.rows);
+        sample_params.insert(sample_params.end(), sps, sps + p.rows);
+        parts.push_back(std::move(p));
+    }
+    void reset_counters() noexcept {
+        slices = decode_steps = 0;
+        max_slice_ms = sum_slice_ms = park_ms = pending_save_ms = 0.0;
+        engram_save_ms = engram_resume_ms = 0.0;
+    }
     void reserve_for_max_batch() {
         const size_t r = static_cast<size_t>(ds41::runtime::kMaxPrefillBatch);
         slot_ids.reserve(r);
@@ -87,6 +124,7 @@ struct ds41_engine_t {
     int num_bound_layers = 0;
     int max_prefill_chunk = 4096;
     ds41::PrefillFairness prefill_fairness{};
+    int32_t prefill_even_rows = 0; // DS41_PREFILL_EVEN_ROWS, rank 0 cuts the chunks for all
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     bool engram_queue_lookahead = false; // DS41_ENGRAM_QUEUE_LOOKAHEAD: rank 0 decides, the header tells the workers
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
@@ -163,6 +201,7 @@ struct ds41_engine_t {
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats
     ds41::c1::C1SpecStats   c1_spec_stats{};
+    ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);

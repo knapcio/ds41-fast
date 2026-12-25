@@ -1,0 +1,153 @@
+#pragma once
+// Prefill workspace that serves as expert slots during decode (DS41_TP2_WS_LOAN, one and two offloading ranks).
+//
+// The scratch buffers of a forward pass have room for a chunk of 16K rows. Decode, draft and slot work use at most the
+// first prefill_slice::kForeignRows rows of each. The memory behind these heads holds additional resident expert slots
+// ("loan slots" of Tp2LayerDirectory) while the server decodes.
+//
+// The memory has one owner at a time. A pass with more rows takes all of it back before it starts: the coldest experts
+// of each layer leave the cache, and the others move into its base slots. Decode steps give the memory out again, empty.
+// Nothing is allocated or freed after start-up, so the free RAM never changes.
+//
+// Plain C++17: src/runtime/26c_tp2_ws_loan.cuh and the host tests run the same plan.
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace ds41::tp2_ws {
+
+inline constexpr int kHeadRows = 640;     // prefill_slice::kForeignRows. A pass with more rows needs the whole workspace
+inline constexpr int kPadRows  = 16;      // the scratch buffers have a few rows more than the pass
+inline constexpr int kAllRows  = 1 << 30; // for work that needs it whatever its rows are
+// Forward passes with few rows in a row before the experts get the memory. Between two chunks there may be one.
+inline constexpr int kSmallStreak  = 2;
+inline constexpr size_t kSlotAlign = 4096u;
+
+// Check is a test mode: before every pass the loan slots must hold the bytes of the pass before.
+enum class Mode : uint8_t { Off, On, Check };
+
+inline bool parse_mode(const char* v, Mode& out) noexcept {
+    out = Mode::Off;
+    if (!v || v[0] == '\0') return true;
+    if (v[1] != '\0' || v[0] < '0' || v[0] > '2') return false;
+    out = static_cast<Mode>(v[0] - '0');
+    return true;
+}
+
+struct Span {
+    size_t begin = 0u;
+    size_t end   = 0u;
+};
+
+// What `keep` leaves of [0, bytes).
+inline std::vector<Span> gaps(size_t bytes, std::vector<Span> keep) {
+    std::vector<Span> out;
+    std::sort(keep.begin(), keep.end(), [](const Span& a, const Span& b) { return a.begin < b.begin; });
+    size_t at = 0u;
+    for (const Span& k : keep) {
+        if (k.end <= k.begin) continue;
+        if (k.begin > at) out.push_back({at, std::min(k.begin, bytes)});
+        at = std::max(at, k.end);
+        if (at >= bytes) return out;
+    }
+    if (at < bytes) out.push_back({at, bytes});
+    return out;
+}
+
+// What is behind the head of a buffer with `rows` rows of `row_bytes` at address `at`.
+inline void add_tail(std::vector<Span>& tails, uintptr_t at, size_t rows, size_t row_bytes) {
+    constexpr size_t kKeep = static_cast<size_t>(kHeadRows + kPadRows);
+    if (rows > kKeep) tails.push_back({at + kKeep * row_bytes, at + rows * row_bytes});
+}
+
+struct Region { // a run of slots
+    uintptr_t first = 0u;
+    uint32_t  slots = 0u;
+};
+
+// The slots of [lo, hi), as far back as possible. A slot is never divided, so the start of the range stays unused.
+inline Region slots_in(uintptr_t lo, uintptr_t hi, uint64_t stride) noexcept {
+    lo = (lo + kSlotAlign - 1u) & ~static_cast<uintptr_t>(kSlotAlign - 1u);
+    Region r;
+    r.slots = stride == 0ULL || hi <= lo ? 0u : static_cast<uint32_t>((hi - lo) / stride);
+    r.first = (hi - r.slots * stride) & ~static_cast<uintptr_t>(kSlotAlign - 1u);
+    return r;
+}
+
+inline std::vector<Region> cut_slots(const std::vector<Span>& tails, uint64_t stride) {
+    std::vector<Region> out;
+    for (const Span& t : tails) {
+        const Region r = slots_in(t.begin, t.end, stride);
+        if (r.slots > 0u) out.push_back(r);
+    }
+    return out;
+}
+
+inline uint32_t count_slots(const std::vector<Region>& regions) noexcept {
+    uint32_t n = 0u;
+    for (const Region& r : regions) n += r.slots;
+    return n;
+}
+
+// The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Then how many
+// loan slots the rank has if they are compact, and if they are raw.
+inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw) noexcept {
+    return (compact ? 1ULL : 0ULL) | uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
+}
+
+// All ranks lend the same number of slots, and none if one of them has none. `votes` is null without a collective.
+inline uint32_t loan_slots_agreed(bool compact, uint64_t own, int world_size, const uint64_t* votes) noexcept {
+    const auto slots = [compact](uint64_t vote) { return static_cast<uint32_t>(vote >> (compact ? 16 : 32)) & 0xFFFFu; };
+    if (world_size <= 1) return slots(own);
+    uint32_t n = votes != nullptr ? slots(own) : 0u;
+    for (int r = 0; votes != nullptr && r < world_size; ++r) n = std::min(n, slots(votes[r]));
+    return n;
+}
+
+// Shares `loan` slots among the layers: up to the caps that a larger budget would give (`target`), the rest in turn.
+template <size_t L>
+std::array<uint32_t, L> split_loan(const std::array<uint32_t, L>& base, const std::array<uint32_t, L>& target,
+                                   uint32_t loan, uint32_t max_cap) {
+    std::array<uint32_t, L> out{};
+    uint32_t left = loan;
+    for (size_t l = 0u; l < L; ++l) {
+        out[l] = std::min(left, target[l] > base[l] ? target[l] - base[l] : 0u);
+        left -= out[l];
+    }
+    for (bool more = true; left > 0u && more;) {
+        more = false;
+        for (size_t l = 0u; l < L && left > 0u; ++l) {
+            if (base[l] + out[l] >= max_cap) continue;
+            ++out[l];
+            --left;
+            more = true;
+        }
+    }
+    return out;
+}
+
+// Who has the memory, for the forward pass that starts now.
+enum class Step : uint8_t { Keep, Lend, TakeBack };
+
+struct Owner {
+    bool lent   = false;
+    int  large  = 0; // passes that need the whole workspace and are running
+    int  streak = 0; // passes with few rows since then
+
+    // `parked`: a sliced prefill waits between two decode steps, with its state behind the heads.
+    Step next(int rows, bool parked) noexcept {
+        if (rows > kHeadRows) {
+            streak = 0;
+            return std::exchange(lent, false) ? Step::TakeBack : Step::Keep;
+        }
+        if (lent || large > 0 || parked || ++streak < kSmallStreak) return Step::Keep;
+        lent = true;
+        return Step::Lend;
+    }
+};
+
+} // namespace ds41::tp2_ws

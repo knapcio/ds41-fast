@@ -9,7 +9,7 @@
 //   6. Hits: only the missing bytes are read, also when the guess is still in flight
 //   7. Failed reads, teardown with reads in flight
 //   8. DS41_OFFLOAD_ROUTER_PRED_W2 and _REACH=2: the order of the reads, W2 hits, guesses two layers ahead
-//   9. DS41_OFFLOAD_READ_AHEAD_DEPTH and _TAIL: chunks in flight, and guesses behind the last W2 bytes of a demand read
+//   9. DS41_OFFLOAD_READ_AHEAD_TAIL: guesses behind the last W2 bytes of a demand read, 8 chunks in flight
 //
 // The expert slots have their real size (18 MiB at W=1, 9 MiB at W=2) and the real W13 / W2 split. The fake drive
 // writes only a few tagged words per 128 KiB, so the slabs stay mostly untouched.
@@ -301,7 +301,6 @@ struct RigConfig {
     uint32_t        max_candidates = rp::kMaxCandidates; // 0 = predictor off
     bool            whole          = false; // DS41_OFFLOAD_ROUTER_PRED_W2
     bool            two_layers     = false; // DS41_OFFLOAD_ROUTER_PRED_REACH=2
-    uint32_t        depth          = kReadAheadMaxChunks; // DS41_OFFLOAD_READ_AHEAD_DEPTH
     bool            tail           = false; // DS41_OFFLOAD_READ_AHEAD_TAIL
 };
 
@@ -371,7 +370,7 @@ public:
         auto owned = std::make_unique<FakeDrive>(slot_bytes);
         drive = owned.get();
         Tp2NvmeEngineConfig ec{};
-        ec.read_ahead_depth = c.depth;
+        if (c.tail) ec.read_ahead_chunks = kReadAheadTailChunks;
         CHECK(engine.init(ec, std::move(owned), bufs, pad_idx, pad_.data(), -1, -1, &arbiter));
 
         doorbell->reset();
@@ -776,7 +775,7 @@ void test_same_residency(uint32_t steps) {
     RigConfig w1_far = w1, w2_far = w2, direct_far = direct;
     for (RigConfig* c : {&w1_far, &w2_far, &direct_far}) c->whole = c->two_layers = true;
     RigConfig w1_tail = w1_far, w2_tail = w2, direct_tail = direct;
-    for (RigConfig* c : {&w1_tail, &w2_tail, &direct_tail}) c->depth = 8u, c->tail = true;
+    for (RigConfig* c : {&w1_tail, &w2_tail, &direct_tail}) c->tail = true;
     for (const Case& c : {Case{"W=1", w1}, Case{"W=2", w2}, Case{"direct", direct}, Case{"W=1 far", w1_far},
                           Case{"W=2 far", w2_far}, Case{"direct far", direct_far}, Case{"W=1 tail", w1_tail},
                           Case{"W=2 tail", w2_tail}, Case{"direct tail", direct_tail}}) {
@@ -1192,17 +1191,13 @@ void test_whole_and_second_layer(int world, uint64_t w13, uint64_t w2) {
 }
 
 // ---------------------------------------------------------------------------
-void test_depth_and_tail(int world, uint64_t w13, uint64_t w2) {
-    std::printf("[9] W=%d: more chunks in flight, and guesses behind the end of a demand read\n", world);
-    CHECK(resolve_read_ahead_depth(nullptr) == 4u && resolve_read_ahead_depth("") == 4u && resolve_read_ahead_depth("8") == 8u);
-    CHECK(resolve_read_ahead_depth("99") == kReadAheadDepthLimit);
-    for (const char* bad : {"0", "-1", "x", "8x"}) CHECK(resolve_read_ahead_depth(bad) == kReadAheadMaxChunks);
+void test_tail(int world, uint64_t w13, uint64_t w2) {
+    std::printf("[9] W=%d: guesses behind the end of a demand read, with more chunks in flight\n", world);
     CHECK(!resolve_read_ahead_tail(nullptr) && !resolve_read_ahead_tail("0") && resolve_read_ahead_tail("1"));
 
     for (const bool tail : {false, true}) {
         RigConfig cfg{};
         cfg.world = world;
-        cfg.depth = 8u;
         cfg.tail  = tail;
         Rig r(cfg);
         FakeDrive& d = *r.drive;
@@ -1233,7 +1228,7 @@ void test_depth_and_tail(int world, uint64_t w13, uint64_t w2) {
         d.hold_demand = false;
         CHECK(eventually([&] { return r.done(s1); }));
         for (uint16_t e : a) r.check_expert(3u, e);
-        CHECK(eventually([&] { return d.guesses() == (tail ? 10u : 8u); }));
+        CHECK(eventually([&] { return d.guesses() == (tail ? 10u : 4u); }));
         d.hold_guesses = false;
         CHECK(r.read_ahead(2u * w13));
         r.proxy.release_layer_staging(3u, s1);
@@ -1304,8 +1299,8 @@ int main(int argc, char** argv) {
     test_faults_and_teardown(12u * kMiB);
     test_whole_and_second_layer(1, 12u * kMiB, 6u * kMiB);
     test_whole_and_second_layer(2, 6u * kMiB, 3u * kMiB);
-    test_depth_and_tail(1, 12u * kMiB, 6u * kMiB);
-    test_depth_and_tail(2, 6u * kMiB, 3u * kMiB);
+    test_tail(1, 12u * kMiB, 6u * kMiB);
+    test_tail(2, 6u * kMiB, 3u * kMiB);
     std::printf("PASS (%d checks)\n", g_checks.load());
     return 0;
 }

@@ -8,7 +8,6 @@
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
-#include "ds41_tp2_tail_batch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -41,7 +40,6 @@ namespace tma  = ds41::tp2_prefill_tma;
 namespace tp2  = ds41::tp2;
 namespace wl   = ds41::tp2_wave_lm;
 namespace sp   = ds41::tp2_split_moe;
-namespace tail = ds41::tp2_tail;
 
 constexpr uint64_t kSlot = tp2::kTp2AbiSlotStrideBytes;
 constexpr tp2::CompactSlotLayout kPacked = tp2::compact_slot_layout(1152);
@@ -54,6 +52,8 @@ const uint8_t* at(uint64_t slots, uint64_t extra = 0u) {
 void test_tma_switch() {
     CHECK(tma::parse_enabled(nullptr) && tma::parse_enabled("") && tma::parse_enabled("1"));
     CHECK(!tma::parse_enabled("0"));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "x", "0", "-5", "768x", "9000"}) CHECK(tma::parse_min_rows(v) == 4096);
+    CHECK(tma::parse_min_rows("768") == 768 && tma::parse_min_rows("1") == 129 && tma::parse_min_rows("4096") == 4096);
 }
 
 void test_slot_index() {
@@ -279,73 +279,6 @@ void test_layer_major_gate() {
     CHECK(!wl::LayerMajorGate{}.ready());
 }
 
-void test_tail_batches() {
-    CHECK(tail::rows_at(20, 16384) == 2541 && tail::rows_at(21, 16384) == 2414 && tail::rows_at(39, 16384) == 128);
-    CHECK(tail::rows_at(20, 700) == 700 && tail::rows_at(39, 700) == 128);
-
-    const auto shape = [](const std::vector<tail::Prompt>& q) {
-        std::vector<int> counts;
-        int next = 0;
-        for (const auto& b : tail::plan(q)) {
-            CHECK(b.first == next && b.count >= 1 && b.count <= tail::kMaxPrompts && b.rows <= tail::kMaxRows);
-            int rows = 0;
-            for (int i = b.first; i < b.first + b.count; ++i) {
-                rows += q[static_cast<size_t>(i)].rows;
-                CHECK(b.count == 1 || !q[static_cast<size_t>(i)].alone);
-            }
-            CHECK(rows == b.rows);
-            counts.push_back(b.count);
-            next += b.count;
-        }
-        CHECK(counts.empty() || next == static_cast<int>(q.size()));
-        return counts;
-    };
-    using V = std::vector<int>;
-    const tail::Prompt full{2541, false}, image{2541, true}, big{9000, false};
-    CHECK(shape({}).empty());
-    CHECK((shape({full, full, full, full}) == V{4}));
-    CHECK((shape({full, full, full, full, full}) == V{4, 1}));
-    CHECK((shape({full, image, full, full}) == V{1, 1, 2}));
-    CHECK((shape({image, image}) == V{1, 1}));
-    CHECK((shape({big, full, big, full}) == V{2, 2}));
-    CHECK((shape({{16384, false}, {1, false}}) == V{1, 1}));
-    CHECK((shape({{16383, false}, {1, false}}) == V{2}));
-    CHECK(tail::plan({full, {0, false}}).empty() && tail::plan({{16385, false}}).empty());
-
-    std::mt19937 rng(44);
-    for (int it = 0; it < 500; ++it) {
-        std::vector<tail::Prompt> q(rng() % 12u);
-        for (auto& p : q) p = {static_cast<int32_t>(1u + rng() % 16384u), rng() % 5u == 0u};
-        const auto counts = shape(q);
-        CHECK(q.empty() == counts.empty());
-    }
-}
-
-// The closed form of the hold rule against the sums of the completion times.
-void test_hold_rule() {
-    std::mt19937 rng(45);
-    std::uniform_real_distribution<double> ms(0.0, 1000.0);
-    int holds = 0;
-    for (int it = 0; it < 20000; ++it) {
-        const int ready = 1 + static_cast<int>(rng() % 3u);
-        const tail::HoldCosts c{it % 2 ? ms(rng) : ms(rng) * 0.1, ms(rng) * 0.2, ms(rng)};
-        const double now_end = c.reads + ready * c.compute;
-        const double run_now = ready * now_end + (now_end + c.encoder + c.reads + c.compute);
-        const double hold    = (ready + 1) * (c.encoder + c.reads + (ready + 1) * c.compute);
-        if (std::abs(run_now - hold) < 1e-6) continue;
-        CHECK(tail::hold_lowers_mean_ttft(ready, c) == (hold < run_now));
-        holds += hold < run_now;
-    }
-    CHECK(holds > 1000);
-    // The encoder of a cold prompt reads the cold experts of 20 layers, its tail those of 17. Waiting never pays then.
-    for (double compute : {0.0, 50.0, 200.0}) {
-        for (int ready = 1; ready <= 3; ++ready) {
-            CHECK(!tail::hold_lowers_mean_ttft(ready, {20.0 * 30.0, compute, 17.0 * 30.0}));
-        }
-    }
-    CHECK(!tail::hold_lowers_mean_ttft(0, {0, 0, 1}) && !tail::hold_lowers_mean_ttft(4, {0, 0, 1}));
-}
-
 // Routing, slot outputs and CSR of one prompt in one layer.
 struct Prompt {
     static constexpr int H = 32;
@@ -550,8 +483,6 @@ int main() {
     test_w1w3_grid_bound();
     test_bank_plan();
     test_layer_major_gate();
-    test_tail_batches();
-    test_hold_rule();
     test_joint_tail_sweep();
     test_bank_size_keeps_bits();
     test_wiring();

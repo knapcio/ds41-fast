@@ -51,6 +51,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace ds41::scratch_arena {
 
@@ -115,6 +117,7 @@ struct ScratchArena {
     size_t   peak      = 0u;
     size_t   separate  = 0u;
     uint8_t* base      = nullptr;
+    std::vector<std::pair<size_t, size_t>>* spans = nullptr; // offset and bytes of every buffer, in binding order
 
     size_t mark() const noexcept { return cursor; }
 
@@ -166,6 +169,7 @@ struct ScratchArena {
                 failed = true;
                 return false;
             }
+            if (spans) spans->emplace_back(cursor, aligned);
             separate = next_sep;
             cursor   = next_cur;
             if (cursor > peak) peak = cursor;

@@ -433,7 +433,7 @@ void Ds41Tp4Runtime::log_new_faults() noexcept {
 
 #ifdef DS41_TEST_POISON
 void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
-    const size_t m = static_cast<size_t>(cfg_.max_batch_tokens);
+    const size_t m = static_cast<size_t>(tp2_ws_owner_.lent ? std::min(ds41::tp2_ws::kHeadRows, cfg_.max_batch_tokens) : cfg_.max_batch_tokens);
     auto nan_fill = [&](void* p, size_t bytes) { if (p) (void)cudaMemsetAsync(p, 0xFF, bytes, stream_); };
     nan_fill(d_comp_latent_, m * kHeadDim * sizeof(__nv_bfloat16));
     nan_fill(d_comp_ckv_, m * kHeadDim * sizeof(float));
@@ -540,6 +540,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in forward_tokens";
         return false;
     }
+    if (!tp2_ws_claim(M, err_out)) return false;
+    const Tp2WsPass ws_pass(*this, M);
     pb_cert_zhat_active_ = false;
     pb_cert_zhat_M_ = 0;
 
@@ -2372,7 +2374,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     };
     EngramPrefetchGuard engram_pf_guard{&engram_, false};
-    if (!from_l20 && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
+    // In a shared pass forward_tokens_shared() starts the reads.
+    if (!from_l20 && share_part_ == nullptr && engram_.start_prefetch && token_ids != nullptr && cfg_.start_layer <= ds41::kEngramLayers[1]) {
         const int pp_ma = pp_will_run ? pp_sel.split.a_tokens : 0;
         engram_pf_guard.active = engram_.start_prefetch(slot_ids, token_ids, positions, M, pp_will_run, pp_ma);
         if (engram_.arm_async_prefill_roce) {
@@ -3328,7 +3331,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         // DS41_PREFILL_SLICE: the uncropped Block-SP encoder owns one contiguous residual shard. When
         // layer L-1 fused layer L's attention preamble, its outputs are live as well.
         if (!pp_will_run && L > cfg_.start_layer && sp_active && !sp_cyclic4 && ced_view.cur_off == 0 &&
-            prefill_slice_due(L)) {
+            share_part_ == nullptr && prefill_slice_due(L)) {
             const size_t ro = static_cast<size_t>(sp_first(M));
             const size_t n = static_cast<size_t>(sp_count(M));
             std::vector<PrefillLiveRegion> live{
@@ -3411,7 +3414,8 @@ bool Ds41Tp4Runtime::forward_tokens(
 
             const int new_off = compute_ced_win_off(20, ced_view.cur_off);
             if (new_off >= M) {
-                if (!drain_tp2_pf_prestream(err_out)) return false;
+                // Another part of a shared pass may still go on to layer 20.
+                if (share_part_ == nullptr && !drain_tp2_pf_prestream(err_out)) return false;
                 ced_stopped_early = true;
                 break; // M_active == 0: ZERO compute, ZERO h4 gather, & ZERO RoCE for layers 20..39!
             }
@@ -3622,8 +3626,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             // Ping-pong prefill ends after layer 19 and computes the input of layer 20 with
             // unfused BF16 h4_a. The fused layer 19 -> 20 kernel rounds a few elements differently,
             // so no prefill chunk fuses layer 19 -> 20: not a CED chunk, a scoring forward, a batch of
-            // short prompts, or a chunk of the prefill class without SP.
-            ((sp_active || force_prefill_class) && L == 19);
+            // short prompts, or a chunk of the prefill class without SP. One rank never has SP: there no text
+            // chunk of any size fuses, so that a short continuation (DS41_PREFIX_MICRO_CONT) equals the cold run.
+            ((sp_active || force_prefill_class || (binv_prefill && !tp_policy_.sp_prefill)) && L == 19);
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
@@ -3746,6 +3751,10 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
 
+    // Also when the layers ended early: a read ahead that failed fails this forward. A shared pass ends its reads itself,
+    // the other prompts still use them.
+    if (share_part_ == nullptr && !finish_tp2_prefill_reads(err_out)) return false;
+
     const int final_off = ced_view.cur_off;
     const int final_M   = ced_stopped_early ? 0 : (M - final_off);
     dspark_last_batch_m_ = ced_stopped_early ? 0 : M;
@@ -3794,6 +3803,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         const int seed_base = M - n_dspark_seed;
         const bool can_defer_seed =
             defer_dspark_seed_enabled() && do_head && (last_only_head || slice_tails_head) && !ced_stopped_early &&
+            share_part_ == nullptr && // one pending seed at most
             (out != nullptr && out->h_streams4_bf16_out == nullptr &&
              out->h_final_hidden_bf16_out == nullptr && out->h_local_logits_out == nullptr) &&
             (n_dspark_seed <= kSwaWindow);
@@ -4289,6 +4299,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (err_out) *err_out = "Invalid forward_tokens_paired_32k arguments";
         return false;
     }
+    if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
+    const Tp2WsPass ws_pass(*this, M_pair);
 
     auto quarantine_and_reset_slot = [&]() noexcept {
         if (comm_.abort_transport) comm_.abort_transport();
@@ -5060,6 +5072,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 return fail_tp2_lm();
             }
             if (!drain_tp2_pf_prestream(err_out)) return fail_tp2_lm();
+            tp2_trace_flush();
             paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kChunk1Handoff;
             return true;
         }
