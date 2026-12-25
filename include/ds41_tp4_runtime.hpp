@@ -668,10 +668,11 @@ inline constexpr uint32_t split_decode_row_limit(
     uint32_t min_layer_cap,
     uint32_t partials_max_m,
     bool mode_a,
-    uint32_t stage_slots // demand + overflow
+    uint32_t stage_slots, // demand + overflow
+    uint32_t fewest_residents = ds41::tp2::kNumExperts // Tp2ExpertCacheDir::fewest_residents
 ) noexcept {
     uint32_t rows = std::min(partials_max_m, min_layer_cap / ds41::tp2::kTopK);
-    const uint32_t max_cold = min_layer_cap < ds41::tp2::kNumExperts ? ds41::tp2::kNumExperts - min_layer_cap : 0u;
+    const uint32_t max_cold = ds41::tp2::kNumExperts - std::min({min_layer_cap, fewest_residents, ds41::tp2::kNumExperts});
     if (mode_a && max_cold > stage_slots) rows = std::min(rows, stage_slots / ds41::tp2::kTopK);
     return rows;
 }
@@ -2644,12 +2645,13 @@ public:
         return nvme_offload_active_ ? tp2_cache_dir_.min_layer_base_cap() : 0u;
     }
     // Rows up to which a decode batch runs on the split path (tp2_decode_split_eligible); 0 without offload.
-    uint32_t tp2_split_decode_row_limit() const noexcept {
+    uint32_t tp2_split_decode_row_limit() const noexcept { return tp2_split_rows_with(tp2_cache_dir_.fewest_residents()); }
+    uint32_t tp2_split_rows_with(uint32_t fewest_residents) const noexcept {
         if (!nvme_offload_active_) return 0u;
         return tp2_stage_a::split_decode_row_limit(
             tp2_min_layer_cap(), static_cast<uint32_t>(std::max(0, tp2_partials_max_m_)),
             tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma,
-            tp2_staging_slots_ + tp2_overflow_staging_slots_);
+            tp2_staging_slots_ + tp2_overflow_staging_slots_, fewest_residents);
     }
     // Stops the NVMe proxy and drops the pointers into the cluster's ring memory. Every path that closes the cluster
     // calls it first. `preserve_gpu_bufs`: the GPU state is unknown, so wake all waiters and do not wait for streams.

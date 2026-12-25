@@ -93,6 +93,8 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     if (aux_stream_drain_failed_) {
         if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device entry")) return false;
     }
+    if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
+    const Tp2WsPass ws_pass(*this, ds41::tp2_ws::kAllRows);
     topk_phys_resolved_src_ = -1;
     cqsp64_phys_resolved_src_ = -1;
     p15k_phys_topk_ptr_ = nullptr;

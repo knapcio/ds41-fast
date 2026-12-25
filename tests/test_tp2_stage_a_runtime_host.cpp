@@ -856,6 +856,15 @@ static void test_compact_votes_and_split_row_limit() {
                                       (!mode_a || std::min(picks, ds41::tp2::kNumExperts - cap) <= stage);
                     REQ_CHECK((m <= limit) == fits);
                 }
+                // Free slots in a layer: as many misses as there are experts outside of RAM.
+                uint32_t last = 0u;
+                for (uint32_t residents = 0u; residents <= ds41::tp2::kNumExperts; residents += 8u) {
+                    const uint32_t rows = sa::split_decode_row_limit(cap, 64u, mode_a, stage, residents);
+                    const uint32_t cold = ds41::tp2::kNumExperts - std::min(cap, residents);
+                    REQ_CHECK(!mode_a || std::min(rows * ds41::tp2::kTopK, cold) <= stage);
+                    REQ_CHECK(rows >= last && rows <= limit && (residents < cap || rows == limit));
+                    last = rows;
+                }
             }
         }
     }

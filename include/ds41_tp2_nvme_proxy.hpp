@@ -665,6 +665,12 @@ public:
         cache_->return_slots();
     }
 
+    // Tp2ExpertCacheDir::count_residents. The caller has waited for all decode requests.
+    void count_residents() noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        cache_->count_residents();
+    }
+
     // Gives every layer all of its loan slots, the new ones empty (ds41_tp2_ws_loan.hpp). The caller has waited for all
     // decode requests and for the work that used the memory.
     bool open_loan() {
