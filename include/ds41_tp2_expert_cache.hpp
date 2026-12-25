@@ -165,10 +165,10 @@ inline constexpr bool is_co_routed(EvictionPolicy policy) noexcept {
 
 // DS41_TP2_EVICTION, the same value on both ranks (the policy is part of the startup digest).
 // False for an unknown name, so a typo stops the boot instead of picking a policy silently.
-// Default: CoRouted at W=1, where it measured 6 to 9 % faster. W=2 keeps twice the experts in RAM, and there it made no
-// difference.
+// Default: CoRouted with expert offload. It measured 6 to 9 % faster at W=1. W=2 keeps twice the experts in RAM, and there it
+// measured 0.8 % faster for prose, 1.2 % for code and the same for structured text.
 inline constexpr EvictionPolicy default_offload_eviction(int world_size) noexcept {
-    return world_size == 1 ? EvictionPolicy::CoRouted : EvictionPolicy::DecayingLfu;
+    return world_size <= 2 ? EvictionPolicy::CoRouted : EvictionPolicy::DecayingLfu;
 }
 
 inline bool parse_eviction_policy(const char* name, int world_size, EvictionPolicy& out) noexcept {

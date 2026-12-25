@@ -65,6 +65,10 @@ namespace ds41::runtime::tp2_stage_a {
 inline constexpr uint32_t kDefaultAvgCap                = ds41::tp::NvmeOffloadSpec::for_world(2).default_avg_cap; // 267: ~69.5% residency (~93.9 GiB)
 inline constexpr uint32_t kDefaultPrefillBankSlots      = 16u;  // Stage A default (2 x 16 x 9 MiB = 288 MiB)
 inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // 2 x 8 x 9 MiB = 144 MiB (reclaims 144 MiB)
+// Two nodes: decode borrows the slots of both banks for its misses, and split_decode_row_limit() counts them. With 8 only
+// 13 rows fit, with 48 all rows that the smallest layer allows (234 experts: 39), which 8 and 16 chats need. The 720 MiB
+// more come out of the memory for experts, so this holds only with DS41_TP2_AVG_CAP=auto, and see large_banks_fit().
+inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;
 inline constexpr uint32_t kDefaultModeAStagingSlots     = 64u;  // 64 x 9 MiB = 576 MiB (covers M<=10 worst-case 60 misses: all C=1 + c1_opt_tree!)
 inline constexpr uint32_t kMinModeAStagingSlots         = 8u;   // Minimum Mode A staging ring (>= top-6 single-token miss)
 inline constexpr uint32_t kMaxModeAStagingSlots         = 96u;  // Maximum Mode A staging ring (864 MiB < 1 GiB)
@@ -282,6 +286,14 @@ inline uint64_t plan_carveout_resident_bytes(
         }
     }
     return backed;
+}
+
+// Can this rank start with kTwoNodePrefillBankSlots? Both ranks have to say yes (tp2_ws::large_banks_agreed). A fixed
+// DS41_TP2_AVG_CAP was chosen for the smaller banks, and 720 MiB more could stop its start. With less than 48 GiB free
+// (a Spark has about 100 here) a layer keeps so few experts that they set the row limit, not the banks.
+inline constexpr uint64_t kLargeBanksMinAvailMiB = 48ULL * 1024ULL;
+inline constexpr bool large_banks_fit(int world_size, bool mode_a, bool auto_cap, uint64_t avail_mib) noexcept {
+    return world_size == 2 && mode_a && auto_cap && avail_mib >= kLargeBanksMinAvailMiB;
 }
 
 // A prefill bank is one registered slab, so it holds at most the slab split of its stride: 112 slots at 9 MiB, 56 at
@@ -706,7 +718,8 @@ inline constexpr uint32_t split_decode_row_limit(
     if (mode_a && max_cold > stage_slots) rows = std::min(rows, stage_slots / ds41::tp2::kTopK);
     return rows;
 }
-static_assert(split_decode_row_limit(234u, 64u, true, 64u + 16u) == 13u);
+static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kDefaultModeBPrefillBankSlots) == 13u);
+static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kTwoNodePrefillBankSlots) == 39u);
 
 // Shared canonical preload helper for Mode A (staging -> H2D copy) and Mode B (direct VMM):
 // reads initial resident experts (`disk_slot < cap[L]`) in deterministic lockstep order via
@@ -5618,7 +5631,7 @@ private:
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);
-    bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, std::string* err_out);
+    bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks, std::string* err_out);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.

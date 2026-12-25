@@ -125,6 +125,12 @@ void test_plan() {
     CHECK(!ws::auto_cap_agreed(a, 2, both(a, v).data()) && !ws::auto_cap_agreed(v, 2, both(a, v).data()));
     CHECK(ws::auto_cap_agreed(v, 2, both(v, v).data()) && ws::auto_cap_agreed(a, 2, both(a, b).data()) && ws::auto_cap_agreed(v, 1, nullptr));
     CHECK(ws::loan_slots_agreed(true, v, 2, both(v, a).data()) == 377u && (v & 1ULL) == 1ULL);
+
+    // The large prefill banks need the vote of every rank, and that bit does not change the rest either.
+    const uint64_t big = ws::slot_vote(true, 377u, 361u, true, true);
+    CHECK(ws::large_banks_agreed(2, both(big, big).data()) && !ws::large_banks_agreed(2, both(big, v).data()) &&
+          !ws::large_banks_agreed(2, both(v, big).data()) && !ws::large_banks_agreed(2, both(v, v).data()) && !ws::large_banks_agreed(2, nullptr));
+    CHECK(ws::auto_cap_agreed(big, 2, both(big, v).data()) && ws::loan_slots_agreed(true, big, 2, both(big, v).data()) == 377u && (big & 1ULL) == 1ULL);
 }
 
 void test_arena() {
