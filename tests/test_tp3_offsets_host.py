@@ -291,7 +291,7 @@ WIRING = (
     ("src/runtime/29_decode_forward.cuh", "(cyclic_entry_layer(L) &&", 1),
     # Its W2 kernel needs 64 KB of dynamic shared memory, or every launch fails.
     (INIT, "if (ced_cyclic4_on()) setup_all(P24aCyclic3Tx{});", 1),
-    ("src/runtime/26_moe.cuh", "if (sp_cyclic4) return run(P24aCyclic3Tx{});", 1),
+    ("src/runtime/26_moe.cuh", "if (sp_cyclic4) return run(P24aCyclic3Tx{}, std::false_type{});", 1),
     ("src/engine/12_step_tp4.cuh", "c1_bayes_tree_active && policy_ranks.c1_t1 &&", 1),
     # The mHC sums follow the QKV columns of their sender, not the slot, which is longer on ranks 1 and 2.
     (ATTN, "mhc_shard_payload_byte_off(M, qr_local + kv_local)", 1),

@@ -1908,7 +1908,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (offload_prefill) {
             // Two nodes still guess from the rows without their norm. The guess is a hint, so that costs reads, not bits.
             const auto* const p43b_norm =
-                router_ready && weights_->world_size() == 1 ? static_cast<const __nv_bfloat16*>(lw.ffn_norm.data) : nullptr;
+                router_ready && tp_policy_.whole_mhc ? static_cast<const __nv_bfloat16*>(lw.ffn_norm.data) : nullptr;
             // The next layer computes only the last rows of this one. A node has the BF16 input of its own block, which
             // may hold none of them, and the FP8 input of all rows.
             const int  next_rows = std::min(tail_rows.next, M);
