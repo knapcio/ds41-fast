@@ -331,6 +331,14 @@ struct PrefillCublasLtState {
         return false;
     }
 
+    // The caller then runs its own kernel: maybe slower, and the log should say so if a new cuBLASLt changes it.
+    int no_plan_lines = 0;
+    void note_no_plan(int M, int N, int K) {
+        if (++no_plan_lines > 4) return;
+        std::fprintf(stderr, "[ds41_tp4] NOTICE: cuBLASLt %zu has no plan without split K for M=%d N=%d K=%d, another kernel runs\n",
+                     cublaslt_version, M, N, K);
+    }
+
     void destroy_plan(CachedPlan& p) {
         if (p.layA && p_lay_destroy) p_lay_destroy(p.layA);
         if (p.layB && p_lay_destroy) p_lay_destroy(p.layB);
@@ -527,6 +535,7 @@ struct PrefillCublasLtState {
         }
         if (!plan.valid) {
             destroy_plan(plan);
+            note_no_plan(M, N, K);
             return nullptr;
         }
         auto ins = ctx.plan_cache.emplace(key, plan);
@@ -575,6 +584,7 @@ struct PrefillCublasLtState {
         }
         if (!plan.valid) {
             destroy_plan(plan);
+            note_no_plan(M, N, K);
             return nullptr;
         }
         auto ins = ctx.plan_cache.emplace(key, plan);

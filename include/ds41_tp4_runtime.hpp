@@ -5010,6 +5010,7 @@ private:
     // Pass 8A/9C/20A: DSpark INT8 + INT4 proposal head, INT8 Markov-256 head, MXFP4 dense cache,
     // persistent pinned host staging buffers, packed step D2H, & body graphs
     CertInt8HeadView owned_dspark_int8_head_{};
+    bool             dspark_int8_head_missing_ = false; // its allocation failed, and the log says so
     uint8_t*         d_dspark_int4_w_       = nullptr; // [V_local, H/2] packed symmetric INT4 (q+8)
     uint8_t*         d_dspark_int4_amax_    = nullptr; // [V_local, H/32] exact uint8_t per-group amax
     const float*     d_dspark_int4_rscale_  = nullptr; // aliased from active_dspark_int8_head()->row_scale
