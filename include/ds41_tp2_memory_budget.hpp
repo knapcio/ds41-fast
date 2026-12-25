@@ -605,9 +605,9 @@ enum class CapProfile : uint8_t { Entropy = 0, Tail = 1, Routed = 2 };
 
 inline constexpr int kCapProfileTailFirstLayer = 20;
 
-// Default: Routed at W=1. Other world sizes keep the entropy weights until `routed` is measured there.
+// Default with expert offload: Routed. Three and four ranks keep every expert in memory and use no profile.
 inline constexpr CapProfile default_cap_profile(int world_size) noexcept {
-    return world_size == 1 ? CapProfile::Routed : CapProfile::Entropy;
+    return world_size <= 2 ? CapProfile::Routed : CapProfile::Entropy;
 }
 
 // False for an unknown name, so a typo stops the boot instead of picking a profile silently.
