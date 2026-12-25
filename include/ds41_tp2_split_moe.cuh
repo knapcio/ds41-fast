@@ -198,17 +198,17 @@ static_assert(kTp2SlotStrideBytes == ds41::tp2::kTp2AbiSlotStrideBytes);
 // Device counters of the promotion kernel: [0] CTAs done, [1 + i] wide-row pool bytes reserved by promotion i.
 inline constexpr uint32_t kTp2PromoCtrWords = 1u + ds41::tp2::kTp2DoorbellMaxPromotions;
 
-// What a block of the two copy kernels takes from the proxy, in its shared memory. The words lie in host memory. When each
-// of the 4,096 threads of a copy read them itself, a layer with one cold expert took 0.19 ms longer at W=1.
+// What the two copy kernels of a layer take from the proxy, in device memory. The words lie in host memory, which serves
+// loads of one word by many blocks one after the other, 0.2 us each. So the wait kernels in front of the copies, one block
+// each, read them for all: that of W13 for the early copy, that of W2 for the last one.
 struct PromoOrders {
-    uint64_t target;
+    uint64_t target;      // the request they belong to
     uint32_t n;           // records in use
     bool     faulted;
-    bool     w13_written; // the early kernel wrote the first half
-    bool     publish;     // last block only
+    bool     w13_written; // the early kernel writes the first half
     Tp2PromotionRecord records[ds41::tp2::kTp2DoorbellMaxPromotions];
 };
-static_assert(std::is_trivially_default_constructible<PromoOrders>::value && sizeof(PromoOrders) <= 4096u);
+static_assert(offsetof(PromoOrders, records) % 16u == 0u && offsetof(ds41::tp2::Tp2DoorbellAbi, out_promotions) % 16u == 0u);
 
 // ============================================================================
 // 3. SMEM Budget & Occupancy Verification Constants (Host-Testable!)
@@ -306,7 +306,7 @@ inline constexpr Tp2PromoteLaunchConfig plan_tp2_promote_launch(
 ) noexcept {
     Tp2PromoteLaunchConfig cfg{};
     cfg.is_mode_a      = is_mode_a;
-    cfg.grid_ctas      = is_mode_a ? 16 : 1;
+    cfg.grid_ctas      = is_mode_a ? 32 : 1; // 48 are slower beside other work
     cfg.overlap_on_aux = is_mode_a && has_aux_stream && has_sync_events;
     return cfg;
 }
@@ -1260,13 +1260,38 @@ __device__ __forceinline__ bool write_resident_slot_strided(
     return fits;
 }
 
-// The state words that thread 0 of this block has put into `orders` reach all its threads, and then the first `orders.n`
-// records of the doorbell do, each read by one thread. Behind the acquire loads of thread 0 and a barrier, so no thread
-// can see a record older than the word that announced it.
-__device__ __forceinline__ void share_promo_orders(const Tp2DoorbellAbi* doorbell, PromoOrders& orders) {
+// Fills `*d_orders` for request `target`, by the 32 threads of a wait kernel behind its wait. `announced`: the word that
+// says the records are complete, W13 or both halves. `ok`: no fault. Only lane 0 needs to know `target` and `ok`.
+__device__ __forceinline__ void put_promo_orders(
+    const Tp2DoorbellAbi* doorbell, const uint64_t* announced, uint64_t target, bool ok, bool early, PromoOrders* d_orders
+) {
+    uint32_t n = 0u;
+    if (threadIdx.x == 0u) {
+        const bool known = ok && ds41::tp2::abi_dev_ld_acquire_sys_u64(announced) == target;
+        if (known) n = ds41::tp2::abi_dev_ld_acquire_sys_u32(&doorbell->out_num_promotions);
+        if (n > ds41::tp2::kTp2DoorbellMaxPromotions) n = ds41::tp2::kTp2DoorbellMaxPromotions;
+        d_orders->w13_written = early ? known : d_orders->target == target && d_orders->w13_written;
+        d_orders->target      = target;
+        d_orders->n           = n;
+        d_orders->faulted     = !ok;
+    }
     __syncthreads();
-    for (uint32_t i = threadIdx.x; i < orders.n; i += blockDim.x) orders.records[i] = doorbell->out_promotions[i];
-    __syncthreads();
+    n = __shfl_sync(0xFFFFFFFFu, n, 0);
+    constexpr uint32_t kEach = sizeof(Tp2PromotionRecord) / sizeof(uint4);
+    if (n == 0u) return;
+    const uint4* const from = reinterpret_cast<const uint4*>(doorbell->out_promotions);
+    uint4* const       to   = reinterpret_cast<uint4*>(d_orders->records);
+    for (uint32_t i = threadIdx.x; i < n * kEach; i += 32u) to[i] = from[i];
+}
+
+// The orders are those of the request at hand. Behind the wait kernels they always are. If not, the fault word of the proxy
+// tells, nothing is copied and nothing published.
+__device__ __forceinline__ bool promo_orders_current(
+    Tp2DoorbellAbi* doorbell, const uint64_t* d_req_seq_state, const PromoOrders* d_orders
+) {
+    if (d_orders->target == *d_req_seq_state) return true;
+    if (blockIdx.x == 0u && threadIdx.x == 0u) ds41::tp2::abi_dev_atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
+    return false;
 }
 
 // This thread's share of `part` of the first `n_promos` promotions of `layer`. `d_pool_used`: one counter per promotion
@@ -1778,13 +1803,14 @@ static __global__ void rt_tp2_wait_cold_kernel(
     uint32_t* __restrict__ d_ring_fault = nullptr,
     const uint8_t* const* __restrict__ cold_staging_ptrs = nullptr,
     const int32_t* __restrict__ d_cold_eids = nullptr,
-    const uint8_t** __restrict__ d_cold_active_ptrs = nullptr
+    const uint8_t** __restrict__ d_cold_active_ptrs = nullptr,
+    PromoOrders* __restrict__ d_orders = nullptr // what the copy behind this wait shall do (nullable)
 ) {
     const int lane = static_cast<int>(threadIdx.x);
     int32_t copy_n_cold = 0;
+    bool ok = true; // of lane 0
 
     if (lane == 0) {
-        bool ok = true;
         auto fail_closed = [&](uint32_t f) {
             ok = false;
             if (d_fault_out != nullptr) {
@@ -1865,6 +1891,10 @@ static __global__ void rt_tp2_wait_cold_kernel(
             }
         }
     }
+
+    if (d_orders != nullptr && doorbell != nullptr && (d_wait_required == nullptr || *d_wait_required != 0u)) {
+        detail::put_promo_orders(doorbell, &doorbell->out_promo_seq, *d_req_seq_state, ok, /*early=*/false, d_orders);
+    }
 }
 
 // ============================================================================
@@ -1886,7 +1916,8 @@ static __global__ void rt_tp2_wait_cold_w13_kernel(
     uint32_t* __restrict__ d_ring_fault = nullptr,
     const uint8_t* const* __restrict__ cold_staging_ptrs = nullptr,
     const int32_t* __restrict__ d_cold_eids = nullptr,
-    const uint8_t** __restrict__ d_cold_active_ptrs = nullptr
+    const uint8_t** __restrict__ d_cold_active_ptrs = nullptr,
+    PromoOrders* __restrict__ d_orders = nullptr // what the copy behind this wait shall do (nullable)
 ) {
     const int lane = static_cast<int>(threadIdx.x);
     // Hot-hit zero-waste fast exit (100% CUDA-Graph safe): when n_cold == 0 and no wait is
@@ -1897,9 +1928,9 @@ static __global__ void rt_tp2_wait_cold_w13_kernel(
         return;
     }
     int32_t copy_n_cold = 0;
+    bool ok = true; // of lane 0
 
     if (lane == 0) {
-        bool ok = true;
         auto fail_closed = [&](uint32_t f) {
             ok = false;
             if (d_fault_out != nullptr) {
@@ -1976,6 +2007,10 @@ static __global__ void rt_tp2_wait_cold_w13_kernel(
                 d_cold_active_ptrs[e] = detail::ld_acquire_sys_ptr(cold_staging_ptrs + e);
             }
         }
+    }
+
+    if (d_orders != nullptr && doorbell != nullptr && (d_wait_required == nullptr || *d_wait_required != 0u)) {
+        detail::put_promo_orders(doorbell, &doorbell->early_promo_seq, *d_req_seq_state, ok, /*early=*/true, d_orders);
     }
 }
 
@@ -3559,7 +3594,8 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     size_t    discard_act_lines = 0u,                 // number of interior 128B lines in act_fp8
     uintptr_t discard_sc_beg = 0u,                    // interior 128B-aligned dead act_sc base (0 = skip)
     size_t    discard_sc_lines = 0u,                  // number of interior 128B lines in act_sc
-    bool      early_w13 = false                       // rt_tp2_promote_w13_early_kernel ran for this layer
+    bool      early_w13 = false,                      // rt_tp2_promote_w13_early_kernel ran for this layer
+    const PromoOrders* __restrict__ d_orders = nullptr // written by rt_tp2_wait_cold_kernel for this request
 ) {
     const size_t global_tid    = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                                  static_cast<size_t>(threadIdx.x);
@@ -3587,41 +3623,22 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         return;
     }
 
-    // One thread of a block reads the words of the proxy for all of them, see `PromoOrders`.
-    __shared__ PromoOrders orders;
-    if (threadIdx.x == 0u) {
-        const uint64_t want = (d_req_seq_state != nullptr)
-            ? *d_req_seq_state
-            : detail::ld_acquire_sys_u64(&doorbell->req_seq);
-        const bool bad =
-            (d_fault_out != nullptr && detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) ||
-            (detail::ld_acquire_sys_u32(&doorbell->fault) != kTp2FaultNone);
-        uint32_t np = 0u;
-        if (!bad && detail::ld_acquire_sys_u64(&doorbell->out_promo_seq) == want) {
-            np = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
-        }
-        orders.target  = want;
-        orders.faulted = bad;
-        orders.n       = (np > ds41::tp2::kTp2DoorbellMaxPromotions) ? ds41::tp2::kTp2DoorbellMaxPromotions : np;
-        // `rt_tp2_promote_w13_early_kernel` ran before on this stream order and saw the same words, so it wrote the other half.
-        // Not read behind a fault: after a W13 timeout the proxy may still write this word.
-        orders.w13_written = !bad && early_w13 && detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == want;
-    }
-    detail::share_promo_orders(doorbell, orders);
-    const uint64_t target   = orders.target;
-    const bool     faulted  = orders.faulted;
-    const uint32_t n_promos = orders.n;
+    // `rt_tp2_wait_cold_kernel` has read the words of the proxy for all blocks, see `PromoOrders`.
+    const uint64_t target   = *d_req_seq_state;
+    const bool     faulted  = !detail::promo_orders_current(doorbell, d_req_seq_state, d_orders) || d_orders->faulted;
+    const uint32_t n_promos = faulted ? 0u : d_orders->n;
+    const auto     part     = early_w13 && d_orders->w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll;
 
     const bool scales_fit = detail::write_promotions_strided(
-        orders.records, n_promos, layer, copy_bytes, d_barrier_ctr != nullptr ? d_barrier_ctr + 1u : nullptr,
-        global_tid, global_stride, orders.w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll);
+        d_orders->records, n_promos, layer, copy_bytes, d_barrier_ctr != nullptr ? d_barrier_ctr + 1u : nullptr,
+        global_tid, global_stride, part);
     if (!scales_fit) {
         // Boot checked every expert of the file, so these bytes are not what the file held then.
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
     }
 
     // Discard dead intermediate SwiGLU FP8/scale scratch AFTER promotion copy completes and BEFORE
-    // grid barrier + `promo_done_seq` release (100% race-free for both grid_ctas=1 and grid_ctas=16).
+    // grid barrier + `promo_done_seq` release (100% race-free for any grid).
     discard_dead_scratch();
 
     __syncthreads();
@@ -3649,19 +3666,20 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         for (uint32_t i = 1u + threadIdx.x; i < kTp2PromoCtrWords; i += blockDim.x) d_barrier_ctr[i] = 0u;
     }
 
-    // A CTA that could not pack a scale row latched the fault before it arrived at the barrier. A CTA that found one of the
-    // two fault words set copied nothing. Both words are sticky, so the last CTA sees here what any other has seen.
+    // A CTA that could not pack a scale row latched the fault before it arrived at the barrier, and a fault may have come
+    // since the wait kernel looked. Both words are sticky, so the last CTA sees all of that here.
+    __shared__ bool sm_publish;
     if (threadIdx.x == 0u) {
-        orders.publish = !faulted && detail::ld_acquire_sys_u32(&doorbell->fault) == kTp2FaultNone &&
+        sm_publish = !faulted && detail::ld_acquire_sys_u32(&doorbell->fault) == kTp2FaultNone &&
             (d_fault_out == nullptr || detail::ld_acquire_sys_u32(d_fault_out) == kTp2FaultNone);
     }
     __syncthreads();
-    const bool publish = orders.publish;
+    const bool publish = sm_publish;
 
     // Publish promoted resident pointers (`hot_slot_ptrs`) ONLY when fault-free.
     if (publish && hot_slot_ptrs != nullptr) {
         for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < n_promos; i += static_cast<uint32_t>(blockDim.x)) {
-            const Tp2PromotionRecord& pr = orders.records[i];
+            const Tp2PromotionRecord& pr = d_orders->records[i];
             if (pr.layer == layer && pr.expert_id < kTp2NumExperts && pr.dst_resident_ptr != nullptr) {
                 if (hot_slot_ids != nullptr) hot_slot_ids[pr.expert_id] = pr.resident_slot_id;
                 detail::st_release_sys_ptr(hot_slot_ptrs + pr.expert_id, pr.dst_resident_ptr);
@@ -3714,25 +3732,14 @@ static __global__ void rt_tp2_promote_w13_early_kernel(
     Tp2DoorbellAbi* __restrict__ doorbell,
     const uint64_t* __restrict__ d_req_seq_state,
     const uint32_t* __restrict__ d_wait_required,
-    const uint32_t* __restrict__ d_fault_out,
+    const PromoOrders* __restrict__ d_orders, // written by rt_tp2_wait_cold_w13_kernel for this request
     uint32_t* __restrict__ d_barrier_ctr, // [kTp2PromoCtrWords], the promotion kernel resets the pool counters
     uint32_t layer,
     size_t copy_bytes
 ) {
-    if (*d_wait_required == 0u) return;
-    __shared__ PromoOrders orders;
-    if (threadIdx.x == 0u) {
-        uint32_t np = 0u;
-        if (detail::ld_acquire_sys_u32(d_fault_out) == kTp2FaultNone &&
-            detail::ld_acquire_sys_u32(&doorbell->fault) == kTp2FaultNone &&
-            detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == *d_req_seq_state) {
-            np = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
-        }
-        orders.n = np > ds41::tp2::kTp2DoorbellMaxPromotions ? ds41::tp2::kTp2DoorbellMaxPromotions : np;
-    }
-    detail::share_promo_orders(doorbell, orders);
+    if (*d_wait_required == 0u || !detail::promo_orders_current(doorbell, d_req_seq_state, d_orders)) return;
     if (!detail::write_promotions_strided(
-            orders.records, orders.n, layer, copy_bytes, d_barrier_ctr + 1u,
+            d_orders->records, d_orders->n, layer, copy_bytes, d_barrier_ctr + 1u,
             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
             ds41::tp2::SlotPart::kW13)) {
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
@@ -3920,11 +3927,13 @@ inline cudaError_t launch_tp2_wait_cold(
     uint32_t* d_ring_fault = nullptr,
     const uint8_t* const* cold_staging_ptrs = nullptr,
     const int32_t* d_cold_eids = nullptr,
-    const uint8_t** d_cold_active_ptrs = nullptr
+    const uint8_t** d_cold_active_ptrs = nullptr,
+    PromoOrders* d_orders = nullptr
 ) noexcept {
+    if (d_orders != nullptr && d_req_seq_state == nullptr) return cudaErrorInvalidValue;
     rt_tp2_wait_cold_kernel<<<1, 32, 0, stream>>>(
         doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault,
-        cold_staging_ptrs, d_cold_eids, d_cold_active_ptrs);
+        cold_staging_ptrs, d_cold_eids, d_cold_active_ptrs, d_orders);
     return cudaPeekAtLastError();
 }
 
@@ -3940,11 +3949,13 @@ inline cudaError_t launch_tp2_wait_cold_w13(
     uint32_t* d_ring_fault = nullptr,
     const uint8_t* const* cold_staging_ptrs = nullptr,
     const int32_t* d_cold_eids = nullptr,
-    const uint8_t** d_cold_active_ptrs = nullptr
+    const uint8_t** d_cold_active_ptrs = nullptr,
+    PromoOrders* d_orders = nullptr
 ) noexcept {
+    if (d_orders != nullptr && d_req_seq_state == nullptr) return cudaErrorInvalidValue;
     rt_tp2_wait_cold_w13_kernel<<<1, 32, 0, stream>>>(
         doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, max_spins, d_ring_fault,
-        cold_staging_ptrs, d_cold_eids, d_cold_active_ptrs);
+        cold_staging_ptrs, d_cold_eids, d_cold_active_ptrs, d_orders);
     return cudaPeekAtLastError();
 }
 
@@ -4402,10 +4413,11 @@ inline cudaError_t launch_tp2_decode_phase_b_cold(
 
 // Grid of rt_tp2_promote_w13_early_kernel. `grid_ctas == 0`: do not run it.
 struct Tp2EarlyPromote {
-    uint32_t* d_barrier_ctr = nullptr;
-    uint32_t  layer         = 0u;
-    size_t    copy_bytes    = 0u;
-    int       grid_ctas     = 0;
+    uint32_t*    d_barrier_ctr = nullptr;
+    uint32_t     layer         = 0u;
+    size_t       copy_bytes    = 0u;
+    int          grid_ctas     = 0;
+    PromoOrders* d_orders      = nullptr; // [1], also for the promotion kernel behind phase B
 };
 
 // Stage B W2: Role-Major W13 -> W2 Pipelined Phase B launcher (`-33%` cold-miss stall, 0-ULP bit-identical!):
@@ -4450,7 +4462,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     // Unlike the waits, the early promotion has no fallback for a missing word.
     if (early.grid_ctas > 0 && (doorbell == nullptr || d_req_seq_state == nullptr || d_wait_required == nullptr ||
-                                d_fault_out == nullptr || early.d_barrier_ctr == nullptr)) {
+                                d_fault_out == nullptr || early.d_barrier_ctr == nullptr || early.d_orders == nullptr)) {
         return cudaErrorInvalidValue;
     }
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
@@ -4461,7 +4473,8 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
 
     cudaError_t err = launch_tp2_wait_cold_w13(
         doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault,
-        use_dev_tbl ? d_cold_slot_ptrs : nullptr, d_cold_eids, d_cold_active_ptrs);
+        use_dev_tbl ? d_cold_slot_ptrs : nullptr, d_cold_eids, d_cold_active_ptrs,
+        early.grid_ctas > 0 ? early.d_orders : nullptr);
     if (err != cudaSuccess) return err;
 
     const bool use_w13_m32 = tp2_should_use_w1w3_m32(M, env_tp2_decode_w13_m32_enabled());
@@ -4508,7 +4521,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
 
     if (early.grid_ctas > 0) {
         rt_tp2_promote_w13_early_kernel<<<early.grid_ctas, 256, 0, stream>>>(
-            doorbell, d_req_seq_state, d_wait_required, d_fault_out, early.d_barrier_ctr, early.layer, early.copy_bytes);
+            doorbell, d_req_seq_state, d_wait_required, early.d_orders, early.d_barrier_ctr, early.layer, early.copy_bytes);
         err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }
@@ -4517,7 +4530,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
     // pointers, so skip redundant C2C pointer re-reads on the Role-1 W2 completion wait.
     err = launch_tp2_wait_cold(
         doorbell, d_req_seq_state, d_wait_required, d_num_cold, d_fault_out, stream, max_spins, d_ring_fault,
-        nullptr, nullptr, nullptr);
+        nullptr, nullptr, nullptr, early.d_orders);
     if (err != cudaSuccess) return err;
 
     if (strips) {
@@ -4630,8 +4643,10 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
     size_t discard_act_bytes = 0u,
     void* discard_sc_ptr = nullptr,
     size_t discard_sc_bytes = 0u,
-    bool early_w13 = false
+    bool early_w13 = false,
+    const PromoOrders* d_orders = nullptr
 ) noexcept {
+    if (doorbell != nullptr && (d_req_seq_state == nullptr || d_orders == nullptr)) return cudaErrorInvalidValue;
     ds41::ptx_l2::AlignedDiscardRange act_r{};
     ds41::ptx_l2::AlignedDiscardRange sc_r{};
     if (ds41::ptx_l2::env_l2_discard_enabled()) {
@@ -4651,7 +4666,7 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
         layer, copy_bytes, hot_slot_ids, cold_staging_slots,
         d_cold_eids, d_num_cold,
         act_r.begin_addr, act_r.num_lines,
-        sc_r.begin_addr, sc_r.num_lines, early_w13);
+        sc_r.begin_addr, sc_r.num_lines, early_w13, d_orders);
     return cudaPeekAtLastError();
 }
 
