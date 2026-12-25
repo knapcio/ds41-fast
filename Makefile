@@ -1827,8 +1827,12 @@ $(BUILD)/test_tp2_prefill_waves_gpu_1152 $(BUILD)/test_tp2_prefill_waves_gpu_230
 $(BUILD)/bench_tp1_super_csr_gpu: tests/bench_tp1_super_csr_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh include/ds41_tp2_prefill_tma.cuh include/ds41_tp2_prefill_tma.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_l2reuse.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
 
-.PHONY: test-tp2-prefill-waves-gpu
-test-tp2-prefill-waves-gpu: $(BUILD)/test_tp2_prefill_waves_gpu_1152 $(BUILD)/test_tp2_prefill_waves_gpu_2304
+.PHONY: test-tp2-prefill-waves-gpu check-tp2-prefill-waves-sass
+# The W2 kernel of DS41_TP2_PREFILL_W2_HINTS, see check-decode-evict-first-sass.
+check-tp2-prefill-waves-sass: $(BUILD)/test_tp2_prefill_waves_gpu_1152
+	$(dir $(firstword $(NVCC)))cuobjdump -sass $< | awk -f tests/check_ldgsts.awk
+
+test-tp2-prefill-waves-gpu: check-tp2-prefill-waves-sass $(BUILD)/test_tp2_prefill_waves_gpu_1152 $(BUILD)/test_tp2_prefill_waves_gpu_2304
 	./$(BUILD)/test_tp2_prefill_waves_gpu_1152
 	./$(BUILD)/test_tp2_prefill_waves_gpu_2304
 

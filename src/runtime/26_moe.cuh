@@ -2989,10 +2989,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         const uint32_t* const* const s2_offs = one_w2 ? nullptr : lw.experts.d_s2_offs;
                         auto launch_p24a = [&](auto discard, auto fused, auto fresh, auto inter_w) {
                             constexpr bool kFused = decltype(fused)::value;
-                            auto run = [&](auto tx, auto one_fence) {
+                            auto run = [&](auto tx, auto one_fence, auto... hints) { // a third argument: with L2 hints
                                 rt_prefill_moe_w2_p24a_kernel<decltype(discard)::value, kFused, false, false, decltype(tx),
                                                              decltype(fresh)::value, decltype(one_fence)::value, false,
-                                                             decltype(inter_w)::value>
+                                                             decltype(inter_w)::value, sizeof...(hints) != 0>
                                     <<<band_sm, 512, 65536, stream_>>>(
                                     d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
                                     d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
@@ -3008,6 +3008,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 if (sp_cyclic4) return run(P24aCyclic3Tx{}, std::false_type{});
                             }
                             if constexpr (!decltype(fresh)::value) { // the variant that the ping-pong loop uses
+                                if constexpr (tp2_w2_hints_v<decltype(discard)::value, kFused, false, decltype(inter_w)::value>) {
+                                    if (one_w2 && tp2_w2_hints_) return run(P24aRawTx{}, std::true_type{}, std::true_type{});
+                                }
                                 if (one_w2 && tp2_w2_one_fence_) return run(P24aRawTx{}, std::true_type{});
                             }
                             run(P24aRawTx{}, std::false_type{});

@@ -102,6 +102,16 @@ inline cudaError_t init_tp2_wave_w2(int inter) {
     });
 }
 
+// DS41_TP2_PREFILL_W2_HINTS exists for the one form of the single W2 pass that the runtime uses by default: two nodes,
+// the shared expert in the bands, one fence. Any other form runs without hints.
+template <bool DISCARD, bool FUSED, bool FRESH, int I>
+inline constexpr bool tp2_w2_hints_v = DISCARD && FUSED && !FRESH && I == ds41::tp2_prefill_tma::kInter;
+inline cudaError_t init_tp2_w2_hints() {
+    return cudaFuncSetAttribute(
+        rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, true, false, ds41::tp2_prefill_tma::kInter, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+}
+
 // The same for W1/W3 and W2 of a joined launch.
 inline cudaError_t init_tp2_join_kernels(int inter) {
     const cudaError_t err = ds41::prefill_w1w3_p24d::init_prefill_w1w3_joined_kernel_attributes();

@@ -1022,6 +1022,9 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     const auto raw = nvme_spec().blob_offsets();
     if (init_tp2_wave_w2(I) != cudaSuccess) return off("the W2 wave kernels have no shared memory");
     tp2_w2_one_fence_ = ds41::prefill_p24a::env_w2_one_fence();
+    tp2_w2_hints_ = ds41::tp2_one_w2::env_hints() && tp2_w2_one_fence_ && I == tma::kInter;
+    if (tp2_w2_hints_ && init_tp2_w2_hints() != cudaSuccess) return off("the W2 kernel with hints has no shared memory");
+    if (tp2_w2_hints_) std::fprintf(stderr, "[ds41_tp2] rank=%d the single W2 pass gives L2 hints\n", weights_->rank());
     tma::SlotIndex& index = tp2_pf_slot_index_;
     index.clear(raw);
     bool ok = true;

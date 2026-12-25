@@ -46,6 +46,13 @@ inline int env_min_rows() noexcept {
     return v;
 }
 
+// DS41_TP2_PREFILL_W2_HINTS: 1 = this pass tells the L2 cache which weights and activations nobody reads again, 0 = not.
+inline constexpr bool parse_hints(const char* raw) noexcept { return raw && raw[0] == '1' && raw[1] == '\0'; }
+inline bool env_hints() noexcept {
+    static const bool v = parse_hints(std::getenv("DS41_TP2_PREFILL_W2_HINTS"));
+    return v;
+}
+
 // The part of an expert that W2 reads. It is one block in both slot layouts: [W2, S2] of a raw slot and
 // [S2, wide rows, W2] of a compact one. The distance from S2 to its wide rows stays the same.
 struct W2Part {
