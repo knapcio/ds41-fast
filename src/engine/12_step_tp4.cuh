@@ -1019,6 +1019,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     }
 
     for (const auto& grp : pf_groups) {
+        if (!ds41::prefill_group_may_start(slice.active())) break;
         // Tokens ready before this group runs (exact prefix hits, earlier groups' first tokens).
         publish_early_locked(engine, produced);
         if (!grp.is_batched) {
