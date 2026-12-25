@@ -847,6 +847,10 @@ inline bool nvme_kv_apply_restore_locked(
             }
             return true;
         }, &err);
+    if (t.reader.dead() && err != "reader is off") {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a read did not end within DS41_NVME_KV_DEADLINE_MS=%lld: nothing is read from this file until the next start\n",
+                     engine->cfg.rank, static_cast<long long>(t.cfg.deadline_ms));
+    }
     const bool synced = cudaStreamSynchronize(rs) == cudaSuccess; // also before a rollback frees the pages
     if (!synced) mark_sync_failed();
     if (!ok || !synced) return fail(ok ? "device copy" : err);

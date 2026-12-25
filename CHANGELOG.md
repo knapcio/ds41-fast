@@ -118,6 +118,11 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 - **Pauses during decode when `DS41_PEERS` is a Wi-Fi network (two to four Sparks):** every 10&nbsp;s rank 0 asked the other ranks over TCP whether their memory runs low, and the step waited for the answers. A lost packet cost 0.3 to 1.4&nbsp;s. While a request runs, the question now goes over the cables. v0.18.0 has the same pauses.
 - **Wrong prompt `logprobs` from 129 to 192 tokens (issue [#63](https://github.com/knapcio/ds41-fast/issues/63), reported by `@FedotCompot`):** `/v1/completions` with `echo` and `logprobs` returned wrong values that changed from call to call when a prompt, or the last chunk of a longer one, had 129 to 192 tokens. Two GPU streams raced for the compressed KV. Prompts up to 192 tokens are now scored with the prompt kernels, so the values no longer jump between 192 and 193 tokens; those for up to 128 tokens change slightly. Generated answers were not affected.
 - The server now appends to its log. Before, it could write over the `WATCHDOG_KILL` line, which says that the watchdog stopped the server because memory ran low.
+- **Front end (found and reported by Christopher Owen):** numbers and tools in a prompt are written exactly as DeepSeek's own encoder writes them, also floats halfway between two shortest texts and `tools` in a developer message. A `tool_choice` object without `type` now works. `/metrics` counts refused checkpoints of prompts with images as `reason="other"`. The server refuses to start without `--tokenizer` unless `--allow-scaffold` is given.
+- **Start of the cluster (two to four Sparks, found and reported by Christopher Owen / `@christopherowen`):**
+  - A foreign or silent connection to a port of `DS41_PEERS` no longer blocks or breaks the start. The port stays open until the right rank has greeted, and every wait has a limit and says in the log which rank it is waiting for.
+  - All ranks use the smallest prompt chunk that fits any of them. Before, each one chose its size from its own free memory, and the start failed if two differed.
+  - A rank pack with other weights than those of the other ranks is refused, also where only the weights differ that every rank keeps whole.
 
 ### Diagnostics
 

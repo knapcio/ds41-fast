@@ -36,7 +36,7 @@ scripts/cluster_start.sh --config cluster.conf --no-vision
 If you run `ds41-serve` directly, pass `--no-vision` on **all four ranks** to disable it (or omit it to keep Vision on):
 
 ```bash
-ds41-serve --lib libds41_fast.so --rank 0 --world-size 4 --pack rank0.ds41 --no-vision ...
+ds41-serve --lib libds41_fast.so --rank 0 --world-size 4 --pack rank0.ds41 --tokenizer tokenizer.json --no-vision ...
 ```
 
 When Vision is enabled, at startup:

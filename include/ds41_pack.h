@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
+#include <string_view>
 
 namespace ds41::pack {
 
@@ -80,6 +82,28 @@ struct TensorEntry {
 };
 static_assert(sizeof(TensorEntry) == 232, "TensorEntry layout mismatch");
 #pragma pack(pop)
+
+// Digest of the norms, mHC weights and routers, which every rank has in full, from their SHA-256 in the table. Packs
+// of other weights differ here, also if the index and the number of tensors are the same. attn_sink is in the same
+// section, but the packer can split it (--shard-attn-decoder). The order of the table doesn't matter.
+inline uint64_t replicated_weights_digest(const TensorEntry* entries, size_t n) noexcept {
+    uint64_t sum = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const TensorEntry& e = entries[i];
+        const std::string_view name(e.name, ::strnlen(e.name, sizeof(e.name)));
+        const bool replicated = name == "norm.weight" ||
+                                (e.section == SEC_MHC_NORMS && name.find(".attn_sink") == std::string_view::npos);
+        if (!replicated) continue;
+        uint64_t h = 14695981039346656037ULL;
+        const auto add = [&h](const void* data, size_t len) {
+            for (size_t b = 0u; b < len; ++b) h = (h ^ static_cast<const uint8_t*>(data)[b]) * 1099511628211ULL;
+        };
+        add(name.data(), name.size());
+        add(e.sha256, sizeof(e.sha256));
+        sum += h;
+    }
+    return sum;
+}
 
 // ============================================================================
 // Exact Hybrid 1-bit / 2-bit / Raw UE8M0 Scale Coding

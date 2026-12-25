@@ -309,7 +309,8 @@ WIRING = (
     (MESH, "ds41::comm::ring3_parse_verbs(verbs_csv, tp3_switched, ring3_cabling, verbs_err)", 1),
     (MESH, "ds41::comm::ring3_cable(ring3_cabling, rank, peer_r)", 1),
     (MESH, ": tp3_switched       ? CtrlTransport::Tp3Switched : CtrlTransport::Roce;", 1),
-    (MESH, "expected_magic = ctrl_handshake_magic(transport);", 2),
+    (MESH, "expected_magic = ctrl_handshake_magic(transport);", 1),
+    (MESH, "same_settings(", 2),  # the greeting of a worker, and the answer of rank 0
 )
 
 

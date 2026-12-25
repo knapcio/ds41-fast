@@ -114,7 +114,7 @@ Or pass flags directly to `ds41-serve` on each rank:
 ```bash
 ds41-serve --lib /path/to/libds41_fast.so \
   --rank 0 --world-size 4 \
-  --pack /path/to/rank0.ds41 \
+  --pack /path/to/rank0.ds41 --tokenizer /path/to/tokenizer.json \
   --peers ... --verbs ... \
   --glp /path/to/vector.gguf \
   --glp-alpha 0.65
@@ -134,7 +134,7 @@ scripts/cluster_start.sh --config cluster.conf \
 # Direct ds41-serve on rank 0 (workers only need --glp / --glp-alpha)
 ds41-serve --lib /path/to/libds41_fast.so \
   --rank 0 --world-size 4 \
-  --pack /path/to/rank0.ds41 \
+  --pack /path/to/rank0.ds41 --tokenizer /path/to/tokenizer.json \
   --peers ... --verbs ... \
   --glp /path/to/vector.gguf \
   --glp-alpha 1.0 \
