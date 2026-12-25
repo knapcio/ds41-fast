@@ -170,6 +170,14 @@ Measured on three NVIDIA DGX Sparks in a switchless 200G RoCE ring (`v0.16.0`, b
 | Warm replay TTFT (8K–256K) | **0.004–0.010&nbsp;s** (`646.5×` speedup) |
 | 2-hop needles (16K–128K) &amp; NLL | **24/24** (`64.29&nbsp;s`) · short `1.29592` / 32K `0.55450` (`0` non-finite) |
 
+### `speedbench` and `sparkDash` (`v0.19.0`)
+
+| Suite | Result |
+| :--- | :--- |
+| **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **87.1&nbsp;tok/s** geomean (`88.0` median, **144.4&nbsp;ms** TTFT): agentic `103.6`, code `99.8`, structured `96.9`, longctx `88.7`, prose `73.9`, multilingual `73.1`&nbsp;tok/s |
+| **`sparkDash` concurrent decode** | C1 `69.9` · C4 `122.8` · C8 `163.6`&nbsp;tok/s |
+| **`sparkDash` cold prefill**, tokens / TTFT | 32K `13,790` · 64K `14,449` · 128K `14,472` · 256K `14,503`&nbsp;tok/s (net of 124.4&nbsp;ms: `14,551` · `14,856` · `14,674` · `14,604`) |
+
 ### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.16.0`)
 
 | Suite | Result |

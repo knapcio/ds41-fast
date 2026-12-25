@@ -52,7 +52,7 @@ A good cable gives about the same [rates as in the ring guide](switchless-ring.m
 
 ## Pack the model
 
-[Build the engine](running.md#1-build-on-gb10) on rank 0 first. Then run this at the root of the repository, in the same Python environment:
+[Clone the repository and build the engine](running.md#from-hugging-face-to-the-first-request) on rank 0 first. The speeds [below](#results) need the [CUDA 13.5.79 build](running.md#optional-side-by-side-cuda-13579-build-ptx-9192). Then run this at the root of the repository, in the same Python environment:
 
 ```bash
 REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
@@ -87,7 +87,7 @@ rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} spark-02:ds41-run/
 
 This comparison matters, because the start does not check the weights in `rank<r>.experts.bin` (`DS41_VERIFY_EXPERTS_SHA256=1` does it). Rank 0 needs the same [ten files](one-and-two-sparks-details.md#files-of-a-pack) with `rank0` in their names. Afterwards you can delete the files of rank 1 there.
 
-Optional check of the memory, the MTU, the link and the pack, on each Spark with its own rank and the two network interfaces of the cable:
+Optional check of the memory, the MTU, the link and the pack, on each Spark with its own rank and the two network interfaces of the cable (copy `scripts/fleet-doctor.py` to the second Spark):
 
 ```bash
 python3 scripts/fleet-doctor.py --world-size 2 --rank 0 --pack-dir "$HOME/models/ds41-pack-tp2" \
@@ -122,7 +122,7 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3                  # device:GID index
 - **`DS41_HOSTS`** are SSH names. The Spark that you start from needs SSH without a password to both, also to itself.
 - **`DS41_PEERS`** is for the handshake and control messages. Use the addresses of the cable, or those of the management network. The model data always goes over the devices in `DS41_VERBS`.
 
-A start takes 75&nbsp;s. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+A start takes 75&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
 The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 spark-01`.
 
