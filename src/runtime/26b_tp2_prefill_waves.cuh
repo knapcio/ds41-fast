@@ -267,6 +267,31 @@ bool Ds41Tp4Runtime::tp2_join_chunks(const Tp2PrefillChunk* chunks, int n_chunks
     return true;
 }
 
+// Copies the cold experts of a joined wave that many rows use to the borrowed slots, and points `cold` at the copies. The
+// reads of the wave are complete, and stream_ runs the copies in front of the kernels of this wave and behind those of
+// the wave before, so all waves use the same slots. The bank slot stays taken until the wave is over, as without a copy.
+bool Ds41Tp4Runtime::tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int bank,
+                                   std::array<const uint8_t*, kNumRoutedExperts>& cold, std::string* err_out) {
+    std::array<int, kNumRoutedExperts> rows{};
+    for (int i = 0; i < tp2_join_.n_act; ++i) {
+        const auto at = static_cast<size_t>(i);
+        rows[static_cast<size_t>(tp2_join_.active_exp[at])] = tp2_join_.expert_offs[at + 1] - tp2_join_.expert_offs[at];
+    }
+    uint16_t eids[kNumRoutedExperts];
+    const int n = ds41::tp2_prefill_tma::plan_copies(cold_eids, rows, static_cast<int>(tp2_copy_refs_.size()), eids);
+    uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // every launch of the wave clears it again
+    for (int i = 0; i < n; ++i) {
+        uint8_t* const to = tp2_copy_refs_[static_cast<size_t>(i)];
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
+                            to, cold[eids[i]], static_cast<size_t>(tp2_pool_backing_.slot_bytes), d_pool_used,
+                            tp2_gpu_fault_dev_, sm_count_, stream_), "tp2 wave copy cold", err_out)) {
+            return false;
+        }
+        cold[eids[i]] = to;
+    }
+    return true;
+}
+
 // Uploads the tables of one wave. The event of the bank covers the last use of its pinned tables.
 bool Ds41Tp4Runtime::tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar,
                                    std::string* err_out) {
@@ -807,6 +832,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             for (const uint16_t e : wave.active_cold_eids) {
                 cold[e] = cold_slot(bank, e);
             }
+            if (joined && !tp2_copy_refs_.empty() && !tp2_copy_cold(wave.active_cold_eids, bank, cold, err_out)) return false;
             if (!wl::build_wave_effective_ptrs(wave, nvme_spec().blob_offsets(), tp2_slot_table_host_->hot_slot_ptrs[layer],
                                                cold.data(), tables)) {
                 return fail("TP=2 wave sweep: an active expert has no slot");

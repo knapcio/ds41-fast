@@ -348,7 +348,7 @@ public:
         CHECK(tp2_cache_dir_.init(cfg));
         for (int l = 0; l < kNumLayers; ++l) {
             // Every layer has an address. Only the lenders are ever made accessible.
-            tp2_resident_cuda_ptrs_[size_t(l)] = map_slots(l);
+            tp2_resident_cuda_ptrs_[size_t(l)] = tp2_pool_backing_.resident_layer_bases[size_t(l)] = map_slots(l);
             LayerWeights w{};
             layers_.push_back(w);
         }
@@ -660,6 +660,13 @@ public:
             return false;
         }
         ++sweeps[size_t(layer)];
+        // The copies of cold experts may fill the slots lent for them. Slots that are not lent fault, and a write into a
+        // frame changes the result.
+        CHECK(tp2_copy_refs_.empty() || (layer < tp1_lm::kEncoderLayers && tp2_copy_refs_.size() == size_t(tp2_copy_slots_)));
+        for (uint8_t* const to : tp2_copy_refs_) {
+            enqueue(stream_, [=] { for (size_t at = 0; at < kSlot; at += 4096u) std::memset(to + at, 0xA5, 4096u); });
+            ++copy_writes;
+        }
         std::array<bool, kNumRoutedExperts> resident{}, active{};
         const auto& dir = tp2_cache_dir_.layer(uint32_t(layer));
         for (int e = 0; e < kNumRoutedExperts; ++e) resident[size_t(e)] = dir.is_resident(uint16_t(e));
@@ -883,6 +890,9 @@ public:
     int               tp1_lm_layer_ = 0;
     int               tp1_lm_subs_;
     uint64_t          tp1_lm_fallbacks_ = 0;
+    int                   tp2_copy_slots_ = 0; // DS41_PREFILL_COPY_COLD
+    std::vector<uint8_t*> tp2_copy_refs_;
+    int                   copy_writes = 0;
 
 private:
     std::vector<std::pair<void*, size_t>> buffers_;
@@ -1098,6 +1108,30 @@ void test_loan_plan() {
             check(lm::plan_largest_loan(8, 16384, slot, n), 8, 16384, slot, n);
         }
     }
+    // DS41_PREFILL_COPY_COLD: whole slots behind the frames of a layer, and no more than the layers can lend.
+    for (const uint32_t cap : {80u, 100u, 126u}) for (const uint32_t want : {1u, 16u, 48u}) for (const int chunks : {2, 4}) {
+        std::array<uint32_t, ds41::kNumLayers> n{};
+        for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) n[size_t(l)] = lm::lendable_slots(cap, 0u);
+        const lm::Loan plain = lm::plan_largest_loan(chunks, 16384, 18100224u, n);
+        lm::Loan more = plain;
+        const uint32_t added = lm::add_whole_slots(more, want, n);
+        uint32_t whole = 0u, room = 0u;
+        for (size_t l = 0; l < n.size(); ++l) {
+            CHECK(more.slots[l] == plain.slots[l] + more.whole[l] && more.slots[l] <= n[l] && plain.whole[l] == 0u);
+            CHECK(more.whole[l] == 0u || plain.slots[l] > 0u || int(l) >= lm::kFirstLender);
+            for (const auto& frame : more.at) for (const lm::Place& p : frame) CHECK(p.layer != int(l) || p.offset < plain.slots[l] * 18100224u);
+            whole += more.whole[l];
+            if (plain.slots[l] > 0u || int(l) >= lm::kFirstLender) room += n[l] - plain.slots[l];
+        }
+        CHECK(more.frames >= 2 && added == whole && added == std::min(want, room) && more.rows == plain.rows);
+    }
+    {
+        lm::Loan none;
+        CHECK(lm::add_whole_slots(none, 24u, lendable) == 0u && none.total_slots() == 0u); // no frames, no loan
+    }
+    CHECK(lm::copy_slots(1, nullptr) == 0 && lm::copy_slots(1, "0") == 0 && lm::copy_slots(1, "1") == lm::kCopySlots);
+    CHECK(lm::copy_slots(1, "12") == 12 && lm::copy_slots(1, "900") == lm::kMaxCopySlots && lm::copy_slots(1, "-3") == 0);
+    CHECK(lm::copy_slots(2, "1") == 0 && lm::copy_slots(4, "24") == 0);
     CHECK(lm::engram_ahead(nullptr) == 0 && lm::engram_ahead("1") == 1 && lm::engram_ahead("2") == 2 && lm::engram_ahead("7") == 2);
     for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) tight[size_t(l)] = 65u;
     for (const int frames : {2, 4, 8}) {
@@ -1242,7 +1276,7 @@ struct Result {
     std::vector<uint32_t>  sampled;
     std::array<int, ds41::kNumLayers> sweeps{}, cold_reads{};
     uint64_t fallbacks = 0;
-    int      loans = 0, wasted = 0, one_passes = 0, directs = 0;
+    int      loans = 0, wasted = 0, one_passes = 0, directs = 0, copy_writes = 0;
 };
 
 int32_t token_at(int pos) { return int32_t(mix(uint32_t(pos), 4242u) >> 8); }
@@ -1313,7 +1347,7 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
         // The host arrays die here, whatever the stream still has to do.
         for (auto* v : {&slots, &tokens, &pos}) std::fill(v->begin(), v->end(), -1);
         for (int l = 0; l < ds41::kNumLayers; ++l) CHECK(rt.lends(l) == 0u);
-        CHECK(!rt.forward_is_prefill_ && rt.inline_win_p0_ == -1 && rt.tp1_lm_frame_ == nullptr);
+        CHECK(!rt.forward_is_prefill_ && rt.inline_win_p0_ == -1 && rt.tp1_lm_frame_ == nullptr && rt.tp2_copy_refs_.empty());
         if (rt.tp2_proxy_.loans > loans && !series) wanted += ds41::kNumEngramLayers * g.count; // the group shared its sweeps
         CHECK(prefetched == wanted);
         at += M;
@@ -1328,6 +1362,7 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
     r.fallbacks = rt.tp1_lm_fallbacks_;
     r.loans     = rt.tp2_proxy_.loans;
     r.wasted    = rt.wasted_prestreams;
+    r.copy_writes = rt.copy_writes;
     r.one_passes = rt.one_passes;
     r.directs    = rt.directs;
     CHECK(!rt.tp1_lm_one_pass_);
@@ -1368,6 +1403,9 @@ void test_bits(int ranks) {
         if (ranks == 1) {
             const Result ahead = run(c.from, c.total, c.subs, {}, 0, nullptr, /*series=*/true);
             CHECK(ahead.sampled == on.sampled && ahead.kv == on.kv && ahead.loans == on.loans && ahead.fallbacks == 0u);
+            const Result copy = run(c.from, c.total, c.subs, [](Runtime& rt) { rt.tp2_copy_slots_ = 24; }, 0, nullptr, true);
+            CHECK(copy.sampled == on.sampled && copy.kv == on.kv && copy.loans == on.loans && copy.fallbacks == 0u);
+            CHECK(on.copy_writes == 0 && copy.copy_writes == 24 * lm::kEncoderLayers * copy.loans);
         }
         CHECK(off.sampled.size() == 1u && off.sampled == on.sampled);
         CHECK(off.kv == on.kv);
@@ -1530,10 +1568,12 @@ void test_failures() {
     for (int layer : {0, 7, 19}) {
         Runtime rt(4);
         rt.fail_at_layer = layer;
+        rt.tp2_copy_slots_ = 24;
         std::string err;
         CHECK(!rt.forward_tokens_tp1_layer_major(slots.data(), pos.data(), pos.data(), g, nullptr, &out, &err, uint32_t(M)));
         CHECK(err == "injected" && rt.kv_pool_.resets == 1 && rt.sink_.slot_fault[0] == rt.fault_seq_ && rt.fault_seq_ > 0u);
         for (int l = 0; l < ds41::kNumLayers; ++l) CHECK(rt.lends(l) == 0u);
+        CHECK(rt.tp2_copy_refs_.empty() && rt.copy_writes == 24 * layer);
         CHECK(rt.main_.work.empty() && !rt.prestream_valid && !rt.quarantined);
         // The next prefill refuses to start.
         CHECK(!rt.forward_tokens_tp1_layer_major(slots.data(), pos.data(), pos.data(), g, nullptr, &out, &err, uint32_t(M)));
@@ -1541,10 +1581,11 @@ void test_failures() {
     // The GPU cannot be waited for: the slots stay out of the cache, and the runtime does not free anything.
     {
         Runtime rt(4);
+        rt.tp2_copy_slots_ = 24;
         std::string err;
         rt.engram_.stall_pass = [&](const int32_t*, int, bool) { rt.main_.broken = true; };
         CHECK(!rt.forward_tokens_tp1_layer_major(slots.data(), pos.data(), pos.data(), g, nullptr, &out, &err, uint32_t(M)));
-        CHECK(rt.quarantined && rt.nvme_faulted && rt.lends(39) > 0u);
+        CHECK(rt.quarantined && rt.nvme_faulted && rt.lends(39) > 0u && rt.tp2_copy_refs_.empty());
         rt.main_.work.clear();
     }
     // Bad arguments stop before anything runs.
