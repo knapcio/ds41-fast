@@ -109,11 +109,18 @@ inline uint32_t count_slots(const std::vector<Region>& regions) noexcept {
 }
 
 // The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Bit 1: it
-// measures its slot budget (DS41_TP2_AVG_CAP=auto). Then how many loan slots the rank has if they are compact, and if they
-// are raw.
-inline constexpr uint64_t kVoteAutoCap = 2ULL;
-inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw, bool auto_cap = false) noexcept {
-    return (compact ? 1ULL : 0ULL) | (auto_cap ? kVoteAutoCap : 0ULL) | uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
+// measures its slot budget (DS41_TP2_AVG_CAP=auto). Bit 2: it has room for the large prefill banks of two nodes. Then how
+// many loan slots the rank has if they are compact, and if they are raw.
+inline constexpr uint64_t kVoteAutoCap    = 2ULL;
+inline constexpr uint64_t kVoteLargeBanks = 4ULL;
+inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw, bool auto_cap = false, bool large_banks = false) noexcept {
+    return (compact ? 1ULL : 0ULL) | (auto_cap ? kVoteAutoCap : 0ULL) | (large_banks ? kVoteLargeBanks : 0ULL) |
+           uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
+}
+
+// The ranks compare the size of their banks at the start, so the default is the large one only if all of them have room.
+inline bool large_banks_agreed(int world_size, const uint64_t* votes) noexcept {
+    return votes != nullptr && std::all_of(votes, votes + world_size, [](uint64_t v) { return (v & kVoteLargeBanks) != 0ULL; });
 }
 
 // With `auto` the ranks exchange their budgets next, so all of them have to do it or none.

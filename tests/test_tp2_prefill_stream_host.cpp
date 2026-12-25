@@ -461,7 +461,17 @@ void waves_cover_every_expert() {
 }
 } // namespace
 
+// Larger banks read further ahead, in waves of the same size.
+static void large_banks_keep_the_wave_sizes() {
+    const auto is = [](int bank_slots, uint32_t full, uint32_t idle) {
+        const StreamWaveRule r = wl::stream_wave_rule(bank_slots);
+        return r.full == full && r.idle == idle;
+    };
+    CHECK(is(1, 1u, 1u) && is(24, 18u, 4u) && is(40, 30u, 8u) && is(80, 30u, 8u) && is(112, 30u, 8u));
+}
+
 int main() {
+    large_banks_keep_the_wave_sizes();
     waves_cover_every_expert();
     a_split_chunk_has_every_row_once();
     a_step_behind_the_reduce_scatter_takes_summed_rows_once();

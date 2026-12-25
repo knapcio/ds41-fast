@@ -2396,14 +2396,16 @@ bool Ds41Tp4Runtime::init_tp2_display_carveout(int cuda_device) noexcept {
 // Chooses the resident slot layout. A compact experts file has compact slots, always. With a raw file, compact slots
 // (`DS41_TP2_COMPACT_SLOTS`, default on) need Mode A and scales that fit for every expert. Two ranks must choose the
 // same one: the slot size sets the layer caps, and the two residency directories run in lockstep. The same vote gives the
-// number of loan slots of every rank (DS41_TP2_WS_LOAN).
-bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, std::string* err_out) {
+// number of loan slots of every rank (DS41_TP2_WS_LOAN) and says whether two nodes start with large prefill banks.
+bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks,
+                                               std::string* err_out) {
     const auto  t0 = std::chrono::steady_clock::now();
     std::string why;
     uint64_t    local_ok  = 0ULL;
     uint32_t    pool_used = 0u; // wide-row pool bytes of the expert that needs most
-    out_compact = false;
-    out_loan    = 0u;
+    out_compact     = false;
+    out_loan        = 0u;
+    out_large_banks = false;
     const auto layout       = ds41::tp2::compact_slot_layout(nvme_spec().blob_offsets());
     const bool compact_file = (tp2_expb_index_.hdr.flags & ds41::tp2::kExpbFlagCompact) != 0u;
     if (compact_file) {
@@ -2421,8 +2423,10 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     const auto loan_slots = [&](uint64_t stride) { // the pool of Mode A alone can hold slots in other memory
         return is_mode_a ? ds41::tp2_ws::count_slots(ds41::tp2_ws::cut_slots(tp2_ws_tails_, stride)) : 0u;
     };
-    const uint64_t own_vote = ds41::tp2_ws::slot_vote(local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes),
-                                                      tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP")));
+    const bool auto_cap = tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP"));
+    const uint64_t own_vote = ds41::tp2_ws::slot_vote(
+        local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes), auto_cap,
+        tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64()));
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
     if (can_vote && !comm_.allgather_host_small(&own_vote, votes.data(), sizeof(uint64_t), comm_seq_++)) {
@@ -2436,6 +2440,7 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     }
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
+    out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), all);
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }
@@ -2551,7 +2556,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     bool compact_slots = false;
     uint32_t ws_loan_slots = 0u;
-    if (!resolve_tp2_compact_slots(is_mode_a, compact_slots, ws_loan_slots, err_out)) {
+    bool large_banks = false;
+    if (!resolve_tp2_compact_slots(is_mode_a, compact_slots, ws_loan_slots, large_banks, err_out)) {
         return false;
     }
     // Before the budget: tp2_sweep_max_rows() depends on them. The layer-major encoder and the shared pass borrow their
@@ -2563,7 +2569,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
         tp2_pool_mode_, std::getenv("DS41_TP2_STAGING_SLOTS"), weights_->world_size());
     tp2_prefill_own_slots_ = tp2_stage_a::resolve_tp2_prefill_bank_slots(
-        std::getenv("DS41_TP2_PREFILL_BANK_SLOTS"), tp2_stage_a::kDefaultModeBPrefillBankSlots,
+        std::getenv("DS41_TP2_PREFILL_BANK_SLOTS"),
+        large_banks ? tp2_stage_a::kTwoNodePrefillBankSlots : tp2_stage_a::kDefaultModeBPrefillBankSlots,
         tp2_expb_index_.hdr.blob_stride_bytes);
     // Only mode A has a staging ring worth sharing. Mode B reads misses into their resident slots.
     const auto pf_banks = ds41::tp2::plan_prefill_banks(
