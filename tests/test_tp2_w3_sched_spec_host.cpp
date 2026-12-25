@@ -206,7 +206,7 @@ void test_knapsack_k_allocator() {
             double e_u = 0.0;
             for (const auto& s : c4) e_u += KnapsackKAllocator::stream_expected_emit(s, uk);
             const double sms = KnapsackKAllocator::ver_ms_at(m_u, 4u, 0.04, gov.knapsack_physics()) +
-                               KnapsackKAllocator::draft_ms_at(uk > 0u ? 4u : 0u, uk);
+                               gov.knapsack_physics().price.draft_ms(uk > 0u ? 4u : 0u, uk);
             best_uniform_tps = std::max(best_uniform_tps, 1000.0 * e_u / sms);
         }
         std::printf("  C4 het (p_cold=4%%): knapsack=[%u,%u,%u,%u] M=%u %.1f tok/s vs best_uniform=%.1f tok/s (+%.1f%%)\n",
@@ -254,7 +254,7 @@ void test_knapsack_k_allocator() {
                 if (uk > 0u) ++n_neural;
             }
             const double sms = KnapsackKAllocator::ver_ms_at(m_u, 8u, 0.025, gov.knapsack_physics()) +
-                               KnapsackKAllocator::draft_ms_at(n_neural, uk);
+                               gov.knapsack_physics().price.draft_ms(n_neural, uk);
             best_uniform_tps = std::max(best_uniform_tps, 1000.0 * e_u / sms);
         }
         std::printf("  C8 het (p_cold=2.5%%): knapsack=[%u,%u,%u,%u,%u,%u,%u,%u] M=%u %.1f tok/s vs best_uniform=%.1f tok/s (+%.1f%%)\n",

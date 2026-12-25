@@ -2337,7 +2337,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             std::max(0, std::min(engine->spec_k, ds41::runtime::kMaxSpecK)));
         const float tp2_miss_rate = engine->tp4_runtime.tp2_ewma_cold_miss_rate();
         const uint32_t tp2_min_cap = engine->tp4_runtime.tp2_min_layer_cap();
-        const uint32_t tp2_split_rows = engine->tp4_runtime.tp2_split_decode_row_limit();
+        const uint32_t tp2_split_rows = ds41::offload_price::planned_row_limit(
+            static_cast<int>(engine->cfg.world_size), engine->tp2_dynamic_k.row_plan(),
+            static_cast<uint32_t>(active_decode), engine->tp4_runtime.tp2_split_decode_row_limit());
         tp2_k_dec = plan_nvme_offload_dynamic_k_step(
             engine->tp2_dynamic_k,
             static_cast<uint32_t>(active_decode),
@@ -2530,6 +2532,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.emitted.assign(1u, fout.sampled[0].token_id);
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
+            } else if (engine->spec_trace.on()) {
+                ds41::spec_trace::BatchStep trace{};
+                trace.rows   = M;
+                trace.p_cold = tp2_gov_step ? engine->tp2_dynamic_k.p_cold_ewma() : 0.0;
+                trace.begin  = trace_t0;
+                trace.fwd0   = trace_fwd0;
+                trace.fwd1   = std::chrono::steady_clock::now();
+                trace.requests.resize(static_cast<size_t>(M));
+                for (int i = 0; i < M; ++i) {
+                    trace.requests[static_cast<size_t>(i)].req     = decode_ids[static_cast<size_t>(i)];
+                    trace.requests[static_cast<size_t>(i)].emitted = 1;
+                }
+                const auto st = engine->tp4_runtime.nvme_offload_stats();
+                engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
             }
 
             for (int i = 0; i < M; ++i) {
@@ -2703,6 +2719,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 std::copy_n(hit.tokens, trace.copy_n, trace.copy);
             }
         }
+        const bool trace_batch = engine->spec_trace.on() && elig_ids.size() > 1u;
+        ds41::spec_trace::BatchStep trace_b{};
         auto& slot_k_caps = dsc.slot_k_caps;
         slot_k_caps.assign(elig_ids.size(), base_spec_k_cap);
         int max_spec_k_cap = base_spec_k_cap;
@@ -2908,6 +2926,23 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 ks_in.data(), slot_k_caps.data(), slot_k_caps.size(), verify_limit);
             if (tp2_probe_idx >= 0) max_spec_k_cap = 1;
         }
+        // A pass of the drafter costs about the same at any depth, and only its confidences tell which drafts will hold.
+        // So once the plan drafts at all, every request drafts deep and the row budget below picks the best rows. The
+        // drafts may then outnumber the rows of `verify_limit`, the verified rows may not.
+        int draft_row_limit = verify_limit;
+        const bool draft_deep =
+            knapsack_applied && tp2_probe_idx < 0 && max_spec_k_cap > 0 &&
+            (engine->tp2_dynamic_k.row_plan() & ds41::offload_price::kDraftDeep) != 0u &&
+            profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled;
+        if (draft_deep) {
+            const int free_rows = verify_limit - static_cast<int>(slot_k_caps.size());
+            draft_row_limit = std::max(verify_limit, std::min(engine->decode_max_m, engine->max_prefill_chunk));
+            max_spec_k_cap  = 0;
+            for (size_t idx = 0u; idx < slot_k_caps.size(); ++idx) {
+                slot_k_caps[idx] = std::min(static_cast<int>(ks_in[idx].max_k), free_rows);
+                max_spec_k_cap   = std::max(max_spec_k_cap, slot_k_caps[idx]);
+            }
+        }
         // The probe costs exactly one row: no pass below may drop its token or add another one.
         const auto is_tp2_probe = [&](const auto& sds) {
             if (tp2_probe_idx >= 0) return sds.req_id == elig_ids[static_cast<size_t>(tp2_probe_idx)];
@@ -3033,7 +3068,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 : 0;
             // Reserve all remaining roots before allocating neural, copy or PLD rows.
             const int root_rows = static_cast<int>(elig_ids.size() - idx);
-            const int draft_room = verify_limit - total_verify_rows - root_rows;
+            const int draft_room = draft_row_limit - total_verify_rows - root_rows;
             if (draft_room < 0) return DS41_ERR_INTERNAL;
             if (adapt_wide_step) rows_reserved -= k_slot + 1;
             k_slot = std::min(k_slot, draft_room);
@@ -3134,7 +3169,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                std::min(ds41::runtime::kMaxSpecK, draft_room))
                     : (adapt_wide_step
                         ? std::min(std::min(max_k_pos, max_k_gen),
-                                   adapt::copy_cap(k_slot, verify_limit, total_verify_rows, rows_reserved))
+                                   adapt::copy_cap(k_slot, draft_row_limit, total_verify_rows, rows_reserved))
                         : k_slot);
                 if (r.pld_index) {
                     // Compatibility path when DS41_C1_PLD=1 is active on C>=2: zero-alloc lookup from pld_index.
@@ -3982,6 +4017,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 (dec_slots.size() >= 2u) &&
                 (engine->b18_policy != ds41::GlobalScoredPrefixBudget::kPolicyDisabled);
             const bool have_live_confs = !draft_confs.empty() && draft_confs[0] >= 0.0f;
+            bool budget_prices = false; // the row budget used the prices of the offload planners
             std::vector<int32_t> c1_corpus_tail_planned; // Pass 28B Mode A: renewal-priced K=5->6..7 tail ext
             if (smdp_rls_step && dec_slots.size() == 1u && have_live_confs &&
                 dec_slots[0].neural_idx >= 0 && dec_slots[0].k_slot > 0) {
@@ -4810,9 +4846,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         for (const auto& sds : dec_slots) rates.push_back(engine->reqs.at(sds.req_id).emit_rate);
                         finish_w = ds41::profiled_budget::finish_weights(cg_remaining_tokens, rates, pcfg.finish_weight);
                     }
-                    auto budget = ds41::profiled_budget::plan(
-                        cg_surv_probs, max_spec_k_cap, std::min(max_rows_cap, pcfg.max_rows), mean_ctx,
-                        ++engine->b18_epoch, eff_cost, pcfg.sweep, finish_w.empty() ? nullptr : &finish_w);
+                    const auto plan_rows = [&](const auto& cost) {
+                        return ds41::profiled_budget::plan(
+                            cg_surv_probs, max_spec_k_cap, std::min(max_rows_cap, pcfg.max_rows), mean_ctx,
+                            ++engine->b18_epoch, cost, pcfg.sweep, finish_w.empty() ? nullptr : &finish_w);
+                    };
+                    budget_prices =
+                        tp2_gov_step && (engine->tp2_dynamic_k.row_plan() & ds41::offload_price::kBudgetPrices) != 0u;
+                    auto budget = budget_prices
+                        ? plan_rows(engine->tp2_dynamic_k.row_cost(static_cast<uint32_t>(neural_b), static_cast<uint32_t>(max_k_neural)))
+                        : plan_rows(eff_cost);
                     if (pcfg.sweep) {
                         engine->budget_sweep.next(static_cast<int>(dec_slots.size()), budget.rows, drafting, mean_ctx);
                     }
@@ -4922,6 +4965,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const size_t base_off =
                         static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
                     if (base_off + static_cast<size_t>(sds.k_slot) > draft_confs.size()) continue;
+                    if (budget_prices) continue; // the budget has weighed these rows at the same prices
                     auto dr_cfg = engine->tp2_dynamic_k.dead_rows_cfg();
                     if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);
                     const auto dr_plan = ds41::tp2::compute_dead_rows_plan(
@@ -5776,6 +5820,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ds41::c1_pipe::arm(pipe, pipe_cmd, engine->spec_gcouple);
             std::string ferr;
             if (trace_step) trace.fwd0 = std::chrono::steady_clock::now();
+            if (trace_batch) trace_b.fwd0 = std::chrono::steady_clock::now();
             auto tf = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             bool spec_fwd_ok = false;
             {
@@ -5811,6 +5856,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             if (dp) dp->target_forward_ms += StepProfileStats::ms_since(tf);
             if (trace_step) trace.fwd1 = std::chrono::steady_clock::now();
+            if (trace_batch) trace_b.fwd1 = std::chrono::steady_clock::now();
             if (!fout.skip_target_sample && static_cast<int>(fout.sampled.size()) < total_verify_rows) {
                 return DS41_ERR_INTERNAL;
             }
@@ -6441,6 +6487,18 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     trace.fork_hit = took_sibling;
                     trace.emitted.assign(step_emit_toks, step_emit_toks + emitted);
                 }
+                if (trace_batch) {
+                    ds41::spec_trace::BatchStep::Request q{};
+                    q.req      = sds.req_id;
+                    q.source   = sds.used_copy_draft
+                        ? (sds.draft_source == ds41::c1::DraftSource::PLD ? 'p' : 'c') : sds.neural_idx >= 0 ? 'n' : '-';
+                    q.drafted  = std::min<int>(sds.draft_survival_n, ds41::spec_trace::kMaxK);
+                    std::copy_n(sds.draft_survival, q.drafted, q.survival);
+                    q.verified = sds.k_slot;
+                    q.accepted = accepted_primary;
+                    q.emitted  = emitted;
+                    trace_b.requests.push_back(q);
+                }
                 // Pass 15S Wave 1: Wrong-Path Reuse (Stale-Row Target Recycling, 0.00 ms cost, TVD = 0.0!).
                 // When step t rejects at depth j* = accepted_primary < k_slot (and did not take a fork hit),
                 // row `j* + 1` ALREADY computed a valid target token at the exact same `next_pos` and exact
@@ -6978,6 +7036,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (trace_step) {
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
+            }
+            if (trace_batch) {
+                trace_b.rows     = total_verify_rows;
+                trace_b.drafters = static_cast<int>(neural_slot_ids.size());
+                trace_b.depth    = max_k_neural;
+                trace_b.p_cold   = tp2_gov_step ? engine->tp2_dynamic_k.p_cold_ewma() : 0.0;
+                trace_b.begin    = trace_t0;
+                const auto st = engine->tp4_runtime.nvme_offload_stats();
+                engine->spec_trace.write(trace_b, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
             }
             if (dp) {
                 dp->step_total_ms += StepProfileStats::ms_since(t_dec0);

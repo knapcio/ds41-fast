@@ -56,6 +56,7 @@
 #include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_offload_step_price.hpp"
 #include "ds41_shared_prefill.hpp"
 #include "ds41_decode_share.hpp"
 #include "ds41_tp1_layer_major.hpp"
@@ -428,6 +429,12 @@ std::vector<Row> table() {
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
              return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},
+        {"DS41_OFFLOAD_ROW_PLAN", "0", kOptIn, [] {
+             // Three and four nodes have no experts on NVMe and ignore it.
+             using ds41::offload_price::row_plan_from_env;
+             return row_plan_from_env(2) == 0u && row_plan_from_env(3) == 0u && row_plan_from_env(4) == 0u
+                 ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
+         }},
         {"DS41_TP2_EVICTION", "corouted", kValue, [] {
              // One node. Two nodes: lfu.
              ds41::tp2::EvictionPolicy p{}, p2{};
