@@ -718,6 +718,9 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('[ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"', start_src)
         self.assertIn('LOW_STREAK=0', start_src)
         self.assertIn('if [ "$LOW_STREAK" -ge 3 ]; then', start_src)
+        # Both write to the end of the log, so the server cannot overwrite WATCHDOG_KILL.
+        self.assertIn('"$@" >>"$LOG" 2>&1 </dev/null 9>&- &', start_src)
+        self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
 
     def test_vision_default_on_and_flags(self):
         # Default: vision is ON (zero-copy across all 4 ranks)
