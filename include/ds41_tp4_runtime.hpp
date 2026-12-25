@@ -5731,6 +5731,7 @@ private:
         bool                                      cold = false; // the stream has read something for this layer
     } tp2_w2_layer_;
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
+    bool init_tp2_join();
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
     int tp2_sweep_max_rows() const noexcept {
         return std::max({2, tp1_lm_subs_, share_max_parts_}) * cfg_.max_batch_tokens +
