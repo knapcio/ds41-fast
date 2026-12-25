@@ -618,7 +618,7 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_fork_meta_, sizeof(ForkMetaDev), "d_fork_meta") ||
         !alloc_rows(alloc_z, &d_comp_topk_, static_cast<size_t>(max_m_pad4), kIndexTopK * sizeof(int32_t), "d_comp_topk") ||
         !alloc_z(&d_comp_topk_n_, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), "d_comp_topk_n") ||
-        !alloc_z(&d_cand_blocks_, static_cast<size_t>(max_m_pad4) * kCandidateTopKBlocks * sizeof(int32_t), "d_cand_blocks") ||
+        !alloc_rows(alloc_z, &d_cand_blocks_, static_cast<size_t>(max_m_pad4), kCandidateTopKBlocks * sizeof(int32_t), "d_cand_blocks") ||
         !alloc_z(&d_cand_count_, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), "d_cand_count") ||
         !alloc_rows(alloc_z, &d_router_raw_, static_cast<size_t>(max_M), kNumRoutedExperts * sizeof(float), "d_router_raw") ||
         !alloc_z(&d_router_eids_, static_cast<size_t>(max_pairs) * sizeof(int32_t), "d_router_eids") ||
