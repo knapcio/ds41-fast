@@ -1471,7 +1471,7 @@ private:
 // for them. It goes out at once and shares the drive with the few chunks in flight, which is what an io_uring request
 // that is already on the drive costs, because it cannot be called back.
 //
-// DS41_OFFLOAD_READ_AHEAD_TAIL=1, the default on one node: the lane of decode starts while the last W2 bytes of a
+// DS41_OFFLOAD_READ_AHEAD_TAIL=1, opt-in: the lane of decode starts while the last W2 bytes of a
 // demand read are still on their way, so the drive does not run empty in between, and it holds 8 chunks. The drive
 // needs 4 MiB in flight for its full speed (12.8 GB/s; 10.5 at 2 MiB); more only delays the next demand read.
 inline constexpr uint32_t kReadAheadChunkBytes = 512u * 1024u;
@@ -1480,9 +1480,8 @@ inline constexpr uint32_t kReadAheadTailChunks = 8u;
 inline constexpr uint32_t kReadAheadLane       = 16u; // what a ring can be configured to
 inline constexpr uint64_t kReadAheadTailBytes  = 6ULL * 1024ULL * 1024ULL; // W2 of one expert at W=1, of two at W=2
 
-inline bool resolve_read_ahead_tail(const char* env, int world_size) noexcept {
-    if (env != nullptr && (env[0] == '0' || env[0] == '1') && env[1] == '\0') return env[0] == '1';
-    return world_size == 1;
+inline bool resolve_read_ahead_tail(const char* env) noexcept {
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
 struct Tp2NvmeEngineConfig {

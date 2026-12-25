@@ -1201,8 +1201,8 @@ void test_tail(int world, bool compact) {
     CHECK(form.valid() && form.compact == compact);
     std::printf("[9] W=%d, %s experts: guesses behind the end of a demand read, with more chunks in flight\n", world,
                 compact ? "compact" : "raw");
-    CHECK(resolve_read_ahead_tail(nullptr, world) == (world == 1) && resolve_read_ahead_tail("x", world) == (world == 1));
-    CHECK(!resolve_read_ahead_tail("0", world) && resolve_read_ahead_tail("1", world));
+    CHECK(!resolve_read_ahead_tail(nullptr) && !resolve_read_ahead_tail("x") && !resolve_read_ahead_tail("0"));
+    CHECK(resolve_read_ahead_tail("1"));
 
     for (const bool tail : {false, true}) {
         RigConfig cfg{};
