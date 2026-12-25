@@ -189,6 +189,13 @@ inline bool parse_dec_cqsp64_flag(const char* v) noexcept {
     return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
+// Two ranks run it in the decoder layers on request only.
+inline bool env_dec_cqsp64_requested() noexcept {
+    const char* v = std::getenv("DS41_DEC_CQSP64");
+    return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                 std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
+}
+
 inline bool env_dec_cqsp64_enabled() noexcept {
     return parse_dec_cqsp64_flag(std::getenv("DS41_DEC_CQSP64"));
 }

@@ -45,7 +45,6 @@
 #include "ds41_prefill_attn_opt.cuh"
 #include "ds41_prefill_dense_persist.cuh"
 #include "ds41_prefill_sp_a2a_kernels.cuh"
-#include "ds41_attn_shard_load.hpp"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_ced_w2_slotbuf.cuh"
