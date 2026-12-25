@@ -108,12 +108,6 @@ struct RowRun {
     int rows  = 0;
 };
 
-// DS41_PREFILL_CSR_EARLY: the active experts of a chunk go to the host in front of the shared expert, not behind it. The
-// host plans the waves while the GPU computes the shared expert.
-inline bool env_prefill_csr_early() noexcept {
-    return parse_env_bool_flag(std::getenv("DS41_PREFILL_CSR_EARLY"), false);
-}
-
 // DS41_PREFILL_SHARED_BEHIND_AG: a rank computes W1/W3 of the shared expert for its own rows while the all-gather
 // brings the rows of the others.
 inline bool env_prefill_shared_behind_ag() noexcept {
@@ -133,24 +127,6 @@ inline constexpr bool shared_split_ok(int rows, int first, int count) noexcept {
         if (r.rows < 0 || (r.rows > 0 && r.rows < kSharedSplitMinRows)) return false;
     }
     return count >= kSharedSplitMinRows && count < rows;
-}
-
-// DS41_PREFILL_MHC_BEHIND_RS (two nodes): the mHC step between two layers starts on the rows that the reduce-scatter has
-// already summed, while the rows behind them are on the cable.
-inline bool env_prefill_mhc_behind_rs() noexcept {
-    return parse_env_bool_flag(std::getenv("DS41_PREFILL_MHC_BEHIND_RS"), false);
-}
-
-// The rows of [0, rows) that a step may take next when `done` elements of `row_elems` per row are summed and the step has
-// taken [0, taken). Runs start at a multiple of kMhcTileRows, the rows of one tile of the mHC kernel, so every tile holds
-// the rows it has in one launch over all of them. Only the run behind the last element may end inside a tile.
-inline constexpr int kMhcTileRows       = 16;
-inline constexpr int kMhcBehindMinRows  = 256; // a shorter run waits for the next round
-inline constexpr RowRun rows_arrived(size_t done, int row_elems, int taken, int rows) noexcept {
-    const size_t whole = done / static_cast<size_t>(row_elems);
-    const int end = whole >= static_cast<size_t>(rows) ? rows : static_cast<int>(whole) / kMhcTileRows * kMhcTileRows;
-    const bool enough = end - taken >= kMhcBehindMinRows;
-    return {taken, enough ? end - taken : 0};
 }
 
 // The next layer's router on the input of this layer's experts says which experts that layer will probably use. A

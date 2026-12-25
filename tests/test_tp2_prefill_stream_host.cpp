@@ -105,7 +105,6 @@ struct Rig {
     LazyDrive*         drive = nullptr;
     PrefillStream      stream;
     std::atomic<uint64_t> gpu_done{0ULL};
-    std::atomic<bool>     front_done{true};
 
     Rig(uint32_t slots, uint32_t seed, bool thread, uint32_t window = kStreamWindowBytes / kStreamChunkBytes,
         uint32_t timeout_ms = kDefaultEnterTimeoutMs) {
@@ -123,7 +122,6 @@ struct Rig {
         s.slot_bytes  = g_slot;
         s.file_offset = offset_of;
         s.wave_done   = [this](uint64_t w) { return w <= gpu_done.load(); };
-        s.front_done  = [this] { return front_done.load(); };
         CHECK(stream.init(std::move(s), &engine, thread));
     }
     ~Rig() { stream.shutdown(); }
@@ -226,30 +224,6 @@ void a_right_guess_is_read_once() {
     CHECK(rig.stream.stats().read == 6u);
 }
 
-// The GPU still computes what comes before the first wave. A full wave queues up behind it, a small one would only cost
-// kernel launches.
-void a_small_wave_waits_for_the_work_in_front() {
-    Rig rig(16u, 3u, true);
-    rig.front_done = false;
-    std::vector<uint16_t> needed;
-    for (uint16_t e = 0u; e < 12u; ++e) needed.push_back(e);
-    rig.stream.begin_layer(7, needed);
-    CHECK(rig.stream.next_wave(0u, {8u, 2u}) == 8u && !rig.front_done);
-    std::vector<uint16_t> more(20u);
-    for (uint16_t e = 0u; e < 20u; ++e) more[e] = static_cast<uint16_t>(100u + e);
-    CHECK(rig.stream.launched(rig.stream.next_id(), 0u, 8u, {}, [] { return true; }));
-    rig.gpu_done.store(1u);
-    rig.stream.begin_layer(8, more); // 16 slots, so the layer cannot be complete
-    std::atomic<bool> opened{false};
-    std::thread gpu([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        opened = true;
-        rig.front_done = true;
-    });
-    CHECK(rig.stream.next_wave(0u, {17u, 2u}) >= 2u && opened);
-    gpu.join();
-}
-
 // A chunk in parts: every row once, and each part keeps the kernel of the whole chunk.
 void a_split_chunk_has_every_row_once() {
     for (const int rows : {4096, 8192, 12288, 16384}) for (int rank = 0; rank < 2; ++rank) {
@@ -267,31 +241,6 @@ void a_split_chunk_has_every_row_once() {
     CHECK(!wl::shared_split_ok(4095, 0, 2048) && !wl::shared_split_ok(4000, 2000, 2000));
     CHECK(!wl::shared_split_ok(8192, 1024, 4096) && !wl::shared_split_ok(8192, 0, 8192));
     CHECK(wl::shared_split_ok(4097, 2048, 2049) && wl::shared_split_ok(5000, 0, 2500));
-}
-
-// The mHC step behind the reduce-scatter: every row once, only rows whose sum is complete, whole tiles of the kernel.
-void a_step_behind_the_reduce_scatter_takes_summed_rows_once() {
-    constexpr int kH = 5120;
-    for (const size_t round : {size_t(12) << 20, size_t(4) << 20, size_t(1) << 20, size_t(4100) * 4u}) {
-        for (const int rows : {8192, 8189, 4096, 1270, 300, 17}) {
-            const size_t step = round / sizeof(float), all = static_cast<size_t>(rows) * kH;
-            int taken = 0, parts = 0;
-            for (size_t done = step; done < all; done += step) {
-                const auto run = wl::rows_arrived(done, kH, taken, rows);
-                CHECK(run.first == taken && run.rows >= 0);
-                if (run.rows == 0) continue;
-                CHECK(run.first % wl::kMhcTileRows == 0 && run.rows >= wl::kMhcBehindMinRows);
-                CHECK(static_cast<size_t>(run.first + run.rows) * kH <= done);
-                CHECK((run.first + run.rows) % wl::kMhcTileRows == 0 || run.first + run.rows == rows);
-                taken += run.rows;
-                ++parts;
-            }
-            CHECK(taken <= rows && (taken == rows || taken % wl::kMhcTileRows == 0));
-            if (round == size_t(12) << 20 && rows == 8192) CHECK(parts == 13 && rows - taken == 208);
-        }
-    }
-    // The padding behind the last row is summed as well, and it is no row.
-    CHECK(wl::rows_arrived(size_t(8192) * kH, kH, 7680, 8189).rows == 509);
 }
 
 void a_failed_read_ends_the_sweep() {
@@ -503,11 +452,9 @@ int main() {
     large_banks_keep_the_wave_sizes();
     waves_cover_every_expert();
     a_split_chunk_has_every_row_once();
-    a_step_behind_the_reduce_scatter_takes_summed_rows_once();
     for (const uint64_t slot : {kRaw, kCompact}) {
         g_slot = slot;
         a_right_guess_is_read_once();
-        a_small_wave_waits_for_the_work_in_front();
         a_failed_read_ends_the_sweep();
         a_reset_takes_back_a_failed_read();
         an_idle_load_fits_into_every_stream();

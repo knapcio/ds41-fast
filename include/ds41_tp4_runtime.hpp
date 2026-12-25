@@ -2026,11 +2026,6 @@ struct Tp4CommHooks {
     // `allgather_bytes` that launches `on_wire` on `stream` while the first rounds are on the cable. Empty without the ring.
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream,
                        const std::function<bool()>& on_wire)> allgather_bytes_behind;
-    // `reducescatter_f32_to_bf16` of two nodes that calls `on_summed(n)` whenever it has launched the sum of the first n
-    // elements of `d_out_bf16` and the next ones are on the cable. What `on_summed` launches on `stream` may read those n.
-    // n grows, and the last call comes before the end: the caller does the rest itself. Empty on any other number of nodes.
-    std::function<bool(const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream,
-                       const std::function<bool(size_t)>& on_summed)> reducescatter_f32_to_bf16_behind;
     // DS41_RING4_SPARSE_SWA: `allgather_bytes` for SWA boundary rows only. Of `d_out_full` just the parts that
     // ring4_opt::swa_boundary_needed names are valid afterwards. Empty: use `allgather_bytes`.
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream)> swa_boundary_exchange;
@@ -3962,10 +3957,8 @@ private:
         __nv_bfloat16* d_out_bf16,
         size_t total_elems,
         cudaStream_t stream,
-        std::string* err_out,
-        const std::function<bool(size_t)>& on_summed = {}
+        std::string* err_out
     );
-    std::function<bool(size_t)> sp_moe_rs_on_summed_; // set by a layer for its own run_sp_block_moe_reducescatter
     bool run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out);
     // `on_wire`: launches on `stream` that may run while the bytes are on the cable, see allgather_bytes_behind.
     bool run_sp_allgather_bytes(
@@ -5705,16 +5698,13 @@ private:
                                  __nv_bfloat16* d_decoded = nullptr);
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
-    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once the CSR behind it has arrived
+    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
     int      tp2_guess_chunks_ = 0; // blocks of counts in it, one per chunk
     int32_t* d_tp2_guess_eids_ = nullptr;
     float*   d_tp2_guess_rw_   = nullptr;
     int32_t* d_tp2_guess_blk_  = nullptr;
     int32_t* h_tp2_guess_blk_  = nullptr;
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
-    // The CSR of a chunk on its way to the host: send on `stream_`, then wait for the copy alone. read = both.
-    bool tp2_send_chunk_csr(const int32_t* d_num_active, std::string* err_out);
-    bool tp2_receive_chunk_csr(Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk, int rows = 0) const noexcept;
     int  tp2_wave_pair_cap() const noexcept { return cfg_.max_batch_tokens * kTopK; } // rows of d_moe_act_fp8_
@@ -5958,8 +5948,6 @@ private:
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
     cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
-    cudaEvent_t    tp2_pf_csr_ev_       = nullptr;            // the CSR of a chunk is on the host
-    cudaEvent_t    tp2_pf_front_ev_     = nullptr;            // end of a shared expert that runs behind the CSR
     cudaEvent_t    tp2_promo_ev_[4]     = {nullptr, nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_, fork of the cold experts; captured by graphs, so never a bank event
     cudaStream_t   s_promo_             = nullptr; // for the two switches below
     bool           tp2_promo_late_      = false;   // DS41_TP2_PROMO_STREAM: s_promo_ has the promotions of a layer, up to the split of the next one
