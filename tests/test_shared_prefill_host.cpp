@@ -61,13 +61,7 @@ static void test_pick() {
     q3[0].wait_turns = 2; // 1
     CHECK((sp::pick_prompts(q3, 6, 8, kChunk, kShort, {}, rr, all) == V{6, 1, 2, 4}));
 
-    // The first chunk sets the size: one with more than twice its rows would keep it waiting for too long.
-    const std::vector<PrefillQueueItem> q4 = {{1, 2700, 2700, 0}, {2, 15400, 15400, 0}, {3, 7700, 7700, 0}, {4, 60000, 60000, 0}};
-    CHECK((sp::pick_prompts(q4, 1, 8, kChunk, kShort, {}, srtf, all) == V{1}));
-    const std::vector<PrefillQueueItem> q5(q4.begin() + 1, q4.end());
-    CHECK((sp::pick_prompts(q5, 3, 8, kChunk, kShort, {}, srtf, all) == V{3, 2})); // the chunk of prompt 4 has 16,384 rows
-
-    // The order is the one in which the scheduler takes the prompts one by one, up to the first chunk that is too large.
+    // The order is the one in which the scheduler takes the prompts one by one.
     std::mt19937 rng(7);
     for (int round = 0; round < 2000; ++round) {
         std::vector<PrefillQueueItem> queue;
@@ -85,11 +79,7 @@ static void test_pick() {
             one_by_one.push_back(plan[0].request_id);
             rest.erase(std::find_if(rest.begin(), rest.end(), [&](const auto& x) { return x.request_id == plan[0].request_id; }));
         }
-        const auto rows = [&](uint64_t id) { return std::min(queue[static_cast<size_t>(id - 1u)].remaining_tokens, kChunk); };
-        const auto large = std::find_if(one_by_one.begin(), one_by_one.end(), [&](uint64_t id) {
-            return rows(id) > sp::kMaxRowsRatio * rows(one_by_one[0]);
-        });
-        CHECK(sp::pick_prompts(queue, one_by_one[0], 16, kChunk, kShort, {}, order, all) == V(one_by_one.begin(), large));
+        CHECK(sp::pick_prompts(queue, one_by_one[0], 16, kChunk, kShort, {}, order, all) == one_by_one);
     }
 }
 
