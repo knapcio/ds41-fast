@@ -25,6 +25,7 @@
 #include "ds41_config.h"
 #include "ds41_decode_fused.cuh"
 #include "ds41_tp2_split_moe.cuh"
+#include "ds41_tp3_rank2.hpp"
 
 #include <cuda_runtime.h>
 
@@ -342,6 +343,7 @@ static int run(int argc, char** argv) {
         Dev<int32_t>  d_hot_ei(kE), d_cold_ei(kE), d_cold_eids(kE), d_nhot(1), d_ncold(1), d_nmiss(1);
         Dev<uint32_t> d_wait(1), d_ctrs(16), d_promo(sp::kTp2PromoCtrWords), d_sink(1);
         Dev<uint64_t> d_seq(1), d_step(1);
+        d_seq.up({db->req_seq}); // the proxy goes on counting from the row count before
         {
             std::vector<float> s(d_shared.n);
             for (size_t i = 0; i < s.size(); ++i) s[i] = 0.001f * static_cast<float>(i % 977);
@@ -499,10 +501,12 @@ static int run(int argc, char** argv) {
             // `two`: the cold experts on `side`. `late`: the promotions too, up to the split of the next layer (DS41_TP2_PROMO_STREAM).
             const auto doorbell_first = [&](bool two, bool late) {
                 return [&, two, late](int l, cudaStream_t s) {
-                    router_alone(l, s);
+                    const bool first = M <= ds41::tp3_rank2::kRouterMaxRows; // with more rows the engine keeps the grid of both
+                    if (first) router_alone(l, s);
+                    else       router_and_shared(l, s, aux);
                     if (late && l > 0) fork(side, s, 6);
                     csr_of(l, s);
-                    fork(s, aux, 4); shared_expert(l, aux); CK(cudaEventRecord(ev[5], aux));
+                    if (first) { fork(s, aux, 4); shared_expert(l, aux); CK(cudaEventRecord(ev[5], aux)); }
                     if (two) fork(s, side, 2);
                     phase_a(l, s, true);
                     phase_b(l, two ? side : s, true);
