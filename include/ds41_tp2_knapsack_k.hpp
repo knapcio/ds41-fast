@@ -89,6 +89,7 @@ struct DeadRowsTauConfig {
     double   tau                = 0.0;   // Cumulative survival cutoff S_r < tau -> dead row
     uint32_t min_live_drafts    = 0u;    // Minimum unpruned drafts (0 allows root-only when S_1 < tau)
     double   nvme_slope_boost   = 0.0;   // Optional additive tau lift under elevated cold-miss rate
+    bool     from_user          = false; // DS41_TP2_DEAD_ROWS_TAU is set: it also cuts the plan of a single stream
 
     // Environment parser:
     //   - One or two ranks with NVMe offload active: defaults to tau = 0.25 unless overridden.
@@ -101,6 +102,7 @@ struct DeadRowsTauConfig {
             const double v = std::strtod(e, &end);
             if (end != e && std::isfinite(v)) {
                 cfg.tau = std::clamp(v, 0.0, 0.99);
+                cfg.from_user = true;
             }
         }
         if (const char* m = std::getenv("DS41_TP2_DEAD_ROWS_MIN_K"); m && *m) {

@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "ds41_c1_adaptive_depth.hpp"
+#include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_profiled_budget.hpp"
 #include "ds41_spec.hpp"
@@ -237,18 +238,18 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     CHECK(c_prose.step_ms[1] > c_warm.step_ms[1]);
     CHECK(c_cold.step_ms[1] > c_prose.step_ms[1]);
 
-    // Marginal row cost (M=6 - M=1)/5 in [3.5, 4.8] ms at warm p_cold=2%, NOT TP=4's 1.8 ms!
+    // A further row of a single stream: measured 5.0-5.2 ms in prose at p_cold=0.5%, a sibling 3.8-4.4 ms.
     const double warm_slope = (c_warm.step_ms[6] - c_warm.step_ms[1]) / 5.0;
     const double cold_slope = (c_cold.step_ms[6] - c_cold.step_ms[1]) / 5.0;
     std::printf("  TP2 TreeCostV2 warm(2%%): M1=%.2fms M6=%.2fms slope=%.2fms/row sib=%.2fms init_tps=%.1f\n",
                 c_warm.step_ms[1], c_warm.step_ms[6], warm_slope, c_warm.sibling_ms, c_warm.init_tps);
     std::printf("  TP2 TreeCostV2 cold(10%%): M1=%.2fms M6=%.2fms slope=%.2fms/row sib=%.2fms\n",
                 c_cold.step_ms[1], c_cold.step_ms[6], cold_slope, c_cold.sibling_ms);
-    CHECK(warm_slope >= 3.5 && warm_slope <= 4.8);
+    CHECK(warm_slope >= 5.0 && warm_slope <= 6.0);
     CHECK(cold_slope > warm_slope + 2.5);
-    CHECK(c_warm.sibling_ms >= 2.8 && c_warm.sibling_ms <= 4.0);
-    CHECK(c_cold.sibling_ms > 5.0 && c_cold.sibling_ms <= 7.0);
-    CHECK(c_warm.init_tps >= 45.0 && c_warm.init_tps <= 65.0);
+    CHECK(c_warm.sibling_ms >= 3.8 && c_warm.sibling_ms <= 4.8);
+    CHECK(c_cold.sibling_ms > 5.0 && c_cold.sibling_ms <= 7.5);
+    CHECK(c_warm.init_tps >= 40.0 && c_warm.init_tps <= 60.0);
 
     // TreeRenewalState::reset initializes ema_ms to real TP=2 step_ms[6] (not stale 30 ms!)
     ds41::c1::TreeRenewalState rs{};
@@ -412,9 +413,6 @@ void test_offload_cost_scale_one_and_two_ranks() {
         CHECK(cost::tp2_scale_for_p_cold(pc).more_rows == s.more_rows);
         CHECK(cost::tp2_scale_from_env(2, true, pc).first_row == s.first_row);
     }
-    CHECK(Tree::from_env(cost::offload_scale_from_env(2), 2).digest_u64() == 0x741c7e5e3dadfbe9ULL);
-    CHECK(Tree::from_env(cost::offload_scale_from_env(2), 2).with_tp2_p_cold(0.10).digest_u64() ==
-          0xb9537f1fc8ca6ac1ULL);
 
     // Three and four ranks hold every expert in RAM.
     for (const int w : {3, 4}) CHECK(!cost::offload_scale_from_env(w).on());
@@ -451,7 +449,7 @@ void test_offload_cost_scale_one_and_two_ranks() {
         CHECK(t1.offload_world == 1 && t2.offload_world == 2);
         // No price runs into a limit, so every further row costs something.
         for (int m = 2; m <= Tree::kMaxM; ++m) CHECK(t1.step_ms[m] > t1.step_ms[m - 1] + 2.0);
-        CHECK(std::fabs(t1.sibling_ms - Tree::kDefaultSiblingMs * (2.5 + 36.0 * pc)) < 1e-3);
+        CHECK(std::fabs(t1.sibling_ms - std::min(t1.max_row_ms(), Tree::kDefaultSiblingMs * (4.7 + 36.0 * pc))) < 1e-3);
         for (int m = 1; m <= Tree::kMaxM; ++m) CHECK(t1.step_ms[m] > t2.step_ms[m]);
         CHECK(best_depth(t1, 0.6) <= best_depth(t2, 0.6));
     }
@@ -478,6 +476,83 @@ void test_offload_cost_scale_one_and_two_ranks() {
     CHECK(g1.min_layer_cap == 72u && g1.avg_resident_cap == 130u);
     CHECK(std::fabs(g1.prices.lone.layer_ms - 0.72 * 2.65 / 1.55) < 1e-9);
     CHECK(g1.init_p_cold == cost::offload_scale(1).init_p_cold);
+}
+
+// FNV hash of the greedy one-stream plans over a grid of draft probabilities and rates.
+uint64_t plan_hash(const ds41::c1::TreeCostV2Config& cost) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    const auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ULL; };
+    for (int n = 1; n <= 8; ++n) {
+        for (int a = 1; a <= 9; ++a) {
+            for (int b = 0; b <= 4; ++b) {
+                float  conf[8];
+                double p1[8], p2[8];
+                bool   ok[8];
+                for (int j = 0; j < 8; ++j) {
+                    conf[j] = static_cast<float>(a) * 0.1f * (1.0f - 0.04f * static_cast<float>(b * (j % 3)));
+                    p1[j]   = conf[j];
+                    p2[j]   = (1.0 - p1[j]) * 0.5;
+                    ok[j]   = true;
+                }
+                for (const double tps : {15.0, 30.0, 60.0, 90.0, 130.0}) {
+                    const int  line = ds41::c1::select_verify_k_linear(n, conf, cost, 0.0, nullptr, false, 8);
+                    const auto tree = ds41::c1::plan_opt_tree(n, conf, p1, p2, ok, 4, 8, tps, cost, 0.0, nullptr,
+                                                              ds41::c1::kOptTreeWeights, line);
+                    mix(static_cast<uint64_t>(line));
+                    mix(static_cast<uint64_t>(tree.k));
+                    for (int i = 0; i < tree.num_forks; ++i) mix(100u + static_cast<uint64_t>(tree.fork_depth[i]));
+                }
+            }
+        }
+    }
+    return h;
+}
+
+// One stream on one or two ranks has its own prices, from measured step times. Three and four ranks plan as before, and
+// so do the planners of several requests.
+void test_stream_prices() {
+    std::printf("[Test 3e2] Prices of a single stream with NVMe offload...\n");
+    namespace cost = ds41::tp3_cost;
+    using Tree = ds41::c1::TreeCostV2Config;
+    const auto near = [](double a, double b) { return std::fabs(a - b) < 0.02 * b; };
+
+    // Measured for prose (ms): first row, further row, sibling.
+    const auto two = Tree::from_env(cost::offload_scale_from_env(2), 2).with_tp2_p_cold(0.005);
+    CHECK(near(two.step_ms[1], 35.8) && near(two.step_ms[2] - two.step_ms[1], 5.05) && near(two.sibling_ms, 3.9));
+    const auto one = Tree::from_env(cost::offload_scale_from_env(1), 1).with_tp2_p_cold(0.06);
+    CHECK(near(one.step_ms[1], 75.6) && near(one.step_ms[2] - one.step_ms[1], 18.6) && near(one.sibling_ms, 12.2));
+    // Every further row costs the same, up to the ninth.
+    for (const auto& t : {one, two}) {
+        for (int m = 3; m <= Tree::kMaxM; ++m) {
+            CHECK(std::fabs((t.step_ms[m] - t.step_ms[m - 1]) - (t.step_ms[2] - t.step_ms[1])) < 0.0021);
+        }
+    }
+    // The prices follow the miss rate, and the startup value is the one of the assumed miss rate.
+    for (const int w : {1, 2}) {
+        const auto base = Tree::from_env(cost::offload_scale_from_env(w), w);
+        CHECK(base.digest_u64() == base.with_tp2_p_cold(cost::stream_scale(w).init_p_cold).digest_u64());
+        CHECK(cost::stream_scale(w).more_rows_per_miss == cost::offload_scale(w).more_rows_per_miss);
+        CHECK(cost::stream_scale(w).ram.more_rows > cost::offload_scale(w).ram.more_rows);
+    }
+    // Three and four ranks: the same prices (digests in test 3e) and the same plans, hashed before this change.
+    CHECK(plan_hash(Tree::from_env({}, 3)) == 0x84b311a5a5067ff1ULL);
+    CHECK(plan_hash(Tree::from_env({}, 4)) == 0xd537a00bf1afe210ULL);
+    CHECK(plan_hash(two) != 0xd537a00bf1afe210ULL);
+
+    // One setting brings the former prices back, bit for bit (digests from before this change).
+    setenv("DS41_STREAM_PRICES", "0", 1);
+    CHECK(Tree::from_env(cost::offload_scale_from_env(2), 2).digest_u64() == 0x741c7e5e3dadfbe9ULL);
+    CHECK(Tree::from_env(cost::offload_scale_from_env(2), 2).with_tp2_p_cold(0.10).digest_u64() == 0xb9537f1fc8ca6ac1ULL);
+    CHECK(Tree::from_env(cost::offload_scale_from_env(1), 1).digest_u64() == 0x47820f5fc4b27e5dULL);
+    unsetenv("DS41_STREAM_PRICES");
+    for (const int w : {3, 4}) CHECK(!Tree::from_env(cost::offload_scale_from_env(w), w).stream_prices);
+
+    // The dead-row limit cuts the plan of one stream only if the user has set it.
+    unsetenv("DS41_TP2_DEAD_ROWS_TAU");
+    CHECK(!DeadRowsTauConfig::from_env(2, true).from_user);
+    setenv("DS41_TP2_DEAD_ROWS_TAU", "0.3", 1);
+    CHECK(DeadRowsTauConfig::from_env(2, true).from_user);
+    unsetenv("DS41_TP2_DEAD_ROWS_TAU");
 }
 
 // Only drafts teach the governor how often drafts are accepted. At K=0 one step in 16 must draft a token, or K=0
@@ -928,6 +1003,7 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),") != std::string::npos);
     CHECK(e14.find("eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
+    CHECK(e12.find("if (tree_v2_step_planned && step_tree_cost_v2.stream_prices && !dr_cfg.from_user) continue;") != std::string::npos);
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
@@ -962,6 +1038,7 @@ int main() {
     test_cold_experts_follow_distinct_draws();
     test_split_row_limit();
     test_offload_cost_scale_one_and_two_ranks();
+    test_stream_prices();
     test_k0_probe();
     test_k0_probe_survives_knapsack();
     test_lone_request_depth_cap();

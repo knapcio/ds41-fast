@@ -60,6 +60,7 @@ struct TreeCostV2Config {
     bool   has_explicit_step_ms    = false; // True when DS41_C1_TREE_COST_V2_MS / DS41_C1_TREE_V2_STEP_MS parsed
     bool   has_explicit_sibling_ms = false; // True when DS41_C1_TREE_V2_SIBLING_MS parsed
     bool   has_explicit_cont_ms    = false; // True when DS41_C1_TREE_V2_CONT_MS parsed
+    bool   stream_prices           = false; // DS41_STREAM_PRICES: the measured offload prices of one stream
     int    offload_world           = 0;     // 1 or 2 when the NVMe offload prices of that rank count are in use, else 0
     double step_ms[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
@@ -252,10 +253,23 @@ struct TreeCostV2Config {
         return true;
     }
 
+    // One stream with offload: every further row costs about the same (measured), so the rows lie on a straight line.
+    void scale_step_ms(const tp3_cost::Scale& s) noexcept {
+        constexpr double row_ms = (kDefaultStepMs[8] - kDefaultStepMs[1]) / 7.0;
+        for (int m = 1; m <= kMaxM; ++m) {
+            step_ms[m] = s.step(stream_prices ? kDefaultStepMs[1] + (m - 1) * row_ms : kDefaultStepMs[m], kDefaultStepMs[1]);
+        }
+        if (k8_unlocked && !stream_prices) step_ms[9] = step_ms[8] * tp3_cost::kM9OverM8;
+    }
+
+    const tp3_cost::OffloadScale& offload_prices() const noexcept {
+        return stream_prices ? tp3_cost::stream_scale(offload_world) : tp3_cost::offload_scale(offload_world);
+    }
+
     // The environment is read after this, so an explicit value always wins.
     void scale_defaults(const tp3_cost::Scale& s) noexcept {
+        scale_step_ms(s);
         if (!s.on()) return;
-        for (int m = 1; m <= kMaxM; ++m) step_ms[m] = s.step(kDefaultStepMs[m], kDefaultStepMs[1]);
         sibling_ms = kDefaultSiblingMs * s.expert;
         cont_ms    = kDefaultContMs * s.expert;
         init_tps   = kDefaultInitTps * kDefaultStepMs[6] / step_ms[6]; // K = 5
@@ -264,9 +278,9 @@ struct TreeCostV2Config {
     static TreeCostV2Config from_env(const tp3_cost::Scale& scale = {}, int world = 4) noexcept {
         TreeCostV2Config cfg{};
         cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
-        cfg.scale_defaults(scale);
+        cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
-        if (cfg.k8_unlocked) cfg.step_ms[9] = cfg.step_ms[8] * tp3_cost::kM9OverM8;
+        cfg.scale_defaults(cfg.stream_prices ? tp3_cost::scale_at(cfg.offload_prices(), cfg.offload_prices().init_p_cold) : scale);
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
@@ -318,15 +332,8 @@ struct TreeCostV2Config {
         TreeCostV2Config out = *this;
         if (!out.enabled) return out;
         if (out.offload_world == 0) out.offload_world = 2;
-        const auto s = tp3_cost::offload_scale_for_p_cold(out.offload_world, p_cold);
-        if (!out.has_explicit_step_ms) {
-            for (int m = 1; m <= kMaxM; ++m) {
-                out.step_ms[m] = s.step(kDefaultStepMs[m], kDefaultStepMs[1]);
-            }
-            if (out.k8_unlocked) {
-                out.step_ms[9] = out.step_ms[8] * tp3_cost::kM9OverM8;
-            }
-        }
+        const auto s = tp3_cost::scale_at(out.offload_prices(), p_cold);
+        if (!out.has_explicit_step_ms) out.scale_step_ms(s);
         if (!out.has_explicit_sibling_ms) {
             out.sibling_ms = kDefaultSiblingMs * s.expert;
         }
@@ -387,6 +394,7 @@ struct TreeCostV2Config {
         mix_q4(c.max_tps);
         mix_q4(c.plant_alpha);
         if (c.k8_unlocked) mix_u64(0x4B38554E4C4F434BULL); // "K8UNLOCK"
+        if (c.stream_prices) mix_u64(0x53545245414D5052ULL); // "STREAMPR": also decides about the dead-row limit
         return h;
     }
 };

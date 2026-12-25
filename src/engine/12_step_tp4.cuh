@@ -4991,6 +4991,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (base_off + static_cast<size_t>(sds.k_slot) > draft_confs.size()) continue;
                     if (budget_prices) continue; // the budget has weighed these rows at the same prices
                     auto dr_cfg = engine->tp2_dynamic_k.dead_rows_cfg();
+                    if (tree_v2_step_planned && step_tree_cost_v2.stream_prices && !dr_cfg.from_user) continue; // the plan has weighed these rows
                     if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);
                     const auto dr_plan = ds41::tp2::compute_dead_rows_plan(
                         static_cast<uint32_t>(sds.k_slot),
