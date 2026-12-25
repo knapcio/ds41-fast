@@ -42,8 +42,11 @@ inline bool enabled_from_env(int world) noexcept {
 // the lower bound.
 inline constexpr int32_t kCheckpointMinTokens = 512;
 inline constexpr int32_t min_tokens(int world) noexcept { return world == 1 ? kCheckpointMinTokens : 1024; }
-// Longest rest: one short chunk (DS41_PREFIX_MICRO_CONT), or as long as the beginning.
-inline constexpr int32_t max_rest(int32_t cut) noexcept { return std::max(cut, ds41::prefix_resume::kBinvSmallMaxM); }
+// Longest rest: one short chunk (DS41_PREFIX_MICRO_CONT), or as long as the beginning. A longer chunk behind a cached
+// beginning runs alone. So where cold prompts share a pass over the experts, only the short one is sure to be faster.
+inline constexpr int32_t max_rest(int32_t cut, bool short_only = false) noexcept {
+    return short_only ? ds41::prefix_resume::kBinvSmallMaxM : std::max(cut, ds41::prefix_resume::kBinvSmallMaxM);
+}
 
 // Internal requests have ids that no client can use: submit refuses them from outside.
 inline constexpr uint64_t kInternalIdBase = 0xD541ULL << 48;
@@ -62,8 +65,9 @@ inline int32_t cut_point(const int32_t* prompt, int32_t len, int32_t common, int
 }
 
 // Is a checkpoint at `cut` better than what the request can reuse now (`reuse` tokens from the start)?
-inline constexpr bool worth(int32_t cut, int32_t len, int32_t reuse, int32_t min_len) noexcept {
-    return cut >= std::max(min_len, kCheckpointMinTokens) && len > cut && len - cut <= max_rest(cut) && cut - std::max(0, reuse) >= min_len;
+inline constexpr bool worth(int32_t cut, int32_t len, int32_t reuse, int32_t min_len, bool short_only = false) noexcept {
+    return cut >= std::max(min_len, kCheckpointMinTokens) && len > cut && len - cut <= max_rest(cut, short_only) &&
+           cut - std::max(0, reuse) >= min_len;
 }
 
 // May a prompt of `len` tokens continue from the end of its own first `cut` tokens, prefilled alone?
@@ -137,11 +141,12 @@ struct Leader {
     bool    usable = false; // same namespace and salt, and it will leave a checkpoint
 };
 // The longest usable leader that is worth waiting for, or -1.
-inline int pick_leader(const std::vector<Leader>& leaders, const int32_t* prompt, int32_t len, int32_t reuse, int32_t min_len) noexcept {
+inline int pick_leader(const std::vector<Leader>& leaders, const int32_t* prompt, int32_t len, int32_t reuse, int32_t min_len,
+                       bool short_only = false) noexcept {
     int best = -1;
     for (size_t i = 0; i < leaders.size(); ++i) {
         const Leader& l = leaders[i];
-        if (!l.usable || !worth(l.len, len, reuse, min_len) || !std::equal(l.tokens, l.tokens + l.len, prompt)) continue;
+        if (!l.usable || !worth(l.len, len, reuse, min_len, short_only) || !std::equal(l.tokens, l.tokens + l.len, prompt)) continue;
         if (best < 0 || l.len > leaders[static_cast<size_t>(best)].len) best = static_cast<int>(i);
     }
     return best;
