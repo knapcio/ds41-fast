@@ -961,6 +961,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include <cuda_runtime.h>
 
 namespace ds41::tp2_wave_lm { struct LayerMajorGate; }
+namespace ds41::tp2_split_moe { struct Tp2CombineState; struct Tp2CombineTx; }
 namespace ds41::hfd {
 class HfdDeviceBank;
 }
@@ -4118,7 +4119,8 @@ private:
         const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b = {},
         bool scoring_forward = false
     );
-    bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept;
+    bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept; // joins s_promo_ too
+    bool join_tp2_promo(std::string* err_out) noexcept;
     bool forward_prefill_pingpong_paired_32k_range(
         int start_layer,
         int end_layer,
@@ -5581,6 +5583,7 @@ private:
         const std::function<bool()>& finish_shared,
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
+        const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
         std::string* err_out
     );
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
@@ -5796,7 +5799,7 @@ private:
 
     // Device scratch buffers for TP=2 Split-MoE (decode + prefill cold bank)
     uint32_t*      d_tp2_work_ctrs_     = nullptr; // [12]: [0..3] hot/dec, [4..7] pf bank 0, [8..11] pf bank 1
-    uint32_t*      d_tp2_fault_snap_    = nullptr; // [1] fault word as the combine step of a layer sees it
+    ds41::tp2_split_moe::Tp2CombineState* d_tp2_combine_ = nullptr; // [1]
     uint32_t*      d_tp2_strip_ctrs_    = nullptr; // [split_strips::kCounterWords], null without DS41_TP2_DECODE_STREAM
     uint64_t*      d_tp2_req_seq_       = nullptr; // [1]
     uint32_t*      d_tp2_wait_req_      = nullptr; // [1]
@@ -5823,7 +5826,10 @@ private:
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
     cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
-    cudaEvent_t    tp2_promo_ev_[2]     = {nullptr, nullptr}; // fork and join of s_aux_ in decode; captured by graphs, so never a bank event
+    cudaEvent_t    tp2_promo_ev_[3]     = {nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_; captured by graphs, so never a bank event
+    cudaStream_t   s_promo_             = nullptr; // DS41_TP2_PROMO_STREAM: the promotions of a layer, up to the split of the next one
+    bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
+    bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
     // DS41_TP2_PREFILL_TMA: the tensor maps of every expert slot and the tables of the two banks
     bool                                               tp2_pf_tma_ready_ = false;

@@ -2,7 +2,19 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/27_layer_forward.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+// Puts all later work of stream_ behind the promotions of the last MoE layer. The event is recorded here, not where the
+// promotions start: after an aborted capture the eager retry must not wait for an event of the dead graph.
+bool Ds41Tp4Runtime::join_tp2_promo(std::string* err_out) noexcept {
+    if (!tp2_promo_open_) return true;
+    cudaError_t st = cudaEventRecord(tp2_promo_ev_[2], s_promo_);
+    if (st == cudaSuccess) st = cudaStreamWaitEvent(stream_, tp2_promo_ev_[2], 0);
+    // Without the wait only an idle stream is as good. In a capture that fails too, and the pass with it.
+    if (st == cudaSuccess || cudaStreamSynchronize(s_promo_) == cudaSuccess) tp2_promo_open_ = false;
+    return check_cuda(st, "tp2 promotion join", err_out);
+}
+
 bool Ds41Tp4Runtime::rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept {
+    if (!join_tp2_promo(err_out)) return false;
     if ((!aux_stream_used_ && !aux_stream_drain_failed_) || s_aux_ == nullptr) {
         return true;
     }

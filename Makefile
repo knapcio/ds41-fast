@@ -1872,6 +1872,14 @@ $(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include
 test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
 	./$(BUILD)/test_tp2_early_promote_gpu
 
+# DS41_TP2_COMBINE_TX on one GB10: the bytes in the send buffer, the request for the ring, and the time of both paths.
+.PHONY: test-tp2-combine-tx-gpu
+$(BUILD)/test_tp2_combine_tx_gpu: tests/test_tp2_combine_tx_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_gpu_direct_ring.hpp | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-tp2-combine-tx-gpu: $(BUILD)/test_tp2_combine_tx_gpu
+	./$(BUILD)/test_tp2_combine_tx_gpu
+
 # Routed experts of one decode step at the widths of one and two ranks, from a pool larger than the L2: the bytes of every
 # variant and the time of 40 layers. No model needed. SPLIT_MOE_ARGS="--width 2304 --rows 3 --experts 13".
 .PHONY: bench-split-moe-decode-gpu

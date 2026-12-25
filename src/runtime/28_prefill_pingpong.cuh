@@ -296,7 +296,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     if (rt->comm_.abort_transport) rt->comm_.abort_transport();
                     else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
                 }
-                for (cudaStream_t s : {rt->comm_stream_, rt->stream_, rt->s_aux_, rt->s_mhc_}) {
+                for (cudaStream_t s : {rt->comm_stream_, rt->stream_, rt->s_aux_, rt->s_promo_, rt->s_mhc_}) {
                     if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                         rt->mark_teardown_quarantined();
                     }
