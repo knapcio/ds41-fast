@@ -18,6 +18,8 @@ One and two Sparks, default settings, CUDA 13.5.79 build, vision on, GPU clock c
 
 All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
 
+**Three Sparks** were not measured in this version. The new defaults are only for one and two Sparks, but the fixes apply to three as well. The six GPU tests for three nodes pass, each run on one Spark. The [results for three Sparks](docs/tp3.md#benchmarks) are from v0.16.0.
+
 ### New (v0.19.0)
 
 - **One to four Sparks with one launcher:** the number of `DS41_HOSTS` selects the topology, and a single local Spark starts without SSH. Start with [TP=1](docs/tp1.md) or [TP=2](docs/tp2.md).

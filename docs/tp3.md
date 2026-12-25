@@ -2,6 +2,8 @@
 
 **Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
+**v0.19.0 was not measured on three Sparks.** The new defaults are only for one and two Sparks, but the fixes apply to three as well. The six GPU tests for three nodes pass, each run on one Spark. The results on this page are from v0.16.0.
+
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
 | [Switchless ring](#cables): three cables, no switch | Qualified (`v0.16.0`) | **SparkIndex 2.3 = 85.2** ([below](#benchmarks)) |
