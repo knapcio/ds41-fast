@@ -5612,10 +5612,13 @@ private:
         int            n_act     = 0;
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
+        const ds41::tp2_prefill_tma::JoinedRows* joined = nullptr; // the rows of several chunks, see tp2_join_chunks()
     };
     // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared pass one chunk of up
     // to eight prompts.
     static constexpr int kTp2MaxPrefillChunks = std::max(ds41::shared_prefill::kMaxParts, ds41::tp1_lm::kMaxSubchunks);
+    static constexpr int kTp2MaxWaveLaunches  = std::max(kTp2MaxPrefillChunks, ds41::tp2_prefill_tma::kJoinMaxLaunches);
+    static_assert(kTp2MaxPrefillChunks <= ds41::tp2_prefill_tma::kJoinMaxChunks);
 
     bool drain_tp2_pf_prestream(std::string* err_out = nullptr) noexcept;
     bool finish_tp2_prefill_reads(std::string* err_out) noexcept;
@@ -5638,7 +5641,11 @@ private:
     int32_t* h_tp2_guess_blk_  = nullptr;
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
-    bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk) const noexcept;
+    bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk, int rows = 0) const noexcept;
+    int  tp2_wave_pair_cap() const noexcept { return cfg_.max_batch_tokens * kTopK; } // rows of d_moe_act_fp8_
+    bool tp2_can_join(const Tp2PrefillChunk* chunks, int n_chunks, int rows) const noexcept;
+    bool tp2_join_chunks(const Tp2PrefillChunk* chunks, int n_chunks, int rows, const std::function<bool(int)>& bind_csr,
+                         std::string* err_out);
     bool tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar, std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
                          bool cold, bool only, std::string* err_out);
@@ -5834,7 +5841,7 @@ private:
     int32_t*       h_tp2_pf_active_exp_   = nullptr; // pinned [384]
     int32_t*       h_tp2_pf_expert_offs_  = nullptr; // pinned [385]
     int32_t*       h_tp2_pf_ei_map_       = nullptr; // pinned [3 * 384] ([0]=b0, [1]=b1, [2]=hot)
-    int32_t*       h_tp2_pf_num_sub_      = nullptr; // pinned [2 * kTp2MaxPrefillChunks]: sweep [bank][chunk]; sliced path [0]=b0, [1]=b1, [2]=hot_even, [3]=hot_odd
+    int32_t*       h_tp2_pf_num_sub_      = nullptr; // pinned [2 * kTp2MaxWaveLaunches]: sweep [bank][launch]; sliced path [0]=b0, [1]=b1, [2]=hot_even, [3]=hot_odd
     int32_t*       d_tp2_pf_ei_map_     = nullptr; // [2 * 384]
     int32_t*       d_tp2_pf_num_sub_    = nullptr; // [2]
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
@@ -5855,6 +5862,16 @@ private:
     ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
     bool                                               tp2_w2_one_fence_ = false;   // DS41_W2_ONE_FENCE
     uint32_t*      d_tp2_pf_ticket_     = nullptr; // [tp2_ticket_words(tp2_sweep_max_rows())]
+
+    // DS41_PREFILL_JOIN_CHUNKS: one CSR over all chunks of a sweep
+    bool             tp2_join_on_       = false;
+    Tp2PrefillChunk  tp2_join_{};                 // its tables
+    ds41::tp2_prefill_tma::JoinedRows tp2_join_rows_{};
+    int32_t*         h_tp2_join_tab_    = nullptr; // pinned: active experts, offsets, then JoinFirst
+    int32_t*         d_tp2_join_tab_    = nullptr;
+    int32_t*         d_tp2_join_expert_rows_ = nullptr; // [tp2_sweep_max_rows() * 6]
+    float*           d_tp2_join_pair_rw_     = nullptr;
+    uint8_t*         d_tp2_join_pair_slot_   = nullptr;
 };
 
 // Lightweight debug/unit-test wrappers around the runtime's exact MXFP8 linear kernels

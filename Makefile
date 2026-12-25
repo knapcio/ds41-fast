@@ -1794,6 +1794,9 @@ $(BUILD)/test_prefill_moe_width_gpu_%: tests/test_prefill_moe_width_gpu.cu tests
 $(BUILD)/test_tp2_prefill_waves_gpu_1152 $(BUILD)/test_tp2_prefill_waves_gpu_2304: $(BUILD)/test_tp2_prefill_waves_gpu_%: tests/test_tp2_prefill_waves_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh tests/shared_w2_reference.cuh include/ds41_tp2_prefill_tma.cuh include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_decode_moe_opt.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_direct_mr.cuh $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -DDS41_FIXTURE_INTER=$* -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
 
+$(BUILD)/bench_tp1_super_csr_gpu: tests/bench_tp1_super_csr_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh include/ds41_tp2_prefill_tma.cuh include/ds41_tp2_prefill_tma.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_l2reuse.cuh | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+
 .PHONY: test-tp2-prefill-waves-gpu
 test-tp2-prefill-waves-gpu: $(BUILD)/test_tp2_prefill_waves_gpu_1152 $(BUILD)/test_tp2_prefill_waves_gpu_2304
 	./$(BUILD)/test_tp2_prefill_waves_gpu_1152

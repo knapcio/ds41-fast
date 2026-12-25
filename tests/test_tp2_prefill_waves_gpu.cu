@@ -243,6 +243,84 @@ struct Rig {
         return int(plan.waves.size());
     }
 
+    // The same pass with one CSR over all chunks (DS41_PREFILL_JOIN_CHUNKS), launches of at most `cap` pairs. Returns the
+    // number of launches.
+    int joined_sweep(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool alias, Form form, int cap) {
+        struct Tables {
+            int M = 0, n_act = 0;
+            std::array<int32_t, kE> active_exp{};
+            std::array<int32_t, kE + 1> expert_offs{};
+        };
+        const auto plan = begin(chunks, resident, alias);
+        std::vector<Tables> of(chunks.size());
+        size_t all = 0;
+        for (size_t s = 0; s < chunks.size(); ++s) {
+            const Chunk& c = *chunks[s];
+            of[s].M = c.M();
+            of[s].n_act = int(c.act.size());
+            std::copy(c.act.begin(), c.act.end(), of[s].active_exp.begin());
+            std::copy_n(c.csr.h_offs.begin(), c.act.size() + 1, of[s].expert_offs.begin());
+            all += size_t(c.M()) * 6;
+        }
+        Tables j;
+        tma::JoinFirst first{};
+        CHECK_TRUE(size_t(cap) <= pairs, "room for the activations");
+        CHECK_TRUE(tma::plan_join(of.data(), int(of.size()), cap, j, first), "join plan");
+        CHECK_TRUE(size_t(j.expert_offs[size_t(j.n_act)]) == all, "pairs of the join plan");
+        Buf<int32_t> act(kE), offs(kE + 1), to(sizeof(first) / 4), j_rows(all);
+        Buf<float> j_rw(all);
+        Buf<uint8_t> j_slot(all);
+        act.put(j.active_exp.data()); offs.put(j.expert_offs.data()); to.put(first[0].data());
+        j_rows.fill(0xff); j_rw.fill(0x55); j_slot.fill(0x55);
+        tma::JoinedRows of_chunk{};
+        size_t row = 0;
+        for (size_t s = 0; s < chunks.size(); ++s) {
+            const Chunk& c = *chunks[s];
+            of_chunk.act[s] = c.x.p; of_chunk.scale[s] = c.xs.p; of_chunk.shared[s] = alias ? c.out.p : c.shared.p; of_chunk.out[s] = c.out.p;
+            of_chunk.ticket[s] = ticket.p + row * tma::kW2Bands;
+            row += size_t(c.M());
+            ds41::runtime::rt_tp2_join_csr_kernel<<<kSms, 512>>>(c.csr.offs, c.csr.rows, c.rw.p, c.csr.slot, of[s].n_act,
+                of[s].expert_offs[size_t(of[s].n_act)], int(s), to.p + s * kE, j_rows.p, j_rw.p, j_slot.p);
+        }
+        std::vector<int32_t> ei(tma::kTileCap), moff(tma::kTileCap);
+        std::array<const uint8_t*, kE> bases{};
+        auto table = std::make_unique<tma::WaveTable>();
+        int launches = 0;
+        for (size_t wi = 0; wi < plan.waves.size(); ++wi) {
+            const auto& wave = plan.waves[wi];
+            const size_t bank = wi & 1u;
+            bases.fill(nullptr);
+            for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, is_compact(form, resident[e]));
+            CHECK_TRUE(tma::fill_wave_table(bases.data(), slots.index, slots.maps, *table), "wave table");
+            CHECK_CUDA(cudaMemcpy(maps.p + bank, table.get(), sizeof(tma::WaveTable), cudaMemcpyHostToDevice));
+            const auto part = wl::find_wave_csr_slice(j.active_exp.data(), j.n_act, wave.e_lo, wave.e_hi);
+            CHECK_TRUE(part.valid, "wave slice");
+            for (int at = part.ei_begin, end = at + part.ei_count; at < end; ++launches) {
+                const int n = tma::join_experts(j.expert_offs.data(), at, end, cap), p0 = j.expert_offs[size_t(at)];
+                const int n_tiles = tiles(j.expert_offs.data(), at, n, ei.data(), moff.data());
+                tile_ei.put(ei.data()); tile_moff.put(moff.data());
+                wave_experts.put(std::array<int32_t, 2>{n, n}.data()); wave_tiles.put(std::array<int32_t, 2>{n_tiles, n_tiles}.data());
+                ctr.fill(0);
+                Tp2WaveLaunch l{};
+                l.shared = of_chunk.shared[0]; l.M = std::min(int(row), w::kP43aMaxM); l.inter = kI;
+                l.expert_rows = j_rows.p; l.pair_rw = j_rw.p; l.pair_slot = j_slot.p;
+                l.expert_offs = offs.p + at; l.active_exp = act.p + at; l.num_active = wave_experts.p; l.experts = n;
+                l.pairs = j.expert_offs[size_t(at + n)] - p0;
+                CHECK_TRUE(l.pairs <= cap, "pairs of a launch");
+                l.table = maps.p + bank;
+                l.tile_ei = tile_ei.p; l.tile_moff = tile_moff.p; l.num_tiles = wave_tiles.p;
+                l.work_items = items.p; l.num_work = jobs.p; l.work_cap = kCap;
+                l.inter_fp8 = inter.p - size_t(p0) * kI; l.inter_scale = inter_sc.p - size_t(p0) * kKBlks;
+                l.w2_ctr = ctr.p; l.sm_count = kSms; l.one_fence = one_fence; l.joined = &of_chunk;
+                CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, nullptr));
+                CHECK_CUDA(cudaDeviceSynchronize());
+                at += n;
+            }
+        }
+        check_tickets();
+        return launches;
+    }
+
     // The tensor-core sweep of one chunk with moving experts and without a device-wide sync between the waves.
     int queued_sweep(Chunk& c, const std::array<bool, kE>& resident, bool alias, Form form) {
         const auto plan = begin({&c}, resident, alias);
@@ -305,9 +383,12 @@ struct Rig {
 
     // The M128 tiles of the experts [lo, lo + count).
     static int tiles(const Chunk& c, int lo, int count, int32_t* ei, int32_t* moff) {
+        return tiles(c.csr.h_offs.data(), lo, count, ei, moff);
+    }
+    static int tiles(const int32_t* offs, int lo, int count, int32_t* ei, int32_t* moff) {
         int n = 0;
         for (int i = 0; i < count; ++i) {
-            const int rows = c.csr.h_offs[size_t(lo + i + 1)] - c.csr.h_offs[size_t(lo + i)];
+            const int rows = offs[lo + i + 1] - offs[lo + i];
             for (int j = 0; j < rows; j += tma::kTileRows, ++n) {
                 CHECK_TRUE(n < tma::kTileCap, "tile table");
                 ei[n] = i; moff[n] = j;
@@ -416,15 +497,39 @@ int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks) {
         rig.sweep({c}, on, true, false);
         solo.push_back(c->out.get());
     }
+    int checks = 0;
+    const auto same = [&](const std::string& how) {
+        for (size_t i = 0; i < chunks.size(); ++i, ++checks) {
+            chunks[i]->out.compare(solo[i], (std::to_string(chunks.size()) + " chunks" + how + ", chunk " + std::to_string(i)).c_str());
+        }
+    };
     for (const int way : {0, 1, 2}) { // P43A, pipelined, scalar
         rig.pipe = way == 1;
         rig.sweep(chunks, on, way != 2, false);
-        for (size_t i = 0; i < chunks.size(); ++i) {
-            chunks[i]->out.compare(solo[i], (std::to_string(chunks.size()) + " chunks, chunk " + std::to_string(i)).c_str());
+        same(way == 0 ? "" : way == 1 ? ", pipe" : ", scalar");
+    }
+    rig.pipe = false; // a joined launch never uses it
+    // One CSR over all of them, with room for all pairs of a wave and with as little as the largest expert needs.
+    std::array<int, kE> rows{};
+    int all = 0;
+    for (const Chunk* c : chunks) {
+        for (size_t i = 0; i < c->act.size(); ++i) rows[size_t(c->act[i])] += c->csr.h_offs[i + 1] - c->csr.h_offs[i];
+        all += c->M() * 6;
+    }
+    const int most = *std::max_element(rows.begin(), rows.end()), room = std::min(all, int(rig.pairs));
+    if (most > room) return checks;
+    int launches[2]{};
+    for (const int cap : {room, most}) {
+        for (const Form form : {Form::kRaw, Form::kCompactResidents, Form::kCompactFile}) for (const bool one_fence : {false, true}) {
+            const bool alias = form == Form::kCompactResidents;
+            rig.one_fence = one_fence;
+            launches[cap == most] = rig.joined_sweep(chunks, on, alias, form, cap);
+            same(", joined, cap " + std::to_string(cap) + (one_fence ? ", one fence" : ", two fences"));
         }
     }
-    rig.pipe = false;
-    return int(3 * chunks.size());
+    CHECK_TRUE(most == room || launches[1] > launches[0], "the smaller cap split no wave");
+    std::printf("%zu chunks, %d pairs: %d and %d joined launches equal to one chunk at a time\n", chunks.size(), all, launches[0], launches[1]);
+    return checks;
 }
 
 // Milliseconds of W1/W3 alone with captured routings, one wave of all experts: P43A, then the pipelined kernel. The order
