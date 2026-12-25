@@ -68,7 +68,9 @@ private:
 
 // What a layer of a pass on one rank costs: a part for the experts from the drive, which from about 1,000 rows on hardly
 // depends on the rows, and a part for the GPU. Fitted to natural text (60 tokens alone take 4.7 s, 1,200 take 9.4 s and
-// 16,384 take 15.2 s); a repetitive one takes 0.6 to 0.7 of it. So the ratio is measured at every stop.
+// 16,384 take 15.2 s). The ratio to that is measured at every stop, for a slower drive or GPU. It never goes below 1: text
+// whose experts are in memory takes a fifth, but the next prompt may be natural text again, and a chunk that is expected to
+// end in time runs whole and measures nothing.
 class LayerClock {
 public:
     static double expected_ms(int rows) noexcept {
@@ -79,7 +81,7 @@ public:
     void   note(int rows, bool tail, int layers, double ms) noexcept {
         if (rows <= 0 || layers <= 0 || !(ms > 0.0)) return;
         double& r = ratio_[tail ? 1 : 0];
-        r = 0.5 * (r + std::clamp(ms / (layers * expected_ms(rows)), 0.1, 10.0));
+        r = 0.5 * (r + std::clamp(ms / (layers * expected_ms(rows)), 1.0, 10.0));
     }
 
 private:
