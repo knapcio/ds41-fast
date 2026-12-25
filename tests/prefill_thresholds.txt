@@ -100,12 +100,14 @@
 6 27_layer_forward.cuh: M <= 128
 1 27_layer_forward.cuh: M <= ds41::mhc_behind_ar::kMhcSplitScratchMaxM
 1 27_layer_forward.cuh: M > 128
+1 27_layer_forward.cuh: M >= 4096
 1 27_layer_forward.cuh: M_q > 1024
 2 27_layer_forward.cuh: M_q > 128
 1 27_layer_forward.cuh: M_q >= 1024
 1 27_layer_forward.cuh: M_q >= 256
 1 27_layer_forward.cuh: M_q >= 4096
 1 27_layer_forward.cuh: rows >= 1024
+1 27_layer_forward.cuh: rows >= p21b::kMhcW1MinRows
 1 27b_prefill_slice.cuh: ma <= 1024
 1 27b_prefill_slice.cuh: mb <= 1024
 1 27b_prefill_slice.cuh: rows >= sp_min_m
@@ -274,6 +276,9 @@
 1 ds41_prefill_mhc_direct_ag.cuh: M >= 3072
 1 ds41_prefill_mhc_direct_ag.cuh: Mb <= 8192
 1 ds41_prefill_mhc_direct_ag.cuh: Mb >= 3584
+1 ds41_prefill_mhc_direct_ag.cuh: kMhcW1MinRows = 1024
+1 ds41_prefill_mhc_direct_ag.cuh: m < 16
+1 ds41_prefill_mhc_direct_ag.cuh: m > 15
 1 ds41_prefill_mhc_opt.cuh: M <= 2048
 1 ds41_prefill_mhc_opt.cuh: M <= 4096
 1 ds41_prefill_mhc_opt.cuh: M <= 8192

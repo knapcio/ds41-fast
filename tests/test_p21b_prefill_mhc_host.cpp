@@ -87,7 +87,7 @@ void test_env_and_constants() {
     CHECK(parse_p21b_flag("FALSE", true) == false, "FALSE -> false");
     CHECK(parse_p21b_flag("no", true) == false, "no -> false");
     CHECK(parse_p21b_flag("No", true) == false, "No -> false");
-    CHECK(parse_mhc_w1(nullptr) == kMhcW1Default && parse_mhc_w1("") == kMhcW1Default, "W=1 mHC default");
+    CHECK(parse_mhc_w1(nullptr) == kMhcW1Default && parse_mhc_w1("") == kMhcW1Default && kMhcW1Default == 15, "W=1 mHC default");
     CHECK(parse_mhc_w1("0") == 0 && parse_mhc_w1("1") == 1 && parse_mhc_w1("3") == 3 && parse_mhc_w1("7") == 7 &&
               parse_mhc_w1("15") == 15, "W=1 mHC modes");
     CHECK(parse_mhc_w1("2") == kMhcW1Frame && parse_mhc_w1("4") == 0 && parse_mhc_w1("14") == kMhcW1Frame,
