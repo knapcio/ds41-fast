@@ -2384,7 +2384,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // One config for the plan, the dead-row limit and the feedback of this step.
     const ds41::c1::TreeCostV2Config step_tree_cost_v2 = engine->c1_tree_cost_v2.for_step(
         (tp2_gov_step && engine->tp3_cost.on()) ? engine->tp2_dynamic_k.p_cold_ewma() : -1.0,
-        live_request_count, pre_partition_elig_count);
+        live_request_count, pre_partition_elig_count,
+        elig_ids.size() == 1u && engine->reqs.at(elig_ids[0]).params.temperature <= 0.0f);
     const double step_expert_cost_scale =
         (tp2_gov_step && engine->tp3_cost.on())
             ? ds41::tp3_cost::offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),

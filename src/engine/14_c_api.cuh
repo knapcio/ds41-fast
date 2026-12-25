@@ -3611,7 +3611,7 @@ static ds41_status_t ds41_engine_submit_internal(
             engine->oco_gumbel_cfg,
             engine->hfd_think_guard_cfg,
             engine->static_spec_cost,
-            engine->c1_tree_cost_v2);
+            engine->c1_tree_cost_v2.for_step(-1.0, 1, 1, r.params.temperature <= 0.0f));
         r.propcal_p19c.reset(engine->propcal_p19c_cfg);
         r.sam_cal_p19c.reset();
         if (resumed_parked) {
