@@ -20,7 +20,6 @@
 //                                  layer after it, made with the router of that one. Default: 1
 //   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too.
 //                                  Default: 1 at W=1, 0 at W=2
-//
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -117,18 +116,16 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     return c;
 }
 
-// DS41_OFFLOAD_DOORBELL_FIRST, a sum. 1: a decode pass asks for its cold experts before its shared expert runs. The
-// router then runs alone and not in one grid with W1/W3 of the shared expert, which held the request back until all of
-// that grid was done. The shared expert follows on the side stream, beside the resident experts and the wait for the
-// drive. 2: it starts behind the router scores already. 4: the scores for the guess do.
-// The kernels and their inputs are the same, and so are the bits. No effect at W >= 3.
-inline constexpr unsigned kDoorbellFirst = 1u, kDoorbellSharedEarly = 2u, kDoorbellScoresEarly = 4u;
-
-inline unsigned doorbell_first_from(int world_size, const char* v) noexcept {
-    if (!ds41::tp::uses_nvme_offload(world_size)) return 0u;
-    if (v == nullptr || v[0] == '\0') return 0u;
-    const unsigned mask = (v[0] >= '0' && v[0] <= '7' && v[1] == '\0') ? static_cast<unsigned>(v[0] - '0') : 0u;
-    return (mask & kDoorbellFirst) != 0u ? mask : 0u;
+// DS41_OFFLOAD_DOORBELL_FIRST=1: a decode pass asks for its cold experts before its shared expert runs. The router then
+// runs alone and not in one grid with W1/W3 of the shared expert: the request waited for all of that grid, about 105 us
+// per layer at W=1 and 55 us at W=2. The shared expert follows the guess on the side stream, beside the resident
+// experts and the wait for the drive. It may not start before the request is out, because its blocks fill the GPU and
+// the small kernels in front of the request then wait for them.
+// The kernels compute the same values in another order, so the bits are the same. No effect at W >= 3.
+inline bool doorbell_first_from(int world_size, const char* v) noexcept {
+    if (!ds41::tp::uses_nvme_offload(world_size)) return false;
+    if (v == nullptr || v[0] == '\0') return world_size == 1;
+    return v[0] == '1' && v[1] == '\0';
 }
 
 inline Config config_from_env(int world_size) noexcept {

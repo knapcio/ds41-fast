@@ -3057,7 +3057,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u early_promote=%d doorbell_first=%u eviction=%s\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u early_promote=%d doorbell_first=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
@@ -3067,7 +3067,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  preload_s,
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
                  cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_,
-                 (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0, offload_doorbell_first_,
+                 (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0, offload_doorbell_first_ ? 1 : 0,
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
@@ -3156,7 +3156,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     release_slab(tp2_probation_slab_);
     release_slab(tp2_pad_slab_);
     tp2_router_pred_ = ds41::router_pred::Config{};
-    offload_doorbell_first_ = 0u;
+    offload_doorbell_first_ = false;
     cold_shield_cfg_ = ds41::cold_shield::Config{};
 
     auto freep = [preserve_gpu_bufs](auto*& p) noexcept {

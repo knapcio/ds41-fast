@@ -214,7 +214,7 @@ void Ds41Tp4Runtime::poison_nvme_offload() noexcept {
 }
 
 bool Ds41Tp4Runtime::launch_offload_router_pred(
-    int layer_id, int M, const __nv_bfloat16* d_x_norm, RouterPredPart part, bool& launched, std::string* err_out
+    int layer_id, int M, const __nv_bfloat16* d_x_norm, bool& launched, std::string* err_out
 ) {
     launched = false;
     const int next = layer_id + 1;
@@ -234,13 +234,6 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
     }
     aux_stream_used_ = true;
     launched         = true;
-    if (part == RouterPredPart::Scores) {
-        const LayerWeights& w = weights_->layer(next);
-        return check_cuda(ds41::router_pred::launch_nvme_predict_scores(
-                              d_x_norm, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
-                              d_tp2_pred_raw_, M, w.shared_w1.rows, s_aux_),
-                          "next-layer router scores", err_out);
-    }
     const auto guess = [&](int target, bool second) {
         const LayerWeights& w = weights_->layer(target);
         return check_cuda(ds41::router_pred::launch_nvme_predict_next_layer_cold(
@@ -248,7 +241,7 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
                               w.ffn_gate_bias.data, w.ffn_gate_bias.dtype,
                               &tp2_slot_table_dev_->hot_slot_ptrs[target][0], d_tp2_req_seq_, tp2_doorbell_dev_,
                               d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, s_aux_,
-                              d_cold_shield_, second, part == RouterPredPart::Guess && !second),
+                              d_cold_shield_, second),
                           "next-layer router pred", err_out);
     };
     if (!guess(next, false)) return false;
@@ -316,7 +309,6 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     bool force_prefill_kernels,
     const std::function<bool()>& start_shared,
     const std::function<bool()>& finish_shared,
-    bool pred_scores_ready,
     const __nv_bfloat16* d_x_norm,
     float* d_moe_out,
     std::string* err_out
@@ -385,9 +377,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         }
         // While this layer computes and its cold experts come in: guess those of the next one for the proxy.
         bool pred_launched = false;
-        if (!launch_offload_router_pred(layer_id, M, d_x_norm, pred_scores_ready ? RouterPredPart::Guess : RouterPredPart::Both,
-                                        pred_launched, err_out) ||
-            !start_shared()) return false;
+        if (!launch_offload_router_pred(layer_id, M, d_x_norm, pred_launched, err_out) || !start_shared()) return false;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
@@ -1389,7 +1379,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // DS41_OFFLOAD_DOORBELL_FIRST: the same split of the grid, on the path that asks the drive for cold experts. The
     // other offload path (cold banks) keeps the grid.
     const bool doorbell_first =
-        offload_doorbell_first_ != 0u && nvme_offload_active_ && binv_cosched_sh_router_ok && !use_rank2_router &&
+        offload_doorbell_first_ && nvme_offload_active_ && binv_cosched_sh_router_ok && !use_rank2_router &&
         M <= rr::kRouterMaxRows && !ds41::p20bd::env_cert_int8_router() &&
         nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
     const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router && !doorbell_first;
@@ -1514,18 +1504,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         tap = nullptr; // Captured by value in the kernel arguments.
     };
     bool sp_moe_ag_done = false;
-    bool pred_scores_ready = false;
     if (doorbell_first) {
         if (!check_cuda(ds41::decode_fused::launch_binv_router_only_gemv_p17e(
                 d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data), d_router_raw_,
                 M, I_shared, H, stream_), "router ahead of the shared expert", err_out)) {
             return false;
         }
-        if ((offload_doorbell_first_ & ds41::router_pred::kDoorbellScoresEarly) != 0u &&
-            !launch_offload_router_pred(layer_id, M, d_x_in, RouterPredPart::Scores, pred_scores_ready, err_out)) {
-            return false;
-        }
-        if ((offload_doorbell_first_ & ds41::router_pred::kDoorbellSharedEarly) != 0u && !start_shared()) return false;
         launch_topk_csr();
     } else if (use_rank2_router) {
         // The whole shared expert already runs on s_aux_. Rank 2's top-6 kernel writes into its packet and
@@ -1973,7 +1957,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,
-                start_shared, finish_shared, pred_scores_ready, d_x_in, d_moe_out, err_out)) {
+                start_shared, finish_shared, d_x_in, d_moe_out, err_out)) {
             return false;
         }
         shared_out_scope.restore();

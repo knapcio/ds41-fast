@@ -5,7 +5,7 @@
 // `merge_hint` make of the same scores: also when one of the layers has no guess and an old hint is still there.
 //
 // DS41_OFFLOAD_DOORBELL_FIRST: at the expert widths of one and two nodes, the router alone and the shared expert alone
-// beside the top-6/CSR kernel leave the same bytes as their common grid, for 1 to 32 rows.
+// leave the same bytes as their common grid, for 1 to 32 rows.
 
 #include "ds41_nvme_router_pred.cuh"
 
@@ -99,25 +99,19 @@ static void test_doorbell_first(int width, std::mt19937& rng) {
                                                                      width, x, gate, f32(0), m, H, s));
         csr(m);
         const auto grid = read();
-        // `early`: the shared expert starts behind the scores, else behind the CSR as with the request of a layer.
-        for (const bool early : {false, true}) {
-            const auto shared = [&]() {
-                CU(cudaEventRecord(fork, s));
-                CU(cudaStreamWaitEvent(side, fork, 0));
-                CU(df::launch_shared_w1w3_swiglu_quant_p12(a, sa, w1, s1, w3, s3, f32(1), arrive, out + at[2], out + at[3], m, width, H, side));
-                CU(cudaEventRecord(join, side));
-            };
-            CU(df::launch_binv_router_only_gemv_p17e(x, gate, f32(0), m, width, H, s));
-            if (early) shared();
-            csr(m);
-            if (!early) shared();
-            CU(cudaStreamWaitEvent(s, join, 0));
-            const auto split = read();
-            for (int i = 0; i < kParts; ++i) {
-                if (std::memcmp(grid.data() + at[i], split.data() + at[i], part[i]) == 0) continue;
-                std::fprintf(stderr, "FAIL doorbell first: width %d, %d rows, output %d differs\n", width, m, i);
-                std::exit(1);
-            }
+        // The launch order of src/runtime/26_moe.cuh.
+        CU(df::launch_binv_router_only_gemv_p17e(x, gate, f32(0), m, width, H, s));
+        csr(m);
+        CU(cudaEventRecord(fork, s));
+        CU(cudaStreamWaitEvent(side, fork, 0));
+        CU(df::launch_shared_w1w3_swiglu_quant_p12(a, sa, w1, s1, w3, s3, f32(1), arrive, out + at[2], out + at[3], m, width, H, side));
+        CU(cudaEventRecord(join, side));
+        CU(cudaStreamWaitEvent(s, join, 0));
+        const auto split = read();
+        for (int i = 0; i < kParts; ++i) {
+            if (std::memcmp(grid.data() + at[i], split.data() + at[i], part[i]) == 0) continue;
+            std::fprintf(stderr, "FAIL doorbell first: width %d, %d rows, output %d differs\n", width, m, i);
+            std::exit(1);
         }
         if (m == 1) first = grid;
         else CHECK(std::memcmp(first.data() + at[2], grid.data() + at[2], size_t(width)) == 0); // a row does not depend on m

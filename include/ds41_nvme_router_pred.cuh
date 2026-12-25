@@ -130,17 +130,6 @@ static __global__ void rt_nvme_predict_next_layer_cold_kernel(
     ds41::tp2::abi_dev_st_release_sys_u64(&doorbell->prefetch_seq, seq + 2ull);
 }
 
-// The first launch: the scores do not depend on the request of layer L.
-inline cudaError_t launch_nvme_predict_scores(
-    const __nv_bfloat16* d_x_norm, const __nv_bfloat16* next_gate_weight, float* d_raw,
-    int M, int I_shared, cudaStream_t stream
-) {
-    if (M < 1 || M > kMaxRows) return cudaErrorInvalidValue;
-    // No PDL: a dependent start would tie the kernel to whatever this stream ran before it.
-    return ds41::decode_fused::launch_binv_router_only_gemv_p17e(
-        d_x_norm, next_gate_weight, d_raw, M, I_shared, kHiddenSize, stream, /*pdl_override=*/0);
-}
-
 // `next_*` are those of layer L+1. The caller has posted the request of layer L on a stream that `stream` follows,
 // and keeps `d_x_norm` and `*d_req_seq` as they are until both launches are done. With `second`, `next_*` are those of
 // layer L+2, and the launches for L+1 come before on the same stream.
@@ -154,12 +143,12 @@ inline cudaError_t launch_nvme_predict_next_layer_cold(
     float* d_raw,                           // [kMaxRows, 384] scratch
     int next_layer, int M, int I_shared, uint32_t max_candidates, cudaStream_t stream,
     const ds41::cold_shield::Rows* d_cold_shield = nullptr,
-    bool second = false,
-    bool scores_ready = false               // launch_nvme_predict_scores() ran before on this stream
+    bool second = false
 ) {
     if (M < 1 || M > kMaxRows) return cudaErrorInvalidValue;
-    const cudaError_t err = scores_ready ? cudaSuccess
-        : launch_nvme_predict_scores(d_x_norm, next_gate_weight, d_raw, M, I_shared, stream);
+    // No PDL: a dependent start would tie the kernel to whatever this stream ran before it.
+    const cudaError_t err = ds41::decode_fused::launch_binv_router_only_gemv_p17e(
+        d_x_norm, next_gate_weight, d_raw, M, I_shared, kHiddenSize, stream, /*pdl_override=*/0);
     if (err != cudaSuccess) return err;
     rt_nvme_predict_next_layer_cold_kernel<<<1, kNumRoutedExperts, 0, stream>>>(
         d_raw, next_gate_bias, next_bias_dtype, next_hot_slot_ptrs, d_req_seq, doorbell,
