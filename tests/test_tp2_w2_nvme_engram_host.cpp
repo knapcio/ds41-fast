@@ -159,6 +159,7 @@ void test_suite_1_role_major_pipelining() {
         Tp2NvmeEngineConfig ecfg{};
         ecfg.stripe_policy    = StripePolicy::Mdts128K;
         ecfg.pad_mod8_enabled = true;
+        ecfg.read_window      = false; // the two phases; the window has its own suite in test_tp2_nvme_uring_host.cpp
         Tp2NvmeUringEngine eng;
         W2_CHECK(eng.init(ecfg, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
 
