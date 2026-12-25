@@ -1,6 +1,6 @@
 # One and two Sparks: details
 
-How ds41-fast v0.19.0 runs a model that is larger than the memory, what each change brought, and what it costs. To install and start, use the pages for [one Spark](tp1.md) and [two Sparks](tp2.md); every setting is in [tuning](tuning.md).
+How ds41-fast v0.19.0 runs a model that is larger than the memory, what each change brought, and what it costs. To install and start, use the pages for [one Spark](tp1.md) and [two Sparks](tp2.md); the settings are in [tuning](tuning.md).
 
 **How to read the numbers:** they are for single changes, made while this version was developed, so do not add them up. The results of the finished version are on the pages of [TP=1](tp1.md#results) and [TP=2](tp2.md#results). "Same output bits" means that a request gets exactly the same answer with and without the setting.
 
@@ -25,7 +25,7 @@ How ds41-fast v0.19.0 runs a model that is larger than the memory, what each cha
 
 One and two Sparks · `DS41_TP2_AVG_CAP=auto`
 
-The model has 40 layers with 384 routed experts each. A directory decides per layer which of them stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot and leaves 8.5&nbsp;GiB on one Spark and 9.5&nbsp;GiB on two for the KV cache, buffers and images. The launcher gives the engine a memory floor 512&nbsp;MiB above `DS41_MIN_FREE_MIB`, so the KV cache stops growing before the memory watchdog acts. With two Sparks, both keep the same experts, and the start checks that: `residency_digest` in the log is a checksum of this state.
+The model has 40 layers with 384 routed experts each. On one Spark all of them take 259&nbsp;GiB on the SSD. With two, each Spark has half of every expert, together 129&nbsp;GiB. A directory decides per layer which of them stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot and leaves 8.5&nbsp;GiB on one Spark and 9.5&nbsp;GiB on two for the KV cache, buffers and images. The launcher gives the engine a memory floor 512&nbsp;MiB above `DS41_MIN_FREE_MIB`, so the KV cache stops growing before the memory watchdog acts. With two Sparks, both keep the same experts, and the start checks that: `residency_digest` in the log is a checksum of this state.
 
 Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM. The weights are the original ones, and a request gives the same output alone or next to others. The output is not expected to match that of another number of Sparks bit for bit, because each adds up a different number of partial sums.
 
@@ -45,7 +45,7 @@ Packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.62
 
 One Spark: `DS41_OFFLOAD_ROUTER_PRED=1` · two Sparks: `DS41_TP2_LOOKAHEAD_MAX=4`
 
-One Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`) and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there. Two Sparks only read a guess while guesses like it have been right often enough. With a single chat that is almost never the case, so there the read-ahead mostly helps when several chats run at the same time. A wrong guess costs a read and nothing else.
+One Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`) and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there. On one Spark, the first two matrices of all guesses are read first, then the third, as soon as the drive is free. A place for a guess takes 36&nbsp;MiB of memory on one Spark and 18&nbsp;MiB per Spark on two. Two Sparks only read a guess while guesses like it have been right often enough. With a single chat that is almost never the case, so there the read-ahead mostly helps when several chats run at the same time. A wrong guess costs a read and nothing else.
 
 ## Which expert leaves RAM
 
@@ -133,6 +133,11 @@ One and two Sparks
 
 Draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), and unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake. On two Sparks a single request with a temperature above 0 can draft up to eight tokens when its drafts hold (`DS41_TP2_C1_PLANNER_DEPTH=1`). Compared with five, that measured 0.5 to 2% faster for prose and code and 7 to 9% faster for structured text, with the same output. At temperature 0 structured text was 17% slower with it, so the limit stays at five there. On one Spark it made no difference and is off. With one active request, the engine can also drop the last drafts in the middle of a pass when the experts they need cost too many reads ("cold shield", `DS41_TP2_COLD_SHIELD=1`). The output stays the same. This is opt-in, because it did not make decoding faster.
 
+Two settings for this are only here:
+
+- `DS41_TP2_DEAD_ROWS_TAU` (adaptive): a late draft is dropped when its probability of being used is below 0.20, or below a higher value when many experts are missing. A number from `0` to `0.99` fixes the limit, and `0` keeps all drafts. With one active request at temperature 0 the limit applies only if you set a number, because `DS41_STREAM_PRICES` already weighs every draft.
+- `DS41_TP2_DK_MIN_K` (`0`): the shortest draft with one or two active requests. `0` lets the engine skip drafts when they do not pay.
+
 ### Draft length for one request at temperature 0
 
 One and two Sparks · `DS41_STREAM_PRICES=1` · on
@@ -188,13 +193,19 @@ One and two Sparks · `DS41_TP2_HOLD_MIB=1024` · on
 
 The GPU driver asks Linux for memory in pages of 2&nbsp;MiB. When free memory is cut into smaller pieces, Linux has to compact it first, and requests wait. The server now sets the pages it needs later aside while it starts. On one Spark with a forced shortage of such pages, the first image after a start took 6.7 instead of 57.8&nbsp;s (one run each). Two Sparks set the pages aside in the same way; the effect of a shortage was not measured there. [Long pauses](running.md#long-pauses) explains the signs.
 
+### Engram cache
+
+One and two Sparks · `DS41_ENGRAM_CACHE_MIB=384`
+
+The [Engram tables](architecture.md) are read from the SSD in every topology. The cache for them is small here, 384&nbsp;MiB per Spark or less. It gets smaller if less than `DS41_ENGRAM_SAFETY_FLOOR_MIB` (`3072`) or `DS41_MIN_FREE_MIB` + 512 would stay free; the higher one counts. The log shows the final size.
+
 ## Prompts on one and two Sparks
 
 ### Prefill in waves
 
 One and two Sparks
 
-For each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`), on two Sparks those of 768 tokens and more (`DS41_TP2_PREFILL_TMA_ROWS=768`). That brought the first token of prompts of 1K to 3K tokens about 1% earlier than with 4,096 (11 of 12 prompts, same output). On two Sparks, chunks of 10,240 tokens and more also compute the first two matrices of the experts in the pipelined kernel of v0.14.0 (`DS41_TP2_PREFILL_PIPE=1`): 128K tokens of repeated text, which need almost no reads, went through about 2.5% faster, and ordinary text of 8K to 64K tokens showed no difference. The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
+For each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`), on two Sparks those of 768 tokens and more (`DS41_TP2_PREFILL_TMA_ROWS=768`). That brought the first token of prompts of 1K to 3K tokens about 1% earlier than with 4,096 (11 of 12 prompts, same output). On two Sparks, chunks of 10,240 tokens and more also compute the first two matrices of the experts in the pipelined kernel of v0.14.0 (`DS41_TP2_PREFILL_PIPE=1`): 128K tokens of repeated text, which need almost no reads, went through about 2.5% faster, and ordinary text of 8K to 64K tokens showed no difference. The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`). On two Sparks a wave has up to 40 experts. A long prompt therefore costs far fewer reads per token than decoding.
 
 ### Experts as one stream
 
@@ -250,7 +261,7 @@ In the second half of the model, each layer needs fewer tokens of a prompt than 
 
 Two Sparks · `DS41_PREFILL_EVEN_ROWS=10240` · on
 
-A prompt that would end in a short chunk is cut into even ones, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599.
+A prompt that would end in a short chunk is cut into even ones, for example 24K tokens into 12K + 12K instead of 16K + 8K, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599.
 
 ## Prompts on one Spark
 
@@ -258,7 +269,7 @@ A prompt that would end in a short chunk is cut into even ones, with the same ou
 
 One Spark · `DS41_TP1_LAYER_MAJOR=1` · on
 
-Up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
+Up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once, so a 64K prompt reads those of these layers once instead of four times. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
 
 | Prompt | Chunk by chunk | Shared reads |
 | :--- | ---: | ---: |
@@ -310,13 +321,23 @@ Four readers fetch the Engram rows of layer 14 of a prompt while the SSD has no 
 
 One Spark · `DS41_PREFIX_MICRO_CONT=1` · on
 
-A text message of 1 to 1,024 new tokens continues from the end of the cached prompt, as on two and four Sparks. In 22 conversations of 1K to 48K tokens the first token came after 2.0 to 4.8&nbsp;s (2,200&nbsp;MHz). A replay of the last 5,000 tokens or so, which this avoids, took 6.9 to 7.5&nbsp;s. Answers and engine state were the same as after a cold prefill. For that, one Spark no longer joins layers 19 and 20 in cold prompts of about 1,000 to 2,500 tokens. One Spark now stores a conversation in the same bytes no matter how it was split into messages.
+A text message of 1 to 1,024 new tokens continues from the end of the cached prompt, as on two and four Sparks. In 22 conversations of 1K to 48K tokens the first token came after 2.0 to 4.8&nbsp;s (2,200&nbsp;MHz), and after 4.8 to 18.8&nbsp;s without the cache. A replay of the last 5,000 tokens or so, which this avoids, took 6.9 to 7.5&nbsp;s. Answers and engine state were the same as after a cold prefill. For that, one Spark no longer joins layers 19 and 20 in cold prompts of about 1,000 to 2,500 tokens. One Spark now stores a conversation in the same bytes no matter how it was split into messages.
 
 ### Experts of short prompts
 
 One Spark · `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1` · on
 
-The experts that a prompt of fewer than 128 new tokens reads from the SSD now stay in RAM for its answer, as those of longer prompts do. After a second without any request, the server also reads up to 16 experts per layer that recent short prompts had in common, up to about 11&nbsp;GB per pause, so that the next new conversation reads fewer. A new request waits only for the piece that is being read. Same output bits.
+The experts that a prompt of fewer than 128 new tokens reads from the SSD now stay in RAM for its answer, as those of longer prompts do. After a second without any request, the server also reads up to 16 experts per layer that recent short prompts had in common, up to about 11&nbsp;GB per pause, so that the next new conversation reads fewer. A new request waits only for the piece that is being read. Same output bits. Measured on one Spark at 2,200&nbsp;MHz, two starts without the two settings and one with both, 32 of 32 texts the same:
+
+| Time to the first token | Off | On |
+| :--- | ---: | ---: |
+| New prompt of 28 tokens (5 prompts) | 1.36&nbsp;s | 0.86&nbsp;s |
+| New prompt of 160 tokens (5) | 4.64&nbsp;s | 4.06&nbsp;s |
+| New prompt of 500 tokens (3) | 8.42&nbsp;s | 8.11&nbsp;s |
+| Follow-up message (2) | 4.76&nbsp;s | 3.72&nbsp;s |
+| Eight chats at once | 6.99&nbsp;s | 6.01&nbsp;s |
+
+Prompts of 2,000 tokens did not change. The eight chats decoded at 2.11 instead of 2.02&nbsp;tok/s each, and the last answer was done after 17.3 instead of 18.8&nbsp;s.
 
 ### Shared beginnings of conversations
 
@@ -350,6 +371,8 @@ Up to four waiting prompts of more than 1,024 tokens go through the model togeth
 | Staggered C4 lane, wall time | 97.0&nbsp;s | 90.8&nbsp;s |
 | Staggered C4 lane, longest pause of an answer | 8.5&nbsp;s | 4.7&nbsp;s |
 
+The first of several prompts starts alone when the engine was idle: four different 16K prompts sent at once had their first token after 13, 35, 35 and 35&nbsp;s, and one after the other after 12, 25, 38 and 51&nbsp;s. A short prompt waits for the long ones of its group: 2,844 tokens took 22 instead of 10&nbsp;s when they started together with three longer prompts.
+
 ## Launcher, packer, tools and tests
 
 The number of `DS41_HOSTS` selects the topology. A single host that is the local machine starts without SSH. New examples: `scripts/cluster1.conf.example` and `scripts/cluster2.conf.example`. For one and two Sparks, `pack/pack_model_1214.py` writes the routed experts to a file of their own, `rank<r>.experts.bin`, in the new `DS41EXPB` format. The launcher checks that file before a start. It also warns when `cluster.conf` still points to v0.17 or v0.18 files, and when Linux reports less free memory than there is, because `DS41_TP2_AVG_CAP=auto` then keeps fewer experts in RAM (`vm.watermark_boost_factor`, [what to do](tp1.md#if-the-start-fails)).
@@ -357,11 +380,31 @@ The number of `DS41_HOSTS` selects the topology. A single host that is the local
 - **Tools:** `scripts/fleet-doctor.py` checks a node and its pack before a start, `scripts/memguard.sh` is a memory watchdog for use without the launcher, and `scripts/seccomp-io-uring.json` allows `io_uring` in a Docker container.
 - **Tests:** `make test-tp1` and `make test-tp2` run the host tests of the new modes. `make test-tp2-shard-oracle-gpu`, `make test-tp2-prefill-waves-gpu`, `make test-tp2-early-promote-gpu` and `make test-offload-router-pred-gpu` run on one Spark without a pack.
 
+### A warning about the watermark boost
+
+One and two Sparks · `WARNING:` with `watermark boost` or `vm.watermark_boost_factor`
+
+The start goes on. When memory is fragmented, Linux can report up to 1.3&nbsp;GiB less free memory on a Spark than there is, and this can last. `DS41_TP2_AVG_CAP=auto` then keeps fewer experts in RAM (76 fewer in one measured case on one Spark; with two, both keep fewer), and images and long prompts can be refused earlier. `sudo sysctl -w vm.watermark_boost_factor=0` prevents it. To keep the setting, put `vm.watermark_boost_factor = 0` into a file in `/etc/sysctl.d/`. A boost that is already active and stays ends with a restart of the machine.
+
+### Files of a pack
+
+One and two Sparks · each Spark needs ten files
+
+| File, `<r>` is the rank | One Spark | Two Sparks, each |
+| :--- | ---: | ---: |
+| `rank<r>.experts.bin`: the 15,360 routed experts, with two Sparks half of each | 278.0&nbsp;GB | 139.0&nbsp;GB |
+| `engram_L1_rank<r>.bin` and `engram_L14_rank<r>.bin` | 209.7&nbsp;GB (2 × 104.9) | 104.9&nbsp;GB (2 × 52.4) |
+| `rank<r>.ds41`: everything else | 18.4&nbsp;GB | 13.6&nbsp;GB |
+| `ds41_cert_int8_head_rank<r>.bin`, `cert_int8_manifest.json`, `engram_manifest.json`, `engram_hash_meta_1214.bin`, `pack_manifest.json`, `tokenizer.json` | small | small |
+| **Together** | **506.9&nbsp;GB** | **257.8&nbsp;GB** |
+
+The start checks the header and the table of `rank<r>.experts.bin`, but not the weights in it, because reading the whole file would take too long. `DS41_VERIFY_EXPERTS_SHA256=1` checks them too.
+
 ## Fixes in detail
 
-These are for any number of Sparks. v0.18.1 already has some of them: wrong prompt `logprobs` (#63), memory that arrives too slowly, failed allocations, cached prompts after damaged numbers, and the log of the server.
+These are for any number of Sparks.
 
-- **Pauses during decode when `DS41_PEERS` is a Wi-Fi network (two to four Sparks):** every 10&nbsp;s rank 0 asked the other ranks over TCP whether their memory runs low, and the step waited for the answers. A lost packet cost 0.3 to 1.4&nbsp;s. While a request runs, the question now goes over the cables. v0.18.0 and v0.18.1 have the same pauses.
+- **Pauses during decode when `DS41_PEERS` is a Wi-Fi network (two to four Sparks):** every 10&nbsp;s rank 0 asked the other ranks over TCP whether their memory runs low, and the step waited for the answers. A lost packet cost 0.3 to 1.4&nbsp;s. While a request runs, the question now goes over the cables. v0.18.0 has the same pauses.
 - **Wrong prompt `logprobs` from 129 to 192 tokens (issue [#63](https://github.com/knapcio/ds41-fast/issues/63), reported by `@FedotCompot`):** `/v1/completions` with `echo` and `logprobs` returned wrong values that changed from call to call when a prompt, or the last chunk of a longer one, had 129 to 192 tokens. Two GPU streams raced for the compressed KV. Prompts up to 192 tokens are now scored with the prompt kernels, so the values no longer jump between 192 and 193 tokens; those for up to 128 tokens change slightly. Generated answers were not affected.
 - **Memory that arrives too slowly:** when free memory is cut into small pieces, Linux needs up to several seconds for each page that the context memory asks for. On three and four Sparks, one that needs more than 15&nbsp;s in total would miss the deadline of that step, and the whole cluster would have to be restarted (found by reading the code, not reproduced). Now a Spark asks for no more pages after 5&nbsp;s, and the server tries once more, only for what the request needs. Other requests wait during the two tries, about 10&nbsp;s and at worst about 17 to 20&nbsp;s (calculated, with the slowest page seen so far, 3.7&nbsp;s). If the second try fails too, the context memory does not grow for 30&nbsp;s. A request that does not fit then gets HTTP 503 (529 on `/v1/messages`) with the text to try again in a minute, and the server goes on. An image on one or two Sparks can need the two tries twice. A single page that takes much longer than 3.7&nbsp;s can still miss the deadline. Tested with a forced shortage and shorter time limits than in the release: on one Spark (2&nbsp;s) one 256K prompt got its memory with the second try, and another one was served after idle conversations were dropped. On two Sparks (0.06&nbsp;s) one of six 256K prompts sent at the same time was served and five got the 503, while the answer beside them kept its text and paused for 1.0&nbsp;s at most. [Long pauses](running.md#long-pauses) has the details.
 - **Failed allocations and thread starts:** when the system had no memory or no thread left, three places of the Engram code kept half of their work, and the process could end later at another place. They now undo it and pass the error to their caller.

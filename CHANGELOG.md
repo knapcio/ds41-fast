@@ -23,7 +23,7 @@ All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
 - **One to four Sparks with one launcher:** the number of `DS41_HOSTS` selects the topology, and a single local Spark starts without SSH. Start with [TP=1](docs/tp1.md) or [TP=2](docs/tp2.md).
 - **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`):** the longest pause fell from 13.6 to 3.7&nbsp;s. New prompts wait longer in return; `0` turns it off.
 - **Shared beginnings (one and two Sparks, opt-in, `DS41_PREFIX_SPLIT=1`):** new conversations reuse the system prompt and tools of an earlier one. This helps one conversation after the other, but several that start together can get slower.
-- **Quicker first answers (one Spark, `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1`):** experts of short prompts stay in RAM, and a pause is used to read those that the next conversation will probably need.
+- **Quicker first answers (one Spark, `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1`):** experts of short prompts stay in RAM, and a pause is used to read those that the next conversation will probably need. A new prompt of 28 tokens has its first token after 0.9 instead of 1.4&nbsp;s.
 - **Memory set aside at the start (one and two Sparks, `DS41_TP2_HOLD_MIB=1024`):** images and long prompts wait less when free memory is cut into small pieces.
 - **Vision on demand (one and two Sparks, `DS41_TP2_VISION_OFFLOAD=1`):** the vision weights are loaded when an image arrives and leave after 60&nbsp;s.
 - **Tools:** `scripts/fleet-doctor.py` checks a Spark and its pack, `scripts/memguard.sh` watches the memory without the launcher.
@@ -54,11 +54,11 @@ Measured at 2,200&nbsp;MHz in one to three starts, each change alone, so do not 
 - **Several long prompts (`DS41_PREFILL_SHARED=4`):** they share their reads too. The last of four 16K prompts has its first token after 34.8 instead of 50.9&nbsp;s.
 - **Short follow-up messages (`DS41_PREFIX_MICRO_CONT=1`):** first token after 2.0 to 4.8 instead of about 7&nbsp;s.
 - **No reuse that costs time (`DS41_PREFIX_PASS_COST=1`):** a cached beginning is used only if that is faster.
-- **Draft model partly on the SSD (`DS41_TP1_DSPARK_EXPERT_CACHE=50`):** the freed memory holds more experts of the main model. Code decodes 2.7% faster.
+- **Draft model partly on the SSD (`DS41_TP1_DSPARK_EXPERT_CACHE=50`):** the freed memory holds more experts of the main model. Prose decodes 1.4% and code 2.7% faster.
 
 ### Fixed (any number of Sparks)
 
-v0.18.1 already has some of these. [The long version](docs/one-and-two-sparks-details.md#fixes-in-detail).
+[The long version](docs/one-and-two-sparks-details.md#fixes-in-detail).
 
 - **Wrong prompt `logprobs` from 129 to 192 tokens** ([#63](https://github.com/knapcio/ds41-fast/issues/63), reported by `@FedotCompot`). Generated answers were not affected.
 - **Pauses while decoding when `DS41_PEERS` is a Wi-Fi network:** the memory check now goes over the cables.

@@ -25,7 +25,7 @@ TP is the number of Sparks that share the model. Build and APIs are the same eve
 ## ✨ What you get
 
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Fast:** 142&nbsp;tok/s on code (195&nbsp;tok/s structured) for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks (with or without a switch); 106 and 437&nbsp;tok/s on three; one and two Sparks are slower
+- **Fast:** 142&nbsp;tok/s on code (195&nbsp;tok/s structured) for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks (with or without a switch); 106 and 437&nbsp;tok/s on three; in `speedbench`, {{tp2.speedbench.geomean}} on two and {{tp1.speedbench.geomean}} on one (one stream)
 - **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms, and cached prompts replay in 4–14&nbsp;ms
 - **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots (one and two Sparks: 320K tokens, 16 slots)
 - **Vision:** PNG and JPEG input, up to 32 images (16,384 image tokens) per request, with 3.55× faster tensor-core image attention and nothing extra to download
@@ -60,6 +60,7 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 | Test | TP=2 | TP=1 |
 | :--- | ---: | ---: |
 | One stream, all prompts | **{{tp2.speedbench.geomean}}** | **{{tp1.speedbench.geomean}}** |
+| One stream, prose | {{tp2.speedbench.prose}} | {{tp1.speedbench.prose}} |
 | One stream, code | {{tp2.speedbench.code}} | {{tp1.speedbench.code}} |
 | 8 streams | {{tp2.sparkdash.c8}} | {{tp1.sparkdash.c8}} |
 | Cold prefill, 32K | {{tp2.sparkdash.prefill_32k}} | {{tp1.sparkdash.prefill_32k}} |
