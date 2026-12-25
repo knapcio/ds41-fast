@@ -141,7 +141,7 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 
 ## Results
 
-Measured on {{measured.date}} with one 200G cable and v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. {{tp2.start.free_gib}}&nbsp;GiB of memory were free on each Spark after the start. {{tp2.start.order}}
+Measured on {{measured.date}} with one 200G cable and v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, {{tp2.start.free_gib}}&nbsp;GiB of memory were free on each Spark, and RAM held {{tp2.start.experts_avg}} of the 384 experts per layer on average ({{tp2.start.experts_min}} to {{tp2.start.experts_max}}). {{tp2.start.order}}
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |

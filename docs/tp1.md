@@ -84,7 +84,7 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## Results
 
-Measured on {{measured.date}} with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. {{tp1.start.free_gib}}&nbsp;GiB of memory were free after the start. {{tp1.start.order}}
+Measured on {{measured.date}} with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, {{tp1.start.free_gib}}&nbsp;GiB of memory were free, and RAM held {{tp1.start.experts_avg}} of the 384 experts per layer on average ({{tp1.start.experts_min}} to {{tp1.start.experts_max}}). {{tp1.start.order}}
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
