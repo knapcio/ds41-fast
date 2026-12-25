@@ -116,14 +116,16 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     return c;
 }
 
-// DS41_OFFLOAD_DOORBELL_FIRST=1, opt-in: a decode pass asks for its cold experts before its shared expert runs. The router then
-// runs alone and not in one grid with W1/W3 of the shared expert: the request waited for all of that grid, about 105 us
-// per layer at W=1 and 55 us at W=2. The shared expert follows the guess on the side stream, beside the resident
-// experts and the wait for the drive. It may not start before the request is out, because its blocks fill the GPU and
-// the small kernels in front of the request then wait for them.
-// The kernels compute the same values in another order, so the bits are the same. No effect at W >= 3.
+// DS41_OFFLOAD_DOORBELL_FIRST=1, the default at W=1: a decode pass asks for its cold experts before its shared expert
+// runs. The router then runs alone and not in one grid with W1/W3 of the shared expert: the request waited for all of
+// that grid, about 105 us per layer at W=1 and 55 us at W=2. The shared expert follows the guess on the side stream,
+// beside the resident experts and the wait for the drive. It may not start before the request is out, because its
+// blocks fill the GPU and the small kernels in front of the request then wait for them. The kernels compute the same
+// values in another order, so the bits are the same. Default 0 at W=2, where the late promotions and the cold experts
+// beside the resident ones left no gain for prose. No effect at W >= 3.
 inline bool doorbell_first_from(int world_size, const char* v) noexcept {
-    return ds41::tp::uses_nvme_offload(world_size) && v != nullptr && v[0] == '1' && v[1] == '\0';
+    return ds41::tp::uses_nvme_offload(world_size) &&
+           ((v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : world_size == 1);
 }
 
 inline Config config_from_env(int world_size) noexcept {
