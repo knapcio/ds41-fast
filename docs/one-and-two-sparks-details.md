@@ -184,6 +184,16 @@ The draft model has 384 experts of its own. Half of them stay in RAM, and the fr
 | Four structured prompts, 200 tokens each | 22.94&nbsp;tok/s | 23.38&nbsp;tok/s | not run |
 | Eight chats at once, 80 tokens each, one run | 29.34&nbsp;tok/s | 29.56&nbsp;tok/s | not run |
 
+At temperature 1.0, also with 2,200&nbsp;MHz, eight chats at once gained more. This is one server start per setting, and all 24 texts were the same. The speeds are for all eight chats together:
+
+| Eight chats at once | Off | On |
+| :--- | ---: | ---: |
+| Prose, 400 tokens each, first round | 29.5&nbsp;tok/s | 30.8&nbsp;tok/s |
+| Prose, 400 tokens each, second round | 30.5&nbsp;tok/s | 32.0&nbsp;tok/s |
+| Eight other topics, 300 tokens each | 20.3&nbsp;tok/s | 21.4&nbsp;tok/s |
+
+With the setting on, 86 draft experts were read from the SSD in 50 waits of 4.6&nbsp;ms on average.
+
 ## Memory for experts
 
 ### More memory for experts
@@ -336,7 +346,7 @@ Four readers fetch the Engram rows of layer 14 of a prompt while the SSD has no 
 
 One Spark · `DS41_PREFIX_MICRO_CONT=1` · on
 
-A text message of 1 to 1,024 new tokens continues from the end of the cached prompt, as on two and four Sparks. In 22 conversations of 1K to 48K tokens the first token came after 2.0 to 4.8&nbsp;s (2,200&nbsp;MHz), and after 4.8 to 18.8&nbsp;s without the cache. A replay of the last 5,000 tokens or so, which this avoids, took 6.9 to 7.5&nbsp;s. Answers and engine state were the same as after a cold prefill. For that, one Spark no longer joins layers 19 and 20 in cold prompts of about 1,000 to 2,500 tokens. One Spark now stores a conversation in the same bytes no matter how it was split into messages.
+A text message of 1 to 1,024 new tokens continues from the end of the cached prompt, as on two and four Sparks. In 22 conversations of 1K to 48K tokens the first token came after 2.0 to 4.8&nbsp;s (2,200&nbsp;MHz), and after 4.8 to 18.8&nbsp;s without the cache. A replay of the last 5,000 tokens or so, which this avoids, took 6.9 to 7.5&nbsp;s. Answers and engine state were the same as after a cold prefill. For that, one Spark no longer joins layers 19 and 20 in cold prompts of about 1,000 to 2,500 tokens. One Spark now stores a conversation in the same bytes no matter how it was split into messages. On two Sparks the numbers and the answers are the same too, but the bytes in the KV cache can differ, because the same number can be stored in more than one form.
 
 ### Experts of short prompts
 
