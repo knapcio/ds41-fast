@@ -91,7 +91,7 @@ rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} spark-02:ds41-run/
 
 Rank 0 needs the same ten files with `rank0` in their names. Afterwards you can delete the files of rank 1 there.
 
-**A pack from before the compact form:** up to v0.18 the packer wrote every expert at its full size. Such a pack works as before, and you do not have to do anything. The size of `rank<r>.experts.bin` says which form it has: 145.0&nbsp;GB full, 139.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory, on both Sparks:
+**A pack made with a development build before v0.19.0:** the packer then wrote every expert at its full size. Such a pack still works, and you do not have to do anything. The size of `rank<r>.experts.bin` says which form it has: 145.0&nbsp;GB full, 139.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory, on both Sparks:
 
 ```bash
 python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp2" "$HOME/models/ds41-pack-tp2-compact"
@@ -101,7 +101,7 @@ python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp2" "$HOME/models/ds
 - It needs 139&nbsp;GB of free space per rank and took about 2 minutes here. The other files become hard links and need no space.
 - `pack_manifest.json` stays as it was, so it still lists the size of the old experts file. The engine does not read that entry, but the manifest must be the same on both Sparks. So convert both packs, or copy a new one to both.
 - Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory and start the server. The log says `experts file and resident slots: compact`.
-- Once the server runs, you can delete the old directory. Keep it if you want to go back to v0.18 or older: those versions refuse the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
+- Once the server runs, you can delete the old directory. Keep it if you want to go back to such a build: it cannot read the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
 
 Optional: this checks the free memory, the MTU, the error counters of the link and the headers of the pack files. Run it on each Spark with its own rank, and name the two network interfaces of the cable:
 
@@ -178,6 +178,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 9.5&nbsp;GiB for the KV cache, the Engram cache and buffers; both Sparks agree on a number that fits on both. A number sets the average per layer in places of 9&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
 | `DS41_TP2_COMPACT_SLOTS` | `1` | Only for a pack from before the compact form: `1` packs the scales in RAM, `0` keeps 9&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_WS_LOAN` | `0` | `1` lets experts use the prefill workspace while the server decodes: about 377 more places, with no more memory. A prompt or turn with 640 or more new tokens takes all of it back first, in about 50&nbsp;ms. The answers are the same. `2` also checks before every pass that nobody wrote into these places (slow, for tests) |
 | `DS41_TP2_EVICTION` | `lfu` | Which expert leaves RAM when a missing one comes in. `lfu`: the one used least of late. `corouted` also learns which experts are used together and keeps those that go with the present text. That is the default on one Spark, but on two it made no difference. The output is the same |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | Most experts to read ahead per layer, `1` to `4`, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED` | `0` | `1` lets the GPU guess with the router of the next layer instead, up to `DS41_OFFLOAD_ROUTER_PRED_K` (`3`) experts per layer. This is the default on one Spark. On two it measured 0 to 1.5% slower, so it stays off |
@@ -186,11 +187,12 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_DK_MIN_K` | `0` | Shortest draft with one or two active requests. `0` lets the engine skip drafts when they do not pay |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops late drafts that are unlikely to be used: below a probability of 0.20, more when many experts are missing. A number from `0` to `0.99` fixes the limit, `0` keeps all drafts |
 | `DS41_TP2_COLD_SHIELD` | `0` | `1` lets the engine drop drafts in the middle of a pass when the experts they need cost too many reads. The output stays the same. It is off because it did not make decoding faster |
-| `DS41_COPY_FIRST` | `1` | Drafts from the text of the conversation when the answer repeats it, without running the draft model |
+| `DS41_COPY_FIRST` | `0` | `1` copies up to five tokens from the last 512 instead of running the draft model. At temperature 0 a repeat of two tokens is enough, and most such copies fail, so decoding gets slower. Longer repeats, from six tokens, are copied either way. The output does not change |
 | `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |
 | `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model takes its exact scores from the LM head of the main model. `0` keeps a packed INT8 copy for that, which needs 281&nbsp;MiB more per Spark. The output is the same. With three or four Sparks the default is `0` |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step. `0` uses the older ones, with the same output bits |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
+| `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading experts while the GPU computes a prompt, and starts on the next layer early. `0` reads them bank by bank, with the same output bits |
 | `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Places that each of the two prefill banks has for itself; it borrows 32 more from decoding. `32` gives waves of 64 experts for 432&nbsp;MiB more memory |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
 | `DS41_ENC_CQSP64` | `1` | Prefill: each Spark computes the encoder attention of its own half of the prompt rows, which needs less traffic between the two. `0` splits the attention heads instead. The output is the same |

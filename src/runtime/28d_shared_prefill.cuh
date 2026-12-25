@@ -478,6 +478,9 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
     }
     if (aux_stream_drain_failed_ && !rejoin_aux_stream_checked(err_out, "shared prefill entry")) return false;
     if ((async_ckpt_faulted_ || async_ckpt_fsm_.active) && !finish_pending_async_checkpoint(err_out)) return false;
+    // The parts use the whole workspace in turn, and a layer lends slots only without a loan of its own.
+    if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
+    const Tp2WsPass ws_pass(*this, ds41::tp2_ws::kAllRows);
     if (has_pending_dspark_seed()) {
         TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
         if (!flush_pending_dspark_seed(err_out)) return false;

@@ -52,7 +52,7 @@ ls -l "$PACK"
 - A pack for two, three or four Sparks does not work here.
 - To pin one revision of the checkpoint, use the [longer version of these steps](running.md#2-pin-the-checkpoint-and-pack-all-ranks) with `WORLD=1`.
 
-**A pack from before the compact form:** up to v0.18 the packer wrote every expert at its full size. Such a pack works as before, and you do not have to do anything. The size of `rank0.experts.bin` says which form it has: 289.9&nbsp;GB full, 278.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory:
+**A pack made with a development build before v0.19.0:** the packer then wrote every expert at its full size. Such a pack still works, and you do not have to do anything. The size of `rank0.experts.bin` says which form it has: 289.9&nbsp;GB full, 278.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory:
 
 ```bash
 python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp1" "$HOME/models/ds41-pack-tp1-compact"
@@ -61,7 +61,7 @@ python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp1" "$HOME/models/ds
 - The old pack is only read. The script unpacks every new expert again from the drive and compares its SHA-256 with the original. `rank0.experts.bin` is then byte for byte the file that the packer writes today.
 - It needs 278&nbsp;GB of free space and took under 5 minutes here. The other files become hard links and need no space.
 - Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory and start the server. The log says `experts file and resident slots: compact`.
-- Once the server runs, you can delete the old directory. Keep it if you want to go back to v0.18 or older: those versions refuse the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
+- Once the server runs, you can delete the old directory. Keep it if you want to go back to such a build: it cannot read the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
 
 The directory must then have these ten files:
 
@@ -141,6 +141,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 8.5&nbsp;GiB for the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
 | `DS41_TP2_COMPACT_SLOTS` | `1` | Only for a pack from before the compact form: `1` packs the scales in RAM, `0` keeps 18&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_WS_LOAN` | `0` | `1` lets experts use the prefill workspace while the server decodes: about 264 more places, with no more memory. A prompt or turn with 640 or more new tokens takes all of it back first, in about 50&nbsp;ms. The answers are the same. `2` also checks before every pass that nobody wrote into these places (slow, for tests) |
 | `DS41_TP2_EVICTION` | `corouted` | Which expert leaves RAM when a missing one comes in. `corouted` learns while the server runs which experts are used together, and keeps those that go with the present text. `lfu` removes the one used least of late. The output is the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED_K` | `5` | Most experts to read ahead per layer, `1` to `6`. Each takes 36&nbsp;MiB of memory |
@@ -150,13 +151,14 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops late drafts that are unlikely to be used: below a probability of 0.20, more when many experts are missing. A number from `0` to `0.99` fixes the limit, `0` keeps all drafts |
 | `DS41_TP2_EARLY_PROMOTE` | `1` | Copies the first two weight matrices of a missing expert to its place in RAM while the GPU still waits for the third. `0` copies all three afterwards. The output is the same |
 | `DS41_TP2_COLD_SHIELD` | `0` | `1` lets the engine drop the last drafts in the middle of a pass when the experts they need cost too many reads. The output stays the same. It is off because it did not make decoding faster. `DS41_TP2_COLD_SHIELD_TAU` (`0.32`) sets how early it cuts: a higher value cuts more, `0` never cuts |
-| `DS41_COPY_FIRST` | `1` | Drafts from the text of the conversation when the answer repeats it, without running the draft model |
+| `DS41_COPY_FIRST` | `0` | `1` copies up to five tokens from the last 512 instead of running the draft model. At temperature 0 a repeat of two tokens is enough, and most such copies fail, so decoding gets slower. Longer repeats, from six tokens, are copied either way. The output does not change |
 | `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |
 | `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model takes its exact scores from the LM head of the main model. `0` keeps a packed INT8 copy for that, which needs 562&nbsp;MiB more. The output is the same. With three or four Sparks the default is `0` |
 | `DS41_PREFILL_CHUNK` | `16384` | Tokens per prefill chunk. Smaller chunks read the missing experts more often, which makes long prompts slower. If memory is short at the start, the engine uses `8192` and logs a warning |
 | `DS41_TP1_LAYER_MAJOR` | `1` | Lets the chunks of a long prompt share their reads in the first 20 layers. `0` runs chunk by chunk, with the same output bits. `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` (`4`) sets how many chunks go together, `2` to `8`. [More about both](tuning.md#shipped-defaults) |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step. `0` uses the older ones, with the same output bits |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
+| `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading experts while the GPU computes a prompt, and starts on the next layer early. `0` reads them bank by bank, with the same output bits |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
 | `DS41_OFFLOAD_EMBED` | `1` | Leaves `embed.weight` on the SSD. `0` keeps it in RAM |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |

@@ -478,8 +478,40 @@ static void test_model() {
     }
 }
 
+// next_long_chunk(): the same number of chunks as without it, no short one that could have been avoided, and a border
+// that is always the same for a prompt.
+static void test_even_chunks() {
+    constexpr int32_t C = 16384, kEven = ds41::kPrefillEvenRowsTp2;
+    int64_t changed = 0;
+    for (int32_t total = 1; total <= 327680; total += total < 70000 ? 1 : 37) {
+        const int32_t n = (total + C - 1) / C, rest = total - (n - 1) * C;
+        int32_t count = 0, shortest = C;
+        for (int32_t left = total; left > 0; ++count) {
+            const int32_t rows = ds41::next_long_chunk(left, C, kEven);
+            CHECK(rows > 0 && rows <= C && rows <= left);
+            CHECK(rows == left || rows % 128 == 0);
+            CHECK(ds41::next_long_chunk(left, C, 0) == std::min(left, C));
+            ds41::PrefillQueueItem item{7, left, total};
+            item.even_rows = kEven;
+            const auto plan = ds41::plan_interleaved_prefill({item}, C, 512, 4);
+            CHECK(plan.size() == 1u && (plan[0].is_short || plan[0].chunk_tokens == rows));
+            shortest = std::min(shortest, rows);
+            left -= rows;
+        }
+        CHECK(count == n);
+        const bool can = n > 1 && rest >= 1025 && rest < kEven && (total / n + 127) / 128 * 128 >= kEven;
+        CHECK(can ? shortest > rest && shortest >= kEven - 128 * n : shortest == rest);
+        changed += can ? 1 : 0;
+    }
+    CHECK(changed > 0);
+    CHECK(ds41::prefill_even_rows(nullptr, 2) == 0 && ds41::prefill_even_rows("0", 2) == 0);
+    CHECK(ds41::prefill_even_rows("1", 2) == kEven && ds41::prefill_even_rows("9000", 2) == 9000);
+    for (const int world : {1, 3, 4}) CHECK(ds41::prefill_even_rows("1", world) == 0);
+}
+
 int main() {
     test_env();
+    test_even_chunks();
     test_order();
     test_leader_priority();
     test_flag_off_is_legacy();

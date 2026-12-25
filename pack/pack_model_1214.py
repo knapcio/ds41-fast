@@ -1561,7 +1561,7 @@ def main():
     split = ap.add_mutually_exclusive_group()
     split.add_argument("--split-experts-bin", dest="split_experts_bin", action="store_true", default=None, help="Write target layers.*.ffn.experts.* to contiguous 8.6 MiB (TP=2) / 17.3 MiB (TP=1) aligned rank{r}.experts.bin (DS41EXPB). Default: on for --world-size 1 and 2, off for 3 and 4")
     split.add_argument("--no-split-experts-bin", dest="split_experts_bin", action="store_false", help="Keep routed experts inside rank{r}.ds41")
-    ap.add_argument("--raw-experts", action="store_true", help="Write raw expert blobs instead of compact ones (packed scales, 4 %% smaller). For engines up to v0.18")
+    ap.add_argument("--raw-experts", action="store_true", help="Write raw expert blobs instead of compact ones (packed scales, 4 %% smaller). For development builds from before v0.19.0")
     ap.add_argument("--expert-order", default="", help="Optional DS41ORD1 binary or JSON per-layer frequency order for --split-experts-bin")
     ap.add_argument("--no-scale-hybrid", action="store_true", help="Disable hybrid 1b/2b UE8M0 scale coding")
     ap.add_argument("--layers", default="", help="Comma-separated layer IDs for partial pack (e.g. 0,1,2)")

@@ -202,8 +202,16 @@ struct Tp2PoolBacking {
         return static_cast<uint16_t>(direct_vmm_buf_index(layer, slot, slot_bytes));
     }
 
+    // Loan slots (ds41_tp2_ws_loan.hpp): slot loan_begin[L] + k of layer L is loan_slots[L][k]. Mode A only.
+    std::array<uint32_t, kNumLayers>        loan_begin{};
+    std::array<uint32_t, kNumLayers>        loan_count{};
+    std::array<uint8_t* const*, kNumLayers> loan_slots{};
+
     // Does the file hold compact blobs? Its stride says so.
     bool blob_compact() const noexcept { return ds41::tp::expert_blob_form(slot_bytes).compact; }
+
+    // Are the resident slots compact? With a compact file they always are.
+    bool resident_form_compact() const noexcept { return resident_compact || blob_compact(); }
 
     // 0 if compact slots are asked of a slot size that has none.
     uint64_t resident_slot_stride() const noexcept {
@@ -217,9 +225,12 @@ struct Tp2PoolBacking {
     uint8_t* resident_slot_ptr(uint32_t layer, uint32_t slot) const noexcept {
         if (layer >= kNumLayers || slot >= kNumExperts) return nullptr;
         if (mode == PoolBackingMode::HybridCudaMallocHostNuma) {
+            if (loan_count[layer] != 0u && slot >= loan_begin[layer]) {
+                const uint32_t k = slot - loan_begin[layer];
+                return k < loan_count[layer] ? make_slot_ref(loan_slots[layer][k], resident_form_compact()) : nullptr;
+            }
             uint8_t* base = resident_layer_bases[layer];
-            return base ? make_slot_ref(base + static_cast<uint64_t>(slot) * resident_slot_stride(),
-                                        resident_compact || blob_compact())
+            return base ? make_slot_ref(base + static_cast<uint64_t>(slot) * resident_slot_stride(), resident_form_compact())
                         : nullptr;
         }
         const uint32_t sub = slot_sub_slab(slot, slot_bytes);
@@ -652,6 +663,43 @@ public:
     void return_resident_slots() noexcept {
         std::lock_guard<std::mutex> lk(io_mu_);
         cache_->return_slots();
+    }
+
+    // Gives every layer all of its loan slots, the new ones empty (ds41_tp2_ws_loan.hpp). The caller has waited for all
+    // decode requests and for the work that used the memory.
+    bool open_loan() {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || !split_table_) return false;
+        std::array<uint32_t, kNumLayers> add = backing_.loan_count;
+        for (uint32_t l = 0u; l < kNumLayers; ++l) add[l] -= std::min(add[l], cache_->layer(l).loaned_cap());
+        return cache_->expand_layer_caps(add);
+    }
+
+    // Takes them back. The caller has waited for all decode requests and for every stream that uses resident slots.
+    // `move(dst, src)` names an expert that goes to another slot of its layer. The caller copies all of them before
+    // anything reads an expert.
+    template <typename MoveFn>
+    bool close_loan(MoveFn&& move, uint32_t* evicted = nullptr) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || !split_table_) return false;
+        std::vector<LoanMove>        moves;
+        std::vector<EvictedLoanSlot> gone;
+        if (!cache_->reclaim_loans_keep_hot(moves, gone)) return false;
+        for (const auto& ev : gone) {
+            const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
+            split_table_->clear_hot(ev.layer, eid);
+            if (slot_table_) slot_table_->clear_entry(ev.layer, eid);
+        }
+        for (const auto& mv : moves) {
+            uint8_t* const src = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.from));
+            uint8_t* const dst = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.to));
+            move(slot_ref_address(dst), slot_ref_address(src));
+            split_table_->publish_hot(mv.layer, mv.expert_id, dst, mv.to);
+            if (slot_table_) slot_table_->publish(mv.layer, mv.expert_id, dst, mv.to);
+        }
+        abi_host_to_gpu_dma_fence();
+        if (evicted) *evicted = static_cast<uint32_t>(gone.size());
+        return true;
     }
 
     // Explicitly clears transient `cold_staging_ptrs` for `layer` and releases

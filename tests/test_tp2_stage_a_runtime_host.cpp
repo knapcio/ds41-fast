@@ -842,6 +842,8 @@ static void test_compact_votes_and_split_row_limit() {
     REQ_CHECK(!sa::compact_slots_agreed(true, 2, nullptr) && !sa::compact_slots_agreed(false, 2, nullptr));
     REQ_CHECK(sa::compact_slots_agreed(true, 2, all) && !sa::compact_slots_agreed(true, 2, one));
     REQ_CHECK(!sa::compact_slots_agreed(false, 2, all));
+    const uint64_t loan[2] = {(377ULL << 16) | 1ULL, 377ULL << 16}; // the other bits are the loan slots (DS41_TP2_WS_LOAN)
+    REQ_CHECK(!sa::compact_slots_agreed(true, 2, loan));
 
     // The row limit accepts exactly the batches whose worst case fits the cache and, in Mode A, the staging slots.
     for (uint32_t cap : {6u, 60u, 192u, 234u, 280u, 300u, 304u, 330u, 383u, 384u}) {

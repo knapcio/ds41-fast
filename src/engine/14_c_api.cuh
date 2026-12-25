@@ -281,6 +281,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         if (cfg->rank == 0) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF=%d\n", eng->prefill_order.srtf ? 1 : 0);
+            eng->prefill_even_rows = ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), static_cast<int>(cfg->world_size));
+            if (eng->prefill_even_rows > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_EVEN_ROWS=%d\n", eng->prefill_even_rows);
+            }
             if (eng->prefill_order.tie_rows > 0) {
                 std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF_TIE_ROWS=%d%s\n", eng->prefill_order.tie_rows,
                              eng->prefill_order.srtf ? "" : " (INACTIVE: DS41_PREFILL_SRTF=0)");
@@ -1043,8 +1047,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     }
                     eng->tp2_dynamic_k.set_dead_rows_cfg(dr_cfg);
                 }
-                eng->tp2_dynamic_k.set_copy_first_cfg(
-                    ds41::copy_first::CopyFirstConfig::from_env(static_cast<int>(cfg->world_size), true));
+                eng->tp2_dynamic_k.set_copy_first_cfg(ds41::copy_first::CopyFirstConfig::from_env());
                 // Re-price the draft planners for one or two ranks with NVMe offload, BEFORE StartupAgreement,
                 // so that the ranks agree on the prices.
                 const auto offload_scale = ds41::tp3_cost::offload_scale_from_env(static_cast<int>(cfg->world_size));
@@ -1070,8 +1073,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             } else {
                 eng->tp2_dynamic_k.set_dead_rows_cfg(
                     ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), false));
-                eng->tp2_dynamic_k.set_copy_first_cfg(
-                    ds41::copy_first::CopyFirstConfig::from_env(static_cast<int>(cfg->world_size), false));
+                eng->tp2_dynamic_k.set_copy_first_cfg(ds41::copy_first::CopyFirstConfig::from_env());
             }
 
             // Calibrate MeasuredStepCurve BEFORE StartupAgreement, NVMe startup vote, and the
@@ -1091,6 +1093,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // Pass 23A: Opt-in Rank-0 global 4-rank `DS41TRC2` live trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
+            if (cfg->rank == 0u) eng->spec_trace.open_from_env();
             if (cfg->rank == 0u) {
                 try {
                     const std::string tpath = ds41::res16::env_trace_dump_path();

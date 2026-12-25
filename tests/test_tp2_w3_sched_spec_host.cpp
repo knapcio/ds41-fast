@@ -722,7 +722,6 @@ void test_offload_defaults_by_world() {
         CHECK(ds41::tp::uses_nvme_offload(world) == on);
         CHECK(DeadRowsTauConfig::from_env(world, true).enabled == on);
         CHECK(knapsack_k_enabled_from_env(world, true) == on);
-        CHECK(CopyFirstConfig::from_env(world, true).enabled == on);
         CHECK(pp::PackedShortPrefillConfig::from_env(world).enabled == on);
         CHECK(pp::DecodeSuffixReplayConfig::from_env(world).enabled == on);
         const auto slice = ps::Config::from_env(world);
@@ -730,16 +729,18 @@ void test_offload_defaults_by_world() {
         // A run without the offload keeps them off with any number of ranks.
         CHECK(!DeadRowsTauConfig::from_env(world, false).enabled);
         CHECK(!knapsack_k_enabled_from_env(world, false));
-        CHECK(!CopyFirstConfig::from_env(world, false).enabled);
         CHECK(!pp::PackedShortPrefillConfig::from_env(world, false).enabled);
         CHECK(!pp::DecodeSuffixReplayConfig::from_env(world, false).enabled);
     }
     // The switches still win over the default.
-    ::setenv("DS41_COPY_FIRST", "0", 1);
     ::setenv("DS41_PACKED_SHORT_PREFILL", "0", 1);
-    CHECK(!CopyFirstConfig::from_env(1, true).enabled && !ps::Config::from_env(1).packed_short.enabled);
-    ::unsetenv("DS41_COPY_FIRST");
+    CHECK(!ps::Config::from_env(1).packed_short.enabled);
     ::unsetenv("DS41_PACKED_SHORT_PREFILL");
+    // Copies in place of neural drafts are off with any number of ranks.
+    CHECK(!CopyFirstConfig::from_env().enabled);
+    ::setenv("DS41_COPY_FIRST", "1", 1);
+    CHECK(CopyFirstConfig::from_env().enabled);
+    ::unsetenv("DS41_COPY_FIRST");
 }
 
 } // namespace

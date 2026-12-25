@@ -2861,6 +2861,12 @@ private:
             }
             last_io_ns_.store(steady_now_ns(), std::memory_order_release);
             host_to_gpu_dma_fence();
+            // Also when others land: a chunk that is still out after its deadline must not hide behind them. One that
+            // did arrive is complete, however late we looked.
+            if (read_ahead_overdue_locked()) {
+                latch_fault_locked(NvmeFaultCode::Timeout);
+                return false;
+            }
             if (!blocking) return true;
         }
         return true;

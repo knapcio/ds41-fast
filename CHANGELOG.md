@@ -62,6 +62,15 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Repeated benchmark prompt, 128K | 6,964&nbsp;tok/s | 8,028&nbsp;tok/s |
   | Ordinary text, 31,470 tokens | 3,847&nbsp;tok/s | 4,156&nbsp;tok/s |
 
+- **Experts as one stream (one and two Sparks, `DS41_PREFILL_STREAM=1`, on):** while the GPU computes a prompt, the SSD keeps reading. The experts of a layer go to the GPU as they arrive, and those that the next layer will probably need, according to its router on a sample of the rows, are read before that layer starts. Same output bits. Time to the first token of ordinary text (code and documentation), averages of the prompts of each size:
+
+  | Prompt | One Spark, off | One Spark, on | Two Sparks, off | Two Sparks, on |
+  | :--- | ---: | ---: | ---: | ---: |
+  | 15,000 to 18,000 tokens | 17.7&nbsp;s | 15.2&nbsp;s | 5.3&nbsp;s | 3.7&nbsp;s |
+  | 8,000 to 11,000 tokens | 13.6&nbsp;s | 12.4&nbsp;s | 3.8&nbsp;s | 2.7&nbsp;s |
+  | About 2,000 tokens | 10.7&nbsp;s | 10.1&nbsp;s | 2.8&nbsp;s | 1.9&nbsp;s |
+  | 1,000 to 1,400 tokens | 9.8&nbsp;s | 9.4&nbsp;s | 2.3&nbsp;s | 1.7&nbsp;s |
+
 - **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) and prompts next to a request that is generating run as before. Measured on one Spark:
 
   | Prompt | Chunk by chunk | Shared reads |
@@ -79,7 +88,20 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Code | 50.9&nbsp;tok/s | 56.3&nbsp;tok/s | 16.9&nbsp;tok/s | 17.4&nbsp;tok/s |
   | Structured text | 75.5&nbsp;tok/s | 84.5&nbsp;tok/s | 30.6&nbsp;tok/s | 31.9&nbsp;tok/s |
 
-- **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`), and repeated text is drafted without the draft model (`DS41_COPY_FIRST=1`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake. On two Sparks a single request with a temperature above 0 can draft up to eight tokens when its drafts hold (`DS41_TP2_C1_PLANNER_DEPTH=1`). Compared with five, that measured 0.5 to 2% faster for prose and code and 7 to 9% faster for structured text, with the same output. At temperature 0 structured text was 17% slower with it, so the limit stays at five there. On one Spark it made no difference and is off. With one active request, the engine can also drop the last drafts in the middle of a pass when the experts they need cost too many reads ("cold shield", `DS41_TP2_COLD_SHIELD=1`). The output stays the same. This is opt-in, because it did not make decoding faster.
+- **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), and unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake. On two Sparks a single request with a temperature above 0 can draft up to eight tokens when its drafts hold (`DS41_TP2_C1_PLANNER_DEPTH=1`). Compared with five, that measured 0.5 to 2% faster for prose and code and 7 to 9% faster for structured text, with the same output. At temperature 0 structured text was 17% slower with it, so the limit stays at five there. On one Spark it made no difference and is off. With one active request, the engine can also drop the last drafts in the middle of a pass when the experts they need cost too many reads ("cold shield", `DS41_TP2_COLD_SHIELD=1`). The output stays the same. This is opt-in, because it did not make decoding faster.
+- **No copies after short repeats (one and two Sparks, `DS41_COPY_FIRST=0`):** as in v0.18.0, text is copied without the draft model only after a repeat of six or more tokens (`DS41_C1_PLD`). `DS41_COPY_FIRST=1` also copies after shorter repeats. At temperature 0 two tokens were enough for that, and most of these copies failed. This matters at temperature 0; above it, copies need four repeated tokens and almost never happened. The output is the same. One request, temperature 0, 2,200&nbsp;MHz:
+
+  | Answer | Two Sparks, `1` | Two Sparks, `0` | One Spark, `1` | One Spark, `0` |
+  | :--- | ---: | ---: | ---: | ---: |
+  | Prose | 39.6&nbsp;tok/s | 40.7&nbsp;tok/s | 17.7&nbsp;tok/s | 19.0&nbsp;tok/s |
+  | Code | 49.6&nbsp;tok/s | 53.9&nbsp;tok/s | 16.9&nbsp;tok/s | 18.1&nbsp;tok/s |
+  | Structured text | 75.9&nbsp;tok/s | 82.7&nbsp;tok/s | 28.1&nbsp;tok/s | 31.3&nbsp;tok/s |
+  | About a text of a few thousand tokens | 44.0&nbsp;tok/s | 45.9&nbsp;tok/s | – | – |
+  | A source file with one name changed | 76.1&nbsp;tok/s | 76.0&nbsp;tok/s | 19.9&nbsp;tok/s | 20.2&nbsp;tok/s |
+  | A list as JSON records | 76.8&nbsp;tok/s | 85.5&nbsp;tok/s | 28.6&nbsp;tok/s | 33.0&nbsp;tok/s |
+  | A text quoted word for word | 53.5&nbsp;tok/s | 56.8&nbsp;tok/s | 14.6&nbsp;tok/s | 17.5&nbsp;tok/s |
+
+  Two Sparks: two to four prompts of each kind, 252 to 600 tokens each. One Spark: one or two prompts, 252 to 600 tokens each.
 - **More memory for experts (one and two Sparks):**
   - The draft model uses the LM head of the main model instead of a copy of its own, which saves 562&nbsp;MiB on one Spark and 281&nbsp;MiB per Spark on two (`DS41_DSPARK_HEAD_G16`, `DS41_DSPARK_HEAD_BF16_REFINE`). Both are opt-in with three and four Sparks.
   - 1,968&nbsp;MiB of display memory outside Linux RAM on a Spark without a desktop session (`DS41_GB10_DISPLAY_CARVEOUT=1`). Without it the engine starts as usual.

@@ -504,14 +504,15 @@ private:
 // ============================================================================
 
 struct CopyFirstConfig {
-    bool     enabled             = true;  // DS41_COPY_FIRST (default 1 with NVMe offload)
+    // DS41_COPY_FIRST, default 0. At T=0 two repeated tokens are enough for a copy, and most such copies fail:
+    // on one and two Sparks they took the place of better neural drafts and made decoding slower.
+    bool     enabled             = false;
     uint32_t min_bypass_len      = 2u;    // Minimum copy tokens to bypass GPU DSpark
     uint32_t min_sam_order_t_pos = 4u;    // Minimum n-gram order for T>0 point-mass bypass
     bool     allow_suffix_graft  = true;  // Graft RadSamSpTable onto neural DSpark tails
 
-    static CopyFirstConfig from_env(int world_size = 2, bool tp2_offload = true) noexcept {
+    static CopyFirstConfig from_env() noexcept {
         CopyFirstConfig cfg{};
-        cfg.enabled = tp2_offload && ds41::tp::uses_nvme_offload(world_size);
         if (const char* e = std::getenv("DS41_COPY_FIRST"); e && *e) {
             cfg.enabled = (std::atoi(e) != 0);
         }
