@@ -1089,7 +1089,12 @@ $(BUILD)/gen/ced_tail_rows_host.inc: include/ds41_tp4_runtime.hpp
 	@mkdir -p $(BUILD)/gen
 	sed -n '/^inline constexpr int ced_exact_[a-z]*_tail_for_layer(/,/^}/p' $< > $@.tmp && test -s $@.tmp && mv $@.tmp $@
 
-CED_TAIL_ROWS_HOST_DEPS := tests/test_ced_tail_rows_host.cpp $(BUILD)/gen/ced_tail_rows_host.inc include/ds41_ced_tail_rows.hpp include/ds41_tp_layout.hpp include/ds41_config.h
+# The rows that each rank contributes to the gather behind a cut.
+$(BUILD)/gen/ced_survivors_host.inc: src/runtime/29_decode_forward.cuh
+	@mkdir -p $(BUILD)/gen
+	awk '/^ *SpCedRange4 surv\{\};/ { on = 1 } on { print } on && /^            }/ { exit }' $< > $@.tmp && grep -q 'max_surv = surv' $@.tmp && mv $@.tmp $@
+
+CED_TAIL_ROWS_HOST_DEPS := tests/test_ced_tail_rows_host.cpp $(BUILD)/gen/ced_tail_rows_host.inc $(BUILD)/gen/ced_survivors_host.inc include/ds41_ced_tail_rows.hpp include/ds41_tp_layout.hpp include/ds41_config.h
 $(BUILD)/test_ced_tail_rows_host: $(CED_TAIL_ROWS_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 
