@@ -1833,8 +1833,8 @@ bool Ds41Tp4Runtime::init(
         if (!line.empty()) std::fprintf(stderr, "[ds41_tp4] %s\n", line.c_str());
         if (dense_p::env_stages(W) != 0 && !d_pp_dense_ctr_) {
             dense_p::init_kernel_attributes();
-            // The two flash attention kernels of one rank, loaded now instead of in the first long prompt.
-            if (W == 1 && (dense_p::env_stages(W) & dense_p::kWqb) != 0 &&
+            // The two flash attention kernels of a whole chunk, loaded now instead of in the first long prompt.
+            if (dense_p::whole_chunks(W) && (dense_p::env_stages(W) & dense_p::kWqb) != 0 &&
                 (!check_cuda(ds41::prefill_p15k::init_p15k_rope_q_kernel_attributes(), "p15k rope_q attributes", err_out) ||
                  !check_cuda(ds41::prefill_cqsp64::init_cqsp64_rope_q_kernel_attributes(), "cqsp64 rope_q attributes", err_out))) {
                 return false;

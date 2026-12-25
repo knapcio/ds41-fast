@@ -421,6 +421,7 @@ int run(int argc, char** argv) {
     }
 
     // 2. Registers.
+    if (!layer_only) {
     std::printf("Persistent blocks (one per SM, at most %d - reserve):\n", g_sms);
     registers<192, 128, 128, 2, pd::kBf16, pd::kPlain, 12, true>("wq_a + wkv");
     registers<128, 256, 128, 2, pd::kBf16, pd::kPlain, 8, true>("wq_b");
@@ -433,6 +434,7 @@ int run(int argc, char** argv) {
     std::printf("PARITY %s: 0-ULP over %llu comparisons at reserve 0, 2 and 4, %llu differing words or failures, %.1f s\n\n", g_bad ? "FAIL" : "PASS", g_cmp, g_bad,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(stdout);
+    }
     if (parity_only || g_bad) return g_bad ? 1 : 0;
 
     // 3. Time per layer.
@@ -616,7 +618,7 @@ int run(int argc, char** argv) {
                     sync(); CK(cudaGetLastError());
                     if (n == 0) {                   // warm-up run: compare instead of timing
                         const size_t sb = size_t(M) * H * 4, xb = size_t(M) * H;
-                        if (i == 0) { CK(cudaMemcpy(sub0.p, sub.p, sb, cudaMemcpyDeviceToDevice)); CK(cudaMemcpy(act0.p, act.p, xb, cudaMemcpyDeviceToDevice)); }
+                        if (i == 0) { CK(cudaMemcpyAsync(sub0.p, sub.p, sb, cudaMemcpyDeviceToDevice, S)); CK(cudaMemcpyAsync(act0.p, act.p, xb, cudaMemcpyDeviceToDevice, S)); }
                         else differ({{sub0.p, sub.p, sb - kGuard, "attention output"}, {act0.p, act.p, xb - kGuard, "input of the experts"}}, std::string("layer, ") + arms[a].name);
                         continue;
                     }
