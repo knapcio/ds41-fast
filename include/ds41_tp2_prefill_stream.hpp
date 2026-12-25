@@ -84,6 +84,10 @@ public:
         cfg_    = std::move(cfg);
         engine_ = engine;
         slots_.assign(cfg_.slots.size(), State{});
+        // Later calls need no memory for one layer, so the idle load cannot run out of it with reads open.
+        queue_.reserve(2u * kNumExperts);
+        needed_.reserve(kNumExperts);
+        results_.reserve(kReadAheadLane);
         queue_.clear();
         next_ = 0u;
         cur_ = -1;

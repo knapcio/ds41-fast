@@ -9,7 +9,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <random>
+
+// While it is set, this thread gets no memory.
+static thread_local bool g_no_memory = false;
+void* operator new(std::size_t n) {
+    void* const p = g_no_memory ? nullptr : std::malloc(n > 0u ? n : 1u);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 using namespace ds41::tp2;
@@ -293,7 +304,8 @@ void a_reset_takes_back_a_failed_read() {
     }
 }
 
-// DS41_TP2_IDLE_LOAD takes a whole piece at once. Every piece has to fit, also into the smallest stream there is.
+// DS41_TP2_IDLE_LOAD takes a whole piece at once. Every piece has to fit, also into the smallest stream there is. With
+// a reader thread it needs no memory after its plan, not even in the first piece. (Without one the fake drive runs here.)
 void an_idle_load_fits_into_every_stream() {
     for (const bool thread : {false, true}) for (const uint32_t slots : {PrefillStream::kMinSlots, 6u, 8u, 20u}) {
         Rig rig(slots, 17u, thread);
@@ -308,6 +320,7 @@ void an_idle_load_fits_into_every_stream() {
             const uint32_t layer = load.layer(), n = load.piece();
             std::vector<uint16_t> need;
             for (uint32_t i = 0u; i < n; ++i) need.push_back(static_cast<uint16_t>(3u * next[layer]++));
+            g_no_memory = thread;
             rig.stream.begin_layer(static_cast<int>(layer), need);
             CHECK(rig.stream.next_wave(0u, {n, n}) == n);
             for (const uint16_t e : need) CHECK(holds(rig.stream.slot_ref(static_cast<int>(layer), e), layer, e));
@@ -315,6 +328,7 @@ void an_idle_load_fits_into_every_stream() {
             CHECK(rig.stream.launched(id, 0u, n, {}, [] { return true; }));
             rig.gpu_done.store(id);
             CHECK(rig.stream.reset());
+            g_no_memory = false;
             load.loaded(n);
         }
         for (const uint32_t n : next) CHECK(n == ds41::tp2_idle::kPerLayer);
