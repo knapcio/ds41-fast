@@ -311,27 +311,27 @@ inline constexpr Tp2PromoteLaunchConfig plan_tp2_promote_launch(
     return cfg;
 }
 
-// The default of the next three switches: on at W=2, where they were measured together, off at W=1. W=3 and W=4 keep every
-// expert in memory and have no use for them.
-inline bool on_at_two_ranks(int world_size, const char* env) noexcept {
-    return (env != nullptr && env[0] != '\0') ? std::atoi(env) != 0 : world_size == 2;
+// The default of the next three switches: on at W=1 and W=2. W=3 and W=4 keep every expert in memory and have no use for
+// them.
+inline bool on_up_to_two_ranks(int world_size, const char* env) noexcept {
+    return (env != nullptr && env[0] != '\0') ? std::atoi(env) != 0 : world_size <= 2;
 }
 
 // DS41_TP2_PROMO_STREAM: the promotions of a layer get a stream of their own, which the next layer joins before its split
 // writes the request state that they read. Without it they end before the all-reduce of their own layer.
 inline bool promo_stream_on(bool is_mode_a, int world_size, const char* env) noexcept {
-    return is_mode_a && on_at_two_ranks(world_size, env);
+    return is_mode_a && on_up_to_two_ranks(world_size, env);
 }
 
 // DS41_TP2_COLD_BESIDE: the cold experts of a decode layer, with both waits for the drive, run beside the resident ones on
 // the promotion stream, not behind them. A layer without misses then no longer pays for their empty launches in turn.
 inline bool cold_beside_on(bool is_mode_a, int world_size, const char* env) noexcept {
-    return is_mode_a && on_at_two_ranks(world_size, env);
+    return is_mode_a && on_up_to_two_ranks(world_size, env);
 }
 
 // DS41_TP2_COMBINE_TX: the sum of a decode layer goes straight into the send buffer of its all-reduce.
 inline bool combine_tx_on(int world_size, const char* env) noexcept {
-    return world_size > 1 && on_at_two_ranks(world_size, env);
+    return world_size > 1 && on_up_to_two_ranks(world_size, env);
 }
 
 // Written by the kernel in front of a combine, read by its blocks.

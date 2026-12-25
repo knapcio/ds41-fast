@@ -796,11 +796,11 @@ static void test_wave_b2_source_wiring_invariants() {
 // Everything that ends or drains a pass must know their stream.
 void test_promotion_stream_joins() {
     namespace sp = ds41::tp2_split_moe;
-    // On by default at two ranks only. One rank can turn the first two on, the third needs a peer.
+    // On by default at one and two ranks. The third needs a peer.
     for (int w = 1; w <= 4; ++w) {
         for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
-            CHECK(sp::promo_stream_on(true, w, unset) == (w == 2));
-            CHECK(sp::cold_beside_on(true, w, unset) == (w == 2));
+            CHECK(sp::promo_stream_on(true, w, unset) == (w <= 2));
+            CHECK(sp::cold_beside_on(true, w, unset) == (w <= 2));
             CHECK(sp::combine_tx_on(w, unset) == (w == 2));
         }
         CHECK(!sp::promo_stream_on(true, w, "0") && sp::promo_stream_on(true, w, "1"));
