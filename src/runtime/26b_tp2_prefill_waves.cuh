@@ -585,7 +585,9 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         for (int i = 0; i < c.n_act; ++i) active[static_cast<size_t>(c.active_exp[static_cast<size_t>(i)])] = true;
         (tp2_wave_tma_ok(c) ? any_tma : any_scalar) = true;
     }
-    if (one_w2 && (n_chunks != 1 || any_scalar || !tp2_pf_stream_.ready())) return fail("TP=2 wave sweep: no single W2 pass");
+    if (one_w2 && (n_chunks != 1 || any_scalar || !tp2_pf_stream_.ready() || tp2_ws_owner_.lent)) { // lent: the stash holds experts
+        return fail("TP=2 wave sweep: no single W2 pass");
+    }
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");
     tp2_trace('C', layer, static_cast<int>(plan.waves.size()), rows, plan.total_active_cold, false);

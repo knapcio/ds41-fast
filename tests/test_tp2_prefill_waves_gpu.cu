@@ -525,7 +525,7 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
 
 // Both ways in turn, the median of nine.
 void time_one_w2(Rig& rig, Chunk& c, const char* route) {
-    for (const int resident : {330, 290, 252}) {
+    for (const int resident : {int(kE), 330, 290, 252}) {
         const auto on = residents(resident, 5);
         const int plan_tiles = ds41::prefill_p16b::plan_w2_direct_mr_bands(c.M(), kH, 12u << 20, 0, 0, 0, -1, 2).sub_nt;
         std::vector<std::array<float, 3>> ms[3]; // per wave, one pass, one pass with bands twice as wide
