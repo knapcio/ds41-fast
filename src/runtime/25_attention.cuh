@@ -2880,6 +2880,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_attn_out,
                             M_q, kHiddenSize, o_mid_local_dim, wob_col_off, lw.wo_b.cols, stream_, -1, wh_wob_sink),
                             "launch_wo_b_p12", err_out)) return false;
+                } else if (attn_out_bf16_ok_ && p13d_woa_ok &&
+                           ds41::prefill_tma::try_launch_dense_fp32_tma(
+                               mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_attn_out, M_q, kHiddenSize, o_mid_local_dim,
+                               0, wob_col_off, lw.wo_b.cols, o_mid_local_dim, kHiddenSize, /*c_evict_last=*/false, stream_,
+                               /*mode_override=*/-999, /*out_bf16=*/true)) {
+                    attn_out_bf16_ = true;
                 } else if (p13d_woa_ok &&   // one rank's FP32 partial for the ReduceScatter
                            dense_p::try_wo_b_partial(dense, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_attn_out,
                                                      M_q, kHiddenSize, o_mid_local_dim, wob_col_off, lw.wo_b.cols, stream_)) {
