@@ -421,7 +421,7 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
     };
     const char* why = nullptr;
     if (min_rows <= 0 || min_rows > max_rows) why = "off";
-    else if (weights_->world_size() != 2 || !nvme_offload_active_) why = "not two nodes with NVMe offload";
+    else if (!tp_policy_.one_w2 || !nvme_offload_active_) why = "not two nodes with NVMe offload";
     else if (!ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() || !tp2_pf_stream_.ready()) why = "no expert stream";
     else if (!waves_ok(min_rows) || !waves_ok(max_rows)) why = "no tensor-core waves";
     else if (!ds41::prefill_p24a::env_w2_p24a_enabled() || !env_prefill_opt_enabled()) why = "no banded W2 kernel";
