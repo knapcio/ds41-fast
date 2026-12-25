@@ -2239,7 +2239,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 layer_id, M_q, kHiddenSize, o_mid_local_dim, wob_col_off_pf,
                 wob_pf_ptr, wob_pf_bytes)) {
             wob_is_z2b = true;
-        } else if (line_l2pf && lw.wo_b.valid() && lw.wo_b.rows == kHiddenSize && lw.wo_b.cols == o_mid_local_dim && !lw.wo_b.cut_cols) {
+        } else if (line_l2pf && lw.wo_b.valid() && lw.wo_b.rows == kHiddenSize && lw.wo_b.cols == o_mid_local_dim) {
             wob_pf_ptr   = lw.wo_b.weight;
             wob_pf_bytes = static_cast<size_t>(lw.wo_b.rows) * lw.wo_b.cols;
         }

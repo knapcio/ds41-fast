@@ -595,10 +595,8 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
     out.m3_fp8_layout_valid = false;
     out.weight_dtype  = ew->dtype;
     out.weight_nbytes = ew->data_nbytes;
-    const auto* cut   = loader.block_of(ew); // the loader has kept one block of the weight and all of its scales
-    out.cut_cols      = cut && (cut->col != 0u || cut->col + cut->cols != static_cast<uint64_t>(es->shape[1]) * 32u);
 
-    if (es->dtype == ds41::pack::DTYPE_F8_E8M0 && !cut) {
+    if (es->dtype == ds41::pack::DTYPE_F8_E8M0) {
         out.scale        = sp; // Zero-copy directly into unified memory VMM slab!
         out.scale_rows   = (es->ndim >= 1) ? static_cast<int>(es->shape[0]) : 1;
         out.scale_cols   = (es->ndim >= 2) ? static_cast<int>(es->shape[1]) : 1;
@@ -611,7 +609,7 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
             sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
         return true;
     }
-    if (es->dtype == ds41::pack::DTYPE_SCALE_HYB || es->dtype == ds41::pack::DTYPE_F8_E8M0) {
+    if (es->dtype == ds41::pack::DTYPE_SCALE_HYB) {
         std::vector<uint8_t> host_hyb;
         const uint8_t* sp_host = sp;
         if (loader.slab_is_device()) {
@@ -622,21 +620,11 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
             sp_host = host_hyb.data();
         }
         std::vector<uint8_t> decoded;
-        int s_rows = static_cast<int>(es->shape[0]);
-        int s_cols = static_cast<int>(es->shape[1]);
-        if (es->dtype == ds41::pack::DTYPE_F8_E8M0) {
-            decoded.assign(sp_host, sp_host + static_cast<size_t>(es->data_nbytes));
-        } else if (!decode_scale_hybrid_host(sp_host, static_cast<size_t>(es->data_nbytes), s_rows, s_cols, decoded)) {
+        const int s_rows = static_cast<int>(es->shape[0]);
+        const int s_cols = static_cast<int>(es->shape[1]);
+        if (!decode_scale_hybrid_host(sp_host, static_cast<size_t>(es->data_nbytes), s_rows, s_cols, decoded)) {
             if (err_out) *err_out = "Failed to decode hybrid scale tensor: " + s_name;
             return false;
-        }
-        if (cut) {
-            if (!ds41::pack::cut_block32_scales(*cut, es->shape[0], es->shape[1], decoded)) {
-                if (err_out) *err_out = "The scales do not cover the block of: " + w_name;
-                return false;
-            }
-            s_rows = static_cast<int>(cut->rows / 32u);
-            s_cols = static_cast<int>(cut->cols / 32u);
         }
         uint8_t* d_sc = nullptr;
         if (!check_cuda(cudaMalloc(&d_sc, decoded.size()), "cudaMalloc dense scale", err_out)) return false;
