@@ -36,11 +36,12 @@ inline int parse_read_rings(const char* v) noexcept {
 }
 inline int read_rings_from_env() noexcept { return parse_read_rings(std::getenv("DS41_ENGRAM_READ_RINGS")); }
 
-// DS41_TP1_ENGRAM_IDLE (default 0), one rank: how many readers share the layer 14 read of a prefill, 1 to 4, which then
+// DS41_TP1_ENGRAM_IDLE (default 4), one rank: how many readers share the layer 14 read of a prefill, 1 to 4, which then
 // waits while the drive reads experts. The GPU needs those experts now and the rows twelve layers later. 0: one reader
 // that does not wait.
+inline constexpr int kIdleReadersDefault = 4;
 inline int parse_idle_readers(const char* v) noexcept {
-    if (!v || !*v) return 0;
+    if (!v || !*v) return kIdleReadersDefault;
     char* end = nullptr;
     const long n = std::strtol(v, &end, 10);
     if (end == v || *end != '\0') return 0;

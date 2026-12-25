@@ -26,7 +26,7 @@ int main() try {
     check(eg::parse_read_rings(nullptr) == 4 && eg::parse_read_rings("") == 4 && eg::parse_read_rings("x") == 4 &&
           eg::parse_read_rings("2x") == 4 && eg::parse_read_rings("1") == 1 && eg::parse_read_rings("0") == 1 &&
           eg::parse_read_rings("-3") == 1 && eg::parse_read_rings("99") == 6, "parser");
-    check(eg::parse_idle_readers(nullptr) == 0 && eg::parse_idle_readers("") == 0 && eg::parse_idle_readers("x") == 0 &&
+    check(eg::parse_idle_readers(nullptr) == eg::kIdleReadersDefault && eg::parse_idle_readers("") == eg::kIdleReadersDefault && eg::parse_idle_readers("x") == 0 &&
           eg::parse_idle_readers("1x") == 0 && eg::parse_idle_readers("0") == 0 && eg::parse_idle_readers("2") == 2 &&
           eg::parse_idle_readers("-1") == 0 && eg::parse_idle_readers("9") == 4, "idle parser");
     // Without an idle drive the read still ends in front of layer 14, and nothing waits outside layers 0 to 12.
