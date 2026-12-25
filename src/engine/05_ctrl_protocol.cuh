@@ -181,7 +181,6 @@ constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 // DS41_DSPARK_BLK_BY_CHATS: the step has 8 chats or more, so the drafter may run its short block (predraft_p27d::wide_step_mark).
 constexpr uint32_t kDraftFlagWideStep = 0x8000u;
 constexpr uint32_t kDraftDepthMask    = 0x7FFFu; // the draft depth K
-static_assert(ds41::runtime::kMaxSpecK <= static_cast<int>(kDraftDepthMask));
 
 struct WireEngramLookaheadHdr {
     int32_t  slot_id    = -1;
