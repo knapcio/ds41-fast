@@ -414,6 +414,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             }
             if (!check_cuda(cudaPeekAtLastError(), "run_attention_sublayer sp q_norm_quant", err_out)) return false;
         }
+        tp2_trace_stage(PfStage::QkvA, layer_id);
         uint8_t* qr_fp8_sp = d_act_fp8_ + sp_ro * kQLoraRank;
         uint8_t* qr_sc_sp  = d_act_scale_ + sp_ro * (kQLoraRank / 32);
         if (use_any_cqsp64) {
@@ -516,6 +517,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                 }
             }
+            tp2_trace_stage(PfStage::WqB, layer_id); // computing only: the wait for the KV exchange follows
             if (overlap_kv_ag) {
                 if (!check_cuda(cudaStreamWaitEvent(stream_, pp_ev_kv_done_, 0), "sb cq kv_ag stream wait", err_out)) {
                     return false;
@@ -1190,6 +1192,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             d_stage_stamps_ + p38a::offset(layer_id, p38a::QPath), q_path);
     } else stamp_decode(p36a::offset(layer_id, p36a::AttnKvIdxFlash));
     if (op_prof_) prof_end(op_prof_->attn_qkv_ms);
+    tp2_trace_stage(PfStage::QkvPath, layer_id);
     // DS41_MHC_SIDE_STREAM=1/2: the q path is done; fork this layer's deferred
     // attention mHC projection so it overlaps the (DRAM-light) attention core.
     if (mhc_core_fork_task_ != nullptr) {
@@ -2124,6 +2127,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 cqsp64_phys_resolved_src_ = -1;
             }
             if (op_prof_) prof_end(op_prof_->attn_idx_ms);
+            tp2_trace_stage(PfStage::Index, layer_id);
         }
     }
 
@@ -2548,6 +2552,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
     stamp_decode(p36a::offset(layer_id, p36a::AttnWoAr));
     if (op_prof_) prof_end(op_prof_->attn_flash_ms);
+    tp2_trace_stage(PfStage::Flash, layer_id);
 
     // 6. Grouped LoRA output projection: wo_a (3D-batched Blackwell MXFP8 MMA!) -> wo_b (MMA!) -> TP4 AllReduce / A2A
     const bool require_fp32 = glp_hc_fold_layer_active(layer_id);
@@ -2591,6 +2596,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     mid_fp8, mid_sc, false, force_prefill_kernels),
                                 "run_attention_sublayer cq wo_a", err_out)) return false;
             }
+            tp2_trace_stage(PfStage::WoA, layer_id);
             const bool wob_c4_ok =
                 (m_wo_cq >= 16) && (kHiddenSize == 5120) && (lw.wo_b.cols == 8192) &&
                 ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u) &&
@@ -2697,9 +2703,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     return false;
                 }
                 if (op_prof_) prof_end(op_prof_->attn_wo_ms);
+                tp2_trace_stage(PfStage::WoA, layer_id);
                 if (!run_sp_alltoall_bytes(a2a_tx, a2a_rx, q_bytes, stream_, err_out)) {
                     return false;
                 }
+                tp2_trace_stage(PfStage::WoExchange, layer_id);
                 prof_start();
                 if (a2a_m_sp > 0 &&
                     !dense_p::try_wo_b_a2a(dense, a2a_rx, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_bf16_,
@@ -2831,9 +2839,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         return false;
                     }
                     if (op_prof_) prof_end(op_prof_->attn_wo_ms);
+                    tp2_trace_stage(PfStage::WoA, layer_id);
                     if (!run_sp_alltoall_bytes(a2a_tx, a2a_rx, q_bytes, stream_, err_out)) {
                         return false;
                     }
+                    tp2_trace_stage(PfStage::WoExchange, layer_id);
                     prof_start();
                     if (a2a_m_sp > 0) {
                         const bool p15k_c4_wob_ok =
@@ -2908,6 +2918,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
     }
     if (op_prof_) prof_end(op_prof_->attn_wo_ms);
+    tp2_trace_stage(PfStage::WoB, layer_id);
 
     if (detail) {
         if (wh_wob_armed) wo_path |= p38a::Waves;

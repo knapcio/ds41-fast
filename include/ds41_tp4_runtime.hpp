@@ -5721,6 +5721,12 @@ private:
     struct Tp2WaveTrace; // DS41_PREFILL_WAVE_TRACE, measurement only
     std::shared_ptr<Tp2WaveTrace> tp2_wave_trace_;
     void tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept;
+    enum class PfStage : int { Engram, MhcAttn, QkvA, QkvPath, Index, Flash, WoA, WoExchange, WoB, MhcFfn, Router, MoeExchange,
+                               Unpack, Csr, Guess, SharedW1W3, SharedW2, Discard, ReduceScatter, MhcNext, WqB };
+    // The end of a stage of an offload prefill layer, a mark 'm' of the wave trace.
+    void tp2_trace_stage(PfStage stage, int layer) noexcept {
+        if (nvme_offload_active_ && forward_is_prefill_) tp2_trace('m', layer, static_cast<int>(stage), 0, 0, true);
+    }
     void tp2_trace_flush() noexcept;
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;

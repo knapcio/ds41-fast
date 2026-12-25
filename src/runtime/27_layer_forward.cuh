@@ -266,6 +266,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         }
     }
 
+    tp2_trace_stage(PfStage::Engram, layer_id);
     auto prof_start = [&]() {
         if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
     };
@@ -917,6 +918,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     }
     stamp_decode(p36a::offset(layer_id, p36a::AttnQkv));
     if (op_prof_) prof_end(op_prof_->mhc_attn_ms);
+    tp2_trace_stage(PfStage::MhcAttn, layer_id);
 
     const bool can_fuse_smallm_attn_to_ffn =
         (!force_prefill_kernels) && (M_q == M) && (M <= 128 || binv_mhc_smallm) && !sp_active && (lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32) &&
@@ -1360,6 +1362,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     stamp_decode(p36a::offset(layer_id, p36a::RouterShared));
     if (moe_stamps) p36a::stamp_kernel<<<1, 1, 0, stream_>>>(moe_stamps);
     share_h4b_rows_ = use_skip_h4b ? 0 : (sp_active ? -1 : M_q);
+    tp2_trace_stage(PfStage::MhcFfn, layer_id);
     if (!run_moe_sublayer(layer_id, moe_rows, d_x_norm_ + moe_first * H, d_sub_out_, err_out,
                           ffn_x_fp8_ready, sp_active, force_prefill_kernels,
                           /*skip_allreduce=*/want_pdl_ffn_to_next, sp_cyclic4, c4_q_off,
@@ -1372,6 +1375,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
 
     // The layer-major encoder: the routed experts come with the other chunks (src/runtime/28c_tp1_layer_major.cuh).
     if (tp1_lm_frame_) return check_cuda(cudaGetLastError(), "tp1 layer-major attention", err_out);
+    tp2_trace_stage(PfStage::ReduceScatter, layer_id);
 
     if (moe_stamps) p36a::stamp_kernel<<<1, 1, 0, stream_>>>(moe_stamps + 1);
 
@@ -1646,6 +1650,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         prof_end(op_prof_->mhc_ffn_ms);
         op_prof_->layers_profiled += 1;
     }
+    tp2_trace_stage(PfStage::MhcNext, layer_id);
 
     if (!check_mhc_side_err("mHC side-stream join")) {
         return false;

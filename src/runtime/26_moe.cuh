@@ -529,6 +529,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             (void)drain_tp2_pf_prestream();
             return false;
         }
+        tp2_trace_stage(PfStage::Discard, layer_id);
         if (layer_id + 1 >= tp2_pf_end_layer_) tp2_trace_flush();
         return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed wave sweep", err_out);
     }
@@ -1278,6 +1279,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H);
             }
             if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            tp2_trace_stage(PfStage::SharedW1W3, layer_id);
             return launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                               M, H, I_shared, 0, 0, sh_stream,
                                               1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
@@ -1714,10 +1716,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 fp8_sp, sc_sp, eids_dst, rw_dst, sp_packed_q, M_sp);
                         }
                     }
+                    tp2_trace_stage(PfStage::Router, layer_id);
                     if (!run_sp_allgather_bytes(sp_packed_q, sp_packed_all, moe_q_bytes, stream_, err_out) ||
                         !order_w2_after_moe_ag()) {
                         return false;
                     }
+                    tp2_trace_stage(PfStage::MoeExchange, layer_id);
                     const unsigned int ub = static_cast<unsigned int>(
                         std::min<size_t>(96u, (static_cast<size_t>(M) * kSpMoeAgRowU4 + 255u) / 256u));
                     if (sp_cyclic4) {
@@ -1737,6 +1741,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
             }
+            tp2_trace_stage(PfStage::Unpack, layer_id);
             if (M >= 128) {
                 // Fast 48-CTA GPU CSR packer (reuses idle d_moe_out_band_ for 73 KB block histogram!)
                 int32_t* d_csr_blk = reinterpret_cast<int32_t*>(d_moe_out_band_);
@@ -1766,7 +1771,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         const bool offload_prefill =
             nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
+        tp2_trace_stage(PfStage::Csr, layer_id);
         if (offload_prefill && !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, err_out)) return false;
+        tp2_trace_stage(PfStage::Guess, layer_id);
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
     if (tap) {
