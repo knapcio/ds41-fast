@@ -3153,7 +3153,8 @@ public:
         float* out_conf = nullptr,
         bool save_draft_logits = false,
         bool capture_trace_draft_logits = false,
-        const int32_t* exact_slot_k = nullptr
+        const int32_t* exact_slot_k = nullptr,
+        bool wide_step = false // DS41_DSPARK_BLK_BY_CHATS: 8 chats or more in the step, B of them draft
     );
 
     // Tests only: run with a subset of the DS41_EARLY_WORK bits this runtime was initialised with.

@@ -94,10 +94,11 @@ inline int resolve_dspark_body_blk(
     int K,
     bool use_causal_refiner,
     int requested_c16_blk,
-    int max_batch_tokens
+    int max_batch_tokens,
+    bool wide_step = false // the step has kC16ShortBlkMinBatch chats or more, although only B of them draft
 ) noexcept {
     if (use_causal_refiner) return kStandardDsparkBlk;
-    const int short_blk = (B >= kC16ShortBlkMinBatch && (requested_c16_blk == 2 || requested_c16_blk == 3))
+    const int short_blk = ((wide_step || B >= kC16ShortBlkMinBatch) && (requested_c16_blk == 2 || requested_c16_blk == 3))
         ? requested_c16_blk
         : 0;
     int blk = (short_blk > 0 && K <= short_blk)
@@ -107,6 +108,39 @@ inline int resolve_dspark_body_blk(
         blk = K;
     }
     return blk;
+}
+
+// Short block by chats (`DS41_DSPARK_BLK_BY_CHATS`, one and two nodes only). The drafter sees only the chats that draft.
+// With NVMe offload the row limit leaves few of them: at W=2, 8 chats share 13 verify rows, so at most 5 draft, and the
+// test for 8 above never passes. Their depth is capped to the short block all the same (the compaction plan below counts
+// every chat), so the body computed noise rows for drafts that nobody could ask for. With the switch, rank 0 tells every
+// rank that the step has 8 chats or more.
+// Only proposals change: the target verifier still decides every token.
+inline bool parse_dspark_blk_by_chats_str(const char* raw, bool default_on) noexcept {
+    if (!raw || raw[0] == '\0') return default_on;
+    return std::strcmp(raw, "1") == 0;
+}
+
+inline bool env_dspark_blk_by_chats(int world_size) noexcept {
+    return world_size <= 2 && parse_dspark_blk_by_chats_str(std::getenv("DS41_DSPARK_BLK_BY_CHATS"), false);
+}
+
+// Rank 0: does this draft command carry the wide-step mark? `chats` = requests in the step, `drafting` = those that go
+// to the drafter, `max_k` = their largest depth, `step_blk` = short block of this step (0 = lifted).
+inline bool wide_step_mark(bool on, int chats, int drafting, int max_k, int step_blk, bool binv_exact_bv_step) noexcept {
+    const int short_blk = resolve_c16_short_blk(chats, step_blk, binv_exact_bv_step);
+    return on && short_blk > 0 && drafting > 0 && drafting < kC16ShortBlkMinBatch && max_k <= short_blk;
+}
+
+// Startup agreement. Off leaves the digest unchanged.
+inline uint64_t fold_dspark_blk_by_chats_agreement(uint64_t digest, bool on) noexcept {
+    if (!on) return digest;
+    constexpr uint32_t tag = 0x424B4348u; // "BKCH"
+    for (int shift = 0; shift < 32; shift += 8) {
+        digest ^= static_cast<uint64_t>((tag >> shift) & 0xFFu);
+        digest *= 1099511628211ULL;
+    }
+    return digest;
 }
 
 // Protected slots (`DS41_DSPARK_K7_PROTECT_MASK`, default 1 since v0.13.0, `0` disables). DSpark was

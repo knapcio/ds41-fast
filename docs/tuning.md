@@ -207,6 +207,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_DSPARK_C8_ADAPT_BLK` | `1` | on | Draft block of 3, 5 or 7 tokens from recent acceptance at 8 to 16 streams (enabled by `DS41_CONC_UNIFY=1`) |
 | `DS41_DSPARK_C2_ADAPT_K7` | `1` | on | 7-token drafts at 2 to 7 streams for requests that keep accepting whole blocks (enabled by `DS41_CONC_UNIFY=1`) |
 | `DS41_DSPARK_K7_PROTECT_MASK` | `1` | on | In draft blocks of 6 to 8, slots 0..4 attend only to draft keys 0..4 (their trained K=5 context) |
+| `DS41_DSPARK_BLK_BY_CHATS` | `0` | opt-in | One and two nodes: with 8 chats or more the drafter runs its block of 3 even when the row limit lets fewer than 8 of them draft. Changes proposals, not tokens. Same value on both nodes (startup agreement). No effect with three and four nodes |
 | `DS41_C1_ADAPT_DEPTH` | `1` | on | Request-local C=1 adaptive draft depth controller (`K=5..DS41_C1_ADAPT_MAX_K`, `TVD=0`, `BINV=1`) |
 | `DS41_C1_ADAPT_MAX_K` | `8` | value | Maximum C=1 adaptive draft width (`5..8`; `K=8` is linear-only and gated by `M=9` `TreeCostV2` pricing + 5% promotion gate, which the built-in price never passes at short context; see `DS41_C1_K8_UNLOCK_TP3`) |
 | `DS41_C1_PLD` | `1` | on | Allocation-free per-request indexed Prompt Lookup Decoding with neural bypass (`C=1`, `TVD=0`, `BINV=1`) |

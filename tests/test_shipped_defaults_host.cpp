@@ -327,6 +327,7 @@ std::vector<Row> table() {
         {"DS41_DSPARK_C8_ADAPT_BLK", "1", kOn, [] { return b(ds41::conc_unify::EffectiveConfig::from_env().dspark_c8_adapt_blk); }},
         {"DS41_DSPARK_C2_ADAPT_K7", "1", kOn, [] { return b(ds41::conc_unify::EffectiveConfig::from_env().dspark_c2_adapt_k7); }},
         {"DS41_DSPARK_K7_PROTECT_MASK", "1", kOn, [] { return b(ds41::predraft_p27d::env_dspark_k7_protect_mask()); }},
+        {"DS41_DSPARK_BLK_BY_CHATS", "0", kOptIn, [] { return b(ds41::predraft_p27d::env_dspark_blk_by_chats(2)); }},
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},

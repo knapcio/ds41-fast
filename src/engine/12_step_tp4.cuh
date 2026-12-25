@@ -3509,6 +3509,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                         exact_slot_k = slot_depth;
                     }
+                    const bool wide_step = ds41::predraft_p27d::wide_step_mark(
+                        engine->dspark_blk_by_chats, active_decode, B_sp, max_k_neural, step_c16_blk, binv_exact_bv_step);
                     const bool need_extract_top2_fork =
                         can_try_spec_fork && !use_gumbel_top8_step && !use_bv_sparse_ot_fork_step;
                     // Pass 23A (P0-A fix): Keep `capture_trace_draft_eff` separate from `save_draft_logits_eff`
@@ -3766,7 +3768,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 p25b_hfd_gate_step,
                                 p25b_hfd_any_allowed,
                                 p25b_hfd_all_allowed,
-                                pass_hmask ? p25b_hfd_masked_slots.data() : nullptr, exact_slot_k)) {
+                                pass_hmask ? p25b_hfd_masked_slots.data() : nullptr, exact_slot_k, wide_step)) {
                             return DS41_ERR_INTERNAL;
                         }
                         if (dp) dp->ctrl_bcast_ms += StepProfileStats::ms_since(tb);
@@ -3776,7 +3778,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             neural_slot_ids.data(), neural_in_tokens.data(), neural_anchor_pos.data(),
                             B_sp, max_k_neural, neural_sps.data(), engine->spec_gcouple,
                             draft_toks.data(), &derr, draft_confs.data(), save_draft_logits_eff,
-                            capture_trace_draft_eff, exact_slot_k)) {
+                            capture_trace_draft_eff, exact_slot_k, wide_step)) {
                         std::fprintf(stderr, "[ds41_engine] rank=0 draft_dspark_block failed: %s\n", derr.c_str());
                         abort_cluster_fatal_locked(engine);
                         return DS41_ERR_INTERNAL;
