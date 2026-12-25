@@ -2446,6 +2446,15 @@ $(BUILD)/test_woa_dispatch_gpu: tests/test_woa_dispatch_gpu.cu $(wildcard src/ru
 test-woa-dispatch-gpu: $(BUILD)/test_woa_dispatch_gpu
 	./$<
 
+# The L2 prefetch beside the attention core with the shapes of one, two and four nodes: bytes of wo_a and wo_b against no
+# prefetch, then the time for several sizes. 1.8 GB.
+.PHONY: test-attn-core-l2pf-gpu
+$(BUILD)/test_attn_core_l2pf_gpu: tests/test_attn_core_l2pf_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
+
+test-attn-core-l2pf-gpu: $(BUILD)/test_attn_core_l2pf_gpu
+	./$<
+
 # DS41_DECODE_M192_FAST: every bit against 0 on one GB10. Bytes at M = 65, 80, 96, 128, 129, 144, 160,
 # 191 and 192, time at 80, 96, 128, 144, 160 and 192.
 # About 7 GB of synthetic weights. M192_FAST_ARGS: any of attn engram shared router w1w3 head step.

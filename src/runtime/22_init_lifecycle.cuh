@@ -1629,8 +1629,8 @@ bool Ds41Tp4Runtime::init(
         const char* l2pf_env = std::getenv("DS41_L2PF_WINDOWS");
         const unsigned m = ds41::l2pf_windows::mask();
         const bool ring_pf = env_ring_wait_l2pf() && static_cast<bool>(comm_.set_next_l2_prefetch);
-        const size_t cap_env = ds41::p20bd::env_attn_l2pf_cap_bytes();
-        const int ctas = ds41::p20bd::env_attn_l2pf_ctas();
+        const size_t cap_env = ds41::p20bd::env_attn_l2pf_cap_bytes(tp_policy_.long_core_l2pf);
+        const int ctas = ds41::p20bd::env_attn_l2pf_ctas(tp_policy_.long_core_l2pf);
         const uint32_t pace = ds41::p20bd::env_attn_l2pf_pace_ns();
         const size_t cap = ds41::p20bd::clamp_attn_l2pf_cap_bytes(cap_env, ctas, pace);
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_L2PF_WINDOWS=%u (W2 ag_wqb=%d W4 gate=%d W3 evict_normal=%d "
