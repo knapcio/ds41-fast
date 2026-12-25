@@ -52,7 +52,8 @@ constexpr bool wormhole_width(int inter_rank) noexcept {
 }
 
 // Widths with the DSpark router, W1/W3 and W2 kernels of the fast draft body. The M3 chain needs c1_width.
-constexpr bool dspark_width(int inter_rank) noexcept { return p13c_width(inter_rank); }
+// 2304 (one node) is a width of the drafter only: p13c_width() stays false there, the main model has its own MoE path.
+constexpr bool dspark_width(int inter_rank) noexcept { return p13c_kernel_width(inter_rank); }
 constexpr bool dspark_kernel_width(int inter_rank) noexcept { return p13c_kernel_width(inter_rank); }
 
 // The same two checks for the static_assert of a kernel: nvcc rejects a call of a host function there.

@@ -1368,6 +1368,8 @@ bool Ds41Tp4Runtime::init(
         }
         dspark_cfg_ = DsparkDispatchCfg{};
         dspark_cfg_.moe_m3_pdl        = m3_rec && ds41::dspark_moe_m3::parse_dspark_moe_m3_pdl_env(m3_env);
+        dspark_cfg_.tp1_fast_moe      = ds41::dspark_moe_m3::env_tp1_dspark_fast_moe();
+        dspark_cfg_.mk_l2_keep_mib    = ds41::dspark_p17f::env_mk_l2_keep_mib();
         dspark_cfg_.decode_pdl        = ds41::decode_fused::decode_pdl_env_enabled();
         dspark_cfg_.mtp2_demand_prune = env_dspark_mtp2_demand_prune();
         dspark_cfg_.direct_mr         = ds41::dspark_diet_p20a::env_dspark_direct_mr();

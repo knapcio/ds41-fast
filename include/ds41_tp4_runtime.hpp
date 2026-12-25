@@ -4422,6 +4422,8 @@ private:
     // CSR/programmatic/join events for C1 decode W1/W3 -> W2 overlap (default off).
     struct DsparkDispatchCfg {
         bool moe_m3_pdl        = false;
+        bool tp1_fast_moe      = false; // DS41_TP1_DSPARK_FAST_MOE
+        int  mk_l2_keep_mib    = 0;     // DS41_DSPARK_MK_L2_KEEP_MIB
         bool decode_pdl        = false;
         bool mtp2_demand_prune = false;
         bool direct_mr         = false;
