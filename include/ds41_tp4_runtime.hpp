@@ -47,6 +47,7 @@
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_ced_tail_rows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -4035,7 +4036,8 @@ private:
         bool glp_pre_applied = false,
         bool glp_attn_x_ready = false,
         const LayerWeights* glp_fuse_next_lw = nullptr,
-        bool* glp_fused_next_out = nullptr
+        bool* glp_fused_next_out = nullptr,
+        ds41::ced_tail::Rows tail_rows = {}
     );
     // The rows of this rank in the buffers between the experts of one layer and the attention of the next.
     struct FfnToNextRows {
@@ -4216,7 +4218,8 @@ private:
         bool* direct_mr_armed_out = nullptr,
         bool* direct_mr_use_rsag_out = nullptr,
         bool* wormhole_2wave_armed_out = nullptr,
-        int activation_row = 0, bool short_prompt_lpt = false, bool router_ready = false
+        int activation_row = 0, bool short_prompt_lpt = false, bool router_ready = false,
+        ds41::ced_tail::Rows tail_rows = {}
     );
     bool run_w2_direct_mr_cdfp16_bands(
         const LayerWeights& lw,
@@ -5645,9 +5648,12 @@ private:
     // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
     bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
     static uint64_t tp2_guess_bytes() noexcept;
-    // Rows that still wait for their norm (P43B) come with its weight and factors, others with null.
+    // Rows that still wait for their norm (P43B) come with its weight and factors, others with null. With `d_fp8` the rows
+    // come as the experts read them, instead of `d_x`, and `d_decoded` takes them as BF16.
     bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, const __nv_bfloat16* d_norm,
-                                 const float* d_inv_rms, std::string* err_out);
+                                 const float* d_inv_rms, std::string* err_out,
+                                 const uint8_t* d_fp8 = nullptr, const uint8_t* d_scale = nullptr,
+                                 __nv_bfloat16* d_decoded = nullptr);
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
     int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
@@ -5885,8 +5891,10 @@ private:
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
     cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
-    cudaEvent_t    tp2_promo_ev_[3]     = {nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_; captured by graphs, so never a bank event
-    cudaStream_t   s_promo_             = nullptr; // DS41_TP2_PROMO_STREAM: the promotions of a layer, up to the split of the next one
+    cudaEvent_t    tp2_promo_ev_[4]     = {nullptr, nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_, fork of the cold experts; captured by graphs, so never a bank event
+    cudaStream_t   s_promo_             = nullptr; // for the two switches below
+    bool           tp2_promo_late_      = false;   // DS41_TP2_PROMO_STREAM: s_promo_ has the promotions of a layer, up to the split of the next one
+    bool           tp2_cold_beside_     = false;   // DS41_TP2_COLD_BESIDE: s_promo_ has the cold experts of a layer, up to its combine
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 

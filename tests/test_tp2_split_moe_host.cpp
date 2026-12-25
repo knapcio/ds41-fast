@@ -777,10 +777,27 @@ void test_promotion_stream_joins() {
     const size_t fn    = moe.find("bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(");
     const size_t join  = moe.find("if (!join_tp2_promo(err_out)) return false;", fn);
     const size_t split = moe.find("launch_tp2_split_hot_cold_csr(", fn);
-    const size_t fork  = moe.find("tp2_promo_open_ = true;", fn);
+    const size_t fork  = moe.find("if (late_join) tp2_promo_open_ = true;", fn);
     CHECK(fn != std::string::npos && join < moe.find("if (use_decode_split) {", fn) && join < split && split < fork);
     CHECK(fork < moe.find("if (!launch_promote_and_discard(promo_stream)", fn));
     CHECK(moe.find("cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[1], 0)", fn) < fork); // behind the router prediction
+    // DS41_TP2_COLD_BESIDE: open before the first work on the stream, fork behind the split and the router prediction, join
+    // in front of the shared expert, the combine and the promotions, and every cold launch on the stream of the fork.
+    CHECK(!sp::cold_beside_on(true, nullptr) && !sp::cold_beside_on(true, "0") && sp::cold_beside_on(true, "1") &&
+          !sp::cold_beside_on(false, "1"));
+    const size_t cold_open = moe.find("tp2_promo_open_ = true;", fn);
+    const size_t cold_fork = moe.find("cudaStreamWaitEvent(cold_stream, tp2_promo_ev_[3], 0)", fn);
+    const size_t cold_join = moe.find("if (tp2_cold_beside_ && !join_tp2_promo(err_out)) return false;", fn);
+    CHECK(split < moe.find("launch_offload_router_pred(", split) && moe.find("launch_offload_router_pred(", split) < cold_open);
+    CHECK(cold_open < cold_fork && cold_fork < moe.find("launch_tp2_decode_phase_a_hot_slots(", split));
+    CHECK(cold_join != std::string::npos && cold_join < moe.find("if (!finish_shared()) return false;", split) && cold_join < fork);
+    for (const char* launch : {"launch_tp2_decode_phase_b_cold_pipelined(", "launch_tp2_wait_cold(", "launch_tp2_decode_phase_b_cold("}) {
+        const size_t at = moe.find(launch, split);
+        CHECK(at != std::string::npos && cold_fork < at && at < cold_join);
+        const std::string args = moe.substr(at, moe.find("err_out))", at) - at);
+        CHECK(args.find("cold_stream") != std::string::npos && args.find("stream_,") == std::string::npos);
+    }
+    CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);
     // The end of a graph segment and of an eager pass, and their error exits, join s_aux_ through this function.
     const size_t rejoin = layer.find("bool Ds41Tp4Runtime::rejoin_aux_stream_checked(");
     CHECK(rejoin != std::string::npos && layer.find("if (!join_tp2_promo(err_out)) return false;", rejoin) <

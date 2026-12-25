@@ -305,6 +305,12 @@ inline bool promo_stream_on(bool is_mode_a, const char* env) noexcept {
     return is_mode_a && env != nullptr && std::atoi(env) != 0;
 }
 
+// DS41_TP2_COLD_BESIDE: the cold experts of a decode layer, with both waits for the drive, run beside the resident ones on
+// the promotion stream, not behind them. A layer without misses then no longer pays for their empty launches in turn.
+inline bool cold_beside_on(bool is_mode_a, const char* env) noexcept {
+    return is_mode_a && env != nullptr && std::atoi(env) != 0;
+}
+
 // DS41_TP2_COMBINE_TX: the sum of a decode layer goes straight into the send buffer of its all-reduce.
 inline bool combine_tx_on(int world_size, const char* env) noexcept {
     return world_size > 1 && env != nullptr && std::atoi(env) != 0;

@@ -140,6 +140,11 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     }
     h = ds41::scratch_arena::mix_startup_digest(h, pf_scratch_enabled_);
     mix(paired_32k_w2_decoupled_tx_allowed_ ? 1ULL : 0ULL);
+    // Other rows in the lists of the experts would mean other experts to wait for.
+    if (const int tail = weights_ ? ds41::ced_tail::mask_from_env(weights_->world_size()) : 0) {
+        mix(0x4345445441494C31ULL); // "CEDTAIL1"
+        mix(static_cast<uint64_t>(tail));
+    }
     return ds41::paired_32k::mix_28b_unblocked_c1_startup_digest(h, paired_32k_unblocked_c1_);
 }
 
@@ -2831,6 +2836,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     const size_t mask_bytes = (static_cast<size_t>(std::max(cfg_.max_batch_tokens, 1)) + 3u) & ~static_cast<size_t>(3u);
 
+    tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, std::getenv("DS41_TP2_PROMO_STREAM"));
+    tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, std::getenv("DS41_TP2_COLD_BESIDE"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
         !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
@@ -2866,7 +2873,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[0], cudaEventDisableTiming), "tp2_promo_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[1], cudaEventDisableTiming), "tp2_promo_ev[1]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[2], cudaEventDisableTiming), "tp2_promo_ev[2]", err_out) ||
-        (ds41::tp2_split_moe::promo_stream_on(is_mode_a, std::getenv("DS41_TP2_PROMO_STREAM")) &&
+        !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[3], cudaEventDisableTiming), "tp2_promo_ev[3]", err_out) ||
+        ((tp2_promo_late_ || tp2_cold_beside_) &&
          !check_cuda(cudaStreamCreateWithFlags(&s_promo_, cudaStreamNonBlocking), "tp2 promotion stream", err_out))) {
         return false;
     }
@@ -3027,6 +3035,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (!preload_ok) {
         return false;
     }
+    tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
 
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
@@ -3108,7 +3117,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d prefill_join=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d combine_tx=%d eviction=%s\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d cold_beside=%d combine_tx=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
@@ -3119,7 +3128,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
                  cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_, tp2_prefill_seed_rows_, tp2_idle_.per_layer(),
                  (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0,
-                 s_promo_ != nullptr ? 1 : 0, tp2_combine_tx_ ? 1 : 0, ds41::tp2::eviction_policy_name(eviction));
+                 tp2_promo_late_ ? 1 : 0, tp2_cold_beside_ ? 1 : 0, tp2_combine_tx_ ? 1 : 0, ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
                      "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d tail=%d, guessed %s\n",

@@ -416,6 +416,49 @@ static void test_cap_profile() {
     }
 }
 
+// Two nodes with different values of DS41_TP2_CAP_PROFILE or DS41_TP2_EVICTION must not start. 7,680 slots are the smallest
+// total: every layer has the minimum there, so only the loan's split tells the profiles apart. 7,681, 7,682 and 7,718 are
+// the same for two of the three profiles.
+static void test_mixed_cache_settings_are_refused() {
+    namespace sa  = ds41::runtime::tp2_stage_a;
+    namespace bud = ds41::tp2_budget;
+    namespace tp2 = ds41::tp2;
+    using Caps = std::array<uint32_t, tp2::kNumLayers>;
+    constexpr uint32_t kLoan = 375u, kMinCap = 192u;
+    for (const uint32_t total : {7680u, 7681u, 7682u, 7718u, 10080u, 10720u, 12000u}) {
+        std::vector<ds41::StartupAgreement> all;
+        std::vector<uint64_t> without_loan;
+        for (const auto profile : {bud::CapProfile::Entropy, bud::CapProfile::Routed, bud::CapProfile::Tail}) {
+            Caps caps{}, target{};
+            uint32_t lo = 0u, hi = 0u;
+            REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(total, caps, lo, hi, kMinCap, profile));
+            REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(total + kLoan, target, lo, hi, kMinCap, profile));
+            const Caps loan = ds41::tp2_ws::split_loan(caps, target, kLoan, tp2::kNumExperts);
+            for (const char* rule : {"lfu", "corouted", "corouted-next"}) {
+                tp2::Tp2ExpertCacheConfig cfg{};
+                cfg.has_explicit_layer_caps = true;
+                cfg.explicit_layer_caps     = caps;
+                REQ_CHECK(tp2::parse_eviction_policy(rule, /*world_size=*/2, cfg.policy));
+                tp2::Tp2ExpertCacheDir dir;
+                REQ_CHECK(dir.init(cfg));
+                all.push_back(make_base_agreement(2u));
+                without_loan.push_back(dir.startup_digest_u64());
+                ds41::apply_tp2_residency_startup_agreement(all.back(),
+                                                            ds41::tp2_ws::fold_split(dir.startup_digest_u64(), loan));
+                REQ_CHECK(ds41::tp2_ws::fold_split(dir.startup_digest_u64(), Caps{}) == dir.startup_digest_u64());
+            }
+        }
+        for (size_t a = 0u; a < all.size(); ++a) {
+            for (size_t b = 0u; b < all.size(); ++b) {
+                const ds41::StartupAgreement pair[2] = {all[a], all[b]};
+                std::string err;
+                REQ_CHECK(ds41::verify_cluster_agreement(pair, 2, &err) == (a == b));
+            }
+        }
+        if (total == 7680u) REQ_CHECK(without_loan[0] == without_loan[3]); // entropy and routed, both lfu
+    }
+}
+
 // DS41_TP2_AVG_CAP=auto plans single slots instead of multiples of 40.
 static void test_exact_total_slot_residency() {
     namespace sa  = ds41::runtime::tp2_stage_a;
@@ -943,6 +986,7 @@ int main() {
     test_startup_agreement_w2_and_w3_w4_bit_identity();
     test_stage_a_gates_and_env_resolution();
     test_cap_profile();
+    test_mixed_cache_settings_are_refused();
     test_exact_total_slot_residency();
     test_expb_validation_and_mode_b_residency_bootstrap();
     test_mode_a_cuda_malloc_residency_bootstrap();

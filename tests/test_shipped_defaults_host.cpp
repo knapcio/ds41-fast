@@ -25,6 +25,7 @@
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_ced_tail_rows.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
@@ -457,6 +458,7 @@ std::vector<Row> table() {
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_PROMO_STREAM", "0", kOptIn, [] { return b(ds41::tp2_split_moe::promo_stream_on(true, std::getenv("DS41_TP2_PROMO_STREAM"))); }},
+        {"DS41_TP2_COLD_BESIDE", "0", kOptIn, [] { return b(ds41::tp2_split_moe::cold_beside_on(true, std::getenv("DS41_TP2_COLD_BESIDE"))); }},
         {"DS41_TP2_COMBINE_TX", "0", kOptIn, [] { return b(ds41::tp2_split_moe::combine_tx_on(2, std::getenv("DS41_TP2_COMBINE_TX"))); }},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {
@@ -492,6 +494,11 @@ std::vector<Row> table() {
         {"DS41_TEST_IDLE_LOAD_FAULT", "0", kTest, {}, "src/runtime/26d_tp2_idle_load.cuh", "std::getenv(\"DS41_TEST_IDLE_LOAD_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
         {"DS41_TP2_PREFILL_ONE_W2", "0", kOptIn, [] { return n(ds41::tp2_one_w2::env_min_rows()); }},
+        {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
+             // One and two nodes only.
+             using ds41::ced_tail::mask_from_env;
+             return mask_from_env(3) == 0 && mask_from_env(4) == 0 && mask_from_env(1) == mask_from_env(2)
+                        ? n(mask_from_env(2)) : std::string("other"); }},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},

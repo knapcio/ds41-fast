@@ -382,6 +382,17 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         // While this layer computes and its cold experts come in: guess those of the next one for the proxy.
         bool pred_launched = false;
         if (!launch_offload_router_pred(layer_id, M, d_x_norm, pred_launched, err_out)) return false;
+        // DS41_TP2_COLD_BESIDE: the split has rung the doorbell and written both lists. From here on the resident and the
+        // cold experts share only read inputs and the fault word, which both raise with an atomic OR: their work counters,
+        // activations and partials are apart. The waits of the cold side depend on the host alone.
+        const cudaStream_t cold_stream = tp2_cold_beside_ ? s_promo_ : stream_;
+        if (tp2_cold_beside_) {
+            tp2_promo_open_ = true;
+            if (!check_cuda(cudaEventRecord(tp2_promo_ev_[3], stream_), "tp2 cold fork record", err_out) ||
+                !check_cuda(cudaStreamWaitEvent(cold_stream, tp2_promo_ev_[3], 0), "tp2 cold fork wait", err_out)) {
+                return false;
+            }
+        }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                 d_expert_offs_, d_active_exp_, d_tp2_hot_ei_map_, d_tp2_num_hot_,
@@ -406,7 +417,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
                     d_cold_ptrs_mut, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
                     d_tp2_work_ctrs_, tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                    tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, stream_, 200000000u, comm_.ring_fault_dev,
+                    tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
                      early_promote ? promo_cfg.grid_ctas : 0}),
@@ -416,7 +427,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         } else {
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
                     tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
-                    d_tp2_num_cold_, tp2_gpu_fault_dev_, stream_, 200000000u, comm_.ring_fault_dev,
+                    d_tp2_num_cold_, tp2_gpu_fault_dev_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_cold_ptrs_mut, d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
                     "tp2 wait_cold", err_out)) {
                 return false;
@@ -425,12 +436,13 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
                     d_expert_offs_, d_active_exp_, d_tp2_cold_ei_map_, d_tp2_num_cold_,
                     d_tp2_cold_active_ptrs_, d_moe_act_fp8_, d_moe_act_sc_, d_tp2_partials_,
-                    d_tp2_work_ctrs_, M, H, I_rank, sm_count_, stream_,
+                    d_tp2_work_ctrs_, M, H, I_rank, sm_count_, cold_stream,
                     /*dev_ptr_table=*/true, tp2_gpu_fault_dev_),
                     "tp2 decode_phase_b_cold", err_out)) {
                 return false;
             }
         }
+        if (tp2_cold_beside_ && !join_tp2_promo(err_out)) return false;
         // Join async shared_expert (`s_aux_`) AFTER cold W2 finishes and RIGHT BEFORE Phase C combine!
         if (!finish_shared()) return false;
 
@@ -458,7 +470,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
 
         if (promo_cfg.overlap_on_aux) {
             // On s_promo_ the promotions run on under the all-reduce and the next attention, up to join_tp2_promo().
-            const bool late_join = s_promo_ != nullptr;
+            const bool late_join = tp2_promo_late_;
             const cudaStream_t promo_stream = late_join ? s_promo_ : s_aux_;
             if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "tp2 promo fork record", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(promo_stream, tp2_promo_ev_[0], 0), "tp2 promo fork wait", err_out)) {
@@ -981,7 +993,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     bool* direct_mr_armed_out,
     bool* direct_mr_use_rsag_out,
     bool* wormhole_2wave_armed_out,
-    int activation_row, bool short_prompt_lpt, bool router_ready
+    int activation_row, bool short_prompt_lpt, bool router_ready,
+    ds41::ced_tail::Rows tail_rows
 ) {
     if (wormhole_armed_out) *wormhole_armed_out = false;
     if (wormhole_high_m_out) *wormhole_high_m_out = false;
@@ -1003,8 +1016,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const LayerWeights& lw = weights_->layer(layer_id);
     const int H = kHiddenSize;
     // Local views only. Both streams consume the same row as the BF16 router.
-    auto* const d_act_fp8_ = this->d_act_fp8_ + static_cast<size_t>(activation_row) * H;
-    auto* const d_act_scale_ = this->d_act_scale_ + static_cast<size_t>(activation_row) * (H / 32);
+    auto* d_act_fp8_ = this->d_act_fp8_ + static_cast<size_t>(activation_row) * H;
+    auto* d_act_scale_ = this->d_act_scale_ + static_cast<size_t>(activation_row) * (H / 32);
+    // Moves M and every pointer to the rows past the first `n` rows, or back with -n (DS41_CED_TAIL_ROWS).
+    int dead_rows = 0;
+    auto skip_rows = [&](int n) {
+        const std::ptrdiff_t rows = n;
+        M -= n;
+        dead_rows += n;
+        d_act_fp8_ += rows * H;
+        d_act_scale_ += rows * (H / 32);
+        d_moe_out += rows * H;
+    };
     const int R = weights_->rank();
     const int I_rank = lw.experts.inter_per_rank;
     const int I_shared = lw.shared_w1.rows;
@@ -1770,12 +1793,22 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
             }
+            // Both nodes have every row now. The oldest rows of a block tail feed nothing behind this layer: without
+            // them in the lists their experts are neither read nor computed.
+            // Not with one_w2: its bands and the half of the other node have every row of the chunk.
+            if (sp_moe_ag_done && nvme_offload_active_ && !one_w2) skip_rows(ds41::ced_tail::dead_rows(M, tail_rows.live));
+            const int32_t* const csr_eids = d_router_eids_ + static_cast<size_t>(dead_rows) * kTopK;
+            const float* const   csr_rw   = d_router_rw_ + static_cast<size_t>(dead_rows) * kTopK;
+            if (dead_rows > 0) {
+                routed_eids += static_cast<size_t>(dead_rows) * kTopK;
+                routed_rw += static_cast<size_t>(dead_rows) * kTopK;
+            }
             if (M >= 128) {
                 // Fast 48-CTA GPU CSR packer (reuses idle d_moe_out_band_ for 73 KB block histogram!)
                 int32_t* d_csr_blk = reinterpret_cast<int32_t*>(d_moe_out_band_);
                 const int n_pairs = M * kTopK;
                 rt_moe_pack_csr_hist_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
-                    d_router_eids_, n_pairs, d_csr_blk);
+                    csr_eids, n_pairs, d_csr_blk);
                 rt_moe_pack_csr_scan_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_csr_blk, d_active_exp_, d_expert_offs_, num_active,
                     csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_);
@@ -1787,24 +1820,36 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, stream_, 4096);
                 }
                 rt_moe_pack_csr_scatter_kernel<<<kCsrParallelBlocks, 256, 0, stream_>>>(
-                    d_router_eids_, d_router_rw_, n_pairs, d_csr_blk,
+                    csr_eids, csr_rw, n_pairs, d_csr_blk,
                     d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_);
             } else {
                 const int csr_blk_threads = (M * kTopK <= 768) ? kNumRoutedExperts : 256;
                 rt_moe_pack_csr_kernel<<<1, csr_blk_threads, 0, stream_>>>(
-                    d_router_eids_, d_router_rw_, M,
+                    csr_eids, csr_rw, M,
                     d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
                     csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
             }
         }
         const bool offload_prefill =
             nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
-        // Two nodes still guess from the rows without their norm. The guess is a hint, so that costs reads, not bits.
-        const auto* const p43b_norm =
-            router_ready && weights_->world_size() == 1 ? static_cast<const __nv_bfloat16*>(lw.ffn_norm.data) : nullptr;
-        if (offload_prefill &&
-            !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, p43b_norm, d_mhc_rsqrt_ + sp_ro, err_out)) {
-            return false;
+        if (offload_prefill) {
+            // Two nodes still guess from the rows without their norm. The guess is a hint, so that costs reads, not bits.
+            const auto* const p43b_norm =
+                router_ready && weights_->world_size() == 1 ? static_cast<const __nv_bfloat16*>(lw.ffn_norm.data) : nullptr;
+            // The next layer computes only the last rows of this one. A node has the BF16 input of its own block, which
+            // may hold none of them, and the FP8 input of all rows.
+            const int  next_rows = std::min(tail_rows.next, M);
+            const bool all_rows  = !sp_active || sp_moe_ag_done;
+            const bool cut       = tail_rows.next < M + dead_rows && all_rows;
+            const std::ptrdiff_t first = static_cast<std::ptrdiff_t>(M) - next_rows;
+            const bool ok = !cut
+                ? launch_tp2_stream_guess(layer_id + 1, x_router, M_router, p43b_norm, d_mhc_rsqrt_ + sp_ro, err_out)
+                : !sp_active
+                ? launch_tp2_stream_guess(layer_id + 1, d_x_in + first * H, next_rows, p43b_norm, d_mhc_rsqrt_ + first, err_out)
+                // d_moe_out is idle until the first wave.
+                : launch_tp2_stream_guess(layer_id + 1, nullptr, next_rows, nullptr, nullptr, err_out, d_act_fp8_ + first * H,
+                                          d_act_scale_ + first * (H / 32), reinterpret_cast<__nv_bfloat16*>(d_moe_out));
+            if (!ok) return false;
         }
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
@@ -2003,6 +2048,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             return false;
         }
         shared_out_scope.restore();
+        if (dead_rows > 0) {
+            // The sum over the nodes and the mHC step still take every row of the block.
+            const size_t bytes = static_cast<size_t>(dead_rows) * H * sizeof(float);
+            skip_rows(-dead_rows);
+            if (!check_cuda(cudaMemsetAsync(d_moe_out, 0, bytes, stream_), "clear unused tail rows", err_out)) return false;
+        }
         if (sp_active && !one_w2) {
             return tp1_lm_frame_ ? true : finish_sp_moe_rs(); // the layer-major encoder has no routed experts yet
         }
