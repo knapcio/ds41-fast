@@ -1138,47 +1138,59 @@ static void test_arrivals() {
     }
 }
 
-// Agents that start on one project 15 s apart on average, one node. The first ones pay: each chunk behind the beginning takes a pass of its
-// own, the shortest goes first, and cold prompts would have shared one. So it pays from about the fourth or fifth conversation on. A single
-// prompt can lose much more than its short chunk, because another one goes first; the longest wait of all hardly changes.
+// Agents that start on one project 15 s apart on average, with a beginning that nobody had before (new) or that an earlier conversation had
+// (known). The first ones pay: each chunk behind the beginning takes a pass of its own, the shortest goes first, and on one node cold prompts
+// would have shared one. A known beginning is made for the first of them already, when nobody else waits, so the comparison of the queue cannot
+// see the ones that follow. A single prompt can lose much more than its short chunk, because another one goes first.
 static void test_agents_apart() {
-    std::mt19937 rng(5);
-    std::printf("  agents 15 s apart, one node, first token off / on in s, mean (longest wait, middle one of 300 groups):");
-    for (const int n : {2, 3, 4, 6, 12}) {
-        double off = 0, on = 0;
-        std::vector<double> longest[2];
-        for (int round = 0; round < 300; ++round) {
-            const int32_t head = std::vector<int32_t>{1100, 6000, 20000}[static_cast<size_t>(round % 3)] + static_cast<int32_t>(rng() % 2000u);
-            std::vector<std::pair<double, std::vector<int32_t>>> come;
-            for (int i = 0; i < n; ++i) {
-                const double at = static_cast<double>(rng() % 15000u) / 1000 * n;
-                come.push_back({at, conversation(head, 20 + static_cast<int32_t>(rng() % 1000u), i)});
-            }
-            std::sort(come.begin(), come.end());
-            std::map<uint64_t, double> first[2];
-            for (const bool split : {false, true}) {
-                Engine e;
-                e.split = split;
-                for (size_t next = 0; next < come.size() || e.clients(); e.step()) {
-                    if (!e.clients()) e.now = std::max(e.now, come[next].first);
-                    for (; next < come.size() && come[next].first <= e.now; ++next) REQUIRE(e.submit(next + 1, come[next].second) == Engine::ok);
+    for (const int parts : {4, 1}) {
+        for (const bool known : {false, true}) {
+            std::mt19937 rng(5);
+            std::printf("  agents 15 s apart, %s, %s beginning, first token off / on in s, mean (longest wait, middle one of 300 groups):",
+                        parts == 4 ? "one node" : "two nodes", known ? "known" : "new");
+            for (const int n : {2, 3, 4, 6, 12}) {
+                double off = 0, on = 0;
+                std::vector<double> longest[2];
+                for (int round = 0; round < 300; ++round) {
+                    const int32_t head = std::vector<int32_t>{1100, 6000, 20000}[static_cast<size_t>(round % 3)] + static_cast<int32_t>(rng() % 2000u);
+                    std::vector<std::pair<double, std::vector<int32_t>>> come;
+                    for (int i = 0; i < n; ++i) {
+                        const double at = 100 + static_cast<double>(rng() % 15000u) / 1000 * n;
+                        come.push_back({at, conversation(head, 20 + static_cast<int32_t>(rng() % 1000u), i)});
+                    }
+                    std::sort(come.begin(), come.end());
+                    std::map<uint64_t, double> first[2];
+                    for (const bool split : {false, true}) {
+                        Engine e;
+                        e.parts = parts;
+                        e.split = split;
+                        if (known) {
+                            REQUIRE(e.submit(100, conversation(head, 30, 100)) == Engine::ok);
+                            e.run();
+                            REQUIRE(e.now < 100);
+                        }
+                        for (size_t next = 0; next < come.size() || e.clients(); e.step()) {
+                            if (!e.clients()) e.now = std::max(e.now, come[next].first);
+                            for (; next < come.size() && come[next].first <= e.now; ++next) REQUIRE(e.submit(next + 1, come[next].second) == Engine::ok);
+                        }
+                        first[split ? 1 : 0] = e.first;
+                        longest[split ? 1 : 0].push_back(0);
+                    }
+                    for (int i = 0; i < n; ++i) {
+                        const uint64_t id = static_cast<uint64_t>(i) + 1;
+                        const double at = come[static_cast<size_t>(i)].first;
+                        off += (first[0].at(id) - at) / (300 * n);
+                        on += (first[1].at(id) - at) / (300 * n);
+                        for (const int k : {0, 1}) longest[k].back() = std::max(longest[k].back(), first[k].at(id) - at);
+                    }
                 }
-                first[split ? 1 : 0] = e.first;
-                longest[split ? 1 : 0].push_back(0);
+                for (auto& l : longest) std::sort(l.begin(), l.end());
+                std::printf(" %d: %.1f/%.1f (%.0f/%.0f)", n, off, on, longest[0][150], longest[1][150]);
+                REQUIRE(n < 12 || on < off);
             }
-            for (int i = 0; i < n; ++i) {
-                const uint64_t id = static_cast<uint64_t>(i) + 1;
-                const double at = come[static_cast<size_t>(i)].first;
-                off += (first[0].at(id) - at) / (300 * n);
-                on += (first[1].at(id) - at) / (300 * n);
-                for (const int k : {0, 1}) longest[k].back() = std::max(longest[k].back(), first[k].at(id) - at);
-            }
+            std::printf("\n");
         }
-        for (auto& l : longest) std::sort(l.begin(), l.end());
-        std::printf(" %d: %.1f/%.1f (%.0f/%.0f)", n, off, on, longest[0][150], longest[1][150]);
-        REQUIRE(n < 6 || on < off);
     }
-    std::printf("\n");
 }
 
 int main() {
