@@ -1559,6 +1559,19 @@ public:
                 };
             }
 #endif
+#if defined(DS41_RING_HAS_ALLGATHER_BYTES)
+            if (ring_direct_active() && ring_prefill_ag_enabled_) {
+                hooks.allgather_bytes_behind = [this](
+                    const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream,
+                    const std::function<bool()>& on_wire
+                ) -> bool {
+                    if (ring_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, /*comm_blocks=*/0,
+                                             ds41::comm::kRingFlagNone, on_wire)) return true;
+                    poison_and_abort_ctrl();
+                    return false;
+                };
+            }
+#endif
             hooks.alltoall_bytes = [this](
                 const void* d_in_4q, void* d_out_4q, size_t quarter_bytes, cudaStream_t stream, uint32_t seq
             ) -> bool {
@@ -8246,13 +8259,17 @@ private:
     //   - Uses 2-stage 3-slot software pipelining (`seq_lag=1`) when `num_chunks >= 2`.
     //   - Skips unpacking `self_rank`'s quarter when `d_in_quarter == d_out_full + self_rank * quarter_bytes`
     //     (-25% AG unpack DRAM traffic!).
+    //   - `on_wire` launches work of the caller on `stream`, once, behind the first rounds and before the wait for
+    //     them. The GPU computes while the cable is busy. The work must not touch `d_out_full` outside the part of this
+    //     rank. The other ranks see the same rounds, sooner or later.
     bool ring_allgather_bytes(
         const void* d_in_quarter,
         void* d_out_full,
         size_t quarter_bytes,
         cudaStream_t stream,
         int comm_blocks = 0,
-        uint32_t op_flags = ds41::comm::kRingFlagNone
+        uint32_t op_flags = ds41::comm::kRingFlagNone,
+        const std::function<bool()>& on_wire = {}
     ) {
         if (quarter_bytes == 0u) return true;
         if (!ds41::comm::ring_world_supported(world_size_) || !d_in_quarter || !d_out_full) return false;
@@ -8293,7 +8310,7 @@ private:
 #if defined(DS41_RING_HAS_1CTA_BYTES_FASTPATH)
         // Pass 12B/14A/14D: Ultra-low-latency 1-CTA byte AllGather fast-path (<= 32 KiB/rank:
         // covers DSpark <= 256 B, BlockVerify 6 KiB, and TP4 Indexer 24 KiB!).
-        if (num_chunks == 1u && ds41::comm::ring_use_1cta_bytes_fastpath(quarter_bytes)) {
+        if (num_chunks == 1u && !on_wire && ds41::comm::ring_use_1cta_bytes_fastpath(quarter_bytes)) {
             const unsigned int thr = ds41::comm::ring_1cta_bytes_threads(quarter_bytes);
             ds41::comm::ds41_ring_stage_and_signal_bytes_1cta_kernel<<<1, thr, 0, stream>>>(
                 d_ctrl, d_in_u8, static_cast<uint64_t>(quarter_bytes), flags, d_ds);
@@ -8435,7 +8452,37 @@ private:
             return true;
         };
 
-        if (pipeline_2stage) {
+        if (on_wire) {
+            // The peers may fill the slot of the op `back` before our last signal now, not only at our next wait.
+            auto release = [&](uint64_t back) -> bool {
+                if (!d_ds) return true;
+                ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                    if constexpr (ds41::comm::ring_uses_rx_credit(decltype(w)::value)) {
+                        ds41::comm::ds41_ring_root_release_kernel<decltype(w)::value><<<1, 1, 0, stream>>>(d_ctrl, d_ds, back);
+                    }
+                });
+                if (cudaGetLastError() == cudaSuccess) return true;
+                mark_poisoned();
+                return false;
+            };
+            const size_t ahead = ds41::comm::ring_ag_rounds_ahead(
+                num_chunks, pipeline_2stage, ds41::comm::ring_uses_rx_credit(world_size_), ds41::comm::kGpuDirectRingSlots);
+            size_t staged = 1u;
+            if (!launch_stage_signal(0u) || !release(1ull)) return false;
+            for (; staged < ahead; ++staged) {
+                if (!launch_stage_signal(staged)) return false;
+            }
+            if (!on_wire()) {
+                mark_poisoned(); // the peers have our rounds, and theirs stay unread
+                return false;
+            }
+            for (size_t ci = 0u; ci < num_chunks; ++ci) {
+                const uint64_t lag = static_cast<uint64_t>(staged - 1u - ci);
+                if (!launch_wait_unpack(ci, lag)) return false;
+                if (staged == num_chunks) continue;
+                if (!release(lag) || !launch_stage_signal(staged++)) return false;
+            }
+        } else if (pipeline_2stage) {
             if (!launch_stage_signal(0u)) return false;
             for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
                 if (!launch_stage_signal(ci + 1u)) return false;

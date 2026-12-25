@@ -114,6 +114,27 @@ inline bool env_prefill_csr_early() noexcept {
     return parse_env_bool_flag(std::getenv("DS41_PREFILL_CSR_EARLY"), false);
 }
 
+// DS41_PREFILL_SHARED_BEHIND_AG: a rank computes W1/W3 of the shared expert for its own rows while the all-gather
+// brings the rows of the others.
+inline bool env_prefill_shared_behind_ag() noexcept {
+    return parse_env_bool_flag(std::getenv("DS41_PREFILL_SHARED_BEHIND_AG"), false);
+}
+
+// The rows of [0, rows) outside [first, first + count), in at most two runs.
+inline constexpr std::array<RowRun, 2> rows_outside(int rows, int first, int count) noexcept {
+    return {RowRun{0, first}, RowRun{first + count, rows - first - count}};
+}
+
+// Both parts of a split W1/W3 keep the tensor-core kernel of the whole chunk, which starts at 2,048 rows. Other row
+// counts are not split.
+inline constexpr int kSharedSplitMinRows = 2048;
+inline constexpr bool shared_split_ok(int rows, int first, int count) noexcept {
+    for (const RowRun& r : rows_outside(rows, first, count)) {
+        if (r.rows < 0 || (r.rows > 0 && r.rows < kSharedSplitMinRows)) return false;
+    }
+    return count >= kSharedSplitMinRows && count < rows;
+}
+
 // DS41_PREFILL_MHC_BEHIND_RS (two nodes): the mHC step between two layers starts on the rows that the reduce-scatter has
 // already summed, while the rows behind them are on the cable.
 inline bool env_prefill_mhc_behind_rs() noexcept {

@@ -271,6 +271,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TEST_PREFILL_READ_FAULT` | `0` | test only | `<rank>,<rows>[,unused]`: one expert read of that rank fails in the first prefill chunk with that many rows. `unused`: one that was read ahead for nothing, at the end of the chunk |
 | `DS41_PREFILL_STREAM` | `1` | on | One and two nodes: the experts that a prefill reads from the SSD come as one stream; `0` = bank by bank |
 | `DS41_PREFILL_CSR_EARLY` | `0` | opt-in | One and two nodes, NVMe expert offload: the list of active experts goes to the CPU before the GPU starts the shared expert, so the CPU plans the expert waves meanwhile. `0` = after it. Same output bits |
+| `DS41_PREFILL_SHARED_BEHIND_AG` | `0` | opt-in | Two nodes, NVMe expert offload: the first two matrices of the shared expert run on a Spark's own rows while the cable brings the rows of the other one. Chunks of 4,096 rows or more. `0` = all rows after the exchange. Same output bits, and the two Sparks may differ |
 | `DS41_PREFILL_MHC_BEHIND_RS` | `0` | opt-in | Two nodes, NVMe expert offload: the mHC step between two layers starts on the rows whose expert sum is ready while the cable still brings the others. Same output bits, and the two Sparks may differ |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |

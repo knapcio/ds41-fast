@@ -1966,6 +1966,9 @@ struct Tp4CommHooks {
     std::function<bool(const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream, uint32_t seq)> reducescatter_f32_to_bf16;
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream, uint32_t seq)> allgather_bytes;
     bool allgather_skips_inplace_self = false; // local packed quarter remains read-only during AG
+    // `allgather_bytes` that launches `on_wire` on `stream` while the first rounds are on the cable. Empty without the ring.
+    std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream,
+                       const std::function<bool()>& on_wire)> allgather_bytes_behind;
     // `reducescatter_f32_to_bf16` of two nodes that calls `on_summed(n)` whenever it has launched the sum of the first n
     // elements of `d_out_bf16` and the next ones are on the cable. What `on_summed` launches on `stream` may read those n.
     // n grows, and the last call comes before the end: the caller does the rest itself. Empty on any other number of nodes.
@@ -3897,12 +3900,14 @@ private:
     );
     std::function<bool(size_t)> sp_moe_rs_on_summed_; // set by a layer for its own run_sp_block_moe_reducescatter
     bool run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out);
+    // `on_wire`: launches on `stream` that may run while the bytes are on the cable, see allgather_bytes_behind.
     bool run_sp_allgather_bytes(
         const void* d_in_quarter,
         void* d_out_full,
         size_t quarter_bytes,
         cudaStream_t stream,
-        std::string* err_out
+        std::string* err_out,
+        const std::function<bool()>& on_wire = {}
     );
     // The compact all-gather of a valid prefill_swa_boundary::MicrobatchPlan. Its only reader is
     // launch_swa_boundary_scatter_mxfp8.

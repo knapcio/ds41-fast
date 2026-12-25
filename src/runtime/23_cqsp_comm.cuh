@@ -389,7 +389,8 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     void* d_out_full,
     size_t quarter_bytes,
     cudaStream_t stream,
-    std::string* err_out
+    std::string* err_out,
+    const std::function<bool()>& on_wire
 ) {
     if (quarter_bytes == 0u) return true;
     if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_quarter, d_out_full, "SP AllGather", err_out);
@@ -402,8 +403,11 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint32_t seq = comm_seq_++;
-    if (!comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
-        if (err_out) *err_out = "TP4 SP allgather_bytes callback failed";
+    const bool behind = on_wire && comm_.allgather_bytes_behind;
+    if (on_wire && !behind && !on_wire()) return false;
+    if (behind ? !comm_.allgather_bytes_behind(d_in_quarter, d_out_full, quarter_bytes, stream, on_wire)
+               : !comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
+        if (err_out && err_out->empty()) *err_out = "TP4 SP allgather_bytes callback failed";
         return false;
     }
     if (op_prof_) {

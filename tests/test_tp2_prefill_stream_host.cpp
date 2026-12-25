@@ -249,6 +249,25 @@ void a_small_wave_waits_for_the_work_in_front() {
     gpu.join();
 }
 
+// A chunk in parts: every row once, and each part keeps the kernel of the whole chunk.
+void a_split_chunk_has_every_row_once() {
+    for (const int rows : {4096, 8192, 12288, 16384}) for (int rank = 0; rank < 2; ++rank) {
+        const int own = rows / 2, first = rank * own;
+        CHECK(wl::shared_split_ok(rows, first, own));
+        std::vector<int> seen(static_cast<size_t>(rows), 0);
+        for (int r = first; r < first + own; ++r) ++seen[static_cast<size_t>(r)];
+        for (const auto& run : wl::rows_outside(rows, first, own)) {
+            for (int r = run.first; r < run.first + run.rows; ++r) ++seen[static_cast<size_t>(r)];
+        }
+        CHECK(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+    }
+    const auto all = wl::rows_outside(1000, 0, 0); // nothing ran before
+    CHECK(all[0].rows == 0 && all[1].first == 0 && all[1].rows == 1000);
+    CHECK(!wl::shared_split_ok(4095, 0, 2048) && !wl::shared_split_ok(4000, 2000, 2000));
+    CHECK(!wl::shared_split_ok(8192, 1024, 4096) && !wl::shared_split_ok(8192, 0, 8192));
+    CHECK(wl::shared_split_ok(4097, 2048, 2049) && wl::shared_split_ok(5000, 0, 2500));
+}
+
 // The mHC step behind the reduce-scatter: every row once, only rows whose sum is complete, whole tiles of the kernel.
 void a_step_behind_the_reduce_scatter_takes_summed_rows_once() {
     constexpr int kH = 5120;
@@ -379,6 +398,7 @@ void waves_cover_every_expert() {
 
 int main() {
     waves_cover_every_expert();
+    a_split_chunk_has_every_row_once();
     a_step_behind_the_reduce_scatter_takes_summed_rows_once();
     for (const uint64_t slot : {kRaw, kCompact}) {
         g_slot = slot;
