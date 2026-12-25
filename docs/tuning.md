@@ -632,8 +632,8 @@ On two Sparks a chunk already stops after every second or third layer, which by 
 | 20,700, tool definitions | 13 | 10.9 s | 11.6 instead of 10.9 s | 0.5 s |
 | 20,700, tool definitions | about 400 | 11.4 s | | 5.7 s |
 
-- The rows with tool definitions are from commit `ce244530`, with the switch on and off. The second conversation pays about 0.6&nbsp;s. All 17 answers and engine states of this run were the same with and without the switch.
-- The rows for 600 and 2,500 tokens are older (commit `f52000ba`). The rule that decides when a beginning is made changed in between. By estimate the second conversation can pay up to 6&nbsp;s more than its own short chunk at some lengths from about 5,000 shared tokens on.
+- The rows with tool definitions are from the release engine, with the switch on and off. The second conversation pays about 0.6&nbsp;s. All 17 answers and engine states of this run were the same with and without the switch.
+- The rows for 600 and 2,500 tokens are from an earlier build of this version. The rule that decides when a beginning is made changed in between. By estimate the second conversation can pay up to 6&nbsp;s more than its own short chunk at some lengths from about 5,000 shared tokens on.
 - Next to a running answer, with 2,500 shared tokens, the second conversation got its first token after 18.9 instead of 16.1&nbsp;s and the third after 2.4 instead of 15.7&nbsp;s.
 - Prompts with pictures were answered correctly, but they do not use a shared beginning.
 - Not tested on one Spark with the switch: eight parked conversations, eviction, and restoring a conversation from the SSD.
