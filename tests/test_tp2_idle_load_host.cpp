@@ -13,10 +13,23 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
+
+// The next `g_allocations` allocations of this thread work, then they fail. Below 0: all work.
+static thread_local int g_allocations = -1;
+void* operator new(std::size_t n) {
+    if (g_allocations == 0) throw std::bad_alloc();
+    if (g_allocations > 0) --g_allocations;
+    if (void* const p = std::malloc(n > 0u ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -283,6 +296,33 @@ void test_proxy(bool compact, bool compact_file) {
         read({360, 361});
         check_all();
     }
+    // Planning runs out of memory at any point: no plan, nothing has moved, no fault, and the server goes on.
+    idle::IdleLoad load;
+    load.init(idle::kPerLayer);
+    Active prompt{};
+    for (const uint32_t e : {370u, 372u, 371u}) prompt[e] = true;
+    load.note_prompt(L, prompt.data(), 30);
+    (void)load.wait_ms(1u, 0u);
+    CHECK(load.wait_ms(1u, 1000000000ULL) == 0u);
+    int  k = 0;
+    bool planned = false;
+    for (; !planned; ++k) {
+        idle::IdleLoad                l = load;
+        std::vector<PrefillAdmitEntry> plan;
+        std::vector<uint16_t>          need;
+        uint32_t                       layer = 0u;
+        g_allocations = k;
+        planned = idle::plan_piece(proxy, l, layer, plan, need);
+        g_allocations = -1;
+        CHECK(planned ? layer == L && plan.size() == need.size() && !plan.empty() : plan.empty());
+        CHECK(std::is_sorted(need.begin(), need.end()));
+        for (size_t i = 0u; i < plan.size(); ++i) CHECK(plan[i].expert_id == need[i] && need[i] >= 370u && need[i] <= 372u);
+        check_all();
+        CHECK(!proxy.is_faulted() && cache.layer(L).verify_invariants());
+    }
+    CHECK(k > 4); // it did fail at several points
+    read({360, 362});
+    check_all();
     CHECK(proxy.fault_code() == NvmeFaultCode::None);
     proxy.stop();
 }
