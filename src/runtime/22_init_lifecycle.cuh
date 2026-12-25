@@ -2551,11 +2551,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         static_cast<size_t>(kHiddenSize) * sizeof(float);
     const uint64_t aux_slots = static_cast<uint64_t>(tp2_staging_slots_) +
         static_cast<uint64_t>(ds41::tp2::kPrefillScratchBanks) * static_cast<uint64_t>(tp2_prefill_own_slots_);
-    // Tables of init_tp2_prefill_tma(): 5.4 MiB at an average cap of 252. The caps are not known yet, so this counts
-    // every expert as resident (6.7 MiB).
+    // Tables of init_tp2_prefill_tma(): 5.4 MiB at an average cap of 252, 7.9 MiB with DS41_TP2_PREFILL_PIPE. The caps
+    // are not known yet, so this counts every expert as resident (6.7 or 10.5 MiB).
     const uint64_t tma_bytes = ds41::tp2_prefill_tma::enabled_for(offload_spec.inter_per_rank)
         ? ds41::tp2_prefill_tma::memory_bytes(uint64_t{ds41::tp2::kNumLayers} * kNumRoutedExperts + aux_slots,
-                                              static_cast<uint64_t>(tp2_sweep_max_rows()))
+                                              static_cast<uint64_t>(tp2_sweep_max_rows()),
+                                              ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank))
         : 0ULL;
     const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
     ds41::tp2::EvictionPolicy eviction{};
@@ -3214,6 +3215,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     tp2_pf_tma_ready_ = false;
     tp2_pf_slot_index_.clear();
     tp2_pf_slot_maps_.clear();
+    tp2_pf_pipe_maps_.clear();
     freeh(h_tp2_pf_tma_);
     freeh(h_tp2_ws_ptrs_);
     tp2_ws_slots_.clear();

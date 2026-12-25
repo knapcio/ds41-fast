@@ -2,7 +2,7 @@
 // The kernels of one prefill wave of one or two nodes, shared by the runtime and tests/test_tp2_prefill_waves_gpu.cu.
 // Tables, exactness and the switch: ds41_tp2_prefill_tma.hpp.
 // Like the P24A header it opens no namespace: include it inside ds41::runtime, behind ds41_prefill_w2_l2reuse.cuh.
-// ds41_prefill_w1w3_tiled.cuh and ds41_tp2_prefill_tma.hpp must already be included at global scope.
+// ds41_prefill_w1w3_pipe.cuh and ds41_tp2_prefill_tma.hpp must already be included at global scope.
 
 struct Tp2WaveLaunch {
     // The chunk. `shared` is the output of the shared expert and may alias `out`.
@@ -22,6 +22,7 @@ struct Tp2WaveLaunch {
     int            experts;
     int            pairs;
     bool           only; // no other wave of this chunk exists
+    bool           pipe = false; // W1/W3 in the pipelined kernel, whose maps `table` holds
     const ds41::tp2_prefill_tma::WaveTable* table;
     // Tiles of 128 rows for W2.
     const int32_t* tile_ei;
@@ -71,16 +72,35 @@ inline cudaError_t init_tp2_wave_w2(int inter) {
     });
 }
 
-// W1/W3, then W2 into the output.
-inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStream_t stream) {
-    namespace tma = ds41::tp2_prefill_tma;
+inline cudaError_t launch_tp2_wave_w1w3(const Tp2WaveLaunch& w, cudaStream_t stream) {
+    namespace p24d = ds41::prefill_w1w3_p24d;
+    const int blocks = ds41::tp2_prefill_tma::w1w3_blocks(w.pairs, w.experts, w.inter);
+    if (w.pipe) {
+        with_tp2_wave_width(w.inter, [&](auto width) {
+            p24d::rt_p24d_build_work_96_kernel<decltype(width)::value><<<1, ds41::kNumRoutedExperts, 0, stream>>>(
+                w.expert_offs, w.num_active, p24d::compute_n_tiles_192(w.inter), blocks, false,
+                static_cast<p24d::P24dWorkItem*>(w.work_items), w.num_work, false, -1, nullptr, nullptr, nullptr, 1, true);
+        });
+        const ds41::paired_32k::AgSplit4 rows{{w.act_fp8, w.act_fp8, w.act_fp8, w.act_fp8}, {w.M, w.M, w.M}, ds41::kHiddenSize};
+        return p24d::launch_prefill_moe_w1w3_pipe(
+            rows, w.expert_rows, w.pair_rw, w.expert_offs, w.active_exp, w.work_items, w.num_work, w.work_cap, nullptr, nullptr,
+            w.table->s1, nullptr, w.table->s3, nullptr, w.table->w1, w.table->w3, w.inter_fp8, w.inter_scale, w.inter,
+            w.sm_count, stream, w.act_scale);
+    }
     const uint8_t no_stack[128]{};
-    ds41::prefill_w1w3_p24d::launch_prefill_moe_w1w3_p24d(
+    p24d::launch_prefill_moe_w1w3_p24d(
         w.act_fp8, w.act_scale, w.expert_rows, w.pair_rw, w.expert_offs, w.active_exp, w.num_active,
         w.work_items, w.num_work, w.work_cap, w.M,
         w.table->w1, w.table->s1, nullptr, w.table->w3, w.table->s3, nullptr, no_stack, no_stack, false,
-        w.inter_fp8, w.inter_scale, ds41::kHiddenSize, w.inter, stream, nullptr, 0, 0, -2, false, false, -1, false, true,
-        tma::w1w3_blocks(w.pairs, w.experts, w.inter));
+        w.inter_fp8, w.inter_scale, ds41::kHiddenSize, w.inter, stream, nullptr, 0, 0, -2, false, false, -1, false, true, blocks);
+    return cudaGetLastError();
+}
+
+// W1/W3, then W2 into the output.
+inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStream_t stream) {
+    namespace tma = ds41::tp2_prefill_tma;
+    const cudaError_t err = launch_tp2_wave_w1w3(w, stream);
+    if (err != cudaSuccess) return err;
     return with_tp2_wave_width(w.inter, [&](auto width) {
         constexpr int I = decltype(width)::value;
         if (w.only) {

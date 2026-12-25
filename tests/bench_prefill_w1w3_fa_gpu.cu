@@ -22,10 +22,7 @@
 #include "w1w3_gpu_fixture.cuh"
 #include "ds41_prefill_cqsp64_enc.cuh"
 
-#include <fstream>
 #include <map>
-#include <sstream>
-#include <string>
 
 namespace {
 namespace fa = ds41::prefill_cqsp64;
@@ -33,11 +30,6 @@ namespace fa = ds41::prefill_cqsp64;
 constexpr double kTargetMs = 10.0, kMinGainMs = 3.0;
 constexpr double kPeakFp8Fp4 = 215.3; // TFLOPS at 48 SMs, measured from registers
 constexpr double kPeakBf16 = 107.06;
-
-double median(std::vector<double> t) {
-    std::sort(t.begin(), t.end());
-    return t[t.size() / 2];
-}
 
 // One routing: the reference once, the pipe three times.
 void parity_case(World& W, const char* name, const Tokens& tok) {
@@ -75,32 +67,6 @@ int parity(World& W) {
         }
     }
     return cases;
-}
-
-struct Route { std::string text; int layer; std::vector<int> cnt; };
-
-std::vector<Route> load_routes(const std::string& path) {
-    std::ifstream f(path);
-    CHECK_TRUE(f.good(), "cannot open the routes file (run from the repository root or pass --routes)");
-    std::vector<Route> out;
-    for (std::string line; std::getline(f, line);) {
-        if (line.empty() || line[0] == '#') continue;
-        std::istringstream is(line);
-        Route r{"", 0, std::vector<int>(kE)};
-        is >> r.text >> r.layer;
-        for (int& c : r.cnt) is >> c;
-        CHECK_TRUE(!is.fail() && std::accumulate(r.cnt.begin(), r.cnt.end(), 0) == kMaxM * 6, "routes line");
-        out.push_back(std::move(r));
-    }
-    return out;
-}
-
-double event_ms(cudaEvent_t a, cudaEvent_t b) {
-    float ms = 0.0f;
-    CHECK_CUDA(cudaEventSynchronize(b));
-    CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaEventElapsedTime(&ms, a, b));
-    return ms;
 }
 
 // Returns the smallest saving over the texts, in ms per 16K rows for all 20 layers.
@@ -178,23 +144,6 @@ int parity_single(World& W) {
         }
     }
     return cases;
-}
-
-// The 32K counts of a layer scaled to m rows (largest remainder): they sum to 6 m, none exceeds m.
-std::vector<int> scale_counts(const std::vector<int>& cnt, int m) {
-    std::vector<int> out(kE), order(kE);
-    std::vector<int64_t> rem(kE);
-    int left = m * 6;
-    for (int e = 0; e < kE; ++e) {
-        const int64_t v = int64_t(cnt[e]) * m;
-        out[e] = int(v / kMaxM);
-        rem[e] = v % kMaxM;
-        left -= out[e];
-    }
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rem[a] > rem[b]; });
-    for (int i = 0; i < left; ++i) ++out[order[i]];
-    return out;
 }
 
 // True = GO. Each repetition times both kernels back to back, in alternating order.
@@ -339,7 +288,7 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
     CHECK_TRUE(sms == 48, "this benchmark is for GB10 (48 SMs)");
     w::init_prefill_w1w3_p24d_kernel_attributes();
-    CHECK_CUDA(w::init_prefill_w1w3_pipe_kernel_attributes());
+    CHECK_CUDA(w::init_prefill_w1w3_pipe_kernel_attributes(kI));
     if (single) {
         World W;
         if (run_parity) std::printf("PARITY: %d single-chunk cases, every output byte equal\n", parity_single(W));
