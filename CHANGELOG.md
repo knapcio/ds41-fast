@@ -34,10 +34,10 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 - **Launcher and packer for one to four Sparks:** the number of `DS41_HOSTS` selects the topology. A single host that is the local machine starts without SSH. New examples: `scripts/cluster1.conf.example` and `scripts/cluster2.conf.example`. For one and two Sparks, `pack/pack_model_1214.py` writes the routed experts to a file of their own, `rank<r>.experts.bin`, in the new `DS41EXPB` format. The launcher checks that file before a start. It also warns when `cluster.conf` still points to v0.17 or v0.18 files.
 - **Experts on the SSD (one and two Sparks):**
-  - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot and leaves 8.5&nbsp;GiB on one Spark and 9.5&nbsp;GiB on two for the KV cache, buffers and images. With two Sparks, both keep the same experts, and the start checks that.
+  - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot and leaves 8.5&nbsp;GiB on one Spark and 9.5&nbsp;GiB on two for the KV cache, buffers and images. The launcher gives the engine a memory floor 512&nbsp;MiB above `DS41_MIN_FREE_MIB`, so the KV cache stops growing before the memory watchdog acts. With two Sparks, both keep the same experts, and the start checks that.
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
-  - **Compact experts:** packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two, in RAM and on the SSD. The packer writes this form. Packs with experts of the full size still work, and `DS41_TP2_COMPACT_SLOTS=1` packs their scales in RAM. `pack/compact_experts.py` converts such a pack into a new directory and checks every expert. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{TP1_RESIDENT_AVG}} of the 384 experts per layer on one Spark and {{TP2_RESIDENT_AVG}} on two. Same output bits.
+  - **Compact experts:** packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two, in RAM and on the SSD. The packer writes this form. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{TP1_RESIDENT_AVG}} of the 384 experts per layer on one Spark and {{TP2_RESIDENT_AVG}} on two. Same output bits.
   - **Experts in the prefill workspace (`DS41_TP2_WS_LOAN=1`):** the buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 261 on one Spark and 375 per Spark on two, with no more memory. A pass with 640 or more new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
   - **Which expert leaves RAM (one Spark, `DS41_TP2_EVICTION=corouted`):** while the server runs, it learns which experts are used together and keeps those that go with the present text. With two Sparks it made no difference, so the default there is `lfu`, which removes the expert used least of late.
   - **Early copies (one Spark, `DS41_TP2_EARLY_PROMOTE=1`):** the first two weight matrices of a missing expert are copied to their place in RAM while the GPU still waits for the third.
@@ -83,7 +83,17 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Repeated benchmark prompt, 128K | 3,692&nbsp;tok/s | 3,864&nbsp;tok/s |
   | Ordinary text, 31,470 tokens | 1,259&nbsp;tok/s | 1,561&nbsp;tok/s |
 
-  A short last chunk of up to 2,541 tokens now goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
+  A short last chunk of up to 2,541 tokens goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
+
+- **Several long prompts at once (one Spark, `DS41_PREFILL_SHARED=4`, on):** up to four waiting prompts of more than 1,024 tokens go through the model together and share their reads from the SSD. Same output as one after the other. All prompts of a group get their first token together. One run each at 2,200&nbsp;MHz:
+
+  | One Spark | One after the other | Together |
+  | :--- | ---: | ---: |
+  | Four prompts of 16K at once, last first token | 50.9&nbsp;s | 34.8&nbsp;s |
+  | Four prompts of 16K at once, mean first token | 31.6&nbsp;s | 29.2&nbsp;s |
+  | Prompts of 3K, 16K, 8K and 16K at once, last first token | 48.3&nbsp;s | 31.9&nbsp;s |
+  | Staggered C4 lane, wall time | 97.0&nbsp;s | 90.8&nbsp;s |
+  | Staggered C4 lane, longest pause of an answer | 8.5&nbsp;s | 4.7&nbsp;s |
 
 - **Faster decode steps (one and two Sparks, `DS41_TP2_DECODE_STREAM=1`, on):** a decode step reads the experts in RAM straight into GPU registers, in address order and all three weight matrices in one kernel, instead of staging them in shared memory. The answers were identical with and without it. Averages of six prompts of each kind at 2,200&nbsp;MHz, temperature 0, 300 generated tokens each:
 
@@ -94,19 +104,6 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Structured text | 75.5&nbsp;tok/s | 84.5&nbsp;tok/s | 30.6&nbsp;tok/s | 31.9&nbsp;tok/s |
 
 - **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), and unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake. On two Sparks a single request with a temperature above 0 can draft up to eight tokens when its drafts hold (`DS41_TP2_C1_PLANNER_DEPTH=1`). Compared with five, that measured 0.5 to 2% faster for prose and code and 7 to 9% faster for structured text, with the same output. At temperature 0 structured text was 17% slower with it, so the limit stays at five there. On one Spark it made no difference and is off. With one active request, the engine can also drop the last drafts in the middle of a pass when the experts they need cost too many reads ("cold shield", `DS41_TP2_COLD_SHIELD=1`). The output stays the same. This is opt-in, because it did not make decoding faster.
-- **No copies after short repeats (one and two Sparks):** text is copied without the draft model only after a repeat of six or more tokens (`DS41_C1_PLD`), as in v0.18.0. Test builds of this release also copied after shorter repeats (`DS41_COPY_FIRST`). At temperature 0 two tokens were enough for that, and most of these copies failed, so the code is gone. This matters at temperature 0; above it, such copies almost never happened. The output is the same. One request, temperature 0, 2,200&nbsp;MHz:
-
-  | Answer | Two Sparks, with | Two Sparks, without | One Spark, with | One Spark, without |
-  | :--- | ---: | ---: | ---: | ---: |
-  | Prose | 39.6&nbsp;tok/s | 40.7&nbsp;tok/s | 17.1&nbsp;tok/s | 18.4&nbsp;tok/s |
-  | Code | 49.6&nbsp;tok/s | 53.9&nbsp;tok/s | 17.1&nbsp;tok/s | 19.2&nbsp;tok/s |
-  | Structured text | 75.9&nbsp;tok/s | 82.7&nbsp;tok/s | 29.2&nbsp;tok/s | 32.9&nbsp;tok/s |
-  | About a text of a few thousand tokens | 44.0&nbsp;tok/s | 45.9&nbsp;tok/s | – | – |
-  | A source file with one name changed | 76.1&nbsp;tok/s | 76.0&nbsp;tok/s | 21.5&nbsp;tok/s | 21.6&nbsp;tok/s |
-  | A list as JSON records | 76.8&nbsp;tok/s | 85.5&nbsp;tok/s | 31.4&nbsp;tok/s | 34.5&nbsp;tok/s |
-  | A text quoted word for word | 53.5&nbsp;tok/s | 56.8&nbsp;tok/s | 16.4&nbsp;tok/s | 18.8&nbsp;tok/s |
-
-  Two to four runs of each kind with 252 to 600 tokens. With 2, 4 and 8 requests at once on two Sparks, all requests together were 3 to 20% faster without these copies. The runs with them had a shorter warm-up there, so part of that may come from the warm-up.
 - **Longer copies (two Sparks, `DS41_C1_PLD_MAX_K=8`):** an answer that copies a long passage of the conversation takes up to eight tokens per step from it instead of five, as long as every token of the last copy held. This is for copied text only. One request, temperature 0: a source file with one name changed 88.5 → 102.7&nbsp;tok/s, a text quoted word for word 65.1 → 66.7&nbsp;tok/s, a list as JSON records unchanged (101.1 → 100.5&nbsp;tok/s). At temperature 1: 88.0 → 100.1, 67.5 → 70.2 and 107.3 → 107.2&nbsp;tok/s. Two runs each. The output is the same. On one Spark the file gained 4% and the JSON records lost 2%, so it is off there.
 - **More memory for experts (one and two Sparks):**
   - The draft model uses the LM head of the main model instead of a copy of its own, which saves 562&nbsp;MiB on one Spark and 281&nbsp;MiB per Spark on two (`DS41_DSPARK_HEAD_G16`, `DS41_DSPARK_HEAD_BF16_REFINE`). Both are opt-in with three and four Sparks.
@@ -120,14 +117,6 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 - **Pauses during decode when `DS41_PEERS` is a Wi-Fi network (two to four Sparks):** every 10&nbsp;s rank 0 asked the other ranks over TCP whether their memory runs low, and the step waited for the answers. A lost packet cost 0.3 to 1.4&nbsp;s. While a request runs, the question now goes over the cables. v0.18.0 has the same pauses.
 - The server now appends to its log. Before, it could write over the `WATCHDOG_KILL` line, which says that the watchdog stopped the server because memory ran low.
-
-### Fixes (one and two Sparks with NVMe offload)
-
-- The KV cache could grow until the watchdog stopped the server. The launcher now gives the engine a memory floor 512&nbsp;MiB above `DS41_MIN_FREE_MIB`, so the KV cache stops growing first. `DS41_TP2_AVG_CAP=auto` leaves 7.5 instead of 6.5&nbsp;GiB before the KV and Engram caches are allocated.
-- `DS41_TP2_AVG_CAP=auto` on two Sparks: the ranks now agree on a slot count that fits on both. The smaller of the two own counts could need more RAM on the other rank, because fewer slots can fill the display carve-out worse. Update both nodes together.
-- The 4-way Engram row cache no longer grows past the RAM that the safety floor leaves, and below 64 MiB the sharded cache is used instead. The startup log shows the final size.
-- With two or more active requests, a step plan without drafts now lets one request draft one token every 16 steps, so speculation comes back when drafts are accepted again.
-- `DS41_TP2_POOL_MODE=host_numa`: a read-ahead that never completes stops the request before its bytes are copied, with the drive's own fault code. On one Spark the staging ring is limited to the 56 slots of 18 MiB that one registered buffer holds.
 
 ### Diagnostics
 

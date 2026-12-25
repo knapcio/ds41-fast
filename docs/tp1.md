@@ -173,7 +173,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 ## Results
 
-Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. To save time I split the tests between two machines, each of them running the model alone with the same build. On the first, in this order: concurrency, prefill, staggered C4, needles, quality, `sparkDash`. On the second: NLL, decode. The released build differs from the measured one only in the memory that two Sparks keep free. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
+Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. All tests ran on the same server, one after the other, in this order: concurrency, prefill, staggered C4, needles, NLL, decode, quality, `sparkDash`. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
 
 ### SparkModelBench
 
@@ -206,6 +206,7 @@ The first requests after a start are slower, because the experts they need are n
 
 - **Speed depends on the SSD and on the text.** A new topic needs other experts, so speed drops for a while and then recovers. Many requests on different topics compete for the same places in RAM.
 - **Long follow-up messages start slowly.** A text message of up to 1,024 new tokens continues directly from the end of the cached prompt: in 22 conversations of 1K to 48K tokens its first token came after 2.0 to 4.8&nbsp;s at 2,200&nbsp;MHz, against 4.8 to 18.8&nbsp;s without the cache. For a longer message, or one in a conversation with images, the engine may compute the last 5,000 tokens or so again.
+- **Long prompts slow down running answers.** While the engine reads a long prompt, an answer that is being written stops for up to 13&nbsp;s at a time. If long prompts keep coming, it hardly moves until they are done: with six clients that kept sending prompts of up to 60K tokens, images and chats, one chat answer took 7 minutes.
 - **16 request slots** by default, instead of 64 on three or four Sparks.
 - **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done. To leave more room, for example for many long prompts and images at the same time, set `DS41_TP2_AVG_CAP` to a number: `auto` equals about `121` on a Spark without a desktop session, and each step down frees 720&nbsp;MiB.
