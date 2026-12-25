@@ -422,6 +422,10 @@ std::vector<Row> table() {
              ds41::tp2_ws::Mode mode{};
              return ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), mode) ? n(static_cast<int>(mode)) : std::string("refused");
          }},
+        {"DS41_TP2_WS_LOAN_ROWS", "640", kValue, [] {
+             int rows = 0;
+             return ds41::tp2_ws::parse_head_rows(std::getenv("DS41_TP2_WS_LOAN_ROWS"), rows) ? n(rows) : std::string("refused");
+         }},
         {"DS41_TP2_PREFILL_SEED_ROWS", "128", kValue, [] {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
         {"DS41_TP2_IDLE_LOAD", "0", kOptIn, [] {

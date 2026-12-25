@@ -433,7 +433,7 @@ void Ds41Tp4Runtime::log_new_faults() noexcept {
 
 #ifdef DS41_TEST_POISON
 void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
-    const size_t m = static_cast<size_t>(tp2_ws_owner_.lent ? std::min(ds41::tp2_ws::kHeadRows, cfg_.max_batch_tokens) : cfg_.max_batch_tokens);
+    const size_t m = static_cast<size_t>(tp2_ws_owner_.lent ? std::min(tp2_ws_owner_.head_rows, cfg_.max_batch_tokens) : cfg_.max_batch_tokens);
     auto nan_fill = [&](void* p, size_t bytes) { if (p) (void)cudaMemsetAsync(p, 0xFF, bytes, stream_); };
     nan_fill(d_comp_latent_, m * kHeadDim * sizeof(__nv_bfloat16));
     nan_fill(d_comp_ckv_, m * kHeadDim * sizeof(float));
@@ -540,8 +540,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in forward_tokens";
         return false;
     }
-    // Split prefill places the parts of the ranks by the capacity of a buffer, so it needs all of it whatever M is.
-    const int ws_rows = sp_prefill_eligible_for_rows(M) ? ds41::tp2_ws::kAllRows : M;
+    const int ws_rows = ds41::tp2_ws::claim_rows(M, sp_prefill_eligible_for_rows(M),
+                                                 prefill_slice_cuts_ != nullptr && *prefill_slice_cuts_ != 0u);
     if (!tp2_ws_claim(ws_rows, err_out)) return false;
     const Tp2WsPass ws_pass(*this, ws_rows);
     // Slots that a group of prefills has given back are empty and can lower the limit of the split path. They fill up

@@ -5707,7 +5707,7 @@ private:
     struct Tp2WsPass { // a pass with many rows: the workspace stays with it, also while a decode step runs inside
         ds41::tp2_ws::Owner& owner;
         const bool           large;
-        Tp2WsPass(Ds41Tp4Runtime& rt, int rows) noexcept : owner(rt.tp2_ws_owner_), large(rows > ds41::tp2_ws::kHeadRows) { owner.large += large; }
+        Tp2WsPass(Ds41Tp4Runtime& rt, int rows) noexcept : owner(rt.tp2_ws_owner_), large(rows > owner.head_rows) { owner.large += large; }
         ~Tp2WsPass() { owner.large -= large; }
         Tp2WsPass(const Tp2WsPass&)            = delete;
         Tp2WsPass& operator=(const Tp2WsPass&) = delete;
