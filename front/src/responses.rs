@@ -1136,7 +1136,7 @@ fn submit_error(rc: i32) -> String {
             error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")
         }
         ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR => {
-            error("503 Service Unavailable", "server_error", None, Some("server_is_overloaded"), "Engine busy or admission rejected")
+            error("503 Service Unavailable", "server_error", None, Some("server_is_overloaded"), crate::refused_text(rc, "Engine busy or admission rejected"))
         }
         _ => error("500 Internal Server Error", "server_error", None, None, &format!("Engine submit failed (rc={rc})")),
     }
