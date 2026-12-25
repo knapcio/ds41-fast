@@ -2312,6 +2312,8 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     const auto& vcfg = pool.vmm_config();
     const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     auto& slabs = engine->kv_vmm_scratch_slabs;
+    auto& pace = engine->kv_vmm_grow_pace;
+    pace.slow = false;
 
     auto try_grow_once = [&](int target_free, int headroom, bool& grew_out) -> bool {
         grew_out = false;
@@ -2323,8 +2325,8 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
         cmd.tx_id = engine->alloc_kv_vmm_tx_id();
         cmd.flags = 0u;
         cmd.floor_mib = floor_mib;
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto deadline = t0 + std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
         if (engine->cluster.is_active() && engine->cfg.rank == 0) {
             if (!engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
                 latch_kv_vmm_fatal_locked(engine, "grow broadcast failed");
@@ -2337,9 +2339,15 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
             if (fatal_out) *fatal_out = true;
             return false;
         }
+        const auto t1 = std::chrono::steady_clock::now();
+        pace.note(committed, t0, t1);
         if (committed) {
-            engine->kv_vmm_last_grow = std::chrono::steady_clock::now();
+            engine->kv_vmm_last_grow = t1;
             grew_out = true;
+        } else if (pace.slow) {
+            std::fprintf(stderr, "[ds41_kv_vmm] tx=%u was refused after %lld ms, free memory may be in small pieces: no extra pages for %lld s\n",
+                         cmd.tx_id, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count()),
+                         static_cast<long long>(ds41::kv_vmm::kGrowPauseMs / 1000));
         }
         return true;
     };
@@ -2355,12 +2363,9 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
         const int va_free = std::max(0, pool.total_pages() - pool.used_pages());
         const int soft_need = std::min(hard_need_free + desired_reserve, va_free);
         bool grew = false;
-        if (!try_grow_once(soft_need, vcfg.headroom_slabs, grew)) return false;
-        if (!grew && vcfg.headroom_slabs > 0) {
-            if (!try_grow_once(soft_need, 0, grew)) return false;
-        }
-        if (!grew && hard_need_free < soft_need) {
-            if (!try_grow_once(hard_need_free, 0, grew)) return false;
+        if (!ds41::kv_vmm::grow_by_size(pace, std::chrono::steady_clock::now(), soft_need, hard_need_free,
+                                        vcfg.headroom_slabs, try_grow_once, grew)) {
+            return false;
         }
         if (grew) continue;
 
@@ -2376,10 +2381,10 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     // Opportunistically top up the small fork/tail reserve + warm headroom if unmapped VA remains.
     const int va_free_after = std::max(0, pool.total_pages() - pool.used_pages());
     const int soft_after = std::min(hard_need_free + desired_reserve, va_free_after);
-    if (pool.free_mapped_pages() < soft_after) {
+    if (pool.free_mapped_pages() < soft_after && std::chrono::steady_clock::now() >= pace.extras_after) {
         bool grew = false;
         if (!try_grow_once(soft_after, vcfg.headroom_slabs, grew)) return false;
-        if (!grew && vcfg.headroom_slabs > 0) {
+        if (!grew && !pace.slow && vcfg.headroom_slabs > 0) {
             if (!try_grow_once(soft_after, 0, grew)) return false;
         }
     }

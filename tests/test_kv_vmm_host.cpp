@@ -328,6 +328,67 @@ static void test_map_gives_up_in_time() {
     REQ_CHECK(kGrowMapMs + 3700 + 4000 <= kDefaultTxTimeoutMs);
 }
 
+// A request that needs `need` more pages, admitted as the engine does it: grow, else drop a parked slot of 100 pages (it
+// takes drop_ms) and try again. `cost_ms` is the time of a refused try, `ok` the largest size that Linux gives.
+static void test_slow_growth_is_not_repeated() {
+    using std::chrono::milliseconds;
+    using Sizes = std::vector<int>;
+    GrowPace pace;
+    GrowPace::TimePoint now{std::chrono::hours(1)};
+    Sizes asked;
+    int64_t drop_ms = 0;
+    auto admit = [&](int need, int parked, int ok, int64_t cost_ms) {
+        int free_pages = 0;
+        asked.clear();
+        for (;;) {
+            pace.slow = false; // as at the start of ensure_kv_vmm_pages_lockstep_locked
+            auto try_grow = [&](int target, int headroom, bool& grew) {
+                const int size = target - free_pages + headroom * 2048;
+                const auto t0 = now;
+                asked.push_back(size);
+                grew = size <= ok;
+                now += milliseconds(grew ? 5 : cost_ms);
+                pace.note(grew, t0, now);
+                if (grew) free_pages += size;
+                return true;
+            };
+            bool grew = false;
+            REQ_CHECK(grow_by_size(pace, now, need + 64, need, 2, try_grow, grew));
+            if (free_pages >= need) return true;
+            REQ_CHECK(!grew);
+            if (parked-- == 0) return false;
+            free_pages += 100;
+            now += milliseconds(drop_ms);
+        }
+    };
+    auto wait = [&] { now += milliseconds(kGrowPauseMs); };
+    auto start = now;
+    REQ_CHECK(!admit(10000, 64, 0, kGrowMapMs) && asked == (Sizes{10000 + 64 + 4096, 10000}));
+    REQ_CHECK(now - start == milliseconds(2 * kGrowMapMs));
+    // During the pause nobody waits: parked slots make room, or the request is refused.
+    REQ_CHECK(admit(300, 64, 0, kGrowMapMs) && asked.empty());
+    REQ_CHECK(!admit(300, 2, 0, kGrowMapMs) && asked.empty());
+    wait();
+    REQ_CHECK(admit(300, 0, 5000, kGrowMapMs) && asked == (Sizes{300 + 64 + 4096}));
+    // What is needed comes in time although the extra pages did not: only the extra pages pause.
+    REQ_CHECK(admit(300, 0, 300, kGrowMapMs) && asked == (Sizes{300 + 64 + 4096, 300}));
+    REQ_CHECK(admit(200, 0, 300, kGrowMapMs) && asked == (Sizes{200}));
+    REQ_CHECK(!admit(400, 1, 200, kGrowMapMs) && asked == (Sizes{400}));
+    REQ_CHECK(!admit(200, 0, 300, kGrowMapMs) && asked.empty());
+    wait();
+    // Tries that take a little less than kSlowGrowMs count together, also over dropped slots.
+    start = now;
+    REQ_CHECK(!admit(10000, 64, 0, kSlowGrowMs - 1) && asked.size() == 3u && now - start == milliseconds(3 * (kSlowGrowMs - 1)));
+    wait();
+    drop_ms = 20;
+    REQ_CHECK(!admit(10000, 64, 0, 300) && asked.size() <= 8u);
+    wait();
+    // Refused at once, for lack of memory: every size for every parked slot, as before.
+    REQ_CHECK(!admit(10000, 4, 0, 1) && asked.size() == 5u * 3u && !pace.slow && now >= pace.extras_after);
+    bool grew = true;
+    REQ_CHECK(!grow_by_size(pace, now, 2, 1, 1, [](int, int, bool&) { return false; }, grew) && !grew);
+}
+
 static void test_driver_fault_injection_and_quarantine() {
     const size_t pbytes[2] = {18432u, 4352u};
     const size_t gran = 2u * 1024u * 1024u;
@@ -1693,6 +1754,7 @@ int main() {
     test_lowest_free_bitmap();
     test_granule_refcounts_and_interior_unmap();
     test_map_gives_up_in_time();
+    test_slow_growth_is_not_repeated();
     test_driver_fault_injection_and_quarantine();
     test_zero_heap_allocations_on_hot_tx_path();
     test_vmm_env_defaults_and_rollback();

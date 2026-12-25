@@ -275,6 +275,7 @@ struct ds41_engine_t {
     bool kv_vmm_worker_pressure = false;
     uint32_t kv_vmm_next_tx_id = 1u;
     std::chrono::steady_clock::time_point kv_vmm_last_grow{};
+    ds41::kv_vmm::GrowPace                kv_vmm_grow_pace{};
     std::chrono::steady_clock::time_point kv_vmm_last_shrink_tick{};
     std::chrono::steady_clock::time_point kv_vmm_last_probe{};
     std::vector<int32_t> kv_vmm_scratch_slabs;
