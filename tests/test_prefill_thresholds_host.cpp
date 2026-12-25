@@ -55,7 +55,7 @@ static std::vector<fs::path> sources() {
         const int n = std::atoi(e.path().filename().string().c_str());
         if ((n >= 4 && n <= 15) || (n >= 22 && n <= 29)) out.push_back(e.path());
     }
-    const std::regex inc("ds41_(prefill|prefix_resume|ced|csa2|engram_dedup|cyclic4|l2pf|lmhead_g16_rt|decode_m192_fast|kv_layout).*\\.(cuh|hpp)");
+    const std::regex inc("ds41_(prefill|tp2_prefill_tma|prefix_resume|ced|csa2|engram_dedup|cyclic4|l2pf|lmhead_g16_rt|decode_m192_fast|kv_layout).*\\.(cuh|hpp)");
     for (const auto& e : fs::directory_iterator("include"))
         if (std::regex_match(e.path().filename().string(), inc)) out.push_back(e.path());
     std::sort(out.begin(), out.end());

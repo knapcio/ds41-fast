@@ -379,3 +379,16 @@
 1 ds41_prefix_resume.hpp: m >= th.sp_min_m
 1 ds41_prefix_resume.hpp: rows <= kBinvSmallMaxM
 1 ds41_prefix_resume.hpp: rows > kBinvSmallMaxM
+1 ds41_tp2_prefill_tma.cuh: kMax = 64
+1 ds41_tp2_prefill_tma.hpp: kCopyMinRows = 2
+1 ds41_tp2_prefill_tma.hpp: kJoinMaxChunks = 8
+1 ds41_tp2_prefill_tma.hpp: kJoinMaxLaunches = 2
+1 ds41_tp2_prefill_tma.hpp: kJoinRows = 1
+1 ds41_tp2_prefill_tma.hpp: kMinRowsCeiling = 4096
+1 ds41_tp2_prefill_tma.hpp: kMinRowsFloor = 129
+1 ds41_tp2_prefill_tma.hpp: kMinRowsOneNode = 4096
+1 ds41_tp2_prefill_tma.hpp: kMinRowsTwoNodes = 768
+1 ds41_tp2_prefill_tma.hpp: kPipeMinRowsOneNode = 16384
+1 ds41_tp2_prefill_tma.hpp: kPipeMinRowsTwoNodes = 10240
+1 ds41_tp2_prefill_tma.hpp: kTileRows = 128
+1 ds41_tp2_prefill_tma.hpp: kW1w3Rows = 96
