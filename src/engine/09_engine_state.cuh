@@ -249,6 +249,7 @@ struct ds41_engine_t {
     ds41::profiled_budget::Config   profiled_budget_cfg{}; // DS41_PROFILED_BUDGET (default 0): 2..16 (2..64 under DS41_CONC_UNIFY=1)
     ds41::profiled_budget::SweepLog budget_sweep{};
     bool dspark_slot_compact_enabled = true;  // Pass 27D: DS41_DSPARK_SLOT_COMPACT (default 1) — Level-1 whole-slot DSpark compaction
+    bool dspark_blk_by_chats = false;         // DS41_DSPARK_BLK_BY_CHATS (one and two nodes)
     int  dspark_c16_blk = 0;                  // Pass 27D: DS41_DSPARK_C16_BLK (default 0=5, opt-in 2|3 for B>=8 A/B)
     bool ctrl_coalesce_trunc_enabled = true;  // Pass 27D: DS41_CTRL_COALESCE_TRUNC (default 1) — piggyback truncate onto next draft/fwd
     ds41::predraft_p27d::StragglerLeadParams predraft_straggler_params{};

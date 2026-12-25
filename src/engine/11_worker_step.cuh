@@ -796,7 +796,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     &derr,
                     ws.draft_conf.data(),
                     save_draft_logits,
-                    capture_trace_draft, (fwd_flags & kDraftFlagSlotDepth) ? draft_k : nullptr)) {
+                    capture_trace_draft, (fwd_flags & kDraftFlagSlotDepth) ? draft_k : nullptr,
+                    (fwd_flags & kDraftFlagWideStep) != 0u)) {
                 if (has_prop_scales) (void)engine->proposal_scale_ctrl.end_follower_step(engine->proposal_step_id);
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u draft_dspark_block failed: %s\n",
                              engine->cfg.rank, derr.c_str());
