@@ -357,6 +357,7 @@ struct Engine {
     }
     bool split = true;
     int parts = 1;
+    bool replays = false; // new conversations use the rows of finished ones (DS41_PREFIX_RESUME)
     size_t slots = 16;
     uint32_t pieces = 1;                     // a pass is suspended up to pieces - 1 times
     std::mt19937 rng{1};
@@ -394,6 +395,26 @@ struct Engine {
         return static_cast<int32_t>(best);
     }
     static pr::DispatchThresholds disp() { return pr::with_class_min({}, 1025); }
+    // DS41_PREFIX_RESUME: the rows of a finished conversation that shares only a part of the prompt. The last 5,100 or so are computed again.
+    pr::Plan replay(const std::vector<int32_t>& p) const {
+        pr::Plan best;
+        for (size_t i = 0; replays && i < cached.size(); ++i) {
+            pr::Inputs in;
+            in.lcp = common(cached[i], p);
+            in.prompt_len = static_cast<int32_t>(p.size());
+            in.donor_len = static_cast<int32_t>(cached[i].size());
+            in.chunk = kChunk;
+            in.prov = cached_prov[i];
+            in.disp = disp();
+            const auto plan = pr::plan_best(2, in);
+            if (plan.found && (!best.found || plan.replay_start > best.replay_start)) best = plan;
+        }
+        return best;
+    }
+    int32_t reusable(const std::vector<int32_t>& p) const {
+        const auto plan = replay(p);
+        return std::max(stored_len(p), plan.found ? plan.replay_start : 0);
+    }
     rc::Passes passes() const {
         rc::Passes p;
         if (parts < 2) return p;
@@ -468,7 +489,7 @@ struct Engine {
         for (const auto& [h, l] : reqs) {
             if (l.internal) ls.push_back({h, l.serial, l.prompt.data(), l.len(), l.done, 0, !l.faulted && (!l.cancelled || l.done >= l.len())});
         }
-        const int i = ps::pick_leader(ls, q.prompt.data(), q.len(), stored_len(q.prompt), ps::kCheckpointMinTokens, parts > 1);
+        const int i = ps::pick_leader(ls, q.prompt.data(), q.len(), reusable(q.prompt), ps::kCheckpointMinTokens, parts > 1);
         if (i < 0 || circle(id, ls[static_cast<size_t>(i)].request_id)) return;
         const auto& l = ls[static_cast<size_t>(i)];
         q.hold = {l.request_id, l.serial, l.prefill_done, l.len, true};
@@ -480,6 +501,10 @@ struct Engine {
         if (stored_len(q.prompt) > 0 && !q.internal) start(q);
         else if (c.action == pr::InflightAction::kHold) hold(q, c);
         else if (c.action == pr::InflightAction::kAttach) attach(q, c);
+        else if (const auto plan = replay(q.prompt); plan.found && rc::pays(q.len(), plan.replay_start, plan.first_chunk, passes())) {
+            q.done = plan.replay_start;
+            q.first_chunk = plan.first_chunk;
+        }
     }
     void start(Req& q) { // cold, or behind a checkpoint
         q.hold = {};
@@ -527,7 +552,7 @@ struct Engine {
         for (const auto& [id, q] : reqs) {
             if (!q.internal || q.done > 0 || q.cancelled || q.faulted || in_pass(id)) continue;
             not_begun.push_back(id);
-            line.beginnings.push_back(q.len());
+            line.beginnings.push_back({q.len(), 0});
         }
         const auto add = [&](uint64_t id, const Req& q) {
             ps::Line::Prompt x;
@@ -547,7 +572,7 @@ struct Engine {
         }
         Req mine;
         mine.prompt = p;
-        mine.done = stored_len(p);
+        mine.done = reusable(p);
         mine.micro = mine.done > 0;
         wait_for_leader(fresh, mine);
         add(fresh, mine);
@@ -557,7 +582,7 @@ struct Engine {
         int32_t common_len = 0;
         for (const auto& c : cached) common_len = std::max(common_len, common(c, p));
         for (const auto& [_, q] : reqs) if (!q.internal && !q.cancelled && !q.faulted) common_len = std::max(common_len, common(q.prompt, p));
-        const int32_t P = static_cast<int32_t>(p.size()), reuse = stored_len(p);
+        const int32_t P = static_cast<int32_t>(p.size()), reuse = reusable(p);
         const int32_t c = ps::cut_point(p.data(), P, common_len, ps::kCheckpointMinTokens);
         std::vector<uint64_t> drop;
         ps::Line line = line_with(fresh, p, drop);
@@ -586,7 +611,7 @@ struct Engine {
             const bool donor = !q.internal && !q.cancelled && !q.faulted && ps::shares_running(common(q.prompt, p));
             if ((guards & kPays) != 0u && donor && !waits(id)) return 0;
         }
-        line.add_beginning(c, waits);
+        line.add_beginning(c, reuse, waits);
         if (!pays(line)) return 0;
         const uint64_t key = ps::key_of(p.data(), c, 0, 0);
         if (!ledger.ask(key)) return 0;
@@ -1164,6 +1189,7 @@ static void test_agents_apart() {
                         Engine e;
                         e.parts = parts;
                         e.split = split;
+                        e.replays = true;
                         if (known) {
                             REQUIRE(e.submit(100, conversation(head, 30, 100)) == Engine::ok);
                             e.run();
@@ -1193,6 +1219,42 @@ static void test_agents_apart() {
     }
 }
 
+// One conversation after the other, nobody else waits: the second one makes the beginning, whatever it could reuse without it. It pays its own
+// short chunk, and at some lengths up to 6 s of one node more, because the replay of the beginning can start earlier than its own would. All
+// later ones have only the short chunk left. The first lengths are those of the table in docs/tuning.md.
+static void test_one_after_the_other() {
+    for (const int parts : {4, 1}) {
+        for (const bool replays : {false, true}) {
+            int with_replay = 0;
+            std::vector<int32_t> heads = {600, 1600, 2500, 10000, 10671, 20000};
+            for (int32_t h = 773; h < 60000; h += h < 8000 ? 173 : 1009) heads.push_back(h);
+            for (const int32_t head : heads) {
+                for (const int32_t rest : {13, 30, 120, 400, 1000}) {
+                    double first[2][3];
+                    for (const bool split : {false, true}) {
+                        Engine e;
+                        e.parts = parts;
+                        e.split = split;
+                        e.replays = replays;
+                        for (uint64_t i = 0; i < 3; ++i) {
+                            const auto p = conversation(head, i == 0 ? 40 : rest, static_cast<int>(i));
+                            const double t0 = e.now;
+                            if (i == 1 && split) with_replay += e.reusable(p) > 0 ? 1 : 0;
+                            REQUIRE(e.submit(i + 1, p) == Engine::ok);
+                            e.run();
+                            first[split ? 1 : 0][i] = e.first.at(i + 1) - t0;
+                        }
+                        REQUIRE(e.internals == (split ? 1u : 0u) && e.stored.size() == (split ? 1u : 0u));
+                    }
+                    REQUIRE(first[1][1] <= first[0][1] + Engine::alone_s(rest) + 6.0);
+                    REQUIRE(std::abs(first[1][2] - Engine::alone_s(rest)) < 0.01 && first[1][2] < first[0][2]);
+                }
+            }
+            REQUIRE((with_replay > 100) == replays);
+        }
+    }
+}
+
 int main() {
     test_switch();
     test_cut_point();
@@ -1206,6 +1268,7 @@ int main() {
     test_waiting_prompts();
     test_arrive_together();
     test_waiting_prompts_random();
+    test_one_after_the_other();
     test_bursts();
     test_nobody_waits_longer();
     test_agents_together();

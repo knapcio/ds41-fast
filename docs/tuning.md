@@ -632,14 +632,16 @@ On two Sparks a chunk already stops after every second or third layer, which by 
 | 1,600, tool definitions | 13 | 9.1 s | 10.1 s | 0.7 s |
 | 10,700, tool definitions | 13 | 10.5 s | 10.3 s | 0.7 s |
 
+All rows were measured with commit `f52000ba`. The rule that decides when a beginning is made changed after that, and the rows for 10,700 and 20,000 tokens have not been measured again. By estimate the second conversation can pay up to 6&nbsp;s more than its own short chunk at some lengths from about 5,000 shared tokens on.
+
 **When it loses.** Each prompt behind a beginning takes a pass of its own, while cold prompts on one Spark are read up to four at a time. So several agents that start at about the same time can be slower with it. These are times from a model of the prompt queue, not measurements. It charges too much for short questions, so the real loss should be smaller:
 
 | Agents on one project, mean first token without / with the switch | 2 | 3 | 4 | 6 | 12 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| About 15 s apart, nobody had the beginning before | 16.8 / 20.4 s | 18.2 / 19.5 s | 19.5 / 19.4 s | 21.4 / 18.2 s | 24.2 / 15.5 s |
-| About 15 s apart, an earlier conversation had it | 16.8 / 19.9 s | 18.2 / 17.5 s | 19.5 / 16.4 s | 21.4 / 14.7 s | 24.2 / 12.6 s |
+| About 15 s apart, nobody had the beginning before | 16.3 / 20.1 s | 17.5 / 19.4 s | 18.3 / 19.1 s | 20.1 / 17.9 s | 21.7 / 15.3 s |
+| About 15 s apart, an earlier conversation had it | 15.5 / 19.4 s | 16.7 / 17.1 s | 17.7 / 16.1 s | 19.6 / 14.5 s | 21.4 / 12.5 s |
 
-The worst case is a beginning of less than about 8K tokens that an earlier conversation already had, and two to six agents that start within 5&nbsp;s: 3 to 4&nbsp;s later on average, and a single prompt up to 20&nbsp;s (two agents) or 54&nbsp;s (six). The first agent meets an empty queue and starts the beginning, and the engine cannot know that the others follow. That is why the switch is off by default.
+The worst case is a beginning of less than about 8K tokens that an earlier conversation already had, and two to six agents that start within 5&nbsp;s: 3 to 4&nbsp;s later on average, and a single prompt up to 20&nbsp;s (two agents) or 54&nbsp;s (six). Two agents also lose about 4&nbsp;s on average with a longer beginning, while four or more gain. The first agent meets an empty queue and starts the beginning, and the engine cannot know that the others follow. That is why the switch is off by default.
 
 - Set `1` if you mostly run one conversation at a time with the same system prompt and tools.
 - Leave `0` if you often start several agents at once.
