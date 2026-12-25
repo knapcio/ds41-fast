@@ -1186,6 +1186,46 @@ struct PackedPagePlan {
     }
 };
 
+// Which rows of a batch have come up before. A new batch raises the epoch instead of clearing the table. Several threads may
+// ask at once if each has its own part of the table (`lane` of `lanes`, a power of two) and the same row always the same lane.
+class SeenRows {
+public:
+    void begin(size_t rows) {
+        size_t cap = 256u;
+        while (cap < rows * 2u && cap <= (std::numeric_limits<size_t>::max() >> 1u)) cap <<= 1u;
+        if (ids_.size() < cap) {
+            std::vector<uint64_t> ids(cap, 0u); // both or none: only the size of the first is checked above
+            std::vector<uint32_t> epochs(cap, 0u);
+            ids_.swap(ids);
+            epochs_.swap(epochs);
+            epoch_ = 0u;
+        }
+        if (++epoch_ == 0u) {
+            std::fill(epochs_.begin(), epochs_.end(), 0u);
+            epoch_ = 1u;
+        }
+    }
+    // True the first time. A lane that got far more rows than its share runs full; it then says true again.
+    bool first(uint64_t id, size_t lane = 0u, size_t lanes = 1u) noexcept {
+        const size_t part = ids_.size() / lanes, base = lane * part;
+        size_t at = static_cast<size_t>(detail::splitmix64(id)) & (part - 1u);
+        for (size_t tries = 0u; tries < part; ++tries, at = (at + 1u) & (part - 1u)) {
+            if (epochs_[base + at] != epoch_) {
+                epochs_[base + at] = epoch_;
+                ids_[base + at]    = id;
+                return true;
+            }
+            if (ids_[base + at] == id) return false;
+        }
+        return true;
+    }
+
+private:
+    std::vector<uint64_t> ids_;
+    std::vector<uint32_t> epochs_;
+    uint32_t              epoch_ = 0u;
+};
+
 class EngramHotCache {
 public:
     EngramHotCache() = default;
@@ -1673,6 +1713,66 @@ public:
         }
         if (total_ins) stats_tier2_inserts_.fetch_add(total_ins, std::memory_order_relaxed);
         if (total_ev)  stats_tier2_evictions_.fetch_add(total_ev, std::memory_order_relaxed);
+    }
+
+    // commit_misses() with the first of every repeated row, on the threads of `parallel_for(n, min, fn(begin, end))`. Every row
+    // belongs to one lane by its set, so no two threads write the same place, and the cache ends up the same for any number of
+    // threads in any order. Against commit_misses() only the admission differs: it sees the frequencies of the whole batch.
+    // Returns when all threads are done. False: this cache has no lanes and nothing was done. Throws only before a thread writes
+    // rows, if there is no memory for the lists or a thread cannot start: the cache then keeps what it had.
+    struct CommitLanes {
+        SeenRows                                                       seen;
+        std::array<std::vector<uint32_t>, EngramRowCache4Way::kLanes> rows;
+    };
+    template <class ParallelFor>
+    bool commit_misses_lanes(const std::vector<EngramMiss>& misses, CommitLanes& c, ParallelFor&& parallel_for) {
+        if (!initialized_ || !cfg_.admit_misses_to_tier2 || !cfg_.use_rowcache_4way || !rowcache_4way_.is_initialized()) return false;
+        constexpr size_t kLanes = EngramRowCache4Way::kLanes;
+        const auto key_of = [](const EngramMiss& m) {
+            return RowCacheKey{m.key.layer_id, m.key.table_id, m.key.checkpoint_gen, m.key.ngram_hash};
+        };
+        // Room for the lists is made here, so that no other thread has to allocate. A lane gets an eighth of the rows, give or
+        // take a few percent, and has room for a quarter more than that. Rows beyond it are not cached.
+        const size_t room = misses.size() / kLanes + misses.size() / (4u * kLanes) + 256u;
+        c.seen.begin(misses.size());
+        for (auto& r : c.rows) {
+            r.clear();
+            r.reserve(room);
+        }
+        parallel_for(kLanes, size_t{1}, [&](size_t begin, size_t end) {
+            for (size_t lane = begin; lane < end; ++lane) {
+                for (size_t i = 0u; i < misses.size(); ++i) {
+                    const EngramMiss& m   = misses[i];
+                    const RowCacheKey key = key_of(m);
+                    if (rowcache_4way_.lane_of(key) != lane || !c.seen.first(m.key.ngram_hash, lane, kLanes)) continue;
+                    if (!m.dst_buf || static_cast<size_t>(m.byte_len) != cfg_.entry_bytes) continue;
+                    if (!m.tier1_rejected && tier1_.contains(m.key)) continue;
+                    if (c.rows[lane].size() == room) break;
+                    rowcache_4way_.record(key);
+                    c.rows[lane].push_back(static_cast<uint32_t>(i));
+                }
+            }
+        });
+        size_t rows = 0u;
+        for (const auto& r : c.rows) rows += r.size();
+        rowcache_4way_.record_done(rows);
+        std::atomic<uint64_t> inserted{0u};
+        parallel_for(kLanes, size_t{1}, [&](size_t begin, size_t end) {
+            uint64_t n = 0u;
+            for (size_t lane = begin; lane < end; ++lane) {
+                const auto& r = c.rows[lane];
+                for (size_t k = 0u; k < r.size(); ++k) {
+                    if (k + 8u < r.size()) rowcache_4way_.prefetch_key(key_of(misses[r[k + 8u]]));
+                    const EngramMiss& m = misses[r[k]];
+                    if (rowcache_4way_.insert_recorded(key_of(m), m.dst_buf, cfg_.entry_bytes)) ++n;
+                }
+            }
+            inserted.fetch_add(n, std::memory_order_relaxed);
+        });
+        if (inserted.load(std::memory_order_relaxed) != 0u) {
+            stats_tier2_inserts_.fetch_add(inserted.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        return true;
     }
 
     // Convenience end-to-end helper:
