@@ -5648,6 +5648,18 @@ fn handle_anthropic_count_tokens(
     handle_parsed_anthropic_count_tokens(tokenizer, root, vision_enabled)
 }
 
+/// The answer to a messages request that was not submitted, or nothing if the client is gone.
+fn submit_failure_anthropic(error: GenerationError) -> Option<String> {
+    match error {
+        GenerationError::Disconnected | GenerationError::Cancelled | GenerationError::EngineError(ffi::DS41_ERR_CANCELLED) => None,
+        GenerationError::EngineError(rc) => Some(submit_error_anthropic(rc)),
+        other => {
+            let msg = format!(r#"{{"type":"error","error":{{"type":"api_error","message":"{}"}}}}"#, json_escape(&other.message()));
+            Some(http_json_error("500 Internal Server Error", &msg))
+        }
+    }
+}
+
 fn handle_parsed_anthropic_messages<B: EngineBackend>(
     backend: &B,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
@@ -5722,33 +5734,19 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let submit_res = if submit_opts.is_default() {
-        if images.is_empty() {
-            backend.submit_request(&params, prompt_ids)
-        } else {
-            backend.submit_request_vl(&params, prompt_ids, images)
-        }
-    } else {
-        backend
-            .submit_request_full_cancellable(
-                &params,
-                prompt_ids,
-                images,
-                submit_opts,
-                None,
-                generation_timeout(stream),
-                disconnected,
-            )
-            .map_err(|err| match err {
-                GenerationError::EngineError(rc) => rc,
-                GenerationError::Disconnected | GenerationError::Cancelled => ffi::DS41_ERR_CANCELLED,
-                _ => ffi::DS41_ERR_INTERNAL,
-            })
-    };
+    let submit_res = backend
+        .submit_request_full_cancellable(
+            &params,
+            prompt_ids,
+            images,
+            submit_opts,
+            None,
+            generation_timeout(stream),
+            disconnected,
+        );
     let stream_rx = match submit_res {
         Ok(s) => s,
-        Err(ffi::DS41_ERR_CANCELLED) => return String::new(),
-        Err(submit_rc) => return submit_error_anthropic(submit_rc),
+        Err(error) => return submit_failure_anthropic(error).unwrap_or_default(),
     };
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
@@ -6536,35 +6534,22 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let submit_res = if submit_opts.is_default() {
-        if images.is_empty() {
-            backend.submit_request(&params, prompt_ids)
-        } else {
-            backend.submit_request_vl(&params, prompt_ids, images)
-        }
-    } else {
-        backend
-            .submit_request_full_cancellable(
-                &params,
-                prompt_ids,
-                images,
-                submit_opts,
-                None,
-                generation_timeout(true),
-                disconnected,
-            )
-            .map_err(|err| match err {
-                GenerationError::EngineError(rc) => rc,
-                GenerationError::Disconnected | GenerationError::Cancelled => ffi::DS41_ERR_CANCELLED,
-                _ => ffi::DS41_ERR_INTERNAL,
-            })
-    };
+    let submit_res = backend
+        .submit_request_full_cancellable(
+            &params,
+            prompt_ids,
+            images,
+            submit_opts,
+            None,
+            generation_timeout(true),
+            disconnected,
+        );
     let mut stream = match submit_res {
         Ok(s) => s,
-        Err(ffi::DS41_ERR_CANCELLED) => return,
-        Err(submit_rc) => {
-            let resp = submit_error_anthropic(submit_rc);
-            let _ = tcp.write_all(resp.as_bytes());
+        Err(error) => {
+            if let Some(resp) = submit_failure_anthropic(error) {
+                let _ = tcp.write_all(resp.as_bytes());
+            }
             return;
         }
     };
@@ -11157,6 +11142,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(got[2], 77_777);
         assert_eq!(got[3], 314_159);
         assert_ne!(got[4], got[5], "omitted Anthropic seeds must vary across calls");
+
+        // A messages client that is gone already: nothing is submitted, with default options too, with and without a stream.
+        let gone = handle_anthropic_messages(&cap, tok, r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4}"#, &|| true);
+        assert!(gone.is_empty(), "{gone}");
+        let body = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"stream":true}"#;
+        let mut out = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&cap, tok, &http_post("/v1/messages", body), &mut out, &|| true));
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(cap.captured_seeds.lock().unwrap().len(), 6);
     }
 
     #[test]
