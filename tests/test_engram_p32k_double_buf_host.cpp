@@ -507,6 +507,32 @@ void test_host_worker_pool_concurrent_callers() {
                 kRounds);
 }
 
+// One worker cannot be started: the caller hears of it, no thread is left behind, and the next call starts all of them.
+void test_host_worker_pool_partial_start() {
+    ds41::HostWorkerPool pool{4};
+    const auto start_fails = [&pool] {
+        try {
+            pool.parallel_for(4u, 1u, [](size_t, size_t) {});
+        } catch (const std::system_error&) {
+            return true;
+        }
+        return false;
+    };
+    for (const int wid : {1, 3}) {
+        pool.fail_next_start(wid);
+        CHECK(start_fails(), "worker %d started", wid);
+        for (int again = 0; again < 100; ++again) {
+            std::atomic<size_t> sum{0u};
+            pool.parallel_for(1000u, 1u, [&](size_t s, size_t e) { for (size_t i = s; i < e; ++i) sum.fetch_add(i); });
+            CHECK(sum.load() == 499500u, "sum %zu after a failed start of worker %d", sum.load(), wid);
+        }
+        pool.stop();
+    }
+    pool.fail_next_start(2);
+    CHECK(start_fails(), "worker 2 started"); // and the destructor finds no thread
+    std::printf("[PASS] test_host_worker_pool_partial_start\n");
+}
+
 // Regression test verifying that giving main-thread `bg=0` RoCE `on_rx` its own `engram_rx_pool_`
 // prevents C0_L1 RoCE scatter from stalling behind C1_L1's multi-ring NVMe read on `engram_pool_l1_`.
 void test_disjoint_rx_pool_no_stall_behind_read_rings() {
@@ -553,6 +579,7 @@ int main() {
     test_schedule_verifier();
     test_live_2worker_protocol();
     test_host_worker_pool_concurrent_callers();
+    test_host_worker_pool_partial_start();
     test_disjoint_rx_pool_no_stall_behind_read_rings();
     std::printf("ALL PAIRED-32K DOUBLE-BUFFERED ENGRAM HOST TESTS PASSED!\n");
     return 0;

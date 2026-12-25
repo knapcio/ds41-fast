@@ -1766,8 +1766,10 @@ private:
             cap <<= 1u;
         }
         if (sc.seen_gid_keys.size() < cap) {
-            sc.seen_gid_keys.assign(cap, 0u);
-            sc.seen_gid_gen.assign(cap, 0u);
+            std::vector<uint64_t> keys(cap, 0u); // both or none: only the size of the first is checked above
+            std::vector<uint32_t> gen(cap, 0u);
+            sc.seen_gid_keys.swap(keys);
+            sc.seen_gid_gen.swap(gen);
             sc.seen_gid_epoch = 0u;
         }
         const size_t mask = sc.seen_gid_keys.size() - 1u;
@@ -2775,8 +2777,14 @@ private:
         pf_c1_gen_[0] = 0u;
         pf_c1_gen_[1] = 0u;
         pf_gen_.reset();
-        for (int li = 0; li < 2; ++li) {
-            pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+        try {
+            for (int li = 0; li < 2; ++li) {
+                pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+            }
+        } catch (...) { // the first one may run already, and a thread nobody joins ends the process
+            pf_thread_started_ = true;
+            stop_prefetch_thread();
+            throw;
         }
         pf_thread_started_ = true;
     }
