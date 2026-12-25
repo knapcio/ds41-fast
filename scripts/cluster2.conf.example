@@ -14,9 +14,10 @@ DS41_PORT=8199
 # 16 slots supports full C=8 concurrency without queueing while keeping fixed KV buffers compact.
 DS41_MAX_SLOTS=16
 # Address space, not resident RAM: DS41_KV_VMM (on by default) maps pages on demand.
-DS41_KV_TOKENS=2097152
-# >= 320K context guarantees 256K prompts + output reserve never skip.
-DS41_MAX_MODEL_LEN=327680
+# All requests together. 4M tokens take 3.5 GiB when they are really used.
+DS41_KV_TOKENS=4194304
+# One request, prompt and answer together. 1M tokens is the limit of the model.
+DS41_MAX_MODEL_LEN=1048576
 DS41_ENGRAM_SAFETY_FLOOR_MIB=3072
 # The watchdog stops the server below this much free RAM. The engine gets a floor 512 MiB higher.
 DS41_MIN_FREE_MIB=3072

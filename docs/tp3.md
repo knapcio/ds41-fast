@@ -2,7 +2,7 @@
 
 **Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
-**v0.19.0 was not measured on three Sparks.** The new defaults are only for one and two Sparks, but the fixes apply to three as well. The six GPU tests for three nodes pass, each run on one Spark. The results on this page are from v0.16.0.
+**v0.19.0 on three Sparks (2026-12-25)**, right after v0.18.0 on the same machines: the same hashes and 16 of 16 equal answers, and a load test of five minutes passed. `speedbench` quick gave 87.1&nbsp;tok/s instead of 79.6, because the pauses with a Wi-Fi management network are gone; without pauses both are equally fast. Cold prefill of 128K took 9.1&nbsp;s. The results [below](#benchmarks) are from v0.16.0.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
@@ -45,7 +45,7 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 356&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
 | `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
 | `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. If a node has too little free memory for 16384 at the start, all nodes use 8192, and the log says which node it was |
-| `DS41_VISION` | The example file has `0`, so image requests are refused. Set `1` to turn vision on: it is qualified on three Sparks alongside the 8.4M elastic KV pool, and the [results below](#benchmarks) were measured with it. Without this line, the launcher turns it on |
+| `DS41_VISION` | `1`: images are on. `0` serves text only |
 
 Do not set `DS41_VISION_TP=1` and do not pack with `--shard-vision`. Both need four ranks and stop with an error.
 
@@ -169,6 +169,14 @@ Measured on three NVIDIA DGX Sparks in a switchless 200G RoCE ring (`v0.16.0`, b
 | Cold prefill (8K / 32K / 64K / 128K / 256K) | 10,217 / 12,671 / 13,512 / **13,514** / 13,398&nbsp;tok/s |
 | Warm replay TTFT (8K–256K) | **0.004–0.010&nbsp;s** (`646.5×` speedup) |
 | 2-hop needles (16K–128K) &amp; NLL | **24/24** (`64.29&nbsp;s`) · short `1.29592` / 32K `0.55450` (`0` non-finite) |
+
+### `speedbench` and `sparkDash` (`v0.19.0`)
+
+| Suite | Result |
+| :--- | :--- |
+| **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **87.1&nbsp;tok/s** geomean (`88.0` median, **144.4&nbsp;ms** TTFT): agentic `103.6`, code `99.8`, structured `96.9`, longctx `88.7`, prose `73.9`, multilingual `73.1`&nbsp;tok/s |
+| **`sparkDash` concurrent decode** | C1 `69.9` · C4 `122.8` · C8 `163.6`&nbsp;tok/s |
+| **`sparkDash` cold prefill**, tokens / TTFT | 32K `13,790` · 64K `14,449` · 128K `14,472` · 256K `14,503`&nbsp;tok/s (net of 124.4&nbsp;ms: `14,551` · `14,856` · `14,674` · `14,604`) |
 
 ### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.16.0`)
 

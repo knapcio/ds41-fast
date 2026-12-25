@@ -224,6 +224,19 @@ One and two Sparks · `DS41_ENGRAM_CACHE_MIB=384`
 
 The [Engram tables](architecture.md) are read from the SSD in every topology. The cache for them is small here, 384&nbsp;MiB per Spark or less. It gets smaller if less than `DS41_ENGRAM_SAFETY_FLOOR_MIB` (`3072`) or `DS41_MIN_FREE_MIB` + 512 would stay free; the higher one counts. The log shows the final size.
 
+### Memory for long conversations
+
+One and two Sparks · `DS41_MAX_MODEL_LEN=1048576` · `DS41_KV_TOKENS=4194304`
+
+One request may have 1M tokens, and all requests together 4M. The second number is address space: the server takes the memory when it needs it, and stops where less than 3.5&nbsp;GiB would stay free (`DS41_MIN_FREE_MIB` + 512). Then the oldest finished conversations leave. In a test, about 2.5M tokens fitted at once on one Spark and 3.8M on two. Every Spark holds a full copy.
+
+| Prompt of 854K tokens | Two Sparks | One Spark |
+| :--- | ---: | ---: |
+| First token after | 110&nbsp;s | 188&nbsp;s |
+| Cold prefill | 7,752&nbsp;tok/s | 4,537&nbsp;tok/s |
+
+With the memory full, images, short chats and eight prompts of 98K tokens at once were answered correctly, and the output afterwards had the same hashes as before.
+
 ## Prompts on one and two Sparks
 
 ### Prefill in waves

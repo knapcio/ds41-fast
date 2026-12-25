@@ -9,7 +9,7 @@ Other topologies: [two Sparks](tp2.md) · [three](tp3.md) · [four with a switch
 - **The original model.** What is in RAM decides how fast a token comes, never which token.
 - **Speed:** one answer at 19.4&nbsp;tok/s on average, eight together at 30.4&nbsp;tok/s ([results](#results))
 - **The same APIs** as with more Sparks: OpenAI and Anthropic, with images, tools and prefix caching
-- **320K tokens** (327,680) per request, prompt and answer together, and **16 request slots**
+- **1M tokens** per request, prompt and answer together, 4M tokens for all requests ([how much fits](one-and-two-sparks-details.md#memory-for-long-conversations)), and **16 request slots**
 
 ## What you need
 
@@ -22,7 +22,7 @@ A 1&nbsp;TB drive cannot hold the checkpoint and the pack together (about 1.1&nb
 
 ## Pack the model
 
-[Build the engine](running.md#1-build-on-gb10) first. Then run this at the root of the repository, in the same Python environment:
+[Clone the repository and build the engine](running.md#from-hugging-face-to-the-first-request) first. The speeds [below](#results) need the [CUDA 13.5.79 build](running.md#optional-side-by-side-cuda-13579-build-ptx-9192). Then run this at the root of the repository, in the same Python environment:
 
 ```bash
 REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
@@ -68,7 +68,7 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
 
 The example file works without changes if the build is in `~/ds41-run` and the pack in `~/models/ds41-pack-tp1`. To start a Spark from another computer, put its SSH name into `DS41_HOSTS`.
 
-A start takes 98&nbsp;s. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and a good start ends with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+A start takes 98&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and a good start ends with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
 The server listens on `127.0.0.1:8199` only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 your-spark`.
 
@@ -84,7 +84,7 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## Results
 
-Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average (106 to 214). `speedbench`, `sparkDash` with long prompts and `sparkDash` with 8 streams ran on the same server, in this order. SparkModelBench ran after a new start.
+Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average (106 to 214). `speedbench`, `sparkDash` with long prompts and `sparkDash` with 8 streams ran on the same server, in this order. SparkModelBench ran on another start of the server. The speeds were measured with limits of 320K tokens per request and 2M for all; the larger ones of now keep as many experts in RAM and change no output.
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
@@ -104,13 +104,18 @@ Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, visio
 
 These prompts are synthetic; ordinary text needs more experts from the SSD, so it takes longer: 2,365, 3,570 and 4,010&nbsp;tok/s at 32K, 64K and 128K (tokens / time to first token, my own script, two runs each). `sparkDash` itself reports a higher rate, because it subtracts the 1.27&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 5,794&nbsp;tok/s at 32K and 5,564&nbsp;tok/s at 128K. That rate compares with the `sparkDash` tables of three and four Sparks. 8 streams together decode 30.4&nbsp;tok/s (prose, temperature 1.0, 400 tokens per answer).
 
-| [SparkModelBench](https://github.com/enntity/sparkmodelbench), quality part | Result |
+| [SparkModelBench](https://github.com/enntity/sparkmodelbench) | Result |
 | :--- | :--- |
+| **SparkIndex 2.3** | follows |
+| Decode, code / prose / structured | **27.1** / **21.4** / **49.1**&nbsp;tok/s |
+| 1 / 2 / 4 / 8 requests at once, code | 16.7 / 25.3 / 33.1 / 49.0&nbsp;tok/s |
+| Four long requests, one per second | done after 82.9&nbsp;s, longest pause 2.68&nbsp;s |
+| Cold prefill, 8K / 32K / 64K / 128K / 256K | 1,909 / 4,535 / 5,047 / 5,198 / 5,119&nbsp;tok/s |
 | Quality | 11 of 12 tasks; the other one ran into the time limit of 300&nbsp;s |
-| 2-hop needles, 16K to 128K | 24 of 24 in 274&nbsp;s |
+| 2-hop needles, 16K to 128K | 24 of 24 in 280&nbsp;s |
 | Prompt NLL, lower is better | 1.29573 short · 0.55490 at 32K · 0 non-finite |
 
-Low reasoning effort, suite `19827fe1b246`. The full SparkModelBench with the SparkIndex follows after the release.
+Low reasoning effort, suite `19827fe1b246`. The SparkIndex follows when the last part of the run has ended.
 
 ## Limits
 
