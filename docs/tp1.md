@@ -52,17 +52,6 @@ ls -l "$PACK"
 - A pack for two, three or four Sparks does not work here.
 - To pin one revision of the checkpoint, use the [longer version of these steps](running.md#2-pin-the-checkpoint-and-pack-all-ranks) with `WORLD=1`.
 
-**A pack made with a development build before v0.19.0:** the packer then wrote every expert at its full size. Such a pack still works, and you do not have to do anything. The size of `rank0.experts.bin` says which form it has: 289.9&nbsp;GB full, 278.0&nbsp;GB compact. To get the smaller file without packing again, stop the server and convert the pack into a new directory:
-
-```bash
-python3 -B pack/compact_experts.py "$HOME/models/ds41-pack-tp1" "$HOME/models/ds41-pack-tp1-compact"
-```
-
-- The old pack is only read. The script unpacks every new expert again from the drive and compares its SHA-256 with the original. `rank0.experts.bin` is then byte for byte the file that the packer writes today.
-- It needs 278&nbsp;GB of free space and took under 5 minutes here. The other files become hard links and need no space.
-- Then set `DS41_PACK_DIR` in `cluster.conf` to the new directory and start the server. The log says `experts file and resident slots: compact`.
-- Once the server runs, you can delete the old directory. Keep it if you want to go back to such a build: it cannot read the compact file. `pack_model_1214.py --raw-experts` still writes the old form.
-
 The directory must then have these ten files:
 
 ```text
@@ -139,7 +128,6 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | Setting | Default on one Spark | What it does |
 | :--- | :--- | :--- |
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 8.5&nbsp;GiB for the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
-| `DS41_TP2_COMPACT_SLOTS` | `1` | Only for a pack from before the compact form: `1` packs the scales in RAM, `0` keeps 18&nbsp;MiB per expert |
 | `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_TP2_WS_LOAN` | `1` | Lets experts use the prefill workspace while the server decodes: about 261 more places, with no more memory. `0` turns it off. A prompt or turn with 640 or more new tokens takes all of it back first, in about 50&nbsp;ms. The answers are the same. `2` also checks before every pass that nobody wrote into these places (slow, for tests) |
 | `DS41_TP2_EVICTION` | `corouted` | Which expert leaves RAM when a missing one comes in. `corouted` learns while the server runs which experts are used together, and keeps those that go with the present text. `lfu` removes the one used least of late. The output is the same |
