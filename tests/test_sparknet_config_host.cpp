@@ -88,6 +88,16 @@ int main() {
       ]
     })";
 
+    // A byte 0 would cut a name off without a word, and \u is not decoded: both are refused.
+    for (const std::string& bad : {std::string(1, '\0'), std::string("\\u0000"), std::string("\n")}) {
+        std::string json = ring4_json;
+        const size_t at = json.find("rocep1s0f0");
+        json.insert(at + 10u, bad);
+        SparknetRankConfig cfg{};
+        std::string err;
+        assert(!load_rank_config_from_json_text(json, 0, -1, cfg, err) && !err.empty());
+    }
+
     for (int r = 0; r < 4; ++r) {
         SparknetRankConfig cfg{};
         std::string err;

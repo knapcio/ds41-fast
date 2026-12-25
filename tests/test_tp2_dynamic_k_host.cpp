@@ -261,6 +261,8 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     CHECK(std::fabs(c_ovr.sibling_ms - 6.25) < 1e-6);
     const auto c_ovr_cold = c_ovr.with_tp2_p_cold(0.10);
     CHECK(std::fabs(c_ovr_cold.sibling_ms - 6.25) < 1e-6);
+    // Three and four nodes keep their limit of 5 ms, so there this value stays without effect.
+    CHECK(ds41::c1::TreeCostV2Config::from_env({}, 4).sibling_ms == tp4.sibling_ms);
     unsetenv("DS41_C1_TREE_V2_SIBLING_MS");
 
     // Opt-out DS41_TP2_COST_SCALE=0 disables TP=2 scale cleanly
@@ -822,7 +824,8 @@ void test_engine_wiring_contracts() {
     CHECK(!after_probe("no such line"));
     CHECK(after_probe("target_ks = slot_k_caps;"));
     // Exactly one row: no wide copy, no pruning, no dead row and no suffix chain for the probe
-    CHECK(after_probe("(adapt_wide_step && !is_tp2_probe(sds)"));
+    CHECK(after_probe("const int wide_query_cap = is_tp2_probe(sds) ? k_slot"));
+    CHECK(after_probe("is_tp2_probe(sds) ? k_slot : std::max<int>(0, draft_room)")); // the indexed copy of one stream
     CHECK(after_probe("if (is_tp2_probe(dec_slots[i])) pruned_ks[i] = std::max(pruned_ks[i], 1);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) continue;"));
@@ -833,6 +836,8 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("if (is_tp2_probe(sds)) continue;") < e12.find("sds.k_slot = sds.k_neural + added;"));
     // Live deterministic p_cold fed to step_tree_cost_v2
     CHECK(e12.find("with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())") != std::string::npos);
+    // Exact token or block verification: the text of a seed depends on the depth, so the governor stays out
+    CHECK(e12.find("engine->tp2_dynamic_k_active && !any_exact_bv_elig;") != std::string::npos);
     // Exact per-stream rejects passed into observe_step
     CHECK(e12.find("tp2_step_reject_reqs") != std::string::npos);
     // Startup wiring in 14_c_api.cuh: live avg_resident_cap + TP=2 TreeCostV2 + adaptive dead_rows_tau

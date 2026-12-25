@@ -253,6 +253,11 @@ impl CliConfig {
     fn is_worker_mode(&self) -> bool {
         self.worker || self.rank != 0
     }
+
+    /// The model reads token IDs of its own tokenizer.json; the built-in vocabulary is for tests.
+    fn has_vocabulary(&self) -> bool {
+        self.tokenizer.is_some() || self.allow_scaffold
+    }
 }
 
 fn default_lib_path() -> &'static str {
@@ -654,15 +659,25 @@ fn python_number(raw: &str) -> String {
     if v.is_infinite() {
         return if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
-    // Shortest round-trip digits as d.ddde<exp>; Python goes exponential outside [1e-4, 1e16).
-    let sci = format!("{v:e}");
+    // Shortest round-trip digits as d.ddde<exp>. If two are equally near, Rust takes the upper one, but
+    // Python the one with an even last digit, as rounding to that many digits does.
+    let mut sci = format!("{v:e}");
+    let decimals = sci.split_once('e').unwrap().0.split_once('.').map_or(0, |(_, d)| d.len());
+    let even = format!("{v:.decimals$e}");
+    if even.parse() == Ok(v) {
+        sci = even;
+    }
     let (mantissa, exp) = sci.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();
-    if v == 0.0 || (-4..16).contains(&exp) {
-        let plain = format!("{v}");
-        return if plain.contains('.') { plain } else { format!("{plain}.0") };
+    // Python goes exponential outside [1e-4, 1e16).
+    if !(-4..16).contains(&exp) {
+        return format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
     }
-    format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = format!("{}{digits:0<1$}", "0".repeat((-exp).max(0) as usize), exp.max(0) as usize + 1);
+    let (int, frac) = digits.split_at(exp.max(0) as usize + 1);
+    format!("{sign}{int}.{}", if frac.is_empty() { "0" } else { frac })
 }
 
 struct JsonParser<'a> {
@@ -1058,10 +1073,16 @@ fn parse_assistant_thinking_blocks(msg_obj: &JsonVal) -> Option<String> {
     }
 }
 
-fn request_has_tools_enabled(root: &JsonVal) -> bool {
+/// `tool_choice` and its kind: the string itself, or the `type` of an object. An object without a type
+/// that names a tool asks for that tool.
+fn tool_choice(root: &JsonVal) -> (&JsonVal, Option<&str>) {
     let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
-    let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
-    if kind == Some("none") {
+    let names = || choice.get("function").or_else(|| choice.get("name")).map(|_| "function");
+    (choice, choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str)).or_else(names))
+}
+
+fn request_has_tools_enabled(root: &JsonVal) -> bool {
+    if tool_choice(root).1 == Some("none") {
         return false;
     }
     let declares = |v: &JsonVal| v.get("tools").and_then(JsonVal::as_arr).is_some_and(|tools| !tools.is_empty());
@@ -1175,15 +1196,11 @@ fn tool_schema(tool: &JsonVal) -> Result<(String, String), String> {
 /// Returns true if `tool_choice` forces a tool invocation (required, any, or a specific named tool).
 /// Shared between request validation (constrained `response_format` conflict check) and `parse_tools`.
 fn is_mandatory_tool_choice(root: &JsonVal) -> bool {
-    let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
-    let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
-    matches!(kind, Some("required" | "any" | "function" | "tool"))
-        || (matches!(choice, JsonVal::Obj(_)) && !matches!(kind, Some("none" | "auto")))
+    matches!(tool_choice(root).1, Some("required" | "any" | "function" | "tool"))
 }
 
 fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, String> {
-    let choice = root.get("tool_choice").unwrap_or(&JsonVal::Null);
-    let kind = choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str));
+    let (choice, kind) = tool_choice(root);
     let forced = match kind {
         Some("none") => return Ok(None),
         Some("function" | "tool") => Some(choice.get("function").unwrap_or(choice)
@@ -1299,7 +1316,7 @@ fn parse_chat_messages_with_images(
         };
         // Message-level fields of the official format.
         let own_tools = item.get("tools").and_then(JsonVal::as_arr).unwrap_or_default();
-        if role == "system" {
+        if matches!(role.as_str(), "system" | "developer") {
             if !own_tools.is_empty() {
                 let schemas = own_tools.iter().map(|t| tool_schema(t).map(|s| s.0)).collect::<Result<Vec<_>, _>>()?;
                 blocks.push(encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction: String::new() });
@@ -5827,7 +5844,8 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
          ds41_prefix_gate_redirects_total{{reason=\"exact_hit_not_prompt_end\"}} {}\n\
          ds41_prefix_gate_redirects_total{{reason=\"provenance_below_hit\"}} {}\n\
          ds41_prefix_gate_redirects_total{{reason=\"small_continuation\"}} {}\n\
-         ds41_prefix_gate_redirects_total{{reason=\"cold_final_chunk_class\"}} {}\n",
+         ds41_prefix_gate_redirects_total{{reason=\"cold_final_chunk_class\"}} {}\n\
+         ds41_prefix_gate_redirects_total{{reason=\"other\"}} {}\n",
         p.exact_hits,
         p.ckpt_hits,
         p.resume_hits,
@@ -5841,6 +5859,10 @@ fn format_prefix_prometheus(p: &ffi::Ds41PrefixStats) -> String {
         p.gate_provenance,
         p.gate_small_continuation,
         p.gate_cold_final_chunk,
+        // The two reasons of requests with images have no counter of their own; the total counts them.
+        p.gate_redirects.saturating_sub(
+            p.gate_not_prompt_end + p.gate_provenance + p.gate_small_continuation + p.gate_cold_final_chunk,
+        ),
     )
 }
 
@@ -8062,12 +8084,12 @@ fn step_chunked_decoder(
         match *state {
             ChunkDecodeState::SizeLine => {
                 let rem = &buf[cursor..];
-                let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
-                    if rem.len() > 8192 {
-                        break Err(HttpReadError::BadRequest("chunk size line too long"));
-                    }
-                    break Ok(false);
-                };
+                let pos = rem.windows(2).position(|w| w == b"\r\n");
+                // The last byte so far may be the CR of the line end.
+                if pos.unwrap_or(rem.len().saturating_sub(1)) > 8192 {
+                    break Err(HttpReadError::BadRequest("chunk size line too long"));
+                }
+                let Some(pos) = pos else { break Ok(false) };
                 let line_bytes = &rem[..pos];
                 let size_part = match line_bytes.iter().position(|&b| b == b';') {
                     Some(semi) => &line_bytes[..semi],
@@ -8138,12 +8160,11 @@ fn step_chunked_decoder(
             }
             ChunkDecodeState::Trailers => {
                 let rem = &buf[cursor..];
-                let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
-                    if rem.len() > 16384 {
-                        break Err(HttpReadError::BadRequest("chunked trailer line too long"));
-                    }
-                    break Ok(false);
-                };
+                let pos = rem.windows(2).position(|w| w == b"\r\n");
+                if pos.unwrap_or(rem.len().saturating_sub(1)) > 16384 {
+                    break Err(HttpReadError::BadRequest("chunked trailer line too long"));
+                }
+                let Some(pos) = pos else { break Ok(false) };
                 cursor += pos + 2;
                 if pos == 0 {
                     *state = ChunkDecodeState::Done;
@@ -8227,9 +8248,8 @@ fn read_full_http_request_inner<R: Read>(
             }
             continue;
         }
-        if raw.len() + n > max_bytes {
-            return Err(HttpReadError::PayloadTooLarge);
-        }
+        // Bytes behind the end of the request don't count.
+        let n = header_end.map_or(n, |hend| n.min(hend + content_len - raw.len()));
         let scan_from = raw.len().saturating_sub(3);
         raw.extend_from_slice(&chunk[..n]);
         if header_end.is_none() {
@@ -8240,6 +8260,8 @@ fn read_full_http_request_inner<R: Read>(
                 let mut parsed_cl: Option<usize> = None;
                 let mut has_te = false;
                 let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+                // HTTP/1.0 has no interim answers: such a client would take one for the answer.
+                let http10 = hdr_str.lines().next().is_some_and(|l| l.trim_end().ends_with("HTTP/1.0"));
                 for line in hdr_str.lines().skip(1) {
                     if let Some((name, value)) = line.split_once(':') {
                         let key = name.trim();
@@ -8276,7 +8298,7 @@ fn read_full_http_request_inner<R: Read>(
                         } else if key.eq_ignore_ascii_case("expect")
                             && value.trim().eq_ignore_ascii_case("100-continue")
                         {
-                            expect_continue = true;
+                            expect_continue = !http10;
                         }
                     }
                 }
@@ -8309,6 +8331,8 @@ fn read_full_http_request_inner<R: Read>(
                 if expect_continue && raw.len() - hend < content_len {
                     send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
                 }
+            } else if raw.len() > max_bytes {
+                return Err(HttpReadError::PayloadTooLarge);
             }
         }
         if let Some(hend) = header_end {
@@ -8567,6 +8591,10 @@ fn main() {
             eprintln!("ds41-serve: {err}");
             std::process::exit(2);
         }
+        if !cli.has_vocabulary() {
+            eprintln!("ds41-serve: rank 0 needs --tokenizer <tokenizer.json of the checkpoint>");
+            std::process::exit(2);
+        }
     }
 
     let load_cfg = ffi::EngineLoadConfig {
@@ -8645,7 +8673,7 @@ fn main() {
                 std::process::exit(1);
             }),
         None => {
-            eprintln!("ds41-serve: --tokenizer not provided; using builtin fallback tokenizer");
+            eprintln!("ds41-serve: --tokenizer not provided; using the built-in test vocabulary");
             tokenizer1214::BpeTokenizer1214::builtin_fallback()
         }
     });
@@ -8915,6 +8943,33 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(!named.contains("\"Y\""));
         assert_eq!(named, encode(r#"{"type":"tool","name":"X"}"#).unwrap());
         assert!(encode(r#"{"type":"tool","name":"unknown"}"#).is_err());
+        // Without a type, a name still asks for that tool, here and where a response format is checked.
+        for choice in [r#"{"name":"X"}"#, r#"{"function":{"name":"X"}}"#] {
+            assert_eq!(encode(choice).unwrap(), named);
+            assert!(is_mandatory_tool_choice(&parse_json(&format!(r#"{{"tool_choice":{choice}}}"#)).unwrap()));
+        }
+        assert_eq!(encode("{}").unwrap(), encode(r#""auto""#).unwrap());
+        assert!(!is_mandatory_tool_choice(&parse_json(r#"{"tool_choice":{}}"#).unwrap()));
+    }
+
+    /// `python_number` against `repr(float(s))` of Python: numbers half-way between two shortest texts, random
+    /// ones and all sizes. DS41_PYTHON_FLOATS adds a file with a literal and Python's text per line.
+    #[test]
+    fn numbers_are_written_as_python_writes_them() {
+        let mut rows = String::from(
+            "268932996858768.125 268932996858768.12\n1125899906842624.125 1125899906842624.0\n\
+             1125899906842624.375 1125899906842624.5\n-4503599627370497.5 -4503599627370498.0\n\
+             4503599627370498.5 4503599627370498.0\n9007199254740993.0 9007199254740992.0\n\
+             0.0 0.0\n-0.0 -0.0\n1e15 1000000000000000.0\n1e16 1e+16\n12.50 12.5\n0.0001 0.0001\n0.00012 0.00012\n\
+             1.5e-5 1.5e-05\n5e-324 5e-324\n1.7976931348623157e308 1.7976931348623157e+308\n1e400 Infinity\n",
+        );
+        if let Ok(extra) = std::env::var("DS41_PYTHON_FLOATS") {
+            rows.push_str(&std::fs::read_to_string(extra).unwrap());
+        }
+        for row in rows.lines() {
+            let (literal, python) = row.split_once(' ').unwrap();
+            assert_eq!(python_number(literal), python, "{literal}");
+        }
     }
 
     #[test]
@@ -9924,6 +9979,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         .collect();
         let allow_cfg = parse_cli_args(&allow_args).expect("parse --allow-scaffold");
         assert!(allow_cfg.allow_scaffold);
+
+        // The built-in vocabulary has other token IDs than the model: only a test engine may use it.
+        assert!(!base_cfg.has_vocabulary() && allow_cfg.has_vocabulary());
+        let with_tokenizer: Vec<String> = base_args.iter().cloned().chain(["--tokenizer".into(), "t.json".into()]).collect();
+        assert!(parse_cli_args(&with_tokenizer).unwrap().has_vocabulary());
 
         // Real loaded mock engine ("ds41-fast-mock-v1") must be blocked unless --allow-scaffold is set.
         let lib = default_lib_path();
@@ -11125,6 +11185,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let got_req = read_full_http_request_rw(&mut srv, Duration::from_secs(2), 4096).unwrap();
         client_t.join().unwrap();
         assert!(got_req.ends_with(body), "got_req={got_req:?}");
+
+        // HTTP/1.0 has no interim answers.
+        let (mut srv10, mut cli10) = socket_pair();
+        cli10.write_all(b"POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n").unwrap();
+        let client10 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cli10.write_all(b"{}").unwrap();
+            let mut rest = Vec::new();
+            cli10.read_to_end(&mut rest).unwrap();
+            rest
+        });
+        assert!(read_full_http_request_rw(&mut srv10, Duration::from_secs(2), 4096).unwrap().ends_with("{}"));
+        drop(srv10);
+        assert_eq!(client10.join().unwrap(), b"");
 
         let (mut srv2, mut cli2) = socket_pair();
         cli2.write_all(
@@ -13062,6 +13136,39 @@ sys.stdout.buffer.write(out.tobytes())
         let ok_req = read_full_http_request(&mut std::io::Cursor::new(&dup_ok[..])).unwrap();
         assert_eq!(ok_req.split_once("\r\n\r\n").unwrap().1, "{}");
 
+        // The same bytes pass or fail however the network cuts them: at the size limit with more bytes behind the
+        // request, and with lines between chunks at and above their limits.
+        struct Pieces<'a>(&'a [u8], usize);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.min(self.0.len()).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let by_length = |body: usize| {
+            format!("POST / HTTP/1.1\r\nContent-Length: {body}\r\n\r\n{}MORE BYTES", "x".repeat(body))
+        };
+        let chunked = |size: String, trailer: String| {
+            format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n{{}}\r\n0\r\n{trailer}\r\n\r\n")
+        };
+        let head = by_length(10_000).find("\r\n\r\n").unwrap() + 4;
+        let ext = |line: usize| format!("2;{}", "e".repeat(line - 2));
+        for (wire, max, ok) in [
+            (by_length(10_000), head + 10_000, true),
+            (by_length(10_000), head + 9_999, false),
+            (chunked(ext(8192), "t: 1".to_string()), 1 << 20, true),
+            (chunked(ext(8193), "t: 1".to_string()), 1 << 20, false),
+            (chunked("2".to_string(), "t".repeat(16_384)), 1 << 20, true),
+            (chunked("2".to_string(), "t".repeat(16_385)), 1 << 20, false),
+        ] {
+            for piece in [1, 7, 1000, 8192] {
+                let got = read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(5), max);
+                assert_eq!(got.is_ok(), ok, "{} bytes in pieces of {piece}: {:?}", wire.len(), got.err());
+            }
+        }
+
         // 5. Chunked payload exceeding max_bytes rejected with PayloadTooLarge (413)
         let big_chunk = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n200\r\n";
         assert_eq!(
@@ -13680,6 +13787,11 @@ sys.stdout.buffer.write(out.tobytes())
     fn driver_reports_prefix_info_and_prefix_metrics_from_the_library() {
         let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
         assert!(eng.prefix_stats().is_some(), "mock exports ds41_engine_prefix_stats");
+        // Every redirect has a row: those without a counter of their own are what the total has left.
+        let rows = format_prefix_prometheus(&ffi::Ds41PrefixStats {
+            gate_redirects: 9, gate_not_prompt_end: 1, gate_provenance: 2, gate_cold_final_chunk: 3, ..Default::default()
+        });
+        assert!(rows.ends_with("reason=\"cold_final_chunk_class\"} 3\nds41_prefix_gate_redirects_total{reason=\"other\"} 3\n"), "{rows}");
         let driver = EngineDriver::with_coalesce_us(eng, 0);
         let mut params = parse_chat_req_params(
             &parse_json(r#"{"temperature":0,"max_tokens":2}"#).unwrap(),

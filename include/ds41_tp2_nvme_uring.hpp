@@ -284,9 +284,10 @@ enum class NvmeFaultCode : uint32_t {
     Aborted          = 12u,
 };
 
-// Bounded 30 s flushSq() backoff loop for EAGAIN/EBUSY transient submission stalls
+// Bounded 30 s flushSq() backoff loop for EAGAIN/EBUSY/EINTR transient submission stalls
 // (Credits: MiaAI-Lab 0048/0113, Ash Hart / TensorFold `espa_expert_stream`).
-// `submit_once(remaining, out_errno)` returns > 0 (SQEs consumed), 0 (stall), or < 0 with `out_errno`.
+// `submit_once(remaining, out_errno)` returns > 0 (SQEs consumed), 0 (the kernel sees no entry: a fault), or < 0 with
+// `out_errno`.
 template <typename SubmitOnceFn>
 inline bool flush_sq_bounded(
     uint32_t count,
@@ -315,10 +316,7 @@ inline bool flush_sq_bounded(
             retry_iter     = 0u;
             continue;
         }
-        if (rc < 0 && err == EINTR) {
-            continue;
-        }
-        if (rc < 0 && (err == EAGAIN || err == EBUSY)) {
+        if (rc < 0 && (err == EAGAIN || err == EBUSY || err == EINTR)) {
             if (steady_now_ns() >= deadline_ns) {
                 out_fault = NvmeFaultCode::Timeout;
                 return false;
@@ -1150,6 +1148,17 @@ public:
         std::vector<UringCqe>& out_cqes,
         NvmeFaultCode& out_fault
     ) = 0;
+
+    // The same with the end of the wait (steady_now_ns()) from the caller, for a read that waits more than once.
+    virtual bool wait_cqes_until(
+        uint64_t /*deadline_ns*/,
+        uint32_t want_count,
+        bool use_decode_spin,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) {
+        return wait_cqes(want_count, use_decode_spin, out_cqes, out_fault);
+    }
 
     // Non-blocking poll (0 syscalls on Linux) reaping any ready CQEs up to `max_count`.
     virtual bool poll_cqes(
@@ -1993,19 +2002,21 @@ public:
                     return false;
                 }
                 if (cqe_scratch_.empty()) {
+                    // Also before a wait that finds something at once: single bytes that keep coming must not put off
+                    // the end of the whole read again and again.
+                    if (steady_now_ns() >= deadline_ns) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::Timeout);
+                        return false;
+                    }
                     if (!lend_tail() &&
-                        !backend_->wait_cqes(1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
+                        !backend_->wait_cqes_until(deadline_ns, 1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
                         arb_guard.release_all();
                         last_io_ns_.store(steady_now_ns(), std::memory_order_release);
                         latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::Timeout);
                         return false;
                     }
                     if (cqe_scratch_.empty()) {
-                        if (steady_now_ns() >= deadline_ns) {
-                            arb_guard.release_all();
-                            latch_fault_locked(NvmeFaultCode::Timeout);
-                            return false;
-                        }
                         cpu_relax();
                         continue;
                     }

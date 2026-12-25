@@ -995,7 +995,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         } else if (!sync_decode_output_stream(tag, err_out)) return false;
         if (nvme_offload_active_ && nvme_offload_is_faulted()) {
             if (comm_.ring_fault_host != nullptr) {
-                __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+                ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
             }
             if (comm_.poison_ring) comm_.poison_ring();
             if (err_out) *err_out = "NVMe offload fault latched during forward_tokens (fail-closed)";
@@ -1747,6 +1747,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
             }
+            // A batch with more rows than the split path takes ran as a prefill sweep, so its reads end here as they do in the
+            // forward below. No read is open after any other batch.
+            if (!finish_tp2_prefill_reads(err_out)) return false;
 
             dspark_last_batch_m_ = M;
             for (int m = 0; m < M; ++m) {
@@ -4484,7 +4487,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             tp2_reject(kv_pool_.has_active_fork(), "fork_active");
             tp2_reject(kv_pool_.resume_redirect_armed(slot_ids[0]), "resume_redirect_armed");
             tp2_reject(!cfg_.run_embed || !ced_active || !sp_active, "ced_or_sp_inactive");
-            tp2_reject(glp_hc_fold_layer_active(19), "glp_fold_l19_active");
+            tp2_reject(glp_steers_range(0, kNumEncoderLayers), "glp_active"); // this pass has none of the GLP hooks
             tp2_reject(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");
             tp2_reject(d_pf_scratch_arena_ == nullptr || d_h4_a_ == nullptr || d_h4_b_ == nullptr ||
                        d_sub_out_ == nullptr || d_sub_out_bf16_ == nullptr ||
@@ -5034,7 +5037,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     return fail_tp2_lm();
                 }
                 if (nvme_offload_is_faulted()) {
-                    if (comm_.ring_fault_host) __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+                    if (comm_.ring_fault_host) ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
                     if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "TP=2 NVMe fault latched during TP=2 Layer-Major";
                     return fail_tp2_lm();
@@ -5619,7 +5622,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         }
         if (nvme_offload_active_ && nvme_offload_is_faulted()) {
             if (comm_.ring_fault_host != nullptr) {
-                __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+                ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
             }
             if (comm_.poison_ring) comm_.poison_ring();
             if (err_out) *err_out = "NVMe offload fault latched during forward_tokens_paired_32k (fail-closed)";

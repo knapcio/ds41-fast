@@ -1236,6 +1236,12 @@ __device__ __forceinline__ bool write_promotions_strided(
     return fits;
 }
 
+// Work queues: thread 0 writes the next task number to shared memory at the top of the loop. A task that ends early has no
+// barrier behind the read of its own number, so a slow thread could read the next one. The normal path ends in a barrier.
+__device__ __forceinline__ void sync_before_next_task(const uint32_t* work_ctr) {
+    if (work_ctr != nullptr) __syncthreads();
+}
+
 __device__ __forceinline__ void st_release_sys_ptr(const uint8_t** addr, const uint8_t* val) {
     ds41::tp2::abi_dev_st_release_sys_ptr(addr, val);
 }
@@ -2016,12 +2022,12 @@ void rt_tp2_split_w1w3_kernel(
         const int nb      = task - sub_idx * n_ntiles;
         const int ei      = (ei_map != nullptr) ? __ldg(ei_map + sub_idx) : sub_idx;
         const int n_tile  = nb * 32;
-        if (n_tile >= N) continue;
+        if (n_tile >= N) { detail::sync_before_next_task(work_ctr); continue; }
 
         const int p0    = expert_offs[ei];
         const int p1    = expert_offs[ei + 1];
         const int m_cnt = p1 - p0;
-        if (m_cnt <= 0) continue;
+        if (m_cnt <= 0) { detail::sync_before_next_task(work_ctr); continue; }
 
         const int e = active_exp[ei];
         const uint8_t*  w1_e = nullptr;
@@ -2042,6 +2048,7 @@ void rt_tp2_split_w1w3_kernel(
                     detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
                     detail::fence_acq_rel_sys();
                 }
+                detail::sync_before_next_task(work_ctr);
                 continue; // fail-closed guard
             }
             const ds41::tp2::Tp2SlotView slot = ds41::tp2::view_expert_slot(slot_base, blob_offs);
@@ -2063,6 +2070,7 @@ void rt_tp2_split_w1w3_kernel(
                     detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
                     detail::fence_acq_rel_sys();
                 }
+                detail::sync_before_next_task(work_ctr);
                 continue;
             }
         }
@@ -2304,12 +2312,12 @@ void rt_tp2_split_w1w3_m32_kernel(
         const int nb      = task - sub_idx * n_ntiles;
         const int ei      = (ei_map != nullptr) ? __ldg(ei_map + sub_idx) : sub_idx;
         const int n_tile  = nb * 32;
-        if (n_tile >= N) continue;
+        if (n_tile >= N) { detail::sync_before_next_task(work_ctr); continue; }
 
         const int p0    = expert_offs[ei];
         const int p1    = expert_offs[ei + 1];
         const int m_cnt = p1 - p0;
-        if (m_cnt <= 0) continue;
+        if (m_cnt <= 0) { detail::sync_before_next_task(work_ctr); continue; }
 
         const int e = active_exp[ei];
         const uint8_t* slot_base = DEV_PTR_TABLE
@@ -2320,6 +2328,7 @@ void rt_tp2_split_w1w3_m32_kernel(
                 detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
                 detail::fence_acq_rel_sys();
             }
+            detail::sync_before_next_task(work_ctr);
             continue;
         }
         const ds41::tp2::Tp2SlotView slot = ds41::tp2::view_expert_slot(slot_base, blob_offs);
@@ -2601,14 +2610,14 @@ __device__ __forceinline__ void tp2_split_w2_partials_impl(
         const int sub_idx    = task / n_ntiles;
         const int nt         = task - sub_idx * n_ntiles;
         const int n_cta_base = nt * N_CTA;
-        if (n_cta_base >= N) continue;
+        if (n_cta_base >= N) { detail::sync_before_next_task(work_ctr); continue; }
 
         const int ei    = (ei_map != nullptr) ? __ldg(ei_map + sub_idx) : sub_idx;
-        if (ei < 0) continue;
+        if (ei < 0) { detail::sync_before_next_task(work_ctr); continue; }
         const int p0    = expert_offs[ei];
         const int p1    = expert_offs[ei + 1];
         const int m_cnt = p1 - p0;
-        if (m_cnt <= 0) continue;
+        if (m_cnt <= 0) { detail::sync_before_next_task(work_ctr); continue; }
 
         const int e = active_exp[ei];
         const uint8_t*  w2_e = nullptr;
@@ -2625,6 +2634,7 @@ __device__ __forceinline__ void tp2_split_w2_partials_impl(
                     detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
                     detail::fence_acq_rel_sys();
                 }
+                detail::sync_before_next_task(work_ctr);
                 continue; // fail-closed guard
             }
             const ds41::tp2::Tp2SlotViewW2 slot = ds41::tp2::view_expert_slot_w2(slot_base, w2_slot_off, s2_slot_off, K_DIM);
@@ -2641,6 +2651,7 @@ __device__ __forceinline__ void tp2_split_w2_partials_impl(
                     detail::atomic_or_sys_u32(d_fault_out, kTp2FaultIoError);
                     detail::fence_acq_rel_sys();
                 }
+                detail::sync_before_next_task(work_ctr);
                 continue;
             }
         }

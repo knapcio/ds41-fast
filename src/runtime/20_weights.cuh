@@ -1269,7 +1269,19 @@ bool Ds41ModelWeights::bind_from_pack(
             const std::string ep = p + "engram.";
             (void)bind_dense(loader, ep + "q_weight", lw.engram.q_weight, false, nullptr);
             (void)bind_dense(loader, ep + "k_weight", lw.engram.k_weight, false, nullptr);
-            (void)decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, nullptr);
+            // False only for damaged tensors, not for missing ones.
+            if (!decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, err_out)) return false;
+            // Every rank reads the rows it needs by their global number.
+            if (lw.engram.wkv.valid() && static_cast<int64_t>(lw.engram.wkv.rows) != kEngramKvOutDim) {
+                if (err_out) *err_out = ep + "wkv has only some of its rows, pack again without --shard-engram-wkv";
+                return false;
+            }
+            // The kernels take the sizes from the model, so they would read past the end of a smaller scale tensor.
+            if (lw.engram.wkv.valid() &&
+                (static_cast<int64_t>(lw.engram.wkv.cols) != kEngramFlatDim || !lw.engram.wkv.fp8_block32_valid)) {
+                if (err_out) *err_out = ep + "wkv or its scale has the wrong shape, pack again";
+                return false;
+            }
             if (env_engram_gate_fast() && lw.engram.q_weight.valid() && lw.engram.k_weight.valid() &&
                 !build_engram_weight_product(lw.engram, err_out)) {
                 return false;

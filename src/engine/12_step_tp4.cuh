@@ -2275,9 +2275,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // fair round-robin microbatching so every admitted request keeps its full independent proposal
     // depth (neural + dynamic K + wide-copy/stoch-SAM) and full blk>=5 DSpark context.
     if (any_exact_bv_elig) {
-        const int bv_vlim = std::min(
+        int bv_vlim = std::min(
             engine->max_prefill_chunk,
             std::min(engine->decode_max_m, engine->tp4_runtime.logits_buf_rows()));
+        if (nvme_offload_active_locked(engine)) { // the rows of the split decode path (the governor below is off)
+            bv_vlim = std::min(bv_vlim, std::max(1, static_cast<int>(engine->tp4_runtime.tp2_split_decode_row_limit())));
+        }
         int bv_neural_k = std::min(engine->spec_k, ds41::runtime::kMaxSpecK);
         if (engine->draft_dyn_enabled && engine->spec_k >= 5 && engine->draft_max_k > bv_neural_k) {
             bv_neural_k = std::min(engine->draft_max_k, ds41::runtime::kMaxSpecK);
@@ -2313,7 +2316,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 scales_heterogeneous ? prop_keys : nullptr,
                 elig_ids.size(),
                 static_cast<size_t>(bv_cap),
-                engine->exact_bv_rr_cursor,
+                engine->exact_bv_rr_cursor[step_decode_glp ? 1 : 0],
                 bv_window);
             elig_ids.assign(bv_window, bv_window + chosen);
             active_decode = static_cast<int>(chosen);
@@ -2321,7 +2324,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     }
     // TP=2 Stage A Dynamic-K Governor: deterministically caps draft depth K and enforces
     // single-pass cache capacity (M * 6 <= min_layer_cap) via round-robin sub-pass slicing.
-    const bool tp2_gov_step = nvme_offload_active_locked(engine) && engine->tp2_dynamic_k_active;
+    // Not for exact Block/Token verification (opt-in): there the text of a seed depends on the draft depth, so neither the
+    // other requests nor the cache misses may change it.
+    const bool tp2_gov_step = nvme_offload_active_locked(engine) && engine->tp2_dynamic_k_active && !any_exact_bv_elig;
     ds41::tp2::DynamicKDecision tp2_k_dec{};
     bool tp2_force_k0 = false;
     if (tp2_gov_step && active_decode > 0) {
@@ -2339,7 +2344,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             tp2_split_rows);
         if (tp2_k_dec.needs_scratch_subpass && tp2_k_dec.max_reqs_per_pass > 0u &&
             static_cast<uint32_t>(active_decode) > tp2_k_dec.max_reqs_per_pass) {
-            slice_nvme_offload_subpass_batch(elig_ids, tp2_k_dec.max_reqs_per_pass, engine->tp2_subpass_rr_cursor);
+            slice_nvme_offload_subpass_batch(elig_ids, tp2_k_dec.max_reqs_per_pass, engine->tp2_subpass_rr_cursor[step_decode_glp ? 1 : 0]);
             active_decode = static_cast<int>(elig_ids.size());
             tp2_k_dec = plan_nvme_offload_dynamic_k_step(
                 engine->tp2_dynamic_k,
@@ -2679,7 +2684,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // DS41_SPEC_TRACE (test only): one line per step of a lone request. In root mode every step drafts
         // `trace_root` tokens and verifies none of them.
         const bool trace_step = engine->spec_trace.on() && elig_ids.size() == 1u;
-        const int trace_root = trace_step ? engine->spec_trace.root_depth(elig_ids[0]) : 0;
+        const int trace_root = trace_step && !any_exact_bv_elig ? engine->spec_trace.root_depth(elig_ids[0]) : 0;
         ds41::spec_trace::Step trace{};
         if (trace_step) {
             const auto& rq = engine->reqs.at(elig_ids[0]);
@@ -3083,7 +3088,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         max_k_pos,
                         max_k_gen,
                         ds41::pld::PldResult::kMaxDraft,
-                        std::max<int>(0, draft_room)
+                        is_tp2_probe(sds) ? k_slot : std::max<int>(0, draft_room)
                     });
                     int pld_cap = std::min(k_slot, pld_room);
                     if (pld_cap > 0) {
@@ -3120,10 +3125,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             // Task C1 + Pass 15B/15M/19A AdaptiveWideCopyPolicy: Query zero-cost CopyPredictionDrafter BEFORE neural drafter!
             if (!pld_c1_attempted && k_slot > 0 && engine->copy_draft_enabled && allow_copy_slot) {
-                const int wide_query_cap = (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
+                const int wide_query_cap = is_tp2_probe(sds) ? k_slot
+                    : (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
                     ? std::min(std::min(max_k_pos, max_k_gen),
                                std::min(ds41::runtime::kMaxSpecK, draft_room))
-                    : (adapt_wide_step && !is_tp2_probe(sds)
+                    : (adapt_wide_step
                         ? std::min(std::min(max_k_pos, max_k_gen),
                                    adapt::copy_cap(k_slot, verify_limit, total_verify_rows, rows_reserved))
                         : k_slot);
@@ -3446,6 +3452,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool can_try_spec_fork = [&]() -> bool {
                 if (!engine->spec_fork_enabled || !use_spec_dspark || use_spec_eagle3) return false;
                 if (dec_slots.size() != 1u || neural_slot_ids.size() != 1u) return false;
+                if (is_tp2_probe(dec_slots[0])) return false; // a fork adds rows
                 const int min_fork_k = routing_step ? 1 : 2;
                 if (dec_slots[0].k_slot < min_fork_k || max_k_neural < min_fork_k) return false;
                 if (engine->cfg.max_slots < 2u) return false;
@@ -3819,10 +3826,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                     if (!reused) {
                         if (engine->tp4_runtime.c1_pipeline()) engine->engram_store.finish_draft_prefetch();
-                        engine->tp4_runtime.prepare_dspark_stream_mailbox(B_sp, max_k_neural);
+                        const auto* mailbox = engine->tp4_runtime.prepare_dspark_stream_mailbox(B_sp, max_k_neural);
                         engine->engram_store.start_draft_prefetch(
                             neural_slot_ids.data(), neural_in_tokens.data(), neural_anchor_pos.data(),
-                            B_sp, max_k_neural, engine->tp4_runtime.dspark_stream_mailbox());
+                            B_sp, max_k_neural, mailbox);
                     }
                     if (!reused && engine->cluster.is_active()) {
                         auto tb = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -6321,8 +6328,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (grammar_inc_check && accepted_primary > accepted_drafts) {
                     accepted_primary = accepted_drafts;
-                    cut_hit = 0;
                 }
+                // The draft of the cut row counts only if the request got as far as its token.
+                if (emitted <= accepted_primary) cut_hit = 0;
                 const int32_t hits = accepted_primary + cut_hit;
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
                 // `win_fork_kv_len = emitted - (accepted_primary + 1)` (0 if EOS/max_tokens hit on or before alt_0!).
@@ -6464,8 +6472,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (sds.k_slot > 0) {
                     if (emitted > 0 && !quarantined) {
-                        const uint32_t k_s = static_cast<uint32_t>(k_checked);
                         const uint32_t acc_s = static_cast<uint32_t>(std::clamp<int32_t>(accepted_drafts + cut_hit, 0, k_checked));
+                        // A request that ends on an accepted draft has not rejected the ones behind it.
+                        const bool ended_on_draft = req_done && emitted == accepted_drafts;
+                        const uint32_t k_s = ended_on_draft ? acc_s : static_cast<uint32_t>(k_checked);
                         tp2_step_prop_sum += k_s;
                         tp2_step_acc_sum += acc_s;
                         ++tp2_step_spec_reqs;

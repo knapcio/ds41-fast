@@ -889,6 +889,23 @@ $(BUILD)/test_ring4_hardening_host: $(RING4_HARDENING_DEPS) $(BUILD)/host/src/gp
 	$(CXX) $(CXXFLAGS) $(RING4_HARDENING_INC) -pthread $< $(BUILD)/host/src/gpu_direct_ring.o -o $@
 
 test-host: $(BUILD)/test_ring4_hardening_host
+# Greeting, barrier and startup agreement of ClusterMesh, over loopback sockets.
+$(BUILD)/gen/startup_mesh_methods.inc: src/engine/06_cluster_mesh.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ \
+		'bool startup_recv(' \
+		'bool startup_send(' \
+		'bool connect_control_sockets(' \
+		'bool control_ready_barrier()' \
+		'bool agree_on_smallest(' \
+		'bool exchange_and_verify_startup_agreement('
+
+STARTUP_SOCKETS_DEPS := tests/test_startup_sockets_host.cpp $(BUILD)/gen/startup_mesh_methods.inc src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh include/ds41_startup_agree.hpp include/ds41_mesh3.hpp include/ds41_config.h
+
+$(BUILD)/test_startup_sockets_host: $(STARTUP_SOCKETS_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
+
+test-host: $(BUILD)/test_startup_sockets_host
 # DS41_ROCE_PREFILL_CTRL and DS41_PREFILL_MULTI_PAIR_CMD. The test runs the control-channel code of the engine, cut out of the CUDA unit.
 $(BUILD)/gen/prefill_ctrl_%.inc: src/engine/06_cluster_mesh.cuh tests/cut_ctrl_mesh.awk
 	@mkdir -p $(BUILD)/gen
@@ -1287,6 +1304,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_wfet_gumbel_host
 	./$(BUILD)/test_sparknet_config_host
 	./$(BUILD)/test_ring4_hardening_host
+	./$(BUILD)/test_startup_sockets_host
 	./$(BUILD)/test_prefill_ctrl_host
 	./$(BUILD)/test_ring_fault_latch_host
 	./$(BUILD)/test_scratch_arena_host
@@ -1373,6 +1391,8 @@ $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp inc
 
 $(ASAN_BUILD)/test_ring4_hardening_host: $(RING4_HARDENING_DEPS) $(ASAN_BUILD)/host/src/gpu_direct_ring.o | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $(RING4_HARDENING_INC) -pthread $< $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
+$(ASAN_BUILD)/test_startup_sockets_host: $(STARTUP_SOCKETS_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
 $(ASAN_BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
 $(ASAN_BUILD)/test_ring_fault_latch_host: $(RING_FAULT_LATCH_HOST_DEPS) | $(ASAN_BUILD)
@@ -1658,6 +1678,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_shipped_defaults_host \
 	$(ASAN_BUILD)/test_sparknet_config_host \
 	$(ASAN_BUILD)/test_ring4_hardening_host \
+	$(ASAN_BUILD)/test_startup_sockets_host \
 	$(ASAN_BUILD)/test_prefill_ctrl_host \
 	$(ASAN_BUILD)/test_ring_fault_latch_host \
 	$(ASAN_BUILD)/test_scratch_arena_host \

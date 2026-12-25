@@ -61,6 +61,8 @@ ds41_cert_int8_head_rank0.bin cert_int8_manifest.json      engram_hash_meta_1214
 pack_manifest.json            tokenizer.json
 ```
 
+If you copied the pack from another machine, compare the checksums (`sha256sum`) of both copies once. The start checks the header and the table of `rank0.experts.bin`, but not the weights in it, because reading the whole file would take too long. `DS41_VERIFY_EXPERTS_SHA256=1` checks them too, see [tuning](tuning.md).
+
 Optional: this checks the free memory, a kernel memory setting and the headers of the pack files. `--expected-mtu 1500` is there because the script otherwise expects the MTU of a Spark cluster.
 
 ```bash
@@ -187,7 +189,8 @@ Measured on 2026-12-25 on one DGX Spark with v0.19.0: default settings, CUDA 13.
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) test | Result |
 | :--- | :--- |
 | Decode, 8 streams together | 25.7&nbsp;tok/s |
-| Cold prefill, 32K / 128K | 6,101 / 4,928&nbsp;tok/s |
+| Cold prefill, 32K / 128K, tokens / TTFT | 4,226 / 4,523&nbsp;tok/s |
+| The same, net of the 2.38&nbsp;s for a very short prompt ([how](benchmarks.md#how-sparkdash-measures)) | 6,101 / 4,928&nbsp;tok/s |
 
 The first requests after a start are slower, because the experts they need are not in RAM yet. Send a few prompts before you measure.
 

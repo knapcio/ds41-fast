@@ -432,16 +432,17 @@ void test_suite_2_arbiter_and_defensive_storage() {
             submitted, fault);
         W2_CHECK(ok && submitted == 16u && fault == NvmeFaultCode::None && calls == 5u);
 
-        // Persistent EAGAIN hits bounded timeout cleanly with NvmeFaultCode::Timeout!
-        submitted = 0u;
-        const bool ok_to = flush_sq_bounded(
-            8u, 15u,
-            [](uint32_t, int& err_out) noexcept -> int {
-                err_out = EAGAIN;
-                return -1;
-            },
-            submitted, fault);
-        W2_CHECK(!ok_to && submitted == 0u && fault == NvmeFaultCode::Timeout);
+        // Persistent EAGAIN hits bounded timeout cleanly with NvmeFaultCode::Timeout! So do signals that never stop.
+        for (const int persistent : {EAGAIN, EINTR}) {
+            const bool ok_to = flush_sq_bounded(
+                8u, 15u,
+                [persistent](uint32_t, int& err_out) noexcept -> int {
+                    err_out = persistent;
+                    return -1;
+                },
+                submitted, fault);
+            W2_CHECK(!ok_to && submitted == 0u && fault == NvmeFaultCode::Timeout);
+        }
 
         // max_sqe_bytes = 0x7FFFF000u guard
         static_assert(kMaxSqeBytes == 0x7FFFF000u);

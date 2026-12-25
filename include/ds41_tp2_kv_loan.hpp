@@ -109,7 +109,7 @@ struct KvLoanConfig {
         if (const char* mf = std::getenv("DS41_MIN_FREE_MIB")) {
             char* end = nullptr;
             unsigned long long v = std::strtoull(mf, &end, 10);
-            if (end != mf && (!end || *end == '\0')) {
+            if (end != mf && (!end || *end == '\0') && v <= 0xFFFFFFFFULL) { // "-1" parses as 2^64 - 1
                 c.configured_min_free_mib = static_cast<uint64_t>(v);
             }
         }

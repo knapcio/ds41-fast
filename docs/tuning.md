@@ -240,7 +240,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP2_COLD_SHIELD` | `0` | opt-in | One or two nodes, NVMe expert offload, one stream: `1` stops computing the last draft rows inside a layer when they need experts from NVMe and are unlikely to be reached. Tokens stay the same. Works with greedy and the default `DS41_SPEC_VERIFY_MODE=gumbel`; other verify modes ignore it. Off because it saves reads but did not make decoding faster on code, prose or structured text. Two nodes: same value on both. Three and four nodes ignore it |
 | `DS41_TP2_COLD_SHIELD_TAU` | `0.32` | value | Lowest chance of being reached that is worth one NVMe expert read in the first layer. It falls to 41.5% of the value in the last layer. Higher cuts more, `0` never cuts. Two nodes: same value on both |
 | `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
-| `DS41_VERIFY_EXPERTS_SHA256` | `0` | test only | Boot SHA-256 verification of all experts in the TP2 `DS41EXPB` file |
+| `DS41_VERIFY_EXPERTS_SHA256` | `0` | test only | `1` checks every expert in `rank<r>.experts.bin` against its SHA-256 at the start. One and two nodes. Reads the whole file with one thread, 278 GB on one node and 139 GB per node on two, which is about 45 minutes on one node at the 0.1 GB/s of a laptop core (not measured on a Spark). The normal start checks only the header and the table of this file, not the weights |
 | `DS41_VISION_CACHE_VERIFY` | `0` | test only | Re-encodes cached images |
 | `DS41_ENGRAM_STALL_LOG` | `0` | test only | One log line per rank for each of the first 50 decode steps of a response |
 | `DS41_ALLOW_NO_ENGRAM` | `0` | test only | Starts without Engram data |
@@ -338,7 +338,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_NVME_KV_DELAY_MS` | `60000` | How long a parked conversation must be unused before it is stored. |
 | `DS41_NVME_KV_MIN_TOKENS` / `DS41_NVME_KV_MIN_SAVE` | `8192` / `4096` | Shortest conversation stored, and the fewest prefill rows a restore must save. |
 | `DS41_NVME_KV_WRITE_MBPS` / `DS41_NVME_KV_BUSY_WRITE_MBPS` | `1000` / `64` | Write rate per rank while the engine is idle and while it works (shared with the Engram reads; `0` pauses). With experts on the NVMe (one and two nodes) storing also waits while a decode step runs, and goes on afterwards. |
-| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). Time a clean shutdown may spend storing conversations. |
+| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). If the drive still owes a read then, on any node, nothing is restored until the next start. Time a clean shutdown may spend storing conversations. |
 | `DS41_NVME_KV_TTL_HOURS` | `168` | Stored conversations are erased this long after their last use (7 days). Every restore or cache hit restarts the time. Fractions are allowed; `0` = no limit. Rank 0 decides. |
 | `DS41_NVME_KV_VERIFY` | `0` | Set `1` to read restored pages back from the GPU and check them again (validation). |
 
@@ -434,8 +434,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_PLD_MIN_TOKENS` | `3` | Minimum continuation tokens (`1..8`, default `3`) required for a partial PLD hit. |
 | `DS41_C1_PLD_MAX_K` | `8` with two nodes, else `0` | Most tokens per step of a long copy (`5..8`). It applies when the last 16 or more tokens repeat earlier text and every token of the last copy held. `0` keeps the depth of the drafter, which stays at 5 while text is copied; one, three and four nodes do that. The gain is for answers that copy text: a source file returned with small changes was 16% faster on two nodes at temperature 0 and 14% faster at temperature 1. On one node it was 4% faster and JSON records 2% slower. It acts at every temperature where `DS41_C1_PLD` copies. The output does not change |
 | `DS41_C1_SPEC_STATS` | `0` | Diagnostic only (`1`): records rank-0 `C=1` adaptive-depth and PLD telemetry (verify `M` and `K` histograms, acceptance rates, PLD hit/miss/bypass counts and lookup latency) and logs `[ds41_c1_spec_stats]` periodically and on shutdown. Keep `0` in production. |
-| `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
-| `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
+| `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`, up to `40` on one node and `20` on two). |
+| `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`, up to `40` on one node and `20` on two). |
 | `DS41_C1_TREE_V2_CLOSED_LOOP` | `1` | Enable per-request closed-loop renewal hurdle when `DS41_C1_TREE_COST_V2=1` (`0` uses static `DS41_C1_ROUTING_HURDLE_TPS`). |
 | `DS41_C1_TREE_V2_RENEWAL_ALPHA` | `1.00` | Renewal-rate hurdle multiplier when `DS41_C1_TREE_COST_V2=1` (`0.50..1.25`). |
 | `DS41_C1_TREE_V2_BIAS_CORRECT` | `1` | Enable causal optimism-ratio bias correction on the closed-loop hurdle (`0`/`1`). |
@@ -482,7 +482,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_PREFILL_CHUNK` | `16384` | Maximum prefill superbatch chunk size (automatically clamped to `8192` if `MemAvailable` is tight). |
+| `DS41_PREFILL_CHUNK` | `16384` | Maximum prefill superbatch chunk size (automatically clamped to `8192` on all nodes if `MemAvailable` is tight on one). |
 | `DS41_TP2_PREFILL_BANK0_PRESTREAM` | `0` | One and two nodes, NVMe expert offload: prefill reads only the missing experts that a chunk uses. `1` reads all missing experts of layers 0 to 36 for chunks of 1,024 tokens or more, before it is known which ones the chunk needs. That measured slower. Same value on both nodes, same output bits. |
 | `DS41_PREFILL_STREAM` | `1` | One and two nodes, NVMe expert offload: the two prefill banks are one pool of slots with its own reader thread. The drive keeps reading while the GPU computes, first what the layer needs, then what the next layer will probably need. `0` reads bank by bank, with the same output bits, and so does a server with fewer than four slots. With the stream, `DS41_TP2_PREFILL_BANK0_PRESTREAM` has no effect |
 | `DS41_PREFILL_STREAM_GUESS` | `1` | With the stream: reads an expert ahead once the router of the next layer, on a sample of up to 4,096 rows, sends that many of them to it. `0` reads only what is certain |

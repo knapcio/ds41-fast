@@ -503,6 +503,13 @@ static void test_source_wiring_contracts() {
     CHECK(m26.find("DS41_TP2_PREFILL_1SWEEP") != std::string::npos);
     CHECK(m26.find("plan_tp2_prefill_w2_tiles(") != std::string::npos);
     CHECK(m26.find("launch_tp2_prefill_w2_tile_slots(") != std::string::npos);
+    // The stash copies the W2 tail and S2 as one run of bytes. A compact slot keeps S2 in front of W2.
+    for (const int ir : {1152, 2304}) {
+        const auto raw = ds41::tp::make_offload_blob_offsets(ir, 5120);
+        CHECK(raw.off_s2 == raw.off_w2 + 5120ull * static_cast<size_t>(ir / 2));
+        CHECK(ds41::tp::compact_slot_layout(raw).off_s2 < ds41::tp::compact_slot_layout(raw).off_w2);
+    }
+    CHECK(m26.find("enable_1sweep && !tp2_pool_backing_.blob_compact()") != std::string::npos);
 
     CHECK(ps.find("live_bytes_bound_overlap(") != std::string::npos);
     CHECK(ps.find("active_decode_chunk_cap = 16384;") != std::string::npos);

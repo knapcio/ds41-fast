@@ -74,7 +74,7 @@ struct Ds41Tp4Runtime::SharePart {
         // Without a sharded prefill the streams wait in d_h4_b_ for the experts, with it in d_h4_a_.
         const bool h4b = r.share_owns_h4b(rows);
         f(r.d_h4_a_, h4b ? 0u : n * kHcMult * h * bf16);
-        if (h4b) f(r.d_h4_b_, n * kHcMult * h * bf16);
+        f(r.d_h4_b_, h4b ? n * kHcMult * h * bf16 : 0u); // always an entry: borrow() expects the same number for every part
         f(r.d_sub_out_bf16_, h4b ? 0u : sp * h * bf16);
         f(r.d_sub_out_, n * h * f32); // shared expert, then the sum of the routed ones
         f(r.d_shared_out_, 0u);
@@ -238,6 +238,8 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
              !comm_.w2_direct_mr_enabled || d_sub_out_band_bf16_ == nullptr || d_sub_out_bf16_ == nullptr)) {
             return "mHC path";
         }
+        // The two halves of the mHC scratch need the padded rows, or a layer keeps its streams in d_h4_b_ after all.
+        if (!share_owns_h4b(p.M) && sp_pad(p.M) > cfg_.max_batch_tokens) return "padded rows of a shard";
     }
     return rows > tp2_sweep_max_rows() ? "too many rows" : nullptr;
 }
