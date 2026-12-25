@@ -630,7 +630,8 @@ public:
     // has waited for all decode requests. `copy(dst_slot)` queues the copy on the stream that runs the sweep,
     // so work that is queued earlier still reads the replaced expert and later work reads the new one.
     // A failure leaves the slot undefined and latches a fault.
-    // `used`: see Tp2LayerDirectory::apply_post_prefill_entry.
+    // `used` = false: nobody asked for the expert (DS41_TP2_IDLE_LOAD). It is the first to leave again, and a failure
+    // latches nothing: the caller waits for the stream and calls drop_idle_experts().
     template <typename CopyFn>
     bool admit_prefill_expert(const PrefillAdmitEntry& entry, CopyFn&& copy, bool used = true) {
         std::lock_guard<std::mutex> lk(io_mu_);
@@ -644,7 +645,7 @@ public:
             if (slot_table_) slot_table_->clear_entry(entry.layer, victim);
         }
         if (!copy(dst)) {
-            latch_proxy_fault_locked(NvmeFaultCode::Aborted);
+            if (used) latch_proxy_fault_locked(NvmeFaultCode::Aborted);
             return false;
         }
         split_table_->publish_hot(entry.layer, entry.expert_id, dst, entry.ram_slot);
@@ -652,6 +653,20 @@ public:
         abi_host_to_gpu_dma_fence();
         ++stats_.prefill_seeded;
         return true;
+    }
+
+    // Empties the slots of those `entries` that admit_prefill_expert(used = false) has taken, also after a failed copy.
+    // The caller has waited for every stream and all decode requests.
+    void drop_idle_experts(const std::vector<PrefillAdmitEntry>& entries) noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || !split_table_) return;
+        for (const auto& e : entries) {
+            if (e.layer >= kNumLayers || !cache_->layer_mut(e.layer).drop_post_prefill_entry(e)) continue;
+            split_table_->clear_hot(e.layer, e.expert_id);
+            if (slot_table_) slot_table_->clear_entry(e.layer, e.expert_id);
+        }
+        cache_->count_residents(); // empty slots can lower the row limit of the split path
+        abi_host_to_gpu_dma_fence();
     }
 
     // Lends the last resident slots of some layers as plain memory (ds41_tp1_layer_major.hpp), all or nothing. The

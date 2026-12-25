@@ -1368,6 +1368,21 @@ public:
         return true;
     }
 
+    // The bytes of an admitted expert did not arrive. Its slot is empty, and the expert that was there stays out.
+    bool drop_post_prefill_entry(const PrefillAdmitEntry& entry) noexcept {
+        if (has_pending_ || entry.layer != layer_idx_ || entry.expert_id >= kNumExperts || entry.ram_slot < 0 ||
+            slot_of_[entry.expert_id] != entry.ram_slot) {
+            return false;
+        }
+        const uint32_t s = static_cast<uint32_t>(entry.ram_slot);
+        slot_of_[entry.expert_id] = kNotResident;
+        eid_of_slot_[s] = kInvalidExpert;
+        last_used_[s]   = 0ULL;
+        last_step_[s]   = 0ULL;
+        lfu_score_[s]   = 0u;
+        return true;
+    }
+
     uint64_t state_digest_u64() const {
         uint64_t h = detail::kFnvOffset;
         h = detail::fnv_mix_u32(h, layer_idx_);

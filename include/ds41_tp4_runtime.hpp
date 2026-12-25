@@ -5543,7 +5543,7 @@ private:
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
     bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
-                         std::string* err_out, bool used = true);
+                         std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
         int M,
@@ -5732,6 +5732,7 @@ private:
     ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh
     uint64_t tp2_idle_loaded_            = 0ULL;
     uint64_t tp2_idle_pauses_            = 0ULL;
+    uint32_t tp2_idle_bad_               = 0u;   // the GPU found a bad expert in the last piece
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
     ds41::tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     int      tp2_experts_fd_          = -1;
