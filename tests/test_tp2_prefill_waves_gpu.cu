@@ -644,11 +644,13 @@ void time_one_w2(Rig& rig, Chunk& c, const char* route) {
     rig.w2_tiles = 0;
 }
 
-int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks) {
+// `joined_only`: without the sweeps of all chunks that have a launch per chunk.
+int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks, bool joined_only = false) {
     const auto on = residents(252, 6);
     std::vector<std::vector<float>> solo;
+    rig.one_fence = true;
     for (Chunk* c : chunks) {
-        rig.sweep({c}, on, true, false);
+        rig.sweep({c}, on, c->M() >= tma::kMinRowsFloor, false); // the runtime takes the scalar kernels below
         solo.push_back(c->out.get());
     }
     int checks = 0;
@@ -658,6 +660,7 @@ int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks) {
         }
     };
     for (const int way : {0, 1, 2}) { // P43A, pipelined, scalar
+        if (joined_only) break;
         rig.pipe = way == 1;
         rig.sweep(chunks, on, way != 2, false);
         same(way == 0 ? "" : way == 1 ? ", pipe" : ", scalar");
@@ -778,6 +781,7 @@ int main(int argc, char** argv) {
     CHECK_CUDA(w::init_prefill_w1w3_pipe_kernel_attributes(kI));
     using namespace ds41::runtime;
     CHECK_CUDA(init_tp2_wave_w2(kI));
+    CHECK_CUDA(init_tp2_join_kernels(kI));
     for (const cudaError_t e : { // the bands of banded_w2()
              cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, false, false, kI>),
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536),
@@ -792,7 +796,7 @@ int main(int argc, char** argv) {
     }
     const Slots slots;
     const int short_rows[2] = {std::min(g_max_m, 700), 129};
-    Rig rig(slots, g_max_m, g_max_m + std::max(g_max_m, short_rows[0] + short_rows[1]));
+    Rig rig(slots, g_max_m, 4 * g_max_m);
     int checks = 0;
     unsigned seed = 1100;
     for (const int m : rows) {
@@ -820,6 +824,13 @@ int main(int argc, char** argv) {
         Chunk p(zipf(m0, 1.2, ++seed), ++seed), q(zipf(m0 + 1, 0.8, ++seed), ++seed), r(hot_six(m0, 7), ++seed),
               t(sample_weights(m0, std::vector<double>(kE, 1.0), ++seed), ++seed);
         checks += several_chunks(rig, {&p, &q, &r, &t});
+    }
+    // Four full chunks, the largest sweep of one node, and three with the shortest rest that goes along.
+    {
+        Chunk c(sample_weights(g_max_m, std::vector<double>(kE, 1.0), ++seed), ++seed), d(zipf(g_max_m, 0.9, ++seed), ++seed);
+        Chunk two(zipf(2, 1.0, ++seed), ++seed);
+        checks += several_chunks(rig, {&a, &b, &c, &d}, /*joined_only=*/true);
+        checks += several_chunks(rig, {&a, &c, &d, &two}, /*joined_only=*/true);
     }
     std::printf("PASS test_tp2_prefill_waves_gpu, width %d: %d comparisons, 0 ULP\n", kI, checks);
     return 0;
