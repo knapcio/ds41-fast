@@ -105,7 +105,7 @@ WORLD_ALLOWED = (
     ("33_verify.cuh", "(W == 1 ||", 2, SINGLE_RANK),
     ("37_early_work.cuh", "(weights_->world_size() == 1 || comm_.is_graph_capturable);", 1, SINGLE_RANK),
     ("06_cluster_mesh.cuh", "if (world_size == 3", 5, "cabling and handshake of the triangle"),
-    ("07_engram_store.cuh", "world_size == 3", 2, "Engram owner map of three/two ranks"),
+    ("07_engram_store.cuh", "world_size == 3", 1, "log line: heads per rank in a balanced Engram table"),
     ("12_step_tp4.cuh", "engine->cfg.world_size == 1u", 3, SINGLE_RANK),
     ("14_c_api.cuh", "cfg->world_size == 3u", 2, "experimental notice and ring3 revision in the digest"),
     ("14_c_api.cuh", "cfg->world_size == 2u", 1, "ring2 wire revision and quad-rail flag in the digest"),
@@ -310,7 +310,8 @@ WIRING = (
     (MESH, "ds41::comm::ring3_parse_verbs(verbs_csv, tp3_switched, ring3_cabling, verbs_err)", 1),
     (MESH, "ds41::comm::ring3_cable(ring3_cabling, rank, peer_r)", 1),
     (MESH, ": tp3_switched       ? CtrlTransport::Tp3Switched : CtrlTransport::Roce;", 1),
-    (MESH, "expected_magic = ctrl_handshake_magic(transport);", 2),
+    (MESH, "expected_magic = ctrl_handshake_magic(transport);", 1),
+    (MESH, "same_settings(", 2),  # the greeting of a worker, and the answer of rank 0
 )
 
 

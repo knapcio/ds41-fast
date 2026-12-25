@@ -60,6 +60,10 @@ void test_env_digest_and_budget() {
     CHECK(tp4_16k == 2u * 4096u * 24u * 264u, "unexpected TP4 16K raw bytes: %zu", tp4_16k);
     CHECK(extra_pinned_raw_bytes(16384, 1) == 0u, "non-SP world=1 must return 0");
     CHECK(extra_pinned_raw_bytes(0, 4) == 0u, "M=0 must return 0");
+    // What DS41_SCRATCH_FIT leaves out at startup: two buffers per layer of one rank, three of half the size on two ranks.
+    CHECK(offload_spare_mib(16384, 1) == 396u && offload_spare_mib(16384, 2) == 297u, "spare Engram memory of 16K chunks");
+    CHECK(offload_spare_mib(8192, 1) == 198u && offload_spare_mib(0, 1) == 0u, "spare Engram memory follows the chunk");
+    CHECK(offload_spare_mib(16384, 3) == 0u && offload_spare_mib(16384, 4) == 0u, "nothing is spare without offload");
 
     CHECK(can_enable_eager_c1(true, true, 4, 16384, 16384), "valid TP4 pair must be eligible");
     CHECK(can_enable_eager_c1(true, true, 3, 16384, 12288), "valid TP3 pair must be eligible");

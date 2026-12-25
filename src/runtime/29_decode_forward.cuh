@@ -433,7 +433,7 @@ void Ds41Tp4Runtime::log_new_faults() noexcept {
 
 #ifdef DS41_TEST_POISON
 void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
-    const size_t m = static_cast<size_t>(tp2_ws_owner_.lent ? std::min(ds41::tp2_ws::kHeadRows, cfg_.max_batch_tokens) : cfg_.max_batch_tokens);
+    const size_t m = static_cast<size_t>(tp2_ws_owner_.lent ? std::min(tp2_ws_owner_.head_rows, cfg_.max_batch_tokens) : cfg_.max_batch_tokens);
     auto nan_fill = [&](void* p, size_t bytes) { if (p) (void)cudaMemsetAsync(p, 0xFF, bytes, stream_); };
     nan_fill(d_comp_latent_, m * kHeadDim * sizeof(__nv_bfloat16));
     nan_fill(d_comp_ckv_, m * kHeadDim * sizeof(float));
@@ -540,8 +540,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in forward_tokens";
         return false;
     }
-    // Split prefill places the parts of the ranks by the capacity of a buffer, so it needs all of it whatever M is.
-    const int ws_rows = sp_prefill_eligible_for_rows(M) ? ds41::tp2_ws::kAllRows : M;
+    const int ws_rows = ds41::tp2_ws::claim_rows(M, sp_prefill_eligible_for_rows(M),
+                                                 prefill_slice_cuts_ != nullptr && *prefill_slice_cuts_ != 0u);
     if (!tp2_ws_claim(ws_rows, err_out)) return false;
     const Tp2WsPass ws_pass(*this, ws_rows);
     // Slots that a group of prefills has given back are empty and can lower the limit of the split path. They fill up
@@ -591,7 +591,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     if (rt->comm_.abort_transport) rt->comm_.abort_transport();
                     else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
                 }
-                for (cudaStream_t s : {rt->s_early_, rt->s_aux_, rt->s_w2_, rt->comm_stream_, rt->s_mhc_, rt->stream_}) {
+                for (cudaStream_t s : {rt->s_early_, rt->s_aux_, rt->s_promo_, rt->s_w2_, rt->comm_stream_, rt->s_mhc_, rt->stream_}) {
                     if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                         rt->mark_teardown_quarantined();
                     }
@@ -796,8 +796,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     gin.graph_disabled_fault  = decode_graphs_.is_disabled_by_error();
     const bool want_prestage_decode = DecodeGraphGate::should_prestage_decode(gin);
 
+    // A part of a shared pass has its own buffers: a decode step between two of its layers writes the slab.
     const bool use_dec_meta_slab =
-        (M <= kDecodeGraphMaxM) && !use_inline_win_prev &&
+        (M <= kDecodeGraphMaxM) && !use_inline_win_prev && share_part_ == nullptr &&
         (d_dec_meta_slab_ != nullptr) && (h_dec_meta_slab_ != nullptr);
     // DS41_CSA2_SHARED_BIGM: the indexers of this step take their row groups from the slab.
     const int csa2_tiles = lctx_group_tiles(M, lctx_ws_max_m_);
@@ -994,7 +995,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         } else if (!sync_decode_output_stream(tag, err_out)) return false;
         if (nvme_offload_active_ && nvme_offload_is_faulted()) {
             if (comm_.ring_fault_host != nullptr) {
-                __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+                ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
             }
             if (comm_.poison_ring) comm_.poison_ring();
             if (err_out) *err_out = "NVMe offload fault latched during forward_tokens (fail-closed)";
@@ -1568,6 +1569,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                                 cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus w2_cap   = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus promo_cap = cudaStreamCaptureStatusNone;
                                 const cudaError_t main_cap_err = cudaStreamIsCapturing(stream_, &main_cap);
                                 const cudaError_t aux_cap_err  = (s_aux_ != nullptr)
                                     ? cudaStreamIsCapturing(s_aux_, &aux_cap)
@@ -1578,22 +1580,27 @@ bool Ds41Tp4Runtime::forward_tokens(
                                 const cudaError_t w2_cap_err   = (s_w2_ != nullptr)
                                     ? cudaStreamIsCapturing(s_w2_, &w2_cap)
                                     : cudaSuccess;
+                                const cudaError_t promo_cap_err = (s_promo_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_promo_, &promo_cap)
+                                    : cudaSuccess;
                                 if (main_cap_err != cudaSuccess || main_cap != cudaStreamCaptureStatusNone ||
                                     aux_cap_err  != cudaSuccess || aux_cap  != cudaStreamCaptureStatusNone ||
                                     mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone ||
-                                    w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone) {
+                                    w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone ||
+                                    promo_cap_err != cudaSuccess || promo_cap != cudaStreamCaptureStatusNone) {
                                     // Fail closed: do not clear aux_stream_used_ or retry eagerly if
                                     // any stream is still capturing (or capture query failed).
                                     std::string msg = "CUDA Graph capture teardown left stream in capture state";
                                     if (!cap_err.empty()) { msg += " (body="; msg += cap_err; msg += ")"; }
                                     if (err_out) *err_out = msg;
                                     std::fprintf(stderr,
-                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s)\n",
+                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s, promo_cap=%d/%s)\n",
                                         weights_->rank(), msg.c_str(), cudaGetErrorString(cap_end),
                                         static_cast<int>(main_cap), cudaGetErrorString(main_cap_err),
                                         static_cast<int>(aux_cap), cudaGetErrorString(aux_cap_err),
                                         static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err),
-                                        static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err));
+                                        static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err),
+                                        static_cast<int>(promo_cap), cudaGetErrorString(promo_cap_err));
                                     return false;
                                 }
                                 if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_) {
@@ -1609,8 +1616,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                                     }
                                     return false;
                                 }
-                                if (aux_stream_used_ || aux_stream_drain_failed_) {
-                                    // Both streams exited capture; join/drain s_aux_ before clearing
+                                if (aux_stream_used_ || aux_stream_drain_failed_ || tp2_promo_open_) {
+                                    // All streams exited capture; join/drain s_aux_ and s_promo_ before clearing
                                     // the flag and retrying eagerly.
                                     if (!rejoin_aux_stream_checked(err_out, "capture fallback aux join")) {
                                         return false;
@@ -1746,6 +1753,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
             }
+            // A batch with more rows than the split path takes ran as a prefill sweep, so its reads end here as they do in the
+            // forward below. No read is open after any other batch.
+            if (!finish_tp2_prefill_reads(err_out)) return false;
 
             dspark_last_batch_m_ = M;
             for (int m = 0; m < M; ++m) {
@@ -1909,6 +1919,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
+    const int ced_tail_mask = ds41::ced_tail::mask_from_env(weights_->world_size());
     const bool single_slot_contig = (M == 1) || contiguous_single_slot;
     const bool ced_active =
         ced_env_on &&
@@ -3025,24 +3036,30 @@ bool Ds41Tp4Runtime::forward_tokens(
             const int old_stride = sp_stride(cur_m_before);
             const int new_stride = sp_stride(keep_m);
             SpCedRange4 send_r{}, recv_r{};
-            int pair_cap = 0;
-            for (int src = 0; src < W; ++src) {
-                const int s_lo = src * old_stride;
-                const int s_hi = std::min(cur_m_before, (src + 1) * old_stride);
-                for (int dst = 0; dst < W; ++dst) {
-                    const int d_lo = drop_rows + dst * new_stride;
-                    const int d_hi = std::min(cur_m_before, drop_rows + (dst + 1) * new_stride);
-                    const int lo   = std::max(s_lo, d_lo);
-                    const int hi   = std::min(s_hi, d_hi);
-                    const int cnt  = std::max(0, hi - lo);
-                    if (cnt > pair_cap) pair_cap = cnt;
-                    if (src == R) { send_r.lo[dst] = lo; send_r.cnt[dst] = cnt; }
-                    if (dst == R) { recv_r.lo[src] = lo; recv_r.cnt[src] = cnt; }
-                }
-            }
+            const bool moved_only = (ced_tail_mask & ds41::ced_tail::kReshard) != 0;
+            const int pair_cap = ds41::ced_tail::reshard_plan(
+                W, R, cur_m_before, drop_rows, old_stride, new_stride, moved_only, send_r, recv_r);
             const size_t buf_cap =
                 static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
             const size_t q_bytes = static_cast<size_t>(pair_cap) * kSpH4PackRowBytes;
+            if (moved_only && pair_cap < old_stride && 2u * static_cast<size_t>(W) * q_bytes <= buf_cap) {
+                // The other rows already lie where the new view looks for them.
+                if (pair_cap > 0) {
+                    uint8_t* const tx = reinterpret_cast<uint8_t*>(d_h4_b_);
+                    uint8_t* const rx = tx + static_cast<size_t>(W) * q_bytes;
+                    const unsigned int pb = static_cast<unsigned int>(
+                        std::min<size_t>(96u, (static_cast<size_t>(pair_cap) * kSpH4PackRowU4 + 255u) / 256u));
+                    rt_sp_ced_pack_h4_ranges_kernel<<<dim3(pb, W), 256, 0, stream_>>>(
+                        d_h4_a_, d_pre_mix_a_, tx, send_r, pair_cap);
+                    if (!run_sp_alltoall_bytes(tx, rx, q_bytes, stream_, err_out)) return false;
+                    rt_sp_ced_unpack_h4_ranges_kernel<<<dim3(pb, W), 256, 0, stream_>>>(
+                        rx, d_h4_a_, d_pre_mix_a_, recv_r, pair_cap, /*dst_row_base=*/0, /*skip_src=*/-1);
+                    if (!check_cuda(cudaGetLastError(), "ced_reshard moved rows", err_out)) return false;
+                }
+                ced_view.advance_to(new_off, M, false, stream_);
+                sp_active = true;
+                return true;
+            }
             if (pair_cap > 0 && pair_cap < old_stride && (static_cast<size_t>(W) * q_bytes <= buf_cap)) {
                 uint8_t* a2a_tx = reinterpret_cast<uint8_t*>(d_h4_b_);
                 uint8_t* a2a_rx = reinterpret_cast<uint8_t*>(ced_view.base_h4_a);
@@ -3739,11 +3756,20 @@ bool Ds41Tp4Runtime::forward_tokens(
                 out->h_final_hidden_bf16_out || out->h_local_logits_out);
         last_prefill_diag_.sp_layers += sp_active ? 1 : 0;
         last_prefill_diag_.c4_layers += (sp_active && sp_cyclic4) ? 1 : 0;
+        ds41::ced_tail::Rows tail_rows{};
+        if (ced_tail_mask != 0 && ced_active && ced_exact_trim) {
+            if ((ced_tail_mask & ds41::ced_tail::kExperts) && sp_active && !sp_cyclic4 && layer_force_prefill) {
+                tail_rows.live = M - compute_ced_compute_off(L, ced_view.cur_off);
+            }
+            if (ced_tail_mask & ds41::ced_tail::kGuess) {
+                tail_rows.next = M - compute_ced_compute_off(L + 1, ced_view.cur_off);
+            }
+        }
         if (!forward_single_layer_impl(L, cur_slots, cur_toks, cur_pos, cur_M, d_h4_a_, d_pre_mix_a_,
                                        attn_carry, next_lw, &next_carry, err_out, kv_src_written, sp_active,
                                        cur_M_q, layer_force_prefill, sp_cyclic4, ced_view.cur_off, last_moe_only,
                                        prompt_stamps ? prompt_stamps + 2 * L : nullptr, short_prompt_lpt,
-                                       glp_pre_applied_l)) {
+                                       glp_pre_applied_l, false, nullptr, nullptr, tail_rows)) {
             (void)rejoin_aux_stream_checked(err_out, "forward_tokens layer error aux join");
             return false;
         }
@@ -3935,7 +3961,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                         else if (self->comm_.poison_ring) self->comm_.poison_ring();
                     }
                     (void)self->rejoin_aux_stream_checked(nullptr, "forward_tokens eager head error aux join");
-                    for (cudaStream_t s : {self->s_aux_, self->stream_}) {
+                    for (cudaStream_t s : {self->s_aux_, self->s_promo_, self->stream_}) {
                         if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                             self->mark_teardown_quarantined();
                         }
@@ -4317,7 +4343,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     auto quarantine_and_reset_slot = [&]() noexcept {
         if (comm_.abort_transport) comm_.abort_transport();
         else if (comm_.poison_ring) comm_.poison_ring();
-        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_w2_, comm_stream_, stream_}) {
+        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                 mark_teardown_quarantined();
             }
@@ -4483,7 +4509,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             tp2_reject(kv_pool_.has_active_fork(), "fork_active");
             tp2_reject(kv_pool_.resume_redirect_armed(slot_ids[0]), "resume_redirect_armed");
             tp2_reject(!cfg_.run_embed || !ced_active || !sp_active, "ced_or_sp_inactive");
-            tp2_reject(glp_hc_fold_layer_active(19), "glp_fold_l19_active");
+            tp2_reject(glp_steers_range(0, kNumEncoderLayers), "glp_active"); // this pass has none of the GLP hooks
             tp2_reject(!static_cast<bool>(comm_.allgather_host_small), "no_host_allgather");
             tp2_reject(d_pf_scratch_arena_ == nullptr || d_h4_a_ == nullptr || d_h4_b_ == nullptr ||
                        d_sub_out_ == nullptr || d_sub_out_bf16_ == nullptr ||
@@ -5033,7 +5059,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     return fail_tp2_lm();
                 }
                 if (nvme_offload_is_faulted()) {
-                    if (comm_.ring_fault_host) __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+                    if (comm_.ring_fault_host) ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
                     if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "TP=2 NVMe fault latched during TP=2 Layer-Major";
                     return fail_tp2_lm();
@@ -5618,7 +5644,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         }
         if (nvme_offload_active_ && nvme_offload_is_faulted()) {
             if (comm_.ring_fault_host != nullptr) {
-                __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+                ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
             }
             if (comm_.poison_ring) comm_.poison_ring();
             if (err_out) *err_out = "NVMe offload fault latched during forward_tokens_paired_32k (fail-closed)";

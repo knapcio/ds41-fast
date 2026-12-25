@@ -437,6 +437,7 @@ public:
         staging_cursor_  = 0u;
         staging_slot_seq_.assign(backing_.demand_staging_slots, 0ULL);
         last_promo_seq_  = 0ULL;
+        overflow_in_use_seq_ = 0ULL;
         ring_faulted_.store(false, std::memory_order_release);
         abort_requested_.store(false, std::memory_order_release);
         stats_ = Tp2NvmeProxyStats{};
@@ -445,6 +446,7 @@ public:
         prof_nvme_wait_ns_.store(0ULL, std::memory_order_relaxed);
         prof_w13_wait_ns_.store(0ULL, std::memory_order_relaxed);
         prof_nvme_read_calls_.store(0ULL, std::memory_order_relaxed);
+        read_bins_    = {};
         profile_nvme_ = nvme_profile_env_enabled();
 
         // Publish initial boot-resident slot_ptrs into hot_slot_ptrs (and legacy slot_table_).
@@ -517,6 +519,7 @@ public:
         engine_            = nullptr;
         arbiter_           = nullptr;
         backing_           = Tp2PoolBacking{};
+        probation_.clear(); // after a fault some of its reads may count as in flight, and no engine is left to collect them
     }
 
     void wait_idle() const noexcept {
@@ -534,7 +537,7 @@ public:
         ring_faulted_.store(true, std::memory_order_release);
         if (engine_) engine_->force_fault(code);
         if (ring_fault_ptr_) {
-            __atomic_fetch_or(ring_fault_ptr_, kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            latch_ring_fault(ring_fault_ptr_);
         }
         if (doorbell_) {
             doorbell_->store_fault_code_release(static_cast<uint32_t>(code));
@@ -617,24 +620,35 @@ public:
         (void)cache_->layer(layer).plan_post_prefill_admit(hist, max_admit, out, &order);
     }
 
+    // DS41_TP2_IDLE_LOAD. The caller has waited for all decode requests.
+    void plan_idle_load(uint32_t layer, const std::array<uint32_t, kNumExperts>& value, uint32_t worst, uint32_t max_admit,
+                        std::vector<PrefillAdmitEntry>& out) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || is_faulted() || layer >= kNumLayers) return;
+        cache_->settle_step(layer);
+        cache_->layer(layer).plan_idle_load(value, worst, max_admit, out);
+    }
+
     // DS41_TP2_PREFILL_SEED: makes an expert resident whose bytes a prefill sweep has just read. The caller
     // has waited for all decode requests. `copy(dst_slot)` queues the copy on the stream that runs the sweep,
     // so work that is queued earlier still reads the replaced expert and later work reads the new one.
     // A failure leaves the slot undefined and latches a fault.
+    // `used` = false: nobody asked for the expert (DS41_TP2_IDLE_LOAD). It is the first to leave again, and a failure
+    // latches nothing: the caller waits for the stream and calls drop_idle_experts().
     template <typename CopyFn>
-    bool admit_prefill_expert(const PrefillAdmitEntry& entry, CopyFn&& copy) {
+    bool admit_prefill_expert(const PrefillAdmitEntry& entry, CopyFn&& copy, bool used = true) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (!initialized_ || is_faulted() || !split_table_) return false;
         if (entry.layer >= kNumLayers || entry.expert_id >= kNumExperts || entry.ram_slot < 0) return false;
         uint8_t* const dst = backing_.resident_slot_ptr(entry.layer, static_cast<uint32_t>(entry.ram_slot));
-        if (!dst || !cache_->layer_mut(entry.layer).apply_post_prefill_entry(entry)) return false;
+        if (!dst || !cache_->layer_mut(entry.layer).apply_post_prefill_entry(entry, used)) return false;
         if (entry.victim_eid >= 0) {
             const uint16_t victim = static_cast<uint16_t>(entry.victim_eid);
             split_table_->clear_hot(entry.layer, victim);
             if (slot_table_) slot_table_->clear_entry(entry.layer, victim);
         }
         if (!copy(dst)) {
-            latch_proxy_fault_locked(NvmeFaultCode::Aborted);
+            if (used) latch_proxy_fault_locked(NvmeFaultCode::Aborted);
             return false;
         }
         split_table_->publish_hot(entry.layer, entry.expert_id, dst, entry.ram_slot);
@@ -642,6 +656,20 @@ public:
         abi_host_to_gpu_dma_fence();
         ++stats_.prefill_seeded;
         return true;
+    }
+
+    // Empties the slots of those `entries` that admit_prefill_expert(used = false) has taken, also after a failed copy.
+    // The caller has waited for every stream and all decode requests.
+    void drop_idle_experts(const std::vector<PrefillAdmitEntry>& entries) noexcept {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!initialized_ || !split_table_) return;
+        for (const auto& e : entries) {
+            if (e.layer >= kNumLayers || !cache_->layer_mut(e.layer).drop_post_prefill_entry(e)) continue;
+            split_table_->clear_hot(e.layer, e.expert_id);
+            if (slot_table_) slot_table_->clear_entry(e.layer, e.expert_id);
+        }
+        cache_->count_residents(); // empty slots can lower the row limit of the split path
+        abi_host_to_gpu_dma_fence();
     }
 
     // Lends the last resident slots of some layers as plain memory (ds41_tp1_layer_major.hpp), all or nothing. The
@@ -1275,7 +1303,7 @@ private:
         const NvmeFaultCode c = (code != NvmeFaultCode::None) ? code : NvmeFaultCode::IoError;
         ring_faulted_.store(true, std::memory_order_release);
         if (ring_fault_ptr_) {
-            __atomic_fetch_or(ring_fault_ptr_, kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            latch_ring_fault(ring_fault_ptr_);
         }
         if (doorbell_) {
             const uint32_t prev = doorbell_->load_fault_code_acquire();
@@ -1454,6 +1482,7 @@ private:
         std::vector<int16_t>  st_slots(nm, -1);
         std::vector<int32_t>  pb_slots(nm, -1); // probation slot whose bytes serve this miss
         uint32_t              tmp_cursor    = staging_cursor_;
+        uint32_t              n_staged      = 0u;
         bool                  used_overflow = false;
 
         for (uint32_t i = 0u; i < nm; ++i) {
@@ -1491,10 +1520,12 @@ private:
                 dst_buf_idxs[i] = ov_bidx;
                 used_overflow   = true;
             } else {
-                if (!backing_.demand_staging_base || backing_.demand_staging_slots == 0u) {
+                // Every miss needs a slot of its own. Mode B has only a few, for misses that get no resident slot.
+                if (!backing_.demand_staging_base || n_staged >= backing_.demand_staging_slots) {
                     reject(NvmeFaultCode::OverCap);
                     return;
                 }
+                ++n_staged;
                 const uint32_t st = tmp_cursor % backing_.demand_staging_slots;
                 if (st < staging_slot_seq_.size() && staging_slot_seq_[st] != 0ULL &&
                     !wait_promo_done_locked(staging_slot_seq_[st])) {
@@ -1504,7 +1535,7 @@ private:
                 st_slots[i]     = static_cast<int16_t>(st);
                 dst_ptrs[i]     = backing_.demand_staging_ptr(st);
                 dst_buf_idxs[i] = backing_.demand_staging_buf_idx;
-                ++tmp_cursor;
+                tmp_cursor      = (st + 1u) % backing_.demand_staging_slots;
             }
         }
         staging_cursor_ = tmp_cursor;
@@ -1682,6 +1713,12 @@ private:
                 for (const auto& op : nvme_ops) op_bytes += static_cast<uint64_t>(op.byte_len - op.ready_bytes);
                 prof_cold_experts_read_.fetch_add(n_ops, std::memory_order_relaxed);
                 prof_cold_bytes_read_.fetch_add(op_bytes, std::memory_order_relaxed);
+                if (profile_nvme_) {
+                    ReadBin& bin = read_bins_[std::min<size_t>(op_bytes / kReadBinBytes, read_bins_.size() - 1u)];
+                    ++bin.reads;
+                    bin.ns     += io_dt;
+                    bin.w13_ns += w13_ns;
+                }
             }
         }
 
@@ -1819,6 +1856,19 @@ private:
                      static_cast<unsigned long long>(stats_.probation_far_hits),
                      static_cast<double>(stats_.gap_ns) / 1e6, static_cast<double>(stats_.gap_idle_ns) / 1e6,
                      static_cast<double>(stats_.step_gap_ns) / 1e6);
+        std::fprintf(out, "[ds41_tp2_nvme_reads] rank=%u by 16 MiB, count/ms/ms until W13:", cfg_.rank);
+        for (size_t i = 0u; i < read_bins_.size(); ++i) {
+            const ReadBin& bin = read_bins_[i];
+            if (bin.reads == 0ULL) continue;
+            const double n = 1e6 * static_cast<double>(bin.reads);
+            std::fprintf(out, " %zu:%llu/%.2f/%.2f", i, static_cast<unsigned long long>(bin.reads),
+                         static_cast<double>(bin.ns) / n, static_cast<double>(bin.w13_ns) / n);
+        }
+        const Tp2NvmeEngineStats es = engine_->stats();
+        std::fprintf(out, " in one piece=%llu window=%llu waves=%llu\n",
+                     static_cast<unsigned long long>(es.combined_role_major_batches - es.windowed_role_major_batches),
+                     static_cast<unsigned long long>(es.windowed_role_major_batches),
+                     static_cast<unsigned long long>(es.role_major_batches - es.combined_role_major_batches));
     }
 
     bool                initialized_       = false;
@@ -1868,6 +1918,10 @@ private:
     std::atomic<uint64_t>       prof_nvme_wait_ns_{0ULL};
     std::atomic<uint64_t>       prof_w13_wait_ns_{0ULL};
     std::atomic<uint64_t>       prof_nvme_read_calls_{0ULL};
+    // Profile only: the reads that the GPU waited for, by their size. Bin 6 and up do not fit under the 96 MiB ceiling.
+    struct ReadBin { uint64_t reads = 0ULL, ns = 0ULL, w13_ns = 0ULL; };
+    static constexpr uint64_t   kReadBinBytes = 16ULL * 1024ULL * 1024ULL;
+    std::array<ReadBin, 17>     read_bins_{};
 };
 
 // ============================================================================

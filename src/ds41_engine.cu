@@ -15,6 +15,7 @@
 
 #include "ds41_fast.h"
 #include "ds41_arm64_wfet.hpp"
+#include "ds41_attn_shard_load.hpp"
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_conc_unify.hpp"
@@ -98,6 +99,7 @@
 #include "ds41_prefill_ctrl.hpp"
 #include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_decode_share.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_vmm_loader.hpp"

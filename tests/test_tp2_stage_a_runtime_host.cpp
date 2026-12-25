@@ -25,6 +25,7 @@
 
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_pack.h"
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp4_runtime.hpp"
 
@@ -205,6 +206,14 @@ static void test_stage_a_gates_and_env_resolution() {
               "/override/custom.experts.bin");
     REQ_CHECK(sa::resolve_tp2_experts_bin_path("", nullptr).empty());
 
+    // Experts in the pack itself, starting at any layer. Those of the drafter don't count.
+    std::vector<ds41::pack::TensorEntry> table(2);
+    std::strcpy(table[0].name, "mtp.0.ffn.experts.0.w1.weight");
+    std::strcpy(table[1].name, "layers.3.ffn.shared_experts.w1.weight");
+    REQ_CHECK(!sa::pack_has_routed_experts(table));
+    std::strcpy(table[1].name, "layers.3.ffn.experts.255.w2.scale");
+    REQ_CHECK(sa::pack_has_routed_experts(table));
+
     // Missing in-pack routed experts gate: ONLY NVMe-offload worlds (W <= 2) + offload_active
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(1, false));
     REQ_CHECK(sa::allow_missing_pack_routed_experts(1, true));
@@ -356,6 +365,8 @@ static void test_cap_profile() {
     REQ_CHECK(bud::parse_cap_profile("tail", p) && p == bud::CapProfile::Tail);
     REQ_CHECK(std::string(bud::cap_profile_name(p)) == "tail");
     REQ_CHECK(bud::parse_cap_profile("entropy", p) && p == bud::CapProfile::Entropy);
+    REQ_CHECK(bud::parse_cap_profile("routed", p) && p == bud::CapProfile::Routed);
+    REQ_CHECK(std::string(bud::cap_profile_name(p)) == "routed");
     REQ_CHECK(!bud::parse_cap_profile("Tail", p) && !bud::parse_cap_profile("1", p));
 
     const auto caps_of = [](uint32_t avg, bud::CapProfile profile) {
@@ -388,6 +399,9 @@ static void test_cap_profile() {
         REQ_CHECK(sum(tail, 20u, 40u) > sum(entropy, 20u, 40u));
         REQ_CHECK(sum(tail, 1u, 20u) < sum(entropy, 1u, 20u));
         REQ_CHECK(tail == caps_of(avg, bud::CapProfile::Tail));
+        const Caps routed = caps_of(avg, bud::CapProfile::Routed);
+        REQ_CHECK(sum(routed, 0u, 40u) == avg * 40u && routed != entropy);
+        REQ_CHECK(*std::min_element(routed.begin(), routed.end()) >= 192u);
         // Both ranks must start with the same profile.
         const uint64_t d = digest_of(tail);
         REQ_CHECK(d == digest_of(tail) && d != digest_of(entropy));
@@ -399,6 +413,49 @@ static void test_cap_profile() {
         pair[1] = make_base_agreement(2u);
         ds41::apply_tp2_residency_startup_agreement(pair[1], digest_of(entropy));
         REQ_CHECK(!ds41::verify_cluster_agreement(pair, 2, &err));
+    }
+}
+
+// Two nodes with different values of DS41_TP2_CAP_PROFILE or DS41_TP2_EVICTION must not start. 7,680 slots are the smallest
+// total: every layer has the minimum there, so only the loan's split tells the profiles apart. 7,681, 7,682 and 7,718 are
+// the same for two of the three profiles.
+static void test_mixed_cache_settings_are_refused() {
+    namespace sa  = ds41::runtime::tp2_stage_a;
+    namespace bud = ds41::tp2_budget;
+    namespace tp2 = ds41::tp2;
+    using Caps = std::array<uint32_t, tp2::kNumLayers>;
+    constexpr uint32_t kLoan = 375u, kMinCap = 192u;
+    for (const uint32_t total : {7680u, 7681u, 7682u, 7718u, 10080u, 10720u, 12000u}) {
+        std::vector<ds41::StartupAgreement> all;
+        std::vector<uint64_t> without_loan;
+        for (const auto profile : {bud::CapProfile::Entropy, bud::CapProfile::Routed, bud::CapProfile::Tail}) {
+            Caps caps{}, target{};
+            uint32_t lo = 0u, hi = 0u;
+            REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(total, caps, lo, hi, kMinCap, profile));
+            REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(total + kLoan, target, lo, hi, kMinCap, profile));
+            const Caps loan = ds41::tp2_ws::split_loan(caps, target, kLoan, tp2::kNumExperts);
+            for (const char* rule : {"lfu", "corouted", "corouted-next"}) {
+                tp2::Tp2ExpertCacheConfig cfg{};
+                cfg.has_explicit_layer_caps = true;
+                cfg.explicit_layer_caps     = caps;
+                REQ_CHECK(tp2::parse_eviction_policy(rule, /*world_size=*/2, cfg.policy));
+                tp2::Tp2ExpertCacheDir dir;
+                REQ_CHECK(dir.init(cfg));
+                all.push_back(make_base_agreement(2u));
+                without_loan.push_back(dir.startup_digest_u64());
+                ds41::apply_tp2_residency_startup_agreement(all.back(),
+                                                            ds41::tp2_ws::fold_split(dir.startup_digest_u64(), loan));
+                REQ_CHECK(ds41::tp2_ws::fold_split(dir.startup_digest_u64(), Caps{}) == dir.startup_digest_u64());
+            }
+        }
+        for (size_t a = 0u; a < all.size(); ++a) {
+            for (size_t b = 0u; b < all.size(); ++b) {
+                const ds41::StartupAgreement pair[2] = {all[a], all[b]};
+                std::string err;
+                REQ_CHECK(ds41::verify_cluster_agreement(pair, 2, &err) == (a == b));
+            }
+        }
+        if (total == 7680u) REQ_CHECK(without_loan[0] == without_loan[3]); // entropy and routed, both lfu
     }
 }
 
@@ -724,7 +781,8 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     auto run_mode_a_rank = [&](uint32_t rank,
                                const std::array<uint32_t, tp2::kNumLayers>& caps,
                                bool reverse_l0,
-                               uint64_t& out_digest) {
+                               uint64_t& out_digest,
+                               std::array<uint32_t, 2> loan = {}) { // loan slots of layers 0 and 1
         const auto expb_idx = make_synthetic_expb_index(rank, 2u, kTestSlotBytes, reverse_l0);
 
         // Mode A registers ONLY {staging_slab, pad_slab} (2 buffers: idx 0 & idx 1).
@@ -753,6 +811,9 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
             res_mem[l].assign(static_cast<size_t>(caps[l]) * static_cast<size_t>(kTestSlotBytes), 0u);
             backing.resident_layer_bases[l] = res_mem[l].data();
         }
+        backing.loan_begin    = caps;
+        backing.loan_count[0] = loan[0];
+        backing.loan_count[1] = loan[1];
 
         auto sim_read = [&](uint64_t file_offset, void* dst, uint32_t len) -> bool {
             if (file_offset < expb_idx.hdr.data_offset) return false;
@@ -826,6 +887,13 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     ds41::apply_tp2_residency_startup_agreement(sa_pair[1], dig_r1);
     std::string agree_err;
     REQ_CHECK(ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+
+    // The same number of loan slots shared out differently among the layers is a different start state.
+    uint64_t dig_loan = 0ULL, dig_same_loan = 0ULL, dig_other_loan = 0ULL;
+    run_mode_a_rank(0u, caps_a, false, dig_loan, {3u, 1u});
+    run_mode_a_rank(1u, caps_a, false, dig_same_loan, {3u, 1u});
+    run_mode_a_rank(1u, caps_a, false, dig_other_loan, {1u, 3u});
+    REQ_CHECK(dig_loan == dig_same_loan && dig_loan != dig_other_loan && dig_loan != dig_r0);
 
     run_mode_a_rank(1u, caps_a, true, dig_r1_rev);
     REQ_CHECK(dig_r1_rev != dig_r0);
@@ -918,6 +986,7 @@ int main() {
     test_startup_agreement_w2_and_w3_w4_bit_identity();
     test_stage_a_gates_and_env_resolution();
     test_cap_profile();
+    test_mixed_cache_settings_are_refused();
     test_exact_total_slot_residency();
     test_expb_validation_and_mode_b_residency_bootstrap();
     test_mode_a_cuda_malloc_residency_bootstrap();

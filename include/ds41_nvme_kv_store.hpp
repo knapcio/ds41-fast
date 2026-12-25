@@ -338,6 +338,10 @@ public:
         }
         const uint32_t need = static_cast<uint32_t>(need64);
         uint32_t entry = kMaxRecords;
+        // Unpublished reservations can hold the space. Then evicting every record would not help.
+        uint64_t can_free = free_blocks_;
+        for (const auto& kv : recs_) can_free += kv.second.blocks.size();
+        if (can_free < need) return false;
         for (;;) {
             entry = kMaxRecords;
             for (uint32_t i = 0; i < kMaxRecords && entry == kMaxRecords; ++i) if (!entry_used_[i]) entry = i;

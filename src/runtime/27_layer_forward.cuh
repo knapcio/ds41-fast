@@ -2,7 +2,19 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/27_layer_forward.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+// Puts all later work of stream_ behind the promotions of the last MoE layer. The event is recorded here, not where the
+// promotions start: after an aborted capture the eager retry must not wait for an event of the dead graph.
+bool Ds41Tp4Runtime::join_tp2_promo(std::string* err_out) noexcept {
+    if (!tp2_promo_open_) return true;
+    cudaError_t st = cudaEventRecord(tp2_promo_ev_[2], s_promo_);
+    if (st == cudaSuccess) st = cudaStreamWaitEvent(stream_, tp2_promo_ev_[2], 0);
+    // Without the wait only an idle stream is as good. In a capture that fails too, and the pass with it.
+    if (st == cudaSuccess || cudaStreamSynchronize(s_promo_) == cudaSuccess) tp2_promo_open_ = false;
+    return check_cuda(st, "tp2 promotion join", err_out);
+}
+
 bool Ds41Tp4Runtime::rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept {
+    if (!join_tp2_promo(err_out)) return false;
     if ((!aux_stream_used_ && !aux_stream_drain_failed_) || s_aux_ == nullptr) {
         return true;
     }
@@ -109,23 +121,58 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     return ok;
 }
 
+bool Ds41Tp4Runtime::mhc_w1(int mode, int rows) const noexcept {
+    namespace p21b = ds41::prefill_p21b;
+    return (p21b::env_prefill_mhc_w1() & mode) != 0 && rows >= p21b::kMhcW1MinRows && weights_->world_size() == 1 &&
+           (mode == p21b::kMhcW1Frame ||
+            (env_prefill_mhc_p13e() && p21b::env_prefill_mhc_p21b() && !env_prefill_mhc64() && d_hc_fn_hilo_scratch_ != nullptr));
+}
+
+const uint4* Ds41Tp4Runtime::p21b_hilo(const DenseTensorView& hc_fn, const __nv_bfloat16* packed) const {
+    if (!env_prefill_mhc_p13e() || !ds41::prefill_p21b::env_prefill_mhc_p21b()) return nullptr;
+    if (!mhc_onthefly_fp32_ && packed != nullptr) return reinterpret_cast<const uint4*>(packed);
+    if (mhc_onthefly_fp32_ && d_hc_fn_hilo_scratch_ != nullptr && hc_fn.valid() && hc_fn.dtype == ds41::pack::DTYPE_F32) {
+        rt_mhc_presplit_hc_fn_f32_p21b_kernel<<<kHiddenSize / 64, 256, 0, stream_>>>(
+            static_cast<const float*>(hc_fn.data), reinterpret_cast<uint4*>(d_hc_fn_hilo_scratch_), kHiddenSize);
+        return reinterpret_cast<const uint4*>(d_hc_fn_hilo_scratch_);
+    }
+    return nullptr;
+}
+
+__nv_bfloat16* Ds41Tp4Runtime::p21b_x_scratch(int grid) const {
+    // Without room the kernel works in its x_norm output, with the same bits.
+    return ds41::prefill_p21b::mhc_p21b_x_scratch_fits(o_local_bytes_, grid, kHiddenSize) ? d_o_local_ : nullptr;
+}
+
 // FFN post-update of `layer_id` in one launch with the attention input of the layer behind it, for the prefill class.
 // `v` names the first row of this rank in every buffer. `Sub` is the output of the experts: FP32 with all rows on this
 // rank, BF16 behind the reduce-scatter of a sequence-parallel layer.
 template <class Sub>
-void Ds41Tp4Runtime::launch_ffn_to_next(int layer_id, const LayerWeights& next_lw, const Sub* d_sub, const FfnToNextRows& v) {
+bool Ds41Tp4Runtime::launch_ffn_to_next(int layer_id, const LayerWeights& next_lw, const Sub* d_sub, const FfnToNextRows& v) {
     constexpr bool kSp = std::is_same<Sub, __nv_bfloat16>::value;
     const int H    = kHiddenSize;
     const int next = layer_id + 1;
     const auto* const norm = static_cast<const __nv_bfloat16*>(next_lw.attn_norm.data);
-    if (v.rows <= 0) return;
+    if (v.rows <= 0) return false;
+    if (v.next_pre != nullptr) {
+        const int need_x = (is_kv_source_layer(next) || is_index_source_layer(next)) ? 1 : 0;
+        const int grid = ds41::prefill_p21b::mhc_p21b_grid(v.rows, sm_count_, need_x);
+        if (const uint4* const hilo = p21b_hilo(next_lw.hc_attn_fn, d_hc_attn_hilo_[next])) {
+            launch_mhc_p21b<0, false, !kSp>(grid, stream_,
+                const_cast<__nv_bfloat16*>(v.h4_b), d_sub, v.post, v.comb, nullptr, nullptr, nullptr, v.pre_mix, hilo,
+                next_lw.hc_attn_scale.data, next_lw.hc_attn_scale.dtype, next_lw.hc_attn_base.data, next_lw.hc_attn_base.dtype,
+                norm, v.h4_out, v.next_pre, v.next_post, v.next_comb, p21b_x_scratch(grid), v.x_norm, v.act_fp8, v.act_scale,
+                nullptr, v.rows, H, kRmsNormEps, need_x, /*x_norm_evict_last=*/false);
+            return true;
+        }
+    }
     if (!mhc_onthefly_fp32_ && (next >= kNumLayers || d_hc_attn_hilo_[next] == nullptr)) {
         rt_mhc_post_update_next_fused_f32_kernel<kSp><<<(v.rows + 31) / 32, 256, 0, stream_>>>(
             v.h4_b, d_sub, v.post, v.comb, v.pre_mix, static_cast<const float*>(next_lw.hc_attn_fn.data),
             v.h4_out, v.mixes, v.x_norm, v.rsqrt, v.rows, H, kRmsNormEps);
         rt_rmsnorm_scale_and_quant_fp8_kernel<<<(v.rows * (H >> 5) + 15) / 16, 128, 0, stream_>>>(
             v.x_norm, v.rsqrt, norm, v.act_fp8, v.act_scale, v.rows, H);
-        return;
+        return false;
     }
     const int need_x_norm = (is_kv_source_layer(next) || is_index_source_layer(next)) ? 1 : 0;
     const auto launch = [&](auto onthefly) {
@@ -149,6 +196,7 @@ void Ds41Tp4Runtime::launch_ffn_to_next(int layer_id, const LayerWeights& next_l
     };
     if (mhc_onthefly_fp32_) launch(std::true_type{});
     else                    launch(std::false_type{});
+    return false;
 }
 
 bool Ds41Tp4Runtime::forward_single_layer_impl(
@@ -173,7 +221,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     bool glp_pre_applied,
     bool glp_attn_x_ready,
     const LayerWeights* glp_fuse_next_lw,
-    bool* glp_fused_next_out
+    bool* glp_fused_next_out,
+    ds41::ced_tail::Rows tail_rows
 ) {
     if (c1_moe_pdl_redasync_fatal_) {
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
@@ -717,27 +766,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     // (speeds up BOTH CED L20..L36 Cyclic-4 AND Mode-0 Block-SP PF_4K; 0-ULP & BINV=1 exact!).
     const bool p21b_mhc_on =
         env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
-    const size_t p21b_o_local_bytes =
-        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
-    auto get_p21b_hilo = [&](const DenseTensorView& hc_fn, const __nv_bfloat16* pre_hilo) -> const uint4* {
-        if (!p21b_mhc_on) return nullptr;
-        if (!mhc_onthefly_fp32_ && pre_hilo != nullptr) {
-            return reinterpret_cast<const uint4*>(pre_hilo);
-        }
-        if (mhc_onthefly_fp32_ && d_hc_fn_hilo_scratch_ != nullptr &&
-            hc_fn.valid() && hc_fn.dtype == ds41::pack::DTYPE_F32) {
-            rt_mhc_presplit_hc_fn_f32_p21b_kernel<<<H / 64, 256, 0, stream_>>>(
-                static_cast<const float*>(hc_fn.data),
-                reinterpret_cast<uint4*>(d_hc_fn_hilo_scratch_), H);
-            return reinterpret_cast<const uint4*>(d_hc_fn_hilo_scratch_);
-        }
-        return nullptr;
-    };
-    auto get_p21b_x_scratch = [&](int grid) -> __nv_bfloat16* {
-        if (d_o_local_ == nullptr) return nullptr;
-        if (p21b_o_local_bytes < ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(grid, H)) return nullptr;
-        return d_o_local_;
-    };
+    // DS41_PREFILL_MHC_W1: all rows are here and none is cropped inside this layer.
+    const bool w1_p21b = !sp_active && M_q == M && mhc_w1(ds41::prefill_p21b::kMhcW1P21b, M);
 
     // 1. Attention sub-block with pipelined 4-stream mHC (runs on M/4 rows/rank when sp_active!)
     bool attn_x_fp8_ready = false;
@@ -796,8 +826,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                lw.attn_norm.dtype == ds41::pack::DTYPE_BF16 && ((H & 63) == 0)) {
         if (mhc_onthefly_fp32_ || d_hc_attn_hilo_[layer_id] != nullptr) {
             const int need_x_norm = (is_kv_source_layer(layer_id) || is_index_source_layer(layer_id)) ? 1 : 0;
-            const bool p21b_s1_elig = sp_active && (M_mhc > 0) && (!sp_cyclic4 || c4_hc_3bank_ok);
-            const uint4* p21b_hilo_s1 = p21b_s1_elig ? get_p21b_hilo(lw.hc_attn_fn, d_hc_attn_hilo_[layer_id]) : nullptr;
+            const bool p21b_s1_elig = (sp_active || w1_p21b) && (M_mhc > 0) && (!sp_cyclic4 || c4_hc_3bank_ok);
+            const uint4* p21b_hilo_s1 = p21b_s1_elig ? p21b_hilo(lw.hc_attn_fn, d_hc_attn_hilo_[layer_id]) : nullptr;
             if (p21b_s1_elig && ds41::prefill_p21b::should_use_mhc_p21b(
                     p21b_mhc_on, M_mhc, H, p21b_hilo_s1 != nullptr,
                     lw.attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
@@ -809,7 +839,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                     lw.hc_attn_base.data, lw.hc_attn_base.dtype,
                     static_cast<const __nv_bfloat16*>(lw.attn_norm.data),
                     nullptr, pm_b_sp, post_sp, comb_sp,
-                    get_p21b_x_scratch(g), x_sp, fp8_sp, sc_sp, nullptr,
+                    p21b_x_scratch(g), x_sp, fp8_sp, sc_sp, nullptr,
                     M_mhc, H, kRmsNormEps, need_x_norm, /*x_norm_evict_last=*/false);
                 attn_sinkhorn_full_m = true;
             } else {
@@ -936,14 +966,18 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (!want_pdl_attn_to_ffn && attn_mhc_task.is_armed()) ? attn_mhc_task.make_callback() : nullptr;
     bool attn_dmr_armed = false;
     bool attn_dmr_use_rsag = false;
-    if (!run_attention_sublayer(layer_id, h_slot_ids, h_positions, M, d_x_norm_, d_sub_out_, err_out,
-                                attn_x_fp8_ready, kv_source_already_written, sp_active, M_q, force_prefill_kernels,
-                                /*skip_allreduce=*/want_pdl_attn_to_ffn, sp_cyclic4, c4_trim_off,
-                                &attn_wh_armed, &attn_wh_high_m,
-                                attn_ar_cb ? &attn_ar_cb : nullptr,
-                                &attn_dmr_armed, &attn_dmr_use_rsag)) {
-        return false;
-    }
+    attn_out_bf16_    = false;
+    attn_out_bf16_ok_ = w1_p21b && mhc_w1(ds41::prefill_p21b::kMhcW1AttnBf16, M) && mhc_onthefly_fp32_ && !split_ffn_mhc &&
+                        lw.hc_ffn_fn.valid() && lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32 &&
+                        lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16 && !glp_hc_fold_layer_active(layer_id);
+    const bool attn_ok = run_attention_sublayer(layer_id, h_slot_ids, h_positions, M, d_x_norm_, d_sub_out_, err_out,
+        attn_x_fp8_ready, kv_source_already_written, sp_active, M_q, force_prefill_kernels,
+        /*skip_allreduce=*/want_pdl_attn_to_ffn, sp_cyclic4, c4_trim_off,
+        &attn_wh_armed, &attn_wh_high_m,
+        attn_ar_cb ? &attn_ar_cb : nullptr,
+        &attn_dmr_armed, &attn_dmr_use_rsag);
+    attn_out_bf16_ok_ = false; // decode has its own calls
+    if (!attn_ok) return false;
     if (!check_mhc_side_err("mHC attention side-stream op")) {
         return false;
     }
@@ -974,12 +1008,27 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
 
     if (!want_pdl_attn_to_ffn) stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
 
+    // DS41_PREFILL_MHC_W1: what follows writes the FFN input of a layer-major chunk where the sweep reads it. The
+    // attention had more than H bytes per row in these buffers.
+    struct ActScope {
+        uint8_t *&fp8, *&scale, *own_fp8, *own_scale;
+        const bool bound;
+        ~ActScope() { if (bound) fp8 = own_fp8, scale = own_scale; }
+    } act_scope{d_act_fp8_, d_act_scale_, d_act_fp8_, d_act_scale_,
+                tp1_lm_frame_ != nullptr && mhc_w1(ds41::prefill_p21b::kMhcW1Frame, M)};
+    if (act_scope.bound) {
+        d_act_fp8_   = tp1_lm_frame_->act_fp8;
+        d_act_scale_ = tp1_lm_frame_->act_scale;
+    }
+
     // 2. Super-Fused Attention Post-Update + FFN mHC Project + FFN Pre-Mix + RMSNorm+FP8 Quant!
     //    In SP mode: reads exact BF16 `d_sub_out_bf16_` (from FP32-RS->BF16) on ONLY M/4 rows!
     //    Pass 14D: Also take fused 40-split hilo whenever M_q < M (CED exact-trim tail, e.g. M=256, M_q=128)
     //    so it never falls back to unfused FP32 mHC and stays 100% 0-ULP identical to uncropped M!
     bool ffn_x_fp8_ready = false;
     bool router_ready = false;
+    bool attn_bf16 = attn_out_bf16_; // only P21B reads it
+    bool h4_due = tp1_lm_one_pass_; // d_h4 is stale, the update behind the experts of the last layer comes here
     const bool can_fuse_attn_to_ffn =
         ((M_q > 128 && !binv_mhc_smallm) || force_prefill_kernels || (M_q < M)) && (lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32) &&
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
@@ -1072,7 +1121,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                 ? (reinterpret_cast<uint8_t*>(d_q_local_) + static_cast<size_t>(R) * moe_ag_q_bytes)
                                 : nullptr;
                             const bool skip_local_fp8 = use_direct_moe_ag && sp_cyclic4;
-                            const uint4* p21b_hilo_s2 = get_p21b_hilo(lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id]);
+                            const uint4* p21b_hilo_s2 = p21b_hilo(lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id]);
                             if (ds41::prefill_p21b::should_use_mhc_p21b(
                                     p21b_mhc_on, M_mhc_q, H, p21b_hilo_s2 != nullptr,
                                     lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16)) {
@@ -1080,7 +1129,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                 router_ready = launch_ffn_mhc_p21b(
                                     lw, g, M_mhc_q, h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
                                     pm_b_sp_q, p21b_hilo_s2, use_skip_h4b ? nullptr : h4_b_sp,
-                                    pm_a_sp_q, ffn_post_sp, ffn_comb_sp, get_p21b_x_scratch(g), x_sp,
+                                    pm_a_sp_q, ffn_post_sp, ffn_comb_sp, p21b_x_scratch(g), x_sp,
                                     skip_local_fp8 ? nullptr : fp8_sp, skip_local_fp8 ? nullptr : sc_sp,
                                     direct_packed_q, ds41::prefill_p21b::kMoeAgLegacyRowBytes,
                                     rsqrt_sp, d_router_raw_, stream_,
@@ -1111,6 +1160,23 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                             }
                         }
                     }
+                } else if (const uint4* const hilo = w1_p21b ? p21b_hilo(lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id]) : nullptr) {
+                    const int g = ds41::prefill_p21b::mhc_p21b_grid(M, sm_count_, /*write_x_norm=*/1);
+                    MhcFirstUpdate first{};
+                    if (std::exchange(h4_due, false)) {
+                        first = {tp1_lm_frame_->moe_out, tp1_lm_frame_->hc_post, tp1_lm_frame_->hc_comb};
+                    }
+                    const auto step = [&](const auto* sub) {
+                        return launch_ffn_mhc_p21b(
+                            lw, g, M, first.sub ? d_h4_b_ : d_h4, sub, d_hc_post_, d_hc_comb_, d_pre_mix_b_, hilo,
+                            first.sub ? nullptr : d_h4_b_, d_pre_mix, first.sub ? tp1_lm_frame_->hc_post : d_hc_post_,
+                            first.sub ? tp1_lm_frame_->hc_comb : d_hc_comb_, p21b_x_scratch(g), d_x_norm_, d_act_fp8_,
+                            d_act_scale_, nullptr, 0, d_mhc_rsqrt_, d_router_raw_, stream_,
+                            /*eligible=*/!last_moe_only && M >= 4096 && d_mhc_rsqrt_ != nullptr, first);
+                    };
+                    router_ready = std::exchange(attn_bf16, false) ? step(reinterpret_cast<const __nv_bfloat16*>(d_sub_out_))
+                                                                   : step(d_sub_out_);
+                    s2_sinkhorn_done = true;
                 } else {
                     if (env_prefill_mhc64() && M_q >= 1024) {
                         const int g = ds41_mhc64_grid(M_q, sm_count_, /*write_x_norm=*/1);
@@ -1338,6 +1404,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         if (op_prof_) prof_end(op_prof_->mhc_ffn_ms);
     }
 
+    if (h4_due || attn_bf16) {
+        if (err_out) *err_out = "prefill mHC: no kernel took what the attention left";
+        return false;
+    }
+
     const bool can_fuse_smallm_ffn_to_next =
         (!force_prefill_kernels) && (M_q == M) && (next_lw_for_fusion != nullptr) && (M <= 128 || binv_mhc_smallm) && !sp_active &&
         (next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32) &&
@@ -1378,7 +1449,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             next_lw_for_fusion->hc_attn_base.data, next_lw_for_fusion->hc_attn_base.dtype,
             static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
             nullptr, pm_b_sp + r * kHcMult, next_post + r * kHcMult, next_comb + r * 16u,
-            get_p21b_x_scratch(g), x_sp + r * H, fp8_sp + r * H, sc_sp + r * (H / 32), nullptr,
+            p21b_x_scratch(g), x_sp + r * H, fp8_sp + r * H, sc_sp + r * (H / 32), nullptr,
             rows, H, kRmsNormEps, need_x_norm, /*x_norm_evict_last=*/false,
             /*ffn_band_cols=*/0, /*ffn_band_row_stride=*/0);
     };
@@ -1396,7 +1467,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         ds41::tp2_wave_lm::env_prefill_mhc_behind_rs() && layer_id + 1 < kNumLayers && !split_ffn_mhc &&
         next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32 &&
         !split_prefill_mhc(next_lw_for_fusion->hc_attn_fn, next_lw_for_fusion->attn_norm, d_hc_attn_hilo_[layer_id + 1])) {
-        const uint4* const hilo = get_p21b_hilo(next_lw_for_fusion->hc_attn_fn, d_hc_attn_hilo_[layer_id + 1]);
+        const uint4* const hilo = p21b_hilo(next_lw_for_fusion->hc_attn_fn, d_hc_attn_hilo_[layer_id + 1]);
         if (ds41::prefill_p21b::should_use_mhc_p21b(p21b_mhc_on, M_mhc_q, H, hilo != nullptr,
                                                     next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
             sp_moe_rs_on_summed_ = [&, hilo](size_t done) {
@@ -1414,7 +1485,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                           &moe_wh_armed, &moe_wh_high_m,
                           use_direct_moe_ag, use_skip_h4b ? d_sub_out_band_bf16_ : nullptr,
                           ffn_ar_cb ? &ffn_ar_cb : nullptr,
-                          &moe_dmr_armed, &moe_dmr_use_rsag, &moe_wh_2w_armed, moe_first, short_prompt_lpt, router_ready)) {
+                          &moe_dmr_armed, &moe_dmr_use_rsag, &moe_wh_2w_armed, moe_first, short_prompt_lpt, router_ready,
+                          tail_rows)) {
         return false;
     }
 
@@ -1454,7 +1526,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 const int need_x_norm = (is_kv_source_layer(next_lid) || is_index_source_layer(next_lid)) ? 1 : 0;
                 const bool p21b_s3_elig = (!sp_cyclic4 || c4_hc_3bank_ok);
                 const uint4* p21b_hilo_s3 = p21b_s3_elig
-                    ? get_p21b_hilo(next_lw_for_fusion->hc_attn_fn,
+                    ? p21b_hilo(next_lw_for_fusion->hc_attn_fn,
                                     (next_lid < kNumLayers) ? d_hc_attn_hilo_[next_lid] : nullptr)
                     : nullptr;
                 if (p21b_s3_elig && ds41::prefill_p21b::should_use_mhc_p21b(
@@ -1496,9 +1568,12 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                {h4_b_sp, ffn_post_sp, ffn_comb_sp, pm_a_sp_q, h4_a_sp_q, mix_sp, x_sp, rsqrt_sp, fp8_sp,
                                 sc_sp, M_mhc_q, M_mhc_q_uniform});
         } else {
-            launch_ffn_to_next(layer_id, *next_lw_for_fusion, d_sub_out_,
-                               {d_h4_b_, d_hc_post_, d_hc_comb_, d_pm_q, d_h4_q, d_hc_mixes_, d_x_norm_, d_mhc_rsqrt_,
-                                d_act_fp8_, d_act_scale_, M_q, M_q});
+            // Behind the encoder the next layer may crop its rows, and then it wants the mixes.
+            const bool sinkhorn = w1_p21b && next_lid < kNumEncoderLayers;
+            s3_sinkhorn_done = launch_ffn_to_next(
+                layer_id, *next_lw_for_fusion, d_sub_out_,
+                {d_h4_b_, d_hc_post_, d_hc_comb_, d_pm_q, d_h4_q, d_hc_mixes_, d_x_norm_, d_mhc_rsqrt_, d_act_fp8_,
+                 d_act_scale_, M_q, M_q, sinkhorn ? d_pre_mix_b_ : nullptr, d_hc_post_, d_hc_comb_});
         }
         if (next_attn_carry_out) {
             *next_attn_carry_out = split_next_mhc

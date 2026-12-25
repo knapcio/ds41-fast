@@ -227,6 +227,62 @@ void test_level3_c16_short_blk_and_binv() {
 }
 
 // ============================================================================
+// DS41_DSPARK_BLK_BY_CHATS: the short block follows the chats of the step, not the chats that draft
+// ============================================================================
+void test_blk_by_chats() {
+    using namespace ds41::predraft_p27d;
+
+    // Off when unset. One and two nodes only, whatever the variable says.
+    unsetenv("DS41_DSPARK_BLK_BY_CHATS");
+    for (int w = 1; w <= 4; ++w) assert(!env_dspark_blk_by_chats(w));
+    setenv("DS41_DSPARK_BLK_BY_CHATS", "1", 1);
+    assert(env_dspark_blk_by_chats(1) && env_dspark_blk_by_chats(2));
+    assert(!env_dspark_blk_by_chats(3) && !env_dspark_blk_by_chats(4));
+    setenv("DS41_DSPARK_BLK_BY_CHATS", "0", 1);
+    assert(!env_dspark_blk_by_chats(2));
+    unsetenv("DS41_DSPARK_BLK_BY_CHATS");
+    assert(fold_dspark_blk_by_chats_agreement(12345u, false) == 12345u);
+    assert(fold_dspark_blk_by_chats_agreement(12345u, true) != 12345u);
+
+    // What draft_dspark_block computes on every rank from the mark.
+    const auto body_blk = [](int B, int K, bool mark, bool binv_exact) {
+        const int chats = mark ? std::max(B, kC16ShortBlkMinBatch) : B;
+        return resolve_dspark_body_blk(B, K, false, resolve_c16_short_blk(chats, 3, binv_exact), 2048, mark);
+    };
+    int marked = 0;
+    for (int chats = 1; chats <= 16; ++chats) {
+        for (int B = 0; B <= chats; ++B) {
+            for (int K = 0; K <= 8; ++K) {
+                for (const int step_blk : {0, 2, 3}) {
+                    assert(!wide_step_mark(false, chats, B, K, step_blk, false)); // off
+                    assert(!wide_step_mark(true, chats, B, K, step_blk, true));   // single-chat exactness mode
+                    const bool mark = wide_step_mark(true, chats, B, K, step_blk, false);
+                    assert(mark == (chats >= 8 && B > 0 && B < 8 && step_blk != 0 && K <= step_blk));
+                    if (B == 0 || K == 0) continue;
+                    const int before = resolve_dspark_body_blk(B, K, false, resolve_c16_short_blk(B, 3, false), 2048);
+                    const int now    = body_blk(B, K, mark, false);
+                    if (!mark) assert(now == before);
+                    if (mark) {
+                        assert(before == 5 && now == 3);
+                        ++marked;
+                    }
+                    assert(now >= K); // a block never holds fewer rows than drafts
+                }
+            }
+        }
+    }
+    assert(marked > 0);
+    // Two nodes, 8 chats, 13 verify rows: 5 chats draft one token. Layers 1 and 2 go from 25 rows to 15.
+    assert(wide_step_mark(true, 8, 5, 1, 3, false));
+    assert(5 * body_blk(5, 1, true, false) == 15 && 5 * body_blk(5, 1, false, false) == 25);
+    // A refiner keeps its block of five, and so does a step that needs more than three tokens.
+    assert(resolve_dspark_body_blk(5, 1, true, 3, 2048, true) == 5);
+    assert(resolve_dspark_body_blk(5, 4, false, 3, 2048, true) == 5);
+
+    std::printf("[PASS] test_blk_by_chats (%d marked shapes, W=3/W=4 unchanged)\n", marked);
+}
+
+// ============================================================================
 // Test 3: Candidate-Union Deduplicated SVD-256 Rescore (Host 0-ULP Exactness
 //         + Zipfian C16 M=80 Memory Savings Audit)
 // ============================================================================
@@ -854,6 +910,7 @@ int main() {
     test_lead_cutoff_has_one_parser();
     test_level1_predraft_compaction();
     test_level3_c16_short_blk_and_binv();
+    test_blk_by_chats();
     test_svd_candidate_union_host();
     test_multirank_ctrl_coalescing_harness();
     std::printf("ALL PASS 27D HOST TESTS PASSED!\n");

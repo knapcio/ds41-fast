@@ -159,7 +159,7 @@ static void slowest_read(const std::string& path) {
     eg::ReaderOptions o;
     o.slab_bytes = 256u * 1024u;
     CHECK(r.open(path, o));
-    rings.open(path, o, 3);
+    rings.open(path, o, 3, 1);
     std::vector<uint8_t> plain(eg::kPageBytes), timed(eg::kPageBytes);
     auto read = [&](std::vector<uint8_t>& dst) {
         CHECK(r.read_one(8 * eg::kPageBytes, r.slab_slice(0, eg::kPageBytes), eg::kPageBytes));
@@ -391,6 +391,35 @@ static void line_format() {
     CHECK(es::format_line(s, sizeof(s), -2147483647, l) < static_cast<int>(sizeof(s)));
 }
 
+static void prefill_line() {
+    es::PrefillWaits w;
+    es::PrefillLine l;
+    CHECK(!w.begin_pass(16, false, l)); // nothing before
+    w.waited(0, 5000000u);              // a decode pass is not a prefill
+    CHECK(!w.begin_pass(32768, true, l));
+    w.handover(1000000u);
+    w.handover(500000u);
+    w.waited(0, 240000000u);
+    w.waited(1, 65000000u);
+    std::thread a([&] { w.read(0, 200000000u, 390000u, 300000u); });
+    std::thread b([&] { w.read(1, 560000000u, 380000u, 290000u); w.read(1, 1000000u, 1u, 1u); });
+    a.join();
+    b.join();
+    CHECK(w.begin_pass(8, false, l));
+    CHECK(l.rows == 32768 && l.handover_ns == 1500000u && l.wait_ns[0] == 240000000u && l.wait_ns[1] == 65000000u);
+    CHECK(l.read_ns[1] == 561000000u && l.missing[0] == 390000u && l.missing[1] == 380001u && l.pages[1] == 290001u);
+    char text[384];
+    CHECK(es::format_prefill_line(text, sizeof(text), 0, l) > 0);
+    CHECK(std::string(text) == "[ds41_engram] rank=0 prefill M=32768 handover_ms=1.5 wait_ms=240.0,65.0 read_ms=200.0,561.0 "
+                               "missing=390000,380001 pages=300000,290001\n");
+    CHECK(!w.begin_pass(8, false, l) && l.rows == 0 && l.read_ns[1] == 0u); // printed once
+    es::PrefillLine big;
+    big.rows = 1 << 30;
+    big.handover_ns = ~0ull;
+    big.wait_ns = big.read_ns = big.missing = big.pages = {~0ull, ~0ull};
+    CHECK(es::format_prefill_line(text, sizeof(text), 3, big) < static_cast<int>(sizeof(text)));
+}
+
 int main() {
     char path[] = "/tmp/ds41_engram_stall_XXXXXX";
     const int fd = ::mkstemp(path);
@@ -410,6 +439,7 @@ int main() {
     recorder_synchronous_fetch();
     recorder_threads();
     line_format();
+    prefill_line();
     ::unlink(path);
     std::puts("test_engram_stall_host: OK");
     return 0;

@@ -88,6 +88,29 @@ int main() {
       ]
     })";
 
+    // A byte 0 would cut a name off without a word, and \u is not decoded: both are refused.
+    for (const std::string& bad : {std::string(1, '\0'), std::string("\\u0000"), std::string("\n")}) {
+        std::string json = ring4_json;
+        const size_t at = json.find("rocep1s0f0");
+        json.insert(at + 10u, bad);
+        SparknetRankConfig cfg{};
+        std::string err;
+        assert(!load_rank_config_from_json_text(json, 0, -1, cfg, err) && !err.empty());
+    }
+
+    { // Anywhere else in the map, any escape is fine.
+        std::string json = ring4_json;
+        const std::string key = "\"rank\"";
+        for (size_t at = json.find(key); at != std::string::npos; at = json.find(key, at)) {
+            const std::string note = R"("note": "Caf\u00e9\tno. 1", )";
+            json.insert(at, note);
+            at += note.size() + key.size();
+        }
+        SparknetRankConfig cfg{};
+        std::string err;
+        assert(load_rank_config_from_json_text(json, 3, -1, cfg, err) && cfg.rank == 3 && cfg.hca_names[0] == "rocep1s0f0");
+    }
+
     for (int r = 0; r < 4; ++r) {
         SparknetRankConfig cfg{};
         std::string err;

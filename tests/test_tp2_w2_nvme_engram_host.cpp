@@ -159,6 +159,7 @@ void test_suite_1_role_major_pipelining() {
         Tp2NvmeEngineConfig ecfg{};
         ecfg.stripe_policy    = StripePolicy::Mdts128K;
         ecfg.pad_mod8_enabled = true;
+        ecfg.read_window      = false; // the two phases; the window has its own suite in test_tp2_nvme_uring_host.cpp
         Tp2NvmeUringEngine eng;
         W2_CHECK(eng.init(ecfg, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
 
@@ -432,16 +433,17 @@ void test_suite_2_arbiter_and_defensive_storage() {
             submitted, fault);
         W2_CHECK(ok && submitted == 16u && fault == NvmeFaultCode::None && calls == 5u);
 
-        // Persistent EAGAIN hits bounded timeout cleanly with NvmeFaultCode::Timeout!
-        submitted = 0u;
-        const bool ok_to = flush_sq_bounded(
-            8u, 15u,
-            [](uint32_t, int& err_out) noexcept -> int {
-                err_out = EAGAIN;
-                return -1;
-            },
-            submitted, fault);
-        W2_CHECK(!ok_to && submitted == 0u && fault == NvmeFaultCode::Timeout);
+        // Persistent EAGAIN hits bounded timeout cleanly with NvmeFaultCode::Timeout! So do signals that never stop.
+        for (const int persistent : {EAGAIN, EINTR}) {
+            const bool ok_to = flush_sq_bounded(
+                8u, 15u,
+                [persistent](uint32_t, int& err_out) noexcept -> int {
+                    err_out = persistent;
+                    return -1;
+                },
+                submitted, fault);
+            W2_CHECK(!ok_to && submitted == 0u && fault == NvmeFaultCode::Timeout);
+        }
 
         // max_sqe_bytes = 0x7FFFF000u guard
         static_assert(kMaxSqeBytes == 0x7FFFF000u);

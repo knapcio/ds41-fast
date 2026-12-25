@@ -36,6 +36,7 @@
 //      enforcing `M * 6 <= min_layer_cap`.
 // ============================================================================
 
+#include "ds41_offload_step_price.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 
 #include <algorithm>
@@ -273,6 +274,7 @@ struct KnapsackPhysics {
     double   overlap_efficiency = 0.90;
     bool     role_major_pipe    = true;  // W2 Role-Major W13->W2 overlap factor
     uint32_t split_row_limit    = 0u;    // Last row count of the split decode path; 0 = no such limit
+    offload_price::StepPrice price = offload_price::kTwoRankEach;
 };
 
 // Host round trip per layer on the prefill bank path: the host reads the active experts back before it starts the NVMe
@@ -351,7 +353,8 @@ public:
         cfg_.physics.min_layer_cap    = std::clamp<uint32_t>(min_layer_cap, kTopK, kNumExperts);
     }
 
-    // Deterministic TP=2 NVMe-aware verify step time `ver_ms_at(M, ewma_p_cold)` (ZERO wall-clock reads!).
+    // Deterministic NVMe-aware verify step time `ver_ms_at(M, ewma_p_cold)` (ZERO wall-clock reads!). The one formula
+    // of all planners; `phys.price` holds what differs between them and between one and two ranks.
     static double ver_ms_at(
         uint32_t verify_rows_m,
         uint32_t active_reqs,
@@ -368,29 +371,23 @@ public:
         if (out_cold_per_layer) *out_cold_per_layer = cold_l;
 
         const double blob_mb = static_cast<double>(phys.expert_slot_bytes) / 1e6;
-        const double dense_attn_l_ms = 0.62 + 0.008 * static_cast<double>(m);
+        const double dense_attn_l_ms = phys.price.layer_ms + phys.price.row_ms * static_cast<double>(m);
         const double hot_moe_l_ms    = (hot_l * blob_mb) / std::max(10.0, phys.dram_bw_gbs);
         const double cold_moe_l_ms   = (cold_l * blob_mb) / std::max(10.0, phys.dram_bw_gbs);
 
-        double exposed_nvme_l_ms = exposed_nvme_ms(phys, m, cold_l, hot_moe_l_ms);
+        double exposed_nvme_l_ms = phys.price.read_share * exposed_nvme_ms(phys, m, cold_l, hot_moe_l_ms);
 
         // Smooth max(rank0, rank1) NVMe tail-skew penalty on exposed NVMe time when linear cold
         // demand exceeds sustainable per-layer overlap budget (> 2.5 cold experts/layer at C>=4).
         if (c >= 4u && exposed_nvme_l_ms > 0.0) {
             const double linear_cold_l = draws * pc;
-            if (linear_cold_l > 2.5) {
-                exposed_nvme_l_ms *= (1.0 + 0.08 * (linear_cold_l - 2.5));
+            if (linear_cold_l > offload_price::kSkewFreeColds) {
+                exposed_nvme_l_ms *= (1.0 + phys.price.read_skew * (linear_cold_l - offload_price::kSkewFreeColds));
             }
         }
 
         const double per_layer_ms = dense_attn_l_ms + hot_moe_l_ms + cold_moe_l_ms + exposed_nvme_l_ms;
         return static_cast<double>(kNumLayers) * per_layer_ms;
-    }
-
-    // DSpark 3-layer RAM-pinned drafter cost (0.0 ms when k == 0).
-    static double draft_ms_at(uint32_t neural_reqs, uint32_t max_neural_k) noexcept {
-        if (neural_reqs == 0u || max_neural_k == 0u) return 0.0;
-        return static_cast<double>(max_neural_k) * (0.52 + 0.16 * static_cast<double>(neural_reqs));
     }
 
     // Expected emitted tokens E_i(k) for a stream given its acceptance model.
@@ -486,7 +483,7 @@ public:
                 }
             }
             o_vms = ver_ms_at(m_tot, c, ewma_p_cold, cfg_.physics, &o_cold);
-            o_dms = draft_ms_at(o_n_neural, o_max_nk);
+            o_dms = cfg_.physics.price.draft_ms(o_n_neural, o_max_nk);
             o_sms = o_vms + o_dms;
             return (o_sms > 1e-6) ? (1000.0 * e_tot / o_sms) : 0.0;
         };

@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
+#include <string_view>
+
+#include "ds41_config.h"
+#include "ds41_tp_layout.hpp"
 
 namespace ds41::pack {
 
@@ -80,6 +85,43 @@ struct TensorEntry {
 };
 static_assert(sizeof(TensorEntry) == 232, "TensorEntry layout mismatch");
 #pragma pack(pop)
+
+// Do the packs of all ranks hold this tensor in full? The counterpart of tp4_shard_policy() in pack/pack_model_1214.py.
+// What an option of the packer can split is told by its size. Vision is left out: --shard-vision splits it. The engine
+// refuses a pack with a part of engram.wkv.
+inline bool held_in_full(const TensorEntry& e, std::string_view name) noexcept {
+    const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    const uint64_t block = has(".scale") ? uint64_t{ds41::tp::kScaleBlock} : 1u; // a scale stands for 32 weights
+    const auto rows = [&](int full) { return e.shape[0] * block == static_cast<uint64_t>(full); };
+    const auto cols = [&](int full) { return e.ndim == 2u && e.shape[1] * block == static_cast<uint64_t>(full); };
+    if (e.section == SEC_VISION_VIT || has(".ffn.experts.") || name == "head.weight") return false;
+    if (name == "embed.weight") return rows(ds41::kVocabSize);
+    if (has(".attn.wq_b.")) return rows(ds41::kNumHeads * ds41::kHeadDim);
+    if (has(".attn.wo_a.")) return rows(ds41::tp::kOMidDim);
+    if (has(".attn.wo_b.")) return cols(ds41::tp::kOMidDim);
+    if (has(".attn.attn_sink")) return rows(ds41::kNumHeads);
+    if (has(".ffn.shared_experts.")) return has(".w2.") ? cols(ds41::kMoeInterSize) : rows(ds41::kMoeInterSize);
+    return true;
+}
+
+// Digest of all tensors that every rank has in full, from their SHA-256 in the table. Packs of other weights differ
+// here, also if the index and the number of tensors are the same. The order of the table doesn't matter.
+inline uint64_t replicated_weights_digest(const TensorEntry* entries, size_t n) noexcept {
+    uint64_t sum = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        const TensorEntry& e = entries[i];
+        const std::string_view name(e.name, ::strnlen(e.name, sizeof(e.name)));
+        if (!held_in_full(e, name)) continue;
+        uint64_t h = 14695981039346656037ULL;
+        const auto add = [&h](const void* data, size_t len) {
+            for (size_t b = 0u; b < len; ++b) h = (h ^ static_cast<const uint8_t*>(data)[b]) * 1099511628211ULL;
+        };
+        add(name.data(), name.size());
+        add(e.sha256, sizeof(e.sha256));
+        sum += h;
+    }
+    return sum;
+}
 
 // ============================================================================
 // Exact Hybrid 1-bit / 2-bit / Raw UE8M0 Scale Coding

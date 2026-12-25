@@ -65,6 +65,11 @@ inline constexpr uint32_t kTp2DoorbellMaxPromotions = 100u;  // 100 x 32 B = 3,2
 
 // Mirrors ds41::comm::kRingStatusTransportFailed (= 3u) without pulling in ring headers.
 inline constexpr uint32_t kTp2RingStatusTransportFailed = 3u;
+// Stops the ring after a failed read. An earlier fault keeps its code, which says what went wrong first.
+inline void latch_ring_fault(uint32_t* word) noexcept {
+    uint32_t none = 0u;
+    (void)__atomic_compare_exchange_n(word, &none, kTp2RingStatusTransportFailed, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
 
 // Uniform 9.000 MiB Role-Major W13/W2 raw-UE8M0 expert blob geometry (packer, kernels, NVMe proxy).
 //   W13 block (6.000 MiB = 48 x 128 KiB): [W1, W3, S1, S3, 24 KiB zero pad]

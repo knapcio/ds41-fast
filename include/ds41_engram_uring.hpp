@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1854,7 +1856,7 @@ private:
             taken = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE) - head0;
             if (taken >= total) break;
             if (rc == 0 || (rc < 0 && err != EINTR && err != EAGAIN && err != EBUSY)) break;
-            if (rc < 0 && (err == EAGAIN || err == EBUSY)) {
+            if (rc < 0) {
                 if (std::chrono::steady_clock::now() >= flush_deadline) break;
                 if (attempt < 64u) std::this_thread::yield();
                 else if (attempt < 256u) std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -2576,6 +2578,10 @@ public:
             sr.run_begin, sr.run_end, reader, lease, dst_raw_rows, row_bytes, slice_bytes, mode, dst_row_capacity);
     }
 
+    // Called before every batch of reads with the part of the runs that is done. It may wait, not fail. Null: no gate.
+    using BatchGate = std::function<void(size_t done, size_t total)>;
+    void set_batch_gate(BatchGate gate) { gate_ = std::move(gate); }
+
     const std::vector<CoalescedPageTask>&    sorted_tasks() const noexcept { return sorted_tasks_; }
     const std::vector<CoalescedReadRun>&     runs() const noexcept { return runs_; }
     const std::vector<CoalescedStripeRange>& stripes() const noexcept { return stripes_; }
@@ -2899,6 +2905,7 @@ private:
                 }
 
                 if (reqs_scratch_.empty()) return false;
+                if (gate_) gate_(r - run_begin, run_end - run_begin);
                 const bool fire_cb = (on_first_submit != nullptr && r == run_begin);
                 if (!reader.read_batch(reqs_scratch_.data(),
                                        static_cast<uint32_t>(reqs_scratch_.size()),
@@ -2965,6 +2972,7 @@ private:
         return true;
     }
 
+    BatchGate gate_;
     std::vector<CoalescedPageTask>    sorted_tasks_;
     std::vector<CoalescedPageTask>    radix_scratch_;
     std::vector<CoalescedReadRun>     runs_;
