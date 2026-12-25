@@ -175,6 +175,17 @@ void test_memory_and_policy_invariants() {
     { auto p = ok; p.sp_active = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "SP prefill ineligible"); }
     { auto p = ok; p.force_prefill_kernels = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "force_prefill ineligible"); }
     { auto p = ok; p.world_size = 1; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP1 ineligible"); }
+    { // DS41_TP1_MHC_SIDE: one node without a ring, and no other world size
+        auto p = ok;
+        p.one_node_side        = true;
+        p.ar_overlap_supported = false;
+        for (int w : {2, 3, 4}) { p.world_size = w; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "a ring world needs its ring"); }
+        p.world_size = 1;
+        CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP1 on its own stream is eligible");
+        { auto q = p; q.force_prefill_kernels = true; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(q), "TP1 prefill kernels ineligible"); }
+        { auto q = p; q.has_dedicated_scratch = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(q), "TP1 without scratch ineligible"); }
+        { auto q = p; q.env_enabled = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(q), "TP1 follows DS41_MHC_BEHIND_AR"); }
+    }
     { auto p = ok; p.world_size = 2; CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP2 with a ring is eligible"); }
     { auto p = ok; p.world_size = 2; p.ar_overlap_supported = false; CHECK(!ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP2 without a ring is not"); }
     { auto p = ok; p.world_size = 3; CHECK(ds41::mhc_behind_ar::can_defer_mhc_behind_ar(p), "TP3 with a ring is eligible"); }

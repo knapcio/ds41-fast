@@ -132,6 +132,16 @@ inline size_t env_attn_l2pf_cap_bytes() noexcept {
     return raw & ~static_cast<size_t>(127u); // 128B cache-line aligned
 }
 
+// DS41_ATTN_L2PF_LATE_JOIN (opt-in, only "1"): one and two nodes let wo_a start while the attention-core prefetch may still
+// run, as three and four nodes always do. It only reads weights, so nothing waits for it but the end of the segment.
+inline bool env_attn_l2pf_late_join() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("DS41_ATTN_L2PF_LATE_JOIN");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 inline int env_attn_l2pf_ctas() noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_CTAS");
     if (!v || v[0] == '\0') return kAttnL2pfDefaultCtas;
