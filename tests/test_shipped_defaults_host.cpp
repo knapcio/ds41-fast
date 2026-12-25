@@ -96,6 +96,7 @@
 #include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp2_expert_cache.hpp"
+#include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
@@ -497,6 +498,10 @@ std::vector<Row> table() {
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},
         {"DS41_TEST_IDLE_LOAD_FAULT", "0", kTest, {}, "src/runtime/26d_tp2_idle_load.cuh", "std::getenv(\"DS41_TEST_IDLE_LOAD_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
+        {"DS41_TP2_PREFILL_ONE_W2", "0", kOptIn, [] { return n(ds41::tp2_one_w2::env_min_rows()); }},
+        {"DS41_PREFILL_CSR_EARLY", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_csr_early()); }},
+        {"DS41_PREFILL_SHARED_BEHIND_AG", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_shared_behind_ag()); }},
+        {"DS41_PREFILL_MHC_BEHIND_RS", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_mhc_behind_rs()); }},
         {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
              // One and two nodes only.
              using ds41::ced_tail::mask_from_env;

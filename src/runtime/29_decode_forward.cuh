@@ -2064,6 +2064,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         return wire;
     };
+    if (sp_active && nvme_offload_active_ && weights_->world_size() == 2 && !agree_tp2_one_w2(err_out)) return false;
     if (from_l20) {
         if (p32k_l20_handoff) {
             pp_sel = p32k_handoff_pp_sel_;

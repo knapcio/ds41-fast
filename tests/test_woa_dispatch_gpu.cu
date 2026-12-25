@@ -49,6 +49,7 @@
 #include "ds41_pp_profile.cuh"
 #include "ds41_prefill_moe_tma.cuh"
 #include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_engram_dedup.hpp"
 #include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"

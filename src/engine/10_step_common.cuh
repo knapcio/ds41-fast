@@ -1669,6 +1669,12 @@ inline bool prefix_inflight_active(const ds41_engine_t* engine) noexcept {
            engine->prefix_park_enabled && engine->prefix_resume_level > 0 && engine->batch_invariant_exact;
 }
 
+// DS41_DECODE_SHARE on one rank: next to an answer the chunks of a prompt run as passes that stop between layers.
+inline bool passes_beside_answers(const ds41_engine_t* engine) {
+    return engine->slice.share.on() && engine->slice.cfg.force_mask == 0u && !engine->cluster.is_active() && engine->use_tp4_runtime &&
+           !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
+}
+
 // Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
 // shares with nothing, so such requests do not count.
 inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
@@ -1676,14 +1682,16 @@ inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine
     if (!engine->use_tp4_runtime || !engine->prefix_pass_cost_enabled || engine->tp4_runtime.glp_loaded_active()) return p;
     p.chunk = engine->max_prefill_chunk;
     p.prompts = engine->tp4_runtime.shared_prefill_max_parts();
-    p.own = engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk);
     p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
+    const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
+    p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
+    const bool beside_answers = passes_beside_answers(engine);
     for (const auto& [id, q] : engine->reqs) {
         if (q.cancelled || q.faulted()) continue;
         const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
-        if (left <= 0) p.own = 0; // the chunks of one prompt go one by one while an answer runs
+        if (left <= 0 && !beside_answers) p.own = 0; // then the chunks of one prompt go one by one
         if (left >= ds41::shared_prefill::kMinRows && !q.inflight_hold.active() && q.resume_first_chunk == 0 && !q.micro_cont &&
-            !q.has_vision && !q.grammar.active() && engine->slice.suspended_part(id) == nullptr) {
+            !q.has_vision && !q.grammar.active() && !ds41::prefix_split::is_internal(id) && engine->slice.suspended_part(id) == nullptr) {
             ++p.waiting;
         }
     }

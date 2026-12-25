@@ -56,6 +56,7 @@ public:
         uint64_t          slot_bytes = 0ULL; // one expert in the file, raw or compact
         std::function<uint64_t(uint32_t layer, uint16_t eid)> file_offset;
         std::function<bool(uint64_t wave)> wave_done; // has the GPU finished this wave and all before it?
+        std::function<bool()> front_done;             // and what the layer computes in front of its waves? empty: yes
         std::function<void()> on_thread_start;        // CPU affinity
         NvmeArbiter* arbiter = nullptr;
     };
@@ -175,7 +176,7 @@ public:
             if (!thread_.joinable()) pump_locked(); // host tests
             size_t n = 0u;
             while (at + n < needed_.size() && ready_locked(needed_[at + n])) ++n;
-            const bool idle = done_ == launched_;
+            const bool idle = done_ == launched_ && (!cfg_.front_done || cfg_.front_done());
             if (idle && idle_since == 0ULL) idle_since = steady_now_ns();
             const bool all = at + n == needed_.size();
             if (n > 0u && (all || n >= rule.full || (idle && n >= rule.idle))) {

@@ -336,7 +336,8 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     __nv_bfloat16* d_out_bf16,
     size_t total_elems,
     cudaStream_t stream,
-    std::string* err_out
+    std::string* err_out,
+    const std::function<bool(size_t)>& on_summed
 ) {
     if (total_elems == 0u) return true;
     if (weights_->world_size() <= 1) { // converts FP32 to BF16, so it is never the identity
@@ -352,7 +353,10 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint32_t seq = comm_seq_++;
-    if (!comm_.reducescatter_f32_to_bf16(d_in, reinterpret_cast<uint16_t*>(d_out_bf16), total_elems, stream, seq)) {
+    auto* const out = reinterpret_cast<uint16_t*>(d_out_bf16);
+    const bool behind = on_summed && comm_.reducescatter_f32_to_bf16_behind;
+    if (behind ? !comm_.reducescatter_f32_to_bf16_behind(d_in, out, total_elems, stream, on_summed)
+               : !comm_.reducescatter_f32_to_bf16(d_in, out, total_elems, stream, seq)) {
         if (err_out) *err_out = "TP4 SP reducescatter_f32_to_bf16 callback failed";
         return false;
     }
@@ -372,7 +376,7 @@ bool Ds41Tp4Runtime::run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloa
         return false;
     }
     return run_sp_reducescatter_f32_to_bf16(
-        d_moe_out, d_out_bf16, static_cast<size_t>(sp_pad(M)) * kHiddenSize, stream_, err_out);
+        d_moe_out, d_out_bf16, static_cast<size_t>(sp_pad(M)) * kHiddenSize, stream_, err_out, sp_moe_rs_on_summed_);
 }
 
 bool Ds41Tp4Runtime::run_sp_allgather_bytes(
@@ -380,7 +384,8 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     void* d_out_full,
     size_t quarter_bytes,
     cudaStream_t stream,
-    std::string* err_out
+    std::string* err_out,
+    const std::function<bool()>& on_wire
 ) {
     if (quarter_bytes == 0u) return true;
     if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_quarter, d_out_full, "SP AllGather", err_out);
@@ -393,8 +398,11 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint32_t seq = comm_seq_++;
-    if (!comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
-        if (err_out) *err_out = "TP4 SP allgather_bytes callback failed";
+    const bool behind = on_wire && comm_.allgather_bytes_behind;
+    if (on_wire && !behind && !on_wire()) return false;
+    if (behind ? !comm_.allgather_bytes_behind(d_in_quarter, d_out_full, quarter_bytes, stream, on_wire)
+               : !comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
+        if (err_out && err_out->empty()) *err_out = "TP4 SP allgather_bytes callback failed";
         return false;
     }
     if (op_prof_) {

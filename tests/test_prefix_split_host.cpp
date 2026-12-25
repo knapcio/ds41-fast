@@ -101,6 +101,7 @@ static void test_worth() {
     REQUIRE(ps::worth(1100, 1150, 0, 768));
     REQUIRE(ps::worth(1100, 2200, 0, 768) && !ps::worth(1100, 2201, 0, 768));
     REQUIRE(ps::worth(800, 1824, 0, 768) && !ps::worth(800, 1825, 0, 768));
+    REQUIRE(ps::worth(6000, 7024, 0, 768, true) && !ps::worth(6000, 7025, 0, 768, true)); // cold prompts share passes
     REQUIRE(!ps::worth(1100, 1100, 0, 768));       // nothing left to compute
     REQUIRE(!ps::worth(1100, 1150, 1100, 768));    // the checkpoint exists
     REQUIRE(!ps::worth(1100, 1150, 400, 768));     // most of the gain is there already
