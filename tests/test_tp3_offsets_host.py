@@ -85,7 +85,6 @@ WORLD_ALLOWED = (
     ("06_cluster_mesh.cuh", "world_size_ == 2 && aux_peer_link_", 3, "quad-rail aux link registration of two ranks"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 2 && ring_direct_active())", 1, "direct-ring all-to-all of two ranks"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 2 &&", 1, "quad-rail aux link slab check of two ranks"),
-    ("06_cluster_mesh.cuh", "ring_prefill_rs_enabled_ && world_size_ == 2", 1, "work behind the reduce-scatter, tested on two ranks only"),
     ("06_cluster_mesh.cuh", "const size_t tx_part_cap = (world_size_ == 2)", 1, "even-world all-to-all slot division"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 2) return tp2_host_reducescatter_f32_to_bf16(", 1, "pairwise host reduce-scatter of two ranks"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 2) {", 1, "pairwise host all-gather of two ranks"),
