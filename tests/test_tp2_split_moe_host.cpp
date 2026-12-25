@@ -551,11 +551,11 @@ static void test_wave_b2_fused_promote_and_l2_discard_contract() {
 
     // 1. Mode A vs Mode B launch config planner
     const auto cfg_a_aux = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/true, /*has_ev=*/true);
-    CHECK(cfg_a_aux.is_mode_a && cfg_a_aux.grid_ctas == 16 && cfg_a_aux.overlap_on_aux);
+    CHECK(cfg_a_aux.is_mode_a && cfg_a_aux.grid_ctas == 32 && cfg_a_aux.overlap_on_aux);
     const auto cfg_a_noaux = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/false, /*has_ev=*/true);
-    CHECK(cfg_a_noaux.is_mode_a && cfg_a_noaux.grid_ctas == 16 && !cfg_a_noaux.overlap_on_aux);
+    CHECK(cfg_a_noaux.is_mode_a && cfg_a_noaux.grid_ctas == 32 && !cfg_a_noaux.overlap_on_aux);
     const auto cfg_a_noev = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/true, /*has_ev=*/false);
-    CHECK(cfg_a_noev.is_mode_a && cfg_a_noev.grid_ctas == 16 && !cfg_a_noev.overlap_on_aux);
+    CHECK(cfg_a_noev.is_mode_a && cfg_a_noev.grid_ctas == 32 && !cfg_a_noev.overlap_on_aux);
     const auto cfg_b = sp::plan_tp2_promote_launch(/*is_mode_a=*/false, /*has_aux=*/true, /*has_ev=*/true);
     CHECK(!cfg_b.is_mode_a && cfg_b.grid_ctas == 1 && !cfg_b.overlap_on_aux);
 

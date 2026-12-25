@@ -362,7 +362,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         //   - Phase A: GPU computes hot resident experts (`M_TILE=32` W13 when M >= 12) while CPU proxy fetches cold.
         //   - Phase B: Role-Major W13->W2 pipelined wait + cold compute (`M_TILE=32` W13 when M >= 12).
         //   - Phase C + Epilogue: Canonical ascending-slot FP32 combine (+ shared expert), overlapped on `s_aux_`
-        //     in Mode A with 16-CTA GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
+        //     in Mode A with GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
         //     + `hot_slot_ptrs`/`hot_slot_ids` publish + sparse cold staging clear + `promo_done_seq` release!
         const uint32_t doorbell_flags = tp2_decode_doorbell_flags_;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_split_hot_cold_csr(
@@ -448,7 +448,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         // Join async shared_expert (`s_aux_`) AFTER cold W2 finishes and RIGHT BEFORE Phase C combine!
         if (!finish_shared()) return false;
 
-        // Wave B2: Mode A (`HybridCudaMallocHostNuma`) promotes via 16-CTA GPU D2D publishing
+        // Wave B2: Mode A (`HybridCudaMallocHostNuma`) promotes via GPU D2D publishing
         // `hot_slot_ptrs`/`hot_slot_ids`, and folds both dead-scratch L2 discards (`d_moe_act_fp8_`
         // + `d_moe_act_sc_`, saving 2 launches/layer = 80 launches/step!). In Mode A, overlap the
         // epilogue on `s_aux_` concurrently with `canonical_combine_f32` (intra-layer fork/join).

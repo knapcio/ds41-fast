@@ -306,7 +306,7 @@ inline constexpr Tp2PromoteLaunchConfig plan_tp2_promote_launch(
 ) noexcept {
     Tp2PromoteLaunchConfig cfg{};
     cfg.is_mode_a      = is_mode_a;
-    cfg.grid_ctas      = is_mode_a ? 16 : 1;
+    cfg.grid_ctas      = is_mode_a ? 32 : 1; // 48 are slower beside other work
     cfg.overlap_on_aux = is_mode_a && has_aux_stream && has_sync_events;
     return cfg;
 }
@@ -3638,7 +3638,7 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     }
 
     // Discard dead intermediate SwiGLU FP8/scale scratch AFTER promotion copy completes and BEFORE
-    // grid barrier + `promo_done_seq` release (100% race-free for both grid_ctas=1 and grid_ctas=16).
+    // grid barrier + `promo_done_seq` release (100% race-free for any grid).
     discard_dead_scratch();
 
     __syncthreads();

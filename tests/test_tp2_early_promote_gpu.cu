@@ -216,7 +216,7 @@ int main() {
             Rig r(inter, form);
             CHECK_CUDA(cudaStreamSynchronize(r.s));
             r.check_launcher_refuses();
-            for (const int grid : {1, 16, 48}) {
+            for (const int grid : {1, 16, 32, 48}) {
                 // The whole slot in one go.
                 r.arm(5, false); r.land(false); r.land(true); r.w2_done(5);
                 r.promote(grid, false);
@@ -313,7 +313,7 @@ int main() {
                 CHECK_CUDA(cudaGraphExecDestroy(exec));
                 CHECK_CUDA(cudaGraphDestroy(graph));
             }
-            for (const int grid : {16, 48, 96}) {
+            for (const int grid : {16, 32, 48, 96}) {
                 cudaEvent_t ev[4];
                 for (auto& e : ev) CHECK_CUDA(cudaEventCreate(&e));
                 double whole = 0, early = 0, late = 0;
