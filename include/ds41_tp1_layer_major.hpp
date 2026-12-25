@@ -64,6 +64,11 @@ inline int max_subchunks_from_env(int world_size) noexcept {
 inline int engram_ahead(const char* v) noexcept { return v ? std::clamp(std::atoi(v), 0, 2) : 0; }
 inline int engram_ahead_from_env() noexcept { return engram_ahead(std::getenv("DS41_TP1_ENGRAM_AHEAD")); }
 
+// Chunks of M rows then leave the Engram rows as they are on disk. `direct`: the drive reads straight into pinned memory.
+inline constexpr bool engram_own_rows(int ahead, bool one_rank, bool gpu_dequant, bool direct, int M, int min_rows) noexcept {
+    return ahead != 0 && one_rank && gpu_dequant && direct && M >= min_rows;
+}
+
 // DS41_TP1_LAYER_MAJOR_TAIL (default 1), one rank: a last chunk of 2 to kDecoderTailRows rows goes along too.
 inline bool short_tail(int world_size, const char* v) noexcept {
     return world_size == 1 && (!v || v[0] == '\0' || std::atoi(v) != 0);

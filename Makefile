@@ -660,7 +660,7 @@ $(BUILD)/test_paired_32k_w1w3_host: tests/test_paired_32k_w1w3_host.cpp include/
 
 test-host: $(BUILD)/test_paired_32k_w1w3_host
 
-$(BUILD)/test_engram_p32k_double_buf_host: tests/test_engram_p32k_double_buf_host.cpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_hot_cache.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_engram_p32k_double_buf_host: tests/test_engram_p32k_double_buf_host.cpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_hot_cache.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
 test-host: $(BUILD)/test_engram_p32k_double_buf_host
@@ -1544,7 +1544,7 @@ $(ASAN_BUILD)/test_p24d_w1w3_engram_host: tests/test_p24d_w1w3_engram_host.cpp i
 $(ASAN_BUILD)/test_paired_32k_w1w3_host: tests/test_paired_32k_w1w3_host.cpp include/ds41_prefill_w1w3_pipe.cuh include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
-$(ASAN_BUILD)/test_engram_p32k_double_buf_host: tests/test_engram_p32k_double_buf_host.cpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_hot_cache.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_engram_p32k_double_buf_host: tests/test_engram_p32k_double_buf_host.cpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_hot_cache.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< -o $@
 
 $(ASAN_BUILD)/test_wfet_gumbel_host: tests/test_wfet_gumbel_host.cpp include/ds41_arm64_wfet.hpp include/ds41_sampler.hpp include/ds41_block_verify.hpp include/ds41_cert_head_tc.hpp include/ds41_gumbel_top8_switch.hpp | $(ASAN_BUILD)
