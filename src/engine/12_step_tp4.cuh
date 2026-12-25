@@ -3661,10 +3661,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                         exact_slot_k = slot_depth;
                     }
-                    static const int dev_alt = std::getenv("DS41_DEV_BLK_ALT") ? std::atoi(std::getenv("DS41_DEV_BLK_ALT")) : 0; // DEV ONLY
-                    static uint64_t dev_n = 0; // DEV ONLY
-                    const bool dev_on = dev_alt <= 0 || ((dev_n++ / static_cast<uint64_t>(dev_alt)) & 1u) != 0u; // DEV ONLY
-                    const bool wide_step = dev_on && ds41::predraft_p27d::wide_step_mark(
+                    const bool wide_step = ds41::predraft_p27d::wide_step_mark(
                         engine->dspark_blk_by_chats, active_decode, B_sp, max_k_neural, step_c16_blk, binv_exact_bv_step);
                     const bool need_extract_top2_fork =
                         can_try_spec_fork && !use_gumbel_top8_step && !use_bv_sparse_ot_fork_step;
