@@ -639,6 +639,8 @@ void Ds41KvPool::vmm_drop_held_pages() noexcept {
     if (vmm_cuda_ && !vmm_cuda_->drop_held_pages()) vmm_faulted_ = true;
 }
 
+size_t Ds41KvPool::vmm_held_pages() const noexcept { return vmm_cuda_ ? vmm_cuda_->held.size() : 0u; }
+
 bool Ds41KvPool::vmm_validate_shrink_slabs(const std::vector<int32_t>& slabs) const noexcept {
     if (!vmm_enabled_ || !vmm_cuda_ || vmm_faulted_ || has_active_fork()) return false;
     return vmm_state_.validate_shrink_slabs(slabs);
