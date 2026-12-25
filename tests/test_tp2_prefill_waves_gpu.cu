@@ -26,6 +26,7 @@
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
 
+#include <chrono>
 #include <memory>
 
 namespace ds41::runtime {
@@ -163,6 +164,7 @@ struct Rig {
     Buf<int32_t> wave_experts{2}, wave_tiles{2};
     cudaStream_t compute{}, disk{};
     cudaEvent_t loaded[2]{}, used[2]{};
+    bool one_fence = true; // DS41_W2_ONE_FENCE of the next tensor-core sweeps
 
     // `rows`: of the largest chunk, `all_rows`: of the chunks behind one set of waves.
     explicit Rig(const Slots& s, int rows, int all_rows)
@@ -317,6 +319,7 @@ struct Rig {
         l.work_items = items.p; l.num_work = jobs.p; l.work_cap = kCap;
         l.inter_fp8 = inter.p; l.inter_scale = inter_sc.p; l.band = band.p;
         l.ticket = ticket.p + size_t(first_row) * tma::kW2Bands; l.w2_ctr = ctr.p; l.sm_count = kSms;
+        l.one_fence = one_fence;
         return l;
     }
 
@@ -380,13 +383,17 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                 same(what + (form == Form::kCompactFile ? ", scalar, compact file" : ", scalar, compact"));
             }
             for (const Form form : {Form::kRaw, Form::kCompactResidents, Form::kCompactFile}) {
-                const std::string how =
-                    what + (form == Form::kRaw ? "" : form == Form::kCompactResidents ? ", compact" : ", compact file");
-                CHECK_TRUE(rig.sweep({&c}, on, true, alias, form) == waves, "wave count");
-                same(how);
-                if (waves < 3) continue;
-                CHECK_TRUE(rig.queued_sweep(c, on, alias, form) == waves, "wave count");
-                same(how + ", queued");
+                for (const bool one_fence : {false, true}) {
+                    rig.one_fence = one_fence;
+                    const std::string how =
+                        what + (form == Form::kRaw ? "" : form == Form::kCompactResidents ? ", compact" : ", compact file") +
+                        (one_fence ? ", one fence" : ", two fences");
+                    CHECK_TRUE(rig.sweep({&c}, on, true, alias, form) == waves, "wave count");
+                    same(how);
+                    if (waves < 3) continue;
+                    CHECK_TRUE(rig.queued_sweep(c, on, alias, form) == waves, "wave count");
+                    same(how + ", queued");
+                }
             }
         }
     }
@@ -409,6 +416,20 @@ int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks) {
     return int(2 * chunks.size());
 }
 
+// Only a print: what the second fence costs. All waves of a chunk, W1/W3 and the copies of the test included.
+void time_fences(Rig& rig, Chunk& c) {
+    double ms[2] = {1e30, 1e30};
+    const auto on = residents(252, 7);
+    for (int i = 0; i < 12; ++i) {
+        rig.one_fence = (i & 1) != 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        rig.queued_sweep(c, on, false, Form::kCompactFile);
+        const std::chrono::duration<double, std::milli> t = std::chrono::steady_clock::now() - t0;
+        ms[i & 1] = std::min(ms[i & 1], t.count());
+    }
+    std::printf("M=%5d: sweep with two fences %.2f ms, with one %.2f ms (best of 6)\n", c.M(), ms[0], ms[1]);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -428,10 +449,7 @@ int main(int argc, char** argv) {
     CHECK_TRUE(sms == kSms, "this test is for GB10 (48 SMs)");
     CHECK_TRUE(w::init_prefill_w1w3_p24d_kernel_attributes(), "P24D shared memory");
     using namespace ds41::runtime;
-    CHECK_CUDA(cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, false, false, kI>),
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
-    CHECK_CUDA(cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, false, false, kI>),
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CHECK_CUDA(init_tp2_wave_w2(kI));
 
     const Slots slots;
     const int short_rows[2] = {std::min(g_max_m, 700), 129};
@@ -452,6 +470,7 @@ int main(int argc, char** argv) {
     const int m0 = w::kP43aMinM;
     Chunk a(zipf(g_max_m, 1.1, ++seed), ++seed), b(zipf(g_max_m, 1.1, ++seed), ++seed);
     checks += several_chunks(rig, {&a, &b});
+    time_fences(rig, a);
     // Small chunks: the last one of a prompt, or several short prompts.
     Chunk x(zipf(g_max_m, 1.0, ++seed), ++seed), y(zipf(short_rows[0], 1.1, ++seed), ++seed), z(hot_six(short_rows[1], 40), ++seed);
     checks += several_chunks(rig, {&x, &y, &z});

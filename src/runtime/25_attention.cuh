@@ -2456,6 +2456,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             }
         }
         o_act_fp8_fused = true;
+    } else if (static_cast<size_t>(M_q) * H_local * kHeadDim * sizeof(__nv_bfloat16) > o_local_bytes_) {
+        // The two kernels below are for a few rows, or for a chunk with every faster one switched off.
+        if (err_out) *err_out = "attention output of " + std::to_string(M_q) + " rows does not fit, set DS41_SCRATCH_FIT=0";
+        return false;
     } else if ((H_local & 15) == 0) {
         int flash_splits = 1;
         if (M_q <= 2)       flash_splits = 16;

@@ -37,12 +37,13 @@ struct Tp2WaveLaunch {
     uint32_t* ticket; // [M, kW2Bands], zero before the first wave and after the last
     uint32_t* w2_ctr; // zero
     int       sm_count;
+    bool      one_fence; // DS41_W2_ONE_FENCE
 };
 
-template <bool FRESH, bool DISCARD, int I>
+template <bool FRESH, bool DISCARD, bool ONE_FENCE, int I>
 void launch_tp2_wave_w2(const Tp2WaveLaunch& w, float* acc, int group, cudaStream_t stream) {
     namespace tma = ds41::tp2_prefill_tma;
-    rt_prefill_moe_w2_p24a_kernel<DISCARD, false, false, false, P24aRawTx, FRESH, false, false, I>
+    rt_prefill_moe_w2_p24a_kernel<DISCARD, false, false, false, P24aRawTx, FRESH, ONE_FENCE, false, I>
         <<<w.sm_count, 512, 65536, stream>>>(
             w.inter_fp8, w.inter_scale, w.expert_rows, w.pair_slot, w.expert_offs, w.active_exp,
             w.tile_ei, w.tile_moff, w.num_tiles, w.table->w2, w.table->s2, nullptr,
@@ -58,16 +59,20 @@ auto with_tp2_wave_width(int inter, Fn&& fn) {
                                    : fn(std::integral_constant<int, tma::kInter>{});
 }
 
-// Shared memory of the two W2 kernels below. Once at startup.
+// Shared memory of the W2 kernels below. Once at startup.
 inline cudaError_t init_tp2_wave_w2(int inter) {
     return with_tp2_wave_width(inter, [](auto w) {
         constexpr int I = decltype(w)::value;
-        const cudaError_t e = cudaFuncSetAttribute(
-            (rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, false, false, I>),
-            cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-        return e != cudaSuccess ? e : cudaFuncSetAttribute(
-            (rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, false, false, I>),
-            cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        const auto set = [](auto kernel) {
+            return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        };
+        for (const cudaError_t e : {set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, false, false, I>),
+                                    set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, false, false, I>),
+                                    set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, true, false, I>),
+                                    set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, true, false, I>)}) {
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
     });
 }
 
@@ -83,12 +88,16 @@ inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStrea
         tma::w1w3_blocks(w.pairs, w.experts, w.inter));
     return with_tp2_wave_width(w.inter, [&](auto width) {
         constexpr int I = decltype(width)::value;
-        if (w.only) {
-            // Every slot of a row is here: accumulate a few bands at a time in the L2-resident band buffer.
-            launch_tp2_wave_w2<false, true, I>(w, w.band, ds41::prefill_p16b::w2_accumulator_tiles(w.M), stream);
-        } else {
-            launch_tp2_wave_w2<true, false, I>(w, w.out, tma::kW2Bands, stream);
-        }
+        const auto w2 = [&](auto one_fence) {
+            constexpr bool kOne = decltype(one_fence)::value;
+            if (w.only) {
+                // Every slot of a row is here: accumulate a few bands at a time in the L2-resident band buffer.
+                launch_tp2_wave_w2<false, true, kOne, I>(w, w.band, ds41::prefill_p16b::w2_accumulator_tiles(w.M), stream);
+            } else {
+                launch_tp2_wave_w2<true, false, kOne, I>(w, w.out, tma::kW2Bands, stream);
+            }
+        };
+        if (w.one_fence) w2(std::true_type{}); else w2(std::false_type{});
         return cudaGetLastError();
     });
 }
