@@ -24,7 +24,6 @@
 2 22_init_lifecycle.cuh: m < kDsparkLayers
 2 23_cqsp_comm.cuh: M <= sharded_max_m_
 1 24_engram_kv_write.cuh: M <= 32
-1 24_engram_kv_write.cuh: M >= 129
 2 25_attention.cuh: M <= 1024
 1 25_attention.cuh: M <= 128
 1 25_attention.cuh: M <= 16
@@ -78,10 +77,10 @@
 1 26_moe.cuh: M <= kDecodeGraphMaxM
 1 26_moe.cuh: M <= m192::max_m
 2 26_moe.cuh: M <= p13c_max_m
+1 26_moe.cuh: M <= rr::kRouterMaxRows
 2 26_moe.cuh: M <= sh_max_m
 1 26_moe.cuh: M <= sh_p12_max_m
 1 26_moe.cuh: M <= sharded_max_m_
-1 26_moe.cuh: M <= rr::kRouterMaxRows
 6 26_moe.cuh: M > 1024
 3 26_moe.cuh: M > 128
 1 26_moe.cuh: M > 42
@@ -229,6 +228,10 @@
 1 ds41_engram_dedup.hpp: proj_m <= 16
 1 ds41_engram_dedup.hpp: proj_m > 1024
 1 ds41_engram_dedup.hpp: proj_m > kMaxEngramDedupChunk
+1 ds41_kv_layout.hpp: kKvPageTokens = 64
+1 ds41_kv_layout.hpp: kMaxSpecEvenSlots = 8
+1 ds41_kv_layout.hpp: kMaxSpecK = 8
+1 ds41_kv_layout.hpp: rows >= 129
 2 ds41_l2pf_windows.hpp: M <= kAgWqbMaxM
 1 ds41_l2pf_windows.hpp: M <= kAttnArMaxM
 1 ds41_l2pf_windows.hpp: M <= kW1PostMaxM
