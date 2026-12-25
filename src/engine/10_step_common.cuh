@@ -2359,26 +2359,19 @@ inline bool enforce_parked_limits_locked(ds41_engine_t* engine, int32_t keep_slo
 // DS41_KV_VMM: Fail-Stop Coordinated Grow / Shrink / Probe + Active Budget
 // ============================================================================
 
-// Reserve remaining declared lifetime for every active request.
-// When DS41_KV_VMM=1, ALSO reserve any cancelled request that owns a currently suspended
-// prefill slice (which still completes its current chunk and writes KV through chunk end).
-// When DS41_KV_VMM=0, preserves exact v0.8.0 disabled-mode admission parity!
+// Reserve remaining declared lifetime for every active request, and for a cancelled one that owns a suspended prefill slice
+// the rows up to its last chunk there: that chunk still writes its KV, and the slot may be parked afterwards. Three and four
+// nodes count the cancelled one only with DS41_KV_VMM=1, as they always did.
 inline void reserve_active_kv_budget_locked(
     const ds41_engine_t* engine,
     const ds41::runtime::Ds41KvPool* pool,
     ds41::KvAdmissionBudget& b
 ) noexcept {
-    if (!engine->kv_vmm_enabled) {
-        for (const auto& [_, q] : engine->reqs) {
-            if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
-        }
-        return;
-    }
     for (const auto& [_, q] : engine->reqs) {
         if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
     }
     const auto& s = engine->slice;
-    if (!s.active()) return;
+    if (!s.active() || (!engine->kv_vmm_enabled && engine->cfg.world_size > 2u)) return;
     for (const auto& p : s.parts) {
         const size_t first = static_cast<size_t>(p.first), behind = first + static_cast<size_t>(p.rows);
         const int32_t slot = s.slot_ids[first];
