@@ -79,7 +79,7 @@ inline constexpr int kMaxMetaCommit  = 128;             // kSwaWindow = 128
 // the INT8 table (evict_last) and streams the rest (evict_first). Cache hints only: order, sums and bits do not change.
 inline constexpr int kMkKeepAll = 0x7FFFFFFF;
 inline constexpr int kMkL2FitMib = 22; // a table up to this size (two to four nodes) keeps its old hints
-inline constexpr int kDefaultMkL2KeepMib = 0; // 20 was the fastest on one GB10
+inline constexpr int kDefaultMkL2KeepMib = 20; // the fastest on one GB10; 0 = the hints of before
 inline int env_mk_l2_keep_mib() noexcept {
     const char* v = std::getenv("DS41_DSPARK_MK_L2_KEEP_MIB");
     return v && v[0] ? std::max(0, std::min(1024, std::atoi(v))) : kDefaultMkL2KeepMib;

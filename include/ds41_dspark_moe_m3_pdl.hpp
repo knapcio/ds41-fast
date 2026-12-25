@@ -185,7 +185,7 @@ inline constexpr bool m3_width(int inter_rank) noexcept {
 
 // DS41_TP1_DSPARK_FAST_MOE=0|1, one node only: may the drafter leave the older MoE path of about ten kernels at
 // expert width 2304? Both write the same bytes. The other widths do not read the switch.
-inline constexpr bool kDefaultTp1DsparkFastMoe = false;
+inline constexpr bool kDefaultTp1DsparkFastMoe = true;
 inline bool env_tp1_dspark_fast_moe() noexcept {
     return ds41::parse_bool_with_default(std::getenv("DS41_TP1_DSPARK_FAST_MOE"), kDefaultTp1DsparkFastMoe);
 }
