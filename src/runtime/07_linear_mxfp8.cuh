@@ -1418,7 +1418,7 @@ cudaError_t launch_linear_fp8_prequant(
         } else {
             if (aligned_mma && (M >= 129) && env_prefill_opt_enabled() && prefill_cublaslt_allowed() &&
                 env_prefill_superbatch() && groups == 1 && w_col_off == 0 &&
-                a_row_stride == K && c_row_stride == N && w.cols == K && !w.cut_cols && !c_evict_last &&
+                a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
                 ((N & 15) == 0) && ((K & 31) == 0) && ((w_row_off & 31) == 0) &&
                 (eff_binv == 0 || (eff_binv == 1 && M > 1024))) {
                 bool fatal = false;
@@ -1444,7 +1444,7 @@ cudaError_t launch_linear_fp8_prequant(
                 }
             } else if (!env_prefill_superbatch() && prefill_cublaslt_allowed() &&
                        aligned_k128_opt && out_bf16 && groups == 1 && w_col_off == 0 &&
-                       a_row_stride == K && c_row_stride == N && w.cols == K && !w.cut_cols && !c_evict_last &&
+                       a_row_stride == K && c_row_stride == N && w.cols == K && !c_evict_last &&
                        (eff_binv == 0 || (eff_binv == 1 && M > 1024))) {
                 bool fatal = false;
                 cudaError_t fatal_err = cudaSuccess;

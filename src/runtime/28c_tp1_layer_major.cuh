@@ -531,7 +531,9 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         loan = ds41::tp1_lm::plan_loan(group.count, group.chunk_rows, tp2_pool_backing_.resident_slot_stride(),
                                        tp1_lm_lendable(), weights_->world_size(), engram_.start_prefetch_series != nullptr);
         if (loan.frames != group.count) reason = "no slots to borrow";
-        else if (tp2_copy_slots_ > 0) (void)ds41::tp1_lm::add_whole_slots(loan, static_cast<uint32_t>(tp2_copy_slots_), tp1_lm_lendable());
+        else if (tp2_join_on_ && tp2_copy_slots_ > 0) { // only joined launches read copies
+            (void)ds41::tp1_lm::add_whole_slots(loan, static_cast<uint32_t>(tp2_copy_slots_), tp1_lm_lendable());
+        }
     }
     if (tp1_lm_split()) {
         // The ranks must take the same way, and lend the same slots so that their caches stay equal.

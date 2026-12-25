@@ -79,8 +79,8 @@ inline bool short_tail_from_env(int world_size) noexcept {
 inline constexpr int kCopySlots    = 16;
 inline constexpr int kMaxCopySlots = 24;
 inline int copy_slots(int world_size, const char* v) noexcept {
-    const int n = world_size == 1 && v ? std::atoi(v) : 0;
-    return n == 1 ? kCopySlots : std::clamp(n, 0, kMaxCopySlots);
+    const long n = world_size == 1 && v ? std::strtol(v, nullptr, 10) : 0; // too large: LONG_MAX
+    return n == 1 ? kCopySlots : static_cast<int>(std::clamp<long>(n, 0, kMaxCopySlots));
 }
 inline int copy_slots_from_env(int world_size) noexcept { return copy_slots(world_size, std::getenv("DS41_PREFILL_COPY_COLD")); }
 

@@ -188,7 +188,6 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
 | `DS41_ENC_CQSP64` | `1` | Prefill: each Spark computes the encoder attention of its own half of the prompt rows, which needs less traffic between the two. `0` splits the attention heads instead. The output is the same |
 | `DS41_OFFLOAD_EMBED` | `0` | `1` leaves `embed.weight` on the SSD, with 16,384 of its rows in RAM, and frees about 1.08&nbsp;GiB. `DS41_TP2_AVG_CAP=auto` gives that memory to experts |
-| `DS41_SHARD_ATTN_DECODER` | `0` | `1` loads only this Spark's half of the attention matrices of the layers 20 to 39 and of the draft layers, which never read the other half, and frees about 1.26&nbsp;GiB. `DS41_TP2_AVG_CAP=auto` gives that memory to experts. The pack does not change, and neither does the output. No effect together with `DS41_DEC_CQSP64=1` |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights only when an image arrives. `0` keeps them in RAM. `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) sets how long they stay |
 | `DS41_VISION` | `1` | `0` turns images off and saves a 211&nbsp;MiB workspace |

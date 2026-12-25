@@ -196,13 +196,15 @@ struct Rig {
     Buf<int32_t> jobs{1}, tile_ei{size_t(tma::kTileCap)}, tile_moff{size_t(tma::kTileCap)};
     Buf<const uint8_t*> table{2 * size_t(kE)};
     Buf<tma::WaveTable> maps{2};
-    // queued_sweep(): one set of pinned tables per bank, one tile list on the device for all waves.
+    // queued_sweep(): one set of pinned tables per bank, one tile list on the device for all waves. joined_sweep(): one set
+    // per launch.
     struct WaveHost {
         tma::WaveTable table;
         int32_t experts, tiles;
         int32_t ei[tma::kTileCap], moff[tma::kTileCap];
     };
-    Pinned<WaveHost> wave_host{2};
+    static constexpr int kMaxLaunches = 64;
+    Pinned<WaveHost> wave_host{kMaxLaunches};
     Buf<int32_t> wave_experts{2}, wave_tiles{2};
     cudaStream_t compute{}, disk{};
     cudaEvent_t loaded[2]{}, used[2]{}, from{}, w2_from{}, to{};
@@ -220,6 +222,7 @@ struct Rig {
     bool pipe = false; // W1/W3 in the pipelined kernel
     int copy_cold = 0; // slots for copies of cold experts in a joined sweep
     int copied = 0;
+    int overlapped = 0; // waves of joined sweeps that were queued behind a running one
     Buf<uint32_t> copy_words{2}; // pool counter and fault of the copy
 
     // `rows`: of the largest chunk, `all_rows`: of the chunks behind one set of waves.
@@ -292,9 +295,36 @@ struct Rig {
         return int(plan.waves.size());
     }
 
+    // Reads the cold experts of wave `wi` into its bank on the `disk` stream, behind the last use of the bank, and lets
+    // `compute` wait for them. The position of an expert changes from round to round. Returns how many bank slots got
+    // another expert than before.
+    std::array<int, 2 * kBank> holds{};
+    int read_bank(const wl::AscendingEidWave& wave, size_t wi, Form form, std::array<const uint8_t*, kE>& bases) {
+        const size_t bank = wi & 1u;
+        int reassigned = 0;
+        CHECK_TRUE(wave.cold_eids.size() <= size_t(kBank), "bank size");
+        for (size_t i = 0; i < wave.cold_eids.size(); ++i) {
+            const int e = wave.cold_eids[i], home = slot_of(e);
+            const size_t at = bank * kBank + (i + wi) % kBank;
+            const bool packed  = form == Form::kCompactFile;
+            uint8_t* const mem = packed ? slots.packed.p : slots.mem.p;
+            const size_t bytes = packed ? kPacked : kSlot;
+            uint8_t* const slot = mem + (kSlots + at) * bytes;
+            CHECK_CUDA(cudaMemcpyAsync(slot, mem + size_t(home) * bytes, bytes, cudaMemcpyDeviceToDevice, disk));
+            reassigned += holds[at] >= 0 && holds[at] != home;
+            holds[at] = home;
+            if (bases[size_t(e)]) bases[size_t(e)] = ds41::tp2::make_slot_ref(slot, packed);
+        }
+        CHECK_CUDA(cudaEventRecord(loaded[bank], disk));
+        CHECK_CUDA(cudaStreamWaitEvent(compute, loaded[bank], 0));
+        return reassigned;
+    }
+
     // The same pass with one CSR over all chunks (DS41_PREFILL_JOIN_CHUNKS), launches of at most `cap` pairs. Returns the
-    // number of launches.
-    int joined_sweep(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool alias, Form form, int cap) {
+    // number of launches. `queued`: nothing waits for the GPU between the waves, as in the runtime. Bank slots and copy
+    // slots then get new experts while earlier waves are still running. Otherwise every launch ends before the next one.
+    int joined_sweep(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool alias, Form form, int cap,
+                     bool queued) {
         struct Tables {
             int M = 0, n_act = 0;
             std::array<int32_t, kE> active_exp{};
@@ -331,37 +361,50 @@ struct Rig {
             ds41::runtime::rt_tp2_join_csr_kernel<<<kSms, 512>>>(c.csr.offs, c.csr.rows, c.rw.p, c.csr.slot, of[s].n_act,
                 of[s].expert_offs[size_t(of[s].n_act)], int(s), to.p + s * kE, j_rows.p, j_rw.p, j_slot.p);
         }
-        std::vector<int32_t> ei(tma::kTileCap), moff(tma::kTileCap);
         std::array<const uint8_t*, kE> bases{};
         std::array<int, kE> pairs_of{};
         for (int i = 0; i < j.n_act; ++i) pairs_of[size_t(j.active_exp[size_t(i)])] = j.expert_offs[size_t(i + 1)] - j.expert_offs[size_t(i)];
         copy_words.fill(0);
-        auto table = std::make_unique<tma::WaveTable>();
-        int launches = 0;
+        CHECK_CUDA(cudaDeviceSynchronize()); // the setup ran on the default stream
+        holds.fill(-1);
+        int launches = 0, copy_waves = 0;
         for (size_t wi = 0; wi < plan.waves.size(); ++wi) {
             const auto& wave = plan.waves[wi];
             const size_t bank = wi & 1u;
+            CHECK_CUDA(cudaEventSynchronize(used[bank]));
             bases.fill(nullptr);
             for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, is_compact(form, resident[e]));
+            if (queued) (void)read_bank(wave, wi, form, bases);
             // As tp2_copy_cold() does it, for every expert with rows. All waves use the same few slots.
             uint16_t eids[kE];
             const int n_copies = tma::plan_copies(wave.active_cold_eids, pairs_of, copy_cold, eids, /*min_rows=*/1);
             for (int i = 0; i < n_copies; ++i, ++copied) {
                 uint8_t* const to = slots.copy_ref(i, form != Form::kRaw);
                 CHECK_CUDA(sp::launch_tp2_fill_resident_slot(to, bases[eids[i]], form == Form::kCompactFile ? kPacked : kSlot,
-                                                             copy_words.p, copy_words.p + 1, kSms, nullptr));
+                                                             copy_words.p, copy_words.p + 1, kSms, compute));
                 bases[eids[i]] = to;
             }
-            CHECK_TRUE(tma::fill_wave_table(bases.data(), slots.index, slots.maps, *table), "wave table");
-            CHECK_CUDA(cudaMemcpy(maps.p + bank, table.get(), sizeof(tma::WaveTable), cudaMemcpyHostToDevice));
+            copy_waves += n_copies > 0; // all of them use copy slot 0
             const auto part = wl::find_wave_csr_slice(j.active_exp.data(), j.n_act, wave.e_lo, wave.e_hi);
             CHECK_TRUE(part.valid, "wave slice");
             for (int at = part.ei_begin, end = at + part.ei_count; at < end; ++launches) {
                 const int n = tma::join_experts(j.expert_offs.data(), at, end, cap), p0 = j.expert_offs[size_t(at)];
-                const int n_tiles = tiles(j.expert_offs.data(), at, n, ei.data(), moff.data());
-                tile_ei.put(ei.data()); tile_moff.put(moff.data());
-                wave_experts.put(std::array<int32_t, 2>{n, n}.data()); wave_tiles.put(std::array<int32_t, 2>{n_tiles, n_tiles}.data());
-                ctr.fill(0);
+                CHECK_TRUE(launches < kMaxLaunches, "pinned tables of a launch");
+                WaveHost& h = wave_host.p[launches];
+                h.experts = n;
+                h.tiles   = tiles(j.expert_offs.data(), at, n, h.ei, h.moff);
+                const auto push = [&](auto* dst, const auto* src, size_t len) {
+                    CHECK_CUDA(cudaMemcpyAsync(dst, src, len * sizeof(*src), cudaMemcpyHostToDevice, compute));
+                };
+                if (at == part.ei_begin) {
+                    CHECK_TRUE(tma::fill_wave_table(bases.data(), slots.index, slots.maps, h.table), "wave table");
+                    push(maps.p + bank, &h.table, 1);
+                }
+                push(wave_experts.p, &h.experts, 1);
+                push(wave_tiles.p, &h.tiles, 1);
+                push(tile_ei.p, h.ei, size_t(h.tiles));
+                push(tile_moff.p, h.moff, size_t(h.tiles));
+                CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
                 Tp2WaveLaunch l{};
                 l.shared = of_chunk.shared[0]; l.M = std::min(int(row), w::kP43aMaxM); l.inter = kI;
                 l.expert_rows = j_rows.p; l.pair_rw = j_rw.p; l.pair_slot = j_slot.p;
@@ -373,12 +416,15 @@ struct Rig {
                 l.work_items = items.p; l.num_work = jobs.p; l.work_cap = kCap;
                 l.inter_fp8 = inter.p - size_t(p0) * kI; l.inter_scale = inter_sc.p - size_t(p0) * kKBlks;
                 l.w2_ctr = ctr.p; l.sm_count = kSms; l.one_fence = one_fence; l.joined = &of_chunk;
-                CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, nullptr));
-                CHECK_CUDA(cudaDeviceSynchronize());
+                CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, compute));
+                if (!queued) CHECK_CUDA(cudaDeviceSynchronize());
                 at += n;
             }
+            CHECK_CUDA(cudaEventRecord(used[bank], compute));
+            overlapped += wi > 0 && cudaEventQuery(used[bank ^ 1u]) == cudaErrorNotReady;
         }
         check_tickets();
+        CHECK_TRUE(copy_cold == 0 || copy_waves >= 3, "the copy slots were not used by three waves");
         CHECK_TRUE(copy_words.get()[1] == 0u, "fault of a copy");
         return launches;
     }
@@ -398,7 +444,6 @@ struct Rig {
             c.shared_w2(compute);
             CHECK_CUDA(cudaEventRecord(w2_from, compute)); // here: the end of the shared expert
         }
-        std::array<int, 2 * kBank> holds;
         holds.fill(-1);
         int reassigned = 0, overlapped = 0;
         for (size_t wi = 0; wi < plan.waves.size(); ++wi) {
@@ -406,24 +451,9 @@ struct Rig {
             const size_t bank = wi & 1u;
             CHECK_CUDA(cudaEventSynchronize(used[bank]));
             WaveHost& h = wave_host.p[bank];
-            // The read of the bank. The position of an expert changes from round to round.
             std::array<const uint8_t*, kE> bases{};
             for (uint16_t e : wave.active_eids) bases[e] = slots.ref(e, is_compact(form, resident[e]));
-            CHECK_TRUE(wave.cold_eids.size() <= size_t(kBank), "bank size");
-            for (size_t i = 0; i < wave.cold_eids.size(); ++i) {
-                const int e = wave.cold_eids[i], home = slot_of(e);
-                const size_t at = bank * kBank + (i + wi) % kBank;
-                const bool packed  = form == Form::kCompactFile;
-                uint8_t* const mem = packed ? slots.packed.p : slots.mem.p;
-                const size_t bytes = packed ? kPacked : kSlot;
-                uint8_t* const slot = mem + (kSlots + at) * bytes;
-                CHECK_CUDA(cudaMemcpyAsync(slot, mem + size_t(home) * bytes, bytes, cudaMemcpyDeviceToDevice, disk));
-                reassigned += holds[at] >= 0 && holds[at] != home;
-                holds[at] = home;
-                if (bases[size_t(e)]) bases[size_t(e)] = ds41::tp2::make_slot_ref(slot, packed);
-            }
-            CHECK_CUDA(cudaEventRecord(loaded[bank], disk));
-            CHECK_CUDA(cudaStreamWaitEvent(compute, loaded[bank], 0));
+            reassigned += read_bank(wave, wi, form, bases);
 
             const auto part = wl::find_wave_csr_slice(c.act.data(), int(c.act.size()), wave.e_lo, wave.e_hi);
             CHECK_TRUE(part.valid, "wave slice");
@@ -746,15 +776,18 @@ int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks, bool joined_only
             rig.one_fence = one_fence;
             for (const int copies : {0, kCopySlots}) {
                 rig.copy_cold = copies;
-                launches[cap == most] = rig.joined_sweep(chunks, on, alias, form, cap);
-                same(", joined, cap " + std::to_string(cap) + (one_fence ? ", one fence" : ", two fences") + (copies ? ", copied" : ""));
+                const bool queued = one_fence; // both as in the runtime, or neither
+                launches[cap == most] = rig.joined_sweep(chunks, on, alias, form, cap, queued);
+                same(", joined, cap " + std::to_string(cap) + (queued ? ", one fence, queued" : ", two fences") + (copies ? ", copied" : ""));
             }
         }
     }
     CHECK_TRUE(rig.copied > 0, "no expert was copied");
+    CHECK_TRUE(rig.overlapped > 0, "no joined wave was queued behind a running one");
     CHECK_TRUE(most == room || launches[1] > launches[0], "the smaller cap split no wave");
-    std::printf("%zu chunks, %d pairs: %d and %d joined launches equal to one chunk at a time, %d copies of cold experts\n",
-                chunks.size(), all, launches[0], launches[1], std::exchange(rig.copied, 0));
+    std::printf("%zu chunks, %d pairs: %d and %d joined launches equal to one chunk at a time, %d copies of cold experts, "
+                "%d waves queued behind a running one\n",
+                chunks.size(), all, launches[0], launches[1], std::exchange(rig.copied, 0), std::exchange(rig.overlapped, 0));
     return checks;
 }
 
