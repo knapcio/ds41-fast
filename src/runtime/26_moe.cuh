@@ -307,6 +307,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     bool run_shared,
     bool sp_active,
     bool force_prefill_kernels,
+    const std::function<bool()>& start_shared,
     const std::function<bool()>& finish_shared,
     const __nv_bfloat16* d_x_norm,
     float* d_moe_out,
@@ -354,7 +355,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         // capture there is nothing left to drain, forward_tokens did it.
         if (!drain_tp2_pf_prestream(err_out)) return false;
         // Wave B2 Decode / Verify Split-MoE Pipeline (0-ULP guaranteed, 100% CUDA-Graph safe):
-        //   - Shared expert (`shared_w1w3` + `shared_w2`) is already running asynchronously on `s_aux_`
+        //   - Shared expert (`shared_w1w3` + `shared_w2`) is already running asynchronously on `s_aux_`, or starts
+        //     there behind the doorbell and the guess (DS41_OFFLOAD_DOORBELL_FIRST),
         //     and joins via `finish_shared()` AFTER cold W2 completes (right before Phase C combine).
         //   - Step 0: Fused 1-CTA hot/cold CSR partition + `d_hot_active_ptrs_` populate + Tp2DoorbellAbi ring.
         //   - Phase A: GPU computes hot resident experts (`M_TILE=32` W13 when M >= 12) while CPU proxy fetches cold.
@@ -381,7 +383,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         }
         // While this layer computes and its cold experts come in: guess those of the next one for the proxy.
         bool pred_launched = false;
-        if (!launch_offload_router_pred(layer_id, M, d_x_norm, pred_launched, err_out)) return false;
+        if (!launch_offload_router_pred(layer_id, M, d_x_norm, pred_launched, err_out) || !start_shared()) return false;
         // DS41_TP2_COLD_BESIDE: the split has rung the doorbell and written both lists. From here on the resident and the
         // cold experts share only read inputs and the fault word, which both raise with an atomic OR: their work counters,
         // activations and partials are apart. The waits of the cold side depend on the host alone.
@@ -1390,10 +1392,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         return check_cuda(cudaEventRecord(ev_shared_done_, s_aux_), "record shared W2", err_out);
     };
 
+    // Starts the shared expert on `s_aux_` once per pass. DS41_OFFLOAD_DOORBELL_FIRST calls it late.
+    bool shared_due = false;
+    auto start_shared = [&]() {
+        if (!shared_due) return true;
+        shared_due = false;
+        return launch_shared_async(false);
+    };
+
     // Never rely on concurrent kernel residency for forward progress. This
     // dependency covers split and fused LPT, P13C and both four-wave Wormhole layouts.
     auto finish_shared = [&]() {
         if (wide_sh) {
+            if (!start_shared()) return false;
             return check_cuda(cudaStreamWaitEvent(stream_, ev_shared_done_, 0), "wait shared W2", err_out);
         }
         if (run_shared) {
@@ -1449,10 +1460,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (err_out) *err_out = "DS41_TP3_ROUTER_RANK2: layer " + std::to_string(layer_id) + " cannot take the router of rank 2";
         return false;
     }
-    const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router;
+    // DS41_OFFLOAD_DOORBELL_FIRST: the same split of the grid, on the path that asks the drive for cold experts. The
+    // other offload path (cold banks) keeps the grid.
+    const bool doorbell_first =
+        offload_doorbell_first_ && nvme_offload_active_ && binv_cosched_sh_router_ok && !use_rank2_router &&
+        M <= rr::kRouterMaxRows && !ds41::p20bd::env_cert_int8_router() &&
+        nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
+    const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router && !doorbell_first;
     // Its shared expert keeps the P12 kernel at 25..32 rows too: 192 CTAs at width 768, one wave on the 48 SMs. This is
     // what bench_tp3_router_shared_gpu compares with the co-scheduled grid and times.
-    if (use_rank2_router) sh_p12_max_m = rr::kRouterMaxRows;
+    if (use_rank2_router || doorbell_first) sh_p12_max_m = rr::kRouterMaxRows;
 
     // 0. Pass 6C WIDE_SH=1 (M <= 96): Launch Shared Expert on side-stream s_aux_ CONCURRENTLY
     //    with Router Gate + Top-K6 + CSR Bucketing (+ standalone routed W1W3) on main stream_!
@@ -1463,7 +1480,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M, H, stream_);
             x_act_fp8_ready = true;
         }
-        if (!launch_shared_async(false)) return false;
+        shared_due = true;
+        if (!doorbell_first && !start_shared()) return false;
     }
 
     // 1-2. Canonical Top-6 Router + CSR Packer (Pass 9C: 1-launch fused GEMV+Top6+CSR for M<=7,
@@ -1570,7 +1588,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         tap = nullptr; // Captured by value in the kernel arguments.
     };
     bool sp_moe_ag_done = false;
-    if (use_rank2_router) {
+    if (doorbell_first) {
+        if (!check_cuda(ds41::decode_fused::launch_binv_router_only_gemv_p17e(
+                d_x_in, static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data), d_router_raw_,
+                M, I_shared, H, stream_), "router ahead of the shared expert", err_out)) {
+            return false;
+        }
+        launch_topk_csr();
+    } else if (use_rank2_router) {
         // The whole shared expert already runs on s_aux_. Rank 2's top-6 kernel writes into its packet and
         // builds the CSR; the others build the same CSR from the packet. The gather is the only ring op
         // between the attention AllReduce and the MoE AllReduce, and it is done on stream_ before W1/W3 starts.
@@ -2093,7 +2118,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,
-                finish_shared, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
+                start_shared, finish_shared, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
             return false;
         }
         shared_out_scope.restore();

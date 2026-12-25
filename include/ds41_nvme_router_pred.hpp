@@ -20,6 +20,7 @@
 //                                  layer after it, made with the router of that one. Default: 1
 //   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too.
 //                                  Default: 1 at W=1, 0 at W=2
+//   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
 // the layers it had read all guesses and stood idle until the next request.
@@ -113,6 +114,16 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
     c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
     return c;
+}
+
+// DS41_OFFLOAD_DOORBELL_FIRST=1, opt-in: a decode pass asks for its cold experts before its shared expert runs. The router then
+// runs alone and not in one grid with W1/W3 of the shared expert: the request waited for all of that grid, about 105 us
+// per layer at W=1 and 55 us at W=2. The shared expert follows the guess on the side stream, beside the resident
+// experts and the wait for the drive. It may not start before the request is out, because its blocks fill the GPU and
+// the small kernels in front of the request then wait for them.
+// The kernels compute the same values in another order, so the bits are the same. No effect at W >= 3.
+inline bool doorbell_first_from(int world_size, const char* v) noexcept {
+    return ds41::tp::uses_nvme_offload(world_size) && v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 inline Config config_from_env(int world_size) noexcept {
