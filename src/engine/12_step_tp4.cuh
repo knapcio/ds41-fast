@@ -3745,10 +3745,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                     if (!reused) {
                         if (engine->tp4_runtime.c1_pipeline()) engine->engram_store.finish_draft_prefetch();
-                        engine->tp4_runtime.prepare_dspark_stream_mailbox(B_sp, max_k_neural);
+                        const auto* mailbox = engine->tp4_runtime.prepare_dspark_stream_mailbox(B_sp, max_k_neural);
                         engine->engram_store.start_draft_prefetch(
                             neural_slot_ids.data(), neural_in_tokens.data(), neural_anchor_pos.data(),
-                            B_sp, max_k_neural, engine->tp4_runtime.dspark_stream_mailbox());
+                            B_sp, max_k_neural, mailbox);
                     }
                     if (!reused && engine->cluster.is_active()) {
                         auto tb = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

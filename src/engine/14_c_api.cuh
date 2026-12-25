@@ -1396,6 +1396,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t cs_tag = eng->tp4_runtime.cold_shield_startup_tag(); cs_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &cs_tag, sizeof(cs_tag));
                 }
+                // DS41_DSPARK_HEAD_BF16_REFINE: smaller draft chunks, so more exchanges for the same draft.
+                if (const uint64_t dc_tag = eng->tp4_runtime.dspark_draft_chunk_startup_tag(); dc_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &dc_tag, sizeof(dc_tag));
+                }
                 // DS41_TP3_RANK2_BALANCE: the ranks split two projections unevenly and must agree on the split.
                 if (const uint64_t r2_tag = eng->tp4_runtime.tp3_rank2_startup_tag(); r2_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &r2_tag, sizeof(r2_tag));
