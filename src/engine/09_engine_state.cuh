@@ -321,6 +321,11 @@ struct ds41_engine_t {
     // DS41_PREFIX_MICRO_CONT (default 1): checkpoint continuations of <= 1024 rows.
     // ds41_engine_create clears it if this configuration cannot run them exactly.
     bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
+    // DS41_PREFIX_SPLIT (default 0, one or two ranks, rank 0): internal requests that put a checkpoint behind the
+    // shared beginning of new conversations. Set at init.
+    bool prefix_split_enabled = false;
+    ds41::prefix_split::Ledger split_ledger;
+    uint64_t split_id_clock = 0ULL;
     // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
     bool l20_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host

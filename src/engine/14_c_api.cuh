@@ -1174,6 +1174,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT=1\n");
                 }
+                // DS41_PREFIX_SPLIT rests on what is checked here: short continuations, shared and cancelled slots.
+                eng->prefix_split_enabled = ds41::prefix_split::enabled_from_env(static_cast<int>(cfg->world_size)) &&
+                    eng->prefix_micro_cont_enabled && eng->prefix_share_enabled && eng->prefix_cancel_park_enabled &&
+                    eng->batch_invariant_exact;
+                if (cfg->rank == 0 && eng->prefix_split_enabled) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_SPLIT=1 (shared beginnings from %d tokens)\n",
+                                 ds41::prefix_split::min_tokens(static_cast<int>(cfg->world_size)));
+                }
                 eng->l20_ckpt_enabled = eng->prefix_micro_cont_enabled && eng->tp4_runtime.l20_ckpt_active();
                 if (cfg->rank == 0 && eng->l20_ckpt_enabled) {
                     const auto& st = eng->tp4_runtime.l20_ckpt_store();
@@ -2700,6 +2708,22 @@ static ds41_status_t ds41_engine_submit_internal(
                 inflight = pr::InflightChoice{};
             }
         }
+        // DS41_PREFIX_SPLIT: an internal request prefills a beginning of this prompt. Its checkpoint is better than any
+        // replay, so this request waits for it. No image: short continuations are for text.
+        if (engine->prefix_split_enabled && !has_vision && prompt_len > 0 && !ds41::prefix_split::is_internal(params->request_id) &&
+            !(park_match.found && park_match.exact_full_prompt)) {
+            const int32_t P = static_cast<int32_t>(prompt_len);
+            const auto leaders = split_leaders_locked(engine, req_ns_id, req_salt_id);
+            const int best = ds41::prefix_split::pick_leader(
+                leaders, prompt_tokens, P, resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0),
+                ds41::prefix_split::min_tokens(static_cast<int>(engine->cfg.world_size)));
+            if (best >= 0) {
+                const auto& l = leaders[static_cast<size_t>(best)];
+                inflight = ds41::prefix_resume::InflightChoice{ds41::prefix_resume::InflightAction::kHold, {}, l.slot_id,
+                                                               l.request_id, l.serial, l.prefill_done, true};
+                inflight.plan.keep_len = inflight.plan.replay_start = inflight.plan.lcp = l.len;
+            }
+        }
         bool resume_live = inflight.action == ds41::prefix_resume::InflightAction::kAttach;
         bool inflight_hold = inflight.action == ds41::prefix_resume::InflightAction::kHold;
         if (resume_live || inflight_hold) {
@@ -3522,6 +3546,9 @@ static ds41_status_t ds41_engine_submit_internal(
         r.cache_ns_id = req_ns_id;
         r.glp_active = req_glp_active;
         r.admit_serial = ++engine->admit_serial_clock;
+        if (engine->prefix_split_enabled && ds41::prefix_split::is_internal(params->request_id)) {
+            r.split_key = ds41::prefix_split::key_of(prompt_tokens, static_cast<int32_t>(prompt_len), req_ns_id, req_salt_id);
+        }
         if (engine->c1_routing_tree && engine->moe_tetris_cfg.enabled)
             r.route_history = std::make_unique<ds41::routing::History>();
         if (r.params.top_k < 0) r.params.top_k = 0;
@@ -3594,10 +3621,7 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             // A shared child holds no snapshot of its own: the donor keeps the checkpoint.
             r.prompt_ckpt_len = (!shared_parked && park_match.ckpt_id == 0) ? park_match.hit_len : 0;
-            if (shared_parked) {
-                r.share_link = {park_match.slot_id, engine->parked_mgr.parked_serial(park_match.slot_id),
-                                ds41::prefix_resume::shared_prefix_tokens(park_match.hit_len)};
-            }
+            if (shared_parked) r.share_link = share_link_of_locked(engine, park_match.slot_id, park_match.hit_len);
             r.prefix_kind = park_match.exact_full_prompt ? DS41_PREFIX_KIND_EXACT : DS41_PREFIX_KIND_CKPT;
             r.prefix_reused = park_match.hit_len;
             // DS41_PREFIX_CANCEL_PARK: copied snapshots the adoption kept (status quo before this
@@ -3643,7 +3667,7 @@ static ds41_status_t ds41_engine_submit_internal(
         }
         // A held request is counted when it leaves the hold: only then is its reuse known.
         if (inflight_hold) hold_for_leader_locked(r, params->request_id, inflight);
-        else note_prefix_outcome_locked(engine, r);
+        else if (r.split_key == 0ULL) note_prefix_outcome_locked(engine, r);
         if (out_cached_tokens) {
             *out_cached_tokens = static_cast<uint32_t>(std::max(0, r.prefix_reused));
         }
@@ -3684,6 +3708,147 @@ static ds41_status_t ds41_engine_submit_internal(
     }
 }
 
+// ============================================================================
+// DS41_PREFIX_SPLIT at admission (include/ds41_prefix_split.hpp)
+// ============================================================================
+// Before a text prompt is submitted: submit its shared beginning as an internal request if that is worth it. The real
+// request then finds it as a running leader and holds. Whatever fails here leaves the real request as it is without the
+// switch.
+static void submit_shared_beginning(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts
+) {
+    namespace ps = ds41::prefix_split;
+    if (!params || !prompt || prompt_len > static_cast<size_t>(ds41::kMaxCtx) || params->max_tokens <= 0) return;
+    const int32_t P = static_cast<int32_t>(prompt_len);
+    const int32_t min_len = ps::min_tokens(static_cast<int>(engine->cfg.world_size));
+    if (P <= min_len) return;
+    const bool engine_glp = engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
+    const auto glp = ds41::dual_glp::resolve_request_glp(opts ? opts->flags : 0u, engine->glp_file.enabled, engine_glp,
+                                                          engine->cache_namespace_id);
+    if (!glp.valid) return;
+    const uint64_t ns = glp.cache_namespace_id, salt = opts ? opts->cache_salt_hash : 0ULL;
+    int32_t cut = 0;
+    ds41_req_params_t p = *params;
+    {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (engine_has_terminal_fault(engine) || engine->cfg.rank != 0) return;
+        // It needs a second slot, and other requests arrive while it runs.
+        if (2u * engine->reqs.size() + 2u > engine->cfg.max_slots) return;
+        // The longest beginning shared with a cached or running prompt, and what this request can reuse without us.
+        int32_t common = 0, reuse = 0;
+        const auto disp = prefix_dispatch_thresholds(engine, glp.glp_active);
+        for (const auto& c : engine->parked_mgr.lcp_candidates_in_namespace(prompt, prompt_len, min_len, ns, salt)) {
+            const size_t s = static_cast<size_t>(c.slot_id);
+            if (c.slot_id < 0 || s >= engine->slot_resume_prov.size()) continue;
+            common = std::max(common, c.lcp);
+            const auto& prov = engine->slot_resume_prov[s];
+            for (const auto& e : engine->parked_mgr.parked(c.slot_id)->checkpoints) {
+                if (e.seq_len <= c.lcp &&
+                    ds41::prefix_resume::checkpoint_gate(e.ckpt_id, e.seq_len, P, engine->max_prefill_chunk, prov, disp,
+                                                         engine->prefix_micro_cont_enabled).allowed()) {
+                    reuse = std::max(reuse, e.seq_len);
+                }
+            }
+            ds41::prefix_resume::Inputs in{};
+            in.lcp = c.lcp;
+            in.prompt_len = P;
+            in.donor_len = std::min<int32_t>(c.kv_tokens, engine->tp4_runtime.kv_pool().slot_seq_len(c.slot_id));
+            in.chunk = engine->max_prefill_chunk;
+            in.disp = disp;
+            in.prov = prov;
+            const auto plan = ds41::prefix_resume::plan_best(engine->prefix_resume_level, in);
+            if (plan.found) reuse = std::max(reuse, plan.replay_start);
+        }
+        for (const auto& [_, q] : engine->reqs) {
+            if (q.cache_ns_id != ns || q.cache_salt_id != salt || q.cancelled || q.faulted()) continue;
+            common = std::max(common, ds41::prefix_resume::common_prefix_len(q.prompt.data(), q.prompt.size(), prompt, prompt_len));
+        }
+        cut = ps::cut_point(prompt, P, common, min_len);
+        if (!ps::worth(cut, P, reuse, min_len) || !ps::continuation_allowed(cut, P, engine->max_prefill_chunk, disp)) return;
+        // Another internal request prefills such a beginning already: this one holds for it.
+        if (ps::pick_leader(split_leaders_locked(engine, ns, salt), prompt, P, reuse, min_len) >= 0) return;
+        ds41::KvAdmissionBudget b;
+        const auto* pool = &engine->tp4_runtime.kv_pool();
+        reserve_active_kv_budget_locked(engine, pool, b);
+        b.reserve(pool, -1, static_cast<uint64_t>(P), static_cast<uint64_t>(params->max_tokens));
+        b.reserve(pool, -1, static_cast<uint64_t>(cut), 1ULL);
+        if (b.tokens > static_cast<uint64_t>(pool->kv_pool_tokens())) return;
+        const uint64_t key = ps::key_of(prompt, cut, ns, salt);
+        if (!engine->split_ledger.ask(key)) return;
+        engine->split_ledger.created(key);
+        p.request_id = ps::kInternalIdBase | (++engine->split_id_clock & 0xFFFFFFFFFFFFULL);
+    }
+    p.max_tokens = 1;
+    p.temperature = 0.0f;
+    p.top_p = 1.0f;
+    p.top_k = 0;
+    ds41_submit_opts_t o{};
+    o.cache_salt_hash = salt;
+    o.flags = opts ? opts->flags : 0u;
+    const ds41_status_t st = ds41_engine_submit_internal(engine, &p, prompt, static_cast<size_t>(cut), nullptr, 0u, &o, nullptr);
+    std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu P=%d: shared beginning of %d tokens, rc=%d\n",
+                 static_cast<unsigned long long>(params->request_id), P, cut, static_cast<int>(st));
+}
+
+// An internal request must not cost a client its place. Takes them out of the engine, like a cancel does; requests that
+// waited for one prefill cold. Returns true if it is worth a second submit. A suspended chunk still owns its slot, so that one stays.
+static bool withdraw_shared_beginnings(ds41_engine_t* engine) {
+    std::lock_guard<std::mutex> lk(engine->mu);
+    if (engine_has_terminal_fault(engine)) return false;
+    std::vector<uint64_t> ids;
+    for (const auto& [id, q] : engine->reqs) {
+        if (q.split_key != 0ULL && engine->slice.suspended_part(id) == nullptr) ids.push_back(id);
+    }
+    for (const uint64_t id : ids) {
+        auto& q = engine->reqs.at(id);
+        engine->split_ledger.forget(q.split_key);
+        q.cancelled = true;
+        bool ok = false; // an exception may leave the ranks apart, so it ends like any other failure
+        try {
+            ok = (!engine->cluster.has_pending_truncate() || engine->cluster.flush_pending_truncate()) &&
+                 finish_request_tp4_locked(engine, id) == DS41_OK;
+        } catch (...) {}
+        if (!ok) {
+            if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "prefix_split withdraw failed");
+            abort_cluster_fatal_locked(engine);
+            return true; // the second submit reports it
+        }
+    }
+    refresh_slot_metrics_locked(engine);
+    return !ids.empty();
+}
+
+// Every submit of a client goes through here. With the switch off it is the plain call.
+static ds41_status_t submit_for_client(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const std::function<ds41_status_t()>& submit
+) {
+    if (!engine || !engine->prefix_split_enabled) return submit();
+    if (params && ds41::prefix_split::is_internal(params->request_id)) return DS41_ERR_INVALID_ARG;
+    const ds41_status_t st = submit();
+    if (st != DS41_ERR_ADMISSION || !withdraw_shared_beginnings(engine)) return st;
+    return submit();
+}
+
+static ds41_status_t submit_text(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
+    if (engine && engine->prefix_split_enabled) submit_shared_beginning(engine, params, prompt_tokens, prompt_len, opts);
+    return submit_for_client(engine, params, [&] {
+        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens);
+    });
+}
+
 ds41_status_t ds41_engine_submit(
     ds41_engine_t* engine,
     const ds41_req_params_t* params,
@@ -3691,7 +3856,7 @@ ds41_status_t ds41_engine_submit(
     size_t prompt_len
 ) {
     try {
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, nullptr, nullptr);
+        return submit_text(engine, params, prompt_tokens, prompt_len, nullptr, nullptr);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
@@ -3708,7 +3873,7 @@ ds41_status_t ds41_engine_submit_ex(
     uint32_t* out_cached_tokens
 ) {
     try {
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens);
+        return submit_text(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
@@ -4122,7 +4287,9 @@ ds41_status_t ds41_engine_submit_vl(
             refs[i].span_start = images[i].span_start;
             refs[i].span_len = images[i].span_len;
         }
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, refs.data(), num_images);
+        return submit_for_client(engine, params, [&] {
+            return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, refs.data(), num_images);
+        });
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {
@@ -4190,8 +4357,10 @@ ds41_status_t ds41_engine_submit_images_ex(
             return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
         }
         if (!images) return DS41_ERR_INVALID_ARG;
-        return submit_images_make_room(
-            engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
+        return submit_for_client(engine, params, [&] {
+            return submit_images_make_room(
+                engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
+        });
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {

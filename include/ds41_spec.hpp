@@ -2896,6 +2896,7 @@ public:
         std::vector<int32_t> tokens;
         std::vector<CheckpointEntry> checkpoints;
         ShareLink share{};
+        uint64_t split_key = 0ULL; // DS41_PREFIX_SPLIT: the shared beginning of conversations, 0 = a conversation
     };
 
     struct MatchResult {
@@ -2999,6 +3000,15 @@ public:
     void touch(int32_t slot_id) noexcept {
         auto it = parked_.find(slot_id);
         if (it != parked_.end()) it->second.lru_tick = ++lru_clock_;
+    }
+
+    void set_split_key(int32_t slot_id, uint64_t key) noexcept {
+        auto it = parked_.find(slot_id);
+        if (it != parked_.end()) it->second.split_key = key;
+    }
+    uint64_t split_key(int32_t slot_id) const noexcept {
+        auto it = parked_.find(slot_id);
+        return (it != parked_.end()) ? it->second.split_key : 0ULL;
     }
 
     // Copied (host) checkpoint lengths of a parked slot (for diagnostics/tests).
