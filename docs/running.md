@@ -31,6 +31,8 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 
+**Kernel 7.0:** other owners report [7 to 9 GiB less memory](https://forums.developer.nvidia.com/t/383222) with 7.0.0-1019-nvidia. This has not been measured for ds41-fast. That kernel reserves memory for Kexec HandOver by default, unless `kho=off` is on the kernel command line; the configurations of 7.0.0-1025 and 7.0.0-1027 leave it off. [`scripts/fleet-doctor.py`](../scripts/fleet-doctor.py) warns when the reservation is or may be on, or when a Spark has clearly less memory than usual. It is only a warning and stops nothing.
+
 <a id="upgrading-from-v060-or-v07x"></a>
 
 ## Upgrading from an earlier version
