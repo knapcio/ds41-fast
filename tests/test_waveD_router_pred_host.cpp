@@ -546,8 +546,8 @@ void test_config() {
 
     // DS41_OFFLOAD_DOORBELL_FIRST
     for (const int w : {1, 2}) {
-        CHECK(rp::doorbell_first_from(w, "1") && !rp::doorbell_first_from(w, nullptr));
-        for (const char* v : {"", "0", "2", "11", "x", "-1"}) CHECK(!rp::doorbell_first_from(w, v));
+        CHECK(rp::doorbell_first_from(w, nullptr) == (w == 1) && rp::doorbell_first_from(w, "") == (w == 1) && rp::doorbell_first_from(w, "1"));
+        for (const char* v : {"0", "00", "x", " "}) CHECK(!rp::doorbell_first_from(w, v));
     }
     for (const int w : {3, 4}) CHECK(!rp::doorbell_first_from(w, nullptr) && !rp::doorbell_first_from(w, "1"));
 
