@@ -393,6 +393,9 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
+        {"DS41_OFFLOAD_DOORBELL_FIRST", "0", kOptIn, [] {
+            const char* v = std::getenv("DS41_OFFLOAD_DOORBELL_FIRST");
+            return b(ds41::router_pred::doorbell_first_from(1, v) || ds41::router_pred::doorbell_first_from(2, v)); }},
         {"DS41_OFFLOAD_READ_AHEAD_TAIL", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))); }},
         {"DS41_OFFLOAD_READ_WINDOW", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
@@ -435,6 +438,7 @@ std::vector<Row> table() {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
         {"DS41_TP2_IDLE_LOAD", "0", kOptIn, [] {
              return n(static_cast<int>(ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), 1))); }},
+        {"DS41_TP2_HOLD_MIB", "1024", kValue, {}, "include/ds41_tp4_runtime.hpp", "inline constexpr uint32_t kDefaultHoldMiB               = 1024u;"},
         {"DS41_TP2_DECODE_STREAM", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = true;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},

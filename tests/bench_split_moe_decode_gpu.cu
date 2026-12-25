@@ -15,7 +15,9 @@
 // "one stream": hot launches, then the cold ones. "two streams": side by side (DS41_TP2_COLD_BESIDE). --eager 1: without
 // a graph. --side 2: in front of the split the W1 and W3 of the shared expert with the router, then its W2 on a third
 // stream beside the top-6 CSR, the split and the experts, as in the engine. --side 1: all of it beside the split. In both
-// cases it is part of the output.
+// cases it is part of the output. "doorbell first" (--side 2): the router alone in front of the split, the whole shared
+// expert behind it (DS41_OFFLOAD_DOORBELL_FIRST), also together with the two streams and with promotions that run on into
+// the next layer.
 //
 // Every variant must give the output bytes of the first one, in every repetition. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error.
 
@@ -324,7 +326,7 @@ static int run(int argc, char** argv) {
         };
 
         const size_t route = beside == 2 ? 1 : 0;
-        cudaEvent_t  ev[6];
+        cudaEvent_t  ev[7];
         for (auto& e : ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         Dev<uint16_t> d_rx(route * M * kH + 1), d_gate(route * 4 * kE * kH + 1);
         Dev<float>    d_raw(static_cast<size_t>(M) * kE), d_bias(kE), d_r_w(np), d_r_pw(np);
@@ -349,6 +351,15 @@ static int run(int argc, char** argv) {
             CK(cudaEventRecord(ev[4], s)); CK(cudaStreamWaitEvent(side_w2, ev[4], 0));
             CK(ds41::decode_fused::launch_shared_w2_p12(d_sh_act.p, d_sh_sc.p, w + 2 * kShW, c + 2 * kShS, d_shared.p, M, kH, kI, 0, kI, side_w2));
             CK(cudaEventRecord(ev[5], side_w2));
+            CK(ds41::decode_fused::launch_router_topk6_csr_p15i(
+                d_raw.p, d_bias.p, ds41::pack::DTYPE_F32, d_r_ids.p, d_r_w.p, d_r_act.p, d_r_offs.p, d_r_rows.p, d_r_pw.p, d_r_pairs.p,
+                d_r_slot.p, d_r_n.p, d_r_ctr.p, M, s));
+        };
+
+        auto router_alone = [&](int l, cudaStream_t s) { // DS41_OFFLOAD_DOORBELL_FIRST: shared_expert() follows behind the split
+            CK(ds41::decode_fused::launch_binv_router_only_gemv_p17e(
+                reinterpret_cast<const __nv_bfloat16*>(d_rx.p), reinterpret_cast<const __nv_bfloat16*>(d_gate.p + (l % 4) * static_cast<size_t>(kE) * kH),
+                d_raw.p, M, kI, kH, s));
             CK(ds41::decode_fused::launch_router_topk6_csr_p15i(
                 d_raw.p, d_bias.p, ds41::pack::DTYPE_F32, d_r_ids.p, d_r_w.p, d_r_act.p, d_r_offs.p, d_r_rows.p, d_r_pw.p, d_r_pairs.p,
                 d_r_slot.p, d_r_n.p, d_r_ctr.p, M, s));
@@ -425,6 +436,28 @@ static int run(int argc, char** argv) {
         }
         arms.push_back({"X1 two streams", [&](int l, cudaStream_t s) { begin(l, s); fork(s, side, 2); phase_a(l, s, true); phase_b(l, side, true); fork(side, s, 3); end(l, s); }, true});
         arms.push_back({"X2 two, cold first", [&](int l, cudaStream_t s) { begin(l, s); fork(s, side, 2); phase_b(l, side, true); phase_a(l, s, true); fork(side, s, 3); end(l, s); }, true});
+        if (route) {
+            // `two`: the cold experts on `side`. `late`: the promotions too, up to the split of the next layer (DS41_TP2_PROMO_STREAM).
+            const auto doorbell_first = [&](bool two, bool late) {
+                return [&, two, late](int l, cudaStream_t s) {
+                    router_alone(l, s);
+                    if (late && l > 0) fork(side, s, 6);
+                    csr_of(l, s);
+                    fork(s, aux, 4); shared_expert(l, aux); CK(cudaEventRecord(ev[5], aux));
+                    if (two) fork(s, side, 2);
+                    phase_a(l, s, true);
+                    phase_b(l, two ? side : s, true);
+                    if (two) fork(side, s, 3);
+                    CK(cudaStreamWaitEvent(s, ev[5], 0));
+                    if (!late) { tail(l, s); return; }
+                    fork(s, side, 0); promote(l, side); combine(l, s);
+                    if (l == kLayers - 1) fork(side, s, 6);
+                };
+            };
+            arms.push_back({"X4 doorbell first", doorbell_first(false, false), true});
+            arms.push_back({"X5 and two streams", doorbell_first(true, false), true});
+            arms.push_back({"X6 and late promo", doorbell_first(true, true), true});
+        }
         if (!cold) arms.push_back({"X3 no cold launches", [&](int l, cudaStream_t s) { begin(l, s); phase_a(l, s, true); end(l, s); }, true});
         if (drive) arms.erase(arms.begin() + 2, std::find_if(arms.begin(), arms.end(), [](const Arm& a) { return a.name[0] == 'X'; })); // not made for a drive
         std::vector<cudaGraphExec_t> exec(arms.size());

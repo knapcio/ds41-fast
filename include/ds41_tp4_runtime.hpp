@@ -82,6 +82,8 @@ inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 8704ULL;
 // Two nodes serve more requests at once. After many prompts of 300K tokens in parallel, rank 0 keeps about 0.9 GiB more in
 // host buffers than one node, and with 8704 the vision weights no longer fit, even on an idle server.
 inline constexpr uint64_t kTwoNodeAutoHeadroomMiB       = 9728ULL;
+// DS41_TP2_HOLD_MIB: free 2 MiB pages kept away from the experts at the start, for the buffers of the first requests.
+inline constexpr uint32_t kDefaultHoldMiB               = 1024u;
 inline constexpr uint64_t auto_headroom_mib(int world_size) noexcept {
     return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB;
 }
@@ -474,6 +476,19 @@ inline bool check_tp2_mem_budget(
                    "; set DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) + " on ALL ranks)";
     }
     return false;
+}
+
+// How much of `wanted_bytes` can be held while the experts get their memory without going below the RAM floor.
+inline uint64_t hold_bytes_above_floor(
+    uint64_t avail_mib,
+    uint64_t min_free_ram_mib,
+    uint64_t resident_bytes,
+    uint64_t carveout_backed_bytes,
+    uint64_t wanted_bytes
+) noexcept {
+    const uint64_t taken_mib = std::max(min_free_ram_mib, kDefaultMinFreeRamFloorMiB) +
+                               ((resident_bytes - std::min(resident_bytes, carveout_backed_bytes)) >> 20) + 1ULL;
+    return avail_mib > taken_mib ? std::min(wanted_bytes, (avail_mib - taken_mib) << 20) : 0ULL;
 }
 
 inline uint64_t compute_expb_boot_meta_digest(const ds41::tp2::Ds41ExpbIndex& idx) noexcept {
@@ -1725,8 +1740,14 @@ public:
     ds41::kv_vmm::MapResult vmm_map_slabs(
         const std::vector<int32_t>& slabs,
         uint64_t floor_mib,
-        cudaStream_t stream = nullptr
+        cudaStream_t stream = nullptr,
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max()
     );
+    // Takes 2 MiB pages at the start, before the expert slabs take the last free ones, and returns the bytes it got.
+    // Dropped, they stay in the driver, which serves the next requests from them. Without them the kernel compacts
+    // memory for every 2 MiB, 0.14 to 0.8 s each on a full node.
+    size_t vmm_hold_pages(size_t bytes) noexcept;
+    void vmm_drop_held_pages() noexcept;
     bool vmm_validate_shrink_slabs(const std::vector<int32_t>& slabs) const noexcept;
     bool vmm_unmap_slabs(const std::vector<int32_t>& slabs, cudaStream_t stream = nullptr);
 
@@ -5616,7 +5637,8 @@ private:
         bool run_shared,
         bool sp_active,
         bool force_prefill_kernels,
-        const std::function<bool()>& finish_shared,
+        const std::function<bool()>& start_shared,  // DS41_OFFLOAD_DOORBELL_FIRST, else it does nothing
+        const std::function<bool()>& finish_shared, // starts it as well if nobody has
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
@@ -5862,6 +5884,7 @@ private:
     std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kPrefillScratchBanks> tp2_prefill_bank_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
+    bool                       offload_doorbell_first_ = false; // DS41_OFFLOAD_DOORBELL_FIRST
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
     ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};

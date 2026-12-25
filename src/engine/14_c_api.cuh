@@ -2611,15 +2611,11 @@ static ds41_status_t ds41_engine_submit_internal(
         // DS41_PREFIX_PASS_COST: a cached part that saves rows but costs another pass over the experts is left alone.
         const auto passes = prompt_len > 0 && !has_vision && img_marks.empty() ? expert_passes_locked(engine)
                                                                                 : ds41::reuse_cost::Passes{};
-        const auto reuse_pays = [&](const char* what, int32_t start, int32_t first_chunk) {
-            const int32_t P = static_cast<int32_t>(prompt_len);
-            if (ds41::reuse_cost::pays(P, start, first_chunk, passes)) return true;
-            std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
-                         static_cast<unsigned long long>(params->request_id), P, what, start, passes.waiting);
-            return false;
+        const auto pays = [&](const char* what, int32_t start, int32_t first_chunk) {
+            return reuse_pays(params->request_id, static_cast<int32_t>(prompt_len), what, start, first_chunk, passes);
         };
         if (park_match.found && !park_match.exact_full_prompt && !park_gate.micro &&
-            !reuse_pays("checkpoint", park_match.hit_len, park_gate.first_chunk)) {
+            !pays("checkpoint", park_match.hit_len, park_gate.first_chunk)) {
             park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
 
@@ -2679,7 +2675,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
 #endif
-            if (resume_plan.found && !reuse_pays("resume", resume_plan.replay_start, resume_plan.first_chunk)) {
+            if (resume_plan.found && !pays("resume", resume_plan.replay_start, resume_plan.first_chunk)) {
                 resume_plan = pr::Plan{};
                 resume_donor = -1;
                 resume_unsafe = false;
@@ -2733,7 +2729,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 inflight = pr::InflightChoice{};
             }
             if (inflight.action != pr::InflightAction::kNone &&
-                !reuse_pays("running prefix", inflight.plan.replay_start, inflight.plan.first_chunk)) {
+                !pays("running prefix", inflight.plan.replay_start, inflight.plan.first_chunk)) {
                 inflight = pr::InflightChoice{};
             }
         }

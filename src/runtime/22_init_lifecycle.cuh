@@ -2716,6 +2716,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // and off. If the RAM does not hold them as well, the offload runs without it.
     cold_shield_cfg_ = ds41::cold_shield::config_from_env(weights_->world_size());
     tp2_router_pred_ = ds41::router_pred::config_from_env(weights_->world_size());
+    offload_doorbell_first_ = ds41::router_pred::doorbell_first_from(
+        weights_->world_size(), std::getenv("DS41_OFFLOAD_DOORBELL_FIRST"));
     auto read_ahead  = tp2_stage_a::plan_read_ahead(
         tp2_router_pred_, std::getenv("DS41_TP2_LOOKAHEAD_MAX"), is_mode_a, weights_->world_size());
     const uint64_t ahead_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
@@ -2727,6 +2729,25 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         tp2_router_pred_ = ds41::router_pred::Config{};
         std::fprintf(stderr, "[ds41_tp2] rank=%d next-layer read-ahead off: no room for its %llu MiB\n",
                      weights_->rank(), static_cast<unsigned long long>(ahead_bytes >> 20));
+    }
+
+    // The slabs below take nearly every free 2 MiB page of the node. The pages for what comes later are set aside first:
+    // the staging slabs, the context memory that is not mapped yet and the buffers of the first requests.
+    struct HeldPages {
+        Ds41KvPool& pool;
+        ~HeldPages() { pool.vmm_drop_held_pages(); }
+    } held_pages{kv_pool_};
+    if (const uint64_t first_use_mib = tp2_stage_a::resolve_clamped_u32_env(
+            std::getenv("DS41_TP2_HOLD_MIB"), tp2_stage_a::kDefaultHoldMiB, 0u, 8192u);
+        first_use_mib != 0ULL && kv_pool_.vmm_enabled()) {
+        const auto     t0     = std::chrono::steady_clock::now();
+        const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
+        const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
+        const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
+            avail_mib, min_free_ram_mib_, total_resident_bytes, planned_carveout_resident_bytes, wanted)));
+        std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",
+                     weights_->rank(), held >> 20, static_cast<unsigned long long>(wanted >> 20),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
 
     if (is_mode_a) {
@@ -2775,6 +2796,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             }
         }
     }
+
+    kv_pool_.vmm_drop_held_pages();
 
     if (!tp2_staging_slab_.alloc(
             static_cast<size_t>(tp2_staging_slots_) * static_cast<size_t>(slot_bytes),
@@ -3119,7 +3142,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d prefill_join=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d cold_beside=%d combine_tx=%d eviction=%s\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d cold_beside=%d combine_tx=%d doorbell_first=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
@@ -3130,7 +3153,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
                  cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_, tp2_prefill_seed_rows_, tp2_idle_.per_layer(),
                  (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0,
-                 tp2_promo_late_ ? 1 : 0, tp2_cold_beside_ ? 1 : 0, tp2_combine_tx_ ? 1 : 0, ds41::tp2::eviction_policy_name(eviction));
+                 tp2_promo_late_ ? 1 : 0, tp2_cold_beside_ ? 1 : 0, tp2_combine_tx_ ? 1 : 0, offload_doorbell_first_ ? 1 : 0,
+                 ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
                      "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d tail=%d, guessed %s\n",
@@ -3219,6 +3243,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     release_slab(tp2_probation_slab_);
     release_slab(tp2_pad_slab_);
     tp2_router_pred_ = ds41::router_pred::Config{};
+    offload_doorbell_first_ = false;
     cold_shield_cfg_ = ds41::cold_shield::Config{};
 
     auto freep = [preserve_gpu_bufs](auto*& p) noexcept {
