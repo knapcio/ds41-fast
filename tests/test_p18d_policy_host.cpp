@@ -76,6 +76,19 @@ int main() {
     for (int W = 2; W <= 4; ++W) for (int R = 0; R < W; ++R)
         assert(!one_rank_token_owner(ds41::tp::attn_shard(R, W).heads, 2, 16384, 16384, 0, mid));
 
+    // At the flash attention: every state that the kernel does not handle goes to p15k, alone and with any other
+    {
+        const auto state = [](unsigned b) {
+            OneRankFlashState s;
+            s.p15k = !(b & 1); s.keys_ready = !(b & 2); s.split = b & 4; s.other_left = b & 8; s.bf16_out = b & 16; s.rope_q_left = b & 32;
+            return s;
+        };
+        for (unsigned b = 0; b < 64; ++b) assert(one_rank_flash_ok(state(b)) == ((b & 31) == 0));
+        static_assert(!one_rank_flash_ok(OneRankFlashState{}));                       // nothing known: p15k
+        static_assert( one_rank_flash_ok({true, true, false, false}) && one_rank_flash_ok({true, true, false, true}));
+        static_assert(sizeof(OneRankFlashState) == 6, "new state: say in one_rank_flash_ok() whether it is handled, and test it here");
+    }
+
     // 7. TMA wq_a+wkv shape gates
     assert( should_use_tma_for_shape(TmaShapeKind::WqAWkv, 1,  1024, 1792, 5120));
     assert( should_use_tma_for_shape(TmaShapeKind::WqAWkv, 1,  2048, 1792, 5120));

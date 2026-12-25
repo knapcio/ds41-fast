@@ -113,24 +113,25 @@ constexpr Arm kArms[] = {
     {"halfregq fast q1", 4, true},               // fast start, one row per block (default with more Sparks)
     {"halfregq fast mxfp8", 5, false},           // the same with window keys in MXFP8: DS41_ENC_CQSP64=1
     {"cqsp64", 6, false},                        // 64 heads per block, one stage, page tables
+    {"halfregq fast mxfp8, RoPE", 7, false},     // arm 5 with the RoPE of Q in this kernel (DS41_PREFILL_DENSE_PERSIST)
 };
 constexpr int kNumArms = int(sizeof(kArms) / sizeof(kArms[0]));
 
 struct World {
     Shape s;
     int pages;
-    Buf<__nv_bfloat16> q, ring, win;
+    Buf<__nv_bfloat16> q, q_no_rope, ring, win;
     Buf<uint8_t> kv, pool;
     Buf<int> pos, slot, table, topk, topk_n, phys;
     Buf<float> sink, freqs;
 
     explicit World(Shape a, uint32_t seed)
-        : s(a), pages((a.p0 + a.m) / 128 + 2), q(size_t(a.m) * 32768),
+        : s(a), pages((a.p0 + a.m) / 128 + 2), q(size_t(a.m) * 32768), q_no_rope(q.n),
           ring(size_t(kSlots) * kLayers * kSwaWindow * kHeadDim), win(size_t(a.m) * kHeadDim),
           kv(size_t(a.m) * cq::kKvWinMxfp8RowBytes), pool(size_t(pages) * 64 * kKvEntryBytes), pos(a.m), slot(a.m),
           table(size_t(kSlots) * 4 * pages), topk(size_t(a.m) * kIndexTopK), topk_n(a.m), phys(topk.n),
           sink(kNumHeads), freqs(32) {
-        fill_bf16<<<512, 256>>>(q.p, q.n, seed);
+        fill_bf16<<<512, 256>>>(q_no_rope.p, q.n, seed);
         fill_bf16<<<256, 256>>>(ring.p, ring.n, seed + 1);
         fill_rows<<<512, 256>>>(kv.p, kv.n, int(cq::kKvWinMxfp8RowBytes), kHeadDim, 116, 6, seed + 2);
         fill_rows<<<512, 256>>>(pool.p, pool.n, kKvEntryBytes, kHeadDim / 2, 0x28, 12, seed + 3);
@@ -163,6 +164,9 @@ struct World {
         for (int i = 0; i < kNumHeads; ++i) sk[i] = float(i - 32) / 16.f;
         pos.put(hp.data()); slot.put(hs.data()); table.put(ht.data()); topk.put(hk.data()); topk_n.put(hn.data());
         freqs.put(f.data()); sink.put(sk.data());
+        CHECK_CUDA(cudaMemcpy(q.p, q_no_rope.p, q.bytes(), cudaMemcpyDeviceToDevice));
+        ds41::runtime_keys::rt_prefill_rope_tail64_bf16_kernel<<<(a.m + 7) / 8, dim3(32, 8)>>>(
+            q.p, pos.p, freqs.p, a.m, kNumHeads, kHeadDim, false);
         cq::prepare_swa_bf16(kv.p, win.p, 0, a.m, nullptr);
         resolve();
         CHECK_CUDA(cudaDeviceSynchronize());
@@ -185,13 +189,14 @@ struct World {
                 s.p0, arm == kP15kPhys ? phys.p : nullptr));
             return;
         }
-        const int  fast  = arm == 2 || arm == 6 ? 0 : arm == 4 || (arm == 5 && s.csa) ? 3 : s.csa ? 2 : 1;
-        const bool mxfp8 = arm == 5;
+        const int  fast  = arm == 2 || arm == 6 ? 0 : arm == 4 || (arm >= 5 && s.csa) ? 3 : s.csa ? 2 : 1;
+        const bool mxfp8 = arm == 5 || arm == 7;
         CHECK_CUDA(cq::launch_prefill_csa2_flash_attn_cqsp64(
-            q.p, arm == 6 ? nullptr : kv.p, win.p, ring.p, nullptr, keys, table.p, topk.p, topk_n.p, slot.p, pos.p, sink.p,
-            pack::DTYPE_F32, freqs.p, nullptr, o.fp8.p, o.sc.p, scale, s.m, kLayer, kLayers, src, ratio, pages, nullptr, 0,
+            arm == 7 ? q_no_rope.p : q.p, arm == 6 ? nullptr : kv.p, win.p, ring.p, nullptr, keys, table.p, topk.p,
+            topk_n.p, slot.p, pos.p, sink.p, pack::DTYPE_F32, freqs.p, nullptr, o.fp8.p, o.sc.p, scale, s.m, kLayer, kLayers,
+            src, ratio, pages, nullptr, 0,
             s.p0, s.csa && arm != 6 ? phys.p : nullptr, /*qtiled_mode_override=*/arm == 6 ? 0 : 2,
-            mxfp8 || arm == 6 ? nullptr : win.p, /*rope_q=*/false, /*fast_start_override=*/fast));
+            mxfp8 || arm == 6 ? nullptr : win.p, /*rope_q=*/arm == 7, /*fast_start_override=*/fast));
     }
 };
 
@@ -321,7 +326,7 @@ double time_shape(World& w, Buf<uint4>& l2, int reps) {
         for (size_t i = 0; i < d.size(); ++i) { d[i] = t[kP15k][i] - t[id][i]; wins += d[i] > 0; }
         const double saved = median(d);
         if (id > kP15kPhys) best = std::max(best, saved - (id == 6 ? 0. : resolve));
-        std::printf("\n      %-22s %8.3f ms, saves %+.3f (%+.1f%%), faster in %d of %zu", kArms[id].name, median(t[id]), saved,
+        std::printf("\n      %-25s %8.3f ms, saves %+.3f (%+.1f%%), faster in %d of %zu", kArms[id].name, median(t[id]), saved,
                     100. * saved / base, wins, d.size());
     }
     std::printf("\n      best CQSP-64 arm saves %+.3f ms with the resolve\n", best);

@@ -214,10 +214,28 @@ inline constexpr int    kOneRankMinRows         = 1025;
 inline constexpr size_t kOneRankTopkRowBytes    = static_cast<size_t>(ds41::kIndexTopK) * sizeof(int32_t);
 inline constexpr size_t kOneRankScratchRowBytes = kOneRankTopkRowBytes + kKvWinMxfp8RowBytes;
 
+// Before wkv: write the window keys in MXFP8 as well?
 inline constexpr bool one_rank_token_owner(
     int heads, int layer_id, int M, int M_q, int inline_win_p0, size_t scratch_row_bytes) noexcept {
     return heads == kCqsp64HeadsAll && is_encoder_cqsp64_layer(layer_id) && M_q == M && M >= kOneRankMinRows &&
            inline_win_p0 >= 0 && scratch_row_bytes >= kOneRankScratchRowBytes;
+}
+
+// At the flash attention: does the token-owner kernel compute exactly what p15k would? Whatever is not listed here
+// goes to p15k, which finds all of its inputs in every case, because the window keys exist in BF16 too.
+//   rope_q_left  handled: wq_b left the RoPE of Q to the attention (DS41_PREFILL_DENSE_PERSIST). The launch passes it on.
+//   other_left   not handled: any other step that the q path leaves to the attention kernel. New ones belong here.
+//   bf16_out     not handled: the attention itself writes BF16 instead of FP8 and scales for wo_a. The BF16 output of
+//                wo_b (DS41_PREFILL_MHC_W1) is not meant, that comes later and reads only what wo_a wrote.
+//   p15k         p15k would run now. Without it: decode, the batch-invariant path or DS41_PREFILL_ATTN_OPT=0.
+//   split        not handled: several ranks share the rows, they have their own path (use_enc_cqsp64, use_dec_cqsp64).
+//   keys_ready   the q path wrote the MXFP8 window keys. one_rank_token_owner() had said no to another number of heads,
+//                a decoder layer, trimmed or few rows, several slots or a fork, and a scratch row that is too narrow.
+struct OneRankFlashState {
+    bool p15k = false, keys_ready = false, split = false, rope_q_left = false, other_left = false, bf16_out = false;
+};
+inline constexpr bool one_rank_flash_ok(const OneRankFlashState& s) noexcept {
+    return s.p15k && s.keys_ready && !s.split && !s.other_left && !s.bf16_out;
 }
 
 inline constexpr int decoder_index_consumer_end(int index_source_layer) noexcept {
