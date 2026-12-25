@@ -5,9 +5,9 @@
 //     nobody may continue from;
 //   - the internal request, cancelled at its prompt end, parks as an ordinary checkpoint, and N later conversations find it;
 //   - a beginning whose checkpoint is thrown out all the time is not computed all the time;
-//   - whatever happens to a client or to the internal request, every client is served, nothing stays behind the last one, and
-//     nobody waits longer than without the switch, except for the short chunks behind the beginning (and the rows of one
-//     more prompt in a shared pass).
+//   - whatever happens to a client or to the internal request, every client is served and nothing stays behind the last one;
+//   - prompts wait for a beginning only if that pays: of those in the queue at the same moment nobody has its first token later by
+//     more than one short chunk (rare exceptions with several long beginnings: test_nobody_waits_longer).
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_prefix_split.hpp"
@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <new>
 #include <random>
 #include <utility>
 #include <vector>
@@ -254,7 +255,7 @@ static void test_submit_beside() {
         return w;
     };
     const auto run = [](World& w, uint64_t helper, auto&& result) {
-        return ps::submit_beside(helper, ok, full, no_memory, [&] { ++w.tries; return result(w); },
+        return ps::submit_beside([&] { return helper; }, ok, full, no_memory, [&] { ++w.tries; return result(w); },
             [&](uint64_t id, bool idle) {
                 const auto it = std::find(w.in.begin(), w.in.end(), id);
                 if (it == w.in.end()) return false;
@@ -298,6 +299,18 @@ static void test_submit_beside() {
     World o = world({1, 2}, {}, 4);
     REQUIRE(run(o, 0, [](World&) { return no_memory; }) == no_memory && o.gone.empty() && o.tries == 1);
 
+    // An exception on the way, as from an allocation: the same as a refusal. The engine is idle again if nobody else is there.
+    for (const uint64_t waited : {0u, 2u}) {
+        World p = world({1, 2}, waited != 0u ? std::vector<uint64_t>{waited} : std::vector<uint64_t>{}, 4);
+        bool thrown = false;
+        try {
+            run(p, 2, [](World&) -> St { throw std::bad_alloc(); });
+        } catch (const std::bad_alloc&) {
+            thrown = true;
+        }
+        REQUIRE(thrown && p.in == (waited != 0u ? Ids{1, 2} : Ids{1}) && p.tries == 1);
+    }
+
     // Any order of answers: it ends, and a refused client never leaves an own helper that nobody waits for.
     std::mt19937 rng(5);
     for (int i = 0; i < 50000; ++i) {
@@ -315,13 +328,14 @@ static void test_submit_beside() {
     }
 }
 
-// The step of the engine around internal requests, with its own rules, planner, shared passes and running donors
-// (DS41_PREFIX_INFLIGHT_SHARE). A pass of cold prompts takes 7 s and its rows, as with the experts on the drive, and a short chunk
-// behind a checkpoint half a second.
+// The step of the engine around internal requests, with its own rules, planner, batches, shared passes and running donors
+// (DS41_PREFIX_INFLIGHT_SHARE). A pass takes the time that one node needs for natural text (decode_share::LayerClock): 13 s for
+// 6,000 rows, 6 s for the 300 rows behind them, which share it with nobody. parts = 4 is one node, parts = 1 are two nodes, where
+// every prompt has its own pass. They are several times faster, and a short chunk costs them less next to a long one.
 struct Engine {
     enum St { ok, full, no_memory, invalid };
-    enum Guard : unsigned { kRule = 1, kCircle = 2, kWatch = 4 };
-    static constexpr int32_t kChunk = 16384, kShortRows = 512;
+    enum Guard : unsigned { kRule = 1, kCircle = 2, kWatch = 4, kPays = 8, kAll = 15 };
+    static constexpr int32_t kChunk = 16384, kShortRows = 2048; // short prompts go in batches of up to 2,048 rows
     struct Req {
         std::vector<int32_t> prompt;
         uint64_t serial = 0;
@@ -332,7 +346,15 @@ struct Engine {
         bool internal = false, cancelled = false, faulted = false, micro = false;
         int32_t len() const { return static_cast<int32_t>(prompt.size()); }
     };
-    static constexpr double kShort = 0.5;
+    static double pass_s(const ds41::decode_share::PassRows& r) {
+        using Clock = ds41::decode_share::LayerClock;
+        return (20 * Clock::expected_ms(r.all) + (r.tail > 0 ? 20 * Clock::expected_ms(r.tail) : 0)) / 1000;
+    }
+    static double alone_s(int32_t rows) { // one chunk, up to the first token
+        ds41::decode_share::PassRows r;
+        r.add(rows, 0);
+        return pass_s(r);
+    }
     bool split = true;
     int parts = 1;
     size_t slots = 16;
@@ -340,13 +362,17 @@ struct Engine {
     std::mt19937 rng{1};
     std::map<uint64_t, Req> reqs;
     std::vector<std::vector<int32_t>> cached; // prompts of finished conversations
+    std::vector<pr::Provenance> cached_prov;
     std::vector<std::vector<int32_t>> stored; // shared beginnings with their checkpoint
     std::vector<uint64_t> pass;               // suspended
     uint32_t left = 0;
+    int32_t own_rows = 0;                     // of a pass with several chunks of one prompt
     ps::Ledger ledger;
     ps::HoldWatch watch;
-    unsigned guards = kRule | kCircle | kWatch; // against requests that wait for each other
+    unsigned guards = kAll;                     // against requests that wait for each other, and whether waiting pays
     int given_up = 0;                           // holds that a guard dropped
+    double longest = 0;                         // the longest chunk behind a shared beginning
+    int dropped = 0;                            // internal requests that did not pay any more
     ds41::PrefillFairness fairness;
     uint64_t serials = 0, internals = 0, steps = 0;
     double now = 0;
@@ -393,7 +419,7 @@ struct Engine {
     bool circle(uint64_t id, uint64_t leader) const {
         return (guards & kCircle) != 0u && split && ps::closes_circle(id, leader, [&](uint64_t& x) { return next_leader(x); });
     }
-    // A running prompt that has the beginning, or will have it.
+    // A running prompt that has the beginning, or will have it. A request that is held also finds one that has finished meanwhile.
     pr::InflightChoice running_donor(const Req& q) const {
         std::vector<pr::LiveDonor> donors;
         for (const auto& [id, d] : reqs) {
@@ -413,6 +439,14 @@ struct Engine {
             donors.push_back(x);
         }
         std::sort(donors.begin(), donors.end(), [](const auto& l, const auto& r) { return l.serial < r.serial; });
+        for (size_t i = 0; q.hold.active() && i < cached.size(); ++i) {
+            pr::LiveDonor x;
+            x.slot_id = 1000 + static_cast<int32_t>(i);
+            x.tokens = cached[i].data();
+            x.prompt_len = x.prefill_done = x.seq_len = static_cast<int32_t>(cached[i].size());
+            x.prov = cached_prov[i];
+            donors.push_back(x);
+        }
         pr::InflightRequest rq;
         rq.prompt = q.prompt.data();
         rq.prompt_len = q.len();
@@ -453,18 +487,107 @@ struct Engine {
         q.micro = q.done > 0;
         waited += q.micro ? 1 : 0;
     }
-    uint64_t helper_for(const std::vector<int32_t>& p) {
-        if (2 * reqs.size() + 2 > slots) return 0;
+    ds41::prefill_forecast::Shape shape() const {
+        ds41::prefill_forecast::Shape s;
+        const auto p = passes();
+        s.prompts = p.prompts;
+        s.own = p.own;
+        s.own_tail = p.own_tail;
+        s.short_rows = s.batch_rows = kShortRows;
+        s.order = order();
+        s.fairness = fairness;
+        return s;
+    }
+    static ds41::PrefillOrder order() {
+        ds41::PrefillOrder o;
+        o.srtf = o.one_group = true;
+        return o;
+    }
+    // Those that waited for it are what they would have been without it.
+    void withdraw(uint64_t helper) {
+        const uint64_t serial = reqs.at(helper).serial;
+        reqs.erase(helper);
+        std::vector<std::pair<uint64_t, uint64_t>> held;
+        for (const auto& [id, q] : reqs) if (ps::waits_for(party(id, q), serial)) held.push_back({q.serial, id});
+        std::sort(held.begin(), held.end());
+        for (const auto& [_, id] : held) {
+            Req& q = reqs.at(id);
+            q.hold.split = false;
+            const auto c = running_donor(q);
+            if (c.action == pr::InflightAction::kHold && !circle(id, c.request_id)) hold(q, c);
+            else if (c.action != pr::InflightAction::kAttach) q.hold = {};
+        }
+    }
+    bool pays(const ps::Line& line) const {
+        return (guards & kPays) == 0u || ps::waiting_pays(shape(), line, 2, disp());
+    }
+    // The queue with the new prompt `p`. `not_begun`: its internal requests.
+    ps::Line line_with(uint64_t fresh, const std::vector<int32_t>& p, std::vector<uint64_t>& not_begun) {
+        ps::Line line;
+        for (const auto& [id, q] : reqs) {
+            if (!q.internal || q.done > 0 || q.cancelled || q.faulted || in_pass(id)) continue;
+            not_begun.push_back(id);
+            line.beginnings.push_back(q.len());
+        }
+        const auto add = [&](uint64_t id, const Req& q) {
+            ps::Line::Prompt x;
+            x.cold = {{id, q.len() - q.done, q.len(), q.wait_turns, 0, id == fresh ? UINT64_MAX : q.serial}, !can_share(q)};
+            if (q.hold.active()) {
+                const auto at = std::find(not_begun.begin(), not_begun.end(), q.hold.leader_id);
+                if (at != not_begun.end()) x.beginning = static_cast<int>(at - not_begun.begin());
+                else if (uint64_t l = id; next_leader(l)) x.cold = {{id, q.len() - q.hold.keep_len, q.len(), q.wait_turns, 0, x.cold.item.arrival}, true};
+                else if ((guards & kPays) != 0u) line.others_share = true;
+            }
+            line.prompts.push_back(x);
+        };
+        for (const auto& [id, q] : reqs) {
+            if (q.internal || q.cancelled || q.faulted || in_pass(id)) continue;
+            if (!q.hold.active() || q.hold.split) add(id, q);
+            else if ((guards & kPays) != 0u) line.others_share = true;
+        }
+        Req mine;
+        mine.prompt = p;
+        mine.done = stored_len(p);
+        mine.micro = mine.done > 0;
+        wait_for_leader(fresh, mine);
+        add(fresh, mine);
+        return line;
+    }
+    uint64_t helper_for(uint64_t fresh, const std::vector<int32_t>& p) {
         int32_t common_len = 0;
         for (const auto& c : cached) common_len = std::max(common_len, common(c, p));
         for (const auto& [_, q] : reqs) if (!q.internal && !q.cancelled && !q.faulted) common_len = std::max(common_len, common(q.prompt, p));
         const int32_t P = static_cast<int32_t>(p.size()), reuse = stored_len(p);
         const int32_t c = ps::cut_point(p.data(), P, common_len, ps::kCheckpointMinTokens);
-        if (!ps::worth(c, P, reuse, ps::kCheckpointMinTokens, parts > 1)) return 0;
+        std::vector<uint64_t> drop;
+        ps::Line line = line_with(fresh, p, drop);
+        size_t keep = drop.size();
+        for (; keep > 0u && !pays(line); --keep) line.drop_last_beginning();
+        if (keep < drop.size()) {
+            for (; keep < drop.size(); ++keep) {
+                const Req& h = reqs.at(drop[keep]);
+                ledger.forget(ps::key_of(h.prompt.data(), h.len(), 0, 0));
+                withdraw(drop[keep]);
+                ++dropped;
+            }
+            return 0;
+        }
         Req probe;
         probe.prompt = p;
-        wait_for_leader(0, probe);
-        if (probe.hold.active()) return 0;
+        wait_for_leader(fresh, probe);
+        if (probe.hold.active() || line.others_share || 2 * reqs.size() + 2 > slots || !ps::worth(c, P, reuse, ps::kCheckpointMinTokens, parts > 1)) return 0;
+        const auto waits = [&](uint64_t id) {
+            if (id == fresh) return true;
+            const Req& q = reqs.at(id);
+            return ps::may_start_waiting(party(id, q), q.done) && starts_with(q.prompt, {p.begin(), p.begin() + c}) &&
+                   ps::worth(c, q.len(), 0, ps::kCheckpointMinTokens, parts > 1);
+        };
+        for (const auto& [id, q] : reqs) {
+            const bool donor = !q.internal && !q.cancelled && !q.faulted && ps::shares_running(common(q.prompt, p));
+            if ((guards & kPays) != 0u && donor && !waits(id)) return 0;
+        }
+        line.add_beginning(c, waits);
+        if (!pays(line)) return 0;
         const uint64_t key = ps::key_of(p.data(), c, 0, 0);
         if (!ledger.ask(key)) return 0;
         ledger.created(key);
@@ -482,8 +605,7 @@ struct Engine {
     }
     // `refuse`: what the engine says to this client for a reason of its own.
     St submit(uint64_t id, const std::vector<int32_t>& p, St refuse = ok) {
-        const uint64_t helper = split ? helper_for(p) : 0;
-        return ps::submit_beside(helper, ok, full, no_memory, [&] {
+        return ps::submit_beside([&] { return split ? helper_for(id, p) : 0; }, ok, full, no_memory, [&] {
             if (refuse != ok) return refuse;
             if (reqs.size() >= slots) return full;
             Req q;
@@ -495,7 +617,7 @@ struct Engine {
         }, [&](uint64_t h, bool idle) {
             const auto it = reqs.find(h);
             if (it == reqs.end() || in_pass(h) || (idle && awaited(it->second.serial))) return false;
-            reqs.erase(it);
+            withdraw(h);
             return true;
         }, [&]() -> uint64_t {
             uint64_t best = 0;
@@ -505,7 +627,7 @@ struct Engine {
             return best;
         });
     }
-    static int32_t next_rows(const Req& q) { return q.first_chunk > 0 ? q.first_chunk : std::min(kChunk, q.len() - q.done); }
+    int32_t rows_of(const Req& q) const { return own_rows > 0 ? own_rows : q.first_chunk > 0 ? q.first_chunk : std::min(kChunk, q.len() - q.done); }
     void resolve_holds() {
         std::vector<std::pair<uint64_t, uint64_t>> held;
         for (const auto& [id, q] : reqs) if (q.hold.active() && !q.cancelled && !q.faulted) held.push_back({q.serial, id});
@@ -517,8 +639,12 @@ struct Engine {
             const auto lead = reqs.find(q.hold.leader_id);
             const bool found = lead != reqs.end();
             if (q.hold.split) {
-                if (!found || lead->second.serial != q.hold.leader_serial) start(q);
-                continue;
+                if (found && lead->second.serial == q.hold.leader_serial) continue;
+                q.hold.split = false; // without the checkpoint it is planned as without the switch
+                if (stored_len(q.prompt) > 0) {
+                    start(q);
+                    continue;
+                }
             }
             const bool needs = pr::hold_needs_plan(q.hold, found, found ? lead->second.serial : 0u,
                                                    found && (lead->second.cancelled || lead->second.faulted),
@@ -573,28 +699,59 @@ struct Engine {
                 }
                 queue.push_back(item);
             }
-            ds41::PrefillOrder order;
-            order.srtf = order.one_group = true;
-            const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, kShortRows, 1, &fairness, order);
+            const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, kShortRows, 16, &fairness, order());
             if (plan.empty()) return;
-            if (parts > 1 && !plan[0].is_short) {
-                pass = ds41::shared_prefill::pick_prompts(queue, plan[0].request_id, parts, kChunk, kShortRows, fairness, order,
-                                                          [&](uint64_t id) { return can_share(reqs.at(id)); });
+            for (const auto& item : queue) ++reqs.at(item.request_id).wait_turns;
+            for (const auto& sl : plan) reqs.at(sl.request_id).wait_turns = 0;
+            std::vector<std::vector<uint64_t>> turn; // the short prompts in batches, or one pass
+            own_rows = 0;
+            if (plan[0].is_short) {
+                std::vector<uint8_t> solo;
+                for (const auto& sl : plan) solo.push_back(reqs.at(sl.request_id).micro || reqs.at(sl.request_id).internal ? 1u : 0u);
+                for (const auto& g : ds41::group_prefill_slices(plan, kChunk, true, kShortRows, kShortRows, &solo)) {
+                    turn.emplace_back();
+                    for (size_t i = g.start_idx; i < g.start_idx + g.count; ++i) turn.back().push_back(plan[i].request_id);
+                }
+            } else {
+                const Req& q = reqs.at(plan[0].request_id);
+                if (parts > 1) {
+                    turn.push_back(ds41::shared_prefill::pick_prompts(queue, plan[0].request_id, parts, kChunk, kShortRows, fairness, order(),
+                                                                      [&](uint64_t id) { return can_share(reqs.at(id)); }));
+                    const int32_t todo = q.len() - q.done;
+                    if (static_cast<int>(turn[0].size()) <= std::min(2, (todo + kChunk - 1) / kChunk)) { // the chunks of one prompt
+                        turn.clear();
+                        if (can_share(q)) own_rows = ds41::tp1_lm::plan_group(todo, kChunk, 2, true).rows();
+                    }
+                }
+                if (turn.empty()) turn.push_back({plan[0].request_id});
             }
-            if (pass.empty()) pass = {plan[0].request_id};
-            double cost = reqs.at(pass[0]).micro ? kShort : 7;
-            for (const uint64_t id : pass) cost += reqs.at(id).micro ? 0 : next_rows(reqs.at(id)) / 2500.0;
-            now += cost;
-            for (const auto& item : queue) if (!in_pass(item.request_id)) ++reqs.at(item.request_id).wait_turns;
-            left = rng() % pieces;
-        } else {
-            --left;
+            for (const auto& ids : turn) {
+                begin(ids);
+                if (left > 0) return; // the others stay in the queue
+                end(fault_1_in);
+            }
+        } else if (--left == 0) {
+            end(fault_1_in);
         }
-        if (left > 0) return;
+    }
+    void begin(const std::vector<uint64_t>& ids) {
+        pass = ids;
+        ds41::decode_share::PassRows sum;
+        for (const uint64_t id : pass) {
+            const Req& q = reqs.at(id);
+            sum.add(rows_of(q), q.len() - q.done - rows_of(q));
+        }
+        now += pass_s(sum);
+        if (reqs.at(ids[0]).micro) longest = std::max(longest, pass_s(sum));
+        left = rng() % pieces;
+    }
+    void end(uint32_t fault_1_in) {
         for (const uint64_t id : pass) {
             Req& q = reqs.at(id);
-            const int32_t rows = next_rows(q);
-            q.prov.observe_prefill_chunk(q.done, rows, q.len(), kChunk, disp(), true);
+            const int32_t rows = rows_of(q);
+            for (int32_t at = 0; at < rows; at += kChunk) {
+                q.prov.observe_prefill_chunk(q.done + at, std::min(kChunk, rows - at), q.len(), kChunk, disp(), true);
+            }
             q.done += rows;
             q.first_chunk = 0;
             q.micro = false;
@@ -607,6 +764,7 @@ struct Engine {
             } else if (!q.cancelled) {
                 first[id] = now;
                 cached.push_back(q.prompt);
+                cached_prov.push_back(q.prov);
                 reqs.erase(id);
             }
         }
@@ -626,8 +784,9 @@ struct Engine {
 
 // Several conversations with one beginning arrive at once, and something happens to the internal request or to a client.
 static void test_waiting_prompts() {
-    const auto prompt = [](int i, int32_t head = 6000) { return conversation(head, 30 + 7 * i, i); };
     for (const int parts : {1, 4}) {
+        const int32_t head = parts == 1 ? 6000 : 20000; // on one node four prompts of 6,000 tokens are faster in one pass
+        const auto prompt = [&](int i) { return conversation(head, 30 + 7 * i, i); };
         for (const uint32_t pieces : {1u, 4u}) {
             const auto fresh = [&] {
                 Engine e;
@@ -640,9 +799,9 @@ static void test_waiting_prompts() {
             };
             Engine e = fresh();
             e.run();
-            REQUIRE(e.stored.size() == 1 && e.waited == 4 && e.now < 7 + 6000 / 2500.0 + 4 * Engine::kShort + 0.01);
+            REQUIRE(e.stored.size() == 1 && e.waited == 4 && e.dropped == 0);
             // A later conversation finds it.
-            REQUIRE(e.submit(9, prompt(9)) == Engine::ok && e.reqs.size() == 1 && e.reqs.at(9).done == 6000);
+            REQUIRE(e.submit(9, prompt(9)) == Engine::ok && e.reqs.size() == 1 && e.reqs.at(9).done == head);
             e.run();
 
             // The internal request has a numerical fault: no checkpoint, everybody computes the prompt.
@@ -677,9 +836,11 @@ static void test_waiting_prompts() {
         }
     }
     // The client is refused behind its helper.
+    const auto prompt = [](int i) { return conversation(6000, 30 + 7 * i, i); };
     for (const auto st : {Engine::full, Engine::no_memory, Engine::invalid}) {
         Engine e;
         e.cached.push_back(prompt(1));
+        e.cached_prov.emplace_back();
         REQUIRE(e.submit(2, prompt(2), st) == st && e.internals == 1 && e.reqs.empty());
         // Another prompt was queued and waits for it by now: it stays for that one, unless its slot or memory is needed.
         Engine f;
@@ -701,6 +862,7 @@ static void test_arrive_together() {
                 std::vector<int> order = {0, 1, 2};
                 order.resize(static_cast<size_t>(n));
                 do {
+                    // Without kPays all of them wait, whether it pays or not: the guards must hold in any case.
                     const auto batch = [&](bool split, unsigned guards, uint32_t pieces) {
                         Engine e;
                         e.parts = parts;
@@ -713,12 +875,13 @@ static void test_arrive_together() {
                         }
                         return e;
                     };
-                    Engine off = batch(false, 0, 1), on = batch(true, 7, 1);
+                    Engine off = batch(false, 0, 1), on = batch(true, 7, 1), best = batch(true, Engine::kAll, 1);
                     off.run();
                     on.run();
+                    best.run();
                     REQUIRE(on.internals == 1 && on.waited == n);
-                    for (const auto& [id, s] : on.first) {
-                        REQUIRE(s > 0 && s <= off.first.at(id) + n * Engine::kShort + 0.01);
+                    for (const auto& [id, s] : best.first) {
+                        REQUIRE(s > 0 && on.first.at(id) > 0);
                         sum_on += s;
                         sum_off += off.first.at(id);
                     }
@@ -795,41 +958,227 @@ static void test_waiting_prompts_random() {
     REQUIRE(attached > 1000 && faults > 100 && refused > 1000);
 }
 
-// Nobody waits a pass longer than without the switch: the internal request stands where the first prompt that waits for it would
-// stand, and shares the pass of the others. What remains are the short chunks behind the beginning.
-static void test_nobody_waits_longer() {
-    { // The four prompts of 6K from the live test. The first one was the last to answer, after 7.7 instead of 2.3 s.
-        Engine e;
-        for (int i = 0; i < 4; ++i) REQUIRE(e.submit(static_cast<uint64_t>(i + 1), conversation(6000, 43 + 30 * i, i)) == Engine::ok);
-        e.run();
-        for (const auto& [_, t] : e.first) REQUIRE(t <= 7 + 6000 / 2500.0 + 4 * Engine::kShort + 0.01);
-    }
-    std::mt19937 rng(12);
-    double gain = 0, most = 0;
-    for (int round = 0; round < 4000; ++round) {
-        Engine on, off;
+// Prompts at the same moment, before the engine takes a step. The last one that waits for a beginning is not later than with the
+// switch off, and nobody at all is later by more than one short chunk, the longest behind that beginning .
+struct Together {
+    Engine on, off;
+    explicit Together(int parts) {
         off.split = false;
-        on.parts = off.parts = rng() % 2u ? 4 : 1;
-        const int n = 2 + static_cast<int>(rng() % 6u);
-        for (int i = 0; i < n; ++i) {
-            // Beginnings of more than 1,024 tokens: a shorter chunk shares no pass.
-            auto p = conversation(1100 * (1 + static_cast<int32_t>(rng() % 3u)), 10 + static_cast<int32_t>(rng() % 4000u), i);
-            if (rng() % 3u == 0) p[0] = 90000 + i; // a text of its own
-            REQUIRE(on.submit(static_cast<uint64_t>(i + 1), p) == Engine::ok && off.submit(static_cast<uint64_t>(i + 1), p) == Engine::ok);
-        }
+        on.parts = off.parts = parts;
+    }
+    void submit(const std::vector<int32_t>& p) {
+        const uint64_t id = off.reqs.size() + 1;
+        REQUIRE(on.submit(id, p) == Engine::ok && off.submit(id, p) == Engine::ok);
+    }
+    // The most that anybody loses, and the sum over all of them.
+    std::pair<double, double> run() {
         on.run();
         off.run();
+        double most = -1e9, sum = 0;
         for (const auto& [id, t] : off.first) {
-            const double later = on.first.at(id) - t;
-            most = std::max(most, later);
-            gain -= later;
-            // The beginning takes one place in a shared pass instead of several, so one more prompt may join it with its rows.
-            // Never a pass more.
-            REQUIRE(on.parts == 1 ? later <= on.waited * Engine::kShort + 0.01 : later < 7);
+            most = std::max(most, on.first.at(id) - t);
+            sum += on.first.at(id) - t;
+        }
+        return {most, sum};
+    }
+};
+static void test_bursts() {
+    std::printf("  first tokens off / on when prompts arrive together, in seconds of one node; the longest short chunk takes %.1f s:\n", Engine::alone_s(1024));
+    for (const int parts : {4, 1}) {
+        for (const int32_t head : {600, 1100, 2500, 6000, 20000}) {
+            for (const int32_t rest : {30, 300, 900}) {
+                for (const int n : {2, 3, 4, 6}) {
+                    Together b(parts);
+                    for (int i = 0; i < n; ++i) b.submit(conversation(head, rest - 1, i));
+                    const auto lost = b.run();
+                    REQUIRE(lost.first <= b.on.longest + 0.01);
+                    REQUIRE(b.on.first.at(static_cast<uint64_t>(n)) <= b.off.first.at(static_cast<uint64_t>(n)) + 0.01);
+                    if (b.on.waited == 0) REQUIRE(lost.first < 0.01 && lost.second > -0.01); // as with the switch off
+                    if (parts == 4 && head == 6000) REQUIRE(b.on.waited == 0);  // one pass for all is faster
+                    if (parts == 4 && head == 20000 && rest == 30) REQUIRE(b.on.waited == n);
+                    if (rest == 300 && n == 4) {
+                        std::printf("    %s, %5d shared and 300 more:", parts == 4 ? "one node " : "two nodes", head);
+                        for (const auto& [id, t] : b.off.first) std::printf(" %.0f/%.0f", t, b.on.first.at(id));
+                        std::printf("\n");
+                    }
+                    // Whatever the burst did, the conversations behind it get the beginning: the first of them computes it if nobody has.
+                    uint64_t id = 100;
+                    for (int i = 0; i < 2; ++i) {
+                        REQUIRE(b.on.submit(++id, conversation(head, rest - 1, 50 + i)) == Engine::ok);
+                        const double t0 = b.on.now;
+                        b.on.run();
+                        if (i == 1) REQUIRE(std::abs(b.on.first.at(id) - t0 - Engine::alone_s(rest)) < 0.01 && b.on.stored.size() == 1);
+                    }
+                }
+            }
         }
     }
-    std::printf("  prompts at the same moment: %.0f s less waiting in all, nobody more than %.1f s longer\n", gain, most);
-    REQUIRE(gain > 0);
+}
+
+// The comparison is an estimate. With several beginnings of 8,192 tokens and more, prompts can also use rows of each other without the
+// switch, and it misses some of that: of 300,000 batches with other seeds 101 were over the margin, one of them on one node (13 s) and
+// 100 on two nodes (up to 85 s, in seconds of one node). Shorter beginnings never were.
+static void test_nobody_waits_longer() {
+    std::mt19937 rng(12);
+    double gain = 0, most = -1e9;
+    int waited = 0, dropped = 0, over = 0;
+    for (int round = 0; round < 6000; ++round) {
+        Together b(rng() % 2u ? 4 : 1);
+        const int n = 2 + static_cast<int>(rng() % 6u);
+        const int32_t unit = round % 2 ? 550 : 1100, most_rest = round % 3 ? 400 : 4000;
+        const bool large = round % 5 == 0;
+        for (int i = 0; i < n; ++i) {
+            const int32_t head = unit * (1 + static_cast<int32_t>(rng() % (large ? 20u : 3u)));
+            auto p = conversation(head, 10 + static_cast<int32_t>(rng() % static_cast<uint32_t>(most_rest)), i);
+            if (rng() % 3u == 0) p[0] = 90000 + i; // a text of its own
+            b.submit(p);
+        }
+        const auto lost = b.run();
+        const bool ok = lost.first <= (b.on.waited == 0 ? 0 : b.on.longest) + 0.01; // where nobody waits, all is as with the switch off
+        REQUIRE(ok || large);
+        over += !ok;
+        most = std::max(most, lost.first);
+        gain -= lost.second;
+        waited += b.on.waited;
+        dropped += b.on.dropped;
+    }
+    std::printf("  prompts at the same moment: %.0f s less waiting in all, nobody more than %.1f s longer, %d batches over one short chunk; %d waited, "
+                "%d beginnings dropped\n",
+                gain, most, over, waited, dropped);
+    REQUIRE(gain > 0 && waited > 1000 && dropped > 100 && over <= 8);
+}
+
+// Two or four agents that start on one project at the same moment, and short beginnings beside texts of their own.
+static void test_agents_together() {
+    std::mt19937 rng(4);
+    for (const int parts : {4, 1}) {
+        int over = 0, n_all = 0, waited = 0;
+        double most = -1e9;
+        const auto count = [&](Together& b) {
+            const auto lost = b.run();
+            over += lost.first > b.on.longest + 0.01;
+            waited += b.on.waited > 0;
+            most = std::max(most, lost.first);
+            ++n_all;
+        };
+        for (const int32_t least : {8192, 16384, 20000, 24000, 32768, 50000}) {
+            for (const int n : {2, 4}) {
+                for (int round = 0; round < 100; ++round) {
+                    Together b(parts);
+                    const int32_t head = least + static_cast<int32_t>(rng() % 4000u);
+                    for (int i = 0; i < n; ++i) b.submit(conversation(head, 20 + static_cast<int32_t>(rng() % 1000u), i));
+                    count(b);
+                }
+            }
+        }
+        for (int round = 0; round < 2000; ++round) {
+            Together b(parts);
+            const int32_t head = 520 + static_cast<int32_t>(rng() % 1500u);
+            const int n = 2 + static_cast<int>(rng() % 5u);
+            for (int i = 0; i < n; ++i) {
+                const int32_t rest = 20 + static_cast<int32_t>(rng() % 1000u);
+                const bool stranger = rng() % 2u;
+                auto p = conversation(stranger ? 200 + static_cast<int32_t>(rng() % 1500u) : head, rest, i);
+                if (stranger) p[0] = 90000 + i;
+                b.submit(p);
+            }
+            count(b);
+        }
+        std::printf("  agents together, %s: they wait in %d of %d batches, %d over one short chunk, nobody more than %.1f s longer\n",
+                    parts == 4 ? "one node" : "two nodes", waited, n_all, over, most);
+        REQUIRE(over <= 3 && waited > 100);
+    }
+}
+
+// Prompts that come one after the other, twelve in three minutes on average, a third of them with a text of its own. Nobody knows what comes
+// next, so here some wait longer: a chunk behind a stored beginning is short and goes before a long prompt.
+static void test_arrivals() {
+    std::mt19937 rng(7);
+    for (const int parts : {4, 1}) {
+        std::vector<double> own;
+        double all = 0;
+        int n = 0;
+        for (int round = 0; round < 300; ++round) {
+            const int32_t shared = std::vector<int32_t>{600, 1100, 2500, 6000, 20000}[static_cast<size_t>(round % 5)];
+            std::vector<std::pair<double, std::vector<int32_t>>> come;
+            double t = 0;
+            for (int i = 0; i < 12; ++i) {
+                t += static_cast<double>(rng() % 30000u) / 1000;
+                const bool stranger = rng() % 3u == 0;
+                const int32_t head = stranger ? 500 + static_cast<int32_t>(rng() % 12000u) : shared;
+                auto p = conversation(head, 10 + static_cast<int32_t>(rng() % 500u), i);
+                if (stranger) p[0] = 90000 + i;
+                come.push_back({t, std::move(p)});
+            }
+            std::map<uint64_t, double> first[2];
+            for (const bool split : {false, true}) {
+                Engine e;
+                e.parts = parts;
+                e.split = split;
+                for (size_t next = 0; next < come.size() || e.clients(); e.step()) {
+                    if (!e.clients()) e.now = std::max(e.now, come[next].first);
+                    for (; next < come.size() && come[next].first <= e.now; ++next) REQUIRE(e.submit(next + 1, come[next].second) == Engine::ok);
+                }
+                REQUIRE(e.given_up == 0);
+                first[split ? 1 : 0] = e.first;
+            }
+            for (size_t i = 0; i < come.size(); ++i) {
+                const double later = first[1].at(i + 1) - first[0].at(i + 1);
+                all += later;
+                ++n;
+                if (come[i].second[0] >= 90000) own.push_back(later);
+            }
+        }
+        std::sort(own.begin(), own.end());
+        double sum = 0;
+        for (const double x : own) sum += x;
+        std::printf("  over time, %s: %.1f s less on average; texts of their own %.1f s less, 95 of 100 lose at most %.1f s, the worst %.1f s\n",
+                    parts == 4 ? "one node" : "two nodes", -all / n, -sum / static_cast<double>(own.size()), own[own.size() * 95 / 100], own.back());
+        REQUIRE(all < 0 && sum < 0);
+    }
+}
+
+// Agents that start on one project 15 s apart on average, one node. The first ones pay: each chunk behind the beginning takes a pass of its
+// own, the shortest goes first, and cold prompts would have shared one. So it pays from about the fourth or fifth conversation on. A single
+// prompt can lose much more than its short chunk, because another one goes first; the longest wait of all hardly changes.
+static void test_agents_apart() {
+    std::mt19937 rng(5);
+    std::printf("  agents 15 s apart, one node, first token off / on in s, mean (longest wait, middle one of 300 groups):");
+    for (const int n : {2, 3, 4, 6, 12}) {
+        double off = 0, on = 0;
+        std::vector<double> longest[2];
+        for (int round = 0; round < 300; ++round) {
+            const int32_t head = std::vector<int32_t>{1100, 6000, 20000}[static_cast<size_t>(round % 3)] + static_cast<int32_t>(rng() % 2000u);
+            std::vector<std::pair<double, std::vector<int32_t>>> come;
+            for (int i = 0; i < n; ++i) {
+                const double at = static_cast<double>(rng() % 15000u) / 1000 * n;
+                come.push_back({at, conversation(head, 20 + static_cast<int32_t>(rng() % 1000u), i)});
+            }
+            std::sort(come.begin(), come.end());
+            std::map<uint64_t, double> first[2];
+            for (const bool split : {false, true}) {
+                Engine e;
+                e.split = split;
+                for (size_t next = 0; next < come.size() || e.clients(); e.step()) {
+                    if (!e.clients()) e.now = std::max(e.now, come[next].first);
+                    for (; next < come.size() && come[next].first <= e.now; ++next) REQUIRE(e.submit(next + 1, come[next].second) == Engine::ok);
+                }
+                first[split ? 1 : 0] = e.first;
+                longest[split ? 1 : 0].push_back(0);
+            }
+            for (int i = 0; i < n; ++i) {
+                const uint64_t id = static_cast<uint64_t>(i) + 1;
+                const double at = come[static_cast<size_t>(i)].first;
+                off += (first[0].at(id) - at) / (300 * n);
+                on += (first[1].at(id) - at) / (300 * n);
+                for (const int k : {0, 1}) longest[k].back() = std::max(longest[k].back(), first[k].at(id) - at);
+            }
+        }
+        for (auto& l : longest) std::sort(l.begin(), l.end());
+        std::printf(" %d: %.1f/%.1f (%.0f/%.0f)", n, off, on, longest[0][150], longest[1][150]);
+        REQUIRE(n < 6 || on < off);
+    }
+    std::printf("\n");
 }
 
 int main() {
@@ -845,7 +1194,11 @@ int main() {
     test_waiting_prompts();
     test_arrive_together();
     test_waiting_prompts_random();
+    test_bursts();
     test_nobody_waits_longer();
+    test_agents_together();
+    test_arrivals();
+    test_agents_apart();
     std::printf("test_prefix_split_host: PASS\n");
     return 0;
 }

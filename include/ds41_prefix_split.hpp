@@ -19,6 +19,7 @@
 // Pure C++17 (no CUDA). Rank 0 only: workers see an ordinary prompt and an ordinary adoption.
 // ============================================================================
 
+#include "ds41_prefill_forecast.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_sched.hpp"
 
@@ -187,6 +188,10 @@ bool closes_circle(uint64_t id, uint64_t leader, Next&& next) {
     return true;
 }
 
+// Would the new prompt wait for the rows of a prompt in prefill without this switch (DS41_PREFIX_INFLIGHT_SHARE)? `common`: tokens that
+// both share. If the other one cannot wait with it, a new beginning gains nothing now. The next conversation gets it.
+inline bool shares_running(int32_t common) noexcept { return common >= ds41::prefix_resume::kMinInflightShareTokens; }
+
 // The last resort for an error in these rules: requests wait, and for kIdleSteps steps and kIdleMs nothing has moved (`state`,
 // a sum over the progress of all requests). Then they compute their prompts.
 struct HoldWatch {
@@ -226,27 +231,184 @@ inline void take_place(PrefillQueueItem& q, int32_t rows, uint32_t wait_turns, u
     q.arrival = std::min(q.arrival, arrival);
 }
 
-// A client's submit beside internal requests. `helper` is the one that was made for this submit, 0 = none.
+// ---------------------------------------------------------------------------------------------------------------------
+// Does waiting pay?
+
+// The prefill queue with a new prompt in it, and the shared beginnings that some of the prompts wait for.
+struct Line {
+    struct Prompt {
+        prefill_forecast::Prompt cold; // as it is without waiting
+        int beginning = -1;            // the one that it waits for, -1 = none
+    };
+    std::vector<Prompt> prompts;
+    std::vector<int32_t> beginnings; // tokens of the internal requests that have not begun, oldest first
+    // Some prompts wait for the rows of a running one already (DS41_PREFIX_INFLIGHT_SHARE), or lost their beginning and are planned
+    // again in the next step. What a new beginning costs them cannot be told from here: not now.
+    bool others_share = false;
+
+    int32_t rest(const Prompt& p) const noexcept { return p.cold.item.total_tokens - beginnings[static_cast<size_t>(p.beginning)]; }
+    // One more beginning. waits(id): would this prompt wait for it, if it waits for nothing yet?
+    template <class Waits>
+    void add_beginning(int32_t cut, Waits&& waits) {
+        for (Prompt& p : prompts) {
+            if (p.beginning < 0 && waits(p.cold.item.request_id)) p.beginning = static_cast<int>(beginnings.size());
+        }
+        beginnings.push_back(cut);
+    }
+    void drop_last_beginning() {
+        beginnings.pop_back();
+        for (Prompt& p : prompts) if (p.beginning == static_cast<int>(beginnings.size())) p.beginning = -1;
+    }
+};
+
+// First tokens of the prompts in the line, compared to those of a line in which nobody waits.
+struct Forecast {
+    double later = 0;       // ms, the most that anybody loses
+    double sum = 0;         // what all of them lose together
+    double chunk = 0;       // the longest short chunk behind a beginning
+    bool last_later = false; // several prompts wait for one beginning, and the last of them loses
+    bool pays() const noexcept { return later <= chunk && sum <= chunk && !last_later; }
+};
+// Cold prompts may share one pass over the experts, while the continuations run one after the other. So prompts wait only if
+//   * the last one that waits for a beginning has its first token no later than it would have without waiting, and
+//   * nobody in the line is later by more than one short chunk, and all together lose no more than that: somebody has to pay the
+//     first one. A prompt that waits alone always does, for the conversations that come later, but not while others stand behind it.
+//
+// `level`, `disp`: without the switch, a long beginning is shared too: the other prompts wait for the first one and compute only the
+// last rows of the beginning again (DS41_PREFIX_INFLIGHT_SHARE). 0 = they do not.
+inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line, int32_t level = 0,
+                         const ds41::prefix_resume::DispatchThresholds& disp = {}) {
+    namespace pr = ds41::prefix_resume;
+    const size_t n = line.prompts.size();
+    std::vector<const Line::Prompt*> first(line.beginnings.size(), nullptr); // it computes the beginning if nobody waits
+    std::vector<PrefillQueueItem> helper(line.beginnings.size());
+    for (size_t b = 0; b < helper.size(); ++b) {
+        helper[b].request_id = kInternalIdBase + b;
+        helper[b].remaining_tokens = helper[b].total_tokens = line.beginnings[b];
+        helper[b].arrival = UINT64_MAX;
+    }
+    for (const Line::Prompt& p : line.prompts) {
+        if (p.beginning < 0) continue;
+        const size_t b = static_cast<size_t>(p.beginning);
+        if (first[b] == nullptr || p.cold.item.arrival < first[b]->cold.item.arrival) first[b] = &p;
+        helper[b].even_rows = p.cold.item.even_rows;
+        take_place(helper[b], p.cold.item.remaining_tokens, p.cold.item.wait_turns, p.cold.item.arrival);
+    }
+    const auto resumed = [&](const Line::Prompt& p) {
+        const Line::Prompt* donor = p.beginning < 0 ? nullptr : first[static_cast<size_t>(p.beginning)];
+        pr::Inputs in;
+        if (level <= 0 || donor == nullptr || donor == &p) return pr::Plan{};
+        in.lcp = line.beginnings[static_cast<size_t>(p.beginning)];
+        in.prompt_len = p.cold.item.total_tokens;
+        in.donor_len = donor->cold.item.total_tokens;
+        in.chunk = shape.chunk;
+        in.prov = pr::predict_prompt_provenance({}, 0, 0, in.donor_len, shape.chunk, disp, false);
+        in.disp = disp;
+        const pr::Plan plan = in.lcp < pr::kMinInflightShareTokens ? pr::Plan{} : pr::plan_best(level, in);
+        return plan.found && plan.keep_len >= pr::kMinInflightShareTokens ? plan : pr::Plan{};
+    };
+    std::vector<prefill_forecast::Prompt> cold, split;
+    for (const Line::Prompt& p : line.prompts) {
+        if (p.beginning < 0) split.push_back(p.cold);
+        if (resumed(p).found) continue;
+        cold.push_back(p.cold);
+        int32_t& unblock = cold.back().item.unblock_tokens; // a prompt that others wait for goes first
+        for (const Line::Prompt& w : line.prompts) {
+            if (p.beginning < 0 || w.beginning != p.beginning || first[static_cast<size_t>(p.beginning)] != &p) continue;
+            if (const pr::Plan plan = resumed(w); plan.found) unblock = unblock > 0 ? std::min(unblock, plan.keep_len) : plan.keep_len;
+        }
+    }
+    // A short one runs in a batch of its own, like every internal request. A long one goes along with cold prompts.
+    for (size_t b = 0; b < helper.size(); ++b) if (first[b] != nullptr) split.push_back({helper[b], line.beginnings[b] <= shape.short_rows});
+
+    std::vector<double> before(n), after(n);
+    const auto index = [&](uint64_t id) {
+        size_t i = 0;
+        while (line.prompts[i].cold.item.request_id != id) ++i;
+        return i;
+    };
+    prefill_forecast::Queue off(shape, std::move(cold)), on(shape, std::move(split));
+    off.run([&](uint64_t id, double ms) {
+        const size_t i = index(id);
+        before[i] = ms;
+        const int b = line.prompts[i].beginning;
+        if (b < 0 || first[static_cast<size_t>(b)] != &line.prompts[i]) return;
+        for (const Line::Prompt& p : line.prompts) {
+            if (p.beginning != b) continue;
+            if (const pr::Plan plan = resumed(p); plan.found) off.add(p.cold, plan.replay_rows(), plan.first_chunk);
+        }
+    });
+    on.run([&](uint64_t id, double ms) {
+        if (!is_internal(id)) {
+            after[index(id)] = ms;
+            return;
+        }
+        for (const Line::Prompt& p : line.prompts) {
+            if (p.beginning == static_cast<int>(id - kInternalIdBase)) on.add(p.cold, line.rest(p), 0);
+        }
+    });
+
+    Forecast f;
+    for (size_t b = 0; b < helper.size(); ++b) {
+        double last_before = 0, last_after = 0;
+        int waiting = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (line.prompts[i].beginning != static_cast<int>(b)) continue;
+            ++waiting;
+            f.chunk = std::max(f.chunk, prefill_forecast::short_ms(line.rest(line.prompts[i])));
+            last_before = std::max(last_before, before[i]);
+            last_after = std::max(last_after, after[i]);
+        }
+        f.last_later |= waiting > 1 && last_after > last_before;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        f.later = std::max(f.later, after[i] - before[i]);
+        f.sum += after[i] - before[i];
+    }
+    return f;
+}
+// Where cold prompts share passes, a prompt behind a long running one either goes along with others or uses its rows. Which of the two it
+// will be depends on when the running one is through, so waiting has to pay against both.
+inline bool waiting_pays(const prefill_forecast::Shape& shape, const Line& line, int32_t level = 0,
+                         const ds41::prefix_resume::DispatchThresholds& disp = {}) {
+    return forecast(shape, line, level, disp).pays() && (level <= 0 || shape.prompts < 2 || forecast(shape, line, 0, disp).pays());
+}
+
+// A client's submit beside internal requests.
+//   make()              the internal request that this submit asks for, 0 = none;
 //   submit()            one try, returns a status;
 //   withdraw(id, idle)  takes an internal request out, with idle only if no request waits for it. Returns true if it left;
 //   next()              an internal request that may be in the way of the client, 0 = none.
 // No room (`full`): they leave one at a time until the client fits, its own helper first. No memory: the client tries again
-// without its helper. If the client fails for good, its helper must not stay behind: when no client is left, nobody steps
-// the engine, and the helper would keep its slot.
-template <class Status, class Submit, class Withdraw, class Next>
-Status submit_beside(uint64_t helper, Status ok, Status full, Status no_memory, Submit&& submit, Withdraw&& withdraw, Next&& next) {
+// without its helper. If the client fails for good, also by an exception, its helper must not stay behind: when no client is
+// left, nobody steps the engine, and the helper would keep its slot.
+template <class Status, class Make, class Submit, class Withdraw, class Next>
+Status submit_beside(Make&& make, Status ok, Status full, Status no_memory, Submit&& submit, Withdraw&& withdraw, Next&& next) {
+    struct Helper {
+        Withdraw& withdraw;
+        uint64_t id;
+        ~Helper() {
+            if (id == 0u) return;
+            try {
+                withdraw(id, /*idle=*/true);
+            } catch (...) {}
+        }
+    } helper{withdraw, make()};
     for (;;) {
         const Status st = submit();
-        if (st == ok) return st;
-        const bool retry = st == full || (st == no_memory && helper != 0u);
-        if (helper != 0u) {
-            const uint64_t id = helper;
-            helper = 0u;
-            const bool left = withdraw(id, /*idle=*/!retry);
-            if (!retry || (!left && st != full)) return st;
+        if (st == ok) {
+            helper.id = 0u;
+            return st;
+        }
+        if (st != full && (st != no_memory || helper.id == 0u)) return st;
+        if (helper.id != 0u) {
+            const uint64_t id = helper.id;
+            helper.id = 0u;
+            const bool left = withdraw(id, /*idle=*/false);
+            if (!left && st != full) return st;
             if (left) continue;
         }
-        const uint64_t id = retry ? next() : 0u;
+        const uint64_t id = next();
         if (id == 0u || !withdraw(id, /*idle=*/false)) return st;
     }
 }
