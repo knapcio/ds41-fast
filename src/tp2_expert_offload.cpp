@@ -579,6 +579,8 @@ public:
             },
             submitted, out_fault);
         inflight_sqes_ += submitted;
+        // Take the rest back, or the next submission would hand these reads to the kernel after their slots have moved on.
+        if (!ok) __atomic_store_n(sq_tail_, __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         return ok;
     }
 

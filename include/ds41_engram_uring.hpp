@@ -1854,7 +1854,7 @@ private:
             taken = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE) - head0;
             if (taken >= total) break;
             if (rc == 0 || (rc < 0 && err != EINTR && err != EAGAIN && err != EBUSY)) break;
-            if (rc < 0 && (err == EAGAIN || err == EBUSY)) {
+            if (rc < 0) {
                 if (std::chrono::steady_clock::now() >= flush_deadline) break;
                 if (attempt < 64u) std::this_thread::yield();
                 else if (attempt < 256u) std::this_thread::sleep_for(std::chrono::microseconds(50));

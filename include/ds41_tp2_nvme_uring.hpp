@@ -284,9 +284,10 @@ enum class NvmeFaultCode : uint32_t {
     Aborted          = 12u,
 };
 
-// Bounded 30 s flushSq() backoff loop for EAGAIN/EBUSY transient submission stalls
+// Bounded 30 s flushSq() backoff loop for EAGAIN/EBUSY/EINTR transient submission stalls
 // (Credits: MiaAI-Lab 0048/0113, Ash Hart / TensorFold `espa_expert_stream`).
-// `submit_once(remaining, out_errno)` returns > 0 (SQEs consumed), 0 (stall), or < 0 with `out_errno`.
+// `submit_once(remaining, out_errno)` returns > 0 (SQEs consumed), 0 (the kernel sees no entry: a fault), or < 0 with
+// `out_errno`.
 template <typename SubmitOnceFn>
 inline bool flush_sq_bounded(
     uint32_t count,
@@ -315,10 +316,7 @@ inline bool flush_sq_bounded(
             retry_iter     = 0u;
             continue;
         }
-        if (rc < 0 && err == EINTR) {
-            continue;
-        }
-        if (rc < 0 && (err == EAGAIN || err == EBUSY)) {
+        if (rc < 0 && (err == EAGAIN || err == EBUSY || err == EINTR)) {
             if (steady_now_ns() >= deadline_ns) {
                 out_fault = NvmeFaultCode::Timeout;
                 return false;
@@ -1993,6 +1991,13 @@ public:
                     return false;
                 }
                 if (cqe_scratch_.empty()) {
+                    // Before the wait: each wait has a timeout of its own, so single bytes that keep coming would
+                    // otherwise put off the end of the whole read again and again.
+                    if (steady_now_ns() >= deadline_ns) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::Timeout);
+                        return false;
+                    }
                     if (!lend_tail() &&
                         !backend_->wait_cqes(1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
                         arb_guard.release_all();
@@ -2001,11 +2006,6 @@ public:
                         return false;
                     }
                     if (cqe_scratch_.empty()) {
-                        if (steady_now_ns() >= deadline_ns) {
-                            arb_guard.release_all();
-                            latch_fault_locked(NvmeFaultCode::Timeout);
-                            return false;
-                        }
                         cpu_relax();
                         continue;
                     }
