@@ -72,7 +72,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | About 2,000 tokens | 10.7&nbsp;s | 10.1&nbsp;s | 2.8&nbsp;s | 1.9&nbsp;s |
   | 1,000 to 1,400 tokens | 9.8&nbsp;s | 9.4&nbsp;s | 2.3&nbsp;s | 1.7&nbsp;s |
 
-- **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) and prompts next to a request that is generating run as before. Measured on one Spark:
+- **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. A request that is generating next to it waits until the chunks that go together are done: one longer pause instead of one per chunk, and less waiting in all. Measured on one Spark:
 
   | Prompt | Chunk by chunk | Shared reads |
   | :--- | ---: | ---: |
