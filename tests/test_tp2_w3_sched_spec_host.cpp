@@ -476,7 +476,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(r33.find("rt_verify_clamp_dead_rows_kernel") != std::string::npos);
         CHECK(r33.find("rt_decode_suffix_replay_commit_last_kernel") != std::string::npos);
         CHECK(e12.find("choose_knapsack_k(") != std::string::npos);
-        CHECK(e12.find("compute_dead_rows_plan(") != std::string::npos);
+        CHECK(e12.find("ds41::tp2::live_draft_depth(") != std::string::npos);
         CHECK(e12.find("plan_dual_regime_prefill(") != std::string::npos);
         CHECK(e12.find("PackedShortPrefillPlanner") != std::string::npos);
         CHECK(e12.find("plan_decode_suffix_replay(") != std::string::npos);

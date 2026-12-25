@@ -682,6 +682,15 @@ inline Stage2SiblingInfo compute_stage2_sibling_fp64(
 // Exact Selective 1-Branch Fork Verification (`verify_selective_fork_exact_fp64`)
 // ============================================================================
 
+// True if the residual verifier below decides the text of a step with a sibling (one rank, T > 0). It draws random
+// numbers of its own, so it may only stand in for the exact Block/Token verifier, which does the same. With Gumbel
+// verification the text is the target's own draw at each position, whatever was drafted: a sibling is then accepted when
+// it equals that draw. Otherwise the text of a seed would depend on whether the planner has added a sibling.
+inline constexpr bool residual_verify_decides(
+    int world_size, float temperature, bool gumbel_candidates, bool block_verify) noexcept {
+    return world_size == 1 && temperature > 0.0f && !gumbel_candidates && block_verify;
+}
+
 enum class ForkPrimaryMode : int32_t {
     Token = 0, // Exact SpecInfer / Leviathan sequential maximal-coupling verification
     Block = 1, // Exact Sun et al. (2024) block verification + residual-coupled sibling at j*

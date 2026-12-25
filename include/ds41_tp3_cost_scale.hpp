@@ -69,8 +69,21 @@ inline constexpr const OffloadScale& offload_scale(int world_size) noexcept {
     return world_size == 1 ? kOneRankOffload : kTwoRankOffload;
 }
 
-inline Scale offload_scale_for_p_cold(int world_size, double p_cold) noexcept {
-    const OffloadScale& o = offload_scale(world_size);
+// The same for a step with ONE stream, from the step times of single streams on one and two Sparks. Only the RAM part
+// differs: a further row costs more against the first one than the estimates above say. The closed loop of the tree
+// planner divides by its own prices, so it cancels a wrong level but not a wrong ratio, and rows looked too cheap.
+//   Two ranks, p_cold = 0.005: M=1 ~35.8 ms, further row ~5.1 ms, sibling ~3.9 ms
+//   One rank,  p_cold = 0.06:  M=1 ~75.6 ms, further row ~18.6 ms, sibling ~12.2 ms
+// The planners of several requests keep the table above, they have not been timed again. DS41_STREAM_PRICES=0 gives it
+// back to one stream too, together with the dead-row limit (DS41_TP2_DEAD_ROWS_TAU).
+inline constexpr OffloadScale kTwoRankStream{{1.68, 2.45, 2.10, 1.50}, 5.0, 20.0, 18.0, 0.02};
+inline constexpr OffloadScale kOneRankStream{{3.00, 7.00, 4.70, 2.50}, 10.0, 40.0, 36.0, 0.06};
+
+inline constexpr const OffloadScale& stream_scale(int world_size) noexcept {
+    return world_size == 1 ? kOneRankStream : kTwoRankStream;
+}
+
+inline Scale scale_at(const OffloadScale& o, double p_cold) noexcept {
     const double pc = (p_cold > 0.0) ? (p_cold < 0.50 ? p_cold : 0.50) : 0.0;
     return Scale{
         o.ram.first_row + o.first_row_per_miss * pc,
@@ -78,6 +91,10 @@ inline Scale offload_scale_for_p_cold(int world_size, double p_cold) noexcept {
         o.ram.expert + o.expert_per_miss * pc,
         o.ram.context,
     };
+}
+
+inline Scale offload_scale_for_p_cold(int world_size, double p_cold) noexcept {
+    return scale_at(offload_scale(world_size), p_cold);
 }
 
 // On by default for one and two ranks with NVMe offload. DS41_TP2_COST_SCALE=0 turns it off.
