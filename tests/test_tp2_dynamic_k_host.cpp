@@ -261,6 +261,8 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     CHECK(std::fabs(c_ovr.sibling_ms - 6.25) < 1e-6);
     const auto c_ovr_cold = c_ovr.with_tp2_p_cold(0.10);
     CHECK(std::fabs(c_ovr_cold.sibling_ms - 6.25) < 1e-6);
+    // Three and four nodes keep their limit of 5 ms, so there this value stays without effect.
+    CHECK(ds41::c1::TreeCostV2Config::from_env({}, 4).sibling_ms == tp4.sibling_ms);
     unsetenv("DS41_C1_TREE_V2_SIBLING_MS");
 
     // Opt-out DS41_TP2_COST_SCALE=0 disables TP=2 scale cleanly

@@ -433,8 +433,8 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_PLD_MIN_TOKENS` | `3` | Minimum continuation tokens (`1..8`, default `3`) required for a partial PLD hit. |
 | `DS41_C1_PLD_MAX_K` | `8` with two nodes, else `0` | Most tokens per step of a long copy (`5..8`). It applies when the last 16 or more tokens repeat earlier text and every token of the last copy held. `0` keeps the depth of the drafter, which stays at 5 while text is copied; one, three and four nodes do that. The gain is for answers that copy text: a source file returned with small changes was 16% faster on two nodes at temperature 0 and 14% faster at temperature 1. On one node it was 4% faster and JSON records 2% slower. It acts at every temperature where `DS41_C1_PLD` copies. The output does not change |
 | `DS41_C1_SPEC_STATS` | `0` | Diagnostic only (`1`): records rank-0 `C=1` adaptive-depth and PLD telemetry (verify `M` and `K` histograms, acceptance rates, PLD hit/miss/bypass counts and lookup latency) and logs `[ds41_c1_spec_stats]` periodically and on shutdown. Keep `0` in production. |
-| `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
-| `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
+| `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`, up to `40` on one node and `20` on two). |
+| `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`, up to `40` on one node and `20` on two). |
 | `DS41_C1_TREE_V2_CLOSED_LOOP` | `1` | Enable per-request closed-loop renewal hurdle when `DS41_C1_TREE_COST_V2=1` (`0` uses static `DS41_C1_ROUTING_HURDLE_TPS`). |
 | `DS41_C1_TREE_V2_RENEWAL_ALPHA` | `1.00` | Renewal-rate hurdle multiplier when `DS41_C1_TREE_COST_V2=1` (`0.50..1.25`). |
 | `DS41_C1_TREE_V2_BIAS_CORRECT` | `1` | Enable causal optimism-ratio bias correction on the closed-loop hurdle (`0`/`1`). |
