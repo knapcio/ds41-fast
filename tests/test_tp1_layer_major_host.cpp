@@ -970,7 +970,8 @@ void test_switches_and_groups() {
     CHECK(lm::plan_group(8192 + 2542, 8192, 4).last_rows == 2542);
     CHECK(lm::plan_group(3 * 8192 + 100, 8192, 4).count == 3);
     // With the switch a short rest goes along, but not a single row and not behind chunks that already fill two groups.
-    CHECK(!lm::short_tail(nullptr) && !lm::short_tail("0") && lm::short_tail("1"));
+    CHECK(lm::short_tail(1, nullptr) && lm::short_tail(1, "") && !lm::short_tail(1, "0") && lm::short_tail(1, "1"));
+    for (const int ranks : {2, 3, 4}) CHECK(!lm::short_tail(ranks, nullptr) && !lm::short_tail(ranks, "1"));
     for (int rest = 0; rest <= 2600; ++rest) {
         const lm::Group g = lm::plan_group(8192 + rest, 8192, 4, true), old = lm::plan_group(8192 + rest, 8192, 4);
         CHECK(g.count == (rest >= 2 ? 2 : 0) && (rest < 2 || (g.rows() == 8192 + rest && g.last_rows == rest)));
