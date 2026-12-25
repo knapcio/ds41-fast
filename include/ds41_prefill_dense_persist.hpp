@@ -7,9 +7,9 @@
 
 namespace ds41::prefill_dense_p {
 
-// DS41_PREFILL_DENSE_PERSIST: 0 = off (default), 1 = every stage, otherwise a sum of the stage
-// bits below. Scheduling only: every kernel is bit-identical to the one it replaces, so ranks may
-// differ and the value is not part of the startup agreement.
+// DS41_PREFILL_DENSE_PERSIST: 0 = off, 1 = every stage, otherwise a sum of the stage bits below.
+// Scheduling only: every kernel is bit-identical to the one it replaces, so ranks may differ and the
+// value is not part of the startup agreement.
 enum Stage : int {
     kQkv   = 2,    // wq_a + wkv
     kWqb   = 4,    // wq_b; the forward RoPE of Q moves into the flash attention kernel
@@ -19,9 +19,9 @@ enum Stage : int {
     kAll   = 62
 };
 
-// Off everywhere until a server run says otherwise. 60 is the value to try with one rank: it has no ring
-// whose kernels would wait for these blocks, and its wq_a + wkv is faster on the launch per tile.
-inline constexpr int default_stages(int /*world*/) noexcept { return 0; }
+// On with one rank, all but wq_a + wkv, which is faster there with a launch per tile. No ring has kernels that would
+// wait for these blocks. Off with three and four ranks, where servers got slower, and with two, where none has run yet.
+inline constexpr int default_stages(int world) noexcept { return world == 1 ? kAll & ~kQkv : 0; }
 // With one or two ranks the kernels also run in a chunk that every rank computes whole.
 inline constexpr bool whole_chunks(int world) noexcept { return world <= 2; }
 

@@ -113,6 +113,8 @@ The measurements in this list are for single changes, made while this version wa
 
 {{open.tp1_short_prompts}}
 
+- **Faster attention and layer steps for prompts (one Spark, `DS41_ENC_CQSP64=1`, `DS41_PREFILL_DENSE_PERSIST=60` and `DS41_PREFILL_MHC_W1=15`, on):** in twelve starts at 2,200&nbsp;MHz, each switch on in six of them, prefill of 128K tokens of repeated text got 3.5, 5.1 and 2.9% faster (uncertainty 0.5 points) and of 64K tokens of ordinary text 2.1, 3.1 and 1.7% (uncertainty 2.2 points), prompts of 8K and decoding did not change, and the output has the same bits.
+
 - **Engram rows read between the experts (one Spark, `DS41_TP1_ENGRAM_IDLE=4`, on):** four readers fetch the Engram rows of layer 14 of a prompt while the SSD has no expert to read, with the same output bits; 65,274 tokens of ordinary text have their first token after 22.9 instead of 23.3&nbsp;s.
 
 - **No reuse of a cached prefix that costs time (one Spark, `DS41_PREFIX_PASS_COST=1`, on):** the first chunk behind a cached prefix cannot share its reads with other chunks. So a small reuse could take longer than a cold prefill: 16.9 instead of 13.4&nbsp;s for 20.9K tokens with 13.8K of them cached, and 46 instead of 14.6&nbsp;s for four prompts of 6K tokens at once (one Spark, 2,200&nbsp;MHz, without this setting). The engine now compares both, and computes the whole prompt if the reuse saves less than about a second. The usage then reports 0 cached tokens. Same output bits.
