@@ -158,6 +158,7 @@ int main() {
         "DS41_ATTN_L2PF_MB",
         "DS41_ATTN_L2PF_CTAS",
         "DS41_ATTN_L2PF_PACE_NS",
+        "DS41_ATTN_L2PF_LATE_JOIN",
         "DS41_ATTN_L2PF_MAX_M",
         "DS41_Z2B_BULK_L2_PREFETCH",
         "DS41_WPR_NO_STALE_PROMO",

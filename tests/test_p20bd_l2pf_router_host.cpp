@@ -79,6 +79,7 @@ static bool test_pass20b_env_and_spans() {
         ScopedEnv e3("DS41_ATTN_L2PF_MB", nullptr);
         ScopedEnv e4("DS41_ATTN_L2PF_CTAS", nullptr);
         ScopedEnv e5("DS41_ATTN_L2PF_PACE_NS", nullptr);
+        ScopedEnv e6("DS41_ATTN_L2PF_LATE_JOIN", nullptr);
 
         if (!env_attn_window_l2pf()) {
             std::fprintf(stderr, "FAIL: DS41_ATTN_WINDOW_L2PF should default ON (v0.7.9)\n");
