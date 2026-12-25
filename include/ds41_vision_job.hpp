@@ -345,14 +345,11 @@ public:
         if (!valid_grid(q.n_vit_h, q.n_vit_w)) return DS41_ERR_INVALID_ARG;
         const uint32_t ms = q.deadline_ms == 0u ? kDefaultDeadlineMs : std::min(q.deadline_ms, kMaxDeadlineMs);
         const Clock::time_point deadline = now + std::chrono::milliseconds(ms);
-        if (q.source != SourceId{}) {
-            for (Job& j : jobs_) {
-                if (j.state == State::Failed || j.source != q.source || j.n_vit_h != q.n_vit_h || j.n_vit_w != q.n_vit_w) continue;
-                ++j.refs;
-                j.deadline = std::max(j.deadline, deadline);
-                id = j.id;
-                return DS41_OK;
-            }
+        if (Job* j = same_picture(q)) {
+            ++j->refs;
+            j->deadline = std::max(j->deadline, deadline);
+            id = j->id;
+            return DS41_OK;
         }
         if (jobs_.size() >= kMaxJobs) return DS41_ERR_ADMISSION;
         if (!memory_fits(mem, job_bytes(q.n_vit_h, q.n_vit_w) + pending_row_bytes())) return DS41_ERR_OOM_FLOOR;
@@ -372,20 +369,38 @@ public:
         return DS41_OK;
     }
 
+    // The job that begin() would join for this request, if there is one. It needs no more memory.
+    Job* same_picture(const Request& q) noexcept {
+        if (q.source == SourceId{}) return nullptr;
+        for (Job& j : jobs_) {
+            if (j.state != State::Failed && j.source == q.source && j.n_vit_h == q.n_vit_h && j.n_vit_w == q.n_vit_w) return &j;
+        }
+        return nullptr;
+    }
+
     // True while a step has vision work to do.
     bool waits() const noexcept {
         return std::any_of(jobs_.begin(), jobs_.end(), [](const Job& j) { return j.open(); });
     }
 
-    // The running job, or the oldest queued one after its own memory check. Jobs past their deadline and jobs
-    // without memory fail here, and decode goes on. nullptr = nothing to run.
-    Job* next(const MemoryView& mem, const CostModel& cost, Clock::time_point now) {
+    // The job that next() looks at first: the running one or the oldest queued one. Jobs past their deadline fail here.
+    Job* peek(Clock::time_point now) noexcept {
         for (Job& j : jobs_) {
             if (j.open() && now >= j.deadline) fail(j, DS41_ERR_ADMISSION);
         }
+        Job* queued = nullptr;
         for (Job& j : jobs_) {
             if (j.state == State::Running) return &j;
+            if (j.state == State::Queued && queued == nullptr) queued = &j;
         }
+        return queued;
+    }
+
+    // The running job, or the oldest queued one after its own memory check. Jobs past their deadline and jobs
+    // without memory fail here, and decode goes on. nullptr = nothing to run.
+    Job* next(const MemoryView& mem, const CostModel& cost, Clock::time_point now) {
+        Job* const first = peek(now);
+        if (first == nullptr || first->state == State::Running) return first;
         for (Job& j : jobs_) {
             if (j.state != State::Queued) continue;
             const size_t n = span_elems(j.n_vit_h, j.n_vit_w);
