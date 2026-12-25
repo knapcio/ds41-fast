@@ -619,20 +619,24 @@ On two Sparks a chunk already stops after every second or third layer, which by 
 
 ### Shared beginnings of new conversations (one Spark)
 
-`DS41_PREFIX_SPLIT=1` measured on one Spark at 2,200&nbsp;MHz, one run, one conversation after the other with nobody else waiting. All have the same beginning, and each asks something of its own. The first column with a time is the first token of the same prompt without any reuse.
+`DS41_PREFIX_SPLIT=1` measured on one Spark at 2,200&nbsp;MHz, one run, one conversation after the other with nobody else waiting. All have the same beginning, and each asks something of its own. The times are those of the first token.
 
-| Shared beginning | Own tokens | Without | 2nd conversation, makes the beginning | Later ones |
+| Shared beginning | Own tokens | Without the switch | 2nd conversation, makes the beginning | Later ones |
 | ---: | ---: | ---: | ---: | ---: |
 | 600 | about 30 | 7.9 s | 9.5 s | 1.1 s |
 | 600 | about 120 / 400 | 9.2 / 9.7 s | | 4.0 / 6.5 s |
 | 2,500 | about 30 | 11.4 s | 13.4 s | 1.4 s |
 | 2,500 | about 120 / 400 | 11.3 / 11.1 s | | 3.1 / 6.1 s |
-| 20,000 | about 30 | 13.2 s | 15.4 s | 1.5 s |
-| 20,000 | about 120 / 400 | 13.2 / 13.3 s | | 3.7 / 7.2 s |
-| 1,600, tool definitions | 13 | 9.1 s | 10.1 s | 0.7 s |
-| 10,700, tool definitions | 13 | 10.5 s | 10.3 s | 0.7 s |
+| 1,600, tool definitions | 13 | 8.7 s | 9.8 instead of 9.2 s | 0.6 s |
+| 10,700, tool definitions | 13 | 8.8 s | 9.6 instead of 9.0 s | 0.5 s |
+| 20,700, tool definitions | 13 | 10.9 s | 11.6 instead of 10.9 s | 0.5 s |
+| 20,700, tool definitions | about 400 | 11.4 s | | 5.7 s |
 
-All rows were measured with commit `f52000ba`. The rule that decides when a beginning is made changed after that, and the rows for 10,700 and 20,000 tokens have not been measured again. By estimate the second conversation can pay up to 6&nbsp;s more than its own short chunk at some lengths from about 5,000 shared tokens on.
+- The rows with tool definitions are from commit `ce244530`, with the switch on and off. The second conversation pays about 0.6&nbsp;s. All 17 answers and engine states of this run were the same with and without the switch.
+- The rows for 600 and 2,500 tokens are older (commit `f52000ba`). The rule that decides when a beginning is made changed in between. By estimate the second conversation can pay up to 6&nbsp;s more than its own short chunk at some lengths from about 5,000 shared tokens on.
+- Next to a running answer, with 2,500 shared tokens, the second conversation got its first token after 18.9 instead of 16.1&nbsp;s and the third after 2.4 instead of 15.7&nbsp;s.
+- Prompts with pictures were answered correctly, but they do not use a shared beginning.
+- Not tested on one Spark with the switch: eight parked conversations, eviction, and restoring a conversation from the SSD.
 
 **When it loses.** Each prompt behind a beginning takes a pass of its own, while cold prompts on one Spark are read up to four at a time. So several agents that start at about the same time can be slower with it. These are times from a model of the prompt queue, not measurements. It charges too much for short questions, so the real loss should be smaller:
 
@@ -733,7 +737,7 @@ The tables above link here. Each point goes on where the table stops.
 - <a id="ds41_sync_async_ckpt"></a>**`DS41_SYNC_ASYNC_CKPT`:** The staging memory (5.4&nbsp;MiB pinned, up to 0.4&nbsp;MiB on the GPU) is reserved at startup.
 - <a id="ds41_roce_prefill_ctrl"></a>**`DS41_ROCE_PREFILL_CTRL`:** With `1`, a chunk of one prompt is sent as slot, first position, one set of sampling parameters and the token ids (up to 197 KB with lookahead), and a command longer than one slot goes out as up to 60 consecutive slots of the RDMA control channel. A command still uses TCP if it follows a TCP command that no collective has confirmed yet, if it carries an image or a grammar mask, or if too few slots are free. The other ranks rebuild the same rows, so output is bit-identical. Part of the startup agreement, so set identically on all nodes. Live-verified on a 4-Spark cable ring over Wi-Fi management (`0.037 ms` RDMA burst vs `53–161 ms` Wi-Fi TCP; `+11.8%` at 128K prefill).
 - <a id="ds41_prefill_multi_pair_cmd"></a>**`DS41_PREFILL_MULTI_PAIR_CMD`:** With `1`, the first pair brings the token ids of the pairs after it too (up to 1&nbsp;MiB per command), and each later pair is a command of about 100 bytes that fits one RDMA control slot. If more tokens are needed, the next command brings them. The other ranks rebuild the same rows and lookahead, so output is the same (`0-ULP` bit-identical). Rank 0 still starts every pair on its own, so cancels, new requests and decoding streams are served between pairs as before; the GPUs do not run two pairs back to back. Works alongside `DS41_ROCE_PREFILL_CTRL`: eligible later pairs take one RDMA control slot instead of up to 49 (and avoid TCP even without `DS41_ROCE_PREFILL_CTRL`; commands following an unconfirmed TCP command, carrying images or grammar masks, or lacking burst slots still use TCP). Part of the startup agreement when `1`, so set identically on all nodes; when `0`, wire format and digest do not change.
-- <a id="ds41_prefix_split"></a>**`DS41_PREFIX_SPLIT`:** With the switch off, a new conversation with the system prompt and tools of an earlier one normally reuses nothing if they are short, and replays about 5.1K tokens if they are long. With `1` the engine prefills the shared beginning once on its own when the second such conversation arrives, and keeps an ordinary checkpoint behind it. The beginning ends at the last user turn that both prompts share. Behind it at most 1,024 tokens may follow, with two nodes also as many as it has itself. It takes one parked slot. The conversation that triggers it pays one more short chunk, about half a second on two nodes.
+- <a id="ds41_prefix_split"></a>**`DS41_PREFIX_SPLIT`:** With the switch off, a new conversation with the system prompt and tools of an earlier one normally reuses nothing if they are short, and replays about 5.1K tokens if they are long. With `1` the engine prefills the shared beginning once on its own when the second such conversation arrives, and keeps an ordinary checkpoint behind it. The beginning ends at the last user turn that both prompts share. Behind it at most 1,024 tokens may follow, with two nodes also as many as it has itself. It takes one parked slot. The conversation that triggers it pays one more short chunk. Prompts with pictures never use a shared beginning. Needs `DS41_PREFIX_MICRO_CONT`, `DS41_PREFIX_SHARE` and `DS41_PREFIX_CANCEL_PARK`. The engine logs `prefix_split`. Measurements: [one Spark](#shared-beginnings-of-new-conversations-one-spark), [two Sparks](one-and-two-sparks-details.md#shared-beginnings-of-conversations).
   - **Prompts that wait.** Prompts with the same beginning that are in the queue at that moment wait for it too, but only if that pays. The engine compares both ways, with the time that one node needs for natural text: the last of those that wait must not have its first token later than without the switch, and nobody in the queue, nor all of them together, may lose more than one short chunk. So four prompts of 6,000 tokens that arrive at once on one node share one pass as before, and the next conversation computes the beginning. A beginning that has not started yet is given up when a new prompt in the queue makes it a loss.
   - **Where the estimate is wrong.** With several different beginnings of 8,192 tokens or more in the queue, one prompt in a rare batch can lose more. The engine also cannot know what arrives later.
   - **Order.** A prompt behind a stored beginning has few tokens left and goes first, like the next turn of a conversation (`DS41_PREFILL_SRTF`), so a long prompt can wait longer next to several of them.
