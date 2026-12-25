@@ -2217,8 +2217,16 @@ private:
     // Pass 13B: Zero-allocation generation-stamped open-addressing miss deduplicator + Tier-2 LRU commit.
     // Replaces per-chunk `std::unordered_set<uint64_t>` (~49K malloc/free on 8K prefill) and can be
     // invoked off L1's critical path after `pf_layer_[li].ready = true`!
-    // `pool`: DS41_ENGRAM_COMMIT_POOL, the idle workers of this layer help with a large batch. Returns when all are done.
-    void commit_scratch_misses_to_cache(LayerScratch& sc, HostWorkerPool* pool = nullptr) {
+    // `pool`: DS41_ENGRAM_COMMIT_POOL, the idle workers of this layer help with a large batch. Returns when all are done. The
+    // chunk has its rows already, so without memory for this they are just not cached. The threads that call it have no handler.
+    void commit_scratch_misses_to_cache(LayerScratch& sc, HostWorkerPool* pool = nullptr) noexcept {
+        try {
+            commit_scratch_misses(sc, pool);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ds41_engram] rank=%d %zu rows are not cached: %s\n", rank_, sc.cache_res.misses.size(), e.what());
+        }
+    }
+    void commit_scratch_misses(LayerScratch& sc, HostWorkerPool* pool) {
         if (!cache_enabled_ || sc.cache_res.misses.empty()) return;
         const auto& misses = sc.cache_res.misses;
         if (misses.size() <= 64u) {

@@ -1718,7 +1718,8 @@ public:
     // commit_misses() with the first of every repeated row, on the threads of `parallel_for(n, min, fn(begin, end))`. Every row
     // belongs to one lane by its set, so no two threads write the same place, and the cache ends up the same for any number of
     // threads in any order. Against commit_misses() only the admission differs: it sees the frequencies of the whole batch.
-    // Returns when all threads are done. False: this cache has no lanes and nothing was done.
+    // Returns when all threads are done. False: this cache has no lanes and nothing was done. Throws only before a thread writes
+    // rows, if there is no memory for the lists or a thread cannot start: the cache then keeps what it had.
     struct CommitLanes {
         SeenRows                                                       seen;
         std::array<std::vector<uint32_t>, EngramRowCache4Way::kLanes> rows;
@@ -1730,10 +1731,13 @@ public:
         const auto key_of = [](const EngramMiss& m) {
             return RowCacheKey{m.key.layer_id, m.key.table_id, m.key.checkpoint_gen, m.key.ngram_hash};
         };
+        // Room for the lists is made here, so that no other thread has to allocate. A lane gets an eighth of the rows, give or
+        // take a few percent, and has room for a quarter more than that. Rows beyond it are not cached.
+        const size_t room = misses.size() / kLanes + misses.size() / (4u * kLanes) + 256u;
         c.seen.begin(misses.size());
-        for (auto& r : c.rows) { // here, so that no other thread has to allocate
+        for (auto& r : c.rows) {
             r.clear();
-            r.reserve(misses.size());
+            r.reserve(room);
         }
         parallel_for(kLanes, size_t{1}, [&](size_t begin, size_t end) {
             for (size_t lane = begin; lane < end; ++lane) {
@@ -1743,6 +1747,7 @@ public:
                     if (rowcache_4way_.lane_of(key) != lane || !c.seen.first(m.key.ngram_hash, lane, kLanes)) continue;
                     if (!m.dst_buf || static_cast<size_t>(m.byte_len) != cfg_.entry_bytes) continue;
                     if (!m.tier1_rejected && tier1_.contains(m.key)) continue;
+                    if (c.rows[lane].size() == room) break;
                     rowcache_4way_.record(key);
                     c.rows[lane].push_back(static_cast<uint32_t>(i));
                 }

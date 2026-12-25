@@ -24,6 +24,16 @@
 #include <unistd.h>
 #include <vector>
 
+// The n-th allocation of at least 32 KiB from now on fails, -1: none.
+std::atomic<long> g_fail_large_alloc{-1};
+void* operator new(std::size_t n) {
+    if (n >= 32768u && g_fail_large_alloc.load() >= 0 && g_fail_large_alloc.fetch_sub(1) == 0) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
 namespace {
 
 int g_failures = 0;
@@ -988,6 +998,36 @@ void test_commit_lanes_same_for_any_threads() {
     std::printf("[PASS] test_commit_lanes_same_for_any_threads\n");
 }
 
+// Every allocation of a commit fails once. The cache keeps what it had, and the next batch works with the same lists.
+void test_commit_lanes_without_memory() {
+    const auto in_order = [](size_t n, size_t, auto&& fn) { fn(size_t{0}, n); };
+    constexpr uint64_t kIds = 60000u;
+    const LaneBatch small = make_lane_batch(14u, 1u, 3000u, kIds), large = make_lane_batch(14u, 2u, 80000u, kIds);
+    int failed = 0;
+    for (long k = 0; k < 40; ++k) {
+        EngramHotCache cache, same;
+        EngramHotCache::CommitLanes lanes, fresh;
+        CHECK(cache.init(lane_cache_config(size_t{4} << 20)) && same.init(lane_cache_config(size_t{4} << 20)), "init");
+        CHECK(cache.commit_misses_lanes(small.misses, lanes, in_order) && same.commit_misses_lanes(small.misses, fresh, in_order), "small batch");
+        bool thrown = false;
+        g_fail_large_alloc = k;
+        try {
+            (void)cache.commit_misses_lanes(large.misses, lanes, in_order);
+        } catch (const std::bad_alloc&) {
+            thrown = true;
+        }
+        g_fail_large_alloc = -1;
+        if (!thrown) break; // no allocation is left that could fail
+        ++failed;
+        bool exact = true;
+        CHECK(lane_cache_content(cache, 14u, kIds, exact) == lane_cache_content(same, 14u, kIds, exact) && exact, "the cache is as before");
+        CHECK(cache.commit_misses_lanes(large.misses, lanes, in_order) && same.commit_misses_lanes(large.misses, fresh, in_order), "large batch");
+        CHECK(lane_cache_content(cache, 14u, kIds, exact) == lane_cache_content(same, 14u, kIds, exact) && exact, "the lists still work");
+    }
+    CHECK(failed == 10, "two arrays of the table and eight lists were tried");
+    std::printf("[PASS] test_commit_lanes_without_memory (%d allocations failed)\n", failed);
+}
+
 // Both layers commit at once while other threads look the same rows up, as decode steps do. Run it under -fsanitize=thread.
 void test_commit_lanes_beside_lookups() {
     EngramHotCache cache;
@@ -1041,6 +1081,7 @@ int main() {
     test_4gib_capacity_math_and_meminfo_clamp();
     test_seen_rows();
     test_commit_lanes_same_for_any_threads();
+    test_commit_lanes_without_memory();
     test_commit_lanes_beside_lookups();
 
     if (g_failures == 0) {
