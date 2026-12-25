@@ -101,7 +101,7 @@ To stop:
 scripts/cluster_stop.sh --config cluster.conf
 ```
 
-A start takes 97&nbsp;s. The log is `~/.cache/ds41-fast-cluster/rank0.log`. A good start has these lines:
+A start takes {{tp1.start.seconds}}&nbsp;s. The log is `~/.cache/ds41-fast-cluster/rank0.log`. A good start has these lines:
 
 ```text
 [ds41_engine] rank=0 NVMe offload ACTIVE (avg_cap=..., min_layer_cap=..., split_rows=..., dynamic_k=1, ...)
@@ -112,7 +112,7 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## How it works
 
-- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 17.262&nbsp;MiB, all of them 259&nbsp;GiB on the SSD. RAM holds 126 experts per layer on average, between 102 and 188: layers that spread their work over more experts get more places. While the server runs, the engine learns which experts are used together, keeps those that go with the present text and replaces the others.
+- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 17.262&nbsp;MiB, all of them 259&nbsp;GiB on the SSD. RAM holds {{tp1.start.experts_avg}} experts per layer on average, between {{tp1.start.experts_min}} and {{tp1.start.experts_max}}: layers that spread their work over more experts get more places. While the server runs, the engine learns which experts are used together, keeps those that go with the present text and replaces the others.
 - **Compact experts.** Packed scales make an expert 17.262&nbsp;MiB instead of 18, on the SSD and in RAM. A missing one arrives sooner, and more of them fit into the same memory. The result has the same bits. The [TP=2 page](tp2.md#how-it-works) explains the format.
 - **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. During that wait the first two are also copied to their place in RAM. The experts file is only read, never written.
 - **Read-ahead.** While a layer waits for its own experts, the GPU asks the router of the next layer which experts it will probably pick. The first two weight matrices of all guesses are read first, then the third, as soon as the drive is free. A wrong guess costs a read and nothing else.
@@ -166,33 +166,43 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 ## Results
 
-Measured on 2026-12-25 on one DGX Spark with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.4&nbsp;GiB of memory were free. All tests ran on the same server, one after the other, in this order: concurrency, prefill, staggered C4, needles, NLL, decode, `sparkDash`. The quality tasks ran after that on the same Spark, on a server started again with the same settings. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
+Measured on {{measured.date}} on one DGX Spark with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, {{tp1.start.free_gib}}&nbsp;GiB of memory were free. All tests ran on the same server, one after the other, in this order: `speedbench`, `sparkDash` with long prompts, `sparkDash` with 8 streams, SparkModelBench. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
 
-### SparkModelBench
+### speedbench
 
-**SparkIndex 2.3: 60.8.** [SparkModelBench](https://github.com/enntity/sparkmodelbench) at low reasoning effort, suite `19827fe1b246`. I scored it with a copy of the leaderboard from December 23, 2026. It is not on the board yet.
+[`speedbench`](https://github.com/knapcio/speedbench) quick mode: 30 prompts one after the other, temperature 0, low reasoning effort, up to 160 tokens per answer.
 
-| Lane | Result |
-| :--- | :--- |
-| Decode, one stream | **23.9** code · **19.0** prose · **44.7** structured tok/s (15 of 15 gates) |
-| Concurrency, 1 / 2 / 4 / 8 requests | 15.2 / 22.7 / 28.9 / 43.3&nbsp;tok/s |
-| Staggered C4, median | 90.8&nbsp;s, 4 of 4 streams complete |
-| Quality | 11 of 12 tasks; the other one ran into the time limit of 300&nbsp;s |
-| 2-hop needles, 16K to 128K | 24 of 24 in 317&nbsp;s |
-| Prompt NLL, lower is better | 1.29573 short · 0.55490 at 32K · 0 non-finite |
+| Category | Decode |
+| :--- | ---: |
+| **All (geomean)** | **{{tp1.speedbench.geomean}}&nbsp;tok/s** |
+| Code | {{tp1.speedbench.code}}&nbsp;tok/s |
+| Prose | {{tp1.speedbench.prose}}&nbsp;tok/s |
+| Structured | {{tp1.speedbench.structured}}&nbsp;tok/s |
+| Agentic | {{tp1.speedbench.agentic}}&nbsp;tok/s |
+| Long context | {{tp1.speedbench.longctx}}&nbsp;tok/s |
+| Multilingual | {{tp1.speedbench.multilingual}}&nbsp;tok/s |
 
-| Prompt | 8K | 32K | 64K | 128K | 256K |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Cold prefill, tok/s | 1,828 | 3,945 | 4,357 | 4,488 | 4,413 |
-| Same prompt again, time to first token | 0.005&nbsp;s | 0.006&nbsp;s | 0.008&nbsp;s | 0.010&nbsp;s | 0.017&nbsp;s |
+The median time to first token was {{tp1.speedbench.ttft_s}}&nbsp;s. The same run gave 107.5&nbsp;tok/s on [four Sparks in a ring](switchless-ring.md#benchmarks) (v0.17.0) and 80.7&nbsp;tok/s on [three](tp3.md#benchmarks) (v0.16.0).
 
 ### sparkDash
 
-| [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) test | Result |
+| [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) prompt | 8K | 32K | 64K | 128K | 256K |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Cold prefill, tokens / TTFT, tok/s | {{tp1.sparkdash.prefill_8k}} | {{tp1.sparkdash.prefill_32k}} | {{tp1.sparkdash.prefill_64k}} | {{tp1.sparkdash.prefill_128k}} | {{tp1.sparkdash.prefill_256k}} |
+
+`sparkDash` itself reports a higher rate, because it subtracts the time of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)), here {{tp1.sparkdash.overhead_s}}&nbsp;s. That net rate is {{tp1.sparkdash.net_32k}}&nbsp;tok/s at 32K and {{tp1.sparkdash.net_128k}}&nbsp;tok/s at 128K. Use it to compare with the `sparkDash` tables of three and four Sparks. The prompts are synthetic. Ordinary text needs more different experts from the SSD, so it takes longer.
+
+8 streams together decode {{tp1.sparkdash.c8}}&nbsp;tok/s (prose, temperature 1.0, thinking on, 400 tokens per answer).
+
+### SparkModelBench, quality part
+
+[SparkModelBench](https://github.com/enntity/sparkmodelbench) at low reasoning effort, suite `19827fe1b246`, only the lanes that measure quality. The full SparkModelBench with the SparkIndex follows after the release.
+
+| Lane | Result |
 | :--- | :--- |
-| Decode, 8 streams together | 25.7&nbsp;tok/s |
-| Cold prefill, 32K / 128K, tokens / TTFT | 4,226 / 4,523&nbsp;tok/s |
-| The same, net of the 2.38&nbsp;s for a very short prompt ([how](benchmarks.md#how-sparkdash-measures)) | 6,101 / 4,928&nbsp;tok/s |
+| Quality | {{tp1.smb.quality}} of 12 tasks{{tp1.smb.quality_note}} |
+| 2-hop needles, 16K to 128K | {{tp1.smb.needles}} of 24 in {{tp1.smb.needles_s}}&nbsp;s |
+| Prompt NLL, lower is better | {{tp1.smb.nll}} short · {{tp1.smb.nll32}} at 32K · 0 non-finite |
 
 The first requests after a start are slower, because the experts they need are not in RAM yet. Send a few prompts before you measure.
 
@@ -200,10 +210,10 @@ The first requests after a start are slower, because the experts they need are n
 
 - **Speed depends on the SSD and on the text.** A new topic needs other experts, so speed drops for a while and then recovers. Many requests on different topics compete for the same places in RAM.
 - **Long follow-up messages start slowly.** A text message of up to 1,024 new tokens continues directly from the end of the cached prompt: in 22 conversations of 1K to 48K tokens its first token came after 2.0 to 4.8&nbsp;s at 2,200&nbsp;MHz, against 4.8 to 18.8&nbsp;s without the cache. For a longer message, or one in a conversation with images, the engine may compute the last 5,000 tokens or so again.
-- **Long prompts slow down running answers, and the other way round.** While prompts are being read, all running answers together get a third of the time, in turns: about 5&nbsp;s of prefill, then 2.5&nbsp;s of decoding. An image, a short prompt or the first chunk behind a cached prefix is not divided and can make a pause longer. Without the share, with six clients that kept sending prompts of up to 60K tokens, images and chats, the slowest chat answer took 7 to 8 minutes. The share has only been simulated for that load, not measured yet: [numbers](tuning.md#answers-next-to-long-prompts-one-spark). Prompts take longer in return.
+- **Long prompts slow down running answers, and the other way round.** While prompts are being read, all running answers together get a third of the time, in turns: about 5&nbsp;s of prefill, then 2.5&nbsp;s of decoding. An image, a short prompt or the first chunk behind a cached prefix is not divided and can make a pause longer. In a load test with six clients that kept sending prompts of up to 60K tokens, images and chats (2,200&nbsp;MHz, one run per setting), the slowest chat answer took {{tp1.share.on_chat_s}}&nbsp;s, and {{tp1.share.off_chat_s}}&nbsp;s without the share: [more numbers](tuning.md#answers-next-to-long-prompts-one-spark). Prompts take longer in return.
 - **16 request slots** by default, instead of 64 on three or four Sparks.
 - **320K tokens per request** (327,680, prompt and answer together) by default, instead of 1M.
-- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done. To leave more room, for example for many long prompts and images at the same time, set `DS41_TP2_AVG_CAP` to a number: `auto` equals about `121` on a Spark without a desktop session, and each step down frees 720&nbsp;MiB.
+- **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang. The log then has a line with `WATCHDOG_KILL`. Do not start other large programs next to it. When the KV cache already holds several long prompts, an image or another long prompt can be refused with HTTP 503. Send it again when the others are done. To leave more room, for example for many long prompts and images at the same time, set `DS41_TP2_AVG_CAP` to a number: `auto` equals about `{{tp1.start.auto_equals}}` on a Spark without a desktop session, and each step down frees 720&nbsp;MiB.
 - **Not available on one Spark:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), `DS41_L20_CKPT` (three or four), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`.
 
 ## If the start fails
