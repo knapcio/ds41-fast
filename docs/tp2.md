@@ -237,7 +237,7 @@ The first requests after a start are slower, because the experts they need are n
 | Message or symptom | What to do |
 | :--- | :--- |
 | `rank<r>.experts.bin` is missing or has a wrong header | Copy it again, or pack again with `--world-size 2` and without `--no-split-experts-bin` |
-| `the experts file of this rank is compact, but the peer rank needs raw slots` | Convert the pack on the other Spark too, or use the old pack on both |
+| `the experts file of this rank is compact, but the peer rank needs raw slots` | The two packs come from different runs of the packer. Pack once for both Sparks and copy each its share |
 | `uses RFC 5737 documentation IP` | Replace the example addresses in `DS41_PEERS` |
 | The two Sparks disagree at the startup check | Use the same build, pack and settings on both. The launcher copies the settings, not the files |
 | The memory plan does not fit | Set `DS41_TP2_AVG_CAP` to the value in the message, or close other programs |
