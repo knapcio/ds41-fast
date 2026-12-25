@@ -1,13 +1,16 @@
 // tests/test_prefill_dense_persist_gpu.cu — single-GB10 parity and timing of DS41_PREFILL_DENSE_PERSIST for
-// four and for three ranks, with 0, 2 and 4 SMs left free (DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS).
+// one to four ranks, with 0, 2 and 4 SMs left free (DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS).
 //
 //   make test-prefill-dense-persist-gpu
-//   build/test_prefill_dense_persist_gpu [--reps N] [--quick] [--parity-only]
+//   build/test_prefill_dense_persist_gpu [--reps N] [--quick] [--parity-only | --layer-only]
 //
 //   1. Parity: every output bit, and the bytes behind each output, against the production kernels.
 //        token owner (CQSP-64), local rows x 64 heads: TP=4 with 4,096 rows and the halves 2,304 and 1,792,
 //          TP=3 with 5,462 and 5,460 rows and the halves 3,072 and 2,390; wo_b sums as four or as three ranks do.
-//        head shards, all rows x this rank's heads: TP=4 with 16, TP=3 with 24, 24 and 16 heads.
+//          TP=2 with 8,192 rows.
+//        head shards, all rows x this rank's heads: TP=4 with 16, TP=3 with 24, 24 and 16, TP=2 with 32 heads. One node
+//          is the only shard: all 64 heads of 16,384 rows. Its FP32 wo_b is compared with cuBLASLt as well, which
+//          prefill runs there by default.
 //      Two kinds of data, positions from 0 and from 1,040,000 (long sine range reduction). The persistent wq_b has
 //      no rotary embedding: its q is compared after a kernel that applies it with the function of the flash
 //      attention kernels, then wq_b and flash attention are compared together (attention rounds a one-bit
@@ -16,6 +19,10 @@
 //   3. Time per layer from a cold L2, interleaved with production.
 //   4. Launch-to-done time of small high-priority kernels while each projection runs. The ring's wait, copy and
 //      W2 kernels are such kernels: this is what the reserve is for.
+//   5. One node: the kernels of a layer in the order of the server, from wq_a to the shared experts, in the buffers
+//      they share there, without and with the 13 MiB of L2 that prefill reserves for the experts, with the 16-head
+//      and with the CQSP-64 flash attention. A kernel that wins alone can leave the L2 to the next one in a worse
+//      state. The attention output and the input of the experts are compared as well.
 //
 // Exit code: 0 = pass, 1 = a difference or failure, 2 = usage, 3 = parity passed, but another process used the GPU.
 #include "ds41_tp4_runtime.hpp"
@@ -25,6 +32,7 @@
 #include "ds41_prefill_sp_a2a_kernels.cuh"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_mhc_direct_ag.cuh"
+#include "ds41_prefill_superbatch.cuh"
 #include "ds41_prefill_wob_canon4.cuh"
 
 #include <cuda_bf16.h>
@@ -57,6 +65,7 @@ namespace {
 #include "src/runtime/01_device_primitives.cuh"
 #include "src/runtime/03_device_mem_mma.cuh"
 #include "ds41_prefill_opt.cuh"  // namespaced by the runtime, like the files around it
+#include "ds41_prefill_mhc_opt.cuh"
 #include "src/runtime/06_norm_rope_quant.cuh"
 #undef DS41_TP4_RUNTIME_TU
 
@@ -74,7 +83,7 @@ constexpr int BF = ds41::pack::DTYPE_BF16, F32 = ds41::pack::DTYPE_F32;
 constexpr int kPages = 256;
 constexpr size_t kGuard = 4096;                    // bytes behind every output, compared as well
 constexpr int kReserve[] = {0, 2, 4};
-constexpr int kMostLocal = 5462, kMostRows = 16384; // rows of a token owner, rows of a head shard
+constexpr int kMostRows = 16384;
 
 // --- data -------------------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t mix(uint64_t i, uint32_t seed) {
@@ -119,6 +128,8 @@ __global__ void g_rope(bf16* q, const int32_t* pos, const float* freqs, int head
         *p = ds41::prim::rope_u4(*p, sc);
     }
 }
+__global__ void g_round(const float* a, bf16* b, size_t n) { EACH(i, n) b[i] = __float2bfloat16_rn(a[i]); }
+__global__ void g_touch(uint32_t* p, size_t n) { EACH(i, n) p[i] += 1u; }
 __global__ void g_probe(int* p) { if (threadIdx.x == 0) p[blockIdx.x] += 1; }
 
 cudaStream_t S, HP;
@@ -193,12 +204,13 @@ template <int MT, int NT, int KS, int ST, int OUT, int C4, int W, bool TS> void 
 }
 
 int run(int argc, char** argv) {
-    bool parity_only = false, quick = false; int reps = 11;
+    bool parity_only = false, quick = false, layer_only = false; int reps = 11;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--reps") && i + 1 < argc) reps = std::max(3, std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--quick")) quick = true;
         else if (!std::strcmp(argv[i], "--parity-only")) parity_only = true;
-        else { std::fprintf(stderr, "usage: %s [--reps N] [--quick] [--parity-only]\n", argv[0]); return 2; }
+        else if (!std::strcmp(argv[i], "--layer-only")) layer_only = true;
+        else { std::fprintf(stderr, "usage: %s [--reps N] [--quick] [--parity-only | --layer-only]\n", argv[0]); return 2; }
     }
     CK(cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, 0));
     int least = 0, greatest = 0; CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
@@ -209,15 +221,15 @@ int run(int argc, char** argv) {
     ds41::prefill_tma::init_prefill_tma_kernel_attributes();
 
     // Inputs. A head shard multiplies all rows, a token owner its local rows by all heads.
-    constexpr size_t ML = kMostLocal, MR = kMostRows, kOut = std::max(ML * NQ, MR * 24 * HD) * 2;
+    constexpr size_t MR = kMostRows, kOut = MR * NQ * 2;   // one node keeps all 64 heads of all rows
     Buf<int> ctr(pd::kCounterBytes / 4); g_ctr = &ctr;
-    Buf<uint8_t> xh(ML * H), xhs(xh.n / 32), wqa(size_t(QR) * H), wqas(wqa.n / 1024), wkv(size_t(HD) * H), wkvs(wkv.n / 1024);
+    Buf<uint8_t> xh(MR * H), xhs(xh.n / 32), wqa(size_t(QR) * H), wqas(wqa.n / 1024), wkv(size_t(HD) * H), wkvs(wkv.n / 1024);
     Buf<uint8_t> xq(MR * QR), xqs(xq.n / 32), wqb(size_t(NQ) * QR), wqbs(wqb.n / 1024);
-    Buf<uint8_t> xo(std::max(ML * NQ, MR * 24 * HD)), xos(xo.n / 32), woa(size_t(OM) * 4096), woas(woa.n / 1024);
-    Buf<uint8_t> xm(MR * 3072), xms(xm.n / 32), wob(size_t(H) * OM), wobs(wob.n / 1024), rx(4 * ((MR + 3) / 4) * pd::kA2aRow);
+    Buf<uint8_t> xo(MR * NQ), xos(xo.n / 32), woa(size_t(OM) * 4096), woas(woa.n / 1024);
+    Buf<uint8_t> xm(MR * OM), xms(xm.n / 32), wob(size_t(H) * OM), wobs(wob.n / 1024), rx(4 * ((MR + 3) / 4) * pd::kA2aRow);
     Buf<uint8_t> ra(kOut), oa(kOut), rb(MR * 1024), ob(MR * 1024);              // reference, output
-    Buf<bf16> q0(std::max(ML * NQ, MR * 24 * HD)), q1(q0.n);
-    Buf<bf16> qin(ML * QR), kin(ML * HD), qn(QR), kn(HD), wscr(ds41::prefill_wob_canon4::kPersistScratchBytes / 2);
+    Buf<bf16> q0(MR * NQ), q1(q0.n);
+    Buf<bf16> qin(MR * QR), kin(MR * HD), qn(QR), kn(HD), wscr(ds41::prefill_wob_canon4::kPersistScratchBytes / 2);
     Buf<float> qnf(QR), fr(32), sink(64);
     Buf<bf16> kraw(MR * HD), kbf(MR * HD), ring(size_t(128) * HD);
     Buf<uint8_t> kmx(MR * 528), pool(size_t(kPages) * 64 * kKvEntryBytes);
@@ -255,18 +267,19 @@ int run(int argc, char** argv) {
             return cx ? pd::try_wq_a_wkv(*cx, xh.p, xhs.p, wqa.p, wqas.p, obf, QR, wkv.p, wkvs.p, obf2, HD, M, H, S)
                       : po::launch_prefill_wq_a_wkv_fused(xh.p, xhs.p, wqa.p, wqas.p, obf, QR, wkv.p, wkvs.p, obf2, HD, M, H, S) == cudaSuccess; }}; };
     const auto c_norm = [&](int world, int M, bool f32w) {
+        const int32_t* const at = pos.p + (world == 1 ? 0 : M);   // one node has no second rank
         const size_t kv = size_t(M) * QR + kGuard;
         return Case{tag(f32w ? "norms (F32 weights)" : "norms", world, M),
             {{ra.p, oa.p, size_t(M) * QR, "q fp8"}, {rb.p, ob.p, size_t(M) * QR / 32, "q scale"}, {ra.p + kv, oa.p + kv, size_t(M) * 528, "kv rows"}},
-            [=, &qin, &kin, &qnf, &qn, &kn, &pos, &fr, &oa, &ob](const pd::Ctx* cx) {
+            [=, &qin, &kin, &qnf, &qn, &kn, &fr, &oa, &ob](const pd::Ctx* cx) {
                 const void* w = f32w ? static_cast<const void*>(qnf.p) : qn.p; const uint32_t dt = f32w ? F32 : BF;
                 if (cx) {
                     if (!pd::norms_ok(*cx, M, {qin.p, kin.p, w})) return false;
                     return pd::launch_q_norm(qin.p, w, dt, oa.p, ob.p, M, kRmsNormEps, S) == cudaSuccess &&
-                           pd::launch_kv_norm(kin.p, w, dt, pos.p + M, fr.p, oa.p + kv, M, kRmsNormEps, S) == cudaSuccess;
+                           pd::launch_kv_norm(kin.p, w, dt, at, fr.p, oa.p + kv, M, kRmsNormEps, S) == cudaSuccess;
                 }
                 rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<false><<<M, 256, 0, S>>>(qin.p, w, dt, oa.p, ob.p, M, QR, kRmsNormEps);
-                cq::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<M, 256, 0, S>>>(kin.p, w, dt, pos.p + M, fr.p, oa.p + kv, nullptr, M, kRmsNormEps);
+                cq::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<M, 256, 0, S>>>(kin.p, w, dt, at, fr.p, oa.p + kv, nullptr, M, kRmsNormEps);
                 return cudaPeekAtLastError() == cudaSuccess; }}; };
     const auto c_woa = [&](int world, int M) { return Case{tag("wo_a, 8 groups", world, M),
         {{ra.p, oa.p, size_t(M) * OM, "fp8"}, {rb.p, ob.p, size_t(M) * OM / 32, "scale"}},
@@ -349,14 +362,33 @@ int run(int argc, char** argv) {
                 rt_prefill_linear_mxfp8_64x128_k128_kernel<false, false><<<dim3((H + 127) / 128, (M + 63) / 64), 256, 0, S>>>(
                     xm.p, xms.p, wob.p, wobs.p, oa.p, M, H, a.o_mid, 0, a.o_mid_first, OM, a.o_mid, 0, H, 0, 0, nullptr, nullptr, false);
                 return cudaPeekAtLastError() == cudaSuccess; }}; };
+    // The wo_b of one node as prefill runs it: cuBLASLt, or the kernel above without the library.
+    const auto wob_clt = [&](int M) {
+        bool fatal = false; cudaError_t e = cudaSuccess;
+        return ds41::prefill_sb::launch_prefill_rowsplit_mxfp8(xm.p, xms.p, wob.p, wobs.p, oa.p, false, M, H, OM, 0, S,
+            ds41::prefill_sb::frozen_rowsplit_config(), false, &fatal, &e, true); };
+    const auto s_wob_clt = [&](int M) { return Case{tag("wo_b against cuBLASLt", 1, M), {{ra.p, oa.p, size_t(M) * H * 4, "f32"}},
+        [=, &xm, &xms, &wob, &wobs, &oa](const pd::Ctx* cx) {
+            return cx ? pd::try_wo_b_partial(*cx, xm.p, xms.p, wob.p, wobs.p, reinterpret_cast<float*>(oa.p), M, H, OM, 0, OM, S) : wob_clt(M); }}; };
+    // The same rounded to BF16, for a reader that would round it anyway.
+    const auto s_wob_bf16 = [&](int M) { return Case{tag("wo_b, BF16", 1, M), {{ra.p, oa.p, size_t(M) * H * 2, "bf16"}},
+        [=, &xm, &xms, &wob, &wobs, &q1](const pd::Ctx* cx) {
+            if (cx) return pd::try_wo_b_partial(*cx, xm.p, xms.p, wob.p, wobs.p, obf, M, H, OM, 0, OM, S, true);
+            float* const f = reinterpret_cast<float*>(q1.p);
+            rt_prefill_linear_mxfp8_64x128_k128_kernel<false, false><<<dim3((H + 127) / 128, (M + 63) / 64), 256, 0, S>>>(
+                xm.p, xms.p, wob.p, wobs.p, f, M, H, OM, 0, 0, OM, OM, 0, H, 0, 0, nullptr, nullptr, false);
+            g_round<<<512, 256, 0, S>>>(f, obf, size_t(M) * H);
+            return cudaPeekAtLastError() == cudaSuccess; }}; };
 
     // 1. Parity.
     struct Rows { int world; std::vector<int> local, all; };
-    const std::vector<Rows> sizes = quick ? std::vector<Rows>{{4, {4096}, {4096}}, {3, {5462, 5460}, {4096}}}
-        : std::vector<Rows>{{4, {4096, 2304, 1792, 1761, 512}, {16384, 4093}}, {3, {5462, 5460, 3072, 2390, 2389, 513}, {16384, 4093}}};
+    const std::vector<Rows> sizes = quick ? std::vector<Rows>{{4, {4096}, {4096}}, {3, {5462, 5460}, {4096}}, {2, {4096}, {4096}}, {1, {}, {4096}}}
+        : std::vector<Rows>{{4, {4096, 2304, 1792, 1761, 512}, {16384, 4093}}, {3, {5462, 5460, 3072, 2390, 2389, 513}, {16384, 4093}},
+                            {2, {8192, 8190}, {16384, 4093}}, {1, {}, {16384, 15873, 4093, 513}}};
     const auto t0 = std::chrono::steady_clock::now();
-    for (int kind = 0; kind < 2; ++kind) {
+    for (int kind = 0; kind < 2 && !layer_only; ++kind) {
         data(kind, kind ? 1040000 : 0);
+        sync(); ds41::prefill_sb::sb_cublaslt_state().clear_stream(S);   // it keeps a copy of the weight scales it has seen
         for (const auto& z : sizes) {
             const unsigned long long cmp = g_cmp, bad = g_bad;
             for (int M : z.local) {
@@ -367,8 +399,15 @@ int run(int argc, char** argv) {
                 parity(c_wqb(z.world, M));
                 for (int plan : {int(kSwa), int(kCsa2), int(kCsa2V0), int(kCsa2Pages)}) parity(c_flash(z.world, M, plan));
             }
-            std::printf("TP=%d token owner, data %d, positions from %d: %llu comparisons, %llu differing words or failures\n", z.world, kind, p0, g_cmp - cmp, g_bad - bad);
+            if (!z.local.empty()) std::printf("TP=%d token owner, data %d, positions from %d: %llu comparisons, %llu differing words or failures\n", z.world, kind, p0, g_cmp - cmp, g_bad - bad);
             const unsigned long long cmp2 = g_cmp, bad2 = g_bad;
+            if (z.world == 1) for (int M : z.all) {
+                parity(c_qkv(1, M));
+                for (bool f : {false, true}) parity(c_norm(1, M, f));
+                parity(s_wob_bf16(M));
+                if (wob_clt(M)) parity(s_wob_clt(M));
+                else std::printf("  cuBLASLt does not run here: %d rows of wo_b compared with the K128 kernel only\n", M);
+            }
             for (int M : z.all) for (int rank = 0; rank < z.world; ++rank) {
                 parity(s_wqb(z.world, rank, M));
                 parity(s_flash(z.world, rank, M, false, false));
@@ -389,7 +428,8 @@ int run(int argc, char** argv) {
     registers<128, 128, 128, 3, pd::kBf16, pd::kFour, 8, false>("wo_b, TP=4");
     registers<128, 128, 128, 3, pd::kBf16, pd::kFourA2a, 8, false>("wo_b, TP=4 all-to-all");
     registers<128, 128, 128, 3, pd::kBf16, pd::kThree, 8, false>("wo_b, TP=3");
-    registers<128, 128, 128, 3, pd::kF32, pd::kPlain, 8, false>("wo_b, TP=3 partial");
+    registers<128, 128, 128, 3, pd::kBf16, pd::kTwo, 8, false>("wo_b, TP=2");
+    registers<128, 256, 128, 2, pd::kF32, pd::kPlain, 8, true>("wo_b, one rank's FP32");
     std::printf("PARITY %s: 0-ULP over %llu comparisons at reserve 0, 2 and 4, %llu differing words or failures, %.1f s\n\n", g_bad ? "FAIL" : "PASS", g_cmp, g_bad,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(stdout);
@@ -412,9 +452,10 @@ int run(int argc, char** argv) {
         }
         for (int v = 0; v < NV; ++v) ms[v] = median(t[v]);
     };
+    if (!layer_only) {
     std::printf("Median ms per layer, cold L2, %d runs. The norms and flash attention do not depend on the reserve.\n", reps);
     std::printf("  %-34s %10s %10s %10s %10s\n", "", "production", "reserve 0", "reserve 2", "reserve 4");
-    for (const auto& z : {Rows{4, {4096, 2304, 1792}, {}}, Rows{3, {5462, 5460, 3072, 2390}, {}}}) for (int M : z.local) {
+    for (const auto& z : {Rows{4, {4096, 2304, 1792}, {}}, Rows{3, {5462, 5460, 3072, 2390}, {}}, Rows{2, {8192}, {}}}) for (int M : z.local) {
         double sum[NV] = {}, ms[NV];
         const auto line = [&](const char* name, const std::function<bool(int)>& f, bool add) {
             timed(f, ms); std::printf("  %-34s %10.3f %10.3f %10.3f %10.3f\n", name, ms[0], ms[1], ms[2], ms[3]);
@@ -431,6 +472,36 @@ int run(int argc, char** argv) {
         line("wo_a (8)", of(oA), true);
         line("wo_b (16)", of(oB), true);
         std::printf("  %-34s %10.3f %10.3f %10.3f %10.3f   saved %.3f / %.3f / %.3f\n", "sum for DS41_..._PERSIST=60", sum[0], sum[1], sum[2], sum[3],
+                    sum[0] - sum[1], sum[0] - sum[2], sum[0] - sum[3]);
+        std::fflush(stdout);
+    }
+
+    for (int M : {16384, 4096, 1025}) {      // one node: all heads of all rows
+        double sum[NV] = {}, ms[NV];
+        const auto line = [&](const char* name, const std::function<bool(int)>& f) {
+            timed(f, ms); std::printf("  %-34s %10.3f %10.3f %10.3f %10.3f\n", name, ms[0], ms[1], ms[2], ms[3]);
+            for (int v = 0; v < NV; ++v) sum[v] += ms[v]; };
+        const auto of = [&](const Case& c) { return [&c](int v) { if (!v) return c.run(nullptr); const pd::Ctx cx = ctx(kReserve[v - 1]); return c.run(&cx); }; };
+        const auto a = ds41::tp::attn_shard(0, 1);
+        std::printf(" TP=1, %d rows\n", M);
+        const Case k = c_qkv(1, M), oA = s_woa(1, 0, M), oB = wob_clt(M) ? s_wob_clt(M) : s_wob(1, 0, M);
+        line("wq_a + wkv (2)", of(k));
+        line("q_norm (32)", [&](int v) {
+            if (v) return pd::launch_q_norm(qin.p, qn.p, BF, oa.p, ob.p, M, kRmsNormEps, S) == cudaSuccess;
+            rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M, 256, 0, S>>>(qin.p, qn.p, BF, oa.p, ob.p, M, QR, kRmsNormEps);
+            return cudaPeekAtLastError() == cudaSuccess; });
+        line("wq_b (4)", [&](int v) { if (!v) return shard_wqb(nullptr, q0.p, a, M); const pd::Ctx cx = ctx(kReserve[v - 1]); return shard_wqb(&cx, q1.p, a, M); });
+        if (!shard_wqb(nullptr, q0.p, a, M)) return 1;
+        const pd::Ctx c2 = ctx(2); if (!shard_wqb(&c2, q1.p, a, M)) return 1;
+        line("flash attention, CSA2 (4)", [&](int v) {
+            return pk::launch_p15k_csa2_flash_attn_opt(v ? q1.p : q0.p, kraw.p, ring.p, nullptr, pool.p, pt.p, topk.p, topn.p, slot.p, pos.p, sink.p, F32,
+                fr.p, nullptr, oa.p, ob.p, attn_scale, M, a.heads, 0, 0, 1, 0, 2, kPages, S, p0, topk.p, v != 0) == cudaSuccess; });
+        line("wo_a (8)", of(oA));
+        line("wo_b (16)", of(oB));
+        line("wo_b, BF16 (not in the sum)", [&](int v) { const pd::Ctx cx = ctx(kReserve[v ? v - 1 : 0]);
+            return v ? pd::try_wo_b_partial(cx, xm.p, xms.p, wob.p, wobs.p, obf, M, H, OM, 0, OM, S, true) : wob_clt(M); });
+        for (int v = 0; v < NV; ++v) sum[v] -= ms[v];
+        std::printf("  %-34s %10.3f %10.3f %10.3f %10.3f   saved %.3f / %.3f / %.3f\n", "sum for DS41_..._PERSIST=62", sum[0], sum[1], sum[2], sum[3],
                     sum[0] - sum[1], sum[0] - sum[2], sum[0] - sum[3]);
         std::fflush(stdout);
     }
@@ -468,6 +539,104 @@ int run(int argc, char** argv) {
             busy("wo_a", oA.run);
             busy("wo_b", oB.run);
         }
+    }
+    }
+
+    // 5. One node, a layer as the server runs it.
+    {
+        Buf<uint8_t> act(MR * NQ), act_sc(act.n / 32), mid(MR * OM), mid_sc(mid.n / 32), w1(size_t(2304) * H), w1s(w1.n / 1024), w3(w1.n), w3s(w1s.n), moe(MR * 2304), moe_sc(moe.n / 32);
+        Buf<bf16> qr(MR * QR), kv(MR * HD), h4(MR * 4 * H), h4b(h4.n), xn(MR * H), hn(H);
+        Buf<float> sub(MR * H), post(MR * 4), comb(MR * 16), pre(MR * 4), hc(size_t(24) * 4 * H), mix(MR * 24), sub0(sub.n);
+        Buf<uint8_t> act0(MR * H);
+        Buf<uint32_t> band(size_t(13) << 18);
+        fp8(w1, 901, 0); fp8(w3, 902, 0); scl(w1s, 903, 0); scl(w3s, 904, 0); nrm(h4, 905, 0.5f); nrm(hn, 906, 1.f);
+        uni(post, 907, 0.f, 1.f); uni(comb, 908, 0.f, 0.5f); uni(pre, 909, 0.f, 1.f); uni(hc, 910, -0.02f, 0.02f); sync();
+        bool blocks64 = false;     // flash attention: a block per 16 heads, or CQSP-64 with all 64 heads in one block
+        struct Step { const char* name; std::function<bool(const pd::Ctx&, int)> run; };
+        const std::vector<Step> steps = {
+            {"wq_a + wkv", [&](const pd::Ctx& c, int M) {
+                return pd::try_wq_a_wkv(c, act.p, act_sc.p, wqa.p, wqas.p, qr.p, QR, wkv.p, wkvs.p, kv.p, HD, M, H, S) ||
+                       po::launch_prefill_wq_a_wkv_fused(act.p, act_sc.p, wqa.p, wqas.p, qr.p, QR, wkv.p, wkvs.p, kv.p, HD, M, H, S) == cudaSuccess; }},
+            {"KV norm", [&](const pd::Ctx&, int M) {
+                if (blocks64) cq::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<M, 256, 0, S>>>(kv.p, kn.p, BF, pos.p, fr.p, kmx.p, kv.p, M, kRmsNormEps);
+                else rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, S>>>(kv.p, kn.p, BF, pos.p, fr.p, M, kRmsNormEps);
+                return true; }},
+            {"q_norm", [&](const pd::Ctx& c, int M) {
+                if (pd::norms_ok(c, M, {qr.p, qn.p})) return pd::launch_q_norm(qr.p, qn.p, BF, act.p, act_sc.p, M, kRmsNormEps, S) == cudaSuccess;
+                rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M, 256, 0, S>>>(qr.p, qn.p, BF, act.p, act_sc.p, M, QR, kRmsNormEps); return true; }},
+            {"wq_b", [&](const pd::Ctx& c, int M) {
+                return pd::try_wq_b_no_rope(c, act.p, act_sc.p, wqb.p, wqbs.p, q0.p, M, NQ, QR, 0, S) ||
+                       po::launch_prefill_wq_b_rope_fused(act.p, act_sc.p, wqb.p, wqbs.p, q0.p, pos.p, fr.p, M, NQ, QR, 0, S) == cudaSuccess; }},
+            {"flash attention", [&](const pd::Ctx& c, int M) {
+                if (blocks64) return cq::launch_prefill_csa2_flash_attn_cqsp64(q0.p, kmx.p, nullptr, ring.p, nullptr, pool.p, pt.p, topk.p, topn.p,
+                    slot.p, pos.p, sink.p, F32, fr.p, nullptr, act.p, act_sc.p, attn_scale, M, 0, 1, 0, 2, kPages, S,
+                    0, p0, topk.p, -999, nullptr, c.on(pd::kWqb) && M >= 512) == cudaSuccess;
+                return pk::launch_p15k_csa2_flash_attn_opt(q0.p, kv.p, ring.p, nullptr, pool.p, pt.p, topk.p, topn.p, slot.p, pos.p, sink.p, F32,
+                    fr.p, nullptr, act.p, act_sc.p, attn_scale, M, 64, 0, 0, 1, 0, 2, kPages, S, p0, topk.p, c.on(pd::kWqb) && M >= 512) == cudaSuccess; }},
+            {"wo_a", [&](const pd::Ctx& c, int M) {
+                return pd::try_wo_a(c, act.p, act_sc.p, woa.p, woas.p, mid.p, mid_sc.p, M, 1024, 4096, 8, 0, OM, OM / 32, S) ||
+                       po::launch_prefill_wo_a_quant(act.p, act_sc.p, woa.p, woas.p, mid.p, mid_sc.p, M, 1024, 4096, 8, NQ, 4096, OM, 1024, 0, 1024, S) == cudaSuccess; }},
+            {"wo_b", [&](const pd::Ctx& c, int M) {
+                if (pd::try_wo_b_partial(c, mid.p, mid_sc.p, wob.p, wobs.p, sub.p, M, H, OM, 0, OM, S)) return true;
+                bool fatal = false; cudaError_t e = cudaSuccess;
+                return ds41::prefill_sb::launch_prefill_rowsplit_mxfp8(mid.p, mid_sc.p, wob.p, wobs.p, sub.p, false, M, H, OM, 0, S,
+                    ds41::prefill_sb::frozen_rowsplit_config(), false, &fatal, &e, true); }},
+            {"mHC", [&](const pd::Ctx&, int M) {
+                rt_mhc_post_update_next_fused_p13e_kernel<false, true><<<ds41_mhc_p13e_grid(M, g_sms, 1), 128, 0, S>>>(
+                    h4.p, sub.p, post.p, comb.p, pre.p, hc.p, hn.p, h4b.p, mix.p, xn.p, act.p, act_sc.p, M, H, kRmsNormEps, 1); return true; }},
+            {"shared experts, W1 and W3", [&](const pd::Ctx&, int M) {
+                return po::launch_prefill_shared_w1w3_opt(act.p, act_sc.p, w1.p, w1s.p, w3.p, w3s.p, moe.p, moe_sc.p, M, 2304, H, S) == cudaSuccess; }}};
+        struct Arm { const char* name; int stages, reserve; };
+        const std::vector<Arm> arms = {{"production", 0, 0}, {"60", 60, 0}, {"60, reserve 2", 60, 2}, {"44 (no wo_b)", 44, 0}, {"4 (wq_b)", 4, 0}, {"16 (wo_b)", 16, 0}};
+        std::vector<cudaEvent_t> ev(steps.size() + 1);
+        for (auto& e : ev) CK(cudaEventCreate(&e));
+        int most = 0; CK(cudaDeviceGetAttribute(&most, cudaDevAttrMaxPersistingL2CacheSize, 0));
+        for (int run : {0, 1, 2, 3}) {
+            const int mib = run & 1 ? 13 : 0;
+            blocks64 = run >= 2;
+            CK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, std::min(size_t(mib) << 20, size_t(most))));
+            for (int M : {16384, 8192, 1025}) {
+                std::vector<std::vector<std::vector<float>>> t(arms.size(), std::vector<std::vector<float>>(steps.size() + 1));
+                for (int n = 0; n <= reps; ++n) for (size_t i = 0; i < arms.size(); ++i) {
+                    const size_t a = (i * (n & 1 ? arms.size() - 1 : 1) + n) % arms.size();
+                    const pd::Ctx c{g_ctr->p, pd::max_ctas(g_sms, arms[a].reserve), arms[a].stages};
+                    if (mib) {                      // the experts of the layer before leave their part of the L2 behind
+                        cudaStreamAttrValue w{}; w.accessPolicyWindow.base_ptr = band.p; w.accessPolicyWindow.num_bytes = band.n * 4;
+                        w.accessPolicyWindow.hitRatio = 1.f; w.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting; w.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+                        CK(cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &w));
+                        for (int k = 0; k < 3; ++k) g_touch<<<256, 256, 0, S>>>(band.p, band.n);
+                        w = {}; CK(cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &w));
+                    }
+                    CK(cudaMemcpyAsync(act.p, xh.p, size_t(M) * H, cudaMemcpyDeviceToDevice, S)); CK(cudaMemcpyAsync(act_sc.p, xhs.p, size_t(M) * H / 32, cudaMemcpyDeviceToDevice, S));
+                    CK(cudaMemsetAsync(fl.p, n, fl.n, S)); CK(cudaEventRecord(ev[0], S));
+                    for (size_t k = 0; k < steps.size(); ++k) {
+                        if (!steps[k].run(c, M)) { std::printf("%s did not run\n", steps[k].name); return 1; }
+                        CK(cudaEventRecord(ev[k + 1], S));
+                    }
+                    sync(); CK(cudaGetLastError());
+                    if (n == 0) {                   // warm-up run: compare instead of timing
+                        const size_t sb = size_t(M) * H * 4, xb = size_t(M) * H;
+                        if (i == 0) { CK(cudaMemcpy(sub0.p, sub.p, sb, cudaMemcpyDeviceToDevice)); CK(cudaMemcpy(act0.p, act.p, xb, cudaMemcpyDeviceToDevice)); }
+                        else differ({{sub0.p, sub.p, sb - kGuard, "attention output"}, {act0.p, act.p, xb - kGuard, "input of the experts"}}, std::string("layer, ") + arms[a].name);
+                        continue;
+                    }
+                    float x;
+                    for (size_t k = 0; k < steps.size(); ++k) { CK(cudaEventElapsedTime(&x, ev[k], ev[k + 1])); t[a][k].push_back(x); }
+                    CK(cudaEventElapsedTime(&x, ev[0], ev.back())); t[a].back().push_back(x);
+                }
+                std::printf("\nTP=1, a layer of %d rows, %s attention, %d MiB of L2 reserved, median ms of %d runs\n  %-28s", M, blocks64 ? "CQSP-64" : "16-head", mib, reps, "");
+                for (const auto& a : arms) std::printf(" %14s", a.name);
+                for (size_t k = 0; k <= steps.size(); ++k) {
+                    std::printf("\n  %-28s", k < steps.size() ? steps[k].name : "all, from start to end");
+                    for (size_t a = 0; a < arms.size(); ++a) std::printf(" %14.3f", median(t[a][k]));
+                }
+                std::printf("\n  %-28s", "  fastest and slowest run");
+                for (size_t a = 0; a < arms.size(); ++a) std::printf(" %6.2f..%6.2f", t[a].back().front(), t[a].back().back());
+                std::printf("\n"); std::fflush(stdout);
+            }
+        }
+        CK(cudaCtxResetPersistingL2Cache()); CK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
+        if (g_bad) { std::printf("LAYER FAIL: %llu differing words\n", g_bad); return 1; }
     }
     CK(cudaGetLastError());
     const bool shared = shared0 || gpu_shared();

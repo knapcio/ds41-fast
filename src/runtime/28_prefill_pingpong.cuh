@@ -854,7 +854,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     // Persistent projections (DS41_PREFILL_DENSE_PERSIST). stream_ runs one of them at a time, so they
     // share one counter buffer.
     namespace dense_p = ds41::prefill_dense_p;
-    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_);
+    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_, W);
     std::array<bool, 2> rope_pending{};   // 16-head path, per half: q left wq_b without its RoPE
 
     // Helper: QKV local projections + norms + pack into dedicated qkv_ag_buf (does NOT launch AG!)

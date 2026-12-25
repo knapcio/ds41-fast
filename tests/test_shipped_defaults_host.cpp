@@ -231,8 +231,13 @@ std::vector<Row> table() {
         {"DS41_H16_HOIST_SHARED_W2_A", "0", kOptIn, [] { return b(ds41::prefill_p16b::env_h16_hoist_shared_w2_a()); }},
         {"DS41_W2_ONE_FENCE", "1", kOn, [] { return b(ds41::prefill_p24a::env_w2_one_fence()); }},
         {"DS41_PREFILL_MHC_PIPE", "1", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh", "parse_p21b_flag(std::getenv(\"DS41_PREFILL_MHC_PIPE\"), true)"},
-        {"DS41_PREFILL_DENSE_PERSIST", "0", kOptIn, [] { return n(ds41::prefill_dense_p::env_stages()); }},
-        {"DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS", "2", kOn, [] { return n(ds41::prefill_dense_p::env_reserve_sms()); }},
+        {"DS41_PREFILL_DENSE_PERSIST", "0", kOptIn, [] {
+            const auto stages = [](int world) { return ds41::prefill_dense_p::parse_stages(std::getenv("DS41_PREFILL_DENSE_PERSIST"), world); };
+            return n(stages(1) | stages(2) | stages(3) | stages(4)); }},
+        {"DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS", "2", kOn, [] {
+            // 0 at one node.
+            const auto reserve = [](int world) { return ds41::prefill_dense_p::parse_reserve_sms(std::getenv("DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS"), world); };
+            return reserve(1) == 0 && reserve(2) == 2 && reserve(3) == 2 ? n(reserve(4)) : std::string("other"); }},
         {"DS41_PP_P39E_ROUTER", "1", kOn, {}, "src/runtime/28_prefill_pingpong.cuh", "env_flag_with_alias(\"DS41_PP_P39E_ROUTER\", nullptr, true)"},
         {"DS41_ENGRAM_GATE_PREFILL", "1", kOn, {}, "src/runtime/09_engram_csa2_kv.cuh", "std::getenv(\"DS41_ENGRAM_GATE_PREFILL\")"},
         {"DS41_RING_WIDE_COPY", "2", kOn, {}, "include/ds41_gpu_direct_ring.hpp", "std::getenv(\"DS41_RING_WIDE_COPY\")"},
