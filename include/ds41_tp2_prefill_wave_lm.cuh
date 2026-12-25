@@ -220,12 +220,14 @@ inline uint32_t parse_tp2_prefill_seed_env(const char* raw, int world_size) noex
     return static_cast<uint32_t>(std::min<long>(v, static_cast<long>(kPrefillSeedLimit)));
 }
 
-// DS41_TP2_PREFILL_SEED_ROWS, one node only: the shortest prompt that keeps experts.
+// DS41_TP2_PREFILL_SEED_ROWS, one node only: the shortest prompt that keeps experts. Every prompt does by default.
+inline constexpr int kPrefillSeedRowsOneNode = 1;
 inline int parse_tp2_prefill_seed_rows_env(const char* raw, int world_size) noexcept {
-    if (world_size != 1 || !raw || raw[0] == '\0') return kPrefillSeedMinRows;
+    if (world_size != 1) return kPrefillSeedMinRows;
+    if (!raw || raw[0] == '\0') return kPrefillSeedRowsOneNode;
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
-    return *end != '\0' || v < 1 || v > kPrefillSeedMinRows ? kPrefillSeedMinRows : static_cast<int>(v);
+    return *end != '\0' || v < 1 || v > kPrefillSeedMinRows ? kPrefillSeedRowsOneNode : static_cast<int>(v);
 }
 
 // For the startup agreement: everything that decides which experts a rank keeps. 0 when off.

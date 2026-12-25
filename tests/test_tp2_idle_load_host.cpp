@@ -33,9 +33,9 @@ void test_state() {
     for (int w : {2, 3, 4}) CHECK(idle::parse_per_layer("16", w) == 0u);
 
     CHECK(wl::parse_tp2_prefill_seed_rows_env("1", 1) == 1 && wl::parse_tp2_prefill_seed_rows_env("64", 1) == 64);
-    for (const char* bad : {"", "0", "-5", "x", "129", "1x"}) CHECK(wl::parse_tp2_prefill_seed_rows_env(bad, 1) == wl::kPrefillSeedMinRows);
-    CHECK(wl::parse_tp2_prefill_seed_rows_env(nullptr, 1) == wl::kPrefillSeedMinRows);
-    for (int w : {2, 3, 4}) CHECK(wl::parse_tp2_prefill_seed_rows_env("1", w) == wl::kPrefillSeedMinRows);
+    for (const char* bad : {"", "0", "-5", "x", "129", "1x"}) CHECK(wl::parse_tp2_prefill_seed_rows_env(bad, 1) == 1);
+    CHECK(wl::parse_tp2_prefill_seed_rows_env(nullptr, 1) == 1 && wl::parse_tp2_prefill_seed_rows_env("128", 1) == wl::kPrefillSeedMinRows);
+    for (int w : {2, 3, 4}) for (const char* v : {static_cast<const char*>(nullptr), "1"}) CHECK(wl::parse_tp2_prefill_seed_rows_env(v, w) == wl::kPrefillSeedMinRows);
 
     constexpr uint64_t ms = 1000000ULL;
     idle::IdleLoad off, on;
