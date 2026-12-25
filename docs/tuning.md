@@ -128,7 +128,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_RING_WIDE_COPY` | `2` | on | Bulk byte AllGather copies (eight loads in flight, per-peer unpack) |
 | `DS41_RING_RSAG_HELPER_SPIN_MS` | `50` | value | RSAG helper pool active-spin window in ms before parking (`0..5000`, independent of proxy `DS41_RING_IDLE_SPIN_MS`) |
 | `DS41_PREFILL_CQSP64_ALL_CHUNKS` | `1` | on | All-chunks HalfRegQQ4 CQSP-64 encoder prefill |
-| `DS41_ENC_CQSP64` | `1` | on | Two or more nodes: each node computes the encoder attention of its own prompt rows with all 64 heads, instead of all rows with its own heads. Less traffic, same output bits |
+| `DS41_ENC_CQSP64` | `1` | on | Attention of the encoder layers in prefill with all 64 heads of a row in one GPU block. Two or more nodes: each node computes its own prompt rows, instead of all rows with its own heads, which means less traffic. One node, chunks of more than 1,024 rows: each row reads its keys once, instead of once per 16 heads. Same output bits |
 | `DS41_GLP_FUSED` | `1` | on | Fused GLP kernels (with a GLP vector) |
 | `DS41_PP_GLP` | `1` | on | Ping-pong prefill with a GLP vector |
 | `DS41_NVME_KV` | `0` | opt-in | Conversations on the local NVMe |

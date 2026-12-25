@@ -180,7 +180,7 @@ inline constexpr Cqsp64QtiledPlan select_cqsp64_qtiled_plan(
 
 inline bool env_enc_cqsp64_enabled() noexcept {
     const char* v = std::getenv("DS41_ENC_CQSP64");
-    if (!v || !*v) return true; // Default ON with two or more ranks; pre-sharded packs also need free RAM
+    if (!v || !*v) return true; // Default ON; pre-sharded packs also need free RAM
     return std::atoi(v) != 0;
 }
 
@@ -205,6 +205,19 @@ inline constexpr bool is_encoder_cqsp64_layer(int layer_id) noexcept {
 
 inline constexpr bool is_decoder_cqsp64_layer(int layer_id) noexcept {
     return (layer_id >= kDecCqsp64StartLayer) && (layer_id < kDecCqsp64EndLayer);
+}
+
+// One rank has all 64 heads and every row, so the token-owner kernels compute its encoder chunks without an exchange:
+// a block takes a whole row and reads its keys once, not once per 16 heads. They need two inputs more, the pool rows
+// of the top-k and the window keys in MXFP8. Up to 1,024 rows run on the batch-invariant decode kernels instead.
+inline constexpr int    kOneRankMinRows         = 1025;
+inline constexpr size_t kOneRankTopkRowBytes    = static_cast<size_t>(ds41::kIndexTopK) * sizeof(int32_t);
+inline constexpr size_t kOneRankScratchRowBytes = kOneRankTopkRowBytes + kKvWinMxfp8RowBytes;
+
+inline constexpr bool one_rank_token_owner(
+    int heads, int layer_id, int M, int M_q, int inline_win_p0, size_t scratch_row_bytes) noexcept {
+    return heads == kCqsp64HeadsAll && is_encoder_cqsp64_layer(layer_id) && M_q == M && M >= kOneRankMinRows &&
+           inline_win_p0 >= 0 && scratch_row_bytes >= kOneRankScratchRowBytes;
 }
 
 inline constexpr int decoder_index_consumer_end(int index_source_layer) noexcept {

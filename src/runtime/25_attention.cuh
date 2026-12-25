@@ -355,6 +355,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         ds41::prefill_cqsp64::dec_cqsp64_scratch_fits(M, M_sp_stride, M_sp_q, cqsp64_max_m_alloc, W) &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
     const bool use_any_cqsp64 = use_enc_cqsp64 || use_dec_cqsp64;
+    // The same attention on one rank, without an exchange. Its two extra inputs are in d_o_mid_local_, which nothing else
+    // uses before wo_a: [M, 512] pool rows of the top-k, then the [M, 528 B] window keys.
+    const bool one_rank_cqsp64 =
+        !sp_active && env_enc_cqsp64() && p13d_on && kv_pool_.d_win_ring() != nullptr &&
+        ds41::prefill_cqsp64::one_rank_token_owner(H_local, layer_id, M, M_q, eff_inline_win_p0,
+                                                   static_cast<size_t>(o_mid_local_dim) * sizeof(__nv_bfloat16)) &&
+        (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
+    int32_t* const one_rank_topk = reinterpret_cast<int32_t*>(d_o_mid_local_);
+    uint8_t* const one_rank_kv   = reinterpret_cast<uint8_t*>(d_o_mid_local_) +
+                                   static_cast<size_t>(M) * ds41::prefill_cqsp64::kOneRankTopkRowBytes;
+    bool one_rank_kv_ready = false; // the q path below has written the window keys
     // Persistent projections (DS41_PREFILL_DENSE_PERSIST), block-SP and Cyclic-4 prefill only.
     namespace dense_p = ds41::prefill_dense_p;
     const dense_p::Ctx dense = sp_active ? dense_p::make_ctx(d_pp_dense_ctr_, sm_count_) : dense_p::Ctx{};
@@ -1112,8 +1123,16 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     M, kHiddenSize, stream_), "launch_prefill_wq_a_wkv_fused", err_out)) {
                 return false;
             }
-            rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
-                d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
+            if (one_rank_cqsp64) {
+                // The same norm, RoPE and rounding. d_kv_win_cur_ gets the same bits, for the ring commit.
+                ds41::prefill_cqsp64::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<M, 256, 0, stream_>>>(
+                    d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32,
+                    one_rank_kv, /*out_bf16=*/d_kv_win_cur_, M, kRmsNormEps);
+                one_rank_kv_ready = true;
+            } else {
+                rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
+                    d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
+            }
         } else {
             // Sliding-window KV runs on ALL M = W_in(L) rows (needed by SWA-128 & win_ring commit!)
             if (!check_cuda(launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wkv, d_kv_win_cur_, true,
@@ -2302,6 +2321,23 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 m_fa_cq, layer_id, kv_pool_.num_layers(), src_idx, ratio,
                 kv_pool_.max_pages_per_slot(), stream_, 0, cq_inline_win_p0, cq_phys_ptr,
                 -999, reuse_swa ? d_kv_win_cur_ : nullptr, rope_in_flash), "CQSP64 flash", err_out)) return false;
+        }
+        o_act_fp8_fused = true;
+    } else if (one_rank_kv_ready) {
+        const bool csa2 = ratio > 0 && src_idx >= 0;
+        if (csa2) {
+            ds41::longctx::lctx_resolve_topk_phys_rows_kernel<<<M, 256, 0, stream_>>>(
+                d_topk_q, d_topk_n_q, d_slot_q, kv_pool_.d_page_tables(), one_rank_topk, M, src_idx,
+                kv_pool_.max_pages_per_slot());
+        }
+        if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
+                d_q_local_, one_rank_kv, nullptr, kv_pool_.d_win_ring(), /*batch_win_prev_sp=*/nullptr,
+                csa2 ? kv_pool_.d_comp_kv_fp4_pool() : nullptr, kv_pool_.d_page_tables(), d_topk_q, d_topk_n_q,
+                d_slot_q, d_pos_q, lw.attn_sink.data, lw.attn_sink.dtype, freqs32,
+                /*O_sp=*/nullptr, d_act_fp8_, d_act_scale_, attn_scale,
+                M, layer_id, kv_pool_.num_layers(), src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_,
+                /*q_per_cta_override=*/0, eff_inline_win_p0, csa2 ? one_rank_topk : nullptr), "CQSP64 flash, one rank", err_out)) {
+            return false;
         }
         o_act_fp8_fused = true;
     } else if (use_lctx_flash_decode) {
