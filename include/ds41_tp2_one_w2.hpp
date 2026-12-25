@@ -41,10 +41,7 @@ inline constexpr int parse_min_rows(const char* raw, int unset) noexcept {
     }
     return v == 0 ? 0 : v == 1 ? kMinRowsDefault : std::max(v, kMinRowsFloor);
 }
-inline int env_min_rows() noexcept {
-    static const int v = parse_min_rows(std::getenv("DS41_TP2_PREFILL_ONE_W2"), 0);
-    return v;
-}
+inline int env_min_rows() noexcept { return parse_min_rows(std::getenv("DS41_TP2_PREFILL_ONE_W2"), 0); }
 
 // The part of an expert that W2 reads. It is one block in both slot layouts: [W2, S2] of a raw slot and
 // [S2, wide rows, W2] of a compact one. The distance from S2 to its wide rows stays the same.
@@ -127,7 +124,7 @@ inline constexpr bool room_for_all(int stash_pieces, int min_residents) noexcept
 
 // DS41_TEST_ONE_W2_ROOM=<rank>,<copies>: a test. That rank has room for so few copies.
 inline int room(int rank, int stash_pieces) noexcept {
-    static const char* const raw = std::getenv("DS41_TEST_ONE_W2_ROOM");
+    const char* const raw = std::getenv("DS41_TEST_ONE_W2_ROOM");
     int want = -1, copies = 0;
     if (!raw || std::sscanf(raw, "%d,%d", &want, &copies) != 2 || want != rank) return stash_pieces;
     return std::min(stash_pieces, std::max(copies, 0));

@@ -5741,6 +5741,7 @@ private:
     bool finish_tp2_one_w2(int layer, int rows, std::string* err_out);
     enum class OneW2 : uint8_t { Unknown, Off, On };
     OneW2 tp2_one_w2_ = OneW2::Unknown;
+    int   tp2_one_w2_min_m_ = 0; // the switch as init() found it
     int   tp2_min_residents_ = 0; // of the layer with the fewest resident slots
     struct {                      // of the running layer, between its first wave and finish_tp2_one_w2()
         std::array<bool, kNumRoutedExperts>       hold{}; // cold experts that keep their slot
