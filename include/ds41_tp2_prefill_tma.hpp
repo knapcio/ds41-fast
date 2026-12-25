@@ -63,11 +63,11 @@ inline int env_min_rows(int inter_per_rank) noexcept {
 }
 
 // DS41_TP2_PREFILL_PIPE: 1 = W1/W3 of a chunk of pipe_min_rows() rows or more run in the pipelined kernel of
-// ds41_prefill_w1w3_pipe.cuh, 0 = P43A for every chunk. The output is the same.
+// ds41_prefill_w1w3_pipe.cuh, 0 = P43A for every chunk. The output is the same. On at two nodes, off at one.
 // Below these rows P43A is faster in one of the slot forms or CUDA versions: at 8,192 rows and width 1152 with raw slots
 // and CUDA 13.0, at 12,288 rows and width 2304 with both forms (`--time` of the wave test).
 inline constexpr int pipe_min_rows(int inter_per_rank) noexcept { return inter_per_rank == kInter ? 10240 : 16384; }
-inline constexpr bool pipe_default(int /*inter_per_rank*/) noexcept { return false; }
+inline constexpr bool pipe_default(int inter_per_rank) noexcept { return inter_per_rank == kInter; }
 inline bool parse_pipe(const char* raw, int inter_per_rank) noexcept {
     if (!raw || raw[0] == '\0') return pipe_default(inter_per_rank);
     return std::strcmp(raw, "0") != 0;
