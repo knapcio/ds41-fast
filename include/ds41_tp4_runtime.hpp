@@ -5601,13 +5601,16 @@ private:
     bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out);
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
-    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
+    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once the CSR behind it has arrived
     int      tp2_guess_chunks_ = 0; // blocks of counts in it, one per chunk
     int32_t* d_tp2_guess_eids_ = nullptr;
     float*   d_tp2_guess_rw_   = nullptr;
     int32_t* d_tp2_guess_blk_  = nullptr;
     int32_t* h_tp2_guess_blk_  = nullptr;
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
+    // The CSR of a chunk on its way to the host: send on `stream_`, then wait for the copy alone. read = both.
+    bool tp2_send_chunk_csr(const int32_t* d_num_active, std::string* err_out);
+    bool tp2_receive_chunk_csr(Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk) const noexcept;
     bool tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar, std::string* err_out);
@@ -5812,6 +5815,8 @@ private:
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
     cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
+    cudaEvent_t    tp2_pf_csr_ev_       = nullptr;            // the CSR of a chunk is on the host
+    cudaEvent_t    tp2_pf_front_ev_     = nullptr;            // end of a shared expert that runs behind the CSR
     cudaEvent_t    tp2_promo_ev_[2]     = {nullptr, nullptr}; // fork and join of s_aux_ in decode; captured by graphs, so never a bank event
 
     // DS41_TP2_PREFILL_TMA: the tensor maps of every expert slot and the tables of the two banks

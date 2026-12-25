@@ -108,6 +108,12 @@ struct RowRun {
     int rows  = 0;
 };
 
+// DS41_PREFILL_CSR_EARLY: the active experts of a chunk go to the host in front of the shared expert, not behind it. The
+// host plans the waves while the GPU computes the shared expert.
+inline bool env_prefill_csr_early() noexcept {
+    return parse_env_bool_flag(std::getenv("DS41_PREFILL_CSR_EARLY"), false);
+}
+
 // DS41_PREFILL_MHC_BEHIND_RS (two nodes): the mHC step between two layers starts on the rows that the reduce-scatter has
 // already summed, while the rows behind them are on the cable.
 inline bool env_prefill_mhc_behind_rs() noexcept {

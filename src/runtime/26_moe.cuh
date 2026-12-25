@@ -497,6 +497,21 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     // before inspecting tp2_cache_dir_ or reusing tp2_prefill_bank_slabs_.
     if (!tp2_quiesce_decode(err_out)) return false;
 
+#ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
+    const bool use_eid_wave =
+        ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() &&
+        (d_moe_out != nullptr) &&
+        (tp2_prefill_bank_slots_ > 0u);
+    // DS41_PREFILL_CSR_EARLY: the routing is complete, and the shared expert below does not touch it.
+    const bool csr_early = use_eid_wave && !tp1_lm_frame_ && !share_part_ && ds41::tp2_wave_lm::env_prefill_csr_early();
+    if (csr_early) {
+        tp2_trace('A', layer_id, 0, 0, M, true);
+        if (!tp2_send_chunk_csr(d_num_active, err_out)) {
+            (void)drain_tp2_pf_prestream();
+            return false;
+        }
+    }
+#endif
     // Complete shared expert once for the full [0..M) batch before canonical combine / wave accum consumes d_shared_out_.
     if (!finish_shared()) return false;
     if (tp1_lm_frame_) return tp1_lm_keep_expert_input(d_act_fp8, d_act_scale, M, run_shared, err_out);
@@ -504,14 +519,13 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
 
 #ifdef DS41_TP2_PREFILL_WAVE_LM_INCLUDED
     // Zero-Partials Ascending-`eid` Wave Sweep + L+1 Deterministic Bank-0 Pre-Stream + L37..L39 Sparse Skip!
-    const bool use_eid_wave =
-        ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() &&
-        (d_moe_out != nullptr) &&
-        (tp2_prefill_bank_slots_ > 0u);
     if (use_eid_wave) {
         Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared ? d_shared_out_ : nullptr, d_moe_out, M};
-        tp2_trace('A', layer_id, 0, 0, M, true);
-        if (!tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
+        tp2_trace(csr_early ? 'H' : 'A', layer_id, 0, 0, M, true);
+        const bool sent = csr_early
+            ? check_cuda(cudaEventRecord(tp2_pf_front_ev_, stream_), "tp2 wave record shared", err_out)
+            : tp2_send_chunk_csr(d_num_active, err_out);
+        if (!sent || !tp2_receive_chunk_csr(chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
         }
