@@ -2123,11 +2123,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
                        reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u);
                 if (p13d_sh_ok) {
-                    ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
-                        d_act_fp8_, d_act_scale_,
-                        lw.shared_w1.weight, lw.shared_w1.scale,
-                        lw.shared_w3.weight, lw.shared_w3.scale,
-                        d_shared_act_fp8_, d_shared_act_sc_, M, I_shared, H, stream_);
+                    // All rows in one launch, unless some of them are done already.
+                    for (const auto& r : ds41::tp2_wave_lm::rows_outside(M, sh_ready_first, sh_ready_rows)) {
+                        if (r.rows <= 0) continue;
+                        const size_t first = static_cast<size_t>(r.first);
+                        ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
+                            d_act_fp8_ + first * H, d_act_scale_ + first * (H / 32),
+                            lw.shared_w1.weight, lw.shared_w1.scale,
+                            lw.shared_w3.weight, lw.shared_w3.scale,
+                            d_shared_act_fp8_ + first * I_shared, d_shared_act_sc_ + first * (I_shared / 32),
+                            r.rows, I_shared, H, stream_);
+                    }
                 } else if (M >= 129 && env_prefill_opt_enabled() && ((H & 127) == 0) &&
                     (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
                     ((reinterpret_cast<uintptr_t>(d_act_scale_) & 3u) == 0u) &&
