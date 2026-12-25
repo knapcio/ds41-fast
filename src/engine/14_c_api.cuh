@@ -2404,6 +2404,7 @@ static ds41_status_t ds41_engine_submit_internal(
         const bool prefix_ok = !has_vision || engine->prefix_xmodal_enabled;
 
         std::lock_guard<std::mutex> lk(engine->mu);
+        engine->kv_vmm_slow_grows = {};
         const uint64_t bcast_epoch_start = engine->cluster.ctrl_broadcast_epoch();
         bool vis_sync_lost = false;
         try {
@@ -4091,6 +4092,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
             }
 
             // Logical KV token budget + explicit VMM mapped-page admission before forwarding.
+            engine->kv_vmm_slow_grows = {};
             for (;;) {
                 if (!budget.fits(pool, kv_pool_tokens, engine->parked_mgr.total_parked_kv_tokens())) {
                     const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
