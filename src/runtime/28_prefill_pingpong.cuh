@@ -283,6 +283,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b,
     bool scoring_forward
 ) {
+    if (nvme_offload_active_) {
+        if (err_out) *err_out = "forward_prefill_pingpong_range is disabled under NVMe offload (Stage A uses single-batch cold bank)";
+        return false;
+    }
     struct PpCommDrainGuard {
         Ds41Tp4Runtime* rt = nullptr;
         bool armed = true;
@@ -292,7 +296,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     if (rt->comm_.abort_transport) rt->comm_.abort_transport();
                     else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
                 }
-                for (cudaStream_t s : {rt->comm_stream_, rt->stream_, rt->s_aux_, rt->s_mhc_}) {
+                for (cudaStream_t s : {rt->comm_stream_, rt->stream_, rt->s_aux_, rt->s_promo_, rt->s_mhc_}) {
                     if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                         rt->mark_teardown_quarantined();
                     }
@@ -850,7 +854,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
     // Persistent projections (DS41_PREFILL_DENSE_PERSIST). stream_ runs one of them at a time, so they
     // share one counter buffer.
     namespace dense_p = ds41::prefill_dense_p;
-    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_);
+    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_, W);
     std::array<bool, 2> rope_pending{};   // 16-head path, per half: q left wq_b without its RoPE
 
     // Helper: QKV local projections + norms + pack into dedicated qkv_ag_buf (does NOT launch AG!)
@@ -1075,7 +1079,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             /*is_cqsp_local_only=*/false,
                             mb.m, max_c_len, env_strided_enc_indexer_min_clen()) &&
                         (env_batch_invariant_exact() == 0 || mb.m > 1024) &&
-                        tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
+                        tp_policy_.prefill_indexer && tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
                         ((mb.m & 15) == 0) && ((mb.m_sp_stride & 3) == 0) && (mb.m_sp_stride >= 4) &&
                         (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
                         (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
@@ -1592,7 +1596,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                             cq_local_only,
                             mb.m, max_c_len, env_strided_enc_indexer_min_clen()) &&
                         (env_batch_invariant_exact() == 0 || mb.m > 1024) &&
-                        tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
+                        tp_policy_.prefill_indexer && tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
                         ((mb.m & 15) == 0) && ((mb.m_sp_stride & 3) == 0) && (mb.m_sp_stride >= 4) &&
                         (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
                         (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
@@ -2602,10 +2606,12 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             }
             ds41::pp_prof::ScopeGuard sg_eng(pp_prof, L, ds41::pp_prof::Stage::kEngram, stream_);
             if (!run_engram_layer(L, slot_ids, token_ids, positions, Ma, d_h4_a_, err_out,
-                                  true, static_cast<int>(mbA.ro_local), Ma_sp) ||
+                                  true, static_cast<int>(mbA.ro_local), Ma_sp,
+                                  static_cast<int>(mbA.off)) ||
                 !run_engram_layer(L, slot_ids + Ma, token_ids + Ma, positions + Ma, Mb,
                                   d_h4_a_ + static_cast<size_t>(Ma) * kHcMult * H, err_out,
-                                  true, static_cast<int>(mbB.ro_local), Mb_sp)) {
+                                  true, static_cast<int>(mbB.ro_local), Mb_sp,
+                                  static_cast<int>(mbB.off))) {
                 return false;
             }
         }

@@ -73,13 +73,15 @@ resolve_world_size() {
     if declare -p DS41_HOSTS >/dev/null 2>&1; then
       get_array DS41_HOSTS split
       WORLD_SIZE="${#REPLY_ARR[@]}"
-      [[ "$WORLD_SIZE" == [34] ]] || die "DS41_HOSTS must list 3 or 4 hosts (got $WORLD_SIZE)"
+      [[ "$WORLD_SIZE" == [1234] ]] || die "DS41_HOSTS must list 1, 2, 3, or 4 hosts (got $WORLD_SIZE)"
     fi
   fi
   case "$WORLD_SIZE" in
     4) RANKS="0 1 2 3" ;;
     3) RANKS="0 1 2"; DEF_HOSTS="${DEF_HOSTS% *}" ;;
-    *) die "--world-size must be 3 or 4 (got '$WORLD_SIZE')" ;;
+    2) RANKS="0 1";   DEF_HOSTS="spark-01 spark-02" ;;
+    1) RANKS="0";     DEF_HOSTS="localhost" ;;
+    *) die "--world-size must be 1, 2, 3, or 4 (got '$WORLD_SIZE')" ;;
   esac
 }
 
@@ -105,10 +107,24 @@ validate_hosts_and_ssh() {
 rank_label() { printf 'rank %d (%s)' "$1" "${HOSTS[$1]}"; }
 
 # ---------------------------------------------------------------------------------------------------------
-# Remote execution
+# Remote execution (SSH, or local bash if the only host is this machine)
 # ---------------------------------------------------------------------------------------------------------
+is_local_host() {
+  case "$1" in
+    localhost|127.0.0.1) return 0 ;;
+    *) [[ "$1" == "$(hostname -s 2>/dev/null || hostname)" ]] ;;
+  esac
+}
+
+# A single host can be another machine, and user@host always means SSH.
+runs_locally() { [[ "$WORLD_SIZE" == 1 ]] && is_local_host "$1"; }
+
 remote() {
   local host="$1" script="$2"; shift 2
+  if runs_locally "$host"; then
+    bash -s -- "$@" <<<"$script"
+    return $?
+  fi
   local qargs=""
   if [[ $# -gt 0 ]]; then qargs="$(printf '%q ' "$@")"; fi
   "${SSH_CMD[@]}" "$host" "bash -s -- $qargs" <<<"$script"

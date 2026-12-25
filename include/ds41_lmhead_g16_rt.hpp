@@ -33,17 +33,31 @@ inline constexpr int kVocabLocal = kVocabSize / kWorldSize; // head shard of eac
 inline constexpr double kNoScore = -1e300; // start value of every score reduction of the LM head
 static_assert(kHidden == kHiddenSize && kVocabLocal % kTileRows == 0);
 
-// Rows of the head shard of one of three ranks: 43,104, 43,104 and 43,072.
+// Rows of the head shard across W in {1, 2, 3, 4} (all exact multiples of kTileRows = 8 and 32):
+//   W = 1: 129,280
+//   W = 2: 64,640 on both ranks
+//   W = 3: 43,104, 43,104 and 43,072
+//   W = 4: 32,320 on all four ranks
+inline constexpr int kVocabRows1 = static_cast<int>(tp::vocab_range(0, 1).size());
+static_assert(kVocabRows1 == ds41::kVocabRows1 && kVocabRows1 % kTileRows == 0);
+inline constexpr int kVocabRows2 = static_cast<int>(tp::vocab_range(0, 2).size());
+static_assert(kVocabRows2 == ds41::kVocabRows2 && kVocabRows2 % kTileRows == 0 &&
+              static_cast<int>(tp::vocab_range(1, 2).size()) == kVocabRows2);
 constexpr int vocab_rows3(int rank) noexcept { return static_cast<int>(tp::vocab_range(rank, 3).size()); }
 static_assert(vocab_rows3(0) % kTileRows == 0 && vocab_rows3(1) == vocab_rows3(0) && vocab_rows3(2) % kTileRows == 0);
 
-// Shards the head has kernels for: those of a cluster of four or of three ranks.
+// Shards the 4-bit g16 LM head has kernels for across W in {1, 2, 3, 4}:
+// 129,280 (TP1) | 64,640 (TP2) | 43,104 & 43,072 (TP3) | 32,320 (TP4).
 constexpr bool shard_supported(int vocab_rows) noexcept {
-    return vocab_rows == kVocabLocal || vocab_rows == vocab_rows3(0) || vocab_rows == vocab_rows3(2);
+    return vocab_rows == kVocabRows1 || vocab_rows == kVocabRows2 ||
+           vocab_rows == vocab_rows3(0) || vocab_rows == vocab_rows3(2) ||
+           vocab_rows == kVocabLocal;
 }
-// Is this the shard of this rank? One or two ranks have larger shards and keep the INT8 path.
+// Is this the canonical vocabulary shard of `(rank, world_size)` for W in {1, 2, 3, 4}?
 constexpr bool shard_fits(int rank, int world_size, int vocab_rows) noexcept {
-    return vocab_rows == kVocabLocal || (world_size == 3 && rank >= 0 && rank < 3 && vocab_rows == vocab_rows3(rank));
+    return tp::valid_rank(rank, world_size) &&
+           vocab_rows == static_cast<int>(tp::vocab_range(rank, world_size).size()) &&
+           shard_supported(vocab_rows);
 }
 
 // DS41_LMHEAD_G16: on by default since v0.13.0. Unset, empty or "1" is on, anything else is off. Same
@@ -53,9 +67,8 @@ inline constexpr bool parse_enabled(const char* v) noexcept {
 }
 inline bool env_enabled() noexcept { return parse_enabled(std::getenv("DS41_LMHEAD_G16")); }
 
-// The planes exist only for the head shard of a cluster of three or four ranks (shard_fits). By default any
-// other head (one or two ranks, small test packs) keeps the INT8 path. An explicit "1" is taken literally:
-// startup then fails.
+// The planes exist for every canonical head shard of W in {1, 2, 3, 4} (shard_fits). Small synthetic
+// test packs keep the INT8 path by default. An explicit "1" is taken literally: startup then fails.
 inline constexpr bool wants_planes(const char* v, bool head_fits) noexcept {
     return conc_unify::parse_strict_opt_in(v) || (parse_enabled(v) && head_fits);
 }

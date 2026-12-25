@@ -55,6 +55,92 @@ __global__ void rt_tetris_pack_eids_kernel(
     }
 }
 
+// Stage B W3: In-Graph Pre-L0 Dead Verification Rows (`dead_rows_tau`, 100% 0-ULP & TVD=0 lossless).
+// Credits: Christopher Owen (`spark-ds41f` `adaptive_verification.py`, patches `0010`/`0011`, Apache-2.0)
+//          & Robert Hattala (`spark-1000gbs-moe`, Apache-2.0 — strict prefix truncation).
+// Computes per-row dead mask directly inside the unbroken CUDA graph before Layer 0:
+//   - Row 0 (root) of each slot is ALWAYS alive (`row_dead[root] = 0`).
+//   - Row r (1 <= r <= k_slot) has cumulative survival S_r = prod_{j=0}^{r-1} clamp(conf[j], 0, 1).
+//   - Once S_r < tau (for r > min_live_drafts), rows r..k_slot are marked dead (`row_dead = 1`)
+//     so MoE routers write `pick = -1` and skip BOTH MoE compute AND cold NVMe expert reads!
+//   - Negative sentinel or NaN confidences fail safe to keeping all rows alive.
+__global__ void rt_tp2_compute_dead_rows_mask_kernel(
+    const float* __restrict__ d_draft_conf,    // [B, conf_stride] (nullable -> all alive)
+    const int32_t* __restrict__ d_slot_row_off,// [B] starting row offset in verify batch
+    const int32_t* __restrict__ d_slot_k,      // [B] drafted tokens K_b per slot
+    int B,
+    int conf_stride,
+    float tau,
+    int min_live_drafts,
+    uint8_t* __restrict__ out_row_dead_mask,   // [M_total] 0 = alive, 1 = dead (skip MoE + NVMe!)
+    int32_t* __restrict__ out_slot_live_k      // [B] last unpruned row index L_b in [0, K_b] (nullable)
+) {
+    const int b = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= B) return;
+    const int base_row = d_slot_row_off[b];
+    const int k_slot   = d_slot_k[b];
+    if (base_row < 0 || k_slot < 0) return;
+
+    out_row_dead_mask[base_row] = 0u; // Root row is strictly always alive.
+    if (k_slot == 0) {
+        if (out_slot_live_k != nullptr) out_slot_live_k[b] = 0;
+        return;
+    }
+
+    bool valid = (d_draft_conf != nullptr) && (tau > 0.0f) && isfinite(tau);
+    const float* cb = valid ? (d_draft_conf + static_cast<size_t>(b) * static_cast<size_t>(conf_stride)) : nullptr;
+    if (valid) {
+        for (int j = 0; j < k_slot; ++j) {
+            const float cj = cb[j];
+            if (!isfinite(cj) || cj < 0.0f) {
+                valid = false;
+                break;
+            }
+        }
+    }
+    if (!valid) {
+        for (int r = 1; r <= k_slot; ++r) out_row_dead_mask[base_row + r] = 0u;
+        if (out_slot_live_k != nullptr) out_slot_live_k[b] = k_slot;
+        return;
+    }
+
+    const int min_live = (min_live_drafts < 0) ? 0 : ((min_live_drafts > k_slot) ? k_slot : min_live_drafts);
+    float surv = 1.0f;
+    bool tail_dead = false;
+    int last_live = 0;
+    for (int r = 1; r <= k_slot; ++r) {
+        float p = cb[r - 1];
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        surv *= p;
+        if (!tail_dead && (r <= min_live || surv >= tau)) {
+            out_row_dead_mask[base_row + r] = 0u;
+            last_live = r;
+        } else {
+            tail_dead = true;
+            out_row_dead_mask[base_row + r] = 1u;
+        }
+    }
+    if (out_slot_live_k != nullptr) out_slot_live_k[b] = last_live;
+}
+
+// Standalone in-graph dead-row router mask helper (sets pick = -1, weight = 0.0f for dead rows).
+__global__ void rt_router_mask_dead_rows_kernel(
+    int32_t* __restrict__ out_ids,             // [M, 6]
+    float* __restrict__ out_weights,           // [M, 6]
+    const uint8_t* __restrict__ row_dead_mask, // [M] (nullable)
+    int M
+) {
+    if (row_dead_mask == nullptr) return;
+    const int m = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (m >= M || row_dead_mask[m] == 0u) return;
+    #pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+        out_ids[m * kTopK + k]     = -1;
+        out_weights[m * kTopK + k] = 0.0f;
+    }
+}
+
 __global__ void rt_router_topk6_canonical_kernel(
     const float* __restrict__ raw_scores, // [M, 384]
     const void* __restrict__ gate_bias,   // [384]
@@ -68,11 +154,36 @@ __global__ void rt_router_topk6_canonical_kernel(
     uint32_t bias_vl_dtype = 0u,
     const uint8_t* __restrict__ row_image_mask = nullptr, // optional full-chunk [M_orig] mask
     int row_mask_base = 0,
-    int row_mask_stride = 1
+    int row_mask_stride = 1,
+    const uint8_t* __restrict__ row_dead_mask = nullptr   // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
 ) {
     const int m = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x); // 32 lanes, 12 experts/lane = 384
     if (m >= M) return;
+
+    // Stage B W3 (`dead_rows_tau`): skip MoE routing & cold NVMe expert reads on doomed speculative tail rows.
+    if (row_dead_mask != nullptr && row_dead_mask[m] != 0u) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int k = 0; k < kTopK; ++k) {
+                out_ids[m * kTopK + k]     = -1;
+                out_weights[m * kTopK + k] = 0.0f;
+            }
+            if (out_moe_ag_packed != nullptr) {
+                const size_t rb = static_cast<size_t>((ag_row_bytes > 0) ? ag_row_bytes : kSpMoeAgRowBytes);
+                uint8_t* tail = out_moe_ag_packed + static_cast<size_t>(m) * rb +
+                                (static_cast<size_t>(kHiddenSize) + static_cast<size_t>(kHiddenSize / 32));
+                int32_t* ep = reinterpret_cast<int32_t*>(tail);
+                float*   rp = reinterpret_cast<float*>(tail + static_cast<size_t>(kTopK) * sizeof(int32_t));
+                #pragma unroll
+                for (int k = 0; k < kTopK; ++k) {
+                    ep[k] = -1;
+                    rp[k] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
 
     const bool use_vl_bias =
         (gate_bias_vl != nullptr && row_image_mask != nullptr &&
@@ -187,7 +298,8 @@ __global__ void rt_router_topk6_pack_csr_fused_kernel(
     int32_t* __restrict__ out_tile_ei,    // [2048] (nullable)
     int32_t* __restrict__ out_tile_moff,  // [2048] (nullable)
     int32_t* __restrict__ out_num_tiles,  // [1]    (nullable)
-    uint32_t* __restrict__ out_work_ctr   // [2]    (nullable)
+    uint32_t* __restrict__ out_work_ctr,  // [2]    (nullable)
+    const uint8_t* __restrict__ row_dead_mask = nullptr // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
 ) {
     if (blockIdx.x != 0) return;
     const int tid  = static_cast<int>(threadIdx.x); // 384 threads = 12 warps
@@ -213,6 +325,20 @@ __global__ void rt_router_topk6_pack_csr_fused_kernel(
 
     // Phase 1: 12 warps compute exact canonical Top-6 in parallel across all M <= 64 rows
     for (int m = warp; m < M; m += 12) {
+        if (row_dead_mask != nullptr && row_dead_mask[m] != 0u) {
+            if (lane == 0) {
+                #pragma unroll
+                for (int k = 0; k < kTopK; ++k) {
+                    const int p = m * kTopK + k;
+                    out_ids[p]      = -1;
+                    out_weights[p]  = 0.0f;
+                    sm_eids[p]      = static_cast<int16_t>(-1);
+                    sm_rw[p]        = 0.0f;
+                    tok_to_pairs[p] = -1;
+                }
+            }
+            continue;
+        }
         const float* rs = raw_scores + static_cast<size_t>(m) * kNumRoutedExperts;
         float r_reg[12];
         float b_reg[12];
@@ -391,7 +517,8 @@ __global__ __launch_bounds__(256, 2) void rt_router_gemv_topk6_csr_fused_kernel(
     uint8_t* __restrict__ pair_slot,      // [M * 6] (nullable)
     int32_t* __restrict__ out_num_active, // [1]
     uint32_t* __restrict__ out_work_ctr,  // [>= 8] ([0..1] zeroed; [6] = router arrive_ctr!)
-    int M, int K
+    int M, int K,
+    const uint8_t* __restrict__ row_dead_mask = nullptr // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
 ) {
     const int wid  = static_cast<int>(threadIdx.y); // 0..7
     const int lane = static_cast<int>(threadIdx.x); // 0..31
@@ -482,6 +609,19 @@ __global__ __launch_bounds__(256, 2) void rt_router_gemv_topk6_csr_fused_kernel(
     // All 8 warps run exact Top-6 in parallel (1 warp per token for M <= 8!)
     if (wid < M) {
         const int m = wid;
+        if (row_dead_mask != nullptr && row_dead_mask[m] != 0u) {
+            if (lane == 0) {
+                #pragma unroll
+                for (int k = 0; k < kTopK; ++k) {
+                    const int p = m * kTopK + k;
+                    out_ids[p]      = -1;
+                    out_weights[p]  = 0.0f;
+                    sm_eids[p]      = static_cast<int16_t>(-1);
+                    sm_rw[p]        = 0.0f;
+                    tok_to_pairs[p] = -1;
+                }
+            }
+        } else {
         const float* rs = raw_scores + static_cast<size_t>(m) * kNumRoutedExperts;
         float r_reg[12];
         float b_reg[12];
@@ -553,6 +693,7 @@ __global__ __launch_bounds__(256, 2) void rt_router_gemv_topk6_csr_fused_kernel(
                 sm_rw[p]       = w;
                 if (e >= 0 && e < kNumRoutedExperts) atomicAdd(&sm_counts[e], 1);
             }
+        }
         }
     }
     __syncthreads();
@@ -658,7 +799,8 @@ __global__ void rt_moe_pack_csr_kernel(
     int32_t* __restrict__ out_tile_ei,        // [2048] (nullable)
     int32_t* __restrict__ out_tile_moff,      // [2048] (nullable)
     int32_t* __restrict__ out_num_tiles,      // [1]    (nullable)
-    uint32_t* __restrict__ out_work_ctr = nullptr // optional [2] zeroed for dynamic W1W3/W2 work-stealing
+    uint32_t* __restrict__ out_work_ctr = nullptr, // optional [2] zeroed for dynamic W1W3/W2 work-stealing
+    const uint8_t* __restrict__ row_dead_mask = nullptr // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
 ) {
     if (blockIdx.x != 0) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -682,8 +824,10 @@ __global__ void rt_moe_pack_csr_kernel(
         __syncthreads();
 
         for (int i = tid; i < n_pairs; i += kNumRoutedExperts) {
-            const int e = eids[i];
+            const bool dead = (row_dead_mask != nullptr && row_dead_mask[i / kTopK] != 0u);
+            const int e = dead ? -1 : eids[i];
             sm_eids[i] = static_cast<int16_t>(e);
+            if (dead) tok_to_pairs[i] = -1;
             if (e >= 0 && e < kNumRoutedExperts) atomicAdd(&sm_counts[e], 1);
         }
         __syncthreads();
@@ -784,7 +928,9 @@ __global__ void rt_moe_pack_csr_kernel(
         }
         __syncthreads();
         for (int i = tid; i < n_pairs; i += blockDim.x) {
-            int e = eids[i];
+            const bool dead = (row_dead_mask != nullptr && row_dead_mask[i / kTopK] != 0u);
+            const int e = dead ? -1 : eids[i];
+            if (dead) tok_to_pairs[i] = -1;
             if (e >= 0 && e < kNumRoutedExperts) atomicAdd(&sm_counts[e], 1);
         }
         __syncthreads();
@@ -823,7 +969,7 @@ __global__ void rt_moe_pack_csr_kernel(
             if (sm_counts[e] == 0) continue;
             int dst = sm_cursor[e];
             for (int i = 0; i < n_pairs; ++i) {
-                if (eids[i] == e) {
+                if ((row_dead_mask == nullptr || row_dead_mask[i / kTopK] == 0u) && eids[i] == e) {
                     expert_rows[dst] = i / kTopK;
                     pair_rw[dst] = rw[i];
                     tok_to_pairs[i] = dst;

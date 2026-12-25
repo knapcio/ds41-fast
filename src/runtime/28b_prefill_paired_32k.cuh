@@ -81,9 +81,57 @@ bool Ds41Tp4Runtime::ensure_paired_32k_scratch(uint64_t agreed_min_free_mib, std
     return false;
 }
 
+bool Ds41Tp4Runtime::tp2_lm_cqsp64_on() const noexcept {
+    return enc_cqsp64_enabled_ && env_enc_cqsp64() && ds41::prefill_cqsp64::env_cqsp64_all_chunks() &&
+           ds41::prefill_cqsp64::env_prefill_cqsp64_qtiled_mode() > 0 && ds41::cyclic4_ced::env_inline_win_prev();
+}
+
+bool Ds41Tp4Runtime::tp2_lm_layers_ready() const noexcept {
+    for (int L = 0; L < kNumEncoderLayers; ++L) {
+        if (!weights_->has_layer(L) || !enc_cqsp64_layer_ready(L) ||
+            (is_index_source_layer(L) && !enc_cqsp64_index_group_ready(L)) ||
+            (kv_pool_.d_comp_kv_fp4_pool() == nullptr && compress_ratio_for_layer(L) != 0)) {
+            return false;
+        }
+        const LayerWeights& lw = weights_->layer(L);
+        if (lw.hc_attn_fn.dtype != ds41::pack::DTYPE_F32 || lw.hc_ffn_fn.dtype != ds41::pack::DTYPE_F32 ||
+            lw.attn_norm.dtype != ds41::pack::DTYPE_BF16 || lw.ffn_norm.dtype != ds41::pack::DTYPE_BF16 ||
+            lw.experts.inter_per_rank != nvme_spec().inter_per_rank ||
+            (!mhc_onthefly_fp32_ && (d_hc_attn_hilo_[L] == nullptr || d_hc_ffn_hilo_[L] == nullptr))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ds41::tp2_wave_lm::LayerMajorGate Ds41Tp4Runtime::tp2_layer_major_gate() const noexcept {
+    ds41::tp2_wave_lm::LayerMajorGate g{};
+    g.pair_enabled = paired_32k_enabled_;
+    g.switches_on  = ds41::tp2_wave_lm::env_tp2_prefill_layer_major() && ds41::tp2_wave_lm::env_tp2_prefill_eid_wave();
+    g.full_chunks  = cfg_.max_batch_tokens == ds41::paired_32k::kFullChunkTokens && cfg_.run_embed &&
+                     cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers;
+    g.cqsp64       = tp2_lm_cqsp64_on();
+    g.layers_ready = g.cqsp64 && tp2_lm_layers_ready();
+    g.comm_ready   = sp_prefill_eligible_for_rows(cfg_.max_batch_tokens) && env_sp_wo_a2a() && comm_stream_ != nullptr &&
+                     static_cast<bool>(comm_.alltoall_bytes) && static_cast<bool>(comm_.allgather_host_small);
+    return g;
+}
+
 bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* fatal_out) {
     if (fatal_out) *fatal_out = false;
     if (!initialized_ || !weights_ || !paired_32k_enabled_) return false;
+    if (nvme_offload_active_) {
+        // Both ranks always vote here, whatever their switches say, so a difference cannot leave one of them waiting.
+        const char* reason = tp2_layer_major_gate().reject_reason();
+        const auto vote = cluster_vote_ranks(reason == nullptr, ds41::paired_32k::kBootAgreeTag);
+        tp2_lm_ready_ = vote.transport_ok && reason == nullptr && vote.accepted;
+        if (fatal_out) *fatal_out = !vote.transport_ok;
+        if (err_out && !tp2_lm_ready_) {
+            *err_out = std::string("layer-major 32K encoder is off: ") +
+                       (!vote.transport_ok ? "the startup vote failed" : reason ? reason : "the other rank declined");
+        }
+        return tp2_lm_ready_;
+    }
     if (!split_prefill_ok()) {
         if (err_out && sp_world_ok()) {
             *err_out = "paired_32k on three ranks needs CQSP-64 on every encoder layer and 768-column MoE tile kernels";
@@ -298,6 +346,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
     const ds41::paired_32k::Paired32kChunkTransportPlan& c0_transport_plan,
     const ds41::paired_32k::Paired32kChunkTransportPlan& c1_transport_plan
 ) {
+    if (nvme_offload_active_) {
+        if (err_out) *err_out = "forward_prefill_pingpong_paired_32k_range is disabled under NVMe offload";
+        return false;
+    }
     const int W = weights_->world_size();
     const int R = weights_->rank();
     const int H = kHiddenSize;
@@ -722,7 +774,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
     // Persistent projections (DS41_PREFILL_DENSE_PERSIST). stream_ runs one of them at a time, so they
     // share one counter buffer.
     namespace dense_p = ds41::prefill_dense_p;
-    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_);
+    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_, W);
 
     auto run_mb_qkv_pack_cqsp64 = [&](const PairedMbView& mb, int L, const int32_t* dev_pos) -> bool {
         if (mb.m_sp <= 0) return true;
@@ -889,7 +941,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                             /*cq_local_only=*/true,
                             mb.m, max_c_len, env_strided_enc_indexer_min_clen()) &&
                         (env_batch_invariant_exact() == 0 || mb.m > 1024) &&
-                        tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
+                        tp_policy_.prefill_indexer && tp_policy_.even_sp_a2a && use_longctx && (L < kCandidateSourceLayer) &&
                         ((mb.m & 15) == 0) && ((mb.m_sp_stride & 3) == 0) && (mb.m_sp_stride >= 4) &&
                         (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
                         (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr);
@@ -1157,7 +1209,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
             return run_engram_layer(L, slot_ids + mb.global_off, token_ids + mb.global_off,
                                     positions + mb.global_off, mb.m,
                                     h4_chunk + static_cast<size_t>(mb.off) * kHcMult * H, err_out,
-                                    true, static_cast<int>(mb.ro_local), mb.m_sp);
+                                    true, static_cast<int>(mb.ro_local), mb.m_sp,
+                                    static_cast<int>(mb.off));
         };
         // stream_ blocked on the microbatch's MoE AllGather, then its shared W1/W3.
         auto wait_moe_ag = [&](const PairedMbView& mb, const char* tag) -> bool {

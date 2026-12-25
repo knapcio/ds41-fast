@@ -102,8 +102,8 @@ static void queue_bounds() {
     }
 }
 
-// Width 576 (world_size 4) has three N panels per M tile, 768 (world_size 3) has four. A queue with
-// three panels at 768 would leave columns 576..767 of every activation unwritten.
+// Width 576 (world_size 4) has three N panels per M tile, 768 (world_size 3) has four and 2304 (world_size 1) has
+// twelve. A queue with three panels at 768 would leave columns 576..767 of every activation unwritten.
 template <int I>
 static void p43a_queues() {
     constexpr int NT = I / 192, PER = 48 / NT;
@@ -120,7 +120,8 @@ static void p43a_queues() {
     for (int j = 0; j < 96; ++j) assert((waves[j].ei == 0) == (j % 48 < 24));
     for (int m : {3584, 4095, 4096, 4117, 4608, 4609, 8192, 8212, 11999, 12000, 16383, 16384, 24577, 32768}) {
         assert(w::use_p43a(m, 5120, I, false, 1, -1));
-        for (int other : {512, 672, 1152, 2304}) assert(!w::use_p43a(m, 5120, other, false, 1, -1));
+        assert(w::use_p43a(m, 5120, 1152, false, 1, -1));
+        for (int other : {512, 672}) assert(!w::use_p43a(m, 5120, other, false, 1, -1));
         assert(!w::use_p43a(m, 5120, I, false, 1, 32));
         assert(!w::use_p43a(m, 5120, I, true, 1, -1));
         assert(!w::use_p43a(m, 5120, I, false, 3, -1));
@@ -198,6 +199,7 @@ int main() {
     queue_bounds();
     p43a_queues<576>();
     p43a_queues<768>();
+    p43a_queues<2304>();
     split_prefixes();
     ced();
     std::puts("PASS P41H short Mode 1, split Mode 4, compact queues and CED horizon");

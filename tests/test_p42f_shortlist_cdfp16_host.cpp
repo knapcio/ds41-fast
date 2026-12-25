@@ -1,6 +1,7 @@
 #include "ds41_dspark_gumbel_1ag.hpp"
 #include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_w2_l2reuse_plan.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -19,7 +20,16 @@ static void gates() {
     assert(sl::enabled());
     setenv("DS41_DSPARK_GUMBEL_1AG", "0", 1);
     assert(!sl::enabled());
-    static_assert(sl::rank_bytes(5) == 87040);
+    static_assert(sl::rank_bytes(5, V) == 87040 && sl::rank_bytes(5, 2*V) == 2*87040);
+    // Whole shards only: four ranks, two ranks, and neither three ranks nor one.
+    for (int w = 1; w <= 4; ++w) {
+        const int vocab = kVocabSize / w;
+        assert(sl::shards_per_rank(vocab) == (w == 4 ? 1 : w == 2 ? 2 : 0));
+        assert(sl::eligible(true,true,false,true,true,false,false,false,false,1,5,256,vocab) == (w == 2 || w == 4));
+        // The gate of the runtime and the table agree on where the exchange runs.
+        assert(tp::tp_feature_policy(w).gumbel_1ag == (sl::shards_per_rank(vocab) > 0));
+    }
+    assert(!sl::shards_per_rank(0) && !sl::shards_per_rank(-V) && !sl::shards_per_rank(V + 1) && !sl::shards_per_rank(3*V));
     for (int i = -1; i < 9; ++i) {
         assert(sl::eligible(i != 0, i != 1, i == 2, i != 3, i != 4, i == 5,
                             i == 6, i == 7, i == 8, 1, 5, 256, V) == (i == -1));

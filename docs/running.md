@@ -1,6 +1,6 @@
 # Running ds41-fast
 
-This guide builds the CUDA library and Rust frontend once, packs the model, and runs one server across three or four DGX Sparks. Only rank 0 listens for HTTP on `127.0.0.1:8199`. The other ranks run in worker mode.
+This guide builds the CUDA library and Rust frontend once, packs the model, and runs one server across one to four DGX Sparks. Only rank 0 listens for HTTP on `127.0.0.1:8199`. The other ranks run in worker mode.
 
 **Everything here applies to every topology**, unless a line says otherwise. Cables, addresses and limits are on the page of your topology:
 
@@ -9,6 +9,8 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | Four Sparks with a switch | [tp4.md](tp4.md) |
 | Four Sparks in a cable ring | [switchless-ring.md](switchless-ring.md) |
 | Three Sparks (experimental) | [tp3.md](tp3.md) |
+| Two Sparks | [tp2.md](tp2.md) |
+| One Spark | [tp1.md](tp1.md) |
 
 - **New install:** follow [From Hugging Face to the first request](#from-hugging-face-to-the-first-request).
 - **Already on an earlier version:** follow [Upgrading from an earlier version](#upgrading-from-an-earlier-version).
@@ -29,13 +31,15 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 
+**Kernel 7.0:** other owners report [7 to 9 GiB less memory](https://forums.developer.nvidia.com/t/383222) with 7.0.0-1019-nvidia. This has not been measured for ds41-fast. That kernel reserves memory for Kexec HandOver by default, unless `kho=off` is on the kernel command line; the configurations of 7.0.0-1025 and 7.0.0-1027 leave it off. [`scripts/fleet-doctor.py`](../scripts/fleet-doctor.py) warns when the reservation is or may be on, or when a Spark has clearly less memory than usual. It is only a warning and stops nothing.
+
 <a id="upgrading-from-v060-or-v07x"></a>
 
 ## Upgrading from an earlier version
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.15.0 keeps startup protocol revision 20 of v0.14.0, and its new defaults change what the ranks exchange.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and under default settings a cluster mixing v0.15.0 with an older version refuses to start.
+**v0.19.0 has startup protocol revision 22.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.19.0 with an older version refuses to start.
 
 **Always update both files together, on every node.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the nodes.
 
@@ -62,6 +66,8 @@ Clone the repository on **rank 0**, then run the build and deployment blocks in 
 git clone https://github.com/knapcio/ds41-fast.git
 cd ds41-fast
 ```
+
+**One or two Sparks:** do step 1 here, then follow [TP=1](tp1.md#pack-the-model) or [TP=2](tp2.md#pack-the-model), which have all other steps.
 
 Then name your Sparks in rank order. The number of hosts, `WORLD`, decides how the model is packed. The later blocks use both variables:
 
@@ -180,7 +186,7 @@ du -sh "$MODEL" "$PACK"
 
 ### 3. Distribute and verify each rank
 
-Rank 0 keeps the full pack. Each worker receives the same executable, shared library, tokenizer, Engram hash metadata and manifests, plus its own weights, both Engram tables and certified INT8 head. Use a fresh destination for each release.
+Rank 0 keeps the full pack. Each worker receives the same executable, shared library, tokenizer, Engram hash metadata and manifests, plus its own weights, both Engram tables and certified INT8 head. With one or two Sparks, every rank also needs its `rank<r>.experts.bin`, the file with the routed experts. A single Spark has nothing to copy. Use a fresh destination for each release.
 
 ```bash
 for ((r = 0; r < WORLD; r++)); do
@@ -188,6 +194,7 @@ for ((r = 0; r < WORLD; r++)); do
   files=(pack_manifest.json tokenizer.json engram_manifest.json cert_int8_manifest.json
          engram_hash_meta_1214.bin "rank$r.ds41" "engram_L1_rank$r.bin" "engram_L14_rank$r.bin"
          "ds41_cert_int8_head_rank$r.bin")
+  if (( WORLD <= 2 )); then files+=("rank$r.experts.bin"); fi   # one and two Sparks only
   (cd "$PACK" && sha256sum "${files[@]}") > "receipts/rank$r.sha256"
   if (( r > 0 )); then
     ssh "$host" "mkdir -p ds41-run models/ds41-pack-tp$WORLD"
@@ -208,12 +215,14 @@ Copy the template once and set `DS41_HOSTS`, `DS41_PEERS` and `DS41_VERBS`. What
 | [Four in a ring](switchless-ring.md#configure-and-launch) | Management-LAN addresses | Leave as it is | `DS41_SPARKNET_MAP` in `DS41_ENV` |
 | [Three in a ring](tp3.md#settings) | Management-LAN addresses | Four devices | |
 | [Three, switched](tp3.md#behind-a-switch) | RoCE addresses | Two devices | `DS41_TP3_SWITCHED=1` |
+| [Two, one cable](tp2.md#configure-and-start) | Cable or management-LAN addresses | Two devices, four with a second cable | |
+| [One](tp1.md#configure-and-start) | None | None | |
 
-The engine uses the first GID index for both devices of a cable. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`, and rank 0 also its control listeners. The number of `DS41_HOSTS` selects three or four ranks.
+The engine uses the first GID index for both devices of a cable. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`, and rank 0 also its control listeners. The number of `DS41_HOSTS` selects the number of ranks.
 
 ```bash
 example=scripts/cluster.conf.example
-if (( WORLD == 3 )); then example=scripts/cluster3.conf.example; fi
+if (( WORLD < 4 )); then example=scripts/cluster$WORLD.conf.example; fi
 if [[ ! -e cluster.conf ]]; then cp "$example" cluster.conf; fi
 "${EDITOR:-vi}" cluster.conf
 scripts/cluster_start.sh --config cluster.conf --dry-run
@@ -282,7 +291,7 @@ scripts/cluster_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-
 
 A follow-up turn reuses the KV state of the conversation so far instead of prefilling it again. Prefix caching (`DS41_PREFIX_PARK`) and prefix resume (`DS41_PREFIX_RESUME=2`) are on by default since v0.7.6. Keep `DS41_BATCH_INVARIANT_EXACT=1`, the setting they were verified with.
 
-Cached state is shared across requests, so turn caching off for multi-tenant serving. To measure cold prefill, add `DS41_PREFIX_PARK=0` to the `DS41_ENV` array of your `cluster.conf` and relaunch:
+Cached state is shared across requests, so turn caching off for multi-tenant serving: the time to the first token and `cached_tokens` show whether someone else has sent the same beginning. `DS41_PREFIX_SPLIT=1` extends this to beginnings from 512 tokens on. To measure cold prefill, add `DS41_PREFIX_PARK=0` to the `DS41_ENV` array of your `cluster.conf` and relaunch:
 
 ```bash
 scripts/cluster_stop.sh --config cluster.conf
@@ -348,7 +357,7 @@ python3 tools/check_prefix_parity.py --url http://127.0.0.1:8199          # answ
 python3 tools/check_prefix_parity.py --compare-logs rank0.log rank1.log rank2.log   # slot state on every rank, bit for bit
 ```
 
-The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`. With `DS41_PREFIX_MICRO_CONT=0`, a conversation that grows in short turns pays about 0.3–0.6 s more time to first token per turn at 30–100K context.
+The engine logs each redirect as `prefix_gate req=... reason=...` (`exact_hit_not_prompt_end`, `provenance_below_hit`, `small_continuation`, `cold_final_chunk_class`, and with images `image_mismatch`, `vision_chunk_class`) and counts it in `ds41_prefix_gate_redirects_total{reason=...}`, where the two reasons with images are one row, `other`. With `DS41_PREFIX_MICRO_CONT=0`, a conversation that grows in short turns pays about 0.3–0.6 s more time to first token per turn at 30–100K context.
 
 Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continuation differed from a cold prefill on four nodes. The cause was an Engram deduplication bug that depended on the chunk size and is fixed, not one of the kernels below. With the minimum at 1,025, 22 of 22 cached runs matched a cold prefill on four nodes with GLP. `DS41_PREFIX_CLASS_MIN_M=0` restores 4,096. Kernels change at these sizes:
 
@@ -375,7 +384,7 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 - Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0). `/v1/chat/completions` also reports `usage.completion_tokens_details.reasoning_tokens`: the part of `completion_tokens` up to and including `</think>`, the same count as in the [Responses API](#input-and-output). `/v1/completions` does not separate reasoning and leaves the field out. `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
 - Streams send a keepalive while no token has arrived for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. A long cold prefill no longer looks idle to client or proxy timeouts.
 - A cancelled request (Esc, disconnect, timeout) keeps its cached prefix (`DS41_PREFIX_CANCEL_PARK`), and a checkpoint hit no longer takes the parked conversation away from other requests (`DS41_PREFIX_SHARE`).
-- Requests that arrive together with a shared uncached prefix of at least 8,192 tokens prefill it once (`DS41_PREFIX_INFLIGHT_SHARE`): the first one computes it, the others wait and resume from it while it keeps running. The engine logs `prefix_inflight hold` for a waiting request, then `prefix_resume ... live=1 held_ms=...` when it resumes, or `prefix_inflight release` when it has to prefill cold. `/metrics` counts the final outcome, but the usage fields of a request that waited report 0 reused tokens, because they are filled in at admission.
+- Requests that arrive together with a shared uncached prefix of at least 8,192 tokens prefill it once (`DS41_PREFIX_INFLIGHT_SHARE`): the first one computes it, the others wait and resume from it while it keeps running. The engine logs `prefix_inflight hold` for a waiting request, then `prefix_resume ... live=1 held_ms=...` when it resumes, or `prefix_inflight release` when it has to prefill cold. `/metrics` counts the final outcome, but the usage fields of a request that waited report 0 reused tokens, because they are filled in at admission. The same holds for the conversations that wait for a shared beginning with `DS41_PREFIX_SPLIT=1`.
 - Any change at the head of the prompt is a full miss: another reasoning-effort bucket, thinking on/off, or a changed tool list (tools render into the system block). The prompt text decides the model's output, so the server does not rewrite it to improve caching.
 - Images (Native Vision, on by default): text and image requests reuse each other's prefix, up to the first image that differs. See [vision.md](vision.md#prefix-reuse-and-feature-cache).
 - The previous answer is normally prefilled again on the next turn: clients send back trimmed or re-rendered text that does not tokenize to the generated tokens, so the match ends at the previous prompt end.
@@ -389,10 +398,11 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | :--- | :--- |
 | `developer` role | Same as `system` at that position |
 | `tool_choice: "none"` | Tools are left out. Reasoning of earlier turns is then dropped, as for any request without tools |
+| No tools, or `tool_choice: "none"`, and the model still writes a tool call | The call is dropped: it is neither a tool call nor text in the reply, so a reply that was only a call has empty content |
 | `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
-| `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced |
+| `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced: no token mask is built for tools, with any `tool_choice` and with any value of `DS41_JSON_SCHEMA`. So a reply can come without a call, or with arguments that do not fit the tool's schema, and the client has to check them. The engine decodes such a request like any other |
 | Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
-| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. The official format also takes `response_format` as a field of a system message, which is supported |
+| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. Such a request takes its whole batch out of the captured CUDA graph, so it also slows down normal chats in the same step ([details](tuning.md#server-api)). The official format also takes `response_format` as a field of a system message, which is supported |
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
 | Anthropic `redacted_thinking`, `is_error` | Dropped |
@@ -408,6 +418,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | :--- | :--- |
 | `POST /v1/completions` | OpenAI text completion of a raw `prompt` (string or token IDs), streaming and not. `n` and `best_of` must be `1` |
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
+| `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
 | `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
 | `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |
@@ -518,7 +529,7 @@ done
 ```
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
-- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'` (`-tp3` with three Sparks). The current engine still logs this v0.6 name, so it does not mean an old build is running.
+- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'` (`-tp3`, `-tp2` or `-tp1` with fewer Sparks). The current engine still logs this v0.6 name, so it does not mean an old build is running.
 - Check for the `kv_tokens` and `slots` of your config (`20971520` and `64` in the four-Spark example), `kv_packed_only=1`, `cert_int8=0ulp-g16` (`0ulp-on` with `DS41_LMHEAD_G16=0`) and the intended speculative depth. Compare the startup agreement values of all ranks. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
@@ -537,6 +548,33 @@ All ranks process the same sequences, so count the aggregate KV pool once. Use t
 Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Every address in `DS41_PEERS` must be reachable from every node.
 
 The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional cache dropping (`drop_caches=3`) and memory compaction (`compact_memory=1`) before launch so more contiguous 2 MiB GPU blocks are available on long-uptime nodes. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
+
+### Long pauses
+
+The GPU driver asks Linux for memory in pages of 2&nbsp;MiB. After days of use, free memory can be cut into smaller pieces. Linux then has to compact memory for every such page, which takes from a tenth of a second to several seconds, and answers and prompts pause meanwhile. `MemAvailable` looks normal. Two signs show it: `sudo journalctl -k | grep NV_ERR_NO_MEMORY` lists many lines from the time of the pause, and lines with `grow +` in the log of the engine end with thousands of `ms` instead of a few.
+
+The server sets aside the pages that it needs later (`DS41_TP2_HOLD_MIB` in [tuning.md](tuning.md)), so on one or two Sparks with little of such memory the start takes a few seconds longer instead of the first long prompts. When a prompt needs more context memory and a Spark cannot get it within 5&nbsp;s, all Sparks take the step back, and the server tries once more, now only for what the prompt needs. Other answers wait during these two tries, about 10&nbsp;s together and at worst about 17 to 20&nbsp;s (calculated, with the slowest page seen so far at the end of each), and a client that disconnects meanwhile is only noticed afterwards. If the second try fails too, the context memory does not grow for 30&nbsp;s. Running answers go on in that time, and prompts that fit into the memory that is already there are served as usual. For a longer one the server drops idle conversations from its prefix cache. If that is not enough, this one request gets HTTP 503 (529 on `/v1/messages`) with the text `try again in a minute`. After the 30&nbsp;s the server tries to grow again; it does not need a restart for that. An image on one or two Sparks can need the two tries twice. In the log these tries have the word `REJECTED` and 5000&nbsp;`ms` or more, followed by a line with `free memory may be in small pieces`. If they come back often, restart as described below. Three and four Sparks have much more free memory, so this should be rare there.
+
+If pauses remain, stop the server and run this on every node before the next start:
+
+```bash
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches; echo 1 | sudo tee /proc/sys/vm/compact_memory
+```
+
+The launcher does the same before each start if `sudo` works without a password for the user on that node, and otherwise skips it. Compaction cannot move every piece. If it does not help, restart the node. Three and four Sparks have much more free memory and rarely need this.
+
+### After an error that stops the engine
+
+If a drive, the network between the Sparks or the GPU fails during a step, the engine does not guess: the running requests get HTTP 500 (`engine step failed`), and from then on every request is refused at once (`engine submit failed`). `GET /health` answers 503 with `{"status":"faulted"}`. The server process on the first node stays, so that its log and `/health` can be read, but it does not recover by itself. The first line with `FATAL` in the log of each node names the cause.
+
+Stop the server on all nodes and start it again:
+
+```bash
+scripts/cluster_stop.sh --config cluster.conf
+scripts/cluster_start.sh --config cluster.conf
+```
+
+`cluster_start.sh` alone refuses with `already running`. If the error comes back, check the drive or the cable that the log names before you go on.
 
 ## Qualify and measure
 

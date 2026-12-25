@@ -2656,15 +2656,16 @@ __global__ void dspark_reduce4_argmax_pack_kernel(
     int pack_offset,
     ds41::engram_dpf::DsparkStreamMailbox* mb = nullptr
 ) {
-    static_assert(W == 4 || W == 3);
+    static_assert(W == 4 || W == 3 || W == 2);
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc || threadIdx.x != 0) return;
 
     const DsparkStepOut p0 = gathered_4xbc[0 * bc + bi];
     const DsparkStepOut p1 = gathered_4xbc[1 * bc + bi];
-    const DsparkStepOut p2 = gathered_4xbc[2 * bc + bi];
-    DsparkStepOut p3;
-    if constexpr (W == 4) p3 = gathered_4xbc[3 * bc + bi]; // three ranks never write this row
+    DsparkStepOut p2{};
+    if constexpr (W >= 3) p2 = gathered_4xbc[2 * bc + bi]; // two ranks never write row 2
+    DsparkStepOut p3{};
+    if constexpr (W == 4) p3 = gathered_4xbc[3 * bc + bi]; // two/three ranks never write row 3
 
     double  best_s  = p0.score;
     int32_t best_id = p0.token_id;
@@ -2672,9 +2673,11 @@ __global__ void dspark_reduce4_argmax_pack_kernel(
         best_s  = p1.score;
         best_id = p1.token_id;
     }
-    if (p2.score > best_s || (p2.score == best_s && p2.token_id < best_id)) {
-        best_s  = p2.score;
-        best_id = p2.token_id;
+    if constexpr (W >= 3) {
+        if (p2.score > best_s || (p2.score == best_s && p2.token_id < best_id)) {
+            best_s  = p2.score;
+            best_id = p2.token_id;
+        }
     }
     if constexpr (W == 4) {
         if (p3.score > best_s || (p3.score == best_s && p3.token_id < best_id)) {

@@ -130,7 +130,10 @@ void test_comp_kv_356b_local_pair_exact() {
     CHECK(can_use_local_pair_comp_kv(true, 3, 2, 12, int(ds41::tp::sp_stride(12, 3)), slots.data(), pos.data(), false, false));
     CHECK(!can_use_local_pair_comp_kv(true, 3, 2, 11, int(ds41::tp::sp_stride(11, 3)), slots.data(), pos.data(), false, false));
     CHECK(!can_use_local_pair_comp_kv_any_m(true, 3, 2, 12, 4, slots.data(), pos.data(), false, false)); // four ranks only
-    CHECK(!can_use_local_pair_comp_kv(true, 2, 2, 12, 6, slots.data(), pos.data(), false, false));
+    // Two ranks: the stride is always even, so every even chunk is eligible (12 rows: 6 + 6).
+    CHECK(can_use_local_pair_comp_kv(true, 2, 2, 12, int(ds41::tp::sp_stride(12, 2)), slots.data(), pos.data(), false, false));
+    CHECK(!can_use_local_pair_comp_kv(true, 2, 2, 11, int(ds41::tp::sp_stride(11, 2)), slots.data(), pos.data(), false, false));
+    CHECK(!can_use_local_pair_comp_kv(true, 1, 2, 12, 12, slots.data(), pos.data(), false, false));
     // Reject ratio == 1 (L20)
     for (int i = 0; i < 16; ++i) pos[i] = 100 + i;
     CHECK(!can_use_local_pair_comp_kv(true, 4, 1, 16, 4, slots.data(), pos.data(), false, false));
@@ -250,8 +253,10 @@ void test_cqsp64_layout_and_memory_accounting() {
     CHECK(cqsp64_scratch_fits(2048, 2048, 16384, 4));
     CHECK(cqsp64_scratch_fits(1024, 1024, 4096, 4));
     CHECK(!cqsp64_scratch_fits(4097, 4097, 16384, 4)); // exceeds max_M * 16 heads
-    CHECK(!cqsp64_scratch_fits(1024, 1024, 4096, 1));  // needs three or four ranks
-    CHECK(!cqsp64_scratch_fits(1024, 1024, 4096, 2));
+    CHECK(!cqsp64_scratch_fits(1024, 1024, 4096, 1));  // needs two, three, or four ranks
+    CHECK(cqsp64_scratch_fits(1024, 1024, 4096, 2));
+    CHECK(cqsp64_scratch_fits(2048, 2048, 4096, 2));
+    CHECK(!cqsp64_scratch_fits(2049, 2049, 4096, 2));
     // Three ranks hold a third of the rows, and buffers for 24 heads: 5462 rows need 32768 columns, 6144 fit.
     for (int m : {4096, 8192, 16384}) {
         const int s = static_cast<int>(ds41::tp::sp_stride(m, 3));
@@ -262,7 +267,7 @@ void test_cqsp64_layout_and_memory_accounting() {
     // The cyclic tail of three ranks (DS41_TP3_CYCLIC3_CED): its longest pass has 2541 rows, 848 per rank.
     for (int m : {4096, 8192, 16384}) CHECK(dec_cqsp64_scratch_fits(2541, 848, 847, m, 3) && dec_cqsp64_scratch_fits(382, 128, 128, m, 3));
     CHECK(!dec_cqsp64_scratch_fits(4096, 1537, 1537, 4096, 3)); // 1536 rows of 32768 columns fill 4096 x 24 heads
-    CHECK(!dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 1) && !dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 2));
+    CHECK(!dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 1) && dec_cqsp64_scratch_fits(1024, 512, 512, 4096, 2));
 
     // Memory accounting:
     // Case A: Unsharded rank*.ds41 (default pack_model_1214.py) -> 0 extra RAM!

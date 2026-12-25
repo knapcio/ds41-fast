@@ -2196,7 +2196,9 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
         if constexpr (W != 4) {
             r_ptr[sr]                                   = reinterpret_cast<const __nv_bfloat16*>(tx_p);
             r_ptr[ds41::comm::ring_peer_rank(sr, 0, W)] = reinterpret_cast<const __nv_bfloat16*>(rx0_p);
-            r_ptr[ds41::comm::ring_peer_rank(sr, 1, W)] = reinterpret_cast<const __nv_bfloat16*>(rx1_p);
+            if constexpr (W >= 3) {
+                r_ptr[ds41::comm::ring_peer_rank(sr, 1, W)] = reinterpret_cast<const __nv_bfloat16*>(rx1_p);
+            }
             return true;
         }
         r_ptr[sr]                                = reinterpret_cast<const __nv_bfloat16*>(tx_p);
@@ -3531,6 +3533,7 @@ inline cudaError_t launch_fused_qkv_post_norms_p12(
     const auto pick = [&](auto ranks) {
         return reg ? run(std::true_type{}, ranks) : run(std::false_type{}, ranks);
     };
+    if (world == 2) return pick(std::integral_constant<int, 2>{});
     return world == 3 ? pick(std::integral_constant<int, 3>{}) : pick(std::integral_constant<int, 4>{});
 }
 

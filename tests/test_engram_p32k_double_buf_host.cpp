@@ -17,6 +17,7 @@
 #include "ds41_engram_p32k_double_buf.hpp"
 #include "ds41_host_worker_pool.hpp"
 #include "ds41_prefill_paired_32k.hpp"
+#include "ds41_tp1_layer_major.hpp"
 
 #include <array>
 #include <atomic>
@@ -43,6 +44,74 @@ using namespace ds41::engram_p32k_dbuf;
             std::exit(1);                                                      \
         }                                                                      \
     } while (0)
+
+// Allocates what the pre-touch of the store allocates for both layers and counts it.
+struct Allocated {
+    size_t pinned = 0u, all = 0u;
+};
+Allocated allocate(const StartupBufsInput& in) {
+    Allocated a{};
+    for (int li = 0; li < 2; ++li) {
+        const StartupBufs b = startup_bufs(in);
+        std::vector<std::vector<uint8_t>> held;
+        for (const size_t n : {b.raw, b.bf16, b.c1_raw, b.c1_bf16}) a.pinned += held.emplace_back(n).size();
+        for (const auto& h : held) a.all += h.size();
+        for (const size_t n : {b.raw_rows, b.c1_raw_rows}) a.all += held.emplace_back(n).size();
+    }
+    return a;
+}
+
+// The store's own input for a chunk of 1,024 rows or more, with every other Engram switch at its default.
+StartupBufsInput store_input(int world, const char* ahead, bool fit, int chunk = 16384) {
+    StartupBufsInput in{};
+    in.max_prefill_chunk = chunk;
+    in.world_size   = world;
+    in.padded_rows  = static_cast<size_t>(chunk);
+    in.compact_rows = 1024u;
+    in.gpu_dequant  = in.direct = in.double_buf = true;
+    in.own_rows     = ds41::tp1_lm::engram_own_rows(ds41::tp1_lm::engram_ahead(ahead), world == 1, true, true, chunk, 1024);
+    in.sparse       = in.own_rows || world > 1;
+    in.fit          = fit && ds41::tp::uses_nvme_offload(world);
+    return in;
+}
+
+// The slot budget may only count on memory that DS41_SCRATCH_FIT really leaves free.
+void test_startup_buffers() {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    // Fused decode rows and the synchronous fallback, which the startup line counts too.
+    constexpr size_t kFixed = (2u * 96u + 256u) * 24u * 256u * 2u;
+    const auto line = [&](int world, const char* ahead, bool fit) {
+        return static_cast<int>((static_cast<double>(allocate(store_input(world, ahead, fit)).pinned + kFixed)) / kMiB * 10.0 + 0.5);
+    };
+    // engram_pf of live servers: 401.6 MiB on one node with either value of the switch, 203.2 MiB on two nodes before it.
+    CHECK(line(1, nullptr, false) == 4016 && line(1, "0", true) == 4016, "one node: %d", line(1, "0", true));
+    CHECK(line(2, nullptr, false) == 2033, "two nodes: %d", line(2, nullptr, false));
+
+    for (int world = 1; world <= 4; ++world) {
+        for (const char* ahead : {"0", "1", "2"}) {
+            for (const int chunk : {1024, 2048, 8192, 12288, 16384}) {
+                const auto before = allocate(store_input(world, ahead, false, chunk));
+                const auto now    = allocate(store_input(world, ahead, true, chunk));
+                const size_t spare = 2u * startup_spare_bytes(store_input(world, ahead, true, chunk));
+                CHECK(now.all + spare == before.all, "world %d ahead %s chunk %d: %zu + %zu != %zu",
+                      world, ahead, chunk, now.all, spare, before.all);
+                CHECK(startup_spare_bytes(store_input(world, ahead, false, chunk)) == 0u, "switch off, nothing is spare");
+            }
+        }
+    }
+    const auto spare_mib = [](int world, const char* ahead) {
+        return static_cast<int>(2u * startup_spare_bytes(store_input(world, ahead, true)) >> 20);
+    };
+    // One node has a second set only when the GPU decodes the rows of a chunk.
+    CHECK(spare_mib(1, nullptr) == 0 && spare_mib(1, "0") == 0, "one node, default: %d", spare_mib(1, "0"));
+    CHECK(spare_mib(1, "1") == 396 && spare_mib(1, "2") == 396, "one node, read ahead: %d", spare_mib(1, "2"));
+    CHECK(spare_mib(2, nullptr) == 297 && spare_mib(2, "2") == 297, "two nodes: %d", spare_mib(2, nullptr));
+    CHECK(spare_mib(3, nullptr) == 0 && spare_mib(4, nullptr) == 0, "nothing is spare without offload");
+    // A second set that is switched off is not spare a second time.
+    auto in = store_input(2, nullptr, true);
+    in.double_buf = false;
+    CHECK((2u * startup_spare_bytes(in) >> 20) == 99u, "two nodes without the double buffer");
+}
 
 void test_env_digest_and_budget() {
     CHECK(parse_env(nullptr), "default DS41_ENGRAM_P32K_DOUBLE_BUF must be ON");
@@ -507,6 +576,32 @@ void test_host_worker_pool_concurrent_callers() {
                 kRounds);
 }
 
+// One worker cannot be started: the caller hears of it, no thread is left behind, and the next call starts all of them.
+void test_host_worker_pool_partial_start() {
+    ds41::HostWorkerPool pool{4};
+    const auto start_fails = [&pool] {
+        try {
+            pool.parallel_for(4u, 1u, [](size_t, size_t) {});
+        } catch (const std::system_error&) {
+            return true;
+        }
+        return false;
+    };
+    for (const int wid : {1, 3}) {
+        pool.fail_next_start(wid);
+        CHECK(start_fails(), "worker %d started", wid);
+        for (int again = 0; again < 100; ++again) {
+            std::atomic<size_t> sum{0u};
+            pool.parallel_for(1000u, 1u, [&](size_t s, size_t e) { for (size_t i = s; i < e; ++i) sum.fetch_add(i); });
+            CHECK(sum.load() == 499500u, "sum %zu after a failed start of worker %d", sum.load(), wid);
+        }
+        pool.stop();
+    }
+    pool.fail_next_start(2);
+    CHECK(start_fails(), "worker 2 started"); // and the destructor finds no thread
+    std::printf("[PASS] test_host_worker_pool_partial_start\n");
+}
+
 // Regression test verifying that giving main-thread `bg=0` RoCE `on_rx` its own `engram_rx_pool_`
 // prevents C0_L1 RoCE scatter from stalling behind C1_L1's multi-ring NVMe read on `engram_pool_l1_`.
 void test_disjoint_rx_pool_no_stall_behind_read_rings() {
@@ -550,9 +645,11 @@ void test_disjoint_rx_pool_no_stall_behind_read_rings() {
 int main() {
     std::printf("=== Paired-32K Double-Buffered Engram Prefetch Host Verification ===\n");
     test_env_digest_and_budget();
+    test_startup_buffers();
     test_schedule_verifier();
     test_live_2worker_protocol();
     test_host_worker_pool_concurrent_callers();
+    test_host_worker_pool_partial_start();
     test_disjoint_rx_pool_no_stall_behind_read_rings();
     std::printf("ALL PAIRED-32K DOUBLE-BUFFERED ENGRAM HOST TESTS PASSED!\n");
     return 0;

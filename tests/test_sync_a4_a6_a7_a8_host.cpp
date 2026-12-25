@@ -65,6 +65,17 @@ void test_env_opt_in_defaults() {
     CHECK(!ds41::vision_roce::env_vision_roce_bcast());
 }
 
+// The vote behind a decode step of two ranks runs while the GPU seeds DSpark or drafts.
+void test_vote_drains_ring() {
+    using ds41::sync_opt::vote_drains_ring;
+    for (bool sparknet : {false, true})
+        for (bool direct_mr : {false, true}) {
+            CHECK(vote_drains_ring(false, sparknet, direct_mr)); // every other vote, as before
+            // Without either, the vote and the ring share queue pairs.
+            CHECK(vote_drains_ring(true, sparknet, direct_mr) == (!sparknet && !direct_mr));
+        }
+}
+
 void test_a6_overlap_autoseed_predicate() {
     using ds41::sync_opt::should_overlap_auto_seed;
 
@@ -536,6 +547,7 @@ void test_decode_blocking_sync_opt_in() {
 int main() {
     test_env_opt_in_defaults();
     test_decode_blocking_sync_opt_in();
+    test_vote_drains_ring();
     test_a6_overlap_autoseed_predicate();
     test_a6_startup_agreement();
     test_a7_async_ckpt_layout_and_fsm();

@@ -87,6 +87,19 @@ l2pf_windows::Span Ds41Tp4Runtime::qtail_rest_span(const LayerWeights& lw, int M
                                        static_cast<int>(r.size()), SIZE_MAX);
 }
 
+// DS41_PREFIX_DIGEST=1 (test only): records the largest spread of the block scales inside one packed query of a prefill
+// chunk. No kernel: it waits for the stream and copies the queries to the host, before other phases reuse the buffer.
+void Ds41Tp4Runtime::note_index_queries(int rows) {
+    if (query_spread_ < 0 || !forward_is_prefill_ || rows <= 0) return;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream_, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) return;
+    std::vector<ds41::longctx::PackedIndexQuery> queries(static_cast<size_t>(rows));
+    if (cudaStreamSynchronize(stream_) != cudaSuccess ||
+        cudaMemcpy(queries.data(), d_iq_packed_, queries.size() * sizeof(queries[0]), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    for (const auto& q : queries)
+        for (int h = 0; h < kIndexHeads; ++h) query_spread_ = std::max(query_spread_, kv_layout::index_scale_spread(q, h));
+}
+
 bool Ds41Tp4Runtime::run_attention_sublayer(
     int layer_id,
     const int32_t* h_slot_ids,
@@ -355,9 +368,22 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         ds41::prefill_cqsp64::dec_cqsp64_scratch_fits(M, M_sp_stride, M_sp_q, cqsp64_max_m_alloc, W) &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
     const bool use_any_cqsp64 = use_enc_cqsp64 || use_dec_cqsp64;
-    // Persistent projections (DS41_PREFILL_DENSE_PERSIST), block-SP and Cyclic-4 prefill only.
+    // The same attention on one rank, without an exchange. Its two extra inputs are in d_o_mid_local_, which nothing else
+    // uses before wo_a: [M, 512] pool rows of the top-k, then the [M, 528 B] window keys.
+    const bool one_rank_cqsp64 =
+        !sp_active && env_enc_cqsp64() && p13d_on && kv_pool_.d_win_ring() != nullptr &&
+        ds41::prefill_cqsp64::one_rank_token_owner(H_local, layer_id, M, M_q, eff_inline_win_p0,
+                                                   static_cast<size_t>(o_mid_local_dim) * sizeof(__nv_bfloat16)) &&
+        (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
+    int32_t* const one_rank_topk = reinterpret_cast<int32_t*>(d_o_mid_local_);
+    uint8_t* const one_rank_kv   = reinterpret_cast<uint8_t*>(d_o_mid_local_) +
+                                   static_cast<size_t>(M) * ds41::prefill_cqsp64::kOneRankTopkRowBytes;
+    bool one_rank_kv_ready = false; // the q path below has written the window keys
+    // Persistent projections (DS41_PREFILL_DENSE_PERSIST): split prefill, and with one or two ranks also a chunk that
+    // every rank runs whole. Decode has too few rows for them.
     namespace dense_p = ds41::prefill_dense_p;
-    const dense_p::Ctx dense = sp_active ? dense_p::make_ctx(d_pp_dense_ctr_, sm_count_) : dense_p::Ctx{};
+    const dense_p::Ctx dense = sp_active || dense_p::whole_chunks(W)
+        ? dense_p::make_ctx(d_pp_dense_ctr_, sm_count_, W) : dense_p::Ctx{};
     bool rope_in_flash = false;   // q left wq_b without its RoPE
     const size_t kv_contig_aligned_bytes =
         ((static_cast<size_t>(M) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes) + 15u) & ~size_t(15u);
@@ -414,6 +440,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             }
             if (!check_cuda(cudaPeekAtLastError(), "run_attention_sublayer sp q_norm_quant", err_out)) return false;
         }
+        tp2_trace_stage(PfStage::QkvA, layer_id);
         uint8_t* qr_fp8_sp = d_act_fp8_ + sp_ro * kQLoraRank;
         uint8_t* qr_sc_sp  = d_act_scale_ + sp_ro * (kQLoraRank / 32);
         if (use_any_cqsp64) {
@@ -516,6 +543,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                 }
             }
+            tp2_trace_stage(PfStage::WqB, layer_id); // computing only: the wait for the KV exchange follows
             if (overlap_kv_ag) {
                 if (!check_cuda(cudaStreamWaitEvent(stream_, pp_ev_kv_done_, 0), "sb cq kv_ag stream wait", err_out)) {
                     return false;
@@ -1105,15 +1133,26 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (p13d_qkv_nonsp_ok) {
-            if (!check_cuda(ds41::prefill_attn_opt::launch_prefill_wq_a_wkv_fused(
+            if (dense_p::try_wq_a_wkv(
+                    dense, d_act_fp8_, d_act_scale_, lw.wq_a.weight, lw.wq_a.scale, d_qr_, kQLoraRank,
+                    lw.wkv.weight, lw.wkv.scale, d_kv_win_cur_, kHeadDim, M, kHiddenSize, stream_)) {
+            } else if (!check_cuda(ds41::prefill_attn_opt::launch_prefill_wq_a_wkv_fused(
                     d_act_fp8_, d_act_scale_,
                     lw.wq_a.weight, lw.wq_a.scale, d_qr_, kQLoraRank,
                     lw.wkv.weight, lw.wkv.scale, d_kv_win_cur_, kHeadDim,
                     M, kHiddenSize, stream_), "launch_prefill_wq_a_wkv_fused", err_out)) {
                 return false;
             }
-            rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
-                d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
+            if (one_rank_cqsp64) {
+                // The same norm, RoPE and rounding. d_kv_win_cur_ gets the same bits, for the ring commit.
+                ds41::prefill_cqsp64::rt_kv_win_norm_rope_mxfp8_emit_kernel<<<M, 256, 0, stream_>>>(
+                    d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32,
+                    one_rank_kv, /*out_bf16=*/d_kv_win_cur_, M, kRmsNormEps);
+                one_rank_kv_ready = true;
+            } else {
+                rt_kv_win_norm_rope_fp8qdq_kernel<<<M, 256, 0, stream_>>>(
+                    d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
+            }
         } else {
             // Sliding-window KV runs on ALL M = W_in(L) rows (needed by SWA-128 & win_ring commit!)
             if (!check_cuda(launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.wkv, d_kv_win_cur_, true,
@@ -1153,8 +1192,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
 
         // Fused q_norm + block-32 MXFP8 quant on d_qr_ (reused by wq_b & idx_wq_b; 1 launch instead of 2!)
-        rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M_q, 256, 0, stream_>>>(
-            d_qr_, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_q, kQLoraRank, kRmsNormEps);
+        if (dense_p::norms_ok(dense, M_q, {d_qr_, lw.q_norm.data})) { // writes no BF16, which nobody reads
+            dense_p::launch_q_norm(d_qr_, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_q, kRmsNormEps, stream_);
+        } else {
+            rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<<<M_q, 256, 0, stream_>>>(
+                d_qr_, lw.q_norm.data, lw.q_norm.dtype, d_act_fp8_, d_act_scale_, M_q, kQLoraRank, kRmsNormEps);
+        }
         const int wqb_row_off = tp_shard.wq_b_off(lw.attn_sharded_in_pack);
         const bool p13d_wqb_ok =
             use_p13d_gemm(M_q, M) &&
@@ -1162,7 +1205,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             (lw.wq_b.cols == kQLoraRank) && ((wqb_row_off & 31) == 0) &&
             ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.wq_b.scale)) & 1u) == 0u);
-        if (p13d_wqb_ok) {
+        rope_in_flash = p13d_wqb_ok &&
+            dense_p::try_wq_b_no_rope(dense, d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
+                                      M_q, H_local * kHeadDim, kQLoraRank, wqb_row_off, stream_);
+        if (rope_in_flash) {
+        } else if (p13d_wqb_ok) {
             if (!check_cuda(ds41::prefill_attn_opt::launch_prefill_wq_b_rope_fused(
                     d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
                     d_pos_q, freqs32, M_q, H_local * kHeadDim, kQLoraRank, wqb_row_off, stream_),
@@ -1190,6 +1237,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             d_stage_stamps_ + p38a::offset(layer_id, p38a::QPath), q_path);
     } else stamp_decode(p36a::offset(layer_id, p36a::AttnKvIdxFlash));
     if (op_prof_) prof_end(op_prof_->attn_qkv_ms);
+    tp2_trace_stage(PfStage::QkvPath, layer_id);
     // DS41_MHC_SIDE_STREAM=1/2: the q path is done; fork this layer's deferred
     // attention mHC projection so it overlaps the (DRAM-light) attention core.
     if (mhc_core_fork_task_ != nullptr) {
@@ -1211,27 +1259,65 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         return false;
     }
     if (ratio > 0 && src_idx >= 0) {
-        if (is_kv_source_layer(layer_id) && layer_id != 20 && !kv_source_already_written) {
-            if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
-                return false;
-            }
-        }
-
-        if (is_index_source_layer(layer_id)) {
-            prof_start();
-            int max_pos_idx = 0;
+        const bool is_idx_layer_cur = is_index_source_layer(layer_id);
+        int max_pos_idx = 0;
+        int max_pos_q   = 0;
+        int max_c_len   = 0;
+        int max_c_len_q = 0;
+        bool short_ctx_skip_q = false;
+        bool short_ctx_skip_m = false;
+        bool omit_idx_wqb_l2pf = true;
+        if (is_idx_layer_cur) {
             for (int m = 0; m < M; ++m) {
                 max_pos_idx = std::max(max_pos_idx, h_positions[m]);
             }
-            const int max_c_len = (max_pos_idx + 1) / ratio;
-            int max_pos_q = max_pos_idx;
+            max_c_len = (max_pos_idx + 1) / ratio;
+            max_pos_q = max_pos_idx;
             if ((!sp_active || sp_cyclic4) && M_q != M) {
                 max_pos_q = 0;
                 for (int m = 0; m < M_q; ++m) {
                     max_pos_q = std::max(max_pos_q, h_pos_q[m]);
                 }
             }
-            const int max_c_len_q = (max_pos_q + 1) / ratio;
+            max_c_len_q = (max_pos_q + 1) / ratio;
+            // Stage B W4 (MiaAI-Lab 0050/0112, Apache-2.0): exact `n_vis <= kIndexTopK` DSA bypass
+            // (`rt_dsv41_iota_vis_kernel`, writing `sel[j] = (j < n_vis) ? j : -1`) and `idx_wq_b` L2PF omission.
+            short_ctx_skip_q = dsa_w4::dsa_short_ctx_skip_eligible(max_c_len_q, kIndexTopK);
+            short_ctx_skip_m = dsa_w4::dsa_short_ctx_skip_eligible(max_c_len, kIndexTopK);
+            omit_idx_wqb_l2pf = dsa_w4::dsa_should_omit_idx_wqb_l2pf(
+                /*is_idx_layer=*/true, env_decode_short_idx_skip(), max_c_len_q, kIndexTopK);
+        }
+
+        // Stage B W4 (MiaAI-Lab 0112): prefetch `idx_wq_b` during KV source write ONLY when
+        // short-context DSA skip is NOT active (`!omit_idx_wqb_l2pf`); omitted completely when skipped!
+        // One and two nodes only: its join before the indexer is not timed on three and four.
+        SideStreamEventJoinGuard idx_wqb_l2pf_join_guard(
+            stream_, s_aux_, ev_l2pf_trigger_, ev_aux_idle_, &aux_stream_used_);
+        const bool run_kv_src_write_here =
+            is_kv_source_layer(layer_id) && layer_id != 20 && !kv_source_already_written;
+        if (tp_policy_.nvme_offload && run_kv_src_write_here && is_idx_layer_cur && !omit_idx_wqb_l2pf &&
+            !force_prefill_kernels && !sp_active && M_q > 0 && M_q <= 16 &&
+            env_l2pf() && s_aux_ != nullptr && ev_l2pf_trigger_ != nullptr &&
+            ev_aux_idle_ != nullptr && lw.idx_wq_b.valid()) {
+            const size_t idx_wqb_bytes = std::min<size_t>(
+                static_cast<size_t>(lw.idx_wq_b.rows) * lw.idx_wq_b.cols, 2ULL * 1024 * 1024);
+            if (idx_wqb_bytes > 0u && idx_wqb_l2pf_join_guard.fork()) {
+                rt_l2_prefetch_paced_kernel<<<1, 32, 0, s_aux_>>>(lw.idx_wq_b.weight, idx_wqb_bytes, 16u);
+            }
+        }
+
+        if (run_kv_src_write_here) {
+            if (!run_kv_source_write(layer_id, h_slot_ids, h_positions, M, sp_active ? d_x_norm_ : d_x_in, err_out, sp_active)) {
+                return false;
+            }
+        }
+        if (!idx_wqb_l2pf_join_guard.join()) {
+            if (err_out) *err_out = "idx_wq_b l2pf side join failed";
+            return false;
+        }
+
+        if (is_idx_layer_cur) {
+            prof_start();
             const bool use_longctx = env_longctx_opt() && (kv_pool_.d_idx_k_packed_pool() != nullptr) && (d_iq_packed_ != nullptr);
             auto make_lctx_ws = [&]() noexcept -> ds41::longctx::LctxDecodeIndexerWorkspace {
                 ds41::longctx::LctxDecodeIndexerWorkspace ws{};
@@ -1251,10 +1337,25 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 use_dec_cqsp64 &&
                 ((c4_dec_cqsp64_local_idx_mask_ & (1ULL << layer_id)) != 0u) &&
                 (layer_id != kCandidateSourceLayer || max_c_len_q <= ds41::longctx::cand::max_keys || c4_dec_cqsp64_local_cand_ok_);
-            if (sp_active && sp_cyclic4 && max_c_len_q <= kIndexTopK) {
+            auto try_launch_idx_q8 = [&](const int32_t* q_slots, const int32_t* q_pos,
+                                         int32_t* q_topk, int32_t* q_topk_n,
+                                         int32_t* q_cblk, int32_t* q_ccnt, int rows) -> bool {
+                if (!idx_q8_smem_ok_ ||
+                    !dsa_w4::should_use_indexer_q8(rows, /*all_same_slot=*/true, /*is_full_scan=*/true,
+                                                   dsa_w4::env_indexer_q8_enabled())) {
+                    return false;
+                }
+                rt_csa2_indexer_q8_tc_kernel<<<(rows + 7) / 8, 256, kIndexerQ8DynSmemBytes, stream_>>>(
+                    d_iq_, d_iw_, q_slots, q_pos,
+                    kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),
+                    q_topk, q_topk_n, q_cblk, q_ccnt,
+                    rows, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot());
+                return true;
+            };
+            if (sp_active && sp_cyclic4 && short_ctx_skip_q) {
                 if (use_dec_cqsp64 && dec_cqsp64_local_idx) {
                     if (M_sp_q > 0) {
-                        rt_csa2_indexer_fast_small_ctx_kernel<<<M_sp_q, 256, 0, stream_>>>(
+                        rt_dsv41_iota_vis_kernel<<<M_sp_q, 256, 0, stream_>>>(
                             d_c4_pos_sp_ + delta_sp_r, d_topk_q, d_topk_n_q, d_cand_cnt_q, M_sp_q, layer_id, ratio);
                     }
                     c4_local_topk_ptr_       = d_topk_q;
@@ -1270,7 +1371,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         c4_local_cand_valid_   = true;
                     }
                 } else {
-                    rt_csa2_indexer_fast_small_ctx_kernel<<<M_q, 256, 0, stream_>>>(
+                    rt_dsv41_iota_vis_kernel<<<M_q, 256, 0, stream_>>>(
                         d_pos_q, d_topk_q, d_topk_n_q, d_cand_cnt_q, M_q, layer_id, ratio);
                     if (use_dec_cqsp64) {
                         // Also fill rank R's local M_sp_q topk for downstream CQSP-64 layers.
@@ -1286,7 +1387,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         int32_t* l36_tkn  = use_ded_c4_tk ? d_c4_local_topk_n_ : (l36_tk + static_cast<size_t>(M_sp_q_stride) * kIndexTopK);
                         int32_t* l36_ccnt = use_ded_c4_tk ? reinterpret_cast<int32_t*>(kv_mxfp8_c4_ag) : (l36_tkn + static_cast<size_t>(M_sp_q_stride));
                         if (M_sp_q > 0) {
-                            rt_csa2_indexer_fast_small_ctx_kernel<<<M_sp_q, 256, 0, stream_>>>(
+                            rt_dsv41_iota_vis_kernel<<<M_sp_q, 256, 0, stream_>>>(
                                 d_c4_pos_sp_ + delta_sp_r, l36_tk, l36_tkn, l36_ccnt, M_sp_q, layer_id, ratio);
                         }
                         c4_local_topk_ptr_       = l36_tk;
@@ -1296,14 +1397,15 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         c4_local_topk_src_layer_ = layer_id;
                     }
                 }
-            } else if (sp_active && !sp_cyclic4 && max_c_len <= kIndexTopK) {
-                // Fast exact local fill when all rows have c_len <= 512 (ZERO indexer GEMMs, ZERO RoCE!)
-                rt_csa2_indexer_fast_small_ctx_kernel<<<M, 256, 0, stream_>>>(
+            } else if (sp_active && !sp_cyclic4 && short_ctx_skip_m) {
+                // Fast exact local fill when all rows have c_len <= kIndexTopK (ZERO indexer GEMMs, ZERO RoCE!)
+                rt_dsv41_iota_vis_kernel<<<M, 256, 0, stream_>>>(
                     d_positions_, d_comp_topk_, d_comp_topk_n_, d_cand_count_, M, layer_id, ratio);
-            } else if (!sp_active && M_q > 0 && env_decode_short_idx_skip() && max_c_len_q <= kIndexTopK) {
-                // Pass 12B (audit A5): 0-ULP exact short-context indexer skip in ordinary decode/prefill
-                // when every query row has c_len <= 512 (skips idx_wq_b, RoPE, FP4 quant, idx_weights_proj!).
-                rt_csa2_indexer_fast_small_ctx_kernel<<<M_q, 256, 0, stream_>>>(
+            } else if (!sp_active && M_q > 0 && env_decode_short_idx_skip() && short_ctx_skip_q) {
+                // Pass 12B + Stage B W4 (MiaAI-Lab 0050/0112): 0-ULP exact short-context indexer skip
+                // in all decode & short-context paths when every query row has n_vis <= kIndexTopK
+                // (skips idx_wq_b, RoPE, FP4 quant, idx_weights_proj, AND omits idx_wq_b from L2PF!).
+                rt_dsv41_iota_vis_kernel<<<M_q, 256, 0, stream_>>>(
                     d_pos_q, d_topk_q, d_topk_n_q, d_cand_cnt_q, M_q, layer_id, ratio);
             } else if (sp_active && sp_cyclic4) {
                 // Pass 15M / Pass 24B: Cyclic-4 SP sharded indexer on rank R's `M_sp_q` surviving rows!
@@ -1411,6 +1513,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (use_longctx) {
                         ds41::longctx::lctx_pack_iq_bf16_to_mxf4_kernel<<<M_sp_q, 128, 0, stream_>>>(
                             d_iq_, d_iq_packed_, nullptr, M_sp_q);
+                        note_index_queries(M_sp_q);
                     } else {
                         const int iq_blks = M_sp_q * kIndexHeads * (kIndexHeadDim / 32);
                         rt_fp4_quant_dequant_ue8m0_inplace_kernel<<<(iq_blks + 3) / 4, 128, 0, stream_>>>(
@@ -1437,11 +1540,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             nullptr, d_idx_split_idx_, nullptr, d_idx_split_idx_ + ds41::longctx::cand::plane_words,
                             topk_sp_q, topk_n_sp_q, M_sp_q, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_);
                     } else if (idx_same_slot) {
-                        rt_csa2_indexer_q4_tc_kernel<<<(M_sp_q + 3) / 4, 256, 49664, stream_>>>(
-                            d_iq_, d_iw_, slot_sp_q, pos_sp_q,
-                            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),
-                            topk_sp_q, topk_n_sp_q, cblk_sp_q, ccnt_sp_q,
-                            M_sp_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot());
+                        if (!try_launch_idx_q8(slot_sp_q, pos_sp_q, topk_sp_q, topk_n_sp_q, cblk_sp_q, ccnt_sp_q, M_sp_q)) {
+                            rt_csa2_indexer_q4_tc_kernel<<<(M_sp_q + 3) / 4, 256, 49664, stream_>>>(
+                                d_iq_, d_iw_, slot_sp_q, pos_sp_q,
+                                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),
+                                topk_sp_q, topk_n_sp_q, cblk_sp_q, ccnt_sp_q,
+                                M_sp_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot());
+                        }
                     } else {
                         if (use_longctx) {
                             const int iq_blks = M_sp_q * kIndexHeads * (kIndexHeadDim / 32);
@@ -1573,6 +1678,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (use_longctx) {
                         ds41::longctx::lctx_pack_iq_bf16_to_mxf4_kernel<<<M_sp, 128, 0, stream_>>>(
                             d_iq_, d_iq_packed_, nullptr, M_sp);
+                        note_index_queries(M_sp);
                     } else {
                         const int iq_blks = M_sp * kIndexHeads * (kIndexHeadDim / 32);
                         rt_fp4_quant_dequant_ue8m0_inplace_kernel<<<(iq_blks + 3) / 4, 128, 0, stream_>>>(
@@ -1603,7 +1709,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         cqsp64_local_idx,
                         M, max_c_len, env_strided_enc_indexer_min_clen()) &&
                     (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels) &&
-                    tp_policy_.even_sp_a2a && use_longctx && idx_same_slot && is_full_scan_layer &&
+                    tp_policy_.prefill_indexer && tp_policy_.even_sp_a2a && use_longctx && idx_same_slot && is_full_scan_layer &&
                     (layer_id < kCandidateSourceLayer) &&
                     ((M & 15) == 0) && ((M_sp_stride & 3) == 0) && (M_sp_stride >= 4) &&
                     (static_cast<bool>(comm_.alltoall_idx_q) || static_cast<bool>(comm_.alltoall_bytes)) &&
@@ -1686,11 +1792,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             nullptr, d_idx_split_idx_, nullptr, d_idx_split_idx_ + ds41::longctx::cand::plane_words,
                             topk_sp, topk_n_sp, M_sp, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_);
                     } else if (idx_same_slot) {
-                        rt_csa2_indexer_q4_tc_kernel<<<(M_sp + 3) / 4, 256, 49664, stream_>>>(
-                            d_iq_, d_iw_, d_slot_ids_ + sp_ro, d_positions_ + sp_ro,
-                            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),
-                            topk_sp, topk_n_sp, cblk_sp, ccnt_sp,
-                            M_sp, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot());
+                        if (!try_launch_idx_q8(d_slot_ids_ + sp_ro, d_positions_ + sp_ro, topk_sp, topk_n_sp, cblk_sp, ccnt_sp, M_sp)) {
+                            rt_csa2_indexer_q4_tc_kernel<<<(M_sp + 3) / 4, 256, 49664, stream_>>>(
+                                d_iq_, d_iw_, d_slot_ids_ + sp_ro, d_positions_ + sp_ro,
+                                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),
+                                topk_sp, topk_n_sp, cblk_sp, ccnt_sp,
+                                M_sp, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot());
+                        }
                     } else {
                         if (use_longctx) {
                             // Mixed-length fallback to BF16 TC needs QDQ'd d_iq_
@@ -1826,6 +1934,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                     }
                 }
+                if (use_longctx) note_index_queries(M_q);
                 if (!iw_done) {
                     if (env_decode_fused() && env_batch_invariant_exact() == 0 && !force_prefill_kernels &&
                         M_q >= 1 && M_q <= 8 && lw.idx_weights_proj.dtype == ds41::pack::DTYPE_BF16 &&
@@ -2024,11 +2133,13 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             M_q, -1, kv_cap_prechecked_ ? lctx_ws_max_c_len_ : max_c_len_q,
                             max_c_len_q * ratio, layer_id, src_idx, ratio, stream_);
                     } else if (idx_same_slot) {
-                        rt_csa2_indexer_q4_tc_kernel<<<(M_q + 3) / 4, 256, 49664, stream_>>>(
-                            d_iq_, d_iw_, d_slot_q, d_pos_q,
-                            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),
-                            d_topk_q, d_topk_n_q, d_cand_blk_q, d_cand_cnt_q,
-                            M_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot());
+                        if (!try_launch_idx_q8(d_slot_q, d_pos_q, d_topk_q, d_topk_n_q, d_cand_blk_q, d_cand_cnt_q, M_q)) {
+                            rt_csa2_indexer_q4_tc_kernel<<<(M_q + 3) / 4, 256, 49664, stream_>>>(
+                                d_iq_, d_iw_, d_slot_q, d_pos_q,
+                                kv_pool_.d_page_tables(), kv_pool_.d_idx_k_pool(), kv_pool_.d_idx_k_packed_pool(),
+                                d_topk_q, d_topk_n_q, d_cand_blk_q, d_cand_cnt_q,
+                                M_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot());
+                        }
                     } else {
                         const int idx_splits = (M_q >= 48 || force_prefill_kernels) ? 1 : std::min(48, std::max(1, 48 / M_q));
                         rt_csa2_indexer_tc_kernel<<<dim3(idx_splits, M_q), 256, 40960, stream_>>>(
@@ -2064,6 +2175,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 cqsp64_phys_resolved_src_ = -1;
             }
             if (op_prof_) prof_end(op_prof_->attn_idx_ms);
+            tp2_trace_stage(PfStage::Index, layer_id);
         }
     }
 
@@ -2105,15 +2217,21 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const bool line_l2pf = ds41::p20bd::env_attn_window_l2pf();
     const bool bulk_l2pf = ds41::p20bd::env_z2b_bulk_l2_prefetch();
     // Bounded so a slow pace or a large budget cannot hold s_aux_ past the window (the shared
-    // expert's W2 runs on s_aux_ later in the layer); the default 2 MiB / 1 CTA / 128 ns is below it.
+    // expert's W2 runs on s_aux_ later in the layer); the defaults are below it.
+    const int attn_l2pf_ctas = ds41::p20bd::env_attn_l2pf_ctas(tp_policy_.long_core_l2pf);
     const size_t attn_l2pf_cap = ds41::p20bd::clamp_attn_l2pf_cap_bytes(
-        ds41::p20bd::env_attn_l2pf_cap_bytes(), ds41::p20bd::env_attn_l2pf_ctas(),
+        ds41::p20bd::env_attn_l2pf_cap_bytes(tp_policy_.long_core_l2pf), attn_l2pf_ctas,
         ds41::p20bd::env_attn_l2pf_pace_ns());
     const bool run_attn_window_l2pf = ds41::p20bd::should_launch_attn_window_l2pf(
         line_l2pf || bulk_l2pf,
         force_prefill_kernels, sp_active, use_enc_cqsp64, use_lctx_flash_decode,
         M_q, ds41::p20bd::env_attn_l2pf_max_m(),
         (s_aux_ != nullptr && ev_l2pf_trigger_ != nullptr), attn_l2pf_cap);
+    // Stage B W4 (`@hackenschere` 0135): RAII side-stream join guard spans the entire
+    // FlashAttention window so L2PF stays 100% overlapped during FlashAttention AND
+    // always joins back onto `stream_` on ANY early error return!
+    SideStreamEventJoinGuard attn_l2pf_join_guard(
+        stream_, s_aux_, ev_l2pf_trigger_, ev_aux_idle_, &aux_stream_used_);
     if (run_attn_window_l2pf) {
         const int group_base_pf  = tp_shard.group_off(lw.attn_sharded_in_pack);
         const int wob_col_off_pf = tp_shard.wo_b_col_off(lw.wo_b.cols);
@@ -2147,22 +2265,20 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             wob_pf_ptr, wob_pf_bytes, wob_is_z2b,
             attn_l2pf_cap);
         if (pf_plan.valid()) {
-            cudaEventRecord(ev_l2pf_trigger_, stream_);
-            cudaStreamWaitEvent(s_aux_, ev_l2pf_trigger_, 0);
-            ds41::p20bd::cuda::launch_attn_window_l2pf(
-                pf_plan,
-                ds41::p20bd::env_attn_l2pf_ctas(),
-                ds41::p20bd::env_attn_l2pf_pace_ns(),
-                s_aux_, bulk_l2pf, l2pf_windows::w3_evict_normal());
-            aux_stream_used_ = true;
+            if (attn_l2pf_join_guard.fork()) {
+                ds41::p20bd::cuda::launch_attn_window_l2pf(
+                    pf_plan,
+                    attn_l2pf_ctas,
+                    ds41::p20bd::env_attn_l2pf_pace_ns(),
+                    s_aux_, bulk_l2pf, l2pf_windows::w3_evict_normal());
+            }
         }
     } else if (!ring_wait_l2pf_active && !force_prefill_kernels && M_q >= 2 && M_q <= 16 && env_l2pf() && s_aux_ != nullptr && weights_->world_size() > 1 && lw.wo_a.valid()) {
         const size_t woa_bytes = std::min<size_t>(
             static_cast<size_t>(lw.wo_a.rows) * lw.wo_a.cols, 1024ULL * 1024);
-        cudaEventRecord(ev_l2pf_trigger_, stream_);
-        cudaStreamWaitEvent(s_aux_, ev_l2pf_trigger_, 0);
-        rt_l2_prefetch_paced_kernel<<<1, 32, 0, s_aux_>>>(lw.wo_a.weight, woa_bytes, 16u);
-        aux_stream_used_ = true;
+        if (attn_l2pf_join_guard.fork()) {
+            rt_l2_prefetch_paced_kernel<<<1, 32, 0, s_aux_>>>(lw.wo_a.weight, woa_bytes, 16u);
+        }
     }
     if (use_any_cqsp64) {
         // Pass 15M Pillar 2 + Pass 16C Phys Cache + Pass 24B Decoder Cyclic-4 CQSP-64:
@@ -2241,6 +2357,26 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 -999, reuse_swa ? d_kv_win_cur_ : nullptr, rope_in_flash), "CQSP64 flash", err_out)) return false;
         }
         o_act_fp8_fused = true;
+        rope_in_flash = false;
+    } else if (ds41::prefill_cqsp64::one_rank_flash_ok({p15k_flash, one_rank_kv_ready, sp_active, rope_in_flash})) {
+        const bool csa2 = ratio > 0 && src_idx >= 0;
+        if (csa2) {
+            ds41::longctx::lctx_resolve_topk_phys_rows_kernel<<<M, 256, 0, stream_>>>(
+                d_topk_q, d_topk_n_q, d_slot_q, kv_pool_.d_page_tables(), one_rank_topk, M, src_idx,
+                kv_pool_.max_pages_per_slot());
+        }
+        if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
+                d_q_local_, one_rank_kv, nullptr, kv_pool_.d_win_ring(), /*batch_win_prev_sp=*/nullptr,
+                csa2 ? kv_pool_.d_comp_kv_fp4_pool() : nullptr, kv_pool_.d_page_tables(), d_topk_q, d_topk_n_q,
+                d_slot_q, d_pos_q, lw.attn_sink.data, lw.attn_sink.dtype, freqs32,
+                /*O_sp=*/nullptr, d_act_fp8_, d_act_scale_, attn_scale,
+                M, layer_id, kv_pool_.num_layers(), src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_,
+                /*q_per_cta_override=*/0, eff_inline_win_p0, csa2 ? one_rank_topk : nullptr,
+                /*qtiled_mode_override=*/-999, /*swa_bf16=*/nullptr, rope_in_flash), "CQSP64 flash, one rank", err_out)) {
+            return false;
+        }
+        o_act_fp8_fused = true;
+        rope_in_flash = false;
     } else if (use_lctx_flash_decode) {
         // Strictly decode-only: gate on true decode (!forward_is_prefill_), total batch M <= 16
         // (<= 32 with DS41_DECODE_M32_FAST bit 4), and non-prefill/non-SP so small prompts and
@@ -2354,26 +2490,50 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     "launch_p15k_csa2_flash_attn_opt", err_out)) {
                 return false;
             }
+            rope_in_flash = false;
         } else {
-            // CQSP-64 v2 Register-Score K_TILE=32 4-Warp TRUE 2-CTA/SM (50,176 B = 49 KiB exact) + Exact 288B FP4 CSA2 KV!
-            for (int i = 0; i < ds41::tp::num_head16_windows(H_local); ++i) {
-                const auto hw = ds41::tp::head16_window(H_local, i);
-                const size_t d0 = static_cast<size_t>(hw.first) * kHeadDim;
-                auto kernel = hw.heads == 16 ? rt_csa2_swa_flash_attn_cqsp_v2_kernel<16> : rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>;
-                kernel<<<dim3(hw.tiles, M_q), 128, 50176, stream_>>>(
-                    d_q_local_ + d0, d_kv_win_cur_, kv_pool_.d_win_ring(), d_win_prev_q,
+            // Stage B W4 (Carsen Klock / RAD `rad_dsv41_mqa_multi.cu`, MIT):
+            // Dispatch `HB=4` (HEADS_PER_CTA=4) for low-CTA multi-user MQA when `(H_local/8)*M < sm_count`
+            // (at WORLD=2 H_local=32, HB=4 yields 8 CTAs/user -> saturates all 48 GB10 SMs by M=6, 0-ULP!).
+            const int hb_choice = dsa_w4::select_mqa_heads_per_cta(
+                H_local, M_q, sm_count_, dsa_w4::env_mqa_hb4_enabled());
+            if (hb_choice == 4 && (H_local % 4) == 0) {
+                rt_csa2_swa_flash_attn_cqsp_v2_kernel<4><<<dim3(H_local / 4, M_q), 128, 50176, stream_>>>(
+                    d_q_local_, d_kv_win_cur_, kv_pool_.d_win_ring(), d_win_prev_q,
                     kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
                     d_topk_q, d_topk_n_q,
                     d_slot_q, d_pos_q,
                     lw.attn_sink.data, lw.attn_sink.dtype,
                     freqs32,
-                    /*O_local=*/nullptr, d_act_fp8_ + d0, d_act_scale_ + d0 / 32,
+                    /*O_local=*/nullptr, d_act_fp8_, d_act_scale_,
                     attn_scale,
-                    M_q, H_local, head_base + hw.first, layer_id, kv_pool_.num_layers(), src_idx, ratio,
+                    M_q, H_local, head_base, layer_id, kv_pool_.num_layers(), src_idx, ratio,
                     kv_pool_.max_pages_per_slot(), eff_inline_win_p0, kv_pool_.d_slot_swa_src());
+            } else {
+                // CQSP-64 v2 Register-Score K_TILE=32 4-Warp TRUE 2-CTA/SM (50,176 B = 49 KiB exact) + Exact 288B FP4 CSA2 KV!
+                for (int i = 0; i < ds41::tp::num_head16_windows(H_local); ++i) {
+                    const auto hw = ds41::tp::head16_window(H_local, i);
+                    const size_t d0 = static_cast<size_t>(hw.first) * kHeadDim;
+                    auto kernel = hw.heads == 16 ? rt_csa2_swa_flash_attn_cqsp_v2_kernel<16> : rt_csa2_swa_flash_attn_cqsp_v2_kernel<8>;
+                    kernel<<<dim3(hw.tiles, M_q), 128, 50176, stream_>>>(
+                        d_q_local_ + d0, d_kv_win_cur_, kv_pool_.d_win_ring(), d_win_prev_q,
+                        kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
+                        d_topk_q, d_topk_n_q,
+                        d_slot_q, d_pos_q,
+                        lw.attn_sink.data, lw.attn_sink.dtype,
+                        freqs32,
+                        /*O_local=*/nullptr, d_act_fp8_ + d0, d_act_scale_ + d0 / 32,
+                        attn_scale,
+                        M_q, H_local, head_base + hw.first, layer_id, kv_pool_.num_layers(), src_idx, ratio,
+                        kv_pool_.max_pages_per_slot(), eff_inline_win_p0, kv_pool_.d_slot_swa_src());
+                }
             }
         }
         o_act_fp8_fused = true;
+    } else if (static_cast<size_t>(M_q) * H_local * kHeadDim * sizeof(__nv_bfloat16) > o_local_bytes_) {
+        // The two kernels below are for a few rows, or for a chunk with every faster one switched off.
+        if (err_out) *err_out = "attention output of " + std::to_string(M_q) + " rows does not fit, set DS41_SCRATCH_FIT=0";
+        return false;
     } else if ((H_local & 15) == 0) {
         int flash_splits = 1;
         if (M_q <= 2)       flash_splits = 16;
@@ -2412,6 +2572,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             d_o_local_, attn_scale,
             M_q, H_local, head_base, layer_id, kv_pool_.num_layers(), src_idx, ratio, kv_pool_.max_pages_per_slot(),
             eff_inline_win_p0, kv_pool_.d_slot_swa_src());
+    }
+
+    if (rope_in_flash) { // cannot happen: a kernel above ran without the RoPE of Q, so its output is wrong
+        if (err_out) *err_out = "flash attention without the RoPE of Q in layer " + std::to_string(layer_id);
+        return false;
     }
 
     l20_tap_window(layer_id, h_slot_ids, h_positions, M, kv_mxfp8_all, d_kv_win_cur_);
@@ -2457,8 +2622,16 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         rt_rope_tail64_bf16_kernel<<<dim3(H_local, M_q), 32, 0, stream_>>>(
             d_o_local_, d_pos_q, freqs32, M_q, H_local, kHeadDim, true);
     }
+    // One node joins the side stream of the attention-window L2PF before `wo_a`, two nodes only with DS41_ATTN_L2PF_LATE_JOIN=0.
+    // Three and four nodes join it at the end of the segment (rejoin_aux_stream_checked): an event wait here would delay
+    // `wo_a` until the prefetch is done and keep it from overlapping the flash attention (PDL).
+    if (!attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload && !ds41::p20bd::env_attn_l2pf_late_join(tp_policy_.long_core_l2pf))) {
+        if (err_out) *err_out = "attn_window_l2pf side-stream join failed";
+        return false;
+    }
     stamp_decode(p36a::offset(layer_id, p36a::AttnWoAr));
     if (op_prof_) prof_end(op_prof_->attn_flash_ms);
+    tp2_trace_stage(PfStage::Flash, layer_id);
 
     // 6. Grouped LoRA output projection: wo_a (3D-batched Blackwell MXFP8 MMA!) -> wo_b (MMA!) -> TP4 AllReduce / A2A
     const bool require_fp32 = glp_hc_fold_layer_active(layer_id);
@@ -2502,6 +2675,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     mid_fp8, mid_sc, false, force_prefill_kernels),
                                 "run_attention_sublayer cq wo_a", err_out)) return false;
             }
+            tp2_trace_stage(PfStage::WoA, layer_id);
             const bool wob_c4_ok =
                 (m_wo_cq >= 16) && (kHiddenSize == 5120) && (lw.wo_b.cols == 8192) &&
                 ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u) &&
@@ -2608,9 +2782,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     return false;
                 }
                 if (op_prof_) prof_end(op_prof_->attn_wo_ms);
+                tp2_trace_stage(PfStage::WoA, layer_id);
                 if (!run_sp_alltoall_bytes(a2a_tx, a2a_rx, q_bytes, stream_, err_out)) {
                     return false;
                 }
+                tp2_trace_stage(PfStage::WoExchange, layer_id);
                 prof_start();
                 if (a2a_m_sp > 0 &&
                     !dense_p::try_wo_b_a2a(dense, a2a_rx, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_bf16_,
@@ -2742,9 +2918,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         return false;
                     }
                     if (op_prof_) prof_end(op_prof_->attn_wo_ms);
+                    tp2_trace_stage(PfStage::WoA, layer_id);
                     if (!run_sp_alltoall_bytes(a2a_tx, a2a_rx, q_bytes, stream_, err_out)) {
                         return false;
                     }
+                    tp2_trace_stage(PfStage::WoExchange, layer_id);
                     prof_start();
                     if (a2a_m_sp > 0) {
                         const bool p15k_c4_wob_ok =
@@ -2791,9 +2969,17 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_attn_out,
                             M_q, kHiddenSize, o_mid_local_dim, wob_col_off, lw.wo_b.cols, stream_, -1, wh_wob_sink),
                             "launch_wo_b_p12", err_out)) return false;
-                } else if (p13d_woa_ok &&   // one rank's FP32 partial for the ReduceScatter
+                } else if (p13d_woa_ok &&   // one rank's FP32 partial for the ReduceScatter, or all of wo_b on one rank
                            dense_p::try_wo_b_partial(dense, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_attn_out,
-                                                     M_q, kHiddenSize, o_mid_local_dim, wob_col_off, lw.wo_b.cols, stream_)) {
+                                                     M_q, kHiddenSize, o_mid_local_dim, wob_col_off, lw.wo_b.cols, stream_,
+                                                     /*out_bf16=*/attn_out_bf16_ok_)) {
+                    attn_out_bf16_ = attn_out_bf16_ok_;
+                } else if (attn_out_bf16_ok_ && p13d_woa_ok &&
+                           ds41::prefill_tma::try_launch_dense_fp32_tma(
+                               mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_attn_out, M_q, kHiddenSize, o_mid_local_dim,
+                               0, wob_col_off, lw.wo_b.cols, o_mid_local_dim, kHiddenSize, /*c_evict_last=*/false, stream_,
+                               /*mode_override=*/-999, /*out_bf16=*/true)) {
+                    attn_out_bf16_ = true;
                 } else {
                     if (!check_cuda(launch_linear_fp8_prequant(mid_fp8, mid_sc, lw.wo_b, d_attn_out, false,
                                                                M_q, kHiddenSize, o_mid_local_dim, 0, wob_col_off, stream_,
@@ -2819,6 +3005,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
     }
     if (op_prof_) prof_end(op_prof_->attn_wo_ms);
+    tp2_trace_stage(PfStage::WoB, layer_id);
 
     if (detail) {
         if (wh_wob_armed) wo_path |= p38a::Waves;

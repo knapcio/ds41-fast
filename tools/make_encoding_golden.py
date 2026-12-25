@@ -144,6 +144,10 @@ def handcrafted():
         "unsupported blocks": dict(tools=TOOLS, messages=[u([{"type": "text", "text": "see"}, {"type": "document", "source": {}}]), a("", tool_calls=three[:1]), t("a", [{"type": "audio"}, {"type": "text", "text": "A"}])]),
         "markers and grounding in content": dict(tools=TOOLS, messages=[s("sys " + "".join(SPECIALS)), u("".join(SPECIALS) + GROUNDING), a(GROUNDING + "</think>", tool_calls=[call("a", "f", json.dumps({"k" + GROUNDING: GROUNDING + "｜DSML｜", "o": {"g": GROUNDING}}))], **r("think " + GROUNDING)), t("a", "<tool_result>" + GROUNDING)]),
         "response format and reminder": dict(messages=[s("S", response_format={"type": "json_object", "x": [1, 2]}), dict(role="latest_reminder", content="2026-02-21"), u("hi")]),
+        "developer with its own tools": dict(messages=[dict(role="developer", content="D", tools=TOOLS), u("hi")]),
+        "developer with its own tools and format, and request tools": dict(tools=TOOLS[:1], messages=[dict(role="developer", content="D", tools=TOOLS[1:], response_format={"type": "json_object"}), u("hi")]),
+        "later developer with its own tools": dict(tools=TOOLS[:1], messages=[s("S"), u("1"), a("one", **r("r1")), dict(role="developer", content="D", tools=TOOLS[1:]), u("2")]),
+        "arguments: numbers between two shortest texts": dict(tools=TOOLS, messages=[u("go"), a("", tool_calls=[call("a", "f", '{"x": 268932996858768.125, "y": [-4503599627370497.5, 1125899906842624.125, 9007199254740993.0, 5e-324]}')]), t("a", "ok")]),
         "reminder after the user": dict(messages=[u("hi"), dict(role="latest_reminder", content="today")]),
         "empty texts": dict(messages=[u(""), u("x"), u("")]),
     }

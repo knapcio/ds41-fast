@@ -285,6 +285,13 @@ __device__ __forceinline__ bool resolve_ring_f32_ptrs(
     const float* rx0 = reinterpret_cast<const float*>(rx0_p);
     const float* rx1 = reinterpret_cast<const float*>(rx1_p);
     const float* rx2 = reinterpret_cast<const float*>(rx2_p);
+    if constexpr (W == 2) {
+        r0 = self_rank == 0 ? tx : rx0;
+        r1 = self_rank == 0 ? rx0 : tx;
+        r2 = nullptr;
+        r3 = nullptr;
+        return true;
+    }
     if constexpr (W == 3) {
         // rx0 is the next rank, rx1 the previous one. There is no rank 3 and rx_buf[2] is null.
         r0 = self_rank == 0 ? tx : self_rank == 1 ? rx1 : rx0;
@@ -350,6 +357,13 @@ __device__ __forceinline__ bool resolve_ring_bf16ag_ptrs(
     const uint16_t* rx0 = reinterpret_cast<const uint16_t*>(rx0_p);
     const uint16_t* rx1 = reinterpret_cast<const uint16_t*>(rx1_p);
     const uint16_t* rx2 = reinterpret_cast<const uint16_t*>(rx2_p);
+    if constexpr (W == 2) {
+        q0 = self_rank == 0 ? aux : rx0;
+        q1 = self_rank == 0 ? rx0 : aux;
+        q2 = nullptr;
+        q3 = nullptr;
+        return true;
+    }
     if constexpr (W == 3) {
         q0 = self_rank == 0 ? aux : self_rank == 1 ? rx1 : rx0;
         q1 = self_rank == 1 ? aux : self_rank == 2 ? rx1 : rx0;
@@ -385,7 +399,7 @@ __device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs(
 ) {
     const float4 a0 = __ldcv(reinterpret_cast<const float4*>(r0 + elem_off));
     const float4 a1 = __ldcv(reinterpret_cast<const float4*>(r1 + elem_off));
-    const float4 a2 = __ldcv(reinterpret_cast<const float4*>(r2 + elem_off));
+    const float4 a2 = ds41::comm::ds41_ring_ldcv_rank2_f32x4<W>(r2, elem_off);
     const float4 a3 = ds41::comm::ds41_ring_ldcv_rank3_f32x4<W>(r3, elem_off);
 
     const float s0 = ds41::comm::ds41_ring_canonical_sum<W>(a0.x, a1.x, a2.x, a3.x);
@@ -395,7 +409,7 @@ __device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs(
 
     const float4 b0 = __ldcv(reinterpret_cast<const float4*>(r0 + elem_off + 4u));
     const float4 b1 = __ldcv(reinterpret_cast<const float4*>(r1 + elem_off + 4u));
-    const float4 b2 = __ldcv(reinterpret_cast<const float4*>(r2 + elem_off + 4u));
+    const float4 b2 = ds41::comm::ds41_ring_ldcv_rank2_f32x4<W>(r2, elem_off + 4u);
     const float4 b3 = ds41::comm::ds41_ring_ldcv_rank3_f32x4<W>(r3, elem_off + 4u);
 
     const float s4 = ds41::comm::ds41_ring_canonical_sum<W>(b0.x, b1.x, b2.x, b3.x);
@@ -413,13 +427,14 @@ __device__ __forceinline__ void load_reduce4_f32_as_bf16_pairs(
 template <int W>
 __device__ __forceinline__ size_t bf16ag_part_elems(int M, int H) {
     if constexpr (W == 4) return (static_cast<size_t>(M) * static_cast<size_t>(H) / 4u) & ~static_cast<size_t>(3u);
-    else return ds41::comm::ring_make_third_partition(static_cast<size_t>(M) * static_cast<size_t>(H)).len[0];
+    else if constexpr (W == 3) return ds41::comm::ring_make_third_partition(static_cast<size_t>(M) * static_cast<size_t>(H)).len[0];
+    else return ds41::comm::ring_make_half_partition(static_cast<size_t>(M) * static_cast<size_t>(H)).len[0];
 }
 
 // Direct 128-bit `__ldcv` load of 8 consecutive BF16s from the 4-quarter `RS_F32_AG_BF16`
 // buffers without materializing `[M, H]` in DRAM (0-byte stack frame!).
 // Exact whenever `(H & 31) == 0` (which guarantees every quarter offset is a multiple of 8!).
-// Three-rank parts start at multiples of 64, and q3 / q_off3 are ignored.
+// Three-rank and two-rank parts start at multiples of 64; unused q2/q3 are ignored.
 template <int W = 4>
 __device__ __forceinline__ void load_bf16ag_quarter_pairs(
     const uint16_t* q0,
@@ -437,7 +452,12 @@ __device__ __forceinline__ void load_bf16ag_quarter_pairs(
 ) {
     const uint16_t* src = q0;
     size_t local_off = elem_off;
-    if (elem_off >= q_off2) {
+    if constexpr (W == 2) {
+        if (elem_off >= q_off1) {
+            src = q1;
+            local_off = elem_off - q_off1;
+        }
+    } else if (elem_off >= q_off2) {
         if (W == 4 && elem_off >= q_off3) {
             src = q3;
             local_off = elem_off - q_off3;
@@ -1540,10 +1560,13 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                         if (!ok) break;
                     }
                 } else {
+                    const uint32_t rsbal_mode = ds ? ds->rsbal_enabled : ctrl->rsbal_enabled;
+                    const size_t wire_b = static_cast<size_t>(H) * sizeof(float);
                     const bool dual = ds41::comm::ring_use_dual_rail(
-                        static_cast<size_t>(H) * sizeof(float), sflags, rsbal_on, rsbal_min);
+                        wire_b, sflags, rsbal_mode != 0u, rsbal_min);
+                    const bool quad = (W == 2) && ds41::comm::ring_use_quad_rail(wire_b, sflags, rsbal_mode, rsbal_min);
                     ok = ds41::comm::ds41_ring_wait_peer_flags_warp_device<false, W>(
-                        ctrl, slot, seq, dual, dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
+                        ctrl, slot, seq, dual || quad, W == 2 ? quad : dual, dual, max_spin_iters, 16u, /*require_local_aux=*/false);
                 }
             } else {
                 int done_ok = 0;
@@ -1559,7 +1582,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                 const uint8_t* rx2_p = ds ? ds->rx_buf[sidx][2] : slot->dev_rx_buf[2];
                 s_r[self_rank]                                = reinterpret_cast<const float*>(tx_p);
                 s_r[ds41::comm::ring_peer_rank(self_rank, 0, W)] = reinterpret_cast<const float*>(rx0_p);
-                s_r[ds41::comm::ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(rx1_p);
+                if constexpr (W >= 3) s_r[ds41::comm::ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(rx1_p);
                 if constexpr (W == 4) s_r[ds41::comm::ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_p);
             }
         }
@@ -1608,7 +1631,7 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
 
             float2 sub0, sub1, sub2, sub3;
             detail::load_reduce4_f32_as_bf16_pairs<W>(
-                s_r[0], s_r[1], s_r[2], W == 4 ? s_r[3] : nullptr,
+                s_r[0], s_r[1], W >= 3 ? s_r[2] : nullptr, W == 4 ? s_r[3] : nullptr,
                 static_cast<size_t>(i) * 8u,
                 sub0, sub1, sub2, sub3);
 
@@ -1741,7 +1764,8 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue(
     bool wormhole_wave_major = false,
     int world = 4
 ) {
-    if (world != 4 && world != 3) return cudaErrorInvalidValue;
+    if (world != 4 && world != 3 && world != 2) return cudaErrorInvalidValue;
+    if (wormhole_wave_major && world == 2) return cudaErrorInvalidValue;
     if (wormhole_wave_major && world == 3) {
         // DS41_TP3_MOE_2WAVE_AR: all three operands in the same [4][M][1280] order. It starts at 17 rows, above PDL.
         return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, true, 3>(
@@ -1840,7 +1864,7 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
     int world = 4,
     bool pre_start = false     // with wormhole_subq: PDL above kPdlMaxM too (DS41_ROUTER_SHARED_M32_PDL bit 4)
 ) {
-    if (world != 4 && (world != 3 || wormhole_subq || wormhole_2wave || stripe_tail)) return cudaErrorInvalidValue;
+    if (world != 4 && ((world != 3 && world != 2) || wormhole_subq || wormhole_2wave || stripe_tail)) return cudaErrorInvalidValue;
     if (wormhole_2wave && stripe_tail) {
         if (M > kFusedEpilogueMctaMaxM) return cudaErrorInvalidValue;
         if (allow_pdl && pdl_enabled_for_m(M)) {

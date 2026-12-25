@@ -376,15 +376,19 @@ def run_self_test() -> None:
         for r in range(3):
             ords = [h // HEADS_PER_ORDER for h in range(NUM_HEADS) if h % 3 == r]
             assert len(ords) == 8 and all(ords.count(o) in (2, 3) for o in range(3)), (r, ords)
+        # Two ranks: 12 heads each, exact 4+4+4 per n-gram order
+        for r in range(2):
+            ords = [h // HEADS_PER_ORDER for h in range(NUM_HEADS) if h % 2 == r]
+            assert len(ords) == 12 and ords == [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2], (r, ords)
 
     # 2. Synthetic V1 -> V2 end-to-end rebalance + 0-byte-diff verification + corruption check
-    for world_size in (WORLD_SIZE, 3):
+    for world_size in (WORLD_SIZE, 3, 2):
         _self_test_rebalance(world_size)
 
     print(
         f"[rebalance_engram_shards] SELF-TEST PASS "
-        f"(L1={ENGRAM_TABLE_SIZE[1]}, L14={ENGRAM_TABLE_SIZE[14]}, 2+2+2 balanced, 0-byte diff verified, "
-        "world_size 4 and 3)"
+        f"(L1={ENGRAM_TABLE_SIZE[1]}, L14={ENGRAM_TABLE_SIZE[14]}, 2+2+2 / 4+4+4 balanced, 0-byte diff verified, "
+        "world_size 4, 3, and 2)"
     )
 
 
@@ -440,14 +444,14 @@ def _self_test_rebalance(world_size: int) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Rebalance DS41 Engram shards from V1 contiguous to V2 head-mod-4.")
-    ap.add_argument("--input-dir", type=Path, help="Directory containing V1 engram_L{1,14}_rank{0..3}.bin")
+    ap = argparse.ArgumentParser(description="Rebalance DS41 Engram shards from V1 contiguous to V2 head-mod-W.")
+    ap.add_argument("--input-dir", type=Path, help="Directory containing V1 engram_L{1,14}_rank{0..W-1}.bin")
     ap.add_argument("--output-dir", type=Path, help="Output directory for V2 balanced shards")
     ap.add_argument("--in-place", action="store_true", help="Atomically replace V1 shards in --input-dir")
     ap.add_argument("--verify", action="store_true", help="Read back every row and assert 0-byte diff")
     ap.add_argument("--layers", type=int, nargs="+", default=list(ENGRAM_LAYERS), help="Engram layer IDs (default: 1 14)")
     ap.add_argument("--world-size", type=int, default=WORLD_SIZE,
-                    help="World size the V1 shards were split for (default: 4)")
+                    help="World size the V1 shards were split for: 2, 3, or 4 (default: 4)")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit & 0-byte-diff verification test")
     args = ap.parse_args(argv)
 

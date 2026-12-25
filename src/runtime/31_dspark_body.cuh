@@ -96,6 +96,14 @@ inline ds41::dspark_moe_m3::DsparkMoeM3DispatchParams build_dspark_moe_m3_layer_
 }
 } // namespace
 
+// The Pass 15D body embeds the B anchors and the noise token once each instead of all B * blk rows.
+bool Ds41Tp4Runtime::dspark_body_dedups_embed(int B, int blk) const noexcept {
+    const int M_d = B * blk;
+    return dspark_cfg_.body_opt && blk >= 2 && M_d >= 2 && M_d <= kMaxVerifyRows &&
+           weights_->dspark().num_layers >= 1 && d_dspark_mhc_split_ != nullptr &&
+           d_dspark_mhc_arrive_ != nullptr && d_dspark_dedup_ids_ != nullptr;
+}
+
 bool Ds41Tp4Runtime::run_dspark_body_eager(
     int B,
     int blk,
@@ -105,25 +113,15 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     ScopedLinearCfgOverride dspark_lin_cfg(
         dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
     const auto& dsp = weights_->dspark();
-    const auto& ew  = weights_->embed_weight();
     const int M_d = B * blk;
     const int H   = kHiddenSize;
     const int H4  = kHcMult * H;
+    EmbedSource embed{}; // draft_dspark_block staged the rows if embed.weight is offloaded
 
     // Pass 15D: Optimized 3-Layer DSpark Body (Layer-0 Noise-Row Dedup on B+1 rows,
     // 192-CTA Split-8 mHC+Sinkhorn, fused post-update+norm+quant, fused Inv-RoPE+quant,
     // fused Shared + 255 GB/s TOPK=3 ticketed in-place Routed MoE -> 0-ULP, CUDA-Graph safe!).
-    const bool use_p15d =
-        dspark_cfg_.body_opt &&
-        (blk >= 2) &&
-        (M_d >= 2 && M_d <= kMaxVerifyRows) &&
-        (H == kHiddenSize) &&
-        (dsp.num_layers >= 1) &&
-        (d_dspark_mhc_split_ != nullptr) &&
-        (d_dspark_mhc_arrive_ != nullptr) &&
-        (d_dspark_dedup_ids_ != nullptr);
-
-    if (use_p15d) {
+    if (dspark_body_dedups_embed(B, blk)) {
         const int W = weights_->world_size();
         const int R = weights_->rank();
         const auto tp_shard = ds41::tp::attn_shard(R, W);
@@ -483,7 +481,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const bool fast_ok =
                 (dsp.topk == kDsparkTopK) &&
                 (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
-                ds41::moe_w2::dspark_width(I_rank) &&
+                ds41::dspark_moe_m3::dspark_fast_moe_allowed(I_rank, dspark_cfg_.tp1_fast_moe) &&
                 (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
                 ((I_shared & 31) == 0) &&
                 (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
@@ -522,7 +520,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 }
             }
             ds41::dspark_diet_p20a::DsparkMxfp4SharedBundle sh_fp4{};
-            if (use_p20a_dense_fp4) {
+            // At width 2304 the older path always reads the FP8 shared expert, so this one does too: the switch between the two
+            // (DS41_TP1_DSPARK_FAST_MOE) must not change a bit.
+            if (use_p20a_dense_fp4 && I_rank != ds41::moe_w2::kTp1InterPerRank) {
                 sh_fp4.w1 = fp4_lw.shared_w1;
                 sh_fp4.w3 = fp4_lw.shared_w3;
                 sh_fp4.w2 = fp4_lw.shared_w2;
@@ -576,7 +576,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     d_moe_act_fp8_, d_moe_act_sc_,
                     d_sub_out_,
                     M_cur, E_mtp, I_rank, H, sm_count_,
-                    use_pdl, stream_, w2_dmr_sink);
+                    use_pdl, stream_, w2_dmr_sink, draft_expert_wait(mtp_idx));
                 if (!check_cuda(m3_err, "run_dspark_moe_p15d_m3", err_out)) return false;
             } else if (use_z2b_sh2) {
                 // Pass 27C: 0-ULP Z2B-MXFP8 DSpark `shared_w2` (no edits needed to ds41_dspark_body_opt.cuh!)
@@ -621,7 +621,10 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                         d_router_raw_, d_router_eids_, d_router_rw_,
                         d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_,
                         d_pair_slot_, d_num_active_, d_moe_work_ctr_, M_cur, E_mtp, H, stream_),
-                        "launch dspark z2b router", err_out)) return false;
+                        "launch dspark z2b router", err_out) ||
+                    !check_cuda(ds41::dspark_expert_cache::launch_dspark_expert_wait(
+                        draft_expert_wait(mtp_idx), d_active_exp_, d_num_active_, false, stream_),
+                        "launch dspark z2b expert wait", err_out)) return false;
                 ds41::dspark_body_opt::launch_dspark_moe_w1w3(
                     d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                     lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
@@ -666,7 +669,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     overlap_sh ? ev_moe_in_ready_ : nullptr,
                     overlap_sh ? ev_shared_done_ : nullptr,
                     sh_fp4,
-                    w2_dmr_sink);
+                    w2_dmr_sink, draft_expert_wait(mtp_idx));
                 if (!check_cuda(moe_err, "launch_dspark_moe_sublayer_fast", err_out)) return false;
             }
             if (!check_cuda(cudaGetLastError(), "run_dspark_moe_p15d", err_out)) return false;
@@ -707,11 +710,12 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
 
         // Layer 0 Dedup Entry (`B + 1` rows -> fused embed + mHC init + norm + MXFP8 quant!)
         const DsparkLayerWeights& lw0 = dsp.layers[0];
+        if (!embed_source(d_dspark_dedup_ids_, M_ded, embed, err_out)) return false;
         ds41::dspark_body_opt::launch_dspark_dedup_embed_mhc_init_norm_quant(
-            d_dspark_dedup_ids_, ew.data, ew.dtype,
+            embed.ids, embed.data, embed.dtype,
             lw0.attn_norm.data, lw0.attn_norm.dtype,
             d_h4_a_, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
-            M_ded, H, ew.rows, kRmsNormEps, stream_);
+            M_ded, H, embed.rows, kRmsNormEps, stream_);
 
         for (int m = 0; m < dsp.num_layers; ++m) {
             const DsparkLayerWeights& lw = dsp.layers[m];
@@ -1019,8 +1023,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
     }
 
     dspark_conf_x_pre_ptr_ = d_h4_b_;
+    if (!embed_source(d_token_ids_, M_d, embed, err_out)) return false;
     rt_embed_mhc_init_kernel<<<dim3((H + 255) / 256, M_d), 256, 0, stream_>>>(
-        d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M_d, H, ew.rows);
+        embed.ids, embed.data, embed.dtype, d_h4_a_, d_pre_mix_a_, M_d, H, embed.rows);
 
     auto launch_dspark_mhc = [&](const __nv_bfloat16* h4_src, const DenseTensorView& fn) {
         if (fn.dtype == ds41::pack::DTYPE_BF16 && ((H4 & 31) == 0)) {
@@ -1147,7 +1152,7 @@ uint64_t Ds41Tp4Runtime::dspark_moe_m3_pdl_layer_geometry_digest() const noexcep
             dspark_cfg_.body_opt &&
             (dsp.topk == kDsparkTopK) &&
             (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
-            ds41::moe_w2::dspark_width(I_rank) &&
+            ds41::dspark_moe_m3::dspark_fast_moe_allowed(I_rank, dspark_cfg_.tp1_fast_moe) &&
             (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
             ((I_shared & 31) == 0) &&
             stock_scratch_ok;
@@ -1179,9 +1184,11 @@ const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept
     for (int m = 0; m < n_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
         if (!lw.bound) continue;
+        if (!ds41::dspark_moe_m3::dspark_fast_moe_allowed(lw.experts.inter_per_rank, dspark_cfg_.tp1_fast_moe)) return "tp1_fast_moe_off";
         if (lw.shared_replicated) return "shared_replicated";
-        if (!ds41::moe_w2::c1_width(lw.experts.inter_per_rank) ||
+        if (!ds41::dspark_moe_m3::m3_width(lw.experts.inter_per_rank) ||
             lw.shared_w1.rows != lw.experts.inter_per_rank) return "inter_dim_mismatch";
+        if (!ds41::dspark_moe_m3::dspark_fast_moe_allowed(lw.experts.inter_per_rank, dspark_cfg_.tp1_fast_moe)) return "tp1_fast_moe_off";
         if (((lw.experts.is_hybrid_s1) != (lw.experts.d_s1_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s3) != (lw.experts.d_s3_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s2) != (lw.experts.d_s2_offs != nullptr))) {
@@ -1220,7 +1227,7 @@ uint32_t Ds41Tp4Runtime::dspark_moe_m3_pdl_eligible_layer_mask() const noexcept 
     const int n_layers = (dsp.num_layers < 32) ? dsp.num_layers : 32;
     for (int m = 0; m < n_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
-        if (!lw.bound) continue;
+        if (!lw.bound || !ds41::dspark_moe_m3::dspark_fast_moe_allowed(lw.experts.inter_per_rank, dspark_cfg_.tp1_fast_moe)) continue;
         const bool run_shared = (!lw.shared_replicated) || (R == 0);
         const auto p = build_dspark_moe_m3_layer_params(
             lw, dsp.topk, /*M_cur=*/1, kHiddenSize, sm_count_, run_shared,

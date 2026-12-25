@@ -31,6 +31,18 @@ Ds41ModelWeights::~Ds41ModelWeights() {
 }
 
 void Ds41ModelWeights::release() {
+    for (void* p : side_state_.owned_packed12_dev_ptrs) {
+        if (p) cudaFree(p);
+    }
+    if (const auto* ops = ::ds41::gb10_carveout::get_runtime_ops(); ops && ops->free_slab) {
+        for (auto& reg : side_state_.carveout_regions) {
+            if (reg.valid()) ops->free_slab(reg);
+        }
+    }
+    if (const auto* vhooks = ::ds41::vision_offload::get_engine_hooks(); vhooks && vhooks->detach_owner) {
+        vhooks->detach_owner(this);
+    }
+    side_state_ = SideState{};
     if (cert_int8_head_.w_int8) {
         ds41::cert_p17c::cuda::unregister_decoupled_hi4_plane(cert_int8_head_.w_int8);
     }
@@ -43,6 +55,8 @@ void Ds41ModelWeights::release() {
         registered_host_slab_ = nullptr;
     }
     embed_w_ = DenseTensorView{};
+    embed_cache_ = nullptr;
+    draft_experts_ = nullptr;
     final_norm_w_ = DenseTensorView{};
     head_w_ = DenseTensorView{};
     cert_int8_head_ = CertInt8HeadView{};
@@ -52,6 +66,10 @@ void Ds41ModelWeights::release() {
     dspark_ = Ds41DsparkWeights{};
     num_bound_layers_ = 0;
     head_vocab_offset_ = 0;
+    nvme_offload_active_ = false;
+    tp2_experts_bin_path_.clear();
+    has_checkpoint_sha256_ = false;
+    checkpoint_sha256_.fill(0u);
 }
 
 bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string* err_out,
@@ -335,7 +353,7 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
 bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     namespace g16 = ds41::lmhead_g16;
     if (!fits_lmhead_g16()) {
-        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of three or four ranks";
+        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of two, three, or four ranks";
         return false;
     }
     const size_t V = static_cast<size_t>(head_w_.rows), plane = V * g16::kRowBytes, bounds = V * sizeof(float);
@@ -495,9 +513,21 @@ void Ds41ModelWeights::set_manual_global(
     rank_ = rank;
     world_size_ = world_size;
     embed_w_ = embed_w;
+    embed_cache_ = nullptr;
     final_norm_w_ = final_norm_w;
     head_w_ = head_w;
     head_vocab_offset_ = head_vocab_offset;
+}
+
+bool Ds41ModelWeights::attach_embed_cache(ds41::embed_offload::EmbedNvmeCache* cache, std::string* err_out) {
+    if (!cache || !cache->ready() || embed_w_.data || embed_w_.dtype != ds41::pack::DTYPE_BF16 ||
+        embed_w_.rows != static_cast<int>(cache->geometry().vocab) ||
+        embed_w_.cols != static_cast<int>(cache->geometry().cols)) {
+        if (err_out) *err_out = "the embed.weight row cache does not match the bound pack";
+        return false;
+    }
+    embed_cache_ = cache;
+    return true;
 }
 
 void Ds41ModelWeights::set_manual_layer(int layer_id, const LayerWeights& lw) {
@@ -626,7 +656,8 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
     const std::string& prefix,
     int num_experts,
     Mxfp4ExpertTable& out,
-    std::string* err_out
+    std::string* err_out,
+    int draft_layer
 ) {
     if (num_experts <= 0) {
         if (err_out) *err_out = "Invalid num_experts for prefix " + prefix;
@@ -635,6 +666,13 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
     std::vector<const uint8_t*> h_w1(num_experts), h_w3(num_experts), h_w2(num_experts);
     std::vector<const uint8_t*> h_s1(num_experts), h_s3(num_experts), h_s2(num_experts);
     std::vector<const uint32_t*> h_o1(num_experts, nullptr), h_o3(num_experts, nullptr), h_o2(num_experts, nullptr);
+
+    // Weights that the loader gave to the store have an address only while they are in a slot. Everything else about them
+    // is checked as usual, with the start of the pool in place of the address.
+    const auto* const store = draft_layer >= 0 ? draft_experts_ : nullptr;
+    const auto weight_at = [&](const ds41::pack::TensorEntry* te, int e, int part) {
+        return store ? store->resident(draft_layer, e, part) : loader.tensor_data(te);
+    };
 
     int inter_rank = 0;
     int hidden_dim = 0;
@@ -660,9 +698,9 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
             inter_rank = static_cast<int>(ew1->shape[0]);
             hidden_dim = static_cast<int>(ew1->shape[1]) * 2;
         }
-        h_w1[e] = loader.tensor_data(ew1);
-        h_w3[e] = loader.tensor_data(ew3);
-        h_w2[e] = loader.tensor_data(ew2);
+        h_w1[e] = weight_at(ew1, e, 0);
+        h_w3[e] = weight_at(ew3, e, 1);
+        h_w2[e] = weight_at(ew2, e, 2);
         h_s1[e] = loader.tensor_data(es1);
         h_s3[e] = loader.tensor_data(es3);
         h_s2[e] = loader.tensor_data(es2);
@@ -682,9 +720,9 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
             }
             return d;
         };
-        const auto d_w1 = mk_desc(ew1, h_w1[e]);
-        const auto d_w3 = mk_desc(ew3, h_w3[e]);
-        const auto d_w2 = mk_desc(ew2, h_w2[e]);
+        const auto d_w1 = mk_desc(ew1, store ? store->pool() : h_w1[e]);
+        const auto d_w3 = mk_desc(ew3, store ? store->pool() : h_w3[e]);
+        const auto d_w2 = mk_desc(ew2, store ? store->pool() : h_w2[e]);
         const auto d_s1 = mk_desc(es1, h_s1[e]);
         const auto d_s3 = mk_desc(es3, h_s3[e]);
         const auto d_s2 = mk_desc(es2, h_s2[e]);
@@ -777,6 +815,8 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
         (!any_hyb_1 || out.d_s1_offs != nullptr) &&
         (!any_hyb_3 || out.d_s3_offs != nullptr) &&
         (!any_hyb_2 || out.d_s2_offs != nullptr);
+
+    if (store) return true; // the descriptors below hold fixed addresses, and only the prefill of main layers uses them
 
     // Pass 18C: Pre-encode per-expert Blackwell sm_121a TMA 2D descriptors (zero weight copy!).
     (void)ds41::prefill_moe_tma::build_expert_tma_tables(
@@ -969,7 +1009,7 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
-        if (!bind_experts_with_prefix(loader, fp + "experts.", e_mtp, dw.experts, err_out)) {
+        if (!bind_experts_with_prefix(loader, fp + "experts.", e_mtp, dw.experts, err_out, m)) {
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
@@ -1016,15 +1056,53 @@ bool Ds41ModelWeights::bind_from_pack(
     int rank,
     int world_size,
     bool require_all_40,
-    std::string* err_out
+    std::string* err_out,
+    const std::string& experts_bin_path,
+    ds41::dspark_expert_cache::DsparkExpertStore* draft_experts
 ) {
+    const std::string preset_expb = tp2_experts_bin_path_;
     release();
+    draft_experts_ = draft_experts;
     if (!ds41::tp::valid_rank(rank, world_size)) {
         if (err_out) *err_out = "Invalid TP rank/world_size configuration";
         return false;
     }
     rank_ = rank;
     world_size_ = world_size;
+    if (loader.header().version != 0u) {
+        std::memcpy(checkpoint_sha256_.data(), loader.header().checkpoint_sha256, 32u);
+        has_checkpoint_sha256_ = true;
+    }
+
+    // NVMe-offload worlds (`W <= 2`) external routed experts (`rank{r}.experts.bin`):
+    // Resolved via explicit argument, prior `set_tp2_experts_bin_path()`, or `DS41_TP2_EXPERTS_BIN`.
+    // Missing in-pack routed experts (`layers.{L}.ffn.experts.*`) are permitted ONLY on W <= 2 when
+    // external `experts.bin` is active; W=3 and W=4 remain strictly fail-closed.
+    const auto offload_spec = ds41::tp::NvmeOffloadSpec::for_world(world_size_);
+    if (offload_spec.active) {
+        const char* env_expb = std::getenv("DS41_TP2_EXPERTS_BIN");
+        std::string resolved_expb = !experts_bin_path.empty()
+            ? experts_bin_path
+            : (!preset_expb.empty() ? preset_expb : ((env_expb && env_expb[0] != '\0') ? std::string(env_expb) : std::string{}));
+        const bool pack_has_routed = tp2_stage_a::pack_has_routed_experts(loader.entries());
+        if (!resolved_expb.empty()) {
+            if (::access(resolved_expb.c_str(), R_OK) != 0) {
+                if (err_out) {
+                    *err_out = "WORLD=" + std::to_string(world_size_) + " experts.bin is not readable: " + resolved_expb;
+                }
+                return false;
+            }
+            nvme_offload_active_   = true;
+            tp2_experts_bin_path_ = resolved_expb;
+        } else if (!pack_has_routed) {
+            if (err_out) {
+                *err_out = "WORLD=" + std::to_string(world_size_) +
+                           " split pack has no routed experts in .ds41 and no experts.bin path "
+                           "(pass experts_bin_path or set DS41_TP2_EXPERTS_BIN)";
+            }
+            return false;
+        }
+    }
 
     // When PackVmmLoader allocated its slab directly via cudaMalloc (`slab_is_device() == true`),
     // pointers are ALREADY native GPU device pointers (250 GB/s DRAM / 1536 GB/s L2-hot)!
@@ -1032,21 +1110,25 @@ bool Ds41ModelWeights::bind_from_pack(
     if (!loader.slab_is_device()) {
         int pageable_access = 0;
         (void)cudaDeviceGetAttribute(&pageable_access, cudaDevAttrPageableMemoryAccess, 0);
-        if (!pageable_access && loader.payload_bytes() > 0) {
-            if (const auto* first = loader.find("norm.weight")) {
-                const uint8_t* ptr = loader.tensor_data(first);
-                if (ptr && first->data_offset >= loader.header().data_offset) {
-                    void* slab_base = const_cast<uint8_t*>(ptr - (first->data_offset - loader.header().data_offset));
-                    if (cudaHostRegister(slab_base, loader.payload_bytes(),
-                                         cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
-                        registered_host_slab_ = slab_base;
-                    }
-                }
+        if (!pageable_access && loader.slab_data() && loader.payload_bytes() > 0) {
+            void* slab_base = const_cast<uint8_t*>(loader.slab_data());
+            if (cudaHostRegister(slab_base, loader.payload_bytes(),
+                                 cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
+                registered_host_slab_ = slab_base;
             }
         }
     }
 
-    if (!bind_dense(loader, "embed.weight", embed_w_, require_all_40, err_out)) return false;
+    const auto* embed_e = loader.find("embed.weight");
+    if (embed_e && loader.external_payload_bytes() != 0u && loader.is_tensor_skipped(embed_e)) {
+        embed_w_.dtype  = embed_e->dtype; // shape only, see attach_embed_cache()
+        embed_w_.rows   = static_cast<int>(embed_e->shape[0]);
+        embed_w_.cols   = static_cast<int>(embed_e->shape[1]);
+        embed_w_.nbytes = embed_e->data_nbytes;
+        embed_w_.ndim   = embed_e->ndim;
+    } else if (!bind_dense(loader, "embed.weight", embed_w_, require_all_40, err_out)) {
+        return false;
+    }
     if (embed_w_.valid() && embed_w_.rows != kVocabSize) {
         if (err_out) {
             *err_out = "Unsupported sharded embed.weight (rows=" + std::to_string(embed_w_.rows) +
@@ -1180,7 +1262,13 @@ bool Ds41ModelWeights::bind_from_pack(
                 (void)cudaGetLastError(); // Recoverable OOM: fail closed to full BF16 router
             }
         }
-        if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
+        if (tp2_stage_a::allow_missing_pack_routed_experts(world_size_, nvme_offload_active_)) {
+            lw.experts = Mxfp4ExpertTable{};
+            lw.experts.num_experts = kNumRoutedExperts;
+            lw.experts.inter_per_rank = offload_spec.inter_per_rank;
+        } else {
+            if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
+        }
         if (num_bound_layers_ == 0) first_shared_w1_rows = lw.shared_w1.rows;
         const char* why = ds41::tp::check_layer_shards(layer_shard_dims(lw), rank_, world_size_);
         if (!why) why = ds41::tp::check_same_shared_layout(first_shared_w1_rows, lw.shared_w1.rows, world_size_);
@@ -1194,7 +1282,19 @@ bool Ds41ModelWeights::bind_from_pack(
             const std::string ep = p + "engram.";
             (void)bind_dense(loader, ep + "q_weight", lw.engram.q_weight, false, nullptr);
             (void)bind_dense(loader, ep + "k_weight", lw.engram.k_weight, false, nullptr);
-            (void)decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, nullptr);
+            // False only for damaged tensors, not for missing ones.
+            if (!decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, err_out)) return false;
+            // Every rank reads the rows it needs by their global number.
+            if (lw.engram.wkv.valid() && static_cast<int64_t>(lw.engram.wkv.rows) != kEngramKvOutDim) {
+                if (err_out) *err_out = ep + "wkv has only some of its rows, pack again without --shard-engram-wkv";
+                return false;
+            }
+            // The kernels take the sizes from the model, so they would read past the end of a smaller scale tensor.
+            if (lw.engram.wkv.valid() &&
+                (static_cast<int64_t>(lw.engram.wkv.cols) != kEngramFlatDim || !lw.engram.wkv.fp8_block32_valid)) {
+                if (err_out) *err_out = ep + "wkv or its scale has the wrong shape, pack again";
+                return false;
+            }
             if (env_engram_gate_fast() && lw.engram.q_weight.valid() && lw.engram.k_weight.valid() &&
                 !build_engram_weight_product(lw.engram, err_out)) {
                 return false;
@@ -1214,6 +1314,13 @@ bool Ds41ModelWeights::bind_from_pack(
     // Bind optional Stock 3-Layer DSpark (`mtp.0/1/2`) weights if present in pack
     if (!bind_dspark_from_pack(loader, err_out)) {
         return false;
+    }
+
+    // Record optional lazy Vision NVMe offload active state on NVMe-offload worlds (`W <= 2`)
+    // when SEC_VISION_VIT was skipped at boot (0 MiB resident during text serving).
+    if (offload_spec.active &&
+        (loader.skip_section_mask() & (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u) {
+        side_state_.vision_offload_active = true;
     }
 
     return num_bound_layers_ > 0;

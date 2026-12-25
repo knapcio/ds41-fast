@@ -67,6 +67,7 @@ struct C1AdaptConfig {
     bool pld_stochastic = true;  // DS41_C1_PLD_STOCHASTIC (default 1 since v0.11.0)
     int  pld_min_match  = kDefaultMinMatch; // DS41_C1_PLD_MIN_MATCH (default 6, [4..64])
     int  pld_min_tokens = kDefaultMinToks;  // DS41_C1_PLD_MIN_TOKENS (default 3, [1..8])
+    int  pld_max_k      = 0;     // DS41_C1_PLD_MAX_K (8 with two ranks, else 0 = depth of the drafter), see long_copy_target()
     bool spec_stats     = false; // DS41_C1_SPEC_STATS (default 0)
 
     static bool parse_default_on_val(const char* v) noexcept {
@@ -101,9 +102,10 @@ struct C1AdaptConfig {
         pld_min_match  = std::clamp(pld_min_match, static_cast<int>(pld::PromptLookup::kGram),
                                     pld::PromptLookup::kMaxBackward);
         pld_min_tokens = std::clamp(pld_min_tokens, 1, pld::PldResult::kMaxDraft);
+        pld_max_k      = pld_max_k <= 0 ? 0 : std::clamp(pld_max_k, kMinAdaptK, kHardMaxK);
     }
 
-    static C1AdaptConfig from_env() noexcept {
+    static C1AdaptConfig from_env(int world_size = 4) noexcept {
         C1AdaptConfig cfg{};
         cfg.adapt_depth    = parse_default_on("DS41_C1_ADAPT_DEPTH");
         cfg.adapt_max_k    = parse_int_clamped("DS41_C1_ADAPT_MAX_K", kDefaultMaxK, kMinAdaptK, kHardMaxK);
@@ -114,6 +116,7 @@ struct C1AdaptConfig {
                                                pld::PromptLookup::kMaxBackward);
         cfg.pld_min_tokens = parse_int_clamped("DS41_C1_PLD_MIN_TOKENS", kDefaultMinToks,
                                                1, pld::PldResult::kMaxDraft);
+        cfg.pld_max_k      = parse_int_clamped("DS41_C1_PLD_MAX_K", world_size == 2 ? kHardMaxK : 0, 0, kHardMaxK);
         cfg.spec_stats     = parse_opt_in("DS41_C1_SPEC_STATS");
         cfg.canonicalize();
         return cfg;
@@ -140,6 +143,7 @@ struct C1AdaptConfig {
         mix(static_cast<uint64_t>(c.adapt_max_k));
         mix(static_cast<uint64_t>(c.pld_min_match));
         mix(static_cast<uint64_t>(c.pld_min_tokens));
+        if (c.pld_max_k > 0) mix(static_cast<uint64_t>(c.pld_max_k));
         return h ? h : 0x4331414450543031ULL;
     }
 };
@@ -299,6 +303,7 @@ struct C1AdaptiveDepthState {
     int      escalation_cooldown   = 0;
     int      consec_pld_low_accept = 0;
     int      pld_cooldown          = 0;
+    bool     last_pld_full         = false; // every token of the last copy held
     bool     m9_tested             = false;
     double   neural_rate_ema       = 0.0; // deterministic modeled tok/ms
     uint64_t neural_steps          = 0u;
@@ -317,6 +322,7 @@ struct C1AdaptiveDepthState {
         escalation_cooldown   = 0;
         consec_pld_low_accept = 0;
         pld_cooldown          = 0;
+        last_pld_full         = false;
         m9_tested             = false;
         neural_rate_ema       = 0.0;
         neural_steps          = 0u;
@@ -378,6 +384,16 @@ struct C1AdaptiveDepthState {
             }
         }
         return std::clamp(k, 0, max_allowed);
+    }
+
+    // How many tokens a copy may have. It follows the depth of the drafter, which grows only on neural steps, so a
+    // file that is copied from start to end would stay at five. DS41_C1_PLD_MAX_K lets a long repeat go deeper as long
+    // as every token of the last copy held.
+    int long_copy_target(const pld::PldResult& cand, int neural_k, const C1AdaptConfig& cfg) const noexcept {
+        if (cfg.pld_max_k <= neural_k || !last_pld_full || static_cast<int>(cand.match_len) < kStrongMatchBypass) {
+            return neural_k;
+        }
+        return std::clamp(static_cast<int>(cand.count), neural_k, cfg.pld_max_k);
     }
 
     // §4.3: Choose between PLD and Neural drafting using frozen cost tables and
@@ -565,6 +581,7 @@ struct C1AdaptiveDepthState {
             pld_surv.observe(proposed, accepted);
         }
         ++pld_steps;
+        last_pld_full = proposed > 0 && accepted >= proposed;
         if (accepted < 2) {
             ++consec_pld_low_accept;
             if (consec_pld_low_accept >= 2) {

@@ -46,6 +46,7 @@
 #include "ds41_config.h"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_uring.hpp"
+#include "ds41_nvme_offload_spec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -503,6 +504,23 @@ inline CacheAutoSizeResult parse_engram_cache_mib_spec(
     const size_t total_used = detail::saturating_add(kv_budget_mib, res.cache_mib);
     res.post_alloc_free_mib = (mem_available_mib > total_used) ? (mem_available_mib - total_used) : 0u;
     return res;
+}
+
+// RAM for the 4-way row cache out of the `granted_mib` that the floors leave: never more, and with automatic sizing
+// at most 384 MiB. Below 64 MiB the 4-way cache is off (0). It rounds its sets down to a power of two, so the
+// sharded cache keeps more rows in such a small grant.
+inline constexpr size_t kRowCache4WayAutoMiB = 384u;
+inline constexpr size_t kRowCache4WayMinMiB  = 64u;
+
+constexpr size_t rowcache_4way_mib(size_t granted_mib, bool auto_size) noexcept {
+    if (granted_mib < kRowCache4WayMinMiB) return 0u;
+    return auto_size ? std::min(granted_mib, kRowCache4WayAutoMiB) : granted_mib;
+}
+
+// DS41_ENGRAM_SAFETY_FLOOR_MIB when unset.
+constexpr size_t default_post_runtime_floor_mib(int world_size) noexcept {
+    const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
+    return spec.engram_floor_mib > 0u ? spec.engram_floor_mib : kPostRuntimeSafetyFloorMiB;
 }
 
 inline size_t parse_engram_safety_floor_mib_spec(

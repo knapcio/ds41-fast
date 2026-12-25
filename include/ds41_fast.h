@@ -27,6 +27,7 @@ extern "C" {
 #define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)
 #define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
 #define DS41_CAP_PER_REQ_GLP       (1ULL << 11) // per-request GLP enable/disable via ds41_submit_opts_t::flags
+#define DS41_CAP_REQ_FLAG_GRAMMAR  (1ULL << 12) // ds41_submit_opts_t::flags may contain DS41_REQ_FLAG_GRAMMAR
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -194,7 +195,11 @@ typedef struct ds41_image_input_t {
 // Setting both bits simultaneously or setting GLP_ENABLE when --glp is not loaded returns DS41_ERR_INVALID_ARG.
 #define DS41_REQ_FLAG_GLP_DISABLE  (1u << 0) // Force GLP OFF for this request (0-ULP stock, cache namespace 0)
 #define DS41_REQ_FLAG_GLP_ENABLE   (1u << 1) // Force GLP ON for this request (requires engine glp_enabled == 1)
-#define DS41_REQ_FLAG_KNOWN_MASK   (DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE)
+// The caller installs a grammar right after this submit. The prefill of such a prompt shares no pass over the experts, and the
+// choice between a cached prefix and a cold prefill has to know that. Set it only with DS41_CAP_REQ_FLAG_GRAMMAR: older
+// libraries refuse unknown bits.
+#define DS41_REQ_FLAG_GRAMMAR      (1u << 2)
+#define DS41_REQ_FLAG_KNOWN_MASK   (DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE | DS41_REQ_FLAG_GRAMMAR)
 
 // Optional extended submission flags for ds41_engine_submit_ex() (zero-initialized = default).
 // `cache_salt_hash` is an exact caller-supplied 64-bit prefix-cache namespace identifier

@@ -23,6 +23,9 @@
 #if defined(__CUDACC__) || defined(DS41_USE_CUDART)
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+namespace ds41::vision_offload {
+class VisionNvmeOffloadManager;
+}
 #endif
 
 namespace ds41::vision {
@@ -90,6 +93,13 @@ bool pack_has_all_vision_tensors(
 // Detect whether a PackVmmLoader holds full replicated (925.58 MiB) or TP4-sharded
 // (232.43 MiB) vision tensors. Fails closed (`None`) on partial or mixed layouts.
 ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout(
+    const ds41::pack::PackVmmLoader& loader,
+    std::string* err_out = nullptr
+);
+
+// Metadata-only variant that does NOT require `loader.tensor_data(e) != nullptr`
+// (used when `SEC_VISION_VIT` is skipped for lazy NVMe offload at boot).
+ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout_metadata(
     const ds41::pack::PackVmmLoader& loader,
     std::string* err_out = nullptr
 );
@@ -227,6 +237,18 @@ bool load_vision_pack_cuda(
     uint32_t tp_size = 1u
 );
 
+// Stream verified vision weights from a `VisionNvmeOffloadManager` straight into a
+// single `cudaMalloc` slab via a bounded 16 MiB O_DIRECT bounce buffer (zero 2x spike).
+bool load_vision_weights_from_offload_manager(
+    ds41::vision_offload::VisionNvmeOffloadManager& mgr,
+    VisionWeights1214& out,
+    cudaStream_t stream = nullptr,
+    std::string* err_out = nullptr,
+    uint32_t tp_rank = 0u,
+    uint32_t tp_size = 1u,
+    bool* out_oom = nullptr
+);
+
 void free_vision_weights(VisionWeights1214& w) noexcept;
 
 class VisionEncoder1214 {
@@ -251,12 +273,21 @@ public:
         uint32_t tp_rank = 0u,
         uint32_t tp_size = 1u
     );
+    bool init_from_offload_manager(
+        ds41::vision_offload::VisionNvmeOffloadManager& mgr,
+        cudaStream_t stream = nullptr,
+        std::string* err_out = nullptr,
+        uint32_t tp_rank = 0u,
+        uint32_t tp_size = 1u
+    );
     bool init_with_weights(const VisionWeights1214& w, std::string* err_out = nullptr);
     // Pre-allocate worst-case encoder workspace + patch stage BEFORE Engram sizing:
     //   - TP1: ~211.30 MiB (190.69 MiB ws + 20.61 MiB FP32 patch stage)
     //   - TP4: ~86.58 MiB/rank (76.28 MiB lifetime-aliased ws + 10.30 MiB BF16 patch stage)
     bool reserve_max_workspace(std::string* err_out = nullptr);
     size_t reserved_workspace_bytes() const noexcept;
+    // By how much the buffers have to grow for a workspace and a patch stage of these sizes.
+    size_t growth_bytes(size_t workspace, size_t patch_stage) const noexcept;
     void release() noexcept;
 
     bool is_ready() const noexcept { return weights_.valid(); }

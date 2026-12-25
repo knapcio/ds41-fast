@@ -341,8 +341,10 @@ struct Plan {
 // be non-increasing in d, so the d-th row of a request is never taken before its (d-1)-th.
 // `epoch` rotates ties between requests. `sweep` ignores the objective and cycles through the sizes.
 // `weight`: one positive value per request (finish_weights), or null to count every token the same.
+// `Cost`: CostTable, or with a part of the experts on NVMe tp2::RowCost.
+template <typename Cost>
 inline Plan plan(const std::vector<std::vector<float>>& survival, int max_depth, int row_cap,
-                 float mean_ctx, uint64_t epoch, const CostTable& cost, bool sweep = false,
+                 float mean_ctx, uint64_t epoch, const Cost& cost, bool sweep = false,
                  const std::vector<float>* weight = nullptr) {
     const int B = static_cast<int>(survival.size());
     Plan best;

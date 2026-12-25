@@ -1904,9 +1904,90 @@ static void test_pass15j_distributed_fork_recovery() {
     }
 }
 
+// One rank, T > 0, no Gumbel candidate list (DS41_GSAMPLE_TOP8=0): the text of a seed must not depend on the plan.
+static void test_text_does_not_depend_on_the_fork() {
+    // The residual verifier only stands in for the exact Block/Token verifier.
+    REQUIRE(residual_verify_decides(1, 1.0f, false, true));
+    REQUIRE(!residual_verify_decides(1, 1.0f, false, false)); // Gumbel verification
+    REQUIRE(!residual_verify_decides(1, 1.0f, true, false));
+    REQUIRE(!residual_verify_decides(1, 0.0f, false, true));
+    for (const int w : {2, 3, 4})
+        for (const bool top8 : {false, true})
+            for (const bool bv : {false, true}) REQUIRE(!residual_verify_decides(w, 1.0f, top8, bv));
+
+    // A Markov target over V tokens and a drafter close to it, coupled by the same draws. K = 3 drafts, one sibling at
+    // every depth and with every token.
+    constexpr int V = 6, K = 3;
+    float logits[V][V], draft_logits[V][V];
+    for (int a = 0; a < V; ++a) {
+        for (int b = 0; b < V; ++b) {
+            logits[a][b]       = static_cast<float>(((a * 7 + b * 5) % 11) * 0.35);
+            draft_logits[a][b] = logits[a][b] + static_cast<float>(((a * 3 + b * 4) % 5) * 0.30);
+        }
+    }
+    int target_differs = 0, residual_differs = 0, sibling_hits = 0;
+    for (uint64_t seed = 1; seed <= 60; ++seed) {
+        const uint64_t pos = 1000 + seed;
+        const SampleParams sp{seed, 1.0f, 1.0f, 0};
+        // The text without any draft.
+        int32_t text[K + 2];
+        int32_t last = 0;
+        for (int i = 0; i < K + 2; ++i) text[i] = last = sample_token_exact(logits[last], V, pos + static_cast<uint64_t>(i), sp);
+        int32_t drafts[K];
+        last = 0;
+        for (int j = 0; j < K; ++j)
+            drafts[j] = last = sample_token_exact(draft_logits[last], V, pos + static_cast<uint64_t>(j), sp);
+        std::vector<float> rows, draft_rows;
+        for (int j = 0; j <= K; ++j) {
+            const int32_t ctx = j ? drafts[j - 1] : 0;
+            rows.insert(rows.end(), logits[ctx], logits[ctx] + V);
+            if (j < K) draft_rows.insert(draft_rows.end(), draft_logits[ctx], draft_logits[ctx] + V);
+        }
+        for (int d = 0; d < K; ++d) {
+            for (int32_t alt = 0; alt < V; ++alt) {
+                if (alt == drafts[d]) continue;
+                // Gumbel verification as in the engine: walk the target's draws, then the sibling's row.
+                std::vector<int32_t> out;
+                int a = 0;
+                for (;; ++a) {
+                    out.push_back(sample_token_exact(rows.data() + a * V, V, pos + static_cast<uint64_t>(a), sp));
+                    if (a >= K || out.back() != drafts[a]) break;
+                }
+                if (a == d && out.back() == alt) {
+                    out.push_back(sample_token_exact(logits[alt], V, pos + static_cast<uint64_t>(d) + 1, sp));
+                    ++sibling_hits;
+                }
+                target_differs += !std::equal(out.begin(), out.end(), text);
+                // The residual verifier keeps the distribution, but not the text of the seed.
+                SelectiveForkVerifyInput in{};
+                in.primary_target_logits = rows.data();
+                in.primary_draft_logits  = draft_rows.data();
+                in.primary_draft_tokens  = drafts;
+                in.K = K;
+                in.V = V;
+                in.fork_depth = d;
+                in.extra_rows = 1;
+                in.alt_tok    = alt;
+                in.sibling_target_logits = logits[alt];
+                in.step_seed = seed;
+                in.base_pos  = pos;
+                const auto r = verify_selective_fork_exact_fp64(in);
+                REQUIRE(r.num_emitted >= 1);
+                residual_differs += !std::equal(r.emitted_tokens, r.emitted_tokens + r.num_emitted, text);
+            }
+        }
+    }
+    REQUIRE(target_differs == 0);
+    REQUIRE(sibling_hits > 20);
+    REQUIRE(residual_differs > 20);
+    std::printf("[PASS] test_text_does_not_depend_on_the_fork (sibling hits %d, residual verifier: %d other texts of %d)\n",
+                sibling_hits, residual_differs, 60 * K * (V - 1));
+}
+
 } // namespace
 
 int main() {
+    test_text_does_not_depend_on_the_fork();
     test_exhaustive_exact_tvd_proof();
     test_negative_control_naive_double_accept();
     test_selective_fork_planner();

@@ -24,6 +24,7 @@
 
 namespace dd = ds41::engram_dedup_p24d;
 using ds41::runtime::engram_block_rows;
+using ds41::runtime::engram_caller_is_unsplit;
 using ds41::runtime::plan_sp_engram_chunk;
 using ds41::runtime::SpEngramRows;
 
@@ -199,6 +200,7 @@ static void check_row_map(int M, int ma, int world) {
             for (int b = 0, mc = 0; b < half.rows; b += mc) {
                 mc = engram_block_rows(b, half.rows, kCap, true, world);
                 const int m0 = half.off + b;
+                REQUIRE_M(!engram_caller_is_unsplit(map, m0, mc, kCap, true), M); // else the engine rejects the block
                 const auto own = map.window(m0, rank);
                 const auto p = plan_sp_engram_chunk(m0, mc, true, own.first, own.rows);
                 const Slice s = rank_slice(half.rows, rank, world); // the runtime's rows of this microbatch
@@ -231,6 +233,32 @@ static void test_row_map() {
     const SpEngramRows h16{16384, 9216, 3};
     REQUIRE(h16.a_rows() == 3072 && h16.rows(0) == 5462 && h16.rows(1) == 5462 && h16.rows(2) == 5460);
     REQUIRE((SpEngramRows{8192, 4224, 3}.rows(2) == 2728 && SpEngramRows{8192, 0, 3}.rows(2) == 2728));
+}
+
+// The engine rejects a block that contradicts the A/B split of the batch, and no other.
+static void test_unsplit_caller() {
+    const auto blocks = [](const SpEngramRows& map, int first, int rows, bool grid) {
+        int flagged = 0;
+        for (int b = 0, mc = 0; b < rows; b += mc) {
+            mc = engram_block_rows(b, rows, kCap, grid, map.world);
+            flagged += engram_caller_is_unsplit(map, first + b, mc, kCap, grid);
+        }
+        return flagged;
+    };
+    for (const int world : {2, 3, 4}) for (const bool grid : {true, false}) {
+        const int align = ds41::tp::sp_half_align(world);
+        for (int M = 2 * align; M <= kMaxM; M += 128) {
+            const int ma = (M / 2 + align - 1) / align * align;
+            if (ma >= M) continue;
+            const SpEngramRows map{M, ma, world};
+            REQUIRE_M(blocks(map, 0, ma, grid) == 0 && blocks(map, ma, M - ma, grid) == 0, M);
+            REQUIRE_M(blocks({M, 0, world}, 0, M, grid) == 0, M);
+        }
+        // A caller that did not split: a block across the halves, or one of another grid.
+        const SpEngramRows full{kMaxM, 9216, world};
+        REQUIRE(engram_caller_is_unsplit(full, 8192, 2048, kCap, grid));
+        REQUIRE(blocks(full, 0, kMaxM, grid) > 0);
+    }
 }
 
 static void test_toggle() {
@@ -286,6 +314,7 @@ int main() {
     test_toggle();
     test_grid();
     test_row_map();
+    test_unsplit_caller();
     test_dedup_full_block(tok);
 
     REQUIRE(foreign_rows(4077, false, false, tok) > 0); // the chunk seen on four nodes fails without the guard

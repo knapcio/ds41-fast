@@ -199,6 +199,9 @@ struct PrefillQueueItem {
     // held for its prefix can resume, 0 = nobody waits for it. Held requests are never in the queue.
     int32_t  unblock_tokens   = 0;
     uint64_t arrival          = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
+    int32_t  even_rows        = 0; // for next_long_chunk(), 0 = full chunks and a rest
+    int32_t  place_tokens     = 0; // DS41_PREFIX_SPLIT: sorted as if this many rows were left, 0 = remaining_tokens
+    int32_t  order_tokens() const noexcept { return place_tokens > 0 ? place_tokens : remaining_tokens; }
 };
 
 struct PrefillFairness {
@@ -230,6 +233,9 @@ struct PrefillOrder {
     bool     srtf           = false;
     uint32_t max_wait_turns = kMaxWaitTurns;
     int32_t  tie_rows       = 0;
+    // One and two ranks with the experts on the drive: a step may run only the first group of its plan, because the prompt in
+    // it is suspended between two layers or because of DS41_DECODE_SHARE, and some steps run none.
+    bool     one_group      = false;
 
     bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
 
@@ -254,7 +260,7 @@ inline size_t first_long_prompt(const std::vector<PrefillQueueItem>& longs, cons
     size_t best = 0;
     if (!order.srtf || order.tie_rows <= 0 || longs.empty() || order.aged(longs[0]) || longs[0].unblock_tokens > 0) return best;
     for (size_t i = 1; i < longs.size(); ++i) {
-        if (longs[i].remaining_tokens - longs[0].remaining_tokens > order.tie_rows) break; // sorted by it
+        if (longs[i].order_tokens() - longs[0].order_tokens() > order.tie_rows) break; // sorted by it
         if (longs[i].arrival < longs[best].arrival) best = i;
     }
     return best;
@@ -332,6 +338,12 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     return groups;
 }
 
+// May the next group of a step's plan start? Not behind a chunk that stopped between two layers (DS41_PREFILL_SLICE): the
+// engine keeps the state of one suspended chunk, so a second forward would overwrite it. The prompts of the groups that are
+// left out stay in the queue. Only short prompts have several groups in a plan, and with NVMe offload a short one has up to
+// 2,048 tokens, enough to be cut.
+inline constexpr bool prefill_group_may_start(bool chunk_suspended) noexcept { return !chunk_suspended; }
+
 inline constexpr bool worker_is_prefill(uint32_t prompt_total_len, bool prefill_head) noexcept {
     return prompt_total_len != 0u || prefill_head;
 }
@@ -349,6 +361,31 @@ inline bool is_short_prefill_prompt(int32_t total_tokens, bool batch_prefill_ena
 inline int32_t effective_prefill_chunk_cap(int32_t max_chunk, bool is_short) noexcept {
     if (max_chunk <= 1) return 1;
     return is_short ? max_chunk : ((max_chunk / 2) * 2);
+}
+
+// Two nodes read about the same experts from the SSD for a short chunk as for a full one. Below about 10,000 rows the GPU
+// is done first and waits for the drive.
+inline constexpr int32_t kPrefillEvenRowsTp2 = 10240;
+
+// DS41_PREFILL_EVEN_ROWS=<rows>, 0 = off: see next_long_chunk(). Two nodes only, unset or 1 takes the measured value.
+inline int32_t prefill_even_rows(const char* v, int world_size) noexcept {
+    if (world_size != 2) return 0;
+    const int rows = v && v[0] != '\0' ? std::atoi(v) : 1;
+    return rows == 1 ? kPrefillEvenRowsTp2 : std::clamp(rows, 0, 16384);
+}
+
+// Rows of the next chunk of a long prompt that has `remaining` rows left. If the rest behind the full chunks is shorter
+// than `even_rows`, all rows go into the same number of even chunks, unless those would be shorter than that as well.
+// That leaves the bits alone: from DS41_PREFIX_CLASS_MIN_M rows on the kernels give a row the same bits in every chunk,
+// which prefix resume rests on as well (ds41_prefix_resume.hpp). A shorter rest stays as it is.
+// The result depends on the prompt alone, never on other requests.
+inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, int32_t even_rows) noexcept {
+    constexpr int32_t kGranule = 128, kMinRest = 1025;
+    if (remaining <= chunk) return remaining;
+    const int32_t n    = (remaining + chunk - 1) / chunk;
+    const int32_t rest = remaining - (n - 1) * chunk;
+    const int32_t even = std::min(chunk, (remaining / n + kGranule - 1) / kGranule * kGranule);
+    return rest >= even_rows || rest < kMinRest || even < even_rows ? chunk : even;
 }
 
 // Traffic-invariant interleaved prefill scheduler:
@@ -372,7 +409,10 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     auto by_id = [](const PrefillQueueItem& a, const PrefillQueueItem& b) {
         return a.request_id < b.request_id;
     };
-    std::sort(shorts.begin(), shorts.end(), by_id);
+    // With one_group: first come, first served, because newer ones with smaller IDs may keep coming.
+    std::sort(shorts.begin(), shorts.end(), [&](const auto& a, const auto& b) {
+        return order.one_group && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
+    });
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
         if (order.srtf) {
             const bool aged_a = order.aged(a), aged_b = order.aged(b);
@@ -381,7 +421,7 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
                 const bool lead_a = a.unblock_tokens > 0, lead_b = b.unblock_tokens > 0;
                 if (lead_a != lead_b) return lead_a;
                 if (a.unblock_tokens != b.unblock_tokens) return a.unblock_tokens < b.unblock_tokens;
-                if (a.remaining_tokens != b.remaining_tokens) return a.remaining_tokens < b.remaining_tokens;
+                if (a.order_tokens() != b.order_tokens()) return a.order_tokens() < b.order_tokens();
             }
         }
         if (a.wait_turns != b.wait_turns) return a.wait_turns > b.wait_turns;
@@ -391,7 +431,8 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     std::vector<PrefillSlicePlan> plan;
     // At least one fixed-size long slice every four contested turns.
     // Which long prompt gets it is PrefillOrder's decision; newer requests may have smaller IDs.
-    if (fairness && longs.empty()) fairness->consecutive_short = 0;
+    // With one_group an empty queue is no turn: a step that only decodes, or goes on with a suspended chunk, leaves it empty.
+    if (fairness && longs.empty() && !(order.one_group && shorts.empty())) fairness->consecutive_short = 0;
     if (!shorts.empty() && max_short_per_step > 0 &&
         (!fairness || fairness->consecutive_short < PrefillFairness::kMaxShortTurns)) {
         if (fairness && !longs.empty()) ++fairness->consecutive_short;
@@ -407,10 +448,10 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 
     if (!longs.empty()) {
         if (fairness) fairness->consecutive_short = 0;
-        // Strict fixed even chunk size (only final tail can be < fixed_long_chunk)
+        // Strict fixed even chunk size (without even_rows only the final tail can be < fixed_long_chunk)
         int32_t aligned_chunk = effective_prefill_chunk_cap(fixed_long_chunk, /*is_short=*/false);
         const PrefillQueueItem& next = longs[first_long_prompt(longs, order)];
-        int32_t take = std::min(aligned_chunk, next.remaining_tokens);
+        int32_t take = next_long_chunk(next.remaining_tokens, aligned_chunk, next.even_rows);
         plan.push_back({next.request_id, take, false});
     }
     return plan;

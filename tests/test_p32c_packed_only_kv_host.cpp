@@ -194,6 +194,44 @@ void check_forks(bool mla, bool idx) {
     }
 }
 
+void check_write_form() {
+    auto same = [](KvWriteForm f, bool eight, bool keep, bool rescale) {
+        return f.eight_rows == eight && f.keep_neg_zero == keep && f.rescale_index == rescale;
+    };
+    for (int rows : {1, 100, 128, 129, 2048, 2049}) {
+        const bool large = rows >= 129;
+        for (bool prefill_class : {false, true}) {
+            // One node: one form of the bytes for every row count, for prefill and decode.
+            assert(same(kv_write_form(1, rows, prefill_class, false), large, false, true));
+            // Forks: a short chunk goes row by row, which copies its rows to them.
+            assert(same(kv_write_form(1, rows, prefill_class, true), large && !prefill_class, false, true));
+            // Two to four nodes: the prefill class writes the bytes of a sharded chunk, the others as before.
+            for (int world : {2, 3, 4})
+                for (bool fork : {false, true})
+                    assert(same(kv_write_form(world, rows, prefill_class, fork), large && !prefill_class, prefill_class, false));
+        }
+    }
+}
+
+void check_scale_spread() {
+    PackedIndexPage page{};
+    assert(index_scale_spread(page, 0) == 0);
+    auto block = [&](int row, int b, uint8_t byte, uint8_t scale) {
+        page.values[row][b * 16 + 7] = byte;
+        page.scales[row][b] = scale;
+    };
+    block(3, 1, 0x70, 90); // 6.0
+    assert(index_scale_spread(page, 3) == 0); // one block with values
+    block(3, 2, 0x0D, 128); // -3.0
+    assert(index_scale_spread(page, 3) == 37);
+    block(3, 2, 0x0F, 127); // the same value with half the scale
+    assert(index_scale_spread(page, 3) == 37);
+    block(3, 0, 0x88, 1); // zeros with a sign, at the scale of a zero block
+    assert(index_scale_spread(page, 3) == 37);
+    block(3, 3, 0x17, 60);
+    assert(index_scale_spread(page, 3) == 67 && index_scale_spread(page, 2) == 0 && index_scale_spread(page, 4) == 0);
+}
+
 void check_engram() {
     assert(parse_engram_safety_floor_mib_spec(nullptr) == 9216);
     assert(parse_engram_safety_floor_mib_spec("3071") == 3072);
@@ -212,6 +250,8 @@ int main() {
     check_layout();
     check_mla();
     check_index();
+    check_write_form();
+    check_scale_spread();
     for (bool mla : {false, true})
         for (bool idx : {false, true}) check_forks(mla, idx);
     check_engram();

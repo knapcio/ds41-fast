@@ -7,9 +7,9 @@
 // the wrong rows or run past the tensor. These checks run once at bind time. Host only, no
 // CUDA dependency. Every check returns nullptr when the tensor is fine, else what is wrong.
 //
-// Only world_size 3 is checked this strictly: world sizes 1, 2 and 4 also load partial
-// bring-up packs, and their behaviour is unchanged. The one exception is a world_size 4 pack
-// with 768-wide experts, which would take the world_size 3 kernels and scratch sizes.
+// World sizes 2 and 3 are checked strictly at bind time. World sizes 1 and 4 also load
+// partial bring-up packs, and their behaviour is unchanged except that world_size 4 refuses
+// packs whose routed experts are 768-wide (TP3) or 1152-wide (TP2).
 // ============================================================================
 
 #include "ds41_config.h"
@@ -24,7 +24,7 @@ namespace ds41::tp {
 constexpr int head_vocab_offset(int64_t rows, int rank, int world) noexcept {
     if (!valid_rank(rank, world) || rows <= 0 || rows > kVocabSize) return -1;
     if (rows == kVocabSize) return 0;
-    if (world != 3) return static_cast<int>(rank * rows);
+    if (world != 2 && world != 3) return static_cast<int>(rank * rows);
     const Range v = vocab_range(rank, world);
     return rows == v.size() ? static_cast<int>(v.first) : -1;
 }
@@ -80,13 +80,16 @@ constexpr const char* check_shared_experts(const LayerShardDims& d, int rank, in
 // The packer shards or replicates the shared experts of all layers alike. A layer that differs from
 // the first one comes from another pack.
 constexpr const char* check_same_shared_layout(int64_t first_w1_rows, int64_t w1_rows, int world) noexcept {
-    return world == 3 && first_w1_rows != w1_rows ? "ffn.shared_experts width differs from the first layer's" : nullptr;
+    return (world == 2 || world == 3) && first_w1_rows != w1_rows
+               ? "ffn.shared_experts width differs from the first layer's"
+               : nullptr;
 }
 
 constexpr const char* check_layer_shards(const LayerShardDims& d, int rank, int world) noexcept {
     if (!valid_rank(rank, world)) return "invalid rank or world_size";
     if (world == 4 && d.expert_inter == moe_inter_range(0, 3).size()) return "ffn.experts are 768 wide, as in a world_size 3 pack";
-    if (world != 3) return nullptr;
+    if (world == 4 && d.expert_inter == moe_inter_range(0, 2).size()) return "ffn.experts are 1152 wide, as in a world_size 2 pack";
+    if (world != 2 && world != 3) return nullptr;
     const AttnShard a   = attn_shard(rank, world);
     const bool full     = d.wq_b_rows == int64_t{kNumHeads} * kHeadDim;
     const int64_t inter = moe_inter_range(rank, world).size();
@@ -100,10 +103,27 @@ constexpr const char* check_layer_shards(const LayerShardDims& d, int rank, int 
     return check_shared_experts(d, rank, world);
 }
 
+// Validates high-level per-rank TP weight geometry (expert width, attention heads, vocab shard,
+// and Engram hash columns owned out of 24). For world_size == 2: I_rank=1152, 32 heads, 64,640
+// vocab rows, and 12/24 Engram columns.
+constexpr const char* validate_tp_weight_geometry(int rank, int world, int64_t expert_inter, int64_t heads,
+                                                  int64_t vocab_local, int64_t engram_cols) noexcept {
+    if (!valid_rank(rank, world)) return "invalid rank or world_size";
+    if (expert_inter != moe_inter_range(rank, world).size()) return "expert_inter does not match world_size";
+    if (heads != head_range(rank, world).size()) return "heads_per_rank does not match world_size";
+    if (vocab_local != vocab_range(rank, world).size()) return "vocab_local does not match world_size";
+    int64_t expected_engram = 0;
+    for (int h = 0; h < kEngramHashCols; ++h) {
+        if (engram_owner(h, world) == rank) ++expected_engram;
+    }
+    if (engram_cols != expected_engram) return "engram_cols does not match world_size";
+    return nullptr;
+}
+
 // Header of `ds41_cert_int8_head_rank{r}.bin`.
 constexpr const char* check_cert_header(int64_t vocab_total, int64_t vocab_local, int64_t vocab_offset,
                                         int64_t file_rank, int64_t file_world, int rank, int world) noexcept {
-    if (world != 3) return nullptr;
+    if (world != 2 && world != 3) return nullptr;
     if (file_rank != rank || file_world != world) return "written for another rank or world_size";
     if (vocab_total != kVocabSize || !head_shard_is_complete(vocab_local, vocab_offset, rank, world)) {
         return "vocabulary slice is not this rank's";

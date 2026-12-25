@@ -37,6 +37,42 @@ __global__ void rt_embed_mhc_init_kernel(
     h4_out[base + 3 * H + d] = bv;
 }
 
+#if defined(DS41_PACKED_BF16_HPP_INCLUDED)
+// Stage B W1: Exact 0-ULP 12-bit Packed BF16 Embedding Lookup + 4-Stream mHC Init
+// (Credit: Christopher Owen `spark-ds41f` `packed_bf16.py`, Apache-2.0).
+// Opt-in path: 0 impact on standard `rt_embed_mhc_init_kernel` when inactive!
+__global__ void rt_embed_mhc_init_packed12_kernel(
+    const int32_t* __restrict__ token_ids,
+    ::ds41::packed_bf16::PackedBf16DeviceView embed_packed12,
+    __nv_bfloat16* __restrict__ h4_out, // [M, 4, H]
+    float* __restrict__ pre_mix_out,    // [M, 4]
+    int M, int H, int vocab_size,
+    int32_t* topk_count = nullptr, int32_t* candidate_count = nullptr
+) {
+    const int m = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (m >= M) return;
+    if (d == 0) {
+        if (topk_count) topk_count[m] = 0;
+        if (candidate_count) candidate_count[m] = 0;
+        pre_mix_out[m * 4 + 0] = 1.0f;
+        pre_mix_out[m * 4 + 1] = 0.0f;
+        pre_mix_out[m * 4 + 2] = 0.0f;
+        pre_mix_out[m * 4 + 3] = 0.0f;
+    }
+    if (d >= H) return;
+    int tid = token_ids[m];
+    if (tid < 0 || tid >= vocab_size) tid = 0;
+    const uint16_t raw_bf16 = ::ds41::packed_bf16::load_packed12_bf16_u16(embed_packed12, tid, d);
+    const __nv_bfloat16 bv = *reinterpret_cast<const __nv_bfloat16*>(&raw_bf16);
+    const size_t base = static_cast<size_t>(m) * 4 * H;
+    h4_out[base + 0 * H + d] = bv;
+    h4_out[base + 1 * H + d] = bv;
+    h4_out[base + 2 * H + d] = bv;
+    h4_out[base + 3 * H + d] = bv;
+}
+#endif
+
 // v0.7 Native Vision: overwrite image-span rows in d_h4_a_ across all 4 mHC streams.
 // Never launched on text-only prompts (zero overhead, 0-ULP text-only invariance).
 // WH-10 P0-3: When `rx_comp != nullptr` (worker async RoCE receive), verify completion

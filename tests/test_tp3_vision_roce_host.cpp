@@ -338,8 +338,9 @@ void test_switch() {
         CHECK(on != base && on != ds41::fold_ring4_vision_roce_startup_agreement(base, true) &&
               on != ds41::fold_vision_roce_bcast_startup_agreement(base, true), "a tag of its own");
     }
-    CHECK(ds41::tp::tp_feature_policy(3).vision_roce_bcast && ds41::tp::tp_feature_policy(4).vision_roce_bcast &&
-          !ds41::tp::tp_feature_policy(2).vision_roce_bcast, "worlds");
+    CHECK(ds41::tp::tp_feature_policy(2).vision_roce_bcast && ds41::tp::tp_feature_policy(3).vision_roce_bcast &&
+          ds41::tp::tp_feature_policy(4).vision_roce_bcast && !ds41::tp::tp_feature_policy(1).vision_roce_bcast,
+          "worlds");
     std::printf("[PASS] test_switch\n");
 }
 
@@ -532,8 +533,10 @@ void test_bad_arguments() {
     CHECK(root.ring_bcast_root0_bytes(nullptr, nullptr, 0, 0, kStream), "nothing to do");
     CHECK(!root.ring_bcast_root0_bytes(nullptr, buf, 32, 32, kStream) && !worker.ring_bcast_root0_bytes(buf, nullptr, 32, 32, kStream),
           "null buffers");
-    root.world_size_ = 2;
-    CHECK(!root.ring_bcast_root0_bytes(buf, nullptr, 32, 32, kStream), "two ranks");
+    root.world_size_ = 1;
+    CHECK(!root.ring_bcast_root0_bytes(buf, nullptr, 32, 32, kStream), "one rank");
+    root.world_size_ = 5;
+    CHECK(!root.ring_bcast_root0_bytes(buf, nullptr, 32, 32, kStream), "five ranks");
     root.world_size_ = 3;
     CHECK(!root.poisoned_ && !worker.poisoned_ && root.pending_streams == 0, "refused before anything started");
     CHECK(!root.ring_bcast_root0_bytes(buf, nullptr, 32, (1u << 16) + 1, kStream) && root.poisoned_, "chunk above the slot");

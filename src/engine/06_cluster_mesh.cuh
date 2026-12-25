@@ -30,6 +30,7 @@ public:
         world_size_ = world_size;
         tp_policy_ = ds41::tp::tp_feature_policy(world_size);
         poisoned_ = false;
+        ring_fault_logged_ = false;
         worker_shutdown_ = false;
         tcp_barrier_needed_ = false;
         worker_evict_vmm_tx_id_ = 0u;
@@ -185,7 +186,7 @@ public:
         if (ring_wait_l2pf_after_r1_) {
             std::fprintf(stderr, "[ds41_engine] rank=%d DS41_RING_WAIT_L2PF_AFTER_R1=1: the MoE wait prefetches after round 1\n", rank);
         }
-        ring_rsbal_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_rsbal_min_bytes_env();
+        ring_rsbal_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_rsbal_min_bytes_env(world_size);
         ring_pairwise_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_pairwise_min_bytes_env();
         roce_chunk_bytes_ = std::min<size_t>(12u * 1024u * 1024u, kRoceBufBytes); // Pass 14D: 12 MiB 1-chunk ring slots!
         if (const char* eck = std::getenv("DS41_ROCE_CHUNK_KB"); eck && eck[0] != '\0') {
@@ -222,6 +223,8 @@ public:
         skew_reset();
 
         if (world_size <= 1) {
+            // LocalNoOpComm fast path (W=1): fail closed on invalid rank/world, 0 B RDMA slabs, 0 threads.
+            if (world_size != 1 || rank != 0) return false;
             connected_ = true;
             return true;
         }
@@ -234,9 +237,17 @@ public:
             std::fprintf(stderr, "[ds41_engine] rank=%d invalid peers list for world_size=%d\n", rank, world_size);
             return false;
         }
+        if (!control_ports_fit(peers[0].port, world_size)) {
+            std::fprintf(stderr, "[ds41_engine] rank=%d port %d of rank 0 is too high: ports up to %d above it are used\n",
+                         rank, peers[0].port, 100 + world_size - 1);
+            return false;
+        }
 
         std::string rail0_dev, rail1_dev;
         int gid_idx = 3;
+        std::string aux_rail0_dev, aux_rail1_dev;
+        int aux_gid_idx = 3;
+        bool want_quad_rail = false;
         ds41::comm::Ring3Cabling ring3_cabling; // world_size 3: two devices (rails) per peer
         bool tp3_switched = false;              // both peers behind one switched port
         if (world_size == 3) {
@@ -247,7 +258,31 @@ public:
                 return false;
             }
         } else {
-            parse_verbs_csv(verbs_csv, rail0_dev, rail1_dev, gid_idx);
+            // Optional quad-rail 400G mode on W == 2: 4 comma-separated dev[:gid] tokens
+            // ("dev0:gid,dev1:gid,dev2:gid,dev3:gid") split into primary + aux dual-rail links.
+            std::vector<std::string> vtoks;
+            if (world_size == 2 && verbs_csv && verbs_csv[0] != '\0') {
+                std::string s(verbs_csv);
+                size_t pos = 0u;
+                while (pos <= s.size()) {
+                    const size_t comma = s.find(',', pos);
+                    std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+                    while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+                    while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+                    if (!tok.empty()) vtoks.push_back(std::move(tok));
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1u;
+                }
+            }
+            if (world_size == 2 && vtoks.size() == 4u) {
+                const std::string primary_csv = vtoks[0] + "," + vtoks[1];
+                const std::string aux_csv     = vtoks[2] + "," + vtoks[3];
+                parse_verbs_csv(primary_csv.c_str(), rail0_dev, rail1_dev, gid_idx);
+                parse_verbs_csv(aux_csv.c_str(), aux_rail0_dev, aux_rail1_dev, aux_gid_idx);
+                want_quad_rail = !aux_rail0_dev.empty() && !aux_rail1_dev.empty();
+            } else {
+                parse_verbs_csv(verbs_csv, rail0_dev, rail1_dev, gid_idx);
+            }
         }
 
         const int base_port = peers[0].port;
@@ -513,6 +548,7 @@ public:
                 rcfg.stripe_threshold = ring_rsbal_min_bytes_;
                 rcfg.alloc_fn = cuda_pinned_mapped_alloc;
                 rcfg.free_fn = cuda_pinned_free;
+                rcfg.world_size = world_size;
 
                 auto link = std::make_unique<ds41::comm::DualRailRoceLink>();
                 bool linked = false;
@@ -544,6 +580,69 @@ public:
                 link->set_profile_skew(profile_skew_);
                 peer_links_[static_cast<size_t>(peer_r)] = std::move(link);
             }
+        }
+
+        // Optional quad-rail 400G second dual-rail link on W == 2 (rails 2 & 3).
+        // Exchange and verify DS41_VERBS rail count (2 vs 4) over the already-connected TCP control channel
+        // BEFORE entering accept() on base_port + 16 so asymmetric 4-token vs 2-token configs fail closed immediately.
+        if (world_size == 2) {
+            const uint8_t local_rails = want_quad_rail ? 4u : 2u;
+            uint8_t all_rails[2]{0u, 0u};
+            int fail_peer = -1;
+            const auto rail_dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            if (!star_allgather_deadline(rank_, world_size_, rank0_ctrl_fd_, worker_ctrl_fds_.data(),
+                                         &local_rails, all_rails, sizeof(local_rails), rail_dl, &fail_peer)) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d world_size=2 DS41_VERBS rail-count exchange with rank %d failed\n",
+                    rank, fail_peer);
+                shutdown_and_close(false);
+                return false;
+            }
+            if (all_rails[0] != all_rails[1]) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d FATAL: asymmetric world_size=2 DS41_VERBS rail count (rank0=%u rails, rank1=%u rails); "
+                    "configure either 2 or 4 RoCE devices identically on both ranks\n",
+                    rank, static_cast<unsigned>(all_rails[0]), static_cast<unsigned>(all_rails[1]));
+                shutdown_and_close(false);
+                return false;
+            }
+        }
+        if (world_size == 2 && want_quad_rail) {
+            const bool is_srv = (rank == 0);
+            const int peer_r  = rank ^ 1;
+            const int aux_port = base_port + 16;
+            ds41::comm::DualRailConfig acfg{};
+            acfg.rail0_dev = aux_rail0_dev;
+            acfg.rail1_dev = aux_rail1_dev;
+            acfg.gid_idx = aux_gid_idx;
+            acfg.local_ip = peers[static_cast<size_t>(rank)].ip;
+            acfg.peer_ip = peers[static_cast<size_t>(peer_r)].ip;
+            acfg.tcp_port = aux_port;
+            acfg.is_server = is_srv;
+            acfg.buf_bytes = kRoceBufBytes;
+            acfg.stripe_threshold = ring_rsbal_min_bytes_;
+            acfg.alloc_fn = cuda_pinned_mapped_alloc;
+            acfg.free_fn = cuda_pinned_free;
+            acfg.world_size = world_size;
+            auto alink = std::make_unique<ds41::comm::DualRailRoceLink>();
+            bool alinked = false;
+            const int max_attempts = is_srv ? 1 : 20;
+            // Rank 0 is up, its first link works. Every attempt has a timeout of its own (180 s), so they must not add up.
+            const auto retry_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            for (int att = 0; att < max_attempts && (att == 0 || std::chrono::steady_clock::now() < retry_until); ++att) {
+                if (alink->connect(acfg)) { alinked = true; break; }
+                if (!is_srv && att + 1 < max_attempts) usleep(100000);
+            }
+            if (!alinked) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d quad-rail aux DualRailRoceLink port=%d (%s:%d, devs=%s,%s gid=%d) FAILED\n",
+                    rank, aux_port, acfg.peer_ip.c_str(), aux_port,
+                    aux_rail0_dev.c_str(), aux_rail1_dev.c_str(), aux_gid_idx);
+                shutdown_and_close(false);
+                return false;
+            }
+            alink->set_profile_skew(profile_skew_);
+            aux_peer_link_ = std::move(alink);
         }
 
         if (world_size == 3) {
@@ -578,7 +677,8 @@ public:
         // Step 4: Pass 6A/6E Zero-Copy GPU-Polled Direct-4 RoCE Ring Proxy (zero cudaStreamSynchronize!)
         int ring_pin_cpu = -1;
         bool ring_slab_ok = false;
-        if (tp_policy_.gpu_ring && ring_direct_enabled_) {
+        const bool ring_world_policy = tp_policy_.gpu_ring;
+        if (ring_world_policy && ring_direct_enabled_) {
             ds41::comm::GpuDirectRingSlabConfig scfg{};
             scfg.rank = rank_;
             scfg.world_size = world_size_;
@@ -627,7 +727,7 @@ public:
         // Step 4b (Pass 6E): Register ring slab as Direct-MR on every peer link and exchange
         // remote `(vaddr, rkey0, rkey1, layout_checksum)` across all ranks in strict TCP lockstep!
         bool direct_mr_bound = false;
-        if (tp_policy_.gpu_ring) {
+        if (ring_world_policy) {
             if (!exchange_and_bind_direct_slabs(ring_slab_ok && ring_zero_copy_enabled_, direct_mr_bound)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%d direct slab MR exchange failed\n", rank_);
                 shutdown_and_close(false);
@@ -643,12 +743,16 @@ public:
         }
 
         if (ring_slab_ok) {
-            const auto link = [&](int k) {
+            const auto link = [&](int k) -> ds41::comm::DualRailRoceLink* {
+                if (k >= world_size_ - 1) return nullptr;
                 return peer_links_[static_cast<size_t>(ds41::comm::ring_peer_rank(rank_, k, world_size_))].get();
             };
             const std::array links{link(0), link(1), world_size_ == 3 ? nullptr : link(2)};
             if (ring_mesh_.init(rank_, world_size_, links.data(), tp3_switched)) {
                 ring_mesh_.set_direct_mr_enabled(direct_mr_bound);
+                if (world_size_ == 2 && aux_peer_link_ && aux_peer_link_->direct_slab_ready()) {
+                    ring_mesh_.set_aux_peer_link(aux_peer_link_.get());
+                }
                 ds41::comm::GpuDirectRingProxyConfig pcfg{};
                 pcfg.rank = rank_;
                 pcfg.world_size = world_size_;
@@ -923,6 +1027,9 @@ public:
     bool ring_direct_active() const noexcept {
         return ring_direct_enabled_ && ring_alloc_.is_allocated() && ring_proxy_.is_running();
     }
+    bool quad_rail_active() const noexcept {
+        return ring_direct_active() && ring_proxy_.quad_rail_active();
+    }
     bool sparknet_active() const noexcept {
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         return sparknet_.active();
@@ -1014,6 +1121,44 @@ public:
     bool sp_prefill_enabled() const noexcept { return sp_prefill_enabled_; }
     void set_main_stream(cudaStream_t stream) noexcept { main_stream_ = stream; }
 
+    // All ranks take the smallest value that one of them has. For sizes that each rank derives from its own free
+    // memory: ranks that differ would not start. `smallest_rank` gets the first rank with that value.
+    bool agree_on_smallest(int32_t& value, int& smallest_rank, const char* what) const {
+        struct Msg { uint32_t magic; int32_t value; int32_t rank; };
+        constexpr uint32_t kMagic = 0x4D494E31u; // "MIN1"
+        smallest_rank = rank_;
+        if (world_size_ <= 1) return true;
+        if (!connected_ || poisoned_) return false;
+        const Msg mine{kMagic, value, rank_};
+        Msg agreed = mine;
+        const auto recv = [&](int peer, Msg& m, int limit_sec) {
+            const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
+            if (!recv_startup(rank_, peer, fd, &m, sizeof(m),
+                              std::chrono::steady_clock::now() + std::chrono::seconds(limit_sec), what)) {
+                return false;
+            }
+            if (m.magic == kMagic) return true;
+            std::fprintf(stderr, "[ds41_engine] rank=%d %s: rank %d runs another build\n", rank_, what, peer);
+            return false;
+        };
+        // The ranks open their Engram and expert files before this, so it may take a while.
+        if (rank_ == 0) {
+            for (int r = 1; r < world_size_; ++r) {
+                Msg m{};
+                if (!recv(r, m, kStartupAgreementSec)) return false;
+                if (m.value < agreed.value) agreed = Msg{kMagic, m.value, r};
+            }
+            for (int r = 1; r < world_size_; ++r) {
+                if (!startup_send(r, agreed, what)) return false;
+            }
+        } else if (!startup_send(0, mine, what) || !recv(0, agreed, kStartupAgreementSec + kStartupExchangeSec)) {
+            return false;
+        }
+        value = agreed.value;
+        smallest_rank = agreed.rank;
+        return true;
+    }
+
     // Fail-closed cross-rank StartupAgreement verification over TCP control channel.
     // All ranks verify identical ABI, capacity, shard/spec flags, pack/config/engram digests
     // before admitting any requests (audit Pass 7A+8B P1).
@@ -1029,41 +1174,46 @@ public:
             if (err_out) *err_out = "startup agreement failed: cluster mesh not connected";
             return false;
         }
+        constexpr const char* kWhat = "startup agreement";
+        const auto now = std::chrono::steady_clock::now();
         if (rank_ == 0) {
+            const auto deadline = now + std::chrono::seconds(kStartupAgreementSec);
             std::array<ds41::StartupAgreement, ds41::kWorldSize> all_agrees{};
             all_agrees[0] = local;
-            bool recv_ok = true;
-            for (int r = 1; r < world_size_; ++r) {
-                const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (fd < 0 || !recv_all(fd, &all_agrees[static_cast<size_t>(r)], sizeof(ds41::StartupAgreement))) {
-                    recv_ok = false;
-                    if (err_out && err_out->empty()) {
-                        *err_out = "startup agreement failed: TCP recv error from worker rank " + std::to_string(r);
-                    }
-                    break;
-                }
+            bool ok = true;
+            for (int r = 1; ok && r < world_size_; ++r) {
+                ok = recv_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &all_agrees[static_cast<size_t>(r)],
+                                  sizeof(ds41::StartupAgreement), deadline, kWhat);
+                if (!ok && err_out) *err_out = "startup agreement failed: no settings from rank " + std::to_string(r);
             }
-            const bool ok = recv_ok && ds41::verify_cluster_agreement(all_agrees.data(), world_size_, err_out);
-            const uint32_t ack = ok ? 1u : 0u;
+            ok = ok && ds41::verify_cluster_agreement(all_agrees.data(), world_size_, err_out);
+            for (int r = 1; ok && r < world_size_; ++r) { // before the first rank hears that all is well
+                ok = !closed_by_peer(worker_ctrl_fds_[static_cast<size_t>(r)]);
+                if (!ok && err_out) *err_out = "startup agreement failed: rank " + std::to_string(r) + " is gone";
+            }
+            uint32_t ack = ok ? 1u : 0u;
+            const auto send_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupGreetingSec);
             for (int r = 1; r < world_size_; ++r) {
                 const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (fd >= 0) {
-                    (void)send_all(fd, &ack, sizeof(ack));
-                }
+                if (send_all_deadline(fd, &ack, sizeof(ack), send_deadline) || ack == 0u) continue;
+                if (err_out) *err_out = "startup agreement failed: could not send the answer to rank " + std::to_string(r);
+                ok = false;
+                ack = 0u; // for the ranks after it; those before it see rank 0 close the connection
             }
             return ok;
         }
-        if (rank0_ctrl_fd_ < 0 ||
-            !send_all(rank0_ctrl_fd_, &local, sizeof(local))) {
-            if (err_out) *err_out = "startup agreement failed: TCP send error to rank 0";
+        // Rank 0 may be waiting for another rank until its own limit. It knows which one, so it gives up first.
+        const auto deadline = now + std::chrono::seconds(kStartupAgreementSec + kStartupExchangeSec);
+        if (!send_startup(rank_, 0, rank0_ctrl_fd_, &local, sizeof(local), deadline, kWhat)) {
+            if (err_out) *err_out = "startup agreement failed: could not send the settings to rank 0";
             return false;
         }
         uint32_t ack = 0u;
-        if (!recv_all(rank0_ctrl_fd_, &ack, sizeof(ack))) {
-            if (err_out) *err_out = "startup agreement failed: TCP recv ack error from rank 0";
+        if (!recv_startup(rank_, 0, rank0_ctrl_fd_, &ack, sizeof(ack), deadline, kWhat)) {
+            if (err_out) *err_out = "startup agreement failed: no answer from rank 0 (see its log)";
             return false;
         }
-        if (ack == 0u) {
+        if (ack != 1u) {
             if (err_out) *err_out = "startup agreement failed: rank 0 detected cross-rank config mismatch (see rank 0 log)";
             return false;
         }
@@ -1112,9 +1262,9 @@ public:
         }
         ds41::runtime::Tp4CommHooks hooks =
             ds41::runtime::make_roce_comm_hooks(rank_, world_size_, raw_ptrs);
-        if (world_size_ <= 1) return hooks;
+        if (!tp_policy_.uses_rdma) return hooks;
 
-        if (world_size_ >= 2 && world_size_ <= 4) {
+        if (ds41::tp::ring_world(world_size_)) {
             hooks.allreduce_f32 = [this](float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq) -> bool {
                 return this->hypercube_allreduce_f32(d_buf, num_elems, stream, seq, /*bf16_ag_exact=*/false);
             };
@@ -1131,8 +1281,8 @@ public:
             hooks.allgather_host_small = [this](const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq) -> bool {
                 return this->hypercube_allgather_host_small(local_in, out_all, bytes_per_rank, seq, false, false);
             };
-            hooks.vote_bool = [this](bool local_ok, bool* all_ok, uint32_t seq) -> bool {
-                return this->vote_bool_all_ranks(local_ok, all_ok, seq);
+            hooks.vote_bool = [this](bool local_ok, bool* all_ok, uint32_t seq, bool work_queued) -> bool {
+                return this->vote_bool_all_ranks(local_ok, all_ok, seq, work_queued);
             };
             if (ring_direct_active()) {
                 hooks.is_graph_capturable = true;
@@ -1392,6 +1542,14 @@ public:
         hooks.vision_roce_is_ring4 = sparknet_ring4();
         hooks.poison_ring               = [this]() { this->mark_poisoned(); };
         hooks.abort_transport           = [this]() noexcept { this->abort_after_vision_fault(); };
+        if (ring_alloc_.is_allocated()) {
+            if (auto* hc = ring_alloc_.control_host()) {
+                hooks.ring_fault_host = &hc->fault;
+            }
+            if (auto* dc = ring_alloc_.control_dev()) {
+                hooks.ring_fault_dev = &dc->fault;
+            }
+        }
         // Three ranks have no host-sync BF16 AllGather to fall back to, so they need the ring one.
         if (world_size_ == 4 || (tp_policy_.gpu_ring && ring_direct_active() && ring_decode_ag_enabled_)) {
             hooks.allgather_bf16 = [this](
@@ -1441,6 +1599,19 @@ public:
                 };
             }
 #endif
+#if defined(DS41_RING_HAS_ALLGATHER_BYTES)
+            if (ring_direct_active() && ring_prefill_ag_enabled_) {
+                hooks.allgather_bytes_behind = [this](
+                    const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream,
+                    const std::function<bool()>& on_wire
+                ) -> bool {
+                    if (ring_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, /*comm_blocks=*/0,
+                                             ds41::comm::kRingFlagNone, on_wire)) return true;
+                    poison_and_abort_ctrl();
+                    return false;
+                };
+            }
+#endif
             hooks.alltoall_bytes = [this](
                 const void* d_in_4q, void* d_out_4q, size_t quarter_bytes, cudaStream_t stream, uint32_t seq
             ) -> bool {
@@ -1450,8 +1621,9 @@ public:
             if (ds41::prefill_p16b::w2_direct_mr_world_ok(world_size_) &&
                 ring_direct_active() && ring_proxy_.direct_mr_active() && ring_prefill_rs_enabled_ &&
                 !cdfp16_rs_enabled_ && ring_alloc_.control_dev() != nullptr && ring_alloc_.dev_state() != nullptr) {
+                const size_t tx_peers = static_cast<size_t>(world_size_ > 1 ? world_size_ - 1 : 1);
                 const size_t max_q_bytes = std::min(
-                    roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+                    roce_chunk_bytes_, std::min(kRingSlotTxBytes / tx_peers, kRingSlotRxBytes));
                 if (max_q_bytes >= 256u * sizeof(float)) {
                     hooks.w2_direct_mr_enabled            = true;
                     hooks.w2_direct_mr_ring_slots         = ds41::comm::kGpuDirectRingSlots;
@@ -1538,7 +1710,7 @@ public:
             }
 #endif
 #if defined(DS41_RING_HAS_FUSED_IDX_A2A)
-            if (ring_direct_active()) {
+            if (ring_direct_active() && tp_policy_.prefill_indexer) {
                 hooks.ring_direct_a2a_active = ring_proxy_.direct_mr_active();
                 hooks.ring_direct_a2a_max_chunk_bytes = std::min(
                     roce_chunk_bytes_, std::min(kRingSlotTxBytes / 4u, kRingSlotRxBytes));
@@ -1871,7 +2043,7 @@ public:
             if (!from_bg_thread) poisoned_ = true;
             return false;
         };
-        if (!ds41::tp::sp_capable(world_size_) || poisoned_) {
+        if (!ds41::tp::ring_world(world_size_) || poisoned_) {
             return fail_op();
         }
         if (!from_bg_thread) {
@@ -1916,10 +2088,10 @@ public:
 
         size_t total_rx_entries = 0u;
 
-        // 1-factorization over W=4: phase 0 -> r^1, phase 1 -> r^2, phase 2 -> r^3
-        // Disjoint full-duplex pairs {(0,1),(2,3)}, {(0,2),(1,3)}, {(0,3),(1,2)} with zero switch incast!
-        for (int phase = 0; phase < 3; ++phase) {
-            const int peer = rank_ ^ (phase + 1);
+        // 1-factorization over W=4 (or single 1-peer exchange at W=2):
+        // phase k -> ring_peer_rank(rank_, k, world_size_).
+        for (int phase = 0; phase < world_size_ - 1; ++phase) {
+            const int peer = ds41::comm::ring_peer_rank(rank_, phase, world_size_);
             auto* link = peer_links_[static_cast<size_t>(peer)].get();
             if (!link) {
                 return fail_op();
@@ -2480,10 +2652,14 @@ public:
         uint32_t vision_chunk_seq = 0u,
         const WirePrefillSlice* prefill_slice = nullptr,
         const WirePaired32k* paired_32k = nullptr,
-        const ds41::prefill_run::Source* prompt = nullptr
+        const ds41::prefill_run::Source* prompt = nullptr,
+        const ds41::cold_shield::Rows* cold_shield = nullptr,
+        const WireLayerMajor* layer_major = nullptr
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (M <= 0 || !slot_ids || !token_ids || !positions) return false;
+        if (layer_major != nullptr && !layer_major->valid(M)) return false;
+        if (cold_shield != nullptr && !cold_shield->valid(M)) return false;
         if (prefill_slice != nullptr && !prefill_slice->valid()) return false;
         if (paired_32k != nullptr && !paired_32k->valid(M)) return false;
 
@@ -2513,7 +2689,9 @@ public:
                                    (prefill_slice ? kFwdFlagPrefillSlice : 0u) |
                                    (paired_32k ? kFwdFlagPaired32k : 0u) |
                                    (compact ? kFwdFlagCompactPrefill : 0u) |
-                                   (pair_run ? kFwdFlagPairRun : 0u);
+                                   (pair_run ? kFwdFlagPairRun : 0u) |
+                                   (cold_shield ? kFwdFlagColdShield : 0u) |
+                                   (layer_major ? kFwdFlagLayerMajor : 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_FORWARD, static_cast<uint32_t>(M),
                           hdr_flags, prompt_total_len};
         const size_t meta_bytes = static_cast<size_t>(M) * sizeof(int32_t);
@@ -2534,7 +2712,9 @@ public:
         const size_t vis_seq_bytes = has_vis_seq ? sizeof(uint32_t) : 0u;
         size_t total = sizeof(hdr) + row_bytes + snap_bytes + fork_bytes + la_bytes + trunc_bytes + vis_seq_bytes +
                        (prefill_slice ? sizeof(WirePrefillSlice) : 0u) +
-                       (paired_32k ? sizeof(WirePaired32k) : 0u);
+                       (paired_32k ? sizeof(WirePaired32k) : 0u) +
+                       (cold_shield ? sizeof(*cold_shield) : 0u) +
+                       (layer_major ? sizeof(*layer_major) : 0u);
         // Vision-bearing and grammar-masked forwards MUST travel over the exact same TCP FIFO as
         // CMD_VISION_CHUNK / CMD_GRAMMAR_MASK so RDMA ctrl can NEVER overtake staged state!
         const bool force_tcp = has_vis_seq || force_tcp_next_ctrl_;
@@ -2629,6 +2809,14 @@ public:
             std::memcpy(p, paired_32k, sizeof(WirePaired32k));
             p += sizeof(WirePaired32k);
         }
+        if (cold_shield) {
+            std::memcpy(p, cold_shield, sizeof(*cold_shield));
+            p += sizeof(*cold_shield);
+        }
+        if (layer_major) {
+            std::memcpy(p, layer_major, sizeof(*layer_major));
+            p += sizeof(*layer_major);
+        }
 
         force_tcp_next_ctrl_ = false;
         if (force_tcp) {
@@ -2673,7 +2861,8 @@ public:
         bool p25b_hfd_any_allowed = true,
         bool p25b_hfd_all_allowed = true,
         const int32_t* p25b_hfd_masked_slots = nullptr,
-        const int32_t* exact_slot_k = nullptr
+        const int32_t* exact_slot_k = nullptr,
+        bool wide_step = false
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (B <= 0 || K <= 0 || K > ds41::runtime::kMaxSpecK ||
@@ -2691,7 +2880,9 @@ public:
         const bool has_p25b_hmask =
             p25b_hfd_gate_enabled && p25b_hfd_any_allowed && !p25b_hfd_all_allowed;
         const bool has_inline_trunc = pending_trunc_.has_pending();
-        const uint32_t flags = (static_cast<uint32_t>(K) & 0xFFFFu) |
+        static_assert(ds41::runtime::kMaxSpecK <= static_cast<int>(kDraftDepthMask));
+        const uint32_t flags = (static_cast<uint32_t>(K) & kDraftDepthMask) |
+                               (wide_step ? kDraftFlagWideStep : 0u) |
                                (has_sp ? 0x10000u : 0u) |
                                (save_draft_logits ? 0x20000u : 0u) |
                                (has_proposal_scales ? 0x40000u : 0u) |
@@ -2896,7 +3087,9 @@ public:
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), &cmd, sizeof(cmd));
         if (extra > 0u) std::memcpy(tx_cmd_buf_.data() + sizeof(hdr) + sizeof(cmd), slabs.data(), extra);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &deadline);
+        // Every op but the ring probe is answered over TCP.
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
+                                     /*force_tcp=*/cmd.op != kKvVmmOpProbeRing, &deadline);
     }
     const WireKvVmmCmd& last_worker_kv_vmm() const noexcept { return worker_kv_vmm_cmd_; }
     const std::vector<int32_t>& last_worker_kv_vmm_slabs() const noexcept { return worker_kv_vmm_slabs_; }
@@ -3387,11 +3580,7 @@ public:
     // so peers observe immediate EOF/reset instead of stalling in poll()/recv_all().
     // Registered ring memory stays mapped until shutdown_and_close() quiesces GPU & NIC users.
     void abort_after_vision_fault() noexcept {
-        poisoned_.store(true, std::memory_order_release);
-        if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-            ds41::comm::ring_host_or_release_u32(
-                &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-        }
+        latch_ring_fault();
         for (int r = 0; r < ds41::kWorldSize; ++r) {
             if (worker_ctrl_fds_[static_cast<size_t>(r)] >= 0) {
                 (void)::shutdown(worker_ctrl_fds_[static_cast<size_t>(r)], SHUT_RDWR);
@@ -3587,6 +3776,8 @@ public:
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
+    WireLayerMajor last_worker_layer_major() const noexcept { return worker_layer_major_; } // count 0: one chunk
+    const ds41::cold_shield::Rows& last_worker_cold_shield() const noexcept { return worker_cold_shield_; }
 
     static bool valid_ctrl_slot_id(int32_t s) noexcept {
         return s >= 0 && s < ds41::kMaxSlots;
@@ -3831,7 +4022,7 @@ public:
         }
         if (hdr.op == CMD_DRAFT_DSPARK) {
             const uint32_t B = hdr.count;
-            const uint32_t K = hdr.flags & 0xFFFFu;
+            const uint32_t K = hdr.flags & kDraftDepthMask;
             if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxSlots) ||
                 K == 0 || K > static_cast<uint32_t>(ds41::runtime::kMaxSpecK)) {
                 poisoned_ = true;
@@ -3997,10 +4188,10 @@ public:
         if (hdr.op == CMD_FORWARD) {
             const uint32_t M = hdr.count;
             const bool is_paired_32k = (hdr.flags & kFwdFlagPaired32k) != 0u;
-            const uint32_t max_m = is_paired_32k
-                ? static_cast<uint32_t>(2 * ds41::runtime::kMaxPrefillBatch)
-                : static_cast<uint32_t>(ds41::runtime::kMaxPrefillBatch);
-            if (M == 0 || M > max_m) {
+            const bool is_layer_major = (hdr.flags & kFwdFlagLayerMajor) != 0u;
+            const uint32_t max_m = static_cast<uint32_t>(ds41::runtime::kMaxPrefillBatch) *
+                                   (is_layer_major ? static_cast<uint32_t>(ds41::tp1_lm::kMaxSubchunks) : is_paired_32k ? 2u : 1u);
+            if (M == 0 || M > max_m || (is_layer_major && (hdr.flags & ~kFwdLayerMajorAllows) != 0u)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4144,6 +4335,25 @@ public:
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
+            }
+            // Behind all trailers: a chunk that more chunks follow is plain rows.
+            if ((hdr.flags & kFwdFlagSharedPrefill) != 0u &&
+                (hdr.flags & (kFwdForcePrefillExcludes | kFwdFlagForcePrefillClass | kFwdFlagInlineEngramLookahead)) != 0u) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            worker_cold_shield_ = ds41::cold_shield::Rows{};
+            if ((hdr.flags & kFwdFlagColdShield) != 0u &&
+                (!reader.read_exact(&worker_cold_shield_, sizeof(worker_cold_shield_)) ||
+                 !worker_cold_shield_.valid(static_cast<int>(M)))) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            worker_layer_major_ = WireLayerMajor{};
+            if (is_layer_major && (!reader.read_exact(&worker_layer_major_, sizeof(worker_layer_major_)) ||
+                                   !worker_layer_major_.valid(static_cast<int>(M)))) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
             }
             return WorkerPollStatus::CmdForward;
         }
@@ -5046,6 +5256,10 @@ public:
                     link.reset();
                 }
             }
+            if (aux_peer_link_) {
+                aux_peer_link_->disconnect();
+                aux_peer_link_.reset();
+            }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
             sparknet_.shutdown();
 #endif
@@ -5099,6 +5313,9 @@ public:
                     (void)link.release();
                 }
             }
+            if (aux_peer_link_) {
+                (void)aux_peer_link_.release();
+            }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
             sparknet_.abandon_mesh_on_gpu_fault();
 #endif
@@ -5150,8 +5367,28 @@ private:
         int num_bound_layers,
         CtrlTransport transport
     ) {
-        constexpr int kCtrlTimeoutSec = 180;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kCtrlTimeoutSec);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupConnectSec);
+        const uint32_t expected_magic = ctrl_handshake_magic(transport);
+        const HandshakePacket local_hs{
+            expected_magic,
+            static_cast<uint32_t>(rank),
+            static_cast<uint32_t>(world_size),
+            static_cast<uint32_t>(num_bound_layers),
+        };
+        const auto same_settings = [&](const HandshakePacket& hs) {
+            return hs.magic == local_hs.magic && hs.world_size == local_hs.world_size &&
+                   hs.num_bound_layers == local_hs.num_bound_layers;
+        };
+        const auto log_mismatch = [&](int peer, const HandshakePacket& hs) {
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d handshake mismatch with rank %d (got magic=0x%08x rank=%u world=%u layers=%u, want magic=0x%08x rank=%d world=%d layers=%d)\n",
+                rank, peer, hs.magic, hs.rank, hs.world_size, hs.num_bound_layers,
+                expected_magic, peer, world_size, num_bound_layers);
+            if (world_size == 3 && hs.magic != expected_magic) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d %s must be the same on every rank\n",
+                             rank, ds41::comm::kTp3SwitchedEnv);
+            }
+        };
 
         if (rank == 0) {
             // Bind one listening socket per worker (base_port + 100 + peer_rank) BEFORE accepting
@@ -5188,77 +5425,25 @@ private:
                 listen_fds[static_cast<size_t>(r)] = s;
             }
 
-            int accepted = 0;
-            while (accepted < world_size - 1) {
-                auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) {
-                    std::fprintf(stderr, "[ds41_engine] rank=0 timed out waiting for workers (%d/%d connected)\n",
-                                 accepted, world_size - 1);
-                    close_listeners();
-                    return false;
+            const auto judge = [&](int r, const HandshakePacket& hs) {
+                if (hs.rank != static_cast<uint32_t>(r) || hs.world_size == 0u || hs.world_size > 64u) {
+                    return Greeting::kStranger;
                 }
-                std::vector<struct pollfd> pfds;
-                std::vector<int> ranks_map;
-                for (int r = 1; r < world_size; ++r) {
-                    if (worker_ctrl_fds_[static_cast<size_t>(r)] < 0 && listen_fds[static_cast<size_t>(r)] >= 0) {
-                        struct pollfd p{};
-                        p.fd = listen_fds[static_cast<size_t>(r)];
-                        p.events = POLLIN;
-                        pfds.push_back(p);
-                        ranks_map.push_back(r);
-                    }
-                }
-                int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 200);
-                if (pr < 0) {
-                    if (errno == EINTR) continue;
-                    close_listeners();
-                    return false;
-                }
-                if (pr == 0) continue;
-                for (size_t i = 0; i < pfds.size(); ++i) {
-                    if ((pfds[i].revents & POLLIN) == 0) continue;
-                    int r = ranks_map[i];
-                    int cfd = ::accept(pfds[i].fd, nullptr, nullptr);
-                    if (cfd < 0) continue;
-                    (void)set_tcp_nodelay(cfd);
-                    worker_ctrl_fds_[static_cast<size_t>(r)] = cfd;
-                    ::close(listen_fds[static_cast<size_t>(r)]);
-                    listen_fds[static_cast<size_t>(r)] = -1;
-                    ++accepted;
-                }
-            }
-            close_listeners();
-
-            // Handshake + pre-RoCE barrier across all workers (transport-specific 16B magic avoids mixed-version deadlocks)
-            const uint32_t expected_magic = ctrl_handshake_magic(transport);
-            HandshakePacket local_hs{
-                expected_magic,
-                static_cast<uint32_t>(rank),
-                static_cast<uint32_t>(world_size),
-                static_cast<uint32_t>(num_bound_layers),
+                if (same_settings(hs)) return Greeting::kRank;
+                log_mismatch(r, hs);
+                return Greeting::kOtherSettings;
             };
+            if (!accept_greetings<HandshakePacket>(world_size, listen_fds.data(), worker_ctrl_fds_.data(), deadline,
+                                                   std::chrono::seconds(kStartupGreetingSec), judge)) {
+                return false;
+            }
+            // Rank 0 answers once all have greeted.
+            const auto reply_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupGreetingSec);
             for (int r = 1; r < world_size; ++r) {
-                int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                HandshakePacket rem{};
-                if (!recv_all(fd, &rem, sizeof(rem))) return false;
-                if (rem.magic != expected_magic ||
-                    rem.rank != static_cast<uint32_t>(r) ||
-                    rem.world_size != static_cast<uint32_t>(world_size) ||
-                    rem.num_bound_layers != static_cast<uint32_t>(num_bound_layers)) {
-                    std::fprintf(stderr,
-                        "[ds41_engine] rank=0 handshake mismatch from worker %d (got magic=0x%08x world=%u layers=%u, want magic=0x%08x world=%d layers=%d)\n",
-                        r, rem.magic, rem.world_size, rem.num_bound_layers,
-                        expected_magic, world_size, num_bound_layers);
-                    if (world_size == 3 && rem.magic != expected_magic) {
-                        std::fprintf(stderr, "[ds41_engine] rank=0 %s must be the same on every rank\n",
-                                     ds41::comm::kTp3SwitchedEnv);
-                    }
+                if (!send_startup(rank, r, worker_ctrl_fds_[static_cast<size_t>(r)], &local_hs, sizeof(local_hs),
+                                  reply_deadline, "greeting")) {
                     return false;
                 }
-            }
-            for (int r = 1; r < world_size; ++r) {
-                int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
-                if (!send_all(fd, &local_hs, sizeof(local_hs))) return false;
             }
             return true;
         }
@@ -5266,13 +5451,12 @@ private:
         // Worker rank > 0: connect to peers[0].ip : base_port + 100 + rank
         const int ctrl_port = base_port + 100 + rank;
         while (std::chrono::steady_clock::now() < deadline) {
-            int s = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (s < 0) { usleep(100000); continue; }
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_port = htons(static_cast<uint16_t>(ctrl_port));
             inet_pton(AF_INET, peers[0].ip.c_str(), &addr.sin_addr);
-            if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            const int s = connect_until(addr, deadline);
+            if (s >= 0) {
                 (void)set_tcp_nodelay(s);
 #if defined(__linux__) && defined(SO_BUSY_POLL)
                 if (ctrl_spin_enabled_ && ctrl_spin_us_ > 0) {
@@ -5283,7 +5467,6 @@ private:
                 rank0_ctrl_fd_ = s;
                 break;
             }
-            ::close(s);
             usleep(100000);
         }
         if (rank0_ctrl_fd_ < 0) {
@@ -5292,50 +5475,69 @@ private:
             return false;
         }
 
-        const uint32_t expected_magic = ctrl_handshake_magic(transport);
-        HandshakePacket local_hs{
-            expected_magic,
-            static_cast<uint32_t>(rank),
-            static_cast<uint32_t>(world_size),
-            static_cast<uint32_t>(num_bound_layers),
-        };
+        // The answer comes when the last rank has greeted. Rank 0 may have started later than this one.
+        const auto reply_deadline = std::chrono::steady_clock::now() +
+                                    std::chrono::seconds(kStartupConnectSec + kStartupGreetingSec);
         HandshakePacket r0_hs{};
-        if (!send_all(rank0_ctrl_fd_, &local_hs, sizeof(local_hs)) ||
-            !recv_all(rank0_ctrl_fd_, &r0_hs, sizeof(r0_hs))) {
+        if (!send_startup(rank, 0, rank0_ctrl_fd_, &local_hs, sizeof(local_hs), reply_deadline, "greeting") ||
+            !recv_startup(rank, 0, rank0_ctrl_fd_, &r0_hs, sizeof(r0_hs), reply_deadline, "greeting")) {
             return false;
         }
-        if (r0_hs.magic != expected_magic ||
-            r0_hs.world_size != static_cast<uint32_t>(world_size) ||
-            r0_hs.num_bound_layers != static_cast<uint32_t>(num_bound_layers)) {
-            std::fprintf(stderr,
-                "[ds41_engine] rank=%d handshake mismatch from rank 0 (got magic=0x%08x world=%u layers=%u, want magic=0x%08x world=%d layers=%d)\n",
-                rank, r0_hs.magic, r0_hs.world_size, r0_hs.num_bound_layers,
-                expected_magic, world_size, num_bound_layers);
+        if (r0_hs.rank != 0u || !same_settings(r0_hs)) {
+            log_mismatch(0, r0_hs);
             return false;
         }
         return true;
     }
 
     bool control_ready_barrier() {
-        uint32_t token = kCtrlMeshReadyMagic;
+        constexpr const char* kWhat = "ready barrier";
+        const uint32_t token = kCtrlMeshReadyMagic;
+        const auto now = std::chrono::steady_clock::now();
+        // Rank 0 has its own links by now, and the others may set up theirs one after another. A worker also has
+        // to wait for those of rank 0.
+        const auto limit = [](int links) {
+            return std::chrono::seconds(kStartupLinksSec) +
+                   std::chrono::milliseconds(ds41::comm::rdma_setup_timeout_ms()) * links;
+        };
         if (rank_ == 0) {
+            const auto deadline = now + limit(std::max(1, (world_size_ - 1) * (world_size_ - 2) / 2));
             for (int r = 1; r < world_size_; ++r) {
                 uint32_t ack = 0;
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &ack, sizeof(ack)) || ack != kCtrlMeshReadyMagic) {
+                if (!recv_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &ack, sizeof(ack), deadline, kWhat) ||
+                    ack != kCtrlMeshReadyMagic) {
                     return false;
                 }
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &token, sizeof(token))) {
+                if (!send_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &token, sizeof(token), deadline, kWhat)) {
                     return false;
                 }
             }
             return true;
         }
+        // Rank 0 waits for all ranks and knows which one is missing, so it gives up first.
+        const auto deadline = now + limit(world_size_ * (world_size_ - 1) / 2) + std::chrono::seconds(kStartupExchangeSec);
         uint32_t go = 0;
-        return send_all(rank0_ctrl_fd_, &token, sizeof(token)) &&
-               recv_all(rank0_ctrl_fd_, &go, sizeof(go)) &&
+        return send_startup(rank_, 0, rank0_ctrl_fd_, &token, sizeof(token), deadline, kWhat) &&
+               recv_startup(rank_, 0, rank0_ctrl_fd_, &go, sizeof(go), deadline, kWhat) &&
                go == kCtrlMeshReadyMagic;
+    }
+
+    // One step of a startup exchange with `peer`, with a time limit of its own.
+    template <class T>
+    bool startup_recv(int peer, T& msg, const char* what) const {
+        const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
+        // As in the barrier: rank 0 gives up first.
+        const int limit = rank_ == 0 ? kStartupExchangeSec : kStartupExchangeSec * 2;
+        return recv_startup(rank_, peer, fd, &msg, sizeof(T),
+                            std::chrono::steady_clock::now() + std::chrono::seconds(limit), what);
+    }
+    template <class T>
+    bool startup_send(int peer, const T& msg, const char* what) const {
+        const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
+        return send_startup(rank_, peer, fd, &msg, sizeof(T),
+                            std::chrono::steady_clock::now() + std::chrono::seconds(kStartupExchangeSec), what);
     }
 
     void deregister_all_direct_slabs() noexcept {
@@ -5343,6 +5545,9 @@ private:
             if (p != rank_ && peer_links_[static_cast<size_t>(p)]) {
                 peer_links_[static_cast<size_t>(p)]->deregister_direct_slab();
             }
+        }
+        if (aux_peer_link_) {
+            aux_peer_link_->deregister_direct_slab();
         }
     }
 
@@ -5373,6 +5578,14 @@ private:
                     break;
                 }
             }
+            if (reg_ok && world_size_ == 2 && aux_peer_link_) {
+                if (!aux_peer_link_->register_direct_slab(
+                        ring_alloc_.slab_host_ptr(), ring_alloc_.slab_bytes(),
+                        ring_alloc_.layout_checksum(), &local_msg.per_peer[2])) {
+                    aux_peer_link_->deregister_direct_slab();
+                    local_msg.per_peer[2] = ds41::comm::DirectSlabMrInfo{};
+                }
+            }
             if (reg_ok) {
                 local_msg.ready = 1u;
             } else {
@@ -5386,7 +5599,7 @@ private:
             SlabExchangeMsg all_msgs[4]{};
             all_msgs[0] = local_msg;
             for (int r = 1; r < world_size_; ++r) {
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &all_msgs[r], sizeof(SlabExchangeMsg))) {
+                if (!startup_recv(r, all_msgs[r], "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
@@ -5420,18 +5633,22 @@ private:
                         // Rank r's link to peer p needs peer p's MR registered on peer p's link to rank r!
                         per_rank_reply[r].per_peer[p] = all_msgs[p].per_peer[r];
                     }
+                    if (world_size_ == 2 &&
+                        all_msgs[0].per_peer[2].vaddr != 0u && all_msgs[1].per_peer[2].vaddr != 0u) {
+                        per_rank_reply[r].per_peer[2] = all_msgs[r ^ 1].per_peer[2];
+                    }
                 }
             }
             reply_msg = per_rank_reply[0];
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &per_rank_reply[r], sizeof(SlabExchangeMsg))) {
+                if (!startup_send(r, per_rank_reply[r], "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_msg, sizeof(SlabExchangeMsg)) ||
-                !recv_all(rank0_ctrl_fd_, &reply_msg, sizeof(SlabExchangeMsg))) {
+            if (!startup_send(0, local_msg, "direct slab exchange") ||
+                !startup_recv(0, reply_msg, "direct slab exchange")) {
                 deregister_all_direct_slabs();
                 return false;
             }
@@ -5452,6 +5669,15 @@ private:
                     break;
                 }
             }
+            if (bind_ok && world_size_ == 2 && aux_peer_link_) {
+                if (reply_msg.per_peer[2].vaddr != 0u) {
+                    if (!aux_peer_link_->bind_remote_direct_slab(reply_msg.per_peer[2])) {
+                        aux_peer_link_->deregister_direct_slab();
+                    }
+                } else {
+                    aux_peer_link_->deregister_direct_slab();
+                }
+            }
             local_bind_ok = bind_ok ? 1u : 0u;
         }
 
@@ -5460,21 +5686,21 @@ private:
         if (rank_ == 0) {
             for (int r = 1; r < world_size_; ++r) {
                 uint32_t w_ok = 0u;
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &w_ok, sizeof(w_ok))) {
+                if (!startup_recv(r, w_ok, "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
                 cluster_bind_ok &= (w_ok != 0u) ? 1u : 0u;
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &cluster_bind_ok, sizeof(cluster_bind_ok))) {
+                if (!startup_send(r, cluster_bind_ok, "direct slab exchange")) {
                     deregister_all_direct_slabs();
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_bind_ok, sizeof(local_bind_ok)) ||
-                !recv_all(rank0_ctrl_fd_, &cluster_bind_ok, sizeof(cluster_bind_ok))) {
+            if (!startup_send(0, local_bind_ok, "direct slab exchange") ||
+                !startup_recv(0, cluster_bind_ok, "direct slab exchange")) {
                 deregister_all_direct_slabs();
                 return false;
             }
@@ -5510,7 +5736,7 @@ private:
         if (rank_ == 0) {
             for (int r = 1; r < world_size_; ++r) {
                 WireThresholds wt{};
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)], &wt, sizeof(wt))) {
+                if (!startup_recv(r, wt, "wire threshold agreement")) {
                     return false;
                 }
                 if (wt.rsbal_min_bytes != local_t.rsbal_min_bytes ||
@@ -5527,13 +5753,13 @@ private:
                 if (wt.cdfp16_rs_min_elems > agreed.cdfp16_rs_min_elems) agreed.cdfp16_rs_min_elems = wt.cdfp16_rs_min_elems;
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &agreed, sizeof(agreed))) {
+                if (!startup_send(r, agreed, "wire threshold agreement")) {
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_t, sizeof(local_t)) ||
-                !recv_all(rank0_ctrl_fd_, &agreed, sizeof(agreed))) {
+            if (!startup_send(0, local_t, "wire threshold agreement") ||
+                !startup_recv(0, agreed, "wire threshold agreement")) {
                 return false;
             }
             mismatch = (agreed.rsbal_min_bytes != local_t.rsbal_min_bytes ||
@@ -5547,6 +5773,7 @@ private:
         for (auto& link : peer_links_) {
             if (link) link->set_stripe_threshold_bytes(ring_rsbal_min_bytes_);
         }
+        if (aux_peer_link_) aux_peer_link_->set_stripe_threshold_bytes(ring_rsbal_min_bytes_);
         roce_chunk_bytes_        = std::max<size_t>(64u * 1024u, std::min(static_cast<size_t>(agreed.roce_chunk_bytes), kRoceBufBytes));
         ring_pairwise_min_bytes_ = static_cast<size_t>(agreed.pairwise_min_bytes);
         ring_prefill_ag_enabled_ = (agreed.ring_prefill_ag_enabled != 0ull);
@@ -5625,9 +5852,7 @@ private:
             std::array<ds41::comm::ClusterCollectiveCaps, ds41::kWorldSize> all_caps{};
             all_caps[0] = local_caps;
             for (int r = 1; r < world_size_; ++r) {
-                if (!recv_all(worker_ctrl_fds_[static_cast<size_t>(r)],
-                              &all_caps[static_cast<size_t>(r)],
-                              sizeof(ds41::comm::ClusterCollectiveCaps))) {
+                if (!startup_recv(r, all_caps[static_cast<size_t>(r)], "capability agreement")) {
                     return false;
                 }
             }
@@ -5635,13 +5860,13 @@ private:
                 return false;
             }
             for (int r = 1; r < world_size_; ++r) {
-                if (!send_all(worker_ctrl_fds_[static_cast<size_t>(r)], &agreed, sizeof(agreed))) {
+                if (!startup_send(r, agreed, "capability agreement")) {
                     return false;
                 }
             }
         } else {
-            if (!send_all(rank0_ctrl_fd_, &local_caps, sizeof(local_caps)) ||
-                !recv_all(rank0_ctrl_fd_, &agreed, sizeof(agreed))) {
+            if (!startup_send(0, local_caps, "capability agreement") ||
+                !startup_recv(0, agreed, "capability agreement")) {
                 return false;
             }
             if (agreed.magic != ds41::comm::kClusterCapsMagic ||
@@ -5798,17 +6023,38 @@ private:
     }
 
     void quiesce_and_poison_ring() noexcept {
-        poisoned_ = true;
-        if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-            ds41::comm::ring_host_or_release_u32(
-                &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-        }
+        latch_ring_fault();
         ring_proxy_.stop();
         // Do NOT destroy sparknet_ here: background Engram prefetch threads may still be
         // finishing a host collective. Destroy sparknet_ only in shutdown_and_close()
         // after Engram threads are joined (matching legacy peer_links_ teardown).
         ring_direct_enabled_ = false;
         ring_ops_pending_ = false;
+    }
+
+    // Poisons the mesh and stops the waits of the GPU kernels. The first fault code stays, so that a timeout on this
+    // rank does not look like a transport failure. Logged once: "none" means that no ring wait failed before this
+    // call, and the rank with the lowest op stopped first.
+    void latch_ring_fault() noexcept {
+        poisoned_.store(true, std::memory_order_release);
+        if (!ring_alloc_.is_allocated() || ring_alloc_.control_host() == nullptr) return;
+        ds41::comm::GpuDirectRingControl* ctrl = ring_alloc_.control_host();
+        uint32_t first = 0u;
+        {
+            // One step: between the two, another caller would report the code that this one has just written.
+            std::lock_guard<std::mutex> lk(ring_fault_mu_);
+            first = ds41::comm::ring_host_latch_fault_release_u32(&ctrl->fault, ds41::comm::kRingStatusTransportFailed);
+            if (ring_fault_logged_) return;
+            ring_fault_logged_ = true;
+        }
+        // Kernels may still run, so only the published doorbells count, not gpu_seq_counter.
+        uint64_t op = ctrl->initial_seq;
+        for (const ds41::comm::GpuDirectRingSlot& slot : ctrl->slots) {
+            const uint64_t ready = ds41::comm::ring_host_load_acquire(&slot.gpu_ready_seq);
+            if (ds41::comm::ring_seq_gt(ready, op)) op = ready;
+        }
+        std::fprintf(stderr, "[ds41_engine] rank=%d FATAL: ring poisoned, first fault: %s (%u), last op signalled: %llu\n",
+                     rank_, ds41::comm::ring_status_name(first), first, static_cast<unsigned long long>(op));
     }
 
     bool check_ring_fault(bool from_bg_thread = false) noexcept {
@@ -5822,11 +6068,7 @@ private:
                 if (!from_bg_thread) {
                     quiesce_and_poison_ring();
                 } else {
-                    poisoned_.store(true, std::memory_order_release);
-                    if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
-                        ds41::comm::ring_host_or_release_u32(
-                            &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
-                    }
+                    latch_ring_fault();
                 }
                 return false;
             }
@@ -5960,7 +6202,12 @@ private:
             if (!ring_proxy_.wait_direct_sends_drained(5000u)) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%d FATAL: timed out draining direct ring send CQEs\n", rank_);
-                if (poison_on_fault) quiesce_and_poison_ring();
+                if (poison_on_fault) {
+                    if (ring_proxy_.is_running() && ring_alloc_.control_host()) { // an earlier fault keeps its code
+                        (void)ds41::comm::ring_host_latch_fault_release_u32(&ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTimeout);
+                    }
+                    quiesce_and_poison_ring();
+                }
                 return false;
             }
         }
@@ -7383,7 +7630,7 @@ private:
     ) {
         if (total_elems == 0u) return true;
         const size_t world = static_cast<size_t>(world_size_);
-        if (!ds41::tp::sp_capable(world_size_) || (total_elems % world) != 0u || !d_in || !d_out_bf16) return false;
+        if (!ds41::tp::ring_world(world_size_) || (total_elems % world) != 0u || !d_in || !d_out_bf16) return false;
         if (poisoned_ || !ring_direct_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -7401,8 +7648,9 @@ private:
         }
 
         const size_t q_elems = total_elems / world;
+        const size_t tx_peers = world > 1u ? world - 1u : 1u;
         const size_t max_ring_q_bytes = std::min(
-            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+            roce_chunk_bytes_, std::min(kRingSlotTxBytes / tx_peers, kRingSlotRxBytes));
         const size_t chunk_q_elems = std::max<size_t>(
             4u, (max_ring_q_bytes / sizeof(float)) & ~static_cast<size_t>(3u));
 
@@ -7521,13 +7769,14 @@ private:
     //      with 3 peer RX quarters directly into strided `d_out_bf16` (deleting band-stitch too!).
     bool ring_w2_direct_mr_reserve_tx(
         uint32_t desc_idx, size_t q_elems, size_t pad_zero_start, size_t pad_zero_count,
-        float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask = (1u << 3u),
+        float* d_local_q_f32, cudaStream_t stream, uint32_t pad_rank_mask = 0xFFFFFFFFu,
         uint64_t seq_offset = 1ull
     ) {
         if (q_elems == 0u) return true;
-        if (!ds41::tp::sp_capable(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::tp::ring_world(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        const size_t tx_peers = static_cast<size_t>(world_size_ - 1);
         const size_t max_q_bytes = std::min(
-            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+            roce_chunk_bytes_, std::min(kRingSlotTxBytes / tx_peers, kRingSlotRxBytes));
         if (q_elems * sizeof(float) > max_q_bytes) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -7539,6 +7788,8 @@ private:
             poisoned_ = true;
             return false;
         }
+        const uint32_t eff_pad_rank_mask =
+            (pad_rank_mask == 0xFFFFFFFFu) ? (1u << static_cast<uint32_t>(world_size_ - 1)) : pad_rank_mask;
         ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
             ds41::comm::ds41_ring_reserve_tx_slot_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
                 d_ctrl, d_ds, desc_idx,
@@ -7547,7 +7798,7 @@ private:
                 static_cast<uint64_t>(pad_zero_count),
                 d_local_q_f32,
                 20000000u,
-                pad_rank_mask,
+                eff_pad_rank_mask,
                 seq_offset);
         });
         record_ring_pending_stream(stream);
@@ -7560,9 +7811,10 @@ private:
 
     bool ring_w2_direct_mr_signal_tx(size_t q_elems, cudaStream_t stream, uint32_t desc_idx) {
         if (q_elems == 0u) return true;
-        if (!ds41::tp::sp_capable(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::tp::ring_world(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        const size_t tx_peers = static_cast<size_t>(world_size_ - 1);
         const size_t max_q_bytes = std::min(
-            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+            roce_chunk_bytes_, std::min(kRingSlotTxBytes / tx_peers, kRingSlotRxBytes));
         if (q_elems * sizeof(float) > max_q_bytes) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -7600,7 +7852,7 @@ private:
         int split_ma_sp, cudaStream_t stream, uint64_t seq_lag = 0ull
     ) {
         if (q_elems == 0u) return true;
-        if (!ds41::tp::sp_capable(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
+        if (!ds41::tp::ring_world(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
         if (poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -7653,10 +7905,11 @@ private:
         size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot
     ) {
         if (q_elems == 0u) return true;
-        if (!ds41::tp::sp_capable(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
+        if (!ds41::tp::ring_world(world_size_) || poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
+        const size_t tx_peers = static_cast<size_t>(world_size_ - 1);
         const size_t max_q_bytes = std::min(
-            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+            roce_chunk_bytes_, std::min(kRingSlotTxBytes / tx_peers, kRingSlotRxBytes));
         if (q_elems * sizeof(float) > max_q_bytes) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -7689,7 +7942,7 @@ private:
         int split_ma_sp, cudaStream_t stream, uint32_t band_slot
     ) {
         if (q_elems == 0u) return true;
-        if (!ds41::tp::sp_capable(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
+        if (!ds41::tp::ring_world(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
         if (band_slot >= ds41::comm::kGpuDirectRingDecoupledBandSlots) return false;
         if (poisoned_ || !ring_direct_active() || !ring_proxy_.direct_mr_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
@@ -8023,13 +8276,17 @@ private:
     //   - Uses 2-stage 3-slot software pipelining (`seq_lag=1`) when `num_chunks >= 2`.
     //   - Skips unpacking `self_rank`'s quarter when `d_in_quarter == d_out_full + self_rank * quarter_bytes`
     //     (-25% AG unpack DRAM traffic!).
+    //   - `on_wire` launches work of the caller on `stream`, once, behind the first rounds and before the wait for
+    //     them. The GPU computes while the cable is busy. The work must not touch `d_out_full` outside the part of this
+    //     rank. The other ranks see the same rounds, sooner or later.
     bool ring_allgather_bytes(
         const void* d_in_quarter,
         void* d_out_full,
         size_t quarter_bytes,
         cudaStream_t stream,
         int comm_blocks = 0,
-        uint32_t op_flags = ds41::comm::kRingFlagNone
+        uint32_t op_flags = ds41::comm::kRingFlagNone,
+        const std::function<bool()>& on_wire = {}
     ) {
         if (quarter_bytes == 0u) return true;
         if (!ds41::comm::ring_world_supported(world_size_) || !d_in_quarter || !d_out_full) return false;
@@ -8070,7 +8327,7 @@ private:
 #if defined(DS41_RING_HAS_1CTA_BYTES_FASTPATH)
         // Pass 12B/14A/14D: Ultra-low-latency 1-CTA byte AllGather fast-path (<= 32 KiB/rank:
         // covers DSpark <= 256 B, BlockVerify 6 KiB, and TP4 Indexer 24 KiB!).
-        if (num_chunks == 1u && ds41::comm::ring_use_1cta_bytes_fastpath(quarter_bytes)) {
+        if (num_chunks == 1u && !on_wire && ds41::comm::ring_use_1cta_bytes_fastpath(quarter_bytes)) {
             const unsigned int thr = ds41::comm::ring_1cta_bytes_threads(quarter_bytes);
             ds41::comm::ds41_ring_stage_and_signal_bytes_1cta_kernel<<<1, thr, 0, stream>>>(
                 d_ctrl, d_in_u8, static_cast<uint64_t>(quarter_bytes), flags, d_ds);
@@ -8212,7 +8469,37 @@ private:
             return true;
         };
 
-        if (pipeline_2stage) {
+        if (on_wire) {
+            // The peers may fill the slot of the op `back` before our last signal now, not only at our next wait.
+            auto release = [&](uint64_t back) -> bool {
+                if (!d_ds) return true;
+                ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
+                    if constexpr (ds41::comm::ring_uses_rx_credit(decltype(w)::value)) {
+                        ds41::comm::ds41_ring_root_release_kernel<decltype(w)::value><<<1, 1, 0, stream>>>(d_ctrl, d_ds, back);
+                    }
+                });
+                if (cudaGetLastError() == cudaSuccess) return true;
+                mark_poisoned();
+                return false;
+            };
+            const size_t ahead = ds41::comm::ring_ag_rounds_ahead(
+                num_chunks, pipeline_2stage, ds41::comm::ring_uses_rx_credit(world_size_), ds41::comm::kGpuDirectRingSlots);
+            size_t staged = 1u;
+            if (!launch_stage_signal(0u) || !release(1ull)) return false;
+            for (; staged < ahead; ++staged) {
+                if (!launch_stage_signal(staged)) return false;
+            }
+            if (!on_wire()) {
+                mark_poisoned(); // the peers have our rounds, and theirs stay unread
+                return false;
+            }
+            for (size_t ci = 0u; ci < num_chunks; ++ci) {
+                const uint64_t lag = static_cast<uint64_t>(staged - 1u - ci);
+                if (!launch_wait_unpack(ci, lag)) return false;
+                if (staged == num_chunks) continue;
+                if (!release(lag) || !launch_stage_signal(staged++)) return false;
+            }
+        } else if (pipeline_2stage) {
             if (!launch_stage_signal(0u)) return false;
             for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
                 if (!launch_stage_signal(ci + 1u)) return false;
@@ -8242,7 +8529,7 @@ private:
         int comm_blocks = 0
     ) {
         if (quarter_bytes == 0u) return true;
-        if (world_size_ != 4 || !d_in_4q || !d_out_4q) return false;
+        if ((world_size_ != 2 && world_size_ != 4) || !d_in_4q || !d_out_4q) return false;
         if (poisoned_ || !ring_direct_active()) return false;
         if (ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault) != 0u) {
             quiesce_and_poison_ring();
@@ -8254,8 +8541,9 @@ private:
 
         ds41::comm::GpuDirectRingControl* d_ctrl = ring_alloc_.control_dev();
         ds41::comm::GpuRingDevState* d_ds        = ring_alloc_.dev_state();
+        const size_t tx_part_cap = (world_size_ == 2) ? (kRingSlotTxBytes / 2u) : (kRingSlotTxBytes / 4u);
         const size_t max_chunk_bytes = std::min(
-            roce_chunk_bytes_, std::min(kRingSlotTxBytes / 4u, kRingSlotRxBytes));
+            roce_chunk_bytes_, std::min(tx_part_cap, kRingSlotRxBytes));
         if (!d_ctrl || max_chunk_bytes == 0u) {
             poisoned_ = true;
             return false;
@@ -8275,7 +8563,8 @@ private:
         const cudaError_t err = ds41::comm::launch_gpu_direct_ring_alltoall_bytes(
             d_ctrl, d_ds, d_in_4q, d_out_4q, quarter_bytes, stream,
             max_chunk_bytes, flags, quarter_bytes, quarter_bytes,
-            block_cap, pipeline_2stage);
+            block_cap, pipeline_2stage,
+            nullptr, 0u, nullptr, 0u, world_size_);
         if (err != cudaSuccess) {
             mark_poisoned();
             return false;
@@ -8393,10 +8682,13 @@ private:
         uint32_t seq
     ) {
         if (quarter_bytes == 0u) return true;
-        if (!ds41::tp::sp_capable(world_size_) || !d_in_4q || !d_out_4q) return false;
+        if (!ds41::tp::ring_world(world_size_) || !d_in_4q || !d_out_4q) return false;
         if (poisoned_) return false;
 #if defined(DS41_RING_HAS_ALLTOALL_DIRECT_MR)
-        // The ring all-to-all kernels are four-rank. Three ranks use this once per chunk, to crop the decoder tail.
+        if (world_size_ == 2 && ring_direct_active()) {
+            return ring_alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream);
+        }
+        // The ring all-to-all kernels support 2 and 4 ranks. Three ranks use this once per chunk, to crop the decoder tail.
         if (world_size_ == 4 && ring_direct_active()) {
             return ring_alltoall_bytes(d_in_4q, d_out_4q, quarter_bytes, stream);
         }
@@ -8416,8 +8708,8 @@ private:
         if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
 
         uint32_t chunk_seq = seq * 64u;
-        for (int k = 0; k < 3; ++k) {
-            const int peer = ds41::comm::ring_peer_rank(rank_, k);
+        for (int k = 0; k < world_size_ - 1; ++k) {
+            const int peer = ds41::comm::ring_peer_rank(rank_, k, world_size_);
             auto* link = peer_links_[static_cast<size_t>(peer)].get();
             if (!link) {
                 poisoned_ = true;
@@ -8800,11 +9092,178 @@ private:
     //   - Step 1 (peer1 = rank^2, 0.25*S FP32): r0/r1 keep Q0/Q1 & send Q2/Q3; r2/r3 keep Q2/Q3 & send Q0/Q1
     //     with fused canonical add + IEEE RNE BF16 pack straight into `d_out_bf16`!
     //   - 50/50 dual-rail RSBAL (`>= 8 KiB`), read-only `d_in`, zero-copy hop0->hop1 chaining when 2*Q*4B <= MR!
+    // 1-hop host-sync ReduceScatter fallback for W == 2 (never touches peer1 = rank ^ 2!).
+    // Sums canonical (r0 + r1) -> RNE BF16 on rank_'s half [rank_ * q_elems, (rank_ + 1) * q_elems).
+    bool tp2_host_reducescatter_f32_to_bf16(
+        const float* d_in, uint16_t* d_out_bf16, size_t q_elems, cudaStream_t stream, uint32_t seq
+    ) {
+        const int peer0 = rank_ ^ 1;
+        auto* link0 = peer_links_[static_cast<size_t>(peer0)].get();
+        if (!link0) { poisoned_ = true; return false; }
+
+        StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
+        if (prof) ++prof->allreduce_calls;
+
+        const size_t keep_off = static_cast<size_t>(rank_) * q_elems;
+        const size_t send_off = static_cast<size_t>(peer0) * q_elems;
+        const bool local_first = (rank_ < peer0);
+        uint32_t chunk_seq = seq * 64u;
+        const size_t chunk_cap = std::max<size_t>(4u, (roce_chunk_bytes_ / sizeof(float)) & ~static_cast<size_t>(3u));
+
+        const bool aligned16 =
+            ((reinterpret_cast<uintptr_t>(d_in) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_out_bf16) & 15u) == 0u) &&
+            ((q_elems & 3u) == 0u);
+        const bool mapped_fast =
+            aligned16 &&
+            (peer_tx_dev_[static_cast<size_t>(peer0)] != nullptr) &&
+            (peer_rx_base_dev_[static_cast<size_t>(peer0)] != nullptr);
+
+        if (mapped_fast) {
+            float* d_tx0 = peer_tx_dev_[static_cast<size_t>(peer0)];
+            uint8_t* d_rx0_base = peer_rx_base_dev_[static_cast<size_t>(peer0)];
+            if (!retire_ar_gpu_read_for_stream(stream)) return false;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            ar_gpu_read_pending_ = false;
+            ar_gpu_read_stream_ = nullptr;
+            for (size_t off = 0u; off < q_elems; off += chunk_cap) {
+                const size_t cnt = std::min(chunk_cap, q_elems - off);
+                const size_t nbytes = cnt * sizeof(float);
+                if (nbytes > link0->direct_wire_capacity_bytes()) { poisoned_ = true; return false; }
+                const bool is_last = (off + chunk_cap >= q_elems);
+                const int blk = ar_grid_blocks(cnt);
+                ds41_ar_copy_f4_kernel<<<blk, 256, 0, stream>>>(d_tx0, d_in + send_off + off, cnt);
+                if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                const bool rsbal = rsbal_enabled_ && (nbytes >= ring_rsbal_min_bytes_);
+                if (!link0->exchange_full_duplex(nbytes, chunk_seq++, rsbal)) { poisoned_ = true; return false; }
+                record_hop_skew(peer0, link0);
+                ds41::engram::host_to_gpu_dma_fence();
+                const float* d_rx0 = reinterpret_cast<const float*>(d_rx0_base + link0->direct_wire_recv_offset());
+                const float* d_loc = d_in + keep_off + off;
+                ds41_ar_add_mapped_f32_to_bf16_kernel<<<blk, 256, 0, stream>>>(
+                    d_out_bf16 + off,
+                    local_first ? d_loc : d_rx0,
+                    local_first ? d_rx0 : d_loc,
+                    cnt);
+                if (is_last && hop1_done_ev_) {
+                    if (!record_ar_gpu_read_event(stream)) return false;
+                } else {
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                }
+            }
+            maybe_flush_skew();
+            return cudaGetLastError() == cudaSuccess;
+        }
+
+        if (!retire_ar_gpu_read_for_stream(stream)) return false;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        ar_gpu_read_pending_ = false;
+        ar_gpu_read_stream_ = nullptr;
+        if (!h_ar_buf_.ensure(2u * q_elems) || !h_ar_pair_.ensure(q_elems)) return false;
+        if (cudaMemcpyAsync(h_ar_buf_.data(), d_in, 2u * q_elems * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            return false;
+        }
+        auto* h_out_bf16 = reinterpret_cast<uint16_t*>(h_ar_pair_.data());
+        for (size_t off = 0u; off < q_elems; off += chunk_cap) {
+            const size_t cnt = std::min(chunk_cap, q_elems - off);
+            const size_t nbytes = cnt * sizeof(float);
+            if (nbytes > link0->direct_wire_capacity_bytes()) { poisoned_ = true; return false; }
+            std::memcpy(link0->direct_wire_send_ptr(), h_ar_buf_.data() + send_off + off, nbytes);
+            const bool rsbal = rsbal_enabled_ && (nbytes >= ring_rsbal_min_bytes_);
+            if (!link0->exchange_full_duplex(nbytes, chunk_seq++, rsbal)) { poisoned_ = true; return false; }
+            const float* rem = reinterpret_cast<const float*>(link0->direct_wire_recv_ptr());
+            const float* loc = h_ar_buf_.data() + keep_off + off;
+            const float* a = local_first ? loc : rem;
+            const float* b = local_first ? rem : loc;
+            const float* src_r[4]{a, b, nullptr, nullptr};
+            if (cnt >= 65536u) {
+                ar_pool_.parallel_for(cnt, 16384u, [&](size_t s, size_t e) {
+                    ds41::comm::ds41_ring_add_ranks_f32_to_bf16_rn(src_r, 2, s, h_out_bf16 + off, e - s);
+                });
+            } else {
+                ds41::comm::ds41_ring_add_ranks_f32_to_bf16_rn(src_r, 2, 0u, h_out_bf16 + off, cnt);
+            }
+        }
+        return cudaMemcpyAsync(d_out_bf16, h_out_bf16, q_elems * sizeof(uint16_t),
+                               cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+               cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    // 1-hop host-sync Byte AllGather fallback for W == 2 (never touches peer1 = rank ^ 2!).
+    bool tp2_host_allgather_bytes(
+        const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream, uint32_t seq
+    ) {
+        const int peer0 = rank_ ^ 1;
+        auto* link0 = peer_links_[static_cast<size_t>(peer0)].get();
+        if (!link0) return false;
+        auto* d_out_u8 = static_cast<uint8_t*>(d_out_full);
+        const auto* d_in_u8 = static_cast<const uint8_t*>(d_in_quarter);
+        uint8_t* d_self = d_out_u8 + static_cast<size_t>(rank_) * quarter_bytes;
+        uint8_t* d_peer = d_out_u8 + static_cast<size_t>(peer0) * quarter_bytes;
+        if (d_in_u8 != d_self) {
+            if (cudaMemcpyAsync(d_self, d_in_u8, quarter_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        if (!retire_ar_gpu_read_for_stream(stream)) return false;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        ar_gpu_read_pending_ = false;
+        ar_gpu_read_stream_ = nullptr;
+
+        uint32_t chunk_seq = seq * 64u;
+        const size_t cap = std::min(roce_chunk_bytes_, link0->direct_wire_capacity_bytes());
+        const bool mapped_fast =
+            (peer_tx_dev_[static_cast<size_t>(peer0)] != nullptr) &&
+            (peer_rx_base_dev_[static_cast<size_t>(peer0)] != nullptr);
+        if (mapped_fast) {
+            auto* d_tx_u8 = reinterpret_cast<uint8_t*>(peer_tx_dev_[static_cast<size_t>(peer0)]);
+            uint8_t* d_rx_base = peer_rx_base_dev_[static_cast<size_t>(peer0)];
+            for (size_t off = 0u; off < quarter_bytes; off += cap) {
+                const size_t nbytes = std::min(cap, quarter_bytes - off);
+                const bool is_last = (off + cap >= quarter_bytes);
+                const int blk = ar_grid_blocks((nbytes + 3u) >> 2);
+                ds41_ar_copy_bytes_kernel<<<blk, 256, 0, stream>>>(d_tx_u8, d_self + off, nbytes);
+                if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                const bool rsbal = rsbal_enabled_ && (nbytes >= ring_rsbal_min_bytes_);
+                if (!link0->exchange_full_duplex(nbytes, chunk_seq++, rsbal)) return false;
+                record_hop_skew(peer0, link0);
+                ds41::engram::host_to_gpu_dma_fence();
+                const uint8_t* d_rx_u8 = d_rx_base + link0->direct_wire_recv_offset();
+                ds41_ar_copy_bytes_kernel<<<blk, 256, 0, stream>>>(d_peer + off, d_rx_u8, nbytes);
+                if (is_last && hop1_done_ev_) {
+                    if (!record_ar_gpu_read_event(stream)) return false;
+                } else {
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+                }
+            }
+            maybe_flush_skew();
+            return cudaGetLastError() == cudaSuccess;
+        }
+        for (size_t off = 0u; off < quarter_bytes; off += cap) {
+            const size_t nbytes = std::min(cap, quarter_bytes - off);
+            if (cudaMemcpyAsync(link0->direct_wire_send_ptr(), d_self + off, nbytes,
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                return false;
+            }
+            const bool rsbal = rsbal_enabled_ && (nbytes >= ring_rsbal_min_bytes_);
+            if (!link0->exchange_full_duplex(nbytes, chunk_seq++, rsbal)) return false;
+            if (cudaMemcpyAsync(d_peer + off, link0->direct_wire_recv_ptr(), nbytes,
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool reducescatter_f32_to_bf16(
         const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream, uint32_t seq
     ) {
         if (total_elems == 0u) return true;
-        if (!ds41::tp::sp_capable(world_size_) || (total_elems % static_cast<size_t>(world_size_)) != 0u ||
+        if (!ds41::tp::ring_world(world_size_) || (total_elems % static_cast<size_t>(world_size_)) != 0u ||
             !d_in || !d_out_bf16) return false;
         if (poisoned_) return false;
 
@@ -8822,6 +9281,7 @@ private:
 
         if (!drain_pending_gpu_mr_reads()) return false;
         if (world_size_ == 3) return tp3_host_reducescatter_f32_to_bf16(d_in, d_out_bf16, total_elems / 3u, stream, seq);
+        if (world_size_ == 2) return tp2_host_reducescatter_f32_to_bf16(d_in, d_out_bf16, total_elems / 2u, stream, seq);
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
@@ -9055,7 +9515,7 @@ private:
             poison_and_abort_ctrl();
             return false;
         };
-        if (!ds41::tp::sp_capable(world_size_) || !d_in_quarter || !d_out_full) return fail_ag();
+        if (!ds41::tp::ring_world(world_size_) || !d_in_quarter || !d_out_full) return fail_ag();
         if (poisoned_) return fail_ag();
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
         if (ring_direct_active() && ring_prefill_ag_enabled_) {
@@ -9068,6 +9528,9 @@ private:
         if (!drain_pending_gpu_mr_reads()) return fail_ag();
         if (world_size_ == 3) {
             return tp3_host_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq) || fail_ag();
+        }
+        if (world_size_ == 2) {
+            return tp2_host_allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq) || fail_ag();
         }
 
         const int peer0 = rank_ ^ 1;
@@ -10108,7 +10571,7 @@ private:
     // re-probes ring health immediately before transmission so a late GPU fault downgrades
     // local_ok to false and still transmits the failure vote over SparkNet's isolated host_ctx_
     // or live peer_links_ instead of letting healthy peers wait until timeout.
-    bool vote_bool_all_ranks(bool local_ok, bool* all_ok, uint32_t seq) {
+    bool vote_bool_all_ranks(bool local_ok, bool* all_ok, uint32_t seq, bool work_queued) {
         if (all_ok) *all_ok = false;
         if (world_size_ <= 1) {
             if (all_ok) *all_ok = local_ok;
@@ -10122,7 +10585,9 @@ private:
             using_sparknet = true;
         }
 #endif
-        const bool ring_faulted = !drain_ring_pending(need_legacy_sync, /*poison_on_fault=*/false);
+        const bool drain = ds41::sync_opt::vote_drains_ring(work_queued, using_sparknet, ring_proxy_.direct_mr_active());
+        const bool ring_faulted = drain ? !drain_ring_pending(need_legacy_sync, /*poison_on_fault=*/false)
+                                        : !ring_healthy_probe();
         bool transport_faulted = ring_faulted;
         if (ar_gpu_read_pending_ || ar_gpu_read_unproven_) {
             if (!retire_ar_gpu_read()) {
@@ -10338,6 +10803,8 @@ private:
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool connected_ = false;
     std::atomic<bool> poisoned_{false};
+    std::mutex ring_fault_mu_;
+    bool ring_fault_logged_ = false; // latch_ring_fault() has reported the first fault of this session
     bool worker_shutdown_ = false;
     bool worker_clean_shutdown_ = false;
     uint32_t engram_seq_ = 0x70000000u;
@@ -10347,6 +10814,7 @@ private:
     std::array<int, ds41::kWorldSize> worker_ctrl_fds_{{-1, -1, -1, -1}};
     int rank0_ctrl_fd_ = -1;
     std::array<std::unique_ptr<ds41::comm::DualRailRoceLink>, ds41::kWorldSize> peer_links_{};
+    std::unique_ptr<ds41::comm::DualRailRoceLink> aux_peer_link_{};
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
     ds41::sparknet_bridge::SparknetTransport sparknet_{};
 #endif
@@ -10413,6 +10881,8 @@ private:
     std::vector<int32_t> worker_kv_vmm_slabs_;
     WirePrefillSlice worker_prefill_slice_{};
     WirePaired32k worker_paired_32k_{};
+    WireLayerMajor worker_layer_major_{};
+    ds41::cold_shield::Rows worker_cold_shield_{};
     std::vector<WireSampleParams> worker_wire_sp_;
     ds41::grammar::StagedGrammarMasks worker_grammar_masks_{};
     std::vector<uint8_t> worker_grammar_raw_buf_;

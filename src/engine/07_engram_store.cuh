@@ -86,7 +86,8 @@ bool parse_safetensors_tensor_offsets(
 }
 
 // Pass 18B: 0-ULP GPU 264B MXFP8+UE8M0 -> BF16 Engram Dequant Kernel (GB10 silicon-proven:
-// 0/65,536 bit diffs vs CPU `dequant_lut_` across all finite + NaN (scale, fp8) pairs!).
+// the same bits as the CPU's `dequant_lut_` for the 255 finite scales. For scale 255, a NaN by definition, the CPU
+// gives 0 and this gives a NaN. The released tables hold no such scale, only 116 to 123).
 // Eliminates synchronous CPU dequant inside `on_rx` between RoCE XOR phases, cuts H2D bytes
 // by 1.94x (264B vs 512B/row), and cuts pinned host RAM by 1.94x!
 __device__ __forceinline__ float dev_engram_ue8m0_to_float(uint8_t e) {
@@ -167,6 +168,7 @@ public:
         close();
         rank_ = rank;
         world_size_ = world_size;
+        commit_pool_ = ds41::tp::uses_nvme_offload(world_size) && ds41::explicit_opt_in("DS41_ENGRAM_COMMIT_POOL");
         tp_policy_ = ds41::tp::tp_feature_policy(world_size);
         cluster_ = cluster;
         slot_history_ = slot_history;
@@ -242,8 +244,11 @@ public:
                 auto rdr = std::make_unique<ds41::engram::RawUringEngramReader>();
                 if (rdr->open(cand_path, ropts)) {
                     if (i == 0) {
-                        ls.read_rings.open(cand_path, ropts, ds41::engram::read_rings_from_env());
+                        ls.read_rings.open(cand_path, ropts, ds41::engram::read_rings_from_env(), world_size);
                         l1_shard_path = cand_path;
+                    } else {
+                        l14_idle_readers_ = tp_policy_.uses_rdma ? 0 : ds41::engram::idle_readers_from_env();
+                        if (l14_idle_readers_ > 1) ls.read_rings.open(cand_path, ropts, l14_idle_readers_, world_size);
                     }
                     // Pass 18B: Auto-detect Balanced Head-to-Rank V2 header (`DS41ENG2`) on page 0;
                     // falls back 100% transparently to existing headerless V1 contiguous sharding!
@@ -262,7 +267,16 @@ public:
                                         v2_hdr, static_cast<uint32_t>(lid), static_cast<uint32_t>(rank),
                                         static_cast<uint32_t>(world_size), rdr->file_size());
                                 if (!detected_v2 || v2_hdr.total_rows != default_rows[i]) return false;
-                                if (world_size == 3 && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) return false;
+                                // A rank sees only its own map. With another one, a row could have two owners or none.
+                                if (world_size > 1 && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) {
+                                    std::fprintf(stderr,
+                                        "[ds41_engine] rank=%d FATAL: balanced Engram table %s does not give head h to rank h %% %d. Make the tables of "
+                                        "all ranks again: python3 pack/export_aux_tables_1214.py --model-dir <model> --world-size %d --out-dir <pack> "
+                                        "--split-engram, then python3 scripts/rebalance_engram_shards.py --input-dir <pack> --in-place --world-size %d "
+                                        "--verify\n",
+                                        rank, cand_path.c_str(), world_size, world_size, world_size);
+                                    return false;
+                                }
                             }
                         } else {
                             return false;
@@ -286,20 +300,30 @@ public:
                             rank, lid, cand_path.c_str(),
                             static_cast<unsigned long long>(v2_hdr.local_rows),
                             static_cast<unsigned long long>(v2_hdr.total_rows),
-                            world_size == 3 ? "8 of 24" : "2+2+2",
+                            world_size == 3 ? "8 of 24" : (world_size == 2 ? "4+4+4" : "2+2+2"),
                             ls.reader->using_io_uring() ? 1 : 0,
                             ls.reader->is_o_direct() ? 1 : 0);
                         continue;
                     }
 
-                    const uint64_t file_pages = rdr->file_size() / ds41::engram::kPageBytes;
-                    const uint64_t max_local_rows = file_pages * ds41::engram::kRowsPerPackedPage;
-                    if (max_local_rows > 0) {
+                    if (rdr->file_size() >= ds41::engram::kPageBytes) {
                         uint64_t tot = default_rows[i];
                         uint64_t part = (tot + static_cast<uint64_t>(world_size) - 1u) / static_cast<uint64_t>(world_size);
                         uint64_t start_r = std::min(static_cast<uint64_t>(rank) * part, tot);
                         uint64_t end_r = std::min(static_cast<uint64_t>(rank + 1) * part, tot);
-                        if (max_local_rows < end_r - start_r) return false;
+                        // The file has no header. Only its size tells a part of two from a part of four, and the wrong one
+                        // has other rows at the same offsets. Every release has written this size, the last page padded.
+                        const uint64_t want_bytes = (end_r - start_r + ds41::engram::kRowsPerPackedPage - 1u) /
+                            ds41::engram::kRowsPerPackedPage * ds41::engram::kPageBytes;
+                        if (rdr->file_size() != want_bytes) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] rank=%d FATAL: Engram table %s has %llu bytes, rank %d of %d nodes needs %llu. It was made for another "
+                                "number of nodes or is incomplete. Make it again: python3 pack/export_aux_tables_1214.py --model-dir <model> "
+                                "--world-size %d --out-dir <pack> --split-engram\n",
+                                rank, cand_path.c_str(), static_cast<unsigned long long>(rdr->file_size()), rank, world_size,
+                                static_cast<unsigned long long>(want_bytes), world_size);
+                            return false;
+                        }
                         ls.reader = std::move(rdr);
                         ls.is_packed4k = true;
                         ls.is_balanced_v2 = false;
@@ -424,9 +448,12 @@ public:
             }
 
             // Start bg-APST = 7 ms keepalive thread to hold GB10 NVMe in PS0!
+            // On TP=2, enable active-inference-only mode (Credit: MiaAI-Lab 0057) so the SSD
+            // sleeps cleanly when idle and wakes on first inference step.
             const bool rotate = ds41::explicit_opt_in("DS41_ENGRAM_KEEPALIVE_ROTATE");
+            const bool active_only_apst = ds41::tp::uses_nvme_offload(world_size) || ds41::explicit_opt_in("DS41_ENGRAM_APST_ACTIVE_ONLY");
             (void)apst_keepalive_.start(first_opened_path, ds41::engram::kDefaultApstIntervalMs, true, -1,
-                                        rotate, stall_log_);
+                                        rotate, stall_log_, active_only_apst);
             if (stall_log_) {
                 layers_[0].reader->set_slowest_batch_sink(stall_.read_sink());
                 layers_[0].read_rings.set_slowest_batch_sink(stall_.read_sink());
@@ -470,10 +497,16 @@ public:
                 mem_avail_mib, has_mem_avail, vmm_hard_floor_mib, kv_budget_mib);
             eff_cap = std::min(eff_cap, fresh_cap);
         }
-        const size_t cache_mb = std::min(cache_auto_res.cache_mib, eff_cap);
+        size_t cache_mb = std::min(cache_auto_res.cache_mib, eff_cap);
         const bool clamped_by_vmm = (cache_mb < cache_auto_res.cache_mib);
+        bool use_rc4 = ds41::engram::engram_rowcache_4way_enabled_from_env(world_size_);
+        if (use_rc4 && ds41::tp::uses_nvme_offload(world_size_)) {
+            const size_t rc4_mb = ds41::engram_pw::rowcache_4way_mib(cache_mb, cache_auto_res.used_auto_mode);
+            use_rc4 = rc4_mb > 0u;
+            if (use_rc4) cache_mb = rc4_mb;
+        }
         const size_t total_sub = cache_mb + kv_budget_mib;
-        const size_t post_free_mib = clamped_by_vmm
+        const size_t post_free_mib = (cache_mb < cache_auto_res.cache_mib)
             ? ((has_mem_avail && mem_avail_mib > total_sub) ? (mem_avail_mib - total_sub) : 0u)
             : cache_auto_res.post_alloc_free_mib;
         std::fprintf(stderr,
@@ -492,16 +525,20 @@ public:
             hcfg.combined_budget_bytes = hcfg.tier2_budget_bytes;
             hcfg.verify_integrity = false; // Zero CRC overhead on hot DRAM lookups
             hcfg.admit_misses_to_tier2 = true;
+            hcfg.use_rowcache_4way = use_rc4;
+            hcfg.rowcache_cms_admission = true;
             cache_enabled_ = hot_cache_.init(hcfg);
         }
 
         std::fprintf(stderr,
             "[ds41_engine] rank=%d Engram L1 read rings=%d\n", rank_, layers_[0].read_rings.size());
         std::fprintf(stderr,
-            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
-            rank_, cache_enabled_ ? cache_mb : 0u, cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
-            cache_enabled_ ? hot_cache_.tier2().capacity() : 0u,
-            cache_enabled_ ? hot_cache_.tier2().num_shards() : 0u,
+            "[ds41_engine] rank=%d Engram runtime ready (cache=%zuMiB[auto=%d,avail=%zuMiB,rc4=%d]/%zu rows, shards=%zu, bg_prefetch=%d, draft_pf=%d(l14_c1=%d,l14_multi=%d,forks=%d), prio_l1=%d, sparse_a2a=%d, compact_max_m=%d, gpu_deq=%d, lookahead=%d, v2=%d/%d, parallel_io=2, coalesce=%d(gap=%u))\n",
+            rank_, cache_enabled_ ? (hot_cache_.tier2_memory_bytes() / (1024ull * 1024ull)) : 0u,
+            cache_auto_res.used_auto_mode ? 1 : 0, mem_avail_mib,
+            hot_cache_.using_rowcache_4way() ? 1 : 0,
+            cache_enabled_ ? (hot_cache_.using_rowcache_4way() ? hot_cache_.rowcache_4way().capacity_rows() : hot_cache_.tier2().capacity()) : 0u,
+            cache_enabled_ ? (hot_cache_.using_rowcache_4way() ? ds41::engram::EngramRowCache4Way::kNumStripes : hot_cache_.tier2().num_shards()) : 0u,
             prefetch_enabled_ ? 1 : 0,
             draft_pf_enabled_ ? 1 : 0,
             draft_pf_l14_c1_ ? 1 : 0,
@@ -546,7 +583,7 @@ public:
         const uint8_t sparse_a2a = (pf != 0u && sparse_a2a_enabled_) ? 1u : 0u;
         const uint8_t async_roce = (pf != 0u && async_roce_enabled_) ? 1u : 0u;
         const uint8_t dec_compact =
-            (pf != 0u && decode_compact_roce_enabled_ && gpu_dequant_enabled_ && !parse_fuse_decode_allowed()) ? 1u : 0u;
+            (pf != 0u && decode_compact_roce_enabled_ && gpu_dequant_enabled_) ? 1u : 0u; // also with fusion, which ends at 96 rows
         const uint32_t compact_max_m =
             (dec_compact != 0u) ? static_cast<uint32_t>(ds41::engram_dpf::kCompactRoceMaxM) : 0u;
         h = fnv1a_update(h, &act, sizeof(act));
@@ -594,6 +631,33 @@ public:
             ? plan.split.a_tokens : 0;
     }
 
+    ds41::engram_p32k_dbuf::StartupBufsInput startup_bufs_input(int li, int max_prefill_chunk) const noexcept {
+        ds41::engram_p32k_dbuf::StartupBufsInput in{};
+        in.max_prefill_chunk = max_prefill_chunk;
+        in.world_size   = world_size_;
+        in.padded_rows  = padded_rows(max_prefill_chunk);
+        in.compact_rows = gpu_dequant_enabled_ && decode_compact_roce_enabled_ && layers_[li].is_packed4k
+            ? static_cast<size_t>(std::min(max_prefill_chunk, ds41::engram_dpf::kCompactRoceMaxM)) : 0u;
+        in.sparse       = is_sp_sparse_a2a_eligible(li, max_prefill_chunk, /*fused_decode=*/false);
+        in.own_rows     = own_raw_rows(max_prefill_chunk);
+        in.gpu_dequant  = gpu_dequant_enabled_;
+        in.direct       = direct_dst_enabled_ && coalesce_enabled_;
+        in.double_buf   = p32k_double_buf_enabled_;
+        in.fit          = tp_policy_.nvme_offload && ds41::scratch_arena::env_scratch_fit();
+        return in;
+    }
+
+    // Host memory below the buffers that auto_headroom_mib() was measured with, for the automatic slot budget.
+    size_t startup_spare_bytes(int max_prefill_chunk) const noexcept {
+        size_t bytes = 0u;
+        for (int li = 0; li < 2; ++li) {
+            if (layers_[li].active && layers_[li].reader) {
+                bytes += ds41::engram_p32k_dbuf::startup_spare_bytes(startup_bufs_input(li, max_prefill_chunk));
+            }
+        }
+        return bytes;
+    }
+
     // Pass 14B: Pre-allocate and page-touch pinned host Engram buffers, scratch vectors,
     // and worker thread pools once at startup so the first large prefill prompt pays
     // zero Linux/CUDA first-touch page faults or cudaHostAlloc stalls!
@@ -617,24 +681,13 @@ public:
             touched_bytes += nbytes;
         };
 
-        const int m_sp_stride = static_cast<int>(ds41::tp::sp_stride(max_prefill_chunk, world_size_));
-        const size_t pad_M = padded_rows(max_prefill_chunk);
-
         for (int li = 0; li < 2; ++li) {
             if (!layers_[li].active || !layers_[li].reader) continue;
-            const bool sparse_elig = is_sp_sparse_a2a_eligible(li, max_prefill_chunk, /*fused_decode=*/false);
-            const size_t pf_rows = sparse_elig ? static_cast<size_t>(m_sp_stride) : pad_M;
-            const size_t compact_pretouch_m = static_cast<size_t>(
-                std::min(max_prefill_chunk, ds41::engram_dpf::kCompactRoceMaxM));
-            const size_t min_dec_raw_bytes =
-                (gpu_dequant_enabled_ && decode_compact_roce_enabled_ && layers_[li].is_packed4k)
-                    ? (compact_pretouch_m * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes)
-                    : 0u;
-            if ((sparse_elig && gpu_dequant_enabled_) || min_dec_raw_bytes > 0u) {
-                const size_t sparse_raw_bytes = (sparse_elig && gpu_dequant_enabled_)
-                    ? (pf_rows * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes)
-                    : 0u;
-                const size_t raw_bytes = std::max(sparse_raw_bytes, min_dec_raw_bytes);
+            const auto buf_in = startup_bufs_input(li, max_prefill_chunk);
+            const auto bufs   = ds41::engram_p32k_dbuf::startup_bufs(buf_in);
+            const bool sparse_elig = buf_in.sparse;
+            if (bufs.raw > 0u) {
+                const size_t raw_bytes = bufs.raw;
                 if (pf_raw_buf_[li].ensure(raw_bytes)) {
                     uint8_t* ptr = pf_raw_buf_[li].data();
                     if (raw_bytes >= 262144u) {
@@ -646,11 +699,12 @@ public:
                     }
                     touched_bytes += raw_bytes;
                 }
-                (void)ensure_device_raw_stage(raw_bytes);
+                // One rank decodes one block of rows at a time.
+                (void)ensure_device_raw_stage(own_raw_rows(max_prefill_chunk)
+                    ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes)
+                    : raw_bytes);
             }
-            if (!(sparse_elig && gpu_dequant_enabled_)) {
-                touch_pinned(pf_buf_[li], pf_rows * ds41::runtime::kEngramFlatDim, pool_for(li));
-            }
+            touch_pinned(pf_buf_[li], bufs.bf16 / sizeof(__nv_bfloat16), pool_for(li));
 
             // Pre-allocate and fault per-layer scratch vector pages to avoid first-prompt mmap/faults.
             auto touch_vec = [](auto& vec, size_t n) {
@@ -670,7 +724,7 @@ public:
             touch_vec(sc.row_ids, total_req);
             touch_vec(sc.owned_out_idx, est_k);
             touch_vec(sc.owned_gids, est_k);
-            touch_vec(sc.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
+            touch_vec(sc.raw_rows, bufs.raw_rows);
             touch_vec(sc.miss_indices, est_k);
             if (cache_enabled_) sc.cache_lookups.reserve(est_k);
             if (sparse_elig) {
@@ -681,10 +735,9 @@ public:
                 }
                 touch_vec(sc.sparse_own_indices, est_share);
             }
-            if (p32k_double_buf_enabled_ && sparse_elig) {
-                if (gpu_dequant_enabled_) {
-                    const size_t c1_raw_bytes =
-                        pf_rows * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
+            if (bufs.c1_raw_rows > 0u) {
+                if (bufs.c1_raw > 0u) {
+                    const size_t c1_raw_bytes = bufs.c1_raw;
                     if (pf_c1_raw_buf_[li].ensure(c1_raw_bytes)) {
                         uint8_t* ptr = pf_c1_raw_buf_[li].data();
                         if (c1_raw_bytes >= 262144u) {
@@ -697,13 +750,13 @@ public:
                         touched_bytes += c1_raw_bytes;
                     }
                 } else {
-                    touch_pinned(pf_c1_buf_[li], pf_rows * ds41::runtime::kEngramFlatDim, pool_for(li));
+                    touch_pinned(pf_c1_buf_[li], bufs.c1_bf16 / sizeof(__nv_bfloat16), pool_for(li));
                 }
                 auto& sc1 = pf_c1_scratch_[li];
                 touch_vec(sc1.row_ids, total_req);
                 touch_vec(sc1.owned_out_idx, est_k);
                 touch_vec(sc1.owned_gids, est_k);
-                touch_vec(sc1.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
+                touch_vec(sc1.raw_rows, bufs.c1_raw_rows);
                 touch_vec(sc1.miss_indices, est_k);
                 if (cache_enabled_) sc1.cache_lookups.reserve(est_k);
                 const size_t est_share = est_k / static_cast<size_t>(world_size_) + 128u;
@@ -726,6 +779,7 @@ public:
 
     bool close(bool preserve_gpu_bufs = false) {
         stop_prefetch_thread();
+        close_series(preserve_gpu_bufs);
         draft_lanes_.reset();
         engram_pool_l1_.stop();
         engram_pool_l14_.stop();
@@ -806,6 +860,161 @@ public:
 
     bool any_active() const noexcept { return any_active_; }
     bool hot_cache_enabled() const noexcept { return cache_enabled_; }
+
+    // Stage B W2 / Wave A1: Attach unified TP=2 NvmeArbiter & active-inference APST keepalive gating.
+    // Supports both per-instance attachment (`attach_tp2_nvme_arbiter` / `attach_nvme_arbiter`)
+    // and process-wide binding (`set_global_tp2_nvme_arbiter`) so TP=2 runtime can bind
+    // `tp2_uring_.arbiter()` without affecting TP=3/TP=4 (where arbiter stays nullptr -> zero overhead).
+    void attach_tp2_nvme_arbiter(ds41::tp2::NvmeArbiter* arbiter) noexcept {
+        tp2_arbiter_ = arbiter;
+    }
+
+    void attach_nvme_arbiter(ds41::tp2::NvmeArbiter* arbiter) noexcept {
+        attach_tp2_nvme_arbiter(arbiter);
+    }
+
+    static void set_global_tp2_nvme_arbiter(ds41::tp2::NvmeArbiter* arbiter) noexcept {
+        global_tp2_nvme_arbiter_.store(arbiter, std::memory_order_release);
+    }
+
+    static ds41::tp2::NvmeArbiter* global_tp2_nvme_arbiter() noexcept {
+        return global_tp2_nvme_arbiter_.load(std::memory_order_acquire);
+    }
+
+    ds41::tp2::NvmeArbiter* active_tp2_nvme_arbiter() const noexcept {
+        return tp2_arbiter_ ? tp2_arbiter_ : global_tp2_nvme_arbiter_.load(std::memory_order_acquire);
+    }
+
+    // RAII P0_W13 backpressure guard for ExternalEngramStore NVMe reads when a TP=2
+    // NvmeArbiter is attached. Zero-overhead no-op when `arb == nullptr` (TP=3/4).
+    //   - `speculative == true`: non-fatal preemption (`acquired == false` -> caller skips
+    //     background prefetch cleanly without faulting or stalling `P0_W13`).
+    //   - `speculative == false`: yields to active `P0_W13` up to `max_yield_ns` (default 5 ms)
+    //     so critical MoE W13 misses get strict priority, while bounding wait so forward
+    //     progress can never deadlock.
+    struct EngramArbiterGuard {
+        ds41::tp2::NvmeArbiter* arb      = nullptr;
+        ds41::tp2::NvmePriority prio     = ds41::tp2::NvmePriority::P1_W2_L1Engram;
+        uint64_t                bytes    = 0ULL;
+        bool                    acquired = true;
+        bool                    marked_critical = false;
+
+        EngramArbiterGuard(
+            ds41::tp2::NvmeArbiter* a,
+            ds41::tp2::NvmePriority p,
+            uint64_t req_bytes,
+            bool speculative,
+            uint64_t max_yield_ns = 5000000ULL
+        ) noexcept : arb(a), prio(p) {
+            if (!arb) return;
+            const uint64_t clamped = std::clamp<uint64_t>(
+                req_bytes,
+                static_cast<uint64_t>(ds41::tp2::kPageBytes),
+                (p == ds41::tp2::NvmePriority::P2_L14Engram_Lookahead)
+                    ? ds41::tp2::NvmeArbiter::kP2LookaheadMaxBytes
+                    : ds41::tp2::NvmeArbiter::kBlkMqMaxInflightBytes);
+            if (!speculative) {
+                arb->enter_engram_critical();
+                marked_critical = true;
+            }
+            if (arb->try_acquire_bytes(prio, clamped)) {
+                bytes = clamped;
+                acquired = true;
+                return;
+            }
+            if (speculative && ds41::tp2::is_background_preemptible(prio)) {
+                acquired = false;
+                return;
+            }
+            const uint64_t deadline = ds41::tp2::steady_now_ns() + max_yield_ns;
+            uint32_t iter = 0u;
+            while (ds41::tp2::steady_now_ns() < deadline) {
+                if (arb->try_acquire_bytes(prio, clamped)) {
+                    bytes = clamped;
+                    acquired = true;
+                    return;
+                }
+                if (iter < 128u) {
+                    ds41::tp2::cpu_relax();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+                ++iter;
+            }
+            // Speculative prefetch skips cleanly on sustained P0_W13 pressure; critical
+            // demand reads proceed after bounded yield without leaking any arbiter credits.
+            acquired = !speculative;
+        }
+
+        ~EngramArbiterGuard() noexcept {
+            if (arb && bytes > 0ULL) {
+                arb->release_bytes(prio, bytes);
+                bytes = 0ULL;
+            }
+            if (arb && marked_critical) {
+                arb->exit_engram_critical();
+                marked_critical = false;
+            }
+        }
+
+        EngramArbiterGuard(const EngramArbiterGuard&)            = delete;
+        EngramArbiterGuard& operator=(const EngramArbiterGuard&) = delete;
+    };
+
+    void set_inference_active(bool active) noexcept {
+        apst_keepalive_.set_inference_active(active);
+    }
+
+    // RAII scope guard waking active-inference-only Engram APST keepalive during forward/decode
+    // steps and letting the NVMe sleep cleanly while idle (refcounted, leak-proof).
+    struct InferenceActiveGuard {
+        ExternalEngramStore* store = nullptr;
+        bool active = false;
+
+        explicit InferenceActiveGuard(ExternalEngramStore* s) noexcept : store(s) {
+            if (store && store->any_active()) {
+                store->set_inference_active(true);
+                active = true;
+            }
+        }
+
+        ~InferenceActiveGuard() noexcept {
+            if (active && store) {
+                store->set_inference_active(false);
+            }
+        }
+
+        InferenceActiveGuard(const InferenceActiveGuard&) = delete;
+        InferenceActiveGuard& operator=(const InferenceActiveGuard&) = delete;
+    };
+
+    // Stage B W2: 12-Layer (`L2..L13`) L14 Engram Lookahead drip into idle gaps of unified NvmeArbiter (`P2`).
+    // Instantly preempted whenever `P0` MoE W13 or `P1` W2/L1 demand is active!
+    size_t drip_tp2_l14_lookahead_gap(uint32_t current_layer, size_t max_pages_per_gap = 8u) {
+        if (!any_active_ || !hot_cache_.using_rowcache_4way() || !layers_[1].active || !layers_[1].reader) {
+            return 0u;
+        }
+        auto lease = layers_[1].reader->acquire_slab_lease();
+        if (!lease || lease.bytes() < ds41::engram::kPageBytes) return 0u;
+        return l14_lookahead_.drip_on_layer_gap(
+            current_layer,
+            active_tp2_nvme_arbiter(),
+            hot_cache_.rowcache_4way(),
+            [&](uint64_t page_off, uint8_t* dst_4k) -> bool {
+                void* slab_dst = lease.slice(0u, ds41::engram::kPageBytes);
+                if (!slab_dst) return false;
+                ds41::engram::ReadRequest rr{page_off, slab_dst, static_cast<uint32_t>(ds41::engram::kPageBytes)};
+                if (!layers_[1].reader->read_batch(&rr, 1u, ds41::engram::ReadMode::Auto)) {
+                    return false;
+                }
+                apst_keepalive_.note_io_activity();
+                std::memcpy(dst_4k, slab_dst, ds41::engram::kPageBytes);
+                return true;
+            },
+            max_pages_per_gap);
+    }
+
+    ds41::engram::L14EngramLookaheadScheduler& l14_lookahead() noexcept { return l14_lookahead_; }
     // True iff BOTH Engram layers (L1 & L14) are attached AND exact teacher hashing is active
     // (rejects DS41_ALLOW_NO_ENGRAM=1 and non-teacher-exact legacy fallback hashing).
     bool is_exact_ready() const noexcept {
@@ -924,13 +1133,15 @@ public:
     // at t=0 (BEFORE broadcast_forward / embed / L0)! Strictly touches ONLY local NVMe/RAM
     // (zero RoCE calls -> zero race with hypercube_allreduce_f32!).
     // Idempotent: if an identical batch+split prefetch is already active, returns false without restarting.
+    // `only_li` = 0 or 1 reads the rows of L1 or L14 alone. A fetch of the other layer then reads its rows itself.
     bool start_prefetch_for_batch(
         const int32_t* slot_ids,
         const int32_t* token_ids,
         const int32_t* positions,
         int M,
         bool pingpong_ab_split = false,
-        int ma_tokens = 0
+        int ma_tokens = 0,
+        int only_li = -1
     ) {
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || M <= 0 || !slot_ids || !positions) {
             return false;
@@ -938,10 +1149,12 @@ public:
         const bool valid_pp = pingpong_ab_split && (ma_tokens > 0) && (ma_tokens < M) &&
                               (ma_tokens % ds41::tp::sp_half_align(world_size_)) == 0;
         const int eff_ma = valid_pp ? ma_tokens : 0;
+        const auto wanted = [only_li](int li) noexcept { return only_li < 0 || only_li == li; };
 
         // Idempotent fast-path: outer caller (e.g. ds41_engine prefill before broadcast_forward)
         // may already have launched this exact batch+layout prefetch!
         if (pf_M_ == M && pf_pp_ab_split_ == valid_pp && pf_pp_ma_ == eff_ma &&
+            (!wanted(0) || pf_layer_[0].next_m0 >= 0) && (!wanted(1) || pf_layer_[1].next_m0 >= 0) &&
             static_cast<int>(batch_slots_.size()) == M &&
             static_cast<int>(batch_positions_.size()) == M &&
             std::memcmp(slot_ids, batch_slots_.data(), static_cast<size_t>(M) * sizeof(int32_t)) == 0 &&
@@ -974,7 +1187,7 @@ public:
         // L1 overlaps Graph A (embed+L0) and L14 overlaps Graph B (L1..L13)!
         const bool fuse_decode =
             parse_fuse_decode_allowed() &&
-            (M <= 96) &&
+            (M <= 96) && only_li < 0 &&
             layers_[0].active && layers_[1].active &&
             layers_[0].reader && layers_[1].reader &&
             layers_[0].is_packed4k && layers_[1].is_packed4k;
@@ -988,7 +1201,7 @@ public:
         // in-flight draft NVMe read finishes on `pf_threads_[li]`, commits to `step_pf_cache_`,
         // and immediately chains into the `Batch` job on the same thread (ZERO data race!).
         bool zero_wait_draft_handoff = false;
-        if (!fuse_decode) {
+        if (!fuse_decode && only_li < 0) { // a job for one layer leaves the worker of the other one with its draft
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (pf_mode_ == PfJobMode::DraftIncremental) {
                 draft_pf_stop_.store(true, std::memory_order_release);
@@ -1087,7 +1300,8 @@ public:
                 pf_l1_roce_done_ = false;
                 for (int li = 0; li < 2; ++li) {
                     pf_layer_[li] = PrefetchLayerState{};
-                    pf_layer_active_[li] = true;
+                    if (!wanted(li)) pf_layer_[li].next_m0 = -1; // matches_prefetched_chunk() says no
+                    pf_layer_active_[li] = wanted(li);
                 }
                 pf_cancel_.store(false, std::memory_order_release);
                 p32k_c1_armed_ = false;
@@ -1098,7 +1312,8 @@ public:
                 pf_c1_l1_nvme_done_ = false;
                 pf_c1_l1_roce_done_ = false;
                 pf_l14_roce_done_ = false;
-                (void)pf_gen_.publish_both();
+                // A worker without a job must not wake up: nobody waits for it, and it would read the next job half written.
+                (void)(only_li < 0 ? pf_gen_.publish_both() : pf_gen_.publish_layer(only_li));
             }
             pf_cv_.notify_all();
             return true;
@@ -1308,6 +1523,7 @@ public:
     // Drains any remaining background prefetch work at the end of forward_tokens
     // (no-op in ~20 ns on normal completion since L14 finished 25+ layers earlier).
     void finish_batch(bool preserve_launched_lookahead = false) noexcept {
+        finish_series();
         if (!pf_thread_started_) {
             clear_lookahead_state();
             return;
@@ -1496,16 +1712,42 @@ public:
             const bool l1 = layer_id == ds41::kEngramLayers[0];
             // A decode pass prints here, while the GPU is busy with the layers before 14.
             if (this->stall_log_ && !l1) this->print_stall_line();
-            const uint64_t t0 = (this->stall_log_ && l1) ? ds41::engram_stall::now_ns() : 0u;
+            const uint64_t t0 = this->stall_log_ ? ds41::engram_stall::now_ns() : 0u;
             const auto status = this->fetch_rows_impl(
                 layer_id, h_slot_ids, h_token_ids, h_positions, M, d_engram_rows_bf16, stream);
-            if (t0 != 0u) this->stall_.waited(ds41::engram_stall::now_ns() - t0);
+            if (t0 != 0u) this->stall_waited(l1 ? 0 : 1, ds41::engram_stall::now_ns() - t0);
+            return status;
+        };
+        prov.fetch_rows_sp = [this](
+            int layer_id,
+            const int32_t* h_slot_ids,
+            const int32_t* h_token_ids,
+            const int32_t* h_positions,
+            int M,
+            __nv_bfloat16* d_engram_rows_bf16,
+            cudaStream_t stream,
+            int caller_sp_row_off,
+            int caller_sp_rows
+        ) -> ds41::runtime::EngramFetchStatus {
+            const bool l1 = layer_id == ds41::kEngramLayers[0];
+            if (this->stall_log_ && !l1) this->print_stall_line();
+            const uint64_t t0 = this->stall_log_ ? ds41::engram_stall::now_ns() : 0u;
+            const auto status = this->fetch_rows_impl(
+                layer_id, h_slot_ids, h_token_ids, h_positions, M, d_engram_rows_bf16, stream,
+                caller_sp_row_off, caller_sp_rows);
+            if (t0 != 0u) this->stall_waited(l1 ? 0 : 1, ds41::engram_stall::now_ns() - t0);
             return status;
         };
         if (stall_log_) {
             prov.stall_pass = [this](const int32_t* h_slot_ids, int M, bool prefill) {
                 // Prompt log-probabilities run wide passes that are not marked as prefill.
                 stall_.begin_pass(h_slot_ids, M, prefill || M > ds41::kMaxVerifyRows);
+                ds41::engram_stall::PrefillLine line;
+                if (prefill_waits_.begin_pass(M, prefill, line)) {
+                    char text[384];
+                    (void)ds41::engram_stall::format_prefill_line(text, sizeof(text), rank_, line);
+                    std::fputs(text, stderr);
+                }
             };
         }
         prov.start_prefetch = [this](
@@ -1520,6 +1762,18 @@ public:
                 h_slot_ids, h_token_ids, h_positions, M, pingpong_ab_split, ma_tokens);
             // When an outer engine scope (e.g. prompt_logprobs non-blocking abort guard) already
             // owns batch cleanup, keep ownership solely in the outer guard across layout fallbacks!
+            return started && !this->outer_prefetch_owner_;
+        };
+        prov.start_prefetch_layer = [this](
+            int layer_id,
+            const int32_t* h_slot_ids,
+            const int32_t* h_token_ids,
+            const int32_t* h_positions,
+            int M
+        ) -> bool {
+            const bool started = this->start_prefetch_for_batch(
+                h_slot_ids, h_token_ids, h_positions, M, /*pingpong_ab_split=*/false, /*ma_tokens=*/0,
+                layer_id == ds41::kEngramLayers[0] ? 0 : 1);
             return started && !this->outer_prefetch_owner_;
         };
         prov.start_prefetch_paired = [this](
@@ -1543,6 +1797,12 @@ public:
             return start_draft_prefetch(&pipe.plan.slot, &r.tokens[r.emitted - 1], &anchor,
                 1, pipe.plan.draft_k, mb, {&slot, pipe.sequence, mb}, &pipe.plan);
         };
+        prov.startup_spare_bytes = [this](int max_prefill_chunk) { return startup_spare_bytes(max_prefill_chunk); };
+        if (tp1_ahead_ == 2 && own_raw_rows(sp_min_m_)) {
+            prov.start_prefetch_series = [this](const ds41::runtime::EngramSeriesChunk* chunks, int n) {
+                return start_series(chunks, n);
+            };
+        }
         prov.finish_prefetch = [this]() {
             this->finish_batch();
         };
@@ -1553,6 +1813,202 @@ public:
     }
 
 private:
+    // The rows of both Engram layers for all chunks of a pass that runs the encoder layer by layer (one rank). The
+    // buffers of the store hold one chunk per layer, so every chunk but the last goes on to memory of the caller.
+    static constexpr size_t kRawTokenBytes =
+        static_cast<size_t>(ds41::runtime::kEngramRowsPerLayer) * ds41::engram::kPhysicalRowBytes;
+    static_assert(kRawTokenBytes == ds41::tp1_lm::kEngramRawTokenBytes);
+    struct SeriesItem {
+        int         li = 0, slot = 0, pos0 = 0, M = 0;
+        uint8_t*    d_raw = nullptr; // null: the rows stay in pf_raw_buf_[li]
+        bool        ready = false, ok = false;
+        bool        used  = false;   // the GPU has the last decode of these rows in its queue, in front of used_ev
+        cudaEvent_t used_ev = nullptr;
+    };
+    struct Series {
+        std::thread                       thread;
+        std::mutex                        mu;
+        std::condition_variable           cv;
+        std::vector<SeriesItem>           items; // layer 1 for every chunk, then layer 14
+        std::vector<std::vector<int64_t>> toks4; // per chunk
+        bool                              cancel = false;
+        cudaStream_t                      copy_stream = nullptr;
+    };
+
+    bool start_series(const ds41::runtime::EngramSeriesChunk* chunks, int n) {
+        if (n < 2 || !prefetch_enabled_ || !pf_thread_started_) return false;
+        for (int s = 0; s < n; ++s) {
+            if (!is_sp_sparse_a2a_eligible(0, chunks[s].M, false) || !is_sp_sparse_a2a_eligible(1, chunks[s].M, false)) return false;
+            if (s + 1 < n && !chunks[s].d_raw) return false;
+        }
+        finish_batch(); // the workers are idle and leave their buffers alone
+        if (!series_.copy_stream && cudaStreamCreateWithFlags(&series_.copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            series_.copy_stream = nullptr;
+            return false;
+        }
+        series_.cancel = false;
+        for (size_t i = 2u * static_cast<size_t>(n); i < series_.items.size(); ++i) {
+            if (series_.items[i].used_ev) (void)cudaEventDestroy(series_.items[i].used_ev);
+        }
+        series_.items.resize(2u * static_cast<size_t>(n));
+        series_.toks4.resize(static_cast<size_t>(n));
+        for (int s = 0; s < n; ++s) {
+            const auto& c = chunks[s];
+            snapshot_toks4(c.slot_ids, c.token_ids, c.positions, c.M, series_.toks4[static_cast<size_t>(s)]);
+            for (int li = 0; li < 2; ++li) {
+                SeriesItem& it = series_.items[static_cast<size_t>(li * n + s)];
+                const cudaEvent_t ev = it.used_ev;
+                it = SeriesItem{li, c.slot_ids[0], c.positions[0], c.M, s + 1 < n ? c.d_raw : nullptr};
+                it.used_ev = ev;
+                if (!ev && cudaEventCreateWithFlags(&it.used_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    it.used_ev = nullptr;
+                    return drop_series();
+                }
+            }
+        }
+        try {
+            series_.thread = std::thread([this, n]() { series_loop(n); });
+        } catch (const std::exception&) {
+            return drop_series();
+        }
+        return true;
+    }
+
+    // Without a reader no fetch may find these rows, it would wait for them.
+    bool drop_series() noexcept {
+        for (auto& it : series_.items) it.M = 0;
+        return false;
+    }
+
+    void series_loop(int n) noexcept {
+        try {
+            read_series(n);
+        } catch (const std::exception& e) { // no memory for a buffer
+            std::fprintf(stderr, "[ds41_engine] Engram read ahead of a prefill failed: %s\n", e.what());
+        }
+        {
+            std::lock_guard<std::mutex> lk(series_.mu);
+            for (auto& it : series_.items) it.ready = true; // ok stays false where nothing was read
+        }
+        series_.cv.notify_all();
+    }
+
+    // One read after the other. The first layer has only layer 0 in front of it, the second one twelve layers.
+    void read_series(int n) {
+        for (size_t i = 0u; i < series_.items.size(); ++i) {
+            SeriesItem& it = series_.items[i];
+            const size_t s = i % static_cast<size_t>(n);
+            const auto cancelled = [this]() {
+                std::lock_guard<std::mutex> lk(series_.mu);
+                return series_.cancel;
+            };
+            bool ok = !cancelled() &&
+                wait_h2d_event_safe(pf_h2d_ev_[it.li], pf_h2d_ev_recorded_[it.li], pf_h2d_stream_[it.li], "series_reuse");
+            LayerScratch& sc = pf_scratch_[it.li];
+            l14_part_ = {s, static_cast<size_t>(n)};
+            if (ok) {
+                uint64_t hits = 0u, misses = 0u;
+                size_t own = 0u;
+                sc.allow_read_rings = true;
+                ok = prepare_local_rows_sparse_a2a(
+                    it.li, series_.toks4[s].data(), ds41::runtime::SpEngramRows{it.M, 0, 1}, pf_buf_[it.li], &pf_raw_buf_[it.li],
+                    sc, pool_for(it.li), hits, misses, own, /*defer_cache_commit=*/cache_enabled_);
+            }
+            if (ok && it.d_raw) {
+                if (it.li == 1) { // layer 1 reads the same memory
+                    SeriesItem& before = series_.items[s];
+                    std::unique_lock<std::mutex> lk(series_.mu);
+                    series_.cv.wait(lk, [&]() { return before.used || series_.cancel; });
+                    ok = !series_.cancel;
+                    lk.unlock();
+                    ok = ok && cudaEventSynchronize(before.used_ev) == cudaSuccess;
+                }
+                ok = ok && cudaMemcpyAsync(it.d_raw, pf_raw_buf_[it.li].data(), static_cast<size_t>(it.M) * kRawTokenBytes,
+                                           cudaMemcpyHostToDevice, series_.copy_stream) == cudaSuccess &&
+                     cudaStreamSynchronize(series_.copy_stream) == cudaSuccess;
+            }
+            {
+                std::lock_guard<std::mutex> lk(series_.mu);
+                it.ok    = ok;
+                it.ready = true;
+            }
+            series_.cv.notify_all();
+            l14_part_ = {0u, 1u};
+            // The next requests go on from the end of the prompt, so only these rows are worth a place in the cache.
+            if (ok && !it.d_raw && cache_enabled_) commit_scratch_misses_to_cache(sc, &pool_for(it.li));
+        }
+    }
+
+    // Joins the reads. Nothing copies into the memory of the caller afterwards.
+    void finish_series() noexcept {
+        if (!series_.thread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(series_.mu);
+            series_.cancel = true;
+        }
+        series_.cv.notify_all();
+        series_.thread.join();
+    }
+
+    void close_series(bool preserve_gpu_bufs) noexcept {
+        finish_series();
+        for (auto& it : series_.items) if (it.used_ev && !preserve_gpu_bufs) (void)cudaEventDestroy(it.used_ev);
+        series_.items.clear();
+        if (series_.copy_stream && !preserve_gpu_bufs) (void)cudaStreamDestroy(series_.copy_stream);
+        series_.copy_stream = nullptr;
+    }
+
+    // ABSENT: these rows are not part of the series.
+    ds41::runtime::EngramFetchStatus fetch_series_rows(int li, int slot, int pos, int mc, __nv_bfloat16* d_out,
+                                                       cudaStream_t stream, StepProfileStats* prof) {
+        using Status = ds41::runtime::EngramFetchStatus;
+        SeriesItem* it = nullptr;
+        for (auto& x : series_.items) if (x.li == li && x.slot == slot && pos >= x.pos0 && pos - x.pos0 < x.M) it = &x;
+        if (!it) return Status::ABSENT;
+        const int m0 = pos - it->pos0;
+        if (mc > it->M - m0) return Status::ERROR;
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::unique_lock<std::mutex> lk(series_.mu);
+            series_.cv.wait(lk, [&]() { return it->ready; });
+            if (!it->ok) return Status::ERROR;
+            if (prof) {
+                const double ms = StepProfileStats::ms_since(t0);
+                prof->engram_nvme_ms += ms;
+                (li == 0 ? prof->engram_l1_nvme_ms : prof->engram_l14_nvme_ms) += ms;
+            }
+        }
+        const size_t at = static_cast<size_t>(m0) * kRawTokenBytes, bytes = static_cast<size_t>(mc) * kRawTokenBytes;
+        const uint8_t* d_src = it->d_raw ? it->d_raw + at : nullptr;
+        if (!d_src) {
+            if (!ensure_device_raw_stage(bytes) ||
+                cudaMemcpyAsync(d_engram_raw_stage_, pf_raw_buf_[li].data() + at, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                !record_h2d_event_safe(pf_h2d_ev_[li], pf_h2d_ev_recorded_[li], pf_h2d_stream_[li], stream, "series_h2d")) {
+                return Status::ERROR;
+            }
+            d_src = d_engram_raw_stage_;
+        }
+        const size_t head_rows = static_cast<size_t>(mc) * ds41::runtime::kEngramRowsPerLayer;
+        rt_engram_dequant_264b_to_bf16_kernel<<<static_cast<unsigned int>(head_rows), 256, 0, stream>>>(d_src, d_out, head_rows);
+        if (cudaGetLastError() != cudaSuccess) return Status::ERROR;
+        if (m0 + mc == it->M) {
+            if (cudaEventRecord(it->used_ev, stream) != cudaSuccess) return Status::ERROR;
+            {
+                std::lock_guard<std::mutex> lk(series_.mu);
+                it->used = true;
+            }
+            series_.cv.notify_all();
+        }
+        return Status::READY;
+    }
+
+    Series series_{};
+
+    void stall_waited(int li, uint64_t ns) noexcept {
+        if (li == 0) stall_.waited(ns);
+        prefill_waits_.waited(li, ns);
+    }
+
     void print_stall_line() noexcept {
         ds41::engram_stall::Line line;
         if (!stall_.take(apst_keepalive_.clock(), ds41::engram_stall::now_ns(), line)) return;
@@ -1575,7 +2031,7 @@ private:
         uint64_t w_file_off = 0;
         uint64_t s_file_off = 0;
         std::unique_ptr<ds41::engram::RawUringEngramReader> reader;
-        ds41::engram::ReadRings read_rings; // extra readers of the same shard (L1 only)
+        ds41::engram::ReadRings read_rings; // extra readers of the same shard (layer 14: DS41_TP1_ENGRAM_IDLE)
     };
 
     using DraftLanes = ds41::engram_dpf::DraftLanes<ds41::engram::RawUringEngramReader>;
@@ -1606,9 +2062,7 @@ private:
         std::vector<ds41::engram::EngramLookup> cache_lookups;
         ds41::engram::ResolveBatchResult cache_res;
         std::vector<ds41::engram::EngramMiss> unique_admit_misses;
-        std::vector<uint64_t> seen_gid_keys;
-        std::vector<uint32_t> seen_gid_gen;
-        uint32_t seen_gid_epoch = 0u;
+        ds41::engram::EngramHotCache::CommitLanes commit_lanes;
         ds41::engram::EngramCoalescingPlan coalesce_plan;
         bool allow_read_rings = false; // set per job: only a first chunk's L1 read is exposed
         std::array<std::vector<uint8_t>, 4> sparse_tx{};
@@ -1627,7 +2081,17 @@ private:
             ? ds41::tp::sp_pad_rows(M, world_size_) : M);
     }
 
+    // DS41_TP1_ENGRAM_AHEAD: a prefill chunk of one rank takes the path of the sparse exchange without an exchange. Its
+    // rows go from the drive to their place in pf_raw_buf_ and the GPU decodes them, with the bits of the host decoder.
+    bool own_raw_rows(int M) const noexcept {
+        return ds41::tp1_lm::engram_own_rows(tp1_ahead_, !tp_policy_.uses_rdma, gpu_dequant_enabled_,
+                                             direct_dst_enabled_ && coalesce_enabled_, M, sp_min_m_);
+    }
+
     bool is_sp_sparse_a2a_eligible(int li, int M, bool fused_decode) const noexcept {
+        if (own_raw_rows(M)) {
+            return li >= 0 && li < 2 && layers_[li].active && layers_[li].is_packed4k && !fused_decode;
+        }
         return sparse_a2a_enabled_ &&
                li >= 0 && li < 2 &&
                layers_[li].active &&
@@ -1753,50 +2217,31 @@ private:
     // Pass 13B: Zero-allocation generation-stamped open-addressing miss deduplicator + Tier-2 LRU commit.
     // Replaces per-chunk `std::unordered_set<uint64_t>` (~49K malloc/free on 8K prefill) and can be
     // invoked off L1's critical path after `pf_layer_[li].ready = true`!
-    void commit_scratch_misses_to_cache(LayerScratch& sc) {
+    // `pool`: DS41_ENGRAM_COMMIT_POOL, the idle workers of this layer help with a large batch. Returns when all are done. The
+    // chunk has its rows already, so without memory for this they are just not cached. The threads that call it have no handler.
+    void commit_scratch_misses_to_cache(LayerScratch& sc, HostWorkerPool* pool = nullptr) noexcept {
+        try {
+            commit_scratch_misses(sc, pool);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ds41_engram] rank=%d %zu rows are not cached: %s\n", rank_, sc.cache_res.misses.size(), e.what());
+        }
+    }
+    void commit_scratch_misses(LayerScratch& sc, HostWorkerPool* pool) {
         if (!cache_enabled_ || sc.cache_res.misses.empty()) return;
-        const size_t n_misses = sc.cache_res.misses.size();
-        if (n_misses <= 64u) {
-            hot_cache_.commit_misses(sc.cache_res.misses);
+        const auto& misses = sc.cache_res.misses;
+        if (misses.size() <= 64u) {
+            hot_cache_.commit_misses(misses);
             return;
         }
-        size_t cap = 256u;
-        const size_t min_cap = n_misses * 2u;
-        while (cap < min_cap && cap <= (std::numeric_limits<size_t>::max() >> 1u)) {
-            cap <<= 1u;
+        if (commit_pool_ && pool && misses.size() >= kCommitPoolMinRows &&
+            hot_cache_.commit_misses_lanes(misses, sc.commit_lanes, [pool](size_t n, size_t min, auto&& fn) { pool->parallel_for(n, min, fn); })) {
+            return;
         }
-        if (sc.seen_gid_keys.size() < cap) {
-            sc.seen_gid_keys.assign(cap, 0u);
-            sc.seen_gid_gen.assign(cap, 0u);
-            sc.seen_gid_epoch = 0u;
-        }
-        const size_t mask = sc.seen_gid_keys.size() - 1u;
-        if (++sc.seen_gid_epoch == 0u) {
-            std::fill(sc.seen_gid_gen.begin(), sc.seen_gid_gen.end(), 0u);
-            sc.seen_gid_epoch = 1u;
-        }
-        const uint32_t epoch = sc.seen_gid_epoch;
+        sc.commit_lanes.seen.begin(misses.size());
         sc.unique_admit_misses.clear();
-        sc.unique_admit_misses.reserve(n_misses);
-        for (const auto& m : sc.cache_res.misses) {
-            const uint64_t gid = m.key.ngram_hash;
-            size_t slot = static_cast<size_t>(ds41::engram::detail::splitmix64(gid)) & mask;
-            bool dup = false;
-            for (;;) {
-                if (sc.seen_gid_gen[slot] != epoch) {
-                    sc.seen_gid_gen[slot] = epoch;
-                    sc.seen_gid_keys[slot] = gid;
-                    break;
-                }
-                if (sc.seen_gid_keys[slot] == gid) {
-                    dup = true;
-                    break;
-                }
-                slot = (slot + 1u) & mask;
-            }
-            if (!dup) {
-                sc.unique_admit_misses.push_back(m);
-            }
+        sc.unique_admit_misses.reserve(misses.size());
+        for (const auto& m : misses) {
+            if (sc.commit_lanes.seen.first(m.key.ngram_hash)) sc.unique_admit_misses.push_back(m);
         }
         hot_cache_.commit_misses(sc.unique_admit_misses);
     }
@@ -2121,10 +2566,19 @@ private:
         if (sc.miss_indices.empty()) {
             if (on_nvme_submit) on_nvme_submit(on_nvme_submit_ctx);
         } else {
+            // Respect TP=2 NvmeArbiter P0_W13 backpressure when attached (no-op on TP=3/4).
+            const uint64_t est_engram_bytes =
+                static_cast<uint64_t>(sc.miss_indices.size()) * static_cast<uint64_t>(ds41::engram::kPageBytes);
+            EngramArbiterGuard arb_guard(
+                active_tp2_nvme_arbiter(),
+                ds41::tp2::NvmePriority::P1_W2_L1Engram,
+                est_engram_bytes,
+                /*speculative=*/false);
             auto lease = ls.reader->acquire_slab_lease();
             if (!lease) return false;
             const size_t max_slab_pages = lease.bytes() / ds41::engram::kPageBytes;
             if (max_slab_pages == 0u) return false;
+            const uint64_t read_t0 = stall_log_ ? ds41::engram_stall::now_ns() : 0u;
 
             if (ls.is_packed4k) {
                 if (coalesce_enabled_) {
@@ -2146,12 +2600,17 @@ private:
                             deadline
                         });
                     }
+                    ds41::engram::EngramCoalescingPlan::BatchGate gate;
+                    if (li == 1 && l14_idle_readers_ > 0 && K >= ds41::engram::kReadRingsMinRows) {
+                        gate = [this](size_t done, size_t total) { wait_for_expert_reads(done, total); };
+                    }
+                    sc.coalesce_plan.set_batch_gate(gate);
                     const bool split_ok = sc.allow_read_rings && !on_nvme_submit &&
                         ls.read_rings.use_for(tasks.size()) &&
                         ls.read_rings.run(
                             *ls.reader, lease, tasks, direct_dst_ptrs,
                             direct_dst_ptrs ? nullptr : sc.raw_rows.data(), K,
-                            static_cast<uint32_t>(ds41::engram::kPhysicalRowBytes), coalesce_gap_pages_, pool);
+                            static_cast<uint32_t>(ds41::engram::kPhysicalRowBytes), coalesce_gap_pages_, pool, gate);
                     if (!split_ok &&
                         !sc.coalesce_plan.build_from_scratch(ls.reader->max_sqe_bytes(), coalesce_gap_pages_)) {
                         return false;
@@ -2178,6 +2637,10 @@ private:
                               on_nvme_submit_ctx));
                     if (!scatter_ok) {
                         return false;
+                    }
+                    if (stall_log_ && K >= ds41::engram::kReadRingsMinRows) {
+                        prefill_waits_.read(li, ds41::engram_stall::now_ns() - read_t0, sc.miss_indices.size(),
+                                            split_ok ? ls.read_rings.last_pages() : sc.coalesce_plan.stats().unique_pages);
                     }
                 } else {
                     struct MissTask {
@@ -2332,6 +2795,19 @@ private:
             if (do_prof) sc.last_lock_ms += StepProfileStats::ms_since(t_lk);
         }
         return true;
+    }
+
+    // DS41_TP1_ENGRAM_IDLE: the next batch of layer 14 rows waits until the drive has no expert to read.
+    void wait_for_expert_reads(size_t done, size_t total) noexcept {
+        const ds41::tp2::NvmeArbiter* arb = active_tp2_nvme_arbiter();
+        if (!arb) return;
+        done += l14_part_.first * total;
+        total *= l14_part_.second;
+        const uint64_t until = ds41::tp2::steady_now_ns() + 300000000ULL; // whatever happens to the prefill
+        while (arb->prefill_active() != 0u && !pf_cancel_.load(std::memory_order_acquire) &&
+               ds41::engram::may_wait_for_experts(done, total, arb->prefill_layer()) && ds41::tp2::steady_now_ns() < until) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
     }
 
     // Shared Steps 1..4 wrapper into `sc.raw_rows` (exact 264 B FP8+UE8M0 rows).
@@ -2775,13 +3251,20 @@ private:
         pf_c1_gen_[0] = 0u;
         pf_c1_gen_[1] = 0u;
         pf_gen_.reset();
-        for (int li = 0; li < 2; ++li) {
-            pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+        try {
+            for (int li = 0; li < 2; ++li) {
+                pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+            }
+        } catch (...) { // the first one may run already, and a thread nobody joins ends the process
+            pf_thread_started_ = true;
+            stop_prefetch_thread();
+            throw;
         }
         pf_thread_started_ = true;
     }
 
     void stop_prefetch_thread() {
+        finish_series();
         if (!pf_thread_started_) return;
         draft_pf_stop_.store(true, std::memory_order_release);
         pf_cancel_.store(true, std::memory_order_release);
@@ -2807,6 +3290,11 @@ private:
 
     void wait_prefetch_idle() noexcept {
         if (!pf_thread_started_) return;
+        struct Timer { // how long the engine thread stands here (DS41_ENGRAM_STALL_LOG)
+            ds41::engram_stall::PrefillWaits* to;
+            uint64_t t0;
+            ~Timer() { if (to) to->handover(ds41::engram_stall::now_ns() - t0); }
+        } timer{stall_log_ ? &prefill_waits_ : nullptr, stall_log_ ? ds41::engram_stall::now_ns() : 0u};
         std::unique_lock<std::mutex> lk(pf_mu_);
         if (pf_prefill_roce_mode_ == 0) {
             pf_prefill_roce_mode_ = -1;
@@ -2898,6 +3386,22 @@ private:
         ds41::engram_dpf::StepPrefetchCache& scache = (li == 0) ? step_pf_cache_ : step_pf_cache_l14_;
         const uint16_t key_layer = static_cast<uint16_t>(ls.layer_id);
         const size_t K = sc.owned_gids.size();
+
+        if (sc.miss_indices.empty()) return;
+
+        // Respect TP=2 NvmeArbiter P0_W13 backpressure for speculative draft prefetch:
+        // L14 uses P2 (instant non-fatal skip on P0/P1 pressure), L1 uses P1 (brief 1 ms yield
+        // to P0_W13, non-fatal skip if still busy since demand lookup fetches any missed rows).
+        const uint64_t est_pf_bytes =
+            static_cast<uint64_t>(sc.miss_indices.size()) * static_cast<uint64_t>(ds41::engram::kPageBytes);
+        EngramArbiterGuard pf_arb_guard(
+            active_tp2_nvme_arbiter(),
+            (li == 0) ? ds41::tp2::NvmePriority::P1_W2_L1Engram
+                      : ds41::tp2::NvmePriority::P2_L14Engram_Lookahead,
+            est_pf_bytes,
+            /*speculative=*/true,
+            /*max_yield_ns=*/1000000ULL);
+        if (!pf_arb_guard.acquired) return;
 
         auto lease = ls.reader->acquire_slab_lease();
         if (!lease) return;
@@ -3754,7 +4258,7 @@ private:
                             // Not after the wait below: a decode step ends that wait and would then wait for the commit.
                             if (ok && cur_commit_early && defer_commit && !cur_rows_ready &&
                                 !pf_cancel_.load(std::memory_order_acquire)) {
-                                commit_scratch_misses_to_cache(pf_scratch_[li]);
+                                commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
                                 committed = true;
                             }
                             // Pass 22A + Streamed Paired-32K deterministic RoCE order:
@@ -3916,7 +4420,7 @@ private:
             // strictly protects `pf_scratch_[li]` from reuse on the next batch.
             if (need_deferred_commit) {
                 if (!pf_cancel_.load(std::memory_order_acquire)) {
-                    commit_scratch_misses_to_cache(pf_scratch_[li]);
+                    commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
                 }
                 {
                     std::lock_guard<std::mutex> lk(pf_mu_);
@@ -3968,7 +4472,9 @@ private:
         const int32_t* h_positions,
         int mc,
         __nv_bfloat16* d_engram_rows_bf16,
-        cudaStream_t stream
+        cudaStream_t stream,
+        int caller_sp_row_off = -1,
+        int caller_sp_rows = -1
     ) {
         const int li = (layer_id == ds41::kEngramLayers[0]) ? 0
                      : (layer_id == ds41::kEngramLayers[1] ? 1 : -1);
@@ -3980,6 +4486,12 @@ private:
         }
         LayerStore& ls = layers_[li];
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
+
+        if (series_.thread.joinable()) {
+            const auto st = fetch_series_rows(li, h_slot_ids[0], h_positions[0], mc, d_engram_rows_bf16, stream, prof);
+            if (st != ds41::runtime::EngramFetchStatus::ABSENT) return st;
+            finish_series();
+        }
 
         // Fast path: consume async parallel-prefetched full-batch buffer!
         // On decode (M <= 96, both layers active), L1 waits for BOTH L1 & L14 local NVMe and fuses
@@ -4165,17 +4677,67 @@ private:
             int eff_sp_rows    = sp_rows;
             size_t sparse_buf_row_base = 0u;
             if (sp_quarter_active) {
-                // A block across the A/B cut means that the caller runs the batch unsplit. The dense buffer
-                // holds all rows; the sparse one holds the shares of the halves, which do not fit.
-                const bool across = m0 < layout.ma && m0 + mc > layout.ma;
-                if (across && layer_sparse) return ds41::runtime::EngramFetchStatus::ERROR;
-                const auto own = (across ? ds41::runtime::SpEngramRows{cur_M, 0, world_size_} : layout).window(m0, rank_);
+                // Fail-closed A/B-split vs unsplit Block-SP ownership guard:
+                // Under `layer_sparse == true`, the sparse A2A buffer holds ONLY the rank's A/B-split
+                // half shares when `layout.ma > 0` (or unsplit shares when `layout.ma == 0`).
+                // Never silently return READY with `sp_plan.skip == true` or partial/stale rows when
+                // the caller's `(sp_row_off, sp_rows)` or block geometry contradicts `layout.window(m0, rank_)`.
+                constexpr int kEngramDedupBlockCap = 2304;
+                const bool caller_is_unsplit = ds41::runtime::engram_caller_is_unsplit(
+                    layout, m0, mc, kEngramDedupBlockCap, ds41::runtime::env_engram_sp_grid());
+                if (caller_is_unsplit && layer_sparse) {
+                    std::fprintf(stderr,
+                        "[ds41_engram] FAIL-CLOSED ownership desync rank=%d layer=%d M=%d ma=%d m0=%d mc=%d: "
+                        "unsplit Block-SP caller contradicts sparse A/B-split layout\n",
+                        rank_, layer_id, cur_M, layout.ma, m0, mc);
+                    return ds41::runtime::EngramFetchStatus::ERROR;
+                }
+                const auto own = (caller_is_unsplit ? ds41::runtime::SpEngramRows{cur_M, 0, world_size_} : layout)
+                                     .window(m0, rank_);
                 eff_sp_row_off = own.first;
                 eff_sp_rows    = own.rows;
                 sparse_buf_row_base = static_cast<size_t>(own.buf_first);
+                if (caller_sp_row_off >= 0 && caller_sp_rows >= 0 &&
+                    (caller_sp_row_off != eff_sp_row_off || caller_sp_rows != eff_sp_rows)) {
+                    if (layer_sparse) {
+                        std::fprintf(stderr,
+                            "[ds41_engram] FAIL-CLOSED ownership desync rank=%d layer=%d M=%d ma=%d m0=%d mc=%d: "
+                            "caller=(%d,%d) != layout=(%d,%d)\n",
+                            rank_, layer_id, cur_M, layout.ma, m0, mc,
+                            caller_sp_row_off, caller_sp_rows, eff_sp_row_off, eff_sp_rows);
+                        return ds41::runtime::EngramFetchStatus::ERROR;
+                    }
+                    eff_sp_row_off = caller_sp_row_off;
+                    eff_sp_rows    = caller_sp_rows;
+                }
             }
             const ds41::runtime::SpEngramChunkPlan sp_plan =
                 ds41::runtime::plan_sp_engram_chunk(m0, mc, sp_quarter_active, eff_sp_row_off, eff_sp_rows);
+            if (sp_quarter_active && layer_sparse) {
+                if (caller_sp_row_off >= 0 && caller_sp_rows >= 0) {
+                    const ds41::runtime::SpEngramChunkPlan caller_plan =
+                        ds41::runtime::plan_sp_engram_chunk(m0, mc, true, caller_sp_row_off, caller_sp_rows);
+                    if (sp_plan.skip && !caller_plan.skip) {
+                        std::fprintf(stderr,
+                            "[ds41_engram] FAIL-CLOSED silent skip desync rank=%d layer=%d m0=%d mc=%d\n",
+                            rank_, layer_id, m0, mc);
+                        return ds41::runtime::EngramFetchStatus::ERROR;
+                    }
+                }
+                if (!sp_plan.skip) {
+                    const size_t local_q_end =
+                        sparse_buf_row_base + static_cast<size_t>(sp_plan.run_lo - eff_sp_row_off) +
+                        static_cast<size_t>(sp_plan.run_mc);
+                    if (sp_plan.run_lo < eff_sp_row_off || local_q_end > static_cast<size_t>(sp_rows)) {
+                        std::fprintf(stderr,
+                            "[ds41_engram] FAIL-CLOSED sparse bounds violation rank=%d layer=%d M=%d ma=%d "
+                            "m0=%d mc=%d run=[%d,%d) eff=[%d,%d) sp_rows=%d\n",
+                            rank_, layer_id, cur_M, layout.ma, m0, mc,
+                            sp_plan.run_lo, sp_plan.run_hi, eff_sp_row_off, eff_sp_row_off + eff_sp_rows, sp_rows);
+                        return ds41::runtime::EngramFetchStatus::ERROR;
+                    }
+                }
+            }
             if (!sp_plan.skip) {
                 auto th = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (layer_sparse) {
@@ -4545,6 +5107,9 @@ private:
 
     int rank_ = 0;
     int world_size_ = 1;
+    int tp1_ahead_ = ds41::tp1_lm::engram_ahead_from_env();
+    int l14_idle_readers_ = 0; // DS41_TP1_ENGRAM_IDLE
+    std::pair<size_t, size_t> l14_part_{0u, 1u}; // this read is number .first of .second that layer 14 waits for
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool any_active_ = false;
     bool vision_enabled_ = false;
@@ -4581,9 +5146,15 @@ private:
     std::array<LayerStore, 2> layers_{};
     ds41::engram::EngramApstKeepalive apst_keepalive_;
     const bool stall_log_ = ds41::explicit_opt_in("DS41_ENGRAM_STALL_LOG");
+    static constexpr size_t kCommitPoolMinRows = 16384u; // about 4 ms of one thread; below it a chat's own steps stay as they are
+    bool commit_pool_ = false; // DS41_ENGRAM_COMMIT_POOL, one and two nodes
+    ds41::engram_stall::PrefillWaits prefill_waits_;
     ds41::engram_stall::Recorder stall_;
     static_assert(ds41::engram_stall::kMaxSlotIds == ds41::kMaxSlots);
     ds41::engram::EngramHotCache hot_cache_;
+    ds41::engram::L14EngramLookaheadScheduler l14_lookahead_;
+    ds41::tp2::NvmeArbiter* tp2_arbiter_ = nullptr;
+    inline static std::atomic<ds41::tp2::NvmeArbiter*> global_tp2_nvme_arbiter_{nullptr};
     HostWorkerPool engram_pool_l1_{8};
     HostWorkerPool engram_pool_l14_{8};
     HostWorkerPool engram_rx_pool_{4};

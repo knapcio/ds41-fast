@@ -102,7 +102,26 @@ void test_portable_exp_and_config() {
     CHECK(bytes_r16 == static_cast<size_t>(32320) * 17u * 2u, "R=16 slot bytes exact");
     CHECK(bytes_r16 * 16u < 18u * 1024u * 1024u, "16 slots at R=16 must fit comfortably in 24 MiB L2");
 
-    // Verify env gate default = 1 and hard cap <= 3.0f
+    // Env gate: on with three and four nodes unless switched off, opt-in with one and two
+    for (int world : {1, 2, 3, 4}) {
+        const bool def = world >= 3;
+        unsetenv("DS41_HFD_FASTWEIGHTS");
+        CHECK(default_config_from_env(16, world).enabled == def, "DS41_HFD_FASTWEIGHTS default");
+        for (const char* v : {"", "2", "enabled"}) {
+            setenv("DS41_HFD_FASTWEIGHTS", v, 1);
+            CHECK(default_config_from_env(16, world).enabled == def, "an unknown value of DS41_HFD_FASTWEIGHTS keeps the default");
+        }
+        for (const char* v : {"0", "false", "Off", "NO"}) {
+            setenv("DS41_HFD_FASTWEIGHTS", v, 1);
+            CHECK(!default_config_from_env(16, world).enabled, "DS41_HFD_FASTWEIGHTS=0 must disable");
+        }
+        for (const char* v : {"1", "true", "On", "YES"}) {
+            setenv("DS41_HFD_FASTWEIGHTS", v, 1);
+            CHECK(default_config_from_env(16, world).enabled, "DS41_HFD_FASTWEIGHTS=1 must enable");
+        }
+    }
+    unsetenv("DS41_HFD_FASTWEIGHTS");
+    // Hard cap <= 3.0f
     HfdConfig cfg{};
     cfg.max_delta_logit = 99.0f;
     sanitize_config(cfg);

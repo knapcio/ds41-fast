@@ -217,7 +217,10 @@ void test_layout_env_and_startup_agreement() {
         setenv("DS41_C1_C2T_MAX_TEMP", bad_mt, 1);
         const auto cfg = C2TCalibratorConfig::from_env();
         CHECK_NEAR(cfg.max_temp, 0.70, 1e-9, "Invalid/negative DS41_C1_C2T_MAX_TEMP must fall back to 0.70");
+        CHECK(C2TCalibratorConfig::from_env(1.0).temp_eligible(1.0f), "... or to the default of the caller");
     }
+    setenv("DS41_C1_C2T_MAX_TEMP", "0.7", 1);
+    CHECK(!C2TCalibratorConfig::from_env(1.0).temp_eligible(1.0f), "an explicit cap beats the default of the caller");
     // Rank 3 max_temp mismatch (0.70 vs 0.0 or 0.70 vs 0.75) must fail closed at startup.
     for (double bad_mt : {0.0, 0.75, 1.0}) {
         ds41::StartupAgreement ranks_bad_mt[4] = {

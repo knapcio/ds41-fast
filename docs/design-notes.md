@@ -22,7 +22,7 @@ Measured directly on real `DeepSeek-V4.1-Flash-1214` tensors:
 | `experts.0.w1.weight` (L00/19/20/39) | MXFP4 E2M1 | `3.890–3.896 / 4.000 b` (97.4%) | No lossless entropy coding (≤2.65% ceiling; variable-length decode cannot sustain 235 GB/s). |
 | `experts.0.w1.scale` (L00/19/20/39) | UE8M0 | `0.828–0.992 / 8.000 b` (10.4–12.4%) | Captured by hybrid 1-bit/2-bit scale LUT (`100.00%` of audited rows have `span ≤ 3`, reducing scale storage to 16.8–17.5%). |
 | `attn.wq_a.weight` (L00/19/20/39) | FP8 E4M3 | `6.476–6.485 / 8.000 b` (81.0%) | No entropy coding (≤1.10 ms gross gain outweighed by 2200 MHz unpack cost). |
-| `head.weight` & `ffn.gate.weight` | BF16 | `H(hi)=2.75, H(lo)=7.97` (67.0%) | Kept exact for target head (accelerated via per-row INT8 certified screening); Rank-256 INT8 SVD screen used inside the drafter head only. |
+| `head.weight` & `ffn.gate.weight` | BF16 | `H(hi)=2.75, H(lo)=7.97` (67.0%) | Kept exact for target head (accelerated via per-row INT8 certified screening). A Rank-256 INT8 SVD screen exists for the drafter head only and is off by default. |
 
 ---
 
@@ -30,7 +30,7 @@ Measured directly on real `DeepSeek-V4.1-Flash-1214` tensors:
 
 - **Dinkelbach Adaptive-K & Routing-Aware Speculation Tree (`F ≤ 4`, default `1`):** Uses calibrated `mtp_2_confidence_head` and routing-aware marginal cost (`DS41_C1_ROUTING_TREE=1`, `DS41_C1_TREE_MAX_FORKS=1`, `DS41_DSPARK_INGRAPH_YCONT=1`), with `K=0` skip on high-entropy roots and SAM super-block drafting on structured/code workloads.
 - **Native Blackwell `sm_121a` Block-Scaled MMA:** Uses warp-level `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32` for exact `MXFP8 × MXFP4` MoE and `MXFP8 × MXFP8` dense projections, matching official `DeepSeek-V4.1-Flash-1214` `act_quant(32, ue8m0) + fp4_gemm`.
-- **Per-Row INT8 Certified Target LM Head & Rank-256 SVD Drafter Head:** Exact Cauchy-Schwarz certified pruning over BF16 target vocabulary rows (`0-ULP` exact at both `T=0` and `T>0` Philox4x32 Gumbel-Max), paired with a compact Rank-256 INT8 SVD + top-K rescore screen inside the DSpark drafter.
+- **Per-Row INT8 Certified Target LM Head:** Exact Cauchy-Schwarz certified pruning over BF16 target vocabulary rows (`0-ULP` exact at both `T=0` and `T>0` Philox4x32 Gumbel-Max). The Rank-256 INT8 SVD screen for the drafter (`DS41_DSPARK_SVD_HEAD=1`) is off by default. On recorded answers it misses most of the drafts that the model accepts ([benchmarks.md](benchmarks.md)).
 - **Hardware L2 Eviction Hints (`L2::evict_first` / `L2::evict_last`):** Streams routed MoE weights with `evict_first` while retaining the shared expert and router gate with `evict_last` inside GB10's 24 MB L2 cache (`0-ULP` cache hint).
 - **Split-K Shared-Latent FP4-KV Attention & Certified Long-Context Pruning:** Exploits `1214` shared KV-source layers (`kv_source=[2,8,14,20]`), exact `attn_sink` and FP4-KV dequantization, and exact L20 certified indexer pruning (`DS41_LONGCTX_CERT_PRUNE=1`).
 - **Draft-Time `io_uring READ_FIXED` NVMe Engram Prefetch + `bg-APST` Keepalive:** Overlaps `O_DIRECT` Engram lookups with DSpark drafting behind a 2-tier deterministic RAM hot cache and background APST keepalive.
@@ -45,7 +45,7 @@ For live end-to-end 4× DGX Spark measurements, see [tp4.md](tp4.md#results) and
 
 The following approaches were evaluated via GB10 hardware benchmarks, real `1214` weight measurements, or calibrated roofline modeling and explicitly excluded:
 
-- **Rank-256 SVD Certified Target LM Head (`T=0`):** On real `1214` `embed.weight` (`[129280, 5120]`), Rank-256 leaves `75.3%` residual L2 norm (`||r_v|| = 6.24`), certifying only `18.8%` peaked / `0.0%` mixed queries. Replaced by per-row INT8 certification for the target head; Rank-256 SVD is used only in the drafter.
+- **Rank-256 SVD Certified Target LM Head (`T=0`):** On real `1214` `embed.weight` (`[129280, 5120]`), Rank-256 leaves `75.3%` residual L2 norm (`||r_v|| = 6.24`), certifying only `18.8%` peaked / `0.0%` mixed queries. Replaced by per-row INT8 certification for the target head; in the drafter it is an option that is off by default (`DS41_DSPARK_SVD_HEAD=1`).
 - **`tcgen05` / TMEM on `sm_121a`:** Datacenter `sm_100a`/`sm_103a` only; GB10 (`sm_121a`) uses warp-level `mma.sync.aligned.*`.
 - **`cudaHostRegister` for Model Weights or KV Cache:** GB10 silicon measurements showed `438.6 GB/s` vs `1,524.4 GB/s` L2-hot for `cudaMalloc` (3.5× Tegra uncached penalty). All weights and KV pools use `cudaMalloc`; `cudaHostRegister` is restricted to `O_DIRECT` / RDMA staging.
 - **GPU-Polling RoCE Inside CUDA Graphs:** Known hard-reset hazard on GB10; the runtime uses segmented CUDA Graphs separated by host-coordinated RoCE boundaries.

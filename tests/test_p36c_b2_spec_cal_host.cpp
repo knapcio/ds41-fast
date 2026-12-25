@@ -258,6 +258,21 @@ static void policy_tests() {
     CHECK(changed.digest(0, 1.) != policy.digest(0, 1.));
     unsetenv("DS41_C1_TREE_ROW_MS");
 
+    // Two and three ranks scale these prices like the static table: one row, each further row, a fork, a long context.
+    {
+        CHECK(p36c::TreePolicy::from_env(tp3_cost::Scale{}).digest(0, 1.) == policy.digest(0, 1.));
+        const tp3_cost::Scale two = tp3_cost::tp2_scale_for_p_cold(0.02);
+        const auto cost = p36c::TreePolicy::from_env(two).cost;
+        CHECK(std::abs(cost.step_ms(1, 0, 0) - 25.51 * two.first_row) < 2e-3);
+        CHECK(std::abs(cost.step_ms(6, 0, 0) - cost.step_ms(1, 0, 0) - 5 * 2.01 * two.more_rows) < 4e-3);
+        CHECK(std::abs(cost.fork_row_ms - 0.84 * two.expert) < 1e-9);
+        const auto table = StaticSpecCostTable::from_env(two);
+        CHECK(std::equal(std::begin(cost.long_floor_us), std::end(cost.long_floor_us), std::begin(table.long_floor_us)));
+        setenv("DS41_C1_TREE_FORK_MS", "2.5", 1); // a measured price wins over a scaled one
+        CHECK(p36c::TreePolicy::from_env(two).cost.fork_row_ms == 2.5);
+        unsetenv("DS41_C1_TREE_FORK_MS");
+    }
+
     p36c::PrimaryBudget full, mixed;
     int total = 0, sum = 0, count = 0;
     for (int i = 1; i <= 10000; ++i) {

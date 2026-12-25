@@ -1352,6 +1352,11 @@ size_t VisionEncoder1214::reserved_workspace_bytes() const noexcept {
     return impl_ ? (impl_->ws_cap + impl_->patch_cap) : 0u;
 }
 
+size_t VisionEncoder1214::growth_bytes(size_t workspace, size_t patch_stage) const noexcept {
+    const size_t ws = impl_ ? impl_->ws_cap : 0u, patch = impl_ ? impl_->patch_cap : 0u;
+    return (workspace > ws ? workspace - ws : 0u) + (patch_stage > patch ? patch_stage - patch : 0u);
+}
+
 bool VisionEncoder1214::reserve_max_workspace(std::string* err_out) {
     if (!ensure_impl(err_out)) return false;
     const VisionGrid1214 max_grid{3u, 3063u};
@@ -1479,6 +1484,30 @@ bool VisionEncoder1214::init_from_pack(
     if (!bind_vision_weights_from_pack(loader, w, err_out, tp_rank, tp_size)) return false;
     weights_ = w;
     owns_weights_ = false;
+    if (!ensure_impl(err_out)) {
+        release();
+        return false;
+    }
+    return true;
+}
+
+bool VisionEncoder1214::init_from_offload_manager(
+    ds41::vision_offload::VisionNvmeOffloadManager& mgr,
+    cudaStream_t stream,
+    std::string* err_out,
+    uint32_t tp_rank,
+    uint32_t tp_size
+) {
+    release();
+    last_alloc_oom_ = false;
+    VisionWeights1214 w{};
+    bool oom = false;
+    if (!load_vision_weights_from_offload_manager(mgr, w, stream, err_out, tp_rank, tp_size, &oom)) {
+        last_alloc_oom_ = oom;
+        return false;
+    }
+    weights_ = w;
+    owns_weights_ = true;
     if (!ensure_impl(err_out)) {
         release();
         return false;

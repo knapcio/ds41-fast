@@ -1,5 +1,5 @@
 #include "ds41_gpu_direct_ring.hpp"
-#include "ds41_gpu_direct_ring.hpp"
+#include "ds41_roce_td_verbs.hpp"
 #include "ds41_ring4_paired_rs.hpp"
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_gb10_affinity.hpp"
@@ -252,17 +252,22 @@ inline void add_pair_and_cross_f32_to_bf16_rn(
 
 template <int World>
 void add_ranks_f32_to_bf16_rn(
-    const float* r0, const float* r1, const float* r2, [[maybe_unused]] const float* r3,
+    const float* r0, const float* r1, [[maybe_unused]] const float* r2, [[maybe_unused]] const float* r3,
     uint16_t* __restrict__ dst, size_t n
 ) noexcept {
+    static_assert(World == 4 || World == 3 || World == 2);
     size_t i = 0u;
 #if defined(__aarch64__) && !defined(__CUDACC__) && \
     (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
     const auto sum = [&](size_t j) {
         const float32x4_t s01 = vaddq_f32(vld1q_f32(r0 + j), vld1q_f32(r1 + j));
-        float32x4_t rest = vld1q_f32(r2 + j);
-        if constexpr (World == 4) rest = vaddq_f32(rest, vld1q_f32(r3 + j));
-        return vreinterpretq_u16_f32(vaddq_f32(s01, rest));
+        if constexpr (World == 2) {
+            return vreinterpretq_u16_f32(s01);
+        } else {
+            float32x4_t rest = vld1q_f32(r2 + j);
+            if constexpr (World == 4) rest = vaddq_f32(rest, vld1q_f32(r3 + j));
+            return vreinterpretq_u16_f32(vaddq_f32(s01, rest));
+        }
     };
     for (; i + 16u <= n; i += 16u) {
         vst1q_u16(dst + i, pack_f32_sums_to_bf16_neon(sum(i), sum(i + 4u)));
@@ -280,7 +285,8 @@ void add_ranks_f32_to_bf16_rn(
 #endif
     for (; i < n; ++i) {
         const float s01 = r0[i] + r1[i];
-        if constexpr (World == 4) dst[i] = float_to_bf16_rn(s01 + (r2[i] + r3[i]));
+        if constexpr (World == 2) dst[i] = float_to_bf16_rn(s01);
+        else if constexpr (World == 4) dst[i] = float_to_bf16_rn(s01 + (r2[i] + r3[i]));
         else dst[i] = float_to_bf16_rn(s01 + r2[i]);
     }
 }
@@ -289,7 +295,8 @@ void add_ranks_f32_to_bf16_rn(
 void ds41_ring_add_ranks_f32_to_bf16_rn(
     const float* const r[4], int world, size_t off, uint16_t* dst, size_t n
 ) noexcept {
-    if (world == 3) add_ranks_f32_to_bf16_rn<3>(r[0] + off, r[1] + off, r[2] + off, nullptr, dst + off, n);
+    if (world == 2) add_ranks_f32_to_bf16_rn<2>(r[0] + off, r[1] + off, nullptr, nullptr, dst + off, n);
+    else if (world == 3) add_ranks_f32_to_bf16_rn<3>(r[0] + off, r[1] + off, r[2] + off, nullptr, dst + off, n);
     else add_ranks_f32_to_bf16_rn<4>(r[0] + off, r[1] + off, r[2] + off, r[3] + off, dst + off, n);
 }
 
@@ -568,7 +575,7 @@ bool GpuDirectRingAllocator::allocate_ring_slab(const GpuDirectRingSlabConfig& c
     ctrl_host_->fault             = 0u;
     ctrl_host_->direct_mr_enabled = 0u;
     ctrl_host_->rsbal_enabled     = 1u;
-    ctrl_host_->rsbal_min_bytes   = static_cast<uint64_t>(kGpuDirectRingRsbalMinBytes);
+    ctrl_host_->rsbal_min_bytes   = static_cast<uint64_t>(ring_default_rsbal_min_bytes(cfg.world_size));
     ctrl_host_->slab_bytes        = static_cast<uint64_t>(total_bytes);
     ctrl_host_->layout_checksum   = checksum;
 
@@ -1128,23 +1135,15 @@ GpuDirectRingProxy::~GpuDirectRingProxy() {
 
 // GB10 CPU topology: Cortex-A725 efficiency cores are 0..4, 10..14;
 // Cortex-X925 performance cores are 5..9, 15..19.
-// Checks DS41_RING_PIN_CPU first, then DS41_PIN_CPU.
-int GpuDirectRingProxy::parse_pin_cpu_env() noexcept {
-    auto parse_one = [](const char* name) noexcept -> int {
-        const char* env = std::getenv(name);
-        if (!env || env[0] == '\0') return -1;
-        char* end = nullptr;
-        long val = std::strtol(env, &end, 10);
-        if (end == env || *end != '\0' || val < 0 || val > 4096) return -1;
-        return static_cast<int>(val);
-    };
-    const int ring_pin = parse_one("DS41_RING_PIN_CPU");
-    if (ring_pin >= 0) return ring_pin;
-    return parse_one("DS41_PIN_CPU");
+// Stage B W4 (Hector Isaza / @making 0068, Robert Hattala TF_RDMA_PROXY_CPU):
+// Two ranks check DS41_RDMA_PROXY_CPU first (supports core ID or "a725"/"auto"), then DS41_RING_PIN_CPU, then
+// SPARKNET_ROCE_PROXY_CPU, then DS41_PIN_CPU. Three and four ranks: DS41_RING_PIN_CPU, then DS41_PIN_CPU.
+int GpuDirectRingProxy::parse_pin_cpu_env(int world_size) noexcept {
+    return resolve_rdma_proxy_cpu_env(world_size);
 }
 
-size_t GpuDirectRingProxy::parse_rsbal_min_bytes_env() noexcept {
-    size_t val = kGpuDirectRingRsbalMinBytes;
+size_t GpuDirectRingProxy::parse_rsbal_min_bytes_env(int world) noexcept {
+    size_t val = ring_default_rsbal_min_bytes(world);
     if (const char* env = std::getenv("DS41_RING_RSBAL_MIN_BYTES"); env && env[0] != '\0') {
         char* end = nullptr;
         unsigned long long parsed = std::strtoull(env, &end, 10);
@@ -1153,6 +1152,10 @@ size_t GpuDirectRingProxy::parse_rsbal_min_bytes_env() noexcept {
         }
     }
     return val;
+}
+
+size_t GpuDirectRingProxy::parse_rsbal_min_bytes_env() noexcept {
+    return parse_rsbal_min_bytes_env(static_cast<int>(kGpuDirectRingWorldSize));
 }
 
 size_t GpuDirectRingProxy::parse_pairwise_min_bytes_env() noexcept {
@@ -1198,13 +1201,14 @@ bool GpuDirectRingProxy::start(
                         transport_->supports_direct_mr() &&
                         slab_base_ != nullptr &&
                         slab_bytes_ >= sizeof(GpuDirectRingControl);
+    quad_rail_active_    = (cfg_.world_size == 2) && direct_mr_active_ && (transport_->num_rails() >= 4u);
     is_ring4_            = transport_->is_ring4();
     ring4_ag_min_        = is_ring4_ ? cfg_.ring4_bf16_ag_min_bytes : 0u;
     ring4_decode_ar_min_ = is_ring4_ ? cfg_.ring4_decode_ar_min_bytes : 0u;
     ring4_wh_paired_rs_  = is_ring4_ && cfg_.ring4_wormhole_paired_rs && (cfg_.world_size == 4);
 
     ctrl_->direct_mr_enabled = direct_mr_active_ ? 1u : 0u;
-    ctrl_->rsbal_enabled     = cfg_.rsbal_enabled ? 1u : 0u;
+    ctrl_->rsbal_enabled     = !cfg_.rsbal_enabled ? 0u : (quad_rail_active_ ? 2u : 1u);
     ctrl_->rsbal_min_bytes   = static_cast<uint64_t>(cfg_.rsbal_min_bytes);
     ring_host_to_gpu_dma_fence();
 
@@ -1237,11 +1241,12 @@ bool GpuDirectRingProxy::start(
     wormhole_ooo_waves_.store(0u, std::memory_order_relaxed);
     pending_sends_atomic_.store(0u, std::memory_order_relaxed);
     direct_mr_used_atomic_.store(direct_mr_active_, std::memory_order_release);
+    quad_rail_active_atomic_.store(quad_rail_active_, std::memory_order_release);
     pinned_cpu_ok_.store(false, std::memory_order_relaxed);
     pinned_cpu_id_.store(-1, std::memory_order_relaxed);
     // Spawn before the proxy pins itself and enters SCHED_FIFO. Helpers must
     // never inherit the proxy's single-core mask or real-time scheduling.
-    if (cfg_.pin_cpu < 0) cfg_.pin_cpu = parse_pin_cpu_env();
+    if (cfg_.pin_cpu < 0) cfg_.pin_cpu = parse_pin_cpu_env(cfg_.world_size);
     profile_decode_ = rsag_env("DS41_P38A_PROF", 0) == 1;
     for (int i = 0; i <= kProfileMaxM; ++i) rsag_profile_[i] = hop_profile_[i] = qkv_profile_[i] = {};
     const size_t threads = std::min<size_t>(4, rsag_env("DS41_RING_RSAG_THREADS", 4));
@@ -1307,6 +1312,7 @@ void GpuDirectRingProxy::stop() {
     rsag_pool_.reset();
     running_.store(false, std::memory_order_release);
     direct_mr_used_atomic_.store(false, std::memory_order_release);
+    quad_rail_active_atomic_.store(false, std::memory_order_release);
 }
 
 bool GpuDirectRingProxy::wait_direct_sends_drained(uint32_t timeout_ms) const noexcept {
@@ -1369,6 +1375,11 @@ bool GpuDirectRingProxy::use_dual_rail(size_t wire_bytes, uint32_t flags) const 
     return ring_use_dual_rail(wire_bytes, flags, cfg_.rsbal_enabled, cfg_.rsbal_min_bytes);
 }
 
+bool GpuDirectRingProxy::use_quad_rail(size_t wire_bytes, uint32_t flags) const noexcept {
+    return quad_rail_active_ && cfg_.rsbal_enabled &&
+           ring_use_quad_rail(wire_bytes, flags, 2u, cfg_.rsbal_min_bytes);
+}
+
 bool GpuDirectRingProxy::use_inline_hint(size_t wire_bytes, uint32_t flags) const noexcept {
     return ((flags & kRingFlagInlineHint) != 0u) && (wire_bytes <= cfg_.inline_max_bytes);
 }
@@ -1384,9 +1395,11 @@ bool GpuDirectRingProxy::direct_slab_offset(const void* ptr, size_t& off_out) co
 
 bool GpuDirectRingProxy::reap_single_rail_cq(int pidx, uint32_t rail, uint64_t& reaped_out) noexcept {
     if (peer_rail_pending_[pidx][rail] == 0u) return true;
-    const int peer = ring_peer_rank(cfg_.rank, pidx, cfg_.world_size);
+    const bool aux_rail = (cfg_.world_size == 2 && pidx == 1);
+    const int peer = ring_peer_rank(cfg_.rank, aux_rail ? 0 : pidx, cfg_.world_size);
+    const uint32_t tr_rail = aux_rail ? (rail + 2u) : rail;
     uint64_t wr_ids[16]; // The transport fills exactly the returned prefix.
-    const int n = transport_->poll_direct_send_cq(peer, rail, wr_ids, 16);
+    const int n = transport_->poll_direct_send_cq(peer, tr_rail, wr_ids, 16);
     if (n < 0 || n > 16) {
         ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusTransportFailed);
         return false;
@@ -1441,6 +1454,10 @@ bool GpuDirectRingProxy::reap_peer_send_cqes(int pidx, bool dual) noexcept {
     }
     if (dual && peer_rail_pending_[pidx][1] != 0u && !reap_single_rail_cq(pidx, 1u, reaped_this_call)) {
         return false;
+    }
+    if (quad_rail_active_ && pidx == 0) {
+        if (peer_rail_pending_[1][0] != 0u && !reap_single_rail_cq(1, 0u, reaped_this_call)) return false;
+        if (peer_rail_pending_[1][1] != 0u && !reap_single_rail_cq(1, 1u, reaped_this_call)) return false;
     }
     if (reaped_this_call > 0u) {
         direct_cqes_reaped_.fetch_add(reaped_this_call, std::memory_order_relaxed);
@@ -1521,6 +1538,45 @@ bool GpuDirectRingProxy::post_direct_peer_split(
 
     pending_sends_atomic_.store(total_pending_sends_, std::memory_order_release);
     transport_->record_direct_stats(nbytes, r0_bytes, r1_bytes, inl, count_round);
+    return true;
+}
+
+bool GpuDirectRingProxy::post_direct_peer_quad(
+    uint32_t slot_idx, int peer_rank, size_t local_off, size_t remote_off,
+    size_t nbytes, size_t flag0_off, size_t flag1_off, size_t flag2_off, size_t flag3_off,
+    uint64_t seq, bool inl, bool count_round
+) noexcept {
+    if (cfg_.world_size != 2 || nbytes < 4u) return false;
+    const uint64_t wr_id = encode_direct_wr_id(slot_idx, seq);
+    const size_t q = nbytes / 4u;
+    const size_t lens[4]  = {q, q, q, nbytes - 3u * q};
+    const size_t offs[4]  = {0u, q, 2u * q, 3u * q};
+    const size_t foffs[4] = {flag0_off, flag1_off, flag2_off, flag3_off};
+    uint32_t posted = 0u;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        if (!transport_->post_direct_write_with_flag(
+                peer_rank, r, local_off + offs[r], remote_off + offs[r],
+                lens[r], foffs[r], seq, wr_id)) {
+            if (posted > 0u) {
+                for (uint32_t p = 0u; p < posted; ++p) peer_rail_pending_[p >> 1][p & 1u] += 1u;
+                slot_pending_sends_[slot_idx] += posted;
+                total_pending_sends_          += posted;
+                direct_sends_posted_.fetch_add(posted, std::memory_order_relaxed);
+                pending_sends_atomic_.store(total_pending_sends_, std::memory_order_release);
+            }
+            return false;
+        }
+        ++posted;
+    }
+    peer_rail_pending_[0][0]      += 1u;
+    peer_rail_pending_[0][1]      += 1u;
+    peer_rail_pending_[1][0]      += 1u;
+    peer_rail_pending_[1][1]      += 1u;
+    slot_pending_sends_[slot_idx] += 4u;
+    total_pending_sends_          += 4u;
+    direct_sends_posted_.fetch_add(4u, std::memory_order_relaxed);
+    pending_sends_atomic_.store(total_pending_sends_, std::memory_order_release);
+    transport_->record_direct_stats(nbytes, lens[0] + lens[2], lens[1] + lens[3], inl, count_round);
     return true;
 }
 
@@ -2574,11 +2630,12 @@ bool GpuDirectRingProxy::receive_and_reduce_rsag(
     const uint32_t peers = static_cast<uint32_t>(cfg_.world_size) - 1u;
     const size_t count = part.q_len[cfg_.rank];
     const bool dual = use_dual_rail(count * sizeof(float), slot.flags);
+    const bool quad = (cfg_.world_size == 2) && use_quad_rail(count * sizeof(float), slot.flags);
     // Each sender splits this owner's part at the same byte offset. Decode
     // rows give two whole, cache-line-aligned ranges: 640*M floats each for
     // four ranks, a multiple of 32 for three (kRingThirdAlignElems).
-    // Keep uneven parts and helper-pool jobs as a single reduction.
-    const bool can_split = dual && slot.elem_count <= 16u * kRingWormholeHiddenSize &&
+    // Keep uneven parts, quad-rail, and helper-pool jobs as a single reduction.
+    const bool can_split = dual && !quad && slot.elem_count <= 16u * kRingWormholeHiddenSize &&
         slot.elem_count % kRingWormholeHiddenSize == 0 && (!rsag_pool_ || count < rsag_min_elems_);
     const float* src[4]{};
     src[cfg_.rank] = reinterpret_cast<const float*>(slot.tx_buf) + part.q_off[cfg_.rank];
@@ -2610,13 +2667,16 @@ bool GpuDirectRingProxy::receive_and_reduce_rsag(
     uint64_t early_ns = 0;
     for (;;) {
         const bool first = ready(0);
-        const bool second = !dual || ready(1);
+        const bool second = (!dual && !quad) || ready(1);
+        const bool aux_ok = !quad || (
+            ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag_r1[1][0].seq), seq) &&
+            ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag_r1[1][1].seq), seq));
         if (stop_requested_.load(std::memory_order_acquire) ||
             ring_host_load_acquire_u32(&ctrl_->fault) != 0u) return false;
-        if (first && second) break;
+        if (first && second && aux_ok) break;
         // Keep the five-second timeout per peer, starting the clock only
         // when a flag is missing. Both cursors advance monotonically.
-        const auto missing = dual ? std::min(next_peer[0], next_peer[1]) : next_peer[0];
+        const auto missing = (!aux_ok) ? 0u : ((dual || quad) ? std::min(next_peer[0], next_peer[1]) : next_peer[0]);
         if (missing != waiting_peer) {
             waiting_peer = missing;
             deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -2662,7 +2722,13 @@ void GpuDirectRingProxy::thread_main() {
 
     uint64_t expected_seq = cfg_.initial_seq + 1ull; // Unsigned wraparound safe
     uint32_t slot_idx     = 0u;                      // Strict 0 -> 1 -> 2 -> 0 cadence
-    auto last_active_tp   = std::chrono::steady_clock::now();
+    auto now_ns = []() noexcept -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const RoceNapConfig nap_cfg = parse_roce_nap_config_env(cfg_.idle_spin_ns, cfg_.idle_sleep_us);
+    RoceIdleNapController nap_ctrl(nap_cfg, now_ns());
     uint32_t empty_spins  = 0u;
     uint32_t reap_div     = 0u;
     const bool wfet_on    = ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitProxy);
@@ -2709,7 +2775,7 @@ void GpuDirectRingProxy::thread_main() {
             slot_idx = (slot_idx + 1u) % kGpuDirectRingSlots;
             empty_spins = 0u;
             reap_div = 0u;
-            last_active_tp = std::chrono::steady_clock::now();
+            nap_ctrl.on_activity(now_ns());
             if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
             continue;
         }
@@ -2728,15 +2794,9 @@ void GpuDirectRingProxy::thread_main() {
         // on slot.gpu_ready_seq so GPU NVLink-C2C stores wake the core in hardware.
         if (wfet_on && total_pending_sends_ == 0u &&
             (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
-            const auto now = std::chrono::steady_clock::now();
-            const uint64_t idle_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_active_tp).count()
-            );
-            if (idle_ns >= cfg_.idle_spin_ns) {
+            const uint32_t sleep_us = nap_ctrl.evaluate_idle_us(now_ns(), total_pending_sends_);
+            if (sleep_us > 0u) {
                 idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
-                const uint32_t sleep_us = (cfg_.idle_sleep_us > 0u && idle_ns >= 2000000000ull)
-                    ? std::max<uint32_t>(cfg_.idle_sleep_us, 1000u)
-                    : cfg_.idle_sleep_us;
                 std::unique_lock<std::mutex> lk(wake_mtx_);
                 wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
                     return stop_requested_.load(std::memory_order_acquire);
@@ -2747,18 +2807,13 @@ void GpuDirectRingProxy::thread_main() {
             continue;
         }
 
-        // Active low-latency spin while busy (or while Direct-MR Send CQEs are still draining!);
-        // back off to 0% CPU sleep after idle_spin_ns (default 50 ms in engine, 2 ms in unit tests) once all sends have retired.
+        // Adaptive idle RDMA proxy nap (Ash Hart / TensorFold `roce_nap.zig`):
+        // hot-spin during `spin_grace_ns` (or while send CQEs are draining), then transition
+        // cleanly to light nap (20..100 us) and deep nap (>= 2 s) for cool GB10 thermals.
         if (total_pending_sends_ == 0u && (++empty_spins & 255u) == 0u) {
-            const auto now = std::chrono::steady_clock::now();
-            const uint64_t idle_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_active_tp).count()
-            );
-            if (idle_ns >= cfg_.idle_spin_ns) {
+            const uint32_t sleep_us = nap_ctrl.evaluate_idle_us(now_ns(), total_pending_sends_);
+            if (sleep_us > 0u) {
                 idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
-                const uint32_t sleep_us = (cfg_.idle_sleep_us > 0u && idle_ns >= 2000000000ull)
-                    ? std::max<uint32_t>(cfg_.idle_sleep_us, 1000u)
-                    : cfg_.idle_sleep_us;
                 std::unique_lock<std::mutex> lk(wake_mtx_);
                 wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
                     return stop_requested_.load(std::memory_order_acquire);
@@ -2786,7 +2841,8 @@ uint32_t GpuDirectRingProxy::dispatch_slot(
 ) {
     slot.last_wire_rounds = 0u;
     direct_peer_flag_out = false;
-    if (cfg_.world_size == 3 ? ring_op_needs_four_ranks(slot.op) : ring_op_needs_three_ranks(slot.op)) return kRingStatusInvalidOp;
+    if ((cfg_.world_size != 4 && ring_op_needs_four_ranks(slot.op)) ||
+        (cfg_.world_size != 3 && ring_op_needs_three_ranks(slot.op))) return kRingStatusInvalidOp;
     if (ring_uses_rx_credit(cfg_.world_size)) {
         // Everything below overwrites the slot: peers once they have our grant, or our own two-sided receive.
         const uint32_t st = wait_slot_consumed(slot, seq);
@@ -3080,9 +3136,20 @@ uint32_t GpuDirectRingProxy::post_peers(
             size_t tx_off = 0u, rx_off = 0u, f0_off = 0u, f1_off = 0u;
             // All ranks allocate identical slabs, so local offsets address the peer's slab.
             if (!direct_slab_offset(p.tx[k], tx_off) || !direct_slab_offset(slot.rx_buf[j], rx_off) ||
-                !direct_slab_offset(&flags[0].seq, f0_off) || !direct_slab_offset(&flags[1].seq, f1_off) ||
-                !post_direct_peer_split(slot_idx, peer, tx_off, rx_off + p.remote_rx_off, nbytes, f0_off, f1_off, seq,
-                                        use_dual_rail(nbytes, slot.flags), use_inline_hint(nbytes, slot.flags), first)) {
+                !direct_slab_offset(&flags[0].seq, f0_off) || !direct_slab_offset(&flags[1].seq, f1_off)) {
+                return kRingStatusTransportFailed;
+            }
+            if (world == 2 && use_quad_rail(nbytes, slot.flags)) {
+                const RingPeerRxFlag* flags2 = round1 ? slot.peer_rx_flag_r1[1] : slot.peer_rx_flag[1];
+                size_t f2_off = 0u, f3_off = 0u;
+                if (!direct_slab_offset(&flags2[0].seq, f2_off) || !direct_slab_offset(&flags2[1].seq, f3_off) ||
+                    !post_direct_peer_quad(slot_idx, peer, tx_off, rx_off + p.remote_rx_off, nbytes,
+                                           f0_off, f1_off, f2_off, f3_off, seq,
+                                           use_inline_hint(nbytes, slot.flags), first)) {
+                    return kRingStatusTransportFailed;
+                }
+            } else if (!post_direct_peer_split(slot_idx, peer, tx_off, rx_off + p.remote_rx_off, nbytes, f0_off, f1_off, seq,
+                                               use_dual_rail(nbytes, slot.flags), use_inline_hint(nbytes, slot.flags), first)) {
                 return kRingStatusTransportFailed;
             }
             todo &= ~(1u << k);
@@ -3190,10 +3257,10 @@ uint32_t GpuDirectRingProxy::run_peer_exchange(
 
     const int  root  = ring_op_root(slot.op); // -1: every rank sends
     const bool paced = shape.bulk && nbytes > cfg_.pairwise_min_bytes;
-    const bool credit = ring_uses_rx_credit(world);
+    const bool credit = ring_uses_rx_credit_for_op(world, slot.op, nbytes, cfg_.pairwise_min_bytes);
     PeerPlan p{};
     p.wait_ready = credit || root >= 0;
-    p.one_sender = credit && paced && transport_->shared_port();
+    p.one_sender = (world == 3) && paced && transport_->shared_port();
     p.far_first  = shape.far_first && is_ring4_;
     for (int k = 0; k < peers; ++k) {
         const int peer = ring_peer_rank(cfg_.rank, k, world);
@@ -3304,7 +3371,11 @@ uint32_t GpuDirectRingProxy::run_rs_f32_ag_bf16_2round(
         PeerPlan r1{}, r2{};
         r1.far_first = r2.far_first = is_ring4_;
         r1.remote_rx_off = r1_rx_off;
-        r1.wait_ready    = ring_uses_rx_credit(world);
+        size_t r1_max_peer_bytes = 0u;
+        for (int q = 0; q < world; ++q) {
+            r1_max_peer_bytes = std::max(r1_max_peer_bytes, part.q_len[q] * sizeof(float));
+        }
+        r1.wait_ready    = ring_uses_rx_credit_for_op(world, slot.op, r1_max_peer_bytes, cfg_.pairwise_min_bytes);
         for (int k = 0; k < world - 1; ++k) {
             const int peer = ring_peer_rank(cfg_.rank, k, world);
             r1.tx[k]       = reinterpret_cast<const uint8_t*>(tx_f32 + part.q_off[peer]);

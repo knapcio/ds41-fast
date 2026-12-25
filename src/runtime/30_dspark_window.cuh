@@ -1223,7 +1223,11 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
     rt_moe_pack_csr_generic_kernel<<<1, 256, 0, stream_>>>(
         d_router_eids_, d_router_rw_, M_d, E_mtp, topk,
         d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_num_active_);
-    if (!check_cuda(cudaGetLastError(), "dspark router csr", err_out)) return false;
+    if (!check_cuda(cudaGetLastError(), "dspark router csr", err_out) ||
+        !check_cuda(ds41::dspark_expert_cache::launch_dspark_expert_wait(
+                        draft_expert_wait(mtp_idx), d_active_exp_, d_num_active_, false, stream_), "dspark expert wait", err_out)) {
+        return false;
+    }
 
     // 3. Quantize d_x_in ONCE (reused by shared W1, shared W3, and routed W1W3!)
     launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M_d, H, stream_);
@@ -1349,28 +1353,42 @@ bool Ds41Tp4Runtime::ensure_cert_int8_head(std::string* err_out) {
     const size_t w_bytes = static_cast<size_t>(V_local) * kHiddenSize;
     const size_t v_bytes = static_cast<size_t>(V_local) * sizeof(float);
 
+    // The drafter may have dropped the raw table and kept its scales.
+    const bool have_scales = owned_dspark_int8_head_.row_scale != nullptr;
+    if (have_scales && !dspark_head_bf16_refine_) {
+        const auto* state = static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+        if (!state || !state->packed7.tiles || state->packed_scale != owned_dspark_int8_head_.row_scale) {
+            if (err_out) *err_out = "ensure_cert_int8_head: the packed INT8 head is missing";
+            return false;
+        }
+        return check_cuda(ds41::dspark_p17f::restore_raw_head(state->packed7, owned_dspark_int8_head_.w_int8, stream_),
+                          "restore DSpark INT8", err_out);
+    }
+
     int8_t* d_w = nullptr;
-    float* d_sc = nullptr;
-    float* d_wn = nullptr;
-    float* d_bd = nullptr;
-    if (!check_cuda(cudaMalloc(&d_w, w_bytes), "cudaMalloc dspark cert w_int8", err_out) ||
-        !check_cuda(cudaMalloc(&d_sc, v_bytes), "cudaMalloc dspark cert scale", err_out) ||
-        !check_cuda(cudaMalloc(&d_wn, v_bytes), "cudaMalloc dspark cert wnorm", err_out) ||
-        !check_cuda(cudaMalloc(&d_bd, v_bytes), "cudaMalloc dspark cert bound", err_out)) {
-        if (d_w)  cudaFree(d_w);
+    float* d_sc = const_cast<float*>(owned_dspark_int8_head_.row_scale);
+    float* d_wn = const_cast<float*>(owned_dspark_int8_head_.row_wnorm);
+    float* d_bd = const_cast<float*>(owned_dspark_int8_head_.row_bound);
+    const auto free_new = [&] {
+        if (d_w) cudaFree(d_w);
+        if (have_scales) return;
         if (d_sc) cudaFree(d_sc);
         if (d_wn) cudaFree(d_wn);
         if (d_bd) cudaFree(d_bd);
+    };
+    if (!check_cuda(cudaMalloc(&d_w, w_bytes), "cudaMalloc dspark cert w_int8", err_out) ||
+        (!have_scales &&
+         (!check_cuda(cudaMalloc(&d_sc, v_bytes), "cudaMalloc dspark cert scale", err_out) ||
+          !check_cuda(cudaMalloc(&d_wn, v_bytes), "cudaMalloc dspark cert wnorm", err_out) ||
+          !check_cuda(cudaMalloc(&d_bd, v_bytes), "cudaMalloc dspark cert bound", err_out)))) {
+        free_new();
         (void)cudaGetLastError(); // Clear recoverable OOM before falling back to BF16 head!
         return false;
     }
     rt_cert_int8_build_kernel<<<V_local, 256, 0, stream_>>>(
         static_cast<const __nv_bfloat16*>(hw.data), d_w, d_sc, d_wn, d_bd, V_local, kHiddenSize);
     if (!check_cuda(cudaStreamSynchronize(stream_), "sync dspark cert_int8_build", err_out)) {
-        cudaFree(d_w);
-        cudaFree(d_sc);
-        cudaFree(d_wn);
-        cudaFree(d_bd);
+        free_new();
         return false;
     }
     owned_dspark_int8_head_.w_int8 = d_w;
@@ -1441,14 +1459,8 @@ void Ds41Tp4Runtime::prepare_lm_head(int rows, bool needs_all_logits) {
     bool ok = ds41::z2b::ram_budget_allows(avail_mib, need_mib, min_free_ram_mib_, 256ULL);
     if (!ok) {
         err = "MemAvailable " + std::to_string(avail_mib) + " MiB";
-    } else if (owned_dspark_int8_head_.row_scale == nullptr) {
-        ok = ensure_cert_int8_head(&err);
     } else {
-        // The drafter keeps its table packed. Unpacking restores the same bytes.
-        const auto* state = static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
-        ok = state != nullptr && state->packed7.tiles != nullptr && state->packed_scale == owned_dspark_int8_head_.row_scale &&
-             check_cuda(ds41::dspark_p17f::restore_raw_head(state->packed7, owned_dspark_int8_head_.w_int8, stream_),
-                        "restore INT8 LM head", &err);
+        ok = ensure_cert_int8_head(&err);
     }
     if (!ok) {
         // Not an error and no matter for the other ranks: the dense head gives the same bits. One try,
@@ -1456,7 +1468,7 @@ void Ds41Tp4Runtime::prepare_lm_head(int rows, bool needs_all_logits) {
         (void)cudaGetLastError();
         lmhead_int8_refused_ = true;
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1: no INT8 LM head above %d rows (%s), using the BF16 head there\n",
-                     weights_->rank(), lmhead_g16_max_rows_, err.empty() ? "packed table missing" : err.c_str());
+                     weights_->rank(), lmhead_g16_max_rows_, err.c_str());
         return;
     }
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_LMHEAD_G16=1: INT8 LM head resident for passes above %d rows (+%llu MiB)\n",

@@ -500,6 +500,14 @@ void test_plant_id_and_binv_determinism() {
     assert(pt.observe_primary_step(9, 40.0, 0.12));
     assert(pt.obs_count[9] == 1u);
     assert(pt.t_ms[9] >= pt.t_ms[8]);
+    // One node: prices up to 600 ms, and one fast step must not cut the others to the 250 ms of the other node counts.
+    TreeCostV2Config one{};
+    one.offload_world = 1;
+    for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) one.step_ms[m] = 549.0 + m;
+    TreePlantIdTable slow{};
+    slow.seed(one);
+    assert(slow.observe_primary_step(1, 400.0, 0.12));
+    assert(slow.t_ms[1] > 500.0 && slow.t_ms[1] < 550.0 && slow.t_ms[9] > 500.0);
     // Invalid inputs rejected cleanly.
     assert(!pt.observe_primary_step(0, 25.0, 0.12));
     assert(!pt.observe_primary_step(10, 25.0, 0.12));
@@ -635,8 +643,9 @@ void test_env_and_startup_digest_sensitivity() {
 void test_three_rank_prices() {
     using ds41::StaticSpecCostTable;
     namespace tp3 = ds41::tp3_cost;
-    static_assert(ds41::tp::tp_feature_policy(3).sampled_tree && ds41::tp::tp_feature_policy(4).sampled_tree);
-    static_assert(!ds41::tp::tp_feature_policy(1).sampled_tree && !ds41::tp::tp_feature_policy(2).sampled_tree);
+    static_assert(ds41::tp::tp_feature_policy(2).sampled_tree && ds41::tp::tp_feature_policy(3).sampled_tree &&
+                  ds41::tp::tp_feature_policy(4).sampled_tree);
+    static_assert(ds41::tp::tp_feature_policy(1).sampled_tree && !ds41::tp::tp_feature_policy(5).sampled_tree);
     static_assert(!ds41::tp::tp_feature_policy(3).c1_t1 && ds41::tp::tp_feature_policy(4).c1_t1);
     clear_v2_env();
     unsetenv("DS41_TP3_COST_SCALE");
@@ -689,7 +698,7 @@ void test_three_rank_prices() {
     test_branch_and_bound_exact_oracle(tp3::kThreeRanks);
 }
 
-// DS41_C1_K8_UNLOCK_TP3: at three ranks only M=9 gets another price, and four ranks see nothing of it.
+// DS41_C1_K8_UNLOCK_TP3: at two or three ranks M=9 gets another price, and four ranks see nothing of it.
 void test_three_rank_k8_unlock() {
     clear_v2_env();
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
@@ -698,14 +707,16 @@ void test_three_rank_k8_unlock() {
     assert(four.digest_u64() == 0xa7e8257f75ec951fULL); // of the release before the switch
     for (const char* v : {"", "0", "1", "junk"}) {
         setenv("DS41_C1_K8_UNLOCK_TP3", v, 1);
-        for (int world : {1, 2, 4}) {
+        for (int world : {1, 4}) {
             const auto c = TreeCostV2Config::from_env({}, world);
             assert(!c.k8_unlocked && c.step_ms[9] == 38.50 && c.digest_u64() == four.digest_u64());
         }
-        // Anything but unset, empty and "1" switches it off, and then three ranks plan like four.
-        const auto c3 = TreeCostV2Config::from_env({}, 3);
-        assert(c3.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
-        assert((c3.digest_u64() == four.digest_u64()) == !c3.k8_unlocked);
+        // Anything but unset, empty and "1" switches it off, and then two/three ranks plan like four.
+        for (int world : {2, 3}) {
+            const auto c_un = TreeCostV2Config::from_env({}, world);
+            assert(c_un.k8_unlocked == (v[0] == '\0' || v[0] == '1'));
+            assert((c_un.digest_u64() == four.digest_u64()) == !c_un.k8_unlocked);
+        }
     }
     unsetenv("DS41_C1_K8_UNLOCK_TP3");
 

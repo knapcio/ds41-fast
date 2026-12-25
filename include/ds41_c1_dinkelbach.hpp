@@ -443,6 +443,68 @@ struct C1StepTimeModel {
     void reset_observations() noexcept {
         *this = gb10_default();
     }
+
+    // Stage B W3: Deterministic TP=2 NVMe-aware step-time curve (`M = 1..10`) feeding live
+    // coupon-collector cold-miss slope directly into C1 Dinkelbach planning (ZERO wall clocks -> BINV=1).
+    // Credits: Werner Dinkelbach (1967), Robert Hattala (`spark-1000gbs-moe`), Christopher Owen (`spark-ds41f`).
+    static C1StepTimeModel tp2_nvme_aware(
+        double ewma_p_cold,
+        uint32_t avg_resident_cap = 280u,
+        double nvme_bw_gbs = 9.5,
+        double dram_bw_gbs = 238.0,
+        double expert_slot_mb = 9.437184,
+        double overlap_eff = 0.90
+    ) noexcept {
+        C1StepTimeModel m = gb10_4spark_live();
+        m.apply_tp2_nvme_cold_slope(
+            ewma_p_cold, avg_resident_cap, nvme_bw_gbs, dram_bw_gbs, expert_slot_mb, overlap_eff);
+        return m;
+    }
+
+    void apply_tp2_nvme_cold_slope(
+        double ewma_p_cold,
+        uint32_t avg_resident_cap = 280u,
+        double nvme_bw_gbs = 9.5,
+        double dram_bw_gbs = 238.0,
+        double expert_slot_mb = 9.437184,
+        double overlap_eff = 0.90
+    ) noexcept {
+        const double pc = detail::clamp_d(ewma_p_cold, 0.0, 1.0);
+        const double ph = 1.0 - pc;
+        const uint32_t cap = std::clamp<uint32_t>(avg_resident_cap, 1u, 384u);
+        const uint32_t n_cold = (384u > cap) ? (384u - cap) : 0u;
+        const double n_hot_eff = std::min<double>(static_cast<double>(cap), 96.0);
+        const double dbw = std::max(10.0, dram_bw_gbs);
+        const double nbw = std::max(0.5, nvme_bw_gbs);
+        const double ov  = detail::clamp_d(overlap_eff, 0.0, 1.0);
+        if (max_valid_ms < 1000.0) max_valid_ms = 1000.0;
+
+        t_ms[0] = 24.8;
+        for (int32_t rows = 1; rows <= kMaxStepM; ++rows) {
+            double cold_l = 0.0;
+            if (n_cold > 0u && pc > 0.0) {
+                const double q = (6.0 * pc) / static_cast<double>(n_cold);
+                cold_l = (q >= 1.0)
+                    ? static_cast<double>(n_cold)
+                    : static_cast<double>(n_cold) * (1.0 - std::pow(1.0 - q, static_cast<double>(rows)));
+            }
+            const double eff_picks = ph * (6.0 + 3.2 * static_cast<double>(rows - 1));
+            const double hot_l = std::clamp(
+                n_hot_eff * (1.0 - std::exp(-eff_picks / std::max(1.0, n_hot_eff))),
+                0.0, static_cast<double>(cap));
+            const double dense_l = 0.62 + 0.008 * static_cast<double>(rows);
+            const double hot_ms  = (hot_l * expert_slot_mb) / dbw;
+            const double cold_ms = (cold_l * expert_slot_mb) / dbw;
+            const double nvme_ms = (cold_l > 1e-9) ? (0.10 + (cold_l * expert_slot_mb) / nbw) : 0.0;
+            const double exp_nvme = std::max(0.0, nvme_ms - ov * (0.07 + hot_ms));
+            const double dspark_ms = (rows > 1) ? (static_cast<double>(rows - 1) * 0.68) : 0.0;
+            const double total_ms = 40.0 * (dense_l + hot_ms + cold_ms + exp_nvme) + dspark_ms;
+            t_ms[rows] = detail::clamp_d(total_ms, min_valid_ms, max_valid_ms);
+            if (rows > 1 && t_ms[rows] < t_ms[rows - 1] + min_unobs_slope_ms) {
+                t_ms[rows] = std::min(max_valid_ms, t_ms[rows - 1] + min_unobs_slope_ms);
+            }
+        }
+    }
 };
 
 // ============================================================================

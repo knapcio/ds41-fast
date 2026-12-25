@@ -49,8 +49,13 @@ inline constexpr int32_t  kFullChunkTokens          = 16384;
 inline constexpr int32_t  kMinSecondChunkTokens     = ds41::pingpong::kHybrid16kMinTokens; // 8193
 inline constexpr int32_t  kMaxPairedTokens          = 2 * kFullChunkTokens;                // 32768
 inline constexpr int32_t  kEngramHeadsPerLayer      = 24; // Exact DS-4.1 kEngramRowsPerLayer (3 n-grams x 8 heads)
-inline constexpr uint64_t kHardMinFreeRamMiB        = 3072ULL; // Hard free RAM floor: >= 3,072 MiB/rank
-inline constexpr uint64_t kMaxExtraScratchBudgetMiB = 200ULL;  // Hard upper bound on steady extra scratch per rank
+inline constexpr uint64_t kHardMinFreeRamMiB           = 3072ULL; // Hard free RAM floor: >= 3,072 MiB/rank
+inline constexpr uint64_t kMaxExtraScratchBudgetMiB    = 200ULL;  // Hard upper bound on steady extra scratch per rank (W=4/W=3)
+inline constexpr uint64_t kMaxExtraScratchBudgetTp2MiB = 280ULL;  // Hard upper bound at W=2 (inter_rank=1152 -> ~250-269 MiB steady)
+
+inline constexpr uint64_t max_extra_scratch_budget_mib(int32_t world) noexcept {
+    return world == 2 ? kMaxExtraScratchBudgetTp2MiB : kMaxExtraScratchBudgetMiB;
+}
 inline constexpr uint64_t kStartupProtoTag          = 0x5033324B00000003ULL; // "P32K" v3 (FNV-1a vote + agreed decoupled W2 TX plan)
 inline constexpr uint64_t kBootAgreeTag             = 0x5033324B424F4F54ULL; // "P32KBOOT" (never 0)
 inline constexpr uint64_t kStepAgreeSeed            = 0x5033324B53544550ULL; // "P32KSTEP" (never 0)
@@ -119,8 +124,9 @@ struct Paired32kScratchBytes {
     size_t meta_extra            = 0; // Chunk 1 device slot_ids, token_ids, positions
     size_t engram_host_extra     = 0; // Streamed Chunk 1 host token/pos/toks4 vectors (0 extra pinned 24-head slabs!)
     size_t transient_swap_bytes  = 0; // Old 1x buffers held live during transactional boot allocation until vote commits
-    size_t total_device_bytes    = 0;
-    size_t total_with_host_bytes = 0;
+    size_t  total_device_bytes    = 0;
+    size_t  total_with_host_bytes = 0;
+    int32_t world_size            = kWorldSize;
 
     static constexpr uint64_t bytes_to_ceil_mib(size_t b) noexcept {
         return (static_cast<uint64_t>(b) + (1ULL << 20) - 1ULL) >> 20;
@@ -132,9 +138,12 @@ struct Paired32kScratchBytes {
     uint64_t boot_peak_mib() const noexcept {
         return bytes_to_ceil_mib(total_with_host_bytes + transient_swap_bytes);
     }
+    uint64_t hard_cap_mib() const noexcept {
+        return max_extra_scratch_budget_mib(world_size);
+    }
 
     bool within_hard_cap() const noexcept {
-        return total_with_host_bytes > 0 && total_mib() <= kMaxExtraScratchBudgetMiB;
+        return total_with_host_bytes > 0 && total_mib() <= hard_cap_mib();
     }
 
     // Fail-closed: agreed_min_free_mib == 0 (transport failure or unknown) ALWAYS rejects!
@@ -190,6 +199,7 @@ inline Paired32kScratchBytes compute_scratch_bytes(
                            s.csr_extra + s.shared_act_extra + s.mhc_state_extra +
                            s.idx_topk_extra + s.idx_phys_extra + s.meta_extra;
     s.total_with_host_bytes = s.total_device_bytes + s.engram_host_extra;
+    s.world_size            = world;
     return s;
 }
 

@@ -340,7 +340,8 @@ void test_w1w3_pipe_gate() {
         assert(!use_w1w3_pipe(m, true, false, true, true, longest, 48, 768));
         assert(use_w1w3_pipe(m, true, false, true, true, longest + 1, 48, 768));
     }
-    for (int other : {512, 672, 1152, 2304}) assert(!use_w1w3_pipe(32768, true, false, true, true, 1 << 20, 48, other));
+    assert(use_w1w3_pipe(32768, true, false, true, true, 1 << 20, 48, 1152));
+    for (int other : {512, 672, 2304}) assert(!use_w1w3_pipe(32768, true, false, true, true, 1 << 20, 48, other));
     std::printf("[PASS] test_w1w3_pipe_gate\n");
 }
 

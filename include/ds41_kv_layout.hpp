@@ -84,6 +84,44 @@ DS41_KV_INLINE float unpack_fp4(const uint8_t* values, int d, float scale) {
     return longctx::lctx_decode_fp4_e2m1_nibble(nib) * scale;
 }
 
+// Which bytes a chunk of unsharded rows writes to the compressed KV pools. The writers store equal values in different
+// bytes, see run_kv_source_write_impl.
+struct KvWriteForm {
+    bool eight_rows;    // rt_prefill_csa2_write_compressed_pool_opt_kernel if the rows are one run of one slot, else row by row
+    bool keep_neg_zero; // row by row: the bytes of a sharded chunk
+    bool rescale_index; // row by row: the bytes of the kernel for eight rows
+};
+// One node has no sharded chunks. It always writes the bytes of the kernel for eight rows: they depend on the values
+// alone, so equal states have equal bytes however the rows were cut into chunks and decode steps. That matters beyond a
+// hash of the pool: the 4-bit matrix instruction can round two forms of one key differently.
+constexpr KvWriteForm kv_write_form(int world, int rows, bool prefill_class, bool active_fork) noexcept {
+    const bool one_node = world == 1;
+    const bool as_sharded_chunk = prefill_class && !one_node;
+    // The copy to active forks runs after the kernel for single rows only.
+    const bool row_by_row = as_sharded_chunk || (prefill_class && active_fork);
+    return {rows >= 129 && !row_by_row, as_sharded_chunk, one_node};
+}
+
+// Spread of the four block scales of an index key or query (PackedIndexPage, PackedIndexQuery) in powers of two, without
+// blocks of zeros. Taken from the largest value of each block, so that it is the same for every form of the key.
+template<class Rows>
+inline int index_scale_spread(const Rows& page, int row) noexcept {
+    int low = 512, high = -512;
+    for (int b = 0; b < 4; ++b) {
+        int top = 0; // code of the largest value: 0.5, 1, 1.5, 2, 3, 4, 6
+        for (int i = 0; i < 16; ++i) {
+            const int v = page.values[row][b * 16 + i];
+            top = (v & 7) > top ? v & 7 : top;
+            top = (v >> 4 & 7) > top ? v >> 4 & 7 : top;
+        }
+        if (top == 0) continue;
+        const int e = page.scales[row][b] + (top >> 1);
+        low = e < low ? e : low;
+        high = e > high ? e : high;
+    }
+    return high > low ? high - low : 0;
+}
+
 inline bool kv_packed_only_from_env() noexcept {
     const char* value = std::getenv("DS41_KV_PACKED_ONLY");
     return !value || std::strcmp(value, "0") != 0;

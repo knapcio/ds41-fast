@@ -55,6 +55,8 @@ inline bool default_on(const char* value) noexcept {
 // C1 verification only. The draft producer retains ownership of available K.
 // Scale the Golden Teacher same-request union increments to the 21.8-expert
 // six-row prose anchor, extending its last marginal to rows seven and eight.
+// Every rank reads its slice of every chosen expert, so the count is the same
+// for any number of nodes.
 // A sibling shares the parent KV and uses the separate 1.46-expert prior.
 struct ExpertTreeCost {
     static constexpr int max_k = 7;

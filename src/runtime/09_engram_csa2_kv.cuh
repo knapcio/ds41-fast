@@ -311,11 +311,39 @@ __global__ void rt_csa2_save_even_carry_kernel(
     }
 }
 
+// The old contiguous writer first rounded QDQ to BF16, then re-estimated
+// the scale from that block. Preserve both steps (including -0 -> +0)
+// without a global BF16 intermediate. Each warp owns one block of 32.
+// A value of 3.75 * 2^126 or more would overflow in the first rounding. Keys are normalized and stay far below that.
+struct PrefillIndexWriter {
+    ds41::longctx::PackedIndexPage* pages;
+
+    __device__ __forceinline__ void operator()(int pg, int row, int d, __nv_bfloat16 bf) const {
+        const float v = __bfloat162float(bf);
+        const float amax = ds41::prim::warp_amax_f32_full(v);
+#if DS41_HAS_PTX92_DEQUANT
+        const uint8_t sc = ds41::prim::ue8m0_from_amax_fp4(amax);
+        const float scaled_v = v * ds41::longctx::lctx_ue8m0_to_inv_float(sc);
+        const float scaled_odd = __shfl_xor_sync(0xffffffffu, scaled_v, 1);
+        if ((d & 1) == 0) pages[pg].values[row][d >> 1] = ds41::prim::float2_to_fp4_e2m1x2(scaled_v, scaled_odd);
+        if ((d & 31) == 0) pages[pg].scales[row][d >> 5] = sc;
+#else
+        const uint8_t sc = ds41::longctx::lctx_ue8m0_from_amax_fp4(amax);
+        const uint32_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(
+            v * ds41::longctx::lctx_ue8m0_to_inv_float(sc));
+        const uint32_t odd = __shfl_xor_sync(0xffffffffu, nib, 1);
+        kv_layout::store_index_lane(pages[pg], row, d, nib, odd, sc);
+#endif
+    }
+};
+
 // Write compressed KV (512 BF16) + index key (128 BF16) into paged pool at c_idx = pos / ratio
 // Applies exact RoPE at position `c_idx * ratio` and FP4 quant-dequant in-place before writing!
 // `keep_neg_zero`: store a comp value that rounds to -0 as nibble 8, as
 // rt_prefill_csa2_pack_356b_local_kernel does (the writer of a sharded prefill chunk), instead of
 // nibble 0. Same value, other byte.
+// `RescaleIndex`: store the index key as PrefillIndexWriter does, see kv_write_form.
+template <bool RescaleIndex>
 __global__ void rt_csa2_write_compressed_pool_kernel(
     const __nv_bfloat16* __restrict__ latent, // [M, 512] (already rms_normed)
     const void* __restrict__ idx_wk,          // [128, 512]
@@ -433,16 +461,25 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
             idx_k_pool[dst] = __float2bfloat16(q * dev_ue8m0_to_float(s));
         }
         if (idx_k_packed_pool != nullptr) {
-            const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
-            kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
+            if constexpr (RescaleIndex) {
+                const float q = ds41::prim::fp4_e2m1_nibble_to_float(nib);
+                PrefillIndexWriter{idx_k_packed_pool}(phys_page, page_off, tid, __float2bfloat16(q * dev_ue8m0_to_float(s)));
+            } else {
+                const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
+                kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
+            }
         }
 #else
         const float q = dev_quant_fp4_e2m1_scalar(scaled);
         if (idx_k_pool) idx_k_pool[dst] = __float2bfloat16(q * dev_ue8m0_to_float(s));
         if (idx_k_packed_pool != nullptr) {
-            const uint8_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(scaled);
-            const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
-            kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
+            if constexpr (RescaleIndex) {
+                PrefillIndexWriter{idx_k_packed_pool}(phys_page, page_off, tid, __float2bfloat16(q * dev_ue8m0_to_float(s)));
+            } else {
+                const uint8_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(scaled);
+                const uint8_t nib_odd = static_cast<uint8_t>(__shfl_xor_sync(0xFFFFFFFFu, static_cast<uint32_t>(nib), 1));
+                kv_layout::store_index_lane(idx_k_packed_pool[phys_page], page_off, tid, nib, nib_odd, s);
+            }
         }
 #endif
     }
@@ -510,31 +547,6 @@ __global__ void rt_csa2_write_compressed_pool_kernel(
 #endif
     }
 }
-
-// The old contiguous writer first rounded QDQ to BF16, then re-estimated
-// the scale from that block. Preserve both steps (including -0 -> +0)
-// without a global BF16 intermediate. Each warp owns one block of 32.
-struct PrefillIndexWriter {
-    ds41::longctx::PackedIndexPage* pages;
-
-    __device__ __forceinline__ void operator()(int pg, int row, int d, __nv_bfloat16 bf) const {
-        const float v = __bfloat162float(bf);
-        const float amax = ds41::prim::warp_amax_f32_full(v);
-#if DS41_HAS_PTX92_DEQUANT
-        const uint8_t sc = ds41::prim::ue8m0_from_amax_fp4(amax);
-        const float scaled_v = v * ds41::longctx::lctx_ue8m0_to_inv_float(sc);
-        const float scaled_odd = __shfl_xor_sync(0xffffffffu, scaled_v, 1);
-        if ((d & 1) == 0) pages[pg].values[row][d >> 1] = ds41::prim::float2_to_fp4_e2m1x2(scaled_v, scaled_odd);
-        if ((d & 31) == 0) pages[pg].scales[row][d >> 5] = sc;
-#else
-        const uint8_t sc = ds41::longctx::lctx_ue8m0_from_amax_fp4(amax);
-        const uint32_t nib = ds41::longctx::lctx_encode_fp4_e2m1_nibble(
-            v * ds41::longctx::lctx_ue8m0_to_inv_float(sc));
-        const uint32_t odd = __shfl_xor_sync(0xffffffffu, nib, 1);
-        kv_layout::store_index_lane(pages[pg], row, d, nib, odd, sc);
-#endif
-    }
-};
 
 // A contiguous append used to repack the entire first page. Earlier rows
 // may have been written by decode or CQSP with a different scale or -0.

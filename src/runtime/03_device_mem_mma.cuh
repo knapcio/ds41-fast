@@ -122,7 +122,7 @@ __global__ void rt_sp_wo_a2a_unpack_kernel(
     }
 }
 
-// Three ranks (W = 3) store three partials and sum them as (y0 + y1) + y2.
+// Two ranks (W = 2) sum y0 + y1; three ranks (W = 3) sum (y0 + y1) + y2; four ranks sum (y0 + y1) + (y2 + y3).
 template <int W = 4>
 __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
     const float* __restrict__ y_4q,      // [W, M_sp, H] FP32
@@ -134,19 +134,19 @@ __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     const float4* y0 = reinterpret_cast<const float4*>(y_4q + 0u * elems_per_q);
     const float4* y1 = reinterpret_cast<const float4*>(y_4q + 1u * elems_per_q);
-    const float4* y2 = reinterpret_cast<const float4*>(y_4q + 2u * elems_per_q);
-    const float4* y3 = reinterpret_cast<const float4*>(y_4q + 3u * elems_per_q);
     uint2* dst = reinterpret_cast<uint2*>(out_bf16);
     auto sum = [](float a, float b, float c, float d) -> float {
         if constexpr (W == 4) return __fadd_rn(__fadd_rn(a, b), __fadd_rn(c, d));
+        else if constexpr (W == 2) return __fadd_rn(a, b);
         else return __fadd_rn(__fadd_rn(a, b), c);
     };
     for (size_t i = tid; i < n4; i += stride) {
         const float4 a = y0[i];
         const float4 b = y1[i];
-        const float4 c = y2[i];
+        float4 c{};
+        if constexpr (W > 2) c = reinterpret_cast<const float4*>(y_4q + 2u * elems_per_q)[i];
         float4 d{};
-        if constexpr (W == 4) d = y3[i];
+        if constexpr (W == 4) d = reinterpret_cast<const float4*>(y_4q + 3u * elems_per_q)[i];
         const float s0 = sum(a.x, b.x, c.x, d.x);
         const float s1 = sum(a.y, b.y, c.y, d.y);
         const float s2 = sum(a.z, b.z, c.z, d.z);
@@ -163,8 +163,9 @@ __global__ void rt_sp_wo_a2a_reduce4_to_bf16_kernel(
 // Launches the reduction above for `world` partials.
 inline void launch_sp_wob_reduce(int world, unsigned int blocks, const float* y, __nv_bfloat16* out,
                                  size_t elems_per_q, cudaStream_t stream) {
-    if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
-    else            rt_sp_wo_a2a_reduce4_to_bf16_kernel<><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
+    if (world == 2)      rt_sp_wo_a2a_reduce4_to_bf16_kernel<2><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
+    else if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
+    else                 rt_sp_wo_a2a_reduce4_to_bf16_kernel<><<<blocks, 256, 0, stream>>>(y, out, elems_per_q);
 }
 
 // Pass 14D/24C: Packed MoE SP AllGather (fp8[5120B] + sc[160B] + eids[24B] + rw[24B] [+ 48B L2-line pad in Ping-Pong])

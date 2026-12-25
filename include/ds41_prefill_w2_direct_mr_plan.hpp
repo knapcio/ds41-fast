@@ -139,7 +139,7 @@ inline int env_w2_overlap_sm_reserve(bool direct_mr_tx) noexcept {
 inline constexpr bool kP24aMapsThreeRanks = true;
 
 DS41_P16B_HD constexpr bool w2_direct_mr_world_ok(int world) noexcept {
-    return world == 4 || (world == 3 && kP24aMapsThreeRanks);
+    return world == 4 || (world == 3 && kP24aMapsThreeRanks) || world == 2;
 }
 
 struct W2DirectMrBandPlan {
@@ -301,6 +301,8 @@ DS41_P16B_HD W2DirectMrBandPlan plan_w2_direct_mr_bands(
         for (int nb : kCandsLarge) {
             if (try_nb(nb)) return p;
         }
+        // Half of a 16K chunk times 512 columns is 16 MiB, more than a slot of the ring. One tile per band is 8 MiB.
+        if (world == 2) (void)try_nb(20);
     }
     return p;
 }
@@ -405,6 +407,18 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token(
     int c4_trim_off,
     int world
 ) noexcept {
+    if (world == 2) {
+        W2DirectMrTokenDest d{};
+        const bool b = split_m_a > 0 && tok >= split_m_a;
+        const int t = b ? tok - split_m_a : tok;
+        const int rows = split_m_a > 0 ? (b ? split_mb_sp : split_ma_sp) : q_rows;
+        d.owner_rank = (t >= rows) ? 1 : 0;
+        d.local_row = (b ? split_ma_sp : 0) + t - d.owner_rank * rows;
+        d.peer_k = (d.owner_rank == self_rank) ? -1 : 0;
+        d.elem_off = static_cast<size_t>(d.local_row) * static_cast<size_t>(band_cols) +
+                     static_cast<size_t>(col_in_band);
+        return d;
+    }
     if (world != 3) {
         return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
                                       split_m_a, split_ma_sp, split_mb_sp, c4_trim_off);
@@ -439,8 +453,8 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_cyclic3(
     return d;
 }
 
-// For kernels that know the world size at compile time. World 4 is the plain four-rank call. `Cyclic3`: the
-// rows of three ranks are cyclic.
+// For kernels that know the world size at compile time. World 1 writes locally with peer_k = -1.
+// World 4 is the plain four-rank call. `Cyclic3`: the rows of three ranks are cyclic.
 template <int World, bool Cyclic3 = false>
 DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_for(
     int tok,
@@ -453,9 +467,22 @@ DS41_P16B_HD W2DirectMrTokenDest w2_direct_mr_map_token_for(
     int split_mb_sp,
     int c4_trim_off
 ) noexcept {
-    static_assert(World == 3 || (World == 4 && !Cyclic3));
-    if constexpr (Cyclic3) {
+    static_assert(World == 1 || World == 2 || World == 3 || (World == 4 && !Cyclic3));
+    static_assert(!Cyclic3 || World == 3);
+    if constexpr (World == 1) {
+        (void)self_rank; (void)q_rows; (void)split_m_a; (void)split_ma_sp; (void)split_mb_sp; (void)c4_trim_off;
+        W2DirectMrTokenDest d{};
+        d.owner_rank = 0;
+        d.peer_k     = -1;
+        d.local_row  = tok;
+        d.elem_off   = static_cast<size_t>(tok) * static_cast<size_t>(band_cols) +
+                       static_cast<size_t>(col_in_band);
+        return d;
+    } else if constexpr (Cyclic3) {
         return w2_direct_mr_map_token_cyclic3(tok, self_rank, band_cols, col_in_band, c4_trim_off);
+    } else if constexpr (World == 2) {
+        return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
+                                      split_m_a, split_ma_sp, split_mb_sp, c4_trim_off, 2);
     } else if constexpr (World == 3) {
         return w2_direct_mr_map_token(tok, self_rank, q_rows, band_cols, col_in_band,
                                       split_m_a, split_ma_sp, split_mb_sp, c4_trim_off, 3);

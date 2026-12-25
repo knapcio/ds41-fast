@@ -185,7 +185,8 @@ void test_routing() {
             }
         }
     }
-    CHECK(ring_world_supported(3) && ring_world_supported(4) && !ring_world_supported(2) && !ring_world_supported(5),
+    CHECK(ring_world_supported(2) && ring_world_supported(3) && ring_world_supported(4) &&
+          !ring_world_supported(1) && !ring_world_supported(5),
           "worlds");
     // One-to-all ops: who sends, and which world has them. The first part in rank 2's send slot is for rank 0.
     for (uint32_t op = 0; op <= 15; ++op) {
@@ -659,6 +660,47 @@ void test_release_by_next_wait() {
         CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
     }
     std::printf("[PASS] test_release_by_next_wait\n");
+}
+
+// An all-gather with work of the caller behind its first rounds (ring_allgather_bytes, on_wire). Four rounds on three
+// slots, one all-gather after the other: a rank sends three rounds, releases the op before right after the first one,
+// works, and then reads and releases a round and sends the next. Each rank is the slow one in turn. No wait may time out.
+void test_rounds_ahead() {
+    const PipeOp& o = kPipeOps[5];
+    constexpr uint64_t kRounds = 4, kOps = 12 * kRounds;
+    const uint64_t ahead = ring_ag_rounds_ahead(kRounds, true, true, kGpuDirectRingSlots);
+    CHECK(ahead == kGpuDirectRingSlots, "%d rounds ahead", int(ahead));
+    for (int slow = 0; slow < 3; ++slow) {
+        Cluster3 c(true, 1u << 18, 1u << 18, 1u << 17);
+        std::array<std::atomic<bool>, 3> landed{};
+        on_ranks([&](int r) {
+            GpuDirectRingControl* ctrl = c.ctrl(r);
+            for (uint64_t first = 1; first < kOps; first += kRounds) {
+                uint64_t sent = 0;
+                for (; sent < ahead; ++sent) {
+                    pipe_submit(c, r, o, first + sent);
+                    if (sent == 0) ring_host_release_slot(ctrl, first - 1);
+                }
+                if (r == slow) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                // All three rounds arrive before the first wait of anyone, or the release would be for nothing.
+                if (ring_host_wait_slot(ctrl, first + ahead - 1)) landed[size_t(r)] = true;
+                for (uint64_t s = first; s < first + kRounds; ++s) {
+                    ring_host_release_slot(ctrl, s - 1);
+                    CHECK(ring_host_wait_slot(ctrl, s), "rank %d op %d fault %u", r, int(s), ctrl->fault);
+                    const size_t bad = pipe_errors(o, s, r, ctrl->slots[ring_slot_index(s, 0)]);
+                    CHECK(bad == 0, "rank %d op %d: %zu wrong values", r, int(s), bad);
+                    if (sent == kRounds) continue;
+                    ring_host_release_slot(ctrl, s);
+                    pipe_submit(c, r, o, first + sent++);
+                }
+            }
+        });
+        CHECK(landed[0] && landed[1] && landed[2], "the third round waited for a reader");
+        CHECK(c.direct_fabric.overwrites == 0u && c.direct_fabric.early_writes == 0u, "write over an unread payload");
+    }
+    CHECK(ring_ag_rounds_ahead(4, true, false, 3) == 2 && ring_ag_rounds_ahead(1, false, true, 3) == 1 &&
+          ring_ag_rounds_ahead(2, true, true, 3) == 2 && ring_ag_rounds_ahead(4, false, true, 3) == 1, "rounds ahead");
+    std::printf("[PASS] test_rounds_ahead\n");
 }
 
 // The four ops of a decode layer with DS41_TP3_QTAIL_HEADS on three slots, in the order of the GPU: each op is
@@ -1288,6 +1330,7 @@ int main() {
     test_slot_reuse_waits_for_consumer();
     for (bool direct : {false, true}) test_pipelined_with_delayed_consumer(direct);
     test_release_by_next_wait();
+    test_rounds_ahead();
     test_prefill_rs_in_a_row();
     test_qtail_layers();
     test_lmhead_threshold_exchange();

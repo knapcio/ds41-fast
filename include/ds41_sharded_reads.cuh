@@ -163,7 +163,7 @@ struct RowSpan {
     size_t bytes = 0;
 };
 inline constexpr RowSpan qkv_weight_span(int rank, int rows, int cols, int dim, int world = 4) noexcept {
-    if (!tp::ring_world(world) || rank < 0 || rank >= world || dim <= 0 || dim % 128 || rows < dim || cols != 5120)
+    if (!(world == 2 || tp::ring_world(world)) || rank < 0 || rank >= world || dim <= 0 || dim % 128 || rows < dim || cols != 5120)
         return {};
     const RowShard s = row_shard(dim, rank, world);
     return {static_cast<size_t>(s.first) * cols, static_cast<size_t>(s.rows) * cols};
@@ -739,18 +739,19 @@ inline void launch_unpack_rowshard_bf16(
         ag_all, out, M, cols_per_rank);
 }
 
-// The two unpacks by full width, for the ranks of `world` (3 or 4) with the shards of row_shard().
+// The two unpacks by full width, for the ranks of `world` (2, 3, or 4) with the shards of row_shard().
 inline cudaError_t launch_unpack_qkv_shards_bf16(
     const __nv_bfloat16* ag_all, __nv_bfloat16* qr_out, __nv_bfloat16* kv_out,
     int M, int qr_dim, int kv_dim, int world, cudaStream_t stream
 ) {
-    if (M <= 0 || !tp::ring_world(world) || (qr_dim & 127) || (kv_dim & 127)) return cudaErrorInvalidValue;
+    if (M <= 0 || !(world == 2 || tp::ring_world(world)) || (qr_dim & 127) || (kv_dim & 127)) return cudaErrorInvalidValue;
     if (world == 4) {
         launch_unpack_qkv_ag_bf16(ag_all, qr_out, kv_out, M, qr_dim / 4, kv_dim / 4, stream);
     } else {
         const size_t work = static_cast<size_t>(M) * static_cast<size_t>(qr_dim + kv_dim) / 8u;
         const auto blocks = static_cast<unsigned int>(std::clamp<size_t>((work + 255u) / 256u, 1u, 48u));
-        rt_unpack_qkv_ag_bf16<3><<<blocks, 256, 0, stream>>>(ag_all, qr_out, kv_out, M, qr_dim, kv_dim);
+        if (world == 2) rt_unpack_qkv_ag_bf16<2><<<blocks, 256, 0, stream>>>(ag_all, qr_out, kv_out, M, qr_dim, kv_dim);
+        else            rt_unpack_qkv_ag_bf16<3><<<blocks, 256, 0, stream>>>(ag_all, qr_out, kv_out, M, qr_dim, kv_dim);
     }
     return cudaPeekAtLastError();
 }
@@ -758,13 +759,14 @@ inline cudaError_t launch_unpack_qkv_shards_bf16(
 inline cudaError_t launch_unpack_shards_bf16(
     const __nv_bfloat16* ag_all, __nv_bfloat16* out, int M, int dim, int world, cudaStream_t stream
 ) {
-    if (M <= 0 || !tp::ring_world(world) || dim <= 0 || (dim & 127)) return cudaErrorInvalidValue;
+    if (M <= 0 || !(world == 2 || tp::ring_world(world)) || dim <= 0 || (dim & 127)) return cudaErrorInvalidValue;
     if (world == 4) {
         launch_unpack_rowshard_bf16(ag_all, out, M, dim / 4, stream);
     } else {
         const size_t work = static_cast<size_t>(M) * static_cast<size_t>(dim) / 8u;
         const auto blocks = static_cast<unsigned int>(std::clamp<size_t>((work + 255u) / 256u, 1u, 48u));
-        rt_unpack_rowshard_bf16<3><<<blocks, 256, 0, stream>>>(ag_all, out, M, dim);
+        if (world == 2) rt_unpack_rowshard_bf16<2><<<blocks, 256, 0, stream>>>(ag_all, out, M, dim);
+        else            rt_unpack_rowshard_bf16<3><<<blocks, 256, 0, stream>>>(ag_all, out, M, dim);
     }
     return cudaPeekAtLastError();
 }

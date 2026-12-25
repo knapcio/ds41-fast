@@ -61,14 +61,21 @@ __device__ __forceinline__ void p24a_fence_acq_rel_gpu() {
 struct P24aRawTx {};
 // The same stores for the cyclic rows of three ranks. A type of its own keeps the kernels of the block split as they are.
 struct P24aCyclic3Tx {};
+// Base of a Tx that holds the output, shared expert and ticket pointers of several chunks: the tiles have the rows of all
+// of them (ds41_tp2_prefill_tma.cuh). One rank stores everything itself.
+struct P24aJoinedTag {};
 template <class Tx>
-inline constexpr bool p24a_plain_tx_v = std::is_same_v<Tx, P24aRawTx> || std::is_same_v<Tx, P24aCyclic3Tx>;
+inline constexpr bool p24a_joined_v = std::is_base_of_v<P24aJoinedTag, Tx>;
+template <class Tx>
+inline constexpr bool p24a_plain_tx_v = std::is_same_v<Tx, P24aRawTx> || std::is_same_v<Tx, P24aCyclic3Tx> || p24a_joined_v<Tx>;
 // ONE_FENCE drops the standalone fence.acq_rel.gpu in front of the ticket
 // release. __syncwarp() orders the accumulator stores of all lanes before
 // lanes 0..3, and st.release.gpu publishes everything ordered before it.
+// WIDE_HINTS keeps the L2 hints of the narrow kernels at 1152 and 2304 (copy16 below). It wins in one W2 pass per layer
+// and loses in one per wave, see DS41_TP2_PREFILL_W2_HINTS.
 template <bool DISCARD_L2_ACC, bool FUSE_SHARED, bool DUAL_MB = false, bool SINGLE_N = false,
           class Tx = P24aRawTx, bool FRESH_BAND = false, bool ONE_FENCE = false, bool RANGE_SLICE = false,
-          int InterWidth = 576>
+          int InterWidth = 576, bool WIDE_HINTS = false>
 __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_scale,
@@ -82,10 +89,12 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const uint8_t* const* __restrict__ w2_ptrs,
     const uint8_t* const* __restrict__ s2_ptrs,
     const uint32_t* const* __restrict__ s2_offs,
-    const float* __restrict__ shared_out,
-    float* __restrict__ out_fp32_band,
+    // No __restrict__ on these three: the waves of two ranks accumulate in the output, which may also hold the
+    // shared expert (ds41_tp2_prefill_tma.cuh). The tickets order every access.
+    const float* shared_out,
+    float* out_fp32_band,
     uint32_t* __restrict__ ticket_band,
-    float* __restrict__ moe_out_f32,
+    float* moe_out_f32,
     uint32_t* __restrict__ work_ctr,
     int N, int nt256_start, int nt256_per_band,
     int out_row_stride, int out_col_base,
@@ -118,7 +127,8 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     // the slot-5 -> slot-0 handoff and all cross-group ticket state.
     static_assert(!SINGLE_N || (DUAL_MB && !FUSE_SHARED));
     static_assert(!FRESH_BAND || (!DUAL_MB && p24a_plain_tx_v<Tx>));
-    static_assert(!std::is_same_v<Tx, P24aCyclic3Tx> || (!DUAL_MB && ds41::prefill_moe::tile_world(InterWidth) == 3));
+    static_assert(!p24a_joined_v<Tx> || (FRESH_BAND && !FUSE_SHARED && !DISCARD_L2_ACC));
+    static_assert(!std::is_same_v<Tx, P24aCyclic3Tx> || (!DUAL_MB && ds41::prefill_moe::tile_kernel_world(InterWidth) == 3));
     if constexpr (SINGLE_N) {
         nt256_per_band = forced_nt_group = 1;
         shared_in_band = false;
@@ -134,9 +144,10 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     constexpr int K       = InterWidth;
     constexpr int K_BLKS  = K / 32;
     constexpr int SFW     = (K_BLKS + 3) / 4;  // words of four K32 scales per row
-    constexpr int FULL    = K / 128;           // whole K128 steps; 576 adds one K64 step
-    static_assert(ds41::prefill_moe::has_tile_kernels(K));
+    constexpr int FULL    = K / 128;           // whole K128 steps; 576 adds one K64 step, 768=6, 1152=9
+    static_assert(ds41::prefill_moe::has_tile_kernel_inst(K));
     static_assert(FULL == SFW ? K % 128 == 0 : K % 128 == 64);
+    static_assert(!WIDE_HINTS || (FULL > 6 && !DUAL_MB)); // elsewhere it would change nothing
     constexpr int M_WARPS = 2;
     constexpr int M_SUB   = 4;
     constexpr int N_SUB   = 4;
@@ -220,6 +231,10 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const int dst_stride = (out_row_stride > 0) ? out_row_stride : N;
     const int cyc_stride = nt_group * N_TILE;
     const int tk_stride  = nt_group;
+    const auto ticket_of = [&](int tok) -> uint32_t* {
+        if constexpr (p24a_joined_v<Tx>) return tx.row(tx.ticket, tok, tk_stride);
+        else return ticket_band + static_cast<size_t>(tok) * tk_stride;
+    };
 
     if constexpr (!FUSE_SHARED) {
         (void)sh_act_fp8;
@@ -265,7 +280,8 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                     if (mr < m_valid) {
                         const uint4* src = reinterpret_cast<const uint4*>(
                             sh_act_fp8 + static_cast<size_t>(row0 + mr) * K + ks64 * 64);
-                        dev_cp_async_16b_pol(&dstA[mr * 4 + (c16 ^ (mr & 3))], src + c16, en);
+                        if constexpr (FULL > 6) dev_cp_async_16b(&dstA[mr * 4 + (c16 ^ (mr & 3))], src + c16);
+                        else dev_cp_async_16b_pol(&dstA[mr * 4 + (c16 ^ (mr & 3))], src + c16, en);
                     }
                     #pragma unroll
                     for (int it = 0; it < 2; ++it) {
@@ -273,7 +289,8 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         const int ln = u >> 2, bc = u & 3;
                         const uint4* src = reinterpret_cast<const uint4*>(
                             sh_w2_fp8 + static_cast<size_t>(col_global + ln) * K + ks64 * 64);
-                        dev_cp_async_16b_pol(&dstB[ln * 4 + (bc ^ (ln & 3))], src + bc, en);
+                        if constexpr (FULL > 6) dev_cp_async_16b(&dstB[ln * 4 + (bc ^ (ln & 3))], src + bc);
+                        else dev_cp_async_16b_pol(&dstB[ln * 4 + (bc ^ (ln & 3))], src + bc, en);
                     }
                     dev_cp_async_commit();
                 };
@@ -456,11 +473,19 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
         const uint8_t* w2_col_base = w2_e + static_cast<size_t>(col_global) * (K >> 1);
 
         // sm_121a: keep cache-hint descriptors out of dual cp.async
-        // instructions. Normal caching also allows neighboring CTAs to
-        // reuse the same packed weights instead of evicting them first.
+        // instructions and rolled K-loops (FULL > 6, i.e. I_rank == 1152)
+        // so CUDA 13.0 ptxas never allocates an odd uniform register
+        // descriptor (desc[UR_odd]) on LDGSTS. Normal caching also allows
+        // neighboring CTAs to reuse the same packed weights.
+        // The WIDE_HINTS kernel has to pass tests/check_ldgsts.awk with every toolkit
+        // (make check-tp2-prefill-waves-sass).
         auto copy16 = [](void* dst, const void* src, uint64_t policy) {
-            if constexpr (DUAL_MB) dev_cp_async_16b(dst, src);
-            else dev_cp_async_16b_pol(dst, src, policy);
+            if constexpr (DUAL_MB || (FULL > 6 && !WIDE_HINTS)) {
+                (void)policy;
+                dev_cp_async_16b(dst, src);
+            } else {
+                dev_cp_async_16b_pol(dst, src, policy);
+            }
         };
         auto issue_cp = [&](auto full_tag, int stage, int ks_step) {
             constexpr bool IS_FULL = decltype(full_tag)::value;
@@ -526,44 +551,90 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             const uint8_t*  s2_e = s2_ptrs[e];
             const uint32_t* o2_e = s2_offs ? s2_offs[e] : nullptr;
             const int sc_col = col_global + tid;
-            const uint8_t* sp2_row;
-            uint8_t mode2_row;
-            if (o2_e == nullptr) {
+            const uint8_t* sp2_row = nullptr;
+            uint8_t mode2_row = 255u;
+            bool packed_slot = false; // S2 of a compact expert slot (its table pointer is tagged)
+            if constexpr (ds41::tp2::has_compact_slots(InterWidth)) packed_slot = ds41::tp2::slot_ref_is_compact(s2_e);
+            if (packed_slot) {
+            } else if (o2_e == nullptr) {
                 sp2_row   = s2_e + static_cast<size_t>(sc_col) * K_BLKS;
                 mode2_row = 255u;
             } else {
                 sp2_row   = s2_e + __ldg(o2_e + sc_col);
                 mode2_row = __ldg(sp2_row);
             }
-            if (mode2_row == 1u) {
+            if (packed_slot) {
+                if constexpr (ds41::tp2::has_compact_slots(InterWidth)) {
+                    constexpr auto kSlot       = ds41::tp2::compact_slot_layout(InterWidth);
+                    constexpr int  kSplit      = static_cast<int>(kSlot.w2_split);
+                    constexpr int  kRowWords   = static_cast<int>(ds41::tp2::kScaleBlksW2) / 4;
+                    constexpr uint32_t kToWide = static_cast<uint32_t>(kSlot.off_wide - kSlot.off_s2);
+                    static_assert(kSplit * kRowWords == SFW);
+                    const uint8_t* const table = ds41::tp2::slot_ref_address(s2_e);
+                    #pragma unroll 1
+                    for (int h = 0; h < kSplit; ++h) {
+                        const auto r = ds41::tp2::open_packed_scale_row(
+                            table, static_cast<uint32_t>(sc_col * kSplit + h), ds41::tp2::kScaleBlksW2, table + kToWide);
+                        #pragma unroll 1
+                        for (int ks = 0; ks < kRowWords; ++ks) {
+                            smSFB[h * kRowWords + ks][tid] = (r.mode == ds41::tp2::kScaleRowRaw)
+                                ? ds41::tp2::load_scale_u32(r.row + ks * 4)
+                                : ds41::tp2::unpack_scales4(r.base, ds41::tp2::load_scale_u8(r.row + 2 + ks));
+                        }
+                    }
+                }
+            } else if (mode2_row == 1u) {
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
-                #pragma unroll
-                for (int ks = 0; ks < SFW; ++ks) {
-                    const uint32_t bits = (bits_lo >> (ks * 4)) & 0x0Fu;
-                    smSFB[ks][tid] = (b + ((bits >> 0) & 1u))
-                                   | ((b + ((bits >> 1) & 1u)) << 8)
-                                   | (((ks * 4 + 2 < K_BLKS) ? (b + ((bits >> 2) & 1u)) : 127u) << 16)
-                                   | (((ks * 4 + 2 < K_BLKS) ? (b + ((bits >> 3) & 1u)) : 127u) << 24);
+                if constexpr (SFW > 6) {
+                    #pragma unroll 1
+                    for (int ks = 0; ks < SFW; ++ks) {
+                        const uint8_t byte_v = __ldg(sp2_row + 2 + (ks >> 1));
+                        const uint32_t bits = (static_cast<uint32_t>(byte_v) >> ((ks & 1) << 2)) & 0x0Fu;
+                        smSFB[ks][tid] = (b + ((bits >> 0) & 1u))
+                                       | ((b + ((bits >> 1) & 1u)) << 8)
+                                       | ((b + ((bits >> 2) & 1u)) << 16)
+                                       | ((b + ((bits >> 3) & 1u)) << 24);
+                    }
+                } else {
+                    const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16);
+                    #pragma unroll
+                    for (int ks = 0; ks < SFW; ++ks) {
+                        const uint32_t bits = (bits_lo >> (ks * 4)) & 0x0Fu;
+                        smSFB[ks][tid] = (b + ((bits >> 0) & 1u))
+                                       | ((b + ((bits >> 1) & 1u)) << 8)
+                                       | (((ks * 4 + 2 < K_BLKS) ? (b + ((bits >> 2) & 1u)) : 127u) << 16)
+                                       | (((ks * 4 + 2 < K_BLKS) ? (b + ((bits >> 3) & 1u)) : 127u) << 24);
+                    }
                 }
             } else if (mode2_row == 2u) {
                 const uint32_t b = __ldg(sp2_row + 1);
-                const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
-                                       | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
-                uint32_t bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 6));
-                if constexpr (SFW == 6) bits_hi |= static_cast<uint32_t>(__ldg(sp2_row + 7)) << 8;
-                #pragma unroll
-                for (int ks = 0; ks < SFW; ++ks) {
-                    const uint32_t bv = (ks < 4) ? ((bits_lo >> (ks * 8)) & 0xFFu)
-                                                   : (SFW == 6 ? (bits_hi >> ((ks & 3) * 8)) : bits_hi);
-                    smSFB[ks][tid] = (b + ((bv >> 0) & 3u))
-                                   | ((b + ((bv >> 2) & 3u)) << 8)
-                                   | (((ks * 4 + 2 < K_BLKS) ? (b + ((bv >> 4) & 3u)) : 127u) << 16)
-                                   | (((ks * 4 + 2 < K_BLKS) ? (b + ((bv >> 6) & 3u)) : 127u) << 24);
+                if constexpr (SFW > 6) {
+                    #pragma unroll 1
+                    for (int ks = 0; ks < SFW; ++ks) {
+                        const uint32_t bv = static_cast<uint32_t>(__ldg(sp2_row + 2 + ks));
+                        smSFB[ks][tid] = (b + ((bv >> 0) & 3u))
+                                       | ((b + ((bv >> 2) & 3u)) << 8)
+                                       | ((b + ((bv >> 4) & 3u)) << 16)
+                                       | ((b + ((bv >> 6) & 3u)) << 24);
+                    }
+                } else {
+                    const uint32_t bits_lo = static_cast<uint32_t>(__ldg(sp2_row + 2))
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 3)) << 8)
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 4)) << 16)
+                                           | (static_cast<uint32_t>(__ldg(sp2_row + 5)) << 24);
+                    uint32_t bits_hi = static_cast<uint32_t>(__ldg(sp2_row + 6));
+                    if constexpr (SFW == 6) bits_hi |= static_cast<uint32_t>(__ldg(sp2_row + 7)) << 8;
+                    #pragma unroll
+                    for (int ks = 0; ks < SFW; ++ks) {
+                        const uint32_t bv = (ks < 4) ? ((bits_lo >> (ks * 8)) & 0xFFu)
+                                                       : (SFW == 6 ? (bits_hi >> ((ks & 3) * 8)) : bits_hi);
+                        smSFB[ks][tid] = (b + ((bv >> 0) & 3u))
+                                       | ((b + ((bv >> 2) & 3u)) << 8)
+                                       | (((ks * 4 + 2 < K_BLKS) ? (b + ((bv >> 4) & 3u)) : 127u) << 16)
+                                       | (((ks * 4 + 2 < K_BLKS) ? (b + ((bv >> 6) & 3u)) : 127u) << 24);
+                    }
                 }
             } else {
                 const uint8_t* p0_s = (mode2_row == 255u) ? sp2_row : (sp2_row + 1);
@@ -650,28 +721,98 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
             }
         };
 
-        if constexpr (FRESH_BAND) {
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
-        } else {
-            dev_cp_async_wait0();
-        }
-        __syncthreads();
-        if constexpr (!FRESH_BAND) issue_cp(std::true_type{}, 1, 1);
-        compute_step(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-        dev_cp_async_wait0(); __syncthreads();
-        issue_cp(std::true_type{},  0, 2); compute_step(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-        dev_cp_async_wait0(); __syncthreads();
-        issue_cp(std::true_type{},  1, 3); compute_step(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{});
-        dev_cp_async_wait0(); __syncthreads();
-        issue_cp(std::bool_constant<(FULL > 4)>{}, 0, 4); compute_step(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{});
-        dev_cp_async_wait0(); __syncthreads();
-        if constexpr (FULL == 6) issue_cp(std::true_type{}, 1, 5);
-        compute_step(std::integral_constant<int, 0>{}, std::integral_constant<int, 4>{});
-        if constexpr (FULL == 6) {
+        if constexpr (FULL <= 6) {
+            if constexpr (FRESH_BAND) {
+                asm volatile("cp.async.wait_group 1;" ::: "memory");
+            } else {
+                dev_cp_async_wait0();
+            }
+            __syncthreads();
+            if constexpr (!FRESH_BAND) issue_cp(std::true_type{}, 1, 1);
+            compute_step(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
             dev_cp_async_wait0(); __syncthreads();
-            compute_step(std::integral_constant<int, 1>{}, std::integral_constant<int, 5>{});
+            issue_cp(std::true_type{},  0, 2); compute_step(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+            dev_cp_async_wait0(); __syncthreads();
+            issue_cp(std::true_type{},  1, 3); compute_step(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{});
+            dev_cp_async_wait0(); __syncthreads();
+            issue_cp(std::bool_constant<(FULL > 4)>{}, 0, 4); compute_step(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{});
+            dev_cp_async_wait0(); __syncthreads();
+            if constexpr (FULL == 6) issue_cp(std::true_type{}, 1, 5);
+            compute_step(std::integral_constant<int, 0>{}, std::integral_constant<int, 4>{});
+            if constexpr (FULL == 6) {
+                dev_cp_async_wait0(); __syncthreads();
+                compute_step(std::integral_constant<int, 1>{}, std::integral_constant<int, 5>{});
+            }
+            __syncthreads();
+        } else {
+            // InterWidth >= 1152 (1152: FULL == 9, SFW == 9; 2304: FULL == 18, SFW == 18, zero K64 tail):
+            // Rolled outer K-loop (`#pragma unroll 1`) indexing smSFB[ks_step] inside the loop
+            // keeps register pressure <= 128 regs with 0 spills under `__maxnreg__(128)`!
+            auto compute_step_rolled = [&](int st, int ks) {
+                if (!warp_active) return;
+                const uint4* smA_c = smA_base + st * (M_TILE * 8);
+                const uint4* smB_c = smB_base + st * (N_TILE * 4);
+                uint32_t sfb_pk[N_SUB];
+                #pragma unroll
+                for (int ni = 0; ni < N_SUB; ++ni) sfb_pk[ni] = smSFB[ks][wn + ni * 8 + g];
+                auto compute_kb_r = [&](auto kb_tag) {
+                    constexpr int kb_in = decltype(kb_tag)::value;
+                    uint32_t b0[N_SUB], b1[N_SUB];
+                    #pragma unroll
+                    for (int ni = 0; ni < N_SUB; ++ni) {
+                        const int col = wn + ni * 8 + g;
+                        const int swb = kb_in ^ ((col >> 1) & 3);
+                        const uint8_t* pb = reinterpret_cast<const uint8_t*>(&smB_c[col * 4 + swb]);
+                        const uint32_t pk = __byte_perm(
+                            static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb + t * 2)),
+                            static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pb + 8 + t * 2)),
+                            0x5410u);
+                        dev_expand_8fp4_to_mxf8f6f4_b(pk, b0[ni], b1[ni]);
+                    }
+                    #pragma unroll
+                    for (int mi = 0; mi < M_SUB; ++mi) if (mi < m_sub_act) {
+                        uint32_t a0, a1, a2, a3;
+                        const int ar = wm + mi * 16 + a_lane_r;
+                        const int ac = kb_in * 2 + a_lane_c;
+                        dev_ldmatrix_x4(a0, a1, a2, a3, &smA_c[ar * 8 + (ac ^ (ar & 7))]);
+                        const int r0 = wm + mi * 16 + g;
+                        const uint32_t sfa_pk = smSFA[ks][(t & 1) ? (r0 + 8) : r0];
+                        #pragma unroll
+                        for (int ni = 0; ni < N_SUB; ++ni) {
+                            dev_mma_m16n8k32_e4m3_e2m1_bid<kb_in>(
+                                d0[mi][ni], d1[mi][ni], d2[mi][ni], d3[mi][ni],
+                                a0, a1, a2, a3, b0[ni], b1[ni], sfa_pk, sfb_pk[ni]);
+                        }
+                    }
+                };
+                compute_kb_r(std::integral_constant<int, 0>{});
+                compute_kb_r(std::integral_constant<int, 1>{});
+                compute_kb_r(std::integral_constant<int, 2>{});
+                compute_kb_r(std::integral_constant<int, 3>{});
+            };
+            if constexpr (FRESH_BAND) {
+                asm volatile("cp.async.wait_group 1;" ::: "memory");
+                __syncthreads();
+                #pragma unroll 1
+                for (int ks = 0; ks < FULL; ++ks) {
+                    const int st = ks & 1;
+                    if (ks >= 1 && ks + 1 < FULL) issue_cp(std::true_type{}, st ^ 1, ks + 1);
+                    compute_step_rolled(st, ks);
+                    if (ks + 1 < FULL) { dev_cp_async_wait0(); __syncthreads(); }
+                }
+            } else {
+                dev_cp_async_wait0();
+                __syncthreads();
+                #pragma unroll 1
+                for (int ks = 0; ks < FULL; ++ks) {
+                    const int st = ks & 1;
+                    if (ks + 1 < FULL) issue_cp(std::true_type{}, st ^ 1, ks + 1);
+                    compute_step_rolled(st, ks);
+                    if (ks + 1 < FULL) { dev_cp_async_wait0(); __syncthreads(); }
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         const int cyc_col        = loc_in_grp * N_TILE;
         const uint32_t tk_base   = static_cast<uint32_t>(g_idx) * kTkSpan + (FUSE_SHARED ? 1u : 0u);
@@ -715,7 +856,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                 const int lr = warp_id + lane * 16;
                 my_tok  = sm_tok[r_base + lr];
                 my_slot = static_cast<uint32_t>(sm_slot[r_base + lr]);
-                my_tptr = ticket_band + static_cast<size_t>(my_tok) * tk_stride + tk_col;
+                my_tptr = ticket_of(my_tok) + tk_col;
             }
 
             int empty_sweeps = 0;
@@ -754,13 +895,16 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                     const int tok = sm_tok[r_base + lr];
                     const uint32_t slot = static_cast<uint32_t>(sm_slot[r_base + lr]);
 
-                    float4* acc_f32 = reinterpret_cast<float4*>(
+                    float4* acc_f32;
+                    if constexpr (p24a_joined_v<Tx>) acc_f32 = reinterpret_cast<float4*>(tx.row(tx.out, tok, cyc_stride) + cyc_col);
+                    else acc_f32 = reinterpret_cast<float4*>(
                         out_fp32_band + static_cast<size_t>(tok) * cyc_stride + cyc_col);
                     const auto src = p39e::addend<FUSE_SHARED>(
                         slot, shared_in_band, shared_out != nullptr, shared_ext_limit_tok, tok);
                     const float4* prior = acc_f32;
                     if (src == p39e::Addend::external) {
-                        prior = reinterpret_cast<const float4*>(
+                        if constexpr (p24a_joined_v<Tx>) prior = reinterpret_cast<const float4*>(tx.row(tx.shared, tok, N) + col_global);
+                        else prior = reinterpret_cast<const float4*>(
                             shared_out + static_cast<size_t>(tok) * N + col_global);
                     }
                     // Launch both L2 reads before fetching the routed fragment.
@@ -788,13 +932,18 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         rel_mask |= (1u << r_step);
                         dev_st_f4_cg_pol(acc_f32 + lane,      a0, el);
                         dev_st_f4_cg_pol(acc_f32 + lane + 32, a1, el);
+                    } else if constexpr (p24a_joined_v<Tx>) {
+                        // The accumulator is the output.
+                        dev_st_f4_cg_pol(acc_f32 + lane,      a0, ef);
+                        dev_st_f4_cg_pol(acc_f32 + lane + 32, a1, ef);
+                        if (lane == 0) *(ticket_of(tok) + tk_col) = 0u;
                     } else {
                         // Only slot 5 changes address spaces. Tickets, shared
                         // output and scratch always use the global token.
                         const bool to_b = DUAL_MB && tok >= split_m_a;
                         const int rows = to_b ? split_mb_sp : q_rows;
                         const auto dest = ds41::prefill_p16b::w2_direct_mr_map_token_for<
-                            ds41::prefill_moe::tile_world(K), std::is_same_v<Tx, P24aCyclic3Tx>>(
+                            ds41::prefill_moe::tile_kernel_world(K), std::is_same_v<Tx, P24aCyclic3Tx>>(
                             to_b ? tok - split_m_a : tok, sm_self_rank, rows, dst_stride, col_in_band,
                             DUAL_MB ? 0 : split_m_a, split_ma_sp, split_mb_sp, DUAL_MB ? -1 : c4_trim_off);
                         if (dest.peer_k < 0) {

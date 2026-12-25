@@ -889,6 +889,16 @@ void test4_engram_cache_autosizer() {
         CHECK(r_live_lo.post_alloc_free_mib >= ds41::engram_pw::kPostRuntimeSafetyFloorMiB);
         CHECK(r_live_hi.cache_mib == 5440u);
         CHECK(r_live_hi.post_alloc_free_mib >= ds41::engram_pw::kPostRuntimeSafetyFloorMiB);
+
+        // One and two ranks fill the RAM with experts. With the floor of the larger worlds their cache was 0 MiB.
+        for (int world = 1; world <= 4; ++world) {
+            const size_t floor = ds41::engram_pw::default_post_runtime_floor_mib(world);
+            CHECK(floor == (world <= 2 ? 3072u : 9216u));
+            CHECK(ds41::engram_pw::parse_engram_safety_floor_mib_spec(nullptr, floor) == floor);
+            CHECK(ds41::engram_pw::parse_engram_safety_floor_mib_spec("4096", floor) == 4096u);
+            const auto r = ds41::engram_pw::parse_engram_cache_mib_spec("384", 5632u, true, 1700u, floor, 3072u);
+            CHECK(r.cache_mib == (world <= 2 ? 384u : 0u));
+        }
     }
 
     std::printf("  -> Test 4 PASSED.\n");

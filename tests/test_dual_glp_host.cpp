@@ -155,6 +155,16 @@ static void test_abi_and_flag_resolution() {
 
         auto r_unk = ds41::dual_glp::resolve_request_glp(0x80u, false, false, 0ULL);
         REQUIRE(!r_unk.valid);
+
+        // DS41_REQ_FLAG_GRAMMAR changes neither the GLP choice nor the cache namespace, for every engine and flag.
+        for (const bool loaded : {false, true}) {
+            for (const uint8_t f : {0u, DS41_REQ_FLAG_GLP_DISABLE, DS41_REQ_FLAG_GLP_ENABLE, DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE}) {
+                const uint64_t ns = loaded ? 0x9E3779B97F4A7C15ULL : 0ULL;
+                const auto a = ds41::dual_glp::resolve_request_glp(f, loaded, loaded, ns);
+                const auto b = ds41::dual_glp::resolve_request_glp(static_cast<uint8_t>(f | DS41_REQ_FLAG_GRAMMAR), loaded, loaded, ns);
+                REQUIRE(a.valid == b.valid && a.glp_active == b.glp_active && a.cache_namespace_id == b.cache_namespace_id);
+            }
+        }
     }
 
     // 3. resolve_request_glp: GLP-loaded engine (alpha > 0, glp_active = true, ns != 0)
@@ -175,7 +185,7 @@ static void test_abi_and_flag_resolution() {
         // Conflicting / unknown bits still fail closed
         REQUIRE(!ds41::dual_glp::resolve_request_glp(
             DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE, true, true, kGlpNs).valid);
-        REQUIRE(!ds41::dual_glp::resolve_request_glp(0x04u, true, true, kGlpNs).valid);
+        REQUIRE(!ds41::dual_glp::resolve_request_glp(0x08u, true, true, kGlpNs).valid);
     }
 
     // 4. resolve_request_glp: GLP-loaded engine with alpha == 0 (identity control)
@@ -479,6 +489,18 @@ static void test_mock_engine_dual_glp_end_to_end() {
         REQUIRE(cached == 0u);
         stock_ref_tokens = drain_request(eng, 2);
         REQUIRE(stock_ref_tokens.size() == 8u);
+
+        // The same prompt with a grammar to follow finds the same cache entry.
+        REQUIRE((info.capabilities & DS41_CAP_REQ_FLAG_GRAMMAR) != 0ULL);
+        ds41_submit_opts_t grammar_opts{};
+        grammar_opts.flags = DS41_REQ_FLAG_GRAMMAR;
+        auto p_plain = make_params(3), p_grammar = make_params(4);
+        uint32_t cached_plain = 0, cached_grammar = 0;
+        REQUIRE(ds41_engine_submit_ex(eng, &p_plain, prompt, 12, nullptr, &cached_plain) == DS41_OK);
+        REQUIRE(drain_request(eng, 3) == stock_ref_tokens);
+        REQUIRE(ds41_engine_submit_ex(eng, &p_grammar, prompt, 12, &grammar_opts, &cached_grammar) == DS41_OK);
+        REQUIRE(drain_request(eng, 4) == stock_ref_tokens);
+        REQUIRE(cached_plain == cached_grammar);
 
         // Prompt logprobs baseline
         REQUIRE(ds41_engine_prompt_logprobs_ex(

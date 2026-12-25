@@ -10,6 +10,7 @@
 
 #include "ds41_config.h"
 #include "ds41_decode_graph.hpp"
+#include "ds41_tp2_cold_shield.hpp"
 
 namespace ds41::p17g {
 
@@ -236,6 +237,7 @@ struct alignas(64) DecodeMetaSlab {
     uint64_t          sample_pos[kMaxM];
     float             sample_temps[kMaxM];
     ds41::runtime::LctxQueryGroups csa2_groups[ds41::runtime::kLctxMaxTiles]; // DS41_CSA2_SHARED_BIGM
+    alignas(64) ds41::cold_shield::Rows cold_shield; // DS41_TP2_COLD_SHIELD; the GPU lowers `live` during the pass
     alignas(64) int32_t batch_win_prev[kMaxM * ds41::kSwaWindow];
 };
 
@@ -250,6 +252,7 @@ static_assert(offsetof(DecodeMetaSlab, sample_seeds)   % 64u == 0u, "sample_seed
 static_assert(offsetof(DecodeMetaSlab, sample_pos)     % 64u == 0u, "sample_pos 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_temps)   % 64u == 0u, "sample_temps 64B align");
 static_assert(offsetof(DecodeMetaSlab, csa2_groups)    % 64u == 0u, "csa2_groups 64B align");
+static_assert(offsetof(DecodeMetaSlab, cold_shield)    % 64u == 0u, "cold_shield 64B align");
 static_assert(offsetof(DecodeMetaSlab, batch_win_prev) % 64u == 0u, "batch_win_prev 64B align");
 
 inline constexpr size_t decode_meta_slab_copy_bytes(int M, bool include_win_prev = true) noexcept {

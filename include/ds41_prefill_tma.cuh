@@ -1020,7 +1020,7 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
 
             #pragma unroll 1
             for (int slice_r = 0; slice_r < W; ++slice_r) {
-                const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 7;
+                const int k_steps_slice = W != 3 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 7;
                 const int k_slice_off = slice_r * K_slice;
                 const uint8_t* AS_sl = A_scale + static_cast<size_t>(slice_r) * a_sc_rank_stride;
                 const uint8_t* WS_sl = W_scale + slice_r * k_blocks_slice;
@@ -1073,7 +1073,7 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
 
             #pragma unroll 1
             for (int slice_r = 0; slice_r < W; ++slice_r) {
-                const int k_steps_slice = W == 4 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 7;
+                const int k_steps_slice = W != 3 ? k_steps_full : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 7;
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi)
                     #pragma unroll
@@ -1114,7 +1114,7 @@ __global__ __launch_bounds__(288, 1) void rt_tma_ws_wob_128x128_k128_s3_6mb_kern
                             tma_st_f2_el(&slot_base[(idx + 0) * 32], make_float2(d0[mi][ni], d1[mi][ni]), el);
                             tma_st_f2_el(&slot_base[(idx + 1) * 32], make_float2(d2[mi][ni], d3[mi][ni]), el);
                         }
-                } else if (slice_r == 1) {
+                } else if (W > 2 && slice_r == 1) {
                     #pragma unroll
                     for (int mi = 0; mi < 4; ++mi)
                         #pragma unroll
@@ -1255,7 +1255,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
     __syncthreads();
 
     const int k_steps_slice = K_slice >> 6;
-    const int total_k_steps = W == 4 ? k_steps_slice * 4 : w_cols_stride >> 6;
+    const int total_k_steps = W != 3 ? k_steps_slice * W : w_cols_stride >> 6;
     const int k_blocks_slice = K_slice >> 5;
     const int w_k_blocks = w_cols_stride >> 5;
     const uint64_t ef = tma_evict_first_pol();
@@ -1303,7 +1303,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
                 d0[mi][ni] = d1[mi][ni] = d2[mi][ni] = d3[mi][ni] = 0.0f;
 
         const int gks_base = slice_r * k_steps_slice;
-        const int k_steps_cur = W == 4 ? k_steps_slice : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
+        const int k_steps_cur = W != 3 ? k_steps_slice : tp::wob_slice_cols<W>(slice_r, K_slice, w_cols_stride) >> 6;
         #pragma unroll 1
         for (int lks = 0; lks < k_steps_cur; ++lks) {
             const int gks = gks_base + lks;
@@ -1337,7 +1337,7 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k64_s2_zerows_
                     *reinterpret_cast<float2*>(&sm.smS01[lr1][lc]) = make_float2(d2[mi][ni], d3[mi][ni]);
                 }
             }
-        } else if (slice_r == 1) {
+        } else if (W > 2 && slice_r == 1) {
             #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
                 const int lr0 = wm + mi * 16 + g, lr1 = lr0 + 8;
@@ -1503,9 +1503,9 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
     const int b_lane_r = ((lane >> 4) * 8) + (lane & 7), b_lane_c = (lane >> 3) & 1;
 
     const int k_steps_full = K_slice >> 7;
-    // Steps of slice `r`. At W = 4 every slice has the same length.
+    // Steps of slice `r`. At W == 2 or W == 4 every slice has the same length.
     auto slice_steps = [&](int r) -> int {
-        if constexpr (W == 4) return k_steps_full;
+        if constexpr (W != 3) return k_steps_full;
         else return tp::wob_slice_cols<W>(r, K_slice, w_cols_stride) >> 7;
     };
     const int k_blocks_slice = K_slice >> 5;
@@ -1591,16 +1591,18 @@ __global__ __launch_bounds__(256, 1) void rt_tma_256t_wob_128x128_k128_s2_regckp
     };
 
     run_slice(0, s01_0, s01_1, s01_2, s01_3);
-    run_slice(1, d0, d1, d2, d3);
-    #pragma unroll
-    for (int mi = 0; mi < 4; ++mi)
+    if constexpr (W > 2) {
+        run_slice(1, d0, d1, d2, d3);
         #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            s01_0[mi][ni] = __fadd_rn(s01_0[mi][ni], d0[mi][ni]);
-            s01_1[mi][ni] = __fadd_rn(s01_1[mi][ni], d1[mi][ni]);
-            s01_2[mi][ni] = __fadd_rn(s01_2[mi][ni], d2[mi][ni]);
-            s01_3[mi][ni] = __fadd_rn(s01_3[mi][ni], d3[mi][ni]);
-        }
+        for (int mi = 0; mi < 4; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                s01_0[mi][ni] = __fadd_rn(s01_0[mi][ni], d0[mi][ni]);
+                s01_1[mi][ni] = __fadd_rn(s01_1[mi][ni], d1[mi][ni]);
+                s01_2[mi][ni] = __fadd_rn(s01_2[mi][ni], d2[mi][ni]);
+                s01_3[mi][ni] = __fadd_rn(s01_3[mi][ni], d3[mi][ni]);
+            }
+    }
     if constexpr (W == 4) run_slice(2, p2_0, p2_1, p2_2, p2_3);
     else wob_clear_p2(p2_0, p2_1, p2_2, p2_3);
     run_slice(W - 1, d0, d1, d2, d3);
@@ -2015,6 +2017,15 @@ inline void init_prefill_tma_kernel_attributes() noexcept {
         rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<>,
         sizeof(SmemTmaWobZeroWS));
     ensure_dyn_smem_attr(
+        rt_tma_256t_wob_128x128_k128_s2_regckpt_kernel<2>,
+        sizeof(SmemTmaDense<128, 128, 128, 2>));
+    ensure_dyn_smem_attr(
+        rt_tma_ws_wob_128x128_k128_s3_6mb_kernel<2>,
+        sizeof(SmemTmaWsWob128x128x128_S3));
+    ensure_dyn_smem_attr(
+        rt_tma_256t_wob_128x128_k64_s2_zerows_kernel<2>,
+        sizeof(SmemTmaWobZeroWS));
+    ensure_dyn_smem_attr(
         rt_tma_256t_shared_w1w3_128x128_k128_s2_kernel,
         sizeof(SmemTmaSharedW1W3_128x128x128_S2));
 }
@@ -2095,8 +2106,9 @@ inline bool try_launch_wob_canon4_tma(
     int mode_override = -999
 ) {
     const int mode = (mode_override == -999) ? env_prefill_tma_mode() : mode_override;
-    const size_t k_tot = W == 4 ? static_cast<size_t>(K_slice) * 4u : static_cast<size_t>(w_cols_stride);
+    const size_t k_tot = W != 3 ? static_cast<size_t>(K_slice) * static_cast<size_t>(W) : static_cast<size_t>(w_cols_stride);
     if (W == 3 && (w_cols_stride <= 2 * K_slice || (w_cols_stride & 127) != 0 || (K_slice & 127) != 0)) return false;
+    if (W == 2 && (w_cols_stride != 2 * K_slice || (K_slice & 63) != 0)) return false;
     const bool is_contig = (a_row_stride == k_tot) && (a_rank_stride == static_cast<size_t>(K_slice)) &&
                            (static_cast<size_t>(w_cols_stride) == k_tot);
     if (!should_use_tma_for_shape(TmaShapeKind::WoBCanon4, mode, M, N, K_slice, is_contig)) return false;
@@ -2180,7 +2192,8 @@ inline bool try_launch_dense_fp32_tma(
     int w_row_off, int w_col_off, int w_cols_stride,
     int a_row_stride, int c_row_stride,
     bool c_evict_last, cudaStream_t stream,
-    int mode_override = -999
+    int mode_override = -999,
+    bool out_bf16 = false // rounds the same sums to BF16
 ) {
     const int mode = (mode_override == -999) ? env_prefill_tma_mode() : mode_override;
     const bool extra = ((w_row_off & 31) == 0) && ((w_col_off & 63) == 0) && ((a_row_stride & 63) == 0);
@@ -2192,7 +2205,8 @@ inline bool try_launch_dense_fp32_tma(
     if (!encode_tma_2d_u8_cached(tmapB, W_fp8, static_cast<uint64_t>(w_cols_stride), static_cast<uint64_t>(w_row_off+N), static_cast<uint64_t>(w_cols_stride), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
 
     constexpr size_t kSmem = sizeof(SmemTmaDense<128, 128, 64, 3>);
-    auto* kfn = rt_tma_256t_dense_kernel<128, 128, 64, 3, 2, false, false, false, false, false>;
+    auto* kfn = out_bf16 ? rt_tma_256t_dense_kernel<128, 128, 64, 3, 2, true, false, false, false, false>
+                         : rt_tma_256t_dense_kernel<128, 128, 64, 3, 2, false, false, false, false, false>;
     ensure_dyn_smem_attr(kfn, kSmem);
     const dim3 grid((N + 127) / 128, (M + 127) / 128);
     kfn<<<grid, 256, kSmem, stream>>>(

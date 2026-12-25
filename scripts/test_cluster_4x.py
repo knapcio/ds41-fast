@@ -21,6 +21,8 @@ EXAMPLE = HERE / "cluster.conf.example"
 START3 = HERE / "cluster_3x_start.sh"
 STOP3 = HERE / "cluster_3x_stop.sh"
 EXAMPLE3 = HERE / "cluster3.conf.example"
+EXAMPLE2 = HERE / "cluster2.conf.example"
+EXAMPLE1 = HERE / "cluster1.conf.example"
 # The newest release in the changelog. The launcher banner must name it.
 VERSION = re.search(r"^## (v[0-9.]+)", (HERE.parent / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)[1]
 
@@ -35,12 +37,23 @@ case "$script" in
   *'GEN_ID="$3"; BIN_IN'*)
     [ "$rank" != 1 ] || { echo "FAIL $host: no GPU"; exit 1; }
     echo "LAUNCHED rank=$rank gen=$6 pid=11 watchdog=12 log=x" ;;
-  *) printf '%s\n' "COMPACT ok" "ENGRAM $(cat "engram$rank" 2>/dev/null || echo "- unchecked(no-manifest)")" "MEM 99999" "PACK rank$rank.ds41" "SHA $zeros $zeros $zeros $zeros $zeros" ;;
+  *) if [ -f "warn$rank" ]; then echo "WARN $(cat "warn$rank")"; fi
+     printf '%s\n' "COMPACT ok" "ENGRAM $(cat "engram$rank" 2>/dev/null || echo "- unchecked(no-manifest)")" "MEM 99999" "PACK rank$rank.ds41" "SHA $zeros $zeros $zeros $zeros $zeros" ;;
 esac
 """
 
 # Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads.
+# With FAKE_PROC, awk reads the files of that directory instead of those in /proc.
 STUBS = {
+    "awk": """#!/bin/bash
+args=()
+for a in "$@"; do
+  case "$a" in /proc/*) [ -z "${FAKE_PROC:-}" ] || a="$FAKE_PROC/${a#/proc/}" ;; esac
+  args+=("$a")
+done
+exec /usr/bin/awk "${args[@]}"
+""",
+    "getconf": "#!/bin/sh\necho 4096\n",
     "flock": "#!/bin/sh\nexit 0\n",
     "setsid": "#!/bin/sh\nexit 1\n",
     "stat": """#!/usr/bin/env -S python3 -IS
@@ -115,11 +128,38 @@ class EngramShaTests(unittest.TestCase):
         result = subprocess.run(["bash", START], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nothing started", result.stderr)
+        self.warnings = re.findall(r"^rank \d .*?: WARN (.*)$", result.stderr, re.M)
         errors = {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
         self.assertEqual(sorted(errors), list(range(self.world)), result.stderr)
         # The memory floor comes after the Engram check: whoever reaches it has passed.
         return ({rank: text for rank, text in errors.items() if "hard floor" not in text},
                 sorted(name for name in log.read_text().split() if name.startswith("engram_")))
+
+    def test_watermark_boost_only_warns(self):
+        """Linux hides memory while a zone has a watermark boost. The pre-flight says so and goes on, whatever /proc holds."""
+        self.make_pack(3)
+        proc = self.work / "proc"
+        (proc / "sys/vm").mkdir(parents=True)
+        (proc / "meminfo").write_text("MemTotal: 127600812 kB\nMemAvailable: 104857600 kB\n")
+        zones = ("Node 0, zone      DMA\n  pages free     875426\n        boost    {}\n        min      1\n"
+                 "Node 0, zone   Normal\n  pages free     456827\n        boost    {}\n        min      123175\n"
+                 "      nr_free_pages 456827\n")
+        active, factor = "holds a watermark boost of {} MiB", "vm.watermark_boost_factor=15000: Linux can report"
+        for setting, zoneinfo, text in (
+                ("15000", zones.format(0, 111946), active.format(437)), ("0", zones.format(0, 111946), active.format(437)),
+                ("15000", zones.format(512, 512), active.format(4)), ("15000", zones.format(0, 0), factor),
+                ("0", zones.format(0, 0), None), ("15000", None, factor), (None, None, None), ("0", "", None),
+                ("", "boost\nboost x\n", None), ("-1 x", "boost -5\n", None)):
+            with self.subTest(setting=setting, zoneinfo=zoneinfo):
+                for name, content in (("sys/vm/watermark_boost_factor", setting), ("zoneinfo", zoneinfo)):
+                    (proc / name).unlink(missing_ok=True)
+                    if content is not None:
+                        (proc / name).write_text(content + "\n")
+                # start() checks that every rank then stops at the memory floor, which comes after the warning.
+                self.assertEqual(self.start(FAKE_PROC=str(proc), DS41_VERIFY_ENGRAM="0")[0], {})
+                self.assertEqual(len(self.warnings), 0 if text is None else 3, self.warnings)
+                if text is not None:
+                    self.assertIn(text, self.warnings[0])
 
     def test_verified_once_then_only_after_a_change(self):
         for world, indent in ((4, 2), (3, 2), (3, None)):
@@ -205,7 +245,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.18.0 TP4", out)
+            self.assertIn("v0.19.0 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -345,9 +385,9 @@ class LauncherTests(unittest.TestCase):
 
     def test_three_node_ring_rejects_bad_settings(self):
         for script in (START, STOP):
-            for args in (["--world-size", "2"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):
-                self.invoke(*args, script=script, reject="--world-size must be 3 or 4")
-            self.invoke("--world-size", script=script, reject="--world-size requires 3 or 4")
+            for args in (["--world-size", "0"], ["--world-size=5"], ["--world-size="], ["--world-size", "03"]):
+                self.invoke(*args, script=script, reject="--world-size must be 1, 2, 3, or 4")
+            self.invoke("--world-size", script=script, reject="--world-size requires 1, 2, 3, or 4")
             self.invoke("--world-size=4", "--world-size=3", script=script, reject="duplicate --world-size")
         four_hosts = "DS41_HOSTS=(a b c d)\n"
         for script in (START3, STOP3):
@@ -392,9 +432,15 @@ class LauncherTests(unittest.TestCase):
             for script in (START, STOP):
                 self.invoke(f"--world-size={7 - world}", script=script, config=hosts,
                             reject=f"exactly {7 - world} hosts (got {world})")
+        out2 = self.invoke(DS41_HOSTS="a b")
+        self.assertIn(f"{VERSION} TP2", out2)
+        self.assertEqual(out2.count("DS41_WORLD_SIZE=2 "), 2)
+        out1 = self.invoke(DS41_HOSTS="a")
+        self.assertIn(f"{VERSION} TP1", out1)
+        self.assertEqual(out1.count("DS41_WORLD_SIZE=1 "), 1)
         for script in (START, STOP):
-            for hosts in ("", "a", "a b", "a b c d e"):
-                self.invoke(script=script, DS41_HOSTS=hosts, reject="must list 3 or 4 hosts")
+            for hosts in ("", "a b c d e"):
+                self.invoke(script=script, DS41_HOSTS=hosts, reject="must list 1, 2, 3, or 4 hosts")
 
     def test_compat_wrappers(self):
         scripts = sorted(HERE.glob("cluster*.sh"))
@@ -418,7 +464,7 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(GEN.sub("GEN", run.stdout), GEN.sub("GEN", runs[0].stdout))
 
     def test_failed_launch_rolls_back_every_rank(self):
-        for world, start in ((4, START), (3, START), (4, START4), (3, START3)):
+        for world, start in ((4, START), (3, START), (2, START), (4, START4), (3, START3)):
             with self.subTest(start=start.name, world=world), tempfile.TemporaryDirectory() as work:
                 copy = Path(work) / "scripts"
                 shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns("__pycache__"))
@@ -438,6 +484,17 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn(f"stop: all {world} ranks stopped", result.stderr)
                 self.assertEqual(sorted((Path(work) / "stops").read_text().splitlines()),
                                  [f"{host} rank={rank} gen={gen}" for rank, host in enumerate(hosts)])
+
+    def test_preflight_warnings_do_not_stop_the_start(self):
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "fake-ssh").write_text(FAKE_SSH)
+            (Path(work) / "warn1").write_text("free memory & more: 100 % 'reported' $HOME\\n")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(DS41_SSH="bash fake-ssh", DS41_HOSTS="a b", DS41_PEERS="10.0.0.1:1,10.0.0.2:1")
+            result = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+            self.assertIn("launching 2 ranks", result.stdout, result.stderr)
+            self.assertEqual(re.findall(r"^.*WARNING: .*memory.*$", result.stderr, re.M),
+                             ["rank 1 (b): WARNING: free memory & more: 100 % 'reported' $HOME\\n"])
 
     def test_engram_exports_must_agree(self):
         good, other = "0x00000000000000aa ok(sha256)", "0x00000000000000bb ok(unchanged)"
@@ -466,6 +523,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_limits(self):
         self.invoke(DS41_PEERS="0.0.0.0:1,192.0.2.2:1,192.0.2.3:1,192.0.2.4:1", reject="DS41_PEERS")
+        for port, reject in ((65432, None), (65433, "ports up to 103 above it")): # other ranks may use any port
+            self.invoke(DS41_PEERS=f"10.0.0.1:{port},10.0.0.2:65535,10.0.0.3:1,10.0.0.4:1", reject=reject)
         self.invoke(DS41_ENGRAM_SAFETY_FLOOR_MIB="3071", reject="SAFETY_FLOOR_MIB")
         self.invoke(DS41_KV_TOKENS="1024", DS41_MAX_MODEL_LEN="1024")
         for key, upper in (("DS41_KV_TOKENS", 33554432), ("DS41_MAX_MODEL_LEN", 1048576)):
@@ -552,7 +611,7 @@ class LauncherTests(unittest.TestCase):
         #    PREFLIGHT_SCRIPT while preserving spaces as a single argument!
         start_src = START.read_text()
         self.assertIn(
-            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21',
+            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; ENGINE_FLOOR_MIB="${21}"; NENV="${22}"; shift 22',
             start_src,
         )
         self.assertIn('GLP_FILE="$(expand "$GLP_IN")"', start_src)
@@ -718,6 +777,21 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('[ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"', start_src)
         self.assertIn('LOW_STREAK=0', start_src)
         self.assertIn('if [ "$LOW_STREAK" -ge 3 ]; then', start_src)
+        # Both write to the end of the log, so the server cannot overwrite WATCHDOG_KILL.
+        self.assertIn('"$@" >>"$LOG" 2>&1 </dev/null 9>&- &', start_src)
+        self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
+
+    def test_engine_floor_above_watchdog_floor(self):
+        """One and two nodes: the engine stops growing 512 MiB above the floor of the watchdog. Others: same floor."""
+        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3072), ("a b c d", 3072)):
+            out = self.invoke(config=f"DS41_HOSTS=({hosts})\n")
+            self.assertEqual(out.count(f"DS41_MIN_FREE_MIB={engine} "), len(hosts.split()))
+            self.assertIn("MemAvailable>=3072 MiB", out)
+        out = self.invoke(config="DS41_HOSTS=(spark-01 spark-02)\nDS41_MIN_FREE_MIB=4096\n")
+        self.assertEqual(out.count("DS41_MIN_FREE_MIB=4608 "), 2)
+        start_src = START.read_text()
+        self.assertIn('"DS41_MIN_FREE_MIB=${ENGINE_FLOOR_MIB}"', start_src)
+        self.assertIn('"$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG"', start_src)
 
     def test_vision_default_on_and_flags(self):
         # Default: vision is ON (zero-copy across all 4 ranks)
@@ -810,7 +884,8 @@ class LauncherTests(unittest.TestCase):
                              ("v0.15.0", True), ("v0150", True),
                              ("v0.16.0", True), ("v0160", True),
                              ("v0.17.0", True), ("v0170", True),
-                             ("v0.18.0", False), ("v0180", False)):
+                             ("v0.18.0", True), ("v0180", True),
+                             ("v0.19.0", False), ("v0190", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -843,7 +918,7 @@ class LauncherTests(unittest.TestCase):
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.18.0 TP4", out)
+        self.assertIn("v0.19.0 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)
@@ -876,6 +951,198 @@ class LauncherTests(unittest.TestCase):
 
         stop_cfg_out = self.invoke(script=STOP, config=combined_cfg)
         self.assertEqual(stop_cfg_out.count("acquire "), 4)
+
+    def test_two_node_config_and_dry_run(self):
+        for config in ("DS41_HOSTS=(spark-01 spark-02)\n", EXAMPLE2.read_text()):
+            out = self.invoke("--port", "8200", config=config)
+            self.assertIn(f"{VERSION} TP2", out)
+            self.assertIn("2-node TP2", out)
+            self.assertNotIn("TP4", out)
+            self.assertNotIn("rank2", out)
+            self.assertIn("ranks 1..1 bind no HTTP port", out)
+            self.assertIn("across 2 ranks", out)
+            self.assertIn("rank<r>.experts.bin (DS41EXPB)", out)
+            self.assertEqual(out.count("--bind"), 1)
+            self.assertIn("--bind 127.0.0.1:8200", out)
+            self.assertEqual(out.count("--worker"), 1)
+            for text in ("--world-size 2 ", "DS41_WORLD_SIZE=2 ", "DS41_MAX_SLOTS=16 ",
+                         "DS41_KV_TOKENS=2097152 ", "DS41_MAX_MODEL_LEN=327680 ",
+                         "DS41_ENGRAM_CACHE_MIB=384 ", "DS41_ENGRAM_SAFETY_FLOOR_MIB=3072 ",
+                         "DS41_TP2_AVG_CAP=auto ", "DS41_TP2_CUDA_GRAPH=1 ",
+                         "DS41_PREFIX_MICRO_CONT=1 ", "DS41_Z2B_MXFP8=0 ",
+                         "MALLOC_ARENA_MAX=2 ", "MALLOC_MMAP_THRESHOLD_=131072 ",
+                         "DS41_PACK_DIR=~/models/ds41-pack-tp2 "):
+                self.assertEqual(out.count(text), 2, text)
+            self.assertNotIn("DS41_ENABLE_TP3", out)
+
+        # Quad-rail 400G verbs (4 devices) is accepted on TP=2; 1 or 3 devices are rejected.
+        quad = "rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3"
+        out_q = self.invoke("--world-size", "2", DS41_VERBS=quad)
+        self.assertEqual(out_q.count(f"--verbs {quad} "), 2)
+        for bad_verbs in ("rocep1s0f0:3", "a:3,b:3,c:3"):
+            self.invoke("--world-size=2", DS41_VERBS=bad_verbs, reject="two (200G dual-rail) or four (400G quad-rail)")
+
+        # TP=3 / TP=4-only settings must be rejected cleanly on TP=2.
+        self.invoke("--world-size=2", DS41_TP3_SWITCHED="1", reject="needs three nodes")
+        self.invoke("--world-size=2", config="DS41_ENV=(DS41_TRANSPORT=sparknet)\n", reject="4-node ring transport")
+
+        # cluster_stop.sh supports 2 nodes via --world-size=2 and cluster2.conf.example.
+        for args, cfg in ((["--world-size=2"], ""), ([], EXAMPLE2.read_text())):
+            out_stop = self.invoke(*args, script=STOP, config=cfg)
+            self.assertEqual(out_stop.count("acquire "), 2)
+            self.assertNotIn("rank2", out_stop)
+
+        # Live launch with RFC 5737 placeholders in cluster2.conf.example fails closed before SSH.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+        res = subprocess.run(["bash", START, "--config", EXAMPLE2], env={**env, "DS41_SSH": "false"},
+                             capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("RFC 5737", res.stderr)
+
+    def test_single_node_config_and_dry_run(self):
+        for config in ("DS41_HOSTS=(localhost)\n", EXAMPLE1.read_text()):
+            out = self.invoke("--port", "8201", config=config)
+            self.assertIn(f"{VERSION} TP1", out)
+            self.assertIn("1-node TP1", out)
+            self.assertNotIn("2-node TP2", out)
+            self.assertNotIn("rank1", out)
+            self.assertIn("single-node local", out)
+            self.assertIn("no RDMA peers/verbs", out)
+            self.assertIn("across 1 ranks", out)
+            self.assertIn("rank<r>.experts.bin (DS41EXPB)", out)
+            self.assertEqual(out.count("--bind"), 1)
+            self.assertIn("--bind 127.0.0.1:8201", out)
+            self.assertEqual(out.count("--worker"), 0)
+            self.assertNotIn("--peers", out)
+            self.assertNotIn("--verbs", out)
+            for text in ("--world-size 1 ", "DS41_WORLD_SIZE=1 ", "DS41_MAX_SLOTS=16 ",
+                         "DS41_KV_TOKENS=2097152 ", "DS41_MAX_MODEL_LEN=327680 ",
+                         "DS41_ENGRAM_CACHE_MIB=384 ", "DS41_ENGRAM_SAFETY_FLOOR_MIB=3072 ",
+                         "DS41_TP2_AVG_CAP=auto ", "DS41_TP2_CUDA_GRAPH=1 ",
+                         "DS41_PREFIX_MICRO_CONT=1 ", "DS41_Z2B_MXFP8=0 ",
+                         "MALLOC_ARENA_MAX=2 ", "MALLOC_MMAP_THRESHOLD_=131072 ",
+                         "DS41_PACK_DIR=~/models/ds41-pack-tp1 "):
+                self.assertEqual(out.count(text), 1, text)
+
+        # TP=3 / TP=4-only settings must still be rejected cleanly on TP=1.
+        self.invoke("--world-size=1", DS41_TP3_SWITCHED="1", reject="needs three nodes")
+        self.invoke("--world-size=1", config="DS41_ENV=(DS41_TRANSPORT=sparknet)\n", reject="4-node ring transport")
+
+        # cluster_stop.sh supports 1 node via --world-size=1 and cluster1.conf.example.
+        for args, cfg in ((["--world-size=1"], ""), ([], EXAMPLE1.read_text())):
+            out_stop = self.invoke(*args, script=STOP, config=cfg)
+            self.assertEqual(out_stop.count("acquire "), 1)
+            self.assertNotIn("rank1", out_stop)
+
+    def test_expert_pool_size_setting(self):
+        for world in ("1", "2"):
+            args = ("--world-size", world)
+            for value in ("auto", "1", "267", "384"):
+                out = self.invoke(*args, config=f"DS41_ENV=(DS41_TP2_AVG_CAP={value})\n")
+                self.assertEqual(out.count(f"DS41_TP2_AVG_CAP={value} "), int(world))
+                self.assertEqual(out.count("DS41_TP2_AVG_CAP="), int(world))
+            self.assertEqual(self.invoke(*args).count("DS41_TP2_AVG_CAP=auto "), int(world))
+            for bad in ("0", "385", "Auto", "-1", ""):
+                self.invoke(*args, config=f"DS41_ENV=(DS41_TP2_AVG_CAP={bad})\n", reject="must be auto or 1..384")
+
+    def test_single_node_local_preflight_without_ssh(self):
+        with tempfile.TemporaryDirectory() as work:
+            pack = Path(work)
+            (pack / "rank0.ds41").write_bytes(b"pack")
+            (pack / "rank0.experts.bin").write_bytes(b"DS41EXPB" + bytes(248))
+            for layer in (1, 14):
+                (pack / f"engram_L{layer}_rank0.bin").write_bytes(b"eng")
+            (pack / "engram_hash_meta_1214.bin").write_bytes(b"meta")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(
+                DS41_SSH="false",  # a call would fail: localhost must not go through SSH
+                DS41_HOSTS="localhost",
+                DS41_PACK_DIR=".",
+                DS41_PREBOOT_COMPACT="0",
+                DS41_SERVE_BIN="/bin/bash",
+                DS41_LIB="/bin/bash",
+            )
+            res_ok = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_ok.returncode, 0)
+            self.assertIn("pre-flight on 1 nodes", res_ok.stdout)
+            self.assertIn("missing pack manifest", res_ok.stderr)
+
+            (pack / "rank0.experts.bin").write_bytes(b"BADMAGIC" + bytes(248))
+            res_bad = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("invalid TP1 expert offload magic", res_bad.stderr)
+
+    def test_single_node_uses_ssh_unless_the_host_is_this_machine(self):
+        self_name = subprocess.run(["hostname", "-s"], capture_output=True, text=True, check=True).stdout.strip()
+        hosts = {"localhost": False, "127.0.0.1": False, self_name: False,
+                 "node0": True, "user@localhost": True, "10.0.0.1": True}
+        for host, over_ssh in hosts.items():
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as work:
+                calls = Path(work) / "calls"
+                # Records the target, then runs the script here, like a real node would.
+                (Path(work) / "fake-ssh").write_text('printf "%s\\n" "$1" >>calls\nexec bash -c "$2"\n')
+                env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+                env.update(DS41_SSH="bash fake-ssh", DS41_HOSTS=host, DS41_RUN_DIR=str(Path(work) / "run"),
+                           DS41_PACK_DIR=work, DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash")
+                for script, text in ((START, "missing TP1 pack"), (STOP, "rank 0 not running")):
+                    calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", script], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+                    self.assertIn(text, result.stdout + result.stderr)
+                    self.assertEqual(calls.read_text().split() if calls.exists() else [], [host] if over_ssh else [])
+                out = self.invoke(DS41_HOSTS=host)
+                self.assertIn("single-node over SSH" if over_ssh else "single-node local, no SSH", out)
+
+    def test_two_node_preflight_experts_bin_and_engram(self):
+        with tempfile.TemporaryDirectory() as work:
+            pack = Path(work)
+            (pack / "fake-ssh").write_text('exec bash -c "$2"\n')
+            for rank in range(2):
+                (pack / f"rank{rank}.ds41").write_bytes(b"pack")
+                (pack / f"rank{rank}.experts.bin").write_bytes(b"DS41EXPB" + bytes(248))
+                for layer in (1, 14):
+                    (pack / f"engram_L{layer}_rank{rank}.bin").write_bytes(b"eng")
+            (pack / "engram_hash_meta_1214.bin").write_bytes(b"meta")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(
+                DS41_SSH="bash fake-ssh",
+                DS41_HOSTS="node0 node1",
+                DS41_PEERS="10.0.0.1:29610,10.0.0.2:29610",
+                DS41_PACK_DIR=".",
+                DS41_PREBOOT_COMPACT="0",
+                DS41_SERVE_BIN="/bin/bash",
+                DS41_LIB="/bin/bash",
+            )
+            # 1. Valid DS41EXPB + Engram passes straight through to missing pack manifest.
+            res_ok = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_ok.returncode, 0)
+            self.assertIn("pre-flight on 2 nodes", res_ok.stdout)
+            self.assertEqual(res_ok.stderr.count("missing pack manifest"), 2, res_ok.stderr)
+
+            # 2. Corrupt experts.bin magic on rank 1 fails closed.
+            (pack / "rank1.experts.bin").write_bytes(b"DS41EXP1" + bytes(248))
+            res_magic = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_magic.returncode, 0)
+            self.assertEqual(res_magic.stderr.count("invalid TP2 expert offload magic"), 1, res_magic.stderr)
+
+            # 3. Empty experts.bin on rank 0 fails closed.
+            (pack / "rank1.experts.bin").write_bytes(b"DS41EXPB" + bytes(248))
+            (pack / "rank0.experts.bin").write_bytes(b"")
+            res_empty = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_empty.returncode, 0)
+            self.assertEqual(res_empty.stderr.count("missing or empty TP2 expert offload file"), 1, res_empty.stderr)
+
+            # 4. Missing experts.bin on rank 0 fails closed.
+            (pack / "rank0.experts.bin").unlink()
+            res_miss = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_miss.returncode, 0)
+            self.assertEqual(res_miss.stderr.count("missing or empty TP2 expert offload file"), 1, res_miss.stderr)
+
+            # 5. Missing Engram L14 table on rank 1 fails closed once experts.bin is restored.
+            (pack / "rank0.experts.bin").write_bytes(b"DS41EXPB" + bytes(248))
+            (pack / "engram_L14_rank1.bin").unlink()
+            res_eng = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res_eng.returncode, 0)
+            self.assertEqual(res_eng.stderr.count("missing or empty Engram table"), 1, res_eng.stderr)
 
 
 if __name__ == "__main__":

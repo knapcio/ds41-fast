@@ -1,5 +1,82 @@
 # Changelog
 
+## v0.19.0 — 2026-12-25
+
+Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The model is larger than their memory, so the most used experts stay in RAM and the engine reads the others from the SSD. The weights are the original ones. Two Sparks need one QSFP cable and no switch, one Spark needs no network.
+
+### Results (v0.19.0)
+
+One and two Sparks, default settings, CUDA 13.5.79 build, vision on, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s.
+
+| Test | Two Sparks | One Spark |
+| :--- | ---: | ---: |
+| `speedbench` quick, one stream (geomean) | **51.8** | **19.4** |
+| Code / prose / structured text | 55.8 / 46.5 / 58.0 | 19.8 / 19.2 / 21.4 |
+| `sparkDash`, 8 streams | 110.1 | 30.4 |
+| `sparkDash`, cold prefill 32K / 128K | 8,586 / 9,256 | 4,732 / 5,279 |
+| Quality tasks, 2-hop needles | 11 of 12, 24 of 24 | 11 of 12, 24 of 24 |
+
+All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
+
+**Three Sparks** were not measured in this version. The new defaults are only for one and two Sparks, but the fixes apply to three as well. The six GPU tests for three nodes pass, each run on one Spark. The [results for three Sparks](docs/tp3.md#benchmarks) are from v0.16.0.
+
+### New (v0.19.0)
+
+- **One to four Sparks with one launcher:** the number of `DS41_HOSTS` selects the topology, and a single local Spark starts without SSH. Start with [TP=1](docs/tp1.md) or [TP=2](docs/tp2.md).
+- **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`):** in a load test the longest pause fell from 13.6 to 3.7&nbsp;s. In other tests of this version it was up to 4.6&nbsp;s. New prompts wait longer in return; `0` turns it off.
+- **Shared beginnings (one and two Sparks, opt-in, `DS41_PREFIX_SPLIT=1`):** new conversations reuse the system prompt and tools of an earlier one. This helps one conversation after the other, but several that start together can get slower.
+- **Quicker first answers (one Spark, `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1`):** experts of short prompts stay in RAM, and a pause is used to read those that the next conversation will probably need. A new prompt of 28 tokens has its first token after 0.9 instead of 1.4&nbsp;s.
+- **Memory set aside at the start (one and two Sparks, `DS41_TP2_HOLD_MIB=1024`):** images and long prompts wait less when free memory is cut into small pieces.
+- **Vision on demand (one and two Sparks, `DS41_TP2_VISION_OFFLOAD=1`):** the vision weights are loaded when an image arrives and leave after 60&nbsp;s.
+- **Tools:** `scripts/fleet-doctor.py` checks a Spark and its pack, `scripts/memguard.sh` watches the memory without the launcher.
+
+### Faster (v0.19.0)
+
+Measured at 2,200&nbsp;MHz in one to four starts per setting, each change alone, so do not add them up. All are on, and none of them changes the output. [Tables, details and smaller changes](docs/one-and-two-sparks-details.md).
+
+**One and two Sparks**
+
+- **Fewer reads from the SSD (`DS41_TP2_EVICTION=corouted-next`, `DS41_TP2_CAP_PROFILE=routed`):** the engine learns which experts come next and keeps those. A decode step on two Sparks misses 6.7% fewer.
+- **More experts in RAM (`DS41_TP2_WS_LOAN=1`, `DS41_SCRATCH_FIT=1`, `DS41_DSPARK_HEAD_BF16_REFINE=1`):** they use idle buffers, and the draft model shares the LM head of the main model.
+- **Faster decode steps (`DS41_TP2_DECODE_STREAM=1`):** prose on two Sparks went from 41.9 to 46.2&nbsp;tok/s.
+- **Less waiting (`DS41_TP2_PROMO_STREAM=1`, `DS41_TP2_COLD_BESIDE=1`):** the model runs on while missing experts are copied. This made 4 and 8 chats on two Sparks about 1.5% faster.
+- **Better draft length (`DS41_STREAM_PRICES=1`):** it follows measured step times. Prose got about 1.5% faster, code on two Sparks up to 1.8% slower.
+- **Prompts (`DS41_PREFILL_STREAM=1`):** the SSD keeps reading while the GPU computes. Prompts of 15K to 18K tokens have their first token after 3.7 instead of 5.3&nbsp;s on two Sparks.
+
+**Two Sparks**
+
+- **Long prompts (`DS41_TP2_PREFILL_ONE_W2=1`, `DS41_ENC_CQSP64=1`, `DS41_CED_TAIL_ROWS=7`, `DS41_PREFILL_EVEN_ROWS=10240`):** fewer passes, and less data on the cable. The first switch brought the first token of 32K new tokens 4% earlier.
+- **8 chats at once (`DS41_TP2_PREFILL_BANK_SLOTS=48`):** 152.9 instead of 129.9&nbsp;tok/s, for a little less memory for experts.
+- **Weights loaded ahead (`DS41_ATTN_L2PF_MB=12`):** prose with one chat got 1.7% faster.
+- **Longer copies (`DS41_C1_PLD_MAX_K=8`):** an answer that repeats a source file with small changes went from 88.5 to 102.7&nbsp;tok/s.
+
+**One Spark**
+
+- **Long prompts (`DS41_TP1_LAYER_MAJOR=1`, `DS41_PREFILL_JOIN_CHUNKS=1`, `DS41_PREFILL_COPY_COLD=1`):** up to four chunks share their reads. The first switch alone took 31K tokens of text from 1,259 to 1,561&nbsp;tok/s.
+- **Several long prompts (`DS41_PREFILL_SHARED=4`):** they share their reads too. The last of four 16K prompts has its first token after 34.8 instead of 50.9&nbsp;s.
+- **Short follow-up messages (`DS41_PREFIX_MICRO_CONT=1`):** first token after 2.0 to 4.8 instead of about 7&nbsp;s.
+- **No reuse that costs time (`DS41_PREFIX_PASS_COST=1`):** a cached beginning is used only if that is faster.
+- **Draft model partly on the SSD (`DS41_TP1_DSPARK_EXPERT_CACHE=50`):** the freed memory holds more experts of the main model. Prose decodes 1.4% and code 2.7% faster.
+
+### Fixed (any number of Sparks)
+
+[The long version](docs/one-and-two-sparks-details.md#fixes-in-detail).
+
+- **Wrong prompt `logprobs` from 129 to 192 tokens** ([#63](https://github.com/knapcio/ds41-fast/issues/63), reported by `@FedotCompot`). Generated answers were not affected.
+- **Pauses while decoding when `DS41_PEERS` is a Wi-Fi network:** the memory check now goes over the cables.
+- **Memory that arrives too slowly:** the server tries twice. If the request still does not fit, only that one gets HTTP 503, and the server goes on.
+- **A request with damaged numbers** also drops the cached prompts that share its memory.
+- **Cluster start, prompt text and clearer logs** (found and reported by Christopher Owen, `@christopherowen`): foreign connections no longer block a start, packs with different weights are refused, and numbers and tools are written exactly as DeepSeek's encoder writes them.
+- **`/v1/messages`** drops the request of a client that has left. The server now appends to its log.
+- **Tool markup in answers without tools:** if the model writes a tool call although the request has no tools, the raw markup no longer appears in the reply ([#62](https://github.com/knapcio/ds41-fast/pull/62) by Martin Monperrus, `@monperrus`).
+- **[#61](https://github.com/knapcio/ds41-fast/issues/61)** (reported by `@zhengzhanpeng`): cause not found yet; the logs now name the first fault.
+
+### Upgrade (v0.19.0)
+
+- Packs for three and four Sparks stay valid. One and two Sparks each need [their own pack](docs/running.md#upgrading-from-an-earlier-version).
+- The startup protocol goes from 21 to **22**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+- [Known limits](docs/one-and-two-sparks-details.md#known-limits)
+
 ## v0.18.0 — 2026-12-23
 
 Promotes five Wave-9 switchless-ring performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), raising **TP=4 Switchless Ring** to **SparkIndex 2.3 = `95.5` (`#1 Unchanged` / `#2 Overall`, `194.77 tok/s` structured `#1 Overall`, `0` `packet_seq_err`, no switch)**. Adds simultaneous stock + Weightless GLP dual-model serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves all 20+ open formal-verification audit issues `#14–#34`.

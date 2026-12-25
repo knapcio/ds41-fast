@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# cluster_start.sh — pre-flight, launch and health-check a ds41-fast cluster of 3 or 4 Sparks over SSH.
+# cluster_start.sh — pre-flight, launch and health-check ds41-fast on 1, 2, 3, or 4 Sparks over SSH.
 #
 # Usage:
 #   scripts/cluster_start.sh [options]
 #
-# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3 (experimental).
+# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3 (experimental), 2 hosts = TP=2, 1 host = TP=1.
+# A single host that is this machine (localhost, 127.0.0.1 or its `hostname -s`) runs without SSH.
 #
 # Options:
 #   --config FILE         Read DS41_* settings from FILE (parsed line by line, never executed).
-#   --world-size N        3 or 4. Default: the number of DS41_HOSTS, or 4 if none are set. Must match them.
+#   --world-size N        1, 2, 3, or 4. Default: the number of DS41_HOSTS, or 4 if none are set. Must match them.
 #   --tokenizer FILE      Tokenizer JSON path on each node (default: <DS41_PACK_DIR>/tokenizer.json; same SHA-256 on all ranks).
 #   --glp FILE            Opt-in Weightless GLP GGUF v3 file path on each node (same SHA-256 on all ranks; default: off).
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
@@ -23,7 +24,7 @@
 #   -h, --help            Show this help text.
 #
 # Environment / --config variables (defaults are RFC 5737 documentation placeholders — override them):
-#   DS41_HOSTS            3 or 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
+#   DS41_HOSTS            1 to 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
 #   DS41_PEERS            One IPv4:port per rank, in the same order. RoCE addresses behind a switch,
 #                         management-LAN addresses on direct cables (docs/tp4.md, docs/tp3.md, docs/switchless-ring.md)
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
@@ -34,7 +35,7 @@
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
-#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3)
+#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3, TP=2: ds41-pack-tp2)
 #   DS41_PACK_MANIFEST    Pack manifest, same on all ranks      (default: <DS41_PACK_DIR>/pack_manifest.json)
 #   DS41_TOKENIZER        Tokenizer JSON, same on all ranks     (default: <DS41_PACK_DIR>/tokenizer.json)
 #   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
@@ -45,7 +46,8 @@
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
-#   DS41_MIN_FREE_MIB     Preflight MemAvailable floor in MiB (>= 3072, default 3072)
+#   DS41_MIN_FREE_MIB     MemAvailable floor in MiB (>= 3072, default 3072): preflight refuses to start below it and the
+#                         watchdog stops a server that stays below it. With 1 or 2 nodes the engine keeps 512 MiB more.
 #   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096)
 #   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
@@ -71,7 +73,7 @@
 
 set -euo pipefail
 
-VERSION="v0.18.0"
+VERSION="v0.19.0"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -109,7 +111,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$SEEN_CLI_WORLD_SIZE" == 0 ]] || die "duplicate --world-size option"
       SEEN_CLI_WORLD_SIZE=1
       if [[ "$1" == *=* ]]; then WORLD_SIZE="${1#*=}"; shift
-      else [[ $# -ge 2 ]] || die "--world-size requires 3 or 4"; WORLD_SIZE="$2"; shift 2; fi ;;
+      else [[ $# -ge 2 ]] || die "--world-size requires 1, 2, 3, or 4"; WORLD_SIZE="$2"; shift 2; fi ;;
     --config)      [[ $# -ge 2 ]] || die "--config requires a file"; CONFIG_FILE="$2"; shift 2 ;;
     --config=*)    CONFIG_FILE="${1#*=}"; shift ;;
     --tokenizer)   [[ $# -ge 2 ]] || die "--tokenizer requires a file path"; CLI_TOKENIZER="$2"; shift 2 ;;
@@ -178,6 +180,8 @@ done
 if [[ -n "$CONFIG_FILE" ]]; then load_config "$CONFIG_FILE"; fi
 resolve_world_size
 LAST_RANK=$((WORLD_SIZE - 1))
+# One and two ranks keep only part of the routed experts in RAM and read the rest from rank<r>.experts.bin.
+nvme_offload_world() { [[ "$WORLD_SIZE" == 1 || "$WORLD_SIZE" == 2 ]]; }
 
 # ---------------------------------------------------------------------------------------------------------
 # Defaults & CLI overrides (RFC 5737 placeholders: 198.51.100.11..14 and 192.0.2.1..4)
@@ -185,8 +189,11 @@ LAST_RANK=$((WORLD_SIZE - 1))
 DEF_PEERS="198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610"
 DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611"
 DEF_VERBS="rocep1s0f0:3,roceP2p1s0f0:3"
+DEF_MAX_SLOTS=64
 DEF_KV_TOKENS=20971520
+DEF_MAX_MODEL_LEN=1048576
 DEF_ENGRAM_CACHE_MIB=8192
+DEF_ENGRAM_SAFETY_FLOOR_MIB=4096
 DS41_TP3_SWITCHED="${DS41_TP3_SWITCHED:-0}"
 if [[ "$WORLD_SIZE" == 3 ]]; then
   # Direct cables: port 0 goes to the next rank, port 1 to the previous one. Behind a switch port 0 serves both.
@@ -197,6 +204,24 @@ if [[ "$WORLD_SIZE" == 3 ]]; then
   [[ "$DS41_TP3_SWITCHED" == 1 ]] || DEF_VERBS="${DEF_VERBS},rocep1s0f1:3,roceP2p1s0f1:3"
   DEF_KV_TOKENS=8388608
   DEF_ENGRAM_CACHE_MIB=2048
+elif nvme_offload_world; then
+  # Compact defaults: 16 slots (full C8 concurrency), 320K ctx (>= 256K + output reserve),
+  # 384 MiB 4-way Engram cache + 3072 MiB reserve floor for safe 128 GiB GB10 boot (~4.7-5.3 GiB free).
+  if [[ "$WORLD_SIZE" == 2 ]]; then
+    # Direct 200G dual-rail QSFP DAC (port 0 <-> port 0) or optional 400G quad-rail (port 0 + port 1).
+    DEF_PEERS="198.51.100.11:29610,198.51.100.12:29610"
+    DEF_PEERS_RAIL1="192.0.2.1:29611,192.0.2.2:29611"
+  else
+    # One rank has no peers and uses no RDMA device.
+    DEF_PEERS=""
+    DEF_PEERS_RAIL1=""
+    DEF_VERBS=""
+  fi
+  DEF_MAX_SLOTS=16
+  DEF_KV_TOKENS=2097152
+  DEF_MAX_MODEL_LEN=327680
+  DEF_ENGRAM_CACHE_MIB=384
+  DEF_ENGRAM_SAFETY_FLOOR_MIB=3072
 fi
 DS41_PEERS="${DS41_PEERS:-$DEF_PEERS}"
 DS41_PEERS_RAIL1="${DS41_PEERS_RAIL1:-$DEF_PEERS_RAIL1}"
@@ -222,11 +247,11 @@ if [[ -n "$DS41_GLP_MODEL_NAME" ]]; then
   DS41_GLP_DUAL_MODEL=1
 fi
 
-DS41_MAX_SLOTS="${DS41_MAX_SLOTS:-64}"
+DS41_MAX_SLOTS="${DS41_MAX_SLOTS:-$DEF_MAX_SLOTS}"
 [[ -n "$CLI_MAX_SLOTS" ]] && DS41_MAX_SLOTS="$CLI_MAX_SLOTS"
 
 DS41_KV_TOKENS="${DS41_KV_TOKENS-$DEF_KV_TOKENS}"
-DS41_MAX_MODEL_LEN="${DS41_MAX_MODEL_LEN-1048576}"
+DS41_MAX_MODEL_LEN="${DS41_MAX_MODEL_LEN-$DEF_MAX_MODEL_LEN}"
 
 DS41_PORT="${DS41_PORT:-8199}"
 [[ -n "$CLI_PORT" ]] && DS41_PORT="$CLI_PORT"
@@ -240,6 +265,9 @@ if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
 fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
+# One and two nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
+ENGINE_FLOOR_MARGIN_MIB=0
+if nvme_offload_world; then ENGINE_FLOOR_MARGIN_MIB=512; fi
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
 DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0
@@ -276,8 +304,19 @@ env_default DS41_C1_TREE_COST_V2=1
 env_default DS41_C1_DUAL_CONF_CUTOFF=1
 env_default DS41_GRAPH_NODE_PRIO=0
 env_default "DS41_KV_PACKED_ONLY=${DS41_KV_PACKED_ONLY:-1}"
-env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-4096}"
+env_default "DS41_ENGRAM_SAFETY_FLOOR_MIB=${DS41_ENGRAM_SAFETY_FLOOR_MIB:-$DEF_ENGRAM_SAFETY_FLOOR_MIB}"
 if [[ "$WORLD_SIZE" == 3 ]]; then env_default DS41_ENABLE_TP3=1; fi # the engine refuses 3 ranks without it
+if nvme_offload_world; then
+  # Resident experts per layer: sized from the RAM that is free at boot. A fixed number that does not fit stops the
+  # start, and the engine alone would plan one (NvmeOffloadSpec::default_avg_cap). DS41_TP2_* names apply to both
+  # rank counts.
+  env_default DS41_TP2_AVG_CAP=auto
+  env_default DS41_TP2_CUDA_GRAPH=1
+  env_default DS41_PREFIX_MICRO_CONT=1
+  env_default DS41_Z2B_MXFP8=0
+  env_default MALLOC_ARENA_MAX=2
+  env_default MALLOC_MMAP_THRESHOLD_=131072
+fi
 if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then env_default DS41_TP3_SWITCHED=1; fi
 
 # ---------------------------------------------------------------------------------------------------------
@@ -320,24 +359,31 @@ validate_config() {
   [[ "$DS41_TP3_SWITCHED" =~ ^[01]$ ]] || die "DS41_TP3_SWITCHED must be 0 or 1 (got '$DS41_TP3_SWITCHED')"
   [[ "$WORLD_SIZE" == 3 || "$DS41_TP3_SWITCHED" == 0 ]] || die "DS41_TP3_SWITCHED=1 needs three nodes, but this start has $WORLD_SIZE (DS41_HOSTS or --world-size)"
   validate_hosts_and_ssh
-  validate_peer_list DS41_PEERS "${PEER_LIST[@]}"
-  if [[ "$DRY_RUN" == 0 ]]; then
-    local addr_kind="RoCE IPv4"
-    [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]] && addr_kind="management-LAN IPv4"
-    for i in $RANKS; do
-      p="${PEER_LIST[$i]}"
-      if is_rfc5737_ip "${p%:*}"; then
-        die "DS41_PEERS entry $i uses RFC 5737 documentation IP '${p%:*}'; set real ${addr_kind} addresses in cluster.conf or DS41_PEERS before launching"
-      fi
-    done
-  fi
-  validate_peer_list DS41_PEERS_RAIL1 "${PEER_LIST_R1[@]}"
-  if [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]]; then
-    [[ "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
-      || die "DS41_VERBS must be exactly four <ib_dev>:<gid_idx> pairs with 3 ranks: two for the cable to the next rank, two for the previous one; behind a switch set DS41_TP3_SWITCHED=1 (got '$DS41_VERBS')"
-  else
-    [[ "$DS41_VERBS" =~ ^[A-Za-z0-9_]+:[0-9]+,[A-Za-z0-9_]+:[0-9]+$ ]] \
-      || die "DS41_VERBS must be exactly two <ib_dev>:<gid_idx> pairs (got '$DS41_VERBS')"
+  if [[ "$WORLD_SIZE" != 1 ]]; then
+    validate_peer_list DS41_PEERS "${PEER_LIST[@]}"
+    (( 10#${PEER_LIST[0]##*:} <= 65435 - (WORLD_SIZE - 1) )) \
+      || die "DS41_PEERS: the port of rank 0 is too high, ports up to $((100 + WORLD_SIZE - 1)) above it are used"
+    if [[ "$DRY_RUN" == 0 ]]; then
+      local addr_kind="RoCE IPv4"
+      [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]] && addr_kind="management-LAN IPv4"
+      for i in $RANKS; do
+        p="${PEER_LIST[$i]}"
+        if is_rfc5737_ip "${p%:*}"; then
+          die "DS41_PEERS entry $i uses RFC 5737 documentation IP '${p%:*}'; set real ${addr_kind} addresses in cluster.conf or DS41_PEERS before launching"
+        fi
+      done
+    fi
+    validate_peer_list DS41_PEERS_RAIL1 "${PEER_LIST_R1[@]}"
+    if [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]]; then
+      [[ "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
+        || die "DS41_VERBS must be exactly four <ib_dev>:<gid_idx> pairs with 3 ranks: two for the cable to the next rank, two for the previous one; behind a switch set DS41_TP3_SWITCHED=1 (got '$DS41_VERBS')"
+    elif [[ "$WORLD_SIZE" == 2 ]]; then
+      [[ "$DS41_VERBS" =~ ^[A-Za-z0-9_]+:[0-9]+,[A-Za-z0-9_]+:[0-9]+$ || "$DS41_VERBS" =~ ^([A-Za-z0-9_]+:[0-9]+,){3}[A-Za-z0-9_]+:[0-9]+$ ]] \
+        || die "DS41_VERBS must be two (200G dual-rail) or four (400G quad-rail) <ib_dev>:<gid_idx> pairs with 2 ranks (got '$DS41_VERBS')"
+    else
+      [[ "$DS41_VERBS" =~ ^[A-Za-z0-9_]+:[0-9]+,[A-Za-z0-9_]+:[0-9]+$ ]] \
+        || die "DS41_VERBS must be exactly two <ib_dev>:<gid_idx> pairs (got '$DS41_VERBS')"
+    fi
   fi
   valid_port "$DS41_PORT" || die "DS41_PORT must be 1..65535 (got '$DS41_PORT')"
   for n in DS41_MAX_SLOTS DS41_KV_TOKENS DS41_MAX_MODEL_LEN DS41_MIN_FREE_MIB DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT; do
@@ -395,12 +441,12 @@ validate_config() {
     case "$p" in
       DS41_ENABLE_TP3=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "DS41_ENABLE_TP3 must be 0 or 1"
-        [[ "$WORLD_SIZE" == 4 || "$p" == DS41_ENABLE_TP3=1 ]] || die "the engine refuses 3 ranks with DS41_ENABLE_TP3=0" ;;
+        [[ "$WORLD_SIZE" != 3 || "$p" == DS41_ENABLE_TP3=1 ]] || die "the engine refuses 3 ranks with DS41_ENABLE_TP3=0" ;;
       DS41_TP3_SWITCHED=*)
         [[ "$p" == "DS41_TP3_SWITCHED=$DS41_TP3_SWITCHED" && "$DS41_TP3_SWITCHED" == 1 ]] \
           || die "DS41_ENV cannot override launcher setting DS41_TP3_SWITCHED; set it on its own line or in the environment" ;;
       DS41_SPARKNET_MAP=?*|DS41_TRANSPORT=sparknet)
-        [[ "$WORLD_SIZE" == 4 ]] || die "${p%%=*} selects the 4-node ring transport; remove it from DS41_ENV for 3 ranks" ;;
+        [[ "$WORLD_SIZE" == 4 ]] || die "${p%%=*} selects the 4-node ring transport; remove it from DS41_ENV for ${WORLD_SIZE} ranks" ;;
       DS41_GLP_FUSED=*|DS41_GLP_FUSED_FFN=*|DS41_GLP_FUSED_AG=*) ;;
       DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha / --glp-dual-model / --glp-model-name" ;;
       DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --no-vision / --vision-pack" ;;
@@ -412,7 +458,10 @@ validate_config() {
       DS41_ENGRAM_CACHE_MIB=*)
         [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} <= 24576 )); } \
           || die "DS41_ENGRAM_CACHE_MIB must be auto or 0..24576" ;;
-      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*)
+      DS41_TP2_AVG_CAP=*) # the engine reads any other text as its own fixed default
+        [[ "${p#*=}" == auto ]] || { valid_uint "${p#*=}" && (( ${p#*=} >= 1 && ${p#*=} <= 384 )); } \
+          || die "DS41_TP2_AVG_CAP must be auto or 1..384" ;;
+      DS41_KV_PACKED_ONLY=*|DS41_BATCH_INVARIANT_EXACT=*|DS41_CDFP16_RS=*|DS41_W2_DIRECT_MR_CDFP16=*|DS41_SPEC_MEM=*|DS41_WPR_NO_STALE_PROMO=*|DS41_C1_DUAL_CONF_CUTOFF=*|DS41_C1_C2T_CALIB=*|DS41_DSPARK_GUMBEL_1AG=*|DS41_DSPARK_K7_PROTECT_MASK=*|DS41_DSPARK_BLK_BY_CHATS=*|DS41_DSPARK_C8_ADAPT_BLK=*|DS41_DSPARK_C2_ADAPT_K7=*|DS41_C1_OPT_TREE=*|DS41_W4_PRUNE_STATS=*|DS41_PREFILL_SWA_BOUNDARY_AG=*|DS41_KV_VMM=*|DS41_CONC_UNIFY=*|DS41_PREFILL_SLICE_ADAPTIVE=*|DS41_C1_TREE_COST_V2=*|DS41_GRAPH_NODE_PRIO=*|DS41_LMHEAD_G16=*|DS41_L2PF_W1_WQB_TAIL=*|DS41_RING_WAIT_L2PF_AFTER_R1=*|DS41_RING4_SPARSE_SWA=*|DS41_PREFILL_W1W3_PIPE=*|DS41_PREFILL_W1W3_PIPE_SINGLE=*|DS41_DSPARK_PREP_FAST=*|DS41_DSPARK_HEAD_G16=*|DS41_Z2B_MXFP8=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "${p%%=*} must be 0 or 1" ;;
       DS41_RING4_BF16_AG_MIN_BYTES=*)
         valid_uint "${p#*=}" && (( ${p#*=} <= 16777216 )) \
@@ -511,7 +560,9 @@ mode_summary() {
     vis_str=" | vision=off"
   fi
   if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3 nodes behind a switch"
-  elif [[ "$WORLD_SIZE" == 3 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node ring"; fi
+  elif [[ "$WORLD_SIZE" == 3 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node ring"
+  elif [[ "$WORLD_SIZE" == 2 ]]; then vis_str="${vis_str} | 2-node TP2"
+  elif [[ "$WORLD_SIZE" == 1 ]]; then vis_str="${vis_str} | 1-node TP1"; fi
   printf 'ds41-fast %s TP%d | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
     "$VERSION" "$WORLD_SIZE" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
@@ -523,17 +574,20 @@ warn_legacy_config() {
   if [[ "$lib_lc" == *cuda130* || "$lib_lc" == *cu130* || "$cuda_dir_lc" == *cuda-13.0* || "$cuda_dir_lc" == *cuda130* ]]; then
     echo "WARNING: CUDA 13.0 compatibility build/runtime detected (${DS41_LIB}). Prefill and decode are slower than CUDA 13.5 on GB10; upgrade to CUDA 13.5 and libds41_fast-${VERSION}-sm121a-cuda135.so for full speed." >&2
   fi
-  local old_bins=() p base
+  local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip trailing transport-library tag (e.g. -sparknet-v080) before checking ds41-fast version.
-    local base_nov="${base%-sparknet-v[0-9]*}"
-    if [[ "$base_nov" =~ (v0\.[6-9]|v0\.1[0-7]|v0[6-9]0|v01[0-7]) ]]; then
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.18 check.
+    check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-8]|v0[6-9]0|v01[0-8]) ]]; then
       old_bins+=("$base")
     fi
   done
   if (( ${#old_bins[@]} > 0 )); then
     echo "WARNING: cluster.conf points to an older ds41-fast binary (${old_bins[*]}); update both ds41-serve and libds41_fast.so to ${VERSION} on all ${WORLD_SIZE} nodes." >&2
+  fi
+  if nvme_offload_world && (( DS41_MAX_MODEL_LEN < 327680 )); then
+    echo "WARNING: TP=${WORLD_SIZE} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} is below 327680 (320K); 256K prompts with output reserve may be rejected unless ctx >= 320K." >&2
   fi
   local disabled=() entry
   for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
@@ -560,12 +614,25 @@ warn_legacy_config
 if [[ "$DRY_RUN" == 1 ]]; then
   echo "dry run: nothing executed. Mode: $(mode_summary)"
   echo "launch generation: ${LAUNCH_GEN_ID} (per-rank flock: ${DS41_RUN_DIR}/rank<r>.lock)"
-  echo "rank 0 HTTP bind: http://${HTTP_BIND_HOST}:${DS41_PORT} (loopback only; ranks 1..${LAST_RANK} bind no HTTP port)"
-  echo "peers: ${DS41_PEERS} | verbs=${DS41_VERBS}"
+  if [[ "$WORLD_SIZE" == 1 ]]; then
+    exec_str="single-node over SSH"
+    runs_locally "${HOSTS[0]}" && exec_str="single-node local, no SSH"
+    echo "rank 0 HTTP bind: http://${HTTP_BIND_HOST}:${DS41_PORT} (loopback only; ${exec_str})"
+    echo "transport: none (one rank, no RDMA peers/verbs)"
+  else
+    echo "rank 0 HTTP bind: http://${HTTP_BIND_HOST}:${DS41_PORT} (loopback only; ranks 1..${LAST_RANK} bind no HTTP port)"
+    echo "peers: ${DS41_PEERS} | verbs=${DS41_VERBS}"
+  fi
   glp_preview=""
   if [[ -n "$DS41_GLP_FILE" ]]; then
     glp_preview=" --glp ${DS41_GLP_FILE}"
     [[ -n "$DS41_GLP_ALPHA" ]] && glp_preview="${glp_preview} --glp-alpha ${DS41_GLP_ALPHA}"
+  fi
+  net_env_preview=""
+  net_cli_preview=""
+  if [[ "$WORLD_SIZE" != 1 ]]; then
+    net_env_preview=" DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS}"
+    net_cli_preview=" --peers ${DS41_PEERS} --verbs ${DS41_VERBS}"
   fi
   for idx in $RANKS; do
     role_arg="--worker"
@@ -587,8 +654,8 @@ if [[ "$DRY_RUN" == 1 ]]; then
       fi
     fi
     echo "  $(rank_label "$idx"):"
-    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD_SIZE} DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
-    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD_SIZE} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg}${vis_arg}${glp_rank_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
+    echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=${WORLD_SIZE}${net_env_preview} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=$((DS41_MIN_FREE_MIB + ENGINE_FLOOR_MARGIN_MIB)) ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
+    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size ${WORLD_SIZE} --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS}${net_cli_preview} ${role_arg}${vis_arg}${glp_rank_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
     echo "pre-boot compact: sync, drop_caches (3), and compact_memory (1) (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
@@ -597,7 +664,9 @@ if [[ "$DRY_RUN" == 1 ]]; then
   fi
   engram_check=""
   [[ "$DS41_VERIFY_ENGRAM" == 1 ]] && engram_check=" (SHA-256 if engram_manifest.json exists)"
-  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD_SIZE} ranks + rank packs + L1/L14 Engram${engram_check} + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
+  expb_check=""
+  nvme_offload_world && expb_check=" + rank<r>.experts.bin (DS41EXPB)"
+  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across ${WORLD_SIZE} ranks + rank packs${expb_check} + L1/L14 Engram${engram_check} + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
   exit 0
 fi
 
@@ -678,6 +747,11 @@ fi
 [ -f "$BIN" ] && [ -x "$BIN" ] || fail "ds41-serve not executable at $BIN"
 [ -f "$LIB" ] && [ -r "$LIB" ] || fail "libds41_fast.so not readable at $LIB"
 [ -f "$PACK_DIR/rank$RANK.ds41" ] && [ -r "$PACK_DIR/rank$RANK.ds41" ] || fail "missing TP$WORLD_SIZE pack $PACK_DIR/rank$RANK.ds41"
+if [ "$WORLD_SIZE" = "1" ] || [ "$WORLD_SIZE" = "2" ]; then
+  expb="$PACK_DIR/rank$RANK.experts.bin"
+  [ -f "$expb" ] && [ -r "$expb" ] && [ -s "$expb" ] || fail "missing or empty TP$WORLD_SIZE expert offload file $expb"
+  [ "$(head -c 8 "$expb" | LC_ALL=C tr -dc "A-Z0-9")" = DS41EXPB ] || fail "invalid TP$WORLD_SIZE expert offload magic in $expb (expected DS41EXPB)"
+fi
 meta="$PACK_DIR/engram_hash_meta_1214.bin"
 [ -f "$meta" ] && [ -r "$meta" ] && [ -s "$meta" ] || fail "missing or empty Engram hash metadata $meta"
 for layer in 1 14; do
@@ -781,6 +855,16 @@ if [ "$PREBOOT_COMPACT" = "1" ]; then
     COMPACT_STATUS="skipped(no-sudo)"
   fi
 fi
+# While a zone has a watermark boost, Linux reports up to three times the boost less MemAvailable than there is. Only a warning.
+BOOST_FACTOR="$(awk "{print \$1; exit}" /proc/sys/vm/watermark_boost_factor 2>/dev/null)"
+BOOST_MIB="$(awk -v page="$(getconf PAGESIZE 2>/dev/null || echo 4096)" "\$1 == \"boost\" {n += \$2} END {printf \"%d\", n * page / 1048576}" /proc/zoneinfo 2>/dev/null)"
+case "$BOOST_FACTOR" in ""|*[!0-9]*) BOOST_FACTOR=0 ;; esac
+case "$BOOST_MIB" in ""|*[!0-9]*) BOOST_MIB=0 ;; esac
+if [ "$BOOST_MIB" -gt 0 ]; then
+  echo "WARN Linux holds a watermark boost of $BOOST_MIB MiB and reports up to three times that less free memory than there is. If this stays, put vm.watermark_boost_factor = 0 into a file in /etc/sysctl.d/ and restart the machine."
+elif [ "$BOOST_FACTOR" -gt 0 ]; then
+  echo "WARN vm.watermark_boost_factor=$BOOST_FACTOR: Linux can report up to 1.3 GiB less free memory than there is. Recommended: sudo sysctl -w vm.watermark_boost_factor=0"
+fi
 A="$(avail_mib)"
 [ -n "$A" ] && [ "$A" -ge "$MIN_FREE_MIB" ] || fail "MemAvailable ${A:-0} MiB < hard floor ${MIN_FREE_MIB} MiB"
 SHA_BIN="$(sha256sum "$BIN" | awk "{print \$1}")" || fail "sha256sum failed on $BIN"
@@ -824,7 +908,7 @@ while alive; do
 done
 '
 
-LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21
+LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; ENGINE_FLOOR_MIB="${21}"; NENV="${22}"; shift 22
 '"$PRELUDE"'
 '"WD_BODY=$(printf '%q' "$WD_BODY")"'
 ENV_WORDS=(); i=0; while [ "$i" -lt "$NENV" ]; do ENV_WORDS+=("$1"); shift; i=$((i + 1)); done
@@ -872,18 +956,20 @@ RUN_ENV=(
   "LD_LIBRARY_PATH=${LIB_DIR}:${CUDA_LIB_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   "DS41_RANK=${RANK}"
   "DS41_WORLD_SIZE=${WORLD_SIZE}"
-  "DS41_PEERS=${PEERS}"
-  "DS41_PEERS_RAIL1=${PEERS_R1}"
-  "DS41_VERBS=${VERBS}"
   "DS41_PACK_DIR=${PACK_DIR}"
   "DS41_PACK_MANIFEST=${MANIFEST}"
   "DS41_TOKENIZER=${TOKENIZER}"
   "DS41_MAX_SLOTS=${MAX_SLOTS}"
   "DS41_KV_TOKENS=${KV_TOKENS}"
   "DS41_MAX_MODEL_LEN=${MAX_MODEL_LEN}"
-  "DS41_MIN_FREE_MIB=${FLOOR_MIB}"
+  "DS41_MIN_FREE_MIB=${ENGINE_FLOOR_MIB}"
   "DS41_LAUNCH_GEN_ID=${GEN_ID}"
 )
+NET_ARGS=()
+if [ "$WORLD_SIZE" != "1" ]; then
+  RUN_ENV+=("DS41_PEERS=${PEERS}" "DS41_PEERS_RAIL1=${PEERS_R1}" "DS41_VERBS=${VERBS}")
+  NET_ARGS=(--peers "$PEERS" --verbs "$VERBS")
+fi
 if [ "$CUDA_LIB_PIN" = "1" ]; then
   RUN_ENV+=("DS41_CUDA_LIB_DIR=${CUDA_LIB_PATH}")
 fi
@@ -893,7 +979,8 @@ if [ "$RANK" = "0" ]; then
 fi
 RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 [ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"
-setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
+: >"$LOG" # the server appends like the watchdog does, or it would write over the WATCHDOG_KILL line
+setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >>"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
 end=$((SECONDS + 10)); ok=0
@@ -971,7 +1058,7 @@ launch_rank() {
     "$DS41_MIN_FREE_MIB" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" \
     "$DS41_PEERS" "$DS41_PEERS_RAIL1" "$DS41_VERBS" \
     "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" \
-    "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "${args[@]}"
+    "$((DS41_MIN_FREE_MIB + ENGINE_FLOOR_MARGIN_MIB))" "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "${args[@]}"
 }
 
 alive_rank() { remote "${HOSTS[$1]}" "$ALIVE_SCRIPT" "$DS41_RUN_DIR" "$1" "$LAUNCH_GEN_ID"; }
@@ -1017,6 +1104,9 @@ for idx in $RANKS; do
     continue
   fi
   echo "$(rank_label "$idx"): pack=$pack compact=${compact:-unknown} engram=${engram#* } MemAvailable=${mem} MiB"
+  while IFS= read -r line; do
+    [[ "$line" != "WARN "* ]] || echo "$(rank_label "$idx"): WARNING: ${line#WARN }" >&2
+  done <"$out"
   if [[ "$engram" == 0x* ]]; then
     ref_engram="${ref_engram:-${engram%% *}}"
     if [[ "${engram%% *}" != "$ref_engram" ]]; then

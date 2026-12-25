@@ -5,8 +5,8 @@
 //   Strict Env Gating, Complete Dispatch Guards, and Pure Index/Offset Math
 //
 // Controls `DS41_DSPARK_MOE_M3_PDL=0|1` (default 0 -> 100% v0.8.0 parity):
-//   1-stream Dual-PDL DSpark MoE chain for M <= 8, I_rank == I_shared == 576 (four ranks)
-//   or 768 (three ranks). The constants below are those of 576, the 768 ones come from
+//   1-stream Dual-PDL DSpark MoE chain for M <= 8, I_rank == I_shared == 576 (four ranks),
+//   768 (three ranks), 1152 (two) or 2304 (one). The constants below are those of 576, the 768 ones come from
 //   moe_w2::Geom<768>:
 //     dspark_router_warp_pdl -> dspark_router_topk3_csr_pdl ->
 //     dspark_moe_w1w3_fused_pdl (shared + routed) ->
@@ -178,6 +178,21 @@ inline bool env_dspark_moe_m3_pdl() noexcept {
     return parse_dspark_moe_m3_pdl_env(std::getenv("DS41_DSPARK_MOE_M3_PDL"));
 }
 
+// Expert widths of the M3 chain: those of the fast draft body except 512.
+inline constexpr bool m3_width(int inter_rank) noexcept {
+    return ds41::moe_w2::dspark_width(inter_rank) && inter_rank != 512;
+}
+
+// DS41_TP1_DSPARK_FAST_MOE=0|1, one node only: may the drafter leave the older MoE path of about ten kernels at
+// expert width 2304? Both write the same bytes. The other widths do not read the switch.
+inline constexpr bool kDefaultTp1DsparkFastMoe = true;
+inline bool env_tp1_dspark_fast_moe() noexcept {
+    return ds41::parse_bool_with_default(std::getenv("DS41_TP1_DSPARK_FAST_MOE"), kDefaultTp1DsparkFastMoe);
+}
+inline constexpr bool dspark_fast_moe_allowed(int inter_rank, bool tp1_on) noexcept {
+    return ds41::moe_w2::dspark_width(inter_rank) && (tp1_on || inter_rank != ds41::moe_w2::kTp1InterPerRank);
+}
+
 inline constexpr bool dmr_op_supported_for_m3(uint32_t op) noexcept {
     return (op == kRingOpAllreduceF32_1Hop) || (op == kRingOpRsF32AgBf16_2Round);
 }
@@ -315,7 +330,7 @@ inline bool routed_expert_structurally_valid(
 }
 
 // Complete M3-eligibility validator for one routed expert: structural validity PLUS
-// an M3 inter_rank (576 or 768). Supports BOTH raw DTYPE_F8_E8M0 AND DTYPE_SCALE_HYB
+// an M3 inter_rank (m3_width). Supports BOTH raw DTYPE_F8_E8M0 AND DTYPE_SCALE_HYB
 // routed scales (hybrid row-offset streams are additionally validated at bind time).
 inline bool routed_expert_m3_layout_valid(
     int inter_rank,
@@ -327,7 +342,7 @@ inline bool routed_expert_m3_layout_valid(
     const RawTensorDesc& s3,
     const RawTensorDesc& s2
 ) noexcept {
-    if (!ds41::moe_w2::c1_width(inter_rank)) return false;
+    if (!m3_width(inter_rank)) return false;
     return routed_expert_structurally_valid(inter_rank, hidden_dim, w1, w3, w2, s1, s3, s2);
 }
 
@@ -365,7 +380,7 @@ inline constexpr bool can_use_dspark_moe_m3_pdl(const DsparkMoeM3DispatchParams&
     const int max_m = p.allow_m16 ? kDsparkM3ExtMaxM : kDsparkM3MaxM;
     if (p.M < 1 || p.M > max_m) return false;
     if (p.H != kDsparkM3Hidden) return false;
-    if (!ds41::moe_w2::c1_width(p.I_rank) || p.I_shared != p.I_rank) return false;
+    if (!m3_width(p.I_rank) || p.I_shared != p.I_rank) return false;
     if (p.topk != kDsparkM3TopK) return false;
     if (p.E_mtp <= 0 || p.E_mtp > kDsparkM3MaxExperts || (p.E_mtp & 7) != 0) return false;
     if (p.sm_count <= 0) return false;
@@ -423,9 +438,12 @@ inline constexpr int compact_w2_ctas_per_sm(int m_tile, int inter_rank) noexcept
 }
 
 // Static shared memory of one W2 CTA, without the padding between the arrays.
+// Widths 1152 (TP=2) and 2304 (TP=1) stage 576-wide (18-block) chunks, sharing the exact 576 SMEM footprint.
 inline constexpr int compact_w2_smem_bytes(int m_tile, int inter_rank) noexcept {
     const bool w768 = inter_rank == ds41::moe_w2::kTp3InterPerRank;
-    const int blks = inter_rank / 32, a_stride = w768 ? 48 : 40, sf_bytes = w768 ? 24 : 20;
+    const int blks = (inter_rank == ds41::moe_w2::kTp2InterPerRank ||
+                      inter_rank == ds41::moe_w2::kTp1InterPerRank) ? 18 : (inter_rank / 32);
+    const int a_stride = w768 ? 48 : 40, sf_bytes = w768 ? 24 : 20;
     return (m_tile * a_stride + 32 * (blks + 1)) * 16 // activations and one weight tile
          + (m_tile + 32) * sf_bytes                   // routed scales
          + (m_tile + 1) * blks                        // shared scales

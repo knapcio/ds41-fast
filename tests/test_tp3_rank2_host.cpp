@@ -297,7 +297,8 @@ static void test_policy() {
             in.world = w;
             in.rank2_balance = balance;
             // Three ranks need the switch and a policy that has the Direct-MR ring and sharded QKV.
-            const bool want = w == 4 || (w == 3 && balance && tp::tp_feature_policy(3).sharded_mhc);
+            const bool want = w == 4 || (w == 2 && tp::tp_feature_policy(2).sharded_mhc) ||
+                              (w == 3 && balance && tp::tp_feature_policy(3).sharded_mhc);
             CHECK(sh::can_shard(in) == want);
         }
     }

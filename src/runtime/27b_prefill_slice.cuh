@@ -70,7 +70,7 @@ bool Ds41Tp4Runtime::pp_layer_uses_cqsp64(int L, int ma, int mb) const noexcept 
 }
 
 bool Ds41Tp4Runtime::split_prefill_ok() const noexcept {
-    if (!sp_world_ok()) return false;
+    if (!sp_world_ok() || nvme_offload_active_) return false;
     if (tp_policy_.even_sp_a2a) return true;
     if (!comm_.sp_prefill_enabled || !env_enc_cqsp64()) return false;
     for (int L = 0; L < kNumEncoderLayers; ++L) {
@@ -124,7 +124,9 @@ bool Ds41Tp4Runtime::prefill_slice_supported(int rows) const noexcept {
         cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers || h_c1_ != nullptr || op_prof_ != nullptr ||
         d_h4_b_ == nullptr || rows > cfg_.max_batch_tokens || !env_prefill_mhc_skip_h4b() ||
         !sp_prefill_eligible_for_rows(rows) ||
-        !ds41::prefill_slice::parking_fits(rows, cfg_.max_batch_tokens, sp_ranks())) {
+        !ds41::prefill_slice::parking_fits(
+            rows, cfg_.max_batch_tokens, sp_ranks(),
+            (prefill_slice_test_ & ds41::prefill_slice::kTestPoison) != 0)) {
         return false;
     }
     // If ping-pong can be selected for `rows`, require rank-uniform skip_h4b eligibility so
@@ -314,12 +316,12 @@ bool Ds41Tp4Runtime::prefill_join_streams_to_main(std::string* err_out) {
         return false;
     }
     aux_stream_used_ = false;
-    return true;
+    return join_tp2_promo(err_out);
 }
 
 bool Ds41Tp4Runtime::prefill_drain_streams(std::string* err_out) {
     if (!rejoin_aux_stream_checked(err_out, "prefill_drain_streams")) return false;
-    for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_mhc_}) {
+    for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_promo_, s_mhc_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "drain prefill slice", err_out)) return false;
     }
     if (comm_.check_fault && !comm_.check_fault()) {
@@ -382,7 +384,7 @@ bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) no
            junk(d_qr_, m * kQLoraRank * 2u) &&
            junk(d_q_local_, m * hl * 2u) &&
            junk(d_kv_win_cur_, m * kHeadDim * 2u) &&
-           junk(d_o_local_, m * hl * 2u) &&
+           junk(d_o_local_, std::min(m * hl * 2u, o_local_bytes_)) &&
            junk(d_comp_ckv_, m * kHeadDim * 4u) &&
            junk(d_comp_cscore_, m * kHeadDim * 4u) &&
            junk(d_comp_latent_, m * kHeadDim * 2u) &&
@@ -406,7 +408,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 ) {
     namespace ps = ds41::prefill_slice;
     // Conservative boundary retirement: if any post-submission CUDA or transport call fails
-    // before the slice boundary completes, synchronize all four streams and retire Direct-MR CQEs
+    // before the slice boundary completes, synchronize all streams and retire Direct-MR CQEs
     // so no prefill work remains in flight during error teardown.
     struct SliceFailDrainGuard {
         Ds41Tp4Runtime* rt = nullptr;
@@ -424,7 +426,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
                 if (rt->comm_.abort_transport) rt->comm_.abort_transport();
                 else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
             }
-            for (cudaStream_t s : {rt->stream_, rt->comm_stream_, rt->s_aux_, rt->s_mhc_}) {
+            for (cudaStream_t s : {rt->stream_, rt->comm_stream_, rt->s_aux_, rt->s_promo_, rt->s_mhc_}) {
                 if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                     rt->mark_teardown_quarantined();
                 }
@@ -432,6 +434,11 @@ bool Ds41Tp4Runtime::prefill_slice_point(
             if (!rt->prefill_slice_abandoning_ && rt->comm_.check_fault) (void)rt->comm_.check_fault();
         }
     } fail_guard{this, true};
+    // The parking area and the rows that stay in place must not hold experts (DS41_TP2_WS_LOAN).
+    if (tp2_ws_owner_.lent) {
+        if (err_out) *err_out = "a prefill slice of " + std::to_string(M) + " rows found the workspace lent";
+        return false;
+    }
     if (!ensure_prefill_slice_events(err_out)) return false;
     if (!prefill_join_streams_to_main(err_out)) return false;
 
@@ -518,6 +525,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const int   s_p15k_src     = p15k_phys_resolved_src_;
     const auto  s_diag         = last_prefill_diag_;
     const auto  s_agreed_w2    = pp_agreed_w2_plan_;
+    const int   s_pf_end       = tp2_pf_end_layer_; // with 40 from a decode step, layer 19 would read ahead for nothing
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
@@ -549,6 +557,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     p15k_phys_resolved_src_    = s_p15k_src;
     last_prefill_diag_         = s_diag;
     pp_agreed_w2_plan_         = s_agreed_w2;
+    tp2_pf_end_layer_          = s_pf_end;
     if (!go) {
         if (err_out) *err_out = "prefill chunk abandoned while suspended";
         return false;

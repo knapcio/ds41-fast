@@ -206,6 +206,8 @@ bool Ds41Tp4Runtime::run_l20_resume(int slot_id, std::string* err_out) {
         if (err_out) *err_out = "run_l20_resume without prepare_l20_resume";
         return false;
     }
+    if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false; // d_h4_a_ and d_h4_b_ are scratch below
+    const Tp2WsPass ws_pass(*this, ds41::tp2_ws::kAllRows);
     const int R = weights_->rank();
     const int W = weights_->world_size();
     auto* const x = reinterpret_cast<uint8_t*>(d_h4_b_); // free between forwards

@@ -51,6 +51,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace ds41::scratch_arena {
 
@@ -115,6 +117,7 @@ struct ScratchArena {
     size_t   peak      = 0u;
     size_t   separate  = 0u;
     uint8_t* base      = nullptr;
+    std::vector<std::pair<size_t, size_t>>* spans = nullptr; // offset and bytes of every buffer, in binding order
 
     size_t mark() const noexcept { return cursor; }
 
@@ -166,6 +169,7 @@ struct ScratchArena {
                 failed = true;
                 return false;
             }
+            if (spans) spans->emplace_back(cursor, aligned);
             separate = next_sep;
             cursor   = next_cur;
             if (cursor > peak) peak = cursor;
@@ -196,6 +200,7 @@ struct RuntimeScratchDims {
     size_t max_m                = 0u;
     size_t max_m_pad4           = 0u;
     size_t max_pairs            = 0u;
+    size_t o_local_rows         = 0u; // o_local_rows() below
     size_t hidden_size          = 0u;
     size_t heads_local          = 0u;
     size_t head_dim             = 0u;
@@ -283,7 +288,7 @@ bool bind_runtime_scratch_arena(
 
     // Phase 1 (Attention base): live across KV write, Indexer, FlashAttn, WO-A.
     if (!bind3(p.q_local, d.max_m_pad4, d.heads_local, d.head_dim, "d_q_local") ||
-        !bind3(p.o_local, d.max_m_pad4, d.heads_local, d.head_dim, "d_o_local") ||
+        !bind3(p.o_local, d.o_local_rows, d.heads_local, d.head_dim, "d_o_local") ||
         !bind2(p.o_mid_local, d.max_m_pad4, d.o_mid_local_dim, "d_o_mid_local") ||
         !bind2(p.qr, d.max_m_pad4, d.q_lora_rank, "d_qr") ||
         !bind2(p.kv_win_cur, d.max_m_pad4, d.head_dim, "d_kv_win_cur")) {
@@ -349,6 +354,23 @@ bool bind_runtime_scratch_arena(
     return true;
 }
 
+// DS41_SCRATCH_FIT (on): one rank sizes d_o_local_ and the pair rows for the passes it has. 0 gives both a full chunk.
+// With expert offload it also leaves out Engram buffers that no pass uses (engram_p32k_dbuf::startup_bufs()).
+inline bool env_scratch_fit() noexcept {
+    return ds41::parse_bool_with_default(std::getenv("DS41_SCRATCH_FIT"), true);
+}
+
+// Rows of d_o_local_. Two to four ranks put the token window, the exchange and the DSpark taps of a whole chunk into it.
+// One rank does not: a chunk writes its attention output straight to MXFP8, and what is left is the output of up to 23
+// rows, the drafter with a block per slot, and the input that the mHC kernel of a prefill layer hands to its own CTAs
+// (15 MiB, 96 CTAs of 16 rows).
+inline constexpr size_t kOLocalFitRows = 256u; // 16 MiB with 64 heads
+inline constexpr size_t o_local_rows(size_t max_m_pad4, size_t max_slots, int world_size, bool fit) noexcept {
+    const size_t draft = max_slots * static_cast<size_t>(kv_layout::kMaxSpecK + 1);
+    const size_t need  = ((draft > kOLocalFitRows ? draft : kOLocalFitRows) + 3u) / 4u * 4u;
+    return world_size == 1 && fit && need < max_m_pad4 ? need : max_m_pad4;
+}
+
 // Canonical runtime scratch geometry matching Ds41Tp4Runtime::init() for any valid world size
 // (TP1..TP4) and bound weight dimensions. Attention buffers fit the widest rank.
 inline RuntimeScratchDims make_runtime_scratch_dims(
@@ -358,7 +380,8 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     size_t world_size = static_cast<size_t>(kWorldSize),
     size_t inter_rank = 0u,
     size_t shared_inter_max = static_cast<size_t>(kMoeInterSize),
-    size_t hidden_size = static_cast<size_t>(kHiddenSize)
+    size_t hidden_size = static_cast<size_t>(kHiddenSize),
+    bool fit = true
 ) noexcept {
     // Fail-safe conservatively to W=1 if an unexpected world size is passed.
     const size_t W = (world_size >= 1u && world_size <= 4u) ? world_size : 1u;
@@ -376,6 +399,7 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     d.max_m             = max_m;
     d.max_m_pad4        = max_m_pad4;
     d.max_pairs         = max_m * static_cast<size_t>(kTopK);
+    d.o_local_rows      = o_local_rows(max_m_pad4, max_slots, static_cast<int>(W), fit);
     d.hidden_size       = hidden_size;
     d.heads_local       = static_cast<size_t>(attn.heads);
     d.head_dim          = static_cast<size_t>(kHeadDim);
@@ -391,7 +415,7 @@ inline RuntimeScratchDims make_runtime_scratch_dims(
     d.eng_kv_out_dim    = kEngramKvOutDim;
     d.inter_rank        = eff_inter;
     d.shared_inter_max  = eff_shared;
-    d.moe_pair_out_rows = moe_w2::pair_out_rows(static_cast<int>(eff_inter), max_m, max_slots, hidden_size);
+    d.moe_pair_out_rows = moe_w2::pair_out_rows(static_cast<int>(eff_inter), max_m, max_slots, hidden_size, fit);
     return d;
 }
 

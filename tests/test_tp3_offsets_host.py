@@ -61,16 +61,18 @@ ALLOWED = (
 )
 
 
-# A comparison of the world size with a number other than 1 or 2, and the three-rank peer order by hand.
+# A comparison of the world size with 1, 2, 3, or 4 (or k*WorldSize), and the three-rank peer order by hand.
 WORLD_LITERAL = re.compile(r"(?<![\w.])(?:[A-Za-z_]\w*(?:\.|->))*(?:world_size\(\)|world_size_?|world_?|W)\s*(?:==|!=|<|>=)\s*"
-                           r"(?:static_cast<\w+>\(\s*)?(?:[34]u?\b|(?:\w+::)*k\w*WorldSize\b)")
+                           r"(?:static_cast<\w+>\(\s*)?(?:[1234]u?\b|(?:\w+::)*k\w*WorldSize\b)")
 PEER_ORDER = re.compile(r"\brank_?\s*\+\s*[12]\w*\s*\)\s*%\s*3\b")
 ONE_ROW = "one row of equal shards is already contiguous, uneven shards have padding"
 UNEVEN_SLOT = "a slot is longer than the shard of ranks 1 and 2, so the sender passes its size"
+SINGLE_RANK = "single-rank local fast path (no cross-rank exchange needed)"
 # (file, code on the same line, how often, reason)
 WORLD_ALLOWED = (
     ("22_init_lifecycle.cuh", "if (weights_->world_size() == 3) {", 1, "prints the policy"),
     ("22_init_lifecycle.cuh", "if (W != kWorldSize || V_local * W != ds41::b2::V) {", 1, "adapter file of four vocabulary shards"),
+    ("06_cluster_mesh.cuh", "if (world_size != 1 || rank != 0) return false;", 1, "fail-closed LocalNoOpComm validation"),
     ("06_cluster_mesh.cuh", "world_size_ != 4", 16, "precondition of a four-rank algorithm"),
     ("06_cluster_mesh.cuh", "const int hops = (world_size_ == 4) ? 2 : 1;", 3, "rounds of the host hypercube"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 && num_elems >= 16u) {", 1, "split of the host all-reduce"),
@@ -79,17 +81,33 @@ WORLD_ALLOWED = (
     ("06_cluster_mesh.cuh", "world_size_ == 3 ? nullptr : link(2)", 1, "the third link of four ranks"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 || (tp_policy_.gpu_ring &&", 1, "four ranks also have the host BF16 all-gather"),
     ("06_cluster_mesh.cuh", "if (world_size_ == 4 && ring_direct_active())", 1, "all-to-all of the four-rank ring"),
+    ("06_cluster_mesh.cuh", "if (world_size == 2", 4, "quad-rail 400G setup of two ranks"),
+    ("06_cluster_mesh.cuh", "world_size_ == 2 && aux_peer_link_", 3, "quad-rail aux link registration of two ranks"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2 && ring_direct_active())", 1, "direct-ring all-to-all of two ranks"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2 &&", 1, "quad-rail aux link slab check of two ranks"),
+    ("06_cluster_mesh.cuh", "const size_t tx_part_cap = (world_size_ == 2)", 1, "even-world all-to-all slot division"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2) return tp2_host_reducescatter_f32_to_bf16(", 1, "pairwise host reduce-scatter of two ranks"),
+    ("06_cluster_mesh.cuh", "if (world_size_ == 2) {", 1, "pairwise host all-gather of two ranks"),
     ("03_device_mem_mma.cuh", "if constexpr (W == 4)", 2, "sum order inside a kernel"),
-    ("03_device_mem_mma.cuh", "if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3>", 1, "picks the kernel instance"),
+    ("03_device_mem_mma.cuh", "else if constexpr (W == 2)", 1, "sum order inside a kernel"),
+    ("03_device_mem_mma.cuh", "if (world == 2)      rt_sp_wo_a2a_reduce4_to_bf16_kernel<2>", 1, "picks the kernel instance"),
+    ("03_device_mem_mma.cuh", "else if (world == 3) rt_sp_wo_a2a_reduce4_to_bf16_kernel<3>", 1, "picks the kernel instance"),
     ("22_init_lifecycle.cuh", "if (W == 3 && comm_.sp_prefill_enabled) {", 1, "prints which prefill runs"),
     ("23_cqsp_comm.cuh", "if (M == 1 && W == kWorldSize) {", 1, ONE_ROW),
     ("30_dspark_window.cuh", "if (count == 1 && W == kWorldSize) {", 1, ONE_ROW),
     ("37_early_work.cuh", "} else if (M == 1 && W == kWorldSize) {", 1, ONE_ROW),
     ("25_attention.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
     ("31_dspark_body.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
+    ("31_dspark_body.cuh", "p17f_on && (W == 1) && (s_aux_ != nullptr) &&", 1, SINGLE_RANK),
+    ("32_dspark_draft.cuh", "weights_->world_size() == 1", 3, SINGLE_RANK),
+    ("33_verify.cuh", "weights_->world_size() != 1", 1, SINGLE_RANK),
+    ("33_verify.cuh", "(W == 1 ||", 2, SINGLE_RANK),
+    ("37_early_work.cuh", "(weights_->world_size() == 1 || comm_.is_graph_capturable);", 1, SINGLE_RANK),
     ("06_cluster_mesh.cuh", "if (world_size == 3", 5, "cabling and handshake of the triangle"),
-    ("07_engram_store.cuh", "world_size == 3", 2, "Engram owner map of three ranks"),
-    ("14_c_api.cuh", "cfg->world_size == 3u", 3, "experimental notice, engine name and ring revision in the digest"),
+    ("07_engram_store.cuh", "world_size == 3", 1, "log line: heads per rank in a balanced Engram table"),
+    ("12_step_tp4.cuh", "engine->cfg.world_size == 1u", 2, SINGLE_RANK),
+    ("14_c_api.cuh", "cfg->world_size == 3u", 2, "experimental notice and ring3 revision in the digest"),
+    ("14_c_api.cuh", "cfg->world_size == 2u", 1, "ring2 wire revision and quad-rail flag in the digest"),
     ("14_c_api.cuh", "if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {", 1, "vision pack cut for four ranks"),
 )
 
@@ -242,7 +260,7 @@ WIRING = (
     (MESH, "vision_roce_bcast_requested_ = ds41::vision_roce::env_vision_roce_mesh(world_size_);", 1),
     (MESH, "env_vision_roce_bcast()", 0),
     (MESH, "if (!ds41::comm::ring_world_supported(world_size_)) return false;", 1),
-    (MESH, "ds41::comm::ds41_ring_root_release_kernel<decltype(w)::value>", 1),
+    (MESH, "ds41::comm::ds41_ring_root_release_kernel<decltype(w)::value><<<1, 1, 0, stream>>>(d_ctrl, d_ds);", 1),
     ("src/engine/14_c_api.cuh", "ds41::fold_tp3_vision_roce_startup_agreement(", 1),
     ("src/engine/14_c_api.cuh", "tp3_vision_roce_applies(static_cast<int>(cfg->world_size)) &&", 1),
     ("src/engine/14_c_api.cuh", "env_vision_roce_bcast()", 0),
@@ -260,7 +278,7 @@ WIRING = (
     (ATTN, "tp_policy_.even_sp_a2a &&", 2),
     (PINGPONG, "tp_policy_.even_sp_a2a &&", 3),
     (PAIRED, "tp_policy_.even_sp_a2a &&", 1),
-    (ATTN, "tp_policy_.prefill_indexer &&", 1),
+    (ATTN, "tp_policy_.prefill_indexer &&", 2),
     # Rank 2 has 16 heads like a rank of four. Without the policy it alone would plan the gather.
     (CQSP, "} else if (tp_policy_.cqsp64_gather && cqsp64_shard_eligible(lw)) {", 1),
     # Gathers behind a CED offset need more padding with three ranks.
@@ -272,7 +290,7 @@ WIRING = (
     ("src/runtime/29_decode_forward.cuh", "(cyclic_entry_layer(L) &&", 1),
     # Its W2 kernel needs 64 KB of dynamic shared memory, or every launch fails.
     (INIT, "if (ced_cyclic4_on()) setup_all(P24aCyclic3Tx{});", 1),
-    ("src/runtime/26_moe.cuh", "if (sp_cyclic4) return run(P24aCyclic3Tx{});", 1),
+    ("src/runtime/26_moe.cuh", "if (sp_cyclic4) return run(P24aCyclic3Tx{}, std::false_type{});", 1),
     ("src/engine/12_step_tp4.cuh", "c1_bayes_tree_active && policy_ranks.c1_t1 &&", 1),
     # The mHC sums follow the QKV columns of their sender, not the slot, which is longer on ranks 1 and 2.
     (ATTN, "mhc_shard_payload_byte_off(M, qr_local + kv_local)", 1),
@@ -282,7 +300,8 @@ WIRING = (
     (MOE, "rr::router_pass(tp3_router_rank2_rows_, M, sp_active, force_prefill_kernels, vl_bias_active) &&", 1),
     (MOE, "if (use_rank2_router && !binv_cosched_sh_router_ok) {", 1),
     (MOE, "comm_.allgather_decode_bytes(", 1),
-    (MOE, "const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router;", 1),
+    (MOE, "const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router && !doorbell_first;", 1),
+    (MOE, "offload_doorbell_first_ && nvme_offload_active_ && binv_cosched_sh_router_ok && !use_rank2_router &&", 1),
     (ATTN, "rr::router_pass(tp3_router_rank2_rows_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)", 1),
     ("src/engine/14_c_api.cuh", "eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL", 1),
     (DECODE, "const bool exchange = use_ring_argmax && static_cast<bool>(comm_.allgather_decode_bytes);", 1),
@@ -291,7 +310,8 @@ WIRING = (
     (MESH, "ds41::comm::ring3_parse_verbs(verbs_csv, tp3_switched, ring3_cabling, verbs_err)", 1),
     (MESH, "ds41::comm::ring3_cable(ring3_cabling, rank, peer_r)", 1),
     (MESH, ": tp3_switched       ? CtrlTransport::Tp3Switched : CtrlTransport::Roce;", 1),
-    (MESH, "expected_magic = ctrl_handshake_magic(transport);", 2),
+    (MESH, "expected_magic = ctrl_handshake_magic(transport);", 1),
+    (MESH, "same_settings(", 2),  # the greeting of a worker, and the answer of rank 0
 )
 
 
@@ -320,7 +340,8 @@ def self_test():
     for code, want in (
         ("if (weights_->world_size() == 4) {", True), ("(W == kWorldSize) &&", True), ("cfg->world_size == 4u", True),
         ("world_size_ != static_cast<int>(ds41::comm::kGpuDirectRingWorldSize)", True), ("rt.weights_->world_size() != 4", True),
-        ("engine->cfg.world_size == 4 &&", True), ("if (W > 1)", False), ("world_size_ <= 1", False), ("W == 1", False),
+        ("engine->cfg.world_size == 4 &&", True), ("if (world_size == 2)", True), ("W == 1", True),
+        ("if (W > 1)", False), ("world_size_ <= 1", False),
         ("TOTAL_W == 4", False),
     ):
         assert bool(WORLD_LITERAL.search(code)) == want, code

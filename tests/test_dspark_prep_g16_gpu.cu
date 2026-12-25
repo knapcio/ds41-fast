@@ -58,6 +58,7 @@
 #include "ds41_pp_profile.cuh"
 #include "ds41_prefill_moe_tma.cuh"
 #include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w1w3_pipe.cuh"
 #include "ds41_engram_dedup.hpp"
 #include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
@@ -497,6 +498,57 @@ void Head::check() {
     std::puts("draft head: a NaN in one draft row stays in that row");
 }
 
+// DS41_DSPARK_HEAD_BF16_REFINE: the refinement from head.weight gives every bit of the one from Packed7. Checked for
+// the shards of four, two and one rank, with a row of zeros and a row that has an infinity.
+void bf16_refine(const __nv_bfloat16* x, int n_rows) {
+    for (const int vocab : {V, g16::kVocabRows2, g16::kVocabRows1}) {
+        const size_t n = static_cast<size_t>(vocab) * K;
+        auto* head = dev<__nv_bfloat16>(n);
+        auto *coarse = dev<uint8_t>(static_cast<size_t>(vocab) * g16::kRowBytes), *residual = dev<uint8_t>(static_cast<size_t>(vocab) * g16::kRowBytes);
+        auto *b1 = dev<float>(vocab), *b2 = dev<float>(vocab), *scale = dev<float>(vocab), *wnorm = dev<float>(vocab), *b8 = dev<float>(vocab);
+        auto* w8 = dev<int8_t>(n);
+        auto* cand = dev<int32_t>(g16d::dg::kCandBytes / 4);
+        const size_t most = static_cast<size_t>(g16d::dg::kMaxRows) * vocab;
+        auto* y = dev<float>(most);
+        synth_head_kernel<<<vocab, 256, 0, S>>>(head);
+        sync();
+        CUDA(cudaMemset(head + static_cast<size_t>(77) * K, 0, K * 2));
+        const __nv_bfloat16 inf = __float2bfloat16_rn(std::numeric_limits<float>::infinity());
+        CUDA(cudaMemcpy(head + static_cast<size_t>(vocab - 5) * K + 9, &inf, 2, cudaMemcpyHostToDevice));
+        g16rt::g16_build_kernel<<<vocab, g16::kBlocks, 0, S>>>(head, coarse, residual, b1, b2);
+        rt_cert_int8_build_kernel<<<vocab, 256, 0, S>>>(head, w8, scale, wnorm, b8, vocab, K);
+        sync();
+        ds41::dspark_p17f::DsparkHostState state{};
+        CUDA(ds41::dspark_p17f::prepare_packed7(state, w8, scale, vocab, K, false));
+        if (state.packed7.tiles == nullptr) fail("Packed7 was not built");
+        CUDA(g16d::configure(vocab));
+        g16d::Head h;
+        h.coarse = coarse; h.packed = state.packed7; h.row_scale = scale; h.cand = cand; h.vocab_local = vocab; h.sms = g_sms;
+        g16d::Head b = h;
+        b.packed = {};
+        b.bf16   = head;
+        for (int M : {1, 5, 8, 9, 16, 20, 40, g16d::dg::kMaxRows}) {
+            const size_t cells = static_cast<size_t>(M) * vocab;
+            CUDA(g16d::launch(h, x + static_cast<size_t>(M % (n_rows - M)) * K, y, M, S));
+            sync();
+            const auto want = download(y, cells);
+            // No cell may pass because the second launch did not write it.
+            std::vector<uint32_t> poison(cells);
+            std::memcpy(poison.data(), want.data(), cells * 4);
+            for (auto& p : poison) p = ~p;
+            CUDA(cudaMemcpy(y, poison.data(), cells * 4, cudaMemcpyHostToDevice));
+            CUDA(g16d::launch(b, x + static_cast<size_t>(M % (n_rows - M)) * K, y, M, S));
+            sync();
+            if (std::memcmp(want.data(), download(y, cells).data(), cells * 4) != 0)
+                fail("refinement from head.weight differs from Packed7, " + std::to_string(vocab) + " rows, M=" + std::to_string(M));
+        }
+        std::printf("draft head refined from head.weight: PASS, bits of Packed7 for %d vocabulary rows (Packed7 takes %.1f MiB)\n",
+                    vocab, static_cast<double>(state.packed7_bytes) / 1048576.0);
+        state.release_packed7();
+        for (void* p : std::initializer_list<void*>{head, coarse, residual, b1, b2, scale, wnorm, b8, w8, cand, y}) CUDA(cudaFree(p));
+    }
+}
+
 struct Quality { // against the exact INT8 logits of this rank's vocabulary shard
     double top1 = 0, top12 = 0, rest_mass = 0, tvd = 0, rms = 0, worst = 0;
     long n = 0, n_err = 0;
@@ -659,6 +711,7 @@ int test_main(int argc, char** argv) {
     }
     h.build();
     h.check();
+    bf16_refine(h.x, h.n_rows);
     h.quality(real, &rc);
     h.timing(timer, real ? &rc : std::make_unique<int>(0).get());
     if (!real) std::puts("\nEXACTNESS PASS (synthetic weights: no verdict on quality or speed, they need --head and --hidden)");

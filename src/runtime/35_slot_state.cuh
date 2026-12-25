@@ -651,7 +651,7 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
     return check_vmm_cuda(cudaStreamSynchronize(stream_), "sync arm_prefix_resume");
 }
 
-bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
+bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok, bool work_queued) {
     if (all_ok) *all_ok = false;
     const int W = weights_ ? weights_->world_size() : 1;
     if (W <= 1) {
@@ -660,7 +660,7 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
     }
     if (comm_.vote_bool) {
         const uint32_t seq = comm_seq_++;
-        return comm_.vote_bool(local_ok, all_ok, seq);
+        return comm_.vote_bool(local_ok, all_ok, seq, work_queued);
     }
     if (comm_.allgather_host_small) {
         const uint64_t mine = local_ok ? 1ULL : 2ULL; // 0 never sent: a zeroed slot means "no vote"
@@ -682,6 +682,16 @@ bool Ds41Tp4Runtime::vote_all_ranks(bool local_ok, bool* all_ok) {
         return true;
     }
     return false;
+}
+
+bool Ds41Tp4Runtime::agree_cold_shield(ds41::cold_shield::Rows& shield) {
+    if (!shield.armed() || !weights_ || weights_->world_size() <= 1) return true;
+    if (!comm_.allreduce_argmax) return false;
+    DistributedArgmaxCandidate cand{};
+    cand.score = -static_cast<double>(shield.live); // the largest wins
+    if (!comm_.allreduce_argmax(&cand, 1, comm_seq_++)) return false;
+    shield.live = std::clamp(static_cast<int32_t>(-cand.score), 1, shield.rows);
+    return true;
 }
 
 ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_thresholds_for_glp(bool step_glp) const noexcept {
@@ -713,14 +723,14 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
         const char* e = std::getenv(name);
         return !e || e[0] == '\0' || std::atoi(e) != 0;
     };
-    // Without sequence-parallel prefill a cold run uses other mHC kernels, so require it.
     const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
     const bool tail = ds41::prefix_resume::micro_cont_tail_ok(
         tp_policy_.cyclic4_tail, ced_cyclic4_on(),
         ds41::prefix_resume::micro_cont_strict_opt_in_from_env() || ds41::l20_ckpt::enabled_from_env());
-    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && tail && cfg_.start_layer == 0 &&
+    const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
-    return sp && ds41::prefix_resume::micro_cont_supported(
+    const bool ranks = weights_ && ds41::prefix_resume::micro_cont_ranks_ok(weights_->world_size(), sp, tail);
+    return ranks && ds41::prefix_resume::micro_cont_supported(
         /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);
 }
 

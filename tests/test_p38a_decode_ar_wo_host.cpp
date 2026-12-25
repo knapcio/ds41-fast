@@ -61,7 +61,13 @@ static void test_collectives() {
         }
         assert(end == size_t(dim) * kHiddenSize);
         assert(!sharded::qkv_weight_span(3, dim, kHiddenSize, dim, 3).bytes);
-        assert(!sharded::qkv_weight_span(0, dim, kHiddenSize, dim, 2).bytes);
+        for (int r = 0; r < 2; ++r) {
+            const auto span2 = sharded::qkv_weight_span(r, dim, kHiddenSize, dim, 2);
+            assert(span2.bytes == size_t(dim * kHiddenSize / 2));
+            assert(span2.offset == size_t(r) * span2.bytes);
+        }
+        assert(!sharded::qkv_weight_span(2, dim, kHiddenSize, dim, 2).bytes);
+        assert(!sharded::qkv_weight_span(0, dim, kHiddenSize, dim, 1).bytes);
     }
     assert(local == 2293760 && 3 * local * kNumLayers == 275251200);
 }

@@ -543,6 +543,13 @@ inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on, bool
     return has_cyclic4 ? cyclic4_on : requested;
 }
 
+// The ranks of the cluster. Without sequence-parallel prefill several ranks run other mHC kernels in a cold chunk than
+// in a forced one, so they need it, and a tail that qualifies. One rank shares neither chunks nor tails: its cold chunks
+// of any size run the kernels of a forced one, or kernels that round alike.
+inline constexpr bool micro_cont_ranks_ok(int world, bool sp_prefill, bool tail_ok) noexcept {
+    return world == 1 || (sp_prefill && tail_ok);
+}
+
 // CMD_FORWARD bit 24 (kFwdFlagForcePrefillClass in the engine).
 inline constexpr uint32_t kForwardFlagForcePrefillClass = 1u << 24;
 // Chunks that may carry it: 1..1024 prompt rows inside [0, prompt_total_len).
@@ -613,6 +620,15 @@ inline bool pages_shared_from(const std::vector<int32_t>& table, int32_t entries
     if (!sc.active() || entries < 0) return false;
     for (size_t i = static_cast<size_t>(entries / 64); i < table.size(); ++i) {
         if (table[i] >= 0 && sc.refs(table[i]) > 0) return true;
+    }
+    return false;
+}
+
+// Do two slots hold the same physical page of a source?
+inline bool share_a_page(const std::vector<int32_t>& a, const std::vector<int32_t>& b, const PageShareCounts& sc) noexcept {
+    if (!sc.active()) return false;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) { // shared pages keep their place in the table
+        if (a[i] >= 0 && a[i] == b[i] && sc.refs(a[i]) > 0) return true;
     }
     return false;
 }
@@ -914,6 +930,7 @@ struct InflightChoice {
     uint64_t request_id = 0;
     uint64_t serial = 0;
     int32_t  donor_done = 0;  // the donor's prefill_done when this was planned
+    bool     split = false;   // DS41_PREFIX_SPLIT: wait for the checkpoint of an internal request, see InflightHold
 };
 
 // Best donor for `rq`. `reuse_cap(donor, lcp)` returns the usable part of a token match (images,
@@ -973,6 +990,7 @@ struct InflightHold {
     uint64_t leader_serial = 0;  // 0 = not held
     int32_t  leader_done = 0;    // the leader's prefill_done when the hold was last planned
     int32_t  keep_len = 0;       // what the leader has to reach
+    bool     split = false;      // DS41_PREFIX_SPLIT: the leader parks when it is done, and this request takes its checkpoint
     bool active() const noexcept { return leader_serial != 0u; }
     // Rows the leader still has to prefill for this request (PrefillQueueItem::unblock_tokens).
     // At least 1: until it is planned again it waits for one more command boundary.

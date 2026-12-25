@@ -12,6 +12,7 @@
 
 #include "ds41_config.h"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_tp2_compact_slot.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -257,10 +258,10 @@ inline void dispatch_p24a_band(bool discard, bool fuse, bool fresh, int I_rank, 
     });
 }
 
-// P24A is the only prefill W2 kernel with a 768 instance. A routed W2 pass of
-// that width on any other kernel would read 576-byte rows, so it must stop.
+// P24A is the only prefill W2 kernel with 768 and 1152 instances. A routed W2 pass of
+// either width on any other kernel would read 576-byte rows, so it must stop.
 constexpr bool prefill_w2_width_ok(int I_rank, bool p24a) noexcept {
-    return I_rank != moe_w2::kTp3InterPerRank || p24a;
+    return (I_rank != moe_w2::kTp3InterPerRank && I_rank != moe_w2::kTp2InterPerRank) || p24a;
 }
 
 // ============================================================================

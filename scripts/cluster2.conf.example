@@ -1,0 +1,33 @@
+# Two Sparks (TP=2 Native Lossless + NVMe Offload). Copy to cluster.conf and start with scripts/cluster_start.sh.
+# Keep hosts, peers and rank files in the same order.
+DS41_HOSTS=(spark-01 spark-02)
+# Management-LAN (or direct RoCE) IPv4 addresses for out-of-band QP handshake and health control.
+# Replace these RFC 5737 placeholders before launching.
+DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610
+# 1-cable 200G dual-rail direct QSFP DAC (port 0 <-> port 0).
+DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3
+# Optional 2-cable 400G quad-rail upgrade (port 0 <-> port 0 + port 1 <-> port 1):
+#DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3
+
+# Rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT>; rank 1 binds no HTTP port.
+DS41_PORT=8199
+# 16 slots supports full C=8 concurrency without queueing while keeping fixed KV buffers compact.
+DS41_MAX_SLOTS=16
+# Address space, not resident RAM: DS41_KV_VMM (on by default) maps pages on demand.
+DS41_KV_TOKENS=2097152
+# >= 320K context guarantees 256K prompts + output reserve never skip.
+DS41_MAX_MODEL_LEN=327680
+DS41_ENGRAM_SAFETY_FLOOR_MIB=3072
+# The watchdog stops the server below this much free RAM. The engine gets a floor 512 MiB higher.
+DS41_MIN_FREE_MIB=3072
+DS41_PREBOOT_COMPACT=1
+DS41_HEALTH_TIMEOUT=300
+# Native Vision is ON by default; set DS41_VISION=0 for text-only serving (+211 MiB workspace saved).
+DS41_VISION=1
+
+# Keep the array on one line.
+# TP=2 launcher defaults: DS41_TP2_AVG_CAP=auto fills the RAM that is free at boot with experts and leaves 9.5 GiB for
+# the KV cache, the Engram cache and buffers. Both nodes use one number that fits on each of them. A number sets the
+# average per layer in places of 9 MiB instead. Also set: CUDA Graph decode, instant warm prefix continuation, 384 MiB
+# 4-way Engram cache, no duplicate Z2B GPU copy, and a cap on glibc malloc arenas against heap growth on ARM64.
+DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=384 DS41_TP2_AVG_CAP=auto DS41_TP2_CUDA_GRAPH=1 DS41_PREFIX_MICRO_CONT=1 DS41_Z2B_MXFP8=0 MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072)

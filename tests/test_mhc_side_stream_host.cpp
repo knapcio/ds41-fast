@@ -367,6 +367,22 @@ void test_env() {
     CHECK(mhc::side_stream_attn_at_core(M::kCoreOnly) && !mhc::side_stream_ffn(M::kCoreOnly), "2: core only");
     CHECK(mhc::side_stream_attn(M::kEntry) && !mhc::side_stream_attn_at_core(M::kEntry) &&
               mhc::side_stream_ffn(M::kEntry), "3: both at entry");
+    unsetenv("DS41_TP1_MHC_SIDE");
+    CHECK(!mhc::env_tp1_mhc_side(), "one node: off by default");
+    for (const char* v : {"", "0", "11", "on", " 1"}) {
+        setenv("DS41_TP1_MHC_SIDE", v, 1);
+        CHECK(!mhc::env_tp1_mhc_side(), "one node: only literal 1");
+    }
+    setenv("DS41_TP1_MHC_SIDE", "1", 1);
+    CHECK(mhc::env_tp1_mhc_side(), "one node: 1");
+    unsetenv("DS41_TP1_MHC_SIDE");
+    for (M m : {M::kOff, M::kCoreAndFfn, M::kCoreOnly, M::kEntry})
+        for (bool ffn : {false, true}) {
+            CHECK(!mhc::one_node_side_stream(false, true, m, ffn) && !mhc::one_node_side_stream(true, false, m, ffn),
+                  "one node: needs the switch and a decode segment");
+            CHECK(mhc::one_node_side_stream(true, true, m, ffn) == (m != M::kOff && !(ffn && m == M::kCoreOnly)),
+                  "one node: a sublayer is deferred only if the mode forks it");
+        }
     unsetenv("DS41_MHC_SIDE_STREAM");
     CHECK(mhc::env_mhc_side_stream() == M::kCoreAndFfn, "default mode 1");
     setenv("DS41_MHC_SIDE_STREAM", "0", 1);

@@ -19,10 +19,14 @@ pub const DS41_CAP_GRAMMAR_MASK: u64 = 1u64 << 9;
 pub const DS41_CAP_VISION_ASYNC: u64 = 1u64 << 10;
 /// Engine supports per-request GLP enable/disable via `ds41_submit_opts_t::flags`.
 pub const DS41_CAP_PER_REQ_GLP: u64 = 1u64 << 11;
+/// The library knows `DS41_REQ_FLAG_GRAMMAR`. An older one refuses a submit with that bit.
+pub const DS41_CAP_REQ_FLAG_GRAMMAR: u64 = 1u64 << 12;
 pub const DS41_REQ_FLAG_GLP_DISABLE: u8 = 1u8 << 0;
 pub const DS41_REQ_FLAG_GLP_ENABLE: u8 = 1u8 << 1;
+/// `set_request_grammar` comes right after this submit. See `Ds41SubmitOpts::with_grammar`.
+pub const DS41_REQ_FLAG_GRAMMAR: u8 = 1u8 << 2;
 #[allow(dead_code)]
-pub const DS41_REQ_FLAG_KNOWN_MASK: u8 = DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE;
+pub const DS41_REQ_FLAG_KNOWN_MASK: u8 = DS41_REQ_FLAG_GLP_DISABLE | DS41_REQ_FLAG_GLP_ENABLE | DS41_REQ_FLAG_GRAMMAR;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_NONE: u8 = 0;
@@ -174,6 +178,14 @@ impl Ds41SubmitOpts {
             && self.ignore_eos == 0
             && self.flags == 0
             && self.reserved == [0u8; 6]
+    }
+
+    /// The options for a request that gets a grammar, for a library with these capabilities.
+    pub fn with_grammar(mut self, capabilities: u64) -> Self {
+        if (capabilities & DS41_CAP_REQ_FLAG_GRAMMAR) != 0 {
+            self.flags |= DS41_REQ_FLAG_GRAMMAR;
+        }
+        self
     }
 }
 

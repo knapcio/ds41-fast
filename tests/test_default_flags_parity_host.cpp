@@ -158,6 +158,7 @@ int main() {
         "DS41_ATTN_L2PF_MB",
         "DS41_ATTN_L2PF_CTAS",
         "DS41_ATTN_L2PF_PACE_NS",
+        "DS41_ATTN_L2PF_LATE_JOIN",
         "DS41_ATTN_L2PF_MAX_M",
         "DS41_Z2B_BULK_L2_PREFETCH",
         "DS41_WPR_NO_STALE_PROMO",
@@ -280,6 +281,11 @@ int main() {
     assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
     assert(ds41::p20bd::env_attn_l2pf_pace_ns() == 128u);
     assert(ds41::p20bd::env_attn_l2pf_max_m() == 12);
+    assert(ds41::p20bd::env_attn_l2pf_cap_bytes(/*long_core=*/true) == 12ull * 1024 * 1024);
+    assert(ds41::p20bd::env_attn_l2pf_ctas(/*long_core=*/true) == 4);
+    assert(ds41::p20bd::env_attn_l2pf_late_join() == false);
+    assert(ds41::p20bd::env_attn_l2pf_late_join(/*long_core=*/true) == true);
+    assert(ds41::mhc_behind_ar::env_tp1_mhc_side() == false);
     assert(ds41::p20bd::env_z2b_bulk_l2_prefetch() == false);
     assert(ds41::p23b::env_wpr_no_stale_promo() == true);
     {
@@ -369,7 +375,7 @@ int main() {
     assert(ds41::wormhole::c1_rdma_stripe_env() == false);
     assert(ds41::lmhead_g16::env_enabled() == true);
     assert(ds41::lmhead_g16::env_max_rows() == 64);
-    assert(ds41::dspark_g16::env_enabled() == false);
+    assert(ds41::dspark_g16::env_enabled(2) == true && ds41::dspark_g16::env_enabled(4) == false);
     assert(ds41::early_work::mask() == (ds41::early_work::kDefaultMask | ds41::early_work::kSeedWide)); // DS41_DSPARK_PREP_FAST=1
     // Sequence-parallel prefill starts at 640 rows. BINV=1 can raise that, but not lower it.
     for (const auto& [text, binv0, binv1] : {std::tuple<const char*, int, int>{nullptr, 640, 640}, {"", 640, 640},

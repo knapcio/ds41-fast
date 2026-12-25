@@ -96,7 +96,7 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
     const auto& hdr = engine->vmm_loader.header();
     h.update(hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
     u64(engine->vmm_loader.num_tensors());
-    u64(engine->vmm_loader.payload_bytes());
+    u64(engine->vmm_loader.payload_bytes() + engine->draft_experts.absorbed_bytes());
     struct stat st{};
     if (!engine->cfg.pack_path || ::stat(engine->cfg.pack_path, &st) != 0) { *err = "cannot stat the pack"; return false; }
     u64(static_cast<uint64_t>(st.st_size));
@@ -226,6 +226,121 @@ inline void nvme_kv_note_leftover(const ds41_engine_t* engine) {
     }
 }
 
+// TP=2 NVMe Co-Tenancy Gate & Write Pacer (`write_qd = 2`, atomic `expert_demand_active`):
+// Credit: Christopher Owen (`_kv_uring.c`).
+// Pauses background NVMe KV L2 spill writes during active TP=2 decode or live cold expert demand
+// and bounds concurrent KV-L2 writes strictly to `kTp2NvmeKvWriteQd = 2`, resuming cleanly during
+// idle and prefill gaps. Strictly no-op on world_size != 2.
+inline constexpr uint32_t kTp2NvmeKvWriteQd = 2u;
+
+struct Tp2NvmeKvPacer {
+    std::atomic<uint32_t> expert_demand_active{0u};
+    std::atomic<uint32_t> active_write_qd{0u};
+
+    void enter_expert_demand() noexcept {
+        expert_demand_active.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    void exit_expert_demand() noexcept {
+        uint32_t cur = expert_demand_active.load(std::memory_order_acquire);
+        while (cur > 0u && !expert_demand_active.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+    bool is_expert_demand_active() const noexcept {
+        return expert_demand_active.load(std::memory_order_acquire) != 0u;
+    }
+
+    bool try_acquire_write_slot() noexcept {
+        if (is_expert_demand_active()) return false;
+        uint32_t cur = active_write_qd.load(std::memory_order_acquire);
+        while (true) {
+            if (is_expert_demand_active() || cur >= kTp2NvmeKvWriteQd) return false;
+            if (active_write_qd.compare_exchange_weak(cur, cur + 1u, std::memory_order_acq_rel)) {
+                if (is_expert_demand_active()) {
+                    release_write_slot();
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+
+    void release_write_slot() noexcept {
+        uint32_t cur = active_write_qd.load(std::memory_order_acquire);
+        while (cur > 0u && !active_write_qd.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+    }
+};
+
+inline Tp2NvmeKvPacer& tp2_nvme_kv_pacer() noexcept {
+    static Tp2NvmeKvPacer pacer;
+    return pacer;
+}
+
+inline bool nvme_kv_should_pause_for_tp2_decode_locked(
+    const ds41_engine_t* engine,
+    bool in_decode_step = false
+) noexcept {
+    if (!nvme_offload_active_locked(engine)) return false;
+    if (in_decode_step || engine->tp2_decode_active || tp2_nvme_kv_pacer().is_expert_demand_active()) return true;
+    if (engine->cfg.rank == 0u) {
+        for (const auto& kv : engine->reqs) {
+            if (kv.second.prefill_done > 0 && kv.second.prefill_done >= static_cast<int32_t>(kv.second.prompt.size())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline void nvme_kv_sync_offload_decode_pause_locked(
+    ds41_engine_t* engine,
+    bool in_decode_step
+) noexcept {
+    if (!engine) return;
+    const bool want_pause = nvme_kv_should_pause_for_tp2_decode_locked(engine, in_decode_step);
+    if (want_pause == engine->nvme_kv_tp2_decode_paused) return;
+    engine->nvme_kv_tp2_decode_paused = want_pause;
+    if (engine->nvme_kv) {
+        engine->nvme_kv->writer.pause(want_pause);
+    }
+}
+
+// RAII scope guard toggling TP=2 decode-active + atomic `expert_demand_active` state on BOTH
+// the runtime (NVMe arbiter / proxy) and the background NVMe KV L2 writer across a decode step,
+// and waking the active-inference-only Engram APST keepalive during active inference steps.
+struct Tp2DecodeActiveScopeGuard {
+    ds41_engine_t* eng = nullptr;
+    bool active = false;
+    bool engram_apst_active = false;
+
+    Tp2DecodeActiveScopeGuard(ds41_engine_t* e, bool is_decode) noexcept : eng(e) {
+        if (eng && eng->engram_store.any_active()) {
+            eng->engram_store.set_inference_active(true);
+            engram_apst_active = true;
+        }
+        if (!is_decode || !nvme_offload_active_locked(eng)) return;
+        active = true;
+        eng->tp2_decode_active = true;
+        tp2_nvme_kv_pacer().enter_expert_demand();
+        eng->tp4_runtime.tp2_set_decode_active(true);
+        nvme_kv_sync_offload_decode_pause_locked(eng, /*in_decode_step=*/true);
+    }
+
+    ~Tp2DecodeActiveScopeGuard() noexcept {
+        if (active && eng) {
+            eng->tp2_decode_active = false;
+            tp2_nvme_kv_pacer().exit_expert_demand();
+            eng->tp4_runtime.tp2_set_decode_active(false);
+            nvme_kv_sync_offload_decode_pause_locked(eng, /*in_decode_step=*/false);
+        }
+        if (engram_apst_active && eng) {
+            eng->engram_store.set_inference_active(false);
+            engram_apst_active = false;
+        }
+    }
+
+    Tp2DecodeActiveScopeGuard(const Tp2DecodeActiveScopeGuard&) = delete;
+    Tp2DecodeActiveScopeGuard& operator=(const Tp2DecodeActiveScopeGuard&) = delete;
+};
+
 // ---------------------------------------------------------------------------- spill
 // Every rank: queue the copy of a parked slot. Local problems only mean that this rank will vote
 // "no" when the record is wanted.
@@ -303,8 +418,19 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     const auto* rt = &engine->tp4_runtime;
     const int32_t spill_slot = c.slot;
     auto gpu_sync_lost = t->gpu_sync_lost;
-    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost](uint64_t off, size_t n, uint8_t* dst) -> bool {
+    const bool is_tp2 = nvme_offload_active_locked(engine);
+    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> nvk::CopyResult {
         if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
+        // Stage B W2: Enforce write_qd <= 2 and atomic expert_demand_active yield on TP=2!
+        struct WriteQdGuard {
+            bool active = false;
+            ~WriteQdGuard() noexcept { if (active) tp2_nvme_kv_pacer().release_write_slot(); }
+        } qd_guard{};
+        if (is_tp2) {
+            // A decode step is running. The writer asks again: a failed copy would lose the conversation for good.
+            if (!tp2_nvme_kv_pacer().try_acquire_write_slot()) return nvk::CopyResult::kBusy;
+            qd_guard.active = true;
+        }
         bool device = false;
         if (off == 0 && cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(ev_owner.get()), 0) != cudaSuccess) return false;
         const bool ok = segs->for_range(off, n, [&](uint8_t* p, size_t at, size_t bytes, bool dev) {
@@ -358,6 +484,10 @@ inline void nvme_kv_sync_index(NvmeKvState& t) {
 inline bool nvme_kv_spill_one_locked(ds41_engine_t* engine, bool flush, bool* began = nullptr) {
     if (began) *began = false;
     auto& t = *engine->nvme_kv;
+    if (!flush && nvme_kv_should_pause_for_tp2_decode_locked(engine, /*in_decode_step=*/false)) {
+        nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/true);
+        return true;
+    }
     const auto now = std::chrono::steady_clock::now();
     const auto delay = std::chrono::milliseconds(flush ? 0 : t.cfg.delay_ms);
     nvme_kv_sync_index(t);
@@ -534,11 +664,13 @@ inline bool nvme_kv_tick_due(const ds41_engine_t* engine, std::chrono::steady_cl
 // Rank 0: at most once per 250 ms. Returns false only if a broadcast failed.
 inline bool nvme_kv_tick_locked(ds41_engine_t* engine) {
     auto& t = *engine->nvme_kv;
+    nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
     if (engine->reqs.empty()) nvme_kv_maintain_locked(engine);
     const auto now = std::chrono::steady_clock::now();
     if (now < t.next_tick) return true;
     t.next_tick = now + std::chrono::milliseconds(250);
     if (!nvme_kv_expire_locked(engine)) return false;
+    if (engine->nvme_kv_tp2_decode_paused) return true;
     return nvme_kv_spill_one_locked(engine, /*flush=*/false);
 }
 
@@ -564,6 +696,9 @@ inline bool defer_step_maintenance_locked(ds41_engine_t* engine, const std::vect
 inline void nvme_kv_close(ds41_engine_t* engine) {
     if (!engine->nvme_kv) return;
     auto& t = *engine->nvme_kv;
+    // Release any TP=2 decode pause before draining shutdown spills.
+    engine->nvme_kv_tp2_decode_paused = false;
+    t.writer.pause(false);
     // Never schedule or drain spills if GPU stream synchronization was lost!
     if (t.has_gpu_sync_lost()) return;
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(t.cfg.flush_ms);
@@ -683,18 +818,19 @@ inline bool nvme_kv_apply_restore_locked(
         cudaStream_t s;
         bool* sync_fail = nullptr;
         std::shared_ptr<std::atomic<bool>> gpu_lost;
+        const bool* keep_paused = nullptr;
         InFlight(nvk::Writer& writer, cudaStream_t stream, bool* sf,
-                 std::shared_ptr<std::atomic<bool>> gl)
-            : w(writer), s(stream), sync_fail(sf), gpu_lost(std::move(gl)) { w.pause(true); }
+                 std::shared_ptr<std::atomic<bool>> gl, const bool* kp)
+            : w(writer), s(stream), sync_fail(sf), gpu_lost(std::move(gl)), keep_paused(kp) { w.pause(true); }
         ~InFlight() noexcept {
             if (cudaStreamSynchronize(s) != cudaSuccess) {
                 if (sync_fail) *sync_fail = true;
                 if (gpu_lost) gpu_lost->store(true, std::memory_order_release);
                 w.mark_gpu_faulted();
             }
-            w.pause(false);
+            w.pause(keep_paused != nullptr && *keep_paused);
         }
-    } in_flight(t.writer, rs, stream_sync_failed, t.gpu_sync_lost);
+    } in_flight(t.writer, rs, stream_sync_failed, t.gpu_sync_lost, &engine->nvme_kv_tp2_decode_paused);
     std::string err;
     bool ok = t.reader.read(
         r, t0 + std::chrono::milliseconds(t.cfg.deadline_ms),
@@ -711,6 +847,10 @@ inline bool nvme_kv_apply_restore_locked(
             }
             return true;
         }, &err);
+    if (t.reader.dead() && err != "reader is off") {
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a read did not end within DS41_NVME_KV_DEADLINE_MS=%lld: nothing is read from this file until the next start\n",
+                     engine->cfg.rank, static_cast<long long>(t.cfg.deadline_ms));
+    }
     const bool synced = cudaStreamSynchronize(rs) == cudaSuccess; // also before a rollback frees the pages
     if (!synced) mark_sync_failed();
     if (!ok || !synced) return fail(ok ? "device copy" : err);
@@ -794,7 +934,18 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
             }
             return reset_slot_local_fenced_locked(engine, c.slot);
         });
-    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed) {
+    // One more vote after a failed restore. Rank 0 cannot see the reader of another rank, and each new attempt with a dead
+    // one would cost a good record.
+    bool readers_ok = true, reader_vote_ok = true;
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kRolledBack) { // the same on every rank
+        reader_vote_ok = engine->tp4_runtime.vote_all_ranks(engine->nvme_kv && !engine->nvme_kv->reader.dead(), &readers_ok);
+    }
+    if (reader_vote_ok && !readers_ok && engine->nvme_kv && !engine->nvme_kv->restores_off) {
+        engine->nvme_kv->restores_off = true;
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a rank cannot read its stored conversations any more: no restores until the next start\n",
+                     engine->cfg.rank);
+    }
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed || !reader_vote_ok) {
         if (stream_sync_failed && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
             engine->tp4_runtime.mark_teardown_quarantined();
         }
@@ -819,7 +970,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
                                          uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
-    if (t.reader.dead() || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
+    if (t.reader.dead() || t.restores_off || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
     if (!nvme_kv_expire_locked(engine)) return false; // an expired record is never a candidate
     nvme_kv_sync_index(t);
     if (t.index.size() == 0u) return true;

@@ -129,6 +129,104 @@ inline ds41::bverify::ProposalCalibratorConfig parse_proposal_calibrator_config_
 }
 
 inline void latch_kv_vmm_fatal_locked(ds41_engine_t* engine, const char* why) noexcept;
+inline void nvme_kv_sync_offload_decode_pause_locked(ds41_engine_t* engine, bool in_decode_step = false) noexcept;
+
+// ============================================================================
+// NVMe Offload Engine Helpers for W <= 2 (Dynamic-K Governor, Sub-Pass Slicing &
+// Rank-Symmetric Post-Step NVMe Fault Vote — Strictly No-Op on WORLD=3/4!)
+// ============================================================================
+
+inline bool nvme_offload_active_locked(const ds41_engine_t* engine) noexcept {
+    return engine != nullptr &&
+           ds41::tp::uses_nvme_offload(static_cast<int>(engine->cfg.world_size)) &&
+           engine->use_tp4_runtime &&
+           engine->tp4_runtime.is_initialized() &&
+           engine->tp4_runtime.is_nvme_offload();
+}
+
+// Refresh DynamicKGovernor with deterministic lockstep runtime EWMA cold-miss rate
+// and binding min_layer_cap before selecting lossless speculative depth K (Rank 0).
+// `rt_split_row_limit`: larger batches leave the split decode path, so both planners price them higher.
+inline ds41::tp2::DynamicKDecision plan_nvme_offload_dynamic_k_step(
+    ds41::tp2::DynamicKGovernor& gov,
+    uint32_t active_reqs,
+    uint32_t req_max_k,
+    float rt_ewma_cold_miss_rate,
+    uint32_t rt_min_layer_cap,
+    uint32_t rt_split_row_limit
+) noexcept {
+    gov.update_split_row_limit(rt_split_row_limit);
+    if (rt_min_layer_cap >= ds41::tp2::kTopK) {
+        gov.update_min_layer_cap(rt_min_layer_cap);
+    }
+    if (std::isfinite(rt_ewma_cold_miss_rate) && rt_ewma_cold_miss_rate >= 0.0f) {
+        gov.set_observed_p_cold(static_cast<double>(rt_ewma_cold_miss_rate));
+    }
+    return gov.choose_k(active_reqs, req_max_k);
+}
+
+// Fair round-robin sub-pass slicing when active_reqs > max_reqs_per_pass (min_layer_cap / 6),
+// ensuring single-pass cache capacity M * 6 <= min_layer_cap is never breached.
+inline void slice_nvme_offload_subpass_batch(
+    std::vector<uint64_t>& elig_ids,
+    uint32_t max_reqs_per_pass,
+    uint64_t& rr_cursor
+) noexcept {
+    if (max_reqs_per_pass == 0u || elig_ids.size() <= static_cast<size_t>(max_reqs_per_pass)) {
+        return;
+    }
+    const size_t n = elig_ids.size();
+    const size_t cap = static_cast<size_t>(max_reqs_per_pass);
+    const size_t start = static_cast<size_t>(rr_cursor % static_cast<uint64_t>(n));
+    std::rotate(elig_ids.begin(), elig_ids.begin() + static_cast<std::ptrdiff_t>(start), elig_ids.end());
+    elig_ids.resize(cap);
+    rr_cursor += static_cast<uint64_t>(cap);
+}
+
+// Mandatory rank-symmetric post-step NVMe fault vote. At W=1 only the local fault state counts.
+// At W=2 it runs after every forward step on BOTH Rank 0 and Rank 1 using the fast host collective
+// (`vote_all_ranks`, which tolerates a poisoned GPU ring via allow_ring_fault=true) so if EITHER
+// rank hits an NVMe io_uring EIO, short read, or doorbell watchdog timeout, BOTH ranks latch
+// terminal fault cleanly without hanging and never emit corrupt tokens (0-ULP fail-closed!).
+// `decode_step`: the forward pass has returned its tokens and may have queued the DSpark seed or the next draft behind
+// them. The vote must not wait for that work, or the host could not accept while it runs.
+inline bool nvme_offload_fault_vote_locked(
+    ds41_engine_t* engine,
+    bool fwd_ok,
+    bool advance_step_counter = true,
+    bool decode_step = false
+) noexcept {
+    if (!nvme_offload_active_locked(engine)) {
+        return true;
+    }
+    const bool local_offload_fault = engine->tp4_runtime.nvme_offload_is_faulted();
+    const uint32_t local_fault = (!fwd_ok || local_offload_fault) ? 1u : 0u;
+    bool all_ok = (local_fault == 0u);
+    bool vote_ok = true;
+    if (engine->cluster.is_active()) {
+        vote_ok = engine->tp4_runtime.vote_all_ranks(local_fault == 0u, &all_ok, /*work_queued=*/decode_step);
+        if (vote_ok && all_ok && engine->cfg.rank == 0u) {
+            engine->cluster.note_collective_sync();
+        }
+    }
+    if (!vote_ok || !all_ok || local_fault != 0u) {
+        std::fprintf(stderr,
+            "[ds41_engine] rank=%u FATAL: NVMe offload post-step fault vote failed "
+            "(fwd_ok=%d, local_offload_fault=%d, vote_ok=%d, all_ok=%d); latching terminal fault\n",
+            engine->cfg.rank, fwd_ok ? 1 : 0, local_offload_fault ? 1 : 0,
+            vote_ok ? 1 : 0, all_ok ? 1 : 0);
+        engine->fatal_faulted = true;
+        engine->terminal_fault = true;
+        if (engine->cluster.is_active()) {
+            engine->cluster.mark_poisoned();
+        }
+        return false;
+    }
+    if (advance_step_counter) {
+        engine->tp4_runtime.nvme_offload_on_step_complete(++engine->nvme_offload_step_seq);
+    }
+    return true;
+}
 
 // Centralized spill cancellation + post-cancellation GPU fence verification: EVERY slot mutation
 // path (rank-0 eviction, worker reset/eviction, consuming adoption, rollback) calls this BEFORE
@@ -601,20 +699,48 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
         });
         st = s.co.start([engine]() -> bool {
             auto& run = engine->slice;
+            ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
+            std::vector<ds41::runtime::Ds41Tp4Runtime::SharedPrefillPart> in;
+            for (auto& p : run.parts) {
+                in.push_back({run.slot_ids.data() + p.first, run.token_ids.data() + p.first, run.positions.data() + p.first,
+                              p.rows, run.sample_params.empty() ? nullptr : run.sample_params.data() + p.first, &p.fout,
+                              p.prompt_total_len});
+            }
+            if (run.shared) return engine->tp4_runtime.forward_tokens_shared(in, &run.err);
             return engine->tp4_runtime.forward_tokens(
-                run.slot_ids.data(), run.token_ids.data(), run.positions.data(), run.rows(),
-                run.sample_params.empty() ? nullptr : run.sample_params.data(),
-                &run.fout, nullptr, nullptr, &run.err, run.prompt_total_len);
+                in[0].slot_ids, in[0].token_ids, in[0].positions, in[0].M, in[0].sample_params, in[0].out,
+                nullptr, nullptr, &run.err, in[0].prompt_total_len);
         });
     } else {
+        ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
         st = s.co.resume();
     }
     if (st == State::Suspended) {
+        if (!nvme_offload_fault_vote_locked(engine, /*fwd_ok=*/true, /*advance_step_counter=*/false)) {
+            engine->tp4_runtime.set_prefill_slice_abandoning(true);
+            s.co.abort();
+            engine->tp4_runtime.set_prefill_slice_abandoning(false);
+            engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);
+            if (s.has_vision_roce_tx || engine->cluster.is_active()) {
+                engine->cluster.abort_after_vision_fault();
+                s.has_vision_roce_tx = false;
+                s.vision_tx_is_roce = false;
+                engine->tp4_runtime.set_next_vision_inject(nullptr);
+                engine->tp4_runtime.set_next_vision_class(false);
+                engine->engram_store.drop_parked_batch();
+                engine->engram_store.request_cancel_nonblocking();
+                slice_vis_owner.completed_normally = true;
+            }
+            return SliceStep::Failed;
+        }
         slice_vis_owner.completed_normally = true;
         return SliceStep::Suspended;
     }
     engine->tp4_runtime.set_prefill_slice(nullptr, nullptr);
-    if (st == State::Done && s.co.result()) {
+    const bool slice_done_ok = (st == State::Done && s.co.result());
+    const bool tp2_slice_ok = nvme_offload_fault_vote_locked(
+        engine, slice_done_ok, /*advance_step_counter=*/true);
+    if (slice_done_ok && tp2_slice_ok) {
         slice_vis_owner.completed_normally = true;
         return SliceStep::Done;
     }
@@ -658,13 +784,15 @@ inline void abandon_prefill_slice_locked(ds41_engine_t* engine) noexcept {
 }
 
 // A sliced chunk finished: retire its Engram batch. The next chunk's lookahead is parked so that the
-// decode steps before that chunk do not throw it away.
-inline bool finish_sliced_engram_locked(ds41_engine_t* engine, bool final_chunk) noexcept {
+// decode steps before that chunk do not throw it away. A pass of forward_tokens_shared() has none.
+inline bool finish_sliced_engram_locked(ds41_engine_t* engine) noexcept {
+    const auto& s = engine->slice;
     engine->engram_store.finish_batch(/*preserve_launched_lookahead=*/true);
-    return final_chunk || engine->engram_store.park_batch();
+    return s.shared || s.parts[0].final_chunk || engine->engram_store.park_batch();
 }
 
-// DS41_PREFILL_DIGEST=1: state left behind by a single-slot prefill chunk, for exactness tests.
+// DS41_PREFILL_DIGEST: state left behind by a single-slot prefill chunk, for exactness tests. 2 also keeps the chunks
+// of DS41_TP1_LAYER_MAJOR together, so that only the line behind the last chunk of a prompt compares.
 inline void log_prefill_digest_locked(
     ds41_engine_t* engine, int32_t slot, int32_t pos0, int rows, uint32_t prompt_total_len
 ) {
@@ -842,7 +970,8 @@ inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const 
 
 // DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on
 // every rank, with prefix parking on or off. Two boots that print equal lines for a prompt entered
-// decode in the same state; otherwise the first unequal ring names the layer.
+// decode in the same state; otherwise the first unequal ring names the layer. The line index_spread has the largest
+// spread of the block scales inside one index key and inside one query since the start, in powers of two.
 inline bool prefix_digest_enabled() noexcept {
     static const bool on = []() noexcept {
         const char* e = std::getenv("DS41_PREFIX_DIGEST");
@@ -873,6 +1002,7 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
                          pages.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
     constexpr size_t kEntry = 288, kPage = 64 * kEntry;
     std::vector<uint8_t> buf(kPage), ibuf(sizeof(ds41::longctx::PackedIndexPage));
+    static int key_spread = 0; // the largest one inside a key so far
     for (int src = 0; ok && src < ds41::kNumKvSources; ++src) {
         uint64_t h = mix(nullptr, 0), hi = h;
         for (int p = 0; ok && p * 64 < c.comp_len[src]; ++p) {
@@ -886,9 +1016,21 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
                     if ((v & 0xF0u) == 0x80u) v &= 0x0Fu;
                 }
             h = mix(buf.data(), n * kEntry, h);
-            if (n == 64 && kv.d_idx_k_packed_pool()) { // a partial page has undefined tail bytes
+            if (kv.d_idx_k_packed_pool()) {
                 ok = ok && cudaMemcpy(ibuf.data(), kv.d_idx_k_packed_pool() + phys, ibuf.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
-                hi = mix(ibuf.data(), ibuf.size(), hi);
+                // Values, not bytes: large local chunks encode a key a second time, with another block scale.
+                const auto* pg = reinterpret_cast<const ds41::longctx::PackedIndexPage*>(ibuf.data());
+                for (size_t e = 0; e < n; ++e)
+                    key_spread = std::max(key_spread, ds41::kv_layout::index_scale_spread(*pg, static_cast<int>(e)));
+                float key[128];
+                for (int e = 0; n == 64 && e < 64; ++e) { // the hash leaves out partial pages
+                    for (int d = 0; d < 128; ++d) {
+                        // + 0.0f: -0 and +0 have the same value.
+                        key[d] = ds41::kv_layout::unpack_fp4(pg->values[e], d,
+                                                            std::ldexp(1.0f, int(pg->scales[e][d >> 5]) - 127)) + 0.0f;
+                    }
+                    hi = mix(key, sizeof(key), hi);
+                }
             }
             if (p % 32 == 31) { add(comp, h); add(idx, hi); } // running hash every 2,048 entries
         }
@@ -904,6 +1046,8 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
     std::fprintf(stderr, "[ds41_engine] prefix_digest rank=%u seq=%d ok=%d last,taps,dspark=%s dwin=%d/%d carry_pos=%d,%d,%d rings=%s comp=%s idx=%s\n",
                  engine->cfg.rank, c.seq_len, ok ? 1 : 0, tail.c_str(), c.dspark_win_last_pos, c.dspark_win_valid_count,
                  c.carry_pos[0], c.carry_pos[1], c.carry_pos[2], rings.c_str(), comp.c_str(), idx.c_str());
+    std::fprintf(stderr, "[ds41_engine] index_spread rank=%u keys=%d queries=%d\n",
+                 engine->cfg.rank, key_spread, engine->tp4_runtime.index_query_spread());
 }
 
 inline void abort_cluster_fatal_locked(ds41_engine_t* engine) noexcept {
@@ -921,6 +1065,7 @@ inline void abort_cluster_fatal_locked(ds41_engine_t* engine) noexcept {
         const bool preserve_gpu =
             (engine->use_tp4_runtime && engine->tp4_runtime.teardown_quarantined()) ||
             nvme_kv_gpu_sync_lost(engine->nvme_kv);
+        engine->tp4_runtime.release_tp2_ring_borrows(preserve_gpu); // before the ring slab goes away
         if (!engine->cluster.shutdown_and_close(false, preserve_gpu)) {
             if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
                 engine->tp4_runtime.mark_teardown_quarantined();
@@ -1506,8 +1651,11 @@ inline ds41::prefix_resume::Plan plan_l20_resume_locked(
 }
 
 // Prefix-cache outcome counters of one request, once its reuse is final: at admission, or for a
-// held request (DS41_PREFIX_INFLIGHT_SHARE) when it leaves the hold.
-inline void note_prefix_outcome_locked(ds41_engine_t* engine, const ActiveReq& r) noexcept {
+// held request (DS41_PREFIX_INFLIGHT_SHARE) when it leaves the hold. With DS41_PREFIX_SPLIT a queued prompt may still begin to
+// wait, so a miss counts at its first chunk.
+inline void note_prefix_outcome_locked(ds41_engine_t* engine, ActiveReq& r) noexcept {
+    if (r.prefix_outcome_noted || r.split_key != 0ULL) return;
+    r.prefix_outcome_noted = true;
     auto& ps = engine->prefix_stats;
     switch (r.prefix_kind) {
         case DS41_PREFIX_KIND_EXACT:  ps.exact_hits++; break;
@@ -1530,8 +1678,126 @@ inline bool prefix_inflight_active(const ds41_engine_t* engine) noexcept {
            engine->prefix_park_enabled && engine->prefix_resume_level > 0 && engine->batch_invariant_exact;
 }
 
-// Every running request as a donor candidate, oldest admission first.
-inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(const ds41_engine_t* engine) {
+// DS41_DECODE_SHARE on one rank: next to an answer the chunks of a prompt run as passes that stop between layers.
+inline bool passes_beside_answers(const ds41_engine_t* engine) {
+    return engine->slice.share.on() && engine->slice.cfg.force_mask == 0u && !engine->cluster.is_active() && engine->use_tp4_runtime &&
+           !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
+}
+
+// Does a step count the running answers before it picks prefill? If not, no rule for prefill depends on them. One rank
+// counts them only for DS41_DECODE_SHARE.
+inline bool step_counts_answers(const ds41_engine_t* engine) {
+    const auto& slice = engine->slice;
+    return (slice.cfg.enabled && engine->cluster.is_active()) || slice.cfg.force_mask != 0u || slice.active() ||
+           (slice.share.on() && slice.cfg.force_mask == 0u) ||
+           (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
+}
+
+// Prompts up to 2,048 tokens go together in one batch if the experts are on the drive (DS41_PACKED_SHORT_PREFILL).
+inline bool packed_short_prefill(const ds41_engine_t* engine) {
+    return engine->slice.cfg.packed_short.enabled &&
+           (nvme_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
+}
+inline int32_t short_prompt_rows(const ds41_engine_t* engine) {
+    const int32_t rows = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
+    return packed_short_prefill(engine) ? std::max<int32_t>(rows, engine->slice.cfg.packed_short.max_prompt_tokens) : rows;
+}
+// Rows of one batch of short prompts, and how many of them a step takes.
+inline int short_batch_rows(const ds41_engine_t* engine) {
+    const bool dspark = engine->tp4_runtime.has_dspark();
+    const int cap = dspark ? std::min(ds41::kPrefillBatchMaxRows, dspark_batch_tap_row_cap(engine)) : ds41::kPrefillBatchMaxRows;
+    if (!packed_short_prefill(engine)) return cap;
+    const bool clamp = engine->batch_invariant_exact || dspark;
+    const int rows = ds41::packed_prefill::PackedShortPrefillPlanner(engine->slice.cfg.packed_short)
+                         .effective_batch_cap(cap, engine->max_prefill_chunk, clamp);
+    return clamp ? std::min(rows, cap) : rows;
+}
+inline int32_t max_short_prompts(const ds41_engine_t* engine) noexcept {
+    return engine->batch_prefill_enabled ? static_cast<int32_t>(std::max<uint32_t>(16u, engine->cfg.max_slots)) : 4;
+}
+inline ds41::PrefillOrder prefill_order_of(const ds41_engine_t* engine) {
+    ds41::PrefillOrder order = engine->prefill_order;
+    order.one_group = (engine->slice.share.on() && engine->slice.cfg.force_mask == 0u) || nvme_offload_active_locked(engine);
+    return order;
+}
+
+// DS41_PREFILL_EVEN_ROWS for a prompt without images.
+inline int32_t text_even_rows(const ds41_engine_t* engine) {
+    return nvme_offload_active_locked(engine) ? engine->prefill_even_rows : 0;
+}
+
+// Do the rows [lo, hi) of this prompt run as a vision chunk? After a reused prefix (DS41_PREFIX_XMODAL) also if the cold
+// chunk of these rows holds an image that is already in the prefix.
+inline bool is_vision_chunk(const ds41_engine_t* engine, const ActiveReq& q, int32_t lo, int32_t hi) noexcept {
+    if (!engine->vision_enabled) return false;
+    if (q.has_vision && !q.vis_positions.empty()) {
+        const auto it = std::lower_bound(q.vis_positions.begin(), q.vis_positions.end(), static_cast<uint32_t>(lo));
+        if (it != q.vis_positions.end() && *it < static_cast<uint32_t>(hi)) return true;
+    }
+    return engine->prefix_xmodal_enabled &&
+           ds41::prefix_image::chunk_vision_class(q.images, lo, hi, engine->max_prefill_chunk, q.prefix_reused > 0);
+}
+
+// DS41_PREFILL_SHARED: do prompts share passes, is this one in the prefill queue, and can its next chunk take part?
+inline bool prompts_share_passes(const ds41_engine_t* engine) {
+    return engine->use_tp4_runtime && engine->tp4_runtime.shared_prefill_max_parts() >= 2 && engine->slice.cfg.force_mask == 0u &&
+           !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
+}
+inline bool waits_for_prefill(const ActiveReq& q) noexcept {
+    return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
+           q.prefill_done < static_cast<int32_t>(q.prompt.size());
+}
+inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noexcept {
+    const int32_t end = std::min(static_cast<int32_t>(q.prompt.size()), q.prefill_done + engine->max_prefill_chunk);
+    return waits_for_prefill(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 &&
+           !is_vision_chunk(engine, q, q.prefill_done, end);
+}
+
+// Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
+// shares with nothing, so such requests do not count.
+inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engine) {
+    ds41::reuse_cost::Passes p{};
+    if (!engine->use_tp4_runtime || engine->tp4_runtime.glp_loaded_active()) return p;
+    p.chunk = engine->max_prefill_chunk;
+    p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
+    p.short_rows = short_prompt_rows(engine);
+    p.even_rows = text_even_rows(engine);
+    p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
+    const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
+    p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
+    const bool beside_answers = !step_counts_answers(engine) || passes_beside_answers(engine);
+    for (const auto& [id, q] : engine->reqs) {
+        if (q.cancelled || q.faulted()) continue;
+        const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
+        if (left <= 0 && !beside_answers) p.own = 0; // then the chunks of one prompt go one by one
+        if (waits_for_prefill(q) && engine->slice.suspended_part(id) == nullptr) {
+            p.note_waiting(static_cast<int>(q.prompt.size()), left, can_share_pass(engine, q));
+        }
+    }
+    return p;
+}
+
+// The same for the rule of DS41_PREFIX_PASS_COST. Without it every reuse pays.
+inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
+    return engine->prefix_pass_cost_enabled ? prefill_passes_locked(engine) : ds41::reuse_cost::Passes{};
+}
+
+// The same as the request itself sees it.
+inline ds41::reuse_cost::Passes expert_passes_for_locked(const ds41_engine_t* engine, const ActiveReq& r) {
+    return ds41::reuse_cost::for_request(expert_passes_locked(engine), r.grammar.active());
+}
+
+// Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
+inline bool reuse_pays(uint64_t request_id, int32_t P, const char* what, int32_t start, int32_t first_chunk,
+                       const ds41::reuse_cost::Passes& passes, int64_t margin = ds41::reuse_cost::kMargin) {
+    if (ds41::reuse_cost::pays(P, start, first_chunk, passes, margin)) return true;
+    std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
+                 static_cast<unsigned long long>(request_id), P, what, start, passes.waiting);
+    return false;
+}
+
+// Every running request as a donor candidate, oldest admission first. `internal`: for an internal request (DS41_PREFIX_SPLIT).
+inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(const ds41_engine_t* engine, bool internal) {
     std::vector<ds41::prefix_resume::LiveDonor> out;
     out.reserve(engine->reqs.size());
     const auto& pool = engine->tp4_runtime.kv_pool();
@@ -1548,15 +1814,16 @@ inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(con
         d.prefill_done = q.prefill_done;
         // A suspended chunk (DS41_PREFILL_SLICE) is already cut and has cleared resume_first_chunk.
         // A chunk with forced prefill kernels (DS41_PREFIX_MICRO_CONT) is never sliced.
-        const bool suspended = engine->slice.active() && engine->slice.request_id == id;
-        d.first_chunk = suspended ? engine->slice.rows() : q.resume_first_chunk;
+        const auto* suspended = engine->slice.suspended_part(id);
+        d.first_chunk = suspended ? suspended->rows : q.resume_first_chunk;
         d.first_forced = !suspended && q.resume_force_class;
         d.seq_len = pool.slot_seq_len(q.slot_id);
         d.redirect_armed = pool.resume_redirect_armed(q.slot_id);
         d.cancelled = q.cancelled;
         d.faulted = q.faulted() || engine->tp4_runtime.slot_state_faulted(q.slot_id);
         d.waiting = q.inflight_hold.active();
-        d.no_reuse = q.vision_no_park || q.resume_no_park || q.live_donor_refused;
+        d.no_reuse = q.vision_no_park || q.resume_no_park || q.live_donor_refused ||
+                     (internal && !ds41::prefix_split::may_lead_internal(q.prefill_done, suspended != nullptr));
         d.prov = engine->slot_resume_prov[static_cast<size_t>(q.slot_id)];
         out.push_back(d);
     }
@@ -1575,11 +1842,22 @@ inline bool donor_history_matches_locked(
     return h.size() >= static_cast<size_t>(keep_len) && std::equal(prompt, prompt + keep_len, h.begin());
 }
 
+// For ds41::prefix_split::closes_circle(): replaces `id` by the request that it waits for.
+inline bool next_leader_locked(const ds41_engine_t* engine, uint64_t& id) noexcept {
+    const auto it = engine->reqs.find(id);
+    if (it == engine->reqs.end() || !it->second.inflight_hold.active()) return false;
+    const auto& h = it->second.inflight_hold;
+    const auto lead = engine->reqs.find(h.leader_id);
+    if (lead == engine->reqs.end() || lead->second.admit_serial != h.leader_serial) return false;
+    id = h.leader_id;
+    return true;
+}
+
 // Plan a held request again: against the running requests and, since its leader may have parked
 // (finished, or cancelled with DS41_PREFIX_CANCEL_PARK), the parked slots.
 inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_engine_t* engine, const ActiveReq& r) {
     namespace pr = ds41::prefix_resume;
-    std::vector<pr::LiveDonor> donors = live_prefix_donors_locked(engine);
+    std::vector<pr::LiveDonor> donors = live_prefix_donors_locked(engine, r.split_key != 0ULL);
     auto parked = engine->parked_mgr.lcp_candidates_in_namespace(
         r.prompt.data(), r.prompt.size(), pr::kMinInflightShareTokens, r.cache_ns_id, r.cache_salt_id);
     std::sort(parked.begin(), parked.end(), [](const auto& a, const auto& b) {
@@ -1620,13 +1898,23 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
         !donor_history_matches_locked(engine, c.slot_id, r.prompt.data(), c.plan.keep_len)) {
         c = pr::InflightChoice{};
     }
+    // The leader may have left without the prefix that made the wait worth it.
+    if (c.action != pr::InflightAction::kNone && !r.has_vision && r.images.empty() &&
+        !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk,
+                    expert_passes_for_locked(engine, r))) {
+        c = pr::InflightChoice{};
+    }
+    if (engine->prefix_split_enabled && c.action == pr::InflightAction::kHold &&
+        ds41::prefix_split::closes_circle(r.params.request_id, c.request_id, [&](uint64_t& x) { return next_leader_locked(engine, x); })) {
+        c = pr::InflightChoice{};
+    }
     return c;
 }
 
 inline void hold_for_leader_locked(ActiveReq& r, uint64_t id, const ds41::prefix_resume::InflightChoice& c) {
     if (!r.inflight_hold.active()) r.inflight_hold_t0 = std::chrono::steady_clock::now();
     const bool new_leader = r.inflight_hold.leader_serial != c.serial;
-    r.inflight_hold = {c.request_id, c.serial, c.donor_done, c.plan.keep_len};
+    r.inflight_hold = {c.request_id, c.serial, c.donor_done, c.plan.keep_len, c.split};
     if (new_leader) {
         std::fprintf(stderr,
             "[ds41_engine] prefix_inflight hold req=%llu slot=%d leader=%llu donor=%d P=%zu lcp=%d keep=%d "
@@ -1636,11 +1924,234 @@ inline void hold_for_leader_locked(ActiveReq& r, uint64_t id, const ds41::prefix
     }
 }
 
+// ============================================================================
+// DS41_PREFIX_SPLIT (rank 0, include/ds41_prefix_split.hpp)
+// ============================================================================
+// Internal requests as leaders for a request of this namespace and salt.
+inline std::vector<ds41::prefix_split::Leader> split_leaders_locked(const ds41_engine_t* engine, uint64_t ns_id, uint64_t salt_id) {
+    std::vector<ds41::prefix_split::Leader> out;
+    for (const auto& [id, q] : engine->reqs) {
+        if (q.split_key == 0ULL) continue;
+        const int32_t len = static_cast<int32_t>(q.prompt.size());
+        // Cancelled behind its prompt end: it parks in the next step.
+        const bool usable = q.cache_ns_id == ns_id && q.cache_salt_id == salt_id && !q.faulted() &&
+                            (!q.cancelled || (q.prefill_done >= len && !q.exact_prefix_hit_pending_sample));
+        out.push_back({id, q.admit_serial, q.prompt.data(), len, q.prefill_done, q.slot_id, usable});
+    }
+    return out;
+}
+
+inline ds41::prefix_split::Party split_party(const ds41_engine_t* engine, uint64_t id, const ActiveReq& q) noexcept {
+    return {q.admit_serial, q.inflight_hold.active() && q.inflight_hold.split ? q.inflight_hold.leader_serial : 0u,
+            q.split_key != 0ULL, q.cancelled, q.faulted(), engine->slice.suspended_part(id) != nullptr};
+}
+
+inline ds41::prefix_resume::InflightChoice split_hold_choice(const ds41::prefix_split::Leader& l) noexcept {
+    ds41::prefix_resume::InflightChoice c{ds41::prefix_resume::InflightAction::kHold, {}, l.slot_id, l.request_id, l.serial, l.prefill_done, true};
+    c.plan.keep_len = c.plan.replay_start = c.plan.lcp = l.len;
+    return c;
+}
+
+// Is only a short chunk behind a shared beginning sure to be faster than a cold prompt (ds41::prefix_split::max_rest)?
+inline bool split_short_only_locked(const ds41_engine_t* engine, bool grammar) {
+    return ds41::reuse_cost::for_request(prefill_passes_locked(engine), grammar).shared();
+}
+
+// Can this queued prompt wait for the prefill of its first `cut` tokens?
+inline bool may_wait_for_beginning_locked(const ds41_engine_t* engine, uint64_t id, const ActiveReq& q, int32_t cut) {
+    namespace ps = ds41::prefix_split;
+    const int32_t P = static_cast<int32_t>(q.prompt.size());
+    return waits_for_prefill(q) && !q.has_vision && q.images.empty() &&
+           ps::may_start_waiting(split_party(engine, id, q), q.prefill_done) &&
+           ps::worth(cut, P, 0, ps::kCheckpointMinTokens, split_short_only_locked(engine, q.grammar.active())) &&
+           ps::continuation_allowed(cut, P, engine->max_prefill_chunk, prefix_dispatch_thresholds(engine, q.glp_active));
+}
+
+// Prompts that were queued before anybody shared their beginning wait for the new internal request too, if they have not
+// computed a row yet. Several conversations often start at once, and the first one would compute the beginning a second time.
+inline void hold_queued_prompts_locked(ds41_engine_t* engine, uint64_t leader_id) {
+    namespace ps = ds41::prefix_split;
+    for (auto& [id, q] : engine->reqs) {
+        const auto leaders = split_leaders_locked(engine, q.cache_ns_id, q.cache_salt_id);
+        const int best = ps::pick_leader(leaders, q.prompt.data(), static_cast<int32_t>(q.prompt.size()), 0, ps::kCheckpointMinTokens,
+                                         split_short_only_locked(engine, q.grammar.active()));
+        if (best < 0 || leaders[static_cast<size_t>(best)].request_id != leader_id) continue;
+        const auto& l = leaders[static_cast<size_t>(best)];
+        if (!may_wait_for_beginning_locked(engine, id, q, l.len)) continue;
+        if (ps::closes_circle(id, leader_id, [&](uint64_t& x) { return next_leader_locked(engine, x); })) continue;
+        hold_for_leader_locked(q, id, split_hold_choice(l));
+    }
+}
+
+// The prefill queue as ds41::prefix_split::forecast() sees it. `not_begun`: the ids of its internal requests, oldest first.
+inline ds41::prefix_split::Line split_line_locked(const ds41_engine_t* engine, std::vector<uint64_t>& not_begun) {
+    ds41::prefix_split::Line line;
+    std::vector<uint64_t> serials;
+    for (const auto& [id, q] : engine->reqs) { // these ids grow
+        if (q.split_key == 0ULL || q.cancelled || q.faulted() || q.prefill_done > 0 || engine->slice.suspended_part(id) != nullptr) continue;
+        not_begun.push_back(id);
+        serials.push_back(q.admit_serial);
+        line.beginnings.push_back({static_cast<int32_t>(q.prompt.size()), 0});
+    }
+    for (const auto& [id, q] : engine->reqs) {
+        line.others_share |= q.inflight_hold.active() && !q.inflight_hold.split && !q.cancelled && !q.faulted();
+        const uint64_t leader = split_party(engine, id, q).leader;
+        const bool holds = leader != 0u && !q.cancelled && !q.faulted();
+        if (q.split_key != 0ULL || (!holds && (!waits_for_prefill(q) || engine->slice.suspended_part(id) != nullptr))) continue;
+        const int32_t P = static_cast<int32_t>(q.prompt.size());
+        ds41::prefix_split::Line::Prompt p;
+        p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? 0 : text_even_rows(engine)};
+        p.cold.alone = holds ? q.grammar.active() : !can_share_pass(engine, q);
+        if (holds) {
+            const auto at = std::find(serials.begin(), serials.end(), leader);
+            if (at != serials.end()) {
+                p.beginning = static_cast<int>(at - serials.begin());
+            } else if (uint64_t x = id; next_leader_locked(engine, x)) { // the beginning is on the way: the chunk behind it is left
+                p.cold.item.remaining_tokens = P - q.inflight_hold.keep_len;
+                p.cold.alone = true;
+            } else {
+                line.others_share = true;
+            }
+        }
+        line.prompts.push_back(p);
+    }
+    return line;
+}
+
+inline bool split_pays_locked(const ds41_engine_t* engine, const ds41::prefix_split::Line& line) {
+    const auto passes = prefill_passes_locked(engine);
+    ds41::prefill_forecast::Shape shape;
+    shape.chunk = engine->max_prefill_chunk;
+    shape.prompts = passes.prompts;
+    shape.own = passes.own;
+    shape.own_tail = passes.own_tail;
+    shape.short_rows = short_prompt_rows(engine);
+    shape.batch_rows = engine->batch_prefill_enabled ? short_batch_rows(engine) : 1;
+    shape.max_short = max_short_prompts(engine);
+    shape.order = prefill_order_of(engine);
+    shape.fairness = engine->prefill_fairness;
+    const int32_t level = prefix_inflight_active(engine) ? engine->prefix_resume_level : 0;
+    return ds41::prefix_split::waiting_pays(shape, line, level, prefix_dispatch_thresholds(engine));
+}
+
+// Does a live request still wait for the internal request with this serial?
+inline bool split_awaited_locked(const ds41_engine_t* engine, uint64_t serial) noexcept {
+    return std::any_of(engine->reqs.begin(), engine->reqs.end(), [&](const auto& kv) {
+        return ds41::prefix_split::waits_for(split_party(engine, kv.first, kv.second), serial);
+    });
+}
+
+// What a request that starts from the parked checkpoint `donor` records about it. A shared beginning is no part of the
+// conversation: without tokens the link joins no lineage (DS41_PREFIX_CHAIN_MAX) and gives no discount. Who holds its
+// pages is a question for the page tables (Ds41KvPool::slots_share_pages), as after a numerical fault.
+inline ds41::ParkedSlotPrefixManager::ShareLink share_link_of_locked(ds41_engine_t* engine, int32_t donor, int32_t hit_len) {
+    const uint64_t key = engine->parked_mgr.split_key(donor);
+    if (key != 0ULL) engine->split_ledger.used(key);
+    return {donor, engine->parked_mgr.parked_serial(donor), key != 0ULL ? 0 : ds41::prefix_resume::shared_prefix_tokens(hit_len)};
+}
+
+inline bool share_child_from_parked_lockstep_locked(ds41_engine_t* engine, int32_t child_slot, int32_t donor_slot,
+                                                    int32_t ckpt_id, int32_t hit_len, bool* committed);
+
+// The leader of a split hold has left. If its checkpoint is there, `r` continues from it exactly as a request does that
+// finds it at admission. Otherwise it is as without the switch: it prefills cold, or the caller plans it again, as an ordinary
+// hold whose leader has left (DS41_PREFIX_INFLIGHT_SHARE). Returns false only on a fatal error.
+inline bool finish_split_hold_locked(ds41_engine_t* engine, uint64_t id, ActiveReq& r) {
+    namespace pr = ds41::prefix_resume;
+    const double held_ms = StepProfileStats::ms_since(r.inflight_hold_t0);
+    const int32_t P = static_cast<int32_t>(r.prompt.size());
+    pr::InflightHold ordinary = r.inflight_hold;
+    ordinary.split = false;
+    r.inflight_hold = pr::InflightHold{};
+    pr::CkptGateResult gate{};
+    const auto m = engine->parked_mgr.find_longest_match_if_in_namespace(
+        r.prompt.data(), r.prompt.size(), r.cache_ns_id, r.cache_salt_id,
+        [&](const ds41::ParkedSlotPrefixManager::MatchResult& c) {
+            const size_t s = static_cast<size_t>(c.slot_id);
+            if (engine->parked_mgr.split_key(c.slot_id) == 0ULL || c.ckpt_id != 0 || c.exact_full_prompt) return false;
+            const auto& snap = engine->slot_checkpoints[s][0];
+            if (!pr::share_snapshot_eligible(snap.valid(), snap.resident_in_place, snap.seq_len, c.hit_len)) return false;
+            gate = pr::checkpoint_gate(0, c.hit_len, P, engine->max_prefill_chunk, engine->slot_resume_prov[s],
+                                       prefix_dispatch_thresholds(engine, r.glp_active), engine->prefix_micro_cont_enabled);
+            return gate.allowed();
+        });
+    bool committed = false;
+    if (m.found) {
+        if (!flush_pending_async_checkpoint_locked(engine)) return false;
+        engine->step_committed_mutation = true; // as in resolve_inflight_holds_locked
+        if (!share_child_from_parked_lockstep_locked(engine, r.slot_id, m.slot_id, 0, m.hit_len, &committed)) {
+            if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "prefix_split attach fatal");
+            return false;
+        }
+        if (!committed) engine->slot_in_use[static_cast<size_t>(r.slot_id)] = 1u; // every rank reset it, `r` still owns it
+    }
+    if (committed) {
+        r.prefill_done = r.next_pos = m.hit_len;
+        r.resume_first_chunk = gate.first_chunk;
+        r.resume_force_class = gate.force_prefill_class;
+        r.micro_cont = gate.micro;
+        r.prompt_ckpt_len = 0;
+        r.prefix_kind = DS41_PREFIX_KIND_CKPT;
+        r.prefix_reused = m.hit_len;
+        r.share_link = share_link_of_locked(engine, m.slot_id, m.hit_len);
+        engine->metrics.prefix_cache_hits++;
+        engine->prefix_stats.shared_adoptions++;
+    }
+    // It keeps the hold until it is planned: a waiting request is no donor, so it does not find itself.
+    if (!committed && prefix_inflight_active(engine)) r.inflight_hold = ordinary;
+    else note_prefix_outcome_locked(engine, r);
+    std::fprintf(stderr, "[ds41_engine] prefix_split %s req=%llu slot=%d hit=%d P=%d donor=%d held_ms=%.1f\n",
+                 committed ? "attach" : "release", static_cast<unsigned long long>(id), r.slot_id,
+                 committed ? m.hit_len : 0, P, committed ? m.slot_id : -1, held_ms);
+    return true;
+}
+
+// The internal request with this serial has been withdrawn. Those that waited for it are what they would have been without it, before
+// the next prompt is planned: in the queue, or behind a running prompt. If one can use cached rows at once, the next step does that.
+inline void release_split_holds_locked(ds41_engine_t* engine, uint64_t serial) {
+    namespace pr = ds41::prefix_resume;
+    std::vector<std::pair<uint64_t, uint64_t>> held; // (admission, request id)
+    for (const auto& [id, q] : engine->reqs) {
+        if (ds41::prefix_split::waits_for(split_party(engine, id, q), serial)) held.emplace_back(q.admit_serial, id);
+    }
+    std::sort(held.begin(), held.end());
+    for (const auto& [_, id] : held) {
+        ActiveReq& r = engine->reqs.at(id);
+        r.inflight_hold.split = false;
+        const auto c = prefix_inflight_active(engine) ? plan_held_request_locked(engine, r) : pr::InflightChoice{};
+        if (c.action == pr::InflightAction::kHold) hold_for_leader_locked(r, id, c);
+        else if (c.action == pr::InflightAction::kNone) r.inflight_hold = pr::InflightHold{};
+    }
+}
+
+// DS41_PREFIX_SPLIT: a request that waits in a circle, or for something that does not move, prefills cold (HoldWatch).
+inline void drop_stuck_holds_locked(ds41_engine_t* engine, const std::vector<std::pair<uint64_t, uint64_t>>& held) {
+    uint64_t state = (static_cast<uint64_t>(engine->slice.generation) << 32) + static_cast<uint64_t>(engine->slice.layer);
+    for (const auto& [_, q] : engine->reqs) state += static_cast<uint64_t>(q.prefill_done) + static_cast<uint64_t>(q.next_pos) + 1u;
+    const bool waiting = !engine->vision_jobs.waits() && std::any_of(held.begin(), held.end(), [&](const auto& h) {
+        return engine->reqs.at(h.second).inflight_hold.active();
+    });
+    const double now_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool stuck = engine->split_hold_watch.stuck(waiting, state, now_ms);
+    for (const auto& serial_id : held) {
+        const uint64_t id = serial_id.second;
+        ActiveReq& r = engine->reqs.at(id);
+        if (!r.inflight_hold.active()) continue;
+        const bool circle = ds41::prefix_split::closes_circle(id, r.inflight_hold.leader_id,
+                                                              [&](uint64_t& x) { return next_leader_locked(engine, x); });
+        if (!circle && !stuck) continue;
+        std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu gives up waiting for req=%llu (%s): cold prefill\n",
+                     static_cast<unsigned long long>(id), static_cast<unsigned long long>(r.inflight_hold.leader_id),
+                     circle ? "a circle" : "no progress");
+        r.inflight_hold = ds41::prefix_resume::InflightHold{};
+    }
+}
+
 // Rank 0, between two commands of a step: every held request whose leader completed a chunk or left
 // either attaches, waits on, or joins the prefill queue. Returns false only on a fatal error.
 inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vector<uint64_t>& req_ids) {
     namespace pr = ds41::prefix_resume;
-    if (!engine->prefix_inflight_share_enabled) return true; // nothing is ever held
+    if (!engine->prefix_inflight_share_enabled && !engine->prefix_split_enabled) return true; // nothing is ever held
     std::vector<std::pair<uint64_t, uint64_t>> held;         // admission order: (serial, request id)
     for (uint64_t id : req_ids) {
         const auto it = engine->reqs.find(id);
@@ -1655,10 +2166,16 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
         ActiveReq& r = engine->reqs.at(id);
         const auto lead = engine->reqs.find(r.inflight_hold.leader_id);
         const bool found = lead != engine->reqs.end();
+        if (r.inflight_hold.split) {
+            // Until the leader has left. It leaves in step 1, also after a fault or a cancel.
+            if (found && lead->second.admit_serial == r.inflight_hold.leader_serial) continue;
+            if (!finish_split_hold_locked(engine, id, r)) return false;
+            if (!r.inflight_hold.active()) continue;
+        }
         const bool needs_plan = pr::hold_needs_plan(
             r.inflight_hold, found, found ? lead->second.admit_serial : 0ULL,
             found && (lead->second.cancelled || lead->second.faulted()),
-            found && engine->slice.active() && engine->slice.request_id == r.inflight_hold.leader_id,
+            found && engine->slice.suspended_part(r.inflight_hold.leader_id) != nullptr,
             found ? lead->second.prefill_done : 0);
         auto held_ms = [&]() { return StepProfileStats::ms_since(r.inflight_hold_t0); };
         const pr::HoldOutcome out = pr::resolve_hold(
@@ -1723,6 +2240,7 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
             });
         if (out == pr::HoldOutcome::kFatal) return false;
     }
+    if (engine->prefix_split_enabled) drop_stuck_holds_locked(engine, held);
     return true;
 }
 
@@ -2056,44 +2574,26 @@ inline bool enforce_parked_limits_locked(ds41_engine_t* engine, int32_t keep_slo
 // DS41_KV_VMM: Fail-Stop Coordinated Grow / Shrink / Probe + Active Budget
 // ============================================================================
 
-// Reserve remaining declared lifetime for every active request.
-// When DS41_KV_VMM=1, ALSO reserve any cancelled request that owns a currently suspended
-// prefill slice (which still completes its current chunk and writes KV through chunk end).
-// When DS41_KV_VMM=0, preserves exact v0.8.0 disabled-mode admission parity!
+// Reserve remaining declared lifetime for every active request, and for a cancelled one that owns a suspended prefill slice
+// the rows up to its last chunk there: that chunk still writes its KV, and the slot may be parked afterwards. Three and four
+// nodes count the cancelled one only with DS41_KV_VMM=1, as they always did.
 inline void reserve_active_kv_budget_locked(
     const ds41_engine_t* engine,
     const ds41::runtime::Ds41KvPool* pool,
     ds41::KvAdmissionBudget& b
 ) noexcept {
-    if (!engine->kv_vmm_enabled) {
-        for (const auto& [_, q] : engine->reqs) {
-            if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
-        }
-        return;
-    }
-    int32_t slice_slot = -1;
-    int32_t slice_end_pos = 0;
-    if (engine->slice.active() && !engine->slice.slot_ids.empty() &&
-        engine->slice.slot_ids.size() == engine->slice.positions.size()) {
-        slice_slot = engine->slice.slot_ids[0];
-        for (size_t i = 0; i < engine->slice.positions.size(); ++i) {
-            if (engine->slice.slot_ids[i] == slice_slot && engine->slice.positions[i] + 1 > slice_end_pos) {
-                slice_end_pos = engine->slice.positions[i] + 1;
-            }
-        }
-    }
-    bool slice_accounted = false;
     for (const auto& [_, q] : engine->reqs) {
-        if (!q.cancelled) {
-            b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
-            if (q.slot_id == slice_slot) slice_accounted = true;
-        } else if (slice_slot >= 0 && q.slot_id == slice_slot && slice_end_pos > 0) {
-            b.reserve(pool, q.slot_id, static_cast<uint64_t>(slice_end_pos), 0ULL);
-            slice_accounted = true;
-        }
+        if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
     }
-    if (slice_slot >= 0 && !slice_accounted && slice_end_pos > 0) {
-        b.reserve(pool, slice_slot, static_cast<uint64_t>(slice_end_pos), 0ULL);
+    const auto& s = engine->slice;
+    if (!s.active() || (!engine->kv_vmm_enabled && engine->cfg.world_size > 2u)) return;
+    for (const auto& p : s.parts) {
+        const size_t first = static_cast<size_t>(p.first), behind = first + static_cast<size_t>(p.rows);
+        const int32_t slot = s.slot_ids[first];
+        if (std::any_of(engine->reqs.begin(), engine->reqs.end(), // no list of slots: this function must not allocate
+                        [slot](const auto& kv) { return !kv.second.cancelled && kv.second.slot_id == slot; })) continue;
+        if (behind < s.slot_ids.size() && s.slot_ids[behind] == slot) continue; // the last chunk of a prompt counts for all
+        b.reserve(pool, slot, static_cast<uint64_t>(s.positions[first] + p.rows), 0ULL);
     }
 }
 
@@ -2119,8 +2619,9 @@ inline bool kv_vmm_apply_sync_locked(
 
     // Coordinator refuses immediately if already faulted; workers that already received a valid
     // transaction participate with a negative vote when the control socket is still open so peers
-    // abort cleanly instead of timing out, then poison and fail.
-    if (is_coord && already_faulted) {
+    // abort cleanly instead of timing out, then poison and fail. The ring probe has already reached the
+    // workers here, and they are in the vote: rank 0 joins it with a no.
+    if (is_coord && already_faulted && cmd.op != kKvVmmOpProbeRing) {
         latch_kv_vmm_fatal_locked(engine, "coord sync called on faulted engine");
         return false;
     }
@@ -2149,14 +2650,29 @@ inline bool kv_vmm_apply_sync_locked(
         return engine->cluster.vmm_recv_coord(m, deadline);
     };
 
-    if (cmd.op == kKvVmmOpProbe) {
+    if (cmd.op == kKvVmmOpProbe || cmd.op == kKvVmmOpProbeRing) {
+        // No growth is under way here, so pages that were kept for its next try are in the way.
+        const size_t kept = !already_faulted && cmd.op == kKvVmmOpProbe ? pool->vmm_held_pages() : 0u;
+        const bool ready = !already_faulted && (kept == 0u || pool->vmm_drop_held_pages());
+        if (kept != 0u) {
+            size_t avail_mib = 0u;
+            (void)read_proc_memavailable_mib(avail_mib);
+            std::fprintf(stderr, "[ds41_kv_vmm] rank=%u tx=%u gave back %zu pages kept for a growth that was given up (MemAvailable=%zu MiB)\n",
+                         engine->cfg.rank, cmd.tx_id, kept, avail_mib);
+        }
         bool worker_press = false;
-        const bool ok = is_coord
+        // Ring votes do not wait for a draft that is already queued. Rank 0 asks about the workers only.
+        const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
+            return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
+        };
+        const bool ok = cmd.op == kKvVmmOpProbeRing
+            ? ds41::kv_vmm::run_ring_probe(ready, !is_coord && local_press != 0u, vote, &worker_press)
+            : is_coord
             ? ds41::kv_vmm::run_coord_ack_barrier(
-                  cmd.tx_id, n_workers, !already_faulted, local_press, send_w, recv_w, &worker_press)
+                  cmd.tx_id, n_workers, ready, local_press, send_w, recv_w, &worker_press)
             : ds41::kv_vmm::run_worker_ack_barrier(
-                  cmd.tx_id, !already_faulted, local_press, send_c, recv_c);
-        if (!ok || already_faulted) {
+                  cmd.tx_id, ready, local_press, send_c, recv_c);
+        if (!ok || !ready) {
             latch_kv_vmm_fatal_locked(engine, "pressure probe failed");
             return false;
         }
@@ -2169,10 +2685,12 @@ inline bool kv_vmm_apply_sync_locked(
     }
 
     if (cmd.op == kKvVmmOpGrow) {
+        const auto grow_t0 = std::chrono::steady_clock::now();
         auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
             if (!pool) return ds41::kv_vmm::MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st);
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st,
+                                           grow_t0 + std::chrono::milliseconds(ds41::kv_vmm::kGrowMapMs));
             } catch (...) {
                 return ds41::kv_vmm::MapResult::kFatal;
             }
@@ -2200,22 +2718,23 @@ inline bool kv_vmm_apply_sync_locked(
             engine->cluster.note_collective_sync();
             engine->kv_vmm_worker_pressure = worker_press;
         }
+        const double grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grow_t0).count();
         size_t post_avail = 0u;
         (void)read_proc_memavailable_mib(post_avail);
         if (outcome == ds41::kv_vmm::GrowVoteOutcome::kCommitted) {
             if (committed_out) *committed_out = true;
             std::fprintf(stderr,
-                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB)\n",
+                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB, %.0f ms)\n",
                 engine->cfg.rank, cmd.tx_id, slabs.size(),
                 pool->vmm_state().mapped_slabs(), pool->vmm_state().num_slabs(),
                 static_cast<double>(pool->vmm_state().physical_mapped_bytes()) / 1048576.0,
                 static_cast<double>(pool->vmm_state().reserved_va_bytes()) / 1048576.0,
-                post_avail);
+                post_avail, grow_ms);
         } else {
             std::fprintf(stderr,
-                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (MemAvailable=%zu MiB, floor=%llu MiB; all ranks rolled back)\n",
+                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (MemAvailable=%zu MiB, floor=%llu MiB, %.0f ms; all ranks rolled back)\n",
                 engine->cfg.rank, cmd.tx_id, slabs.size(), post_avail,
-                static_cast<unsigned long long>(eff_floor_mib));
+                static_cast<unsigned long long>(eff_floor_mib), grow_ms);
         }
         return true;
     }
@@ -2306,82 +2825,66 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     auto& pool = engine->tp4_runtime.kv_pool();
     if (!pool.vmm_enabled() || hard_need_free <= 0) return true;
 
-    const int desired_reserve = std::max(0, extra_reserve);
-    const auto& vcfg = pool.vmm_config();
-    const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-    auto& slabs = engine->kv_vmm_scratch_slabs;
+    struct Ops {
+        ds41_engine_t* engine;
+        ds41::runtime::Ds41KvPool& pool;
+        int32_t keep_slot;
+        bool allow_evict;
+        uint64_t floor_mib;
+        uint32_t last_tx = 0u;
 
-    auto try_grow_once = [&](int target_free, int headroom, bool& grew_out) -> bool {
-        grew_out = false;
-        pool.vmm_state().select_slabs_to_map(target_free, headroom, slabs);
-        if (slabs.empty()) return true;
-        WireKvVmmCmd cmd{};
-        cmd.op = kKvVmmOpGrow;
-        cmd.n_slabs = static_cast<uint32_t>(slabs.size());
-        cmd.tx_id = engine->alloc_kv_vmm_tx_id();
-        cmd.flags = 0u;
-        cmd.floor_mib = floor_mib;
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        if (engine->cluster.is_active() && engine->cfg.rank == 0) {
-            if (!engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
-                latch_kv_vmm_fatal_locked(engine, "grow broadcast failed");
-                if (fatal_out) *fatal_out = true;
+        int free_mapped() const { return pool.free_mapped_pages(); }
+        int free_total() const { return pool.total_pages() - pool.used_pages(); }
+        static ds41::kv_vmm::GrowPace::TimePoint now() { return std::chrono::steady_clock::now(); }
+
+        bool transact(uint32_t op, const std::vector<int32_t>& slabs, bool* committed) {
+            WireKvVmmCmd cmd{};
+            cmd.op = op;
+            cmd.n_slabs = static_cast<uint32_t>(slabs.size());
+            cmd.tx_id = last_tx = engine->alloc_kv_vmm_tx_id();
+            cmd.flags = 0u;
+            cmd.floor_mib = floor_mib;
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0 &&
+                !engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
+                latch_kv_vmm_fatal_locked(engine, op == kKvVmmOpGrow ? "grow broadcast failed" : "release broadcast failed");
                 return false;
             }
+            return kv_vmm_apply_sync_locked(engine, cmd, slabs, committed, deadline);
         }
-        bool committed = false;
-        if (!kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed, deadline)) {
-            if (fatal_out) *fatal_out = true;
-            return false;
+        ds41::kv_vmm::GrowTry grow(int pages, int headroom) {
+            using ds41::kv_vmm::GrowTry;
+            auto& slabs = engine->kv_vmm_scratch_slabs;
+            pool.vmm_state().select_slabs_to_map(pages, headroom, slabs);
+            if (slabs.empty()) return GrowTry::kNothing;
+            bool committed = false;
+            if (!transact(kKvVmmOpGrow, slabs, &committed)) return GrowTry::kFatal;
+            if (!committed) return GrowTry::kRefused;
+            engine->kv_vmm_last_grow = now();
+            return GrowTry::kCommitted;
         }
-        if (committed) {
-            engine->kv_vmm_last_grow = std::chrono::steady_clock::now();
-            grew_out = true;
+        void slow_refusal(ds41::kv_vmm::GrowPace::TimePoint t0) const {
+            std::fprintf(stderr, "[ds41_kv_vmm] tx=%u was refused after %lld ms, free memory may be in small pieces: no extra pages for %lld s\n",
+                         last_tx, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now() - t0).count()),
+                         static_cast<long long>(ds41::kv_vmm::kGrowPauseMs / 1000));
         }
-        return true;
-    };
+        // Every rank drops its kept pages before it answers a probe.
+        bool release() {
+            engine->kv_vmm_scratch_slabs.clear();
+            return transact(kKvVmmOpProbe, engine->kv_vmm_scratch_slabs, nullptr);
+        }
+        int evict() {
+            const int32_t victim = allow_evict ? engine->parked_mgr.select_lru_evict_slot(keep_slot) : -1;
+            if (victim < 0) return 0;
+            return evict_parked_slot_lockstep_locked(engine, victim) ? 1 : -1;
+        }
+    } ops{engine, pool, keep_slot, allow_evict, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)};
 
-    // Fast path: already have enough mapped free pages including reserve!
-    const int avail_va = std::max(0, pool.total_pages() - pool.used_pages());
-    const int init_soft = std::min(hard_need_free + desired_reserve, avail_va);
-    if (pool.free_mapped_pages() >= init_soft && pool.free_mapped_pages() >= hard_need_free) {
-        return true;
-    }
-
-    while (pool.free_mapped_pages() < hard_need_free) {
-        const int va_free = std::max(0, pool.total_pages() - pool.used_pages());
-        const int soft_need = std::min(hard_need_free + desired_reserve, va_free);
-        bool grew = false;
-        if (!try_grow_once(soft_need, vcfg.headroom_slabs, grew)) return false;
-        if (!grew && vcfg.headroom_slabs > 0) {
-            if (!try_grow_once(soft_need, 0, grew)) return false;
-        }
-        if (!grew && hard_need_free < soft_need) {
-            if (!try_grow_once(hard_need_free, 0, grew)) return false;
-        }
-        if (grew) continue;
-
-        if (!allow_evict) return false;
-        const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep_slot);
-        if (victim < 0) return false;
-        if (!evict_parked_slot_lockstep_locked(engine, victim)) {
-            if (fatal_out) *fatal_out = true;
-            return false;
-        }
-    }
-
-    // Opportunistically top up the small fork/tail reserve + warm headroom if unmapped VA remains.
-    const int va_free_after = std::max(0, pool.total_pages() - pool.used_pages());
-    const int soft_after = std::min(hard_need_free + desired_reserve, va_free_after);
-    if (pool.free_mapped_pages() < soft_after) {
-        bool grew = false;
-        if (!try_grow_once(soft_after, vcfg.headroom_slabs, grew)) return false;
-        if (!grew && vcfg.headroom_slabs > 0) {
-            if (!try_grow_once(soft_after, 0, grew)) return false;
-        }
-    }
-    return true;
+    const auto r = ds41::kv_vmm::ensure_free_pages(
+        ops, engine->kv_vmm_grow_pace, hard_need_free, std::max(0, extra_reserve), pool.vmm_config().headroom_slabs);
+    if (fatal_out) *fatal_out = r == ds41::kv_vmm::Ensure::kFatal;
+    return r == ds41::kv_vmm::Ensure::kOk;
 }
 
 // False: the next kv_vmm_shrink_tick_locked would only read the clock.
@@ -2393,7 +2896,8 @@ inline bool kv_vmm_shrink_tick_due(const ds41_engine_t* engine, std::chrono::ste
 
 // Rank 0: periodically (or immediately under local OR worker MemAvailable pressure) unmap cold
 // empty slabs back to Linux across all TP4 ranks while preserving live, parked, and active pages.
-inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = false) {
+// `want_avail_mib`: less free RAM than this also counts as pressure on rank 0.
+inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = false, uint64_t want_avail_mib = 0u) {
     if (kv_vmm_is_faulted(engine)) {
         latch_kv_vmm_fatal_locked(engine, "shrink_tick on faulted engine");
         return false;
@@ -2417,7 +2921,8 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     size_t avail_mib = 0u;
     const bool has_avail = read_proc_memavailable_mib(avail_mib);
-    const bool local_pressure = !has_avail || (static_cast<uint64_t>(avail_mib) < floor_mib + vcfg.pressure_margin_mib);
+    const bool local_pressure = !has_avail ||
+        static_cast<uint64_t>(avail_mib) < std::max<uint64_t>(floor_mib + vcfg.pressure_margin_mib, want_avail_mib);
 
     const bool idle = engine->reqs.empty();
     int reserved_free_pages = 0;
@@ -2445,8 +2950,8 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     }
 
     // Periodically poll workers' MemAvailable pressure (every 2s when idle, 10s when active)
-    // so a worker experiencing memory pressure triggers emergency shrink without inserting frequent
-    // TCP barriers into active decode.
+    // so a worker experiencing memory pressure triggers emergency shrink. The active probe stays off
+    // TCP: over Wi-Fi a lost packet would stall the decode step.
     const int64_t probe_interval_ms = idle ? 2000 : 10000;
     if (engine->cluster.is_active() && !local_pressure &&
         pool.vmm_state().mapped_slabs() > 1 && probe_has_reclaimable &&
@@ -2456,7 +2961,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         auto& empty_slabs = engine->kv_vmm_scratch_slabs;
         empty_slabs.clear();
         WireKvVmmCmd pcmd{};
-        pcmd.op = kKvVmmOpProbe;
+        pcmd.op = idle ? kKvVmmOpProbe : kKvVmmOpProbeRing;
         pcmd.n_slabs = 0u;
         pcmd.tx_id = engine->alloc_kv_vmm_tx_id();
         pcmd.flags = 0u;
@@ -2497,6 +3002,42 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         }
     }
     return kv_vmm_apply_sync_locked(engine, cmd, slabs, nullptr, deadline);
+}
+
+// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out the vision
+// weights. kEnough: the same request can be tried again.
+inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib) {
+    using ds41::kv_vmm::MakeRoom;
+    if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
+        !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
+        return MakeRoom::kShort;
+    }
+    auto& pool = engine->tp4_runtime.kv_pool();
+    const auto& vmm = pool.vmm_state();
+    if (!pool.vmm_enabled() || pool.has_active_fork() || vmm.mapped_slabs() <= 1) return MakeRoom::kShort;
+    // One slab always stays mapped. The request itself may map one more and the headroom.
+    const uint64_t slab_mib = (vmm.physical_mapped_bytes() / static_cast<size_t>(vmm.mapped_slabs())) >> 20;
+    const uint64_t spare_mib = slab_mib * static_cast<uint64_t>(pool.vmm_config().headroom_slabs + 1) + 32u;
+    int dropped = 0;
+    const MakeRoom r = ds41::kv_vmm::make_room_idle(
+        need_avail_mib, spare_mib, slab_mib * static_cast<uint64_t>(vmm.mapped_slabs() - 1),
+        [](uint64_t& mib) {
+            size_t v = 0u;
+            const bool known = read_proc_memavailable_mib(v);
+            mib = v;
+            return known;
+        },
+        [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, need_avail_mib + spare_mib); },
+        [&]() -> int {
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
+            if (victim < 0) return 0;
+            if (!evict_parked_slot_lockstep_locked(engine, victim)) return -1;
+            ++dropped;
+            return 1;
+        });
+    std::fprintf(stderr, "[ds41_engine] vision encoder: dropped %d parked prompts to free RAM, %s\n", dropped,
+                 r == MakeRoom::kEnough ? "trying the image again" : "still not enough");
+    return r;
 }
 
 inline void refresh_slot_metrics_locked(ds41_engine_t* engine) noexcept {

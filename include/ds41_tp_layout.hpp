@@ -12,6 +12,8 @@
 //   world_size == 3: 64 heads, 8 output groups and 129,280 vocab rows do not divide
 //                    by 3, so ranges are uneven and callers must use begin()/size()
 //                    instead of `rank * local_size`.
+//   world_size == 2: every dimension divides evenly by 2 (32 heads, 4 groups, 1152
+//                    MoE inter, 64,640 vocab, 12/24 Engram columns).
 //
 // Rules that keep the sharded result exact:
 //   1. Attention is sharded by output group (8 heads, 4096 -> 1024 in `wo_a`), never
@@ -49,7 +51,7 @@ static_assert(kNumHeads % kOGroups == 0);
 
 // World sizes the ring kernels and the kernels that write its transmit slot are built for. Launchers check it;
 // which features run is decided in ds41_tp_policy.hpp.
-DS41_TP_HD constexpr bool ring_world(int world) noexcept { return world == 3 || world == 4; }
+DS41_TP_HD constexpr bool ring_world(int world) noexcept { return world == 2 || world == 3 || world == 4; }
 
 struct Range {
     int64_t first = 0;
@@ -204,12 +206,12 @@ DS41_TP_HD constexpr int engram_owner(int hash_col, int world) noexcept {
 }
 
 // --- Sequence-parallel prefill rows ------------------------------------------
-// TP4 keeps the shipped stride (M + 3) / 4. TP3 rounds up to an even stride so that no
+// TP4 keeps the shipped stride (M + 3) / 4. TP3 and TP2 round up to an even stride so that no
 // 2:1 KV compression pair straddles two ranks. The last ranks may be short or empty.
 DS41_TP_HD constexpr int64_t sp_stride(int64_t rows, int world) noexcept {
     if (rows <= 0 || world < 1 || world > kMaxWorld) return 0;
     const int64_t s = (rows + world - 1) / world;
-    return world == 3 ? ((s + 1) & ~int64_t{1}) : s;
+    return (world == 2 || world == 3) ? ((s + 1) & ~int64_t{1}) : s;
 }
 DS41_TP_HD constexpr Range sp_rows(int64_t rows, int rank, int world) noexcept {
     if (!valid_rank(rank, world) || rows <= 0) return {};
@@ -218,35 +220,41 @@ DS41_TP_HD constexpr Range sp_rows(int64_t rows, int rank, int world) noexcept {
     const int64_t hi = lo + s < rows ? lo + s : rows;
     return {lo, hi};
 }
-// Sequence-parallel prefill exists for three and four ranks.
+// Sequence-parallel prefill exists for two, three and four ranks.
 DS41_TP_HD constexpr bool sp_capable(int world) noexcept { return ring_world(world); }
 // Cyclic rows of the CED tail: which rank owns global row `m`, and where. Four ranks ship with W = 4.
 // DS41_TP3_CYCLIC3_CED runs the same kernels with W = 3. The expressions of W = 4 are the shipped ones, so the
 // machine code of four ranks does not change.
 template <int W>
 struct CyclicRows {
-    static_assert(W == 3 || W == 4);
+    static_assert(W == 2 || W == 3 || W == 4);
     static DS41_TP_HD constexpr int owner(int m) noexcept {
         if constexpr (W == 4) return m & 3;
+        else if constexpr (W == 2) return m & 1;
         else return m % 3;
     }
     static DS41_TP_HD constexpr int slot(int m) noexcept {
         if constexpr (W == 4) return m >> 2;
+        else if constexpr (W == 2) return m >> 1;
         else return m / 3;
     }
     static DS41_TP_HD constexpr int row(int slot, int rank) noexcept {
         if constexpr (W == 4) return (slot << 2) | rank;
+        else if constexpr (W == 2) return (slot << 1) | rank;
         else return slot * 3 + rank;
     }
     // First slot of `rank` whose row is not below `off`.
     static DS41_TP_HD constexpr int first(int off, int rank) noexcept {
         if constexpr (W == 4) return (off <= 0) ? 0 : ((off + 3 - rank) >> 2);
+        else if constexpr (W == 2) return (off <= 0) ? 0 : ((off + 1 - rank) >> 1);
         else return (off <= 0) ? 0 : (off + 2 - rank) / 3;
     }
 };
-// World size that fixes the row strides and buffer capacities of SP prefill. World sizes 1 and
-// 2 never run it and keep the four-rank sizes.
-DS41_TP_HD constexpr int sp_layout_world(int world) noexcept { return world == 3 ? 3 : kMaxWorld; }
+// World size that fixes the row strides and buffer capacities of SP prefill. World size 1
+// never runs it and keeps the four-rank sizes.
+DS41_TP_HD constexpr int sp_layout_world(int world) noexcept {
+    return (world == 2 || world == 3) ? world : kMaxWorld;
+}
 // Rows of an all-gather over `rows`: every rank sends sp_stride() rows. Buffers sized from
 // `max_rows` hold any chunk up to `max_rows`, because the value never decreases with `rows`.
 DS41_TP_HD constexpr int64_t sp_pad_rows(int64_t rows, int world) noexcept {
@@ -269,18 +277,22 @@ DS41_TP_HD constexpr int sp_half_align(int world) noexcept { return world == 3 ?
 DS41_TP_HD constexpr int num_peers(int world) noexcept {
     return (world >= 1 && world <= kMaxWorld) ? world - 1 : 0;
 }
-// The two orders without range checks, for device code that already knows its peers.
+// The orders without range checks, for device code that already knows its peers.
 DS41_TP_HD constexpr int tp4_peer_rank(int self, int k) noexcept { return self ^ (k + 1); }
 DS41_TP_HD constexpr int tp4_peer_index(int self, int peer) noexcept { return (self ^ peer) - 1; }
 DS41_TP_HD constexpr int tp3_peer_rank(int self, int k) noexcept { return (self + 1 + k) % 3; }
 DS41_TP_HD constexpr int tp3_peer_index(int self, int peer) noexcept { return (peer - self + 3) % 3 - 1; }
+DS41_TP_HD constexpr int tp2_peer_rank(int self, int k) noexcept { return k == 0 ? (self ^ 1) : -1; }
+DS41_TP_HD constexpr int tp2_peer_index(int self, int peer) noexcept { return peer == (self ^ 1) ? 0 : -1; }
 
 DS41_TP_HD constexpr int peer_rank(int self, int k, int world) noexcept {
     if (!valid_rank(self, world) || k < 0 || k >= num_peers(world)) return -1;
+    if (world == 2) return tp2_peer_rank(self, k);
     return world == 3 ? tp3_peer_rank(self, k) : tp4_peer_rank(self, k);
 }
 DS41_TP_HD constexpr int peer_index(int self, int peer, int world) noexcept {
     if (!valid_rank(self, world) || !valid_rank(peer, world) || self == peer) return -1;
+    if (world == 2) return tp2_peer_index(self, peer);
     return world == 3 ? tp3_peer_index(self, peer) : tp4_peer_index(self, peer);
 }
 
@@ -379,13 +391,25 @@ static_assert(wob_slice_cols<3>(0, 3072, kOMidDim) == o_mid_range(1, 3).size() &
               wob_slice_cols<3>(2, 3072, kOMidDim) == o_mid_range(2, 3).size() &&
               wob_slice_cols<4>(3, 2048, kOMidDim) == o_mid_range(3, 4).size());
 static_assert(kMoeInterSize % 3 == 0 && (kMoeInterSize / 3) % kScaleBlock == 0);
+static_assert(kMoeInterSize % 2 == 0 && (kMoeInterSize / 2) % kScaleBlock == 0);
+static_assert(group_range(0, 2).size() == 4 && group_range(1, 2).size() == 4);
+static_assert(head_range(0, 2).size() == 32 && head_range(1, 2).size() == 32);
+static_assert(moe_inter_range(0, 2).size() == 1152 && moe_inter_range(1, 2).size() == 1152);
+static_assert(vocab_range(0, 2).size() == 64640 && vocab_range(1, 2).size() == 64640);
+static_assert(q_lora_range(0, 2).size() == 640 && q_lora_range(1, 2).size() == 640);
+static_assert(kv_latent_range(0, 2).size() == 256 && kv_latent_range(1, 2).size() == 256);
+static_assert(engram_wkv_range(0, 2).size() == 12800 && engram_wkv_range(1, 2).size() == 12800);
+static_assert(wob_slice_cols<2>(0, 4096, kOMidDim) == o_mid_range(0, 2).size() &&
+              wob_slice_cols<2>(1, 4096, kOMidDim) == o_mid_range(1, 2).size());
 namespace detail {
 constexpr bool sp_rows_are_sound() noexcept {
     for (int64_t m = 1; m <= 96; ++m) {
         if (sp_stride(m, 4) != (m + 3) / 4 || sp_pad_rows(m, 4) != ((m + 3) / 4) * 4) return false;
         if (sp_stride(m, 3) % 2 != 0 || sp_pad_rows(m, 3) < m || sp_pad_rows(m, 3) > m + 5) return false;
         if (sp_pad_rows(m, 3) > sp_pad_rows(m + 1, 3)) return false;
-        for (int w = 3; w <= 4; ++w) {
+        if (sp_stride(m, 2) % 2 != 0 || sp_pad_rows(m, 2) < m || sp_pad_rows(m, 2) > m + 3) return false;
+        if (sp_pad_rows(m, 2) > sp_pad_rows(m + 1, 2)) return false;
+        for (int w = 2; w <= 4; ++w) {
             const int64_t a = (m / (2 * sp_half_align(w))) * sp_half_align(w);
             if (sp_pad_rows(a, w) != a || a + sp_pad_rows(m - a, w) != sp_pad_rows(m, w)) return false;
             if (sp_stride(a, w) + sp_stride(m - a, w) != sp_stride(m, w)) return false;
@@ -394,8 +418,10 @@ constexpr bool sp_rows_are_sound() noexcept {
     return true;
 }
 } // namespace detail
-static_assert(detail::sp_rows_are_sound(), "SP strides: TP4 unchanged, TP3 even, halves fit the chunk");
+static_assert(detail::sp_rows_are_sound(), "SP strides: TP4 unchanged, TP3/TP2 even, halves fit the chunk");
 static_assert(sp_stride(16384, 3) == 5462 && sp_rows(16384, 2, 3).size() == 5460);
 static_assert(sp_stride(8192, 3) == 2732 && sp_rows(8192, 2, 3).size() == 2728);
+static_assert(sp_stride(16384, 2) == 8192 && sp_rows(16384, 1, 2).size() == 8192);
+static_assert(sp_stride(8193, 2) == 4098 && sp_rows(8193, 1, 2).size() == 4095);
 
 } // namespace ds41::tp

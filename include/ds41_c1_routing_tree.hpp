@@ -101,8 +101,8 @@ struct DualConfCutoffConfig {
         return parse_range(v, def, 0.0, 1.0);
     }
 
-    static double parse_max_temp(const char* v) noexcept {
-        return parse_range(v, kDefaultMaxTemp, 0.0, kMaxValidTemp);
+    static double parse_max_temp(const char* v, double def = kDefaultMaxTemp) noexcept {
+        return parse_range(v, def, 0.0, kMaxValidTemp);
     }
 
     void canonicalize() noexcept {
@@ -111,12 +111,12 @@ struct DualConfCutoffConfig {
         max_temp = static_cast<double>(std::llround(std::clamp(max_temp, 0.0, kMaxValidTemp) * 10000.0)) / 10000.0;
     }
 
-    static DualConfCutoffConfig from_env() noexcept {
+    static DualConfCutoffConfig from_env(double default_max_temp = kDefaultMaxTemp) noexcept {
         DualConfCutoffConfig cfg{};
         cfg.enabled  = parse_enabled(std::getenv("DS41_C1_DUAL_CONF_CUTOFF"));
         cfg.c_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_C"), kDefaultCThresh);
         cfg.p_thresh = parse_prob(std::getenv("DS41_C1_DUAL_CONF_P"), kDefaultPThresh);
-        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_DUAL_CONF_MAX_TEMP"));
+        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_DUAL_CONF_MAX_TEMP"), default_max_temp);
         cfg.canonicalize();
         return cfg;
     }
@@ -242,16 +242,16 @@ struct C2TCalibratorConfig {
     double max_temp = kDefaultMaxTemp;
 
     // Optional request-local upper temperature gate (`DS41_C1_C2T_MAX_TEMP`, default 0.70):
-    //   unset / empty / invalid / negative -> kDefaultMaxTemp (0.70)
+    //   unset / empty / invalid / negative -> `def` (0.70)
     //   explicit 0.0 or > kMaxValidTemp    -> 0.0 (unrestricted, enables T=1.0 calibration)
     //   in (0.0, kMaxValidTemp]            -> active upper temperature cap (floored at kMinPositiveTemp)
-    static double parse_max_temp(const char* v) noexcept {
-        if (!v || !*v) return kDefaultMaxTemp;
+    static double parse_max_temp(const char* v, double def = kDefaultMaxTemp) noexcept {
+        if (!v || !*v) return def;
         errno = 0;
         char* end = nullptr;
         const double d = std::strtod(v, &end);
         if (end == v || *end != '\0' || !std::isfinite(d) || d < 0.0 || std::signbit(d)) {
-            return kDefaultMaxTemp;
+            return def;
         }
         if (d == 0.0) {
             // Positive numeric underflow (e.g. "1e-400") sets ERANGE: preserve positive cap instead of unrestricted 0.0.
@@ -272,10 +272,10 @@ struct C2TCalibratorConfig {
         max_temp = normalized_max_temp(max_temp);
     }
 
-    static C2TCalibratorConfig from_env() noexcept {
+    static C2TCalibratorConfig from_env(double default_max_temp = kDefaultMaxTemp) noexcept {
         C2TCalibratorConfig cfg{};
         cfg.enabled  = DualConfCutoffConfig::parse_bool(std::getenv("DS41_C1_C2T_CALIB"));
-        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_C2T_MAX_TEMP"));
+        cfg.max_temp = parse_max_temp(std::getenv("DS41_C1_C2T_MAX_TEMP"), default_max_temp);
         cfg.canonicalize();
         return cfg;
     }

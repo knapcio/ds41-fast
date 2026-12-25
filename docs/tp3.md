@@ -2,12 +2,17 @@
 
 **Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
+**v0.19.0 was not measured on three Sparks.** The new defaults are only for one and two Sparks, but the fixes apply to three as well. The six GPU tests for three nodes pass, each run on one Spark. The results on this page are from v0.16.0.
+
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
 | [Switchless ring](#cables): three cables, no switch | Qualified (`v0.16.0`) | **SparkIndex 2.3 = 85.2** ([below](#benchmarks)) |
 | [Behind a switch](#behind-a-switch): one port per Spark | Experimental (`DS41_TP3_SWITCHED=1`) | Not benchmarked |
 
 This page has only what is specific to three Sparks. The steps that all topologies share are in [Running ds41-fast](running.md).
+
+- One or two Sparks? [TP=1](tp1.md) and [TP=2](tp2.md)
+- Four Sparks? [With a switch](tp4.md) or [in a cable ring](switchless-ring.md)
 
 ## What is different from four Sparks
 
@@ -37,10 +42,10 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_HOSTS` | Three SSH aliases. Three hosts select TP=3 |
 | `DS41_PEERS` | The three **management-LAN** addresses, for handshakes and control traffic. A cable address does not work, because only one of the other two Sparks can reach it |
 | `DS41_VERBS` | Four devices: two of the cable to the next rank, then two of the cable to the previous rank. Cabled the other way round? Swap the two pairs |
-| `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 178&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
+| `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 356&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
 | `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
-| `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. Without a chunk size, each node picks 16384 or 8192 from its own free memory, and nodes that differ do not start |
-| `DS41_VISION` | `1`. Vision ON is qualified on three Sparks alongside the 8.4M elastic KV pool; set `0` to disable |
+| `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. If a node has too little free memory for 16384 at the start, all nodes use 8192, and the log says which node it was |
+| `DS41_VISION` | The example file has `0`, so image requests are refused. Set `1` to turn vision on: it is qualified on three Sparks alongside the 8.4M elastic KV pool, and the [results below](#benchmarks) were measured with it. Without this line, the launcher turns it on |
 
 Do not set `DS41_VISION_TP=1` and do not pack with `--shard-vision`. Both need four ranks and stop with an error.
 

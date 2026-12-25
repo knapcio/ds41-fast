@@ -36,7 +36,7 @@ scripts/cluster_start.sh --config cluster.conf --no-vision
 If you run `ds41-serve` directly, pass `--no-vision` on **all four ranks** to disable it (or omit it to keep Vision on):
 
 ```bash
-ds41-serve --lib libds41_fast.so --rank 0 --world-size 4 --pack rank0.ds41 --no-vision ...
+ds41-serve --lib libds41_fast.so --rank 0 --world-size 4 --pack rank0.ds41 --tokenizer tokenizer.json --no-vision ...
 ```
 
 When Vision is enabled, at startup:
@@ -88,6 +88,7 @@ DS41_ENV=(DS41_VISION_DP=1)
 - **Transport:** patches (up to 10.3 MiB per image) and features (up to 10 MiB) use the control connection. On the three-node ring that is the management LAN, so the gain depends on it.
 - **Failures:** if a node fails or stays silent, the request fails and the cluster connection is closed, as with `DS41_VISION_TP`.
 - All ranks need the same value; ranks that differ do not start. It cannot be combined with `DS41_VISION_TP=1` or a `--shard-vision` pack, where each rank holds only a slice of the weights.
+- **Two nodes:** they load the vision weights on demand by default (`DS41_TP2_VISION_OFFLOAD=1`). The switch is then ignored, with one line in the log, and rank 0 encodes every image: a worker short of memory could only close the cluster connection, while rank 0 refuses just the one request.
 
 Not measured on real nodes yet. The log line `data-parallel vision req=... images on ... ranks in ... ms` shows the time from sending the patches to having all features.
 

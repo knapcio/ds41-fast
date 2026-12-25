@@ -62,6 +62,20 @@ inline constexpr int kMoeInterPerRank        = kMoeInterSize / kWorldSize; // 57
 inline constexpr float kRoutedScalingFactor  = 1.5f;
 inline constexpr int kMxfp4BlockSize         = 32;
 
+// Canonical per-world-size shard dimensions (W in {1, 2, 3, 4})
+inline constexpr int kInter1                 = kMoeInterSize;              // 2304 (W=1)
+inline constexpr int kInter2                 = kMoeInterSize / 2;          // 1152 (W=2)
+inline constexpr int kInter3                 = kMoeInterSize / 3;          // 768  (W=3)
+inline constexpr int kInter4                 = kMoeInterSize / 4;          // 576  (W=4)
+
+inline constexpr int kVocabRows1             = kVocabSize;                 // 129280 (W=1)
+inline constexpr int kVocabRows2             = kVocabSize / 2;             // 64640  (W=2)
+inline constexpr int kVocabRows4             = kVocabSize / 4;             // 32320  (W=4)
+
+inline constexpr int kLocalHeads1            = kNumHeads;                  // 64 (W=1)
+inline constexpr int kLocalHeads2            = kNumHeads / 2;              // 32 (W=2)
+inline constexpr int kLocalHeads4            = kNumHeads / 4;              // 16 (W=4)
+
 // Single-Pass mHC Hyper-Connections
 inline constexpr int kHcMult                 = 4;
 inline constexpr int kHcSinkhornIters        = 20;

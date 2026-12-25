@@ -1,6 +1,6 @@
 # Benchmarks & Calibration
 
-We strictly separate **live hardware measurements** (executed on real Blackwell GB10 silicon) from **calibrated offline simulator projections**.
+This page keeps **measurements on real hardware** (Blackwell GB10) apart from **projections of an offline simulator**.
 
 ---
 
@@ -11,6 +11,10 @@ We strictly separate **live hardware measurements** (executed on real Blackwell 
 | TP=4 Switched, v0.15.0 | [SparkModelBench and `sparkDash`](tp4.md#results). Everything below that names no other topology was measured on this one too |
 | TP=4 Switchless Ring, v0.18.0 | [SparkModelBench, `sparkDash`, `speedbench`, `RealMark` and Vision](switchless-ring.md#benchmarks) |
 | TP=3 Switchless Ring, v0.16.0 | [SparkModelBench, `sparkDash`, `speedbench` and `RealMark`](tp3.md#benchmarks) |
+| TP=2, v0.19.0 | [`speedbench`, `sparkDash` and the quality part of SparkModelBench](tp2.md#results) |
+| TP=1, v0.19.0 | [`speedbench`, `sparkDash` and the quality part of SparkModelBench](tp1.md#results) |
+
+TP=2 and TP=1: the full SparkModelBench with the SparkIndex follows after the release.
 
 The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.
 
@@ -80,7 +84,7 @@ How it works, and when a prefix is reused: [prefix caching](running.md#multi-tur
 ## How `sparkDash` measures
 
 - **Decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`.
-- **Prefill** uses cold, unique, synthetic prompts. The rate is tokens / (TTFT − overhead), where the overhead is the time to first token of a 16-token prompt, about 0.1&nbsp;s. The TTFT column is the full measured time.
+- **Prefill** uses cold, unique, synthetic prompts. The rate is tokens / (TTFT − overhead), where the overhead is the median time to first token of three very short prompts: about 0.1&nbsp;s on three and four Sparks, but 0.33&nbsp;s on two and 1.27&nbsp;s on one, which read experts from the SSD even for a short prompt. So on one and two Sparks this net rate is higher than tokens / TTFT, most of all for short prompts; the pages for [one](tp1.md) and [two](tp2.md) Sparks give both. The TTFT column is the full measured time.
 
 ---
 
@@ -114,7 +118,7 @@ Archived single-node Blackwell GB10 (`sm_121a`, driver `595.91.07`, CUDA `13.0.8
 | Cold prefill `M=4096` (`384 × 64`, lock-free gather) | `7.503 ms` (`152.2 GB/s`) | `5.464 + 1.408 ms` | `14.664 ms/L` (`29.7 TFLOPS`) | `1.43×` vs `20.94 ms` cuBLAS BF16 |
 
 - **Drafter and target LM heads (real `1214` weights):**
-  - Rank-256 Int8 SVD drafter head (`pack/build_svd_head.cu`, built in `802.3 ms`): `64/64` (`100%`) Top-1 agreement after top-512 rescore, `99.06%` Top-5 recall, `0.063 ms` cold-L2 at `M=1` (`22.0×` vs `1.383 ms` BF16) and `0.083 ms` at `M=5` (`17.5×`). Full CUDA-graphed 3-layer DSpark (`block=5`) dropped from `2.202 ms` to `0.842 ms` (`2.61×`).
+  - Rank-256 Int8 SVD drafter head (`DS41_DSPARK_SVD_HEAD=1`, off by default; `pack/build_svd_head.cu`, built in `802.3 ms`). For 64 artificial inputs, each a mix of two rows of the head with some noise, the top 512 of this head always had the best token (`64/64`) and `99.06%` of the best five. That does not hold for real text: of 4,890 drafts that the model accepted in recorded answers to 16 requests, only 30% were in the top 512 (calculated without quantization and before the Markov table; 88% are in the top 128 of the exact head). The draft model does not use this head by default. Its scan and rescore, without the step that picks the 512 tokens, took `0.063 ms` cold-L2 at `M=1` (`22.0×` vs `1.383 ms` BF16) and `0.083 ms` at `M=5` (`17.5×`). The full CUDA-graphed 3-layer DSpark (`block=5`) took `0.842 ms` with it instead of `2.202 ms` (`2.61×`).
   - Rank-256 SVD failed target-head certification (`75.3%` residual L2 norm, `18.8%` peaked / `0%` mixed certified) and was rejected for the target head.
   - FP8-coarse certified target head (`kernels/ds41_cert_lmhead.cu`): `2.85%` row residual, `0/64` mismatches (`0 ULP`), `99.997%` pruned (median `1`, max `3` survivors of `32,320`), reducing cold-L2 latency from `1.6189 ms` to `0.8022 ms` (`2.02×`).
 - **Attention & pruning:** Split-K=8 shared-latent FP4-KV FlashDecoding (`M=6, 16H, D=512`, `attn_err = 3.17e-8`) reduced latency from `0.3489 ms` to `0.0522 ms/layer` (`6.68×`). Higham-certified CSA2 pruning (`N = 65,536`, Top-512) pruned `1,011 / 1,023` finalized sub-pages (`98.8%`) with `0/512` exact diffs (`0.0905 ms -> 0.0123 ms`, `7.36×`).

@@ -32,8 +32,17 @@ static bool cqsp64_shard_eligible(const LayerWeights& lw) noexcept {
 
 bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     release_enc_cqsp64_weights();
+    const bool is_tp2 = (weights_ != nullptr && tp_policy_.nvme_offload);
+    auto explicit_on = [](const char* name) noexcept -> bool {
+        const char* v = std::getenv(name);
+        return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                     std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
+    };
+    // Two ranks run it in the encoder as well. It uses the same two-term sum over the ranks (RNE_BF16(p0 + p1) over
+    // 2 x 4096 columns) as the ordinary attention path, and both gave the same text on two nodes. Two ranks never match
+    // the bits of four: those add four terms. The decoder tail of two ranks runs it on request only.
     const bool enc_want = env_enc_cqsp64();
-    const bool dec_want = ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
+    const bool dec_want = is_tp2 ? explicit_on("DS41_DEC_CQSP64") : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
     if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }
@@ -319,6 +328,14 @@ bool Ds41Tp4Runtime::run_allreduce_f32(
     return false;
 }
 
+// Sequence-parallel byte exchanges on a single rank. In place they are the identity (the layer 20 checkpoint resume
+// gathers that way). With a separate output they would leave it unwritten, so they fail instead of reporting success.
+static bool sp_single_rank_exchange(const void* d_in, const void* d_out, const char* what, std::string* err_out) {
+    if (d_in == d_out) return true;
+    if (err_out) *err_out = std::string(what) + " with a separate output is not supported at world_size 1";
+    return false;
+}
+
 bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     const float* d_in,
     __nv_bfloat16* d_out_bf16,
@@ -327,6 +344,10 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     std::string* err_out
 ) {
     if (total_elems == 0u) return true;
+    if (weights_->world_size() <= 1) { // converts FP32 to BF16, so it is never the identity
+        if (err_out) *err_out = "SP ReduceScatter is not supported at world_size 1";
+        return false;
+    }
     if (!comm_.reducescatter_f32_to_bf16) {
         if (err_out) *err_out = "SP ReduceScatter requires comm_.reducescatter_f32_to_bf16";
         return false;
@@ -346,14 +367,29 @@ bool Ds41Tp4Runtime::run_sp_reducescatter_f32_to_bf16(
     return true;
 }
 
+// Sums the experts of a chunk of M rows over the ranks and leaves the block of this rank in BF16. The rows behind M up
+// to sp_pad(M) are cleared first, so d_moe_out has to have them.
+bool Ds41Tp4Runtime::run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out) {
+    const int pad = sp_pad(M) - M;
+    if (pad > 0 && !check_cuda(cudaMemsetAsync(d_moe_out + static_cast<size_t>(M) * kHiddenSize, 0,
+                                               static_cast<size_t>(pad) * kHiddenSize * sizeof(float), stream_),
+                               "SP experts pad memset", err_out)) {
+        return false;
+    }
+    return run_sp_reducescatter_f32_to_bf16(
+        d_moe_out, d_out_bf16, static_cast<size_t>(sp_pad(M)) * kHiddenSize, stream_, err_out);
+}
+
 bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     const void* d_in_quarter,
     void* d_out_full,
     size_t quarter_bytes,
     cudaStream_t stream,
-    std::string* err_out
+    std::string* err_out,
+    const std::function<bool()>& on_wire
 ) {
     if (quarter_bytes == 0u) return true;
+    if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_quarter, d_out_full, "SP AllGather", err_out);
     if (!comm_.allgather_bytes) {
         if (err_out) *err_out = "SP AllGather requires comm_.allgather_bytes";
         return false;
@@ -363,8 +399,11 @@ bool Ds41Tp4Runtime::run_sp_allgather_bytes(
     }
     const auto t0 = op_prof_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint32_t seq = comm_seq_++;
-    if (!comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
-        if (err_out) *err_out = "TP4 SP allgather_bytes callback failed";
+    const bool behind = on_wire && comm_.allgather_bytes_behind;
+    if (on_wire && !behind && !on_wire()) return false;
+    if (behind ? !comm_.allgather_bytes_behind(d_in_quarter, d_out_full, quarter_bytes, stream, on_wire)
+               : !comm_.allgather_bytes(d_in_quarter, d_out_full, quarter_bytes, stream, seq)) {
+        if (err_out && err_out->empty()) *err_out = "TP4 SP allgather_bytes callback failed";
         return false;
     }
     if (op_prof_) {
@@ -406,6 +445,7 @@ bool Ds41Tp4Runtime::run_sp_alltoall_bytes(
     std::string* err_out
 ) {
     if (quarter_bytes == 0u) return true;
+    if (weights_->world_size() <= 1) return sp_single_rank_exchange(d_in_4q, d_out_4q, "SP All-to-All", err_out);
     if (!comm_.alltoall_bytes) {
         if (err_out) *err_out = "SP All-to-All requires comm_.alltoall_bytes";
         return false;

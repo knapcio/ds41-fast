@@ -60,7 +60,7 @@
 namespace {
 
 constexpr int kH      = 5120;
-constexpr int kI      = DS41_TEST_INTER; // expert width per rank: 576 on four ranks, 768 on three
+constexpr int kI      = DS41_TEST_INTER; // expert width per rank: 576 on four ranks, 768 on three, 2304 on one
 constexpr int kMaxE   = 128;
 constexpr int kMaxM   = 16;
 constexpr int kTopK   = 3;

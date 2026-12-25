@@ -52,11 +52,16 @@ struct TreeCostV2Config {
     static constexpr double kDefaultMaxTps         = 180.0;
     static constexpr double kDefaultPlantAlpha     = 0.12;
 
-    bool   enabled         = false;
-    bool   closed_loop     = true;
-    bool   bias_correct    = true;
-    bool   plant_id        = false;
-    bool   k8_unlocked     = false; // DS41_C1_K8_UNLOCK_TP3 (three ranks): K=8 needs no 5% lead for its first try
+    bool   enabled                 = false;
+    bool   closed_loop             = true;
+    bool   bias_correct            = true;
+    bool   plant_id                = false;
+    bool   k8_unlocked             = false; // DS41_C1_K8_UNLOCK_TP3 (three ranks): K=8 needs no 5% lead for its first try
+    bool   has_explicit_step_ms    = false; // True when DS41_C1_TREE_COST_V2_MS / DS41_C1_TREE_V2_STEP_MS parsed
+    bool   has_explicit_sibling_ms = false; // True when DS41_C1_TREE_V2_SIBLING_MS parsed
+    bool   has_explicit_cont_ms    = false; // True when DS41_C1_TREE_V2_CONT_MS parsed
+    bool   stream_prices           = false; // DS41_STREAM_PRICES: the measured offload prices of one stream
+    int    offload_world           = 0;     // 1 or 2 when the NVMe offload prices of that rank count are in use, else 0
     double step_ms[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
     };
@@ -69,9 +74,17 @@ struct TreeCostV2Config {
     double ema_decay       = kDefaultEmaDecay;
     double prior_weight    = kDefaultPriorWeight;
     double init_tps        = kDefaultInitTps;
+    double former_init_tps = kDefaultInitTps; // the same at the former prices, see for_step()
     double min_tps         = kDefaultMinTps;
     double max_tps         = kDefaultMaxTps;
     double plant_alpha     = kDefaultPlantAlpha;
+
+    // Limits of the prices. One rank needs wider ones: with many misses its nine-row step passes 250 ms,
+    // where a cut-off table would call the last rows free, and it can emit less than 20 tokens/s.
+    // The same holds for the prices of one stream on two ranks (285 ms for nine rows at 50 % misses).
+    double max_step_ms() const noexcept { return offload_world == 1 ? 600.0 : stream_prices ? 300.0 : 250.0; }
+    double max_row_ms() const noexcept { return offload_world == 1 ? 40.0 : offload_world == 2 ? 20.0 : 5.0; }
+    double default_min_tps() const noexcept { return offload_world == 1 ? 5.0 : kDefaultMinTps; }
 
     static int64_t quant_us(double ms) noexcept {
         return std::llround(ms * 1000.0);
@@ -86,21 +99,22 @@ struct TreeCostV2Config {
     // identical values and two distinct effective configs can never collide.
     void canonicalize() noexcept {
         for (int i = 1; i <= kMaxM; ++i) {
-            step_ms[i] = static_cast<double>(quant_us(std::clamp(step_ms[i], 5.0, 250.0))) / 1000.0;
+            step_ms[i] = static_cast<double>(quant_us(std::clamp(step_ms[i], 5.0, max_step_ms()))) / 1000.0;
         }
         // Enforce non-decreasing step_ms[1..kMaxM].
         for (int i = 2; i <= kMaxM; ++i) {
             if (step_ms[i] < step_ms[i - 1]) step_ms[i] = step_ms[i - 1];
         }
-        sibling_ms      = static_cast<double>(quant_us(std::clamp(sibling_ms, 0.50, 5.00))) / 1000.0;
-        cont_ms         = static_cast<double>(quant_us(std::clamp(cont_ms, 0.50, 5.00))) / 1000.0;
+        sibling_ms      = static_cast<double>(quant_us(std::clamp(sibling_ms, 0.50, max_row_ms()))) / 1000.0;
+        cont_ms         = static_cast<double>(quant_us(std::clamp(cont_ms, 0.50, max_row_ms()))) / 1000.0;
         renewal_alpha   = static_cast<double>(quant_1e4(std::clamp(renewal_alpha, 0.50, 1.25))) / 10000.0;
         bias_lo         = static_cast<double>(quant_1e4(std::clamp(bias_lo, 0.30, 1.00))) / 10000.0;
         bias_hi         = static_cast<double>(quant_1e4(std::clamp(bias_hi, 1.00, 1.50))) / 10000.0;
         bias_prior_spec = static_cast<double>(quant_1e4(std::clamp(bias_prior_spec, 0.05, 5.00))) / 10000.0;
         ema_decay       = static_cast<double>(quant_1e4(std::clamp(ema_decay, 0.01, 0.50))) / 10000.0;
         prior_weight    = static_cast<double>(quant_1e4(std::clamp(prior_weight, 1.0, 50.0))) / 10000.0;
-        init_tps        = static_cast<double>(quant_1e4(std::clamp(init_tps, 20.0, 200.0))) / 10000.0;
+        init_tps        = static_cast<double>(quant_1e4(std::clamp(init_tps, default_min_tps(), 200.0))) / 10000.0;
+        former_init_tps = static_cast<double>(quant_1e4(std::clamp(former_init_tps, default_min_tps(), 200.0))) / 10000.0;
         min_tps         = static_cast<double>(quant_1e4(std::clamp(min_tps, 5.0, 150.0))) / 10000.0;
         max_tps         = static_cast<double>(quant_1e4(std::clamp(max_tps, min_tps, 400.0))) / 10000.0;
         plant_alpha     = static_cast<double>(quant_1e4(std::clamp(plant_alpha, 0.01, 0.50))) / 10000.0;
@@ -150,7 +164,7 @@ struct TreeCostV2Config {
                 if (idx >= kMaxM) return false;
                 char* end_ms = nullptr;
                 const double msv = std::strtod(p, &end_ms);
-                if (!end_ms || end_ms == p || !std::isfinite(msv) || msv < 5.0 || msv > 250.0) {
+                if (!end_ms || end_ms == p || !std::isfinite(msv) || msv < 5.0 || msv > max_step_ms()) {
                     return false;
                 }
                 ++idx;
@@ -168,7 +182,7 @@ struct TreeCostV2Config {
                 // Backward-compatible 8-entry table: preserve conservative M=9 prior if
                 // monotone, otherwise extrapolate smoothly from M=7..8 slope.
                 const double slope = std::max(0.25, parsed[8] - parsed[7]);
-                const double extrap = static_cast<double>(quant_us(std::min(250.0, parsed[8] + slope))) / 1000.0;
+                const double extrap = static_cast<double>(quant_us(std::min(max_step_ms(), parsed[8] + slope))) / 1000.0;
                 parsed[9] = std::max(parsed[9], extrap);
             }
             for (int i = 2; i <= kMaxM; ++i) {
@@ -188,7 +202,7 @@ struct TreeCostV2Config {
             if (!end_m || end_m == p || *end_m != ':' || mv < 1 || mv > kMaxM) return false;
             char* end_ms = nullptr;
             const double msv = std::strtod(end_m + 1, &end_ms);
-            if (!end_ms || end_ms == end_m + 1 || !std::isfinite(msv) || msv < 5.0 || msv > 250.0) {
+            if (!end_ms || end_ms == end_m + 1 || !std::isfinite(msv) || msv < 5.0 || msv > max_step_ms()) {
                 return false;
             }
             parsed[mv] = static_cast<double>(quant_us(msv)) / 1000.0;
@@ -230,7 +244,7 @@ struct TreeCostV2Config {
             if (last_m < kMaxM) {
                 const double slope = std::max(0.25, parsed[last_m] - parsed[last_m - 1]);
                 for (int i = last_m + 1; i <= kMaxM; ++i) {
-                    parsed[i] = static_cast<double>(quant_us(std::min(250.0, parsed[i - 1] + slope))) / 1000.0;
+                    parsed[i] = static_cast<double>(quant_us(std::min(max_step_ms(), parsed[i - 1] + slope))) / 1000.0;
                 }
             }
         }
@@ -242,10 +256,23 @@ struct TreeCostV2Config {
         return true;
     }
 
+    // One stream with offload: every further row costs about the same (measured), so the rows lie on a straight line.
+    void scale_step_ms(const tp3_cost::Scale& s) noexcept {
+        constexpr double row_ms = (kDefaultStepMs[8] - kDefaultStepMs[1]) / 7.0;
+        for (int m = 1; m <= kMaxM; ++m) {
+            step_ms[m] = s.step(stream_prices ? kDefaultStepMs[1] + (m - 1) * row_ms : kDefaultStepMs[m], kDefaultStepMs[1]);
+        }
+        if (k8_unlocked && !stream_prices) step_ms[9] = step_ms[8] * tp3_cost::kM9OverM8;
+    }
+
+    const tp3_cost::OffloadScale& offload_prices() const noexcept {
+        return stream_prices ? tp3_cost::stream_scale(offload_world) : tp3_cost::offload_scale(offload_world);
+    }
+
     // The environment is read after this, so an explicit value always wins.
     void scale_defaults(const tp3_cost::Scale& s) noexcept {
+        scale_step_ms(s);
         if (!s.on()) return;
-        for (int m = 1; m <= kMaxM; ++m) step_ms[m] = s.step(kDefaultStepMs[m], kDefaultStepMs[1]);
         sibling_ms = kDefaultSiblingMs * s.expert;
         cont_ms    = kDefaultContMs * s.expert;
         init_tps   = kDefaultInitTps * kDefaultStepMs[6] / step_ms[6]; // K = 5
@@ -253,33 +280,90 @@ struct TreeCostV2Config {
 
     static TreeCostV2Config from_env(const tp3_cost::Scale& scale = {}, int world = 4) noexcept {
         TreeCostV2Config cfg{};
-        cfg.scale_defaults(scale);
+        cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
+        cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
-        if (cfg.k8_unlocked) cfg.step_ms[9] = cfg.step_ms[8] * tp3_cost::kM9OverM8;
+        TreeCostV2Config estimated{};
+        estimated.k8_unlocked = cfg.k8_unlocked;
+        estimated.scale_defaults(scale);
+        cfg.scale_defaults(cfg.stream_prices ? tp3_cost::scale_at(cfg.offload_prices(), cfg.offload_prices().init_p_cold) : scale);
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
         cfg.plant_id        = opt_in(std::getenv("DS41_C1_TREE_V2_PLANT_ID"));
-        cfg.sibling_ms      = parse_double("DS41_C1_TREE_V2_SIBLING_MS", cfg.sibling_ms, 0.50, 5.00);
-        cfg.cont_ms         = parse_double("DS41_C1_TREE_V2_CONT_MS", cfg.cont_ms, 0.50, 5.00);
+        {
+            const double prev_sib = cfg.sibling_ms;
+            cfg.sibling_ms = parse_double("DS41_C1_TREE_V2_SIBLING_MS", cfg.sibling_ms, 0.50, cfg.max_row_ms());
+            if (const char* v = std::getenv("DS41_C1_TREE_V2_SIBLING_MS"); v && *v) {
+                char* end = nullptr;
+                const double d = std::strtod(v, &end);
+                cfg.has_explicit_sibling_ms = (end != v && *end == '\0' && std::isfinite(d));
+            }
+            (void)prev_sib;
+        }
+        {
+            const double prev_cont = cfg.cont_ms;
+            cfg.cont_ms = parse_double("DS41_C1_TREE_V2_CONT_MS", cfg.cont_ms, 0.50, cfg.max_row_ms());
+            if (const char* v = std::getenv("DS41_C1_TREE_V2_CONT_MS"); v && *v) {
+                char* end = nullptr;
+                const double d = std::strtod(v, &end);
+                cfg.has_explicit_cont_ms = (end != v && *end == '\0' && std::isfinite(d));
+            }
+            (void)prev_cont;
+        }
         cfg.renewal_alpha   = parse_double("DS41_C1_TREE_V2_RENEWAL_ALPHA", kDefaultRenewalAlpha, 0.50, 1.25);
         cfg.bias_lo         = parse_double("DS41_C1_TREE_V2_BIAS_LO", kDefaultBiasLo, 0.30, 1.00);
         cfg.bias_hi         = parse_double("DS41_C1_TREE_V2_BIAS_HI", kDefaultBiasHi, 1.00, 1.50);
         cfg.bias_prior_spec = parse_double("DS41_C1_TREE_V2_BIAS_PRIOR_SPEC", kDefaultBiasPriorSpec, 0.05, 5.00);
         cfg.ema_decay       = parse_double("DS41_C1_TREE_V2_EMA_DECAY", kDefaultEmaDecay, 0.01, 0.50);
         cfg.prior_weight    = parse_double("DS41_C1_TREE_V2_PRIOR_WEIGHT", kDefaultPriorWeight, 1.0, 50.0);
-        cfg.init_tps        = parse_double("DS41_C1_TREE_V2_INIT_TPS", cfg.init_tps, 20.0, 200.0);
-        cfg.min_tps         = parse_double("DS41_C1_TREE_V2_MIN_TPS", kDefaultMinTps, 5.0, 150.0);
+        cfg.former_init_tps = parse_double("DS41_C1_TREE_V2_INIT_TPS", estimated.init_tps, cfg.default_min_tps(), 200.0);
+        cfg.init_tps        = parse_double("DS41_C1_TREE_V2_INIT_TPS", cfg.init_tps, cfg.default_min_tps(), 200.0);
+        cfg.min_tps         = parse_double("DS41_C1_TREE_V2_MIN_TPS", cfg.default_min_tps(), 5.0, 150.0);
         cfg.max_tps         = parse_double("DS41_C1_TREE_V2_MAX_TPS", kDefaultMaxTps, cfg.min_tps, 400.0);
         cfg.plant_alpha     = parse_double("DS41_C1_TREE_V2_PLANT_ALPHA", kDefaultPlantAlpha, 0.01, 0.50);
         if (const char* spec = std::getenv("DS41_C1_TREE_COST_V2_MS"); spec && *spec) {
-            (void)cfg.apply_step_ms_spec(spec);
+            if (cfg.apply_step_ms_spec(spec)) cfg.has_explicit_step_ms = true;
         }
         if (const char* spec = std::getenv("DS41_C1_TREE_V2_STEP_MS"); spec && *spec) {
-            (void)cfg.apply_step_ms_spec(spec);
+            if (cfg.apply_step_ms_spec(spec)) cfg.has_explicit_step_ms = true;
         }
         cfg.canonicalize();
         return cfg;
+    }
+
+    // The same config with the NVMe offload prices for the lockstep miss rate `p_cold` (one or two ranks,
+    // two if the config was not built with offload prices). No clock is read, so all ranks agree.
+    // Explicit environment values stay.
+    TreeCostV2Config with_tp2_p_cold(double p_cold) const noexcept {
+        TreeCostV2Config out = *this;
+        if (!out.enabled) return out;
+        if (out.offload_world == 0) out.offload_world = 2;
+        const auto s = tp3_cost::scale_at(out.offload_prices(), p_cold);
+        if (!out.has_explicit_step_ms) out.scale_step_ms(s);
+        if (!out.has_explicit_sibling_ms) {
+            out.sibling_ms = kDefaultSiblingMs * s.expert;
+        }
+        if (!out.has_explicit_cont_ms) {
+            out.cont_ms = kDefaultContMs * s.expert;
+        }
+        out.canonicalize();
+        return out;
+    }
+
+    // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
+    // scheduler can still hand out a batch of one, so `before_split` counts the runnable requests before it split them.
+    // They are for greedy requests: the planner of sampled ones estimates each draft differently, and there they gained
+    // nothing. `p_cold` < 0: no miss rate is measured, the assumed one stays.
+    TreeCostV2Config for_step(double p_cold, int live, int before_split, bool greedy) const noexcept {
+        TreeCostV2Config out = *this;
+        const bool former = stream_prices && !(live == 1 && before_split == 1 && greedy);
+        if (former) {
+            out.stream_prices = false;
+            out.init_tps      = former_init_tps;
+        }
+        if (p_cold >= 0.0) return out.with_tp2_p_cold(p_cold);
+        return former ? out.with_tp2_p_cold(out.offload_prices().init_p_cold) : out;
     }
 
     int64_t sibling_us() const noexcept { return quant_us(sibling_ms); }
@@ -332,6 +416,10 @@ struct TreeCostV2Config {
         mix_q4(c.max_tps);
         mix_q4(c.plant_alpha);
         if (c.k8_unlocked) mix_u64(0x4B38554E4C4F434BULL); // "K8UNLOCK"
+        if (c.stream_prices) {
+            mix_u64(0x53545245414D5052ULL); // "STREAMPR": also decides about the dead-row limit
+            mix_q4(c.former_init_tps);      // sampled requests start with it
+        }
         return h;
     }
 };
@@ -342,8 +430,10 @@ struct TreePlantIdTable {
     static constexpr int kMaxM = TreeCostV2Config::kMaxM;
     double   t_ms[kMaxM + 1]      = {0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50};
     uint64_t obs_count[kMaxM + 1] = {};
+    double   max_ms               = TreeCostV2Config{}.max_step_ms(); // the limit of the seeded table
 
     void seed(const TreeCostV2Config& cfg) noexcept {
+        max_ms = cfg.max_step_ms();
         for (int i = 0; i <= kMaxM; ++i) {
             t_ms[i] = cfg.step_ms[i];
             obs_count[i] = 0u;
@@ -354,8 +444,8 @@ struct TreePlantIdTable {
         if (m_prim < 1 || m_prim > kMaxM) return false;
         if (!std::isfinite(wall_ms) || wall_ms <= 0.0) return false;
         const double cur = t_ms[m_prim];
-        const double abs_c = std::clamp(wall_ms, 5.0, 250.0);
-        const double safe = std::clamp(abs_c, std::max(5.0, cur * 0.50), std::min(250.0, cur * 2.00));
+        const double abs_c = std::clamp(wall_ms, 5.0, max_ms);
+        const double safe = std::clamp(abs_c, std::max(5.0, cur * 0.50), std::min(max_ms, cur * 2.00));
         const double a = std::clamp(alpha, 0.01, 0.50);
         const double upd = (1.0 - a) * cur + a * safe;
         const double delta = upd - cur;
@@ -365,7 +455,7 @@ struct TreePlantIdTable {
             const double shift = 0.5 * delta;
             for (int m = 1; m <= kMaxM; ++m) {
                 if (m != m_prim && obs_count[m] == 0u) {
-                    t_ms[m] = std::clamp(t_ms[m] + shift, 5.0, 250.0);
+                    t_ms[m] = std::clamp(t_ms[m] + shift, 5.0, max_ms);
                 }
             }
         }
@@ -373,7 +463,7 @@ struct TreePlantIdTable {
         for (int m = m_prim + 1; m <= kMaxM; ++m) {
             const double min_next = (obs_count[m] == 0u) ? (t_ms[m - 1] + 0.25) : t_ms[m - 1];
             if (t_ms[m] < min_next) {
-                t_ms[m] = std::min(250.0, min_next);
+                t_ms[m] = std::min(max_ms, min_next);
             }
         }
         for (int m = m_prim - 1; m >= 1; --m) {
@@ -402,8 +492,8 @@ struct TreeRenewalState {
         active        = cfg.enabled;
         steps         = 0u;
         bias_steps    = 0u;
-        ema_ms        = 30.0;
-        ema_emit      = std::max(1.0, cfg.init_tps * 0.030);
+        ema_ms        = cfg.offload_world != 0 ? std::clamp(cfg.step_ms[6], 5.0, cfg.max_step_ms()) : 30.0;
+        ema_emit      = std::max(1.0, cfg.init_tps * (ema_ms * 0.001));
         // Start bias EMAs at 0 so the Bayesian prior tau0 / tau0 = 1.0 governs
         // neutrally until genuine speculative exposure (pred_spec > 0) arrives.
         ema_pred_spec = 0.0;
@@ -454,7 +544,7 @@ struct TreeRenewalState {
         const double inv_n = 1.0 / (cfg.prior_weight + static_cast<double>(steps));
         const double a = (inv_n > cfg.ema_decay) ? inv_n : cfg.ema_decay;
         const double e = static_cast<double>(emitted_tokens);
-        const double ms_c = std::clamp(step_ms_used, 5.0, 500.0);
+        const double ms_c = std::clamp(step_ms_used, 5.0, std::max(500.0, cfg.max_step_ms()));
         ema_emit = (1.0 - a) * ema_emit + a * e;
         ema_ms   = (1.0 - a) * ema_ms   + a * ms_c;
         // Update bias calibration ONLY on sampled steps with genuine speculative

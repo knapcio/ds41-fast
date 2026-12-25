@@ -46,6 +46,8 @@
 #include "ds41_prefill_w2_cdfp16_cuda.cuh"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_kv_state.hpp"
+#include "ds41_kv_grow.hpp"
+#include "ds41_kv_make_room.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #define DS41_DSPARK_P17F_ENGINE_ONLY 1
 #include "ds41_dspark_fast_body.cuh"
@@ -67,9 +69,12 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_prompt_lookup.hpp"
 #include "ds41_c1_adaptive_depth.hpp"
+#include "ds41_spec_trace.hpp"
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_reuse_cost.hpp"
+#include "ds41_prefix_split.hpp"
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_image.hpp"
@@ -96,7 +101,9 @@
 #include "ds41_prefill_ctrl.hpp"
 #include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_decode_share.hpp"
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_scratch_arena.hpp"
 #include "ds41_vmm_loader.hpp"
 
 #include "kernels/ds41_mxfp4_moe.cu"
@@ -142,6 +149,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <random>
 #include <string>
 #include <thread>

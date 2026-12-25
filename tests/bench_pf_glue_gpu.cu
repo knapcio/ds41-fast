@@ -10,6 +10,8 @@
 #include "ds41_prefill_pingpong.hpp"
 #include "ds41_prefill_w2_staging.hpp"
 #include "ds41_prefill_mhc_direct_ag.cuh"
+#include "ds41_prefill_discard_stride.cuh"
+#include "ds41_wormhole_roce.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -68,6 +70,7 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e2m1_bid(
 #define DS41_PREFILL_MHC_P21B_DEFINE_KERNELS 1
 #include "ds41_prefill_mhc_direct_ag.cuh"
 #undef DS41_PREFILL_MHC_P21B_DEFINE_KERNELS
+#include "src/runtime/05_embed_mhc.cuh"
 #include "src/runtime/06_norm_rope_quant.cuh"
 #include "src/runtime/09_engram_csa2_kv.cuh"
 #include "src/runtime/12_moe_router_csr.cuh"
@@ -455,6 +458,174 @@ void test_mhc() {
     }
     std::printf("PASS mhc PIPE: %d buffer comparisons bit-identical\n", g_cases - before);
 }
+// One rank: the sublayer outputs are FP32. `Mhc1` runs the two mHC steps of a prefill layer the way of the shipped
+// kernels (P13E and a Sinkhorn launch) or with P21B<SUB_F32>, and P21B MODE 1 for both updates of h4 in one pass.
+__global__ void rt_round_bf16_kernel(const float* in, __nv_bfloat16* out, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16_rn(in[i]);
+}
+struct Mhc1 {
+    static constexpr int H = kHiddenSize, F32 = ds41::pack::DTYPE_F32;
+    int m = 0;
+    __nv_bfloat16 *h4 = nullptr, *h4o = nullptr, *nw = nullptr, *xs = nullptr, *xn = nullptr, *sub2b = nullptr;
+    float *sub1 = nullptr, *sub2 = nullptr, *post1 = nullptr, *comb1 = nullptr, *post2 = nullptr, *comb2 = nullptr, *pm = nullptr;
+    float *fn = nullptr, *sc = nullptr, *base = nullptr, *mix = nullptr, *pre_o = nullptr, *post_o = nullptr, *comb_o = nullptr, *inv = nullptr, *scores = nullptr;
+    uint8_t *fp8 = nullptr, *fsc = nullptr;
+    __nv_bfloat16* gate = nullptr;
+    uint4* hilo = nullptr;
+    void alloc(int rows) {
+        m = rows; const size_t M = rows;
+        h4 = dev<__nv_bfloat16>(M * 4 * H); h4o = dev<__nv_bfloat16>(M * 4 * H); nw = dev<__nv_bfloat16>(H); xs = dev<__nv_bfloat16>(size_t(96) * 16 * H); xn = dev<__nv_bfloat16>(M * H); sub2b = dev<__nv_bfloat16>(M * H);
+        sub1 = dev<float>(M * H); sub2 = dev<float>(M * H); post1 = dev<float>(M * 4); comb1 = dev<float>(M * 16); post2 = dev<float>(M * 4); comb2 = dev<float>(M * 16); pm = dev<float>(M * 4);
+        fn = dev<float>(24 * 4 * H); sc = dev<float>(3); base = dev<float>(24); mix = dev<float>(M * 24); pre_o = dev<float>(M * 4); post_o = dev<float>(M * 4); comb_o = dev<float>(M * 16);
+        inv = dev<float>(M); scores = dev<float>(M * 384); fp8 = dev<uint8_t>(M * H); fsc = dev<uint8_t>(M * (H / 32)); gate = dev<__nv_bfloat16>(size_t(384) * H); hilo = dev<uint4>((H / 64) * 2304);
+    }
+    void inputs(int seed, float scale) {
+        const size_t M = m;
+        fb(h4, M * 4 * H, seed, scale); fb(nw, H, seed + 3, 1.f); fb(gate, size_t(384) * H, seed + 4, 0.02f);
+        ff(sub1, M * H, seed + 1, -0.6f, 0.6f); ff(sub2, M * H, seed + 2, -0.6f, 0.6f);
+        ff(post1, M * 4, seed + 5, 0.1f, 1.f); ff(comb1, M * 16, seed + 6, 0.f, 0.4f); ff(post2, M * 4, seed + 7, 0.1f, 1.f); ff(comb2, M * 16, seed + 8, 0.f, 0.4f);
+        ff(pm, M * 4, seed + 9, 0.f, 0.4f); ff(fn, 24 * 4 * H, seed + 10, -0.05f, 0.05f); ff(sc, 3, seed + 11, 0.05f, 0.1f); ff(base, 24, seed + 12, -0.2f, 0.2f);
+    }
+    void sinkhorn(cudaStream_t s) { rt_mhc_split_sinkhorn_kernel<<<m, 16, 0, s>>>(mix, sc, F32, base, F32, pre_o, post_o, comb_o, m); }
+    void presplit(cudaStream_t s) { rt_mhc_presplit_hc_fn_f32_p21b_kernel<<<H / 64, 256, 0, s>>>(fn, hilo, H); }
+    // The attention output in BF16, as wo_b writes it. The inputs come on the default stream.
+    void round_sub(cudaStream_t s) { CK(cudaDeviceSynchronize()); rt_round_bf16_kernel<<<(size_t(m) * H + 255) / 256, 256, 0, s>>>(sub2, sub2b, size_t(m) * H); }
+    // One update of h4 and the input of the next sublayer.
+    void step_old(cudaStream_t s, const __nv_bfloat16* in, const float* sub, const float* post, const float* comb, __nv_bfloat16* out, int wx, bool sink = true) {
+        rt_mhc_post_update_next_fused_p13e_kernel<false, true><<<ds41_mhc_p13e_grid(m, 48, wx), 128, 0, s>>>(
+            in, sub, post, comb, pm, fn, nw, out, mix, xn, fp8, fsc, m, H, kRmsNormEps, wx);
+        if (sink) sinkhorn(s);
+    }
+    template <bool DEFER> void step_new(cudaStream_t s, __nv_bfloat16* in, const float* sub, const float* post, const float* comb, __nv_bfloat16* out, int wx, int grid = 0) {
+        presplit(s);
+        launch_mhc_p21b<0, DEFER, 1>(grid ? grid : ds41::prefill_p21b::mhc_p21b_grid(m, 48, wx), s,
+            in, sub, post, comb, nullptr, nullptr, nullptr, pm, hilo, sc, F32, base, F32, nw, out, pre_o, post_o, comb_o, xs, xn,
+            DEFER ? nullptr : fp8, DEFER ? nullptr : fsc, nullptr, m, H, kRmsNormEps, wx, wx != 0, 0, 0, 5376, inv);
+    }
+    // Both updates of h4 in place.
+    template <bool DEFER, bool BF16 = false> void both(cudaStream_t s, int wx, int grid = 0, float* post_to = nullptr, float* comb_to = nullptr) {
+        presplit(s);
+        launch_mhc_p21b<1, DEFER, BF16 ? 1 : 3>(grid ? grid : ds41::prefill_p21b::mhc_p21b_grid(m, 48, wx), s,
+            h4, sub1, post1, comb1, BF16 ? static_cast<const void*>(sub2b) : sub2, post2, comb2, pm, hilo, sc, F32, base, F32, nw, nullptr,
+            pre_o, post_to ? post_to : post_o, comb_to ? comb_to : comb_o, xs, xn,
+            DEFER ? nullptr : fp8, DEFER ? nullptr : fsc, nullptr, m, H, kRmsNormEps, wx, wx != 0, 0, 0, 5376, inv);
+    }
+    void router_old(cudaStream_t s) { ds41::prefill_attn_opt::launch_prefill_bf16_opt<false, 2>(xn, gate, scores, m, 384, H, 1.0f, nullptr, s); }
+    void router_p43b(cudaStream_t s) { ds41::prefill_attn_opt::launch_ffn_router_p43b(xn, gate, scores, m, {nw, inv, fp8, fsc, nullptr, 5376}, s); }
+};
+void bench_one_rank(int m) {
+    static Mhc1 k; k.alloc(m); k.inputs(77, 0.8f); k.round_sub(g_s); CK(cudaDeviceSynchronize());
+    g_flush = g_flush ? g_flush : dev<uint8_t>(kFlush); g_h4 = nullptr;
+    char nm[96]; const auto s = g_s; const int G = ds41::prefill_p21b::mhc_p21b_grid(m, 48, 1);
+    const auto old_ffn = [&] { k.step_old(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1); };
+    const auto old_att = [&] { k.step_old(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 0); };
+    std::snprintf(nm, sizeof nm, "w1 m=%d attn->ffn p13e -> p21b", m); ab(nm, old_ffn, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d attn->ffn+router p13e -> p21b", m);
+    ab(nm, [&] { old_ffn(); k.router_old(s); }, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1); k.router_old(s); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d attn->ffn+router p13e -> p21b+p43b", m);
+    ab(nm, [&] { old_ffn(); k.router_old(s); }, [&] { k.step_new<true>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1); k.router_p43b(s); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d ffn->attn p13e -> p21b", m); ab(nm, old_att, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 0); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d ffn->attn xnorm p13e -> p21b", m); ab(nm, old_ffn, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1); });
+    const auto pair_old = [&] { old_att(); k.step_old(s, k.h4o, k.sub2, k.post2, k.comb2, k.h4, 1); k.router_old(s); };
+    const auto pair_new = [&](bool defer) {
+        k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, nullptr, 0);
+        if (defer) { k.both<true>(s, 1); k.router_p43b(s); } else { k.both<false>(s, 1); k.router_old(s); }
+    };
+    std::snprintf(nm, sizeof nm, "w1 m=%d both steps+router -> p21b", m);
+    ab(nm, pair_old, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 0); k.step_new<false>(s, k.h4o, k.sub2, k.post2, k.comb2, k.h4, 1); k.router_old(s); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d both steps+router -> p21b+p43b", m);
+    ab(nm, pair_old, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 0); k.step_new<true>(s, k.h4o, k.sub2, k.post2, k.comb2, k.h4, 1); k.router_p43b(s); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d both steps+router -> h4 once", m); ab(nm, pair_old, [&] { pair_new(false); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d both steps+router -> h4 once+p43b", m); ab(nm, pair_old, [&] { pair_new(true); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d h4 once+p43b, attention FP32 -> BF16", m);
+    ab(nm, [&] { k.both<true>(s, 1); k.router_p43b(s); }, [&] { k.both<true, true>(s, 1); k.router_p43b(s); });
+    for (int g : {48, 64, 80}) if (g < G) {
+        std::snprintf(nm, sizeof nm, "w1 m=%d grid %d -> %d attn->ffn defer", m, G, g);
+        ab(nm, [&] { k.step_new<true>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1); }, [&] { k.step_new<true>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1, g); });
+        std::snprintf(nm, sizeof nm, "w1 m=%d grid %d -> %d h4 once defer", m, G, g); ab(nm, [&] { k.both<true>(s, 1); }, [&] { k.both<true>(s, 1, g); });
+    }
+    for (int g : {64, 80, G}) {
+        std::snprintf(nm, sizeof nm, "w1 m=%d grid 48 -> %d ffn->attn", m, g);
+        ab(nm, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 0); }, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 0, g); });
+        std::snprintf(nm, sizeof nm, "w1 m=%d grid 48 -> %d ffn->attn, h4 not written", m, g);
+        ab(nm, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, nullptr, 0); }, [&] { k.step_new<false>(s, k.h4, k.sub1, k.post1, k.comb1, nullptr, 0, g); });
+    }
+    for (int wx : {0, 1}) {
+        std::snprintf(nm, sizeof nm, "w1 m=%d p13e wx=%d without sinkhorn", m, wx); time_ms(nm, 0, [&] { k.step_old(s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, wx, false); });
+    }
+    std::snprintf(nm, sizeof nm, "w1 m=%d sinkhorn", m); time_ms(nm, 0, [&] { k.sinkhorn(s); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d router", m); time_ms(nm, 0, [&] { k.router_old(s); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d copy act_fp8+scale", m);
+    time_ms(nm, 0, [&] { CK(cudaMemcpyAsync(k.xn, k.fp8, size_t(m) * Mhc1::H, cudaMemcpyDeviceToDevice, s)); CK(cudaMemcpyAsync(k.xn + size_t(m) * Mhc1::H / 2, k.fsc, size_t(m) * Mhc1::H / 32, cudaMemcpyDeviceToDevice, s)); });
+    std::snprintf(nm, sizeof nm, "w1 m=%d discard fp32 sub", m);
+    time_ms(nm, 0, [&] { ds41::prefill_p15o::launch_p15o_discard_l2_range(k.sub1, size_t(m) * Mhc1::H * 4, s); });
+}
+// Every output of P21B<SUB_F32> against P13E, a Sinkhorn launch and the router kernel.
+void test_one_rank() {
+    const int before = g_cases; constexpr int H = kHiddenSize;
+    for (int m : {1, 17, 160, 1025, 1793}) {
+        Mhc1 k; k.alloc(m); const size_t M = m;
+        auto* keep = dev<__nv_bfloat16>(M * 4 * H);
+        struct Snap { std::vector<__nv_bfloat16> h4, xn; std::vector<uint8_t> fp8, sc; std::vector<float> pre, post, comb, scores; };
+        const auto snap = [&](const __nv_bfloat16* h, bool x) {
+            Snap r; if (h) r.h4 = host(h, M * 4 * H);
+            if (x) r.xn = host(k.xn, M * H);
+            r.fp8 = host(k.fp8, M * H); r.sc = host(k.fsc, M * (H / 32)); r.pre = host(k.pre_o, M * 4); r.post = host(k.post_o, M * 4); r.comb = host(k.comb_o, M * 16); r.scores = host(k.scores, M * 384);
+            for (void* p : {(void*)k.fp8, (void*)k.fsc, (void*)k.pre_o, (void*)k.scores}) CK(cudaMemset(p, 0x55, p == k.fp8 ? M * H : p == k.fsc ? M * (H / 32) : p == k.pre_o ? M * 16 : M * 384 * 4));
+            CK(cudaMemset(k.xn, 0x55, M * H * 2)); CK(cudaMemset(k.post_o, 0x55, M * 16)); CK(cudaMemset(k.comb_o, 0x55, M * 64)); CK(cudaMemset(k.h4o, 0x55, M * 8 * H));
+            CK(cudaDeviceSynchronize()); return r;
+        };
+        const auto cmp = [&](const Snap& a, const Snap& b, const char* what) {
+            char t[96]; const auto n = [&](const char* f) { std::snprintf(t, sizeof t, "one rank %s: %s", what, f); return t; };
+            if (!a.h4.empty() && !b.h4.empty()) same(a.h4, b.h4, n("h4"), m);
+            if (!a.xn.empty() && !b.xn.empty()) same(a.xn, b.xn, n("x_norm"), m);
+            same(a.fp8, b.fp8, n("fp8"), m); same(a.sc, b.sc, n("scale"), m); same(a.pre, b.pre, n("pre"), m); same(a.post, b.post, n("post"), m); same(a.comb, b.comb, n("comb"), m); same(a.scores, b.scores, n("scores"), m);
+        };
+        (void)snap(nullptr, false);
+        for (int seed = 0; seed < 6; ++seed) {
+            k.inputs(5000 + 40 * seed + m, seed % 2 ? 0.8f : 40.f);
+            if (seed % 3 == 2) {
+                extremes(k.h4, M * 4 * H, seed);
+                auto v = host(k.sub1, M * H); std::mt19937 rng(seed);
+                const float odd[] = {0.f, -0.f, 1e-40f, 1.00390625f, 1.01171875f, 3e38f, -1e20f, 1e-30f}; // ties of the BF16 rounding, too
+                for (size_t i = 0; i < v.size() / 97 + 8; ++i) v[rng() % v.size()] = odd[rng() % 8];
+                CK(cudaMemcpy(k.sub1, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+            }
+            k.round_sub(g_s);
+            CK(cudaDeviceSynchronize()); CK(cudaMemcpy(keep, k.h4, M * 8 * H, cudaMemcpyDeviceToDevice)); CK(cudaDeviceSynchronize());
+            const auto rewind = [&] { CK(cudaMemcpy(k.h4, keep, M * 8 * H, cudaMemcpyDeviceToDevice)); CK(cudaDeviceSynchronize()); };
+            for (int wx : {0, 1}) {
+                k.step_old(g_s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, wx); if (wx) k.router_old(g_s);
+                const Snap a = snap(k.h4o, wx);
+                for (int grid : {0, 3}) {
+                    if (grid && grid > (m + 15) / 16) continue;
+                    k.step_new<false>(g_s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, wx, grid); if (wx) k.router_old(g_s);
+                    cmp(a, snap(k.h4o, wx), "p21b");
+                    k.step_new<false>(g_s, k.h4, k.sub1, k.post1, k.comb1, nullptr, wx, grid); if (wx) k.router_old(g_s);
+                    cmp(a, snap(nullptr, wx), "p21b without h4");
+                }
+                if (wx) { k.step_new<true>(g_s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 1); k.router_p43b(g_s); cmp(a, snap(k.h4o, false), "p21b+p43b"); }
+            }
+            // Two updates, one kernel after the other and both in one, in place.
+            k.step_old(g_s, k.h4, k.sub1, k.post1, k.comb1, k.h4o, 0); k.step_old(g_s, k.h4o, k.sub2, k.post2, k.comb2, k.h4, 1); k.router_old(g_s);
+            const Snap a = snap(k.h4, true); rewind();
+            for (int grid : {0, 3}) {
+                if (grid && grid > (m + 15) / 16) continue;
+                k.both<false>(g_s, 1, grid); k.router_old(g_s); cmp(a, snap(k.h4, true), "both updates"); rewind();
+                k.both<true>(g_s, 1, grid); k.router_p43b(g_s); cmp(a, snap(k.h4, false), "both updates+p43b"); rewind();
+                k.both<false, true>(g_s, 1, grid); k.router_old(g_s); cmp(a, snap(k.h4, true), "both updates, BF16"); rewind();
+                k.both<true, true>(g_s, 1, grid); k.router_p43b(g_s); cmp(a, snap(k.h4, false), "both updates+p43b, BF16"); rewind();
+            }
+            // The engine writes the new coefficients over those of the first update.
+            k.both<true, true>(g_s, 1, 0, k.post1, k.comb1); k.router_p43b(g_s);
+            CK(cudaMemcpyAsync(k.post_o, k.post1, M * 16, cudaMemcpyDeviceToDevice, g_s)); CK(cudaMemcpyAsync(k.comb_o, k.comb1, M * 64, cudaMemcpyDeviceToDevice, g_s));
+            cmp(a, snap(k.h4, false), "both updates, coefficients in place"); rewind();
+        }
+        for (void* p : {(void*)keep, (void*)k.h4, (void*)k.h4o, (void*)k.sub1, (void*)k.sub2, (void*)k.xn, (void*)k.scores, (void*)k.xs, (void*)k.fp8}) CK(cudaFree(p));
+    }
+    std::printf("PASS one rank mHC: %d buffer comparisons bit-identical\n", g_cases - before);
+}
 } // namespace
 int glue_bench(int argc, char** argv) {
     if (argc > 1) g_filter = argv[1];
@@ -471,7 +642,9 @@ int glue_bench(int argc, char** argv) {
         stop = true; load.join();
         return 0;
     }
-    if (argc > 1 && !std::strcmp(argv[1], "eq")) { test_gate_add(); test_topk(); test_mhc(); return 0; }
+    if (argc > 1 && !std::strcmp(argv[1], "eq")) { test_gate_add(); test_topk(); test_mhc(); test_one_rank(); return 0; }
+    if (argc > 1 && !std::strcmp(argv[1], "eq1")) { test_one_rank(); return 0; }
+    if (argc > 1 && !std::strcmp(argv[1], "w1")) { g_filter = "w1"; bench_one_rank(argc > 2 ? std::atoi(argv[2]) : 16384); return 0; }
     run_all();
     if (g_rejected) std::printf("%d blocks rejected: another process was on the GPU\n", g_rejected);
     return 0;

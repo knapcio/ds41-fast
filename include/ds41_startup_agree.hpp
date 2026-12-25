@@ -106,7 +106,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // and the staged window seed gathers up to 64 rows.
 // 21: the attention AllReduce has its own RSAG threshold (DS41_DECODE_RSAG_MIN_BYTES_ATTN), and three ranks use two
 // rounds there from 16 rows. An older rank would wait for a different transfer.
-inline constexpr uint64_t kStartupProtocolRev = 21ULL;
+// 22: while a request runs, the KV memory pressure probe uses the RDMA control channel and two ring votes. An older rank
+// would wait on TCP.
+inline constexpr uint64_t kStartupProtocolRev = 22ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
@@ -472,7 +474,8 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             field_diff = true;
         }
         if (rr.pack_digest_u64 != r0.pack_digest_u64) {
-            detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "pack_digest_u64", r0.pack_digest_u64, rr.pack_digest_u64));
+            detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "pack_digest_u64", r0.pack_digest_u64, rr.pack_digest_u64) +
+                                           " (the rank packs hold different weights or were packed with different options: copy them again from one packer run)");
             field_diff = true;
         }
         if (rr.glp_digest_u64 != r0.glp_digest_u64) {
@@ -483,7 +486,7 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             detail::append_err(
                 report,
                 detail::fmt_u64_hex_mismatch(r, "binary_digest_u64", r0.binary_digest_u64, rr.binary_digest_u64) +
-                    " (check engine build/env parity and per-rank DS41_PREFILL_CHUNK MemAvailable clamp)");
+                    " (check engine build/env parity)");
             field_diff = true;
         }
         if (rr.engram_digest_u64 != r0.engram_digest_u64) {
@@ -707,6 +710,48 @@ inline uint64_t fold_scheduler_startup_agreement(
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+// WORLD=2 NVMe expert offload residency agreement fields.
+// Folded into StartupAgreement::binary_digest_u64 strictly when world_size == 2 so
+// sizeof(StartupAgreement) stays 64 bytes and W=3/W=4 startup digests remain 100% bit-identical.
+struct Tp2ResidencyStartupAgreement {
+    uint64_t tp2_residency_digest_u64 = 0ULL;
+};
+
+inline uint64_t fold_tp2_residency_startup_agreement(
+    uint64_t binary_digest_u64,
+    int world_size,
+    uint64_t tp2_residency_digest_u64
+) noexcept {
+    if (world_size != 2 || tp2_residency_digest_u64 == 0ULL) return binary_digest_u64;
+    uint64_t h = binary_digest_u64;
+    for (const char c : {'T', 'P', '2', 'R'}) {
+        h ^= static_cast<uint64_t>(static_cast<uint8_t>(c));
+        h *= 1099511628211ULL;
+    }
+    for (int i = 0; i < 8; ++i) {
+        h ^= (tp2_residency_digest_u64 >> (8 * i)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint64_t fold_tp2_residency_startup_agreement(
+    uint64_t binary_digest_u64,
+    int world_size,
+    const Tp2ResidencyStartupAgreement& tp2
+) noexcept {
+    return fold_tp2_residency_startup_agreement(
+        binary_digest_u64, world_size, tp2.tp2_residency_digest_u64);
+}
+
+inline void apply_tp2_residency_startup_agreement(
+    StartupAgreement& a,
+    uint64_t tp2_residency_digest_u64
+) noexcept {
+    a.binary_digest_u64 = fold_tp2_residency_startup_agreement(
+        a.binary_digest_u64, static_cast<int>(a.world_size), tp2_residency_digest_u64);
 }
 
 } // namespace ds41

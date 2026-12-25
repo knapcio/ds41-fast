@@ -78,6 +78,60 @@ inline constexpr size_t extra_pinned_raw_bytes(int max_prefill_chunk, int world_
     return 2u * sp_rows * kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
 }
 
+// The large host buffers that the pre-touch at startup makes for one Engram layer, in bytes. The store allocates by these
+// numbers and the automatic slot budget subtracts them, so the two cannot disagree.
+struct StartupBufs {
+    size_t raw = 0u, bf16 = 0u, raw_rows = 0u;          // first chunk: pinned as on disk, pinned decoded, unpacked in a vector
+    size_t c1_raw = 0u, c1_bf16 = 0u, c1_raw_rows = 0u; // second chunk of a pair
+    constexpr size_t pinned() const noexcept { return raw + bf16 + c1_raw + c1_bf16; }
+    constexpr size_t total() const noexcept { return pinned() + raw_rows + c1_raw_rows; }
+};
+
+struct StartupBufsInput {
+    int    max_prefill_chunk = 0;
+    int    world_size        = 1;
+    size_t padded_rows       = 0u;    // of the whole chunk
+    size_t compact_rows      = 0u;    // decode batches that travel as on disk, 0 = none
+    bool   sparse            = false; // a chunk of this layer takes the sparse path: every rank reads its own rows
+    bool   own_rows          = false; // the same on one rank (DS41_TP1_ENGRAM_AHEAD)
+    bool   gpu_dequant       = false;
+    bool   direct            = false; // the drive reads straight into the pinned rows
+    bool   double_buf        = false;
+    bool   fit               = false; // expert offload with DS41_SCRATCH_FIT: leaves out what no pass uses
+};
+
+inline constexpr StartupBufs startup_bufs(const StartupBufsInput& in) noexcept {
+    StartupBufs b{};
+    if (in.max_prefill_chunk <= 0) return b;
+    constexpr size_t kRaw  = kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
+    constexpr size_t kBf16 = kEngramRowsPerLayer * static_cast<size_t>(ds41::kEngramHeadDim) * 2u;
+    const int    world = in.world_size > 1 ? in.world_size : 1;
+    const bool   raw   = in.sparse && in.gpu_dequant;
+    const size_t rows  = in.sparse ? static_cast<size_t>(ds41::tp::sp_stride(in.max_prefill_chunk, world)) : in.padded_rows;
+    const size_t own   = static_cast<size_t>(in.max_prefill_chunk) * kEngramRowsPerLayer / static_cast<size_t>(world) + 256u;
+    const size_t unpacked = own * ds41::engram::kPhysicalRowBytes;
+
+    b.raw = raw ? rows * kRaw : 0u;
+    if (b.raw < in.compact_rows * kRaw) b.raw = in.compact_rows * kRaw;
+    if (!raw) b.bf16 = rows * kBf16;
+    // Rows that go straight into the pinned buffer and the packets never pass through raw_rows.
+    if (!(in.own_rows || (in.fit && raw && in.direct))) b.raw_rows = unpacked;
+    // With expert offload, two chunks share the encoder sweeps and never run as a pair (tp2_layer_major_ready()).
+    if (in.double_buf && in.sparse && !in.fit) {
+        (in.gpu_dequant ? b.c1_raw : b.c1_bf16) = rows * (in.gpu_dequant ? kRaw : kBf16);
+        b.c1_raw_rows = unpacked;
+    }
+    return b;
+}
+
+// What DS41_SCRATCH_FIT leaves out for this layer. auto_headroom_mib() was measured with these buffers.
+inline constexpr size_t startup_spare_bytes(StartupBufsInput in) noexcept {
+    if (!in.fit) return 0u;
+    const size_t now = startup_bufs(in).total();
+    in.fit = false;
+    return startup_bufs(in).total() - now;
+}
+
 // Eligibility check for activating eager Chunk-1 double-buffering on a paired 32K step.
 inline constexpr bool can_enable_eager_c1(
     bool flag_enabled,

@@ -12,7 +12,8 @@ bool Ds41Tp4Runtime::run_engram_layer(
     std::string* err_out,
     bool sp_active,
     int sp_row_off,
-    int sp_rows
+    int sp_rows,
+    int sp_batch_row_off
 ) {
     const LayerWeights& lw = weights_->layer(layer_id);
     if (!lw.engram.valid() || !engram_.fetch_rows) return true; // clean skip when external Engram absent
@@ -64,9 +65,15 @@ bool Ds41Tp4Runtime::run_engram_layer(
         mc = engram_block_rows(m0, M, block_cap, rank_aligned, sp_ranks());
         // Always call fetch_rows in full-batch lockstep so TP4 prefetch + RoCE gather stay synchronized!
         // Pass 6A P1-2: Distinguish ABSENT (clean skip) vs READY vs ERROR (fail-closed abort!).
-        const EngramFetchStatus est = engram_.fetch_rows(
-            layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
-            mc, d_engram_rows_, stream_);
+        const int caller_sp_off  = sp_active ? (sp_batch_row_off + sp_row_off) : -1;
+        const int caller_sp_rows = sp_active ? sp_rows : -1;
+        const EngramFetchStatus est = engram_.fetch_rows_sp
+            ? engram_.fetch_rows_sp(
+                  layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
+                  mc, d_engram_rows_, stream_, caller_sp_off, caller_sp_rows)
+            : engram_.fetch_rows(
+                  layer_id, h_slot_ids + m0, h_token_ids + m0, h_positions + m0,
+                  mc, d_engram_rows_, stream_);
         if (est == EngramFetchStatus::ABSENT) {
             return true;
         }
@@ -416,6 +423,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
         const int wg_rows = lw.comp_wgate.rows;
         const bool use_local_pair_356b =
+            enc_cqsp64_enabled_ &&
             env_enc_cqsp64() &&
             lw.comp_wgate.valid() && wg_rows > 0 &&
             (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
@@ -772,11 +780,14 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     //   - rt_prefill_csa2_write_compressed_pool_opt_kernel (M >= 129): nibble 8 becomes 0, and the
     //     index key is encoded a second time with a new scale. It also re-encodes the rows of the
     //     first page that earlier chunks wrote.
-    // Chunks of the prefill class (BINV=1 prefill of up to 2,048 rows, or DS41_PREFIX_MICRO_CONT) must
-    // write the bytes of the first writer and leave the kept rows alone, at every M: a batch of
-    // short prompts and a continuation equal the sharded chunk or the single prompt they stand for.
-    const bool as_sharded_chunk = force_prefill_class_active_;
-    bool comp_contig = (M >= 129) && !as_sharded_chunk && env_prefill_opt_enabled() &&
+    // kv_write_form picks the bytes. On two to four nodes, chunks of the prefill class (BINV=1 prefill of
+    // up to 2,048 rows, or DS41_PREFIX_MICRO_CONT) must write the bytes of the first writer and leave the
+    // kept rows alone, at every M: a batch of short prompts and a continuation equal the sharded chunk or
+    // the single prompt they stand for. One node has no sharded chunk: there all rows, those of decode
+    // steps too, get the bytes of the third writer.
+    const auto form = kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
+                                               kv_pool_.has_active_fork());
+    bool comp_contig = form.eight_rows && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
                        (ratio == 1 || ratio == 2);
     if (comp_contig) {
@@ -797,10 +808,10 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             if (prefix) {
                 const size_t table = (static_cast<size_t>(h_slot_ids[0]) * kNumKvSources + src_idx) *
                                      kv_pool_.max_pages_per_slot();
-                rt_repack_index_prefix_kernel<<<prefix, kIndexHeadDim, 0, stream_>>>(
+                rt_repack_index_prefix_kernel<<<prefix, kIndexHeadDim, 0, s>>>(
                     kv_pool_.d_page_tables() + table + first / kKvPageTokens, writer);
             }
-            rt_prefill_csa2_write_compressed_pool_opt_kernel<<<(n_emit + 7) / 8, 128, 0, stream_>>>(
+            rt_prefill_csa2_write_compressed_pool_opt_kernel<<<(n_emit + 7) / 8, 128, 0, s>>>(
                 d_comp_latent_,
                 static_cast<const __nv_bfloat16*>(lw.idx_wk.data),
                 lw.idx_k_norm.data, lw.idx_k_norm.dtype,
@@ -810,7 +821,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps);
         }
     } else {
-        rt_csa2_write_compressed_pool_kernel<<<M, 256, 0, s>>>(
+        const auto write_rows = form.rescale_index ? rt_csa2_write_compressed_pool_kernel<true>
+                                                   : rt_csa2_write_compressed_pool_kernel<false>;
+        write_rows<<<M, 256, 0, s>>>(
             d_comp_latent_,
             lw.idx_wk.data, lw.idx_wk.dtype,
             lw.idx_k_norm.data, lw.idx_k_norm.dtype,
@@ -818,7 +831,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             kv_pool_.d_page_tables(), freqs32,
             kv_pool_.d_comp_kv_pool(), kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_idx_k_pool(),
             M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps,
-            kv_pool_.d_idx_k_packed_pool(), /*keep_neg_zero=*/as_sharded_chunk);
+            kv_pool_.d_idx_k_packed_pool(), form.keep_neg_zero);
         if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr) {
             rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, s>>>(
                 static_cast<const ForkMetaDev*>(d_fork_meta_),

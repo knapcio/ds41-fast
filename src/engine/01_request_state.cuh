@@ -115,6 +115,7 @@ struct ActiveReq {
     // prompt positions that were not prefilled again.
     uint32_t prefix_kind = 0u;
     int32_t prefix_reused = 0;
+    bool prefix_outcome_noted = false; // counted in the metrics, once per request
     // Pages shared with a parked donor (resume child or DS41_PREFIX_SHARE child): passed to
     // park_slot so the shared prefix is counted once in the parked-token budget.
     ds41::ParkedSlotPrefixManager::ShareLink share_link{};
@@ -124,6 +125,7 @@ struct ActiveReq {
     uint64_t admit_serial = 0ULL;
     ds41::prefix_resume::InflightHold inflight_hold{};
     std::chrono::steady_clock::time_point inflight_hold_t0{};
+    uint64_t split_key = 0ULL; // DS41_PREFIX_SPLIT: set on an internal request (include/ds41_prefix_split.hpp)
     // Donor of a request that attached to a running one: its admission serial and, once it parked,
     // its park serial. Used only to drop a suspect donor after a numerical fault.
     uint64_t live_donor_serial = 0ULL;

@@ -122,19 +122,38 @@ struct FourRankShape {
 // receiver only adds the ten values in ascending order, as the unsharded kernel does.
 inline constexpr int kSums        = kSplits / 4; // 10
 inline constexpr int kTp3MaxSums  = 4;
+inline constexpr int kTp2Sums     = 5; // two ranks: 20 splits/rank = 5 whole sums of 4 (zero cut groups)
 DS41_MHC_SHARD_HD inline constexpr int tp3_sums(int rank) noexcept { return rank == 2 ? kTp3MaxSums : 3; }
 DS41_MHC_SHARD_HD inline constexpr int tp3_first_sum(int rank) noexcept { return 3 * rank; }
+DS41_MHC_SHARD_HD inline constexpr int tp2_first_sum(int rank) noexcept { return kTp2Sums * rank; }
 
 template <int SUMS>
 struct WholeSumShape {
-    static_assert(SUMS == 3 || SUMS == kTp3MaxSums);
+    static_assert(SUMS == 3 || SUMS == kTp3MaxSums || SUMS == kTp2Sums);
     static constexpr int kSplitsLocal = 4 * SUMS;
     static constexpr int kGroups      = SUMS;
-    DS41_MHC_SHARD_HD static constexpr int split_begin(int rank) noexcept { return 4 * tp3_first_sum(rank); }
+    DS41_MHC_SHARD_HD static constexpr int split_begin(int rank) noexcept {
+        if constexpr (SUMS == kTp2Sums) return 4 * tp2_first_sum(rank);
+        else return 4 * tp3_first_sum(rank);
+    }
     DS41_MHC_SHARD_HD static constexpr int group_of(int, int local_sk) noexcept { return local_sk >> 2; }
     DS41_MHC_SHARD_HD static constexpr int group_begin(int, int grp) noexcept { return 4 * grp; }
     DS41_MHC_SHARD_HD static constexpr int group_splits(int, int) noexcept { return 4; }
 };
+
+// Two ranks: 640 wq_a + 256 wkv = 896 BF16/row, followed by 5 x 24 FP32 = 480 B/row (240 u16).
+DS41_MHC_SHARD_HD inline constexpr int tp2_qkv_cols() noexcept {
+    return static_cast<int>(ds41::tp::q_lora_range(0, 2).size() + ds41::tp::kv_latent_range(0, 2).size());
+}
+DS41_MHC_SHARD_HD inline constexpr size_t tp2_payload_byte_off(int rows) noexcept {
+    return static_cast<size_t>(rows) * static_cast<size_t>(tp2_qkv_cols()) * sizeof(uint16_t);
+}
+inline constexpr size_t kTp2PayloadBytesPerRow = static_cast<size_t>(kTp2Sums) * kCols * sizeof(float); // 480 B
+inline constexpr size_t kTp2SlotU16PerRow =
+    static_cast<size_t>(tp2_qkv_cols()) + static_cast<size_t>(kTp2Sums) * kCols * 2u; // 1136 u16
+static_assert(tp2_first_sum(1) + kTp2Sums == kSums, "two ranks cover the ten sums");
+static_assert(kTp2PayloadBytesPerRow == 480u && (kTp2PayloadBytesPerRow & 31u) == 0u, "480 B/row is 32B aligned");
+static_assert(kOutBlocks * kTp2Sums * sizeof(uint32_t) <= kGroupCtrAllocBytes, "15 group counters fit in 128 B");
 
 // The sums travel behind the sender's own QKV columns (640, 576 and 576 BF16 per row). All ranks send slots
 // of one size, set by rank 0, so the fourth sum of rank 2 costs nothing on the wire.
@@ -154,11 +173,13 @@ static_assert(kOutBlocks * kTp3MaxSums * sizeof(uint32_t) <= kGroupCtrAllocBytes
 
 // What the wiring needs, for either world size. `qkv_elems` is the size of the all-gather without mHC.
 inline constexpr int shard_ctas(int world, int rank) noexcept {
-    return world == 3 ? kOutBlocks * 4 * tp3_sums(rank) : kShardCtas;
+    return world == 2 ? kOutBlocks * 4 * kTp2Sums
+         : (world == 3 ? kOutBlocks * 4 * tp3_sums(rank) : kShardCtas);
 }
 inline constexpr size_t shard_slot_elems(int world, int rows, size_t qkv_elems) noexcept {
-    return world == 3 ? static_cast<size_t>(rows) * kTp3SlotU16PerRow
-                      : qkv_elems + static_cast<size_t>(rows) * kPayloadU16PerRow;
+    return world == 2 ? static_cast<size_t>(rows) * kTp2SlotU16PerRow
+         : (world == 3 ? static_cast<size_t>(rows) * kTp3SlotU16PerRow
+                       : qkv_elems + static_cast<size_t>(rows) * kPayloadU16PerRow);
 }
 
 DS41_MHC_SHARD_HD inline float add_rn_f32(float a, float b) noexcept {
@@ -195,6 +216,16 @@ DS41_MHC_SHARD_HD inline float reduce_three_ranks_to_f32(
     for (int g = 0; g < 3; ++g) acc = add_rn_f32(acc, r0[g]); // k=0..2
     for (int g = 0; g < 3; ++g) acc = add_rn_f32(acc, r1[g]); // k=3..5
     for (int g = 0; g < 4; ++g) acc = add_rn_f32(acc, r2[g]); // k=6..9
+    return acc;
+}
+
+// The same ten sums from two ranks (5 + 5 whole sums of 4, bit-identical 0-ULP to unsharded split40).
+DS41_MHC_SHARD_HD inline float reduce_two_ranks_to_f32(
+    const float r0[5], const float r1[5]
+) noexcept {
+    float acc = 0.0f;
+    for (int g = 0; g < 5; ++g) acc = add_rn_f32(acc, r0[g]); // k=0..4
+    for (int g = 0; g < 5; ++g) acc = add_rn_f32(acc, r1[g]); // k=5..9
     return acc;
 }
 
