@@ -1667,7 +1667,7 @@ $(ASAN_BUILD)/test_ced_tail_rows_host: $(CED_TAIL_ROWS_HOST_DEPS) | $(ASAN_BUILD
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen $< -o $@
 
 $(ASAN_BUILD)/test_decode_share_host: $(DECODE_SHARE_HOST_DEPS) | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) $< -o $@
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen $< -o $@
 
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp2_layout_host \
