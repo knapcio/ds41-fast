@@ -304,6 +304,12 @@ static void test_stage_a_gates_and_env_resolution() {
         const uint64_t carveout_b = 1968ULL << 20;
         const uint64_t tight_for_267_mib = 98000ULL; // < 96,120 + 368 + 3,072 = 99,560 MiB
         REQ_CHECK(!sa::check_tp2_mem_budget(tight_for_267_mib, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr, 0ULL));
+        // DS41_TP2_HOLD_MIB: the hold never goes below the floor, on a tight setting it is smaller or nothing
+        REQ_CHECK(sa::hold_bytes_above_floor(97019ULL, 3584ULL, 90000ULL << 20, 1761ULL << 20, 4000ULL << 20) == 4000ULL << 20);
+        REQ_CHECK(sa::hold_bytes_above_floor(97019ULL, 3584ULL, 92000ULL << 20, 0ULL, 4000ULL << 20) == 1434ULL << 20);
+        REQ_CHECK(sa::hold_bytes_above_floor(97019ULL, 1024ULL, 92000ULL << 20, 0ULL, 4000ULL << 20) == 1946ULL << 20);
+        REQ_CHECK(sa::hold_bytes_above_floor(97019ULL, 3584ULL, 94000ULL << 20, 0ULL, 4000ULL << 20) == 0ULL);
+        REQ_CHECK(sa::hold_bytes_above_floor(0ULL, 3584ULL, 1ULL << 20, 2ULL << 20, 4000ULL << 20) == 0ULL);
         REQ_CHECK(sa::check_tp2_mem_budget(tight_for_267_mib, 3072ULL, res_267_b, aux_b, slot_b, 267u, &rec, &berr, carveout_b));
 
         // DS41_TP2_AVG_CAP=auto leaves 8.5 GiB (8,704 MiB) before KV, Engram and the graphs: 255 on 101,000 MiB.

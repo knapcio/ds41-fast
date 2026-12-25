@@ -545,6 +545,20 @@ Use `ibv_devinfo` to check the devices and port state. Match the GID index to th
 
 The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional cache dropping (`drop_caches=3`) and memory compaction (`compact_memory=1`) before launch so more contiguous 2 MiB GPU blocks are available on long-uptime nodes. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
 
+### Long pauses
+
+The GPU driver asks Linux for memory in pages of 2&nbsp;MiB. After days of use, free memory can be cut into smaller pieces. Linux then has to compact memory for every such page, which takes from a tenth of a second to several seconds, and answers and prompts pause meanwhile. `MemAvailable` looks normal. Two signs show it: `sudo journalctl -k | grep NV_ERR_NO_MEMORY` lists many lines from the time of the pause, and lines with `grow +` in the log of the engine end with thousands of `ms` instead of a few.
+
+The server sets aside the pages that it needs later (`DS41_TP2_HOLD_MIB` in [tuning.md](tuning.md)), so on one or two Sparks with little of such memory the start takes a few seconds longer instead of the first long prompts. When a prompt needs more context memory and a node cannot get it within 5&nbsp;s, all nodes take the step back, keep the pages they got and try again. The log then has lines with `grow +` and `REJECTED` that end with 5000&nbsp;`ms` or more. After 12 such tries, one to two minutes, the server drops idle conversations from its prefix cache to make room. If that is not enough, this one request gets HTTP 503 with the code `server_is_overloaded`. The server goes on, but other answers wait during the tries. Send the request again: it starts with the pages that are already there.
+
+If pauses remain, stop the server and run this on every node before the next start:
+
+```bash
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches; echo 1 | sudo tee /proc/sys/vm/compact_memory
+```
+
+The launcher does the same before each start if `sudo` works without a password for the user on that node, and otherwise skips it. Compaction cannot move every piece. If it does not help, restart the node. Three and four Sparks have much more free memory and rarely need this.
+
 ## Qualify and measure
 
 Run on rank 0 with profiling disabled and no other clients. Keep all SSH targets in the command so the suite checks RDMA counters. Use the fixed-seed harness for C1. The full suite measures C2, C4, C8, C16, C32 and C64 decode, cold prefill and long-context decode. Use `--concurrencies 32,64` to limit the concurrent decode sweep to those two levels.
