@@ -500,8 +500,8 @@ void test_one_w2_pass() {
     for (const char* v : {static_cast<const char*>(nullptr), "", "x", "-1", "12a"}) CHECK(ow::parse_min_rows(v, 0) == 0);
     CHECK(ow::parse_min_rows("0", 7) == 0 && ow::parse_min_rows("1", 0) == ow::kMinRowsDefault);
     CHECK(ow::parse_min_rows("8192", 0) == 8192 && ow::parse_min_rows("300", 0) == ow::kMinRowsFloor);
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "x", "-1", "12"}) CHECK(!ow::parse_hints(v));
-    CHECK(ow::parse_hints("1"));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1", "x", "-1", "00"}) CHECK(ow::parse_hints(v));
+    CHECK(!ow::parse_hints("0"));
 
     // A copy gives W2 the same bytes as the slot: weights, scales and the wide rows behind packed scales.
     const auto raw = ds41::tp::make_offload_blob_offsets(1152);

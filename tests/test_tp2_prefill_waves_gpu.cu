@@ -20,7 +20,7 @@
 //
 // 1 to 5 run with W1/W3 in P43A and in the pipelined kernel (DS41_TP2_PREFILL_PIPE).
 //
-// Usage: test_tp2_prefill_waves_gpu_<width> [--time REPS | --time-w2 | --time-hints REPS | --time-rows REPS] [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
+// Usage: test_tp2_prefill_waves_gpu_<width> [--time REPS | --time-w2 | --time-hints REPS | --time-rows REPS] [rows...]   (default: kRowsDefault)
 //        --time: milliseconds of the two W1/W3 kernels instead, on captured routings. Run it from the repository root.
 //        --time-w2: 3 with the shared expert in front against 5, in milliseconds.
 //        --time-rows: a layer in the scalar and in the tensor-core kernels, in milliseconds, on captured routings.
@@ -51,7 +51,9 @@ namespace sp  = ds41::tp2_split_moe;
 namespace ow  = ds41::tp2_one_w2;
 using ds41::runtime::Tp2WaveLaunch;
 
-constexpr int kRowsDefault[] = {129, 512, 1000, 2048, 3584, 4100, 8192, 16384};
+// Also around the fewest rows of the single W2 pass.
+constexpr int kRowsDefault[] = {129, 512, 1000, 2048, 3584, 4100, 8192, ow::kMinRowsDefault - 1, ow::kMinRowsDefault,
+                                ow::kMinRowsDefault + 1, 16384};
 constexpr int kSms = 48, kGuardPairs = 256;
 constexpr auto kRaw = ds41::tp::make_offload_blob_offsets(kI);
 constexpr size_t kSlot = kRaw.slot_bytes, kPacked = ds41::tp2::compact_slot_layout(kI).stride_bytes;
@@ -992,7 +994,7 @@ void time_hints(int reps, const std::vector<int>& rows) {
             };
             std::vector<float> out, own, wire;
             for (const bool hints : {false, true}) { // warm-up, and the byte check
-                c.out.fill(0x55);
+                for (auto* b : {&c.out, &half.own, &half.wire}) b->fill(0x55); // no result of the other run is left
                 run(hints);
                 CHECK_CUDA(cudaDeviceSynchronize());
                 if (!hints) { out = c.out.get(); own = half.own.get(); wire = half.wire.get(); continue; }

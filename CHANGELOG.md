@@ -60,7 +60,18 @@ The measurements in this list are for single changes, made while this version wa
 
 - **Short follow-up messages on one Spark (`DS41_PREFIX_MICRO_CONT=1`, on):** a text message of 1 to 1,024 new tokens continues from the end of the cached prompt, as on two and four Sparks. In 22 conversations of 1K to 48K tokens the first token came after 2.0 to 4.8&nbsp;s (2,200&nbsp;MHz). A replay of the last 5,000 tokens or so, which this avoids, took 6.9 to 7.5&nbsp;s. Answers and engine state were the same as after a cold prefill. For that, one Spark no longer joins layers 19 and 20 in cold prompts of about 1,000 to 2,500 tokens. One Spark now stores a conversation in the same bytes no matter how it was split into messages.
 - **Prefill (one and two Sparks):** for each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves, and computes one wave while the next is read. Chunks of 4,096 tokens and more use the tensor-core kernels (`DS41_TP2_PREFILL_TMA=1`), on two Sparks those of 768 tokens and more (`DS41_TP2_PREFILL_TMA_ROWS=768`). That brought the first token of prompts of 1K to 3K tokens about 1% earlier than with 4,096 (11 of 12 prompts, same output). On two Sparks, chunks of 10,240 tokens and more also compute the first two matrices of the experts in the pipelined kernel of v0.14.0 (`DS41_TP2_PREFILL_PIPE=1`): 128K tokens of repeated text, which need almost no reads, went through about 2.5% faster, and ordinary text of 8K to 64K tokens showed no difference. The experts a prompt uses most stay in RAM for the answer (`DS41_TP2_PREFILL_SEED=1`). Several short prompts can share one pass (`DS41_PACKED_SHORT_PREFILL=1`).
-{{open.tp2_one_w2}}
+- **One pass of the last expert matrix per layer (two Sparks, `DS41_TP2_PREFILL_ONE_W2=1`, on):** in chunks of 12,288 tokens and more, the engine runs the first two matrices of the experts in waves as they arrive, and then the third matrix once for all experts of the layer. Its output is made in column bands that stay in the L2 cache, and the half of the other Spark goes straight into the send buffer. If a layer lacks the memory for this, that Spark computes it as before. The pass also tells the L2 cache which data nobody reads again (`DS41_TP2_PREFILL_W2_HINTS=1`, on). Same output bits. Time to the first token at 2,200&nbsp;MHz, averages of one to three starts with both off and with both on:
+
+  | Prompt | Off | On | |
+  | :--- | ---: | ---: | ---: |
+  | New text, 12K | 2.68&nbsp;s | 2.64&nbsp;s | -1.4% |
+  | New text, 16K | 3.10&nbsp;s | 2.98&nbsp;s | -3.7% |
+  | New text, 32K | 5.39&nbsp;s | 5.18&nbsp;s | -4.0% |
+  | Repeated benchmark prompt, 32K | 4.55&nbsp;s | 4.21&nbsp;s | -7.4% |
+  | Repeated benchmark prompt, 128K | 15.70&nbsp;s | 14.50&nbsp;s | -7.6% |
+
+  Shorter prompts take the path of before. New text of 8K to 11K tokens took 0.2 to 0.7% longer with the pass, although a repeated 8K prompt would gain about 7%.
+
 - **Prompt rows shared between two Sparks (`DS41_ENC_CQSP64=1`, on):** in the first 20 layers each Spark computes the attention of its own half of the prompt rows with all 64 heads, so less data crosses the cable. Same output bits. Measured on two Sparks at 2,200&nbsp;MHz:
 
   | Prompt | Off | On |

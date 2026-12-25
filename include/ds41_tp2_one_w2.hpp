@@ -29,8 +29,10 @@
 
 namespace ds41::tp2_one_w2 {
 
-// DS41_TP2_PREFILL_ONE_W2: the fewest rows of a chunk that takes this path. 0 = off, 1 = the default.
-inline constexpr int kMinRowsDefault = 4096;
+// DS41_TP2_PREFILL_ONE_W2: the fewest rows of a chunk that takes this path. 0 = off, 1 = the default. It is on where
+// TpFeaturePolicy::one_w2 allows the path, with two nodes. Measured on new text: 4K to 11K rows took 0.2 to 0.9 %
+// longer with it, 12K rows and more were faster.
+inline constexpr int kMinRowsDefault = 12288;
 inline constexpr int kMinRowsFloor   = 1024; // the tensor-core waves and the band plan are sure to apply
 inline constexpr int parse_min_rows(const char* raw, int unset) noexcept {
     if (!raw || raw[0] == '\0') return unset;
@@ -41,14 +43,12 @@ inline constexpr int parse_min_rows(const char* raw, int unset) noexcept {
     }
     return v == 0 ? 0 : v == 1 ? kMinRowsDefault : std::max(v, kMinRowsFloor);
 }
-inline int env_min_rows() noexcept { return parse_min_rows(std::getenv("DS41_TP2_PREFILL_ONE_W2"), 0); }
+inline int env_min_rows() noexcept { return parse_min_rows(std::getenv("DS41_TP2_PREFILL_ONE_W2"), kMinRowsDefault); }
 
-// DS41_TP2_PREFILL_W2_HINTS: 1 = this pass tells the L2 cache which weights and activations nobody reads again, 0 = not.
-inline constexpr bool parse_hints(const char* raw) noexcept { return raw && raw[0] == '1' && raw[1] == '\0'; }
-inline bool env_hints() noexcept {
-    static const bool v = parse_hints(std::getenv("DS41_TP2_PREFILL_W2_HINTS"));
-    return v;
-}
+// DS41_TP2_PREFILL_W2_HINTS: 1 (default) = this pass tells the L2 cache which weights and activations nobody reads again,
+// 0 = not.
+inline constexpr bool parse_hints(const char* raw) noexcept { return !raw || !(raw[0] == '0' && raw[1] == '\0'); }
+inline bool env_hints() noexcept { return parse_hints(std::getenv("DS41_TP2_PREFILL_W2_HINTS")); }
 
 // The part of an expert that W2 reads. It is one block in both slot layouts: [W2, S2] of a raw slot and
 // [S2, wide rows, W2] of a compact one. The distance from S2 to its wide rows stays the same.
