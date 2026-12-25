@@ -151,6 +151,17 @@ static void test_cuts() {
     for (int i = 0; i < 8; ++i) fast.note(60, true, 40, 40 * 117.0), fast.note(60, false, 40, 40 * 117.0);
     CHECK(stops(pass({60}, true), fast).empty());
 
+    // Cheap prompts, 2,048 rows with their experts in memory at a sixth of the usual time, do not make the next one run whole.
+    ds::LayerClock cheap;
+    for (int i = 0; i < 8; ++i) {
+        for (const bool tail : {false, true}) cheap.note(2048, tail, 10, 10 * ds::LayerClock::expected_ms(2048) / 6.0);
+    }
+    for (const int rows : {600, 2048, kChunk}) CHECK(stops(pass({rows}, true), cheap) == stops(pass({rows}, true), fresh));
+    // A slow drive does make the pieces shorter.
+    ds::LayerClock slow;
+    for (int i = 0; i < 8; ++i) slow.note(2048, false, 10, 20 * ds::LayerClock::expected_ms(2048));
+    CHECK(stops(pass({kChunk}, false), slow).size() > stops(pass({kChunk}, false), fresh).size());
+
     // Every piece keeps to the limit, or is one layer (two at the start, where L0 and L1 stay together).
     std::mt19937 rng(11);
     for (int round = 0; round < 20000; ++round) {
