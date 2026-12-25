@@ -489,7 +489,7 @@ std::vector<Row> table() {
          }},
         {"DS41_TP1_ENGRAM_AHEAD", "0", kOptIn, [] { return n(ds41::tp1_lm::engram_ahead_from_env()); }},
         {"DS41_ENGRAM_COMMIT_POOL", "0", kOptIn, {}, "src/engine/07_engram_store.cuh", "explicit_opt_in(\"DS41_ENGRAM_COMMIT_POOL\")"},
-        {"DS41_TP1_ENGRAM_IDLE", "0", kOptIn, [] { return n(ds41::engram::idle_readers_from_env()); }},
+        {"DS41_TP1_ENGRAM_IDLE", "4", kOn, [] { return n(ds41::engram::idle_readers_from_env()); }},
         {"DS41_PREFILL_SHARED", "4", kValue, [] {
             // One node; 0 at two.
             using ds41::shared_prefill::max_parts_from_env;
