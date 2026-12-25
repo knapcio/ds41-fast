@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.18.1 — 2026-12-25
+
+Bug fixes for three and four Sparks. No new features, and generated answers do not change.
+
+**Upgrading from v0.18.0:** update `ds41-serve` and `libds41_fast.so` together on all nodes, and restart the cluster. Packs and settings stay valid, and the startup protocol revision is still 21.
+
+- **Wrong prompt `logprobs` from 129 to 192 tokens (issue [#63](https://github.com/knapcio/ds41-fast/issues/63), reported by `@FedotCompot`):** `/v1/completions` with `echo` and `logprobs` returned wrong values that changed from call to call when a prompt, or the last chunk of a longer one, had 129 to 192 tokens. Two GPU streams raced for the compressed KV. Prompts up to 192 tokens are now scored with the prompt kernels, so the values no longer jump between 192 and 193 tokens. Those for up to 128 tokens change slightly. Generated answers were not affected.
+- **Memory that arrives too slowly no longer stops the cluster:** when free memory is cut into small pieces, Linux needs up to several seconds for each page that the KV pool asks for. A rank that needed more than 15&nbsp;s in total missed the deadline of that step, and all nodes had to be restarted. A rank now stops after 7&nbsp;s and gives the pages back. The engine then drops idle conversations from the prefix cache to make room. If that is not enough, this one request gets HTTP 503, and the server goes on.
+- **Cached prompts after damaged numbers (reported by Christopher Owen / `@christopherowen`):** when the numbers of a request turn out to be NaN or infinite, the cached prompt it started from is dropped, so that a retry computes everything again. Other cached prompts that share memory pages with that one stayed, and a retry could meet the same damage. They are dropped too.
+- **Failed allocations and thread starts:** when the system had no memory or no thread left, three places of the Engram code kept half of their work, and the process ended later. They now undo it and pass the error on.
+- **Launcher:** the server appends to its log. Before, it could write over the `WATCHDOG_KILL` line, which says that the watchdog stopped the server because memory ran low. `cluster_start.sh` also warns when `cluster.conf` still points to v0.18.0 files.
+
+**Known in this version:** if `DS41_PEERS` is a Wi-Fi network, decoding can pause for 0.3 to 1.4&nbsp;s every 10&nbsp;s, because rank 0 asks the other ranks over that network whether their memory runs low. The fix changes the startup protocol, so it is not in this version. Until then, let `DS41_PEERS` point to wired addresses: with four Sparks to those of the 200G ports ([ring](docs/switchless-ring.md#wired-200g-control-plane-ds41_peers), [switch](docs/tp4.md#network-settings)), with three to a wired management network.
+
 ## v0.18.0 — 2026-12-23
 
 Promotes five Wave-9 switchless-ring performance features to built-in defaults ON (`0-ULP` bit-identical, each independently overridable with `=0`), raising **TP=4 Switchless Ring** to **SparkIndex 2.3 = `95.5` (`#1 Unchanged` / `#2 Overall`, `194.77 tok/s` structured `#1 Overall`, `0` `packet_seq_err`, no switch)**. Adds simultaneous stock + Weightless GLP dual-model serving (`--glp-dual-model` / `DS41_GLP_DUAL_MODEL`, #59), eliminates active-decode KV VMM stalls and isolates `HostWorkerPool`, and resolves all 20+ open formal-verification audit issues `#14–#34`.
