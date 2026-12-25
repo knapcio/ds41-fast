@@ -2172,7 +2172,9 @@ inline bool kv_vmm_apply_sync_locked(
         auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
             if (!pool) return ds41::kv_vmm::MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st);
+                // A rank that is still asking for pages when the deadline passes ends the engine for good on all nodes.
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st,
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(ds41::kv_vmm::kGrowMapMs));
             } catch (...) {
                 return ds41::kv_vmm::MapResult::kFatal;
             }

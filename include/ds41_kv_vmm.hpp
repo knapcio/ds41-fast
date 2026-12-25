@@ -35,6 +35,7 @@
 
 #include "ds41_config.h"
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include "ds41_prefix_resume.hpp"
@@ -69,6 +70,9 @@ inline constexpr uint32_t kMaxWireSlabs              = 16384u;
 inline constexpr size_t   kDefaultEngramReserveMiB   = 4096u;
 inline constexpr uint32_t kVmmMsgMagic               = 0x564D4D32u; // "VMM2"
 inline constexpr int64_t  kDefaultTxTimeoutMs        = 15000;       // single bounded deadline per VMM tx
+// A rank asks for no more KV pages after this time. The slowest page measured took 3.7 s, so 4.3 s of the transaction are
+// left for the rollback, the votes and the clock of a worker, which starts later than the one of rank 0.
+inline constexpr int64_t  kGrowMapMs                 = 7000;
 
 // Allocation-free parser for Linux /proc/meminfo (`MemAvailable: <kb> kB`).
 inline bool parse_memavailable_mib_from_buf(const char* buf, size_t len, uint64_t& out_mib) noexcept {
@@ -693,7 +697,9 @@ public:
     //   Phase 3: Publish slabs into `free_bm_` and `slab_mapped_`.
     // Returns kOk on full commit, kRejectedClean iff completely rolled back, or kFatal if
     // stream sync or physical rollback failed.
-    MapResult map_slabs(const std::vector<int32_t>& slabs, VmmBackend& backend) noexcept {
+    // No page is asked for after `until`; what is mapped by then is rolled back (kRejectedClean).
+    MapResult map_slabs(const std::vector<int32_t>& slabs, VmmBackend& backend,
+                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max()) noexcept {
         if (!initialized_) return MapResult::kRejectedClean;
         if (slabs.empty()) return MapResult::kOk;
         if (slabs.size() > static_cast<size_t>(num_slabs_)) return MapResult::kRejectedClean;
@@ -746,7 +752,7 @@ public:
                         return rollback_unmapped_phase(/*must_sync_first=*/false);
                     }
                     if (refs[g] == 0u) {
-                        if (tx_newly_mapped_.size() >= tx_newly_mapped_.capacity()) {
+                        if (tx_newly_mapped_.size() >= tx_newly_mapped_.capacity() || std::chrono::steady_clock::now() >= until) {
                             return rollback_unmapped_phase(/*must_sync_first=*/false);
                         }
                         const GranuleOpResult gr = backend.map_granule(b, g, gran_bytes_);

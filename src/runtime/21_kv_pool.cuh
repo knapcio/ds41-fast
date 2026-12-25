@@ -554,7 +554,8 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
 ds41::kv_vmm::MapResult Ds41KvPool::vmm_map_slabs(
     const std::vector<int32_t>& slabs,
     uint64_t floor_mib,
-    cudaStream_t stream
+    cudaStream_t stream,
+    std::chrono::steady_clock::time_point until
 ) {
     if (!vmm_enabled_ || !vmm_cuda_ || vmm_faulted_) return ds41::kv_vmm::MapResult::kFatal;
     if (slabs.empty()) return ds41::kv_vmm::MapResult::kOk;
@@ -572,7 +573,7 @@ ds41::kv_vmm::MapResult Ds41KvPool::vmm_map_slabs(
     vmm_cuda_->zero_stream = s;
 #endif
     // 2. Three-phase map -> zero -> sync -> publish (allocation-free!).
-    const ds41::kv_vmm::MapResult mr = vmm_state_.map_slabs(slabs, *vmm_cuda_);
+    const ds41::kv_vmm::MapResult mr = vmm_state_.map_slabs(slabs, *vmm_cuda_, until);
     if (mr != ds41::kv_vmm::MapResult::kOk) {
         if (mr == ds41::kv_vmm::MapResult::kFatal) vmm_faulted_ = true;
         return mr;

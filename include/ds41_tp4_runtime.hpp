@@ -86,6 +86,7 @@
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
 
+#include <chrono>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -814,7 +815,8 @@ public:
     ds41::kv_vmm::MapResult vmm_map_slabs(
         const std::vector<int32_t>& slabs,
         uint64_t floor_mib,
-        cudaStream_t stream = nullptr
+        cudaStream_t stream = nullptr,
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max()
     );
     bool vmm_validate_shrink_slabs(const std::vector<int32_t>& slabs) const noexcept;
     bool vmm_unmap_slabs(const std::vector<int32_t>& slabs, cudaStream_t stream = nullptr);

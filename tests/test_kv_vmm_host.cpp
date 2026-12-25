@@ -302,6 +302,32 @@ static void test_granule_refcounts_and_interior_unmap() {
     REQ_CHECK(be.count_mapped() == 0u);
 }
 
+// A rank that runs out of time gives back what it has and refuses; the next try starts from a clean state.
+static void test_map_gives_up_in_time() {
+    const size_t pbytes[2] = {18432u, 4352u};
+    ElasticKvVmm st;
+    REQ_CHECK(st.init(16384, 2048, 2u * 1024u * 1024u, 2, pbytes));
+    struct SlowBackend final : public VmmBackend {
+        FakeVmmBackend be;
+        GranuleOpResult map_granule(int b, size_t g, size_t n) override {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return be.map_granule(b, g, n);
+        }
+        bool zero_granule(int b, size_t g, size_t n) override { return be.zero_granule(b, g, n); }
+        bool sync_stream() override { return be.sync_stream(); }
+        bool unmap_granule(int b, size_t g, size_t n) override { return be.unmap_granule(b, g, n); }
+    } slow;
+    slow.be.init_from(st);
+    const auto t0 = std::chrono::steady_clock::now();
+    REQ_CHECK(st.map_slabs({0, 1}, slow, t0 + std::chrono::milliseconds(100)) == MapResult::kRejectedClean);
+    REQ_CHECK(slow.be.map_calls > 0 && slow.be.map_calls <= 5); // no page is asked for after the limit
+    REQ_CHECK(st.mapped_slabs() == 0 && st.physical_mapped_bytes() == 0u && slow.be.count_mapped() == 0u);
+    REQ_CHECK(st.map_slabs({0, 1}, slow.be) == MapResult::kOk);
+    REQ_CHECK(st.mapped_slabs() == 2);
+    // The slowest page measured took 3.7 s. Behind it 4 s are left for a late start, the rollback and the votes.
+    REQ_CHECK(kGrowMapMs + 3700 + 4000 <= kDefaultTxTimeoutMs);
+}
+
 static void test_driver_fault_injection_and_quarantine() {
     const size_t pbytes[2] = {18432u, 4352u};
     const size_t gran = 2u * 1024u * 1024u;
@@ -1666,6 +1692,7 @@ static void test_teardown_quarantine_and_transfer_buffer_preservation() {
 int main() {
     test_lowest_free_bitmap();
     test_granule_refcounts_and_interior_unmap();
+    test_map_gives_up_in_time();
     test_driver_fault_injection_and_quarantine();
     test_zero_heap_allocations_on_hot_tx_path();
     test_vmm_env_defaults_and_rollback();
