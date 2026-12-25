@@ -235,13 +235,13 @@ static int run(int argc, char** argv) {
         CK(cudaMemcpy(pool_base + s * kSlot.stride_bytes, pk + (s % kKinds) * kSlot.stride_bytes, kSlot.stride_bytes, cudaMemcpyHostToDevice));
     }
     uint8_t* h_stage = nullptr; // staging slots of cold experts
-    constexpr int kStage = 32;
+    constexpr int kStage = kI == 1152 ? 160 : 80; // as many as the engine has: 64 of its own and the prefill banks
     // As in the experts files: compact blobs.
     constexpr size_t kBlob = kSlot.stride_bytes;
     CK(cudaHostAlloc(&h_stage, kStage * kBlob, cudaHostAllocMapped));
     for (int s = 0; s < kStage; ++s) std::memcpy(h_stage + s * kBlob, pk + (s % kKinds) * kBlob, kBlob);
     const bool drive = w13_us >= 0, early = drive && kI == 2304; // early promotion: the default with one rank
-    constexpr int kVictims = 32; // resident slots that the promotions fill
+    constexpr int kVictims = 64; // resident slots that the promotions fill, as many as one layer can promote: a miss behind the first 64 has none
     Dev<uint8_t> d_victims((drive ? kVictims : 0) * kBlob + 128);
     uint8_t* const victims = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(d_victims.p) + 127) & ~static_cast<uintptr_t>(127));
 
@@ -275,20 +275,25 @@ static int run(int argc, char** argv) {
             if (q.num_nvme_misses != 0) {
                 while (__atomic_load_n(&db->promo_done_seq, __ATOMIC_ACQUIRE) < last && !stop.load()) {}
                 std::vector<std::pair<int, int>> in; // staging slot, kind
+                int spare = kStage - static_cast<int>(q.num_nvme_misses); // a place serves one expert of a layer
                 for (int e = 0; e < kE; ++e) {
                     if (((q.cold_bm[e >> 6] >> (e & 63)) & 1u) == 0) continue;
-                    const int k = kind_of(q.layer, e), v = victim++ % kVictims;
-                    if (stage % kKinds == k) ++stage; // what is in the slot now is never the right expert
+                    const int k = kind_of(q.layer, e);
+                    if (stage % kKinds == k && spare-- > 0) ++stage; // what is in the slot now is not the right expert
                     const int at = stage++ % kStage;
                     uint8_t* const src = tp2::make_slot_ref(h_stage + at * kBlob, true);
-                    db->out_promotions[in.size()] = {q.layer, static_cast<uint16_t>(e), static_cast<int16_t>(at), v, -1, src,
-                                                     tp2::make_slot_ref(victims + v * kBlob, true)};
-                    victim_kind[v] = k;
+                    if (in.size() < static_cast<size_t>(kVictims)) {
+                        const int v = victim++ % kVictims;
+                        db->out_promotions[in.size()] = {q.layer, static_cast<uint16_t>(e), static_cast<int16_t>(at), v, -1, src,
+                                                         tp2::make_slot_ref(victims + v * kBlob, true)};
+                        victim_kind[v] = k;
+                    }
                     in.push_back({at, k});
-                    std::memset(h_stage + at * kBlob + kSlot.off_w2, 0x5A, 4096); // and W2 is visibly not there yet
+                    std::memset(h_stage + at * kBlob, 0x5A, 4096); // and W1 and W2 are visibly not there yet
+                    std::memset(h_stage + at * kBlob + kSlot.off_w2, 0x5A, 4096);
                     __atomic_store_n(h_tables + (kLayers + q.layer) * kE + e, src, __ATOMIC_RELEASE);
                 }
-                db->out_num_promotions = static_cast<uint32_t>(in.size());
+                db->out_num_promotions = static_cast<uint32_t>(std::min(in.size(), static_cast<size_t>(kVictims)));
                 last = db->out_promo_seq = seen;
                 if (early) db->early_promo_seq = seen;
                 const auto land = [&](int us, size_t from, size_t to) {
