@@ -26,7 +26,6 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_conc_unify.hpp"
-#include "ds41_copy_first_drafter.hpp"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_ctrl_fastpath.hpp"
@@ -331,6 +330,11 @@ std::vector<Row> table() {
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
+        {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
+             using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
+             return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&
+                     C1AdaptConfig::from_env(4).pld_max_k == 0
+                 ? n(C1AdaptConfig::from_env(2).pld_max_k) : std::string("other"); }},
         {"DS41_C1_PLD_STOCHASTIC", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_stochastic); }},
         {"DS41_PREFILL_PAIRED_32K_W1W3", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_enabled()); }},
         {"DS41_PREFILL_W1W3_PIPE", "1", kOn, [] { return b(ds41::prefill_w1w3_p24d::env_w1w3_pipe()); }},
@@ -375,7 +379,6 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
-        {"DS41_COPY_FIRST", "0", kOptIn, [] { return b(ds41::copy_first::CopyFirstConfig::from_env().enabled); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},

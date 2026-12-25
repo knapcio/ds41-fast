@@ -554,6 +554,17 @@ static void test_roce_td_verbs_and_nap() {
     REQUIRE(parse_rdma_proxy_cpu_str("bad") == -1);
     REQUIRE(parse_rdma_proxy_cpu_str("") == -1);
     REQUIRE(parse_rdma_proxy_cpu_str(nullptr) == -1);
+    // Three and four ranks ignore the two new names, as in v0.18.0.
+    ::setenv("DS41_RDMA_PROXY_CPU", "7", 1);
+    ::setenv("SPARKNET_ROCE_PROXY_CPU", "8", 1);
+    ::setenv("DS41_PIN_CPU", "9", 1);
+    ::unsetenv("DS41_RING_PIN_CPU");
+    REQUIRE(resolve_rdma_proxy_cpu_env(2) == 7);
+    REQUIRE(resolve_rdma_proxy_cpu_env(3) == 9);
+    REQUIRE(resolve_rdma_proxy_cpu_env(4) == 9);
+    ::setenv("DS41_RING_PIN_CPU", "6", 1);
+    REQUIRE(resolve_rdma_proxy_cpu_env(4) == 6);
+    for (const char* n : {"DS41_RDMA_PROXY_CPU", "SPARKNET_ROCE_PROXY_CPU", "DS41_PIN_CPU", "DS41_RING_PIN_CPU"}) ::unsetenv(n);
 
     std::printf("[PASS] Suite 2: RoceTdContext mock, EOPNOTSUPP fallback, inline threshold, ENOMEM retry, reverse teardown, RoceIdleNap, proxy CPU\n");
 }

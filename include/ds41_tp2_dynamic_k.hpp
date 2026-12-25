@@ -22,7 +22,6 @@
 
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_knapsack_k.hpp"
-#include "ds41_copy_first_drafter.hpp"
 #include "ds41_tp3_cost_scale.hpp"
 
 #include <algorithm>
@@ -547,9 +546,6 @@ public:
     void set_dead_rows_cfg(const DeadRowsTauConfig& c) noexcept { dead_rows_cfg_ = c; }
     const DeadRowsTauConfig& dead_rows_cfg() const noexcept { return dead_rows_cfg_; }
 
-    void set_copy_first_cfg(const ds41::copy_first::CopyFirstConfig& c) noexcept { copy_first_cfg_ = c; }
-    const ds41::copy_first::CopyFirstConfig& copy_first_cfg() const noexcept { return copy_first_cfg_; }
-
     // Canonical lockstep state digest across both ranks (identical inputs -> bit-identical digest!).
     uint64_t digest_u64() const noexcept {
         uint64_t h = detail::kFnvOffset;
@@ -599,7 +595,6 @@ private:
     uint64_t       total_misses_        = 0ULL;
     bool           knapsack_enabled_    = true;
     DeadRowsTauConfig dead_rows_cfg_{};
-    ds41::copy_first::CopyFirstConfig copy_first_cfg_{};
 };
 
 } // namespace ds41::tp2

@@ -2690,42 +2690,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         std::vector<ds41::tp2::KnapsackStreamInput> ks_in;
         if (tp2_gov_step && active_decode >= 2 && engine->tp2_dynamic_k.knapsack_enabled() &&
             !binv_exact_bv_step && !copy_only_step) {
-            const auto& cf_cfg = engine->tp2_dynamic_k.copy_first_cfg();
             ks_in.resize(elig_ids.size());
             for (size_t idx = 0u; idx < elig_ids.size(); ++idx) {
                 const auto& r = engine->reqs.at(elig_ids[idx]);
-                bool has_copy_cand = false;
-                if (cf_cfg.enabled && engine->copy_draft_enabled &&
-                    slot_k_caps[idx] > 0 && r.slot_id >= 0 &&
-                    static_cast<size_t>(r.slot_id) < engine->slot_history.size() &&
-                    (r.params.temperature <= 0.0f || engine->stoch_sam_cfg.enabled)) {
-                    constexpr size_t kCfProbeWindow = 512u;
-                    int32_t cf_hist[kCfProbeWindow + 1u]{};
-                    size_t cf_len = 0u;
-                    const auto& sh = engine->slot_history[static_cast<size_t>(r.slot_id)];
-                    const size_t valid_len = std::min<size_t>(
-                        sh.size(), static_cast<size_t>(std::max(0, r.next_pos)));
-                    const size_t take = std::min<size_t>(valid_len, kCfProbeWindow);
-                    for (size_t ti = 0u; ti < take; ++ti) {
-                        cf_hist[cf_len++] = sh[valid_len - take + ti];
-                    }
-                    cf_hist[cf_len++] = r.last_token;
-                    if (cf_len >= 4u) {
-                        ds41::copy_first::RadSamSpTable cf_sam;
-                        cf_sam.ingest(cf_hist, cf_len);
-                        const auto cf_prop = cf_sam.propose(
-                            cf_hist, cf_len,
-                            static_cast<uint32_t>(std::min(slot_k_caps[idx], ds41::runtime::kMaxSpecK)));
-                        const bool order_ok = (r.params.temperature <= 0.0f) ||
-                                              (cf_prop.match_order >= cf_cfg.min_sam_order_t_pos);
-                        has_copy_cand = cf_prop.valid(cf_cfg.min_bypass_len) && order_ok;
-                    }
-                }
                 ks_in[idx].request_id       = elig_ids[idx];
                 ks_in[idx].slot_id          = r.slot_id;
                 ks_in[idx].ewma_accept_prob = static_cast<double>(r.accept_tracker.p_token());
                 ks_in[idx].max_k            = static_cast<uint32_t>(std::max(0, slot_k_caps[idx]));
-                ks_in[idx].has_copy_draft   = has_copy_cand;
             }
             const auto k_alloc = engine->tp2_dynamic_k.choose_knapsack_k(
                 ks_in.data(), ks_in.size(), static_cast<uint32_t>(std::max(1, verify_limit)));
@@ -3027,18 +2998,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.params.temperature, r.params.top_p, r.params.top_k);
                 if (pld_sampler_ok) {
                     pld_c1_attempted = true;
-                    const int pld_cap = std::min<int>({
-                        k_slot,
+                    const int pld_room = std::min<int>({
                         max_k_pos,
                         max_k_gen,
                         ds41::pld::PldResult::kMaxDraft,
                         std::max<int>(0, draft_room)
                     });
+                    int pld_cap = std::min(k_slot, pld_room);
                     if (pld_cap > 0) {
                         const auto t_pld0 = engine->c1_adapt_cfg.spec_stats
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
-                        const ds41::pld::PldResult pld_res = r.pld_index->propose(pld_cap);
+                        ds41::pld::PldResult pld_res =
+                            r.pld_index->propose(std::min(pld_room, std::max(pld_cap, engine->c1_adapt_cfg.pld_max_k)));
+                        pld_cap = r.c1_adapt_state.long_copy_target(pld_res, pld_cap, engine->c1_adapt_cfg);
+                        pld_res.count = static_cast<uint8_t>(std::min<int>(pld_res.count, pld_cap));
                         const double pld_us = engine->c1_adapt_cfg.spec_stats
                             ? std::chrono::duration<double, std::micro>(
                                   std::chrono::steady_clock::now() - t_pld0).count()
@@ -3246,57 +3220,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 cprop.tokens[j],
                                 std::max<int32_t>(engine->stoch_sam_cfg.point_mass_min_order,
                                                   cprop.match_len[j]));
-                        }
-                    }
-                }
-            }
-
-            // Stage B W3 (`COPY_FIRST` Fast-Path via compact 512-entry `RadSamSpTable`):
-            // Credits: Carsen Klock (`RAD` `RadSamSpTable`, MIT), MiaAI-Lab (`0071`/`0072`, Apache-2.0),
-            //          Ash Hart (`TensorFold`, Apache-2.0), Christopher Owen (`copy_drafts.py`, Apache-2.0).
-            // When all active streams hit zero-GPU-cost copy/suffix proposals, `neural_slot_ids`
-            // remains empty and GPU DSpark forward + RoCE argmax are bypassed completely!
-            if (k_slot > 0 && !sds.used_copy_draft && allow_copy_slot &&
-                engine->tp2_dynamic_k.copy_first_cfg().enabled &&
-                (r.params.temperature <= 0.0f || allow_stoch_sam_slot)) {
-                constexpr size_t kCfHistWindow = 512u;
-                int32_t cf_hist[kCfHistWindow + 1u]{};
-                size_t cf_len = 0u;
-                if (sds.slot_id >= 0 && static_cast<size_t>(sds.slot_id) < engine->slot_history.size()) {
-                    const auto& sh = engine->slot_history[static_cast<size_t>(sds.slot_id)];
-                    const size_t valid_len = std::min<size_t>(sh.size(), static_cast<size_t>(std::max(0, sds.base_pos)));
-                    const size_t take = std::min<size_t>(valid_len, kCfHistWindow);
-                    for (size_t ti = 0u; ti < take; ++ti) {
-                        cf_hist[cf_len++] = sh[valid_len - take + ti];
-                    }
-                }
-                cf_hist[cf_len++] = r.last_token;
-                if (cf_len >= 4u) {
-                    ds41::copy_first::RadSamSpTable cf_sam;
-                    cf_sam.ingest(cf_hist, cf_len);
-                    const auto& cf_cfg = engine->tp2_dynamic_k.copy_first_cfg();
-                    const auto cf_prop = cf_sam.propose(
-                        cf_hist, cf_len, static_cast<uint32_t>(std::min(k_slot, ds41::runtime::kMaxSpecK)));
-                    const bool order_ok = (r.params.temperature <= 0.0f) ||
-                                          (cf_prop.match_order >= cf_cfg.min_sam_order_t_pos);
-                    if (cf_prop.valid(cf_cfg.min_bypass_len) && order_ok) {
-                        sds.draft_source    = ds41::c1::DraftSource::LegacyCopy;
-                        sds.used_copy_draft = true;
-                        sds.k_slot          = static_cast<int32_t>(cf_prop.length);
-                        sds.copy_tokens.assign(cf_prop.tokens.begin(), cf_prop.tokens.begin() + cf_prop.length);
-                        if (allow_stoch_sam_slot) {
-                            sds.use_block_verify = true;
-                            const auto snap_f = r.spec_state.freeze_for_draft(
-                                r.params.seed, /*use_exact_verify=*/true, /*proposal_cal_enabled=*/false);
-                            r.spec_verify_step = snap_f.verify_step;
-                            sds.verify_seed    = snap_f.step_seed;
-                            any_block_verify_draft = true;
-                            for (int j = 0; j < sds.k_slot; ++j) {
-                                sds.sam_specs[j] = ds41::stoch_sam::SamProposalSpec::point_mass(
-                                    cf_prop.tokens[static_cast<size_t>(j)],
-                                    std::max<int32_t>(engine->stoch_sam_cfg.point_mass_min_order,
-                                                      static_cast<int32_t>(cf_prop.match_order)));
-                            }
                         }
                     }
                 }
@@ -5178,34 +5101,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {
                             chain_toks = r.sam.extend_chain(query_tail, room);
-                        }
-                        // Stage B W3: RadSamSpTable suffix-grafting onto neural DSpark tails
-                        // (Credit: Carsen Klock / RAD `ngram_draft_suffix`, MIT).
-                        if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len &&
-                            engine->tp2_dynamic_k.copy_first_cfg().enabled &&
-                            engine->tp2_dynamic_k.copy_first_cfg().allow_suffix_graft &&
-                            sds.slot_id >= 0 && static_cast<size_t>(sds.slot_id) < engine->slot_history.size()) {
-                            const auto& hist = engine->slot_history[static_cast<size_t>(sds.slot_id)];
-                            const size_t valid_len = std::min<size_t>(
-                                hist.size(), static_cast<size_t>(std::max(0, sds.base_pos)));
-                            const size_t take = std::min<size_t>(valid_len, 512u);
-                            if (take >= 4u) {
-                                ds41::copy_first::RadSamSpTable graft_sam;
-                                graft_sam.ingest(hist.data() + (valid_len - take), take);
-                                int32_t grafted[ds41::copy_first::kMaxCopyDraftTokens]{};
-                                uint32_t g_ord = 0u;
-                                const int32_t* d_ptr =
-                                    draft_toks.data() + static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
-                                const uint32_t gn = graft_sam.graft_suffix(
-                                    query_tail.data(), query_tail.size() - static_cast<size_t>(sds.k_neural),
-                                    d_ptr, static_cast<uint32_t>(sds.k_neural),
-                                    static_cast<uint32_t>(room), grafted, &g_ord);
-                                const bool g_ord_ok = is_greedy || is_gumbel_sam ||
-                                    (g_ord >= engine->tp2_dynamic_k.copy_first_cfg().min_sam_order_t_pos);
-                                if (static_cast<int>(gn) >= engine->copy_draft_min_len && g_ord_ok) {
-                                    chain_toks.assign(grafted, grafted + gn);
-                                }
-                            }
                         }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len && allow_sm_chain) {
                             const size_t sm_take = std::min<size_t>(query_tail.size(), static_cast<size_t>(ds41::spec_mem::kMaxOrder));

@@ -754,8 +754,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     } forward_prefill_scope_guard{this, gin.is_prefill};
     if (engram_.stall_pass) engram_.stall_pass(slot_ids, M, gin.is_prefill);
     gin.M                     = M;
-    gin.cuda_graph_enabled    = tp2_stage_a::effective_cuda_graph_enabled(
-        cuda_graph_enabled_, nvme_offload_active_, std::getenv("DS41_TP2_CUDA_GRAPH"));
+    gin.cuda_graph_enabled    = cuda_graph_enabled_; // init has applied DS41_TP2_CUDA_GRAPH
     if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
     }
