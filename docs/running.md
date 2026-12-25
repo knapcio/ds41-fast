@@ -559,6 +559,19 @@ sync; echo 3 | sudo tee /proc/sys/vm/drop_caches; echo 1 | sudo tee /proc/sys/vm
 
 The launcher does the same before each start if `sudo` works without a password for the user on that node, and otherwise skips it. Compaction cannot move every piece. If it does not help, restart the node. Three and four Sparks have much more free memory and rarely need this.
 
+### After an error that stops the engine
+
+If a drive, the network between the Sparks or the GPU fails during a step, the engine does not guess: the running requests get HTTP 500 (`engine step failed`), and from then on every request is refused at once (`engine submit failed`). `GET /health` answers 503 with `{"status":"faulted"}`. The server process on the first node stays, so that its log and `/health` can be read, but it does not recover by itself. The first line with `FATAL` in the log of each node names the cause.
+
+Stop the server on all nodes and start it again:
+
+```bash
+scripts/cluster_stop.sh --config cluster.conf
+scripts/cluster_start.sh --config cluster.conf
+```
+
+`cluster_start.sh` alone refuses with `already running`. If the error comes back, check the drive or the cable that the log names before you go on.
+
 ## Qualify and measure
 
 Run on rank 0 with profiling disabled and no other clients. Keep all SSH targets in the command so the suite checks RDMA counters. Use the fixed-seed harness for C1. The full suite measures C2, C4, C8, C16, C32 and C64 decode, cold prefill and long-context decode. Use `--concurrencies 32,64` to limit the concurrent decode sweep to those two levels.
