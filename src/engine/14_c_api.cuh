@@ -744,7 +744,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, pack_is_sharded ? "a --shard-vision pack" : "DS41_VISION_TP=1");
                     return DS41_ERR_INVALID_ARG;
                 }
-                eng->vision_dp_enabled = ds41::vision_dp::effective(vis_dp_req, eng->vision_tp_enabled, cfg->world_size);
+                eng->vision_dp_enabled =
+                    ds41::vision_dp::effective(vis_dp_req, eng->vision_tp_enabled, vis_sec_skipped, cfg->world_size);
+                if (vis_dp_req && vis_sec_skipped && cfg->rank == 0) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=0 DS41_VISION_DP=1 ignored: the vision weights are loaded on demand, so rank 0 "
+                        "encodes every image. DS41_TP2_VISION_OFFLOAD=0 keeps them in memory on every rank\n");
+                }
                 if (eng->vision_dp_enabled && cfg->rank == 0) {
                     std::fprintf(stderr,
                         "[ds41_engine] rank=0 data-parallel vision ON: %u ranks share the images of a request with "

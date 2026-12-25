@@ -1047,9 +1047,9 @@ $(BUILD)/gen/tp1_layer_major_host.inc: src/runtime/28c_tp1_layer_major.cuh
 $(BUILD)/test_tp1_layer_major_host: tests/test_tp1_layer_major_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/gen/tp1_layer_major_host.inc $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp1_layer_major.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_mhc_behind_ar.hpp include/ds41_prefix_resume.hpp include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
-SHARED_PREFILL_HOST_DEPS := tests/test_shared_prefill_host.cpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_config.h
+SHARED_PREFILL_HOST_DEPS := tests/test_shared_prefill_host.cpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_prefill_paired_32k.hpp include/ds41_tp2_expert_cache.hpp include/ds41_sched.hpp include/ds41_config.h
 $(BUILD)/test_shared_prefill_host: $(SHARED_PREFILL_HOST_DEPS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
 .PHONY: test-tp1 test-tp2
 test-tp1: $(TP1_HOST_BINS)
