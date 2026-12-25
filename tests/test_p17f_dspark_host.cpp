@@ -24,6 +24,8 @@ static void test_env_gate_default_and_toggle() {
 static void test_mk_l2_keep() {
     using namespace ds41::dspark_p17f;
     unsetenv("DS41_DSPARK_MK_L2_KEEP_MIB");
+    assert(env_mk_l2_keep_mib() == 20);
+    setenv("DS41_DSPARK_MK_L2_KEEP_MIB", "0", 1);
     assert(env_mk_l2_keep_mib() == 0);
     setenv("DS41_DSPARK_MK_L2_KEEP_MIB", "20", 1);
     assert(env_mk_l2_keep_mib() == 20);

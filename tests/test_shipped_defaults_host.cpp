@@ -421,8 +421,8 @@ std::vector<Row> table() {
             // On at one and two nodes only.
             using ds41::dspark_g16::env_refine_from_bf16;
             return env_refine_from_bf16(3) || env_refine_from_bf16(4) ? std::string("other") : b(env_refine_from_bf16(1) && env_refine_from_bf16(2)); }},
-        {"DS41_TP1_DSPARK_FAST_MOE", "0", kOptIn, [] { return b(ds41::dspark_moe_m3::env_tp1_dspark_fast_moe()); }},
-        {"DS41_DSPARK_MK_L2_KEEP_MIB", "0", kOptIn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 0;"},
+        {"DS41_TP1_DSPARK_FAST_MOE", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_tp1_dspark_fast_moe()); }},
+        {"DS41_DSPARK_MK_L2_KEEP_MIB", "20", kOn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 20;"},
         {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
