@@ -424,7 +424,7 @@ bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, co
 bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
     namespace ow = ds41::tp2_one_w2;
     if (tp2_one_w2_ != OneW2::Unknown) return true;
-    const int min_rows = ow::env_min_rows(), max_rows = cfg_.max_batch_tokens;
+    const int min_rows = tp2_one_w2_min_m_, max_rows = cfg_.max_batch_tokens;
     const auto waves_ok = [&](int rows) {
         const Tp2PrefillChunk c{d_act_fp8_, d_act_scale_, d_shared_out_, d_sub_out_, rows};
         return tp2_wave_tma_ok(c);
@@ -464,15 +464,17 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
     }
     tp2_one_w2_ = vote.accepted ? OneW2::On : OneW2::Off;
     if (min_rows > 0) {
-        std::fprintf(stderr, "[ds41_tp2] rank=%d one W2 pass per prefill layer: %s, from %d rows, room for %d copies, %d experts keep their slot\n",
-                     weights_->rank(), vote.accepted ? "on" : why ? why : "off, the other rank cannot", min_rows,
-                     tp2_w2_stash(max_rows).capacity(), held);
+        std::fprintf(stderr, "[ds41_tp2] rank=%d one W2 pass per prefill layer: %s%s, at most %d cold experts in a layer, room for %d copies, "
+                     "%d experts keep their slot, from %d rows\n",
+                     weights_->rank(), vote.accepted ? "on" : "off, ", vote.accepted ? "" : why ? why : "the other rank cannot",
+                     kNumRoutedExperts - tp2_min_residents_, tp2_w2_stash(max_rows).capacity(), held, min_rows);
     }
     return true;
 }
 
 bool Ds41Tp4Runtime::tp2_one_w2_for(int rows) const noexcept {
-    return tp2_one_w2_ == OneW2::On && tp_policy_.one_w2 && nvme_offload_active_ && rows >= ds41::tp2_one_w2::env_min_rows() && rows <= cfg_.max_batch_tokens;
+    return tp2_one_w2_ == OneW2::On && tp_policy_.one_w2 && nvme_offload_active_ &&
+           rows >= tp2_one_w2_min_m_ && rows <= cfg_.max_batch_tokens;
 }
 
 ds41::tp2_one_w2::Stash Ds41Tp4Runtime::tp2_w2_stash(int rows) const noexcept {
