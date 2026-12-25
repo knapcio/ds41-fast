@@ -333,6 +333,12 @@ inline std::vector<PrefillBatchGroup> group_prefill_slices(
     return groups;
 }
 
+// May the next group of a step's plan start? Not behind a chunk that stopped between two layers (DS41_PREFILL_SLICE): the
+// engine keeps the state of one suspended chunk, so a second forward would overwrite it. The prompts of the groups that are
+// left out stay in the queue. Only short prompts have several groups in a plan, and with NVMe offload a short one has up to
+// 2,048 tokens, enough to be cut.
+inline constexpr bool prefill_group_may_start(bool chunk_suspended) noexcept { return !chunk_suspended; }
+
 inline constexpr bool worker_is_prefill(uint32_t prompt_total_len, bool prefill_head) noexcept {
     return prompt_total_len != 0u || prefill_head;
 }
