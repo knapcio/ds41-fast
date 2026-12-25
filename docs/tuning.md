@@ -337,7 +337,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_NVME_KV_DELAY_MS` | `60000` | How long a parked conversation must be unused before it is stored. |
 | `DS41_NVME_KV_MIN_TOKENS` / `DS41_NVME_KV_MIN_SAVE` | `8192` / `4096` | Shortest conversation stored, and the fewest prefill rows a restore must save. |
 | `DS41_NVME_KV_WRITE_MBPS` / `DS41_NVME_KV_BUSY_WRITE_MBPS` | `1000` / `64` | Write rate per rank while the engine is idle and while it works (shared with the Engram reads; `0` pauses). With experts on the NVMe (one and two nodes) storing also waits while a decode step runs, and goes on afterwards. |
-| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). Time a clean shutdown may spend storing conversations. |
+| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). If the drive still owes a read then, on any node, nothing is restored until the next start. Time a clean shutdown may spend storing conversations. |
 | `DS41_NVME_KV_TTL_HOURS` | `168` | Stored conversations are erased this long after their last use (7 days). Every restore or cache hit restarts the time. Fractions are allowed; `0` = no limit. Rank 0 decides. |
 | `DS41_NVME_KV_VERIFY` | `0` | Set `1` to read restored pages back from the GPU and check them again (validation). |
 
