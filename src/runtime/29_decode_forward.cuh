@@ -540,8 +540,10 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in forward_tokens";
         return false;
     }
-    if (!tp2_ws_claim(M, err_out)) return false;
-    const Tp2WsPass ws_pass(*this, M);
+    // Split prefill places the parts of the ranks by the capacity of a buffer, so it needs all of it whatever M is.
+    const int ws_rows = sp_prefill_eligible_for_rows(M) ? ds41::tp2_ws::kAllRows : M;
+    if (!tp2_ws_claim(ws_rows, err_out)) return false;
+    const Tp2WsPass ws_pass(*this, ws_rows);
     pb_cert_zhat_active_ = false;
     pb_cert_zhat_M_ = 0;
 
