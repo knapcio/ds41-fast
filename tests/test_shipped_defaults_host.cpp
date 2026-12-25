@@ -25,6 +25,7 @@
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_ced_tail_rows.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
@@ -491,6 +492,11 @@ std::vector<Row> table() {
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},
         {"DS41_TEST_IDLE_LOAD_FAULT", "0", kTest, {}, "src/runtime/26d_tp2_idle_load.cuh", "std::getenv(\"DS41_TEST_IDLE_LOAD_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
+        {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
+             // One and two nodes only.
+             using ds41::ced_tail::mask_from_env;
+             return mask_from_env(3) == 0 && mask_from_env(4) == 0 && mask_from_env(1) == mask_from_env(2)
+                        ? n(mask_from_env(2)) : std::string("other"); }},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},

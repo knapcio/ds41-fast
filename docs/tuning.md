@@ -288,6 +288,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TEST_PREFILL_READ_FAULT` | `0` | test only | `<rank>,<rows>[,unused]`: one expert read of that rank fails in the first prefill chunk with that many rows. `unused`: one that was read ahead for nothing, at the end of the chunk |
 | `DS41_TEST_IDLE_LOAD_FAULT` | `0` | test only | `read` or `copy`: the first piece of `DS41_TP2_IDLE_LOAD` fails there. The server has to go on without the idle load |
 | `DS41_PREFILL_STREAM` | `1` | on | One and two nodes: the experts that a prefill reads from the SSD come as one stream; `0` = bank by bank |
+| `DS41_CED_TAIL_ROWS` | `0` | value | One and two nodes: which work of layers 19 to 38 leaves out the rows of a prompt that no later layer reads. Sum of `1` (experts, two nodes), `2` (experts read ahead for the next layer) and `4` (row exchange, two nodes); `0` = none. Same value on both nodes, same output bits |
 | `DS41_PP_PROFILE` | `0` | test only | Ping-pong profile |
 | `DS41_PROFILE_PREFILL` | `0` | test only | Same switch as `DS41_PP_PROFILE` |
 | `DS41_DECODE_STAGE_PROF` | `0` | test only | Decode stage profile |
