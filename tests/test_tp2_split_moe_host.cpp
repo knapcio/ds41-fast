@@ -794,9 +794,22 @@ static void test_wave_b2_source_wiring_invariants() {
 // Everything that ends or drains a pass must know their stream.
 void test_promotion_stream_joins() {
     namespace sp = ds41::tp2_split_moe;
-    CHECK(!sp::promo_stream_on(true, nullptr) && !sp::promo_stream_on(true, "0") && sp::promo_stream_on(true, "1"));
-    CHECK(!sp::promo_stream_on(false, "1")); // the proxy fills the slots itself, nothing runs beside the layer
-    CHECK(!sp::combine_tx_on(2, nullptr) && !sp::combine_tx_on(2, "0") && sp::combine_tx_on(2, "1") && !sp::combine_tx_on(1, "1"));
+    // On by default at two ranks only. One rank can turn the first two on, the third needs a peer.
+    for (int w = 1; w <= 4; ++w) {
+        for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+            CHECK(sp::promo_stream_on(true, w, unset) == (w == 2));
+            CHECK(sp::cold_beside_on(true, w, unset) == (w == 2));
+            CHECK(sp::combine_tx_on(w, unset) == (w == 2));
+        }
+        CHECK(!sp::promo_stream_on(true, w, "0") && sp::promo_stream_on(true, w, "1"));
+        CHECK(!sp::cold_beside_on(true, w, "0") && sp::cold_beside_on(true, w, "1"));
+        CHECK(!sp::combine_tx_on(w, "0") && sp::combine_tx_on(w, "1") == (w > 1));
+        // Mode B: the proxy fills the slots itself, nothing runs beside the layer.
+        CHECK(!sp::promo_stream_on(false, w, nullptr) && !sp::promo_stream_on(false, w, "1"));
+        CHECK(!sp::cold_beside_on(false, w, nullptr) && !sp::cold_beside_on(false, w, "1"));
+    }
+    // Three and four ranks never get there: only an active offload runs the function that reads the switches.
+    CHECK(!ds41::tp::NvmeOffloadSpec::for_world(3).active && !ds41::tp::NvmeOffloadSpec::for_world(4).active);
 
     const std::string moe   = read_file_text("src/runtime/26_moe.cuh");
     const std::string layer = read_file_text("src/runtime/27_layer_forward.cuh");
@@ -812,8 +825,6 @@ void test_promotion_stream_joins() {
     CHECK(moe.find("cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[1], 0)", fn) < fork); // behind the router prediction
     // DS41_TP2_COLD_BESIDE: open before the first work on the stream, fork behind the split and the router prediction, join
     // in front of the shared expert, the combine and the promotions, and every cold launch on the stream of the fork.
-    CHECK(!sp::cold_beside_on(true, nullptr) && !sp::cold_beside_on(true, "0") && sp::cold_beside_on(true, "1") &&
-          !sp::cold_beside_on(false, "1"));
     const size_t cold_open = moe.find("tp2_promo_open_ = true;", fn);
     const size_t cold_fork = moe.find("cudaStreamWaitEvent(cold_stream, tp2_promo_ev_[3], 0)", fn);
     const size_t cold_join = moe.find("if (tp2_cold_beside_ && !join_tp2_promo(err_out)) return false;", fn);

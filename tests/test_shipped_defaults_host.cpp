@@ -136,6 +136,7 @@ struct Row {
 
 std::string b(bool v) { return v ? "1" : "0"; }
 std::string n(long long v) { return std::to_string(v); }
+template <typename F> std::string only_at_two_nodes(F on) { return on(1) || on(3) || on(4) ? "other" : b(on(2)); }
 
 // On a switchless four-rank ring; everywhere else all three are ignored.
 ds41::comm::Ring4AgConfig ring4_ag() {
@@ -461,9 +462,9 @@ std::vector<Row> table() {
              return std::string(ok ? ds41::tp2::eviction_policy_name(p) : "other");
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
-        {"DS41_TP2_PROMO_STREAM", "0", kOptIn, [] { return b(ds41::tp2_split_moe::promo_stream_on(true, std::getenv("DS41_TP2_PROMO_STREAM"))); }},
-        {"DS41_TP2_COLD_BESIDE", "0", kOptIn, [] { return b(ds41::tp2_split_moe::cold_beside_on(true, std::getenv("DS41_TP2_COLD_BESIDE"))); }},
-        {"DS41_TP2_COMBINE_TX", "0", kOptIn, [] { return b(ds41::tp2_split_moe::combine_tx_on(2, std::getenv("DS41_TP2_COMBINE_TX"))); }},
+        {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return only_at_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
+        {"DS41_TP2_COLD_BESIDE", "1", kOn, [] { return only_at_two_nodes([](int w) { return ds41::tp2_split_moe::cold_beside_on(true, w, std::getenv("DS41_TP2_COLD_BESIDE")); }); }},
+        {"DS41_TP2_COMBINE_TX", "1", kOn, [] { return only_at_two_nodes([](int w) { return ds41::tp2_split_moe::combine_tx_on(w, std::getenv("DS41_TP2_COMBINE_TX")); }); }},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {
              // On at one node only.
