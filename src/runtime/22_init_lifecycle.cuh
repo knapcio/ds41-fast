@@ -3770,7 +3770,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
             entries.push_back({lw.idx_wq_b.weight, lw.idx_wq_b.scale, kIndexHeads * kIndexHeadDim, kQLoraRank, 0});
             sb_entries.push_back({lw.idx_wq_b.weight, lw.idx_wq_b.scale, kIndexHeads * kIndexHeadDim, kQLoraRank, 0, /*out_bf16=*/true});
         }
-        if (lw.wo_b.valid() && lw.wo_b.cols == o_mid_local_dim) {
+        if (lw.wo_b.valid() && lw.wo_b.cols == o_mid_local_dim && !lw.wo_b.cut_cols) {
             sb_entries.push_back({lw.wo_b.weight, lw.wo_b.scale, H, o_mid_local_dim, 0, /*out_bf16=*/false});
         }
         if (lw.shared_w2.valid() && lw.shared_w2.rows == H && (lw.shared_w2.cols & 31) == 0) {

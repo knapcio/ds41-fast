@@ -1090,6 +1090,8 @@ struct Fp8WeightView {
     int            scale_rows = 0;
     int            scale_cols = 0;
     uint64_t       scale_nbytes = 0u;
+    // Some columns of a wider matrix. The kernels stay those of the whole matrix, which gives the same bits.
+    bool           cut_cols = false;
 
     bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
 };
