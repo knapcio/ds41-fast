@@ -2474,8 +2474,8 @@ inline bool kv_vmm_apply_sync_locked(
         auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
             if (!pool) return ds41::kv_vmm::MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st, grow_t0 +
-                    std::chrono::milliseconds(ds41::kv_vmm::grow_policy(engine->cfg.world_size).limit_ms));
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st,
+                                           grow_t0 + ds41::kv_vmm::grow_policy(engine->cfg.world_size).limit);
             } catch (...) {
                 return ds41::kv_vmm::MapResult::kFatal;
             }
@@ -2638,16 +2638,17 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
             }
             return kv_vmm_apply_sync_locked(engine, cmd, slabs, committed, deadline);
         }
-        ds41::kv_vmm::GrowTry grow(int pages, int headroom, int64_t& ms) {
+        int select(int pages, int headroom) {
+            pool.vmm_state().select_slabs_to_map(pages, headroom, engine->kv_vmm_scratch_slabs);
+            return static_cast<int>(engine->kv_vmm_scratch_slabs.size());
+        }
+        ds41::kv_vmm::GrowTry grow(ds41::kv_vmm::GrowTime& took) {
             using ds41::kv_vmm::GrowTry;
-            auto& slabs = engine->kv_vmm_scratch_slabs;
-            pool.vmm_state().select_slabs_to_map(pages, headroom, slabs);
-            if (slabs.empty()) return GrowTry::kNothing;
             const auto t0 = std::chrono::steady_clock::now();
             bool committed = false;
-            if (!transact(kKvVmmOpGrow, slabs, &committed)) return GrowTry::kFatal;
+            if (!transact(kKvVmmOpGrow, engine->kv_vmm_scratch_slabs, &committed)) return GrowTry::kFatal;
             const auto t1 = std::chrono::steady_clock::now();
-            ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+            took = t1 - t0;
             if (!committed) return GrowTry::kRefused;
             engine->kv_vmm_last_grow = t1;
             return GrowTry::kCommitted;

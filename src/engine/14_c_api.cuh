@@ -3747,7 +3747,8 @@ static void submit_shared_beginning(
     const ds41_req_params_t* params,
     const int32_t* prompt,
     size_t prompt_len,
-    const ds41_submit_opts_t* opts
+    const ds41_submit_opts_t* opts,
+    ds41::kv_vmm::SlowGrows& grows
 ) {
     namespace ps = ds41::prefix_split;
     if (!params || !prompt || prompt_len > static_cast<size_t>(ds41::kMaxCtx) || params->max_tokens <= 0) return;
@@ -3818,7 +3819,7 @@ static void submit_shared_beginning(
     ds41_submit_opts_t o{};
     o.cache_salt_hash = salt;
     o.flags = opts ? opts->flags : 0u;
-    const ds41_status_t st = ds41_engine_submit_internal(engine, &p, prompt, static_cast<size_t>(cut), nullptr, 0u, &o, nullptr);
+    const ds41_status_t st = ds41_engine_submit_internal(engine, &p, prompt, static_cast<size_t>(cut), nullptr, 0u, &o, nullptr, &grows);
     std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu P=%d: shared beginning of %d tokens, rc=%d\n",
                  static_cast<unsigned long long>(params->request_id), P, cut, static_cast<int>(st));
 }
@@ -3872,8 +3873,11 @@ static ds41_status_t submit_text(
     const ds41_submit_opts_t* opts,
     uint32_t* out_cached_tokens
 ) {
-    if (engine && engine->prefix_split_enabled) submit_shared_beginning(engine, params, prompt_tokens, prompt_len, opts);
     ds41::kv_vmm::SlowGrows grows;
+    if (engine && engine->prefix_split_enabled) {
+        submit_shared_beginning(engine, params, prompt_tokens, prompt_len, opts, grows);
+        grows = {grows.spent}; // both requests together get the time of one
+    }
     return submit_for_client(engine, params, [&] {
         return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens, &grows);
     });
@@ -4318,8 +4322,10 @@ ds41_status_t ds41_engine_submit_vl(
             refs[i].span_start = images[i].span_start;
             refs[i].span_len = images[i].span_len;
         }
+        ds41::kv_vmm::SlowGrows grows;
         return submit_for_client(engine, params, [&] {
-            return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, refs.data(), num_images);
+            return ds41_engine_submit_internal(
+                engine, params, prompt_tokens, prompt_len, refs.data(), num_images, nullptr, nullptr, &grows);
         });
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
