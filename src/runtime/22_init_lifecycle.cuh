@@ -2583,12 +2583,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
     ds41::tp2::EvictionPolicy eviction{};
     if (!ds41::tp2::parse_eviction_policy(env_eviction, weights_->world_size(), eviction)) {
-        if (err_out) *err_out = std::string("DS41_TP2_EVICTION must be lfu or corouted, got '") + env_eviction + "'";
+        if (err_out) *err_out = std::string("DS41_TP2_EVICTION must be lfu, corouted or corouted-next, got '") + env_eviction + "'";
         return false;
     }
 
     const uint64_t counts_bytes =
-        eviction == ds41::tp2::EvictionPolicy::CoRouted ? ds41::tp2::kNumLayers * ds41::tp2::CoRoutingStats::kPairBytes : 0ULL;
+        ds41::tp2::is_co_routed(eviction) ? ds41::tp2::kNumLayers * ds41::tp2::CoRoutingStats::kPairBytes : 0ULL;
     const uint64_t strip_ctr_bytes =
         ds41::tp2_split_moe::env_tp2_decode_stream() ? ds41::split_strips::kCounterWords * sizeof(uint32_t) : 0ULL;
     const uint64_t aux_tp2_bytes = aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes +
@@ -3079,7 +3079,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
     // It needs the slots of the stream, and the seed's reason not to run on Mode B holds here too.
-    tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && eviction == ds41::tp2::EvictionPolicy::CoRouted
+    tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && ds41::tp2::is_co_routed(eviction)
         ? ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), weights_->world_size()) : 0u);
     nvme_offload_active_ = true;
     tp2_combine_tx_ = ds41::tp2_split_moe::combine_tx_on(weights_->world_size(), std::getenv("DS41_TP2_COMBINE_TX")) &&
