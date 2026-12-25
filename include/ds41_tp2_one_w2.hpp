@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace ds41::tp2_one_w2 {
@@ -116,10 +117,20 @@ inline Stash plan_stash(uint8_t* shared_out, uint8_t* out, int max_rows, int own
 // How many cold experts may keep their slot until W2 is over. The others are for the next layer meanwhile.
 inline constexpr int hold_budget(int stream_slots) noexcept { return stream_slots * 3 / 8; }
 
-// Can every layer take this path? `min_residents`: resident experts of the layer with the fewest, all of them loaded at
-// startup. A layer needs at most the others at once.
+// Is there room for the copies of every layer, as long as no layer has lent slots? `min_residents`: resident experts of the
+// layer with the fewest, all of them loaded at startup. A layer needs at most the others at once.
+// Slots that were lent come back empty (ds41_shared_prefill.hpp), so a layer can have more cold experts later. Its waves
+// then run W2 as well, and the bands only send their rows: the other rank gets the same bytes and need not know.
 inline constexpr bool room_for_all(int stash_pieces, int min_residents) noexcept {
     return stash_pieces >= ds41::kNumRoutedExperts - min_residents;
+}
+
+// DS41_TEST_ONE_W2_ROOM=<rank>,<copies>: a test. That rank has room for so few copies.
+inline int room(int rank, int stash_pieces) noexcept {
+    static const char* const raw = std::getenv("DS41_TEST_ONE_W2_ROOM");
+    int want = -1, copies = 0;
+    if (!raw || std::sscanf(raw, "%d,%d", &want, &copies) != 2 || want != rank) return stash_pieces;
+    return std::min(stash_pieces, std::max(copies, 0));
 }
 
 } // namespace ds41::tp2_one_w2

@@ -5718,6 +5718,8 @@ private:
     bool agree_tp2_one_w2(std::string* err_out);
     bool tp2_one_w2_for(int rows) const noexcept;
     ds41::tp2_one_w2::Stash tp2_w2_stash(int rows) const noexcept;
+    bool tp2_w2_has_room(int layer, const Tp2PrefillChunk& chunk);
+    bool tp2_w2_from_rows(const float* d_out, int rows, std::string* err_out);
     bool tp2_keep_w2(int layer, int rows, const std::vector<uint16_t>& eids, std::string* err_out);
     bool finish_tp2_one_w2(int layer, int rows, std::string* err_out);
     enum class OneW2 : uint8_t { Unknown, Off, On };
@@ -5729,7 +5731,9 @@ private:
         std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
         int                                       copies = 0;
         bool                                      cold = false; // the stream has read something for this layer
+        bool                                      in_rows = false; // the waves ran W2 too, the output is in d_shared_out_
     } tp2_w2_layer_;
+    bool  tp2_w2_short_ = false;  // a layer had no room, which the log tells once
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     bool init_tp2_join();
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
