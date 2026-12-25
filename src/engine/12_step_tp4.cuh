@@ -2264,7 +2264,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             tp2_split_rows);
         if (tp2_k_dec.needs_scratch_subpass && tp2_k_dec.max_reqs_per_pass > 0u &&
             static_cast<uint32_t>(active_decode) > tp2_k_dec.max_reqs_per_pass) {
-            slice_nvme_offload_subpass_batch(elig_ids, tp2_k_dec.max_reqs_per_pass, engine->tp2_subpass_rr_cursor);
+            slice_nvme_offload_subpass_batch(elig_ids, tp2_k_dec.max_reqs_per_pass, engine->tp2_subpass_rr_cursor[step_decode_glp ? 1 : 0]);
             active_decode = static_cast<int>(elig_ids.size());
             tp2_k_dec = plan_nvme_offload_dynamic_k_step(
                 engine->tp2_dynamic_k,
@@ -3008,7 +3008,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         max_k_pos,
                         max_k_gen,
                         ds41::pld::PldResult::kMaxDraft,
-                        std::max<int>(0, draft_room)
+                        is_tp2_probe(sds) ? k_slot : std::max<int>(0, draft_room)
                     });
                     int pld_cap = std::min(k_slot, pld_room);
                     if (pld_cap > 0) {
@@ -3045,10 +3045,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             // Task C1 + Pass 15B/15M/19A AdaptiveWideCopyPolicy: Query zero-cost CopyPredictionDrafter BEFORE neural drafter!
             if (!pld_c1_attempted && k_slot > 0 && engine->copy_draft_enabled && allow_copy_slot) {
-                const int wide_query_cap = (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
+                const int wide_query_cap = is_tp2_probe(sds) ? k_slot
+                    : (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
                     ? std::min(std::min(max_k_pos, max_k_gen),
                                std::min(ds41::runtime::kMaxSpecK, draft_room))
-                    : (adapt_wide_step && !is_tp2_probe(sds)
+                    : (adapt_wide_step
                         ? std::min(std::min(max_k_pos, max_k_gen),
                                    adapt::copy_cap(k_slot, verify_limit, total_verify_rows, rows_reserved))
                         : k_slot);
@@ -6389,8 +6390,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (sds.k_slot > 0) {
                     if (emitted > 0 && !quarantined) {
-                        const uint32_t k_s = static_cast<uint32_t>(k_checked);
                         const uint32_t acc_s = static_cast<uint32_t>(std::clamp<int32_t>(accepted_drafts + cut_hit, 0, k_checked));
+                        // A request that ends on an accepted draft has not rejected the ones behind it.
+                        const bool ended_on_draft = req_done && emitted == accepted_drafts;
+                        const uint32_t k_s = ended_on_draft ? acc_s : static_cast<uint32_t>(k_checked);
                         tp2_step_prop_sum += k_s;
                         tp2_step_acc_sum += acc_s;
                         ++tp2_step_spec_reqs;

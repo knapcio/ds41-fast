@@ -2210,18 +2210,16 @@ inline void reserve_active_kv_budget_locked(
         }
         return;
     }
-    std::vector<int32_t> live_slots;
     for (const auto& [_, q] : engine->reqs) {
-        if (q.cancelled) continue;
-        b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
-        live_slots.push_back(q.slot_id);
+        if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
     }
     const auto& s = engine->slice;
     if (!s.active()) return;
     for (const auto& p : s.parts) {
         const size_t first = static_cast<size_t>(p.first);
         const int32_t slot = s.slot_ids[first];
-        if (std::find(live_slots.begin(), live_slots.end(), slot) != live_slots.end()) continue;
+        if (std::any_of(engine->reqs.begin(), engine->reqs.end(), // no list of slots: this function must not allocate
+                        [slot](const auto& kv) { return !kv.second.cancelled && kv.second.slot_id == slot; })) continue;
         b.reserve(pool, slot, static_cast<uint64_t>(s.positions[first] + p.rows), 0ULL);
     }
 }

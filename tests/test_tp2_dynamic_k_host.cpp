@@ -822,7 +822,8 @@ void test_engine_wiring_contracts() {
     CHECK(!after_probe("no such line"));
     CHECK(after_probe("target_ks = slot_k_caps;"));
     // Exactly one row: no wide copy, no pruning, no dead row and no suffix chain for the probe
-    CHECK(after_probe("(adapt_wide_step && !is_tp2_probe(sds)"));
+    CHECK(after_probe("const int wide_query_cap = is_tp2_probe(sds) ? k_slot"));
+    CHECK(after_probe("is_tp2_probe(sds) ? k_slot : std::max<int>(0, draft_room)")); // the indexed copy of one stream
     CHECK(after_probe("if (is_tp2_probe(dec_slots[i])) pruned_ks[i] = std::max(pruned_ks[i], 1);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) continue;"));
