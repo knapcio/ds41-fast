@@ -74,6 +74,7 @@ struct TreeCostV2Config {
     double ema_decay       = kDefaultEmaDecay;
     double prior_weight    = kDefaultPriorWeight;
     double init_tps        = kDefaultInitTps;
+    double former_init_tps = kDefaultInitTps; // the same at the former prices, see for_step()
     double min_tps         = kDefaultMinTps;
     double max_tps         = kDefaultMaxTps;
     double plant_alpha     = kDefaultPlantAlpha;
@@ -113,6 +114,7 @@ struct TreeCostV2Config {
         ema_decay       = static_cast<double>(quant_1e4(std::clamp(ema_decay, 0.01, 0.50))) / 10000.0;
         prior_weight    = static_cast<double>(quant_1e4(std::clamp(prior_weight, 1.0, 50.0))) / 10000.0;
         init_tps        = static_cast<double>(quant_1e4(std::clamp(init_tps, default_min_tps(), 200.0))) / 10000.0;
+        former_init_tps = static_cast<double>(quant_1e4(std::clamp(former_init_tps, default_min_tps(), 200.0))) / 10000.0;
         min_tps         = static_cast<double>(quant_1e4(std::clamp(min_tps, 5.0, 150.0))) / 10000.0;
         max_tps         = static_cast<double>(quant_1e4(std::clamp(max_tps, min_tps, 400.0))) / 10000.0;
         plant_alpha     = static_cast<double>(quant_1e4(std::clamp(plant_alpha, 0.01, 0.50))) / 10000.0;
@@ -281,6 +283,9 @@ struct TreeCostV2Config {
         cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
         cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
+        TreeCostV2Config estimated{};
+        estimated.k8_unlocked = cfg.k8_unlocked;
+        estimated.scale_defaults(scale);
         cfg.scale_defaults(cfg.stream_prices ? tp3_cost::scale_at(cfg.offload_prices(), cfg.offload_prices().init_p_cold) : scale);
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
@@ -312,6 +317,7 @@ struct TreeCostV2Config {
         cfg.bias_prior_spec = parse_double("DS41_C1_TREE_V2_BIAS_PRIOR_SPEC", kDefaultBiasPriorSpec, 0.05, 5.00);
         cfg.ema_decay       = parse_double("DS41_C1_TREE_V2_EMA_DECAY", kDefaultEmaDecay, 0.01, 0.50);
         cfg.prior_weight    = parse_double("DS41_C1_TREE_V2_PRIOR_WEIGHT", kDefaultPriorWeight, 1.0, 50.0);
+        cfg.former_init_tps = parse_double("DS41_C1_TREE_V2_INIT_TPS", estimated.init_tps, cfg.default_min_tps(), 200.0);
         cfg.init_tps        = parse_double("DS41_C1_TREE_V2_INIT_TPS", cfg.init_tps, cfg.default_min_tps(), 200.0);
         cfg.min_tps         = parse_double("DS41_C1_TREE_V2_MIN_TPS", cfg.default_min_tps(), 5.0, 150.0);
         cfg.max_tps         = parse_double("DS41_C1_TREE_V2_MAX_TPS", kDefaultMaxTps, cfg.min_tps, 400.0);
@@ -347,13 +353,17 @@ struct TreeCostV2Config {
 
     // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
     // scheduler can still hand out a batch of one, so `before_split` counts the runnable requests before it split them.
-    // `p_cold` < 0: no miss rate is measured, the assumed one stays.
-    TreeCostV2Config for_step(double p_cold, int live, int before_split) const noexcept {
+    // They are for greedy requests: the planner of sampled ones estimates each draft differently, and there they gained
+    // nothing. `p_cold` < 0: no miss rate is measured, the assumed one stays.
+    TreeCostV2Config for_step(double p_cold, int live, int before_split, bool greedy) const noexcept {
         TreeCostV2Config out = *this;
-        const bool several = stream_prices && !(live == 1 && before_split == 1);
-        if (several) out.stream_prices = false;
+        const bool former = stream_prices && !(live == 1 && before_split == 1 && greedy);
+        if (former) {
+            out.stream_prices = false;
+            out.init_tps      = former_init_tps;
+        }
         if (p_cold >= 0.0) return out.with_tp2_p_cold(p_cold);
-        return several ? out.with_tp2_p_cold(out.offload_prices().init_p_cold) : out;
+        return former ? out.with_tp2_p_cold(out.offload_prices().init_p_cold) : out;
     }
 
     int64_t sibling_us() const noexcept { return quant_us(sibling_ms); }
@@ -406,7 +416,10 @@ struct TreeCostV2Config {
         mix_q4(c.max_tps);
         mix_q4(c.plant_alpha);
         if (c.k8_unlocked) mix_u64(0x4B38554E4C4F434BULL); // "K8UNLOCK"
-        if (c.stream_prices) mix_u64(0x53545245414D5052ULL); // "STREAMPR": also decides about the dead-row limit
+        if (c.stream_prices) {
+            mix_u64(0x53545245414D5052ULL); // "STREAMPR": also decides about the dead-row limit
+            mix_q4(c.former_init_tps);      // sampled requests start with it
+        }
         return h;
     }
 };
