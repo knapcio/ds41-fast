@@ -100,6 +100,8 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | 65,274 tokens | 26.4 and 23.7&nbsp;s | 21.0 and 20.4&nbsp;s |
   | 130,810 tokens | 43.6 and 40.2&nbsp;s | 36.4 and 36.4&nbsp;s |
 
+- **Engram rows read between the experts (one Spark, `DS41_TP1_ENGRAM_IDLE=4`, on):** four readers fetch the Engram rows of layer 14 of a prompt while the SSD has no expert to read, with the same output bits; 65,274 tokens of ordinary text have their first token after {{tp1.engram_idle.on_64k_s}} instead of {{tp1.engram_idle.off_64k_s}}&nbsp;s.
+
 - **No reuse of a cached prefix that costs time (one Spark, `DS41_PREFIX_PASS_COST=1`, on):** the first chunk behind a cached prefix cannot share its reads with other chunks. So a small reuse could take longer than a cold prefill: 16.9 instead of 13.4&nbsp;s for 20.9K tokens with 13.8K of them cached, and 46 instead of 14.6&nbsp;s for four prompts of 6K tokens at once (one Spark, 2,200&nbsp;MHz, without this setting). The engine now compares both, and computes the whole prompt if the reuse saves less than about a second. The usage then reports 0 cached tokens. Same output bits.
 
 - **Memory pages for later (one and two Sparks, `DS41_TP2_HOLD_MIB=1024`, on):** the GPU driver asks Linux for memory in pages of 2&nbsp;MiB. When free memory is cut into smaller pieces, Linux has to compact it first, and requests wait. The server now sets the pages it needs later aside while it starts. On one Spark with a forced shortage of such pages, the first image after a start took 6.7 instead of 57.8&nbsp;s (one run each). [Long pauses](docs/running.md#long-pauses) explains the signs.
