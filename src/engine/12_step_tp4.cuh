@@ -392,19 +392,18 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
         // (at most one chunk, as without slicing) and is reaped by the next step.
         if (slice.suspended_part(id) != nullptr) continue;
-        // DS41_PREFIX_SPLIT: nobody waits for this internal request any more. A waiting request has a smaller id, so it
-        // was looked at first. If the suspended chunk is the leader's, its cancelled follower stays one more step, because
-        // the client may stop stepping when its last request has left.
-        if (it->second.split_key != 0ULL && !it->second.cancelled && !split_awaited_locked(engine, it->second.admit_serial)) {
-            engine->split_ledger.forget(it->second.split_key);
-            it->second.cancelled = true;
-        }
-        if (const auto& h = it->second.inflight_hold; h.active() && h.split && it->second.cancelled) {
-            const auto lead = engine->reqs.find(h.leader_id);
-            if (lead != engine->reqs.end() && lead->second.admit_serial == h.leader_serial &&
-                slice.suspended_part(h.leader_id) != nullptr && !split_awaited_locked(engine, h.leader_serial)) {
-                engine->split_ledger.forget(lead->second.split_key);
-                lead->second.cancelled = true;
+        if (engine->prefix_split_enabled) {
+            namespace ps = ds41::prefix_split;
+            const auto self = split_party(engine, id, it->second);
+            const auto awaited = [&](uint64_t serial) { return split_awaited_locked(engine, serial); };
+            const auto give_up = [&](ActiveReq& internal) {
+                engine->split_ledger.forget(internal.split_key);
+                internal.cancelled = true;
+            };
+            if (ps::given_up(self, awaited)) give_up(it->second);
+            const auto lead = self.leader != 0u ? engine->reqs.find(it->second.inflight_hold.leader_id) : engine->reqs.end();
+            if (lead != engine->reqs.end() && ps::stays_with_leader(self, split_party(engine, lead->first, lead->second), awaited)) {
+                give_up(lead->second);
                 continue;
             }
         }
@@ -674,8 +673,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
             if (!h.active() || h.leader_id != id || h.leader_serial != r.admit_serial || !prefill_unfinished(held)) continue;
-            // A shared beginning stands where the first request that waits for it stood.
-            if (h.split) item.arrival = std::min(item.arrival, held.admit_serial);
+            if (h.split) {
+                ds41::prefix_split::take_place(item, static_cast<int32_t>(held.prompt.size()) - r.prefill_done,
+                                               held.prefill_wait_turns, held.admit_serial);
+                continue;
+            }
             const int32_t left = h.rows_left(r.prefill_done);
             if (item.unblock_tokens == 0 || left < item.unblock_tokens) item.unblock_tokens = left;
         }
@@ -858,6 +860,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             finished_ids.reserve(finished_ids.size() + 1u);
         }
         engine->step_committed_mutation = true;
+        note_prefix_outcome_locked(engine, r);
         r.prefill_done += chunk;
         r.next_pos = r.prefill_done;
         // Rank 0's own share of the chunk; other ranks' faults arrive with the prompt sample.
@@ -1221,7 +1224,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             auto next_rows = [&](const ActiveReq& q) {
                 return std::min(static_cast<int>(q.prompt.size()) - q.prefill_done, engine->max_prefill_chunk);
             };
-            if (prompts_share_passes(engine) && !slice.active() && chunk == next_rows(r) && r.split_key == 0ULL) {
+            if (prompts_share_passes(engine) && !slice.active() && chunk == next_rows(r)) {
                 shared = ds41::shared_prefill::pick_prompts(
                     pf_q, sl.request_id, engine->tp4_runtime.shared_prefill_max_parts(), engine->max_prefill_chunk,
                     eff_pf_short_thresh, engine->prefill_fairness, pf_order, [&](uint64_t id) {
@@ -2137,6 +2140,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
                 }
             }
+            note_prefix_outcome_locked(engine, r);
             r.prefill_done += pm.chunk;
             r.next_pos = r.prefill_done;
             if (pm.is_cold) {

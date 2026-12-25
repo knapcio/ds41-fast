@@ -2625,7 +2625,7 @@ static ds41_status_t ds41_engine_submit_internal(
         // DS41_PREFIX_PASS_COST: a cached part that saves rows but costs another pass over the experts is left alone.
         const bool internal = ds41::prefix_split::is_internal(params->request_id);
         const auto passes = prompt_len > 0 && !has_vision && img_marks.empty()
-            ? ds41::reuse_cost::for_request(expert_passes_locked(engine), grammar_follows(opts), internal)
+            ? ds41::reuse_cost::for_request(expert_passes_locked(engine), grammar_follows(opts))
             : ds41::reuse_cost::Passes{};
         const auto pays = [&](const char* what, int32_t start, int32_t first_chunk, int64_t margin = ds41::reuse_cost::kMargin) {
             return reuse_pays(params->request_id, static_cast<int32_t>(prompt_len), what, start, first_chunk, passes, margin);
@@ -2738,7 +2738,7 @@ static ds41_status_t ds41_engine_submit_internal(
             rq.disp = prefix_dispatch_thresholds(engine, req_glp_active);
             rq.parked_tokens = resume_plan.found ? resume_plan.keep_len : (park_match.found ? park_match.hit_len : 0);
             rq.parked_start = resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
-            inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine),
+            inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine, internal),
                 [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
             if (inflight.action == pr::InflightAction::kAttach &&
                 !donor_history_matches_locked(engine, inflight.slot_id, prompt_tokens, inflight.plan.keep_len)) {
@@ -3703,7 +3703,7 @@ static ds41_status_t ds41_engine_submit_internal(
         }
         // A held request is counted when it leaves the hold: only then is its reuse known.
         if (inflight_hold) hold_for_leader_locked(r, params->request_id, inflight);
-        else if (r.split_key == 0ULL) note_prefix_outcome_locked(engine, r);
+        else if (!engine->prefix_split_enabled || r.prefix_kind != DS41_PREFIX_KIND_MISS) note_prefix_outcome_locked(engine, r);
         if (out_cached_tokens) {
             *out_cached_tokens = static_cast<uint32_t>(std::max(0, r.prefix_reused));
         }
@@ -3808,7 +3808,7 @@ static uint64_t submit_shared_beginning(
             common = std::max(common, ds41::prefix_resume::common_prefix_len(q.prompt.data(), q.prompt.size(), prompt, prompt_len));
         }
         cut = ps::cut_point(prompt, P, common, min_len);
-        const bool short_only = ds41::reuse_cost::for_request(expert_passes_locked(engine), grammar_follows(opts), false).shared();
+        const bool short_only = ds41::reuse_cost::for_request(expert_passes_locked(engine), grammar_follows(opts)).shared();
         if (!ps::worth(cut, P, reuse, min_len, short_only) || !ps::continuation_allowed(cut, P, engine->max_prefill_chunk, disp)) return 0u;
         // Another internal request prefills such a beginning already: this one holds for it.
         if (ps::pick_leader(split_leaders_locked(engine, ns, salt), prompt, P, reuse, min_len, short_only) >= 0) return 0u;

@@ -303,7 +303,7 @@ $(BUILD)/test_prefix_inflight_host: $(PREFIX_INFLIGHT_HOST_DEPS) | $(BUILD)
 $(BUILD)/test_reuse_cost_host: tests/test_reuse_cost_host.cpp include/ds41_reuse_cost.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_shared_prefill.hpp include/ds41_sched.hpp include/ds41_tp1_layer_major.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_prefix_split_host: tests/test_prefix_split_host.cpp include/ds41_prefix_split.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_prefix_split_host: tests/test_prefix_split_host.cpp include/ds41_prefix_split.hpp include/ds41_reuse_cost.hpp include/ds41_sched.hpp include/ds41_shared_prefill.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.cpp include/ds41_prefix_cancel_park.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
@@ -1483,7 +1483,7 @@ $(ASAN_BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/d
 $(ASAN_BUILD)/test_prefix_inflight_host: $(PREFIX_INFLIGHT_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
-$(ASAN_BUILD)/test_prefix_split_host: tests/test_prefix_split_host.cpp include/ds41_prefix_split.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_prefix_split_host: tests/test_prefix_split_host.cpp include/ds41_prefix_split.hpp include/ds41_reuse_cost.hpp include/ds41_sched.hpp include/ds41_shared_prefill.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 $(ASAN_BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.cpp include/ds41_prefix_cancel_park.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prefix_cancel_park_host.cpp -o $@

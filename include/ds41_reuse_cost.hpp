@@ -52,13 +52,8 @@ struct Passes {
     }
 };
 
-// The same for one request. With a grammar its chunks run one by one, so its cached prefix always pays. An internal request
-// (DS41_PREFIX_SPLIT) shares no pass with other prompts.
-inline Passes for_request(Passes p, bool grammar, bool internal) noexcept {
-    if (grammar) return {};
-    if (internal) p.prompts = 0;
-    return p;
-}
+// The same for one request. With a grammar its chunks run one by one, so its cached prefix always pays.
+inline Passes for_request(const Passes& p, bool grammar) noexcept { return grammar ? Passes{} : p; }
 
 // Passes over the encoder experts for `rows` rows in the chunks of the scheduler. Only full ones go together.
 inline int64_t encoder_passes(int64_t rows, const Passes& p) noexcept {

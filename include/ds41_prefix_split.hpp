@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "ds41_prefix_resume.hpp"
+#include "ds41_sched.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -150,6 +151,79 @@ inline int pick_leader(const std::vector<Leader>& leaders, const int32_t* prompt
         if (best < 0 || l.len > leaders[static_cast<size_t>(best)].len) best = static_cast<int>(i);
     }
     return best;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Waiting for a shared beginning
+
+// A request as these rules see it.
+struct Party {
+    uint64_t serial = 0;    // admission
+    uint64_t leader = 0;    // the internal request that it waits for, 0 = none
+    bool internal = false;
+    bool cancelled = false;
+    bool faulted = false;
+    bool suspended = false; // its chunk stands between two layers and still owns the slot
+};
+inline bool waits_for(const Party& q, uint64_t leader) noexcept {
+    return q.leader == leader && !q.cancelled && !q.faulted;
+}
+// May a prompt that is queued already wait for a new internal request? Not if it has computed something.
+inline bool may_start_waiting(const Party& q, int32_t prefill_done) noexcept {
+    return !q.internal && q.leader == 0u && !q.cancelled && !q.faulted && !q.suspended && prefill_done == 0;
+}
+// An internal request can wait for a running prompt too (DS41_PREFIX_INFLIGHT_SHARE), but only for one that has computed
+// something: the others wait for the internal request.
+inline bool may_lead_internal(int32_t prefill_done, bool suspended) noexcept { return prefill_done > 0 || suspended; }
+
+// Would `id` wait for itself if it waited for `leader`? next(x) replaces x by the request that x waits for, false = by nobody.
+// A chain that does not end is a circle as well. Nobody may begin to wait then: such requests would never run.
+template <class Next>
+bool closes_circle(uint64_t id, uint64_t leader, Next&& next) {
+    for (int i = 0; i < 1024; ++i) {
+        if (leader == id) return true;
+        if (!next(leader)) return false;
+    }
+    return true;
+}
+
+// The last resort for an error in these rules: requests wait, and for kIdleSteps steps and kIdleMs nothing has moved (`state`,
+// a sum over the progress of all requests). Then they compute their prompts.
+struct HoldWatch {
+    static constexpr int kIdleSteps = 64;
+    static constexpr double kIdleMs = 2000;
+    uint64_t state = 0;
+    int steps = 0;
+    double since_ms = 0;
+    bool stuck(bool waiting, uint64_t new_state, double now_ms) noexcept {
+        if (!waiting || new_state != state) {
+            state = new_state;
+            steps = 0;
+            since_ms = now_ms;
+            return false;
+        }
+        return ++steps >= kIdleSteps && now_ms - since_ms >= kIdleMs;
+    }
+};
+
+// An internal request that nobody waits for any more is cancelled. awaited(serial): does somebody wait for it? The step looks at
+// the requests in the order of their ids, so the clients, whose ids are smaller, come first.
+template <class Awaited>
+bool given_up(const Party& q, Awaited&& awaited) {
+    return q.internal && !q.cancelled && !awaited(q.serial);
+}
+// A cancelled request leaves at once. But the client stops stepping the engine when its last request has left, and a suspended
+// chunk needs more steps. So the last one that waited for such an internal request, which is given up, leaves after it.
+template <class Awaited>
+bool stays_with_leader(const Party& q, const Party& leader, Awaited&& awaited) {
+    return q.cancelled && q.leader != 0u && q.leader == leader.serial && leader.suspended && !awaited(leader.serial);
+}
+// An internal request stands in the prefill queue where the first prompt that waits for it would stand without it, with `rows`
+// left behind what the internal request has computed. Then it delays nobody whom that prompt would not delay.
+inline void take_place(PrefillQueueItem& q, int32_t rows, uint32_t wait_turns, uint64_t arrival) noexcept {
+    q.place_tokens = q.place_tokens > 0 ? std::min(q.place_tokens, rows) : rows;
+    q.wait_turns = std::max(q.wait_turns, wait_turns);
+    q.arrival = std::min(q.arrival, arrival);
 }
 
 // A client's submit beside internal requests. `helper` is the one that was made for this submit, 0 = none.
