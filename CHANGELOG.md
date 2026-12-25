@@ -83,6 +83,8 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Repeated benchmark prompt, 128K | 3,692&nbsp;tok/s | 3,864&nbsp;tok/s |
   | Ordinary text, 31,470 tokens | 1,259&nbsp;tok/s | 1,561&nbsp;tok/s |
 
+  A short last chunk of up to 2,541 tokens now goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
+
 - **Faster decode steps (one and two Sparks, `DS41_TP2_DECODE_STREAM=1`, on):** a decode step reads the experts in RAM straight into GPU registers, in address order and all three weight matrices in one kernel, instead of staging them in shared memory. The answers were identical with and without it. Averages of six prompts of each kind at 2,200&nbsp;MHz, temperature 0, 300 generated tokens each:
 
   | Prompts | Two Sparks, off | Two Sparks, on | One Spark, off | One Spark, on |

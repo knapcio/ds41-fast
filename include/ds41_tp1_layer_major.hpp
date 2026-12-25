@@ -64,9 +64,13 @@ inline int max_subchunks_from_env(int world_size) noexcept {
 inline int engram_ahead(const char* v) noexcept { return v ? std::clamp(std::atoi(v), 0, 2) : 0; }
 inline int engram_ahead_from_env() noexcept { return engram_ahead(std::getenv("DS41_TP1_ENGRAM_AHEAD")); }
 
-// DS41_TP1_LAYER_MAJOR_TAIL (default 0): 1 = a last chunk of 2 to kDecoderTailRows rows goes along too.
-inline bool short_tail(const char* v) noexcept { return v && std::atoi(v) != 0; }
-inline bool short_tail_from_env() noexcept { return short_tail(std::getenv("DS41_TP1_LAYER_MAJOR_TAIL")); }
+// DS41_TP1_LAYER_MAJOR_TAIL (default 1), one rank: a last chunk of 2 to kDecoderTailRows rows goes along too.
+inline bool short_tail(int world_size, const char* v) noexcept {
+    return world_size == 1 && (!v || v[0] == '\0' || std::atoi(v) != 0);
+}
+inline bool short_tail_from_env(int world_size) noexcept {
+    return short_tail(world_size, std::getenv("DS41_TP1_LAYER_MAJOR_TAIL"));
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Which chunks go together
