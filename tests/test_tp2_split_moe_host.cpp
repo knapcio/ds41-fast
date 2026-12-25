@@ -714,6 +714,10 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(promo_k_pos < early_k_pos && early_k_pos < seed_k_pos);
     CHECK(sp_src.find("detail::write_promotions_strided(", promo_k_pos) < early_k_pos);
     CHECK(sp_src.find("detail::write_promotions_strided(", early_k_pos) < seed_k_pos);
+    // One thread per block reads the words of the proxy, and the records reach the others through shared memory.
+    CHECK(sp_src.find("detail::share_promo_orders(doorbell, orders)", promo_k_pos) < early_k_pos);
+    CHECK(sp_src.find("detail::share_promo_orders(doorbell, orders)", early_k_pos) < seed_k_pos);
+    CHECK(sp_src.find("doorbell->out_promotions[", promo_k_pos) == std::string::npos);
     CHECK(sp_src.find("detail::write_resident_slot_strided(dst_ref, src, blob_bytes, d_pool_used", seed_k_pos) != std::string::npos);
     CHECK(sp_src.find("cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream)", seed_k_pos) != std::string::npos);
     // Every kernel that reads a published slot reference resolves it through `view_expert_slot`.
