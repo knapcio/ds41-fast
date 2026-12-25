@@ -2633,8 +2633,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     uint32_t total_slots = 0u;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
         const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
-            (ds41::scratch_arena::env_scratch_fit()
-                 ? ds41::engram_p32k_dbuf::offload_spare_mib(cfg_.max_batch_tokens, weights_->world_size()) : 0ULL);
+            (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
         const tp2_stage_a::AutoSlotBudget own_budget{
             avail_mib, min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,

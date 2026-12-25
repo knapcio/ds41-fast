@@ -2391,6 +2391,8 @@ struct EngramRuntimeProvider {
     // The rows of both Engram layers for every chunk of such a pass, so that no layer waits for them. One rank only,
     // null when it is off. finish_prefetch ends it: before the memory behind d_raw goes to someone else.
     std::function<bool(const EngramSeriesChunk* chunks, int n)> start_prefetch_series;
+    // Bytes that the store leaves out of its buffers at startup, for chunks of this many rows. The expert slots get them.
+    std::function<size_t(int max_prefill_chunk)> startup_spare_bytes;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
