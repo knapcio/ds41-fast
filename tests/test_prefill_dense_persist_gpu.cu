@@ -20,7 +20,7 @@
 //   4. Launch-to-done time of small high-priority kernels while each projection runs. The ring's wait, copy and
 //      W2 kernels are such kernels: this is what the reserve is for.
 //   5. One node: the kernels of a layer in the order of the server, from wq_a to the shared experts, in the buffers
-//      they share there, without and with the 13 MiB of L2 that prefill reserves for the experts, with the 16-head
+//      they share there, without and with 13 MiB of L2 reserved for persisting data as prefill does, with the 16-head
 //      and with the CQSP-64 flash attention. A kernel that wins alone can leave the L2 to the next one in a worse
 //      state. The attention output and the input of the experts are compared as well.
 //
@@ -546,12 +546,12 @@ int run(int argc, char** argv) {
 
     // 5. One node, a layer as the server runs it.
     {
-        Buf<uint8_t> act(MR * NQ), act_sc(act.n / 32), mid(MR * OM), mid_sc(mid.n / 32), w1(size_t(2304) * H), w1s(w1.n / 1024), w3(w1.n), w3s(w1s.n), moe(MR * 2304), moe_sc(moe.n / 32);
-        Buf<bf16> qr(MR * QR), kv(MR * HD), h4(MR * 4 * H), h4b(h4.n), xn(MR * H), hn(H);
-        Buf<float> sub(MR * H), post(MR * 4), comb(MR * 16), pre(MR * 4), hc(size_t(24) * 4 * H), mix(MR * 24), sub0(sub.n);
+        Buf<uint8_t> act(MR * NQ), act_sc(act.n / 32), mid(MR * OM), mid_sc(mid.n / 32), w1(size_t(2304) * H), w1s(w1.n / 1024), w3(w1.n), w3s(w1s.n), w2(w1.n), w2s(w1s.n), moe(MR * 2304), moe_sc(moe.n / 32);
+        Buf<bf16> qr(MR * QR), kv(MR * HD), h4(MR * 4 * H), h4b(h4.n), xn(MR * H), hn(H), gate(size_t(kNumRoutedExperts) * H);
+        Buf<float> sub(MR * H), post(MR * 4), comb(MR * 16), pre(MR * 4), hc(size_t(24) * 4 * H), mix(MR * 24), sub0(sub.n), score(MR * kNumRoutedExperts), shared(sub.n);
         Buf<uint8_t> act0(MR * H);
         Buf<uint32_t> band(size_t(13) << 18);
-        fp8(w1, 901, 0); fp8(w3, 902, 0); scl(w1s, 903, 0); scl(w3s, 904, 0); nrm(h4, 905, 0.5f); nrm(hn, 906, 1.f);
+        fp8(w1, 901, 0); fp8(w3, 902, 0); scl(w1s, 903, 0); scl(w3s, 904, 0); nrm(h4, 905, 0.5f); nrm(hn, 906, 1.f); fp8(w2, 911, 0); scl(w2s, 912, 0); nrm(gate, 913, 0.02f);
         uni(post, 907, 0.f, 1.f); uni(comb, 908, 0.f, 0.5f); uni(pre, 909, 0.f, 1.f); uni(hc, 910, -0.02f, 0.02f); sync();
         bool blocks64 = false;     // flash attention: a block per 16 heads, or CQSP-64 with all 64 heads in one block
         struct Step { const char* name; std::function<bool(const pd::Ctx&, int)> run; };
@@ -586,23 +586,35 @@ int run(int argc, char** argv) {
             {"mHC", [&](const pd::Ctx&, int M) {
                 rt_mhc_post_update_next_fused_p13e_kernel<false, true><<<ds41_mhc_p13e_grid(M, g_sms, 1), 128, 0, S>>>(
                     h4.p, sub.p, post.p, comb.p, pre.p, hc.p, hn.p, h4b.p, mix.p, xn.p, act.p, act_sc.p, M, H, kRmsNormEps, 1); return true; }},
+            {"router scores", [&](const pd::Ctx&, int M) {
+                po::launch_prefill_bf16_opt<false, 2>(xn.p, gate.p, score.p, M, kNumRoutedExperts, H, 1.f, nullptr, S);
+                return cudaPeekAtLastError() == cudaSuccess; }},
             {"shared experts, W1 and W3", [&](const pd::Ctx&, int M) {
-                return po::launch_prefill_shared_w1w3_opt(act.p, act_sc.p, w1.p, w1s.p, w3.p, w3s.p, moe.p, moe_sc.p, M, 2304, H, S) == cudaSuccess; }}};
+                return po::launch_prefill_shared_w1w3_opt(act.p, act_sc.p, w1.p, w1s.p, w3.p, w3s.p, moe.p, moe_sc.p, M, 2304, H, S) == cudaSuccess; }},
+            {"shared experts, W2", [&](const pd::Ctx&, int M) {
+                bool fatal = false; cudaError_t e = cudaSuccess;
+                return ds41::prefill_sb::launch_prefill_rowsplit_mxfp8(moe.p, moe_sc.p, w2.p, w2s.p, shared.p, false, M, H, 2304, 0, S,
+                    ds41::prefill_sb::frozen_rowsplit_config(), false, &fatal, &e, true); }}};
         struct Arm { const char* name; int stages, reserve; };
         const std::vector<Arm> arms = {{"production", 0, 0}, {"60", 60, 0}, {"60, reserve 2", 60, 2}, {"44 (no wo_b)", 44, 0}, {"4 (wq_b)", 4, 0}, {"16 (wo_b)", 16, 0}};
         std::vector<cudaEvent_t> ev(steps.size() + 1);
         for (auto& e : ev) CK(cudaEventCreate(&e));
         int most = 0; CK(cudaDeviceGetAttribute(&most, cudaDevAttrMaxPersistingL2CacheSize, 0));
-        for (int run : {0, 1, 2, 3}) {
-            const int mib = run & 1 ? 13 : 0;
-            blocks64 = run >= 2;
+        // One rank offloads its experts, and the kernels for those mark nothing as persisting. A prompt of one chunk only
+        // sets the limit, a longer one (28c_tp1_layer_major.cuh) not even that. Four ranks set it and use it.
+        const char* const l2[] = {"no L2 reserved", "13 MiB of L2 reserved, not used", "13 MiB of L2 reserved and used"};
+        for (int run = 0; run < 6; ++run) {
+            const int mib = run % 3 ? 13 : 0;
+            const bool used = run % 3 == 2;
+            blocks64 = run >= 3;
+            CK(cudaCtxResetPersistingL2Cache());
             CK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, std::min(size_t(mib) << 20, size_t(most))));
             for (int M : {16384, 8192, 1025}) {
                 std::vector<std::vector<std::vector<float>>> t(arms.size(), std::vector<std::vector<float>>(steps.size() + 1));
                 for (int n = 0; n <= reps; ++n) for (size_t i = 0; i < arms.size(); ++i) {
                     const size_t a = (i * (n & 1 ? arms.size() - 1 : 1) + n) % arms.size();
                     const pd::Ctx c{g_ctr->p, pd::max_ctas(g_sms, arms[a].reserve), arms[a].stages};
-                    if (mib) {                      // the experts of the layer before leave their part of the L2 behind
+                    if (used) {                     // the experts of the layer before leave their part of the L2 behind
                         cudaStreamAttrValue w{}; w.accessPolicyWindow.base_ptr = band.p; w.accessPolicyWindow.num_bytes = band.n * 4;
                         w.accessPolicyWindow.hitRatio = 1.f; w.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting; w.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
                         CK(cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &w));
@@ -626,7 +638,7 @@ int run(int argc, char** argv) {
                     for (size_t k = 0; k < steps.size(); ++k) { CK(cudaEventElapsedTime(&x, ev[k], ev[k + 1])); t[a][k].push_back(x); }
                     CK(cudaEventElapsedTime(&x, ev[0], ev.back())); t[a].back().push_back(x);
                 }
-                std::printf("\nTP=1, a layer of %d rows, %s attention, %d MiB of L2 reserved, median ms of %d runs\n  %-28s", M, blocks64 ? "CQSP-64" : "16-head", mib, reps, "");
+                std::printf("\nTP=1, a layer of %d rows, %s attention, %s, median ms of %d runs\n  %-28s", M, blocks64 ? "CQSP-64" : "16-head", l2[run % 3], reps, "");
                 for (const auto& a : arms) std::printf(" %14s", a.name);
                 for (size_t k = 0; k <= steps.size(); ++k) {
                     std::printf("\n  %-28s", k < steps.size() ? steps[k].name : "all, from start to end");

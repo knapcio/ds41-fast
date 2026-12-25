@@ -267,6 +267,31 @@ bool Ds41Tp4Runtime::tp2_join_chunks(const Tp2PrefillChunk* chunks, int n_chunks
     return true;
 }
 
+// Copies the cold experts of a joined wave that many rows use to the borrowed slots, and points `cold` at the copies. The
+// reads of the wave are complete, and stream_ runs the copies in front of the kernels of this wave and behind those of
+// the wave before, so all waves use the same slots. The bank slot stays taken until the wave is over, as without a copy.
+bool Ds41Tp4Runtime::tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int bank,
+                                   std::array<const uint8_t*, kNumRoutedExperts>& cold, std::string* err_out) {
+    std::array<int, kNumRoutedExperts> rows{};
+    for (int i = 0; i < tp2_join_.n_act; ++i) {
+        const auto at = static_cast<size_t>(i);
+        rows[static_cast<size_t>(tp2_join_.active_exp[at])] = tp2_join_.expert_offs[at + 1] - tp2_join_.expert_offs[at];
+    }
+    uint16_t eids[kNumRoutedExperts];
+    const int n = ds41::tp2_prefill_tma::plan_copies(cold_eids, rows, static_cast<int>(tp2_copy_refs_.size()), eids);
+    uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // every launch of the wave clears it again
+    for (int i = 0; i < n; ++i) {
+        uint8_t* const to = tp2_copy_refs_[static_cast<size_t>(i)];
+        if (!check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
+                            to, cold[eids[i]], static_cast<size_t>(tp2_pool_backing_.slot_bytes), d_pool_used,
+                            tp2_gpu_fault_dev_, sm_count_, stream_), "tp2 wave copy cold", err_out)) {
+            return false;
+        }
+        cold[eids[i]] = to;
+    }
+    return true;
+}
+
 // Uploads the tables of one wave. The event of the bank covers the last use of its pinned tables.
 bool Ds41Tp4Runtime::tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar,
                                    std::string* err_out) {
@@ -363,9 +388,11 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.num_work    = d_p16a_num_work_;
     w.work_cap    = p16a_work_cap_;
     // The kernels index the activations by pair. All pairs of one chunk have room, of the joined ones those of a launch.
+    // The address of pair 0 can lie in front of the buffer. It is a number here, and the kernels only use it with a pair.
     const size_t skip = c.joined ? static_cast<size_t>(c.expert_offs[static_cast<size_t>(ei_begin)]) * static_cast<size_t>(I_rank) : 0u;
-    w.inter_fp8   = d_moe_act_fp8_ - skip;
-    w.inter_scale = d_moe_act_sc_ - skip / 32u;
+    const auto back = [](uint8_t* p, size_t n) { return reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p) - n); };
+    w.inter_fp8   = back(d_moe_act_fp8_, skip);
+    w.inter_scale = back(d_moe_act_sc_, skip / 32u);
     w.joined      = c.joined;
     w.band        = d_moe_out_band_;
     w.ticket      = d_tp2_pf_ticket_ + tp2_ticket_words(c.first_row);
@@ -398,8 +425,9 @@ bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, co
     return false;
 }
 
-// Before the first prefill chunk that could take the path: can both ranks, with the same settings, for every chunk and
-// every layer from now on?
+// Before the first prefill chunk that could take the path: do both ranks, with the same settings, for every chunk and
+// every layer from now on? It decides how a layer uses the ring. A layer without room for its copies keeps to that, see
+// tp2_w2_has_room().
 bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
     namespace ow = ds41::tp2_one_w2;
     if (tp2_one_w2_ != OneW2::Unknown) return true;
@@ -451,7 +479,7 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
 }
 
 bool Ds41Tp4Runtime::tp2_one_w2_for(int rows) const noexcept {
-    return tp2_one_w2_ == OneW2::On && rows >= ds41::tp2_one_w2::env_min_rows() && rows <= cfg_.max_batch_tokens;
+    return tp2_one_w2_ == OneW2::On && tp_policy_.one_w2 && nvme_offload_active_ && rows >= ds41::tp2_one_w2::env_min_rows() && rows <= cfg_.max_batch_tokens;
 }
 
 ds41::tp2_one_w2::Stash Ds41Tp4Runtime::tp2_w2_stash(int rows) const noexcept {
@@ -459,6 +487,29 @@ ds41::tp2_one_w2::Stash Ds41Tp4Runtime::tp2_w2_stash(int rows) const noexcept {
     const auto part = ow::w2_part(nvme_spec().blob_offsets(), tp2_pool_backing_.blob_compact());
     return ow::plan_stash(reinterpret_cast<uint8_t*>(d_shared_out_), reinterpret_cast<uint8_t*>(d_sub_out_),
                           cfg_.max_batch_tokens, sp_stride(rows), part.stride);
+}
+
+// Can the W2 halves of all cold experts of the chunk be kept? A rank decides alone, from what is resident right now.
+bool Ds41Tp4Runtime::tp2_w2_has_room(int layer, const Tp2PrefillChunk& chunk) {
+    const auto resident = tp2_resident_mask(layer);
+    const auto cold = std::count_if(chunk.active_exp.begin(), chunk.active_exp.begin() + chunk.n_act,
+                                    [&](int32_t e) { return !resident[static_cast<size_t>(e)]; });
+    const int room = ds41::tp2_one_w2::room(weights_->rank(), tp2_w2_stash(chunk.M).capacity());
+    if (cold <= room) return true;
+    if (!std::exchange(tp2_w2_short_, true)) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d layer %d has %d cold experts and room for %d copies: its waves run W2 too\n",
+                     weights_->rank(), layer, static_cast<int>(cold), room);
+    }
+    return false;
+}
+
+// The waves have run W2 with the shared expert in `d_out`. The bands take the rows from d_shared_out_, because they write
+// this rank's half into `d_out` in another order.
+bool Ds41Tp4Runtime::tp2_w2_from_rows(const float* d_out, int rows, std::string* err_out) {
+    tp2_w2_layer_ = {};
+    tp2_w2_layer_.in_rows = true;
+    return check_cuda(cudaMemcpyAsync(d_shared_out_, d_out, static_cast<size_t>(rows) * kHiddenSize * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream_), "tp2 w2 rows", err_out);
 }
 
 // Behind W1/W3 of a wave and before its slots go back: where W2 finds the wave's cold experts `eids`.
@@ -781,6 +832,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             for (const uint16_t e : wave.active_cold_eids) {
                 cold[e] = cold_slot(bank, e);
             }
+            if (joined && !tp2_copy_refs_.empty() && !tp2_copy_cold(wave.active_cold_eids, bank, cold, err_out)) return false;
             if (!wl::build_wave_effective_ptrs(wave, nvme_spec().blob_offsets(), tp2_slot_table_host_->hot_slot_ptrs[layer],
                                                cold.data(), tables)) {
                 return fail("TP=2 wave sweep: an active expert has no slot");
@@ -1022,14 +1074,31 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_pf_tma_), 2u * sizeof(tma::WaveTable), cudaHostAllocDefault) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_tma_), 2u * sizeof(tma::WaveTable)) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_ticket_), ticket_bytes) == cudaSuccess;
-    if (ok && tma::join_from_env(weights_->world_size())) {
-        const size_t pairs = static_cast<size_t>(tp2_sweep_max_rows()) * kTopK, tab = tma::kJoinTabWords * sizeof(int32_t);
-        ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_join_tab_), tab, cudaHostAllocDefault) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_tab_), tab) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_expert_rows_), pairs * sizeof(int32_t)) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_rw_), pairs * sizeof(float)) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_slot_), pairs) == cudaSuccess;
-        tp2_join_on_ = ok;
+    if (!ok) return off("its tables could not be allocated");
+    tp2_join_on_ = tma::join_from_env(weights_->world_size()) && init_tp2_join();
+    return true;
+}
+
+// The kernels and tables of DS41_PREFILL_JOIN_CHUNKS. After a failure every chunk has its own launches, same bits.
+bool Ds41Tp4Runtime::init_tp2_join() {
+    const size_t pairs = static_cast<size_t>(tp2_sweep_max_rows()) * kTopK;
+    const size_t tab   = ds41::tp2_prefill_tma::kJoinTabWords * sizeof(int32_t);
+    if (init_tp2_join_kernels(nvme_spec().inter_per_rank) == cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_join_tab_), tab, cudaHostAllocDefault) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_tab_), tab) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_expert_rows_), pairs * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_rw_), pairs * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_slot_), pairs) == cudaSuccess) {
+        return true;
     }
-    return ok || off("its tables could not be allocated");
+    (void)cudaGetLastError();
+    const auto drop = [](auto*& p, auto free) { if (p) (void)free(p); p = nullptr; };
+    drop(h_tp2_join_tab_, cudaFreeHost);
+    drop(d_tp2_join_tab_, cudaFree);
+    drop(d_tp2_join_expert_rows_, cudaFree);
+    drop(d_tp2_join_pair_rw_, cudaFree);
+    drop(d_tp2_join_pair_slot_, cudaFree);
+    std::fprintf(stderr, "[ds41_tp2] rank=%d WARNING: DS41_PREFILL_JOIN_CHUNKS is off, its kernels or tables failed\n",
+                 weights_->rank());
+    return false;
 }

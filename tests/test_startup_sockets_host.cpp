@@ -302,11 +302,19 @@ void test_silent_stranger_is_dropped() {
 }
 
 void test_other_settings_fail_at_once() {
+    // The rank with other settings starts last. If it came first, rank 0 would close its ports while another rank
+    // still waits between two attempts, and that rank would give up only after its limit for connecting.
+    const auto last = [](const Mesh& m, int rank) {
+        if (m.rank_ == rank) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    };
     {
         Cluster c(3);
         const int base = free_base_port();
         const double sec = seconds_of([&] {
-            c.run([&](Mesh& m) { return connect_rank(m, base, m.rank_ == 2 ? 40 : 43); });
+            c.run([&](Mesh& m) {
+                last(m, 2);
+                return connect_rank(m, base, m.rank_ == 2 ? 40 : 43);
+            });
         });
         CHECK(!c.ok[0] && !c.ok[1] && !c.ok[2] && sec < 5.0);
     }
@@ -314,6 +322,7 @@ void test_other_settings_fail_at_once() {
         Cluster c(4);
         const int base = free_base_port();
         c.run([&](Mesh& m) {
+            last(m, 1);
             return connect_rank(m, base, 43, m.rank_ == 1 ? CtrlTransport::Sparknet : CtrlTransport::Roce);
         });
         CHECK(!c.ok[0] && !c.ok[1] && !c.ok[2] && !c.ok[3]);

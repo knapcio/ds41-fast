@@ -28,6 +28,8 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #define CHECK(c) do { ++checks; if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -148,6 +150,17 @@ static void test_cuts() {
     ds::LayerClock fast;
     for (int i = 0; i < 8; ++i) fast.note(60, true, 40, 40 * 117.0), fast.note(60, false, 40, 40 * 117.0);
     CHECK(stops(pass({60}, true), fast).empty());
+
+    // Cheap prompts, 2,048 rows with their experts in memory at a sixth of the usual time, do not make the next one run whole.
+    ds::LayerClock cheap;
+    for (int i = 0; i < 8; ++i) {
+        for (const bool tail : {false, true}) cheap.note(2048, tail, 10, 10 * ds::LayerClock::expected_ms(2048) / 6.0);
+    }
+    for (const int rows : {600, 2048, kChunk}) CHECK(stops(pass({rows}, true), cheap) == stops(pass({rows}, true), fresh));
+    // A slow drive does make the pieces shorter.
+    ds::LayerClock slow;
+    for (int i = 0; i < 8; ++i) slow.note(2048, false, 10, 20 * ds::LayerClock::expected_ms(2048));
+    CHECK(stops(pass({kChunk}, false), slow).size() > stops(pass({kChunk}, false), fresh).size());
 
     // Every piece keeps to the limit, or is one layer (two at the start, where L0 and L1 stay together).
     std::mt19937 rng(11);
@@ -426,7 +439,7 @@ private:
         }
         constexpr int kShort = 2048; // with NVMe offload (ds41_packed_short_prefill.hpp)
         ds41::PrefillOrder order{true};
-        order.one_group = sc_.share > 0;
+        order.one_group = true;
         const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, kShort, 16, &fair_, order);
         for (const auto& sl : plan) get(sl.request_id).wait_turns = 0;
         const bool image = std::any_of(plan.begin(), plan.end(), [&](const auto& sl) { return get(sl.request_id).whole; });
@@ -620,32 +633,118 @@ static Scenario queue_behind_answer(int ranks, int share) {
 }
 
 // Short prompts keep coming next to an answer: a new one, with a smaller id, for every one that is done. Each step runs one
-// group, and three steps that only decode follow it. The long prompt and the second short one get their turns all the same.
-static void test_queue() {
+// group, and three steps follow it that only decode or go on with a suspended prompt. Every prompt gets its turn
+// all the same. Without one_group the long one and the oldest short one never do.
+static void test_queue(bool one_group) {
     ds41::PrefillFairness fair;
     ds41::PrefillOrder order{true};
-    order.one_group = true;
+    order.one_group = one_group;
     std::vector<ds41::PrefillQueueItem> queue;
     uint64_t arrival = 0, id = 1000000;
     const auto add = [&](int tokens) { queue.push_back({--id, tokens, tokens, 0, 0, ++arrival, 0}); };
     add(40000), add(2000), add(2000);
-    const uint64_t oldest_long = queue[0].request_id, second = queue[2].request_id;
-    int long_turns = 0, second_at = -1;
+    const uint64_t oldest_long = queue[0].request_id, first = queue[1].request_id, second = queue[2].request_id;
+    int long_turns = 0, first_at = -1, second_at = -1;
     for (int turn = 0; turn < 40; ++turn) {
         const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, 2048, 16, &fair, order);
         const auto groups = ds41::group_prefill_slices(plan, kChunk, true, 1024, 2048);
         CHECK(!groups.empty() && groups[0].count == 1u); // too long for a batch
         const uint64_t ran = plan[groups[0].start_idx].request_id;
         if (ran == oldest_long) ++long_turns;
-        if (ran == second && second_at < 0) second_at = turn;
+        if (ran == first) first_at = turn;
+        if (ran == second) second_at = turn;
         if (ran != oldest_long) {
             queue.erase(std::find_if(queue.begin(), queue.end(), [&](const auto& q) { return q.request_id == ran; }));
             add(2000);
         }
         for (int held = 0; held < 3; ++held) CHECK(ds41::plan_interleaved_prefill({}, kChunk, 2048, 16, &fair, order).empty());
     }
-    CHECK(long_turns == 10); // one in four
-    CHECK(second_at == 1);
+    CHECK(long_turns == (one_group ? 10 : 0)); // one in four
+    CHECK(first_at == (one_group ? 0 : -1) && second_at == (one_group ? 1 : 0));
+}
+
+// Admission while a cancelled prompt still has its suspended chunk to finish: it needs its pages until then.
+struct ds41_engine_t {
+    struct Req { bool cancelled; int slot_id; std::vector<int> prompt; struct { uint64_t max_tokens; } params; };
+    struct Part { int first, rows; };
+    std::unordered_map<uint64_t, Req> reqs;
+    struct {
+        bool suspended = false;
+        std::vector<Part> parts;
+        std::vector<int32_t> slot_ids, positions;
+        bool active() const { return suspended; }
+    } slice;
+    bool kv_vmm_enabled = false;
+    struct { uint32_t world_size = 1; } cfg;
+};
+namespace ds41::runtime {
+struct Ds41KvPool {
+    int total = 0, used = 0;
+    std::map<std::pair<int, int>, int> len; // entries per slot and KV source
+    int slot_comp_len(int slot, int src) const {
+        const auto it = len.find({slot, src});
+        return it == len.end() ? 0 : it->second;
+    }
+    int total_pages() const { return total; }
+    int used_pages() const { return used; }
+};
+}
+#include "kv_budget_host.inc"
+
+static void test_budget() {
+    ds41_engine_t e;
+    const auto held = [&](uint32_t ranks, bool vmm) {
+        e.cfg.world_size = ranks;
+        e.kv_vmm_enabled = vmm;
+        ds41::KvAdmissionBudget b;
+        reserve_active_kv_budget_locked(&e, nullptr, b);
+        return b.tokens;
+    };
+    e.reqs[1] = {false, 0, std::vector<int>(4000), {96}};      // an answer
+    e.reqs[2] = {true, 1, std::vector<int>(40000), {500}};     // cancelled, in front of a layer with two chunks
+    CHECK(held(1, false) == 4096 && held(2, false) == 4096);   // not suspended: gone with the next step
+    e.slice.suspended = true;
+    e.slice.parts = {{0, 16384}, {16384, 3616}};
+    e.slice.slot_ids.assign(20000, 1);
+    e.slice.positions.resize(20000);
+    std::iota(e.slice.positions.begin(), e.slice.positions.end(), 0);
+    for (const uint32_t ranks : {1u, 2u}) CHECK(held(ranks, false) == 4096 + 20000 && held(ranks, true) == 4096 + 20000);
+    for (const uint32_t ranks : {3u, 4u}) CHECK(held(ranks, false) == 4096 && held(ranks, true) == 4096 + 20000); // as before
+    e.reqs[2].cancelled = false; // still wanted: its whole life counts, once
+    CHECK(held(1, false) == 4096 + 40500 && held(4, false) == 4096 + 40500);
+    e.reqs.erase(2);             // gone, but its chunk is not
+    CHECK(held(1, false) == 4096 + 20000);
+    e.reqs[3] = {false, 1, std::vector<int>(100), {10}}; // two prompts in one pass, the first slot belongs to a live request
+    e.slice.slot_ids.assign(20000, 2);
+    std::fill_n(e.slice.slot_ids.begin(), 16384, 1);
+    std::iota(e.slice.positions.begin() + 16384, e.slice.positions.end(), 0);
+    CHECK(held(2, false) == 4096 + 110 + 3616);
+
+    // A pool of 32K tokens. The answer has all of its 4,096 tokens, the cancelled prompt stopped behind its first KV source.
+    ds41::runtime::Ds41KvPool pool;
+    const auto pages = [](int end) { return ds41::kv_growth_pages(ds41::runtime::Ds41KvPool{}, -1, end); };
+    e.reqs = {{1, {false, 0, std::vector<int>(4000), {96}}}, {2, {true, 1, std::vector<int>(16384), {500}}}};
+    e.slice.parts = {{0, 16384}};
+    e.slice.slot_ids.assign(16384, 1);
+    e.slice.positions.resize(16384);
+    std::iota(e.slice.positions.begin(), e.slice.positions.end(), 0);
+    for (int src = 0; src < ds41::kNumKvSources; ++src) pool.len[{0, src}] = 4096 / ds41::kKvCompressRatios[src];
+    pool.len[{1, 0}] = 16384 / ds41::kKvCompressRatios[0];
+    pool.total = pages(32768);
+    pool.used = pages(4096) + ds41::kv_layout::kv_pages_for_entries(pool.len[{1, 0}]);
+    e.kv_vmm_enabled = false;
+    e.cfg.world_size = 1;
+    const auto admits = [&](int prompt, int answer) {
+        ds41::KvAdmissionBudget b;
+        reserve_active_kv_budget_locked(&e, &pool, b);
+        b.reserve(&pool, -1, prompt, answer);
+        return b.fits(&pool, 32768, 0);
+    };
+    CHECK(!admits(24448, 128)); // would leave no room for the rest of the suspended chunk
+    CHECK(admits(12000, 128));
+    e.slice.suspended = false;  // the chunk is done and its slot released
+    pool.used = pages(4096);
+    CHECK(admits(24448, 128));
 }
 
 static void test_alone() { // without a running answer nothing changes
@@ -745,7 +844,9 @@ int main(int argc, char** argv) {
     test_switch();
     test_meter();
     test_cuts();
-    test_queue();
+    test_queue(true);
+    test_queue(false);
+    test_budget();
     test_alone();
     test_model();
     test_load();

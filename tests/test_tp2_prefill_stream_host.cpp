@@ -1,5 +1,6 @@
 // The expert stream of a prefill (ds41_tp2_prefill_stream.hpp) around a drive and a GPU that finish whenever they like:
 // every wave gets the bytes of its experts and keeps them until it is done, and nothing can stall.
+#include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 
 #include <array>
@@ -343,6 +344,34 @@ void a_reset_takes_back_a_failed_read() {
     }
 }
 
+// DS41_TP2_IDLE_LOAD takes a whole piece at once. Every piece has to fit, also into the smallest stream there is.
+void an_idle_load_fits_into_every_stream() {
+    for (const bool thread : {false, true}) for (const uint32_t slots : {PrefillStream::kMinSlots, 6u, 8u, 20u}) {
+        Rig rig(slots, 17u, thread);
+        ds41::tp2_idle::IdleLoad load;
+        load.init(ds41::tp2_idle::kPerLayer, rig.stream.slot_count());
+        const std::array<bool, kNumExperts> one{true};
+        load.note_prompt(0u, one.data(), 10);
+        (void)load.wait_ms(1u, 0u);
+        CHECK(load.wait_ms(1u, 1000000000ULL) == 0u);
+        uint32_t next[3] = {};
+        while (load.layer() < 3u) {
+            const uint32_t layer = load.layer(), n = load.piece();
+            std::vector<uint16_t> need;
+            for (uint32_t i = 0u; i < n; ++i) need.push_back(static_cast<uint16_t>(3u * next[layer]++));
+            rig.stream.begin_layer(static_cast<int>(layer), need);
+            CHECK(rig.stream.next_wave(0u, {n, n}) == n);
+            for (const uint16_t e : need) CHECK(holds(rig.stream.slot_ref(static_cast<int>(layer), e), layer, e));
+            const uint64_t id = rig.stream.next_id();
+            CHECK(rig.stream.launched(id, 0u, n, {}, [] { return true; }));
+            rig.gpu_done.store(id);
+            CHECK(rig.stream.reset());
+            load.loaded(n);
+        }
+        for (const uint32_t n : next) CHECK(n == ds41::tp2_idle::kPerLayer);
+    }
+}
+
 // A read ahead that no layer takes fails after the last wave. The prefill has to see it before it ends.
 void a_failed_unused_read_fails_the_prefill() {
     for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
@@ -461,7 +490,17 @@ void waves_cover_every_expert() {
 }
 } // namespace
 
+// Larger banks read further ahead, in waves of the same size.
+static void large_banks_keep_the_wave_sizes() {
+    const auto is = [](int bank_slots, uint32_t full, uint32_t idle) {
+        const StreamWaveRule r = wl::stream_wave_rule(bank_slots);
+        return r.full == full && r.idle == idle;
+    };
+    CHECK(is(1, 1u, 1u) && is(24, 18u, 4u) && is(40, 30u, 8u) && is(80, 30u, 8u) && is(112, 30u, 8u));
+}
+
 int main() {
+    large_banks_keep_the_wave_sizes();
     waves_cover_every_expert();
     a_split_chunk_has_every_row_once();
     a_step_behind_the_reduce_scatter_takes_summed_rows_once();
@@ -471,6 +510,7 @@ int main() {
         a_small_wave_waits_for_the_work_in_front();
         a_failed_read_ends_the_sweep();
         a_reset_takes_back_a_failed_read();
+        an_idle_load_fits_into_every_stream();
         a_failed_unused_read_fails_the_prefill();
         the_end_of_a_prefill_waits_for_the_drive_only();
         a_dropped_guess_stops_reading();

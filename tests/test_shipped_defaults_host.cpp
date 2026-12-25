@@ -37,7 +37,6 @@
 #include "ds41_dspark_head_g16.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
-#include "ds41_attn_shard_load.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_first_token.hpp"
 #include "ds41_early_work.hpp"
@@ -303,9 +302,6 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_EMBED", "0", kOptIn, [] {
              return b(ds41::embed_offload::decide(4, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
          }},
-        {"DS41_SHARD_ATTN_DECODER", "0", kOptIn, [] {
-             return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
-         }},
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
         {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
         {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
@@ -442,6 +438,9 @@ std::vector<Row> table() {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
         {"DS41_TP2_IDLE_LOAD", "0", kOptIn, [] {
              return n(static_cast<int>(ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), 1))); }},
+        {"DS41_TP2_HOLD_MIB", "1024", kValue, {}, "include/ds41_tp4_runtime.hpp", "inline constexpr uint32_t kDefaultHoldMiB               = 1024u;"},
+        {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 8
+         "inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;"},
         {"DS41_TP2_DECODE_STREAM", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = true;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
@@ -455,10 +454,10 @@ std::vector<Row> table() {
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
          }},
         {"DS41_TP2_EVICTION", "corouted", kValue, [] {
-             // One node. Two nodes: lfu.
+             // The same on two nodes.
              ds41::tp2::EvictionPolicy p{}, p2{};
              const bool ok = ds41::tp2::parse_eviction_policy(nullptr, 1, p) && ds41::tp2::parse_eviction_policy(nullptr, 2, p2) &&
-                             p2 == ds41::tp2::EvictionPolicy::DecayingLfu;
+                             p2 == ds41::tp2::EvictionPolicy::CoRouted;
              return std::string(ok ? ds41::tp2::eviction_policy_name(p) : "other");
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
@@ -478,6 +477,7 @@ std::vector<Row> table() {
              using ds41::tp2_prefill_tma::join_from_env;
              return b(join_from_env(1) && !join_from_env(2));
          }},
+        {"DS41_PREFILL_COPY_COLD", "0", kOptIn, [] { return n(ds41::tp1_lm::copy_slots_from_env(1)); }},
         {"DS41_TP1_LAYER_MAJOR_TAIL", "1", kOn, [] {
              // On at one node only.
              using ds41::tp1_lm::short_tail_from_env;
@@ -495,6 +495,7 @@ std::vector<Row> table() {
             return percent_from_env(2) == 0 && percent_from_env(4) == 0 ? n(percent_from_env(1)) : std::string("other"); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
+        {"DS41_TEST_ONE_W2_ROOM", "0", kTest, {}, "include/ds41_tp2_one_w2.hpp", "std::getenv(\"DS41_TEST_ONE_W2_ROOM\")"},
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},
         {"DS41_TEST_IDLE_LOAD_FAULT", "0", kTest, {}, "src/runtime/26d_tp2_idle_load.cuh", "std::getenv(\"DS41_TEST_IDLE_LOAD_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},

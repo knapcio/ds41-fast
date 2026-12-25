@@ -1919,7 +1919,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
-    const int ced_tail_mask = ds41::ced_tail::mask_from_env(weights_->world_size());
+    const int ced_tail_mask = ds41::ced_tail::mask_from_env(weights_->world_size(), share_part_ != nullptr);
     const bool single_slot_contig = (M == 1) || contiguous_single_slot;
     const bool ced_active =
         ced_env_on &&

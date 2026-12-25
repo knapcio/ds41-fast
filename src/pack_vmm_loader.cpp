@@ -470,7 +470,6 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         uint64_t tmp_skipped_bytes = 0u;
         uint64_t tmp_skipped_verified = 0u;
         uint64_t tmp_external_bytes = 0u;
-        uint64_t tmp_cut_bytes = 0u;
 
         // Auto-enable Vision NVMe offload on NVMe-offload worlds (W <= 2) split packs
         // (unless explicitly disabled via DS41_TP2_VISION_OFFLOAD=0). Reclaims ~926 MiB ViT
@@ -507,26 +506,10 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             tmp_external_bytes += tmp_entries[i].data_nbytes;
         }
 
-        // Tensors of which this rank keeps only one block.
-        std::vector<TensorBlock> blocks;
-        for (size_t i = 0; opts.block_of && i < tmp_entries.size(); ++i) {
-            const auto& e = tmp_entries[i];
-            if (external[i] != 0u || is_section_skipped(e.section, effective_skip_mask)) continue;
-            const TensorBlock b = opts.block_of(e, static_cast<int>(tmp_hdr.rank), static_cast<int>(tmp_hdr.world_size));
-            if (!b.set()) continue;
-            const uint64_t cols = e.ndim == 2u ? e.shape[1] : 1u;
-            if (e.dtype == DTYPE_SCALE_HYB || e.ndim < 1u || e.ndim > 2u || b.cols == 0u ||
-                b.row > e.shape[0] || b.rows > e.shape[0] - b.row || b.col > cols || b.cols > cols - b.col) {
-                return false;
-            }
-            if (blocks.empty()) blocks.resize(tmp_entries.size());
-            blocks[i] = b;
-        }
-
         // ====================================================================
         // Path A (nothing skipped): 100% untouched TP=4 / TP=3 path
         // ====================================================================
-        if (effective_skip_mask == 0u && !any_external && blocks.empty()) {
+        if (effective_skip_mask == 0u && !any_external) {
 #if defined(DS41_CUDA_MALLOC_SLAB)
             // On Blackwell GB10, cudaMalloc achieves 250 GB/s cold DRAM & 1536 GB/s L2-hot vs
             // posix_memalign HMM's 158 GB/s cold & 295 GB/s L2-hot (5.2x L2 penalty!).
@@ -777,7 +760,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             }
         } else {
             // ================================================================
-            // Path B (a section or an external tensor is skipped, or a tensor is cut): Split-Section Streaming
+            // Path B (a section or an external tensor is skipped): Split-Section Streaming
             //   - Loads ONLY non-skipped tensors into compact 64 KiB-aligned slab_
             //   - Streams skipped sections (e.g. SEC_MOE_EXPERTS) through bounded
             //     O_DIRECT bounce buffer to verify SHA-256 at boot (fail-closed!)
@@ -799,22 +782,11 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 return a < b;
             });
 
-            const auto padded_bytes = [](uint64_t n) noexcept { return n + (kPackAlign - n % kPackAlign) % kPackAlign; };
-            const auto block_bytes = [&](size_t idx) noexcept {
-                return blocks[idx].rows * blocks[idx].cols * dtype_elem_bytes(tmp_entries[idx].dtype);
-            };
             size_t cur_slab_off = 0u;
             for (size_t idx : order) {
                 const auto& e = tmp_entries[idx];
                 if (is_skipped(idx)) {
                     tmp_skipped_bytes += e.data_nbytes;
-                    continue;
-                }
-                if (!blocks.empty() && blocks[idx].set()) {
-                    const uint64_t kept = padded_bytes(block_bytes(idx));
-                    tmp_slab_offsets[idx] = cur_slab_off;
-                    cur_slab_off += static_cast<size_t>(kept);
-                    tmp_cut_bytes += padded_bytes(e.data_nbytes) - kept;
                     continue;
                 }
                 if (e.data_nbytes == 0u) {
@@ -881,22 +853,12 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 if (!bounce.alloc(kPackAlign, std::min(kBounce, tmp_payload))) return false;
             }
             auto* bptr = static_cast<uint8_t*>(bounce.ptr);
-            ScopedAlignedMem cut_buf;
-            if (!blocks.empty() && !cut_buf.alloc(kPackAlign, std::min(kBounce, tmp_payload))) return false;
-
-            // Bytes [at, at + n) of a loaded tensor, n <= kBounce, go to their place in the slab.
-            auto place = [&](size_t idx, uint64_t at, const uint8_t* src, size_t n) -> bool {
-                if (blocks.empty() || !blocks[idx].set()) return copy_to_slab(tmp_slab_offsets[idx] + static_cast<size_t>(at), src, n);
-                const auto& e = tmp_entries[idx];
-                auto* packed = static_cast<uint8_t*>(cut_buf.ptr);
-                const auto r = copy_block_part(blocks[idx], e.ndim == 2u ? e.shape[1] : 1u, dtype_elem_bytes(e.dtype), at, src, n, packed);
-                return copy_to_slab(tmp_slab_offsets[idx] + static_cast<size_t>(r.off), packed, static_cast<size_t>(r.n));
-            };
 
             struct PartialTensor {
                 size_t idx = 0;
                 uint64_t rel_off = 0;
                 uint64_t end_rel = 0;
+                size_t slab_off = 0;
                 bool skipped = false;
                 bool verify = false;
                 bool is_hyb = false;
@@ -951,7 +913,8 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     const uint64_t take_hi = std::min(pt.end_rel, win_hi);
                     const size_t nbytes = static_cast<size_t>(take_hi - win_lo);
                     if (!pt.skipped) {
-                        if (!place(pt.idx, win_lo - pt.rel_off, bptr, nbytes)) return false;
+                        const size_t dst_off = pt.slab_off + static_cast<size_t>(win_lo - pt.rel_off);
+                        if (!copy_to_slab(dst_off, bptr, nbytes)) return false;
                     } else if (external[pt.idx] != 0u &&
                                !opts.external_sink->absorb(e, win_lo - pt.rel_off, bptr, nbytes)) {
                         return false;
@@ -1002,7 +965,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     if (rel_end <= win_hi) {
                         if (!sk && e.data_nbytes > 0u) {
                             const uint8_t* src = bptr + static_cast<size_t>(rel_off - win_lo);
-                            if (!place(idx, 0u, src, static_cast<size_t>(e.data_nbytes))) {
+                            if (!copy_to_slab(tmp_slab_offsets[idx], src, static_cast<size_t>(e.data_nbytes))) {
                                 return false;
                             }
                         }
@@ -1014,12 +977,13 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                         const size_t first_n = static_cast<size_t>(win_hi - rel_off);
                         const uint8_t* src = bptr + static_cast<size_t>(rel_off - win_lo);
                         if (!sk) {
-                            if (!place(idx, 0u, src, first_n)) return false;
+                            if (!copy_to_slab(tmp_slab_offsets[idx], src, first_n)) return false;
                         }
                         PartialTensor pt;
                         pt.idx = idx;
                         pt.rel_off = rel_off;
                         pt.end_rel = rel_end;
+                        pt.slab_off = tmp_slab_offsets[idx];
                         pt.skipped = sk;
                         pt.verify = vf;
                         pt.is_hyb = (e.dtype == DTYPE_SCALE_HYB);
@@ -1093,15 +1057,6 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 }
             }
 
-            // Everything is verified. From here on a cut tensor has the shape of its block.
-            for (size_t i = 0; i < blocks.size(); ++i) {
-                if (!blocks[i].set()) continue;
-                auto& e = tmp_entries[i];
-                e.data_nbytes = e.logical_nbytes = block_bytes(i);
-                e.shape[0] = blocks[i].rows;
-                if (e.ndim == 2u) e.shape[1] = blocks[i].cols;
-            }
-
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
             (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
@@ -1130,7 +1085,6 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         }
         hdr_ = tmp_hdr;
         entries_ = std::move(tmp_entries);
-        blocks_ = std::move(blocks);
         slab_offsets_ = std::move(tmp_slab_offsets);
         name_map_ = std::move(tmp_map);
         slab_ = committed_slab;
@@ -1139,7 +1093,6 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         skip_section_mask_ = effective_skip_mask;
         skipped_payload_bytes_ = tmp_skipped_bytes;
         external_payload_bytes_ = tmp_external_bytes;
-        cut_payload_bytes_ = tmp_cut_bytes;
         skipped_verified_tensors_ = tmp_skipped_verified;
         loaded_path_ = path;
 
@@ -1162,12 +1115,6 @@ bool PackVmmLoader::is_tensor_skipped(const TensorEntry* e) const {
     if (!e) return false;
     if (is_section_skipped(e->section, skip_section_mask_)) return true;
     return external_payload_bytes_ != 0u && !tensor_data(e);
-}
-
-const TensorBlock* PackVmmLoader::block_of(const TensorEntry* e) const {
-    if (blocks_.empty() || !e || e < entries_.data() || e >= entries_.data() + entries_.size()) return nullptr;
-    const auto& b = blocks_[static_cast<size_t>(e - entries_.data())];
-    return b.set() ? &b : nullptr;
 }
 
 const uint8_t* PackVmmLoader::tensor_data(const TensorEntry* e) const {

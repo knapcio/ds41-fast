@@ -1675,27 +1675,88 @@ inline bool passes_beside_answers(const ds41_engine_t* engine) {
            !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
 }
 
+// Does a step count the running answers before it picks prefill? If not, no rule for prefill depends on them. One rank
+// counts them only for DS41_DECODE_SHARE.
+inline bool step_counts_answers(const ds41_engine_t* engine) {
+    const auto& slice = engine->slice;
+    return (slice.cfg.enabled && engine->cluster.is_active()) || slice.cfg.force_mask != 0u || slice.active() ||
+           (slice.share.on() && slice.cfg.force_mask == 0u) ||
+           (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
+}
+
+// Prompts up to 2,048 tokens go together in one batch if the experts are on the drive (DS41_PACKED_SHORT_PREFILL).
+inline bool packed_short_prefill(const ds41_engine_t* engine) {
+    return engine->slice.cfg.packed_short.enabled &&
+           (nvme_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
+}
+inline int32_t short_prompt_rows(const ds41_engine_t* engine) {
+    const int32_t rows = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
+    return packed_short_prefill(engine) ? std::max<int32_t>(rows, engine->slice.cfg.packed_short.max_prompt_tokens) : rows;
+}
+
+// DS41_PREFILL_EVEN_ROWS for a prompt without images.
+inline int32_t text_even_rows(const ds41_engine_t* engine) {
+    return nvme_offload_active_locked(engine) ? engine->prefill_even_rows : 0;
+}
+
+// Do the rows [lo, hi) of this prompt run as a vision chunk? After a reused prefix (DS41_PREFIX_XMODAL) also if the cold
+// chunk of these rows holds an image that is already in the prefix.
+inline bool is_vision_chunk(const ds41_engine_t* engine, const ActiveReq& q, int32_t lo, int32_t hi) noexcept {
+    if (!engine->vision_enabled) return false;
+    if (q.has_vision && !q.vis_positions.empty()) {
+        const auto it = std::lower_bound(q.vis_positions.begin(), q.vis_positions.end(), static_cast<uint32_t>(lo));
+        if (it != q.vis_positions.end() && *it < static_cast<uint32_t>(hi)) return true;
+    }
+    return engine->prefix_xmodal_enabled &&
+           ds41::prefix_image::chunk_vision_class(q.images, lo, hi, engine->max_prefill_chunk, q.prefix_reused > 0);
+}
+
+// DS41_PREFILL_SHARED: do prompts share passes, is this one in the prefill queue, and can its next chunk take part?
+inline bool prompts_share_passes(const ds41_engine_t* engine) {
+    return engine->use_tp4_runtime && engine->tp4_runtime.shared_prefill_max_parts() >= 2 && engine->slice.cfg.force_mask == 0u &&
+           !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
+}
+inline bool waits_for_prefill(const ActiveReq& q) noexcept {
+    return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
+           q.prefill_done < static_cast<int32_t>(q.prompt.size());
+}
+inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noexcept {
+    const int32_t end = std::min(static_cast<int32_t>(q.prompt.size()), q.prefill_done + engine->max_prefill_chunk);
+    return waits_for_prefill(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 && q.split_key == 0ULL &&
+           !is_vision_chunk(engine, q, q.prefill_done, end);
+}
+
 // Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
 // shares with nothing, so such requests do not count.
 inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
     ds41::reuse_cost::Passes p{};
     if (!engine->use_tp4_runtime || !engine->prefix_pass_cost_enabled || engine->tp4_runtime.glp_loaded_active()) return p;
     p.chunk = engine->max_prefill_chunk;
-    p.prompts = engine->tp4_runtime.shared_prefill_max_parts();
+    p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
+    p.short_rows = short_prompt_rows(engine);
+    p.even_rows = text_even_rows(engine);
     p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
     const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
     p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
-    const bool beside_answers = passes_beside_answers(engine);
+    const bool beside_answers = !step_counts_answers(engine) || passes_beside_answers(engine);
     for (const auto& [id, q] : engine->reqs) {
         if (q.cancelled || q.faulted()) continue;
         const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
         if (left <= 0 && !beside_answers) p.own = 0; // then the chunks of one prompt go one by one
-        if (left >= ds41::shared_prefill::kMinRows && !q.inflight_hold.active() && q.resume_first_chunk == 0 && !q.micro_cont &&
-            !q.has_vision && !q.grammar.active() && !ds41::prefix_split::is_internal(id) && engine->slice.suspended_part(id) == nullptr) {
-            ++p.waiting;
+        if (waits_for_prefill(q) && engine->slice.suspended_part(id) == nullptr) {
+            p.note_waiting(static_cast<int>(q.prompt.size()), left, can_share_pass(engine, q));
         }
     }
     return p;
+}
+
+// Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
+inline bool reuse_pays(uint64_t request_id, int32_t P, const char* what, int32_t start, int32_t first_chunk,
+                       const ds41::reuse_cost::Passes& passes) {
+    if (ds41::reuse_cost::pays(P, start, first_chunk, passes)) return true;
+    std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
+                 static_cast<unsigned long long>(request_id), P, what, start, passes.waiting);
+    return false;
 }
 
 // Every running request as a donor candidate, oldest admission first.
@@ -1786,6 +1847,11 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     });
     if (c.action == pr::InflightAction::kAttach &&
         !donor_history_matches_locked(engine, c.slot_id, r.prompt.data(), c.plan.keep_len)) {
+        c = pr::InflightChoice{};
+    }
+    // The leader may have left without the prefix that made the wait worth it.
+    if (c.action != pr::InflightAction::kNone && !r.has_vision && r.images.empty() &&
+        !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk, expert_passes_locked(engine))) {
         c = pr::InflightChoice{};
     }
     return c;
@@ -2315,26 +2381,19 @@ inline bool enforce_parked_limits_locked(ds41_engine_t* engine, int32_t keep_slo
 // DS41_KV_VMM: Fail-Stop Coordinated Grow / Shrink / Probe + Active Budget
 // ============================================================================
 
-// Reserve remaining declared lifetime for every active request.
-// When DS41_KV_VMM=1, ALSO reserve any cancelled request that owns a currently suspended
-// prefill slice (which still completes its current chunk and writes KV through chunk end).
-// When DS41_KV_VMM=0, preserves exact v0.8.0 disabled-mode admission parity!
+// Reserve remaining declared lifetime for every active request, and for a cancelled one that owns a suspended prefill slice
+// the rows up to its last chunk there: that chunk still writes its KV, and the slot may be parked afterwards. Three and four
+// nodes count the cancelled one only with DS41_KV_VMM=1, as they always did.
 inline void reserve_active_kv_budget_locked(
     const ds41_engine_t* engine,
     const ds41::runtime::Ds41KvPool* pool,
     ds41::KvAdmissionBudget& b
 ) noexcept {
-    if (!engine->kv_vmm_enabled) {
-        for (const auto& [_, q] : engine->reqs) {
-            if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
-        }
-        return;
-    }
     for (const auto& [_, q] : engine->reqs) {
         if (!q.cancelled) b.reserve(pool, q.slot_id, q.prompt.size(), q.params.max_tokens);
     }
     const auto& s = engine->slice;
-    if (!s.active()) return;
+    if (!s.active() || (!engine->kv_vmm_enabled && engine->cfg.world_size > 2u)) return;
     for (const auto& p : s.parts) {
         const size_t first = static_cast<size_t>(p.first), behind = first + static_cast<size_t>(p.rows);
         const int32_t slot = s.slot_ids[first];
@@ -2424,10 +2483,11 @@ inline bool kv_vmm_apply_sync_locked(
     }
 
     if (cmd.op == kKvVmmOpGrow) {
+        const auto grow_t0 = std::chrono::steady_clock::now();
         auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
             if (!pool) return ds41::kv_vmm::MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st);
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st, grow_t0 + std::chrono::milliseconds(ds41::kv_vmm::kGrowBudgetMs));
             } catch (...) {
                 return ds41::kv_vmm::MapResult::kFatal;
             }
@@ -2455,22 +2515,23 @@ inline bool kv_vmm_apply_sync_locked(
             engine->cluster.note_collective_sync();
             engine->kv_vmm_worker_pressure = worker_press;
         }
+        const double grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grow_t0).count();
         size_t post_avail = 0u;
         (void)read_proc_memavailable_mib(post_avail);
         if (outcome == ds41::kv_vmm::GrowVoteOutcome::kCommitted) {
             if (committed_out) *committed_out = true;
             std::fprintf(stderr,
-                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB)\n",
+                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB, %.0f ms)\n",
                 engine->cfg.rank, cmd.tx_id, slabs.size(),
                 pool->vmm_state().mapped_slabs(), pool->vmm_state().num_slabs(),
                 static_cast<double>(pool->vmm_state().physical_mapped_bytes()) / 1048576.0,
                 static_cast<double>(pool->vmm_state().reserved_va_bytes()) / 1048576.0,
-                post_avail);
+                post_avail, grow_ms);
         } else {
             std::fprintf(stderr,
-                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (MemAvailable=%zu MiB, floor=%llu MiB; all ranks rolled back)\n",
+                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (MemAvailable=%zu MiB, floor=%llu MiB, %.0f ms; all ranks rolled back)\n",
                 engine->cfg.rank, cmd.tx_id, slabs.size(), post_avail,
-                static_cast<unsigned long long>(eff_floor_mib));
+                static_cast<unsigned long long>(eff_floor_mib), grow_ms);
         }
         return true;
     }
@@ -2566,33 +2627,44 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     auto& slabs = engine->kv_vmm_scratch_slabs;
 
+    ds41::kv_vmm::SlowGrows slow_grows;
     auto try_grow_once = [&](int target_free, int headroom, bool& grew_out) -> bool {
         grew_out = false;
         pool.vmm_state().select_slabs_to_map(target_free, headroom, slabs);
-        if (slabs.empty()) return true;
-        WireKvVmmCmd cmd{};
-        cmd.op = kKvVmmOpGrow;
-        cmd.n_slabs = static_cast<uint32_t>(slabs.size());
-        cmd.tx_id = engine->alloc_kv_vmm_tx_id();
-        cmd.flags = 0u;
-        cmd.floor_mib = floor_mib;
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        if (engine->cluster.is_active() && engine->cfg.rank == 0) {
-            if (!engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
-                latch_kv_vmm_fatal_locked(engine, "grow broadcast failed");
+        while (!slabs.empty()) {
+            WireKvVmmCmd cmd{};
+            cmd.op = kKvVmmOpGrow;
+            cmd.n_slabs = static_cast<uint32_t>(slabs.size());
+            cmd.tx_id = engine->alloc_kv_vmm_tx_id();
+            cmd.flags = 0u;
+            cmd.floor_mib = floor_mib;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto deadline = t0 + std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+                if (!engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
+                    latch_kv_vmm_fatal_locked(engine, "grow broadcast failed");
+                    if (fatal_out) *fatal_out = true;
+                    return false;
+                }
+            }
+            bool committed = false;
+            if (!kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed, deadline)) {
                 if (fatal_out) *fatal_out = true;
                 return false;
             }
-        }
-        bool committed = false;
-        if (!kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed, deadline)) {
-            if (fatal_out) *fatal_out = true;
-            return false;
-        }
-        if (committed) {
-            engine->kv_vmm_last_grow = std::chrono::steady_clock::now();
-            grew_out = true;
+            const auto t1 = std::chrono::steady_clock::now();
+            if (committed) {
+                engine->kv_vmm_last_grow = t1;
+                slow_grows = {};
+                grew_out = true;
+                break;
+            }
+            // Refused for lack of time: every rank kept the pages it got, and the next try gets further. Rank 0 only
+            // knows its own pages, so a slow worker gets kMaxSlowGrows tries.
+            if (!ds41::kv_vmm::retry_slow_grow(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(), pool.vmm_held_pages(), slow_grows)) {
+                break;
+            }
         }
         return true;
     };

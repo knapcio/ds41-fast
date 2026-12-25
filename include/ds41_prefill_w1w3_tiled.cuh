@@ -1526,8 +1526,6 @@ inline bool init_prefill_w1w3_p24d_kernel_attributes() noexcept {
     reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true,  96, true>,  kSmem384t);
     reg(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, false, true>, kSmemWs);
     reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, false, true>,  kSmem384t);
-    reg(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, true, true>, kSmemWs);
-    reg(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true, true>,  kSmem384t);
     auto init_small = [&](auto rows) {
         constexpr int R = decltype(rows)::value;
         reg(rt_prefill_moe_w1w3_p24d_384t_kernel<true, R>, static_cast<int>(sizeof(Smem384<R>)));
@@ -1538,6 +1536,16 @@ inline bool init_prefill_w1w3_p24d_kernel_attributes() noexcept {
     init_small(std::integral_constant<int, 32>{});
     init_small(std::integral_constant<int, 64>{});
     return ok;
+}
+
+// The kernels of a joined launch. Only the expert offload of one and two ranks has them, so they do not count for the
+// readiness of the others above.
+inline cudaError_t init_prefill_w1w3_joined_kernel_attributes() noexcept {
+    const auto set = [](auto fn, size_t bytes) {
+        return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+    };
+    const cudaError_t err = set(rt_prefill_moe_w1w3_p24d_ws_kernel<false, false, true, true>, sizeof(SmemW1W3P24dWs));
+    return err != cudaSuccess ? err : set(rt_prefill_moe_w1w3_p24d_384t_kernel<false, 96, true, true>, sizeof(SmemW1W3P24d384t));
 }
 
 // `wave_blocks` > 0: the CSR is one expert wave of a chunk with at most this many work items, see EXPERT_WAVE.

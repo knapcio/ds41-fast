@@ -1,6 +1,7 @@
 // tests/bench_tp1_super_csr_gpu.cu - one CSR over the rows of four 16K chunks against one pass per chunk, width 2304.
-// Usage: bench_tp1_super_csr_gpu <routing file> [cold experts per wave]. A line of the file: name, 384 residency digits,
+// Usage: bench_tp1_super_csr_gpu <routing file> [cold experts per wave] [chunks] [least rows of a copied expert]. A line of the file: name, 384 residency digits,
 // 384 pair counts. The counts are the drawing weights of the routing.
+// With "reads" instead of a file: cold experts only, all with the same number of rows, in every kind of memory.
 #ifndef DS41_FIXTURE_INTER
 #define DS41_FIXTURE_INTER 2304
 #endif
@@ -24,7 +25,7 @@ namespace tma = ds41::tp2_prefill_tma;
 constexpr auto kRaw = ds41::tp::make_offload_blob_offsets(kI);
 constexpr size_t kSlot = kRaw.slot_bytes, kPacked = ds41::tp2::compact_slot_layout(kI).stride_bytes;
 constexpr int kSlots = 96, kSms = 48, kChunk = 16384, kPairCap = 98304;
-int g_chunks = 4;
+int g_chunks = 4, g_copy_rows = 1; // an expert with fewer rows in all chunks is not copied
 
 int slot_of(int e) { return (e * 37 + e / kSlots) % kSlots; }
 
@@ -138,7 +139,7 @@ struct Bench {
     int M;
     Buf<uint8_t> x, xs, inter, inter_sc;
     Buf<float> out, band;
-    Buf<uint32_t> ticket, ctr{4};
+    Buf<uint32_t> ticket, ctr{4}, used{2};
     Buf<w::P24dWorkItem> items{size_t(kCap)};
     Buf<int32_t> jobs{1};
     explicit Bench(const Slots& s, int rows)
@@ -170,7 +171,7 @@ struct Bench {
         l.tile_ei = dev(k, ei); l.tile_moff = dev(k, moff); l.num_tiles = dev(k, std::vector<int32_t>{int32_t(ei.size())});
         l.work_items = items.p; l.num_work = jobs.p; l.work_cap = kCap;
         l.inter_fp8 = inter.p - p0 * kI; l.inter_scale = inter_sc.p - p0 * kKBlks; l.band = band.p;
-        l.ticket = ticket.p + size_t(first) * tma::kW2Bands; l.w2_ctr = ctr.p; l.sm_count = kSms;
+        l.ticket = ticket.p + size_t(first) * tma::kW2Bands; l.w2_ctr = ctr.p; l.sm_count = kSms; l.one_fence = true;
         to.push_back(std::move(k));
     }
 
@@ -186,11 +187,11 @@ struct Bench {
         CHECK_CUDA(cudaEventCreate(&a)); CHECK_CUDA(cudaEventCreate(&b));
         CHECK_CUDA(cudaEventRecord(a));
         for (auto& k : v) {
-            for (auto& [to, from] : k.copies) CHECK_CUDA(cudaMemcpyAsync(to, from, kSlot, cudaMemcpyDeviceToDevice));
+            for (auto& [to, from] : k.copies) CHECK_CUDA(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(to, from, kSlot, used.p, used.p + 1, kSms, nullptr));
             if (what & 1) w13(k.l);
             if (what & 2) {
                 CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes()));
-                ds41::runtime::launch_tp2_wave_w2<true, false, kI>(k.l, k.l.out, tma::kW2Bands, nullptr);
+                ds41::runtime::launch_tp2_wave_w2<true, false, true, kI>(k.l, k.l.out, tma::kW2Bands, nullptr);
             }
         }
         CHECK_CUDA(cudaEventRecord(b)); CHECK_CUDA(cudaEventSynchronize(b)); CHECK_CUDA(cudaGetLastError());
@@ -220,7 +221,6 @@ std::vector<float> pair_weights(const Csr& c, const std::vector<int32_t>& act, i
     return f;
 }
 
-double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 
 void routing(Bench& b, const std::string& name, const std::array<bool, kE>& resident, const std::vector<double>& weights, int bank, bool check) {
     const int N = g_chunks, M = N * kChunk;
@@ -262,8 +262,12 @@ void routing(Bench& b, const std::string& name, const std::array<bool, kE>& resi
             int cold = 0;
             for (int e = lo; e < hi; ++e) {
                 if (resident[size_t(e)]) { bases[size_t(e)] = b.slots.ref(e, true); continue; }
-                bases[size_t(e)] = b.slots.cold(e, where, cold++);
-                if (where == W::kStaged && weights[size_t(e)] > 0.5) copies.push_back({const_cast<uint8_t*>(bases[size_t(e)]), b.slots.cold(e, W::kBank, 0)});
+                const auto it = std::lower_bound(act_all.begin(), act_all.end(), e);
+                const auto i  = size_t(it - act_all.begin());
+                const int  n  = it != act_all.end() && *it == e ? all.h_offs[i + 1] - all.h_offs[i] : 0;
+                const W from  = where == W::kStaged && n < g_copy_rows ? W::kBank : where;
+                bases[size_t(e)] = b.slots.cold(e, from, cold++);
+                if (from == W::kStaged) copies.push_back({const_cast<uint8_t*>(bases[size_t(e)]), b.slots.cold(e, W::kBank, 0)});
             }
             CHECK_TRUE(cold <= kStage, "stage slots");
             CHECK_TRUE(tma::fill_wave_table(bases.data(), b.slots.index, b.slots.maps, *host), "wave table");
@@ -308,17 +312,63 @@ void routing(Bench& b, const std::string& name, const std::array<bool, kE>& resi
         std::printf("   (ms, per chunk and merged)\n");
     }
 }
+// `experts` cold experts with exactly `rows` rows each, in waves of 24.
+void same_rows(Bench& b, int experts, int rows) {
+    Tokens tok(size_t(experts * rows / 6));
+    for (size_t t = 0; t < tok.size(); ++t) for (int k = 0; k < 6; ++k) tok[t][size_t(k)] = (int(t) * 6 + k) % experts;
+    for (auto& r : tok) std::sort(r.begin(), r.end());
+    const Csr c(tok);
+    CHECK_TRUE(c.active == experts && c.h_offs[1] == rows, "routing");
+    std::vector<int32_t> act(static_cast<size_t>(experts));
+    std::iota(act.begin(), act.end(), 0);
+    const auto w = pair_weights(c, act, 0);
+    Buf<float> rw(w.size());
+    rw.put(w.data());
+    using W = Slots::Where;
+    std::vector<std::unique_ptr<Buf<tma::WaveTable>>> tables;
+    std::vector<Launch> arms[4];
+    auto host = std::make_unique<tma::WaveTable>();
+    for (const W where : {W::kBank, W::kPaged, W::kDevice, W::kStaged}) {
+        auto& to = arms[where == W::kBank ? 0 : where == W::kPaged ? 1 : where == W::kDevice ? 2 : 3];
+        for (int lo = 0; lo < experts; lo += 24) {
+            const int n = std::min(24, experts - lo);
+            std::array<const uint8_t*, kE> bases{};
+            for (int i = 0; i < n; ++i) bases[size_t(lo + i)] = b.slots.cold(lo + i, where, i);
+            CHECK_TRUE(tma::fill_wave_table(bases.data(), b.slots.index, b.slots.maps, *host), "wave table");
+            tables.push_back(std::make_unique<Buf<tma::WaveTable>>(1));
+            tables.back()->put(host.get());
+            b.add(to, c, rw.p, 0, lo, n, tables.back()->p);
+            for (int i = 0; where == W::kStaged && i < n; ++i) to.back().copies.push_back({const_cast<uint8_t*>(bases[size_t(lo + i)]), b.slots.cold(lo + i, W::kBank, 0)});
+        }
+    }
+    const auto want = b.bits(arms[0]);
+    for (int i : {1, 2, 3}) CHECK_TRUE(b.bits(arms[i]) == want, "the output changes");
+    std::printf("%4d rows, %2d tiles of W1/W3 and %2d of W2:", rows, (rows + 95) / 96, (rows + 127) / 128);
+    for (int what : {1, 2, 3}) {
+        std::vector<double> t[4];
+        for (int i = 0; i < 10; ++i) for (auto& v : t) { const double ms = b.run(arms[&v - t], what); if (i) v.push_back(ms / experts * 1000); }
+        std::printf(" | %s pinned %5.0f huge pages %5.0f device %5.0f", what == 1 ? "W1/W3" : what == 2 ? "W2" : "both", median(t[0]), median(t[1]), median(t[2]));
+        if (what == 3) std::printf(" copied %5.0f (%+5.1f %%)", median(t[3]), (median(t[3]) / median(t[0]) - 1) * 100);
+    }
+    std::printf("   us per expert\n");
+}
 } // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     CHECK_TRUE(argc > 1, "routing file");
     if (argc > 3) g_chunks = std::atoi(argv[3]);
+    if (argc > 4) g_copy_rows = std::atoi(argv[4]);
     CHECK_CUDA(cudaSetDevice(0));
     CHECK_TRUE(w::init_prefill_w1w3_p24d_kernel_attributes(), "P24D shared memory");
     CHECK_CUDA(ds41::runtime::init_tp2_wave_w2(kI));
+    CHECK_CUDA(ds41::runtime::init_tp2_join_kernels(kI));
     const Slots slots;
     Bench b(slots, g_chunks * kChunk);
+    if (std::string(argv[1]) == "reads") {
+        for (const int rows : {8, 32, 64, 96, 128, 192, 256, 288, 384, 576, 768, 1024}) same_rows(b, 96, rows);
+        return 0;
+    }
     std::ifstream in(argv[1]);
     bool first = true;
     for (std::string line; std::getline(in, line);) {

@@ -65,6 +65,10 @@ namespace ds41::runtime::tp2_stage_a {
 inline constexpr uint32_t kDefaultAvgCap                = ds41::tp::NvmeOffloadSpec::for_world(2).default_avg_cap; // 267: ~69.5% residency (~93.9 GiB)
 inline constexpr uint32_t kDefaultPrefillBankSlots      = 16u;  // Stage A default (2 x 16 x 9 MiB = 288 MiB)
 inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // 2 x 8 x 9 MiB = 144 MiB (reclaims 144 MiB)
+// Two nodes: decode borrows the slots of both banks for its misses, and split_decode_row_limit() counts them. With 8 only
+// 13 rows fit, with 48 all rows that the smallest layer allows (234 experts: 39), which 8 and 16 chats need. The 720 MiB
+// more come out of the memory for experts, so this holds only with DS41_TP2_AVG_CAP=auto, and see large_banks_fit().
+inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;
 inline constexpr uint32_t kDefaultModeAStagingSlots     = 64u;  // 64 x 9 MiB = 576 MiB (covers M<=10 worst-case 60 misses: all C=1 + c1_opt_tree!)
 inline constexpr uint32_t kMinModeAStagingSlots         = 8u;   // Minimum Mode A staging ring (>= top-6 single-token miss)
 inline constexpr uint32_t kMaxModeAStagingSlots         = 96u;  // Maximum Mode A staging ring (864 MiB < 1 GiB)
@@ -82,6 +86,8 @@ inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 8704ULL;
 // Two nodes serve more requests at once. After many prompts of 300K tokens in parallel, rank 0 keeps about 0.9 GiB more in
 // host buffers than one node, and with 8704 the vision weights no longer fit, even on an idle server.
 inline constexpr uint64_t kTwoNodeAutoHeadroomMiB       = 9728ULL;
+// DS41_TP2_HOLD_MIB: free 2 MiB pages kept away from the experts at the start, for the buffers of the first requests.
+inline constexpr uint32_t kDefaultHoldMiB               = 1024u;
 inline constexpr uint64_t auto_headroom_mib(int world_size) noexcept {
     return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB;
 }
@@ -282,6 +288,14 @@ inline uint64_t plan_carveout_resident_bytes(
     return backed;
 }
 
+// Can this rank start with kTwoNodePrefillBankSlots? Both ranks have to say yes (tp2_ws::large_banks_agreed). A fixed
+// DS41_TP2_AVG_CAP was chosen for the smaller banks, and 720 MiB more could stop its start. With less than 48 GiB free
+// (a Spark has about 100 here) a layer keeps so few experts that they set the row limit, not the banks.
+inline constexpr uint64_t kLargeBanksMinAvailMiB = 48ULL * 1024ULL;
+inline constexpr bool large_banks_fit(int world_size, bool mode_a, bool auto_cap, uint64_t avail_mib) noexcept {
+    return world_size == 2 && mode_a && auto_cap && avail_mib >= kLargeBanksMinAvailMiB;
+}
+
 // A prefill bank is one registered slab, so it holds at most the slab split of its stride: 112 slots at 9 MiB, 56 at
 // 18 MiB. The split of a compact stride is the same or larger by a slot or two.
 inline uint32_t resolve_tp2_prefill_bank_slots(
@@ -474,6 +488,19 @@ inline bool check_tp2_mem_budget(
                    "; set DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) + " on ALL ranks)";
     }
     return false;
+}
+
+// How much of `wanted_bytes` can be held while the experts get their memory without going below the RAM floor.
+inline uint64_t hold_bytes_above_floor(
+    uint64_t avail_mib,
+    uint64_t min_free_ram_mib,
+    uint64_t resident_bytes,
+    uint64_t carveout_backed_bytes,
+    uint64_t wanted_bytes
+) noexcept {
+    const uint64_t taken_mib = std::max(min_free_ram_mib, kDefaultMinFreeRamFloorMiB) +
+                               ((resident_bytes - std::min(resident_bytes, carveout_backed_bytes)) >> 20) + 1ULL;
+    return avail_mib > taken_mib ? std::min(wanted_bytes, (avail_mib - taken_mib) << 20) : 0ULL;
 }
 
 inline uint64_t compute_expb_boot_meta_digest(const ds41::tp2::Ds41ExpbIndex& idx) noexcept {
@@ -691,7 +718,8 @@ inline constexpr uint32_t split_decode_row_limit(
     if (mode_a && max_cold > stage_slots) rows = std::min(rows, stage_slots / ds41::tp2::kTopK);
     return rows;
 }
-static_assert(split_decode_row_limit(234u, 64u, true, 64u + 16u) == 13u);
+static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kDefaultModeBPrefillBankSlots) == 13u);
+static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kTwoNodePrefillBankSlots) == 39u);
 
 // Shared canonical preload helper for Mode A (staging -> H2D copy) and Mode B (direct VMM):
 // reads initial resident experts (`disk_slot < cap[L]`) in deterministic lockstep order via
@@ -1106,8 +1134,6 @@ struct Fp8WeightView {
     int            scale_rows = 0;
     int            scale_cols = 0;
     uint64_t       scale_nbytes = 0u;
-    // Some columns of a wider matrix. The kernels stay those of the whole matrix, which gives the same bits.
-    bool           cut_cols = false;
 
     bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
 };
@@ -1727,8 +1753,15 @@ public:
     ds41::kv_vmm::MapResult vmm_map_slabs(
         const std::vector<int32_t>& slabs,
         uint64_t floor_mib,
-        cudaStream_t stream = nullptr
+        cudaStream_t stream = nullptr,
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max()
     );
+    // Takes 2 MiB pages at the start, before the expert slabs take the last free ones, and returns the bytes it got.
+    // Dropped, they stay in the driver, which serves the next requests from them. Without them the kernel compacts
+    // memory for every 2 MiB, 0.14 to 0.8 s each on a full node.
+    size_t vmm_hold_pages(size_t bytes) noexcept;
+    void vmm_drop_held_pages() noexcept;
+    size_t vmm_held_pages() const noexcept;
     bool vmm_validate_shrink_slabs(const std::vector<int32_t>& slabs) const noexcept;
     bool vmm_unmap_slabs(const std::vector<int32_t>& slabs, cudaStream_t stream = nullptr);
 
@@ -2371,6 +2404,8 @@ struct EngramRuntimeProvider {
     // The rows of both Engram layers for every chunk of such a pass, so that no layer waits for them. One rank only,
     // null when it is off. finish_prefetch ends it: before the memory behind d_raw goes to someone else.
     std::function<bool(const EngramSeriesChunk* chunks, int n)> start_prefetch_series;
+    // Bytes that the store leaves out of its buffers at startup, for chunks of this many rows. The expert slots get them.
+    std::function<size_t(int max_prefill_chunk)> startup_spare_bytes;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
@@ -5596,7 +5631,7 @@ private:
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);
-    bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, std::string* err_out);
+    bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks, std::string* err_out);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
@@ -5686,6 +5721,8 @@ private:
     bool tp2_join_chunks(const Tp2PrefillChunk* chunks, int n_chunks, int rows, const std::function<bool(int)>& bind_csr,
                          std::string* err_out);
     bool tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar, std::string* err_out);
+    bool tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int bank, std::array<const uint8_t*, kNumRoutedExperts>& cold,
+                       std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
                          bool cold, bool only, bool with_w2, std::string* err_out);
     // `one_w2`: the waves run W1/W3 only and leave the weights of W2 in d_tp2_pf_slot_ptrs_, for one chunk.
@@ -5697,6 +5734,8 @@ private:
     bool agree_tp2_one_w2(std::string* err_out);
     bool tp2_one_w2_for(int rows) const noexcept;
     ds41::tp2_one_w2::Stash tp2_w2_stash(int rows) const noexcept;
+    bool tp2_w2_has_room(int layer, const Tp2PrefillChunk& chunk);
+    bool tp2_w2_from_rows(const float* d_out, int rows, std::string* err_out);
     bool tp2_keep_w2(int layer, int rows, const std::vector<uint16_t>& eids, std::string* err_out);
     bool finish_tp2_one_w2(int layer, int rows, std::string* err_out);
     enum class OneW2 : uint8_t { Unknown, Off, On };
@@ -5708,8 +5747,11 @@ private:
         std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
         int                                       copies = 0;
         bool                                      cold = false; // the stream has read something for this layer
+        bool                                      in_rows = false; // the waves ran W2 too, the output is in d_shared_out_
     } tp2_w2_layer_;
+    bool  tp2_w2_short_ = false;  // a layer had no room, which the log tells once
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
+    bool init_tp2_join();
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
     int tp2_sweep_max_rows() const noexcept {
         return std::max({2, tp1_lm_subs_, share_max_parts_}) * cfg_.max_batch_tokens +
@@ -5944,6 +5986,11 @@ private:
     int32_t*         d_tp2_join_expert_rows_ = nullptr; // [tp2_sweep_max_rows() * 6]
     float*           d_tp2_join_pair_rw_     = nullptr;
     uint8_t*         d_tp2_join_pair_slot_   = nullptr;
+
+    // DS41_PREFILL_COPY_COLD: slots in device memory for the cold experts of a joined wave. The layer-major pass borrows
+    // them with its frames (Tp1LmOps::borrow) and gives them back with them, so the list is empty outside of that pass.
+    int                   tp2_copy_slots_ = 0;
+    std::vector<uint8_t*> tp2_copy_refs_;
 };
 
 // Lightweight debug/unit-test wrappers around the runtime's exact MXFP8 linear kernels

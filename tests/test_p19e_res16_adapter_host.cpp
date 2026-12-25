@@ -76,7 +76,7 @@ void test_size_budget_and_binary_roundtrip() {
     CHECK(u_per_rank == 1034240ULL, "TP4 U_rank shard must be exactly 1,034,240 B (1.034 MB/rank)");
 
     // 2. Write & load round-trip on small V=256, H=128
-    const std::string path = "/tmp/test_p19e_res16_roundtrip.bin";
+    const std::string path = "/tmp/test_p19e_res16_roundtrip_" + std::to_string(::getpid()) + ".bin";
     const auto orig = make_random_adapter(256, 128, 12345ULL, true);
     std::string err;
     CHECK(ds41::res16::write_res16_file(path, orig, &err), "write_res16_file should succeed");
@@ -108,7 +108,7 @@ void test_size_budget_and_binary_roundtrip() {
         f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     };
 
-    const std::string bad_path = "/tmp/test_p19e_res16_bad.bin";
+    const std::string bad_path = "/tmp/test_p19e_res16_bad_" + std::to_string(::getpid()) + ".bin";
     {
         auto b = raw; b[0] ^= 0x01u;
         write_raw(bad_path, b);
@@ -136,7 +136,7 @@ void test_tp4_sharding_parity() {
     constexpr int W = 4;
     constexpr int V_loc = V / W;
     constexpr int H = 128;
-    const std::string path = "/tmp/test_p19e_res16_tp4.bin";
+    const std::string path = "/tmp/test_p19e_res16_tp4_" + std::to_string(::getpid()) + ".bin";
     const auto full = make_random_adapter(V, H, 7777ULL, true);
     std::string err;
     CHECK(ds41::res16::write_res16_file(path, full, &err), "write tp4 test file");
@@ -216,7 +216,7 @@ void test_lambda_zero_identity_and_clamping() {
           "lambda=0 must be literal 0-ULP bit-identical (including -0.0f)");
 
     // 3. Defense-in-depth file clamp: even if raw file payload stores lambda=0.99f with valid checksum, loader clamps <= 0.25!
-    const std::string path = "/tmp/test_p19e_res16_clamp.bin";
+    const std::string path = "/tmp/test_p19e_res16_clamp_" + std::to_string(::getpid()) + ".bin";
     auto b = make_random_adapter(V, H, 888ULL, false);
     b.lambda[0] = 0.99f;
     b.lambda[1] = -2.0f;

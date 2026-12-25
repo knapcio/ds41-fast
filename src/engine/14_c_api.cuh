@@ -357,14 +357,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // Fail-closed: load O_DIRECT VMM pack & validate rank/world_size
             ds41::pack::PackLoadOptions load_opts{};
             if (embed_plan.offload) load_opts.external_sink = &eng->embed_cache;
-            // DS41_SHARD_ATTN_DECODER: two nodes leave the other node's heads of the decoder layers in the file.
-            const auto attn_plan = ds41::attn_shard_load::decide(
-                static_cast<int>(cfg->world_size), std::getenv("DS41_SHARD_ATTN_DECODER"),
-                ds41::attn_shard_load::dec_cqsp64_requested());
-            if (attn_plan.note) {
-                std::fprintf(stderr, "[ds41_engine] rank=%u %s: the attention stays whole\n", cfg->rank, attn_plan.note);
-            }
-            if (attn_plan.on) load_opts.block_of = &ds41::attn_shard_load::block_of;
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
@@ -376,10 +368,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     "[ds41_engine] rank=%u pack header mismatch (pack rank=%u world=%u, cfg rank=%u world=%u)\n",
                     cfg->rank, hdr.rank, hdr.world_size, cfg->rank, cfg->world_size);
                 return DS41_ERR_INVALID_ARG;
-            }
-            if (eng->vmm_loader.cut_payload_bytes() != 0u) {
-                std::fprintf(stderr, "[ds41_engine] rank=%u decoder attention: only the heads of this node, %.1f MiB less\n",
-                             cfg->rank, static_cast<double>(eng->vmm_loader.cut_payload_bytes()) / 1048576.0);
             }
             // When lazy Vision NVMe offload skipped SEC_VISION_VIT at boot (W <= 2),
             // attach an on-demand VisionNvmeOffloadManager to `eng` (0 MiB resident while idle).
@@ -406,9 +394,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             uint64_t h = 14695981039346656037ULL;
             const uint64_t num_tensors = static_cast<uint64_t>(eng->vmm_loader.num_tensors());
-            // What the loader leaves in the file counts too, so no setting invalidates the KV files on disk.
+            // An offloaded embed.weight counts, so the setting does not invalidate the KV files on disk.
             const uint64_t payload_bytes = static_cast<uint64_t>(eng->vmm_loader.payload_bytes()) +
-                                           eng->vmm_loader.external_payload_bytes() + eng->vmm_loader.cut_payload_bytes();
+                                           eng->vmm_loader.external_payload_bytes();
             h = fnv1a_update(h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
             h = fnv1a_update(h, &num_tensors, sizeof(num_tensors));
             h = fnv1a_update(h, &payload_bytes, sizeof(payload_bytes));
@@ -2623,15 +2611,11 @@ static ds41_status_t ds41_engine_submit_internal(
         // DS41_PREFIX_PASS_COST: a cached part that saves rows but costs another pass over the experts is left alone.
         const auto passes = prompt_len > 0 && !has_vision && img_marks.empty() ? expert_passes_locked(engine)
                                                                                 : ds41::reuse_cost::Passes{};
-        const auto reuse_pays = [&](const char* what, int32_t start, int32_t first_chunk) {
-            const int32_t P = static_cast<int32_t>(prompt_len);
-            if (ds41::reuse_cost::pays(P, start, first_chunk, passes)) return true;
-            std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
-                         static_cast<unsigned long long>(params->request_id), P, what, start, passes.waiting);
-            return false;
+        const auto pays = [&](const char* what, int32_t start, int32_t first_chunk) {
+            return reuse_pays(params->request_id, static_cast<int32_t>(prompt_len), what, start, first_chunk, passes);
         };
         if (park_match.found && !park_match.exact_full_prompt && !park_gate.micro &&
-            !reuse_pays("checkpoint", park_match.hit_len, park_gate.first_chunk)) {
+            !pays("checkpoint", park_match.hit_len, park_gate.first_chunk)) {
             park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
 
@@ -2691,7 +2675,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
 #endif
-            if (resume_plan.found && !reuse_pays("resume", resume_plan.replay_start, resume_plan.first_chunk)) {
+            if (resume_plan.found && !pays("resume", resume_plan.replay_start, resume_plan.first_chunk)) {
                 resume_plan = pr::Plan{};
                 resume_donor = -1;
                 resume_unsafe = false;
@@ -2745,7 +2729,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 inflight = pr::InflightChoice{};
             }
             if (inflight.action != pr::InflightAction::kNone &&
-                !reuse_pays("running prefix", inflight.plan.replay_start, inflight.plan.first_chunk)) {
+                !pays("running prefix", inflight.plan.replay_start, inflight.plan.first_chunk)) {
                 inflight = pr::InflightChoice{};
             }
         }

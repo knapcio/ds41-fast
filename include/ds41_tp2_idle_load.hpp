@@ -42,9 +42,11 @@ class IdleLoad {
 public:
     using Values = std::array<uint32_t, tp2::kNumExperts>;
 
-    void init(uint32_t per_layer) noexcept {
+    // `stream_slots`: a piece is read as a whole before any copy, so it has to fit into the stream.
+    void init(uint32_t per_layer, uint32_t stream_slots = kPiece) noexcept {
         *this = IdleLoad{};
         per_layer_ = per_layer;
+        piece_     = std::max(1u, std::min(kPiece, stream_slots));
     }
     bool     on() const noexcept { return per_layer_ > 0u; }
     uint32_t per_layer() const noexcept { return per_layer_; }
@@ -76,7 +78,7 @@ public:
 
     bool     done() const noexcept { return layer_ >= tp2::kNumLayers; }
     uint32_t layer() const noexcept { return layer_; }
-    uint32_t piece() const noexcept { return std::min(kPiece, left_); }
+    uint32_t piece() const noexcept { return std::min(piece_, left_); }
     uint32_t worst() const noexcept { return kWorstTimes * per_layer_; }
 
     // The current piece had `n` experts. Fewer than piece() means that the layer has no more.
@@ -91,6 +93,7 @@ private:
 
     std::array<Values, tp2::kNumLayers> values_{};
     uint32_t per_layer_ = 0u;
+    uint32_t piece_     = kPiece;
     uint32_t layer_     = tp2::kNumLayers;
     uint32_t left_      = 0u;
     uint64_t passes_    = 0ULL;

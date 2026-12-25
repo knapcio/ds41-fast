@@ -8,27 +8,27 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 ### Verified TP=1 Results (one NVIDIA DGX Spark, built-in defaults, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, GLP off)
 
-- **SparkModelBench (`--effort low`, suite `19827fe1b246`):** **SparkIndex 2.3 = `60.8`**
-  - **Quality:** `11/12` tasks passed; the other one ran into the time limit of 300 s (`15/15` decode gates).
-  - **Prompt NLL:** `1.29573` (short) / `0.55490` (32K), `0` non-finite.
-  - **2-hop needles (16K–128K):** `24/24` in `317 s`.
-  - **Decode (median):** `23.9` Code / `19.0` Prose / `44.7 tok/s` Structured.
-  - **Concurrency:** `15.2` (C=1) / `22.7` (C=2) / `28.9` (C=4) / `43.3 tok/s` (C=8).
-  - **Staggered C4:** `90.8 s` median wall, `4/4` full streams.
-  - **Cold prefill:** `1,828` (8K) / `3,945` (32K) / `4,357` (64K) / `4,488` (128K) / `4,413 tok/s` (256K).
-- **`sparkDash`:** `25.7 tok/s` (C=8); cold prefill `6,101` (32K) / `4,928 tok/s` (128K).
+- **`speedbench` quick (30 prompts, one stream, temperature 0):** `{{tp1.speedbench.geomean}} tok/s` geomean: `{{tp1.speedbench.code}}` Code / `{{tp1.speedbench.prose}}` Prose / `{{tp1.speedbench.structured}}` Structured / `{{tp1.speedbench.agentic}}` Agentic / `{{tp1.speedbench.longctx}}` Long context / `{{tp1.speedbench.multilingual}}` Multilingual; `{{tp1.speedbench.ttft_s}} s` median TTFT.
+- **`sparkDash`:** `{{tp1.sparkdash.c8}} tok/s` (C=8).
+  - **Cold prefill, tokens / TTFT:** `{{tp1.sparkdash.prefill_8k}}` (8K) / `{{tp1.sparkdash.prefill_32k}}` (32K) / `{{tp1.sparkdash.prefill_64k}}` (64K) / `{{tp1.sparkdash.prefill_128k}}` (128K) / `{{tp1.sparkdash.prefill_256k}} tok/s` (256K).
+  - **The same, net of `{{tp1.sparkdash.overhead_s}} s` for a very short prompt:** `{{tp1.sparkdash.net_32k}}` (32K) / `{{tp1.sparkdash.net_128k}} tok/s` (128K).
+- **SparkModelBench, quality part (`--effort low`, suite `19827fe1b246`):**
+  - **Quality:** `{{tp1.smb.quality}}/12` tasks passed{{tp1.smb.quality_note}}.
+  - **Prompt NLL:** `{{tp1.smb.nll}}` (short) / `{{tp1.smb.nll32}}` (32K), `0` non-finite.
+  - **2-hop needles (16K–128K):** `{{tp1.smb.needles}}/24` in `{{tp1.smb.needles_s}} s`.
+- The full SparkModelBench with the SparkIndex follows after the release.
 
 ### Verified TP=2 Results (two NVIDIA DGX Sparks, one 200G cable, built-in defaults, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, GLP off)
 
-- **SparkModelBench (`--effort low`, suite `19827fe1b246`):** **SparkIndex 2.3 = `73.4`**
-  - **Quality:** `11/12` tasks passed; the other one ran into the limit for output tokens (`15/15` decode gates).
-  - **Prompt NLL:** `1.29630` (short) / `0.55583` (32K), `0` non-finite.
-  - **2-hop needles (16K–128K):** `24/24` in `103 s`.
-  - **Decode (median):** `72.3` Code / `46.1` Prose / `104.6 tok/s` Structured.
-  - **Concurrency:** `50.1` (C=1) / `73.9` (C=2) / `98.6` (C=4) / `119.7 tok/s` (C=8).
-  - **Staggered C4:** `31.2 s` median wall, `4/4` full streams.
-  - **Cold prefill:** `5,314` (8K) / `7,450` (32K) / `7,962` (64K) / `8,054` (128K) / `7,950 tok/s` (256K).
-- **`sparkDash`:** `92.4 tok/s` (C=8); cold prefill `8,550` (32K) / `8,363 tok/s` (128K).
+- **`speedbench` quick (30 prompts, one stream, temperature 0):** `{{tp2.speedbench.geomean}} tok/s` geomean: `{{tp2.speedbench.code}}` Code / `{{tp2.speedbench.prose}}` Prose / `{{tp2.speedbench.structured}}` Structured / `{{tp2.speedbench.agentic}}` Agentic / `{{tp2.speedbench.longctx}}` Long context / `{{tp2.speedbench.multilingual}}` Multilingual; `{{tp2.speedbench.ttft_s}} s` median TTFT.
+- **`sparkDash`:** `{{tp2.sparkdash.c8}} tok/s` (C=8).
+  - **Cold prefill, tokens / TTFT:** `{{tp2.sparkdash.prefill_8k}}` (8K) / `{{tp2.sparkdash.prefill_32k}}` (32K) / `{{tp2.sparkdash.prefill_64k}}` (64K) / `{{tp2.sparkdash.prefill_128k}}` (128K) / `{{tp2.sparkdash.prefill_256k}} tok/s` (256K).
+  - **The same, net of `{{tp2.sparkdash.overhead_s}} s` for a very short prompt:** `{{tp2.sparkdash.net_32k}}` (32K) / `{{tp2.sparkdash.net_128k}} tok/s` (128K).
+- **SparkModelBench, quality part (`--effort low`, suite `19827fe1b246`):**
+  - **Quality:** `{{tp2.smb.quality}}/12` tasks passed{{tp2.smb.quality_note}}.
+  - **Prompt NLL:** `{{tp2.smb.nll}}` (short) / `{{tp2.smb.nll32}}` (32K), `0` non-finite.
+  - **2-hop needles (16K–128K):** `{{tp2.smb.needles}}/24` in `{{tp2.smb.needles_s}} s`.
+- The full SparkModelBench with the SparkIndex follows after the release.
 
 ### Highlights & Changes (v0.19.0)
 
@@ -37,12 +37,12 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot and leaves 8.5&nbsp;GiB on one Spark and 9.5&nbsp;GiB on two for the KV cache, buffers and images. The launcher gives the engine a memory floor 512&nbsp;MiB above `DS41_MIN_FREE_MIB`, so the KV cache stops growing before the memory watchdog acts. With two Sparks, both keep the same experts, and the start checks that.
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
-  - **Compact experts:** packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two, in RAM and on the SSD. The packer writes this form. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average 126 of the 384 experts per layer on one Spark and 268 on two. Same output bits.
+  - **Compact experts:** packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two, in RAM and on the SSD. The packer writes this form. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{tp1.start.experts_avg}} of the 384 experts per layer on one Spark and {{tp2.start.experts_avg}} on two. Same output bits.
   - **Experts in the prefill workspace (`DS41_TP2_WS_LOAN=1`):** the buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 261 on one Spark and 375 per Spark on two, with no more memory. A pass with 640 or more new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
-  - **Which expert leaves RAM (one Spark, `DS41_TP2_EVICTION=corouted`):** while the server runs, it learns which experts are used together and keeps those that go with the present text. With two Sparks it made no difference, so the default there is `lfu`, which removes the expert used least of late.
+  - **Which expert leaves RAM (one and two Sparks, `DS41_TP2_EVICTION=corouted`):** while the server runs, it learns which experts are used together and keeps those that go with the present text. `lfu` removes the expert used least of late. On two Sparks at 2,200&nbsp;MHz (temperature 0, five prompts of each kind, 300 generated tokens each) `corouted` decoded prose at 48.9 instead of 48.5&nbsp;tok/s, code at 61.8 instead of 61.0, and structured text at the same speed. The table below has one Spark.
   - **Early copies (one Spark, `DS41_TP2_EARLY_PROMOTE=1`):** the first two weight matrices of a missing expert are copied to their place in RAM while the GPU still waits for the third.
   - **Read-ahead for the next layer:** one Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`) and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there.
-  - None of these three settings changes the output. Averages of six prompts of each kind on one Spark at 2,200&nbsp;MHz, 300 generated tokens each. "Before" is `DS41_TP2_EVICTION=lfu`, `DS41_TP2_EARLY_PROMOTE=0` and `DS41_OFFLOAD_ROUTER_PRED_W2=0`:
+  - `corouted`, the early copies and the read-ahead do not change the output. Averages of six prompts of each kind on one Spark at 2,200&nbsp;MHz, 300 generated tokens each. "Before" is `DS41_TP2_EVICTION=lfu`, `DS41_TP2_EARLY_PROMOTE=0` and `DS41_OFFLOAD_ROUTER_PRED_W2=0`:
 
     | Prompts | Before | `corouted` | All three |
     | :--- | ---: | ---: | ---: |
@@ -85,7 +85,19 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
   A short last chunk of up to 2,541 tokens goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
 
-- **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`, on):** while prompts are being read, running answers get a third of the time, and prefill stops between two layers after about 5&nbsp;s. Before, one decode step ran after each piece of prefill, and in a load test with six clients the slowest chat answer took 316 to 493&nbsp;s. Same output bits, and nothing changes while no answer runs. So far only simulated for that load: slowest chat answer 422 to 355&nbsp;s, 300 tokens in 145 instead of 214&nbsp;s at worst, longest pause 46 to 6&nbsp;s, prompt throughput next to answers 33&nbsp;% lower. [Trade-off and other values](docs/tuning.md#answers-next-to-long-prompts-one-spark).
+- **One pass of the matrix kernels for several chunks (one Spark, `DS41_PREFILL_JOIN_CHUNKS=1`, on):** chunks that share their reads now also share the matrix kernels, so the GPU reads the weights of an expert once and not once per chunk. Same output bits. Whole requests with ordinary text on one Spark at 2,200&nbsp;MHz, "off" measured before and after "on":
+
+  | Prompt | Off | On |
+  | :--- | ---: | ---: |
+  | 34,956 tokens | 17.8&nbsp;s | 16.6&nbsp;s |
+  | 69,266 tokens | 31.8&nbsp;s | 29.9&nbsp;s |
+  | 123,898 tokens | 45.3&nbsp;s | 41.7&nbsp;s |
+
+- **No reuse of a cached prefix that costs time (one Spark, `DS41_PREFIX_PASS_COST=1`, on):** the first chunk behind a cached prefix cannot share its reads with other chunks. So a small reuse could take longer than a cold prefill: 16.9 instead of 13.4&nbsp;s for 20.9K tokens with 13.8K of them cached, and 46 instead of 14.6&nbsp;s for four prompts of 6K tokens at once (one Spark, 2,200&nbsp;MHz, without this setting). The engine now compares both, and computes the whole prompt if the reuse saves less than about a second. The usage then reports 0 cached tokens. Same output bits.
+
+- **Memory pages for later (one and two Sparks, `DS41_TP2_HOLD_MIB=1024`, on):** the GPU driver asks Linux for memory in pages of 2&nbsp;MiB. When free memory is cut into smaller pieces, Linux has to compact it first, and requests wait. The server now sets the pages it needs later aside while it starts. On one Spark with a forced shortage of such pages, the first image after a start took 6.7 instead of 57.8&nbsp;s (one run each). [Long pauses](docs/running.md#long-pauses) explains the signs.
+
+- **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`, on):** while prompts are being read, running answers get a third of the time, and prefill stops between two layers after about 5&nbsp;s. Before, one decode step ran after each piece of prefill. Same output bits, and nothing changes while no answer runs. Measured in a load test with six clients on one Spark at 2,200&nbsp;MHz, one run per setting: slowest chat answer {{tp1.share.on_chat_s}} instead of {{tp1.share.off_chat_s}}&nbsp;s, longest pause of an answer {{tp1.share.on_pause_s}} instead of {{tp1.share.off_pause_s}}&nbsp;s, slowest long prompt {{tp1.share.on_prompt_s}} instead of {{tp1.share.off_prompt_s}}&nbsp;s. A simulation of such a load, mean of 100 runs, not measured: slowest chat answer 355 instead of 422&nbsp;s, 300 tokens in 145 instead of 214&nbsp;s at worst, longest pause 6 instead of 46&nbsp;s, prompt throughput next to answers 33&nbsp;% lower. [Trade-off and other values](docs/tuning.md#answers-next-to-long-prompts-one-spark).
 
 - **Several long prompts at once (one Spark, `DS41_PREFILL_SHARED=4`, on):** up to four waiting prompts of more than 1,024 tokens go through the model together and share their reads from the SSD. Same output as one after the other. All prompts of a group get their first token together. One run each at 2,200&nbsp;MHz:
 
@@ -125,7 +137,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 - **Start of the cluster (two to four Sparks, found and reported by Christopher Owen / `@christopherowen`):**
   - A foreign or silent connection to a port of `DS41_PEERS` no longer blocks or breaks the start. The port stays open until the right rank has greeted, and every wait has a limit and says in the log which rank it is waiting for. The limit behind the RDMA links follows `DS41_RDMA_SETUP_TIMEOUT_MS`. A rank that is lost while the ranks compare their settings ends the start on the others too. A port of rank 0 that leaves no room for the ports above it is refused.
   - All ranks use the smallest prompt chunk that fits any of them. Before, each one chose its size from its own free memory, and the start failed if two differed.
-  - A rank pack with other weights than those of the other ranks is refused, also where only the weights differ that every rank keeps whole. So is a pack made with other packer options, such as `--replicate-shared` on one rank only.
+  - A rank pack with other weights than those of the other ranks is refused, also where only the weights differ that every rank keeps whole. So is a pack made with other packer options, such as `--replicate-shared` on one rank only. Packs from packers before v0.7.0 count as equal to new ones when their weights are the same.
 
 ### Diagnostics
 
