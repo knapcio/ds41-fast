@@ -123,7 +123,7 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
 
 bool Ds41Tp4Runtime::mhc_w1(int mode, int rows) const noexcept {
     namespace p21b = ds41::prefill_p21b;
-    return (p21b::env_prefill_mhc_w1() & mode) != 0 && rows >= p21b::kMhcW1MinRows && weights_->world_size() == 1 &&
+    return (p21b::env_prefill_mhc_w1() & mode) != 0 && rows >= p21b::kMhcW1MinRows && tp_policy_.whole_mhc &&
            (mode == p21b::kMhcW1Frame ||
             (env_prefill_mhc_p13e() && p21b::env_prefill_mhc_p21b() && !env_prefill_mhc64() && d_hc_fn_hilo_scratch_ != nullptr));
 }
