@@ -2447,7 +2447,7 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     auto& slabs = engine->kv_vmm_scratch_slabs;
 
-    int slow_grows_left = ds41::kv_vmm::kMaxSlowGrows;
+    ds41::kv_vmm::SlowGrows slow_grows;
     auto try_grow_once = [&](int target_free, int headroom, bool& grew_out) -> bool {
         grew_out = false;
         pool.vmm_state().select_slabs_to_map(target_free, headroom, slabs);
@@ -2475,12 +2475,14 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
             const auto t1 = std::chrono::steady_clock::now();
             if (committed) {
                 engine->kv_vmm_last_grow = t1;
+                slow_grows = {};
                 grew_out = true;
                 break;
             }
-            // Refused for lack of time: every rank kept the pages it got, and the next try gets further.
+            // Refused for lack of time: every rank kept the pages it got, and the next try gets further. Rank 0 only
+            // knows its own pages, so a slow worker gets kMaxSlowGrows tries.
             if (!ds41::kv_vmm::retry_slow_grow(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(), slow_grows_left)) {
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(), pool.vmm_held_pages(), slow_grows)) {
                 break;
             }
         }
