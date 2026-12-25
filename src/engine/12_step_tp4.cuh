@@ -2998,18 +2998,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.params.temperature, r.params.top_p, r.params.top_k);
                 if (pld_sampler_ok) {
                     pld_c1_attempted = true;
-                    const int pld_cap = std::min<int>({
-                        k_slot,
+                    const int pld_room = std::min<int>({
                         max_k_pos,
                         max_k_gen,
                         ds41::pld::PldResult::kMaxDraft,
                         std::max<int>(0, draft_room)
                     });
+                    int pld_cap = std::min(k_slot, pld_room);
                     if (pld_cap > 0) {
                         const auto t_pld0 = engine->c1_adapt_cfg.spec_stats
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
-                        const ds41::pld::PldResult pld_res = r.pld_index->propose(pld_cap);
+                        ds41::pld::PldResult pld_res =
+                            r.pld_index->propose(std::min(pld_room, std::max(pld_cap, engine->c1_adapt_cfg.pld_max_k)));
+                        pld_cap = r.c1_adapt_state.long_copy_target(pld_res, pld_cap, engine->c1_adapt_cfg);
+                        pld_res.count = static_cast<uint8_t>(std::min<int>(pld_res.count, pld_cap));
                         const double pld_us = engine->c1_adapt_cfg.spec_stats
                             ? std::chrono::duration<double, std::micro>(
                                   std::chrono::steady_clock::now() - t_pld0).count()

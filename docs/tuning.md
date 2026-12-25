@@ -210,6 +210,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_ADAPT_DEPTH` | `1` | on | Request-local C=1 adaptive draft depth controller (`K=5..DS41_C1_ADAPT_MAX_K`, `TVD=0`, `BINV=1`) |
 | `DS41_C1_ADAPT_MAX_K` | `8` | value | Maximum C=1 adaptive draft width (`5..8`; `K=8` is linear-only and gated by `M=9` `TreeCostV2` pricing + 5% promotion gate, which the built-in price never passes at short context; see `DS41_C1_K8_UNLOCK_TP3`) |
 | `DS41_C1_PLD` | `1` | on | Allocation-free per-request indexed Prompt Lookup Decoding with neural bypass (`C=1`, `TVD=0`, `BINV=1`) |
+| `DS41_C1_PLD_MAX_K` | `8` | value | Most tokens per step of a long copy with two nodes. One, three and four nodes keep the depth of the drafter (`0`), which stays at 5 while text is copied |
 | `DS41_C1_PLD_STOCHASTIC` | `1` | on | Lossless Shared-Gumbel `T > 0` PLD (`top_p == 1.0 && top_k == 0`) |
 | `DS41_PREFILL_PAIRED_32K_W1W3` | `1` | on | Paired 32K W1/W3 prefill across two adjacent 16K-class chunks |
 | `DS41_PREFILL_W1W3_PIPE` | `1` | on | Pipelined W1/W3 kernel for the joint pass of paired 32K prefill (`0-ULP` bit-exact) |
@@ -429,6 +430,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_PLD_STOCHASTIC` | `1` | Default-on since v0.11.0 (unset, empty, or `1` enables; `0` or malformed disables): enables lossless Shared-Gumbel `T > 0` PLD when `top_p == 1.0 && top_k == 0`. Greedy (`T=0`) PLD remains eligible whenever `DS41_C1_PLD=1`. |
 | `DS41_C1_PLD_MIN_MATCH` | `6` | Minimum suffix match length (`4..64`, default `6`) required for a full PLD hit (`partial` hits require `max(min_match + 2, 8)`). |
 | `DS41_C1_PLD_MIN_TOKENS` | `3` | Minimum continuation tokens (`1..8`, default `3`) required for a partial PLD hit. |
+| `DS41_C1_PLD_MAX_K` | `8` with two nodes, else `0` | Most tokens per step of a long copy (`5..8`). It applies when the last 16 or more tokens repeat earlier text and every token of the last copy held. `0` keeps the depth of the drafter, which stays at 5 while text is copied; one, three and four nodes do that. The gain is for answers that copy text: a source file returned with small changes was 16% faster on two nodes at temperature 0. It acts at every temperature where `DS41_C1_PLD` copies. The output does not change |
 | `DS41_C1_SPEC_STATS` | `0` | Diagnostic only (`1`): records rank-0 `C=1` adaptive-depth and PLD telemetry (verify `M` and `K` histograms, acceptance rates, PLD hit/miss/bypass counts and lookup latency) and logs `[ds41_c1_spec_stats]` periodically and on shutdown. Keep `0` in production. |
 | `DS41_C1_TREE_V2_SIBLING_MS` | `1.78` | Sibling fork marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |
 | `DS41_C1_TREE_V2_CONT_MS` | `1.89` | Y-continuation marginal cost in ms when `DS41_C1_TREE_COST_V2=1` (`0.50..5.00`). |

@@ -210,7 +210,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->c1_tree_cost_v2.step_ms[8], eng->c1_tree_cost_v2.step_ms[9]);
         }
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
-        eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env();
+        eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env(static_cast<int>(cfg->world_size));
         const double conf_max_temp = ds41::tp3_cost::draft_conf_max_temp(
             static_cast<int>(cfg->world_size), ds41::routing::DualConfCutoffConfig::kDefaultMaxTemp);
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env(conf_max_temp);

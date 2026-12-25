@@ -543,6 +543,55 @@ void test_pld_selection_economics_and_cooldown() {
     assert(st.pld_cooldown == 0);
 }
 
+// DS41_C1_PLD_MAX_K: a long repeat may be copied deeper than the drafter drafts, as long as the copies hold.
+void test_long_copy_target() {
+    ::unsetenv("DS41_C1_PLD_MAX_K");
+    ds41::c1::C1AdaptConfig cfg = ds41::c1::C1AdaptConfig::from_env();
+    assert(cfg.pld_max_k == 0);
+    const uint64_t digest = cfg.digest_u64();
+    // On with two ranks only.
+    for (int world = 1; world <= 4; ++world) {
+        const ds41::c1::C1AdaptConfig w = ds41::c1::C1AdaptConfig::from_env(world);
+        assert(w.pld_max_k == (world == 2 ? 8 : 0));
+        assert((w.digest_u64() == digest) == (world != 2));
+    }
+    ::setenv("DS41_C1_PLD_MAX_K", "0", 1);
+    assert(ds41::c1::C1AdaptConfig::from_env(2).pld_max_k == 0);
+    for (const auto& [text, k] : {std::pair<const char*, int>{"8", 8}, {"3", 5}, {"9", 8}, {"0", 0}, {"-1", 0}, {"x", 0}}) {
+        ::setenv("DS41_C1_PLD_MAX_K", text, 1);
+        cfg = ds41::c1::C1AdaptConfig::from_env();
+        assert(cfg.pld_max_k == k);
+        assert((cfg.digest_u64() == digest) == (k == 0)); // the ranks have to agree on it
+    }
+    ::unsetenv("DS41_C1_PLD_MAX_K");
+
+    ds41::pld::PldResult hit{};
+    hit.count = 8u;
+    hit.match_len = 16u;
+    ds41::c1::C1AdaptiveDepthState st{};
+    st.reset(5);
+    cfg.pld_max_k = 8;
+    assert(st.long_copy_target(hit, 5, cfg) == 5); // no copy has held yet
+    st.observe_pld_step(5, 5);
+    assert(st.long_copy_target(hit, 5, cfg) == 8);
+    assert(st.long_copy_target(hit, 8, cfg) == 8);
+    hit.count = 6u;
+    assert(st.long_copy_target(hit, 5, cfg) == 6); // the source ends after six tokens
+    hit.count = 3u;
+    assert(st.long_copy_target(hit, 5, cfg) == 5); // a short rest is judged as before
+    hit.count = 8u;
+    hit.match_len = 15u;
+    assert(st.long_copy_target(hit, 5, cfg) == 5);
+    hit.match_len = 64u;
+    st.observe_pld_step(8, 7);
+    assert(st.long_copy_target(hit, 5, cfg) == 5); // the last copy failed
+    st.observe_pld_step(5, 5);
+    cfg.pld_max_k = 0;
+    assert(st.long_copy_target(hit, 5, cfg) == 5);
+    st.reset(5);
+    assert(!st.last_pld_full);
+}
+
 void test_spec_stats_accounting() {
     C1SpecStats stats{};
     ds41::c1::PldSelection s_full{}; s_full.kind = PldDecisionKind::FullHit; s_full.use_pld = true;
@@ -579,6 +628,7 @@ int main() {
     test_k8_gates_at_three_ranks();
     test_k8_unlock_drops_the_margin();
     test_pld_selection_economics_and_cooldown();
+    test_long_copy_target();
     test_spec_stats_accounting();
     std::puts("test_c1_adaptive_depth_host: ALL PASSED");
     return 0;

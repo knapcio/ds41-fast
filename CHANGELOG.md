@@ -102,6 +102,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | A text quoted word for word | 53.5&nbsp;tok/s | 56.8&nbsp;tok/s | 16.4&nbsp;tok/s | 18.8&nbsp;tok/s |
 
   Two to four runs of each kind with 252 to 600 tokens. With 2, 4 and 8 requests at once on two Sparks, all requests together were 3 to 20% faster without these copies. The runs with them had a shorter warm-up there, so part of that may come from the warm-up.
+- **Longer copies (two Sparks, `DS41_C1_PLD_MAX_K=8`):** an answer that copies a long passage of the conversation takes up to eight tokens per step from it instead of five, as long as every token of the last copy held. This is for copied text only. One request, temperature 0: a source file with one name changed 88.5 → 102.7&nbsp;tok/s, a text quoted word for word 65.1 → 66.7&nbsp;tok/s, a list as JSON records unchanged (101.1 → 100.5&nbsp;tok/s). Two runs each. The output is the same.
 - **More memory for experts (one and two Sparks):**
   - The draft model uses the LM head of the main model instead of a copy of its own, which saves 562&nbsp;MiB on one Spark and 281&nbsp;MiB per Spark on two (`DS41_DSPARK_HEAD_G16`, `DS41_DSPARK_HEAD_BF16_REFINE`). Both are opt-in with three and four Sparks.
   - 1,968&nbsp;MiB of display memory outside Linux RAM on a Spark without a desktop session (`DS41_GB10_DISPLAY_CARVEOUT=1`). Without it the engine starts as usual.
