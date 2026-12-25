@@ -484,6 +484,7 @@ std::vector<Row> table() {
              return b(short_tail_from_env(1) && !short_tail_from_env(2) && !short_tail_from_env(4));
          }},
         {"DS41_TP1_ENGRAM_AHEAD", "0", kOptIn, [] { return n(ds41::tp1_lm::engram_ahead_from_env()); }},
+        {"DS41_ENGRAM_COMMIT_POOL", "0", kOptIn, {}, "src/engine/07_engram_store.cuh", "explicit_opt_in(\"DS41_ENGRAM_COMMIT_POOL\")"},
         {"DS41_TP1_ENGRAM_IDLE", "0", kOptIn, [] { return n(ds41::engram::idle_readers_from_env()); }},
         {"DS41_PREFILL_SHARED", "4", kValue, [] {
             // One node; 0 at two.

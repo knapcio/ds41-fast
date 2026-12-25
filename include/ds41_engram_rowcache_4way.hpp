@@ -315,7 +315,16 @@ public:
     // Triggers halving decay automatically every `reset_threshold_` samples.
     uint8_t record_and_estimate(uint64_t key_hash) noexcept {
         if (!table_ || width_ == 0u) return 1u;
+        const uint8_t min_est = record(key_hash);
+        count_samples(1ULL);
+        return min_est;
+    }
+
+    // The first half of it. Several threads may record a batch: the counters end up the same in any order. Then one of
+    // them reports the size of the batch, so that no counter is halved in the middle of it.
+    uint8_t record(uint64_t key_hash) noexcept {
         uint8_t min_est = kMaxCounter;
+        if (!table_ || width_ == 0u) return min_est;
         for (size_t r = 0u; r < kRows; ++r) {
             const size_t cidx  = static_cast<size_t>(row_hash(key_hash, r)) & mask_;
             const size_t bidx  = r * byte_width_ + (cidx >> 1u);
@@ -333,15 +342,17 @@ public:
             }
             if (val < min_est) min_est = val;
         }
+        return min_est;
+    }
 
-        const uint64_t s = samples_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    void count_samples(uint64_t n) noexcept {
+        const uint64_t s = samples_.fetch_add(n, std::memory_order_relaxed) + n;
         if (reset_threshold_ > 0ULL && s >= reset_threshold_) {
             uint64_t expected = s;
             if (samples_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel)) {
                 decay_halve();
             }
         }
-        return min_est;
     }
 
     uint8_t estimate(uint64_t key_hash) const noexcept {
@@ -697,6 +708,23 @@ public:
     size_t capacity_rows() const noexcept  { return num_sets_ * kRowCacheWays; }
     size_t row_bytes() const noexcept      { return row_bytes_; }
     size_t budget_bytes() const noexcept   { return budget_bytes_; }
+    // For a batch that several threads insert: lane_of() gives every row to one thread, which then owns the whole sets of its
+    // lane. First all rows are recorded, then record_done() with their number, then each lane inserts its rows in order.
+    static constexpr size_t kLanes = 8u;
+    static_assert(kNumStripes % kLanes == 0u, "a lock stripe belongs to one lane");
+    size_t lane_of(const RowCacheKey& key) const noexcept {
+        return static_cast<size_t>(rowcache_detail::hash_key(key)) & set_mask_ & (kLanes - 1u);
+    }
+    void record(const RowCacheKey& key) noexcept {
+        if (cms_enabled_) (void)cms_.record(rowcache_detail::hash_key(key));
+    }
+    void record_done(uint64_t rows) noexcept {
+        if (cms_enabled_) cms_.count_samples(rows);
+    }
+    bool insert_recorded(const RowCacheKey& key, const void* src_buf, size_t src_len) noexcept {
+        return insert_impl(key, src_buf, src_len, /*advisory_pin=*/false, /*recorded=*/true);
+    }
+
     size_t cms_memory_bytes() const noexcept { return cms_enabled_ ? cms_.memory_bytes() : 0u; }
     size_t total_memory_bytes() const noexcept {
         if (!initialized_) return 0u;
@@ -734,13 +762,13 @@ private:
         while (cur > 0ULL && !pinned_rows_.compare_exchange_weak(cur, cur - 1ULL, std::memory_order_relaxed)) {}
     }
 
-    bool insert_impl(const RowCacheKey& key, const void* src_buf, size_t src_len, bool advisory_pin) noexcept {
+    bool insert_impl(const RowCacheKey& key, const void* src_buf, size_t src_len, bool advisory_pin, bool recorded = false) noexcept {
         if (!initialized_ || !src_buf || src_len != row_bytes_) return false;
         const uint64_t h  = rowcache_detail::hash_key(key);
         const uint64_t fp = rowcache_detail::key_fingerprint_62(key, h);
         const size_t set_idx = static_cast<size_t>(h) & set_mask_;
 
-        const uint8_t cand_freq = cms_enabled_ ? cms_.record_and_estimate(h) : 255u;
+        const uint8_t cand_freq = !cms_enabled_ ? uint8_t{255u} : recorded ? cms_.estimate(h) : cms_.record_and_estimate(h);
 
         std::lock_guard<std::mutex> lk(stripes_[set_idx & (kNumStripes - 1u)].mu);
         RowCacheEntrySet& set = sets_[set_idx];

@@ -10,6 +10,7 @@
 // ============================================================================
 
 #include "ds41_engram_hot_cache.hpp"
+#include "ds41_host_worker_pool.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -18,6 +19,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <unistd.h>
 #include <vector>
 
@@ -866,6 +869,166 @@ void test_4gib_capacity_math_and_meminfo_clamp() {
         cap_8g, static_cast<double>(req_8g) / (1024.0 * 1024.0));
 }
 
+using namespace ds41::engram;
+
+// ---- commit_misses_lanes(): a batch of a prefill goes into the 4-way cache on several threads ----
+
+struct LaneBatch { // rows of one layer; every id may come up several times
+    std::vector<uint8_t>                        bytes;
+    std::vector<EngramMiss> misses;
+};
+
+EngramKey lane_key(uint16_t layer, uint64_t id) { return EngramKey{layer, 0u, 1u, id}; }
+
+LaneBatch make_lane_batch(uint16_t layer, uint64_t seed, size_t n, uint64_t ids) {
+    LaneBatch b;
+    DetRng    rng(seed);
+    b.bytes.resize(n * kPhysicalRowBytes);
+    b.misses.resize(n);
+    for (size_t i = 0u; i < n; ++i) {
+        const uint64_t id = rng.next_u64() % ids;
+        uint8_t* const p  = b.bytes.data() + i * kPhysicalRowBytes;
+        fill_deterministic_row(id, p, kPhysicalRowBytes);
+        b.misses[i].key      = lane_key(layer, id);
+        b.misses[i].dst_buf  = i % 97u == 5u ? nullptr : p; // nothing was read for it
+        b.misses[i].byte_len = static_cast<uint32_t>(kPhysicalRowBytes);
+    }
+    return b;
+}
+
+HotCacheConfig lane_cache_config(size_t budget) {
+    HotCacheConfig cfg{};
+    cfg.tier1_budget_bytes    = 0u;
+    cfg.tier2_budget_bytes    = budget;
+    cfg.combined_budget_bytes = budget;
+    cfg.verify_integrity      = false;
+    cfg.use_rowcache_4way     = true;
+    return cfg;
+}
+
+// Every row that the cache has, and its bytes. Asks each id once, so two equal caches stay equal.
+std::vector<uint8_t> lane_cache_content(EngramHotCache& c, uint16_t layer, uint64_t ids, bool& exact) {
+    std::vector<uint8_t> has(ids), row(kPhysicalRowBytes), want(kPhysicalRowBytes);
+    for (uint64_t id = 0u; id < ids; ++id) {
+        EngramLookup l{lane_key(layer, id), 0u, row.data(), static_cast<uint32_t>(kPhysicalRowBytes), 0u};
+        ResolveBatchResult r;
+        if (!c.resolve_batch(&l, 1u, r)) exact = false;
+        has[id] = r.misses.empty() ? 1u : 0u;
+        if (has[id]) {
+            fill_deterministic_row(id, want.data(), kPhysicalRowBytes);
+            exact = exact && row == want;
+        }
+    }
+    return has;
+}
+
+void test_seen_rows() {
+    SeenRows seen;
+    DetRng rng(7u);
+    bool   ok = true;
+    for (const size_t n : {1u, 100u, 5000u, 300u}) for (const size_t lanes : {1u, 8u}) {
+        seen.begin(n);
+        std::unordered_set<uint64_t> want;
+        for (size_t i = 0u; i < n; ++i) {
+            const uint64_t id = rng.next_u64() % (n * 2u / 3u + 1u);
+            const bool first = want.insert(id).second;
+            ok = ok && seen.first(id, static_cast<size_t>(id) & (lanes - 1u), lanes) == first;
+        }
+    }
+    CHECK(ok, "SeenRows says true once per row and batch");
+    seen.begin(1u); // 256 places, 32 per lane: a full lane says true and does not hang
+    size_t yes = 0u;
+    for (uint64_t id = 0u; id < 100u; ++id) yes += seen.first(id, 3u, 8u) ? 1u : 0u;
+    CHECK(yes == 100u && !seen.first(0u, 3u, 8u) && seen.first(1000u, 4u, 8u), "a full lane of SeenRows");
+}
+
+void test_commit_lanes_same_for_any_threads() {
+    ds41::HostWorkerPool eight(8), three(3);
+    const auto in_order = [](size_t n, size_t, auto&& fn) { fn(size_t{0}, n); };
+    const auto reversed = [](size_t n, size_t, auto&& fn) { for (size_t i = n; i-- > 0u;) fn(i, i + 1u); };
+    const auto by_eight = [&](size_t n, size_t min, auto&& fn) { eight.parallel_for(n, min, fn); };
+    const auto by_three = [&](size_t n, size_t min, auto&& fn) { three.parallel_for(n, min, fn); };
+    constexpr size_t kCaches = 4u;
+    for (const size_t budget : {size_t{2} << 20, size_t{64} << 20}) { // many rows compete for a set; nearly all of them fit
+        std::array<EngramHotCache, kCaches>              caches;
+        std::array<EngramHotCache::CommitLanes, kCaches> lanes;
+        for (auto& c : caches) CHECK(c.init(lane_cache_config(budget)) && c.using_rowcache_4way(), "4-way cache");
+        constexpr uint64_t kIds = 30000u;
+        std::unordered_set<uint64_t> read;
+        for (uint64_t round = 0u; round < 8u; ++round) {
+            const LaneBatch b = make_lane_batch(14u, 100u + round, 20000u, round % 2u ? kIds / 6u : kIds);
+            CHECK(caches[0].commit_misses_lanes(b.misses, lanes[0], in_order) && caches[1].commit_misses_lanes(b.misses, lanes[1], reversed) &&
+                  caches[2].commit_misses_lanes(b.misses, lanes[2], by_eight) && caches[3].commit_misses_lanes(b.misses, lanes[3], by_three), "lanes");
+            std::unordered_set<uint64_t> batch;
+            for (const auto& m : b.misses) if (batch.insert(m.key.ngram_hash).second && m.dst_buf) read.insert(m.key.ngram_hash);
+            std::array<std::vector<uint8_t>, kCaches> has;
+            bool exact = true;
+            for (size_t i = 0u; i < kCaches; ++i) has[i] = lane_cache_content(caches[i], 14u, kIds, exact);
+            CHECK(exact, "every row has its own bytes");
+            CHECK(has[1] == has[0] && has[2] == has[0] && has[3] == has[0], "the same rows for any number of threads in any order");
+            if (budget > (size_t{32} << 20)) { // more than four rows of one set are rare then
+                size_t there = 0u, wrong = 0u;
+                for (uint64_t id = 0u; id < kIds; ++id) if (has[0][id]) ++(read.count(id) ? there : wrong);
+                CHECK(wrong == 0u && there * 100u > read.size() * 99u && there <= read.size(), "with room, the rows that were read are there and no others");
+            }
+        }
+        const auto want = caches[0].rowcache_4way().stats();
+        for (const auto& c : caches) {
+            const auto s = c.rowcache_4way().stats();
+            CHECK(s.inserts == want.inserts && s.evictions == want.evictions && s.cms_rejections == want.cms_rejections &&
+                  s.cms_halvings == want.cms_halvings, "the same counts");
+        }
+        if (budget < (size_t{32} << 20)) CHECK(want.evictions > 0u && want.cms_rejections > 0u && want.cms_halvings > 0u, "the small cache was full and halved its counters");
+    }
+    HotCacheConfig cfg = lane_cache_config(size_t{4} << 20);
+    cfg.use_rowcache_4way = false;
+    EngramHotCache lru;
+    EngramHotCache::CommitLanes l;
+    CHECK(lru.init(cfg) && !lru.commit_misses_lanes(make_lane_batch(1u, 1u, 100u, 50u).misses, l, in_order), "no lanes without the 4-way cache");
+    std::printf("[PASS] test_commit_lanes_same_for_any_threads\n");
+}
+
+// Both layers commit at once while other threads look the same rows up, as decode steps do. Run it under -fsanitize=thread.
+void test_commit_lanes_beside_lookups() {
+    EngramHotCache cache;
+    CHECK(cache.init(lane_cache_config(size_t{4} << 20)), "init");
+    constexpr uint64_t kIds = 20000u;
+    std::atomic<bool>     stop{false}, exact{true};
+    std::atomic<uint64_t> hits{0u};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 3; ++t) threads.emplace_back([&, t] {
+        DetRng rng(900u + static_cast<uint64_t>(t));
+        std::vector<uint8_t> rows(64u * kPhysicalRowBytes), want(kPhysicalRowBytes);
+        std::vector<EngramLookup> q(64u);
+        ResolveBatchResult r;
+        while (!stop.load()) {
+            std::vector<uint8_t> miss(64u, 0u);
+            for (uint32_t i = 0u; i < 64u; ++i) q[i] = {lane_key(rng.next_u64() & 1u ? 1u : 14u, rng.next_u64() % kIds), 0u, rows.data() + i * kPhysicalRowBytes, static_cast<uint32_t>(kPhysicalRowBytes), i};
+            if (!cache.resolve_batch(q.data(), 64u, r)) exact = false;
+            for (const auto& m : r.misses) miss[m.lookup_index] = 1u;
+            for (uint32_t i = 0u; i < 64u; ++i) if (!miss[i]) {
+                fill_deterministic_row(q[i].key.ngram_hash, want.data(), kPhysicalRowBytes);
+                if (std::memcmp(want.data(), q[i].dst_buf, kPhysicalRowBytes) != 0) exact = false;
+                hits.fetch_add(1u);
+            }
+        }
+    });
+    std::vector<std::thread> layers;
+    for (const uint16_t layer : {uint16_t{1}, uint16_t{14}}) layers.emplace_back([&, layer] {
+        ds41::HostWorkerPool pool(8);
+        EngramHotCache::CommitLanes lanes;
+        for (uint64_t round = 0u; round < 12u; ++round) {
+            const LaneBatch b = make_lane_batch(layer, 50u * layer + round, 20000u, kIds);
+            if (!cache.commit_misses_lanes(b.misses, lanes, [&](size_t n, size_t min, auto&& fn) { pool.parallel_for(n, min, fn); })) exact = false;
+        }
+    });
+    for (auto& t : layers) t.join();
+    stop = true;
+    for (auto& t : threads) t.join();
+    CHECK(exact.load() && hits.load() > 0u, "look-ups beside the commit of both layers get exact rows");
+    std::printf("[PASS] test_commit_lanes_beside_lookups (%llu hits)\n", static_cast<unsigned long long>(hits.load()));
+}
+
 } // namespace
 
 int main() {
@@ -876,6 +1039,9 @@ int main() {
     test_memory_budget_hard_cap_and_lru_eviction();
     test_corrupted_tag_rejection_and_recovery();
     test_4gib_capacity_math_and_meminfo_clamp();
+    test_seen_rows();
+    test_commit_lanes_same_for_any_threads();
+    test_commit_lanes_beside_lookups();
 
     if (g_failures == 0) {
         std::printf("ALL ENGRAM HOT CACHE TESTS PASSED (0 failures)\n");
