@@ -709,7 +709,8 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                     if (alias || c.M() < ow::kMinRowsFloor) continue;
                     CHECK_TRUE(rig.queued_sweep(c, on, alias, form, /*one_w2=*/true) == waves, "wave count");
                     same(how + ", one W2 pass");
-                    if (form == Form::kRaw && !pipe) checks += rig.send_halves(c, how);
+                    // The kernel of one node has nobody to send to.
+                    if (ds41::prefill_moe::tile_kernel_world(kI) == 2 && form == Form::kRaw && !pipe) checks += rig.send_halves(c, how);
                 }
             }
         }
