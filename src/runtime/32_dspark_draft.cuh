@@ -223,6 +223,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int n_base = use_causal_refiner ? kDsparkBlockSize : K;
     const int M_d = B * blk;
     if (!prefill_slice_rows_ok(M_d, err_out)) return false;
+    // The drafter does not take the lent workspace back. At most 64 slots x 9 rows fit into the part that is never lent.
+    if (tp2_ws_owner_.lent && M_d > ds41::tp2_ws::kHeadRows) {
+        if (err_out) *err_out = "draft batch too wide while the workspace is lent";
+        return false;
+    }
     if (h_dspark_stamps_) {
         dspark_profile_.batch = B;
         dspark_profile_.blk = blk;
