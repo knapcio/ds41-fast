@@ -2505,6 +2505,13 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (tp2_experts_fd_ < 0) {
         return false;
     }
+    // The index comes from an earlier open. A file replaced since then may have its experts in another order.
+    alignas(ds41::tp2::kExpbPageBytes) uint8_t expb_page0[ds41::tp2::kExpbPageBytes];
+    if (::pread(tp2_experts_fd_, expb_page0, sizeof(expb_page0), 0) != static_cast<ssize_t>(sizeof(expb_page0)) ||
+        std::memcmp(expb_page0, &tp2_expb_index_.hdr, sizeof(tp2_expb_index_.hdr)) != 0) {
+        if (err_out) *err_out = expb_path + " changed during the start";
+        return false;
+    }
 
     // Mode A (`HybridCudaMallocHostNuma`, 234.5 GB/s hot tier) is default ON;
     // `DS41_TP2_POOL_MODE=host_numa` / `mode_b` cleanly selects Mode B (`DirectHostNumaVmm`).
