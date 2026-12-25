@@ -2485,7 +2485,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 // Budget GPU slab + 2x host staging + TCP sync buffer + 64 MiB headroom
                 const size_t total_staging_bytes = vis_slab_bytes * 4u;
                 size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
-                if (engine->vision_offload_lazy && !engine->vision_encoder.is_ready()) {
+                if (engine->vision_offload_lazy) {
                     bool needs_encode = false;
                     ds41::vision::VisionGrid1214 max_enc_grid{};
                     uint64_t max_enc_patches = 0u;
@@ -2502,7 +2502,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         }
                     }
                     if (needs_encode) {
-                        need_mib += vision_reload_need_mib(engine, max_enc_grid);
+                        need_mib += vision_encoder_need_mib(engine, max_enc_grid);
                     }
                 }
                 if (avail_mib < floor_mib + need_mib) {
@@ -4227,14 +4227,14 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
         q.deadline_ms = req->deadline_ms;
         const ds41::vision_job::MemoryView mem = vision_memory_view(engine);
         const ds41::vision::VisionGrid1214 vgrid{q.n_vit_h, q.n_vit_w};
-        const size_t reload_mib = vgrid.valid() && engine->vision_jobs.same_picture(q) == nullptr
-                                      ? vision_reload_need_mib(engine, vgrid) : 0u;
-        if (reload_mib > 0u && mem.known) {
+        const size_t encoder_mib = vgrid.valid() && engine->vision_jobs.same_picture(q) == nullptr
+                                       ? vision_encoder_need_mib(engine, vgrid) : 0u;
+        if (encoder_mib > 0u && mem.known) {
             const size_t job_mib = (ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) + 1048575u) / 1048576u;
-            if (mem.avail_mib < mem.floor_mib + job_mib + reload_mib) {
+            if (mem.avail_mib < mem.floor_mib + job_mib + encoder_mib) {
                 std::fprintf(stderr,
-                    "[ds41_engine] vision job rejected: grid=%ux%u needs %zu+%zu MiB (with lazy reload), MemAvailable=%llu MiB, floor=%llu MiB\n",
-                    q.n_vit_h, q.n_vit_w, job_mib, reload_mib,
+                    "[ds41_engine] vision job rejected: grid=%ux%u needs %zu MiB and %zu MiB for the encoder, MemAvailable=%llu MiB, floor=%llu MiB\n",
+                    q.n_vit_h, q.n_vit_w, job_mib, encoder_mib,
                     static_cast<unsigned long long>(mem.avail_mib), static_cast<unsigned long long>(mem.floor_mib));
                 return DS41_ERR_OOM_FLOOR;
             }

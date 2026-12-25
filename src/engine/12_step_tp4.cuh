@@ -2236,7 +2236,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 scales_heterogeneous ? prop_keys : nullptr,
                 elig_ids.size(),
                 static_cast<size_t>(bv_cap),
-                engine->exact_bv_rr_cursor,
+                engine->exact_bv_rr_cursor[step_decode_glp ? 1 : 0],
                 bv_window);
             elig_ids.assign(bv_window, bv_window + chosen);
             active_decode = static_cast<int>(chosen);
@@ -3372,6 +3372,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool can_try_spec_fork = [&]() -> bool {
                 if (!engine->spec_fork_enabled || !use_spec_dspark || use_spec_eagle3) return false;
                 if (dec_slots.size() != 1u || neural_slot_ids.size() != 1u) return false;
+                if (is_tp2_probe(dec_slots[0])) return false; // a fork adds rows
                 const int min_fork_k = routing_step ? 1 : 2;
                 if (dec_slots[0].k_slot < min_fork_k || max_k_neural < min_fork_k) return false;
                 if (engine->cfg.max_slots < 2u) return false;
@@ -6252,8 +6253,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (grammar_inc_check && accepted_primary > accepted_drafts) {
                     accepted_primary = accepted_drafts;
-                    cut_hit = 0;
                 }
+                // The draft of the cut row counts only if the request got as far as its token.
+                if (emitted <= accepted_primary) cut_hit = 0;
                 const int32_t hits = accepted_primary + cut_hit;
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
                 // `win_fork_kv_len = emitted - (accepted_primary + 1)` (0 if EOS/max_tokens hit on or before alt_0!).

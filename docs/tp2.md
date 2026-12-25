@@ -89,6 +89,8 @@ rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} spark-02:ds41-run/
 (cd "$PACK" && sha256sum "${files[@]}") | ssh spark-02 'cd models/ds41-pack-tp2 && sha256sum -c -'
 ```
 
+This comparison matters: the start checks the header and the table of `rank<r>.experts.bin`, but not the weights in it (`DS41_VERIFY_EXPERTS_SHA256=1` does, see [tuning](tuning.md)).
+
 Rank 0 needs the same ten files with `rank0` in their names. Afterwards you can delete the files of rank 1 there.
 
 Optional: this checks the free memory, the MTU, the error counters of the link and the headers of the pack files. Run it on each Spark with its own rank, and name the two network interfaces of the cable:

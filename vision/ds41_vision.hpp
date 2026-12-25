@@ -286,6 +286,8 @@ public:
     //   - TP4: ~86.58 MiB/rank (76.28 MiB lifetime-aliased ws + 10.30 MiB BF16 patch stage)
     bool reserve_max_workspace(std::string* err_out = nullptr);
     size_t reserved_workspace_bytes() const noexcept;
+    // By how much the buffers have to grow for a workspace and a patch stage of these sizes.
+    size_t growth_bytes(size_t workspace, size_t patch_stage) const noexcept;
     void release() noexcept;
 
     bool is_ready() const noexcept { return weights_.valid(); }

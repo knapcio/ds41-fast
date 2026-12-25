@@ -254,6 +254,8 @@ void a_failed_unused_read_fails_the_prefill() {
         }
         rig.stream.begin_layer(39, {}); // every expert of layer 39 is resident
         CHECK(!rig.stream.finish_reads() && rig.stream.failed() && rig.stream.ready());
+        rig.stream.shutdown(); // the next start of the runtime may do without the stream
+        CHECK(!rig.stream.failed() && !rig.stream.ready());
     }
 }
 

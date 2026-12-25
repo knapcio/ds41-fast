@@ -1149,6 +1149,17 @@ public:
         NvmeFaultCode& out_fault
     ) = 0;
 
+    // The same with the end of the wait (steady_now_ns()) from the caller, for a read that waits more than once.
+    virtual bool wait_cqes_until(
+        uint64_t /*deadline_ns*/,
+        uint32_t want_count,
+        bool use_decode_spin,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) {
+        return wait_cqes(want_count, use_decode_spin, out_cqes, out_fault);
+    }
+
     // Non-blocking poll (0 syscalls on Linux) reaping any ready CQEs up to `max_count`.
     virtual bool poll_cqes(
         uint32_t max_count,
@@ -2045,15 +2056,15 @@ public:
                     return false;
                 }
                 if (cqe_scratch_.empty()) {
-                    // Before the wait: each wait has a timeout of its own, so single bytes that keep coming would
-                    // otherwise put off the end of the whole read again and again.
+                    // Also before a wait that finds something at once: single bytes that keep coming must not put off
+                    // the end of the whole read again and again.
                     if (steady_now_ns() >= deadline_ns) {
                         arb_guard.release_all();
                         latch_fault_locked(NvmeFaultCode::Timeout);
                         return false;
                     }
                     if (!lend_tail() &&
-                        !backend_->wait_cqes(1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
+                        !backend_->wait_cqes_until(deadline_ns, 1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
                         arb_guard.release_all();
                         last_io_ns_.store(steady_now_ns(), std::memory_order_release);
                         latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::Timeout);

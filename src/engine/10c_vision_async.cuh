@@ -16,7 +16,17 @@ struct VisionJobGpu {
     cudaStream_t stream;
 
     bool join() { return engine->tp4_runtime.join_early_work(); }
-    bool open(ds41::vision_job::Job& j, std::string* err) { return engine->vision_encoder.begin_units(j.id, j.plan, err); }
+    // Checked here because only now it is sure which picture runs. Without lazy loading the buffers never grow.
+    bool open(ds41::vision_job::Job& j, std::string* err) {
+        const size_t grow = engine->vision_encoder.growth_bytes(
+            ds41::vision::VisionEncoder1214::workspace_bytes(ds41::vision::VisionGrid1214{j.n_vit_h, j.n_vit_w}),
+            ds41::vision_dp::stage_bytes(j.n_vit_h, j.n_vit_w));
+        if (grow > 0u && !ds41::vision_job::growth_fits(vision_memory_view(engine), grow)) {
+            ds41::vision_job::JobTable::fail(j, DS41_ERR_OOM_FLOOR);
+            return false;
+        }
+        return engine->vision_encoder.begin_units(j.id, j.plan, err);
+    }
     bool run(ds41::vision_job::Job& j, const ds41::vision_job::Ticket& t, std::string* err) {
         return engine->vision_encoder.run_unit(t, j.patches.get(), stream, ds41::vision::VisionConfig1214{}, err);
     }
@@ -42,7 +52,8 @@ inline void quarantine_vision_jobs_locked(ds41_engine_t* engine, const char* why
 // Zero overhead when vision offload is inactive; streams verified BF16 weights into a single
 // `cudaMalloc` slab via a bounded 16 MiB O_DIRECT bounce buffer on first image request and
 // releases weights + workspace + `malloc_trim(0)` after `vision_idle_unload_sec`.
-inline size_t vision_grid_extra_need_mib(ds41::vision::VisionGrid1214 grid) noexcept {
+struct VisionGridBytes { size_t workspace = 0u, patch_stage = 0u; };
+inline VisionGridBytes vision_grid_bytes(ds41::vision::VisionGrid1214 grid) noexcept {
     using ds41::vision::VisionConfig1214;
     using ds41::vision::VisionEncoder1214;
     const size_t ws_bytes = grid.valid()
@@ -55,15 +66,24 @@ inline size_t vision_grid_extra_need_mib(ds41::vision::VisionGrid1214 grid) noex
         : std::max(
               VisionEncoder1214::max_patch_stage_bytes(),
               ds41::vision_dp::stage_bytes(3u, 3063u));
-    return (ws_bytes + patch_bytes + 1048575u) / 1048576u;
+    return {ws_bytes, patch_bytes};
 }
 
-inline size_t vision_reload_need_mib(
+inline size_t vision_grid_extra_need_mib(ds41::vision::VisionGrid1214 grid) noexcept {
+    const VisionGridBytes b = vision_grid_bytes(grid);
+    return (b.workspace + b.patch_stage + 1048575u) / 1048576u;
+}
+
+// GPU memory that a picture still needs with lazy loading: the weights and the buffers, or, once the encoder is loaded,
+// what its buffers have to grow. They have the size of the largest picture since the loading.
+inline size_t vision_encoder_need_mib(
     const ds41_engine_t* engine,
     ds41::vision::VisionGrid1214 grid
 ) noexcept {
-    if (!engine || !engine->vision_offload_lazy || engine->vision_encoder.is_ready()) {
-        return 0u;
+    if (!engine || !engine->vision_offload_lazy) return 0u;
+    if (engine->vision_encoder.is_ready()) {
+        const VisionGridBytes b = vision_grid_bytes(grid);
+        return (engine->vision_encoder.growth_bytes(b.workspace, b.patch_stage) + 1048575u) / 1048576u;
     }
     const size_t weight_mib =
         (ds41::vision::VisionConfig1214::kExpectedBytes + 1048575u) / 1048576u;

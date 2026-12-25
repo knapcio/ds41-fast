@@ -255,7 +255,8 @@ struct ds41_engine_t {
     ds41::predraft_p27d::StragglerLeadParams predraft_straggler_params{};
     ds41::BatchConfidenceSchedule conf_sched = ds41::BatchConfidenceSchedule::default_schedule(); // Pass 15B: DS41_CONF_SCHED
     uint64_t b18_epoch = 0u;
-    uint64_t exact_bv_rr_cursor = 0u; // Dedicated rotation cursor for BINV exact-BV microbatches (immune to prefill-slice skips)
+    uint64_t exact_bv_rr_cursor[2] = {}; // Rotation of the BINV exact-BV microbatches, [1] for steps with steering: with one
+                                         // cursor for both, steps that alternate could pass over the same requests forever
     bool glp_rr_prefer_steered = false; // Fair round-robin class alternation for concurrent stock + GLP decode steps
     bool spec_mem_enabled = ds41::explicit_opt_in("DS41_SPEC_MEM");
     std::string spec_mem_path;
