@@ -398,8 +398,9 @@ bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, co
     return false;
 }
 
-// Before the first prefill chunk that could take the path: can both ranks, with the same settings, for every chunk and
-// every layer from now on?
+// Before the first prefill chunk that could take the path: do both ranks, with the same settings, for every chunk and
+// every layer from now on? It decides how a layer uses the ring. A layer without room for its copies keeps to that, see
+// tp2_w2_has_room().
 bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
     namespace ow = ds41::tp2_one_w2;
     if (tp2_one_w2_ != OneW2::Unknown) return true;
@@ -451,7 +452,7 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
 }
 
 bool Ds41Tp4Runtime::tp2_one_w2_for(int rows) const noexcept {
-    return tp2_one_w2_ == OneW2::On && rows >= ds41::tp2_one_w2::env_min_rows() && rows <= cfg_.max_batch_tokens;
+    return tp2_one_w2_ == OneW2::On && tp_policy_.one_w2 && nvme_offload_active_ && rows >= ds41::tp2_one_w2::env_min_rows() && rows <= cfg_.max_batch_tokens;
 }
 
 ds41::tp2_one_w2::Stash Ds41Tp4Runtime::tp2_w2_stash(int rows) const noexcept {
@@ -459,6 +460,29 @@ ds41::tp2_one_w2::Stash Ds41Tp4Runtime::tp2_w2_stash(int rows) const noexcept {
     const auto part = ow::w2_part(nvme_spec().blob_offsets(), tp2_pool_backing_.blob_compact());
     return ow::plan_stash(reinterpret_cast<uint8_t*>(d_shared_out_), reinterpret_cast<uint8_t*>(d_sub_out_),
                           cfg_.max_batch_tokens, sp_stride(rows), part.stride);
+}
+
+// Can the W2 halves of all cold experts of the chunk be kept? A rank decides alone, from what is resident right now.
+bool Ds41Tp4Runtime::tp2_w2_has_room(int layer, const Tp2PrefillChunk& chunk) {
+    const auto resident = tp2_resident_mask(layer);
+    const auto cold = std::count_if(chunk.active_exp.begin(), chunk.active_exp.begin() + chunk.n_act,
+                                    [&](int32_t e) { return !resident[static_cast<size_t>(e)]; });
+    const int room = ds41::tp2_one_w2::room(weights_->rank(), tp2_w2_stash(chunk.M).capacity());
+    if (cold <= room) return true;
+    if (!std::exchange(tp2_w2_short_, true)) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d layer %d has %d cold experts and room for %d copies: its waves run W2 too\n",
+                     weights_->rank(), layer, static_cast<int>(cold), room);
+    }
+    return false;
+}
+
+// The waves have run W2 with the shared expert in `d_out`. The bands take the rows from d_shared_out_, because they write
+// this rank's half into `d_out` in another order.
+bool Ds41Tp4Runtime::tp2_w2_from_rows(const float* d_out, int rows, std::string* err_out) {
+    tp2_w2_layer_ = {};
+    tp2_w2_layer_.in_rows = true;
+    return check_cuda(cudaMemcpyAsync(d_shared_out_, d_out, static_cast<size_t>(rows) * kHiddenSize * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream_), "tp2 w2 rows", err_out);
 }
 
 // Behind W1/W3 of a wave and before its slots go back: where W2 finds the wave's cold experts `eids`.

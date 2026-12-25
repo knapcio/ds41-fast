@@ -459,8 +459,42 @@ struct Rig {
     }
 
     // W2 over all experts of the chunk, as the band loop of run_moe_sublayer() does it on one rank of two. There the
-    // half of the other rank goes into the ring, here the whole output into `out`.
-    void banded_w2(Chunk& c) {
+    // half of the other rank goes into the ring, here the whole output into `out`. With `half` it does as there.
+    struct Half {
+        int         rank; // of two
+        Buf<float>  own, wire;
+        Half(int r, size_t elems) : rank(r), own(elems), wire(elems) { own.fill(0x55); wire.fill(0x55); }
+    };
+    Buf<ds41::comm::GpuRingDevState> ring{1};
+    void reserve(const Half& h, int band, size_t q_elems) {
+        ds41::comm::GpuRingDirectTxSlot d{};
+        d.tx_base   = h.wire.p + size_t(band) * q_elems;
+        d.self_rank = uint32_t(h.rank);
+        d.ok        = 1u;
+        CHECK_CUDA(cudaMemcpyAsync(&ring.p->direct_tx_slot[band % ds41::comm::kGpuDirectRingSlots], &d, sizeof(d), cudaMemcpyHostToDevice, compute));
+    }
+    // What this rank keeps and sends is the same from the W2 kernel and from the finished rows of the same chunk.
+    int send_halves(Chunk& c, const std::string& what) {
+        const auto plan = ds41::prefill_p16b::plan_w2_direct_mr_bands(c.M(), kH, 12u << 20, 0, 0, 0, -1, 2);
+        for (int rank = 0; rank < 2; ++rank) {
+            Half w2(rank, plan.q_elems * size_t(plan.num_bands)), rows(rank, w2.own.n);
+            banded_w2(c, &w2);
+            for (int b = 0; b < plan.num_bands; ++b) {
+                reserve(rows, b, plan.q_elems);
+                for (int nt = 0; nt < plan.tiles_per_band; nt += plan.sub_nt) {
+                    CHECK_CUDA(ds41::runtime::launch_tp2_rows_to_band(
+                        {c.out.p, c.M(), b * plan.band_cols + nt * 256, std::min(plan.sub_nt, plan.tiles_per_band - nt) * 256, nt * 256,
+                         plan.band_cols, plan.q_rows, ring.p, uint32_t(b), rows.own.p + size_t(b) * plan.q_elems}, kSms, compute));
+                }
+            }
+            check_tickets();
+            const std::string how = what + ", rank " + std::to_string(rank);
+            rows.own.compare(w2.own.get(), (how + ": own half").c_str());
+            rows.wire.compare(w2.wire.get(), (how + ": sent half").c_str());
+        }
+        return 4;
+    }
+    void banded_w2(Chunk& c, const Half* half = nullptr) {
         const auto plan = ds41::prefill_p16b::plan_w2_direct_mr_bands(c.M(), kH, 12u << 20, 0, 0, 0, -1, 2);
         CHECK_TRUE(plan.valid, "band plan of two ranks");
         CHECK_CUDA(cudaMemcpyAsync(table.p, w2_host.p, table.bytes(), cudaMemcpyHostToDevice, compute));
@@ -483,14 +517,21 @@ struct Rig {
             attr.accessPolicyWindow = {band.p, pin.win_bytes, pin.hit_ratio, cudaAccessPropertyPersisting, cudaAccessPropertyStreaming};
             CHECK_CUDA(cudaStreamSetAttribute(compute, cudaStreamAttributeAccessPolicyWindow, &attr));
         }
-        for (int nt = 0; nt < tma::kW2Bands; nt += step) {
+        const int band_tiles = half ? plan.tiles_per_band : tma::kW2Bands;
+        for (int from_nt = 0; from_nt < tma::kW2Bands; from_nt += band_tiles)
+        for (int nt = from_nt; nt < from_nt + band_tiles; nt += step) {
+            const int b = from_nt / band_tiles, tiles_now = half ? std::min(step, from_nt + band_tiles - nt) : step;
+            if (half && nt == from_nt) reserve(*half, b, plan.q_elems);
             CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
             const auto launch = [&](auto fence) {
                 rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, decltype(fence)::value, false, kI>
                     <<<kSms, 512, 65536, compute>>>(
                     inter.p, inter_sc.p, c.csr.rows, c.csr.slot, c.csr.offs, c.csr.act, tile_ei.p, tile_moff.p, wave_tiles.p,
-                    table.p, table.p + kE, nullptr, nullptr, band.p, ticket.p, c.out.p, ctr.p, kH, nt, step, kH, 0, false,
-                    step, nullptr, 0u, c.M(), 0, 0, 0, nullptr, 0, c.M(), -1, 0, c.sh_x.p, c.sh_xs.p,
+                    table.p, table.p + kE, nullptr, nullptr, band.p, ticket.p,
+                    half ? half->own.p + size_t(b) * plan.q_elems : c.out.p, ctr.p, kH, nt, tiles_now,
+                    half ? plan.band_cols : kH, half ? b * plan.band_cols : 0, false, tiles_now,
+                    half ? ring.p : nullptr, half ? uint32_t(b) : 0u, half ? plan.q_rows : c.M(), 0, 0, 0, nullptr, 0, c.M(), -1, 0,
+                    c.sh_x.p, c.sh_xs.p,
                     Chunk::weights().w.p, Chunk::weights().s.p, c.M(), 0, false);
             };
             if (one_fence) launch(std::true_type{}); else launch(std::false_type{});
@@ -616,6 +657,7 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                     if (alias || c.M() < ow::kMinRowsFloor) continue;
                     CHECK_TRUE(rig.queued_sweep(c, on, alias, form, /*one_w2=*/true) == waves, "wave count");
                     same(how + ", one W2 pass");
+                    if (form == Form::kRaw && !pipe) checks += rig.send_halves(c, how);
                 }
             }
         }

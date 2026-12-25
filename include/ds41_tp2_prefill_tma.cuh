@@ -199,3 +199,35 @@ inline cudaError_t launch_tp2_copy_w2(const Tp2W2Copies& c, int sm_count, cudaSt
     rt_tp2_copy_w2_kernel<<<2 * sm_count, 256, 0, stream>>>(c);
     return cudaGetLastError();
 }
+
+// Some columns of a band as slot 5 of P24A stores them for two ranks, from an output that is complete already: the rows of
+// this rank to `own`, those of the other one into the reserved send buffer.
+struct Tp2RowsToBand {
+    const float* rows; // M x H
+    int          M, col0, cols, col_in_band, band_cols, q_rows;
+    const ds41::comm::GpuRingDevState* ring;
+    uint32_t     desc_idx;
+    float*       own;
+};
+static __global__ void rt_tp2_rows_to_band_kernel(Tp2RowsToBand b) {
+    const ds41::comm::GpuRingDirectTxSlot& tx = b.ring->direct_tx_slot[b.desc_idx % ds41::comm::kGpuDirectRingSlots];
+    float* const tx_base = tx.ok ? tx.tx_base : nullptr; // without one the signal behind the band reports the fault
+    const size_t q_elems = static_cast<size_t>(b.q_rows) * static_cast<size_t>(b.band_cols);
+    const uint64_t ef = dev_evict_first_pol();
+    for (int r = static_cast<int>(blockIdx.x); r < b.M; r += static_cast<int>(gridDim.x)) {
+        const auto to = ds41::prefill_p16b::w2_direct_mr_map_token_for<2>(
+            r, static_cast<int>(tx.self_rank), b.q_rows, b.band_cols, b.col_in_band, 0, 0, 0, -1);
+        if (to.peer_k >= 0 && !tx_base) continue;
+        const float4* const src = reinterpret_cast<const float4*>(b.rows + static_cast<size_t>(r) * kHiddenSize + b.col0);
+        float4* const dst = reinterpret_cast<float4*>(
+            (to.peer_k < 0 ? b.own : tx_base + static_cast<size_t>(to.peer_k) * q_elems) + to.elem_off);
+        for (int c = static_cast<int>(threadIdx.x); c < b.cols / 4; c += static_cast<int>(blockDim.x)) {
+            dev_st_f4_cg_pol(dst + c, src[c], ef);
+        }
+    }
+}
+inline cudaError_t launch_tp2_rows_to_band(const Tp2RowsToBand& b, int sm_count, cudaStream_t stream) {
+    if (!b.rows || !b.ring || !b.own || b.M <= 0 || b.cols <= 0 || (b.cols | b.col0 | b.col_in_band) % 4 != 0) return cudaErrorInvalidValue;
+    rt_tp2_rows_to_band_kernel<<<4 * sm_count, 256, 0, stream>>>(b);
+    return cudaGetLastError();
+}
