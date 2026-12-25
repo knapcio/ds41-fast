@@ -93,6 +93,7 @@
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
+#include "ds41_tp2_ws_loan.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp3_moe_2wave.hpp"
 #include "ds41_tp3_rank2.hpp"
@@ -400,6 +401,10 @@ std::vector<Row> table() {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
          }},
         {"DS41_TP2_PREFILL_TMA_ROWS", "4096", kValue, [] { return n(ds41::tp2_prefill_tma::parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"))); }},
+        {"DS41_TP2_WS_LOAN", "0", kOptIn, [] {
+             ds41::tp2_ws::Mode mode{};
+             return ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), mode) ? n(static_cast<int>(mode)) : std::string("refused");
+         }},
         {"DS41_TP2_DECODE_STREAM", "0", kOptIn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = false;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
