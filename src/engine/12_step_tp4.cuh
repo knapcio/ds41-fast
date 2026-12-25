@@ -1056,7 +1056,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             slice.add_part(std::move(p), slot_ids.data(), tokens, positions.data(), sps.data());
             q.prefill_wait_turns = 0;
             q.stepped = true;
-            q.resume_first_chunk = 0; // set only for a chunk alone
         }
         for (const auto& q : pf_q) { // the others wait for all of them
             if (std::none_of(chunks.begin(), chunks.end(), [&](const auto& c) { return c.request_id == q.request_id; })) {
@@ -1087,6 +1086,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             return DS41_ERR_INTERNAL;
         }
         engine->step_committed_mutation = true;
+        // Only now: a start that failed is tried again, and with the same rows. Set only for a chunk alone.
+        for (const auto& c : chunks) engine->reqs.at(c.request_id).resume_first_chunk = 0;
         return advance_slice(/*start=*/true);
     };
 
