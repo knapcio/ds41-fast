@@ -552,7 +552,7 @@ Read by `ds41-serve` on rank 0. Set it in `DS41_ENV`.
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_JSON_SCHEMA` | `0` | Opt-in (`1`): enforces `response_format` (`/v1/chat/completions`) and `text.format` (`/v1/responses`) of type `json_schema` or `json_object` during decoding. With `0`, `response_format` is ignored on chat completions and a non-`text` `text.format` is rejected with HTTP `400`. See [running.md](running.md#prompt-format). |
+| `DS41_JSON_SCHEMA` | `0` | Opt-in (`1`): enforces `response_format` (`/v1/chat/completions`) and `text.format` (`/v1/responses`) of type `json_schema` or `json_object` during decoding. With `0`, `response_format` is ignored on chat completions and a non-`text` `text.format` is rejected with HTTP `400`. See [running.md](running.md#prompt-format). Cost: a decoding step with at least one constrained chat runs without the captured CUDA graph and with the full BF16 head for all its rows, so normal chats in the same step get slower too. The size of the loss has not been measured. Requests without a constrained format, tool calls included, build no mask, and steps with only such requests keep the graph. |
 
 ### RoCEv2 Transport
 
