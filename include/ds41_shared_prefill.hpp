@@ -26,6 +26,9 @@ namespace ds41::shared_prefill {
 inline constexpr int kMaxParts = tp1_lm::kMaxSubchunks;
 // Shorter chunks run the kernels for up to 1,024 rows. Such prompts already go together in one batch.
 inline constexpr int kMinRows = 1025;
+// All prompts of a pass get their first token at its end. A chunk with more than this many times the rows of the first
+// one would make that prompt wait longer than the shared reads save, so it runs in the next pass.
+inline constexpr int kMaxRowsRatio = 2;
 // The first layer that lends resident slots. The encoder has the reads that the pass saves, so it keeps its slots.
 inline constexpr int kFirstLender = kNumEncoderLayers;
 // The lowest bit of a cut mask, prefill_slice::kMinCutLayer.
@@ -46,7 +49,8 @@ inline int max_parts_from_env(int world_size) noexcept {
 
 // `leader`, the long prompt that the scheduler has chosen, then those that it would choose after it, at most
 // `max_parts`. Each gives its next chunk, which ends where the prompt alone ends it, because the kernels depend on the
-// row count. Nobody overtakes: the first prompt with too few rows or !can_share(request_id) ends the list.
+// row count. Nobody overtakes: the first prompt with too few rows, too many (kMaxRowsRatio) or !can_share(request_id)
+// ends the list.
 template <class CanShare>
 std::vector<uint64_t> pick_prompts(std::vector<PrefillQueueItem> queue, uint64_t leader, int max_parts, int chunk_rows,
                                    int short_rows, PrefillFairness fairness, const PrefillOrder& order,
@@ -56,9 +60,13 @@ std::vector<uint64_t> pick_prompts(std::vector<PrefillQueueItem> queue, uint64_t
     queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const PrefillQueueItem& q) {
         return q.total_tokens <= short_rows;
     }), queue.end());
+    int most_rows = INT_MAX;
     for (uint64_t id = leader;;) {
         const auto at = std::find_if(queue.begin(), queue.end(), [id](const auto& q) { return q.request_id == id; });
         if (at == queue.end() || at->remaining_tokens < kMinRows || !can_share(id)) break;
+        const int rows = std::min(static_cast<int>(at->remaining_tokens), chunk_rows);
+        if (rows > most_rows) break;
+        if (picked.empty()) most_rows = kMaxRowsRatio * rows;
         queue.erase(at);
         picked.push_back(id);
         if (static_cast<int>(picked.size()) >= max_parts) break;
