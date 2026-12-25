@@ -1164,7 +1164,7 @@ public:
         // in-flight draft NVMe read finishes on `pf_threads_[li]`, commits to `step_pf_cache_`,
         // and immediately chains into the `Batch` job on the same thread (ZERO data race!).
         bool zero_wait_draft_handoff = false;
-        if (!fuse_decode) {
+        if (!fuse_decode && only_li < 0) { // a job for one layer leaves the worker of the other one with its draft
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (pf_mode_ == PfJobMode::DraftIncremental) {
                 draft_pf_stop_.store(true, std::memory_order_release);
@@ -1275,7 +1275,8 @@ public:
                 pf_c1_l1_nvme_done_ = false;
                 pf_c1_l1_roce_done_ = false;
                 pf_l14_roce_done_ = false;
-                (void)pf_gen_.publish_both();
+                // A worker without a job must not wake up: nobody waits for it, and it would read the next job half written.
+                (void)(only_li < 0 ? pf_gen_.publish_both() : pf_gen_.publish_layer(only_li));
             }
             pf_cv_.notify_all();
             return true;
@@ -1802,6 +1803,9 @@ private:
             return false;
         }
         series_.cancel = false;
+        for (size_t i = 2u * static_cast<size_t>(n); i < series_.items.size(); ++i) {
+            if (series_.items[i].used_ev) (void)cudaEventDestroy(series_.items[i].used_ev);
+        }
         series_.items.resize(2u * static_cast<size_t>(n));
         series_.toks4.resize(static_cast<size_t>(n));
         for (int s = 0; s < n; ++s) {
@@ -1812,15 +1816,41 @@ private:
                 const cudaEvent_t ev = it.used_ev;
                 it = SeriesItem{li, c.slot_ids[0], c.positions[0], c.M, s + 1 < n ? c.d_raw : nullptr};
                 it.used_ev = ev;
-                if (!ev && cudaEventCreateWithFlags(&it.used_ev, cudaEventDisableTiming) != cudaSuccess) return false;
+                if (!ev && cudaEventCreateWithFlags(&it.used_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    it.used_ev = nullptr;
+                    return drop_series();
+                }
             }
         }
-        series_.thread = std::thread([this, n]() { series_loop(n); });
+        try {
+            series_.thread = std::thread([this, n]() { series_loop(n); });
+        } catch (const std::exception&) {
+            return drop_series();
+        }
         return true;
     }
 
-    // One read after the other. The first layer has only layer 0 in front of it, the second one twelve layers.
+    // Without a reader no fetch may find these rows, it would wait for them.
+    bool drop_series() noexcept {
+        for (auto& it : series_.items) it.M = 0;
+        return false;
+    }
+
     void series_loop(int n) noexcept {
+        try {
+            read_series(n);
+        } catch (const std::exception& e) { // no memory for a buffer
+            std::fprintf(stderr, "[ds41_engine] Engram read ahead of a prefill failed: %s\n", e.what());
+        }
+        {
+            std::lock_guard<std::mutex> lk(series_.mu);
+            for (auto& it : series_.items) it.ready = true; // ok stays false where nothing was read
+        }
+        series_.cv.notify_all();
+    }
+
+    // One read after the other. The first layer has only layer 0 in front of it, the second one twelve layers.
+    void read_series(int n) {
         for (size_t i = 0u; i < series_.items.size(); ++i) {
             SeriesItem& it = series_.items[i];
             const size_t s = i % static_cast<size_t>(n);
