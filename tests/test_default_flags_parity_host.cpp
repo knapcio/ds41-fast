@@ -280,6 +280,8 @@ int main() {
     assert(ds41::p20bd::env_attn_l2pf_ctas() == 1);
     assert(ds41::p20bd::env_attn_l2pf_pace_ns() == 128u);
     assert(ds41::p20bd::env_attn_l2pf_max_m() == 12);
+    assert(ds41::p20bd::env_attn_l2pf_late_join() == false);
+    assert(ds41::mhc_behind_ar::env_tp1_mhc_side() == false);
     assert(ds41::p20bd::env_z2b_bulk_l2_prefetch() == false);
     assert(ds41::p23b::env_wpr_no_stale_promo() == true);
     {

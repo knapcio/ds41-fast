@@ -1187,6 +1187,7 @@ bool Ds41Tp4Runtime::init(
     mhc_core_fork_task_    = nullptr;
     mhc_side_decode_scope_ = false;
     mhc_side_prefill_      = false;
+    mhc_one_node_side_     = false;
     mhc_shard_attn_        = false;
     mhc_shard_req_         = MhcShardReq{};
     mhc_attn_tx_forked_    = false;
@@ -1372,6 +1373,10 @@ bool Ds41Tp4Runtime::init(
         }
         if (off_reason != nullptr)
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
+        mhc_one_node_side_ = !tp_policy_.uses_rdma && mbar::env_tp1_mhc_side() && mhc_side_mode_ != mbar::MhcSideStreamMode::kOff;
+        if (mhc_one_node_side_)
+            std::fprintf(stderr, "[ds41_tp4] rank=0 DS41_TP1_MHC_SIDE=1 (decode mHC projections beside the attention core%s)\n",
+                         mbar::side_stream_ffn(mhc_side_mode_) ? " and the router" : "");
         if (!eff_shard_attn) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=0 (%s)\n", weights_->rank(),
                          !req_shard_attn ? "off" : !mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0"
@@ -2870,8 +2875,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     const size_t mask_bytes = (static_cast<size_t>(std::max(cfg_.max_batch_tokens, 1)) + 3u) & ~static_cast<size_t>(3u);
 
-    tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, std::getenv("DS41_TP2_PROMO_STREAM"));
-    tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, std::getenv("DS41_TP2_COLD_BESIDE"));
+    tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_PROMO_STREAM"));
+    tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_COLD_BESIDE"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
         !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||

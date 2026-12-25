@@ -503,6 +503,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (d_mhc_rsqrt_ != nullptr) && (d_mhc_rsqrt_b_ != nullptr);
     const bool ar_overlap_avail =
         comm_.ar_overlap_supported && static_cast<bool>(comm_.set_next_ar_overlap_fn);
+    const auto one_node_side = [&](bool ffn) {
+        return ds41::mhc_behind_ar::one_node_side_stream(mhc_one_node_side_, mhc_side_decode_scope_, mhc_side_mode_, ffn);
+    };
     const bool defer_attn_mhc = ds41::mhc_behind_ar::can_defer_mhc_behind_ar({
         mhc_behind_ar_,
         force_prefill_kernels,
@@ -515,6 +518,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         lw.hc_attn_fn.dtype == ds41::pack::DTYPE_F32,
         lw.attn_norm.dtype == ds41::pack::DTYPE_BF16,
         has_p17b_scratch,
+        one_node_side(/*ffn=*/false),
     });
     const bool defer_ffn_mhc = ds41::mhc_behind_ar::can_defer_mhc_behind_ar({
         mhc_behind_ar_,
@@ -528,6 +532,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32,
         lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16,
         has_p17b_scratch,
+        one_node_side(/*ffn=*/true),
     });
 
     // DS41_FORCE_PREFILL_FAST bit 8: the prefill class splits its fused mHC kernel. The input of the
@@ -1676,6 +1681,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32,
             next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16,
             has_p17b_scratch,
+            one_node_side(/*ffn=*/false),
         });
         if (defer_next_attn_mhc) {
             // Pass 17B: Defer Layer L+1 Attention mHC projection into Layer L+1 Attention's AR window!

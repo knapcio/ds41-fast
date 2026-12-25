@@ -154,6 +154,19 @@ inline constexpr bool side_stream_ffn(MhcSideStreamMode m) noexcept {
     return m == MhcSideStreamMode::kCoreAndFfn || m == MhcSideStreamMode::kEntry;
 }
 
+// DS41_TP1_MHC_SIDE (opt-in, only "1"): one node has no AllReduce to hide the projection behind, so it runs on the main
+// stream. But the attention core leaves DRAM idle there too. With "1" the projections use the side stream as chosen by
+// DS41_MHC_SIDE_STREAM. The consumer of their output joins it (`ensure_ran`), as on every path without a ring.
+// Only inside a decode graph segment: elsewhere nothing forks, and the projection would just run later.
+inline bool env_tp1_mhc_side() noexcept {
+    const char* v = std::getenv("DS41_TP1_MHC_SIDE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline constexpr bool one_node_side_stream(bool enabled, bool decode_segment, MhcSideStreamMode mode, bool ffn) noexcept {
+    return enabled && decode_segment && (ffn ? side_stream_ffn(mode) : side_stream_attn(mode));
+}
+
 // The side stream is used only inside decode graph segments (captured or
 // eager). Prefill and every other caller keep the single-stream order, which
 // left TTFT +7-10 ms on short prompts (M 77-117, eager) in the first TP4 A/B.
@@ -325,6 +338,7 @@ struct MhcBehindArPolicyInput {
     bool hc_fn_is_f32          = false;
     bool norm_is_bf16          = false;
     bool has_dedicated_scratch = false;
+    bool one_node_side         = false; // see one_node_side_stream(), for the sublayer in question
 };
 
 inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
@@ -332,8 +346,8 @@ inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
     if (in.force_prefill_kernels || in.sp_active) return false;
     if (in.M <= 0 || in.M > kMhcBehindArMaxM || in.M_q != in.M) return false;
     if ((in.H & 63) != 0 || in.H < 2560) return false;
-    if (!ds41::tp::tp_feature_policy(in.world_size).mhc_behind_ar) return false;
-    if (!in.ar_overlap_supported) return false;
+    const auto policy = ds41::tp::tp_feature_policy(in.world_size);
+    if (policy.uses_rdma ? !(policy.mhc_behind_ar && in.ar_overlap_supported) : !in.one_node_side) return false;
     if (!in.hc_fn_is_f32 || !in.norm_is_bf16) return false;
     if (!in.has_dedicated_scratch) return false;
     return true;

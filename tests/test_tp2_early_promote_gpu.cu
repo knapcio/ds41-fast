@@ -232,6 +232,14 @@ int main() {
                 r.promote(grid, true);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear());
+                // The same with the fault word of the GPU, which neither half may overlook.
+                r.arm(9, true); r.land(false); r.land(true); r.w2_done(9);
+                *r.d_fault = kTp2FaultTimeout;
+                r.early(grid);
+                r.promote(grid, true);
+                CHECK_CUDA(cudaStreamSynchronize(r.s));
+                for (uint8_t b : r.slots()) CHECK(b == 0xEE);
+                CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear());
             }
             for (const int grid : {16, 48, 96}) {
                 cudaEvent_t ev[4];

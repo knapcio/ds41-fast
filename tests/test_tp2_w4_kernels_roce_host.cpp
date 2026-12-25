@@ -817,7 +817,8 @@ static void test_graph_resilience_and_side_stream_join() {
         REQUIRE(s32.find("dspark_body_graphs_.advance_capture_step();") != std::string::npos);
 
         // Only one and two nodes join the attention window's prefetch before wo_a and prefetch idx_wq_b.
-        REQUIRE(s25.find("attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload)") != std::string::npos);
+        REQUIRE(s25.find("attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload && "
+                         "!ds41::p20bd::env_attn_l2pf_late_join())") != std::string::npos);
         REQUIRE(s25.find("attn_l2pf_join_guard.join()") == std::string::npos);
         REQUIRE(s25.find("if (tp_policy_.nvme_offload && run_kv_src_write_here && is_idx_layer_cur") != std::string::npos);
         // The others rely on these joins: a decode segment (captured or eager), the three ends of forward_tokens, one layer.
