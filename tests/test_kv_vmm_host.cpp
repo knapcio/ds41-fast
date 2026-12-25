@@ -483,11 +483,18 @@ static void test_slow_pages_refuse_in_time_and_get_further() {
     REQ_CHECK(refused >= 2 && be.kept == 0 && be.asked == static_cast<int>(pages));
     REQ_CHECK(st.mapped_slabs() == 3);
 
-    // Only a try that ran out of time is repeated, and not without end. One more page after the limit, 3.7 s in the
-    // slowest case measured, still ends well before the deadline.
-    int left = 2;
-    REQ_CHECK(!retry_slow_grow(4, left) && left == 2);
-    REQ_CHECK(retry_slow_grow(kGrowBudgetMs, left) && retry_slow_grow(kGrowBudgetMs + 3700, left) && !retry_slow_grow(kGrowBudgetMs, left) && left == 0);
+    // Only a try that ran out of time is repeated. One without a new page counts, and after kMaxSlowGrows of them in a
+    // row the growth gives up.
+    SlowGrows g;
+    REQ_CHECK(!retry_slow_grow(4, 9u, g) && g.left == kMaxSlowGrows && g.kept == 0u);
+    for (size_t kept = 1u; kept <= 100u; ++kept) REQ_CHECK(retry_slow_grow(kGrowBudgetMs, kept, g));
+    for (int i = 0; i + 1 < kMaxSlowGrows; ++i) REQ_CHECK(retry_slow_grow(kGrowBudgetMs, 100u, g));
+    REQ_CHECK(retry_slow_grow(kGrowBudgetMs, 101u, g) && g.left == kMaxSlowGrows);
+    // Two nodes that lose and win back the same pages in turn make no progress.
+    int tries = 0;
+    while (tries < 1000 && retry_slow_grow(kGrowBudgetMs, (tries & 1) != 0 ? 101u : 0u, g)) ++tries;
+    REQ_CHECK(tries == kMaxSlowGrows && !retry_slow_grow(kGrowBudgetMs, 101u, g));
+    // One more page after the limit, 3.7 s in the slowest case measured, still ends well before the deadline.
     REQ_CHECK(kGrowBudgetMs + 3700 < kDefaultTxTimeoutMs * 2 / 3);
 }
 
