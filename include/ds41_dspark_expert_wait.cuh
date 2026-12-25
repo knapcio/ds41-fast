@@ -7,7 +7,14 @@
 
 namespace ds41::dspark_expert_cache {
 
-inline constexpr uint32_t kMaxSpins = 200000000u; // about 13 s at 64 ns a turn, as the main model
+// The host gives up after DsparkExpertStore::kReadLimitMs. This is for a host that does not answer at all.
+inline constexpr uint64_t kWaitLimitNs = 20000000000ull;
+
+__device__ __forceinline__ uint64_t dspark_wait_clock_ns() {
+    uint64_t ns = 0u;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+    return ns;
+}
 
 template <bool PDL>
 __global__ void __launch_bounds__(kExperts, 1) dspark_expert_wait_kernel(
@@ -43,10 +50,11 @@ __global__ void __launch_bounds__(kExperts, 1) dspark_expert_wait_kernel(
         p->layer = static_cast<uint32_t>(w.layer);
         ds41::tp2::abi_dev_st_release_sys_u64(&p->req_seq, seq);
         uint32_t fault = ds41::tp2::abi_dev_ld_acquire_sys_u32(&p->gpu_fault);
-        for (uint32_t spins = 0u; fault == kFaultNone && ds41::tp2::abi_dev_ld_acquire_sys_u64(&p->done_seq) < seq;) {
+        const uint64_t since = dspark_wait_clock_ns();
+        while (fault == kFaultNone && ds41::tp2::abi_dev_ld_acquire_sys_u64(&p->done_seq) < seq) {
             fault = ds41::tp2::abi_dev_ld_acquire_sys_u32(&p->fault);
             if (fault != kFaultNone) break;
-            if (++spins >= kMaxSpins) { fault = kFaultTimeout; break; }
+            if (dspark_wait_clock_ns() - since > kWaitLimitNs) { fault = kFaultTimeout; break; }
             __nanosleep(64u);
         }
         if (fault == kFaultNone) fault = ds41::tp2::abi_dev_ld_acquire_sys_u32(&p->fault);

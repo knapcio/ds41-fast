@@ -370,7 +370,7 @@ int test_faults(Fixture& f) {
         }
         if (graph) CUDA(cudaGraphExecDestroy(g));
         const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        const bool ok = (seen & want) != 0u && t < limit_s;
+        const bool ok = seen == want && t < limit_s;
         std::printf("%s %s: fault %u after %.2f s\n", ok ? "PASS" : "FAIL", what, seen, t);
         bad += !ok;
     };
@@ -395,7 +395,7 @@ int test_faults(Fixture& f) {
           expect("other reads never end", sv, dx::kFaultRead, 10.0, graph); sv.arbiter.exit_p0_w13(); }
     }
     { File good; Served sv(good, dx::kMinSlots); // nobody answers: the GPU's own limit
-      expect("no answer at all", sv, dx::kFaultTimeout, 180.0, false); }
+      expect("no answer at all", sv, dx::kFaultTimeout, 30.0, false); }
     return bad;
 }
 

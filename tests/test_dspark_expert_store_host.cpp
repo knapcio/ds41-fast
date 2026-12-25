@@ -251,6 +251,7 @@ void test_sinks(const std::string& path) {
             CHECK(w && c && r.ldr.is_tensor_skipped(w) == (slots != 0) && !r.ldr.is_tensor_skipped(c));
             CHECK(r.ldr.tensor_data(c)[0] == byte_of(5000u + (2u * 128u + 127u) * 3u + 2u, 0u));
             CHECK(r.store.empty() == (slots == 0));
+            CHECK(slots != 0 || (!r.store.page() && !r.store.pool() && r.store.pool_bytes() == 0u)); // off costs no memory
             if (slots == 0) continue;
             CHECK(r.store.open(path, &err) && r.store.ready() && !r.store.open(path + ".none"));
             Gpu g(r.store);
