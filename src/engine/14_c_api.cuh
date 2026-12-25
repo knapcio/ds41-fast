@@ -2757,7 +2757,7 @@ static ds41_status_t ds41_engine_submit_internal(
             const auto leaders = split_leaders_locked(engine, req_ns_id, req_salt_id);
             const int best = ds41::prefix_split::pick_leader(
                 leaders, prompt_tokens, P, resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0),
-                ds41::prefix_split::min_tokens(static_cast<int>(engine->cfg.world_size)));
+                ds41::prefix_split::min_tokens(static_cast<int>(engine->cfg.world_size)), passes.shared());
             if (best >= 0) {
                 const auto& l = leaders[static_cast<size_t>(best)];
                 inflight = ds41::prefix_resume::InflightChoice{ds41::prefix_resume::InflightAction::kHold, {}, l.slot_id,
@@ -3809,9 +3809,10 @@ static void submit_shared_beginning(
             common = std::max(common, ds41::prefix_resume::common_prefix_len(q.prompt.data(), q.prompt.size(), prompt, prompt_len));
         }
         cut = ps::cut_point(prompt, P, common, min_len);
-        if (!ps::worth(cut, P, reuse, min_len) || !ps::continuation_allowed(cut, P, engine->max_prefill_chunk, disp)) return;
+        const bool short_only = expert_passes_locked(engine).shared();
+        if (!ps::worth(cut, P, reuse, min_len, short_only) || !ps::continuation_allowed(cut, P, engine->max_prefill_chunk, disp)) return;
         // Another internal request prefills such a beginning already: this one holds for it.
-        if (ps::pick_leader(split_leaders_locked(engine, ns, salt), prompt, P, reuse, min_len) >= 0) return;
+        if (ps::pick_leader(split_leaders_locked(engine, ns, salt), prompt, P, reuse, min_len, short_only) >= 0) return;
         ds41::KvAdmissionBudget b;
         const auto* pool = &engine->tp4_runtime.kv_pool();
         reserve_active_kv_budget_locked(engine, pool, b);
