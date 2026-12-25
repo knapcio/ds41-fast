@@ -21,6 +21,7 @@
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_pack.h"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_sampler.hpp"
 #include "tp2_sim_pool.hpp"
 
@@ -200,8 +201,11 @@ struct ForwardOutput {
     __nv_bfloat16 *h_final_hidden_bf16_out = nullptr, *h_streams4_bf16_out = nullptr;
     std::vector<uint32_t> sampled;
 };
-struct Tensor { uint32_t dtype; };
-struct LayerWeights { Tensor hc_attn_fn{pack::DTYPE_F32}, attn_norm{pack::DTYPE_BF16}; bool shared_replicated = true; };
+struct DenseTensorView { uint32_t dtype; bool valid() const { return true; } };
+struct LayerWeights {
+    DenseTensorView hc_attn_fn{pack::DTYPE_F32}, attn_norm{pack::DTYPE_BF16}, hc_ffn_fn{pack::DTYPE_F32}, ffn_norm{pack::DTYPE_BF16};
+    bool shared_replicated = true;
+};
 struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxSlots] = {}; };
 
 // Kernels that 28c launches itself.
@@ -323,6 +327,7 @@ public:
         float* rsqrt;
         uint8_t *act_fp8, *act_scale;
         int rows, class_rows;
+        float *next_pre = nullptr, *next_post = nullptr, *next_comb = nullptr;
     };
     struct Tp1LmBind;
     struct Tp1LmOps;
@@ -363,6 +368,10 @@ public:
     bool tp1_lm_keep_expert_input(const uint8_t*, const uint8_t*, int, bool, std::string*);
     bool tp1_lm_split() const noexcept { return weights_->world_size() > 1; }
     bool tp1_lm_has_shared(int layer) const noexcept;
+    bool tp1_lm_one_pass(int layer, int rows) const noexcept;
+    bool mhc_w1(int mode, int rows) const noexcept { // as in 27_layer_forward.cuh
+        return (mhc_mask & mode) != 0 && rows >= prefill_p21b::kMhcW1MinRows && weights_->world_size() == 1;
+    }
     bool forward_tokens_tp1_layer_major(const int32_t*, const int32_t*, const int32_t*, const tp1_lm::Group&,
                                         const SampleParams*, ForwardOutput*, std::string*, uint32_t);
     // Has its own test (test_shared_prefill_host). Here only: which chunks it gets.
@@ -448,18 +457,31 @@ public:
         return true;
     }
 
+    // With DS41_PREFILL_MHC_W1 the coefficients come with it. In one pass h4 is not stored: d_h4_a_ gets junk instead, and
+    // so do the mixes that nobody may read any more.
     template <class Sub>
-    void launch_ffn_to_next(int layer, const LayerWeights& next, const Sub* sub, const FfnToNextRows& v) {
+    bool launch_ffn_to_next(int layer, const LayerWeights& next, const Sub* sub, const FfnToNextRows& v) {
         CHECK(&next == &weights_->layer(layer + 1) && v.rows > 0 && v.class_rows >= v.rows &&
               (!forward_is_prefill_ || v.class_rows >= 1024)); // a group has no other kernel class
         const auto at = size_t(v.rsqrt - d_mhc_rsqrt_);
         CHECK(v.x_norm == d_x_norm_ + at * H && v.act_fp8 == d_act_fp8_ + at * H && v.act_scale == d_act_scale_ + at * (H / 32) &&
-              v.mixes == d_hc_mixes_ + at * 24u && v.h4_out == d_h4_a_ + at * kHcMult * H);
+              v.mixes == d_hc_mixes_ + at * 24u && (v.h4_out == d_h4_a_ + at * kHcMult * H || (v.h4_out == nullptr && at == 0u)));
+        const bool done = v.next_pre != nullptr;
+        CHECK((done || v.h4_out != nullptr) && done == (v.next_post != nullptr && v.next_comb != nullptr && v.next_pre == d_pre_mix_b_));
         enqueue(stream_, [=] {
             // The tag stands for the other kernel: a fusion that the run chunk by chunk does not have shows.
-            PostUpdate<Sub>::apply(v.h4_b, sub, v.post, v.comb, v.h4_out, v.rows, 0x5A5Au);
-            project(layer + 1, v.h4_out, v.pre_mix, int(at), v.rows);
+            __nv_bfloat16* const h4 = v.h4_out ? v.h4_out : d_h4_tmp_;
+            PostUpdate<Sub>::apply(v.h4_b, sub, v.post, v.comb, h4, v.rows, kFused);
+            project(layer + 1, h4, v.pre_mix, int(at), v.rows);
+            if (!done) return;
+            each_probe(v.rows, [&](int r) {
+                float* const mixes = d_hc_mixes_ + (at + size_t(r)) * 24u;
+                for (int k = 0; k < kHcMult; ++k) v.next_post[r * kHcMult + k] = std::exchange(mixes[k], NAN);
+                for (int k = 0; k < 16; ++k) v.next_comb[r * 16 + k] = NAN; // this model has its coefficients in next_post
+                if (v.h4_out == nullptr) for (int c : kCols) d_h4_a_[size_t(r) * kHcMult * H + c].bits = 0xDEADu;
+            });
         });
+        return done;
     }
 
     bool forward_single_layer_impl(int layer, const int32_t* h_slots, const int32_t* h_tokens, const int32_t* h_pos, int M,
@@ -487,6 +509,15 @@ public:
             }
             for (int r = 0; r < M; ++r) engram.push_back(mix(uint32_t(h_tokens[r]), uint32_t(h_pos[r] * 64 + layer)));
         }
+        // DS41_PREFILL_MHC_W1, as step 2 of 27_layer_forward.cuh: the update behind the last experts may still be due, the
+        // coefficients of the experts then go where the ones it needs came from, and their input goes into the frame.
+        const bool one_pass = tp1_lm_one_pass_, direct = tp1_lm_frame_ != nullptr && mhc_w1(prefill_p21b::kMhcW1Frame, M);
+        CHECK(!one_pass || (tp1_lm_frame_ != nullptr && carry.attn_mhc_sinkhorn_done));
+        const Tp1LmFrame f = tp1_lm_frame_ ? *tp1_lm_frame_ : Tp1LmFrame{};
+        uint8_t* const act_fp8   = direct ? f.act_fp8 : d_act_fp8_;
+        uint8_t* const act_scale = direct ? f.act_scale : d_act_scale_;
+        one_passes += one_pass;
+        directs    += direct;
         enqueue(stream_, [=, h4_b = d_h4_b_, topk = d_comp_topk_, topk_n = d_comp_topk_n_, eids = d_router_eids_,
                           rw = d_router_rw_, post = d_hc_post_, comb = d_hc_comb_, slots = d_slot_ids_, pos = d_positions_,
                           shared = d_shared_out_] {
@@ -497,6 +528,13 @@ public:
             if (!carry.attn_input_ready) project(layer, h4 + size_t(lo) * kHcMult * H, pre_mix + size_t(lo) * kHcMult, lo, own);
             if (sp) link_->allgather(weights_->rank(), 3u, d_x_norm_.p, size_t(sp_stride(M))); // for the window and the keys
             if (layer == 2 || layer == 8 || layer == 14) write_kv(src, ratio, pos, M);
+            const __nv_bfloat16* in = h4;
+            if (one_pass && !stale_h4) {
+                PostUpdate<float>::apply(h4_b, f.moe_out, f.hc_post, f.hc_comb, d_h4_tmp_, M, kFused);
+                in = d_h4_tmp_;
+            }
+            float* const ffn_post = one_pass ? f.hc_post : post;
+            float* const ffn_comb = one_pass ? f.hc_comb : comb;
             uint32_t win = kv.window[size_t(layer)];
             std::vector<uint32_t> xs(size_t(sp_pad(M)));
             each_probe_sp(M, [&](int r) {
@@ -518,31 +556,33 @@ public:
                 }
                 if (r < lo || r >= lo + own) return; // the streams of the other rank
                 for (int k = 0; k < kHcMult; ++k) {
+                    const float coeff = carry.attn_mhc_sinkhorn_done ? post[r * kHcMult + k] : d_hc_mixes_[size_t(r) * 24u + k];
                     for (int c : kCols) {
                         const size_t i = (size_t(r) * kHcMult + k) * H + c;
-                        h4_b[i].bits = uint16_t(mix(mix(h4[i].bits, att), uint32_t(c) ^ bits(d_hc_mixes_[size_t(r) * 24u + k])));
+                        h4_b[i].bits = uint16_t(mix(mix(in[i].bits, att), uint32_t(c) ^ bits(coeff)));
                     }
                 }
                 const uint32_t x = xs[size_t(r)] = mix(att, h4_b[(size_t(r) * kHcMult + 1) * H + 31].bits);
                 for (int k = 0; k < kHcMult; ++k) {
                     pre_mix[r * kHcMult + k] = real(mix(x, uint32_t(k)));
-                    post[r * kHcMult + k]    = real(mix(x, uint32_t(k + 10)));
+                    ffn_post[r * kHcMult + k] = real(mix(x, uint32_t(k + 10)));
                 }
-                for (int k = 0; k < 16; ++k) comb[r * 16 + k] = real(mix(x, uint32_t(k + 20)));
+                for (int k = 0; k < 16; ++k) ffn_comb[r * 16 + k] = real(mix(x, uint32_t(k + 20)));
             });
             if (sp) link_->allgather(weights_->rank(), 4u, xs.data(), size_t(sp_stride(M))); // the experts take all rows
             each_probe_sp(M, [&](int r) {
                 const uint32_t x = xs[size_t(r)];
                 for (int c : kCols) {
-                    d_act_fp8_[size_t(r) * H + c]          = uint8_t(mix(x, uint32_t(c)));
-                    d_act_scale_[size_t(r) * H / 32 + c / 32] = uint8_t(mix(x, uint32_t(c / 32 + 7000)));
+                    if (direct) d_act_fp8_[size_t(r) * H + c] = d_act_scale_[size_t(r) * H / 32 + c / 32] = 0xEEu; // stale
+                    act_fp8[size_t(r) * H + c]                = uint8_t(mix(x, uint32_t(c)));
+                    act_scale[size_t(r) * H / 32 + c / 32]    = uint8_t(mix(x, uint32_t(c / 32 + 7000)));
                     shared[size_t(r) * H + c]              = has_shared ? real(mix(x, uint32_t(c + 9000 + weights_->rank()))) : NAN;
                 }
             });
             kv.window[size_t(layer)] = win;
             // Router: ascending experts, of every row.
             for (int r = 0; r < M; ++r) {
-                const uint32_t x = probed_sp(r, M) ? mix(win, d_act_fp8_[size_t(r) * H]) : mix(uint32_t(pos[r]), uint32_t(layer));
+                const uint32_t x = probed_sp(r, M) ? mix(win, act_fp8[size_t(r) * H]) : mix(uint32_t(pos[r]), uint32_t(layer));
                 for (int k = 0; k < kTopK; ++k) {
                     constexpr int span = kNumRoutedExperts / kTopK;
                     const uint32_t h = mix(x, uint32_t(k));
@@ -551,7 +591,7 @@ public:
                 }
             }
         });
-        if (tp1_lm_frame_ != nullptr) return tp1_lm_keep_expert_input(d_act_fp8_, d_act_scale_, M, has_shared, err);
+        if (tp1_lm_frame_ != nullptr) return tp1_lm_keep_expert_input(act_fp8, act_scale, M, has_shared, err);
 
         Tp2PrefillChunk c{};
         c.act_fp8 = d_act_fp8_; c.act_scale = d_act_scale_; c.shared = has_shared ? d_shared_out_ : nullptr; c.out = d_moe_out_; c.M = M;
@@ -811,6 +851,9 @@ public:
     std::array<int, kNumLayers> sweeps{}, cold_reads{};
     std::array<int, 3> engram_ahead{}; // layer, first position and rows of the Engram rows in the prefetch buffers
     int  forwards = 0, quiesced = 0, wasted_prestreams = 0, fail_at_layer = -1, glp_layer = -1, prestream_layer = -1, topk_owner_ = -1;
+    int  mhc_mask = 0, one_passes = 0, directs = 0; // DS41_PREFILL_MHC_W1
+    bool mhc_onthefly_fp32_ = true, tp1_lm_one_pass_ = false, stale_h4 = false;
+    static constexpr uint32_t kFused = 0x5A5Au;
     bool prestream_valid = false, nvme_faulted = false, quarantined = false, sp_world = false, refuse_loan = false;
 
     Stream main_, aux_;
@@ -864,6 +907,8 @@ public:
         __nv_bfloat16* operator+(size_t n) const { return reinterpret_cast<__nv_bfloat16*>(uintptr_t(1) << 40) + n; } // never read
     } d_x_norm_{buf<uint32_t>(1)};
     float *d_hc_mixes_ = buf<float>(24), *d_hc_post_ = buf<float>(4), *d_hc_comb_ = buf<float>(16), *d_pre_mix_a_ = buf<float>(4);
+    float *d_pre_mix_b_ = buf<float>(4);
+    __nv_bfloat16* d_h4_tmp_ = buf<__nv_bfloat16>(4 * H); // registers of the kernels that take h4 without a store
     int32_t *d_comp_topk_ = buf<int32_t>(kIndexTopK), *d_comp_topk_n_ = buf<int32_t>(1), *d_cand_count_ = buf<int32_t>(1);
     int32_t *d_slot_ids_ = buf<int32_t>(1), *d_positions_ = buf<int32_t>(1), *d_token_ids_ = buf<int32_t>(1);
     int32_t *d_router_eids_ = buf<int32_t>(kTopK), *d_active_exp_ = buf<int32_t>(1), *d_expert_offs_ = buf<int32_t>(1);
@@ -1197,7 +1242,7 @@ struct Result {
     std::vector<uint32_t>  sampled;
     std::array<int, ds41::kNumLayers> sweeps{}, cold_reads{};
     uint64_t fallbacks = 0;
-    int      loans = 0, wasted = 0;
+    int      loans = 0, wasted = 0, one_passes = 0, directs = 0;
 };
 
 int32_t token_at(int pos) { return int32_t(mix(uint32_t(pos), 4242u) >> 8); }
@@ -1283,6 +1328,9 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
     r.fallbacks = rt.tp1_lm_fallbacks_;
     r.loans     = rt.tp2_proxy_.loans;
     r.wasted    = rt.wasted_prestreams;
+    r.one_passes = rt.one_passes;
+    r.directs    = rt.directs;
+    CHECK(!rt.tp1_lm_one_pass_);
     return r;
 }
 
@@ -1341,6 +1389,31 @@ void test_bits(int ranks) {
 }
 
 // If one rank cannot take the group, both run the chunks one by one.
+// DS41_PREFILL_MHC_W1: the input of the experts straight in the frame, and h4 updated once per layer. The buffers that
+// this leaves stale get junk. Chunks with few rows, the first layer and those behind Engram keep the old order.
+void test_mhc_w1() {
+    const auto with = [](int mask, bool stale = false) {
+        return [=](Runtime& rt) { rt.mhc_mask = ds41::prefill_p21b::parse_mhc_w1(std::to_string(mask).c_str()), rt.stale_h4 = stale; };
+    };
+    struct Case { int from, total, large; }; // `large`: chunks of 1,024 rows and more that share their sweeps
+    for (const Case& c : {Case{0, 2 * kChunk, 2}, Case{0, 4 * kChunk, 4}, Case{0, 3 * kChunk + 2600, 4}, Case{0, 3 * kChunk + 700, 3},
+                          Case{1037, 1037 + 4 * kChunk, 4}}) {
+        const Result off = run(c.from, c.total, 0);
+        for (int mask : {0, 1, 2, 3, 4, 5, 7, 15}) {
+            const Result on = run(c.from, c.total, 4, with(mask));
+            CHECK(on.kv == off.kv && on.sampled == off.sampled && on.loans == 1 && on.fallbacks == 0u);
+            CHECK(on.directs == (mask & 2 ? c.large * lm::kEncoderLayers : 0));
+            CHECK(on.one_passes == ((mask & 5) == 5 ? c.large * (lm::kEncoderLayers - 1 - ds41::kNumEngramLayers) : 0));
+        }
+    }
+    // The junk is seen: a one-pass attention that reads the shared h4 gives other bits.
+    const Result off = run(0, 4 * kChunk, 0), bad = run(0, 4 * kChunk, 4, with(7, true));
+    CHECK(!(bad.kv == off.kv) && bad.sampled != off.sampled);
+    // No effect with two ranks.
+    const Result two = run2(0, 4 * kChunk, 4), same = run2(0, 4 * kChunk, 4, [](Runtime& rt, int) { rt.mhc_mask = 15; });
+    CHECK(same.kv == two.kv && same.sampled == two.sampled && same.directs == 0 && same.one_passes == 0);
+}
+
 void test_two_ranks_agree() {
     const int total = 4 * kChunk;
     const Result off = run2(0, total, 0);
@@ -1492,6 +1565,7 @@ int main() {
     test_lending_with_proxy();
     test_bits(1);
     test_bits(2);
+    test_mhc_w1();
     test_two_ranks_agree();
     test_two_tails();
     test_fallbacks();

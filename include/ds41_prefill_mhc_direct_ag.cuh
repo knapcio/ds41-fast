@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace ds41::prefill_p21b {
 
@@ -67,6 +68,29 @@ inline bool env_prefill_mhc_pipe() noexcept {
     return s_on;
 }
 
+// DS41_PREFILL_MHC_W1: the mHC steps of a prefill chunk if one rank has all rows. A sum of
+//   1  P21B with FP32 sublayer outputs and the router of P43B instead of P13E, a Sinkhorn launch and the router;
+//   2  layer-major encoder: the FFN input goes straight into the frame of the chunk instead of through a copy;
+//   4  layer-major encoder, needs 1: h4 is read twice and written once per layer. The update behind the experts and the
+//      one behind the next attention share a pass, and the attention input between them comes from h4 without a store;
+//   8  needs 1: the attention writes BF16. P21B would round its FP32 output before the first use.
+inline constexpr int kMhcW1P21b = 1, kMhcW1Frame = 2, kMhcW1OnePass = 4, kMhcW1AttnBf16 = 8;
+inline constexpr int kMhcW1Default = 0;
+inline constexpr int kMhcW1MinRows = 1024;
+
+inline constexpr int parse_mhc_w1(const char* v) noexcept {
+    if (!v || v[0] == '\0') return kMhcW1Default;
+    int m = 0;
+    for (; *v >= '0' && *v <= '9' && m < 16; ++v) m = m * 10 + (*v - '0');
+    if (*v != '\0' || m > 15) return 0; // a malformed value never enables a path
+    return (m & kMhcW1P21b) ? m : (m & kMhcW1Frame);
+}
+
+inline int env_prefill_mhc_w1() noexcept {
+    static const int s_mask = parse_mhc_w1(std::getenv("DS41_PREFILL_MHC_W1"));
+    return s_mask;
+}
+
 inline bool env_prefill_zero_unpack() noexcept {
     static const bool s_on = parse_p21b_flag(std::getenv("DS41_PREFILL_ZERO_UNPACK"), true);
     return s_on;
@@ -88,6 +112,11 @@ inline constexpr int mhc_p21b_grid(int M, int sm_count = 48, int write_x_norm = 
 inline constexpr size_t mhc_p21b_x_scratch_bytes(int grid, int H) noexcept {
     if (grid <= 0 || H <= 0) return 0u;
     return static_cast<size_t>(grid) * 16u * static_cast<size_t>(H) * 2u; // BF16
+}
+
+// Whether `have` bytes are enough for that scratch. If not, the kernel gets none and works in its x_norm output.
+inline constexpr bool mhc_p21b_x_scratch_fits(size_t have, int grid, int H) noexcept {
+    return grid > 0 && H > 0 && have >= mhc_p21b_x_scratch_bytes(grid, H);
 }
 
 inline constexpr bool should_use_mhc_p21b(
@@ -274,13 +303,16 @@ __device__ __forceinline__ void dev_p21b_discard_l2_128b(void* ptr) {
 // ============================================================================
 // PIPE (DS41_PREFILL_MHC_PIPE): same arithmetic in the same order. Row loads for block d+1 are
 // issued before block d is processed, and FP32 -> FP64 conversions use integer registers.
-template <int MODE, bool DEFER_FFN_NORM = false, bool PIPE = false>
+// SUB_F32 (one rank): bit 0 = `attn_sub` is FP32, bit 1 = `ffn_sub` is, and it is rounded to BF16 here, as
+// rt_mhc_post_update_next_fused_p13e_kernel does. In MODE 1 `attn_*` is the first update of h4 and `ffn_*` the second,
+// whatever sublayers they come from.
+template <int MODE, bool DEFER_FFN_NORM = false, bool PIPE = false, int SUB_F32 = 0>
 __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
     __nv_bfloat16* h4_inout,                         // [M, 4, H] (read-only in MODE 0/2; in-place RW in MODE 1)
-    const __nv_bfloat16* __restrict__ attn_sub_bf16, // [M, H] (MODE 0/1)
+    const void* __restrict__ attn_sub,               // [M, H] BF16 or FP32 (MODE 0/1)
     const float* __restrict__ attn_hc_post,          // [M, 4] (MODE 0/1)
     const float* __restrict__ attn_hc_comb,          // [M, 16] (MODE 0/1)
-    const __nv_bfloat16* __restrict__ ffn_sub_bf16,  // [M, H] or [nb, stride, band_cols] (MODE 1)
+    const void* __restrict__ ffn_sub,                // [M, H] or, BF16 only, [nb, stride, band_cols] (MODE 1)
     const float* __restrict__ ffn_hc_post,           // [M, 4] (MODE 1)
     const float* __restrict__ ffn_hc_comb,           // [M, 16] (MODE 1)
     const float* __restrict__ pre_mix_next,          // [M, 4]
@@ -302,7 +334,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
     int ag_row_bytes = ds41::prefill_p21b::kMoeAgRowBytes,
     float* __restrict__ ffn_inv_rms = nullptr
 ) {
-    static_assert(!DEFER_FFN_NORM || MODE == 0);
+    static_assert(!DEFER_FFN_NORM || MODE == 0 || (MODE == 1 && SUB_F32 != 0));
     constexpr int M_TILE = 16;
     constexpr int K_STEP = 64;
 
@@ -403,15 +435,38 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
         double sq_h4_acc = 0.0;
         double sq_x_acc  = 0.0;
 
-        struct RowIn { uint4 h[4], attn, ffn; };
+        constexpr bool ATTN_F32 = (SUB_F32 & 1) != 0, FFN_F32 = (SUB_F32 & 2) != 0;
+        struct RowIn { uint4 h[4]; std::conditional_t<ATTN_F32, float4[2], uint4[1]> attn; std::conditional_t<FFN_F32, float4[2], uint4[1]> ffn; };
+        // BF16 values of eight columns of a sublayer output.
+        auto sub_pairs = [](const auto& in, float2 (&out)[4]) {
+            if constexpr (sizeof(in) == 2 * sizeof(float4)) {
+                #pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    out[2 * k]     = __bfloat1622float2(__floats2bfloat162_rn(in[k].x, in[k].y));
+                    out[2 * k + 1] = __bfloat1622float2(__floats2bfloat162_rn(in[k].z, in[k].w));
+                }
+            } else {
+                const uint32_t w[4] = {in[0].x, in[0].y, in[0].z, in[0].w};
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) out[k] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[k]));
+            }
+        };
+        auto load_sub = [&](auto& in, const void* sub, size_t off) {
+            if constexpr (sizeof(in) == 2 * sizeof(float4)) {
+                #pragma unroll
+                for (int k = 0; k < 2; ++k)
+                    in[k] = dev_ld_f4_cg_pol(reinterpret_cast<const float4*>(static_cast<const float*>(sub) + off + 4 * k), ef);
+            } else {
+                in[0] = dev_ld_u4_pol(reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(sub) + off), ef);
+            }
+        };
         auto load_row = [&](int blk) {
             const int col = (blk << 6) + c8 * 8;
             RowIn in;
             #pragma unroll
             for (int r = 0; r < 4; ++r)
                 in.h[r] = dev_ld_u4_pol(reinterpret_cast<const uint4*>(h4_inout + h4_base_u + r * H + col), ef);
-            if constexpr (MODE != 2)
-                in.attn = dev_ld_u4_pol(reinterpret_cast<const uint4*>(attn_sub_bf16 + x_base_u + col), ef);
+            if constexpr (MODE != 2) load_sub(in.attn, attn_sub, x_base_u + col);
             if constexpr (MODE == 1) {
                 size_t sub_off;
                 if (ffn_band_cols > 0) {
@@ -425,7 +480,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                 } else {
                     sub_off = x_base_u + col;
                 }
-                in.ffn = dev_ld_u4_pol(reinterpret_cast<const uint4*>(ffn_sub_bf16 + sub_off), ef);
+                load_sub(in.ffn, ffn_sub, sub_off);
             }
             return in;
         };
@@ -516,24 +571,21 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                     dev_st_u4_pol(reinterpret_cast<uint4*>(x_tmp_ptr + x_tmp_base_u + col),
                                   make_uint4(xw[0], xw[1], xw[2], xw[3]), el);
                 } else {
-                    const uint4 av = in.attn, sv = in.ffn;
                     const uint32_t a0[4] = {v0.x, v0.y, v0.z, v0.w};
                     const uint32_t a1[4] = {v1.x, v1.y, v1.z, v1.w};
                     const uint32_t a2[4] = {v2.x, v2.y, v2.z, v2.w};
                     const uint32_t a3[4] = {v3.x, v3.y, v3.z, v3.w};
-                    const uint32_t aa[4] = {av.x, av.y, av.z, av.w};
                     float2 s0[4], s1[4], s2[4], s3[4], sub[4];
                     if constexpr (MODE == 1) {
                         float2 ha0[4], ha1[4], ha2[4], ha3[4], asub[4];
-                        const uint32_t sa[4] = {sv.x, sv.y, sv.z, sv.w};
+                        sub_pairs(in.attn, asub);
+                        sub_pairs(in.ffn, sub);
                         #pragma unroll
                         for (int k = 0; k < 4; ++k) {
                             ha0[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0[k]));
                             ha1[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1[k]));
                             ha2[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2[k]));
                             ha3[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a3[k]));
-                            asub[k] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aa[k]));
-                            sub[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sa[k]));
                         }
                         #pragma unroll
                         for (int r = 0; r < 4; ++r) {
@@ -553,13 +605,13 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
                             }
                         }
                     } else {
+                        sub_pairs(in.attn, sub);
                         #pragma unroll
                         for (int k = 0; k < 4; ++k) {
                             s0[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0[k]));
                             s1[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1[k]));
                             s2[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2[k]));
                             s3[k]  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a3[k]));
-                            sub[k] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&aa[k]));
                         }
                     }
 
@@ -819,12 +871,12 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
 }
 
 // Every P21B launch goes through here, so one switch selects the variant for all paths.
-template <int MODE, bool DEFER_FFN_NORM = false, class... Args>
+template <int MODE, bool DEFER_FFN_NORM = false, int SUB_F32 = 0, class... Args>
 inline void launch_mhc_p21b(int grid, cudaStream_t stream, Args... args) {
     if (ds41::prefill_p21b::env_prefill_mhc_pipe())
-        rt_mhc_p21b_128t_kernel<MODE, DEFER_FFN_NORM, true><<<grid, 128, 0, stream>>>(args...);
+        rt_mhc_p21b_128t_kernel<MODE, DEFER_FFN_NORM, true, SUB_F32><<<grid, 128, 0, stream>>>(args...);
     else
-        rt_mhc_p21b_128t_kernel<MODE, DEFER_FFN_NORM, false><<<grid, 128, 0, stream>>>(args...);
+        rt_mhc_p21b_128t_kernel<MODE, DEFER_FFN_NORM, false, SUB_F32><<<grid, 128, 0, stream>>>(args...);
 }
 
 #endif // defined(__CUDACC__) && defined(DS41_PREFILL_MHC_P21B_DEFINE_KERNELS)
