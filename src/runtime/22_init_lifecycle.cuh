@@ -1187,6 +1187,7 @@ bool Ds41Tp4Runtime::init(
     mhc_core_fork_task_    = nullptr;
     mhc_side_decode_scope_ = false;
     mhc_side_prefill_      = false;
+    mhc_one_node_side_     = false;
     mhc_shard_attn_        = false;
     mhc_shard_req_         = MhcShardReq{};
     mhc_attn_tx_forked_    = false;
@@ -1372,6 +1373,10 @@ bool Ds41Tp4Runtime::init(
         }
         if (off_reason != nullptr)
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=0 (%s)\n", weights_->rank(), off_reason);
+        mhc_one_node_side_ = !tp_policy_.uses_rdma && mbar::env_tp1_mhc_side() && mhc_side_mode_ != mbar::MhcSideStreamMode::kOff;
+        if (mhc_one_node_side_)
+            std::fprintf(stderr, "[ds41_tp4] rank=0 DS41_TP1_MHC_SIDE=1 (decode mHC projections beside the attention core%s)\n",
+                         mbar::side_stream_ffn(mhc_side_mode_) ? " and the router" : "");
         if (!eff_shard_attn) {
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SHARDED=0 (%s)\n", weights_->rank(),
                          !req_shard_attn ? "off" : !mhc_behind_ar_ ? "off: DS41_MHC_BEHIND_AR=0"
