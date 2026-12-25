@@ -833,6 +833,8 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("if (is_tp2_probe(sds)) continue;") < e12.find("sds.k_slot = sds.k_neural + added;"));
     // Live deterministic p_cold fed to step_tree_cost_v2
     CHECK(e12.find("with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())") != std::string::npos);
+    // Exact token or block verification: the text of a seed depends on the depth, so the governor stays out
+    CHECK(e12.find("engine->tp2_dynamic_k_active && !any_exact_bv_elig;") != std::string::npos);
     // Exact per-stream rejects passed into observe_step
     CHECK(e12.find("tp2_step_reject_reqs") != std::string::npos);
     // Startup wiring in 14_c_api.cuh: live avg_resident_cap + TP=2 TreeCostV2 + adaptive dead_rows_tau

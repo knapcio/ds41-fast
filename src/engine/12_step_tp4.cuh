@@ -2195,9 +2195,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // fair round-robin microbatching so every admitted request keeps its full independent proposal
     // depth (neural + dynamic K + wide-copy/stoch-SAM) and full blk>=5 DSpark context.
     if (any_exact_bv_elig) {
-        const int bv_vlim = std::min(
+        int bv_vlim = std::min(
             engine->max_prefill_chunk,
             std::min(engine->decode_max_m, engine->tp4_runtime.logits_buf_rows()));
+        if (nvme_offload_active_locked(engine)) { // the rows of the split decode path (the governor below is off)
+            bv_vlim = std::min(bv_vlim, std::max(1, static_cast<int>(engine->tp4_runtime.tp2_split_decode_row_limit())));
+        }
         int bv_neural_k = std::min(engine->spec_k, ds41::runtime::kMaxSpecK);
         if (engine->draft_dyn_enabled && engine->spec_k >= 5 && engine->draft_max_k > bv_neural_k) {
             bv_neural_k = std::min(engine->draft_max_k, ds41::runtime::kMaxSpecK);
@@ -2241,7 +2244,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     }
     // TP=2 Stage A Dynamic-K Governor: deterministically caps draft depth K and enforces
     // single-pass cache capacity (M * 6 <= min_layer_cap) via round-robin sub-pass slicing.
-    const bool tp2_gov_step = nvme_offload_active_locked(engine) && engine->tp2_dynamic_k_active;
+    // Not for exact Block/Token verification (opt-in): there the text of a seed depends on the draft depth, so neither the
+    // other requests nor the cache misses may change it.
+    const bool tp2_gov_step = nvme_offload_active_locked(engine) && engine->tp2_dynamic_k_active && !any_exact_bv_elig;
     ds41::tp2::DynamicKDecision tp2_k_dec{};
     bool tp2_force_k0 = false;
     if (tp2_gov_step && active_decode > 0) {
@@ -2599,7 +2604,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // DS41_SPEC_TRACE (test only): one line per step of a lone request. In root mode every step drafts
         // `trace_root` tokens and verifies none of them.
         const bool trace_step = engine->spec_trace.on() && elig_ids.size() == 1u;
-        const int trace_root = trace_step ? engine->spec_trace.root_depth(elig_ids[0]) : 0;
+        const int trace_root = trace_step && !any_exact_bv_elig ? engine->spec_trace.root_depth(elig_ids[0]) : 0;
         ds41::spec_trace::Step trace{};
         if (trace_step) {
             const auto& rq = engine->reqs.at(elig_ids[0]);
