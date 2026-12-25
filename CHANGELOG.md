@@ -10,11 +10,11 @@ One and two Sparks, default settings, CUDA 13.5.79 build, vision on, GPU clock c
 
 | Test | Two Sparks | One Spark |
 | :--- | ---: | ---: |
-| `speedbench` quick, one stream (geomean) | **{{tp2.speedbench.geomean}}** | **{{tp1.speedbench.geomean}}** |
-| Code / prose / structured text | {{tp2.speedbench.code}} / {{tp2.speedbench.prose}} / {{tp2.speedbench.structured}} | {{tp1.speedbench.code}} / {{tp1.speedbench.prose}} / {{tp1.speedbench.structured}} |
-| `sparkDash`, 8 streams | {{tp2.sparkdash.c8}} | {{tp1.sparkdash.c8}} |
-| `sparkDash`, cold prefill 32K / 128K | {{tp2.sparkdash.prefill_32k}} / {{tp2.sparkdash.prefill_128k}} | {{tp1.sparkdash.prefill_32k}} / {{tp1.sparkdash.prefill_128k}} |
-| Quality tasks, 2-hop needles | {{tp2.smb.quality}} of 12, {{tp2.smb.needles}} of 24 | {{tp1.smb.quality}} of 12, {{tp1.smb.needles}} of 24 |
+| `speedbench` quick, one stream (geomean) | **51.8** | **19.4** |
+| Code / prose / structured text | 55.8 / 46.5 / 58.0 | 19.8 / 19.2 / 21.4 |
+| `sparkDash`, 8 streams | 110.1 | 30.4 |
+| `sparkDash`, cold prefill 32K / 128K | 8,586 / 9,256 | 4,732 / 5,279 |
+| Quality tasks, 2-hop needles | 11 of 12, 24 of 24 | 11 of 12, 24 of 24 |
 
 All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
 
@@ -23,7 +23,7 @@ All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
 ### New (v0.19.0)
 
 - **One to four Sparks with one launcher:** the number of `DS41_HOSTS` selects the topology, and a single local Spark starts without SSH. Start with [TP=1](docs/tp1.md) or [TP=2](docs/tp2.md).
-- **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`):** the longest pause fell from 13.6 to 3.7&nbsp;s. New prompts wait longer in return; `0` turns it off.
+- **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`):** in a load test the longest pause fell from 13.6 to 3.7&nbsp;s. In other tests of this version it was up to 4.6&nbsp;s. New prompts wait longer in return; `0` turns it off.
 - **Shared beginnings (one and two Sparks, opt-in, `DS41_PREFIX_SPLIT=1`):** new conversations reuse the system prompt and tools of an earlier one. This helps one conversation after the other, but several that start together can get slower.
 - **Quicker first answers (one Spark, `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1`):** experts of short prompts stay in RAM, and a pause is used to read those that the next conversation will probably need. A new prompt of 28 tokens has its first token after 0.9 instead of 1.4&nbsp;s.
 - **Memory set aside at the start (one and two Sparks, `DS41_TP2_HOLD_MIB=1024`):** images and long prompts wait less when free memory is cut into small pieces.

@@ -610,6 +610,8 @@ Measured on one Spark at 2,200&nbsp;MHz, one run per setting. The load is the sa
 | Tokens of that answer in this time, longest pause | 5, 20.3 s | 340, 2.9 s |
 | Four chats without a prompt | 28.7 tokens/s | 28.7 tokens/s |
 
+In another test of this version with `33`, prompts of 600 to 40,000 tokens arrived next to an answer. Its longest pause was 2.7 to 4.6 s, depending on the prompt, and 4.6 s with 800 tokens.
+
 So `33` keeps answers moving, and prompts pay for it: here the first token came after twice the time on average. The prefill itself also runs slower next to an answer. 131K tokens of repeated text took 43.6 s of it instead of 31.0 s, and the time for the answers comes on top.
 
 - Set `0` if the first token of long prompts matters more to you than running answers, for example for a batch of prompts whose answers nobody watches.

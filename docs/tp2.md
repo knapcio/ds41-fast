@@ -9,7 +9,7 @@ Other topologies: [one Spark](tp1.md) · [three](tp3.md) · [four with a switch]
 ## What you get
 
 - **The original model.** What is in RAM decides how fast a token comes, never which token.
-- **Speed:** one answer at {{tp2.speedbench.geomean}}&nbsp;tok/s on average, eight together at {{tp2.sparkdash.c8}}&nbsp;tok/s ([results](#results))
+- **Speed:** one answer at 51.8&nbsp;tok/s on average, eight together at 110.1&nbsp;tok/s ([results](#results))
 - **The same APIs** as with more Sparks: OpenAI and Anthropic, with images, tools and prefix caching
 - **320K tokens** (327,680) per request, prompt and answer together, and **16 request slots**
 
@@ -122,7 +122,7 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3                  # device:GID index
 - **`DS41_HOSTS`** are SSH names. The Spark that you start from needs SSH without a password to both, also to itself.
 - **`DS41_PEERS`** is for the handshake and control messages. Use the addresses of the cable, or those of the management network. The model data always goes over the devices in `DS41_VERBS`.
 
-A start takes {{tp2.start.seconds}}&nbsp;s. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+A start takes 75&nbsp;s. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
 The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 spark-01`.
 
@@ -141,31 +141,31 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 
 ## Results
 
-Measured on {{measured.date}} with one 200G cable and v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, {{tp2.start.free_gib}}&nbsp;GiB of memory were free on each Spark, and RAM held {{tp2.start.experts_avg}} of the 384 experts per layer on average ({{tp2.start.experts_min}} to {{tp2.start.experts_max}}). {{tp2.start.order}}
+Measured on 2026-12-25 with one 200G cable and v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 7.4&nbsp;GiB of memory were free on each Spark, and RAM held 267 of the 384 experts per layer on average (234 to 369). `speedbench`, `sparkDash` with long prompts and `sparkDash` with 8 streams ran on the same server, in this order. SparkModelBench ran after a new start.
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
-| **All (geomean)** | **{{tp2.speedbench.geomean}}&nbsp;tok/s** |
-| Code | {{tp2.speedbench.code}}&nbsp;tok/s |
-| Prose | {{tp2.speedbench.prose}}&nbsp;tok/s |
-| Structured | {{tp2.speedbench.structured}}&nbsp;tok/s |
-| Agentic | {{tp2.speedbench.agentic}}&nbsp;tok/s |
-| Long context | {{tp2.speedbench.longctx}}&nbsp;tok/s |
-| Multilingual | {{tp2.speedbench.multilingual}}&nbsp;tok/s |
+| **All (geomean)** | **51.8&nbsp;tok/s** |
+| Code | 55.8&nbsp;tok/s |
+| Prose | 46.5&nbsp;tok/s |
+| Structured | 58.0&nbsp;tok/s |
+| Agentic | 57.0&nbsp;tok/s |
+| Long context | 54.6&nbsp;tok/s |
+| Multilingual | 43.9&nbsp;tok/s |
 
-30 prompts at temperature 0, up to 160 tokens per answer, first token after {{tp2.speedbench.ttft_s}}&nbsp;s (median). The same tool gave 107.5&nbsp;tok/s on [four Sparks in a ring](switchless-ring.md#benchmarks) (v0.17.0) and 80.7&nbsp;tok/s on [three](tp3.md#benchmarks) (v0.16.0).
+30 prompts at temperature 0, up to 160 tokens per answer, first token after 0.59&nbsp;s (median). The same tool gave 107.5&nbsp;tok/s on [four Sparks in a ring](switchless-ring.md#benchmarks) (v0.17.0) and 80.7&nbsp;tok/s on [three](tp3.md#benchmarks) (v0.16.0).
 
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) prompt | 8K | 32K | 64K | 128K | 256K |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Cold prefill, tokens / TTFT, tok/s | {{tp2.sparkdash.prefill_8k}} | {{tp2.sparkdash.prefill_32k}} | {{tp2.sparkdash.prefill_64k}} | {{tp2.sparkdash.prefill_128k}} | {{tp2.sparkdash.prefill_256k}} |
+| Cold prefill, tokens / TTFT, tok/s | 6,341 | 8,586 | 9,064 | 9,256 | 9,194 |
 
-These prompts are synthetic; ordinary text needs more experts from the SSD, so it takes longer. `sparkDash` itself reports a higher rate, because it subtracts the {{tp2.sparkdash.overhead_s}}&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): {{tp2.sparkdash.net_32k}}&nbsp;tok/s at 32K and {{tp2.sparkdash.net_128k}}&nbsp;tok/s at 128K. That rate compares with the `sparkDash` tables of three and four Sparks. 8 streams together decode {{tp2.sparkdash.c8}}&nbsp;tok/s (prose, temperature 1.0, 400 tokens per answer).
+These prompts are synthetic; ordinary text needs more experts from the SSD, so it takes longer. `sparkDash` itself reports a higher rate, because it subtracts the 0.33&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 9,394&nbsp;tok/s at 32K and 9,476&nbsp;tok/s at 128K. That rate compares with the `sparkDash` tables of three and four Sparks. 8 streams together decode 110.1&nbsp;tok/s (prose, temperature 1.0, 400 tokens per answer).
 
 | [SparkModelBench](https://github.com/enntity/sparkmodelbench), quality part | Result |
 | :--- | :--- |
-| Quality | {{tp2.smb.quality}} of 12 tasks{{tp2.smb.quality_note}} |
-| 2-hop needles, 16K to 128K | {{tp2.smb.needles}} of 24 in {{tp2.smb.needles_s}}&nbsp;s |
-| Prompt NLL, lower is better | {{tp2.smb.nll}} short · {{tp2.smb.nll32}} at 32K · 0 non-finite |
+| Quality | 11 of 12 tasks; the other one ran into the limit for output tokens |
+| 2-hop needles, 16K to 128K | 24 of 24 in 97&nbsp;s |
+| Prompt NLL, lower is better | 1.29630 short · 0.55583 at 32K · 0 non-finite |
 
 Low reasoning effort, suite `19827fe1b246`. The full SparkModelBench with the SparkIndex follows after the release.
 
@@ -185,7 +185,7 @@ More: [known limits of v0.19.0](one-and-two-sparks-details.md#known-limits).
 | The first answers after a start are slow | Normal. The server still learns which experts your texts need. Send a few prompts before you measure |
 | Everything is slower than in the results | Check that both devices of the cable are in `DS41_VERBS`, and measure the cable as shown [above](#cable-and-addresses) |
 | New conversations with the same system prompt and tools start slowly | `DS41_PREFIX_SPLIT=1` keeps that part for later ones ([details](one-and-two-sparks-details.md#shared-beginnings-of-conversations)) |
-| Long prompts or images get HTTP 503 | Set `DS41_TP2_AVG_CAP` to a number. `auto` equals about `{{tp2.start.auto_equals}}` without a desktop session, and each step down frees 360&nbsp;MiB on each Spark |
+| Long prompts or images get HTTP 503 | Set `DS41_TP2_AVG_CAP` to a number. `auto` equals about `256` without a desktop session, and each step down frees 360&nbsp;MiB on each Spark |
 | Everything pauses for seconds after days of use | Free memory is in small pieces: [Long pauses](running.md#long-pauses) |
 
 <a id="settings--tuning"></a>

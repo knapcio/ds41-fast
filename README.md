@@ -13,8 +13,8 @@ Version **v0.19.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3**\* | 136.8&nbsp;tok/s | 17,986&nbsp;tok/s |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ✅ Qualified (opt-in build) | **95.5**\* | 142.2&nbsp;tok/s | 17,630&nbsp;tok/s |
 | **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Qualified | **85.2** | 105.7&nbsp;tok/s | 13,514&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | –‡ | –‡ | {{tp2.sparkdash.prefill_128k}}&nbsp;tok/s‡ |
-| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | –‡ | –‡ | {{tp1.sparkdash.prefill_128k}}&nbsp;tok/s‡ |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | –‡ | –‡ | 9,256&nbsp;tok/s‡ |
+| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | –‡ | –‡ | 5,279&nbsp;tok/s‡ |
 
 \*SparkIndex 2.3 rescales against the fastest entry on the board: `v0.18.0` TP=4 Switchless Ring scores **95.5 (#1 Unchanged / #2 Overall)** uncapped on current anchors (where `v0.15.0` TP=4 Switched scores `93.4`; `95.3` was its score at release). The other columns: GPU clock capped at 2,200&nbsp;MHz.
 
@@ -25,7 +25,7 @@ TP is the number of Sparks that share the model. Build and APIs are the same eve
 ## ✨ What you get
 
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Fast:** 142&nbsp;tok/s on code (195&nbsp;tok/s structured) for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks (with or without a switch); 106 and 437&nbsp;tok/s on three; in `speedbench`, {{tp2.speedbench.geomean}} on two and {{tp1.speedbench.geomean}} on one (one stream)
+- **Fast:** 142&nbsp;tok/s on code (195&nbsp;tok/s structured) for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks (with or without a switch); 106 and 437&nbsp;tok/s on three; in `speedbench`, 51.8 on two and 19.4 on one (one stream)
 - **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms, and cached prompts replay in 4–14&nbsp;ms
 - **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots (one and two Sparks: 320K tokens, 16 slots)
 - **Vision:** PNG and JPEG input, up to 32 images (16,384 image tokens) per request, with 3.55× faster tensor-core image attention and nothing extra to download
@@ -59,12 +59,12 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 
 | Test | TP=2 | TP=1 |
 | :--- | ---: | ---: |
-| One stream, all prompts | **{{tp2.speedbench.geomean}}** | **{{tp1.speedbench.geomean}}** |
-| One stream, prose | {{tp2.speedbench.prose}} | {{tp1.speedbench.prose}} |
-| One stream, code | {{tp2.speedbench.code}} | {{tp1.speedbench.code}} |
-| 8 streams | {{tp2.sparkdash.c8}} | {{tp1.sparkdash.c8}} |
-| Cold prefill, 32K | {{tp2.sparkdash.prefill_32k}} | {{tp1.sparkdash.prefill_32k}} |
-| Cold prefill, 128K | {{tp2.sparkdash.prefill_128k}} | {{tp1.sparkdash.prefill_128k}} |
+| One stream, all prompts | **51.8** | **19.4** |
+| One stream, prose | 46.5 | 19.2 |
+| One stream, code | 55.8 | 19.8 |
+| 8 streams | 110.1 | 30.4 |
+| Cold prefill, 32K | 8,586 | 4,732 |
+| Cold prefill, 128K | 9,256 | 5,279 |
 
 All results: [TP=4 Switched](docs/tp4.md#results) · [TP=4 Ring](docs/switchless-ring.md#benchmarks) · [TP=3](docs/tp3.md#benchmarks) · [TP=2](docs/tp2.md#results) · [TP=1](docs/tp1.md#results) · [benchmarks and methods](docs/benchmarks.md) · [what "lossless" covers](docs/quality.md)
 

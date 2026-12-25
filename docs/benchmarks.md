@@ -84,7 +84,7 @@ How it works, and when a prefix is reused: [prefix caching](running.md#multi-tur
 ## How `sparkDash` measures
 
 - **Decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`.
-- **Prefill** uses cold, unique, synthetic prompts. The rate is tokens / (TTFT − overhead), where the overhead is the median time to first token of three very short prompts: about 0.1&nbsp;s on three and four Sparks, but {{tp2.sparkdash.overhead_s}}&nbsp;s on two and {{tp1.sparkdash.overhead_s}}&nbsp;s on one, which read experts from the SSD even for a short prompt. So on one and two Sparks this net rate is clearly higher than tokens / TTFT; the pages for [one](tp1.md) and [two](tp2.md) Sparks give both. The TTFT column is the full measured time.
+- **Prefill** uses cold, unique, synthetic prompts. The rate is tokens / (TTFT − overhead), where the overhead is the median time to first token of three very short prompts: about 0.1&nbsp;s on three and four Sparks, but 0.33&nbsp;s on two and 1.27&nbsp;s on one, which read experts from the SSD even for a short prompt. So on one and two Sparks this net rate is higher than tokens / TTFT, most of all for short prompts; the pages for [one](tp1.md) and [two](tp2.md) Sparks give both. The TTFT column is the full measured time.
 
 ---
 
