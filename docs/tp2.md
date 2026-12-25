@@ -199,7 +199,7 @@ Measured on {{BENCH_DATE}} on two DGX Sparks with one 200G cable and v0.19.0: de
 
 ### SparkModelBench
 
-**SparkIndex 2.3: {{TP2_SPARKINDEX}}.** [SparkModelBench](https://github.com/enntity/sparkmodelbench) at low reasoning effort, suite `{{BENCH_SUITE}}`.
+**SparkIndex 2.3: {{TP2_SPARKINDEX}}.** [SparkModelBench](https://github.com/enntity/sparkmodelbench) at low reasoning effort, suite `{{BENCH_SUITE}}`. I scored it with a copy of the leaderboard from December 23, 2026. It is not on the board yet.
 
 | Lane | Result |
 | :--- | :--- |
