@@ -3038,12 +3038,13 @@ bool Ds41Tp4Runtime::forward_tokens(
             const int new_stride = sp_stride(keep_m);
             SpCedRange4 send_r{}, recv_r{};
             const bool moved_only = (ced_tail_mask & ds41::ced_tail::kReshard) != 0;
-            const int pair_cap = ds41::ced_tail::reshard_plan(
-                W, R, cur_m_before, drop_rows, old_stride, new_stride, moved_only, send_r, recv_r);
             const size_t buf_cap =
                 static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
+            int pair_cap = 0;
+            const auto way = ds41::ced_tail::plan_exchange(W, R, cur_m_before, drop_rows, old_stride, new_stride, moved_only,
+                                                           kSpH4PackRowBytes, buf_cap, send_r, recv_r, pair_cap);
             const size_t q_bytes = static_cast<size_t>(pair_cap) * kSpH4PackRowBytes;
-            if (moved_only && pair_cap < old_stride && 2u * static_cast<size_t>(W) * q_bytes <= buf_cap) {
+            if (way == ds41::ced_tail::Exchange::Moved) {
                 // The other rows already lie where the new view looks for them.
                 if (pair_cap > 0) {
                     uint8_t* const tx = reinterpret_cast<uint8_t*>(d_h4_b_);
@@ -3061,7 +3062,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 sp_active = true;
                 return true;
             }
-            if (pair_cap > 0 && pair_cap < old_stride && (static_cast<size_t>(W) * q_bytes <= buf_cap)) {
+            if (way == ds41::ced_tail::Exchange::All) {
                 uint8_t* a2a_tx = reinterpret_cast<uint8_t*>(d_h4_b_);
                 uint8_t* a2a_rx = reinterpret_cast<uint8_t*>(ced_view.base_h4_a);
                 const unsigned int pb = static_cast<unsigned int>(
