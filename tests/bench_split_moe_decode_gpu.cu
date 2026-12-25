@@ -13,7 +13,7 @@
 // staged either: a host thread plays the proxy. It puts W1 and W3 into the staging slots, and W2 later, at the given times
 // after the request, and has every expert promoted. A kernel that does not wait for them reads the bytes of another expert.
 // "one stream": hot launches, then the cold ones. "two streams": side by side (DS41_TP2_COLD_BESIDE). --eager 1: without
-// a graph. --side 2: in front of the split the W1 and W3 of the shared expert with the router, then its W2 on a third
+// a graph. "X4": two streams together with DS41_TP2_PROMO_STREAM and DS41_TP2_COMBINE_TX, its time has one more copy. --side 2: in front of the split the W1 and W3 of the shared expert with the router, then its W2 on a third
 // stream beside the top-6 CSR, the split and the experts, as in the engine. --side 1: all of it beside the split. In both
 // cases it is part of the output. "doorbell first" (--side 2): the router alone in front of the split, the whole shared
 // expert behind it (DS41_OFFLOAD_DOORBELL_FIRST), also together with the two streams and with promotions that run on into
@@ -62,6 +62,12 @@ struct Dev {
 };
 
 constexpr int kH = 5120, kKbH = 160, kTopK = 6, kLayers = 40, kE = 384;
+
+// X4: what the last combine put into the send buffer of the ring goes to where the other variants have their sum.
+static __global__ void fetch_tx_kernel(const ds41::comm::GpuRingDevState* ds, float* out, size_t n) {
+    const auto* tx = reinterpret_cast<const float*>(ds->tx_buf[ds41::comm::ring_slot_index(ds->gpu_seq_counter, ds->initial_seq)]);
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) out[i] = tx[i];
+}
 
 // The upper bound of the memory: the same weight tiles, read and thrown away.
 static __global__ __launch_bounds__(128, 4) void read_floor_kernel(
@@ -459,6 +465,40 @@ static int run(int argc, char** argv) {
             arms.push_back({"X6 and late promo", doorbell_first(true, true), true});
         }
         if (!cold) arms.push_back({"X3 no cold launches", [&](int l, cudaStream_t s) { begin(l, s); phase_a(l, s, true); end(l, s); }, true});
+        // The ring without a second rank: every send buffer is always free.
+        namespace ring = ds41::comm;
+        ring::GpuDirectRingControl* ctrl = nullptr;
+        float* tx_buf = nullptr;
+        CK(cudaHostAlloc(&ctrl, sizeof(*ctrl), cudaHostAllocMapped));
+        CK(cudaHostAlloc(&tx_buf, ring::kGpuDirectRingSlots * static_cast<size_t>(M) * kH * sizeof(float), cudaHostAllocMapped));
+        std::memset(static_cast<void*>(ctrl), 0, sizeof(*ctrl));
+        ctrl->world_size = 2u;
+        ctrl->num_slots  = ring::kGpuDirectRingSlots;
+        ctrl->direct_mr_enabled = 1u;
+        ring::GpuRingDevState h_ds{};
+        h_ds.direct_mr_enabled = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < ring::kGpuDirectRingSlots; ++i) {
+            ctrl->slots[i].send_done_seq = ~0ull >> 1;
+            h_ds.tx_buf[i] = reinterpret_cast<uint8_t*>(tx_buf + static_cast<size_t>(i) * M * kH);
+        }
+        Dev<uint8_t> d_ds(sizeof(h_ds));
+        CK(cudaMemcpy(d_ds.p, &h_ds, sizeof(h_ds), cudaMemcpyHostToDevice));
+        auto* const ds = reinterpret_cast<ring::GpuRingDevState*>(d_ds.p);
+        cudaEvent_t late;
+        CK(cudaEventCreateWithFlags(&late, cudaEventDisableTiming));
+        arms.push_back({"X4 all three", [&](int l, cudaStream_t s) {
+            const auto join = [&] { CK(cudaEventRecord(late, side)); CK(cudaStreamWaitEvent(s, late, 0)); };
+            if (l > 0) join(); // the promotions of the layer before
+            begin(l, s); fork(s, side, 2); phase_a(l, s, true); phase_b(l, side, true); fork(side, s, 3);
+            if (beside) CK(cudaStreamWaitEvent(s, ev[5], 0));
+            fork(s, side, 0); promote(l, side);
+            CK(sp::launch_tp2_canonical_combine_f32(d_shared.p, d_part.p, nullptr, M, kH, s, true, h_fault, 0, 0, nullptr, d_snap.p,
+                                                    sp::Tp2CombineTx{ctrl, ds}));
+            const size_t n = static_cast<size_t>(M) * kH;
+            fetch_tx_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(ds, d_out.p + l * n, n);
+            CK(cudaPeekAtLastError());
+            if (l + 1 == kLayers) join();
+        }, true});
         if (drive) arms.erase(arms.begin() + 2, std::find_if(arms.begin(), arms.end(), [](const Arm& a) { return a.name[0] == 'X'; })); // not made for a drive
         std::vector<cudaGraphExec_t> exec(arms.size());
         for (size_t a = 0; a < arms.size(); ++a) {
@@ -536,6 +576,8 @@ static int run(int argc, char** argv) {
         for (auto& e : exec) CK(cudaGraphExecDestroy(e));
         for (cudaStream_t x : {st, aux, side}) CK(cudaStreamDestroy(x));
         for (cudaEvent_t e : ev) CK(cudaEventDestroy(e));
+        if (ctrl->fault != 0) { std::printf("RING FAULT\n"); bad = 1; }
+        CK(cudaEventDestroy(late)); CK(cudaFreeHost(ctrl)); CK(cudaFreeHost(tx_buf));
     }
     stop = true;
     proxy.join();
