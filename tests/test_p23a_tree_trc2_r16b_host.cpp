@@ -410,7 +410,7 @@ void test_part3_r16b_film_identity_tvd0() {
 
     // 3c. DS41R16B file write/load, TP4 4-rank sharding parity, lambda_cap=1.50 & DS41_RES16_LAMBDA_CAP override
     unsetenv("DS41_RES16_LAMBDA_CAP");
-    const std::string p_v2 = "/tmp/test_p23a_r16b.bin";
+    const std::string p_v2 = "/tmp/test_p23a_r16b_" + std::to_string(::getpid()) + ".bin";
     auto full = make_random_v2_adapter(256, 128, 16, 123456ULL);
     full.lambda[7] = 2.50f; // exceeds 1.50 default cap -> writer/loader must clamp to 1.50!
     full.c_b[0] = 0.10f;    // below 0.60 -> must clamp to 0.60
@@ -565,7 +565,7 @@ void test_part3_r16b_film_identity_tvd0() {
     // 3e. Cross-language Python -> C++ DS41R16B export + load verification (when PyTorch available)
     std::string py_chk;
     if (run_cmd_capture("python3 -B -c \"import torch, numpy\" 2>/dev/null", py_chk)) {
-        const std::string py_bin = "/tmp/test_p23a_py_r16b.bin";
+        const std::string py_bin = "/tmp/test_p23a_py_r16b_" + std::to_string(::getpid()) + ".bin";
         std::string py_out;
         const bool ok = run_cmd_capture(
             "python3 -B tools/train_p19e_res16_adapter.py --synthetic-smoke --format v2 --out-bin " + py_bin,

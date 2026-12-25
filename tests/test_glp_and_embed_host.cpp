@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #define REQUIRE(cond)                                                                           \
     do {                                                                                        \
         if (!(cond)) {                                                                          \
@@ -27,7 +29,7 @@
 namespace {
 
 static std::string tmp_path(const std::string& name) {
-    return "/tmp/ds41_test_" + name + ".gguf";
+    return "/tmp/ds41_test_" + name + "_" + std::to_string(::getpid()) + ".gguf";
 }
 
 static std::vector<float> make_unit_dir(int H, uint32_t seed) {
