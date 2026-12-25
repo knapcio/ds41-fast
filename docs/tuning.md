@@ -511,7 +511,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_ENGRAM_SP_GRID` | `1` | In sharded prefill, Engram blocks follow the rank shares (up to 2,304 rows), so with four ranks every rank projects its rows of a microbatch in one call. A share of three ranks can need two or three. `0` = blocks of 2,048 rows, which split some quarters into calls of up to 1,024 rows on slower kernels. Every rank needs the same value (startup agreement). |
 | `DS41_RING_WIDE_COPY` | `2` | Bulk byte AllGather copies: `0` one load in flight per thread, `1` eight, `2` also unpacks each peer as its phase lands. Copies the same bytes, so ranks need not agree. |
 | `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
-| `DS41_W2_ONE_FENCE` | `1` | One GPU-scope memory barrier per ticket release instead of two in the split (16K ping-pong) W2 kernel. Same output bits. `0` = two. |
+| `DS41_W2_ONE_FENCE` | `1` | One GPU-scope memory barrier per ticket release instead of two in the split (16K ping-pong) W2 kernel and, on one and two nodes, in the W2 kernel of the prefill waves. Same output bits. `0` = two. |
 
 ### Layer-Sliced Prefill (default on since v0.11.0)
 

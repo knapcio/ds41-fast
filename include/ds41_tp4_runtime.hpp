@@ -5807,6 +5807,7 @@ private:
     std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_slot_maps_;           // W1 and W3 of slot i at 2i, 2i + 1
     ds41::tp2_prefill_tma::WaveTable*                  h_tp2_pf_tma_     = nullptr; // pinned [2]
     ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
+    bool                                               tp2_w2_one_fence_ = false;   // DS41_W2_ONE_FENCE
     uint32_t*      d_tp2_pf_ticket_     = nullptr; // [tp2_ticket_words(tp2_sweep_max_rows())]
 };
 

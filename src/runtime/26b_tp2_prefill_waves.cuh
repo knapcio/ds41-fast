@@ -308,6 +308,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.ticket      = d_tp2_pf_ticket_ + tp2_ticket_words(c.first_row);
     w.w2_ctr      = ctrs;
     w.sm_count    = sm_count_;
+    w.one_fence   = tp2_w2_one_fence_;
     return check_cuda(launch_tp2_prefill_wave_tma(w, stream_), "tp2 wave tma", err_out);
 }
 
@@ -681,6 +682,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     }
     const auto raw = nvme_spec().blob_offsets();
     if (init_tp2_wave_w2(I) != cudaSuccess) return off("the W2 wave kernels have no shared memory");
+    tp2_w2_one_fence_ = ds41::prefill_p24a::env_w2_one_fence();
     tma::SlotIndex& index = tp2_pf_slot_index_;
     index.clear(raw);
     bool ok = true;
