@@ -1141,6 +1141,28 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                          q.images, lo, hi, engine->max_prefill_chunk, q.prefix_reused > 0));
             };
             auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool { return vis_class_of(r, lo, hi); };
+            // Takes back what this chunk has armed for its images, also when an exception ends the step: the pointers belong to
+            // the request and must not reach the next forward.
+            struct Rank0VisTxGuard {
+                ds41_engine_t* eng = nullptr;
+                bool active = false;
+                bool local_inject_armed = false;
+                void disarm_all() noexcept {
+                    active = false;
+                    local_inject_armed = false;
+                }
+                ~Rank0VisTxGuard() noexcept {
+                    if (eng) {
+                        if (active) {
+                            eng->cluster.abort_after_vision_fault();
+                        }
+                        if (active || local_inject_armed) {
+                            eng->tp4_runtime.set_next_vision_inject(nullptr);
+                            eng->tp4_runtime.set_next_vision_class(false);
+                        }
+                    }
+                }
+            };
             // The image rows of this prompt in [lo, hi), num_embeds = 0 if there are none.
             auto vis_rows = [&](int32_t lo, int32_t hi) noexcept {
                 ds41::vision::VisionInjectDesc d{};
@@ -1428,14 +1450,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (chunks.size() > 1u ||
                     (!chunks.empty() && ds41::decode_share::next_cut(0, pass, slice.layer_clock) != 0u)) {
                     const auto images = vis_rows(r.prefill_done, r.prefill_done + chunk);
+                    Rank0VisTxGuard pass_guard{engine, false, true}; // the pass has taken both over when start_pass() returns
                     engine->tp4_runtime.set_next_vision_inject(&images);
                     engine->tp4_runtime.set_next_vision_class(image_chunk && images.num_embeds == 0u);
                     const ds41_status_t sst = start_pass(chunks);
-                    if (sst != DS41_OK) {
-                        engine->tp4_runtime.set_next_vision_inject(nullptr);
-                        engine->tp4_runtime.set_next_vision_class(false);
-                        return sst;
-                    }
+                    if (sst != DS41_OK) return sst;
                     continue;
                 }
             }
@@ -1683,26 +1702,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             //   - `active` owns distributed transport abort (armed immediately before wire publish)
             //   - `local_inject_armed` owns local one-shot descriptor/class cleanup independently
             //     of cluster activity (so single-rank OOM in grammar staging never leaves stale ptrs!)
-            struct Rank0VisTxGuard {
-                ds41_engine_t* eng = nullptr;
-                bool active = false;
-                bool local_inject_armed = false;
-                void disarm_all() noexcept {
-                    active = false;
-                    local_inject_armed = false;
-                }
-                ~Rank0VisTxGuard() noexcept {
-                    if (eng) {
-                        if (active) {
-                            eng->cluster.abort_after_vision_fault();
-                        }
-                        if (active || local_inject_armed) {
-                            eng->tp4_runtime.set_next_vision_inject(nullptr);
-                            eng->tp4_runtime.set_next_vision_class(false);
-                        }
-                    }
-                }
-            } vis_tx_guard{engine, false, false};
+            Rank0VisTxGuard vis_tx_guard{engine, false, false};
 
             // v0.7 Native Vision: if this chunk overlaps the request's image spans, broadcast
             // only this chunk's BF16 rows to workers over RoCE Direct-MR or TCP FIFO with a
