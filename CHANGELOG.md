@@ -66,6 +66,7 @@ Measured at 2,200&nbsp;MHz in one to four starts per setting, each change alone,
 - **A request with damaged numbers** also drops the cached prompts that share its memory.
 - **Cluster start, prompt text and clearer logs** (found and reported by Christopher Owen, `@christopherowen`): foreign connections no longer block a start, packs with different weights are refused, and numbers and tools are written exactly as DeepSeek's encoder writes them.
 - **`/v1/messages`** drops the request of a client that has left. The server now appends to its log.
+- **Tool markup in answers without tools:** if the model writes a tool call although the request has no tools, the raw markup no longer appears in the reply ([#62](https://github.com/knapcio/ds41-fast/pull/62) by Martin Monperrus, `@monperrus`).
 - **[#61](https://github.com/knapcio/ds41-fast/issues/61)** (reported by `@zhengzhanpeng`): cause not found yet; the logs now name the first fault.
 
 ### Upgrade (v0.19.0)

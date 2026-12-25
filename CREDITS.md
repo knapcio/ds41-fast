@@ -29,7 +29,7 @@ Thank you to the DGX Spark builders who published their code, notes and measurem
 - **`@nickharris808`** ([`nickharris808/certhead`](https://github.com/nickharris808/certhead)) — Developed **certhead**: error-bounded low-precision LM-head screening with exact BF16 rescoring. Inspired the `0-ULP` certified INT8 and split-nibble screening in `include/ds41_cert_head_tc.hpp` and `include/ds41_pb_cert_bv.hpp`.
 - **Matt Suiche and the Weightless project** ([`msuiche/weightless`](https://github.com/msuiche/weightless)) — Created the **GLP (GGUF Layer Projection)** vector format and specification. Implemented clean-room here as [opt-in steering](docs/glp.md) since v0.7.0.
 
-- **Community issue reports &amp; testing** — Thank you to `@wyiky` (issue&nbsp;#51), `@seth586` (issue&nbsp;#54), `@pedrib` (issue&nbsp;#59, dual stock + Weightless GLP serving), `@zhengzhanpeng` (issue&nbsp;#61) and `@FedotCompot` (issue&nbsp;#63) for feature requests, bug reports, diagnostics, and deployment feedback.
+- **Community issue reports &amp; testing** — Thank you to `@wyiky` (issue&nbsp;#51), `@seth586` (issue&nbsp;#54), `@pedrib` (issue&nbsp;#59, dual stock + Weightless GLP serving), `@zhengzhanpeng` (issue&nbsp;#61) and `@FedotCompot` (issue&nbsp;#63) for feature requests, bug reports, diagnostics, and deployment feedback. Thank you to Martin Monperrus (`@monperrus`) for the fix of tool markup in requests without tools (PR&nbsp;#62).
 
 ## Algorithmic & Systems Foundations
 
