@@ -30,7 +30,7 @@ All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
 
 ### Faster (v0.19.0)
 
-Measured at 2,200&nbsp;MHz in one to three starts, each change alone, so do not add them up. All are on, and none of them changes the output. [Tables, details and smaller changes](docs/one-and-two-sparks-details.md).
+Measured at 2,200&nbsp;MHz in one to four starts per setting, each change alone, so do not add them up. All are on, and none of them changes the output. [Tables, details and smaller changes](docs/one-and-two-sparks-details.md).
 
 **One and two Sparks**
 

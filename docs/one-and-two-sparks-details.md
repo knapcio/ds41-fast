@@ -59,7 +59,22 @@ While the server runs, it learns which experts are used together and keeps those
 
 One and two Sparks · `DS41_TP2_EVICTION=corouted-next`, `DS41_TP2_CAP_PROFILE=routed` · on
 
-The rule above learned from the step before. It now learns which experts come in the step after the present ones. The places in RAM are also shared between the layers by the reads they saved in recorded decode steps of my own prompts, none of them from a benchmark; `tools/fit_layer_budgets.cpp` derives that table again. Measured on one Spark at 2,200&nbsp;MHz and temperature 0: ten prose prompts 18.39 instead of 18.25 tok/s (two starts with both, four without); code 20.6 instead of 20.2, structured text 42.6 instead of 42.0, 4 different chats together 15.2 instead of 14.5 and 8 together 12.2 instead of 11.6 tok/s in total, prompts included, with 4.4 % fewer missing experts per decode step (one start with both, two without). Same output bits; an answer can take a decode step more or less, because the draft length follows the number of missing experts. On two Sparks at 2,200&nbsp;MHz and temperature 0: code 72.1 instead of 71.4 tok/s, prose the same (45.4). 8 different chats together 81.5 instead of 79.2 tok/s while all of them decode, and 1.1 % faster from the first request to the last token. 4 chats gained about 1 %, which is inside the spread of the starts. 6.7 % fewer missing experts per decode step (one start with both, two without).
+The rule above learned from the step before. It now learns which experts come in the step after the present ones. The places in RAM are also shared between the layers by the reads they saved in recorded decode steps of my own prompts, none of them from a benchmark; `tools/fit_layer_budgets.cpp` derives that table again. Same output bits. An answer can take a decode step more or less, because the draft length follows the number of missing experts.
+
+Measured at 2,200&nbsp;MHz and temperature 0, in tok/s. "Before" is `entropy` with `corouted`:
+
+| Prompts | One Spark, before | One Spark, both | Two Sparks, before | Two Sparks, both |
+| :--- | ---: | ---: | ---: | ---: |
+| Ten prose prompts | 18.25 | 18.39 | 45.4 | 45.4 |
+| Code | 20.2 | 20.6 | 71.4 | 72.1 |
+| Structured text | 42.0 | 42.6 | | |
+| 4 different chats together | 14.5 | 15.2 | | about 1&nbsp;% faster |
+| 8 different chats together | 11.6 | 12.2 | 79.2 | 81.5 |
+| Missing experts per decode step | | 4.4&nbsp;% fewer | | 6.7&nbsp;% fewer |
+
+- One start with both and two without; for prose on one Spark two with both and four without.
+- The chats on one Spark are the total with prompts included, on two Sparks the time in which all of them decode. From the first request to the last token, 8 chats on two Sparks were 1.1&nbsp;% faster.
+- The 1&nbsp;% of 4 chats on two Sparks is inside the spread of the starts.
 
 ### Three changes together on one Spark
 
