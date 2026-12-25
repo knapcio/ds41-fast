@@ -53,6 +53,7 @@ static void test_replicated_weights_digest() {
             entry("layers.3.ffn.experts.0.w1.weight", SEC_MOE_EXPERTS, 576, 2560, 140 + rank),
             entry("layers.3.ffn.shared_experts.w1.weight", SEC_SHARED_FFN, 576, 5120, 150 + rank),
             entry("vision.blocks.0.attn.wqkv.weight", SEC_VISION_VIT, 4608, 1536, 160 + rank),
+            entry("image_start", SEC_VISION_VIT, 5120, 0, 5),
         };
     };
     const auto digest = [](const std::vector<TensorEntry>& p) { return replicated_weights_digest(p.data(), p.size()); };
@@ -66,8 +67,11 @@ static void test_replicated_weights_digest() {
             other[i].sha256[0] ^= 1u; // one tensor of other weights
             counted += digest(other) != rank0;
         }
-        DS41_REQUIRE(counted == (split ? 4u : 10u)); // all but the ones that differ between the ranks anyway, and vision
+        DS41_REQUIRE(counted == (split ? 5u : 11u)); // all but the ones that differ between the ranks anyway, and vision
     }
+    auto old = pack(1, false); // as packers before v0.7.0 wrote it
+    old.back().section = SEC_DENSE_ATTN;
+    DS41_REQUIRE(digest(old) == digest(pack(0, false)));
     auto swapped = pack(0, false);
     std::swap(swapped[0], swapped[3]);
     DS41_REQUIRE(digest(swapped) == digest(pack(0, false))); // the order of the table is no part of it

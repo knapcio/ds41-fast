@@ -25,6 +25,7 @@
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_ced_tail_rows.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
@@ -80,6 +81,7 @@
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_reuse_cost.hpp"
 #include "ds41_predraft_compact.hpp"
 #include "ds41_profiled_budget.hpp"
 #include "ds41_ring4_paired_rs.hpp"
@@ -94,6 +96,7 @@
 #include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp2_expert_cache.hpp"
+#include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
@@ -155,6 +158,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::share_enabled_from_env()); }},
         {"DS41_PREFIX_INFLIGHT_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::inflight_share_enabled_from_env()); }},
         {"DS41_PREFIX_MICRO_CONT", "1", kOn, [] { return b(ds41::prefix_resume::micro_cont_enabled_from_env()); }},
+        {"DS41_PREFIX_PASS_COST", "1", kOn, [] { return b(ds41::reuse_cost::enabled_from_env()); }},
         {"DS41_L20_CKPT", "0", kOptIn, [] { return b(ds41::l20_ckpt::enabled_from_env()); }},
         {"DS41_L20_CKPT_STEP", "2048", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
         {"DS41_L20_CKPT_MIB", "512", kValue, [] { return n(static_cast<long long>(ds41::l20_ckpt::budget_from_env() >> 20)); }},
@@ -491,6 +495,15 @@ std::vector<Row> table() {
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},
         {"DS41_TEST_IDLE_LOAD_FAULT", "0", kTest, {}, "src/runtime/26d_tp2_idle_load.cuh", "std::getenv(\"DS41_TEST_IDLE_LOAD_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
+        {"DS41_TP2_PREFILL_ONE_W2", "0", kOptIn, [] { return n(ds41::tp2_one_w2::env_min_rows()); }},
+        {"DS41_PREFILL_CSR_EARLY", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_csr_early()); }},
+        {"DS41_PREFILL_SHARED_BEHIND_AG", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_shared_behind_ag()); }},
+        {"DS41_PREFILL_MHC_BEHIND_RS", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_mhc_behind_rs()); }},
+        {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
+             // One and two nodes only.
+             using ds41::ced_tail::mask_from_env;
+             return mask_from_env(3) == 0 && mask_from_env(4) == 0 && mask_from_env(1) == mask_from_env(2)
+                        ? n(mask_from_env(2)) : std::string("other"); }},
         {"DS41_PP_PROFILE", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_PROFILE_PREFILL", "0", kTest, [] { return n(ds41::pp_prof::env_pp_profile_level()); }},
         {"DS41_DECODE_STAGE_PROF", "0", kTest, {}, "src/runtime/22_init_lifecycle.cuh", "p36a::profile_enabled(std::getenv(\"DS41_DECODE_STAGE_PROF\")"},

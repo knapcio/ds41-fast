@@ -1183,6 +1183,7 @@ const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept
         if (lw.shared_replicated) return "shared_replicated";
         if (!ds41::dspark_moe_m3::m3_width(lw.experts.inter_per_rank) ||
             lw.shared_w1.rows != lw.experts.inter_per_rank) return "inter_dim_mismatch";
+        if (!ds41::dspark_moe_m3::dspark_fast_moe_allowed(lw.experts.inter_per_rank, dspark_cfg_.tp1_fast_moe)) return "tp1_fast_moe_off";
         if (((lw.experts.is_hybrid_s1) != (lw.experts.d_s1_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s3) != (lw.experts.d_s3_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s2) != (lw.experts.d_s2_offs != nullptr))) {

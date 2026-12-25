@@ -140,6 +140,11 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     }
     h = ds41::scratch_arena::mix_startup_digest(h, pf_scratch_enabled_);
     mix(paired_32k_w2_decoupled_tx_allowed_ ? 1ULL : 0ULL);
+    // Other rows in the lists of the experts would mean other experts to wait for.
+    if (const int tail = weights_ ? ds41::ced_tail::mask_from_env(weights_->world_size()) : 0) {
+        mix(0x4345445441494C31ULL); // "CEDTAIL1"
+        mix(static_cast<uint64_t>(tail));
+    }
     return ds41::paired_32k::mix_28b_unblocked_c1_startup_digest(h, paired_32k_unblocked_c1_);
 }
 
@@ -2865,6 +2870,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_pin(&h_tp2_pf_slot_ptrs_,    2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "h_tp2_pf_slot_ptrs") ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[0], cudaEventDisableTiming), "tp2_pf_bank_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[1], cudaEventDisableTiming), "tp2_pf_bank_ev[1]", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&tp2_pf_csr_ev_, cudaEventDisableTiming), "tp2_pf_csr_ev", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&tp2_pf_front_ev_, cudaEventDisableTiming), "tp2_pf_front_ev", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[0], cudaEventDisableTiming), "tp2_promo_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[1], cudaEventDisableTiming), "tp2_promo_ev[1]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[2], cudaEventDisableTiming), "tp2_promo_ev[2]", err_out) ||
@@ -3030,6 +3037,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (!preload_ok) {
         return false;
     }
+    tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
 
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
@@ -3226,6 +3234,10 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
         }
     };
 
+    for (cudaEvent_t* ev : {&tp2_pf_csr_ev_, &tp2_pf_front_ev_}) {
+        if (*ev && !preserve_gpu_bufs) (void)cudaEventDestroy(*ev);
+        *ev = nullptr;
+    }
     for (int b = 0; b < 2; ++b) {
         if (tp2_pf_bank_ev_[b]) {
             if (!preserve_gpu_bufs) (void)cudaEventDestroy(tp2_pf_bank_ev_[b]);

@@ -42,10 +42,12 @@
 #include "ds41_tp2_prefill_stream.hpp"
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
+#include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_ced_tail_rows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1988,6 +1990,14 @@ struct Tp4CommHooks {
     std::function<bool(const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream, uint32_t seq)> reducescatter_f32_to_bf16;
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream, uint32_t seq)> allgather_bytes;
     bool allgather_skips_inplace_self = false; // local packed quarter remains read-only during AG
+    // `allgather_bytes` that launches `on_wire` on `stream` while the first rounds are on the cable. Empty without the ring.
+    std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream,
+                       const std::function<bool()>& on_wire)> allgather_bytes_behind;
+    // `reducescatter_f32_to_bf16` of two nodes that calls `on_summed(n)` whenever it has launched the sum of the first n
+    // elements of `d_out_bf16` and the next ones are on the cable. What `on_summed` launches on `stream` may read those n.
+    // n grows, and the last call comes before the end: the caller does the rest itself. Empty on any other number of nodes.
+    std::function<bool(const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream,
+                       const std::function<bool(size_t)>& on_summed)> reducescatter_f32_to_bf16_behind;
     // DS41_RING4_SPARSE_SWA: `allgather_bytes` for SWA boundary rows only. Of `d_out_full` just the parts that
     // ring4_opt::swa_boundary_needed names are valid afterwards. Empty: use `allgather_bytes`.
     std::function<bool(const void* d_in_quarter, void* d_out_full, size_t quarter_bytes, cudaStream_t stream)> swa_boundary_exchange;
@@ -3917,15 +3927,19 @@ private:
         __nv_bfloat16* d_out_bf16,
         size_t total_elems,
         cudaStream_t stream,
-        std::string* err_out
+        std::string* err_out,
+        const std::function<bool(size_t)>& on_summed = {}
     );
+    std::function<bool(size_t)> sp_moe_rs_on_summed_; // set by a layer for its own run_sp_block_moe_reducescatter
     bool run_sp_block_moe_reducescatter(float* d_moe_out, __nv_bfloat16* d_out_bf16, int M, std::string* err_out);
+    // `on_wire`: launches on `stream` that may run while the bytes are on the cable, see allgather_bytes_behind.
     bool run_sp_allgather_bytes(
         const void* d_in_quarter,
         void* d_out_full,
         size_t quarter_bytes,
         cudaStream_t stream,
-        std::string* err_out
+        std::string* err_out,
+        const std::function<bool()>& on_wire = {}
     );
     // The compact all-gather of a valid prefill_swa_boundary::MicrobatchPlan. Its only reader is
     // launch_swa_boundary_scatter_mxfp8.
@@ -4034,7 +4048,8 @@ private:
         bool glp_pre_applied = false,
         bool glp_attn_x_ready = false,
         const LayerWeights* glp_fuse_next_lw = nullptr,
-        bool* glp_fused_next_out = nullptr
+        bool* glp_fused_next_out = nullptr,
+        ds41::ced_tail::Rows tail_rows = {}
     );
     // The rows of this rank in the buffers between the experts of one layer and the attention of the next.
     struct FfnToNextRows {
@@ -4215,7 +4230,8 @@ private:
         bool* direct_mr_armed_out = nullptr,
         bool* direct_mr_use_rsag_out = nullptr,
         bool* wormhole_2wave_armed_out = nullptr,
-        int activation_row = 0, bool short_prompt_lpt = false, bool router_ready = false
+        int activation_row = 0, bool short_prompt_lpt = false, bool router_ready = false,
+        ds41::ced_tail::Rows tail_rows = {}
     );
     bool run_w2_direct_mr_cdfp16_bands(
         const LayerWeights& lw,
@@ -5606,6 +5622,7 @@ private:
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
+        bool one_w2,
         std::string* err_out
     );
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
@@ -5643,18 +5660,24 @@ private:
     // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
     bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
     static uint64_t tp2_guess_bytes() noexcept;
-    // Rows that still wait for their norm (P43B) come with its weight and factors, others with null.
+    // Rows that still wait for their norm (P43B) come with its weight and factors, others with null. With `d_fp8` the rows
+    // come as the experts read them, instead of `d_x`, and `d_decoded` takes them as BF16.
     bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, const __nv_bfloat16* d_norm,
-                                 const float* d_inv_rms, std::string* err_out);
+                                 const float* d_inv_rms, std::string* err_out,
+                                 const uint8_t* d_fp8 = nullptr, const uint8_t* d_scale = nullptr,
+                                 __nv_bfloat16* d_decoded = nullptr);
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
-    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
+    int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once the CSR behind it has arrived
     int      tp2_guess_chunks_ = 0; // blocks of counts in it, one per chunk
     int32_t* d_tp2_guess_eids_ = nullptr;
     float*   d_tp2_guess_rw_   = nullptr;
     int32_t* d_tp2_guess_blk_  = nullptr;
     int32_t* h_tp2_guess_blk_  = nullptr;
     std::array<bool, kNumRoutedExperts> tp2_resident_mask(int layer) const noexcept;
+    // The CSR of a chunk on its way to the host: send on `stream_`, then wait for the copy alone. read = both.
+    bool tp2_send_chunk_csr(const int32_t* d_num_active, std::string* err_out);
+    bool tp2_receive_chunk_csr(Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillChunk& chunk, std::string* err_out);
     bool tp2_wave_tma_ok(const Tp2PrefillChunk& chunk, int rows = 0) const noexcept;
     int  tp2_wave_pair_cap() const noexcept { return cfg_.max_batch_tokens * kTopK; } // rows of d_moe_act_fp8_
@@ -5663,10 +5686,28 @@ private:
                          std::string* err_out);
     bool tp2_bind_wave(const uint8_t* const* slot_bases, int bank, bool tma, bool scalar, std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
-                         bool cold, bool only, std::string* err_out);
+                         bool cold, bool only, bool with_w2, std::string* err_out);
+    // `one_w2`: the waves run W1/W3 only and leave the weights of W2 in d_tp2_pf_slot_ptrs_, for one chunk.
     bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer, bool bulk_cold,
                                     Tp2PrefillChunk* chunks, int n_chunks,
-                                    const std::function<bool(int)>& bind_csr, std::string* err_out);
+                                    const std::function<bool(int)>& bind_csr, std::string* err_out, bool one_w2 = false);
+    // DS41_TP2_PREFILL_ONE_W2 (include/ds41_tp2_one_w2.hpp). Both ranks take the same path for a chunk: it depends on
+    // its rows and on what they agreed on before the first one.
+    bool agree_tp2_one_w2(std::string* err_out);
+    bool tp2_one_w2_for(int rows) const noexcept;
+    ds41::tp2_one_w2::Stash tp2_w2_stash(int rows) const noexcept;
+    bool tp2_keep_w2(int layer, int rows, const std::vector<uint16_t>& eids, std::string* err_out);
+    bool finish_tp2_one_w2(int layer, int rows, std::string* err_out);
+    enum class OneW2 : uint8_t { Unknown, Off, On };
+    OneW2 tp2_one_w2_ = OneW2::Unknown;
+    int   tp2_min_residents_ = 0; // of the layer with the fewest resident slots
+    struct {                      // of the running layer, between its first wave and finish_tp2_one_w2()
+        std::array<bool, kNumRoutedExperts>       hold{}; // cold experts that keep their slot
+        std::vector<uint16_t>                     held;   // the same as a list
+        std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
+        int                                       copies = 0;
+        bool                                      cold = false; // the stream has read something for this layer
+    } tp2_w2_layer_;
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.
     int tp2_sweep_max_rows() const noexcept {
@@ -5782,6 +5823,12 @@ private:
     struct Tp2WaveTrace; // DS41_PREFILL_WAVE_TRACE, measurement only
     std::shared_ptr<Tp2WaveTrace> tp2_wave_trace_;
     void tp2_trace(char kind, int layer, int wave, int bank, int count, bool gpu) noexcept;
+    enum class PfStage : int { Engram, MhcAttn, QkvA, QkvPath, Index, Flash, WoA, WoExchange, WoB, MhcFfn, Router, MoeExchange,
+                               Unpack, Csr, Guess, SharedW1W3, SharedW2, Discard, ReduceScatter, MhcNext, WqB };
+    // The end of a stage of an offload prefill layer, a mark 'm' of the wave trace.
+    void tp2_trace_stage(PfStage stage, int layer) noexcept {
+        if (nvme_offload_active_ && forward_is_prefill_) tp2_trace('m', layer, static_cast<int>(stage), 0, 0, true);
+    }
     void tp2_trace_flush() noexcept;
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
@@ -5865,6 +5912,8 @@ private:
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
     cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
+    cudaEvent_t    tp2_pf_csr_ev_       = nullptr;            // the CSR of a chunk is on the host
+    cudaEvent_t    tp2_pf_front_ev_     = nullptr;            // end of a shared expert that runs behind the CSR
     cudaEvent_t    tp2_promo_ev_[4]     = {nullptr, nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_, fork of the cold experts; captured by graphs, so never a bank event
     cudaStream_t   s_promo_             = nullptr; // for the two switches below
     bool           tp2_promo_late_      = false;   // DS41_TP2_PROMO_STREAM: s_promo_ has the promotions of a layer, up to the split of the next one
