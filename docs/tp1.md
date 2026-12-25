@@ -128,7 +128,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | Setting | Default on one Spark | What it does |
 | :--- | :--- | :--- |
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 8.5&nbsp;GiB for the KV cache, the Engram cache and buffers. A number sets the average per layer in places of 18&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
-| `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `routed` gives each place to the layer where it saved the most reads in recorded decode steps. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_TP2_WS_LOAN` | `1` | Lets experts use the prefill workspace while the server decodes: about 261 more places, with no more memory. `0` turns it off. A prompt or turn with 640 or more new tokens takes all of it back first, in about 50&nbsp;ms. The answers are the same. `2` also checks before every pass that nobody wrote into these places (slow, for tests) |
 | `DS41_TP2_EVICTION` | `corouted` | Which expert leaves RAM when a missing one comes in. `corouted` learns while the server runs which experts are used together, and keeps those that go with the present text. `lfu` removes the one used least of late. The output is the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |
