@@ -2790,7 +2790,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const size_t mask_bytes = (static_cast<size_t>(std::max(cfg_.max_batch_tokens, 1)) + 3u) & ~static_cast<size_t>(3u);
 
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
-        !alloc_dev_z(&d_tp2_fault_snap_,    sizeof(uint32_t), "d_tp2_fault_snap") ||
+        !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
         !alloc_dev_z(&d_tp2_req_seq_,       sizeof(uint64_t), "d_tp2_req_seq") ||
         !alloc_dev_z(&d_tp2_wait_req_,      sizeof(uint32_t), "d_tp2_wait_req") ||
@@ -2822,7 +2822,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[0], cudaEventDisableTiming), "tp2_pf_bank_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[1], cudaEventDisableTiming), "tp2_pf_bank_ev[1]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[0], cudaEventDisableTiming), "tp2_promo_ev[0]", err_out) ||
-        !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[1], cudaEventDisableTiming), "tp2_promo_ev[1]", err_out)) {
+        !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[1], cudaEventDisableTiming), "tp2_promo_ev[1]", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[2], cudaEventDisableTiming), "tp2_promo_ev[2]", err_out) ||
+        (ds41::tp2_split_moe::promo_stream_on(is_mode_a, std::getenv("DS41_TP2_PROMO_STREAM")) &&
+         !check_cuda(cudaStreamCreateWithFlags(&s_promo_, cudaStreamNonBlocking), "tp2 promotion stream", err_out))) {
         return false;
     }
 
@@ -3048,6 +3051,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
     nvme_offload_active_ = true;
+    tp2_combine_tx_ = ds41::tp2_split_moe::combine_tx_on(weights_->world_size(), std::getenv("DS41_TP2_COMBINE_TX")) &&
+                      comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() && tp_policy_.direct_mr;
     // TP=2 NVMe offload decode runs eager by default unless DS41_TP2_CUDA_GRAPH=1 is set.
     cuda_graph_enabled_ = tp2_stage_a::effective_cuda_graph_enabled(
         cuda_graph_enabled_, true, std::getenv("DS41_TP2_CUDA_GRAPH"));
@@ -3055,7 +3060,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u early_promote=%d eviction=%s\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u early_promote=%d promo_stream=%d combine_tx=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
@@ -3066,7 +3071,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
                  cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_,
                  (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0,
-                 ds41::tp2::eviction_policy_name(eviction));
+                 s_promo_ != nullptr ? 1 : 0, tp2_combine_tx_ ? 1 : 0, ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
                      "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d tail=%d, guessed %s\n",
@@ -3090,7 +3095,7 @@ void Ds41Tp4Runtime::release_tp2_ring_borrows(bool preserve_gpu_bufs) noexcept {
     // GPU work in flight may still wait for a cold expert, so the streams drain while the proxy can serve them.
     // After a fault nothing is served any more: the abort wakes the waiters.
     bool drained = !preserve_gpu_bufs && !teardown_quarantined_ && !nvme_offload_is_faulted();
-    for (cudaStream_t s : {stream_, s_aux_, s_mhc_, s_early_, s_w2_, comm_stream_, s_ckpt_}) {
+    for (cudaStream_t s : {stream_, s_aux_, s_promo_, s_mhc_, s_early_, s_w2_, comm_stream_, s_ckpt_}) {
         if (drained && s != nullptr) drained = cudaStreamSynchronize(s) == cudaSuccess;
     }
     if (!drained) tp2_proxy_.abort_on_fault(ds41::tp2::NvmeFaultCode::Aborted);
@@ -3174,13 +3179,16 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
             if (!preserve_gpu_bufs) (void)cudaEventDestroy(tp2_pf_bank_ev_[b]);
             tp2_pf_bank_ev_[b] = nullptr;
         }
-        if (tp2_promo_ev_[b]) {
-            if (!preserve_gpu_bufs) (void)cudaEventDestroy(tp2_promo_ev_[b]);
-            tp2_promo_ev_[b] = nullptr;
-        }
     }
+    for (cudaEvent_t& ev : tp2_promo_ev_) {
+        if (ev && !preserve_gpu_bufs) (void)cudaEventDestroy(ev);
+        ev = nullptr;
+    }
+    if (s_promo_ && !preserve_gpu_bufs) (void)cudaStreamDestroy(s_promo_);
+    s_promo_        = nullptr;
+    tp2_promo_open_ = false;
 
-    freep(d_tp2_work_ctrs_); freep(d_tp2_fault_snap_); freep(d_tp2_strip_ctrs_);
+    freep(d_tp2_work_ctrs_); freep(d_tp2_combine_); freep(d_tp2_strip_ctrs_);
     freep(d_tp2_req_seq_);
     freep(d_tp2_wait_req_);
     freep(d_tp2_promo_barrier_);
@@ -3958,6 +3966,11 @@ bool Ds41Tp4Runtime::sync_all_streams_for_vmm_unmap() noexcept {
         return false;
     }
     aux_stream_used_ = false;
+    if (s_promo_ && cudaStreamSynchronize(s_promo_) != cudaSuccess) {
+        mark_teardown_quarantined();
+        return false;
+    }
+    tp2_promo_open_ = false;
     if (s_w2_ && cudaStreamSynchronize(s_w2_) != cudaSuccess) {
         mark_teardown_quarantined();
         return false;
@@ -4038,6 +4051,7 @@ void Ds41Tp4Runtime::destroy() {
     if (!teardown_sync_lost) {
         if (s_ckpt_ && cudaStreamSynchronize(s_ckpt_) != cudaSuccess) teardown_sync_lost = true;
         if (s_aux_ && cudaStreamSynchronize(s_aux_) != cudaSuccess) teardown_sync_lost = true;
+        if (s_promo_ && cudaStreamSynchronize(s_promo_) != cudaSuccess) teardown_sync_lost = true;
         if (s_w2_ && cudaStreamSynchronize(s_w2_) != cudaSuccess) teardown_sync_lost = true;
         if (comm_stream_ && cudaStreamSynchronize(comm_stream_) != cudaSuccess) teardown_sync_lost = true;
         if (s_mhc_ && cudaStreamSynchronize(s_mhc_) != cudaSuccess) teardown_sync_lost = true;

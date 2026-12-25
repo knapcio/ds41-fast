@@ -70,6 +70,7 @@
 
 #ifdef __CUDACC__
 #include "ds41_decode_moe_opt.cuh"
+#include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_tma.cuh"
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -297,6 +298,24 @@ inline constexpr Tp2PromoteLaunchConfig plan_tp2_promote_launch(
     cfg.overlap_on_aux = is_mode_a && has_aux_stream && has_sync_events;
     return cfg;
 }
+
+// DS41_TP2_PROMO_STREAM: the promotions of a layer get a stream of their own, which the next layer joins before its split
+// writes the request state that they read. Without it they end before the all-reduce of their own layer.
+inline bool promo_stream_on(bool is_mode_a, const char* env) noexcept {
+    return is_mode_a && env != nullptr && std::atoi(env) != 0;
+}
+
+// DS41_TP2_COMBINE_TX: the sum of a decode layer goes straight into the send buffer of its all-reduce.
+inline bool combine_tx_on(int world_size, const char* env) noexcept {
+    return world_size > 1 && env != nullptr && std::atoi(env) != 0;
+}
+
+// Written by the kernel in front of a combine, read by its blocks.
+struct Tp2CombineState {
+    uint32_t fault;   // the fault word of the host as this layer sees it
+    uint32_t arrived; // blocks of the combine that have written their part of `tx`
+    float*   tx;      // send buffer of the next all-reduce, null if the ring gave no send credit
+};
 
 // Doorbell flags of every decode request. DS41_TP2_EARLY_PROMOTE: write the W13 half of a promotion while the GPU waits
 // for W2. It needs the two-phase read and resident slots that the GPU fills (Mode A). Default: on at W=1, where it
@@ -3229,11 +3248,48 @@ void rt_tp2_split_w2_wave_accum_kernel(
 // Copies the fault word for the combine that follows on the stream: this is the point up to which a layer takes note of
 // faults. All kernels of the layer have run, and the acquire sees every fault that the host has latched so far. A later
 // one belongs to reads for later layers, and the host refuses the results of the pass anyway.
-static __global__ void rt_tp2_fault_snapshot_kernel(const uint32_t* d_fault_out, uint32_t* d_fault_snapshot) {
-    *d_fault_snapshot = detail::ld_acquire_sys_u32(d_fault_out);
+static __global__ void rt_tp2_fault_snapshot_kernel(const uint32_t* d_fault_out, Tp2CombineState* state) {
+    state->fault = detail::ld_acquire_sys_u32(d_fault_out);
 }
 
-static __global__ void rt_tp2_canonical_combine_f32_kernel(
+// The all-reduce that takes its send data from the combine. `op` and `flags` are those of the staged one.
+struct Tp2CombineTx {
+    ds41::comm::GpuDirectRingControl* ctrl  = nullptr;
+    ds41::comm::GpuRingDevState*      ds    = nullptr;
+    ds41::comm::GpuDirectRingOp       op    = ds41::comm::GpuDirectRingOp::ALLREDUCE_F32_1HOP;
+    uint32_t                          flags = 0u;
+    bool on() const noexcept { return ctrl != nullptr && ds != nullptr; }
+};
+
+// The snapshot for a combine that writes the send buffer: it also waits until the ring may overwrite that buffer.
+static __global__ void rt_tp2_combine_tx_begin_kernel(const uint32_t* d_fault_out, Tp2CombineState* state, Tp2CombineTx tx) {
+    bool ok = tx.ds->fault_cached == 0u;
+    uint32_t slot = 0u;
+    if (ok) {
+        const uint64_t seq = tx.ds->gpu_seq_counter + 1ull;
+        slot = ds41::comm::ring_slot_index(seq, tx.ds->initial_seq);
+        ok = ds41::comm::ds41_ring_wait_send_credit_warp_device(tx.ctrl, &tx.ctrl->slots[slot], tx.ds, seq);
+    }
+    if (threadIdx.x != 0) return;
+    if (!ok) tx.ds->fault_cached = 1u;
+    state->fault   = detail::ld_acquire_sys_u32(d_fault_out);
+    state->arrived = 0u;
+    state->tx      = ok ? reinterpret_cast<float*>(tx.ds->tx_buf[slot]) : nullptr;
+}
+
+// Every block (one warp) calls this behind its stores. The last one hands the buffer to the ring, whose fence in front of
+// the doorbell pairs with the fences here.
+__device__ __forceinline__ void tp2_combine_tx_arrive(Tp2CombineState* state, const Tp2CombineTx& tx, uint64_t elems) {
+    __threadfence();
+    __syncwarp(0xFFFFFFFFu);
+    if (threadIdx.x != 0 || atomicAdd(&state->arrived, 1u) + 1u != gridDim.x * gridDim.y) return;
+    (void)ds41::comm::ds41_ring_signal_ready_device(
+        tx.ctrl, tx.op, elems, static_cast<uint32_t>(sizeof(float)), tx.flags, tx.ds, /*skip_ctrl_fault_check=*/true);
+}
+
+// TX: the target is `tx_state->tx` instead of `d_moe_out`, and `tx` sends it.
+template <bool TX = false>
+__global__ void rt_tp2_canonical_combine_f32_kernel(
     const float* d_shared_out,              // [M, eff_out_stride] (nullable; may safely alias d_moe_out!)
     float* __restrict__ d_partials,         // [M * 6, H] (tile stride == H)
     float* d_moe_out,                       // [M, eff_out_stride]
@@ -3244,9 +3300,15 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
     int out_stride = 0,                     // Full output row stride (0 -> H)
     int col0 = 0,                           // Global column offset in d_shared_out / d_moe_out
     const ds41::cold_shield::Rows* __restrict__ cold_shield = nullptr, // [1] (nullable)
-    bool fault_is_snapshot = false          // d_fault_out is the copy of rt_tp2_fault_snapshot_kernel
+    bool fault_is_snapshot = false,         // d_fault_out is the copy of rt_tp2_fault_snapshot_kernel
+    Tp2CombineState* tx_state = nullptr,
+    Tp2CombineTx tx = {}
 ) {
     using namespace ds41::decode_moe_opt::detail;
+    if constexpr (TX) {
+        d_moe_out = tx_state->tx;
+        if (d_moe_out == nullptr) return; // the ring has failed, the wait for the peer reports it
+    }
     const int tok = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
     const int col = static_cast<int>(blockIdx.x) * 128 + lane * 4;
@@ -3274,6 +3336,7 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
                           static_cast<size_t>(col0 + c)] = 0.0f;
             }
         }
+        if constexpr (TX) tp2_combine_tx_arrive(tx_state, tx, static_cast<uint64_t>(M) * H);
         return;
     }
 
@@ -3312,6 +3375,7 @@ static __global__ void rt_tp2_canonical_combine_f32_kernel(
             d_moe_out[off] = acc;
         }
     }
+    if constexpr (TX) tp2_combine_tx_arrive(tx_state, tx, static_cast<uint64_t>(M) * H);
 
     // Converge ALL 32 lanes BEFORE any lane issues `discard.global.L2` on a shared 128B line
     // (each 8 consecutive lanes = 32 floats = 128 B).
@@ -4445,19 +4509,22 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
     int out_stride = 0,
     int col0 = 0,
     const ds41::cold_shield::Rows* d_cold_shield = nullptr,
-    uint32_t* d_fault_snapshot = nullptr // [1] device word of this stream, null: every block asks the host
+    Tp2CombineState* d_state = nullptr, // [1] on the device, of this stream only, null: every block asks the host
+    const Tp2CombineTx& tx = {}         // on(): the sum goes into the send buffer, d_moe_out stays as it is
 ) noexcept {
     if (M <= 0 || H <= 0) return cudaSuccess;
-    const bool snapshot = d_fault_out != nullptr && d_fault_snapshot != nullptr;
+    const bool snapshot = d_fault_out != nullptr && d_state != nullptr;
+    constexpr int kMaxGridY = 65535;
+    const int eff_stride = (out_stride > 0) ? out_stride : H;
+    if (tx.on() && (!snapshot || eff_stride != H || col0 != 0 || M > kMaxGridY)) return cudaErrorInvalidValue;
     if (snapshot) {
-        rt_tp2_fault_snapshot_kernel<<<1, 1, 0, stream>>>(d_fault_out, d_fault_snapshot);
+        if (tx.on()) rt_tp2_combine_tx_begin_kernel<<<1, 32, 0, stream>>>(d_fault_out, d_state, tx);
+        else         rt_tp2_fault_snapshot_kernel<<<1, 1, 0, stream>>>(d_fault_out, d_state);
         const cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }
-    const int eff_stride = (out_stride > 0) ? out_stride : H;
     const bool can_discard = discard_partials_l2 &&
         ((reinterpret_cast<uintptr_t>(d_partials) & 127u) == 0u) && ((H & 31) == 0);
-    constexpr int kMaxGridY = 65535;
     for (int m0 = 0; m0 < M; m0 += kMaxGridY) {
         const int chunk_m = (M - m0 < kMaxGridY) ? (M - m0) : kMaxGridY;
         const dim3 grid(static_cast<unsigned int>((H + 127) / 128), static_cast<unsigned int>(chunk_m));
@@ -4466,9 +4533,15 @@ inline cudaError_t launch_tp2_canonical_combine_f32(
             : nullptr;
         float* part_ptr = d_partials + static_cast<size_t>(m0) * static_cast<size_t>(kTp2TopK) * static_cast<size_t>(H);
         float* out_ptr  = d_moe_out + static_cast<size_t>(m0) * static_cast<size_t>(eff_stride);
-        rt_tp2_canonical_combine_f32_kernel<<<grid, 32, 0, stream>>>(
-            sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, snapshot ? d_fault_snapshot : d_fault_out, eff_stride, col0,
-            m0 == 0 ? d_cold_shield : nullptr, snapshot);
+        const uint32_t* const fault = snapshot ? &d_state->fault : d_fault_out;
+        const auto* const shield = m0 == 0 ? d_cold_shield : nullptr;
+        if (tx.on()) {
+            rt_tp2_canonical_combine_f32_kernel<true><<<grid, 32, 0, stream>>>(
+                sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, fault, eff_stride, col0, shield, snapshot, d_state, tx);
+        } else {
+            rt_tp2_canonical_combine_f32_kernel<false><<<grid, 32, 0, stream>>>(
+                sh_ptr, part_ptr, out_ptr, chunk_m, H, can_discard, fault, eff_stride, col0, shield, snapshot);
+        }
         const cudaError_t err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }

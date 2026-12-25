@@ -450,7 +450,7 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
     // From the first KV row on, a failure leaves slots that no later pass may read.
     const auto fail = [&]() {
         (void)drain_tp2_pf_prestream();
-        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_w2_, comm_stream_, stream_}) {
+        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
         for (const auto& p : in) {
@@ -494,7 +494,7 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
     }
     // Nothing may read or fill a resident slot while the slots change hands.
     if (!drain_tp2_pf_prestream(err_out) || !tp2_quiesce_decode(err_out)) return false;
-    for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, comm_stream_, stream_}) {
+    for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, comm_stream_, stream_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "idle before a shared prefill", err_out)) return false;
     }
 

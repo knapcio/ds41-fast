@@ -591,7 +591,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     if (rt->comm_.abort_transport) rt->comm_.abort_transport();
                     else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
                 }
-                for (cudaStream_t s : {rt->s_early_, rt->s_aux_, rt->s_w2_, rt->comm_stream_, rt->s_mhc_, rt->stream_}) {
+                for (cudaStream_t s : {rt->s_early_, rt->s_aux_, rt->s_promo_, rt->s_w2_, rt->comm_stream_, rt->s_mhc_, rt->stream_}) {
                     if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                         rt->mark_teardown_quarantined();
                     }
@@ -1568,6 +1568,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                                 cudaStreamCaptureStatus aux_cap  = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus mhc_cap  = cudaStreamCaptureStatusNone;
                                 cudaStreamCaptureStatus w2_cap   = cudaStreamCaptureStatusNone;
+                                cudaStreamCaptureStatus promo_cap = cudaStreamCaptureStatusNone;
                                 const cudaError_t main_cap_err = cudaStreamIsCapturing(stream_, &main_cap);
                                 const cudaError_t aux_cap_err  = (s_aux_ != nullptr)
                                     ? cudaStreamIsCapturing(s_aux_, &aux_cap)
@@ -1578,22 +1579,27 @@ bool Ds41Tp4Runtime::forward_tokens(
                                 const cudaError_t w2_cap_err   = (s_w2_ != nullptr)
                                     ? cudaStreamIsCapturing(s_w2_, &w2_cap)
                                     : cudaSuccess;
+                                const cudaError_t promo_cap_err = (s_promo_ != nullptr)
+                                    ? cudaStreamIsCapturing(s_promo_, &promo_cap)
+                                    : cudaSuccess;
                                 if (main_cap_err != cudaSuccess || main_cap != cudaStreamCaptureStatusNone ||
                                     aux_cap_err  != cudaSuccess || aux_cap  != cudaStreamCaptureStatusNone ||
                                     mhc_cap_err  != cudaSuccess || mhc_cap  != cudaStreamCaptureStatusNone ||
-                                    w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone) {
+                                    w2_cap_err   != cudaSuccess || w2_cap   != cudaStreamCaptureStatusNone ||
+                                    promo_cap_err != cudaSuccess || promo_cap != cudaStreamCaptureStatusNone) {
                                     // Fail closed: do not clear aux_stream_used_ or retry eagerly if
                                     // any stream is still capturing (or capture query failed).
                                     std::string msg = "CUDA Graph capture teardown left stream in capture state";
                                     if (!cap_err.empty()) { msg += " (body="; msg += cap_err; msg += ")"; }
                                     if (err_out) *err_out = msg;
                                     std::fprintf(stderr,
-                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s)\n",
+                                        "[ds41_tp4] rank=%d %s (end=%s, main_cap=%d/%s, aux_cap=%d/%s, mhc_cap=%d/%s, w2_cap=%d/%s, promo_cap=%d/%s)\n",
                                         weights_->rank(), msg.c_str(), cudaGetErrorString(cap_end),
                                         static_cast<int>(main_cap), cudaGetErrorString(main_cap_err),
                                         static_cast<int>(aux_cap), cudaGetErrorString(aux_cap_err),
                                         static_cast<int>(mhc_cap), cudaGetErrorString(mhc_cap_err),
-                                        static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err));
+                                        static_cast<int>(w2_cap), cudaGetErrorString(w2_cap_err),
+                                        static_cast<int>(promo_cap), cudaGetErrorString(promo_cap_err));
                                     return false;
                                 }
                                 if (c1_moe_pdl_redasync_fatal_ || mhc_recovery_fatal_) {
@@ -1609,8 +1615,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                                     }
                                     return false;
                                 }
-                                if (aux_stream_used_ || aux_stream_drain_failed_) {
-                                    // Both streams exited capture; join/drain s_aux_ before clearing
+                                if (aux_stream_used_ || aux_stream_drain_failed_ || tp2_promo_open_) {
+                                    // All streams exited capture; join/drain s_aux_ and s_promo_ before clearing
                                     // the flag and retrying eagerly.
                                     if (!rejoin_aux_stream_checked(err_out, "capture fallback aux join")) {
                                         return false;
@@ -3935,7 +3941,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                         else if (self->comm_.poison_ring) self->comm_.poison_ring();
                     }
                     (void)self->rejoin_aux_stream_checked(nullptr, "forward_tokens eager head error aux join");
-                    for (cudaStream_t s : {self->s_aux_, self->stream_}) {
+                    for (cudaStream_t s : {self->s_aux_, self->s_promo_, self->stream_}) {
                         if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                             self->mark_teardown_quarantined();
                         }
@@ -4317,7 +4323,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     auto quarantine_and_reset_slot = [&]() noexcept {
         if (comm_.abort_transport) comm_.abort_transport();
         else if (comm_.poison_ring) comm_.poison_ring();
-        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_w2_, comm_stream_, stream_}) {
+        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                 mark_teardown_quarantined();
             }
