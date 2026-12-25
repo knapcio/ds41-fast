@@ -18,7 +18,7 @@
 | KV Sources / Compression | Layers `[2, 8, 14, 20]`, ratios `[2, 2, 2, 1]` | `890 B/tok/rank`; 20M-token shared packed-FP4 KV pool across 64 request slots (up to 1M context). 2:1 compression requires pending odd-token carry on rollback. |
 | SWA Window | `128` tokens | Bounded sliding-window replay on partial accept and prefix reuse. |
 | Engram | Layers `[1, 14]`, `~203 GB` FP8 | Raw Linux `io_uring READ_FIXED` draft-time prefetch + background NVMe APST keepalive + deterministic 2-tier RAM hot cache (default `8 GiB/rank`, up to `24 GiB/rank`). |
-| DSpark (`mtp.0/1/2`) | `3` layers, `128` experts (top-3), `block=5` | Bidirectional intra-block attention; paired with a Rank-256 Int8 SVD drafter head, Dinkelbach Adaptive-K, routing-aware renewal tree, and Grace-CPU O(1) Skeleton SAM. |
+| DSpark (`mtp.0/1/2`) | `3` layers, `128` experts (top-3), `block=5` | Bidirectional intra-block attention; drafts through the LM head of the main model (INT8, or 4-bit on one and two Sparks), Dinkelbach Adaptive-K, routing-aware renewal tree, and Grace-CPU O(1) Skeleton SAM. |
 | Vision (`--vision`) | `32`-layer BF16 ViT + `3×3` aligner | Zero-copy binding of all 266 BF16 vision tensors from `rank0.ds41` (`0 MiB` extra weight RAM, `211.3 MiB` workspace), learned span delimiters, Engram image-boundary masking, and `bias_vl` MoE routing ([vision.md](vision.md)). |
 
 ### Four ranks and three ranks
