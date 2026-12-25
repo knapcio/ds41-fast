@@ -105,7 +105,6 @@ struct Rig {
     LazyDrive*         drive = nullptr;
     PrefillStream      stream;
     std::atomic<uint64_t> gpu_done{0ULL};
-    std::atomic<bool>     front_done{true};
 
     Rig(uint32_t slots, uint32_t seed, bool thread, uint32_t window = kStreamWindowBytes / kStreamChunkBytes,
         uint32_t timeout_ms = kDefaultEnterTimeoutMs) {
@@ -123,7 +122,6 @@ struct Rig {
         s.slot_bytes  = g_slot;
         s.file_offset = offset_of;
         s.wave_done   = [this](uint64_t w) { return w <= gpu_done.load(); };
-        s.front_done  = [this] { return front_done.load(); };
         CHECK(stream.init(std::move(s), &engine, thread));
     }
     ~Rig() { stream.shutdown(); }
@@ -224,30 +222,6 @@ void a_right_guess_is_read_once() {
     CHECK(rig.stream.next_wave(0u, {4u, 3u}) >= 3u);
     for (int i = 0; i < 200; ++i) rig.stream.pump();
     CHECK(rig.stream.stats().read == 6u);
-}
-
-// The GPU still computes what comes before the first wave. A full wave queues up behind it, a small one would only cost
-// kernel launches.
-void a_small_wave_waits_for_the_work_in_front() {
-    Rig rig(16u, 3u, true);
-    rig.front_done = false;
-    std::vector<uint16_t> needed;
-    for (uint16_t e = 0u; e < 12u; ++e) needed.push_back(e);
-    rig.stream.begin_layer(7, needed);
-    CHECK(rig.stream.next_wave(0u, {8u, 2u}) == 8u && !rig.front_done);
-    std::vector<uint16_t> more(20u);
-    for (uint16_t e = 0u; e < 20u; ++e) more[e] = static_cast<uint16_t>(100u + e);
-    CHECK(rig.stream.launched(rig.stream.next_id(), 0u, 8u, {}, [] { return true; }));
-    rig.gpu_done.store(1u);
-    rig.stream.begin_layer(8, more); // 16 slots, so the layer cannot be complete
-    std::atomic<bool> opened{false};
-    std::thread gpu([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        opened = true;
-        rig.front_done = true;
-    });
-    CHECK(rig.stream.next_wave(0u, {17u, 2u}) >= 2u && opened);
-    gpu.join();
 }
 
 // A chunk in parts: every row once, and each part keeps the kernel of the whole chunk.
@@ -507,7 +481,6 @@ int main() {
     for (const uint64_t slot : {kRaw, kCompact}) {
         g_slot = slot;
         a_right_guess_is_read_once();
-        a_small_wave_waits_for_the_work_in_front();
         a_failed_read_ends_the_sweep();
         a_reset_takes_back_a_failed_read();
         an_idle_load_fits_into_every_stream();

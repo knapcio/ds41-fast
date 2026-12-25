@@ -108,12 +108,6 @@ struct RowRun {
     int rows  = 0;
 };
 
-// DS41_PREFILL_CSR_EARLY: the active experts of a chunk go to the host in front of the shared expert, not behind it. The
-// host plans the waves while the GPU computes the shared expert.
-inline bool env_prefill_csr_early() noexcept {
-    return parse_env_bool_flag(std::getenv("DS41_PREFILL_CSR_EARLY"), false);
-}
-
 // DS41_PREFILL_SHARED_BEHIND_AG: a rank computes W1/W3 of the shared expert for its own rows while the all-gather
 // brings the rows of the others.
 inline bool env_prefill_shared_behind_ag() noexcept {
