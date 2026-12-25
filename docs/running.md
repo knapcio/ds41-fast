@@ -260,7 +260,7 @@ The default flags also run on the CUDA 13.0 build, without the PTX 9.x kernels a
 
 ## Vision and opt-in features
 
-Since **v0.10.1**, Native Vision is **on by default** (`0.00 MiB` extra weight RAM, `211.30 MiB` workspace, `0-ULP` invariance on text-only requests). Pass `--no-vision` or set `DS41_VISION=0` to disable it; the example config for three Sparks does. GLP steering remains off by default (`0 B` extra VRAM, `0` extra kernels) and can be combined with Vision.
+Since **v0.10.1**, Native Vision is **on by default** (`0.00 MiB` extra weight RAM, `211.30 MiB` workspace, `0-ULP` invariance on text-only requests). Pass `--no-vision` or set `DS41_VISION=0` to disable it. GLP steering remains off by default (`0 B` extra VRAM, `0` extra kernels) and can be combined with Vision.
 
 | Feature | Launcher flag | `cluster.conf` setting | Guide |
 | :--- | :--- | :--- | :--- |

@@ -18,7 +18,7 @@ One and two Sparks, default settings, CUDA 13.5.79 build, vision on, GPU clock c
 
 All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
 
-**Three Sparks** were not measured in this version. The new defaults are only for one and two Sparks, but the fixes apply to three as well. The six GPU tests for three nodes pass, each run on one Spark. The [results for three Sparks](docs/tp3.md#benchmarks) are from v0.16.0.
+**Three Sparks** give the same output as with v0.18.0: the same hashes and 16 of 16 equal answers, and a load test of five minutes passed. `speedbench` quick rose from 79.6 to 87.1&nbsp;tok/s, because the management network there is Wi-Fi and the pauses are gone (see Fixed). Without pauses the speed is the same. The new defaults are only for one and two Sparks. [More](docs/tp3.md).
 
 ### New (v0.19.0)
 
@@ -26,6 +26,7 @@ All results: [TP=2](docs/tp2.md#results), [TP=1](docs/tp1.md#results).
 - **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`):** in a load test the longest pause fell from 13.6 to 3.7&nbsp;s. In other tests of this version it was up to 4.6&nbsp;s. New prompts wait longer in return; `0` turns it off.
 - **Shared beginnings (one and two Sparks, opt-in, `DS41_PREFIX_SPLIT=1`):** new conversations reuse the system prompt and tools of an earlier one. This helps one conversation after the other, but several that start together can get slower.
 - **Quicker first answers (one Spark, `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1`):** experts of short prompts stay in RAM, and a pause is used to read those that the next conversation will probably need. A new prompt of 28 tokens has its first token after 0.9 instead of 1.4&nbsp;s.
+- **Long conversations (one and two Sparks):** up to 1M tokens per request. Memory for them is taken when it is needed ([details](docs/one-and-two-sparks-details.md#memory-for-long-conversations)).
 - **Memory set aside at the start (one and two Sparks, `DS41_TP2_HOLD_MIB=1024`):** images and long prompts wait less when free memory is cut into small pieces.
 - **Vision on demand (one and two Sparks, `DS41_TP2_VISION_OFFLOAD=1`):** the vision weights are loaded when an image arrives and leave after 60&nbsp;s.
 - **Tools:** `scripts/fleet-doctor.py` checks a Spark and its pack, `scripts/memguard.sh` watches the memory without the launcher.

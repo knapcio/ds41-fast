@@ -43,7 +43,7 @@
 #   DS41_GLP_DUAL_MODEL   Serve both stock and Weightless GLP models simultaneously (0|1; default: 0, requires DS41_GLP_FILE)
 #   DS41_GLP_MODEL_NAME   Model ID for the GLP-steered model (implies DS41_GLP_DUAL_MODEL=1, requires DS41_GLP_FILE)
 #   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64)
-#   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608)
+#   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608, TP=1 and 2: 4194304)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     MemAvailable floor in MiB (>= 3072, default 3072): preflight refuses to start below it and the
@@ -205,7 +205,7 @@ if [[ "$WORLD_SIZE" == 3 ]]; then
   DEF_KV_TOKENS=8388608
   DEF_ENGRAM_CACHE_MIB=2048
 elif nvme_offload_world; then
-  # Compact defaults: 16 slots (full C8 concurrency), 320K ctx (>= 256K + output reserve),
+  # Compact defaults: 16 slots (full C8 concurrency), 1M ctx, 4M KV tokens (address space),
   # 384 MiB 4-way Engram cache + 3072 MiB reserve floor for safe 128 GiB GB10 boot (~4.7-5.3 GiB free).
   if [[ "$WORLD_SIZE" == 2 ]]; then
     # Direct 200G dual-rail QSFP DAC (port 0 <-> port 0) or optional 400G quad-rail (port 0 + port 1).
@@ -218,8 +218,8 @@ elif nvme_offload_world; then
     DEF_VERBS=""
   fi
   DEF_MAX_SLOTS=16
-  DEF_KV_TOKENS=2097152
-  DEF_MAX_MODEL_LEN=327680
+  DEF_KV_TOKENS=4194304
+  DEF_MAX_MODEL_LEN=1048576
   DEF_ENGRAM_CACHE_MIB=384
   DEF_ENGRAM_SAFETY_FLOOR_MIB=3072
 fi

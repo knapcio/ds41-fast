@@ -9,7 +9,7 @@ Other topologies: [two Sparks](tp2.md) · [three](tp3.md) · [four with a switch
 - **The original model.** What is in RAM decides how fast a token comes, never which token.
 - **Speed:** one answer at 19.4&nbsp;tok/s on average, eight together at 30.4&nbsp;tok/s ([results](#results))
 - **The same APIs** as with more Sparks: OpenAI and Anthropic, with images, tools and prefix caching
-- **320K tokens** (327,680) per request, prompt and answer together, and **16 request slots**
+- **1M tokens** per request, prompt and answer together, 4M tokens for all requests ([how much fits](one-and-two-sparks-details.md#memory-for-long-conversations)), and **16 request slots**
 
 ## What you need
 
@@ -84,7 +84,7 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## Results
 
-Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average (106 to 214). `speedbench`, `sparkDash` with long prompts and `sparkDash` with 8 streams ran on the same server, in this order. SparkModelBench ran after a new start.
+Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average (106 to 214). `speedbench`, `sparkDash` with long prompts and `sparkDash` with 8 streams ran on the same server, in this order. SparkModelBench ran on another start of the server. The speeds were measured with limits of 320K tokens per request and 2M for all; the larger ones of now keep as many experts in RAM and change no output.
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
@@ -104,13 +104,18 @@ Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, visio
 
 These prompts are synthetic; ordinary text needs more experts from the SSD, so it takes longer: 2,365, 3,570 and 4,010&nbsp;tok/s at 32K, 64K and 128K (tokens / time to first token, my own script, two runs each). `sparkDash` itself reports a higher rate, because it subtracts the 1.27&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 5,794&nbsp;tok/s at 32K and 5,564&nbsp;tok/s at 128K. That rate compares with the `sparkDash` tables of three and four Sparks. 8 streams together decode 30.4&nbsp;tok/s (prose, temperature 1.0, 400 tokens per answer).
 
-| [SparkModelBench](https://github.com/enntity/sparkmodelbench), quality part | Result |
+| [SparkModelBench](https://github.com/enntity/sparkmodelbench) | Result |
 | :--- | :--- |
-| Quality | 11 of 12 tasks; the other one ran into the time limit of 300&nbsp;s |
-| 2-hop needles, 16K to 128K | 24 of 24 in 274&nbsp;s |
-| Prompt NLL, lower is better | 1.29573 short · 0.55490 at 32K · 0 non-finite |
+| **SparkIndex 2.3** | – |
+| Decode, code / prose / structured | – / – / – |
+| 1 / 2 / 4 / 8 requests at once, code | – |
+| Four long requests, one per second | done after –, longest pause – |
+| Cold prefill, 8K / 32K / 64K / 128K / 256K | – |
+| Quality | – |
+| 2-hop needles, 16K to 128K | – in – |
+| Prompt NLL, lower is better | – |
 
-Low reasoning effort, suite `19827fe1b246`. The full SparkModelBench with the SparkIndex follows after the release.
+Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with the script of the board on 2026-12-25; its scale moves with new entries.
 
 ## Limits
 

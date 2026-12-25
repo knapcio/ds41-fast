@@ -2,7 +2,7 @@
 
 **Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
-**v0.19.0 was not measured on three Sparks.** The new defaults are only for one and two Sparks, but the fixes apply to three as well. The six GPU tests for three nodes pass, each run on one Spark. The results on this page are from v0.16.0.
+**v0.19.0 on three Sparks (2026-12-25)**, right after v0.18.0 on the same machines: the same hashes and 16 of 16 equal answers, and a load test of five minutes passed. `speedbench` quick gave 87.1&nbsp;tok/s instead of 79.6, because the pauses with a Wi-Fi management network are gone; without pauses both are equally fast. Cold prefill of 128K took 9.1&nbsp;s. The results [below](#benchmarks) are from v0.16.0.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
@@ -45,7 +45,7 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 356&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
 | `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
 | `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. If a node has too little free memory for 16384 at the start, all nodes use 8192, and the log says which node it was |
-| `DS41_VISION` | The example file has `0`, so image requests are refused. Set `1` to turn vision on: it is qualified on three Sparks alongside the 8.4M elastic KV pool, and the [results below](#benchmarks) were measured with it. Without this line, the launcher turns it on |
+| `DS41_VISION` | `1`: images are on. `0` serves text only |
 
 Do not set `DS41_VISION_TP=1` and do not pack with `--shard-vision`. Both need four ranks and stop with an error.
 

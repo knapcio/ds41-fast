@@ -18,7 +18,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | `DS41_TP3_SWITCHED` | `0` (not in the example) | `1` runs three Sparks [behind a switch](tp3.md#behind-a-switch), with one port per Spark. Must match on all ranks; the launcher takes care of that. |
 | `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |
 | `DS41_MAX_SLOTS` | `64` | Maximum concurrent request slots (`1..64`). |
-| `DS41_KV_TOKENS` | `20971520` (three Sparks: `8388608`) | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
+| `DS41_KV_TOKENS` | `20971520` (three Sparks: `8388608`, one and two: `4194304`) | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
 | `DS41_MAX_MODEL_LEN` | `1048576` | Maximum prompt + generation length (`1024..1048576`, `<= DS41_KV_TOKENS`). |
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` (one or two Sparks: `3072`) | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). Without the launcher the engine uses `9216`, or `3072` on one or two Sparks. |
 | `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). On one and two Sparks the launcher gives the engine a floor 512&nbsp;MiB higher, so the KV cache stops growing before the watchdog stops the server. |
