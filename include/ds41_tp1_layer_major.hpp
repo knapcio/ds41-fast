@@ -77,14 +77,14 @@ inline bool short_tail_from_env(int world_size) noexcept {
     return short_tail(world_size, std::getenv("DS41_TP1_LAYER_MAJOR_TAIL"));
 }
 
-// DS41_PREFILL_COPY_COLD (one rank, default 0): so many cold experts of a wave go to device memory before the matrix
+// DS41_PREFILL_COPY_COLD (one rank, default 1): so many cold experts of a wave go to device memory before the matrix
 // kernels of a joined launch (DS41_PREFILL_JOIN_CHUNKS) read them. The bank is pinned host memory, which the GPU never
 // keeps in its L2 cache, so every tile reads the weights from DRAM again. `1` = kCopySlots: of the up to 18 cold experts
 // of a wave, 16 at most had enough rows (tma::kCopyMinRows) in captured routings of 64K rows.
 inline constexpr int kCopySlots    = 16;
 inline constexpr int kMaxCopySlots = 24;
 inline int copy_slots(int world_size, const char* v) noexcept {
-    const long n = world_size == 1 && v ? std::strtol(v, nullptr, 10) : 0; // too large: LONG_MAX
+    const long n = world_size != 1 ? 0 : v && v[0] != '\0' ? std::strtol(v, nullptr, 10) : 1; // too large: LONG_MAX
     return n == 1 ? kCopySlots : static_cast<int>(std::clamp<long>(n, 0, kMaxCopySlots));
 }
 inline int copy_slots_from_env(int world_size) noexcept { return copy_slots(world_size, std::getenv("DS41_PREFILL_COPY_COLD")); }

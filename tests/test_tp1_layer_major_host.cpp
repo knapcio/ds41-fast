@@ -1130,7 +1130,8 @@ void test_loan_plan() {
         lm::Loan none;
         CHECK(lm::add_whole_slots(none, 24u, lendable) == 0u && none.total_slots() == 0u); // no frames, no loan
     }
-    CHECK(lm::copy_slots(1, nullptr) == 0 && lm::copy_slots(1, "0") == 0 && lm::copy_slots(1, "1") == lm::kCopySlots);
+    CHECK(lm::copy_slots(1, nullptr) == lm::kCopySlots && lm::copy_slots(1, "") == lm::kCopySlots && lm::copy_slots(1, "1") == lm::kCopySlots);
+    CHECK(lm::copy_slots(1, "0") == 0 && lm::copy_slots(2, nullptr) == 0 && lm::copy_slots(4, nullptr) == 0);
     CHECK(lm::copy_slots(1, "12") == 12 && lm::copy_slots(1, "900") == lm::kMaxCopySlots && lm::copy_slots(1, "-3") == 0);
     CHECK(lm::copy_slots(1, "4294967297") == lm::kMaxCopySlots && lm::copy_slots(1, "99999999999999999999") == lm::kMaxCopySlots);
     CHECK(lm::copy_slots(2, "1") == 0 && lm::copy_slots(4, "24") == 0);
