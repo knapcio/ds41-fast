@@ -97,7 +97,7 @@ namespace {
 
 using namespace ds41::kv_vmm;
 
-struct FakeVmmBackend final : public VmmBackend {
+struct FakeVmmBackend : public VmmBackend {
     std::array<std::vector<bool>, kMaxVmmBufs> mapped{};
     std::array<std::vector<bool>, kMaxVmmBufs> dirty_retained{};
     int map_calls = 0;
@@ -454,6 +454,41 @@ static void test_zero_heap_allocations_on_hot_tx_path() {
 
         REQ_CHECK(guard.count() == 0ULL);
     }
+}
+
+// Pages that take long: each try ends in time with nothing mapped, keeps its pages, and the tries add up.
+static void test_slow_pages_refuse_in_time_and_get_further() {
+    struct SlowPages : FakeVmmBackend {
+        int kept = 0, asked = 0;
+        GranuleOpResult map_granule(int b, size_t g, size_t bytes) override {
+            if (kept > 0) --kept;
+            else { ++asked; std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+            return FakeVmmBackend::map_granule(b, g, bytes);
+        }
+        bool unmap_granule(int b, size_t g, size_t bytes) override { ++kept; return FakeVmmBackend::unmap_granule(b, g, bytes); }
+    } be;
+    const size_t pbytes[2] = {18432u, 4352u};
+    ElasticKvVmm st;
+    REQ_CHECK(st.init(65536, 2048, 2u << 20, 2, pbytes));
+    be.init_from(st);
+    const std::vector<int32_t> slabs = {0, 1, 2};
+    const size_t pages = st.estimate_map_additional_bytes(slabs) >> 21;
+    REQ_CHECK(st.map_slabs(slabs, be, std::chrono::steady_clock::now()) == MapResult::kRejectedClean && be.asked == 0);
+    int refused = 0;
+    while (st.map_slabs(slabs, be, std::chrono::steady_clock::now() + std::chrono::milliseconds(30)) != MapResult::kOk) {
+        REQ_CHECK(st.mapped_slabs() == 0 && st.physical_mapped_bytes() == 0u && !st.quarantined());
+        REQ_CHECK(++refused < 200);
+        if (refused >= 200) return;
+    }
+    REQ_CHECK(refused >= 2 && be.kept == 0 && be.asked == static_cast<int>(pages));
+    REQ_CHECK(st.mapped_slabs() == 3);
+
+    // Only a try that ran out of time is repeated, and not without end. One more page after the limit, 3.7 s in the
+    // slowest case measured, still ends well before the deadline.
+    int left = 2;
+    REQ_CHECK(!retry_slow_grow(4, left) && left == 2);
+    REQ_CHECK(retry_slow_grow(kGrowBudgetMs, left) && retry_slow_grow(kGrowBudgetMs + 3700, left) && !retry_slow_grow(kGrowBudgetMs, left) && left == 0);
+    REQ_CHECK(kGrowBudgetMs + 3700 < kDefaultTxTimeoutMs * 2 / 3);
 }
 
 static void test_vmm_env_defaults_and_rollback() {
@@ -1758,6 +1793,7 @@ int main() {
     test_granule_refcounts_and_interior_unmap();
     test_driver_fault_injection_and_quarantine();
     test_zero_heap_allocations_on_hot_tx_path();
+    test_slow_pages_refuse_in_time_and_get_further();
     test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
     test_four_rank_protocol_real_threads_and_faults();

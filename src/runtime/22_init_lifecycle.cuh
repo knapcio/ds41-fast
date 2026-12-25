@@ -2731,6 +2731,25 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      weights_->rank(), static_cast<unsigned long long>(ahead_bytes >> 20));
     }
 
+    // The slabs below take nearly every free 2 MiB page of the node. The pages for what comes later are set aside first:
+    // the staging slabs, the context memory that is not mapped yet and the buffers of the first requests.
+    struct HeldPages {
+        Ds41KvPool& pool;
+        ~HeldPages() { pool.vmm_drop_held_pages(); }
+    } held_pages{kv_pool_};
+    if (const uint64_t first_use_mib = tp2_stage_a::resolve_clamped_u32_env(
+            std::getenv("DS41_TP2_HOLD_MIB"), tp2_stage_a::kDefaultHoldMiB, 0u, 8192u);
+        first_use_mib != 0ULL && kv_pool_.vmm_enabled()) {
+        const auto     t0     = std::chrono::steady_clock::now();
+        const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
+        const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
+        const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
+            avail_mib, min_free_ram_mib_, total_resident_bytes, planned_carveout_resident_bytes, wanted)));
+        std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",
+                     weights_->rank(), held >> 20, static_cast<unsigned long long>(wanted >> 20),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+
     if (is_mode_a) {
         // Mode A (`HybridCudaMallocHostNuma`): allocate one contiguous GPU resident slab per layer
         // (`caps[l] * resident_slot_bytes`), suballocating from GB10 Display Carve-Out FIRST when a layer
@@ -2777,6 +2796,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             }
         }
     }
+
+    kv_pool_.vmm_drop_held_pages();
 
     if (!tp2_staging_slab_.alloc(
             static_cast<size_t>(tp2_staging_slots_) * static_cast<size_t>(slot_bytes),

@@ -2468,10 +2468,11 @@ inline bool kv_vmm_apply_sync_locked(
     }
 
     if (cmd.op == kKvVmmOpGrow) {
+        const auto grow_t0 = std::chrono::steady_clock::now();
         auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
             if (!pool) return ds41::kv_vmm::MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st);
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st, grow_t0 + std::chrono::milliseconds(ds41::kv_vmm::kGrowBudgetMs));
             } catch (...) {
                 return ds41::kv_vmm::MapResult::kFatal;
             }
@@ -2499,22 +2500,23 @@ inline bool kv_vmm_apply_sync_locked(
             engine->cluster.note_collective_sync();
             engine->kv_vmm_worker_pressure = worker_press;
         }
+        const double grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grow_t0).count();
         size_t post_avail = 0u;
         (void)read_proc_memavailable_mib(post_avail);
         if (outcome == ds41::kv_vmm::GrowVoteOutcome::kCommitted) {
             if (committed_out) *committed_out = true;
             std::fprintf(stderr,
-                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB)\n",
+                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB, %.0f ms)\n",
                 engine->cfg.rank, cmd.tx_id, slabs.size(),
                 pool->vmm_state().mapped_slabs(), pool->vmm_state().num_slabs(),
                 static_cast<double>(pool->vmm_state().physical_mapped_bytes()) / 1048576.0,
                 static_cast<double>(pool->vmm_state().reserved_va_bytes()) / 1048576.0,
-                post_avail);
+                post_avail, grow_ms);
         } else {
             std::fprintf(stderr,
-                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (MemAvailable=%zu MiB, floor=%llu MiB; all ranks rolled back)\n",
+                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (MemAvailable=%zu MiB, floor=%llu MiB, %.0f ms; all ranks rolled back)\n",
                 engine->cfg.rank, cmd.tx_id, slabs.size(), post_avail,
-                static_cast<unsigned long long>(eff_floor_mib));
+                static_cast<unsigned long long>(eff_floor_mib), grow_ms);
         }
         return true;
     }
@@ -2610,33 +2612,42 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     auto& slabs = engine->kv_vmm_scratch_slabs;
 
+    int slow_grows_left = ds41::kv_vmm::kMaxSlowGrows;
     auto try_grow_once = [&](int target_free, int headroom, bool& grew_out) -> bool {
         grew_out = false;
         pool.vmm_state().select_slabs_to_map(target_free, headroom, slabs);
-        if (slabs.empty()) return true;
-        WireKvVmmCmd cmd{};
-        cmd.op = kKvVmmOpGrow;
-        cmd.n_slabs = static_cast<uint32_t>(slabs.size());
-        cmd.tx_id = engine->alloc_kv_vmm_tx_id();
-        cmd.flags = 0u;
-        cmd.floor_mib = floor_mib;
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        if (engine->cluster.is_active() && engine->cfg.rank == 0) {
-            if (!engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
-                latch_kv_vmm_fatal_locked(engine, "grow broadcast failed");
+        while (!slabs.empty()) {
+            WireKvVmmCmd cmd{};
+            cmd.op = kKvVmmOpGrow;
+            cmd.n_slabs = static_cast<uint32_t>(slabs.size());
+            cmd.tx_id = engine->alloc_kv_vmm_tx_id();
+            cmd.flags = 0u;
+            cmd.floor_mib = floor_mib;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto deadline = t0 + std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+            if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+                if (!engine->cluster.broadcast_kv_vmm_sync(cmd, slabs, deadline)) {
+                    latch_kv_vmm_fatal_locked(engine, "grow broadcast failed");
+                    if (fatal_out) *fatal_out = true;
+                    return false;
+                }
+            }
+            bool committed = false;
+            if (!kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed, deadline)) {
                 if (fatal_out) *fatal_out = true;
                 return false;
             }
-        }
-        bool committed = false;
-        if (!kv_vmm_apply_sync_locked(engine, cmd, slabs, &committed, deadline)) {
-            if (fatal_out) *fatal_out = true;
-            return false;
-        }
-        if (committed) {
-            engine->kv_vmm_last_grow = std::chrono::steady_clock::now();
-            grew_out = true;
+            const auto t1 = std::chrono::steady_clock::now();
+            if (committed) {
+                engine->kv_vmm_last_grow = t1;
+                grew_out = true;
+                break;
+            }
+            // Refused for lack of time: every rank kept the pages it got, and the next try gets further.
+            if (!ds41::kv_vmm::retry_slow_grow(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(), slow_grows_left)) {
+                break;
+            }
         }
         return true;
     };
