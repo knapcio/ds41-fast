@@ -174,17 +174,26 @@ def offload_experts_default(world_size: int) -> bool:
     return int(world_size) in (1, 2)
 
 
-def resolve_split_experts_bin(requested: Optional[bool], world_size: int, tensor_names: Iterable[str]) -> bool:
+def resolve_split_experts_bin(
+    requested: Optional[bool], world_size: int, tensor_names: Iterable[str], all_names: Iterable[str] = ()
+) -> bool:
     """Decide once, for dry runs and real packs, whether routed experts go to rank{r}.experts.bin.
 
     None follows the world size: on for W=1 and W=2, whose runtime streams experts from that file, off for W=3 and
-    W=4. A partial pack without routed experts has nothing to split. True and False override the default.
+    W=4. A partial pack without routed experts has nothing to split. The runtime streams the experts of all layers or of
+    none, so a pack of some layers (`all_names`: the whole checkpoint) keeps them. True and False override the default.
     """
-    has_experts = any(parse_target_expert_tensor(n) is not None for n in tensor_names)
+    def expert_layers(names: Iterable[str]) -> Set[int]:
+        return {parsed[0] for parsed in map(parse_target_expert_tensor, names) if parsed is not None}
+
+    selected = expert_layers(tensor_names)
+    partial = bool(expert_layers(all_names) - selected)
     if requested is None:
-        return offload_experts_default(world_size) and has_experts
-    if requested and not has_experts:
+        return offload_experts_default(world_size) and bool(selected) and not partial
+    if requested and not selected:
         raise ValueError("--split-experts-bin requested, but no layers.*.ffn.experts.* tensors were selected")
+    if requested and partial:
+        raise ValueError("--split-experts-bin needs the experts of all layers, drop it or --layers")
     return bool(requested)
 
 
@@ -355,6 +364,11 @@ def _check_even_sharding_flags(
     if (shard_wo_b or shard_attn_decoder or shard_engram_wkv) and world_size not in (1, 2, 4):
         raise ValueError(
             f"--shard-wo-b/--shard-attn-decoder/--shard-engram-wkv require even world_size in (1, 2, 4), got {world_size}"
+        )
+    if shard_engram_wkv and world_size > 1:
+        raise ValueError(
+            "--shard-engram-wkv: the engine needs all rows of engram.wkv on every rank. It shares out the work itself "
+            "(DS41_SHARD_ENGRAM_WKV), so pack without this option"
         )
 
 
@@ -1032,6 +1046,7 @@ def _prescan_shards(
     total_pack_tensors = 0
     est_rank_bytes = 0
     experts_by_layer: Dict[int, Set[int]] = defaultdict(set)
+    expert_forms: Dict[Tuple[str, str, str, Tuple[int, ...]], str] = {}  # each different form, with one tensor that has it
     expert_hidden: Optional[int] = None
     expert_inter_rank: Optional[int] = None
 
@@ -1086,6 +1101,7 @@ def _prescan_shards(
             if parsed_exp is not None:
                 lid, eid, proj, kind = parsed_exp
                 experts_by_layer[lid].add(eid)
+                expert_forms.setdefault((proj, kind, dt, tuple(sh)), name)
                 if proj == "w1" and kind == "weight" and len(sh) == 2:
                     ir = sh[0] // world_size
                     h = sh[1] * 2
@@ -1106,6 +1122,15 @@ def _prescan_shards(
         # Strictly sequential file-offset ordering within each shard (maximizes NVMe throughput)
         items.sort(key=lambda it: (it[3], it[0]))
         plan.append((shard, base, items))
+
+    # The writer checks byte counts only, and a wrong shape can have the right one.
+    if expert_forms:
+        h, i_full = expert_hidden or 0, (expert_inter_rank or 0) * world_size
+        for (proj, kind, dt, sh), name in expert_forms.items():
+            rows, cols = (h, i_full) if proj == "w2" else (i_full, h)
+            want = ("I8", (rows, cols // 2)) if kind == "weight" else ("F8_E8M0", (rows, cols // 32))
+            if (dt, sh) != want:
+                raise ValueError(f"Expert tensor '{name}' is {dt} {list(sh)}, expected {want[0]} {list(want[1])}")
 
     split_meta: Dict[str, object] = {
         "layer_ids": sorted(experts_by_layer.keys()),
@@ -1159,7 +1184,7 @@ def _stream_pack_ranks(
 
     by_shard, skipped_engram = _select_tensors_by_shard(wm, only_layers=only_layers)
     split_experts_bin = resolve_split_experts_bin(
-        split_experts_bin, world_size, (n for names in by_shard.values() for n in names)
+        split_experts_bin, world_size, (n for names in by_shard.values() for n in names), wm
     )
 
     if dry_run:

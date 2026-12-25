@@ -622,7 +622,9 @@ public:
             auto alink = std::make_unique<ds41::comm::DualRailRoceLink>();
             bool alinked = false;
             const int max_attempts = is_srv ? 1 : 20;
-            for (int att = 0; att < max_attempts; ++att) {
+            // Rank 0 is up, its first link works. Every attempt has a timeout of its own (180 s), so they must not add up.
+            const auto retry_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            for (int att = 0; att < max_attempts && (att == 0 || std::chrono::steady_clock::now() < retry_until); ++att) {
                 if (alink->connect(acfg)) { alinked = true; break; }
                 if (!is_srv && att + 1 < max_attempts) usleep(100000);
             }
@@ -6170,7 +6172,12 @@ private:
             if (!ring_proxy_.wait_direct_sends_drained(5000u)) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%d FATAL: timed out draining direct ring send CQEs\n", rank_);
-                if (poison_on_fault) quiesce_and_poison_ring();
+                if (poison_on_fault) {
+                    if (ring_proxy_.is_running() && ring_alloc_.control_host()) { // an earlier fault keeps its code
+                        (void)ds41::comm::ring_host_latch_fault_release_u32(&ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTimeout);
+                    }
+                    quiesce_and_poison_ring();
+                }
                 return false;
             }
         }

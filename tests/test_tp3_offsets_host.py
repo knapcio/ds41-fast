@@ -104,7 +104,7 @@ WORLD_ALLOWED = (
     ("33_verify.cuh", "(W == 1 ||", 2, SINGLE_RANK),
     ("37_early_work.cuh", "(weights_->world_size() == 1 || comm_.is_graph_capturable);", 1, SINGLE_RANK),
     ("06_cluster_mesh.cuh", "if (world_size == 3", 5, "cabling and handshake of the triangle"),
-    ("07_engram_store.cuh", "world_size == 3", 2, "Engram owner map of three/two ranks"),
+    ("07_engram_store.cuh", "world_size == 3", 1, "log line: heads per rank in a balanced Engram table"),
     ("12_step_tp4.cuh", "engine->cfg.world_size == 1u", 3, SINGLE_RANK),
     ("14_c_api.cuh", "cfg->world_size == 3u", 2, "experimental notice and ring3 revision in the digest"),
     ("14_c_api.cuh", "cfg->world_size == 2u", 1, "ring2 wire revision and quad-rail flag in the digest"),

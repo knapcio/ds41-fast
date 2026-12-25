@@ -437,6 +437,7 @@ public:
         staging_cursor_  = 0u;
         staging_slot_seq_.assign(backing_.demand_staging_slots, 0ULL);
         last_promo_seq_  = 0ULL;
+        overflow_in_use_seq_ = 0ULL;
         ring_faulted_.store(false, std::memory_order_release);
         abort_requested_.store(false, std::memory_order_release);
         stats_ = Tp2NvmeProxyStats{};
@@ -517,6 +518,7 @@ public:
         engine_            = nullptr;
         arbiter_           = nullptr;
         backing_           = Tp2PoolBacking{};
+        probation_.clear(); // after a fault some of its reads may count as in flight, and no engine is left to collect them
     }
 
     void wait_idle() const noexcept {
@@ -534,7 +536,7 @@ public:
         ring_faulted_.store(true, std::memory_order_release);
         if (engine_) engine_->force_fault(code);
         if (ring_fault_ptr_) {
-            __atomic_fetch_or(ring_fault_ptr_, kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            latch_ring_fault(ring_fault_ptr_);
         }
         if (doorbell_) {
             doorbell_->store_fault_code_release(static_cast<uint32_t>(code));
@@ -1275,7 +1277,7 @@ private:
         const NvmeFaultCode c = (code != NvmeFaultCode::None) ? code : NvmeFaultCode::IoError;
         ring_faulted_.store(true, std::memory_order_release);
         if (ring_fault_ptr_) {
-            __atomic_fetch_or(ring_fault_ptr_, kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            latch_ring_fault(ring_fault_ptr_);
         }
         if (doorbell_) {
             const uint32_t prev = doorbell_->load_fault_code_acquire();
@@ -1454,6 +1456,7 @@ private:
         std::vector<int16_t>  st_slots(nm, -1);
         std::vector<int32_t>  pb_slots(nm, -1); // probation slot whose bytes serve this miss
         uint32_t              tmp_cursor    = staging_cursor_;
+        uint32_t              n_staged      = 0u;
         bool                  used_overflow = false;
 
         for (uint32_t i = 0u; i < nm; ++i) {
@@ -1491,10 +1494,12 @@ private:
                 dst_buf_idxs[i] = ov_bidx;
                 used_overflow   = true;
             } else {
-                if (!backing_.demand_staging_base || backing_.demand_staging_slots == 0u) {
+                // Every miss needs a slot of its own. Mode B has only a few, for misses that get no resident slot.
+                if (!backing_.demand_staging_base || n_staged >= backing_.demand_staging_slots) {
                     reject(NvmeFaultCode::OverCap);
                     return;
                 }
+                ++n_staged;
                 const uint32_t st = tmp_cursor % backing_.demand_staging_slots;
                 if (st < staging_slot_seq_.size() && staging_slot_seq_[st] != 0ULL &&
                     !wait_promo_done_locked(staging_slot_seq_[st])) {
@@ -1504,7 +1509,7 @@ private:
                 st_slots[i]     = static_cast<int16_t>(st);
                 dst_ptrs[i]     = backing_.demand_staging_ptr(st);
                 dst_buf_idxs[i] = backing_.demand_staging_buf_idx;
-                ++tmp_cursor;
+                tmp_cursor      = (st + 1u) % backing_.demand_staging_slots;
             }
         }
         staging_cursor_ = tmp_cursor;

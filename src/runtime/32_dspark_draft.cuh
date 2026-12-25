@@ -69,6 +69,11 @@ bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, 
     return true;
 }
 
+int Ds41Tp4Runtime::dspark_draft_chunk(int rows) const noexcept {
+    const int streams = std::max(1, logits_buf_rows_ / rows);
+    return dspark_head_bf16_refine_ ? ds41::dspark_g16::streams_without_int8_copy(streams, rows) : streams;
+}
+
 bool Ds41Tp4Runtime::draft_dspark_block(
     const int32_t* slot_ids,
     const int32_t* input_tokens,
@@ -363,8 +368,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     }
 
-    int B_chunk = std::max(1, logits_buf_rows_ / n_base);
-    if (dspark_head_bf16_refine_) B_chunk = ds41::dspark_g16::streams_without_int8_copy(B_chunk, n_base);
+    const int B_chunk = dspark_draft_chunk(n_base);
     // Pass 23A (P0-A fix): Split `capture_trace_draft_logits` from `save_draft_logits` so
     // `DS41_TRACE_DUMP_PATH` allocates/writes `d_draft_logits_local_` WITHOUT disabling `use_gumbel_top8`!
     const bool need_draft_logits_buf = save_draft_logits || capture_trace_draft_logits;
@@ -745,7 +749,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool stream_mb_publish = !queueing &&
         (d_dspark_stream_mb_ != nullptr) &&
         ds41::engram_dpf::engram_draft_prefetch_enabled_from_env() &&
-        (B <= ds41::engram_dpf::kMaxDraftBatch) &&
+        (B <= ds41::engram_dpf::kMaxDraftBatch) && (B <= B_chunk) &&
         (K <= ds41::engram_dpf::kMaxDraftDepth);
 
     // Pass 20A: Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional

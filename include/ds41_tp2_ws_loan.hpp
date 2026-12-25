@@ -95,10 +95,20 @@ inline uint32_t count_slots(const std::vector<Region>& regions) noexcept {
     return n;
 }
 
-// The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Then how many
-// loan slots the rank has if they are compact, and if they are raw.
-inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw) noexcept {
-    return (compact ? 1ULL : 0ULL) | uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
+// The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Bit 1: it
+// measures its slot budget (DS41_TP2_AVG_CAP=auto). Then how many loan slots the rank has if they are compact, and if they
+// are raw.
+inline constexpr uint64_t kVoteAutoCap = 2ULL;
+inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw, bool auto_cap = false) noexcept {
+    return (compact ? 1ULL : 0ULL) | (auto_cap ? kVoteAutoCap : 0ULL) | uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
+}
+
+// With `auto` the ranks exchange their budgets next, so all of them have to do it or none.
+inline bool auto_cap_agreed(uint64_t own, int world_size, const uint64_t* votes) noexcept {
+    for (int r = 0; votes != nullptr && r < world_size; ++r) {
+        if (((votes[r] ^ own) & kVoteAutoCap) != 0ULL) return false;
+    }
+    return true;
 }
 
 // All ranks lend the same number of slots, and none if one of them has none. `votes` is null without a collective.

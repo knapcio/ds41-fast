@@ -500,6 +500,14 @@ void test_plant_id_and_binv_determinism() {
     assert(pt.observe_primary_step(9, 40.0, 0.12));
     assert(pt.obs_count[9] == 1u);
     assert(pt.t_ms[9] >= pt.t_ms[8]);
+    // One node: prices up to 600 ms, and one fast step must not cut the others to the 250 ms of the other node counts.
+    TreeCostV2Config one{};
+    one.offload_world = 1;
+    for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) one.step_ms[m] = 549.0 + m;
+    TreePlantIdTable slow{};
+    slow.seed(one);
+    assert(slow.observe_primary_step(1, 400.0, 0.12));
+    assert(slow.t_ms[1] > 500.0 && slow.t_ms[1] < 550.0 && slow.t_ms[9] > 500.0);
     // Invalid inputs rejected cleanly.
     assert(!pt.observe_primary_step(0, 25.0, 0.12));
     assert(!pt.observe_primary_step(10, 25.0, 0.12));

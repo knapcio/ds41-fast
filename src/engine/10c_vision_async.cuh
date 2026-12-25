@@ -247,13 +247,20 @@ inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
     vj::Outcome out = vj::Outcome::Lost;
     std::string err;
     VisionOffloadPinGuard vis_pin;
-    if (engine->vision_jobs.waits() && engine->vision_offload_lazy) {
+    vj::Job* const next_job = engine->vision_offload_lazy ? engine->vision_jobs.peek(vj::Clock::now()) : nullptr;
+    if (next_job != nullptr) {
         ds41_status_t ast = DS41_OK;
-        const size_t extra_mib = vision_grid_extra_need_mib(ds41::vision::VisionGrid1214{3u, 3063u});
+        const size_t extra_mib = vision_grid_extra_need_mib(ds41::vision::VisionGrid1214{next_job->n_vit_h, next_job->n_vit_w});
         if (!acquire_vision_offload_locked(engine, vis_pin, extra_mib, &ast, &err)) {
             std::fprintf(stderr, "[ds41_engine] vision offload reload failed: %s\n", err.c_str());
+            if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) { // it was not the file
+                quarantine_vision_jobs_locked(engine, "vision reload stream synchronization failed");
+                return false;
+            }
             engine->vision_encoder.drop_units();
-            (void)engine->vision_jobs.fail_open(ast == DS41_ERR_OOM_FLOOR ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL);
+            // Too little memory is a matter of this picture. An unreadable file fails all of them.
+            if (ast == DS41_ERR_OOM_FLOOR) vj::JobTable::fail(*next_job, DS41_ERR_OOM_FLOOR);
+            else (void)engine->vision_jobs.fail_open(DS41_ERR_INTERNAL);
             engine->vision_jobs.take_results([&](const vj::Job& j) {
                 const double wall_ms = std::chrono::duration<double, std::milli>(vj::Clock::now() - j.created).count();
                 std::fprintf(stderr,
@@ -288,5 +295,5 @@ inline bool run_vision_quantum_locked(ds41_engine_t* engine) noexcept {
     });
     vis_pin.release();
     (void)maybe_service_vision_offload_idle_locked(engine);
-    return true;
+    return !engine_has_terminal_fault(engine); // the unloading waits for the GPU too
 }

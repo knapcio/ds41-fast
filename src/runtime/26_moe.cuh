@@ -204,7 +204,7 @@ void Ds41Tp4Runtime::poison_nvme_offload() noexcept {
         __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultIoError, __ATOMIC_RELEASE);
     }
     if (comm_.ring_fault_host != nullptr) {
-        __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+        ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
     }
     if (comm_.abort_transport) {
         comm_.abort_transport();
@@ -568,7 +568,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         (d_pf_scratch_arena_ != nullptr && !tp2_ws_owner_.lent) ? pf_scratch_arena_bytes_ : 0u,
         layer_total_cold,
         tp2_partials_max_m_,
-        enable_1sweep);
+        // The stash copies W2 and S2 as one piece. Compact slots keep S2 elsewhere, so they take the windows below.
+        enable_1sweep && !tp2_pool_backing_.blob_compact());
 
     float* pf_partials        = d_tp2_partials_;
     uint8_t* pf_stash_base    = nullptr;

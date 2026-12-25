@@ -1410,6 +1410,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t cs_tag = eng->tp4_runtime.cold_shield_startup_tag(); cs_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &cs_tag, sizeof(cs_tag));
                 }
+                // DS41_DSPARK_HEAD_BF16_REFINE: smaller draft chunks, so more exchanges for the same draft.
+                if (const uint64_t dc_tag = eng->tp4_runtime.dspark_draft_chunk_startup_tag(); dc_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &dc_tag, sizeof(dc_tag));
+                }
                 // DS41_TP3_RANK2_BALANCE: the ranks split two projections unevenly and must agree on the split.
                 if (const uint64_t r2_tag = eng->tp4_runtime.tp3_rank2_startup_tag(); r2_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &r2_tag, sizeof(r2_tag));
@@ -2214,7 +2218,8 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     if (!engine || !out_info) return DS41_ERR_INVALID_ARG;
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
-    const bool vis_ready_or_lazy = engine->vision_encoder.is_ready() || engine->vision_offload_lazy;
+    // Lazy first: the idle thread may be unloading that encoder just now, and this function has no lock.
+    const bool vis_ready_or_lazy = engine->vision_offload_lazy || engine->vision_encoder.is_ready();
     const bool vis_cap = engine->vision_enabled &&
                          (!engine->use_tp4_runtime ||
                           (engine->cfg.rank != 0 && !engine->vision_tp_enabled) ||
@@ -2298,8 +2303,8 @@ static ds41_status_t ds41_engine_submit_internal(
         return DS41_ERR_INVALID_ARG;
     }
     if (has_vision) {
-        if (!engine->vision_enabled ||
-            (engine->use_tp4_runtime && !engine->vision_encoder.is_ready() && !engine->vision_offload_lazy)) {
+        if (!engine->vision_enabled || // no lock yet, so the flag before the encoder (see ds41_engine_info)
+            (engine->use_tp4_runtime && !engine->vision_offload_lazy && !engine->vision_encoder.is_ready())) {
             std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: vision is disabled or not ready (start with --vision)\n",
                          static_cast<unsigned long long>(params->request_id));
             return DS41_ERR_INVALID_ARG;
@@ -4207,7 +4212,8 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
         q.deadline_ms = req->deadline_ms;
         const ds41::vision_job::MemoryView mem = vision_memory_view(engine);
         const ds41::vision::VisionGrid1214 vgrid{q.n_vit_h, q.n_vit_w};
-        const size_t reload_mib = vgrid.valid() ? vision_reload_need_mib(engine, vgrid) : 0u;
+        const size_t reload_mib = vgrid.valid() && engine->vision_jobs.same_picture(q) == nullptr
+                                      ? vision_reload_need_mib(engine, vgrid) : 0u;
         if (reload_mib > 0u && mem.known) {
             const size_t job_mib = (ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) + 1048575u) / 1048576u;
             if (mem.avail_mib < mem.floor_mib + job_mib + reload_mib) {
@@ -4585,6 +4591,10 @@ ds41_status_t ds41_engine_step_early(
                 return DS41_ERR_INTERNAL;
             }
             (void)maybe_service_vision_offload_idle_locked(engine);
+            if (engine_has_terminal_fault(engine)) { // its wait for the GPU failed
+                abort_cluster_fatal_locked(engine);
+                return DS41_ERR_INTERNAL;
+            }
             engine->step_committed_mutation = false;
             pub_fail_guard.ok = true;
             return DS41_OK;
@@ -4687,6 +4697,10 @@ ds41_status_t ds41_engine_step_early(
             }
         }
         (void)maybe_service_vision_offload_idle_locked(engine);
+        if (engine_has_terminal_fault(engine)) {
+            abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
+        }
         engine->step_committed_mutation = false;
         pub_fail_guard.ok = true;
         return DS41_OK;
