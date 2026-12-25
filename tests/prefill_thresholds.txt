@@ -95,6 +95,7 @@
 2 26_moe.cuh: M >= 17
 2 26_moe.cuh: M >= 256
 1 26b_tp2_prefill_waves.cuh: rows >= ds41::tp2_wave_lm::kPrefillSeedMinRows
+1 26b_tp2_prefill_waves.cuh: rows >= tp2_one_w2_min_m_
 1 27_layer_forward.cuh: M <= 1024
 6 27_layer_forward.cuh: M <= 128
 1 27_layer_forward.cuh: M <= ds41::mhc_behind_ar::kMhcSplitScratchMaxM
