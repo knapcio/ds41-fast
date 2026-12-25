@@ -45,6 +45,7 @@
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_ced_tail_rows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -4015,7 +4016,8 @@ private:
         bool glp_pre_applied = false,
         bool glp_attn_x_ready = false,
         const LayerWeights* glp_fuse_next_lw = nullptr,
-        bool* glp_fused_next_out = nullptr
+        bool* glp_fused_next_out = nullptr,
+        ds41::ced_tail::Rows tail_rows = {}
     );
     // The rows of this rank in the buffers between the experts of one layer and the attention of the next.
     struct FfnToNextRows {
@@ -4182,7 +4184,8 @@ private:
         bool* direct_mr_armed_out = nullptr,
         bool* direct_mr_use_rsag_out = nullptr,
         bool* wormhole_2wave_armed_out = nullptr,
-        int activation_row = 0, bool short_prompt_lpt = false, bool router_ready = false
+        int activation_row = 0, bool short_prompt_lpt = false, bool router_ready = false,
+        ds41::ced_tail::Rows tail_rows = {}
     );
     bool run_w2_direct_mr_cdfp16_bands(
         const LayerWeights& lw,
@@ -5602,7 +5605,9 @@ private:
     // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
     bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
     static uint64_t tp2_guess_bytes() noexcept;
-    bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out);
+    bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out,
+                                 const uint8_t* d_fp8 = nullptr, const uint8_t* d_scale = nullptr,
+                                 __nv_bfloat16* d_decoded = nullptr);
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
     int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle

@@ -173,7 +173,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     bool glp_pre_applied,
     bool glp_attn_x_ready,
     const LayerWeights* glp_fuse_next_lw,
-    bool* glp_fused_next_out
+    bool* glp_fused_next_out,
+    ds41::ced_tail::Rows tail_rows
 ) {
     if (c1_moe_pdl_redasync_fatal_) {
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
@@ -1366,7 +1367,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                           &moe_wh_armed, &moe_wh_high_m,
                           use_direct_moe_ag, use_skip_h4b ? d_sub_out_band_bf16_ : nullptr,
                           ffn_ar_cb ? &ffn_ar_cb : nullptr,
-                          &moe_dmr_armed, &moe_dmr_use_rsag, &moe_wh_2w_armed, moe_first, short_prompt_lpt, router_ready)) {
+                          &moe_dmr_armed, &moe_dmr_use_rsag, &moe_wh_2w_armed, moe_first, short_prompt_lpt, router_ready,
+                          tail_rows)) {
         return false;
     }
 

@@ -1909,6 +1909,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!e || e[0] == '\0') return true;
         return std::atoi(e) != 0;
     }();
+    const int ced_tail_mask = ds41::ced_tail::mask_from_env(weights_->world_size());
     const bool single_slot_contig = (M == 1) || contiguous_single_slot;
     const bool ced_active =
         ced_env_on &&
@@ -3025,24 +3026,30 @@ bool Ds41Tp4Runtime::forward_tokens(
             const int old_stride = sp_stride(cur_m_before);
             const int new_stride = sp_stride(keep_m);
             SpCedRange4 send_r{}, recv_r{};
-            int pair_cap = 0;
-            for (int src = 0; src < W; ++src) {
-                const int s_lo = src * old_stride;
-                const int s_hi = std::min(cur_m_before, (src + 1) * old_stride);
-                for (int dst = 0; dst < W; ++dst) {
-                    const int d_lo = drop_rows + dst * new_stride;
-                    const int d_hi = std::min(cur_m_before, drop_rows + (dst + 1) * new_stride);
-                    const int lo   = std::max(s_lo, d_lo);
-                    const int hi   = std::min(s_hi, d_hi);
-                    const int cnt  = std::max(0, hi - lo);
-                    if (cnt > pair_cap) pair_cap = cnt;
-                    if (src == R) { send_r.lo[dst] = lo; send_r.cnt[dst] = cnt; }
-                    if (dst == R) { recv_r.lo[src] = lo; recv_r.cnt[src] = cnt; }
-                }
-            }
+            const bool moved_only = (ced_tail_mask & ds41::ced_tail::kReshard) != 0;
+            const int pair_cap = ds41::ced_tail::reshard_plan(
+                W, R, cur_m_before, drop_rows, old_stride, new_stride, moved_only, send_r, recv_r);
             const size_t buf_cap =
                 static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
             const size_t q_bytes = static_cast<size_t>(pair_cap) * kSpH4PackRowBytes;
+            if (moved_only && pair_cap < old_stride && 2u * static_cast<size_t>(W) * q_bytes <= buf_cap) {
+                // The other rows already lie where the new view looks for them.
+                if (pair_cap > 0) {
+                    uint8_t* const tx = reinterpret_cast<uint8_t*>(d_h4_b_);
+                    uint8_t* const rx = tx + static_cast<size_t>(W) * q_bytes;
+                    const unsigned int pb = static_cast<unsigned int>(
+                        std::min<size_t>(96u, (static_cast<size_t>(pair_cap) * kSpH4PackRowU4 + 255u) / 256u));
+                    rt_sp_ced_pack_h4_ranges_kernel<<<dim3(pb, W), 256, 0, stream_>>>(
+                        d_h4_a_, d_pre_mix_a_, tx, send_r, pair_cap);
+                    if (!run_sp_alltoall_bytes(tx, rx, q_bytes, stream_, err_out)) return false;
+                    rt_sp_ced_unpack_h4_ranges_kernel<<<dim3(pb, W), 256, 0, stream_>>>(
+                        rx, d_h4_a_, d_pre_mix_a_, recv_r, pair_cap, /*dst_row_base=*/0, /*skip_src=*/-1);
+                    if (!check_cuda(cudaGetLastError(), "ced_reshard moved rows", err_out)) return false;
+                }
+                ced_view.advance_to(new_off, M, false, stream_);
+                sp_active = true;
+                return true;
+            }
             if (pair_cap > 0 && pair_cap < old_stride && (static_cast<size_t>(W) * q_bytes <= buf_cap)) {
                 uint8_t* a2a_tx = reinterpret_cast<uint8_t*>(d_h4_b_);
                 uint8_t* a2a_rx = reinterpret_cast<uint8_t*>(ced_view.base_h4_a);
@@ -3739,11 +3746,20 @@ bool Ds41Tp4Runtime::forward_tokens(
                 out->h_final_hidden_bf16_out || out->h_local_logits_out);
         last_prefill_diag_.sp_layers += sp_active ? 1 : 0;
         last_prefill_diag_.c4_layers += (sp_active && sp_cyclic4) ? 1 : 0;
+        ds41::ced_tail::Rows tail_rows{};
+        if (ced_tail_mask != 0 && ced_active && ced_exact_trim) {
+            if ((ced_tail_mask & ds41::ced_tail::kExperts) && sp_active && !sp_cyclic4 && layer_force_prefill) {
+                tail_rows.live = M - compute_ced_compute_off(L, ced_view.cur_off);
+            }
+            if (ced_tail_mask & ds41::ced_tail::kGuess) {
+                tail_rows.next = M - compute_ced_compute_off(L + 1, ced_view.cur_off);
+            }
+        }
         if (!forward_single_layer_impl(L, cur_slots, cur_toks, cur_pos, cur_M, d_h4_a_, d_pre_mix_a_,
                                        attn_carry, next_lw, &next_carry, err_out, kv_src_written, sp_active,
                                        cur_M_q, layer_force_prefill, sp_cyclic4, ced_view.cur_off, last_moe_only,
                                        prompt_stamps ? prompt_stamps + 2 * L : nullptr, short_prompt_lpt,
-                                       glp_pre_applied_l)) {
+                                       glp_pre_applied_l, false, nullptr, nullptr, tail_rows)) {
             (void)rejoin_aux_stream_checked(err_out, "forward_tokens layer error aux join");
             return false;
         }

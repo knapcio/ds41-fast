@@ -376,10 +376,33 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
     return tp2_pf_stream_.init(std::move(c), &tp2_prefill_uring_);
 }
 
+// The MXFP8 input of the experts back to BF16, each value rounded to FP8. Good enough for a guess.
+__global__ void rt_mxfp8_rows_to_bf16_kernel(
+    const uint8_t* __restrict__ fp8,    // [rows, H]
+    const uint8_t* __restrict__ scale,  // [rows, H / 32]
+    __nv_bfloat16* __restrict__ out,    // [rows, H]
+    int rows
+) {
+    const size_t n      = static_cast<size_t>(rows) * (kHiddenSize / 16);
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const uint4 q = reinterpret_cast<const uint4*>(fp8)[i];
+        const float s = dev_ue8m0_to_float(scale[i >> 1]);
+        const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint8_t b = static_cast<uint8_t>(words[k >> 2] >> (8 * (k & 3)));
+            out[i * 16u + static_cast<size_t>(k)] = __float2bfloat16(dev_fp8_e4m3_to_float(b) * s);
+        }
+    }
+}
+
 // Counts on the GPU which experts `layer` will probably use: its router on `d_x`, the input of the experts one layer
 // before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR. Several
 // chunks that share the next sweep call this one after the other, and their counts add up.
-bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out) {
+// `d_fp8`, `d_scale`: the rows as the experts read them, instead of `d_x`. `d_decoded` takes them as BF16.
+bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out,
+                                             const uint8_t* d_fp8, const uint8_t* d_scale, __nv_bfloat16* d_decoded) {
     namespace wl = ds41::tp2_wave_lm;
     if (tp2_guess_layer_ != layer) tp2_guess_chunks_ = 0;
     tp2_guess_layer_ = layer;
@@ -393,8 +416,15 @@ bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x
     for (const auto& s : wl::guess_slices(rows)) {
         if (s.rows == 0) continue;
         float* const raw = d_router_raw_ + static_cast<size_t>(at) * kNumRoutedExperts;
-        if (!check_cuda(launch_linear_dense<false, 2>(d_x + static_cast<size_t>(s.first) * kHiddenSize,
-                                                      w.ffn_gate_weight.data, w.ffn_gate_weight.dtype, raw, s.rows,
+        const size_t first = static_cast<size_t>(s.first);
+        const __nv_bfloat16* x = d_fp8 ? nullptr : d_x + first * kHiddenSize;
+        if (d_fp8) {
+            __nv_bfloat16* const out = d_decoded + static_cast<size_t>(at) * kHiddenSize;
+            rt_mxfp8_rows_to_bf16_kernel<<<std::min(96, s.rows), 256, 0, stream_>>>(
+                d_fp8 + first * kHiddenSize, d_scale + first * (kHiddenSize / 32), out, s.rows);
+            x = out;
+        }
+        if (!check_cuda(launch_linear_dense<false, 2>(x, w.ffn_gate_weight.data, w.ffn_gate_weight.dtype, raw, s.rows,
                                                       kNumRoutedExperts, kHiddenSize, 1.0f, nullptr, stream_),
                         "prefill router guess", err_out)) {
             return false;

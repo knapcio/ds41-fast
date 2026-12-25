@@ -140,6 +140,11 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     }
     h = ds41::scratch_arena::mix_startup_digest(h, pf_scratch_enabled_);
     mix(paired_32k_w2_decoupled_tx_allowed_ ? 1ULL : 0ULL);
+    // Other rows in the lists of the experts would mean other experts to wait for.
+    if (const int tail = weights_ ? ds41::ced_tail::mask_from_env(weights_->world_size()) : 0) {
+        mix(0x4345445441494C31ULL); // "CEDTAIL1"
+        mix(static_cast<uint64_t>(tail));
+    }
     return ds41::paired_32k::mix_28b_unblocked_c1_startup_digest(h, paired_32k_unblocked_c1_);
 }
 
