@@ -2381,10 +2381,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         tp2_force_k0 = (tp2_k_dec.chosen_k == 0u) && !tp2_knapsack_will_plan &&
                        !(engine->spec_trace.on() && active_decode == 1 && engine->spec_trace.root_depth(elig_ids[0]) > 0);
     }
-    const ds41::c1::TreeCostV2Config step_tree_cost_v2 =
-        (tp2_gov_step && engine->c1_tree_cost_v2.enabled && engine->tp3_cost.on())
-            ? engine->c1_tree_cost_v2.with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())
-            : engine->c1_tree_cost_v2;
+    // One config for the plan, the dead-row limit and the feedback of this step.
+    const ds41::c1::TreeCostV2Config step_tree_cost_v2 = engine->c1_tree_cost_v2.for_step(
+        (tp2_gov_step && engine->tp3_cost.on()) ? engine->tp2_dynamic_k.p_cold_ewma() : -1.0,
+        live_request_count, pre_partition_elig_count);
     const double step_expert_cost_scale =
         (tp2_gov_step && engine->tp3_cost.on())
             ? ds41::tp3_cost::offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),
@@ -3518,7 +3518,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // Pass 15J/15R/16N: Greedy T<=0 is 0-ULP on W=1 and W=4; stochastic T>0 fork uses:
                 //   - Shared-Gumbel Top-16 (`use_gumbel_top8_step`): 0-ULP pointwise exact (F<=4) on W=1 & W=4
                 //     with ZERO `save_draft_logits`, ZERO `keep_full_logits`, and ZERO extra RoCE hops!
-                //   - W==1 non-Top8: exact FP64 Stage-1+Stage-2 residual fork (`verify_selective_fork_exact_fp64`, F<=1)
+                //   - W==1 non-Top8, Block/Token verify: exact FP64 Stage-1+Stage-2 residual fork
+                //     (`verify_selective_fork_exact_fp64`, F<=1). With Gumbel verify the target's draws decide (F<=1).
                 //   - W>1 (TP4) Block/Token verify: exact GPU-native zero-extra-hop BlockVerify 1-row fork (F<=1)
                 if (r0.params.temperature > 0.0f) {
                     if (!std::isfinite(r0.params.top_p) || r0.params.top_p < 1.0f || r0.params.top_k > 0) {
@@ -4977,14 +4978,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (budget_prices) continue; // the budget has weighed these rows at the same prices
                     auto dr_cfg = engine->tp2_dynamic_k.dead_rows_cfg();
                     if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);
-                    const auto dr_plan = ds41::tp2::compute_dead_rows_plan(
+                    sds.k_slot = static_cast<int32_t>(ds41::tp2::live_draft_depth(
                         static_cast<uint32_t>(sds.k_slot),
                         draft_confs.data() + base_off,
                         dr_cfg,
-                        engine->tp2_dynamic_k.p_cold_ewma());
-                    if (dr_plan.pruned_rows > 0u) {
-                        sds.k_slot = static_cast<int32_t>(dr_plan.last_live_k);
-                    }
+                        engine->tp2_dynamic_k.p_cold_ewma(),
+                        tree_v2_step_planned && step_tree_cost_v2.stream_prices));
                 }
             }
 
@@ -5483,7 +5482,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     use_bv_sparse_ot_fork_step && bv_sparse_fork_sup.valid() && (cand_n > 0);
                 const bool want_stoch_w1 =
                     (!bv_sparse_plan_ready) &&
-                    (r0.params.temperature > 0.0f && engine->cfg.world_size == 1u && !use_gumbel_top8_step);
+                    ds41::spec_fork::residual_verify_decides(static_cast<int>(engine->cfg.world_size),
+                                                             r0.params.temperature, use_gumbel_top8_step,
+                                                             dec_slots[0].use_block_verify);
                 const bool need_logits_row = want_stoch_w1 || any_block_verify_exec;
                 // Only shared-Gumbel trees support four branches. Sparse OT
                 // has two bonus rows and the residual verifier has one.

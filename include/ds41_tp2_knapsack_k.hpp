@@ -89,6 +89,7 @@ struct DeadRowsTauConfig {
     double   tau                = 0.0;   // Cumulative survival cutoff S_r < tau -> dead row
     uint32_t min_live_drafts    = 0u;    // Minimum unpruned drafts (0 allows root-only when S_1 < tau)
     double   nvme_slope_boost   = 0.0;   // Optional additive tau lift under elevated cold-miss rate
+    bool     from_user          = false; // DS41_TP2_DEAD_ROWS_TAU is set: it also cuts the plan of a single stream
 
     // Environment parser:
     //   - One or two ranks with NVMe offload active: defaults to tau = 0.25 unless overridden.
@@ -101,6 +102,7 @@ struct DeadRowsTauConfig {
             const double v = std::strtod(e, &end);
             if (end != e && std::isfinite(v)) {
                 cfg.tau = std::clamp(v, 0.0, 0.99);
+                cfg.from_user = true;
             }
         }
         if (const char* m = std::getenv("DS41_TP2_DEAD_ROWS_MIN_K"); m && *m) {
@@ -197,6 +199,15 @@ inline DeadRowsMaskPlan compute_dead_rows_plan(
     plan.last_live_k = last_live;
     plan.pruned_rows = kc - last_live;
     return plan;
+}
+
+// The drafts of one slot that stay after the limit above. A plan at the measured prices of one stream has weighed every
+// row already (`plan_weighed_rows`), so there only a limit set by the user still cuts.
+inline uint32_t live_draft_depth(uint32_t k, const float* draft_confs, const DeadRowsTauConfig& cfg, double ewma_p_cold,
+                                 bool plan_weighed_rows) noexcept {
+    if (plan_weighed_rows && !cfg.from_user) return k;
+    const auto plan = compute_dead_rows_plan(k, draft_confs, cfg, ewma_p_cold);
+    return plan.pruned_rows > 0u ? plan.last_live_k : k;
 }
 
 // Strict prefix commit clamp helper:
