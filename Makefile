@@ -70,7 +70,12 @@ $(BUILD)/test_engram_stall_host: tests/test_engram_stall_host.cpp include/ds41_e
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_stall_host.cpp -o $@
 
 test-host: $(BUILD)/test_engram_stall_host
-$(BUILD)/test_engram_hot_cache: tests/test_engram_hot_cache.cpp include/ds41_engram_hot_cache.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h | $(BUILD)
+.PHONY: test-engram-hot-cache-tsan
+test-engram-hot-cache-tsan: tests/test_engram_hot_cache.cpp include/ds41_engram_hot_cache.hpp include/ds41_engram_rowcache_4way.hpp include/ds41_host_worker_pool.hpp | $(BUILD)
+	$(CXX) -std=c++17 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -Iinclude -pthread $< -o $(BUILD)/test_engram_hot_cache_tsan
+	./$(BUILD)/test_engram_hot_cache_tsan
+
+$(BUILD)/test_engram_hot_cache: tests/test_engram_hot_cache.cpp include/ds41_engram_hot_cache.hpp include/ds41_engram_rowcache_4way.hpp include/ds41_host_worker_pool.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_hot_cache.cpp -o $@
 
 $(BUILD)/test_glp_and_embed_host: tests/test_glp_and_embed_host.cpp $(BUILD)/host/src/ds41_glp.o include/ds41_glp.hpp include/ds41_sharded_embed.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp | $(BUILD)

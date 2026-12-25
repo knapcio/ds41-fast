@@ -168,6 +168,7 @@ public:
         close();
         rank_ = rank;
         world_size_ = world_size;
+        commit_pool_ = ds41::tp::uses_nvme_offload(world_size) && ds41::explicit_opt_in("DS41_ENGRAM_COMMIT_POOL");
         tp_policy_ = ds41::tp::tp_feature_policy(world_size);
         cluster_ = cluster;
         slot_history_ = slot_history;
@@ -1934,7 +1935,7 @@ private:
             series_.cv.notify_all();
             l14_part_ = {0u, 1u};
             // The next requests go on from the end of the prompt, so only these rows are worth a place in the cache.
-            if (ok && !it.d_raw && cache_enabled_) commit_scratch_misses_to_cache(sc);
+            if (ok && !it.d_raw && cache_enabled_) commit_scratch_misses_to_cache(sc, &pool_for(it.li));
         }
     }
 
@@ -2061,9 +2062,7 @@ private:
         std::vector<ds41::engram::EngramLookup> cache_lookups;
         ds41::engram::ResolveBatchResult cache_res;
         std::vector<ds41::engram::EngramMiss> unique_admit_misses;
-        std::vector<uint64_t> seen_gid_keys;
-        std::vector<uint32_t> seen_gid_gen;
-        uint32_t seen_gid_epoch = 0u;
+        ds41::engram::EngramHotCache::CommitLanes commit_lanes;
         ds41::engram::EngramCoalescingPlan coalesce_plan;
         bool allow_read_rings = false; // set per job: only a first chunk's L1 read is exposed
         std::array<std::vector<uint8_t>, 4> sparse_tx{};
@@ -2218,52 +2217,31 @@ private:
     // Pass 13B: Zero-allocation generation-stamped open-addressing miss deduplicator + Tier-2 LRU commit.
     // Replaces per-chunk `std::unordered_set<uint64_t>` (~49K malloc/free on 8K prefill) and can be
     // invoked off L1's critical path after `pf_layer_[li].ready = true`!
-    void commit_scratch_misses_to_cache(LayerScratch& sc) {
+    // `pool`: DS41_ENGRAM_COMMIT_POOL, the idle workers of this layer help with a large batch. Returns when all are done. The
+    // chunk has its rows already, so without memory for this they are just not cached. The threads that call it have no handler.
+    void commit_scratch_misses_to_cache(LayerScratch& sc, HostWorkerPool* pool = nullptr) noexcept {
+        try {
+            commit_scratch_misses(sc, pool);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ds41_engram] rank=%d %zu rows are not cached: %s\n", rank_, sc.cache_res.misses.size(), e.what());
+        }
+    }
+    void commit_scratch_misses(LayerScratch& sc, HostWorkerPool* pool) {
         if (!cache_enabled_ || sc.cache_res.misses.empty()) return;
-        const size_t n_misses = sc.cache_res.misses.size();
-        if (n_misses <= 64u) {
-            hot_cache_.commit_misses(sc.cache_res.misses);
+        const auto& misses = sc.cache_res.misses;
+        if (misses.size() <= 64u) {
+            hot_cache_.commit_misses(misses);
             return;
         }
-        size_t cap = 256u;
-        const size_t min_cap = n_misses * 2u;
-        while (cap < min_cap && cap <= (std::numeric_limits<size_t>::max() >> 1u)) {
-            cap <<= 1u;
+        if (commit_pool_ && pool && misses.size() >= kCommitPoolMinRows &&
+            hot_cache_.commit_misses_lanes(misses, sc.commit_lanes, [pool](size_t n, size_t min, auto&& fn) { pool->parallel_for(n, min, fn); })) {
+            return;
         }
-        if (sc.seen_gid_keys.size() < cap) {
-            std::vector<uint64_t> keys(cap, 0u); // both or none: only the size of the first is checked above
-            std::vector<uint32_t> gen(cap, 0u);
-            sc.seen_gid_keys.swap(keys);
-            sc.seen_gid_gen.swap(gen);
-            sc.seen_gid_epoch = 0u;
-        }
-        const size_t mask = sc.seen_gid_keys.size() - 1u;
-        if (++sc.seen_gid_epoch == 0u) {
-            std::fill(sc.seen_gid_gen.begin(), sc.seen_gid_gen.end(), 0u);
-            sc.seen_gid_epoch = 1u;
-        }
-        const uint32_t epoch = sc.seen_gid_epoch;
+        sc.commit_lanes.seen.begin(misses.size());
         sc.unique_admit_misses.clear();
-        sc.unique_admit_misses.reserve(n_misses);
-        for (const auto& m : sc.cache_res.misses) {
-            const uint64_t gid = m.key.ngram_hash;
-            size_t slot = static_cast<size_t>(ds41::engram::detail::splitmix64(gid)) & mask;
-            bool dup = false;
-            for (;;) {
-                if (sc.seen_gid_gen[slot] != epoch) {
-                    sc.seen_gid_gen[slot] = epoch;
-                    sc.seen_gid_keys[slot] = gid;
-                    break;
-                }
-                if (sc.seen_gid_keys[slot] == gid) {
-                    dup = true;
-                    break;
-                }
-                slot = (slot + 1u) & mask;
-            }
-            if (!dup) {
-                sc.unique_admit_misses.push_back(m);
-            }
+        sc.unique_admit_misses.reserve(misses.size());
+        for (const auto& m : misses) {
+            if (sc.commit_lanes.seen.first(m.key.ngram_hash)) sc.unique_admit_misses.push_back(m);
         }
         hot_cache_.commit_misses(sc.unique_admit_misses);
     }
@@ -4280,7 +4258,7 @@ private:
                             // Not after the wait below: a decode step ends that wait and would then wait for the commit.
                             if (ok && cur_commit_early && defer_commit && !cur_rows_ready &&
                                 !pf_cancel_.load(std::memory_order_acquire)) {
-                                commit_scratch_misses_to_cache(pf_scratch_[li]);
+                                commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
                                 committed = true;
                             }
                             // Pass 22A + Streamed Paired-32K deterministic RoCE order:
@@ -4442,7 +4420,7 @@ private:
             // strictly protects `pf_scratch_[li]` from reuse on the next batch.
             if (need_deferred_commit) {
                 if (!pf_cancel_.load(std::memory_order_acquire)) {
-                    commit_scratch_misses_to_cache(pf_scratch_[li]);
+                    commit_scratch_misses_to_cache(pf_scratch_[li], &pool_for(li));
                 }
                 {
                     std::lock_guard<std::mutex> lk(pf_mu_);
@@ -5168,6 +5146,8 @@ private:
     std::array<LayerStore, 2> layers_{};
     ds41::engram::EngramApstKeepalive apst_keepalive_;
     const bool stall_log_ = ds41::explicit_opt_in("DS41_ENGRAM_STALL_LOG");
+    static constexpr size_t kCommitPoolMinRows = 16384u; // about 4 ms of one thread; below it a chat's own steps stay as they are
+    bool commit_pool_ = false; // DS41_ENGRAM_COMMIT_POOL, one and two nodes
     ds41::engram_stall::PrefillWaits prefill_waits_;
     ds41::engram_stall::Recorder stall_;
     static_assert(ds41::engram_stall::kMaxSlotIds == ds41::kMaxSlots);
