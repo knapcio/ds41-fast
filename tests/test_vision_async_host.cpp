@@ -270,13 +270,17 @@ void test_job_table() {
     assert(t.begin(q, kPlenty, now, fill, id) == DS41_ERR_ADMISSION && !filled);
     assert(begin(t, 39u, 39u, now, 1u) == a && t.find(a)->refs == 2u);
     q.source[0] = 1u;
+    assert(t.same_picture(q) == t.find(a)); // asked before the memory check of the vision weights
     q.n_vit_w = 42u; // same source, other grid
+    assert(t.same_picture(q) == nullptr && t.same_picture(vj::Request{}) == nullptr);
     assert(t.begin(q, kPlenty, now, fill, id) == DS41_ERR_ADMISSION);
 
     // Only one runs, the oldest first; a shared job lives until its last owner lets go.
     const vj::CostModel cost;
+    assert(t.peek(now) == t.find(a) && t.find(a)->state == vj::State::Queued); // its size counts for the reload
     assert(t.next(kPlenty, cost, now) == t.find(a) && t.next(kPlenty, cost, now) == t.find(a));
     assert(t.find(a)->state == vj::State::Running && t.find(b)->state == vj::State::Queued);
+    assert(t.peek(now) == t.find(a));
     assert(t.release(a) && t.find(a) != nullptr && t.release(a) && t.find(a) == nullptr && !t.release(a));
 
     // The next one needs memory for its rows when it starts. Too little: it fails alone, and nothing else runs either.
@@ -295,9 +299,11 @@ void test_job_table() {
     t.clear();
     const uint64_t run = begin(t, 39u, 39u, now, 0u, 50u), wait = begin(t, 39u, 39u, now, 0u, 60u), slow = begin(t, 39u, 39u, now);
     assert(t.next(kPlenty, cost, now + milliseconds(49)) == t.find(run));
+    assert(t.peek(now + milliseconds(60)) == t.find(slow) && t.find(slow)->state == vj::State::Queued);
     assert(t.next(kPlenty, cost, now + milliseconds(60)) == t.find(slow));
     assert(t.find(run)->error == DS41_ERR_ADMISSION && t.find(wait)->error == DS41_ERR_ADMISSION);
     assert(!t.find(run)->patches && !t.find(run)->rows);
+    assert(t.peek(now + milliseconds(vj::kDefaultDeadlineMs)) == nullptr);
     assert(t.next(kPlenty, cost, now + milliseconds(vj::kDefaultDeadlineMs)) == nullptr);
     std::printf("[PASS] job table (memory first, four jobs, sharing, deadlines, no retry)\n");
 }

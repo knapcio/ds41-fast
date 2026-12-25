@@ -480,7 +480,11 @@ inline bool expb_scales_are_packable(
         }
     };
     std::vector<std::thread> pool;
-    for (unsigned t = 1u; t < std::max(1u, n_threads); ++t) pool.emplace_back(worker);
+    try {
+        for (unsigned t = 1u; t < std::max(1u, n_threads); ++t) pool.emplace_back(worker);
+    } catch (...) {
+        // No more threads to be had: the ones that run and this one do all the work.
+    }
     worker();
     for (auto& t : pool) t.join();
 

@@ -486,9 +486,10 @@ void test_detached_proxy_forgets_the_doorbell() {
     CHECK(std::memcmp(static_cast<const void*>(&r.db), freed.data(), sizeof(r.db)) == 0);
 }
 
-// A drive that accepts reads and never completes them.
+// A drive that accepts reads and never completes them, or completes one of them every 50 ms.
 class StalledBackend final : public INvmeUringBackend {
 public:
+    explicit StalledBackend(bool trickle = false) : trickle_(trickle) {}
     bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>&, int) override {
         entries_ = cfg.ring_entries;
         return open_ = true;
@@ -497,9 +498,17 @@ public:
     bool     is_open() const noexcept override { return open_; }
     bool     has_registered_files() const noexcept override { return false; }
     uint32_t ring_entries() const noexcept override { return entries_; }
-    bool     submit_sqes(const UringReadSqe*, uint32_t, NvmeFaultCode&) override { return true; }
+    bool     submit_sqes(const UringReadSqe* sqes, uint32_t count, NvmeFaultCode&) override {
+        flying_.insert(flying_.end(), sqes, sqes + count);
+        return true;
+    }
     bool     wait_cqes(uint32_t, bool, std::vector<UringCqe>& out, NvmeFaultCode&) override {
         out.clear();
+        if (trickle_ && !flying_.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            out.push_back({flying_.back().user_data, static_cast<int32_t>(flying_.back().len)});
+            flying_.pop_back();
+        }
         return true;
     }
     bool poll_cqes(uint32_t, std::vector<UringCqe>& out, NvmeFaultCode&) override {
@@ -508,9 +517,31 @@ public:
     }
 
 private:
+    std::vector<UringReadSqe> flying_;
     uint32_t entries_ = 0u;
     bool     open_    = false;
+    bool     trickle_ = false;
 };
+
+// Single chunks that keep coming do not put off the end of the whole read.
+void test_trickling_read_times_out() {
+    Tp2HostNumaSlab slab, pad;
+    CHECK(slab.alloc(kExpertSlotBytes, false, true) && pad.alloc(kPageBytes, true, true));
+    std::vector<RegisteredBufDesc> bufs;
+    CHECK(sa::build_mode_a_registered_buffers(slab, pad, bufs));
+    NvmeArbiter arbiter;
+    Tp2NvmeUringEngine engine;
+    Tp2NvmeEngineConfig cfg{};
+    cfg.enable_apst_keepalive        = false;
+    cfg.backend_cfg.enter_timeout_ms = 40u;
+    CHECK(engine.init(cfg, std::make_unique<StalledBackend>(true), bufs, sa::kModeAPadBufIdx, pad.data(), -1, -1, &arbiter));
+    ExpertReadOp op{};
+    op.file_offset = kTmaAlignBytes;
+    op.dst         = slab.bytes_ptr();
+    op.byte_len    = static_cast<uint32_t>(kExpertSlotBytes); // at least two requests, W13 and W2
+    CHECK(!engine.read_experts_role_major_sync(&op, 1u, [] {}, 6u << 20, 3u << 20));
+    CHECK(engine.last_fault_code() == NvmeFaultCode::Timeout && arbiter.total_inflight_bytes() == 0u);
+}
 
 void test_stalled_read_ahead_times_out() {
     Tp2HostNumaSlab slab, pad;
@@ -570,7 +601,8 @@ private:
 
 // Mode B copies a hit into its resident slot, so the bytes have to be there first. If they never arrive, the request
 // fails with the drive's fault code before it touches a victim.
-void test_mode_b_hit_with_stalled_chunks(bool compact_file) {
+// `unadmitted`: more misses without a resident slot than Mode B has staging slots. Two of them must not share one.
+void test_mode_b(bool compact_file, bool unadmitted) {
     constexpr uint32_t L = SimPool::kLayer, kCap = SimPool::kCap;
     SimFile file;
     for (uint32_t s = 0u; s < 7u; ++s) file.add(make_blob(100u + s), compact_file);
@@ -621,9 +653,9 @@ void test_mode_b_hit_with_stalled_chunks(bool compact_file) {
     CHECK(proxy.init(pcfg, &cache, &engine, &arbiter, &db, nullptr, backing, table.get()) && proxy.start());
 
     uint32_t   gen     = 0u;
-    const auto request = [&](const std::vector<uint16_t>& eids) {
+    const auto request = [&](const std::vector<uint16_t>& eids, uint32_t flags = DOORBELL_FLAG_NONE) {
         uint64_t seq = 0u;
-        CHECK(proxy.submit_layer_ring_slot(L, eids.data(), eids.size(), ++gen, DOORBELL_FLAG_NONE, &seq));
+        CHECK(proxy.submit_layer_ring_slot(L, eids.data(), eids.size(), ++gen, flags, &seq));
         proxy.wait_idle();
         CHECK(db.load_done_seq_acquire() == seq);
         proxy.release_layer_staging(L, seq);
@@ -649,6 +681,19 @@ void test_mode_b_hit_with_stalled_chunks(bool compact_file) {
         const uint8_t* const ref = backing.resident_slot_ptr(L, static_cast<uint32_t>(slot));
         CHECK(slot_ref_is_compact(ref) == compact_file && table->load_hot_ptr_acquire(L, e) == ref);
         CHECK(std::memcmp(slot_ref_address(ref), file.stored_of(L, e).data(), slot_bytes) == 0);
+    }
+
+    if (unadmitted) {
+        for (const uint16_t e : {50u, 51u}) {
+            request({e}, DOORBELL_FLAG_NO_ADMIT);
+            CHECK(!proxy.is_faulted() && std::memcmp(staging.bytes_ptr(), file.stored_of(L, e).data(), slot_bytes) == 0);
+        }
+        request({50u, 51u}, DOORBELL_FLAG_NO_ADMIT);
+        CHECK(proxy.fault_code() == NvmeFaultCode::OverCap);
+        for (const uint16_t e : resident) CHECK(cache.is_expert_resident(L, e));
+        proxy.stop();
+        engine.shutdown();
+        return;
     }
 
     // Two chunks land, the rest hangs. Then the request for that expert comes and has to evict two others.
@@ -689,7 +734,10 @@ int main() {
     test_late_failure_spares_the_ring();
     test_detached_proxy_forgets_the_doorbell();
     test_stalled_read_ahead_times_out();
-    for (const bool compact_file : {false, true}) test_mode_b_hit_with_stalled_chunks(compact_file);
+    test_trickling_read_times_out();
+    for (const bool compact_file : {false, true}) {
+        for (const bool unadmitted : {false, true}) test_mode_b(compact_file, unadmitted);
+    }
     std::printf("[ALL PASS] test_tp2_lookahead_host (%d checks passed, 0 failures)\n", g_checks);
     return 0;
 }

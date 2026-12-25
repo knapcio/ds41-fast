@@ -154,6 +154,7 @@ def convert_experts(src_path: str, out_path: str, jobs: int, limit: float = 0.0)
     if free < need + (2 << 30):
         raise ValueError(f"{out_dir} has {free / 1e9:.0f} GB free, the new file needs {need / 1e9:.0f} GB")
 
+    pm.verify_experts_bin(src_path, verify_sha256=False)  # the table: _convert trusts its offsets
     layer_ids = [src.entries[i][0] for i in range(0, src.count, src.per_layer)]
     order = {lid: [e[1] for e in src.entries[i * src.per_layer : (i + 1) * src.per_layer]] for i, lid in enumerate(layer_ids)}
     part_path = out_path + ".partial"

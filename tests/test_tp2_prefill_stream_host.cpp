@@ -289,6 +289,35 @@ void a_dropped_guess_stops_reading() {
     CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u && holds(rig.stream.slot_ref(2, 50), 2u, 50u));
 }
 
+// The same layer again while the GPU still reads the slots of its last wave: they come back, so every expert is read again.
+void the_same_layer_twice_reads_twice() {
+    for (const bool thread : {false, true}) for (const bool gpu_done : {false, true}) {
+        Rig rig(8u, 12u, thread);
+        for (uint64_t pass = 1u; pass <= 2u; ++pass) {
+            if (gpu_done) rig.gpu_done.store(pass - 1u); // done, but the reader may not have seen it yet
+            rig.stream.begin_layer(3, {4, 5});
+            if (!gpu_done && pass == 2u) {
+                CHECK(rig.stream.slot_ref(3, 4) == nullptr);
+                rig.gpu_done.store(1u);
+            }
+            CHECK(rig.stream.next_wave(0u, {2u, 2u}) == 2u);
+            CHECK(holds(rig.stream.slot_ref(3, 4), 3u, 4u) && holds(rig.stream.slot_ref(3, 5), 3u, 5u));
+            CHECK(rig.stream.launched(pass, 0u, 2u, {}, [] { return true; }));
+        }
+        CHECK(rig.stream.stats().read == 4u);
+    }
+}
+
+// The event behind a wave could not be recorded. Nothing waits for that wave.
+void a_wave_without_an_event_fails_at_once() {
+    Rig rig(8u, 13u, true);
+    rig.stream.begin_layer(0, {1});
+    CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u);
+    const uint64_t t0 = steady_now_ns();
+    CHECK(!rig.stream.launched(1u, 0u, 1u, {}, [] { return false; }));
+    CHECK(!rig.stream.drain() && rig.stream.failed() && steady_now_ns() - t0 < 5000000000ULL);
+}
+
 // One read never lands while others keep landing.
 void a_stuck_read_does_not_hide_behind_others() {
     Rig rig(16u, 8u, false, 8u, /*timeout_ms=*/30u);
@@ -335,6 +364,8 @@ int main() {
         a_failed_unused_read_fails_the_prefill();
         the_end_of_a_prefill_waits_for_the_drive_only();
         a_dropped_guess_stops_reading();
+        the_same_layer_twice_reads_twice();
+        a_wave_without_an_event_fails_at_once();
         a_stuck_read_does_not_hide_behind_others();
         for (uint32_t seed = 1u; seed <= 24u; ++seed) random_layers(seed, 6u + seed, false);
         for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(100u + seed, 8u + 3u * seed, true);

@@ -215,6 +215,8 @@ inline bool verify_scale_hybrid_sha256(
     const size_t bit1_bytes = (cols_sz + 7u) / 8u;
     const size_t bit2_bytes = (cols_sz + 3u) / 4u;
 
+    if (encoded_nbytes < 1u + bit1_bytes) return false; // the shortest row, so a damaged width cannot ask for any memory it likes
+
     std::vector<uint8_t> row_buf(cols_sz);
     InlineSha256 sha;
     size_t off = 0u;

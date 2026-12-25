@@ -780,10 +780,9 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             // An explicit draft is always a miss. Stop a discarded C1 reader
             // before rearming the shared mailbox for ordinary GPU publication.
             if (engine->tp4_runtime.c1_pipeline()) engine->engram_store.finish_draft_prefetch();
-            engine->tp4_runtime.prepare_dspark_stream_mailbox(B, spec_k_cmd);
+            const auto* mailbox = engine->tp4_runtime.prepare_dspark_stream_mailbox(B, spec_k_cmd);
             engine->engram_store.start_draft_prefetch(
-                slot_ids.data(), token_ids.data(), positions.data(), B, spec_k_cmd,
-                engine->tp4_runtime.dspark_stream_mailbox());
+                slot_ids.data(), token_ids.data(), positions.data(), B, spec_k_cmd, mailbox);
             ExternalEngramStore::DraftPrefetchScopeGuard dpf_guard{&engine->engram_store};
             if (!engine->tp4_runtime.draft_dspark_block(
                     slot_ids.data(),

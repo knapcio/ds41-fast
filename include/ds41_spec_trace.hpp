@@ -2,7 +2,8 @@
 //
 // Test only, rank 0 only, off unless DS41_SPEC_TRACE names a file. The lines hold token ids of prompts and answers.
 //   DS41_SPEC_TRACE=<file>        "req" line per request (prompt, temperature, seed), then one line per step
-//   DS41_SPEC_TRACE_ROOT=<K,...>  draft K tokens at every position but verify none of them, so that the file has the
+//   DS41_SPEC_TRACE_ROOT=<K,...>  (not for sampling with exact token or block verification, whose text needs its drafts)
+//                                 draft K tokens at every position but verify none of them, so that the file has the
 //                                 drafts for every position of the text. Request number i takes entry i of the list.
 // The output of a request does not depend on either setting.
 #ifndef DS41_SPEC_TRACE_HPP

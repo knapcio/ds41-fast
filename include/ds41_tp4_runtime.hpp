@@ -767,7 +767,13 @@ inline bool preload_residency_from_expb(
     }
 
     ds41::tp2::abi_host_to_gpu_dma_fence();
-    out_residency_digest_u64 = cache_dir.startup_digest_u64();
+    // The loan slots of the layers count too: they join the directory only later, on both ranks at once.
+    uint64_t digest = cache_dir.startup_digest_u64();
+    if (digest != 0ULL && std::any_of(backing.loan_count.begin(), backing.loan_count.end(), [](uint32_t n) { return n != 0u; })) {
+        for (const uint32_t n : backing.loan_count) digest = ds41::tp2::detail::fnv_mix_u32(digest, n);
+        if (digest == 0ULL) digest = 1ULL; // 0 means "no digest"
+    }
+    out_residency_digest_u64 = digest;
     return out_residency_digest_u64 != 0ULL;
 }
 
@@ -3046,15 +3052,20 @@ public:
     const ds41::engram_dpf::DsparkStreamMailbox* dspark_stream_mailbox() const noexcept {
         return h_dspark_stream_mb_;
     }
-    void prepare_dspark_stream_mailbox(int B, int K) noexcept {
-        if (!h_dspark_stream_mb_ || B <= 0 || B > ds41::engram_dpf::kMaxDraftBatch ||
-            K <= 0 || K > ds41::engram_dpf::kMaxDraftDepth) {
-            dspark_stream_mb_armed_ = false;
-            return;
-        }
+    // The mailbox for a draft of B streams, or null if this draft publishes nothing in it: one that runs in several chunks
+    // (dspark_draft_chunk) has the tokens of a depth only at the end.
+    const ds41::engram_dpf::DsparkStreamMailbox* prepare_dspark_stream_mailbox(int B, int K) noexcept {
+        dspark_stream_mb_armed_ = h_dspark_stream_mb_ && B > 0 && B <= ds41::engram_dpf::kMaxDraftBatch &&
+                                  K > 0 && K <= ds41::engram_dpf::kMaxDraftDepth &&
+                                  B <= dspark_draft_chunk(has_causal_refiner() ? kDsparkBlockSize : K);
+        if (!dspark_stream_mb_armed_) return nullptr;
         h_dspark_stream_mb_->arm_host(++dspark_stream_gen_, B, K);
-        dspark_stream_mb_armed_ = true;
+        return h_dspark_stream_mb_;
     }
+    // Streams that one pass of the draft head takes, with `rows` head rows each.
+    int dspark_draft_chunk(int rows) const noexcept;
+    // Two ranks with another chunk size run another number of exchanges per draft. 0 without DS41_DSPARK_HEAD_BF16_REFINE.
+    uint64_t dspark_draft_chunk_startup_tag() const noexcept { return dspark_head_bf16_refine_ ? 0x4452414654433536ULL : 0ULL; }
 
     // Pass 16J/17H.5: Flush any deferred post-prefill DSpark SWA window seed (single or batched)
     // before draft_dspark_block, next forward_tokens, or checkpoint_slot_state (0-ULP bit-exact!).
