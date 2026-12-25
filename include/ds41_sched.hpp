@@ -356,9 +356,10 @@ inline int32_t effective_prefill_chunk_cap(int32_t max_chunk, bool is_short) noe
 // is done first and waits for the drive.
 inline constexpr int32_t kPrefillEvenRowsTp2 = 10240;
 
-// DS41_PREFILL_EVEN_ROWS=<rows>, default 0 = off: see next_long_chunk(). Two nodes only, 1 takes the measured value.
+// DS41_PREFILL_EVEN_ROWS=<rows>, 0 = off: see next_long_chunk(). Two nodes only, unset or 1 takes the measured value.
 inline int32_t prefill_even_rows(const char* v, int world_size) noexcept {
-    const int rows = v && world_size == 2 ? std::atoi(v) : 0;
+    if (world_size != 2) return 0;
+    const int rows = v && v[0] != '\0' ? std::atoi(v) : 1;
     return rows == 1 ? kPrefillEvenRowsTp2 : std::clamp(rows, 0, 16384);
 }
 

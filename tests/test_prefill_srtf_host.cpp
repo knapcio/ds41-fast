@@ -504,9 +504,12 @@ static void test_even_chunks() {
         changed += can ? 1 : 0;
     }
     CHECK(changed > 0);
-    CHECK(ds41::prefill_even_rows(nullptr, 2) == 0 && ds41::prefill_even_rows("0", 2) == 0);
-    CHECK(ds41::prefill_even_rows("1", 2) == kEven && ds41::prefill_even_rows("9000", 2) == 9000);
-    for (const int world : {1, 3, 4}) CHECK(ds41::prefill_even_rows("1", world) == 0);
+    for (const char* on : {static_cast<const char*>(nullptr), "", "1"}) {
+        CHECK(ds41::prefill_even_rows(on, 2) == kEven);
+        for (const int world : {1, 3, 4}) CHECK(ds41::prefill_even_rows(on, world) == 0);
+    }
+    CHECK(ds41::prefill_even_rows("0", 2) == 0 && ds41::prefill_even_rows("9000", 2) == 9000);
+    CHECK(ds41::prefill_even_rows("9000", 4) == 0);
 }
 
 int main() {

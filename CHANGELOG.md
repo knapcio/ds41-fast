@@ -72,6 +72,8 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | About 2,000 tokens | 10.7&nbsp;s | 10.1&nbsp;s | 2.8&nbsp;s | 1.9&nbsp;s |
   | 1,000 to 1,400 tokens | 9.8&nbsp;s | 9.4&nbsp;s | 2.3&nbsp;s | 1.7&nbsp;s |
 
+- **Even prompt chunks (two Sparks, `DS41_PREFILL_EVEN_ROWS=10240`, on):** a prompt that would end in a short chunk is cut into even ones, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599.
+
 - **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. A request that is generating next to it waits until the chunks that go together are done: one longer pause instead of one per chunk, and less waiting in all. Measured on one Spark:
 
   | Prompt | Chunk by chunk | Shared reads |
