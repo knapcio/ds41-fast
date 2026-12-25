@@ -558,9 +558,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return std::find(finished_ids.begin(), finished_ids.end(), id) != finished_ids.end();
     };
     const bool slice_policy = slice.cfg.enabled && engine->cluster.is_active();
-    const bool slice_bookkeeping = slice_policy || slice.cfg.force_mask != 0u || slice.active();
-    const bool need_decoder_counts =
-        slice_bookkeeping || (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
     auto count_decoders = [&]() {
         psl::DecoderCounts counts{};
         for (const auto& [id, r] : engine->reqs) {
@@ -571,7 +568,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         return counts;
     };
-    const psl::DecoderCounts dec_counts = need_decoder_counts ? count_decoders() : psl::DecoderCounts{};
+    const psl::DecoderCounts dec_counts = step_counts_answers(engine) ? count_decoders() : psl::DecoderCounts{};
     const int resident_decoders = dec_counts.live_streams;
     bool slice_owner_cancelled = slice.active(); // with several prompts: all of them
     if (slice.active()) {
@@ -716,11 +713,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Stage B W3: Packed Multi-Request Short Prefill (`B = 2..8`, total <= 4096 tokens -> 1 MoE sweep!).
     // Credits: NVIDIA/Flare (`packed-prefill-design.md`, PR #153) & Robert Hattala (`TF_DS_PACK_PREFILL`).
     const ds41::packed_prefill::PackedShortPrefillPlanner tp2_packed_planner(slice.cfg.packed_short);
-    const bool tp2_packed_short_active =
-        slice.cfg.packed_short.enabled && (nvme_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
-    const int32_t eff_pf_short_thresh = tp2_packed_short_active
-        ? std::max<int32_t>(pf_short_thresh, slice.cfg.packed_short.max_prompt_tokens)
-        : pf_short_thresh;
+    const bool tp2_packed_short_active = packed_short_prefill(engine);
+    const int32_t eff_pf_short_thresh = short_prompt_rows(engine);
     auto pf_plan = ds41::plan_interleaved_prefill(
         pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &engine->prefill_fairness,
         engine->prefill_order);
@@ -1073,15 +1067,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             auto next_rows = [&](const ActiveReq& q) {
                 return std::min(static_cast<int>(q.prompt.size()) - q.prefill_done, engine->max_prefill_chunk);
             };
-            if (engine->use_tp4_runtime && engine->tp4_runtime.shared_prefill_max_parts() >= 2 && !slice.active() &&
-                slice.cfg.force_mask == 0u && !engine->prefill_prof.enabled && !engine->profile_ops_enabled &&
-                !engine->tp4_runtime.glp_loaded_active() && chunk == next_rows(r)) {
+            if (prompts_share_passes(engine) && !slice.active() && chunk == next_rows(r)) {
                 shared = ds41::shared_prefill::pick_prompts(
                     pf_q, sl.request_id, engine->tp4_runtime.shared_prefill_max_parts(), engine->max_prefill_chunk,
                     eff_pf_short_thresh, engine->prefill_fairness, engine->prefill_order, [&](uint64_t id) {
                         const auto& q = engine->reqs.at(id);
-                        return prefill_waiting(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 &&
-                               !vis_class_of(q, q.prefill_done, q.prefill_done + next_rows(q));
+                        return can_share_pass(q) && !vis_class_of(q, q.prefill_done, q.prefill_done + next_rows(q));
                     });
                 std::vector<int> rows;
                 for (const uint64_t id : shared) rows.push_back(next_rows(engine->reqs.at(id)));
