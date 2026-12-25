@@ -559,7 +559,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // DS41_DECODE_SHARE: on one rank the only reason to look at the running answers here.
     const bool share_on = slice.share.on() && slice.cfg.force_mask == 0u;
     ds41::PrefillOrder pf_order = engine->prefill_order;
-    pf_order.one_group = share_on;
+    pf_order.one_group = share_on || nvme_offload_active_locked(engine);
     const bool policy_counts = (slice_bookkeeping && (slice_policy || !share_on)) ||
         (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
     auto count_decoders = [&]() {

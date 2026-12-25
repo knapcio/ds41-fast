@@ -428,7 +428,7 @@ private:
         }
         constexpr int kShort = 2048; // with NVMe offload (ds41_packed_short_prefill.hpp)
         ds41::PrefillOrder order{true};
-        order.one_group = sc_.share > 0;
+        order.one_group = true;
         const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, kShort, 16, &fair_, order);
         for (const auto& sl : plan) get(sl.request_id).wait_turns = 0;
         const bool image = std::any_of(plan.begin(), plan.end(), [&](const auto& sl) { return get(sl.request_id).whole; });
@@ -622,32 +622,34 @@ static Scenario queue_behind_answer(int ranks, int share) {
 }
 
 // Short prompts keep coming next to an answer: a new one, with a smaller id, for every one that is done. Each step runs one
-// group, and three steps that only decode follow it. The long prompt and the second short one get their turns all the same.
-static void test_queue() {
+// group, and three steps follow it that only decode or go on with a suspended prompt. Every prompt gets its turn
+// all the same. Without one_group the long one and the oldest short one never do.
+static void test_queue(bool one_group) {
     ds41::PrefillFairness fair;
     ds41::PrefillOrder order{true};
-    order.one_group = true;
+    order.one_group = one_group;
     std::vector<ds41::PrefillQueueItem> queue;
     uint64_t arrival = 0, id = 1000000;
     const auto add = [&](int tokens) { queue.push_back({--id, tokens, tokens, 0, 0, ++arrival, 0}); };
     add(40000), add(2000), add(2000);
-    const uint64_t oldest_long = queue[0].request_id, second = queue[2].request_id;
-    int long_turns = 0, second_at = -1;
+    const uint64_t oldest_long = queue[0].request_id, first = queue[1].request_id, second = queue[2].request_id;
+    int long_turns = 0, first_at = -1, second_at = -1;
     for (int turn = 0; turn < 40; ++turn) {
         const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, 2048, 16, &fair, order);
         const auto groups = ds41::group_prefill_slices(plan, kChunk, true, 1024, 2048);
         CHECK(!groups.empty() && groups[0].count == 1u); // too long for a batch
         const uint64_t ran = plan[groups[0].start_idx].request_id;
         if (ran == oldest_long) ++long_turns;
-        if (ran == second && second_at < 0) second_at = turn;
+        if (ran == first) first_at = turn;
+        if (ran == second) second_at = turn;
         if (ran != oldest_long) {
             queue.erase(std::find_if(queue.begin(), queue.end(), [&](const auto& q) { return q.request_id == ran; }));
             add(2000);
         }
         for (int held = 0; held < 3; ++held) CHECK(ds41::plan_interleaved_prefill({}, kChunk, 2048, 16, &fair, order).empty());
     }
-    CHECK(long_turns == 10); // one in four
-    CHECK(second_at == 1);
+    CHECK(long_turns == (one_group ? 10 : 0)); // one in four
+    CHECK(first_at == (one_group ? 0 : -1) && second_at == (one_group ? 1 : 0));
 }
 
 // Admission while a cancelled prompt still has its suspended chunk to finish: it needs its pages until then.
@@ -831,7 +833,8 @@ int main(int argc, char** argv) {
     test_switch();
     test_meter();
     test_cuts();
-    test_queue();
+    test_queue(true);
+    test_queue(false);
     test_budget();
     test_alone();
     test_model();
