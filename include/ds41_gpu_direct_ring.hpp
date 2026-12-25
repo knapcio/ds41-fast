@@ -2003,7 +2003,7 @@ public:
 
     // Parses DS41_RING_PIN_CPU / DS41_PIN_CPU (GB10 Cortex-X925 cores: 5..9, 15..19),
     // DS41_RING_RSBAL_MIN_BYTES, and DS41_ROCE_PAIRWISE_MIN_BYTES env vars.
-    static int      parse_pin_cpu_env() noexcept;
+    static int      parse_pin_cpu_env(int world_size) noexcept;
     static size_t   parse_rsbal_min_bytes_env() noexcept;
     static size_t   parse_rsbal_min_bytes_env(int world) noexcept;
     static size_t   parse_pairwise_min_bytes_env() noexcept;

@@ -1136,10 +1136,10 @@ GpuDirectRingProxy::~GpuDirectRingProxy() {
 // GB10 CPU topology: Cortex-A725 efficiency cores are 0..4, 10..14;
 // Cortex-X925 performance cores are 5..9, 15..19.
 // Stage B W4 (Hector Isaza / @making 0068, Robert Hattala TF_RDMA_PROXY_CPU):
-// Checks DS41_RDMA_PROXY_CPU first (supports core ID or "a725"/"auto"), then
-// DS41_RING_PIN_CPU, then SPARKNET_ROCE_PROXY_CPU, then DS41_PIN_CPU.
-int GpuDirectRingProxy::parse_pin_cpu_env() noexcept {
-    return resolve_rdma_proxy_cpu_env();
+// Two ranks check DS41_RDMA_PROXY_CPU first (supports core ID or "a725"/"auto"), then DS41_RING_PIN_CPU, then
+// SPARKNET_ROCE_PROXY_CPU, then DS41_PIN_CPU. Three and four ranks: DS41_RING_PIN_CPU, then DS41_PIN_CPU.
+int GpuDirectRingProxy::parse_pin_cpu_env(int world_size) noexcept {
+    return resolve_rdma_proxy_cpu_env(world_size);
 }
 
 size_t GpuDirectRingProxy::parse_rsbal_min_bytes_env(int world) noexcept {
@@ -1246,7 +1246,7 @@ bool GpuDirectRingProxy::start(
     pinned_cpu_id_.store(-1, std::memory_order_relaxed);
     // Spawn before the proxy pins itself and enters SCHED_FIFO. Helpers must
     // never inherit the proxy's single-core mask or real-time scheduling.
-    if (cfg_.pin_cpu < 0) cfg_.pin_cpu = parse_pin_cpu_env();
+    if (cfg_.pin_cpu < 0) cfg_.pin_cpu = parse_pin_cpu_env(cfg_.world_size);
     profile_decode_ = rsag_env("DS41_P38A_PROF", 0) == 1;
     for (int i = 0; i <= kProfileMaxM; ++i) rsag_profile_[i] = hop_profile_[i] = qkv_profile_[i] = {};
     const size_t threads = std::min<size_t>(4, rsag_env("DS41_RING_RSAG_THREADS", 4));

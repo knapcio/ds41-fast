@@ -210,7 +210,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->c1_tree_cost_v2.step_ms[8], eng->c1_tree_cost_v2.step_ms[9]);
         }
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
-        eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env();
+        eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env(static_cast<int>(cfg->world_size));
         const double conf_max_temp = ds41::tp3_cost::draft_conf_max_temp(
             static_cast<int>(cfg->world_size), ds41::routing::DualConfCutoffConfig::kDefaultMaxTemp);
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env(conf_max_temp);
@@ -744,7 +744,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, pack_is_sharded ? "a --shard-vision pack" : "DS41_VISION_TP=1");
                     return DS41_ERR_INVALID_ARG;
                 }
-                eng->vision_dp_enabled = ds41::vision_dp::effective(vis_dp_req, eng->vision_tp_enabled, cfg->world_size);
+                eng->vision_dp_enabled =
+                    ds41::vision_dp::effective(vis_dp_req, eng->vision_tp_enabled, vis_sec_skipped, cfg->world_size);
+                if (vis_dp_req && vis_sec_skipped && cfg->rank == 0) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=0 DS41_VISION_DP=1 ignored: the vision weights are loaded on demand, so rank 0 "
+                        "encodes every image. DS41_TP2_VISION_OFFLOAD=0 keeps them in memory on every rank\n");
+                }
                 if (eng->vision_dp_enabled && cfg->rank == 0) {
                     std::fprintf(stderr,
                         "[ds41_engine] rank=0 data-parallel vision ON: %u ranks share the images of a request with "
@@ -1003,7 +1009,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 min_draft_max, std::min(parsed_draft_max, ds41::runtime::kMaxSpecK));
 
             // Initialize NVMe-aware Dynamic-K governor + Knapsack K, Pre-L0 dead_rows_tau,
-            // COPY_FIRST fast-path, and NVMe-aware TreeCostV2 pricing when NVMe offload is active (`W <= 2`).
+            // and NVMe-aware TreeCostV2 pricing when NVMe offload is active (`W <= 2`).
             if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 eng->engram_store.attach_tp2_nvme_arbiter(eng->tp4_runtime.tp2_nvme_arbiter());
                 // The defaults of this rank count, with explicit env overrides.
@@ -1047,7 +1053,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     }
                     eng->tp2_dynamic_k.set_dead_rows_cfg(dr_cfg);
                 }
-                eng->tp2_dynamic_k.set_copy_first_cfg(ds41::copy_first::CopyFirstConfig::from_env());
                 // Re-price the draft planners for one or two ranks with NVMe offload, BEFORE StartupAgreement,
                 // so that the ranks agree on the prices.
                 const auto offload_scale = ds41::tp3_cost::offload_scale_from_env(static_cast<int>(cfg->world_size));
@@ -1073,7 +1078,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             } else {
                 eng->tp2_dynamic_k.set_dead_rows_cfg(
                     ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), false));
-                eng->tp2_dynamic_k.set_copy_first_cfg(ds41::copy_first::CopyFirstConfig::from_env());
             }
 
             // Calibrate MeasuredStepCurve BEFORE StartupAgreement, NVMe startup vote, and the
@@ -1971,7 +1975,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 static_cast<unsigned long long>(eng->startup_digest));
             if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, c1_planner_depth=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, copy_first=%d, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
+                    "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, c1_planner_depth=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
                     cfg->rank, cfg->world_size,
                     eng->tp2_dynamic_k.avg_resident_cap(),
                     eng->tp4_runtime.tp2_min_layer_cap(),
@@ -1981,7 +1985,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->tp2_dynamic_k.knapsack_enabled() ? 1 : 0,
                     eng->tp2_dynamic_k.dead_rows_cfg().tau,
                     eng->tp2_dynamic_k.dead_rows_cfg().nvme_slope_boost,
-                    eng->tp2_dynamic_k.copy_first_cfg().enabled ? 1 : 0,
                     eng->slice.cfg.dual_regime.enabled ? 1 : 0,
                     eng->slice.cfg.packed_short.enabled ? 1 : 0,
                     eng->slice.cfg.suffix_replay.enabled ? 1 : 0,

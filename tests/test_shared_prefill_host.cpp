@@ -1,19 +1,25 @@
 // Host tests for DS41_PREFILL_SHARED (ds41_shared_prefill.hpp): which prompts share a pass over the experts, where a
-// running reply gets its turn, the memory for the parts, and the order of the launches. The last part runs a small
+// running reply gets its turn, the loan of the memory for the parts on two ranks (their caches must stay equal, also if
+// one rank can lend less), and the order of the launches. The last part runs a small
 // model on the shipping coroutines: every prompt must give the bits of a run on its own, with and without stops.
 #if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700 // ucontext, in ds41_prefill_slice.hpp
 #define _DARWIN_C_SOURCE 1
 #endif
+#include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_tp2_expert_cache.hpp"
 
 #include <array>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
+#include <thread>
 #include <vector>
 
 #define CHECK(c) do { ++checks; if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -274,11 +280,129 @@ static void test_pass() {
     }
 }
 
+// ----- the loan on two ranks -----
+
+// The vote of cluster_vote_ranks(): every rank gives its tag, 0 if it declines, and sees all of them.
+struct TwoRanks {
+    std::mutex              mu;
+    std::condition_variable cv;
+    uint64_t                tag[2] = {0u, 0u};
+    int                     arrived = 0;
+    bool                    broken = false;
+
+    ds41::paired_32k::ClusterVoteResult vote(int rank, bool ok, uint64_t mine) {
+        std::unique_lock<std::mutex> lk(mu);
+        tag[rank] = ok ? mine : 0u;
+        ++arrived;
+        cv.notify_all();
+        cv.wait(lk, [&] { return arrived == 2; });
+        return ds41::paired_32k::evaluate_cluster_vote(tag, 2, ok, mine, !broken);
+    }
+};
+
+struct LoanRank {
+    static constexpr size_t kSlot = size_t{8} << 20;
+    ds41::tp2::Tp2ExpertCacheDir dir;
+    std::set<int>    cannot_lend; // layers whose slots are in the display carveout
+    bool             refuse = false;
+    std::vector<int> work{3, 16384, 1, 0, 16384, 2, 0, 9000, 5, 0};
+    sp::LoanResult   result = sp::LoanResult::Failed;
+    std::array<uint32_t, ds41::kNumLayers> slots{};
+
+    LoanRank() {
+        ds41::tp2::Tp2ExpertCacheConfig cfg{};
+        cfg.avg_cap = 268u;
+        CHECK(dir.init(cfg));
+    }
+    // As ShareOps::plan(), tag() and borrow().
+    template <class Vote> void run(int ranks, Vote&& vote) {
+        std::array<uint32_t, ds41::kNumLayers> lendable{};
+        for (int l = sp::kFirstLender; l < ds41::kNumLayers; ++l) {
+            const auto& d = dir.layer(static_cast<uint32_t>(l));
+            if (cannot_lend.count(l) == 0u) {
+                lendable[static_cast<size_t>(l)] = ds41::tp1_lm::lendable_slots(d.base_cap(), d.pin_count());
+            }
+        }
+        const std::vector<size_t> bytes(60, 9 * kSlot + 4096); // 1,080 slots, 54 per layer
+        std::vector<ds41::tp1_lm::Place> at;
+        const bool planned = ds41::tp1_lm::place_ranges(bytes, kSlot, lendable, sp::kFirstLender, slots, at);
+        result = sp::take_loan(ranks, planned, ds41::tp1_lm::agreement_tag(work, slots), vote, [&] {
+            std::vector<ds41::tp2::EvictedLoanSlot> evicted;
+            return !refuse && dir.lend_slots(slots, evicted);
+        });
+    }
+    uint64_t digest() const { return dir.state_digest_u64(); }
+};
+
+static void test_loan() {
+    using R = sp::LoanResult;
+    const uint64_t before = LoanRank().digest();
+    const auto run = [](LoanRank& a, LoanRank& b, bool broken = false) {
+        TwoRanks link;
+        link.broken = broken;
+        LoanRank* rank[2] = {&a, &b};
+        std::thread t[2];
+        for (int r = 0; r < 2; ++r) {
+            t[r] = std::thread([&, r] { rank[r]->run(2, [&](bool ok, uint64_t tag) { return link.vote(r, ok, tag); }); });
+        }
+        for (auto& x : t) x.join();
+        CHECK(link.arrived == 2); // both vote once, whatever they have planned
+    };
+    {
+        LoanRank a, b;
+        run(a, b);
+        CHECK(a.result == R::Taken && b.result == R::Taken && a.slots == b.slots);
+        CHECK(a.digest() == b.digest() && a.digest() != before);
+        a.dir.return_slots();
+        b.dir.return_slots();
+        CHECK(a.digest() == b.digest());
+    }
+    // One rank can lend fewer slots. With 2 layers less it finds another plan, with 19 less none. Both run the chunks one
+    // after the other, and nobody has lost an expert.
+    for (const int less : {2, 19}) {
+        for (const bool second : {false, true}) {
+            LoanRank a, b;
+            for (int i = 0; i < less; ++i) (second ? b : a).cannot_lend.insert(ds41::kNumLayers - 1 - i);
+            run(a, b);
+            CHECK(a.slots != b.slots);
+            CHECK(a.result == R::Declined && b.result == R::Declined);
+            CHECK(a.digest() == before && b.digest() == before);
+        }
+    }
+    {
+        LoanRank a, b; // the same slots for other chunks
+        b.work[1] = 16000;
+        run(a, b);
+        CHECK(a.slots == b.slots && a.result == R::Declined && b.result == R::Declined);
+        CHECK(a.digest() == before && b.digest() == before);
+    }
+    {
+        LoanRank a, b; // agreed, but one directory refuses: only a stop is safe
+        b.refuse = true;
+        run(a, b);
+        CHECK(a.result == R::Taken && b.result == R::Failed && b.digest() == before);
+    }
+    {
+        LoanRank a, b;
+        run(a, b, /*broken=*/true);
+        CHECK(a.result == R::Failed && b.result == R::Failed && a.digest() == before && b.digest() == before);
+    }
+    // One rank alone falls back.
+    const auto alone = [](bool ok, uint64_t tag) { return ds41::paired_32k::evaluate_cluster_vote(&tag, 1, ok, tag, true); };
+    LoanRank a, b;
+    a.run(1, alone);
+    CHECK(a.result == R::Taken);
+    b.refuse = true;
+    b.run(1, alone);
+    CHECK(b.result == R::Declined && b.digest() == before);
+}
+
 int main() {
     test_switch();
     test_pick();
     test_cuts();
     test_pass();
+    test_loan();
     std::printf("test_shared_prefill_host: %ld checks passed\n", checks);
     return 0;
 }

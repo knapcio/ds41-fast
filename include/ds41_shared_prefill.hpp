@@ -88,6 +88,28 @@ inline uint32_t next_cut(int layer, int rows, int tails, int full_chunk_rows, in
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The loan
+
+enum class LoanResult {
+    Taken,
+    Declined, // nothing has changed on any rank: the chunks run one after the other
+    Failed,   // the ranks may differ now, stop
+};
+
+// Lending evicts experts, and both ranks must keep the same ones. So a rank only plans at first, then all of them compare
+// `tag` (tp1_lm::agreement_tag, with the slots of every layer), and nobody lends before all have the same plan.
+//   vote(bool planned, uint64_t tag)   .transport_ok, .accepted = all ranks have planned the same
+//   bool lend()                        false: nothing has changed on this rank
+template <class Vote, class Lend>
+LoanResult take_loan(int ranks, bool planned, uint64_t tag, Vote&& vote, Lend&& lend) {
+    const auto all = vote(planned, tag);
+    if (!all.transport_ok) return LoanResult::Failed;
+    if (!planned || !all.accepted) return LoanResult::Declined;
+    if (lend()) return LoanResult::Taken;
+    return ranks > 1 ? LoanResult::Failed : LoanResult::Declined; // another rank has lent its slots
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Order of the launches
 //
 // Ops: rows live in the caller.

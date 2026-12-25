@@ -2175,6 +2175,7 @@ public:
     // When `active_inference_only == true`, sleeps cleanly on condvar while idle (zero SSD ticks)
     // and wakes immediately on `set_inference_active(true)`.
     void set_inference_active(bool active) noexcept {
+        if (!active_inference_only_.load(std::memory_order_acquire)) return; // nobody waits for it, and this runs in every step
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             if (active) {
@@ -2337,7 +2338,7 @@ private:
     bool                    o_direct_active_    = false;
     bool                    rotate_                = false;
     bool                    record_                = false;
-    bool                    active_inference_only_ = false;
+    std::atomic<bool>       active_inference_only_{false};
     uint32_t                inference_active_refs_ = 0u;
     bool                    stop_requested_        = true;
     std::atomic<bool>       running_{false};
