@@ -3139,7 +3139,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
     // It needs the slots of the stream, and the seed's reason not to run on Mode B holds here too.
     tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && ds41::tp2::is_co_routed(eviction)
-        ? ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), weights_->world_size()) : 0u);
+        ? ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), weights_->world_size()) : 0u,
+        tp2_pf_stream_.slot_count());
     nvme_offload_active_ = true;
     tp2_combine_tx_ = ds41::tp2_split_moe::combine_tx_on(weights_->world_size(), std::getenv("DS41_TP2_COMBINE_TX")) &&
                       comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled() && tp_policy_.direct_mr;
