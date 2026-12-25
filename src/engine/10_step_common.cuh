@@ -1694,15 +1694,36 @@ inline int32_t short_prompt_rows(const ds41_engine_t* engine) {
     return packed_short_prefill(engine) ? std::max<int32_t>(rows, engine->slice.cfg.packed_short.max_prompt_tokens) : rows;
 }
 
-// DS41_PREFILL_SHARED: do prompts share passes, and can the next chunk of this one take part? Images are looked at apart.
+// DS41_PREFILL_EVEN_ROWS for a prompt without images.
+inline int32_t text_even_rows(const ds41_engine_t* engine) {
+    return nvme_offload_active_locked(engine) ? engine->prefill_even_rows : 0;
+}
+
+// Do the rows [lo, hi) of this prompt run as a vision chunk? After a reused prefix (DS41_PREFIX_XMODAL) also if the cold
+// chunk of these rows holds an image that is already in the prefix.
+inline bool is_vision_chunk(const ds41_engine_t* engine, const ActiveReq& q, int32_t lo, int32_t hi) noexcept {
+    if (!engine->vision_enabled) return false;
+    if (q.has_vision && !q.vis_positions.empty()) {
+        const auto it = std::lower_bound(q.vis_positions.begin(), q.vis_positions.end(), static_cast<uint32_t>(lo));
+        if (it != q.vis_positions.end() && *it < static_cast<uint32_t>(hi)) return true;
+    }
+    return engine->prefix_xmodal_enabled &&
+           ds41::prefix_image::chunk_vision_class(q.images, lo, hi, engine->max_prefill_chunk, q.prefix_reused > 0);
+}
+
+// DS41_PREFILL_SHARED: do prompts share passes, is this one in the prefill queue, and can its next chunk take part?
 inline bool prompts_share_passes(const ds41_engine_t* engine) {
     return engine->use_tp4_runtime && engine->tp4_runtime.shared_prefill_max_parts() >= 2 && engine->slice.cfg.force_mask == 0u &&
            !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active();
 }
-inline bool can_share_pass(const ActiveReq& q) noexcept {
+inline bool waits_for_prefill(const ActiveReq& q) noexcept {
     return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
-           q.prefill_done < static_cast<int32_t>(q.prompt.size()) && !q.grammar.active() && !q.micro_cont &&
-           q.resume_first_chunk == 0 && q.split_key == 0ULL;
+           q.prefill_done < static_cast<int32_t>(q.prompt.size());
+}
+inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noexcept {
+    const int32_t end = std::min(static_cast<int32_t>(q.prompt.size()), q.prefill_done + engine->max_prefill_chunk);
+    return waits_for_prefill(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 && q.split_key == 0ULL &&
+           !is_vision_chunk(engine, q, q.prefill_done, end);
 }
 
 // Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
@@ -1713,6 +1734,7 @@ inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine
     p.chunk = engine->max_prefill_chunk;
     p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
     p.short_rows = short_prompt_rows(engine);
+    p.even_rows = text_even_rows(engine);
     p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
     const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
     p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
@@ -1721,8 +1743,8 @@ inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine
         if (q.cancelled || q.faulted()) continue;
         const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
         if (left <= 0 && !beside_answers) p.own = 0; // then the chunks of one prompt go one by one
-        if (can_share_pass(q) && !q.has_vision && q.images.empty() && engine->slice.suspended_part(id) == nullptr) {
-            p.note_waiting(static_cast<int>(q.prompt.size()), left);
+        if (waits_for_prefill(q) && engine->slice.suspended_part(id) == nullptr) {
+            p.note_waiting(static_cast<int>(q.prompt.size()), left, can_share_pass(engine, q));
         }
     }
     return p;

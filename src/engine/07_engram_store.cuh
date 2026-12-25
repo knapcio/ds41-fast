@@ -3243,8 +3243,14 @@ private:
         pf_c1_gen_[0] = 0u;
         pf_c1_gen_[1] = 0u;
         pf_gen_.reset();
-        for (int li = 0; li < 2; ++li) {
-            pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+        try {
+            for (int li = 0; li < 2; ++li) {
+                pf_threads_[li] = std::thread([this, li]() { prefetch_thread_loop(li); });
+            }
+        } catch (...) { // the first one may run already, and a thread nobody joins ends the process
+            pf_thread_started_ = true;
+            stop_prefetch_thread();
+            throw;
         }
         pf_thread_started_ = true;
     }

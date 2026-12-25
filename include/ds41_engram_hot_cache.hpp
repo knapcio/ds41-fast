@@ -1194,8 +1194,10 @@ public:
         size_t cap = 256u;
         while (cap < rows * 2u && cap <= (std::numeric_limits<size_t>::max() >> 1u)) cap <<= 1u;
         if (ids_.size() < cap) {
-            ids_.assign(cap, 0u);
-            epochs_.assign(cap, 0u);
+            std::vector<uint64_t> ids(cap, 0u); // both or none: only the size of the first is checked above
+            std::vector<uint32_t> epochs(cap, 0u);
+            ids_.swap(ids);
+            epochs_.swap(epochs);
             epoch_ = 0u;
         }
         if (++epoch_ == 0u) {

@@ -282,7 +282,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` | `4` | value | Most chunks per read, `2` to `8`: `4` = 64K tokens with chunks of 16K, or 32K with chunks of 8K. Four chunks borrow about 3.6 GiB of expert slots at 16K and 1.8 GiB at 8K; if the layers cannot lend that much, fewer chunks go together. `8` did not make a prompt of 128K faster on one Spark (54.7 against 54.0 s). New requests wait until all chunks of a read are done |
 | `DS41_TP1_LAYER_MAJOR_TAIL` | `1` | on | One node: a last chunk of 2 to 2,541 rows goes along with up to `DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS` full chunks, and they share one read of the missing experts in all 40 layers. `0` = it reads the experts of layers 0 to 39 once more. Every chunk keeps its rows and kernels, so the output has the same bits. Measured on one Spark with ordinary text: the first token of prompts of 17,000 to 34,000 tokens came 24 to 36% earlier ([numbers](../CHANGELOG.md#highlights--changes-v0190)). The group borrows resident expert slots of layers 20 to 39, so the first decode steps after it can read a few more experts from the SSD |
 | `DS41_PREFILL_JOIN_CHUNKS` | `1` | on | One node: chunks that share one read of the experts (`DS41_TP1_LAYER_MAJOR`, `DS41_PREFILL_SHARED`) also share the matrix kernels, so the GPU reads the weights of an expert once and not once per chunk. `0` = one chunk after the other. Two nodes: default `0`. Same output bits. Three and four nodes ignore it |
-| `DS41_PREFILL_COPY_COLD` | `0` | opt-in | One node, with `DS41_PREFILL_JOIN_CHUNKS`: `1` copies up to 16 cold experts of a wave to device memory before the matrix kernels read them (`2`..`24` = so many), those that more than 192 rows use. The GPU cannot cache the pinned memory that the drive fills. The slots are borrowed from the decoder experts for the length of the encoder pass, together with those of `DS41_TP1_LAYER_MAJOR`, so there is no new memory. Same output bits |
+| `DS41_PREFILL_COPY_COLD` | `1` | on | One node, with `DS41_PREFILL_JOIN_CHUNKS`: `1` copies up to 16 cold experts of a wave to device memory before the matrix kernels read them (`2`..`24` = so many), those that more than 192 rows use. The GPU cannot cache the pinned memory that the drive fills. The slots are borrowed from the decoder experts for the length of the encoder pass, together with those of `DS41_TP1_LAYER_MAJOR`, so there is no new memory. `0` = off. Same output bits. Measured on one Spark with ordinary text: the first token of 65,000 tokens came after 20.4 to 21.0 s instead of 23.7 to 26.4 s, of 131,000 tokens after 36.4 s instead of 40.2 to 43.6 s. Not used while an answer is running. Two, three and four nodes ignore it |
 | `DS41_TP1_ENGRAM_AHEAD` | `0` | opt-in | One node: `1` = the GPU instead of the CPU decodes the Engram rows of a prefill chunk of at least 1,024 tokens. `2` = also, chunks that go through the encoder together (`DS41_TP1_LAYER_MAJOR`) have their Engram rows read while the layers in front of layers 1 and 14 run. That borrows about 6 more expert slots per chunk of 16K. Same output bits |
 | `DS41_ENGRAM_COMMIT_POOL` | `0` | opt-in | One and two nodes: `1` = eight threads instead of one put the Engram rows that a prefill chunk has read from the drive into the row cache in RAM. The next chunk of a long prompt waits for that: about 0.45&nbsp;s in all for the first 64K tokens of source code. Same output bits. Three and four nodes ignore it |
 | `DS41_TP1_ENGRAM_IDLE` | `0` | opt-in | One node: `1` to `4` = the Engram rows of layer 14 of a prefill chunk are read while the drive has no expert to read, by this many readers (each above the first needs 16 MiB). A read that falls behind goes on beside the experts, so the rows are there in time. `0` = one reader that does not wait. Same output bits |
@@ -583,19 +583,19 @@ When no long prompt is waiting, tokens are sent at once, as without this feature
 With the experts on the SSD, one Spark needs 5 to 15 s for a chunk of a prompt and about 0.13 s for a decode step. With one decode step after each piece of prefill, an answer gets only a few percent of the time while prompts keep coming. `DS41_DECODE_SHARE` gives it a fixed part:
 
 - Prefill that ran for 5 s while an answer waited is followed by 5 s x share / (100 - share) of decode steps: 2.5 s with `33`. All running answers use that time together.
-- On one Spark, chunks of more than 512 tokens stop between two layers after about 5 s. The engine measures how long a layer takes and picks the stop. Whole pieces remain for up to 512 tokens, up to 1,024 with images or right behind a cached prefix, the last chunk of a prompt with a grammar, and the encoding of an image.
-- Next to an answer, a step takes one batch of short prompts instead of several, the oldest first. Every fourth turn at the latest goes to a long prompt.
+- On one Spark, chunks of more than 512 tokens stop between two layers after about 5 s. The engine measures how long a layer takes and picks the stop. Whole pieces remain for up to 512 tokens (about 7 s by its estimate), up to 1,024 with images or right behind a cached prefix, the last chunk of a prompt with a grammar, and the encoding of an image.
+- Next to an answer, a step takes one batch of short prompts instead of several, the oldest first, and at most 512 tokens in all, because a batch cannot stop between two layers. Every fourth turn at the latest goes to a long prompt.
 - The chunks of a prompt keep their rows and their order, and so do the output bits and the reuse of prefixes.
 
 The table is a simulation, not a measurement (`make build/test_decode_share_host && build/test_decode_share_host sweep 100`): the real planners with step times measured on one Spark, six clients for 8 minutes, prompts of up to 60K tokens, images and chats, mean of 100 runs. For `0` it gives 422 s for the slowest chat answer, and three live runs gave 316, 340 and 493 s.
 
 | `DS41_DECODE_SHARE` | Slowest chat answer | Time for 300 tokens, slowest / median | Longest pause | Prompt tokens/s next to answers | Mean time to first token |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| `0` | 422 s | 214 / 113 s | 46 s | 1,093 | 11 s |
-| `25` | 392 s | 166 / 115 s | 6 s | 817 (-25 %) | 20 s |
-| `33` | 355 s | 145 / 108 s | 6 s | 735 (-33 %) | 25 s |
-| `40` | 324 s | 132 / 102 s | 6 s | 670 (-39 %) | 30 s |
-| `50` | 270 s | 119 / 89 s | 6 s | 530 (-52 %) | 39 s |
+| `0` | 422 s | 212 / 113 s | 46 s | 1,099 | 11 s |
+| `25` | 386 s | 163 / 113 s | 6 s | 782 (-29 %) | 21 s |
+| `33` | 349 s | 142 / 107 s | 6 s | 701 (-36 %) | 27 s |
+| `40` | 317 s | 130 / 100 s | 6 s | 640 (-42 %) | 32 s |
+| `50` | 266 s | 118 / 89 s | 6 s | 504 (-54 %) | 40 s |
 
 Measured on one Spark at 2,200&nbsp;MHz with such a load, one run per setting:
 
@@ -604,7 +604,7 @@ Measured on one Spark at 2,200&nbsp;MHz with such a load, one run per setting:
 | `0` | {{tp1.share.off_chat_s}} s | {{tp1.share.off_pause_s}} s | {{tp1.share.off_prompt_s}} s |
 | `33` | {{tp1.share.on_chat_s}} s | {{tp1.share.on_pause_s}} s | {{tp1.share.on_prompt_s}} s |
 
-Set `50` if answers matter more to you than prompts, and `0` for a batch of prompts whose answers nobody watches. On two Sparks a chunk already stops after every second or third layer, which by estimate gives answers about a quarter of the time. There the same simulation gains little (slowest chat answer 178 to 160 s with `33`) and the first token comes later, so it is off unless you set it.
+Set `50` if answers matter more to you than prompts, and `0` for a batch of prompts whose answers nobody watches. On two Sparks a chunk already stops after every second or third layer, which by estimate gives answers about a quarter of the time. There the same simulation gains little (slowest chat answer 176 to 160 s with `33`) and the first token comes later, so it is off unless you set it.
 
 ### Server API
 

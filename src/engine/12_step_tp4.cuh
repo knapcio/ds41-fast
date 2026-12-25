@@ -644,13 +644,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                r.prefill_done < static_cast<int32_t>(r.prompt.size());
     };
     // In the prefill queue: a request held for its leader's prefix (DS41_PREFIX_INFLIGHT_SHARE) is not.
-    auto prefill_waiting = [&](const ActiveReq& r) noexcept {
-        return prefill_unfinished(r) && !r.inflight_hold.active();
-    };
+    auto prefill_waiting = [](const ActiveReq& r) noexcept { return waits_for_prefill(r); };
     // Queue entry of a waiting prompt, with the rows until the nearest request held for it can resume.
     // The kernels of an image chunk depend on its borders, so a prompt with images keeps full chunks.
     auto even_rows_of = [&](const ActiveReq& r) noexcept -> int32_t {
-        return r.has_vision || !nvme_offload_active_locked(engine) ? 0 : engine->prefill_even_rows;
+        return r.has_vision ? 0 : text_even_rows(engine);
     };
     auto prefill_queue_item = [&](uint64_t id, const ActiveReq& r) -> ds41::PrefillQueueItem {
         const int32_t total = static_cast<int32_t>(r.prompt.size());
@@ -779,6 +777,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     if (clamp_packed_batch_cap) {
         eff_pf_batch_cap = std::min(eff_pf_batch_cap, pf_batch_cap);
     }
+    eff_pf_batch_cap = ds41::decode_share::batch_rows(eff_pf_batch_cap, resident_decoders > 0 && passes_beside_answers(engine));
     const int eff_pf_slice_cap = tp2_packed_short_active
         ? tp2_packed_planner.effective_slice_cap(512)
         : 512;
@@ -1160,21 +1159,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool force_prefill_class = was_resume_first && r.resume_force_class;
             const int32_t resume_rows_left = force_prefill_class ? r.resume_first_chunk - chunk : 0;
 
-            auto vis_overlaps = [&](const ActiveReq& q, int32_t lo, int32_t hi) noexcept -> bool {
-                if (!engine->vision_enabled || !q.has_vision || q.vis_positions.empty()) return false;
-                const auto it = std::lower_bound(
-                    q.vis_positions.begin(), q.vis_positions.end(), static_cast<uint32_t>(lo));
-                return it != q.vis_positions.end() && *it < static_cast<uint32_t>(hi);
-            };
-            // DS41_PREFIX_XMODAL: after a reused prefix, a chunk also runs as a vision chunk if the
-            // cold chunk of its rows holds an image that is already in the prefix.
-            auto vis_class_of = [&](const ActiveReq& q, int32_t lo, int32_t hi) noexcept -> bool {
-                return vis_overlaps(q, lo, hi) ||
-                    (engine->vision_enabled && engine->prefix_xmodal_enabled &&
-                     ds41::prefix_image::chunk_vision_class(
-                         q.images, lo, hi, engine->max_prefill_chunk, q.prefix_reused > 0));
-            };
-            auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool { return vis_class_of(r, lo, hi); };
+            auto vis_class = [&](int32_t lo, int32_t hi) noexcept -> bool { return is_vision_chunk(engine, r, lo, hi); };
             // Takes back what this chunk has armed for its images, also when an exception ends the step: the pointers belong to
             // the request and must not reach the next forward.
             struct Rank0VisTxGuard {
@@ -1223,7 +1208,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     pf_q, sl.request_id, engine->tp4_runtime.shared_prefill_max_parts(), engine->max_prefill_chunk,
                     eff_pf_short_thresh, engine->prefill_fairness, pf_order, [&](uint64_t id) {
                         const auto& q = engine->reqs.at(id);
-                        return can_share_pass(q) && !vis_class_of(q, q.prefill_done, q.prefill_done + next_rows(q));
+                        return can_share_pass(engine, q);
                     });
                 std::vector<int> rows;
                 for (const uint64_t id : shared) rows.push_back(next_rows(engine->reqs.at(id)));
@@ -1714,7 +1699,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled())
                         ? ExternalEngramStore::prefetch_split(
-                            next.rows, next.rows < engine->tp4_runtime.pingpong_min_rows_for_glp(q.glp_active) || vis_class_of(q, 0, next.rows),
+                            next.rows, next.rows < engine->tp4_runtime.pingpong_min_rows_for_glp(q.glp_active) || is_vision_chunk(engine, q, 0, next.rows),
                             static_cast<int>(engine->cfg.world_size)) : 0;
                     la_hdr.slot_id = q.slot_id;
                     la_hdr.pos0 = 0;
