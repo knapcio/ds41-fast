@@ -1349,6 +1349,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	python3 -B scripts/rebalance_engram_shards.py --self-test
 	for s in scripts/cluster*.sh; do bash -n "$$s" || exit 1; done
 	python3 -B scripts/test_cluster_4x.py
+	python3 -B scripts/test_fleet_doctor.py
 
 test-pack: $(BUILD)/test_pack
 	python3 -B pack/test_pack_roundtrip.py
