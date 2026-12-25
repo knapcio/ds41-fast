@@ -2910,7 +2910,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     ds41::tp2::Tp2NvmeEngineConfig dec_ucfg{};
     dec_ucfg.enable_apst_keepalive = true;
     dec_ucfg.apst_keepalive_ms     = ds41::tp2::kApstKeepaliveMs; // 7 ms
-    const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"));
+    const bool ahead_tail =
+        ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"), weights_->world_size());
     if (ahead_tail) dec_ucfg.read_ahead_chunks = ds41::tp2::kReadAheadTailChunks;
     if (!tp2_uring_.init(dec_ucfg,
                          ds41::tp2::create_linux_uring_backend(),
