@@ -568,7 +568,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         (d_pf_scratch_arena_ != nullptr && !tp2_ws_owner_.lent) ? pf_scratch_arena_bytes_ : 0u,
         layer_total_cold,
         tp2_partials_max_m_,
-        enable_1sweep);
+        // The stash copies W2 and S2 as one piece. Compact slots keep S2 elsewhere, so they take the windows below.
+        enable_1sweep && !tp2_pool_backing_.blob_compact());
 
     float* pf_partials        = d_tp2_partials_;
     uint8_t* pf_stash_base    = nullptr;
