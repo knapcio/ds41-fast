@@ -630,6 +630,33 @@ public:
             ? plan.split.a_tokens : 0;
     }
 
+    ds41::engram_p32k_dbuf::StartupBufsInput startup_bufs_input(int li, int max_prefill_chunk) const noexcept {
+        ds41::engram_p32k_dbuf::StartupBufsInput in{};
+        in.max_prefill_chunk = max_prefill_chunk;
+        in.world_size   = world_size_;
+        in.padded_rows  = padded_rows(max_prefill_chunk);
+        in.compact_rows = gpu_dequant_enabled_ && decode_compact_roce_enabled_ && layers_[li].is_packed4k
+            ? static_cast<size_t>(std::min(max_prefill_chunk, ds41::engram_dpf::kCompactRoceMaxM)) : 0u;
+        in.sparse       = is_sp_sparse_a2a_eligible(li, max_prefill_chunk, /*fused_decode=*/false);
+        in.own_rows     = own_raw_rows(max_prefill_chunk);
+        in.gpu_dequant  = gpu_dequant_enabled_;
+        in.direct       = direct_dst_enabled_ && coalesce_enabled_;
+        in.double_buf   = p32k_double_buf_enabled_;
+        in.fit          = tp_policy_.nvme_offload && ds41::scratch_arena::env_scratch_fit();
+        return in;
+    }
+
+    // Host memory below the buffers that auto_headroom_mib() was measured with, for the automatic slot budget.
+    size_t startup_spare_bytes(int max_prefill_chunk) const noexcept {
+        size_t bytes = 0u;
+        for (int li = 0; li < 2; ++li) {
+            if (layers_[li].active && layers_[li].reader) {
+                bytes += ds41::engram_p32k_dbuf::startup_spare_bytes(startup_bufs_input(li, max_prefill_chunk));
+            }
+        }
+        return bytes;
+    }
+
     // Pass 14B: Pre-allocate and page-touch pinned host Engram buffers, scratch vectors,
     // and worker thread pools once at startup so the first large prefill prompt pays
     // zero Linux/CUDA first-touch page faults or cudaHostAlloc stalls!
@@ -653,26 +680,13 @@ public:
             touched_bytes += nbytes;
         };
 
-        const int m_sp_stride = static_cast<int>(ds41::tp::sp_stride(max_prefill_chunk, world_size_));
-        const size_t pad_M = padded_rows(max_prefill_chunk);
-        // tp2_stage_a::auto_headroom_mib() counts on what this leaves out.
-        const bool fit = tp_policy_.nvme_offload && ds41::scratch_arena::env_scratch_fit();
-
         for (int li = 0; li < 2; ++li) {
             if (!layers_[li].active || !layers_[li].reader) continue;
-            const bool sparse_elig = is_sp_sparse_a2a_eligible(li, max_prefill_chunk, /*fused_decode=*/false);
-            const size_t pf_rows = sparse_elig ? static_cast<size_t>(m_sp_stride) : pad_M;
-            const size_t compact_pretouch_m = static_cast<size_t>(
-                std::min(max_prefill_chunk, ds41::engram_dpf::kCompactRoceMaxM));
-            const size_t min_dec_raw_bytes =
-                (gpu_dequant_enabled_ && decode_compact_roce_enabled_ && layers_[li].is_packed4k)
-                    ? (compact_pretouch_m * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes)
-                    : 0u;
-            if ((sparse_elig && gpu_dequant_enabled_) || min_dec_raw_bytes > 0u) {
-                const size_t sparse_raw_bytes = (sparse_elig && gpu_dequant_enabled_)
-                    ? (pf_rows * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes)
-                    : 0u;
-                const size_t raw_bytes = std::max(sparse_raw_bytes, min_dec_raw_bytes);
+            const auto buf_in = startup_bufs_input(li, max_prefill_chunk);
+            const auto bufs   = ds41::engram_p32k_dbuf::startup_bufs(buf_in);
+            const bool sparse_elig = buf_in.sparse;
+            if (bufs.raw > 0u) {
+                const size_t raw_bytes = bufs.raw;
                 if (pf_raw_buf_[li].ensure(raw_bytes)) {
                     uint8_t* ptr = pf_raw_buf_[li].data();
                     if (raw_bytes >= 262144u) {
@@ -689,9 +703,7 @@ public:
                     ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes)
                     : raw_bytes);
             }
-            if (!(sparse_elig && gpu_dequant_enabled_)) {
-                touch_pinned(pf_buf_[li], pf_rows * ds41::runtime::kEngramFlatDim, pool_for(li));
-            }
+            touch_pinned(pf_buf_[li], bufs.bf16 / sizeof(__nv_bfloat16), pool_for(li));
 
             // Pre-allocate and fault per-layer scratch vector pages to avoid first-prompt mmap/faults.
             auto touch_vec = [](auto& vec, size_t n) {
@@ -711,10 +723,7 @@ public:
             touch_vec(sc.row_ids, total_req);
             touch_vec(sc.owned_out_idx, est_k);
             touch_vec(sc.owned_gids, est_k);
-            // Rows that go straight into the pinned buffer and the packets never pass through raw_rows.
-            const bool direct_rows = own_raw_rows(max_prefill_chunk) || (fit && sparse_elig && gpu_dequant_enabled_ &&
-                                                                         direct_dst_enabled_ && coalesce_enabled_);
-            if (!direct_rows) touch_vec(sc.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
+            touch_vec(sc.raw_rows, bufs.raw_rows);
             touch_vec(sc.miss_indices, est_k);
             if (cache_enabled_) sc.cache_lookups.reserve(est_k);
             if (sparse_elig) {
@@ -725,11 +734,9 @@ public:
                 }
                 touch_vec(sc.sparse_own_indices, est_share);
             }
-            // With expert offload, two chunks share the encoder sweeps and never run as a pair (tp2_layer_major_ready()).
-            if (p32k_double_buf_enabled_ && sparse_elig && !fit) {
-                if (gpu_dequant_enabled_) {
-                    const size_t c1_raw_bytes =
-                        pf_rows * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
+            if (bufs.c1_raw_rows > 0u) {
+                if (bufs.c1_raw > 0u) {
+                    const size_t c1_raw_bytes = bufs.c1_raw;
                     if (pf_c1_raw_buf_[li].ensure(c1_raw_bytes)) {
                         uint8_t* ptr = pf_c1_raw_buf_[li].data();
                         if (c1_raw_bytes >= 262144u) {
@@ -742,13 +749,13 @@ public:
                         touched_bytes += c1_raw_bytes;
                     }
                 } else {
-                    touch_pinned(pf_c1_buf_[li], pf_rows * ds41::runtime::kEngramFlatDim, pool_for(li));
+                    touch_pinned(pf_c1_buf_[li], bufs.c1_bf16 / sizeof(__nv_bfloat16), pool_for(li));
                 }
                 auto& sc1 = pf_c1_scratch_[li];
                 touch_vec(sc1.row_ids, total_req);
                 touch_vec(sc1.owned_out_idx, est_k);
                 touch_vec(sc1.owned_gids, est_k);
-                touch_vec(sc1.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
+                touch_vec(sc1.raw_rows, bufs.c1_raw_rows);
                 touch_vec(sc1.miss_indices, est_k);
                 if (cache_enabled_) sc1.cache_lookups.reserve(est_k);
                 const size_t est_share = est_k / static_cast<size_t>(world_size_) + 128u;
@@ -1789,6 +1796,7 @@ public:
             return start_draft_prefetch(&pipe.plan.slot, &r.tokens[r.emitted - 1], &anchor,
                 1, pipe.plan.draft_k, mb, {&slot, pipe.sequence, mb}, &pipe.plan);
         };
+        prov.startup_spare_bytes = [this](int max_prefill_chunk) { return startup_spare_bytes(max_prefill_chunk); };
         if (tp1_ahead_ == 2 && own_raw_rows(sp_min_m_)) {
             prov.start_prefetch_series = [this](const ds41::runtime::EngramSeriesChunk* chunks, int n) {
                 return start_series(chunks, n);
@@ -2077,8 +2085,8 @@ private:
     // DS41_TP1_ENGRAM_AHEAD: a prefill chunk of one rank takes the path of the sparse exchange without an exchange. Its
     // rows go from the drive to their place in pf_raw_buf_ and the GPU decodes them, with the bits of the host decoder.
     bool own_raw_rows(int M) const noexcept {
-        return tp1_ahead_ != 0 && !tp_policy_.uses_rdma && gpu_dequant_enabled_ && direct_dst_enabled_ && coalesce_enabled_ &&
-               M >= sp_min_m_;
+        return ds41::tp1_lm::engram_own_rows(tp1_ahead_, !tp_policy_.uses_rdma, gpu_dequant_enabled_,
+                                             direct_dst_enabled_ && coalesce_enabled_, M, sp_min_m_);
     }
 
     bool is_sp_sparse_a2a_eligible(int li, int M, bool fused_decode) const noexcept {
