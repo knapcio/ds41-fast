@@ -35,6 +35,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -544,7 +545,7 @@ void test_stream_prices() {
     CHECK(many.max_step_ms() == 300.0);
 
     // One live request plans at its own prices. Several plan at the former ones, also when the scheduler hands out a
-    // batch of one, and so does DS41_STREAM_PRICES=0. The dead-row limit follows the same decision.
+    // batch of one, and so do a sampled request and DS41_STREAM_PRICES=0. The dead-row limit follows the same decision.
     const auto same_prices = [](const Tree& a, const Tree& b) {
         for (int m = 1; m <= Tree::kMaxM; ++m) if (a.step_ms[m] != b.step_ms[m]) return false;
         return a.sibling_ms == b.sibling_ms && a.cont_ms == b.cont_ms && a.stream_prices == b.stream_prices &&
@@ -576,16 +577,36 @@ void test_stream_prices() {
 
         for (const double p : {0.0, 0.05, 0.30, -1.0}) { // -1: no measured miss rate
             const double rate = p < 0.0 ? pc : p;
-            CHECK(same_prices(base.for_step(p, 1, 1), base.with_tp2_p_cold(rate)));
-            CHECK(!same_prices(base.for_step(p, 1, 1), former.with_tp2_p_cold(rate)));
-            CHECK(plan_hash(base.for_step(p, 1, 1)) != plan_hash(former.with_tp2_p_cold(rate)));
-            for (const auto& [live, before] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{1, 2}, std::pair{8, 1}}) {
-                CHECK(same_prices(base.for_step(p, live, before), former.for_step(p, live, before)));
-                CHECK(same_prices(base.for_step(p, live, before), former.with_tp2_p_cold(rate)));
+            CHECK(same_prices(base.for_step(p, 1, 1, true), base.with_tp2_p_cold(rate)));
+            CHECK(!same_prices(base.for_step(p, 1, 1, true), former.with_tp2_p_cold(rate)));
+            CHECK(plan_hash(base.for_step(p, 1, 1, true)) != plan_hash(former.with_tp2_p_cold(rate)));
+            for (const auto& [live, before, greedy] : {std::tuple{2, 1, true}, std::tuple{2, 2, true}, std::tuple{1, 2, true},
+                                                       std::tuple{8, 1, true}, std::tuple{1, 1, false}}) {
+                CHECK(same_prices(base.for_step(p, live, before, greedy), former.for_step(p, live, before, greedy)));
+                CHECK(same_prices(base.for_step(p, live, before, greedy), former.with_tp2_p_cold(rate)));
             }
-            CHECK(same_prices(former.for_step(p, 1, 1), former.with_tp2_p_cold(rate)));
+            CHECK(same_prices(former.for_step(p, 1, 1, true), former.with_tp2_p_cold(rate)));
         }
-        const auto one_live = base.for_step(pc, 1, 1), two_live = base.for_step(pc, 2, 1), back = former.for_step(pc, 1, 1);
+        const auto one_live = base.for_step(pc, 1, 1, true), two_live = base.for_step(pc, 2, 1, true), back = former.for_step(pc, 1, 1, true);
+
+        // A sampled request plans at the former prices from its first step on, with the same start values.
+        const auto start = [](const Tree& t, bool greedy) {
+            ds41::c1::TreeRenewalState state{};
+            state.reset(t.for_step(-1.0, 1, 1, greedy));
+            return state.digest_u64();
+        };
+        CHECK(start(base, false) == start(former, false) && start(former, false) == start(former, true));
+        CHECK(start(base, true) != start(base, false));
+        const auto sampled = base.for_step(pc, 1, 1, false);
+        // The startup agreement sees that start value too: here one rank sets the default for greedy requests by hand,
+        // which changes the start of sampled ones only.
+        char same_init[32];
+        std::snprintf(same_init, sizeof(same_init), "%.4f", base.init_tps);
+        setenv("DS41_C1_TREE_V2_INIT_TPS", same_init, 1);
+        const auto by_hand = Tree::from_env(cost::offload_scale_from_env(w), w);
+        unsetenv("DS41_C1_TREE_V2_INIT_TPS");
+        CHECK(start(by_hand, true) == start(base, true) && start(by_hand, false) != start(base, false));
+        CHECK(by_hand.digest_u64() != base.digest_u64());
 
         // A third draft reached in 19 % of the steps pays when tokens are slow. Only the limit drops it.
         const std::initializer_list<float> late = {0.9f, 0.6f, 0.352f};
@@ -593,6 +614,7 @@ void test_stream_prices() {
         CHECK(depth(one_live, limit, late, slow, pc) == 3u);
         CHECK(depth(one_live, user, late, slow, pc) == 2u);
         CHECK(depth(two_live, limit, late, slow, pc) == 2u);
+        CHECK(depth(sampled, limit, late, slow, pc) == 2u);
         CHECK(depth(back, limit, late, slow, pc) == 2u);
         // A draft between the two prices of a further row: the former one takes it, the measured one does not.
         const double fast = 1000.0 / (one_live.step_ms[2] - one_live.step_ms[1]);
@@ -1069,7 +1091,9 @@ void test_engine_wiring_contracts() {
     CHECK(e14.find("eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
     CHECK(e12.find("tree_v2_step_planned && step_tree_cost_v2.stream_prices));") != std::string::npos);
-    CHECK(e12.find("live_request_count, pre_partition_elig_count);") != std::string::npos);
+    CHECK(e12.find("live_request_count, pre_partition_elig_count,\n"
+                   "        elig_ids.size() == 1u && engine->reqs.at(elig_ids[0]).params.temperature <= 0.0f);") != std::string::npos);
+    CHECK(e14.find("engine->c1_tree_cost_v2.for_step(-1.0, 1, 1, r.params.temperature <= 0.0f));") != std::string::npos);
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
