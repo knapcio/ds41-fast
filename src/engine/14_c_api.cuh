@@ -353,10 +353,26 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                              embed_plan.fatal ? "cannot be offloaded, set DS41_OFFLOAD_EMBED=0" : "stays resident");
             }
             if (embed_plan.fatal) return DS41_ERR_INVALID_ARG;
+            // Keep only a part of the draft model's experts in memory (one node).
+            const auto draft_plan = ds41::dspark_expert_cache::decide(
+                static_cast<int>(cfg->world_size), tp_policy.nvme_offload, std::getenv("DS41_TP1_DSPARK_EXPERT_CACHE"));
+            if (draft_plan.note) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_TP1_DSPARK_EXPERT_CACHE %s\n", cfg->rank, draft_plan.note);
+            }
+            if (draft_plan.fatal) return DS41_ERR_INVALID_ARG;
 
             // Fail-closed: load O_DIRECT VMM pack & validate rank/world_size
             ds41::pack::PackLoadOptions load_opts{};
-            if (embed_plan.offload) load_opts.external_sink = &eng->embed_cache;
+            ds41::pack::ExternalTensorSinks sinks;
+            if (embed_plan.offload) sinks.add(&eng->embed_cache);
+            const bool draft_cache = draft_plan.slots > 0 && eng->draft_experts.configure(cfg->pack_path, draft_plan.slots);
+            if (draft_cache) {
+                sinks.add(&eng->draft_experts);
+            } else if (draft_plan.slots > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_TP1_DSPARK_EXPERT_CACHE needs io_uring to read '%s', all draft "
+                             "experts stay in memory\n", cfg->rank, cfg->pack_path);
+            }
+            if (!sinks.empty()) load_opts.external_sink = &sinks;
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
@@ -394,7 +410,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             uint64_t h = 14695981039346656037ULL;
             const uint64_t num_tensors = static_cast<uint64_t>(eng->vmm_loader.num_tensors());
-            // An offloaded embed.weight counts, so the setting does not invalidate the KV files on disk.
+            // Tensors that stay on the drive count, so the settings do not invalidate the KV files on disk.
             const uint64_t payload_bytes = static_cast<uint64_t>(eng->vmm_loader.payload_bytes()) +
                                            eng->vmm_loader.external_payload_bytes();
             h = fnv1a_update(h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
@@ -418,21 +434,33 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
             std::string bind_err;
+            ds41::dspark_expert_cache::DsparkExpertStore* const draft_experts =
+                draft_cache && !eng->draft_experts.empty() ? &eng->draft_experts : nullptr;
+            if (draft_experts && !draft_experts->open(&bind_err)) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, bind_err.c_str());
+                return DS41_ERR_INVALID_ARG;
+            }
+            if (draft_experts) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u draft experts: %d of %d in memory (%.1f MiB), the others stay in '%s'\n",
+                             cfg->rank, draft_experts->slots(), ds41::dspark_expert_cache::kAllExperts,
+                             static_cast<double>(draft_experts->pool_bytes()) / 1048576.0, cfg->pack_path);
+            }
             if (!eng->tp4_weights.bind_from_pack(
                     eng->vmm_loader,
                     static_cast<int>(cfg->rank),
                     static_cast<int>(cfg->world_size),
                     /*require_all_40=*/false,
                     &bind_err,
-                    tp2_expb_arg)) {
+                    tp2_expb_arg,
+                    draft_experts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u bind_from_pack failed: %s\n",
                              cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
             }
-            if (eng->vmm_loader.external_payload_bytes() != 0u) {
-                const auto* embed_e = eng->vmm_loader.find(ds41::embed_offload::kTensorName);
+            const auto* const embed_e = eng->vmm_loader.find(ds41::embed_offload::kTensorName);
+            if (embed_plan.offload && embed_e && eng->vmm_loader.is_tensor_skipped(embed_e)) {
                 std::string embed_err;
-                if (!embed_e || !eng->embed_cache.open(cfg->pack_path, *embed_e, &embed_err) ||
+                if (!eng->embed_cache.open(cfg->pack_path, *embed_e, &embed_err) ||
                     !eng->tp4_weights.attach_embed_cache(&eng->embed_cache, &embed_err)) {
                     std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, embed_err.c_str());
                     return DS41_ERR_INVALID_ARG;

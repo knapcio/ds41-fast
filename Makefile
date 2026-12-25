@@ -950,7 +950,7 @@ test-host: $(BUILD)/test_dspark_k7_protect_host
 $(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-TP1_HOST_BINS := $(BUILD)/test_tp1_kernels_and_pack_host $(BUILD)/test_waveD_embed_offload_host
+TP1_HOST_BINS := $(BUILD)/test_tp1_kernels_and_pack_host $(BUILD)/test_waveD_embed_offload_host $(BUILD)/test_dspark_expert_store_host
 
 TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_layout_host \
@@ -1071,6 +1071,10 @@ $(BUILD)/gen/embed_stage_host.inc: src/runtime/22b_embed_stage.cuh
 # Writes one full-size table (1.3 GB) to $TMPDIR and removes it.
 $(BUILD)/test_waveD_embed_offload_host: tests/test_waveD_embed_offload_host.cpp $(BUILD)/gen/embed_stage_host.inc $(BUILD)/host/src/pack_vmm_loader.o include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_nvme_offload_spec.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
+
+DSPARK_EXPERT_STORE_HEADERS := include/ds41_dspark_expert_cache.hpp include/ds41_dspark_expert_store.hpp include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_config.h
+$(BUILD)/test_dspark_expert_store_host: tests/test_dspark_expert_store_host.cpp $(BUILD)/host/src/pack_vmm_loader.o $(BUILD)/host/src/tp2_expert_offload.o $(DSPARK_EXPERT_STORE_HEADERS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/pack_vmm_loader.o $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
 # The layer-major prefill of one rank, its runtime file compiled the same way.
 $(BUILD)/gen/tp1_layer_major_host.inc: src/runtime/28c_tp1_layer_major.cuh
@@ -2338,6 +2342,13 @@ $(BUILD)/test_dspark_m3_pdl_2304_gpu: tests/test_dspark_m3_pdl_gpu.cu $(LIB_CUDA
 test-tp1-dspark-moe-gpu: $(BUILD)/test_tp1_dspark_moe_gpu $(BUILD)/test_dspark_m3_pdl_2304_gpu
 	./$(BUILD)/test_tp1_dspark_moe_gpu $(TP1_DSPARK_MOE_ARGS)
 	./$(BUILD)/test_dspark_m3_pdl_2304_gpu
+
+# Experts of the draft model that are read from a file while the GPU waits. No model needed, 8 GB of memory, 0.4 GB in $TMPDIR.
+.PHONY: test-dspark-expert-store-gpu
+$(BUILD)/test_dspark_expert_store_gpu: tests/test_dspark_expert_store_gpu.cu $(BUILD)/tp2_expert_offload.o $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) $(DSPARK_EXPERT_STORE_HEADERS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< $(BUILD)/tp2_expert_offload.o -lcuda -lpthread -ldl -o $@
+test-dspark-expert-store-gpu: $(BUILD)/test_dspark_expert_store_gpu
+	./$(BUILD)/test_dspark_expert_store_gpu $(DSPARK_EXPERT_STORE_ARGS)
 
 .PHONY: test-p38a-gpu
 $(BUILD)/test_p38a_decode_ar_wo_gpu: tests/test_p38a_decode_ar_wo_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)

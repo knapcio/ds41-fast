@@ -951,6 +951,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_dspark_svd_head.cuh"
 #include "ds41_res16_adapter.hpp"
 #include "ds41_dspark_b2_adapter.hpp"
+#include "ds41_dspark_expert_store.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_uring.hpp"
@@ -1441,7 +1442,8 @@ public:
         int world_size,
         bool require_all_40 = true,
         std::string* err_out = nullptr,
-        const std::string& experts_bin_path = ""
+        const std::string& experts_bin_path = "",
+        ds41::dspark_expert_cache::DsparkExpertStore* draft_experts = nullptr
     );
 
     void set_tp2_experts_bin_path(const std::string& path) { tp2_experts_bin_path_ = path; }
@@ -1495,6 +1497,9 @@ public:
     // bind_from_pack(); the cache must outlive the weights.
     bool attach_embed_cache(ds41::embed_offload::EmbedNvmeCache* cache, std::string* err_out = nullptr);
     ds41::embed_offload::EmbedNvmeCache* embed_cache() const noexcept { return embed_cache_; }
+    // DS41_TP1_DSPARK_EXPERT_CACHE: serves the routed experts of the draft model that the loader left out of the slab. It is
+    // open before bind_from_pack() and outlives the weights.
+    ds41::dspark_expert_cache::DsparkExpertStore* draft_expert_store() const noexcept { return draft_experts_; }
     bool embed_bound() const noexcept { return embed_w_.valid() || embed_cache_ != nullptr; }
     const DenseTensorView& final_norm() const noexcept { return final_norm_w_; }
     const DenseTensorView& head_weight() const noexcept { return head_w_; }
@@ -1551,7 +1556,8 @@ private:
         const std::string& prefix,
         int num_experts,
         Mxfp4ExpertTable& out,
-        std::string* err_out
+        std::string* err_out,
+        int draft_layer = -1
     );
     // DS41_ENGRAM_GATE_FAST: fills w.qk_prod when every q * k is exact in FP32; leaves it null
     // (the gate then multiplies in FP64) when one is not or the 80 KB allocation fails.
@@ -1575,6 +1581,7 @@ private:
 
     DenseTensorView embed_w_{};
     ds41::embed_offload::EmbedNvmeCache* embed_cache_ = nullptr;
+    ds41::dspark_expert_cache::DsparkExpertStore* draft_experts_ = nullptr;
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
@@ -2711,7 +2718,14 @@ public:
             tp2_uring_.is_faulted(),
             tp2_prefill_uring_.is_faulted() || tp2_pf_stream_.failed(),
             tp2_doorbell_host_,
-            tp2_gpu_fault_host_);
+            tp2_gpu_fault_host_) || !draft_experts_ok(nullptr);
+    }
+    // False after a missing expert of the draft model could not be read. Drafts made since then are worthless.
+    bool draft_experts_ok(std::string* err_out) const noexcept {
+        if (!draft_expert_wait_.active()) return true;
+        const uint32_t f = weights_->draft_expert_store()->fault();
+        if (f != 0u && err_out) *err_out = "an expert of the draft model could not be read (fault " + std::to_string(f) + ")";
+        return f == 0u;
     }
     bool  tp2_ewma_initialized() const noexcept { return tp2_ewma_.is_initialized(); }
     float tp2_ewma_cold_miss_rate() const noexcept { return tp2_ewma_.observed_rate_or_neg1(); }
@@ -5226,6 +5240,7 @@ private:
     ds41::multislot_sync::MultislotSyncStats multislot_sync_stats_{};
     void*            h_dspark_meta_slab_ = nullptr; // pinned DsparkCoalescedMetaSlab
     void*            d_dspark_meta_slab_ = nullptr; // device DsparkCoalescedMetaSlab
+    ds41::dspark_expert_cache::DsparkExpertWait draft_expert_wait_{}; // empty: all draft experts are in memory
     std::vector<int32_t> h_dspark_miss_slots_;
     std::vector<int32_t> h_dspark_miss_pos_;
     std::vector<DistributedArgmaxCandidate> h_dspark_cands_;
@@ -5640,6 +5655,13 @@ private:
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);
+    bool start_draft_experts(std::string* err_out);
+    void stop_draft_experts(bool preserve_gpu_bufs) noexcept;
+    ds41::dspark_expert_cache::DsparkExpertWait draft_expert_wait(int mtp_idx) const noexcept {
+        auto w = draft_expert_wait_;
+        w.layer = mtp_idx;
+        return w;
+    }
     bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks, std::string* err_out);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;

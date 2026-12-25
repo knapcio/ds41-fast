@@ -372,6 +372,7 @@ struct ds41_engine_t {
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
     ds41::pack::PackVmmLoader vmm_loader;
     ds41::embed_offload::EmbedNvmeCache embed_cache; // DS41_OFFLOAD_EMBED; tp4_weights points to it
+    ds41::dspark_expert_cache::DsparkExpertStore draft_experts; // DS41_TP1_DSPARK_EXPERT_CACHE; tp4_weights points to it
     ds41::runtime::Ds41ModelWeights tp4_weights;
     ds41::runtime::Ds41Tp4Runtime tp4_runtime;
     ClusterMesh cluster;

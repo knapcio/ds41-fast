@@ -2352,13 +2352,66 @@ bool Ds41Tp4Runtime::init(
         return rt.prewarm_prefill_cluster_agreed(error);
     };
 
-    if (!init_nvme_offload(err_out) ||
+    if (!start_draft_experts(err_out) ||
+        !init_nvme_offload(err_out) ||
         !init_l20_ckpt(err_out) ||
         !check_cuda(cudaStreamSynchronize(stream_), "Ds41Tp4Runtime::init final sync", err_out)) {
         destroy();
         return false;
     }
     return true;
+}
+
+// The memory of the store exists since the pack was loaded, so the slot budget of the main model already sees it.
+bool Ds41Tp4Runtime::start_draft_experts(std::string* err_out) {
+    auto* const store = weights_ ? weights_->draft_expert_store() : nullptr;
+    if (!store) return true;
+    const auto& dsp = weights_->dspark();
+    ds41::dspark_expert_cache::DsparkExpertWait w{};
+    for (int l = 0; l < ds41::dspark_expert_cache::kLayers; ++l) {
+        const auto& ex = dsp.layers[l].experts;
+        if (!dsp.layers[l].bound || ex.num_experts != ds41::dspark_expert_cache::kExperts) {
+            if (err_out) *err_out = "DS41_TP1_DSPARK_EXPERT_CACHE needs a draft model of 3 layers with 128 experts each";
+            return false;
+        }
+        w.d_weight[0][l] = ex.d_w1_ptrs;
+        w.d_weight[1][l] = ex.d_w3_ptrs;
+        w.d_weight[2][l] = ex.d_w2_ptrs;
+    }
+    // The counters and, behind them, the zeros that take the place of all experts after a fault. stop_draft_experts() frees it.
+    constexpr size_t kZerosAt = 256u;
+    const size_t bytes = kZerosAt + static_cast<size_t>(store->geometry().part_bytes());
+    static_assert(kZerosAt >= ds41::dspark_expert_cache::kStateWords * sizeof(uint64_t));
+    if (!check_cuda(cudaMalloc(&w.d_state, bytes), "draft expert state", err_out)) return false;
+    draft_expert_wait_.d_state = w.d_state;
+    if (!check_cuda(cudaMemset(w.d_state, 0, bytes), "draft expert state", err_out)) return false;
+    w.page = store->page();
+    w.pool = store->pool();
+    w.zero = reinterpret_cast<const uint8_t*>(w.d_state) + kZerosAt;
+    if (!store->start(&tp2_arbiter_)) {
+        if (err_out) *err_out = "the draft experts were stopped before and cannot start again";
+        return false;
+    }
+    draft_expert_wait_ = w;
+    return true;
+}
+
+// The streams are idle, or their state is unknown and `preserve_gpu_bufs` keeps all memory.
+void Ds41Tp4Runtime::stop_draft_experts(bool preserve_gpu_bufs) noexcept {
+    if (draft_expert_wait_.active()) {
+        auto* const store = weights_->draft_expert_store();
+        if (preserve_gpu_bufs) store->abort(/*keep_memory=*/true);
+        store->stop();
+        const auto s = store->stats();
+        std::fprintf(stderr, "[ds41_dspark] rank=%d draft experts: %d of %d in memory, %llu read from NVMe in %llu waits, "
+                             "%.2f ms per wait, longest %.2f ms\n",
+                     weights_->rank(), store->slots(), ds41::dspark_expert_cache::kAllExperts,
+                     static_cast<unsigned long long>(s.experts), static_cast<unsigned long long>(s.requests),
+                     s.requests ? static_cast<double>(s.busy_ns) / 1e6 / static_cast<double>(s.requests) : 0.0,
+                     static_cast<double>(s.worst_ns) / 1e6);
+    }
+    if (draft_expert_wait_.d_state && !preserve_gpu_bufs) (void)cudaFree(draft_expert_wait_.d_state);
+    draft_expert_wait_ = {};
 }
 
 bool Ds41Tp4Runtime::init_tp2_display_carveout(int cuda_device) noexcept {
@@ -3199,7 +3252,10 @@ void Ds41Tp4Runtime::release_tp2_ring_borrows(bool preserve_gpu_bufs) noexcept {
     for (cudaStream_t s : {stream_, s_aux_, s_promo_, s_mhc_, s_early_, s_w2_, comm_stream_, s_ckpt_}) {
         if (drained && s != nullptr) drained = cudaStreamSynchronize(s) == cudaSuccess;
     }
-    if (!drained) tp2_proxy_.abort_on_fault(ds41::tp2::NvmeFaultCode::Aborted);
+    if (!drained) {
+        tp2_proxy_.abort_on_fault(ds41::tp2::NvmeFaultCode::Aborted);
+        if (draft_expert_wait_.active()) weights_->draft_expert_store()->abort(preserve_gpu_bufs);
+    }
     tp2_proxy_.stop_and_detach_ring();
     comm_.ring_fault_host = nullptr;
 }
@@ -4155,6 +4211,7 @@ void Ds41Tp4Runtime::destroy() {
     // On clean teardown, let stream sync finish before destroy_nvme_offload() stops & joins proxy.
     if (already_quarantined || nvme_offload_is_faulted()) {
         tp2_proxy_.abort_on_fault(ds41::tp2::NvmeFaultCode::Aborted);
+        if (draft_expert_wait_.active()) weights_->draft_expert_store()->abort(already_quarantined);
     }
     if (!already_quarantined) reset_w2_l2_pin_limit();
     const bool vmm_on = kv_pool_.vmm_enabled();
@@ -4181,6 +4238,7 @@ void Ds41Tp4Runtime::destroy() {
     }
     bool preserve_gpu_bufs = teardown_quarantined_;
     destroy_nvme_offload(preserve_gpu_bufs);
+    stop_draft_experts(preserve_gpu_bufs);
     async_ckpt_fsm_ = ds41::sync_opt::AsyncCkptFsm{};
     async_ckpt_layout_ = ds41::sync_opt::AsyncCkptLayout{};
     async_ckpt_dst_ = nullptr;

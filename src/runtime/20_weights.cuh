@@ -56,6 +56,7 @@ void Ds41ModelWeights::release() {
     }
     embed_w_ = DenseTensorView{};
     embed_cache_ = nullptr;
+    draft_experts_ = nullptr;
     final_norm_w_ = DenseTensorView{};
     head_w_ = DenseTensorView{};
     cert_int8_head_ = CertInt8HeadView{};
@@ -655,7 +656,8 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
     const std::string& prefix,
     int num_experts,
     Mxfp4ExpertTable& out,
-    std::string* err_out
+    std::string* err_out,
+    int draft_layer
 ) {
     if (num_experts <= 0) {
         if (err_out) *err_out = "Invalid num_experts for prefix " + prefix;
@@ -664,6 +666,13 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
     std::vector<const uint8_t*> h_w1(num_experts), h_w3(num_experts), h_w2(num_experts);
     std::vector<const uint8_t*> h_s1(num_experts), h_s3(num_experts), h_s2(num_experts);
     std::vector<const uint32_t*> h_o1(num_experts, nullptr), h_o3(num_experts, nullptr), h_o2(num_experts, nullptr);
+
+    // Weights that the loader gave to the store have an address only while they are in a slot. Everything else about them
+    // is checked as usual, with the start of the pool in place of the address.
+    const auto* const store = draft_layer >= 0 ? draft_experts_ : nullptr;
+    const auto weight_at = [&](const ds41::pack::TensorEntry* te, int e, int part) {
+        return store ? store->resident(draft_layer, e, part) : loader.tensor_data(te);
+    };
 
     int inter_rank = 0;
     int hidden_dim = 0;
@@ -689,9 +698,9 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
             inter_rank = static_cast<int>(ew1->shape[0]);
             hidden_dim = static_cast<int>(ew1->shape[1]) * 2;
         }
-        h_w1[e] = loader.tensor_data(ew1);
-        h_w3[e] = loader.tensor_data(ew3);
-        h_w2[e] = loader.tensor_data(ew2);
+        h_w1[e] = weight_at(ew1, e, 0);
+        h_w3[e] = weight_at(ew3, e, 1);
+        h_w2[e] = weight_at(ew2, e, 2);
         h_s1[e] = loader.tensor_data(es1);
         h_s3[e] = loader.tensor_data(es3);
         h_s2[e] = loader.tensor_data(es2);
@@ -711,9 +720,9 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
             }
             return d;
         };
-        const auto d_w1 = mk_desc(ew1, h_w1[e]);
-        const auto d_w3 = mk_desc(ew3, h_w3[e]);
-        const auto d_w2 = mk_desc(ew2, h_w2[e]);
+        const auto d_w1 = mk_desc(ew1, store ? store->pool() : h_w1[e]);
+        const auto d_w3 = mk_desc(ew3, store ? store->pool() : h_w3[e]);
+        const auto d_w2 = mk_desc(ew2, store ? store->pool() : h_w2[e]);
         const auto d_s1 = mk_desc(es1, h_s1[e]);
         const auto d_s3 = mk_desc(es3, h_s3[e]);
         const auto d_s2 = mk_desc(es2, h_s2[e]);
@@ -806,6 +815,8 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
         (!any_hyb_1 || out.d_s1_offs != nullptr) &&
         (!any_hyb_3 || out.d_s3_offs != nullptr) &&
         (!any_hyb_2 || out.d_s2_offs != nullptr);
+
+    if (store) return true; // the descriptors below hold fixed addresses, and only the prefill of main layers uses them
 
     // Pass 18C: Pre-encode per-expert Blackwell sm_121a TMA 2D descriptors (zero weight copy!).
     (void)ds41::prefill_moe_tma::build_expert_tma_tables(
@@ -998,7 +1009,7 @@ bool Ds41ModelWeights::bind_dspark_from_pack(
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
-        if (!bind_experts_with_prefix(loader, fp + "experts.", e_mtp, dw.experts, err_out)) {
+        if (!bind_experts_with_prefix(loader, fp + "experts.", e_mtp, dw.experts, err_out, m)) {
             dspark_ = Ds41DsparkWeights{};
             return false;
         }
@@ -1046,10 +1057,12 @@ bool Ds41ModelWeights::bind_from_pack(
     int world_size,
     bool require_all_40,
     std::string* err_out,
-    const std::string& experts_bin_path
+    const std::string& experts_bin_path,
+    ds41::dspark_expert_cache::DsparkExpertStore* draft_experts
 ) {
     const std::string preset_expb = tp2_experts_bin_path_;
     release();
+    draft_experts_ = draft_experts;
     if (!ds41::tp::valid_rank(rank, world_size)) {
         if (err_out) *err_out = "Invalid TP rank/world_size configuration";
         return false;

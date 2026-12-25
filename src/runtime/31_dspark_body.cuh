@@ -576,7 +576,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     d_moe_act_fp8_, d_moe_act_sc_,
                     d_sub_out_,
                     M_cur, E_mtp, I_rank, H, sm_count_,
-                    use_pdl, stream_, w2_dmr_sink);
+                    use_pdl, stream_, w2_dmr_sink, draft_expert_wait(mtp_idx));
                 if (!check_cuda(m3_err, "run_dspark_moe_p15d_m3", err_out)) return false;
             } else if (use_z2b_sh2) {
                 // Pass 27C: 0-ULP Z2B-MXFP8 DSpark `shared_w2` (no edits needed to ds41_dspark_body_opt.cuh!)
@@ -621,7 +621,10 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                         d_router_raw_, d_router_eids_, d_router_rw_,
                         d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_,
                         d_pair_slot_, d_num_active_, d_moe_work_ctr_, M_cur, E_mtp, H, stream_),
-                        "launch dspark z2b router", err_out)) return false;
+                        "launch dspark z2b router", err_out) ||
+                    !check_cuda(ds41::dspark_expert_cache::launch_dspark_expert_wait(
+                        draft_expert_wait(mtp_idx), d_active_exp_, d_num_active_, false, stream_),
+                        "launch dspark z2b expert wait", err_out)) return false;
                 ds41::dspark_body_opt::launch_dspark_moe_w1w3(
                     d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_expert_offs_, d_active_exp_,
                     lw.experts.d_w1_ptrs, lw.experts.d_s1_ptrs, lw.experts.d_s1_offs,
@@ -666,7 +669,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     overlap_sh ? ev_moe_in_ready_ : nullptr,
                     overlap_sh ? ev_shared_done_ : nullptr,
                     sh_fp4,
-                    w2_dmr_sink);
+                    w2_dmr_sink, draft_expert_wait(mtp_idx));
                 if (!check_cuda(moe_err, "launch_dspark_moe_sublayer_fast", err_out)) return false;
             }
             if (!check_cuda(cudaGetLastError(), "run_dspark_moe_p15d", err_out)) return false;
