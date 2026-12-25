@@ -199,15 +199,65 @@ bool Ds41Tp4Runtime::tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillC
 }
 
 // Both sides of DS41_TP2_PREFILL_TMA give the same bits, so ranks and chunks may differ.
-bool Ds41Tp4Runtime::tp2_wave_tma_ok(const Tp2PrefillChunk& c) const noexcept {
+// `rows` > 0: the launches have so many rows, those of this chunk and of others.
+bool Ds41Tp4Runtime::tp2_wave_tma_ok(const Tp2PrefillChunk& c, int rows) const noexcept {
     namespace p24d = ds41::prefill_w1w3_p24d;
     const int I = nvme_spec().inter_per_rank, min_rows = ds41::tp2_prefill_tma::env_min_rows(I);
+    const int M = rows > 0 ? rows : c.M;
     // Without a shared expert P24A stores slot 0 as it is, the scalar kernel adds it to +0.
-    return tp2_pf_tma_ready_ && c.shared != nullptr && c.M <= cfg_.max_batch_tokens && p24d::env_w1w3_p43a() &&
-           p24d::use_p43a(c.M, kHiddenSize, I, p24d::env_p24d_mtile_reuse(), p24d::env_w1w3_p24d_grp(), -1, min_rows) &&
-           p24d::can_use_w1w3_p24d(c.M, kHiddenSize, I, true, false, p24d::env_w1w3_p24d_mode() == 0 ? 0 : 1,
+    return tp2_pf_tma_ready_ && c.shared != nullptr && M <= cfg_.max_batch_tokens && p24d::env_w1w3_p43a() &&
+           p24d::use_p43a(M, kHiddenSize, I, p24d::env_p24d_mtile_reuse(), p24d::env_w1w3_p24d_grp(), -1, min_rows) &&
+           p24d::can_use_w1w3_p24d(M, kHiddenSize, I, true, false, p24d::env_w1w3_p24d_mode() == 0 ? 0 : 1,
                                    reinterpret_cast<uintptr_t>(c.act_fp8), reinterpret_cast<uintptr_t>(c.act_scale),
                                    d_p16a_work_items_ != nullptr && d_p16a_num_work_ != nullptr, p16a_work_cap_);
+}
+
+// Whether the chunks of a sweep may share the launches: the tensor-core kernels take the rows of all of them together.
+bool Ds41Tp4Runtime::tp2_can_join(const Tp2PrefillChunk* chunks, int n_chunks, int rows) const noexcept {
+    if (!tp2_join_on_ || n_chunks < 2) return false;
+    const int most = std::min(ds41::tp2_prefill_tma::kJoinRows, cfg_.max_batch_tokens);
+    return std::all_of(chunks, chunks + n_chunks, [&](const Tp2PrefillChunk& c) {
+        return c.M <= most && tp2_wave_tma_ok(c, std::min(rows, cfg_.max_batch_tokens));
+    });
+}
+
+// Builds the joined CSR of the chunks in tp2_join_ and in its buffers. tp2_join_.joined stays null if an expert has too
+// many rows for one launch. `stream_` has been idle since the last sweep, so the pinned table is free.
+bool Ds41Tp4Runtime::tp2_join_chunks(const Tp2PrefillChunk* chunks, int n_chunks, int rows,
+                                     const std::function<bool(int)>& bind_csr, std::string* err_out) {
+    namespace tma = ds41::tp2_prefill_tma;
+    static_assert(kNumRoutedExperts == tma::kExperts && sizeof(tma::JoinFirst) == sizeof(int32_t) * tma::kExperts * tma::kJoinMaxChunks);
+    constexpr size_t kOffs = kNumRoutedExperts, kFirst = 2u * kNumRoutedExperts + 1u;
+    tma::JoinFirst first{};
+    tp2_join_.joined = nullptr;
+    if (!tma::plan_join(chunks, n_chunks, tp2_wave_pair_cap(), tp2_join_, first)) return true;
+    std::copy_n(tp2_join_.active_exp.data(), kNumRoutedExperts, h_tp2_join_tab_);
+    std::copy_n(tp2_join_.expert_offs.data(), kNumRoutedExperts + 1, h_tp2_join_tab_ + kOffs);
+    std::memcpy(h_tp2_join_tab_ + kFirst, first.data(), sizeof(first));
+    if (!check_cuda(cudaMemcpyAsync(d_tp2_join_tab_, h_tp2_join_tab_, kFirst * sizeof(int32_t) + sizeof(first),
+                                    cudaMemcpyHostToDevice, stream_), "tp2 join tables", err_out)) {
+        return false;
+    }
+    tp2_join_rows_ = {};
+    for (int s = 0; s < n_chunks; ++s) {
+        const Tp2PrefillChunk& c = chunks[s];
+        const auto at = static_cast<size_t>(s);
+        tp2_join_rows_.act[at]    = c.act_fp8;
+        tp2_join_rows_.scale[at]  = c.act_scale;
+        tp2_join_rows_.shared[at] = c.shared;
+        tp2_join_rows_.out[at]    = c.out;
+        tp2_join_rows_.ticket[at] = d_tp2_pf_ticket_ + tp2_ticket_words(c.first_row);
+        if (c.n_act == 0) continue;
+        if (!bind_csr(s)) return false;
+        rt_tp2_join_csr_kernel<<<sm_count_, 512, 0, stream_>>>(
+            d_expert_offs_, d_expert_rows_, d_pair_rw_, d_pair_slot_, c.n_act, c.expert_offs[static_cast<size_t>(c.n_act)], s,
+            d_tp2_join_tab_ + kFirst + at * kNumRoutedExperts, d_tp2_join_expert_rows_, d_tp2_join_pair_rw_, d_tp2_join_pair_slot_);
+        if (!check_cuda(cudaGetLastError(), "tp2 join csr", err_out)) return false;
+    }
+    tp2_join_.shared = chunks[0].shared;
+    tp2_join_.M      = std::min(rows, ds41::prefill_w1w3_p24d::kP43aMaxM);
+    tp2_join_.joined = &tp2_join_rows_;
+    return true;
 }
 
 // Uploads the tables of one wave. The event of the bank covers the last use of its pinned tables.
@@ -224,8 +274,8 @@ bool Ds41Tp4Runtime::tp2_bind_wave(const uint8_t* const* slot_bases, int bank, b
         }
     }
     if (tma) {
-        if (!ds41::tp2_prefill_tma::fill_wave_table(slot_bases, tp2_pf_slot_index_, tp2_pf_slot_maps_,
-                                                    h_tp2_pf_tma_[bank])) {
+        if (!ds41::tp2_prefill_tma::fill_wave_table(slot_bases, tp2_pf_slot_index_,
+                                                    tp2_pf_pipe_ ? tp2_pf_pipe_maps_ : tp2_pf_slot_maps_, h_tp2_pf_tma_[bank])) {
             poison_nvme_offload();
             int bad = -1;
             for (int e = 0; e < kNumRoutedExperts && bad < 0; ++e) {
@@ -245,16 +295,16 @@ bool Ds41Tp4Runtime::tp2_bind_wave(const uint8_t* const* slot_bases, int bank, b
     return true;
 }
 
-// The experts [ei_begin, ei_begin + ei_count) of one chunk: W1/W3, then W2 into the output if `with_w2`.
-// `only`: no other wave of this chunk exists.
+// The experts [ei_begin, ei_begin + ei_count) of one chunk, or of the joined chunks: W1/W3, then W2 into the output if
+// `with_w2`. `s` counts the launches of the wave. `only`: no other wave of this chunk exists.
 bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_begin, int ei_count, int bank,
                                      bool cold, bool only, bool with_w2, std::string* err_out) {
     const int I_rank = nvme_spec().inter_per_rank;
-    int32_t* const h_num = h_tp2_pf_num_sub_ + kTp2MaxPrefillChunks * bank + s;
+    int32_t* const h_num = h_tp2_pf_num_sub_ + kTp2MaxWaveLaunches * bank + s;
     int32_t* const d_num = d_tp2_pf_num_sub_ + bank;
     uint32_t* const ctrs = d_tp2_work_ctrs_ + 4 * (1 + bank);
-    const int32_t* const offs = d_expert_offs_ + ei_begin;
-    const int32_t* const act  = d_active_exp_ + ei_begin;
+    const int32_t* const offs = (c.joined ? d_tp2_join_tab_ + kNumRoutedExperts : d_expert_offs_) + ei_begin;
+    const int32_t* const act  = (c.joined ? d_tp2_join_tab_ : d_active_exp_) + ei_begin;
     *h_num = ei_count;
     if (!check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2 wave work_ctrs", err_out) ||
         !check_cuda(cudaMemcpyAsync(d_num, h_num, sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
@@ -262,7 +312,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
         return false;
     }
 
-    if (!tp2_wave_tma_ok(c)) {
+    if (!c.joined && !tp2_wave_tma_ok(c)) {
         const uint8_t** const slots = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(bank) * kNumRoutedExperts;
         return check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
                               c.act_fp8, c.act_scale, d_expert_rows_, d_pair_rw_, offs, act, /*d_ei_map=*/nullptr,
@@ -288,15 +338,16 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.out         = c.out;
     w.M           = c.M;
     w.inter       = I_rank;
-    w.expert_rows = d_expert_rows_;
-    w.pair_rw     = d_pair_rw_;
-    w.pair_slot   = d_pair_slot_;
+    w.expert_rows = c.joined ? d_tp2_join_expert_rows_ : d_expert_rows_;
+    w.pair_rw     = c.joined ? d_tp2_join_pair_rw_ : d_pair_rw_;
+    w.pair_slot   = c.joined ? d_tp2_join_pair_slot_ : d_pair_slot_;
     w.expert_offs = offs;
     w.active_exp  = act;
     w.num_active  = d_num;
     w.experts     = ei_count;
     w.pairs       = c.expert_offs[static_cast<size_t>(ei_begin + ei_count)] - c.expert_offs[static_cast<size_t>(ei_begin)];
     w.only        = only;
+    w.pipe        = tp2_pf_pipe_;
     w.table       = d_tp2_pf_tma_ + bank;
     w.tile_ei     = d_moe_tile_ei_;
     w.tile_moff   = d_moe_tile_moff_;
@@ -304,18 +355,24 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.work_items  = d_p16a_work_items_;
     w.num_work    = d_p16a_num_work_;
     w.work_cap    = p16a_work_cap_;
-    w.inter_fp8   = d_moe_act_fp8_;
-    w.inter_scale = d_moe_act_sc_;
+    // The kernels index the activations by pair. All pairs of one chunk have room, of the joined ones those of a launch.
+    const size_t skip = c.joined ? static_cast<size_t>(c.expert_offs[static_cast<size_t>(ei_begin)]) * static_cast<size_t>(I_rank) : 0u;
+    w.inter_fp8   = d_moe_act_fp8_ - skip;
+    w.inter_scale = d_moe_act_sc_ - skip / 32u;
+    w.joined      = c.joined;
     w.band        = d_moe_out_band_;
     w.ticket      = d_tp2_pf_ticket_ + tp2_ticket_words(c.first_row);
     w.w2_ctr      = ctrs;
     w.sm_count    = sm_count_;
+    w.one_fence   = tp2_w2_one_fence_;
     return check_cuda(with_w2 ? launch_tp2_prefill_wave_tma(w, stream_) : launch_tp2_wave_w1w3(w, stream_), "tp2 wave tma", err_out);
 }
 
-// DS41_TP2_PREFILL_SEED keeps the cold experts that the prompt uses most. Smaller batches say little about it.
+// DS41_TP2_PREFILL_SEED keeps the cold experts that the prompt uses most. DS41_TP2_PREFILL_SEED_ROWS sets how long the
+// prompt has to be. A wide decode step takes the same path and never keeps any below kPrefillSeedMinRows.
 bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
-    return tp2_prefill_seed_max_ > 0u && rows >= ds41::tp2_wave_lm::kPrefillSeedMinRows;
+    return tp2_prefill_seed_max_ > 0u && (rows >= ds41::tp2_wave_lm::kPrefillSeedMinRows ||
+                                          (forward_is_prefill_ && rows >= tp2_prefill_seed_rows_));
 }
 
 // Makes a planned expert resident, from the slot `src` that a wave has just used. Runs behind the compute of that wave
@@ -501,7 +558,8 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
 // Counts on the GPU which experts `layer` will probably use: its router on `d_x`, the input of the experts one layer
 // before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR. Several
 // chunks that share the next sweep call this one after the other, and their counts add up.
-bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out) {
+bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows,
+                                             const __nv_bfloat16* d_norm, const float* d_inv_rms, std::string* err_out) {
     namespace wl = ds41::tp2_wave_lm;
     if (tp2_guess_layer_ != layer) tp2_guess_chunks_ = 0;
     tp2_guess_layer_ = layer;
@@ -510,11 +568,21 @@ bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x
         return true;
     }
     const LayerWeights& w = weights_->layer(layer);
-    if (w.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16) return true;
+    if (w.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16 ||
+        (d_norm != nullptr && (reinterpret_cast<uintptr_t>(w.ffn_gate_weight.data) & 15u) != 0u)) {
+        return true;
+    }
     int at = 0;
     for (const auto& s : wl::guess_slices(rows)) {
         if (s.rows == 0) continue;
         float* const raw = d_router_raw_ + static_cast<size_t>(at) * kNumRoutedExperts;
+        if (d_norm != nullptr) {
+            ds41::prefill_attn_opt::launch_ffn_router_p43b(
+                d_x + static_cast<size_t>(s.first) * kHiddenSize, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
+                raw, s.rows, {d_norm, d_inv_rms + s.first, nullptr, nullptr, nullptr, 0}, stream_);
+            at += s.rows;
+            continue;
+        }
         if (!check_cuda(launch_linear_dense<false, 2>(d_x + static_cast<size_t>(s.first) * kHiddenSize,
                                                       w.ffn_gate_weight.data, w.ffn_gate_weight.dtype, raw, s.rows,
                                                       kNumRoutedExperts, kHiddenSize, 1.0f, nullptr, stream_),
@@ -574,8 +642,12 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     std::array<bool, kNumRoutedExperts> active{};
     bool any_tma = false, any_scalar = false;
     int rows = 0;
+    tp2_pf_pipe_ = true; // one table serves all chunks
     for (int s = 0; s < n_chunks; ++s) {
         Tp2PrefillChunk& c = chunks[s];
+        tp2_pf_pipe_ = tp2_pf_pipe_ && c.M >= ds41::tp2_prefill_tma::pipe_min_rows(nvme_spec().inter_per_rank) &&
+            ds41::prefill_w1w3_p24d::use_w1w3_pipe(c.M, true, false, w1w3_pipe_ready_, !tp2_pf_pipe_maps_.empty(),
+                                                   p16a_work_cap_, sm_count_, nvme_spec().inter_per_rank);
         if (c.M <= 0 || c.M > tp2_sweep_max_rows() - rows) return fail("TP=2 wave sweep: too many rows");
         c.first_row = rows;
         rows += c.M;
@@ -590,6 +662,16 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     }
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");
+    // A single wave of resident experts adds up in the L2 cache instead, one chunk after the other.
+    const bool try_join = !plan.all_hot && tp2_can_join(chunks, n_chunks, rows);
+    if (try_join && !tp2_join_chunks(chunks, n_chunks, rows, bind_csr, err_out)) return false;
+    const bool joined = try_join && tp2_join_.joined != nullptr;
+    if (joined && one_w2) return fail("TP=2 wave sweep: no single W2 pass over joined chunks");
+    if (joined) {
+        any_tma      = true;
+        any_scalar   = false;
+        tp2_pf_pipe_ = false; // reads the rows of one chunk only. The wave tables below take the maps of P43A.
+    }
     tp2_trace('C', layer, static_cast<int>(plan.waves.size()), rows, plan.total_active_cold, false);
     if (tp2_wave_trace_) {
         std::string& t = tp2_wave_trace_->text;
@@ -606,6 +688,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         for (int e = 0; e < kNumRoutedExperts; ++e) t += (e ? "," : "") + std::to_string(pairs[static_cast<size_t>(e)]);
         t += "]}\n";
     }
+    if (forward_is_prefill_) tp2_idle_.note_prompt(static_cast<uint32_t>(layer), active.data(), rows);
     std::vector<ds41::tp2::PrefillAdmitEntry> seeds;
     if (tp2_seeds_from(rows)) {
         const auto l = static_cast<uint32_t>(layer);
@@ -667,11 +750,20 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             }
             if (!tp2_bind_wave(tables.slot_bases.data(), bank, any_tma, any_scalar, err_out)) return false;
         }
-        for (int s = 0; s < n_chunks; ++s) {
+        const bool cold_wave = !wave.active_cold_eids.empty();
+        if (joined) {
+            const auto part = wl::find_wave_csr_slice(tp2_join_.active_exp.data(), tp2_join_.n_act, wave.e_lo, wave.e_hi);
+            for (int at = part.ei_begin, end = at + part.ei_count, k = 0; at < end; ++k) {
+                const int n = ds41::tp2_prefill_tma::join_experts(tp2_join_.expert_offs.data(), at, end, tp2_wave_pair_cap());
+                if (!tp2_launch_wave(tp2_join_, k, at, n, bank, cold_wave, /*only=*/false, /*with_w2=*/true, err_out)) return false;
+                at += n;
+            }
+        }
+        for (int s = 0; !joined && s < n_chunks; ++s) {
             const auto part = wl::find_wave_csr_slice(chunks[s].active_exp.data(), chunks[s].n_act, wave.e_lo, wave.e_hi);
             if (part.ei_count == 0) continue;
             if (bind_csr && !bind_csr(s)) return false;
-            if (!tp2_launch_wave(chunks[s], s, part.ei_begin, part.ei_count, bank, !wave.active_cold_eids.empty(),
+            if (!tp2_launch_wave(chunks[s], s, part.ei_begin, part.ei_count, bank, cold_wave,
                                  only, /*with_w2=*/!one_w2, err_out)) {
                 return false;
             }
@@ -744,7 +836,9 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             tp2_wave_trace_->text += "{\"k\":\"T\",\"L\":" + std::to_string(layer) + ",\"read\":" + std::to_string(t.read) +
                 ",\"guessed\":" + std::to_string(t.guessed) + ",\"used\":" + std::to_string(t.guess_used) +
                 ",\"dropped\":" + std::to_string(t.dropped) + ",\"evicted\":" + std::to_string(t.evicted) +
-                ",\"wait_ms\":" + std::to_string(static_cast<double>(t.wait_ns) * 1e-6) + "}\n";
+                ",\"wait_ms\":" + std::to_string(static_cast<double>(t.wait_ns) * 1e-6) +
+                ",\"busy_ms\":" + std::to_string(static_cast<double>(t.busy_ns) * 1e-6) +
+                ",\"full_ms\":" + std::to_string(static_cast<double>(t.full_ns) * 1e-6) + "}\n";
         }
         if (test_fault == wl::TestReadFault::Unused) {
             uint16_t e = 0u;
@@ -838,6 +932,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     }
     const auto raw = nvme_spec().blob_offsets();
     if (init_tp2_wave_w2(I) != cudaSuccess) return off("the W2 wave kernels have no shared memory");
+    tp2_w2_one_fence_ = ds41::prefill_p24a::env_w2_one_fence();
     tma::SlotIndex& index = tp2_pf_slot_index_;
     index.clear(raw);
     bool ok = true;
@@ -863,25 +958,41 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     for (const auto& slab : tp2_prefill_bank_slabs_) add(slab);
     if (!ok) return off("the expert slabs overlap or are misaligned");
 
-    tp2_pf_slot_maps_.assign(2u * static_cast<size_t>(index.size()), tma::TensorMapBytes{});
-    ok = ok && index.for_each([&](int32_t i, const uint8_t* slot) {
-        const auto encode = [&](size_t at, size_t off) {
-            CUtensorMap map{};
-            if (!encode_tma_2d_u8_raw(map, slot + off, kHiddenSize / 2, I, kHiddenSize / 2, 64u, tma::kW1w3Rows,
-                                      CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
-                return false;
-            }
-            std::memcpy(tp2_pf_slot_maps_[at].bytes, &map, sizeof(map));
-            return true;
-        };
-        const size_t at = 2u * static_cast<size_t>(i);
-        return encode(at, raw.off_w1) && encode(at + 1u, raw.off_w3);
-    });
-    if (!ok) return off("a tensor map could not be encoded");
+    const auto encode_all = [&](std::vector<tma::TensorMapBytes>& maps, uint32_t box_bytes, auto swizzle) {
+        maps.assign(2u * static_cast<size_t>(index.size()), tma::TensorMapBytes{});
+        return index.for_each([&](int32_t i, const uint8_t* slot) {
+            const auto encode = [&](size_t at, size_t off) {
+                CUtensorMap map{};
+                if (!encode_tma_2d_u8_raw(map, slot + off, kHiddenSize / 2, I, kHiddenSize / 2, box_bytes, tma::kW1w3Rows,
+                                          swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
+                    return false;
+                }
+                std::memcpy(maps[at].bytes, &map, sizeof(map));
+                return true;
+            };
+            const size_t at = 2u * static_cast<size_t>(i);
+            return encode(at, raw.off_w1) && encode(at + 1u, raw.off_w3);
+        });
+    };
+    if (!encode_all(tp2_pf_slot_maps_, 64u, CU_TENSOR_MAP_SWIZZLE_64B)) return off("a tensor map could not be encoded");
+    if (tma::env_pipe(I) && (!w1w3_pipe_ready_ || !encode_all(tp2_pf_pipe_maps_, 32u, CU_TENSOR_MAP_SWIZZLE_32B))) {
+        tp2_pf_pipe_maps_.clear();
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_TP2_PREFILL_PIPE=1: not active, needs DS41_PREFILL_W1W3_PIPE=1 and its kernel\n",
+                     weights_->rank());
+    }
     tp2_min_residents_ = static_cast<int>(*std::min_element(caps.begin(), caps.end()));
     const size_t ticket_bytes = tp2_ticket_words(tp2_sweep_max_rows()) * sizeof(uint32_t);
     ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_pf_tma_), 2u * sizeof(tma::WaveTable), cudaHostAllocDefault) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_tma_), 2u * sizeof(tma::WaveTable)) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_ticket_), ticket_bytes) == cudaSuccess;
+    if (ok && tma::join_from_env(weights_->world_size())) {
+        const size_t pairs = static_cast<size_t>(tp2_sweep_max_rows()) * kTopK, tab = tma::kJoinTabWords * sizeof(int32_t);
+        ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_join_tab_), tab, cudaHostAllocDefault) == cudaSuccess &&
+             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_tab_), tab) == cudaSuccess &&
+             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_expert_rows_), pairs * sizeof(int32_t)) == cudaSuccess &&
+             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_rw_), pairs * sizeof(float)) == cudaSuccess &&
+             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_slot_), pairs) == cudaSuccess;
+        tp2_join_on_ = ok;
+    }
     return ok || off("its tables could not be allocated");
 }

@@ -284,9 +284,10 @@ enum class NvmeFaultCode : uint32_t {
     Aborted          = 12u,
 };
 
-// Bounded 30 s flushSq() backoff loop for EAGAIN/EBUSY transient submission stalls
+// Bounded 30 s flushSq() backoff loop for EAGAIN/EBUSY/EINTR transient submission stalls
 // (Credits: MiaAI-Lab 0048/0113, Ash Hart / TensorFold `espa_expert_stream`).
-// `submit_once(remaining, out_errno)` returns > 0 (SQEs consumed), 0 (stall), or < 0 with `out_errno`.
+// `submit_once(remaining, out_errno)` returns > 0 (SQEs consumed), 0 (the kernel sees no entry: a fault), or < 0 with
+// `out_errno`.
 template <typename SubmitOnceFn>
 inline bool flush_sq_bounded(
     uint32_t count,
@@ -315,10 +316,7 @@ inline bool flush_sq_bounded(
             retry_iter     = 0u;
             continue;
         }
-        if (rc < 0 && err == EINTR) {
-            continue;
-        }
-        if (rc < 0 && (err == EAGAIN || err == EBUSY)) {
+        if (rc < 0 && (err == EAGAIN || err == EBUSY || err == EINTR)) {
             if (steady_now_ns() >= deadline_ns) {
                 out_fault = NvmeFaultCode::Timeout;
                 return false;
@@ -497,6 +495,9 @@ public:
     void exit_prefill() noexcept {
         dec_saturating(prefill_active_);
     }
+    // The layer whose experts the prefill stream reads for the GPU, -1 before the first one.
+    void set_prefill_layer(int layer) noexcept { prefill_layer_.store(layer, std::memory_order_release); }
+    int  prefill_layer() const noexcept { return prefill_layer_.load(std::memory_order_acquire); }
 
     void enter_engram_critical() noexcept {
         engram_critical_.fetch_add(1u, std::memory_order_acq_rel);
@@ -874,6 +875,7 @@ private:
     std::atomic<uint32_t> expert_demand_active_{0u};
     std::atomic<uint32_t> p0_waiting_{0u};
     std::atomic<uint32_t> prefill_active_{0u};
+    std::atomic<int>      prefill_layer_{-1};
     std::atomic<uint32_t> decode_active_{0u};
     std::atomic<uint32_t> engram_critical_{0u};
     std::atomic<uint32_t> kv_write_qd_{0u};
@@ -1150,6 +1152,17 @@ public:
         std::vector<UringCqe>& out_cqes,
         NvmeFaultCode& out_fault
     ) = 0;
+
+    // The same with the end of the wait (steady_now_ns()) from the caller, for a read that waits more than once.
+    virtual bool wait_cqes_until(
+        uint64_t /*deadline_ns*/,
+        uint32_t want_count,
+        bool use_decode_spin,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) {
+        return wait_cqes(want_count, use_decode_spin, out_cqes, out_fault);
+    }
 
     // Non-blocking poll (0 syscalls on Linux) reaping any ready CQEs up to `max_count`.
     virtual bool poll_cqes(
@@ -1484,6 +1497,13 @@ inline bool resolve_read_ahead_tail(const char* env) noexcept {
     return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
+// DS41_OFFLOAD_READ_WINDOW=1, opt-in: a demand read that does not fit under the 96 MiB ceiling (six experts at W=1,
+// twelve at W=2) keeps the drive full: the next request goes out as soon as an earlier one has landed. Without it, such
+// a read waits for the read-ahead chunks, reads all W13, waits until the drive is empty, and then reads W2.
+inline bool resolve_read_window(const char* env) noexcept {
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
 struct Tp2NvmeEngineConfig {
     UringBackendConfig backend_cfg{};
     StripePolicy       stripe_policy              = resolve_stripe_policy_env(StripePolicy::LargeRole);
@@ -1498,12 +1518,14 @@ struct Tp2NvmeEngineConfig {
     uint32_t           read_ahead_chunk_bytes     = kReadAheadChunkBytes;
     uint32_t           read_ahead_chunks          = kReadAheadMaxChunks; // up to kReadAheadLane
     bool               read_ahead_budget          = true;
+    bool               read_window                = resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"));
 };
 
 struct Tp2NvmeEngineStats {
     uint64_t sync_batches              = 0ULL;
     uint64_t role_major_batches        = 0ULL;
     uint64_t combined_role_major_batches = 0ULL;
+    uint64_t windowed_role_major_batches = 0ULL; // of the combined ones: did not go out in one piece
     uint64_t w13_phases_done           = 0ULL;
     uint64_t w2_phases_done            = 0ULL;
     uint64_t async_batches             = 0ULL;
@@ -1845,7 +1867,8 @@ public:
         // When all W13 + W2 SQEs fit in ring_entries AND total_bytes <= 96 MiB blk-mq ceiling
         // (holds for decode batches of <= 10 experts at 9 MiB, <= 5 at 18 MiB), submit W13 (gen_w13) AND W2 (gen_w2)
         // in ONE io_uring_enter and fire on_w13_ready() the microsecond W13 finishes while W2
-        // is ALREADY in flight on NVMe! Falls back cleanly to 2-phase waves if larger.
+        // is ALREADY in flight on NVMe! A larger one goes through the same pipeline in a sliding window
+        // (`read_window`), or falls back cleanly to 2-phase waves.
         const uint32_t qd          = backend_->ring_entries();
         const uint32_t gen_w13     = alloc_generation_locked();
         const uint32_t gen_w2      = alloc_generation_locked();
@@ -1866,14 +1889,15 @@ public:
         const uint32_t combined_real = w13_real + w2_real;
 
         // Also with nothing left to read: chunks that are still landing then finish the read.
-        const bool combined = combined_real <= qd && total_bytes <= kBlkMqMaxInflightBytes;
+        const bool window   = cfg_.read_window;
+        const bool combined = window || (combined_real <= qd && total_bytes <= kBlkMqMaxInflightBytes);
 
         // The read-ahead chunks stay in flight next to a combined read. A batch that would not fit with them, or that
-        // needs waves of its own, lets them land first.
+        // needs waves of its own, lets them land first. The window counts them instead.
         uint32_t ahead_rem = 0u, ahead_w2_rem = 0u;
         if (!mark_needed_read_ahead_locked(sorted_ops_scratch_, w13_block_bytes, ahead_rem, ahead_w2_rem)) return false;
-        if (!combined || combined_real + read_ahead_inflight_locked() + kIrqModulus > qd ||
-            total_bytes + read_ahead_inflight_bytes_locked() > kBlkMqMaxInflightBytes) {
+        if (!window && (!combined || combined_real + read_ahead_inflight_locked() + kIrqModulus > qd ||
+                        total_bytes + read_ahead_inflight_bytes_locked() > kBlkMqMaxInflightBytes)) {
             if (!reap_read_ahead_locked(/*blocking=*/true) ||
                 !mark_needed_read_ahead_locked(sorted_ops_scratch_, w13_block_bytes, ahead_rem, ahead_w2_rem)) {
                 return false;
@@ -1896,13 +1920,17 @@ public:
                 bool         p0_entered = false;
                 uint64_t     held_bytes = 0ULL;
 
-                void release_w13(uint64_t w13_b) noexcept {
+                void release(uint64_t bytes) noexcept {
                     if (!arb) return;
-                    const uint64_t rel = std::min<uint64_t>(held_bytes, w13_b);
+                    const uint64_t rel = std::min<uint64_t>(held_bytes, bytes);
                     if (rel > 0ULL) {
                         arb->release_bytes(NvmePriority::P0_W13, rel);
                         held_bytes -= rel;
                     }
+                }
+                void release_w13(uint64_t w13_b) noexcept {
+                    if (!arb) return;
+                    release(w13_b);
                     if (p0_entered) {
                         arb->exit_p0_w13();
                         p0_entered = false;
@@ -1925,22 +1953,61 @@ public:
             if (arbiter_) {
                 arbiter_->enter_p0_w13();
                 arb_guard.p0_entered = true;
-                const ArbiterAcquireStatus ast = acquire_arbiter_prio_blocking(NvmePriority::P0_W13, total_bytes);
-                last_arbiter_status_.store(static_cast<uint8_t>(ast), std::memory_order_release);
-                if (ast != ArbiterAcquireStatus::Acquired) {
-                    arb_guard.release_all();
-                    latch_fault_locked(NvmeFaultCode::Timeout);
-                    return false;
-                }
-                arb_guard.held_bytes = total_bytes;
             }
 
             NvmeFaultCode fault = NvmeFaultCode::None;
-            if (!backend_->submit_sqes(wave_scratch_.data(), combined_sqes, fault)) {
-                arb_guard.release_all();
-                latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
-                return false;
-            }
+            uint32_t sent           = 0u; // of `combined_sqes`, in order: W13, W2, pads
+            uint32_t reads_inflight = 0u;
+            uint64_t bytes_inflight = 0ULL;
+            // Sends the next requests: all of them without the window, else as many as fit under the ceiling. The pads go
+            // out with the last read. With reads in flight it never waits for the arbiter: their landing brings it back.
+            const auto send_next = [&]() {
+                uint32_t end   = combined_real;
+                uint64_t bytes = total_bytes;
+                const uint32_t others = read_ahead_inflight_locked();
+                if (window) {
+                    const uint64_t ours = bytes_inflight + read_ahead_inflight_bytes_locked();
+                    const uint64_t used = std::max<uint64_t>(ours, arbiter_ ? arbiter_->total_inflight_bytes() : 0u);
+                    bytes = 0ULL;
+                    for (end = sent; end < combined_real; ++end) {
+                        const uint64_t len = wave_scratch_[end].len;
+                        if (reads_inflight + others + (end - sent) >= qd || used + bytes + len > kBlkMqMaxInflightBytes) break;
+                        bytes += len;
+                    }
+                    if (end == sent && combined_real > 0u) {
+                        if (reads_inflight + others > 0u) return true;
+                        bytes = wave_scratch_[end++].len; // the drive is ours but for the arbiter: wait for it below
+                    }
+                }
+                if (arbiter_) {
+                    ArbiterAcquireStatus ast = ArbiterAcquireStatus::Acquired;
+                    if (reads_inflight == 0u) {
+                        ast = acquire_arbiter_prio_blocking(NvmePriority::P0_W13, bytes);
+                    } else if (!arbiter_->try_acquire_bytes(NvmePriority::P0_W13, bytes)) {
+                        return true; // someone else was faster
+                    }
+                    last_arbiter_status_.store(static_cast<uint8_t>(ast), std::memory_order_release);
+                    if (ast != ArbiterAcquireStatus::Acquired) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::Timeout);
+                        return false;
+                    }
+                    arb_guard.held_bytes += bytes;
+                }
+                const uint32_t reads = end - sent;
+                if (end == combined_real) end = combined_sqes;
+                if (!backend_->submit_sqes(wave_scratch_.data() + sent, end - sent, fault)) {
+                    arb_guard.release_all();
+                    latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+                    return false;
+                }
+                sent = end;
+                reads_inflight += reads;
+                bytes_inflight += bytes;
+                return true;
+            };
+            if (!send_next()) return false;
+            const bool in_pieces = sent < combined_sqes;
 
             uint32_t w13_rem      = w13_real;
             uint32_t w2_rem       = w2_real;
@@ -1953,7 +2020,7 @@ public:
             auto notify_w13 = [&]() {
                 if (w13_notified || w13_rem > 0u || ahead_rem > 0u) return;
                 w13_notified = true;
-                arb_guard.release_w13(w13_bytes);
+                arb_guard.release_w13(in_pieces ? 0ULL : w13_bytes); // in pieces, every read gave its bytes back itself
                 host_to_gpu_dma_fence();
                 ++stats_.w13_phases_done;
                 if (on_w13_ready) on_w13_ready();
@@ -1968,7 +2035,7 @@ public:
             // Lends the read-ahead lane out near the end. Returns true while that lasts: then the loop polls and does
             // not sleep, because the guesses may come at any moment.
             const auto lend_tail = [&]() {
-                if (!on_tail || !w13_notified || w2_rem == 0u || total_bytes - verified_bytes > kReadAheadTailBytes) return false;
+                if (!on_tail || !w13_notified || w2_rem == 0u || sent < combined_sqes || total_bytes - verified_bytes > kReadAheadTailBytes) return false;
                 TailLane lane(*this);
                 on_tail(lane);
                 return true;
@@ -1993,19 +2060,21 @@ public:
                     return false;
                 }
                 if (cqe_scratch_.empty()) {
+                    // Also before a wait that finds something at once: single bytes that keep coming must not put off
+                    // the end of the whole read again and again.
+                    if (steady_now_ns() >= deadline_ns) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::Timeout);
+                        return false;
+                    }
                     if (!lend_tail() &&
-                        !backend_->wait_cqes(1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
+                        !backend_->wait_cqes_until(deadline_ns, 1u, /*use_decode_spin=*/true, cqe_scratch_, fault)) {
                         arb_guard.release_all();
                         last_io_ns_.store(steady_now_ns(), std::memory_order_release);
                         latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::Timeout);
                         return false;
                     }
                     if (cqe_scratch_.empty()) {
-                        if (steady_now_ns() >= deadline_ns) {
-                            arb_guard.release_all();
-                            latch_fault_locked(NvmeFaultCode::Timeout);
-                            return false;
-                        }
                         cpu_relax();
                         continue;
                     }
@@ -2053,25 +2122,20 @@ public:
                         return false;
                     }
 
-                    if (g == gen_w13) {
-                        if (w13_rem == 0u) {
-                            arb_guard.release_all();
-                            latch_fault_locked(NvmeFaultCode::ForeignCqe);
-                            return false;
-                        }
-                        --w13_rem;
-                        verified_bytes += static_cast<uint64_t>(cqe.res);
-                        notify_w13();
-                    } else {
-                        if (w2_rem == 0u) {
-                            arb_guard.release_all();
-                            latch_fault_locked(NvmeFaultCode::ForeignCqe);
-                            return false;
-                        }
-                        --w2_rem;
-                        verified_bytes += static_cast<uint64_t>(cqe.res);
+                    uint32_t& rem = g == gen_w13 ? w13_rem : w2_rem;
+                    if (rem == 0u || reads_inflight == 0u) {
+                        arb_guard.release_all();
+                        latch_fault_locked(NvmeFaultCode::ForeignCqe);
+                        return false;
                     }
+                    --rem;
+                    --reads_inflight;
+                    bytes_inflight -= exp_len;
+                    verified_bytes += exp_len;
+                    if (in_pieces) arb_guard.release(exp_len);
+                    if (g == gen_w13) notify_w13();
                 }
+                if (sent < combined_sqes && !send_next()) return false;
             }
 
             arb_guard.release_all();
@@ -2084,6 +2148,7 @@ public:
             ++stats_.w2_phases_done;
             ++stats_.role_major_batches;
             ++stats_.combined_role_major_batches;
+            stats_.windowed_role_major_batches += in_pieces ? 1u : 0u;
             ++stats_.sync_batches;
             stats_.experts_read                += count;
             return true;

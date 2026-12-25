@@ -1,10 +1,12 @@
-// include/ds41_spec_trace.hpp: one JSON line per decode step of a lone request, for offline studies of the draft policy.
+// include/ds41_spec_trace.hpp: one JSON line per decode step, for offline studies of the draft policy.
 //
 // Test only, rank 0 only, off unless DS41_SPEC_TRACE names a file. The lines hold token ids of prompts and answers.
 //   DS41_SPEC_TRACE=<file>        "req" line per request (prompt, temperature, seed), then one line per step
-//   DS41_SPEC_TRACE_ROOT=<K,...>  draft K tokens at every position but verify none of them, so that the file has the
+//   DS41_SPEC_TRACE_ROOT=<K,...>  (not for sampling with exact token or block verification, whose text needs its drafts)
+//                                 draft K tokens at every position but verify none of them, so that the file has the
 //                                 drafts for every position of the text. Request number i takes entry i of the list.
-// The output of a request does not depend on either setting.
+// The output of a request does not depend on either setting. Steps of several requests get a shorter line without
+// tokens: rows, times, reads, and per request the survival of each draft, how many were verified and accepted.
 #ifndef DS41_SPEC_TRACE_HPP
 #define DS41_SPEC_TRACE_HPP
 
@@ -54,6 +56,22 @@ struct Step {
     std::vector<int32_t> emitted;
     double   p_cold = 0.0;
     Clock::time_point begin{}, draft0{}, draft1{}, fwd0{}, fwd1{};
+};
+
+// A step of several requests.
+struct BatchStep {
+    struct Request {
+        uint64_t req = 0;
+        char     source = '-';      // n: drafter, p: prompt lookup, c: other copies, -: none
+        int      drafted = 0;       // drafts with a survival estimate
+        float    survival[kMaxK]{};
+        int      verified = 0, accepted = 0, emitted = 0;
+    };
+    int    rows = 0;                // verified rows with the roots
+    int    drafters = 0, depth = 0; // requests and depth of the draft pass
+    double p_cold = 0.0;
+    Step::Clock::time_point begin{}, fwd0{}, fwd1{};
+    std::vector<Request> requests;
 };
 
 class Tracer {
@@ -123,6 +141,31 @@ public:
         misses_ = misses;
         wait_ns_ = wait_ns;
         if ((++lines_ & 15u) == 0u || s.emitted.size() != static_cast<size_t>(s.accepted) + 1u) std::fflush(f_);
+        end_ = Step::Clock::now();
+        have_end_ = true;
+    }
+
+    void write(const BatchStep& s, uint64_t lookups, uint64_t misses, uint64_t wait_ns) {
+        if (!f_) return;
+        const auto now = Step::Clock::now();
+        std::fprintf(f_, "{\"C\":%zu,\"m\":%d,\"nb\":%d,\"kb\":%d,\"q\":[", s.requests.size(), s.rows, s.drafters, s.depth);
+        bool first = true;
+        for (const auto& r : s.requests) {
+            std::fprintf(f_, "%s{\"r\":%llu,\"src\":\"%c\",\"sv\":", first ? "" : ",",
+                         static_cast<unsigned long long>(r.req), r.source);
+            list(r.survival, r.drafted);
+            std::fprintf(f_, ",\"k\":%d,\"a\":%d,\"e\":%d}", r.verified, r.accepted, r.emitted);
+            first = false;
+        }
+        // Milliseconds: since the last step ended, up to the verify pass, verify pass, commit.
+        std::fprintf(f_, "],\"t\":[%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f}\n",
+                     have_end_ ? ms_between(end_, s.begin) : -1.0, ms_between(s.begin, s.fwd0), ms_between(s.fwd0, s.fwd1),
+                     ms_between(s.fwd1, now), static_cast<unsigned long long>(lookups - lookups_),
+                     static_cast<unsigned long long>(misses - misses_), static_cast<double>(wait_ns - wait_ns_) * 1e-6, s.p_cold);
+        lookups_ = lookups;
+        misses_ = misses;
+        wait_ns_ = wait_ns;
+        if ((++lines_ & 15u) == 0u) std::fflush(f_);
         end_ = Step::Clock::now();
         have_end_ = true;
     }

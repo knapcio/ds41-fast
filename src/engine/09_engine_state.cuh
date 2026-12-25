@@ -6,11 +6,12 @@
 // ============================================================================
 // Engine State
 // ============================================================================
-// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers, or the chunks of several
-// prompts that share one pass over the experts (DS41_PREFILL_SHARED). Used on every rank; scheduling fields are rank 0
-// only. The vectors are the forward's inputs and stay put until the pass completes.
+// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers, or the chunks of a pass
+// that can stop at any layer: several prompts that share the expert reads (DS41_PREFILL_SHARED), or one prompt on one rank
+// next to a running answer (DS41_DECODE_SHARE). Used on every rank; scheduling fields are rank 0 only. The vectors are the
+// forward's inputs and stay put until the pass completes.
 struct PrefillSliceRun {
-    struct Part { // the chunk of one prompt
+    struct Part { // one chunk of a prompt
         uint64_t request_id = 0u; // rank 0
         int first = 0;            // its rows in the vectors below
         int rows = 0;
@@ -22,6 +23,8 @@ struct PrefillSliceRun {
 
     ds41::prefill_slice::Config cfg{}; // ds41_engine_create() reads it from the environment for its world size
     ds41::prefill_slice::CostModel cost{};
+    ds41::decode_share::Meter share{};           // rank 0: DS41_DECODE_SHARE
+    ds41::decode_share::LayerClock layer_clock{}; // rank 0: what the layers of a pass on one rank take
     int  digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 2);
 
     uint32_t generation = 0u;
@@ -32,6 +35,7 @@ struct PrefillSliceRun {
     std::chrono::steady_clock::time_point vision_tx_tp{}; // A4: deadline anchor for suspended vision slice
     int layer = 0; // next layer of the suspended chunk, an encoder layer unless several prompts share the pass
     std::vector<Part> parts;
+    bool shared = false;     // forward_tokens_shared() runs the parts, also a single one
     bool collecting = false; // a worker has got some of the parts
     std::vector<int32_t> slot_ids, token_ids, positions;
     std::vector<ds41::SampleParams> sample_params;
@@ -65,14 +69,23 @@ struct PrefillSliceRun {
     int final_parts() const noexcept {
         return static_cast<int>(std::count_if(parts.begin(), parts.end(), [](const Part& p) { return p.final_chunk; }));
     }
-    // The part of request `id` in the suspended pass, null if there is none. Rank 0.
+    // `window`: prefill_slice::decoder_window()
+    ds41::decode_share::PassRows pass_rows(int window) const noexcept {
+        ds41::decode_share::PassRows r;
+        for (const Part& p : parts) {
+            r.add(p.rows, static_cast<int>(p.prompt_total_len) - positions[static_cast<size_t>(p.first)] - p.rows, window);
+        }
+        return r;
+    }
+    // The first part of request `id` in the suspended pass, null if there is none. Rank 0.
     const Part* suspended_part(uint64_t id) const noexcept {
         if (!active()) return nullptr;
         const auto it = std::find_if(parts.begin(), parts.end(), [id](const Part& p) { return p.request_id == id; });
         return it != parts.end() ? &*it : nullptr;
     }
-    // A pass over several prompts: clear, then one call per prompt.
-    void clear_parts() noexcept {
+    // A pass of forward_tokens_shared(): clear, then one call per chunk.
+    void begin_pass() noexcept {
+        shared = true;
         parts.clear();
         for (auto* v : {&slot_ids, &token_ids, &positions}) v->clear();
         sample_params.clear();
@@ -115,6 +128,7 @@ struct ds41_engine_t {
     std::chrono::steady_clock::time_point early_step_t0{}; // when the first of them was published
     bool first_token_first = true;                         // DS41_FIRST_TOKEN_FIRST (rank 0, host order only)
     std::chrono::steady_clock::time_point maint_deferred_since{}; // first step that skipped a due tick (zero: none)
+    std::chrono::steady_clock::time_point idle_upkeep_due{};      // next KV work of idle ticks that also load experts
     bool batch_prefix_sample = false;                      // DS41_SYNC_BATCH_PREFIX_SAMPLE, read once at startup
     ds41::TargetLogitRecycler recycler{4096};
 
@@ -249,12 +263,14 @@ struct ds41_engine_t {
     ds41::profiled_budget::Config   profiled_budget_cfg{}; // DS41_PROFILED_BUDGET (default 0): 2..16 (2..64 under DS41_CONC_UNIFY=1)
     ds41::profiled_budget::SweepLog budget_sweep{};
     bool dspark_slot_compact_enabled = true;  // Pass 27D: DS41_DSPARK_SLOT_COMPACT (default 1) — Level-1 whole-slot DSpark compaction
+    bool dspark_blk_by_chats = false;         // DS41_DSPARK_BLK_BY_CHATS (one and two nodes)
     int  dspark_c16_blk = 0;                  // Pass 27D: DS41_DSPARK_C16_BLK (default 0=5, opt-in 2|3 for B>=8 A/B)
     bool ctrl_coalesce_trunc_enabled = true;  // Pass 27D: DS41_CTRL_COALESCE_TRUNC (default 1) — piggyback truncate onto next draft/fwd
     ds41::predraft_p27d::StragglerLeadParams predraft_straggler_params{};
     ds41::BatchConfidenceSchedule conf_sched = ds41::BatchConfidenceSchedule::default_schedule(); // Pass 15B: DS41_CONF_SCHED
     uint64_t b18_epoch = 0u;
-    uint64_t exact_bv_rr_cursor = 0u; // Dedicated rotation cursor for BINV exact-BV microbatches (immune to prefill-slice skips)
+    uint64_t exact_bv_rr_cursor[2] = {}; // Rotation of the BINV exact-BV microbatches, [1] for steps with steering: with one
+                                         // cursor for both, steps that alternate could pass over the same requests forever
     bool glp_rr_prefer_steered = false; // Fair round-robin class alternation for concurrent stock + GLP decode steps
     bool spec_mem_enabled = ds41::explicit_opt_in("DS41_SPEC_MEM");
     std::string spec_mem_path;
@@ -322,7 +338,7 @@ struct ds41_engine_t {
     bool     tp2_decode_active = false;
     bool     nvme_kv_tp2_decode_paused = false;
     uint64_t nvme_offload_step_seq = 0ULL;
-    uint64_t tp2_subpass_rr_cursor = 0ULL;
+    uint64_t tp2_subpass_rr_cursor[2] = {}; // stock and GLP steered requests take turns, each kind with its own
     // DS41_KV_VMM (default off): elastic CUDA VMM KV pool grow/shrink timing & terminal fault latch.
     bool startup_complete = false;
     bool kv_vmm_enabled = false;

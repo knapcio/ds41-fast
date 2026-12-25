@@ -780,10 +780,9 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             // An explicit draft is always a miss. Stop a discarded C1 reader
             // before rearming the shared mailbox for ordinary GPU publication.
             if (engine->tp4_runtime.c1_pipeline()) engine->engram_store.finish_draft_prefetch();
-            engine->tp4_runtime.prepare_dspark_stream_mailbox(B, spec_k_cmd);
+            const auto* mailbox = engine->tp4_runtime.prepare_dspark_stream_mailbox(B, spec_k_cmd);
             engine->engram_store.start_draft_prefetch(
-                slot_ids.data(), token_ids.data(), positions.data(), B, spec_k_cmd,
-                engine->tp4_runtime.dspark_stream_mailbox());
+                slot_ids.data(), token_ids.data(), positions.data(), B, spec_k_cmd, mailbox);
             ExternalEngramStore::DraftPrefetchScopeGuard dpf_guard{&engine->engram_store};
             if (!engine->tp4_runtime.draft_dspark_block(
                     slot_ids.data(),
@@ -797,7 +796,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     &derr,
                     ws.draft_conf.data(),
                     save_draft_logits,
-                    capture_trace_draft, (fwd_flags & kDraftFlagSlotDepth) ? draft_k : nullptr)) {
+                    capture_trace_draft, (fwd_flags & kDraftFlagSlotDepth) ? draft_k : nullptr,
+                    (fwd_flags & kDraftFlagWideStep) != 0u)) {
                 if (has_prop_scales) (void)engine->proposal_scale_ctrl.end_follower_step(engine->proposal_step_id);
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u draft_dspark_block failed: %s\n",
                              engine->cfg.rank, derr.c_str());
@@ -999,7 +999,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                         std::fprintf(stderr, "[ds41_engine] worker rank=%u cannot run this shared prefill\n", engine->cfg.rank);
                         return DS41_ERR_INTERNAL;
                     }
-                    if (!s.collecting) s.clear_parts();
+                    if (!s.collecting) s.begin_pass();
                     PrefillSliceRun::Part part{};
                     part.rows = M;
                     part.prompt_total_len = prompt_total_len;
@@ -1172,6 +1172,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     part.final_chunk = static_cast<uint32_t>(positions[0] + M) >= prompt_total_len;
                     part.fout = fout;
                     s.parts.assign(1u, part);
+                    s.shared = false;
                     s.slot_ids.swap(slot_ids);
                     s.token_ids.swap(token_ids);
                     s.positions.swap(positions);

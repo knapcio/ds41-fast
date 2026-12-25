@@ -89,6 +89,8 @@ rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} spark-02:ds41-run/
 (cd "$PACK" && sha256sum "${files[@]}") | ssh spark-02 'cd models/ds41-pack-tp2 && sha256sum -c -'
 ```
 
+This comparison matters: the start checks the header and the table of `rank<r>.experts.bin`, but not the weights in it (`DS41_VERIFY_EXPERTS_SHA256=1` does, see [tuning](tuning.md)).
+
 Rank 0 needs the same ten files with `rank0` in their names. Afterwards you can delete the files of rank 1 there.
 
 Optional: this checks the free memory, the MTU, the error counters of the link and the headers of the pack files. Run it on each Spark with its own rank, and name the two network interfaces of the cable:
@@ -147,7 +149,7 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 - **Compact experts.** On the SSD and in RAM, an expert takes 8.629&nbsp;MiB instead of 9, because its scale bytes are stored as one base byte per row plus small offsets. The few rows that do not fit this form stay as they are. The kernels rebuild the original bytes, so the result has the same bits. Both Sparks need the same form of the experts file.
 - **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. The experts files are only read, never written.
 - **Both Sparks in step.** The two halves of an expert are needed at the same moment. Both Sparks therefore keep the same experts in RAM and replace them in the same order. `residency_digest` in the log is a checksum of that state.
-- **Read-ahead.** While a layer computes and the drive has nothing else to do, each Spark reads up to 4 experts that the next layer will probably need, guessed from past requests. A guess is only read while guesses like it have been right often enough. A wrong one costs a read and nothing else.
+- **Read-ahead.** While a layer computes and the drive has nothing else to do, each Spark reads up to 4 experts that the next layer will probably need, guessed from past requests. A guess is only read while guesses like it have been right often enough. With a single chat that is almost never the case, so the read-ahead mostly helps when several chats run at the same time. A wrong guess costs a read and nothing else.
 - **Long prompts.** Prefill runs in chunks of 16,384 tokens. For each chunk, a layer reads only the missing experts that the chunk uses, each of them once, in waves of up to 40, and computes one wave while the next one is read. A long prompt therefore costs far fewer reads per token than decoding.
 - **Drafts.** Speculative decoding verifies several drafted tokens at once. More tokens need more experts, so the engine makes drafts shorter when many experts are missing, and longer when most are in RAM.
 - **More memory for experts.** The draft model uses the LM head (the last matrix, which scores the next token) of the main model and keeps no copy of its own, which saves 281&nbsp;MiB per Spark. The vision weights are loaded when an image arrives and dropped after 60&nbsp;s without one. On Sparks without a desktop session, the engine also uses 1,968&nbsp;MiB of display memory that Linux does not count as RAM. If that memory is not available, the log says why, and the engine starts without it.
@@ -164,9 +166,9 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | Setting | Default on two Sparks | What it does |
 | :--- | :--- | :--- |
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts. `auto` fills what is free at boot and leaves 9.5&nbsp;GiB for the KV cache, the Engram cache and buffers; both Sparks agree on a number that fits on both. A number sets the average per layer in places of 9&nbsp;MiB; use a lower one if other programs need memory. If the number does not fit, the start stops and the message names one that does |
-| `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
+| `DS41_TP2_CAP_PROFILE` | `entropy` | How the places are shared between the layers. `routed` gives each place to the layer where it saved the most reads in recorded decode steps. `tail` moves places from layers 1–19 to layers 20–39. The total stays the same |
 | `DS41_TP2_WS_LOAN` | `1` | Lets experts use the prefill workspace while the server decodes: about 375 more places, with no more memory. `0` turns it off. A prompt or turn with 640 or more new tokens takes all of it back first, in about 50&nbsp;ms. The answers are the same. `2` also checks before every pass that nobody wrote into these places (slow, for tests) |
-| `DS41_TP2_EVICTION` | `lfu` | Which expert leaves RAM when a missing one comes in. `lfu`: the one used least of late. `corouted` also learns which experts are used together and keeps those that go with the present text. That is the default on one Spark, but on two it made no difference. The output is the same |
+| `DS41_TP2_EVICTION` | `lfu` | Which expert leaves RAM when a missing one comes in. `lfu`: the one used least of late. `corouted` also learns which experts are used together and keeps those that go with the present text. That is the default on one Spark, but on two it made no difference. `corouted-next` is a variant for one Spark ([tp1.md](tp1.md)). The output is the same |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | Most experts to read ahead per layer, `1` to `4`, guessed from past requests. Each takes 18&nbsp;MiB of memory. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED` | `0` | `1` lets the GPU guess with the router of the next layer instead, up to `DS41_OFFLOAD_ROUTER_PRED_K` (`3`) experts per layer. This is the default on one Spark. On two it measured 0 to 1.5% slower, so it stays off |
 | `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |
@@ -181,10 +183,12 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 768 tokens or more. `0` uses the scalar kernels, with the same output bits |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading experts while the GPU computes a prompt, and starts on the next layer early. `0` reads them bank by bank, with the same output bits |
 | `DS41_PREFILL_EVEN_ROWS` | `10240` | A prompt whose last chunk would be shorter than this is cut into even chunks, for example 24K tokens into 12K + 12K instead of 16K + 8K, because a short chunk makes the GPU wait for the SSD. `0` turns it off, with the same output bits |
+| `DS41_DECODE_SHARE` | `0` | Percent of the time that running answers get while prompts are being read, up to `90`. `0` runs one decode step after every second or third layer of a prompt. The output bits are the same. [More about it](tuning.md#answers-next-to-long-prompts-one-spark) |
 | `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Places that each of the two prefill banks has for itself; it borrows 32 more from decoding. `32` gives waves of 64 experts for 432&nbsp;MiB more memory |
 | `DS41_TP2_PREFILL_SEED` | `1` | After a prompt, up to 16 of its most used missing experts per layer stay in RAM, so that decoding starts with fewer reads. `2` to `64` sets the number, `0` turns it off |
 | `DS41_ENC_CQSP64` | `1` | Prefill: each Spark computes the encoder attention of its own half of the prompt rows, which needs less traffic between the two. `0` splits the attention heads instead. The output is the same |
 | `DS41_OFFLOAD_EMBED` | `0` | `1` leaves `embed.weight` on the SSD, with 16,384 of its rows in RAM, and frees about 1.08&nbsp;GiB. `DS41_TP2_AVG_CAP=auto` gives that memory to experts |
+| `DS41_SHARD_ATTN_DECODER` | `0` | `1` loads only this Spark's half of the attention matrices of the layers 20 to 39 and of the draft layers, which never read the other half, and frees about 1.26&nbsp;GiB. `DS41_TP2_AVG_CAP=auto` gives that memory to experts. The pack does not change, and neither does the output. No effect together with `DS41_DEC_CQSP64=1` |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory. `0` turns it off |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights only when an image arrives. `0` keeps them in RAM. `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) sets how long they stay |
 | `DS41_VISION` | `1` | `0` turns images off and saves a 211&nbsp;MiB workspace |
@@ -220,7 +224,8 @@ Measured on 2026-12-25 on two DGX Sparks with one 200G cable and v0.19.0: defaul
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) test | Result |
 | :--- | :--- |
 | Decode, 8 streams together | 92.4&nbsp;tok/s |
-| Cold prefill, 32K / 128K | 8,550 / 8,363&nbsp;tok/s |
+| Cold prefill, 32K / 128K, tokens / TTFT | 7,608 / 8,117&nbsp;tok/s |
+| The same, net of the 0.47&nbsp;s for a very short prompt ([how](benchmarks.md#how-sparkdash-measures)) | 8,550 / 8,363&nbsp;tok/s |
 
 The first requests after a start are slower, because the experts they need are not in RAM yet. Send a few prompts before you measure.
 

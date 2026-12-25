@@ -7,7 +7,8 @@
 // behind it sleeps.
 //
 // DS41_ENGRAM_STALL_LOG=1: one line per rank for each of the first 50 decode passes of a response,
-// saying how long the pass waited for its layer 1 rows and what the reads were doing.
+// saying how long the pass waited for its layer 1 rows and what the reads were doing, and one line per
+// prefill pass with everything the engine thread waited for.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -153,6 +154,65 @@ inline int format_line(char* out, size_t cap, int rank, const Line& l) noexcept 
         static_cast<unsigned long long>(l.slowest_read_us), static_cast<unsigned long long>(l.keepalive_late_us),
         static_cast<unsigned long long>(l.keepalive_read_us), static_cast<unsigned long long>(l.draft_to_submit_us));
 }
+
+// Waits of the engine thread for Engram during one prefill pass, index 0 = layer 1, index 1 = layer 14.
+struct PrefillLine {
+    int                     rows = 0;
+    uint64_t                handover_ns = 0u; // until the readers of the pass or chunk before were idle
+    std::array<uint64_t, 2> wait_ns{};        // inside the fetch of the rows, while the GPU may still have work
+    std::array<uint64_t, 2> read_ns{};        // the reader from the first to the last read
+    std::array<uint64_t, 2> missing{};        // table rows that no cache had
+    std::array<uint64_t, 2> pages{};          // 4 KiB pages read for them
+};
+
+inline int format_prefill_line(char* out, size_t cap, int rank, const PrefillLine& l) noexcept {
+    const auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
+    const auto n = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    return std::snprintf(out, cap,
+        "[ds41_engram] rank=%d prefill M=%d handover_ms=%.1f wait_ms=%.1f,%.1f read_ms=%.1f,%.1f missing=%llu,%llu "
+        "pages=%llu,%llu\n",
+        rank, l.rows, ms(l.handover_ns), ms(l.wait_ns[0]), ms(l.wait_ns[1]), ms(l.read_ns[0]), ms(l.read_ns[1]),
+        n(l.missing[0]), n(l.missing[1]), n(l.pages[0]), n(l.pages[1]));
+}
+
+// Collects the line above. The engine thread calls everything but read(), which runs on the reader of its layer.
+class PrefillWaits {
+public:
+    void handover(uint64_t ns) noexcept { handover_ns_ += ns; }
+    void waited(int li, uint64_t ns) noexcept { wait_ns_[static_cast<size_t>(li & 1)] += ns; }
+    void read(int li, uint64_t ns, uint64_t missing, uint64_t pages) noexcept {
+        Reads& r = reads_[static_cast<size_t>(li & 1)];
+        r.ns.fetch_add(ns, std::memory_order_relaxed);
+        r.missing.fetch_add(missing, std::memory_order_relaxed);
+        r.pages.fetch_add(pages, std::memory_order_relaxed);
+    }
+    // A forward pass starts. True if the one before was a prefill, whose line is then in `out`.
+    bool begin_pass(int rows, bool prefill, PrefillLine& out) noexcept {
+        const int before = rows_;
+        out = PrefillLine{};
+        out.rows = before;
+        out.handover_ns = handover_ns_;
+        out.wait_ns = wait_ns_;
+        for (size_t i = 0u; i < reads_.size(); ++i) {
+            out.read_ns[i]  = reads_[i].ns.exchange(0u, std::memory_order_relaxed);
+            out.missing[i]  = reads_[i].missing.exchange(0u, std::memory_order_relaxed);
+            out.pages[i]    = reads_[i].pages.exchange(0u, std::memory_order_relaxed);
+        }
+        handover_ns_ = 0u;
+        wait_ns_ = {};
+        rows_ = prefill ? rows : 0;
+        return before > 0;
+    }
+
+private:
+    struct Reads {
+        std::atomic<uint64_t> ns{0u}, missing{0u}, pages{0u};
+    };
+    int                     rows_ = 0;
+    uint64_t                handover_ns_ = 0u;
+    std::array<uint64_t, 2> wait_ns_{};
+    std::array<Reads, 2>    reads_{};
+};
 
 // Collects one line per decode pass. The engine thread calls everything except rows_local() and
 // draft_read(), which run on the layer 1 worker, and the read sink, which any reader may update.

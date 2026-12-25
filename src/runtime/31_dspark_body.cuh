@@ -481,7 +481,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
             const bool fast_ok =
                 (dsp.topk == kDsparkTopK) &&
                 (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
-                ds41::moe_w2::dspark_width(I_rank) &&
+                ds41::dspark_moe_m3::dspark_fast_moe_allowed(I_rank, dspark_cfg_.tp1_fast_moe) &&
                 (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
                 ((I_shared & 31) == 0) &&
                 (d_sh_p12_scratch_ != nullptr) && (d_sh_p12_ctr_ != nullptr) &&
@@ -1147,7 +1147,7 @@ uint64_t Ds41Tp4Runtime::dspark_moe_m3_pdl_layer_geometry_digest() const noexcep
             dspark_cfg_.body_opt &&
             (dsp.topk == kDsparkTopK) &&
             (E_mtp >= dsp.topk && E_mtp <= 128 && (E_mtp & 7) == 0) &&
-            ds41::moe_w2::dspark_width(I_rank) &&
+            ds41::dspark_moe_m3::dspark_fast_moe_allowed(I_rank, dspark_cfg_.tp1_fast_moe) &&
             (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) &&
             ((I_shared & 31) == 0) &&
             stock_scratch_ok;
@@ -1179,9 +1179,9 @@ const char* Ds41Tp4Runtime::dspark_moe_m3_pdl_ineligible_reason() const noexcept
     for (int m = 0; m < n_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
         if (!lw.bound) continue;
+        if (!ds41::dspark_moe_m3::dspark_fast_moe_allowed(lw.experts.inter_per_rank, dspark_cfg_.tp1_fast_moe)) return "tp1_fast_moe_off";
         if (lw.shared_replicated) return "shared_replicated";
-        if ((!ds41::moe_w2::c1_width(lw.experts.inter_per_rank) &&
-             lw.experts.inter_per_rank != ds41::moe_w2::kTp2InterPerRank) ||
+        if (!ds41::dspark_moe_m3::m3_width(lw.experts.inter_per_rank) ||
             lw.shared_w1.rows != lw.experts.inter_per_rank) return "inter_dim_mismatch";
         if (((lw.experts.is_hybrid_s1) != (lw.experts.d_s1_offs != nullptr)) ||
             ((lw.experts.is_hybrid_s3) != (lw.experts.d_s3_offs != nullptr)) ||
@@ -1221,7 +1221,7 @@ uint32_t Ds41Tp4Runtime::dspark_moe_m3_pdl_eligible_layer_mask() const noexcept 
     const int n_layers = (dsp.num_layers < 32) ? dsp.num_layers : 32;
     for (int m = 0; m < n_layers; ++m) {
         const DsparkLayerWeights& lw = dsp.layers[m];
-        if (!lw.bound) continue;
+        if (!lw.bound || !ds41::dspark_moe_m3::dspark_fast_moe_allowed(lw.experts.inter_per_rank, dspark_cfg_.tp1_fast_moe)) continue;
         const bool run_shared = (!lw.shared_replicated) || (R == 0);
         const auto p = build_dspark_moe_m3_layer_params(
             lw, dsp.topk, /*M_cur=*/1, kHiddenSize, sm_count_, run_shared,

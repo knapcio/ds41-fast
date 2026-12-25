@@ -21,6 +21,9 @@
 namespace ds41::tp2_ws {
 
 inline constexpr int kHeadRows = 640;     // prefill_slice::kForeignRows. A pass with more rows needs the whole workspace
+// One node can make the heads longer (DS41_TP2_WS_LOAN_ROWS): prompts with a few more rows then leave the loan alone, and
+// there are fewer slots to lend. Do not raise the maximum before you have read what the passes up to there write.
+inline constexpr int kMaxHeadRows = 1152;
 inline constexpr int kPadRows  = 16;      // the scratch buffers have a few rows more than the pass
 inline constexpr int kAllRows  = 1 << 30; // for work that needs it whatever its rows are
 // Forward passes with few rows in a row before the experts get the memory. Between two chunks there may be one.
@@ -37,6 +40,16 @@ inline bool parse_mode(const char* v, Mode& out) noexcept {
     out = Mode::Off;
     if (v[1] != '\0' || v[0] < '0' || v[0] > '2') return false;
     out = static_cast<Mode>(v[0] - '0');
+    return true;
+}
+
+inline bool parse_head_rows(const char* v, int& out) noexcept {
+    out = kHeadRows;
+    if (!v || v[0] == '\0') return true;
+    int n = 0;
+    for (; *v >= '0' && *v <= '9' && n <= kMaxHeadRows; ++v) n = n * 10 + (*v - '0');
+    if (*v != '\0' || n < kHeadRows || n > kMaxHeadRows) return false;
+    out = n;
     return true;
 }
 
@@ -61,9 +74,9 @@ inline std::vector<Span> gaps(size_t bytes, std::vector<Span> keep) {
 }
 
 // What is behind the head of a buffer with `rows` rows of `row_bytes` at address `at`.
-inline void add_tail(std::vector<Span>& tails, uintptr_t at, size_t rows, size_t row_bytes) {
-    constexpr size_t kKeep = static_cast<size_t>(kHeadRows + kPadRows);
-    if (rows > kKeep) tails.push_back({at + kKeep * row_bytes, at + rows * row_bytes});
+inline void add_tail(std::vector<Span>& tails, uintptr_t at, size_t rows, size_t row_bytes, int head_rows) {
+    const size_t keep = static_cast<size_t>(head_rows + kPadRows);
+    if (rows > keep) tails.push_back({at + keep * row_bytes, at + rows * row_bytes});
 }
 
 struct Region { // a run of slots
@@ -95,10 +108,20 @@ inline uint32_t count_slots(const std::vector<Region>& regions) noexcept {
     return n;
 }
 
-// The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Then how many
-// loan slots the rank has if they are compact, and if they are raw.
-inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw) noexcept {
-    return (compact ? 1ULL : 0ULL) | uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
+// The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Bit 1: it
+// measures its slot budget (DS41_TP2_AVG_CAP=auto). Then how many loan slots the rank has if they are compact, and if they
+// are raw.
+inline constexpr uint64_t kVoteAutoCap = 2ULL;
+inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw, bool auto_cap = false) noexcept {
+    return (compact ? 1ULL : 0ULL) | (auto_cap ? kVoteAutoCap : 0ULL) | uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;
+}
+
+// With `auto` the ranks exchange their budgets next, so all of them have to do it or none.
+inline bool auto_cap_agreed(uint64_t own, int world_size, const uint64_t* votes) noexcept {
+    for (int r = 0; votes != nullptr && r < world_size; ++r) {
+        if (((votes[r] ^ own) & kVoteAutoCap) != 0ULL) return false;
+    }
+    return true;
 }
 
 // All ranks lend the same number of slots, and none if one of them has none. `votes` is null without a collective.
@@ -132,6 +155,10 @@ std::array<uint32_t, L> split_loan(const std::array<uint32_t, L>& base, const st
     return out;
 }
 
+// What a forward pass asks for. Split prefill places the parts of the ranks by the capacity of a buffer, and a sliced one
+// parks its state behind the heads, so both need all of it whatever their rows are.
+inline constexpr int claim_rows(int rows, bool split, bool sliced) noexcept { return split || sliced ? kAllRows : rows; }
+
 // Who has the memory, for the forward pass that starts now.
 enum class Step : uint8_t { Keep, Lend, TakeBack };
 
@@ -139,10 +166,11 @@ struct Owner {
     bool lent   = false;
     int  large  = 0; // passes that need the whole workspace and are running
     int  streak = 0; // passes with few rows since then
+    int  head_rows = kHeadRows; // a pass with more needs the whole workspace
 
     // `parked`: a sliced prefill waits between two decode steps, with its state behind the heads.
     Step next(int rows, bool parked) noexcept {
-        if (rows > kHeadRows) {
+        if (rows > head_rows) {
             streak = 0;
             return std::exchange(lent, false) ? Step::TakeBack : Step::Keep;
         }

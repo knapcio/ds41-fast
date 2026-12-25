@@ -178,6 +178,9 @@ static_assert((kFwdFlagLayerMajor & (kFwdFlagSharedPrefill | kFwdFlagColdShield 
                                      ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
+// DS41_DSPARK_BLK_BY_CHATS: the step has 8 chats or more, so the drafter may run its short block (predraft_p27d::wide_step_mark).
+constexpr uint32_t kDraftFlagWideStep = 0x8000u;
+constexpr uint32_t kDraftDepthMask    = 0x7FFFu; // the draft depth K
 
 struct WireEngramLookaheadHdr {
     int32_t  slot_id    = -1;
@@ -225,7 +228,7 @@ struct StepCmdHeader {
     uint32_t magic;
     uint32_t op;
     uint32_t count; // M for CMD_FORWARD, slot_id for RESET/CHECKPOINT/ADOPT/EVICT/SAMPLE, B for DSpark/Snapshot/Truncate
-    uint32_t flags; // CMD_FORWARD bit 0: has_sp; CMD_DRAFT_DSPARK low 16b: K, bit 16: has_sp; CHECKPOINT/ADOPT: ckpt_id
+    uint32_t flags; // CMD_FORWARD bit 0: has_sp; CMD_DRAFT_DSPARK low 15b: K, bit 15: kDraftFlagWideStep, bit 16: has_sp; CHECKPOINT/ADOPT: ckpt_id
     uint32_t prompt_total_len; // Full prompt length P for prefill CED trapezoid (0 => no crop / decode)
 };
 

@@ -26,13 +26,19 @@ inline bool prefill_cublaslt_allowed() {
 // Shared by block-SP, cyclic-4 and both ping-pong paths. Return true only
 // when the router scores and all requested activation layouts are complete
 // on this stream. No BF16 consumer remains in that case.
+// One rank may pass the FP32 output of the attention. `first` is an update of h4 that is still due before that of `sub`;
+// both are then done in place in one pass, and h4_out stays null.
+struct MhcFirstUpdate { const float* sub = nullptr; const float* post = nullptr; const float* comb = nullptr; };
+template <class Sub>
 inline bool launch_ffn_mhc_p21b(
-    const LayerWeights& lw, int grid, int rows, __nv_bfloat16* h4, const __nv_bfloat16* sub,
+    const LayerWeights& lw, int grid, int rows, __nv_bfloat16* h4, const Sub* sub,
     const float* post, const float* comb, const float* pre, const uint4* hilo,
     __nv_bfloat16* h4_out, float* next_pre, float* next_post, float* next_comb,
     __nv_bfloat16* scratch, __nv_bfloat16* x, uint8_t* fp8, uint8_t* scales,
-    uint8_t* packed, int stride, float* inv, float* scores, cudaStream_t stream, bool eligible
+    uint8_t* packed, int stride, float* inv, float* scores, cudaStream_t stream, bool eligible,
+    const MhcFirstUpdate& first = {}
 ) {
+    constexpr int kF32 = std::is_same<Sub, float>::value ? 1 : 0;
     const auto* norm = static_cast<const __nv_bfloat16*>(lw.ffn_norm.data);
     const auto* gate = static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data);
     const bool fuse = eligible && env_pp_fuse_p43b() && rows > 128 && env_prefill_attn_opt() &&
@@ -40,7 +46,15 @@ inline bool launch_ffn_mhc_p21b(
         ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(norm) |
           reinterpret_cast<uintptr_t>(x)) & 15u) == 0;
     auto launch = [&](auto defer) {
-        launch_mhc_p21b<0, decltype(defer)::value>(grid, stream,
+        if (first.sub != nullptr) {
+            launch_mhc_p21b<1, decltype(defer)::value, 1 + 2 * kF32>(grid, stream,
+                h4, first.sub, first.post, first.comb, sub, post, comb, pre, hilo,
+                lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype, lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
+                norm, nullptr, next_pre, next_post, next_comb, scratch, x, fp8, scales, packed,
+                rows, kHiddenSize, kRmsNormEps, 1, true, 0, 0, stride, inv);
+            return;
+        }
+        launch_mhc_p21b<0, decltype(defer)::value, kF32>(grid, stream,
             h4, sub, post, comb, nullptr, nullptr, nullptr, pre, hilo,
             lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype, lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
             norm, h4_out, next_pre, next_post, next_comb, scratch, x, fp8, scales, packed,

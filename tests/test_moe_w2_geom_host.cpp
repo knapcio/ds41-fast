@@ -90,7 +90,7 @@ static void test_widths() {
         const bool tp2 = k == 1152, tp3 = k == 768, tp4 = k == 576;
         CHECK(w2::lpt_width(k) == (tp2 || tp3 || tp4 || k == 512));
         CHECK(w2::c1_width(k) == (tp3 || tp4));
-        CHECK(w2::dspark_width(k) == (tp2 || tp3 || tp4 || k == 512));
+        CHECK(w2::dspark_width(k) == (k == 2304 || tp2 || tp3 || tp4 || k == 512)); // one node: the drafter only
         CHECK(w2::wormhole_width(k) == (tp4 || k == 512)); // two and four waves need four ranks
         CHECK(w2::one_wave_only(k) == (tp2 || tp3));
         CHECK(w2::has_w2_kernel(w2::W2Path::Lpt, k) == w2::lpt_width(k));
@@ -137,12 +137,14 @@ static void test_scratch_rules() {
         CHECK(w2::pair_out_rows(576, max_m, slots, H) == capped);
         CHECK(w2::pair_out_rows(768, max_m, slots, H) == capped);
         CHECK(w2::pair_out_rows(1152, max_m, slots, H) == capped);
-        CHECK(w2::pair_out_rows(2304, max_m, slots, H) == full);
+        CHECK(w2::pair_out_rows(2304, max_m, slots, H) == capped);
+        CHECK(w2::pair_out_rows(2304, max_m, slots, H, /*fit_2304=*/false) == full);
+        CHECK(w2::pair_out_rows(576, max_m, slots, H, false) == capped && w2::pair_out_rows(1152, max_m, slots, H, false) == capped);
         CHECK(w2::pair_out_rows(768, max_m, slots, 5000) == full);
         // DSpark still writes pair rows at 768: slots x drafts x top-3.
         CHECK(slots * kv_layout::kMaxSpecK * kDsparkTopK <= capped);
     }
-    const double saved = double(w2::pair_out_rows(2304, 16388, 16, H) - w2::pair_out_rows(768, 16388, 16, H)) * H * 4 / (1 << 30);
+    const double saved = double(w2::pair_out_rows(2304, 16388, 16, H, false) - w2::pair_out_rows(768, 16388, 16, H)) * H * 4 / (1 << 30);
     std::printf("  pair rows at 16K batch: cap saves %.2f GiB without the scratch arena\n", saved);
     std::printf("[PASS] test_scratch_rules\n");
 }
@@ -150,7 +152,7 @@ static void test_scratch_rules() {
 // The largest verify pass must fit the pair rows for every slot count, at world_size 3 and 4.
 static void test_pair_rows_fit_verify() {
     for (size_t slots : {size_t(8), size_t(16), size_t(35), size_t(36), size_t(64)}) {
-        for (int width : {int(kMoeInterPerRank), w2::kTp3InterPerRank}) {
+        for (int width : {int(kMoeInterPerRank), w2::kTp3InterPerRank, w2::kTp1InterPerRank}) {
             const size_t spec = slots * kv_layout::kMaxSpecK * 4u;
             for (size_t max_m : {size_t(kMaxVerifyRows), size_t(4100), size_t(16388)}) {
                 const size_t rows = w2::pair_out_rows(width, max_m, slots, kHiddenSize);
