@@ -62,7 +62,7 @@ Measured at 2,200&nbsp;MHz in one to four starts per setting, each change alone,
 
 - **Wrong prompt `logprobs` from 129 to 192 tokens** ([#63](https://github.com/knapcio/ds41-fast/issues/63), reported by `@FedotCompot`). Generated answers were not affected.
 - **Pauses while decoding when `DS41_PEERS` is a Wi-Fi network:** the memory check now goes over the cables.
-- **Memory that arrives too slowly** no longer stops the cluster. A request that does not fit gets HTTP 503.
+- **Memory that arrives too slowly:** the server tries twice. If the request still does not fit, only that one gets HTTP 503, and the server goes on.
 - **A request with damaged numbers** also drops the cached prompts that share its memory.
 - **Cluster start, prompt text and clearer logs** (found and reported by Christopher Owen, `@christopherowen`): foreign connections no longer block a start, packs with different weights are refused, and numbers and tools are written exactly as DeepSeek's encoder writes them.
 - **`/v1/messages`** drops the request of a client that has left. The server now appends to its log.
