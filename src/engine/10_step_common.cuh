@@ -2474,9 +2474,8 @@ inline bool kv_vmm_apply_sync_locked(
         auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
             if (!pool) return ds41::kv_vmm::MapResult::kFatal;
             try {
-                const int64_t budget_ms = ds41::kv_vmm::grow_budget_ms(engine->cfg.world_size);
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st, budget_ms > 0
-                    ? grow_t0 + std::chrono::milliseconds(budget_ms) : std::chrono::steady_clock::time_point::max());
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st, grow_t0 +
+                    std::chrono::milliseconds(ds41::kv_vmm::grow_policy(engine->cfg.world_size).limit_ms));
             } catch (...) {
                 return ds41::kv_vmm::MapResult::kFatal;
             }
@@ -2597,6 +2596,7 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     int extra_reserve,
     int32_t keep_slot,
     bool allow_evict,
+    ds41::kv_vmm::SlowGrows& grows,
     bool* fatal_out = nullptr
 ) {
     if (fatal_out) *fatal_out = false;
@@ -2665,7 +2665,7 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
     } ops{engine, pool, keep_slot, allow_evict, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)};
 
     const auto r = ds41::kv_vmm::ensure_free_pages(
-        ops, engine->kv_vmm_slow_grows, ds41::kv_vmm::grow_budget_ms(engine->cfg.world_size), hard_need_free,
+        ops, grows, ds41::kv_vmm::grow_policy(engine->cfg.world_size), hard_need_free,
         std::max(0, extra_reserve), pool.vmm_config().headroom_slabs);
     if (fatal_out) *fatal_out = r == ds41::kv_vmm::Ensure::kFatal;
     return r == ds41::kv_vmm::Ensure::kOk;

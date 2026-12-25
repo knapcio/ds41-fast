@@ -483,19 +483,19 @@ static void test_slow_pages_refuse_in_time_and_get_further() {
     }
     REQ_CHECK(refused >= 2 && be.kept == 0 && be.asked == static_cast<int>(pages));
     REQ_CHECK(st.mapped_slabs() == 3);
-
-    // One more page after the limit, 3.7 s in the slowest case measured, still ends well before the deadline.
-    REQ_CHECK(kGrowBudgetMs + 3700 < kDefaultTxTimeoutMs * 2 / 3);
 }
 
-// Rank 0 with up to three workers. Each gets `per_try` pages in one try of 5 s and keeps them after a refusal, as
-// Ds41KvPool::vmm_map_slabs does. A slab has 22 pages and gives 10 free ones.
+// Rank 0 with up to three workers. Each gets `per_try` pages in one try up to the limit and keeps them after a refusal,
+// as Ds41KvPool::vmm_map_slabs does. A slab has 22 pages and gives 10 free ones.
 struct GrowNodes {
     struct Node { int per_try; int kept = 0; };
     std::vector<Node> nodes;
+    GrowPolicy policy = grow_policy(2u);
     int free = 0, left = 400;               // free pages in mapped slabs, and in those that are not mapped
     std::vector<int> parked{};              // free pages that come with each parked prompt
     bool floor = false, fatal = false;      // refused at once for lack of memory; the server has to stop
+    int64_t quick_ms = 4;                   // a transaction that nobody is slow in
+    int64_t clock_ms = 0;
     int tries = 0, releases = 0, evicts = 0;
 
     int free_mapped() const { return free; }
@@ -505,16 +505,17 @@ struct GrowNodes {
         const int slabs = std::min(left / 10, (std::max(0, pages - free) + 9) / 10 + headroom);
         if (slabs == 0) return GrowTry::kNothing;
         ++tries;
-        ms = 4;
         if (fatal) return GrowTry::kFatal;
-        if (floor) return GrowTry::kRefused;
         bool all = true;
         for (Node& n : nodes) {
+            if (floor) continue;
             n.kept = std::min(22 * slabs, n.kept + n.per_try);
             all = all && n.kept == 22 * slabs;
         }
+        clock_ms += ms = all ? quick_ms : policy.limit_ms + 200;
+        if (floor) return GrowTry::kRefused;
         for (Node& n : nodes) if (all || n.kept == 22 * slabs) n.kept = 0; // mapped, or given back after the vote
-        if (!all) { ms = kGrowBudgetMs + 100; return GrowTry::kRefused; }
+        if (!all) return GrowTry::kRefused;
         free += 10 * slabs;
         left -= 10 * slabs;
         return GrowTry::kCommitted;
@@ -526,65 +527,88 @@ struct GrowNodes {
     }
     bool release() { ++releases; for (Node& n : nodes) n.kept = 0; return true; }
     bool nothing_kept() const { return std::all_of(nodes.begin(), nodes.end(), [](const Node& n) { return n.kept == 0; }); }
+    Ensure ensure(SlowGrows& g, int hard, int reserve = 0, int headroom = 0) {
+        return ensure_free_pages(*this, g, policy, hard, reserve, headroom);
+    }
 };
 
 static void test_slow_growth_ends_and_keeps_nothing() {
-    const int64_t two = grow_budget_ms(2u);
-    REQ_CHECK(two == kGrowBudgetMs && grow_budget_ms(1u) == two && grow_budget_ms(3u) == 0 && grow_budget_ms(4u) == 0);
+    // The slowest page measured, and a second for the rollback and the votes, still fit before the deadline.
+    for (uint32_t w = 1u; w <= 4u; ++w) REQ_CHECK(grow_policy(w).limit_ms + 3700 + 1000 < kDefaultTxTimeoutMs && grow_policy(w).repeat == (w <= 2u));
     { // Enough pages: one try for everything, nothing to give back.
         GrowNodes c{{{1000}, {1000}}}; SlowGrows g;
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 10, 2) == Ensure::kOk && c.tries == 1 && c.releases == 0 && c.free == 70);
+        REQ_CHECK(c.ensure(g, 40, 10, 2) == Ensure::kOk && c.tries == 1 && c.releases == 0 && c.free == 70);
     }
     { // Rank 1 gets no page any more after its first ones. Rank 0 always has all of them. The growth gives up, and rank 1
       // must not keep what it has: nothing else would give it back.
-        GrowNodes c{{{1000}, {1000}}}; SlowGrows g;
-        c.nodes[1] = {0, 30};
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 10, 2) == Ensure::kShort && g.given_up);
+        GrowNodes c{{{1000}, {0, 30}}}; SlowGrows g;
+        REQ_CHECK(c.ensure(g, 40, 10, 2) == Ensure::kShort && g.given_up);
         REQ_CHECK(c.nothing_kept() && c.releases == 1 && !g.pages_kept);
         REQ_CHECK(c.tries == kMaxSlowGrows + 2); // the smaller growths without headroom and reserve get one try each
         // The caller drops a parked prompt and asks again: no new round of slow tries for the same request.
         const int before = c.tries;
         c.free += 20;
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 10, 2) == Ensure::kShort && c.tries == before);
+        REQ_CHECK(c.ensure(g, 40, 10, 2) == Ensure::kShort && c.tries == before);
         c.free += 20;
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 10, 2) == Ensure::kOk && c.tries == before);
+        REQ_CHECK(c.ensure(g, 40, 10, 2) == Ensure::kOk && c.tries == before);
         g = {}; // the next request
-        REQ_CHECK(ensure_free_pages(c, g, two, 60, 0, 0) == Ensure::kShort && c.tries == before + kMaxSlowGrows && c.nothing_kept());
+        REQ_CHECK(c.ensure(g, 60) == Ensure::kShort && c.tries == before + kMaxSlowGrows && c.nothing_kept());
     }
     { // The same with prompts to drop: after giving up it drops them and does not try to grow again.
         GrowNodes c{{{1000}, {0}}}; SlowGrows g; c.parked = {15, 15, 15, 15};
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 0, 0) == Ensure::kOk && c.evicts == 3 && c.tries == kMaxSlowGrows && c.nothing_kept());
+        REQ_CHECK(c.ensure(g, 40) == Ensure::kOk && c.evicts == 3 && c.tries == kMaxSlowGrows && c.nothing_kept());
     }
     { // Rank 0 is slow and gets further with every try: 4 slabs at 10 pages per try.
         GrowNodes c{{{10}}}; SlowGrows g;
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 0, 0) == Ensure::kOk && c.tries == 9 && c.nothing_kept() && c.releases == 0);
+        REQ_CHECK(c.ensure(g, 40) == Ensure::kOk && c.tries == 9 && c.nothing_kept() && c.releases == 0);
     }
-    { // Progress that would take 200 tries ends after kMaxGrowWaitMs.
+    // However the time is spent, no growth starts that could end after kMaxGrowWaitMs.
+    const auto in_time = [](const GrowNodes& c) { return c.clock_ms <= kMaxGrowWaitMs + 200; };
+    { // Progress that would take 200 tries.
         GrowNodes c{{{1}}}; SlowGrows g;
-        REQ_CHECK(ensure_free_pages(c, g, two, 90, 0, 0) == Ensure::kShort && g.waited_ms >= kMaxGrowWaitMs);
-        REQ_CHECK(g.waited_ms < kMaxGrowWaitMs + kGrowBudgetMs + 100 && c.nothing_kept() && c.releases == 1);
+        REQ_CHECK(c.ensure(g, 90, 10, 2) == Ensure::kShort && g.given_up && in_time(c) && c.clock_ms > kMaxGrowWaitMs * 9 / 10);
+        REQ_CHECK(c.nothing_kept() && c.releases == 1);
+        // The same request once more, as after a picture that did not fit: it does not get this time again.
+        const int before = c.tries;
+        REQ_CHECK(c.ensure(g, 90, 10, 2) == Ensure::kShort && c.tries == before);
     }
-    { // The growth on top is optional. If it fails, the request goes on, and nothing stays kept.
+    { // Growths that succeed, but slowly, one after the other.
+        GrowNodes c{{{1000}}}; SlowGrows g; c.quick_ms = 4800; c.left = 4000;
+        for (int hard = 10; hard <= 1000; hard += 10) (void)c.ensure(g, hard);
+        REQ_CHECK(in_time(c) && g.given_up && c.free < 1000);
+    }
+    { // Refusals under the limit with a parked prompt dropped after each.
+        GrowNodes c{{{1000}}}; SlowGrows g; c.quick_ms = 4800; c.floor = true; c.parked.assign(100, 1);
+        REQ_CHECK(c.ensure(g, 100, 10, 2) == Ensure::kOk && in_time(c) && c.evicts == 100);
+    }
+    { // The growth on top is optional: one try with headroom and one without. If they fail, the request goes on, and
+      // nothing stays kept. It is not tried again for this request, but a growth that is needed is.
         GrowNodes c{{{1000}, {0}}}; SlowGrows g; c.free = 40;
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 10, 2) == Ensure::kOk && c.nothing_kept() && c.releases == 1);
+        REQ_CHECK(c.ensure(g, 40, 10, 2) == Ensure::kOk && c.nothing_kept() && c.releases == 1 && c.tries == 2);
+        REQ_CHECK(c.ensure(g, 40, 10, 2) == Ensure::kOk && c.tries == 2 && !g.given_up);
+        c.nodes[1].per_try = 1000;
+        REQ_CHECK(c.ensure(g, 60) == Ensure::kOk && c.tries == 3);
     }
     { // Pages from a slow try, then no memory: these pages go back too.
-        GrowNodes c{{{1000}, {5}}}; SlowGrows g; c.nodes[1].kept = 5; c.floor = true; g.pages_kept = true;
-        REQ_CHECK(ensure_free_pages(c, g, two, 40, 0, 0) == Ensure::kShort && c.nothing_kept() && c.tries == 1);
+        GrowNodes c{{{1000}, {5, 5}}}; SlowGrows g; c.floor = true; g.pages_kept = true;
+        REQ_CHECK(c.ensure(g, 40) == Ensure::kShort && c.nothing_kept() && c.tries == 1);
     }
     { // Two ranks that lose and win back the same pages in turn make no progress.
-        SlowGrows g; int tries = 1;
-        while (tries < 1000 && retry_slow_grow(two, 1, 0u, g)) ++tries;
-        REQ_CHECK(tries == 1 && g.waited_ms == 0 && !g.given_up);
-        while (tries < 1000 && retry_slow_grow(two, two, (tries & 1) != 0 ? 7u : 0u, g)) ++tries;
-        REQ_CHECK(tries == kMaxSlowGrows + 1 && g.given_up);
+        SlowGrows g; int tries = 0;
+        const GrowPolicy two = grow_policy(2u);
+        REQ_CHECK(!retry_slow_grow(two, 4, 9u, g) && g.kept == 0u && !g.pages_kept);
+        while (tries < 1000 && retry_slow_grow(two, two.limit_ms, (tries & 1) != 0 ? 7u : 0u, g)) ++tries;
+        REQ_CHECK(tries == kMaxSlowGrows + 1 && g.left == 0);
     }
-    { // Three and four ranks: one try per size as before, however long it took, and no message after it.
-        GrowNodes c{{{1000}, {1000}, {1000}, {0}}}; SlowGrows g; c.parked = {40};
-        REQ_CHECK(ensure_free_pages(c, g, grow_budget_ms(4u), 40, 10, 2) == Ensure::kOk && c.evicts == 1 && c.releases == 0);
-        REQ_CHECK(c.tries == 3 + 2 && g.waited_ms == 0 && !g.given_up);
+    { // Three and four ranks: one try per size as before. Every rank stops before the deadline, so the slow one does not
+      // stop the server, and what it kept helps the next size and then goes back.
+        GrowNodes c{{{1000}, {1000}, {1000}, {0, 30}}, grow_policy(4u)}; SlowGrows g; c.parked = {40};
+        REQ_CHECK(c.ensure(g, 40, 10, 2) == Ensure::kOk && c.evicts == 1 && c.tries == 3 + 2 - 2 && c.releases == 1);
+        REQ_CHECK(c.nothing_kept() && in_time(c));
+        GrowNodes q{{{1000}, {1000}, {1000}, {1000}}, grow_policy(4u)}; g = {}; q.floor = true; q.parked = {15, 15, 15};
+        REQ_CHECK(q.ensure(g, 40, 10, 2) == Ensure::kOk && q.tries == 3 * 3 + 2 && q.releases == 0); // no memory: as before
     }
-    { GrowNodes c{{{1000}}}; SlowGrows g; c.fatal = true; REQ_CHECK(ensure_free_pages(c, g, two, 40, 0, 0) == Ensure::kFatal && c.releases == 0); }
+    { GrowNodes c{{{1000}}}; SlowGrows g; c.fatal = true; REQ_CHECK(c.ensure(g, 40) == Ensure::kFatal && c.releases == 0); }
 }
 
 static void test_vmm_env_defaults_and_rollback() {

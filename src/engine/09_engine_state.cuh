@@ -352,7 +352,6 @@ struct ds41_engine_t {
     bool kv_vmm_enabled = false;
     bool kv_vmm_faulted = false;
     bool kv_vmm_worker_pressure = false;
-    ds41::kv_vmm::SlowGrows kv_vmm_slow_grows; // of the current admission (rank 0)
     uint32_t kv_vmm_next_tx_id = 1u;
     std::chrono::steady_clock::time_point kv_vmm_last_grow{};
     std::chrono::steady_clock::time_point kv_vmm_last_shrink_tick{};
