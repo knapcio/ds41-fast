@@ -624,6 +624,15 @@ inline bool pages_shared_from(const std::vector<int32_t>& table, int32_t entries
     return false;
 }
 
+// Do two slots hold the same physical page of a source?
+inline bool share_a_page(const std::vector<int32_t>& a, const std::vector<int32_t>& b, const PageShareCounts& sc) noexcept {
+    if (!sc.active()) return false;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) { // shared pages keep their place in the table
+        if (a[i] >= 0 && a[i] == b[i] && sc.refs(a[i]) > 0) return true;
+    }
+    return false;
+}
+
 // Pages a child shares with its donor for keep length `len` (64 entries per page).
 inline constexpr int32_t shared_pages_for(int32_t len) noexcept {
     int32_t pages = 0;

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <utility>
 
 #define REQUIRE(cond)                                                                \
     do {                                                                             \
@@ -54,6 +55,21 @@ static void test_measured_cases() {
     REQUIRE(rc::cold_cost(20886, one_node()) < rc::cost(7062, 2560, one_node()));
     REQUIRE(rc::cold_cost(6020, one_node()) > rc::cost(5124, 5124, one_node()));
     REQUIRE(rc::cold_cost(6020, one_node(1)) < rc::cost(5124, 5124, one_node()));
+}
+
+// The next turn of a chat with a pasted file or a tool result. Alone, its checkpoint always pays: the prompt needs one pass
+// either way, and with the cache it has fewer rows.
+static void test_next_turn() {
+    for (const auto& [P, hit] : {std::pair<int, int>{3405, 1762}, {3319, 1688}, {3697, 2077}, {2800, 1700}, {7600, 6000}, {15000, 12000}}) {
+        REQUIRE(rc::pays(P, hit, 0, one_node(), 0) && rc::pays(P, hit, 0, one_node(0, false), 0));
+    }
+    std::mt19937 rng(4);
+    for (int i = 0; i < 20000; ++i) {
+        const int32_t P = 2 + static_cast<int32_t>(rng() % static_cast<uint32_t>(C - 1)), hit = 1 + static_cast<int32_t>(rng() % static_cast<uint32_t>(P - 1));
+        REQUIRE(rc::pays(P, hit, 0, one_node(0, rng() % 2u != 0u), 0));
+    }
+    // Next to another cold prompt that waits, the cold one goes along with it. With a checkpoint it would have to wait for it.
+    REQUIRE(!rc::pays(3405, 1762, 0, one_node(1), 0));
 }
 
 static void test_reuse_that_pays() {
@@ -122,6 +138,24 @@ static void test_review_cases() {
     REQUIRE(ds41::prefill_even_rows(nullptr, 1) == 0);
 }
 
+// What a request itself can share (for_request): the review case of a prompt with a JSON schema.
+static void test_grammar() {
+    // 20,886 tokens with 13,824 cached: with a grammar the chunks of the cold prompt run one by one, so it needs two passes as
+    // well and the reuse is faster. The submit says so with DS41_REQ_FLAG_GRAMMAR.
+    const auto a = plan(20886, 20866, 20886);
+    REQUIRE(!pays(a, rc::for_request(one_node(), false)) && pays(a, rc::for_request(one_node(), true)));
+    const auto b = plan(6020, 6000, 6000);
+    for (int waiting = 0; waiting < 4; ++waiting) REQUIRE(pays(b, rc::for_request(one_node(waiting), true)));
+    // The cost of the chunks one by one says the same.
+    REQUIRE(rc::cost(7062, 2560, one_node(0, false)) < rc::cost(20886, 0, one_node(0, false)));
+    std::mt19937 rng(3);
+    for (int i = 0; i < 20000; ++i) {
+        const int32_t P = 2 + static_cast<int32_t>(rng() % 100000u), s = static_cast<int32_t>(rng() % static_cast<uint32_t>(P));
+        const auto p = one_node(static_cast<int>(rng() % 5u), rng() % 2u != 0u);
+        REQUIRE(rc::pays(P, s, 0, rc::for_request(p, true))); // never away with a grammar
+    }
+}
+
 static void test_no_shared_passes() {
     std::mt19937 rng(1);
     for (int i = 0; i < 20000; ++i) {
@@ -154,8 +188,10 @@ static void test_passes() {
 
 int main() {
     test_measured_cases();
+    test_next_turn();
     test_reuse_that_pays();
     test_review_cases();
+    test_grammar();
     test_no_shared_passes();
     test_passes();
     std::printf("test_reuse_cost_host: PASS\n");

@@ -1934,7 +1934,9 @@ fn engine_submit_with_grammar(
     opts: &ffi::Ds41SubmitOpts,
     grammar: Option<&Arc<json_schema::SchemaMask>>,
 ) -> (i32, Option<u32>, Option<i32>) {
-    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, opts);
+    // The engine compares a cached prefix with a cold prefill at submit, before it sees the grammar.
+    let opts = if grammar.is_some() { opts.with_grammar(engine.info().capabilities) } else { *opts };
+    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, &opts);
     if rc != ffi::DS41_OK {
         return (rc, None, None);
     }
@@ -15363,6 +15365,30 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(matches!(res, Err(GenerationError::Disconnected)), "disconnected submit must abort cleanly");
         assert!(drv.is_healthy());
         assert_eq!(drv.metrics_snapshot().active_slots, 0, "aborted queued submit must not leak a slot");
+    }
+
+    #[test]
+    fn a_submit_with_a_grammar_says_so_if_the_library_knows_the_flag() {
+        let glp = ffi::Ds41SubmitOpts { cache_salt_hash: 7, flags: ffi::DS41_REQ_FLAG_GLP_DISABLE, ..Default::default() };
+        for opts in [ffi::Ds41SubmitOpts::default(), glp] {
+            // An older library, with every other capability: the bit would make it refuse the request.
+            assert_eq!(opts.with_grammar(!ffi::DS41_CAP_REQ_FLAG_GRAMMAR), opts);
+            let new = opts.with_grammar(ffi::DS41_CAP_REQ_FLAG_GRAMMAR);
+            assert_eq!(new, ffi::Ds41SubmitOpts { flags: opts.flags | ffi::DS41_REQ_FLAG_GRAMMAR, ..opts });
+            assert_eq!(new.flags & !ffi::DS41_REQ_FLAG_KNOWN_MASK, 0);
+        }
+
+        let eng = ffi::LoadedEngine::load(default_lib_path(), 4).unwrap();
+        assert_ne!(eng.info().capabilities & ffi::DS41_CAP_REQ_FLAG_GRAMMAR, 0);
+        let params = |request_id| ffi::Ds41ReqParams {
+            request_id, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
+        };
+        let opts = ffi::Ds41SubmitOpts::default().with_grammar(eng.info().capabilities);
+        assert_eq!(engine_submit(&eng, &params(1), &[0, 10, 20], &mut [], &opts).0, ffi::DS41_OK);
+        // What a library does with a bit that it does not know.
+        let unknown = ffi::Ds41SubmitOpts { flags: 1 << 7, ..Default::default() };
+        assert_eq!(engine_submit(&eng, &params(2), &[0, 10, 20], &mut [], &unknown).0, ffi::DS41_ERR_INVALID_ARG);
+        assert_eq!(eng.cancel(1), ffi::DS41_OK);
     }
 
     #[test]

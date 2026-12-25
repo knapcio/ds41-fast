@@ -334,6 +334,38 @@ static void test_consuming_adopt_refused_below_share_horizon() {
     REQUIRE(!pr::pages_shared_from(p.tables[0], 0, empty));
 }
 
+// Who may have read a suspect page after a numerical fault (DS41_PREFIX_SPLIT): the page tables know it also when the donor
+// has left, and when a next turn has taken over the slot of the conversation.
+static void test_slots_that_share_a_page() {
+    ModelPool p(256);
+    const auto share = [&](int a, int b) { return pr::share_a_page(p.tables[a], p.tables[b], p.shares); };
+    REQUIRE(p.append(0, 1100, 1));  // the shared beginning
+    REQUIRE(p.append(9, 1100, 9));  // another conversation
+    REQUIRE(!share(0, 9));
+    for (int c = 1; c <= 3; ++c) {  // three conversations from its checkpoint, of different lengths
+        REQUIRE(p.clone(c, 0, 1100));
+        REQUIRE(p.append(c, 100 * c, 10 + c));
+    }
+    REQUIRE(p.clone(4, 3, 1300));   // a next turn that shares with its conversation
+    REQUIRE(p.append(4, 50, 14));
+    for (int a = 0; a <= 4; ++a) {
+        for (int b = 0; b <= 4; ++b) REQUIRE(a == b || (share(a, b) && share(b, a)));
+        REQUIRE(!share(a, 9) && !share(9, a));
+    }
+    p.reset(0);                     // the beginning is thrown out: its pages live on in the conversations
+    REQUIRE(share(1, 2) && share(2, 4) && !share(1, 9) && !share(0, 1));
+    REQUIRE(p.truncate(2, 1110));   // a consuming adoption keeps them
+    REQUIRE(share(1, 2));
+    for (int s : {1, 3, 4}) p.reset(s);
+    REQUIRE(!share(2, 9) && p.accounting_ok());
+    // Below one page nothing is shared, only copied.
+    REQUIRE(p.append(5, 40, 5) && p.clone(6, 5, 40) && !share(5, 6));
+    pr::PageShareCounts none;
+    REQUIRE(!pr::share_a_page({1, 2}, {1, 2}, none));
+    p.shares.add(7);
+    REQUIRE(!pr::share_a_page({-1, 3}, {-1, 7}, p.shares) && pr::share_a_page({-1, 7}, {-1, 7, 8}, p.shares));
+}
+
 // P1: parked tokens after a consuming adoption: the adopted slot leaves and links to it stop
 // discounting.
 static void test_budget_without_adopted_donor() {
@@ -457,6 +489,7 @@ int main() {
     test_clone_is_isolated();
     test_fuzz_shared_pages();
     test_consuming_adopt_refused_below_share_horizon();
+    test_slots_that_share_a_page();
     test_budget_without_adopted_donor();
     test_share_plan_recomputed_after_abandon();
     test_lineage_lru_and_cap();

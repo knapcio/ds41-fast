@@ -1651,8 +1651,11 @@ inline ds41::prefix_resume::Plan plan_l20_resume_locked(
 }
 
 // Prefix-cache outcome counters of one request, once its reuse is final: at admission, or for a
-// held request (DS41_PREFIX_INFLIGHT_SHARE) when it leaves the hold.
-inline void note_prefix_outcome_locked(ds41_engine_t* engine, const ActiveReq& r) noexcept {
+// held request (DS41_PREFIX_INFLIGHT_SHARE) when it leaves the hold. With DS41_PREFIX_SPLIT a queued prompt may still begin to
+// wait, so a miss counts at its first chunk.
+inline void note_prefix_outcome_locked(ds41_engine_t* engine, ActiveReq& r) noexcept {
+    if (r.prefix_outcome_noted || r.split_key != 0ULL) return;
+    r.prefix_outcome_noted = true;
     auto& ps = engine->prefix_stats;
     switch (r.prefix_kind) {
         case DS41_PREFIX_KIND_EXACT:  ps.exact_hits++; break;
@@ -1728,7 +1731,7 @@ inline bool waits_for_prefill(const ActiveReq& q) noexcept {
 }
 inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noexcept {
     const int32_t end = std::min(static_cast<int32_t>(q.prompt.size()), q.prefill_done + engine->max_prefill_chunk);
-    return waits_for_prefill(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 && q.split_key == 0ULL &&
+    return waits_for_prefill(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 &&
            !is_vision_chunk(engine, q, q.prefill_done, end);
 }
 
@@ -1756,17 +1759,22 @@ inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine
     return p;
 }
 
+// The same as the request itself sees it.
+inline ds41::reuse_cost::Passes expert_passes_for_locked(const ds41_engine_t* engine, const ActiveReq& r) {
+    return ds41::reuse_cost::for_request(expert_passes_locked(engine), r.grammar.active());
+}
+
 // Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
 inline bool reuse_pays(uint64_t request_id, int32_t P, const char* what, int32_t start, int32_t first_chunk,
-                       const ds41::reuse_cost::Passes& passes) {
-    if (ds41::reuse_cost::pays(P, start, first_chunk, passes)) return true;
+                       const ds41::reuse_cost::Passes& passes, int64_t margin = ds41::reuse_cost::kMargin) {
+    if (ds41::reuse_cost::pays(P, start, first_chunk, passes, margin)) return true;
     std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
                  static_cast<unsigned long long>(request_id), P, what, start, passes.waiting);
     return false;
 }
 
-// Every running request as a donor candidate, oldest admission first.
-inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(const ds41_engine_t* engine) {
+// Every running request as a donor candidate, oldest admission first. `internal`: for an internal request (DS41_PREFIX_SPLIT).
+inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(const ds41_engine_t* engine, bool internal) {
     std::vector<ds41::prefix_resume::LiveDonor> out;
     out.reserve(engine->reqs.size());
     const auto& pool = engine->tp4_runtime.kv_pool();
@@ -1791,7 +1799,8 @@ inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(con
         d.cancelled = q.cancelled;
         d.faulted = q.faulted() || engine->tp4_runtime.slot_state_faulted(q.slot_id);
         d.waiting = q.inflight_hold.active();
-        d.no_reuse = q.vision_no_park || q.resume_no_park || q.live_donor_refused;
+        d.no_reuse = q.vision_no_park || q.resume_no_park || q.live_donor_refused ||
+                     (internal && !ds41::prefix_split::may_lead_internal(q.prefill_done, suspended != nullptr));
         d.prov = engine->slot_resume_prov[static_cast<size_t>(q.slot_id)];
         out.push_back(d);
     }
@@ -1810,11 +1819,22 @@ inline bool donor_history_matches_locked(
     return h.size() >= static_cast<size_t>(keep_len) && std::equal(prompt, prompt + keep_len, h.begin());
 }
 
+// For ds41::prefix_split::closes_circle(): replaces `id` by the request that it waits for.
+inline bool next_leader_locked(const ds41_engine_t* engine, uint64_t& id) noexcept {
+    const auto it = engine->reqs.find(id);
+    if (it == engine->reqs.end() || !it->second.inflight_hold.active()) return false;
+    const auto& h = it->second.inflight_hold;
+    const auto lead = engine->reqs.find(h.leader_id);
+    if (lead == engine->reqs.end() || lead->second.admit_serial != h.leader_serial) return false;
+    id = h.leader_id;
+    return true;
+}
+
 // Plan a held request again: against the running requests and, since its leader may have parked
 // (finished, or cancelled with DS41_PREFIX_CANCEL_PARK), the parked slots.
 inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_engine_t* engine, const ActiveReq& r) {
     namespace pr = ds41::prefix_resume;
-    std::vector<pr::LiveDonor> donors = live_prefix_donors_locked(engine);
+    std::vector<pr::LiveDonor> donors = live_prefix_donors_locked(engine, r.split_key != 0ULL);
     auto parked = engine->parked_mgr.lcp_candidates_in_namespace(
         r.prompt.data(), r.prompt.size(), pr::kMinInflightShareTokens, r.cache_ns_id, r.cache_salt_id);
     std::sort(parked.begin(), parked.end(), [](const auto& a, const auto& b) {
@@ -1857,7 +1877,12 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     }
     // The leader may have left without the prefix that made the wait worth it.
     if (c.action != pr::InflightAction::kNone && !r.has_vision && r.images.empty() &&
-        !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk, expert_passes_locked(engine))) {
+        !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk,
+                    expert_passes_for_locked(engine, r))) {
+        c = pr::InflightChoice{};
+    }
+    if (engine->prefix_split_enabled && c.action == pr::InflightAction::kHold &&
+        ds41::prefix_split::closes_circle(r.params.request_id, c.request_id, [&](uint64_t& x) { return next_leader_locked(engine, x); })) {
         c = pr::InflightChoice{};
     }
     return c;
@@ -1893,17 +1918,47 @@ inline std::vector<ds41::prefix_split::Leader> split_leaders_locked(const ds41_e
     return out;
 }
 
+inline ds41::prefix_split::Party split_party(const ds41_engine_t* engine, uint64_t id, const ActiveReq& q) noexcept {
+    return {q.admit_serial, q.inflight_hold.active() && q.inflight_hold.split ? q.inflight_hold.leader_serial : 0u,
+            q.split_key != 0ULL, q.cancelled, q.faulted(), engine->slice.suspended_part(id) != nullptr};
+}
+
+inline ds41::prefix_resume::InflightChoice split_hold_choice(const ds41::prefix_split::Leader& l) noexcept {
+    ds41::prefix_resume::InflightChoice c{ds41::prefix_resume::InflightAction::kHold, {}, l.slot_id, l.request_id, l.serial, l.prefill_done, true};
+    c.plan.keep_len = c.plan.replay_start = c.plan.lcp = l.len;
+    return c;
+}
+
+// Prompts that were queued before anybody shared their beginning wait for the new internal request too, if they have not
+// computed a row yet. Several conversations often start at once, and the first one would compute the beginning a second time.
+inline void hold_queued_prompts_locked(ds41_engine_t* engine, uint64_t leader_id) {
+    namespace ps = ds41::prefix_split;
+    const int32_t min_len = ps::kCheckpointMinTokens;
+    for (auto& [id, q] : engine->reqs) {
+        if (!waits_for_prefill(q) || q.has_vision || !q.images.empty() || !ps::may_start_waiting(split_party(engine, id, q), q.prefill_done)) {
+            continue;
+        }
+        const int32_t P = static_cast<int32_t>(q.prompt.size());
+        const auto leaders = split_leaders_locked(engine, q.cache_ns_id, q.cache_salt_id);
+        const int best = ps::pick_leader(leaders, q.prompt.data(), P, 0, min_len, expert_passes_for_locked(engine, q).shared());
+        if (best < 0 || leaders[static_cast<size_t>(best)].request_id != leader_id) continue;
+        if (ps::closes_circle(id, leader_id, [&](uint64_t& x) { return next_leader_locked(engine, x); })) continue;
+        const auto& l = leaders[static_cast<size_t>(best)];
+        if (!ps::continuation_allowed(l.len, P, engine->max_prefill_chunk, prefix_dispatch_thresholds(engine, q.glp_active))) continue;
+        hold_for_leader_locked(q, id, split_hold_choice(l));
+    }
+}
+
 // Does a live request still wait for the internal request with this serial?
 inline bool split_awaited_locked(const ds41_engine_t* engine, uint64_t serial) noexcept {
-    return std::any_of(engine->reqs.begin(), engine->reqs.end(), [serial](const auto& kv) {
-        const auto& h = kv.second.inflight_hold;
-        return h.active() && h.split && h.leader_serial == serial && !kv.second.cancelled && !kv.second.faulted();
+    return std::any_of(engine->reqs.begin(), engine->reqs.end(), [&](const auto& kv) {
+        return ds41::prefix_split::waits_for(split_party(engine, kv.first, kv.second), serial);
     });
 }
 
 // What a request that starts from the parked checkpoint `donor` records about it. A shared beginning is no part of the
-// conversation: without tokens the link joins no lineage (DS41_PREFIX_CHAIN_MAX) and gives no discount. It still names
-// the donor, which goes when its child has a numerical fault.
+// conversation: without tokens the link joins no lineage (DS41_PREFIX_CHAIN_MAX) and gives no discount. Who holds its
+// pages is a question for the page tables (Ds41KvPool::slots_share_pages), as after a numerical fault.
 inline ds41::ParkedSlotPrefixManager::ShareLink share_link_of_locked(ds41_engine_t* engine, int32_t donor, int32_t hit_len) {
     const uint64_t key = engine->parked_mgr.split_key(donor);
     if (key != 0ULL) engine->split_ledger.used(key);
@@ -1959,6 +2014,29 @@ inline bool finish_split_hold_locked(ds41_engine_t* engine, uint64_t id, ActiveR
                  committed ? "attach" : "release (cold prefill)", static_cast<unsigned long long>(id), r.slot_id,
                  committed ? m.hit_len : 0, P, committed ? m.slot_id : -1, held_ms);
     return true;
+}
+
+// DS41_PREFIX_SPLIT: a request that waits in a circle, or for something that does not move, prefills cold (HoldWatch).
+inline void drop_stuck_holds_locked(ds41_engine_t* engine, const std::vector<std::pair<uint64_t, uint64_t>>& held) {
+    uint64_t state = (static_cast<uint64_t>(engine->slice.generation) << 32) + static_cast<uint64_t>(engine->slice.layer);
+    for (const auto& [_, q] : engine->reqs) state += static_cast<uint64_t>(q.prefill_done) + static_cast<uint64_t>(q.next_pos) + 1u;
+    const bool waiting = !engine->vision_jobs.waits() && std::any_of(held.begin(), held.end(), [&](const auto& h) {
+        return engine->reqs.at(h.second).inflight_hold.active();
+    });
+    const double now_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool stuck = engine->split_hold_watch.stuck(waiting, state, now_ms);
+    for (const auto& serial_id : held) {
+        const uint64_t id = serial_id.second;
+        ActiveReq& r = engine->reqs.at(id);
+        if (!r.inflight_hold.active()) continue;
+        const bool circle = ds41::prefix_split::closes_circle(id, r.inflight_hold.leader_id,
+                                                              [&](uint64_t& x) { return next_leader_locked(engine, x); });
+        if (!circle && !stuck) continue;
+        std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu gives up waiting for req=%llu (%s): cold prefill\n",
+                     static_cast<unsigned long long>(id), static_cast<unsigned long long>(r.inflight_hold.leader_id),
+                     circle ? "a circle" : "no progress");
+        r.inflight_hold = ds41::prefix_resume::InflightHold{};
+    }
 }
 
 // Rank 0, between two commands of a step: every held request whose leader completed a chunk or left
@@ -2054,6 +2132,7 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
             });
         if (out == pr::HoldOutcome::kFatal) return false;
     }
+    if (engine->prefix_split_enabled) drop_stuck_holds_locked(engine, held);
     return true;
 }
 

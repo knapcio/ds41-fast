@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "ds41_prefix_resume.hpp"
+#include "ds41_sched.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -38,10 +39,10 @@ inline bool enabled_from_env(int world) noexcept {
     return world >= 1 && world <= 2 && e != nullptr && std::strcmp(e, "1") == 0;
 }
 
-// Shortest beginning worth its own prefill. A prompt end below 512 tokens gets no copied checkpoint, so that is also
-// the lower bound.
+// Shortest beginning worth its own prefill: a prompt end below 512 tokens gets no copied checkpoint. From there on it pays. The
+// first token of a prompt behind 600 stored tokens takes 0.16 instead of 1.1 s on two nodes and 0.7 instead of 7.3 s on one.
+// The conversation that has it computed pays about 0.5 s on two nodes.
 inline constexpr int32_t kCheckpointMinTokens = 512;
-inline constexpr int32_t min_tokens(int world) noexcept { return world == 1 ? kCheckpointMinTokens : 1024; }
 // Longest rest: one short chunk (DS41_PREFIX_MICRO_CONT), or as long as the beginning. A longer chunk behind a cached
 // beginning runs alone. So where cold prompts share a pass over the experts, only the short one is sure to be faster.
 inline constexpr int32_t max_rest(int32_t cut, bool short_only = false) noexcept {
@@ -150,6 +151,104 @@ inline int pick_leader(const std::vector<Leader>& leaders, const int32_t* prompt
         if (best < 0 || l.len > leaders[static_cast<size_t>(best)].len) best = static_cast<int>(i);
     }
     return best;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Waiting for a shared beginning
+
+// A request as these rules see it.
+struct Party {
+    uint64_t serial = 0;    // admission
+    uint64_t leader = 0;    // the internal request that it waits for, 0 = none
+    bool internal = false;
+    bool cancelled = false;
+    bool faulted = false;
+    bool suspended = false; // its chunk stands between two layers and still owns the slot
+};
+inline bool waits_for(const Party& q, uint64_t leader) noexcept {
+    return q.leader == leader && !q.cancelled && !q.faulted;
+}
+// May a prompt that is queued already wait for a new internal request? Not if it has computed something.
+inline bool may_start_waiting(const Party& q, int32_t prefill_done) noexcept {
+    return !q.internal && q.leader == 0u && !q.cancelled && !q.faulted && !q.suspended && prefill_done == 0;
+}
+// An internal request can wait for a running prompt too (DS41_PREFIX_INFLIGHT_SHARE), but only for one that has computed
+// something: the others wait for the internal request.
+inline bool may_lead_internal(int32_t prefill_done, bool suspended) noexcept { return prefill_done > 0 || suspended; }
+
+// Would `id` wait for itself if it waited for `leader`? next(x) replaces x by the request that x waits for, false = by nobody.
+// A chain that does not end is a circle as well. Nobody may begin to wait then: such requests would never run.
+template <class Next>
+bool closes_circle(uint64_t id, uint64_t leader, Next&& next) {
+    for (int i = 0; i < 1024; ++i) {
+        if (leader == id) return true;
+        if (!next(leader)) return false;
+    }
+    return true;
+}
+
+// The last resort for an error in these rules: requests wait, and for kIdleSteps steps and kIdleMs nothing has moved (`state`,
+// a sum over the progress of all requests). Then they compute their prompts.
+struct HoldWatch {
+    static constexpr int kIdleSteps = 64;
+    static constexpr double kIdleMs = 2000;
+    uint64_t state = 0;
+    int steps = 0;
+    double since_ms = 0;
+    bool stuck(bool waiting, uint64_t new_state, double now_ms) noexcept {
+        if (!waiting || new_state != state) {
+            state = new_state;
+            steps = 0;
+            since_ms = now_ms;
+            return false;
+        }
+        return ++steps >= kIdleSteps && now_ms - since_ms >= kIdleMs;
+    }
+};
+
+// An internal request that nobody waits for any more is cancelled. awaited(serial): does somebody wait for it? The step looks at
+// the requests in the order of their ids, so the clients, whose ids are smaller, come first.
+template <class Awaited>
+bool given_up(const Party& q, Awaited&& awaited) {
+    return q.internal && !q.cancelled && !awaited(q.serial);
+}
+// A cancelled request leaves at once. But the client stops stepping the engine when its last request has left, and a suspended
+// chunk needs more steps. So the last one that waited for such an internal request, which is given up, leaves after it.
+template <class Awaited>
+bool stays_with_leader(const Party& q, const Party& leader, Awaited&& awaited) {
+    return q.cancelled && q.leader != 0u && q.leader == leader.serial && leader.suspended && !awaited(leader.serial);
+}
+// An internal request stands in the prefill queue where the first prompt that waits for it would stand without it, with `rows`
+// left behind what the internal request has computed. Then it delays nobody whom that prompt would not delay.
+inline void take_place(PrefillQueueItem& q, int32_t rows, uint32_t wait_turns, uint64_t arrival) noexcept {
+    q.place_tokens = q.place_tokens > 0 ? std::min(q.place_tokens, rows) : rows;
+    q.wait_turns = std::max(q.wait_turns, wait_turns);
+    q.arrival = std::min(q.arrival, arrival);
+}
+
+// A client's submit beside internal requests. `helper` is the one that was made for this submit, 0 = none.
+//   submit()            one try, returns a status;
+//   withdraw(id, idle)  takes an internal request out, with idle only if no request waits for it. Returns true if it left;
+//   next()              an internal request that may be in the way of the client, 0 = none.
+// No room (`full`): they leave one at a time until the client fits, its own helper first. No memory: the client tries again
+// without its helper. If the client fails for good, its helper must not stay behind: when no client is left, nobody steps
+// the engine, and the helper would keep its slot.
+template <class Status, class Submit, class Withdraw, class Next>
+Status submit_beside(uint64_t helper, Status ok, Status full, Status no_memory, Submit&& submit, Withdraw&& withdraw, Next&& next) {
+    for (;;) {
+        const Status st = submit();
+        if (st == ok) return st;
+        const bool retry = st == full || (st == no_memory && helper != 0u);
+        if (helper != 0u) {
+            const uint64_t id = helper;
+            helper = 0u;
+            const bool left = withdraw(id, /*idle=*/!retry);
+            if (!retry || (!left && st != full)) return st;
+            if (left) continue;
+        }
+        const uint64_t id = retry ? next() : 0u;
+        if (id == 0u || !withdraw(id, /*idle=*/false)) return st;
+    }
 }
 
 } // namespace ds41::prefix_split

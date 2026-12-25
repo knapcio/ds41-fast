@@ -200,6 +200,8 @@ struct PrefillQueueItem {
     int32_t  unblock_tokens   = 0;
     uint64_t arrival          = 0; // admission order (ActiveReq::admit_serial), smaller = earlier
     int32_t  even_rows        = 0; // for next_long_chunk(), 0 = full chunks and a rest
+    int32_t  place_tokens     = 0; // DS41_PREFIX_SPLIT: sorted as if this many rows were left, 0 = remaining_tokens
+    int32_t  order_tokens() const noexcept { return place_tokens > 0 ? place_tokens : remaining_tokens; }
 };
 
 struct PrefillFairness {
@@ -258,7 +260,7 @@ inline size_t first_long_prompt(const std::vector<PrefillQueueItem>& longs, cons
     size_t best = 0;
     if (!order.srtf || order.tie_rows <= 0 || longs.empty() || order.aged(longs[0]) || longs[0].unblock_tokens > 0) return best;
     for (size_t i = 1; i < longs.size(); ++i) {
-        if (longs[i].remaining_tokens - longs[0].remaining_tokens > order.tie_rows) break; // sorted by it
+        if (longs[i].order_tokens() - longs[0].order_tokens() > order.tie_rows) break; // sorted by it
         if (longs[i].arrival < longs[best].arrival) best = i;
     }
     return best;
@@ -419,7 +421,7 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
                 const bool lead_a = a.unblock_tokens > 0, lead_b = b.unblock_tokens > 0;
                 if (lead_a != lead_b) return lead_a;
                 if (a.unblock_tokens != b.unblock_tokens) return a.unblock_tokens < b.unblock_tokens;
-                if (a.remaining_tokens != b.remaining_tokens) return a.remaining_tokens < b.remaining_tokens;
+                if (a.order_tokens() != b.order_tokens()) return a.order_tokens() < b.order_tokens();
             }
         }
         if (a.wait_turns != b.wait_turns) return a.wait_turns > b.wait_turns;

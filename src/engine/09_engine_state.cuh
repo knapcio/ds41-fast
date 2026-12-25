@@ -330,6 +330,7 @@ struct ds41_engine_t {
     // shared beginning of new conversations. Set at init.
     bool prefix_split_enabled = false;
     ds41::prefix_split::Ledger split_ledger;
+    ds41::prefix_split::HoldWatch split_hold_watch;
     uint64_t split_id_clock = 0ULL;
     // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
     bool l20_ckpt_enabled = false;
