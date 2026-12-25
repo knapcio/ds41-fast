@@ -992,7 +992,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include <cuda_runtime.h>
 
 namespace ds41::tp2_wave_lm { struct LayerMajorGate; }
-namespace ds41::tp2_split_moe { struct Tp2CombineState; struct Tp2CombineTx; }
+namespace ds41::tp2_split_moe { struct Tp2CombineState; struct Tp2CombineTx; struct PromoOrders; }
 namespace ds41::hfd {
 class HfdDeviceBank;
 }
@@ -5936,6 +5936,7 @@ private:
     uint64_t*      d_tp2_req_seq_       = nullptr; // [1]
     uint32_t*      d_tp2_wait_req_      = nullptr; // [1]
     uint32_t*      d_tp2_promo_barrier_ = nullptr; // [kTp2PromoCtrWords]
+    ds41::tp2_split_moe::PromoOrders* d_tp2_promo_orders_ = nullptr; // [1]
     int32_t*       d_tp2_hot_ei_map_    = nullptr; // [384]
     int32_t*       d_tp2_cold_ei_map_   = nullptr; // [384]
     int32_t*       d_tp2_cold_eids_     = nullptr; // [384]

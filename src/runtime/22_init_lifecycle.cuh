@@ -2884,6 +2884,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_dev_z(&d_tp2_wait_req_,      sizeof(uint32_t), "d_tp2_wait_req") ||
         !alloc_dev_z(&d_tp2_promo_barrier_, ds41::tp2_split_moe::kTp2PromoCtrWords * sizeof(uint32_t),
                      "d_tp2_promo_barrier") ||
+        !alloc_dev_z(&d_tp2_promo_orders_,  sizeof(ds41::tp2_split_moe::PromoOrders), "d_tp2_promo_orders") ||
         !alloc_dev_z(&d_tp2_hot_ei_map_,    static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_hot_ei_map") ||
         !alloc_dev_z(&d_tp2_cold_ei_map_,   static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_cold_ei_map") ||
         !alloc_dev_z(&d_tp2_cold_eids_,     static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_cold_eids") ||
@@ -3298,6 +3299,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_req_seq_);
     freep(d_tp2_wait_req_);
     freep(d_tp2_promo_barrier_);
+    freep(d_tp2_promo_orders_);
     freep(d_tp2_hot_ei_map_);
     freep(d_tp2_cold_ei_map_);
     freep(d_tp2_cold_eids_);

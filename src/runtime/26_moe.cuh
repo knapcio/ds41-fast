@@ -422,7 +422,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
-                     early_promote ? promo_cfg.grid_ctas : 0}),
+                     early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }
@@ -430,7 +430,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
                     tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
                     d_tp2_num_cold_, tp2_gpu_fault_dev_, cold_stream, 200000000u, comm_.ring_fault_dev,
-                    d_cold_ptrs_mut, d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
+                    d_cold_ptrs_mut, d_tp2_cold_eids_, d_tp2_cold_active_ptrs_, d_tp2_promo_orders_),
                     "tp2 wait_cold", err_out)) {
                 return false;
             }
@@ -466,7 +466,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
                     d_moe_act_fp8_, dead_act_bytes,
-                    d_moe_act_sc_, dead_sc_bytes, early_promote),
+                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_),
                     "tp2 release_cold_staging_and_discard_l2", err_out);
         };
 
