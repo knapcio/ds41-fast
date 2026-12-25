@@ -62,6 +62,7 @@
 #include "ds41_prefill_w2_cdfp16_cuda.cuh"
 #include "ds41_prefill_wob_canon4.cuh"
 #include "ds41_prefill_superbatch.cuh"
+#include "ds41_engram_p32k_double_buf.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_sharded_reads.cuh"
 #include "ds41_dspark_wait_l2pf.hpp"

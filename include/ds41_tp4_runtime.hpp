@@ -4020,9 +4020,22 @@ private:
         uint8_t*             act_scale;
         int                  rows;
         int                  class_rows; // picks the kernel, the same number on every rank
+        // One rank: the mHC coefficients of that attention, null to leave them to it. With them h4_out may be null.
+        float*               next_pre  = nullptr;
+        float*               next_post = nullptr;
+        float*               next_comb = nullptr;
     };
+    // True if the coefficients are done.
     template <class Sub>
-    void launch_ffn_to_next(int layer_id, const LayerWeights& next_lw, const Sub* d_sub, const FfnToNextRows& v);
+    bool launch_ffn_to_next(int layer_id, const LayerWeights& next_lw, const Sub* d_sub, const FfnToNextRows& v);
+    // P21B: the split mHC weights of one sublayer, null if there are none, and room for the pre-mix of `grid` CTAs.
+    const uint4* p21b_hilo(const DenseTensorView& hc_fn, const __nv_bfloat16* packed) const;
+    __nv_bfloat16* p21b_x_scratch(int grid) const;
+    // kMhcW1AttnBf16: run_attention_sublayer() may leave [M, H] BF16 in its output, and whether it did.
+    bool attn_out_bf16_ok_ = false;
+    bool attn_out_bf16_    = false;
+    // DS41_PREFILL_MHC_W1: `mode` for `rows` rows of a prefill chunk that all stay on this rank.
+    bool mhc_w1(int mode, int rows) const noexcept;
     bool run_kv_source_write(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -4745,7 +4758,8 @@ private:
     __nv_bfloat16* d_qr_          = nullptr; // [max_M, 1280]
     __nv_bfloat16* d_q_local_     = nullptr; // [max_M, H_local, 512]
     __nv_bfloat16* d_kv_win_cur_  = nullptr; // [max_M, 512]
-    __nv_bfloat16* d_o_local_     = nullptr; // [max_M, H_local, 512]
+    __nv_bfloat16* d_o_local_     = nullptr; // [scratch_arena::o_local_rows(), H_local, 512]
+    size_t         o_local_bytes_ = 0u;      // what it really has. Check this, not max_batch_tokens
     __nv_bfloat16* d_o_mid_local_ = nullptr; // [max_M, o_groups_local * 1024]
     float*         d_comp_ckv_    = nullptr; // [max_M, 512]
     float*         d_comp_cscore_ = nullptr; // [max_M, 512]
@@ -5591,7 +5605,9 @@ private:
     // DS41_PREFILL_STREAM: the cold experts of a prefill as one stream, idle without the switch.
     bool init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig& banks);
     static uint64_t tp2_guess_bytes() noexcept;
-    bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out);
+    // Rows that still wait for their norm (P43B) come with its weight and factors, others with null.
+    bool launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, const __nv_bfloat16* d_norm,
+                                 const float* d_inv_rms, std::string* err_out);
     void tp2_stream_guess(int layer);
     ds41::tp2::PrefillStream tp2_pf_stream_;
     int      tp2_guess_layer_ = -1; // whose experts h_tp2_guess_blk_ counts once `stream_` is idle
@@ -5653,6 +5669,9 @@ private:
     // Frame of the chunk whose attention runs. forward_single_layer_impl() then stops in front of the routed experts.
     const Tp1LmFrame* tp1_lm_frame_ = nullptr;
     int      tp1_lm_layer_     = 0;    // its layer
+    // The attention of `layer` starts from h4_b, moe_out, hc_post and hc_comb of the frame instead of d_h4_a_.
+    bool     tp1_lm_one_pass(int layer, int rows) const noexcept;
+    bool     tp1_lm_one_pass_  = false; // for the call that runs
     bool     tp1_lm_has_shared(int layer) const noexcept;
     int      tp1_lm_subs_      = 0;    // most chunks of one sweep, 0 = off
     bool     tp1_lm_tail_      = false; // DS41_TP1_LAYER_MAJOR_TAIL
@@ -5807,6 +5826,7 @@ private:
     std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_slot_maps_;           // W1 and W3 of slot i at 2i, 2i + 1
     ds41::tp2_prefill_tma::WaveTable*                  h_tp2_pf_tma_     = nullptr; // pinned [2]
     ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
+    bool                                               tp2_w2_one_fence_ = false;   // DS41_W2_ONE_FENCE
     uint32_t*      d_tp2_pf_ticket_     = nullptr; // [tp2_ticket_words(tp2_sweep_max_rows())]
 };
 

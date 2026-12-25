@@ -308,6 +308,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.ticket      = d_tp2_pf_ticket_ + tp2_ticket_words(c.first_row);
     w.w2_ctr      = ctrs;
     w.sm_count    = sm_count_;
+    w.one_fence   = tp2_w2_one_fence_;
     return check_cuda(launch_tp2_prefill_wave_tma(w, stream_), "tp2 wave tma", err_out);
 }
 
@@ -379,7 +380,8 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
 // Counts on the GPU which experts `layer` will probably use: its router on `d_x`, the input of the experts one layer
 // before. Behind the top-6 of that layer, whose scores nobody needs any more. The counts travel with the CSR. Several
 // chunks that share the next sweep call this one after the other, and their counts add up.
-bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows, std::string* err_out) {
+bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x, int rows,
+                                             const __nv_bfloat16* d_norm, const float* d_inv_rms, std::string* err_out) {
     namespace wl = ds41::tp2_wave_lm;
     if (tp2_guess_layer_ != layer) tp2_guess_chunks_ = 0;
     tp2_guess_layer_ = layer;
@@ -388,11 +390,21 @@ bool Ds41Tp4Runtime::launch_tp2_stream_guess(int layer, const __nv_bfloat16* d_x
         return true;
     }
     const LayerWeights& w = weights_->layer(layer);
-    if (w.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16) return true;
+    if (w.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16 ||
+        (d_norm != nullptr && (reinterpret_cast<uintptr_t>(w.ffn_gate_weight.data) & 15u) != 0u)) {
+        return true;
+    }
     int at = 0;
     for (const auto& s : wl::guess_slices(rows)) {
         if (s.rows == 0) continue;
         float* const raw = d_router_raw_ + static_cast<size_t>(at) * kNumRoutedExperts;
+        if (d_norm != nullptr) {
+            ds41::prefill_attn_opt::launch_ffn_router_p43b(
+                d_x + static_cast<size_t>(s.first) * kHiddenSize, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
+                raw, s.rows, {d_norm, d_inv_rms + s.first, nullptr, nullptr, nullptr, 0}, stream_);
+            at += s.rows;
+            continue;
+        }
         if (!check_cuda(launch_linear_dense<false, 2>(d_x + static_cast<size_t>(s.first) * kHiddenSize,
                                                       w.ffn_gate_weight.data, w.ffn_gate_weight.dtype, raw, s.rows,
                                                       kNumRoutedExperts, kHiddenSize, 1.0f, nullptr, stream_),
@@ -681,6 +693,7 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     }
     const auto raw = nvme_spec().blob_offsets();
     if (init_tp2_wave_w2(I) != cudaSuccess) return off("the W2 wave kernels have no shared memory");
+    tp2_w2_one_fence_ = ds41::prefill_p24a::env_w2_one_fence();
     tma::SlotIndex& index = tp2_pf_slot_index_;
     index.clear(raw);
     bool ok = true;

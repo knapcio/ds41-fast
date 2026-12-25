@@ -347,6 +347,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_FA_FAST_START", "3", kOn, [] { return n(ds41::prefill_cqsp64::env_prefill_fa_fast_start()); }},
         {"DS41_PREFILL_28B_UNBLOCKED_C1", "1", kOn, [] { return b(ds41::paired_32k::env_paired_32k_unblocked_c1()); }},
         {"DS41_PF_SCRATCH", "1", kOn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
+        {"DS41_SCRATCH_FIT", "1", kOn, [] { return b(ds41::scratch_arena::env_scratch_fit()); }},
         {"DS41_HOST_WFET", "0", kOptIn, [] { return b(ds41::arm64_wfet::parse_enable_str(std::getenv("DS41_HOST_WFET"))); }},
 
         // Test, debug and profiling switches
