@@ -185,7 +185,8 @@ Measured on 2026-12-25 on one DGX Spark with v0.19.0: default settings, CUDA 13.
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) test | Result |
 | :--- | :--- |
 | Decode, 8 streams together | 25.7&nbsp;tok/s |
-| Cold prefill, 32K / 128K | 6,101 / 4,928&nbsp;tok/s |
+| Cold prefill, 32K / 128K, tokens / TTFT | 4,226 / 4,523&nbsp;tok/s |
+| The same, net of the 2.38&nbsp;s for a very short prompt ([how](benchmarks.md#how-sparkdash-measures)) | 6,101 / 4,928&nbsp;tok/s |
 
 The first requests after a start are slower, because the experts they need are not in RAM yet. Send a few prompts before you measure.
 

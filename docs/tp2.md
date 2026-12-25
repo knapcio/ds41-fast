@@ -220,7 +220,8 @@ Measured on 2026-12-25 on two DGX Sparks with one 200G cable and v0.19.0: defaul
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) test | Result |
 | :--- | :--- |
 | Decode, 8 streams together | 92.4&nbsp;tok/s |
-| Cold prefill, 32K / 128K | 8,550 / 8,363&nbsp;tok/s |
+| Cold prefill, 32K / 128K, tokens / TTFT | 7,608 / 8,117&nbsp;tok/s |
+| The same, net of the 0.47&nbsp;s for a very short prompt ([how](benchmarks.md#how-sparkdash-measures)) | 8,550 / 8,363&nbsp;tok/s |
 
 The first requests after a start are slower, because the experts they need are not in RAM yet. Send a few prompts before you measure.
 
