@@ -90,7 +90,7 @@ static void test_widths() {
         const bool tp2 = k == 1152, tp3 = k == 768, tp4 = k == 576;
         CHECK(w2::lpt_width(k) == (tp2 || tp3 || tp4 || k == 512));
         CHECK(w2::c1_width(k) == (tp3 || tp4));
-        CHECK(w2::dspark_width(k) == (tp2 || tp3 || tp4 || k == 512));
+        CHECK(w2::dspark_width(k) == (k == 2304 || tp2 || tp3 || tp4 || k == 512)); // one node: the drafter only
         CHECK(w2::wormhole_width(k) == (tp4 || k == 512)); // two and four waves need four ranks
         CHECK(w2::one_wave_only(k) == (tp2 || tp3));
         CHECK(w2::has_w2_kernel(w2::W2Path::Lpt, k) == w2::lpt_width(k));

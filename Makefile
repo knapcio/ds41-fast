@@ -2278,6 +2278,24 @@ $(BUILD)/test_dspark_prep_g16_gpu: tests/test_dspark_prep_g16_gpu.cu $(wildcard 
 test-dspark-prep-g16-gpu: $(BUILD)/test_dspark_prep_g16_gpu
 	./$< $(DSPARK_PREP_G16_ARGS)
 
+# DS41_DSPARK_MK_L2_KEEP_MIB: bytes and time of the draft rollout over the vocabulary of one node. No model needed.
+.PHONY: test-dspark-mk-l2-gpu
+$(BUILD)/test_dspark_mk_l2_gpu: tests/test_dspark_mk_l2_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+test-dspark-mk-l2-gpu: $(BUILD)/test_dspark_mk_l2_gpu
+	./$< $(DSPARK_MK_L2_ARGS)
+
+# One node: the experts of a draft layer, old path against DS41_TP1_DSPARK_FAST_MOE, bytes and time. Then the M3 chain
+# with hybrid scales, NaN and ties at expert width 2304. No model needed, about 5 GB.
+.PHONY: test-tp1-dspark-moe-gpu
+$(BUILD)/test_tp1_dspark_moe_gpu: tests/test_tp1_dspark_moe_gpu.cu $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+$(BUILD)/test_dspark_m3_pdl_2304_gpu: tests/test_dspark_m3_pdl_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -DDS41_TEST_INTER=2304 -DDS41_RING_TEST_POLL_HOOK -Xptxas=--warn-on-spills $< -lpthread -o $@
+test-tp1-dspark-moe-gpu: $(BUILD)/test_tp1_dspark_moe_gpu $(BUILD)/test_dspark_m3_pdl_2304_gpu
+	./$(BUILD)/test_tp1_dspark_moe_gpu $(TP1_DSPARK_MOE_ARGS)
+	./$(BUILD)/test_dspark_m3_pdl_2304_gpu
+
 .PHONY: test-p38a-gpu
 $(BUILD)/test_p38a_decode_ar_wo_gpu: tests/test_p38a_decode_ar_wo_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@

@@ -1143,7 +1143,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 use_r16_u ? res16_scratch_.d_h      : nullptr,
                                 use_r16_u ? res16_scratch_.d_lam    : nullptr,
                                 mk_i8_w, mk_i8_sc, step_cM,
-                                d_sample_seeds_, d_sample_pos_, hybrid_k_race);
+                                d_sample_seeds_, d_sample_pos_, hybrid_k_race,
+                                ds41::dspark_p17f::mk_keep_rows(V_local, D_mk, n_ctas, dspark_cfg_.mk_l2_keep_mib));
                             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
                                 d_part_top12, d_top12_local, histories, n_ctas, 0, asym_k_local, stream_,
                                 d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);
