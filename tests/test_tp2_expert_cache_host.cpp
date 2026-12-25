@@ -444,8 +444,9 @@ void test_co_routed_lockstep_and_abort(EvictionPolicy policy) {
 void test_eviction_switch() {
     std::printf("[Test 10] DS41_TP2_EVICTION names...\n");
     EvictionPolicy p = EvictionPolicy::Lru;
+    for (const int world : {3, 4}) CHECK(parse_eviction_policy(nullptr, world, p) && p == EvictionPolicy::DecayingLfu);
     for (const int world : {1, 2}) {
-        const EvictionPolicy unset = world == 1 ? EvictionPolicy::CoRoutedNext : EvictionPolicy::CoRouted;
+        const EvictionPolicy unset = EvictionPolicy::CoRoutedNext;
         CHECK(parse_eviction_policy(nullptr, world, p) && p == unset);
         CHECK(parse_eviction_policy("", world, p) && p == unset);
         CHECK(parse_eviction_policy("corouted", world, p) && p == EvictionPolicy::CoRouted);

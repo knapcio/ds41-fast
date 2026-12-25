@@ -471,16 +471,16 @@ std::vector<Row> table() {
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
          }},
         {"DS41_TP2_EVICTION", "corouted-next", kValue, [] {
-             // Two nodes: corouted.
+             // The same on two nodes.
              ds41::tp2::EvictionPolicy p{}, p2{};
              const bool ok = ds41::tp2::parse_eviction_policy(nullptr, 1, p) && ds41::tp2::parse_eviction_policy(nullptr, 2, p2) &&
-                             p2 == ds41::tp2::EvictionPolicy::CoRouted;
+                             p2 == p;
              return std::string(ok ? ds41::tp2::eviction_policy_name(p) : "other");
          }},
         {"DS41_TP2_CAP_PROFILE", "routed", kValue, [] {
-             // Two nodes: entropy.
+             // The same on two nodes.
              using ds41::tp2_budget::default_cap_profile;
-             const bool ok = default_cap_profile(2) == ds41::tp2_budget::CapProfile::Entropy;
+             const bool ok = default_cap_profile(2) == default_cap_profile(1);
              return std::string(ok ? ds41::tp2_budget::cap_profile_name(default_cap_profile(1)) : "other");
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
