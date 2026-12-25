@@ -8,19 +8,19 @@ Version **v0.19.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 ## 🧭 Pick your topology
 
-| Topology | You need | Status | SparkIndex 2.3 | Decode, average§ | Decode, prose | Prefill, 128K |
+| Topology | You need | Status | SparkIndex 2.3 | Decode, average§ | Decode, prose§ | Prefill, 128K |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3**\* | 101.0&nbsp;tok/s | 84.3&nbsp;tok/s | 17,986&nbsp;tok/s |
-| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ✅ Qualified (opt-in build) | **95.5**\* | 107.5&nbsp;tok/s | 87.6&nbsp;tok/s | 17,630&nbsp;tok/s |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Qualified | **85.2** | 80.7&nbsp;tok/s | 65.3&nbsp;tok/s | 13,514&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | **74.6**‡ | 51.8&nbsp;tok/s | 49.2&nbsp;tok/s | 8,989&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | follows | 19.4&nbsp;tok/s | 21.4&nbsp;tok/s | 5,198&nbsp;tok/s |
+| **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3**\* | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 17,986&nbsp;tok/s |
+| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ✅ Qualified (opt-in build) | **95.5**\* | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,630&nbsp;tok/s |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Qualified | **85.2** | 87.1&nbsp;tok/s | 73.9&nbsp;tok/s | 13,514&nbsp;tok/s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | **74.6**‡ | 51.8&nbsp;tok/s | 46.5&nbsp;tok/s | 8,989&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | follows | 19.4&nbsp;tok/s | 19.2&nbsp;tok/s | 5,198&nbsp;tok/s |
 
 \*SparkIndex 2.3 rescales against the fastest entry on the board: `v0.18.0` TP=4 Switchless Ring scores **95.5 (#1 Unchanged / #2 Overall)** uncapped on current anchors (where `v0.15.0` TP=4 Switched scores `93.4`; `95.3` was its score at release). The other columns: GPU clock capped at 2,200&nbsp;MHz.
 
 ‡Calculated with the script of the board on 2026-12-25. The scale moves with new entries.
 
-§Geometric mean of [`speedbench`](https://github.com/knapcio/speedbench) quick (30 prompts: code, prose, structured, agentic, long context, multilingual). Prose and prefill are from SparkModelBench. All speeds are for one stream.
+§One stream, [`speedbench`](https://github.com/knapcio/speedbench) quick: the average is the geometric mean of 30 prompts (code, prose, structured, agentic, long context, multilingual). TP=4 Switched: v0.14.0, TP=4 ring: v0.17.0, others: v0.19.0. Prefill is from SparkModelBench.
 
 TP is the number of Sparks that share the model. Build and APIs are the same everywhere, but a pack of the weights only works for the number of Sparks it was made for.
 
@@ -37,12 +37,11 @@ Everything above is on by default. Optional: [turn vision off](docs/vision.md#en
 
 ## 📊 Performance
 
-Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz except where noted. Speeds are in tok/s.
+Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz except where noted. Speeds are in tok/s. One stream and prefill are from SparkModelBench.
 
 | Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.18.0) | TP=3 Switchless Ring (v0.16.0) | TP=2 (v0.19.0) | TP=1 (v0.19.0) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **SparkIndex 2.3** ([SparkModelBench](https://github.com/enntity/sparkmodelbench)) | **95.3** (`93.4` curr.) | **95.5** (`#1 Unchanged`, uncapped) | **85.2** | **74.6**‡ | follows |
-| One stream, average (`speedbench`) | 101.0 | **107.5**† | 80.7 | 51.8 | 19.4 |
 | One stream, code | 136.8 | **142.2** | 105.7 | 77.0 | 27.1 |
 | One stream, prose | 84.3 | **87.6** | 65.3 | 49.2 | 21.4 |
 | One stream, structured | 187.1 | **193.6** | 142.3 | 107.9 | 49.1 |
