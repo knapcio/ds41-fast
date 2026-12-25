@@ -30,7 +30,7 @@ namespace ar = ds41::scratch_arena;
 
 void test_plan() {
     ws::Mode m = ws::Mode::On;
-    CHECK(ws::parse_mode(nullptr, m) && m == ws::Mode::Off && ws::parse_mode("", m) && m == ws::Mode::Off);
+    CHECK(ws::parse_mode(nullptr, m) && m == ws::Mode::On && ws::parse_mode("", m) && m == ws::Mode::On);
     CHECK(ws::parse_mode("0", m) && m == ws::Mode::Off && ws::parse_mode("1", m) && m == ws::Mode::On);
     CHECK(ws::parse_mode("2", m) && m == ws::Mode::Check);
     for (const char* bad : {"3", "-1", "on", "11"}) CHECK(!ws::parse_mode(bad, m) && m == ws::Mode::Off);

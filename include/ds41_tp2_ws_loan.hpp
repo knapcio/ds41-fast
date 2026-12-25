@@ -29,10 +29,12 @@ inline constexpr size_t kSlotAlign = 4096u;
 
 // Check is a test mode: before every pass the loan slots must hold the bytes of the pass before.
 enum class Mode : uint8_t { Off, On, Check };
+inline constexpr Mode kModeDefault = Mode::On; // without NVMe expert offload it is Off
 
 inline bool parse_mode(const char* v, Mode& out) noexcept {
-    out = Mode::Off;
+    out = kModeDefault;
     if (!v || v[0] == '\0') return true;
+    out = Mode::Off;
     if (v[1] != '\0' || v[0] < '0' || v[0] > '2') return false;
     out = static_cast<Mode>(v[0] - '0');
     return true;

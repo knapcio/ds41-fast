@@ -404,7 +404,7 @@ std::vector<Row> table() {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
          }},
         {"DS41_TP2_PREFILL_TMA_ROWS", "4096", kValue, [] { return n(ds41::tp2_prefill_tma::parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"))); }},
-        {"DS41_TP2_WS_LOAN", "0", kOptIn, [] {
+        {"DS41_TP2_WS_LOAN", "1", kOn, [] {
              ds41::tp2_ws::Mode mode{};
              return ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), mode) ? n(static_cast<int>(mode)) : std::string("refused");
          }},
