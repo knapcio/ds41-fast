@@ -32,6 +32,11 @@ inline constexpr int kMaxPercent     = 90; // prompts always go on
 inline constexpr double kPauseMs = 5000.0;
 // Up to this many rows a chunk runs whole. It takes about as long: 4.7 s for 60 rows.
 inline constexpr int kWholeRows = 512;
+// Most rows for a batch of short prompts. A batch cannot stop between two layers, so next to an answer it has no more rows
+// than a chunk that runs whole. Larger prompts then go through passes, which can stop.
+inline constexpr int batch_rows(int cap, bool beside_answer) noexcept {
+    return beside_answer && cap > kWholeRows ? kWholeRows : cap;
+}
 
 // DS41_DECODE_SHARE: percent of the time, 0 = off, which is one decode step per unit of prefill. Unset: 33 on one rank. On
 // two ranks 0, because they stop often enough to give answers about a quarter of the time without it. Three and four ranks
