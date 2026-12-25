@@ -46,6 +46,7 @@
 #include "ds41_prefill_w2_cdfp16_cuda.cuh"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_kv_state.hpp"
+#include "ds41_kv_grow.hpp"
 #include "ds41_kv_make_room.hpp"
 #include "ds41_pdl_fused_epilogue.cuh"
 #define DS41_DSPARK_P17F_ENGINE_ONLY 1
