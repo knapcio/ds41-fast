@@ -604,8 +604,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const bool slice_bookkeeping = slice_policy || slice.cfg.force_mask != 0u || slice.active();
     // DS41_DECODE_SHARE: on one rank the only reason to look at the running answers here.
     const bool share_on = slice.share.on() && slice.cfg.force_mask == 0u;
-    ds41::PrefillOrder pf_order = engine->prefill_order;
-    pf_order.one_group = share_on || nvme_offload_active_locked(engine);
+    const ds41::PrefillOrder pf_order = prefill_order_of(engine);
     const bool policy_counts = (slice_bookkeeping && (slice_policy || !share_on)) ||
         (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
     auto count_decoders = [&]() {
@@ -651,9 +650,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return ds41::prefill_slice::decoder_window(slice_ced_active, slice_ced_exact_trim);
     };
     const int32_t pf_short_thresh = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
-    const int32_t pf_max_short = engine->batch_prefill_enabled
-        ? static_cast<int32_t>(std::max<uint32_t>(16u, engine->cfg.max_slots))
-        : 4;
+    const int32_t pf_max_short = max_short_prompts(engine);
     auto prefill_unfinished = [](const ActiveReq& r) noexcept {
         return !r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample &&
                r.prefill_done < static_cast<int32_t>(r.prompt.size());
@@ -785,19 +782,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         pf_plan,
         [&](uint64_t req_id) noexcept { return engine->reqs.at(req_id).glp_active; },
         pf_glp_class);
-    const int pf_batch_cap = engine->tp4_runtime.has_dspark()
-        ? std::min(ds41::kPrefillBatchMaxRows, dspark_batch_tap_row_cap(engine))
-        : ds41::kPrefillBatchMaxRows;
-    const bool clamp_packed_batch_cap =
-        engine->batch_invariant_exact || engine->tp4_runtime.has_dspark();
-    int eff_pf_batch_cap = tp2_packed_short_active
-        ? tp2_packed_planner.effective_batch_cap(
-              pf_batch_cap, engine->max_prefill_chunk, clamp_packed_batch_cap)
-        : pf_batch_cap;
-    if (clamp_packed_batch_cap) {
-        eff_pf_batch_cap = std::min(eff_pf_batch_cap, pf_batch_cap);
-    }
-    eff_pf_batch_cap = ds41::decode_share::batch_rows(eff_pf_batch_cap, resident_decoders > 0 && passes_beside_answers(engine));
+    const int eff_pf_batch_cap =
+        ds41::decode_share::batch_rows(short_batch_rows(engine), resident_decoders > 0 && passes_beside_answers(engine));
     const int eff_pf_slice_cap = tp2_packed_short_active
         ? tp2_packed_planner.effective_slice_cap(512)
         : 512;

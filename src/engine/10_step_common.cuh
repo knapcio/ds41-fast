@@ -1702,6 +1702,24 @@ inline int32_t short_prompt_rows(const ds41_engine_t* engine) {
     const int32_t rows = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
     return packed_short_prefill(engine) ? std::max<int32_t>(rows, engine->slice.cfg.packed_short.max_prompt_tokens) : rows;
 }
+// Rows of one batch of short prompts, and how many of them a step takes.
+inline int short_batch_rows(const ds41_engine_t* engine) {
+    const bool dspark = engine->tp4_runtime.has_dspark();
+    const int cap = dspark ? std::min(ds41::kPrefillBatchMaxRows, dspark_batch_tap_row_cap(engine)) : ds41::kPrefillBatchMaxRows;
+    if (!packed_short_prefill(engine)) return cap;
+    const bool clamp = engine->batch_invariant_exact || dspark;
+    const int rows = ds41::packed_prefill::PackedShortPrefillPlanner(engine->slice.cfg.packed_short)
+                         .effective_batch_cap(cap, engine->max_prefill_chunk, clamp);
+    return clamp ? std::min(rows, cap) : rows;
+}
+inline int32_t max_short_prompts(const ds41_engine_t* engine) noexcept {
+    return engine->batch_prefill_enabled ? static_cast<int32_t>(std::max<uint32_t>(16u, engine->cfg.max_slots)) : 4;
+}
+inline ds41::PrefillOrder prefill_order_of(const ds41_engine_t* engine) {
+    ds41::PrefillOrder order = engine->prefill_order;
+    order.one_group = (engine->slice.share.on() && engine->slice.cfg.force_mask == 0u) || nvme_offload_active_locked(engine);
+    return order;
+}
 
 // DS41_PREFILL_EVEN_ROWS for a prompt without images.
 inline int32_t text_even_rows(const ds41_engine_t* engine) {
@@ -1737,9 +1755,9 @@ inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noex
 
 // Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
 // shares with nothing, so such requests do not count.
-inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
+inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engine) {
     ds41::reuse_cost::Passes p{};
-    if (!engine->use_tp4_runtime || !engine->prefix_pass_cost_enabled || engine->tp4_runtime.glp_loaded_active()) return p;
+    if (!engine->use_tp4_runtime || engine->tp4_runtime.glp_loaded_active()) return p;
     p.chunk = engine->max_prefill_chunk;
     p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
     p.short_rows = short_prompt_rows(engine);
@@ -1757,6 +1775,11 @@ inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine
         }
     }
     return p;
+}
+
+// The same for the rule of DS41_PREFIX_PASS_COST. Without it every reuse pays.
+inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
+    return engine->prefix_pass_cost_enabled ? prefill_passes_locked(engine) : ds41::reuse_cost::Passes{};
 }
 
 // The same as the request itself sees it.
@@ -1929,24 +1952,87 @@ inline ds41::prefix_resume::InflightChoice split_hold_choice(const ds41::prefix_
     return c;
 }
 
+// Is only a short chunk behind a shared beginning sure to be faster than a cold prompt (ds41::prefix_split::max_rest)?
+inline bool split_short_only_locked(const ds41_engine_t* engine, bool grammar) {
+    return ds41::reuse_cost::for_request(prefill_passes_locked(engine), grammar).shared();
+}
+
+// Can this queued prompt wait for the prefill of its first `cut` tokens?
+inline bool may_wait_for_beginning_locked(const ds41_engine_t* engine, uint64_t id, const ActiveReq& q, int32_t cut) {
+    namespace ps = ds41::prefix_split;
+    const int32_t P = static_cast<int32_t>(q.prompt.size());
+    return waits_for_prefill(q) && !q.has_vision && q.images.empty() &&
+           ps::may_start_waiting(split_party(engine, id, q), q.prefill_done) &&
+           ps::worth(cut, P, 0, ps::kCheckpointMinTokens, split_short_only_locked(engine, q.grammar.active())) &&
+           ps::continuation_allowed(cut, P, engine->max_prefill_chunk, prefix_dispatch_thresholds(engine, q.glp_active));
+}
+
 // Prompts that were queued before anybody shared their beginning wait for the new internal request too, if they have not
 // computed a row yet. Several conversations often start at once, and the first one would compute the beginning a second time.
 inline void hold_queued_prompts_locked(ds41_engine_t* engine, uint64_t leader_id) {
     namespace ps = ds41::prefix_split;
-    const int32_t min_len = ps::kCheckpointMinTokens;
     for (auto& [id, q] : engine->reqs) {
-        if (!waits_for_prefill(q) || q.has_vision || !q.images.empty() || !ps::may_start_waiting(split_party(engine, id, q), q.prefill_done)) {
-            continue;
-        }
-        const int32_t P = static_cast<int32_t>(q.prompt.size());
         const auto leaders = split_leaders_locked(engine, q.cache_ns_id, q.cache_salt_id);
-        const int best = ps::pick_leader(leaders, q.prompt.data(), P, 0, min_len, expert_passes_for_locked(engine, q).shared());
+        const int best = ps::pick_leader(leaders, q.prompt.data(), static_cast<int32_t>(q.prompt.size()), 0, ps::kCheckpointMinTokens,
+                                         split_short_only_locked(engine, q.grammar.active()));
         if (best < 0 || leaders[static_cast<size_t>(best)].request_id != leader_id) continue;
-        if (ps::closes_circle(id, leader_id, [&](uint64_t& x) { return next_leader_locked(engine, x); })) continue;
         const auto& l = leaders[static_cast<size_t>(best)];
-        if (!ps::continuation_allowed(l.len, P, engine->max_prefill_chunk, prefix_dispatch_thresholds(engine, q.glp_active))) continue;
+        if (!may_wait_for_beginning_locked(engine, id, q, l.len)) continue;
+        if (ps::closes_circle(id, leader_id, [&](uint64_t& x) { return next_leader_locked(engine, x); })) continue;
         hold_for_leader_locked(q, id, split_hold_choice(l));
     }
+}
+
+// The prefill queue as ds41::prefix_split::forecast() sees it. `not_begun`: the ids of its internal requests, oldest first.
+inline ds41::prefix_split::Line split_line_locked(const ds41_engine_t* engine, std::vector<uint64_t>& not_begun) {
+    ds41::prefix_split::Line line;
+    std::vector<uint64_t> serials;
+    for (const auto& [id, q] : engine->reqs) { // these ids grow
+        if (q.split_key == 0ULL || q.cancelled || q.faulted() || q.prefill_done > 0 || engine->slice.suspended_part(id) != nullptr) continue;
+        not_begun.push_back(id);
+        serials.push_back(q.admit_serial);
+        line.beginnings.push_back(static_cast<int32_t>(q.prompt.size()));
+    }
+    for (const auto& [id, q] : engine->reqs) {
+        line.others_share |= q.inflight_hold.active() && !q.inflight_hold.split && !q.cancelled && !q.faulted();
+        const uint64_t leader = split_party(engine, id, q).leader;
+        const bool holds = leader != 0u && !q.cancelled && !q.faulted();
+        if (q.split_key != 0ULL || (!holds && (!waits_for_prefill(q) || engine->slice.suspended_part(id) != nullptr))) continue;
+        const int32_t P = static_cast<int32_t>(q.prompt.size());
+        ds41::prefix_split::Line::Prompt p;
+        p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? 0 : text_even_rows(engine)};
+        p.cold.alone = holds ? q.grammar.active() : !can_share_pass(engine, q);
+        if (holds) {
+            const auto at = std::find(serials.begin(), serials.end(), leader);
+            if (at != serials.end()) {
+                p.beginning = static_cast<int>(at - serials.begin());
+            } else if (uint64_t x = id; next_leader_locked(engine, x)) { // the beginning is on the way: the chunk behind it is left
+                p.cold.item.remaining_tokens = P - q.inflight_hold.keep_len;
+                p.cold.alone = true;
+            } else {
+                line.others_share = true;
+            }
+        }
+        line.prompts.push_back(p);
+    }
+    return line;
+}
+
+inline bool split_pays_locked(const ds41_engine_t* engine, const ds41::prefix_split::Line& line) {
+    const auto passes = prefill_passes_locked(engine);
+    ds41::prefill_forecast::Shape shape;
+    shape.chunk = engine->max_prefill_chunk;
+    shape.prompts = passes.prompts;
+    shape.own = passes.own;
+    shape.own_tail = passes.own_tail;
+    shape.short_rows = short_prompt_rows(engine);
+    shape.batch_rows = engine->batch_prefill_enabled ? short_batch_rows(engine) : 1;
+    shape.max_short = max_short_prompts(engine);
+    shape.order = prefill_order_of(engine);
+    shape.fairness = engine->prefill_fairness;
+    // Where cold prompts share passes, the comparison is with those: a replay of a running prompt runs alone.
+    const int32_t level = prefix_inflight_active(engine) && shape.prompts < 2 ? engine->prefix_resume_level : 0;
+    return ds41::prefix_split::forecast(shape, line, level, prefix_dispatch_thresholds(engine)).pays();
 }
 
 // Does a live request still wait for the internal request with this serial?
@@ -1969,11 +2055,14 @@ inline bool share_child_from_parked_lockstep_locked(ds41_engine_t* engine, int32
                                                     int32_t ckpt_id, int32_t hit_len, bool* committed);
 
 // The leader of a split hold has left. If its checkpoint is there, `r` continues from it exactly as a request does that
-// finds it at admission. Otherwise it prefills cold. Returns false only on a fatal error.
+// finds it at admission. Otherwise it is as without the switch: it prefills cold, or the caller plans it again, as an ordinary
+// hold whose leader has left (DS41_PREFIX_INFLIGHT_SHARE). Returns false only on a fatal error.
 inline bool finish_split_hold_locked(ds41_engine_t* engine, uint64_t id, ActiveReq& r) {
     namespace pr = ds41::prefix_resume;
     const double held_ms = StepProfileStats::ms_since(r.inflight_hold_t0);
     const int32_t P = static_cast<int32_t>(r.prompt.size());
+    pr::InflightHold ordinary = r.inflight_hold;
+    ordinary.split = false;
     r.inflight_hold = pr::InflightHold{};
     pr::CkptGateResult gate{};
     const auto m = engine->parked_mgr.find_longest_match_if_in_namespace(
@@ -2009,11 +2098,31 @@ inline bool finish_split_hold_locked(ds41_engine_t* engine, uint64_t id, ActiveR
         engine->metrics.prefix_cache_hits++;
         engine->prefix_stats.shared_adoptions++;
     }
-    note_prefix_outcome_locked(engine, r);
+    // It keeps the hold until it is planned: a waiting request is no donor, so it does not find itself.
+    if (!committed && prefix_inflight_active(engine)) r.inflight_hold = ordinary;
+    else note_prefix_outcome_locked(engine, r);
     std::fprintf(stderr, "[ds41_engine] prefix_split %s req=%llu slot=%d hit=%d P=%d donor=%d held_ms=%.1f\n",
-                 committed ? "attach" : "release (cold prefill)", static_cast<unsigned long long>(id), r.slot_id,
+                 committed ? "attach" : "release", static_cast<unsigned long long>(id), r.slot_id,
                  committed ? m.hit_len : 0, P, committed ? m.slot_id : -1, held_ms);
     return true;
+}
+
+// The internal request with this serial has been withdrawn. Those that waited for it are what they would have been without it, before
+// the next prompt is planned: in the queue, or behind a running prompt. If one can use cached rows at once, the next step does that.
+inline void release_split_holds_locked(ds41_engine_t* engine, uint64_t serial) {
+    namespace pr = ds41::prefix_resume;
+    std::vector<std::pair<uint64_t, uint64_t>> held; // (admission, request id)
+    for (const auto& [id, q] : engine->reqs) {
+        if (ds41::prefix_split::waits_for(split_party(engine, id, q), serial)) held.emplace_back(q.admit_serial, id);
+    }
+    std::sort(held.begin(), held.end());
+    for (const auto& [_, id] : held) {
+        ActiveReq& r = engine->reqs.at(id);
+        r.inflight_hold.split = false;
+        const auto c = prefix_inflight_active(engine) ? plan_held_request_locked(engine, r) : pr::InflightChoice{};
+        if (c.action == pr::InflightAction::kHold) hold_for_leader_locked(r, id, c);
+        else if (c.action == pr::InflightAction::kNone) r.inflight_hold = pr::InflightHold{};
+    }
 }
 
 // DS41_PREFIX_SPLIT: a request that waits in a circle, or for something that does not move, prefills cold (HoldWatch).
@@ -2062,7 +2171,7 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
             // Until the leader has left. It leaves in step 1, also after a fault or a cancel.
             if (found && lead->second.admit_serial == r.inflight_hold.leader_serial) continue;
             if (!finish_split_hold_locked(engine, id, r)) return false;
-            continue;
+            if (!r.inflight_hold.active()) continue;
         }
         const bool needs_plan = pr::hold_needs_plan(
             r.inflight_hold, found, found ? lead->second.admit_serial : 0ULL,
