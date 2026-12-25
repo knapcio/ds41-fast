@@ -6,17 +6,22 @@
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <new>
 #include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -324,8 +329,72 @@ static void test_map_gives_up_in_time() {
     REQ_CHECK(st.mapped_slabs() == 0 && st.physical_mapped_bytes() == 0u && slow.be.count_mapped() == 0u);
     REQ_CHECK(st.map_slabs({0, 1}, slow.be) == MapResult::kOk);
     REQ_CHECK(st.mapped_slabs() == 2);
-    // The slowest page measured took 3.7 s. Behind it 4 s are left for a late start, the rollback and the votes.
-    REQ_CHECK(kGrowMapMs + 3700 + 4000 <= kDefaultTxTimeoutMs);
+}
+
+// A slow worker that also starts late: it maps until kGrowMapMs, its last page is the slowest one measured (3.7 s), and
+// then every rank rolls back. The real protocol runs, but each rank has a clock of its own that only the steps and the
+// messages move, so the test takes no time. The late start and the time of a rollback are assumed.
+static void test_late_worker_with_a_slow_last_page_is_refused() {
+    constexpr int64_t kLateMs = 3000, kSlowestPageMs = 3700, kRollbackMs = 1500;
+    struct Link {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::pair<WireVmmMsg, int64_t>> q; // a message and when it was sent
+        bool closed = false;
+        bool send(const WireVmmMsg& m, int64_t clock) {
+            { std::lock_guard<std::mutex> lk(mu); q.emplace_back(m, clock); }
+            cv.notify_one();
+            return clock < kDefaultTxTimeoutMs;
+        }
+        bool recv(WireVmmMsg& m, int64_t& clock) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return closed || !q.empty(); });
+            if (q.empty()) return false;
+            m = q.front().first;
+            clock = std::max(clock, q.front().second);
+            q.pop_front();
+            return clock < kDefaultTxTimeoutMs;
+        }
+        void close() {
+            { std::lock_guard<std::mutex> lk(mu); closed = true; }
+            cv.notify_one();
+        }
+    };
+    auto run = [&](int64_t map_ms, int64_t clock[4], GrowVoteOutcome out[4]) {
+        Link up[3], down[3];
+        std::thread workers[3];
+        auto map = [&](int r) noexcept {
+            const bool slow = r == 2;
+            clock[r] += slow ? kLateMs + map_ms + kSlowestPageMs + kRollbackMs : 5;
+            return slow ? MapResult::kRejectedClean : MapResult::kOk;
+        };
+        auto rollback = [&](int r) noexcept { clock[r] += kRollbackMs; return true; };
+        for (int w = 0; w < 3; ++w) {
+            workers[w] = std::thread([&, w]() {
+                const int r = w + 1;
+                out[r] = run_worker_grow_transaction(
+                    7u, /*already_faulted=*/false, 0u, [&]() noexcept { return map(r); }, [&]() noexcept { return rollback(r); },
+                    [&](const WireVmmMsg& m) noexcept { return up[w].send(m, clock[r]); },
+                    [&](WireVmmMsg& m) noexcept { return down[w].recv(m, clock[r]); });
+                up[w].close();
+            });
+        }
+        out[0] = run_coord_grow_transaction(
+            7u, 3, 0u, [&]() noexcept { return map(0); }, [&]() noexcept { return rollback(0); },
+            [&](int w, const WireVmmMsg& m) noexcept { return down[w].send(m, clock[0]); },
+            [&](int w, WireVmmMsg& m) noexcept { return up[w].recv(m, clock[0]); });
+        for (Link& l : down) l.close();
+        for (std::thread& w : workers) w.join();
+    };
+    int64_t clock[4]{};
+    GrowVoteOutcome out[4]{};
+    run(kGrowMapMs, clock, out);
+    for (int r = 0; r < 4; ++r) REQ_CHECK(out[r] == GrowVoteOutcome::kRejected && clock[r] < kDefaultTxTimeoutMs);
+    REQ_CHECK(clock[0] == kLateMs + kGrowMapMs + kSlowestPageMs + 2 * kRollbackMs);
+    // With 7 s for the pages the same case would end the engine on all ranks.
+    int64_t clock7[4]{};
+    run(7000, clock7, out);
+    REQ_CHECK(out[0] == GrowVoteOutcome::kFatal);
 }
 
 // A request that needs `need` more pages, admitted as the engine does it: grow, else drop a parked slot of 100 pages (it
@@ -1754,6 +1823,7 @@ int main() {
     test_lowest_free_bitmap();
     test_granule_refcounts_and_interior_unmap();
     test_map_gives_up_in_time();
+    test_late_worker_with_a_slow_last_page_is_refused();
     test_slow_growth_is_not_repeated();
     test_driver_fault_injection_and_quarantine();
     test_zero_heap_allocations_on_hot_tx_path();

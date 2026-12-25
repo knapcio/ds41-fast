@@ -70,16 +70,18 @@ inline constexpr uint32_t kMaxWireSlabs              = 16384u;
 inline constexpr size_t   kDefaultEngramReserveMiB   = 4096u;
 inline constexpr uint32_t kVmmMsgMagic               = 0x564D4D32u; // "VMM2"
 inline constexpr int64_t  kDefaultTxTimeoutMs        = 15000;       // single bounded deadline per VMM tx
-// A rank asks for no more KV pages after this time. The slowest page measured took 3.7 s, so 4.3 s of the transaction are
-// left for the rollback, the votes and the clock of a worker, which starts later than the one of rank 0.
-inline constexpr int64_t  kGrowMapMs                 = 7000;
+// A rank asks for no more KV pages after this time. It counts from its own first page, but the transaction from the
+// moment when rank 0 sends the command. The slowest page measured took 3.7 s, so about 6.3 s of the transaction are left
+// for a worker that starts late, the rollback and the votes.
+inline constexpr int64_t  kGrowMapMs                 = 5000;
 inline constexpr int64_t  kSlowGrowMs                = 2000;        // with free 2 MiB pages a growth takes milliseconds
 inline constexpr int64_t  kGrowPauseMs               = 30000;
 
 // Rank 0. A growth that is refused only after seconds stalls every request, and the callers of the growth try again for
 // each parked slot that they drop. So once refused tries have cost kSlowGrowMs, no extra pages are asked for during
-// kGrowPauseMs. The pages that are needed get one more try, and if that fails too, no pages at all are asked for in
-// that time: the callers take the pages of parked slots or refuse the request.
+// kGrowPauseMs. If the last try was for more than the needed pages, these get one more try. Once a try for the needed
+// pages fails, no pages at all are asked for in that time: the callers take the pages of parked slots or refuse the
+// request.
 struct GrowPace {
     using TimePoint = std::chrono::steady_clock::time_point;
     TimePoint extras_after{};
