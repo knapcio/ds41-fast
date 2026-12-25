@@ -224,8 +224,8 @@ bool Ds41Tp4Runtime::tp2_bind_wave(const uint8_t* const* slot_bases, int bank, b
         }
     }
     if (tma) {
-        if (!ds41::tp2_prefill_tma::fill_wave_table(slot_bases, tp2_pf_slot_index_, tp2_pf_slot_maps_,
-                                                    h_tp2_pf_tma_[bank])) {
+        if (!ds41::tp2_prefill_tma::fill_wave_table(slot_bases, tp2_pf_slot_index_,
+                                                    tp2_pf_pipe_ ? tp2_pf_pipe_maps_ : tp2_pf_slot_maps_, h_tp2_pf_tma_[bank])) {
             poison_nvme_offload();
             int bad = -1;
             for (int e = 0; e < kNumRoutedExperts && bad < 0; ++e) {
@@ -295,6 +295,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.experts     = ei_count;
     w.pairs       = c.expert_offs[static_cast<size_t>(ei_begin + ei_count)] - c.expert_offs[static_cast<size_t>(ei_begin)];
     w.only        = only;
+    w.pipe        = tp2_pf_pipe_;
     w.table       = d_tp2_pf_tma_ + bank;
     w.tile_ei     = d_moe_tile_ei_;
     w.tile_moff   = d_moe_tile_moff_;
@@ -455,8 +456,12 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     std::array<bool, kNumRoutedExperts> active{};
     bool any_tma = false, any_scalar = false;
     int rows = 0;
+    tp2_pf_pipe_ = true; // one table serves all chunks
     for (int s = 0; s < n_chunks; ++s) {
         Tp2PrefillChunk& c = chunks[s];
+        tp2_pf_pipe_ = tp2_pf_pipe_ && c.M >= ds41::tp2_prefill_tma::pipe_min_rows(nvme_spec().inter_per_rank) &&
+            ds41::prefill_w1w3_p24d::use_w1w3_pipe(c.M, true, false, w1w3_pipe_ready_, !tp2_pf_pipe_maps_.empty(),
+                                                   p16a_work_cap_, sm_count_, nvme_spec().inter_per_rank);
         if (c.M <= 0 || c.M > tp2_sweep_max_rows() - rows) return fail("TP=2 wave sweep: too many rows");
         c.first_row = rows;
         rows += c.M;
@@ -713,21 +718,28 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     for (const auto& slab : tp2_prefill_bank_slabs_) add(slab);
     if (!ok) return off("the expert slabs overlap or are misaligned");
 
-    tp2_pf_slot_maps_.assign(2u * static_cast<size_t>(index.size()), tma::TensorMapBytes{});
-    ok = ok && index.for_each([&](int32_t i, const uint8_t* slot) {
-        const auto encode = [&](size_t at, size_t off) {
-            CUtensorMap map{};
-            if (!encode_tma_2d_u8_raw(map, slot + off, kHiddenSize / 2, I, kHiddenSize / 2, 64u, tma::kW1w3Rows,
-                                      CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
-                return false;
-            }
-            std::memcpy(tp2_pf_slot_maps_[at].bytes, &map, sizeof(map));
-            return true;
-        };
-        const size_t at = 2u * static_cast<size_t>(i);
-        return encode(at, raw.off_w1) && encode(at + 1u, raw.off_w3);
-    });
-    if (!ok) return off("a tensor map could not be encoded");
+    const auto encode_all = [&](std::vector<tma::TensorMapBytes>& maps, uint32_t box_bytes, auto swizzle) {
+        maps.assign(2u * static_cast<size_t>(index.size()), tma::TensorMapBytes{});
+        return index.for_each([&](int32_t i, const uint8_t* slot) {
+            const auto encode = [&](size_t at, size_t off) {
+                CUtensorMap map{};
+                if (!encode_tma_2d_u8_raw(map, slot + off, kHiddenSize / 2, I, kHiddenSize / 2, box_bytes, tma::kW1w3Rows,
+                                          swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) {
+                    return false;
+                }
+                std::memcpy(maps[at].bytes, &map, sizeof(map));
+                return true;
+            };
+            const size_t at = 2u * static_cast<size_t>(i);
+            return encode(at, raw.off_w1) && encode(at + 1u, raw.off_w3);
+        });
+    };
+    if (!encode_all(tp2_pf_slot_maps_, 64u, CU_TENSOR_MAP_SWIZZLE_64B)) return off("a tensor map could not be encoded");
+    if (tma::env_pipe(I) && (!w1w3_pipe_ready_ || !encode_all(tp2_pf_pipe_maps_, 32u, CU_TENSOR_MAP_SWIZZLE_32B))) {
+        tp2_pf_pipe_maps_.clear();
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_TP2_PREFILL_PIPE=1: not active, needs DS41_PREFILL_W1W3_PIPE=1 and its kernel\n",
+                     weights_->rank());
+    }
     const size_t ticket_bytes = tp2_ticket_words(tp2_sweep_max_rows()) * sizeof(uint32_t);
     ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_pf_tma_), 2u * sizeof(tma::WaveTable), cudaHostAllocDefault) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_tma_), 2u * sizeof(tma::WaveTable)) == cudaSuccess &&

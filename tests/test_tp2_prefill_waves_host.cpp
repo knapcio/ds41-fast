@@ -56,6 +56,9 @@ void test_tma_switch() {
     for (const int width : {1152, 2304}) {
         CHECK(tma::parse_min_rows("1024", width) == 1024 && tma::parse_min_rows("1", width) == 129);
         CHECK(tma::parse_min_rows("4096", width) == 4096 && tma::parse_min_rows("9000", width) == 4096);
+        CHECK(tma::parse_pipe(nullptr, width) == tma::pipe_default(width) && tma::parse_pipe("", width) == tma::pipe_default(width));
+        CHECK(tma::parse_pipe("1", width) && !tma::parse_pipe("0", width));
+        CHECK(tma::pipe_min_rows(width) == (width == 1152 ? 10240 : 16384));
     }
 }
 
@@ -212,6 +215,8 @@ void test_table_memory() {
     CHECK(at_252 > 5529600u && at_252 < 5767168u); // 5.27 and 5.5 MiB
     const uint64_t bound = tma::memory_bytes(uint64_t{tp2::kNumLayers} * tma::kExperts + kAux, kRows);
     CHECK(bound > at_252 && bound < (7u << 20));
+    // DS41_TP2_PREFILL_PIPE has a second pair of maps per slot.
+    CHECK(tma::memory_bytes(40u * 252u + kAux, kRows, true) == at_252 + 2u * (40u * 252u + kAux) * 128u);
 }
 
 // The P43A grid of a wave must cover every 96-row tile of every expert, for any distribution of its rows.
@@ -442,6 +447,9 @@ void test_wiring() {
     const std::string init  = read_text("src/runtime/22_init_lifecycle.cuh");
     const auto has = [](const std::string& s, const char* what) { return s.find(what) != std::string::npos; };
     CHECK(has(waves, "fill_wave_table(") && has(waves, "launch_tp2_prefill_wave_tma("));
+    // The table of a sweep holds the maps of the kernel that reads it, and the memory plan counts them.
+    CHECK(has(waves, "tp2_pf_pipe_ ? tp2_pf_pipe_maps_ : tp2_pf_slot_maps_") && has(waves, "w.pipe        = tp2_pf_pipe_;"));
+    CHECK(has(init, "ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank))"));
     CHECK(has(waves, "launch_tp2_prefill_w1w3_slots(") && has(waves, "launch_tp2_prefill_w2_wave_accum_slots("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));

@@ -5849,6 +5849,8 @@ private:
     bool                                               tp2_pf_tma_ready_ = false;
     ds41::tp2_prefill_tma::SlotIndex                   tp2_pf_slot_index_{};
     std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_slot_maps_;           // W1 and W3 of slot i at 2i, 2i + 1
+    std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_pipe_maps_;           // the same for DS41_TP2_PREFILL_PIPE, empty = off
+    bool                                               tp2_pf_pipe_ = false;        // this sweep uses them
     ds41::tp2_prefill_tma::WaveTable*                  h_tp2_pf_tma_     = nullptr; // pinned [2]
     ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
     bool                                               tp2_w2_one_fence_ = false;   // DS41_W2_ONE_FENCE
