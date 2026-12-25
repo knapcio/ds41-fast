@@ -36,16 +36,14 @@ bool Ds41Tp4Runtime::tp2_idle_load(uint32_t* next_ms, std::string* err_out) {
     };
     if (!tp2_quiesce_decode(err_out) || !sync_all_streams_for_vmm_unmap()) return fail("the last pass has not ended");
 
+    // Nothing is open while the piece is planned, so running out of memory here costs only the idle load.
+    guard.rt = nullptr;
     std::vector<ds41::tp2::PrefillAdmitEntry> plan;
+    std::vector<uint16_t> need;
     uint32_t layer = 0u;
-    for (; plan.empty() && !tp2_idle_.done(); tp2_idle_.loaded(static_cast<uint32_t>(plan.size()))) {
-        layer = tp2_idle_.layer();
-        tp2_proxy_.plan_idle_load(layer, tp2_idle_.values(layer), tp2_idle_.worst(), tp2_idle_.piece(), plan);
-    }
+    if (!ds41::tp2_idle::plan_piece(tp2_proxy_, tp2_idle_, layer, plan, need)) return off("no memory for its plan");
     if (!plan.empty()) {
-        std::sort(plan.begin(), plan.end(), [](const auto& a, const auto& b) noexcept { return a.expert_id < b.expert_id; });
-        std::vector<uint16_t> need;
-        for (const auto& p : plan) need.push_back(p.expert_id);
+        guard.rt = this;
         const auto n = static_cast<uint32_t>(need.size());
         const char* const test = std::getenv("DS41_TEST_IDLE_LOAD_FAULT"); // read, copy
         if (test && std::strcmp(test, "read") == 0) tp2_pf_stream_.fail_next_read();

@@ -16,18 +16,20 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <new>
+#include <vector>
 
 namespace ds41::tp2_idle {
 
 inline constexpr uint32_t kPerLayer   = 16u;   // experts per layer and pause: 11 GB in all, about a second
 inline constexpr uint32_t kLimit      = 64u;
-inline constexpr uint32_t kPiece      = 8u;    // experts per call: 12 ms, and a new request waits for one call at most
+inline constexpr uint32_t kPiece      = 8u;    // experts per call, about 12 ms of reading (an estimate, not a limit)
 inline constexpr uint32_t kWorstTimes = 3u;    // only the kWorstTimes * per_layer experts that would go next may leave
 inline constexpr uint32_t kPauseMs    = 1000u; // without any pass before the first read
 inline constexpr int      kMaxRows    = 1024;  // a longer prompt uses nearly all experts and says nothing about short ones
 
-// 0 off, 1 on with kPerLayer, 2 to kLimit sets the number. One node only: two would have to decide alike.
-inline constexpr uint32_t kPerLayerDefault = 0u;
+// 0 off, 1 on with kPerLayer (default), 2 to kLimit sets the number. One node only: two would have to decide alike.
+inline constexpr uint32_t kPerLayerDefault = kPerLayer;
 
 inline uint32_t parse_per_layer(const char* v, int world_size) noexcept {
     if (world_size != 1) return 0u;
@@ -63,6 +65,8 @@ public:
     }
     const Values& values(uint32_t layer) const noexcept { return values_[layer]; }
 
+    // A new request waits until the call that runs has ended. A read that hangs ends at the timeout of the ring, 15 s.
+    //
     // Milliseconds until the next call, 0 = load now. `passes` changes with every forward pass, so each pause loads once.
     uint32_t wait_ms(uint64_t passes, uint64_t now_ns) noexcept {
         if (passes != passes_) {
@@ -100,5 +104,26 @@ private:
     uint64_t since_     = 0ULL;
     bool     seen_      = false; // a short prompt has run
 };
+
+// The next piece of this pause: experts of one layer, in ascending order, `need` the same as numbers. Nothing if the
+// pause has no more. False if there is no memory for the plan. Nothing has moved then.
+template <typename Proxy>
+bool plan_piece(Proxy& proxy, IdleLoad& load, uint32_t& layer, std::vector<tp2::PrefillAdmitEntry>& plan,
+                std::vector<uint16_t>& need) {
+    plan.clear();
+    need.clear();
+    try {
+        for (; plan.empty() && !load.done(); load.loaded(static_cast<uint32_t>(plan.size()))) {
+            layer = load.layer();
+            proxy.plan_idle_load(layer, load.values(layer), load.worst(), load.piece(), plan);
+        }
+        std::sort(plan.begin(), plan.end(), [](const auto& a, const auto& b) noexcept { return a.expert_id < b.expert_id; });
+        for (const auto& p : plan) need.push_back(p.expert_id);
+    } catch (const std::bad_alloc&) {
+        plan.clear();
+        return false;
+    }
+    return true;
+}
 
 } // namespace ds41::tp2_idle
