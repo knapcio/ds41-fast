@@ -327,7 +327,7 @@ A text message of 1 to 1,024 new tokens continues from the end of the cached pro
 
 One Spark · `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1` · on
 
-The experts that a prompt of fewer than 128 new tokens reads from the SSD now stay in RAM for its answer, as those of longer prompts do. After a second without any request, the server also reads up to 16 experts per layer that recent short prompts had in common, up to about 11&nbsp;GB per pause, so that the next new conversation reads fewer. A new request waits only for the piece that is being read. Same output bits. Measured on one Spark at 2,200&nbsp;MHz, two starts without the two settings and one with both, 32 of 32 texts the same:
+The experts that a prompt of fewer than 128 new tokens reads from the SSD now stay in RAM for its answer, as those of longer prompts do. One to two seconds after the last request, the server also reads up to 16 experts per layer that recent short prompts had in common, about 12&nbsp;GB once per pause, in 1.2&nbsp;s, so that the next new conversation reads fewer. A new request waits only for the piece that is being read, about 15&nbsp;ms. Same output bits. Measured on one Spark at 2,200&nbsp;MHz, two starts without the two settings and one with both, 32 of 32 texts the same:
 
 | Time to the first token | Off | On |
 | :--- | ---: | ---: |
@@ -337,7 +337,7 @@ The experts that a prompt of fewer than 128 new tokens reads from the SSD now st
 | Follow-up message (2) | 4.76&nbsp;s | 3.72&nbsp;s |
 | Eight chats at once | 6.99&nbsp;s | 6.01&nbsp;s |
 
-Prompts of 2,000 tokens did not change. The eight chats decoded at 2.11 instead of 2.02&nbsp;tok/s each, and the last answer was done after 17.3 instead of 18.8&nbsp;s.
+Prompts of 2,000 tokens did not change. The eight chats decoded at 2.11 instead of 2.02&nbsp;tok/s each, and the last answer was done after 17.3 instead of 18.8&nbsp;s. This was measured with the older rule for keeping experts (`corouted` and `entropy`). With the present rule it works the same way, but it was not measured on its own.
 
 ### Shared beginnings of conversations
 
