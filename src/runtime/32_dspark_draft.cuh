@@ -74,7 +74,7 @@ bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, 
     }
     pipe->discard();
     pipe->reused = reused = true;
-    return true;
+    return draft_experts_ok(err_out);
 }
 
 int Ds41Tp4Runtime::dspark_draft_chunk(int rows) const noexcept {
@@ -102,6 +102,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (err_out) *err_out = "DSpark mtp.0/1/2 weights not bound in runtime";
         return false;
     }
+    if (!draft_experts_ok(err_out)) return false;
     if (B <= 0 || B > cfg_.max_slots || K <= 0 || K > kMaxSpecK ||
         !slot_ids || !input_tokens || !anchor_positions || !out_draft_tokens) {
         if (err_out) *err_out = "Invalid draft_dspark_block arguments";
@@ -1845,7 +1846,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             finish_profile();
             unpack_top8_draft(h_top8_out, B, K, out_draft_tokens, has_conf ? out_conf : nullptr);
             record_p28a_cont_ctx();
-            return true;
+            return draft_experts_ok(err_out);
         }
         const auto* d_final_pack = use_tp4_ring_graph ? d_out_all : d_pack;
         if (!check_cuda(cudaMemcpyAsync(h_pack, d_final_pack,
@@ -1916,7 +1917,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             p19c_last_B_ = B;
             p19c_last_K_ = K;
         }
-        return true;
+        return draft_experts_ok(err_out);
     }
 
     // 3-4. Fallback path (`DS41_RING_DIRECT=0`, `DS41_DSPARK_RING_GRAPH=0`, or `B > B_chunk`):
@@ -2583,7 +2584,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 
     inflight_win_guard.retire_synced();
     record_p28a_cont_ctx();
-    return true;
+    return draft_experts_ok(err_out);
 }
 
 // ============================================================================

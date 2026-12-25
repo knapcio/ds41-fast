@@ -1223,7 +1223,11 @@ bool Ds41Tp4Runtime::run_dspark_moe_sublayer(
     rt_moe_pack_csr_generic_kernel<<<1, 256, 0, stream_>>>(
         d_router_eids_, d_router_rw_, M_d, E_mtp, topk,
         d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_num_active_);
-    if (!check_cuda(cudaGetLastError(), "dspark router csr", err_out)) return false;
+    if (!check_cuda(cudaGetLastError(), "dspark router csr", err_out) ||
+        !check_cuda(ds41::dspark_expert_cache::launch_dspark_expert_wait(
+                        draft_expert_wait(mtp_idx), d_active_exp_, d_num_active_, false, stream_), "dspark expert wait", err_out)) {
+        return false;
+    }
 
     // 3. Quantize d_x_in ONCE (reused by shared W1, shared W3, and routed W1W3!)
     launch_act_quant_mxfp8(d_x_in, d_act_fp8_, d_act_scale_, M_d, H, stream_);

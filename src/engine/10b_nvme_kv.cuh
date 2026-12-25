@@ -96,7 +96,7 @@ inline bool nvme_kv_identity(ds41_engine_t* engine, nvk::Digest* out, std::strin
     const auto& hdr = engine->vmm_loader.header();
     h.update(hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
     u64(engine->vmm_loader.num_tensors());
-    u64(engine->vmm_loader.payload_bytes());
+    u64(engine->vmm_loader.payload_bytes() + engine->vmm_loader.external_payload_bytes());
     struct stat st{};
     if (!engine->cfg.pack_path || ::stat(engine->cfg.pack_path, &st) != 0) { *err = "cannot stat the pack"; return false; }
     u64(static_cast<uint64_t>(st.st_size));

@@ -72,6 +72,25 @@ protected:
     ~ExternalTensorSink() = default;
 };
 
+// Two sinks behind one. A tensor goes to the first one that wants it.
+class ExternalTensorSinks final : public ExternalTensorSink {
+public:
+    void add(ExternalTensorSink* sink) noexcept { (a_ ? b_ : a_) = sink; }
+    bool empty() const noexcept { return a_ == nullptr; }
+    bool wants(const TensorEntry& e) const noexcept override { return pick(e) != nullptr; }
+    bool absorb(const TensorEntry& e, uint64_t off, const uint8_t* src, size_t n) override {
+        ExternalTensorSink* const s = pick(e);
+        return s != nullptr && s->absorb(e, off, src, n);
+    }
+
+private:
+    ExternalTensorSink* pick(const TensorEntry& e) const noexcept {
+        return a_ && a_->wants(e) ? a_ : b_ && b_->wants(e) ? b_ : nullptr;
+    }
+    ExternalTensorSink* a_ = nullptr;
+    ExternalTensorSink* b_ = nullptr;
+};
+
 struct PackLoadOptions {
     bool     use_o_direct          = true;
     uint32_t skip_section_mask     = 0u;   // bit (1u << SectionKind) to skip from slab_
