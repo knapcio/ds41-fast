@@ -3533,7 +3533,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // Pass 15J/15R/16N: Greedy T<=0 is 0-ULP on W=1 and W=4; stochastic T>0 fork uses:
                 //   - Shared-Gumbel Top-16 (`use_gumbel_top8_step`): 0-ULP pointwise exact (F<=4) on W=1 & W=4
                 //     with ZERO `save_draft_logits`, ZERO `keep_full_logits`, and ZERO extra RoCE hops!
-                //   - W==1 non-Top8: exact FP64 Stage-1+Stage-2 residual fork (`verify_selective_fork_exact_fp64`, F<=1)
+                //   - W==1 non-Top8, Block/Token verify: exact FP64 Stage-1+Stage-2 residual fork
+                //     (`verify_selective_fork_exact_fp64`, F<=1). With Gumbel verify the target's draws decide (F<=1).
                 //   - W>1 (TP4) Block/Token verify: exact GPU-native zero-extra-hop BlockVerify 1-row fork (F<=1)
                 if (r0.params.temperature > 0.0f) {
                     if (!std::isfinite(r0.params.top_p) || r0.params.top_p < 1.0f || r0.params.top_k > 0) {
@@ -5499,7 +5500,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     use_bv_sparse_ot_fork_step && bv_sparse_fork_sup.valid() && (cand_n > 0);
                 const bool want_stoch_w1 =
                     (!bv_sparse_plan_ready) &&
-                    (r0.params.temperature > 0.0f && engine->cfg.world_size == 1u && !use_gumbel_top8_step);
+                    ds41::spec_fork::residual_verify_decides(static_cast<int>(engine->cfg.world_size),
+                                                             r0.params.temperature, use_gumbel_top8_step,
+                                                             dec_slots[0].use_block_verify);
                 const bool need_logits_row = want_stoch_w1 || any_block_verify_exec;
                 // Only shared-Gumbel trees support four branches. Sparse OT
                 // has two bonus rows and the residual verifier has one.
