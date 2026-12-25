@@ -129,8 +129,8 @@ struct Rig {
             CHECK(cudaStreamQuery(s) == cudaSuccess);
         }
     }
-    void promote(int grid, bool early_w13) {
-        CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(db, d_req, d_wait, d_fault, hot, cold, d_ctr, kLayer, s, slot,
+    void promote(int grid, bool early_w13, uint32_t* fault = nullptr) {
+        CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(db, d_req, d_wait, fault ? fault : d_fault, hot, cold, d_ctr, kLayer, s, slot,
                                                               grid, nullptr, nullptr, d_eids, d_nc, nullptr, 0, nullptr, 0, early_w13));
     }
     std::vector<uint8_t> slots() {
@@ -232,7 +232,16 @@ int main() {
                 r.promote(grid, true);
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear());
-                // The same with the fault word of the GPU, which neither half may overlook.
+                // A fault of the GPU while the copy runs, after the kernel has read its orders: the fault word lies where the
+                // copy writes the first weights of the last expert. Nothing is published.
+                r.arm(10, false); r.land(false); r.land(true); r.w2_done(10);
+                uint32_t* const under_copy = reinterpret_cast<uint32_t*>(r.resident + (kExperts - 1) * r.stride);
+                CHECK_CUDA(cudaMemset(under_copy, 0, 4));
+                CHECK(*reinterpret_cast<const uint32_t*>(r.stored + (kExperts - 1) * r.slot) != 0u);
+                r.promote(grid, false, under_copy);
+                CHECK_CUDA(cudaStreamSynchronize(r.s));
+                CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.db->fault == 0u && r.counters_clear());
+                // The same word set before both halves: neither may overlook it.
                 r.arm(9, true); r.land(false); r.land(true); r.w2_done(9);
                 *r.d_fault = kTp2FaultTimeout;
                 r.early(grid);

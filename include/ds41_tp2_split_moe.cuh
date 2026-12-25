@@ -3598,7 +3598,8 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         orders.faulted = bad;
         orders.n       = (np > ds41::tp2::kTp2DoorbellMaxPromotions) ? ds41::tp2::kTp2DoorbellMaxPromotions : np;
         // `rt_tp2_promote_w13_early_kernel` ran before on this stream order and saw the same words, so it wrote the other half.
-        orders.w13_written = early_w13 && detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == want;
+        // Not read behind a fault: after a W13 timeout the proxy may still write this word.
+        orders.w13_written = !bad && early_w13 && detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == want;
     }
     detail::share_promo_orders(doorbell, orders);
     const uint64_t target   = orders.target;
