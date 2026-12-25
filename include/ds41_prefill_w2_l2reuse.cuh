@@ -71,9 +71,11 @@ inline constexpr bool p24a_plain_tx_v = std::is_same_v<Tx, P24aRawTx> || std::is
 // ONE_FENCE drops the standalone fence.acq_rel.gpu in front of the ticket
 // release. __syncwarp() orders the accumulator stores of all lanes before
 // lanes 0..3, and st.release.gpu publishes everything ordered before it.
+// WIDE_HINTS keeps the L2 hints of the narrow kernels at 1152 and 2304 (copy16 below). It wins in one W2 pass per layer
+// and loses in one per wave, see DS41_TP2_PREFILL_W2_HINTS.
 template <bool DISCARD_L2_ACC, bool FUSE_SHARED, bool DUAL_MB = false, bool SINGLE_N = false,
           class Tx = P24aRawTx, bool FRESH_BAND = false, bool ONE_FENCE = false, bool RANGE_SLICE = false,
-          int InterWidth = 576>
+          int InterWidth = 576, bool WIDE_HINTS = false>
 __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_scale,
@@ -145,6 +147,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     constexpr int FULL    = K / 128;           // whole K128 steps; 576 adds one K64 step, 768=6, 1152=9
     static_assert(ds41::prefill_moe::has_tile_kernel_inst(K));
     static_assert(FULL == SFW ? K % 128 == 0 : K % 128 == 64);
+    static_assert(!WIDE_HINTS || (FULL > 6 && !DUAL_MB)); // elsewhere it would change nothing
     constexpr int M_WARPS = 2;
     constexpr int M_SUB   = 4;
     constexpr int N_SUB   = 4;
@@ -474,8 +477,10 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
         // so CUDA 13.0 ptxas never allocates an odd uniform register
         // descriptor (desc[UR_odd]) on LDGSTS. Normal caching also allows
         // neighboring CTAs to reuse the same packed weights.
+        // The WIDE_HINTS kernel has to pass tests/check_ldgsts.awk with every toolkit
+        // (make check-tp2-prefill-waves-sass).
         auto copy16 = [](void* dst, const void* src, uint64_t policy) {
-            if constexpr (DUAL_MB || FULL > 6) {
+            if constexpr (DUAL_MB || (FULL > 6 && !WIDE_HINTS)) {
                 (void)policy;
                 dev_cp_async_16b(dst, src);
             } else {

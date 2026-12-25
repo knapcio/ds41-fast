@@ -3,8 +3,8 @@
 #
 # Fails if any global access uses an odd uniform register as descriptor (desc[UR1], desc[UR3], ...): a
 # descriptor is a register pair, and CUDA 13.0 can emit such an illegal instruction for a hinted
-# cp.async. Also fails if a kernel of DS41_DECODE_EVICT_FIRST uses the stack, or builds no evict_first
-# policy (0x120 in the upper half of the descriptor), so that the hint got lost.
+# cp.async. Also fails if a kernel of DS41_DECODE_EVICT_FIRST or DS41_TP2_PREFILL_W2_HINTS uses the stack, or builds
+# no evict_first policy (0x120 in the upper half of the descriptor), so that the hint got lost.
 function finish() {
     if (!hinted) return
     kernels++
@@ -16,7 +16,8 @@ function finish() {
     name = $NF
     functions++
     stack = policy = 0
-    hinted = name ~ /DenseLoadE3/ || name ~ /k64_opt_kernelILb0ELi2ELb0ELb1E/
+    hinted = name ~ /DenseLoadE3/ || name ~ /k64_opt_kernelILb0ELi2ELb0ELb1E/ ||
+             name ~ /w2_p24a_kernelI.*Li1152ELb1EE/
     next
 }
 /desc\[UR[0-9]*\]/ {
