@@ -1579,16 +1579,6 @@ public:
             ) -> bool {
                 return this->reducescatter_f32_to_bf16(d_in, d_out_bf16, total_elems, stream, seq);
             };
-            if (ring_direct_active() && ring_prefill_rs_enabled_ && world_size_ == 2) {
-                hooks.reducescatter_f32_to_bf16_behind = [this](
-                    const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream,
-                    const std::function<bool(size_t)>& on_summed
-                ) -> bool {
-                    if (ring_reducescatter_f32_to_bf16(d_in, d_out_bf16, total_elems, stream, /*comm_blocks=*/0, on_summed)) return true;
-                    poison_and_abort_ctrl();
-                    return false;
-                };
-            }
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
             hooks.allgather_skips_inplace_self = ring_direct_active() && ring_prefill_ag_enabled_;
 #endif
@@ -7634,14 +7624,9 @@ private:
     //   - Uses 2-stage 3-slot software pipelining (`seq_lag=1`) across 8 MiB ring slots when
     //     `num_chunks >= 2` so GPU stages chunk `i+1` while NIC transfers chunk `i` and reduces
     //     chunk `i` while NIC transfers chunk `i+1`!
-    //   - `on_summed(n)`: see Tp4CommHooks::reducescatter_f32_to_bf16_behind. Round i is summed when its reduce kernel ends,
-    //     and that one runs behind the wait kernel, which has seen the sequence number that the peer writes behind the
-    //     data of the round. `on_summed` launches on the same stream behind both, so it reads finished rows of d_out_bf16
-    //     and never a buffer of the NIC. If the wait times out, it sets the fault of the ring: every later round is skipped,
-    //     and the end of the step rejects the result, whatever `on_summed` computed from the old rows.
     bool ring_reducescatter_f32_to_bf16(
         const float* d_in, uint16_t* d_out_bf16, size_t total_elems, cudaStream_t stream,
-        int comm_blocks = 0, const std::function<bool(size_t)>& on_summed = {}
+        int comm_blocks = 0
     ) {
         if (total_elems == 0u) return true;
         const size_t world = static_cast<size_t>(world_size_);
@@ -7743,24 +7728,15 @@ private:
             return true;
         };
 
-        // The rounds in front of `ci` are summed, `ci` is on the cable.
-        const auto run_behind = [&](size_t ci) {
-            if (!on_summed || ci == 0u || on_summed(ci * chunk_q_elems)) return true;
-            mark_poisoned();
-            return false;
-        };
-
         if (pipeline_2stage) {
             // Prolog: stage(0) + signal(0)
             if (!launch_stage_signal(0u)) return false;
             // Steady-state: stage(i+1)+signal(i+1) while NIC transfers i; wait(i)+reduce(i) while NIC transfers i+1
             for (size_t ci = 0u; ci + 1u < num_chunks; ++ci) {
                 if (!launch_stage_signal(ci + 1u)) return false;
-                if (!run_behind(ci)) return false;
                 if (!launch_wait_reduce(ci, 1ull)) return false;
             }
             // Epilog: wait(N-1) + reduce(N-1)
-            if (!run_behind(num_chunks - 1u)) return false;
             if (!launch_wait_reduce(num_chunks - 1u, 0ull)) return false;
         } else {
             for (size_t ci = 0u; ci < num_chunks; ++ci) {

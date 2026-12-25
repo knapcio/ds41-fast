@@ -2042,14 +2042,6 @@ $(BUILD)/test_indexer_select_gpu: tests/test_indexer_select_gpu.cu include/ds41_
 test-indexer-select-gpu: $(BUILD)/test_indexer_select_gpu
 	./$<
 
-# The mHC kernels of the prefill against their reference, and one launch against the parts of DS41_PREFILL_MHC_BEHIND_RS.
-.PHONY: test-p21b-prefill-mhc-gpu
-$(BUILD)/test_p21b_prefill_mhc_gpu: tests/test_p21b_prefill_mhc_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
-
-test-p21b-prefill-mhc-gpu: $(BUILD)/test_p21b_prefill_mhc_gpu
-	./$(BUILD)/test_p21b_prefill_mhc_gpu
-
 .PHONY: test-mhc-side-stream-gpu
 $(BUILD)/test_prefill_slice_gpu: tests/test_prefill_slice_gpu.cu include/ds41_prefill_slice.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@

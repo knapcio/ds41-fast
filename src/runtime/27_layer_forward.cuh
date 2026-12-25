@@ -1438,51 +1438,6 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     stamp_decode(p36a::offset(layer_id, p36a::RouterShared));
     if (moe_stamps) p36a::stamp_kernel<<<1, 1, 0, stream_>>>(moe_stamps);
     share_h4b_rows_ = use_skip_h4b ? 0 : (sp_active ? -1 : M_q);
-    // The FFN post-update of the rows [first, first + rows) of this rank in one launch with the attention input of the
-    // layer behind it, for the path without h4_b.
-    const auto launch_next_mhc = [&](int first, int rows, const uint4* hilo, float* next_post, float* next_comb) {
-        if (rows <= 0) return;
-        const int next_lid    = layer_id + 1;
-        const int need_x_norm = (is_kv_source_layer(next_lid) || is_index_source_layer(next_lid)) ? 1 : 0;
-        const int g = ds41::prefill_p21b::mhc_p21b_grid(rows, sm_count_, need_x_norm);
-        const size_t r = static_cast<size_t>(first);
-        launch_mhc_p21b<1>(g, stream_,
-            h4_a_sp_q + r * H4, d_sub_out_bf16_ + r * H, post_sp_q + r * kHcMult, comb_sp_q + r * 16u,
-            d_sub_out_band_bf16_ + r * H, ffn_post_sp + r * kHcMult, ffn_comb_sp + r * 16u,
-            pm_a_sp_q + r * kHcMult, hilo,
-            next_lw_for_fusion->hc_attn_scale.data, next_lw_for_fusion->hc_attn_scale.dtype,
-            next_lw_for_fusion->hc_attn_base.data, next_lw_for_fusion->hc_attn_base.dtype,
-            static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
-            nullptr, pm_b_sp + r * kHcMult, next_post + r * kHcMult, next_comb + r * 16u,
-            p21b_x_scratch(g), x_sp + r * H, fp8_sp + r * H, sc_sp + r * (H / 32), nullptr,
-            rows, H, kRmsNormEps, need_x_norm, /*x_norm_evict_last=*/false,
-            /*ffn_band_cols=*/0, /*ffn_band_row_stride=*/0);
-    };
-    // DS41_PREFILL_MHC_BEHIND_RS: the same step on the rows whose sum is ready while the reduce-scatter of the experts
-    // still moves the others. The transfer reads the output of the experts and writes d_sub_out_band_bf16_ behind these
-    // rows. The step writes neither: h4, the mixing weights, the attention input and its scratch in d_o_local_.
-    int mhc_rows_done = 0;
-    struct OnSummedReset {
-        std::function<bool(size_t)>& fn;
-        ~OnSummedReset() { fn = nullptr; }
-    } on_summed_reset{sp_moe_rs_on_summed_};
-    if (comm_.reducescatter_f32_to_bf16_behind && nvme_offload_active_ && sp_active && !sp_cyclic4 && use_skip_h4b &&
-        force_prefill_kernels && next_lw_for_fusion != nullptr && M_mhc_q == M_mhc && moe_first == 0 &&
-        share_part_ == nullptr && // the parts of a shared pass take turns inside run_moe_sublayer
-        ds41::tp2_wave_lm::env_prefill_mhc_behind_rs() && layer_id + 1 < kNumLayers && !split_ffn_mhc &&
-        next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32 &&
-        !split_prefill_mhc(next_lw_for_fusion->hc_attn_fn, next_lw_for_fusion->attn_norm, d_hc_attn_hilo_[layer_id + 1])) {
-        const uint4* const hilo = p21b_hilo(next_lw_for_fusion->hc_attn_fn, d_hc_attn_hilo_[layer_id + 1]);
-        if (ds41::prefill_p21b::should_use_mhc_p21b(p21b_mhc_on, M_mhc_q, H, hilo != nullptr,
-                                                    next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
-            sp_moe_rs_on_summed_ = [&, hilo](size_t done) {
-                const auto run = ds41::tp2_wave_lm::rows_arrived(done, H, mhc_rows_done, M_mhc_q);
-                launch_next_mhc(run.first, run.rows, hilo, post_sp, comb_sp);
-                mhc_rows_done += run.rows;
-                return check_cuda(cudaPeekAtLastError(), "mHC behind the reduce-scatter", err_out);
-            };
-        }
-    }
     tp2_trace_stage(PfStage::MhcFfn, layer_id);
     if (!run_moe_sublayer(layer_id, moe_rows, d_x_norm_ + moe_first * H, d_sub_out_, err_out,
                           ffn_x_fp8_ready, sp_active, force_prefill_kernels,
@@ -1537,6 +1492,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                 if (p21b_s3_elig && ds41::prefill_p21b::should_use_mhc_p21b(
                         p21b_mhc_on, M_mhc_q, H, p21b_hilo_s3 != nullptr,
                         next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
+                    const int g = ds41::prefill_p21b::mhc_p21b_grid(M_mhc_q, sm_count_, need_x_norm);
                     const int next_bank = sp_cyclic4 ? (1 - attn_hc_bank) : 0;
                     float* const next_post_sp = sp_cyclic4
                         ? (d_hc_post_ + static_cast<size_t>(next_bank) * c4_hc_bank_stride * kHcMult)
@@ -1544,7 +1500,17 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                     float* const next_comb_sp = sp_cyclic4
                         ? (d_hc_comb_ + static_cast<size_t>(next_bank) * c4_hc_bank_stride * 16u)
                         : comb_sp;
-                    launch_next_mhc(mhc_rows_done, M_mhc_q - mhc_rows_done, p21b_hilo_s3, next_post_sp, next_comb_sp);
+                    launch_mhc_p21b<1>(g, stream_,
+                        h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                        d_sub_out_band_bf16_, ffn_post_sp, ffn_comb_sp,
+                        pm_a_sp_q, p21b_hilo_s3,
+                        next_lw_for_fusion->hc_attn_scale.data, next_lw_for_fusion->hc_attn_scale.dtype,
+                        next_lw_for_fusion->hc_attn_base.data, next_lw_for_fusion->hc_attn_base.dtype,
+                        static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                        nullptr, pm_b_sp, next_post_sp, next_comb_sp,
+                        p21b_x_scratch(g), x_sp, fp8_sp, sc_sp, nullptr,
+                        M_mhc_q, H, kRmsNormEps, need_x_norm, /*x_norm_evict_last=*/false,
+                        /*ffn_band_cols=*/0, /*ffn_band_row_stride=*/0);
                     s3_sinkhorn_done = true;
                     s3_next_hc_bank  = next_bank;
                 } else {
