@@ -179,7 +179,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 ## Results
 
-Measured on {{measured.date}} on one DGX Spark with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, {{tp1.start.free_gib}}&nbsp;GiB of memory were free. All tests ran on the same server, one after the other, in this order: `speedbench`, `sparkDash` with long prompts, `sparkDash` with 8 streams, SparkModelBench. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
+Measured on {{measured.date}} on one DGX Spark with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, {{tp1.start.free_gib}}&nbsp;GiB of memory were free. {{tp1.start.order}} While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
 
 ### speedbench
 
