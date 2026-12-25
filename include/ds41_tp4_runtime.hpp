@@ -43,6 +43,7 @@
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp1_layer_major.hpp"
+#include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
 
@@ -2664,6 +2665,8 @@ public:
     // Stops the NVMe proxy and drops the pointers into the cluster's ring memory. Every path that closes the cluster
     // calls it first. `preserve_gpu_bufs`: the GPU state is unknown, so wake all waiters and do not wait for streams.
     void release_tp2_ring_borrows(bool preserve_gpu_bufs) noexcept;
+    // DS41_TP2_IDLE_LOAD: call it while no request runs. `next_ms`: when to call it again, 0 if it is off. False is fatal.
+    bool tp2_idle_load(uint32_t* next_ms, std::string* err_out);
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
@@ -5555,7 +5558,7 @@ private:
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
     bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
-                         std::string* err_out);
+                         std::string* err_out, bool used = true);
     bool run_nvme_offload_moe_routed(
         int layer_id,
         int M,
@@ -5740,6 +5743,10 @@ private:
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
+    int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above
+    ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh
+    uint64_t tp2_idle_loaded_            = 0ULL;
+    uint64_t tp2_idle_pauses_            = 0ULL;
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
     ds41::tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     int      tp2_experts_fd_          = -1;

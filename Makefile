@@ -1019,6 +1019,10 @@ $(BUILD)/test_tp2_nvme_proxy_host: tests/test_tp2_nvme_proxy_host.cpp $(BUILD)/h
 $(BUILD)/test_tp2_ws_loan_host: tests/test_tp2_ws_loan_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_ws_loan.hpp include/ds41_scratch_arena.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
+TP1_HOST_BINS += $(BUILD)/test_tp2_idle_load_host
+$(BUILD)/test_tp2_idle_load_host: tests/test_tp2_idle_load_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_idle_load.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
 $(BUILD)/test_tp2_split_moe_host: tests/test_tp2_split_moe_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
