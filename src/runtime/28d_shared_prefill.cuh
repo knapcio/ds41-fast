@@ -260,6 +260,9 @@ struct Ds41Tp4Runtime::ShareOps {
     std::vector<std::unique_ptr<SharePart>> parts;
     int                                     max_rows = 0;
     int                                     bound    = -1;    // whose buffers the runtime uses, -1 = its own
+    std::array<uint32_t, kNumLayers>        slots{};          // the loan, from plan()
+    std::vector<size_t>                     bytes;
+    std::vector<ds41::tp1_lm::Place>        at;
     bool                                    lent     = false;
     bool                                    engram   = false; // this pass has to end the Engram prefetch
     bool                                    tails    = false; // the cut mask counts from L20 (shared_prefill::next_cut)
@@ -280,23 +283,26 @@ struct Ds41Tp4Runtime::ShareOps {
         if (bound >= 0) part(bound).swap(rt);
     }
 
-    // Takes the slots and hands out the buffers. False: nothing has changed.
+    // Finds room for the buffers. Changes nothing outside of this struct. False: there is not enough.
+    bool plan() {
+        bytes.clear();
+        for (const auto& p : parts) SharePart::append_bytes(rt, p->in.M, bytes);
+        return ds41::tp1_lm::place_ranges(bytes, rt.tp2_pool_backing_.resident_slot_stride(),
+                                          rt.tp1_lm_lendable(ds41::shared_prefill::kFirstLender),
+                                          ds41::shared_prefill::kFirstLender, slots, at);
+    }
+    // What the ranks compare: the chunks and the slots of plan().
+    uint64_t tag() const {
+        std::vector<int> work{static_cast<int>(parts.size())};
+        for (const auto& p : parts) work.insert(work.end(), {p->in.M, p->in.slot_ids[0], p->in.positions[0]});
+        return ds41::tp1_lm::agreement_tag(work, slots);
+    }
+
+    // Takes the slots of plan() and hands out the buffers. False: nothing has changed.
     bool borrow() {
-        std::vector<size_t> bytes;
-        std::vector<size_t> first;
-        for (const auto& p : parts) {
-            first.push_back(bytes.size());
-            SharePart::append_bytes(rt, p->in.M, bytes);
-        }
-        const uint64_t stride = rt.tp2_pool_backing_.resident_slot_stride();
-        std::array<uint32_t, kNumLayers> slots{};
-        std::vector<ds41::tp1_lm::Place> at;
-        if (!ds41::tp1_lm::place_ranges(bytes, stride, rt.tp1_lm_lendable(ds41::shared_prefill::kFirstLender),
-                                        ds41::shared_prefill::kFirstLender, slots, at) ||
-            !rt.tp2_proxy_.lend_resident_slots(slots)) {
-            return false;
-        }
+        if (!rt.tp2_proxy_.lend_resident_slots(slots)) return false;
         lent = true;
+        const uint64_t stride = rt.tp2_pool_backing_.resident_slot_stride();
         std::vector<uint8_t*> ptr(bytes.size(), nullptr);
         for (size_t i = 0u; i < bytes.size(); ++i) {
             if (bytes[i] == 0u) continue;
@@ -304,7 +310,8 @@ struct Ds41Tp4Runtime::ShareOps {
             const uint64_t slot = rt.tp2_cache_dir_.layer(static_cast<uint32_t>(at[i].layer)).base_cap(); // without the loan
             ptr[i] = rt.tp2_resident_cuda_ptrs_[l] + slot * stride + at[i].offset;
         }
-        for (size_t s = 0u; s < parts.size(); ++s) parts[s]->take(ptr.data() + first[s]);
+        const size_t each = bytes.size() / parts.size(); // append_bytes() adds the same number of entries for every part
+        for (size_t s = 0u; s < parts.size(); ++s) parts[s]->take(ptr.data() + s * each);
         const uint64_t n = ++rt.share_passes_;
         if (n == 1ULL || (n & (n - 1ULL)) == 0ULL) {
             uint64_t total = 0ULL, rows = 0ULL;
@@ -496,13 +503,17 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
     if (reason == nullptr && !ensure_prefill_slice_events(err_out)) reason = "no events";
     if (reason == nullptr) {
         for (const auto& p : in) ops.parts.push_back(std::make_unique<SharePart>(*this, p));
-        if (!ops.borrow()) reason = "no slots to borrow";
+        if (!ops.plan()) reason = "no slots to borrow";
     }
-    // Both ranks have to go the same way.
-    if (!cluster_all_ranks_ok(reason == nullptr, 0x5348415245ULL + in.size())) {
-        if (!ops.give_back(err_out)) return false;
-        return one_by_one(reason != nullptr ? reason : "the other rank cannot");
+    // Both ranks have to go the same way, and lend the same slots.
+    const auto loan = ds41::shared_prefill::take_loan(
+        weights_->world_size(), reason == nullptr, reason == nullptr ? ops.tag() : 0ULL,
+        [&](bool planned, uint64_t tag) { return cluster_vote_ranks(planned, tag); }, [&] { return ops.borrow(); });
+    if (loan == ds41::shared_prefill::LoanResult::Failed) {
+        if (err_out) *err_out = "shared prefill: the ranks could not agree on the slots to lend";
+        return false;
     }
+    if (loan == ds41::shared_prefill::LoanResult::Declined) return one_by_one(reason ? reason : "another rank declined");
 
     ops.prefetch_engram(0, 0); // loads behind layer 0
     if (!ds41::shared_prefill::run_pass(ops, static_cast<int>(in.size()))) {

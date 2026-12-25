@@ -285,13 +285,17 @@ inline Loan plan_largest_loan(int max_subs, int rows, uint64_t slot_bytes,
     return {};
 }
 
-// What the ranks compare before they start: the group and the slots that it borrows. Never 0.
-inline uint64_t agreement_tag(const Group& g, int first_position, const Loan& loan) noexcept {
+// What the ranks compare before they start: `work` and the slots that every layer lends for it. Never 0.
+template <class Work>
+uint64_t agreement_tag(const Work& work, const std::array<uint32_t, kNumLayers>& slots) noexcept {
     uint64_t h = 0xcbf29ce484222325ull;
     const auto add = [&h](uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
-    for (const int v : {g.count, g.chunk_rows, g.last_rows, first_position}) add(static_cast<uint64_t>(v));
-    for (const uint32_t n : loan.slots) add(n);
+    for (const int v : work) add(static_cast<uint64_t>(v));
+    for (const uint32_t n : slots) add(n);
     return h | 1u;
+}
+inline uint64_t agreement_tag(const Group& g, int first_position, const Loan& loan) noexcept {
+    return agreement_tag(std::array<int, 4>{g.count, g.chunk_rows, g.last_rows, first_position}, loan.slots);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
