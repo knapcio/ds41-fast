@@ -1991,7 +1991,7 @@ inline ds41::prefix_split::Line split_line_locked(const ds41_engine_t* engine, s
         if (q.split_key == 0ULL || q.cancelled || q.faulted() || q.prefill_done > 0 || engine->slice.suspended_part(id) != nullptr) continue;
         not_begun.push_back(id);
         serials.push_back(q.admit_serial);
-        line.beginnings.push_back(static_cast<int32_t>(q.prompt.size()));
+        line.beginnings.push_back({static_cast<int32_t>(q.prompt.size()), 0});
     }
     for (const auto& [id, q] : engine->reqs) {
         line.others_share |= q.inflight_hold.active() && !q.inflight_hold.split && !q.cancelled && !q.faulted();
