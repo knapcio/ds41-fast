@@ -79,6 +79,7 @@ struct TpFeaturePolicy {
     bool uses_rdma        = false; // W in {2, 3, 4}
     bool nvme_offload     = false; // W in {1, 2}
     bool lazy_vision      = false; // W in {1, 2}
+    bool one_w2           = false; // W = 2: one W2 pass per prefill layer over all experts (DS41_TP2_PREFILL_ONE_W2)
     bool default_z2b_mxfp8 = false; // W in {3, 4}
     bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
@@ -105,6 +106,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.uses_rdma         = ring;
     p.nvme_offload      = uses_nvme_offload(c.world_size);
     p.lazy_vision       = uses_nvme_offload(c.world_size);
+    p.one_w2            = two;
     p.default_z2b_mxfp8 = (c.world_size == 3 || c.world_size == 4);
     p.roce_td_verbs     = two;
     p.whole_mhc         = c.world_size == 1;
