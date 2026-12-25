@@ -195,7 +195,10 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
     if (!ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() || tp2_prefill_bank_slots_ == 0u) return "no wave sweep";
     if (!cfg_.run_embed || cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers) return "partial model";
     if (op_prof_ != nullptr || h_c1_ != nullptr) return "operator profile or queued pipeline";
-    if (vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_)) return "image rows";
+    // A chunk alone may have image rows, or follow a cached prefix: forward_tokens() takes both over before it first waits.
+    const bool alone  = parts.size() == 1u;
+    const bool images = vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_);
+    if (images && !alone) return "image rows";
     if (pending_force_prefill_class_ || pending_grammar_active_) return "forced class or grammar";
     if (kv_pool_.has_active_fork()) return "fork";
     for (int l = 0; l < kNumLayers; ++l) {
@@ -213,8 +216,8 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
                            p.positions[0] % ds41::prefix_resume::kGranule != 0)) {
             return "chunks of one prompt that do not follow each other";
         }
-        // Up to 1,024 rows forward_tokens() takes the prefill kernels only with BINV=1.
-        const bool short_tail = (next_chunk || parts.size() == 1u) && p.M >= 2 && env_batch_invariant_exact() > 0 &&
+        // Up to 1,024 rows forward_tokens() takes the prefill kernels only with BINV=1 and without an image.
+        const bool short_tail = (next_chunk || alone) && !images && p.M >= 2 && env_batch_invariant_exact() > 0 &&
                                 static_cast<uint32_t>(p.positions[p.M - 1]) + 1u == p.prompt_total_len;
         if ((p.M < ds41::shared_prefill::kMinRows && !short_tail) || p.M > cfg_.max_batch_tokens) return "rows of a chunk";
         rows += p.M;
@@ -223,7 +226,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
         }
         if (!next_chunk && std::find(slots.begin(), slots.end(), p.slot_ids[0]) != slots.end()) return "two chunks of one slot";
         slots.push_back(p.slot_ids[0]);
-        if (kv_pool_.resume_redirect_armed(p.slot_ids[0])) return "resume";
+        if (!alone && kv_pool_.resume_redirect_armed(p.slot_ids[0])) return "resume";
         const ForwardOutput* o = p.out;
         if (o == nullptr || o->keep_full_logits || o->h_local_logits_out != nullptr || o->h_streams4_bf16_out != nullptr ||
             o->h_final_hidden_bf16_out != nullptr || (!o->skip_lm_head && !o->lm_head_last_row_only)) {

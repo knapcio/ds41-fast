@@ -231,7 +231,7 @@ static void test_pass() {
             last.push_back(final_chunk ? ds41::kNumLayers : ds41::kNumEncoderLayers);
             tails += final_chunk ? 1 : 0;
             total += rows.back();
-            pass.add(rows.back(), final_chunk);
+            pass.add(rows.back(), final_chunk ? 0 : 100000);
         }
         Model alone_model;
         std::vector<std::vector<uint64_t>> want;

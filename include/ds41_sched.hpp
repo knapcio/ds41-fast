@@ -231,6 +231,8 @@ struct PrefillOrder {
     bool     srtf           = false;
     uint32_t max_wait_turns = kMaxWaitTurns;
     int32_t  tie_rows       = 0;
+    // DS41_DECODE_SHARE: next to an answer a step runs only the first group of its plan, and some steps run none.
+    bool     one_group      = false;
 
     bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
 
@@ -404,7 +406,10 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     auto by_id = [](const PrefillQueueItem& a, const PrefillQueueItem& b) {
         return a.request_id < b.request_id;
     };
-    std::sort(shorts.begin(), shorts.end(), by_id);
+    // With one_group: first come, first served, because newer ones with smaller IDs may keep coming.
+    std::sort(shorts.begin(), shorts.end(), [&](const auto& a, const auto& b) {
+        return order.one_group && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
+    });
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
         if (order.srtf) {
             const bool aged_a = order.aged(a), aged_b = order.aged(b);
@@ -423,7 +428,8 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     std::vector<PrefillSlicePlan> plan;
     // At least one fixed-size long slice every four contested turns.
     // Which long prompt gets it is PrefillOrder's decision; newer requests may have smaller IDs.
-    if (fairness && longs.empty()) fairness->consecutive_short = 0;
+    // With one_group an empty queue is no turn: a step that only decodes, or goes on with a suspended chunk, leaves it empty.
+    if (fairness && longs.empty() && !(order.one_group && shorts.empty())) fairness->consecutive_short = 0;
     if (!shorts.empty() && max_short_per_step > 0 &&
         (!fairness || fairness->consecutive_short < PrefillFairness::kMaxShortTurns)) {
         if (fairness && !longs.empty()) ++fairness->consecutive_short;

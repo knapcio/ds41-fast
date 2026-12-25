@@ -86,16 +86,18 @@ private:
     double ratio_[2] = {1.0, 1.0};
 };
 
-// Rows of a pass. The decoder layers only see the last rows of the prompts that end in it.
+// Rows of a pass. The decoder layers only see the last `window` rows of a prompt. They can begin in the chunk before the last.
 struct PassRows {
     int all   = 0;
     int tail  = 0;
-    int tails = 0; // prompts that end here
+    int tails = 0; // chunks with rows for the decoder layers
 
-    void add(int rows, bool final_chunk) noexcept {
+    // `left`: rows of the prompt behind this chunk.
+    void add(int rows, int left, int window = tp1_lm::kDecoderTailRows) noexcept {
         all += rows;
-        if (!final_chunk) return;
-        tail += std::min(rows, tp1_lm::kDecoderTailRows);
+        const int seen = std::min(rows, window - left);
+        if (seen <= 0) return;
+        tail += seen;
         ++tails;
     }
 };

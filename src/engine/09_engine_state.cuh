@@ -69,9 +69,12 @@ struct PrefillSliceRun {
     int final_parts() const noexcept {
         return static_cast<int>(std::count_if(parts.begin(), parts.end(), [](const Part& p) { return p.final_chunk; }));
     }
-    ds41::decode_share::PassRows pass_rows() const noexcept {
+    // `window`: prefill_slice::decoder_window()
+    ds41::decode_share::PassRows pass_rows(int window) const noexcept {
         ds41::decode_share::PassRows r;
-        for (const Part& p : parts) r.add(p.rows, p.final_chunk);
+        for (const Part& p : parts) {
+            r.add(p.rows, static_cast<int>(p.prompt_total_len) - positions[static_cast<size_t>(p.first)] - p.rows, window);
+        }
         return r;
     }
     // The first part of request `id` in the suspended pass, null if there is none. Rank 0.

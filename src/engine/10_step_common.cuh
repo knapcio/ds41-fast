@@ -2219,9 +2219,10 @@ inline void reserve_active_kv_budget_locked(
     const auto& s = engine->slice;
     if (!s.active()) return;
     for (const auto& p : s.parts) {
-        const size_t first = static_cast<size_t>(p.first);
+        const size_t first = static_cast<size_t>(p.first), behind = first + static_cast<size_t>(p.rows);
         const int32_t slot = s.slot_ids[first];
         if (std::find(live_slots.begin(), live_slots.end(), slot) != live_slots.end()) continue;
+        if (behind < s.slot_ids.size() && s.slot_ids[behind] == slot) continue; // the last chunk of a prompt counts for all
         b.reserve(pool, slot, static_cast<uint64_t>(s.positions[first] + p.rows), 0ULL);
     }
 }

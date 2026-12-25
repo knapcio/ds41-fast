@@ -25,6 +25,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -112,7 +113,8 @@ static void test_cuts() {
     using V = std::vector<int>;
     const auto pass = [](std::vector<int> parts, bool last_is_final) {
         ds::PassRows r;
-        for (size_t i = 0; i < parts.size(); ++i) r.add(parts[i], last_is_final && i + 1u == parts.size());
+        int left = std::accumulate(parts.begin(), parts.end(), last_is_final ? 0 : 100000);
+        for (const int rows : parts) r.add(rows, left -= rows);
         return r;
     };
     const ds::LayerClock fresh;
@@ -121,6 +123,26 @@ static void test_cuts() {
     CHECK((stops(pass({kChunk}, false), fresh) == V{7, 14}));
     CHECK((stops(pass({kChunk}, true), fresh) == V{7, 14, 20, 30}));
     CHECK((stops(pass({kChunk, kChunk, kChunk, kChunk}, false), fresh) == V{3, 6, 9, 12, 15, 18}));
+
+    // The last 2,541 rows of a prompt run in L20..L39, also those of the chunk before the last one.
+    ds::PassRows one, both, none, all;
+    one.add(kChunk, 1);
+    CHECK(one.tails == 1 && one.tail == lm::kDecoderTailRows - 1 && !stops(one, fresh).empty() && stops(one, fresh).back() >= 20);
+    both.add(kChunk, 500), both.add(500, 0);
+    CHECK(both.all == kChunk + 500 && both.tails == 2 && both.tail == lm::kDecoderTailRows);
+    none.add(kChunk, lm::kDecoderTailRows);
+    CHECK(none.tails == 0 && none.tail == 0);
+    all.add(kChunk, 100000, ps::decoder_window(/*ced_active=*/false, true)); // DS41_CED_PREFILL=0
+    CHECK(all.tail == kChunk && all.tails == 1);
+    for (const int left : {0, 1, 500, 2540, 2541, 2559, 2560, 100000}) {
+        for (const bool ced : {false, true}) {
+            for (const bool exact : {false, true}) {
+                ds::PassRows r;
+                r.add(kChunk, left, ps::decoder_window(ced, exact));
+                CHECK((r.tails == 1) == ps::has_decoder_tail({kChunk, true, left == 0, left, ced, exact}));
+            }
+        }
+    }
 
     // A short prompt that turns out to be fast is not cut again.
     ds::LayerClock fast;
@@ -136,7 +158,7 @@ static void test_cuts() {
         }
         ds::PassRows rows;
         const int n = 1 + static_cast<int>(rng() % sp::kMaxParts);
-        for (int i = 0; i < n; ++i) rows.add(2 + static_cast<int>(rng() % kChunk), (rng() & 1u) != 0u);
+        for (int i = 0; i < n; ++i) rows.add(2 + static_cast<int>(rng() % kChunk), (rng() & 1u) != 0u ? 0 : static_cast<int>(rng() % 6000u));
         CHECK(rows.tail <= n * lm::kDecoderTailRows && rows.tails <= n);
         const double enc = clock.layer_ms(rows.all, false), tail = rows.tails > 0 ? clock.layer_ms(rows.tail, true) : 0.0;
         auto at = stops(rows, clock);
@@ -388,8 +410,10 @@ private:
     void add(uint64_t id, int rows, bool final_chunk) {
         const Req& r = get(id);
         pass_.text = (pass_.text * pass_.rows.all + r.text * rows) / (pass_.rows.all + rows);
+        int left = r.prompt - r.done - rows;
+        for (const Part& p : pass_.parts) left -= p.id == id ? p.rows : 0;
         pass_.parts.push_back({id, rows, final_chunk});
-        pass_.rows.add(rows, final_chunk);
+        pass_.rows.add(rows, left);
     }
 
     void start_prefill() {
@@ -401,7 +425,8 @@ private:
             ++r.wait_turns;
         }
         constexpr int kShort = 2048; // with NVMe offload (ds41_packed_short_prefill.hpp)
-        const ds41::PrefillOrder order{true};
+        ds41::PrefillOrder order{true};
+        order.one_group = sc_.share > 0;
         const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, kShort, 16, &fair_, order);
         for (const auto& sl : plan) get(sl.request_id).wait_turns = 0;
         const bool image = std::any_of(plan.begin(), plan.end(), [&](const auto& sl) { return get(sl.request_id).whole; });
@@ -594,6 +619,35 @@ static Scenario queue_behind_answer(int ranks, int share) {
     return sc;
 }
 
+// Short prompts keep coming next to an answer: a new one, with a smaller id, for every one that is done. Each step runs one
+// group, and three steps that only decode follow it. The long prompt and the second short one get their turns all the same.
+static void test_queue() {
+    ds41::PrefillFairness fair;
+    ds41::PrefillOrder order{true};
+    order.one_group = true;
+    std::vector<ds41::PrefillQueueItem> queue;
+    uint64_t arrival = 0, id = 1000000;
+    const auto add = [&](int tokens) { queue.push_back({--id, tokens, tokens, 0, 0, ++arrival, 0}); };
+    add(40000), add(2000), add(2000);
+    const uint64_t oldest_long = queue[0].request_id, second = queue[2].request_id;
+    int long_turns = 0, second_at = -1;
+    for (int turn = 0; turn < 40; ++turn) {
+        const auto plan = ds41::plan_interleaved_prefill(queue, kChunk, 2048, 16, &fair, order);
+        const auto groups = ds41::group_prefill_slices(plan, kChunk, true, 1024, 2048);
+        CHECK(!groups.empty() && groups[0].count == 1u); // too long for a batch
+        const uint64_t ran = plan[groups[0].start_idx].request_id;
+        if (ran == oldest_long) ++long_turns;
+        if (ran == second && second_at < 0) second_at = turn;
+        if (ran != oldest_long) {
+            queue.erase(std::find_if(queue.begin(), queue.end(), [&](const auto& q) { return q.request_id == ran; }));
+            add(2000);
+        }
+        for (int held = 0; held < 3; ++held) CHECK(ds41::plan_interleaved_prefill({}, kChunk, 2048, 16, &fair, order).empty());
+    }
+    CHECK(long_turns == 10); // one in four
+    CHECK(second_at == 1);
+}
+
 static void test_alone() { // without a running answer nothing changes
     for (const int ranks : {1, 2}) {
         for (const int prompt : {40, 900, 2048, 5000, 16384, 18000, 31470, 65536, 70000, 300000}) {
@@ -691,6 +745,7 @@ int main(int argc, char** argv) {
     test_switch();
     test_meter();
     test_cuts();
+    test_queue();
     test_alone();
     test_model();
     test_load();
