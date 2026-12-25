@@ -921,6 +921,7 @@ struct InflightChoice {
     uint64_t request_id = 0;
     uint64_t serial = 0;
     int32_t  donor_done = 0;  // the donor's prefill_done when this was planned
+    bool     split = false;   // DS41_PREFIX_SPLIT: wait for the checkpoint of an internal request, see InflightHold
 };
 
 // Best donor for `rq`. `reuse_cap(donor, lcp)` returns the usable part of a token match (images,
@@ -980,6 +981,7 @@ struct InflightHold {
     uint64_t leader_serial = 0;  // 0 = not held
     int32_t  leader_done = 0;    // the leader's prefill_done when the hold was last planned
     int32_t  keep_len = 0;       // what the leader has to reach
+    bool     split = false;      // DS41_PREFIX_SPLIT: the leader parks when it is done, and this request takes its checkpoint
     bool active() const noexcept { return leader_serial != 0u; }
     // Rows the leader still has to prefill for this request (PrefillQueueItem::unblock_tokens).
     // At least 1: until it is planned again it waits for one more command boundary.

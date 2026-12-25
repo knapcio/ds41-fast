@@ -1786,7 +1786,7 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
 inline void hold_for_leader_locked(ActiveReq& r, uint64_t id, const ds41::prefix_resume::InflightChoice& c) {
     if (!r.inflight_hold.active()) r.inflight_hold_t0 = std::chrono::steady_clock::now();
     const bool new_leader = r.inflight_hold.leader_serial != c.serial;
-    r.inflight_hold = {c.request_id, c.serial, c.donor_done, c.plan.keep_len};
+    r.inflight_hold = {c.request_id, c.serial, c.donor_done, c.plan.keep_len, c.split};
     if (new_leader) {
         std::fprintf(stderr,
             "[ds41_engine] prefix_inflight hold req=%llu slot=%d leader=%llu donor=%d P=%zu lcp=%d keep=%d "
@@ -1796,11 +1796,96 @@ inline void hold_for_leader_locked(ActiveReq& r, uint64_t id, const ds41::prefix
     }
 }
 
+// ============================================================================
+// DS41_PREFIX_SPLIT (rank 0, include/ds41_prefix_split.hpp)
+// ============================================================================
+// Internal requests as leaders for a request of this namespace and salt.
+inline std::vector<ds41::prefix_split::Leader> split_leaders_locked(const ds41_engine_t* engine, uint64_t ns_id, uint64_t salt_id) {
+    std::vector<ds41::prefix_split::Leader> out;
+    for (const auto& [id, q] : engine->reqs) {
+        if (q.split_key == 0ULL) continue;
+        const int32_t len = static_cast<int32_t>(q.prompt.size());
+        // Cancelled behind its prompt end: it parks in the next step.
+        const bool usable = q.cache_ns_id == ns_id && q.cache_salt_id == salt_id && !q.faulted() &&
+                            (!q.cancelled || (q.prefill_done >= len && !q.exact_prefix_hit_pending_sample));
+        out.push_back({id, q.admit_serial, q.prompt.data(), len, q.prefill_done, q.slot_id, usable});
+    }
+    return out;
+}
+
+// Does a live request still wait for the internal request with this serial?
+inline bool split_awaited_locked(const ds41_engine_t* engine, uint64_t serial) noexcept {
+    return std::any_of(engine->reqs.begin(), engine->reqs.end(), [serial](const auto& kv) {
+        const auto& h = kv.second.inflight_hold;
+        return h.active() && h.split && h.leader_serial == serial && !kv.second.cancelled && !kv.second.faulted();
+    });
+}
+
+// What a request that starts from the parked checkpoint `donor` records about it. A shared beginning is no part of the
+// conversation: without tokens the link joins no lineage (DS41_PREFIX_CHAIN_MAX) and gives no discount. It still names
+// the donor, which goes when its child has a numerical fault.
+inline ds41::ParkedSlotPrefixManager::ShareLink share_link_of_locked(ds41_engine_t* engine, int32_t donor, int32_t hit_len) {
+    const uint64_t key = engine->parked_mgr.split_key(donor);
+    if (key != 0ULL) engine->split_ledger.used(key);
+    return {donor, engine->parked_mgr.parked_serial(donor), key != 0ULL ? 0 : ds41::prefix_resume::shared_prefix_tokens(hit_len)};
+}
+
+inline bool share_child_from_parked_lockstep_locked(ds41_engine_t* engine, int32_t child_slot, int32_t donor_slot,
+                                                    int32_t ckpt_id, int32_t hit_len, bool* committed);
+
+// The leader of a split hold has left. If its checkpoint is there, `r` continues from it exactly as a request does that
+// finds it at admission. Otherwise it prefills cold. Returns false only on a fatal error.
+inline bool finish_split_hold_locked(ds41_engine_t* engine, uint64_t id, ActiveReq& r) {
+    namespace pr = ds41::prefix_resume;
+    const double held_ms = StepProfileStats::ms_since(r.inflight_hold_t0);
+    const int32_t P = static_cast<int32_t>(r.prompt.size());
+    r.inflight_hold = pr::InflightHold{};
+    pr::CkptGateResult gate{};
+    const auto m = engine->parked_mgr.find_longest_match_if_in_namespace(
+        r.prompt.data(), r.prompt.size(), r.cache_ns_id, r.cache_salt_id,
+        [&](const ds41::ParkedSlotPrefixManager::MatchResult& c) {
+            const size_t s = static_cast<size_t>(c.slot_id);
+            if (engine->parked_mgr.split_key(c.slot_id) == 0ULL || c.ckpt_id != 0 || c.exact_full_prompt) return false;
+            const auto& snap = engine->slot_checkpoints[s][0];
+            if (!pr::share_snapshot_eligible(snap.valid(), snap.resident_in_place, snap.seq_len, c.hit_len)) return false;
+            gate = pr::checkpoint_gate(0, c.hit_len, P, engine->max_prefill_chunk, engine->slot_resume_prov[s],
+                                       prefix_dispatch_thresholds(engine, r.glp_active), engine->prefix_micro_cont_enabled);
+            return gate.allowed();
+        });
+    bool committed = false;
+    if (m.found) {
+        if (!flush_pending_async_checkpoint_locked(engine)) return false;
+        engine->step_committed_mutation = true; // as in resolve_inflight_holds_locked
+        if (!share_child_from_parked_lockstep_locked(engine, r.slot_id, m.slot_id, 0, m.hit_len, &committed)) {
+            if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "prefix_split attach fatal");
+            return false;
+        }
+        if (!committed) engine->slot_in_use[static_cast<size_t>(r.slot_id)] = 1u; // every rank reset it, `r` still owns it
+    }
+    if (committed) {
+        r.prefill_done = r.next_pos = m.hit_len;
+        r.resume_first_chunk = gate.first_chunk;
+        r.resume_force_class = gate.force_prefill_class;
+        r.micro_cont = gate.micro;
+        r.prompt_ckpt_len = 0;
+        r.prefix_kind = DS41_PREFIX_KIND_CKPT;
+        r.prefix_reused = m.hit_len;
+        r.share_link = share_link_of_locked(engine, m.slot_id, m.hit_len);
+        engine->metrics.prefix_cache_hits++;
+        engine->prefix_stats.shared_adoptions++;
+    }
+    note_prefix_outcome_locked(engine, r);
+    std::fprintf(stderr, "[ds41_engine] prefix_split %s req=%llu slot=%d hit=%d P=%d donor=%d held_ms=%.1f\n",
+                 committed ? "attach" : "release (cold prefill)", static_cast<unsigned long long>(id), r.slot_id,
+                 committed ? m.hit_len : 0, P, committed ? m.slot_id : -1, held_ms);
+    return true;
+}
+
 // Rank 0, between two commands of a step: every held request whose leader completed a chunk or left
 // either attaches, waits on, or joins the prefill queue. Returns false only on a fatal error.
 inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vector<uint64_t>& req_ids) {
     namespace pr = ds41::prefix_resume;
-    if (!engine->prefix_inflight_share_enabled) return true; // nothing is ever held
+    if (!engine->prefix_inflight_share_enabled && !engine->prefix_split_enabled) return true; // nothing is ever held
     std::vector<std::pair<uint64_t, uint64_t>> held;         // admission order: (serial, request id)
     for (uint64_t id : req_ids) {
         const auto it = engine->reqs.find(id);
@@ -1815,6 +1900,12 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
         ActiveReq& r = engine->reqs.at(id);
         const auto lead = engine->reqs.find(r.inflight_hold.leader_id);
         const bool found = lead != engine->reqs.end();
+        if (r.inflight_hold.split) {
+            // Until the leader has left. It leaves in step 1, also after a fault or a cancel.
+            if (found && lead->second.admit_serial == r.inflight_hold.leader_serial) continue;
+            if (!finish_split_hold_locked(engine, id, r)) return false;
+            continue;
+        }
         const bool needs_plan = pr::hold_needs_plan(
             r.inflight_hold, found, found ? lead->second.admit_serial : 0ULL,
             found && (lead->second.cancelled || lead->second.faulted()),
