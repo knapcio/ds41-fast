@@ -4,7 +4,10 @@
 // compared with itself at 128 rows, so a row must not depend on the size of its chunk. A run with the K
 // blocks in reverse order must differ, which shows that the data can tell one order from another.
 // Then the time per launch with a cold L2, reference and narrow.
+// Last, W1 + W3 of the shared expert for a long chunk in parts (DS41_PREFILL_SHARED_BEHIND_AG) against the
+// whole chunk, for both ranks of two.
 #include "ds41_prefill_attn_opt.cuh"
+#include "ds41_tp2_prefill_wave_lm.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -163,6 +166,27 @@ double median_ms(const Case& c, int M, bool narrow, std::vector<Dev*>& out, Dev&
     return ms[reps / 2];
 }
 
+// A long chunk in the parts that rank `rank` of two launches, first its own rows.
+void split_parity(int M, int rank, const Mat& x, const Mat& w1, const Mat& w3, int N) {
+    namespace wl = ds41::tp2_wave_lm;
+    const int stride = (M + 1) / 2, first = rank * stride, own = std::min(stride, M - first);
+    const std::string at = "shared M=" + std::to_string(M) + " rank " + std::to_string(rank);
+    check(wl::shared_split_ok(M, first, own), at + ": not split");
+    Dev out[2] = {Dev(size_t(M + kGuard) * N), Dev(size_t(M + kGuard) * N)};
+    Dev sc[2] = {Dev(size_t(M + kGuard) * (N / 32)), Dev(size_t(M + kGuard) * (N / 32))};
+    const auto part = [&](int i, int from, int rows) {
+        CHECK_CUDA(pa::launch_prefill_shared_w1w3_opt(
+            x.dv.p + size_t(from) * kH, x.ds.p + size_t(from) * (kH / 32), w1.dv.p, w1.ds.p, w3.dv.p, w3.ds.p,
+            out[i].p + size_t(from) * N, sc[i].p + size_t(from) * (N / 32), rows, N, kH, nullptr));
+    };
+    for (int i = 0; i < 2; ++i) { out[i].fill(0xAB); sc[i].fill(0xAB); }
+    part(0, 0, M);
+    part(1, first, own);
+    for (const auto& r : wl::rows_outside(M, first, own)) if (r.rows > 0) part(1, r.first, r.rows);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    check(out[0].host() == out[1].host() && sc[0].host() == sc[1].host(), at + ": the parts differ from the whole chunk");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -208,6 +232,16 @@ int main(int argc, char** argv) {
     }
     const auto left = pair_ctr.host();
     check(std::all_of(left.begin(), left.end(), [](uint8_t b) { return b == 0; }), "arrival counters not reset");
+    {
+        constexpr int kLong = 16384, N = 1152; // two ranks
+        Mat lx(kLong, kH, 1), lw1(N, kH, 32), lw3(N, kH, 32);
+        std::mt19937 rng(20261225u);
+        for (int seed = 0; seed < seeds; ++seed) {
+            for (Mat* m : {&lx, &lw1, &lw3}) m->randomize(rng);
+            for (int M : {4096, 5000, 8193, 10240, kLong}) for (int rank : {0, 1}) split_parity(M, rank, lx, lw1, lw3, N);
+        }
+        std::printf("shared expert in parts: 4096 to %d rows, both ranks, %d seeds: compared\n", kLong, seeds);
+    }
     if (g_failed) {
         std::printf("FAILED: %d checks\n", g_failed);
         return 1;

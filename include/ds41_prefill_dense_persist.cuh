@@ -70,7 +70,8 @@ enum Sum : int {
     kPlain = 0,    // one accumulator over all of K
     kFour  = 1,    // (s0+s1)+(s2+s3) over four equal K slices
     kFourA2a = 2,  // the same, slice q in columns 0..2047 of rows [q a_slice_rows, ..) of the wo_a all-to-all buffer
-    kThree = 3     // (s0+s1)+s2 over slices of k1, k1 and the remaining steps
+    kThree = 3,    // (s0+s1)+s2 over slices of k1, k1 and the remaining steps
+    kTwo   = 4     // s0+s1 over slices of k1 steps
 };
 
 struct alignas(128) Args {
@@ -86,7 +87,7 @@ struct alignas(128) Args {
     int c_stride, c_grp_cols;
     int c_sc_stride;               // bytes per output scale row (kQuant)
     int a_slice_rows;              // kFourA2a: rows between two slices
-    int k1;                        // kThree: steps of slices 0 and 1
+    int k1;                        // kThree, kTwo: steps of slices 0 and 1
     int gm, gn;                    // tile blocking: M tiles per block, N tiles per wave
     int zero;                      // 0; keeps a data dependency the compiler cannot drop
 };
@@ -417,11 +418,11 @@ __global__ __launch_bounds__(W * 32, 1) void persist_kernel(const __grid_constan
                     d2[mi][ni] = __fadd_rn(a2[mi][ni], __fadd_rn(b2[mi][ni], d2[mi][ni]));
                     d3[mi][ni] = __fadd_rn(a3[mi][ni], __fadd_rn(b3[mi][ni], d3[mi][ni]));
                 }
-        } else if constexpr (C4 == kThree) {   // three ranks have no fourth partial: adding +0.0f would lose a -0.0f
+        } else if constexpr (C4 == kThree || C4 == kTwo) {   // no missing partial: adding +0.0f would lose a -0.0f
             float a0[MS][NS], a1[MS][NS], a2[MS][NS], a3[MS][NS];
             run_k(p.k1, rows, a0, a1, a2, a3);
             #pragma unroll 1
-            for (int q = 1; q < 3; ++q) {
+            for (int q = 1; q < (C4 == kTwo ? 2 : 3); ++q) {
                 run_k(q == 1 ? p.k1 : ksteps - 2 * p.k1, rows, d0, d1, d2, d3);
                 #pragma unroll
                 for (int mi = 0; mi < MS; ++mi)
@@ -615,17 +616,18 @@ inline bool try_wo_a_a2a(const Ctx& cx, const uint8_t* x, const uint8_t* xs, con
 }
 
 // wo_b (N rows of 8192 columns) over the contiguous wo_a output of all eight groups, summed as `world`
-// ranks would before the BF16 rounding: slices of 2048 columns, or of 3072, 3072 and 2048.
+// ranks would before the BF16 rounding: slices of 4096 columns, of 3072, 3072 and 2048, or of 2048.
 inline bool try_wo_b(const Ctx& cx, int world, const uint8_t* x, const uint8_t* xs, const uint8_t* w, const uint8_t* ws, __nv_bfloat16* o,
     int M, int N, cudaStream_t st) {
     constexpr int K = tp::kOMidDim;
-    if (!cx.on(kWob) || !ready(cx, M) || (world != 3 && world != 4) || (N & 127) || !aligned(15, {x, w, o}) || !aligned(3, {xs, ws})) return false;
+    if (!cx.on(kWob) || !ready(cx, M) || world < 2 || world > 4 || (N & 127) || !aligned(15, {x, w, o}) || !aligned(3, {xs, ws})) return false;
     // Three weight columns at a time, all rows of a block.
     Args a = base_args(M, cx, block_tiles(M, 128, 18), 3);
     if (!map2d(a.ta, x, K, M, K, 128, 128) || !map2d(a.tb, w, K, N, K, 128, 128)) return false;
     a.as = xs; a.ws = ws; a.c = o; a.N = N; a.K = K; a.a_sc_stride = a.w_sc_stride = K / 32; a.c_stride = N;
-    a.k1 = static_cast<int>(tp::o_mid_range(0, 3).size()) / 128;
-    return (world == 3 ? launch<128, 128, 128, 3, kBf16, kThree, 8, false>(a, cx.ctas, st)
+    a.k1 = static_cast<int>(tp::o_mid_range(0, world).size()) / 128;
+    return (world == 2 ? launch<128, 128, 128, 3, kBf16, kTwo, 8, false>(a, cx.ctas, st)
+          : world == 3 ? launch<128, 128, 128, 3, kBf16, kThree, 8, false>(a, cx.ctas, st)
                        : launch<128, 128, 128, 3, kBf16, kFour, 8, false>(a, cx.ctas, st)) == cudaSuccess;
 }
 
@@ -641,16 +643,20 @@ inline bool try_wo_b_a2a(const Ctx& cx, const uint8_t* rx, const uint8_t* w, con
     return launch<128, 128, 128, 3, kBf16, kFourA2a, 8, false>(a, cx.ctas, st) == cudaSuccess;
 }
 
-// One rank's FP32 partial of wo_b: K columns of the weight from w_col_off on, w_cols per stored row.
-inline bool try_wo_b_partial(const Ctx& cx, const uint8_t* x, const uint8_t* xs, const uint8_t* w, const uint8_t* ws, float* o,
-    int M, int N, int K, int w_col_off, int w_cols, cudaStream_t st) {
-    if (!cx.on(kWob) || !ready(cx, M) || (N & 127) || (K & 127) || (w_col_off & 127) || (w_cols & 127)) return false;
+// One accumulator over K columns of the weight from w_col_off on, w_cols per stored row: one rank's FP32
+// partial of wo_b, or the whole wo_b of a single rank. That one may leave as BF16 (out_bf16), the FP32 values rounded.
+inline bool try_wo_b_partial(const Ctx& cx, const uint8_t* x, const uint8_t* xs, const uint8_t* w, const uint8_t* ws, void* o,
+    int M, int N, int K, int w_col_off, int w_cols, cudaStream_t st, bool out_bf16 = false) {
+    if (!cx.on(kWob) || !ready(cx, M) || (N & 255) || (K & 127) || (w_col_off & 127) || (w_cols & 127)) return false;
     w += w_col_off; ws += w_col_off / 32;
     if (!aligned(15, {x, w, o}) || !aligned(3, {xs, ws})) return false;
-    Args a = base_args(M, cx, block_tiles(M, 128, 18 * tp::kOMidDim / K), 3);
-    if (!map2d(a.ta, x, K, M, K, 128, 128) || !map2d(a.tb, w, K, N, w_cols, 128, 128)) return false;
+    // No partials in registers, so there is room for the 256-column tile of wq_b, 15 % faster here than 128 columns.
+    // Blocks of exactly 12 tiles (at 8,192 columns): 10, 11 or 14 are 8 to 16 % slower on the 48 SMs.
+    Args a = base_args(M, cx, 12 * tp::kOMidDim / K, 2);
+    if (!map2d(a.ta, x, K, M, K, 128, 128) || !map2d(a.tb, w, K, N, w_cols, 128, 256)) return false;
     a.as = xs; a.ws = ws; a.c = o; a.N = N; a.K = K; a.a_sc_stride = K / 32; a.w_sc_stride = w_cols / 32; a.c_stride = N;
-    return launch<128, 128, 128, 3, kF32, kPlain, 8, false>(a, cx.ctas, st) == cudaSuccess;
+    return (out_bf16 ? launch<128, 256, 128, 2, kBf16, kPlain, 8, true>(a, cx.ctas, st)
+                     : launch<128, 256, 128, 2, kF32, kPlain, 8, true>(a, cx.ctas, st)) == cudaSuccess;
 }
 
 // Same outputs as rt_rmsnorm_bf16_and_quant_fp8_inplace_kernel<false> on [M, 1280].
@@ -677,10 +683,11 @@ inline void init_kernel_attributes() noexcept {
     tm::ensure_dyn_smem_attr(persist_kernel<192, 128, 128, 2, kBf16, kPlain, 12, true>, sizeof(Smem<192, 128, 128, 2>));
     tm::ensure_dyn_smem_attr(persist_kernel<128, 256, 128, 2, kBf16, kPlain, 8, true>, wide);
     tm::ensure_dyn_smem_attr(persist_kernel<128, 256, 128, 2, kQuant, kPlain, 8, true>, wide);
+    tm::ensure_dyn_smem_attr(persist_kernel<128, 256, 128, 2, kF32, kPlain, 8, true>, wide);
     tm::ensure_dyn_smem_attr(persist_kernel<128, 128, 128, 3, kBf16, kFour, 8, false>, three);
     tm::ensure_dyn_smem_attr(persist_kernel<128, 128, 128, 3, kBf16, kFourA2a, 8, false>, three);
     tm::ensure_dyn_smem_attr(persist_kernel<128, 128, 128, 3, kBf16, kThree, 8, false>, three);
-    tm::ensure_dyn_smem_attr(persist_kernel<128, 128, 128, 3, kF32, kPlain, 8, false>, three);
+    tm::ensure_dyn_smem_attr(persist_kernel<128, 128, 128, 3, kBf16, kTwo, 8, false>, three);
 }
 
 }  // namespace ds41::prefill_dense_p

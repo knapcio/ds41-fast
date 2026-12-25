@@ -988,7 +988,8 @@ static void run_fault_boundary_tests() {
     std::memset(h, 0, 4096);
     uint32_t *const fault = h, *const here = h + 256, *const go = h + 512;
     DevBuf<float> d_part(kM * kTopK * kH), d_a(kM * kH), d_b(kM * kH);
-    DevBuf<uint32_t> d_snap(1), d_gave_up(1);
+    DevBuf<sp::Tp2CombineState> d_snap(1);
+    DevBuf<uint32_t> d_gave_up(1);
     d_gave_up.zero();
     d_part.upload(std::vector<float>(d_part.n, 1.0f));
     cudaStream_t st;

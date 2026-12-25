@@ -18,6 +18,7 @@
 #include "ds41_prefill_tma.cuh"
 #include "ds41_prefill_attn_opt.cuh"
 #include "ds41_prefill_moe_tma.cuh"
+#include "ds41_tp2_prefill_wave_lm.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #define CHECK_CUDA(expr)                                                            \
@@ -864,6 +866,92 @@ int main() {
                   + count_byte_diffs(d_sc_ref, d_sc_new, static_cast<size_t>(mc) * (H / 32));
         if (wxn) dp += count_byte_diffs(d_xn_ref, d_xn_new, static_cast<size_t>(mc) * H * 2);
         check0(lbl, dp);
+    }
+
+    // 1B'. MODE 1 in the parts of DS41_PREFILL_MHC_BEHIND_RS: rounds of 12 MiB of the reduce-scatter, 8,192 rows and fewer.
+    // post and comb are written in place, as in the engine.
+    {
+        constexpr int kBig = 4 * M_sp;
+        const auto big = [&](const auto* src, size_t per_row) {
+            using T = std::remove_const_t<std::remove_pointer_t<decltype(src)>>;
+            T* d = nullptr;
+            CHECK_CUDA(cudaMalloc(&d, static_cast<size_t>(kBig) * per_row * sizeof(T)));
+            for (int i = 0; src && i < 4; ++i)
+                CHECK_CUDA(cudaMemcpy(d + static_cast<size_t>(i) * M_sp * per_row, src, static_cast<size_t>(M_sp) * per_row * sizeof(T),
+                                      cudaMemcpyDeviceToDevice));
+            return d;
+        };
+        const size_t h4n = static_cast<size_t>(4) * H;
+        __nv_bfloat16* const b_h4 = big(d_h4_orig, h4n), *const b_asub = big(d_asub, H), *const b_fsub = big(d_fsub, H);
+        float* const b_apost = big(d_apost, 4), *const b_acomb = big(d_acomb, 16), *const b_fpost = big(d_fpost, 4),
+             *const b_fcomb = big(d_fcomb, 16), *const b_pm = big(d_pm, 4);
+        struct Out { __nv_bfloat16 *h4, *xn; float *pre, *post, *comb; uint8_t *fp8, *sc; } o[2];
+        for (Out& x : o) {
+            x.h4 = big(static_cast<const __nv_bfloat16*>(nullptr), h4n); x.xn = big(static_cast<const __nv_bfloat16*>(nullptr), H);
+            x.pre = big(static_cast<const float*>(nullptr), 4); x.post = big(static_cast<const float*>(nullptr), 4);
+            x.comb = big(static_cast<const float*>(nullptr), 16); x.fp8 = big(static_cast<const uint8_t*>(nullptr), H);
+            x.sc = big(static_cast<const uint8_t*>(nullptr), H / 32);
+        }
+        __nv_bfloat16* b_xscr = nullptr;
+        CHECK_CUDA(cudaMalloc(&b_xscr, ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(2 * sm_count, H)));
+        cudaEvent_t e0, e1;
+        CHECK_CUDA(cudaEventCreate(&e0));
+        CHECK_CUDA(cudaEventCreate(&e1));
+        const auto run = [&](const Out& x, int first, int rows, int wxn) {
+            const size_t r = static_cast<size_t>(first);
+            launch_mhc_p21b<1>(ds41::prefill_p21b::mhc_p21b_grid(rows, sm_count, wxn), nullptr,
+                x.h4 + r * h4n, b_asub + r * H, x.post + r * 4, x.comb + r * 16, b_fsub + r * H, b_fpost + r * 4, b_fcomb + r * 16,
+                b_pm + r * 4, static_cast<const uint4*>(d_hilo), static_cast<const void*>(d_hcsc), ds41::pack::DTYPE_F32,
+                static_cast<const void*>(d_hcbase), ds41::pack::DTYPE_F32, static_cast<const __nv_bfloat16*>(d_normw),
+                static_cast<__nv_bfloat16*>(nullptr), x.pre + r * 4, x.post + r * 4, x.comb + r * 16, b_xscr, x.xn + r * H, x.fp8 + r * H,
+                x.sc + r * (H / 32), static_cast<uint8_t*>(nullptr), rows, H, eps, wxn, false, 0, 0);
+        };
+        for (const int rows : {kBig, kBig - 3, 5120, 2048}) for (int wxn = 0; wxn < 2; ++wxn) {
+            float ms[2] = {0.0f, 0.0f};
+            int parts = 0;
+            for (int split = 0; split < 2; ++split) {
+                const Out& x = o[split];
+                for (int rep = 0; rep < 5; ++rep) {
+                    CHECK_CUDA(cudaMemcpy(x.h4, b_h4, static_cast<size_t>(kBig) * h4n * 2, cudaMemcpyDeviceToDevice));
+                    CHECK_CUDA(cudaMemcpy(x.post, b_apost, static_cast<size_t>(kBig) * 16, cudaMemcpyDeviceToDevice));
+                    CHECK_CUDA(cudaMemcpy(x.comb, b_acomb, static_cast<size_t>(kBig) * 64, cudaMemcpyDeviceToDevice));
+                    CHECK_CUDA(cudaMemset(x.pre, 0xA5, static_cast<size_t>(kBig) * 16));
+                    CHECK_CUDA(cudaMemset(x.fp8, 0xA5, static_cast<size_t>(kBig) * H));
+                    CHECK_CUDA(cudaMemset(x.sc, 0xA5, static_cast<size_t>(kBig) * (H / 32)));
+                    CHECK_CUDA(cudaMemset(x.xn, 0xA5, static_cast<size_t>(kBig) * H * 2));
+                    CHECK_CUDA(cudaEventRecord(e0));
+                    int taken = 0;
+                    parts = 0;
+                    constexpr size_t kRound = size_t(12) * 1024 * 1024 / sizeof(float);
+                    const size_t elems = static_cast<size_t>((rows + 3) / 4 * 4) * H;
+                    for (size_t done = kRound; split && done < elems; done += kRound) {
+                        const auto part = ds41::tp2_wave_lm::rows_arrived(done, H, taken, rows);
+                        if (part.rows > 0) { run(x, part.first, part.rows, wxn); ++parts; }
+                        taken += part.rows;
+                    }
+                    if (taken < rows) { run(x, taken, rows - taken, wxn); ++parts; }
+                    CHECK_CUDA(cudaEventRecord(e1));
+                    CHECK_CUDA(cudaEventSynchronize(e1));
+                    float t = 0.0f;
+                    CHECK_CUDA(cudaEventElapsedTime(&t, e0, e1));
+                    ms[split] = rep == 0 ? t : std::min(ms[split], t);
+                }
+            }
+            const size_t n = static_cast<size_t>(kBig); // the rows behind `rows` have to keep their pattern as well
+            size_t d = count_byte_diffs(o[0].h4, o[1].h4, n * h4n * 2) + count_byte_diffs(o[0].pre, o[1].pre, n * 16)
+                     + count_byte_diffs(o[0].post, o[1].post, n * 16) + count_byte_diffs(o[0].comb, o[1].comb, n * 64)
+                     + count_byte_diffs(o[0].fp8, o[1].fp8, n * H) + count_byte_diffs(o[0].sc, o[1].sc, n * (H / 32));
+            if (wxn) d += count_byte_diffs(o[0].xn, o[1].xn, n * H * 2);
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "MODE1 rows=%d wxn=%d in %d parts", rows, wxn, parts);
+            check0(lbl, d);
+            std::printf("           one launch %.3f ms, in parts %.3f ms\n", ms[0], ms[1]);
+        }
+        for (void* q : {static_cast<void*>(b_h4), static_cast<void*>(b_asub), static_cast<void*>(b_fsub), static_cast<void*>(b_apost),
+                        static_cast<void*>(b_acomb), static_cast<void*>(b_fpost), static_cast<void*>(b_fcomb), static_cast<void*>(b_pm),
+                        static_cast<void*>(b_xscr)}) CHECK_CUDA(cudaFree(q));
+        for (Out& x : o) for (void* q : {static_cast<void*>(x.h4), static_cast<void*>(x.xn), static_cast<void*>(x.pre), static_cast<void*>(x.post),
+                                         static_cast<void*>(x.comb), static_cast<void*>(x.fp8), static_cast<void*>(x.sc)}) CHECK_CUDA(cudaFree(q));
     }
 
     // 1C. MODE 2 (`mhc_pre standalone`, wxn=0, wxn=1, odd M=2045 + extreme row 13!)

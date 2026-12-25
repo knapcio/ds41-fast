@@ -14,6 +14,11 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     const int32_t slot = it->second.slot_id;
     const bool was_cancelled = it->second.cancelled;
     int32_t prompt_ckpt_len = it->second.prompt_ckpt_len;
+    // DS41_PREFIX_SPLIT: a shared beginning is as recent as the last conversation that came from it.
+    if (const auto& l = it->second.share_link; engine->parked_mgr.split_key(l.donor_slot) != 0ULL &&
+        engine->parked_mgr.parked_serial(l.donor_slot) == l.donor_serial) {
+        engine->parked_mgr.touch(l.donor_slot);
+    }
 
     bool parked_ok = false;
     // DS41_PREFIX_CANCEL_PARK: a cancelled request keeps only checkpoints that predate it or its
@@ -79,7 +84,11 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
                 parked_ok = engine->parked_mgr.park_slot_in_namespace(
                     slot, std::move(toks), dec.ckpts, r.cache_ns_id, r.cache_salt_id,
                     dec.mode == cp::Mode::kResumeOnly, r.share_link);
-                if (parked_ok) {
+                if (parked_ok && r.split_key != 0ULL) {
+                    if (dec.mode == cp::Mode::kCheckpoints && cur_seq == static_cast<int32_t>(r.prompt.size())) {
+                        engine->parked_mgr.set_split_key(slot, r.split_key);
+                    }
+                } else if (parked_ok) {
                     if (dec.mode == cp::Mode::kResumeOnly) engine->prefix_stats.cancel_parks_resume_only++;
                     else engine->prefix_stats.cancel_parks++;
                 }
@@ -367,11 +376,29 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
         // (at most one chunk, as without slicing) and is reaped by the next step.
         if (slice.suspended_part(id) != nullptr) continue;
+        // DS41_PREFIX_SPLIT: nobody waits for this internal request any more. A waiting request has a smaller id, so it
+        // was looked at first. If the suspended chunk is the leader's, its cancelled follower stays one more step, because
+        // the client may stop stepping when its last request has left.
+        if (it->second.split_key != 0ULL && !it->second.cancelled && !split_awaited_locked(engine, it->second.admit_serial)) {
+            engine->split_ledger.forget(it->second.split_key);
+            it->second.cancelled = true;
+        }
+        if (const auto& h = it->second.inflight_hold; h.active() && h.split && it->second.cancelled) {
+            const auto lead = engine->reqs.find(h.leader_id);
+            if (lead != engine->reqs.end() && lead->second.admit_serial == h.leader_serial &&
+                slice.suspended_part(h.leader_id) != nullptr && !split_awaited_locked(engine, h.leader_serial)) {
+                engine->split_ledger.forget(lead->second.split_key);
+                lead->second.cancelled = true;
+                continue;
+            }
+        }
         if (it->second.cancelled || it->second.faulted()) {
             if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
                 return DS41_ERR_INTERNAL;
             }
-            if (it->second.faulted()) {
+            if (it->second.split_key != 0ULL) {
+                // No client knows it.
+            } else if (it->second.faulted()) {
                 produced.push_back({id, ds41::kEosTokenId, 1, ds41::numeric_guard::kFinishReasonFault, 0,
                                     static_cast<uint8_t>(it->second.fault)});
             } else {
@@ -394,6 +421,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto& r = it->second;
         just_prefilled.insert(id);
         if (!check_sampled_row(r, id, tok_out)) return DS41_OK;
+        if (r.split_key != 0ULL) { r.cancelled = true; return DS41_OK; } // as in complete_chunk
         const int32_t tok = tok_out.token_id;
         bool grammar_done = false;
         if (!advance_req_grammar_locked(r, id, tok, grammar_done)) return DS41_OK;
@@ -575,7 +603,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         return counts;
     };
-    const psl::DecoderCounts dec_counts = policy_counts || share_on ? count_decoders() : psl::DecoderCounts{};
+    const psl::DecoderCounts dec_counts = step_counts_answers(engine) ? count_decoders() : psl::DecoderCounts{};
     const int resident_decoders = dec_counts.live_streams;
     bool slice_owner_cancelled = slice.active(); // with several prompts: all of them
     if (slice.active()) {
@@ -628,7 +656,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const int32_t total = static_cast<int32_t>(r.prompt.size());
         ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial,
                                     even_rows_of(r)};
-        if (!engine->prefix_inflight_share_enabled) return item;
+        if (!engine->prefix_inflight_share_enabled && !engine->prefix_split_enabled) return item;
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
             if (!h.active() || h.leader_id != id || h.leader_serial != r.admit_serial || !prefill_unfinished(held)) continue;
@@ -727,11 +755,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Stage B W3: Packed Multi-Request Short Prefill (`B = 2..8`, total <= 4096 tokens -> 1 MoE sweep!).
     // Credits: NVIDIA/Flare (`packed-prefill-design.md`, PR #153) & Robert Hattala (`TF_DS_PACK_PREFILL`).
     const ds41::packed_prefill::PackedShortPrefillPlanner tp2_packed_planner(slice.cfg.packed_short);
-    const bool tp2_packed_short_active =
-        slice.cfg.packed_short.enabled && (nvme_offload_active_locked(engine) || std::getenv("DS41_PACKED_SHORT_PREFILL") != nullptr);
-    const int32_t eff_pf_short_thresh = tp2_packed_short_active
-        ? std::max<int32_t>(pf_short_thresh, slice.cfg.packed_short.max_prompt_tokens)
-        : pf_short_thresh;
+    const bool tp2_packed_short_active = packed_short_prefill(engine);
+    const int32_t eff_pf_short_thresh = short_prompt_rows(engine);
     auto pf_plan = ds41::plan_interleaved_prefill(
         pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &engine->prefill_fairness,
         pf_order);
@@ -771,7 +796,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     std::vector<uint8_t> pf_solo;
     if (engine->prefix_micro_cont_enabled) {
         for (const auto& sl : pf_plan) {
-            pf_solo.push_back(engine->reqs.at(sl.request_id).micro_cont ? uint8_t{1} : uint8_t{0});
+            const auto& q = engine->reqs.at(sl.request_id);
+            pf_solo.push_back(q.micro_cont || q.split_key != 0ULL ? uint8_t{1} : uint8_t{0});
         }
     }
     auto pf_groups = group_prefill_slices(
@@ -851,6 +877,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             const auto& last_row = fout.sampled[static_cast<size_t>(chunk - 1)];
             if (!check_sampled_row(r, request_id, last_row)) return DS41_OK;
+            if (r.split_key != 0ULL) { // no token: the next step parks it with the checkpoint of its prompt end
+                r.cancelled = true;
+                return DS41_OK;
+            }
             const int32_t tok = last_row.token_id;
             bool grammar_done = false;
             if (!advance_req_grammar_locked(r, request_id, tok, grammar_done)) return DS41_OK;
@@ -1165,15 +1195,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             auto next_rows = [&](const ActiveReq& q) {
                 return std::min(static_cast<int>(q.prompt.size()) - q.prefill_done, engine->max_prefill_chunk);
             };
-            if (engine->use_tp4_runtime && engine->tp4_runtime.shared_prefill_max_parts() >= 2 && !slice.active() &&
-                slice.cfg.force_mask == 0u && !engine->prefill_prof.enabled && !engine->profile_ops_enabled &&
-                !engine->tp4_runtime.glp_loaded_active() && chunk == next_rows(r)) {
+            if (prompts_share_passes(engine) && !slice.active() && chunk == next_rows(r) && r.split_key == 0ULL) {
                 shared = ds41::shared_prefill::pick_prompts(
                     pf_q, sl.request_id, engine->tp4_runtime.shared_prefill_max_parts(), engine->max_prefill_chunk,
                     eff_pf_short_thresh, engine->prefill_fairness, pf_order, [&](uint64_t id) {
                         const auto& q = engine->reqs.at(id);
-                        return prefill_waiting(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 &&
-                               !vis_class_of(q, q.prefill_done, q.prefill_done + next_rows(q));
+                        return can_share_pass(q) && !vis_class_of(q, q.prefill_done, q.prefill_done + next_rows(q));
                     });
                 std::vector<int> rows;
                 for (const uint64_t id : shared) rows.push_back(next_rows(engine->reqs.at(id)));
@@ -1413,10 +1440,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             // prefix go alone. What runs whole below: GLP, the last chunk with a grammar, and up to kWholeRows tokens (1,024
             // with images or behind a prefix, where the kernels depend on the row count).
             const bool image_chunk = vis_class(r.prefill_done, r.prefill_done + chunk);
-            if (share_on && resident_decoders > 0 && !engine->cluster.is_active() && engine->use_tp4_runtime && !slice.active() &&
+            if (resident_decoders > 0 && passes_beside_answers(engine) && !slice.active() &&
                 chunk > (image_chunk || was_resume_first ? ds41::shared_prefill::kMinRows - 1 : ds41::decode_share::kWholeRows) &&
-                !force_prefill_class && !r.micro_cont && !(r.grammar.active() && chunk >= rem_prompt_tokens) &&
-                !engine->prefill_prof.enabled && !engine->profile_ops_enabled && !engine->tp4_runtime.glp_loaded_active()) {
+                !force_prefill_class && !r.micro_cont && !(r.grammar.active() && chunk >= rem_prompt_tokens)) {
                 const ds41::tp1_lm::Group g =
                     group_ok && on_page ? ds41::tp1_lm::plan_group(rem_prompt_tokens, chunk, lm_subs, tail) : ds41::tp1_lm::Group{};
                 std::vector<PassChunk> chunks{{sl.request_id, r.prefill_done, chunk}};

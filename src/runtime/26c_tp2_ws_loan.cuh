@@ -3,7 +3,8 @@
 #error "src/runtime/26c_tp2_ws_loan.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 
-// Work that does not claim the workspace (drafts, slot copies) stays in the rows that a sliced prefill leaves to it.
+// Work that does not claim the workspace (drafts, slot copies) stays in the rows that a sliced prefill leaves to it. The
+// heads are never shorter.
 static_assert(ds41::tp2_ws::kHeadRows == ds41::prefill_slice::kForeignRows);
 
 // One number per slot that changes with any of its words (DS41_TP2_WS_LOAN=2).
@@ -74,7 +75,7 @@ bool Ds41Tp4Runtime::plan_tp2_ws_loan(const std::array<uint32_t, kNumLayers>& ca
     }
     std::fprintf(stderr, "[ds41_tp2] rank=%d workspace loan on: %u more expert slots (%llu MiB) in the scratch buffers, for passes "
                  "with up to %d rows%s\n", weights_->rank(), loan, static_cast<unsigned long long>((loan * stride) >> 20),
-                 ws::kHeadRows, tp2_ws_mode_ == ws::Mode::Check ? " (checked before every pass)" : "");
+                 tp2_ws_owner_.head_rows, tp2_ws_mode_ == ws::Mode::Check ? " (checked before every pass)" : "");
     return true;
 }
 

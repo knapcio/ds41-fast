@@ -140,6 +140,11 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     }
     h = ds41::scratch_arena::mix_startup_digest(h, pf_scratch_enabled_);
     mix(paired_32k_w2_decoupled_tx_allowed_ ? 1ULL : 0ULL);
+    // Other rows in the lists of the experts would mean other experts to wait for.
+    if (const int tail = weights_ ? ds41::ced_tail::mask_from_env(weights_->world_size()) : 0) {
+        mix(0x4345445441494C31ULL); // "CEDTAIL1"
+        mix(static_cast<uint64_t>(tail));
+    }
     return ds41::paired_32k::mix_28b_unblocked_c1_startup_digest(h, paired_32k_unblocked_c1_);
 }
 
@@ -534,15 +539,21 @@ bool Ds41Tp4Runtime::init(
     // (ds41_tp2_ws_loan.hpp).
     tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
     tp2_ws_tails_.clear();
+    tp2_ws_owner_ = {};
     if (tp2_offload_planned && !ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), tp2_ws_mode_)) {
         if (err_out) *err_out = "DS41_TP2_WS_LOAN must be 0, 1 or 2";
         destroy();
         return false;
     }
     const bool ws_loan = tp2_ws_mode_ != ds41::tp2_ws::Mode::Off;
+    if (ws_loan && !tp_policy_.uses_rdma && !ds41::tp2_ws::parse_head_rows(std::getenv("DS41_TP2_WS_LOAN_ROWS"), tp2_ws_owner_.head_rows)) {
+        if (err_out) *err_out = "DS41_TP2_WS_LOAN_ROWS must be a number from 640 to 1152";
+        destroy();
+        return false;
+    }
     const auto alloc_rows = [&](auto&& alloc, auto** ptr, size_t rows, size_t row_bytes, const char* tag) {
         if (!alloc(ptr, rows * row_bytes, tag)) return false;
-        if (ws_loan) ds41::tp2_ws::add_tail(tp2_ws_tails_, reinterpret_cast<uintptr_t>(*ptr), rows, row_bytes);
+        if (ws_loan) ds41::tp2_ws::add_tail(tp2_ws_tails_, reinterpret_cast<uintptr_t>(*ptr), rows, row_bytes, tp2_ws_owner_.head_rows);
         return true;
     };
 
@@ -1017,7 +1028,7 @@ bool Ds41Tp4Runtime::init(
             if (ws_loan) {
                 // The same buffers for a pass with few rows: each keeps that much from its start.
                 sa::RuntimeScratchDims few = sdims;
-                few.max_m = few.max_m_pad4 = std::min(sdims.max_m, static_cast<size_t>(ds41::tp2_ws::kHeadRows + ds41::tp2_ws::kPadRows));
+                few.max_m = few.max_m_pad4 = std::min(sdims.max_m, static_cast<size_t>(tp2_ws_owner_.head_rows + ds41::tp2_ws::kPadRows));
                 few.eng_chunk         = std::min(sdims.eng_chunk, few.max_m);
                 few.o_local_rows      = std::min(sdims.o_local_rows, few.max_m_pad4);
                 few.moe_pair_out_rows = std::min(sdims.moe_pair_out_rows, ds41::moe_w2::pair_out_rows(
@@ -1830,10 +1841,16 @@ bool Ds41Tp4Runtime::init(
     {
         namespace dense_p = ds41::prefill_dense_p;
         const std::string line = dense_p::startup_line(std::getenv("DS41_PREFILL_DENSE_PERSIST"),
-                                                       std::getenv("DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS"), sm_count_);
+                                                       std::getenv("DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS"), sm_count_, W);
         if (!line.empty()) std::fprintf(stderr, "[ds41_tp4] %s\n", line.c_str());
-        if (dense_p::env_stages() != 0 && !d_pp_dense_ctr_) {
+        if (dense_p::env_stages(W) != 0 && !d_pp_dense_ctr_) {
             dense_p::init_kernel_attributes();
+            // The two flash attention kernels of a whole chunk, loaded now instead of in the first long prompt.
+            if (dense_p::whole_chunks(W) && (dense_p::env_stages(W) & dense_p::kWqb) != 0 &&
+                (!check_cuda(ds41::prefill_p15k::init_p15k_rope_q_kernel_attributes(), "p15k rope_q attributes", err_out) ||
+                 !check_cuda(ds41::prefill_cqsp64::init_cqsp64_rope_q_kernel_attributes(), "cqsp64 rope_q attributes", err_out))) {
+                return false;
+            }
             if (!check_cuda(cudaMalloc(&d_pp_dense_ctr_, dense_p::kCounterBytes), "d_pp_dense_ctr", err_out) ||
                 !check_cuda(cudaMemset(d_pp_dense_ctr_, 0, dense_p::kCounterBytes), "d_pp_dense_ctr zero", err_out)) {
                 return false;
@@ -2700,6 +2717,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // and off. If the RAM does not hold them as well, the offload runs without it.
     cold_shield_cfg_ = ds41::cold_shield::config_from_env(weights_->world_size());
     tp2_router_pred_ = ds41::router_pred::config_from_env(weights_->world_size());
+    offload_doorbell_first_ = ds41::router_pred::doorbell_first_from(
+        weights_->world_size(), std::getenv("DS41_OFFLOAD_DOORBELL_FIRST"));
     auto read_ahead  = tp2_stage_a::plan_read_ahead(
         tp2_router_pred_, std::getenv("DS41_TP2_LOOKAHEAD_MAX"), is_mode_a, weights_->world_size());
     const uint64_t ahead_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
@@ -2711,6 +2730,25 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         tp2_router_pred_ = ds41::router_pred::Config{};
         std::fprintf(stderr, "[ds41_tp2] rank=%d next-layer read-ahead off: no room for its %llu MiB\n",
                      weights_->rank(), static_cast<unsigned long long>(ahead_bytes >> 20));
+    }
+
+    // The slabs below take nearly every free 2 MiB page of the node. The pages for what comes later are set aside first:
+    // the staging slabs, the context memory that is not mapped yet and the buffers of the first requests.
+    struct HeldPages {
+        Ds41KvPool& pool;
+        ~HeldPages() { pool.vmm_drop_held_pages(); }
+    } held_pages{kv_pool_};
+    if (const uint64_t first_use_mib = tp2_stage_a::resolve_clamped_u32_env(
+            std::getenv("DS41_TP2_HOLD_MIB"), tp2_stage_a::kDefaultHoldMiB, 0u, 8192u);
+        first_use_mib != 0ULL && kv_pool_.vmm_enabled()) {
+        const auto     t0     = std::chrono::steady_clock::now();
+        const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
+        const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
+        const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
+            avail_mib, min_free_ram_mib_, total_resident_bytes, planned_carveout_resident_bytes, wanted)));
+        std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",
+                     weights_->rank(), held >> 20, static_cast<unsigned long long>(wanted >> 20),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
 
     if (is_mode_a) {
@@ -2759,6 +2797,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             }
         }
     }
+
+    kv_pool_.vmm_drop_held_pages();
 
     if (!tp2_staging_slab_.alloc(
             static_cast<size_t>(tp2_staging_slots_) * static_cast<size_t>(slot_bytes),
@@ -2820,6 +2860,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     const size_t mask_bytes = (static_cast<size_t>(std::max(cfg_.max_batch_tokens, 1)) + 3u) & ~static_cast<size_t>(3u);
 
+    tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, std::getenv("DS41_TP2_PROMO_STREAM"));
+    tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, std::getenv("DS41_TP2_COLD_BESIDE"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
         !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
@@ -2852,10 +2894,13 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_pin(&h_tp2_pf_slot_ptrs_,    2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "h_tp2_pf_slot_ptrs") ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[0], cudaEventDisableTiming), "tp2_pf_bank_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[1], cudaEventDisableTiming), "tp2_pf_bank_ev[1]", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&tp2_pf_csr_ev_, cudaEventDisableTiming), "tp2_pf_csr_ev", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&tp2_pf_front_ev_, cudaEventDisableTiming), "tp2_pf_front_ev", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[0], cudaEventDisableTiming), "tp2_promo_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[1], cudaEventDisableTiming), "tp2_promo_ev[1]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[2], cudaEventDisableTiming), "tp2_promo_ev[2]", err_out) ||
-        (ds41::tp2_split_moe::promo_stream_on(is_mode_a, std::getenv("DS41_TP2_PROMO_STREAM")) &&
+        !check_cuda(cudaEventCreateWithFlags(&tp2_promo_ev_[3], cudaEventDisableTiming), "tp2_promo_ev[3]", err_out) ||
+        ((tp2_promo_late_ || tp2_cold_beside_) &&
          !check_cuda(cudaStreamCreateWithFlags(&s_promo_, cudaStreamNonBlocking), "tp2 promotion stream", err_out))) {
         return false;
     }
@@ -3016,6 +3061,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (!preload_ok) {
         return false;
     }
+    tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
 
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
@@ -3097,7 +3143,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d prefill_join=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d combine_tx=%d eviction=%s\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d cold_beside=%d combine_tx=%d doorbell_first=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
@@ -3108,7 +3154,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
                  cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_, tp2_prefill_seed_rows_, tp2_idle_.per_layer(),
                  (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0,
-                 s_promo_ != nullptr ? 1 : 0, tp2_combine_tx_ ? 1 : 0, ds41::tp2::eviction_policy_name(eviction));
+                 tp2_promo_late_ ? 1 : 0, tp2_cold_beside_ ? 1 : 0, tp2_combine_tx_ ? 1 : 0, offload_doorbell_first_ ? 1 : 0,
+                 ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
                      "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d tail=%d, guessed %s\n",
@@ -3197,6 +3244,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     release_slab(tp2_probation_slab_);
     release_slab(tp2_pad_slab_);
     tp2_router_pred_ = ds41::router_pred::Config{};
+    offload_doorbell_first_ = false;
     cold_shield_cfg_ = ds41::cold_shield::Config{};
 
     auto freep = [preserve_gpu_bufs](auto*& p) noexcept {
@@ -3212,6 +3260,10 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
         }
     };
 
+    for (cudaEvent_t* ev : {&tp2_pf_csr_ev_, &tp2_pf_front_ev_}) {
+        if (*ev && !preserve_gpu_bufs) (void)cudaEventDestroy(*ev);
+        *ev = nullptr;
+    }
     for (int b = 0; b < 2; ++b) {
         if (tp2_pf_bank_ev_[b]) {
             if (!preserve_gpu_bufs) (void)cudaEventDestroy(tp2_pf_bank_ev_[b]);

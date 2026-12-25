@@ -95,12 +95,24 @@ inline cudaError_t init_tp2_wave_w2(int inter) {
         for (const cudaError_t e : {set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, false, false, I>),
                                     set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, false, false, I>),
                                     set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, true, false, I>),
-                                    set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, true, false, I>),
-                                    set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, false, false, I>),
-                                    set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, true, false, I>)}) {
+                                    set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, true, false, I>)}) {
             if (e != cudaSuccess) return e;
         }
         return cudaSuccess;
+    });
+}
+
+// The same for W1/W3 and W2 of a joined launch.
+inline cudaError_t init_tp2_join_kernels(int inter) {
+    const cudaError_t err = ds41::prefill_w1w3_p24d::init_prefill_w1w3_joined_kernel_attributes();
+    if (err != cudaSuccess) return err;
+    return with_tp2_wave_width(inter, [](auto w) {
+        constexpr int I = decltype(w)::value;
+        const auto set = [](auto kernel) {
+            return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        };
+        const cudaError_t e = set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, false, false, I>);
+        return e != cudaSuccess ? e : set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, true, false, I>);
     });
 }
 
@@ -126,6 +138,7 @@ __global__ void rt_tp2_join_csr_kernel(
     }
 }
 
+// The first half of a wave. It reads neither `shared`, `out` and `band` nor the tiles and the tickets.
 inline cudaError_t launch_tp2_wave_w1w3(const Tp2WaveLaunch& w, cudaStream_t stream) {
     namespace p24d = ds41::prefill_w1w3_p24d;
     const int blocks = ds41::tp2_prefill_tma::w1w3_blocks(w.pairs, w.experts, w.inter);
@@ -173,4 +186,28 @@ inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStrea
         if (w.one_fence) w2(std::true_type{}); else w2(std::false_type{});
         return cudaGetLastError();
     });
+}
+
+// DS41_TP2_PREFILL_ONE_W2: copies of the W2 half of cold experts, so that their slots are free before W2 runs.
+struct Tp2W2Copies {
+    static constexpr int kMax = 64;
+    const uint8_t* src[kMax];
+    uint8_t*       dst[kMax];
+    int            n;
+    size_t         bytes; // of each, a multiple of 16
+};
+static __global__ void rt_tp2_copy_w2_kernel(Tp2W2Copies c) {
+    const size_t at = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x, end = c.bytes / sizeof(uint4);
+    for (int i = 0; i < c.n; ++i) {
+        const uint4* const src = reinterpret_cast<const uint4*>(c.src[i]);
+        uint4* const       dst = reinterpret_cast<uint4*>(c.dst[i]);
+        for (size_t u = at; u < end; u += step) dst[u] = src[u];
+    }
+}
+inline cudaError_t launch_tp2_copy_w2(const Tp2W2Copies& c, int sm_count, cudaStream_t stream) {
+    if (c.n <= 0) return cudaSuccess;
+    if (c.n > Tp2W2Copies::kMax || (c.bytes % sizeof(uint4)) != 0u) return cudaErrorInvalidValue;
+    rt_tp2_copy_w2_kernel<<<2 * sm_count, 256, 0, stream>>>(c);
+    return cudaGetLastError();
 }

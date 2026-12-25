@@ -1,0 +1,139 @@
+// tests/test_reuse_cost_host.cpp: DS41_PREFIX_PASS_COST, when a partly cached prompt is slower than a cold one
+// (include/ds41_reuse_cost.hpp).
+//   - the measured cases of one node with the experts on the SSD;
+//   - the plans come from the planner of the engine (plan_best);
+//   - nothing changes where chunks share no pass: three and four nodes, two nodes by default.
+#include "ds41_prefix_resume.hpp"
+#include "ds41_reuse_cost.hpp"
+#include "ds41_shared_prefill.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+
+#define REQUIRE(cond)                                                                \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+            std::exit(1);                                                            \
+        }                                                                            \
+    } while (0)
+
+namespace rc = ds41::reuse_cost;
+namespace pr = ds41::prefix_resume;
+static constexpr int32_t C = 16384;
+
+// One node: up to three full chunks of a prompt in one pass and a short last one, or chunks of four prompts. Prompts up to
+// 2,048 tokens go in a batch of their own. `groups`: do the chunks of one prompt go together?
+static rc::Passes one_node(int waiting = 0, bool groups = true) { return {C, groups ? 3 : 0, true, 4, 2048, waiting}; }
+
+// The resume of a prompt of P tokens that shares `lcp` with a parked one of `donor` tokens.
+static pr::Plan plan(int32_t P, int32_t lcp, int32_t donor) {
+    pr::Inputs in{};
+    in.lcp = lcp;
+    in.prompt_len = P;
+    in.donor_len = donor;
+    in.chunk = C;
+    in.disp = pr::with_class_min({}, pr::kDefaultClassMinRows);
+    for (int32_t p = 0; p < donor; p += C) in.prov.observe_prefill_chunk(p, std::min(C, donor - p), donor, C, in.disp, true);
+    return pr::plan_best(pr::kLevelCone, in);
+}
+static bool pays(const pr::Plan& p, const rc::Passes& m) { return rc::pays(p.prompt_len, p.replay_start, p.first_chunk, m); }
+
+static void test_measured_cases() {
+    // 16.9 s with the reuse, 13.4 s cold: the replay stops at 16,384, so it needs a second pass.
+    const auto a = plan(20886, 20866, 20886);
+    REQUIRE(a.found && a.replay_start == 13824 && a.first_chunk == 2560);
+    REQUIRE(!pays(a, one_node()));
+    // Four prompts at once: 46 s with the reuse, 14.6 s cold in one pass. None waits yet when the first one arrives.
+    const auto b = plan(6020, 6000, 6000);
+    REQUIRE(b.found && b.replay_start == 896 && b.first_chunk == 5124);
+    for (int waiting = 0; waiting < 4; ++waiting) REQUIRE(!pays(b, one_node(waiting)));
+    // The model orders the measured first tokens: 600 to 20,000 cold tokens, and the two reuses above.
+    REQUIRE(rc::cold_cost(20886, one_node()) < rc::cost(7062, 2560, one_node()));
+    REQUIRE(rc::cold_cost(6020, one_node()) > rc::cost(5124, 5124, one_node()));
+    REQUIRE(rc::cold_cost(6020, one_node(1)) < rc::cost(5124, 5124, one_node()));
+}
+
+static void test_reuse_that_pays() {
+    // Most of a long prompt is cached.
+    for (int32_t P : {40000, 60000, 131072, 250000}) REQUIRE(pays(plan(P, P - 100, P), one_node()));
+    REQUIRE(pays(plan(131072, 131000, 131072), one_node(3)));
+    // One pass either way, but far fewer rows.
+    REQUIRE(pays(plan(15000, 14900, 15000), one_node()));
+    REQUIRE(!pays(plan(15000, 14900, 15000), one_node(1))); // a cold one would join the prompt that waits
+    // Where the chunks of a cold prompt go one by one as well.
+    REQUIRE(pays(plan(20886, 20866, 20886), one_node(0, false)));
+    // A follow-up turn of 4,000 tokens from its checkpoint at 15,000: two passes instead of one.
+    REQUIRE(!rc::pays(19000, 15000, 1384, one_node()));
+    REQUIRE(rc::pays(60000, 56000, 1344, one_node()));
+}
+
+// Cases of a review of the first version.
+static void test_review_cases() {
+    // Two unrelated prompts of 6K wait. Of a prompt of 30K only the first chunk can go along with them, the other one needs
+    // a pass of its own. So the checkpoint at 20K pays.
+    REQUIRE(rc::cold_cost(30000, one_node(2)) == 30000 + rc::kDecoderPass + rc::kEncoderPass);
+    REQUIRE(rc::pays(30000, 20000, 0, one_node(2)));
+    REQUIRE(rc::cold_cost(16000, one_node(2)) == 16000 && !rc::pays(16000, 6000, 0, one_node(2))); // all of it goes along
+    // A prompt of 40K shares 12K with a cached one. The engine asks this at admission and again when a held request loses
+    // its leader.
+    const auto held = plan(40000, 12000, 12000);
+    REQUIRE(held.found && held.replay_start < 12000 && !pays(held, one_node()));
+    // A prompt of 1,500 tokens waits in the queue of the short ones and shares no pass, and neither does one with its last
+    // 1,024 rows left or one behind a full pass.
+    auto m = one_node();
+    m.note_waiting(1500, 1500);
+    m.note_waiting(2048, 2048);
+    m.note_waiting(20000, 1024);
+    REQUIRE(m.waiting == 0 && rc::pays(15000, 10000, 0, m));
+    m.note_waiting(3000, 3000);
+    REQUIRE(m.waiting == 1 && !rc::pays(15000, 10000, 0, m));
+    REQUIRE(!rc::pays(15000, 10000, 0, one_node(3)) && rc::pays(15000, 10000, 0, one_node(4)));
+    REQUIRE(rc::cold_cost(2048, one_node(1)) == rc::cold_cost(2048, one_node()));
+    // Nearly all of 33,280 tokens are cached. The replay leaves 512 rows for a last chunk, so both chunks compute most of
+    // the decoder layers, and the cold prompt needs one pass for all.
+    REQUIRE(rc::cost(5120, 4608, one_node()) > 5120 + 2 * rc::kEncoderPass + rc::kDecoderPass);
+    REQUIRE(!rc::pays(33280, 28160, 4608, one_node()));
+}
+
+static void test_no_shared_passes() {
+    std::mt19937 rng(1);
+    for (int i = 0; i < 20000; ++i) {
+        const int32_t P = 2 + static_cast<int32_t>(rng() % 300000u), s = static_cast<int32_t>(rng() % static_cast<uint32_t>(P));
+        const int32_t first = static_cast<int32_t>(rng() % static_cast<uint32_t>(P - s + 1));
+        const int w = static_cast<int>(rng() % 8u);
+        REQUIRE(rc::pays(P, s, first, rc::Passes{}));
+        REQUIRE(rc::pays(P, s, first, {C, 0, true, 0, 2048, w}) && rc::pays(P, s, first, {C, 1, false, 1, 2048, w}));
+        // Fewer rows with the same next chunk cost no more, unless the last chunk leaves decoder rows to it.
+        const auto m = one_node(w);
+        if (first == 0 || P - s - first > ds41::tp1_lm::kDecoderTailRows) {
+            REQUIRE(rc::cost(P - s, first, m) >= rc::cost(std::max(first, P - s - 1), first, m));
+        }
+        REQUIRE(rc::pays(P, 0, 0, m)); // nothing cached: no question
+    }
+    // The defaults: no shared pass with two, three and four nodes.
+    for (int w = 2; w <= 4; ++w) {
+        REQUIRE(ds41::shared_prefill::max_parts(w, nullptr) == 0 && ds41::tp1_lm::max_subchunks(w, nullptr, nullptr) == 0);
+    }
+    REQUIRE(ds41::shared_prefill::max_parts(1, nullptr) == 4 && ds41::tp1_lm::max_subchunks(1, nullptr, nullptr) >= 2);
+}
+
+static void test_passes() {
+    const auto m = one_node();
+    REQUIRE(rc::encoder_passes(0, m) == 0 && rc::encoder_passes(1, m) == 1 && rc::encoder_passes(C, m) == 1);
+    REQUIRE(rc::encoder_passes(20886, m) == 1 && rc::encoder_passes(3 * C, m) == 1 && rc::encoder_passes(6 * C, m) == 2);
+    REQUIRE(rc::encoder_passes(20886, one_node(0, false)) == 2);
+    REQUIRE(rc::enabled(nullptr) && rc::enabled("") && rc::enabled("1") && !rc::enabled("0"));
+}
+
+int main() {
+    test_measured_cases();
+    test_reuse_that_pays();
+    test_review_cases();
+    test_no_shared_passes();
+    test_passes();
+    std::printf("test_reuse_cost_host: PASS\n");
+    return 0;
+}
