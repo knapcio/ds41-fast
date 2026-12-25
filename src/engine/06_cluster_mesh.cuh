@@ -237,6 +237,11 @@ public:
             std::fprintf(stderr, "[ds41_engine] rank=%d invalid peers list for world_size=%d\n", rank, world_size);
             return false;
         }
+        if (!control_ports_fit(peers[0].port, world_size)) {
+            std::fprintf(stderr, "[ds41_engine] rank=%d port %d of rank 0 is too high: ports up to %d above it are used\n",
+                         rank, peers[0].port, 100 + world_size - 1);
+            return false;
+        }
 
         std::string rail0_dev, rail1_dev;
         int gid_idx = 3;
@@ -1182,13 +1187,18 @@ public:
                 if (!ok && err_out) *err_out = "startup agreement failed: no settings from rank " + std::to_string(r);
             }
             ok = ok && ds41::verify_cluster_agreement(all_agrees.data(), world_size_, err_out);
-            const uint32_t ack = ok ? 1u : 0u;
+            for (int r = 1; ok && r < world_size_; ++r) { // before the first rank hears that all is well
+                ok = !closed_by_peer(worker_ctrl_fds_[static_cast<size_t>(r)]);
+                if (!ok && err_out) *err_out = "startup agreement failed: rank " + std::to_string(r) + " is gone";
+            }
+            uint32_t ack = ok ? 1u : 0u;
             const auto send_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupGreetingSec);
             for (int r = 1; r < world_size_; ++r) {
                 const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
                 if (send_all_deadline(fd, &ack, sizeof(ack), send_deadline) || ack == 0u) continue;
-                if (ok && err_out) *err_out = "startup agreement failed: could not send the answer to rank " + std::to_string(r);
+                if (err_out) *err_out = "startup agreement failed: could not send the answer to rank " + std::to_string(r);
                 ok = false;
+                ack = 0u; // for the ranks after it; those before it see rank 0 close the connection
             }
             return ok;
         }
@@ -1203,7 +1213,7 @@ public:
             if (err_out) *err_out = "startup agreement failed: no answer from rank 0 (see its log)";
             return false;
         }
-        if (ack == 0u) {
+        if (ack != 1u) {
             if (err_out) *err_out = "startup agreement failed: rank 0 detected cross-rank config mismatch (see rank 0 log)";
             return false;
         }
@@ -5425,13 +5435,12 @@ private:
         // Worker rank > 0: connect to peers[0].ip : base_port + 100 + rank
         const int ctrl_port = base_port + 100 + rank;
         while (std::chrono::steady_clock::now() < deadline) {
-            int s = ::socket(AF_INET, SOCK_STREAM, 0);
-            if (s < 0) { usleep(100000); continue; }
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_port = htons(static_cast<uint16_t>(ctrl_port));
             inet_pton(AF_INET, peers[0].ip.c_str(), &addr.sin_addr);
-            if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            const int s = connect_until(addr, deadline);
+            if (s >= 0) {
                 (void)set_tcp_nodelay(s);
 #if defined(__linux__) && defined(SO_BUSY_POLL)
                 if (ctrl_spin_enabled_ && ctrl_spin_us_ > 0) {
@@ -5442,7 +5451,6 @@ private:
                 rank0_ctrl_fd_ = s;
                 break;
             }
-            ::close(s);
             usleep(100000);
         }
         if (rank0_ctrl_fd_ < 0) {
@@ -5470,8 +5478,14 @@ private:
         constexpr const char* kWhat = "ready barrier";
         const uint32_t token = kCtrlMeshReadyMagic;
         const auto now = std::chrono::steady_clock::now();
+        // Rank 0 has its own links by now, and the others may set up theirs one after another. A worker also has
+        // to wait for those of rank 0.
+        const auto limit = [](int links) {
+            return std::chrono::seconds(kStartupLinksSec) +
+                   std::chrono::milliseconds(ds41::comm::rdma_setup_timeout_ms()) * links;
+        };
         if (rank_ == 0) {
-            const auto deadline = now + std::chrono::seconds(kStartupLinksSec);
+            const auto deadline = now + limit(std::max(1, (world_size_ - 1) * (world_size_ - 2) / 2));
             for (int r = 1; r < world_size_; ++r) {
                 uint32_t ack = 0;
                 if (!recv_startup(rank_, r, worker_ctrl_fds_[static_cast<size_t>(r)], &ack, sizeof(ack), deadline, kWhat) ||
@@ -5487,7 +5501,7 @@ private:
             return true;
         }
         // Rank 0 waits for all ranks and knows which one is missing, so it gives up first.
-        const auto deadline = now + std::chrono::seconds(kStartupLinksSec + kStartupExchangeSec);
+        const auto deadline = now + limit(world_size_ * (world_size_ - 1) / 2) + std::chrono::seconds(kStartupExchangeSec);
         uint32_t go = 0;
         return send_startup(rank_, 0, rank0_ctrl_fd_, &token, sizeof(token), deadline, kWhat) &&
                recv_startup(rank_, 0, rank0_ctrl_fd_, &go, sizeof(go), deadline, kWhat) &&
