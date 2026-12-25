@@ -112,6 +112,7 @@ public:
         set_busy_locked(false);
         engine_ = nullptr;
         slots_.clear();
+        failed_ = false; // the next init() of the runtime may leave the stream off
     }
 
     bool ready() const noexcept { return engine_ != nullptr; }

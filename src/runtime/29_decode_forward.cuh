@@ -1746,6 +1746,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
             }
+            // A batch with more rows than the split path takes ran as a prefill sweep, so its reads end here as they do in the
+            // forward below. No read is open after any other batch.
+            if (!finish_tp2_prefill_reads(err_out)) return false;
 
             dspark_last_batch_m_ = M;
             for (int m = 0; m < M; ++m) {

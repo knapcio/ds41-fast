@@ -590,6 +590,17 @@ public:
         std::vector<UringCqe>& out_cqes,
         NvmeFaultCode& out_fault
     ) override {
+        return wait_cqes_until(0u, want_count, use_decode_spin, out_cqes, out_fault);
+    }
+
+    // until_ns = 0: a full timeout, counted from the end of the spin.
+    bool wait_cqes_until(
+        uint64_t until_ns,
+        uint32_t want_count,
+        bool use_decode_spin,
+        std::vector<UringCqe>& out_cqes,
+        NvmeFaultCode& out_fault
+    ) override {
         out_cqes.clear();
         out_fault = NvmeFaultCode::None;
         if (!is_open()) {
@@ -639,7 +650,7 @@ public:
         const uint64_t eff_timeout_ms = (cfg_.enter_timeout_ms > 0u)
                                             ? static_cast<uint64_t>(cfg_.enter_timeout_ms)
                                             : static_cast<uint64_t>(kDefaultEnterTimeoutMs);
-        const uint64_t deadline_ns = steady_now_ns() + eff_timeout_ms * 1000000ULL;
+        const uint64_t deadline_ns = until_ns != 0u ? until_ns : steady_now_ns() + eff_timeout_ms * 1000000ULL;
         while (out_cqes.size() < want_count) {
             reap_ready();
             if (out_cqes.size() >= want_count) return true;

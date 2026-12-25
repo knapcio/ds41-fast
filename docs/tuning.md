@@ -240,7 +240,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP2_COLD_SHIELD` | `0` | opt-in | One or two nodes, NVMe expert offload, one stream: `1` stops computing the last draft rows inside a layer when they need experts from NVMe and are unlikely to be reached. Tokens stay the same. Works with greedy and the default `DS41_SPEC_VERIFY_MODE=gumbel`; other verify modes ignore it. Off because it saves reads but did not make decoding faster on code, prose or structured text. Two nodes: same value on both. Three and four nodes ignore it |
 | `DS41_TP2_COLD_SHIELD_TAU` | `0.32` | value | Lowest chance of being reached that is worth one NVMe expert read in the first layer. It falls to 41.5% of the value in the last layer. Higher cuts more, `0` never cuts. Two nodes: same value on both |
 | `DS41_NVME_KV_VERIFY` | `0` | test only | GPU readback after a restore |
-| `DS41_VERIFY_EXPERTS_SHA256` | `0` | test only | Boot SHA-256 verification of all experts in the TP2 `DS41EXPB` file |
+| `DS41_VERIFY_EXPERTS_SHA256` | `0` | test only | `1` checks every expert in `rank<r>.experts.bin` against its SHA-256 at the start. One and two nodes. Reads the whole file with one thread, 278 GB on one node and 139 GB per node on two, which is about 45 minutes on one node at the 0.1 GB/s of a laptop core (not measured on a Spark). The normal start checks only the header and the table of this file, not the weights |
 | `DS41_VISION_CACHE_VERIFY` | `0` | test only | Re-encodes cached images |
 | `DS41_ENGRAM_STALL_LOG` | `0` | test only | One log line per rank for each of the first 50 decode steps of a response |
 | `DS41_ALLOW_NO_ENGRAM` | `0` | test only | Starts without Engram data |
@@ -337,7 +337,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_NVME_KV_DELAY_MS` | `60000` | How long a parked conversation must be unused before it is stored. |
 | `DS41_NVME_KV_MIN_TOKENS` / `DS41_NVME_KV_MIN_SAVE` | `8192` / `4096` | Shortest conversation stored, and the fewest prefill rows a restore must save. |
 | `DS41_NVME_KV_WRITE_MBPS` / `DS41_NVME_KV_BUSY_WRITE_MBPS` | `1000` / `64` | Write rate per rank while the engine is idle and while it works (shared with the Engram reads; `0` pauses). With experts on the NVMe (one and two nodes) storing also waits while a decode step runs, and goes on afterwards. |
-| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). Time a clean shutdown may spend storing conversations. |
+| `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). If the drive still owes a read then, on any node, nothing is restored until the next start. Time a clean shutdown may spend storing conversations. |
 | `DS41_NVME_KV_TTL_HOURS` | `168` | Stored conversations are erased this long after their last use (7 days). Every restore or cache hit restarts the time. Fractions are allowed; `0` = no limit. Rank 0 decides. |
 | `DS41_NVME_KV_VERIFY` | `0` | Set `1` to read restored pages back from the GPU and check them again (validation). |
 

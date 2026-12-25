@@ -274,6 +274,11 @@ inline constexpr uint64_t kHeadroomMib = 64u; // as image admission in ds41_engi
 inline constexpr bool memory_fits(const MemoryView& m, size_t bytes) noexcept {
     return m.known && m.avail_mib >= m.floor_mib + kHeadroomMib + (bytes + 1048575u) / 1048576u;
 }
+// May the buffers of the loaded encoder grow by `bytes` for a job that starts now? The headroom above is for the time
+// between the admission and this check, so only the floor counts here.
+inline constexpr bool growth_fits(const MemoryView& m, size_t bytes) noexcept {
+    return bytes == 0u || (m.known && m.avail_mib >= m.floor_mib + (bytes + 1048575u) / 1048576u);
+}
 
 // ---- Jobs --------------------------------------------------------------------------------------------------
 
@@ -513,7 +518,7 @@ enum class Outcome : uint8_t {
 // Runs one quantum. The backend is the encoder on its stream (engine) or a stand-in (mock engine, tests):
 //
 //   bool join()                       waits for everything a decode step left running; false = GPU wait failed
-//   bool open(Job&, std::string*)     prepares the encoder for the job
+//   bool open(Job&, std::string*)     prepares the encoder for the job; may fail the job itself, with its own reason
 //   bool run(Job&, const Ticket&, std::string*)   queues one unit
 //   bool copy_rows(Job&, std::string*)            queues the copy of the finished rows into job.rows
 //   bool sync()                       waits for the stream; false = GPU wait failed
