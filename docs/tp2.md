@@ -181,6 +181,9 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |
 | `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model takes its exact scores from the LM head of the main model. `0` keeps a packed INT8 copy for that, which needs 281&nbsp;MiB more per Spark. The output is the same. With three or four Sparks the default is `0` |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step. `0` uses the older ones, with the same output bits |
+| `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to their places in RAM while the model already runs on; only the next layer waits for the copy. `0` waits at once. The output is the same. With one Spark the default is `0` |
+| `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM. `0` computes them afterwards, with the same output bits. With one Spark the default is `0` |
+| `DS41_TP2_COMBINE_TX` | `1` | The sum of the experts goes straight into the send buffer for the other Spark. `0` copies it there, with the same output bits |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 768 tokens or more. `0` uses the scalar kernels, with the same output bits |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading experts while the GPU computes a prompt, and starts on the next layer early. `0` reads them bank by bank, with the same output bits |
 | `DS41_PREFILL_EVEN_ROWS` | `10240` | A prompt whose last chunk would be shorter than this is cut into even chunks, for example 24K tokens into 12K + 12K instead of 16K + 8K, because a short chunk makes the GPU wait for the SSD. `0` turns it off, with the same output bits |
