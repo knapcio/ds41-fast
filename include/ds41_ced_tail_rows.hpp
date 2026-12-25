@@ -20,9 +20,11 @@ enum : int { kExperts = 1, kGuess = 2, kReshard = 4, kAll = 7 };
 inline constexpr int kDefaultMask = 0;
 
 // Three and four nodes keep their schedule. The ranks compare the value at startup: with different lists of rows they
-// would wait for different experts.
-inline int mask_from_env(int world) noexcept {
-    if (world > 2) return 0;
+// would wait for different experts. `shared_pass`: this chunk goes through the layers together with chunks of other
+// prompts (DS41_PREFILL_SHARED). On two nodes it then keeps all rows, because the shared expert waits at the front of
+// the output of the experts, and the buffers of a part hold only the rows of its chunk.
+inline int mask_from_env(int world, bool shared_pass = false) noexcept {
+    if (world > 2 || (world == 2 && shared_pass)) return 0;
     const char* const raw = std::getenv("DS41_CED_TAIL_ROWS");
     if (!raw || raw[0] == '\0') return kDefaultMask;
     const int v = std::atoi(raw);
