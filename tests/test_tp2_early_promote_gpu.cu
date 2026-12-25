@@ -5,14 +5,18 @@
 //    The W2 block of the staging slots and both completion words arrive only after the early kernel is done. The W2
 //    part of the resident slots is checked in between.
 // 2. Without the word of the proxy (`early_promo_seq`) the early kernel writes nothing and the promotion writes all.
-// 3. A fault keeps both from publishing.
-// 4. The launcher refuses the early kernel without one of the words it reads.
+// 3. A fault keeps both from publishing, also one that comes between the wait for W2 and the promotion.
+// 4. The launchers refuse the copies without one of the words they read.
+// 5. The copies take their orders from the wait kernels in front of them. A graph replays the four with other orders each
+//    time: how many, which experts, from where and to which slots. Without a wait for this request nothing is copied, and
+//    the fault word tells.
 // Then the times of the two halves, per expert, for several grids.
 //
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_split_moe.cuh"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -41,6 +45,7 @@ struct Rig {
     const uint8_t ** hot{}, **cold{};
     uint64_t*        d_req{};
     uint32_t *       d_wait{}, *d_fault{}, *d_ctr{};
+    sp::PromoOrders* d_orders{};
     int32_t *        d_eids{}, *d_nc{};
 
     Rig(int inter, Form form) : compact(form != Form::kRaw), file(form == Form::kCompactFile) {
@@ -60,6 +65,8 @@ struct Rig {
         CHECK_CUDA(cudaMalloc(&d_req, 8));
         CHECK_CUDA(cudaMalloc(&d_wait, 4));
         CHECK_CUDA(cudaMalloc(&d_ctr, sp::kTp2PromoCtrWords * 4));
+        CHECK_CUDA(cudaMalloc(&d_orders, sizeof(*d_orders)));
+        CHECK_CUDA(cudaMemset(d_orders, 0, sizeof(*d_orders)));
         CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&d_fault), 4, cudaHostAllocDefault));
         CHECK_CUDA(cudaMalloc(&d_eids, 384 * 4));
         CHECK_CUDA(cudaMalloc(&d_nc, 4));
@@ -86,19 +93,24 @@ struct Rig {
     uint8_t* src(int e) { return make_slot_ref(staging + e * slot, file); }
     uint8_t* ref(int e) { return make_slot_ref(resident + e * stride, compact); }
 
-    void arm(uint64_t seq, bool early_word) {
+    // Promotion `i` of a request names expert `eid(i)`, takes blob `from(i)` and writes slot `to(i)`. Every `turn` differs.
+    int turn = 0;
+    int eid(int i) const { return 40 + 8 * turn + i; }
+    int from(int i) const { return (i + turn) % kExperts; }
+    int to(int i) const { return (i + 3 * turn) % kExperts; }
+    void arm(uint64_t seq, bool early_word, int n = kExperts) {
         db->reset();
         *d_fault = 0u;
         for (int e = 0; e < 384; ++e) hot[e] = cold[e] = nullptr;
         int32_t eids[kExperts];
-        for (int e = 0; e < kExperts; ++e) {
-            eids[e] = 40 + e;
-            cold[40 + e] = src(e);
-            db->out_promotions[e] = Tp2PromotionRecord{kLayer, uint16_t(40 + e), int16_t(e), e, -1, src(e), ref(e)};
+        for (int i = 0; i < kExperts; ++i) {
+            eids[i] = eid(i);
+            cold[eid(i)] = src(from(i));
+            db->out_promotions[i] = Tp2PromotionRecord{kLayer, uint16_t(eid(i)), int16_t(from(i)), to(i), -1, src(from(i)), ref(to(i))};
         }
         const uint32_t one = 1u;
-        const int32_t  nc  = kExperts;
-        db->out_num_promotions = kExperts;
+        const int32_t  nc  = n;
+        db->out_num_promotions = static_cast<uint32_t>(n);
         if (early_word) db->early_promo_seq = seq;
         db->w13_done_seq = seq; // W2 is still on its way, see w2_done()
         CHECK_CUDA(cudaMemcpy(d_req, &seq, 8, cudaMemcpyHostToDevice));
@@ -113,25 +125,33 @@ struct Rig {
         for (int e = 0; e < kExperts; ++e) std::memcpy(staging + e * slot + off, stored + e * slot + off, n);
     }
     void w2_done(uint64_t seq) { db->out_promo_seq = db->done_seq = seq; }
-    void early(int grid) {
-        sp::rt_tp2_promote_w13_early_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_fault, d_ctr, kLayer, slot);
+    void early(int grid, bool wait = true) {
+        if (wait) CHECK_CUDA(sp::launch_tp2_wait_cold_w13(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders));
+        sp::rt_tp2_promote_w13_early_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, d_ctr, kLayer, slot);
         CHECK_CUDA(cudaGetLastError());
     }
-    // The launcher refuses the early half without one of the words it needs, before it launches anything.
+    // The launchers refuse the copies without one of the words they need, before they launch anything.
     void check_launcher_refuses() {
-        for (int missing = 0; missing < 5; ++missing) {
+        for (int missing = 0; missing < 6; ++missing) {
             const auto has = [&](int i, auto* p) { return i == missing ? nullptr : p; };
             CHECK(sp::launch_tp2_decode_phase_b_cold_pipelined(
                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_nc, cold, nullptr, nullptr,
                       nullptr, nullptr, has(0, db), has(1, d_req), has(2, d_wait), has(3, d_fault), 1, 4096,
                       l.raw.inter_per_rank, 48, s, 1000u, nullptr, nullptr, nullptr,
-                      {has(4, d_ctr), kLayer, slot, 16}) == cudaErrorInvalidValue);
+                      {has(4, d_ctr), kLayer, slot, 16, has(5, d_orders)}) == cudaErrorInvalidValue);
             CHECK(cudaStreamQuery(s) == cudaSuccess);
         }
+        CHECK(sp::launch_tp2_promote_staging_to_resident(db, d_req, d_wait, d_fault, hot, cold, d_ctr, kLayer, s, slot, 16) ==
+              cudaErrorInvalidValue);
+        CHECK(cudaStreamQuery(s) == cudaSuccess);
     }
-    void promote(int grid, bool early_w13, uint32_t* fault = nullptr) {
+    void wait_w2() {
+        CHECK_CUDA(sp::launch_tp2_wait_cold(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders));
+    }
+    void promote(int grid, bool early_w13, uint32_t* fault = nullptr, bool wait = true) {
+        if (wait) wait_w2();
         CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(db, d_req, d_wait, fault ? fault : d_fault, hot, cold, d_ctr, kLayer, s, slot,
-                                                              grid, nullptr, nullptr, d_eids, d_nc, nullptr, 0, nullptr, 0, early_w13));
+                                                              grid, nullptr, nullptr, d_eids, d_nc, nullptr, 0, nullptr, 0, early_w13, d_orders));
     }
     std::vector<uint8_t> slots() {
         std::vector<uint8_t> v(kExperts * stride);
@@ -144,8 +164,9 @@ struct Rig {
         for (uint32_t x : v) if (x != 0u) return false;
         return true;
     }
-    bool published(uint64_t seq) {
-        for (int e = 0; e < kExperts; ++e) if (hot[40 + e] != ref(e) || cold[40 + e] != nullptr) return false;
+    bool published(uint64_t seq, int n = kExperts) {
+        for (int i = 0; i < n; ++i) if (hot[eid(i)] != ref(to(i)) || cold[eid(i)] != nullptr) return false;
+        if (std::count(hot, hot + 384, nullptr) != 384 - n) return false;
         return db->promo_done_seq == seq && db->fault == 0u;
     }
     // After the early half: W2 and its scales are as before the launch.
@@ -163,10 +184,12 @@ struct Rig {
         }
     }
     // Reads every scale row and weight back, so that the order in which wide rows took their place does not matter.
-    void check_slots(const std::vector<uint8_t>& got) {
-        for (int e = 0; e < kExperts; ++e) {
+    void check_slots(const std::vector<uint8_t>& got, int n = kExperts) {
+        for (int i = n; i < kExperts; ++i) for (size_t k = 0; k < stride; ++k) CHECK(got[to(i) * stride + k] == 0xEE);
+        for (int i = 0; i < n; ++i) {
+            const int            e = from(i);
             const uint8_t* const b = blobs + e * raw;
-            const uint8_t* const g = got.data() + e * stride;
+            const uint8_t* const g = got.data() + to(i) * stride;
             if (!compact || file) CHECK(std::memcmp(g, stored + e * slot, slot) == 0);
             if (!compact) continue;
             CHECK(std::memcmp(g, b, l.off_s1) == 0);
@@ -193,7 +216,7 @@ int main() {
             Rig r(inter, form);
             CHECK_CUDA(cudaStreamSynchronize(r.s));
             r.check_launcher_refuses();
-            for (const int grid : {1, 16, 48}) {
+            for (const int grid : {1, 16, 32, 48}) {
                 // The whole slot in one go.
                 r.arm(5, false); r.land(false); r.land(true); r.w2_done(5);
                 r.promote(grid, false);
@@ -249,8 +272,48 @@ int main() {
                 CHECK_CUDA(cudaStreamSynchronize(r.s));
                 for (uint8_t b : r.slots()) CHECK(b == 0xEE);
                 CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear());
+                // A fault behind the wait for W2: the bytes may go to the slots, which nobody sees.
+                for (const bool gpu_word : {false, true}) {
+                    r.arm(10, false); r.land(false); r.land(true); r.w2_done(10);
+                    r.wait_w2();
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    (gpu_word ? *r.d_fault : r.db->fault) = kTp2FaultIoError;
+                    r.promote(grid, false, nullptr, false);
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear());
+                }
+                // Orders of an older request.
+                for (const bool early : {false, true}) {
+                    r.arm(11, true); r.land(false); r.land(true); r.w2_done(11);
+                    if (early) r.early(grid, false);
+                    else       r.promote(grid, false, nullptr, false);
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    CHECK(r.db->fault == kTp2FaultInvalid);
+                    for (uint8_t b : r.slots()) CHECK(b == 0xEE);
+                    CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear());
+                }
+                // A graph replays both copies with their waits.
+                cudaGraph_t     graph;
+                cudaGraphExec_t exec;
+                CHECK_CUDA(cudaStreamBeginCapture(r.s, cudaStreamCaptureModeGlobal));
+                r.early(grid);
+                r.promote(grid, true);
+                CHECK_CUDA(cudaStreamEndCapture(r.s, &graph));
+                CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+                uint64_t seq = 20;
+                for (const int n : {kExperts, 2, 1, 3, kExperts, 1}) {
+                    ++r.turn;
+                    r.arm(++seq, seq % 3u != 0u, n); r.land(false); r.land(true); r.w2_done(seq);
+                    CHECK_CUDA(cudaGraphLaunch(exec, r.s));
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    CHECK(r.published(seq, n) && r.counters_clear());
+                    r.check_slots(r.slots(), n);
+                }
+                r.turn = 0;
+                CHECK_CUDA(cudaGraphExecDestroy(exec));
+                CHECK_CUDA(cudaGraphDestroy(graph));
             }
-            for (const int grid : {16, 48, 96}) {
+            for (const int grid : {16, 32, 48, 96}) {
                 cudaEvent_t ev[4];
                 for (auto& e : ev) CHECK_CUDA(cudaEventCreate(&e));
                 double whole = 0, early = 0, late = 0;

@@ -362,7 +362,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         //   - Phase A: GPU computes hot resident experts (`M_TILE=32` W13 when M >= 12) while CPU proxy fetches cold.
         //   - Phase B: Role-Major W13->W2 pipelined wait + cold compute (`M_TILE=32` W13 when M >= 12).
         //   - Phase C + Epilogue: Canonical ascending-slot FP32 combine (+ shared expert), overlapped on `s_aux_`
-        //     in Mode A with 16-CTA GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
+        //     in Mode A with GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
         //     + `hot_slot_ptrs`/`hot_slot_ids` publish + sparse cold staging clear + `promo_done_seq` release!
         const uint32_t doorbell_flags = tp2_decode_doorbell_flags_;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_split_hot_cold_csr(
@@ -422,7 +422,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
-                     early_promote ? promo_cfg.grid_ctas : 0}),
+                     early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }
@@ -430,7 +430,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_wait_cold(
                     tp2_doorbell_dev_, d_tp2_req_seq_, d_tp2_wait_req_,
                     d_tp2_num_cold_, tp2_gpu_fault_dev_, cold_stream, 200000000u, comm_.ring_fault_dev,
-                    d_cold_ptrs_mut, d_tp2_cold_eids_, d_tp2_cold_active_ptrs_),
+                    d_cold_ptrs_mut, d_tp2_cold_eids_, d_tp2_cold_active_ptrs_, d_tp2_promo_orders_),
                     "tp2 wait_cold", err_out)) {
                 return false;
             }
@@ -448,7 +448,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         // Join async shared_expert (`s_aux_`) AFTER cold W2 finishes and RIGHT BEFORE Phase C combine!
         if (!finish_shared()) return false;
 
-        // Wave B2: Mode A (`HybridCudaMallocHostNuma`) promotes via 16-CTA GPU D2D publishing
+        // Wave B2: Mode A (`HybridCudaMallocHostNuma`) promotes via GPU D2D publishing
         // `hot_slot_ptrs`/`hot_slot_ids`, and folds both dead-scratch L2 discards (`d_moe_act_fp8_`
         // + `d_moe_act_sc_`, saving 2 launches/layer = 80 launches/step!). In Mode A, overlap the
         // epilogue on `s_aux_` concurrently with `canonical_combine_f32` (intra-layer fork/join).
@@ -466,7 +466,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
                     d_moe_act_fp8_, dead_act_bytes,
-                    d_moe_act_sc_, dead_sc_bytes, early_promote),
+                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_),
                     "tp2 release_cold_staging_and_discard_l2", err_out);
         };
 

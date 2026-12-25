@@ -742,10 +742,15 @@ static void run_decode_and_split_dispatch_tests(int sm_count) {
                 /*layer=*/0u, promo_eid, /*staging_slot=*/0, /*resident_slot_id=*/3,
                 /*victim_eid=*/-1, src_slot, d_res_dst.p};
 
+            DevBuf<sp::PromoOrders> d_orders(1);
+            d_orders.zero();
+            CHECK_CUDA(sp::launch_tp2_wait_cold(h_db, d_seq.p, d_wait_req.p, nullptr, d_fault.p, nullptr, 1024u,
+                                                nullptr, nullptr, nullptr, nullptr, d_orders.p));
             CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(
                 h_db, d_seq.p, d_wait_req.p, d_fault.p,
                 h_hot_slot_ptrs, h_cold_slot_ptrs, d_promo_ctr.p,
-                /*layer=*/0u, nullptr, sp::kTp2SlotStrideBytes, /*grid_ctas=*/16));
+                /*layer=*/0u, nullptr, sp::kTp2SlotStrideBytes, /*grid_ctas=*/16,
+                nullptr, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, 0u, false, d_orders.p));
             CHECK_CUDA(cudaDeviceSynchronize());
 
             const auto dst_bytes = d_res_dst.download();
@@ -815,6 +820,7 @@ static void run_compact_slot_tests(int sm_count) {
     DevBuf<uint8_t>  d_compact((kTestE + 1) * static_cast<size_t>(kSlot.stride_bytes));
     DevBuf<uint32_t> d_wait_req(1), d_fault(1), d_promo_ctr(sp::kTp2PromoCtrWords);
     DevBuf<uint64_t> d_seq(1);
+    DevBuf<sp::PromoOrders> d_orders(1);
     const uint8_t**  h_hot = nullptr;
     sp::Tp2DoorbellAbi* h_db = nullptr;
     CHECK_CUDA(cudaHostAlloc(&h_hot, kE * sizeof(uint8_t*), cudaHostAllocMapped));
@@ -833,15 +839,18 @@ static void run_compact_slot_tests(int sm_count) {
                 /*victim_eid=*/-1, raw_slot(e), compact_ref(e)};
         }
         d_seq.upload({seq});
+        CHECK_CUDA(sp::launch_tp2_wait_cold(h_db, d_seq.p, d_wait_req.p, nullptr, d_fault.p, nullptr, 1024u,
+                                            nullptr, nullptr, nullptr, nullptr, d_orders.p));
         CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(
             h_db, d_seq.p, d_wait_req.p, d_fault.p, h_hot, nullptr, d_promo_ctr.p, /*layer=*/0u, nullptr,
-            kRawBytes, /*grid_ctas=*/16));
+            kRawBytes, /*grid_ctas=*/16, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, nullptr, 0u, false, d_orders.p));
         CHECK_CUDA(cudaDeviceSynchronize());
         for (uint32_t c : d_promo_ctr.download()) CHECK_TRUE(c == 0u, "promotion counters must self-reset");
     };
     d_wait_req.upload({1u});
     d_fault.zero();
     d_promo_ctr.zero();
+    d_orders.zero();
     d_compact.fill_byte(0xAA);
     for (uint64_t seq : {1ull, 2ull}) {
         promote(0, kTestE, seq);

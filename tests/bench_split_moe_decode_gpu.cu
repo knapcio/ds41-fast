@@ -405,6 +405,7 @@ static int run(int argc, char** argv) {
              &d_nhot = buf.same<int32_t>("nhot", 1), &d_ncold = buf.same<int32_t>("ncold", 1), &d_nmiss = buf.same<int32_t>("nmiss", 1);
         auto &d_wait = buf.same<uint32_t>("wait", 1), &d_ctrs = buf.same<uint32_t>("ctrs", 16),
              &d_promo = buf.same<uint32_t>("promo", sp::kTp2PromoCtrWords), &d_sink = buf.same<uint32_t>("sink", 1);
+        auto& d_orders = buf.same<sp::PromoOrders>("orders", 1);
         auto &d_seq = buf.same<uint64_t>("seq", 1), &d_step = buf.same<uint64_t>("step", 1);
         d_seq.up({db->req_seq}); // the proxy goes on counting from the row count before
         {
@@ -513,12 +514,12 @@ static int run(int argc, char** argv) {
                 d_x.p + cur->m0 * kH, d_xs.p + cur->m0 * kKbH, cur->rows.p + l * cur->np, cur->rw.p + l * cur->np, cur->slot.p + l * cur->np, cur->offs.p + l * (kE + 1), cur->active.p + l * kE,
                 d_cold_ei.p, d_ncold.p, h_tables + (kLayers + l) * kE, d_act.p, d_sc.p, d_part.p, d_ctrs.p, db, d_seq.p, d_wait.p,
                 h_fault, cur->m, kH, kI, sms, st, 200000000u, nullptr, d_cold_eids.p, d_cold_act.p,
-                sp::Tp2EarlyPromote{d_promo.p, static_cast<uint32_t>(l), kBlob, early ? 16 : 0}, stream));
+                sp::Tp2EarlyPromote{d_promo.p, static_cast<uint32_t>(l), kBlob, early ? 16 : 0, d_orders.p}, stream));
         };
         auto promote = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_promote_staging_to_resident(
                 db, d_seq.p, d_wait.p, h_fault, h_tables + l * kE, h_tables + (kLayers + l) * kE, d_promo.p, static_cast<uint32_t>(l), st, kBlob, 16,
-                nullptr, nullptr, d_cold_eids.p, d_ncold.p, d_act.p, cur->np * kI, d_sc.p, cur->np * (kI / 32), early));
+                nullptr, nullptr, d_cold_eids.p, d_ncold.p, d_act.p, cur->np * kI, d_sc.p, cur->np * (kI / 32), early, d_orders.p));
         };
         auto rd = [&](int l, cudaStream_t st, size_t off, size_t bytes) {
             read_floor_kernel<<<sms * 4, 128, 0, st>>>(d_hot_act.p, cur->active.p + l * kE, cur->nact.p + l, off, bytes, d_ctrs.p, d_sink.p);

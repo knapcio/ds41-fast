@@ -551,11 +551,11 @@ static void test_wave_b2_fused_promote_and_l2_discard_contract() {
 
     // 1. Mode A vs Mode B launch config planner
     const auto cfg_a_aux = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/true, /*has_ev=*/true);
-    CHECK(cfg_a_aux.is_mode_a && cfg_a_aux.grid_ctas == 16 && cfg_a_aux.overlap_on_aux);
+    CHECK(cfg_a_aux.is_mode_a && cfg_a_aux.grid_ctas == 32 && cfg_a_aux.overlap_on_aux);
     const auto cfg_a_noaux = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/false, /*has_ev=*/true);
-    CHECK(cfg_a_noaux.is_mode_a && cfg_a_noaux.grid_ctas == 16 && !cfg_a_noaux.overlap_on_aux);
+    CHECK(cfg_a_noaux.is_mode_a && cfg_a_noaux.grid_ctas == 32 && !cfg_a_noaux.overlap_on_aux);
     const auto cfg_a_noev = sp::plan_tp2_promote_launch(/*is_mode_a=*/true, /*has_aux=*/true, /*has_ev=*/false);
-    CHECK(cfg_a_noev.is_mode_a && cfg_a_noev.grid_ctas == 16 && !cfg_a_noev.overlap_on_aux);
+    CHECK(cfg_a_noev.is_mode_a && cfg_a_noev.grid_ctas == 32 && !cfg_a_noev.overlap_on_aux);
     const auto cfg_b = sp::plan_tp2_promote_launch(/*is_mode_a=*/false, /*has_aux=*/true, /*has_ev=*/true);
     CHECK(!cfg_b.is_mode_a && cfg_b.grid_ctas == 1 && !cfg_b.overlap_on_aux);
 
@@ -714,9 +714,11 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(promo_k_pos < early_k_pos && early_k_pos < seed_k_pos);
     CHECK(sp_src.find("detail::write_promotions_strided(", promo_k_pos) < early_k_pos);
     CHECK(sp_src.find("detail::write_promotions_strided(", early_k_pos) < seed_k_pos);
-    // One thread per block reads the words of the proxy, and the records reach the others through shared memory.
-    CHECK(sp_src.find("detail::share_promo_orders(doorbell, orders)", promo_k_pos) < early_k_pos);
-    CHECK(sp_src.find("detail::share_promo_orders(doorbell, orders)", early_k_pos) < seed_k_pos);
+    // The wait kernels read the words of the proxy for the copies, which take them from device memory.
+    CHECK(sp_src.find("detail::put_promo_orders(doorbell, &doorbell->out_promo_seq") < promo_k_pos);
+    CHECK(sp_src.find("detail::put_promo_orders(doorbell, &doorbell->early_promo_seq") < promo_k_pos);
+    CHECK(sp_src.find("detail::promo_orders_current(doorbell, d_req_seq_state, d_orders)", promo_k_pos) < early_k_pos);
+    CHECK(sp_src.find("detail::promo_orders_current(doorbell, d_req_seq_state, d_orders)", early_k_pos) < seed_k_pos);
     CHECK(sp_src.find("doorbell->out_promotions[", promo_k_pos) == std::string::npos);
     CHECK(sp_src.find("detail::write_resident_slot_strided(dst_ref, src, blob_bytes, d_pool_used", seed_k_pos) != std::string::npos);
     CHECK(sp_src.find("cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream)", seed_k_pos) != std::string::npos);
@@ -773,8 +775,8 @@ static void test_wave_b2_source_wiring_invariants() {
     const size_t pos_ep  = sp_src.find("rt_tp2_promote_w13_early_kernel<<<", pbp_pos);
     const size_t pos_w2  = sp_src.find("err = launch_tp2_wait_cold(", pbp_pos);
     CHECK(pos_ep != std::string::npos && pos_w2 != std::string::npos && pos_w13 < pos_ep && pos_ep < pos_w2);
-    CHECK(dec_block.find("early_promote ? promo_cfg.grid_ctas : 0") < pos_fin_sh);
-    CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote)") != std::string::npos);
+    CHECK(dec_block.find("early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_") < pos_fin_sh);
+    CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_)") != std::string::npos);
 
     // Separate L2 discard launches eliminated from decode branch (-2 launches/layer = -80/step)
     CHECK(dec_block.find("launch_discard_dead_scratch_l2") == std::string::npos);
