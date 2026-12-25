@@ -261,6 +261,7 @@ The first requests after a start are slower, because the experts they need are n
 | The two Sparks disagree at the startup check | Use the same build, pack and settings on both. The launcher copies the settings, not the files |
 | The memory plan does not fit | Set `DS41_TP2_AVG_CAP` to the value in the message, or close other programs |
 | `GB10 display carve-out unavailable` | Not an error. The engine runs with 1,968&nbsp;MiB less. It needs a Spark without a desktop session |
+| `WARNING:` with `watermark boost` or `vm.watermark_boost_factor` | The start goes on. When memory is fragmented, Linux can report up to 1.3&nbsp;GiB less free memory on that Spark than there is, and this can last. `auto` then keeps fewer experts in RAM on both, and images and long prompts can be refused earlier. `sudo sysctl -w vm.watermark_boost_factor=0` prevents it. To keep the setting, put `vm.watermark_boost_factor = 0` into a file in `/etc/sysctl.d/`. A boost that is already active and stays ends with a restart of the machine |
 | `io_uring` is not allowed in a container | Start the container with `--security-opt seccomp=scripts/seccomp-io-uring.json` |
 
 ## Credits
