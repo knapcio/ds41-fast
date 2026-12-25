@@ -52,8 +52,11 @@ const uint8_t* at(uint64_t slots, uint64_t extra = 0u) {
 void test_tma_switch() {
     CHECK(tma::parse_enabled(nullptr) && tma::parse_enabled("") && tma::parse_enabled("1"));
     CHECK(!tma::parse_enabled("0"));
-    for (const char* v : {static_cast<const char*>(nullptr), "", "x", "0", "-5", "768x", "9000"}) CHECK(tma::parse_min_rows(v) == 4096);
-    CHECK(tma::parse_min_rows("768") == 768 && tma::parse_min_rows("1") == 129 && tma::parse_min_rows("4096") == 4096);
+    for (const char* v : {static_cast<const char*>(nullptr), "", "x", "0", "-5", "1024x"}) CHECK(tma::parse_min_rows(v, 1152) == 768 && tma::parse_min_rows(v, 2304) == 4096);
+    for (const int width : {1152, 2304}) {
+        CHECK(tma::parse_min_rows("1024", width) == 1024 && tma::parse_min_rows("1", width) == 129);
+        CHECK(tma::parse_min_rows("4096", width) == 4096 && tma::parse_min_rows("9000", width) == 4096);
+    }
 }
 
 void test_slot_index() {

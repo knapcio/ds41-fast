@@ -715,7 +715,7 @@ static void test_three_ranks_vit_split() {
     // Default start with three ranks: accepted, no TP, no DP, full weights on rank 0, features over TCP. The
     // registered-buffer broadcast is four-rank only and reports Unavailable here.
     assert(!vision_tp_request_rejected(false, 3u) && !effective_vision_tp(false, false, 3u));
-    assert(!ds41::vision_dp::effective(false, false, 3u));
+    assert(!ds41::vision_dp::effective(false, false, false, 3u));
     using ds41::vision_roce::VisionTransportState;
     for (const auto st : {VisionTransportState::Disabled, VisionTransportState::Unavailable}) {
         const auto plan = ds41::vision_roce::plan_vision_roce_bcast_bytes_state(10u << 20, 4u << 20, st);
@@ -739,8 +739,9 @@ static void test_dp_gate_and_plan() {
     ::unsetenv("DS41_VISION_DP");
 
     for (uint32_t world = 0u; world <= 6u; ++world) {
-        assert(dp::effective(true, false, world) == (world >= 2u && world <= 4u));
-        assert(!dp::effective(false, false, world) && !dp::effective(true, true, world));
+        assert(dp::effective(true, false, false, world) == (world >= 2u && world <= 4u));
+        assert(!dp::effective(false, false, false, world) && !dp::effective(true, true, false, world));
+        assert(!dp::effective(true, false, /*weights_on_demand=*/true, world)); // rank 0 encodes every image
     }
     assert(dp::conflicts_with_tp(true, true) && !dp::conflicts_with_tp(true, false) && !dp::conflicts_with_tp(false, true));
 

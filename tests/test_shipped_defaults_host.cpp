@@ -379,6 +379,10 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
+        {"DS41_OFFLOAD_READ_AHEAD_TAIL", "1", kOn, [] {
+            // On at one node only.
+            const char* env = std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL");
+            return b(ds41::tp2::resolve_read_ahead_tail(env, 1) && !ds41::tp2::resolve_read_ahead_tail(env, 2)); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},
@@ -403,8 +407,8 @@ std::vector<Row> table() {
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
          }},
-        {"DS41_TP2_PREFILL_TMA_ROWS", "4096", kValue, [] { return n(ds41::tp2_prefill_tma::parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"))); }},
-        {"DS41_TP2_WS_LOAN", "0", kOptIn, [] {
+        {"DS41_TP2_PREFILL_TMA_ROWS", "768", kValue, [] { return n(ds41::tp2_prefill_tma::parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"), 1152)); }},
+        {"DS41_TP2_WS_LOAN", "1", kOn, [] {
              ds41::tp2_ws::Mode mode{};
              return ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), mode) ? n(static_cast<int>(mode)) : std::string("refused");
          }},

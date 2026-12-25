@@ -201,7 +201,7 @@ bool Ds41Tp4Runtime::tp2_read_chunk_csr(const int32_t* d_num_active, Tp2PrefillC
 // Both sides of DS41_TP2_PREFILL_TMA give the same bits, so ranks and chunks may differ.
 bool Ds41Tp4Runtime::tp2_wave_tma_ok(const Tp2PrefillChunk& c) const noexcept {
     namespace p24d = ds41::prefill_w1w3_p24d;
-    const int I = nvme_spec().inter_per_rank, min_rows = ds41::tp2_prefill_tma::env_min_rows();
+    const int I = nvme_spec().inter_per_rank, min_rows = ds41::tp2_prefill_tma::env_min_rows(I);
     // Without a shared expert P24A stores slot 0 as it is, the scalar kernel adds it to +0.
     return tp2_pf_tma_ready_ && c.shared != nullptr && c.M <= cfg_.max_batch_tokens && p24d::env_w1w3_p43a() &&
            p24d::use_p43a(c.M, kHiddenSize, I, p24d::env_p24d_mtile_reuse(), p24d::env_w1w3_p24d_grp(), -1, min_rows) &&

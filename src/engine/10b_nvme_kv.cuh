@@ -419,7 +419,7 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
     const int32_t spill_slot = c.slot;
     auto gpu_sync_lost = t->gpu_sync_lost;
     const bool is_tp2 = nvme_offload_active_locked(engine);
-    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> bool {
+    job.read = [segs, chain, ev_owner, st, rt, spill_slot, gpu_sync_lost, is_tp2](uint64_t off, size_t n, uint8_t* dst) -> nvk::CopyResult {
         if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
         // Stage B W2: Enforce write_qd <= 2 and atomic expert_demand_active yield on TP=2!
         struct WriteQdGuard {
@@ -427,12 +427,8 @@ inline void nvme_kv_begin_spill_impl(ds41_engine_t* engine, const WireNvmeKvCmd&
             ~WriteQdGuard() noexcept { if (active) tp2_nvme_kv_pacer().release_write_slot(); }
         } qd_guard{};
         if (is_tp2) {
-            uint32_t wait_iters = 0u;
-            while (!tp2_nvme_kv_pacer().try_acquire_write_slot()) {
-                if (gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire)) return false;
-                if (++wait_iters > 200u) return false; // Yield cleanly; will retry during next idle window
-                std::this_thread::sleep_for(std::chrono::microseconds(250));
-            }
+            // A decode step is running. The writer asks again: a failed copy would lose the conversation for good.
+            if (!tp2_nvme_kv_pacer().try_acquire_write_slot()) return nvk::CopyResult::kBusy;
             qd_guard.active = true;
         }
         bool device = false;

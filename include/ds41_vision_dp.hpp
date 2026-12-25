@@ -41,9 +41,12 @@ inline constexpr uint32_t kMinImages = 2u; // one image has nothing to share: ra
 inline bool enabled_from_str(const char* val) noexcept { return val != nullptr && std::strcmp(val, "1") == 0; }
 inline bool env_enabled() noexcept { return enabled_from_str(std::getenv("DS41_VISION_DP")); }
 
-// Active with 2 to 4 ranks. TP vision holds a slice of the weights, so the two exclude each other.
-inline constexpr bool effective(bool env_requested, bool vision_tp_active, uint32_t world_size) noexcept {
-    return env_requested && !vision_tp_active && world_size >= 2u && world_size <= static_cast<uint32_t>(ds41::kWorldSize);
+// Active with 2 to 4 ranks. TP vision holds a slice of the weights, so the two exclude each other. Ranks that load
+// the weights on demand ignore the request: a worker short of memory could only end the whole exchange, while
+// rank 0 checks its memory first and refuses just the one request.
+inline constexpr bool effective(bool env_requested, bool vision_tp_active, bool weights_on_demand, uint32_t world_size) noexcept {
+    return env_requested && !vision_tp_active && !weights_on_demand && world_size >= 2u &&
+           world_size <= static_cast<uint32_t>(ds41::kWorldSize);
 }
 inline constexpr bool conflicts_with_tp(bool env_requested, bool vision_tp_active) noexcept {
     return env_requested && vision_tp_active;

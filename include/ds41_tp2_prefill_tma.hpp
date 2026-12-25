@@ -44,17 +44,20 @@ inline bool enabled_for(int inter_per_rank) noexcept {
 
 // DS41_TP2_PREFILL_TMA_ROWS: the smallest chunk that uses these kernels. The scalar kernels read each expert once per
 // 32 of its rows, these once per 96 or 128.
-inline constexpr int kMinRowsDefault = 4096;
+// On their own both take the same time at 512 rows, below that the scalar ones win. Two nodes: with 768 the first token
+// of prompts of 1K to 3K tokens came about 1 % earlier. One node: same output with 768, speed not measured.
+inline constexpr int min_rows_default(int inter_per_rank) noexcept { return inter_per_rank == kInterTp1 ? 4096 : 768; }
 inline constexpr int kMinRowsFloor   = 129; // smaller batches take the decode path
-inline int parse_min_rows(const char* raw) noexcept {
-    if (!raw || raw[0] == '\0') return kMinRowsDefault;
+inline constexpr int kMinRowsCeiling = 4096;
+inline int parse_min_rows(const char* raw, int inter_per_rank) noexcept {
+    if (!raw || raw[0] == '\0') return min_rows_default(inter_per_rank);
     char* end = nullptr;
     const long v = std::strtol(raw, &end, 10);
-    if (*end != '\0' || v <= 0) return kMinRowsDefault;
-    return static_cast<int>(std::clamp<long>(v, kMinRowsFloor, kMinRowsDefault));
+    if (*end != '\0' || v <= 0) return min_rows_default(inter_per_rank);
+    return static_cast<int>(std::clamp<long>(v, kMinRowsFloor, kMinRowsCeiling));
 }
-inline int env_min_rows() noexcept {
-    static const int v = parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"));
+inline int env_min_rows(int inter_per_rank) noexcept {
+    static const int v = parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"), inter_per_rank); // one width per process
     return v;
 }
 
