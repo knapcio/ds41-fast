@@ -443,8 +443,8 @@ std::vector<Row> table() {
          }},
         {"DS41_TP2_PREFILL_SEED_ROWS", "1", kValue, [] {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
-        {"DS41_TP2_IDLE_LOAD", "0", kOptIn, [] {
-             return n(static_cast<int>(ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), 1))); }},
+        {"DS41_TP2_IDLE_LOAD", "1", kOn, [] {
+             return n(ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), 1) == ds41::tp2_idle::kPerLayer ? 1 : 0); }},
         {"DS41_TP2_HOLD_MIB", "1024", kValue, {}, "include/ds41_tp4_runtime.hpp", "inline constexpr uint32_t kDefaultHoldMiB               = 1024u;"},
         {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 8
          "inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;"},

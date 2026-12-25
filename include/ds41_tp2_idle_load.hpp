@@ -26,8 +26,8 @@ inline constexpr uint32_t kWorstTimes = 3u;    // only the kWorstTimes * per_lay
 inline constexpr uint32_t kPauseMs    = 1000u; // without any pass before the first read
 inline constexpr int      kMaxRows    = 1024;  // a longer prompt uses nearly all experts and says nothing about short ones
 
-// 0 off, 1 on with kPerLayer, 2 to kLimit sets the number. One node only: two would have to decide alike.
-inline constexpr uint32_t kPerLayerDefault = 0u;
+// 0 off, 1 on with kPerLayer (default), 2 to kLimit sets the number. One node only: two would have to decide alike.
+inline constexpr uint32_t kPerLayerDefault = kPerLayer;
 
 inline uint32_t parse_per_layer(const char* v, int world_size) noexcept {
     if (world_size != 1) return 0u;
