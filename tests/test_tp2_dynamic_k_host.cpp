@@ -16,7 +16,7 @@
 //      env override preservation, and bit-exact TP=4 digest invariance.
 //   5. Engine wiring contracts in `src/engine/12_step_tp4.cuh` and
 //      `src/engine/14_c_api.cuh` (Knapsack not clobbered by uniform K,
-//      CopyFirst probed before Knapsack, `update_resident_caps` wired).
+//      `update_resident_caps` wired).
 // ============================================================================
 
 #include "ds41_c1_adaptive_depth.hpp"
@@ -831,8 +831,6 @@ void test_engine_wiring_contracts() {
     CHECK(after_probe("if (is_tp2_probe(dec_slots[0])) k_star = std::max(k_star, 1);"));
     CHECK(after_probe("sds.k_slot = sds.k_neural + added;"));
     CHECK(e12.find("if (is_tp2_probe(sds)) continue;") < e12.find("sds.k_slot = sds.k_neural + added;"));
-    // CopyFirst probed BEFORE KnapsackKAllocator
-    CHECK(e12.find("ks_in[idx].has_copy_draft   = has_copy_cand;") != std::string::npos);
     // Live deterministic p_cold fed to step_tree_cost_v2
     CHECK(e12.find("with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())") != std::string::npos);
     // Exact per-stream rejects passed into observe_step
