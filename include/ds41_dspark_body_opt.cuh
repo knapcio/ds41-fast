@@ -30,6 +30,7 @@
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_dspark_diet_cuda.cuh"
+#include "ds41_dspark_expert_wait.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -3975,7 +3976,8 @@ inline cudaError_t launch_dspark_moe_sublayer_fast(
     cudaEvent_t ev_in_ready = nullptr,
     cudaEvent_t ev_shared_done = nullptr,
     ds41::dspark_diet_p20a::DsparkMxfp4SharedBundle sh_fp4 = {},
-    DsparkW2DirectMrSink w2_dmr = {}
+    DsparkW2DirectMrSink w2_dmr = {},
+    const ds41::dspark_expert_cache::DsparkExpertWait& expert_wait = {}
 ) {
     // 1. Fork before routing. Shared reads the already quantized input and
     // uses private scratch. Only routed W2 needs the result.
@@ -4022,6 +4024,8 @@ inline cudaError_t launch_dspark_moe_sublayer_fast(
             d_raw_scores, d_router_eids, d_router_rw,
             d_active_exp, d_expert_offs, d_expert_rows, d_pair_rw, d_tok_to_pairs,
             d_pair_slot, d_num_active, d_work_ctr, M, E_mtp, H, stream)) != cudaSuccess) return lerr;
+    if ((lerr = ds41::dspark_expert_cache::launch_dspark_expert_wait(
+            expert_wait, d_active_exp, d_num_active, /*pdl=*/false, stream)) != cudaSuccess) return lerr;
 
     // 3. Fast Routed W1+W3+SwiGLU+Quant (`ds41_decode_moe_opt`, 250+ GB/s!)
     launch_dspark_moe_w1w3(
@@ -4069,7 +4073,8 @@ inline cudaError_t launch_dspark_moe_m3_pdl(
     int M, int E_mtp, int I_rank, int H, int sm_count,
     bool use_pdl,
     cudaStream_t stream,
-    DsparkW2DirectMrSink w2_dmr = {}
+    DsparkW2DirectMrSink w2_dmr = {},
+    const ds41::dspark_expert_cache::DsparkExpertWait& expert_wait = {}
 ) {
     if (M <= 0 || M > ds41::dspark_moe_m3::kDsparkM3ExtMaxM ||
         E_mtp <= 0 || (E_mtp & 7) != 0 || H <= 0 ||
@@ -4098,6 +4103,9 @@ inline cudaError_t launch_dspark_moe_m3_pdl(
             d_router_eids, d_router_rw,
             d_active_exp, d_expert_offs, d_expert_rows, d_pair_rw, d_tok_to_pairs,
             d_pair_slot, d_num_active, d_work_ctr, M, E_mtp);
+        if (err != cudaSuccess) return err;
+
+        err = ds41::dspark_expert_cache::launch_dspark_expert_wait(expert_wait, d_active_exp, d_num_active, PDL, stream);
         if (err != cudaSuccess) return err;
 
         err = ds41::decode_fused::detail::launch_pdl_kernel<PDL>(
