@@ -2588,7 +2588,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     ds41::tp2_budget::CapProfile cap_profile{};
     if (!ds41::tp2_budget::parse_cap_profile(env_cap_profile, cap_profile)) {
         if (err_out) {
-            *err_out = std::string("DS41_TP2_CAP_PROFILE must be entropy or tail, got '") + env_cap_profile + "'";
+            *err_out = std::string("DS41_TP2_CAP_PROFILE must be entropy, routed or tail, got '") + env_cap_profile + "'";
         }
         return false;
     }
