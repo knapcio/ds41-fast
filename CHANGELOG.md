@@ -4,7 +4,7 @@
 
 Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The model is larger than the memory of one or two Sparks, so the most used routed experts stay in RAM and the engine reads the others from the local SSD when a layer needs them. The weights are the original ones. Two Sparks need one QSFP cable and no switch, one Spark needs no network. Setup, settings and limits: [TP=1](docs/tp1.md), [TP=2](docs/tp2.md).
 
-**Upgrading from v0.18.0:** packs for three and four Sparks stay valid. One and two Sparks each need their own pack (`--world-size 1` or `2`). Startup protocol revision is now **22**: update `ds41-serve` and `libds41_fast.so` together on all nodes.
+**Upgrading from v0.18.x:** packs for three and four Sparks stay valid. One and two Sparks each need their own pack (`--world-size 1` or `2`). The startup protocol revision goes from 21 to **22**: update `ds41-serve` and `libds41_fast.so` together on all nodes.
 
 ### Verified TP=1 Results (one NVIDIA DGX Spark, built-in defaults, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, GLP off)
 
@@ -38,7 +38,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
   - **Compact experts:** packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two, in RAM and on the SSD. The packer writes this form. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{tp1.start.experts_avg}} of the 384 experts per layer on one Spark and {{tp2.start.experts_avg}} on two. Same output bits.
-  - **Experts in the prefill workspace (`DS41_TP2_WS_LOAN=1`):** the buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 261 on one Spark and 375 per Spark on two, with no more memory. A pass with 640 or more new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
+  - **Experts in the prefill workspace (`DS41_TP2_WS_LOAN=1`):** the buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 261 on one Spark and 389 per Spark on two, with no more memory. A pass with more than 640 new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
   - **Which expert leaves RAM (one and two Sparks, `DS41_TP2_EVICTION=corouted`):** while the server runs, it learns which experts are used together and keeps those that go with the present text. `lfu` removes the expert used least of late. On two Sparks at 2,200&nbsp;MHz (temperature 0, five prompts of each kind, 300 generated tokens each) `corouted` decoded prose at 48.9 instead of 48.5&nbsp;tok/s, code at 61.8 instead of 61.0, and structured text at the same speed. The table below has one Spark.
   - **Early copies (one Spark, `DS41_TP2_EARLY_PROMOTE=1`):** the first two weight matrices of a missing expert are copied to their place in RAM while the GPU still waits for the third.
   - **Read-ahead for the next layer:** one Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`) and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there.
@@ -85,13 +85,20 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
   A short last chunk of up to 2,541 tokens goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
 
-- **One pass of the matrix kernels for several chunks (one Spark, `DS41_PREFILL_JOIN_CHUNKS=1`, on):** chunks that share their reads now also share the matrix kernels, so the GPU reads the weights of an expert once and not once per chunk. Same output bits. Whole requests with ordinary text on one Spark at 2,200&nbsp;MHz, "off" measured before and after "on":
+- **One pass of the matrix kernels for several chunks (one Spark, `DS41_PREFILL_JOIN_CHUNKS=1`, on):** chunks that share their reads now also share the matrix kernels, so the GPU reads the weights of an expert once and not once per chunk. Same output bits. Whole requests with ordinary text on one Spark at 2,200&nbsp;MHz, "off" measured before and after "on", both without the next setting:
 
   | Prompt | Off | On |
   | :--- | ---: | ---: |
   | 34,956 tokens | 17.8&nbsp;s | 16.6&nbsp;s |
   | 69,266 tokens | 31.8&nbsp;s | 29.9&nbsp;s |
   | 123,898 tokens | 45.3&nbsp;s | 41.7&nbsp;s |
+
+- **Experts from the SSD copied to GPU memory (one Spark, `DS41_PREFILL_COPY_COLD=1`, on):** the GPU cannot cache the memory that the drive fills. When several chunks go through the model together, up to 16 experts at a time that many of their tokens use are therefore copied to GPU memory first. The places are borrowed from the experts of decoding for that time, so it needs no more memory. Same output bits. No copies are made while an answer is running, and two to four Sparks ignore the setting. Time to the first token of ordinary text on one Spark at 2,200&nbsp;MHz, two cold prompts after each start:
+
+  | Prompt | Off | On |
+  | :--- | ---: | ---: |
+  | 65,274 tokens | 26.4 and 23.7&nbsp;s | 21.0 and 20.4&nbsp;s |
+  | 130,810 tokens | 43.6 and 40.2&nbsp;s | 36.4 and 36.4&nbsp;s |
 
 - **No reuse of a cached prefix that costs time (one Spark, `DS41_PREFIX_PASS_COST=1`, on):** the first chunk behind a cached prefix cannot share its reads with other chunks. So a small reuse could take longer than a cold prefill: 16.9 instead of 13.4&nbsp;s for 20.9K tokens with 13.8K of them cached, and 46 instead of 14.6&nbsp;s for four prompts of 6K tokens at once (one Spark, 2,200&nbsp;MHz, without this setting). The engine now compares both, and computes the whole prompt if the reuse saves less than about a second. The usage then reports 0 cached tokens. Same output bits.
 
@@ -117,6 +124,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Code | 50.9&nbsp;tok/s | 56.3&nbsp;tok/s | 16.9&nbsp;tok/s | 17.4&nbsp;tok/s |
   | Structured text | 75.5&nbsp;tok/s | 84.5&nbsp;tok/s | 30.6&nbsp;tok/s | 31.9&nbsp;tok/s |
 
+- **More chats at once (two Sparks, `DS41_TP2_PREFILL_BANK_SLOTS=48`):** while no prompt is read, decoding uses the places of the two prefill banks for missing experts. With 48 places per bank, a step of up to 39 rows stays on the fast path, with 8 only one of up to 13. On two Sparks at 2,200&nbsp;MHz, one start per setting, 8 chats together went from 129.9 to 152.9&nbsp;tok/s and 16 chats from 154.7 to 193.4&nbsp;tok/s. One to four chats changed little. The 720&nbsp;MiB per Spark come out of the memory for experts, and the first token of a prompt of 2K to 8K tokens comes about 40&nbsp;ms later. With a number in `DS41_TP2_AVG_CAP`, or with less than 48&nbsp;GiB free on one of the Sparks, the default is 8. Same output bits.
 - **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), and unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake. On two Sparks a single request with a temperature above 0 can draft up to eight tokens when its drafts hold (`DS41_TP2_C1_PLANNER_DEPTH=1`). Compared with five, that measured 0.5 to 2% faster for prose and code and 7 to 9% faster for structured text, with the same output. At temperature 0 structured text was 17% slower with it, so the limit stays at five there. On one Spark it made no difference and is off. With one active request, the engine can also drop the last drafts in the middle of a pass when the experts they need cost too many reads ("cold shield", `DS41_TP2_COLD_SHIELD=1`). The output stays the same. This is opt-in, because it did not make decoding faster.
 - **Longer copies (two Sparks, `DS41_C1_PLD_MAX_K=8`):** an answer that copies a long passage of the conversation takes up to eight tokens per step from it instead of five, as long as every token of the last copy held. This is for copied text only. One request, temperature 0: a source file with one name changed 88.5 → 102.7&nbsp;tok/s, a text quoted word for word 65.1 → 66.7&nbsp;tok/s, a list as JSON records unchanged (101.1 → 100.5&nbsp;tok/s). At temperature 1: 88.0 → 100.1, 67.5 → 70.2 and 107.3 → 107.2&nbsp;tok/s. Two runs each. The output is the same. On one Spark the file gained 4% and the JSON records lost 2%, so it is off there.
 - **More memory for experts (one and two Sparks):**
