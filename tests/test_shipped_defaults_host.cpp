@@ -245,9 +245,12 @@ std::vector<Row> table() {
         {"DS41_H16_HOIST_SHARED_W2_A", "0", kOptIn, [] { return b(ds41::prefill_p16b::env_h16_hoist_shared_w2_a()); }},
         {"DS41_W2_ONE_FENCE", "1", kOn, [] { return b(ds41::prefill_p24a::env_w2_one_fence()); }},
         {"DS41_PREFILL_MHC_PIPE", "1", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh", "parse_p21b_flag(std::getenv(\"DS41_PREFILL_MHC_PIPE\"), true)"},
-        {"DS41_PREFILL_DENSE_PERSIST", "0", kOptIn, [] {
+        {"DS41_PREFILL_MHC_W1", "15", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh",
+            "kMhcW1Default = kMhcW1P21b | kMhcW1Frame | kMhcW1OnePass | kMhcW1AttnBf16;"}, // the sum of all bits, one node
+        {"DS41_PREFILL_DENSE_PERSIST", "60", kOn, [] {
+            // On at one node only.
             const auto stages = [](int world) { return ds41::prefill_dense_p::parse_stages(std::getenv("DS41_PREFILL_DENSE_PERSIST"), world); };
-            return n(stages(1) | stages(2) | stages(3) | stages(4)); }},
+            return (stages(2) | stages(3) | stages(4)) == 0 ? n(stages(1)) : std::string("other"); }},
         {"DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS", "2", kOn, [] {
             // 0 at one node.
             const auto reserve = [](int world) { return ds41::prefill_dense_p::parse_reserve_sms(std::getenv("DS41_PREFILL_DENSE_PERSIST_RESERVE_SMS"), world); };

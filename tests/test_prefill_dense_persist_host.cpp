@@ -14,9 +14,10 @@ namespace tp = ds41::tp;
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 
 int main() {
-    // Off unless asked for. An unknown value keeps the default.
+    // On with one rank, else off unless asked for. An unknown value keeps the default.
     for (int world = 1; world <= 4; ++world) {
-        for (const char* v : {static_cast<const char*>(nullptr), "", "on", "-1", "64", "100", "4x", "1 "}) REQUIRE(pd::parse_stages(v, world) == 0);
+        const int unset = world == 1 ? 60 : 0;
+        for (const char* v : {static_cast<const char*>(nullptr), "", "on", "-1", "64", "100", "4x", "1 "}) REQUIRE(pd::parse_stages(v, world) == unset);
         REQUIRE(pd::parse_stages("0", world) == 0);
         REQUIRE(pd::parse_stages("1", world) == pd::kAll && pd::parse_stages("63", world) == pd::kAll && pd::parse_stages("62", world) == pd::kAll);
         REQUIRE(pd::parse_stages("4", world) == pd::kWqb && pd::parse_stages("24", world) == (pd::kWoa | pd::kWob) && pd::parse_stages("60", world) == (pd::kAll & ~pd::kQkv));
@@ -45,7 +46,8 @@ int main() {
     // Startup log: silent when off, loud about a value it cannot use.
     REQUIRE(pd::startup_line(nullptr, "4", 48, 4).empty() && pd::startup_line("", nullptr, 48, 2).empty() && pd::startup_line("0", nullptr, 48, 1).empty());
     REQUIRE(pd::startup_line("60", nullptr, 48, 4).find("stages 60, at most 46 blocks on 48 SMs") != std::string::npos);
-    REQUIRE(pd::startup_line(nullptr, nullptr, 48, 1).empty());
+    REQUIRE(pd::startup_line(nullptr, nullptr, 48, 1).find("stages 60, at most 48 blocks on 48 SMs") != std::string::npos);
+    REQUIRE(pd::startup_line("on", nullptr, 48, 1).find("not a value it knows; persistent prefill projections on: stages 60") != std::string::npos);
     REQUIRE(pd::startup_line("60", nullptr, 48, 1).find("stages 60, at most 48 blocks on 48 SMs") != std::string::npos);
     REQUIRE(pd::startup_line("1", "0", 48, 4).find("stages 62, at most 48 blocks") != std::string::npos);
     REQUIRE(pd::startup_line("60", "9", 48, 4).find("using 2") != std::string::npos && pd::startup_line("60", "4", 48, 4).find("using") == std::string::npos);

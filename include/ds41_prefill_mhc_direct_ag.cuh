@@ -75,7 +75,7 @@ inline bool env_prefill_mhc_pipe() noexcept {
 //      one behind the next attention share a pass, and the attention input between them comes from h4 without a store;
 //   8  needs 1: the attention writes BF16. P21B would round its FP32 output before the first use.
 inline constexpr int kMhcW1P21b = 1, kMhcW1Frame = 2, kMhcW1OnePass = 4, kMhcW1AttnBf16 = 8;
-inline constexpr int kMhcW1Default = 0;
+inline constexpr int kMhcW1Default = kMhcW1P21b | kMhcW1Frame | kMhcW1OnePass | kMhcW1AttnBf16;
 inline constexpr int kMhcW1MinRows = 1024;
 
 inline constexpr int parse_mhc_w1(const char* v) noexcept {
