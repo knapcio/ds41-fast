@@ -779,6 +779,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     if (clamp_packed_batch_cap) {
         eff_pf_batch_cap = std::min(eff_pf_batch_cap, pf_batch_cap);
     }
+    eff_pf_batch_cap = ds41::decode_share::batch_rows(eff_pf_batch_cap, resident_decoders > 0 && passes_beside_answers(engine));
     const int eff_pf_slice_cap = tp2_packed_short_active
         ? tp2_packed_planner.effective_slice_cap(512)
         : 512;
