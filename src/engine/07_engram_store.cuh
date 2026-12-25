@@ -262,7 +262,16 @@ public:
                                         v2_hdr, static_cast<uint32_t>(lid), static_cast<uint32_t>(rank),
                                         static_cast<uint32_t>(world_size), rdr->file_size());
                                 if (!detected_v2 || v2_hdr.total_rows != default_rows[i]) return false;
-                                if ((world_size == 3 || world_size == 2) && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) return false;
+                                // A rank sees only its own map. With another one, a row could have two owners or none.
+                                if (world_size > 1 && !ds41::engram::balanced_owner_map_is_mod(v2_hdr)) {
+                                    std::fprintf(stderr,
+                                        "[ds41_engine] rank=%d FATAL: balanced Engram table %s does not give head h to rank h %% %d. Make the tables of "
+                                        "all ranks again: python3 pack/export_aux_tables_1214.py --model-dir <model> --world-size %d --out-dir <pack> "
+                                        "--split-engram, then python3 scripts/rebalance_engram_shards.py --input-dir <pack> --in-place --world-size %d "
+                                        "--verify\n",
+                                        rank, cand_path.c_str(), world_size, world_size, world_size);
+                                    return false;
+                                }
                             }
                         } else {
                             return false;
