@@ -21,7 +21,7 @@ struct Ds41Tp4Runtime::Tp1LmBind {
     Tp1LmFrame      own;
     float*          own_sub_out;
 
-    Tp1LmBind(Ds41Tp4Runtime& r, const Tp1LmFrame& f) noexcept : rt(r), own_sub_out(r.d_sub_out_) {
+    Tp1LmBind(Ds41Tp4Runtime& r, Tp1LmFrame f) noexcept : rt(r), own_sub_out(r.d_sub_out_) {
         own.h4_b      = r.d_h4_b_;
         own.moe_out   = r.d_shared_out_;
         own.topk      = r.d_comp_topk_;
@@ -32,6 +32,10 @@ struct Ds41Tp4Runtime::Tp1LmBind {
         own.hc_comb   = r.d_hc_comb_;
         own.slot_ids  = r.d_slot_ids_;
         own.positions = r.d_positions_;
+        if (r.tp1_lm_one_pass_) { // the frame still has the coefficients of the experts
+            f.hc_post = own.hc_post;
+            f.hc_comb = own.hc_comb;
+        }
         set(f);
     }
     ~Tp1LmBind() {
@@ -61,6 +65,19 @@ bool Ds41Tp4Runtime::tp1_lm_has_shared(int layer) const noexcept {
     return !weights_->layer(layer).shared_replicated || weights_->rank() == 0;
 }
 
+// One pass over h4 per layer. Engram writes to h4 in front of its layers and layer 0 has no experts before it.
+bool Ds41Tp4Runtime::tp1_lm_one_pass(int layer, int rows) const noexcept {
+    namespace p21b = ds41::prefill_p21b;
+    if (layer < 1 || layer >= kNumEncoderLayers || is_engram_layer(layer) || !mhc_w1(p21b::kMhcW1P21b, rows) ||
+        !mhc_w1(p21b::kMhcW1OnePass, rows) || !mhc_onthefly_fp32_) {
+        return false;
+    }
+    const LayerWeights& w = weights_->layer(layer);
+    const auto fp32 = [](const DenseTensorView& t) { return t.valid() && t.dtype == ds41::pack::DTYPE_F32; };
+    return fp32(w.hc_attn_fn) && fp32(w.hc_ffn_fn) && w.attn_norm.dtype == ds41::pack::DTYPE_BF16 &&
+           w.ffn_norm.dtype == ds41::pack::DTYPE_BF16;
+}
+
 // Called by run_nvme_offload_moe_routed() behind the shared expert. d_act_fp8_ is scratch of the next attention.
 bool Ds41Tp4Runtime::tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const uint8_t* d_act_scale, int M,
                                               bool run_shared, std::string* err_out) {
@@ -68,6 +85,7 @@ bool Ds41Tp4Runtime::tp1_lm_keep_expert_input(const uint8_t* d_act_fp8, const ui
         if (err_out) *err_out = "layer-major prefill: another rank has the shared expert than expected";
         return false;
     }
+    if (d_act_fp8 == tp1_lm_frame_->act_fp8 && d_act_scale == tp1_lm_frame_->act_scale) return true; // kMhcW1Frame
     const size_t bytes = static_cast<size_t>(M) * kHiddenSize;
     return check_cuda(cudaMemcpyAsync(tp1_lm_frame_->act_fp8, d_act_fp8, bytes, cudaMemcpyDeviceToDevice, stream_),
                       "tp1 layer-major act_fp8", err_out) &&
@@ -290,14 +308,20 @@ struct Ds41Tp4Runtime::Tp1LmOps {
         const bool fused = layer != kNumEncoderLayers - 1 && !is_engram_layer(layer + 1) &&
                            next_lw.hc_attn_fn.dtype == ds41::pack::DTYPE_F32 &&
                            next_lw.attn_norm.dtype == ds41::pack::DTYPE_BF16;
+        // DS41_PREFILL_MHC_W1. In one pass the update of h4 waits for the output of the next attention, whose own
+        // coefficients then must not take the place of those of the experts.
+        const bool p21b     = fused && rt.mhc_w1(ds41::prefill_p21b::kMhcW1P21b, M);
+        const bool one_pass = p21b && rt.tp1_lm_one_pass(layer + 1, M);
         const FfnToNextRows v{
             f.h4_b + at * kHcMult * H, f.hc_post + at * kHcMult, f.hc_comb + at * 16u, f.pre_mix + at * kHcMult,
-            rt.d_h4_a_ + at * kHcMult * H, rt.d_hc_mixes_ + at * 24u, rt.d_x_norm_ + at * H, rt.d_mhc_rsqrt_ + at,
-            rt.d_act_fp8_ + at * H, rt.d_act_scale_ + at * (H / 32), n, split() ? rt.sp_stride(M) : M};
+            one_pass ? nullptr : rt.d_h4_a_ + at * kHcMult * H, rt.d_hc_mixes_ + at * 24u, rt.d_x_norm_ + at * H, rt.d_mhc_rsqrt_ + at,
+            rt.d_act_fp8_ + at * H, rt.d_act_scale_ + at * (H / 32), n, split() ? rt.sp_stride(M) : M,
+            p21b ? rt.d_pre_mix_b_ : nullptr, one_pass ? rt.d_hc_post_ : f.hc_post, one_pass ? rt.d_hc_comb_ : f.hc_comb};
+        bool sinkhorn = false;
         const auto launch = [&](const auto* d_sub) {
             constexpr bool kSp = std::is_same<decltype(d_sub), const __nv_bfloat16*>::value;
             if (fused) {
-                rt.launch_ffn_to_next(layer, next_lw, d_sub, v);
+                sinkhorn = rt.launch_ffn_to_next(layer, next_lw, d_sub, v);
             } else if (n > 0) {
                 rt_mhc_post_update_kernel<kSp><<<dim3((H / 8 + 255) / 256, n), 256, 0, rt.stream_>>>(
                     v.h4_b, d_sub, v.post, v.comb, v.h4_out, n, H);
@@ -308,12 +332,17 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             launch(static_cast<const __nv_bfloat16*>(rt.d_sub_out_bf16_));
         } else {
             launch(static_cast<const float*>(f.moe_out));
-            if (fused && env_prefill_discard_l2()) {
+            if (one_pass && !sinkhorn) {
+                if (err_out) *err_out = "layer-major prefill: h4 was not updated";
+                return false;
+            }
+            if (fused && !one_pass && env_prefill_discard_l2()) {
                 ds41::prefill_p15o::launch_p15o_discard_l2_range(
                     f.moe_out, static_cast<size_t>(M) * H * sizeof(float), rt.stream_);
             }
         }
         carry = fused ? Carry::fully_precomputed() : Carry::none();
+        carry.attn_mhc_sinkhorn_done = sinkhorn;
         // Layer 20 reads the pre-mix from the buffer of the runtime. The frame may be gone by then.
         return check_cuda(cudaGetLastError(), "tp1 layer-major ffn", err_out) &&
                (layer != kNumEncoderLayers - 1 ||
@@ -333,6 +362,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             Ds41Tp4Runtime& rt;
             ~Scope() {
                 rt.tp1_lm_frame_             = nullptr;
+                rt.tp1_lm_one_pass_          = false;
                 rt.inline_win_p0_            = -1;
                 rt.topk_phys_resolved_src_   = -1;
                 rt.cqsp64_phys_resolved_src_ = -1;
@@ -340,6 +370,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
                 rt.p15k_phys_resolved_src_   = -1;
             }
         } scope{rt};
+        rt.tp1_lm_one_pass_ = rt.tp1_lm_one_pass(layer, M);
         Tp1LmBind bind(rt, f);
         rt.tp1_lm_frame_  = &f;
         rt.tp1_lm_layer_  = layer;

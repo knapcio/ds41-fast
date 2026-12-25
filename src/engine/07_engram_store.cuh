@@ -87,7 +87,7 @@ bool parse_safetensors_tensor_offsets(
 
 // Pass 18B: 0-ULP GPU 264B MXFP8+UE8M0 -> BF16 Engram Dequant Kernel (GB10 silicon-proven:
 // the same bits as the CPU's `dequant_lut_` for the 255 finite scales. For scale 255, a NaN by definition, the CPU
-// gives 0 and this gives a NaN; nobody has checked whether the released tables have that scale).
+// gives 0 and this gives a NaN. The released tables hold no such scale, only 116 to 123).
 // Eliminates synchronous CPU dequant inside `on_rx` between RoCE XOR phases, cuts H2D bytes
 // by 1.94x (264B vs 512B/row), and cuts pinned host RAM by 1.94x!
 __device__ __forceinline__ float dev_engram_ue8m0_to_float(uint8_t e) {
