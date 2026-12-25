@@ -159,7 +159,7 @@ static void test_geom_smem_and_routing() {
 
     // Kernel instantiation predicates include 2304 while existing policy predicates remain strict.
     CHECK(w2::p13c_kernel_width(2304) && w2::lpt_kernel_width(2304) && w2::dspark_kernel_width(2304));
-    CHECK(!w2::p13c_width(2304) && !w2::lpt_width(2304));
+    CHECK(!w2::p13c_width(2304) && !w2::lpt_width(2304) && w2::dspark_width(2304));
     CHECK(pf::has_tile_kernel_inst(2304) && pf::tile_kernel_world(2304) == 1);
     int dispatched_w = 0;
     pf::with_tile_width_all(2304, [&](auto w) { dispatched_w = decltype(w)::value; });
