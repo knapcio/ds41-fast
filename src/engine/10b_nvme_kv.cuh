@@ -934,7 +934,18 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
             }
             return reset_slot_local_fenced_locked(engine, c.slot);
         });
-    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed) {
+    // One more vote after a failed restore. Rank 0 cannot see the reader of another rank, and each new attempt with a dead
+    // one would cost a good record.
+    bool readers_ok = true, reader_vote_ok = true;
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kRolledBack) { // the same on every rank
+        reader_vote_ok = engine->tp4_runtime.vote_all_ranks(engine->nvme_kv && !engine->nvme_kv->reader.dead(), &readers_ok);
+    }
+    if (reader_vote_ok && !readers_ok && engine->nvme_kv && !engine->nvme_kv->restores_off) {
+        engine->nvme_kv->restores_off = true;
+        std::fprintf(stderr, "[ds41_engine] rank=%u nvme_kv WARNING: a rank cannot read its stored conversations any more: no restores until the next start\n",
+                     engine->cfg.rank);
+    }
+    if (outcome == ds41::prefix_resume::ResumeAdmission::kFatal || stream_sync_failed || !reader_vote_ok) {
         if (stream_sync_failed && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
             engine->tp4_runtime.mark_teardown_quarantined();
         }
@@ -959,7 +970,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
                                          uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
-    if (t.reader.dead() || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
+    if (t.reader.dead() || t.restores_off || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
     if (!nvme_kv_expire_locked(engine)) return false; // an expired record is never a candidate
     nvme_kv_sync_index(t);
     if (t.index.size() == 0u) return true;

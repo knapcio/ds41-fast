@@ -29,6 +29,8 @@
 //   right after W1/W3, so the caller makes the comm stream wait for the end of
 //   the pass and no high-priority kernel is ever queued behind it.
 //
+//   DS41_TP2_PREFILL_PIPE runs it on the expert waves of one and two nodes (SLOTS below).
+//
 //   InterWidth is the expert width of a rank: 576 (three N panels per M tile),
 //   768 (four), or 1152 (six). Only the panel count and the output strides depend on it.
 //
@@ -117,6 +119,7 @@ struct PipeJob {
 inline constexpr int kPipeKeepW = 1;   // weights stay in L2 for sibling tiles
 inline constexpr int kPipeKeepX = 2;   // activations stay in L2 for the next N panel
 inline constexpr int kPipeFirst = 4;   // first tile of its expert
+inline constexpr int kPipePacked = 8;  // SLOTS: the scale rows of the slot are packed
 
 struct alignas(128) SmemW1W3Pipe {
     struct Stage {
@@ -135,7 +138,12 @@ struct alignas(128) SmemW1W3Pipe {
     float    rw[2][96];
     PipeJob  job[2];
 };
-static_assert(sizeof(SmemW1W3Pipe) <= 99 * 1024, "exceeds GB10 shared memory");
+struct SmemW1W3PipeSlots : SmemW1W3Pipe {
+    uint8_t  run_base[kPipeRunRing][384]; // raw slots: base of the codes of each run, W1 then W3 rows
+};
+static_assert(sizeof(SmemW1W3PipeSlots) <= 99 * 1024, "exceeds GB10 shared memory");
+template <bool SLOTS>
+using PipeSmem = std::conditional_t<SLOTS, SmemW1W3PipeSlots, SmemW1W3Pipe>;
 
 namespace detail {
 
@@ -171,6 +179,30 @@ __device__ __forceinline__ uint32_t pipe_scale(uint32_t src, uint32_t word, int 
     return (src >> 24) * 0x0101u + ((v & 3u) | ((v & 0xCu) << 6));
 }
 
+// Raw slots: base of a run whose scales are not in its codes, if the code word is not 0. Codes above base 0xFF are always 0.
+inline constexpr uint32_t kPipeNoCodes = 0xFFu;
+
+// 16 raw scales as two-bit codes above their minimum, as in a packed row. kPipeNoCodes if they span more than 3.
+__device__ __forceinline__ uint32_t pipe_pack_run(const uint4& v, uint32_t& base) {
+    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    uint32_t lo = 255u, hi = 0u, code = 0u;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t x = (w[i >> 2] >> ((i & 3) * 8)) & 0xFFu;
+        lo = min(lo, x);
+        hi = max(hi, x);
+    }
+    base = kPipeNoCodes;
+    if (hi - lo > ds41::tp2::kPackedScaleMaxSpan) return 1u;
+    base = lo;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t d = w[i] - lo * 0x01010101u; // every byte >= lo: no borrow
+        code |= ((d | (d >> 6) | (d >> 12) | (d >> 18)) & 0xFFu) << (8 * i);
+    }
+    return code;
+}
+
 // Raw rows (span > 3, about one in 10^5): the two bytes themselves.
 __device__ __noinline__ uint32_t pipe_raw_scale(const uint8_t* blob, uint32_t src, int ks) {
     const uint8_t* p = blob + (src & 0xFFFFFu) + ks * 2;
@@ -179,7 +211,10 @@ __device__ __noinline__ uint32_t pipe_raw_scale(const uint8_t* blob, uint32_t sr
 
 } // namespace detail
 
-template <int InterWidth = 576>
+// SLOTS: one wave of the expert offload (W <= 2), as EXPERT_WAVE in the P24D kernels. The maps were rewritten in place.
+// w1_s_ptrs and w3_s_ptrs hold the tagged S1 and S3 tables of expert slots, the *_ptrs and *_o_ptrs are not used. The
+// activations are plain rows: FP8 behind ag4.ptr[0], UE8M0 behind x_scale.
+template <int InterWidth = 576, bool SLOTS = false>
 __global__ __launch_bounds__(kPipeThreads, 1)
 void rt_prefill_moe_w1w3_pipe_kernel(
     const CUtensorMap* __restrict__ w1_maps,        // per expert: box (32 B, 96), SWIZZLE_32B
@@ -199,7 +234,8 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     uint8_t* __restrict__ act_scale,
     const P24dWorkItem* __restrict__ work_items,
     const int32_t* __restrict__ d_num_work,
-    uint32_t* __restrict__ ticket
+    uint32_t* __restrict__ ticket,
+    const uint8_t* __restrict__ x_scale = nullptr
 ) {
     using namespace ds41::prefill_tma;
     constexpr int M_TILE = 96, N_TILE = 192, H = 5120, I_dim = InterWidth, NS = kPipeStages;
@@ -207,10 +243,18 @@ void rt_prefill_moe_w1w3_pipe_kernel(
     // The N panels of an M tile share its rows, so each panel prefetches its part of them.
     constexpr int NT = I_dim / N_TILE, kPfRows = M_TILE / NT;
     constexpr uint32_t kTxBytes = 2u * N_TILE * (kPipeK / 2);
+    constexpr auto kSlot = ds41::tp::make_offload_blob_offsets(I_dim);
+    if constexpr (SLOTS) {
+        constexpr auto kPackedSlot = ds41::tp::compact_slot_layout(I_dim);
+        static_assert(kPackedSlot.off_w1 == kSlot.off_w1 && kPackedSlot.off_w3 == kSlot.off_w3 &&
+                      kPackedSlot.off_s1 == kSlot.off_s1, "one distance from S1 to the weights in both forms");
+        static_assert(kSlot.off_s1 % 16 == 0 && kSlot.off_s3 % 16 == 0 && H / 32 % 16 == 0, "raw runs are read as uint4");
+        static_assert(kPackedSlot.off_w2 - kPackedSlot.off_s1 < (1u << 20) && I_dim * (H / 32) < (1 << 20), "20-bit offsets in src");
+    }
     const int tid = static_cast<int>(threadIdx.x);
 
     extern __shared__ __align__(128) uint8_t sm_raw[];
-    auto& sm = *reinterpret_cast<SmemW1W3Pipe*>(sm_raw);
+    auto& sm = *reinterpret_cast<PipeSmem<SLOTS>*>(sm_raw);
     if (tid == 0) {
         for (int s = 0; s < NS; ++s) {
             tma_mbar_init(&sm.full[s], 33u);   // 32 loader lanes + the TMA transaction
@@ -255,8 +299,14 @@ void rt_prefill_moe_w1w3_pipe_kernel(
                     e = __ldg(active_experts + ei);
                     j.blob[0] = detail::pipe_ldp(w1_s_ptrs + e);
                     j.blob[1] = detail::pipe_ldp(w3_s_ptrs + e);
-                    ds41::prefill_moe_tma::p18c_prefetch_tmap(w1_maps + e);
-                    ds41::prefill_moe_tma::p18c_prefetch_tmap(w3_maps + e);
+                    if constexpr (SLOTS) { // no prefetch: the loaders must acquire rewritten maps first
+                        if (ds41::tp2::slot_ref_is_compact(j.blob[0])) j.flags |= kPipePacked;
+                        j.blob[0] = ds41::tp2::slot_ref_address(j.blob[0]);
+                        j.blob[1] = ds41::tp2::slot_ref_address(j.blob[1]);
+                    } else {
+                        ds41::prefill_moe_tma::p18c_prefetch_tmap(w1_maps + e);
+                        ds41::prefill_moe_tma::p18c_prefetch_tmap(w3_maps + e);
+                    }
                 }
                 j.e = e;
             }
@@ -273,6 +323,18 @@ void rt_prefill_moe_w1w3_pipe_kernel(
                 for (int c = lane; c < 384; c += 32) {
                     const bool b3 = c >= N_TILE;
                     const uint8_t* blob = j.blob[b3];
+                    if constexpr (SLOTS) {
+                        const uint32_t row = n0 + (b3 ? c - N_TILE : c);
+                        if (j.flags & kPipePacked) {
+                            const auto r = ds41::tp2::open_packed_scale_row(blob, row, H / 32,
+                                                                            blob + ds41::tp2::s13_to_wide_rows(I_dim, !b3));
+                            const auto o = static_cast<uint32_t>(r.row - blob);
+                            sm.src[s][c] = r.mode == ds41::tp2::kScaleRowRaw ? o : (o + 2u) | (r.mode << 20) | (r.base << 24);
+                        } else {
+                            sm.src[s][c] = row * (H / 32);
+                        }
+                        continue;
+                    }
                     const uint32_t o = __ldg(detail::pipe_ldp((b3 ? w3_o_ptrs : w1_o_ptrs) + e) + n0 + (b3 ? c - N_TILE : c));
                     const uint32_t mode = __ldg(blob + o);
                     sm.src[s][c] = (o + (mode ? 2u : 1u)) | (mode << 20) | (static_cast<uint32_t>(__ldg(blob + o + 1)) << 24);
@@ -283,7 +345,7 @@ void rt_prefill_moe_w1w3_pipe_kernel(
             if (e < 0) return;
             const uint64_t ef = detail::p24d_evict_first_pol();
             const uint8_t* const x_pf = (kPfRows >= 32 || lane < kPfRows) ? sm.xptr[s][lane * NT + n0 / N_TILE] : nullptr;
-            const bool first = j.flags & kPipeFirst;
+            const bool first = j.flags & kPipeFirst, raw_slot = SLOTS && !(j.flags & kPipePacked);
             #pragma unroll 1
             for (int w = 0; w < kPipeRuns; ++w, ++runs) {
                 const uint32_t q = runs % kPipeRunRing, use = runs / kPipeRunRing;
@@ -296,8 +358,8 @@ void rt_prefill_moe_w1w3_pipe_kernel(
                 }
                 if (first) {
                     const size_t at = static_cast<size_t>(n0 + lane) * (H / 2) + w * 256;
-                    const uint8_t* w1 = detail::pipe_ldp(w1_ptrs + e) + at;
-                    const uint8_t* w3 = detail::pipe_ldp(w3_ptrs + e) + at;
+                    const uint8_t* w1 = (SLOTS ? j.blob[0] - kSlot.off_s1 + kSlot.off_w1 : detail::pipe_ldp(w1_ptrs + e)) + at;
+                    const uint8_t* w3 = (SLOTS ? j.blob[0] - kSlot.off_s1 + kSlot.off_w3 : detail::pipe_ldp(w3_ptrs + e)) + at;
                     #pragma unroll 1
                     for (int i = 0; i < 6; ++i) {
                         detail::pipe_prefetch(w1 + i * 32 * (H / 2)); detail::pipe_prefetch(w1 + i * 32 * (H / 2) + 128);
@@ -309,14 +371,32 @@ void rt_prefill_moe_w1w3_pipe_kernel(
                     const int r = lane + i * 32;
                     const uint8_t* const xp = sm.xptr[s][r];
                     if (xp) {
-                        ds41::prefill_moe_tma::p18c_cp_async_16b_pol(&sm.xsc[q][r], xp + H + w * 16, ef);
+                        const uint8_t* const xs = SLOTS ? x_scale + (xp - ag4.ptr[0]) / 32 : xp + H;
+                        ds41::prefill_moe_tma::p18c_cp_async_16b_pol(&sm.xsc[q][r], xs + w * 16, ef);
                     } else {
                         sm.xsc[q][r] = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
                     }
                 }
                 ds41::prefill_moe_tma::p18c_cp_async_commit();
+                if constexpr (SLOTS) if (raw_slot) {
+                    #pragma unroll 1
+                    for (int c0 = lane; c0 < 384; c0 += 96) {
+                        uint4 v[3];
+                        #pragma unroll
+                        for (int i = 0; i < 3; ++i) {
+                            const int c = c0 + i * 32;
+                            v[i] = __ldg(reinterpret_cast<const uint4*>(j.blob[c >= N_TILE] + sm.src[s][c]) + w);
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 3; ++i) {
+                            uint32_t base;
+                            sm.code[q][c0 + i * 32] = detail::pipe_pack_run(v[i], base);
+                            sm.run_base[q][c0 + i * 32] = static_cast<uint8_t>(base);
+                        }
+                    }
+                }
                 #pragma unroll 1
-                for (int c0 = lane; c0 < 384; c0 += 192) {
+                for (int c0 = raw_slot ? 384 : lane; c0 < 384; c0 += 192) {
                     const uint8_t* blob = j.blob[c0 >= N_TILE];
                     uint32_t lo[6], hi[6];
                     #pragma unroll
@@ -362,6 +442,12 @@ void rt_prefill_moe_w1w3_pipe_kernel(
                     tma_mbar_wait(&sm.job_full[jn & 1u], (jn >> 1) & 1u);
                     fresh = false;
                     drained = sm.job[jn & 1u].e < 0;
+                    if constexpr (SLOTS) {
+                        if (!drained && lane == 0) { // this lane issues the tensor copies
+                            detail::p24d_acquire_tmap(w1_maps + sm.job[jn & 1u].e);
+                            detail::p24d_acquire_tmap(w3_maps + sm.job[jn & 1u].e);
+                        }
+                    }
                 }
                 if (!drained) {
                     const uint32_t use = gi / NS;
@@ -404,8 +490,20 @@ void rt_prefill_moe_w1w3_pipe_kernel(
                     tma_mbar_wait(&sm.run_full[run % kPipeRunRing], (run / kPipeRunRing) & 1u);
                 }
                 const uint32_t* code = sm.code[run % kPipeRunRing];
+                const bool raw_slot = SLOTS && !(j.flags & kPipePacked);
+                if constexpr (SLOTS) if (raw_slot) {
+                    const uint8_t* const base = sm.run_base[run % kPipeRunRing];
+                    #pragma unroll 2
+                    for (int c = lane; c < N_TILE; c += 32) {
+                        const uint32_t b1 = base[c], b3 = base[N_TILE + c], w1 = code[c], w3 = code[N_TILE + c];
+                        uint32_t s1 = detail::pipe_scale(b1 << 24, w1, ks), s3 = detail::pipe_scale(b3 << 24, w3, ks);
+                        if (b1 == detail::kPipeNoCodes && w1 != 0u) s1 = detail::pipe_raw_scale(j.blob[0], sm.src[s][c], ks);
+                        if (b3 == detail::kPipeNoCodes && w3 != 0u) s3 = detail::pipe_raw_scale(j.blob[1], sm.src[s][N_TILE + c], ks);
+                        sm.sfb[st][c] = s1 | (s3 << 16);
+                    }
+                }
                 #pragma unroll 2
-                for (int c = lane; c < N_TILE; c += 32) {
+                for (int c = raw_slot ? N_TILE : lane; c < N_TILE; c += 32) {
                     const uint32_t c1 = sm.src[s][c], c3 = sm.src[s][N_TILE + c];
                     uint32_t s1 = detail::pipe_scale(c1, code[c], ks), s3 = detail::pipe_scale(c3, code[N_TILE + c], ks);
                     if (((c1 >> 20) & 3u) == 0u) s1 = detail::pipe_raw_scale(j.blob[0], c1, ks);
@@ -575,15 +673,21 @@ void rt_prefill_moe_w1w3_pipe_kernel(
 
 // The kernel of a width may only be launched after this returned cudaSuccess for that width.
 inline cudaError_t init_prefill_w1w3_pipe_kernel_attributes(int inter = 576) noexcept {
-    constexpr int bytes = static_cast<int>(sizeof(SmemW1W3Pipe));
     return ds41::prefill_moe::with_tile_width_all(inter, [&](auto w) {
-        return cudaFuncSetAttribute(rt_prefill_moe_w1w3_pipe_kernel<decltype(w)::value>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        constexpr int I = decltype(w)::value;
+        if constexpr (ds41::tp::has_compact_slots(I)) {
+            const cudaError_t e = cudaFuncSetAttribute(rt_prefill_moe_w1w3_pipe_kernel<I, true>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(PipeSmem<true>));
+            if (e != cudaSuccess) return e;
+        }
+        return cudaFuncSetAttribute(rt_prefill_moe_w1w3_pipe_kernel<I>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    sizeof(PipeSmem<false>));
     });
 }
 
 // Same queue, inputs and outputs as launch_prefill_moe_w1w3_p24d_4way with a
-// ready P43A queue of width I_rank. The caller has checked use_w1w3_pipe().
+// ready P43A queue of width I_rank. The caller has checked use_w1w3_pipe(). With `slots_x_scale`, the UE8M0 rows of the
+// activations, it runs one wave of expert slots (SLOTS).
 inline cudaError_t launch_prefill_moe_w1w3_pipe(
     const ds41::paired_32k::AgSplit4& ag4, const int32_t* expert_rows, const float* pair_rw,
     const int32_t* expert_offs, const int32_t* active_experts,
@@ -592,7 +696,7 @@ inline cudaError_t launch_prefill_moe_w1w3_pipe(
     const uint8_t* const* w1_s_ptrs, const uint32_t* const* w1_o_ptrs,
     const uint8_t* const* w3_s_ptrs, const uint32_t* const* w3_o_ptrs,
     const void* d_w1_pipe_tmaps, const void* d_w3_pipe_tmaps,
-    uint8_t* act_fp8, uint8_t* act_scale, int I_rank, int num_sms, cudaStream_t stream
+    uint8_t* act_fp8, uint8_t* act_scale, int I_rank, int num_sms, cudaStream_t stream, const uint8_t* slots_x_scale = nullptr
 ) noexcept {
     if (!ds41::prefill_moe::has_tile_kernel_inst(I_rank)) return cudaErrorInvalidValue;
     auto* items = static_cast<P24dWorkItem*>(d_work_items_buf);
@@ -600,10 +704,19 @@ inline cudaError_t launch_prefill_moe_w1w3_pipe(
     const cudaError_t err = cudaMemsetAsync(ticket, 0, sizeof(uint32_t), stream);
     if (err != cudaSuccess) return err;
     ds41::prefill_moe::with_tile_width_all(I_rank, [&](auto w) {
-        rt_prefill_moe_w1w3_pipe_kernel<decltype(w)::value><<<num_sms, kPipeThreads, sizeof(SmemW1W3Pipe), stream>>>(
-            static_cast<const CUtensorMap*>(d_w1_pipe_tmaps), static_cast<const CUtensorMap*>(d_w3_pipe_tmaps),
-            ag4, expert_rows, pair_rw, expert_offs, active_experts,
-            w1_ptrs, w3_ptrs, w1_s_ptrs, w1_o_ptrs, w3_s_ptrs, w3_o_ptrs, act_fp8, act_scale, items, d_num_work, ticket);
+        constexpr int I = decltype(w)::value;
+        const auto launch = [&](auto slots) {
+            constexpr bool S = decltype(slots)::value;
+            rt_prefill_moe_w1w3_pipe_kernel<I, S><<<num_sms, kPipeThreads, sizeof(PipeSmem<S>), stream>>>(
+                static_cast<const CUtensorMap*>(d_w1_pipe_tmaps), static_cast<const CUtensorMap*>(d_w3_pipe_tmaps),
+                ag4, expert_rows, pair_rw, expert_offs, active_experts,
+                w1_ptrs, w3_ptrs, w1_s_ptrs, w1_o_ptrs, w3_s_ptrs, w3_o_ptrs, act_fp8, act_scale, items, d_num_work, ticket,
+                slots_x_scale);
+        };
+        if constexpr (ds41::tp::has_compact_slots(I)) {
+            if (slots_x_scale) return launch(std::true_type{});
+        }
+        launch(std::false_type{});
     });
     return cudaGetLastError();
 }

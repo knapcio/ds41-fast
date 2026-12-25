@@ -62,6 +62,8 @@ public:
     struct Stats {
         uint64_t read = 0ULL, guessed = 0ULL, guess_used = 0ULL, dropped = 0ULL, evicted = 0ULL;
         uint64_t wait_ns = 0ULL; // the sweep waited with an idle GPU
+        uint64_t busy_ns = 0ULL; // reads were on the drive
+        uint64_t full_ns = 0ULL; // none were, because every slot was taken
     };
 
     static constexpr uint32_t kMinSlots = 4u;
@@ -112,6 +114,7 @@ public:
         set_busy_locked(false);
         engine_ = nullptr;
         slots_.clear();
+        failed_ = false; // the next init() of the runtime may leave the stream off
     }
 
     bool ready() const noexcept { return engine_ != nullptr; }
@@ -127,6 +130,7 @@ public:
     void begin_layer(int layer, const std::vector<uint16_t>& needed) {
         std::lock_guard<std::mutex> lk(mu_);
         layer_ = layer;
+        if (cfg_.arbiter) cfg_.arbiter->set_prefill_layer(layer);
         needed_ = needed;
         for (size_t i = 0u; i < slots_.size(); ++i) {
             State& s = slots_[i];
@@ -283,6 +287,32 @@ public:
         }
     }
 
+    // Empties every slot and takes back a failed read, for reads that no request asked for (DS41_TP2_IDLE_LOAD). The
+    // caller has waited for the GPU. Waits for the reads that are still open. False if they do not come back or the ring
+    // is faulted: the drive may still write into the slots, and the stream stays failed.
+    bool reset() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!engine_) return true;
+        while (in_flight_ > 0u) {
+            results_.clear();
+            if (!engine_->collect_read_ahead(results_, /*wait=*/true) || results_.empty()) break;
+            in_flight_ -= std::min(in_flight_, static_cast<uint32_t>(results_.size()));
+        }
+        if (in_flight_ > 0u || engine_->is_faulted()) {
+            failed_ = true;
+            return false;
+        }
+        queue_.clear();
+        needed_.clear();
+        next_ = certain_ = 0u;
+        cur_ = layer_ = -1;
+        slots_.assign(slots_.size(), State{});
+        done_ = launched_;
+        failed_ = fail_next_ = false;
+        set_busy_locked(false);
+        return true;
+    }
+
     // Test hook: the next request that lands counts as failed.
     void fail_next_read() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -370,6 +400,14 @@ private:
 
     void wake_locked() { work_.notify_one(); }
     void set_busy_locked(bool busy) noexcept {
+        if (busy != drive_busy_) {
+            const uint64_t now = steady_now_ns();
+            if (since_ns_ != 0ULL && drive_busy_) stats_.busy_ns += now - since_ns_;
+            if (since_ns_ != 0ULL && !drive_busy_ && idle_full_) stats_.full_ns += now - since_ns_;
+            since_ns_   = now;
+            drive_busy_ = busy;
+            idle_full_  = !busy && next_ < queue_.size();
+        }
         if (busy == arbiter_busy_ || !cfg_.arbiter) return;
         arbiter_busy_ = busy;
         if (busy) cfg_.arbiter->enter_prefill();
@@ -512,8 +550,10 @@ private:
     int                       layer_ = -1;
     uint32_t                  in_flight_ = 0u;
     uint64_t                  launched_ = 0ULL, done_ = 0ULL;
-    std::atomic<bool>         failed_{false}; // stays set: the runtime reports it as a fault of the offload
+    std::atomic<bool>         failed_{false}; // stays set, except for reset(): the runtime reports it as a fault of the offload
     bool                      stop_ = false, fail_next_ = false, arbiter_busy_ = false;
+    bool                      drive_busy_ = false, idle_full_ = false; // since since_ns_
+    uint64_t                  since_ns_ = 0ULL;
     Stats                     stats_{};
 };
 

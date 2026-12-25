@@ -706,7 +706,7 @@ inline SliceStep drive_prefill_slice_locked(ds41_engine_t* engine, bool start) {
                               p.rows, run.sample_params.empty() ? nullptr : run.sample_params.data() + p.first, &p.fout,
                               p.prompt_total_len});
             }
-            if (in.size() > 1u) return engine->tp4_runtime.forward_tokens_shared(in, &run.err);
+            if (run.shared) return engine->tp4_runtime.forward_tokens_shared(in, &run.err);
             return engine->tp4_runtime.forward_tokens(
                 in[0].slot_ids, in[0].token_ids, in[0].positions, in[0].M, in[0].sample_params, in[0].out,
                 nullptr, nullptr, &run.err, in[0].prompt_total_len);
@@ -784,11 +784,11 @@ inline void abandon_prefill_slice_locked(ds41_engine_t* engine) noexcept {
 }
 
 // A sliced chunk finished: retire its Engram batch. The next chunk's lookahead is parked so that the
-// decode steps before that chunk do not throw it away. A pass over several prompts has none.
+// decode steps before that chunk do not throw it away. A pass of forward_tokens_shared() has none.
 inline bool finish_sliced_engram_locked(ds41_engine_t* engine) noexcept {
-    const auto& parts = engine->slice.parts;
+    const auto& s = engine->slice;
     engine->engram_store.finish_batch(/*preserve_launched_lookahead=*/true);
-    return parts.size() > 1u || parts[0].final_chunk || engine->engram_store.park_batch();
+    return s.shared || s.parts[0].final_chunk || engine->engram_store.park_batch();
 }
 
 // DS41_PREFILL_DIGEST: state left behind by a single-slot prefill chunk, for exactness tests. 2 also keeps the chunks
@@ -2216,10 +2216,11 @@ inline void reserve_active_kv_budget_locked(
     const auto& s = engine->slice;
     if (!s.active()) return;
     for (const auto& p : s.parts) {
-        const size_t first = static_cast<size_t>(p.first);
+        const size_t first = static_cast<size_t>(p.first), behind = first + static_cast<size_t>(p.rows);
         const int32_t slot = s.slot_ids[first];
         if (std::any_of(engine->reqs.begin(), engine->reqs.end(), // no list of slots: this function must not allocate
                         [slot](const auto& kv) { return !kv.second.cancelled && kv.second.slot_id == slot; })) continue;
+        if (behind < s.slot_ids.size() && s.slot_ids[behind] == slot) continue; // the last chunk of a prompt counts for all
         b.reserve(pool, slot, static_cast<uint64_t>(s.positions[first] + p.rows), 0ULL);
     }
 }

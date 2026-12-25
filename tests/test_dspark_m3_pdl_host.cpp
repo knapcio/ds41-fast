@@ -645,7 +645,13 @@ void test_width_768() {
                                              desc(S, cols, 160), desc(S, cols, 160), desc(S, 5120, cols / 32));
     };
     assert(valid(768, 768) && valid(576, 576) && valid(1152, 1152));
-    assert(!valid(768, 576) && !valid(576, 768) && !valid(1152, 768) && !valid(2304, 2304));
+    assert(!valid(768, 576) && !valid(576, 768) && !valid(1152, 768) && valid(2304, 2304) && !valid(512, 512));
+    // One node: DS41_TP1_DSPARK_FAST_MOE=0 turns width 2304 off and no other one.
+    for (int k : {0, 256, 512, 576, 768, 1152, 2304}) {
+        assert(m3_width(k) == (k == 576 || k == 768 || k == 1152 || k == 2304));
+        assert(dspark_fast_moe_allowed(k, true) == ds41::moe_w2::dspark_width(k));
+        assert(dspark_fast_moe_allowed(k, false) == (ds41::moe_w2::dspark_width(k) && k != 2304));
+    }
 
     // W1/W3: every block of the shared and the routed experts is one task, and the first CTAs cover
     // the shared expert.

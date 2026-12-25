@@ -595,8 +595,10 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
     out.m3_fp8_layout_valid = false;
     out.weight_dtype  = ew->dtype;
     out.weight_nbytes = ew->data_nbytes;
+    const auto* cut   = loader.block_of(ew); // the loader has kept one block of the weight and all of its scales
+    out.cut_cols      = cut && (cut->col != 0u || cut->col + cut->cols != static_cast<uint64_t>(es->shape[1]) * 32u);
 
-    if (es->dtype == ds41::pack::DTYPE_F8_E8M0) {
+    if (es->dtype == ds41::pack::DTYPE_F8_E8M0 && !cut) {
         out.scale        = sp; // Zero-copy directly into unified memory VMM slab!
         out.scale_rows   = (es->ndim >= 1) ? static_cast<int>(es->shape[0]) : 1;
         out.scale_cols   = (es->ndim >= 2) ? static_cast<int>(es->shape[1]) : 1;
@@ -609,7 +611,7 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
             sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
         return true;
     }
-    if (es->dtype == ds41::pack::DTYPE_SCALE_HYB) {
+    if (es->dtype == ds41::pack::DTYPE_SCALE_HYB || es->dtype == ds41::pack::DTYPE_F8_E8M0) {
         std::vector<uint8_t> host_hyb;
         const uint8_t* sp_host = sp;
         if (loader.slab_is_device()) {
@@ -620,11 +622,21 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
             sp_host = host_hyb.data();
         }
         std::vector<uint8_t> decoded;
-        const int s_rows = static_cast<int>(es->shape[0]);
-        const int s_cols = static_cast<int>(es->shape[1]);
-        if (!decode_scale_hybrid_host(sp_host, static_cast<size_t>(es->data_nbytes), s_rows, s_cols, decoded)) {
+        int s_rows = static_cast<int>(es->shape[0]);
+        int s_cols = static_cast<int>(es->shape[1]);
+        if (es->dtype == ds41::pack::DTYPE_F8_E8M0) {
+            decoded.assign(sp_host, sp_host + static_cast<size_t>(es->data_nbytes));
+        } else if (!decode_scale_hybrid_host(sp_host, static_cast<size_t>(es->data_nbytes), s_rows, s_cols, decoded)) {
             if (err_out) *err_out = "Failed to decode hybrid scale tensor: " + s_name;
             return false;
+        }
+        if (cut) {
+            if (!ds41::pack::cut_block32_scales(*cut, es->shape[0], es->shape[1], decoded)) {
+                if (err_out) *err_out = "The scales do not cover the block of: " + w_name;
+                return false;
+            }
+            s_rows = static_cast<int>(cut->rows / 32u);
+            s_cols = static_cast<int>(cut->cols / 32u);
         }
         uint8_t* d_sc = nullptr;
         if (!check_cuda(cudaMalloc(&d_sc, decoded.size()), "cudaMalloc dense scale", err_out)) return false;
@@ -1071,7 +1083,7 @@ bool Ds41ModelWeights::bind_from_pack(
         std::string resolved_expb = !experts_bin_path.empty()
             ? experts_bin_path
             : (!preset_expb.empty() ? preset_expb : ((env_expb && env_expb[0] != '\0') ? std::string(env_expb) : std::string{}));
-        const bool pack_has_routed = (loader.find("layers.0.ffn.experts.0.w1.weight") != nullptr);
+        const bool pack_has_routed = tp2_stage_a::pack_has_routed_experts(loader.entries());
         if (!resolved_expb.empty()) {
             if (::access(resolved_expb.c_str(), R_OK) != 0) {
                 if (err_out) {
@@ -1269,10 +1281,17 @@ bool Ds41ModelWeights::bind_from_pack(
             const std::string ep = p + "engram.";
             (void)bind_dense(loader, ep + "q_weight", lw.engram.q_weight, false, nullptr);
             (void)bind_dense(loader, ep + "k_weight", lw.engram.k_weight, false, nullptr);
-            (void)decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, nullptr);
+            // False only for damaged tensors, not for missing ones.
+            if (!decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, err_out)) return false;
             // Every rank reads the rows it needs by their global number.
             if (lw.engram.wkv.valid() && static_cast<int64_t>(lw.engram.wkv.rows) != kEngramKvOutDim) {
                 if (err_out) *err_out = ep + "wkv has only some of its rows, pack again without --shard-engram-wkv";
+                return false;
+            }
+            // The kernels take the sizes from the model, so they would read past the end of a smaller scale tensor.
+            if (lw.engram.wkv.valid() &&
+                (static_cast<int64_t>(lw.engram.wkv.cols) != kEngramFlatDim || !lw.engram.wkv.fp8_block32_valid)) {
+                if (err_out) *err_out = ep + "wkv or its scale has the wrong shape, pack again";
                 return false;
             }
             if (env_engram_gate_fast() && lw.engram.q_weight.valid() && lw.engram.k_weight.valid() &&

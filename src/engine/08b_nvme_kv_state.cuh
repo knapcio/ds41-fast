@@ -48,6 +48,7 @@ struct NvmeKvState {
     std::vector<Seen> seen;
     std::unordered_map<uint64_t, std::pair<ds41::nvme_kv::RecordMeta, std::vector<uint64_t>>> announced;
     uint64_t restores = 0, restore_failures = 0;
+    bool restores_off = false; // the reader of some rank is dead(): every further restore would fail and drop its record
 
     bool has_gpu_sync_lost() const noexcept {
         return gpu_sync_lost && gpu_sync_lost->load(std::memory_order_acquire);

@@ -20,6 +20,7 @@
 //     clocks or rank-local I/O latency!
 // ============================================================================
 
+#include "ds41_offload_step_price.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_knapsack_k.hpp"
 #include "ds41_tp3_cost_scale.hpp"
@@ -55,7 +56,8 @@ struct DynamicKConfig {
     uint32_t step_up_cooldown_steps = 3u;      // Min steps after stepping K down before stepping up
     uint32_t min_k_low_c            = 0u;      // Optional floor on K for C<=2 (0 = unrestricted)
     uint32_t k0_probe_steps         = 16u;     // At K=0, one step in this many drafts K=1 (0 = never)
-    double   dense_attn_base_ms     = 0.72;    // Per-layer fixed dense Attn+Router+RoCE+Head ms (28.7 ms / 40L)
+    offload_price::PlannerPrices prices{};     // Everything of a step but the experts (ds41_offload_step_price.hpp)
+    unsigned row_plan               = 0u;      // DS41_OFFLOAD_ROW_PLAN
     bool     c1_planner_depth       = false;   // DS41_TP2_C1_PLANNER_DEPTH, see lone_request_depth_cap()
 
     // Full discrete K ladder (highest to lowest) including 4 and 2 for fine Prose control
@@ -67,14 +69,25 @@ struct DynamicKConfig {
         DynamicKConfig c{};
         if (!ds41::tp::uses_nvme_offload(world_size)) return c;
         const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world_size);
-        const auto& two = ds41::tp3_cost::offload_scale(2);
-        const auto& own = ds41::tp3_cost::offload_scale(world_size);
         c.expert_slot_bytes   = spec.slot_bytes;
         c.avg_resident_cap    = spec.default_avg_cap;
         c.min_layer_cap       = spec.min_layer_cap;
-        c.dense_attn_base_ms *= own.ram.first_row / two.ram.first_row;
-        c.init_p_cold         = own.init_p_cold;
+        c.init_p_cold         = ds41::tp3_cost::offload_scale(world_size).init_p_cold;
+        c.row_plan            = offload_price::row_plan_from_env(world_size);
+        c.prices              = offload_price::for_world(world_size, c.row_plan);
         return c;
+    }
+};
+
+// Step prices for the row budget (ds41_profiled_budget.hpp): the knapsack's own, after a draft pass that is paid already.
+struct RowCost {
+    KnapsackPhysics phys{};
+    double          p_cold   = 0.0;
+    double          draft_ms = 0.0;
+
+    float step_ms(int rows, int requests, int /*drafting*/, float /*mean_ctx*/) const noexcept {
+        return static_cast<float>(draft_ms + KnapsackKAllocator::ver_ms_at(
+            static_cast<uint32_t>(rows), static_cast<uint32_t>(requests), p_cold, phys));
     }
 };
 
@@ -261,30 +274,11 @@ public:
         double& out_step_ms,
         double& out_tok_per_s
     ) const noexcept {
-        const uint32_t m = std::max<uint32_t>(1u, active_reqs * (k + 1u));
-        const double draws  = expert_draws(active_reqs, active_reqs * k);
-        const double cold_l = expected_cold_experts(draws, p_cold, cfg_.avg_resident_cap);
-        const double hot_l  = expected_hot_experts(draws, p_cold, cfg_.avg_resident_cap);
-        const double blob_mb = static_cast<double>(cfg_.expert_slot_bytes) / 1e6;
-
-        // Per-layer GPU compute (anchored to GB10 TP=2 pure-RAM timings: M=6 ~62 ms, M=24 ~118 ms, M=48 ~168 ms):
-        //   - Dense Attn + mHC + Shared + 1-hop RoCE + LM head amortized per layer
-        const double dense_attn_l_ms = cfg_.dense_attn_base_ms + 0.008 * static_cast<double>(m);
-        //   - Routed hot MoE streaming from cudaMalloc (~238 GB/s)
-        const double hot_moe_l_ms    = (hot_l * blob_mb) / cfg_.dram_bw_gbs;
-        //   - Cold MoE compute (once DMA arrives, ~238-251 GB/s)
-        const double cold_moe_l_ms   = (cold_l * blob_mb) / cfg_.dram_bw_gbs;
-
-        const double exposed_nvme_l_ms = exposed_nvme_ms(knapsack_physics(), m, cold_l, hot_moe_l_ms);
-
-        // DSpark 3-layer drafter is 100% RAM-pinned (3.2 GiB): ~3.37 ms @ C=1 K=5, ~9.4 ms @ C=8 K=5
-        const double dspark_ms = (k > 0u)
-                                     ? (static_cast<double>(k) * (0.52 + 0.16 * static_cast<double>(active_reqs)))
-                                     : 0.0;
-
-        const double step_ms = static_cast<double>(kNumLayers) *
-                                   (dense_attn_l_ms + hot_moe_l_ms + cold_moe_l_ms + exposed_nvme_l_ms) +
-                               dspark_ms;
+        // Anchored to GB10 TP=2 pure-RAM timings: M=6 ~62 ms, M=24 ~118 ms, M=48 ~168 ms.
+        const offload_price::StepPrice& price = active_reqs > 1u ? cfg_.prices.uniform : cfg_.prices.lone;
+        double cold_l = 0.0;
+        const double step_ms = KnapsackKAllocator::ver_ms_at(active_reqs * (k + 1u), active_reqs, p_cold, physics(price), &cold_l) +
+                               price.draft_ms(active_reqs, k);
 
         // Expected emitted tokens per request under geometric acceptance probability a:
         //   E[emit] = 1 + a + a^2 + ... + a^k
@@ -398,10 +392,10 @@ public:
             // Penalize NVMe-saturated wide speculation where linear cold demand draws * p_cold
             // exceeds sustainable per-layer NVMe overlap budget (> 2.5 cold experts/layer at C>=4).
             if (active_reqs >= 4u && kv > 0u) {
-                if (linear_cold_l > 2.5) {
+                if (linear_cold_l > offload_price::kSkewFreeColds) {
                     // Smooth saturation penalty reflecting tail-latency & max(rank0, rank1) skew
-                    const double excess = linear_cold_l - 2.5;
-                    score /= (1.0 + 0.06 * excess);
+                    const double excess = linear_cold_l - offload_price::kSkewFreeColds;
+                    score /= (1.0 + cfg_.prices.uniform.score_skew * excess);
                 }
             }
 
@@ -480,8 +474,11 @@ public:
 
     // Stage B W3: Deterministic TP=2 NVMe-aware verify cost curve `ver_ms_at(M, ewma_cold_miss)`
     // and Multi-User Knapsack K-Allocator integration (Credit: Carsen Klock / metaspartan RAD).
-    KnapsackPhysics knapsack_physics() const noexcept {
+    KnapsackPhysics knapsack_physics() const noexcept { return physics(cfg_.prices.each); }
+
+    KnapsackPhysics physics(const offload_price::StepPrice& price) const noexcept {
         KnapsackPhysics phys{};
+        phys.price              = price;
         phys.avg_resident_cap   = cfg_.avg_resident_cap;
         phys.min_layer_cap      = cfg_.min_layer_cap;
         phys.expert_slot_bytes  = cfg_.expert_slot_bytes;
@@ -494,6 +491,10 @@ public:
         return phys;
     }
 
+    RowCost row_cost(uint32_t drafters, uint32_t depth) const noexcept {
+        return {knapsack_physics(), p_cold_ewma_, cfg_.prices.each.draft_ms(drafters, depth)};
+    }
+    unsigned row_plan() const noexcept { return cfg_.row_plan; }
     double ver_ms_at(uint32_t verify_rows_m, uint32_t active_reqs, double p_cold_override = -1.0) const noexcept {
         const double pc = (p_cold_override >= 0.0 && std::isfinite(p_cold_override))
             ? std::clamp(p_cold_override, 0.0, 1.0)

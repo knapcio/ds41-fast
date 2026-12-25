@@ -2192,7 +2192,8 @@ inline bool try_launch_dense_fp32_tma(
     int w_row_off, int w_col_off, int w_cols_stride,
     int a_row_stride, int c_row_stride,
     bool c_evict_last, cudaStream_t stream,
-    int mode_override = -999
+    int mode_override = -999,
+    bool out_bf16 = false // rounds the same sums to BF16
 ) {
     const int mode = (mode_override == -999) ? env_prefill_tma_mode() : mode_override;
     const bool extra = ((w_row_off & 31) == 0) && ((w_col_off & 63) == 0) && ((a_row_stride & 63) == 0);
@@ -2204,7 +2205,8 @@ inline bool try_launch_dense_fp32_tma(
     if (!encode_tma_2d_u8_cached(tmapB, W_fp8, static_cast<uint64_t>(w_cols_stride), static_cast<uint64_t>(w_row_off+N), static_cast<uint64_t>(w_cols_stride), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
 
     constexpr size_t kSmem = sizeof(SmemTmaDense<128, 128, 64, 3>);
-    auto* kfn = rt_tma_256t_dense_kernel<128, 128, 64, 3, 2, false, false, false, false, false>;
+    auto* kfn = out_bf16 ? rt_tma_256t_dense_kernel<128, 128, 64, 3, 2, true, false, false, false, false>
+                         : rt_tma_256t_dense_kernel<128, 128, 64, 3, 2, false, false, false, false, false>;
     ensure_dyn_smem_attr(kfn, kSmem);
     const dim3 grid((N + 127) / 128, (M + 127) / 128);
     kfn<<<grid, 256, kSmem, stream>>>(

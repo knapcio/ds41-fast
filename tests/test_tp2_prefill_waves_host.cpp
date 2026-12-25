@@ -22,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -56,6 +57,9 @@ void test_tma_switch() {
     for (const int width : {1152, 2304}) {
         CHECK(tma::parse_min_rows("1024", width) == 1024 && tma::parse_min_rows("1", width) == 129);
         CHECK(tma::parse_min_rows("4096", width) == 4096 && tma::parse_min_rows("9000", width) == 4096);
+        CHECK(tma::parse_pipe(nullptr, width) == tma::pipe_default(width) && tma::parse_pipe("", width) == tma::pipe_default(width));
+        CHECK(tma::parse_pipe("1", width) && !tma::parse_pipe("0", width));
+        CHECK(tma::pipe_min_rows(width) == (width == 1152 ? 10240 : 16384));
     }
 }
 
@@ -212,6 +216,8 @@ void test_table_memory() {
     CHECK(at_252 > 5529600u && at_252 < 5767168u); // 5.27 and 5.5 MiB
     const uint64_t bound = tma::memory_bytes(uint64_t{tp2::kNumLayers} * tma::kExperts + kAux, kRows);
     CHECK(bound > at_252 && bound < (7u << 20));
+    // DS41_TP2_PREFILL_PIPE has a second pair of maps per slot.
+    CHECK(tma::memory_bytes(40u * 252u + kAux, kRows, true) == at_252 + 2u * (40u * 252u + kAux) * 128u);
 }
 
 // The P43A grid of a wave must cover every 96-row tile of every expert, for any distribution of its rows.
@@ -442,6 +448,11 @@ void test_wiring() {
     const std::string init  = read_text("src/runtime/22_init_lifecycle.cuh");
     const auto has = [](const std::string& s, const char* what) { return s.find(what) != std::string::npos; };
     CHECK(has(waves, "fill_wave_table(") && has(waves, "launch_tp2_prefill_wave_tma("));
+    // The table of a sweep holds the maps of the kernel that reads it, and the memory plan counts them.
+    CHECK(has(waves, "tp2_pf_pipe_ ? tp2_pf_pipe_maps_ : tp2_pf_slot_maps_") && has(waves, "w.pipe        = tp2_pf_pipe_;"));
+    CHECK(has(init, "ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank))"));
+    // A joined launch cannot take the pipelined kernel, so its tables hold the other maps.
+    CHECK(has(waves, "tp2_pf_pipe_ = false; // reads the rows of one chunk only"));
     CHECK(has(waves, "launch_tp2_prefill_w1w3_slots(") && has(waves, "launch_tp2_prefill_w2_wave_accum_slots("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
@@ -473,7 +484,74 @@ void test_one_node_slots() {
     CHECK(tma::w1w3_blocks(960, 3, 2304) == 2 * tma::w1w3_blocks(960, 3));
 }
 
+struct JoinTables {
+    int n_act = 0;
+    std::array<int32_t, tma::kExperts> active_exp{};
+    std::array<int32_t, tma::kExperts + 1> expert_offs{};
+};
+
+void test_join_plan() {
+    CHECK(tma::parse_join(nullptr, 1) && !tma::parse_join(nullptr, 2) && tma::parse_join("", 1));
+    CHECK(!tma::parse_join("0", 1) && tma::parse_join("1", 2));
+    std::mt19937 rng(9);
+    for (int round = 0; round < 60; ++round) {
+        const int n = 2 + round % (tma::kJoinMaxChunks - 1), kinds = round % 3;
+        std::vector<JoinTables> c(static_cast<size_t>(n));
+        std::vector<std::array<int, tma::kExperts>> rows(c.size());
+        std::array<int, tma::kExperts> sum{};
+        int all = 0;
+        for (size_t s = 0; s < c.size(); ++s) {
+            for (size_t e = 0; e < sum.size(); ++e) {
+                const int r = rng() % 4 == 0 ? 0 : static_cast<int>(rng() % (kinds == 0 ? 9u : kinds == 1 ? 300u : 2000u));
+                rows[s][e] = r;
+                sum[e] += r;
+                all += r;
+                if (r == 0) continue;
+                const auto at = static_cast<size_t>(c[s].n_act++);
+                c[s].active_exp[at] = static_cast<int32_t>(e);
+                c[s].expert_offs[at + 1u] = c[s].expert_offs[at] + r;
+            }
+        }
+        const int most = *std::max_element(sum.begin(), sum.end());
+        JoinTables j;
+        tma::JoinFirst first{};
+        CHECK(!tma::plan_join(c.data(), n, most - 1, j, first));
+        CHECK(tma::plan_join(c.data(), n, most, j, first));
+        CHECK(j.expert_offs[static_cast<size_t>(j.n_act)] == all);
+        // Every pair has its own place, inside the rows of its expert.
+        std::vector<char> taken(static_cast<size_t>(all));
+        bool ok = true;
+        for (size_t s = 0; s < c.size(); ++s) {
+            for (size_t i = 0; i < static_cast<size_t>(c[s].n_act); ++i) {
+                const int e = c[s].active_exp[i], r = c[s].expert_offs[i + 1u] - c[s].expert_offs[i], to = first[s][i];
+                int32_t* const end = j.active_exp.data() + j.n_act;
+                const auto k = static_cast<size_t>(std::lower_bound(j.active_exp.data(), end, e) - j.active_exp.data());
+                ok &= static_cast<int>(k) < j.n_act && j.active_exp[k] == e && to >= j.expert_offs[k] && to + r <= j.expert_offs[k + 1u];
+                for (int p = to; ok && p < to + r; ++p) ok &= !std::exchange(taken[static_cast<size_t>(p)], 1);
+            }
+        }
+        CHECK(ok && std::all_of(taken.begin(), taken.end(), [](char t) { return t == 1; }));
+        // The launches cover a wave, and each fits.
+        for (const int cap : {most, std::max(most, all / n)}) {
+            int launches = 0;
+            for (int at = 0; at < j.n_act; ++launches) {
+                const int k = tma::join_experts(j.expert_offs.data(), at, j.n_act, cap);
+                ok &= k >= 1 && at + k <= j.n_act && j.expert_offs[static_cast<size_t>(at + k)] - j.expert_offs[static_cast<size_t>(at)] <= cap;
+                at += k;
+            }
+            CHECK(ok);
+            // No chunk has more pairs than the cap in the runtime.
+            if (all <= n * cap) CHECK(launches <= tma::kJoinMaxLaunches);
+        }
+    }
+    JoinTables none[2]{}, j;
+    tma::JoinFirst first{};
+    CHECK(tma::plan_join(none, 2, 1, j, first) && j.n_act == 0 && j.expert_offs[0] == 0);
+    CHECK(tma::join_bytes(65536) < (4u << 20));
+}
+
 int main() {
+    test_join_plan();
     test_one_node_slots();
     test_tma_switch();
     test_slot_index();

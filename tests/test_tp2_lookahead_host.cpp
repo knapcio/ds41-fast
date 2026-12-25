@@ -489,7 +489,8 @@ void test_detached_proxy_forgets_the_doorbell() {
 // A drive that accepts reads and never completes them, or completes one of them every 50 ms.
 class StalledBackend final : public INvmeUringBackend {
 public:
-    explicit StalledBackend(bool trickle = false) : trickle_(trickle) {}
+    // `ends` receives the end of every wait that the engine asks for.
+    explicit StalledBackend(bool trickle = false, std::vector<uint64_t>* ends = nullptr) : ends_(ends), trickle_(trickle) {}
     bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>&, int) override {
         entries_ = cfg.ring_entries;
         return open_ = true;
@@ -511,6 +512,10 @@ public:
         }
         return true;
     }
+    bool wait_cqes_until(uint64_t end, uint32_t want, bool spin, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
+        if (ends_) ends_->push_back(end);
+        return wait_cqes(want, spin, out, fault);
+    }
     bool poll_cqes(uint32_t, std::vector<UringCqe>& out, NvmeFaultCode&) override {
         out.clear();
         return true;
@@ -518,6 +523,7 @@ public:
 
 private:
     std::vector<UringReadSqe> flying_;
+    std::vector<uint64_t>*    ends_    = nullptr;
     uint32_t entries_ = 0u;
     bool     open_    = false;
     bool     trickle_ = false;
@@ -534,12 +540,16 @@ void test_trickling_read_times_out() {
     Tp2NvmeEngineConfig cfg{};
     cfg.enable_apst_keepalive        = false;
     cfg.backend_cfg.enter_timeout_ms = 40u;
-    CHECK(engine.init(cfg, std::make_unique<StalledBackend>(true), bufs, sa::kModeAPadBufIdx, pad.data(), -1, -1, &arbiter));
+    std::vector<uint64_t> ends;
+    CHECK(engine.init(cfg, std::make_unique<StalledBackend>(true, &ends), bufs, sa::kModeAPadBufIdx, pad.data(), -1, -1, &arbiter));
     ExpertReadOp op{};
     op.file_offset = kTmaAlignBytes;
     op.dst         = slab.bytes_ptr();
     op.byte_len    = static_cast<uint32_t>(kExpertSlotBytes); // at least two requests, W13 and W2
+    const uint64_t t0 = steady_now_ns();
     CHECK(!engine.read_experts_role_major_sync(&op, 1u, [] {}, 6u << 20, 3u << 20));
+    // The wait itself ends with the read as well, not a full timeout after its own start.
+    CHECK(ends.size() == 1u && ends[0] >= t0 + 40000000ULL && ends[0] <= steady_now_ns());
     CHECK(engine.last_fault_code() == NvmeFaultCode::Timeout && arbiter.total_inflight_bytes() == 0u);
 }
 

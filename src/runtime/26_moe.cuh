@@ -310,6 +310,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     const std::function<bool()>& finish_shared,
     const __nv_bfloat16* d_x_norm,
     float* d_moe_out,
+    const ds41::tp2_split_moe::Tp2CombineTx& moe_tx,
     std::string* err_out
 ) {
     const auto offload_spec = nvme_spec();
@@ -342,6 +343,10 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         slot_tbl_bytes + offsetof(ds41::tp2::Tp2SplitSlotTable, cold_staging_slots) + layer_i32_off);
 
     const bool use_decode_split = nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
+
+    // The promotions of the layer before read the request number, the cold expert ids and their count, and they discard the
+    // activations. The split below is the first to write any of these.
+    if (!join_tp2_promo(err_out)) return false;
 
     if (use_decode_split) {
         // Decode stages misses in the slabs that a cross-layer prefill read may still be writing. During a graph
@@ -451,31 +456,42 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         };
 
         if (promo_cfg.overlap_on_aux) {
+            // On s_promo_ the promotions run on under the all-reduce and the next attention, up to join_tp2_promo().
+            const bool late_join = s_promo_ != nullptr;
+            const cudaStream_t promo_stream = late_join ? s_promo_ : s_aux_;
             if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "tp2 promo fork record", err_out) ||
-                !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_promo_ev_[0], 0), "tp2 promo fork wait", err_out)) {
+                !check_cuda(cudaStreamWaitEvent(promo_stream, tp2_promo_ev_[0], 0), "tp2 promo fork wait", err_out)) {
                 return false;
             }
-            aux_stream_used_ = true;
-            if (!launch_promote_and_discard(s_aux_) ||
-                !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out)) {
+            // The router prediction on s_aux_ stays in front of the promotions.
+            if (late_join && pred_launched &&
+                (!check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "router pred done record", err_out) ||
+                 !check_cuda(cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[1], 0), "router pred promo wait", err_out))) {
+                return false;
+            }
+            if (late_join) tp2_promo_open_ = true;
+            else           aux_stream_used_ = true;
+            if (!launch_promote_and_discard(promo_stream) ||
+                (!late_join && !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out))) {
                 return false;
             }
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_combine_, moe_tx),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
-            // Joins the router prediction too: it runs before the promotion on the same stream.
-            if (!check_cuda(cudaStreamWaitEvent(stream_, tp2_promo_ev_[1], 0), "tp2 promo join wait", err_out)) {
+            // Joins the router prediction too: on s_aux_ it runs before the promotion.
+            if ((!late_join || pred_launched) &&
+                !check_cuda(cudaStreamWaitEvent(stream_, tp2_promo_ev_[1], 0), "tp2 promo join wait", err_out)) {
                 return false;
             }
         } else {
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_fault_snap_),
+                    /*out_stride=*/0, /*col0=*/0, d_cold_shield_, d_tp2_combine_, moe_tx),
                     "tp2 canonical_combine_f32", err_out)) {
                 return false;
             }
@@ -876,7 +892,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                 win_sh_ptr, pf_partials, win_out_ptr,
                 sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                /*out_stride=*/H, /*col0=*/0, nullptr, d_tp2_fault_snap_),
+                /*out_stride=*/H, /*col0=*/0, nullptr, d_tp2_combine_),
                 "tp2 pf canonical_combine_f32 tile0", err_out)) {
             return false;
         }
@@ -920,7 +936,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     win_sh_ptr, pf_partials, win_out_ptr,
                     sub_m, n_tile, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
-                    /*out_stride=*/H, /*col0=*/col0, nullptr, d_tp2_fault_snap_),
+                    /*out_stride=*/H, /*col0=*/col0, nullptr, d_tp2_combine_),
                     "tp2 pf canonical_combine_f32 tileN", err_out)) {
                 return false;
             }
@@ -1788,16 +1804,21 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         const bool offload_prefill =
             nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
         if (offload_prefill) {
+            // Two nodes still guess from the rows without their norm. The guess is a hint, so that costs reads, not bits.
+            const auto* const p43b_norm =
+                router_ready && weights_->world_size() == 1 ? static_cast<const __nv_bfloat16*>(lw.ffn_norm.data) : nullptr;
             // The next layer computes only the last rows of this one. A node has the BF16 input of its own block, which
             // may hold none of them, and the FP8 input of all rows.
             const int  next_rows = std::min(tail_rows.next, M);
             const bool all_rows  = !sp_active || sp_moe_ag_done;
             const bool cut       = tail_rows.next < M + dead_rows && all_rows;
             const std::ptrdiff_t first = static_cast<std::ptrdiff_t>(M) - next_rows;
-            const bool ok = !cut ? launch_tp2_stream_guess(layer_id + 1, x_router, M_router, err_out)
-                : !sp_active     ? launch_tp2_stream_guess(layer_id + 1, d_x_in + first * H, next_rows, err_out)
+            const bool ok = !cut
+                ? launch_tp2_stream_guess(layer_id + 1, x_router, M_router, p43b_norm, d_mhc_rsqrt_ + sp_ro, err_out)
+                : !sp_active
+                ? launch_tp2_stream_guess(layer_id + 1, d_x_in + first * H, next_rows, p43b_norm, d_mhc_rsqrt_ + first, err_out)
                 // d_moe_out is idle until the first wave.
-                : launch_tp2_stream_guess(layer_id + 1, nullptr, next_rows, err_out, d_act_fp8_ + first * H,
+                : launch_tp2_stream_guess(layer_id + 1, nullptr, next_rows, nullptr, nullptr, err_out, d_act_fp8_ + first * H,
                                           d_act_scale_ + first * (H / 32), reinterpret_cast<__nv_bfloat16*>(d_moe_out));
             if (!ok) return false;
         }
@@ -1961,12 +1982,40 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
     };
 
+    // The sum of the experts is in the send buffer and the ring has the signal: only the receive side is left.
+    const auto finish_direct_mr = [&](bool use_rsag, const char* what) {
+        if (skip_allreduce) {
+            if (direct_mr_armed_out) *direct_mr_armed_out = true;
+            if (direct_mr_use_rsag_out) *direct_mr_use_rsag_out = use_rsag;
+            return true;
+        }
+        ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> dmr_moe_ar_guard(
+            &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
+        if (!comm_.direct_mr_finish_allreduce_f32(
+                d_moe_out, static_cast<size_t>(M) * H, use_rsag, comm::RingArSite::Moe, stream_)) {
+            if (err_out) *err_out = what;
+            return false;
+        }
+        return true;
+    };
+
     if (nvme_offload_active_) {
+        constexpr uint32_t kTwoRounds = static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND);
+        ds41::tp2_split_moe::Tp2CombineTx moe_tx{};
+        uint32_t tx_op = 0u, tx_flags = 0u;
+        if (tp2_combine_tx_ && nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels) &&
+            comm_.direct_mr_select_op && comm_.direct_mr_finish_allreduce_f32 &&
+            (!skip_allreduce || comm_.direct_mr_finish_fused_mhc_epilogue) &&
+            comm_.direct_mr_select_op(static_cast<size_t>(M) * H, /*bf16_ag_exact=*/true, comm::RingArSite::Moe, tx_op, tx_flags)) {
+            moe_tx = {static_cast<ds41::comm::GpuDirectRingControl*>(comm_.direct_mr_ring_ctrl_dev),
+                      static_cast<ds41::comm::GpuRingDevState*>(comm_.direct_mr_ring_dev_state),
+                      static_cast<ds41::comm::GpuDirectRingOp>(tx_op), tx_flags};
+        }
         if (!run_nvme_offload_moe_routed(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,
-                finish_shared, d_x_in, d_moe_out, err_out)) {
+                finish_shared, d_x_in, d_moe_out, moe_tx, err_out)) {
             return false;
         }
         shared_out_scope.restore();
@@ -1979,7 +2028,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (sp_active) {
             return tp1_lm_frame_ ? true : finish_sp_moe_rs(); // the layer-major encoder has no routed experts yet
         }
-        arm_next_layer_wait_l2pf();
+        arm_next_layer_wait_l2pf(moe_tx.on() ? p38a::Direct : 0u);
+        if (moe_tx.on()) return finish_direct_mr(tx_op == kTwoRounds, "Direct-MR AllReduce behind the NVMe offload MoE failed");
         if (skip_allreduce) return true;
         ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
             &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
@@ -3323,19 +3373,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             return true;
         }
         if (lpt_dmr_1w_armed) {
-            if (skip_allreduce) {
-                if (direct_mr_armed_out) *direct_mr_armed_out = true;
-                if (direct_mr_use_rsag_out) *direct_mr_use_rsag_out = lpt_dmr_1w_use_rsag;
-                return true;
-            }
-            ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> dmr_moe_ar_guard(
-                &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-            if (!comm_.direct_mr_finish_allreduce_f32(
-                    d_moe_out, static_cast<size_t>(M) * H, lpt_dmr_1w_use_rsag, comm::RingArSite::Moe, stream_)) {
-                if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave MoE LPT AllReduce failed";
-                return false;
-            }
-            return true;
+            return finish_direct_mr(lpt_dmr_1w_use_rsag, "TP4 Pass 17D Direct-MR 1-Wave MoE LPT AllReduce failed");
         }
         if (use_wormhole_w2) {
             if (skip_allreduce) {

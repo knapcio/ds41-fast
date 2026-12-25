@@ -591,7 +591,7 @@ static void test_feature_policy() {
     {
         const P one = tp::tp_feature_policy(1);
         CHECK(!one.sp_prefill && !one.gpu_ring && !one.direct_mr && !one.gpu_merge && !one.sharded_reads() && !one.vision_tp);
-        CHECK(!one.lpt_moe && !one.dspark_fast_moe && !one.w1w3_pipe);
+        CHECK(!one.lpt_moe && one.dspark_fast_moe && !one.w1w3_pipe); // the drafter has kernels of width 2304
         CHECK(!tp::request_rejected(true, &P::vision_tp, 1) && !tp::request_rejected(true, &P::lmhead_g16, 1));
     }
     {

@@ -34,6 +34,12 @@ void test_plan() {
     CHECK(ws::parse_mode("0", m) && m == ws::Mode::Off && ws::parse_mode("1", m) && m == ws::Mode::On);
     CHECK(ws::parse_mode("2", m) && m == ws::Mode::Check);
     for (const char* bad : {"3", "-1", "on", "11"}) CHECK(!ws::parse_mode(bad, m) && m == ws::Mode::Off);
+    int rows = 0;
+    CHECK(ws::parse_head_rows(nullptr, rows) && rows == ws::kHeadRows && ws::parse_head_rows("", rows) && rows == ws::kHeadRows);
+    CHECK(ws::parse_head_rows("640", rows) && rows == 640 && ws::parse_head_rows("1152", rows) && rows == 1152);
+    for (const char* bad : {"0", "639", "1153", "-640", "1152x", "x", "99999999999999999999"}) {
+        CHECK(!ws::parse_head_rows(bad, rows) && rows == ws::kHeadRows);
+    }
     const auto same = [](const std::vector<ws::Span>& a, const std::vector<ws::Span>& b) {
         return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const ws::Span& x, const ws::Span& y) {
             return x.begin == y.begin && x.end == y.end;
@@ -71,18 +77,38 @@ void test_plan() {
     for (int i = 0; i < 5; ++i) CHECK(small(/*parked=*/true) == ws::Step::Keep && !o.lent);
     CHECK(small() == ws::Step::Keep && small() == ws::Step::Lend);
 
+    // Longer heads on one node: 1,152 rows leave the loan alone and one row more takes it back. Split and sliced prefill
+    // and the resume of a prefix take it back whatever their rows are.
+    ws::Owner wide;
+    CHECK(wide.head_rows == ws::kHeadRows);
+    wide.head_rows = 1152;
+    CHECK(wide.next(1152, false) == ws::Step::Keep && wide.next(1152, false) == ws::Step::Lend && wide.lent);
+    for (const int n : {1, 640, 641, 1025, 1152}) CHECK(wide.next(ws::claim_rows(n, false, false), false) == ws::Step::Keep && wide.lent);
+    for (const int n : {ws::claim_rows(1153, false, false), ws::claim_rows(1152, false, true), ws::claim_rows(641, true, false), ws::kAllRows}) {
+        CHECK(wide.next(n, false) == ws::Step::TakeBack && !wide.lent);
+        CHECK(wide.next(1152, false) == ws::Step::Keep && wide.next(1, false) == ws::Step::Lend);
+    }
+    // While a sliced chunk is parked or a large pass runs, a pass with 1,152 rows gets nothing either.
+    CHECK(wide.next(ws::claim_rows(1100, false, true), false) == ws::Step::TakeBack);
+    for (int i = 0; i < 5; ++i) CHECK(wide.next(1152, /*parked=*/true) == ws::Step::Keep && !wide.lent);
+    wide.large = 1;
+    for (int i = 0; i < 5; ++i) CHECK(wide.next(1152, false) == ws::Step::Keep && !wide.lent);
+
     // Two buffers of 20,000 and 300 rows. No slot reaches into the first rows or behind the end.
-    std::vector<ws::Span> tails;
-    constexpr size_t kRow = 1024u, kAt = 1u << 20, kKeep = ws::kHeadRows + ws::kPadRows;
-    ws::add_tail(tails, kAt, 20000u, kRow);
-    ws::add_tail(tails, 1u << 30, 300u, kRow);
-    CHECK(tails.size() == 1u);
-    for (const uint64_t stride : {uint64_t{65536}, uint64_t{1000 * 4096}, uint64_t{40u << 20}}) {
-        const auto regions = ws::cut_slots(tails, stride);
-        const uint32_t n = ws::count_slots(regions);
-        CHECK(n == (20000u - kKeep) * kRow / stride && regions.size() == (n > 0u ? 1u : 0u));
-        for (const ws::Region& g : regions) {
-            CHECK(g.first % ws::kSlotAlign == 0u && g.first >= kAt + kKeep * kRow && g.first + n * stride <= kAt + 20000u * kRow);
+    for (const int head : {ws::kHeadRows, 1024, ws::kMaxHeadRows}) {
+        std::vector<ws::Span> tails;
+        constexpr size_t kRow = 1024u, kAt = 1u << 20;
+        const size_t keep = static_cast<size_t>(head + ws::kPadRows);
+        ws::add_tail(tails, kAt, 20000u, kRow, head);
+        ws::add_tail(tails, 1u << 30, 300u, kRow, head);
+        CHECK(tails.size() == 1u);
+        for (const uint64_t stride : {uint64_t{65536}, uint64_t{1000 * 4096}, uint64_t{40u << 20}}) {
+            const auto regions = ws::cut_slots(tails, stride);
+            const uint32_t n = ws::count_slots(regions);
+            CHECK(n == (20000u - keep) * kRow / stride && regions.size() == (n > 0u ? 1u : 0u));
+            for (const ws::Region& g : regions) {
+                CHECK(g.first % ws::kSlotAlign == 0u && g.first >= kAt + keep * kRow && g.first + n * stride <= kAt + 20000u * kRow);
+            }
         }
     }
 
@@ -110,10 +136,16 @@ void test_arena() {
         CHECK(ar::bind_runtime_scratch_arena(a, d, p, no_alloc));
         return a.peak;
     };
-    for (const size_t inter : {size_t{2304}, size_t{1152}}) {
-        const auto full = ar::make_tp4_scratch_dims(16384u, 16u, 327680u, inter, inter, ds41::kHiddenSize);
-        for (const size_t rows : {static_cast<size_t>(ws::kHeadRows + ws::kPadRows), size_t{2560}}) {
-            const auto few = ar::make_tp4_scratch_dims(rows, 16u, 327680u, inter, inter, ds41::kHiddenSize);
+    // The layouts of four nodes, and those of one node with and without DS41_SCRATCH_FIT.
+    struct Layout { size_t inter; bool one_node, fit; };
+    for (const Layout l : {Layout{2304u, false, true}, {1152u, false, true}, {2304u, true, true}, {2304u, true, false}}) {
+        const auto dims = [&](size_t rows) {
+            return l.one_node ? ar::make_runtime_scratch_dims(rows, 16u, 327680u, 1u, l.inter, 2304u, ds41::kHiddenSize, l.fit)
+                              : ar::make_tp4_scratch_dims(rows, 16u, 327680u, l.inter, l.inter, ds41::kHiddenSize);
+        };
+        const auto full = dims(16384u);
+        for (const size_t rows : {static_cast<size_t>(ws::kHeadRows + ws::kPadRows), static_cast<size_t>(ws::kMaxHeadRows + ws::kPadRows), size_t{2560}}) {
+            const auto few = dims(rows);
             std::vector<std::pair<size_t, size_t>> big, small;
             const size_t peak = measure(full, big);
             (void)measure(few, small);

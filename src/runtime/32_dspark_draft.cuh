@@ -2,6 +2,14 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/32_dspark_draft.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+// The ranks work in step, so a rank without a graph slows all of them down. Its text stays the same.
+static void log_draft_capture_failure(int rank, const char* what, int B, const std::string& err) {
+    static int lines = 0;
+    if (++lines > 16) return;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: no CUDA graph of the %s for %d requests (%s), launched kernel by kernel: slower on every rank\n",
+                 rank, what, B, err.empty() ? "the capture failed" : err.c_str());
+}
+
 void Ds41Tp4Runtime::unpack_top8_draft(const gumbel_top8::DsparkTop8Out* h_top8_out, int B, int K,
                                         int32_t* out_draft_tokens, float* out_conf) {
     last_draft_top8_valid_ = true;
@@ -87,7 +95,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     float* out_conf,
     bool save_draft_logits,
     bool capture_trace_draft_logits,
-    const int32_t* exact_slot_k
+    const int32_t* exact_slot_k,
+    bool wide_step
 ) {
     if (!has_dspark()) {
         if (err_out) *err_out = "DSpark mtp.0/1/2 weights not bound in runtime";
@@ -220,10 +229,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         dspark_cfg_.binv_exact;
     ScopedLinearCfgOverride dspark_lin_cfg(
         dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
+    const int step_chats = wide_step ? std::max(B, ds41::predraft_p27d::kC16ShortBlkMinBatch) : B;
     const int short_blk = ds41::predraft_p27d::resolve_c16_short_blk(
-        B, dspark_cfg_.c16_blk, binv_exact_bv_step);
+        step_chats, dspark_cfg_.c16_blk, binv_exact_bv_step);
     const int blk = ds41::predraft_p27d::resolve_dspark_body_blk(
-        B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens);
+        B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens, wide_step);
     last_dspark_body_blk_ = blk;
     const int n_base = use_causal_refiner ? kDsparkBlockSize : K;
     const int M_d = B * blk;
@@ -361,6 +371,10 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             if (ensure_cert_int8_head(&cert_err)) {
                 int8_head = active_dspark_int8_head();
                 invalidate_dspark_full_graphs();
+            } else if (!dspark_int8_head_missing_) {
+                dspark_int8_head_missing_ = true; // each draft tries again, one line is enough
+                std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: no INT8 head for the drafter (%s), it uses the BF16 head: drafts are slower on every rank\n",
+                             weights_->rank(), cert_err.c_str());
             }
         }
         if (int8_head && (int8_head->vocab_local != V_local || int8_head->hidden_size != H)) {
@@ -1129,7 +1143,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 use_r16_u ? res16_scratch_.d_h      : nullptr,
                                 use_r16_u ? res16_scratch_.d_lam    : nullptr,
                                 mk_i8_w, mk_i8_sc, step_cM,
-                                d_sample_seeds_, d_sample_pos_, hybrid_k_race);
+                                d_sample_seeds_, d_sample_pos_, hybrid_k_race,
+                                ds41::dspark_p17f::mk_keep_rows(V_local, D_mk, n_ctas, dspark_cfg_.mk_l2_keep_mib));
                             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
                                 d_part_top12, d_top12_local, histories, n_ctas, 0, asym_k_local, stream_,
                                 d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);
@@ -1736,8 +1751,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 if (h_dspark_stamps_) ++dspark_profile_.hits;
             } else if (dspark_full_graphs_.should_capture_on_miss(fkey, B)) {
                 cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+                std::string cap_err;
                 if (cap_begin == cudaSuccess) {
-                    std::string cap_err;
                     const bool full_ok = run_full_eager(&cap_err);
                     // Ring-graph capture uses GPU ring ops that do not advance comm_seq_ on replay;
                     // restore comm_seq_ so capture, replay, and fallback stay in exact parity across ranks.
@@ -1772,6 +1787,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 }
                 if (!launched_full_graph) {
                     dspark_full_graphs_.record_capture_failure(fkey);
+                    log_draft_capture_failure(weights_->rank(), "draft", B, cap_err);
                     if (h_dspark_stamps_) ++dspark_profile_.failures;
                 }
             }
@@ -1933,8 +1949,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             launched_body_graph = true;
         } else if (dspark_body_graphs_.should_capture_on_miss(gkey, B)) {
             cudaError_t cap_begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+            std::string cap_err;
             if (cap_begin == cudaSuccess) {
-                std::string cap_err;
                 const bool body_ok = run_dspark_body_eager(B, blk, body_needs_conf, &cap_err);
                 comm_seq_ = saved_body_comm_seq;
                 cudaGraph_t graph = nullptr;
@@ -1965,6 +1981,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
             if (!launched_body_graph) {
                 dspark_body_graphs_.record_capture_failure(gkey);
+                log_draft_capture_failure(weights_->rank(), "drafter body", B, cap_err);
                 if (h_dspark_stamps_) ++dspark_profile_.failures;
             }
         }
