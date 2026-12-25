@@ -185,7 +185,9 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM. `0` computes them afterwards, with the same output bits. With one Spark the default is `0` |
 | `DS41_OFFLOAD_DOORBELL_FIRST` | `0` | `1` asks the SSD for the missing experts of a layer before its shared expert runs. That is the default on one Spark. On two it made no difference for prose. The output bits are the same |
 | `DS41_TP2_COMBINE_TX` | `1` | The sum of the experts goes straight into the send buffer for the other Spark. `0` copies it there, with the same output bits |
+| `DS41_ATTN_L2PF_MB` | `12` | While a decode step of up to 12 rows computes attention, the GPU loads this many MiB of the weights it needs next into its L2 cache. `0` turns it off. One, three and four Sparks load `2`. It goes together with `DS41_ATTN_L2PF_CTAS` (`4`) and `DS41_ATTN_L2PF_LATE_JOIN` (`1`), see [tuning.md](tuning.md). The output bits are the same |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 768 tokens or more. `0` uses the scalar kernels, with the same output bits |
+{{open.tp2_one_w2_row}}
 | `DS41_TP2_PREFILL_PIPE` | `1` | A faster kernel for the first two matrices of the experts in prefill chunks of 10,240 tokens or more. `0` uses the one before, with the same output bits. With one Spark the default is `0` |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading experts while the GPU computes a prompt, and starts on the next layer early. `0` reads them bank by bank, with the same output bits |
 | `DS41_PREFILL_EVEN_ROWS` | `10240` | A prompt whose last chunk would be shorter than this is cut into even chunks, for example 24K tokens into 12K + 12K instead of 16K + 8K, because a short chunk makes the GPU wait for the SSD. `0` turns it off, with the same output bits |
