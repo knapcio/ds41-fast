@@ -445,7 +445,7 @@ void test_eviction_switch() {
     std::printf("[Test 10] DS41_TP2_EVICTION names...\n");
     EvictionPolicy p = EvictionPolicy::Lru;
     for (const int world : {1, 2}) {
-        const EvictionPolicy unset = world <= 2 ? EvictionPolicy::CoRouted : EvictionPolicy::DecayingLfu;
+        const EvictionPolicy unset = world == 1 ? EvictionPolicy::CoRoutedNext : EvictionPolicy::CoRouted;
         CHECK(parse_eviction_policy(nullptr, world, p) && p == unset);
         CHECK(parse_eviction_policy("", world, p) && p == unset);
         CHECK(parse_eviction_policy("corouted", world, p) && p == EvictionPolicy::CoRouted);

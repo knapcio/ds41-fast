@@ -468,12 +468,18 @@ std::vector<Row> table() {
              return row_plan_from_env(2) == 0u && row_plan_from_env(3) == 0u && row_plan_from_env(4) == 0u
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
          }},
-        {"DS41_TP2_EVICTION", "corouted", kValue, [] {
-             // The same on two nodes.
+        {"DS41_TP2_EVICTION", "corouted-next", kValue, [] {
+             // Two nodes: corouted.
              ds41::tp2::EvictionPolicy p{}, p2{};
              const bool ok = ds41::tp2::parse_eviction_policy(nullptr, 1, p) && ds41::tp2::parse_eviction_policy(nullptr, 2, p2) &&
                              p2 == ds41::tp2::EvictionPolicy::CoRouted;
              return std::string(ok ? ds41::tp2::eviction_policy_name(p) : "other");
+         }},
+        {"DS41_TP2_CAP_PROFILE", "routed", kValue, [] {
+             // Two nodes: entropy.
+             using ds41::tp2_budget::default_cap_profile;
+             const bool ok = default_cap_profile(2) == ds41::tp2_budget::CapProfile::Entropy;
+             return std::string(ok ? ds41::tp2_budget::cap_profile_name(default_cap_profile(1)) : "other");
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return only_at_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
@@ -595,7 +601,7 @@ void check_unlisted_test_switches(const std::vector<Row>& rows) {
     const std::set<std::string> not_switches = {
         "DS41_SPEC_VERIFY_MODE", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_C",
         "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE", "DS41_C1_PIPE_ALLOW_DYNK",
-        "DS41_BENCH_TOKENIZER", "DS41_TP2_CAP_PROFILE"};
+        "DS41_BENCH_TOKENIZER"};
     std::set<std::string> listed;
     for (const auto& r : rows) listed.insert(r.name);
     const std::regex var("\"(DS41_[A-Z0-9_]+)\"");

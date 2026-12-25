@@ -2635,7 +2635,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
     const char* env_cap_profile = std::getenv("DS41_TP2_CAP_PROFILE");
     ds41::tp2_budget::CapProfile cap_profile{};
-    if (!ds41::tp2_budget::parse_cap_profile(env_cap_profile, cap_profile)) {
+    if (!ds41::tp2_budget::parse_cap_profile(env_cap_profile, weights_->world_size(), cap_profile)) {
         if (err_out) {
             *err_out = std::string("DS41_TP2_CAP_PROFILE must be entropy, routed or tail, got '") + env_cap_profile + "'";
         }

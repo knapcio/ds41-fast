@@ -366,14 +366,17 @@ static void test_cap_profile() {
     using Caps = std::array<uint32_t, tp2::kNumLayers>;
 
     bud::CapProfile p = bud::CapProfile::Tail;
-    REQ_CHECK(bud::parse_cap_profile(nullptr, p) && p == bud::CapProfile::Entropy);
-    REQ_CHECK(bud::parse_cap_profile("", p) && p == bud::CapProfile::Entropy);
-    REQ_CHECK(bud::parse_cap_profile("tail", p) && p == bud::CapProfile::Tail);
-    REQ_CHECK(std::string(bud::cap_profile_name(p)) == "tail");
-    REQ_CHECK(bud::parse_cap_profile("entropy", p) && p == bud::CapProfile::Entropy);
-    REQ_CHECK(bud::parse_cap_profile("routed", p) && p == bud::CapProfile::Routed);
-    REQ_CHECK(std::string(bud::cap_profile_name(p)) == "routed");
-    REQ_CHECK(!bud::parse_cap_profile("Tail", p) && !bud::parse_cap_profile("1", p));
+    for (const int world : {1, 2, 3, 4}) {
+        const bud::CapProfile def = world == 1 ? bud::CapProfile::Routed : bud::CapProfile::Entropy;
+        for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+            p = bud::CapProfile::Tail;
+            REQ_CHECK(bud::parse_cap_profile(unset, world, p) && p == def);
+        }
+        for (const bud::CapProfile named : {bud::CapProfile::Entropy, bud::CapProfile::Routed, bud::CapProfile::Tail}) {
+            REQ_CHECK(bud::parse_cap_profile(bud::cap_profile_name(named), world, p) && p == named);
+        }
+        REQ_CHECK(!bud::parse_cap_profile("Tail", world, p) && !bud::parse_cap_profile("1", world, p));
+    }
 
     const auto caps_of = [](uint32_t avg, bud::CapProfile profile) {
         Caps caps{};

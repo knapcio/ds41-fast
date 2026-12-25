@@ -605,10 +605,19 @@ enum class CapProfile : uint8_t { Entropy = 0, Tail = 1, Routed = 2 };
 
 inline constexpr int kCapProfileTailFirstLayer = 20;
 
+// Default: Routed at W=1. Other world sizes keep the entropy weights until `routed` is measured there.
+inline constexpr CapProfile default_cap_profile(int world_size) noexcept {
+    return world_size == 1 ? CapProfile::Routed : CapProfile::Entropy;
+}
+
 // False for an unknown name, so a typo stops the boot instead of picking a profile silently.
-inline bool parse_cap_profile(const char* name, CapProfile& out) noexcept {
-    out = CapProfile::Entropy;
-    if (name == nullptr || name[0] == '\0' || std::strcmp(name, "entropy") == 0) return true;
+inline bool parse_cap_profile(const char* name, int world_size, CapProfile& out) noexcept {
+    out = default_cap_profile(world_size);
+    if (name == nullptr || name[0] == '\0') return true;
+    if (std::strcmp(name, "entropy") == 0) {
+        out = CapProfile::Entropy;
+        return true;
+    }
     if (std::strcmp(name, "tail") == 0) {
         out = CapProfile::Tail;
         return true;
