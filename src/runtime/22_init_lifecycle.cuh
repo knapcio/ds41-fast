@@ -2982,6 +2982,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (!preload_ok) {
         return false;
     }
+    tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
 
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path

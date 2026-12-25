@@ -132,6 +132,15 @@ std::array<uint32_t, L> split_loan(const std::array<uint32_t, L>& base, const st
     return out;
 }
 
+// Adds the shares of the layers to the residency digest that two ranks compare at start. The base slots alone do not show
+// every difference: with the smallest total, two DS41_TP2_CAP_PROFILE values give the same ones and lend differently.
+template <size_t L>
+uint64_t fold_split(uint64_t digest, const std::array<uint32_t, L>& loan) noexcept {
+    if (std::all_of(loan.begin(), loan.end(), [](uint32_t n) { return n == 0u; })) return digest;
+    for (const uint32_t n : loan) digest = (digest ^ n) * 1099511628211ULL;
+    return digest;
+}
+
 // Who has the memory, for the forward pass that starts now.
 enum class Step : uint8_t { Keep, Lend, TakeBack };
 
