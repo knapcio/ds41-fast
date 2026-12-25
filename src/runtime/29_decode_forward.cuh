@@ -540,8 +540,16 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in forward_tokens";
         return false;
     }
-    if (!tp2_ws_claim(M, err_out)) return false;
-    const Tp2WsPass ws_pass(*this, M);
+    // Split prefill places the parts of the ranks by the capacity of a buffer, so it needs all of it whatever M is.
+    const int ws_rows = sp_prefill_eligible_for_rows(M) ? ds41::tp2_ws::kAllRows : M;
+    if (!tp2_ws_claim(ws_rows, err_out)) return false;
+    const Tp2WsPass ws_pass(*this, ws_rows);
+    // Slots that a group of prefills has given back are empty and can lower the limit of the split path. They fill up
+    // again, and all ranks count them here, in the same state.
+    if (tp2_split_decode_row_limit() < tp2_split_rows_with(ds41::tp2::kNumExperts)) {
+        if (!tp2_quiesce_decode(err_out)) return false;
+        tp2_proxy_.count_residents();
+    }
     pb_cert_zhat_active_ = false;
     pb_cert_zhat_M_ = 0;
 

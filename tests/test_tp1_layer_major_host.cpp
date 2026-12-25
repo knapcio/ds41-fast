@@ -1111,9 +1111,15 @@ void test_lending() {
         }
     };
     check_residents(true);
+    CHECK(dir.fewest_residents() == ds41::tp2::kNumExperts); // every slot that is left has an expert
     CHECK(!dir.layer_mut(39).expand_loan(1u)); // no loan in both directions
     dir.return_slots();
     check_residents(false); // the slots are back and empty, the others never moved
+    uint32_t fewest = ds41::tp2::kNumExperts;
+    for (uint32_t l = 0u; l < uint32_t(ds41::kNumLayers); ++l) {
+        if (loan.slots[l] > 0u) fewest = std::min(fewest, dir.layer(l).base_cap() - loan.slots[l]);
+    }
+    CHECK(fewest < ds41::tp2::kNumExperts && dir.fewest_residents() == fewest);
 
     // A pinned slot is never lent, and one layer that cannot lend stops the whole loan.
     ds41::tp2::Tp2ExpertCacheConfig cfg{};
@@ -1170,7 +1176,11 @@ void test_lending_with_proxy() {
 
     proxy.return_resident_slots();
     CHECK(cache.layer(L).base_cap() == SimPool::kCap && cache.layer(L).eid_of_slot(2u) == ds41::tp2::kInvalidExpert);
+    CHECK(cache.fewest_residents() == SimPool::kCap - 2u);
     CHECK(proxy.submit_and_wait_layer(L, gone, 2u, 2u, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
+    CHECK(cache.fewest_residents() == SimPool::kCap - 2u); // the same for a whole pass
+    proxy.count_residents();
+    CHECK(cache.fewest_residents() == ds41::tp2::kNumExperts);
     for (const uint16_t e : gone) {
         const uint8_t* const ref = table->load_hot_ptr_acquire(L, e);
         CHECK(ref != nullptr && cache.layer(L).slot_of(e) >= 2 && slot_matches_blob(ref, pool.file.of(L, e)));

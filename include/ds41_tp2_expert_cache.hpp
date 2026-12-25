@@ -42,6 +42,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -2239,6 +2240,7 @@ public:
         if (!validate_order_table(order)) return false;
 
         cfg_ = cfg;
+        fewest_residents_ = kNumExperts;
         if (cfg.has_explicit_layer_caps) {
             uint64_t sum = 0ULL;
             min_base_cap_ = kNumExperts;
@@ -2346,6 +2348,18 @@ public:
         uint32_t mn = kNumExperts;
         for (const auto& layer : layers_) mn = std::min(mn, layer.base_cap());
         return mn;
+    }
+
+    // Residents of the emptiest layer that has free base slots, which are those that a prefill has given back.
+    // kNumExperts: no layer has any. From the last count_residents(), so it does not change during a forward pass.
+    uint32_t fewest_residents() const noexcept { return fewest_residents_; }
+
+    void count_residents() noexcept {
+        fewest_residents_ = kNumExperts;
+        for (const auto& layer : layers_) {
+            const uint32_t n = layer.resident_count();
+            if (n < layer.base_cap()) fewest_residents_ = std::min(fewest_residents_, n);
+        }
     }
 
     uint32_t min_layer_cap() const noexcept {
@@ -2613,14 +2627,17 @@ public:
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             if (slots[l] > 0u && !layers_[l].can_lend_slots(slots[l])) return false;
         }
+        out_evicted.reserve(std::accumulate(slots.begin(), slots.end(), size_t{0})); // no exception stops this halfway
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             if (slots[l] > 0u) (void)layers_[l].lend_slots(slots[l], out_evicted);
         }
+        count_residents();
         return true;
     }
 
     void return_slots() noexcept {
         for (auto& layer : layers_) layer.return_slots();
+        count_residents();
     }
 
     const Tp2LayerDirectory& layer(uint32_t l) const noexcept { return layers_[l]; }
@@ -2679,6 +2696,7 @@ private:
     uint32_t                                    max_pin_        = 0u;
     Tp2ResidencyAgreement                       agreement_{};
     uint64_t                                    startup_digest_ = 0ULL;
+    uint32_t                                    fewest_residents_ = kNumExperts; // see fewest_residents()
     LayerOrderTable                             preload_order_{};
     std::array<Tp2LayerDirectory, kNumLayers>   layers_{};
     GlobalExpertSlotPool                        global_pool_{};
