@@ -116,6 +116,7 @@ constexpr Arm kArms[] = {
     {"halfregq fast mxfp8, RoPE", 7, false},     // arm 5 with the RoPE of Q in this kernel (DS41_PREFILL_DENSE_PERSIST)
 };
 constexpr int kNumArms = int(sizeof(kArms) / sizeof(kArms[0]));
+constexpr int kForgotten = 8;                    // arm 7, but nobody applies the RoPE: has to differ
 
 struct World {
     Shape s;
@@ -190,9 +191,9 @@ struct World {
             return;
         }
         const int  fast  = arm == 2 || arm == 6 ? 0 : arm == 4 || (arm >= 5 && s.csa) ? 3 : s.csa ? 2 : 1;
-        const bool mxfp8 = arm == 5 || arm == 7;
+        const bool mxfp8 = arm == 5 || arm >= 7;
         CHECK_CUDA(cq::launch_prefill_csa2_flash_attn_cqsp64(
-            arm == 7 ? q_no_rope.p : q.p, arm == 6 ? nullptr : kv.p, win.p, ring.p, nullptr, keys, table.p, topk.p,
+            arm >= 7 ? q_no_rope.p : q.p, arm == 6 ? nullptr : kv.p, win.p, ring.p, nullptr, keys, table.p, topk.p,
             topk_n.p, slot.p, pos.p, sink.p, pack::DTYPE_F32, freqs.p, nullptr, o.fp8.p, o.sc.p, scale, s.m, kLayer, kLayers,
             src, ratio, pages, nullptr, 0,
             s.p0, s.csa && arm != 6 ? phys.p : nullptr, /*qtiled_mode_override=*/arm == 6 ? 0 : 2,
@@ -227,6 +228,9 @@ unsigned long long parity(World& w) {
         bad += d;
         std::printf(" %s %llu%s", a.name, d, a.id + 1 < kNumArms ? "," : "\n");
     }
+    out.reset(0x5A);
+    w.run(kForgotten, out);
+    CHECK_TRUE(count(ref.fp8, &out.fp8) != 0, "the comparison missed a Q without its RoPE");
     // The comparison has to see one changed byte.
     uint8_t v;
     CHECK_CUDA(cudaMemcpy(&v, out.fp8.p + out.fp8.n / 2, 1, cudaMemcpyDeviceToHost));
