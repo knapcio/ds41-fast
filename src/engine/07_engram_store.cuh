@@ -292,14 +292,24 @@ public:
                         continue;
                     }
 
-                    const uint64_t file_pages = rdr->file_size() / ds41::engram::kPageBytes;
-                    const uint64_t max_local_rows = file_pages * ds41::engram::kRowsPerPackedPage;
-                    if (max_local_rows > 0) {
+                    if (rdr->file_size() >= ds41::engram::kPageBytes) {
                         uint64_t tot = default_rows[i];
                         uint64_t part = (tot + static_cast<uint64_t>(world_size) - 1u) / static_cast<uint64_t>(world_size);
                         uint64_t start_r = std::min(static_cast<uint64_t>(rank) * part, tot);
                         uint64_t end_r = std::min(static_cast<uint64_t>(rank + 1) * part, tot);
-                        if (max_local_rows < end_r - start_r) return false;
+                        // The file has no header. Only its size tells a part of two from a part of four, and the wrong one
+                        // has other rows at the same offsets. Every release has written this size, the last page padded.
+                        const uint64_t want_bytes = (end_r - start_r + ds41::engram::kRowsPerPackedPage - 1u) /
+                            ds41::engram::kRowsPerPackedPage * ds41::engram::kPageBytes;
+                        if (rdr->file_size() != want_bytes) {
+                            std::fprintf(stderr,
+                                "[ds41_engine] rank=%d FATAL: Engram table %s has %llu bytes, rank %d of %d nodes needs %llu. It was made for another "
+                                "number of nodes or is incomplete. Make it again: python3 pack/export_aux_tables_1214.py --model-dir <model> "
+                                "--world-size %d --out-dir <pack> --split-engram\n",
+                                rank, cand_path.c_str(), static_cast<unsigned long long>(rdr->file_size()), rank, world_size,
+                                static_cast<unsigned long long>(want_bytes), world_size);
+                            return false;
+                        }
                         ls.reader = std::move(rdr);
                         ls.is_packed4k = true;
                         ls.is_balanced_v2 = false;
