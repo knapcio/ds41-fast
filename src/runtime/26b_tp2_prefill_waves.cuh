@@ -322,13 +322,13 @@ bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
 // Makes a planned expert resident, from the slot `src` that a wave has just used. Runs behind the compute of that wave
 // and before the event that frees the slot.
 bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
-                                    std::string* err_out, bool used) {
+                                    std::string* err_out) {
     uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // free again: every launch clears it first
     const bool ok = src != nullptr && tp2_proxy_.admit_prefill_expert(seed, [&](uint8_t* dst_ref) {
         return check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
                               dst_ref, src, static_cast<size_t>(tp2_pool_backing_.slot_bytes), d_pool_used,
                               tp2_gpu_fault_dev_, sm_count_, stream_), "tp2 prefill seed copy", err_out);
-    }, used);
+    });
     if (ok) return true;
     poison_nvme_offload();
     if (err_out && err_out->empty()) *err_out = "DS41_TP2_PREFILL_SEED admission failed";

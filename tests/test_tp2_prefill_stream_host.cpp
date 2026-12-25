@@ -63,7 +63,7 @@ public:
     bool wait_cqes(uint32_t want, bool, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
         out.clear();
         fault = NvmeFaultCode::None;
-        while (out.size() < want && !flying_.empty()) land(out);
+        while (out.size() < want && flying_.size() > stuck) land(out);
         return true;
     }
     size_t in_flight() const { return flying_.size(); }
@@ -239,6 +239,40 @@ void a_failed_read_ends_the_sweep() {
     }
 }
 
+// After a failed read that nobody needed, the stream starts from the beginning and reads the right bytes.
+void a_reset_takes_back_a_failed_read() {
+    for (const bool thread : {false, true}) for (const bool hook : {false, true}) for (int late = 0; late < 2; ++late) {
+        Rig rig(8u, 15u, thread);
+        const auto read = [&](int layer, const std::vector<uint16_t>& eids) {
+            const auto n = static_cast<uint32_t>(eids.size());
+            rig.stream.begin_layer(layer, eids);
+            if (rig.stream.next_wave(0u, {n, n}) != n) return false;
+            for (const uint16_t e : eids) CHECK(holds(rig.stream.slot_ref(layer, e), static_cast<uint32_t>(layer), e));
+            const uint64_t id = rig.stream.next_id();
+            CHECK(rig.stream.launched(id, 0u, n, {}, [] { return true; }));
+            rig.gpu_done.store(id);
+            return true;
+        };
+        if (late) CHECK(read(1, {4, 5}) && rig.stream.reset()); // also without a failure
+        if (hook) rig.stream.fail_next_read();
+        else      rig.drive->fail_after.store(3);
+        CHECK(!read(2, {1, 2, 3, 9}) && rig.stream.failed());
+        CHECK(rig.stream.reset() && !rig.stream.failed() && rig.drive->in_flight() == 0u && !rig.engine.is_faulted());
+        for (const uint16_t e : {1, 2, 3, 9}) CHECK(rig.stream.slot_ref(2, e) == nullptr);
+        for (int layer = 3; layer < 9; ++layer) CHECK(read(layer, {1, 2, 3, 9, 20, 21, 22, 23}));
+        CHECK(rig.stream.finish_reads() && rig.stream.drain());
+    }
+    // The ring is dead, or a read does not come back: the drive may still write, so the stream stays failed.
+    for (const bool stuck : {false, true}) {
+        Rig rig(8u, 16u, false, 4u, /*timeout_ms=*/30u);
+        rig.drive->stuck = stuck;
+        rig.stream.begin_layer(0, {1, 2});
+        rig.stream.pump();
+        if (!stuck) rig.engine.force_fault(NvmeFaultCode::IoError);
+        CHECK(!rig.stream.reset() && rig.stream.failed() && !rig.stream.reset() && !rig.stream.drain());
+    }
+}
+
 // A read ahead that no layer takes fails after the last wave. The prefill has to see it before it ends.
 void a_failed_unused_read_fails_the_prefill() {
     for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
@@ -363,6 +397,7 @@ int main() {
         g_slot = slot;
         a_right_guess_is_read_once();
         a_failed_read_ends_the_sweep();
+        a_reset_takes_back_a_failed_read();
         a_failed_unused_read_fails_the_prefill();
         the_end_of_a_prefill_waits_for_the_drive_only();
         a_dropped_guess_stops_reading();

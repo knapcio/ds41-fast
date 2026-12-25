@@ -287,6 +287,32 @@ public:
         }
     }
 
+    // Empties every slot and takes back a failed read, for reads that no request asked for (DS41_TP2_IDLE_LOAD). The
+    // caller has waited for the GPU. Waits for the reads that are still open. False if they do not come back or the ring
+    // is faulted: the drive may still write into the slots, and the stream stays failed.
+    bool reset() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!engine_) return true;
+        while (in_flight_ > 0u) {
+            results_.clear();
+            if (!engine_->collect_read_ahead(results_, /*wait=*/true) || results_.empty()) break;
+            in_flight_ -= std::min(in_flight_, static_cast<uint32_t>(results_.size()));
+        }
+        if (in_flight_ > 0u || engine_->is_faulted()) {
+            failed_ = true;
+            return false;
+        }
+        queue_.clear();
+        needed_.clear();
+        next_ = certain_ = 0u;
+        cur_ = layer_ = -1;
+        slots_.assign(slots_.size(), State{});
+        done_ = launched_;
+        failed_ = fail_next_ = false;
+        set_busy_locked(false);
+        return true;
+    }
+
     // Test hook: the next request that lands counts as failed.
     void fail_next_read() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -524,7 +550,7 @@ private:
     int                       layer_ = -1;
     uint32_t                  in_flight_ = 0u;
     uint64_t                  launched_ = 0ULL, done_ = 0ULL;
-    std::atomic<bool>         failed_{false}; // stays set: the runtime reports it as a fault of the offload
+    std::atomic<bool>         failed_{false}; // stays set, except for reset(): the runtime reports it as a fault of the offload
     bool                      stop_ = false, fail_next_ = false, arbiter_busy_ = false;
     bool                      drive_busy_ = false, idle_full_ = false; // since since_ns_
     uint64_t                  since_ns_ = 0ULL;

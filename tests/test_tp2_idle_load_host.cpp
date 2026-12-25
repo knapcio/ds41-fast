@@ -205,7 +205,7 @@ void test_proxy(bool compact, bool compact_file) {
         ++seq;
         CHECK(proxy.submit_and_wait_layer(L, eids.data(), static_cast<uint32_t>(eids.size()), seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
     };
-    const auto check_all = [&] {
+    const auto check_all = [&](uint32_t want = kCap) {
         uint32_t n = 0u;
         for (uint16_t e = 0u; e < kNumExperts; ++e) {
             const uint8_t* const ref = table->load_hot_ptr_acquire(L, e);
@@ -215,7 +215,7 @@ void test_proxy(bool compact, bool compact_file) {
             CHECK(ref == pool.backing.resident_slot_ptr(L, static_cast<uint32_t>(cache.layer(L).slot_of(e))));
             CHECK(slot_matches_blob(ref, pool.file.of(L, e)));
         }
-        CHECK(n == kCap);
+        CHECK(n == want);
     };
     std::vector<uint8_t> bank(pool.backing.slot_bytes);
     for (uint16_t round = 0u; round < 4u; ++round) {
@@ -237,6 +237,36 @@ void test_proxy(bool compact, bool compact_file) {
         CHECK(cache.layer(L).is_resident(text) && cache.layer(L).is_resident(static_cast<uint16_t>(text + 1u)));
         read({text, static_cast<uint16_t>(text + 2u)}); // the loaded ones leave first
         CHECK(cache.layer(L).is_resident(static_cast<uint16_t>(text + 1u)));
+        check_all();
+    }
+    // A copy fails, the second of a piece or a check after both: the slots of the piece are empty, nothing is latched,
+    // and the next steps fill them again with the right bytes.
+    for (const bool second : {true, false}) {
+        read({200, 201});
+        std::array<uint32_t, kNumExperts> value{};
+        value[340] = 9u;
+        value[341] = 8u;
+        std::vector<PrefillAdmitEntry> plan;
+        proxy.plan_idle_load(L, value, /*worst=*/2u, /*max_admit=*/4u, plan);
+        CHECK(plan.size() == 2u);
+        for (size_t i = 0u; i < 2u; ++i) {
+            CHECK(pool.file.read(idx.byte_offset_of[L][plan[i].expert_id], bank.data(), static_cast<uint32_t>(bank.size())));
+            const bool fails = second && i == 1u;
+            CHECK(proxy.admit_prefill_expert(plan[i], [&](uint8_t* dst) {
+                std::memset(const_cast<uint8_t*>(slot_ref_address(dst)), 0xEE, 4096u); // half a copy
+                return !fails && write_resident_slot(dst, bank.data(), bank.size(), host_copy);
+            }, /*used=*/false) != fails);
+        }
+        proxy.drop_idle_experts(plan);
+        proxy.drop_idle_experts(plan); // they are gone already
+        check_all(kCap - 2u);
+        CHECK(!proxy.is_faulted() && cache.layer(L).verify_invariants() && cache.fewest_residents() == kCap - 2u);
+        for (const auto& p : plan) {
+            CHECK(!cache.layer(L).is_resident(p.expert_id) && !cache.layer(L).is_resident(static_cast<uint16_t>(p.victim_eid)));
+        }
+        read({340, 341});
+        check_all();
+        read({360, 361});
         check_all();
     }
     CHECK(proxy.fault_code() == NvmeFaultCode::None);
