@@ -632,6 +632,8 @@ public:
 
         const int m_sp_stride = static_cast<int>(ds41::tp::sp_stride(max_prefill_chunk, world_size_));
         const size_t pad_M = padded_rows(max_prefill_chunk);
+        // tp2_stage_a::auto_headroom_mib() counts on what this leaves out.
+        const bool fit = tp_policy_.nvme_offload && ds41::scratch_arena::env_scratch_fit();
 
         for (int li = 0; li < 2; ++li) {
             if (!layers_[li].active || !layers_[li].reader) continue;
@@ -686,7 +688,10 @@ public:
             touch_vec(sc.row_ids, total_req);
             touch_vec(sc.owned_out_idx, est_k);
             touch_vec(sc.owned_gids, est_k);
-            if (!own_raw_rows(max_prefill_chunk)) touch_vec(sc.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
+            // Rows that go straight into the pinned buffer and the packets never pass through raw_rows.
+            const bool direct_rows = own_raw_rows(max_prefill_chunk) || (fit && sparse_elig && gpu_dequant_enabled_ &&
+                                                                         direct_dst_enabled_ && coalesce_enabled_);
+            if (!direct_rows) touch_vec(sc.raw_rows, est_k * ds41::engram::kPhysicalRowBytes);
             touch_vec(sc.miss_indices, est_k);
             if (cache_enabled_) sc.cache_lookups.reserve(est_k);
             if (sparse_elig) {
@@ -697,7 +702,8 @@ public:
                 }
                 touch_vec(sc.sparse_own_indices, est_share);
             }
-            if (p32k_double_buf_enabled_ && sparse_elig) {
+            // With expert offload, two chunks share the encoder sweeps and never run as a pair (tp2_layer_major_ready()).
+            if (p32k_double_buf_enabled_ && sparse_elig && !fit) {
                 if (gpu_dequant_enabled_) {
                     const size_t c1_raw_bytes =
                         pf_rows * ds41::runtime::kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;

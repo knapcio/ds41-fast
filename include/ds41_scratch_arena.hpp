@@ -355,6 +355,7 @@ bool bind_runtime_scratch_arena(
 }
 
 // DS41_SCRATCH_FIT (on): one rank sizes d_o_local_ and the pair rows for the passes it has. 0 gives both a full chunk.
+// With expert offload it also leaves out Engram buffers that no pass uses (engram_p32k_dbuf::offload_spare_mib()).
 inline bool env_scratch_fit() noexcept {
     return ds41::parse_bool_with_default(std::getenv("DS41_SCRATCH_FIT"), true);
 }
