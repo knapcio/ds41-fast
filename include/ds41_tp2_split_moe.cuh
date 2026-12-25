@@ -266,9 +266,9 @@ inline constexpr bool tp2_should_use_w1w3_m32(int M, bool decode_m32_enabled) no
     return (M >= kTp2PrefillW13M32MinM) || (decode_m32_enabled && M >= kTp2DecodeW13M32MinM);
 }
 
-// DS41_TP2_DECODE_STREAM=1: a decode pass reads its experts straight into registers in address order
+// DS41_TP2_DECODE_STREAM, on by default: a decode pass reads its experts straight into registers in address order
 // (ds41_split_strips.cuh): the resident ones in one launch, and W2 of the cold ones. 0: staged in shared memory.
-inline constexpr bool kTp2DecodeStreamDefault = false;
+inline constexpr bool kTp2DecodeStreamDefault = true;
 
 inline bool parse_tp2_decode_stream_env(const char* v) noexcept {
     return v == nullptr || v[0] == '\0' ? kTp2DecodeStreamDefault : v[0] != '0';

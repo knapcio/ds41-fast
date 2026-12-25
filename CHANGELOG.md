@@ -80,6 +80,14 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Repeated benchmark prompt, 128K | 3,692&nbsp;tok/s | 3,864&nbsp;tok/s |
   | Ordinary text, 31,470 tokens | 1,259&nbsp;tok/s | 1,561&nbsp;tok/s |
 
+- **Faster decode steps (one and two Sparks, `DS41_TP2_DECODE_STREAM=1`, on):** a decode step reads the experts in RAM straight into GPU registers, in address order and all three weight matrices in one kernel, instead of staging them in shared memory. The answers were identical with and without it. Averages of six prompts of each kind at 2,200&nbsp;MHz, temperature 0, 300 generated tokens each:
+
+  | Prompts | Two Sparks, off | Two Sparks, on | One Spark, off | One Spark, on |
+  | :--- | ---: | ---: | ---: | ---: |
+  | Prose | 41.9&nbsp;tok/s | 46.2&nbsp;tok/s | 17.0&nbsp;tok/s | 17.6&nbsp;tok/s |
+  | Code | 50.9&nbsp;tok/s | 56.3&nbsp;tok/s | 16.9&nbsp;tok/s | 17.4&nbsp;tok/s |
+  | Structured text | 75.5&nbsp;tok/s | 84.5&nbsp;tok/s | 30.6&nbsp;tok/s | 31.9&nbsp;tok/s |
+
 - **Drafting (one and two Sparks):** draft length follows the number of missing experts (`DS41_TP2_DYNAMIC_K`, `DS41_TP2_KNAPSACK_K`), and unlikely drafts are dropped before the first layer (`DS41_TP2_DEAD_ROWS_TAU`). After 15 steps without a draft, one step tries again, so that drafting cannot stay off by mistake. On two Sparks a single request with a temperature above 0 can draft up to eight tokens when its drafts hold (`DS41_TP2_C1_PLANNER_DEPTH=1`). Compared with five, that measured 0.5 to 2% faster for prose and code and 7 to 9% faster for structured text, with the same output. At temperature 0 structured text was 17% slower with it, so the limit stays at five there. On one Spark it made no difference and is off. With one active request, the engine can also drop the last drafts in the middle of a pass when the experts they need cost too many reads ("cold shield", `DS41_TP2_COLD_SHIELD=1`). The output stays the same. This is opt-in, because it did not make decoding faster.
 - **No copies after short repeats (one and two Sparks, `DS41_COPY_FIRST=0`):** as in v0.18.0, text is copied without the draft model only after a repeat of six or more tokens (`DS41_C1_PLD`). `DS41_COPY_FIRST=1` also copies after shorter repeats. At temperature 0 two tokens were enough for that, and most of these copies failed. This matters at temperature 0; above it, copies need four repeated tokens and almost never happened. The output is the same. One request, temperature 0, 2,200&nbsp;MHz:
 

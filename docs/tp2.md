@@ -190,6 +190,7 @@ The launcher sets good values for two Sparks by itself. These are the ones worth
 | `DS41_COPY_FIRST` | `0` | `1` copies up to five tokens from the last 512 instead of running the draft model. At temperature 0 a repeat of two tokens is enough, and most such copies fail, so decoding gets slower. Longer repeats, from six tokens, are copied either way. The output does not change |
 | `DS41_DSPARK_HEAD_G16` | `1` | The draft model uses the 4-bit form of the LM head, which saves memory. It changes what is drafted, never the output. `0` uses the INT8 head. With three or four Sparks the default is `0` |
 | `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model takes its exact scores from the LM head of the main model. `0` keeps a packed INT8 copy for that, which needs 281&nbsp;MiB more per Spark. The output is the same. With three or four Sparks the default is `0` |
+| `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step. `0` uses the older ones, with the same output bits |
 | `DS41_TP2_PREFILL_TMA` | `1` | Faster tensor-core kernels for prefill chunks of 4,096 tokens or more. `0` uses the scalar kernels, with the same output bits |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading experts while the GPU computes a prompt, and starts on the next layer early. `0` reads them bank by bank, with the same output bits |
 | `DS41_TP2_PREFILL_BANK_SLOTS` | `8` | Places that each of the two prefill banks has for itself; it borrows 32 more from decoding. `32` gives waves of 64 experts for 432&nbsp;MiB more memory |
