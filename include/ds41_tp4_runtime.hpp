@@ -767,7 +767,13 @@ inline bool preload_residency_from_expb(
     }
 
     ds41::tp2::abi_host_to_gpu_dma_fence();
-    out_residency_digest_u64 = cache_dir.startup_digest_u64();
+    // The loan slots of the layers count too: they join the directory only later, on both ranks at once.
+    uint64_t digest = cache_dir.startup_digest_u64();
+    if (digest != 0ULL && std::any_of(backing.loan_count.begin(), backing.loan_count.end(), [](uint32_t n) { return n != 0u; })) {
+        for (const uint32_t n : backing.loan_count) digest = ds41::tp2::detail::fnv_mix_u32(digest, n);
+        if (digest == 0ULL) digest = 1ULL; // 0 means "no digest"
+    }
+    out_residency_digest_u64 = digest;
     return out_residency_digest_u64 != 0ULL;
 }
 

@@ -248,7 +248,7 @@ bool Ds41Tp4Runtime::init(
         if (err_out) *err_out = "Teardown quarantined Ds41Tp4Runtime during re-initialization";
         return false;
     }
-    if (!weights || cfg.max_slots <= 0 || cfg.max_batch_tokens <= 0 || cfg.max_batch_tokens > kMaxPrefillBatch) {
+    if (!weights || cfg.max_slots <= 0 || cfg.max_slots > kMaxSlots || cfg.max_batch_tokens <= 0 || cfg.max_batch_tokens > kMaxPrefillBatch) {
         if (err_out) *err_out = "Invalid Ds41Tp4Runtime init arguments";
         return false;
     }
@@ -533,12 +533,11 @@ bool Ds41Tp4Runtime::init(
     // (ds41_tp2_ws_loan.hpp).
     tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
     tp2_ws_tails_.clear();
-    if (!ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), tp2_ws_mode_)) {
+    if (tp2_offload_planned && !ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), tp2_ws_mode_)) {
         if (err_out) *err_out = "DS41_TP2_WS_LOAN must be 0, 1 or 2";
         destroy();
         return false;
     }
-    if (!tp2_offload_planned) tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
     const bool ws_loan = tp2_ws_mode_ != ds41::tp2_ws::Mode::Off;
     const auto alloc_rows = [&](auto&& alloc, auto** ptr, size_t rows, size_t row_bytes, const char* tag) {
         if (!alloc(ptr, rows * row_bytes, tag)) return false;
@@ -2391,7 +2390,8 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     const auto loan_slots = [&](uint64_t stride) { // the pool of Mode A alone can hold slots in other memory
         return is_mode_a ? ds41::tp2_ws::count_slots(ds41::tp2_ws::cut_slots(tp2_ws_tails_, stride)) : 0u;
     };
-    const uint64_t own_vote = ds41::tp2_ws::slot_vote(local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes));
+    const uint64_t own_vote = ds41::tp2_ws::slot_vote(local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes),
+                                                      tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP")));
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
     if (can_vote && !comm_.allgather_host_small(&own_vote, votes.data(), sizeof(uint64_t), comm_seq_++)) {
@@ -2399,6 +2399,10 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
         return false;
     }
     const uint64_t* all = can_vote ? votes.data() : nullptr;
+    if (!ds41::tp2_ws::auto_cap_agreed(own_vote, weights_->world_size(), all)) {
+        if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto is set on one rank only";
+        return false;
+    }
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
     if (local_ok != 0ULL && !out_compact) {
@@ -2990,7 +2994,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         ? ds41::tp2_wave_lm::parse_tp2_prefill_seed_env(std::getenv("DS41_TP2_PREFILL_SEED"), weights_->world_size())
         : 0u;
     tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::prefill_seed_startup_tag(
-        tp2_prefill_seed_max_, tp2_prefill_bank_slots_, ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream());
+        tp2_prefill_seed_max_, tp2_prefill_bank_slots_,
+        !prefill_stream && ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream()); // as in tp2_bulk_cold()
 
     // Initialize double-buffered PrefillColdBankController (never mutates decode cache LRU)
     ds41::tp2::PrefillBankConfig pf_cfg{};

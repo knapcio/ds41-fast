@@ -724,7 +724,8 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     auto run_mode_a_rank = [&](uint32_t rank,
                                const std::array<uint32_t, tp2::kNumLayers>& caps,
                                bool reverse_l0,
-                               uint64_t& out_digest) {
+                               uint64_t& out_digest,
+                               std::array<uint32_t, 2> loan = {}) { // loan slots of layers 0 and 1
         const auto expb_idx = make_synthetic_expb_index(rank, 2u, kTestSlotBytes, reverse_l0);
 
         // Mode A registers ONLY {staging_slab, pad_slab} (2 buffers: idx 0 & idx 1).
@@ -753,6 +754,9 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
             res_mem[l].assign(static_cast<size_t>(caps[l]) * static_cast<size_t>(kTestSlotBytes), 0u);
             backing.resident_layer_bases[l] = res_mem[l].data();
         }
+        backing.loan_begin    = caps;
+        backing.loan_count[0] = loan[0];
+        backing.loan_count[1] = loan[1];
 
         auto sim_read = [&](uint64_t file_offset, void* dst, uint32_t len) -> bool {
             if (file_offset < expb_idx.hdr.data_offset) return false;
@@ -826,6 +830,13 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     ds41::apply_tp2_residency_startup_agreement(sa_pair[1], dig_r1);
     std::string agree_err;
     REQ_CHECK(ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+
+    // The same number of loan slots shared out differently among the layers is a different start state.
+    uint64_t dig_loan = 0ULL, dig_same_loan = 0ULL, dig_other_loan = 0ULL;
+    run_mode_a_rank(0u, caps_a, false, dig_loan, {3u, 1u});
+    run_mode_a_rank(1u, caps_a, false, dig_same_loan, {3u, 1u});
+    run_mode_a_rank(1u, caps_a, false, dig_other_loan, {1u, 3u});
+    REQ_CHECK(dig_loan == dig_same_loan && dig_loan != dig_other_loan && dig_loan != dig_r0);
 
     run_mode_a_rank(1u, caps_a, true, dig_r1_rev);
     REQ_CHECK(dig_r1_rev != dig_r0);
