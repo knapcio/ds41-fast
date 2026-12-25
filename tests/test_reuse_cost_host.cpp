@@ -84,11 +84,11 @@ static void test_review_cases() {
     // A prompt of 1,500 tokens waits in the queue of the short ones and shares no pass, and neither does one with its last
     // 1,024 rows left or one behind a full pass.
     auto m = one_node();
-    m.note_waiting(1500, 1500);
-    m.note_waiting(2048, 2048);
-    m.note_waiting(20000, 1024);
+    m.note_waiting(1500, 1500, true);
+    m.note_waiting(2048, 2048, true);
+    m.note_waiting(20000, 1024, true);
     REQUIRE(m.waiting == 0 && rc::pays(15000, 10000, 0, m));
-    m.note_waiting(3000, 3000);
+    m.note_waiting(3000, 3000, true);
     REQUIRE(m.waiting == 1 && !rc::pays(15000, 10000, 0, m));
     REQUIRE(!rc::pays(15000, 10000, 0, one_node(3)) && rc::pays(15000, 10000, 0, one_node(4)));
     REQUIRE(rc::cold_cost(2048, one_node(1)) == rc::cold_cost(2048, one_node()));
@@ -96,6 +96,30 @@ static void test_review_cases() {
     // the decoder layers, and the cold prompt needs one pass for all.
     REQUIRE(rc::cost(5120, 4608, one_node()) > 5120 + 2 * rc::kEncoderPass + rc::kDecoderPass);
     REQUIRE(!rc::pays(33280, 28160, 4608, one_node()));
+
+    // A text of 6,000 tokens waits and then a picture prompt of 9,000: the scheduler stops collecting at the picture, so
+    // the checkpoint at 10,000 of 15,000 tokens pays. The last 6,000 rows of a picture prompt can be text, and those share.
+    auto pic = one_node();
+    pic.note_waiting(6000, 6000, true);
+    REQUIRE(!rc::pays(15000, 10000, 0, pic));
+    pic.note_waiting(9000, 9000, false);
+    REQUIRE(pic.waiting == 1 && pic.blocked && rc::pays(15000, 10000, 0, pic));
+    pic = one_node();
+    pic.note_waiting(22384, 6000, true);
+    REQUIRE(pic.waiting == 1 && !rc::pays(15000, 10000, 0, pic));
+    pic.note_waiting(9000, 1000, false); // too few rows for a shared pass: no matter
+    REQUIRE(!pic.blocked);
+
+    // Two nodes with DS41_TP2_LAYER_MAJOR=1. The scheduler cuts 20,886 tokens into 10,496 and 10,390, and such chunks do not
+    // go together. So the cold prompt needs two passes as well, and the replay of 7,062 rows pays.
+    rc::Passes two{C, 4, false, 0, 2048};
+    const auto a = plan(20886, 20866, 20886);
+    REQUIRE(!pays(a, two));
+    two.even_rows = ds41::prefill_even_rows(nullptr, 2);
+    REQUIRE(ds41::next_long_chunk(20886, C, two.even_rows) == 10496);
+    REQUIRE(rc::encoder_passes(20886, two) == 2 && pays(a, two));
+    REQUIRE(rc::encoder_passes(2 * C, two) == 1 && rc::encoder_passes(30000, two) == 1); // the rest is long enough
+    REQUIRE(ds41::prefill_even_rows(nullptr, 1) == 0);
 }
 
 static void test_no_shared_passes() {
