@@ -13,6 +13,7 @@
 #include "ds41_tp2_expert_cache.hpp"
 
 #include <array>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
