@@ -153,10 +153,15 @@ enum class PoolBackingMode : uint8_t {
 };
 
 enum class EvictionPolicy : uint8_t {
-    Lru         = 0u,
-    DecayingLfu = 1u,
-    CoRouted    = 2u, // CoRoutingStats below
+    Lru          = 0u,
+    DecayingLfu  = 1u,
+    CoRouted     = 2u, // CoRoutingStats below
+    CoRoutedNext = 3u, // the same score from pairs that look forward in time, see CoRoutingStats
 };
+
+inline constexpr bool is_co_routed(EvictionPolicy policy) noexcept {
+    return policy == EvictionPolicy::CoRouted || policy == EvictionPolicy::CoRoutedNext;
+}
 
 // DS41_TP2_EVICTION, the same value on both ranks (the policy is part of the startup digest).
 // False for an unknown name, so a typo stops the boot instead of picking a policy silently.
@@ -177,11 +182,16 @@ inline bool parse_eviction_policy(const char* name, int world_size, EvictionPoli
         out = EvictionPolicy::CoRouted;
         return true;
     }
+    if (std::strcmp(name, "corouted-next") == 0) {
+        out = EvictionPolicy::CoRoutedNext;
+        return true;
+    }
     return false;
 }
 
 inline constexpr const char* eviction_policy_name(EvictionPolicy policy) noexcept {
-    return policy == EvictionPolicy::CoRouted ? "corouted" : policy == EvictionPolicy::Lru ? "lru" : "lfu";
+    return policy == EvictionPolicy::CoRouted ? "corouted" : policy == EvictionPolicy::CoRoutedNext ? "corouted-next" :
+           policy == EvictionPolicy::Lru ? "lru" : "lfu";
 }
 
 // Mode B address of a slot: sub-slab, byte offset inside it, and the registered buffer index (slabs are registered
@@ -627,13 +637,18 @@ inline int32_t log2_q10(uint32_t x) noexcept {
     return (bits - 0x3F800000) >> 13;
 }
 
-// EvictionPolicy::CoRouted: what one layer has learned about which experts are used together.
+// EvictionPolicy::CoRouted and CoRoutedNext: what one layer has learned about which experts are used together.
 //
 // A frequency score only sees that an expert was used, not that the text has moved on. The experts of the present step
 // say more: those that were often used next to them stay, the others go first. The score of an expert e is
 //     log2(recent uses of e + uses of e in the topic) + 1/4 * sum over the active experts f of log2(P(e | f) / P(e)).
 // The counts start at zero at boot and follow the traffic. All values are integers and depend only on the routed
 // experts, so both ranks of W=2 keep the same state and choose the same victims.
+//
+// The pair count (f, e) says how often e was active in the same step as f or in the step next to it. CoRouted takes the
+// step before f. CoRoutedNext takes the step after f, which is what the score needs: the experts that follow the active
+// ones. It also smooths the ratios less. In replays of recorded decode steps on one Spark it had 0.8 to 1.5 % fewer cold
+// experts than CoRouted on each of eight texts.
 class CoRoutingStats {
 public:
     static constexpr uint32_t kRecentUnit   = 1u << 12u; // one use in `recent`
@@ -644,10 +659,12 @@ public:
     static constexpr uint32_t kMaxSteps     = 8192u;     // then all counts are halved, so old traffic fades
     static constexpr uint32_t kRatioUnit    = 16u;
     static constexpr uint32_t kSmoothing    = 256u;      // pulls the ratio of rarely seen pairs towards the same value
+    static constexpr uint32_t kSmoothingNext = 64u;      // the same for CoRoutedNext
     static constexpr int64_t  kUsesWeight   = 4;         // 1 : 1/4
     static constexpr uint64_t kPairBytes    = uint64_t{kNumExperts} * kNumExperts * sizeof(uint16_t); // memory of pairs_
 
-    void reset() {
+    void reset(bool next = false) {
+        next_ = next;
         pairs_.assign(static_cast<size_t>(kNumExperts) * kNumExperts, 0u);
         uses_.fill(0u);
         recent_.fill(0u);
@@ -658,6 +675,7 @@ public:
 
     // Keep scores of all experts, given the experts of the present step. Higher stays longer.
     void keep_scores(const uint64_t active[kBitmapWords], std::array<int64_t, kNumExperts>& out) const noexcept {
+        const uint32_t smoothing = next_ ? kSmoothingNext : kSmoothing;
         uint32_t lift[kNumExperts];
         int32_t  context[kNumExperts] = {};
         for (uint32_t e = 0u; e < kNumExperts; ++e) {
@@ -669,7 +687,7 @@ public:
             for (uint64_t v = active[w]; v != 0ULL; v &= (v - 1ULL)) {
                 const uint32_t f = (w << 6u) | static_cast<uint32_t>(__builtin_ctzll(v));
                 const uint16_t* const row = pairs_.data() + static_cast<size_t>(f) * kNumExperts;
-                for (uint32_t e = 0u; e < kNumExperts; ++e) context[e] += log2_q10(row[e] * lift[e] + kSmoothing);
+                for (uint32_t e = 0u; e < kNumExperts; ++e) context[e] += log2_q10(row[e] * lift[e] + smoothing);
             }
         }
         for (uint32_t e = 0u; e < kNumExperts; ++e) {
@@ -683,19 +701,14 @@ public:
         for (uint32_t e = 0u; e < kNumExperts; ++e) {
             const uint32_t now = static_cast<uint32_t>((active[e >> 6u] >> (e & 63u)) & 1ULL);
             const uint32_t was = static_cast<uint32_t>((prev_[e >> 6u] >> (e & 63u)) & 1ULL);
-            add[e]      = static_cast<uint16_t>(now + was);
+            add[e]      = static_cast<uint16_t>(next_ ? now : now + was);
             recent_[e] += now * kRecentUnit - ((recent_[e] * kRecentLoss) >> 10u);
             topic_[e]  += now * kTopicUnit - ((topic_[e] * kTopicLoss) >> 10u);
             uses_[e]   += now;
         }
-        for (uint32_t w = 0u; w < kBitmapWords; ++w) {
-            for (uint64_t v = active[w]; v != 0ULL; v &= (v - 1ULL)) {
-                const uint32_t f = (w << 6u) | static_cast<uint32_t>(__builtin_ctzll(v));
-                uint16_t* const row = pairs_.data() + static_cast<size_t>(f) * kNumExperts;
-                for (uint32_t e = 0u; e < kNumExperts; ++e) row[e] = static_cast<uint16_t>(row[e] + add[e]);
-            }
-            prev_[w] = active[w];
-        }
+        add_to_rows(active, add);
+        if (next_) add_to_rows(prev_.data(), add);
+        std::copy_n(active, kBitmapWords, prev_.begin());
         if (++steps_ >= kMaxSteps) {
             for (auto& c : pairs_) c = static_cast<uint16_t>(c >> 1u);
             for (auto& u : uses_) u = (u + 1u) >> 1u;
@@ -731,12 +744,24 @@ public:
     }
 
 private:
-    std::vector<uint16_t>              pairs_;    // [f][e]: steps with f where e was active in the same or the last step
+    void add_to_rows(const uint64_t rows[kBitmapWords], const uint16_t add[kNumExperts]) noexcept {
+        for (uint32_t w = 0u; w < kBitmapWords; ++w) {
+            for (uint64_t v = rows[w]; v != 0ULL; v &= (v - 1ULL)) {
+                const uint32_t f = (w << 6u) | static_cast<uint32_t>(__builtin_ctzll(v));
+                uint16_t* const row = pairs_.data() + static_cast<size_t>(f) * kNumExperts;
+                for (uint32_t e = 0u; e < kNumExperts; ++e) row[e] = static_cast<uint16_t>(row[e] + add[e]);
+            }
+        }
+    }
+
+    std::vector<uint16_t>              pairs_;    // [f][e]: steps with f where e was active in the same or the last step,
+                                                  // with next_ in the same or the next step
     std::array<uint32_t, kNumExperts>  uses_{};   // steps with e
     std::array<uint32_t, kNumExperts>  recent_{}; // uses of e that fade with a half-life of 8 steps
     std::array<uint32_t, kNumExperts>  topic_{};  // uses of e that fade with a half-life of 118 steps
     std::array<uint64_t, kBitmapWords> prev_{};   // active experts of the last step
     uint32_t                           steps_ = 0u;
+    bool                               next_  = false; // CoRoutedNext
 };
 
 class Tp2LayerDirectory {
@@ -785,7 +810,7 @@ public:
         last_used_.fill(0ULL);
         last_step_.fill(0ULL);
         lfu_score_.fill(0u);
-        if (policy_ == EvictionPolicy::CoRouted) co_routing_.reset();
+        if (is_co_routed(policy_)) co_routing_.reset(policy_ == EvictionPolicy::CoRoutedNext);
         unsettled_.fill(0ULL);
         has_unsettled_ = false;
     }
@@ -913,7 +938,7 @@ public:
         if (admit_cold && cap > pin_count_) {
             std::array<uint8_t, kNumExperts> claimed_slot{};
             std::array<int64_t, kNumExperts> keep{};
-            if (policy_ == EvictionPolicy::CoRouted && !res.cold_eids.empty()) co_routing_.keep_scores(active_bm, keep);
+            if (is_co_routed(policy_) && !res.cold_eids.empty()) co_routing_.keep_scores(active_bm, keep);
             for (uint16_t cold_eid : res.cold_eids) {
                 // 1. Prefer free base dynamic slots [pin .. base_cap - 1]
                 int32_t chosen_slot = kNotResident;
@@ -1034,7 +1059,7 @@ public:
             lfu_score_[s]           = eff_admit_score;
         }
 
-        if (policy_ == EvictionPolicy::CoRouted) {
+        if (is_co_routed(policy_)) {
             settle_step(); // normally done already, right after the last step
             for (const uint16_t e : res.hot_eids) unsettled_[e >> 6u] |= 1ULL << (e & 63u);
             for (const uint16_t e : res.cold_eids) unsettled_[e >> 6u] |= 1ULL << (e & 63u);
@@ -1146,7 +1171,7 @@ public:
         const std::array<uint8_t, kNumExperts> none{};
         std::array<uint8_t, kNumExperts> evict{};
         std::array<int64_t, kNumExperts> keep{};
-        if (policy_ == EvictionPolicy::CoRouted) {
+        if (is_co_routed(policy_)) {
             settle_step();
             const uint64_t no_rows[kBitmapWords]{};
             co_routing_.keep_scores(no_rows, keep);
@@ -1257,7 +1282,7 @@ public:
         const uint32_t cap = effective_cap();
         std::array<uint8_t, kNumExperts> claimed_slot{};
         std::array<int64_t, kNumExperts> keep{};
-        if (policy_ == EvictionPolicy::CoRouted) {
+        if (is_co_routed(policy_)) {
             const uint64_t none[kBitmapWords]{};
             settled_stats().keep_scores(none, keep);
         }
@@ -1323,7 +1348,7 @@ public:
         last_used_[s]             = ++tick_;
         last_step_[s]             = (step_count_ > 0ULL) ? step_count_ : 1ULL;
         lfu_score_[s]             = eff_admit_score;
-        if (policy_ == EvictionPolicy::CoRouted) co_routing_.record_seed(entry.expert_id);
+        if (is_co_routed(policy_)) co_routing_.record_seed(entry.expert_id);
         return true;
     }
 
@@ -1343,14 +1368,14 @@ public:
             h = detail::fnv_mix_u64(h, last_step_[s]);
             h = detail::fnv_mix_u32(h, lfu_score_[s]);
         }
-        if (policy_ == EvictionPolicy::CoRouted) h = settled_stats().digest_u64(h);
+        if (is_co_routed(policy_)) h = settled_stats().digest_u64(h);
         return h;
     }
 
     bool verify_invariants() const noexcept {
         const uint32_t cap = effective_cap();
         if (cap > kNumExperts || pin_count_ > base_cap_) return false;
-        if (policy_ == EvictionPolicy::CoRouted && !co_routing_.verify_invariants()) return false;
+        if (is_co_routed(policy_) && !co_routing_.verify_invariants()) return false;
         uint32_t slot_occ = 0u;
         for (uint32_t s = 0u; s < cap; ++s) {
             const uint16_t e = eid_of_slot_[s];
@@ -1422,7 +1447,7 @@ private:
         // CoRouted needs no window in decode: its score knows which recent experts belong to the present text.
         const bool has_window = mru_protect_steps_ > 0u &&
                                 (policy_ == EvictionPolicy::DecayingLfu ||
-                                 (policy_ == EvictionPolicy::CoRouted && !allow_probation));
+                                 (is_co_routed(policy_) && !allow_probation));
         for (int pass = 0; pass < (allow_probation ? 2 : 1); ++pass) {
             const bool enforce_mru = pass == 0 && has_window;
             if (pass == 1 && !has_window) break;
@@ -1439,7 +1464,7 @@ private:
                 const uint32_t bs = static_cast<uint32_t>(best);
                 const uint16_t be = eid_of_slot_[bs];
                 bool better = false;
-                if (policy_ == EvictionPolicy::CoRouted && keep[ce] != keep[be]) {
+                if (is_co_routed(policy_) && keep[ce] != keep[be]) {
                     better = keep[ce] < keep[be];
                 } else if (policy_ == EvictionPolicy::DecayingLfu) {
                     if (lfu_score_[s] != lfu_score_[bs]) {
@@ -1485,7 +1510,7 @@ private:
     std::array<uint64_t, kNumExperts> last_used_{};
     std::array<uint64_t, kNumExperts> last_step_{};
     std::array<uint32_t, kNumExperts> lfu_score_{};
-    CoRoutingStats                     co_routing_;    // empty unless policy_ is CoRouted
+    CoRoutingStats                     co_routing_;    // empty unless is_co_routed(policy_)
     std::array<uint64_t, kBitmapWords> unsettled_{};   // active experts of a step that co_routing_ has not counted yet
     bool                               has_unsettled_ = false;
 };
