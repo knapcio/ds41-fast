@@ -2236,7 +2236,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 scales_heterogeneous ? prop_keys : nullptr,
                 elig_ids.size(),
                 static_cast<size_t>(bv_cap),
-                engine->exact_bv_rr_cursor,
+                engine->exact_bv_rr_cursor[step_decode_glp ? 1 : 0],
                 bv_window);
             elig_ids.assign(bv_window, bv_window + chosen);
             active_decode = static_cast<int>(chosen);
