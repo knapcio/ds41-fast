@@ -2285,12 +2285,9 @@ static ds41_status_t ds41_engine_submit_internal(
     ds41_image_ref_t* images,
     size_t num_images,
     const ds41_submit_opts_t* opts = nullptr,
-    uint32_t* out_cached_tokens = nullptr,
-    ds41::kv_vmm::SlowGrows* shared_grows = nullptr // of a request that may be submitted again
+    uint32_t* out_cached_tokens = nullptr
 ) {
     if (out_cached_tokens) *out_cached_tokens = 0u;
-    ds41::kv_vmm::SlowGrows own_grows;
-    ds41::kv_vmm::SlowGrows& grows = shared_grows ? *shared_grows : own_grows;
     const bool has_vision = (num_images > 0u);
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) {
         std::fprintf(stderr, "[ds41_engine] submit rejected: null engine/params/prompt_tokens (prompt_len=%zu)\n", prompt_len);
@@ -2530,7 +2527,7 @@ static ds41_status_t ds41_engine_submit_internal(
         if (engine->nvme_kv && !has_vision && prompt_len > 0 &&
             req_salt_id == 0ULL &&
             !nvme_kv_maybe_restore_locked(
-                engine, prompt_tokens, prompt_len, req_ns_id, req_glp_active, req_prompt, req_max_tok, kv_pool_tokens, grows)) {
+                engine, prompt_tokens, prompt_len, req_ns_id, req_glp_active, req_prompt, req_max_tok, kv_pool_tokens)) {
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
@@ -2902,7 +2899,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     bool vmm_fatal = false;
                     if (!ensure_kv_vmm_pages_lockstep_locked(
                             engine, budget.pages, ds41::kv_vmm::kForkReservePages,
-                            keep, /*allow_evict=*/false, grows, &vmm_fatal)) {
+                            keep, /*allow_evict=*/false, &vmm_fatal)) {
                         if (vmm_fatal) return DS41_ERR_INTERNAL;
                         const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep);
                         if (victim >= 0) {
@@ -3747,8 +3744,7 @@ static void submit_shared_beginning(
     const ds41_req_params_t* params,
     const int32_t* prompt,
     size_t prompt_len,
-    const ds41_submit_opts_t* opts,
-    ds41::kv_vmm::SlowGrows& grows
+    const ds41_submit_opts_t* opts
 ) {
     namespace ps = ds41::prefix_split;
     if (!params || !prompt || prompt_len > static_cast<size_t>(ds41::kMaxCtx) || params->max_tokens <= 0) return;
@@ -3819,7 +3815,7 @@ static void submit_shared_beginning(
     ds41_submit_opts_t o{};
     o.cache_salt_hash = salt;
     o.flags = opts ? opts->flags : 0u;
-    const ds41_status_t st = ds41_engine_submit_internal(engine, &p, prompt, static_cast<size_t>(cut), nullptr, 0u, &o, nullptr, &grows);
+    const ds41_status_t st = ds41_engine_submit_internal(engine, &p, prompt, static_cast<size_t>(cut), nullptr, 0u, &o, nullptr);
     std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu P=%d: shared beginning of %d tokens, rc=%d\n",
                  static_cast<unsigned long long>(params->request_id), P, cut, static_cast<int>(st));
 }
@@ -3873,13 +3869,9 @@ static ds41_status_t submit_text(
     const ds41_submit_opts_t* opts,
     uint32_t* out_cached_tokens
 ) {
-    ds41::kv_vmm::SlowGrows grows;
-    if (engine && engine->prefix_split_enabled) {
-        submit_shared_beginning(engine, params, prompt_tokens, prompt_len, opts, grows);
-        grows = grows.next_request(); // both together get the time of one
-    }
+    if (engine && engine->prefix_split_enabled) submit_shared_beginning(engine, params, prompt_tokens, prompt_len, opts);
     return submit_for_client(engine, params, [&] {
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens, &grows);
+        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens);
     });
 }
 
@@ -4099,7 +4091,6 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
             }
 
             // Logical KV token budget + explicit VMM mapped-page admission before forwarding.
-            ds41::kv_vmm::SlowGrows grows;
             for (;;) {
                 if (!budget.fits(pool, kv_pool_tokens, engine->parked_mgr.total_parked_kv_tokens())) {
                     const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
@@ -4111,7 +4102,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
                     bool vmm_fatal = false;
                     if (!ensure_kv_vmm_pages_lockstep_locked(
                             engine, budget.pages, ds41::kv_vmm::kForkReservePages,
-                            /*keep_slot=*/-1, /*allow_evict=*/false, grows, &vmm_fatal)) {
+                            /*keep_slot=*/-1, /*allow_evict=*/false, &vmm_fatal)) {
                         if (vmm_fatal) return fail_fatal();
                         const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
                         if (victim >= 0) {
@@ -4322,10 +4313,8 @@ ds41_status_t ds41_engine_submit_vl(
             refs[i].span_start = images[i].span_start;
             refs[i].span_len = images[i].span_len;
         }
-        ds41::kv_vmm::SlowGrows grows;
         return submit_for_client(engine, params, [&] {
-            return ds41_engine_submit_internal(
-                engine, params, prompt_tokens, prompt_len, refs.data(), num_images, nullptr, nullptr, &grows);
+            return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, refs.data(), num_images);
         });
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
@@ -4356,12 +4345,11 @@ static ds41_status_t submit_images_make_room(
     ds41_image_ref_t* images,
     size_t num_images,
     const ds41_submit_opts_t* opts,
-    uint32_t* out_cached_tokens,
-    ds41::kv_vmm::SlowGrows& grows
+    uint32_t* out_cached_tokens
 ) {
     const auto submit = [&] {
         return ds41_engine_submit_internal(
-            engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens, &grows);
+            engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
     };
     const ds41_status_t st = submit();
     if (st != DS41_ERR_OOM_FLOOR || !engine->vision_offload_lazy) return st;
@@ -4395,10 +4383,9 @@ ds41_status_t ds41_engine_submit_images_ex(
             return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
         }
         if (!images) return DS41_ERR_INVALID_ARG;
-        ds41::kv_vmm::SlowGrows grows;
         return submit_for_client(engine, params, [&] {
             return submit_images_make_room(
-                engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens, grows);
+                engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
         });
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;

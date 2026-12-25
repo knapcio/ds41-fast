@@ -5217,10 +5217,8 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
         );
     }
     if rc == ffi::DS41_ERR_ADMISSION || rc == ffi::DS41_ERR_OOM_FLOOR {
-        return http_json_error(
-            "503 Service Unavailable",
-            "{\"error\":\"engine busy or admission rejected\"}",
-        );
+        let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy or admission rejected"));
+        return http_json_error("503 Service Unavailable", &msg);
     }
     let msg = format!("{{\"error\":\"engine submit failed (rc={rc})\"}}");
     http_json_error("500 Internal Server Error", &msg)
@@ -5578,14 +5576,22 @@ fn handle_parsed_chat<B: EngineBackend>(
     )
 }
 
+/// Why the engine did not take a request. Without memory for more context it stays like that for up to 30 s.
+fn refused_text(rc: i32, busy: &'static str) -> &'static str {
+    if rc == ffi::DS41_ERR_OOM_FLOOR { "not enough free memory for this request right now, try again in a minute" } else { busy }
+}
+
 fn submit_error_anthropic(submit_rc: i32) -> String {
     if submit_rc == ffi::DS41_ERR_INVALID_ARG {
         let msg = r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid request or unsupported top_p/top_k with temperature > 0"}}"#;
         return http_json_error("400 Bad Request", msg);
     }
     if submit_rc == ffi::DS41_ERR_ADMISSION || submit_rc == ffi::DS41_ERR_OOM_FLOOR {
-        let msg = r#"{"type":"error","error":{"type":"overloaded_error","message":"engine busy"}}"#;
-        return http_json_error("529 Overloaded", msg);
+        let msg = format!(
+            r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
+            refused_text(submit_rc, "engine busy")
+        );
+        return http_json_error("529 Overloaded", &msg);
     }
     let detail = if submit_rc == ffi::DS41_ERR_INTERNAL {
         "internal engine error".to_string()
@@ -7212,8 +7218,9 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
                 r#"{"error":{"type":"not_implemented","message":"loaded engine does not support prompt logprobs"}}"#,
             ));
         }
-        Err(GenerationError::EngineError(ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR)) => {
-            return Some(http_json_error("503 Service Unavailable", r#"{"error":"engine busy"}"#));
+        Err(GenerationError::EngineError(rc @ (ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR))) => {
+            let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy"));
+            return Some(http_json_error("503 Service Unavailable", &msg));
         }
         Err(GenerationError::EngineError(ffi::DS41_ERR_INVALID_ARG)) => {
             return Some(sampling_error("prompt", "Invalid prompt tokens or length", "invalid_parameter"));
@@ -11335,6 +11342,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(e_adm.contains("\"type\":\"overloaded_error\""), "{e_adm}");
         let e_oom = submit_error_anthropic(ffi::DS41_ERR_OOM_FLOOR);
         assert!(e_oom.starts_with("HTTP/1.1 529 Overloaded"), "{e_oom}");
+        // Memory for more context can be there a moment later, so the client reads that it should try again.
+        let e_chat = submit_error_openai(ffi::DS41_ERR_OOM_FLOOR, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503).unwrap(), 1);
+        assert!(e_chat.starts_with("HTTP/1.1 503 Service Unavailable"), "{e_chat}");
+        assert!(e_oom.contains("try again in a minute") && e_chat.contains("try again in a minute"), "{e_oom} {e_chat}");
+        assert!(!e_adm.contains("try again"), "{e_adm}");
 
         // 3. Thinking block emitted in JSON and thinking_delta emitted in SSE when reasoning is non-empty
         let parsed = dsml_parser::ParsedCompletion {
