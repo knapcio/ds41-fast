@@ -5887,6 +5887,7 @@ private:
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
     bool                       offload_doorbell_first_ = false; // DS41_OFFLOAD_DOORBELL_FIRST
+    bool                       offload_doorbell_first_ran_ = false; // a pass has taken it, and the log says so
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
     ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};
