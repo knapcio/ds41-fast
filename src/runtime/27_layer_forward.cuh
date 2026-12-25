@@ -128,9 +128,8 @@ const uint4* Ds41Tp4Runtime::p21b_hilo(const DenseTensorView& hc_fn, const __nv_
 }
 
 __nv_bfloat16* Ds41Tp4Runtime::p21b_x_scratch(int grid) const {
-    const size_t bytes = static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) *
-                         kHeadDim * sizeof(__nv_bfloat16);
-    return bytes < ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(grid, kHiddenSize) ? nullptr : d_o_local_;
+    // Without room the kernel works in its x_norm output, with the same bits.
+    return ds41::prefill_p21b::mhc_p21b_x_scratch_fits(o_local_bytes_, grid, kHiddenSize) ? d_o_local_ : nullptr;
 }
 
 // FFN post-update of `layer_id` in one launch with the attention input of the layer behind it, for the prefill class.
@@ -998,9 +997,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     // attention had more than H bytes per row in these buffers.
     struct ActScope {
         uint8_t *&fp8, *&scale, *own_fp8, *own_scale;
-        ~ActScope() { fp8 = own_fp8; scale = own_scale; }
-    } act_scope{d_act_fp8_, d_act_scale_, d_act_fp8_, d_act_scale_};
-    if (tp1_lm_frame_ && mhc_w1(ds41::prefill_p21b::kMhcW1Frame, M)) {
+        const bool bound;
+        ~ActScope() { if (bound) fp8 = own_fp8, scale = own_scale; }
+    } act_scope{d_act_fp8_, d_act_scale_, d_act_fp8_, d_act_scale_,
+                tp1_lm_frame_ != nullptr && mhc_w1(ds41::prefill_p21b::kMhcW1Frame, M)};
+    if (act_scope.bound) {
         d_act_fp8_   = tp1_lm_frame_->act_fp8;
         d_act_scale_ = tp1_lm_frame_->act_scale;
     }

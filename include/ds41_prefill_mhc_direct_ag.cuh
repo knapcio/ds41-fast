@@ -114,6 +114,11 @@ inline constexpr size_t mhc_p21b_x_scratch_bytes(int grid, int H) noexcept {
     return static_cast<size_t>(grid) * 16u * static_cast<size_t>(H) * 2u; // BF16
 }
 
+// Whether `have` bytes are enough for that scratch. If not, the kernel gets none and works in its x_norm output.
+inline constexpr bool mhc_p21b_x_scratch_fits(size_t have, int grid, int H) noexcept {
+    return grid > 0 && H > 0 && have >= mhc_p21b_x_scratch_bytes(grid, H);
+}
+
 inline constexpr bool should_use_mhc_p21b(
     bool enabled,
     int M,

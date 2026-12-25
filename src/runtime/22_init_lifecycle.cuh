@@ -529,6 +529,7 @@ bool Ds41Tp4Runtime::init(
         }
         return alloc_z(ptr, bytes, tag);
     };
+    const bool scratch_fit = tp2_offload_planned && ds41::scratch_arena::env_scratch_fit();
     // Scratch with one entry per row. With DS41_TP2_WS_LOAN=1 the memory behind the first rows also holds expert slots
     // (ds41_tp2_ws_loan.hpp).
     tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
@@ -614,11 +615,10 @@ bool Ds41Tp4Runtime::init(
             !alloc_carveout_z(&d_sub_out_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_bf16") ||
             !alloc_carveout_z(&d_sub_out_band_bf16_, static_cast<size_t>(c4_sp_cap) * H * sizeof(__nv_bfloat16), "d_sub_out_band_bf16"))) ||
         !alloc_rows(alloc_carveout_z, &d_act_fp8_, static_cast<size_t>(max_m_pad4), static_cast<size_t>(std::max(8192, H_local * kHeadDim)), "d_act_fp8") ||
-        !alloc_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
         !alloc_z(&d_fork_meta_, sizeof(ForkMetaDev), "d_fork_meta") ||
         !alloc_rows(alloc_z, &d_comp_topk_, static_cast<size_t>(max_m_pad4), kIndexTopK * sizeof(int32_t), "d_comp_topk") ||
         !alloc_z(&d_comp_topk_n_, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), "d_comp_topk_n") ||
-        !alloc_z(&d_cand_blocks_, static_cast<size_t>(max_m_pad4) * kCandidateTopKBlocks * sizeof(int32_t), "d_cand_blocks") ||
+        !alloc_rows(alloc_z, &d_cand_blocks_, static_cast<size_t>(max_m_pad4), kCandidateTopKBlocks * sizeof(int32_t), "d_cand_blocks") ||
         !alloc_z(&d_cand_count_, static_cast<size_t>(max_m_pad4) * sizeof(int32_t), "d_cand_count") ||
         !alloc_rows(alloc_z, &d_router_raw_, static_cast<size_t>(max_M), kNumRoutedExperts * sizeof(float), "d_router_raw") ||
         !alloc_z(&d_router_eids_, static_cast<size_t>(max_pairs) * sizeof(int32_t), "d_router_eids") ||
@@ -656,12 +656,9 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_sh_pair_buf_, static_cast<size_t>(ds41::prefill_attn_opt::kNarrowMaxRows) * shared_inter_max * sizeof(__nv_bfloat16), "d_sh_pair_buf") ||
         !alloc_z(&d_sh_pair_ctr_, static_cast<size_t>(std::max(1, shared_inter_max / 32)) * sizeof(uint32_t), "d_sh_pair_ctr") ||
         !alloc_z(&d_wormhole_wave_sync_, sizeof(ds41::wormhole::WormholeSharedWaveSync), "d_wormhole_wave_sync") ||
-        !alloc_z(&d_logits_local_, static_cast<size_t>(logits_buf_rows_) * head_rows * sizeof(float), "d_logits_local") ||
         !alloc_z(&d_cert_x_norms_, static_cast<size_t>(cert_int8_max_m_) * sizeof(float), "d_cert_x_norms") ||
-        !alloc_z(&d_cert_coarse_, std::max<size_t>(static_cast<size_t>(cert_int8_max_m_) * head_rows, static_cast<size_t>(cert_int8_max_m_) * 48u * 2u) * sizeof(double), "d_cert_coarse") ||
         !alloc_z(&d_cert_best_lb_, static_cast<size_t>(cert_int8_max_m_) * sizeof(unsigned long long), "d_cert_best_lb") ||
         !alloc_z(&d_cert_seed_v_, static_cast<size_t>(cert_int8_max_m_) * sizeof(unsigned long long), "d_cert_seed_v") ||
-        !alloc_z(&d_cert_surv_ids_, static_cast<size_t>(16) * head_rows * sizeof(int32_t), "d_cert_surv_ids") ||
         !alloc_z(&d_cert_n_surv_, static_cast<size_t>(cert_int8_max_m_) * sizeof(int32_t), "d_cert_n_surv") ||
         !alloc_z(&d_arg_scores_, static_cast<size_t>(max_M) * sizeof(double), "d_arg_scores") ||
         !alloc_z(&d_arg_ids_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_arg_ids") ||
@@ -674,7 +671,6 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_slot_taps_, static_cast<size_t>(cfg_.max_slots) * dspark_num_taps_ * H * sizeof(__nv_bfloat16), "d_slot_taps") ||
         !alloc_z(&d_batch_taps_, static_cast<size_t>(dspark_max_tap_rows_) * dspark_num_taps_ * H * sizeof(__nv_bfloat16), "d_batch_taps") ||
         !alloc_z(&d_slot_last_hidden_, static_cast<size_t>(cfg_.max_slots) * H * sizeof(__nv_bfloat16), "d_slot_last_hidden") ||
-        !alloc_z(&d_batch_last_hidden_, static_cast<size_t>(dspark_max_tap_rows_) * H * sizeof(__nv_bfloat16), "d_batch_last_hidden") ||
         !alloc_z(&d_tap_slot_dst_, static_cast<size_t>(max_M) * sizeof(int32_t), "d_tap_slot_dst")) {
         destroy();
         return false;
@@ -990,8 +986,10 @@ bool Ds41Tp4Runtime::init(
         sdims.eng_kv_out_dim   = static_cast<size_t>(kEngramKvOutDim);
         sdims.inter_rank       = static_cast<size_t>(inter_rank);
         sdims.shared_inter_max = static_cast<size_t>(shared_inter_max);
+        sdims.o_local_rows = sa::o_local_rows(sdims.max_m_pad4, static_cast<size_t>(cfg_.max_slots), W, scratch_fit);
+        o_local_bytes_     = sdims.o_local_rows * sdims.heads_local * sdims.head_dim * sizeof(__nv_bfloat16);
         moe_pair_out_rows_ = ds41::moe_w2::pair_out_rows(
-            inter_rank, static_cast<size_t>(max_M), static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H));
+            inter_rank, static_cast<size_t>(max_M), static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H), scratch_fit);
         sdims.moe_pair_out_rows = moe_pair_out_rows_;
 
         sa::RuntimeScratchPtrs<__nv_bfloat16, ds41::longctx::PackedIndexQuery> sptrs{};
@@ -1022,8 +1020,9 @@ bool Ds41Tp4Runtime::init(
                 sa::RuntimeScratchDims few = sdims;
                 few.max_m = few.max_m_pad4 = std::min(sdims.max_m, static_cast<size_t>(ds41::tp2_ws::kHeadRows + ds41::tp2_ws::kPadRows));
                 few.eng_chunk         = std::min(sdims.eng_chunk, few.max_m);
+                few.o_local_rows      = std::min(sdims.o_local_rows, few.max_m_pad4);
                 few.moe_pair_out_rows = std::min(sdims.moe_pair_out_rows, ds41::moe_w2::pair_out_rows(
-                    inter_rank, few.max_m, static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H)));
+                    inter_rank, few.max_m, static_cast<size_t>(cfg_.max_slots), static_cast<size_t>(H), scratch_fit));
                 sa::RuntimeScratchPtrs<__nv_bfloat16, ds41::longctx::PackedIndexQuery> none{};
                 std::vector<std::pair<size_t, size_t>> few_spans;
                 sa::ScratchArena small{};
@@ -1103,6 +1102,19 @@ bool Ds41Tp4Runtime::init(
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PF_SCRATCH=0 (separate scratch allocations)\n",
                          weights_->rank());
         }
+    }
+    // DS41_SCRATCH_FIT also fills what the large buffers leave of the display carve-out: 208 MiB on one node, 47 MiB on two.
+    // No expert layer fits into that.
+    const auto alloc_rest_z = [&](auto** ptr, size_t bytes, const char* tag) {
+        return scratch_fit ? alloc_carveout_z(ptr, bytes, tag) : alloc_z(ptr, bytes, tag);
+    };
+    if (!alloc_rest_z(&d_act_scale_, static_cast<size_t>(max_m_pad4) * (std::max(8192, H_local * kHeadDim) / 32), "d_act_scale") ||
+        !alloc_rest_z(&d_logits_local_, static_cast<size_t>(logits_buf_rows_) * head_rows * sizeof(float), "d_logits_local") ||
+        !alloc_rest_z(&d_cert_coarse_, std::max<size_t>(static_cast<size_t>(cert_int8_max_m_) * head_rows, static_cast<size_t>(cert_int8_max_m_) * 48u * 2u) * sizeof(double), "d_cert_coarse") ||
+        !alloc_rest_z(&d_cert_surv_ids_, static_cast<size_t>(16) * head_rows * sizeof(int32_t), "d_cert_surv_ids") ||
+        !alloc_rest_z(&d_batch_last_hidden_, static_cast<size_t>(dspark_max_tap_rows_) * H * sizeof(__nv_bfloat16), "d_batch_last_hidden")) {
+        destroy();
+        return false;
     }
     // Pass 16E: Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
     csa2_cert_max_pages_ = ((std::max(kv_pool_.max_pages_per_slot(), 64) + 63) & ~63);
@@ -2585,7 +2597,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
     uint32_t total_slots = 0u;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
-        const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size());
+        const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
+            (ds41::scratch_arena::env_scratch_fit()
+                 ? ds41::engram_p32k_dbuf::offload_spare_mib(cfg_.max_batch_tokens, weights_->world_size()) : 0ULL);
         const tp2_stage_a::AutoSlotBudget own_budget{
             avail_mib, min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
@@ -4166,6 +4180,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_act_fp8_); freep(d_act_scale_);
     free_arena_member(d_qr_); free_arena_member(d_q_local_); free_arena_member(d_kv_win_cur_);
     free_arena_member(d_o_local_); free_arena_member(d_o_mid_local_);
+    o_local_bytes_ = 0u;
     free_arena_member(d_comp_ckv_); free_arena_member(d_comp_cscore_); free_arena_member(d_comp_latent_);
     free_arena_member(d_iq_); free_arena_member(d_iq_packed_); free_arena_member(d_iw_);
     freep(d_comp_topk_); freep(d_comp_topk_n_);

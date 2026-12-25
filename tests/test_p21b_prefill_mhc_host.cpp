@@ -3,9 +3,13 @@
 // parity vs FP64 (including high-dynamic-range & near-subnormal inputs), FP32->3xBF16 split
 // exact reconstruction, and Zero-Unpack Direct MoE-AG [A|B] row/offset layout math.
 
+#include "ds41_config.h"
+#include "ds41_longctx_decode.hpp"
 #include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_moe_tma.cuh"
+#include "ds41_scratch_arena.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -276,6 +280,51 @@ void test_packed_csr_ab_offset_math() {
 
 } // namespace
 
+// The scratch of P21B on one rank is d_o_local_, 16 MiB with DS41_SCRATCH_FIT. It holds the pre-mix of every grid, and in
+// the arena it is clear of what the shared expert and the CSR of the layer before have there. The other inputs of the
+// kernel (d_sub_out_, the frames, d_h4_*) are not in the arena.
+void test_one_rank_scratch() {
+    namespace sa = ds41::scratch_arena;
+    namespace p21b = ds41::prefill_p21b;
+    struct Bf16 { uint16_t raw; };
+    using Ptrs = sa::RuntimeScratchPtrs<Bf16, ds41::longctx::PackedIndexQuery>;
+    const auto no_alloc = [](auto**, size_t, const char*) { return false; };
+    size_t most = 0u;
+    for (const size_t max_m : {size_t{1024}, size_t{4096}, size_t{8192}, size_t{16384}}) {
+        for (const size_t slots : {size_t{1}, size_t{16}, size_t{64}}) {
+            for (const bool fit : {true, false}) {
+                const auto d = sa::make_runtime_scratch_dims(max_m, slots, 327680u, 1u, 0u, ds41::kMoeInterSize, ds41::kHiddenSize, fit);
+                sa::ScratchArena a{};
+                Ptrs p{};
+                CHECK(sa::bind_runtime_scratch_arena(a, d, p, no_alloc) &&
+                      a.begin_bind(reinterpret_cast<uint8_t*>(uintptr_t{1} << 40)) &&
+                      sa::bind_runtime_scratch_arena(a, d, p, no_alloc), "arena of one rank");
+                const size_t have = d.o_local_rows * d.heads_local * d.head_dim * sizeof(Bf16);
+                size_t need = 0u;
+                for (int rows = p21b::kMhcW1MinRows; rows <= static_cast<int>(max_m); ++rows) {
+                    for (const int x : {0, 1}) {
+                        const int grid = p21b::mhc_p21b_grid(rows, 48, x);
+                        CHECK(p21b::mhc_p21b_x_scratch_fits(have, grid, ds41::kHiddenSize), "P21B scratch of one rank");
+                        need = std::max(need, p21b::mhc_p21b_x_scratch_bytes(grid, ds41::kHiddenSize));
+                    }
+                }
+                most = std::max(most, need);
+                const auto lo = reinterpret_cast<uintptr_t>(p.o_local), hi = lo + need;
+                const auto clear = [&](const auto* q, size_t n) {
+                    const auto at = reinterpret_cast<uintptr_t>(q);
+                    return at + n * sizeof(*q) <= lo || at >= hi;
+                };
+                CHECK(clear(p.shared_gate, d.max_m * d.shared_inter_max) && clear(p.shared_act, d.max_m * d.shared_inter_max) &&
+                      clear(p.shared_out, d.max_m_pad4 * d.hidden_size) && clear(p.shared_up, d.max_m * d.shared_inter_max) &&
+                      clear(p.moe_out_band, d.max_m * 1024u), "P21B scratch against the experts");
+            }
+        }
+    }
+    CHECK(most == size_t{96} * 16u * 5120u * 2u, "largest P21B scratch");
+    CHECK(!p21b::mhc_p21b_x_scratch_fits(most - 1u, 96, 5120) && p21b::mhc_p21b_x_scratch_fits(most, 96, 5120) &&
+          !p21b::mhc_p21b_x_scratch_fits(0u, 1, 5120) && !p21b::mhc_p21b_x_scratch_fits(most, 0, 5120), "too small a scratch");
+}
+
 int main() {
     test_env_and_constants();
     test_mhc_p21b_policy();
@@ -283,6 +332,7 @@ int main() {
     test_fp32_3xbf16_split_exact();
     test_twosum_vs_fp64_rsqrt_exact();
     test_packed_csr_ab_offset_math();
+    test_one_rank_scratch();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test_p21b_prefill_mhc_host FAILED (%d failures)\n", g_failures);

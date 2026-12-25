@@ -4758,7 +4758,8 @@ private:
     __nv_bfloat16* d_qr_          = nullptr; // [max_M, 1280]
     __nv_bfloat16* d_q_local_     = nullptr; // [max_M, H_local, 512]
     __nv_bfloat16* d_kv_win_cur_  = nullptr; // [max_M, 512]
-    __nv_bfloat16* d_o_local_     = nullptr; // [max_M, H_local, 512]
+    __nv_bfloat16* d_o_local_     = nullptr; // [scratch_arena::o_local_rows(), H_local, 512]
+    size_t         o_local_bytes_ = 0u;      // what it really has. Check this, not max_batch_tokens
     __nv_bfloat16* d_o_mid_local_ = nullptr; // [max_M, o_groups_local * 1024]
     float*         d_comp_ckv_    = nullptr; // [max_M, 512]
     float*         d_comp_cscore_ = nullptr; // [max_M, 512]
@@ -5825,6 +5826,7 @@ private:
     std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_slot_maps_;           // W1 and W3 of slot i at 2i, 2i + 1
     ds41::tp2_prefill_tma::WaveTable*                  h_tp2_pf_tma_     = nullptr; // pinned [2]
     ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
+    bool                                               tp2_w2_one_fence_ = false;   // DS41_W2_ONE_FENCE
     uint32_t*      d_tp2_pf_ticket_     = nullptr; // [tp2_ticket_words(tp2_sweep_max_rows())]
 };
 
