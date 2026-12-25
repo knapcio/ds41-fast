@@ -92,7 +92,7 @@ static void verify_layout(const sa::RuntimeScratchDims& d, const char* tag,
     // Build exact spans for all 22 arena members (d_moe_act_fp8_ and d_moe_act_sc_ live outside
     // the arena so paired-32K 28b can transactionally swap them to 2x slabs via cudaFree).
     const Span q_local        = make_span("q_local", p.q_local, d.max_m_pad4 * d.heads_local * d.head_dim);
-    const Span o_local        = make_span("o_local", p.o_local, d.max_m_pad4 * d.heads_local * d.head_dim);
+    const Span o_local        = make_span("o_local", p.o_local, d.o_local_rows * d.heads_local * d.head_dim);
     const Span o_mid_local    = make_span("o_mid_local", p.o_mid_local, d.max_m_pad4 * d.o_mid_local_dim);
     const Span qr             = make_span("qr", p.qr, d.max_m_pad4 * d.q_lora_rank);
     const Span kv_win_cur     = make_span("kv_win_cur", p.kv_win_cur, d.max_m_pad4 * d.head_dim);
@@ -240,7 +240,7 @@ static void test_cqsp64_cross_layer_topk_regression() {
     assert(sa::bind_runtime_scratch_arena(ar, d, p, never_alloc));
 
     const uintptr_t o_lo = reinterpret_cast<uintptr_t>(p.o_local);
-    const Span o_local{"d_o_local", o_lo, o_lo + d.max_m_pad4 * d.heads_local * d.head_dim * sizeof(Bf16Stub)};
+    const Span o_local{"d_o_local", o_lo, o_lo + d.o_local_rows * d.heads_local * d.head_dim * sizeof(Bf16Stub)};
     const uintptr_t s_lo = reinterpret_cast<uintptr_t>(p.shared_out);
     const Span sh_out{"d_shared_out", s_lo, s_lo + d.max_m_pad4 * d.hidden_size * sizeof(float)};
     // Confirm d_o_local_ and d_shared_out_ DO overlap (this is the aliasing that broke L20->L21
@@ -346,6 +346,37 @@ static void test_engram_block_capacity() {
     }
 }
 
+// One rank: d_o_local_ and the pair rows only as large as its passes need them. Two to four ranks keep a whole chunk.
+static void test_scratch_fit() {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    const auto peak = [](size_t world, bool fit) {
+        sa::ScratchArena a{};
+        sa::RuntimeScratchPtrs<Bf16Stub, ds41::longctx::PackedIndexQuery> p{};
+        const auto d = sa::make_runtime_scratch_dims(16384u, 16u, 327680u, world, 0u, ds41::kMoeInterSize, ds41::kHiddenSize, fit);
+        const bool ok = sa::bind_runtime_scratch_arena(a, d, p, [](auto**, size_t, const char*) { return false; });
+        assert(ok && !a.failed);
+        (void)ok;
+        return static_cast<double>(a.peak);
+    };
+    const double saved = (peak(1u, false) - peak(1u, true)) / kMiB;
+    std::printf("DS41_SCRATCH_FIT: one rank %.2f MiB -> %.2f MiB\n", peak(1u, false) / kMiB, peak(1u, true) / kMiB);
+    assert(saved > 1000.0 && saved < 1010.0);
+    for (size_t world : {size_t{2}, size_t{3}, size_t{4}}) assert(peak(world, false) == peak(world, true));
+
+    for (const size_t max_m : {size_t{68}, size_t{4100}, size_t{16388}}) {
+        for (const size_t slots : {size_t{1}, size_t{16}, size_t{64}}) {
+            const size_t rows = sa::o_local_rows(max_m, slots, 1, true);
+            assert(rows <= max_m && sa::o_local_rows(max_m, slots, 1, false) == max_m);
+            for (int world : {2, 3, 4}) assert(sa::o_local_rows(max_m, slots, world, true) == max_m);
+            if (rows == max_m) continue;
+            // The widest draft, and the input of an mHC kernel with two CTAs of 16 rows on each of 48 SMs.
+            assert(rows >= slots * static_cast<size_t>(ds41::kv_layout::kMaxSpecK + 1));
+            const size_t bytes = rows * ds41::kNumHeads * ds41::kHeadDim * 2u;
+            assert(bytes >= size_t{96} * 16u * ds41::kHiddenSize * 2u);
+        }
+    }
+}
+
 int main() {
     assert(make_dims(192u, 1u).moe_pair_out_rows >= 192u * ds41::kTopK);
     test_env_and_digest();
@@ -353,6 +384,7 @@ int main() {
     test_engram_block_capacity();
     test_cqsp64_cross_layer_topk_regression();
     test_fail_closed_guards();
+    test_scratch_fit();
 
     double peak16 = 0.0, saved16 = 0.0;
     double peak12 = 0.0, saved12 = 0.0;

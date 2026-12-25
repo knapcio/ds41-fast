@@ -74,7 +74,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 - **Even prompt chunks (two Sparks, `DS41_PREFILL_EVEN_ROWS=10240`, on):** a prompt that would end in a short chunk is cut into even ones, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599.
 
-- **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. A request that is generating next to it waits until the chunks that go together are done: one longer pause instead of one per chunk, and less waiting in all. Measured on one Spark:
+- **Shared reads for long prompts (one Spark, `DS41_TP1_LAYER_MAJOR=1`):** up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
 
   | Prompt | Chunk by chunk | Shared reads |
   | :--- | ---: | ---: |
@@ -84,6 +84,8 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   | Ordinary text, 31,470 tokens | 1,259&nbsp;tok/s | 1,561&nbsp;tok/s |
 
   A short last chunk of up to 2,541 tokens goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
+
+- **Answers keep moving next to long prompts (one Spark, `DS41_DECODE_SHARE=33`, on):** while prompts are being read, running answers get a third of the time, and prefill stops between two layers after about 5&nbsp;s. Before, one decode step ran after each piece of prefill, and in a load test with six clients the slowest chat answer took 316 to 493&nbsp;s. Same output bits, and nothing changes while no answer runs. So far only simulated for that load: slowest chat answer 422 to 355&nbsp;s, 300 tokens in 145 instead of 214&nbsp;s at worst, longest pause 46 to 6&nbsp;s, prompt throughput next to answers 33&nbsp;% lower. [Trade-off and other values](docs/tuning.md#answers-next-to-long-prompts-one-spark).
 
 - **Several long prompts at once (one Spark, `DS41_PREFILL_SHARED=4`, on):** up to four waiting prompts of more than 1,024 tokens go through the model together and share their reads from the SSD. Same output as one after the other. All prompts of a group get their first token together. One run each at 2,200&nbsp;MHz:
 

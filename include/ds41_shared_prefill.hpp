@@ -75,19 +75,24 @@ std::vector<uint64_t> pick_prompts(std::vector<PrefillQueueItem> queue, uint64_t
 // ---------------------------------------------------------------------------------------------------------------------
 // When a running reply gets its turn
 
-// The next stop of a pass that stands in front of `layer`, as one bit of a cut mask, 0 = none. In front of the encoder
-// layers bit l is layer l. From the stop at L20 on bit l is layer 20 + l: the decoder tails of the prompts that end here.
+// The stop `layers` layers behind `layer`, as one bit of a cut mask, 0 = none before the end. In front of the encoder
+// layers bit l is layer l. From the stop at L20 on bit l is layer 20 + l: the decoder tails of the `tails` prompts that end
+// in this pass.
+inline uint32_t cut_at(int layer, int layers, int tails) noexcept {
+    const bool in_tail = layer >= kNumEncoderLayers;
+    const int  to = std::max(kMinCut, (in_tail ? layer - kNumEncoderLayers : layer) + std::max(1, layers));
+    if (to < kNumEncoderLayers) return 1u << to;
+    return in_tail || tails == 0 ? 0u : 1u << kNumEncoderLayers;
+}
+
+// The next stop of a pass that stands in front of `layer`.
 // `chunk_layers` is the number of layers that one full chunk alone computes between two stops, so that a piece of a pass
 // has no more work than a piece today, and less to read. The tail of one prompt has always been one piece.
 inline uint32_t next_cut(int layer, int rows, int tails, int full_chunk_rows, int chunk_layers) noexcept {
     if (rows <= 0) return 0u;
-    const bool in_tail = layer >= kNumEncoderLayers;
-    const int from = in_tail ? layer - kNumEncoderLayers : layer;
-    const int step = in_tail ? (kNumLayers - kNumEncoderLayers) / std::max(1, tails)
-                             : static_cast<int>(static_cast<int64_t>(chunk_layers) * full_chunk_rows / rows);
-    const int to = std::max(kMinCut, from + std::max(1, step));
-    if (to < kNumEncoderLayers) return 1u << to;
-    return in_tail || tails == 0 ? 0u : 1u << kNumEncoderLayers;
+    return cut_at(layer, layer >= kNumEncoderLayers
+                             ? (kNumLayers - kNumEncoderLayers) / std::max(1, tails)
+                             : static_cast<int>(static_cast<int64_t>(chunk_layers) * full_chunk_rows / rows), tails);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

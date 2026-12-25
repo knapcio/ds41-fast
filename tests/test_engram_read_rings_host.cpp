@@ -3,7 +3,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
@@ -24,6 +26,20 @@ int main() try {
     check(eg::parse_read_rings(nullptr) == 4 && eg::parse_read_rings("") == 4 && eg::parse_read_rings("x") == 4 &&
           eg::parse_read_rings("2x") == 4 && eg::parse_read_rings("1") == 1 && eg::parse_read_rings("0") == 1 &&
           eg::parse_read_rings("-3") == 1 && eg::parse_read_rings("99") == 6, "parser");
+    check(eg::parse_idle_readers(nullptr) == 0 && eg::parse_idle_readers("") == 0 && eg::parse_idle_readers("x") == 0 &&
+          eg::parse_idle_readers("1x") == 0 && eg::parse_idle_readers("0") == 0 && eg::parse_idle_readers("2") == 2 &&
+          eg::parse_idle_readers("-1") == 0 && eg::parse_idle_readers("9") == 4, "idle parser");
+    // Without an idle drive the read still ends in front of layer 14, and nothing waits outside layers 0 to 12.
+    for (size_t total : {size_t(1), size_t(7), size_t(96), size_t(394680)}) {
+        size_t done = 0;
+        for (int layer = 0; layer <= 12; ++layer) {
+            while (done < total && !eg::may_wait_for_experts(done, total, layer)) ++done;
+            check(done * 12u >= total * static_cast<size_t>(layer), "share of the layer");
+            check(layer > 0 || done == 0, "layer 0 leaves the drive to the experts");
+        }
+        check(done == total, "all rows by layer 12");
+        for (int layer : {-1, 13, 14, 39}) check(!eg::may_wait_for_experts(0, total, layer), "never waits here");
+    }
 
     constexpr uint32_t kRow = 264; constexpr size_t kPages = 3000;
     char path[] = "/tmp/ds41_read_rings_XXXXXX"; const int fd = ::mkstemp(path); check(fd >= 0, "tmp");
@@ -34,8 +50,8 @@ int main() try {
     eg::ReaderOptions o{}; o.use_o_direct = false; o.ring_depth = 64; o.slab_bytes = 1u << 20;
     eg::RawUringEngramReader primary; check(primary.open(path, o), "open");
     Pool pool; int cases = 0;
-    for (int rings = 1; rings <= 6; ++rings) {
-        eg::ReadRings rr; rr.open(path, o, rings); check(rr.size() == rings, "size");
+    for (int world = 1; world <= 4; ++world) for (int rings = 1; rings <= 6; ++rings) {
+        eg::ReadRings rr; rr.open(path, o, rings, world); check(rr.size() == rings, "size");
         check(rr.use_for(eg::kReadRingsMinRows) == (rings > 1) && !rr.use_for(eg::kReadRingsMinRows - 1), "threshold");
         for (size_t n : {size_t(1), size_t(5), size_t(4096), size_t(20011)}) for (bool ptrs : {false, true}) {
             std::vector<eg::CoalescedPageTask> t(n); std::vector<uint32_t> slot(n);
@@ -46,7 +62,22 @@ int main() try {
             std::vector<uint8_t> out((n + 1) * kRow, 0xA5); std::vector<uint8_t*> p(n);
             for (size_t i = 0; i < n; ++i) p[i] = out.data() + (n - 1 - i) * kRow; // any disjoint mapping
             auto lease = primary.acquire_slab_lease(); check(bool(lease), "lease");
-            check(rr.run(primary, lease, t, ptrs ? p.data() : nullptr, ptrs ? nullptr : out.data(), n, kRow, 1u, pool), "run");
+            std::mutex mu; size_t calls = 0, whole = 0; bool in_range = true;
+            const auto gate = [&](size_t done, size_t total) {
+                std::lock_guard<std::mutex> lk(mu); ++calls; whole += done == 0; in_range = in_range && done < total;
+            };
+            check(rr.run(primary, lease, t, ptrs ? p.data() : nullptr, ptrs ? nullptr : out.data(), n, kRow, 1u, pool, gate), "run");
+            std::set<uint64_t> distinct; for (const auto& x : before) distinct.insert(x.page_offset);
+            size_t parts = 0; // three and four nodes: every reader reads the pages of its part of the list
+            for (size_t i = 0; i < size_t(rings); ++i) {
+                std::set<uint64_t> d; for (size_t j = n * i / rings; j < n * (i + 1) / rings; ++j) d.insert(before[j].page_offset);
+                parts += d.size();
+            }
+            check(rr.last_pages() == (world <= 2 ? distinct.size() : parts), "pages read");
+            check(world <= 2 || rings == 1 || n < 4096 || parts > distinct.size(), "the two ways differ in this test");
+            check(in_range && whole >= 1 && whole <= size_t(rings) && calls * (o.slab_bytes / eg::kPageBytes) >= distinct.size(), "gate");
+            check(rr.run(primary, lease, t, ptrs ? p.data() : nullptr, ptrs ? nullptr : out.data(), n, kRow, 1u, pool), "run without gate");
+            check(calls <= distinct.size() + size_t(rings) && whole <= size_t(rings), "the gate goes away");
             for (const auto& x : before) {
                 const uint8_t* got = ptrs ? p[x.raw_idx] : out.data() + size_t(x.raw_idx) * kRow;
                 check(!std::memcmp(got, file.data() + x.page_offset + x.in_page, kRow), "row bytes");
@@ -68,7 +99,7 @@ int main() try {
     // As on a real rank: only every fourth row (or fewer) is owned, and the engine zero-fills the rest. Those rows
     // must still be zero after a split read, and after a failed split that is repeated on the single reader.
     {
-        eg::ReadRings rr; rr.open(path, o, 4); check(rr.size() == 4, "size");
+        eg::ReadRings rr; rr.open(path, o, 4, 4); check(rr.size() == 4, "size");
         constexpr size_t kOwned = 5000, kStep = 4, kRows = kOwned * kStep;
         for (bool fail : {false, true}) {
             std::vector<uint8_t> out(kRows * kRow, 0); std::vector<uint8_t*> p(kOwned); std::vector<eg::CoalescedPageTask> t(kOwned);
@@ -91,6 +122,6 @@ int main() try {
             ++cases;
         }
     }
-    eg::ReadRings none; none.open("/nonexistent/shard", o, 4); check(none.size() == 1 && !none.use_for(1u << 20), "missing file must mean one reader");
+    eg::ReadRings none; none.open("/nonexistent/shard", o, 4, 1); check(none.size() == 1 && !none.use_for(1u << 20), "missing file must mean one reader");
     ::unlink(path); std::printf("test_engram_read_rings_host PASS (%d cases)\n", cases); return 0;
 } catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }

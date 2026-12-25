@@ -2848,7 +2848,8 @@ public:
         bool p25b_hfd_any_allowed = true,
         bool p25b_hfd_all_allowed = true,
         const int32_t* p25b_hfd_masked_slots = nullptr,
-        const int32_t* exact_slot_k = nullptr
+        const int32_t* exact_slot_k = nullptr,
+        bool wide_step = false
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (B <= 0 || K <= 0 || K > ds41::runtime::kMaxSpecK ||
@@ -2866,7 +2867,9 @@ public:
         const bool has_p25b_hmask =
             p25b_hfd_gate_enabled && p25b_hfd_any_allowed && !p25b_hfd_all_allowed;
         const bool has_inline_trunc = pending_trunc_.has_pending();
-        const uint32_t flags = (static_cast<uint32_t>(K) & 0xFFFFu) |
+        static_assert(ds41::runtime::kMaxSpecK <= static_cast<int>(kDraftDepthMask));
+        const uint32_t flags = (static_cast<uint32_t>(K) & kDraftDepthMask) |
+                               (wide_step ? kDraftFlagWideStep : 0u) |
                                (has_sp ? 0x10000u : 0u) |
                                (save_draft_logits ? 0x20000u : 0u) |
                                (has_proposal_scales ? 0x40000u : 0u) |
@@ -4006,7 +4009,7 @@ public:
         }
         if (hdr.op == CMD_DRAFT_DSPARK) {
             const uint32_t B = hdr.count;
-            const uint32_t K = hdr.flags & 0xFFFFu;
+            const uint32_t K = hdr.flags & kDraftDepthMask;
             if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxSlots) ||
                 K == 0 || K > static_cast<uint32_t>(ds41::runtime::kMaxSpecK)) {
                 poisoned_ = true;

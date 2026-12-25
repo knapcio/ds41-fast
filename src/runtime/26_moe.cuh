@@ -1795,7 +1795,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         }
         const bool offload_prefill =
             nvme_offload_active_ && !nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels);
-        if (offload_prefill && !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, err_out)) return false;
+        // Two nodes still guess from the rows without their norm. The guess is a hint, so that costs reads, not bits.
+        const auto* const p43b_norm =
+            router_ready && weights_->world_size() == 1 ? static_cast<const __nv_bfloat16*>(lw.ffn_norm.data) : nullptr;
+        if (offload_prefill &&
+            !launch_tp2_stream_guess(layer_id + 1, x_router, M_router, p43b_norm, d_mhc_rsqrt_ + sp_ro, err_out)) {
+            return false;
+        }
     }
     // Certified and legacy routers still need the separate pack, and so does rank 0 when rank 2 routes.
     if (tap) {

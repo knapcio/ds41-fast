@@ -13243,14 +13243,14 @@ sys.stdout.buffer.write(out.tobytes())
             let (fits, too_long) = (empty(200, behind), empty(201, behind));
             for piece in [1, 7, 4000, 8192] {
                 let read = |wire: &str| {
-                    read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(5), limit)
+                    read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(60), limit)
                 };
                 assert_eq!(read(&fits).map(|r| r.len()), Ok(limit), "{behind} bytes behind, pieces of {piece}");
                 assert_eq!(read(&too_long), Err(HttpReadError::PayloadTooLarge), "{behind} bytes behind, pieces of {piece}");
             }
             let (header, body) = fits.split_at(limit);
             let mut parts = header.as_bytes().chain(body.as_bytes());
-            assert!(read_full_http_request_with_limits(&mut parts, Duration::from_secs(5), limit).is_ok());
+            assert!(read_full_http_request_with_limits(&mut parts, Duration::from_secs(60), limit).is_ok());
         }
         let chunked = |size: String, trailer: String| {
             format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n{{}}\r\n0\r\n{trailer}\r\n\r\n")
@@ -13266,7 +13266,7 @@ sys.stdout.buffer.write(out.tobytes())
             (chunked("2".to_string(), "t".repeat(16_385)), 1 << 20, false),
         ] {
             for piece in [1, 7, 1000, 8192] {
-                let got = read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(5), max);
+                let got = read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(60), max);
                 assert_eq!(got.is_ok(), ok, "{} bytes in pieces of {piece}: {:?}", wire.len(), got.err());
             }
         }

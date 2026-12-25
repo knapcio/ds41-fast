@@ -95,7 +95,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     float* out_conf,
     bool save_draft_logits,
     bool capture_trace_draft_logits,
-    const int32_t* exact_slot_k
+    const int32_t* exact_slot_k,
+    bool wide_step
 ) {
     if (!has_dspark()) {
         if (err_out) *err_out = "DSpark mtp.0/1/2 weights not bound in runtime";
@@ -228,10 +229,11 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         dspark_cfg_.binv_exact;
     ScopedLinearCfgOverride dspark_lin_cfg(
         dspark_cfg_.tc_decode_gemv, dspark_cfg_.binv_exact_val, dspark_cfg_.prefill_attn_opt);
+    const int step_chats = wide_step ? std::max(B, ds41::predraft_p27d::kC16ShortBlkMinBatch) : B;
     const int short_blk = ds41::predraft_p27d::resolve_c16_short_blk(
-        B, dspark_cfg_.c16_blk, binv_exact_bv_step);
+        step_chats, dspark_cfg_.c16_blk, binv_exact_bv_step);
     const int blk = ds41::predraft_p27d::resolve_dspark_body_blk(
-        B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens);
+        B, K, use_causal_refiner, short_blk, cfg_.max_batch_tokens, wide_step);
     last_dspark_body_blk_ = blk;
     const int n_base = use_causal_refiner ? kDsparkBlockSize : K;
     const int M_d = B * blk;
@@ -1141,7 +1143,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                                 use_r16_u ? res16_scratch_.d_h      : nullptr,
                                 use_r16_u ? res16_scratch_.d_lam    : nullptr,
                                 mk_i8_w, mk_i8_sc, step_cM,
-                                d_sample_seeds_, d_sample_pos_, hybrid_k_race);
+                                d_sample_seeds_, d_sample_pos_, hybrid_k_race,
+                                ds41::dspark_p17f::mk_keep_rows(V_local, D_mk, n_ctas, dspark_cfg_.mk_l2_keep_mib));
                             ds41::dspark_p17f::launch_dspark_asym_lse_final_pack_p17f(
                                 d_part_top12, d_top12_local, histories, n_ctas, 0, asym_k_local, stream_,
                                 d_sample_seeds_, d_sample_pos_, d_sample_temps_, j, hybrid_k_race);

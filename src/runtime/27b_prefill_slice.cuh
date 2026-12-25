@@ -384,7 +384,7 @@ bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) no
            junk(d_qr_, m * kQLoraRank * 2u) &&
            junk(d_q_local_, m * hl * 2u) &&
            junk(d_kv_win_cur_, m * kHeadDim * 2u) &&
-           junk(d_o_local_, m * hl * 2u) &&
+           junk(d_o_local_, std::min(m * hl * 2u, o_local_bytes_)) &&
            junk(d_comp_ckv_, m * kHeadDim * 4u) &&
            junk(d_comp_cscore_, m * kHeadDim * 4u) &&
            junk(d_comp_latent_, m * kHeadDim * 2u) &&

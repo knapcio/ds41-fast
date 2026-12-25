@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
@@ -276,11 +277,13 @@ void test_co_routed_keeps_the_experts_of_the_topic() {
     struct Case { uint32_t cap, max_pct; }; // most cold experts allowed, in percent of the LFU's
     for (const auto [cap, max_pct] : {Case{129u, 95u}, Case{274u, 85u}}) {
         const uint64_t lfu = cold_experts(EvictionPolicy::DecayingLfu, cap, 8000u);
-        const uint64_t cor = cold_experts(EvictionPolicy::CoRouted, cap, 8000u);
-        std::printf("  cap %u: lfu %llu, corouted %llu cold experts\n", cap,
-                    static_cast<unsigned long long>(lfu), static_cast<unsigned long long>(cor));
-        CHECK(lfu != ~0ULL && cor != ~0ULL && lfu > 1000ULL);
-        CHECK(cor * 100ULL < lfu * max_pct);
+        for (const EvictionPolicy policy : {EvictionPolicy::CoRouted, EvictionPolicy::CoRoutedNext}) {
+            const uint64_t cor = cold_experts(policy, cap, 8000u);
+            std::printf("  cap %u: lfu %llu, %s %llu cold experts\n", cap, static_cast<unsigned long long>(lfu),
+                        eviction_policy_name(policy), static_cast<unsigned long long>(cor));
+            CHECK(lfu != ~0ULL && cor != ~0ULL && lfu > 1000ULL);
+            CHECK(cor * 100ULL < lfu * max_pct);
+        }
     }
 }
 
@@ -288,19 +291,21 @@ void test_co_routed_keeps_the_experts_of_the_topic() {
 // one that belongs to them stays longer. In the other steps it is the first to go.
 void test_co_routed_prefers_related_over_popular() {
     std::printf("[Test 6] CoRouted ranks a related expert above a popular one...\n");
-    CoRoutingStats stats;
-    stats.reset();
-    const uint64_t related[kBitmapWords] = {0x3FFULL, 1ULL << 36u, 0ULL, 1ULL << 8u, 0ULL, 0ULL};       // 0..9, 100, 200
-    const uint64_t others[kBitmapWords]  = {0x3FFULL << 20u, 0ULL, 0ULL, 1ULL << 8u, 0ULL, 0ULL};       // 20..29, 200
-    for (int t = 0; t < 2000; ++t) stats.record_step(t % 100 < 10 ? related : others);
-    const uint64_t now_related[kBitmapWords] = {0x3FFULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
-    const uint64_t now_others[kBitmapWords]  = {0x3FFULL << 20u, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
-    std::array<int64_t, kNumExperts> keep{};
-    stats.keep_scores(now_related, keep);
-    CHECK(keep[100] > keep[200] && keep[200] > keep[300]);
-    stats.keep_scores(now_others, keep);
-    CHECK(keep[200] > keep[100]);
-    CHECK(stats.verify_invariants());
+    for (const bool next : {false, true}) {
+        CoRoutingStats stats;
+        stats.reset(next);
+        const uint64_t related[kBitmapWords] = {0x3FFULL, 1ULL << 36u, 0ULL, 1ULL << 8u, 0ULL, 0ULL};       // 0..9, 100, 200
+        const uint64_t others[kBitmapWords]  = {0x3FFULL << 20u, 0ULL, 0ULL, 1ULL << 8u, 0ULL, 0ULL};       // 20..29, 200
+        for (int t = 0; t < 2000; ++t) stats.record_step(t % 100 < 10 ? related : others);
+        const uint64_t now_related[kBitmapWords] = {0x3FFULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        const uint64_t now_others[kBitmapWords]  = {0x3FFULL << 20u, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        std::array<int64_t, kNumExperts> keep{};
+        stats.keep_scores(now_related, keep);
+        CHECK(keep[100] > keep[200] && keep[200] > keep[300]);
+        stats.keep_scores(now_others, keep);
+        CHECK(keep[200] > keep[100]);
+        CHECK(stats.verify_invariants());
+    }
 }
 
 // Expert 100 was in every step of a long text. A new text uses expert 101 in one step of ten. After 1,000 steps of it
@@ -329,21 +334,45 @@ void test_co_routed_forgets_the_last_text() {
     CHECK(keep[101] > keep[100]);
 }
 
-void test_co_routed_lockstep_and_abort() {
-    std::printf("[Test 8] CoRouted: two ranks, late counting, aborts, seeds, 20,000 steps...\n");
+// Ten experts take turns in a fixed order. While one is active, CoRoutedNext keeps the one that comes next above the one
+// that has just been, although that one was used more recently in the last cycle. CoRouted has it the other way around.
+void test_co_routed_next_looks_forward() {
+    std::printf("[Test 8] CoRoutedNext keeps the expert that comes next...\n");
+    for (const bool next : {false, true}) {
+        CoRoutingStats stats;
+        stats.reset(next);
+        const auto step = [](int t) {
+            std::array<uint64_t, kBitmapWords> bm{};
+            bm[1] = 1ULL << static_cast<uint32_t>(t % 10); // 64..73
+            return bm;
+        };
+        for (int t = 0; t < 1000; ++t) stats.record_step(step(t).data());
+        std::array<int64_t, kNumExperts> keep{};
+        stats.keep_scores(step(1000).data(), keep); // 64 is active, 73 was before it, 65 comes next
+        CHECK((keep[65] > keep[73]) == next);
+        CHECK(keep[65] != keep[73]);
+        for (int e = 66; e < 73; ++e) CHECK((next ? keep[65] : keep[73]) > keep[static_cast<size_t>(e)]);
+        CHECK(stats.verify_invariants());
+    }
+}
+
+void test_co_routed_lockstep_and_abort(EvictionPolicy policy) {
+    std::printf("[Test 9] %s: two ranks, late counting, aborts, seeds, 20,000 steps...\n", eviction_policy_name(policy));
     Tp2ExpertCacheConfig cfg{};
     cfg.avg_cap         = 200u;
     cfg.nonuniform_caps = false;
-    cfg.policy          = EvictionPolicy::CoRouted;
+    cfg.policy          = policy;
     auto r0 = std::make_unique<Tp2ExpertCacheDir>(), r1 = std::make_unique<Tp2ExpertCacheDir>();
     CHECK(r0->init(cfg) && r1->init(cfg));
 
-    Tp2ExpertCacheConfig lfu = cfg;
-    lfu.policy = EvictionPolicy::DecayingLfu;
-    auto other = std::make_unique<Tp2ExpertCacheDir>();
-    CHECK(other->init(lfu));
+    Tp2ExpertCacheConfig other_cfg = cfg;
     CHECK(r0->startup_digest_u64() == r1->startup_digest_u64());
-    CHECK(r0->startup_digest_u64() != other->startup_digest_u64());
+    for (const EvictionPolicy peer : {EvictionPolicy::DecayingLfu, EvictionPolicy::CoRouted, EvictionPolicy::CoRoutedNext}) {
+        other_cfg.policy = peer;
+        auto other = std::make_unique<Tp2ExpertCacheDir>();
+        CHECK(other->init(other_cfg));
+        CHECK((r0->startup_digest_u64() == other->startup_digest_u64()) == (peer == policy));
+    }
 
     constexpr uint32_t kLayer = 7u;
     TopicTraffic traffic(12u);
@@ -413,14 +442,17 @@ void test_co_routed_lockstep_and_abort() {
 }
 
 void test_eviction_switch() {
-    std::printf("[Test 9] DS41_TP2_EVICTION names...\n");
+    std::printf("[Test 10] DS41_TP2_EVICTION names...\n");
     EvictionPolicy p = EvictionPolicy::Lru;
     for (const int world : {1, 2}) {
         const EvictionPolicy unset = world == 1 ? EvictionPolicy::CoRouted : EvictionPolicy::DecayingLfu;
         CHECK(parse_eviction_policy(nullptr, world, p) && p == unset);
         CHECK(parse_eviction_policy("", world, p) && p == unset);
         CHECK(parse_eviction_policy("corouted", world, p) && p == EvictionPolicy::CoRouted);
+        CHECK(parse_eviction_policy("corouted-next", world, p) && p == EvictionPolicy::CoRoutedNext);
+        CHECK(std::string(eviction_policy_name(p)) == "corouted-next");
         CHECK(parse_eviction_policy("lfu", world, p) && p == EvictionPolicy::DecayingLfu);
+        CHECK(!parse_eviction_policy("corouted-nex", world, p));
         CHECK(!parse_eviction_policy("lru", world, p));
         CHECK(!parse_eviction_policy("Corouted", world, p));
     }
@@ -436,7 +468,8 @@ int main() {
     test_co_routed_keeps_the_experts_of_the_topic();
     test_co_routed_prefers_related_over_popular();
     test_co_routed_forgets_the_last_text();
-    test_co_routed_lockstep_and_abort();
+    test_co_routed_next_looks_forward();
+    for (const auto policy : {EvictionPolicy::CoRouted, EvictionPolicy::CoRoutedNext}) test_co_routed_lockstep_and_abort(policy);
     test_eviction_switch();
 
     if (g_failures != 0) {
