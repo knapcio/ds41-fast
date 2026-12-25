@@ -18,6 +18,7 @@
 #include "ds41_tp2_doorbell_abi.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -149,6 +150,88 @@ struct WaveTable {
 // the two banks (pinned and on the device) and the W2 tickets.
 inline constexpr uint64_t memory_bytes(uint64_t slots, uint64_t rows) noexcept {
     return 2u * slots * sizeof(TensorMapBytes) + 4u * sizeof(WaveTable) + rows * kW2Bands * sizeof(uint32_t);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// DS41_PREFILL_JOIN_CHUNKS: chunks that share a sweep also share the kernel launches of a wave. One CSR holds the rows
+// of all of them, so an expert's weights are read once per wave and not once per chunk, and its rows fill the tiles.
+//
+// A row of the joined CSR is (chunk << kJoinShift) | row of the chunk, and JoinedRows has the buffers of every chunk.
+// The bits are those of the launches per chunk: a row of a GEMM does not depend on the rows next to it, and the tickets
+// of W2 add the six experts of a row in slot order, whatever tile they come from. The joined pass keeps ascending expert
+// waves, so no tile waits for a later launch.
+
+inline constexpr int kJoinShift     = 14; // 16,384 rows per chunk
+inline constexpr int kJoinRows      = 1 << kJoinShift;
+inline constexpr int kJoinMaxChunks = 8;
+
+// Default: on with one rank, off with two.
+inline bool parse_join(const char* raw, int world_size) noexcept {
+    return raw && raw[0] != '\0' ? std::strcmp(raw, "0") != 0 : world_size == 1;
+}
+inline bool join_from_env(int world_size) noexcept { return parse_join(std::getenv("DS41_PREFILL_JOIN_CHUNKS"), world_size); }
+
+struct JoinedRows {
+    const uint8_t* act[kJoinMaxChunks];
+    const uint8_t* scale[kJoinMaxChunks];
+    const float*   shared[kJoinMaxChunks];
+    float*         out[kJoinMaxChunks];
+    uint32_t*      ticket[kJoinMaxChunks];
+};
+
+// Where the rows of active expert i of chunk s go in the joined CSR.
+using JoinFirst = std::array<std::array<int32_t, kExperts>, kJoinMaxChunks>;
+
+// The tables of the joined CSR. A chunk has n_act, active_exp (ascending) and expert_offs, and so has `out`. False if an
+// expert has more than `cap` rows: no launch could take it.
+template <class Chunk>
+bool plan_join(const Chunk* chunks, int n_chunks, int cap, Chunk& out, JoinFirst& first) noexcept {
+    std::array<int32_t, kExperts> next{}; // rows of each expert, then where the next chunk's go
+    const auto for_rows = [&](int s, auto&& f) {
+        const Chunk& c = chunks[s];
+        for (size_t i = 0u; i < static_cast<size_t>(c.n_act); ++i) {
+            f(i, next[static_cast<size_t>(c.active_exp[i])], c.expert_offs[i + 1u] - c.expert_offs[i]);
+        }
+    };
+    for (int s = 0; s < n_chunks; ++s) for_rows(s, [](size_t, int32_t& at, int32_t n) { at += n; });
+    size_t k = 0u;
+    out.expert_offs[0] = 0;
+    for (int e = 0; e < kExperts; ++e) {
+        int32_t& at = next[static_cast<size_t>(e)];
+        const int32_t n = at;
+        if (n > cap) return false;
+        if (n == 0) continue;
+        at = out.expert_offs[k];
+        out.active_exp[k]        = e;
+        out.expert_offs[k + 1u] = at + n;
+        ++k;
+    }
+    out.n_act = static_cast<int>(k);
+    for (int s = 0; s < n_chunks; ++s) {
+        for_rows(s, [&](size_t i, int32_t& at, int32_t n) {
+            first[static_cast<size_t>(s)][i] = at;
+            at += n;
+        });
+    }
+    return true;
+}
+
+// How many of the active experts [begin, end) the next launch may take: at most `cap` pairs, the size of the activation
+// buffers. At least one, see plan_join().
+inline int join_experts(const int32_t* offs, int begin, int end, int cap) noexcept {
+    int n = 1;
+    while (begin + n < end && offs[begin + n + 1] - offs[begin] <= cap) ++n;
+    return n;
+}
+// The most launches of one wave: two neighbours together exceed the cap, and a chunk has no more pairs than the cap.
+inline constexpr int kJoinMaxLaunches = 2 * kJoinMaxChunks;
+
+// Active experts, offsets and JoinFirst, one upload.
+inline constexpr size_t kJoinTabWords = 2u * kExperts + 1u + sizeof(JoinFirst) / sizeof(int32_t);
+
+// Memory of the joined CSR for sweeps of up to `rows` rows: row, weight and slot of every pair, and the tables.
+inline constexpr uint64_t join_bytes(uint64_t rows) noexcept {
+    return rows * ds41::kTopK * (sizeof(int32_t) + sizeof(float) + sizeof(uint8_t)) + 2u * kJoinTabWords * sizeof(int32_t);
 }
 
 // `slot_bases[e]` is null for experts outside the wave. `maps` holds the W1 and W3 maps of slot i at 2i and

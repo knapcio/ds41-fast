@@ -61,8 +61,13 @@ __device__ __forceinline__ void p24a_fence_acq_rel_gpu() {
 struct P24aRawTx {};
 // The same stores for the cyclic rows of three ranks. A type of its own keeps the kernels of the block split as they are.
 struct P24aCyclic3Tx {};
+// Base of a Tx that holds the output, shared expert and ticket pointers of several chunks: the tiles have the rows of all
+// of them (ds41_tp2_prefill_tma.cuh). One rank stores everything itself.
+struct P24aJoinedTag {};
 template <class Tx>
-inline constexpr bool p24a_plain_tx_v = std::is_same_v<Tx, P24aRawTx> || std::is_same_v<Tx, P24aCyclic3Tx>;
+inline constexpr bool p24a_joined_v = std::is_base_of_v<P24aJoinedTag, Tx>;
+template <class Tx>
+inline constexpr bool p24a_plain_tx_v = std::is_same_v<Tx, P24aRawTx> || std::is_same_v<Tx, P24aCyclic3Tx> || p24a_joined_v<Tx>;
 // ONE_FENCE drops the standalone fence.acq_rel.gpu in front of the ticket
 // release. __syncwarp() orders the accumulator stores of all lanes before
 // lanes 0..3, and st.release.gpu publishes everything ordered before it.
@@ -120,6 +125,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     // the slot-5 -> slot-0 handoff and all cross-group ticket state.
     static_assert(!SINGLE_N || (DUAL_MB && !FUSE_SHARED));
     static_assert(!FRESH_BAND || (!DUAL_MB && p24a_plain_tx_v<Tx>));
+    static_assert(!p24a_joined_v<Tx> || (FRESH_BAND && !FUSE_SHARED && !DISCARD_L2_ACC));
     static_assert(!std::is_same_v<Tx, P24aCyclic3Tx> || (!DUAL_MB && ds41::prefill_moe::tile_kernel_world(InterWidth) == 3));
     if constexpr (SINGLE_N) {
         nt256_per_band = forced_nt_group = 1;
@@ -222,6 +228,10 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
     const int dst_stride = (out_row_stride > 0) ? out_row_stride : N;
     const int cyc_stride = nt_group * N_TILE;
     const int tk_stride  = nt_group;
+    const auto ticket_of = [&](int tok) -> uint32_t* {
+        if constexpr (p24a_joined_v<Tx>) return tx.row(tx.ticket, tok, tk_stride);
+        else return ticket_band + static_cast<size_t>(tok) * tk_stride;
+    };
 
     if constexpr (!FUSE_SHARED) {
         (void)sh_act_fp8;
@@ -841,7 +851,7 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                 const int lr = warp_id + lane * 16;
                 my_tok  = sm_tok[r_base + lr];
                 my_slot = static_cast<uint32_t>(sm_slot[r_base + lr]);
-                my_tptr = ticket_band + static_cast<size_t>(my_tok) * tk_stride + tk_col;
+                my_tptr = ticket_of(my_tok) + tk_col;
             }
 
             int empty_sweeps = 0;
@@ -880,13 +890,16 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                     const int tok = sm_tok[r_base + lr];
                     const uint32_t slot = static_cast<uint32_t>(sm_slot[r_base + lr]);
 
-                    float4* acc_f32 = reinterpret_cast<float4*>(
+                    float4* acc_f32;
+                    if constexpr (p24a_joined_v<Tx>) acc_f32 = reinterpret_cast<float4*>(tx.row(tx.out, tok, cyc_stride) + cyc_col);
+                    else acc_f32 = reinterpret_cast<float4*>(
                         out_fp32_band + static_cast<size_t>(tok) * cyc_stride + cyc_col);
                     const auto src = p39e::addend<FUSE_SHARED>(
                         slot, shared_in_band, shared_out != nullptr, shared_ext_limit_tok, tok);
                     const float4* prior = acc_f32;
                     if (src == p39e::Addend::external) {
-                        prior = reinterpret_cast<const float4*>(
+                        if constexpr (p24a_joined_v<Tx>) prior = reinterpret_cast<const float4*>(tx.row(tx.shared, tok, N) + col_global);
+                        else prior = reinterpret_cast<const float4*>(
                             shared_out + static_cast<size_t>(tok) * N + col_global);
                     }
                     // Launch both L2 reads before fetching the routed fragment.
@@ -914,6 +927,11 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                         rel_mask |= (1u << r_step);
                         dev_st_f4_cg_pol(acc_f32 + lane,      a0, el);
                         dev_st_f4_cg_pol(acc_f32 + lane + 32, a1, el);
+                    } else if constexpr (p24a_joined_v<Tx>) {
+                        // The accumulator is the output.
+                        dev_st_f4_cg_pol(acc_f32 + lane,      a0, ef);
+                        dev_st_f4_cg_pol(acc_f32 + lane + 32, a1, ef);
+                        if (lane == 0) *(ticket_of(tok) + tk_col) = 0u;
                     } else {
                         // Only slot 5 changes address spaces. Tickets, shared
                         // output and scratch always use the global token.

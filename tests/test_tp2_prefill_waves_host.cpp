@@ -22,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -473,7 +474,74 @@ void test_one_node_slots() {
     CHECK(tma::w1w3_blocks(960, 3, 2304) == 2 * tma::w1w3_blocks(960, 3));
 }
 
+struct JoinTables {
+    int n_act = 0;
+    std::array<int32_t, tma::kExperts> active_exp{};
+    std::array<int32_t, tma::kExperts + 1> expert_offs{};
+};
+
+void test_join_plan() {
+    CHECK(tma::parse_join(nullptr, 1) && !tma::parse_join(nullptr, 2) && tma::parse_join("", 1));
+    CHECK(!tma::parse_join("0", 1) && tma::parse_join("1", 2));
+    std::mt19937 rng(9);
+    for (int round = 0; round < 60; ++round) {
+        const int n = 2 + round % (tma::kJoinMaxChunks - 1), kinds = round % 3;
+        std::vector<JoinTables> c(static_cast<size_t>(n));
+        std::vector<std::array<int, tma::kExperts>> rows(c.size());
+        std::array<int, tma::kExperts> sum{};
+        int all = 0;
+        for (size_t s = 0; s < c.size(); ++s) {
+            for (size_t e = 0; e < sum.size(); ++e) {
+                const int r = rng() % 4 == 0 ? 0 : static_cast<int>(rng() % (kinds == 0 ? 9u : kinds == 1 ? 300u : 2000u));
+                rows[s][e] = r;
+                sum[e] += r;
+                all += r;
+                if (r == 0) continue;
+                const auto at = static_cast<size_t>(c[s].n_act++);
+                c[s].active_exp[at] = static_cast<int32_t>(e);
+                c[s].expert_offs[at + 1u] = c[s].expert_offs[at] + r;
+            }
+        }
+        const int most = *std::max_element(sum.begin(), sum.end());
+        JoinTables j;
+        tma::JoinFirst first{};
+        CHECK(!tma::plan_join(c.data(), n, most - 1, j, first));
+        CHECK(tma::plan_join(c.data(), n, most, j, first));
+        CHECK(j.expert_offs[static_cast<size_t>(j.n_act)] == all);
+        // Every pair has its own place, inside the rows of its expert.
+        std::vector<char> taken(static_cast<size_t>(all));
+        bool ok = true;
+        for (size_t s = 0; s < c.size(); ++s) {
+            for (size_t i = 0; i < static_cast<size_t>(c[s].n_act); ++i) {
+                const int e = c[s].active_exp[i], r = c[s].expert_offs[i + 1u] - c[s].expert_offs[i], to = first[s][i];
+                int32_t* const end = j.active_exp.data() + j.n_act;
+                const auto k = static_cast<size_t>(std::lower_bound(j.active_exp.data(), end, e) - j.active_exp.data());
+                ok &= static_cast<int>(k) < j.n_act && j.active_exp[k] == e && to >= j.expert_offs[k] && to + r <= j.expert_offs[k + 1u];
+                for (int p = to; ok && p < to + r; ++p) ok &= !std::exchange(taken[static_cast<size_t>(p)], 1);
+            }
+        }
+        CHECK(ok && std::all_of(taken.begin(), taken.end(), [](char t) { return t == 1; }));
+        // The launches cover a wave, and each fits.
+        for (const int cap : {most, std::max(most, all / n)}) {
+            int launches = 0;
+            for (int at = 0; at < j.n_act; ++launches) {
+                const int k = tma::join_experts(j.expert_offs.data(), at, j.n_act, cap);
+                ok &= k >= 1 && at + k <= j.n_act && j.expert_offs[static_cast<size_t>(at + k)] - j.expert_offs[static_cast<size_t>(at)] <= cap;
+                at += k;
+            }
+            CHECK(ok);
+            // No chunk has more pairs than the cap in the runtime.
+            if (all <= n * cap) CHECK(launches <= tma::kJoinMaxLaunches);
+        }
+    }
+    JoinTables none[2]{}, j;
+    tma::JoinFirst first{};
+    CHECK(tma::plan_join(none, 2, 1, j, first) && j.n_act == 0 && j.expert_offs[0] == 0);
+    CHECK(tma::join_bytes(65536) < (4u << 20));
+}
+
 int main() {
+    test_join_plan();
     test_one_node_slots();
     test_tma_switch();
     test_slot_index();

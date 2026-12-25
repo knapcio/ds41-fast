@@ -2555,7 +2555,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // every expert as resident (6.7 MiB).
     const uint64_t tma_bytes = ds41::tp2_prefill_tma::enabled_for(offload_spec.inter_per_rank)
         ? ds41::tp2_prefill_tma::memory_bytes(uint64_t{ds41::tp2::kNumLayers} * kNumRoutedExperts + aux_slots,
-                                              static_cast<uint64_t>(tp2_sweep_max_rows()))
+                                              static_cast<uint64_t>(tp2_sweep_max_rows())) +
+          (ds41::tp2_prefill_tma::join_from_env(weights_->world_size())
+               ? ds41::tp2_prefill_tma::join_bytes(static_cast<uint64_t>(tp2_sweep_max_rows())) : 0ULL)
         : 0ULL;
     const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
     ds41::tp2::EvictionPolicy eviction{};
@@ -2817,7 +2819,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_pin(&h_tp2_pf_active_exp_,      static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "h_tp2_pf_active_exp") ||
         !alloc_pin(&h_tp2_pf_expert_offs_,     static_cast<size_t>(kNumRoutedExperts + 1) * sizeof(int32_t), "h_tp2_pf_expert_offs") ||
         !alloc_pin(&h_tp2_pf_ei_map_,          3u * static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "h_tp2_pf_ei_map") ||
-        !alloc_pin(&h_tp2_pf_num_sub_,         2u * kTp2MaxPrefillChunks * sizeof(int32_t), "h_tp2_pf_num_sub") ||
+        !alloc_pin(&h_tp2_pf_num_sub_,         2u * kTp2MaxWaveLaunches * sizeof(int32_t), "h_tp2_pf_num_sub") ||
         !alloc_pin(&h_tp2_pf_slot_ptrs_,    2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "h_tp2_pf_slot_ptrs") ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[0], cudaEventDisableTiming), "tp2_pf_bank_ev[0]", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&tp2_pf_bank_ev_[1], cudaEventDisableTiming), "tp2_pf_bank_ev[1]", err_out) ||
@@ -3054,12 +3056,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
-                 "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d partials_max_m=%d carveout=%llu/%llu MiB "
+                 "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d prefill_join=%d partials_max_m=%d carveout=%llu/%llu MiB "
                  "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u early_promote=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
-                 tp2_pf_stream_.ready() ? 1 : 0, tp2_pf_tma_ready_ ? 1 : 0, tp2_partials_max_m_,
+                 tp2_pf_stream_.ready() ? 1 : 0, tp2_pf_tma_ready_ ? 1 : 0, tp2_join_on_ ? 1 : 0, tp2_partials_max_m_,
                  static_cast<unsigned long long>(tp2_display_carveout_.used_bytes() >> 20),
                  static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                  preload_s,
@@ -3220,6 +3222,12 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     tp2_ws_regions_.clear();
     freep(d_tp2_pf_tma_);
     freep(d_tp2_pf_ticket_);
+    tp2_join_on_ = false;
+    freeh(h_tp2_join_tab_);
+    freep(d_tp2_join_tab_);
+    freep(d_tp2_join_expert_rows_);
+    freep(d_tp2_join_pair_rw_);
+    freep(d_tp2_join_pair_slot_);
 
     tp2_doorbell_dev_ = nullptr;
     freeh(tp2_doorbell_host_);
