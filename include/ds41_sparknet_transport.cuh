@@ -213,8 +213,13 @@ public:
         host_slot_bytes_ = kDefaultHostSlotBytes;
         single_lane_max_bytes_ = 24576u;
         if (const char* esl = std::getenv("DS41_SPARKNET_SINGLE_LANE_MAX_BYTES"); esl && esl[0] != '\0') {
-            unsigned long long v = std::strtoull(esl, nullptr, 10);
-            if (v <= 1048576ull) single_lane_max_bytes_ = static_cast<uint32_t>(v);
+            const unsigned long long v = std::strtoull(esl, nullptr, 10);
+            if (std::strspn(esl, "0123456789") == std::strlen(esl) && v <= 1048576ull) {
+                single_lane_max_bytes_ = static_cast<uint32_t>(v);
+            } else {
+                std::fprintf(stderr, "[ds41_sparknet] rank=%d WARNING: DS41_SPARKNET_SINGLE_LANE_MAX_BYTES='%s' is not a number up to 1048576, using %u\n",
+                             rank, esl, single_lane_max_bytes_);
+            }
         }
 
         const char* hca_ptrs[SPARKNET_ROCE_MAX_LOCAL_HCAS] = {nullptr};

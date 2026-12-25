@@ -24,7 +24,9 @@ bool parse_peers_csv(const char* peers_str, std::vector<PeerEndpoint>& out) {
         size_t colon = tok.rfind(':');
         if (colon == std::string::npos || colon == 0 || colon + 1 >= tok.size()) return false;
         std::string ip = tok.substr(0, colon);
-        int port = std::atoi(tok.substr(colon + 1).c_str());
+        const std::string digits = tok.substr(colon + 1);
+        if (digits.size() > 5u || digits.find_first_not_of("0123456789") != std::string::npos) return false;
+        const int port = std::atoi(digits.c_str());
         if (port <= 0 || port > 65535) return false;
         in_addr addr{};
         if (inet_pton(AF_INET, ip.c_str(), &addr) != 1 || addr.s_addr == INADDR_ANY) return false;

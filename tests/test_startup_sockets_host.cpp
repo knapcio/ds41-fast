@@ -406,10 +406,23 @@ void test_waiting_is_reported() {
     std::printf("[PASS] the log says which rank is awaited, and why the wait ended\n");
 }
 
+void test_peer_list();
+
 } // namespace engine
+
+void engine::test_peer_list() {
+    std::vector<PeerEndpoint> p;
+    CHECK(parse_peers_csv("192.0.2.1:29610, 192.0.2.2:65535", p) && p.size() == 2u && p[1].port == 65535);
+    for (const char* bad : {"192.0.2.1:29610abc", "192.0.2.1:", "192.0.2.1:0", "192.0.2.1:65536", "192.0.2.1:4295000000",
+                            "192.0.2.1:-1", "192.0.2.1: 1", "192.0.2.1", "host:1", "192.0.2.1:1,,192.0.2.2:1"}) {
+        CHECK(!parse_peers_csv(bad, p));
+    }
+    std::printf("[PASS] the list of ranks takes whole port numbers only\n");
+}
 
 int main() {
     using namespace engine;
+    test_peer_list();
     std::signal(SIGPIPE, SIG_IGN);
     test_plain_start();
     test_strangers_do_not_take_a_port();

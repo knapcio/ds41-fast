@@ -113,11 +113,12 @@ inline bool parse_json_string(const std::string& s, size_t& pos, std::string& ou
                 case 'n':  out.push_back('\n'); break;
                 case 'r':  out.push_back('\r'); break;
                 case 't':  out.push_back('\t'); break;
-                default:   out.push_back(esc); break;
+                default:   return false; // no name or address needs \u
             }
             continue;
         }
         if (c == '"') return true;
+        if (static_cast<unsigned char>(c) < 0x20u) return false; // a byte 0 would cut the name off
         out.push_back(c);
     }
     return false;
