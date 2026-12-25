@@ -252,6 +252,21 @@ static void test_mode_b_ram_defaults_and_source_invariants() {
     static_assert(sa::kDefaultModeBPrefillBankSlots == 8u);
     CHECK(sa::resolve_tp2_prefill_bank_slots(nullptr, sa::kDefaultModeBPrefillBankSlots) == 8u);
     CHECK(sa::resolve_tp2_prefill_bank_slots("16", sa::kDefaultModeBPrefillBankSlots) == 16u);
+    // 48 on two nodes, and only where it cannot stop a start: Mode A, an automatic cache size and enough free RAM.
+    static_assert(sa::kTwoNodePrefillBankSlots == 48u);
+    static_assert(sa::large_banks_fit(2, true, true, sa::kLargeBanksMinAvailMiB));
+    static_assert(!sa::large_banks_fit(2, true, true, sa::kLargeBanksMinAvailMiB - 1u) && !sa::large_banks_fit(2, true, true, 0u));
+    static_assert(!sa::large_banks_fit(2, false, true, 1u << 17) && !sa::large_banks_fit(2, true, false, 1u << 17));
+    static_assert(!sa::large_banks_fit(1, true, true, 1u << 17) && !sa::large_banks_fit(3, true, true, 1u << 17) &&
+                  !sa::large_banks_fit(4, true, true, 1u << 17));
+    {
+        // The smallest RAM that votes for the large banks still gives every layer more experts than one step can pick.
+        const uint64_t slot = ds41::tp2::kExpertSlotBytes;
+        const uint64_t aux  = (sa::kDefaultStagingSlots + 2u * sa::kTwoNodePrefillBankSlots) * slot + (256ULL << 20);
+        const uint32_t total = sa::compute_auto_total_slots(sa::kLargeBanksMinAvailMiB, 0u, aux, 0u, slot, sa::auto_headroom_mib(2));
+        CHECK(total / ds41::tp2::kNumLayers >= 13u * 6u);
+        CHECK(sa::check_tp2_mem_budget(sa::kLargeBanksMinAvailMiB, 0u, total * slot, aux, slot, total / ds41::tp2::kNumLayers));
+    }
     // Stage A compatibility default stays untouched
     CHECK(sa::resolve_tp2_prefill_bank_slots(nullptr) == 16u);
 
@@ -294,7 +309,7 @@ static void test_mode_b_ram_defaults_and_source_invariants() {
     CHECK(s22_src.find("freep(d_tp2_cold_active_ptrs_);") != std::string::npos);
     CHECK(s22_src.find("freep(d_tp2_step_id_dev_);") != std::string::npos);
     CHECK(s22_src.find("kDefaultModeBPartialsMaxM") != std::string::npos);
-    CHECK(s22_src.find("kDefaultModeBPrefillBankSlots") != std::string::npos);
+    CHECK(s22_src.find("large_banks ? tp2_stage_a::kTwoNodePrefillBankSlots : tp2_stage_a::kDefaultModeBPrefillBankSlots") != std::string::npos);
     CHECK(s26_src.find("d_tp2_hot_active_ptrs_") != std::string::npos);
     CHECK(s26_src.find("d_tp2_cold_active_ptrs_") != std::string::npos);
     CHECK(s26_src.find("d_tp2_step_id_dev_") != std::string::npos);
