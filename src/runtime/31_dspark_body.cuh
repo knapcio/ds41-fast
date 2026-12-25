@@ -520,7 +520,9 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 }
             }
             ds41::dspark_diet_p20a::DsparkMxfp4SharedBundle sh_fp4{};
-            if (use_p20a_dense_fp4) {
+            // At width 2304 the older path always reads the FP8 shared expert, so this one does too: the switch between the two
+            // (DS41_TP1_DSPARK_FAST_MOE) must not change a bit.
+            if (use_p20a_dense_fp4 && I_rank != ds41::moe_w2::kTp1InterPerRank) {
                 sh_fp4.w1 = fp4_lw.shared_w1;
                 sh_fp4.w3 = fp4_lw.shared_w3;
                 sh_fp4.w2 = fp4_lw.shared_w2;
