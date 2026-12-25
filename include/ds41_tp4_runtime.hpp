@@ -2909,7 +2909,7 @@ public:
         uint32_t prompt_total_len = 0
     );
 
-    // The next chunks of several prompts with one pass over the experts, on one or two offloading ranks
+    // The next chunks of one or several prompts with one pass over the experts, on one or two offloading ranks
     // (ds41_shared_prefill.hpp, DS41_PREFILL_SHARED). The bits are those of forward_tokens() for one prompt after the
     // other, and that is also what runs if a gate says no. All ranks call it with the same parts.
     struct SharedPrefillPart { // the arguments of forward_tokens()
@@ -2923,7 +2923,7 @@ public:
     };
     int shared_prefill_max_parts() const noexcept { return share_max_parts_; } // 0 = off
     bool tp1_layer_major_tail() const noexcept { return tp1_lm_tail_; } // may a short last chunk join a group?
-    // How many of the first chunks have room for their buffers now, 0 if fewer than two.
+    // How many of the first chunks have room for their buffers now.
     int shared_prefill_fit(const std::vector<int>& rows) const;
     bool forward_tokens_shared(const std::vector<SharedPrefillPart>& parts, std::string* err_out = nullptr);
 

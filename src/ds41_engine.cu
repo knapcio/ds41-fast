@@ -98,6 +98,7 @@
 #include "ds41_prefill_ctrl.hpp"
 #include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_decode_share.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_vmm_loader.hpp"

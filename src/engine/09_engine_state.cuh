@@ -6,11 +6,12 @@
 // ============================================================================
 // Engine State
 // ============================================================================
-// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers, or the chunks of several
-// prompts that share one pass over the experts (DS41_PREFILL_SHARED). Used on every rank; scheduling fields are rank 0
-// only. The vectors are the forward's inputs and stay put until the pass completes.
+// DS41_PREFILL_SLICE: the single prefill chunk that may be suspended between encoder layers, or the chunks of a pass
+// that can stop at any layer: several prompts that share the expert reads (DS41_PREFILL_SHARED), or one prompt on one rank
+// next to a running answer (DS41_DECODE_SHARE). Used on every rank; scheduling fields are rank 0 only. The vectors are the
+// forward's inputs and stay put until the pass completes.
 struct PrefillSliceRun {
-    struct Part { // the chunk of one prompt
+    struct Part { // one chunk of a prompt
         uint64_t request_id = 0u; // rank 0
         int first = 0;            // its rows in the vectors below
         int rows = 0;
@@ -22,6 +23,8 @@ struct PrefillSliceRun {
 
     ds41::prefill_slice::Config cfg{}; // ds41_engine_create() reads it from the environment for its world size
     ds41::prefill_slice::CostModel cost{};
+    ds41::decode_share::Meter share{};           // rank 0: DS41_DECODE_SHARE
+    ds41::decode_share::LayerClock layer_clock{}; // rank 0: what the layers of a pass on one rank take
     int  digest = ds41::prefill_slice::env_int("DS41_PREFILL_DIGEST", 0, 0, 2);
 
     uint32_t generation = 0u;
@@ -32,6 +35,7 @@ struct PrefillSliceRun {
     std::chrono::steady_clock::time_point vision_tx_tp{}; // A4: deadline anchor for suspended vision slice
     int layer = 0; // next layer of the suspended chunk, an encoder layer unless several prompts share the pass
     std::vector<Part> parts;
+    bool shared = false;     // forward_tokens_shared() runs the parts, also a single one
     bool collecting = false; // a worker has got some of the parts
     std::vector<int32_t> slot_ids, token_ids, positions;
     std::vector<ds41::SampleParams> sample_params;
@@ -65,14 +69,20 @@ struct PrefillSliceRun {
     int final_parts() const noexcept {
         return static_cast<int>(std::count_if(parts.begin(), parts.end(), [](const Part& p) { return p.final_chunk; }));
     }
-    // The part of request `id` in the suspended pass, null if there is none. Rank 0.
+    ds41::decode_share::PassRows pass_rows() const noexcept {
+        ds41::decode_share::PassRows r;
+        for (const Part& p : parts) r.add(p.rows, p.final_chunk);
+        return r;
+    }
+    // The first part of request `id` in the suspended pass, null if there is none. Rank 0.
     const Part* suspended_part(uint64_t id) const noexcept {
         if (!active()) return nullptr;
         const auto it = std::find_if(parts.begin(), parts.end(), [id](const Part& p) { return p.request_id == id; });
         return it != parts.end() ? &*it : nullptr;
     }
-    // A pass over several prompts: clear, then one call per prompt.
-    void clear_parts() noexcept {
+    // A pass of forward_tokens_shared(): clear, then one call per chunk.
+    void begin_pass() noexcept {
+        shared = true;
         parts.clear();
         for (auto* v : {&slot_ids, &token_ids, &positions}) v->clear();
         sample_params.clear();

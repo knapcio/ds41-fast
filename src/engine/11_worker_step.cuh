@@ -999,7 +999,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                         std::fprintf(stderr, "[ds41_engine] worker rank=%u cannot run this shared prefill\n", engine->cfg.rank);
                         return DS41_ERR_INTERNAL;
                     }
-                    if (!s.collecting) s.clear_parts();
+                    if (!s.collecting) s.begin_pass();
                     PrefillSliceRun::Part part{};
                     part.rows = M;
                     part.prompt_total_len = prompt_total_len;
@@ -1172,6 +1172,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     part.final_chunk = static_cast<uint32_t>(positions[0] + M) >= prompt_total_len;
                     part.fout = fout;
                     s.parts.assign(1u, part);
+                    s.shared = false;
                     s.slot_ids.swap(slot_ids);
                     s.token_ids.swap(token_ids);
                     s.positions.swap(positions);

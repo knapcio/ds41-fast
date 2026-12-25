@@ -4,7 +4,8 @@
 #endif
 // Plan and order are in ds41_shared_prefill.hpp. Every part is a plain forward_tokens() on its own stack. In front of the
 // routed experts of a layer it calls share_wait_for_experts(), which gives the thread back to forward_tokens_shared().
-// When all parts of a layer wait there, one run_tp2_prefill_wave_sweep() computes their experts.
+// When all parts of a layer wait there, one run_tp2_prefill_wave_sweep() computes their experts. One rank also runs a
+// single chunk this way if a running answer needs a stop between two layers (DS41_DECODE_SHARE).
 //
 // Exactness: a part issues the launches of a run on its own, with the same rows, on the same data.
 //   - Buffers that are live while a part waits are its own (SharePart::visit). The runtime's pointers change with it.
@@ -213,7 +214,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
             return "chunks of one prompt that do not follow each other";
         }
         // Up to 1,024 rows forward_tokens() takes the prefill kernels only with BINV=1.
-        const bool short_tail = next_chunk && p.M >= 2 && env_batch_invariant_exact() > 0 &&
+        const bool short_tail = (next_chunk || parts.size() == 1u) && p.M >= 2 && env_batch_invariant_exact() > 0 &&
                                 static_cast<uint32_t>(p.positions[p.M - 1]) + 1u == p.prompt_total_len;
         if ((p.M < ds41::shared_prefill::kMinRows && !short_tail) || p.M > cfg_.max_batch_tokens) return "rows of a chunk";
         rows += p.M;
@@ -241,7 +242,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
 int Ds41Tp4Runtime::shared_prefill_fit(const std::vector<int>& rows) const {
     if (share_most_parts() < 2 || kv_pool_.has_active_fork()) return 0;
     const auto lendable = tp1_lm_lendable(ds41::shared_prefill::kFirstLender);
-    for (size_t n = std::min(rows.size(), static_cast<size_t>(share_most_parts())); n >= 2u; --n) {
+    for (size_t n = std::min(rows.size(), static_cast<size_t>(share_most_parts())); n >= 1u; --n) {
         std::vector<size_t> bytes;
         for (size_t s = 0u; s < n; ++s) SharePart::append_bytes(*this, rows[s], bytes);
         std::array<uint32_t, kNumLayers> slots{};
@@ -498,7 +499,7 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "idle before a shared prefill", err_out)) return false;
     }
 
-    const char* reason = in.size() < 2u ? "one prompt" : share_reject_reason(in);
+    const char* reason = share_reject_reason(in);
     ShareOps ops{*this, err_out, {}, max_rows};
     if (reason == nullptr && !ensure_prefill_slice_events(err_out)) reason = "no events";
     if (reason == nullptr) {

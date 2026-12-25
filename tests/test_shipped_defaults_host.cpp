@@ -56,6 +56,7 @@
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_decode_share.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
@@ -441,6 +442,10 @@ std::vector<Row> table() {
             // One node; 0 at two.
             using ds41::shared_prefill::max_parts_from_env;
             return max_parts_from_env(2) == 0 ? n(max_parts_from_env(1)) : std::string("other"); }},
+        {"DS41_DECODE_SHARE", "33", kValue, [] {
+            // One node; 0 with more.
+            using ds41::decode_share::percent_from_env;
+            return percent_from_env(2) == 0 && percent_from_env(4) == 0 ? n(percent_from_env(1)) : std::string("other"); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},

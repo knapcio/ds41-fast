@@ -9,6 +9,7 @@
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_decode_share.hpp"
 #include "ds41_tp2_expert_cache.hpp"
 
 #include <array>
@@ -218,16 +219,19 @@ struct ToyOps {
 
 static void test_pass() {
     std::mt19937 rng(11);
+    int most_time_stops = 0;
     for (int round = 0; round < 300; ++round) {
-        const int n = 2 + static_cast<int>(rng() % 7u);
+        const int n = 1 + static_cast<int>(rng() % 8u); // one chunk alone: DS41_DECODE_SHARE
         std::vector<int> rows, last;
         int tails = 0, total = 0;
+        ds41::decode_share::PassRows pass;
         for (int s = 0; s < n; ++s) {
             rows.push_back(1 + static_cast<int>(rng() % 40u));
             const bool final_chunk = (rng() % 3u) != 0u;
             last.push_back(final_chunk ? ds41::kNumLayers : ds41::kNumEncoderLayers);
             tails += final_chunk ? 1 : 0;
             total += rows.back();
+            pass.add(rows.back(), final_chunk);
         }
         Model alone_model;
         std::vector<std::vector<uint64_t>> want;
@@ -237,7 +241,11 @@ static void test_pass() {
             CHECK(t.forward());
             want.push_back(alone_model.own);
         }
-        for (const bool with_stops : {false, true}) {
+        ds41::decode_share::LayerClock clock; // of a drive with any speed
+        clock.note(20, false, 1, 20.0 + rng() % 9000u);
+        clock.note(20, true, 1, 20.0 + rng() % 9000u);
+        enum Stops { kNone, kByRows, kByTime };
+        for (const Stops stops : {kNone, kByRows, kByTime}) {
             Model m;
             ToyOps ops{m, {}, {}};
             for (int s = 0; s < n; ++s) {
@@ -250,7 +258,10 @@ static void test_pass() {
             ops.cuts = &cuts;
             ops.outer = &outer;
             ops.stop_layer = &layer;
-            const auto plan = [&] { cuts = with_stops ? sp::next_cut(layer, total, tails, 40, 20) : 0u; };
+            const auto plan = [&] {
+                cuts = stops == kByRows   ? sp::next_cut(layer, total, tails, 40, 20)
+                       : stops == kByTime ? ds41::decode_share::next_cut(layer, pass, clock) : 0u;
+            };
             plan();
             auto st = outer.start([&] { return sp::run_pass(ops, n); });
             while (st == ps::Coroutine::State::Suspended) {
@@ -260,7 +271,8 @@ static void test_pass() {
                 st = outer.resume();
             }
             CHECK(outer.result());
-            CHECK((stopped > 0) == (with_stops && (tails > 0 || total > 40)));
+            if (stops != kByTime) CHECK((stopped > 0) == (stops == kByRows && (tails > 0 || total > 40)));
+            most_time_stops = std::max(most_time_stops, stops == kByTime ? stopped : 0);
             const int end = tails > 0 ? ds41::kNumLayers : ds41::kNumEncoderLayers;
             CHECK(static_cast<int>(ops.sweeps.size()) == end); // one per layer
             for (int l = 0; l < end; ++l) CHECK(ops.sweeps[static_cast<size_t>(l)] == l);
@@ -279,6 +291,7 @@ static void test_pass() {
             CHECK(!t->co.suspended());
         }
     }
+    CHECK(most_time_stops > 5);
 }
 
 // ----- the loan on two ranks -----
