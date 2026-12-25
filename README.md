@@ -13,16 +13,16 @@ Version **v0.19.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3**\* | 136.8&nbsp;tok/s | 17,986&nbsp;tok/s |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ✅ Qualified (opt-in build) | **95.5**\* | 142.2&nbsp;tok/s | 17,630&nbsp;tok/s |
 | **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Qualified | **85.2** | 105.7&nbsp;tok/s | 13,514&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | {{TP2_STATUS}} | {{TP2_SPARKINDEX}} | {{TP2_CODE}}&nbsp;tok/s | {{TP2_PREFILL_128K}}&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | {{TP1_STATUS}} | {{TP1_SPARKINDEX}} | {{TP1_CODE}}&nbsp;tok/s | {{TP1_PREFILL_128K}}&nbsp;tok/s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | 73.4 | 72.3&nbsp;tok/s | 8,054&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | 60.8 | 23.9&nbsp;tok/s | 4,488&nbsp;tok/s |
 
-\*SparkIndex 2.3 rescales against the fastest entry on the board: `v0.18.0` TP=4 Switchless Ring scores **95.5 (#1 Unchanged / #2 Overall)** uncapped on current anchors (where `v0.15.0` TP=4 Switched scores `93.4`; `95.3` was its score at release). Decode and prefill columns compare the three TP=4 and TP=3 topologies capped at 2,200&nbsp;MHz. TP=2 and TP=1: v0.19.0, GPU clock {{BENCH_CLOCK}}.
+\*SparkIndex 2.3 rescales against the fastest entry on the board: `v0.18.0` TP=4 Switchless Ring scores **95.5 (#1 Unchanged / #2 Overall)** uncapped on current anchors (where `v0.15.0` TP=4 Switched scores `93.4`; `95.3` was its score at release). Decode and prefill columns compare the three TP=4 and TP=3 topologies capped at 2,200&nbsp;MHz. TP=2 and TP=1: v0.19.0, GPU clock capped at 2,200&nbsp;MHz.
 
 TP is the number of Sparks that share the model. The build and the APIs are the same everywhere. The weights are packed for one number of Sparks, and that pack does not work for another.
 
 | | TP=4 | TP=3 | TP=2 | TP=1 |
 | :--- | :--- | :--- | :--- | :--- |
-| Experts | All in RAM | All in RAM | Most in RAM, the rest on SSD | {{TP1_RESIDENT_AVG}} of 384 per layer in RAM, the rest on SSD |
+| Experts | All in RAM | All in RAM | Most in RAM, the rest on SSD | 126 of 384 per layer in RAM, the rest on SSD |
 | Tokens per request | 1M | 1M | 320K | 320K |
 | Request slots | 64 | 64 (example config: 16) | 16 | 16 |
 | Example config | [`cluster.conf.example`](scripts/cluster.conf.example) | [`cluster3.conf.example`](scripts/cluster3.conf.example) | [`cluster2.conf.example`](scripts/cluster2.conf.example) | [`cluster1.conf.example`](scripts/cluster1.conf.example) |
@@ -30,7 +30,7 @@ TP is the number of Sparks that share the model. The build and the APIs are the 
 ## ✨ What you get
 
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Fast:** 142&nbsp;tok/s on code (195&nbsp;tok/s structured) for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks (with or without a switch); 106 and 437&nbsp;tok/s on three. On code for one stream, {{TP2_CODE}}&nbsp;tok/s on two and {{TP1_CODE}}&nbsp;tok/s on one
+- **Fast:** 142&nbsp;tok/s on code (195&nbsp;tok/s structured) for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks (with or without a switch); 106 and 437&nbsp;tok/s on three. On code for one stream, 72.3&nbsp;tok/s on two and 23.9&nbsp;tok/s on one
 - **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms, and cached prompts replay in 4–14&nbsp;ms
 - **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots (one and two Sparks: 320K tokens and 16 slots)
 - **Vision:** PNG and JPEG input on one to four Sparks, up to 32 images (16,384 image tokens) per request, with 3.55× faster tensor-core image attention and nothing extra to download
@@ -40,21 +40,21 @@ Everything above is on by default. Optional: [turn vision off](docs/vision.md#en
 
 ## 📊 Performance
 
-Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz (except TP=4 Switchless Ring SparkIndex 2.3, measured uncapped). TP=2 and TP=1: {{BENCH_BUILD}}, GPU clock {{BENCH_CLOCK}}. Speeds are in tok/s.
+Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz (except TP=4 Switchless Ring SparkIndex 2.3, measured uncapped). TP=2 and TP=1: CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s.
 
 | Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.18.0) | TP=3 Switchless Ring (v0.16.0) | TP=2 (v0.19.0) | TP=1 (v0.19.0) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **SparkIndex 2.3** ([SparkModelBench](https://github.com/enntity/sparkmodelbench)) | **95.3** (`93.4` curr.) | **95.5** (`#1 Unchanged`, uncapped) | **85.2** | {{TP2_SPARKINDEX}} | {{TP1_SPARKINDEX}} |
-| One stream, code | 136.8 | **142.2** | 105.7 | {{TP2_CODE}} | {{TP1_CODE}} |
-| One stream, prose | 84.3 | **87.6** | 65.3 | {{TP2_PROSE}} | {{TP1_PROSE}} |
-| One stream, structured | 187.1 | **193.6** | 142.3 | {{TP2_STRUCTURED}} | {{TP1_STRUCTURED}} |
-| 8 streams (`sparkDash`) | 213.7 | **215.3**† | 163.3 | {{TP2_SPARKDASH_C8}} | {{TP1_SPARKDASH_C8}} |
+| **SparkIndex 2.3** ([SparkModelBench](https://github.com/enntity/sparkmodelbench)) | **95.3** (`93.4` curr.) | **95.5** (`#1 Unchanged`, uncapped) | **85.2** | 73.4 | 60.8 |
+| One stream, code | 136.8 | **142.2** | 105.7 | 72.3 | 23.9 |
+| One stream, prose | 84.3 | **87.6** | 65.3 | 46.1 | 19.0 |
+| One stream, structured | 187.1 | **193.6** | 142.3 | 104.6 | 44.7 |
+| 8 streams (`sparkDash`) | 213.7 | **215.3**† | 163.3 | 92.4 | 25.7 |
 | 32 streams (`sparkDash`) | 409.2 | 403.9† | 315.5 | – | – |
 | 64 streams (`sparkDash`) | 547.5 | **553.2**† | 437.2 | – | – |
-| Cold prefill, 32K | **17,143** | 16,717 | 12,671 | {{TP2_PREFILL_32K}} | {{TP1_PREFILL_32K}} |
-| Cold prefill, 128K | **17,986** | 17,630 | 13,514 | {{TP2_PREFILL_128K}} | {{TP1_PREFILL_128K}} |
-| Cold prefill, 256K | **17,486** | 17,159 | 13,398 | {{TP2_PREFILL_256K}} | {{TP1_PREFILL_256K}} |
-| 2-hop needles found | 24 of 24 | 24 of 24 | 24 of 24 | {{TP2_NEEDLES}} of 24 | {{TP1_NEEDLES}} of 24 |
+| Cold prefill, 32K | **17,143** | 16,717 | 12,671 | 7,450 | 3,945 |
+| Cold prefill, 128K | **17,986** | 17,630 | 13,514 | 8,054 | 4,488 |
+| Cold prefill, 256K | **17,486** | 17,159 | 13,398 | 7,950 | 4,413 |
+| 2-hop needles found | 24 of 24 | 24 of 24 | 24 of 24 | 24 of 24 | 24 of 24 |
 
 TP=2 and TP=1 have 16 request slots, so there are no results with 32 and 64 streams.
 

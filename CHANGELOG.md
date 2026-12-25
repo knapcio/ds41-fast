@@ -1,34 +1,34 @@
 # Changelog
 
-## v0.19.0 — {{RELEASE_DATE}}
+## v0.19.0 — 2026-12-25
 
 Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The model is larger than the memory of one or two Sparks, so the most used routed experts stay in RAM and the engine reads the others from the local SSD when a layer needs them. The weights are the original ones. Two Sparks need one QSFP cable and no switch, one Spark needs no network. Setup, settings and limits: [TP=1](docs/tp1.md), [TP=2](docs/tp2.md).
 
 **Upgrading from v0.18.0:** packs for three and four Sparks stay valid. One and two Sparks each need their own pack (`--world-size 1` or `2`). Startup protocol revision is now **22**: update `ds41-serve` and `libds41_fast.so` together on all nodes.
 
-### Verified TP=1 Results (one NVIDIA DGX Spark, built-in defaults, {{BENCH_BUILD}}, GPU clock {{BENCH_CLOCK}}, Vision ON, GLP off)
+### Verified TP=1 Results (one NVIDIA DGX Spark, built-in defaults, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, GLP off)
 
-- **SparkModelBench (`--effort low`, suite `{{BENCH_SUITE}}`):** **SparkIndex 2.3 = `{{TP1_SPARKINDEX}}`**
-  - **Quality:** `{{TP1_QUALITY}}/12` tasks passed; the other three ran into the time limit of 300 s (`{{TP1_GATES}}/15` decode gates).
-  - **Prompt NLL:** `{{TP1_NLL_SHORT}}` (short) / `{{TP1_NLL_32K}}` (32K), `{{TP1_NLL_NONFINITE}}` non-finite.
-  - **2-hop needles (16K–128K):** `{{TP1_NEEDLES}}/24` in `{{TP1_NEEDLES_S}} s`.
-  - **Decode (median):** `{{TP1_CODE}}` Code / `{{TP1_PROSE}}` Prose / `{{TP1_STRUCTURED}} tok/s` Structured.
-  - **Concurrency:** `{{TP1_C1}}` (C=1) / `{{TP1_C2}}` (C=2) / `{{TP1_C4}}` (C=4) / `{{TP1_C8}} tok/s` (C=8).
-  - **Staggered C4:** `{{TP1_STAGGERED_C4_S}} s` median wall, `{{TP1_STAGGERED_C4_DONE}}/4` full streams.
-  - **Cold prefill:** `{{TP1_PREFILL_8K}}` (8K) / `{{TP1_PREFILL_32K}}` (32K) / `{{TP1_PREFILL_64K}}` (64K) / `{{TP1_PREFILL_128K}}` (128K) / `{{TP1_PREFILL_256K}} tok/s` (256K).
-- **`sparkDash`:** `{{TP1_SPARKDASH_C8}} tok/s` (C=8); cold prefill `{{TP1_SPARKDASH_PREFILL_32K}}` (32K) / `{{TP1_SPARKDASH_PREFILL_128K}} tok/s` (128K).
+- **SparkModelBench (`--effort low`, suite `19827fe1b246`):** **SparkIndex 2.3 = `60.8`**
+  - **Quality:** `11/12` tasks passed; the other one ran into the time limit of 300 s (`15/15` decode gates).
+  - **Prompt NLL:** `1.29573` (short) / `0.55490` (32K), `0` non-finite.
+  - **2-hop needles (16K–128K):** `24/24` in `317 s`.
+  - **Decode (median):** `23.9` Code / `19.0` Prose / `44.7 tok/s` Structured.
+  - **Concurrency:** `15.2` (C=1) / `22.7` (C=2) / `28.9` (C=4) / `43.3 tok/s` (C=8).
+  - **Staggered C4:** `90.8 s` median wall, `4/4` full streams.
+  - **Cold prefill:** `1,828` (8K) / `3,945` (32K) / `4,357` (64K) / `4,488` (128K) / `4,413 tok/s` (256K).
+- **`sparkDash`:** `25.7 tok/s` (C=8); cold prefill `6,101` (32K) / `4,928 tok/s` (128K).
 
-### Verified TP=2 Results (two NVIDIA DGX Sparks, one 200G cable, built-in defaults, {{BENCH_BUILD}}, GPU clock {{BENCH_CLOCK}}, Vision ON, GLP off)
+### Verified TP=2 Results (two NVIDIA DGX Sparks, one 200G cable, built-in defaults, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, GLP off)
 
-- **SparkModelBench (`--effort low`, suite `{{BENCH_SUITE}}`):** **SparkIndex 2.3 = `{{TP2_SPARKINDEX}}`**
-  - **Quality:** `{{TP2_QUALITY}}/12` tasks passed (`{{TP2_GATES}}/15` decode gates).
-  - **Prompt NLL:** `{{TP2_NLL_SHORT}}` (short) / `{{TP2_NLL_32K}}` (32K), `{{TP2_NLL_NONFINITE}}` non-finite.
-  - **2-hop needles (16K–128K):** `{{TP2_NEEDLES}}/24` in `{{TP2_NEEDLES_S}} s`.
-  - **Decode (median):** `{{TP2_CODE}}` Code / `{{TP2_PROSE}}` Prose / `{{TP2_STRUCTURED}} tok/s` Structured.
-  - **Concurrency:** `{{TP2_C1}}` (C=1) / `{{TP2_C2}}` (C=2) / `{{TP2_C4}}` (C=4) / `{{TP2_C8}} tok/s` (C=8).
-  - **Staggered C4:** `{{TP2_STAGGERED_C4_S}} s` median wall, `{{TP2_STAGGERED_C4_DONE}}/4` full streams.
-  - **Cold prefill:** `{{TP2_PREFILL_8K}}` (8K) / `{{TP2_PREFILL_32K}}` (32K) / `{{TP2_PREFILL_64K}}` (64K) / `{{TP2_PREFILL_128K}}` (128K) / `{{TP2_PREFILL_256K}} tok/s` (256K).
-- **`sparkDash`:** `{{TP2_SPARKDASH_C8}} tok/s` (C=8); cold prefill `{{TP2_SPARKDASH_PREFILL_32K}}` (32K) / `{{TP2_SPARKDASH_PREFILL_128K}} tok/s` (128K).
+- **SparkModelBench (`--effort low`, suite `19827fe1b246`):** **SparkIndex 2.3 = `73.4`**
+  - **Quality:** `11/12` tasks passed; the other one ran into the limit for output tokens (`15/15` decode gates).
+  - **Prompt NLL:** `1.29630` (short) / `0.55583` (32K), `0` non-finite.
+  - **2-hop needles (16K–128K):** `24/24` in `103 s`.
+  - **Decode (median):** `72.3` Code / `46.1` Prose / `104.6 tok/s` Structured.
+  - **Concurrency:** `50.1` (C=1) / `73.9` (C=2) / `98.6` (C=4) / `119.7 tok/s` (C=8).
+  - **Staggered C4:** `31.2 s` median wall, `4/4` full streams.
+  - **Cold prefill:** `5,314` (8K) / `7,450` (32K) / `7,962` (64K) / `8,054` (128K) / `7,950 tok/s` (256K).
+- **`sparkDash`:** `92.4 tok/s` (C=8); cold prefill `8,550` (32K) / `8,363 tok/s` (128K).
 
 ### Highlights & Changes (v0.19.0)
 
@@ -37,7 +37,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
   - A directory decides per layer which experts stay in RAM (`DS41_TP2_AVG_CAP`, `DS41_TP2_CAP_PROFILE`). `DS41_TP2_AVG_CAP=auto` fills the memory that is free at boot and leaves 8.5&nbsp;GiB on one Spark and 9.5&nbsp;GiB on two for the KV cache, buffers and images. The launcher gives the engine a memory floor 512&nbsp;MiB above `DS41_MIN_FREE_MIB`, so the KV cache stops growing before the memory watchdog acts. With two Sparks, both keep the same experts, and the start checks that.
   - Missing experts are read with `io_uring` and `O_DIRECT`, the first two weight matrices before the third, so that the GPU starts on the first part early. Demand reads go before all other reads.
   - Results do not depend on which experts are in RAM: hot and cold experts are added in the same order as if all were in RAM.
-  - **Compact experts:** packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two, in RAM and on the SSD. The packer writes this form. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average {{TP1_RESIDENT_AVG}} of the 384 experts per layer on one Spark and {{TP2_RESIDENT_AVG}} on two. Same output bits.
+  - **Compact experts:** packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.629 instead of 9&nbsp;MiB on two, in RAM and on the SSD. The packer writes this form. With the default `DS41_TP2_AVG_CAP=auto`, a freshly started server held on average 126 of the 384 experts per layer on one Spark and 268 on two. Same output bits.
   - **Experts in the prefill workspace (`DS41_TP2_WS_LOAN=1`):** the buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 261 on one Spark and 375 per Spark on two, with no more memory. A pass with 640 or more new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
   - **Which expert leaves RAM (one Spark, `DS41_TP2_EVICTION=corouted`):** while the server runs, it learns which experts are used together and keeps those that go with the present text. With two Sparks it made no difference, so the default there is `lfu`, which removes the expert used least of late.
   - **Early copies (one Spark, `DS41_TP2_EARLY_PROMOTE=1`):** the first two weight matrices of a missing expert are copied to their place in RAM while the GPU still waits for the third.

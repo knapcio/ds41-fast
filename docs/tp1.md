@@ -1,6 +1,6 @@
 # One Spark (TP=1 with NVMe offload)
 
-**Status: {{TP1_STATUS}}.** One DGX Spark runs DeepSeek-V4.1-Flash-1214 with its original weights. The model is larger than the memory of one Spark, so most of the routed experts stay on the SSD and are read when a layer needs them. The rest of the model that computes every token is in RAM.
+**Status: ✅ Qualified.** One DGX Spark runs DeepSeek-V4.1-Flash-1214 with its original weights. The model is larger than the memory of one Spark, so most of the routed experts stay on the SSD and are read when a layer needs them. The rest of the model that computes every token is in RAM.
 
 This page has what is specific to one Spark. The build and the API are the same for all topologies and are described in [Running ds41-fast](running.md).
 
@@ -23,8 +23,8 @@ This page has what is specific to one Spark. The build and the API are the same 
 | Checkpoint from Hugging Face | about 510&nbsp;GB | Packing only |
 | `rank0.experts.bin`: all 15,360 routed experts | 278.0&nbsp;GB | Running |
 | `engram_L1_rank0.bin` and `engram_L14_rank0.bin` | 209.7&nbsp;GB (2 × 104.9) | Running |
-| `rank0.ds41`: everything else | {{TP1_RANK0_DS41_GB}}&nbsp;GB | Running |
-| **Whole pack** | **{{TP1_PACK_TOTAL_GB}}&nbsp;GB** | Running |
+| `rank0.ds41`: everything else | 18.4&nbsp;GB | Running |
+| **Whole pack** | **506.9&nbsp;GB** | Running |
 
 While you pack, the checkpoint and the pack are on disk together, about 1.1&nbsp;TB. A Spark with a 1&nbsp;TB drive cannot hold both. In that case, keep the checkpoint on an external disk or pack on another machine, and write only the pack to the Spark. The engine never reads the checkpoint, so you can delete it after packing.
 
@@ -99,7 +99,7 @@ To stop:
 scripts/cluster_stop.sh --config cluster.conf
 ```
 
-A start takes {{TP1_BOOT_S}}&nbsp;s. The log is `~/.cache/ds41-fast-cluster/rank0.log`. A good start has these lines:
+A start takes 97&nbsp;s. The log is `~/.cache/ds41-fast-cluster/rank0.log`. A good start has these lines:
 
 ```text
 [ds41_engine] rank=0 NVMe offload ACTIVE (avg_cap=..., min_layer_cap=..., split_rows=..., dynamic_k=1, ...)
@@ -110,7 +110,7 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## How it works
 
-- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 17.262&nbsp;MiB, all of them 259&nbsp;GiB on the SSD. RAM holds {{TP1_RESIDENT_AVG}} experts per layer on average, between {{TP1_RESIDENT_MIN}} and {{TP1_RESIDENT_MAX}}: layers that spread their work over more experts get more places. While the server runs, the engine learns which experts are used together, keeps those that go with the present text and replaces the others.
+- **Experts on the SSD.** The model has 40 layers with 384 routed experts each. One expert takes 17.262&nbsp;MiB, all of them 259&nbsp;GiB on the SSD. RAM holds 126 experts per layer on average, between 102 and 188: layers that spread their work over more experts get more places. While the server runs, the engine learns which experts are used together, keeps those that go with the present text and replaces the others.
 - **Compact experts.** Packed scales make an expert 17.262&nbsp;MiB instead of 18, on the SSD and in RAM. A missing one arrives sooner, and more of them fit into the same memory. The result has the same bits. The [TP=2 page](tp2.md#how-it-works) explains the format.
 - **Reading a missing expert.** The engine reads it with `io_uring` straight from the drive into memory that the GPU can use, without the page cache. The first two weight matrices come first, so that the GPU starts with them while the third is still being read. During that wait the first two are also copied to their place in RAM. The experts file is only read, never written.
 - **Read-ahead.** While a layer waits for its own experts, the GPU asks the router of the next layer which experts it will probably pick. The first two weight matrices of all guesses are read first, then the third, as soon as the drive is free. A wrong guess costs a read and nothing else.
@@ -160,32 +160,32 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 
 ## Results
 
-Measured on {{BENCH_DATE}} on one DGX Spark with v0.19.0: default settings, {{BENCH_BUILD}}, vision on, GLP off, GPU clock {{BENCH_CLOCK}}. After the start, {{TP1_FREE_RAM_GIB}}&nbsp;GiB of memory were free. All tests ran on the same server, one after the other, in this order: concurrency, prefill, staggered C4, needles, NLL, decode, `sparkDash`. The quality tasks ran after that on the same Spark, on a server started again with the same settings. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
+Measured on 2026-12-25 on one DGX Spark with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.4&nbsp;GiB of memory were free. All tests ran on the same server, one after the other, in this order: concurrency, prefill, staggered C4, needles, NLL, decode, `sparkDash`. The quality tasks ran after that on the same Spark, on a server started again with the same settings. While a server runs, it learns which experts are used together, so decoding is slower directly after a start.
 
 ### SparkModelBench
 
-**SparkIndex 2.3: {{TP1_SPARKINDEX}}.** [SparkModelBench](https://github.com/enntity/sparkmodelbench) at low reasoning effort, suite `{{BENCH_SUITE}}`. I scored it with a copy of the leaderboard from December 23, 2026. It is not on the board yet.
+**SparkIndex 2.3: 60.8.** [SparkModelBench](https://github.com/enntity/sparkmodelbench) at low reasoning effort, suite `19827fe1b246`. I scored it with a copy of the leaderboard from December 23, 2026. It is not on the board yet.
 
 | Lane | Result |
 | :--- | :--- |
-| Decode, one stream | **{{TP1_CODE}}** code · **{{TP1_PROSE}}** prose · **{{TP1_STRUCTURED}}** structured tok/s ({{TP1_GATES}} of 15 gates) |
-| Concurrency, 1 / 2 / 4 / 8 requests | {{TP1_C1}} / {{TP1_C2}} / {{TP1_C4}} / {{TP1_C8}}&nbsp;tok/s |
-| Staggered C4, median | {{TP1_STAGGERED_C4_S}}&nbsp;s, {{TP1_STAGGERED_C4_DONE}} of 4 streams complete |
-| Quality | {{TP1_QUALITY}} of 12 tasks; the other three ran into the time limit of 300&nbsp;s |
-| 2-hop needles, 16K to 128K | {{TP1_NEEDLES}} of 24 in {{TP1_NEEDLES_S}}&nbsp;s |
-| Prompt NLL, lower is better | {{TP1_NLL_SHORT}} short · {{TP1_NLL_32K}} at 32K · {{TP1_NLL_NONFINITE}} non-finite |
+| Decode, one stream | **23.9** code · **19.0** prose · **44.7** structured tok/s (15 of 15 gates) |
+| Concurrency, 1 / 2 / 4 / 8 requests | 15.2 / 22.7 / 28.9 / 43.3&nbsp;tok/s |
+| Staggered C4, median | 90.8&nbsp;s, 4 of 4 streams complete |
+| Quality | 11 of 12 tasks; the other one ran into the time limit of 300&nbsp;s |
+| 2-hop needles, 16K to 128K | 24 of 24 in 317&nbsp;s |
+| Prompt NLL, lower is better | 1.29573 short · 0.55490 at 32K · 0 non-finite |
 
 | Prompt | 8K | 32K | 64K | 128K | 256K |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Cold prefill, tok/s | {{TP1_PREFILL_8K}} | {{TP1_PREFILL_32K}} | {{TP1_PREFILL_64K}} | {{TP1_PREFILL_128K}} | {{TP1_PREFILL_256K}} |
-| Same prompt again, time to first token | {{TP1_WARM_8K_S}}&nbsp;s | {{TP1_WARM_32K_S}}&nbsp;s | {{TP1_WARM_64K_S}}&nbsp;s | {{TP1_WARM_128K_S}}&nbsp;s | {{TP1_WARM_256K_S}}&nbsp;s |
+| Cold prefill, tok/s | 1,828 | 3,945 | 4,357 | 4,488 | 4,413 |
+| Same prompt again, time to first token | 0.005&nbsp;s | 0.006&nbsp;s | 0.008&nbsp;s | 0.010&nbsp;s | 0.017&nbsp;s |
 
 ### sparkDash
 
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) test | Result |
 | :--- | :--- |
-| Decode, 8 streams together | {{TP1_SPARKDASH_C8}}&nbsp;tok/s |
-| Cold prefill, 32K / 128K | {{TP1_SPARKDASH_PREFILL_32K}} / {{TP1_SPARKDASH_PREFILL_128K}}&nbsp;tok/s |
+| Decode, 8 streams together | 25.7&nbsp;tok/s |
+| Cold prefill, 32K / 128K | 6,101 / 4,928&nbsp;tok/s |
 
 The first requests after a start are slower, because the experts they need are not in RAM yet. Send a few prompts before you measure.
 
