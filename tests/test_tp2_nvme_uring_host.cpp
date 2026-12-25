@@ -10,18 +10,23 @@
 //      - W2 fault injection (EIO, ShortRead, ForeignCqe) fails closed with 0 arbiter leak
 //      - Large batch (> 96 MiB) 2-phase wave fallback
 //   3. NvmeArbiter non-fatal WouldBlock vs Fatal poison-hazard prevention
+//   5. DS41_OFFLOAD_READ_WINDOW: sliding window for reads above 96 MiB, with faults, read-ahead and a busy arbiter
 // ============================================================================
 
 #include "ds41_tp2_nvme_uring.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -840,6 +845,326 @@ void test_suite_4_lba_sqe_coalescing() {
     std::printf("  PASS Suite 4\n");
 }
 
+// A drive that finishes its reads one at a time, only when the engine looks for a completion. The bytes are written at
+// that moment, so whatever the engine reports too early is wrong in the buffer.
+class SlowDrive final : public INvmeUringBackend {
+public:
+    enum class Order { Fifo, Lifo, Random };
+    enum class Fault { None, Eio, Cancelled, Short, Foreign };
+
+    Order    order    = Order::Fifo;
+    Fault    fault    = Fault::None;
+    uint32_t fault_at = 0u; // number of the read, in the order of submission
+    uint64_t hold_off = UINT64_MAX; // the read of this file offset lands after all others
+
+    uint32_t reads = 0u, pads = 0u, submits = 0u, landed = 0u, cancels = 0u;
+    uint64_t inflight_bytes = 0ULL, peak_bytes = 0ULL;
+    uint32_t peak_reads = 0u;
+    uint64_t low_bytes = UINT64_MAX; // least bytes in flight that a submission after the first one has met
+    std::function<void()> before_landing;
+    bool polls_land = false; // a poll finds a completion as well, not only a wait
+
+    bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>& bufs, int) override {
+        entries_ = cfg.ring_entries;
+        return open_ = validate_registered_buffers(bufs);
+    }
+    void close_ring() noexcept override { open_ = false; queue_.clear(); }
+    bool is_open() const noexcept override { return open_; }
+    bool has_registered_files() const noexcept override { return true; }
+    uint32_t ring_entries() const noexcept override { return entries_; }
+    void cancel_all_inflight() noexcept override { ++cancels; queue_.clear(); }
+
+    bool submit_sqes(const UringReadSqe* sqes, uint32_t count, NvmeFaultCode& out_fault) override {
+        out_fault = NvmeFaultCode::None;
+        URING_CHECK(count > 0u && count <= entries_);
+        if (submits++ > 0u) low_bytes = std::min(low_bytes, inflight_bytes);
+        for (uint32_t i = 0u; i < count; ++i) {
+            queue_.push_back({sqes[i], reads});
+            if (sqes[i].is_pad) { ++pads; continue; }
+            ++reads;
+            inflight_bytes += sqes[i].len;
+        }
+        peak_bytes = std::max(peak_bytes, inflight_bytes);
+        peak_reads = std::max(peak_reads, static_cast<uint32_t>(queue_.size()));
+        return true;
+    }
+    bool wait_cqes(uint32_t want, bool, std::vector<UringCqe>& out, NvmeFaultCode& out_fault) override {
+        out.clear();
+        out_fault = NvmeFaultCode::None;
+        if (queue_.size() < want) { // a real ring would sleep until the timeout
+            out_fault = NvmeFaultCode::Timeout;
+            return false;
+        }
+        while (out.size() < want) land(out);
+        return true;
+    }
+    bool poll_cqes(uint32_t max_count, std::vector<UringCqe>& out, NvmeFaultCode& out_fault) override {
+        out.clear();
+        out_fault = NvmeFaultCode::None;
+        if (polls_land && max_count > 0u && !queue_.empty()) land(out);
+        return true;
+    }
+
+private:
+    struct Entry { UringReadSqe sqe; uint32_t number; };
+
+    void land(std::vector<UringCqe>& out) {
+        if (before_landing) before_landing();
+        size_t at = order == Order::Fifo ? 0u : order == Order::Lifo ? queue_.size() - 1u : (rng_ = rng_ * 48271u % 2147483647u) % queue_.size();
+        if (queue_[at].sqe.file_offset == hold_off && queue_.size() > 1u) at = (at + 1u) % queue_.size();
+        const Entry e = queue_[at];
+        queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
+        UringCqe cqe{e.sqe.user_data, static_cast<int32_t>(e.sqe.len)};
+        if (!e.sqe.is_pad) {
+            inflight_bytes -= e.sqe.len;
+            ++landed;
+            const bool bad = fault != Fault::None && e.number == fault_at;
+            if (bad && fault == Fault::Eio) cqe.res = -EIO;
+            if (bad && fault == Fault::Cancelled) cqe.res = -ECANCELED;
+            if (bad && fault == Fault::Short) cqe.res -= static_cast<int32_t>(kPageBytes);
+            if (bad && fault == Fault::Foreign) cqe.user_data = encode_user_data(0x12345u, e.sqe.len);
+            if (cqe.res > 0) fill_pattern(e.sqe.file_offset, e.sqe.dst, static_cast<uint32_t>(cqe.res));
+        }
+        out.push_back(cqe);
+    }
+
+    bool               open_    = false;
+    uint32_t           entries_ = 0u;
+    uint32_t           rng_     = 12345u;
+    std::vector<Entry> queue_;
+};
+
+void test_suite_5_read_window() {
+    std::printf("[Suite 5] DS41_OFFLOAD_READ_WINDOW: large demand reads in a sliding window...\n");
+    using Order = SlowDrive::Order;
+    using Fault = SlowDrive::Fault;
+
+    ::unsetenv("DS41_OFFLOAD_READ_WINDOW");
+    URING_CHECK(!Tp2NvmeEngineConfig{}.read_window);
+    ::setenv("DS41_OFFLOAD_READ_WINDOW", "1", 1);
+    URING_CHECK(Tp2NvmeEngineConfig{}.read_window);
+    ::setenv("DS41_OFFLOAD_READ_WINDOW", "10", 1);
+    URING_CHECK(!Tp2NvmeEngineConfig{}.read_window);
+    ::unsetenv("DS41_OFFLOAD_READ_WINDOW");
+
+    constexpr uint64_t kW1Slot = 18100224ULL, kW2Slot = 9048064ULL; // compact experts of one and two nodes
+    constexpr uint32_t kMax    = 18u;
+    Tp2HostNumaSlab staging, pad, ahead;
+    URING_CHECK(staging.alloc(kMax * kW1Slot, true) && pad.alloc(kPageBytes, true) && ahead.alloc(4u * kW1Slot, true));
+    const std::vector<RegisteredBufDesc> bufs = {
+        {staging.data(), staging.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}, {ahead.data(), ahead.alloc_bytes()}};
+
+    struct Run {
+        NvmeArbiter                   arb;
+        Tp2NvmeUringEngine            eng;
+        SlowDrive*                    drive = nullptr;
+        std::vector<ExpertReadOp>     ops;
+        ds41::tp::ExpertBlobForm      form{};
+        int                           w13_calls = 0;
+        bool read(const std::function<void(Tp2NvmeUringEngine::TailLane&)>& tail = {}) {
+            return eng.read_experts_role_major_sync(ops.data(), static_cast<uint32_t>(ops.size()), [&]() {
+                ++w13_calls;
+                URING_CHECK(!eng.is_faulted());
+                for (const ExpertReadOp& op : ops) {
+                    URING_CHECK(verify_pattern(op.file_offset, op.dst, static_cast<uint32_t>(form.w13_block_bytes)));
+                }
+            }, static_cast<uint32_t>(form.w13_block_bytes), static_cast<uint32_t>(form.w2_block_bytes), tail);
+        }
+        void check_all_read() {
+            URING_CHECK(!eng.is_faulted() && w13_calls == 1);
+            for (const ExpertReadOp& op : ops) URING_CHECK(verify_pattern(op.file_offset, op.dst, op.byte_len));
+        }
+    };
+    // `n` experts, scattered in the file; their slots start in the middle of the staging ring and wrap around its end.
+    const auto start = [&](Run& r, uint32_t n, uint64_t slot, bool window = true, Tp2NvmeEngineConfig cfg = Tp2NvmeEngineConfig{}) {
+        std::memset(staging.data(), 0xEE, staging.alloc_bytes());
+        std::memset(ahead.data(), 0xEE, ahead.alloc_bytes());
+        auto drive = std::make_unique<SlowDrive>();
+        r.drive = drive.get();
+        r.form  = ds41::tp::expert_blob_form(slot);
+        cfg.read_window = window;
+        URING_CHECK(r.form.valid() && r.eng.init(cfg, std::move(drive), bufs, 1u, pad.data(), -1, -1, &r.arb));
+        r.ops.resize(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            r.ops[i] = {kTmaAlignBytes + ((i * 7u + 3u) % 19u) * slot, staging.bytes_ptr() + ((kMax / 2u + 3u + i) % kMax) * slot,
+                        static_cast<uint32_t>(slot), 0u, i};
+        }
+    };
+
+    // 5a. Every size around the ceiling, in any order of landing: right bytes, W13 reported once and not too early, never
+    //     more than 96 MiB in flight, and until the last read is out the drive never has much less: what landed is replaced at once.
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        const uint32_t fits = static_cast<uint32_t>(kBlkMqMaxInflightBytes / slot);
+        for (const Order order : {Order::Fifo, Order::Lifo, Order::Random}) {
+            for (const uint32_t n : {1u, fits, fits + 1u, fits + 2u, kMax}) {
+                Run r;
+                start(r, n, slot);
+                r.drive->order = order;
+                r.drive->before_landing = [&]() { URING_CHECK(r.arb.total_inflight_bytes() >= r.drive->inflight_bytes); };
+                URING_CHECK(r.read());
+                r.check_all_read();
+                URING_CHECK(r.drive->reads == 2u * n && r.drive->peak_bytes <= kBlkMqMaxInflightBytes);
+                URING_CHECK(r.arb.peak_inflight_bytes() <= kBlkMqMaxInflightBytes && r.arb.total_inflight_bytes() == 0ULL);
+                URING_CHECK(!r.arb.is_expert_demand_active());
+                const auto st = r.eng.stats();
+                URING_CHECK(st.combined_role_major_batches == 1u && st.windowed_role_major_batches == (n > fits ? 1u : 0u));
+                URING_CHECK(st.bytes_read == n * slot && st.sqes_submitted == 2u * n + st.pad_sqes_submitted);
+                URING_CHECK(st.pad_sqes_submitted == r.drive->pads);
+                if (n <= fits) {
+                    URING_CHECK(r.drive->submits == 1u);
+                } else {
+                    URING_CHECK(r.drive->submits > 1u && r.drive->low_bytes + 2u * r.form.w13_block_bytes > kBlkMqMaxInflightBytes);
+                }
+            }
+        }
+    }
+
+    // 5b. A read that fits is sent as before: the same requests in the same single submission. A larger one without the
+    //     window still goes in two phases.
+    for (const bool window : {false, true}) {
+        Run r;
+        start(r, 5u, kW1Slot, window);
+        URING_CHECK(r.read());
+        r.check_all_read();
+        URING_CHECK(r.drive->submits == 1u && r.eng.stats().windowed_role_major_batches == 0u);
+    }
+    {
+        Run r;
+        start(r, 6u, kW1Slot, false);
+        URING_CHECK(r.read());
+        r.check_all_read();
+        URING_CHECK(r.eng.stats().combined_role_major_batches == 0u && r.drive->low_bytes == 0ULL); // it ran empty
+    }
+
+    // 5c. A bad read at any place, also among those that went out late: the read fails with the right code, the ring is
+    //     closed after a cancel, nothing more is sent, and the arbiter gets everything back.
+    for (const Fault fault : {Fault::Eio, Fault::Cancelled, Fault::Short, Fault::Foreign}) {
+        for (const Order order : {Order::Fifo, Order::Random}) {
+            for (uint32_t at = 0u; at < 16u; at += order == Order::Fifo ? 1u : 5u) {
+                Run r;
+                start(r, 8u, kW1Slot);
+                r.drive->order    = order;
+                r.drive->fault    = fault;
+                r.drive->fault_at = at;
+                uint32_t sent_before = 0u;
+                r.drive->before_landing = [&]() { sent_before = r.drive->reads; };
+                URING_CHECK(!r.read());
+                URING_CHECK(r.eng.is_faulted() && r.drive->cancels >= 1u && r.drive->reads == sent_before);
+                URING_CHECK(r.eng.last_fault_code() == (fault == Fault::Short     ? NvmeFaultCode::ShortRead
+                                                        : fault == Fault::Foreign ? NvmeFaultCode::ForeignCqe
+                                                                                  : NvmeFaultCode::IoError));
+                URING_CHECK(r.w13_calls == (order == Order::Fifo ? (at >= 8u ? 1 : 0) : r.w13_calls));
+                URING_CHECK(r.arb.total_inflight_bytes() == 0ULL && !r.arb.is_expert_demand_active());
+                URING_CHECK(!r.read()); // and it stays closed
+            }
+        }
+    }
+
+    // 5d. Read-ahead chunks in flight: the demand read goes out at once, in front of their completion. Those that this read
+    //     uses hold back W13 or the end; the others do not hold back anything, also when they fail.
+    for (int kind = 0; kind < 5; ++kind) { // 0 not used, 1 used for W13, 2 used for W2, 3 not used and fails, 4 used and fails
+        Run r;
+        start(r, 7u, kW1Slot);
+        ExpertReadOp& used  = r.ops[2];
+        const uint32_t w13  = static_cast<uint32_t>(r.form.w13_block_bytes);
+        const bool     uses = kind == 1 || kind == 2 || kind == 4;
+        const uint32_t skip = kind == 2 ? w13 : 0u; // bytes of the expert that are there before the chunks
+        used.dst       = ahead.data();
+        used.buf_index = 2u;
+        if (skip > 0u) fill_pattern(used.file_offset, used.dst, skip);
+        const uint64_t file = uses ? used.file_offset + skip : kTmaAlignBytes + 30u * kW1Slot;
+        uint8_t* const to   = ahead.bytes_ptr() + (uses ? skip : 2u * kW1Slot);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const uint64_t d = uint64_t{c} * kReadAheadChunkBytes;
+            URING_CHECK(r.eng.try_read_ahead({file + d, to + d, kReadAheadChunkBytes, 2u, 7u}));
+        }
+        if (uses) used.ready_bytes = skip + 4u * kReadAheadChunkBytes;
+        if (kind >= 3) {
+            r.drive->fault    = Fault::Eio;
+            r.drive->fault_at = 1u;
+        }
+        r.drive->hold_off = file; // the first chunk is the last one to land
+        bool first = true;
+        r.drive->before_landing = [&]() {
+            if (first) URING_CHECK(r.drive->landed == 0u && r.drive->reads > 4u + 7u); // all W13 is out and no chunk has landed
+            first = false;
+        };
+        const bool ok = r.read();
+        URING_CHECK(ok == (kind != 4));
+        if (ok) {
+            r.check_all_read();
+            URING_CHECK(r.drive->peak_bytes <= kBlkMqMaxInflightBytes && r.arb.peak_inflight_bytes() <= kBlkMqMaxInflightBytes);
+            r.drive->hold_off = UINT64_MAX;
+            std::vector<ReadAheadResult> got;
+            URING_CHECK(r.eng.collect_read_ahead(got, /*wait=*/true) && got.size() == 4u);
+            uint32_t bad = 0u;
+            for (const auto& g : got) bad += g.ok ? 0u : 1u;
+            URING_CHECK(bad == (kind == 3 ? 1u : 0u));
+        } else {
+            URING_CHECK(r.eng.last_fault_code() == NvmeFaultCode::IoError);
+        }
+        URING_CHECK(r.arb.total_inflight_bytes() == 0ULL);
+    }
+
+    // 5e. The lane for guesses opens only when nothing of the read is left to send.
+    {
+        Run r;
+        start(r, 7u, kW1Slot);
+        int lent = 0;
+        URING_CHECK(r.read([&](Tp2NvmeUringEngine::TailLane&) {
+            ++lent;
+            URING_CHECK(r.w13_calls == 1 && r.drive->reads == 14u && r.drive->inflight_bytes <= kReadAheadTailBytes);
+            r.drive->polls_land = lent == 3; // the loop polls while the lane is open
+        }));
+        r.check_all_read();
+        URING_CHECK(lent >= 3);
+    }
+
+    // 5f. A small ring: the number of requests in flight is the limit.
+    {
+        Tp2NvmeEngineConfig cfg{};
+        cfg.stripe_policy            = StripePolicy::Mdts128K;
+        cfg.backend_cfg.ring_entries = 16u;
+        Run r;
+        start(r, 3u, kW2Slot, true, cfg);
+        URING_CHECK(r.read());
+        r.check_all_read();
+        URING_CHECK(r.drive->reads == 3u * 70u && r.drive->peak_reads <= 16u + kIrqModulus);
+        URING_CHECK(r.eng.stats().windowed_role_major_batches == 1u);
+    }
+
+    // 5g. Someone else holds most of the ceiling: the read goes on in small pieces and never waits for them. With the
+    //     ceiling taken in full it waits, and gives up at the arbiter's deadline without losing a byte of budget.
+    {
+        Run r;
+        start(r, 7u, kW1Slot);
+        URING_CHECK(r.arb.try_acquire_bytes(NvmePriority::P1_W2_L1Engram, 80ULL << 20));
+        URING_CHECK(r.read());
+        r.check_all_read();
+        URING_CHECK(r.drive->peak_bytes <= 16ULL << 20 && r.arb.total_inflight_bytes() == 80ULL << 20);
+    }
+    for (const bool gives_back : {true, false}) {
+        Tp2NvmeEngineConfig cfg{};
+        cfg.arbiter_timeout_ms = gives_back ? 5000u : 20u;
+        Run r;
+        start(r, 7u, kW1Slot, true, cfg);
+        URING_CHECK(r.arb.try_acquire_bytes(NvmePriority::P1_W2_L1Engram, kBlkMqMaxInflightBytes));
+        std::thread other([&]() {
+            if (!gives_back) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            r.arb.release_bytes(NvmePriority::P1_W2_L1Engram, kBlkMqMaxInflightBytes);
+        });
+        const bool ok = r.read();
+        other.join();
+        URING_CHECK(ok == gives_back);
+        if (ok) r.check_all_read();
+        else    URING_CHECK(r.eng.last_fault_code() == NvmeFaultCode::Timeout && r.drive->reads == 0u);
+        URING_CHECK(r.arb.total_inflight_bytes() == (gives_back ? 0ULL : kBlkMqMaxInflightBytes));
+    }
+
+    std::printf("  PASS Suite 5\n");
+}
+
 } // namespace
 
 int main() {
@@ -847,6 +1172,7 @@ int main() {
     test_suite_2_zero_bubble_single_enter_w13_w2();
     test_suite_3_arbiter_would_block_vs_fatal();
     test_suite_4_lba_sqe_coalescing();
+    test_suite_5_read_window();
     std::printf("[ALL PASS] test_tp2_nvme_uring_host (%d checks passed)\n", g_checks);
     return 0;
 }

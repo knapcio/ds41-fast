@@ -446,6 +446,7 @@ public:
         prof_nvme_wait_ns_.store(0ULL, std::memory_order_relaxed);
         prof_w13_wait_ns_.store(0ULL, std::memory_order_relaxed);
         prof_nvme_read_calls_.store(0ULL, std::memory_order_relaxed);
+        read_bins_    = {};
         profile_nvme_ = nvme_profile_env_enabled();
 
         // Publish initial boot-resident slot_ptrs into hot_slot_ptrs (and legacy slot_table_).
@@ -1687,6 +1688,12 @@ private:
                 for (const auto& op : nvme_ops) op_bytes += static_cast<uint64_t>(op.byte_len - op.ready_bytes);
                 prof_cold_experts_read_.fetch_add(n_ops, std::memory_order_relaxed);
                 prof_cold_bytes_read_.fetch_add(op_bytes, std::memory_order_relaxed);
+                if (profile_nvme_) {
+                    ReadBin& bin = read_bins_[std::min<size_t>(op_bytes / kReadBinBytes, read_bins_.size() - 1u)];
+                    ++bin.reads;
+                    bin.ns     += io_dt;
+                    bin.w13_ns += w13_ns;
+                }
             }
         }
 
@@ -1824,6 +1831,19 @@ private:
                      static_cast<unsigned long long>(stats_.probation_far_hits),
                      static_cast<double>(stats_.gap_ns) / 1e6, static_cast<double>(stats_.gap_idle_ns) / 1e6,
                      static_cast<double>(stats_.step_gap_ns) / 1e6);
+        std::fprintf(out, "[ds41_tp2_nvme_reads] rank=%u by 16 MiB, count/ms/ms until W13:", cfg_.rank);
+        for (size_t i = 0u; i < read_bins_.size(); ++i) {
+            const ReadBin& bin = read_bins_[i];
+            if (bin.reads == 0ULL) continue;
+            const double n = 1e6 * static_cast<double>(bin.reads);
+            std::fprintf(out, " %zu:%llu/%.2f/%.2f", i, static_cast<unsigned long long>(bin.reads),
+                         static_cast<double>(bin.ns) / n, static_cast<double>(bin.w13_ns) / n);
+        }
+        const Tp2NvmeEngineStats es = engine_->stats();
+        std::fprintf(out, " in one piece=%llu window=%llu waves=%llu\n",
+                     static_cast<unsigned long long>(es.combined_role_major_batches - es.windowed_role_major_batches),
+                     static_cast<unsigned long long>(es.windowed_role_major_batches),
+                     static_cast<unsigned long long>(es.role_major_batches - es.combined_role_major_batches));
     }
 
     bool                initialized_       = false;
@@ -1873,6 +1893,10 @@ private:
     std::atomic<uint64_t>       prof_nvme_wait_ns_{0ULL};
     std::atomic<uint64_t>       prof_w13_wait_ns_{0ULL};
     std::atomic<uint64_t>       prof_nvme_read_calls_{0ULL};
+    // Profile only: the reads that the GPU waited for, by their size. Bin 6 and up do not fit under the 96 MiB ceiling.
+    struct ReadBin { uint64_t reads = 0ULL, ns = 0ULL, w13_ns = 0ULL; };
+    static constexpr uint64_t   kReadBinBytes = 16ULL * 1024ULL * 1024ULL;
+    std::array<ReadBin, 17>     read_bins_{};
 };
 
 // ============================================================================
