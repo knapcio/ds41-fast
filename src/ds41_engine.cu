@@ -15,6 +15,7 @@
 
 #include "ds41_fast.h"
 #include "ds41_arm64_wfet.hpp"
+#include "ds41_attn_shard_load.hpp"
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_decode.hpp"
 #include "ds41_conc_unify.hpp"
