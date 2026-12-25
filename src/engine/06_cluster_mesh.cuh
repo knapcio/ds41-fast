@@ -2857,6 +2857,7 @@ public:
         const bool has_p25b_hmask =
             p25b_hfd_gate_enabled && p25b_hfd_any_allowed && !p25b_hfd_all_allowed;
         const bool has_inline_trunc = pending_trunc_.has_pending();
+        static_assert(ds41::runtime::kMaxSpecK <= static_cast<int>(kDraftDepthMask));
         const uint32_t flags = (static_cast<uint32_t>(K) & kDraftDepthMask) |
                                (wide_step ? kDraftFlagWideStep : 0u) |
                                (has_sp ? 0x10000u : 0u) |
