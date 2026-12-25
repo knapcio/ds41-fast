@@ -198,6 +198,18 @@ static_assert(kTp2SlotStrideBytes == ds41::tp2::kTp2AbiSlotStrideBytes);
 // Device counters of the promotion kernel: [0] CTAs done, [1 + i] wide-row pool bytes reserved by promotion i.
 inline constexpr uint32_t kTp2PromoCtrWords = 1u + ds41::tp2::kTp2DoorbellMaxPromotions;
 
+// What a block of the two copy kernels takes from the proxy, in its shared memory. The words lie in host memory. When each
+// of the 4,096 threads of a copy read them itself, a layer with one cold expert took 0.19 ms longer at W=1.
+struct PromoOrders {
+    uint64_t target;
+    uint32_t n;           // records in use
+    bool     faulted;
+    bool     w13_written; // the early kernel wrote the first half
+    bool     publish;     // last block only
+    Tp2PromotionRecord records[ds41::tp2::kTp2DoorbellMaxPromotions];
+};
+static_assert(std::is_trivially_default_constructible<PromoOrders>::value && sizeof(PromoOrders) <= 4096u);
+
 // ============================================================================
 // 3. SMEM Budget & Occupancy Verification Constants (Host-Testable!)
 // ============================================================================
@@ -1242,15 +1254,24 @@ __device__ __forceinline__ bool write_resident_slot_strided(
     return fits;
 }
 
+// The state words that thread 0 of this block has put into `orders` reach all its threads, and then the first `orders.n`
+// records of the doorbell do, each read by one thread. Behind the acquire loads of thread 0 and a barrier, so no thread
+// can see a record older than the word that announced it.
+__device__ __forceinline__ void share_promo_orders(const Tp2DoorbellAbi* doorbell, PromoOrders& orders) {
+    __syncthreads();
+    for (uint32_t i = threadIdx.x; i < orders.n; i += blockDim.x) orders.records[i] = doorbell->out_promotions[i];
+    __syncthreads();
+}
+
 // This thread's share of `part` of the first `n_promos` promotions of `layer`. `d_pool_used`: one counter per promotion
 // (nullable). Returns false if the scales of one did not fit.
 __device__ __forceinline__ bool write_promotions_strided(
-    const Tp2DoorbellAbi* doorbell, uint32_t n_promos, uint32_t layer, size_t blob_bytes, uint32_t* d_pool_used,
+    const Tp2PromotionRecord* records, uint32_t n_promos, uint32_t layer, size_t blob_bytes, uint32_t* d_pool_used,
     size_t global_tid, size_t global_stride, ds41::tp2::SlotPart part
 ) {
     bool fits = true;
     for (uint32_t i = 0u; i < n_promos; ++i) {
-        const Tp2PromotionRecord& pr = doorbell->out_promotions[i];
+        const Tp2PromotionRecord& pr = records[i];
         if (pr.layer != layer || pr.expert_id >= kTp2NumExperts ||
             pr.src_staging_ptr == nullptr || pr.dst_resident_ptr == nullptr) {
             continue;
@@ -3560,26 +3581,33 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         return;
     }
 
-    const uint64_t target = (d_req_seq_state != nullptr)
-        ? *d_req_seq_state
-        : detail::ld_acquire_sys_u64(&doorbell->req_seq);
-    const bool faulted =
-        (d_fault_out != nullptr && detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) ||
-        (detail::ld_acquire_sys_u32(&doorbell->fault) != kTp2FaultNone);
-
-    uint32_t n_promos = 0u;
-    if (!faulted && detail::ld_acquire_sys_u64(&doorbell->out_promo_seq) == target) {
-        const uint32_t raw_np = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
-        n_promos = (raw_np > ds41::tp2::kTp2DoorbellMaxPromotions)
-            ? ds41::tp2::kTp2DoorbellMaxPromotions
-            : raw_np;
+    // One thread of a block reads the words of the proxy for all of them, see `PromoOrders`.
+    __shared__ PromoOrders orders;
+    if (threadIdx.x == 0u) {
+        const uint64_t want = (d_req_seq_state != nullptr)
+            ? *d_req_seq_state
+            : detail::ld_acquire_sys_u64(&doorbell->req_seq);
+        const bool bad =
+            (d_fault_out != nullptr && detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone) ||
+            (detail::ld_acquire_sys_u32(&doorbell->fault) != kTp2FaultNone);
+        uint32_t np = 0u;
+        if (!bad && detail::ld_acquire_sys_u64(&doorbell->out_promo_seq) == want) {
+            np = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
+        }
+        orders.target  = want;
+        orders.faulted = bad;
+        orders.n       = (np > ds41::tp2::kTp2DoorbellMaxPromotions) ? ds41::tp2::kTp2DoorbellMaxPromotions : np;
+        // `rt_tp2_promote_w13_early_kernel` ran before on this stream order and saw the same words, so it wrote the other half.
+        orders.w13_written = early_w13 && detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == want;
     }
+    detail::share_promo_orders(doorbell, orders);
+    const uint64_t target   = orders.target;
+    const bool     faulted  = orders.faulted;
+    const uint32_t n_promos = orders.n;
 
-    // `rt_tp2_promote_w13_early_kernel` ran before on this stream order and saw the same words, so it wrote the other half.
-    const bool w13_written = early_w13 && detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == target;
-    const bool scales_fit  = detail::write_promotions_strided(
-        doorbell, n_promos, layer, copy_bytes, d_barrier_ctr != nullptr ? d_barrier_ctr + 1u : nullptr,
-        global_tid, global_stride, w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll);
+    const bool scales_fit = detail::write_promotions_strided(
+        orders.records, n_promos, layer, copy_bytes, d_barrier_ctr != nullptr ? d_barrier_ctr + 1u : nullptr,
+        global_tid, global_stride, orders.w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll);
     if (!scales_fit) {
         // Boot checked every expert of the file, so these bytes are not what the file held then.
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
@@ -3614,13 +3642,19 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
         for (uint32_t i = 1u + threadIdx.x; i < kTp2PromoCtrWords; i += blockDim.x) d_barrier_ctr[i] = 0u;
     }
 
-    // A CTA that could not pack a scale row latched the fault before it arrived at the barrier.
-    const bool publish = !faulted && detail::ld_acquire_sys_u32(&doorbell->fault) == kTp2FaultNone;
+    // A CTA that could not pack a scale row latched the fault before it arrived at the barrier. A CTA that found one of the
+    // two fault words set copied nothing. Both words are sticky, so the last CTA sees here what any other has seen.
+    if (threadIdx.x == 0u) {
+        orders.publish = !faulted && detail::ld_acquire_sys_u32(&doorbell->fault) == kTp2FaultNone &&
+            (d_fault_out == nullptr || detail::ld_acquire_sys_u32(d_fault_out) == kTp2FaultNone);
+    }
+    __syncthreads();
+    const bool publish = orders.publish;
 
     // Publish promoted resident pointers (`hot_slot_ptrs`) ONLY when fault-free.
     if (publish && hot_slot_ptrs != nullptr) {
         for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < n_promos; i += static_cast<uint32_t>(blockDim.x)) {
-            const Tp2PromotionRecord& pr = doorbell->out_promotions[i];
+            const Tp2PromotionRecord& pr = orders.records[i];
             if (pr.layer == layer && pr.expert_id < kTp2NumExperts && pr.dst_resident_ptr != nullptr) {
                 if (hot_slot_ids != nullptr) hot_slot_ids[pr.expert_id] = pr.resident_slot_id;
                 detail::st_release_sys_ptr(hot_slot_ptrs + pr.expert_id, pr.dst_resident_ptr);
@@ -3679,15 +3713,19 @@ static __global__ void rt_tp2_promote_w13_early_kernel(
     size_t copy_bytes
 ) {
     if (*d_wait_required == 0u) return;
-    if (detail::ld_acquire_sys_u32(d_fault_out) != kTp2FaultNone ||
-        detail::ld_acquire_sys_u32(&doorbell->fault) != kTp2FaultNone ||
-        detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) != *d_req_seq_state) {
-        return;
+    __shared__ PromoOrders orders;
+    if (threadIdx.x == 0u) {
+        uint32_t np = 0u;
+        if (detail::ld_acquire_sys_u32(d_fault_out) == kTp2FaultNone &&
+            detail::ld_acquire_sys_u32(&doorbell->fault) == kTp2FaultNone &&
+            detail::ld_acquire_sys_u64(&doorbell->early_promo_seq) == *d_req_seq_state) {
+            np = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
+        }
+        orders.n = np > ds41::tp2::kTp2DoorbellMaxPromotions ? ds41::tp2::kTp2DoorbellMaxPromotions : np;
     }
-    const uint32_t raw_np   = detail::ld_acquire_sys_u32(&doorbell->out_num_promotions);
-    const uint32_t n_promos = raw_np > ds41::tp2::kTp2DoorbellMaxPromotions ? ds41::tp2::kTp2DoorbellMaxPromotions : raw_np;
+    detail::share_promo_orders(doorbell, orders);
     if (!detail::write_promotions_strided(
-            doorbell, n_promos, layer, copy_bytes, d_barrier_ctr + 1u,
+            orders.records, orders.n, layer, copy_bytes, d_barrier_ctr + 1u,
             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
             ds41::tp2::SlotPart::kW13)) {
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
