@@ -240,20 +240,25 @@ struct Line {
         prefill_forecast::Prompt cold; // as it is without waiting
         int beginning = -1;            // the one that it waits for, -1 = none
     };
+    struct Beginning {
+        int32_t len = 0;
+        int32_t reuse = 0; // so many rows of it come from the cache
+    };
     std::vector<Prompt> prompts;
-    std::vector<int32_t> beginnings; // tokens of the internal requests that have not begun, oldest first
+    std::vector<Beginning> beginnings; // the internal requests that have not begun, oldest first
     // Some prompts wait for the rows of a running one already (DS41_PREFIX_INFLIGHT_SHARE), or lost their beginning and are planned
     // again in the next step. What a new beginning costs them cannot be told from here: not now.
     bool others_share = false;
 
-    int32_t rest(const Prompt& p) const noexcept { return p.cold.item.total_tokens - beginnings[static_cast<size_t>(p.beginning)]; }
-    // One more beginning. waits(id): would this prompt wait for it, if it waits for nothing yet?
+    int32_t rest(const Prompt& p) const noexcept { return p.cold.item.total_tokens - beginnings[static_cast<size_t>(p.beginning)].len; }
+    // One more beginning. waits(id): would this prompt wait for it, if it waits for nothing yet? `reuse`: where the prompt that asks for it
+    // would start without it. The internal request finds the same cached rows, so both are counted from there.
     template <class Waits>
-    void add_beginning(int32_t cut, Waits&& waits) {
+    void add_beginning(int32_t cut, int32_t reuse, Waits&& waits) {
         for (Prompt& p : prompts) {
             if (p.beginning < 0 && waits(p.cold.item.request_id)) p.beginning = static_cast<int>(beginnings.size());
         }
-        beginnings.push_back(cut);
+        beginnings.push_back({cut, std::max(0, reuse)});
     }
     void drop_last_beginning() {
         beginnings.pop_back();
@@ -284,7 +289,8 @@ inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line,
     std::vector<PrefillQueueItem> helper(line.beginnings.size());
     for (size_t b = 0; b < helper.size(); ++b) {
         helper[b].request_id = kInternalIdBase + b;
-        helper[b].remaining_tokens = helper[b].total_tokens = line.beginnings[b];
+        helper[b].total_tokens = line.beginnings[b].len;
+        helper[b].remaining_tokens = line.beginnings[b].len - line.beginnings[b].reuse;
         helper[b].arrival = UINT64_MAX;
     }
     for (const Line::Prompt& p : line.prompts) {
@@ -298,7 +304,7 @@ inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line,
         const Line::Prompt* donor = p.beginning < 0 ? nullptr : first[static_cast<size_t>(p.beginning)];
         pr::Inputs in;
         if (level <= 0 || donor == nullptr || donor == &p) return pr::Plan{};
-        in.lcp = line.beginnings[static_cast<size_t>(p.beginning)];
+        in.lcp = line.beginnings[static_cast<size_t>(p.beginning)].len;
         in.prompt_len = p.cold.item.total_tokens;
         in.donor_len = donor->cold.item.total_tokens;
         in.chunk = shape.chunk;
@@ -318,8 +324,11 @@ inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line,
             if (const pr::Plan plan = resumed(w); plan.found) unblock = unblock > 0 ? std::min(unblock, plan.keep_len) : plan.keep_len;
         }
     }
-    // A short one runs in a batch of its own, like every internal request. A long one goes along with cold prompts.
-    for (size_t b = 0; b < helper.size(); ++b) if (first[b] != nullptr) split.push_back({helper[b], line.beginnings[b] <= shape.short_rows});
+    // A short one runs in a batch of its own, like every internal request, and so does one behind cached rows. A long one goes along with
+    // cold prompts.
+    for (size_t b = 0; b < helper.size(); ++b) {
+        if (first[b] != nullptr) split.push_back({helper[b], line.beginnings[b].len <= shape.short_rows || line.beginnings[b].reuse > 0});
+    }
 
     std::vector<double> before(n), after(n);
     const auto index = [&](uint64_t id) {
@@ -371,6 +380,7 @@ inline Forecast forecast(const prefill_forecast::Shape& shape, const Line& line,
 // will be depends on when the running one is through, so waiting has to pay against both.
 inline bool waiting_pays(const prefill_forecast::Shape& shape, const Line& line, int32_t level = 0,
                          const ds41::prefix_resume::DispatchThresholds& disp = {}) {
+    if (line.prompts.size() < 2) return true; // alone: it pays one short chunk for the conversations that come later, whatever the estimate
     return forecast(shape, line, level, disp).pays() && (level <= 0 || shape.prompts < 2 || forecast(shape, line, 0, disp).pays());
 }
 

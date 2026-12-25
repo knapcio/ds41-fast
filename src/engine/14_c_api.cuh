@@ -3871,7 +3871,7 @@ static uint64_t submit_shared_beginning(
                        std::equal(prompt, prompt + cut, q.prompt.begin()) && may_wait_for_beginning_locked(engine, id, q, cut);
             };
             if (prefix_inflight_active(engine) && !std::all_of(donors.begin(), donors.end(), waits)) return 0u;
-            line.add_beginning(cut, waits);
+            line.add_beginning(cut, reuse, waits);
             if (!split_pays_locked(engine, line)) return 0u;
             ds41::KvAdmissionBudget b;
             const auto* pool = &engine->tp4_runtime.kv_pool();
