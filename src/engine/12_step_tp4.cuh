@@ -560,8 +560,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const bool share_on = slice.share.on() && slice.cfg.force_mask == 0u;
     ds41::PrefillOrder pf_order = engine->prefill_order;
     pf_order.one_group = share_on;
-    const bool need_decoder_counts =
-        slice_bookkeeping || share_on || (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
+    const bool policy_counts = (slice_bookkeeping && (slice_policy || !share_on)) ||
+        (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
     auto count_decoders = [&]() {
         psl::DecoderCounts counts{};
         for (const auto& [id, r] : engine->reqs) {
@@ -572,7 +572,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         return counts;
     };
-    const psl::DecoderCounts dec_counts = need_decoder_counts ? count_decoders() : psl::DecoderCounts{};
+    const psl::DecoderCounts dec_counts = policy_counts || share_on ? count_decoders() : psl::DecoderCounts{};
     const int resident_decoders = dec_counts.live_streams;
     bool slice_owner_cancelled = slice.active(); // with several prompts: all of them
     if (slice.active()) {
@@ -1105,8 +1105,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ds41::runtime::Ds41Tp4Runtime::StepGlpGuard pf_glp_guard(&engine->tp4_runtime, req_step_glp);
             const bool was_resume_first = (r.resume_first_chunk > 0);
             int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
-            // One rank counts its decoders for DS41_DECODE_SHARE only. That must not change its chunks.
-            if (slice_policy && slice.cfg.dual_regime.enabled && resident_decoders > 0 && !was_resume_first && !sl.is_short) {
+            // Decoders that are counted for DS41_DECODE_SHARE only must not change the chunks.
+            if (policy_counts && slice.cfg.dual_regime.enabled && resident_decoders > 0 && !was_resume_first && !sl.is_short) {
                 const auto dr_chunk = psl::plan_dual_regime_prefill(
                     slice.cfg.dual_regime, resident_decoders, engine->max_prefill_chunk,
                     0, chunk_sel, /*has_tail=*/true, slice.cfg.min_rows);
