@@ -2323,7 +2323,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 -999, reuse_swa ? d_kv_win_cur_ : nullptr, rope_in_flash), "CQSP64 flash", err_out)) return false;
         }
         o_act_fp8_fused = true;
-    } else if (one_rank_kv_ready) {
+    } else if (ds41::prefill_cqsp64::one_rank_flash_ok({p15k_flash, one_rank_kv_ready, sp_active, rope_in_flash})) {
         const bool csa2 = ratio > 0 && src_idx >= 0;
         if (csa2) {
             ds41::longctx::lctx_resolve_topk_phys_rows_kernel<<<M, 256, 0, stream_>>>(
@@ -2336,7 +2336,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 d_slot_q, d_pos_q, lw.attn_sink.data, lw.attn_sink.dtype, freqs32,
                 /*O_sp=*/nullptr, d_act_fp8_, d_act_scale_, attn_scale,
                 M, layer_id, kv_pool_.num_layers(), src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_,
-                /*q_per_cta_override=*/0, eff_inline_win_p0, csa2 ? one_rank_topk : nullptr), "CQSP64 flash, one rank", err_out)) {
+                /*q_per_cta_override=*/0, eff_inline_win_p0, csa2 ? one_rank_topk : nullptr,
+                /*qtiled_mode_override=*/-999, /*swa_bf16=*/nullptr, rope_in_flash), "CQSP64 flash, one rank", err_out)) {
             return false;
         }
         o_act_fp8_fused = true;
