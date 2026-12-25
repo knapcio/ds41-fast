@@ -2592,6 +2592,21 @@ static ds41_status_t ds41_engine_submit_internal(
             }
         }
 
+        // DS41_PREFIX_PASS_COST: a cached part that saves rows but costs another pass over the experts is left alone.
+        const auto passes = prompt_len > 0 && !has_vision && img_marks.empty() ? expert_passes_locked(engine)
+                                                                                : ds41::reuse_cost::Passes{};
+        const auto reuse_pays = [&](const char* what, int32_t start, int32_t first_chunk) {
+            const int32_t P = static_cast<int32_t>(prompt_len);
+            if (ds41::reuse_cost::pays(P, start, first_chunk, passes)) return true;
+            std::fprintf(stderr, "[ds41_engine] prefix_pass_cost req=%llu P=%d: %s of %d tokens not used, cold is faster (waiting=%d)\n",
+                         static_cast<unsigned long long>(params->request_id), P, what, start, passes.waiting);
+            return false;
+        };
+        if (park_match.found && !park_match.exact_full_prompt && !park_gate.micro &&
+            !reuse_pays("checkpoint", park_match.hit_len, park_gate.first_chunk)) {
+            park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
+        }
+
         // DS41_PREFIX_RESUME: if the prompt diverges from a parked slot before its checkpoints,
         // plan an exact cone resume into a FRESH slot that shares the donor's compressed pages
         // (rank 0 decides; the plan travels inside CMD_ADOPT_PARKED). The donor stays parked, so
@@ -2648,6 +2663,11 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
 #endif
+            if (resume_plan.found && !reuse_pays("resume", resume_plan.replay_start, resume_plan.first_chunk)) {
+                resume_plan = pr::Plan{};
+                resume_donor = -1;
+                resume_unsafe = false;
+            }
             if (resume_plan.found) park_match = ds41::ParkedSlotPrefixManager::MatchResult{};
         }
         // DS41_L20_CKPT: a prompt that leaves a cached one shortly before its end. From here on the plan
@@ -2694,6 +2714,10 @@ static ds41_status_t ds41_engine_submit_internal(
                 [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
             if (inflight.action == pr::InflightAction::kAttach &&
                 !donor_history_matches_locked(engine, inflight.slot_id, prompt_tokens, inflight.plan.keep_len)) {
+                inflight = pr::InflightChoice{};
+            }
+            if (inflight.action != pr::InflightAction::kNone &&
+                !reuse_pays("running prefix", inflight.plan.replay_start, inflight.plan.first_chunk)) {
                 inflight = pr::InflightChoice{};
             }
         }

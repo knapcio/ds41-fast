@@ -1669,6 +1669,27 @@ inline bool prefix_inflight_active(const ds41_engine_t* engine) noexcept {
            engine->prefix_park_enabled && engine->prefix_resume_level > 0 && engine->batch_invariant_exact;
 }
 
+// Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
+// shares with nothing, so such requests do not count.
+inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
+    ds41::reuse_cost::Passes p{};
+    if (!engine->use_tp4_runtime || !engine->prefix_pass_cost_enabled || engine->tp4_runtime.glp_loaded_active()) return p;
+    p.chunk = engine->max_prefill_chunk;
+    p.prompts = engine->tp4_runtime.shared_prefill_max_parts();
+    p.own = engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk);
+    p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
+    for (const auto& [id, q] : engine->reqs) {
+        if (q.cancelled || q.faulted()) continue;
+        const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
+        if (left <= 0) p.own = 0; // the chunks of one prompt go one by one while an answer runs
+        if (left >= ds41::shared_prefill::kMinRows && !q.inflight_hold.active() && q.resume_first_chunk == 0 && !q.micro_cont &&
+            !q.has_vision && !q.grammar.active() && engine->slice.suspended_part(id) == nullptr) {
+            ++p.waiting;
+        }
+    }
+    return p;
+}
+
 // Every running request as a donor candidate, oldest admission first.
 inline std::vector<ds41::prefix_resume::LiveDonor> live_prefix_donors_locked(const ds41_engine_t* engine) {
     std::vector<ds41::prefix_resume::LiveDonor> out;
