@@ -102,7 +102,7 @@ Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, visio
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Cold prefill, tokens / TTFT, tok/s | 3,358 | 4,732 | 5,088 | 5,279 | 5,122 |
 
-These prompts are synthetic; ordinary text needs more experts from the SSD, so it takes longer. `sparkDash` itself reports a higher rate, because it subtracts the 1.27&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 5,794&nbsp;tok/s at 32K and 5,564&nbsp;tok/s at 128K. That rate compares with the `sparkDash` tables of three and four Sparks. 8 streams together decode 30.4&nbsp;tok/s (prose, temperature 1.0, 400 tokens per answer).
+These prompts are synthetic; ordinary text needs more experts from the SSD, so it takes longer: 2,365, 3,570 and 4,010&nbsp;tok/s at 32K, 64K and 128K (tokens / time to first token, my own script, two runs each). `sparkDash` itself reports a higher rate, because it subtracts the 1.27&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 5,794&nbsp;tok/s at 32K and 5,564&nbsp;tok/s at 128K. That rate compares with the `sparkDash` tables of three and four Sparks. 8 streams together decode 30.4&nbsp;tok/s (prose, temperature 1.0, 400 tokens per answer).
 
 | [SparkModelBench](https://github.com/enntity/sparkmodelbench), quality part | Result |
 | :--- | :--- |
