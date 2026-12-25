@@ -310,11 +310,13 @@ template <int MODE, bool DEFER_FFN_NORM = false, bool PIPE = false, int SUB_F32 
 __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
     __nv_bfloat16* h4_inout,                         // [M, 4, H] (read-only in MODE 0/2; in-place RW in MODE 1)
     const void* __restrict__ attn_sub,               // [M, H] BF16 or FP32 (MODE 0/1)
-    const float* __restrict__ attn_hc_post,          // [M, 4] (MODE 0/1)
-    const float* __restrict__ attn_hc_comb,          // [M, 16] (MODE 0/1)
+    // Without __restrict__: callers pass one buffer as attn_hc_post and out_post_next, or attn_hc_comb and out_comb_next.
+    // A block reads the coefficients of its 16 rows before it writes them.
+    const float* attn_hc_post,                       // [M, 4] (MODE 0/1)
+    const float* attn_hc_comb,                       // [M, 16] (MODE 0/1)
     const void* __restrict__ ffn_sub,                // [M, H] or, BF16 only, [nb, stride, band_cols] (MODE 1)
-    const float* __restrict__ ffn_hc_post,           // [M, 4] (MODE 1)
-    const float* __restrict__ ffn_hc_comb,           // [M, 16] (MODE 1)
+    const float* ffn_hc_post,                        // [M, 4] (MODE 1)
+    const float* ffn_hc_comb,                        // [M, 16] (MODE 1)
     const float* __restrict__ pre_mix_next,          // [M, 4]
     const uint4* __restrict__ hc_fn_hilo,            // Pre-split [H/64, 4, 3, 24, 64]
     const void* __restrict__ hc_scale, uint32_t scale_dtype,
@@ -322,8 +324,8 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
     const __nv_bfloat16* __restrict__ norm_w_next,   // [H] BF16
     __nv_bfloat16* __restrict__ h4_out_opt,          // optional [M, 4, H] (MODE 0 when !use_skip_h4b)
     float* __restrict__ out_pre_next,                // [M, 4]
-    float* __restrict__ out_post_next,               // [M, 4]
-    float* __restrict__ out_comb_next,               // [M, 16]
+    float* out_post_next,                            // [M, 4]
+    float* out_comb_next,                            // [M, 16]
     __nv_bfloat16* __restrict__ x_scratch,           // optional separate L2-pinned [grid*16, H] scratch
     __nv_bfloat16* __restrict__ out_x_norm,          // [M, H]
     uint8_t* __restrict__ out_act_fp8,               // optional [M, H]
