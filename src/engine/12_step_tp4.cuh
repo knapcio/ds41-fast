@@ -6248,8 +6248,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 if (grammar_inc_check && accepted_primary > accepted_drafts) {
                     accepted_primary = accepted_drafts;
-                    cut_hit = 0;
                 }
+                // The draft of the cut row counts only if the request got as far as its token.
+                if (emitted <= accepted_primary) cut_hit = 0;
                 const int32_t hits = accepted_primary + cut_hit;
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
                 // `win_fork_kv_len = emitted - (accepted_primary + 1)` (0 if EOS/max_tokens hit on or before alt_0!).
