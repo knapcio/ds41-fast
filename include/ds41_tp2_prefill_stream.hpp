@@ -130,6 +130,8 @@ public:
         needed_ = needed;
         for (size_t i = 0u; i < slots_.size(); ++i) {
             State& s = slots_[i];
+            // The slot goes away with its wave. If the same layer runs again, it has to read the expert again.
+            if (s.use == Use::Computing && s.wave != kHeld) s.layer = -1;
             if (s.drop || (s.use != Use::Reading && s.use != Use::Ready)) continue;
             const bool keep = s.layer == layer && std::binary_search(needed.begin(), needed.end(), s.eid);
             if (keep && s.guess) ++stats_.guess_used;
@@ -214,7 +216,11 @@ public:
         for (State& st : slots_) {
             if (st.use == Use::Computing && st.wave == kReleased) st.wave = wave;
         }
-        if (!record()) return false;
+        if (!record()) {
+            failed_ = true; // nothing will ever say that this wave is over: drain() must not wait for it
+            landed_.notify_all();
+            return false;
+        }
         launched_ = wave;
         wake_locked();
         return true;
