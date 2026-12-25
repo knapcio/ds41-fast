@@ -50,8 +50,8 @@ int main() try {
     eg::ReaderOptions o{}; o.use_o_direct = false; o.ring_depth = 64; o.slab_bytes = 1u << 20;
     eg::RawUringEngramReader primary; check(primary.open(path, o), "open");
     Pool pool; int cases = 0;
-    for (int rings = 1; rings <= 6; ++rings) {
-        eg::ReadRings rr; rr.open(path, o, rings); check(rr.size() == rings, "size");
+    for (int world = 1; world <= 4; ++world) for (int rings = 1; rings <= 6; ++rings) {
+        eg::ReadRings rr; rr.open(path, o, rings, world); check(rr.size() == rings, "size");
         check(rr.use_for(eg::kReadRingsMinRows) == (rings > 1) && !rr.use_for(eg::kReadRingsMinRows - 1), "threshold");
         for (size_t n : {size_t(1), size_t(5), size_t(4096), size_t(20011)}) for (bool ptrs : {false, true}) {
             std::vector<eg::CoalescedPageTask> t(n); std::vector<uint32_t> slot(n);
@@ -68,7 +68,13 @@ int main() try {
             };
             check(rr.run(primary, lease, t, ptrs ? p.data() : nullptr, ptrs ? nullptr : out.data(), n, kRow, 1u, pool, gate), "run");
             std::set<uint64_t> distinct; for (const auto& x : before) distinct.insert(x.page_offset);
-            check(rr.last_pages() == distinct.size(), "a page is read once");
+            size_t parts = 0; // three and four nodes: every reader reads the pages of its part of the list
+            for (size_t i = 0; i < size_t(rings); ++i) {
+                std::set<uint64_t> d; for (size_t j = n * i / rings; j < n * (i + 1) / rings; ++j) d.insert(before[j].page_offset);
+                parts += d.size();
+            }
+            check(rr.last_pages() == (world <= 2 ? distinct.size() : parts), "pages read");
+            check(world <= 2 || rings == 1 || n < 4096 || parts > distinct.size(), "the two ways differ in this test");
             check(in_range && whole >= 1 && whole <= size_t(rings) && calls * (o.slab_bytes / eg::kPageBytes) >= distinct.size(), "gate");
             check(rr.run(primary, lease, t, ptrs ? p.data() : nullptr, ptrs ? nullptr : out.data(), n, kRow, 1u, pool), "run without gate");
             check(calls <= distinct.size() + size_t(rings) && whole <= size_t(rings), "the gate goes away");
@@ -93,7 +99,7 @@ int main() try {
     // As on a real rank: only every fourth row (or fewer) is owned, and the engine zero-fills the rest. Those rows
     // must still be zero after a split read, and after a failed split that is repeated on the single reader.
     {
-        eg::ReadRings rr; rr.open(path, o, 4); check(rr.size() == 4, "size");
+        eg::ReadRings rr; rr.open(path, o, 4, 4); check(rr.size() == 4, "size");
         constexpr size_t kOwned = 5000, kStep = 4, kRows = kOwned * kStep;
         for (bool fail : {false, true}) {
             std::vector<uint8_t> out(kRows * kRow, 0); std::vector<uint8_t*> p(kOwned); std::vector<eg::CoalescedPageTask> t(kOwned);
@@ -116,6 +122,6 @@ int main() try {
             ++cases;
         }
     }
-    eg::ReadRings none; none.open("/nonexistent/shard", o, 4); check(none.size() == 1 && !none.use_for(1u << 20), "missing file must mean one reader");
+    eg::ReadRings none; none.open("/nonexistent/shard", o, 4, 1); check(none.size() == 1 && !none.use_for(1u << 20), "missing file must mean one reader");
     ::unlink(path); std::printf("test_engram_read_rings_host PASS (%d cases)\n", cases); return 0;
 } catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }

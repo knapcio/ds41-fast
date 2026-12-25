@@ -4,11 +4,13 @@
 // One submitting thread tops out near 700K 4 KiB reads/s on GB10. In the first prefill chunk
 // nothing hides the L1 read, so the GPU idles after L0 until the slowest rank has its rows.
 // Every row goes to the destination the single-reader path uses, so the bytes are identical.
-// The rows of one page go to one reader, so no page is read twice.
+// With NVMe expert offload (one and two nodes) the rows of one page go to one reader, so no page is read twice. Three and
+// four nodes give each reader an equal part of the token order, as before: not measured there.
 // This is local I/O only: ranks need not agree on it, and any failure returns false so that
 // the caller repeats the whole batch on its primary reader.
 
 #include "ds41_engram_uring.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -58,8 +60,9 @@ inline bool may_wait_for_experts(size_t done, size_t total, int layer) noexcept 
 class ReadRings {
 public:
     // Opens rings - 1 readers next to the caller's primary one. Fewer is fine: size() reports what is usable.
-    void open(const std::string& path, const ReaderOptions& opts, int rings) {
+    void open(const std::string& path, const ReaderOptions& opts, int rings, int world_size) {
         extra_.clear();
+        by_page_ = ds41::tp::uses_nvme_offload(world_size);
         for (int i = 1; i < std::min(rings, kMaxReadRings); ++i) {
             auto r = std::make_unique<RawUringEngramReader>();
             if (!r->open(path, opts)) break;
@@ -107,10 +110,15 @@ private:
         RawUringEngramReader& reader = i == 0u ? primary : *extra_[i - 1u];
         EngramCoalescingPlan& plan = plans_[i];
         auto& mine = plan.mutable_tasks();
-        mine.clear();
-        mine.reserve(tasks.size() / rings + tasks.size() / 16u);
-        for (const CoalescedPageTask& t : tasks) {
-            if ((t.page_offset / kPageBytes) % rings == i) mine.push_back(t);
+        if (by_page_) {
+            mine.clear();
+            mine.reserve(tasks.size() / rings + tasks.size() / 16u);
+            for (const CoalescedPageTask& t : tasks) {
+                if ((t.page_offset / kPageBytes) % rings == i) mine.push_back(t);
+            }
+        } else {
+            mine.assign(tasks.begin() + static_cast<std::ptrdiff_t>(tasks.size() * i / rings),
+                        tasks.begin() + static_cast<std::ptrdiff_t>(tasks.size() * (i + 1u) / rings));
         }
         if (!plan.build_from_scratch(reader.max_sqe_bytes(), gap_pages)) return false;
         if (plan.empty()) return true;
@@ -126,6 +134,7 @@ private:
 
     std::vector<std::unique_ptr<RawUringEngramReader>> extra_;
     std::vector<EngramCoalescingPlan> plans_;
+    bool by_page_ = false;
 };
 
 } // namespace ds41::engram
