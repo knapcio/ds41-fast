@@ -3,6 +3,8 @@
 //! Includes full multi-turn `tool` role merging and assistant `tool_calls` DSML history rendering
 //! alongside anti-injection `special_spans`, 8 grounding tokens, and image blocks in `tool_result`.
 
+use std::collections::HashMap;
+
 use crate::dsml_parser::ToolCall;
 
 pub const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
@@ -206,20 +208,19 @@ pub fn normalize_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         out.push(m);
     }
 
-    let mut call_ids: Vec<String> = Vec::new();
+    // Place of each call; the last one if an ID repeats.
+    let mut call_at: HashMap<String, usize> = HashMap::new();
     for m in &mut out {
         if m.role == "assistant" && !m.tool_calls.is_empty() {
-            call_ids.clone_from(&m.tool_call_ids);
-        } else if m.role == "user" && call_ids.iter().any(|id| !id.is_empty()) {
+            call_at = m.tool_call_ids.iter().cloned().zip(0..).filter(|(id, _)| !id.is_empty()).collect();
+        } else if m.role == "user" && !call_at.is_empty() {
             // Stable; an unknown ID sorts as the first call, like the official encoder.
             let at: Vec<usize> = (0..m.blocks.len())
                 .filter(|&i| matches!(m.blocks[i], ContentBlock::ToolResult { .. }))
                 .collect();
             let mut results: Vec<ContentBlock> = at.iter().map(|&i| m.blocks[i].clone()).collect();
             results.sort_by_key(|b| match b {
-                ContentBlock::ToolResult { id, .. } if !id.is_empty() => {
-                    call_ids.iter().rposition(|c| c == id).unwrap_or(0)
-                }
+                ContentBlock::ToolResult { id, .. } => call_at.get(id).copied().unwrap_or(0),
                 _ => 0,
             });
             for (i, b) in at.into_iter().zip(results) {

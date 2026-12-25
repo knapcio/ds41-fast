@@ -4,7 +4,8 @@
 #endif
 // Plan and order are in ds41_shared_prefill.hpp. Every part is a plain forward_tokens() on its own stack. In front of the
 // routed experts of a layer it calls share_wait_for_experts(), which gives the thread back to forward_tokens_shared().
-// When all parts of a layer wait there, one run_tp2_prefill_wave_sweep() computes their experts.
+// When all parts of a layer wait there, one run_tp2_prefill_wave_sweep() computes their experts. One rank also runs a
+// single chunk this way if a running answer needs a stop between two layers (DS41_DECODE_SHARE).
 //
 // Exactness: a part issues the launches of a run on its own, with the same rows, on the same data.
 //   - Buffers that are live while a part waits are its own (SharePart::visit). The runtime's pointers change with it.
@@ -73,7 +74,7 @@ struct Ds41Tp4Runtime::SharePart {
         // Without a sharded prefill the streams wait in d_h4_b_ for the experts, with it in d_h4_a_.
         const bool h4b = r.share_owns_h4b(rows);
         f(r.d_h4_a_, h4b ? 0u : n * kHcMult * h * bf16);
-        if (h4b) f(r.d_h4_b_, n * kHcMult * h * bf16);
+        f(r.d_h4_b_, h4b ? n * kHcMult * h * bf16 : 0u); // always an entry: borrow() expects the same number for every part
         f(r.d_sub_out_bf16_, h4b ? 0u : sp * h * bf16);
         f(r.d_sub_out_, n * h * f32); // shared expert, then the sum of the routed ones
         f(r.d_shared_out_, 0u);
@@ -194,7 +195,10 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
     if (!ds41::tp2_wave_lm::env_tp2_prefill_eid_wave() || tp2_prefill_bank_slots_ == 0u) return "no wave sweep";
     if (!cfg_.run_embed || cfg_.start_layer != 0 || cfg_.end_layer != kNumLayers) return "partial model";
     if (op_prof_ != nullptr || h_c1_ != nullptr) return "operator profile or queued pipeline";
-    if (vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_)) return "image rows";
+    // A chunk alone may have image rows, or follow a cached prefix: forward_tokens() takes both over before it first waits.
+    const bool alone  = parts.size() == 1u;
+    const bool images = vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_);
+    if (images && !alone) return "image rows";
     if (pending_force_prefill_class_ || pending_grammar_active_) return "forced class or grammar";
     if (kv_pool_.has_active_fork()) return "fork";
     for (int l = 0; l < kNumLayers; ++l) {
@@ -212,8 +216,8 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
                            p.positions[0] % ds41::prefix_resume::kGranule != 0)) {
             return "chunks of one prompt that do not follow each other";
         }
-        // Up to 1,024 rows forward_tokens() takes the prefill kernels only with BINV=1.
-        const bool short_tail = next_chunk && p.M >= 2 && env_batch_invariant_exact() > 0 &&
+        // Up to 1,024 rows forward_tokens() takes the prefill kernels only with BINV=1 and without an image.
+        const bool short_tail = (next_chunk || alone) && !images && p.M >= 2 && env_batch_invariant_exact() > 0 &&
                                 static_cast<uint32_t>(p.positions[p.M - 1]) + 1u == p.prompt_total_len;
         if ((p.M < ds41::shared_prefill::kMinRows && !short_tail) || p.M > cfg_.max_batch_tokens) return "rows of a chunk";
         rows += p.M;
@@ -222,7 +226,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
         }
         if (!next_chunk && std::find(slots.begin(), slots.end(), p.slot_ids[0]) != slots.end()) return "two chunks of one slot";
         slots.push_back(p.slot_ids[0]);
-        if (kv_pool_.resume_redirect_armed(p.slot_ids[0])) return "resume";
+        if (!alone && kv_pool_.resume_redirect_armed(p.slot_ids[0])) return "resume";
         const ForwardOutput* o = p.out;
         if (o == nullptr || o->keep_full_logits || o->h_local_logits_out != nullptr || o->h_streams4_bf16_out != nullptr ||
             o->h_final_hidden_bf16_out != nullptr || (!o->skip_lm_head && !o->lm_head_last_row_only)) {
@@ -234,6 +238,8 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
              !comm_.w2_direct_mr_enabled || d_sub_out_band_bf16_ == nullptr || d_sub_out_bf16_ == nullptr)) {
             return "mHC path";
         }
+        // The two halves of the mHC scratch need the padded rows, or a layer keeps its streams in d_h4_b_ after all.
+        if (!share_owns_h4b(p.M) && sp_pad(p.M) > cfg_.max_batch_tokens) return "padded rows of a shard";
     }
     return rows > tp2_sweep_max_rows() ? "too many rows" : nullptr;
 }
@@ -241,7 +247,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
 int Ds41Tp4Runtime::shared_prefill_fit(const std::vector<int>& rows) const {
     if (share_most_parts() < 2 || kv_pool_.has_active_fork()) return 0;
     const auto lendable = tp1_lm_lendable(ds41::shared_prefill::kFirstLender);
-    for (size_t n = std::min(rows.size(), static_cast<size_t>(share_most_parts())); n >= 2u; --n) {
+    for (size_t n = std::min(rows.size(), static_cast<size_t>(share_most_parts())); n >= 1u; --n) {
         std::vector<size_t> bytes;
         for (size_t s = 0u; s < n; ++s) SharePart::append_bytes(*this, rows[s], bytes);
         std::array<uint32_t, kNumLayers> slots{};
@@ -450,7 +456,7 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
     // From the first KV row on, a failure leaves slots that no later pass may read.
     const auto fail = [&]() {
         (void)drain_tp2_pf_prestream();
-        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_w2_, comm_stream_, stream_}) {
+        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
         for (const auto& p : in) {
@@ -494,11 +500,11 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
     }
     // Nothing may read or fill a resident slot while the slots change hands.
     if (!drain_tp2_pf_prestream(err_out) || !tp2_quiesce_decode(err_out)) return false;
-    for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, comm_stream_, stream_}) {
+    for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, comm_stream_, stream_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "idle before a shared prefill", err_out)) return false;
     }
 
-    const char* reason = in.size() < 2u ? "one prompt" : share_reject_reason(in);
+    const char* reason = share_reject_reason(in);
     ShareOps ops{*this, err_out, {}, max_rows};
     if (reason == nullptr && !ensure_prefill_slice_events(err_out)) reason = "no events";
     if (reason == nullptr) {

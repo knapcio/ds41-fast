@@ -43,6 +43,7 @@
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp1_layer_major.hpp"
+#include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
 
@@ -54,6 +55,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ds41::runtime::tp2_stage_a {
@@ -99,6 +101,17 @@ inline std::string resolve_tp2_experts_bin_path(
         return pack_path.substr(0, pack_path.size() - kSuffixLen) + ".experts.bin";
     }
     return pack_path + ".experts.bin";
+}
+
+// Does the table of a pack list routed experts of the main layers? A pack of some layers may start at any of them, and
+// the drafter's experts (`mtp.*`) are in every pack.
+template <class Entries>
+inline bool pack_has_routed_experts(const Entries& entries) noexcept {
+    for (const auto& e : entries) {
+        const std::string_view name(e.name, ::strnlen(e.name, sizeof(e.name)));
+        if (name.rfind("layers.", 0) == 0 && name.find(".ffn.experts.") != std::string_view::npos) return true;
+    }
+    return false;
 }
 
 // Missing in-pack routed experts (`layers.{L}.ffn.experts.*`) are permitted ONLY on
@@ -767,7 +780,13 @@ inline bool preload_residency_from_expb(
     }
 
     ds41::tp2::abi_host_to_gpu_dma_fence();
-    out_residency_digest_u64 = cache_dir.startup_digest_u64();
+    // The loan slots of the layers count too: they join the directory only later, on both ranks at once.
+    uint64_t digest = cache_dir.startup_digest_u64();
+    if (digest != 0ULL && std::any_of(backing.loan_count.begin(), backing.loan_count.end(), [](uint32_t n) { return n != 0u; })) {
+        for (const uint32_t n : backing.loan_count) digest = ds41::tp2::detail::fnv_mix_u32(digest, n);
+        if (digest == 0ULL) digest = 1ULL; // 0 means "no digest"
+    }
+    out_residency_digest_u64 = digest;
     return out_residency_digest_u64 != 0ULL;
 }
 
@@ -943,6 +962,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include <cuda_runtime.h>
 
 namespace ds41::tp2_wave_lm { struct LayerMajorGate; }
+namespace ds41::tp2_split_moe { struct Tp2CombineState; struct Tp2CombineTx; }
 namespace ds41::hfd {
 class HfdDeviceBank;
 }
@@ -1084,6 +1104,8 @@ struct Fp8WeightView {
     int            scale_rows = 0;
     int            scale_cols = 0;
     uint64_t       scale_nbytes = 0u;
+    // Some columns of a wider matrix. The kernels stay those of the whole matrix, which gives the same bits.
+    bool           cut_cols = false;
 
     bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
 };
@@ -2656,6 +2678,8 @@ public:
     // Stops the NVMe proxy and drops the pointers into the cluster's ring memory. Every path that closes the cluster
     // calls it first. `preserve_gpu_bufs`: the GPU state is unknown, so wake all waiters and do not wait for streams.
     void release_tp2_ring_borrows(bool preserve_gpu_bufs) noexcept;
+    // DS41_TP2_IDLE_LOAD: call it while no request runs. `next_ms`: when to call it again, 0 if it is off. False is fatal.
+    bool tp2_idle_load(uint32_t* next_ms, std::string* err_out);
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
@@ -2909,7 +2933,7 @@ public:
         uint32_t prompt_total_len = 0
     );
 
-    // The next chunks of several prompts with one pass over the experts, on one or two offloading ranks
+    // The next chunks of one or several prompts with one pass over the experts, on one or two offloading ranks
     // (ds41_shared_prefill.hpp, DS41_PREFILL_SHARED). The bits are those of forward_tokens() for one prompt after the
     // other, and that is also what runs if a gate says no. All ranks call it with the same parts.
     struct SharedPrefillPart { // the arguments of forward_tokens()
@@ -2923,7 +2947,7 @@ public:
     };
     int shared_prefill_max_parts() const noexcept { return share_max_parts_; } // 0 = off
     bool tp1_layer_major_tail() const noexcept { return tp1_lm_tail_; } // may a short last chunk join a group?
-    // How many of the first chunks have room for their buffers now, 0 if fewer than two.
+    // How many of the first chunks have room for their buffers now.
     int shared_prefill_fit(const std::vector<int>& rows) const;
     bool forward_tokens_shared(const std::vector<SharedPrefillPart>& parts, std::string* err_out = nullptr);
 
@@ -3046,15 +3070,20 @@ public:
     const ds41::engram_dpf::DsparkStreamMailbox* dspark_stream_mailbox() const noexcept {
         return h_dspark_stream_mb_;
     }
-    void prepare_dspark_stream_mailbox(int B, int K) noexcept {
-        if (!h_dspark_stream_mb_ || B <= 0 || B > ds41::engram_dpf::kMaxDraftBatch ||
-            K <= 0 || K > ds41::engram_dpf::kMaxDraftDepth) {
-            dspark_stream_mb_armed_ = false;
-            return;
-        }
+    // The mailbox for a draft of B streams, or null if this draft publishes nothing in it: one that runs in several chunks
+    // (dspark_draft_chunk) has the tokens of a depth only at the end.
+    const ds41::engram_dpf::DsparkStreamMailbox* prepare_dspark_stream_mailbox(int B, int K) noexcept {
+        dspark_stream_mb_armed_ = h_dspark_stream_mb_ && B > 0 && B <= ds41::engram_dpf::kMaxDraftBatch &&
+                                  K > 0 && K <= ds41::engram_dpf::kMaxDraftDepth &&
+                                  B <= dspark_draft_chunk(has_causal_refiner() ? kDsparkBlockSize : K);
+        if (!dspark_stream_mb_armed_) return nullptr;
         h_dspark_stream_mb_->arm_host(++dspark_stream_gen_, B, K);
-        dspark_stream_mb_armed_ = true;
+        return h_dspark_stream_mb_;
     }
+    // Streams that one pass of the draft head takes, with `rows` head rows each.
+    int dspark_draft_chunk(int rows) const noexcept;
+    // Two ranks with another chunk size run another number of exchanges per draft. 0 without DS41_DSPARK_HEAD_BF16_REFINE.
+    uint64_t dspark_draft_chunk_startup_tag() const noexcept { return dspark_head_bf16_refine_ ? 0x4452414654433536ULL : 0ULL; }
 
     // Pass 16J/17H.5: Flush any deferred post-prefill DSpark SWA window seed (single or batched)
     // before draft_dspark_block, next forward_tokens, or checkpoint_slot_state (0-ULP bit-exact!).
@@ -3142,7 +3171,8 @@ public:
         float* out_conf = nullptr,
         bool save_draft_logits = false,
         bool capture_trace_draft_logits = false,
-        const int32_t* exact_slot_k = nullptr
+        const int32_t* exact_slot_k = nullptr,
+        bool wide_step = false // DS41_DSPARK_BLK_BY_CHATS: 8 chats or more in the step, B of them draft
     );
 
     // Tests only: run with a subset of the DS41_EARLY_WORK bits this runtime was initialised with.
@@ -4095,7 +4125,8 @@ private:
         const ds41::prefill_swa_boundary::MicrobatchPlan& swa_bnd_plan_b = {},
         bool scoring_forward = false
     );
-    bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept;
+    bool rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept; // joins s_promo_ too
+    bool join_tp2_promo(std::string* err_out) noexcept;
     bool forward_prefill_pingpong_paired_32k_range(
         int start_layer,
         int end_layer,
@@ -4399,6 +4430,8 @@ private:
     // CSR/programmatic/join events for C1 decode W1/W3 -> W2 overlap (default off).
     struct DsparkDispatchCfg {
         bool moe_m3_pdl        = false;
+        bool tp1_fast_moe      = false; // DS41_TP1_DSPARK_FAST_MOE
+        int  mk_l2_keep_mib    = 0;     // DS41_DSPARK_MK_L2_KEEP_MIB
         bool decode_pdl        = false;
         bool mtp2_demand_prune = false;
         bool direct_mr         = false;
@@ -4745,7 +4778,8 @@ private:
     __nv_bfloat16* d_qr_          = nullptr; // [max_M, 1280]
     __nv_bfloat16* d_q_local_     = nullptr; // [max_M, H_local, 512]
     __nv_bfloat16* d_kv_win_cur_  = nullptr; // [max_M, 512]
-    __nv_bfloat16* d_o_local_     = nullptr; // [max_M, H_local, 512]
+    __nv_bfloat16* d_o_local_     = nullptr; // [scratch_arena::o_local_rows(), H_local, 512]
+    size_t         o_local_bytes_ = 0u;      // what it really has. Check this, not max_batch_tokens
     __nv_bfloat16* d_o_mid_local_ = nullptr; // [max_M, o_groups_local * 1024]
     float*         d_comp_ckv_    = nullptr; // [max_M, 512]
     float*         d_comp_cscore_ = nullptr; // [max_M, 512]
@@ -5010,6 +5044,7 @@ private:
     // Pass 8A/9C/20A: DSpark INT8 + INT4 proposal head, INT8 Markov-256 head, MXFP4 dense cache,
     // persistent pinned host staging buffers, packed step D2H, & body graphs
     CertInt8HeadView owned_dspark_int8_head_{};
+    bool             dspark_int8_head_missing_ = false; // its allocation failed, and the log says so
     uint8_t*         d_dspark_int4_w_       = nullptr; // [V_local, H/2] packed symmetric INT4 (q+8)
     uint8_t*         d_dspark_int4_amax_    = nullptr; // [V_local, H/32] exact uint8_t per-group amax
     const float*     d_dspark_int4_rscale_  = nullptr; // aliased from active_dspark_int8_head()->row_scale
@@ -5557,6 +5592,7 @@ private:
         const std::function<bool()>& finish_shared,
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
+        const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
         std::string* err_out
     );
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
@@ -5732,6 +5768,11 @@ private:
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
+    int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above
+    ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh
+    uint64_t tp2_idle_loaded_            = 0ULL;
+    uint64_t tp2_idle_pauses_            = 0ULL;
+    uint32_t tp2_idle_bad_               = 0u;   // the GPU found a bad expert in the last piece
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
     ds41::tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     int      tp2_experts_fd_          = -1;
@@ -5779,7 +5820,7 @@ private:
 
     // Device scratch buffers for TP=2 Split-MoE (decode + prefill cold bank)
     uint32_t*      d_tp2_work_ctrs_     = nullptr; // [12]: [0..3] hot/dec, [4..7] pf bank 0, [8..11] pf bank 1
-    uint32_t*      d_tp2_fault_snap_    = nullptr; // [1] fault word as the combine step of a layer sees it
+    ds41::tp2_split_moe::Tp2CombineState* d_tp2_combine_ = nullptr; // [1]
     uint32_t*      d_tp2_strip_ctrs_    = nullptr; // [split_strips::kCounterWords], null without DS41_TP2_DECODE_STREAM
     uint64_t*      d_tp2_req_seq_       = nullptr; // [1]
     uint32_t*      d_tp2_wait_req_      = nullptr; // [1]
@@ -5806,14 +5847,20 @@ private:
     const uint8_t** h_tp2_pf_slot_ptrs_ = nullptr; // pinned [2 * 384]
     const uint8_t** d_tp2_pf_slot_ptrs_ = nullptr; // [2 * 384]
     cudaEvent_t    tp2_pf_bank_ev_[2]   = {nullptr, nullptr}; // last use of a bank and of its tables
-    cudaEvent_t    tp2_promo_ev_[2]     = {nullptr, nullptr}; // fork and join of s_aux_ in decode; captured by graphs, so never a bank event
+    cudaEvent_t    tp2_promo_ev_[3]     = {nullptr, nullptr, nullptr}; // fork and join of s_aux_ in decode, join of s_promo_; captured by graphs, so never a bank event
+    cudaStream_t   s_promo_             = nullptr; // DS41_TP2_PROMO_STREAM: the promotions of a layer, up to the split of the next one
+    bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
+    bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
     // DS41_TP2_PREFILL_TMA: the tensor maps of every expert slot and the tables of the two banks
     bool                                               tp2_pf_tma_ready_ = false;
     ds41::tp2_prefill_tma::SlotIndex                   tp2_pf_slot_index_{};
     std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_slot_maps_;           // W1 and W3 of slot i at 2i, 2i + 1
+    std::vector<ds41::tp2_prefill_tma::TensorMapBytes> tp2_pf_pipe_maps_;           // the same for DS41_TP2_PREFILL_PIPE, empty = off
+    bool                                               tp2_pf_pipe_ = false;        // this sweep uses them
     ds41::tp2_prefill_tma::WaveTable*                  h_tp2_pf_tma_     = nullptr; // pinned [2]
     ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
+    bool                                               tp2_w2_one_fence_ = false;   // DS41_W2_ONE_FENCE
     uint32_t*      d_tp2_pf_ticket_     = nullptr; // [tp2_ticket_words(tp2_sweep_max_rows())]
 
     // DS41_PREFILL_JOIN_CHUNKS: one CSR over all chunks of a sweep

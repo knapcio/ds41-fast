@@ -451,7 +451,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     // From the first KV row on, a failure leaves a slot that no later pass may read.
     const auto fail = [&]() {
         (void)drain_tp2_pf_prestream();
-        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_w2_, comm_stream_, stream_}) {
+        for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
         if (h_fault_sink_ != nullptr && slot_ids[0] < kMaxSlots) {
@@ -521,7 +521,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
 
     // Nothing may read or fill a resident slot while the slots change hands.
     if (!drain_tp2_pf_prestream(err_out) || !tp2_quiesce_decode(err_out)) return false;
-    for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, stream_}) {
+    for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, stream_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "idle before layer-major prefill", err_out)) return false;
     }
     Tp1LmOps ops{*this, slot_ids, token_ids, positions, group, sample_params, out, prompt_total_len, err_out};

@@ -93,6 +93,12 @@ void test_plan() {
     CHECK(ws::loan_slots_agreed(true, a, 2, both(a, b).data()) == 377u && ws::loan_slots_agreed(false, b, 2, both(a, b).data()) == 360u);
     CHECK(ws::loan_slots_agreed(true, a, 2, both(a, none).data()) == 0u && ws::loan_slots_agreed(false, b, 2, both(none, b).data()) == 0u);
     CHECK(ws::loan_slots_agreed(true, a, 1, nullptr) == 377u && ws::loan_slots_agreed(true, a, 2, nullptr) == 0u);
+
+    // DS41_TP2_AVG_CAP=auto on one rank only is found, and the bit does not change the other parts of the vote.
+    const uint64_t v = ws::slot_vote(true, 377u, 361u, true);
+    CHECK(!ws::auto_cap_agreed(a, 2, both(a, v).data()) && !ws::auto_cap_agreed(v, 2, both(a, v).data()));
+    CHECK(ws::auto_cap_agreed(v, 2, both(v, v).data()) && ws::auto_cap_agreed(a, 2, both(a, b).data()) && ws::auto_cap_agreed(v, 1, nullptr));
+    CHECK(ws::loan_slots_agreed(true, v, 2, both(v, a).data()) == 377u && (v & 1ULL) == 1ULL);
 }
 
 void test_arena() {

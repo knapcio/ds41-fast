@@ -4046,7 +4046,7 @@ inline cudaError_t launch_dspark_moe_sublayer_fast(
     return cudaGetLastError();
 }
 
-// Opt-in 1-Stream Dual-PDL M3 DSpark MoE dispatcher (M <= 8, I_rank == I_shared == 576 or 768,
+// 1-Stream Dual-PDL M3 DSpark MoE dispatcher (M <= 8, I_rank == I_shared, an m3_width(),
 // H == 5120, raw UE8M0 or hybrid DTYPE_SCALE_HYB routed scales, shared owned by this rank).
 // Zero aux stream / events / shared_out spill / ticket polling; exact FP32 SMEM fold + Direct-MR 1-Wave.
 inline cudaError_t launch_dspark_moe_m3_pdl(
@@ -4073,9 +4073,7 @@ inline cudaError_t launch_dspark_moe_m3_pdl(
 ) {
     if (M <= 0 || M > ds41::dspark_moe_m3::kDsparkM3ExtMaxM ||
         E_mtp <= 0 || (E_mtp & 7) != 0 || H <= 0 ||
-        (!ds41::moe_w2::c1_width(I_rank) &&
-         I_rank != ds41::moe_w2::kTp2InterPerRank &&
-         I_rank != ds41::moe_w2::kTp1InterPerRank)) {
+        !ds41::dspark_moe_m3::m3_width(I_rank)) {
         return cudaErrorInvalidValue;
     }
     const int grid_router = E_mtp / 8;

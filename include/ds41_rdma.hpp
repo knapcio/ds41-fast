@@ -90,6 +90,19 @@ struct DirectSlabMrInfo {
 };
 static_assert(sizeof(DirectSlabMrInfo) == 32, "DirectSlabMrInfo must be 32 bytes");
 
+// How long setting up one link may take (DS41_RDMA_SETUP_TIMEOUT_MS), from the first connection to the last answer.
+inline int rdma_setup_timeout_ms() noexcept {
+    int timeout_ms = 180000; // 180s default setup budget across accept + QP exchange + ready barrier
+    if (const char* env = std::getenv("DS41_RDMA_SETUP_TIMEOUT_MS")) {
+        char* end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end && end != env && *end == '\0' && v >= 1000L && v <= 600000L) {
+            timeout_ms = static_cast<int>(v);
+        }
+    }
+    return timeout_ms;
+}
+
 struct DualRailConfig {
     std::string rail0_dev        = "rocep1s0f0";
     std::string rail1_dev        = "roceP2p1s0f0";

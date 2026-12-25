@@ -52,7 +52,8 @@ constexpr bool wormhole_width(int inter_rank) noexcept {
 }
 
 // Widths with the DSpark router, W1/W3 and W2 kernels of the fast draft body. The M3 chain needs c1_width.
-constexpr bool dspark_width(int inter_rank) noexcept { return p13c_width(inter_rank); }
+// 2304 (one node) is a width of the drafter only: p13c_width() stays false there, the main model has its own MoE path.
+constexpr bool dspark_width(int inter_rank) noexcept { return p13c_kernel_width(inter_rank); }
 constexpr bool dspark_kernel_width(int inter_rank) noexcept { return p13c_kernel_width(inter_rank); }
 
 // The same two checks for the static_assert of a kernel: nvcc rejects a call of a host function there.
@@ -162,10 +163,11 @@ constexpr size_t ticket_words(int inter_rank, size_t max_m, size_t p13c_max_m, s
 }
 
 // Rows of the per-(token, expert) output buffer. Widths 576, 768, and 1152 never write one row per pair
-// for large batches, so they need rows only for the small-batch and DSpark kernels.
-constexpr size_t pair_out_rows(int inter_rank, size_t max_m, size_t max_slots, size_t hidden) noexcept {
+// for large batches, so they need rows only for the small-batch and DSpark kernels. Neither does 2304: its experts
+// come from the SSD, and a chunk accumulates into the output (`fit_2304` = DS41_SCRATCH_FIT).
+constexpr size_t pair_out_rows(int inter_rank, size_t max_m, size_t max_slots, size_t hidden, bool fit_2304 = true) noexcept {
     const bool capped = (inter_rank == kMoeInterPerRank || inter_rank == kTp3InterPerRank ||
-                         inter_rank == kTp2InterPerRank) && (hidden % 256u) == 0u;
+                         inter_rank == kTp2InterPerRank || (inter_rank == kTp1InterPerRank && fit_2304)) && (hidden % 256u) == 0u;
     return capped ? std::max(std::min(max_m, static_cast<size_t>(kMaxVerifyRows)) * kTopK, max_slots * kv_layout::kMaxSpecK * 4u)
                   : max_m * kTopK;
 }

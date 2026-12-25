@@ -1352,6 +1352,11 @@ size_t VisionEncoder1214::reserved_workspace_bytes() const noexcept {
     return impl_ ? (impl_->ws_cap + impl_->patch_cap) : 0u;
 }
 
+size_t VisionEncoder1214::growth_bytes(size_t workspace, size_t patch_stage) const noexcept {
+    const size_t ws = impl_ ? impl_->ws_cap : 0u, patch = impl_ ? impl_->patch_cap : 0u;
+    return (workspace > ws ? workspace - ws : 0u) + (patch_stage > patch ? patch_stage - patch : 0u);
+}
+
 bool VisionEncoder1214::reserve_max_workspace(std::string* err_out) {
     if (!ensure_impl(err_out)) return false;
     const VisionGrid1214 max_grid{3u, 3063u};

@@ -316,12 +316,12 @@ bool Ds41Tp4Runtime::prefill_join_streams_to_main(std::string* err_out) {
         return false;
     }
     aux_stream_used_ = false;
-    return true;
+    return join_tp2_promo(err_out);
 }
 
 bool Ds41Tp4Runtime::prefill_drain_streams(std::string* err_out) {
     if (!rejoin_aux_stream_checked(err_out, "prefill_drain_streams")) return false;
-    for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_mhc_}) {
+    for (cudaStream_t s : {stream_, comm_stream_, s_aux_, s_promo_, s_mhc_}) {
         if (s != nullptr && !check_cuda(cudaStreamSynchronize(s), "drain prefill slice", err_out)) return false;
     }
     if (comm_.check_fault && !comm_.check_fault()) {
@@ -384,7 +384,7 @@ bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) no
            junk(d_qr_, m * kQLoraRank * 2u) &&
            junk(d_q_local_, m * hl * 2u) &&
            junk(d_kv_win_cur_, m * kHeadDim * 2u) &&
-           junk(d_o_local_, m * hl * 2u) &&
+           junk(d_o_local_, std::min(m * hl * 2u, o_local_bytes_)) &&
            junk(d_comp_ckv_, m * kHeadDim * 4u) &&
            junk(d_comp_cscore_, m * kHeadDim * 4u) &&
            junk(d_comp_latent_, m * kHeadDim * 2u) &&
@@ -408,7 +408,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 ) {
     namespace ps = ds41::prefill_slice;
     // Conservative boundary retirement: if any post-submission CUDA or transport call fails
-    // before the slice boundary completes, synchronize all four streams and retire Direct-MR CQEs
+    // before the slice boundary completes, synchronize all streams and retire Direct-MR CQEs
     // so no prefill work remains in flight during error teardown.
     struct SliceFailDrainGuard {
         Ds41Tp4Runtime* rt = nullptr;
@@ -426,7 +426,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
                 if (rt->comm_.abort_transport) rt->comm_.abort_transport();
                 else if (rt->comm_.poison_ring) rt->comm_.poison_ring();
             }
-            for (cudaStream_t s : {rt->stream_, rt->comm_stream_, rt->s_aux_, rt->s_mhc_}) {
+            for (cudaStream_t s : {rt->stream_, rt->comm_stream_, rt->s_aux_, rt->s_promo_, rt->s_mhc_}) {
                 if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) {
                     rt->mark_teardown_quarantined();
                 }

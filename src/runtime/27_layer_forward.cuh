@@ -2,7 +2,19 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/27_layer_forward.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+// Puts all later work of stream_ behind the promotions of the last MoE layer. The event is recorded here, not where the
+// promotions start: after an aborted capture the eager retry must not wait for an event of the dead graph.
+bool Ds41Tp4Runtime::join_tp2_promo(std::string* err_out) noexcept {
+    if (!tp2_promo_open_) return true;
+    cudaError_t st = cudaEventRecord(tp2_promo_ev_[2], s_promo_);
+    if (st == cudaSuccess) st = cudaStreamWaitEvent(stream_, tp2_promo_ev_[2], 0);
+    // Without the wait only an idle stream is as good. In a capture that fails too, and the pass with it.
+    if (st == cudaSuccess || cudaStreamSynchronize(s_promo_) == cudaSuccess) tp2_promo_open_ = false;
+    return check_cuda(st, "tp2 promotion join", err_out);
+}
+
 bool Ds41Tp4Runtime::rejoin_aux_stream_checked(std::string* err_out, const char* ctx) noexcept {
+    if (!join_tp2_promo(err_out)) return false;
     if ((!aux_stream_used_ && !aux_stream_drain_failed_) || s_aux_ == nullptr) {
         return true;
     }
@@ -716,8 +728,6 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     // (speeds up BOTH CED L20..L36 Cyclic-4 AND Mode-0 Block-SP PF_4K; 0-ULP & BINV=1 exact!).
     const bool p21b_mhc_on =
         env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
-    const size_t p21b_o_local_bytes =
-        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     auto get_p21b_hilo = [&](const DenseTensorView& hc_fn, const __nv_bfloat16* pre_hilo) -> const uint4* {
         if (!p21b_mhc_on) return nullptr;
         if (!mhc_onthefly_fp32_ && pre_hilo != nullptr) {
@@ -734,7 +744,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     };
     auto get_p21b_x_scratch = [&](int grid) -> __nv_bfloat16* {
         if (d_o_local_ == nullptr) return nullptr;
-        if (p21b_o_local_bytes < ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(grid, H)) return nullptr;
+        if (o_local_bytes_ < ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(grid, H)) return nullptr;
         return d_o_local_;
     };
 

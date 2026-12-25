@@ -25,6 +25,7 @@
 
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_pack.h"
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp4_runtime.hpp"
 
@@ -205,6 +206,14 @@ static void test_stage_a_gates_and_env_resolution() {
               "/override/custom.experts.bin");
     REQ_CHECK(sa::resolve_tp2_experts_bin_path("", nullptr).empty());
 
+    // Experts in the pack itself, starting at any layer. Those of the drafter don't count.
+    std::vector<ds41::pack::TensorEntry> table(2);
+    std::strcpy(table[0].name, "mtp.0.ffn.experts.0.w1.weight");
+    std::strcpy(table[1].name, "layers.3.ffn.shared_experts.w1.weight");
+    REQ_CHECK(!sa::pack_has_routed_experts(table));
+    std::strcpy(table[1].name, "layers.3.ffn.experts.255.w2.scale");
+    REQ_CHECK(sa::pack_has_routed_experts(table));
+
     // Missing in-pack routed experts gate: ONLY NVMe-offload worlds (W <= 2) + offload_active
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(1, false));
     REQ_CHECK(sa::allow_missing_pack_routed_experts(1, true));
@@ -356,6 +365,8 @@ static void test_cap_profile() {
     REQ_CHECK(bud::parse_cap_profile("tail", p) && p == bud::CapProfile::Tail);
     REQ_CHECK(std::string(bud::cap_profile_name(p)) == "tail");
     REQ_CHECK(bud::parse_cap_profile("entropy", p) && p == bud::CapProfile::Entropy);
+    REQ_CHECK(bud::parse_cap_profile("routed", p) && p == bud::CapProfile::Routed);
+    REQ_CHECK(std::string(bud::cap_profile_name(p)) == "routed");
     REQ_CHECK(!bud::parse_cap_profile("Tail", p) && !bud::parse_cap_profile("1", p));
 
     const auto caps_of = [](uint32_t avg, bud::CapProfile profile) {
@@ -388,6 +399,9 @@ static void test_cap_profile() {
         REQ_CHECK(sum(tail, 20u, 40u) > sum(entropy, 20u, 40u));
         REQ_CHECK(sum(tail, 1u, 20u) < sum(entropy, 1u, 20u));
         REQ_CHECK(tail == caps_of(avg, bud::CapProfile::Tail));
+        const Caps routed = caps_of(avg, bud::CapProfile::Routed);
+        REQ_CHECK(sum(routed, 0u, 40u) == avg * 40u && routed != entropy);
+        REQ_CHECK(*std::min_element(routed.begin(), routed.end()) >= 192u);
         // Both ranks must start with the same profile.
         const uint64_t d = digest_of(tail);
         REQ_CHECK(d == digest_of(tail) && d != digest_of(entropy));
@@ -724,7 +738,8 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     auto run_mode_a_rank = [&](uint32_t rank,
                                const std::array<uint32_t, tp2::kNumLayers>& caps,
                                bool reverse_l0,
-                               uint64_t& out_digest) {
+                               uint64_t& out_digest,
+                               std::array<uint32_t, 2> loan = {}) { // loan slots of layers 0 and 1
         const auto expb_idx = make_synthetic_expb_index(rank, 2u, kTestSlotBytes, reverse_l0);
 
         // Mode A registers ONLY {staging_slab, pad_slab} (2 buffers: idx 0 & idx 1).
@@ -753,6 +768,9 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
             res_mem[l].assign(static_cast<size_t>(caps[l]) * static_cast<size_t>(kTestSlotBytes), 0u);
             backing.resident_layer_bases[l] = res_mem[l].data();
         }
+        backing.loan_begin    = caps;
+        backing.loan_count[0] = loan[0];
+        backing.loan_count[1] = loan[1];
 
         auto sim_read = [&](uint64_t file_offset, void* dst, uint32_t len) -> bool {
             if (file_offset < expb_idx.hdr.data_offset) return false;
@@ -826,6 +844,13 @@ static void test_mode_a_cuda_malloc_residency_bootstrap() {
     ds41::apply_tp2_residency_startup_agreement(sa_pair[1], dig_r1);
     std::string agree_err;
     REQ_CHECK(ds41::verify_cluster_agreement(sa_pair, 2, &agree_err));
+
+    // The same number of loan slots shared out differently among the layers is a different start state.
+    uint64_t dig_loan = 0ULL, dig_same_loan = 0ULL, dig_other_loan = 0ULL;
+    run_mode_a_rank(0u, caps_a, false, dig_loan, {3u, 1u});
+    run_mode_a_rank(1u, caps_a, false, dig_same_loan, {3u, 1u});
+    run_mode_a_rank(1u, caps_a, false, dig_other_loan, {1u, 3u});
+    REQ_CHECK(dig_loan == dig_same_loan && dig_loan != dig_other_loan && dig_loan != dig_r0);
 
     run_mode_a_rank(1u, caps_a, true, dig_r1_rev);
     REQ_CHECK(dig_r1_rev != dig_r0);

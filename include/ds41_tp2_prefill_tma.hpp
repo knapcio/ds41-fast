@@ -62,6 +62,21 @@ inline int env_min_rows(int inter_per_rank) noexcept {
     return v;
 }
 
+// DS41_TP2_PREFILL_PIPE: 1 = W1/W3 of a chunk of pipe_min_rows() rows or more run in the pipelined kernel of
+// ds41_prefill_w1w3_pipe.cuh, 0 = P43A for every chunk. The output is the same.
+// Below these rows P43A is faster in one of the slot forms or CUDA versions: at 8,192 rows and width 1152 with raw slots
+// and CUDA 13.0, at 12,288 rows and width 2304 with both forms (`--time` of the wave test).
+inline constexpr int pipe_min_rows(int inter_per_rank) noexcept { return inter_per_rank == kInter ? 10240 : 16384; }
+inline constexpr bool pipe_default(int /*inter_per_rank*/) noexcept { return false; }
+inline bool parse_pipe(const char* raw, int inter_per_rank) noexcept {
+    if (!raw || raw[0] == '\0') return pipe_default(inter_per_rank);
+    return std::strcmp(raw, "0") != 0;
+}
+inline bool env_pipe(int inter_per_rank) noexcept {
+    static const bool v = parse_pipe(std::getenv("DS41_TP2_PREFILL_PIPE"), inter_per_rank); // one width per process
+    return v;
+}
+
 // Storage of one CUtensorMap. Opaque here, the runtime checks size and alignment against the driver type.
 struct alignas(128) TensorMapBytes {
     uint8_t bytes[128];
@@ -146,10 +161,10 @@ struct WaveTable {
     const uint8_t* s2[kExperts];
 };
 
-// Memory for `slots` expert slots and sweeps of up to `rows` rows: the W1 and W3 maps of every slot, the tables of
-// the two banks (pinned and on the device) and the W2 tickets.
-inline constexpr uint64_t memory_bytes(uint64_t slots, uint64_t rows) noexcept {
-    return 2u * slots * sizeof(TensorMapBytes) + 4u * sizeof(WaveTable) + rows * kW2Bands * sizeof(uint32_t);
+// Memory for `slots` expert slots and sweeps of up to `rows` rows: the W1 and W3 maps of every slot (for the pipelined
+// kernel once more), the tables of the two banks (pinned and on the device) and the W2 tickets.
+inline constexpr uint64_t memory_bytes(uint64_t slots, uint64_t rows, bool pipe = false) noexcept {
+    return (pipe ? 4u : 2u) * slots * sizeof(TensorMapBytes) + 4u * sizeof(WaveTable) + rows * kW2Bands * sizeof(uint32_t);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

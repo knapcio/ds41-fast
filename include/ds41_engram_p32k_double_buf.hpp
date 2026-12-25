@@ -78,6 +78,16 @@ inline constexpr size_t extra_pinned_raw_bytes(int max_prefill_chunk, int world_
     return 2u * sp_rows * kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
 }
 
+// Host memory of the pre-touch at startup that expert offload never uses, one rank, both Engram layers: the pinned rows of a
+// second chunk, the vector they were unpacked from, and with two ranks the vector of the first chunk. DS41_SCRATCH_FIT=1
+// leaves them out (ExternalEngramStore::pretouch_for_max_batch()) and the expert slots get the memory.
+inline constexpr uint64_t offload_spare_mib(int max_prefill_chunk, int world_size) noexcept {
+    if (max_prefill_chunk <= 0 || !ds41::tp::uses_nvme_offload(world_size)) return 0u;
+    const uint64_t rows = static_cast<uint64_t>(ds41::tp::sp_stride(max_prefill_chunk, world_size));
+    const uint64_t one_layer = rows * kEngramRowsPerLayer * ds41::engram::kPhysicalRowBytes;
+    return (2u * one_layer * (world_size == 1 ? 2u : 3u)) >> 20;
+}
+
 // Eligibility check for activating eager Chunk-1 double-buffering on a paired 32K step.
 inline constexpr bool can_enable_eager_c1(
     bool flag_enabled,

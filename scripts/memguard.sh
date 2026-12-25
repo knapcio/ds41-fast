@@ -76,6 +76,12 @@ for n in "$HARD_FLOOR_MIB" "$SOFT_FLOOR_MIB" "$HARD_CONSEC_LIMIT" "$SOFT_SUSTAIN
     fi
 done
 
+# 0 and negative numbers are process groups for kill.
+if [[ -n "$TARGET_PID" && ! "$TARGET_PID" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[memguard] invalid --pid: '$TARGET_PID'" >&2
+    exit 64
+fi
+
 if (( INTERVAL_MS <= 0 )); then
     echo "[memguard] --interval-ms must be > 0" >&2
     exit 64
